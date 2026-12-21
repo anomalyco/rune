@@ -56,6 +56,7 @@ fn export_handles_are_compact_and_send_sync() {
     assert_send_sync::<PipelineLayout>();
     assert_send_sync::<RenderPipeline>();
     assert_send_sync::<ComputePipeline>();
+    assert_send_sync::<super::QueueWriteBufferView<'static>>();
 
     assert_eq!(size_of::<Dx12TextureView>(), size_of::<usize>());
     assert_eq!(
@@ -545,4 +546,141 @@ fn shader_module_static_dxbc_borrows_and_compares_by_slice_identity() {
         Some(super::super::shader::Dx12ShaderRef::StaticDxbc(bytes))
             if bytes.as_ptr() == A.as_ptr() && bytes.len() == A.len()
     ));
+}
+
+
+#[test]
+fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
+    use core::sync::atomic::AtomicBool;
+    use crate::types::{BufferSize, CommandEncoderDescriptor, MapMode, PollType};
+
+    let sz = |n: u64| match BufferSize::new(n) {
+        Some(v) => v,
+        None => panic!("expected non-zero BufferSize"),
+    };
+    let (device, queue) = open_warp_device();
+    let read_span = |src: &Buffer, off: u64, len: u64| -> Vec<u8> {
+        let rb = device.create_buffer(&BufferDescriptor {
+            label: Some("wbw_rb"),
+            size: len,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(src, off, &rb, 0, Some(len));
+        let ok = Arc::new(AtomicBool::new(false));
+        let ok2 = Arc::clone(&ok);
+        enc.map_buffer_on_submit(&rb, MapMode::Read, .., move |res| {
+            ok2.store(res.is_ok(), Ordering::Release);
+        });
+        assert_ne!(queue.submit([enc.finish()]).index, 0);
+        assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+        assert!(device.poll(PollType::Poll).is_ok());
+        assert!(ok.load(Ordering::Acquire));
+        let bytes = match rb.slice(..).get_mapped_range() {
+            Ok(view) => view.to_vec(),
+            Err(err) => panic!("readback map failed: {err:?}"),
+        };
+        rb.unmap();
+        bytes
+    };
+
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_buf"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let invalid = Buffer::invalid(Arc::clone(&device.0.error_hub), 16, BufferUsages::COPY_DST);
+    let clean = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&invalid, 0, sz(4)).is_none());
+    assert!(queue.write_buffer_with(&buf, 12, sz(8)).is_none());
+    assert!(queue.write_buffer_with(&buf, u64::MAX - 3, sz(4)).is_none());
+    assert!(rune_core::task::block_on(clean.pop()).is_none());
+
+    let no_copy = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_no_copy"),
+        size: 16,
+        usage: BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&no_copy, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    for (off, len) in [(2, 4), (0, 2)] {
+        let s = device.push_error_scope(ErrorFilter::Validation);
+        assert!(queue.write_buffer_with(&buf, off, sz(len)).is_none());
+        assert!(rune_core::task::block_on(s.pop()).is_some());
+    }
+    let mapped = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_mapped"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&mapped, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    mapped.unmap();
+
+    // Two overlapping views lease disjoint staging slices and commit in drop order.
+    let before = device.0.sync.upload_ring.stats().total_uploads;
+    let Some(mut v1) = queue.write_buffer_with(&buf, 0, sz(16)) else { panic!("v1"); };
+    let Some(mut v2) = queue.write_buffer_with(&buf, 0, sz(16)) else { panic!("v2"); };
+    assert_ne!(v1.as_ptr(), v2.as_ptr());
+    v1.fill(0x11);
+    v2.fill(0x22);
+    assert_eq!(device.0.sync.upload_ring.stats().total_uploads, before + 2);
+    drop(v2);
+    queue.write_buffer(&buf, 4, &[0x33; 4]);
+    assert_ne!(queue.submit(core::iter::empty()).index, 0);
+    assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+    let before_v1_drop = device.0.sync.upload_ring.stats().total_uploads;
+    drop(v1);
+    assert_eq!(device.0.sync.upload_ring.stats().total_uploads, before_v1_drop);
+    assert_eq!(read_span(&buf, 0, 16), [0x11; 16]);
+
+    // Partial write preserves surrounding bytes.
+    let Some(mut partial) = queue.write_buffer_with(&buf, 4, sz(8)) else { panic!("partial"); };
+    partial.fill(0x44);
+    drop(partial);
+    let got = read_span(&buf, 0, 16);
+    assert_eq!((&got[0..4], &got[4..12], &got[12..16]), (&[0x11; 4][..], &[0x44; 8][..], &[0x11; 4][..]));
+
+    // Oversized write (> 1 MiB half-slab threshold) uses a dedicated committed upload buffer.
+    let big_len = 1024 * 1024 + 4;
+    let big = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_big"),
+        size: big_len,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let Some(mut bv) = queue.write_buffer_with(&big, 0, sz(big_len)) else { panic!("big"); };
+    bv[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    bv[big_len as usize - 4..].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    drop(bv);
+    assert_eq!(read_span(&big, 0, 4), [0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(read_span(&big, big_len - 4, 4), [0xCA, 0xFE, 0xBA, 0xBE]);
+
+    // Destroying the target buffer rejects both held-view drop and subsequent creation.
+    let doomed = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_doomed"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    let Some(mut held) = queue.write_buffer_with(&doomed, 0, sz(16)) else { panic!("held"); };
+    held.fill(0x55);
+    doomed.destroy();
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    drop(held);
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&doomed, 0, sz(16)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+
+    // Destroyed device returns None without prematurely flipping is_lost before poll.
+    device.destroy();
+    assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
+    assert!(!device.is_lost());
 }

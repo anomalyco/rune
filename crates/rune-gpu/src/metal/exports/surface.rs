@@ -4,6 +4,7 @@
 #![allow(unsafe_code)]
 
 use core::fmt;
+use core::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use rune_alloc::SmallBuf;
@@ -16,8 +17,10 @@ use crate::types::{
 };
 
 use super::super::queue::MetalQueue;
+use super::super::resource::{BufferRaw, MappedRange};
 use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
+use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
 use super::resources::{Buffer, QueueWriteBufferView, Texture};
 use super::{Adapter, Device};
@@ -56,11 +59,129 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
+        let bytes = size.get();
+        if usize::try_from(bytes).ok().is_none_or(|n| n > isize::MAX as usize)
+            || offset.checked_add(bytes).is_none_or(|end| end > buffer.size())
+        {
             return None;
         }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        let store = &buffer.raw.store;
+        if !store.is_valid() {
+            return None;
+        }
+        let shared = &self.0.0;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return None;
+        }
+        if !Arc::ptr_eq(shared, &buffer.raw.shared) {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: buffer does not belong to this queue's device".into(),
+            );
+            return None;
+        }
+        if buffer.is_mapped_or_pending() {
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+            );
+            return None;
+        }
+        if let Err(err) = check_write_buffer(
+            BufferSide { size: store.size(), usage: buffer.raw.usage },
+            offset,
+            bytes,
+        ) {
+            shared.report(
+                ErrorFilter::Validation,
+                format!(
+                    "Queue::write_buffer_with: invalid write ({err:?}), which wgpu reports as a validation error"
+                ),
+            );
+            return None;
+        }
+        let Some(raw) = BufferRaw::new(shared, bytes, Some("rune metal write_buffer_with")) else {
+            shared.report(
+                ErrorFilter::OutOfMemory,
+                format!(
+                    "Queue::write_buffer_with: Metal could not allocate {bytes}-byte staging buffer"
+                ),
+            );
+            return None;
+        };
+        Some(QueueWriteBufferView::new(self, buffer, offset, Arc::new(raw).range(0..bytes)))
+    }
+
+    pub(super) fn commit_write_buffer_view(
+        &self,
+        buffer: &Buffer,
+        offset: BufferAddress,
+        staging: MappedRange,
+    ) {
+        let MappedRange::Live { at, len, _raw: staging } = staging else {
+            return;
+        };
+        let shared = &self.0.0;
+        if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
+            return;
+        }
+        if buffer.is_mapped_or_pending() {
+            drop(staging);
+            shared.report(
+                ErrorFilter::Validation,
+                "Queue::write_buffer_with: cannot write to a mapped or pending-map buffer".into(),
+            );
+            return;
+        }
+        let store = &buffer.raw.store;
+        if !store.is_valid() {
+            return;
+        }
+        let staging = if offset == 0 && len as u64 == store.size() && !store.pinned() {
+            match store.try_replace_full(shared, staging, || {
+                shared.recording.load(Ordering::Acquire) == 0
+            }) {
+                Ok(()) => return,
+                Err(staging) => staging,
+            }
+        } else {
+            staging
+        };
+        {
+            // SAFETY: `staging` is uniquely owned (not yet published) and `at..at + len` is an
+            // in-bounds range (`len <= isize::MAX`) of its shared Metal buffer storage.
+            let data = unsafe { core::slice::from_raw_parts(at.as_ptr(), len) };
+            let wrote = if store.pinned() {
+                store.write_idle(shared, offset, data)
+            } else {
+                store.write_ahead(shared, offset, data, || {
+                    shared.recording.load(Ordering::Acquire) == 0
+                })
+            };
+            if wrote {
+                return;
+            }
+        }
+        let Some(target) = store.gpu_write() else {
+            return;
+        };
+        shared.upload(
+            "write_buffer",
+            |blit| {
+                // SAFETY: both ranges are in bounds, checked by `check_write_buffer` on creation.
+                unsafe {
+                    blit.copy_from_buffer_to_buffer(
+                        &staging.raw,
+                        0,
+                        &target.raw,
+                        offset as usize,
+                        len,
+                    )
+                }
+            },
+            [staging.clone() as _, target.clone() as _],
+            None,
+        );
     }
 
     pub fn write_texture(

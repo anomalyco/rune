@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use rune_core::sync::Mutex;
+use rune_core::sync::{Mutex, MutexGuard};
 
 use super::Shared;
 use super::resource::BufferRaw;
@@ -59,12 +59,16 @@ struct Slots {
 fn idle(raw: &Arc<BufferRaw>) -> bool { Arc::strong_count(raw) == 1 }
 
 impl Slots {
+    fn record_write(&mut self, range: Range<u64>) {
+        self.writes += 1;
+        if self.log.len() == LOG { self.log.pop_front(); }
+        self.log.push_back((self.writes, range));
+    }
+
     fn write(&mut self, offset: u64, data: &[u8]) {
         let Some(current) = &self.current else { return };
         current.write(offset, data);
-        self.writes += 1;
-        if self.log.len() == LOG { self.log.pop_front(); }
-        self.log.push_back((self.writes, offset..offset + data.len() as u64));
+        self.record_write(offset..offset + data.len() as u64);
     }
 
     /// The disjoint, coalesced byte spans written since a storage holding `held` writes, with
@@ -308,6 +312,67 @@ impl Store {
         {
             slots.copied += copied_bytes;
         }
+        self.finish_swap(shared, slots, next, Some((offset, data)));
+        true
+    }
+
+    /// Installs a caller-filled full-size `staging` buffer directly as this store's current
+    /// storage (replacing an idle slot in place or swapping past an in-use slot when `may_swap`
+    /// allows) with zero copy and no blit encoder. Returns `Err(staging)` when the store is
+    /// invalid, pinned, size-mismatched, or in use while `may_swap` forbids swapping.
+    pub(super) fn try_replace_full(
+        self: &Arc<Self>,
+        shared: &Shared,
+        staging: Arc<BufferRaw>,
+        may_swap: impl FnOnce() -> bool,
+    ) -> Result<(), Arc<BufferRaw>> {
+        if self.pinned() || staging.size != self.size {
+            return Err(staging);
+        }
+        let size = self.size;
+        let mut slots = self.slots.lock();
+        if self.pinned() || slots.current.is_none() {
+            return Err(staging);
+        }
+        if !slots.current.as_ref().is_some_and(idle) {
+            drop(slots);
+            shared.reap();
+            slots = self.slots.lock();
+            if self.pinned() || slots.current.is_none() {
+                return Err(staging);
+            }
+        }
+        let is_idle = slots.current.as_ref().is_some_and(idle);
+        if !is_idle && !may_swap() {
+            return Err(staging);
+        }
+        #[cfg(debug_assertions)]
+        if let Some(current) = &slots.current
+            && let Some(label) = current.raw.label()
+        {
+            staging.raw.set_label(Some(&label));
+        }
+        if is_idle {
+            let old = slots.current.replace(staging);
+            slots.record_write(0..size);
+            // Publish with Release before unlocking `slots` so a pass observing `SWAPS` with Acquire
+            // cannot resolve the replaced storage under the prior counter.
+            SWAPS.fetch_add(1, Ordering::Release);
+            drop(slots);
+            drop(old);
+            return Ok(());
+        }
+        self.finish_swap(shared, slots, staging, None);
+        Ok(())
+    }
+
+    fn finish_swap(
+        self: &Arc<Self>,
+        shared: &Shared,
+        mut slots: MutexGuard<'_, Slots>,
+        next: Arc<BufferRaw>,
+        write: Option<(u64, &[u8])>,
+    ) {
         let held = slots.writes;
         let Some(old) = slots.current.replace(next) else { unreachable!("checked above") };
         slots.spares.push_back((old, held));
@@ -316,7 +381,11 @@ impl Store {
         { slots.last_swap = Some(Instant::now()); }
         let register = !slots.registered;
         if register { slots.registered = true; }
-        slots.write(offset, data);
+        if let Some((offset, data)) = write {
+            slots.write(offset, data);
+        } else {
+            slots.record_write(0..self.size);
+        }
         slots.swaps += 1;
         // Publish with Release before unlocking `slots` so a pass observing `SWAPS` with Acquire
         // cannot resolve the old storage under the new counter or miss the new allocation.
@@ -324,7 +393,6 @@ impl Store {
         drop(slots);
         drop(evicted);
         if register { shared.register_spare_store(self); }
-        true
     }
 
     /// Releases idle spare allocations (`Arc::strong_count == 1`) once `SPARE_IDLE_COOLDOWN`

@@ -655,12 +655,50 @@ impl UploadRing {
         }
         let mut slice = self.alloc_upload_slice(device, data.len() as u64, 4)?;
         slice.copy_from_slice(data);
-        {
-            let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
-            let upcoming = sync.fence.last_submitted().saturating_add(1);
-            ensure_buffer_submittable(dst, upcoming)?;
-            self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, data.len() as u64);
+        self.enqueue_checked_buffer_slice(&sync, dst, offset, slice)
+    }
+
+    /// Commits a caller-filled [`UploadSlice`] into `dst` at drop time without allocating or
+    /// copying for `DEFAULT`/`READBACK` buffers. `UPLOAD`-heap destinations copy directly under
+    /// `host_write_lock` because D3D12 forbids `CopyBufferRegion` into `GENERIC_READ` upload heaps.
+    pub(crate) fn commit_buffer_write_slice(
+        &self,
+        device: &ID3D12Device,
+        sync: &Dx12SyncState,
+        dst: &Dx12Buffer,
+        offset: u64,
+        slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        let size = slice.upload_ref.size;
+        let end = offset
+            .checked_add(size)
+            .ok_or_else(|| Dx12Error::InvalidArgument("write_buffer offset overflow".into()))?;
+        if end > dst.size() {
+            return Err(Dx12Error::InvalidArgument("write_buffer out of bounds".into()));
         }
+        if dst.heap_type == D3D12_HEAP_TYPE_UPLOAD {
+            if dst.mapped_ptr.is_some() {
+                return self.stage_buffer_write(device, dst, offset, &slice);
+            }
+            return Err(Dx12Error::InvalidArgument(
+                "cannot write_buffer into an unmapped UPLOAD buffer".into(),
+            ));
+        }
+        self.enqueue_checked_buffer_slice(sync, dst, offset, slice)
+    }
+
+    fn enqueue_checked_buffer_slice(
+        &self,
+        sync: &Dx12SyncState,
+        dst: &Dx12Buffer,
+        offset: u64,
+        slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        let size = slice.upload_ref.size;
+        let _submit_guard = sync.submit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let upcoming = sync.fence.last_submitted().saturating_add(1);
+        ensure_buffer_submittable(dst, upcoming)?;
+        self.enqueue_staged_buffer_slice(slice, dst.clone(), offset, size);
         Ok(())
     }
 

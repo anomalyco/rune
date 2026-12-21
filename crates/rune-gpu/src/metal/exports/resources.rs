@@ -451,24 +451,53 @@ pub struct QueueWriteBufferView<'a> {
     queue: &'a super::Queue,
     buffer: &'a Buffer,
     offset: BufferAddress,
-    bytes: Vec<u8>,
+    staging: Option<MappedRange>,
 }
 
 impl<'a> QueueWriteBufferView<'a> {
-    pub(super) fn new(queue: &'a super::Queue, buffer: &'a Buffer, offset: BufferAddress, len: usize) -> Self {
-        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+    pub(super) fn new(
+        queue: &'a super::Queue,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        staging: MappedRange,
+    ) -> Self {
+        Self { queue, buffer, offset, staging: Some(staging) }
     }
 }
 impl Deref for QueueWriteBufferView<'_> {
     type Target = [u8];
-    #[inline] fn deref(&self) -> &[u8] { &self.bytes }
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.staging {
+            // SAFETY: `staging` holds the sole `Arc<BufferRaw>` until `Drop`, and `at..at + len`
+            // is an in-bounds range (`len <= isize::MAX`) of shared Metal buffer storage.
+            Some(MappedRange::Live { at, len, .. }) => unsafe {
+                core::slice::from_raw_parts(at.as_ptr(), *len)
+            },
+            Some(MappedRange::Invalid(bytes)) => bytes,
+            None => &[],
+        }
+    }
 }
 impl DerefMut for QueueWriteBufferView<'_> {
-    #[inline] fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.staging {
+            // SAFETY: `staging` holds the sole `Arc<BufferRaw>` until `Drop`, and `&mut self`
+            // grants exclusive access to the in-bounds shared Metal buffer range.
+            Some(MappedRange::Live { at, len, .. }) => unsafe {
+                core::slice::from_raw_parts_mut(at.as_ptr(), *len)
+            },
+            Some(MappedRange::Invalid(bytes)) => bytes,
+            None => &mut [],
+        }
+    }
 }
 impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
-        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+        if let Some(staging) = self.staging.take() {
+            self.queue.commit_write_buffer_view(self.buffer, self.offset, staging);
+        }
     }
 }
 

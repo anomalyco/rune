@@ -65,11 +65,7 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
-            return None;
-        }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        QueueWriteBufferView::new(self, buffer, offset, size)
     }
 
     pub fn write_texture(

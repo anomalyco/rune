@@ -819,3 +819,145 @@ fn unmappable_buffer_map_async_fails_and_mapped_at_creation_rejects_submit() {
     device.poll(PollType::wait_indefinitely()).expect("poll after unmap ok");
     assert!(rune_core::task::block_on(ok_scope.pop()).is_none());
 }
+
+
+#[test]
+fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
+    use crate::types::BufferSize;
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<exports::QueueWriteBufferView<'static>>();
+    let sz = |n: u64| match BufferSize::new(n) {
+        Some(v) => v,
+        None => panic!("expected non-zero BufferSize"),
+    };
+    let Some((device, queue)) = open_metal() else { return };
+    let read_buf = |src: &exports::Buffer| -> Vec<u8> {
+        let rb = device.create_buffer(&BufferDescriptor {
+            label: Some("wbw_rb"),
+            size: src.size(),
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(src, 0, &rb, 0, Some(src.size()));
+        let ok = Arc::new(AtomicBool::new(false));
+        let ok2 = Arc::clone(&ok);
+        enc.map_buffer_on_submit(&rb, MapMode::Read, .., move |res| {
+            ok2.store(res.is_ok(), Ordering::Release);
+        });
+        assert_ne!(queue.submit([enc.finish()]).index, 0);
+        assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+        assert!(ok.load(Ordering::Acquire));
+        let bytes = match rb.slice(..).get_mapped_range() {
+            Ok(view) => view.to_vec(),
+            Err(err) => panic!("readback map failed: {err:?}"),
+        };
+        rb.unmap();
+        bytes
+    };
+
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_buf"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let inv_scope = device.push_error_scope(ErrorFilter::Validation);
+    let invalid = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_invalid"),
+        size: 16,
+        usage: BufferUsages::empty(),
+        mapped_at_creation: false,
+    });
+    assert!(rune_core::task::block_on(inv_scope.pop()).is_some());
+    let clean = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&invalid, 0, sz(4)).is_none());
+    assert!(queue.write_buffer_with(&buf, 12, sz(8)).is_none());
+    assert!(queue.write_buffer_with(&buf, u64::MAX - 3, sz(4)).is_none());
+    assert!(rune_core::task::block_on(clean.pop()).is_none());
+
+    let no_copy = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_no_copy"),
+        size: 16,
+        usage: BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    for (target, off, len) in [(&no_copy, 0, 4), (&buf, 2, 4), (&buf, 0, 2)] {
+        let s = device.push_error_scope(ErrorFilter::Validation);
+        assert!(queue.write_buffer_with(target, off, sz(len)).is_none());
+        assert!(rune_core::task::block_on(s.pop()).is_some());
+    }
+    let mapped = mapped_buf(&device, "wbw_mapped", 16, BufferUsages::COPY_DST);
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&mapped, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    mapped.unmap();
+
+    let oom = device.push_error_scope(ErrorFilter::OutOfMemory);
+    device.0.shared.set_faults(crate::metal::device::fault::BUFFER);
+    assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(oom.pop()).is_some());
+
+    // Overlapping full views stay disjoint; drop-time swap avoids opening a blit encoder.
+    let Some(mut v1) = queue.write_buffer_with(&buf, 0, sz(16)) else { panic!("v1"); };
+    let Some(mut v2) = queue.write_buffer_with(&buf, 0, sz(16)) else { panic!("v2"); };
+    assert_ne!(v1.as_ptr(), v2.as_ptr());
+    v1.fill(0x11);
+    v2.fill(0x22);
+    let blits_before = device.0.shared.blit_encoders.load(Ordering::Acquire);
+    let ptr_before = buf.raw.store.current().map(|r| Arc::as_ptr(&r).addr());
+    drop(v2);
+    queue.write_buffer(&buf, 4, &[0x33; 4]);
+    drop(v1);
+    assert_eq!(device.0.shared.blit_encoders.load(Ordering::Acquire), blits_before);
+    assert!(!buf.raw.store.pinned());
+    assert_ne!(buf.raw.store.current().map(|r| Arc::as_ptr(&r).addr()), ptr_before);
+    assert_eq!(read_buf(&buf), [0x11; 16]);
+
+    // Partial idle write preserves surrounding bytes without opening a blit encoder.
+    let blits_before = device.0.shared.blit_encoders.load(Ordering::Acquire);
+    let Some(mut partial) = queue.write_buffer_with(&buf, 4, sz(8)) else { panic!("partial"); };
+    partial.fill(0x44);
+    drop(partial);
+    assert_eq!(device.0.shared.blit_encoders.load(Ordering::Acquire), blits_before);
+    let got = read_buf(&buf);
+    assert_eq!((&got[0..4], &got[4..12], &got[12..16]), (&[0x11; 4][..], &[0x44; 8][..], &[0x11; 4][..]));
+
+    // While an encoder holds `buf`, drop commits via `Shared::upload` ahead of the encoded copy.
+    let rb = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_busy_rb"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+    enc.copy_buffer_to_buffer(&buf, 0, &rb, 0, Some(16));
+    let Some(mut busy) = queue.write_buffer_with(&buf, 4, sz(4)) else { panic!("busy"); };
+    busy.fill(0x77);
+    drop(busy);
+    enc.map_buffer_on_submit(&rb, MapMode::Read, .., |res| assert!(res.is_ok()));
+    assert_ne!(queue.submit([enc.finish()]).index, 0);
+    assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+    let busy_bytes = match rb.slice(..).get_mapped_range() {
+        Ok(view) => view.to_vec(),
+        Err(err) => panic!("busy map failed: {err:?}"),
+    };
+    rb.unmap();
+    assert_eq!(&busy_bytes[4..8], &[0x77; 4]);
+    assert_eq!((&busy_bytes[0..4], &busy_bytes[8..12], &busy_bytes[12..16]), (&[0x11; 4][..], &[0x44; 4][..], &[0x11; 4][..]));
+
+    // Mapping while a view is held rejects commit on drop; destroyed device returns None.
+    let Some(mut held) = queue.write_buffer_with(&rb, 0, sz(16)) else { panic!("held"); };
+    held.fill(0x55);
+    rb.slice(..).map_async(MapMode::Read, |res| assert!(res.is_ok()));
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    drop(held);
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+    rb.unmap();
+
+    device.destroy();
+    assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
+    assert!(!device.is_lost());
+}
