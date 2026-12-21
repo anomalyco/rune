@@ -402,14 +402,67 @@ fn concurrent_text_systems_set_emoji_family_do_not_disturb_each_other() {
     assert_ne!(ep_wide, ep_cleared, "clearing emoji_family advanced the writer thread's own font_epoch");
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+fn families_covering_range(layout: &crate::BrokenParagraph, range: std::ops::Range<usize>) -> Vec<String> {
+    use rune_font::{FontRef, name_id};
+    let mut out = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            let crate::PositionedItem::GlyphRun(gr) = item else { continue };
+            let r = gr.run().text_range();
+            if r.start < range.end && r.end > range.start {
+                let font = gr.run().font();
+                let name = FontRef::from_index(font.blob.as_ref(), font.index)
+                    .ok()
+                    .and_then(|f| f.name().ok())
+                    .and_then(|names| {
+                        names
+                            .localized_strings(name_id::TYPO_FAMILY)
+                            .english_or_first()
+                            .or_else(|| names.localized_strings(name_id::FAMILY).english_or_first())
+                            .map(|v| v.to_string())
+                    })
+                    .unwrap_or_default();
+                if out.last().is_none_or(|prev| prev != &name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[test]
+fn browser_platform_emoji_fallback_uses_preregistered_face() {
+    use crate::fonts::web_fallback::PLATFORM_FAMILY_NAME as PLATFORM;
+    if !crate::system_fonts_enabled() {
+        return;
+    }
+    let mut ts = TextSystem::with_config(FontConfig::new().bundled_fonts(false).system_fonts(true));
+    assert_eq!(ts.font_state.fallback_emoji_families(), &[PLATFORM][..]);
+    assert!(ts.font_state.fallback_emoji_families_with(false).is_empty());
+    ts.font_state.system_fonts = Some(false);
+    assert!(ts.font_state.fallback_emoji_families().is_empty());
+}
+
 /// Browser-style `"Rune Platform"` fallback routes `Route::Emoji` clusters ahead of monochrome
 /// text faces that map the same base code points, keeps `emoji_family()` / `font_state.emoji` as
-/// `None` and out of `symbol_families`, respects `system_fonts(false)`, and ranks explicit
-/// `emoji_family` and loaded on-demand colour (not monochrome) fallback fonts ahead of it.
+/// `None` and out of `symbol_families`, respects both per-instance `system_fonts(false)` and the
+/// public `set_system_fonts(false)` switch, and ranks explicit `emoji_family` and loaded on-demand
+/// colour (not monochrome) fallback fonts ahead of it.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
 #[test]
 fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precedence() {
     use crate::fonts::on_demand::{LazyFont, LocalOnDemand, OnDemandState};
     use crate::fonts::web_fallback::PLATFORM_FAMILY_NAME as PLATFORM;
+
+    struct RestoreSystemFonts(bool);
+    impl Drop for RestoreSystemFonts {
+        fn drop(&mut self) {
+            crate::set_system_fonts(self.0);
+        }
+    }
 
     if !crate::system_fonts_enabled() {
         return;
@@ -443,10 +496,7 @@ fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precede
     register_test_font(&mut ts, platform.clone());
     assert!(ts.font_state.fallback_emoji_families_with(false).is_empty());
     assert_eq!(ts.font_state.fallback_emoji_families_with(true), &[PLATFORM][..]);
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
-    {
-        ts.font_state.fallbacks.platform_emoji_fallback = true;
-    }
+    ts.font_state.fallbacks.platform_emoji_fallback = true;
     ts.font_state.fallbacks.symbols = true;
     ts.font_state.fallbacks.asked.extend([
         '\u{FE0F}', '\u{2600}', '\u{2764}', '\u{2705}', '\u{274C}', '\u{2B1C}', '\u{1F600}',
@@ -496,7 +546,7 @@ fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precede
         );
     }
 
-    // Disabling system fonts suppresses the platform emoji fallback.
+    // Per-instance disabling suppresses the platform emoji fallback.
     ts.font_state.system_fonts = Some(false);
     assert!(ts.font_state.fallback_emoji_families().is_empty());
     ts.font_state.system_fonts = Some(true);
@@ -547,32 +597,177 @@ fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precede
     ts.font_state.emoji = Some("Sys Emoji");
     assert_eq!(ts.font_state.fallback_emoji_families_with(true), &["Sys Emoji"][..]);
 
-    // Bundled Inter + IBM Plex Mono: U+2764 U+FE0F routes to "Rune Platform", U+2764 stays Inter.
+    // Bundled Inter + IBM Plex Mono (inheriting the process-wide switch): U+2600 U+FE0F /
+    // U+2764 U+FE0F / U+2B1C route to "Rune Platform", U+2600 / U+2764 stay Inter, and
+    // `set_system_fonts(false)` clears `fallback_emoji_families()` and keeps U+2600 U+FE0F on Inter.
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
-    const PLEX: &[u8] = include_bytes!("../../../../rune-text-fonts/assets/IBMPlexMono-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
     let mut bundled = TextSystem::with_config(
         FontConfig::new()
             .bundled_fonts(false)
-            .system_fonts(true)
             .with_font(INTER.to_vec())
             .with_font(PLEX.to_vec())
             .families("Inter", "IBM Plex Mono"),
     );
     register_test_font(&mut bundled, platform);
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
-    {
-        bundled.font_state.fallbacks.platform_emoji_fallback = true;
-    }
+    bundled.font_state.fallbacks.platform_emoji_fallback = true;
     bundled.font_state.fallbacks.symbols = true;
-    bundled.font_state.fallbacks.asked.extend(['\u{FE0F}', '\u{2764}']);
-    let (b_emoji, _, _) = glyph_signature(&mut bundled, "\u{2764}\u{FE0F}", &[], style);
+    bundled.font_state.fallbacks.asked.extend(['\u{FE0F}', '\u{2600}', '\u{2764}', '\u{2B1C}', '\u{274C}']);
+    assert_eq!(bundled.font_state.fallback_emoji_families(), &[PLATFORM][..]);
+    for sample in ["\u{2600}\u{FE0F}", "\u{2764}\u{FE0F}", "\u{2B1C}"] {
+        let (b_emoji, _, _) = glyph_signature(&mut bundled, sample, &[], style);
+        assert!(
+            b_emoji.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
+                && !b_emoji.iter().any(|(fam, _)| fam == "Inter"),
+            "bundled Inter {sample:?} must route to {PLATFORM}: {b_emoji:?}"
+        );
+    }
+    let (b_cross, _, _) = glyph_signature(&mut bundled, "\u{274C}", &[], style.mono());
     assert!(
-        b_emoji.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
-            && !b_emoji.iter().any(|(fam, _)| fam == "Inter"),
-        "bundled Inter U+2764 U+FE0F must route to {PLATFORM}: {b_emoji:?}"
+        b_cross.iter().any(|(fam, gid)| fam == PLATFORM && *gid != 0)
+            && !b_cross.iter().any(|(fam, _)| fam == "IBM Plex Mono"),
+        "bundled IBM Plex Mono U+274C must route to {PLATFORM}: {b_cross:?}"
     );
-    let (b_text, _, _) = glyph_signature(&mut bundled, "\u{2764}", &[], style);
-    assert!(b_text.iter().all(|(fam, gid)| fam == "Inter" && *gid != 0), "{b_text:?}");
-    let (b_mono, _, _) = glyph_signature(&mut bundled, "abc", &[], style.mono());
-    assert!(b_mono.iter().all(|(fam, gid)| fam == "IBM Plex Mono" && *gid != 0), "{b_mono:?}");
+    for sample in ["\u{2600}", "\u{2764}"] {
+        let (b_text, _, _) = glyph_signature(&mut bundled, sample, &[], style);
+        assert!(b_text.iter().all(|(fam, gid)| fam == "Inter" && *gid != 0), "{sample:?}: {b_text:?}");
+    }
+    {
+        let _restore = RestoreSystemFonts(crate::system_fonts_enabled());
+        crate::set_system_fonts(false);
+        bundled.drop_shaped();
+        assert!(bundled.font_state.fallback_emoji_families().is_empty());
+        let (sun_off, _, _) = glyph_signature(&mut bundled, "\u{2600}\u{FE0F}", &[], style);
+        assert!(
+            sun_off.iter().all(|(fam, _)| fam == "Inter") && sun_off.iter().any(|(_, gid)| *gid != 0),
+            "U+2600 U+FE0F must stay on Inter when set_system_fonts(false): {sun_off:?}"
+        );
+        let (cross_off, _, _) = glyph_signature(&mut bundled, "\u{274C}", &[], style.mono());
+        assert!(
+            cross_off.iter().all(|(fam, _)| fam == "IBM Plex Mono")
+                && cross_off.iter().any(|(_, gid)| *gid != 0),
+            "U+274C must stay on IBM Plex Mono when set_system_fonts(false): {cross_off:?}"
+        );
+    }
+    assert_eq!(bundled.font_state.fallback_emoji_families(), &[PLATFORM][..]);
+}
+
+/// Inline `SpanFamily::Named` colour fonts outrank `"Rune Platform"`, inline named monochrome
+/// base stacks remain intact behind the emoji fallback, and coalesced adjacent emoji split at
+/// sans/mono and `SpanFamily::Named` grapheme boundaries without splitting mid-grapheme.
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
+#[test]
+fn route_emoji_preserves_inline_named_span_color_and_splits_family_boundaries() {
+    use crate::fonts::web_fallback::PLATFORM_FAMILY_NAME as PLATFORM;
+
+    if !crate::system_fonts_enabled() {
+        return;
+    }
+
+    let mock_sans = make_test_font("Mock Sans", &[' ', 'a', '\u{2600}', '\u{274C}'], false);
+    let mock_mono = make_test_font("Mock Mono", &[' ', 'a', '\u{2600}', '\u{274C}'], false);
+    let span_color = make_test_font("Span Color Emoji", &['\u{2600}', '\u{274C}'], true);
+    let sans_color = make_test_font("Sans Color Emoji", &['\u{2600}', '\u{274C}'], true);
+    let mono_color = make_test_font("Mono Color Emoji", &['\u{2600}', '\u{274C}'], true);
+    let sys_other = make_test_font("Sys Other Emoji", &['\u{1F600}'], true);
+    let platform = make_test_font(PLATFORM, &['\u{2600}', '\u{274C}', '\u{1F600}'], false);
+    let style = TextStyle::new(16.0, 400.0);
+
+    let mut ts = TextSystem::with_config(
+        FontConfig::new()
+            .bundled_fonts(false)
+            .system_fonts(true)
+            .with_font(mock_sans)
+            .with_font(mock_mono)
+            .with_font(span_color)
+            .with_font(sans_color)
+            .with_font(mono_color)
+            .with_font(sys_other)
+            .families("Mock Sans", "Mock Mono"),
+    );
+    register_test_font(&mut ts, platform);
+    ts.font_state.fallbacks.platform_emoji_fallback = true;
+    ts.font_state.fallbacks.symbols = true;
+    ts.font_state.fallbacks.asked.extend(['\u{FE0F}', '\u{2600}', '\u{274C}', '\u{1F600}']);
+
+    // Inline `SpanFamily::Named` colour font outranks both leading monochrome "Mock Sans" and
+    // "Rune Platform", while an unstyled emoji in the same paragraph still uses "Rune Platform".
+    let text = "a \u{2600}\u{FE0F} \u{274C}";
+    let sun_start = "a ".len();
+    let sun_end = sun_start + "\u{2600}\u{FE0F}".len();
+    let cross_start = sun_end + " ".len();
+    let cross_end = cross_start + "\u{274C}".len();
+    let span_styles = [SpanStyle::new(sun_start, sun_end).family("Mock Sans, \"Span Color Emoji\"")];
+    let layout = ts.layout_rich_styled(
+        text,
+        &[],
+        &span_styles,
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&layout, sun_start..sun_end), ["Span Color Emoji"]);
+    assert_eq!(families_covering_range(&layout, cross_start..cross_end), [PLATFORM]);
+
+    // Adjacent sans + `SpanFamily::Named` emoji (no space) split at the boundary.
+    let adj = "\u{2600}\u{FE0F}\u{274C}";
+    let mid = "\u{2600}\u{FE0F}".len();
+    let adj_span_styles = [SpanStyle::new(mid, adj.len()).family("Span Color Emoji")];
+    let adj_span_layout = ts.layout_rich_styled(
+        adj,
+        &[],
+        &adj_span_styles,
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&adj_span_layout, 0..mid), [PLATFORM]);
+    assert_eq!(families_covering_range(&adj_span_layout, mid..adj.len()), ["Span Color Emoji"]);
+
+    // Adjacent sans + mono emoji (no space) split at the boundary instead of forcing mono on both.
+    ts.apply_families("Mock Sans, \"Sans Color Emoji\"", "Mock Mono, \"Mono Color Emoji\"");
+    let adj_mono_spans = [Span::new(mid, adj.len()).mono()];
+    let adj_mono_layout = ts.layout_rich_styled(
+        adj,
+        &adj_mono_spans,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&adj_mono_layout, 0..mid), ["Sans Color Emoji"]);
+    assert_eq!(families_covering_range(&adj_mono_layout, mid..adj.len()), ["Mono Color Emoji"]);
+
+    // A mid-grapheme mono span cut inside U+2600 U+FE0F is ignored so the cluster stays intact.
+    let sun = "\u{2600}\u{FE0F}";
+    let mid_cut_spans = [Span::new("\u{2600}".len(), sun.len()).mono()];
+    let mid_cut_layout = ts.layout_rich_styled(
+        sun,
+        &mid_cut_spans,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&mid_cut_layout, 0..sun.len()), ["Sans Color Emoji"]);
+
+    // When the fallback emoji family lacks a glyph inside a monochrome named span, fallback keeps
+    // the span's own base family ("Mock Mono") instead of dropping back to paragraph "Mock Sans".
+    ts.apply_families("Mock Sans", "Mock Mono");
+    ts.font_state.emoji = Some("Sys Other Emoji");
+    let mono_named = [SpanStyle::new(0, sun.len()).family("Mock Mono")];
+    let mono_named_layout = ts.layout_rich_styled(
+        sun,
+        &[],
+        &mono_named,
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&mono_named_layout, 0..sun.len()), ["Mock Mono"]);
 }

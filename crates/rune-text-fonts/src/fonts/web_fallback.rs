@@ -247,6 +247,27 @@ impl PlatformFamilyScope {
     }
 }
 
+/// Base family stack and selected colour-font prefix for one routed `Route::Emoji` slice in
+/// [`build_platform_family_scope`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+pub enum EmojiScopeStack<'a> {
+    /// Paragraph base stack (`sans`, monospace when `mono_style` is `true`).
+    Base,
+    /// Inline monospace span stack (`mono`).
+    Mono,
+    /// Inline `SpanStyle::family` entry `span_families[span_idx]` with its own selected
+    /// colour-font prefix (`is_mono` marks `SpanFamily::Mono` / `SpanFamily::SystemMono`).
+    Span { span_idx: usize, is_mono: bool, selected: &'a [String] },
+}
+
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+fn stack_is_mono(stack: &[FontFamilyName<'_>]) -> bool {
+    stack.iter().any(|f| {
+        matches!(f, FontFamilyName::Generic(GenericFamily::Monospace | GenericFamily::UiMonospace))
+    })
+}
+
 #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
 fn format_emoji_css_family_stack(
     base: &[FontFamilyName<'_>],
@@ -266,20 +287,20 @@ fn format_emoji_css_family_stack(
 }
 
 /// Builds a [`PlatformFamilyScope`] mapping byte ranges of `text` to their browser CSS
-/// `font-family` stacks. Appends overrides for `routed_emoji` `(range, is_mono_span)` entries
-/// last so `Route::Emoji` slices prepend `preferred_emoji`, any `selected_color` prefix, and
-/// CSS generic `emoji` ahead of the base text stack (preventing `document.fonts` text faces
-/// from drawing default-emoji glyphs monochrome on Canvas 2D).
+/// `font-family` stacks. Appends overrides for `routed_emoji` `(range, target)` entries last so
+/// `Route::Emoji` slices prepend `preferred_emoji`, the slice's `selected_color` prefix, and CSS
+/// generic `emoji` ahead of its own base stack (preventing `document.fonts` text faces from
+/// drawing default-emoji glyphs monochrome on Canvas 2D while preserving inline span families).
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
-pub fn build_platform_family_scope<S: AsRef<[FontFamilyName<'static>]>>(
+pub fn build_platform_family_scope<'a, S: AsRef<[FontFamilyName<'static>]>>(
     text: &str,
     sans: &[FontFamilyName<'_>],
     mono: &[FontFamilyName<'_>],
     mono_style: bool,
     spans: &[rune_text_types::Span],
     span_families: &[(Range<usize>, S)],
-    routed_emoji: impl IntoIterator<Item = (Range<usize>, bool)>,
+    routed_emoji: impl IntoIterator<Item = (Range<usize>, EmojiScopeStack<'a>)>,
     preferred_emoji: Option<&str>,
     selected_emoji_sans: &[String],
     selected_emoji_mono: &[String],
@@ -302,30 +323,19 @@ pub fn build_platform_family_scope<S: AsRef<[FontFamilyName<'static>]>>(
     }
     for (range, stack) in span_families {
         let stack = stack.as_ref();
-        let is_mono = stack.iter().any(|f| {
-            matches!(
-                f,
-                FontFamilyName::Generic(GenericFamily::Monospace | GenericFamily::UiMonospace)
-            )
-        });
-        overrides.push((range.clone(), format_css_family_stack(stack, is_mono)));
+        overrides.push((range.clone(), format_css_family_stack(stack, stack_is_mono(stack))));
     }
     let mut emoji_sans_css: Option<String> = None;
     let mut emoji_mono_css: Option<String> = None;
-    for (range, is_mono_span) in routed_emoji {
+    let mut emoji_span_css: Vec<(usize, String)> = Vec::new();
+    for (range, target) in routed_emoji {
         let start = range.start.min(text.len());
         let end = range.end.min(text.len());
         if start >= end {
             continue;
         }
-        let css = if is_mono_span {
-            emoji_mono_css
-                .get_or_insert_with(|| {
-                    format_emoji_css_family_stack(mono, true, preferred_emoji, selected_emoji_mono)
-                })
-                .clone()
-        } else {
-            emoji_sans_css
+        let css = match target {
+            EmojiScopeStack::Base => emoji_sans_css
                 .get_or_insert_with(|| {
                     format_emoji_css_family_stack(
                         sans,
@@ -334,7 +344,30 @@ pub fn build_platform_family_scope<S: AsRef<[FontFamilyName<'static>]>>(
                         selected_emoji_sans,
                     )
                 })
-                .clone()
+                .clone(),
+            EmojiScopeStack::Mono => emoji_mono_css
+                .get_or_insert_with(|| {
+                    format_emoji_css_family_stack(mono, true, preferred_emoji, selected_emoji_mono)
+                })
+                .clone(),
+            EmojiScopeStack::Span { span_idx, is_mono, selected } => {
+                if let Some((_, cached)) = emoji_span_css.iter().find(|(i, _)| *i == span_idx) {
+                    cached.clone()
+                } else {
+                    let Some((_, span_stack)) = span_families.get(span_idx) else {
+                        continue;
+                    };
+                    let span_stack = span_stack.as_ref();
+                    let formatted = format_emoji_css_family_stack(
+                        span_stack,
+                        is_mono || stack_is_mono(span_stack),
+                        preferred_emoji,
+                        selected,
+                    );
+                    emoji_span_css.push((span_idx, formatted.clone()));
+                    formatted
+                }
+            }
         };
         overrides.push((start..end, css));
     }
@@ -345,14 +378,14 @@ pub fn build_platform_family_scope<S: AsRef<[FontFamilyName<'static>]>>(
 /// including `Route::Emoji` overrides constructed by [`build_platform_family_scope`].
 #[allow(clippy::too_many_arguments)]
 #[cfg_attr(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")), allow(unused_variables))]
-pub fn with_platform_family_scope_routed<R, S: AsRef<[FontFamilyName<'static>]>>(
+pub fn with_platform_family_scope_routed<'a, R, S: AsRef<[FontFamilyName<'static>]>>(
     text: &str,
     sans: &[FontFamilyName<'_>],
     mono: &[FontFamilyName<'_>],
     mono_style: bool,
     spans: &[rune_text_types::Span],
     span_families: &[(Range<usize>, S)],
-    routed_emoji: impl IntoIterator<Item = (Range<usize>, bool)>,
+    routed_emoji: impl IntoIterator<Item = (Range<usize>, EmojiScopeStack<'a>)>,
     preferred_emoji: Option<&str>,
     selected_emoji_sans: &[String],
     selected_emoji_mono: &[String],
@@ -392,7 +425,17 @@ pub fn with_platform_family_scope<R, S: AsRef<[FontFamilyName<'static>]>>(
     f: impl FnOnce() -> R,
 ) -> R {
     with_platform_family_scope_routed(
-        text, sans, mono, mono_style, spans, span_families, std::iter::empty(), None, &[], &[], f,
+        text,
+        sans,
+        mono,
+        mono_style,
+        spans,
+        span_families,
+        std::iter::empty::<(Range<usize>, EmojiScopeStack<'static>)>(),
+        None,
+        &[],
+        &[],
+        f,
     )
 }
 

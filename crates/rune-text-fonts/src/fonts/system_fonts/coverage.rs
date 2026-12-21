@@ -174,8 +174,7 @@ impl FontState {
     /// `FamilyId`s of colour fonts explicitly selected by name in the active stack for `family`
     /// (or the mono-span stack when `mono_span` is true) plus loaded on-demand fallback colour
     /// fonts, in shaping order and excluding `symbol_families`, `math`, and `mono_scripts`.
-    fn selected_color_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
-        use rune_core::tok::Family;
+    fn selected_color_family_ids_inner(&mut self, slot: (&str, &str), named: Option<&str>, mono: bool) -> Vec<FamilyId> {
         let mut candidates = Vec::new();
         let system = self.system_mono.as_deref().unwrap_or_default();
         let on_demand = self.on_demand_fallback_families();
@@ -188,8 +187,7 @@ impl FontState {
             });
             push_named_ids(collection, aliases, names, &mut candidates);
         };
-        let mono = mono_span || matches!(family, Family::Mono | Family::SystemMono);
-        if !mono_span && let Family::Named(list) = family {
+        if let Some(list) = named {
             push_named_only(named_list(list, system));
         }
         let primary = if mono { slot.1 } else { slot.0 };
@@ -197,6 +195,34 @@ impl FontState {
         push_named_ids(collection, aliases, on_demand.iter().map(String::as_str), &mut candidates);
         candidates.retain(|&id| self.is_color_family(id));
         candidates
+    }
+
+    fn selected_color_family_ids(&mut self, slot: (&str, &str), family: rune_core::tok::Family, mono_span: bool) -> Vec<FamilyId> {
+        use rune_core::tok::Family;
+        let mono = mono_span || matches!(family, Family::Mono | Family::SystemMono);
+        let named = match family {
+            Family::Named(list) if !mono_span => Some(list),
+            _ => None,
+        };
+        self.selected_color_family_ids_inner(slot, named, mono)
+    }
+
+    /// Family names of colour fonts explicitly selected by an inline [`rune_text_types::SpanFamily`]
+    /// (plus its slot fallback and loaded on-demand fallback colour fonts), in shaping order.
+    pub fn selected_color_family_names_for_span(
+        &mut self,
+        slot: (&str, &str),
+        family: &rune_text_types::SpanFamily,
+    ) -> Vec<String> {
+        let (named, mono) = match family {
+            rune_text_types::SpanFamily::Sans => (None, false),
+            rune_text_types::SpanFamily::Mono | rune_text_types::SpanFamily::SystemMono => (None, true),
+            rune_text_types::SpanFamily::Named(list) => (Some(list.as_str()), false),
+        };
+        self.selected_color_family_ids_inner(slot, named, mono)
+            .into_iter()
+            .filter_map(|id| self.fonts.family_name(id).map(|s| s.to_string()))
+            .collect()
     }
 
     /// Target-independent resolver for [`Self::fallback_emoji_families`].
