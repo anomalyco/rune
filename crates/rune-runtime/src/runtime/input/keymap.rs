@@ -5,6 +5,7 @@
 //! (`self.clock`, exposed via `poll_wake_deadline_with` -> `Runtime::wake_deadline()`) with
 //! `Attempt`-fenced state transitions in [`ChordMachine`] and zero `Instant::now` calls.
 
+use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::el::{KeymapSnapshot, KeymapTxOp};
@@ -45,6 +46,8 @@ use super::*;
     last_read_mask: u8,
     last_view_snapshot: Option<Rc<KeymapSnapshot>>,
     cx_cell: Rc<KeymapCxCell>,
+    scratch_chain: Cell<Vec<usize>>,
+    scratch_aux_chain: Cell<Vec<usize>>,
 }
 
 impl Default for KeymapRuntime {
@@ -65,6 +68,8 @@ impl KeymapRuntime {
             last_read_mask: 0,
             last_view_snapshot: None,
             cx_cell: Rc::new(KeymapCxCell::default()),
+            scratch_chain: Cell::new(Vec::new()),
+            scratch_aux_chain: Cell::new(Vec::new()),
         }
     }
 
@@ -118,6 +123,67 @@ impl KeymapRuntime {
     #[inline]
     #[doc(hidden)] pub fn pending_sequence(&self) -> Option<KeySequence> {
         self.machine.pending_sequence()
+    }
+}
+
+/// Inline capacity for non-empty `KeyContext` references along a focus chain before spilling to a
+/// temporary `Vec`.
+const INLINE_CONTEXT_LAYERS: usize = 16;
+
+/// Upper bound on retained capacity for pooled focus-chain scratch buffers.
+const MAX_SCRATCH_CHAIN_CAP: usize = 256;
+
+/// Empty sentinel initializing `ContextLayers::inline` without `unsafe` or `Option` wrapping so
+/// `as_slice` returns `&[&KeyContext]` directly for `Keymap::match_strokes_scoped`.
+static EMPTY_KEY_CONTEXT: KeyContext = KeyContext::new();
+
+struct ContextLayers<'a> {
+    inline: [&'a KeyContext; INLINE_CONTEXT_LAYERS],
+    len: usize,
+    overflow: Vec<&'a KeyContext>,
+}
+
+impl<'a> ContextLayers<'a> {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            inline: [&EMPTY_KEY_CONTEXT; INLINE_CONTEXT_LAYERS],
+            len: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    fn push(&mut self, ctx: &'a KeyContext) {
+        if !self.overflow.is_empty() {
+            self.overflow.push(ctx);
+            return;
+        }
+        if self.len < INLINE_CONTEXT_LAYERS {
+            self.inline[self.len] = ctx;
+            self.len += 1;
+            return;
+        }
+        self.overflow.reserve(INLINE_CONTEXT_LAYERS + 4);
+        self.overflow.extend_from_slice(&self.inline);
+        self.overflow.push(ctx);
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[&'a KeyContext] {
+        if self.overflow.is_empty() {
+            &self.inline[..self.len]
+        } else {
+            &self.overflow
+        }
+    }
+
+    #[inline]
+    fn reverse(&mut self) {
+        if self.overflow.is_empty() {
+            self.inline[..self.len].reverse();
+        } else {
+            self.overflow.reverse();
+        }
     }
 }
 
@@ -387,11 +453,17 @@ impl RuntimeCore {
     /// Active focus chain ordered **innermost-to-root**, bounded by modal/inert reachability and
     /// `layer_scope`.
     #[doc(hidden)] pub fn keymap_focus_chain(&self, layer_scope: Option<usize>) -> Vec<usize> {
+        let mut chain = Vec::new();
+        self.fill_keymap_focus_chain(layer_scope, &mut chain);
+        chain
+    }
+
+    fn fill_keymap_focus_chain(&self, layer_scope: Option<usize>, chain: &mut Vec<usize>) {
+        chain.clear();
         let len = self.tree.nodes.len();
         let layer_scope = layer_scope.filter(|&l| l < len);
-        let Some(start) = self.keymap_chain_start() else { return Vec::new() };
+        let Some(start) = self.keymap_chain_start() else { return };
         let modal = self.active_modal_boundary(start);
-        let mut chain = Vec::new();
         let mut cur = Some(start);
         while let Some(j) = cur {
             if j >= len
@@ -406,17 +478,16 @@ impl RuntimeCore {
             chain.push(j);
             cur = self.tree.get_node(j).and_then(|n| n.parent());
         }
-        chain
     }
 
     /// Ancestor chain ordered **innermost-to-root** for [`ActionScope::WindowFallback`] dispatch,
     /// crossing active modal and `El::key_layer` boundaries within this window up to `app_root`
     /// while still stopping at explicit `El::inert`, exiting, out-of-bounds, or cyclic links.
-    fn keymap_window_fallback_chain(&self) -> Vec<usize> {
+    fn fill_keymap_window_fallback_chain(&self, chain: &mut Vec<usize>) {
+        chain.clear();
         let len = self.tree.nodes.len();
-        let Some(start) = self.keymap_chain_start() else { return Vec::new() };
+        let Some(start) = self.keymap_chain_start() else { return };
         let app_root = self.app_root();
-        let mut chain = Vec::new();
         let mut cur = Some(start);
         while let Some(j) = cur {
             if j >= len
@@ -439,23 +510,50 @@ impl RuntimeCore {
         {
             chain.push(app_root);
         }
-        chain
     }
 
-    fn keymap_chain_for_scope(&self, layer_scope: Option<usize>, scope: ActionScope) -> Vec<usize> {
+    fn fill_keymap_chain_for_scope(
+        &self,
+        layer_scope: Option<usize>,
+        scope: ActionScope,
+        chain: &mut Vec<usize>,
+    ) {
         match scope {
-            ActionScope::FocusLocal => self.keymap_focus_chain(layer_scope),
-            ActionScope::WindowFallback => self.keymap_window_fallback_chain(),
+            ActionScope::FocusLocal => self.fill_keymap_focus_chain(layer_scope, chain),
+            ActionScope::WindowFallback => self.fill_keymap_window_fallback_chain(chain),
         }
     }
 
-    /// Collects `(resolved_context, root_to_leaf_layers)` for `chain` (innermost-to-root).
-    fn resolve_chain_contexts(&self, chain: &[usize]) -> (KeyContext, Vec<KeyContext>) {
-        let mut inner_to_root: Vec<&KeyContext> = Vec::with_capacity(chain.len());
+    fn take_keymap_chain(&self, layer_scope: Option<usize>, scope: ActionScope) -> Vec<usize> {
+        let primary = self.kbd.keymap.scratch_chain.take();
+        let mut chain = if primary.capacity() > 0 {
+            primary
+        } else {
+            self.kbd.keymap.scratch_aux_chain.take()
+        };
+        self.fill_keymap_chain_for_scope(layer_scope, scope, &mut chain);
+        chain
+    }
+
+    fn return_keymap_chain(&self, mut chain: Vec<usize>) {
+        if chain.capacity() == 0 {
+            return;
+        }
+        chain.clear();
+        if chain.capacity() > MAX_SCRATCH_CHAIN_CAP {
+            chain.shrink_to(MAX_SCRATCH_CHAIN_CAP);
+        }
+        let prev = self.kbd.keymap.scratch_chain.replace(chain);
+        if prev.capacity() > 0 {
+            self.kbd.keymap.scratch_aux_chain.set(prev);
+        }
+    }
+
+    fn collect_chain_contexts<'a>(&'a self, chain: &[usize], out: &mut ContextLayers<'a>) {
         if let Some((_, entries)) = self.virtual_keymaps_for_chain(chain) {
             for entry in entries {
                 if !entry.spec.context.is_empty() {
-                    inner_to_root.push(&entry.spec.context);
+                    out.push(&entry.spec.context);
                 }
             }
         }
@@ -467,11 +565,23 @@ impl RuntimeCore {
                 .map(|k| &k.context)
                 .filter(|c| !c.is_empty())
             {
-                inner_to_root.push(ctx);
+                out.push(ctx);
             }
         }
-        let resolved = KeyContext::resolve(inner_to_root.iter().copied());
-        let root_to_leaf: Vec<KeyContext> = inner_to_root.into_iter().rev().cloned().collect();
+    }
+
+    fn resolve_chain_context(&self, chain: &[usize]) -> KeyContext {
+        let mut layers = ContextLayers::new();
+        self.collect_chain_contexts(chain, &mut layers);
+        KeyContext::resolve(layers.as_slice().iter().copied())
+    }
+
+    /// Collects `(resolved_context, root_to_leaf_layers)` for `chain` (innermost-to-root).
+    fn resolve_chain_contexts(&self, chain: &[usize]) -> (KeyContext, Vec<KeyContext>) {
+        let mut layers = ContextLayers::new();
+        self.collect_chain_contexts(chain, &mut layers);
+        let resolved = KeyContext::resolve(layers.as_slice().iter().copied());
+        let root_to_leaf = layers.as_slice().iter().rev().copied().cloned().collect();
         (resolved, root_to_leaf)
     }
 
@@ -480,8 +590,9 @@ impl RuntimeCore {
         layer_scope: Option<usize>,
         scope: ActionScope,
     ) -> PendingScope {
-        let chain = self.keymap_chain_for_scope(layer_scope, scope);
-        let (context, _) = self.resolve_chain_contexts(&chain);
+        let chain = self.take_keymap_chain(layer_scope, scope);
+        let context = self.resolve_chain_context(&chain);
+        self.return_keymap_chain(chain);
         PendingScope {
             focus_gen: self.kbd.focus_gen,
             focus_path: self.kbd.focus.owned(),
@@ -498,8 +609,10 @@ impl RuntimeCore {
 
     /// Resolves the active focus [`KeyContext`] (innermost-to-root).
     #[doc(hidden)] pub fn active_key_context(&self) -> KeyContext {
-        let chain = self.keymap_focus_chain(self.active_layer_scope());
-        self.resolve_chain_contexts(&chain).0
+        let chain = self.take_keymap_chain(self.active_layer_scope(), ActionScope::FocusLocal);
+        let context = self.resolve_chain_context(&chain);
+        self.return_keymap_chain(chain);
+        context
     }
 
     /// Whether an enabled element on the active focus chain registers an action handler for `id`.
@@ -507,28 +620,30 @@ impl RuntimeCore {
         if id.is_empty() || (!self.kbd.keymap.tree_has_keymap && !self.has_virtual_keymap()) {
             return false;
         }
-        let chain = self.keymap_focus_chain(self.active_layer_scope());
-        if let Some((vl, entries)) = self.virtual_keymaps_for_chain(&chain)
-            && !self.node_disabled(vl)
-            && entries.iter().any(|e| !e.aria_disabled && e.spec.handler_for(id).is_some())
-        {
-            return true;
-        }
-        chain.into_iter().any(|j| {
-            !self.node_disabled(j)
-                && self.tree.nodes
-                    .get(j)
-                    .and_then(|n| n.handlers.get())
-                    .and_then(|h| h.keymap.as_deref())
-                    .is_some_and(|k| k.handler_for(id).is_some())
-        })
+        let chain = self.take_keymap_chain(self.active_layer_scope(), ActionScope::FocusLocal);
+        let found = self
+            .virtual_keymaps_for_chain(&chain)
+            .is_some_and(|(vl, entries)| {
+                !self.node_disabled(vl)
+                    && entries.iter().any(|e| !e.aria_disabled && e.spec.handler_for(id).is_some())
+            })
+            || chain.iter().copied().any(|j| {
+                !self.node_disabled(j)
+                    && self.tree.nodes
+                        .get(j)
+                        .and_then(|n| n.handlers.get())
+                        .and_then(|h| h.keymap.as_deref())
+                        .is_some_and(|k| k.handler_for(id).is_some())
+            });
+        self.return_keymap_chain(chain);
+        found
     }
 
     fn build_keymap_snapshot(&self, layer_scope: Option<usize>) -> Option<Rc<KeymapSnapshot>> {
         if !self.kbd.keymap.is_engaged() {
             return None;
         }
-        let chain = self.keymap_focus_chain(layer_scope);
+        let chain = self.take_keymap_chain(layer_scope, ActionScope::FocusLocal);
         let (context, layers) = self.resolve_chain_contexts(&chain);
         let mut available_actions: Vec<String> = Vec::new();
         if let Some((vl, entries)) = self.virtual_keymaps_for_chain(&chain)
@@ -550,6 +665,7 @@ impl RuntimeCore {
                 }
             }
         }
+        self.return_keymap_chain(chain);
         rune_core::sort::small_sort_unstable_by(&mut available_actions, |a, b| a < b);
         available_actions.dedup();
         Some(Rc::new(KeymapSnapshot {
