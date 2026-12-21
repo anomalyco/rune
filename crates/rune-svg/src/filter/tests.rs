@@ -248,7 +248,8 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
     assert!(st2.step(&mut b2).is_err());
     assert_eq!(b2.live_alloc_bytes, 0);
 
-    // 4. FilterExecState::step releases blurred plane when final LinearRgb->sRGB charge fails.
+    // 4. LinearRgb GaussianBlur converts to sRGB in place (3 planes: lin + buf + tmp),
+    // succeeding at 3 planes and leaking nothing when the 3rd plane charge fails.
     let plan_blur = empty_plan(vec![FilterPrim {
         kind: FilterPrimKind::GaussianBlur {
             input: FilterInput::SourceGraphic,
@@ -258,18 +259,43 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
         result: None,
         interp: ColorInterp::LinearRgb,
     }]);
+    let blur_px = [0u8, 0, 0, 0, 255, 0, 0, 0, 50, 100, 25, 128, 200, 80, 240, 255].repeat(4);
+    let blur_src = Pixmap::from_premul_vec(4, 4, blur_px).unwrap();
+    let mut ref_b = CompileBudget::root();
+    let ref_lin = ops::srgb_to_linear_pixmap(&blur_src).unwrap();
+    let ref_blur = blur::gaussian_blur(&ref_lin, 1.0, 1.0, &mut ref_b).unwrap();
+    let expected_blur = ops::linear_to_srgb_pixmap(&ref_blur).unwrap();
+    let blur_cap = plane * 3;
+    let blur_churn = blur_cap * 4;
     let mut b3 = CompileBudget::root();
-    b3.max_alloc_bytes = plane * 3;
-    // Allow lin + buf + tmp (3 * plane), fail on the 4th plane charge (srgb conversion).
-    b3.alloc_bytes_used = b3.max_alloc_bytes * 4 - plane * 3;
-    let st3 = Box::new(FilterExecState::new(
-        src.clone(),
+    b3.max_alloc_bytes = blur_cap;
+    // Allow exactly lin + buf + tmp (3 * plane); row_acc falls back and sRGB converts in place.
+    b3.alloc_bytes_used = blur_churn - plane * 3;
+    let mut st3 = Box::new(FilterExecState::new(
+        blur_src,
         &plan_blur,
         Transform::IDENTITY,
         [4.0, 4.0],
     ));
-    assert!(st3.step(&mut b3).is_err());
-    assert_eq!(b3.live_alloc_bytes, 0);
+    assert!(matches!(st3.step_inner(&mut b3), Ok(None)));
+    assert_eq!((st3.extra_live_bytes, b3.live_alloc_bytes), (plane, plane));
+    assert_eq!((b3.peak_alloc_bytes, b3.alloc_bytes_used), (blur_cap, blur_churn));
+    assert_eq!(st3.step(&mut b3).unwrap().ok(), Some(expected_blur));
+    assert_eq!((b3.live_alloc_bytes, b3.alloc_bytes_used), (0, blur_churn));
+
+    let mut b3_fail = CompileBudget::root();
+    b3_fail.max_alloc_bytes = blur_cap;
+    // Allow lin + buf (2 * plane), failing on the 3rd plane charge (blur tmp) with zero leak.
+    b3_fail.alloc_bytes_used = blur_churn - plane * 2;
+    let mut st3_fail = FilterExecState::new(
+        src.clone(),
+        &plan_blur,
+        Transform::IDENTITY,
+        [4.0, 4.0],
+    );
+    assert!(st3_fail.step_inner(&mut b3_fail).is_err());
+    assert_eq!((st3_fail.extra_live_bytes, b3_fail.live_alloc_bytes), (0, 0));
+    assert_eq!((b3_fail.peak_alloc_bytes, b3_fail.alloc_bytes_used), (plane * 2, blur_churn));
 
     // 5. FilterExecState::step rejects plans exceeding MAX_FILTER_PRIMITIVES cleanly.
     let over_plan = empty_plan(vec![
