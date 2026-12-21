@@ -534,6 +534,47 @@ fn clipped_dashed_strokes_preserve_phase_and_cull_offscreen() {
     assert!(!expand_stroke_clipped_into(&ulp_line, false, 2.0, &ulp_style, &mut cv, &mut ct, ulp_clip));
     assert!(mesh_area(&cv, &ct) > 500_000.0);
 
+    // Endpoint-only and near-endpoint tiny dashes must not drop the prefix jump back to 0.0.
+    let end_line = [[-200_005.0f32, 0.0], [-5.0, 0.0]];
+    for cap in [LineCap::Butt, LineCap::Round] {
+        segs.clear();
+        let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+            &end_line, false, 2.0, cap, LineJoin::Round, 4.0, &[tiny, tiny], 0.0,
+            |a, b| segs.push((a, b)), &mut cv, &mut ct, ulp_clip,
+        );
+        assert!(!ok && !culled, "endpoint-only {cap:?} must fall back to solid");
+        let st = StrokeStyle::new().with_cap(cap).with_join(LineJoin::Round).with_dash_array([tiny, tiny]);
+        assert!(!expand_stroke_clipped_into(&end_line, false, 2.0, &st, &mut cv, &mut ct, ulp_clip));
+        assert!(mesh_area(&cv, &ct) > 350_000.0);
+    }
+    let mut scratch = super::dash::DashScratch::new();
+    let mut clipped = false;
+    let near_rect = Some([100_000.0 - 2.0_f64.powi(-36), -1.0, 100_005.0, 1.0]);
+    for cap in [LineCap::Butt, LineCap::Round] {
+        assert!(matches!(
+            super::dash::dash_polyline_into(
+                &[[-100_000.0, 0.0], [100_000.0, 0.0]], false, &[tiny, tiny], 0.0, cap, near_rect, &mut clipped, &mut scratch,
+            ),
+            super::dash::DashOutcome::Solid
+        ));
+        assert!(!clipped);
+        assert!(matches!(
+            super::dash::dash_straight_segment(
+                end_line[0], end_line[1], &[tiny, tiny], 0.0, cap, near_rect, &mut clipped, &mut |_, _| {},
+            ),
+            super::dash::DashStraightOutcome::Solid
+        ));
+        assert!(!clipped);
+    }
+    assert_eq!(super::dash::prefix_period_jump(200_000.0 - 1e-12, 200_000.0, 2.0_f64.powi(-38)), None);
+    let near10 = Some([5.0 - 1e-12, -1.0, 10.0, 1.0]);
+    let _ = super::dash::dash_polyline_into(
+        &[[-5.0, 0.0], [5.0, 0.0]], false, &[tiny, tiny], 0.0, LineCap::Butt, near10, &mut clipped, &mut scratch,
+    );
+    let _ = super::dash::dash_straight_segment(
+        [0.0, 0.0], [10.0, 0.0], &[tiny, tiny], 0.0, LineCap::Butt, near10, &mut clipped, &mut |_, _| {},
+    );
+
     // Merged zero-gap pieces use identical accounting unclipped and under an enclosing clip.
     let merged_line = [[0.0f32, 0.0], [40_000.0, 0.0]];
     let merged_style = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([2.0, 0.0, 2.0, 4.0]);

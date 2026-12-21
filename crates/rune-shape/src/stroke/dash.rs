@@ -265,9 +265,12 @@ pub(super) fn dash_polyline_into(
             };
             *clipped_any |= t0 > 0.0 || t1 < 1.0;
             let (s0, s1) = (t0 * edge_len, t1 * edge_len);
-            if t0 > 0.0 {
-                let jump = prefix_period_jump(s0, period);
-                if jump > 0.0 && jump < edge_len - DASH_EPS {
+            if s0 > 0.0 {
+                let Some(jump) = prefix_period_jump(s0, edge_len, period) else {
+                    *clipped_any = false;
+                    return DashOutcome::Solid;
+                };
+                if jump > 0.0 {
                     if !flush_dash_piece(&mut cur_start, &mut cur_visible, last_dir, out) {
                         *clipped_any = false;
                         return DashOutcome::Solid;
@@ -491,13 +494,15 @@ pub(super) fn dash_straight_segment(
         *clipped_any = false;
         return DashStraightOutcome::Solid;
     }
-    let mut walked = 0.0f64;
-    if s0 > 0.0 {
-        let jump = prefix_period_jump(s0, period);
-        if jump > 0.0 && jump < edge_len - DASH_EPS {
-            walked = jump;
-        }
-    }
+    let mut walked = if s0 > 0.0 {
+        let Some(jump) = prefix_period_jump(s0, edge_len, period) else {
+            *clipped_any = false;
+            return DashStraightOutcome::Solid;
+        };
+        jump
+    } else {
+        0.0
+    };
 
     if dash_budget_exceeded(budget_len, period, dash, pos_gaps, cap) {
         *clipped_any = false;
@@ -660,20 +665,31 @@ fn clip_segment_t_range(a: [f64; 2], b: [f64; 2], rect: [f64; 4]) -> Option<(f64
 
 /// Whole-period prefix jump before `s0`, leaving at least two full periods of run-in so any
 /// mid-dash landing finishes across a positive gap before `s0` while any straddling dash starts
-/// from its exact unclipped endpoint without changing `(dash_idx, rem)`.
+/// from its exact unclipped endpoint without changing `(dash_idx, rem)`. Returns `None` if ULP
+/// collapse or rounding to `>= edge_len - DASH_EPS` would leave `s0 - jump > 4 * period`, so the
+/// caller falls back immediately to solid instead of walking the prefix from `0.0`.
 #[inline]
-fn prefix_period_jump(s0: f64, period: f64) -> f64 {
+pub(super) fn prefix_period_jump(s0: f64, edge_len: f64, period: f64) -> Option<f64> {
     let lead = 2.0 * period;
-    if !lead.is_finite() || s0 <= lead {
-        return 0.0;
+    if !lead.is_finite() || !s0.is_finite() {
+        return None;
+    }
+    if s0 <= lead {
+        return Some(0.0);
+    }
+    if s0 + period <= s0 {
+        return None;
     }
     let periods = ((s0 - lead) / period).floor();
-    if periods >= 1.0 {
-        let jump = periods * period;
-        if jump.is_finite() { jump } else { 0.0 }
-    } else {
-        0.0
+    let jump = if periods >= 1.0 { periods * period } else { 0.0 };
+    if !jump.is_finite()
+        || jump >= edge_len - DASH_EPS
+        || (jump > 0.0 && jump + period <= jump)
+        || s0 - jump > 4.0 * period
+    {
+        return None;
     }
+    Some(jump)
 }
 
 /// Advances `(dash_idx, rem)` forward by `dist` in `O(dash.len())` time using exact `rem_euclid`.
