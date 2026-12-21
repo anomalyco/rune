@@ -24,15 +24,13 @@ fn make_rt() -> Runtime<()> {
 }
 
 #[test]
-fn app_ax_mode_screen_reader_active_excludes_manual_accessibility_only() {
-    assert!(!AppAxMode::Lazy.screen_reader_active());
-    assert!(!AppAxMode::Active { manual: true, enhanced: false }.screen_reader_active());
-    assert!(AppAxMode::Active { manual: false, enhanced: true }.screen_reader_active());
-    assert!(AppAxMode::Active { manual: true, enhanced: true }.screen_reader_active());
-    assert!(AppAxMode::HeldByWorkspaceAt.screen_reader_active());
-
+fn screen_reader_active_tracks_voiceover_only() {
     let registry = AppAxRegistry::new();
+    assert!(!registry.is_active());
     assert!(!registry.screen_reader_active());
+
+    // Neither AXManualAccessibility nor AXEnhancedUserInterface sets screen_reader_active,
+    // while both keep the accessibility tree active.
     registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
     assert!(registry.is_active());
     assert!(
@@ -40,56 +38,121 @@ fn app_ax_mode_screen_reader_active_excludes_manual_accessibility_only() {
         "AXManualAccessibility alone must not count as a screen reader"
     );
     registry.set_attr(AppAxAttr::EnhancedUserInterface, true, false);
-    assert!(registry.screen_reader_active());
-    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, false);
+    assert!(registry.is_active());
     assert!(
         !registry.screen_reader_active(),
-        "dropping AXEnhancedUserInterface while manual remains clears screen reader"
+        "AXEnhancedUserInterface must not count as a screen reader without VoiceOver"
     );
-    registry.set_attr(AppAxAttr::ManualAccessibility, false, true);
-    assert!(registry.screen_reader_active(), "HeldByWorkspaceAt keeps screen reader active");
-    registry.workspace_changed(false);
+    registry.set_attr(AppAxAttr::ManualAccessibility, false, false);
+    assert!(registry.is_active());
+    assert!(!registry.screen_reader_active());
+
+    // Switch Control alone (workspace_at_active = true, voiceover_active = false) holds the tree
+    // active via HeldByWorkspaceAt without marking screen_reader_active.
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, true);
+    assert!(registry.is_active());
+    assert!(!registry.screen_reader_active());
+    registry.workspace_changed(true, false);
+    assert!(registry.is_active());
+    assert!(
+        !registry.screen_reader_active(),
+        "Switch Control alone must not count as a screen reader"
+    );
+
+    // VoiceOver toggles screen_reader_active while workspace_at_active keeps the tree held.
+    registry.workspace_changed(true, true);
+    assert!(registry.is_active());
+    assert!(registry.screen_reader_active());
+    registry.workspace_changed(true, false);
+    assert!(registry.is_active(), "Switch Control keeps HeldByWorkspaceAt active");
+    assert!(!registry.screen_reader_active());
+
+    registry.workspace_changed(false, false);
+    assert!(!registry.is_active());
     assert!(!registry.screen_reader_active());
 }
 
 #[test]
-fn enhanced_ui_toggle_while_manual_active_wakes_windows_without_reactivating() {
+fn voiceover_toggle_wakes_all_windows_across_lazy_active_and_held_modes() {
     let registry = Arc::new(AppAxRegistry::new());
     let wakes = Arc::new(AtomicUsize::new(0));
-    let wake_count = Arc::clone(&wakes);
-    let mut link = AccessibilityLink::with_wake(Arc::new(move || {
-        wake_count.fetch_add(1, Ordering::Relaxed);
-    }));
+    let pinned_wakes = Arc::new(AtomicUsize::new(0));
+    let mut link = AccessibilityLink::with_wake({
+        let w = Arc::clone(&wakes);
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); })
+    });
+    let mut pinned = AccessibilityLink::with_wake({
+        let w = Arc::clone(&pinned_wakes);
+        Arc::new(move || { w.fetch_add(1, Ordering::Relaxed); })
+    });
     let (_reg, _direct) = registry.register(&link.shared);
+    let (_reg_p, direct_p) = registry.register(&pinned.shared);
+    registry.note_direct_view_activation(&direct_p);
     let mut rt = make_rt();
+    let mut rt_pinned = make_rt();
+    pinned.activate();
+    assert!(pinned.service(&mut rt_pinned, "Pinned").is_some());
+    pinned_wakes.store(0, Ordering::Relaxed);
 
-    // AXManualAccessibility activates the tree (wakes once), without enabling screen-reader mode.
-    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
-    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    // While Lazy, Switch Control alone does not wake windows or enable screen_reader_active.
+    registry.workspace_changed(true, false);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (0, 0));
     assert!(!registry.screen_reader_active());
-    let _ = link.service(&mut rt, "Win");
-    let rev_before = link.published_revision();
-    assert!(rt.core().a11y_active());
 
-    // Turning on AXEnhancedUserInterface while AXManualAccessibility is already active must wake
-    // registered windows so covered dirty windows arm their 1 Hz refresh, without deactivating.
-    registry.set_attr(AppAxAttr::EnhancedUserInterface, true, false);
-    assert_eq!(wakes.load(Ordering::Relaxed), 2, "screen-reader activation must wake windows");
+    // While Lazy, VoiceOver false -> true -> false wakes all registered windows without activating.
+    registry.workspace_changed(true, true);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (1, 1));
     assert!(registry.screen_reader_active());
-    assert!(!link.receive_core(rt.core_mut(), "Win"), "must not spuriously re-activate or deactivate");
+    assert!(!link.receive_core(rt.core_mut(), "Win"));
+    assert!(!rt.core().a11y_active());
+
+    // Redundant VoiceOver = true emits zero extra wakes.
+    registry.workspace_changed(true, true);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (1, 1));
+
+    registry.workspace_changed(false, false);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (2, 2));
+    assert!(!registry.screen_reader_active());
+
+    // AXManualAccessibility activates unpinned window only; adding AXEnhancedUserInterface does
+    // not change screen_reader_active or emit an extra wake.
+    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (3, 2));
+    assert!(link.service(&mut rt, "Win").is_some());
+    let rev_before = link.published_revision();
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, true, false);
+    registry.set_attr(AppAxAttr::ManualAccessibility, false, false);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (3, 2));
+    assert!(!registry.screen_reader_active());
+
+    // While Active { enhanced: true } remains latched, VoiceOver false -> true -> false wakes all.
+    registry.workspace_changed(true, true);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (4, 3));
+    assert!(registry.screen_reader_active());
+    assert!(!link.receive_core(rt.core_mut(), "Win"));
     assert!(rt.core().a11y_active());
     assert_eq!(link.published_revision(), rev_before);
 
-    // Turning off AXEnhancedUserInterface while AXManualAccessibility stays active wakes again.
-    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, false);
-    assert_eq!(wakes.load(Ordering::Relaxed), 3, "screen-reader deactivation must wake windows");
+    registry.workspace_changed(false, false);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (5, 4));
+    assert!(!registry.screen_reader_active());
+    assert!(registry.is_active(), "latched AXEnhancedUserInterface keeps tree active");
+
+    // In HeldByWorkspaceAt, clearing both workspace AT and VoiceOver deactivates unpinned windows
+    // and still wakes pinned windows so they turn off system_screen_reader cleanly.
+    registry.workspace_changed(true, true);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (6, 5));
+    registry.set_attr(AppAxAttr::EnhancedUserInterface, false, true);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (6, 5));
+    assert!(registry.is_active());
+    registry.workspace_changed(false, false);
+    assert_eq!((wakes.load(Ordering::Relaxed), pinned_wakes.load(Ordering::Relaxed)), (7, 6));
+    assert!(!registry.is_active());
     assert!(!registry.screen_reader_active());
     assert!(!link.receive_core(rt.core_mut(), "Win"));
-    assert!(rt.core().a11y_active());
-
-    // Redundant manual set (no mode or screen-reader change) emits zero wakes.
-    registry.set_attr(AppAxAttr::ManualAccessibility, true, false);
-    assert_eq!(wakes.load(Ordering::Relaxed), 3);
+    assert!(!rt.core().a11y_active());
+    assert!(!pinned.receive_core(rt_pinned.core_mut(), "Pinned"));
+    assert!(rt_pinned.core().a11y_active(), "direct-view-pinned window stays active");
 }
 
 #[test]

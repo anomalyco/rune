@@ -25,9 +25,9 @@ impl<S> Cx<S> {
     /// Whether the OS currently reports an active screen reader (cached, non-blocking; never
     /// probes the OS on the frame thread).
     ///
-    /// Reports macOS VoiceOver / Switch Control / `AXEnhancedUserInterface` (returning `false`
-    /// when only `AXManualAccessibility` is set), Windows `SPI_GETSCREENREADER`, and Linux
-    /// AT-SPI `org.a11y.Status.ScreenReaderEnabled` (watched off-thread when `dbus` is enabled).
+    /// Reports VoiceOver on macOS (returning `false` for Switch Control, `AXEnhancedUserInterface`,
+    /// or `AXManualAccessibility` alone), Windows `SPI_GETSCREENREADER`, and Linux AT-SPI
+    /// `org.a11y.Status.ScreenReaderEnabled` (watched off-thread when `dbus` is enabled).
     /// Returns `false` on `wasm32`, iOS, Android, when `accessibility` is disabled, when
     /// `RUNE_NO_A11Y` is set, and in headless runs until set via
     /// [`Runtime::set_system_screen_reader`](crate::Runtime::set_system_screen_reader). Matches

@@ -395,11 +395,11 @@ fn macos_app_ax_state_machine_handles_manual_enhanced_and_workspace_at() {
 
     // Once workspace reports no active AT client, deactivation fires and returns to Lazy.
     assert_eq!(
-        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: true }),
+        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: true, voiceover_active: false }),
         None
     );
     assert_eq!(
-        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: false }),
+        step(&mut mode, AppAxEvent::WorkspaceChanged { workspace_at_active: false, voiceover_active: false }),
         Some(AppAxEffect::DeactivateUnpinned)
     );
     assert_eq!(mode, AppAxMode::Lazy);
@@ -498,16 +498,16 @@ fn macos_app_ax_registry_activates_open_and_new_windows_and_respects_direct_view
     assert!(link_c.service(&mut rt_c, "WinC").is_none());
     assert!(!rt_c.core().a11y_active(), "WinC must deactivate");
 
-    // Workspace AT active defers deactivation until workspace_changed(false).
+    // Workspace AT active defers deactivation until workspace_changed(false, false).
     registry.set_attr(AppAxAttr::EnhancedUserInterface, true, true);
     assert!(link_b.service(&mut rt_b, "WinB").is_some());
     assert!(rt_b.core().a11y_active());
     registry.set_attr(AppAxAttr::EnhancedUserInterface, false, true);
     assert!(link_b.service(&mut rt_b, "WinB").is_none());
     assert!(rt_b.core().a11y_active(), "workspace AT must hold WinB active");
-    registry.workspace_changed(false);
+    registry.workspace_changed(false, false);
     assert!(link_b.service(&mut rt_b, "WinB").is_none());
-    assert!(!rt_b.core().a11y_active(), "workspace_changed(false) must deactivate WinB");
+    assert!(!rt_b.core().a11y_active(), "workspace_changed(false, false) must deactivate WinB");
 
     // Dropping registrations cleans up the registry.
     drop((reg_a, reg_b, reg_c));

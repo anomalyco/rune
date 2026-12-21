@@ -191,13 +191,6 @@ impl AppAxMode {
     #[doc(hidden)] pub const fn is_active(self) -> bool {
         !matches!(self, Self::Lazy)
     }
-
-    /// Whether app-level accessibility reflects an active screen reader or system assistive
-    /// client (`AXEnhancedUserInterface` or `HeldByWorkspaceAt`), excluding
-    /// `AXManualAccessibility`-only tools.
-    #[doc(hidden)] pub const fn screen_reader_active(self) -> bool {
-        matches!(self, Self::Active { enhanced: true, .. } | Self::HeldByWorkspaceAt)
-    }
 }
 
 /// Inputs to the app-level macOS accessibility state machine.
@@ -210,10 +203,12 @@ impl AppAxMode {
         /// True when `NSWorkspace` reports VoiceOver or Switch Control active.
         workspace_at_active: bool,
     },
-    /// `NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification` arrived.
+    /// `NSWorkspace` accessibility display options or VoiceOver / Switch Control KVO state changed.
     WorkspaceChanged {
         /// True when `NSWorkspace` reports VoiceOver or Switch Control active.
         workspace_at_active: bool,
+        /// True when `NSWorkspace` reports VoiceOver active.
+        voiceover_active: bool,
     },
 }
 
@@ -266,7 +261,7 @@ impl AppAxMode {
         (
             AppAxMode::HeldByWorkspaceAt,
             AppAxEvent::SetAttr { enabled: false, workspace_at_active: false, .. }
-            | AppAxEvent::WorkspaceChanged { workspace_at_active: false },
+            | AppAxEvent::WorkspaceChanged { workspace_at_active: false, .. },
         ) => {
             *mode = AppAxMode::Lazy;
             Some(AppAxEffect::DeactivateUnpinned)
@@ -274,7 +269,7 @@ impl AppAxMode {
         (
             AppAxMode::HeldByWorkspaceAt,
             AppAxEvent::SetAttr { enabled: false, workspace_at_active: true, .. }
-            | AppAxEvent::WorkspaceChanged { workspace_at_active: true },
+            | AppAxEvent::WorkspaceChanged { workspace_at_active: true, .. },
         ) => None,
     }
 }
@@ -288,6 +283,9 @@ impl AppAxMode {
 #[derive(Default)]
 #[doc(hidden)] pub struct RegistryInner {
     #[doc(hidden)] pub mode: AppAxMode,
+    /// Last observed `NSWorkspace.isVoiceOverEnabled` state; flips wake registered windows even
+    /// while `mode` stays `Lazy`, `Active { enhanced: true, .. }`, or `HeldByWorkspaceAt`.
+    voiceover_active: bool,
     next_id: u64,
     #[doc(hidden)] pub windows: Vec<WindowEntry>,
 }
@@ -410,9 +408,10 @@ impl AppAxRegistry {
         self.apply_event(AppAxEvent::SetAttr { attr, enabled, workspace_at_active });
     }
 
-    /// Re-evaluates deferred deactivation after `NSWorkspace` accessibility options change.
-    #[doc(hidden)] pub fn workspace_changed(&self, workspace_at_active: bool) {
-        self.apply_event(AppAxEvent::WorkspaceChanged { workspace_at_active });
+    /// Re-evaluates deferred deactivation and wakes registered windows when VoiceOver toggles
+    /// after `NSWorkspace` accessibility options or KVO state change.
+    #[doc(hidden)] pub fn workspace_changed(&self, workspace_at_active: bool, voiceover_active: bool) {
+        self.apply_event(AppAxEvent::WorkspaceChanged { workspace_at_active, voiceover_active });
     }
 
     /// Current boolean value of `attr`.
@@ -428,12 +427,12 @@ impl AppAxRegistry {
         inner.mode.is_active()
     }
 
-    /// Whether app-level accessibility currently indicates a screen reader
-    /// (`AXEnhancedUserInterface` or `HeldByWorkspaceAt`), excluding `AXManualAccessibility`-only.
-    #[cfg_attr(not(any(test, feature = "test-hooks", all(feature = "accessibility", target_os = "macos"))), allow(dead_code))]
+    /// Whether the registry last observed macOS VoiceOver active (`NSWorkspace.isVoiceOverEnabled`).
+    /// `AXManualAccessibility`, `AXEnhancedUserInterface`, and Switch Control alone return `false`.
+    #[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub fn screen_reader_active(&self) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.mode.screen_reader_active()
+        inner.voiceover_active
     }
 
     /// Current live registered window count (for tests).
@@ -447,9 +446,12 @@ impl AppAxRegistry {
     fn apply_event(&self, event: AppAxEvent) {
         let targets: Vec<Arc<Shared>> = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            let prev_sr = inner.mode.screen_reader_active();
+            let prev_sr = inner.voiceover_active;
+            if let AppAxEvent::WorkspaceChanged { voiceover_active, .. } = event {
+                inner.voiceover_active = voiceover_active;
+            }
             let effect = step(&mut inner.mode, event);
-            let sr_changed = inner.mode.screen_reader_active() != prev_sr;
+            let sr_changed = inner.voiceover_active != prev_sr;
             inner.windows.retain(|entry| entry.shared.strong_count() > 0);
             if effect.is_none() && !sr_changed {
                 return;
@@ -479,10 +481,11 @@ impl AppAxRegistry {
                     }
                 }
                 None => {
-                    // `screen_reader_active()` toggled while app-level AX remained active
-                    // (e.g. `AXEnhancedUserInterface` turned on/off while `AXManualAccessibility`
-                    // was already set): wake registered windows so `Host::a11y_receive`
-                    // refreshes `system_screen_reader` and arms/disarms covered refresh.
+                    // `voiceover_active` toggled without changing app-level AX activation
+                    // (e.g. while `mode` stayed `Lazy`, `Active { enhanced: true, .. }`, or
+                    // `HeldByWorkspaceAt` under Switch Control): wake registered windows so
+                    // `Host::a11y_receive` refreshes `system_screen_reader` and arms/disarms
+                    // covered refresh.
                     for entry in &inner.windows {
                         if let Some(shared) = entry.shared.upgrade() {
                             wake_targets.push(shared);

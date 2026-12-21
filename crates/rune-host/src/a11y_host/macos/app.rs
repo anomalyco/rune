@@ -16,6 +16,7 @@
 #![allow(unsafe_code)]
 
 use std::ffi::{CStr, c_char, c_void};
+use std::mem;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -25,8 +26,8 @@ use rune_objc::app_kit::NSApplication;
 use rune_objc::foundation::{NSArray, NSNumber, NSThread};
 use rune_objc::runtime::{class_addMethod, class_getName, class_getSuperclass, object_getClass};
 use rune_objc::{
-    AnyObject, BOOL, Class, Imp, NO, NSString, RcBlock, Sel, YES, autoreleasepool, class,
-    from_objc_bool, lookup_class, msg_send, msg_send_super, sel,
+    AnyObject, BOOL, Class, ClassBuilder, Imp, NO, NSString, RcBlock, Sel, YES, autoreleasepool,
+    class, from_objc_bool, lookup_class, msg_send, msg_send_super, sel,
 };
 
 #[doc(hidden)] pub struct StaticNSString(#[doc(hidden)] pub NSString);
@@ -80,12 +81,124 @@ static HOOKED: Mutex<Option<FxHashSet<usize>>> = Mutex::new(None);
 /// Process-wide `NSApplication` accessibility activation registry.
 static REGISTRY: OnceLock<Arc<AppAxRegistry>> = OnceLock::new();
 
+/// Unique sentinel address identifying `NSWorkspace` assistive-tech KVO registrations.
+static WORKSPACE_AT_KVO_CTX: u8 = 0;
+
+/// Process-lifetime KVO observer retained for `NSWorkspace.voiceOverEnabled` and
+/// `switchControlEnabled`; never unregistered so headless/test teardown cannot mismatch.
+static WORKSPACE_AT_OBSERVER: OnceLock<usize> = OnceLock::new();
+
+fn workspace_at_kvo_context() -> *mut c_void {
+    (&raw const WORKSPACE_AT_KVO_CTX).cast_mut().cast()
+}
+
 fn global_registry() -> &'static Arc<AppAxRegistry> {
     REGISTRY.get_or_init(|| Arc::new(AppAxRegistry::new()))
 }
 
+unsafe extern "C-unwind" fn on_workspace_at_kvo(
+    _: *mut AnyObject,
+    _: Sel,
+    _key: *mut AnyObject,
+    _object: *mut AnyObject,
+    _change: *mut AnyObject,
+    context: *mut c_void,
+) {
+    if context != workspace_at_kvo_context() {
+        return;
+    }
+    // A panic must not unwind across the Objective-C KVO boundary.
+    drop(std::panic::catch_unwind(|| {
+        if NSThread::is_main_thread() {
+            on_workspace_display_options_changed();
+        } else {
+            crate::platform::main_queue::on_main(on_workspace_display_options_changed);
+        }
+    }));
+}
+
+fn watch_workspace_at() {
+    if WORKSPACE_AT_OBSERVER.get().is_some() || !NSThread::is_main_thread() {
+        return;
+    }
+    let workspace = shared_workspace();
+    if workspace.is_null() {
+        return;
+    }
+    let mut installed = false;
+    WORKSPACE_AT_OBSERVER.get_or_init(|| {
+        const NAME: &CStr = c"RuneWorkspaceAtKvoObserver";
+        let class = lookup_class(NAME).or_else(|| {
+            let mut builder = ClassBuilder::new(class!(NSObject), NAME)?;
+            // SAFETY: `on_workspace_at_kvo` matches
+            // `observeValueForKeyPath:ofObject:change:context:` (three objects, a pointer, void).
+            let imp = unsafe {
+                mem::transmute::<
+                    unsafe extern "C-unwind" fn(
+                        *mut AnyObject,
+                        Sel,
+                        *mut AnyObject,
+                        *mut AnyObject,
+                        *mut AnyObject,
+                        *mut c_void,
+                    ),
+                    Imp,
+                >(on_workspace_at_kvo)
+            };
+            // SAFETY: `v@:@@@^v` matches the registered function pointer and KVO selector ABI.
+            unsafe {
+                builder.add_method(
+                    sel!(observeValueForKeyPath:ofObject:change:context:),
+                    imp,
+                    c"v@:@@@^v",
+                );
+            }
+            Some(builder.register())
+        });
+        let Some(class) = class else { return 0 };
+        // SAFETY: `+new` on an `NSObject` subclass; the `+1` reference is kept for the process.
+        let observer: *mut AnyObject = unsafe { msg_send![class, new] };
+        if observer.is_null() {
+            return 0;
+        }
+        let context = workspace_at_kvo_context();
+        autoreleasepool(|| {
+            for (getter, key_path) in [
+                (sel!(isVoiceOverEnabled), "voiceOverEnabled"),
+                (sel!(isSwitchControlEnabled), "switchControlEnabled"),
+            ] {
+                // SAFETY: `workspace` is the live `NSWorkspace` singleton on the main thread;
+                // both properties are documented KVO-compliant (macOS 10.13+), and `observer`
+                // and `context` live for the process, so the observer is never removed or freed.
+                unsafe {
+                    let ok: BOOL = msg_send![workspace, respondsToSelector: getter];
+                    if !from_objc_bool(ok) {
+                        continue;
+                    }
+                    let key = NSString::from_str(key_path);
+                    let (): () = msg_send![
+                        workspace,
+                        addObserver: observer,
+                        forKeyPath: key.as_objc_ptr(),
+                        options: 0usize,
+                        context: context
+                    ];
+                }
+            }
+        });
+        installed = true;
+        observer as usize
+    });
+    if installed {
+        // Seed `voiceover_active` after attaching KVO so a process launched with VoiceOver
+        // already on still emits a `true -> false` wake when VoiceOver turns off.
+        on_workspace_display_options_changed();
+    }
+}
+
 /// Installs the `AXManualAccessibility` / `AXEnhancedUserInterface` hooks on
-/// `NSApplication.sharedApplication`'s own class once per process on the main thread.
+/// `NSApplication.sharedApplication`'s own class and the once-per-process `NSWorkspace` KVO
+/// observer for `voiceOverEnabled` / `switchControlEnabled` on the main thread.
 #[doc(hidden)] pub fn install() {
     if !NSThread::is_main_thread() {
         return;
@@ -100,6 +213,7 @@ fn global_registry() -> &'static Arc<AppAxRegistry> {
             workspace_at_active,
         );
     }
+    watch_workspace_at();
 }
 
 /// Registers a mounted macOS window or overlay adapter with the app-level registry.
@@ -112,9 +226,11 @@ fn global_registry() -> &'static Arc<AppAxRegistry> {
     global_registry().note_direct_view_activation(direct_view_active);
 }
 
-/// Re-evaluates deferred deactivation after `NSWorkspace` accessibility options change.
+/// Re-evaluates deferred deactivation and wakes registered windows when VoiceOver toggles
+/// after `NSWorkspace` accessibility options or KVO state change.
 #[doc(hidden)] pub fn on_workspace_display_options_changed() {
-    global_registry().workspace_changed(workspace_at_active());
+    let voiceover = voiceover_active();
+    global_registry().workspace_changed(voiceover || switch_control_active(), voiceover);
 }
 
 /// Whether app-level `AXManualAccessibility` / `AXEnhancedUserInterface` is already active
@@ -123,42 +239,54 @@ fn global_registry() -> &'static Arc<AppAxRegistry> {
     REGISTRY.get().is_some_and(|registry| registry.is_active())
 }
 
-/// Whether app-level `AXEnhancedUserInterface` (or a deferred `NSWorkspace` AT hold) is
-/// active, without initializing the registry or hooking `NSApplication`. Returns `false` when
-/// only `AXManualAccessibility` is set.
-#[doc(hidden)] pub fn enhanced_ui_active() -> bool {
-    REGISTRY.get().is_some_and(|registry| registry.screen_reader_active())
+fn shared_workspace() -> *mut AnyObject {
+    if lookup_class(c"NSWorkspace").is_none() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `NSWorkspace` class was confirmed present above; `sharedWorkspace` returns the
+    // process-lifetime AppKit singleton or null.
+    unsafe { msg_send![class!(NSWorkspace), sharedWorkspace] }
+}
+
+/// Probes `NSWorkspace.sharedWorkspace.isVoiceOverEnabled` (macOS 10.13+).
+#[doc(hidden)] pub fn voiceover_active() -> bool {
+    let workspace = shared_workspace();
+    if workspace.is_null() {
+        return false;
+    }
+    // SAFETY: `workspace` is the live `NSWorkspace` singleton; `isVoiceOverEnabled` is guarded
+    // with `respondsToSelector:`.
+    unsafe {
+        let ok: BOOL = msg_send![workspace, respondsToSelector: sel!(isVoiceOverEnabled)];
+        if !from_objc_bool(ok) {
+            return false;
+        }
+        let vo: BOOL = msg_send![workspace, isVoiceOverEnabled];
+        from_objc_bool(vo)
+    }
+}
+
+fn switch_control_active() -> bool {
+    let workspace = shared_workspace();
+    if workspace.is_null() {
+        return false;
+    }
+    // SAFETY: `workspace` is the live `NSWorkspace` singleton; `isSwitchControlEnabled` is
+    // guarded with `respondsToSelector:`.
+    unsafe {
+        let ok: BOOL = msg_send![workspace, respondsToSelector: sel!(isSwitchControlEnabled)];
+        if !from_objc_bool(ok) {
+            return false;
+        }
+        let sc: BOOL = msg_send![workspace, isSwitchControlEnabled];
+        from_objc_bool(sc)
+    }
 }
 
 /// Probes `NSWorkspace.sharedWorkspace` for an active system assistive client
 /// (VoiceOver or Switch Control, macOS 10.13+).
 #[doc(hidden)] pub fn workspace_at_active() -> bool {
-    if lookup_class(c"NSWorkspace").is_none() {
-        return false;
-    }
-    // SAFETY: `NSWorkspace.sharedWorkspace` is a process-lifetime AppKit singleton;
-    // both BOOL getters are guarded with `respondsToSelector:`.
-    unsafe {
-        let workspace: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
-        if workspace.is_null() {
-            return false;
-        }
-        let vo_ok: BOOL = msg_send![workspace, respondsToSelector: sel!(isVoiceOverEnabled)];
-        if from_objc_bool(vo_ok) {
-            let vo: BOOL = msg_send![workspace, isVoiceOverEnabled];
-            if from_objc_bool(vo) {
-                return true;
-            }
-        }
-        let sc_ok: BOOL = msg_send![workspace, respondsToSelector: sel!(isSwitchControlEnabled)];
-        if from_objc_bool(sc_ok) {
-            let sc: BOOL = msg_send![workspace, isSwitchControlEnabled];
-            if from_objc_bool(sc) {
-                return true;
-            }
-        }
-        false
-    }
+    voiceover_active() || switch_control_active()
 }
 
 #[doc(hidden)] pub fn class_name(cls: &'static Class) -> &'static CStr {

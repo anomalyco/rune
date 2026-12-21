@@ -59,9 +59,9 @@ static WINDOWS_SCREEN_READER: std::sync::OnceLock<fn() -> bool> = std::sync::Onc
     WINDOWS_SCREEN_READER.get_or_init(|| probe);
 }
 
-/// Whether the OS reports an active screen reader (VoiceOver / Switch Control /
-/// `AXEnhancedUserInterface` on macOS, `SPI_GETSCREENREADER` on Windows, or AT-SPI
-/// `ScreenReaderEnabled` on Linux); `AXManualAccessibility`-only tools return `false`.
+/// Whether the OS reports an active screen reader (VoiceOver on macOS, `SPI_GETSCREENREADER` on
+/// Windows, or AT-SPI `ScreenReaderEnabled` on Linux); Switch Control and
+/// `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools return `false`.
 #[cfg_attr(
     not(all(
         feature = "accessibility",
