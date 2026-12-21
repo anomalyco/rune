@@ -216,7 +216,9 @@ impl CodeEditor {
                 wrap_width: resolved.wrap_width,
                 wrap_pending,
                 wrap_anywhere: self.wrap_anywhere,
-                line_starts: if !has_folds && matches!(display_text, Cow::Borrowed(_)) { source_starts } else { None },
+                // Keep `None` so `wrap_rows` stays on its `O(1)` identity hash, shares the default
+                // cache key with `CodeView`, and preserves Tier 2 superblock scanning and skips.
+                line_starts: None,
                 format_numbers: self.surface.line_numbers,
             };
             let plan = if edit.is_secure() {
