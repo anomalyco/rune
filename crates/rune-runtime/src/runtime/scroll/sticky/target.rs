@@ -24,6 +24,7 @@ pub(super) fn sticky_horizontal_axis(
     anc_dx: f32,
 ) -> (f32, f32, f32, f32) {
     let ox: f32 = ancestors_through(nodes, p, s)
+        .filter(|&u| nodes[u].scroll.is_some())
         .filter_map(|u| scrolls.get(&nodes[u].id).map(|st| st.x.shift() as f32))
         .sum::<f32>()
         - anc_dx;
@@ -74,6 +75,7 @@ pub(super) fn sticky_vertical_axis(
     (use_pinned, anc_dy): (bool, f32),
 ) -> (f32, f32, f32, f32) {
     let oy: f64 = ancestors_through(nodes, p, s)
+        .filter(|&u| nodes[u].scroll.is_some())
         .filter_map(|u| {
             scrolls.get(&nodes[u].id).map(|st| {
                 if use_pinned && st.pinned() {

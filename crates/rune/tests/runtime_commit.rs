@@ -44,6 +44,8 @@ pub mod runtime {
         mod focus_retry_memo_tests;
         #[path = "commit/live_unbind_tests.rs"]
         mod live_unbind_tests;
+        #[path = "commit/prune_scroll_tests.rs"]
+        mod prune_scroll_tests;
         #[path = "commit/prune_tests.rs"]
         mod prune_tests;
         #[path = "commit/virtual_rows_culled_cache_tests.rs"]
