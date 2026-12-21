@@ -176,7 +176,7 @@ fn reference_finish_line_intervals(
     mut intervals: Vec<(f64, f64, f64, f64)>,
     line_ix: usize,
 ) -> Vec<(BoundingBox, usize)> {
-    intervals.sort_by(|p, q| p.0.total_cmp(&q.0));
+    rune_core::sort::small_sort_unstable_by(&mut intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
     intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
         let touches = x0 <= last.1 + 0.5;
         if touches {
@@ -204,7 +204,15 @@ fn finish_line_intervals_handles_sorted_unsorted_spill_and_special_floats() {
         .collect();
     let mut rev_long = sorted_long.clone();
     rev_long.reverse();
-    let cases: [(&str, Vec<(f64, f64, f64, f64)>); 12] = [
+    let mut eq_x0_nan_stable = vec![(0.0, f64::NAN, -10.0, 20.0)];
+    eq_x0_nan_stable.resize(20, (0.0, 1.0, 0.0, 10.0));
+    let mut eq_x0_nan_spill = vec![(0.0, f64::NAN, -10.0, 20.0)];
+    eq_x0_nan_spill.resize(21, (0.0, 1.0, 0.0, 10.0));
+    let mut neg_zero_nan_spill = vec![(-0.0, f64::NAN, -10.0, 20.0)];
+    neg_zero_nan_spill.resize(21, (-0.0, 1.0, 0.0, 10.0));
+    let mut neg_pos_zero_spill = vec![(-0.0, 1.0, -5.0, 5.0), (0.0, 2.0, 0.0, 10.0)];
+    neg_pos_zero_spill.extend((1..=19).map(|i| (i as f64, (i as f64) + 0.4, 0.0, 10.0)));
+    let cases = [
         ("empty", vec![]),
         ("single", vec![(2.0, 5.0, 1.0, 9.0)]),
         ("zero_width", vec![(3.0, 3.0, 0.0, 10.0), (10.0, 10.0, 0.0, 10.0)]),
@@ -231,6 +239,10 @@ fn finish_line_intervals_handles_sorted_unsorted_spill_and_special_floats() {
                 (f64::NAN, 20.0, 0.0, 5.0),
             ],
         ),
+        ("eq_x0_nan_stable", eq_x0_nan_stable),
+        ("eq_x0_nan_spill", eq_x0_nan_spill),
+        ("neg_zero_nan_spill", neg_zero_nan_spill),
+        ("neg_pos_zero_spill", neg_pos_zero_spill),
         ("sorted_spill", sorted_long),
         ("reversed_spill", rev_long),
     ];

@@ -206,9 +206,13 @@ impl IntervalScratch<'_> {
 #[inline]
 pub(super) fn finish_line_intervals(intervals: &mut [(f64, f64, f64, f64)], line_ix: usize, rects: &mut Vec<(BoundingBox, usize)>) {
     if intervals.is_empty() { return; }
-    // Unstable is exact here: intervals with bit-equal `x0` merge into one by commutative
-    // max/min whichever comes first, so their relative order never changes the boxes.
-    if !intervals.is_sorted_by(|p, q| !p.0.is_nan() && !q.0.is_nan() && p.0.total_cmp(&q.0).is_le()) {
+    // `small_sort_unstable_by` uses stable insertion sort for `<= 20` and unstable heapsort above,
+    // so require strictly increasing `x0` past 20 to preserve exact permutation on equal `x0` keys.
+    let strict = intervals.len() > 20;
+    if !intervals.is_sorted_by(|p, q| {
+        let ord = p.0.total_cmp(&q.0);
+        !p.0.is_nan() && !q.0.is_nan() && if strict { ord.is_lt() } else { ord.is_le() }
+    }) {
         rune_core::sort::small_sort_unstable_by(intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
     }
     let mut cur = intervals[0];
@@ -566,7 +570,7 @@ pub(super) fn line_stops(line: &LineView<'_>, base_rtl: bool) -> SmallVec<(usize
     let mut stops: SmallVec<(usize, f32), INLINE_STOPS> = if has_overlap {
         let mut bytes: SmallVec<usize, { INLINE_STOPS * 2 }> = SmallVec::with_capacity(clusters.len() * 2);
         for c in &clusters { bytes.push(c.start); bytes.push(c.end); }
-        if !bytes.is_sorted() { rune_core::sort::sort_usize(&mut bytes); }
+        rune_core::sort::sort_usize(&mut bytes);
         let (mut out, mut prev) = (SmallVec::with_capacity(clusters.len() + 1), None);
         for &b in &bytes {
             if prev != Some(b) { prev = Some(b); out.push((b, primary_x_on_line(line, base_rtl, b))); }
