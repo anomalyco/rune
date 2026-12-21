@@ -20,7 +20,7 @@ mod tests;
 
 use bounds::BarrierScratch;
 pub(super) use bounds::{Barrier, ScopeMarks};
-pub(crate) use cold::{quarter, turn_rect};
+pub(crate) use cold::quarter;
 use cutout::detect_inline_cutouts;
 pub(super) use cutout::{InlineCutoutSpec, layer_counts};
 pub(super) use patch::{MAX_PATCH_TILES, may_occlude_full_tile, pack_edit};
