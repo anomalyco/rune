@@ -34,6 +34,26 @@ pub struct UpsertOutcome {
     pub moved: bool,
 }
 
+#[cfg(any(all(target_os = "macos", feature = "macos"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
+mod rev {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    use super::{NodeId, NodeRef, TreeView};
+    #[derive(Debug)] pub(super) struct StructuralRev(u64);
+    fn next() -> u64 { static NEXT: AtomicU64 = AtomicU64::new(1); NEXT.fetch_add(1, Ordering::Relaxed) }
+    impl Default for StructuralRev { fn default() -> Self { Self(next()) } }
+    impl StructuralRev { pub(super) fn bump(&mut self) { self.0 = next(); } }
+    impl NodeRef<'_> {
+        #[inline] pub(crate) fn table_cache_key(&self) -> Option<(u64, NodeId, bool)> {
+            match self.tree { TreeView::Live(t) => Some((t.tx.structural_rev.0, t.focus_id, t.is_host_focused)), TreeView::Delta { .. } => None }
+        }
+    }
+}
+#[cfg(not(any(all(target_os = "macos", feature = "macos"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux"))))]
+mod rev {
+    #[derive(Default, Debug)] pub(super) struct StructuralRev;
+    impl StructuralRev { pub(super) fn bump(&mut self) {} }
+}
+
 /// Persistent reusable transaction buffers stored on [`A11yTree`] so steady-state incremental
 /// updates allocate zero delta maps or child-list clones.
 #[derive(Default, Debug)]
@@ -50,22 +70,19 @@ pub(super) struct TxScratch {
     detach_queue: VecDeque<NodeId>,
     cur_child_pos: FxHashMap<NodeId, usize>,
     link_stack: Vec<NodeId>,
+    structural_rev: rev::StructuralRev,
 }
 
 impl TxScratch {
     pub(super) fn clear(&mut self) {
         self.old_overrides.clear();
         self.old_parent_overrides.clear();
-        self.added.clear();
-        self.removed.clear();
         self.updated.clear();
-        self.updated_idx.clear();
-        self.relink_parents.clear();
         self.old_children_to_prune.clear();
-        self.child_ids.clear();
         self.detach_queue.clear();
-        self.cur_child_pos.clear();
-        self.link_stack.clear();
+        for m in [&mut self.updated_idx, &mut self.cur_child_pos] { m.clear(); }
+        for v in [&mut self.added, &mut self.removed, &mut self.relink_parents, &mut self.child_ids, &mut self.link_stack] { v.clear(); }
+        self.structural_rev.bump();
     }
 
     pub(super) fn heap_bytes(&self) -> usize {
@@ -87,42 +104,15 @@ impl TxScratch {
     pub(super) fn shrink_if_oversized(&mut self) {
         const MAP_CAP: usize = 64;
         const VEC_CAP: usize = 128;
-        if self.old_overrides.capacity() > MAP_CAP {
-            self.old_overrides.shrink_to(MAP_CAP);
-        }
-        if self.old_parent_overrides.capacity() > MAP_CAP {
-            self.old_parent_overrides.shrink_to(MAP_CAP);
-        }
-        if self.updated_idx.capacity() > MAP_CAP {
-            self.updated_idx.shrink_to(MAP_CAP);
-        }
-        if self.cur_child_pos.capacity() > MAP_CAP {
-            self.cur_child_pos.shrink_to(MAP_CAP);
-        }
-        if self.added.capacity() > VEC_CAP {
-            self.added.shrink_to(VEC_CAP);
-        }
-        if self.removed.capacity() > VEC_CAP {
-            self.removed.shrink_to(VEC_CAP);
-        }
-        if self.updated.capacity() > VEC_CAP {
-            self.updated.shrink_to(VEC_CAP);
-        }
-        if self.relink_parents.capacity() > VEC_CAP {
-            self.relink_parents.shrink_to(VEC_CAP);
-        }
-        if self.old_children_to_prune.capacity() > VEC_CAP {
-            self.old_children_to_prune.shrink_to(VEC_CAP);
-        }
-        if self.child_ids.capacity() > VEC_CAP {
-            self.child_ids.shrink_to(VEC_CAP);
-        }
-        if self.detach_queue.capacity() > VEC_CAP {
-            self.detach_queue.shrink_to(VEC_CAP);
-        }
-        if self.link_stack.capacity() > VEC_CAP {
-            self.link_stack.shrink_to(VEC_CAP);
-        }
+        fn cap_map<V>(m: &mut FxHashMap<NodeId, V>) { if m.capacity() > MAP_CAP { m.shrink_to(MAP_CAP); } }
+        fn cap_vec<T>(v: &mut Vec<T>) { if v.capacity() > VEC_CAP { v.shrink_to(VEC_CAP); } }
+        cap_map(&mut self.old_overrides);
+        cap_map(&mut self.old_parent_overrides);
+        for m in [&mut self.updated_idx, &mut self.cur_child_pos] { cap_map(m); }
+        for v in [&mut self.added, &mut self.removed, &mut self.relink_parents, &mut self.child_ids, &mut self.link_stack] { cap_vec(v); }
+        cap_vec(&mut self.updated);
+        cap_vec(&mut self.old_children_to_prune);
+        if self.detach_queue.capacity() > VEC_CAP { self.detach_queue.shrink_to(VEC_CAP); }
     }
 }
 
