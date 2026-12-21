@@ -6,13 +6,12 @@
 
 use std::num::NonZeroU64;
 use std::ops::Range;
-use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rune_font::{
-    BufferClusterLevel, Direction, Feature as FontFeature, FontRef, Language as FontLanguage,
-    ShapeOptions, ShapePlan, ShaperData, ShaperInstance, Tag, UnicodeBuffer, tags,
+    Direction, Feature as FontFeature, FontRef, ShapePlan, ShaperData, ShaperInstance, Tag,
+    UnicodeBuffer, tags,
 };
 
 use crate::fonts::collection::{FamilyId, FontCollection};
@@ -34,6 +33,7 @@ mod face_select;
 #[cfg(test)]
 mod face_select_tests;
 mod fast_ltr;
+mod run;
 mod segmented;
 #[cfg(test)]
 mod segmented_tests;
@@ -50,7 +50,7 @@ use cache::{
 };
 use cluster_map::{
     FaceBucketCache, GraphemeCluster, SelectedFace, emit_ascii_run_with_hint,
-    emit_segmented_ascii_run, emit_shaped_run, select_face_for_cluster_cached,
+    select_face_for_cluster_cached,
 };
 use face_select::CachedFace;
 
@@ -513,182 +513,13 @@ impl Shaper {
         }
 
         if require_ascii_table && !build_ascii { return false; }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-        if crate::fonts::platform_face::is_blob(blob.id()) {
-            let (_, metrics, _) = resolve_metrics_in(&mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, &[], grew);
-            let metrics_index = builder.intern_metrics(metrics);
-            if require_ascii_table { return false; }
-            emit_platform_run(
-                builder, text, byte_range, char_range, analysis.char_info(),
-                flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, bidi_level,
-            );
-            return true;
-        }
-        let Some(font_ref) = font_ref.or_else(|| FontRef::from_index(blob.data(), face_index).ok()) else { return !require_ascii_table };
-        let hb_lang = style.locale.and_then(|l| FontLanguage::from_str(l.as_str()).ok());
-        let (shaper_data, d_new) = self.data_cache.get_or_insert_with(
-            DataKey { blob_id: blob.id(), index: face_index },
-            || ShaperData::new(&font_ref),
-        );
-        *grew |= d_new;
-        let (instance, i_new) = self.instance_cache.get_or_insert_with(inst_key, || {
-            ShaperInstance::from_coords(&font_ref, inst_key.coords)
-        });
-        *grew |= i_new;
-        let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let Ok((plan, p_new)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
-            ShapePlan::for_shaper(&harf_shaper, direction, Some(hb_script), hb_lang.as_ref(), &self.features_scratch)
-        }) else {
-            return !require_ascii_table;
+        let ctx = run::RunContext {
+            text, analysis, flattened, style, run_style_idx, byte_range, char_range, script,
+            hb_script, direction, bidi_level, is_latn, is_emoji, face_id, face_index, whole_text,
+            single_style, run_ascii_mask, hot_key, inst_key, selected: &selected,
+            allow_segmented_ascii, require_ascii_table, build_ascii, ensure_punct,
         };
-        *grew |= p_new;
-
-        let mut buffer = self.buffer.take().unwrap_or_default();
-        if build_ascii {
-            let include_punct = run_ascii_mask.is_some_and(|m| (m & PUNCT_VIRTUAL_MASK) != 0);
-            let (built, returned) = AsciiShapeTable::build_deferred(
-                blob.data(), face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, include_punct, Some((blob.id(), &mut self.face_audit_cache)), buffer,
-            );
-            buffer = returned;
-            if self.ascii_cache.insert(
-                plan_key,
-                built.map_or(AsciiTableState::Ineligible, |(t, seed)| AsciiTableState::Ready(Arc::from(t), seed)),
-            ) { self.ascii_hot.clear(); }
-            *grew = true;
-        } else if ensure_punct
-            && let Some(AsciiTableState::Ready(table, punct_seed)) = self.ascii_cache.get_mut(plan_key)
-            && let Some(seed) = punct_seed.take()
-        {
-            table.ensure_punct(
-                &font_ref, face_index, &harf_shaper, plan, hb_lang.as_ref(), &self.features_scratch, &seed, Some((blob.id(), &mut self.face_audit_cache)), &mut buffer,
-            );
-            self.ascii_cache.mark_dirty();
-            *grew = true;
-        }
-        if build_ascii || ensure_punct {
-            if let Some(used_mask) = run_ascii_mask {
-                if let Some((ascii_slot, AsciiTableState::Ready(t, _))) = self.ascii_cache.get_mut_with_slot(plan_key) {
-                    if t.can_shape_or_punct_in_context(text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text || require_ascii_table) {
-                        let (metrics_slot, metrics, upem) = resolve_metrics_in(
-                            &mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, t.normalized_coords(), grew,
-                        );
-                        if let Some(hk) = &hot_key { self.ascii_hot.insert(hk, ascii_slot, metrics_slot); }
-                        if self.capture_last_ascii_table { self.last_ascii_table = Some((Arc::clone(t), style.font_size / upem)); }
-                        if whole_text && analysis.is_plain_ascii && !bidi_level.is_rtl() && is_latn && !require_ascii_table {
-                            self.last_certified_ascii_table = t.id();
-                        }
-                        let metrics_index = builder.intern_metrics(metrics);
-                        emit_ascii_run_with_hint(
-                            builder, text, byte_range, char_range, analysis.char_info(),
-                            flattened.char_style_indices, style, run_style_idx, face_id,
-                            metrics_index, upem, bidi_level, t, used_mask, single_style,
-                        );
-                        self.ascii_hits += 1;
-                        self.buffer = Some(buffer);
-                        return true;
-                    }
-                    if allow_segmented_ascii && byte_range.len() == char_range.len() {
-                        seg_plan = t.plan_segments_in_context(text.as_bytes(), byte_range.clone(), used_mask, analysis.is_plain_ascii);
-                    }
-                }
-            }
-        }
-
-        if let Some(splan) = seg_plan
-            && let Some(AsciiTableState::Ready(table, _)) = self.ascii_cache.get_mut(plan_key)
-        {
-            let seg_ctx = segmented::SegmentedShapeCtx {
-                text,
-                text_is_plain_ascii: analysis.is_plain_ascii,
-                byte_range: byte_range.clone(),
-                font_size: style.font_size,
-                direction,
-                hb_script,
-                language: hb_lang.as_ref(),
-                features: &self.features_scratch,
-                harf_shaper: &harf_shaper,
-                shaper_plan: plan,
-                table,
-            };
-            let (result, returned_buf) = self.seg_scratch.try_shape(
-                &seg_ctx,
-                plan_key,
-                &splan,
-                buffer,
-                &mut self.peak_buffer_chars,
-                grew,
-            );
-            buffer = returned_buf;
-            if !matches!(result, segmented::SegmentedShapeResult::Fallback) {
-                let (_, metrics, upem) = resolve_metrics_in(
-                    &mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, table.normalized_coords(), grew,
-                );
-                if self.capture_last_ascii_table { self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem)); }
-                let metrics_index = builder.intern_metrics(metrics);
-                let (sg, gi, gp) = match &result {
-                    segmented::SegmentedShapeResult::Retained => self.seg_scratch.output(),
-                    segmented::SegmentedShapeResult::Transient { span_glyphs, glyph_infos, glyph_positions } => {
-                        (span_glyphs.as_slice(), glyph_infos.as_slice(), glyph_positions.as_slice())
-                    }
-                    segmented::SegmentedShapeResult::Fallback => unreachable!(),
-                };
-                emit_segmented_ascii_run(
-                    builder, text, byte_range, char_range, analysis.char_info(),
-                    flattened.char_style_indices, style, run_style_idx, face_id,
-                    metrics_index, upem, bidi_level, table, run_ascii_mask.unwrap_or(0),
-                    sg, gi, gp,
-                );
-                self.ascii_hits += 1;
-                self.buffer = Some(buffer);
-                return true;
-            }
-        }
-        if require_ascii_table {
-            self.buffer = Some(buffer);
-            return false;
-        }
-
-        // Standard rune-font shaping pass.
-        buffer.clear();
-        buffer.set_cluster_level(BufferClusterLevel::MonotoneCharacters);
-        let run_chars = char_range.len();
-        buffer.reserve(run_chars);
-        if run_chars > self.peak_buffer_chars {
-            self.peak_buffer_chars = run_chars;
-            *grew = true;
-        }
-        for (char_idx, ch) in run_text.chars().enumerate() { buffer.add(ch, char_idx as u32); }
-        // Must run after `buffer.add(...)` because `UnicodeBuffer::add` resets post-context.
-        buffer.set_pre_context(&text[..byte_range.start]);
-        buffer.set_post_context(&text[byte_range.end..]);
-        buffer.set_direction(direction);
-        buffer.set_script(hb_script);
-        if let Some(lang) = hb_lang { buffer.set_language(lang); }
-        self.harf_bytes_submitted = self.harf_bytes_submitted.saturating_add(run_text.len());
-        let gbuf = harf_shaper.shape(
-            buffer,
-            ShapeOptions::new()
-                .plan(Some(plan))
-                .features(&self.features_scratch)
-                .point_size(Some(style.font_size)),
-        );
-        let coords = harf_shaper.coords();
-        let (_, metrics, upem) = resolve_metrics_in(&mut self.metrics_cache, &mut self.ascii_hot, blob, face_index, style.font_size, coords, grew);
-        if self.capture_last_ascii_table
-            && run_ascii_mask.is_some()
-            && let Some(AsciiTableState::Ready(table, _)) = self.ascii_cache.get_mut(plan_key)
-        {
-            self.last_ascii_table = Some((Arc::clone(table), style.font_size / upem));
-        }
-        let metrics_index = builder.intern_metrics(metrics);
-        emit_shaped_run(
-            builder, text, byte_range, char_range, analysis.char_info(),
-            flattened.char_style_indices, style, run_style_idx, face_id, metrics_index,
-            upem, bidi_level, is_emoji, gbuf.glyph_infos(), gbuf.glyph_positions(),
-            coords, &mut self.char_bytes_scratch,
-        );
-        self.buffer = Some(gbuf.clear());
-        true
+        self.shape_single_run_cold(&ctx, seg_plan, builder, grew)
     }
 
 }
@@ -728,78 +559,4 @@ fn build_shaper_features(
         }
         out.push(FontFeature::new(Tag::new(f.tag), u32::from(f.value)));
     }
-}
-
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-#[allow(clippy::too_many_arguments)]
-fn emit_platform_run(
-    builder: &mut ShapedParagraphBuilder,
-    text: &str,
-    byte_range: Range<usize>,
-    char_range: Range<usize>,
-    infos: &[super::analyze::CharInfo],
-    char_style_indices: &[u32],
-    style: &SpanInput<'_>,
-    run_style_idx: u32,
-    face_id: u32,
-    metrics_index: u32,
-    bidi_level: BidiLevel,
-) {
-    let run_text = &text[byte_range.clone()];
-    if run_text.is_empty() { return; }
-    let mut graphemes: Vec<u32> = Vec::new();
-    let mut g_char_starts: Vec<usize> = Vec::new();
-    let mut units: Vec<u32> = Vec::new();
-    for (ci_rel, (bi_rel, _)) in run_text.char_indices().enumerate() {
-        let info = infos[char_range.start + ci_rel];
-        if ci_rel == 0 || info.is_grapheme_start() {
-            graphemes.push(bi_rel as u32);
-            g_char_starts.push(ci_rel);
-        }
-        if ci_rel == 0 || info.is_soft_wrap_before() {
-            units.push(bi_rel as u32);
-        }
-    }
-    let glyphs = crate::fonts::platform_face::shape_engine_run(
-        run_text, style.font_size, style.weight.value(),
-        style.font_style != crate::fonts::locale::FontStyle::Normal, bidi_level.is_rtl(),
-        style.locale.as_ref().map(|l| l.as_str()), &units, &graphemes,
-    );
-    let (cluster_start, glyph_start) = (builder.clusters.len() as u32, builder.glyphs.len() as u32);
-    let (mut run_advance, mut run_multi_span) = (0.0_f32, false);
-    for (gi, &g_rel) in graphemes.iter().enumerate() {
-        let b_start = byte_range.start + g_rel as usize;
-        let b_end = graphemes.get(gi + 1).map_or(byte_range.end, |&n| byte_range.start + n as usize);
-        let info = infos[char_range.start + g_char_starts[gi]];
-        let c_style = if char_style_indices.is_empty() { 0 } else { char_style_indices[char_range.start + g_char_starts[gi]] };
-        builder.push_cluster_style(!char_style_indices.is_empty(), builder.clusters.len(), run_style_idx, c_style, &mut run_multi_span);
-        let (gid, adv, _x_off) = glyphs.get(gi).copied().unwrap_or((1, 0.0, 0.0));
-        let is_nl = info.whitespace == super::unicode::Whitespace::Newline;
-        builder.has_notdef |= !is_nl && gid == 0;
-        let first_ch = text[b_start..].chars().next().unwrap_or('\0');
-        cluster_map::record_cluster_l1(builder, builder.clusters.len() as u32, info, first_ch);
-        let spacing_extra = if is_nl { 0.0 } else {
-            let mut extra = 0.0_f32;
-            if style.letter_spacing != 0.0 && !super::unicode::is_zero_width_format_control(first_ch) { extra += style.letter_spacing; }
-            if style.word_spacing != 0.0 && info.whitespace.is_space_or_nbsp() { extra += style.word_spacing; }
-            extra
-        };
-        let final_adv = if is_nl { 0.0 } else { adv + spacing_extra };
-        run_advance += final_adv;
-        builder.clusters.push(super::shaped::ShapedCluster::new(
-            b_start as u32, (b_end - b_start).min(u16::MAX as usize) as u16, final_adv, gid,
-            if is_nl { 0 } else { 1 }, !is_nl, info.whitespace, info.is_soft_wrap_before(),
-            info.is_word_boundary(), false, true,
-        ));
-    }
-    let flags = if run_multi_span { super::shaped::RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
-    builder.run_style_indices.push(run_style_idx);
-    builder.runs.push(super::shaped::ShapedRun {
-        byte_start: byte_range.start as u32, byte_end: byte_range.end as u32,
-        cluster_start, cluster_end: builder.clusters.len() as u32,
-        glyph_start, glyph_end: builder.glyphs.len() as u32,
-        face_id, span_id: style.span_id, font_size: style.font_size, advance: run_advance,
-        mono_shift_px: style.mono_shift_px, metrics_index, coords_start: 0, coords_len: 0,
-        bidi_level, synth_bold: style.synth_bold, flags,
-    });
 }
