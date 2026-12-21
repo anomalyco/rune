@@ -427,6 +427,7 @@ impl<'a> Vm<'a> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn reset_program(&mut self, kind: ProgramKind, is_composite: bool) {
         self.initial_program = kind;
         self.current_program = kind;
