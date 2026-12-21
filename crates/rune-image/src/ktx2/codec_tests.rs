@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 
-use super::tests::{astc_void_extent, build_ktx2};
+use super::tests::{astc_void_extent, build_ktx2, zstd_wrap_raw_or_rle};
 use super::*;
 use crate::ImageCache;
 use crate::pixels::ImageAtlas;
@@ -473,4 +473,216 @@ fn web_from_url_ktx2_helper_decodes_natively_and_prefixes_errors() {
     .err()
     .unwrap();
     assert!(err.0.starts_with("https://example.com/bad.ktx2: "), "{err}");
+}
+
+#[test]
+fn zstd_decompress_into_matches_decompress_across_edges_and_errors() {
+    let assert_parity = |label: &str, input: &[u8], cap: usize| {
+        let mut dst = vec![0xA5u8; cap];
+        let got = zstd::decompress_into(input, &mut dst);
+        let want = zstd::decompress(input, cap);
+        match (got, want) {
+            (Ok(n), Ok(vec)) => {
+                assert_eq!(n, vec.len(), "{label}: written length mismatch (cap={cap})");
+                assert_eq!(&dst[..n], vec.as_slice(), "{label}: payload mismatch (cap={cap})");
+                assert!(dst[n..].iter().all(|&b| b == 0xA5), "{label}: overwrote tail past written={n}");
+            }
+            (Err(ge), Err(we)) => assert_eq!(ge.0, we.0, "{label}: error mismatch (cap={cap})"),
+            (g, w) => panic!("{label}: result mismatch (cap={cap}): got={g:?} want={w:?}"),
+        }
+    };
+    let push_blk = |out: &mut Vec<u8>, last: bool, btype: u32, size: usize| {
+        let bh = u32::from(last) | (btype << 1) | ((size as u32) << 3);
+        out.extend_from_slice(&[bh as u8, (bh >> 8) as u8, (bh >> 16) as u8]);
+    };
+    let make_seq_frame = |wd: u8, lits: &[u8], ll_sym: u8, of_sym: u8, ml_sym: u8, bits: &[u8]| -> Vec<u8> {
+        let mut s = Vec::new();
+        s.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+        s.extend_from_slice(&[0x00, wd]); // non-single-segment, no FCS, no checksum
+        let mut blk = Vec::with_capacity(7 + lits.len() + bits.len());
+        blk.push((lits.len() as u8) << 3); // raw literals, 1-byte header
+        blk.extend_from_slice(lits);
+        blk.extend_from_slice(&[0x01, 0x54, ll_sym, of_sym, ml_sym]);
+        blk.extend_from_slice(bits);
+        push_blk(&mut s, true, 2, blk.len());
+        s.extend_from_slice(&blk);
+        s
+    };
+
+    // Empty and single-byte frames (with checksum), across exact / short / oversized buffers.
+    let empty_frame = zstd_wrap_raw_or_rle(&[], true);
+    for cap in [0, 1, 4] {
+        assert_parity("empty", &empty_frame, cap);
+    }
+    let single = zstd_wrap_raw_or_rle(&[0x42], true);
+    assert_eq!(zstd::decompress(&single, 1).unwrap().as_slice(), &[0x42]);
+    for cap in [0, 1, 2] {
+        assert_parity("single", &single, cap);
+    }
+
+    // Compressed block with 0 sequences (literals only), no FCS.
+    let mut lit_only = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    let lo_blk = [0x18, b'h', b'i', b'!', 0x00];
+    push_blk(&mut lit_only, true, 2, lo_blk.len());
+    lit_only.extend_from_slice(&lo_blk);
+    assert_eq!(zstd::decompress(&lit_only, 4).unwrap(), b"hi!");
+
+    // LZ77 match modes: non-overlapping (offset >= len), RLE (offset == 1), overlapping doubling (1 < offset < len).
+    let non_overlap = make_seq_frame(0x00, b"WXYZ", 4, 2, 0, &[0x07]); // offset=4, len=3
+    assert_eq!(zstd::decompress(&non_overlap, 8).unwrap(), b"WXYZWXY");
+    let off_one = make_seq_frame(0x00, b"X", 1, 2, 2, &[0x04]); // offset=1, len=5
+    assert_eq!(zstd::decompress(&off_one, 8).unwrap(), b"XXXXXX");
+    let overlap_3 = make_seq_frame(0x00, b"ABC", 3, 2, 7, &[0x06]); // offset=3, len=10
+    assert_eq!(zstd::decompress(&overlap_3, 16).unwrap(), b"ABCABCABCABCA");
+    let overlap_tail = make_seq_frame(0xFF, b"PQrs", 2, 2, 6, &[0x05]); // wd=0xFF clamps to MAX_WINDOW_SIZE
+    assert_eq!(zstd::decompress(&overlap_tail, 16).unwrap(), b"PQPQPQPQPQPrs");
+
+    // Multi-block frame (raw + RLE + compressed cross-block match) followed by skippable + second frame.
+    let mut multi = vec![0x28, 0xB5, 0x2F, 0xFD, 0x00, 0x00];
+    push_blk(&mut multi, false, 0, 4);
+    multi.extend_from_slice(b"1234");
+    push_blk(&mut multi, false, 1, 3);
+    multi.push(b'-');
+    let mb_blk = [0x08, b'!', 0x01, 0x54, 0x01, 0x03, 0x01, 0x0B]; // offset=8, len=4 -> "1234"
+    push_blk(&mut multi, true, 2, mb_blk.len());
+    multi.extend_from_slice(&mb_blk);
+    multi.extend_from_slice(&0x184D_2A50u32.to_le_bytes()); // skippable frame (2 bytes)
+    multi.extend_from_slice(&2u32.to_le_bytes());
+    multi.extend_from_slice(&[0xFE, 0xED]);
+    multi.extend_from_slice(&zstd_wrap_raw_or_rle(b"OK", true));
+    assert_eq!(zstd::decompress(&multi, 32).unwrap(), b"1234---!1234OK");
+
+    // Exact-fit, 1-byte-short (truncated dst), and 1-byte-extra (oversized dst) parity.
+    for (label, frame, len) in [
+        ("lit_only", lit_only.as_slice(), 3usize),
+        ("non_overlap", non_overlap.as_slice(), 7),
+        ("off_one", off_one.as_slice(), 6),
+        ("overlap_3", overlap_3.as_slice(), 13),
+        ("overlap_tail", overlap_tail.as_slice(), 13),
+    ] {
+        for cap in [len - 1, len, len + 1] {
+            assert_parity(label, frame, cap);
+        }
+    }
+    // Truncate inside raw (3), RLE (6), compressed match (11), second-frame FCS (13), exact (14), extra (15).
+    for cap in [3, 6, 11, 13, 14, 15] {
+        assert_parity("multi", &multi, cap);
+    }
+
+    // Trailing garbage, empty/skippable-only, reserved header/block bits, window/OOB match, bad checksum.
+    let mut trail_short = single.clone();
+    trail_short.push(0xAA);
+    let mut trail_word = single;
+    trail_word.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    let skip_only = [0x50u8, 0x2A, 0x4D, 0x18, 0x00, 0x00, 0x00, 0x00];
+    let bad_fhd = [0x28u8, 0xB5, 0x2F, 0xFD, 0x08];
+    let bad_blk = [0x28u8, 0xB5, 0x2F, 0xFD, 0x00, 0x00, 0x07, 0x00, 0x00];
+    let bad_dict = [0x28u8, 0xB5, 0x2F, 0xFD, 0x01, 0x00, 0x01];
+    let oob_match = make_seq_frame(0x00, b"A", 1, 2, 0, &[0x05]); // offset=2 with 1 byte written
+    let mut over_win = vec![0x28, 0xB5, 0x2F, 0xFD, 0x20, 4]; // single-segment fcs=4 -> window=4
+    push_blk(&mut over_win, true, 0, 8);
+    over_win.extend_from_slice(&[0u8; 8]);
+    let mut bad_cs = zstd_wrap_raw_or_rle(b"checksum", true);
+    if let Some(last) = bad_cs.last_mut() {
+        *last ^= 0x01;
+    }
+    for (label, bad) in [
+        ("empty_input", b"".as_slice()),
+        ("skip_only", skip_only.as_slice()),
+        ("trail_short", trail_short.as_slice()),
+        ("trail_word", trail_word.as_slice()),
+        ("bad_fhd", bad_fhd.as_slice()),
+        ("bad_blk", bad_blk.as_slice()),
+        ("bad_dict", bad_dict.as_slice()),
+        ("oob_match", oob_match.as_slice()),
+        ("over_win", over_win.as_slice()),
+        ("bad_cs", bad_cs.as_slice()),
+    ] {
+        assert_parity(label, bad, 32);
+    }
+
+    // Empty direct Arc<[u8]> allocation stays valid and uniquely mutable.
+    let mut empty_arc = alloc_zeroed_arc(0);
+    assert!(empty_arc.is_empty());
+    assert_eq!(Arc::get_mut(&mut empty_arc).map(|s| s.len()), Some(0));
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn ktx2_direct_arc_file_and_slice_round_trip_and_length_errors() {
+    let dir = std::env::temp_dir().join(format!(
+        "rune-ktx2-direct-arc-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 16x16 -> 1x1 ASTC 4x4; mip 0 is uniform (17 B RLE zstd) while mip 1 is varied (80 B raw zstd)
+    // so the reused `raw_buf` exercises both shrink and grow across consecutive mip levels.
+    let lv0 = vec![0x3Cu8; 16 * 16];
+    let lv1: Vec<u8> = (0..64u8).map(|i| i.wrapping_mul(31).wrapping_add(7)).collect();
+    let lv2 = vec![0x5Au8; 16];
+    let lv3 = vec![0x11u8; 16];
+    let lv4 = vec![0x99u8; 16];
+    let levels = [lv0, lv1, lv2, lv3, lv4];
+    let limits = ImageLimits::new();
+
+    for zstd_on in [false, true] {
+        let (ktx, _) = build_ktx2(158, 16, 16, &levels, zstd_on, 1, 2, false, Some("rd"));
+        let path = dir.join(if zstd_on { "zstd.ktx2" } else { "raw.ktx2" });
+        std::fs::write(&path, &ktx).unwrap();
+
+        let Some(Ok(from_slice)) = decode_bytes_with_limits(&ktx, None, limits, &|| true) else {
+            panic!("slice decode failed (zstd={zstd_on})");
+        };
+        let Some(Ok(FileOrKtx2::Ktx2 { decoded: from_file })) =
+            read_file_or_ktx2(&path, 1024 * 1024, None, limits, &|| true)
+        else {
+            panic!("file decode failed (zstd={zstd_on})");
+        };
+        let s_chain = from_slice.blocks.expect("slice blocks");
+        let f_chain = from_file.blocks.expect("file blocks");
+        assert_eq!(s_chain.mip_count(), levels.len());
+        assert_eq!(f_chain.mip_count(), levels.len());
+        for (i, want) in levels.iter().enumerate() {
+            assert_eq!(s_chain.level_bytes(i), Some(want.as_slice()), "slice lv{i} zstd={zstd_on}");
+            assert_eq!(f_chain.level_bytes(i), Some(want.as_slice()), "file lv{i} zstd={zstd_on}");
+        }
+    }
+
+    // Uncompressed byteLength mismatch on file load reports the exact existing error.
+    let (mut bad_raw, _) = build_ktx2(158, 4, 4, &[vec![0xAB; 16]], false, 1, 2, false, None);
+    bad_raw[88..96].copy_from_slice(&15u64.to_le_bytes());
+    let bad_raw_path = dir.join("bad_raw_len.ktx2");
+    std::fs::write(&bad_raw_path, &bad_raw).unwrap();
+    let Some(Err(fail)) = read_file_or_ktx2(&bad_raw_path, 1024, None, limits, &|| true) else {
+        panic!("expected byteLength mismatch error");
+    };
+    assert_eq!(fail.error.0, "KTX2 level byteLength 15 does not match expected 16");
+
+    // Zstd level decoding 1 byte short or 1 byte long fails identically on slice and file paths.
+    for (name, bad_len, needle) in [
+        ("zstd_short.ktx2", 15usize, "KTX2 zstd level decoded 15 bytes, expected 16"),
+        ("zstd_long.ktx2", 17usize, "declared frame content size exceeds limit"),
+    ] {
+        let mut payload = zstd_wrap_raw_or_rle(&vec![0x7E; bad_len], true);
+        let (mut ktx, _) = build_ktx2(158, 4, 4, &[vec![0x7E; 16]], true, 1, 2, false, None);
+        let off = ktx.len() as u64;
+        ktx[80..88].copy_from_slice(&off.to_le_bytes());
+        ktx[88..96].copy_from_slice(&(payload.len() as u64).to_le_bytes());
+        ktx[96..104].copy_from_slice(&16u64.to_le_bytes());
+        ktx.append(&mut payload);
+        let Some(Err(slice_err)) = decode_bytes_with_limits(&ktx, None, limits, &|| true) else {
+            panic!("expected slice error for {name}");
+        };
+        assert!(slice_err.0.contains(needle), "{name} slice: {}", slice_err.0);
+        let p = dir.join(name);
+        std::fs::write(&p, &ktx).unwrap();
+        let Some(Err(file_err)) = read_file_or_ktx2(&p, 1024, None, limits, &|| true) else {
+            panic!("expected file error for {name}");
+        };
+        assert_eq!(file_err.error.0, slice_err.0, "{name} error parity");
+    }
+
+    std::fs::remove_dir_all(&dir).ok();
 }
