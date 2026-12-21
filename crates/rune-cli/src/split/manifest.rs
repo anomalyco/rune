@@ -324,10 +324,13 @@ pub(crate) fn measure_brotli_bytes_batch(items: &[&[u8]], skip: bool) -> Vec<Opt
             }));
         }
         for handle in handles {
-            if let Ok(pairs) = handle.join() {
-                for (idx, size) in pairs {
-                    out[idx] = size;
+            match handle.join() {
+                Ok(pairs) => {
+                    for (idx, val) in pairs {
+                        out[idx] = val;
+                    }
                 }
+                Err(payload) => std::panic::resume_unwind(payload),
             }
         }
     });
