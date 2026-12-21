@@ -259,7 +259,21 @@ struct SurfaceExtras {
     staging: Option<rune_staging::Staging>,
     byte_rings: byte_ring::ByteRingPool,
     damage: damage::SurfaceDamageTracker,
+    live_keys: rune_core::FxHashSet<usize>,
     quiet_prepares: u32,
+}
+
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
+#[inline]
+fn key_in_draws(
+    draws: &[SurfaceDraw],
+    live_keys: Option<&rune_core::FxHashSet<usize>>,
+    key: usize,
+) -> bool {
+    match live_keys {
+        Some(set) => set.contains(&key),
+        None => draws.iter().any(|d| d.surface.key() == key),
+    }
 }
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
@@ -434,8 +448,9 @@ pub struct SurfaceRenderer {
     /// Applied on floating-point linear targets when tone-mapping `Transfer::Pq` and
     /// `Transfer::Hlg`; non-float and `srgb_blend` targets always tone-map to `1.0`.
     edr_headroom: f32,
-    /// Lazily boxed staging handle, 2-slot `ByteFrame` texture ring, and per-surface damage state.
-    /// Stored behind `Option<Box<_>>` so `SurfaceRenderer::with_pipeline` initializes `staging: None`.
+    /// Lazily boxed staging handle, 2-slot `ByteFrame` texture ring, reusable live-key set, and
+    /// per-surface damage state. Stored behind `Option<Box<_>>` so `SurfaceRenderer::with_pipeline`
+    /// initializes `staging: None`.
     staging: Option<Box<SurfaceExtras>>,
     #[cfg(test)]
     uniform_writes: std::sync::atomic::AtomicUsize,
@@ -541,6 +556,9 @@ impl SurfaceRenderer {
                 |tex| importer.is_cached_texture(tex),
                 &mut evicted,
             );
+            extras.damage.trim_unused();
+            extras.live_keys.clear();
+            extras.live_keys.shrink_to_fit();
         }
         if !evicted.is_empty() {
             for p in &mut self.draws {

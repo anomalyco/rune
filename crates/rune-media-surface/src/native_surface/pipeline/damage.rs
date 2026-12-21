@@ -219,6 +219,7 @@ fn map_subrect_to_screen(
 pub(super) struct SurfaceDamageTracker {
     committed: Vec<TrackedSurfaceDraw>,
     latest: Vec<TrackedSurfaceDraw>,
+    scratch: Vec<TrackedSurfaceDraw>,
     committed_mode: Option<(bool, u32, (u32, u32))>,
     latest_mode: Option<(bool, u32, (u32, u32))>,
     committed_flag: AtomicBool,
@@ -233,6 +234,35 @@ impl SurfaceDamageTracker {
     #[inline]
     pub(super) fn mark_committed(&self) {
         self.committed_flag.store(true, Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub(super) fn take_scratch(&mut self, cap: usize) -> Vec<TrackedSurfaceDraw> {
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        buf.reserve(cap);
+        buf
+    }
+
+    pub(super) fn trim_unused(&mut self) {
+        self.scratch.clear();
+        self.scratch.shrink_to_fit();
+        for buf in [&mut self.committed, &mut self.latest] {
+            if buf.is_empty() {
+                buf.shrink_to_fit();
+            }
+        }
+        for buf in [&mut self.active_rects, &mut self.removed_rects] {
+            if buf.is_empty() {
+                buf.shrink_to_fit();
+            }
+        }
+        if self.active_bounds.is_empty() {
+            self.active_bounds.shrink_to_fit();
+        }
+        if self.changed_befores.is_empty() {
+            self.changed_befores.shrink_to_fit();
+        }
     }
 
     #[inline]
@@ -276,13 +306,16 @@ impl SurfaceDamageTracker {
         edr_headroom: f32,
         viewport: (u32, u32),
     ) -> bool {
+        let mut retired = std::mem::replace(&mut self.latest, next_draws);
         if std::mem::replace(self.committed_flag.get_mut(), false) {
-            self.committed.clear();
-            self.committed.extend(self.latest.iter().cloned());
             self.committed_mode = self.latest_mode;
+            retired = std::mem::replace(&mut self.committed, retired);
+        }
+        retired.clear();
+        if retired.capacity() > self.scratch.capacity() {
+            self.scratch = retired;
         }
         let mode = (srgb_blend, edr_headroom.to_bits(), viewport);
-        self.latest = next_draws;
         self.latest_mode = Some(mode);
         self.recompute()
     }
@@ -428,5 +461,135 @@ impl SurfaceDamageTracker {
         self.changed_befores.dedup();
 
         !mode_changed && !scope_forces_whole && self.changed_befores.is_empty()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ColorInfo, ImageFilter, Orient, SurfaceDamageTracker, SurfaceFit, SurfaceGeomStamp,
+        SurfacePlace, TrackedSurfaceDraw,
+    };
+
+    fn sample_draw(
+        key: usize,
+        draw_index: usize,
+        before_instance: u32,
+        revision: u64,
+        x: u32,
+    ) -> TrackedSurfaceDraw {
+        let rect = [x as f32, 0.0, 10.0, 10.0];
+        let clip = [0.0, 0.0, 1000.0, 100.0];
+        TrackedSurfaceDraw {
+            key,
+            draw_index,
+            before_instance,
+            enclosing_scope: 0,
+            in_plain_scope: true,
+            revision,
+            frame_id: revision,
+            geom: SurfaceGeomStamp {
+                place: SurfacePlace::CENTRED,
+                filter: ImageFilter::Linear,
+                fit: SurfaceFit::Fit,
+                rect: rect.map(f32::to_bits),
+                radii: [0.0f32; 4].map(f32::to_bits),
+                clip: clip.map(f32::to_bits),
+                fade: [0; 4],
+                opacity: 1.0f32.to_bits(),
+                upright_size: [10, 10],
+                crop_bits: [0.0f32, 0.0, 10.0, 10.0].map(f32::to_bits),
+                orient: Orient::UP,
+                mirrored: false,
+                format_tag: 0,
+                color: ColorInfo::default(),
+                hdr_peak_bits: u32::MAX,
+                punch: false,
+            },
+            rect,
+            clip,
+            image_rect: [0.0, 0.0, 10.0, 10.0],
+            coded_size: [10, 10],
+            biplanar: false,
+            is_full_crop: true,
+            exact: true,
+            screen_bounds: Some([x, 0, x + 10, 10]),
+            byte_delta: None,
+        }
+    }
+
+    fn fill_pair(buf: &mut Vec<TrackedSurfaceDraw>, rev_a: u64, rev_b: u64) {
+        buf.push(sample_draw(1, 0, 1, rev_a, 0));
+        buf.push(sample_draw(2, 1, 2, rev_b, 12));
+    }
+
+    #[test]
+    fn scratch_swap_preserves_uncommitted_baseline_and_recycles_buffers() {
+        let mut tracker = SurfaceDamageTracker::default();
+        let empty = tracker.take_scratch(0);
+        assert!(empty.is_empty());
+        assert_eq!(empty.capacity(), 0);
+
+        let mut buf = tracker.take_scratch(2);
+        fill_pair(&mut buf, 1, 1);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[1, 2]);
+        tracker.mark_committed();
+
+        // Consecutive uncommitted prepares compare against the committed (1, 1) baseline.
+        let mut buf = tracker.take_scratch(2);
+        let first_uncommitted_addr = buf.as_ptr().addr();
+        fill_pair(&mut buf, 2, 1);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[1]);
+        assert_eq!(tracker.active_rects(), &[[0, 0, 10, 10]]);
+
+        let mut buf = tracker.take_scratch(2);
+        assert!(buf.is_empty());
+        assert!(buf.capacity() >= 2);
+        fill_pair(&mut buf, 1, 1);
+        assert!(tracker.update(buf, false, 1.0, (1000, 100)));
+        assert!(tracker.changed_befores().is_empty());
+        assert!(tracker.active_rects().is_empty());
+        assert!(tracker.removed_rects().is_empty());
+
+        let mut buf = tracker.take_scratch(2);
+        assert_eq!(buf.as_ptr().addr(), first_uncommitted_addr);
+        fill_pair(&mut buf, 1, 2);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[2]);
+        assert_eq!(tracker.active_rects(), &[[12, 0, 22, 10]]);
+
+        // Committing rotates latest (1, 2) into committed and cycles the 3 backing allocations.
+        tracker.mark_committed();
+        let mut addrs = Vec::new();
+        for _ in 0..4 {
+            let mut buf = tracker.take_scratch(2);
+            addrs.push(buf.as_ptr().addr());
+            fill_pair(&mut buf, 1, 2);
+            assert!(tracker.update(buf, false, 1.0, (1000, 100)));
+            tracker.mark_committed();
+        }
+        assert_ne!(addrs[0], addrs[1]);
+        assert_ne!(addrs[1], addrs[2]);
+        assert_ne!(addrs[0], addrs[2]);
+        assert_eq!(addrs[3], addrs[0]);
+
+        // trim_unused releases scratch while preserving the committed (1, 2) baseline.
+        tracker.trim_unused();
+        assert_eq!(tracker.scratch.capacity(), 0);
+        let mut buf = tracker.take_scratch(2);
+        fill_pair(&mut buf, 1, 1);
+        assert!(!tracker.update(buf, false, 1.0, (1000, 100)));
+        assert_eq!(tracker.changed_befores(), &[2]);
+
+        // Once both latest and committed are empty, trim_unused releases their backing buffers.
+        assert!(!tracker.update(Vec::new(), false, 1.0, (1000, 100)));
+        tracker.mark_committed();
+        assert!(tracker.update(Vec::new(), false, 1.0, (1000, 100)));
+        tracker.trim_unused();
+        assert_eq!(tracker.committed.capacity(), 0);
+        assert_eq!(tracker.latest.capacity(), 0);
+        assert_eq!(tracker.scratch.capacity(), 0);
     }
 }

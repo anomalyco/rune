@@ -182,6 +182,33 @@ impl UniformCache {
 /// Bind groups a draw keeps for textures it may show again (a video decoder's ring).
 const KEPT_BINDS: usize = 8;
 
+const LIVE_KEY_SET_THRESHOLD: usize = 16;
+
+/// Returns the relative offset in `slots[start..]` to reuse, checking exact `key` matches before
+/// falling back to `same_imported` so an earlier payload match cannot shadow a later key match.
+#[inline]
+fn match_draw_slot<T>(
+    slots: &[T],
+    start: usize,
+    key: usize,
+    mut key_of: impl FnMut(&T) -> usize,
+    same_imported: impl FnMut(&T) -> bool,
+) -> Option<usize> {
+    let tail = slots.get(start..)?;
+    tail.iter().position(|p| key_of(p) == key).or_else(|| tail.iter().position(same_imported))
+}
+
+#[inline]
+fn insert_draw_slot<T>(slots: &mut Vec<T>, index: usize, value: T, keep_displaced: bool) {
+    let last = slots.len();
+    if index < last && !keep_displaced {
+        slots[index] = value;
+        return;
+    }
+    slots.push(value);
+    if index < last { slots.swap(index, last); }
+}
+
 fn write_uniform(
     staging: Option<&rune_staging::Staging>,
     queue: &rune_gpu::Queue,
@@ -221,19 +248,27 @@ impl SurfaceRenderer {
         }
         let effective_headroom =
             hdr::effective_headroom(self.target_format, self.srgb_blend, self.edr_headroom);
-        self.importer.prepare_retain(draws);
-        let extras = self.staging.get_or_insert_with(Default::default);
-        extras.byte_rings.retain(|key| {
-            draws.iter().any(|d| d.surface.key() == key) || self.importer.has_cached_key(key)
-        });
-        // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
-        let staging_lost = extras
-            .staging
-            .as_ref()
-            .map_or(0, rune_staging::Staging::lost);
-        let mut tracked = Vec::with_capacity(draws.len());
+        let use_live_keys = draws.len() > LIVE_KEY_SET_THRESHOLD;
+        let (staging_lost, mut tracked) = {
+            let extras = self.staging.get_or_insert_with(Default::default);
+            let live_keys = if use_live_keys {
+                extras.live_keys.clear();
+                extras.live_keys.extend(draws.iter().map(|d| d.surface.key()));
+                Some(&extras.live_keys)
+            } else {
+                None
+            };
+            self.importer.prepare_retain(draws, live_keys);
+            let importer = &self.importer;
+            extras.byte_rings.retain(|key| {
+                super::key_in_draws(draws, live_keys, key) || importer.has_cached_key(key)
+            });
+            // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
+            let staging_lost = extras.staging.as_ref().map_or(0, rune_staging::Staging::lost);
+            (staging_lost, extras.damage.take_scratch(draws.len()))
+        };
         let mut count = 0;
-        for d in draws {
+        for (draw_idx, d) in draws.iter().enumerate() {
             let Some((frame, mirrored, revision, byte_delta)) = d.surface.latest_draw_snapshot()
             else {
                 let key = d.surface.key();
@@ -311,9 +346,11 @@ impl SurfaceRenderer {
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
             // when the picture is in textures it bound before with the same filter.
-            if let Some(p) = self.draws.get_mut(count).filter(|p| {
-                p.surface.key() == d.surface.key() || Arc::ptr_eq(&p.imported, &imported)
-            }) {
+            if let Some(rel) = match_draw_slot(
+                &self.draws, count, key, |p| p.surface.key(), |p| Arc::ptr_eq(&p.imported, &imported),
+            ) {
+                if rel > 0 { self.draws.swap(count, count + rel); }
+                let p = &mut self.draws[count];
                 *p.drawn.get_mut() = false;
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
@@ -418,11 +455,12 @@ impl SurfaceRenderer {
                     punch: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };
-                if count < self.draws.len() {
-                    self.draws[count] = p;
-                } else {
-                    self.draws.push(p);
-                }
+                let keep_displaced = count < self.draws.len() && super::key_in_draws(
+                    &draws[draw_idx + 1..],
+                    self.staging.as_deref().filter(|_| use_live_keys).map(|e| &e.live_keys),
+                    self.draws[count].surface.key(),
+                );
+                insert_draw_slot(&mut self.draws, count, p, keep_displaced);
             }
             let punch = self.punch_for(self.target_format).is_some() && self.punched.contains(&key);
             let p = &mut self.draws[count];
@@ -741,5 +779,78 @@ mod abi_tests {
             assert_eq!(member.name.as_str(), field, "Uniforms.{field} name");
             assert_eq!(member.offset as usize, offset, "Uniforms.{field} offset");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{insert_draw_slot, match_draw_slot};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Slot {
+        key: usize,
+        imp: usize,
+        id: u32,
+    }
+
+    #[test]
+    fn match_draw_slot_finds_shifted_prioritizes_key_and_separates_duplicates() {
+        let mut slots = [
+            Slot { key: 1, imp: 10, id: 1 },
+            Slot { key: 2, imp: 20, id: 2 },
+            Slot { key: 3, imp: 30, id: 3 },
+        ];
+        assert_eq!(match_draw_slot(&slots, 0, 2, |s| s.key, |s| s.imp == 20), Some(1));
+        slots.swap(0, 1);
+        assert_eq!(match_draw_slot(&slots, 1, 3, |s| s.key, |s| s.imp == 30), Some(1));
+        slots.swap(1, 2);
+        assert_eq!(slots[0].id, 2);
+        assert_eq!(slots[1].id, 3);
+        assert_eq!(slots[2].id, 1);
+
+        // Earlier imported payload match must not shadow a later exact surface-key match.
+        let priority = [
+            Slot { key: 99, imp: 7, id: 1 },
+            Slot { key: 10, imp: 8, id: 2 },
+        ];
+        assert_eq!(match_draw_slot(&priority, 0, 10, |s| s.key, |s| s.imp == 7), Some(1));
+        assert_eq!(match_draw_slot(&priority, 0, 42, |s| s.key, |s| s.imp == 7), Some(0));
+        assert_eq!(match_draw_slot(&priority, 0, 42, |s| s.key, |s| s.imp == 99), None);
+
+        // Duplicate keys consume distinct slots from the unmatched tail only.
+        let dups = [
+            Slot { key: 10, imp: 1, id: 100 },
+            Slot { key: 10, imp: 1, id: 101 },
+            Slot { key: 20, imp: 2, id: 200 },
+        ];
+        assert_eq!(match_draw_slot(&dups, 0, 10, |s| s.key, |s| s.imp == 1), Some(0));
+        assert_eq!(dups[0].id, 100);
+        assert_eq!(match_draw_slot(&dups, 1, 10, |s| s.key, |s| s.imp == 1), Some(0));
+        assert_eq!(dups[1].id, 101);
+        assert_eq!(match_draw_slot(&dups, 2, 10, |s| s.key, |s| s.imp == 1), None);
+        assert_eq!(match_draw_slot(&dups, 3, 10, |s| s.key, |s| s.imp == 1), None);
+        assert_eq!(match_draw_slot(&dups, 9, 10, |s| s.key, |s| s.imp == 1), None);
+    }
+
+    #[test]
+    fn insert_draw_slot_preserves_live_displaced_on_prepend_and_overwrites_dead() {
+        let mut slots = vec![
+            Slot { key: 1, imp: 10, id: 1 },
+            Slot { key: 2, imp: 20, id: 2 },
+        ];
+        insert_draw_slot(&mut slots, 0, Slot { key: 9, imp: 90, id: 3 }, true);
+        assert_eq!(match_draw_slot(&slots, 1, 1, |s| s.key, |s| s.imp == 10), Some(1));
+        slots.swap(1, 2);
+        assert_eq!(match_draw_slot(&slots, 2, 2, |s| s.key, |s| s.imp == 20), Some(0));
+        assert_eq!(slots.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 1, 2]);
+
+        let mut dead = vec![
+            Slot { key: 1, imp: 10, id: 1 },
+            Slot { key: 2, imp: 20, id: 2 },
+        ];
+        insert_draw_slot(&mut dead, 0, Slot { key: 9, imp: 90, id: 3 }, false);
+        assert_eq!(dead.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 2]);
+        insert_draw_slot(&mut dead, 2, Slot { key: 4, imp: 40, id: 4 }, true);
+        assert_eq!(dead.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 2, 4]);
     }
 }

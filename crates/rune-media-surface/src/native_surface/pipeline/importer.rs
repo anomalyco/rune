@@ -303,18 +303,22 @@ impl SurfaceImporter {
     }
 
     #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
-    pub(super) fn prepare_retain(&mut self, draws: &[SurfaceDraw]) {
+    pub(super) fn prepare_retain(
+        &mut self,
+        draws: &[SurfaceDraw],
+        live_keys: Option<&rune_core::FxHashSet<usize>>,
+    ) {
         let current_gen = *self.frame_gen.get_mut();
         self.last_prune_gen = current_gen;
         self.retain_cached(|key, entry| {
             if entry.direct && entry.last_direct_gen.saturating_add(1) < current_gen {
                 entry.direct = false;
             }
-            entry.direct || draws.iter().any(|d| d.surface.key() == key)
+            entry.direct || super::key_in_draws(draws, live_keys, key)
         });
         #[cfg(all(not(target_arch = "wasm32"), any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", target_os = "windows", test)))]
         self.deferred.retain_surfaces(|key| {
-            draws.iter().any(|d| d.surface.key() == key) || self.cache.get(&key).is_some_and(|e| e.direct)
+            super::key_in_draws(draws, live_keys, key) || self.cache.get(&key).is_some_and(|e| e.direct)
         });
     }
 
