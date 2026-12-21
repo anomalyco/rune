@@ -598,7 +598,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw.clone();
         // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW` command signature (16 B).
-        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, buffer.base_offset + offset, None, 0) };
         self.encoder.stats.commands += 1;
         Ok(())
     }
@@ -617,7 +617,7 @@ impl<'a> Dx12RenderPass<'a> {
         self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.draw_indexed.clone();
         // SAFETY: `sig` is a live `D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED` signature (20 B).
-        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, buffer.base_offset + offset, None, 0) };
         self.encoder.stats.commands += 1;
         Ok(())
     }
@@ -774,7 +774,7 @@ impl<'a> Dx12ComputePass<'a> {
         self.encoder.retained_mut().buffers.push(buffer.clone());
         let sig = self.encoder.device.command_signatures()?.dispatch.clone();
         // SAFETY: `sig` is a live 12-byte `D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH` signature.
-        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, offset, None, 0) };
+        unsafe { self.list().ExecuteIndirect(&sig, 1, &buffer.resource, buffer.base_offset + offset, None, 0) };
         self.had_dispatch = true;
         self.encoder.stats.commands += 1;
         Ok(())

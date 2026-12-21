@@ -1,13 +1,19 @@
 use std::sync::{Arc, Mutex};
 
+use super::super::ring::UPLOAD_SLAB_SIZE;
 use super::super::texture::{Dx12Texture, Dx12TextureInner, init_subresource_states};
-use super::Dx12Buffer;
+use super::{BufferHeapPlan, Dx12Buffer, select_buffer_heap_plan};
 use crate::dx12::Dx12Instance;
 use crate::types::{
-    BufferAsyncError, BufferDescriptor, BufferUsages, DeviceDescriptor, Extent3d, InstanceFlags,
-    MapMode, RequestAdapterOptions, TextureDimension, TextureFormat, TextureUsages,
+    BufferAsyncError, BufferDescriptor, BufferUsages, CommandEncoderDescriptor, DeviceDescriptor,
+    Extent3d, InstanceFlags, MapMode, Origin3d, PollType, RequestAdapterOptions,
+    TexelCopyBufferLayout, TextureDimension, TextureFormat, TextureUsages,
 };
-use crate::win_com::d3d12::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET};
+use crate::win_com::d3d12::{
+    D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_COMMON,
+    D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_RENDER_TARGET,
+    D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
+};
 
 #[test]
 fn buffer_and_texture_handles_are_compact_and_send_sync() {
@@ -201,4 +207,186 @@ fn pending_or_cancelled_map_does_not_retain_buffer_inner() {
     drop((default_buf, queue, device));
     assert_eq!(*res_drop.lock().unwrap(), Some(Err(BufferAsyncError)));
     drop(instance);
+}
+
+#[test]
+fn staging_upload_heap_plan_classifies_usage_and_size_bounds() {
+    let half_slab = UPLOAD_SLAB_SIZE / 2;
+    assert_eq!(select_buffer_heap_plan(BufferUsages::COPY_SRC, true, 4), BufferHeapPlan::UploadRing);
+    assert_eq!(
+        select_buffer_heap_plan(BufferUsages::COPY_SRC, true, half_slab),
+        BufferHeapPlan::UploadRing,
+    );
+    assert_eq!(
+        select_buffer_heap_plan(BufferUsages::COPY_SRC, true, half_slab + 4),
+        BufferHeapPlan::UploadCommitted,
+    );
+    assert_eq!(select_buffer_heap_plan(BufferUsages::COPY_SRC, false, 4), BufferHeapPlan::Default);
+    assert_eq!(
+        select_buffer_heap_plan(BufferUsages::MAP_WRITE | BufferUsages::COPY_SRC, true, 4),
+        BufferHeapPlan::UploadCommitted,
+    );
+    assert_eq!(
+        select_buffer_heap_plan(BufferUsages::MAP_READ | BufferUsages::COPY_DST, false, 4),
+        BufferHeapPlan::Readback,
+    );
+    for extra in [
+        BufferUsages::COPY_DST,
+        BufferUsages::STORAGE,
+        BufferUsages::VERTEX,
+        BufferUsages::INDEX,
+        BufferUsages::UNIFORM,
+        BufferUsages::INDIRECT,
+        BufferUsages::QUERY_RESOLVE,
+    ] {
+        assert_eq!(
+            select_buffer_heap_plan(BufferUsages::COPY_SRC | extra, true, 4),
+            BufferHeapPlan::Default,
+        );
+    }
+}
+
+#[test]
+fn copy_src_mapped_at_creation_uses_upload_heap_and_rejects_remap() {
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let adapter = instance
+        .request_adapter(&RequestAdapterOptions {
+            force_fallback_adapter: true,
+            ..Default::default()
+        })
+        .expect("select WARP adapter");
+    let (device, queue) = adapter
+        .request_device(&DeviceDescriptor {
+            label: Some("dx12_copy_src_staging_upload"),
+            ..Default::default()
+        })
+        .expect("create WARP D3D12 device");
+
+    let align = u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT);
+    let mk_staging = |size| {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: Some("staging"),
+                size,
+                usage: BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            })
+            .expect("create staging buffer")
+    };
+
+    let small = mk_staging(64);
+    assert_eq!(small.heap_type, D3D12_HEAP_TYPE_UPLOAD);
+    assert_eq!(small.committed_state(), D3D12_RESOURCE_STATE_GENERIC_READ);
+    assert!(small.mapped_ptr.is_some());
+    assert!(small.creation_staging.lock().unwrap().is_none());
+    assert!(small.upload_slice.is_some());
+    assert_eq!(small.base_offset % align, 0);
+    assert!(!small.map_state.is_shared());
+    assert!(small.get_mapped_range(0..64).expect("read small").iter().all(|&b| b == 0));
+    small.get_mapped_range_mut(0..64).expect("write small").fill(0x11);
+    small.unmap().expect("unmap small");
+
+    let small2 = mk_staging(256);
+    assert!(small2.upload_slice.is_some());
+    assert!(small2.base_offset >= align);
+    assert_eq!(small2.base_offset % align, 0);
+    assert_ne!(small2.gpu_va, small.gpu_va);
+    {
+        let mut view = small2.get_mapped_range_mut(0..256).expect("write small2");
+        view.fill(0x22);
+        view[..4].copy_from_slice(&[0xA1, 0xB2, 0xC3, 0xD4]);
+    }
+    small2.unmap().expect("unmap small2");
+    assert!(!device.sync.upload_ring.has_staged());
+
+    let mk_rb = || {
+        device
+            .create_buffer(&BufferDescriptor {
+                label: None,
+                size: 256,
+                usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+            .expect("create readback buffer")
+    };
+    let (rb_buf, rb_tex) = (mk_rb(), mk_rb());
+    let tex = device
+        .create_texture(&crate::types::TextureDescriptor {
+            label: None,
+            size: Extent3d { width: 4, height: 1, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::R8Unorm,
+            usage: TextureUsages::COPY_SRC | TextureUsages::COPY_DST,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create texture");
+    let layout = TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(256), rows_per_image: Some(1) };
+    let ext = Extent3d { width: 4, height: 1, depth_or_array_layers: 1 };
+    let mut enc = device
+        .create_command_encoder(&CommandEncoderDescriptor { label: None })
+        .expect("create encoder");
+    let self_err = enc.copy_buffer_to_buffer(&small, 0, &small, 0, 64).unwrap_err();
+    assert!(self_err.to_string().contains("distinct buffers"));
+    let upload_err = enc.copy_buffer_to_buffer(&small, 0, &small2, 0, 64).unwrap_err();
+    assert!(upload_err.to_string().contains("UPLOAD heap"));
+    enc.copy_buffer_to_buffer(&small2, 0, &rb_buf, 0, 256).expect("copy buf");
+    enc.copy_buffer_to_texture(&small2, layout, &tex, 0, Origin3d::ZERO, ext).expect("copy b2t");
+    enc.copy_texture_to_buffer(&tex, 0, Origin3d::ZERO, &rb_tex, layout, ext).expect("copy t2b");
+    queue.submit([enc.finish().expect("finish")]).expect("submit");
+    device.poll(PollType::wait_indefinitely()).expect("poll after copy");
+
+    let read_back = |rb: &Dx12Buffer| {
+        let done = Arc::new(Mutex::new(None));
+        let done_cb = Arc::clone(&done);
+        rb.map_async(MapMode::Read, 0..256, move |res| {
+            *done_cb.lock().unwrap() = Some(res);
+        });
+        assert_eq!(*done.lock().unwrap(), Some(Ok(())));
+        let out = rb.get_mapped_range(0..256).expect("read map").to_vec();
+        rb.unmap().expect("unmap readback");
+        out
+    };
+    let got_buf = read_back(&rb_buf);
+    assert_eq!(&got_buf[..4], &[0xA1, 0xB2, 0xC3, 0xD4]);
+    assert!(got_buf[4..].iter().all(|&b| b == 0x22));
+    assert_eq!(&read_back(&rb_tex)[..4], &[0xA1, 0xB2, 0xC3, 0xD4]);
+
+    assert_eq!(small2.committed_state(), D3D12_RESOURCE_STATE_GENERIC_READ);
+    for mode in [MapMode::Read, MapMode::Write] {
+        let remap = Arc::new(Mutex::new(None));
+        let remap_cb = Arc::clone(&remap);
+        small.map_async(mode, 0..64, move |res| {
+            *remap_cb.lock().unwrap() = Some(res);
+        });
+        assert_eq!(*remap.lock().unwrap(), Some(Err(BufferAsyncError)));
+    }
+
+    drop((small, small2));
+    device.poll(PollType::wait_indefinitely()).expect("poll after drop");
+    assert_eq!(device.upload_ring_stats().recycled_slabs, 1);
+    let recycled = mk_staging(256);
+    assert!(recycled.get_mapped_range(0..256).expect("read recycled").iter().all(|&b| b == 0));
+
+    let large = mk_staging(UPLOAD_SLAB_SIZE / 2 + 256);
+    assert_eq!(large.heap_type, D3D12_HEAP_TYPE_UPLOAD);
+    assert!(large.upload_slice.is_none());
+    assert_eq!(large.base_offset, 0);
+    assert!(large.mapped_ptr.is_some());
+    assert!(!large.map_state.is_shared());
+    large.unmap().expect("unmap large");
+    assert!(!device.sync.upload_ring.has_staged());
+
+    let rw = device
+        .create_buffer(&BufferDescriptor {
+            label: None,
+            size: 64,
+            usage: BufferUsages::COPY_SRC | BufferUsages::COPY_DST,
+            mapped_at_creation: true,
+        })
+        .expect("create rw buffer");
+    assert_eq!(rw.heap_type, D3D12_HEAP_TYPE_DEFAULT);
+
+    drop((recycled, large, rw, rb_buf, rb_tex, tex, queue, device, instance));
 }
