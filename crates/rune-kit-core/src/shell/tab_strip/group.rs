@@ -10,7 +10,7 @@ use rune::{Anim, Color, Direction, Drag, El, MotionIntent, Spring, Tx, col, el, 
 
 use super::auto_scroll::{self, GroupSnapshot};
 use super::drag::{Release, TabDragState, TearOutSpec};
-use super::layout::{Strip, TabBind};
+use super::layout::{SlotRef, Strip, TabBind};
 use super::TabGroupTearMove;
 use crate::Kit;
 
@@ -117,6 +117,15 @@ pub(super) struct TabStripScratch {
     pub(super) barrier: Vec<bool>,
     pub(super) group_unit: Vec<usize>,
     pub(super) group_prefix: Vec<usize>,
+    pub(super) snap_allow: Vec<bool>,
+    pub(super) snap_partitions: Vec<(usize, usize)>,
+    pub(super) pads: Vec<[f32; 2]>,
+    pub(super) natural_widths: Vec<f32>,
+    pub(super) widths: Vec<f32>,
+    pub(super) pitches: Vec<f32>,
+    pub(super) built: Vec<bool>,
+    pub(super) group_colors: Vec<Option<Color>>,
+    pub(super) key_buf: String,
 }
 
 rune_core::tls::thread_local! {
@@ -129,6 +138,14 @@ rune_core::tls::thread_local! {
 
 #[inline]
 fn reset_scratch_vec<T>(buf: &mut Vec<T>) {
+    buf.clear();
+    if buf.capacity() > TAB_STRIP_SCRATCH_MAX_CAP {
+        buf.shrink_to(TAB_STRIP_SCRATCH_MAX_CAP);
+    }
+}
+
+#[inline]
+fn reset_scratch_str(buf: &mut String) {
     buf.clear();
     if buf.capacity() > TAB_STRIP_SCRATCH_MAX_CAP {
         buf.shrink_to(TAB_STRIP_SCRATCH_MAX_CAP);
@@ -159,7 +176,23 @@ impl TabStripScratch {
             barrier: Vec::new(),
             group_unit: Vec::new(),
             group_prefix: Vec::new(),
+            snap_allow: Vec::new(),
+            snap_partitions: Vec::new(),
+            pads: Vec::new(),
+            natural_widths: Vec::new(),
+            widths: Vec::new(),
+            pitches: Vec::new(),
+            built: Vec::new(),
+            group_colors: Vec::new(),
+            key_buf: String::new(),
         }
+    }
+
+    /// Clears scratch buffers populated before the strip slot count is resolved.
+    pub(super) fn init_entry(&mut self) {
+        self.snap_allow.clear();
+        self.natural_widths.clear();
+        self.key_buf.clear();
     }
 
     pub(super) fn init_layout(&mut self, count: usize) {
@@ -170,6 +203,12 @@ impl TabStripScratch {
         reset_fill(&mut self.at_child, count, None);
         reset_fill(&mut self.group_starts, count + 1, false);
         reset_fill(&mut self.has_after, count, false);
+        self.snap_partitions.clear();
+        self.pads.clear();
+        self.widths.clear();
+        self.pitches.clear();
+        self.built.clear();
+        self.group_colors.clear();
     }
 
     fn finish(&mut self) {
@@ -183,6 +222,15 @@ impl TabStripScratch {
         reset_scratch_vec(&mut self.barrier);
         reset_scratch_vec(&mut self.group_unit);
         reset_scratch_vec(&mut self.group_prefix);
+        reset_scratch_vec(&mut self.snap_allow);
+        reset_scratch_vec(&mut self.snap_partitions);
+        reset_scratch_vec(&mut self.pads);
+        reset_scratch_vec(&mut self.natural_widths);
+        reset_scratch_vec(&mut self.widths);
+        reset_scratch_vec(&mut self.pitches);
+        reset_scratch_vec(&mut self.built);
+        reset_scratch_vec(&mut self.group_colors);
+        reset_scratch_str(&mut self.key_buf);
     }
 
     fn release(&mut self) {
@@ -196,6 +244,15 @@ impl TabStripScratch {
         release_scratch_vec(&mut self.barrier);
         release_scratch_vec(&mut self.group_unit);
         release_scratch_vec(&mut self.group_prefix);
+        release_scratch_vec(&mut self.snap_allow);
+        release_scratch_vec(&mut self.snap_partitions);
+        release_scratch_vec(&mut self.pads);
+        release_scratch_vec(&mut self.natural_widths);
+        release_scratch_vec(&mut self.widths);
+        release_scratch_vec(&mut self.pitches);
+        release_scratch_vec(&mut self.built);
+        release_scratch_vec(&mut self.group_colors);
+        self.key_buf = String::new();
     }
 }
 
@@ -266,7 +323,7 @@ pub(super) struct PreparedGroups {
 impl PreparedGroups {
     pub(super) fn prepare(
         mut groups: Vec<TabGroupCore>,
-        slots: &[super::TabSlot<'_>],
+        slots: SlotRef<'_, '_>,
         pinned: usize,
         gap: f32,
         vertical: bool,
@@ -304,7 +361,7 @@ impl PreparedGroups {
             }
             let ids = match &g.tab_ids {
                 Some(explicit) => explicit.clone(),
-                None => slots[g.range.clone()].iter().map(|s| s.id.to_string()).collect(),
+                None => g.range.clone().map(|i| slots.id(i).to_owned()).collect(),
             };
             tab_ids.push(ids);
         }

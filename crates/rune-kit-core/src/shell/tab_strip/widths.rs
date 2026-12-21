@@ -6,6 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
 
+use super::layout::SlotRef;
 use super::{TabOverflow, TabSlot};
 
 /// Fallback width (points) used before layout for unbuilt horizontal lazy tabs and for the
@@ -217,9 +218,9 @@ pub(super) fn clamp_tab_width(raw: f32, min_w: f32, max_w: f32) -> f32 {
 
 /// Mean width of visible unpinned tabs clamped to `(min_w, max_w)`, falling back to
 /// `FALLBACK_CONTENT_WIDTH` when none are visible.
-pub(super) fn mean_unpinned_width(ws: &[f32], slots: &[TabSlot<'_>], hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
+pub(super) fn mean_unpinned_width(ws: &[f32], slots: SlotRef<'_, '_>, hidden: &[bool], min_w: f32, max_w: f32) -> f32 {
     let (sum, n) = ws.iter().enumerate().fold((0.0f32, 0usize), |(s, n), (i, &w)| {
-        if !slots[i].pinned && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
+        if !slots.pinned(i) && !hidden[i] && w.is_finite() { (s + w, n + 1) } else { (s, n) }
     });
     clamp_tab_width(if n > 0 { sum / n as f32 } else { FALLBACK_CONTENT_WIDTH }, min_w, max_w)
 }

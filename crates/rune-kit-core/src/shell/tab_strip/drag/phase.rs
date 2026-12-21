@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use super::super::TabSlot;
+use super::super::layout::SlotRef;
 use super::super::auto_scroll::DropOntoSnapshot;
 use super::super::group::PreparedGroups;
 use super::drop_onto::{unit_partition_from_bounds, unit_partition_from_breaks, unpinned_units};
@@ -130,7 +130,7 @@ impl TabDragState {
     /// missing/hidden tab or missing group gestures to idle and remapping shifted indices.
     pub(in super::super) fn reconcile_slots(
         &mut self,
-        slots: &[TabSlot<'_>],
+        slots: SlotRef<'_, '_>,
         prepared: &PreparedGroups,
         partitions: &[(usize, usize)],
         broken: &[bool],
@@ -139,8 +139,8 @@ impl TabDragState {
         if matches!(self.gesture, Gesture::Idle { .. }) {
             return false;
         }
-        let ids: Vec<&str> = slots.iter().map(|s| s.id.as_ref()).collect();
-        let pinned: Vec<bool> = slots.iter().map(|s| s.pinned).collect();
+        let ids: Vec<&str> = (0..slots.len()).map(|i| slots.id(i)).collect();
+        let pinned: Vec<bool> = (0..slots.len()).map(|i| slots.pinned(i)).collect();
         let groups: Vec<GroupInfo<'_>> = prepared
             .groups
             .iter()

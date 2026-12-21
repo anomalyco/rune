@@ -11,7 +11,7 @@ use std::time::Duration;
 use rune::{Anim, Direction, Drag, El, Live, ScrollPos, Transition, Tx, el};
 use rune_core::FxHashMap;
 
-use super::TabSlot;
+use super::layout::SlotRef;
 
 /// Points a frame at the very end (dnd-kit's `acceleration`).
 const ACCELERATION: f32 = 8.0;
@@ -144,27 +144,47 @@ pub(super) fn along_at_point(v: &View, point: [f32; 2], vertical: bool, rtl_x: b
     local + offset(v, vertical)
 }
 
+/// Inputs for [`publish_strip_snapshot`], borrowing scratch slices so callers keep capacity.
+pub(super) struct StripSnapshot<'a, 'b> {
+    pub slots: SlotRef<'a, 'b>,
+    pub allow: &'b [bool],
+    pub partitions: &'b [(usize, usize)],
+    pub hidden: Vec<bool>,
+    pub groups: Vec<GroupSnapshot>,
+    pub pinned_count: usize,
+    pub tear_lone: bool,
+}
+
+#[inline]
+fn trim_snapshot_vec<T>(buf: &mut Vec<T>) {
+    if buf.capacity() > buf.len().saturating_mul(2).max(256) {
+        buf.shrink_to(buf.len().max(256));
+    }
+}
+
 /// Publishes the latest strip snapshot for held drag handlers and release revalidation.
-pub(super) fn publish_strip_snapshot(
-    v: &View,
-    slots: &[TabSlot<'_>],
-    allow: Vec<bool>,
-    partitions: Vec<(usize, usize)>,
-    hidden: Vec<bool>,
-    groups: Vec<GroupSnapshot>,
-    pinned_count: usize,
-    tear_lone: bool,
-) {
-    *v.drop_onto.borrow_mut() = DropOntoSnapshot {
-        ids: slots.iter().map(|s| s.id.as_ref().to_owned()).collect(),
-        allow,
-        partitions,
-        pinned: slots.iter().map(|s| s.pinned).collect(),
-        hidden,
-        groups,
-        pinned_count,
-        tear_lone,
-    };
+pub(super) fn publish_strip_snapshot(v: &View, snap: StripSnapshot<'_, '_>) {
+    let mut dst = v.drop_onto.borrow_mut();
+    let count = snap.slots.len();
+    let same_ids = dst.ids.len() == count && (0..count).all(|i| dst.ids[i].as_str() == snap.slots.id(i));
+    if !same_ids {
+        dst.ids.clear();
+        dst.ids.extend((0..count).map(|i| snap.slots.id(i).to_owned()));
+        trim_snapshot_vec(&mut dst.ids);
+    }
+    dst.allow.clear();
+    dst.allow.extend_from_slice(snap.allow);
+    trim_snapshot_vec(&mut dst.allow);
+    dst.partitions.clear();
+    dst.partitions.extend_from_slice(snap.partitions);
+    trim_snapshot_vec(&mut dst.partitions);
+    dst.pinned.clear();
+    dst.pinned.extend((0..count).map(|i| snap.slots.pinned(i)));
+    trim_snapshot_vec(&mut dst.pinned);
+    dst.hidden = snap.hidden;
+    dst.groups = snap.groups;
+    dst.pinned_count = snap.pinned_count;
+    dst.tear_lone = snap.tear_lone;
 }
 
 /// Borrows the latest published strip drop-onto snapshot.
