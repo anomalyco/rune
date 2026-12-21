@@ -16,7 +16,6 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(feature = "fast-diff")]
 use zstd::stream::raw::CParameter;
 
-use super::feeder::EncoderSink;
 #[cfg(not(unix))]
 use super::format::DEFAULT_FILE_MODE;
 use super::format::{self, DIFF_WINDOW_LOG, Entry, PatchManifest};
@@ -40,7 +39,11 @@ const ZSTD_MT_JOB_MIN_BYTES: u32 = 4 * 1024 * 1024;
 #[cfg(any(feature = "fast-diff", test))]
 const ZSTD_MT_JOB_MAX_BYTES: u32 = 32 * 1024 * 1024;
 #[cfg(any(feature = "fast-diff", test))]
-const ZSTD_MT_OVERLAP_LOG: u32 = 8;
+const ZSTD_MT_OVERLAP_LARGE_JOB_BYTES: u32 = 16 * 1024 * 1024;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_OVERLAP_LOG_SMALL: u32 = 8;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_OVERLAP_LOG_LARGE: u32 = 7;
 
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
@@ -283,8 +286,8 @@ fn estimate_payload_bytes(old: &OldIndex<'_>, new_tree: &ScannedTree, min_patch:
     total
 }
 
-struct PatchSink<'a, W: Write + Send + 'static> {
-    encoder: &'a mut EncoderSink<W>,
+struct PatchSink<'a, W: Write> {
+    encoder: &'a mut W,
     entries: Vec<Entry>,
     stats: DiffStats,
     io_buf: Vec<u8>,
@@ -306,12 +309,24 @@ pub(crate) fn resolve_diff_workers(zstd_threads: Option<u32>) -> usize {
 
 /// Picks `(job_size_bytes, overlap_log)` for `zstdmt` (8 MiB window), targeting `>= 3` jobs
 /// per worker rounded to 1 MiB and clamped to `4 MiB..=32 MiB`.
+///
+/// Uses `overlap_log = 7` (2 MiB, 6.25-12.5% of job) once `job_size >= 16 MiB` to avoid
+/// redundant `ZSTD_btultra2` overlap work at negligible ratio cost (`+0.023%` vs `overlap_log = 9`),
+/// and `overlap_log = 8` (4 MiB) on smaller payloads so `4 MiB` jobs stay bit-identical.
 #[cfg(any(feature = "fast-diff", test))]
 pub(crate) fn select_zstdmt_params(est_payload_bytes: u64, workers: u32) -> (u32, u32) {
     let raw = est_payload_bytes / u64::from(workers.max(1)).saturating_mul(3);
     let rounded = (raw.saturating_add(MIB / 2) / MIB).saturating_mul(MIB);
-    let clamped = rounded.clamp(u64::from(ZSTD_MT_JOB_MIN_BYTES), u64::from(ZSTD_MT_JOB_MAX_BYTES));
-    (u32::try_from(clamped).unwrap_or(ZSTD_MT_JOB_MAX_BYTES), ZSTD_MT_OVERLAP_LOG)
+    let job = u32::try_from(
+        rounded.clamp(u64::from(ZSTD_MT_JOB_MIN_BYTES), u64::from(ZSTD_MT_JOB_MAX_BYTES)),
+    )
+    .unwrap_or(ZSTD_MT_JOB_MAX_BYTES);
+    let overlap = if job >= ZSTD_MT_OVERLAP_LARGE_JOB_BYTES {
+        ZSTD_MT_OVERLAP_LOG_LARGE
+    } else {
+        ZSTD_MT_OVERLAP_LOG_SMALL
+    };
+    (job, overlap)
 }
 
 pub fn create_patch(
@@ -424,9 +439,7 @@ fn build_patch_files(
             enc.set_parameter(CParameter::JobSize(job_size))
                 .map_err(|e| format!("could not set zstd job size: {e}"))?;
         }
-        let use_feeder = mt_workers > 1 && est_payload_bytes > MAX_BATCH_INPUT_BYTES / 2;
-        EncoderSink::new(enc, use_feeder)
-            .map_err(|e| format!("could not start zstd feeder: {e}"))?
+        enc
     };
     #[cfg(not(feature = "fast-diff"))]
     let mut encoder = {
@@ -443,8 +456,7 @@ fn build_patch_files(
         // `rune-zstd` is strictly single-threaded; `opts.zstd_threads` still caps `create_patch`
         // scan/diff workers without enabling multi-threaded libzstd (`zstdmt`).
         let _ = opts.zstd_threads;
-        EncoderSink::new(enc, false)
-            .map_err(|e| format!("could not start zstd feeder: {e}"))?
+        enc
     };
 
     let mut sink = PatchSink {
@@ -488,8 +500,6 @@ fn build_patch_files(
 
     let mut payload_writer = encoder
         .finish()
-        .map_err(|e| format!("zstd write failed: {e}"))?
-        .finish()
         .map_err(|e| format!("zstd finish failed: {e}"))?;
     payload_writer
         .flush()
@@ -517,7 +527,7 @@ fn build_patch_files(
 }
 
 fn emit_replace(
-    sink: &mut PatchSink<'_, impl Write + Send + 'static>, rel: &str, f: &ScannedFile,
+    sink: &mut PatchSink<'_, impl Write>, rel: &str, f: &ScannedFile,
 ) -> Result<(), String> {
     stream_file_exact(&f.full, f.size, sink.encoder, &mut sink.io_buf)?;
     sink.entries.push(Entry::Replace {
@@ -547,7 +557,7 @@ fn compute_patch(
     Ok(Some(raw))
 }
 
-fn flush_batch<W: Write + Send + 'static>(
+fn flush_batch<W: Write>(
     pending: &mut Vec<Pending<'_>>,
     cands: &mut Vec<PatchCandidate<'_>>,
     bytes: &mut u64,
@@ -587,7 +597,7 @@ fn flush_batch<W: Write + Send + 'static>(
                     Some(raw) => {
                         let payload_size = raw.len() as u64;
                         sink.encoder
-                            .write_owned(raw)
+                            .write_all(&raw)
                             .map_err(|e| format!("zstd write failed for {rel}: {e}"))?;
                         sink.entries.push(Entry::Patch {
                             path: rel.to_owned(), source: rel.to_owned(),

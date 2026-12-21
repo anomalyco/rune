@@ -856,6 +856,8 @@ fn delta_select_zstdmt_params_scales_and_clamps() {
         (128 * MIB_U64, 4, 11),
         (128 * MIB_U64, 5, 9),
         (128 * MIB_U64, 8, 5),
+        (225 * MIB_U64, 5, 15),
+        (240 * MIB_U64, 5, 16),
         (443 * MIB_U64, 1, 32),
         (443 * MIB_U64, 4, 32),
         (443 * MIB_U64, 5, 30),
@@ -866,9 +868,10 @@ fn delta_select_zstdmt_params_scales_and_clamps() {
         (u64::MAX, u32::MAX, 32),
     ];
     for (payload, workers, expected_mib) in cases {
+        let expected_overlap = if expected_mib >= 16 { 7 } else { 8 };
         assert_eq!(
             delta::diff::select_zstdmt_params(payload, workers),
-            (expected_mib * MIB_U32, 8),
+            (expected_mib * MIB_U32, expected_overlap),
             "payload={payload}, workers={workers}"
         );
     }
