@@ -1,33 +1,33 @@
 //! Offscreen deterministic frame loop, timeline resolution and `--chrome` traffic-light checks.
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[allow(unused_imports)] use crate::time::Instant;
 
 use super::*;
 
 /// Bound on extra zero-dt layout-callback passes `--settle` runs at the capture frame.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub use crate::app::headless_stepper::SETTLE_PASSES;
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/app.rs"]
 #[doc(hidden)] pub mod app;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/capture.rs"]
 #[doc(hidden)] pub mod capture;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/clip.rs"]
 #[doc(hidden)] pub mod clip;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/chrome.rs"]
 #[doc(hidden)] pub mod chrome;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/frame.rs"]
 #[doc(hidden)] pub mod frame;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/gpu_sink.rs"]
 #[doc(hidden)] pub mod gpu_sink;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", feature = "devtools", all(not(target_arch = "wasm32"), debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 #[path = "headless/hdr_encode.rs"]
 #[doc(hidden)] pub mod hdr_encode;
 #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", test, feature = "test-hooks")))]
@@ -36,26 +36,26 @@ use super::*;
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
 #[path = "headless/overlay.rs"]
 #[doc(hidden)] pub mod overlay;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/plan.rs"]
 #[doc(hidden)] pub mod plan;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/run_pool.rs"]
 #[doc(hidden)] pub mod run_pool;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/shared.rs"]
 #[doc(hidden)] pub mod shared;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/shutter.rs"]
 #[doc(hidden)] pub mod shutter;
-#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+#[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
 #[doc(hidden)] pub mod shutter {
     pub use crate::app::args::{DEFAULT_SHUTTER_ANGLE, MAX_SHUTTER_SAMPLES, Shutter};
 }
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/timeline.rs"]
 #[doc(hidden)] pub mod timeline;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[path = "headless/windows.rs"]
 #[doc(hidden)] pub mod windows;
 
@@ -68,26 +68,26 @@ pub use timings::{PassTimings, RenderPassTiming};
 
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use app::HeadlessApp;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[allow(unused_imports)] use capture::{OutputSink, rebind_capture_target, report_run_summary, resize_capture_target};
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub use chrome::paint_traffic_lights;
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub use chrome::traffic_light_overlaps;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[allow(unused_imports)] use chrome::report_traffic_light_overlaps;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[allow(unused_imports)] use frame::{HeadlessFrame, HeadlessLoop};
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub use timeline::Timeline;
 #[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks")), allow(unused_imports))]
 #[doc(hidden)] pub use overlay::headless_overlay_standalone;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub use windows::{AnyWindowSpecHeadlessExt, HostedWindow, OpenedGuard};
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[allow(unused_imports)] use windows::{WindowPool, await_key_in_pool, fire_in_pool};
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[allow(unused_imports)] use run_pool::run_headless_pool;
 
 #[cfg(any(test, feature = "test-hooks"))]
@@ -101,11 +101,11 @@ pub use timings::{PassTimings, RenderPassTiming};
 const _: (crate::tooling::HeadlessWake, Option<&'static dyn crate::desktop::Member>) =
     (crate::tooling::HeadlessWake, None);
 
-#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+#[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
 #[allow(dead_code)]
 #[doc(hidden)] pub struct HostedWindow;
 
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code, clippy::too_many_arguments)]
 impl HostedWindow {
     #[doc(hidden)] pub fn from_spec<S: 'static>(
@@ -149,23 +149,23 @@ impl HostedWindow {
     }
 }
 
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn enter_headless_scope(_scope: RunScope) -> Option<HeadlessScopeGuard> {
     None
 }
 
-#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn signal_process_headless_ready() {}
 
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn try_headless<S: 'static>(_app: crate::app::App<S>, _args: Args) -> Result<(), StartError> {
     Err(StartError::Window(WITHOUT_TOOLING.into()))
 }
 
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code, clippy::too_many_arguments)]
 #[doc(hidden)] pub fn headless_window_spec_keyed<S: 'static>(
     _: String,
@@ -179,7 +179,7 @@ impl HostedWindow {
     Err(StartError::Window(WITHOUT_TOOLING.into()))
 }
 
-#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn headless_overlay_standalone(
     _: crate::overlay::OverlayHost,
@@ -268,7 +268,7 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn wait_for_profiler() -> Instant {
     // RUNE_HEADLESS_WAIT=SECS holds the run before it starts, so a sampling profiler can attach.
     #[cfg(not(target_arch = "wasm32"))]
@@ -329,7 +329,7 @@ impl crate::app::headless_stepper::HdrEncoder for hdr_encode::HdrEncodePass {
     Ok(headless.as_ref().and_then(HeadlessScopeGuard::report))
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn try_headless_multi(main: crate::AnyWindowSpec, windows: Vec<crate::AnyWindowSpec>, args: Args, accessory: bool) -> Result<(), StartError> {
     let script = try_read_script(&args).map_err(StartError::Headless)?;
     let displays = try_desktop(&args, script.as_ref()).map_err(StartError::Headless)?.displays();
@@ -343,9 +343,9 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     if let Err(error) = try_headless(app, args) {
         panic!("{}", error.message());
     }
-    #[cfg(all(not(any(test, feature = "test-hooks")), any(feature = "tooling", feature = "devtools")))]
+    #[cfg(all(not(any(test, feature = "test-hooks")), any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")))))]
     finish_start(try_headless(app, args));
-    #[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+    #[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
     {
         let _ = (app, args);
         finish_start(Err(StartError::Window(WITHOUT_TOOLING.into())));
@@ -354,7 +354,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 
 /// `headless`, returning the error when argument/script/scene parsing or GPU/renderer setup fails,
 /// when a window whose own arguments aren't headless can't open, or when `--html` fails to write.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn try_headless<S: 'static>(mut app: crate::app::App<S>, args: Args) -> Result<(), StartError> {
     struct DiscardPrewarmOnExit(bool);
     impl Drop for DiscardPrewarmOnExit {
@@ -396,7 +396,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     try_headless_multi(main, windows, args, accessory)
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn headless_window_spec_keyed<S: 'static>(
     key: String,
     mut app: crate::app::App<S>,
@@ -447,7 +447,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 
 /// Runs a headless session with one or more initial windows when `--window KEY` is waiting for
 /// a window opened dynamically via `rune::open_window`.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn run_headless_windows(windows: Vec<crate::AnyWindowSpec>, args: Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
     if args.html.is_some() || args.list_scenes || args.list_stories.is_some() || args.plan.is_some() {
@@ -465,7 +465,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 
 /// Runs a headless session hosting all initial windows together when one or more windows share
 /// app state `S`, selecting `selected_index` as the capture target.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn run_headless_windows_selected(
     windows: Vec<crate::AnyWindowSpec>,
     selected_index: usize,
@@ -491,7 +491,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 }
 
 /// Lists static window keys plus any windows opened by `--scene` on window 0.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn list_windows_with_scene(windows: Vec<crate::AnyWindowSpec>, args: &Args, scale: f32) -> Result<(), StartError> {
     let _opened = OpenedGuard::new();
     let source = try_read_script(args).map_err(StartError::Headless)?;
@@ -520,7 +520,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn publish_run(args: &Args, script: &[Ev], timeline: &Timeline, scale: f32, size: (f32, f32)) {
     crate::tooling::headless_run::publish(crate::tooling::headless_run::HeadlessRun::from_parts(
         args.script.clone(),
@@ -536,13 +536,13 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
     ));
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn dims_px(size: (f32, f32), scale: f32) -> (u32, u32) {
     (((size.0 * scale).round() as u32).max(1), ((size.1 * scale).round() as u32).max(1))
 }
 
 /// A frame whose pixels are being read back, and where they go.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub struct Shot {
     pub k: usize,
@@ -553,7 +553,7 @@ pub fn headless<S: 'static>(app: crate::app::App<S>, args: Args) {
 }
 
 /// Maximum sleep interval between element checks while a keyed script event waits (`wait_s`).
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub const AWAIT_KEY_POLL_STEP: std::time::Duration = std::time::Duration::from_millis(20);
 
 /// Waits up to `wait_s` wall seconds for an element with `key` to exist, pumping zero-dt frames

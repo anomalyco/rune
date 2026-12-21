@@ -1,5 +1,6 @@
 //! Zero-sized compile-time stubs for `playground`, `rewind`, `motion_gate`, and
-//! `tooling::inspect_socket` in release builds compiled without `devtools` (or `tooling`/`hot`).
+//! `tooling::inspect_socket` in builds compiled without `devtools` (or `wasm32` `devtools` builds
+//! without `tooling`/`hot`, where `motion_gate` and `tooling::inspect_socket` stay stubbed).
 //!
 //! Keeps internal `RuntimeCore` / `AppDriver` / `TxCold` wiring zero-cost and uninhabited without
 //! linking `playground` (and its embedded stage `Runtime`), `rewind` (and its embedded capture
@@ -13,11 +14,13 @@ pub mod motion_gate {
     pub use rune_el::runtime_pods::motion_gate::VerticalThumbMetrics;
 }
 
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))]
 #[doc(hidden)] pub mod rewind {
     /// Uninhabited zero-sized placeholder for `TxCold::rewind` when `devtools` is off.
     #[doc(hidden)] pub use rune_el::rewind::Rewind;
 }
 
+#[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))]
 #[allow(dead_code)]
 #[doc(hidden)] pub mod playground {
     use std::convert::Infallible;

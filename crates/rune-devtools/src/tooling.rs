@@ -43,7 +43,7 @@ pub use crate::app::{
     finish_try_start_report, resolve_scene, runtime_for_configured, set_process_extra_args,
     started, try_apply_scene, with_scene,
 };
-#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")))]
+#[cfg(not(any(feature = "tooling", all(debug_assertions, feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
 #[allow(unused_imports)]
 #[doc(hidden)] pub use crate::app::WITHOUT_TOOLING;
 #[cfg(any(test, feature = "test-hooks"))]
@@ -60,7 +60,7 @@ rune_core::tls::thread_local! { #[doc(hidden)] pub static TREE_HOOK: std::cell::
 
 /// Scopes headless runtime, audio, `headless_run()`, timing gate, and virtual display state to
 /// the current thread, restoring every slot on drop (including during unwind).
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"))), allow(dead_code))]
 #[must_use = "hold the guard for the duration of the scoped headless run"]
 #[doc(hidden)] pub struct HeadlessScopeGuard {
@@ -70,7 +70,7 @@ rune_core::tls::thread_local! { #[doc(hidden)] pub static TREE_HOOK: std::cell::
     #[doc(hidden)] pub _displays: crate::window::displays::DisplaysGuard,
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(any(target_arch = "wasm32", not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"))), allow(dead_code))]
 impl HeadlessScopeGuard {
     #[doc(hidden)] pub fn enter() -> Self {
@@ -87,10 +87,10 @@ impl HeadlessScopeGuard {
     }
 }
 
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 #[doc(hidden)] pub struct HeadlessScopeGuard;
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 impl HeadlessScopeGuard { #[doc(hidden)] pub fn report(&self) -> Option<&'static HeadlessRun> { None } }
 
@@ -109,7 +109,7 @@ pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_
 #[cfg(any(test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn clear_tree_hook() { TREE_HOOK.with(|slot| *slot.borrow_mut() = None); }
 
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn apply_tree_hook(tree: &mut Value) {
     #[cfg(any(test, feature = "test-hooks"))] let hook = TREE_HOOK.with(|slot| slot.borrow().clone());
@@ -120,7 +120,7 @@ pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_
 /// Replaces non-finite `Value::Float` entries with `Value::Null` iteratively so
 /// `rune_json::to_string_pretty` / `rune_json::to_vec_pretty` cannot fail on `NaN` or infinity
 /// (for example values injected by a `set_tree_hook` callback), matching `Display`'s `null` encoding.
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
 #[allow(dead_code)]
 #[doc(hidden)] pub fn sanitize_non_finite(root: &mut Value) {
     let mut stack = vec![root];
@@ -140,7 +140,7 @@ pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_
 
 /// Output path for `--tree-at` entry `index`: `<stem>.<index>.json` when `base` ends with
 /// `.json`, otherwise `<base>.<index>.json`.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[doc(hidden)] pub fn tree_at_path(base: &std::path::Path, index: usize) -> PathBuf {
     if base.extension().is_some_and(|ext| ext == "json") {
         base.with_extension(format!("{index}.json"))
@@ -151,7 +151,7 @@ pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_
     }
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn try_write_tree_file(path: &std::path::Path, text: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
@@ -161,31 +161,31 @@ pub fn set_tree_hook(f: impl Fn(&mut Value) + Send + Sync + 'static) { set_tree_
 }
 
 /// `"{path}: {err}"` for a failed file operation, outlined so callers' success paths stay small.
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "json"))), allow(dead_code))]
 #[cold] #[inline(never)]
 #[doc(hidden)] pub fn path_error(path: &std::path::Path, err: &dyn std::fmt::Display) -> String {
     format!("{}: {err}", path.display())
 }
 
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
-#[cfg_attr(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")), allow(unused_imports))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
+#[cfg_attr(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")), allow(unused_imports))]
 use {crate::edit::{Key, Mods}, crate::render::write_png, crate::runtime::RuntimeCore, rune_json::json};
 
 #[path = "tooling/args.rs"] #[doc(hidden)] pub mod args;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[path = "tooling/crop.rs"] #[doc(hidden)] pub mod crop;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[doc(hidden)] pub mod discovery;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[path = "tooling/eased_input.rs"] #[doc(hidden)] pub mod eased_input;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[doc(hidden)] pub use eased_input::step_resize;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[path = "tooling/events.rs"] #[doc(hidden)] pub mod events;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[path = "tooling/crop.rs"] #[doc(hidden)] pub mod crop;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[doc(hidden)] pub mod discovery;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[path = "tooling/eased_input.rs"] #[doc(hidden)] pub mod eased_input;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[doc(hidden)] pub use eased_input::step_resize;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[path = "tooling/events.rs"] #[doc(hidden)] pub mod events;
 use crate::app::flags;
 #[path = "tooling/headless.rs"] #[doc(hidden)] pub mod headless;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[path = "tooling/loop_check.rs"] #[doc(hidden)] pub mod loop_check;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[path = "tooling/html.rs"] #[doc(hidden)] pub mod html;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[path = "tooling/key_names.rs"] #[doc(hidden)] pub mod key_names;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[path = "tooling/script.rs"] #[doc(hidden)] pub mod script;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[path = "tooling/strip.rs"] #[doc(hidden)] pub mod strip;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[path = "tooling/trace.rs"] #[doc(hidden)] pub mod trace;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[path = "tooling/loop_check.rs"] #[doc(hidden)] pub mod loop_check;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[path = "tooling/html.rs"] #[doc(hidden)] pub mod html;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[path = "tooling/key_names.rs"] #[doc(hidden)] pub mod key_names;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[path = "tooling/script.rs"] #[doc(hidden)] pub mod script;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[path = "tooling/strip.rs"] #[doc(hidden)] pub mod strip;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[path = "tooling/trace.rs"] #[doc(hidden)] pub mod trace;
 
 pub use crate::app::Args;
 pub use flags::{FlagSpec, FlagValue, flags};
@@ -196,7 +196,7 @@ pub use flags::{FlagSpec, FlagValue, flags};
     test, feature = "test-hooks",
 ))]
 #[doc(hidden)] pub use args::*;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[doc(hidden)] pub use events::*;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[doc(hidden)] pub use events::*;
 pub use headless::{
     DEFAULT_SHUTTER_ANGLE, HeadlessPixelFormat, HeadlessStepper, HeadlessStepperConfig,
     LinearRgbaFrame, MAX_SHUTTER_SAMPLES, PassTimings, RenderPassTiming, RgbaFrame, Shutter,
@@ -204,14 +204,14 @@ pub use headless::{
 };
 pub use perf_warn::launch::process_age;
 #[doc(hidden)] pub use headless::*;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[doc(hidden)] pub use key_names::{key_named, script_key_base, script_mods};
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[doc(hidden)] pub use key_names::{key_named, script_key_base, script_mods};
 #[cfg(any(test, feature = "test-hooks"))] #[allow(unused_imports)] use script::parse_script;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[doc(hidden)] pub use script::{try_parse_script, try_parse_script_bounded};
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[doc(hidden)] pub use strip::*;
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[doc(hidden)] pub use script::{try_parse_script, try_parse_script_bounded};
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[doc(hidden)] pub use strip::*;
 #[cfg(any(test, feature = "test-hooks"))] #[doc(hidden)] pub use trace::tree_json;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))] #[doc(hidden)] pub use trace::{FrameTiming, Trace, tree_json_core};
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))] #[doc(hidden)] pub use trace::{FrameTiming, Trace, tree_json_core};
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))] #[allow(unused_imports)] use trace::r2;
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))] #[allow(unused_imports)] use trace::r2;
 
 #[cfg(all(
     not(target_arch = "wasm32"),
@@ -371,7 +371,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 /// Lists the windows, or renders the one `--window KEY` selects (the first by default) with its
 /// own state. Windows that apps added with `App::window` or opened with `open_window` are
 /// selectable too.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn headless_window(windows: Vec<crate::AnyWindowSpec>, displays: &[crate::Display], args: Args, options: crate::RunOptions, cpu_first: crate::CpuFirst) -> Result<(), StartError> {
     let mut windows = crate::windows::flatten_with_overlays(windows.into_iter().chain(crate::windows::take_opened()));
@@ -418,7 +418,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 /// The script's displays and pointer, which headless `place()` resolves against. Without
 /// scripted displays, a `--desktop` run has one display the size of its output: `--size`, else
 /// the backdrop's pixels at `--scale`.
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn try_desktop(args: &Args, script: Option<&Value>) -> Result<crate::desktop::displays::VirtualDesktop, String> {
     let scale = f64::from(args.scale.unwrap_or(2.0));
@@ -442,7 +442,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 
 /// Reads bounded header bytes from `path` and probes its encoded `(width, height)` via
 /// `rune_image::probe_raster` without decoding pixel data.
-#[cfg(all(feature = "png", any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+#[cfg(all(feature = "png", any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub fn probe_image_dimensions(path: &std::path::Path) -> Result<(u32, u32), String> {
     use std::io::Read as _;
@@ -465,9 +465,11 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
     #[allow(unused_imports)]
     #[doc(hidden)] pub use crate::app::headless_run::*;
 }
-#[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "hot", all(debug_assertions, feature = "json"), test, feature = "test-hooks")), allow(dead_code))]
 #[doc(hidden)] pub mod inspect_socket;
+#[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+#[doc(hidden)] pub use crate::devtools::inspect_socket;
 #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub mod interaction;
@@ -498,21 +500,21 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
     ),
 ))]
 #[doc(hidden)] pub use runtime_hooks::ensure_mobile_inspect_hooks;
-#[cfg(feature = "devtools")] pub mod preview;
-#[cfg(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))]
+#[cfg(all(feature = "devtools", any(not(target_arch = "wasm32"), feature = "tooling", feature = "hot", test, feature = "test-hooks")))] pub mod preview;
+#[cfg(any(feature = "tooling", feature = "hot", feature = "devtools", all(not(target_arch = "wasm32"), debug_assertions, feature = "json"), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")), allow(dead_code, unused_imports))]
 #[doc(hidden)] pub mod record;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
 #[cfg_attr(not(any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks")), allow(dead_code, unused_imports))]
 #[doc(hidden)] pub mod virtual_desktop;
-#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))] #[path = "tooling/lean_stubs.rs"] #[doc(hidden)] pub mod lean_stubs;
+#[cfg(not(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))] #[path = "tooling/lean_stubs.rs"] #[doc(hidden)] pub mod lean_stubs;
 #[cfg(all(
     not(target_arch = "wasm32"),
-    not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")),
+    not(any(feature = "tooling", feature = "hot", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")),
 ))]
 #[doc(hidden)] pub use lean_stubs::record;
-#[cfg(not(any(feature = "tooling", feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))] #[doc(hidden)] pub use lean_stubs::virtual_desktop;
-#[cfg(all(debug_assertions, feature = "json", not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))))]
+#[cfg(not(any(feature = "tooling", feature = "hot", all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"))), test, feature = "test-hooks")))] #[doc(hidden)] pub use lean_stubs::virtual_desktop;
+#[cfg(all(not(target_arch = "wasm32"), debug_assertions, feature = "json", not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks"))))]
 #[allow(dead_code)]
 #[doc(hidden)] pub mod virtual_desktop {
     #[doc(hidden)] pub use super::lean_stubs::virtual_desktop::{Member, displays};

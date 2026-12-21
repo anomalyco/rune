@@ -21,12 +21,19 @@ extern crate rune_window as winit;
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub(crate) use rune_host::*;
 
-#[cfg(not(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
-    test,
-    feature = "test-hooks",
-)))]
+#[cfg(any(
+    not(any(
+        feature = "devtools",
+        all(debug_assertions, feature = "json"),
+        test,
+        feature = "test-hooks",
+    )),
+    all(
+        target_arch = "wasm32",
+        feature = "devtools",
+        not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks")),
+    ),
+))]
 #[path = "tooling/devtools.rs"]
 mod devtools;
 #[cfg(all(
@@ -41,20 +48,27 @@ mod devtools_json_stubs;
 #[cfg(feature = "hot")]
 pub mod hot;
 
-#[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
-pub mod motion_gate;
-#[cfg(not(any(
-    feature = "devtools",
-    all(debug_assertions, feature = "json"),
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(feature = "devtools", not(target_arch = "wasm32")),
     test,
     feature = "test-hooks",
-)))]
+))]
+pub mod motion_gate;
+#[cfg(all(
+    not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks")),
+    any(
+        not(any(feature = "devtools", all(debug_assertions, feature = "json"))),
+        all(target_arch = "wasm32", feature = "devtools"),
+    ),
+))]
 #[doc(hidden)]
 pub use devtools::motion_gate;
 #[cfg(all(
     debug_assertions,
     feature = "json",
-    not(any(feature = "devtools", test, feature = "test-hooks")),
+    not(any(feature = "tooling", feature = "hot", feature = "devtools", test, feature = "test-hooks")),
 ))]
 #[doc(hidden)]
 pub use devtools_json_stubs::motion_gate;
