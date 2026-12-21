@@ -32,7 +32,7 @@ fn linux_vm_rss_kib() -> Option<u64> {
     None
 }
 
-#[path = "../examples/markdown_large_bench/fixture.rs"]
+#[path = "../../../examples/kit-bench/src/markdown_large/fixture.rs"]
 mod fixture;
 use fixture::{generate_guide_scaled, generate_large_guide};
 

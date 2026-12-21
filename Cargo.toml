@@ -141,6 +141,7 @@ members = [
     "examples/motion-bento/chaos",
     "examples/site-scenes",
     "examples/psychoscript-panel",
+    "examples/kit-bench",
     "examples/perf-bench",
     "examples/shelf-bench",
 ]
@@ -686,6 +687,35 @@ codegen-units = 16
 codegen-units = 16
 
 [profile.perf.package.rune-render-fx]
+codegen-units = 16
+
+# Reset non-hot crates inherited from `[profile.release.package.*]` (4/8 CGUs) back to 16 for
+# faster clean perf builds. Hot crates keep their existing CGUs (`rune-el`, `rune-font`, and
+# `rune-edit` at 8; `rune-layout`, `rune-motion`, `rune-svg`, and `rune-cpu-boot` at 4;
+# `rune-text*`, `rune-runtime`, `rune-runtime-paint`, `rune-kit-core`, `rune-paint`, and
+# `rune-shape` at 16) so benchmark codegen stays unchanged.
+[profile.perf.package.rune-image]
+codegen-units = 16
+
+[profile.perf.package.rune-core]
+codegen-units = 16
+
+[profile.perf.package.rune-gpu]
+codegen-units = 16
+
+[profile.perf.package.rune-window]
+codegen-units = 16
+
+[profile.perf.package.rune-media-av]
+codegen-units = 16
+
+[profile.perf.package.rune-headless]
+codegen-units = 16
+
+[profile.perf.package.rune-wgsl]
+codegen-units = 16
+
+[profile.perf.package.rune-present]
 codegen-units = 16
 
 # `cargo bench` inherits release; scripts/check-reference-instructions.sh compares its instruction
