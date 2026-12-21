@@ -15,10 +15,70 @@ use rune_unicode::{LineBreakOptions, line_break_boundaries};
 
 use crate::engine::{BreakReason, BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
 
+#[inline]
+fn is_normalized_no_wrap(ranges: &[(usize, usize)]) -> bool {
+    let mut prev_end = 0_usize;
+    for &(s, e) in ranges {
+        if s >= e || s < prev_end {
+            return false;
+        }
+        prev_end = e;
+    }
+    true
+}
+
+fn normalize_no_wrap_into(ranges: &[(usize, usize)], out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    out.extend(ranges.iter().copied().filter(|&(s, e)| s < e));
+    if out.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(out, |a, b| a < b);
+        // Merge only strictly overlapping ranges (`next.0 < prev.1`) so touching ranges
+        // `(a, b)` and `(b, c)` preserve a break opportunity at byte `b`.
+        out.dedup_by(|next, prev| {
+            if next.0 < prev.1 {
+                prev.1 = prev.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Monotonic membership cursor over normalized `no_wrap_ranges` (`s < b && b < e`), rewinding via
+/// binary search if queried out of order.
+struct NoWrapCursor<'a> {
+    ranges: &'a [(usize, usize)],
+    idx: usize,
+    last: usize,
+}
+
+impl<'a> NoWrapCursor<'a> {
+    #[inline]
+    fn new(ranges: &'a [(usize, usize)]) -> Self {
+        Self { ranges, idx: 0, last: 0 }
+    }
+
+    #[inline]
+    fn contains(&mut self, b: usize) -> bool {
+        if self.ranges.is_empty() {
+            return false;
+        }
+        if b < self.last {
+            self.idx = self.ranges.partition_point(|&(_, e)| e <= b);
+        }
+        self.last = b;
+        while self.idx < self.ranges.len() && self.ranges[self.idx].1 <= b {
+            self.idx += 1;
+        }
+        self.ranges.get(self.idx).is_some_and(|&(s, _)| s < b)
+    }
+}
+
 /// Merges OS-delegated Southeast Asian (`th`, `lo`, `km`, `my`) dictionary break opportunities
 /// into `breaks` on Windows (`icu.dll`), Apple (`libicucore.A.dylib`), Android (`libicu.so`),
-/// and Linux/BSD (`libicuuc.so`). ASCII and non-SEA spans return immediately with zero
-/// allocations.
+/// and Linux/BSD (`libicuuc.so`). Expects normalized `no_wrap_ranges`. ASCII and non-SEA spans
+/// return immediately with zero allocations.
 #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
 fn merge_os_sea_line_breaks(
     slice: &str,
@@ -43,6 +103,7 @@ fn merge_os_sea_line_breaks(
     let before = breaks.len();
     let mut analyzer = crate::engine::Analyzer::new();
     let mut analysis = crate::engine::Analysis::default();
+    let mut cursor = NoWrapCursor::new(no_wrap_ranges);
     for (rs, re) in sea_runs {
         let run = &slice[rs..re];
         analyzer.analyze(
@@ -56,10 +117,7 @@ fn merge_os_sea_line_breaks(
         for ((rel, _), info) in run.char_indices().zip(analysis.char_info()) {
             if rel > 0 && info.is_soft_wrap_before() {
                 let b = span_start + rs + rel;
-                if b > span_start
-                    && b < span_end
-                    && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e)
-                {
+                if b > span_start && b < span_end && !cursor.contains(b) {
                     breaks.push(b);
                 }
             }
@@ -71,8 +129,9 @@ fn merge_os_sea_line_breaks(
     }
 }
 
-/// Fills `breaks` with interior soft-break byte offsets in `text[span]`, excluding any inside
-/// `no_wrap_ranges`.
+/// Fills `breaks` with strictly ascending interior soft-break byte offsets in `text[span]`,
+/// excluding any strictly inside normalized `no_wrap_ranges` (sorted, non-empty, non-overlapping;
+/// touching ranges remain distinct).
 ///
 /// On Windows, Apple (macOS/iOS), Android, and Linux/BSD, merges OS-delegated Southeast Asian
 /// (`th`, `lo`, `km`, `my`) dictionary break opportunities into the rule-based break list.
@@ -84,19 +143,29 @@ fn line_breaks_into(
 ) {
     breaks.clear();
     let slice = &text[span.clone()];
+    let start_idx = no_wrap_ranges.partition_point(|&(_, e)| e <= span.start);
+    let no_wrap = &no_wrap_ranges[start_idx..];
+    let mut cursor = NoWrapCursor::new(no_wrap);
     breaks.extend(
         line_break_boundaries(slice, LineBreakOptions::default())
             .map(|b| span.start + b)
-            .filter(|&b| b > span.start && b < span.end && !no_wrap_ranges.iter().any(|&(s, e)| s < b && b < e)),
+            .filter(|&b| b > span.start && b < span.end && !cursor.contains(b)),
     );
     #[cfg(any(target_os = "windows", target_vendor = "apple", target_os = "linux", target_os = "android", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd"))]
-    merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap_ranges, breaks);
+    merge_os_sea_line_breaks(slice, span.start, span.end, no_wrap, breaks);
 }
 
 #[cfg(test)]
 fn line_breaks(text: &str, span: Range<usize>, no_wrap_ranges: &[(usize, usize)]) -> Vec<usize> {
     let mut breaks = Vec::new();
-    line_breaks_into(text, span, no_wrap_ranges, &mut breaks);
+    let mut norm = Vec::new();
+    let normalized = if is_normalized_no_wrap(no_wrap_ranges) {
+        no_wrap_ranges
+    } else {
+        normalize_no_wrap_into(no_wrap_ranges, &mut norm);
+        norm.as_slice()
+    };
+    line_breaks_into(text, span, normalized, &mut breaks);
     breaks
 }
 
@@ -144,8 +213,16 @@ struct PrettyCtx<'a> {
     max_width: f32,
 }
 
+struct BlockState {
+    boxes_loaded: bool,
+    box_forbid_built: bool,
+    no_wrap_in_scratch: bool,
+}
+
 struct PrettyScratch {
     breaks: Vec<usize>,
+    norm_no_wrap: Vec<(usize, usize)>,
+    box_forbid: Vec<(usize, usize)>,
     clusters: Vec<(usize, f32, f32, bool)>,
     cands: Vec<Candidate>,
     scores: Vec<(f32, usize, usize)>,
@@ -157,6 +234,8 @@ impl PrettyScratch {
     const fn new() -> Self {
         Self {
             breaks: Vec::new(),
+            norm_no_wrap: Vec::new(),
+            box_forbid: Vec::new(),
             clusters: Vec::new(),
             cands: Vec::new(),
             scores: Vec::new(),
@@ -167,6 +246,8 @@ impl PrettyScratch {
 
     fn clear(&mut self) {
         self.breaks.clear();
+        self.norm_no_wrap.clear();
+        self.box_forbid.clear();
         self.clusters.clear();
         self.cands.clear();
         self.scores.clear();
@@ -176,6 +257,8 @@ impl PrettyScratch {
 
     fn trim_to(&mut self, max_cap: usize) {
         trim_vec(&mut self.breaks, max_cap);
+        trim_vec(&mut self.norm_no_wrap, max_cap);
+        trim_vec(&mut self.box_forbid, max_cap);
         trim_vec(&mut self.clusters, max_cap);
         trim_vec(&mut self.cands, max_cap);
         trim_vec(&mut self.scores, max_cap);
@@ -288,9 +371,13 @@ pub(super) fn with_caps<R>(
         start = end + 1;
     };
     with_pretty_scratch(|scratch| {
-        let mut boxes_loaded = false;
+        let no_wrap_in_scratch = !is_normalized_no_wrap(ctx.no_wrap_ranges);
+        if no_wrap_in_scratch {
+            normalize_no_wrap_into(ctx.no_wrap_ranges, &mut scratch.norm_no_wrap);
+        }
+        let mut state = BlockState { boxes_loaded: false, box_forbid_built: false, no_wrap_in_scratch };
         let (first_start, first_end, mut para, first_cont_px) = first_hit;
-        if let Some((rooms, len)) = paragraph(&ctx, first_start, first_end, first_cont_px, &mut boxes_loaded, scratch) {
+        if let Some((rooms, len)) = paragraph(&ctx, first_start, first_end, first_cont_px, &mut state, scratch) {
             scratch.out.extend(rooms[..len].iter().map(|&(line, room)| ((para, line), room)));
         }
         para += 1;
@@ -298,7 +385,7 @@ pub(super) fn with_caps<R>(
         while start < line_count {
             let end = paragraph_end(layout, start, line_count);
             if let Some(cont_px) = eligible_cont_px(&ctx, start, end) {
-                if let Some((rooms, len)) = paragraph(&ctx, start, end, cont_px, &mut boxes_loaded, scratch) {
+                if let Some((rooms, len)) = paragraph(&ctx, start, end, cont_px, &mut state, scratch) {
                     scratch.out.extend(rooms[..len].iter().map(|&(line, room)| ((para, line), room)));
                 }
             }
@@ -401,48 +488,74 @@ fn eligible_cont_px(ctx: &PrettyCtx<'_>, start: usize, end: usize) -> Option<f32
     Some(cont_px)
 }
 
-fn filter_breaks_for_boxes(text: &str, boxes: &FxHashMap<u64, BoxInfo>, breaks: &mut Vec<usize>) {
-    if boxes.is_empty() || breaks.is_empty() {
+#[inline]
+fn is_hws(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
+            | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// Precomputes sorted, non-overlapping closed byte intervals `[lo, hi]` where inline boxes with
+/// `keep_with_prev` / `keep_with_next` forbid line breaks.
+fn build_box_forbid(text: &str, boxes: &FxHashMap<u64, BoxInfo>, out: &mut Vec<(usize, usize)>) {
+    out.clear();
+    for info in boxes.values() {
+        if !info.keep_with_prev && !info.keep_with_next {
+            continue;
+        }
+        let idx = info.index;
+        let on_boundary = idx <= text.len() && text.is_char_boundary(idx);
+        let prev_ws = if info.keep_with_prev && on_boundary {
+            text[..idx].trim_end_matches(is_hws).len()
+        } else {
+            idx
+        };
+        let after_ws = if info.keep_with_next && on_boundary {
+            text.len() - text[idx..].trim_start_matches(is_hws).len()
+        } else {
+            idx
+        };
+        if info.keep_with_prev {
+            out.push((prev_ws, after_ws));
+        } else if after_ws > idx {
+            out.push((idx + 1, after_ws));
+        }
+    }
+    if out.len() > 1 {
+        rune_core::sort::small_sort_unstable_by(out, |a, b| a < b);
+        // Merge overlapping or touching closed intervals `[lo, hi]` (`next.0 <= prev.1`).
+        out.dedup_by(|next, prev| {
+            if next.0 <= prev.1 {
+                prev.1 = prev.1.max(next.1);
+                true
+            } else {
+                false
+            }
+        });
+    }
+}
+
+/// Drops any break offset inside a sorted, non-overlapping closed interval of `forbid`.
+fn filter_breaks_by_forbid(forbid: &[(usize, usize)], breaks: &mut Vec<usize>) {
+    let Some(&first) = breaks.first() else {
+        return;
+    };
+    if forbid.is_empty() {
         return;
     }
-    let is_hws = |ch: char| {
-        matches!(
-            ch,
-            ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}'
-                | '\u{202F}' | '\u{205F}' | '\u{3000}'
-        )
-    };
+    let mut fi = forbid.partition_point(|&(_, hi)| hi < first);
+    let mut last_b = 0_usize;
     breaks.retain(|&b| {
-        !boxes.values().any(|info| {
-            let idx = info.index;
-            let forbid_prev = info.keep_with_prev && b <= idx && {
-                let mut prev_ws = idx;
-                if prev_ws <= text.len() && text.is_char_boundary(prev_ws) {
-                    for ch in text[..prev_ws].chars().rev() {
-                        if is_hws(ch) {
-                            prev_ws -= ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                b >= prev_ws
-            };
-            let forbid_next = info.keep_with_next && b > idx && {
-                let mut after_ws = idx;
-                if after_ws <= text.len() && text.is_char_boundary(after_ws) {
-                    for ch in text[after_ws..].chars() {
-                        if is_hws(ch) {
-                            after_ws += ch.len_utf8();
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                b <= after_ws
-            };
-            forbid_prev || forbid_next
-        })
+        if b < last_b {
+            fi = forbid.partition_point(|&(_, hi)| hi < b);
+        }
+        last_b = b;
+        while fi < forbid.len() && forbid[fi].1 < b {
+            fi += 1;
+        }
+        forbid.get(fi).is_none_or(|&(lo, _)| b < lo)
     });
 }
 
@@ -452,7 +565,7 @@ fn paragraph(
     start: usize,
     end: usize,
     cont_px: f32,
-    boxes_loaded: &mut bool,
+    state: &mut BlockState,
     scratch: &mut PrettyScratch,
 ) -> Option<([(usize, f32); MAX_LINES - 1], usize)> {
     let n = end - start + 1;
@@ -463,12 +576,23 @@ fn paragraph(
     let last = ctx.layout.get(end)?;
     let last_words = trimmed(ctx.text, last.text_range());
     let span = first_line.text_range().start..last_words.end;
-    line_breaks_into(ctx.text, span.clone(), ctx.no_wrap_ranges, &mut scratch.breaks);
-    if !*boxes_loaded {
+    let no_wrap = if state.no_wrap_in_scratch {
+        scratch.norm_no_wrap.as_slice()
+    } else {
+        ctx.no_wrap_ranges
+    };
+    line_breaks_into(ctx.text, span.clone(), no_wrap, &mut scratch.breaks);
+    if !state.boxes_loaded {
         load_boxes(ctx.layout, &mut scratch.boxes);
-        *boxes_loaded = true;
+        state.boxes_loaded = true;
     }
-    filter_breaks_for_boxes(ctx.text, &scratch.boxes, &mut scratch.breaks);
+    if !scratch.breaks.is_empty() && !scratch.boxes.is_empty() {
+        if !state.box_forbid_built {
+            build_box_forbid(ctx.text, &scratch.boxes, &mut scratch.box_forbid);
+            state.box_forbid_built = true;
+        }
+        filter_breaks_by_forbid(&scratch.box_forbid, &mut scratch.breaks);
+    }
     if scratch.breaks.iter().any(|&b| b > last_words.start && b < last_words.end) {
         return None;
     }
@@ -654,11 +778,13 @@ mod tests;
 
 #[cfg(test)]
 mod scratch_tests {
+    use rune_core::fx::FxHashMap;
     use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
 
     use super::{
-        ACTIVE_TRIM_CAP, BoxInfo, Candidate, MAX_RETAINED_CAP, PRETTY_SCRATCH, optimal,
-        with_pretty_scratch,
+        ACTIVE_TRIM_CAP, BoxInfo, Candidate, MAX_RETAINED_CAP, NoWrapCursor, PRETTY_SCRATCH,
+        build_box_forbid, filter_breaks_by_forbid, is_hws, is_normalized_no_wrap, line_breaks,
+        normalize_no_wrap_into, optimal, with_pretty_scratch,
     };
 
     #[test]
@@ -667,6 +793,10 @@ mod scratch_tests {
         with_pretty_scratch(|s| {
             s.breaks.reserve(64);
             s.breaks.push(7);
+            s.norm_no_wrap.reserve(64);
+            s.norm_no_wrap.push((1, 4));
+            s.box_forbid.reserve(64);
+            s.box_forbid.push((2, 3));
             s.clusters.reserve(64);
             s.cands.reserve(64);
             s.scores.reserve(64);
@@ -677,21 +807,31 @@ mod scratch_tests {
             );
             with_pretty_scratch(|nested| {
                 assert!(nested.breaks.is_empty());
+                assert!(nested.norm_no_wrap.is_empty());
+                assert!(nested.box_forbid.is_empty());
                 nested.breaks.push(99);
             });
             assert_eq!(s.breaks, [7]);
         });
         with_pretty_scratch(|s| {
             assert!(s.breaks.is_empty());
+            assert!(s.norm_no_wrap.is_empty());
+            assert!(s.box_forbid.is_empty());
             assert!(s.boxes.is_empty());
             assert!(s.breaks.capacity() >= 64);
+            assert!(s.norm_no_wrap.capacity() >= 64);
+            assert!(s.box_forbid.capacity() >= 64);
             s.breaks.reserve(ACTIVE_TRIM_CAP + 128);
+            s.norm_no_wrap.reserve(ACTIVE_TRIM_CAP + 128);
+            s.box_forbid.reserve(MAX_RETAINED_CAP + 256);
             s.clusters.reserve(MAX_RETAINED_CAP + 256);
             s.boxes.reserve(MAX_RETAINED_CAP * 4);
         });
         PRETTY_SCRATCH.with(|cell| {
             let s = cell.borrow();
             assert!(s.breaks.capacity() > ACTIVE_TRIM_CAP);
+            assert!(s.norm_no_wrap.capacity() > ACTIVE_TRIM_CAP);
+            assert_eq!(s.box_forbid.capacity(), 0);
             assert_eq!(s.clusters.capacity(), 0);
             assert_eq!(s.boxes.capacity(), 0);
         });
@@ -699,18 +839,112 @@ mod scratch_tests {
         PRETTY_SCRATCH.with(|cell| {
             let s = cell.borrow();
             assert_eq!(s.breaks.capacity(), 0);
+            assert_eq!(s.norm_no_wrap.capacity(), 0);
             assert!(s.cands.capacity() >= 64);
         });
         run_thread_rest_hooks();
         PRETTY_SCRATCH.with(|cell| {
             let s = cell.borrow();
             assert_eq!(s.breaks.capacity(), 0);
+            assert_eq!(s.norm_no_wrap.capacity(), 0);
+            assert_eq!(s.box_forbid.capacity(), 0);
             assert_eq!(s.clusters.capacity(), 0);
             assert_eq!(s.cands.capacity(), 0);
             assert_eq!(s.scores.capacity(), 0);
             assert_eq!(s.boxes.capacity(), 0);
             assert_eq!(s.out.capacity(), 0);
         });
+    }
+
+    #[test]
+    fn no_wrap_cursor_preserves_touching_boundaries_and_normalizes_ranges() {
+        let touching = [(2, 5), (5, 8)];
+        assert!(is_normalized_no_wrap(&[]));
+        assert!(is_normalized_no_wrap(&touching));
+        assert!(!is_normalized_no_wrap(&[(2, 5), (4, 8)]));
+        assert!(!is_normalized_no_wrap(&[(5, 8), (2, 5)]));
+        assert!(!is_normalized_no_wrap(&[(5, 5)]));
+        assert!(!is_normalized_no_wrap(&[(8, 5)]));
+        // Touching ranges keep the break at their shared byte (6), while suppressing 3 and 9.
+        assert_eq!(line_breaks("aa bb cc dd", 0..11, &[(0, 6), (6, 11)]), [6]);
+
+        let mut norm = Vec::new();
+        normalize_no_wrap_into(&[(5, 8), (5, 5), (9, 2), (2, 5), (2, 5), (5, 6)], &mut norm);
+        assert_eq!(norm, [(2, 5), (5, 8)]);
+
+        let dirty = [(5, 8), (4, 6), (12, 10), (1, 1), (0, 2), (8, 11), (usize::MAX - 1, usize::MAX), (usize::MAX - 2, usize::MAX)];
+        normalize_no_wrap_into(&dirty, &mut norm);
+        let probes = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, usize::MAX - 2, usize::MAX - 1, usize::MAX];
+        let mut cursor = NoWrapCursor::new(&norm);
+        for &b in probes.iter().chain(probes.iter().rev()) {
+            let expected = dirty.iter().any(|&(s, e)| s < b && b < e);
+            assert_eq!(cursor.contains(b), expected, "mismatch at byte {b}");
+        }
+    }
+
+    #[test]
+    fn box_forbid_matches_keep_with_prev_and_next_edges() {
+        let text = "a  \u{00A0}b\n\t\u{3000}c";
+        let mut boxes = FxHashMap::default();
+        let specs = [
+            (0, true, false),
+            (3, true, true),
+            (4, false, true),
+            (6, false, true),
+            (8, true, false),
+            (text.len(), true, true),
+            (text.len() + 3, true, true),
+            (usize::MAX, true, true),
+            (5, false, false),
+        ];
+        for (id, (index, keep_with_prev, keep_with_next)) in specs.into_iter().enumerate() {
+            boxes.insert(id as u64, BoxInfo { index, keep_with_prev, keep_with_next, transparent_zero: false });
+        }
+        let mut forbid = Vec::new();
+        build_box_forbid(text, &boxes, &mut forbid);
+        let all: Vec<usize> = (0..=text.len() + 4).chain([usize::MAX]).collect();
+        let naive = |b: usize| {
+            boxes.values().any(|info| {
+                let idx = info.index;
+                let ok = idx <= text.len() && text.is_char_boundary(idx);
+                let prev = info.keep_with_prev && b <= idx && {
+                    let mut p = idx;
+                    if ok {
+                        for ch in text[..p].chars().rev() {
+                            if is_hws(ch) { p -= ch.len_utf8(); } else { break; }
+                        }
+                    }
+                    b >= p
+                };
+                let next = info.keep_with_next && b > idx && {
+                    let mut a = idx;
+                    if ok {
+                        for ch in text[a..].chars() {
+                            if is_hws(ch) { a += ch.len_utf8(); } else { break; }
+                        }
+                    }
+                    b <= a
+                };
+                prev || next
+            })
+        };
+        let mut got = all.clone();
+        filter_breaks_by_forbid(&forbid, &mut got);
+        let expected: Vec<usize> = all.iter().copied().filter(|&b| !naive(b)).collect();
+        assert_eq!(got, expected);
+        // Rewind path on unsorted input also matches the naive predicate.
+        let mut rev: Vec<usize> = all.into_iter().rev().collect();
+        filter_breaks_by_forbid(&forbid, &mut rev);
+        rev.reverse();
+        assert_eq!(rev, expected);
+
+        // `keep_with_next` alone allows breaking right at `idx` and forbids only `(idx, after_ws]`.
+        let mut single = FxHashMap::default();
+        single.insert(1, BoxInfo { index: 1, keep_with_prev: false, keep_with_next: true, transparent_zero: false });
+        build_box_forbid("x \u{00A0}y", &single, &mut forbid);
+        assert_eq!(forbid, [(2, 4)]);
+        build_box_forbid("xy", &single, &mut forbid);
+        assert!(forbid.is_empty());
     }
 
     #[test]
