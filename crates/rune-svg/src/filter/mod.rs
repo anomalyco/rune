@@ -7,7 +7,8 @@ pub(crate) mod parse;
 #[cfg(test)]
 mod tests;
 
-use rune_core::HashMap as FxHashMap;
+use std::collections::HashMap;
+
 use crate::geom::Transform;
 
 use crate::blit::pixmap::{BlendMode, Pixmap};
@@ -80,7 +81,8 @@ pub(crate) struct FilterExecState<'a> {
     /// Lazily allocated `SourceAlpha` buffer (charged on creation, released on drop/finish).
     src_alpha: Option<Pixmap>,
     /// Named primitive result buffers (each charged when inserted, released on overwrite/finish).
-    named: FxHashMap<Box<str>, Pixmap>,
+    /// Uses `std::collections::HashMap` (SipHash) because `result` keys come from untrusted SVG.
+    named: HashMap<Box<str>, Pixmap>,
     /// Last primitive's result (`None` before primitive 0; charged once allocated).
     last: Option<Pixmap>,
     /// Total extra bytes currently charged inside this filter state (excluding `source_graphic`).
@@ -117,7 +119,7 @@ impl<'a> FilterExecState<'a> {
             unit_sy,
             source_graphic,
             src_alpha: None,
-            named: FxHashMap::default(),
+            named: HashMap::new(),
             last: None,
             extra_live_bytes: 0,
             plane_bytes,
@@ -148,8 +150,8 @@ impl<'a> FilterExecState<'a> {
             self.release_all_extra(budget);
             return Err(SvgError::new("SVG filter sub-render index out of range"));
         };
-        let prim_result = prim.result.clone();
-        if let Err(e) = self.store_result(pm, prim_result.as_deref(), budget) {
+        let prim_result = prim.result.as_deref();
+        if let Err(e) = self.store_result(pm, prim_result, budget) {
             self.release_all_extra(budget);
             return Err(e);
         }
@@ -198,24 +200,26 @@ impl<'a> FilterExecState<'a> {
             return Err(SvgError::new("SVG filter buffer size mismatch"));
         }
         let prims = self.plan.prims.as_slice();
-        let total_entries = prims.iter().try_fold(0usize, |acc, prim| {
-            let extra = match &prim.kind {
-                FilterPrimKind::Merge { inputs } => inputs.len(),
-                _ => 0,
-            };
-            acc.checked_add(1)?.checked_add(extra)
-        });
-        if total_entries.is_none_or(|n| n > MAX_FILTER_PRIMITIVES) {
-            return Err(SvgError::new(format!(
-                "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
-            )));
+        if self.prim_idx == 0 {
+            let total_entries = prims.iter().try_fold(0usize, |acc, prim| {
+                let extra = match &prim.kind {
+                    FilterPrimKind::Merge { inputs } => inputs.len(),
+                    _ => 0,
+                };
+                acc.checked_add(1)?.checked_add(extra)
+            });
+            if total_entries.is_none_or(|n| n > MAX_FILTER_PRIMITIVES) {
+                return Err(SvgError::new(format!(
+                    "SVG filter exceeds maximum primitive count of {MAX_FILTER_PRIMITIVES}"
+                )));
+            }
         }
 
         while self.prim_idx < prims.len() {
             budget.charge_resource_ref(1)?;
             let prim = &prims[self.prim_idx];
             let interp = prim.interp;
-            let result_name = prim.result.clone();
+            let result_name = prim.result.as_deref();
 
             let pm = match &prim.kind {
                 FilterPrimKind::Image { pixmap: None, cmds } if !cmds.is_empty() => {
@@ -242,19 +246,27 @@ impl<'a> FilterExecState<'a> {
                     }
                     let (sx, sy) = (scale_blur(*std_x, self.unit_sx), scale_blur(*std_y, self.unit_sy));
                     self.ensure_input_ready(input, budget)?;
-                    let inp_ref = self.borrow_input(input);
                     let out = if interp == ColorInterp::LinearRgb {
                         let lin = charge_and_make(budget, plane, || {
-                            ops::srgb_to_linear_pixmap(inp_ref)
+                            ops::srgb_to_linear_pixmap(self.borrow_input(input))
                         })?;
-                        let blurred = blur::gaussian_blur(&lin, sx, sy, budget);
-                        drop(lin);
-                        budget.release_bytes(plane);
-                        let mut blurred = blurred?;
+                        let mut blurred = blur::gaussian_blur_owned(lin, sx, sy, budget)?;
                         ops::linear_to_srgb_in_place(&mut blurred);
                         blurred
+                    } else if matches!(input, FilterInput::Previous) {
+                        match self.last.take() {
+                            Some(prev) => {
+                                // `self.last` holds an unaliased owned `Pixmap` (named entries
+                                // store clones) and is immediately replaced on `Ok`; detach its
+                                // charge before transferring ownership to `gaussian_blur_owned`.
+                                debug_assert!(self.extra_live_bytes >= plane);
+                                self.extra_live_bytes = self.extra_live_bytes.saturating_sub(plane);
+                                blur::gaussian_blur_owned(prev, sx, sy, budget)?
+                            }
+                            None => blur::gaussian_blur(&self.source_graphic, sx, sy, budget)?,
+                        }
                     } else {
-                        blur::gaussian_blur(inp_ref, sx, sy, budget)?
+                        blur::gaussian_blur(self.borrow_input(input), sx, sy, budget)?
                     };
                     self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
                     out
@@ -387,7 +399,7 @@ impl<'a> FilterExecState<'a> {
                 }
             };
 
-            self.store_result(pm, result_name.as_deref(), budget)?;
+            self.store_result(pm, result_name, budget)?;
             self.prim_idx += 1;
         }
         Ok(None)
@@ -487,12 +499,13 @@ impl<'a> FilterExecState<'a> {
     ) -> Result<(), SvgError> {
         let plane = self.plane_bytes;
         if let Some(name) = result_name {
-            let replacing = self.named.contains_key(name);
-            if !replacing {
+            if let Some(slot) = self.named.get_mut(name) {
+                *slot = pm.clone();
+            } else {
                 budget.charge_bytes(plane)?;
                 self.extra_live_bytes = self.extra_live_bytes.saturating_add(plane);
+                self.named.insert(name.into(), pm.clone());
             }
-            self.named.insert(name.into(), pm.clone());
         }
         // Release previous `self.last` if one was stored.
         if self.last.replace(pm).is_some() {

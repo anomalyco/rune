@@ -2,17 +2,18 @@
 //! `hueRotate(NaN)`, primitive budgets, `FilterExecState::step` budget cleanup) and
 //! `view_box_transform` non-finite / `0.0 * inf` guards.
 
-use crate::blit::pixmap::Pixmap;
+use crate::blit::pixmap::{BlendMode, Pixmap, mul255, premul_rgba};
 use crate::compile::defs::Units;
 use crate::compile::{
-    ColorInterp, ColorMatrixOp, CompositeOp, FilterInput, FilterPlan, FilterPrim, FilterPrimKind,
+    ColorInterp, ColorMatrixOp, CompositeOp, DrawCmd, FilterInput, FilterPlan, FilterPrim,
+    FilterPrimKind,
 };
 use crate::geom::Transform;
 use crate::limits::{CompileBudget, SvgOptions};
 use crate::xml::{AspectAlign, PreserveAspectRatio, ViewBox, view_box_transform};
 use crate::{compile_svg, render_svg_rgba};
 
-use super::{FilterExecState, MAX_FILTER_PRIMITIVES, blur, ops};
+use super::{FilterExecState, FilterStep, MAX_FILTER_PRIMITIVES, blur, ops};
 
 fn is_finite_tf(t: Transform) -> bool {
     t.xx.is_finite()
@@ -248,8 +249,8 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
     assert!(st2.step(&mut b2).is_err());
     assert_eq!(b2.live_alloc_bytes, 0);
 
-    // 4. LinearRgb GaussianBlur converts to sRGB in place (3 planes: lin + buf + tmp),
-    // succeeding at 3 planes and leaking nothing when the 3rd plane charge fails.
+    // 4. LinearRgb GaussianBlur blurs `lin` and converts back to sRGB in place (2 planes:
+    // lin + tmp), succeeding at 2 planes and leaking nothing when the 2nd plane charge fails.
     let plan_blur = empty_plan(vec![FilterPrim {
         kind: FilterPrimKind::GaussianBlur {
             input: FilterInput::SourceGraphic,
@@ -265,12 +266,12 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
     let ref_lin = ops::srgb_to_linear_pixmap(&blur_src).unwrap();
     let ref_blur = blur::gaussian_blur(&ref_lin, 1.0, 1.0, &mut ref_b).unwrap();
     let expected_blur = ops::linear_to_srgb_pixmap(&ref_blur).unwrap();
-    let blur_cap = plane * 3;
+    let blur_cap = plane * 2;
     let blur_churn = blur_cap * 4;
     let mut b3 = CompileBudget::root();
     b3.max_alloc_bytes = blur_cap;
-    // Allow exactly lin + buf + tmp (3 * plane); row_acc falls back and sRGB converts in place.
-    b3.alloc_bytes_used = blur_churn - plane * 3;
+    // Allow exactly lin + tmp (2 * plane); row_acc falls back and blur/sRGB run in place.
+    b3.alloc_bytes_used = blur_churn - plane * 2;
     let mut st3 = Box::new(FilterExecState::new(
         blur_src,
         &plan_blur,
@@ -285,8 +286,8 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
 
     let mut b3_fail = CompileBudget::root();
     b3_fail.max_alloc_bytes = blur_cap;
-    // Allow lin + buf (2 * plane), failing on the 3rd plane charge (blur tmp) with zero leak.
-    b3_fail.alloc_bytes_used = blur_churn - plane * 2;
+    // Allow only lin (1 * plane), failing on the 2nd plane charge (blur tmp) with zero leak.
+    b3_fail.alloc_bytes_used = blur_churn - plane;
     let mut st3_fail = FilterExecState::new(
         src.clone(),
         &plan_blur,
@@ -295,7 +296,18 @@ fn filter_primitive_budget_and_step_error_cleanup_do_not_leak() {
     );
     assert!(st3_fail.step_inner(&mut b3_fail).is_err());
     assert_eq!((st3_fail.extra_live_bytes, b3_fail.live_alloc_bytes), (0, 0));
-    assert_eq!((b3_fail.peak_alloc_bytes, b3_fail.alloc_bytes_used), (plane * 2, blur_churn));
+    assert_eq!((b3_fail.peak_alloc_bytes, b3_fail.alloc_bytes_used), (plane, blur_churn));
+
+    let mut b3_live = CompileBudget::root();
+    b3_live.max_alloc_bytes = plane;
+    let st3_live = Box::new(FilterExecState::new(
+        src.clone(),
+        &plan_blur,
+        Transform::IDENTITY,
+        [4.0, 4.0],
+    ));
+    assert!(st3_live.step(&mut b3_live).is_err());
+    assert_eq!((b3_live.live_alloc_bytes, b3_live.peak_alloc_bytes), (0, plane));
 
     // 5. FilterExecState::step rejects plans exceeding MAX_FILTER_PRIMITIVES cleanly.
     let over_plan = empty_plan(vec![
@@ -399,4 +411,316 @@ fn view_box_transform_guards_zero_times_inf_and_non_finite_inputs() {
         view_box_transform(valid, 0.0, 0.0, 80.0, 40.0, par_meet),
         Transform::new(2.0, 0.0, 0.0, 2.0, -20.0, -40.0)
     );
+}
+
+#[test]
+fn srgb_previous_gaussian_blur_reuses_last_plane_and_balances_budget() {
+    let raw: Vec<u8> = (0..30u8)
+        .flat_map(|i| {
+            premul_rgba(
+                i.wrapping_mul(53),
+                i.wrapping_mul(97),
+                i.wrapping_mul(131),
+                i.wrapping_mul(37),
+            )
+        })
+        .collect();
+    let src = Pixmap::from_premul_vec(6, 5, raw).unwrap();
+    let plane = src.data().len() as u64;
+    let mut rb = CompileBudget::root();
+    let ref1 = blur::gaussian_blur(&src, 1.5, 0.0, &mut rb).unwrap();
+    let ref2 = blur::gaussian_blur(&ref1, 0.0, 1.5, &mut rb).unwrap();
+
+    // Chained sRGB `Previous` blurs in place: peak stays at 2 planes and churn is 3 planes.
+    let chain = empty_plan(vec![
+        FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::SourceGraphic,
+                std_x: 1.5,
+                std_y: 0.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 0.0,
+                std_y: 1.5,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+    ]);
+    let mut b = CompileBudget::root();
+    b.max_alloc_bytes = plane * 2;
+    let st = Box::new(FilterExecState::new(src.clone(), &chain, Transform::IDENTITY, [6.0, 5.0]));
+    assert_eq!(st.step(&mut b).unwrap().ok(), Some(ref2));
+    assert_eq!((b.live_alloc_bytes, b.peak_alloc_bytes, b.alloc_bytes_used), (0, plane * 2, plane * 3));
+
+    // Donating `self.last` does not mutate a prior named copy.
+    let named_chain = empty_plan(vec![
+        FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::SourceGraphic,
+                std_x: 1.5,
+                std_y: 0.0,
+            },
+            result: Some("first".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 1.0,
+                std_y: 1.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::Offset {
+                input: FilterInput::Named("first".into()),
+                dx: 0.0,
+                dy: 0.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+    ]);
+    let mut bn = CompileBudget::root();
+    let stn = Box::new(FilterExecState::new(src.clone(), &named_chain, Transform::IDENTITY, [6.0, 5.0]));
+    assert_eq!(stn.step(&mut bn).unwrap().ok(), Some(ref1));
+    assert_eq!(bn.live_alloc_bytes, 0);
+
+    // `Previous` at index 0 falls back to `SourceGraphic` without mutating it.
+    let first_prev = empty_plan(vec![
+        FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 1.5,
+                std_y: 0.0,
+            },
+            result: Some("blurred".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::Offset {
+                input: FilterInput::SourceGraphic,
+                dx: 0.0,
+                dy: 0.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+    ]);
+    let mut bf = CompileBudget::root();
+    let stf = Box::new(FilterExecState::new(src.clone(), &first_prev, Transform::IDENTITY, [6.0, 5.0]));
+    assert_eq!(stf.step(&mut bf).unwrap().ok(), Some(src.clone()));
+    assert_eq!(bf.live_alloc_bytes, 0);
+
+    // Failing on `tmp` after taking `self.last` neither leaks nor double-releases caller bytes.
+    let fail_plan = empty_plan(vec![
+        FilterPrim {
+            kind: FilterPrimKind::Flood {
+                color: [200, 100, 50, 255],
+            },
+            result: Some("keep".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 1.0,
+                std_y: 1.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+    ]);
+    let mut be = CompileBudget::root();
+    be.max_alloc_bytes = plane * 3;
+    be.charge_bytes(plane).unwrap();
+    let ste = Box::new(FilterExecState::new(src, &fail_plan, Transform::IDENTITY, [6.0, 5.0]));
+    assert!(ste.step(&mut be).is_err());
+    assert_eq!((be.live_alloc_bytes, be.peak_alloc_bytes), (plane, plane * 3));
+}
+
+#[test]
+fn drop_shadow_preclipped_offsets_match_reference() {
+    let (w, h) = (5usize, 4usize);
+    let raw: Vec<u8> = (0..(w * h) as u8)
+        .flat_map(|i| {
+            let a = if i % 4 == 0 { 0 } else if i % 3 == 0 { 128 } else { 255 };
+            premul_rgba(i.wrapping_mul(41), i.wrapping_mul(73), i.wrapping_mul(109), a)
+        })
+        .collect();
+    let src = Pixmap::from_premul_vec(w as u32, h as u32, raw).unwrap();
+    let plane = src.data().len() as u64;
+    let color = [30, 90, 200, 180];
+    let tint = premul_rgba(color[0], color[1], color[2], color[3]);
+    let offsets = [
+        -100.0f32, -6.0, -5.0, -4.0, -2.0, -1.0, -0.6, -0.4, 0.0, 0.4, 0.6, 1.0, 2.0, 4.0, 5.0,
+        6.0, 100.0, i32::MIN as f32, i32::MAX as f32,
+    ];
+    let mut budget = CompileBudget::root();
+    for &dy in &offsets {
+        for &dx in &offsets {
+            let (ox, oy) = (i64::from(dx.round() as i32), i64::from(dy.round() as i32));
+            let mut want_data = vec![0u8; w * h * 4];
+            for y in 0..h {
+                for x in 0..w {
+                    let (sx, sy) = (x as i64 - ox, y as i64 - oy);
+                    if sx >= 0 && sx < w as i64 && sy >= 0 && sy < h as i64 {
+                        let a = src.data()[(sy as usize * w + sx as usize) * 4 + 3];
+                        if a != 0 {
+                            let k = u16::from(a);
+                            let d = (y * w + x) * 4;
+                            want_data[d..d + 4].copy_from_slice(&tint.map(|c| mul255(c, k)));
+                        }
+                    }
+                }
+            }
+            let mut want = Pixmap::from_premul_vec(w as u32, h as u32, want_data).unwrap();
+            want.composite_pixmap(&src, 0, 0, 1.0, BlendMode::Normal);
+            let got = blur::drop_shadow(&src, dx, dy, 0.0, 0.0, color, &mut budget).unwrap();
+            assert_eq!(got.data(), want.data(), "drop_shadow mismatch at ({dx}, {dy})");
+            budget.release_bytes(plane);
+            assert_eq!(budget.live_alloc_bytes, 0);
+        }
+    }
+}
+
+#[test]
+fn named_filter_results_overwrite_and_resume_sub_render_without_extra_charge() {
+    let src = Pixmap::new(2, 2).unwrap();
+    let plane = src.data().len() as u64;
+    let plan = empty_plan(vec![
+        FilterPrim {
+            kind: FilterPrimKind::Flood { color: [10, 0, 0, 255] },
+            result: Some("dup".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::Flood { color: [0, 20, 0, 255] },
+            result: Some("dup".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::Image { pixmap: None, cmds: vec![DrawCmd::PopLayer] },
+            result: Some("dup".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::Flood { color: [0, 0, 30, 255] },
+            result: Some("other".into()),
+            interp: ColorInterp::SRgb,
+        },
+        FilterPrim {
+            kind: FilterPrimKind::Offset {
+                input: FilterInput::Named("dup".into()),
+                dx: 0.0,
+                dy: 0.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        },
+    ]);
+    let mut b = CompileBudget::root();
+    let st = Box::new(FilterExecState::new(src, &plan, Transform::IDENTITY, [2.0, 2.0]));
+    let (mut paused, step) = st.step(&mut b).unwrap().err().expect("expected sub-render");
+    assert!(matches!(step, FilterStep::NeedSubRender { width: 2, height: 2, .. }));
+    assert_eq!((paused.extra_live_bytes, b.live_alloc_bytes), (plane * 2, plane * 2));
+
+    let sub = Pixmap::from_premul_vec(2, 2, [40u8, 50, 60, 255].repeat(4)).unwrap();
+    b.charge_bytes(plane).unwrap();
+    paused.supply_sub_render(sub.clone(), plane, &mut b).unwrap();
+    assert_eq!((paused.extra_live_bytes, b.live_alloc_bytes), (plane * 2, plane * 2));
+
+    let out = paused.step(&mut b).unwrap().ok().expect("expected finished pixmap");
+    assert_eq!(out, sub);
+    assert_eq!(b.live_alloc_bytes, 0);
+}
+
+#[test]
+fn short_surface_srgb_previous_blur_skips_oversized_row_acc() {
+    let color = [200, 120, 40, 255];
+    for h in [2u32, 3] {
+        let src = Pixmap::new(2, h).unwrap();
+        let plane = src.data().len() as u64;
+        let mut rb = CompileBudget::root();
+        let flooded = ops::fe_flood(2, h, color).unwrap();
+        let expected = blur::gaussian_blur(&flooded, 0.0, 1.0, &mut rb).unwrap();
+
+        let mut prims: Vec<FilterPrim> = (0..13)
+            .map(|_| FilterPrim {
+                kind: FilterPrimKind::Flood { color },
+                result: None,
+                interp: ColorInterp::SRgb,
+            })
+            .collect();
+        prims.push(FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 0.0,
+                std_y: 1.0,
+            },
+            result: Some("blurred".into()),
+            interp: ColorInterp::SRgb,
+        });
+        let plan = empty_plan(prims);
+        let mut b = CompileBudget::root();
+        b.max_alloc_bytes = plane * 4;
+        let st = Box::new(FilterExecState::new(src, &plan, Transform::IDENTITY, [2.0, h as f32]));
+        assert_eq!(st.step(&mut b).unwrap().ok(), Some(expected));
+        assert_eq!(b.live_alloc_bytes, 0);
+        assert!(b.alloc_bytes_used <= plane * 16);
+    }
+}
+
+#[test]
+fn short_surface_mixed_blur_chain_skips_oversized_row_acc() {
+    let color = [200, 120, 40, 255];
+    for h in [2u32, 3] {
+        let src_px: Vec<u8> = (0..(2 * h) as u8)
+            .flat_map(|i| premul_rgba(i.wrapping_mul(47), i.wrapping_mul(83), 120, 255))
+            .collect();
+        let src = Pixmap::from_premul_vec(2, h, src_px).unwrap();
+        let plane = src.data().len() as u64;
+        let mut rb = CompileBudget::root();
+        let expected = blur::gaussian_blur(&src, 0.0, 1.0, &mut rb).unwrap();
+
+        let mut prims: Vec<FilterPrim> = (0..15)
+            .map(|_| FilterPrim {
+                kind: FilterPrimKind::Flood { color },
+                result: None,
+                interp: ColorInterp::SRgb,
+            })
+            .collect();
+        prims.push(FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::Previous,
+                std_x: 1.0,
+                std_y: 0.0,
+            },
+            result: None,
+            interp: ColorInterp::SRgb,
+        });
+        prims.push(FilterPrim {
+            kind: FilterPrimKind::GaussianBlur {
+                input: FilterInput::SourceGraphic,
+                std_x: 0.0,
+                std_y: 1.0,
+            },
+            result: Some("blurred".into()),
+            interp: ColorInterp::SRgb,
+        });
+        let plan = empty_plan(prims);
+        let mut b = CompileBudget::root();
+        b.max_alloc_bytes = plane * 5;
+        let st = Box::new(FilterExecState::new(src, &plan, Transform::IDENTITY, [2.0, h as f32]));
+        assert_eq!(st.step(&mut b).unwrap().ok(), Some(expected));
+        assert_eq!(b.live_alloc_bytes, 0);
+        assert!(b.alloc_bytes_used <= plane * 20);
+    }
 }
