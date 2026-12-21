@@ -577,7 +577,7 @@ const LANG_TAG_POOL: &str = concat!(
 );
 
 #[rustfmt::skip]
-const MAC_LANG_TAGS: [(u16, u16); 119] = [
+const MAC_LANG_TAGS_DATA: [(u16, u16); 119] = [
     (0, 4498), (1, 12578), (2, 8898), (3, 14258), (4, 162), (5, 17858), (6, 2), (7, 8818),
     (8, 16738), (9, 15938), (10, 13458), (11, 14418), (12, 4306), (13, 4594), (14, 9378),
     (15, 14178), (16, 15858), (17, 98), (18, 13618), (19, 4199), (20, 18818), (21, 13538),
@@ -598,7 +598,7 @@ const MAC_LANG_TAGS: [(u16, u16); 119] = [
 ];
 
 #[rustfmt::skip]
-const WIN_LANG_TAGS: [(u16, u16); 211] = [
+const WIN_LANG_TAGS_DATA: [(u16, u16); 211] = [
     (0x0401, 7541), (0x0402, 8101), (0x0403, 8501), (0x0404, 19381), (0x0405, 8661), (0x0406, 8821),
     (0x0407, 9061), (0x0408, 9381), (0x0409, 10421), (0x040A, 12), (0x040B, 12421), (0x040C, 12821),
     (0x040D, 13461), (0x040E, 13781), (0x040F, 14181), (0x0410, 14341), (0x0411, 14421),
@@ -642,6 +642,9 @@ const WIN_LANG_TAGS: [(u16, u16); 211] = [
     (0x480A, 11301), (0x4C0A, 11461), (0x500A, 11701), (0x540A, 11941),
 ];
 
+static MAC_LANG_TAGS: [(u16, u16); 119] = MAC_LANG_TAGS_DATA;
+static WIN_LANG_TAGS: [(u16, u16); 211] = WIN_LANG_TAGS_DATA;
+
 const _: () = {
     const fn check_lang_table(table: &[(u16, u16)]) {
         let mut i = 0;
@@ -653,8 +656,8 @@ const _: () = {
         }
     }
     assert!(LANG_TAG_POOL.is_ascii());
-    check_lang_table(&MAC_LANG_TAGS);
-    check_lang_table(&WIN_LANG_TAGS);
+    check_lang_table(&MAC_LANG_TAGS_DATA);
+    check_lang_table(&WIN_LANG_TAGS_DATA);
 };
 
 #[cfg(test)]

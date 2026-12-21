@@ -320,17 +320,14 @@ impl<'a> Post<'a> {
 
     /// Returns the lowest glyph ID carrying PostScript `name` in `post` formats 1.0 and 2.0.
     pub fn glyph_id_by_name(&self, name: &str) -> Option<u16> {
-        if !name.is_ascii() {
-            return None;
-        }
+        if !name.is_ascii() { return None; }
         let needle = name.as_bytes();
-        let std_idx = (0..DEFAULT_GLYPH_NAME_COUNT).position(|i| {
-            let (s, e) = (DEFAULT_GLYPH_NAME_OFFSETS[i], DEFAULT_GLYPH_NAME_OFFSETS[i + 1]);
-            usize::from(e - s) == needle.len() && default_glyph_name(i) == Some(name)
-        });
+        let std_idx = DEFAULT_GLYPH_BY_NAME
+            .binary_search_by(|&i| default_glyph_bytes(usize::from(i)).cmp(needle))
+            .ok().map(|k| DEFAULT_GLYPH_BY_NAME[k]);
         match self.version {
-            POST_V1 => std_idx.map(|i| i as u16),
-            POST_V2 => post_v2_glyph_id(self.data, std_idx.map(|i| i as u16), needle),
+            POST_V1 => std_idx,
+            POST_V2 => post_v2_glyph_id(self.data, std_idx, needle),
             _ => None,
         }
     }
@@ -711,11 +708,9 @@ fn post_v2_glyph_id(data: &[u8], std_idx: Option<u16>, needle: &[u8]) -> Option<
     None
 }
 
-#[inline]
-fn default_glyph_name(idx: usize) -> Option<&'static str> {
-    let start = usize::from(*DEFAULT_GLYPH_NAME_OFFSETS.get(idx)?);
-    let end = usize::from(*DEFAULT_GLYPH_NAME_OFFSETS.get(idx + 1)?);
-    DEFAULT_GLYPH_NAMES_POOL.get(start..end)
+#[inline] fn default_glyph_bytes(idx: usize) -> &'static [u8] {
+    let (s, e) = (DEFAULT_GLYPH_NAME_OFFSETS[idx], DEFAULT_GLYPH_NAME_OFFSETS[idx + 1]);
+    &DEFAULT_GLYPH_NAMES_POOL.as_bytes()[usize::from(s)..usize::from(e)]
 }
 
 const DEFAULT_GLYPH_NAMES_POOL: &str = concat!(
@@ -740,7 +735,7 @@ const DEFAULT_GLYPH_NAMES_POOL: &str = concat!(
 );
 
 #[rustfmt::skip]
-const DEFAULT_GLYPH_NAME_OFFSETS: [u16; DEFAULT_GLYPH_NAME_COUNT + 1] = [
+const DEFAULT_GLYPH_NAME_OFFSETS_DATA: [u16; DEFAULT_GLYPH_NAME_COUNT + 1] = [
     0, 7, 12, 28, 33, 39, 47, 57, 63, 70, 79, 90, 99, 109, 117, 121, 126, 132, 138, 143, 147, 150,
     153, 158, 162, 166, 169, 174, 179, 183, 188, 197, 201, 206, 213, 221, 223, 224, 225, 226, 227,
     228, 229, 230, 231, 232, 233, 234, 235, 236, 237, 238, 239, 240, 241, 242, 243, 244, 245, 246,
@@ -758,22 +753,42 @@ const DEFAULT_GLYPH_NAME_OFFSETS: [u16; DEFAULT_GLYPH_NAME_COUNT + 1] = [
     1574, 1580, 1586, 1592,
 ];
 
-const _: () = {
-    let (offs, mut i) = (&DEFAULT_GLYPH_NAME_OFFSETS, 0);
-    while i < DEFAULT_GLYPH_NAME_COUNT {
-        assert!(offs[i] <= offs[i + 1]);
-        i += 1;
+static DEFAULT_GLYPH_NAME_OFFSETS: [u16; 259] = DEFAULT_GLYPH_NAME_OFFSETS_DATA;
+static DEFAULT_GLYPH_BY_NAME: [u16; DEFAULT_GLYPH_NAME_COUNT] = sort_default_glyph_names();
+
+const fn sort_default_glyph_names() -> [u16; DEFAULT_GLYPH_NAME_COUNT] {
+    const fn lt(a: u16, b: u16) -> bool {
+        let (p, o) = (DEFAULT_GLYPH_NAMES_POOL.as_bytes(), &DEFAULT_GLYPH_NAME_OFFSETS_DATA);
+        let (mut i, ea) = (o[a as usize] as usize, o[a as usize + 1] as usize);
+        let (mut j, eb) = (o[b as usize] as usize, o[b as usize + 1] as usize);
+        while i < ea && j < eb && p[i] == p[j] { i += 1; j += 1; }
+        if i < ea && j < eb { p[i] < p[j] } else { ea - i < eb - j }
     }
-    assert!(offs[DEFAULT_GLYPH_NAME_COUNT] as usize == DEFAULT_GLYPH_NAMES_POOL.len());
-    assert!(DEFAULT_GLYPH_NAMES_POOL.is_ascii());
-};
+    let (p, o) = (DEFAULT_GLYPH_NAMES_POOL, &DEFAULT_GLYPH_NAME_OFFSETS_DATA);
+    assert!(p.is_ascii() && o[DEFAULT_GLYPH_NAME_COUNT] as usize == p.len());
+    let (mut out, mut i) = ([0u16; DEFAULT_GLYPH_NAME_COUNT], 0);
+    while i < DEFAULT_GLYPH_NAME_COUNT {
+        assert!(o[i] <= o[i + 1]); let mut j = i;
+        while j > 0 && lt(i as u16, out[j - 1]) { out[j] = out[j - 1]; j -= 1; }
+        assert!(j == 0 || lt(out[j - 1], i as u16));
+        out[j] = i as u16; i += 1;
+    }
+    out
+}
 
 #[cfg(test)]
 mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use super::{DEFAULT_GLYPH_NAME_COUNT, POST_V2, Post, default_glyph_name, post_v2_glyph_id};
+    use super::{
+        DEFAULT_GLYPH_NAME_COUNT, POST_V1, POST_V2, Post, default_glyph_bytes, post_v2_glyph_id,
+    };
+
+    fn default_glyph_name(idx: usize) -> Option<&'static str> {
+        (idx < DEFAULT_GLYPH_NAME_COUNT)
+            .then(|| core::str::from_utf8(default_glyph_bytes(idx)).unwrap())
+    }
 
     fn make_post_v2(indices: &[u16], extra_names: &[&str], tail: &[u8]) -> Vec<u8> {
         let mut data = vec![0u8; 32];
@@ -798,6 +813,15 @@ mod tests {
         assert_eq!(default_glyph_name(257), Some("dcroat"));
         assert_eq!(default_glyph_name(DEFAULT_GLYPH_NAME_COUNT), None);
         assert_eq!(default_glyph_name(usize::MAX), None);
+        let mut v1 = [0u8; 32];
+        v1[..4].copy_from_slice(&POST_V1.to_be_bytes());
+        let post = Post::parse(&v1).unwrap();
+        for i in 0..DEFAULT_GLYPH_NAME_COUNT {
+            assert_eq!(post.glyph_id_by_name(default_glyph_name(i).unwrap()), Some(i as u16));
+        }
+        for miss in ["", ".notde", ".notdef0", "uni20AC", "zzzz"] {
+            assert_eq!(post.glyph_id_by_name(miss), None);
+        }
     }
 
     #[test]
