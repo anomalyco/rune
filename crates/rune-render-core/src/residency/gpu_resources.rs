@@ -44,6 +44,12 @@ impl Renderer {
             out.kind_mut(GpuResourceKind::UniformBuffers)
                 .add(uni_bytes, uni_count);
         }
+        if let Some(sp) = self.layers.scaled_pad.as_deref() {
+            let (tex_bytes, uni_bytes, vb_bytes) = sp.residency_bytes();
+            out.kind_mut(GpuResourceKind::BackdropCopies).add(tex_bytes, 1);
+            out.kind_mut(GpuResourceKind::UniformBuffers).add(uni_bytes, 1);
+            out.kind_mut(GpuResourceKind::InstanceBuffers).add(vb_bytes, 1);
+        }
 
         let glyph = out.kind_mut(GpuResourceKind::GlyphAtlas);
         glyph.add(texture_logical_bytes(&self.atlas), 1);
