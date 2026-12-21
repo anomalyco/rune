@@ -424,6 +424,83 @@ opt-level = 0
 [profile.test.package.rune-media-av]
 opt-level = 0
 
+# Lower 23 non-compute glue, OS, and GPU-binding crates with near-instant unit tests to
+# opt-level = 0 to cut cold test compile time while keeping dependencies and compute-heavy
+# crates at opt-level = 2. Strictly opt-level = 0 (never 1, which remains banned on aarch64
+# due to the rustc 1.99.1 PartialEq miscompile above). Kept as explicit entries with no
+# `package."*"` wildcard so `[profile.test.build-override]` stays intact.
+
+# Shard 1 and shared dependencies (20).
+[profile.test.package.rune-gpu]
+opt-level = 0
+
+[profile.test.package.rune-window]
+opt-level = 0
+
+[profile.test.package.rune-a11y]
+opt-level = 0
+
+[profile.test.package.rune-wgsl]
+opt-level = 0
+
+[profile.test.package.rune-present]
+opt-level = 0
+
+[profile.test.package.rune-perf-monitor]
+opt-level = 0
+
+[profile.test.package.rune-transfer]
+opt-level = 0
+
+[profile.test.package.rune-objc]
+opt-level = 0
+
+[profile.test.package.rune-theme-opencode]
+opt-level = 0
+
+[profile.test.package.rune-win32]
+opt-level = 0
+
+[profile.test.package.rune-wayland]
+opt-level = 0
+
+[profile.test.package.rune-dbus]
+opt-level = 0
+
+[profile.test.package.rune-speech]
+opt-level = 0
+
+[profile.test.package.rune-x11]
+opt-level = 0
+
+[profile.test.package.rune-vk-ffi]
+opt-level = 0
+
+[profile.test.package.rune-wgsl-gpu]
+opt-level = 0
+
+[profile.test.package.rune-fs-watch]
+opt-level = 0
+
+[profile.test.package.rune-http]
+opt-level = 0
+
+[profile.test.package.rune-xkb]
+opt-level = 0
+
+[profile.test.package.rune-win-com]
+opt-level = 0
+
+# Shard 4 and non-default crates (3).
+[profile.test.package.rune-update]
+opt-level = 0
+
+[profile.test.package.rune-i18n]
+opt-level = 0
+
+[profile.test.package.rune-notify]
+opt-level = 0
+
 # Rapid targeted test loop: inherits `test` (dependencies stay at opt-level 2 so layout/text/png
 # remain fast, and its per-package opt-level = 0 overrides carry over automatically) with explicit
 # `debug = 0` and `strip = "debuginfo"` to avoid multi-minute -O2 codegen when filtering a few tests.
