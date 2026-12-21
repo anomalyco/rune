@@ -1,6 +1,7 @@
 //! Embedded FX WGSL shader sources and precompiled DX12 pass metadata (`5` FX `.wgsl` files,
-//! `11` pre-minified `wasm32` inline FX WGSL constants across `8` modules, and `33` FX stage keys
-//! in `effects_dx12.dxbc` across `14` standalone, paired, and inline passes).
+//! `11` pre-minified `wasm32` inline FX WGSL constants across `8` modules — `9` of them plus all
+//! `5` file-backed shaders replaced by `"b3:<64-hex>"` sentinels on lean native builds — and `33`
+//! FX stage keys in `effects_dx12.dxbc` across `14` standalone, paired, and inline passes).
 //!
 //! When `uber-shaders` (or `test`) is enabled, constants come directly from `fx_wgsl_gen.rs.inc`
 //! (verified byte-for-byte by `fx_wgsl_gen_tests`); when disabled, the local `flat_core_stub`
@@ -32,25 +33,25 @@ mod flat_core_stub {
     }
 
     empty_strs!(
+        AFFINE,
         BACKDROP_BLUR,
         BACKDROP_COMPOSITE,
+        BACKDROP_FILTER_COMPOSITE,
         BLUR_ATLAS,
         BLUR_ATLAS_COMPOSITE,
-        LAYER_BLUR,
-    );
-
-    #[cfg(target_arch = "wasm32")]
-    empty_strs!(
-        AFFINE,
-        BACKDROP_FILTER_COMPOSITE,
         CUTOUT,
         DROP_SHADOW_ALPHA_BLUR,
         DROP_SHADOW_COMPOSITE,
-        LAYER_FILTER,
+        LAYER_BLUR,
         LAYER_MASK,
         MOTION_BLUR,
         SCROLL_FADE_BLUR_COMPOSITE_BODY,
         SCROLL_FADE_BLUR_PASS1_BODY,
+    );
+
+    #[cfg(target_arch = "wasm32")]
+    empty_strs!(
+        LAYER_FILTER,
         SCROLL_FADE_BLUR_PROGRESSIVE_GAUSSIAN,
     );
 
@@ -106,6 +107,16 @@ pub(crate) const SHADER_SOURCES: [&str; 5] = [
     BACKDROP_BLUR,
     BACKDROP_COMPOSITE,
 ];
+
+/// Returns `body` unchanged on lean native builds (where it already holds a pre-hashed
+/// `"b3:<64-hex>"` sentinel covering `clip.wgsl` + `body`), or `clip.wgsl` + `body` otherwise.
+#[inline]
+pub(crate) fn clip_with(body: &str) -> String {
+    crate::uber_wgsl::lean_native_select!(
+        lean => body.to_owned(),
+        full => [crate::CLIP_WGSL, "\n", body].concat(),
+    )
+}
 
 /// Batched blur-atlas pass WGSL (`blur_atlas.wgsl`).
 pub fn blur_atlas() -> &'static str {

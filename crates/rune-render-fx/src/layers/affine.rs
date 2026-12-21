@@ -23,7 +23,7 @@ use super::*;
 ///   skew, `transform_matrix`, and perspective on exact f32 4-tap sampling)
 /// - `params.x == 1.0` marks `Blend::PlusLighter` source clamping before bilinear filtering
 /// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks")))))]
 pub const WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -147,13 +147,13 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * affine_hole_alpha(screen, i.radii);
 }
 "#;
-/// Affine layer composite shader body (pre-minified on `wasm32`).
-#[cfg(target_arch = "wasm32")]
+/// Affine layer composite shader body (pre-minified on `wasm32`, or `"b3:<64-hex>"` sentinel on lean native).
+#[cfg(any(target_arch = "wasm32", all(any(all(target_vendor = "apple", feature = "metal-backend", not(feature = "metal-wgsl-compiler"), not(feature = "wgsl-compiler"), not(feature = "wgpu-metal-fallback")), all(target_os = "windows", not(feature = "wgsl-compiler")), all(any(target_os = "linux", target_os = "android"), not(feature = "wgsl-compiler"))), not(feature = "gles"), not(feature = "test-gpu-noop"), not(test), not(feature = "test-hooks"))))]
 pub const WGSL: &str = crate::fx_wgsl::AFFINE;
 
 /// Complete WGSL source (`clip.wgsl` + [`WGSL`]) compiled for affine layer composites.
 pub fn source() -> String {
-    [crate::CLIP_WGSL, "\n", WGSL].concat()
+    crate::fx_wgsl::clip_with(WGSL)
 }
 
 /// Compiles the affine layer composite pipeline directly from WGSL (bypassing DXBC), for

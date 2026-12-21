@@ -418,15 +418,6 @@ fn check_spv(
     }
 }
 
-fn push_always_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str) {
-    let min = wgsl_minify::minify(src);
-    writeln!(out, "/// {doc}").unwrap();
-    writeln!(out, "#[cfg(not(target_arch = \"wasm32\"))]").unwrap();
-    writeln!(out, "pub(crate) const {name}: &str = include_str!(\"shaders/{file}\");").unwrap();
-    writeln!(out, "#[cfg(target_arch = \"wasm32\")]").unwrap();
-    writeln!(out, "pub(crate) const {name}: &str = {min:?};").unwrap();
-}
-
 fn push_full_only_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str) {
     let min = wgsl_minify::minify(src);
     writeln!(out, "/// {doc}").unwrap();
@@ -436,10 +427,14 @@ fn push_full_only_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src:
     writeln!(out, "pub(crate) const {name}: &str = {min:?};").unwrap();
 }
 
-fn push_sentinel_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str, b3: &str) {
-    push_full_only_wgsl(out, doc, name, file, src);
+fn push_sentinel_const(out: &mut String, name: &str, b3: &str) {
     writeln!(out, "#[cfg({LEAN_NATIVE_CFG})]").unwrap();
     writeln!(out, "pub(crate) const {name}: &str = \"{b3}\";").unwrap();
+}
+
+fn push_sentinel_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str, b3: &str) {
+    push_full_only_wgsl(out, doc, name, file, src);
+    push_sentinel_const(out, name, b3);
 }
 
 const INLINE_FX_WGSL: [(&str, &str, &str, &str); 11] = [
@@ -513,15 +508,27 @@ fn render_fx_wgsl_gen(core_root: &Path, fx_root: &Path) -> String {
     let b3 = |src: &str| format!("b3:{}", precompiled_check::blake3_hex(src.as_bytes()));
     let mut fx = String::with_capacity(64 * 1024);
     fx.push_str(GENERATED_HEADER);
-    push_always_wgsl(&mut fx, "Backdrop composite shader body (`backdrop_composite.wgsl`), embedded once.", "BACKDROP_COMPOSITE", "backdrop_composite.wgsl", &fx_wgsl.backdrop_composite);
+    push_sentinel_wgsl(&mut fx, "Backdrop composite shader body (`backdrop_composite.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BACKDROP_COMPOSITE", "backdrop_composite.wgsl", &fx_wgsl.backdrop_composite, &b3(&format!("{clip}\n{}", fx_wgsl.backdrop_composite)));
     push_sentinel_wgsl(&mut fx, "Layer blur shader (`layer_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "LAYER_BLUR", "layer_blur.wgsl", &fx_wgsl.layer_blur, &b3(&fx_wgsl.layer_blur));
     push_sentinel_wgsl(&mut fx, "Batched blur atlas pass shader (`blur_atlas.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BLUR_ATLAS", "blur_atlas.wgsl", &fx_wgsl.blur_atlas, &b3(&fx_wgsl.blur_atlas));
     push_sentinel_wgsl(&mut fx, "Batched blur atlas composite shader (`blur_atlas_composite.wgsl`, or pre-hashed sentinel on lean native).", "BLUR_ATLAS_COMPOSITE", "blur_atlas_composite.wgsl", &fx_wgsl.blur_atlas_composite, &b3(&format!("{clip}\n{}", fx_wgsl.blur_atlas_composite)));
     push_sentinel_wgsl(&mut fx, "Backdrop blur shader (`backdrop_blur.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "BACKDROP_BLUR", "backdrop_blur.wgsl", &fx_wgsl.backdrop_blur, &b3(&fx_wgsl.backdrop_blur));
+    let sfb_rs = read_lf_rel(fx_root, "src/layers/scroll_fade_blur/wgsl.rs", &mut noop);
+    let sfb_gauss = precompiled_check::extract_const(&sfb_rs, "PROGRESSIVE_GAUSSIAN_WGSL");
     for (gen_name, rel_path, src_const, doc) in INLINE_FX_WGSL {
         let rs_src = read_lf_rel(fx_root, rel_path, &mut noop);
         let raw = precompiled_check::extract_const(&rs_src, src_const);
         push_wasm_only_wgsl(&mut fx, doc, gen_name, raw);
+        let sentinel = match gen_name {
+            "SCROLL_FADE_BLUR_PROGRESSIVE_GAUSSIAN" | "LAYER_FILTER" => None,
+            "DROP_SHADOW_ALPHA_BLUR" => Some(b3(raw)),
+            "SCROLL_FADE_BLUR_PASS1_BODY" => Some(b3(&format!("{raw}\n{sfb_gauss}"))),
+            "SCROLL_FADE_BLUR_COMPOSITE_BODY" => Some(b3(&format!("{clip}\n{raw}\n{sfb_gauss}"))),
+            _ => Some(b3(&format!("{clip}\n{raw}"))),
+        };
+        if let Some(sentinel) = sentinel {
+            push_sentinel_const(&mut fx, gen_name, &sentinel);
+        }
     }
     fx.push_str(&fx_dxbc_decls);
     append_wgsl_digest_checks(&mut fx, &[
@@ -637,6 +644,22 @@ fn inline_fx_wgsl_matches_minified_wasm_entries() {
             checked_in.contains(&expected_decl),
             "fx_wgsl_gen.rs.inc missing exact wasm32 minified entry for {gen_name}"
         );
+        if gen_name != "LAYER_FILTER" {
+            assert!(
+                rs_src.contains(&format!("#[cfg(all(not(target_arch = \"wasm32\"), not({LEAN_NATIVE_CFG})))]")),
+                "{rel_path} must gate {src_const} off lean native builds"
+            );
+        }
+        if !matches!(gen_name, "LAYER_FILTER" | "SCROLL_FADE_BLUR_PROGRESSIVE_GAUSSIAN") {
+            assert!(
+                rs_src.contains(&format!("#[cfg(any(target_arch = \"wasm32\", {LEAN_NATIVE_CFG}))]")),
+                "{rel_path} must route {src_const} to fx_wgsl::{gen_name} on lean native builds"
+            );
+            assert!(
+                checked_in.contains(&format!("#[cfg({LEAN_NATIVE_CFG})]\npub(crate) const {gen_name}: &str = \"b3:")),
+                "fx_wgsl_gen.rs.inc missing lean native sentinel for {gen_name}"
+            );
+        }
     }
 
     let extract = |rel_path: &str, src_const: &str| {
