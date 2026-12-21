@@ -55,16 +55,6 @@ impl AvifOrientation {
         self.flip_h = !self.flip_h;
     }
 
-    /// Returns `true` when the composed transform swaps width and height (90° or 270° turn).
-    pub(crate) const fn swaps_axes(self) -> bool {
-        (self.cw_turns & 1) == 1
-    }
-
-    /// Returns display `[width, height]` after applying this transform to encoded `(w, h)`.
-    pub(crate) const fn upright_dimensions(self, w: u32, h: u32) -> [u32; 2] {
-        if self.swaps_axes() { [h, w] } else { [w, h] }
-    }
-
     /// Applies this `D4` transform to a straight-alpha RGBA8 buffer in pure Rust, sharing the
     /// in-place and cache-tiled implementation in [`crate::decode::orient::Orientation::apply_rgba`].
     #[cfg_attr(

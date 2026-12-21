@@ -4,6 +4,23 @@ use super::orientation::{
     AvifOrientation, MAX_ASSOCIATIONS, MAX_BOXES, MAX_PROPERTIES, parse_orientation,
 };
 
+impl AvifOrientation {
+    const fn swaps_axes(self) -> bool {
+        use crate::decode::orient::Orientation;
+        matches!(
+            self.to_image_orientation(),
+            Orientation::Rotate90
+                | Orientation::Rotate270
+                | Orientation::Rotate90FlipH
+                | Orientation::Rotate270FlipH
+        )
+    }
+
+    const fn upright_dimensions(self, w: u32, h: u32) -> [u32; 2] {
+        if self.swaps_axes() { [h, w] } else { [w, h] }
+    }
+}
+
 fn bmff_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + body.len());
     out.extend_from_slice(&((8 + body.len()) as u32).to_be_bytes());
