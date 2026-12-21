@@ -185,3 +185,185 @@ fn a_still_pointer_keeps_what_it_hovers_or_lets_go_as_a_streaming_diagram_moves(
         assert!((y2[1] - y[1]).abs() > 8.0, "{over}: the diagram moved under the pointer: {y:?} → {y2:?}");
     }
 }
+
+fn rect_bits(r: [f32; 4]) -> [u32; 4] {
+    r.map(f32::to_bits)
+}
+
+#[test]
+fn box_index_matches_linear_across_sizes_and_edge_cases() {
+    let mut seed = 0x517c_c1b7_2722_0a95u64;
+    let mut next_u32 = || -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    };
+    let mut next_f32 = |lo: f32, hi: f32| lo + (hi - lo) * (next_u32() as f32 / u32::MAX as f32);
+
+    let mut got = Vec::new();
+    let mut want = Vec::new();
+    for n in [0usize, 1, 16, 17, 32, 33, 64, 128] {
+        let boxes: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let x = next_f32(-400.0, 2_800.0);
+                let y = next_f32(-200.0, 1_600.0);
+                let (w, h) = if i % 19 == 0 {
+                    (0.0, 0.0)
+                } else if i % 17 == 0 {
+                    (320.0, 240.0)
+                } else if i % 13 == 0 {
+                    (0.0, 60.0)
+                } else if i % 11 == 0 {
+                    (60.0, 0.0)
+                } else {
+                    (next_f32(8.0, 140.0), next_f32(8.0, 90.0))
+                };
+                [x, y, w, h]
+            })
+            .collect();
+        let disabled = BoxIndex::new(&boxes, false);
+        assert!(disabled.grid.is_none() && disabled.seen.is_empty());
+
+        let mut index = BoxIndex::new(&boxes, true);
+        if n <= BOX_SPATIAL_THRESHOLD {
+            assert!(index.grid.is_none() && index.seen.is_empty(), "n={n} skips grid");
+        } else {
+            assert!(index.grid.is_some(), "n={n} builds grid");
+        }
+
+        let mut queries = vec![
+            [-9_000.0, -9_000.0, -8_000.0, -8_000.0],
+            [50.0, 50.0, 10.0, 10.0],
+            [-1_000.0, -1_000.0, 4_000.0, 4_000.0],
+            [f32::NAN, 0.0, 10.0, 10.0],
+            [0.0, f32::NEG_INFINITY, 10.0, f32::INFINITY],
+        ];
+        if let Some(&b) = boxes.first() {
+            queries.push([b[0], b[1], b[0], b[1]]);
+            queries.push([b[0] + b[2], b[1], b[0] + b[2] + 20.0, b[1] + 20.0]);
+        }
+        for _ in 0..32 {
+            let x = next_f32(-600.0, 3_000.0);
+            let y = next_f32(-400.0, 1_800.0);
+            queries.push([x, y, x + next_f32(0.0, 600.0), y + next_f32(0.0, 400.0)]);
+        }
+        for q in &queries {
+            index.collect(*q, &mut got);
+            collect_overlapping(&boxes, *q, &mut want);
+            let gb: Vec<[u32; 4]> = got.iter().copied().map(rect_bits).collect();
+            let wb: Vec<[u32; 4]> = want.iter().copied().map(rect_bits).collect();
+            assert_eq!(gb, wb, "n={n} q={q:?}");
+        }
+        index.stamp = u32::MAX - 1;
+        for q in queries.iter().take(4) {
+            index.collect(*q, &mut got);
+            collect_overlapping(&boxes, *q, &mut want);
+            let gb: Vec<[u32; 4]> = got.iter().copied().map(rect_bits).collect();
+            let wb: Vec<[u32; 4]> = want.iter().copied().map(rect_bits).collect();
+            assert_eq!(gb, wb, "wrap n={n} q={q:?}");
+        }
+    }
+
+    // Non-commutative cut order: index 2 (`b`) sits right of index 18 (`a`) in a higher cell.
+    let a = [100.0, 0.0, 10.0, 20.0];
+    let b = [145.0, 0.0, 10.0, 20.0];
+    let hit = [55.0, 0.0, 100.0, 20.0];
+    assert_ne!(
+        cut_away(vec![hit], &[b, a]).into_iter().map(rect_bits).collect::<Vec<_>>(),
+        cut_away(vec![hit], &[a, b]).into_iter().map(rect_bits).collect::<Vec<_>>(),
+    );
+    let mut ordered: Vec<[f32; 4]> = (0..24).map(|i| [1_000.0 + i as f32 * 160.0, 0.0, 40.0, 20.0]).collect();
+    ordered[0] = [0.0, 0.0, 20.0, 20.0];
+    ordered[2] = b;
+    ordered[18] = a;
+    let mut ord_index = BoxIndex::new(&ordered, true);
+    assert!(ord_index.grid.is_some());
+    let aabb = hits_bounds(&[hit], ordered.len()).expect("finite bounds");
+    ord_index.collect(aabb, &mut got);
+    collect_overlapping(&ordered, aabb, &mut want);
+    assert_eq!(got.iter().copied().map(rect_bits).collect::<Vec<_>>(), want.iter().copied().map(rect_bits).collect::<Vec<_>>());
+    assert_eq!(
+        cut_away(vec![hit], &got).into_iter().map(rect_bits).collect::<Vec<_>>(),
+        cut_away(vec![hit], &ordered).into_iter().map(rect_bits).collect::<Vec<_>>(),
+    );
+
+    // Non-finite, overflowing, inverted, and dense all-overlapping inputs fall back cleanly.
+    let mut bad_nan: Vec<[f32; 4]> = (0..20).map(|i| [i as f32 * 80.0, 0.0, 40.0, 20.0]).collect();
+    bad_nan[7][0] = f32::NAN;
+    let mut bad_inf = bad_nan.clone();
+    bad_inf[7] = [0.0, 0.0, f32::INFINITY, 20.0];
+    let mut bad_ovf = bad_nan.clone();
+    bad_ovf[7] = [f32::MAX, 0.0, 1.0e32, 20.0];
+    let mut bad_inv = bad_nan.clone();
+    bad_inv[7] = [100.0, 0.0, -10.0, 20.0];
+    let bad_span: Vec<[f32; 4]> = (0..20)
+        .map(|i| [if i % 2 == 0 { -3.0e38 } else { 3.0e38 }, 0.0, 1.0, 1.0])
+        .collect();
+    let bad_dense = vec![[0.0, 0.0, 10_000.0, 10_000.0]; 40];
+    for case in [&bad_nan, &bad_inf, &bad_ovf, &bad_inv, &bad_span, &bad_dense] {
+        let mut bi = BoxIndex::new(case, true);
+        assert!(bi.grid.is_none());
+        let q = [0.0, 0.0, 500.0, 100.0];
+        bi.collect(q, &mut got);
+        collect_overlapping(case, q, &mut want);
+        assert_eq!(got.iter().copied().map(rect_bits).collect::<Vec<_>>(), want.iter().copied().map(rect_bits).collect::<Vec<_>>());
+    }
+}
+
+#[test]
+fn large_diagram_hovers_match_linear_cut_away() {
+    let mut c = Canvas { hover: Some((Hover::Edges, LIT)), ..Canvas::default() };
+    let mut node_boxes = Vec::with_capacity(64);
+    for i in 0..64 {
+        let (x, y) = ((i % 8) as f32 * 160.0, (i / 8) as f32 * 130.0);
+        let (w, h) = (if i % 15 == 0 { 260.0 } else { 90.0 }, if i % 15 == 0 { 180.0 } else { 36.0 });
+        c.region(i, vec![[x, y], [x + w, y], [x + w, y + h], [x, y + h]]);
+        node_boxes.push([x, y, w, h]);
+    }
+    let mut want = Vec::new();
+    let mut budget = ALL_EDGE_HITS;
+    for k in 0..80 {
+        let (a, b) = (k % 64, (k * 7 + 3) % 64);
+        let ba = node_boxes[a];
+        let bb = node_boxes[b];
+        let line = vec![
+            [ba[0] + ba[2] / 2.0, ba[1] + ba[3] / 2.0],
+            [ba[0] + ba[2] / 2.0, bb[1] + bb[3] / 2.0],
+            [bb[0] + bb[2] / 2.0, bb[1] + bb[3] / 2.0],
+        ];
+        if budget > 0 {
+            let mut hits = cut_away(line_hits(&line, EDGE_SLOP), &node_boxes);
+            hits.truncate(budget);
+            budget -= hits.len();
+            want.extend(hits.into_iter().map(rect_bits));
+        }
+        c.traces.push(Trace { ends: (a, b), part: None, ops: Vec::new(), line, label: None });
+    }
+    let got: Vec<[u32; 4]> = c
+        .hovers(|p| p, |s, _| s)
+        .into_iter()
+        .filter(|h| h.key.starts_with("hover:e:"))
+        .map(|h| rect_bits(h.rect))
+        .collect();
+    assert_eq!(got, want);
+    assert!(!got.is_empty() && got.len() <= ALL_EDGE_HITS);
+
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..63 {
+        src.push_str(&format!("  N{i} --> N{}\n", i + 1));
+    }
+    for i in 0..20 {
+        src.push_str(&format!("  N{i} --> N{}\n", i + 17));
+    }
+    let s = lit_scene(&src);
+    let nodes: Vec<[f32; 4]> = spots(&s, "hover:n:").map(|h| h.rect).collect();
+    assert_eq!(nodes.len(), 64);
+    let edge_spots: Vec<&Spot> = spots(&s, "hover:e:").collect();
+    assert!(!edge_spots.is_empty() && edge_spots.len() <= ALL_EDGE_HITS);
+    let overlap = |u: [f32; 4], v: [f32; 4]| u[0] < v[0] + v[2] && v[0] < u[0] + u[2] && u[1] < v[1] + v[3] && v[1] < u[1] + u[3];
+    for h in edge_spots {
+        assert!(h.rect.iter().all(|v| v.is_finite()) && h.rect[2] >= 4.0 && h.rect[3] >= 4.0);
+        assert!(!nodes.iter().any(|&n| overlap(n, h.rect)), "{} overlaps a node: {:?}", h.key, h.rect);
+    }
+}

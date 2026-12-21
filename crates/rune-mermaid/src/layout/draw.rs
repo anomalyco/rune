@@ -4,6 +4,7 @@
 use rune::{Align, Color, TextStyle};
 
 use super::connector::{self, label_box, title_box};
+use super::grid::Grid;
 use super::layered::{GCluster, GEdge, Graph, Spacing, layout};
 use super::route::Ctx;
 use crate::canvas::model::sanitize_font;
@@ -83,6 +84,9 @@ const TURN_BELOW: f32 = 0.78;
 const TITLE_INSET: [f32; 2] = [12.0, 7.0];
 /// Subgraph titles wider than this wrap; shorter ones keep one line and widen their box.
 const TITLE_WRAP: f32 = 420.0;
+/// Titled-cluster and segment counts at or below which [`CrossingsIndex`] scans linearly.
+const CROSSING_CLUSTER_THRESHOLD: usize = 3;
+const CROSSING_SEG_THRESHOLD: usize = 32;
 
 pub(crate) struct ClusterSpec {
     pub title: String,
@@ -307,6 +311,12 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
     crate::sort::small_sort_unstable_by(&mut order, |&a, &b| {
         chains.depth(a).cmp(&chains.depth(b)).then_with(|| a.cmp(&b)).is_lt()
     });
+    let titled = order
+        .iter()
+        .filter(|&&i| placed.clusters[i] != [0.0; 4] && !titles[i].text.is_empty())
+        .take(CROSSING_CLUSTER_THRESHOLD + 1)
+        .count();
+    let mut crossing_index = CrossingsIndex::new(&placed.paths, across, titled > CROSSING_CLUSTER_THRESHOLD);
     let mut xs = Vec::new();
     for i in order {
         let b = placed.clusters[i];
@@ -316,12 +326,12 @@ fn draw_in(dir: Dir, p: &Parts, turned: bool) -> Option<Canvas> {
         let (p0, p1) = (pt([b[0], b[1]]), pt([b[2], b[3]]));
         c.part(Some(Part::Index(Kind::Frame, i)));
         c.shape(rounded_rect(p0[0], p0[1], p1[0], p1[1], 6.0), paint.cluster_fill, cluster_border, 1.0);
-        // Titles sit at the top left, as a panel's header does, or past the edges through it.
-        let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
-        crossings(&placed.paths, across, band, p0[0], p1[0], &mut xs);
-        let at = [title_x(p0[0], p1[0], titles[i].size[0], &xs), p0[1] + TITLE_INSET[1]];
-        c.label_at(&titles[i], at, title_font, paint.text.alpha(paint.text.a * 0.74), Align::Start);
         if !titles[i].text.is_empty() {
+            // Titles sit at the top left, as a panel's header does, or past the edges through it.
+            let band = p0[1] + TITLE_INSET[1] + titles[i].size[1] / 2.0;
+            crossing_index.query(band, p0[0], p1[0], &mut xs);
+            let at = [title_x(p0[0], p1[0], titles[i].size[0], &xs), p0[1] + TITLE_INSET[1]];
+            c.label_at(&titles[i], at, title_font, paint.text.alpha(paint.text.a * 0.74), Align::Start);
             title_boxes.push(title_box(&titles[i], at));
         }
     }
@@ -467,19 +477,123 @@ impl ClusterChains {
     }
 }
 
+/// Spatial index over non-horizontal edge-path segments in screen axes, returning the exact same
+/// `f32::total_cmp`-sorted crossings as [`crossings`] for each cluster title band.
+struct CrossingsIndex<'a> {
+    paths: &'a [Vec<[f32; 2]>],
+    across: bool,
+    segs: Vec<[f32; 4]>,
+    grid: Option<Grid>,
+    seen: Vec<u32>,
+    stamp: u32,
+}
+
+impl<'a> CrossingsIndex<'a> {
+    fn linear(paths: &'a [Vec<[f32; 2]>], across: bool) -> Self {
+        Self { paths, across, segs: Vec::new(), grid: None, seen: Vec::new(), stamp: 0 }
+    }
+
+    fn new(paths: &'a [Vec<[f32; 2]>], across: bool, enable: bool) -> Self {
+        if !enable {
+            return Self::linear(paths, across);
+        }
+        let raw: usize = paths.iter().map(|p| p.len().saturating_sub(1)).sum();
+        if raw <= CROSSING_SEG_THRESHOLD {
+            return Self::linear(paths, across);
+        }
+        let (x_ax, y_ax) = if across { (1, 0) } else { (0, 1) };
+        let mut segs = Vec::with_capacity(raw);
+        for path in paths {
+            for w in path.windows(2) {
+                let (ax, ay, bx, by) = (w[0][x_ax], w[0][y_ax], w[1][x_ax], w[1][y_ax]);
+                if (ay - by).abs() > 1e-3 {
+                    if !ax.is_finite() || !ay.is_finite() || !bx.is_finite() || !by.is_finite() {
+                        return Self::linear(paths, across);
+                    }
+                    segs.push([ax, ay, bx, by]);
+                }
+            }
+        }
+        if segs.len() <= CROSSING_SEG_THRESHOLD {
+            return Self::linear(paths, across);
+        }
+        let Some(grid) = Grid::try_new_indexed(segs.len(), |idx| seg_bounds(segs[idx])) else {
+            return Self::linear(paths, across);
+        };
+        let seen = vec![0; segs.len()];
+        Self { paths, across, segs, grid: Some(grid), seen, stamp: 0 }
+    }
+
+    fn query(&mut self, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
+        let valid = y.is_finite() && x0.is_finite() && x1.is_finite() && x0 <= x1;
+        if valid && let Some(grid) = &self.grid {
+            let q = [x0, y, x1, y];
+            let span = grid.query_span(q);
+            xs.clear();
+            if span.entries == 0 {
+                return;
+            }
+            if span.rows.saturating_add(span.entries) < self.segs.len() {
+                self.stamp = self.stamp.wrapping_add(1);
+                if self.stamp == 0 {
+                    self.seen.fill(0);
+                    self.stamp = 1;
+                }
+                let stamp = self.stamp;
+                let segs = &self.segs;
+                let seen = &mut self.seen;
+                grid.query(q, |idx| {
+                    if seen[idx] == stamp {
+                        return;
+                    }
+                    seen[idx] = stamp;
+                    if let Some(x) = crossing_x(segs[idx], y, x0, x1) {
+                        xs.push(x);
+                    }
+                });
+            } else {
+                for &seg in &self.segs {
+                    if let Some(x) = crossing_x(seg, y, x0, x1) {
+                        xs.push(x);
+                    }
+                }
+            }
+            crate::sort::small_sort_unstable_by(xs, |a, b| a.total_cmp(b).is_lt());
+            return;
+        }
+        crossings(self.paths, self.across, y, x0, x1, xs);
+    }
+}
+
+/// Padded `[x0, y0, x1, y1]` envelope covering `seg`'s endpoints plus `f32` interpolation rounding
+/// in [`crossing_x`] and subnormal `(ay - y) * (by - y)` underflow to zero.
+#[inline]
+fn seg_bounds(seg: [f32; 4]) -> [f32; 4] {
+    let [ax, ay, bx, by] = seg;
+    let pad_x = ax.abs().max(bx.abs()) * (8.0 * f32::EPSILON) + 1.0e-3;
+    [ax.min(bx) - pad_x, ay.min(by) - 1.0e-3, ax.max(bx) + pad_x, ay.max(by) + 1.0e-3]
+}
+
+#[inline]
+fn crossing_x(seg: [f32; 4], y: f32, x0: f32, x1: f32) -> Option<f32> {
+    let [ax, ay, bx, by] = seg;
+    if (ay - y) * (by - y) <= 0.0 && (ay - by).abs() > 1e-3 {
+        let x = ax + (bx - ax) * (y - ay) / (by - ay);
+        if (x0..=x1).contains(&x) {
+            return Some(x);
+        }
+    }
+    None
+}
+
 /// Where edges' layout paths (swapped to screen axes when `across`) cross `y` between `x0` and `x1`, left to right.
 fn crossings(paths: &[Vec<[f32; 2]>], across: bool, y: f32, x0: f32, x1: f32, xs: &mut Vec<f32>) {
     xs.clear();
     let (x_ax, y_ax) = if across { (1, 0) } else { (0, 1) };
     for path in paths {
         for w in path.windows(2) {
-            let (ay, by) = (w[0][y_ax], w[1][y_ax]);
-            if (ay - y) * (by - y) <= 0.0 && (ay - by).abs() > 1e-3 {
-                let (ax, bx) = (w[0][x_ax], w[1][x_ax]);
-                let x = ax + (bx - ax) * (y - ay) / (by - ay);
-                if (x0..=x1).contains(&x) {
-                    xs.push(x);
-                }
+            if let Some(x) = crossing_x([w[0][x_ax], w[0][y_ax], w[1][x_ax], w[1][y_ax]], y, x0, x1) {
+                xs.push(x);
             }
         }
     }

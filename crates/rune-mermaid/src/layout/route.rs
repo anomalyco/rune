@@ -534,6 +534,17 @@ impl<'a> Ctx<'a> {
             Some(s) => (s.nodes.as_slice(), s.boxes.as_slice(), s.foreign.as_slice()),
             None => (EMPTY_NODES, EMPTY_RECTS, EMPTY_RECTS),
         };
+        // Skip per-sample streaming on grids whose covered cells contain no entry overlapping `q`.
+        let stream_nodes = stream_nodes
+            && self.node_grid.query_any(q, |v| v != ends.0 && v != ends.1 && overlaps(self.node_boxes[v], q));
+        let stream_labels = stream_labels && self.label_grid.query_any(q, |idx| {
+            let (j, r) = self.label_rects[idx];
+            j != edge && overlaps(r, q)
+        });
+        let stream_clusters = stream_clusters && self.cluster_grid.query_any(q, |idx| {
+            let (c, r) = self.cluster_rects[idx];
+            overlaps(r, q) && !self.in_home(from, c) && !self.in_home(to, c)
+        });
         if !stream_nodes && !stream_labels && !stream_clusters && nodes.is_empty() && boxes.is_empty() && foreign.is_empty() {
             return true;
         }

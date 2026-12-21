@@ -1,5 +1,6 @@
 //! Uniform 2D CSR spatial grid over axis-aligned boxes `[x0, y0, x1, y1]`, used by
-//! [`super::route`] and [`super::connector`] to bound obstacle queries on large layered diagrams.
+//! [`super::route`], [`super::connector`], [`super::draw`], and [`crate::canvas::hover`] to bound
+//! obstacle queries on large layered diagrams.
 
 /// Item count at or below which [`Grid::new_mapped`] skips building cells and yields `0..len`
 /// directly with zero heap allocations.
@@ -14,16 +15,16 @@ const MAX_NY: usize = 128;
 const MAX_ENTRIES_PER_ITEM: usize = 16;
 
 #[inline]
-pub(super) fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
+pub(crate) fn overlaps(a: [f32; 4], b: [f32; 4]) -> bool {
     a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
 }
 
 /// Summary of the rows, cells, and raw cell entries covered by one [`Grid::query`] rectangle.
 #[derive(Clone, Copy)]
-pub(super) struct QuerySpan {
-    pub(super) rows: usize,
-    pub(super) cells: usize,
-    pub(super) entries: usize,
+pub(crate) struct QuerySpan {
+    pub(crate) rows: usize,
+    pub(crate) cells: usize,
+    pub(crate) entries: usize,
 }
 
 /// Uniform 2D CSR grid over axis-aligned boxes `[x0, y0, x1, y1]`.
@@ -31,7 +32,7 @@ pub(super) struct QuerySpan {
 /// When `nx == 0`, the grid is either empty (`flat_len == 0`) or stores no cell arrays and yields
 /// `0..flat_len` directly (used only when every item is finite and non-inverted so non-finite
 /// exclusion in [`Grid::new_mapped`] is preserved).
-pub(super) struct Grid {
+pub(crate) struct Grid {
     min: [f32; 2],
     max: [f32; 2],
     inv_cell: [f32; 2],
@@ -56,18 +57,18 @@ impl Grid {
         }
     }
 
-    pub(super) fn new(boxes: &[[f32; 4]]) -> Self {
+    pub(crate) fn new(boxes: &[[f32; 4]]) -> Self {
         Self::new_mapped(boxes, |b| *b)
     }
 
-    pub(super) fn new_mapped<T>(items: &[T], rect: impl Fn(&T) -> [f32; 4]) -> Self {
+    pub(crate) fn new_mapped<T>(items: &[T], rect: impl Fn(&T) -> [f32; 4]) -> Self {
         Self::build_indexed(items.len(), false, |idx| rect(&items[idx])).unwrap_or_else(Self::empty)
     }
 
     /// Builds a strict indexed grid over `0..len` without copying rects, returning `None` if any
     /// box is non-finite or inverted, the domain span overflows `f32`, or overlapping boxes exceed
     /// `len * 16` cell entries (so callers fall back to a linear scan).
-    pub(super) fn try_new_indexed(len: usize, rect: impl Fn(usize) -> [f32; 4]) -> Option<Self> {
+    pub(crate) fn try_new_indexed(len: usize, rect: impl Fn(usize) -> [f32; 4]) -> Option<Self> {
         Self::build_indexed(len, true, rect)
     }
 
@@ -186,13 +187,13 @@ impl Grid {
 
     /// Largest absolute coordinate among the grid's indexed bounds (`0.0` when empty).
     #[inline]
-    pub(super) fn max_abs(&self) -> f32 {
+    pub(crate) fn max_abs(&self) -> f32 {
         self.min[0].abs().max(self.min[1].abs()).max(self.max[0].abs()).max(self.max[1].abs())
     }
 
     /// Counts rows, cells, and raw cell entries overlapped by `q` using one prefix-sum difference
     /// per covered row. `entries` matches the exact number of callbacks [`Self::query`] invokes.
-    pub(super) fn query_span(&self, q: [f32; 4]) -> QuerySpan {
+    pub(crate) fn query_span(&self, q: [f32; 4]) -> QuerySpan {
         if self.misses(q) {
             return QuerySpan { rows: 0, cells: 0, entries: 0 };
         }
@@ -213,7 +214,7 @@ impl Grid {
         QuerySpan { rows, cells, entries }
     }
 
-    pub(super) fn query(&self, q: [f32; 4], mut f: impl FnMut(usize)) {
+    pub(crate) fn query(&self, q: [f32; 4], mut f: impl FnMut(usize)) {
         if self.misses(q) {
             return;
         }
@@ -236,7 +237,7 @@ impl Grid {
     }
 
     /// Returns `true` as soon as `f` accepts any candidate in a cell overlapped by `q`.
-    pub(super) fn query_any(&self, q: [f32; 4], mut f: impl FnMut(usize) -> bool) -> bool {
+    pub(crate) fn query_any(&self, q: [f32; 4], mut f: impl FnMut(usize) -> bool) -> bool {
         if self.misses(q) {
             return false;
         }
