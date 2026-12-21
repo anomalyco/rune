@@ -8,12 +8,15 @@
 
 use std::collections::VecDeque;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::pool::{BrokenParagraphPool, RECYCLE_POOL_MAX_BYTES, RECYCLE_POOL_MAX_SLOTS};
 use super::tracker::{DetachedWeak, LayoutTracker, LayoutTrackerHandle, layout_heap_bytes};
-use super::{Cache, LAYOUTS_GAUGE};
-use crate::{BrokenParagraph, Paragraph, ParagraphLayout, TextLayout, TextSystem};
+use super::{Cache, CacheLease, LAYOUTS_GAUGE};
+use crate::{
+    BrokenParagraph, Paragraph, ParagraphLayout, ShapedParagraph, TextLayout, TextSystem,
+};
 
 /// Unpinned [`ParagraphLayout`]s with at most this many shaped records drop synchronously.
 pub(crate) const RETIRE_SYNC_SHAPED_CAP: usize = 256;
@@ -39,6 +42,108 @@ const RETIRE_RECYCLE_WARM_SCAN: usize = 512;
 pub(super) enum RetiredEntryMode {
     ActivePerParagraph { released_meta: u32 },
     WholeLease { released_bytes: u32 },
+}
+
+/// Reusable staging `Vec`s shared across `Cache` eviction passes so `retain_broken` and
+/// `evict_with_ghost_dyn` avoid per-commit alloc/free churn. Always cleared before restoration so
+/// zero `Arc<ShapedParagraph>` or `Rc<ParagraphLayout>` stays retained past eviction, leased on
+/// `rune.text.caches` (`CACHES_GAUGE`), and dropped on `clear()` / `IdleRest` / `ColdTrim`.
+#[derive(Default)]
+pub(super) struct EvictScratch {
+    pub(super) shared_evicted: Vec<(Arc<ShapedParagraph>, u32, u64)>,
+    pub(super) evicted: Vec<Rc<ParagraphLayout>>,
+    pub(super) to_retire: Vec<(Rc<ParagraphLayout>, RetiredEntryMode)>,
+    lease: CacheLease,
+}
+
+impl EvictScratch {
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        use std::mem::size_of;
+        size_of::<Self>()
+            .saturating_add(
+                self.shared_evicted
+                    .capacity()
+                    .saturating_mul(size_of::<(Arc<ShapedParagraph>, u32, u64)>()),
+            )
+            .saturating_add(
+                self.evicted.capacity().saturating_mul(size_of::<Rc<ParagraphLayout>>()),
+            )
+            .saturating_add(
+                self.to_retire
+                    .capacity()
+                    .saturating_mul(size_of::<(Rc<ParagraphLayout>, RetiredEntryMode)>()),
+            )
+    }
+
+    #[inline]
+    fn sync_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            self.lease.set(self.heap_bytes());
+        }
+    }
+
+    #[inline]
+    fn shrink_to(&mut self, cap: usize) {
+        fn shrink<T>(v: &mut Vec<T>, cap: usize) {
+            v.clear();
+            if v.capacity() > cap {
+                v.shrink_to(cap);
+            }
+        }
+        shrink(&mut self.shared_evicted, cap);
+        shrink(&mut self.evicted, cap);
+        shrink(&mut self.to_retire, cap);
+        self.sync_gauge();
+    }
+}
+
+impl<T> Cache<T> {
+    #[inline]
+    pub(super) fn restore_evict_scratch(&mut self, mut s: Box<EvictScratch>) {
+        s.shared_evicted.clear();
+        s.evicted.clear();
+        s.to_retire.clear();
+        s.sync_gauge();
+        self.evict_scratch = Some(s);
+    }
+
+    #[inline]
+    pub(super) fn trim_evict_scratch(&mut self, cap: usize) {
+        if cap == 0 {
+            self.evict_scratch = None;
+        } else if let Some(s) = self.evict_scratch.as_deref_mut() {
+            s.shrink_to(cap);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn evict_scratch_bytes(&self) -> usize {
+        self.evict_scratch.as_deref().map_or(0, EvictScratch::heap_bytes)
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn evict_scratch_gauge_bytes(&self) -> usize {
+        self.evict_scratch.as_deref().map_or(0, |s| s.lease.bytes())
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn evict_scratch_len(&self) -> usize {
+        self.evict_scratch.as_deref().map_or(0, |s| {
+            s.shared_evicted.len() + s.evicted.len() + s.to_retire.len()
+        })
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn evict_scratch_max_cap(&self) -> usize {
+        self.evict_scratch.as_deref().map_or(0, |s| {
+            s.shared_evicted.capacity().max(s.evicted.capacity()).max(s.to_retire.capacity())
+        })
+    }
 }
 
 enum RetireTrackerMode {

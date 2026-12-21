@@ -464,7 +464,7 @@ impl Cache<Rc<BrokenParagraph>> {
 
     #[inline(never)]
     fn retain_broken_inner(&mut self, f: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
-        let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
+        let mut scratch = self.evict_scratch.take();
         let tracker = &self.tracker;
         let bytes = &mut self.bytes;
         let used_gen = self.used_gen;
@@ -479,7 +479,7 @@ impl Cache<Rc<BrokenParagraph>> {
                 let s_cost = shaped_heap_bytes(&e.value.shaped).min(u32::MAX as usize) as u32;
                 let l_base = stage2_heap_bytes(&e.value).min(u32::MAX as usize) as u32;
                 if s_cost > 0 && e.cost >= l_base.saturating_add(s_cost) {
-                    shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
+                    scratch.get_or_insert_with(Box::default).shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
                 }
             }
             if let Some(tr) = tr { e.release_from_tracker(tr); }
@@ -492,14 +492,15 @@ impl Cache<Rc<BrokenParagraph>> {
         } else {
             for (_, e) in map.extract_if(|k, e| !f(k, e)) { drop_one(e, None); }
         }
-        for (shaped, s_cost, shape_key) in shared_evicted {
-            if Arc::strong_count(&shaped) <= 1 { continue; }
-            let target_key = self.map.iter().find_map(|(&k, e)| {
-                (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)
-            });
-            if let Some(tk) = target_key {
-                self.credit_stage1_sibling(tk, s_cost);
+        if let Some(mut s) = scratch {
+            for (shaped, s_cost, shape_key) in s.shared_evicted.drain(..) {
+                if Arc::strong_count(&shaped) <= 1 { continue; }
+                let target_key = self.map.iter().find_map(|(&k, e)| {
+                    (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)
+                });
+                if let Some(tk) = target_key { self.credit_stage1_sibling(tk, s_cost); }
             }
+            self.restore_evict_scratch(s);
         }
         if let Some(l1) = self.l1.as_deref_mut() { l1.invalidate_all(); }
         self.l1_len = self.map.len();
@@ -575,7 +576,7 @@ impl Cache<Rc<BrokenParagraph>> {
     fn evict_with_ghost_dyn(&mut self, shapes: &mut ShapeIndex, recycle: bool, record_ghost: bool, extract: &mut dyn FnMut(&mut KeyMap<Entry<Rc<BrokenParagraph>>>, &mut dyn FnMut(u64, Entry<Rc<BrokenParagraph>>))) -> bool {
         let mut evicted = false;
         let mut recorded_ghost = false;
-        let mut shared_evicted: Vec<(Arc<crate::ShapedParagraph>, u32, u64)> = Vec::new();
+        let mut scratch = self.evict_scratch.take();
         let tracker = &self.tracker;
         let map = &mut self.map;
         let bytes = &mut self.bytes;
@@ -610,7 +611,7 @@ impl Cache<Rc<BrokenParagraph>> {
                     let s_cost = shaped_heap_bytes(&e.value.shaped).min(u32::MAX as usize) as u32;
                     let l_base = stage2_heap_bytes(&e.value).min(u32::MAX as usize) as u32;
                     if s_cost > 0 && e.cost >= l_base.saturating_add(s_cost) {
-                        shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
+                        scratch.get_or_insert_with(Box::default).shared_evicted.push((Arc::clone(&e.value.shaped), s_cost, e.shape));
                     }
                 }
                 if recycle {
@@ -626,15 +627,16 @@ impl Cache<Rc<BrokenParagraph>> {
         } else {
             release(None);
         }
-        for (shaped, s_cost, shape_key) in shared_evicted {
-            if Arc::strong_count(&shaped) <= 1 { continue; }
-            let hint = shapes.get(&shape_key).copied();
-            let target_key = hint
-                .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
-                .or_else(|| self.map.iter().find_map(|(&k, e)| (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)));
-            if let Some(tk) = target_key {
-                self.credit_stage1_sibling(tk, s_cost);
+        if let Some(mut s) = scratch {
+            for (shaped, s_cost, shape_key) in s.shared_evicted.drain(..) {
+                if Arc::strong_count(&shaped) <= 1 { continue; }
+                let hint = shapes.get(&shape_key).copied();
+                let target_key = hint
+                    .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
+                    .or_else(|| self.map.iter().find_map(|(&k, e)| (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)));
+                if let Some(tk) = target_key { self.credit_stage1_sibling(tk, s_cost); }
             }
+            self.restore_evict_scratch(s);
         }
         if evicted {
             self.l1_len = self.map.len();
@@ -671,8 +673,7 @@ impl Cache<Rc<ParagraphLayout>> {
 
     #[inline(never)]
     fn evict_with_ghost_dyn(&mut self, layouts: &mut Cache<Rc<BrokenParagraph>>, recycle: bool, record_ghost: bool, extract: &mut dyn FnMut(&mut KeyMap<Entry<Rc<ParagraphLayout>>>, &mut dyn FnMut(u64, Entry<Rc<ParagraphLayout>>))) -> bool {
-        let mut evicted = Vec::new();
-        let mut to_retire = Vec::new();
+        let mut scratch = self.evict_scratch.take();
         let mut recorded_ghost = false;
         let tracker = &self.tracker;
         let map = &mut self.map;
@@ -711,12 +712,12 @@ impl Cache<Rc<ParagraphLayout>> {
                             released_meta: released,
                         }
                     };
-                    to_retire.push((e.value, mode));
+                    scratch.get_or_insert_with(Box::default).to_retire.push((e.value, mode));
                 } else {
                     if let Some(tr) = tr.as_deref_mut() {
                         e.release_from_tracker(tr);
                     }
-                    evicted.push(e.value);
+                    scratch.get_or_insert_with(Box::default).evicted.push(e.value);
                 }
             });
             if let Some(tr) = tr {
@@ -728,7 +729,8 @@ impl Cache<Rc<ParagraphLayout>> {
         } else {
             release(None);
         }
-        if evicted.is_empty() && to_retire.is_empty() { return false; }
+        let Some(mut s) = scratch else { return false; };
+        if s.evicted.is_empty() && s.to_retire.is_empty() { self.evict_scratch = Some(s); return false; }
         self.clear_prob_if_empty();
         // Active paragraph gauge bytes are already released above before admitting recycled inner
         // `Rc<BrokenParagraph>` boxes into `BrokenParagraphPool` so `LAYOUTS_GAUGE` never double-counts.
@@ -738,12 +740,12 @@ impl Cache<Rc<ParagraphLayout>> {
         {
             g.sync_gauge();
         }
-        for (para, mode) in to_retire {
+        for (para, mode) in s.to_retire.drain(..) {
             layouts.enqueue_retired_entry(para, mode, recycle);
         }
-        if !evicted.is_empty() {
+        if !s.evicted.is_empty() {
             if recycle {
-                for para in evicted {
+                for para in s.evicted.drain(..) {
                     if Rc::strong_count(&para) == 1
                         && Rc::strong_count(&para.paragraphs) == 1
                         && para.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP
@@ -755,7 +757,7 @@ impl Cache<Rc<ParagraphLayout>> {
                 }
                 layouts.sync_recycled_gauge();
             } else {
-                for para in evicted {
+                for para in s.evicted.drain(..) {
                     if Rc::strong_count(&para) == 1
                         && Rc::strong_count(&para.paragraphs) == 1
                         && para.shaped_record_hint() > RETIRE_SYNC_SHAPED_CAP
@@ -778,6 +780,7 @@ impl Cache<Rc<ParagraphLayout>> {
                 }
             }
         }
+        self.restore_evict_scratch(s);
         self.prune_detached();
         true
     }

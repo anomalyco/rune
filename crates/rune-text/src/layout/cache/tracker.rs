@@ -699,6 +699,7 @@ impl<T: CacheValue> Cache<T> {
         self.ghost = None;
         self.l1 = None;
         self.l1_len = 0;
+        self.evict_scratch = None;
         self.reset_prob_ring();
         self.has_probationary = false;
         self.used_gen = 0;

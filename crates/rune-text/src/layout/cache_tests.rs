@@ -151,7 +151,7 @@ fn stale_cache_retains_dense_inactive_tab_across_commits_and_trims_on_rest() {
 
 #[test]
 fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
-    use super::{Cache, Entry, evict_to, take_shapes_retains};
+    use super::{Cache, Entry, SlruScratch, evict_to, take_shapes_retains};
 
     // Running byte count stays exact across insert, overwrite, remove, retain, clear, and take.
     let mut cache: Cache<u32> = Cache::default();
@@ -176,10 +176,11 @@ fn end_commit_skips_shapes_retain_unless_layouts_shrink_and_tracks_bytes() {
     cache.insert(3, e3);
     let map_b = cache.map_bytes();
     assert!(map_b > 0);
-    evict_to(&mut cache, 5, (c1_big + c3) as usize + map_b);
+    let mut scratch = SlruScratch::default();
+    evict_to(&mut cache, 5, (c1_big + c3) as usize + map_b, &mut scratch);
     assert_eq!(cache.len(), 2, "fits inside total byte budget including map_bytes");
     assert_eq!(cache.total_bytes(), c1_big + c3);
-    evict_to(&mut cache, 5, (c1_big + c3) as usize);
+    evict_to(&mut cache, 5, (c1_big + c3) as usize, &mut scratch);
     assert_eq!(cache.len(), 1, "map_bytes counted in budget -> oldest stale entry evicted");
     assert!(cache.contains_key(&1));
     assert_eq!(cache.total_bytes(), c1_big);
