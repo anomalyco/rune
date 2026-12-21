@@ -363,8 +363,8 @@ fn fc_weight_to_css(fc: f32) -> f32 {
     (900.0 + (fc - 210.0) * 10.0).min(1000.0)
 }
 
-struct FcFaceEntry {
-    path: PathBuf,
+pub(super) struct FcFaceEntry {
+    pub(super) path: PathBuf,
     index: u32,
     weight: f32,
     weight_range: Option<(f32, f32)>,
@@ -372,16 +372,16 @@ struct FcFaceEntry {
     spacing: Option<i32>,
 }
 
-struct FcFamilyEntry {
+pub(super) struct FcFamilyEntry {
     name: String,
-    faces: Vec<FcFaceEntry>,
+    pub(super) faces: Vec<FcFaceEntry>,
 }
 
 /// Process-wide loaded Fontconfig configuration + indexed system font catalog.
 pub struct FontconfigSystem {
     lib: Option<&'static FcLib>,
     config: Option<NonNull<FcConfig>>,
-    families: Vec<FcFamilyEntry>,
+    pub(super) families: Vec<FcFamilyEntry>,
     by_lower: FxHashMap<String, usize>,
 }
 
