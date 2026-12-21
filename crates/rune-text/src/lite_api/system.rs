@@ -477,6 +477,8 @@ impl TextSystem {
     pub fn retire_text_layout(&mut self, _layout: TextLayout) {}
     #[doc(hidden)]
     pub fn park_culled_layout(&mut self, _layout: TextLayout) {}
+    #[doc(hidden)]
+    pub fn fits_cached_width(&self, _layout: &BrokenParagraph, _max_width: f32) -> bool { false }
     pub fn step_retired_paragraphs(&mut self, _budget: Duration) -> bool { false }
     pub fn flush_retired_paragraphs(&mut self) {}
 

@@ -116,7 +116,9 @@ fn resize_alternates_released_buffers_without_mutating_mounted_lines_or_selectio
     let mut ts = TextSystem::default();
     let mut cold = TextSystem::default();
     let font = TextStyle::new(14.0, 400.0);
-    let opts = RichLayoutOptions::new().wrap_anywhere();
+    // Centered alignment depends on max_width, bypassing break-width interval coalescing so each
+    // 1 px step exercises released-buffer alternation without mutating the mounted layout.
+    let opts = RichLayoutOptions::new().wrap_anywhere().align(crate::Alignment::Center);
     let layout = |ts: &mut TextSystem, w| ts.layout_rich_with(CELL, &[], font, 1.25, Some(w), opts);
     let mut mounted = layout(&mut ts, 172.0);
     let mut previous = None;
@@ -146,7 +148,8 @@ fn resize_alternates_released_buffers_without_mutating_mounted_lines_or_selectio
 fn resize_skips_an_alternate_that_another_node_still_holds() {
     let mut ts = TextSystem::default();
     let font = TextStyle::new(14.0, 400.0);
-    let get = |ts: &mut TextSystem, w| ts.layout_rich(CELL, &[], font, 1.0, Some(w));
+    // Centered alignment forces distinct cached widths (bypassing break-width interval reuse).
+    let get = |ts: &mut TextSystem, w| ts.layout_aligned(CELL, &[], font, 1.0, Some(w), crate::Alignment::Center);
     let a = get(&mut ts, 130.0);
     let a_id = ts.layout_id(&a);
     ts.end_commit();

@@ -416,7 +416,8 @@ impl TextSystem {
         scratch.dirty |= crate::layout::shape_styles::DIRTY_ARENA;
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id,
-            plain_single && !scan.has_newline, cache, shape_key, key, g,
+            plain_single && !scan.has_newline, plain_single && !scan.has_newline && !pretty,
+            wrap_anywhere, cache, shape_key, key, g,
         );
         if let Some(owned_span) = final_default_span
             && finished.shaped.para_base_levels.is_empty()
@@ -444,6 +445,8 @@ impl TextSystem {
         keep: Keep,
         stamp_id: bool,
         plain_single_line: bool,
+        allow_interval: bool,
+        wrap_anywhere: bool,
         cache: bool,
         shape_key: u64,
         key: u64,
@@ -463,6 +466,9 @@ impl TextSystem {
                     .with_single_line_adv(adv)
                     .with_unconstrained(max_width.is_none()),
             );
+            if allow_interval && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
+                self.layouts.record_break_interval(key, &layout_rc, text, wrap_anywhere);
+            }
             self.layouts.prime_l1(key, g, &layout_rc);
             self.shape_index.insert(shape_key, key);
         } else if keep == Keep::Owned && recycled_cap > 0 {

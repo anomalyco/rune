@@ -501,12 +501,21 @@ impl TextSystem {
         // 1. Check plain single-line width-widening reuse and existing Stage-1 `Arc<ShapedParagraph>` via `shape_index`.
         let mut removed = None;
         let (shaped, mut l, source) = if let Some(&prev) = self.shape_index.get(&shape_key)
-            && let Some(entry) = self.layouts.get_mut(&prev)
+            && let Some((entry, intervals)) = self.layouts.get_mut_with_intervals(&prev)
         {
             if spec.redacted {
                 entry.value.redacted.set(true);
             }
-            if plain_single && entry.fits_single_line(max_width) {
+            if plain_single
+                && (entry.fits_single_line(max_width)
+                    || (!pretty
+                        && entry.value.alignment == Alignment::Start
+                        && max_width.is_some_and(|mw| {
+                            mw.is_finite()
+                                && mw > 0.0
+                                && intervals.is_some_and(|iv| iv.contains(prev, mw))
+                        })))
+            {
                 let (was_used, was_promoted, cost) = (entry.used, entry.is_promoted(), entry.cost);
                 entry.touch(g);
                 if max_width.is_some() {
@@ -674,6 +683,9 @@ impl TextSystem {
             .with_owned_stage1(cap, owned_s1),
         };
         self.layouts.insert(key, entry);
+        if plain_single && !pretty && max_width.is_some_and(|w| w.is_finite() && w > 0.0) {
+            self.layouts.record_break_interval(key, &l, spec.content, spec.wrap_anywhere);
+        }
         self.layouts.prime_l1(key, g, &l);
         if max_width.is_some_and(|w| w > 0.0) || !matches!(source, Source::Pooled(..)) {
             self.shape_index.insert(shape_key, key);
