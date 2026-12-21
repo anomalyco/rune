@@ -326,6 +326,7 @@ impl FontState {
 
     pub fn drop_shaped(&mut self) {
         self.has_unresolved_fallback = false;
+        self.fallbacks.clear_unresolved_chars();
         self.clear_primary_caches();
         self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);
         self.pending_effects
@@ -334,6 +335,7 @@ impl FontState {
     }
 
     pub fn invalidate_for_system_fallback(&mut self) {
+        self.note_sync_fallback_resolved();
         self.has_unresolved_fallback = false;
         self.clear_primary_caches();
         self.invalidation_epoch = self.invalidation_epoch.wrapping_add(1);

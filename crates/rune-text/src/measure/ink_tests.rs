@@ -356,6 +356,7 @@ fn metrics_scope_stamp_tracks_sibling_shared_mutations_while_unresolved() {
 
     // 4. Additive `invalidate_for_system_fallback` keeps `metrics_invalidation_epoch` flat on a
     // shared system (while full `drop_shaped` advances it), and re-entrancy returns `None`.
+    w2.font_state.pending_installed.clear();
     let inv_before_fb = lend(&mut w2, metrics_invalidation_epoch).expect("pre-fallback epoch");
     w2.invalidate_for_system_fallback();
     assert_eq!(lend(&mut w2, metrics_invalidation_epoch), Some(inv_before_fb));
@@ -372,6 +373,10 @@ fn metrics_scope_stamp_tracks_sibling_shared_mutations_while_unresolved() {
 #[test]
 fn cjk_fallback_reorder_advances_invalidation_epoch_while_tail_append_does_not() {
     use std::path::PathBuf;
+
+    if !crate::fonts::system_fonts::system_fonts_enabled() {
+        return;
+    }
 
     use super::super::{lend, metrics_invalidation_epoch};
     use crate::fonts::blob::FontBlob;
@@ -424,4 +429,60 @@ fn cjk_fallback_reorder_advances_invalidation_epoch_while_tail_append_does_not()
         Some(e0_iso),
         "reordering an existing CJK fallback list must advance isolated metrics_invalidation_epoch",
     );
+}
+
+#[test]
+fn sync_cached_cjk_fallback_resolving_earlier_notdef_advances_invalidation_epoch() {
+    use std::path::PathBuf;
+
+    use super::super::{lend, metrics_invalidation_epoch};
+    use crate::fonts::blob::FontBlob;
+    use crate::fonts_tests::system_fonts::tests::make_test_font;
+
+    if !crate::fonts::system_fonts::system_fonts_enabled() {
+        return;
+    }
+    let shared = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut w = crate::TextSystem::new_with_shared_default(&shared, ("Inter", "ui-monospace"));
+    let style = TextStyle::new(14.0, 400.0);
+
+    // Pre-seed early `.notdef` state without relying on host CJK fonts (matching async_load_tests).
+    w.font_state.fallbacks.cjk.push(Some("zh-CN".to_owned()));
+    w.font_state.fallbacks.cjk.push(None);
+    w.font_state.fallbacks.asked.extend("字体修复".chars());
+    let inv0 = lend(&mut w, metrics_invalidation_epoch).expect("inv0");
+    let early = w.layout_rich("字体修复issue", &[], style, 1.0, None);
+    assert!(early.shaped.has_notdef);
+    assert!(w.font_state.has_unresolved_fallback);
+
+    // Loading an unrelated fallback covering no tracked `.notdef` glyph leaves the epoch flat
+    // (preserving 1x cold scans on mixed CJK-notdef + emoji documents).
+    let unrelated = FontBlob::from_vec(make_test_font("Mock Unrelated Symbol", &['✦'], false));
+    assert!(w.font_state.with_shape_invalidation(|fs| {
+        !fs.load_preloaded_fonts(vec![(PathBuf::from("mock-unrelated-symbol.ttf"), unrelated)]).is_empty()
+    }));
+    w.flush_font_effects();
+    assert_eq!(lend(&mut w, metrics_invalidation_epoch), Some(inv0));
+
+    // A later synchronous cached CJK hit covering the earlier `.notdef` glyphs must advance
+    // `metrics_invalidation_epoch` so `wrap_rows` re-measures instead of caching stale `.notdef` metrics.
+    let cjk = FontBlob::from_vec(make_test_font("Sync Mock CJK Resolve", &['字', '体', '修', '复', '中', '文'], false));
+    assert!(w.font_state.apply_cached_cjk_entries(vec![(PathBuf::from("sync-mock-cjk-resolve.ttf"), cjk)]));
+    w.flush_font_effects();
+    assert_ne!(lend(&mut w, metrics_invalidation_epoch), Some(inv0));
+    let reshaped = w.layout_rich("字体修复issue", &[], style, 1.0, None);
+    assert!(!reshaped.shaped.has_notdef);
+
+    // Batching two CJK loads inside `load_cold_fallbacks` (e.g. Yu Gothic then Microsoft YaHei on
+    // Windows) keeps the epoch flat on first registration, while a later reorder advances it.
+    let shared_b = crate::system::shared_fonts::SharedDefaultFonts::new();
+    let mut wb = crate::TextSystem::new_with_shared_default(&shared_b, ("Inter", "ui-monospace"));
+    let inv_b0 = lend(&mut wb, metrics_invalidation_epoch).expect("inv_b0");
+    wb.font_state.fallbacks.cjk_register_deferred = true;
+    let yu = FontBlob::from_vec(make_test_font("Yu Gothic Mock", &['中'], false));
+    let yahei = FontBlob::from_vec(make_test_font("Microsoft YaHei Mock", &['文'], false));
+    assert!(wb.register_cjk_entries(vec![(PathBuf::from("batch-yu.ttf"), yu)]));
+    assert!(wb.register_cjk_entries(vec![(PathBuf::from("batch-yahei.ttf"), yahei)]));
+    wb.font_state.flush_deferred_cjk_fallbacks();
+    assert_eq!(lend(&mut wb, metrics_invalidation_epoch), Some(inv_b0));
 }

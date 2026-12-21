@@ -661,7 +661,7 @@ impl TextSystem {
             self.check_embedded_inter_demand(&layout_rc, text, style, &[], &[]);
         }
         if !self.font_state.has_unresolved_fallback && crate::layout::shape_styles::layout_has_notdef(&layout_rc) {
-            self.font_state.has_unresolved_fallback = true;
+            self.font_state.mark_unresolved_fallback();
         }
         let owned_span = (!pretty
             && !has_newline

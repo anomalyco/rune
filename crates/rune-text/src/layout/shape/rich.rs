@@ -439,6 +439,7 @@ impl TextSystem {
         scratch: &ShapeScratch,
         language: Option<Language>,
     ) {
+        let prev_deferred = std::mem::replace(&mut self.font_state.fallbacks.cjk_register_deferred, true);
         self.load_fallbacks(text, spec.style, spec.spans, mono_spans, flat_styles, &scratch.routes, language);
         if !scratch.lang_overrides.is_empty() {
             self.load_cjk_overrides(text, spec.style, &scratch.lang_overrides);
@@ -447,6 +448,9 @@ impl TextSystem {
             if let Some(slang) = s.span_lang() {
                 self.load_cjk_overrides(text, spec.style, &[(s.range(), Some(slang))]);
             }
+        }
+        if !prev_deferred {
+            self.font_state.flush_deferred_cjk_fallbacks();
         }
     }
 
@@ -570,10 +574,10 @@ impl TextSystem {
             &ctx.scratch.routes,
         );
         self.check_embedded_inter_demand(layout, ctx.text, ctx.spec.style, ctx.spec.spans, ctx.flat_styles);
-        if !self.font_state.has_unresolved_fallback
-            && crate::layout::shape_styles::layout_has_notdef(layout)
+        if layout.shaped.has_notdef
+            && (!self.font_state.has_unresolved_fallback || !self.font_state.fallbacks.unresolved_overflow)
         {
-            self.font_state.has_unresolved_fallback = true;
+            crate::layout::shape_styles::record_layout_notdef(layout, ctx.text, &mut self.font_state);
         }
     }
 }

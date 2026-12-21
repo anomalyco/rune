@@ -284,13 +284,14 @@ pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
 }
 
 /// Returns a 64-bit digest of the active, synced [`TextSystem`]'s non-additive invalidation state
-/// (`font_epoch`, `instance_id`, full `drop_shaped` base `fallback_chain.0`, shaping config hash
-/// including global language/script/feature/on-demand epochs, `pretty_wrap`, and — for
-/// non-isolated shared systems — shared-store pointer and `non_additive_mutation_epoch`, or local
-/// `invalidation_epoch` when isolated/unshared). Excludes purely additive lazy font-slot loads
-/// (`ui-monospace`, bundled Inter weights, and synchronous `drop_shaped_if_unresolved` fallback
-/// chain extensions during a cold pass that leave `fallback_chain.0` and
-/// `non_additive_mutation_epoch` unchanged). Returns `None` on re-entrancy or TLS teardown, and
+/// (`font_epoch`, `instance_id`, full `drop_shaped` base `fallback_chain.0`,
+/// `unresolved_resolved_epoch`, shaping config hash including global
+/// language/script/feature/on-demand epochs, `pretty_wrap`, and — for non-isolated shared systems
+/// — shared-store pointer and `non_additive_mutation_epoch`, or local `invalidation_epoch` when
+/// isolated/unshared). Excludes purely additive lazy font-slot loads (`ui-monospace`, bundled Inter
+/// weights, and synchronous fallback-chain extensions that cover none of the recorded `.notdef`
+/// code points), while advancing whenever a synchronous fallback covers an earlier `.notdef` glyph
+/// (or when unresolved tracking saturated). Returns `None` on re-entrancy or TLS teardown, and
 /// never arms `measured_unresolved_fallback`.
 #[doc(hidden)]
 pub fn metrics_invalidation_epoch() -> Option<u64> {
@@ -311,6 +312,7 @@ pub fn metrics_invalidation_epoch() -> Option<u64> {
             &[
                 t.instance_id,
                 t.fallback_chain.0,
+                t.font_state.fallbacks.unresolved_resolved_epoch,
                 t.measure_config_hash(),
                 u64::from(crate::pretty_wrap()),
                 shared_ptr,

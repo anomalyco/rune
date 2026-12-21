@@ -20,7 +20,7 @@ mod variations;
 
 pub(crate) use letter_spacing::SpanLetterSpacings;
 pub(crate) use spans::{ResolvedSpanStyles, resized_span_ranges};
-pub(super) use spans::layout_has_notdef;
+pub(super) use spans::{layout_has_notdef, record_layout_notdef};
 use spans::{SpanFamilyRef, engine_stack_bytes};
 pub(super) use variations::resolve_variations;
 

@@ -201,7 +201,7 @@ impl FontState {
         if !self.ensure_async_enabled() {
             return None;
         }
-        self.has_unresolved_fallback = true;
+        self.mark_unresolved_fallback();
         Some(slot.is_none_or(|s| self.fallbacks.async_load.mark_pending(s)))
     }
 
@@ -781,6 +781,7 @@ impl FontState {
         }
         if changed {
             self.sync_cjk_fallbacks(slot);
+            self.note_sync_fallback_resolved();
             self.drop_shaped_if_unresolved();
         }
     }

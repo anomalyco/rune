@@ -202,6 +202,9 @@ pub const CJK_FONT_FILES: [&str; 30] = [
     "applegothic",
 ];
 
+/// Cap on distinct `.notdef` code points tracked for cross-chunk synchronous fallback resolution.
+const MAX_UNRESOLVED_CHARS: usize = 64;
+
 /// What `TextSystem::load_fallbacks` has looked up, so each system font is looked for once.
 #[derive(Default)]
 pub struct Fallbacks {
@@ -234,6 +237,16 @@ pub struct Fallbacks {
     monospace_families: FxHashMap<FamilyId, bool>,
     /// Off-thread fallback loading state (live windows only; disabled in headless/test runs).
     pub async_load: async_load::AsyncFallbacks,
+    /// Defers `language::register` until `load_cold_fallbacks` finishes batching all locale loads.
+    pub cjk_register_deferred: bool,
+    pub cjk_register_dirty: bool,
+    /// Distinct non-control `.notdef` code points seen since the last full invalidation or arrival
+    /// (capped at `MAX_UNRESOLVED_CHARS`; `unresolved_overflow` marks conservative saturation).
+    pub unresolved_chars: Vec<char>,
+    pub unresolved_overflow: bool,
+    /// Bumped when a synchronous fallback load covers a tracked `.notdef` character or when
+    /// unresolved/pending fallback state has no exact recorded code points.
+    pub unresolved_resolved_epoch: u64,
 }
 
 impl Fallbacks {
@@ -250,6 +263,33 @@ impl Fallbacks {
     pub fn clear_color_family_cache(&mut self) {
         self.color_families.clear();
         self.monospace_families.clear();
+    }
+
+    pub fn record_unresolved_char(&mut self, ch: char) {
+        if self.unresolved_overflow || self.unresolved_chars.contains(&ch) {
+            return;
+        }
+        if self.unresolved_chars.len() >= MAX_UNRESOLVED_CHARS {
+            self.unresolved_chars.clear();
+            self.unresolved_overflow = true;
+            return;
+        }
+        self.unresolved_chars.push(ch);
+    }
+
+    pub fn mark_unresolved_overflow(&mut self) {
+        self.unresolved_chars.clear();
+        self.unresolved_overflow = true;
+    }
+
+    pub fn clear_unresolved_chars(&mut self) {
+        self.unresolved_chars.clear();
+        self.unresolved_overflow = false;
+    }
+
+    pub fn bump_unresolved_resolved(&mut self) {
+        self.unresolved_resolved_epoch = self.unresolved_resolved_epoch.wrapping_add(1);
+        self.clear_unresolved_chars();
     }
 }
 
@@ -294,10 +334,47 @@ impl super::FontState {
 
     /// Runs `f`, dropping unresolved shaped layouts when `f` reports a change or registers new
     /// font files, symbol families, or an emoji family.
+    /// Marks `has_unresolved_fallback` with conservative overflow when specific `.notdef` code
+    /// points are not tracked (such as an async-deferred lookup or plain-ASCII fast path).
+    #[inline]
+    pub fn mark_unresolved_fallback(&mut self) {
+        self.has_unresolved_fallback = true;
+        self.fallbacks.mark_unresolved_overflow();
+    }
+
+    /// Bumps `fallbacks.unresolved_resolved_epoch` when a synchronous fallback registration may
+    /// have resolved an earlier `.notdef` glyph or pending fallback, leaving it flat when newly
+    /// loaded families cover none of the recorded `.notdef` code points.
+    pub fn note_sync_fallback_resolved(&mut self) {
+        if !self.has_unresolved_or_pending_fallback()
+            && self.fallbacks.unresolved_chars.is_empty()
+            && !self.fallbacks.unresolved_overflow
+        {
+            return;
+        }
+        let unknown = self.fallbacks.unresolved_overflow
+            || !self.pending_installed.is_empty()
+            || (self.has_unresolved_fallback && self.fallbacks.unresolved_chars.is_empty());
+        if unknown {
+            self.fallbacks.bump_unresolved_resolved();
+            return;
+        }
+        let mut cov = coverage::FamilyCoverage::from_ids(
+            self.font_files.family_ids(),
+            crate::fonts::locale::Attributes::default(),
+        );
+        if self.fallbacks.unresolved_chars.iter().any(|&ch| cov.covers(&self.fonts, ch)) {
+            self.fallbacks.bump_unresolved_resolved();
+        }
+    }
+
     pub fn with_shape_invalidation(&mut self, f: impl FnOnce(&mut Self) -> bool) -> bool {
         let before = (self.font_files.len(), self.symbol_families.len(), self.emoji);
         let changed = f(self) || self.font_files.len() > before.0 || self.symbol_families.len() > before.1 || self.emoji != before.2;
-        if changed { self.drop_shaped_if_unresolved(); }
+        if changed {
+            self.note_sync_fallback_resolved();
+            self.drop_shaped_if_unresolved();
+        }
         changed
     }
 

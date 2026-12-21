@@ -64,6 +64,39 @@ pub(in crate::layout) fn layout_has_notdef(layout: &crate::BrokenParagraph) -> b
     false
 }
 
+#[cold]
+#[inline(never)]
+pub(in crate::layout) fn record_layout_notdef(
+    layout: &crate::BrokenParagraph,
+    text: &str,
+    font_state: &mut crate::fonts::FontState,
+) {
+    let mut found = false;
+    for line in layout.lines() {
+        for item in line.items() {
+            let crate::PositionedItem::GlyphRun(gr) = item else { continue };
+            if crate::is_hidden_size(gr.run().font_size()) { continue; }
+            for cluster in gr.run().clusters() {
+                if !cluster.glyphs().any(|g| g.id == 0) { continue; }
+                found = true;
+                let mut recorded = false;
+                if let Some(slice) = text.get(cluster.text_range()) {
+                    for ch in slice.chars().filter(|ch| !ch.is_control()) {
+                        font_state.fallbacks.record_unresolved_char(ch);
+                        recorded = true;
+                    }
+                }
+                if !recorded { font_state.fallbacks.mark_unresolved_overflow(); }
+                if font_state.fallbacks.unresolved_overflow {
+                    font_state.has_unresolved_fallback = true;
+                    return;
+                }
+            }
+        }
+    }
+    if found { font_state.has_unresolved_fallback = true; }
+}
+
 #[inline]
 pub(super) fn engine_stack_bytes(s: &crate::engine::FamilyStack) -> usize {
     match s {

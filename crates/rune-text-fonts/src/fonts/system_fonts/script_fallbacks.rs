@@ -378,6 +378,24 @@ impl FontState {
     /// Bumps the shared mutation epoch (or local `invalidation_epoch` when unshared) only when an
     /// existing non-empty fallback list is reordered, shortened, or prepended ahead of.
     pub fn register_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
+        if self.fallbacks.cjk_register_deferred {
+            self.fallbacks.cjk_register_dirty = true;
+            return;
+        }
+        self.commit_cjk_fallbacks(ids);
+    }
+
+    /// Flushes a deferred CJK fallback registration batched across `load_cold_fallbacks`.
+    pub fn flush_deferred_cjk_fallbacks(&mut self) {
+        self.fallbacks.cjk_register_deferred = false;
+        if self.fallbacks.cjk_register_dirty {
+            self.fallbacks.cjk_register_dirty = false;
+            let cjk = self.fallbacks.cjk_families.clone();
+            self.commit_cjk_fallbacks(&cjk);
+        }
+    }
+
+    fn commit_cjk_fallbacks(&mut self, ids: &[FamilyId]) {
         if let Some(shared) = self.shared_fonts.as_ref() {
             let mut global = shared.cjk_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
             let before = global.len();
