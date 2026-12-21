@@ -477,32 +477,23 @@ pub fn check_dxbc(
         "#[cfg(target_os = \"windows\")]\npub(crate) const PINNED_WGSL_BLAKE3: [&str; {pinned_n}] = [{pinned_wgsl_lit}];\n"
     ));
 
-    // 3. Core passes in `src/uber/pass_dxbc_hash.rs`.
+    // 3. Core passes in `src/uber/pass_dxbc_hash.rs` (bytecode lives in `rune-gpu`
+    //    `builtin_flat_dx12.dxbc` and `uber_dx12.dxbc`).
     let core_pass_hashes = read_lf(root, "src/uber/pass_dxbc_hash.rs", on_path);
 
     // 3a. Standalone core pass: ALPHA.
-    decls.push_str(DXBC_STATIC_MACRO);
     let alpha_h = blake3_hex(wgsl.surface_alpha.as_bytes());
-    let mut stale_core_standalone = Vec::new();
-    let mut all_present = true;
-    for (stage, blob) in [("VS", "shaders/dxbc/alpha.vs.dxbc"), ("FS", "shaders/dxbc/alpha.fs.dxbc")] {
-        let (ok, expr) = opt_presence_expr(root, blob, on_path);
-        all_present &= ok;
-        push_dxbc_static(&mut decls, &format!("ALPHA_{stage}_DXBC"), &expr);
+    let alpha_short = &alpha_h[..32];
+    if recorded_in(&core_pass_hashes, "ALPHA_DXBC_WGSL_BLAKE3") != alpha_h {
+        report.messages.push(
+            "The precompiled DX12 core standalone passes [\"alpha\"] are stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `scripts/precompile-dxbc-shaders.ps1` and `src/uber/pass_dxbc_hash.rs` are updated".to_owned(),
+        );
     }
-    if !all_present || recorded_in(&core_pass_hashes, "ALPHA_DXBC_WGSL_BLAKE3") != alpha_h {
-        stale_core_standalone.push("alpha");
-    }
-    decls.push_str(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const ALPHA_DXBC_BYTES: [&[u8]; 2] = [&ALPHA_VS_DXBC, &ALPHA_FS_DXBC];\n",
-    );
-    if !stale_core_standalone.is_empty() {
-        report.messages.push(format!(
-            "The precompiled DX12 core standalone passes {stale_core_standalone:?} are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
-        ));
-    }
+    decls.push_str(&format!(
+        "#[cfg(target_os = \"windows\")]\npub(crate) const ALPHA_DXBC_KEYS: [&str; 2] = [\"{alpha_short}:vs\", \"{alpha_short}:fs\"];\n",
+    ));
 
-    // 3b. Paired core passes (file-backed WGSL + VS/FS DXBC + ABI hash).
+    // 3b. Paired core passes (file-backed WGSL + archive stage keys + ABI hash).
     let compact_abi = recorded_u64_in(&core_pass_hashes, "GLYPH_COMPACT_DXBC_ABI_FNV64");
     let pass_abi_ok = |hash_file: &str, ident: &str, shared_abi: Option<u64>| {
         let name = format!("{ident}_DXBC_ABI_FNV64");
@@ -511,60 +502,44 @@ pub fn check_dxbc(
     };
     let glyph_compact_h = blake3_hex(format!("{}\n{}", wgsl.clip, wgsl.glyph_compact).as_bytes());
     let paired_specs = [
-        ("glyph_compact", "GLYPH_COMPACT", glyph_compact_h.clone(), None),
-        ("rect_opaque", "RECT_OPAQUE", blake3_hex(wgsl.rect_opaque.as_bytes()), uber_abi),
-        ("rect_fast", "RECT_FAST", blake3_hex(wgsl.rect_fast.as_bytes()), uber_abi),
-        ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd).as_bytes()), compact_abi),
-        ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas).as_bytes()), uber_abi),
-        ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), compact_abi),
-        ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), compact_abi),
-        ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), uber_abi),
+        ("glyph_compact", "GLYPH_COMPACT", "vs_glyph_compact", "fs_glyph_compact", glyph_compact_h.clone(), None),
+        ("rect_opaque", "RECT_OPAQUE", "vs", "fs", blake3_hex(wgsl.rect_opaque.as_bytes()), uber_abi),
+        ("rect_fast", "RECT_FAST", "vs", "fs", blake3_hex(wgsl.rect_fast.as_bytes()), uber_abi),
+        ("glyph_compact_lcd", "GLYPH_COMPACT_LCD", "vs_glyph_compact_lcd", "fs_glyph_compact_lcd", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd).as_bytes()), compact_abi),
+        ("glyph_lcd_atlas", "GLYPH_LCD_ATLAS", "vs_glyph_lcd_atlas", "fs_glyph_lcd_atlas", blake3_hex(format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas).as_bytes()), uber_abi),
+        ("glyph_compact_unfaded", "GLYPH_COMPACT_UNFADED", "vs_glyph_compact_unfaded", "fs_glyph_compact_unfaded", blake3_hex(wgsl.glyph_compact_unfaded.as_bytes()), compact_abi),
+        ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", "vs_glyph_compact_lcd_unfaded", "fs_glyph_compact_lcd_unfaded", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), compact_abi),
+        ("image_fast", "IMAGE_FAST", "vs", "fs", blake3_hex(wgsl.image_fast.as_bytes()), uber_abi),
     ];
     let mut stale_core_paired = Vec::new();
-    let mut glyph_compact_vs_hash = String::new();
-    for (stem, ident, wgsl_hash, shared_abi) in &paired_specs {
-        let (vs_hash, vs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.vs.dxbc"), on_path);
-        let (fs_hash, fs_bytes) = opt_blob(root, &format!("shaders/dxbc/{stem}.fs.dxbc"), on_path);
-        if *stem == "glyph_compact" {
-            glyph_compact_vs_hash = vs_hash.clone();
-        }
-        if vs_hash.is_empty()
-            || fs_hash.is_empty()
-            || recorded_in(&core_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
-            || recorded_in(&core_pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3")) != vs_hash
-            || recorded_in(&core_pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3")) != fs_hash
+    for (stem, ident, vs_entry, fs_entry, wgsl_hash, shared_abi) in &paired_specs {
+        if recorded_in(&core_pass_hashes, &format!("{ident}_DXBC_WGSL_BLAKE3")) != wgsl_hash.as_str()
+            || recorded_in(&core_pass_hashes, &format!("{ident}_DXBC_VS_BLAKE3")).is_empty()
+            || recorded_in(&core_pass_hashes, &format!("{ident}_DXBC_FS_BLAKE3")).is_empty()
             || !pass_abi_ok(&core_pass_hashes, ident, *shared_abi)
         {
             stale_core_paired.push(*stem);
         }
-        push_dxbc_static(&mut decls, &format!("{ident}_VS_DXBC"), &vs_bytes);
-        push_dxbc_static(&mut decls, &format!("{ident}_FS_DXBC"), &fs_bytes);
+        let short = &wgsl_hash[..32];
         decls.push_str(&format!(
-            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_BYTES: [&[u8]; 2] = [&{ident}_VS_DXBC, &{ident}_FS_DXBC];\n\
-             #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_WGSL_BLAKE3: &str = \"{wgsl_hash}\";\n\
-             #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_VS_BLAKE3: &str = \"{vs_hash}\";\n\
-             #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_FS_BLAKE3: &str = \"{fs_hash}\";\n"
+            "#[cfg(target_os = \"windows\")]\npub(crate) const {ident}_DXBC_KEYS: [&str; 2] = [\"{short}:{vs_entry}\", \"{short}:{fs_entry}\"];\n\
+             #[cfg(target_os = \"windows\")]\npub(crate) const {ident}_WGSL_BLAKE3: &str = \"{wgsl_hash}\";\n"
         ));
     }
-    let (lcd_gray_fs_hash, lcd_gray_fs_bytes) =
-        opt_blob(root, "shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc", on_path);
-    if glyph_compact_vs_hash.is_empty()
-        || lcd_gray_fs_hash.is_empty()
-        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3") != glyph_compact_h
-        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3") != glyph_compact_vs_hash
-        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3") != lcd_gray_fs_hash
+    if recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3") != glyph_compact_h
+        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3").is_empty()
+        || recorded_in(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY_DXBC_FS_BLAKE3").is_empty()
         || !pass_abi_ok(&core_pass_hashes, "GLYPH_COMPACT_LCD_GRAY", compact_abi)
     {
         stale_core_paired.push("glyph_compact_lcd_gray");
     }
-    push_dxbc_static(&mut decls, "GLYPH_COMPACT_LCD_GRAY_FS_DXBC", &lcd_gray_fs_bytes);
+    let gc_short = &glyph_compact_h[..32];
     decls.push_str(&format!(
-        "#[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = &GLYPH_COMPACT_LCD_GRAY_FS_DXBC;\n\
-         #[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3: &str = \"{lcd_gray_fs_hash}\";\n"
+        "#[cfg(target_os = \"windows\")]\npub(crate) const GLYPH_COMPACT_LCD_GRAY_DXBC_KEYS: [&str; 2] = [\"{gc_short}:vs_glyph_compact\", \"{gc_short}:fs_glyph_compact_lcd_gray\"];\n"
     ));
     if !stale_core_paired.is_empty() {
         report.messages.push(format!(
-            "The precompiled DX12 core passes {stale_core_paired:?} are missing or stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `cargo run -p rune --example regen_dxbc` is run on Windows"
+            "The precompiled DX12 core passes {stale_core_paired:?} are stale against src/uber/pass_dxbc_hash.rs, so Windows falls back to runtime WGSL compilation until `scripts/precompile-dxbc-shaders.ps1` and `src/uber/pass_dxbc_hash.rs` are updated"
         ));
     }
 

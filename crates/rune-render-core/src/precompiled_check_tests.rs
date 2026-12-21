@@ -283,10 +283,6 @@ mod fs_tests {
             .as_bytes(),
         );
 
-        for name in ["alpha.vs.dxbc", "alpha.fs.dxbc"] {
-            tree.write(&format!("shaders/dxbc/{name}"), b"DXBC");
-        }
-
         let mut core_pass_file = format!(
             "pub const ALPHA_DXBC_WGSL_BLAKE3: &str = \"{}\";\n",
             blake3_hex(wgsl.surface_alpha.as_bytes()),
@@ -302,9 +298,7 @@ mod fs_tests {
             ("glyph_compact_lcd_unfaded", "GLYPH_COMPACT_LCD_UNFADED", blake3_hex(format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded).as_bytes()), TEST_COMPACT_ABI),
             ("image_fast", "IMAGE_FAST", blake3_hex(wgsl.image_fast.as_bytes()), TEST_UBER_ABI),
         ];
-        for (stem, ident, wgsl_h, abi) in paired {
-            tree.write(&format!("shaders/dxbc/{stem}.vs.dxbc"), b"DXBC");
-            tree.write(&format!("shaders/dxbc/{stem}.fs.dxbc"), b"DXBC");
+        for (_stem, ident, wgsl_h, abi) in paired {
             core_pass_file.push_str(&format!(
                 "pub const {ident}_DXBC_WGSL_BLAKE3: &str = \"{wgsl_h}\";\n\
                  pub const {ident}_DXBC_VS_BLAKE3: &str = \"{blob_hash}\";\n\
@@ -312,7 +306,6 @@ mod fs_tests {
                  pub const {ident}_DXBC_ABI_FNV64: u64 = {abi:#018x};\n"
             ));
         }
-        tree.write("shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc", b"DXBC");
         core_pass_file.push_str(&format!(
             "pub const GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3: &str = \"{glyph_compact_h}\";\n\
              pub const GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3: &str = \"{blob_hash}\";\n\
@@ -331,6 +324,7 @@ mod fs_tests {
         let mut report = StaleReport::default();
         let decls = check_dxbc(root, &wgsl, &uber, &pinned_off, expected_abis, &mut report, &mut |_| {});
         assert!(decls.contains("PINNED_WGSL_BLAKE3"));
+        assert!(decls.contains("ALPHA_DXBC_KEYS"));
         (report, decls)
     }
 
@@ -435,7 +429,6 @@ mod fs_tests {
     #[test]
     fn missing_blobs_emit_empty_slices_instead_of_include_bytes() {
         let tree = make_fresh_fixture("missing");
-        tree.remove("shaders/dxbc/alpha.vs.dxbc");
         tree.remove("src/shaders/uber_windfoil_native.metallib");
         let (metal_report, metal_decls) = run_metallib(tree.path(), true, false, &[]);
         assert!(metal_report.messages.iter().any(|m| m.contains("uber_windfoil_native.metallib")));

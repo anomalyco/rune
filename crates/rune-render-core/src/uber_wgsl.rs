@@ -15,7 +15,7 @@
 //! `fx_wgsl_gen_tests::checked_in_fx_tree_has_zero_stale_shaders_and_archives_are_fresh`.
 //!
 //! FX WGSL shader constants, helpers, and FX DXBC metadata (`5` FX `.wgsl` files and `33` FX
-//! `.dxbc` stage files) live in `fx_wgsl_gen.rs.inc` via the sibling `fx_wgsl.rs` module
+//! stage keys into `effects_dx12.dxbc`) live in `fx_wgsl_gen.rs.inc` via the sibling `fx_wgsl.rs` module
 //! (mounted below and re-exported transparently until `rune-render-fx` splits into its own crate).
 
 #![cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
@@ -87,7 +87,7 @@ include!("uber_wgsl_gen.rs.inc");
 
 #[cfg(not(any(feature = "uber-shaders", test)))]
 mod flat_core_stub {
-    #[cfg(any(target_os = "windows", all(target_os = "macos", feature = "metal-backend")))]
+    #[cfg(all(target_os = "macos", feature = "metal-backend"))]
     const EMPTY_BYTES: &[u8] = &[];
 
     macro_rules! empty_strs {
@@ -99,7 +99,7 @@ mod flat_core_stub {
     #[cfg(target_os = "windows")]
     macro_rules! empty_dxbc_pairs {
         ($($name:ident),* $(,)?) => {
-            $(pub(crate) const $name: [&[u8]; 2] = [EMPTY_BYTES; 2];)*
+            $(pub(crate) const $name: [&str; 2] = [""; 2];)*
         };
     }
 
@@ -132,47 +132,28 @@ mod flat_core_stub {
     #[cfg(target_os = "windows")]
     pub(crate) const PINNED_WGSL_BLAKE3: [&str; 7] = [""; 7];
     #[cfg(target_os = "windows")]
-    pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = EMPTY_BYTES;
-
-    #[cfg(target_os = "windows")]
     empty_dxbc_pairs!(
-        ALPHA_DXBC_BYTES,
-        GLYPH_COMPACT_DXBC_BYTES,
-        GLYPH_COMPACT_LCD_DXBC_BYTES,
-        GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES,
-        GLYPH_COMPACT_UNFADED_DXBC_BYTES,
-        GLYPH_LCD_ATLAS_DXBC_BYTES,
-        IMAGE_FAST_DXBC_BYTES,
-        RECT_FAST_DXBC_BYTES,
-        RECT_OPAQUE_DXBC_BYTES,
+        ALPHA_DXBC_KEYS,
+        GLYPH_COMPACT_DXBC_KEYS,
+        GLYPH_COMPACT_LCD_DXBC_KEYS,
+        GLYPH_COMPACT_LCD_GRAY_DXBC_KEYS,
+        GLYPH_COMPACT_LCD_UNFADED_DXBC_KEYS,
+        GLYPH_COMPACT_UNFADED_DXBC_KEYS,
+        GLYPH_LCD_ATLAS_DXBC_KEYS,
+        IMAGE_FAST_DXBC_KEYS,
+        RECT_FAST_DXBC_KEYS,
+        RECT_OPAQUE_DXBC_KEYS,
     );
 
     #[cfg(target_os = "windows")]
     empty_strs!(
-        GLYPH_COMPACT_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3,
-        GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3,
         GLYPH_COMPACT_LCD_UNFADED_WGSL_BLAKE3,
-        GLYPH_COMPACT_LCD_VS_BLAKE3,
         GLYPH_COMPACT_LCD_WGSL_BLAKE3,
-        GLYPH_COMPACT_UNFADED_FS_BLAKE3,
-        GLYPH_COMPACT_UNFADED_VS_BLAKE3,
         GLYPH_COMPACT_UNFADED_WGSL_BLAKE3,
-        GLYPH_COMPACT_VS_BLAKE3,
         GLYPH_COMPACT_WGSL_BLAKE3,
-        GLYPH_LCD_ATLAS_FS_BLAKE3,
-        GLYPH_LCD_ATLAS_VS_BLAKE3,
         GLYPH_LCD_ATLAS_WGSL_BLAKE3,
-        IMAGE_FAST_FS_BLAKE3,
-        IMAGE_FAST_VS_BLAKE3,
         IMAGE_FAST_WGSL_BLAKE3,
-        RECT_FAST_FS_BLAKE3,
-        RECT_FAST_VS_BLAKE3,
         RECT_FAST_WGSL_BLAKE3,
-        RECT_OPAQUE_FS_BLAKE3,
-        RECT_OPAQUE_VS_BLAKE3,
         RECT_OPAQUE_WGSL_BLAKE3,
         UBER_DUAL_DXBC_FS_KEY,
         UBER_DUAL_DXBC_VS_KEY,
@@ -577,8 +558,8 @@ pub(crate) const fn env_flag_enabled(val: Option<&str>) -> bool {
 /// When `false` (normal builds), none of the compile-time FNV-1a-64 digest or ABI assertions in
 /// `uber_wgsl_gen.rs.inc`, `dxbc`, `metallib`, or `windfoil_metallib` execute.
 /// When `true`, compilation fails on every target if any of the 17 `src/shaders/*.wgsl` sources
-/// drifts from `uber_wgsl_gen.rs.inc`, on Windows if any of the 52 crate-local `.dxbc` blobs or
-/// ABI/freshness checks drifts, and on macOS (`metal-backend` / `wgpu-metal-fallback`) if the
+/// drifts from `uber_wgsl_gen.rs.inc`, on Windows if any DXBC ABI/freshness check drifts, and on
+/// macOS (`metal-backend` / `wgpu-metal-fallback`) if the
 /// `.metallib` archives or ABI/WGSL hashes drift.
 ///
 /// Sibling-crate archives (`rune-gpu`, `rune-fx`, `rune-light`, `rune-media`) are intentionally

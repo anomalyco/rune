@@ -1,6 +1,6 @@
 //! Embedded FX WGSL shader sources and precompiled DX12 pass metadata (`5` FX `.wgsl` files,
-//! `11` pre-minified `wasm32` inline FX WGSL constants across `8` modules, and `33` FX `.dxbc`
-//! stage files across `14` standalone, paired, and inline passes).
+//! `11` pre-minified `wasm32` inline FX WGSL constants across `8` modules, and `33` FX stage keys
+//! in `effects_dx12.dxbc` across `14` standalone, paired, and inline passes).
 //!
 //! When `uber-shaders` (or `test`) is enabled, constants come directly from `fx_wgsl_gen.rs.inc`
 //! (verified byte-for-byte by `fx_wgsl_gen_tests`); when disabled, the local `flat_core_stub`
@@ -12,17 +12,12 @@
 
 #[cfg(any(feature = "uber-shaders", test))]
 use crate::uber_wgsl::{REQUIRE_PRECOMPILED_SHADERS, fnv1a_64_lf};
-#[cfg(all(any(feature = "uber-shaders", test), target_os = "windows"))]
-use crate::uber_wgsl::fnv1a_64;
 
 #[cfg(any(feature = "uber-shaders", test))]
 include!("fx_wgsl_gen.rs.inc");
 
 #[cfg(not(any(feature = "uber-shaders", test)))]
 mod flat_core_stub {
-    #[cfg(target_os = "windows")]
-    const EMPTY_BYTES: &[u8] = &[];
-
     macro_rules! empty_strs {
         ($($name:ident),* $(,)?) => {
             $(pub(crate) const $name: &str = "";)*
@@ -32,7 +27,7 @@ mod flat_core_stub {
     #[cfg(target_os = "windows")]
     macro_rules! empty_dxbc_pairs {
         ($($name:ident),* $(,)?) => {
-            $(pub(crate) const $name: [&[u8]; 2] = [EMPTY_BYTES; 2];)*
+            $(pub(crate) const $name: [&str; 2] = [""; 2];)*
         };
     }
 
@@ -60,54 +55,32 @@ mod flat_core_stub {
     );
 
     #[cfg(target_os = "windows")]
-    pub(crate) const BACKDROP_BLUR_DXBC_BYTES: [&[u8]; 3] = [EMPTY_BYTES; 3];
+    pub(crate) const BACKDROP_BLUR_DXBC_KEYS: [&str; 3] = [""; 3];
     #[cfg(target_os = "windows")]
-    pub(crate) const LAYER_BLUR_FS_DXBC_BYTES: [&[u8]; 5] = [EMPTY_BYTES; 5];
+    pub(crate) const LAYER_BLUR_FS_DXBC_KEYS: [&str; 5] = [""; 5];
     #[cfg(target_os = "windows")]
-    pub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = EMPTY_BYTES;
+    pub(crate) const LAYER_BLUR_VS_DXBC_KEY: &str = "";
 
     #[cfg(target_os = "windows")]
     empty_dxbc_pairs!(
-        AFFINE_DXBC_BYTES,
-        BACKDROP_COMPOSITE_DXBC_BYTES,
-        BACKDROP_FILTER_COMPOSITE_DXBC_BYTES,
-        BLUR_ATLAS_COMPOSITE_DXBC_BYTES,
-        BLUR_ATLAS_DXBC_BYTES,
-        CUTOUT_DXBC_BYTES,
-        DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES,
-        DROP_SHADOW_COMPOSITE_DXBC_BYTES,
-        LAYER_MASK_DXBC_BYTES,
-        MOTION_BLUR_DXBC_BYTES,
-        SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES,
-        SCROLL_FADE_BLUR_PASS1_DXBC_BYTES,
+        AFFINE_DXBC_KEYS,
+        BACKDROP_COMPOSITE_DXBC_KEYS,
+        BACKDROP_FILTER_COMPOSITE_DXBC_KEYS,
+        BLUR_ATLAS_COMPOSITE_DXBC_KEYS,
+        BLUR_ATLAS_DXBC_KEYS,
+        CUTOUT_DXBC_KEYS,
+        DROP_SHADOW_ALPHA_BLUR_DXBC_KEYS,
+        DROP_SHADOW_COMPOSITE_DXBC_KEYS,
+        LAYER_MASK_DXBC_KEYS,
+        MOTION_BLUR_DXBC_KEYS,
+        SCROLL_FADE_BLUR_COMPOSITE_DXBC_KEYS,
+        SCROLL_FADE_BLUR_PASS1_DXBC_KEYS,
     );
 
     #[cfg(target_os = "windows")]
     empty_strs!(
-        AFFINE_FS_BLAKE3,
-        AFFINE_VS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_FS_BLAKE3,
-        BACKDROP_FILTER_COMPOSITE_VS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_FS_BLAKE3,
-        BLUR_ATLAS_COMPOSITE_VS_BLAKE3,
         BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3,
-        BLUR_ATLAS_FS_BLAKE3,
-        BLUR_ATLAS_VS_BLAKE3,
         BLUR_ATLAS_WGSL_BLAKE3,
-        CUTOUT_FS_BLAKE3,
-        CUTOUT_VS_BLAKE3,
-        DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3,
-        DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3,
-        DROP_SHADOW_COMPOSITE_FS_BLAKE3,
-        DROP_SHADOW_COMPOSITE_VS_BLAKE3,
-        LAYER_MASK_FS_BLAKE3,
-        LAYER_MASK_VS_BLAKE3,
-        MOTION_BLUR_FS_BLAKE3,
-        MOTION_BLUR_VS_BLAKE3,
-        SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3,
-        SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3,
-        SCROLL_FADE_BLUR_PASS1_FS_BLAKE3,
-        SCROLL_FADE_BLUR_PASS1_VS_BLAKE3,
     );
 }
 

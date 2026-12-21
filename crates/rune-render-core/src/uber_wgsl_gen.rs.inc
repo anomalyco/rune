@@ -149,116 +149,41 @@ pub(crate) static UBER_WINDFOIL_NATIVE_METALLIB_BYTES: &[u8] = include_bytes!(co
 #[cfg(target_os = "windows")]
 pub(crate) const PINNED_WGSL_BLAKE3: [&str; 7] = ["1548631eb304e885274397b2603d2ee870472eb23f851f84cb5742f9f8b4b465", "8e061f68107fdd2dcece57e3973e90b8811dc604e871f94a488fd2a7f167b5f6", "3a93940b6f5f2dc889caf3fc4935f3b5975d562de37ae54387de3a1ea2cb320c", "97b40006e61e6b5e41478670616005286b6bfed4ac8433aeaae191ad5e7fdea0", "2ca0fc7e62da4a70024182720aa2ab2441f29da2477d0191d5d34b17fcc3c985", "ee6aa54d14751aed4716aa1e3d0d82516603245d8db07e4a3957dbcbdf49e530", "4dec68615cfbd8b55232e17497a58809416d451a446d3820acfcf8e40e9d3840"];
 #[cfg(target_os = "windows")]
-#[allow(unused_macros)]
-macro_rules! dxbc_static { ($name:ident, $bytes:expr) => { static $name: [u8; $bytes.len()] = *$bytes; }; }
+pub(crate) const ALPHA_DXBC_KEYS: [&str; 2] = ["5a5c19095cfb20f0b1281ffe424e89fe:vs", "5a5c19095cfb20f0b1281ffe424e89fe:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(ALPHA_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(ALPHA_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const ALPHA_DXBC_BYTES: [&[u8]; 2] = [&ALPHA_VS_DXBC, &ALPHA_FS_DXBC];
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_VS_DXBC, &GLYPH_COMPACT_FS_DXBC];
+pub(crate) const GLYPH_COMPACT_DXBC_KEYS: [&str; 2] = ["6f09134d5b165ae8bcdbd3f7de07ca7c:vs_glyph_compact", "6f09134d5b165ae8bcdbd3f7de07ca7c:fs_glyph_compact"];
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_WGSL_BLAKE3: &str = "6f09134d5b165ae8bcdbd3f7de07ca7c3b31c1478e3db329f08742b99e9c4051";
 #[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_VS_BLAKE3: &str = "ac921b745501247a13a6c14d9720dad9bf118965c7d22bc5744aa380209a5903";
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_FS_BLAKE3: &str = "dd92a1aeeb4a202b8b3707473fb885606a7b23dfc1b59c2239046ba4b4245a4f";
-#[cfg(target_os = "windows")]
-dxbc_static!(RECT_OPAQUE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(RECT_OPAQUE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const RECT_OPAQUE_DXBC_BYTES: [&[u8]; 2] = [&RECT_OPAQUE_VS_DXBC, &RECT_OPAQUE_FS_DXBC];
+pub(crate) const RECT_OPAQUE_DXBC_KEYS: [&str; 2] = ["65b8c7fed0ce8e0236289a4f8da8fe5d:vs", "65b8c7fed0ce8e0236289a4f8da8fe5d:fs"];
 #[cfg(target_os = "windows")]
 pub(crate) const RECT_OPAQUE_WGSL_BLAKE3: &str = "65b8c7fed0ce8e0236289a4f8da8fe5dfff67eb6af8e8da24a575fb3487dfde6";
 #[cfg(target_os = "windows")]
-pub(crate) const RECT_OPAQUE_VS_BLAKE3: &str = "f023f69750afb77163c849022e5de2a130e853850ec60481ac40ffb143ef8d10";
-#[cfg(target_os = "windows")]
-pub(crate) const RECT_OPAQUE_FS_BLAKE3: &str = "ed5228e726268c0b6e4e76b6f863690620475a2bc432c43643d5d53e3259f368";
-#[cfg(target_os = "windows")]
-dxbc_static!(RECT_FAST_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(RECT_FAST_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const RECT_FAST_DXBC_BYTES: [&[u8]; 2] = [&RECT_FAST_VS_DXBC, &RECT_FAST_FS_DXBC];
+pub(crate) const RECT_FAST_DXBC_KEYS: [&str; 2] = ["918dde35e272d0ee9c784099c6c1c2c7:vs", "918dde35e272d0ee9c784099c6c1c2c7:fs"];
 #[cfg(target_os = "windows")]
 pub(crate) const RECT_FAST_WGSL_BLAKE3: &str = "918dde35e272d0ee9c784099c6c1c2c7d15ec29fe5fdfe1342cad049bdc504ff";
 #[cfg(target_os = "windows")]
-pub(crate) const RECT_FAST_VS_BLAKE3: &str = "88af5221e3eafce398186434b3274027e2ffac5e102d6cc84204a7012e7e0434";
-#[cfg(target_os = "windows")]
-pub(crate) const RECT_FAST_FS_BLAKE3: &str = "fd31067196c4af23e64c96a84d7e3b4b612aebb99f6956ce1cdf2a6cc5cc6f39";
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_LCD_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_LCD_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_LCD_VS_DXBC, &GLYPH_COMPACT_LCD_FS_DXBC];
+pub(crate) const GLYPH_COMPACT_LCD_DXBC_KEYS: [&str; 2] = ["bd04b45414260c72d17ec83a0e7fc062:vs_glyph_compact_lcd", "bd04b45414260c72d17ec83a0e7fc062:fs_glyph_compact_lcd"];
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_WGSL_BLAKE3: &str = "bd04b45414260c72d17ec83a0e7fc0624f4ae866c1a19f8344242545130d26be";
 #[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_VS_BLAKE3: &str = "ac921b745501247a13a6c14d9720dad9bf118965c7d22bc5744aa380209a5903";
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_FS_BLAKE3: &str = "f416836a2baa676bb597b0e8d65a2100f1f1cc0c832eabd9603a399b48f5b0fd";
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_LCD_ATLAS_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_LCD_ATLAS_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_LCD_ATLAS_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_LCD_ATLAS_VS_DXBC, &GLYPH_LCD_ATLAS_FS_DXBC];
+pub(crate) const GLYPH_LCD_ATLAS_DXBC_KEYS: [&str; 2] = ["9948f2f741705cc7073bd2a2f6a8ebdd:vs_glyph_lcd_atlas", "9948f2f741705cc7073bd2a2f6a8ebdd:fs_glyph_lcd_atlas"];
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_LCD_ATLAS_WGSL_BLAKE3: &str = "9948f2f741705cc7073bd2a2f6a8ebdd412ac956eda8da20ab15a7491e35a784";
 #[cfg(target_os = "windows")]
-pub(crate) const GLYPH_LCD_ATLAS_VS_BLAKE3: &str = "ce20ad54f23e939de43c7c954af87a78e253b50e05537c99b4205b579ea9ef61";
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_LCD_ATLAS_FS_BLAKE3: &str = "f416836a2baa676bb597b0e8d65a2100f1f1cc0c832eabd9603a399b48f5b0fd";
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_UNFADED_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_UNFADED_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_UNFADED_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_UNFADED_VS_DXBC, &GLYPH_COMPACT_UNFADED_FS_DXBC];
+pub(crate) const GLYPH_COMPACT_UNFADED_DXBC_KEYS: [&str; 2] = ["a489e435363cf745a1a58b57501fb797:vs_glyph_compact_unfaded", "a489e435363cf745a1a58b57501fb797:fs_glyph_compact_unfaded"];
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_UNFADED_WGSL_BLAKE3: &str = "a489e435363cf745a1a58b57501fb7971367023261e4af170df150154ae7f676";
 #[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_UNFADED_VS_BLAKE3: &str = "d62539dfc3b4e985a1663f958507d50cf38a19b3d356d0d1322c7ff7eb1eec2f";
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_UNFADED_FS_BLAKE3: &str = "583efc0c09ea31f5cfb3270497a3a2170b0610e3309977386605e09ed8708b7e";
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_LCD_UNFADED_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_LCD_UNFADED_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_UNFADED_DXBC_BYTES: [&[u8]; 2] = [&GLYPH_COMPACT_LCD_UNFADED_VS_DXBC, &GLYPH_COMPACT_LCD_UNFADED_FS_DXBC];
+pub(crate) const GLYPH_COMPACT_LCD_UNFADED_DXBC_KEYS: [&str; 2] = ["5a9dbb1f1bad536ca4eb3e38fbdc0430:vs_glyph_compact_lcd_unfaded", "5a9dbb1f1bad536ca4eb3e38fbdc0430:fs_glyph_compact_lcd_unfaded"];
 #[cfg(target_os = "windows")]
 pub(crate) const GLYPH_COMPACT_LCD_UNFADED_WGSL_BLAKE3: &str = "5a9dbb1f1bad536ca4eb3e38fbdc0430b63fcf0e0062e9cce664ddf7832c7002";
 #[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_UNFADED_VS_BLAKE3: &str = "d62539dfc3b4e985a1663f958507d50cf38a19b3d356d0d1322c7ff7eb1eec2f";
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_UNFADED_FS_BLAKE3: &str = "f73414e79ad0a55e91dbf0714548085622a708a426a8afd7bcde7f51f4d71df3";
-#[cfg(target_os = "windows")]
-dxbc_static!(IMAGE_FAST_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(IMAGE_FAST_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const IMAGE_FAST_DXBC_BYTES: [&[u8]; 2] = [&IMAGE_FAST_VS_DXBC, &IMAGE_FAST_FS_DXBC];
+pub(crate) const IMAGE_FAST_DXBC_KEYS: [&str; 2] = ["996ec2c78b1646da65ff510bfb5b8f54:vs", "996ec2c78b1646da65ff510bfb5b8f54:fs"];
 #[cfg(target_os = "windows")]
 pub(crate) const IMAGE_FAST_WGSL_BLAKE3: &str = "996ec2c78b1646da65ff510bfb5b8f54b795acb2c007a0e6de6bac57413aca8b";
 #[cfg(target_os = "windows")]
-pub(crate) const IMAGE_FAST_VS_BLAKE3: &str = "b7b7fde1d0f3e037deb53bb8b4bb67c6e6642dfcad1c2d488746513a194aea06";
-#[cfg(target_os = "windows")]
-pub(crate) const IMAGE_FAST_FS_BLAKE3: &str = "6338d568eecdba417aba5be07d913856ecd30e2ead0c832373b7fb85efe57b6f";
-#[cfg(target_os = "windows")]
-dxbc_static!(GLYPH_COMPACT_LCD_GRAY_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_DXBC_BYTES: &[u8] = &GLYPH_COMPACT_LCD_GRAY_FS_DXBC;
-#[cfg(target_os = "windows")]
-pub(crate) const GLYPH_COMPACT_LCD_GRAY_FS_BLAKE3: &str = "f95f1c0ec6e39f7a047bb95055f00ac7decc40b5c58387ef47c4df5ee8ab3e15";
+pub(crate) const GLYPH_COMPACT_LCD_GRAY_DXBC_KEYS: [&str; 2] = ["6f09134d5b165ae8bcdbd3f7de07ca7c:vs_glyph_compact", "6f09134d5b165ae8bcdbd3f7de07ca7c:fs_glyph_compact_lcd_gray"];
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/clip.wgsl")) == 0xfa2a4a6efddc9b93, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/clip.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/shader.wgsl")) == 0xe0a6fbcb5671dad4, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/shader.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/outline.wgsl")) == 0x07fa769ddb7607a9, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/outline.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
@@ -275,41 +200,3 @@ const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_native.metallib"))) == 0x2b53beeddf97c45c, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/uber_native.metallib is missing or drifted; run scripts/precompile-metal-shaders.sh and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
 #[cfg(all(target_os = "macos", feature = "metal-backend"))]
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/shaders/uber_windfoil_native.metallib"))) == 0x049dd6e5b75c8734, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/uber_windfoil_native.metallib is missing or drifted; run scripts/precompile-metal-shaders.sh and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.vs.dxbc"))) == 0x89613307834f9dda, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/alpha.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/alpha.fs.dxbc"))) == 0x9e5e573eec03fec4, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/alpha.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.vs.dxbc"))) == 0xcbd8bd37c5ff4a1d, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact.fs.dxbc"))) == 0x036a52170583aae9, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.vs.dxbc"))) == 0x8056656aededfeee, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/rect_opaque.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_opaque.fs.dxbc"))) == 0x0ce9770df96bc867, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/rect_opaque.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.vs.dxbc"))) == 0x36c24dc3ab776421, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/rect_fast.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/rect_fast.fs.dxbc"))) == 0xfb3f027d3f131bf2, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/rect_fast.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.vs.dxbc"))) == 0xcbd8bd37c5ff4a1d, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_lcd.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd.fs.dxbc"))) == 0xff39a2dc0d664cc6, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_lcd.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.vs.dxbc"))) == 0xec3d6efb078c6d98, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_lcd_atlas.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_lcd_atlas.fs.dxbc"))) == 0xff39a2dc0d664cc6, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_lcd_atlas.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.vs.dxbc"))) == 0x7ebcc966f89a6a92, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_unfaded.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_unfaded.fs.dxbc"))) == 0x902303ed85e885f6, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_unfaded.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc"))) == 0x7ebcc966f89a6a92, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_lcd_unfaded.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc"))) == 0x8baf4922ffb43064, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_lcd_unfaded.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.vs.dxbc"))) == 0x4f3732e7df455128, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/image_fast.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/image_fast.fs.dxbc"))) == 0x1455148d80ff64f5, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/image_fast.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc"))) == 0xbd90875430cf0365, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/glyph_compact_lcd_gray.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-core --lib -- generated_uber_wgsl_is_up_to_date`"); };

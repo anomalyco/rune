@@ -67,16 +67,6 @@ fn assemble_uber_wgsl() -> (String, String, String) {
     (classic, windfoil, dual)
 }
 
-fn dxbc_path(name: &str) -> std::path::PathBuf {
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let core = manifest.join("../rune-render-core/shaders/dxbc").join(name);
-    if core.is_file() {
-        core
-    } else {
-        manifest.join("../rune-render-fx/shaders/dxbc").join(name)
-    }
-}
-
 fn open_warp() -> (Dx12Instance, Dx12Device, Dx12Queue) {
     let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
     let adapter = instance
@@ -582,16 +572,17 @@ fn real_precompiled_dxbc_root_signature_pso_and_render_pass() {
             immediate_size: 0,
         })
         .expect("alpha pipeline layout");
+    let alpha_wgsl = render_file("src/shaders/surface_alpha.wgsl");
     let alpha_vs = device
         .create_shader_dxbc(
             Some("alpha.vs"),
-            &std::fs::read(dxbc_path("alpha.vs.dxbc")).expect("read alpha.vs.dxbc"),
+            rune_gpu::lookup_builtin_dxbc(&alpha_wgsl, "vs").expect("lookup alpha.vs in uber_dx12.dxbc"),
         )
         .expect("load alpha.vs");
     let alpha_fs = device
         .create_shader_dxbc(
             Some("alpha.fs"),
-            &std::fs::read(dxbc_path("alpha.fs.dxbc")).expect("read alpha.fs.dxbc"),
+            rune_gpu::lookup_builtin_dxbc(&alpha_wgsl, "fs").expect("lookup alpha.fs in uber_dx12.dxbc"),
         )
         .expect("load alpha.fs");
     let alpha_pso = device
