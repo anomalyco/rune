@@ -74,15 +74,31 @@ fn hover_key(list_key: &str, id: &str) -> String {
     [list_key, "-hover-", id].concat()
 }
 
+/// Builds an element keyed `{prefix}{id}` on the stack when it fits, avoiding a temporary heap
+/// `String` when `El::key` stores short keys inline.
+#[inline]
+fn keyed_prefixed(prefix: &str, id: &str) -> El {
+    let mut buf = [0u8; 64];
+    let len = prefix.len().saturating_add(id.len());
+    if len <= buf.len() {
+        buf[..prefix.len()].copy_from_slice(prefix.as_bytes());
+        buf[prefix.len()..len].copy_from_slice(id.as_bytes());
+        if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+            return el().key(key);
+        }
+    }
+    el().key([prefix, id].concat())
+}
+
 /// The tab, and while it's torn out of a layered strip, its copy floating over the window: a tab
-/// inside the strip stays inside the strip's clip. `prev`: the id of the tab before it.
+/// inside the strip stays inside the strip's clip. `id` is this tab's id; `prev` is the id of
+/// the tab before it.
 ///
 /// What its hover changes (the wash, the title's fade, the close button, the slot's ground and
 /// the separators either side) is drawn by Rune's hover groups, not from state, so a hover runs
 /// no view.
-pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &Strip, bind: &dyn TabBind, k: &Kit) -> (El, Option<El>) {
+pub(super) fn build(id: &str, item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &Strip, bind: &dyn TabBind, k: &Kit) -> (El, Option<El>) {
     let c = &k.c;
-    let id = item.id.into_owned();
     let vertical = at.width.is_none();
     let tab_lifted = st.drag.dragging() == Some(at.index);
     let group_lifted = at.in_group && at.unit.is_some() && st.drag.dragging_group_unit() == at.unit;
@@ -170,7 +186,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     // What the pointer lays over the slot's ground where the tab has no overlay of its own.
     let hover_overlay = (overlay == Color::TRANSPARENT).then_some(c.hover);
     let look = SlotLook { status, active: at.active, icon_only, hover_overlay, closable, composite, h, width: at.width, touch };
-    if let Some(slot) = status_slot(look, item.close_label, st, bind, &id, k) {
+    if let Some(slot) = status_slot(look, item.close_label, st, bind, id, k) {
         pill = pill.child(slot);
     }
     if let Some(accent) = at.group_accent {
@@ -200,7 +216,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     };
     let shift = st.drag.tab_shift(at.index, at.unit, vertical);
     let reordering = st.drag.gap_open() || st.drag.reordering_or_pressed();
-    let mut slot = el().key(["t-", id.as_str()].concat());
+    let mut slot = keyed_prefixed("t-", id);
     let detail = item.help_detail.as_deref().filter(|d| !d.is_empty());
     match item.help {
         Some(h) if !h.is_empty() => slot = slot.help(h),
@@ -230,7 +246,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         // `:is(:hover, :has(:focus-visible))`: Tab reaching it shows its close button and wash.
         .hover_group_focus()
         // The separator after it hides with it.
-        .hover_group_shared(hover_key(&st.list_key, &id))
+        .hover_group_shared(hover_key(&st.list_key, id))
         .hover_motion(Anim::INSTANT, Anim::INSTANT)
         // Tabs step aside for a drag on the reorder spring; everything else (a drop, a tab opening,
         // closing or moving because another view reordered them) reflows.
@@ -263,7 +279,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     let ghost = if torn && st.layered && !st.drag.handed_off() {
         let w = at.width.or(st.drag.lifted_rect().map(|r| r[2])).unwrap_or_else(|| k.text_size(224.0));
         if group_torn {
-            Some(el().key(["gm-", id.as_str()].concat()).size(w, h).child(pill.clone()).a11y_hidden())
+            Some(el().key(["gm-", id].concat()).size(w, h).child(pill.clone()).a11y_hidden())
         } else {
             let float = el().key([st.list_key.as_str(), "-ghost"].concat()).size(w, h).child(pill.clone()).a11y_hidden();
             // Over the tab's own place, then wherever the pointer takes it.
@@ -278,7 +294,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
     if vertical {
         // The row as drawn, without the half gaps the slot reaches into: what a card beside the
         // tab lines up with, as a web hover card's `right-start` does with its trigger.
-        slot = slot.child(el().key(["t-", id.as_str(), "-pill"].concat()).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
+        slot = slot.child(el().key(["t-", id, "-pill"].concat()).pin(Some(0.0), Some(before), Some(0.0), None).h(h).a11y_hidden());
     }
     if tab_lifted && torn && bind.has_access() {
         // The pill's place, under a key no other strip uses: the floating copy's anchor, and,
@@ -287,7 +303,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         slot = slot.child(bind.bind_torn_anchor(place));
     }
     if let Some(prefix) = &st.matched {
-        slot = slot.matched([prefix.as_str(), "-", id.as_str()].concat()).matched_crop();
+        slot = slot.matched([prefix.as_str(), "-", id].concat()).matched_crop();
     }
     if lifted {
         // It follows the pointer exactly, over its neighbours.
@@ -314,7 +330,7 @@ pub(super) fn build(item: TabItemCore<'_>, at: Place, prev: Option<&str>, st: &S
         let lock = at.width.filter(|_| st.horizontal_lock).unwrap_or(0.0);
         let ratio_lock = st.shrink_ratio.filter(|_| st.horizontal_lock);
         slot = bind.bind_tab(slot, TabBindCtx {
-            id: &id,
+            id,
             lane: at.lane,
             vertical,
             lock,
