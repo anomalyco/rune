@@ -840,6 +840,43 @@ fn delta_diff_workers_bounded_by_zstd_threads() {
     assert!((1..=8).contains(&auto), "unexpected auto workers: {auto}");
 }
 
+#[test]
+fn delta_select_zstdmt_params_scales_and_clamps() {
+    const MIB_U64: u64 = 1024 * 1024;
+    const MIB_U32: u32 = 1024 * 1024;
+    let cases = [
+        (0, 0, 4),
+        (0, 1, 4),
+        (0, 4, 4),
+        (32 * MIB_U64 + 512 * 1024, 1, 11),
+        (32 * MIB_U64 + 512 * 1024, 2, 5),
+        (32 * MIB_U64 + 512 * 1024, 4, 4),
+        (32 * MIB_U64 + 512 * 1024, 5, 4),
+        (128 * MIB_U64, 2, 21),
+        (128 * MIB_U64, 4, 11),
+        (128 * MIB_U64, 5, 9),
+        (128 * MIB_U64, 8, 5),
+        (225 * MIB_U64, 5, 15),
+        (240 * MIB_U64, 5, 16),
+        (443 * MIB_U64, 1, 32),
+        (443 * MIB_U64, 4, 32),
+        (443 * MIB_U64, 5, 30),
+        (443 * MIB_U64, 8, 18),
+        (491 * MIB_U64, 5, 32),
+        (u64::MAX, 0, 32),
+        (u64::MAX, 8, 32),
+        (u64::MAX, u32::MAX, 32),
+    ];
+    for (payload, workers, expected_mib) in cases {
+        let expected_overlap = if expected_mib >= 16 { 7 } else { 8 };
+        assert_eq!(
+            delta::diff::select_zstdmt_params(payload, workers),
+            (expected_mib * MIB_U32, expected_overlap),
+            "payload={payload}, workers={workers}"
+        );
+    }
+}
+
 #[cfg(feature = "fast-diff")]
 #[test]
 fn fast_diff_multi_job_zstdmt_roundtrip_and_single_thread_determinism() {

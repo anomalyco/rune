@@ -32,10 +32,18 @@ const DEFAULT_MIN_PATCH_BYTES: u64 = 4096;
 const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_WORKERS: usize = 8;
 const MAX_BATCH_INPUT_BYTES: u64 = 256 * 1024 * 1024;
-#[cfg(feature = "fast-diff")]
-const ZSTD_MT_OVERLAP_LOG: u32 = 8;
-#[cfg(feature = "fast-diff")]
-const ZSTD_MT_JOB_BYTES: u32 = 4 * 1024 * 1024;
+#[cfg(any(feature = "fast-diff", test))]
+const MIB: u64 = 1024 * 1024;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_JOB_MIN_BYTES: u32 = 4 * 1024 * 1024;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_JOB_MAX_BYTES: u32 = 32 * 1024 * 1024;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_OVERLAP_LARGE_JOB_BYTES: u32 = 16 * 1024 * 1024;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_OVERLAP_LOG_SMALL: u32 = 8;
+#[cfg(any(feature = "fast-diff", test))]
+const ZSTD_MT_OVERLAP_LOG_LARGE: u32 = 7;
 
 #[derive(Clone, Debug)]
 pub struct DiffOptions {
@@ -242,6 +250,42 @@ enum Pending<'a> {
     Patch,
 }
 
+enum FilePlan<'a> {
+    Copy(&'a str),
+    Patch(&'a ScannedFile),
+    Replace,
+}
+
+fn classify_file<'a>(
+    old: &OldIndex<'a>, rel: &'a str, new_file: &ScannedFile, min_patch: u64,
+) -> FilePlan<'a> {
+    let old_same = old.by_path.get(rel).copied();
+    if let Some(src) = old_same
+        .filter(|s| s.sha256 == new_file.sha256)
+        .map(|_| rel)
+        .or_else(|| old.by_sha.get(new_file.sha256.as_str()).copied())
+    {
+        FilePlan::Copy(src)
+    } else if let Some(s) = old_same && new_file.size >= min_patch && s.size >= min_patch {
+        FilePlan::Patch(s)
+    } else {
+        FilePlan::Replace
+    }
+}
+
+#[cfg(feature = "fast-diff")]
+fn estimate_payload_bytes(old: &OldIndex<'_>, new_tree: &ScannedTree, min_patch: u64) -> u64 {
+    let mut total = 0u64;
+    for (rel, entry) in &new_tree.entries {
+        if let ScannedEntry::File(f) = entry
+            && !matches!(classify_file(old, rel.as_str(), f, min_patch), FilePlan::Copy(_))
+        {
+            total = total.saturating_add(f.size);
+        }
+    }
+    total
+}
+
 struct PatchSink<'a, W: Write> {
     encoder: &'a mut W,
     entries: Vec<Entry>,
@@ -261,6 +305,28 @@ pub(crate) fn resolve_diff_workers(zstd_threads: Option<u32>) -> usize {
             usize::try_from(w).unwrap_or(MAX_DIFF_WORKERS)
         })
         .clamp(1, MAX_DIFF_WORKERS)
+}
+
+/// Picks `(job_size_bytes, overlap_log)` for `zstdmt` (8 MiB window), targeting `>= 3` jobs
+/// per worker rounded to 1 MiB and clamped to `4 MiB..=32 MiB`.
+///
+/// Uses `overlap_log = 7` (2 MiB, 6.25-12.5% of job) once `job_size >= 16 MiB` to avoid
+/// redundant `ZSTD_btultra2` overlap work at negligible ratio cost (`+0.023%` vs `overlap_log = 9`),
+/// and `overlap_log = 8` (4 MiB) on smaller payloads so `4 MiB` jobs stay bit-identical.
+#[cfg(any(feature = "fast-diff", test))]
+pub(crate) fn select_zstdmt_params(est_payload_bytes: u64, workers: u32) -> (u32, u32) {
+    let raw = est_payload_bytes / u64::from(workers.max(1)).saturating_mul(3);
+    let rounded = (raw.saturating_add(MIB / 2) / MIB).saturating_mul(MIB);
+    let job = u32::try_from(
+        rounded.clamp(u64::from(ZSTD_MT_JOB_MIN_BYTES), u64::from(ZSTD_MT_JOB_MAX_BYTES)),
+    )
+    .unwrap_or(ZSTD_MT_JOB_MAX_BYTES);
+    let overlap = if job >= ZSTD_MT_OVERLAP_LARGE_JOB_BYTES {
+        ZSTD_MT_OVERLAP_LOG_LARGE
+    } else {
+        ZSTD_MT_OVERLAP_LOG_SMALL
+    };
+    (job, overlap)
 }
 
 pub fn create_patch(
@@ -336,6 +402,8 @@ fn build_patch_files(
     let payload_file =
         File::create(tmp_payload).map_err(|e| format!("could not create temp payload: {e}"))?;
     #[cfg(feature = "fast-diff")]
+    let est_payload_bytes = estimate_payload_bytes(old, new_tree, opts.min_patch_bytes);
+    #[cfg(feature = "fast-diff")]
     let mut encoder = {
         let mut enc = zstd::stream::write::Encoder::new(
             BufWriter::with_capacity(IO_BUF_BYTES, payload_file),
@@ -346,27 +414,29 @@ fn build_patch_files(
             .map_err(|e| format!("could not set zstd window_log: {e}"))?;
         enc.include_checksum(true)
             .map_err(|e| format!("could not enable zstd checksum: {e}"))?;
-        let mt_enabled = match opts.zstd_threads {
+        let mt_workers = match opts.zstd_threads {
             Some(workers) if workers > 1 => {
                 enc.multithread(workers)
                     .map_err(|e| format!("could not enable {workers} zstd threads: {e}"))?;
-                true
+                workers
             }
-            Some(_) => false,
+            Some(_) => 0,
             None => {
-                let workers = u32::try_from(default_diff_workers()).unwrap_or(1);
-                workers > 1 && enc.multithread(workers).is_ok()
+                let w = u32::try_from(default_diff_workers()).unwrap_or(1);
+                if w > 1 && enc.multithread(w).is_ok() { w } else { 0 }
             }
         };
-        if mt_enabled {
-            // With `DIFF_WINDOW_LOG = 23` (8 MiB), `zstdmt` defaults to a 32 MiB job size
-            // (`1 << max(20, windowLog + 2)`), starving workers on smaller delta payloads.
-            // Level 19 (`ZSTD_btultra2`) also defaults to `overlapLog = 9` (full 8 MiB
-            // window), and libzstd clamps `jobSize >= overlapSize`; lowering `OverlapSizeLog`
-            // to `8` (4 MiB) before setting `JobSize` keeps 4 MiB jobs from clamping to 8 MiB.
-            enc.set_parameter(CParameter::OverlapSizeLog(ZSTD_MT_OVERLAP_LOG))
+        if mt_workers > 1 {
+            let (job_size, overlap_log) = select_zstdmt_params(est_payload_bytes, mt_workers);
+            // At `DIFF_WINDOW_LOG = 23` (8 MiB), unconditional 4 MiB jobs on 384-491 MB bundles
+            // cause 1.60x `ZSTD_btultra2` overlap amplification ((4 + 4) / 4 vs (32 + 8) / 32) and
+            // shrink `zstdmt`'s async queue from ~160 MiB to ~20 MiB, stalling `bidiff` on
+            // `write_all`. Scale `JobSize` up to 32 MiB while keeping 4 MiB for small payloads,
+            // and set `OverlapSizeLog` before `JobSize` so libzstd never clamps `job_size < 8 MiB`
+            // up to the default 8 MiB overlap.
+            enc.set_parameter(CParameter::OverlapSizeLog(overlap_log))
                 .map_err(|e| format!("could not set zstd overlap log: {e}"))?;
-            enc.set_parameter(CParameter::JobSize(ZSTD_MT_JOB_BYTES))
+            enc.set_parameter(CParameter::JobSize(job_size))
                 .map_err(|e| format!("could not set zstd job size: {e}"))?;
         }
         enc
@@ -400,36 +470,27 @@ fn build_patch_files(
         match scanned {
             ScannedEntry::Symlink(target) => pending.push(Pending::Symlink(rel, target)),
             ScannedEntry::File(new_file) => {
-                let copy_source = old
-                    .by_path
-                    .get(rel.as_str())
-                    .filter(|old_same| old_same.sha256 == new_file.sha256)
-                    .map(|_| rel.as_str())
-                    .or_else(|| old.by_sha.get(new_file.sha256.as_str()).copied());
-                if let Some(source) = copy_source {
-                    pending.push(Pending::Copy(rel, source, new_file));
-                } else if let Some(&old_same) = old.by_path.get(rel.as_str())
-                    && new_file.size >= opts.min_patch_bytes
-                    && old_same.size >= opts.min_patch_bytes
-                {
-                    let pair = old_same.size.saturating_add(new_file.size);
-                    if !cands.is_empty() && bytes.saturating_add(pair) > MAX_BATCH_INPUT_BYTES {
-                        flush_batch(
-                            &mut pending, &mut cands, &mut bytes,
-                            diff_params, max_workers, &mut sink,
-                        )?;
+                match classify_file(old, rel.as_str(), new_file, opts.min_patch_bytes) {
+                    FilePlan::Copy(source) => pending.push(Pending::Copy(rel, source, new_file)),
+                    FilePlan::Patch(old_same) => {
+                        let pair = old_same.size.saturating_add(new_file.size);
+                        if !cands.is_empty() && bytes.saturating_add(pair) > MAX_BATCH_INPUT_BYTES {
+                            flush_batch(
+                                &mut pending, &mut cands, &mut bytes,
+                                diff_params, max_workers, &mut sink,
+                            )?;
+                        }
+                        cands.push((rel.as_str(), old_same, new_file));
+                        pending.push(Pending::Patch);
+                        bytes = bytes.saturating_add(pair);
+                        if max_workers <= 1 || bytes >= MAX_BATCH_INPUT_BYTES {
+                            flush_batch(
+                                &mut pending, &mut cands, &mut bytes,
+                                diff_params, max_workers, &mut sink,
+                            )?;
+                        }
                     }
-                    cands.push((rel.as_str(), old_same, new_file));
-                    pending.push(Pending::Patch);
-                    bytes = bytes.saturating_add(pair);
-                    if max_workers <= 1 || bytes >= MAX_BATCH_INPUT_BYTES {
-                        flush_batch(
-                            &mut pending, &mut cands, &mut bytes,
-                            diff_params, max_workers, &mut sink,
-                        )?;
-                    }
-                } else {
-                    pending.push(Pending::Replace(rel, new_file));
+                    FilePlan::Replace => pending.push(Pending::Replace(rel, new_file)),
                 }
             }
         }
