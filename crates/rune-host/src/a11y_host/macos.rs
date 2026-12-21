@@ -20,11 +20,12 @@
     app::workspace_at_active() || app::app_ax_active()
 }
 
-/// Whether macOS reports an active screen reader (`NSWorkspace` VoiceOver or Switch Control, or
-/// `AXEnhancedUserInterface`). Returns `false` when only `AXManualAccessibility` is set.
+/// Whether macOS reports an active screen reader (`NSWorkspace.isVoiceOverEnabled`).
+/// Returns `false` for Switch Control, `AXEnhancedUserInterface`, or `AXManualAccessibility`
+/// alone.
 #[cfg(all(feature = "accessibility", target_os = "macos"))]
 #[doc(hidden)] pub fn screen_reader_active() -> bool {
-    app::workspace_at_active() || app::enhanced_ui_active()
+    app::voiceover_active()
 }
 
 #[cfg(all(feature = "accessibility", target_os = "macos"))]

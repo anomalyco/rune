@@ -647,9 +647,9 @@ impl Tx {
         self.assistive
     }
 
-    /// Cached OS screen-reader state (VoiceOver / Switch Control / `AXEnhancedUserInterface` on
-    /// macOS, `SPI_GETSCREENREADER` on Windows, AT-SPI `ScreenReaderEnabled` on Linux). Unlike
-    /// [`Self::assistive_technology`], `AXManualAccessibility`-only tools, `wasm32`, and
+    /// Cached OS screen-reader state (VoiceOver on macOS, `SPI_GETSCREENREADER` on Windows,
+    /// AT-SPI `ScreenReaderEnabled` on Linux). Unlike [`Self::assistive_technology`], Switch
+    /// Control, `AXEnhancedUserInterface` / `AXManualAccessibility`-only tools, `wasm32`, and
     /// `Tx::default()` return `false`. Use `Runtime::set_system_screen_reader` in headless tests,
     /// and see [`Cx::system_screen_reader`](crate::Cx::system_screen_reader) for the view signal
     /// and reader-mode pattern.

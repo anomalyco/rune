@@ -251,35 +251,37 @@ fn ns_application_hook_toggles_manual_and_enhanced_and_activates_links() {
         assert!(link_c.service(&mut rt_c, "WinC").is_some());
 
         // Setting AXEnhancedUserInterface = YES while AXManualAccessibility is active forwards
-        // to base, enables screen-reader mode, and wakes registered windows so covered dirty
-        // windows arm their 1 Hz refresh without re-activating or deactivating the tree.
+        // to base without enabling screen-reader mode or emitting an extra wake.
         assert!(!registry.screen_reader_active());
         set_bool_attr(&obj, ns_string!("AXEnhancedUserInterface"), true);
         assert!(read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
-        assert!(registry.screen_reader_active());
+        assert!(registry.is_active());
+        assert!(!registry.screen_reader_active());
         assert_eq!(BASE_ENHANCED_SET_CALLS.load(Ordering::SeqCst), 1);
-        assert_eq!(wakes_a.load(Ordering::SeqCst), 2);
-        assert_eq!(wakes_b.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 1);
         assert!(link_a.service(&mut rt_a, "WinA").is_none());
         assert!(rt_a.core().a11y_active());
 
-        // Clearing AXManualAccessibility while AXEnhancedUserInterface is still YES keeps tree
-        // and screen-reader mode active without an extra wake.
+        // Clearing AXManualAccessibility while AXEnhancedUserInterface is still YES keeps the
+        // tree active (still without enabling screen-reader mode) and emits no extra wake.
         set_bool_attr(&obj, ns_string!("AXManualAccessibility"), false);
         assert!(!read_bool_attr(&obj, ns_string!("AXManualAccessibility")));
         assert!(read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
-        assert!(registry.screen_reader_active());
-        assert_eq!(wakes_a.load(Ordering::SeqCst), 2);
-        assert_eq!(wakes_b.load(Ordering::SeqCst), 2);
+        assert!(registry.is_active());
+        assert!(!registry.screen_reader_active());
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 1);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 1);
         assert!(rt_a.core().a11y_active());
 
         // Clearing AXEnhancedUserInterface too deactivates all unpinned windows.
         set_bool_attr(&obj, ns_string!("AXEnhancedUserInterface"), false);
         assert!(!read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
+        assert!(!registry.is_active());
         assert!(!registry.screen_reader_active());
         assert_eq!(BASE_ENHANCED_SET_CALLS.load(Ordering::SeqCst), 2);
-        assert_eq!(wakes_a.load(Ordering::SeqCst), 3);
-        assert_eq!(wakes_b.load(Ordering::SeqCst), 3);
+        assert_eq!(wakes_a.load(Ordering::SeqCst), 2);
+        assert_eq!(wakes_b.load(Ordering::SeqCst), 2);
         assert!(link_a.service(&mut rt_a, "WinA").is_none());
         assert!(link_b.service(&mut rt_b, "WinB").is_none());
         assert!(!rt_a.core().a11y_active());
@@ -341,11 +343,16 @@ fn direct_view_activation_and_workspace_at_guard_deactivation() {
         assert!(!read_bool_attr(&obj, ns_string!("AXEnhancedUserInterface")));
         assert!(link_plain.service(&mut rt_plain, "Plain").is_none());
         assert!(rt_plain.core().a11y_active(), "workspace AT must defer deactivation");
+        registry.workspace_changed(true, false);
+        assert!(registry.is_active());
+        assert!(!registry.screen_reader_active(), "Switch Control alone must not set screen reader");
 
         WORKSPACE_AT.store(false, Ordering::SeqCst);
-        registry.workspace_changed(false);
+        registry.workspace_changed(false, false);
         assert!(link_plain.service(&mut rt_plain, "Plain").is_none());
         assert!(!rt_plain.core().a11y_active(), "clearing workspace AT must finish deactivation");
+        assert!(!registry.screen_reader_active());
+        let _ = voiceover_active();
     });
 }
 
@@ -401,6 +408,7 @@ fn nil_and_non_bool_values_and_kvo_and_preexisting_seeding_are_safe() {
         unsafe { install_on_object(&seeded_obj, Arc::clone(&seeded_registry), never_workspace_at) };
         assert!(read_bool_attr(&seeded_obj, ns_string!("AXEnhancedUserInterface")));
         assert!(seeded_registry.is_active());
+        assert!(!seeded_registry.screen_reader_active());
 
         // Nil clears the attribute cleanly; plain NSObject (no boolValue) is ignored safely.
         let plain_obj = NSObject::new();
