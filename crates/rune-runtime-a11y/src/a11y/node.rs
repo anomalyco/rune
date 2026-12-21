@@ -210,7 +210,7 @@ fn role_with_text(
     let has_role = if n.role() == "group" {
         n.explicit_group() || !matches!(resolved, Role::Group | Role::ScrollView)
     } else {
-        n.input.is_some() || roles::spec(n.role()).is_some()
+        n.input.is_some() || roles::index(n.role()).is_some()
     };
     has_role.then_some(desc)
 }

@@ -164,10 +164,8 @@ fn eager_row_kind(el: &El) -> EagerRowKind {
     {
         return EagerRowKind::None;
     }
-    let Some(spec) = crate::a11y::roles::spec(el.role_name()) else {
-        return EagerRowKind::None;
-    };
-    let crate::a11y::roles::AkRole::Fixed(role) = spec.ak else {
+    let Some(crate::a11y::roles::AkRole::Fixed(role)) = crate::a11y::roles::ak_role(el.role_name())
+    else {
         return EagerRowKind::None;
     };
     if role == crate::a11y::Role::Row {

@@ -150,7 +150,7 @@ impl RoleTag {
         if self.0 == Self::EXPLICIT_GROUP.0 {
             return Some("group");
         }
-        crate::a11y::roles::ROLES.get(self.0 as usize).map(|r| r.name)
+        crate::a11y::roles::name_at(self.0)
     }
 }
 
