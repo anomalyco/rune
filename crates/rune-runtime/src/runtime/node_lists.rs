@@ -597,11 +597,17 @@ impl types::TreeState {
     /// doesn't hold has no node: every node's id comes from it, and it forgets a path only once
     /// no node has its id. An index that misses (mid-commit, when it already describes the next
     /// tree) falls back to the scan.
+    #[inline]
     #[doc(hidden)] pub fn find_path(
         &self,
         path: &str,
         keep: impl Fn(usize) -> bool,
     ) -> Option<usize> {
+        self.find_path_dyn(path, &keep)
+    }
+
+    #[inline(never)]
+    fn find_path_dyn(&self, path: &str, keep: &dyn Fn(usize) -> bool) -> Option<usize> {
         let scan = || {
             self.nodes
                 .iter()
