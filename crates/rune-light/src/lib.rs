@@ -501,7 +501,7 @@ impl LightRenderer {
             cache: None,
         });
 
-        let noop_pipe = compute(device, "light ts marker", &module(device, "noop", wgsl::NOOP), "noop", &[]);
+        let noop_pipe = compute(device, "light ts marker", &module(device, "noop", "@compute @workgroup_size(1) fn noop() {}"), "noop", &[]);
         let gbuf_bg = bind(device, &gbuf_bgl, [frame.as_entire_binding(), prims.as_entire_binding()]);
         let gi_bg0 = bind(device, &gi_bgl0, [frame.as_entire_binding()]);
         let black = texture(device, "light black", 1, 1, 1, rune_gpu::TextureFormat::Rgba16Float, rune_gpu::TextureUsages::TEXTURE_BINDING | rune_gpu::TextureUsages::COPY_DST);
