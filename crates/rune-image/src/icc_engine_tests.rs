@@ -617,6 +617,14 @@ fn inverse_trc_lut_matches_bisection_and_deduplicates_rgb_channels() {
     assert_eq!((id_inv[0], id_inv[4095]), (0.0, 1.0));
     let g22_inv = build_inverse_trc_lut(&ToneCurve::Gamma(2.2));
     assert_eq!((g22_inv[0], g22_inv[4095]), (0.0, 1.0));
+    let g_tiny = ToneCurve::Gamma(1e-12);
+    let g_tiny_inv = build_inverse_trc_lut(&g_tiny);
+    let g_tiny_ref = ref_inverse_trc_lut(&g_tiny);
+    assert_eq!(g_tiny_inv[0].to_bits(), 0x3300_0000);
+    assert!(
+        g_tiny_inv.iter().zip(g_tiny_ref.iter()).all(|(g, e)| g.to_bits() == e.to_bits()),
+        "under-resolved Gamma(1e-12) must match 24-step bisection bit-for-bit",
+    );
 
     // Bitwise `same_curve` distinguishes `-0.0` vs `+0.0`, distinct NaN payloads, and variants.
     assert!(ToneCurve::Identity.same_curve(&ToneCurve::Identity));
@@ -698,12 +706,14 @@ fn inverse_trc_lut_matches_bisection_and_deduplicates_rgb_channels() {
     mft2[48..50].copy_from_slice(&3u16.to_be_bytes());
     mft2[50..52].copy_from_slice(&4u16.to_be_bytes());
     for i in 0u16..(3 * 3 + 24 + 3 * 4) {
-        mft2.extend_from_slice(&(i.wrapping_mul(1031)).to_be_bytes());
+        let sample = if i == 9 { 257 } else { i.wrapping_mul(1031) };
+        mft2.extend_from_slice(&sample.to_be_bytes());
     }
     let p2 = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2)])).unwrap();
     let a2b2 = p2.a2b0.unwrap();
     let c2 = a2b2.clut.as_ref().unwrap().data.as_slice();
     assert_eq!(c2.len(), 24);
+    assert_eq!(c2[0].to_bits(), 0x3b80_8080);
     assert_eq!(c2[5].to_bits(), (f32::from(14u16.wrapping_mul(1031)) * (1.0 / 65535.0)).to_bits());
     assert!(matches!(&a2b2.b_curves.as_ref().unwrap()[0], ToneCurve::Lut(v) if v.len() == 4));
     let p2_trunc = parse_profile(&assemble_icc(b"RGB ", b"XYZ ", &[(b"A2B0", &mft2[..mft2.len() - 1])])).unwrap();

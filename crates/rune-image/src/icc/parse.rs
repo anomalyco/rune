@@ -118,7 +118,10 @@ impl ToneCurve {
                 Self::Parametric { kind: ka, params: pa },
                 Self::Parametric { kind: kb, params: pb },
             ) => ka == kb && pa.iter().zip(pb.iter()).all(|(x, y)| x.to_bits() == y.to_bits()),
-            (Self::Identity | Self::Gamma(_) | Self::Lut(_) | Self::Parametric { .. }, _) => false,
+            (Self::Identity, Self::Gamma(_) | Self::Lut(_) | Self::Parametric { .. })
+            | (Self::Gamma(_), Self::Identity | Self::Lut(_) | Self::Parametric { .. })
+            | (Self::Lut(_), Self::Identity | Self::Gamma(_) | Self::Parametric { .. })
+            | (Self::Parametric { .. }, Self::Identity | Self::Gamma(_) | Self::Lut(_)) => false,
         }
     }
 }

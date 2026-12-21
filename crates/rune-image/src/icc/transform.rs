@@ -165,11 +165,11 @@ fn build_u8_trc_lut(curve: &ToneCurve) -> [f32; 256] {
     std::array::from_fn(|i| curve.eval(i as f64 / 255.0) as f32)
 }
 
-/// Returns `true` when `curve` is provably finite and monotonically non-decreasing on `[0.0, 1.0]`.
+/// Returns `true` when `curve` is a `Lut` or `Parametric` curve that is provably finite and
+/// monotonically non-decreasing on `[0.0, 1.0]`.
 fn is_monotonic_ascending(curve: &ToneCurve) -> bool {
     match curve {
-        ToneCurve::Identity => true,
-        ToneCurve::Gamma(g) => g.is_finite() && *g >= 0.0,
+        ToneCurve::Identity | ToneCurve::Gamma(_) => false,
         ToneCurve::Lut(table) => {
             table.windows(2).all(|w| w[0] <= w[1])
                 && table.first().is_none_or(|&v| v >= 0.0)
@@ -213,8 +213,9 @@ fn is_monotonic_ascending(curve: &ToneCurve) -> bool {
 /// Builds a 4096-entry inverse tone curve LUT for a forward `ToneCurve`.
 ///
 /// Uses closed-form evaluation for `Identity` and well-conditioned positive `Gamma`, warm-started
-/// bracketed bisection (`<= 2^-24` interval width) for provably monotonic ascending curves, and
-/// full-range 24-step bisection otherwise (flat, descending, non-monotonic, or `NaN` curves).
+/// bracketed bisection (`<= 2^-24` interval width) for provably monotonic ascending `Lut` and
+/// `Parametric` curves, and full-range 24-step bisection otherwise (flat, descending,
+/// non-monotonic, or `NaN` curves, plus under-resolved `Gamma`).
 pub(crate) fn build_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
     const N: usize = 4096;
     const DENOM: f64 = (N - 1) as f64;
@@ -243,7 +244,12 @@ pub(crate) fn build_inverse_trc_lut(curve: &ToneCurve) -> Vec<f32> {
     let mut inv = Vec::with_capacity(N);
     let y0 = curve.eval(0.0);
     let y1 = curve.eval(1.0);
-    if y0.is_finite() && y1.is_finite() && y1 > y0 && is_monotonic_ascending(curve) {
+    if matches!(curve, ToneCurve::Lut(_) | ToneCurve::Parametric { .. })
+        && y0.is_finite()
+        && y1.is_finite()
+        && y1 > y0
+        && is_monotonic_ascending(curve)
+    {
         let mut prev_lo = 0.0f64;
         let mut prev_x = 0.0f64;
         let mut prev_dx = 4.0 / DENOM;
