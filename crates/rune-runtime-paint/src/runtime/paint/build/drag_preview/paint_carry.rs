@@ -18,6 +18,7 @@ struct SavedKeep {
 struct SavedFast {
     had_painted_loop: bool,
     node_unshiftable_shape: bool,
+    node_clip_culled_shape: bool,
     retained_unquantized_tri: bool,
     retained_unshiftable_shape: bool,
     had_unkeepable_image: bool,
@@ -193,6 +194,7 @@ impl Drop for PaintCarry<'_> {
                 let f = paint.fast.or_insert();
                 f.had_painted_loop = saved.had_painted_loop;
                 f.node_unshiftable_shape = saved.node_unshiftable_shape;
+                f.node_clip_culled_shape = saved.node_clip_culled_shape;
                 f.retained_unquantized_tri = saved.retained_unquantized_tri;
                 f.retained_unshiftable_shape = saved.retained_unshiftable_shape;
                 f.had_unkeepable_image = saved.had_unkeepable_image;
@@ -200,6 +202,7 @@ impl Drop for PaintCarry<'_> {
             } else if let Some(f) = paint.fast.get_mut() {
                 f.had_painted_loop = false;
                 f.node_unshiftable_shape = false;
+                f.node_clip_culled_shape = false;
                 f.retained_unquantized_tri = false;
                 f.retained_unshiftable_shape = false;
                 f.had_unkeepable_image = false;
@@ -241,6 +244,7 @@ impl PaintBuildDragPreviewPaintCarryCoreExt for RuntimeCore {
             self.paint.fast.get_mut().map(|f| SavedFast {
                 had_painted_loop: f.had_painted_loop,
                 node_unshiftable_shape: f.node_unshiftable_shape,
+                node_clip_culled_shape: f.node_clip_culled_shape,
                 retained_unquantized_tri: f.retained_unquantized_tri,
                 retained_unshiftable_shape: f.retained_unshiftable_shape,
                 had_unkeepable_image: f.had_unkeepable_image,

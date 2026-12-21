@@ -33,8 +33,8 @@ pub const MAX_MITER_LIMIT: f32 = 1_024.0;
 pub const MAX_STROKE_DASH_ARRAY: usize = 64;
 /// Maximum finite magnitude accepted for dash lengths and offsets.
 pub const MAX_STROKE_DASH_VALUE: f32 = 1_048_576.0;
-/// Maximum dash pieces emitted for a single stroked polyline before falling back to solid.
-pub const MAX_STROKE_DASH_SEGMENTS: usize = 2_048;
+/// Maximum visible dash pieces emitted for a single stroked polyline before falling back to solid.
+pub const MAX_STROKE_DASH_SEGMENTS: usize = 8_192;
 /// Maximum bounding-box span accepted by CPU stroke expansion to keep triangulation accurate.
 pub const MAX_STROKE_SPAN: f32 = 262_144.0;
 /// Maximum stroke width accepted by CPU stroke expansion.
@@ -283,7 +283,24 @@ pub fn expand_stroke_into(
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) {
-    expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris);
+    expand_stroke_clipped_into(points, closed, width, style, out_verts, out_tris, None);
+}
+
+/// Like [`expand_stroke_into`], but when `local_clip` is `Some([x0, y0, x1, y1])`, culls dashed
+/// pieces outside the padded clip rectangle in `O(1)` per off-screen span while preserving exact
+/// unclipped dash phase and endpoints. Returns `true` when any dashed piece was culled.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_stroke_clipped_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    style: &StrokeStyle,
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+    local_clip: Option<[f32; 4]>,
+) -> bool {
+    expand_stroke_into_impl(points, closed, width, style, out_verts, out_tris, local_clip).1
 }
 
 /// Splits an opaque dashed `Butt`/`Round` polyline into straight `KIND_SEGMENT` endpoints and
@@ -307,9 +324,34 @@ pub fn expand_opaque_dashed_stroke_into(
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
 ) -> bool {
+    expand_opaque_dashed_stroke_clipped_into(
+        points, closed, width, cap, join, miter_limit, dash_array, dash_offset, on_segment,
+        out_verts, out_tris, None,
+    )
+    .0
+}
+
+/// Like [`expand_opaque_dashed_stroke_into`], culling dashes outside padded `local_clip` while
+/// preserving exact unclipped phase and endpoints. Returns `(ok, clip_culled)`.
+#[doc(hidden)]
+#[allow(clippy::too_many_arguments)]
+pub fn expand_opaque_dashed_stroke_clipped_into(
+    points: &[[f32; 2]],
+    closed: bool,
+    width: f32,
+    cap: LineCap,
+    join: LineJoin,
+    miter_limit: f32,
+    dash_array: &[f32],
+    dash_offset: f32,
+    on_segment: impl FnMut([f32; 2], [f32; 2]),
+    out_verts: &mut Vec<[f32; 2]>,
+    out_tris: &mut Vec<([usize; 3], u32)>,
+    local_clip: Option<[f32; 4]>,
+) -> (bool, bool) {
     expand_opaque_dashed_stroke_into_impl(
         points, closed, width, cap, join, miter_limit, dash_array, dash_offset, on_segment,
-        out_verts, out_tris,
+        out_verts, out_tris, local_clip,
     )
 }
 
@@ -347,7 +389,7 @@ pub(crate) fn expand_stroke_with_stats(
 ) -> (Vec<[f32; 2]>, Vec<([usize; 3], u32)>, ExpandMode) {
     let mut verts = Vec::new();
     let mut tris = Vec::new();
-    let mode = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris);
+    let (mode, _) = expand_stroke_into_impl(points, closed, width, style, &mut verts, &mut tris, None);
     (verts, tris, mode)
 }
 

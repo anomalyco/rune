@@ -25,7 +25,8 @@ pub(crate) enum ExpandMode {
     Planar,
 }
 
-/// Core stroke expansion implementation.
+/// Core stroke expansion implementation. Returns `(mode, clip_culled)`.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn expand_stroke_into_impl(
     points: &[[f32; 2]],
     closed: bool,
@@ -33,17 +34,18 @@ pub(super) fn expand_stroke_into_impl(
     style: &StrokeStyle,
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
-) -> ExpandMode {
+    local_clip: Option<[f32; 4]>,
+) -> (ExpandMode, bool) {
     out_verts.clear();
     out_tris.clear();
     if points.len() < 2 || !width.is_finite() || width <= 0.0 || width > MAX_STROKE_WIDTH {
-        return ExpandMode::Planar;
+        return (ExpandMode::Planar, false);
     }
     let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
     let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
     for &[x, y] in points {
         if !x.is_finite() || !y.is_finite() || x.abs() > MAX_STROKE_COORD || y.abs() > MAX_STROKE_COORD {
-            return ExpandMode::Planar;
+            return (ExpandMode::Planar, false);
         }
         let (fx, fy) = (f64::from(x), f64::from(y));
         min_x = min_x.min(fx);
@@ -53,19 +55,14 @@ pub(super) fn expand_stroke_into_impl(
     }
     let span = (max_x - min_x).max(max_y - min_y);
     if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
-        return ExpandMode::Planar;
+        return (ExpandMode::Planar, false);
     }
-    // Re-center in `f64` around the bounding-box midpoint so downstream `f32` triangulation keeps
-    // full mantissa precision even when strokes sit far from the origin.
+    // Re-center in `f64` around the unclipped bounding-box midpoint so downstream `f32` rounding
+    // stays identical whether or not off-screen dashes are culled.
     let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
     let hw = f64::from(width) * 0.5;
     let miter_limit = f64::from(style.miter_limit.clamp(1.0, MAX_MITER_LIMIT));
-    let pad_scale = match style.join {
-        LineJoin::Miter => miter_limit.max(SQRT_2),
-        LineJoin::Round | LineJoin::Bevel => {
-            if style.cap == LineCap::Square { SQRT_2 } else { 1.0 }
-        }
-    };
+    let pad_scale = clip_pad_scale(style.cap, style.join, miter_limit);
     let max_abs_world =
         min_x.abs().max(max_x.abs()).max(min_y.abs()).max(max_y.abs()) + hw * pad_scale;
     let coord_ulp = f32_ulp_at(max_abs_world);
@@ -77,15 +74,19 @@ pub(super) fn expand_stroke_into_impl(
             scratch.local.push([f64::from(x) - anchor[0], f64::from(y) - anchor[1]]);
         }
 
+        let mut clipped_any = false;
         let dashed = if style.dash_array.is_empty() {
             DashOutcome::Solid
         } else {
+            let padded_clip =
+                recenter_padded_clip(local_clip, [min_x, min_y, max_x, max_y], anchor, hw * pad_scale + 4.0);
             dash_polyline_into(
-                &scratch.local, closed, &style.dash_array, style.dash_offset, style.cap, &mut scratch.dash,
+                &scratch.local, closed, &style.dash_array, style.dash_offset, style.cap,
+                padded_clip, &mut clipped_any, &mut scratch.dash,
             )
         };
 
-        match dashed {
+        let mode = match dashed {
             DashOutcome::Empty => ExpandMode::Planar,
             DashOutcome::Solid => expand_single_piece_into(
                 &scratch.local, closed, [1.0, 0.0], anchor, hw, style.cap, style.join, miter_limit,
@@ -96,11 +97,12 @@ pub(super) fn expand_stroke_into_impl(
                 if scratch.dash.pieces.len() == 1 {
                     let p = scratch.dash.pieces[0];
                     let pts = &scratch.dash.pts[p.start as usize..(p.start + p.len) as usize];
-                    return expand_single_piece_into(
+                    let mode = expand_single_piece_into(
                         pts, p.closed, p.dot_dir, anchor, hw, style.cap, style.join, miter_limit,
                         &mut scratch.ribbon, out_verts, out_tris,
                     )
                     .unwrap_or(ExpandMode::Planar);
+                    return (mode, clipped_any);
                 }
 
                 // Conservative bound for every piece's expanded silhouette so disjoint dashes stay
@@ -171,7 +173,7 @@ pub(super) fn expand_stroke_into_impl(
                         continue;
                     }
                     if !triangulate_snapped_contours(raw.as_slice(), anchor, out_verts, out_tris) {
-                        return ExpandMode::Planar;
+                        return (ExpandMode::Planar, clipped_any);
                     }
                 }
                 if all_direct {
@@ -182,8 +184,52 @@ pub(super) fn expand_stroke_into_impl(
                     ExpandMode::Planar
                 }
             }
-        }
+        };
+        (mode, clipped_any)
     })
+}
+
+#[inline]
+fn clip_pad_scale(cap: LineCap, join: LineJoin, miter_limit: f64) -> f64 {
+    match join {
+        LineJoin::Miter => miter_limit.max(SQRT_2),
+        LineJoin::Round | LineJoin::Bevel => {
+            if cap == LineCap::Square { SQRT_2 } else { 1.0 }
+        }
+    }
+}
+
+/// Recenters and pads `local_clip` around `anchor`. Returns `None` when the clip is absent,
+/// non-finite, or already encloses the padded unclipped polyline `bbox` (fast unclipped path).
+/// Preserves empty/inverted clips as an empty rectangle so off-screen dashed strokes emit nothing.
+fn recenter_padded_clip(
+    local_clip: Option<[f32; 4]>,
+    bbox: [f64; 4],
+    anchor: [f64; 2],
+    clip_pad: f64,
+) -> Option<[f64; 4]> {
+    let lc = local_clip?;
+    let (cx0, cy0, cx1, cy1) = (f64::from(lc[0]), f64::from(lc[1]), f64::from(lc[2]), f64::from(lc[3]));
+    if !cx0.is_finite() || !cy0.is_finite() || !cx1.is_finite() || !cy1.is_finite() || !clip_pad.is_finite() {
+        return None;
+    }
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return Some([0.0, 0.0, 0.0, 0.0]);
+    }
+    if bbox[0] - clip_pad >= cx0
+        && bbox[1] - clip_pad >= cy0
+        && bbox[2] + clip_pad <= cx1
+        && bbox[3] + clip_pad <= cy1
+    {
+        return None;
+    }
+    let rect = [
+        cx0 - clip_pad - anchor[0],
+        cy0 - clip_pad - anchor[1],
+        cx1 + clip_pad - anchor[0],
+        cy1 + clip_pad - anchor[1],
+    ];
+    rect.iter().all(|v| v.is_finite()).then_some(rect)
 }
 
 /// Expands one dash or solid piece via direct ribbon, localized hybrid patching, or snapped
@@ -293,9 +339,9 @@ fn polyline_is_zero_length(pts: &[[f64; 2]], closed: bool) -> bool {
 /// and direct ribbon expansion; complex folding or self-crossing corner pieces may still allocate
 /// inside the hybrid/contour fallback.
 ///
-/// Returns `false` when an open 2-point segment fell back to solid (invalid pattern or
-/// `MAX_STROKE_DASH_SEGMENTS` cap), so the caller can truncate any segments emitted so far and
-/// emit the single solid segment instead.
+/// Returns `(ok, clip_culled)` where `ok` is `false` when an open 2-point segment fell back to
+/// solid (invalid pattern or `MAX_STROKE_DASH_SEGMENTS` cap), so the caller can truncate any
+/// segments emitted so far and emit the single solid segment instead.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn expand_opaque_dashed_stroke_into_impl(
     points: &[[f32; 2]],
@@ -309,7 +355,8 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
     mut on_segment: impl FnMut([f32; 2], [f32; 2]),
     out_verts: &mut Vec<[f32; 2]>,
     out_tris: &mut Vec<([usize; 3], u32)>,
-) -> bool {
+    local_clip: Option<[f32; 4]>,
+) -> (bool, bool) {
     out_verts.clear();
     out_tris.clear();
     if points.len() < 2
@@ -318,7 +365,7 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
         || width <= 0.0
         || width > MAX_STROKE_WIDTH
     {
-        return true;
+        return (true, false);
     }
 
     // Zero-scratch hot path for open 2-point straight lines: no corners, no wrap-around, no TLS.
@@ -333,17 +380,26 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
             || p1[0].abs() > MAX_STROKE_COORD
             || p1[1].abs() > MAX_STROKE_COORD
         {
-            return true;
+            return (true, false);
         }
         let (x0, y0) = (f64::from(p0[0]), f64::from(p0[1]));
         let (x1, y1) = (f64::from(p1[0]), f64::from(p1[1]));
-        let span = (x0.max(x1) - x0.min(x1)).max(y0.max(y1) - y0.min(y1));
+        let (min_x, max_x) = (x0.min(x1), x0.max(x1));
+        let (min_y, max_y) = (y0.min(y1), y0.max(y1));
+        let span = (max_x - min_x).max(max_y - min_y);
         if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
-            return true;
+            return (true, false);
         }
-        return match dash_straight_segment(p0, p1, dash_array, dash_offset, cap, &mut on_segment) {
-            DashStraightOutcome::Done => true,
-            DashStraightOutcome::Solid => false,
+        let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
+        let padded_clip = recenter_padded_clip(
+            local_clip, [min_x, min_y, max_x, max_y], anchor, f64::from(width) * 0.5 + 4.0,
+        );
+        let mut clipped_any = false;
+        return match dash_straight_segment(
+            p0, p1, dash_array, dash_offset, cap, padded_clip, &mut clipped_any, &mut on_segment,
+        ) {
+            DashStraightOutcome::Done => (true, clipped_any),
+            DashStraightOutcome::Solid => (false, false),
         };
     }
 
@@ -355,7 +411,7 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
             || x.abs() > MAX_STROKE_COORD
             || y.abs() > MAX_STROKE_COORD
         {
-            return true;
+            return (true, false);
         }
         let (fx, fy) = (f64::from(x), f64::from(y));
         min_x = min_x.min(fx);
@@ -365,12 +421,14 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
     }
     let span = (max_x - min_x).max(max_y - min_y);
     if !span.is_finite() || span > f64::from(MAX_STROKE_SPAN) {
-        return true;
+        return (true, false);
     }
 
     let anchor = [min_x + (max_x - min_x) * 0.5, min_y + (max_y - min_y) * 0.5];
     let hw = f64::from(width) * 0.5;
     let miter_limit = f64::from(miter_limit.clamp(1.0, MAX_MITER_LIMIT));
+    let pad_scale = clip_pad_scale(cap, join, miter_limit);
+    let mut clipped_any = false;
 
     with_stroke_scratch(|scratch| {
         scratch.local.clear();
@@ -382,8 +440,11 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
         let dashed = if dash_array.is_empty() {
             DashOutcome::Solid
         } else {
+            let padded_clip =
+                recenter_padded_clip(local_clip, [min_x, min_y, max_x, max_y], anchor, hw * pad_scale + 4.0);
             dash_polyline_into(
-                &scratch.local, closed, dash_array, dash_offset, cap, &mut scratch.dash,
+                &scratch.local, closed, dash_array, dash_offset, cap,
+                padded_clip, &mut clipped_any, &mut scratch.dash,
             )
         };
 
@@ -465,7 +526,7 @@ pub(super) fn expand_opaque_dashed_stroke_into_impl(
             }
         }
     });
-    true
+    (true, clipped_any)
 }
 
 /// Appends already-verified world-space ribbon vertices and triangles into output buffers.

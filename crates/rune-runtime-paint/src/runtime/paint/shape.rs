@@ -48,13 +48,17 @@ use super::*;
     /// shift (determined strictly from local ops and local coordinates before adding world
     /// `origin`).
     #[doc(hidden)] pub unshiftable: bool,
+    /// At least one dashed stroke was trimmed or culled against the leaf's cull window (including
+    /// when zero instances were emitted), so the recorded instances cannot be shift- or
+    /// reclip-reused across clip/viewport changes.
+    #[doc(hidden)] pub clip_culled: bool,
 }
 
 #[derive(Clone, Copy)]
 struct ShapeCtx {
     origin: [f32; 2], k: [f32; 2], k_px: f32, stroke_k_px: f32, rect_snap: RectSnap,
     direct_turn: Option<(f32, [f32; 2])>, turn_sc: Option<(f32, f32, [f32; 2])>,
-    quantize: bool, opacity: f32, srgb: bool, clip: [f32; 4], fade: [f32; 4],
+    quantize: bool, opacity: f32, srgb: bool, clip: [f32; 4], cull_clip: [f32; 4], fade: [f32; 4],
 }
 
 impl ShapeCtx {
@@ -94,15 +98,38 @@ impl ShapeCtx {
     srgb: bool,
     clip: [f32; 4],
     fade: [f32; 4],
+    outlines: Option<&mut crate::text::outline::OutlineStore>,
+) -> ShapeEmitFlags {
+    push_shape_culled(
+        out, shape, origin, k, k_px, stroke_k_px, rect_snap, direct_turn, opacity, srgb, clip, clip, fade, outlines,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn push_shape_culled(
+    out: &mut Vec<Instance>,
+    shape: &Shape,
+    origin: [f32; 2],
+    k: [f32; 2],
+    k_px: f32,
+    stroke_k_px: f32,
+    rect_snap: RectSnap,
+    direct_turn: Option<(f32, [f32; 2])>,
+    opacity: f32,
+    srgb: bool,
+    clip: [f32; 4],
+    cull_clip: [f32; 4],
+    fade: [f32; 4],
     mut outlines: Option<&mut crate::text::outline::OutlineStore>,
 ) -> ShapeEmitFlags {
     let quantize = direct_turn.is_none() && !matches!(rect_snap, RectSnap::Exact { .. });
     let mut unshiftable = direct_turn.is_some();
+    let mut clip_culled = false;
     let turn_sc = direct_turn.map(|(angle, pivot)| {
         let (sin, cos) = angle.sin_cos();
         (sin, cos, pivot)
     });
-    let ctx = ShapeCtx { origin, k, k_px, stroke_k_px, rect_snap, direct_turn, turn_sc, quantize, opacity, srgb, clip, fade };
+    let ctx = ShapeCtx { origin, k, k_px, stroke_k_px, rect_snap, direct_turn, turn_sc, quantize, opacity, srgb, clip, cull_clip, fade };
     let fixed = shape.fixed_arity;
     let mut unquantized = false;
     for op in &shape.ops {
@@ -198,7 +225,7 @@ impl ShapeCtx {
                 | Op::FillCompoundGradient { .. }
                 | Op::FillAreaGradient { .. }
                 | Op::RectGradient { .. } => {
-                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), &mut unshiftable);
+                    op_unquantized = push_cold_op(out, shape, op, &ctx, outlines.as_deref_mut(), &mut unshiftable, &mut clip_culled);
                 }
             }
         }
@@ -209,7 +236,7 @@ impl ShapeCtx {
             push_hidden_instance(out, origin);
         }
     }
-    ShapeEmitFlags { unquantized_tri: unquantized, unshiftable }
+    ShapeEmitFlags { unquantized_tri: unquantized, unshiftable, clip_culled }
 }
 
 #[cold]
@@ -237,8 +264,8 @@ fn push_flat_triangles(out: &mut Vec<Instance>, verts: &[[f32; 2]], tris: &[([us
 fn push_expanded_shape_stroke(
     out: &mut Vec<Instance>, points: &[[f32; 2]], closed: bool, width: f32,
     style: &crate::shape::StrokeStyle, fill: [f32; 4], ctx: &ShapeCtx,
-) {
-    push_expanded_stroke(out, points, closed, width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.fade);
+) -> bool {
+    stroke::push_expanded_stroke_culled(out, points, closed, width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.cull_clip, ctx.fade)
 }
 
 #[cold]
@@ -305,7 +332,7 @@ fn push_fill_diagram_cold(
 #[inline(never)]
 fn push_cold_op(
     out: &mut Vec<Instance>, shape: &Shape, op: &Op, ctx: &ShapeCtx,
-    outlines: Option<&mut crate::text::outline::OutlineStore>, unshiftable: &mut bool,
+    outlines: Option<&mut crate::text::outline::OutlineStore>, unshiftable: &mut bool, clip_culled: &mut bool,
 ) -> bool {
     match op {
         Op::StrokeStyled(styled) => {
@@ -322,13 +349,14 @@ fn push_cold_op(
             } else if style.is_dashed() && style.cap() != LineCap::Square
                 && color.a >= 1.0 && ctx.opacity >= 1.0 && fill[3] >= 1.0 && ctx.fade == [0.0; 4]
                 && let Some(flags) = dashed::try_push_opaque_dashed_stroke(
-                    out, points, *closed, *width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.fade,
+                    out, points, *closed, *width, style, ctx.origin, ctx.k, ctx.stroke_k_px, ctx.quantize, ctx.turn_sc, fill, ctx.clip, ctx.cull_clip, ctx.fade,
                 )
             {
+                *clip_culled |= flags.clip_culled;
                 if flags.emitted_triangles || !flags.all_on_grid { *unshiftable = true; true } else { false }
             } else {
                 *unshiftable = true;
-                push_expanded_shape_stroke(out, points, *closed, *width, style, fill, ctx);
+                *clip_culled |= push_expanded_shape_stroke(out, points, *closed, *width, style, fill, ctx);
                 true
             }
         }

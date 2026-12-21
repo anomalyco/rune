@@ -362,7 +362,7 @@ fn bump_atlas_page(
     {
         has_marker = true;
     }
-    if has_marker {
+    if has_marker || shape_flags.clip_culled {
         shift_vis = false;
         shift_off = false;
         layout_vis = false;
