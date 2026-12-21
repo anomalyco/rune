@@ -919,13 +919,13 @@ fn precheck_and_blend_over_reject_still_post_idat_and_match_edges() {
 fn apng_lazy_previous_and_first_frame_only_parity() {
     let lim = ImageLimits::new();
     let collect = |data: Vec<u8>, l: ImageLimits| -> Vec<Vec<u8>> {
-        let Ok(Some((mut it, ..))) = super::frames::ApngFrames::open(Arc::from(data), l, false) else { panic!("open"); };
+        let Ok(Some((it, ..))) = super::frames::ApngFrames::open(Arc::from(data), l, false) else { panic!("open"); };
         let mut out = Vec::new();
-        while let Some(res) = it.next() { let Ok(f) = res else { panic!("frame"); }; out.push(f.rgba); }
+        for res in super::CodecFrames::Apng(it) { let Ok(f) = res else { panic!("frame"); }; out.push(f.rgba); }
         out
     };
     let (r, g, b, z) = ([255u8, 0, 0, 255], [0u8, 255, 0, 255], [0u8, 0, 255, 255], [0u8; 4]);
-    let at = |buf: &[u8], w: usize, x: usize, y: usize| &buf[(y * w + x) * 4..(y * w + x) * 4 + 4];
+    fn at(buf: &[u8], w: usize, x: usize, y: usize) -> &[u8] { &buf[(y * w + x) * 4..(y * w + x) * 4 + 4] }
     let f0_prev = collect(encode_rect_apng(4, 4, &[(0, 0, 4, 4, r, 1, 10, 2, 0), (1, 1, 2, 2, g, 1, 10, 0, 1)]), lim);
     assert_eq!((at(&f0_prev[1], 4, 0, 0), at(&f0_prev[1], 4, 1, 1)), (&z[..], &g[..]));
     let sub = collect(encode_rect_apng(4, 4, &[(0, 0, 4, 4, r, 1, 10, 0, 0), (1, 1, 2, 2, g, 1, 10, 2, 0), (2, 2, 2, 2, b, 1, 10, 0, 0)]), lim);
@@ -974,13 +974,15 @@ fn webp_precheck_and_first_frame_only_parity() {
     };
     let anim = make(g, 0x00);
     assert!(super::decode::has_vp8x_anim(&anim));
-    let Ok(Some((mut it, ..))) = super::frames::WebPFrames::open(Arc::from(anim.clone()), lim, false) else { panic!("open"); };
+    let Ok(Some((it, ..))) = super::frames::WebPFrames::open(Arc::from(anim.clone()), lim, false) else { panic!("open"); };
+    let mut it = super::CodecFrames::WebP(it);
     let (Some(Ok(f0)), Some(Ok(f1)), None) = (it.next(), it.next(), it.next()) else { panic!("frames"); };
     assert_eq!((&f0.rgba[..4], &f1.rgba[..4]), (&g[..], &b[..]));
     let super::AnimatedFirstFrame::Done(Ok((2, 2, fast, _))) = super::decode_first_frame_rgba(&anim, lim) else { panic!("fast"); };
     assert_eq!(fast, f0.rgba);
     let dirty = make([200, 100, 50, 0], 0x00);
-    let Ok(Some((mut oit, ..))) = super::frames::WebPFrames::open(Arc::from(dirty.clone()), lim.with_first_frame_only(true), false) else { panic!("open1"); };
+    let Ok(Some((oit, ..))) = super::frames::WebPFrames::open(Arc::from(dirty.clone()), lim.with_first_frame_only(true), false) else { panic!("open1"); };
+    let mut oit = super::CodecFrames::WebP(oit);
     let (Some(Ok(o0)), None) = (oit.next(), oit.next()) else { panic!("one"); };
     let super::AnimatedFirstFrame::Done(Ok((2, 2, dfast, _))) = super::decode_first_frame_rgba(&dirty, lim) else { panic!("dfast"); };
     assert_eq!((&o0.rgba[..4], &dfast[..4]), (&z[..], &z[..]));
