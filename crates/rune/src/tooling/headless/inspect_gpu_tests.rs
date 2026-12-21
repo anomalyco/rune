@@ -622,7 +622,7 @@ fn default_setup_wake_state() -> SetupWakeState {
 
 fn setup_wake_init(s: &mut SetupWakeState, waker: crate::Waker) {
     if let Some(tx) = s.waker_tx.take() {
-        let _ = tx.send(waker.clone());
+        tx.send(waker.clone()).unwrap();
     }
     if s.sync_wake {
         waker();
@@ -799,11 +799,16 @@ fn run_visible_setup_waker_case(tag: &'static str, via_erased: bool) {
     .join()
     .unwrap();
 
+    assert_eq!(
+        rrx.recv_timeout(Duration::from_secs(3))
+            .expect("setup waker must run AppSpec::poll without socket input"),
+        tag
+    );
+
     let waited = client.call(&json!({
         "jsonrpc":"2.0","id":2,"method":"wait","params":{"key":tag,"timeout":5}
     }));
     assert_eq!(waited["result"]["matched"], true, "{tag}: wait must resolve on setup waker: {waited}");
-    assert_eq!(rrx.recv_timeout(Duration::from_secs(3)).unwrap(), tag);
     assert!(waited["result"]["frame"].as_u64().unwrap() > frame0);
 
     let polls_settled = polls.load(Ordering::Acquire);
