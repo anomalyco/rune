@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::rc::Rc;
 
-use crate::{BrokenParagraph, TextStyle, TextSystem};
+use crate::{Alignment, BrokenParagraph, TextStyle, TextSystem};
 
 const MULTI_WIDTH_PARA: &str = "These words wrap across several lines at every width from narrow to wide, exercising multi-width flex and grid layout passes cleanly.";
 
@@ -10,11 +10,12 @@ fn spare_width_ring_reuses_32_distinct_widths_in_place_across_commits() {
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: populate 32 distinct wrapping widths of the same shape_key.
+    // Commit 0: populate 32 distinct wrapping widths of the same shape_key (centered alignment
+    // bypasses break-width interval coalescing so all 32 ring slots stay distinct).
     let mut ptrs0: HashSet<*const BrokenParagraph> = HashSet::with_capacity(32);
     for i in 0..32usize {
         let w = 100.0 + (i as f32) * 3.0;
-        let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));
+        let l = text.layout_aligned(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w), Alignment::Center);
         assert!(l.len() > 1, "width {w} must wrap onto multiple lines");
         ptrs0.insert(Rc::as_ptr(&l));
     }
@@ -28,7 +29,7 @@ fn spare_width_ring_reuses_32_distinct_widths_in_place_across_commits() {
         let mut ptrs: HashSet<*const BrokenParagraph> = HashSet::with_capacity(32);
         for i in 0..32usize {
             let w = 100.5 + (commit as f32) * 0.25 + (i as f32) * 3.0;
-            let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));
+            let l = text.layout_aligned(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w), Alignment::Center);
             assert!(l.len() > 1, "commit {commit} width {w} must wrap");
             let ptr = Rc::as_ptr(&l);
             assert!(
@@ -58,13 +59,13 @@ fn spare_width_ring_never_steals_pinned_entries_and_reuses_remaining_unpinned() 
     let mut text = TextSystem::default();
     let style = TextStyle::new(14.0, 400.0);
 
-    // Commit 0: create 32 distinct widths, pinning 4 of them across the commit boundary.
+    // Commit 0: create 32 distinct widths (centered to bypass interval coalescing), pinning 4.
     let mut pinned: Vec<(Rc<BrokenParagraph>, Option<crate::LayoutId>, usize)> = Vec::new();
     let mut pinned_ptrs: HashSet<*const BrokenParagraph> = HashSet::new();
     let mut unpinned_ptrs: HashSet<*const BrokenParagraph> = HashSet::new();
     for i in 0..32usize {
         let w = 100.0 + (i as f32) * 3.0;
-        let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));
+        let l = text.layout_aligned(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w), Alignment::Center);
         assert!(l.len() > 1);
         if matches!(i, 0 | 5 | 15 | 31) {
             pinned_ptrs.insert(Rc::as_ptr(&l));
@@ -83,7 +84,7 @@ fn spare_width_ring_never_steals_pinned_entries_and_reuses_remaining_unpinned() 
     let mut reused = 0usize;
     for i in 0..32usize {
         let w = 101.0 + (i as f32) * 3.0;
-        let l = text.layout_rich(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w));
+        let l = text.layout_aligned(MULTI_WIDTH_PARA, &[], style, 1.0, Some(w), Alignment::Center);
         let ptr = Rc::as_ptr(&l);
         assert!(!pinned_ptrs.contains(&ptr), "pinned layout must never be stolen");
         if unpinned_ptrs.remove(&ptr) {

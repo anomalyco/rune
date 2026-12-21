@@ -96,23 +96,26 @@ fn a_new_width_rebreaks_without_shaping_and_matches_a_fresh_layout() {
         let mut total_rebreaks = 0usize;
         for width in widths {
             let (shaped, rebroken) = (ts.shaped, ts.rebroken);
-            // Mirrors `Entry::fits_single_line` (`SINGLE_LINE_MARGIN = 1/64`) in `layout/cache.rs`.
+            // Mirrors `Entry::fits_single_line` (`SINGLE_LINE_MARGIN = 1/64`) and multi-line
+            // break-width interval reuse in `layout/cache.rs`.
             let indexed_adv = crate::layout::cache::single_line_advance(&indexed, &c.text, plain_single);
             let indexed_fits_single_line = indexed_adv.is_finite() && width.is_none_or(|mw| mw >= indexed_adv + 1.0_f32 / 64.0);
+            let indexed_fits_interval = plain_single && width.is_some_and(|mw| ts.fits_cached_width(&indexed, mw));
             let l = lay(&mut ts, &c, width);
             assert_eq!(ts.shaped, shaped, "{} at {width:?}: must not re-shape", c.name);
             if Rc::ptr_eq(&l, &indexed) {
                 assert!(
-                    indexed_fits_single_line && indexed.len() == 1,
-                    "{} at {width:?}: reused indexed Rc when it did not fit as a single line (len={}, adv={indexed_adv})",
+                    (indexed_fits_single_line && indexed.len() == 1)
+                        || (indexed_fits_interval && indexed.len() >= 2),
+                    "{} at {width:?}: reused indexed Rc outside single-line fit and break interval (len={}, adv={indexed_adv})",
                     c.name,
                     indexed.len(),
                 );
-                assert_eq!(ts.rebroken, rebroken, "{} at {width:?}: single-line Rc reuse must not re-break", c.name);
+                assert_eq!(ts.rebroken, rebroken, "{} at {width:?}: cached Rc reuse must not re-break", c.name);
             } else {
                 assert!(
-                    !indexed_fits_single_line,
-                    "{} at {width:?}: expected single-line Rc reuse when indexed layout fit (adv={indexed_adv})",
+                    !indexed_fits_single_line && !indexed_fits_interval,
+                    "{} at {width:?}: expected cached Rc reuse when indexed layout fit (adv={indexed_adv}, interval={indexed_fits_interval})",
                     c.name,
                 );
                 assert_eq!(ts.rebroken, rebroken + 1, "{} at {width:?}: re-broken, not shaped", c.name);

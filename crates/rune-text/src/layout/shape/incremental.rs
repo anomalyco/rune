@@ -649,7 +649,7 @@ impl TextSystem {
         }
         let finished = self.finish_cold_layout(
             layout_rc, recycled_cap, text, max_width, keep, stamp_id, plain_single,
-            cache, shape_key, key, g,
+            plain_single && !pretty, spec.wrap_anywhere, cache, shape_key, key, g,
         );
         let new_layout_id = crate::layout::id::of(&finished).unwrap_or(0);
 

@@ -8,6 +8,7 @@ mod pool;
 mod prob_ring;
 mod retire;
 mod tracker;
+mod width_interval;
 pub(crate) use fast::{KeyMap, L1Cache, PlainHitL0, ShapeIndex};
 pub(crate) use grid::GridLayoutCache;
 use pool::BrokenParagraphPool;
@@ -311,6 +312,7 @@ struct LayoutHints {
     alternate: Box<[(u64, u64)]>,
     alt_cursor: [u8; ALTERNATE_SETS],
     intrinsic: Box<[Intrinsic]>,
+    intervals: Option<Box<width_interval::IntervalTable>>,
     probe_bytes: usize,
     lease: CacheLease,
 }
@@ -318,11 +320,8 @@ struct LayoutHints {
 impl Default for LayoutHints {
     fn default() -> Self {
         Self {
-            alternate: Box::default(),
-            alt_cursor: [0; ALTERNATE_SETS],
-            intrinsic: Box::default(),
-            probe_bytes: 0,
-            lease: CacheLease::default(),
+            alternate: Box::default(), alt_cursor: [0; ALTERNATE_SETS], intrinsic: Box::default(),
+            intervals: None, probe_bytes: 0, lease: CacheLease::default(),
         }
     }
 }
@@ -333,6 +332,7 @@ impl LayoutHints {
             std::mem::size_of::<Self>()
                 + std::mem::size_of_val(&*self.alternate)
                 + std::mem::size_of_val(&*self.intrinsic)
+                + self.intervals.as_deref().map_or(0, width_interval::IntervalTable::heap_bytes)
                 + self.probe_bytes,
         );
     }

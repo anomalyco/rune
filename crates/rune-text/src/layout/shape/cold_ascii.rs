@@ -680,6 +680,8 @@ impl TextSystem {
             keep,
             stamp_id,
             !has_newline,
+            !has_newline && !pretty,
+            spec.wrap_anywhere,
             cache,
             shape_key,
             key,
