@@ -172,7 +172,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     let rank_margins = if g.clusters.is_empty() {
         Vec::new()
     } else {
-        let mut margins = vec![(0.0f32, 0usize); ranks];
+        let mut margins = vec![(-0.0_f32, 0usize); ranks];
         for (c, cluster) in g.clusters.iter().enumerate() {
             let start = first[c];
             if start < ranks {
@@ -187,7 +187,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
     let mut y = vec![0.0f32; ranks];
     let mut at = 0.0;
     for r in 0..ranks {
-        let open = rank_margins.get(r).map_or(0.0, |m| m.0);
+        let open = rank_margins.get(r).map_or(-0.0_f32, |m| m.0);
         if r > 0 {
             let close = rank_margins.get(r - 1).map_or(0, |m| m.1) as f32 * sp.cluster;
             at += half_dn[r - 1] + sp.rank / 2.0 + close;
