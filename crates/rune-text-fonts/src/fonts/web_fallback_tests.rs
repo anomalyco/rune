@@ -453,3 +453,58 @@ fn build_platform_family_scope_prepends_emoji_for_routed_ranges_and_preserves_ne
     assert_eq!(adj_span_scope.resolve(&adj[..mid]), emoji_sans);
     assert_eq!(adj_span_scope.resolve(&adj[mid..]), want_span_emoji);
 }
+
+#[test]
+fn platform_family_scope_splits_graphemes_only_when_resolved_css_changes() {
+    let text = "a \u{2600}\u{FE0F}\u{274C}\u{274C} z";
+    let sun_start = "a ".len();
+    let cross1_start = sun_start + "\u{2600}\u{FE0F}".len();
+    let cross2_start = cross1_start + "\u{274C}".len();
+    let emoji_end = cross2_start + "\u{274C}".len();
+    let emoji_run = &text[sun_start..emoji_end];
+    let graphemes = [0u32, (cross1_start - sun_start) as u32, (cross2_start - sun_start) as u32];
+
+    // No overrides -> None (fast path).
+    let plain = PlatformFamilyScope::new(text, "base".to_owned(), Vec::new());
+    assert_eq!(plain.split_grapheme_families(emoji_run, &graphemes), None);
+
+    // Identical resolved CSS across an interior override -> None.
+    let same_css = PlatformFamilyScope::new(
+        text,
+        "emoji-a".to_owned(),
+        vec![(cross1_start..emoji_end, "emoji-a".to_owned())],
+    );
+    assert_eq!(same_css.split_grapheme_families(emoji_run, &graphemes), None);
+
+    // Distinct resolved CSS splits and merges adjacent graphemes sharing the same stack.
+    let split = PlatformFamilyScope::new(
+        text,
+        "base".to_owned(),
+        vec![
+            (sun_start..cross1_start, "emoji-sans".to_owned()),
+            (cross1_start..emoji_end, "emoji-mono".to_owned()),
+        ],
+    );
+    assert_eq!(
+        split.split_grapheme_families(emoji_run, &graphemes),
+        Some(vec![(0..1, "emoji-sans"), (1..3, "emoji-mono")]),
+    );
+
+    // Mid-grapheme override starting at U+FE0F keeps grapheme 0 on its start offset's CSS and
+    // switches grapheme 1 to the override CSS.
+    let mid_fe0f = sun_start + "\u{2600}".len();
+    let mid_split = PlatformFamilyScope::new(
+        text,
+        "emoji-sans".to_owned(),
+        vec![(mid_fe0f..emoji_end, "emoji-mono".to_owned())],
+    );
+    assert_eq!(
+        mid_split.split_grapheme_families(emoji_run, &graphemes),
+        Some(vec![(0..1, "emoji-sans"), (1..3, "emoji-mono")]),
+    );
+
+    // Single-grapheme runs and unrelated string allocations never split.
+    assert_eq!(split.split_grapheme_families(&text[sun_start..cross1_start], &[0]), None);
+    let external = emoji_run.to_owned();
+    assert_eq!(split.split_grapheme_families(&external, &graphemes), None);
+}

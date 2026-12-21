@@ -551,3 +551,108 @@ fn multi_scalar_grapheme_clusters_measure_and_intern_whole_cluster() {
     assert!(en_rec.iter().all(|&(_, count)| count == 3));
     assert_eq!(en_glyphs.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![6.0, 8.5, 5.0]);
 }
+
+#[test]
+fn shape_with_families_splits_merged_platform_run_across_css_boundaries() {
+    use super::super::web_fallback::{
+        EmojiScopeStack, PLATFORM_FAMILY_NAME, build_platform_family_scope,
+    };
+
+    let sans = [
+        crate::fonts::css::FontFamilyName::named("InterVariable"),
+        crate::fonts::css::FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let mono = [
+        crate::fonts::css::FontFamilyName::named("OpenMono"),
+        crate::fonts::css::FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let span_stack = [
+        crate::fonts::css::FontFamilyName::named("SpanColor"),
+        crate::fonts::css::FontFamilyName::named(PLATFORM_FAMILY_NAME),
+    ];
+    let selected = vec!["SpanColor".to_owned()];
+
+    // Two adjacent identical U+274C graphemes plus a trailing U+2600 U+FE0F: first in sans emoji,
+    // second in mono emoji, third in an inline named-span emoji (all merged into one platform run).
+    let text = "\u{274C}\u{274C}\u{2600}\u{FE0F}";
+    let g1 = "\u{274C}".len();
+    let g2 = g1 + "\u{274C}".len();
+    let graphemes = [0u32, g1 as u32, g2 as u32];
+    let unit_starts = [0u32, g2 as u32];
+    let span_families = [(g2..text.len(), span_stack.as_slice())];
+    let scope = build_platform_family_scope(
+        text,
+        &sans,
+        &mono,
+        false,
+        &[],
+        &span_families,
+        [
+            (0..g1, EmojiScopeStack::Base),
+            (g1..g2, EmojiScopeStack::Mono),
+            (g2..text.len(), EmojiScopeStack::Span { span_idx: 0, is_mono: false, selected: &selected }),
+        ],
+        None,
+        &[],
+        &[],
+    );
+    let owned_chunks: Vec<(std::ops::Range<usize>, String)> = scope
+        .split_grapheme_families(text, &graphemes)
+        .expect("merged run spanning distinct CSS stacks must split")
+        .into_iter()
+        .map(|(r, f)| (r, f.to_owned()))
+        .collect();
+    assert_eq!(owned_chunks.len(), 3);
+
+    let run = PlatformText {
+        text,
+        size: 16.0,
+        weight: 400.0,
+        italic: false,
+        rtl: false,
+        language: Some("en"),
+        units: &unit_starts,
+        graphemes: &graphemes,
+    };
+    let mut cache = WidthCache::default();
+    let mut units = Units::default();
+    let mut scratch = ShapeScratch::default();
+    let mut store = DirectStore { cache: &mut cache, units: &mut units };
+    let mut calls: Vec<(String, String)> = Vec::new();
+    let mut out = Vec::new();
+    shape_with_families(
+        &run,
+        scope.resolve(text),
+        Some(&owned_chunks),
+        0,
+        &mut scratch,
+        &mut store,
+        |font, sub_text, _spans, ends| {
+            calls.push((font.to_owned(), sub_text.to_owned()));
+            let w = if font.contains("\"SpanColor\"") {
+                24.0
+            } else if font.contains("\"OpenMono\"") {
+                18.0
+            } else {
+                14.0
+            };
+            vec![w; ends.len()]
+        },
+        &mut out,
+    );
+
+    assert_eq!(calls.len(), 3, "each CSS-homogeneous chunk measures separately: {calls:?}");
+    assert_eq!(calls[0].1, "\u{274C}");
+    assert!(calls[0].0.ends_with("emoji, \"InterVariable\", system-ui, sans-serif"), "{:?}", calls[0]);
+    assert_eq!(calls[1].1, "\u{274C}");
+    assert!(calls[1].0.ends_with("emoji, \"OpenMono\", ui-monospace, monospace"), "{:?}", calls[1]);
+    assert_eq!(calls[2].1, "\u{2600}\u{FE0F}");
+    assert!(calls[2].0.ends_with("\"SpanColor\", emoji, system-ui, sans-serif"), "{:?}", calls[2]);
+
+    assert_eq!(out.len(), 3);
+    assert_eq!(out.iter().map(|g| g.advance).collect::<Vec<_>>(), vec![14.0, 18.0, 24.0]);
+    assert_ne!(out[0].id, out[1].id, "identical U+274C under distinct CSS stacks must intern separately");
+    assert_eq!(units.get(out[0].id).unwrap().family, "emoji, \"InterVariable\", system-ui, sans-serif");
+    assert_eq!(units.get(out[1].id).unwrap().family, "emoji, \"OpenMono\", ui-monospace, monospace");
+    assert_eq!(units.get(out[2].id).unwrap().family, "\"SpanColor\", emoji, system-ui, sans-serif");
+}

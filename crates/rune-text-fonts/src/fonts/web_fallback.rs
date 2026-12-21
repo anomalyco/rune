@@ -220,23 +220,16 @@ impl PlatformFamilyScope {
         }
     }
 
-    /// Resolves the CSS `font-family` stack for `run_text`, which may be a subslice of the
-    /// layout's source string. Falls back to `default_css` when outside any span override.
-    #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
-    pub fn resolve(&self, run_text: &str) -> &str {
+    fn run_byte_offset(&self, run_text: &str) -> Option<usize> {
         if self.overrides.is_empty() || self.text_len == 0 {
-            return &self.default_css;
+            return None;
         }
-        let run_ptr = run_text.as_ptr().addr();
-        let Some(offset) = run_ptr.checked_sub(self.text_ptr) else {
-            return &self.default_css;
-        };
-        let Some(end) = offset.checked_add(run_text.len()) else {
-            return &self.default_css;
-        };
-        if end > self.text_len {
-            return &self.default_css;
-        }
+        let offset = run_text.as_ptr().addr().checked_sub(self.text_ptr)?;
+        let end = offset.checked_add(run_text.len())?;
+        (end <= self.text_len).then_some(offset)
+    }
+
+    fn resolve_at(&self, offset: usize) -> &str {
         // Last matching override wins (matching Parley `RangedBuilder` push order).
         for (range, css) in self.overrides.iter().rev() {
             if range.start <= offset && offset < range.end {
@@ -244,6 +237,54 @@ impl PlatformFamilyScope {
             }
         }
         &self.default_css
+    }
+
+    /// Resolves the CSS `font-family` stack for `run_text`, which may be a subslice of the
+    /// layout's source string. Falls back to `default_css` when outside any span override.
+    #[cfg_attr(not(any(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"), test)), allow(dead_code))]
+    pub fn resolve(&self, run_text: &str) -> &str {
+        self.run_byte_offset(run_text).map_or(&self.default_css, |offset| self.resolve_at(offset))
+    }
+
+    /// Splits `graphemes` (byte offsets relative to `run_text`, a subslice of the scope's source
+    /// text) into maximal contiguous grapheme-index ranges sharing one resolved CSS family stack.
+    ///
+    /// Returns `None` when the entire run resolves to a single CSS stack (avoiding allocation and
+    /// per-grapheme scanning whenever no override boundary falls strictly inside `run_text`), in
+    /// which case [`Self::resolve`] supplies that stack.
+    #[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+    pub fn split_grapheme_families<'a>(
+        &'a self,
+        run_text: &str,
+        graphemes: &[u32],
+    ) -> Option<Vec<(Range<usize>, &'a str)>> {
+        if graphemes.len() <= 1 {
+            return None;
+        }
+        let base = self.run_byte_offset(run_text)?;
+        let run_end = base + run_text.len();
+        let has_interior = self.overrides.iter().any(|(r, _)| {
+            (r.start > base && r.start < run_end) || (r.end > base && r.end < run_end)
+        });
+        if !has_interior {
+            return None;
+        }
+        let mut chunks: Option<Vec<(Range<usize>, &'a str)>> = None;
+        let mut chunk_start = 0usize;
+        let mut cur_css = self.resolve_at(base + graphemes[0] as usize);
+        for (gi, &g_rel) in graphemes.iter().enumerate().skip(1) {
+            let css = self.resolve_at(base + g_rel as usize);
+            if css != cur_css {
+                let out = chunks.get_or_insert_with(|| Vec::with_capacity(2));
+                out.push((chunk_start..gi, cur_css));
+                chunk_start = gi;
+                cur_css = css;
+            }
+        }
+        chunks.map(|mut out| {
+            out.push((chunk_start..graphemes.len(), cur_css));
+            out
+        })
     }
 }
 

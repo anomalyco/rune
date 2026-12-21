@@ -703,12 +703,21 @@ fn collect_emoji_route_cuts(
         let mut graphemes = rune_text_types::segmenter::grapheme_indices(slice)
             .map(|(off, _)| range.start + off)
             .peekable();
-        cuts.retain(|&c| {
+        let mut write = 0usize;
+        for read in 0..cuts.len() {
+            let c = cuts[read];
             while graphemes.peek().is_some_and(|&g| g < c) {
                 graphemes.next();
             }
-            graphemes.peek() == Some(&c)
-        });
+            let Some(&aligned) = graphemes.peek() else {
+                break;
+            };
+            if aligned < range.end && (write == 0 || cuts[write - 1] != aligned) {
+                cuts[write] = aligned;
+                write += 1;
+            }
+        }
+        cuts.truncate(write);
     } else {
         cuts.clear();
     }

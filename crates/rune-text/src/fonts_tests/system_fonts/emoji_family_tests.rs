@@ -448,21 +448,14 @@ fn browser_platform_emoji_fallback_uses_preregistered_face() {
 
 /// Browser-style `"Rune Platform"` fallback routes `Route::Emoji` clusters ahead of monochrome
 /// text faces that map the same base code points, keeps `emoji_family()` / `font_state.emoji` as
-/// `None` and out of `symbol_families`, respects both per-instance `system_fonts(false)` and the
-/// public `set_system_fonts(false)` switch, and ranks explicit `emoji_family` and loaded on-demand
+/// `None` and out of `symbol_families`, respects per-instance `system_fonts(false)` (process-wide
+/// `set_system_fonts(false)` is covered in `tests/no_system_fonts.rs`), and ranks explicit `emoji_family` and loaded on-demand
 /// colour (not monochrome) fallback fonts ahead of it.
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
 #[test]
 fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precedence() {
     use crate::fonts::on_demand::{LazyFont, LocalOnDemand, OnDemandState};
     use crate::fonts::web_fallback::PLATFORM_FAMILY_NAME as PLATFORM;
-
-    struct RestoreSystemFonts(bool);
-    impl Drop for RestoreSystemFonts {
-        fn drop(&mut self) {
-            crate::set_system_fonts(self.0);
-        }
-    }
 
     if !crate::system_fonts_enabled() {
         return;
@@ -597,9 +590,9 @@ fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precede
     ts.font_state.emoji = Some("Sys Emoji");
     assert_eq!(ts.font_state.fallback_emoji_families_with(true), &["Sys Emoji"][..]);
 
-    // Bundled Inter + IBM Plex Mono (inheriting the process-wide switch): U+2600 U+FE0F /
-    // U+2764 U+FE0F / U+2B1C route to "Rune Platform", U+2600 / U+2764 stay Inter, and
-    // `set_system_fonts(false)` clears `fallback_emoji_families()` and keeps U+2600 U+FE0F on Inter.
+    // Bundled Inter + IBM Plex Mono: U+2600 U+FE0F / U+2764 U+FE0F / U+2B1C route to
+    // "Rune Platform", U+2600 / U+2764 stay Inter, and per-instance `system_fonts(false)` clears
+    // `fallback_emoji_families()` and keeps U+2600 U+FE0F on Inter and U+274C on IBM Plex Mono.
     const INTER: &[u8] = include_bytes!("../../../../rune/assets/Inter-Regular.ttf");
     const PLEX: &[u8] = include_bytes!("../../../../rune/assets/IBMPlexMono-Regular.ttf");
     let mut bundled = TextSystem::with_config(
@@ -632,23 +625,21 @@ fn platform_emoji_fallback_routes_emoji_ahead_of_text_faces_and_respects_precede
         let (b_text, _, _) = glyph_signature(&mut bundled, sample, &[], style);
         assert!(b_text.iter().all(|(fam, gid)| fam == "Inter" && *gid != 0), "{sample:?}: {b_text:?}");
     }
-    {
-        let _restore = RestoreSystemFonts(crate::system_fonts_enabled());
-        crate::set_system_fonts(false);
-        bundled.drop_shaped();
-        assert!(bundled.font_state.fallback_emoji_families().is_empty());
-        let (sun_off, _, _) = glyph_signature(&mut bundled, "\u{2600}\u{FE0F}", &[], style);
-        assert!(
-            sun_off.iter().all(|(fam, _)| fam == "Inter") && sun_off.iter().any(|(_, gid)| *gid != 0),
-            "U+2600 U+FE0F must stay on Inter when set_system_fonts(false): {sun_off:?}"
-        );
-        let (cross_off, _, _) = glyph_signature(&mut bundled, "\u{274C}", &[], style.mono());
-        assert!(
-            cross_off.iter().all(|(fam, _)| fam == "IBM Plex Mono")
-                && cross_off.iter().any(|(_, gid)| *gid != 0),
-            "U+274C must stay on IBM Plex Mono when set_system_fonts(false): {cross_off:?}"
-        );
-    }
+    bundled.font_state.system_fonts = Some(false);
+    bundled.drop_shaped();
+    assert!(bundled.font_state.fallback_emoji_families().is_empty());
+    let (sun_off, _, _) = glyph_signature(&mut bundled, "\u{2600}\u{FE0F}", &[], style);
+    assert!(
+        sun_off.iter().all(|(fam, _)| fam == "Inter") && sun_off.iter().any(|(_, gid)| *gid != 0),
+        "U+2600 U+FE0F must stay on Inter when system_fonts is false: {sun_off:?}"
+    );
+    let (cross_off, _, _) = glyph_signature(&mut bundled, "\u{274C}", &[], style.mono());
+    assert!(
+        cross_off.iter().all(|(fam, _)| fam == "IBM Plex Mono")
+            && cross_off.iter().any(|(_, gid)| *gid != 0),
+        "U+274C must stay on IBM Plex Mono when system_fonts is false: {cross_off:?}"
+    );
+    bundled.font_state.system_fonts = None;
     assert_eq!(bundled.font_state.fallback_emoji_families(), &[PLATFORM][..]);
 }
 
@@ -741,9 +732,11 @@ fn route_emoji_preserves_inline_named_span_color_and_splits_family_boundaries() 
     assert_eq!(families_covering_range(&adj_mono_layout, 0..mid), ["Sans Color Emoji"]);
     assert_eq!(families_covering_range(&adj_mono_layout, mid..adj.len()), ["Mono Color Emoji"]);
 
-    // A mid-grapheme mono span cut inside U+2600 U+FE0F is ignored so the cluster stays intact.
+    // A mid-grapheme span cut advances to the next grapheme start so the first cluster stays
+    // intact while a trailing emoji still picks up the new family.
     let sun = "\u{2600}\u{FE0F}";
-    let mid_cut_spans = [Span::new("\u{2600}".len(), sun.len()).mono()];
+    let fe0f_off = "\u{2600}".len();
+    let mid_cut_spans = [Span::new(fe0f_off, sun.len()).mono()];
     let mid_cut_layout = ts.layout_rich_styled(
         sun,
         &mid_cut_spans,
@@ -754,6 +747,32 @@ fn route_emoji_preserves_inline_named_span_color_and_splits_family_boundaries() 
         RichLayoutOptions::default(),
     );
     assert_eq!(families_covering_range(&mid_cut_layout, 0..sun.len()), ["Sans Color Emoji"]);
+
+    let mid_adj_mono = [Span::new(fe0f_off, adj.len()).mono()];
+    let mid_adj_mono_layout = ts.layout_rich_styled(
+        adj,
+        &mid_adj_mono,
+        &[],
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&mid_adj_mono_layout, 0..mid), ["Sans Color Emoji"]);
+    assert_eq!(families_covering_range(&mid_adj_mono_layout, mid..adj.len()), ["Mono Color Emoji"]);
+
+    let mid_adj_named = [SpanStyle::new(fe0f_off, adj.len()).family("Span Color Emoji")];
+    let mid_adj_named_layout = ts.layout_rich_styled(
+        adj,
+        &[],
+        &mid_adj_named,
+        style,
+        1.0,
+        None,
+        RichLayoutOptions::default(),
+    );
+    assert_eq!(families_covering_range(&mid_adj_named_layout, 0..mid), ["Sans Color Emoji"]);
+    assert_eq!(families_covering_range(&mid_adj_named_layout, mid..adj.len()), ["Span Color Emoji"]);
 
     // When the fallback emoji family lacks a glyph inside a monochrome named span, fallback keeps
     // the span's own base family ("Mock Mono") instead of dropping back to paragraph "Mock Sans".
