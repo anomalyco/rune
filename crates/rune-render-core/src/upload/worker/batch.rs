@@ -24,12 +24,15 @@ const MAX_BATCH_STAGING_BYTES: usize = 8 * 1024 * 1024;
 /// Sub-allocation offset alignment inside a shared staging buffer (multiple of 256, 16, 8, and 4).
 const STAGING_SLICE_ALIGN: usize = 512;
 
-struct StagedCopy {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct StagedLayout { offset: u64, bytes_per_row: u32, rows_per_image: u32 }
+
+struct StagedCopy<'a> {
     texture: rune_gpu::Texture,
     mip_level: u32,
-    offset: u64,
-    bytes_per_row: u32,
-    rows_per_image: u32,
+    bytes: std::borrow::Cow<'a, [u8]>,
+    src_row_bytes: usize,
+    layout: StagedLayout,
     extent: rune_gpu::Extent3d,
 }
 
@@ -241,56 +244,65 @@ fn finalize_prepared_head<'a>(
     })
 }
 
-/// Rolls back staged bytes and queued copies for a payload cancelled mid-mip so no copy in the
-/// batch can ever target a destroyed texture.
+/// Rolls back reserved staging bytes and queued copies for a payload cancelled mid-mip so no copy
+/// in the batch can ever target a destroyed texture.
 fn rollback_staged_payload<T>(
-    staging: &mut Vec<u8>,
+    staged_len: &mut usize,
     copies: &mut Vec<T>,
     staging_checkpoint: usize,
     copies_checkpoint: usize,
 ) {
-    staging.truncate(staging_checkpoint);
+    *staged_len = staging_checkpoint;
     copies.truncate(copies_checkpoint);
 }
 
-fn append_staged_rows(
-    staging: &mut Vec<u8>,
-    src: &[u8],
-    src_row_bytes: usize,
-    rows: usize,
-) -> Option<(u64, u32, u32)> {
-    if src_row_bytes == 0 || rows == 0 {
-        return None;
-    }
-    let rows_u32 = u32::try_from(rows).ok()?;
-    let src_total = src_row_bytes.checked_mul(rows)?;
-    if src.len() < src_total {
-        return None;
-    }
-    let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
-    let padded_row = checked_align_up(src_row_bytes, align)?;
-    let padded_row_u32 = u32::try_from(padded_row).ok()?;
+fn reserve_staged_rows(cursor: &mut usize, src_len: usize, src_row_bytes: usize, rows: usize) -> Option<StagedLayout> {
+    if src_row_bytes == 0 || rows == 0 { return None; }
+    let rows_per_image = u32::try_from(rows).ok()?;
+    if src_len < src_row_bytes.checked_mul(rows)? { return None; }
+    let padded_row = checked_align_up(src_row_bytes, rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize)?;
+    let bytes_per_row = u32::try_from(padded_row).ok()?;
     let padded_total = padded_row.checked_mul(rows)?;
-    let aligned_off = checked_align_up(staging.len(), STAGING_SLICE_ALIGN)?;
+    let aligned_off = checked_align_up(*cursor, STAGING_SLICE_ALIGN)?;
     let end = aligned_off.checked_add(padded_total)?;
-    if end > isize::MAX as usize {
-        return None;
-    }
-    let aligned_off_u64 = u64::try_from(aligned_off).ok()?;
+    if end > isize::MAX as usize { return None; }
+    let offset = u64::try_from(aligned_off).ok()?;
+    *cursor = end;
+    Some(StagedLayout { offset, bytes_per_row, rows_per_image })
+}
 
-    staging.resize(aligned_off, 0);
+/// Copies `src` rows directly into a mapped staging buffer slice at `layout.offset`, zero-filling
+/// preceding alignment gaps and row padding sequentially (write-only for write-combined memory).
+fn write_staged_rows(dst: &mut [u8], cursor: &mut usize, layout: StagedLayout, src: &[u8], src_row_bytes: usize) -> bool {
+    let Ok(aligned_off) = usize::try_from(layout.offset) else { return false; };
+    let (padded_row, rows) = (layout.bytes_per_row as usize, layout.rows_per_image as usize);
+    let (Some(src_total), Some(padded_total)) = (src_row_bytes.checked_mul(rows), padded_row.checked_mul(rows)) else { return false; };
+    let Some(end) = aligned_off.checked_add(padded_total) else { return false; };
+    if src_row_bytes == 0 || rows == 0 || aligned_off < *cursor || padded_row < src_row_bytes || src.len() < src_total || end > dst.len() { return false; }
+    if aligned_off > *cursor { dst[*cursor..aligned_off].fill(0); }
     if padded_row == src_row_bytes {
-        staging.extend_from_slice(&src[..src_total]);
+        dst[aligned_off..end].copy_from_slice(&src[..src_total]);
     } else {
-        staging.resize(end, 0);
         for r in 0..rows {
-            let dst_off = aligned_off + r * padded_row;
-            let src_off = r * src_row_bytes;
-            staging[dst_off..dst_off + src_row_bytes]
+            let (dst_off, src_off) = (aligned_off + r * padded_row, r * src_row_bytes);
+            dst[dst_off..dst_off + src_row_bytes]
                 .copy_from_slice(&src[src_off..src_off + src_row_bytes]);
+            dst[dst_off + src_row_bytes..dst_off + padded_row].fill(0);
         }
     }
-    Some((aligned_off_u64, padded_row_u32, rows_u32))
+    *cursor = end;
+    true
+}
+
+fn write_staged_batch(dst: &mut [u8], copies: &mut [StagedCopy<'_>], buf_len: usize) -> bool {
+    let Some(dst) = dst.get_mut(..buf_len) else { return false; };
+    let mut cursor = 0usize;
+    for copy in copies {
+        let bytes = std::mem::take(&mut copy.bytes);
+        if !write_staged_rows(dst, &mut cursor, copy.layout, &bytes, copy.src_row_bytes) { return false; }
+    }
+    if cursor < buf_len { dst[cursor..buf_len].fill(0); }
+    true
 }
 
 fn cancel_pending_publishes(device_key: u64, publishes: &mut Vec<PendingPublish<'_>>) {
@@ -306,38 +318,32 @@ fn flush_staged_batch(
     worker: &ImageUploadWorker,
     device: &rune_gpu::Device,
     queue: &rune_gpu::Queue,
-    staging: &mut Vec<u8>,
-    copies: &mut Vec<StagedCopy>,
+    staged_len: &mut usize,
+    copies: &mut Vec<StagedCopy<'_>>,
     publishes: &mut Vec<PendingPublish<'_>>,
 ) {
     let device_key = worker.device_key();
-    if copies.is_empty() || !worker.is_live() {
-        staging.clear();
-        copies.clear();
-        cancel_pending_publishes(device_key, publishes);
-        return;
-    }
-    let Some(buf_len) = checked_align_up(staging.len().max(4), 4) else {
-        staging.clear();
+    let total = std::mem::take(staged_len);
+    let buf_len = if copies.is_empty() || !worker.is_live() { None } else { checked_align_up(total.max(4), 4) };
+    let Some(buf_len) = buf_len else {
         copies.clear();
         cancel_pending_publishes(device_key, publishes);
         return;
     };
-    staging.resize(buf_len, 0);
     let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
         label: Some("rune image batch staging"),
         size: buf_len as u64,
         usage: rune_gpu::BufferUsages::COPY_SRC,
         mapped_at_creation: true,
     });
-    {
-        let Ok(mut view) = buffer.slice(..).get_mapped_range_mut() else {
-            staging.clear();
-            copies.clear();
-            cancel_pending_publishes(device_key, publishes);
-            return;
-        };
-        view.copy_from_slice(staging);
+    let staged_ok = buffer
+        .slice(..)
+        .get_mapped_range_mut()
+        .is_ok_and(|mut view| write_staged_batch(&mut view, copies, buf_len));
+    if !staged_ok || !worker.is_live() {
+        copies.clear();
+        cancel_pending_publishes(device_key, publishes);
+        return;
     }
     buffer.unmap();
 
@@ -351,9 +357,9 @@ fn flush_staged_batch(
             rune_gpu::TexelCopyBufferInfo {
                 buffer: &buffer,
                 layout: rune_gpu::TexelCopyBufferLayout {
-                    offset: copy.offset,
-                    bytes_per_row: Some(copy.bytes_per_row),
-                    rows_per_image: Some(copy.rows_per_image),
+                    offset: copy.layout.offset,
+                    bytes_per_row: Some(copy.layout.bytes_per_row),
+                    rows_per_image: Some(copy.layout.rows_per_image),
                 },
             },
             rune_gpu::TexelCopyTextureInfo {
@@ -369,7 +375,6 @@ fn flush_staged_batch(
     #[cfg(any(test, feature = "test-hooks"))]
     super::note_upload_encoder_submitted();
 
-    staging.clear();
     for item in publishes.drain(..) {
         if !worker.is_live() || !item.payload.is_alive() {
             if let Some((_, ctrl, _)) = item.budget_head {
@@ -398,8 +403,8 @@ pub(super) fn upload_batch_shared_encoder(
     let device_key = worker.device_key();
     let budgeted = rune_image::gpu_budget_active();
     let max_buf = max_batch_buffer_cap(device.limits().max_buffer_size);
-    let mut staging: Vec<u8> = Vec::new();
-    let mut copies: Vec<StagedCopy> = Vec::new();
+    let mut staged_len: usize = 0;
+    let mut copies: Vec<StagedCopy<'_>> = Vec::new();
     let mut publishes: Vec<PendingPublish<'_>> = Vec::new();
 
     for payload in batch {
@@ -422,7 +427,7 @@ pub(super) fn upload_batch_shared_encoder(
                 continue;
             }
             StagedHeadPlan::Oversized => {
-                flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
+                flush_staged_batch(worker, device, queue, &mut staged_len, &mut copies, &mut publishes);
                 upload_payload(worker, device, queue, payload);
                 continue;
             }
@@ -431,10 +436,10 @@ pub(super) fn upload_batch_shared_encoder(
                 continue;
             }
         };
-        if !copies.is_empty() && staging.len().saturating_add(plan.estimated_bytes) > max_buf {
-            flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
+        if !copies.is_empty() && staged_len.saturating_add(plan.estimated_bytes) > max_buf {
+            flush_staged_batch(worker, device, queue, &mut staged_len, &mut copies, &mut publishes);
         }
-        let staging_checkpoint = staging.len();
+        let staging_checkpoint = staged_len;
         let copies_checkpoint = copies.len();
         let mut ok = true;
         for level in plan.levels {
@@ -442,8 +447,8 @@ pub(super) fn upload_batch_shared_encoder(
                 ok = false;
                 break;
             }
-            let Some((offset, bytes_per_row, rows_per_image)) =
-                append_staged_rows(&mut staging, &level.bytes, level.src_row_bytes, level.rows)
+            let Some(layout) =
+                reserve_staged_rows(&mut staged_len, level.bytes.len(), level.src_row_bytes, level.rows)
             else {
                 ok = false;
                 break;
@@ -451,9 +456,9 @@ pub(super) fn upload_batch_shared_encoder(
             copies.push(StagedCopy {
                 texture: plan.texture.clone(),
                 mip_level: level.mip_level,
-                offset,
-                bytes_per_row,
-                rows_per_image,
+                bytes: level.bytes,
+                src_row_bytes: level.src_row_bytes,
+                layout,
                 extent: level.extent,
             });
         }
@@ -467,7 +472,7 @@ pub(super) fn upload_batch_shared_encoder(
         .is_none()
         {
             // Roll back any already-staged mip copies BEFORE destroying `plan.texture`.
-            rollback_staged_payload(&mut staging, &mut copies, staging_checkpoint, copies_checkpoint);
+            rollback_staged_payload(&mut staged_len, &mut copies, staging_checkpoint, copies_checkpoint);
             if let Some((_, ctrl, _)) = plan.budget_head {
                 ctrl.release();
             }
@@ -481,7 +486,7 @@ pub(super) fn upload_batch_shared_encoder(
             budget_head: plan.budget_head,
         });
     }
-    flush_staged_batch(worker, device, queue, &mut staging, &mut copies, &mut publishes);
+    flush_staged_batch(worker, device, queue, &mut staged_len, &mut copies, &mut publishes);
 }
 
 fn prepare_staged_head<'a>(
@@ -787,39 +792,53 @@ mod tests {
         plan_block_levels, plan_rgba_levels, run_validated_head_before_tail,
     };
     use super::{
-        LevelCheck, MAX_BATCH_STAGING_BYTES, STAGING_SLICE_ALIGN, accumulate_staged_level,
-        append_staged_rows, checked_align_up, max_batch_buffer_cap, precheck_block_fallback_level,
-        rollback_staged_payload, stage_planned_level,
+        LevelCheck, MAX_BATCH_STAGING_BYTES, STAGING_SLICE_ALIGN, StagedLayout,
+        accumulate_staged_level, checked_align_up, max_batch_buffer_cap,
+        precheck_block_fallback_level, reserve_staged_rows, rollback_staged_payload,
+        stage_planned_level, write_staged_rows,
     };
 
     /// Regression test (#6505): cancelling a payload between mip levels rolls back both its
-    /// staged bytes and queued copy descriptors while preserving earlier payloads in the batch.
+    /// reserved staging bytes and queued copy descriptors while preserving earlier payloads.
     #[test]
     fn mid_mip_cancellation_rolls_back_staged_copies_and_bytes() {
-        let mut staging = Vec::new();
-        let mut copies: Vec<(&'static str, u32, u64)> = Vec::new();
+        let mut staged_len = 0usize;
+        let mut copies: Vec<(&'static str, u32, StagedLayout)> = Vec::new();
 
-        // Payload A stages 2 mip levels successfully.
-        let (off_a0, _, rows_a0) =
-            append_staged_rows(&mut staging, &[1u8; 64], 16, 4).expect("stage a0");
-        assert_eq!(rows_a0, 4);
-        copies.push(("tex_a", 0, off_a0));
-        let (off_a1, _, rows_a1) =
-            append_staged_rows(&mut staging, &[2u8; 16], 8, 2).expect("stage a1");
-        assert_eq!(rows_a1, 2);
-        copies.push(("tex_a", 1, off_a1));
-        let staging_cp = staging.len();
+        // Payload A reserves 2 mip levels successfully (odd row count creates a 512-byte gap).
+        let a0 = reserve_staged_rows(&mut staged_len, 48, 16, 3).expect("stage a0");
+        assert_eq!((a0.offset, a0.bytes_per_row, a0.rows_per_image), (0, 256, 3));
+        copies.push(("tex_a", 0, a0));
+        let a1 = reserve_staged_rows(&mut staged_len, 512, 256, 2).expect("stage a1");
+        assert_eq!((a1.offset, a1.bytes_per_row, a1.rows_per_image), (1024, 256, 2));
+        copies.push(("tex_a", 1, a1));
+        let staging_cp = staged_len;
         let copies_cp = copies.len();
 
-        // Payload B stages mip 0, then cancels before mip 1 -> must roll back completely!
-        let (off_b0, _, _) =
-            append_staged_rows(&mut staging, &[9u8; 64], 16, 4).expect("stage b0");
-        copies.push(("tex_b_destroyed", 0, off_b0));
-        rollback_staged_payload(&mut staging, &mut copies, staging_cp, copies_cp);
+        // Payload B reserves mip 0, then cancels before mip 1 -> must roll back completely!
+        let b0 = reserve_staged_rows(&mut staged_len, 64, 16, 4).expect("stage b0");
+        copies.push(("tex_b_destroyed", 0, b0));
+        rollback_staged_payload(&mut staged_len, &mut copies, staging_cp, copies_cp);
 
-        assert_eq!(staging.len(), staging_cp);
+        assert_eq!(staged_len, staging_cp);
         assert_eq!(copies.len(), 2);
         assert!(copies.iter().all(|&(name, _, _)| name == "tex_a"));
+
+        // Direct writes zero-fill inter-slice alignment gaps and row padding without relying on
+        // zero-initialized mapped GPU memory, and copy already-aligned slices contiguously.
+        let mut mapped = vec![0xEEu8; staged_len];
+        let mut cursor = 0usize;
+        assert!(write_staged_rows(&mut mapped, &mut cursor, a0, &[1u8; 48], 16));
+        assert_eq!(cursor, 768);
+        assert!(write_staged_rows(&mut mapped, &mut cursor, a1, &[2u8; 512], 256));
+        assert_eq!(cursor, staged_len);
+        for r in 0..3 {
+            let base = r * 256;
+            assert!(mapped[base..base + 16].iter().all(|&b| b == 1));
+            assert!(mapped[base + 16..base + 256].iter().all(|&b| b == 0));
+        }
+        assert!(mapped[768..1024].iter().all(|&b| b == 0));
+        assert!(mapped[1024..1536].iter().all(|&b| b == 2));
     }
 
     #[test]
@@ -847,16 +866,35 @@ mod tests {
         assert_eq!(max_batch_buffer_cap(1u64 << 32), MAX_BATCH_STAGING_BYTES);
         assert_eq!(max_batch_buffer_cap(u64::MAX), MAX_BATCH_STAGING_BYTES);
 
-        // `append_staged_rows` rejects zero dims, short slices, and overflow without mutating.
-        let mut staging = vec![0xAAu8; 7];
-        assert_eq!(append_staged_rows(&mut staging, &[0u8; 64], 0, 4), None);
-        assert_eq!(append_staged_rows(&mut staging, &[0u8; 64], 16, 0), None);
-        assert_eq!(append_staged_rows(&mut staging, &[0u8; 63], 16, 4), None);
-        assert_eq!(append_staged_rows(&mut staging, &[], usize::MAX / 2 + 1, 2), None);
-        assert_eq!(append_staged_rows(&mut staging, &[], usize::MAX, 1), None);
+        // `reserve_staged_rows` rejects zero dims, short slices, and overflow without mutating.
+        let mut cursor = 7usize;
+        assert_eq!(reserve_staged_rows(&mut cursor, 64, 0, 4), None);
+        assert_eq!(reserve_staged_rows(&mut cursor, 64, 16, 0), None);
+        assert_eq!(reserve_staged_rows(&mut cursor, 63, 16, 4), None);
+        assert_eq!(reserve_staged_rows(&mut cursor, 0, usize::MAX / 2 + 1, 2), None);
+        assert_eq!(reserve_staged_rows(&mut cursor, 0, usize::MAX, 1), None);
         #[cfg(target_pointer_width = "64")]
-        assert_eq!(append_staged_rows(&mut staging, &[], 1, u32::MAX as usize + 1), None);
-        assert_eq!(staging, vec![0xAAu8; 7]);
+        assert_eq!(reserve_staged_rows(&mut cursor, 0, 1, u32::MAX as usize + 1), None);
+        assert_eq!(cursor, 7);
+
+        // `write_staged_rows` rejects backwards offsets, bad strides, short src/dst without writing.
+        let mut dst = vec![0xAAu8; 512];
+        let mut wcur = 256usize;
+        let bad_cases = [
+            (StagedLayout { offset: 0, bytes_per_row: 256, rows_per_image: 1 }, 16),
+            (StagedLayout { offset: 256, bytes_per_row: 256, rows_per_image: 0 }, 16),
+            (StagedLayout { offset: 256, bytes_per_row: 256, rows_per_image: 1 }, 0),
+            (StagedLayout { offset: 256, bytes_per_row: 256, rows_per_image: 1 }, 300),
+            (StagedLayout { offset: 256, bytes_per_row: 256, rows_per_image: 2 }, 16),
+            (StagedLayout { offset: u64::MAX, bytes_per_row: 256, rows_per_image: 1 }, 16),
+        ];
+        for (layout, row_bytes) in bad_cases {
+            assert!(!write_staged_rows(&mut dst, &mut wcur, layout, &[0u8; 512], row_bytes));
+        }
+        let ok_layout = StagedLayout { offset: 256, bytes_per_row: 256, rows_per_image: 1 };
+        assert!(!write_staged_rows(&mut dst, &mut wcur, ok_layout, &[0u8; 15], 16));
+        assert_eq!(wcur, 256);
+        assert!(dst.iter().all(|&b| b == 0xAA));
 
         // `accumulate_staged_level` flags invalid inputs and oversized single/multi-mip totals.
         let align = rune_gpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
