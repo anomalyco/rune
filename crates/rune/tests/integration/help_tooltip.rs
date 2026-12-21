@@ -127,3 +127,32 @@ fn follows_its_element_and_flips_above_at_the_bottom() {
     assert_eq!(text, "Near the bottom");
     assert!(r[1] + r[3] <= e.rect[1], "above: {r:?} {e:?}");
 }
+
+#[test]
+fn press_that_arrives_with_pointer_hides_tooltip_until_pointer_leaves() {
+    let mut rt = runtime();
+    let (x, y) = centre(&rt, "copy");
+    rt.pointer_down(x, y);
+    rt.frame(0.0);
+    rt.pointer_up(x, y);
+    for _ in 0..60 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(tip(&rt), None, "direct tap must keep the pressed element's tooltip hidden");
+    assert_eq!(rt.state.presses, 1);
+
+    // Same-frame move + press onto another help element also suppresses it.
+    let (lx, ly) = centre(&rt, "low");
+    rt.pointer_move(lx, ly);
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(0.0);
+    rt.frame(2.0);
+    assert_eq!(tip(&rt), None, "same-frame move and press must keep tooltip hidden");
+
+    // Leaving and coming back re-arms the tooltip.
+    hover(&mut rt, "plain");
+    hover(&mut rt, "copy");
+    rt.frame(2.0);
+    assert_eq!(tip(&rt).as_deref(), Some("Copy the command"));
+}

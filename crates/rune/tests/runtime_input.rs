@@ -327,6 +327,8 @@ pub mod runtime {
             mod text_help_tests;
             #[path = "input/help_wait_tests.rs"]
             mod wait_tests;
+            #[path = "input/help/press_tests.rs"]
+            mod press_tests;
             #[doc(hidden)]
             #[path = "."]
             pub mod draw {
