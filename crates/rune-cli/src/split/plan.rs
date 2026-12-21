@@ -15,8 +15,8 @@ use crate::split::bridge::{
     MAIN_GLOBAL_BRIDGE_PREFIX, ModuleStampCursor, SHARED_FUNC_BRIDGE_PREFIX,
     count_generic_wrapper_ranks, next_bridge_name, rank_by_symbol, rank_host_imports,
 };
-use crate::split::dense::{DenseBitSet, DenseMap, check_dense_index, checked_dense_value};
-use crate::split::graph::{Owner, OwnerSlot, SlotMap, WbindgenDescriptors, func_slot};
+use crate::split::dense::{DenseBitSet, DenseMap, SlotMap, check_dense_index, checked_dense_value};
+use crate::split::graph::{Owner, OwnerSlot, WbindgenDescriptors, func_slot};
 use crate::split::names::DenseNames;
 use crate::split::reloc::{LinkingSymbol, ParsedDataKind, ParsedModule, ParsedTable};
 
@@ -295,11 +295,28 @@ pub(super) fn build_main_plan(
     table_type: TableType,
 ) -> Result<ModulePlan, CliError> {
     let (mut host_funcs, mut trampolines) = (DenseBitSet::new(), DenseBitSet::new());
+    let mut record_func = |f: u32| {
+        if f < module.num_imported_funcs { host_funcs.insert(f); }
+        else if dispatch_slots.contains_key(f) { trampolines.insert(f); }
+    };
     for &f in main_funcs {
         if let Some(off) = module.defined_func_offset(f) {
             for &callee in module.edges.direct_funcs(&module.bodies[off].direct_funcs) {
-                if callee < module.num_imported_funcs { host_funcs.insert(callee); }
-                else if dispatch_slots.contains_key(callee) { trampolines.insert(callee); }
+                record_func(callee);
+            }
+        }
+    }
+    for &d in main_data {
+        for r in &module.data_segments[d as usize].relocs {
+            if matches!(
+                r.entry.ty,
+                RelocationType::FunctionIndexI32
+                    | RelocationType::FunctionOffsetI32
+                    | RelocationType::FunctionOffsetI64
+            ) && let Some(LinkingSymbol::Func { index, .. }) =
+                module.linking.symbols.get(r.entry.index as usize)
+            {
+                record_func(*index);
             }
         }
     }

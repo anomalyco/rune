@@ -9,7 +9,7 @@ use wasmparser::{
 
 use crate::split::abi::SplitPoint;
 use crate::split::dense::{
-    DenseBitSet, DenseMap, FuncEdgeArena, check_dense_index, checked_dense_value,
+    DenseBitSet, DenseMap, FuncEdgeArena, SlotMap, check_dense_index, checked_dense_value,
 };
 use crate::split::graph::{Owner, build_split_plan};
 use crate::split::names::{
@@ -156,6 +156,42 @@ fn dense_map_get_insert_len_and_ascending_iter() {
 }
 
 #[test]
+fn dense_map_and_slot_map_remove_reinsert_and_max_end() {
+    let mut map = DenseMap::new();
+    assert_eq!(map.remove(0), None);
+    assert_eq!(map.remove(u32::MAX), None);
+    map.insert(1, 10);
+    map.insert(5, 50);
+    map.insert(9, 90);
+    assert_eq!(map.remove(3), None);
+    assert_eq!(map.remove(5), Some(50));
+    assert_eq!(map.remove(5), None);
+    assert_eq!((map.len(), map.get(5), map.contains_key(5)), (2, None, false));
+    assert_eq!(map.iter().collect::<Vec<_>>(), vec![(1, 10), (9, 90)]);
+    let mut fresh = DenseMap::new();
+    fresh.insert(1, 10);
+    fresh.insert(9, 90);
+    assert_eq!(map, fresh);
+    assert_eq!(map.insert(5, 55), None);
+    assert_eq!(map.remove(1), Some(10));
+    assert_eq!(map.remove(5), Some(55));
+    assert_eq!(map.remove(9), Some(90));
+    assert!(map.is_empty());
+
+    let mut slots = SlotMap::new(4);
+    assert!(slots.is_empty() && slots.max_end == 0);
+    slots.insert(2, 20);
+    slots.insert(10, 100);
+    slots.max_end = 11;
+    assert_eq!(slots.remove(1), None);
+    assert_eq!(slots.remove(12), None);
+    assert_eq!(slots.remove(2), Some(20));
+    assert_eq!(slots.iter().collect::<Vec<_>>(), vec![(10, 100)]);
+    assert_eq!(slots.remove(10), Some(100));
+    assert!(slots.is_empty() && slots.max_end == 11);
+}
+
+#[test]
 #[should_panic(expected = "u32::MAX")]
 fn dense_map_rejects_sentinel_value() {
     let mut map = DenseMap::new();
@@ -219,9 +255,16 @@ fn build_split_plan_rejects_out_of_range_indices_without_allocating() {
     let mut bad_elem = minimal_split_module();
     bad_elem.elements.push(ParsedElement {
         kind: ParsedElementKind::Active { table_index: 0, offset_const: Some(1) },
-        funcs: vec![HUGE],
+        funcs: vec![Some(HUGE)],
     });
     assert!(build_split_plan(&bad_elem).is_err());
+
+    let mut overflow_null = minimal_split_module();
+    overflow_null.elements.push(ParsedElement {
+        kind: ParsedElementKind::Active { table_index: 0, offset_const: Some(u32::MAX) },
+        funcs: vec![None],
+    });
+    assert!(build_split_plan(&overflow_null).is_err());
 
     let mut bad_call = minimal_split_module();
     bad_call.defined_func_types.push(0);
