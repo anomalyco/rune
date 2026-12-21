@@ -25,13 +25,22 @@ impl Knobs {
     }
 
     /// The floating panel's offset `[dx, dy]` in window points from its default top-right dock.
+    #[cfg(feature = "panel")]
     pub fn panel_offset(&self) -> [f32; 2] {
         self.current_panel_offset()
     }
+    /// The floating panel's offset `[dx, dy]` in window points (`[0.0, 0.0]` without `panel`).
+    #[cfg(not(feature = "panel"))]
+    pub fn panel_offset(&self) -> [f32; 2] {
+        [0.0, 0.0]
+    }
     /// Resets the floating panel back to its default top-right dock position `[0.0, 0.0]`.
     pub fn reset_panel_offset(&mut self) {
-        self.panel_offset = [0.0, 0.0];
-        self.reset_panel_drag();
+        #[cfg(feature = "panel")]
+        {
+            self.panel_offset = [0.0, 0.0];
+            self.reset_panel_drag();
+        }
     }
 
     /// The side panel's width, open or not.
@@ -80,15 +89,22 @@ impl Knobs {
         }
         self.open = true;
         self.picking = false;
-        self.kbd = false;
-        self.reset_panel_drag();
-        self.close_menu();
+        #[cfg(feature = "panel")]
+        {
+            self.kbd = false;
+            self.reset_panel_drag();
+            self.close_menu();
+        }
     }
     /// Starts picking a region of the window with the pointer.
     pub fn pick_region(&mut self) {
+        #[cfg(feature = "panel")]
         self.close_menu();
         self.picking = true;
-        self.hover = None;
+        #[cfg(feature = "panel")]
+        {
+            self.hover = None;
+        }
     }
     /// The group the panel shows, if not picking.
     pub fn current(&self, groups: &[Group]) -> Option<Group> {
@@ -98,17 +114,24 @@ impl Knobs {
         self.group.as_deref().and_then(|n| groups.iter().find(|g| g.name == n)).or(groups.first()).copied()
     }
     /// Puts the pointer over knob `name` (and option `option` of a choice), for a still or a test.
+    #[cfg(feature = "panel")]
     pub fn hover(&mut self, name: &str, option: Option<usize>) {
         name.clone_into(self.hot.get_or_insert_with(String::new));
         self.hot_opt = option.map(|j| (name.to_owned(), j));
     }
+    /// Puts the pointer over knob `name` (no-op without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn hover(&mut self, _name: &str, _option: Option<usize>) {}
     /// Sets the filter's text, in the field and in `query`.
     pub fn set_query(&mut self, q: &str) {
+        #[cfg(feature = "panel")]
         self.close_menu();
         q.clone_into(&mut self.query);
+        #[cfg(feature = "panel")]
         self.sync_edit();
     }
     /// Brings the field's text to `query`, if the app changed `query` itself.
+    #[cfg(feature = "panel")]
     pub(crate) fn sync_edit(&mut self) {
         if self.edit.text != self.query {
             self.edit.replace_text(self.query.clone());
@@ -121,16 +144,25 @@ impl Knobs {
         self.start_filter();
     }
     pub(crate) fn start_filter(&mut self) {
-        self.close_menu();
-        self.sync_edit();
+        #[cfg(feature = "panel")]
+        {
+            self.close_menu();
+            self.sync_edit();
+        }
         self.filtering = true;
-        self.edit.focused = true;
-        self.edit.set_selection(0, self.edit.text.len());
+        #[cfg(feature = "panel")]
+        {
+            self.edit.focused = true;
+            self.edit.set_selection(0, self.edit.text.len());
+        }
     }
     /// Stops filtering; focus goes back to the panel.
     pub(crate) fn stop_filter(&mut self) {
         self.filtering = false;
-        self.edit.focused = false;
+        #[cfg(feature = "panel")]
+        {
+            self.edit.focused = false;
+        }
     }
     /// The field's model, for [`rune::El::on_edit`].
     #[cfg(feature = "panel")]
@@ -150,29 +182,35 @@ impl Knobs {
     pub fn close(&mut self) {
         self.open = false;
         self.picking = false;
-        self.kbd = false;
         self.stop_filter();
-        self.close_menu();
-        self.hot = None;
-        self.hot_opt = None;
-        self.drag = None;
-        self.reset_panel_drag();
+        #[cfg(feature = "panel")]
+        {
+            self.kbd = false;
+            self.close_menu();
+            self.hot = None;
+            self.hot_opt = None;
+            self.drag = None;
+            self.reset_panel_drag();
+        }
     }
     pub fn toggle(&mut self) {
         if self.open { self.close() } else { self.show() }
     }
     /// Shows `group`'s knobs.
     pub fn pick(&mut self, group: &str) {
+        #[cfg(feature = "panel")]
         if self.group.as_deref() != Some(group) {
             self.cursor = 0;
         }
         group.clone_into(self.group.get_or_insert_with(String::new));
         self.set_folded(group, false);
         self.picking = false;
+        #[cfg(feature = "panel")]
         self.close_menu();
     }
 
     /// One step of `d` up or down (⇧ for 10×; a choice moves one option), undoable.
+    #[cfg(feature = "panel")]
     pub(crate) fn step(&mut self, d: &Knob, up: bool, big: bool) {
         let unit = if !d.labels.is_empty() { 1.0 } else if d.step > 0.0 { d.step } else { (d.max - d.min) / 100.0 };
         let unit = if big && d.labels.is_empty() { unit * 10.0 } else { unit };
@@ -185,20 +223,29 @@ impl Knobs {
     }
 
     /// Anything Reset would change in `g`.
+    #[cfg(feature = "panel")]
     pub fn can_reset(&self, g: &Group) -> bool {
         g.knobs.iter().any(|k| (self.get(k) - k.default).abs() > 1e-4) || self.active.get(g.name).is_some_and(|a| self.drifted(g, a))
+    }
+    /// Anything Reset would change in `g` (`false` without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn can_reset(&self, _g: &Group) -> bool {
+        false
     }
 
     /// Remembers the values for Undo, once per change: call it before a change the panel makes
     /// itself (a drag calls it once, as it starts). A new change drops what Redo had.
     pub fn checkpoint(&mut self) {
-        if self.undo.back() != Some(&self.values) {
-            self.undo.push_back(self.values.clone());
-            if self.undo.len() > 100 {
-                self.undo.pop_front();
+        #[cfg(feature = "panel")]
+        {
+            if self.undo.back() != Some(&self.values) {
+                self.undo.push_back(self.values.clone());
+                if self.undo.len() > 100 {
+                    self.undo.pop_front();
+                }
             }
+            self.redo.clear();
         }
-        self.redo.clear();
     }
     /// Sets `k` to `v` so Undo can take it back.
     pub fn change(&mut self, k: &Knob, v: f32) {
@@ -208,22 +255,44 @@ impl Knobs {
         }
     }
     /// Takes back the last change. True if there was one.
+    #[cfg(feature = "panel")]
     pub fn undo(&mut self) -> bool {
         let Some(v) = self.undo.pop_back() else { return false };
         self.redo.push(std::mem::replace(&mut self.values, v));
         true
     }
+    /// Takes back the last change (`false` without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn undo(&mut self) -> bool {
+        false
+    }
     /// Puts back the change Undo took. True if there was one.
+    #[cfg(feature = "panel")]
     pub fn redo(&mut self) -> bool {
         let Some(v) = self.redo.pop() else { return false };
         self.undo.push_back(std::mem::replace(&mut self.values, v));
         true
     }
+    /// Puts back the change Undo took (`false` without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn redo(&mut self) -> bool {
+        false
+    }
+    #[cfg(feature = "panel")]
     pub fn can_undo(&self) -> bool {
         !self.undo.is_empty()
     }
+    #[cfg(not(feature = "panel"))]
+    pub fn can_undo(&self) -> bool {
+        false
+    }
+    #[cfg(feature = "panel")]
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
+    }
+    #[cfg(not(feature = "panel"))]
+    pub fn can_redo(&self) -> bool {
+        false
     }
 
     /// What `k` was when the values were last kept.
@@ -262,6 +331,7 @@ impl Knobs {
     }
 
     /// Each of `g`'s knobs to a random value in its range.
+    #[cfg(feature = "panel")]
     pub fn random(&mut self, g: &Group) {
         self.checkpoint();
         if self.seed == 0 {
@@ -278,12 +348,93 @@ impl Knobs {
             self.set(k, (lo + f * (hi - lo)).clamp(lo, hi) as f32);
         }
     }
+    /// Each of `g`'s knobs to a random value in its range (no-op without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn random(&mut self, _g: &Group) {}
 
     /// Puts one knob back to its default, undoably.
     pub fn reset_knob(&mut self, d: &Knob) {
         if self.values.contains_key(d.name) {
             self.checkpoint();
             self.values.remove(d.name);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Group, Knob, Knobs, Preset};
+
+    const A: Knob = Knob::new("A", 0.0, 10.0, 5.0);
+    const B: Knob = Knob::new("B", 0.0, 4.0, 1.0);
+    const G: Group = Group::new("G", "g", &[A, B]).presets(&[Preset {
+        name: "Wide",
+        values: &[("A", 9.0), ("B", 1.0)],
+    }]);
+
+    #[test]
+    fn values_and_saved_maps_work_without_panel_state() {
+        let mut k = Knobs::default();
+        assert!(k.values.is_empty());
+        assert!(k.saved.is_empty());
+        assert_eq!(k.panel_offset(), [0.0, 0.0]);
+        assert!(!k.can_undo());
+        assert!(!k.can_redo());
+        assert!(!k.undo());
+        assert!(!k.redo());
+        let copy = k.clone();
+        assert_eq!(copy, k);
+        assert!(!format!("{k:?}").is_empty());
+
+        k.set(&A, 8.0);
+        assert_eq!(k.values.get(A.name), Some(&8.0));
+        k.set(&A, 99.0);
+        assert_eq!(k.values.get(A.name), Some(&10.0));
+
+        let wide = k.preset(&G, "Wide").expect("declared preset");
+        assert_eq!(wide.get(A.name), Some(&9.0));
+        assert_eq!(wide.get(B.name), Some(&1.0));
+        assert!(k.preset(&G, "Missing").is_none());
+
+        k.apply(&G, "Wide");
+        assert_eq!(k.values.get(A.name), Some(&9.0));
+        assert!(!k.values.contains_key(B.name));
+
+        let saved_name = k.save(&G);
+        assert_eq!(saved_name, "Saved 1");
+        assert_eq!(k.saved.get(G.name).map(Vec::len), Some(1));
+        assert!(k.preset(&G, &saved_name).is_some());
+
+        #[cfg(feature = "panel")]
+        assert_eq!(k.code(&G), "A = 9\nB = 1");
+        #[cfg(not(feature = "panel"))]
+        assert_eq!(k.code(&G), "A = 5\nB = 1");
+
+        k.delete(&G, &saved_name);
+        assert_eq!(k.saved.get(G.name).map(Vec::len), Some(0));
+        assert!(k.preset(&G, &saved_name).is_none());
+
+        k.apply(&G, "Default");
+        assert!(k.values.is_empty());
+
+        k.hover("A", None);
+        k.reset_panel_offset();
+        k.open_groups(&[G]);
+        k.filter_groups(&[G], "a");
+        assert!(!k.open_choice(&[G], "A"));
+
+        #[cfg(not(feature = "panel"))]
+        {
+            k.set(&A, 7.0);
+            assert_eq!(k.get(&A), A.default);
+            assert_eq!(k.active(&G), "Default");
+            assert!(!k.can_reset(&G));
+            k.reset(&G);
+            assert!(k.values.is_empty());
+            assert!(!k.can_undo());
+            assert!(!k.can_redo());
+            k.random(&G);
+            assert!(k.values.is_empty());
         }
     }
 }

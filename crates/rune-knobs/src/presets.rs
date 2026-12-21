@@ -34,17 +34,21 @@ impl PresetSrc<'_> {
 impl Knobs {
     /// Back to the active preset, or, already there, to the defaults.
     pub fn reset(&mut self, g: &Group) {
-        let at = self.active.get(g.name).cloned();
-        match at {
-            Some(name) if self.drifted(g, &name) => self.apply(g, &name),
-            _ => {
-                self.checkpoint();
-                for k in g.knobs {
-                    self.values.remove(k.name);
+        #[cfg(feature = "panel")]
+        {
+            if let Some(name) = self.active.get(g.name).cloned() {
+                if self.drifted(g, &name) {
+                    self.apply(g, &name);
+                    return;
                 }
-                self.active.remove(g.name);
             }
         }
+        self.checkpoint();
+        for k in g.knobs {
+            self.values.remove(k.name);
+        }
+        #[cfg(feature = "panel")]
+        self.active.remove(g.name);
     }
 
     /// A preset's values for every knob in `g`, defaults filled in; "Default" is the defaults.
@@ -87,6 +91,7 @@ impl Knobs {
                 self.set(k, v);
             }
         }
+        #[cfg(feature = "panel")]
         if name == DEFAULT {
             self.active.remove(g.name);
         } else {
@@ -94,8 +99,14 @@ impl Knobs {
         }
     }
     /// The preset `g` last applied ("Default" if none).
+    #[cfg(feature = "panel")]
     pub fn active(&self, g: &Group) -> &str {
         self.active.get(g.name).map_or(DEFAULT, |s| s.as_str())
+    }
+    /// The preset `g` last applied ("Default" without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn active(&self, _g: &Group) -> &str {
+        DEFAULT
     }
     /// The values have moved off preset `name`.
     pub fn drifted(&self, g: &Group, name: &str) -> bool {
@@ -119,6 +130,7 @@ impl Knobs {
             }
         }
         list.push((name.clone(), vals));
+        #[cfg(feature = "panel")]
         self.active.insert(g.name.to_owned(), name.clone());
         name
     }
@@ -126,6 +138,7 @@ impl Knobs {
         if let Some(list) = self.saved.get_mut(g.name) {
             list.retain(|(n, _)| n != name);
         }
+        #[cfg(feature = "panel")]
         if self.active.get(g.name).is_some_and(|a| a == name) {
             self.active.remove(g.name);
         }

@@ -1,9 +1,13 @@
 //! Keyboard bindings, toggle chord (`⌃⌥⌘K` on macOS, `Ctrl+Alt+Shift+K` elsewhere), and panel key
 //! navigation for [`Knobs`].
 
-use rune::{Key, KeyEvent};
+#[cfg(feature = "panel")]
+use rune::Key;
+use rune::KeyEvent;
 
-use crate::{Group, Knobs, menu};
+#[cfg(feature = "panel")]
+use crate::menu;
+use crate::{Group, Knobs};
 
 const TOGGLE_MAC: rune::Chord = rune::Chord::new(rune::ChordKey::Char('k'))
     .with(rune::ChordMod::Ctrl)
@@ -52,6 +56,7 @@ pub fn next_group_keybind() -> rune::Keybind {
         .on_chords(rune::KeyPlatform::Linux, &[NEXT_GROUP_OTHER])
 }
 
+#[cfg(feature = "panel")]
 pub(crate) fn group_step_chord(ev: &KeyEvent, tx: Option<&rune::Tx>) -> Option<bool> {
     if tx.is_some_and(|tx| tx.key_modifier_state().alt_graph()) {
         return None;
@@ -75,6 +80,7 @@ pub(crate) fn group_step_chord(ev: &KeyEvent, tx: Option<&rune::Tx>) -> Option<b
     }
 }
 
+#[cfg(feature = "panel")]
 fn plain_escape(ev: &KeyEvent) -> bool {
     ev.key == Key::Escape && !(ev.mods.cmd || ev.mods.alt || ev.mods.ctrl || ev.mods.shift)
 }
@@ -85,10 +91,8 @@ fn plain_escape(ev: &KeyEvent) -> bool {
 /// Use [`key_groups`] instead in `AppSpec::on_key` when you also want `⌃⌥[` / `⌃⌥]`
 /// (`Ctrl+Alt+Shift+[` / `Ctrl+Alt+Shift+]` on Windows and Linux) to switch groups while the panel
 /// is open, with slide motion applied only to panel open/close.
+#[cfg(feature = "panel")]
 pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
-    if !cfg!(feature = "panel") {
-        return false;
-    }
     if keybind().matches(ev) {
         k.toggle();
         return true;
@@ -104,14 +108,17 @@ pub fn key(k: &mut Knobs, ev: &KeyEvent) -> bool {
     false
 }
 
+/// Without the `panel` feature, handles no keys and returns `false`.
+#[cfg(not(feature = "panel"))]
+pub fn key(_k: &mut Knobs, _ev: &KeyEvent) -> bool {
+    false
+}
+
 /// Like [`key`], using layout-aware [`rune::Keybind::matches_tx`] (rejecting `AltGr`), applying
 /// `tx.motion(k.slide())` on panel open/close and `tx.instant()` on menu dismissal or `⌃⌥[` / `⌃⌥]`
 /// (`Ctrl+Alt+Shift+[` / `Ctrl+Alt+Shift+]` on Windows and Linux) group cycling while open.
+#[cfg(feature = "panel")]
 pub fn key_groups(k: &mut Knobs, groups: &[Group], ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
-    if !cfg!(feature = "panel") {
-        let _ = (k, groups, ev, tx);
-        return false;
-    }
     if !tx.key_modifier_state().alt_graph() && keybind().matches_tx(ev, tx) {
         k.toggle();
         tx.motion(k.slide());
@@ -139,10 +146,17 @@ pub fn key_groups(k: &mut Knobs, groups: &[Group], ev: &KeyEvent, tx: &mut rune:
     false
 }
 
+/// Without the `panel` feature, handles no keys and returns `false`.
+#[cfg(not(feature = "panel"))]
+pub fn key_groups(_k: &mut Knobs, _groups: &[Group], _ev: &KeyEvent, _tx: &mut rune::Tx) -> bool {
+    false
+}
+
 /// [`Knobs::panel_key`] as the keys of a playground story's side column, for
 /// `rune::Story::side_keys` beside [`crate::inline`]: ↑ ↓ pick a knob, ← → step it (⇧ for 10×),
 /// Enter or Space opens a choice knob's dropdown, and `[` and `]` switch groups. It leaves Esc,
 /// Tab and 1–9 to the playground unless a knobs dropdown is open.
+#[cfg(feature = "panel")]
 pub fn side_key<S: 'static>(
     groups: &'static [Group],
     lens: fn(&mut S) -> &mut Knobs,
@@ -150,6 +164,16 @@ pub fn side_key<S: 'static>(
     move |s, ev, tx| side_key_inner(lens(s), groups, ev, tx)
 }
 
+/// Without the `panel` feature, handles no keys and returns `false`.
+#[cfg(not(feature = "panel"))]
+pub fn side_key<S: 'static>(
+    _groups: &'static [Group],
+    _lens: fn(&mut S) -> &mut Knobs,
+) -> impl Fn(&mut S, &KeyEvent, &mut rune::Tx) -> bool + 'static {
+    |_, _, _| false
+}
+
+#[cfg(feature = "panel")]
 #[inline(never)]
 fn side_key_inner(k: &mut Knobs, groups: &'static [Group], ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
     k.prune_menu(groups, groups.len() > 1, None);
@@ -200,10 +224,16 @@ impl Knobs {
 
     /// Opens the searchable group picker on the current group when `groups` has more than one
     /// group.
+    #[cfg(feature = "panel")]
     pub fn open_groups(&mut self, groups: &[Group]) {
         self.open_groups_from(groups, None);
     }
 
+    /// Opens the searchable group picker (no-op without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn open_groups(&mut self, _groups: &[Group]) {}
+
+    #[cfg(feature = "panel")]
     pub(crate) fn open_groups_from(&mut self, groups: &[Group], return_to: Option<&str>) {
         if groups.len() <= 1 {
             self.close_menu();
@@ -223,6 +253,7 @@ impl Knobs {
 
     /// Opens the searchable group picker filtered by `query` when `groups` has more than one
     /// group.
+    #[cfg(feature = "panel")]
     pub fn filter_groups(&mut self, groups: &[Group], query: &str) {
         if groups.len() <= 1 {
             self.close_menu();
@@ -231,8 +262,13 @@ impl Knobs {
         self.step_menu(menu::Event::OpenGroupsWith { groups, query, return_to: None });
     }
 
+    /// Opens the searchable group picker (no-op without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn filter_groups(&mut self, _groups: &[Group], _query: &str) {}
+
     /// Opens the multi-choice dropdown menu for `knob` (by key or display title), switching to
     /// its group when needed. Returns `true` if `knob` is a choice in `groups`.
+    #[cfg(feature = "panel")]
     pub fn open_choice(&mut self, groups: &[Group], knob: &str) -> bool {
         let found = groups.iter().find_map(|g| {
             g.knobs
@@ -259,14 +295,28 @@ impl Knobs {
         true
     }
 
+    /// Opens the multi-choice dropdown menu (`false` without the `panel` feature).
+    #[cfg(not(feature = "panel"))]
+    pub fn open_choice(&mut self, _groups: &[Group], _knob: &str) -> bool {
+        false
+    }
+
     /// Keys for the panel while it has focus: ↑/↓ pick a knob, ←/→ step it (⇧ for 10×; a choice
     /// moves one option), Enter or Space opens a choice knob's dropdown, 1–9 pick an option of a
     /// choice knob, `/` opens the searchable group picker, Tab, ⇧Tab, `[` and `]` switch groups,
     /// and Esc closes an open popover menu or the panel. True if taken.
+    #[cfg(feature = "panel")]
     pub fn panel_key(&mut self, groups: &[Group], ev: &KeyEvent) -> bool {
         self.panel_key_with_focus(groups, ev, None, None)
     }
 
+    /// Without the `panel` feature, handles no keys and returns `false`.
+    #[cfg(not(feature = "panel"))]
+    pub fn panel_key(&mut self, _groups: &[Group], _ev: &KeyEvent) -> bool {
+        false
+    }
+
+    #[cfg(feature = "panel")]
     pub(crate) fn panel_key_with_focus(
         &mut self,
         groups: &[Group],
