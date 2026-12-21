@@ -39,17 +39,24 @@ pub fn edge_el_key(graph_key: &str, edge_id: &GraphEdgeId) -> String {
 
 /// Resolves an edge's accessible name: its non-blank label when present, otherwise
 /// `"From {source title} to {target title}"` (falling back to node IDs for blank titles).
-fn edge_accessible_name(state: &NodeGraphState, edge: &GraphEdge) -> String {
+fn edge_accessible_name(
+    state: &NodeGraphState,
+    node_index: &HashMap<&GraphNodeId, usize>,
+    edge: &GraphEdge,
+) -> String {
     if let Some(label) = edge.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         return label.to_owned();
     }
-    let from_name = state
-        .node(&edge.from.node)
+    let nodes = state.nodes();
+    let from_name = node_index
+        .get(&edge.from.node)
+        .and_then(|&i| nodes.get(i))
         .map(|n| n.title.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| edge.from.node.as_str());
-    let to_name = state
-        .node(&edge.to.node)
+    let to_name = node_index
+        .get(&edge.to.node)
+        .and_then(|&i| nodes.get(i))
         .map(|n| n.title.trim())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| edge.to.node.as_str());
@@ -173,7 +180,7 @@ pub(super) fn push_edge_overlays(
                 let press_ctx = shared.clone();
                 let key_ctx = shared.clone();
                 let key_id = edge.id.clone();
-                let accessible_name = edge_accessible_name(state, edge);
+                let accessible_name = edge_accessible_name(state, node_index, edge);
                 let mut pill = base
                     .role("button")
                     .role_description("edge label")
@@ -211,7 +218,7 @@ pub(super) fn push_edge_overlays(
                 }
                 out.push(pill.focus_ring(look.focus_ring_width, 1.0, look.focus_ring));
             } else if make_edge_stop {
-                let accessible_name = edge_accessible_name(state, edge);
+                let accessible_name = edge_accessible_name(state, node_index, edge);
                 out.push(wire_edge_select_button(
                     base,
                     edge.id.clone(),
@@ -237,7 +244,7 @@ pub(super) fn push_edge_overlays(
                 .size(EDGE_STOP_SIZE, EDGE_STOP_SIZE)
                 .radius(EDGE_STOP_SIZE * 0.5)
                 .paint_order(4);
-            let accessible_name = edge_accessible_name(state, edge);
+            let accessible_name = edge_accessible_name(state, node_index, edge);
             out.push(wire_edge_select_button(
                 base,
                 edge.id.clone(),
