@@ -9,6 +9,7 @@ use rune_svg::{Cap, Fill, Join, Transform};
 
 use super::super::convex;
 use super::super::dash::{self, DashArray, MAX_DASH_VAL};
+use super::super::is_non_rendering;
 
 mod keys;
 mod scan;
@@ -41,11 +42,6 @@ pub const MAX_SKEW_DEG: f32 = rune_image::SvgLimits::MAX_SKEW_DEG;
 pub const MIN_SPLINE_Y: f32 = rune_image::SvgLimits::MIN_SPLINE_Y;
 pub const MAX_SPLINE_Y: f32 = rune_image::SvgLimits::MAX_SPLINE_Y;
 const MAX_ATTRS_PER_TAG: usize = rune_image::SvgLimits::MAX_ATTRS_PER_TAG;
-
-const NON_RENDERING: [&str; 15] = [
-    "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker",
-    "filter", "title", "desc", "metadata", "style", "script", "foreignObject",
-];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum AttrKind {
@@ -294,7 +290,7 @@ fn compile_inner(body: &str, view: f32) -> Option<CompileOutcome> {
                     return None;
                 }
                 let in_hidden = stack.last().is_some_and(|e| e.skip_subtree);
-                if in_hidden || NON_RENDERING.contains(&tag) {
+                if in_hidden || is_non_rendering(tag) {
                         if !self_closing {
                             stack.push(StackEntry { tag, node_id: None, pushed_group: false, skip_subtree: true, base_geom: None, base_paint: None, base_opacity: 1.0, has_transform: false });
                         }

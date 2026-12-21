@@ -16,14 +16,15 @@
 
 mod bounds;
 
-use rune_core::fx::FxHashMap;
+use std::collections::HashMap;
+
 use rune_core::{SmallBuf, SmallVec};
 use rune_svg::{Fill, Point, Transform};
 
 use super::area;
 use super::convex;
 use super::view_box;
-use super::{attr, ctm_is_safe, element_path, element_shape, paint_shape, then, transform, union};
+use super::{PaintArgs, attr, ctm_is_safe, element_path, element_shape, paint_shape_dirty, then, transform, union_rect};
 pub use bounds::{BBox, shape_bbox};
 use bounds::{group_bbox, is_degenerate_shape};
 
@@ -63,10 +64,83 @@ struct ClipPathDef<'a> {
     shapes: SmallBuf<ClipShape<'a>, 4>,
 }
 
+/// Device-space target canvas parameters for `<clipPath>` rasterization.
+#[derive(Clone, Copy)]
+pub(super) struct ClipTarget {
+    pub(super) ctm: Transform,
+    pub(super) origin: Point,
+    pub(super) px: u32,
+}
+
+/// Rasterized clip or layer coverage buffer paired with its tight non-zero bounding rectangle.
+///
+/// Invariant: every byte of `buf` outside `dirty` is `0`.
+pub(super) struct ClipMask {
+    pub(super) buf: Vec<u8>,
+    pub(super) dirty: [u32; 4],
+}
+
+/// Outcome of resolving a `clip-path="url(#id)"` reference without allocating a mask on misses
+/// or all-zero clips.
+pub(super) enum ResolvedClip {
+    /// Reference did not resolve (or hit the recursion/cycle guard): treat as unclipped.
+    Unclipped,
+    /// Reference resolved to an all-zero mask: clip out everything.
+    Empty,
+    /// Reference resolved to a non-empty coverage mask bounded by [`ClipMask::dirty`].
+    Mask(ClipMask),
+}
+
+struct PooledMask {
+    buf: Vec<u8>,
+    dirty: Option<(usize, [u32; 4])>,
+}
+
+/// Reusable coverage-mask buffer pool shared across `<clipPath>` evaluation, isolated group
+/// layers, and combined fill+stroke shape passes.
+///
+/// Clearing is deferred until checkout so trailing buffers dropped at the end of an icon render
+/// are never redundantly zeroed, and only the recorded dirty rectangle is cleared.
+#[derive(Default)]
+pub(super) struct ClipScratch {
+    pool: Vec<PooledMask>,
+}
+
+impl ClipScratch {
+    /// Returns a zero-filled `Vec<u8>` of length `len`, reusing a pooled allocation when available.
+    pub(super) fn take_zeroed(&mut self, len: usize) -> Vec<u8> {
+        match self.pool.pop() {
+            Some(mut entry) => {
+                if let Some((stride, rect)) = entry.dirty {
+                    clear_mask_rect(&mut entry.buf, stride, rect);
+                }
+                entry.buf.resize(len, 0);
+                entry.buf
+            }
+            None => vec![0u8; len],
+        }
+    }
+
+    /// Returns `buf` to the pool, recording that all non-zero bytes lie within `dirty` (at row
+    /// width `stride`), or `None` when `buf` is already all zeroes.
+    pub(super) fn recycle(&mut self, buf: Vec<u8>, stride: usize, dirty: Option<[u32; 4]>) {
+        if buf.capacity() == 0 {
+            return;
+        }
+        self.pool.push(PooledMask { buf, dirty: dirty.map(|rect| (stride, rect)) });
+    }
+
+    /// Returns a [`ClipMask`] to the pool with its recorded dirty rectangle.
+    pub(super) fn recycle_mask(&mut self, mask: ClipMask, stride: usize) {
+        self.recycle(mask.buf, stride, Some(mask.dirty));
+    }
+}
+
 /// All `<clipPath id="...">` definitions found in an icon body.
 pub struct ClipDefs<'a> {
-    // Capped at `MAX_CLIP_PATHS` (64) per icon, bounding worst-case collisions.
-    defs: FxHashMap<&'a str, ClipPathDef<'a>>,
+    // Uses `std::collections::HashMap` (SipHash) because `id` attributes come from untrusted
+    // SVG icon bodies; also capped at `MAX_CLIP_PATHS` (64) per icon.
+    defs: HashMap<&'a str, ClipPathDef<'a>>,
 }
 
 /// Yields the next XML element start, self-closing, or end tag from `rest` (starting with `<`
@@ -255,14 +329,63 @@ pub fn is_empty_mask(mask: &[u8]) -> bool {
     !mask.iter().any(|&c| c != 0)
 }
 
+#[inline]
+pub(super) fn union_dirty(acc: Option<[u32; 4]>, add: [u32; 4]) -> Option<[u32; 4]> {
+    Some(match acc {
+        Some([ax0, ay0, ax1, ay1]) => [ax0.min(add[0]), ay0.min(add[1]), ax1.max(add[2]), ay1.max(add[3])],
+        None => add,
+    })
+}
+
+#[inline]
+pub(super) fn intersect_rect(a: [u32; 4], b: [u32; 4]) -> Option<[u32; 4]> {
+    let x0 = a[0].max(b[0]);
+    let y0 = a[1].max(b[1]);
+    let x1 = a[2].min(b[2]);
+    let y1 = a[3].min(b[3]);
+    if x0 < x1 && y0 < y1 { Some([x0, y0, x1, y1]) } else { None }
+}
+
+fn clear_mask_rect(mask: &mut [u8], stride: usize, rect: [u32; 4]) {
+    if stride == 0 || mask.is_empty() || rect[3] <= rect[1] {
+        return;
+    }
+    let x0 = (rect[0] as usize).min(stride);
+    let x1 = (rect[2] as usize).min(stride);
+    if x1 <= x0 {
+        return;
+    }
+    for y in rect[1] as usize..rect[3] as usize {
+        let Some(row) = y.checked_mul(stride) else { break };
+        let Some(start) = row.checked_add(x0) else { break };
+        if start >= mask.len() {
+            break;
+        }
+        let end = row.saturating_add(x1).min(mask.len());
+        mask[start..end].fill(0);
+    }
+}
+
+fn is_empty_mask_rect(mask: &[u8], stride: usize, rect: [u32; 4]) -> bool {
+    let [x0, y0, x1, y1] = rect.map(|v| v as usize);
+    for y in y0..y1 {
+        let start = y * stride + x0;
+        let end = y * stride + x1;
+        if mask[start..end].iter().any(|&c| c != 0) {
+            return false;
+        }
+    }
+    true
+}
+
 impl<'a> ClipDefs<'a> {
     /// Collects all `<clipPath id="...">` definitions from `body`.
     /// Zero allocations when `body` does not contain `clipPath`.
     pub fn parse(body: &'a str) -> Self {
         if !body.contains("clipPath") {
-            return Self { defs: FxHashMap::default() };
+            return Self { defs: HashMap::new() };
         }
-        let mut defs: FxHashMap<&'a str, ClipPathDef<'a>> = FxHashMap::default();
+        let mut defs: HashMap<&'a str, ClipPathDef<'a>> = HashMap::new();
         let mut rule_stack: SmallVec<Fill, 16> = SmallVec::new();
         let mut active: Option<(&'a str, ClipPathDef<'a>, Fill)> = None;
         // Nesting depth inside an open `<clipPath>` (0 = direct child of `<clipPath>`).
@@ -368,16 +491,14 @@ impl<'a> ClipDefs<'a> {
         px: u32,
         bbox: impl FnOnce() -> Option<BBox>,
     ) -> Option<Vec<u8>> {
-        if !self.defs.contains_key(id) {
-            return None;
+        let mut paint_buf = Vec::new();
+        let mut scratch = ClipScratch::default();
+        let target = ClipTarget { ctm, origin, px };
+        match self.resolve_shape_mask_with(id, target, &mut paint_buf, &mut scratch, bbox) {
+            ResolvedClip::Unclipped => None,
+            ResolvedClip::Empty => Some(vec![0u8; (px as usize).saturating_mul(px as usize)]),
+            ResolvedClip::Mask(mask) => Some(mask.buf),
         }
-        let mut bbox_cell = Some(bbox);
-        let mut cached_bbox: Option<Option<BBox>> = None;
-        let mut get_bbox = || -> Option<BBox> {
-            *cached_bbox.get_or_insert_with(|| bbox_cell.take().and_then(|f| f()))
-        };
-        let mut visiting: SmallVec<usize, MAX_CLIP_DEPTH> = SmallVec::new();
-        self.rasterize_def(id, ctm, origin, px, &mut get_bbox, &mut visiting)
     }
 
     /// Rasterizes the clip mask for a `<g>`/`<a>`/`<svg>` group referencing `id`, lazily
@@ -393,78 +514,187 @@ impl<'a> ClipDefs<'a> {
         self.resolve_shape_mask(id, ctm, origin, px, || group_bbox(after_group))
     }
 
-    fn rasterize_def(
+    pub(super) fn resolve_shape_mask_with(
         &self,
         id: &str,
-        element_ctm: Transform,
-        origin: Point,
-        px: u32,
+        target: ClipTarget,
+        paint_buf: &mut Vec<u8>,
+        scratch: &mut ClipScratch,
+        bbox: impl FnOnce() -> Option<BBox>,
+    ) -> ResolvedClip {
+        let Some(def) = self.defs.get(id) else {
+            return ResolvedClip::Unclipped;
+        };
+        let mut bbox_cell = Some(bbox);
+        let mut cached_bbox: Option<Option<BBox>> = None;
+        let mut get_bbox = || -> Option<BBox> {
+            *cached_bbox.get_or_insert_with(|| bbox_cell.take().and_then(|f| f()))
+        };
+        let mut visiting: SmallVec<usize, MAX_CLIP_DEPTH> = SmallVec::new();
+        self.rasterize_def(def, target, &mut get_bbox, &mut visiting, paint_buf, scratch)
+    }
+
+    pub(super) fn resolve_group_mask_with(
+        &self,
+        id: &str,
+        target: ClipTarget,
+        paint_buf: &mut Vec<u8>,
+        scratch: &mut ClipScratch,
+        after_group: &str,
+    ) -> ResolvedClip {
+        self.resolve_shape_mask_with(id, target, paint_buf, scratch, || group_bbox(after_group))
+    }
+
+    fn rasterize_def(
+        &self,
+        def: &ClipPathDef<'a>,
+        target: ClipTarget,
         bbox_fn: &mut dyn FnMut() -> Option<BBox>,
         visiting: &mut SmallVec<usize, MAX_CLIP_DEPTH>,
-    ) -> Option<Vec<u8>> {
-        let def = self.defs.get(id)?;
+        paint_buf: &mut Vec<u8>,
+        scratch: &mut ClipScratch,
+    ) -> ResolvedClip {
         let addr = std::ptr::from_ref(def).addr();
         if visiting.len() >= MAX_CLIP_DEPTH || visiting.contains(&addr) {
-            return None;
+            return ResolvedClip::Unclipped;
         }
         visiting.push(addr);
 
-        let len = (px as usize).saturating_mul(px as usize);
-        let clip_ctm = def.transform.map_or(element_ctm, |t| then(t, element_ctm));
+        let px = target.px;
+        let stride = px as usize;
+        let len = stride.saturating_mul(stride);
+        let clip_ctm = def.transform.map_or(target.ctm, |t| then(t, target.ctm));
         let shape_base_ctm = match def.units {
             ClipUnits::UserSpaceOnUse => clip_ctm,
             ClipUnits::ObjectBoundingBox => {
                 let Some(bbox_tr) = bbox_fn().and_then(BBox::to_transform) else {
                     visiting.pop();
-                    return Some(vec![0u8; len]);
+                    return ResolvedClip::Empty;
                 };
                 then(bbox_tr, clip_ctm)
             }
         };
 
-        let mut mask = vec![0u8; len];
-        if !def.shapes.is_empty() && ctm_is_safe(shape_base_ctm) {
-            let mut scratch = vec![0u8; len];
-            for cs in &def.shapes {
-                if is_degenerate_shape(cs.el) {
-                    continue;
-                }
-                let sctm = cs.transform.map_or(shape_base_ctm, |t| then(t, shape_base_ctm));
-                if !ctm_is_safe(sctm) {
-                    continue;
-                }
+        if def.shapes.is_empty() || !ctm_is_safe(shape_base_ctm) {
+            visiting.pop();
+            return ResolvedClip::Empty;
+        }
+
+        let mut mask: Option<Vec<u8>> = None;
+        let mut mask_dirty: Option<[u32; 4]> = None;
+        for cs in &def.shapes {
+            if is_degenerate_shape(cs.el) {
+                continue;
+            }
+            let sctm = cs.transform.map_or(shape_base_ctm, |t| then(t, shape_base_ctm));
+            if !ctm_is_safe(sctm) {
+                continue;
+            }
+            let mut parsed_els = Vec::new();
+            let shape = if let Some(s) = element_shape(cs.el) {
+                s
+            } else {
                 let Some(d) = element_path(cs.el) else { continue };
                 if d.len() > 128 * 1024 {
                     continue;
                 }
-                let els = convex::parse(&d);
-                let shape = element_shape(cs.el).unwrap_or(area::Shape::Path(els.as_slice()));
-                if let Some(child_clip_id) = cs.clip_path {
-                    let mut shape_buf = vec![0u8; len];
-                    paint_shape(&shape, sctm, origin, px, None, cs.clip_rule, 1.0, &mut scratch, &mut shape_buf);
-                    let mut child_bbox_cached: Option<Option<BBox>> = None;
-                    let mut child_bbox = || -> Option<BBox> {
-                        *child_bbox_cached.get_or_insert_with(|| shape_bbox(cs.el, &els))
+                parsed_els = convex::parse(&d);
+                area::Shape::Path(parsed_els.as_slice())
+            };
+            if paint_buf.len() < len {
+                paint_buf.resize(len, 0);
+            }
+            let args = PaintArgs { ctm: sctm, origin: target.origin, px, pen: None, fill: cs.clip_rule, alpha: 1.0 };
+            if let Some(child_clip_id) = cs.clip_path {
+                let mut shape_buf = scratch.take_zeroed(len);
+                let shape_dirty = paint_shape_dirty(&shape, &args, None, &mut paint_buf[..len], &mut shape_buf);
+                if let Some(sr) = shape_dirty {
+                    let child_res = match self.defs.get(child_clip_id) {
+                        Some(child_def) => {
+                            let mut child_bbox_cached: Option<Option<BBox>> = None;
+                            let mut child_bbox = || -> Option<BBox> {
+                                *child_bbox_cached.get_or_insert_with(|| shape_bbox(cs.el, &parsed_els))
+                            };
+                            let child_target = ClipTarget { ctm: sctm, origin: target.origin, px };
+                            self.rasterize_def(child_def, child_target, &mut child_bbox, visiting, paint_buf, scratch)
+                        }
+                        None => ResolvedClip::Unclipped,
                     };
-                    if let Some(child_mask) = self.rasterize_def(child_clip_id, sctm, origin, px, &mut child_bbox, visiting) {
-                        mul_mask(&mut shape_buf, &child_mask);
+                    match child_res {
+                        ResolvedClip::Unclipped => {
+                            let dst = mask.get_or_insert_with(|| scratch.take_zeroed(len));
+                            union_rect(dst, &shape_buf, stride, sr, 1.0);
+                            mask_dirty = union_dirty(mask_dirty, sr);
+                        }
+                        ResolvedClip::Empty => {}
+                        ResolvedClip::Mask(child_mask) => {
+                            if let Some(ir) = intersect_rect(sr, child_mask.dirty) {
+                                mul_mask_rect(&mut shape_buf, &child_mask.buf, stride, ir);
+                                let dst = mask.get_or_insert_with(|| scratch.take_zeroed(len));
+                                union_rect(dst, &shape_buf, stride, ir, 1.0);
+                                mask_dirty = union_dirty(mask_dirty, ir);
+                            }
+                            scratch.recycle_mask(child_mask, stride);
+                        }
                     }
-                    union(&mut mask, &shape_buf, 1.0);
-                } else {
-                    paint_shape(&shape, sctm, origin, px, None, cs.clip_rule, 1.0, &mut scratch, &mut mask);
+                }
+                scratch.recycle(shape_buf, stride, shape_dirty);
+            } else {
+                let dst = mask.get_or_insert_with(|| scratch.take_zeroed(len));
+                if let Some(sr) = paint_shape_dirty(&shape, &args, None, &mut paint_buf[..len], dst) {
+                    mask_dirty = union_dirty(mask_dirty, sr);
                 }
             }
         }
 
+        let Some(mut mask) = mask else {
+            visiting.pop();
+            return ResolvedClip::Empty;
+        };
+        let Some(mut mr) = mask_dirty else {
+            scratch.recycle(mask, stride, None);
+            visiting.pop();
+            return ResolvedClip::Empty;
+        };
+        if is_empty_mask_rect(&mask, stride, mr) {
+            scratch.recycle(mask, stride, None);
+            visiting.pop();
+            return ResolvedClip::Empty;
+        }
+
         if let Some(parent_clip_id) = def.clip_path
-            && !is_empty_mask(&mask)
-            && let Some(parent_mask) = self.rasterize_def(parent_clip_id, clip_ctm, origin, px, bbox_fn, visiting)
+            && let Some(parent_def) = self.defs.get(parent_clip_id)
         {
-            mul_mask(&mut mask, &parent_mask);
+            let parent_target = ClipTarget { ctm: clip_ctm, origin: target.origin, px };
+            match self.rasterize_def(parent_def, parent_target, bbox_fn, visiting, paint_buf, scratch) {
+                ResolvedClip::Unclipped => {}
+                ResolvedClip::Empty => {
+                    scratch.recycle(mask, stride, Some(mr));
+                    visiting.pop();
+                    return ResolvedClip::Empty;
+                }
+                ResolvedClip::Mask(parent_mask) => {
+                    if let Some(ir) = intersect_rect(mr, parent_mask.dirty) {
+                        mul_mask_rect(&mut mask, &parent_mask.buf, stride, mr);
+                        scratch.recycle_mask(parent_mask, stride);
+                        if is_empty_mask_rect(&mask, stride, ir) {
+                            scratch.recycle(mask, stride, None);
+                            visiting.pop();
+                            return ResolvedClip::Empty;
+                        }
+                        mr = ir;
+                    } else {
+                        scratch.recycle_mask(parent_mask, stride);
+                        scratch.recycle(mask, stride, Some(mr));
+                        visiting.pop();
+                        return ResolvedClip::Empty;
+                    }
+                }
+            }
         }
 
         visiting.pop();
-        Some(mask)
+        ResolvedClip::Mask(ClipMask { buf: mask, dirty: mr })
     }
 }
 

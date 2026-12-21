@@ -36,6 +36,8 @@ pub use rune_text_types::icon::{
 };
 pub use rune_text_types::icon::swapped;
 
+use std::borrow::Cow;
+
 use rune_svg::{Cap, Fill, Join, Point, Transform};
 
 use super::{Atlas, Rasterized};
@@ -101,10 +103,12 @@ pub fn num(el: &str, name: &str) -> f32 {
 }
 
 /// SVG path data for one icon element, in viewBox units.
-fn element_path(el: &str) -> Option<String> {
+fn element_path(el: &str) -> Option<Cow<'_, str>> {
     let tag = el.trim_start_matches('<').split_whitespace().next()?;
-    Some(match tag {
-        "path" => attr(el, "d")?.to_owned(),
+    if tag == "path" {
+        return attr(el, "d").map(Cow::Borrowed);
+    }
+    Some(Cow::Owned(match tag {
         "rect" => {
             let (x, y, w, h) = (num(el, "x"), num(el, "y"), num(el, "width"), num(el, "height"));
             let r = num(el, "rx").min(w / 2.0).min(h / 2.0);
@@ -141,7 +145,7 @@ fn element_path(el: &str) -> Option<String> {
             d
         }
         _ => return None,
-    })
+    }))
 }
 
 /// An element Blink draws as the shape it is rather than as a path: a circle or ellipse
@@ -211,9 +215,13 @@ struct Scope<'a> {
 }
 
 /// Paint attributes SVG passes from a group to the elements inside it.
-const INHERITED: [&str; 11] = [
-    "fill", "stroke", "stroke-width", "stroke-linecap", "stroke-linejoin", "stroke-miterlimit", "fill-rule", "fill-opacity", "stroke-opacity", "stroke-dasharray", "stroke-dashoffset",
-];
+fn is_inherited(name: &str) -> bool {
+    matches!(
+        name,
+        "fill" | "stroke" | "stroke-width" | "stroke-linecap" | "stroke-linejoin" | "stroke-miterlimit"
+            | "fill-rule" | "fill-opacity" | "stroke-opacity" | "stroke-dasharray" | "stroke-dashoffset"
+    )
+}
 
 /// The largest canvas `icon_coverage` draws, in device pixels: an icon is placed on an atlas
 /// page or not at all, and a hostile size must not ask for gigabytes.
@@ -326,43 +334,86 @@ pub fn paint_shape_clipped(
     buf: &mut [u8],
     into: &mut [u8],
 ) {
-    if alpha <= 0.0 || !ctm_is_safe(ctm) {
-        return;
+    let args = PaintArgs { ctm, origin, px, pen, fill, alpha };
+    let _dirty = paint_shape_dirty(shape, &args, clip_mask, buf, into);
+}
+
+struct PaintArgs<'a> {
+    ctm: Transform,
+    origin: Point,
+    px: u32,
+    pen: Option<&'a area::Pen>,
+    fill: Fill,
+    alpha: f32,
+}
+
+fn paint_shape_dirty(
+    shape: &area::Shape<'_>,
+    args: &PaintArgs<'_>,
+    clip_mask: Option<&[u8]>,
+    buf: &mut [u8],
+    into: &mut [u8],
+) -> Option<[u32; 4]> {
+    if args.alpha <= 0.0 || !ctm_is_safe(args.ctm) {
+        return None;
     }
-    let dirty = match area::op(shape, ctm, pen) {
+    let dirty = match area::op(shape, args.ctm, args.pen) {
         area::Op::Hairline(width) => {
-            let placed = Transform { x: ctm.x + origin.x, y: ctm.y + origin.y, ..ctm };
-            area::render_hairline(shape, placed, width, [origin.x, origin.y], px, buf)
+            let placed = Transform { x: args.ctm.x + args.origin.x, y: args.ctm.y + args.origin.y, ..args.ctm };
+            area::render_hairline(shape, placed, width, [args.origin.x, args.origin.y], args.px, buf)
         }
-        area::Op::Path => area::render_aaa_dirty(shape, pen, fill, ctm, origin, px, buf),
-        area::Op::ConvexStroke => match pen {
-            Some(p) => area::render_convex_stroke(shape, p, fill, ctm, origin, px, buf),
-            None => area::render_aaa_dirty(shape, pen, fill, ctm, origin, px, buf),
+        area::Op::Path => area::render_aaa_dirty(shape, args.pen, args.fill, args.ctm, args.origin, args.px, buf),
+        area::Op::ConvexStroke => match args.pen {
+            Some(p) => area::render_convex_stroke(shape, p, args.fill, args.ctm, args.origin, args.px, buf),
+            None => area::render_aaa_dirty(shape, args.pen, args.fill, args.ctm, args.origin, args.px, buf),
         },
-        op => op.render(px, buf),
+        op => op.render(args.px, buf),
     };
-    let Some(rect) = dirty else {
-        return;
-    };
+    let rect = dirty?;
     if let Some(mask) = clip_mask {
-        clip::mul_mask_rect(buf, mask, px as usize, rect);
+        clip::mul_mask_rect(buf, mask, args.px as usize, rect);
     }
-    union_rect(into, buf, px as usize, rect, alpha);
+    union_rect(into, buf, args.px as usize, rect, args.alpha);
+    Some(rect)
 }
 
 /// An isolated group layer for group `opacity` and/or `clip-path`.
 struct Layer {
     buf: Vec<u8>,
+    dirty: Option<[u32; 4]>,
     alpha: f32,
-    clip: Option<Vec<u8>>,
+    clip: Option<clip::ClipMask>,
 }
 
-fn pop_layer(layers: &mut Vec<Layer>, acc: &mut [u8]) {
+fn pop_layer(layers: &mut Vec<Layer>, acc: &mut [u8], stride: usize, scratch: &mut clip::ClipScratch) {
     if let Some(mut top) = layers.pop() {
-        if let Some(mask) = &top.clip {
-            clip::mul_mask(&mut top.buf, mask);
+        if let Some(tr) = top.dirty {
+            let (parent_buf, parent_dirty) = match layers.last_mut() {
+                Some(parent) => (parent.buf.as_mut_slice(), Some(&mut parent.dirty)),
+                None => (acc, None),
+            };
+            let rect = match &top.clip {
+                Some(mask) => {
+                    if let Some(ir) = clip::intersect_rect(tr, mask.dirty) {
+                        clip::mul_mask_rect(&mut top.buf, &mask.buf, stride, ir);
+                        Some(ir)
+                    } else {
+                        None
+                    }
+                }
+                None => Some(tr),
+            };
+            if let Some(r) = rect {
+                union_rect(parent_buf, &top.buf, stride, r, top.alpha);
+                if let Some(pd) = parent_dirty {
+                    *pd = clip::union_dirty(*pd, r);
+                }
+            }
         }
-        union(layers.last_mut().map_or(acc, |l| &mut l.buf), &top.buf, top.alpha);
+        if let Some(mask) = top.clip {
+            scratch.recycle_mask(mask, stride);
+        }
+        scratch.recycle(top.buf, stride, top.dirty);
     }
 }
 
@@ -387,10 +438,12 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
         }
     }
     let clip_defs = clip::ClipDefs::parse(icon.body);
-    let canvas_len = (px as usize).saturating_mul(px as usize);
+    let stride = px as usize;
+    let canvas_len = stride.saturating_mul(stride);
     // Each open group with an `opacity` and/or `clip-path`: what it holds so far, opacity, clip mask.
     let mut layers: Vec<Layer> = Vec::new();
     let mut buf = vec![0u8; canvas_len];
+    let mut mask_scratch = clip::ClipScratch::default();
     let vb_diag = dash::view_box_diagonal(vb);
     let root = Scope { ctm: view_box::transform(vb, size), paints: true, group: None, layer: false };
     let mut scopes: Vec<Scope> = Vec::new();
@@ -399,7 +452,7 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
     while let Some(el) = clip::next_tag(&mut rest) {
         if el.starts_with("</") {
             if scopes.pop().is_some_and(|sc| sc.layer) {
-                pop_layer(&mut layers, &mut acc);
+                pop_layer(&mut layers, &mut acc, stride, &mut mask_scratch);
             }
             continue;
         }
@@ -411,24 +464,26 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
         let open = !el.ends_with('/');
         let up = scopes.last().unwrap_or(&root);
         let ctm = attr(el, "transform").map_or(up.ctm, |t| then(transform(t), up.ctm));
-        let mut paints = up.paints && ctm_is_safe(ctm) && attr(el, "display") != Some("none") && !NON_RENDERING.contains(&tag);
+        let mut paints = up.paints && ctm_is_safe(ctm) && attr(el, "display") != Some("none") && !is_non_rendering(tag);
         if tag == "g" || tag == "a" || tag == "svg" {
             if open {
                 let alpha = opacity(attr(el, "opacity"));
-                let clip_mask = if paints && !clip_defs.is_empty() {
-                    clip::clip_path_ref(el).and_then(|id| clip_defs.resolve_group_mask(id, ctm, origin, px, rest))
+                let clip_mask = if paints && !clip_defs.is_empty() && let Some(id) = clip::clip_path_ref(el) {
+                    match clip_defs.resolve_group_mask_with(id, clip::ClipTarget { ctm, origin, px }, &mut buf, &mut mask_scratch, rest) {
+                        clip::ResolvedClip::Unclipped => None,
+                        clip::ResolvedClip::Empty => { paints = false; None }
+                        clip::ResolvedClip::Mask(mask) => Some(mask),
+                    }
                 } else {
                     None
                 };
-                if clip_mask.as_deref().is_some_and(clip::is_empty_mask) {
-                    paints = false;
-                }
                 let needs_layer = paints && (alpha < 1.0 || clip_mask.is_some());
                 let layer = if needs_layer && layers.len() < clip::MAX_LAYERS {
-                    layers.push(Layer { buf: vec![0u8; canvas_len], alpha, clip: clip_mask });
+                    layers.push(Layer { buf: mask_scratch.take_zeroed(canvas_len), dirty: None, alpha, clip: clip_mask });
                     true
                 } else {
-                    if clip_mask.is_some() {
+                    if let Some(mask) = clip_mask {
+                        mask_scratch.recycle_mask(mask, stride);
                         // Never leak unclipped pixels if nesting exceeds MAX_LAYERS.
                         paints = false;
                     }
@@ -444,38 +499,60 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
         if !paints {
             continue;
         }
-        let Some(d) = element_path(el) else { continue };
-        if d.len() > 128 * 1024 {
-            continue;
-        }
-        // Skia's elements: an arc stays the conics Blink's `SkPath::arcTo` makes.
-        let d = convex::parse(&d);
-        let clip_mask = if !clip_defs.is_empty() {
-            clip::clip_path_ref(el)
-                .and_then(|id| clip_defs.resolve_shape_mask(id, ctm, origin, px, || clip::shape_bbox(el, &d)))
+        let mut parsed_els = Vec::new();
+        let shape = if let Some(s) = element_shape(el) {
+            s
+        } else {
+            let Some(d) = element_path(el) else { continue };
+            if d.len() > 128 * 1024 {
+                continue;
+            }
+            // Skia's elements: an arc stays the conics Blink's `SkPath::arcTo` makes.
+            parsed_els = convex::parse(&d);
+            area::Shape::Path(parsed_els.as_slice())
+        };
+        let clip_mask = if !clip_defs.is_empty() && let Some(id) = clip::clip_path_ref(el) {
+            match clip_defs.resolve_shape_mask_with(id, clip::ClipTarget { ctm, origin, px }, &mut buf, &mut mask_scratch, || clip::shape_bbox(el, &parsed_els)) {
+                clip::ResolvedClip::Unclipped => None,
+                clip::ResolvedClip::Empty => continue,
+                clip::ResolvedClip::Mask(mask) => Some(mask),
+            }
         } else {
             None
         };
-        if clip_mask.as_deref().is_some_and(clip::is_empty_mask) {
-            continue;
-        }
         // The element's own attribute, else the innermost group's that sets it.
         let get = |name: &str| {
             attr(el, name).or_else(|| {
-                scopes.iter().rev().filter_map(|sc| sc.group).find_map(|g| attr(g, name)).filter(|_| INHERITED.contains(&name))
+                if !is_inherited(name) {
+                    return None;
+                }
+                scopes.iter().rev().filter_map(|sc| sc.group).find_map(|g| attr(g, name))
             })
         };
         let stroke = get("stroke").is_some_and(|v| v != "none");
         let fill = get("fill").map_or(!stroke, |v| v != "none");
         let whole = opacity(attr(el, "opacity"));
-        let into = layers.last_mut().map_or(&mut acc, |l| &mut l.buf);
-        let shape = element_shape(el).unwrap_or(area::Shape::Path(d.as_slice()));
-        let mut combined_buf = (clip_mask.is_some() && fill && stroke).then(|| vec![0u8; canvas_len]);
-        let direct_clip = if combined_buf.is_some() { None } else { clip_mask.as_deref() };
-        let target: &mut [u8] = combined_buf.as_deref_mut().unwrap_or(into);
+        let mut combined_buf = (clip_mask.is_some() && fill && stroke).then(|| mask_scratch.take_zeroed(canvas_len));
+        let mut combined_dirty: Option<[u32; 4]> = None;
+        let direct_clip = if combined_buf.is_some() { None } else { clip_mask.as_ref().map(|m| m.buf.as_slice()) };
+        let (into, mut into_dirty) = match layers.last_mut() {
+            Some(l) => (l.buf.as_mut_slice(), Some(&mut l.dirty)),
+            None => (acc.as_mut_slice(), None),
+        };
         if fill {
             let rule = if get("fill-rule") == Some("evenodd") { Fill::EvenOdd } else { Fill::NonZero };
-            paint_shape_clipped(&shape, ctm, origin, px, None, rule, whole * opacity(get("fill-opacity")), direct_clip, &mut buf, target);
+            let args = PaintArgs { ctm, origin, px, pen: None, fill: rule, alpha: whole * opacity(get("fill-opacity")) };
+            let target: &mut [u8] = match combined_buf.as_deref_mut() {
+                Some(b) => b,
+                None => into,
+            };
+            if let Some(r) = paint_shape_dirty(&shape, &args, direct_clip, &mut buf, target) {
+                if combined_buf.is_some() {
+                    combined_dirty = clip::union_dirty(combined_dirty, r);
+                } else if let Some(pd) = into_dirty.as_deref_mut() {
+                    *pd = clip::union_dirty(*pd, r);
+                }
+            }
         }
         if stroke {
             let raw_w = get("stroke-width")
@@ -520,26 +597,51 @@ fn icon_coverage_at(icon: dynamic::IconData<'_>, px: u32, size: f32, origin: Poi
                 });
                 // The transform scales the width with the geometry.
                 let pen = area::Pen { width: w, cap, join, miter_limit, dash };
-                paint_shape_clipped(&shape, ctm, origin, px, Some(&pen), Fill::NonZero, whole * opacity(get("stroke-opacity")), direct_clip, &mut buf, target);
+                let args = PaintArgs { ctm, origin, px, pen: Some(&pen), fill: Fill::NonZero, alpha: whole * opacity(get("stroke-opacity")) };
+                let target: &mut [u8] = match combined_buf.as_deref_mut() {
+                    Some(b) => b,
+                    None => into,
+                };
+                if let Some(r) = paint_shape_dirty(&shape, &args, direct_clip, &mut buf, target) {
+                    if combined_buf.is_some() {
+                        combined_dirty = clip::union_dirty(combined_dirty, r);
+                    } else if let Some(pd) = into_dirty.as_deref_mut() {
+                        *pd = clip::union_dirty(*pd, r);
+                    }
+                }
             }
         }
-        if let (Some(mut shape_acc), Some(mask)) = (combined_buf, clip_mask.as_deref()) {
-            clip::mul_mask(&mut shape_acc, mask);
-            union(into, &shape_acc, 1.0);
+        if let (Some(mut shape_acc), Some(mask)) = (combined_buf, clip_mask.as_ref()) {
+            if let Some(cr) = combined_dirty
+                && let Some(ir) = clip::intersect_rect(cr, mask.dirty)
+            {
+                clip::mul_mask_rect(&mut shape_acc, &mask.buf, stride, ir);
+                union_rect(into, &shape_acc, stride, ir, 1.0);
+                if let Some(pd) = into_dirty.as_deref_mut() {
+                    *pd = clip::union_dirty(*pd, ir);
+                }
+            }
+            mask_scratch.recycle(shape_acc, stride, combined_dirty);
+        }
+        if let Some(mask) = clip_mask {
+            mask_scratch.recycle_mask(mask, stride);
         }
     }
     // A group left open still ends at the body's end.
     while !layers.is_empty() {
-        pop_layer(&mut layers, &mut acc);
+        pop_layer(&mut layers, &mut acc, stride, &mut mask_scratch);
     }
     acc
 }
 
 /// Elements whose contents are referenced, not drawn where they stand.
-const NON_RENDERING: [&str; 15] = [
-    "defs", "clipPath", "mask", "symbol", "linearGradient", "radialGradient", "pattern", "marker", "filter", "title",
-    "desc", "metadata", "style", "script", "foreignObject",
-];
+fn is_non_rendering(tag: &str) -> bool {
+    matches!(
+        tag,
+        "defs" | "clipPath" | "mask" | "symbol" | "linearGradient" | "radialGradient" | "pattern" | "marker"
+            | "filter" | "title" | "desc" | "metadata" | "style" | "script" | "foreignObject"
+    )
+}
 
 /// Coverage `top` at `alpha` over `acc`, as overlapping ink adds up.
 pub fn union(acc: &mut [u8], top: &[u8], alpha: f32) {
