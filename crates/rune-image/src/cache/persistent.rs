@@ -4,6 +4,10 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+use std::future::Future;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+use std::pin::Pin;
 use std::sync::{Arc, Weak};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
@@ -426,18 +430,30 @@ fn run_native(job: PersistentJob, fetcher: CondFetcher) {
 }
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
-#[allow(clippy::too_many_arguments)]
-async fn decode_and_finish_web(
-    weak: &Weak<State>,
+struct WebFinish<'a> {
+    weak: &'a Weak<State>,
     key: ImageId,
     bytes: Arc<[u8]>,
     max_px: Option<u32>,
     limits: ImageLimits,
     svg_fonts: SvgFontSnapshot,
-    persistent: Option<&PersistentCache>,
-    waker: &rune_core::Waker,
-    alive: &impl Fn() -> bool,
-) {
+    persistent: Option<&'a PersistentCache>,
+    waker: &'a rune_core::Waker,
+    alive: &'a dyn Fn() -> bool,
+}
+
+/// Type-erases `decode_and_finish_web_inner` so both `run_web` `.await` sites share one state
+/// machine and hold only an 8-byte fat pointer on `wasm32`.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[inline(never)]
+fn decode_and_finish_web(req: WebFinish<'_>) -> Pin<Box<dyn Future<Output = ()> + '_>> {
+    Box::pin(decode_and_finish_web_inner(req))
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"))]
+#[inline(never)]
+async fn decode_and_finish_web_inner(req: WebFinish<'_>) {
+    let WebFinish { weak, key, bytes, max_px, limits, svg_fonts, persistent, waker, alive } = req;
     let input = build_fetched_input(bytes, max_px, limits);
     if let Some(decoded) = decode_input_web(input, svg_fonts, weak, alive).await {
         if decoded.is_err()
@@ -478,17 +494,17 @@ async fn run_web(job: PersistentJob, fetcher: CondFetcher) {
     if let Some(entry) = cached {
         let fresh = entry.meta.is_fresh_at(now_unix_secs());
         if fresh {
-            decode_and_finish_web(
-                &weak,
+            decode_and_finish_web(WebFinish {
+                weak: &weak,
                 key,
-                entry.bytes,
+                bytes: entry.bytes,
                 max_px,
                 limits,
                 svg_fonts,
-                persistent.as_ref(),
-                &waker,
-                &alive,
-            )
+                persistent: persistent.as_ref(),
+                waker: &waker,
+                alive: &alive,
+            })
             .await;
             return;
         }
@@ -541,17 +557,17 @@ async fn run_web(job: PersistentJob, fetcher: CondFetcher) {
             }
             if !rendered_stale {
                 if let Some(bytes) = cached_bytes {
-                    decode_and_finish_web(
-                        &weak,
+                    decode_and_finish_web(WebFinish {
+                        weak: &weak,
                         key,
                         bytes,
                         max_px,
                         limits,
                         svg_fonts,
-                        persistent.as_ref(),
-                        &waker,
-                        &alive,
-                    )
+                        persistent: persistent.as_ref(),
+                        waker: &waker,
+                        alive: &alive,
+                    })
                     .await;
                 } else if let Some(strong) = weak.upgrade() {
                     Image::new(strong).finish(Err(ImageError(

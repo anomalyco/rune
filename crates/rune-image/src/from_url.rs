@@ -354,46 +354,30 @@ impl Drop for FetchCancelGuard {
     }
 }
 
-/// Fetches `url` and decodes it in the browser, checking declared dimensions before decoding,
-/// animating GIF, WebP and APNG via WebCodecs `ImageDecoder` when available, and building mips
-/// in main-thread slices. Returns `None` if `keep_going` turns false mid-decode.
+/// Normalized sizing, budget, and animation flags for [`fetch_and_land_in_slices_with_limits`].
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-pub(super) async fn fetch_and_land_in_slices(
-    url: &str, px: u32, svg_fonts: &crate::cache::SvgFontSnapshot,
-    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, ImageError>> {
-    fetch_and_land_in_slices_with_limits(url, px, None, ImageLimits::new(), true, svg_fonts, state, keep_going).await
+pub(super) struct FetchOptions {
+    pub(super) svg_px: u32,
+    pub(super) max_raster_px: Option<u32>,
+    pub(super) limits: ImageLimits,
+    pub(super) allow_animation: bool,
 }
 
-/// Fetches `url` and decodes it under `limits` (`ImageCache::file_with_limits` on web).
+/// Fetches `url` and decodes it in the browser under `opts`, checking declared dimensions before
+/// decoding, animating GIF, WebP and APNG via WebCodecs `ImageDecoder` when `opts.allow_animation`
+/// is enabled, and building mips in main-thread slices. Returns `None` if `keep_going` turns false
+/// mid-decode.
 #[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-pub(super) async fn fetch_and_land_with_limits_in_slices(
-    url: &str, px: u32, limits: ImageLimits, svg_fonts: &crate::cache::SvgFontSnapshot,
-    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, ImageError>> {
-    let allow_anim = animated::web::allow_browser_animation(None, limits);
-    fetch_and_land_in_slices_with_limits(url, px, None, limits, allow_anim, svg_fonts, state, keep_going).await
-}
-
-/// Fetches `url` and decodes it scaled to `max_px` under `limits` (`ImageCache::file_scaled` /
-/// `file_scaled_with_limits` on web).
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-pub(super) async fn fetch_and_land_scaled_in_slices(
-    url: &str, max_px: u32, limits: ImageLimits, svg_fonts: &crate::cache::SvgFontSnapshot,
-    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
-) -> Option<Result<Decoded, ImageError>> {
-    let allow_anim = animated::web::allow_browser_animation(Some(max_px), limits);
-    fetch_and_land_in_slices_with_limits(url, max_px, Some(max_px), limits, allow_anim, svg_fonts, state, keep_going).await
-}
-
-#[cfg(all(all(target_arch = "wasm32", target_os = "unknown"), feature = "web-browser"))]
-async fn fetch_and_land_in_slices_with_limits(
-    url: &str, svg_px: u32, max_raster_px: Option<u32>, limits: ImageLimits,
-    allow_animation: bool, svg_fonts: &crate::cache::SvgFontSnapshot,
-    state: &std::sync::Weak<crate::State>, keep_going: &dyn Fn() -> bool,
+pub(super) async fn fetch_and_land_in_slices_with_limits(
+    url: &str,
+    opts: FetchOptions,
+    svg_fonts: &crate::cache::SvgFontSnapshot,
+    state: &std::sync::Weak<crate::State>,
+    keep_going: &dyn Fn() -> bool,
 ) -> Option<Result<Decoded, ImageError>> {
     use std::sync::atomic::Ordering;
     use wasm_bindgen::JsCast;
+    let FetchOptions { svg_px, max_raster_px, limits, allow_animation } = opts;
     let max_bytes = if max_raster_px.is_some() {
         limits.max_source_alloc()
     } else {
