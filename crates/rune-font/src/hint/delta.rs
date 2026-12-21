@@ -7,6 +7,7 @@ use crate::hint::zone::{CoordAxis, Zone};
 
 impl Zone {
     /// Interpolates untouched outline points along `axis` (`IUP[X]` / `IUP[Y]`).
+    #[inline(never)]
     pub fn iup(&mut self, axis: CoordAxis) -> Result<(), HintError> {
         let total = self.cur.len();
         if total == 0 {
@@ -61,6 +62,7 @@ impl Zone {
         Ok(())
     }
 
+    #[inline(never)]
     fn iup_shift(
         &mut self,
         axis: CoordAxis,
@@ -93,6 +95,7 @@ impl Zone {
         Ok(())
     }
 
+    #[inline(never)]
     fn iup_interpolate(
         &mut self,
         axis: CoordAxis,
@@ -183,6 +186,7 @@ impl Zone {
 }
 
 impl Vm<'_> {
+    #[inline(never)]
     pub(crate) fn op_iup(&mut self, op: u8) -> Result<(), HintError> {
         let axis = if (op & 1) != 0 {
             CoordAxis::X
@@ -204,6 +208,7 @@ impl Vm<'_> {
         self.glyph.iup(axis)
     }
 
+    #[inline(never)]
     pub(crate) fn op_deltap(&mut self, base_offset: u32) -> Result<(), HintError> {
         let raw_n = self.pop()?;
         if raw_n < 0 && self.graphics.pedantic {
@@ -256,6 +261,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_deltac(&mut self, base_offset: u32) -> Result<(), HintError> {
         let raw_n = self.pop()?;
         if raw_n < 0 && self.graphics.pedantic {
@@ -297,6 +303,7 @@ impl Vm<'_> {
 }
 
 impl Vm<'_> {
+    #[inline(never)]
     pub(crate) fn op_isect(&mut self) -> Result<(), HintError> {
         let b1 = self.pop_usize()?;
         let b0 = self.pop_usize()?;
@@ -333,6 +340,7 @@ impl Vm<'_> {
         self.zone_mut(zp2).touch(p, CoordAxis::Both)
     }
 
+    #[inline(never)]
     pub(crate) fn op_alignpts(&mut self) -> Result<(), HintError> {
         let p2 = self.pop_usize()?;
         let p1 = self.pop_usize()?;
@@ -348,6 +356,7 @@ impl Vm<'_> {
         self.move_point(zp0, p2, -dist)
     }
 
+    #[inline(never)]
     pub(crate) fn op_ip(&mut self) -> Result<(), HintError> {
         let count = self.graphics.loop_counter;
         self.graphics.loop_counter = 1;
@@ -403,6 +412,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     pub(crate) fn op_utp(&mut self) -> Result<(), HintError> {
         let p = self.pop_usize()?;
         let fv = self.graphics.freedom_vector;

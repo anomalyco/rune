@@ -340,6 +340,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn op_def(&mut self, is_idef: bool, programs: &[&[u8]; 3]) -> Result<(), HintError> {
         let key = self.pop()?;
         if self.initial_program == ProgramKind::Glyph {
@@ -443,6 +444,7 @@ impl Vm<'_> {
         Ok(())
     }
 
+    #[inline(never)]
     fn skip_next_op(&mut self, programs: &[&[u8]; 3]) -> Result<(usize, u8), HintError> {
         self.charge_instruction()?;
         let code = programs[self.current_program as usize];
