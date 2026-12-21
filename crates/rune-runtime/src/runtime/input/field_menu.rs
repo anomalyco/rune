@@ -152,6 +152,7 @@ impl RuntimeCore {
         }
         let access = input.access.clone()?;
         let pill_copy_text = input.pill_copy_text.clone();
+        let has_custom_copy = input.copy.is_some();
         let custom_hook = input.field_menu.clone();
         let secure = input.edit.is_secure() || self.tree.node_is_secure(i);
         let read_only = self.is_node_read_only(i);
@@ -176,7 +177,7 @@ impl RuntimeCore {
                 .as_ref()
                 .map(|w| crate::spell::suggest(&w.2).into_iter().map(String::into_boxed_str).collect())
                 .unwrap_or_default();
-            let copy_text = (!is_secure && e.has_any_selection())
+            let copy_text = (!is_secure && !has_custom_copy && e.has_any_selection())
                 .then(|| {
                     if e.has_extra_carets() {
                         e.selected_all()
@@ -429,11 +430,20 @@ impl RuntimeCore {
     ) {
         let Some((token, id)) = self.host.deferred_field_menu_pick.take() else { return };
         let Some(pending) = self.host.field_menu_fallback.as_ref() else { return };
-        let can_copy_snapshot = id == "copy"
-            && self.active_modal().is_none()
-            && pending.field.copy_text.as_deref().is_some_and(|t| !t.is_empty());
-        if pending.token != token || (self.live(&pending.field.path).is_none() && !can_copy_snapshot) {
+        if pending.token != token {
             return;
+        }
+        if self.live(&pending.field.path).is_none() {
+            if self.active_modal().is_some() {
+                return;
+            }
+            let can_copy_snapshot = id == "copy"
+                && pending.field.copy_text.as_deref().is_some_and(|t| !t.is_empty());
+            if !can_copy_snapshot {
+                self.host.field_menu_fallback = None;
+                self.trace_event("field-menu:cancel");
+                return;
+            }
         }
         let mut post_tx = self.transaction(app);
         self.resolve_field_menu_fallback(app, Some(&id), &mut post_tx);

@@ -330,4 +330,20 @@ fn latest_selection_prefers_press_over_release_and_clears_on_leave_or_destroy() 
     step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 500, pressed: true });
     step(&mut s, SerialEvent::SurfaceDestroyed { surface: 10 });
     assert_eq!(s.latest_selection(), None);
+
+    // Entering a different surface without Leave clears stale press/input serials for that device.
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 600, pressed: true });
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 20 });
+    assert_eq!(s.latest_selection(), None);
+    assert_eq!(s.latest_input(), None);
+
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 610, pressed: true });
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 20 });
+    step(&mut s, SerialEvent::KeyboardEnter { seat: 1, surface: 30 });
+    assert_eq!(s.latest_selection().map(|c| c.serial), Some(610));
+
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 620, pressed: true });
+    step(&mut s, SerialEvent::KeyboardEnter { seat: 1, surface: 40 });
+    assert_eq!(s.latest_selection(), None);
 }

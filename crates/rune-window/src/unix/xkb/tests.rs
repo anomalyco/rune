@@ -497,7 +497,7 @@ fn set_keymap_from_fd_preserves_modifiers_and_clamps_layout_group() {
             f.write_all(src.as_bytes()).expect("write temp keymap");
         }
         let f = std::fs::File::open(&path).expect("open temp keymap");
-        let _ = std::fs::remove_file(&path);
+        std::fs::remove_file(&path).ok();
         assert!(ctx.set_keymap_from_fd(f.into(), src.len()), "load {tag} keymap");
     };
 

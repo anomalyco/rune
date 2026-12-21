@@ -41,14 +41,14 @@ fn is_one_char(s: &str) -> bool {
 
 /// Rewrites a non-ASCII command chord (single-scalar like `Ctrl+М` / `Ctrl+Ö` or multi-scalar
 /// non-ASCII text under `mods.cmd`) to the US character at `physical`, matching Windows, Linux
-/// and web shortcut conventions while leaving Windows AltGr (`Ctrl+Alt`) text intact.
+/// and web shortcut conventions while leaving AltGr (`Ctrl+Alt`) multi-scalar text intact.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn remap_non_ascii_command(windows: bool, ev: &mut KeyEvent, physical: PhysicalKey) {
+fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
     let remap = match &ev.key {
         Key::Command(c) => !c.is_ascii(),
         Key::Text(s) => {
             ev.mods.cmd
-                && !(windows && ev.mods.ctrl && ev.mods.alt)
+                && !(ev.mods.ctrl && ev.mods.alt)
                 && !s.is_empty()
                 && !s.is_ascii()
                 && !s.chars().any(char::is_control)
@@ -103,7 +103,7 @@ fn map_key_event_for_platform(
     )
     .or_else(|| unidentified_with_mods(event, mods))?;
     if !macos {
-        remap_non_ascii_command(windows, &mut ev, event.physical_key);
+        remap_non_ascii_command(&mut ev, event.physical_key);
     }
     Some(ev)
 }
@@ -348,7 +348,7 @@ use rune_el::runtime_pods::window::web_char_base;
     let mods = crate::input::key_table::web_mods(shift, ctrl, alt, meta);
     let mut ev = map_parts_with_mods(false, physical, logical, text, mods, meta);
     if let Some(ev) = &mut ev {
-        remap_non_ascii_command(false, ev, physical);
+        remap_non_ascii_command(ev, physical);
     }
     (ev, web_key_base(logical, mods))
 }
@@ -501,11 +501,18 @@ mod tests {
             map_key_event_for_platform(true, false, &make(KeyCode::KeyB, unid.clone(), ch("b")), altgr_m, altgr).map(|e| e.key.clone()),
             Some(Key::Command('b')),
         );
-        // Linux AltGr (no Ctrl/cmd) does not trigger command remap.
+        // Linux AltGr (no Ctrl/cmd, or Ctrl+Alt multi-scalar non-ASCII text) does not trigger command remap.
         assert_eq!(
             map_key_event_for_platform(false, false, &make(KeyCode::KeyE, ch("€"), unid.clone()), ModifiersState::ALT_GRAPH, none).map(|e| e.key.clone()),
             Some(Key::Text("€".into())),
         );
+        for text in ["\u{0441}\u{0301}", "\u{0644}\u{0627}"] {
+            assert_eq!(
+                map_key_event_for_platform(false, false, &make(KeyCode::KeyC, ch(text), unid.clone()), altgr_m, altgr).map(|e| e.key.clone()),
+                Some(Key::Text(text.into())),
+                "linux Ctrl+Alt multi-scalar {text:?}",
+            );
+        }
         // macOS skips non-ASCII command remapping.
         let cmd = Mods { logo: true, cmd: true, ..Mods::default() };
         assert_eq!(

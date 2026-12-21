@@ -97,7 +97,11 @@ impl WaylandSerialTracker {
     }
 
     pub(crate) fn on_pointer_enter(&mut self, seat: u32, surface_id: u32) {
-        self.seats.entry(seat).or_default().pointer_focus = Some(surface_id);
+        let info = self.seats.entry(seat).or_default();
+        Self::clear_entries(info, |e| {
+            e.kind == WaylandSerialKind::Pointer && e.surface != Some(surface_id)
+        });
+        info.pointer_focus = Some(surface_id);
     }
 
     pub(crate) fn on_pointer_leave(&mut self, seat: u32, surface_id: u32) {
@@ -147,7 +151,11 @@ impl WaylandSerialTracker {
     }
 
     pub(crate) fn on_keyboard_enter(&mut self, seat: u32, surface_id: u32) {
-        self.seats.entry(seat).or_default().keyboard_focus = Some(surface_id);
+        let info = self.seats.entry(seat).or_default();
+        Self::clear_entries(info, |e| {
+            e.kind == WaylandSerialKind::Keyboard && e.surface != Some(surface_id)
+        });
+        info.keyboard_focus = Some(surface_id);
     }
 
     pub(crate) fn on_keyboard_leave(&mut self, seat: u32, surface_id: u32) {
@@ -600,5 +608,21 @@ mod tests {
         // A newer press advances it again.
         tracker.on_pointer_button(1, 400, true);
         assert_eq!(tracker.latest_selection().map(|s| (s.kind, s.serial)), Some((WaylandSerialKind::Pointer, 400)));
+
+        // Switching to a different surface without Leave clears stale press and input serials.
+        tracker.on_pointer_enter(1, 20);
+        assert_eq!(tracker.latest_selection(), None);
+        assert_eq!(tracker.latest_input(), None);
+
+        // Re-entering the same surface or entering keyboard on another surface keeps pointer press.
+        tracker.on_pointer_button(1, 410, true);
+        tracker.on_pointer_enter(1, 20);
+        tracker.on_keyboard_enter(1, 30);
+        assert_eq!(tracker.latest_selection().map(|s| s.serial), Some(410));
+
+        // Switching keyboard to a different surface without Leave clears stale keyboard serial.
+        tracker.on_keyboard_key(1, 420, true);
+        tracker.on_keyboard_enter(1, 40);
+        assert_eq!(tracker.latest_selection(), None);
     }
 }

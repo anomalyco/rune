@@ -473,3 +473,70 @@ fn single_line_vertical_padding_and_empty_geometry_fall_back_consistently() {
     rt.resolve_popup(None)
         .expect("dismiss empty-geom blank menu");
 }
+
+#[test]
+fn field_menu_custom_copy_skips_snapshot_and_deferred_non_copy_clears_pending() {
+    use crate::{App, AppSpec, ClipboardContent, FieldMenuRequest, Tx, el};
+    struct S {
+        show: bool,
+        custom_copy: bool,
+        edit: TextEdit,
+        menu: Option<FieldMenuRequest>,
+    }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(320.0, 120.0);
+        if s.show {
+            let mut f = text_input(&s.edit, style()).key("f").size(220.0, 32.0).on_edit(|s: &mut S| &mut s.edit);
+            if s.custom_copy {
+                f = f.on_input_copy(|_: &mut S, _, _| Some(ClipboardContent::new("TRANSFORMED")));
+            }
+            root = root.child(f);
+        }
+        if s.menu.is_some() {
+            root = root.child(el().key("m").size(80.0, 40.0).modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                s.menu = None;
+                tx.resolve_field_menu(None);
+            }));
+        }
+        root
+    }
+    let init = || {
+        let mut edit = TextEdit::new("secret-raw");
+        edit.focused = true;
+        edit.set_selection(0, "secret-raw".len());
+        S { show: true, custom_copy: true, edit, menu: None }
+    };
+    let board = crate::clipboard::memory();
+    let mut rt = App::new(AppSpec::new("fm-policy", (320.0, 120.0), init, v))
+        .on_field_menu(|s: &mut S, req: FieldMenuRequest, _| s.menu = Some(req))
+        .headless_runtime((320.0, 120.0), Env::new(true, 1.0));
+    rt.core_mut().host.force_field_menu_fallback = true;
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Custom on_input_copy never snapshots copy_text; deferred Copy on unmount cancels and clears pending.
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text, None);
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert!(board.content().is_none());
+    assert!(rt.core().host.field_menu_fallback.is_none());
+
+    // 2. Deferred Cut and Paste on an unmounted field discard pending menu and snapshot after modal closes.
+    for action in ["cut", "paste"] {
+        rt.update(|s, _| {
+            s.show = true; s.custom_copy = false; s.edit = TextEdit::new("hello");
+            s.edit.focused = true; s.edit.set_selection(0, 5);
+        });
+        rt.frame(0.0);
+        rt.key(KeyEvent::from(Key::ContextMenu));
+        rt.frame(0.0);
+        assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text.as_deref(), Some("hello"));
+        rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some(action)); });
+        rt.frame(0.0);
+        assert!(rt.core().host.field_menu_fallback.is_none(), "deferred {action} must clear pending menu");
+        assert_eq!(rt.state.edit.text, "hello");
+        assert!(board.content().is_none());
+    }
+}

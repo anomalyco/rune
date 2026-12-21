@@ -304,6 +304,7 @@ fn clear_entries(info: &mut SeatSerials, pred: impl Fn(InputEntry) -> bool) {
         }
         SerialEvent::PointerEnter { seat, surface } => {
             let info = state.seats.entry(seat).or_default();
+            clear_entries(info, |e| e.kind == InputKind::Pointer && e.surface != Some(surface));
             info.pointer_focus = Some(surface);
         }
         SerialEvent::PointerLeave { seat, surface } => {
@@ -354,6 +355,7 @@ fn clear_entries(info: &mut SeatSerials, pred: impl Fn(InputEntry) -> bool) {
         SerialEvent::TouchUp { .. } | SerialEvent::TouchCancel { .. } => {}
         SerialEvent::KeyboardEnter { seat, surface } => {
             let info = state.seats.entry(seat).or_default();
+            clear_entries(info, |e| e.kind == InputKind::Keyboard && e.surface != Some(surface));
             info.keyboard_focus = Some(surface);
         }
         SerialEvent::KeyboardLeave { seat, surface } => {

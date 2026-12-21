@@ -687,3 +687,73 @@ fn in_window_popup_menus_opt_in_routes_all_menus_on_native_platforms_and_preserv
     assert!(android.state.popup_requests.is_empty(), "Android host.text_menus must not fire on_popup_menu for text menus");
     assert!(android.core().front_is_text_menu(), "text menu stays queued for native ActionMode");
 }
+
+#[test]
+fn deferred_popup_fallback_field_menu_copies_snapshot_when_unmounted() {
+    struct S { show: bool, custom_copy: bool, edit: TextEdit, menu: Option<PopupMenuRequest> }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(320.0, 120.0);
+        if s.show {
+            let mut f = text_input(&s.edit, TextStyle::new(14.0, 400.0))
+                .key("f").size(220.0, 32.0).on_edit(|s: &mut S| &mut s.edit);
+            if s.custom_copy {
+                f = f.on_input_copy(|_: &mut S, _, _| Some(crate::ClipboardContent::new("CUSTOM")));
+            }
+            root = root.child(f);
+        }
+        if s.menu.is_some() {
+            root = root.child(el().key("m").size(80.0, 40.0).modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                s.menu = None;
+                tx.resolve_popup_menu(None);
+            }));
+        }
+        root
+    }
+    let init = || {
+        let mut edit = TextEdit::new("https://example.com");
+        edit.focused = true;
+        edit.set_selection(0, "https://example.com".len());
+        S { show: true, custom_copy: false, edit, menu: None }
+    };
+    let board = crate::clipboard::memory();
+    let mut rt = App::new(AppSpec::new("pf-unmount", (320.0, 120.0), init, v))
+        .on_popup_menu(|s: &mut S, req: PopupMenuRequest, _| s.menu = Some(req))
+        .headless_runtime((320.0, 120.0), Env::new(true, 1.0));
+    rt.core_mut().host.force_popup_menu_fallback = true;
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // Eligible Copy survives modal close + field unmount.
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_popup_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("https://example.com"));
+    assert_eq!(rt.core().host.popup_fallback, PopupFallbackState::Idle);
+
+    // Cut on unmount cancels without modifying text or clipboard.
+    rt.update(|s, _| {
+        s.show = true; s.edit = TextEdit::new("keep"); s.edit.focused = true; s.edit.set_selection(0, 4);
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_popup_menu(Some("cut")); });
+    rt.frame(0.0);
+    assert_eq!(rt.state.edit.text, "keep");
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("https://example.com"));
+    assert_eq!(rt.core().host.popup_fallback, PopupFallbackState::Idle);
+
+    // Custom on_input_copy skips snapshot so deferred Copy on unmount cancels.
+    rt.update(|s, _| {
+        s.show = true; s.custom_copy = true; s.edit = TextEdit::new("private");
+        s.edit.focused = true; s.edit.set_selection(0, 7);
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_popup_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("https://example.com"));
+}
