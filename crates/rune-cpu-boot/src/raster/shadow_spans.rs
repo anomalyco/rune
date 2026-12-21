@@ -82,6 +82,47 @@ fn flat_bounds(
     if fa < fb { (fa, fb) } else { (x1, x1) }
 }
 
+/// Visits maximal non-empty sub-ranges `[x0, x1)` of `va..vb` in strictly ascending order after
+/// subtracting up to three half-open skip intervals `[sa, sb)` in `O(1)` without allocation.
+/// Empty (`sb <= sa`), unsorted, overlapping, adjacent, and out-of-bounds intervals are handled.
+#[inline]
+fn for_each_unskipped_span(
+    va: u32,
+    vb: u32,
+    mut skips: [(u32, u32); 3],
+    mut f: impl FnMut(u32, u32),
+) {
+    if va >= vb {
+        return;
+    }
+    if skips[0].0 > skips[1].0 {
+        skips.swap(0, 1);
+    }
+    if skips[1].0 > skips[2].0 {
+        skips.swap(1, 2);
+    }
+    if skips[0].0 > skips[1].0 {
+        skips.swap(0, 1);
+    }
+    let mut cur = va;
+    for (sa, sb) in skips {
+        if sb <= sa {
+            continue;
+        }
+        let lo = sa.clamp(cur, vb);
+        if lo > cur {
+            f(cur, lo);
+        }
+        cur = sb.clamp(cur, vb);
+        if cur >= vb {
+            return;
+        }
+    }
+    if cur < vb {
+        f(cur, vb);
+    }
+}
+
 /// Whether a constant premultiplied colour leaves the current target unchanged (exact zero at any
 /// depth, or at most half an 8-bit step at target depth 0, matching `Painter::put`).
 #[inline]
@@ -249,38 +290,37 @@ impl Painter<'_, '_> {
                 }
             }
             for (va, vb) in vis.iter() {
-                for x in va..vb {
-                    if (f1a..f1b).contains(&x) || (f2a..f2b).contains(&x) || (ha..hb).contains(&x) {
-                        continue;
-                    }
-                    let px = x as f32 + 0.5;
-                    let dx = px - cx;
-                    let cov = if row.inside(dx) {
-                        shade::SHADOW_INSIDE
-                    } else if row.is_zero(dx) {
-                        continue;
-                    } else {
-                        let s = &mut sums[(x - self.tile[0]) as usize];
-                        if s.is_nan() {
-                            *s = row.sum(dx);
+                for_each_unskipped_span(va, vb, [(f1a, f1b), (f2a, f2b), (ha, hb)], |x0, x1| {
+                    for x in x0..x1 {
+                        let px = x as f32 + 0.5;
+                        let dx = px - cx;
+                        let cov = if row.inside(dx) {
+                            shade::SHADOW_INSIDE
+                        } else if row.is_zero(dx) {
+                            continue;
+                        } else {
+                            let s = &mut sums[(x - self.tile[0]) as usize];
+                            if s.is_nan() {
+                                *s = row.sum(dx);
+                            }
+                            *s
+                        };
+                        let c = if (oa..ob).contains(&x) {
+                            shade::shadow_cov_dithered(i, &row, px, cov, dither_shadow)
+                        } else {
+                            let raw_px = i.fill.map(|v| v * cov);
+                            if dither_shadow { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px }
+                        };
+                        if c == [0.0; 4] {
+                            continue;
                         }
-                        *s
-                    };
-                    let c = if (oa..ob).contains(&x) {
-                        shade::shadow_cov_dithered(i, &row, px, cov, dither_shadow)
-                    } else {
-                        let raw_px = i.fill.map(|v| v * cov);
-                        if dither_shadow { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px }
-                    };
-                    if c == [0.0; 4] {
-                        continue;
+                        let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
+                        self.stats.shaded_px += 1;
+                        if a > 0.0 {
+                            self.put(x, y, c.map(|v| v * a));
+                        }
                     }
-                    let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
-                    self.stats.shaded_px += 1;
-                    if a > 0.0 {
-                        self.put(x, y, c.map(|v| v * a));
-                    }
-                }
+                });
             }
         }
         self.segs = segs;
@@ -484,46 +524,116 @@ impl Painter<'_, '_> {
                 }
             }
             for (va, vb) in vis.iter() {
-                for x in va..vb {
-                    if (sa..sb).contains(&x) {
-                        continue;
-                    }
-                    let px = x as f32 + 0.5;
-                    let qx = px - center[0];
-                    let outer = if (ia..ib).contains(&x) {
-                        1.0
-                    } else {
-                        let o = shade::box_cov([qx, qy], half, i.radii);
-                        if o == 0.0 {
+                for_each_unskipped_span(va, vb, [(sa, sb), (0, 0), (0, 0)], |x0, x1| {
+                    for x in x0..x1 {
+                        let px = x as f32 + 0.5;
+                        let qx = px - center[0];
+                        let outer = if (ia..ib).contains(&x) {
+                            1.0
+                        } else {
+                            let o = shade::box_cov([qx, qy], half, i.radii);
+                            if o == 0.0 {
+                                continue;
+                            }
+                            o
+                        };
+                        let dx = qx - i.uv[0];
+                        let lit = if row.inside(dx) {
+                            shade::SHADOW_INSIDE
+                        } else if row.is_zero(dx) {
+                            0.0
+                        } else {
+                            let s = &mut sums[(x - self.tile[0]) as usize];
+                            if s.is_nan() {
+                                *s = row.sum(dx);
+                            }
+                            *s
+                        };
+                        let raw_px = i.fill.map(|v| v * (outer * (1.0 - lit.clamp(0.0, 1.0))));
+                        let c = if dither_inset { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px };
+                        if c == [0.0; 4] {
                             continue;
                         }
-                        o
-                    };
-                    let dx = qx - i.uv[0];
-                    let lit = if row.inside(dx) {
-                        shade::SHADOW_INSIDE
-                    } else if row.is_zero(dx) {
-                        0.0
-                    } else {
-                        let s = &mut sums[(x - self.tile[0]) as usize];
-                        if s.is_nan() {
-                            *s = row.sum(dx);
+                        let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
+                        self.stats.shaded_px += 1;
+                        if a > 0.0 {
+                            self.put(x, y, c.map(|v| v * a));
                         }
-                        *s
-                    };
-                    let raw_px = i.fill.map(|v| v * (outer * (1.0 - lit.clamp(0.0, 1.0))));
-                    let c = if dither_inset { dither_alpha(raw_px, [px - i.rect[0], local_y]) } else { raw_px };
-                    if c == [0.0; 4] {
-                        continue;
                     }
-                    let a = if (whole.0..=whole.1).contains(&px) { row_alpha } else { clip.alpha([px, py]) };
-                    self.stats.shaded_px += 1;
-                    if a > 0.0 {
-                        self.put(x, y, c.map(|v| v * a));
-                    }
-                }
+                });
             }
         }
         self.segs = segs;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::for_each_unskipped_span;
+
+    fn assert_matches_brute_force(va: u32, vb: u32, skips: [(u32, u32); 3]) {
+        let mut got = Vec::new();
+        let mut prev_end = None;
+        for_each_unskipped_span(va, vb, skips, |x0, x1| {
+            assert!(va <= x0 && x0 < x1 && x1 <= vb, "bad span ({x0}, {x1}) for {va}..{vb}");
+            if let Some(prev) = prev_end {
+                assert!(x0 > prev, "non-maximal or unsorted span ({x0}, {x1}) after {prev}");
+            }
+            prev_end = Some(x1);
+            got.extend(x0..x1);
+        });
+        let want: Vec<u32> = (va..vb)
+            .filter(|x| !skips.iter().any(|&(a, b)| (a..b).contains(x)))
+            .collect();
+        assert_eq!(got, want, "va={va} vb={vb} skips={skips:?}");
+    }
+
+    #[test]
+    fn unskipped_spans_match_brute_force() {
+        let m = u32::MAX;
+        let cases: &[(u32, u32, [(u32, u32); 3])] = &[
+            (0, 0, [(0, 0); 3]),
+            (5, 5, [(0, 10), (2, 3), (5, 5)]),
+            (10, 4, [(0, 10), (5, 8), (12, 15)]),
+            (0, 8, [(0, 0); 3]),
+            (2, 10, [(5, 5), (9, 3), (100, 50)]),
+            (0, 12, [(8, 10), (4, 6), (1, 3)]),
+            (0, 12, [(1, 4), (7, 10), (4, 7)]),
+            (0, 12, [(2, 8), (4, 6), (6, 10)]),
+            (0, 12, [(2, 10), (2, 5), (2, 10)]),
+            (4, 10, [(0, 2), (12, 20), (0, 0)]),
+            (4, 10, [(0, 6), (8, 20), (0, 0)]),
+            (4, 10, [(0, 20), (0, 0), (0, 0)]),
+            (0, 10, [(0, 4), (7, 10), (3, 8)]),
+            (0, 10, [(3, 7), (0, 0), (0, 0)]),
+            (2, 8, [(0, 4), (6, m), (0, 0)]),
+            (m, m, [(m - 2, m), (0, m), (m, m)]),
+            (m, m - 3, [(m - 4, m), (0, 0), (0, 0)]),
+            (m - 3, m, [(0, 0); 3]),
+            (m - 5, m, [(m - 4, m - 2), (m - 1, m), (0, 0)]),
+            (m - 5, m, [(m - 6, m), (m, m), (m - 2, m - 4)]),
+            (m - 4, m, [(m - 3, m - 1), (m - 4, m - 3), (m - 1, m)]),
+        ];
+        for &(va, vb, skips) in cases {
+            assert_matches_brute_force(va, vb, skips);
+        }
+
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next_u32 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32
+        };
+        for _ in 0..1_000 {
+            let va = next_u32() % 64;
+            let vb = if next_u32() & 3 == 0 { next_u32() % 64 } else { va + next_u32() % 64 };
+            let skips = [
+                (next_u32() % 132, next_u32() % 132),
+                (next_u32() % 132, next_u32() % 132),
+                (next_u32() % 132, next_u32() % 132),
+            ];
+            assert_matches_brute_force(va, vb, skips);
+        }
     }
 }
