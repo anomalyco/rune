@@ -156,9 +156,11 @@ fn unix_symlink_rejected_by_nofollow_and_temp_symlink_loads_owned() {
     assert!(!is_immutable_system_font_path(&dangling));
     assert!(load_file(&dangling).is_none());
     let err = open_readonly_no_follow(&link).expect_err("O_NOFOLLOW must reject symlink");
-    #[cfg(target_os = "freebsd")]
+    #[cfg(any(target_os = "freebsd", target_os = "dragonfly"))]
     assert_eq!(err.raw_os_error(), Some(libc::EMLINK));
-    #[cfg(not(target_os = "freebsd"))]
+    #[cfg(target_os = "netbsd")]
+    assert_eq!(err.raw_os_error(), Some(libc::EFTYPE));
+    #[cfg(not(any(target_os = "freebsd", target_os = "dragonfly", target_os = "netbsd")))]
     assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
 
     // `load_file` still serves the symlink's bytes via bounded owned read (never `mmap`), so
