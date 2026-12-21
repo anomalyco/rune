@@ -38,6 +38,11 @@ impl crate::cold::Empty for EntryCold {
         cold_at_s: cold_age::UNSET,
         retained_region: 0,
     };
+
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
 }
 
 impl EntryCold {

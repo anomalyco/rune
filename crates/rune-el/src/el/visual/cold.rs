@@ -413,6 +413,12 @@ fn clear_visual_cold_pool() {
 fn trim_visual_cold_pool() {
     trim_cold_rc_pool(&VISUAL_COLD_POOL);
 }
+#[cold]
+#[inline(never)]
+fn alloc_visual_cold_miss() -> Rc<VisualCold> {
+    Rc::new(VisualCold::empty_ref().clone())
+}
+
 impl Empty for VisualCold {
     const EMPTY: &'static Self = &VisualCold {
         rare: Cold::NONE,
@@ -434,16 +440,21 @@ impl Empty for VisualCold {
 
     const RECYCLES: bool = true;
 
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
+
     #[inline]
     fn alloc_cold_rc() -> Rc<Self> {
-        pop_cold_rc(&VISUAL_COLD_POOL).unwrap_or_else(|| Rc::new(Self::EMPTY.clone()))
+        pop_cold_rc(&VISUAL_COLD_POOL).unwrap_or_else(alloc_visual_cold_miss)
     }
 
     fn recycle_cold_rc(mut rc: Rc<Self>) {
         let Some(slot) = Rc::get_mut(&mut rc) else {
             return;
         };
-        *slot = Self::EMPTY.clone();
+        *slot = Self::empty_ref().clone();
         park_cold_rc(
             &VISUAL_COLD_POOL,
             rc,
@@ -493,6 +504,7 @@ impl Empty for VisualRare {
     };
 
     const RECYCLES: bool = true;
+    #[inline(never)] fn empty_ref() -> &'static Self { Self::EMPTY }
     #[inline] fn alloc_cold_rc() -> Rc<Self> { alloc_visual_rare_rc() }
     #[inline] fn recycle_cold_rc(rc: Rc<Self>) { recycle_visual_rare_rc(rc); }
     #[inline(never)]
@@ -602,6 +614,11 @@ impl Empty for VisualRareExtra {
         screen_box: false,
         no_occlude: false,
     };
+
+    #[inline(never)]
+    fn empty_ref() -> &'static Self {
+        Self::EMPTY
+    }
 
     #[cold]
     #[inline(never)]

@@ -8,6 +8,7 @@ mod catalog;
 use crate::a11y::Role;
 
 use crate::LiveRegion;
+use catalog::{ROLES_DATA, ROLES_LEN};
 #[doc(hidden)] pub use catalog::{AkRole, ROLES, RoleSpec};
 
 /// What an element's role string says, given what else the element is.
@@ -33,8 +34,8 @@ use crate::LiveRegion;
 const ROLE_INDEX_MASK: usize = ROLE_INDEX_LEN - 1;
 
 const _: () = assert!(ROLE_INDEX_LEN.is_power_of_two());
-const _: () = assert!(ROLES.len() < EMPTY_SLOT as usize);
-const _: () = assert!(ROLES.len() * 2 <= ROLE_INDEX_LEN);
+const _: () = assert!(ROLES_DATA.len() < EMPTY_SLOT as usize);
+const _: () = assert!(ROLES_DATA.len() * 2 <= ROLE_INDEX_LEN);
 
 const fn str_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
@@ -56,8 +57,8 @@ const fn str_eq(a: &str, b: &str) -> bool {
 
 const fn role_len_bounds() -> (usize, usize) {
     let (mut min, mut max, mut i) = (usize::MAX, 0usize, 0);
-    while i < ROLES.len() {
-        let len = ROLES[i].name.len();
+    while i < ROLES_DATA.len() {
+        let len = ROLES_DATA[i].name.len();
         min = if len < min { len } else { min };
         max = if len > max { len } else { max };
         i += 1;
@@ -67,8 +68,8 @@ const fn role_len_bounds() -> (usize, usize) {
 
 const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
     let (mut table, mut i) = ([EMPTY_SLOT; ROLE_INDEX_LEN], 0);
-    while i < ROLES.len() {
-        let name = ROLES[i].name;
+    while i < ROLES_DATA.len() {
+        let name = ROLES_DATA[i].name;
         let mut slot = hash_role(name.as_bytes()) & ROLE_INDEX_MASK;
         loop {
             let existing = table[slot];
@@ -76,7 +77,7 @@ const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
                 table[slot] = i as u8;
                 break;
             }
-            if str_eq(ROLES[existing as usize].name, name) {
+            if str_eq(ROLES_DATA[existing as usize].name, name) {
                 panic!("duplicate role in ROLES");
             }
             slot = (slot + 1) & ROLE_INDEX_MASK;
@@ -86,11 +87,25 @@ const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
     table
 }
 
+const fn build_role_names() -> [&'static str; ROLES_LEN] {
+    let (mut names, mut i) = ([""; ROLES_LEN], 0);
+    while i < ROLES_LEN {
+        names[i] = ROLES_DATA[i].name;
+        i += 1;
+    }
+    names
+}
+
 const ROLE_LEN_BOUNDS: (usize, usize) = role_len_bounds();
+const ROLE_NAMES: [&'static str; ROLES_LEN] = build_role_names();
 #[doc(hidden)] pub const ROLE_INDEX: [u8; ROLE_INDEX_LEN] = build_role_index();
 
 /// Index of `role` in `ROLES`, for compile-time and compact `RoleTag` lookup.
-#[inline]
+///
+/// Outlined so runtime callers share one `ROLE_INDEX` / `ROLE_NAMES` copy inside `rune-el`
+/// instead of promoting duplicates into every caller CGU; `const` callers still fold at
+/// compile time.
+#[inline(never)]
 #[doc(hidden)] pub const fn index(role: &str) -> Option<u8> {
     let bytes = role.as_bytes();
     if bytes.len() < ROLE_LEN_BOUNDS.0 || bytes.len() > ROLE_LEN_BOUNDS.1 {
@@ -102,7 +117,7 @@ const ROLE_LEN_BOUNDS: (usize, usize) = role_len_bounds();
         if entry == EMPTY_SLOT {
             return None;
         }
-        if str_eq(ROLES[entry as usize].name, role) {
+        if str_eq(ROLE_NAMES[entry as usize], role) {
             return Some(entry);
         }
         slot = (slot + 1) & ROLE_INDEX_MASK;
@@ -114,18 +129,18 @@ const ROLE_LEN_BOUNDS: (usize, usize) = role_len_bounds();
 ///
 /// Performs a zero-allocation `O(1)` lookup in the compile-time table derived from `ROLES`.
 /// Returns `None` for unknown or non-canonical (for example mixed-case or padded) strings.
-#[inline]
+#[inline(never)]
 pub const fn intern_role(role: &str) -> Option<&'static str> {
     match index(role) {
-        Some(i) => Some(ROLES[i as usize].name),
+        Some(i) => Some(ROLE_NAMES[i as usize]),
         None => None,
     }
 }
 
 /// The canonical metadata for `role`, if it is a known Rune role.
-#[inline]
+#[inline(never)]
 #[doc(hidden)] pub fn spec(role: &str) -> Option<&'static RoleSpec> {
-    index(role).map(|i| &ROLES[i as usize])
+    index(role).and_then(|i| ROLES.get(usize::from(i)))
 }
 
 /// The AccessKit role for `role`, or `None` when the element adds nothing to the tree and its
