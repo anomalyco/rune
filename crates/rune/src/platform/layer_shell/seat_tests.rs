@@ -770,7 +770,7 @@ fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::
 
     let (client, server) = UnixStream::pair()?;
     let mut tx = server.try_clone()?;
-    let (_, srv) = spawn_seat_compositor(server, vec![(3, 2), (4, 2)]);
+    let (_, srv) = spawn_seat_compositor(server, vec![(3, 3), (4, 2)]);
     let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
     let display = display_of(&host);
     let opts = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, ..Default::default() };
