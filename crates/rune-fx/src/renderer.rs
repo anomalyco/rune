@@ -12,7 +12,7 @@ mod blur;
 #[path = "renderer_prepare.rs"]
 mod prepare;
 
-use blur::BlurPyramid;
+use blur::{BlurPyramid, required_blur_mips};
 
 /// Everything one frame of effects needs.
 pub struct FxFrame<'a> {
@@ -242,7 +242,7 @@ pub struct FxRenderer {
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
     mip_bgl: rune_gpu::BindGroupLayout,
-    /// Made by a frame with a frosted layer, freed by the next frame without one.
+    /// Made by a frame with a surviving frosted layer (sized to its peak blur), freed by the next frame without one.
     blur: Option<BlurPyramid>,
     /// Pyramid attachments already cleared this frame (`blur_load`).
     blur_cleared: u32,
@@ -519,6 +519,12 @@ impl FxRenderer {
     #[doc(hidden)]
     pub fn has_blur_pyramid(&self) -> bool {
         self.blur.is_some()
+    }
+
+    #[cfg(test)]
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn blur_pyramid_mips(&self) -> Option<u32> {
+        self.blur.as_ref().map(BlurPyramid::mips)
     }
 
     #[cfg(test)]

@@ -18,6 +18,36 @@ pub(super) struct BlurPyramid {
 
 const BLUR_MIPS: u32 = 6;
 
+/// Maximum half-resolution mip count supported by `viewport`, capped at `BLUR_MIPS`.
+fn max_blur_mips(viewport: [u32; 2]) -> u32 {
+    let half = viewport[0].div_ceil(2).max(viewport[1].div_ceil(2)).max(1);
+    BLUR_MIPS.min(32 - half.leading_zeros())
+}
+
+/// Dual-filter step count `n` (`1..mips`) and coarse-level crossfade weight `frac` (`0.0..=1.0`).
+/// Caller guarantees `mips >= 2`.
+fn blur_level_plan(blur_px: f32, mips: usize) -> (usize, f32) {
+    let level = (blur_px / 2.0).max(1.0).log2().clamp(0.0, (mips - 1) as f32);
+    let n = (level.ceil() as usize).clamp(1, mips - 1);
+    let frac = (level - (n - 1) as f32).clamp(0.0, 1.0);
+    (n, frac)
+}
+
+/// Mip levels required for `max_blur_px` on `viewport` (`n + 1` mips for `n` dual-filter passes),
+/// clamped to `2..=max_blur_mips(viewport)` (or `1` when the half-resolution extent is `1x1`).
+/// Non-finite or non-positive radii return the minimum (`2`, or `1` on `1x1` half-res viewports).
+pub(super) fn required_blur_mips(viewport: [u32; 2], max_blur_px: f32) -> u32 {
+    let cap = max_blur_mips(viewport);
+    if cap < 2 {
+        return cap;
+    }
+    if !max_blur_px.is_finite() || max_blur_px <= 0.0 {
+        return 2;
+    }
+    let (n, _) = blur_level_plan(max_blur_px, cap as usize);
+    n as u32 + 1
+}
+
 /// A blur pass's inputs; the uniform slot is a dynamic offset.
 fn blur_bind(device: &rune_gpu::Device, bgl: &rune_gpu::BindGroupLayout, src: &rune_gpu::TextureView, fine: &rune_gpu::TextureView, sampler: &rune_gpu::Sampler, uniforms: &rune_gpu::Buffer) -> rune_gpu::BindGroup {
     device.create_bind_group(&rune_gpu::BindGroupDescriptor {
@@ -33,9 +63,9 @@ fn blur_bind(device: &rune_gpu::Device, bgl: &rune_gpu::BindGroupLayout, src: &r
 }
 
 impl BlurPyramid {
-    pub(super) fn new(device: &rune_gpu::Device, viewport: [u32; 2], bgl: &rune_gpu::BindGroupLayout, dummy: &rune_gpu::TextureView, sampler: &rune_gpu::Sampler, uniforms: &rune_gpu::Buffer) -> BlurPyramid {
+    pub(super) fn new(device: &rune_gpu::Device, viewport: [u32; 2], mips: u32, bgl: &rune_gpu::BindGroupLayout, dummy: &rune_gpu::TextureView, sampler: &rune_gpu::Sampler, uniforms: &rune_gpu::Buffer) -> BlurPyramid {
         let size = [viewport[0].div_ceil(2).max(1), viewport[1].div_ceil(2).max(1)];
-        let mips = BLUR_MIPS.min(32 - size[0].max(size[1]).leading_zeros());
+        let mips = mips.clamp(1, max_blur_mips(viewport));
         let make = |label| {
             let t = device.create_texture(&rune_gpu::TextureDescriptor {
                 label: Some(label),
@@ -56,6 +86,10 @@ impl BlurPyramid {
         let result = up[0].clone();
         let (down_binds, up_binds) = make_pyramid_binds(device, bgl, &down, &up, dummy, sampler, uniforms);
         BlurPyramid { size: viewport, down, up, result, down_binds, up_binds }
+    }
+
+    pub(super) fn mips(&self) -> u32 {
+        self.down.len() as u32
     }
 
     pub(super) fn rebind_uniforms(
@@ -105,14 +139,12 @@ impl FxRenderer {
         let staging = self.staging(device, queue);
         self.set_layer_backdrop(device, backdrop, layer);
         let Some(Some(p)) = self.prepared.get(layer).copied() else { return false };
-        let Some(mips) = self.blur.as_ref().map(|pyr| pyr.down.len()) else { return false };
+        let Some(mips) = self.blur.as_ref().map(|pyr| pyr.down.len().min(BLUR_MIPS as usize)) else { return false };
         if p.blur_px <= 0.0 || mips < 2 {
             return false;
         }
         // Pyramid level (half-res mip) whose blur matches the sigma; the fraction crossfades levels.
-        let level = (p.blur_px / 2.0).max(1.0).log2().clamp(0.0, (mips - 1) as f32);
-        let n = (level.ceil() as usize).clamp(1, mips - 1);
-        let frac = (level - (n - 1) as f32).clamp(0.0, 1.0);
+        let (n, frac) = blur_level_plan(p.blur_px, mips);
         let Some(plan) = plan_blur_weight(self.blur_uniforms.is_pool(), &mut self.blur_weights, frac) else {
             return false;
         };
@@ -186,5 +218,63 @@ impl FxRenderer {
             run(blur_up, &pyr.up[m], bg, slot, m, 16 + m as u32);
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn required_mips_matches_dual_filter_steps_and_bounds() {
+        let hd = [1920, 1080];
+        let uhd = [3840, 2160];
+        assert_eq!(required_blur_mips(hd, 0.0), 2);
+        assert_eq!(required_blur_mips(hd, -4.0), 2);
+        assert_eq!(required_blur_mips(hd, 0.5), 2);
+        assert_eq!(required_blur_mips(hd, 2.0), 2);
+        assert_eq!(required_blur_mips(hd, 4.0), 2);
+        assert_eq!(required_blur_mips(hd, 4.01), 3);
+        assert_eq!(required_blur_mips(hd, 8.0), 3);
+        assert_eq!(required_blur_mips(hd, 16.0), 4);
+        assert_eq!(required_blur_mips(hd, 18.0), 5);
+        assert_eq!(required_blur_mips(hd, 32.0), 5);
+        assert_eq!(required_blur_mips(hd, 36.0), 6);
+        assert_eq!(required_blur_mips(uhd, 64.0), BLUR_MIPS);
+        assert_eq!(required_blur_mips(uhd, 10_000.0), BLUR_MIPS);
+        assert_eq!(required_blur_mips(uhd, f32::MAX), BLUR_MIPS);
+        assert_eq!(required_blur_mips(uhd, f32::NAN), 2);
+        assert_eq!(required_blur_mips(uhd, f32::INFINITY), 2);
+        assert_eq!(required_blur_mips(uhd, f32::NEG_INFINITY), 2);
+        assert_eq!(required_blur_mips([0, 0], 18.0), 1);
+        assert_eq!(required_blur_mips([1, 1], 18.0), 1);
+        assert_eq!(required_blur_mips([2, 2], 64.0), 1);
+        assert_eq!(required_blur_mips([2, 2], f32::NAN), 1);
+        assert_eq!(required_blur_mips([3, 3], 64.0), 2);
+        assert_eq!(required_blur_mips([4, 4], 64.0), 2);
+        assert_eq!(required_blur_mips([9, 9], 4.0), 2);
+        assert_eq!(required_blur_mips([9, 9], 64.0), 3);
+    }
+
+    #[test]
+    fn required_mips_preserves_full_pyramid_level_plan() {
+        for vp in [[3, 3], [9, 9], [64, 64], [1920, 1080], [3840, 2160]] {
+            let full = max_blur_mips(vp) as usize;
+            for max_blur in [0.25f32, 2.0, 4.0, 6.0, 8.0, 12.5, 16.0, 18.0, 32.0, 36.0, 64.0, 200.0] {
+                let req = required_blur_mips(vp, max_blur) as usize;
+                assert!(req >= 2 && req <= full, "vp={vp:?} max_blur={max_blur} req={req} full={full}");
+                let (max_n, _) = blur_level_plan(max_blur, req);
+                assert!(max_n + 1 <= req);
+                for blur in [0.1f32, 2.0, 4.0, 6.0, max_blur * 0.5, max_blur] {
+                    if blur <= max_blur {
+                        assert_eq!(
+                            blur_level_plan(blur, req),
+                            blur_level_plan(blur, full),
+                            "vp={vp:?} max_blur={max_blur} blur={blur} req={req}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
