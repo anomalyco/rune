@@ -284,31 +284,33 @@ pub fn metrics_scope_stamp() -> Option<(u64, u64)> {
 }
 
 /// Returns a 64-bit digest of the active, synced [`TextSystem`]'s non-additive invalidation state
-/// (`font_epoch`, `instance_id`, `text_epoch`, `invalidation_epoch`, shaping config hash including
-/// global language/script/feature/on-demand epochs, `pretty_wrap`, and — for non-isolated shared
-/// systems — shared-store pointer and non-additive mutation epoch). Excludes purely additive lazy
-/// font-slot loads (`ui-monospace`, bundled Inter weights, and synchronous script/CJK/symbol
-/// fallbacks loaded while settled). Returns `None` on re-entrancy or TLS teardown, and never arms
-/// `measured_unresolved_fallback`.
+/// (`font_epoch`, `instance_id`, full `drop_shaped` base `fallback_chain.0`, shaping config hash
+/// including global language/script/feature/on-demand epochs, `pretty_wrap`, and — for
+/// non-isolated shared systems — shared-store pointer and `non_additive_mutation_epoch`, or local
+/// `invalidation_epoch` when isolated/unshared). Excludes purely additive lazy font-slot loads
+/// (`ui-monospace`, bundled Inter weights, and synchronous `drop_shaped_if_unresolved` fallback
+/// chain extensions during a cold pass that leave `fallback_chain.0` and
+/// `non_additive_mutation_epoch` unchanged). Returns `None` on re-entrancy or TLS teardown, and
+/// never arms `measured_unresolved_fallback`.
 #[doc(hidden)]
 pub fn metrics_invalidation_epoch() -> Option<u64> {
     const INV_SEED: u64 = 0x6a09_e667_f3bc_c908;
     const INV_FINAL_SEED: u64 = 0xbb67_ae85_84ca_a73b;
     let local = try_with_text(|t| {
+        t.flush_font_effects();
         let (shared_ptr, shared_mut) = if !t.is_isolated()
             && !t.has_measurer()
             && let Some(shared) = t.font_state.shared_fonts.as_ref()
         {
             (std::sync::Arc::as_ptr(shared).addr() as u64, shared.non_additive_mutation_epoch())
         } else {
-            (0, 0)
+            (0, t.font_state.invalidation_epoch)
         };
         mix_stamp_words(
             INV_SEED,
             &[
                 t.instance_id,
-                t.text_epoch(),
-                t.font_state.invalidation_epoch,
+                t.fallback_chain.0,
                 t.measure_config_hash(),
                 u64::from(crate::pretty_wrap()),
                 shared_ptr,

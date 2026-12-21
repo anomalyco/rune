@@ -354,10 +354,13 @@ fn metrics_scope_stamp_tracks_sibling_shared_mutations_while_unresolved() {
     let p1 = lend(&mut w2, metrics_scope_stamp).expect("updated pending w2 scope stamp");
     assert_ne!(p1, p0, "sibling fallback arrival must advance pending metrics_scope_stamp");
 
-    // 4. Local `drop_shaped` advances `metrics_invalidation_epoch`, and re-entrancy returns `None`.
-    let inv_before_drop = lend(&mut w2, metrics_invalidation_epoch).expect("pre-drop epoch");
+    // 4. Additive `invalidate_for_system_fallback` keeps `metrics_invalidation_epoch` flat on a
+    // shared system (while full `drop_shaped` advances it), and re-entrancy returns `None`.
+    let inv_before_fb = lend(&mut w2, metrics_invalidation_epoch).expect("pre-fallback epoch");
+    w2.invalidate_for_system_fallback();
+    assert_eq!(lend(&mut w2, metrics_invalidation_epoch), Some(inv_before_fb));
     w2.drop_shaped();
-    assert_ne!(lend(&mut w2, metrics_invalidation_epoch), Some(inv_before_drop));
+    assert_ne!(lend(&mut w2, metrics_invalidation_epoch), Some(inv_before_fb));
     lend(&mut w2, || {
         with_text(|_| {
             assert_eq!(metrics_scope_stamp(), None);

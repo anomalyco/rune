@@ -502,8 +502,8 @@ fn line_metrics_per_logical_line_in_budget(
     // A cold full pass starting settled can trigger lazy synchronous additive font loads (such as
     // `ui-monospace`, bundled Inter weights, or script/CJK fallbacks) or record a `.notdef` glyph
     // without invalidating earlier lines; keep it under `post_metrics` only when the non-additive
-    // invalidation epoch (`font_epoch`, `text_epoch`, config/language, `pretty_wrap`, and shared
-    // non-additive mutation epoch) stayed unchanged.
+    // invalidation epoch (`font_epoch`, `fallback_chain.0`, config/language, `pretty_wrap`, and
+    // shared non-additive mutation epoch) stayed unchanged.
     let same_metrics = pre_metrics == Some(post_metrics);
     let additive_cold_full = !same_metrics
         && pre_invalidation.is_some()
