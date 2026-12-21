@@ -689,8 +689,8 @@ fn generated_highlights_matches_vendored_wasm_and_translator() {
     use std::fmt::Write as _;
     use std::path::{Path, PathBuf};
 
-    const EXPECTED_GENERATED_INC_SHA256: &str = "76f21adf789099d771373ed1d09c3bac7d73d61f119a7ba5300c90ffaa1a702e";
-    const EXPECTED_CODEGEN_TREE_SHA256: &str = "31a18be655cef79e7a46e2e5ca53a4cb8c7f92cbc8c1c89e724028828d705ebe";
+    const EXPECTED_GENERATED_INC_SHA256: &str = "1134076692942ff3c1f1cc73ad3d9e9b13a3c0d24d5f07c33496112b6e79ba56";
+    const EXPECTED_CODEGEN_TREE_SHA256: &str = "cae9918c78d68f616748fc72a672403cb066501e3fc032e1af1ed012f067cccf";
 
     fn sha256_hex(data: &[u8]) -> String {
         #[rustfmt::skip]
