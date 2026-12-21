@@ -84,12 +84,11 @@ fn label_font(k: &Kit) -> TextStyle {
 /// [`Self::as_tabs`].
 ///
 /// ```
-/// # use rune_kit_core::{Badge, Kit, SegmentedControl};
-/// # use rune_theme_opencode::icons;
+/// # use rune_kit_core::{Badge, Kit, SegmentedControl, glyphs};
 /// # let k = Kit::neutral(true);
 /// # let _ =
 /// SegmentedControl::new(&["Comments", "Checks"], Some(0))
-///     .icons(&[Some(&icons::COMMENT), Some(&icons::CIRCLE_CHECK)])
+///     .icons(&[Some(&glyphs::INFO), Some(&glyphs::CIRCLE_CHECK)])
 ///     .trailing(0, Badge::new("3").build(&k))
 ///     .help(0, "Review comments")
 ///     .shortcut(0, "cmd+1")
@@ -155,11 +154,10 @@ impl SegmentedControl {
     /// 28 × 28 segments in a 56 × 28 pill).
     ///
     /// ```
-    /// # use rune_kit_core::{Kit, SegmentedControl};
-    /// # use rune_theme_opencode::icons;
+    /// # use rune_kit_core::{Kit, SegmentedControl, glyphs};
     /// # let k = Kit::neutral(true);
     /// # let _ =
-    /// SegmentedControl::icons_only(&[("List", &icons::BULLET_LIST), ("Code", &icons::CODE)], Some(0))
+    /// SegmentedControl::icons_only(&[("List", &glyphs::FILE_TEXT), ("Code", &glyphs::FILE_CODE)], Some(0))
     ///     .label("View mode")
     ///     .segment_size(27.0, 28.0)
     ///     .build(&k)
@@ -245,12 +243,11 @@ impl SegmentedControl {
     /// matching the inner pill height.
     ///
     /// ```
-    /// # use rune_kit_core::{Kit, SegmentedControl};
-    /// # use rune_theme_opencode::icons;
+    /// # use rune_kit_core::{Kit, SegmentedControl, glyphs};
     /// # let k = Kit::neutral(true);
     /// # let _ =
     /// SegmentedControl::new(&["List", "Code"], Some(0))
-    ///     .icons(&[Some(&icons::BULLET_LIST), Some(&icons::CODE)])
+    ///     .icons(&[Some(&glyphs::FILE_TEXT), Some(&glyphs::FILE_CODE)])
     ///     .icon_only(true)
     ///     .width(Some(54.0))
     ///     .build(&k)
@@ -269,11 +266,10 @@ impl SegmentedControl {
     /// pt segments.
     ///
     /// ```
-    /// # use rune_kit_core::{Kit, SegmentedControl};
-    /// # use rune_theme_opencode::icons;
+    /// # use rune_kit_core::{Kit, SegmentedControl, glyphs};
     /// # let k = Kit::neutral(true);
     /// # let _ =
-    /// SegmentedControl::icons_only(&[("List", &icons::BULLET_LIST), ("Code", &icons::CODE)], Some(0))
+    /// SegmentedControl::icons_only(&[("List", &glyphs::FILE_TEXT), ("Code", &glyphs::FILE_CODE)], Some(0))
     ///     .segment_size(27.0, 28.0)
     ///     .build(&k)
     /// # ;
@@ -321,12 +317,11 @@ impl SegmentedControl {
     /// Pair with an empty label (`""`) and [`Self::help`] for an icon-only segment.
     ///
     /// ```
-    /// # use rune_kit_core::{Kit, SegmentedControl};
-    /// # use rune_theme_opencode::icons;
+    /// # use rune_kit_core::{Kit, SegmentedControl, glyphs};
     /// # let k = Kit::neutral(true);
     /// # let _ =
     /// SegmentedControl::new(&["List", "Grid"], Some(0))
-    ///     .icon(0, &icons::BULLET_LIST)
+    ///     .icon(0, &glyphs::FILE_TEXT)
     ///     .build(&k)
     /// # ;
     /// ```
@@ -389,12 +384,11 @@ impl SegmentedControl {
     /// Entries past the number of segments are ignored.
     ///
     /// ```
-    /// # use rune_kit_core::{Kit, SegmentedControl};
-    /// # use rune_theme_opencode::icons;
+    /// # use rune_kit_core::{Kit, SegmentedControl, glyphs};
     /// # let k = Kit::neutral(true);
     /// # let _ =
     /// SegmentedControl::new(&["", ""], Some(0))
-    ///     .icons(&[Some(&icons::BULLET_LIST), Some(&icons::CODE)])
+    ///     .icons(&[Some(&glyphs::FILE_TEXT), Some(&glyphs::FILE_CODE)])
     ///     .help(0, "List")
     ///     .help(1, "Code")
     ///     .build(&k)

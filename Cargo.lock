@@ -1836,7 +1836,6 @@ dependencies = [
  "rune-motion",
  "rune-sha",
  "rune-svg",
- "rune-theme-opencode",
  "rune-unicode",
  "wasm-bindgen",
  "wasmi",
