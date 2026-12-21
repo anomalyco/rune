@@ -10,6 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 
 #[cfg(feature = "codegen")]
 use crate::format::PluralCategory;
+#[cfg(feature = "runtime")]
+use crate::packed_keys::{KeyTable, PackedKeys};
 
 /// One supported locale: the app's id for it (`zht`), its BCP 47 tag (`zh-Hant`), the name it
 /// shows in a language picker, in its own language (`繁體中文`), and whether it reads right to left.
@@ -472,7 +474,8 @@ fn ancestor_has_any_plural_form<'s>(
 #[cfg(feature = "runtime")]
 #[derive(Debug)]
 pub struct Catalog {
-    keys: &'static [&'static str],
+    keys: KeyTable,
+    unpacked_keys: OnceLock<&'static [&'static str]>,
     plurals: &'static [&'static str],
     plural_forms: &'static [[u32; 6]],
     locales: &'static [LocaleInfo],
@@ -484,8 +487,8 @@ pub struct Catalog {
 
 #[cfg(feature = "runtime")]
 impl Catalog {
-    pub const fn new(
-        keys: &'static [&'static str],
+    const fn with_keys(
+        keys: KeyTable,
         plurals: &'static [&'static str],
         plural_forms: &'static [[u32; 6]],
         locales: &'static [LocaleInfo],
@@ -493,6 +496,7 @@ impl Catalog {
     ) -> Self {
         Self {
             keys,
+            unpacked_keys: OnceLock::new(),
             plurals,
             plural_forms,
             locales,
@@ -501,6 +505,27 @@ impl Catalog {
             revision: AtomicU64::new(0),
             tracked: OnceLock::new(),
         }
+    }
+
+    pub const fn new(
+        keys: &'static [&'static str],
+        plurals: &'static [&'static str],
+        plural_forms: &'static [[u32; 6]],
+        locales: &'static [LocaleInfo],
+        messages: &'static [Messages],
+    ) -> Self {
+        Self::with_keys(KeyTable::Slice(keys), plurals, plural_forms, locales, messages)
+    }
+
+    /// Creates a catalog backed by front-coded [`PackedKeys`] so `KEYS` stays compile-time-only.
+    pub const fn new_packed(
+        keys: PackedKeys,
+        plurals: &'static [&'static str],
+        plural_forms: &'static [[u32; 6]],
+        locales: &'static [LocaleInfo],
+        messages: &'static [Messages],
+    ) -> Self {
+        Self::with_keys(KeyTable::Packed(keys), plurals, plural_forms, locales, messages)
     }
 
     /// Monotonic counter incremented each time a previously unloaded locale is published into this
@@ -538,8 +563,17 @@ impl Catalog {
         }
     }
 
-    pub const fn keys(&self) -> &'static [&'static str] {
-        self.keys
+    /// Sorted key names (lazily unpacked once for [`Catalog::new_packed`]; prefer [`Self::key_count`]).
+    pub fn keys(&self) -> &'static [&'static str] {
+        self.keys.as_slice(&self.unpacked_keys)
+    }
+
+    /// Number of message keys in this catalog.
+    pub const fn key_count(&self) -> usize { self.keys.len() }
+
+    /// Looks up `name` in the catalog's sorted keys without referencing `KEYS`.
+    pub fn find_key(&self, name: &str) -> Option<Key> {
+        self.keys.find(name).map(|index| Key(index as u32))
     }
 
     pub const fn locales(&self) -> &'static [LocaleInfo] {
@@ -603,8 +637,7 @@ impl Catalog {
         }
         // Store only the locale's own keys so load order across BCP 47 ancestors never freezes
         // fallbacks; RTL -> LTR LRI/PDI isolation happens lazily on lookup.
-        let own = |key: &str| map.get(key).copied();
-        let (text, spans) = blob(self.keys, own, |_| None);
+        let (text, spans) = self.keys.blob(|key| map.get(key).copied());
         Ok((text.into_boxed_str(), spans.into_boxed_slice()))
     }
 
@@ -625,7 +658,7 @@ impl Catalog {
         if messages.present() {
             return Ok(());
         }
-        validate_spans(text, spans, self.keys.len())?;
+        validate_spans(text, spans, self.key_count())?;
         if messages.publish_with(|| (text, spans)) {
             self.notify_loaded();
         }
@@ -650,7 +683,7 @@ impl Catalog {
         if messages.present() {
             return Ok(());
         }
-        validate_spans(&text, &spans, self.keys.len())?;
+        validate_spans(&text, &spans, self.key_count())?;
         if messages.publish_owned(text.into_boxed_str(), spans.into_boxed_slice()) {
             self.notify_loaded();
         }
