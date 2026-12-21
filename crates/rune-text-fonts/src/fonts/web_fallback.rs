@@ -8,6 +8,7 @@ use std::ops::Range;
 
 use crate::fonts::css::FontFamilyName;
 use crate::fonts::locale::GenericFamily;
+use crate::fonts::system_fonts::is_cjk;
 
 /// Internal synthetic family appended to every web stack so runs no loaded SFNT face covers
 /// delegate cleanly to the browser's font stack (`platform_face`).
@@ -128,6 +129,42 @@ pub fn format_css_family_stack(families: &[FontFamilyName<'_>], is_mono: bool) -
     }
 
     out
+}
+
+/// Snaps a fractional (non-multiple-of-100) CSS weight in `100..=900` to the nearest hundred for
+/// Canvas 2D CJK runs, avoiding CSS Fonts Level 4 § 5.2 promotion of `401..=499` to `500` (Medium)
+/// and `501..=599` to `600` (Semibold) on discrete CJK system families such as `PingFang SC`.
+///
+/// Exact `100` multiples and values outside `100..=900` (after clamping to `1..=1000`) pass through
+/// unchanged. Exact `*50` ties break away from `400` on the requested side (`350 -> 300`,
+/// `450 -> 500`, `550 -> 600`), matching [`crate::fonts::system_weight`].
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+pub(crate) fn normalize_cjk_canvas_weight(weight: u16) -> u16 {
+    let w = weight.clamp(1, 1000);
+    if w < 100 || w > 900 {
+        return w;
+    }
+    let low = (w / 100) * 100;
+    let rem = w - low;
+    if rem == 0 {
+        w
+    } else if rem < 50 || (rem == 50 && w < 400) {
+        low
+    } else {
+        low + 100
+    }
+}
+
+/// Resolves the Canvas 2D CSS font weight (`1..=1000`) for one platform-face run.
+///
+/// Runs containing CJK text, punctuation, or fullwidth forms snap via
+/// [`normalize_cjk_canvas_weight`] regardless of locale (so mixed-script runs and CJK text under
+/// an English locale avoid heavier discrete faces), while runs without CJK characters keep their
+/// exact rounded weight so variable Latin and other system/web fonts stay continuous.
+#[cfg_attr(not(any(all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser"), test)), allow(dead_code))]
+pub(crate) fn canvas_weight_for_run(weight: f32, text: &str) -> u16 {
+    let w = (weight.round().clamp(1.0, 1000.0) as u16).max(1);
+    if !text.is_ascii() && text.chars().any(is_cjk) { normalize_cjk_canvas_weight(w) } else { w }
 }
 
 /// Formats a CSS `font` shorthand string for Canvas 2D (`OffscreenCanvas` / `HTMLCanvasElement`).

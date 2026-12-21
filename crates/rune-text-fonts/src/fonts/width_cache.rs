@@ -10,7 +10,7 @@ use std::rc::Rc;
 use rune_core::fx::FxHashMap;
 
 use super::system_fonts::is_cjk;
-use super::web_fallback::format_canvas_font;
+use super::web_fallback::{canvas_weight_for_run, format_canvas_font};
 
 /// The glyph that draws nothing: a unit's graphemes after the one carrying its image, or a space.
 pub(super) const BLANK: u32 = 1;
@@ -528,7 +528,7 @@ pub(super) fn shape_with(
     measure: impl FnOnce(&str, &[u32], &[u32]) -> Vec<f64>,
     out: &mut Vec<PlatformGlyph>,
 ) {
-    let weight = run.weight.round().clamp(1.0, 1000.0) as u16;
+    let weight = canvas_weight_for_run(run.weight, run.text);
     let lang = run.language.unwrap_or("");
     let font = format_canvas_font(run.size, weight, run.italic, family);
     let font_key = FontKey { font, rtl: run.rtl, lang: lang.to_owned() };

@@ -3,7 +3,8 @@ use crate::fonts::locale::GenericFamily;
 
 use super::{
     DEFAULT_WEB_MONO, DEFAULT_WEB_SANS, EmojiScopeStack, PLATFORM_FAMILY_NAME, PlatformFamilyScope,
-    build_platform_family_scope, format_canvas_font, format_css_family_stack, web_default_families,
+    build_platform_family_scope, canvas_weight_for_run, format_canvas_font,
+    format_css_family_stack, normalize_cjk_canvas_weight, web_default_families,
     web_slot_families,
 };
 
@@ -147,6 +148,50 @@ fn canvas_font_shorthand_clamps_weight_and_invalid_size() {
         format_canvas_font(12.0, 2000, false, "serif"),
         "1000 12px serif",
     );
+}
+
+#[test]
+fn normalize_cjk_canvas_weight_snaps_to_nearest_hundred_away_from_400() {
+    let cases = [
+        (0, 1),
+        (50, 50),
+        (100, 100),
+        (340, 300),
+        (350, 300),
+        (360, 400),
+        (400, 400),
+        (440, 400),
+        (449, 400),
+        (450, 500),
+        (460, 500),
+        (500, 500),
+        (530, 500),
+        (549, 500),
+        (550, 600),
+        (600, 600),
+        (700, 700),
+        (900, 900),
+        (950, 950),
+        (1000, 1000),
+        (2000, 1000),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(normalize_cjk_canvas_weight(input), expected, "weight {input}");
+    }
+}
+
+#[test]
+fn canvas_weight_for_run_snaps_only_cjk_runs() {
+    for cjk in ["中文", "日本語カタカナ", "한국어", "。", "Ａ", "中文 hello"] {
+        assert_eq!(canvas_weight_for_run(440.0, cjk), 400, "{cjk} @ 440");
+        assert_eq!(canvas_weight_for_run(530.0, cjk), 500, "{cjk} @ 530");
+    }
+    for non_cjk in ["", "Hello", "Café", "Привет", "مرحبا", "नमस्ते", "😀"] {
+        assert_eq!(canvas_weight_for_run(440.0, non_cjk), 440, "{non_cjk} @ 440");
+        assert_eq!(canvas_weight_for_run(530.0, non_cjk), 530, "{non_cjk} @ 530");
+    }
+    assert_eq!(canvas_weight_for_run(f32::NAN, "Hello"), 1);
+    assert_eq!(canvas_weight_for_run(f32::NAN, "中文"), 1);
 }
 
 #[test]
