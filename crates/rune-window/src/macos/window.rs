@@ -495,9 +495,7 @@ impl MacOsWindow {
 
 impl WindowBackend for MacOsWindow {
     fn window_handle(&self) -> Result<WindowHandle<'_>, HandleError> {
-        let Some(mtm) = MainThreadMarker::new() else {
-            return Err(HandleError::Unavailable);
-        };
+        let mtm = MainThreadMarker::new().ok_or(HandleError::Unavailable)?;
         let view = self.delegate.get(mtm).view();
         let ptr = NonNull::new(view.as_ptr().cast()).ok_or(HandleError::Unavailable)?;
         let raw = RawWindowHandle::AppKit(AppKitWindowHandle::new(ptr));
@@ -648,7 +646,9 @@ impl WindowBackend for MacOsWindow {
         self.on_main(move |d| d.set_ime_allowed(allowed));
     }
 
-    fn set_ime_purpose(&self, _purpose: ImePurpose) {}
+    fn set_ime_purpose(&self, purpose: ImePurpose) {
+        self.on_main(move |d| d.view().ime_set_purpose(purpose));
+    }
 
     fn focus_window(&self) {
         self.on_main(RuneWindowDelegate::focus_window);
