@@ -332,6 +332,19 @@ pub(super) fn enter_node_prefix(
     let window_drag = el_ref.window_drag_mode();
     let virtual_list = el_ref.cold.virtual_estimate.is_some();
     let virtual_items = el_ref.cold.virtual_items.is_some();
+    #[cfg(all(
+        debug_assertions,
+        not(any(feature = "virtual-list", test, feature = "test-helpers")),
+    ))]
+    if virtual_list || virtual_items {
+        let lazy = virtual_items || el_ref.cold.virtual_rows.is_some();
+        let site = if virtual_items {
+            el_ref.cold.virtual_items_source
+        } else {
+            el_ref.cold.virtual_source
+        };
+        crate::runtime::tooling_hooks::virtual_list_feature_disabled(path.as_str(), site, lazy);
+    }
     let mut focus = el_ref.cold.focus.clone();
     if (focus.disabled || focus.opt_out) && (focus.enabled || !focus.opt_out) {
         let f = &mut *focus;

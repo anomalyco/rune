@@ -81,6 +81,34 @@ Headless `--snap` runs need no display server. Visible opaque and transparent wi
 Wayland-only apps can disable the default `x11` feature (`default-features = false`) so no X11
 libraries are linked (clipboard then uses Wayland data-control directly).
 
+### Lean builds (`default-features = false`)
+
+When depending on `rune` with `default-features = false`, enable `full-runtime` (directly or via
+any feature that implies it) plus the subsystems your app uses. Many default features keep their
+public APIs compiling as thin stubs so lean apps can omit code without conditional compilation; see
+[`crates/rune/Cargo.toml`](Cargo.toml) for the full feature list.
+
+| Default feature | When off (`default-features = false`) |
+| --- | --- |
+| `virtual-list` | `El::virtualize` mounts every row without windowing; `El::virtual_rows*`, `El::virtual_cols*`, `El::virtual_grid*`, and `El::virtual_items` build no rows or items. Debug builds warn once per list (`RUNE_PERF_WARN=0` silences). |
+| `retained-paint` | Cross-frame `PaintKeep` reuse and quiet-loop / caret in-place patching are stubbed; every changed frame (including focused text caret blinks) runs a full paint build. Debug builds warn once on caret-blink fallback. |
+| `partial-damage` | Cross-frame partial-damage diffing and scroll-blit planning are stubbed; every presented frame redraws the whole swap-chain surface. |
+| `cpu-boot` | Omits the software `CpuPainter` rasterizer; `CpuFirst` stays public but opens windows directly on the GPU (no CPU-first startup frame or GPU-less fallback). |
+| `uber-shaders` | `Renderer` boots in `Uber::FlatCore` (`rect_fast` + `glyph_compact_unfaded`): `Kind::Shadow` lowers to a feathered rect and non-flat primitives (such as filled canvas shapes) are skipped with a one-shot warning. Implied by `desktop-shell`, `web-browser`, `headless`, and `tooling`. |
+| `layer-effects` | Offscreen layer passes (`backdrop_blur`, layer `blur`, `PresentBridge` retained layers) compile as no-ops (implies `uber-shaders`). |
+| `text-edit` | `TextEdit`, `SecretInput`, undo history, IME composition, and HTML import/export compile as a minimal stub (implies `text-selection`). |
+| `text-selection` | Selectable text (`El::selectable`), caret browsing, inline text links, selection/image/link context menus, touch handles, and highlight queries compile as no-ops (implied by `text-edit`). |
+| `css-grid` | Omits the CSS Grid solver while `GridTrack`, `GridPlacement`, and `Display::Grid` still compile (also required by `El::virtual_grid*`); laying out `Display::Grid` trips a `debug_assert!` in debug builds and measures `0×0` in release (implied by `desktop-shell`). |
+| `terminal-grid` | Skips `grid()` cell-grid paint hook registration while `Grid` / `GridRow` still compile (implied by `desktop-shell`). |
+| `app-drag` | Drops in-app drag preview painting while `DragPayload` and `El::drag_preview*` still compile (implied by `desktop-shell`). |
+| `icons` / `animated-icons` | Without `icons`, `icon()` compiles an inert stub and draws nothing (implied by `svg` and `web-browser`); without `animated-icons` (implied by `desktop-shell`), SMIL-animated icons paint statically. |
+| `desktop-shell` | OS peripheral modules (tray, native/popup menus, global shortcuts, system backdrop materials, printing, login items, message dialogs, Spotlight, out-of-window popups) compile as no-op stubs. Also implies `uber-shaders`, `css-grid`, `terminal-grid`, `app-drag`, `animated-icons`, and `memory-inspect`. |
+| `a11y-tree` / `accessibility` | Without `a11y-tree`, the accessibility tree builder and actions compile as no-op stubs; without `accessibility` (which implies `a11y-tree`), OS screen-reader bridges are omitted while `Runtime::accessibility_tree` still reports the tree. |
+| `spellcheck` / `hunspell` | Without `spellcheck`, `El::spellcheck` is a no-op everywhere; without `hunspell` (which implies `spellcheck`), Linux and web spellchecking fall back to a no-op while macOS and Windows keep OS spellcheckers. |
+| `animated` | Animated GIF, WebP, and APNG decode frame 0 only and `AnimationControl` is a stateful stub (not implied by `png`, `gif`, or `webp`). |
+| `headless` / `devtools` / `tooling` | Without `headless`, frame snapshots and static HTML export (`static-html-snapshot`) fall back to stubs / `StaticHtmlError::FeatureDisabled`; without `devtools` / `tooling`, playground, rewind, motion-gate, and release CLI headless flags compile as stubs. |
+| `metal-backend` | On macOS and iOS, native Metal GPU rendering is off under `default-features = false`; Apple GPU apps must enable `metal-backend`. |
+
 ## Core model
 
 ### Views, state, and background work
