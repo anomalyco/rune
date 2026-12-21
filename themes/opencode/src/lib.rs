@@ -16,6 +16,9 @@
 pub mod app_icons;
 pub mod file_icons;
 pub mod icons;
+mod kit_tokens {
+    include!(concat!(env!("OUT_DIR"), "/kit_tokens.rs"));
+}
 mod pack;
 pub mod provider_icons;
 pub mod tree_icons;
@@ -23,6 +26,7 @@ pub mod tree_icons;
 pub use file_icons::register_file_icons_json;
 pub use provider_icons::register_provider_icons_json;
 
+#[cfg(test)]
 use std::borrow::Cow;
 use std::sync::OnceLock;
 
@@ -31,6 +35,7 @@ use rune_kit_core::{
     Elevation, Glyphs, Kit, KitExtensions, Metrics, Motion, Palette, Radius, StateColors, TextRoles, Type, css, glyphs,
 };
 
+#[cfg(test)]
 use crate::pack::JsonScanner;
 
 /// Error returned when a runtime icon pack JSON payload is malformed or references an unknown icon.
@@ -84,6 +89,7 @@ pub fn theme(dark: bool) -> &'static Theme {
     if dark { DARK.get_or_init(load) } else { LIGHT.get_or_init(load) }
 }
 
+#[cfg(test)]
 const SHADOW_KEYS: [&str; 10] = [
     "v2-elevation-input",
     "v2-elevation-raised",
@@ -97,6 +103,7 @@ const SHADOW_KEYS: [&str; 10] = [
     "shadow-md",
 ];
 
+#[cfg(test)]
 /// Streams `src` without allocating or retaining a `rune_json::Document` to extract the elevation
 /// shadow strings for `mode` (`"dark"` or `"light"`), matching `Node::get` last-key-wins semantics.
 fn scan_shadows<'a>(src: &'a str, mode: &str) -> Result<[Option<Cow<'a, str>>; SHADOW_KEYS.len()], IconPackError> {
@@ -185,6 +192,7 @@ pub fn scale(name: &str, dark: bool, step: u8) -> Color {
     theme(dark).color(&format!("{name}-{mode}-{step}"))
 }
 
+#[cfg(test)]
 /// Token `name` as the theme authors it, without sRGB re-solving: translucent tokens keep their
 /// authored alpha.
 #[track_caller]
@@ -195,23 +203,12 @@ fn authored(dark: bool, name: &str) -> Color {
     }
 }
 
+#[cfg(test)]
 #[cold]
 #[inline(never)]
 #[track_caller]
 fn missing_token(name: &str) -> ! {
     panic!("theme.json has no {name:?}")
-}
-
-#[cold]
-#[inline(never)]
-fn missing_shadow(mode: &str, name: &str) -> ! {
-    panic!("theme.json has no {mode} shadow {name:?}")
-}
-
-#[cold]
-#[inline(never)]
-fn invalid_theme_json(err: IconPackError) -> ! {
-    panic!("theme.json: {err}")
 }
 
 /// The kit tokens for one appearance, resolved for the blend mode of the window building the
@@ -240,108 +237,120 @@ pub const GLYPHS: Glyphs = Glyphs {
 };
 
 fn build(dark: bool) -> Kit {
-    let t = theme(dark);
-    let c = |n: &str| t.color(n);
-    let raw = |n: &str| authored(dark, n);
-    let state = |bg: &str, fg: &str, border: &str, icon: Color| StateColors {
-        bg: t.color(bg),
-        fg: t.color(fg),
-        border: t.color(border),
+    let mode = usize::from(dark);
+    let raw = |idx: usize| Color::srgba(kit_tokens::KIT_COLORS[mode][idx]);
+    let blend_raw = raw(kit_tokens::V2_BACKGROUND_BG_BASE);
+    let c = |idx: usize| rune::theme::for_blend(raw(idx), blend_raw);
+    let state = |bg: usize, fg: usize, border: usize, icon: Color| StateColors {
+        bg: c(bg),
+        fg: c(fg),
+        border: c(border),
         icon,
     };
-    let blend = c("v2-background-bg-base");
+    let blend = c(kit_tokens::V2_BACKGROUND_BG_BASE);
     let solve = |x: Color| rune::theme::for_blend(x, blend);
-    let mode = if dark { "dark" } else { "light" };
-    let shadows = scan_shadows(THEME_STATIC, mode).unwrap_or_else(|err| invalid_theme_json(err));
-    let opaque = |n: &str| t.color(n).alpha(1.0);
+    let opaque = |idx: usize| c(idx).alpha(1.0);
     // Tokens some components read but the kit never defines resolve as CSS does: no colour
     // (transparent backgrounds) or the inherited text colour.
-    let or = |n: &str, fallback: Color| t.try_color(n).unwrap_or(fallback);
+    let or = |idx: usize, fallback: Color| {
+        kit_tokens::KIT_OPT_COLORS[mode][idx].map_or(fallback, |p| rune::theme::for_blend(Color::srgba(p), blend_raw))
+    };
     let palette = Palette {
-        page: c("background-base"),
+        page: c(kit_tokens::BACKGROUND_BASE),
         bg_base: blend,
-        bg_deep: c("v2-background-bg-deep"),
-        layer_01: c("v2-background-bg-layer-01"),
-        layer_02: c("v2-background-bg-layer-02"),
-        layer_03: c("v2-background-bg-layer-03"),
-        layer_04: c("v2-background-bg-layer-04"),
-        bg_inverse: c("v2-background-bg-inverse"),
-        bg_contrast: c("v2-background-bg-contrast"),
-        bg_button_neutral: c("v2-background-bg-button-neutral"),
-        bg_icon_button_contrast: c("v2-background-bg-icon-button-contrast"),
-        bg_accent: c("v2-background-bg-accent"),
-        submit_highlight: if dark { raw("v2-alpha-light-60") } else { raw("v2-alpha-light-20") },
-        submit_hover: if dark { raw("v2-alpha-dark-8") } else { raw("v2-overlay-simple-overlay-contrast-hover") },
-        submit_fg: if dark { c("v2-text-text-inverse") } else { c("v2-text-text-contrast") },
-        submit_icon: if dark { c("v2-icon-icon-inverse") } else { c("v2-text-text-contrast") },
-        text_base: c("v2-text-text-base"),
-        text_muted: c("v2-text-text-muted"),
-        text_faint: c("v2-text-text-faint"),
-        text_inverse: c("v2-text-text-inverse"),
-        text_contrast: c("v2-text-text-contrast"),
-        text_accent: c("v2-text-text-accent"),
-        icon_base: c("v2-icon-icon-base"),
-        icon_muted: c("v2-icon-icon-muted"),
-        icon_faint: c("v2-icon-icon-faint"),
-        icon_inverse: c("v2-icon-icon-inverse"),
-        icon_contrast: c("v2-icon-icon-contrast"),
-        icon_accent: c("v2-icon-icon-accent"),
-        border_muted: c("v2-border-border-muted"),
-        border_base: c("v2-border-border-base"),
-        border_strong: c("v2-border-border-strong"),
-        border_focus: c("v2-border-border-focus"),
-        hover: c("v2-overlay-simple-overlay-hover"),
-        pressed: c("v2-overlay-simple-overlay-pressed"),
-        contrast_hover: raw("v2-overlay-simple-overlay-contrast-hover"),
-        contrast_pressed: raw("v2-overlay-simple-overlay-contrast-pressed"),
-        scrim: c("v2-overlay-simple-overlay-scrim"),
-        depth_top: raw("v2-overlay-gradient-depth-overlay-depth-top"),
-        depth_bottom: raw("v2-overlay-gradient-depth-overlay-depth-bot"),
-        white: opaque("v2-alpha-light-100"),
-        black: opaque("v2-alpha-dark-100"),
-        knob: c("v2-grey-200"),
-        knob_on: c("v2-grey-300"),
+        bg_deep: c(kit_tokens::V2_BACKGROUND_BG_DEEP),
+        layer_01: c(kit_tokens::V2_BACKGROUND_BG_LAYER_01),
+        layer_02: c(kit_tokens::V2_BACKGROUND_BG_LAYER_02),
+        layer_03: c(kit_tokens::V2_BACKGROUND_BG_LAYER_03),
+        layer_04: c(kit_tokens::V2_BACKGROUND_BG_LAYER_04),
+        bg_inverse: c(kit_tokens::V2_BACKGROUND_BG_INVERSE),
+        bg_contrast: c(kit_tokens::V2_BACKGROUND_BG_CONTRAST),
+        bg_button_neutral: c(kit_tokens::V2_BACKGROUND_BG_BUTTON_NEUTRAL),
+        bg_icon_button_contrast: c(kit_tokens::V2_BACKGROUND_BG_ICON_BUTTON_CONTRAST),
+        bg_accent: c(kit_tokens::V2_BACKGROUND_BG_ACCENT),
+        submit_highlight: if dark { raw(kit_tokens::V2_ALPHA_LIGHT_60) } else { raw(kit_tokens::V2_ALPHA_LIGHT_20) },
+        submit_hover: if dark {
+            raw(kit_tokens::V2_ALPHA_DARK_8)
+        } else {
+            raw(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_CONTRAST_HOVER)
+        },
+        submit_fg: if dark { c(kit_tokens::V2_TEXT_TEXT_INVERSE) } else { c(kit_tokens::V2_TEXT_TEXT_CONTRAST) },
+        submit_icon: if dark { c(kit_tokens::V2_ICON_ICON_INVERSE) } else { c(kit_tokens::V2_TEXT_TEXT_CONTRAST) },
+        text_base: c(kit_tokens::V2_TEXT_TEXT_BASE),
+        text_muted: c(kit_tokens::V2_TEXT_TEXT_MUTED),
+        text_faint: c(kit_tokens::V2_TEXT_TEXT_FAINT),
+        text_inverse: c(kit_tokens::V2_TEXT_TEXT_INVERSE),
+        text_contrast: c(kit_tokens::V2_TEXT_TEXT_CONTRAST),
+        text_accent: c(kit_tokens::V2_TEXT_TEXT_ACCENT),
+        icon_base: c(kit_tokens::V2_ICON_ICON_BASE),
+        icon_muted: c(kit_tokens::V2_ICON_ICON_MUTED),
+        icon_faint: c(kit_tokens::V2_ICON_ICON_FAINT),
+        icon_inverse: c(kit_tokens::V2_ICON_ICON_INVERSE),
+        icon_contrast: c(kit_tokens::V2_ICON_ICON_CONTRAST),
+        icon_accent: c(kit_tokens::V2_ICON_ICON_ACCENT),
+        border_muted: c(kit_tokens::V2_BORDER_BORDER_MUTED),
+        border_base: c(kit_tokens::V2_BORDER_BORDER_BASE),
+        border_strong: c(kit_tokens::V2_BORDER_BORDER_STRONG),
+        border_focus: c(kit_tokens::V2_BORDER_BORDER_FOCUS),
+        hover: c(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_HOVER),
+        pressed: c(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_PRESSED),
+        contrast_hover: raw(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_CONTRAST_HOVER),
+        contrast_pressed: raw(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_CONTRAST_PRESSED),
+        scrim: c(kit_tokens::V2_OVERLAY_SIMPLE_OVERLAY_SCRIM),
+        depth_top: raw(kit_tokens::V2_OVERLAY_GRADIENT_DEPTH_OVERLAY_DEPTH_TOP),
+        depth_bottom: raw(kit_tokens::V2_OVERLAY_GRADIENT_DEPTH_OVERLAY_DEPTH_BOT),
+        white: opaque(kit_tokens::V2_ALPHA_LIGHT_100),
+        black: opaque(kit_tokens::V2_ALPHA_DARK_100),
+        knob: c(kit_tokens::V2_GREY_200),
+        knob_on: c(kit_tokens::V2_GREY_300),
         success: state(
-            "v2-state-bg-success",
-            "v2-state-fg-success",
-            "v2-state-border-success",
-            c("icon-success-active"),
+            kit_tokens::V2_STATE_BG_SUCCESS,
+            kit_tokens::V2_STATE_FG_SUCCESS,
+            kit_tokens::V2_STATE_BORDER_SUCCESS,
+            c(kit_tokens::ICON_SUCCESS_ACTIVE),
         ),
         warning: state(
-            "v2-state-bg-warning",
-            "v2-state-fg-warning",
-            "v2-state-border-warning",
-            c("icon-warning-active"),
+            kit_tokens::V2_STATE_BG_WARNING,
+            kit_tokens::V2_STATE_FG_WARNING,
+            kit_tokens::V2_STATE_BORDER_WARNING,
+            c(kit_tokens::ICON_WARNING_ACTIVE),
         ),
-        danger: state("v2-state-bg-danger", "v2-state-fg-danger", "v2-state-border-danger", c("v2-state-fg-danger")),
-        info: state("v2-state-bg-info", "v2-state-fg-info", "v2-state-border-info", c("icon-info-active")),
-        surface_base: c("surface-base"),
-        surface_weak: c("surface-weak"),
-        surface_hover: or("surface-hover", Color::TRANSPARENT),
-        surface_raised: c("surface-raised-stronger-non-alpha"),
-        surface_raised_base: c("surface-raised-base"),
-        surface_raised_hover: c("surface-raised-base-hover"),
-        surface_float: c("surface-float-base"),
-        surface_disabled: or("surface-disabled", Color::TRANSPARENT),
-        border_weak: c("border-weak-base"),
-        border_hover: c("border-hover"),
-        border_active: c("border-active"),
-        border_disabled: c("border-disabled"),
-        text_strong: c("text-strong"),
-        text_weak: c("text-weak"),
-        text_invert_strong: c("text-invert-strong"),
-        icon_weaker: or("icon-weaker", c("text-base")),
-        std_border: c("border-base"),
-        std_icon: c("icon-base"),
-        std_icon_invert: c("icon-invert-base"),
-        std_icon_strong: c("icon-strong-base"),
-        std_text: c("text-base"),
+        danger: state(
+            kit_tokens::V2_STATE_BG_DANGER,
+            kit_tokens::V2_STATE_FG_DANGER,
+            kit_tokens::V2_STATE_BORDER_DANGER,
+            c(kit_tokens::V2_STATE_FG_DANGER),
+        ),
+        info: state(
+            kit_tokens::V2_STATE_BG_INFO,
+            kit_tokens::V2_STATE_FG_INFO,
+            kit_tokens::V2_STATE_BORDER_INFO,
+            c(kit_tokens::ICON_INFO_ACTIVE),
+        ),
+        surface_base: c(kit_tokens::SURFACE_BASE),
+        surface_weak: c(kit_tokens::SURFACE_WEAK),
+        surface_hover: or(kit_tokens::OPT_SURFACE_HOVER, Color::TRANSPARENT),
+        surface_raised: c(kit_tokens::SURFACE_RAISED_STRONGER_NON_ALPHA),
+        surface_raised_base: c(kit_tokens::SURFACE_RAISED_BASE),
+        surface_raised_hover: c(kit_tokens::SURFACE_RAISED_BASE_HOVER),
+        surface_float: c(kit_tokens::SURFACE_FLOAT_BASE),
+        surface_disabled: or(kit_tokens::OPT_SURFACE_DISABLED, Color::TRANSPARENT),
+        border_weak: c(kit_tokens::BORDER_WEAK_BASE),
+        border_hover: c(kit_tokens::BORDER_HOVER),
+        border_active: c(kit_tokens::BORDER_ACTIVE),
+        border_disabled: c(kit_tokens::BORDER_DISABLED),
+        text_strong: c(kit_tokens::TEXT_STRONG),
+        text_weak: c(kit_tokens::TEXT_WEAK),
+        text_invert_strong: c(kit_tokens::TEXT_INVERT_STRONG),
+        icon_weaker: or(kit_tokens::OPT_ICON_WEAKER, c(kit_tokens::TEXT_BASE)),
+        std_border: c(kit_tokens::BORDER_BASE),
+        std_icon: c(kit_tokens::ICON_BASE),
+        std_icon_invert: c(kit_tokens::ICON_INVERT_BASE),
+        std_icon_strong: c(kit_tokens::ICON_STRONG_BASE),
+        std_text: c(kit_tokens::TEXT_BASE),
     };
     let [input, raised, floating, overlay, button_neutral, button_contrast, elements, switch_off, switch_on, md] =
-        std::array::from_fn(|i| {
-            let Some(src) = shadows[i].as_deref() else { missing_shadow(mode, SHADOW_KEYS[i]) };
-            css::box_shadows(src, solve)
-        });
+        std::array::from_fn(|i| css::box_shadows(kit_tokens::KIT_SHADOWS[mode][i], solve));
     let mut elevation = Elevation::default().with_input(input);
     elevation.raised = raised;
     elevation.floating = floating;
@@ -665,6 +674,56 @@ mod tests {
                     assert!(!layers.is_empty());
                 }
             });
+        }
+    }
+
+    #[test]
+    fn kit_matches_theme_json_for_all_tokens() {
+        let doc = rune_json::parse(super::THEME).expect("theme.json");
+        let transparent = super::Color::TRANSPARENT;
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let shadow_node = doc.root().get("shadows").and_then(|s| s.get(mode)).expect("shadows section");
+            let baked_shadows = &super::kit_tokens::KIT_SHADOWS[usize::from(dark)];
+            for (key, &baked) in super::SHADOW_KEYS.iter().zip(baked_shadows.iter()) {
+                assert_eq!(Some(baked), shadow_node.get(key).and_then(rune_json::Node::as_str), "{mode}.{key}");
+            }
+            for srgb in [true, false] {
+                rune::theme::with_blend(srgb, || {
+                    let k = super::kit(dark);
+                    let t = super::theme(dark);
+                    let c = &k.c;
+                    assert_eq!(k.blend_over, Some(t.color("v2-background-bg-base")));
+                    assert_eq!(c.page, t.color("background-base"));
+                    assert_eq!(c.white, t.color("v2-alpha-light-100").alpha(1.0));
+                    assert_eq!(c.black, t.color("v2-alpha-dark-100").alpha(1.0));
+                    assert_eq!(c.surface_base, t.color("surface-base"));
+                    assert_eq!(c.surface_weak, t.color("surface-weak"));
+                    assert_eq!(c.surface_hover, t.try_color("surface-hover").unwrap_or(transparent));
+                    assert_eq!(c.surface_raised, t.color("surface-raised-stronger-non-alpha"));
+                    assert_eq!(c.surface_raised_base, t.color("surface-raised-base"));
+                    assert_eq!(c.surface_raised_hover, t.color("surface-raised-base-hover"));
+                    assert_eq!(c.surface_float, t.color("surface-float-base"));
+                    assert_eq!(c.surface_disabled, t.try_color("surface-disabled").unwrap_or(transparent));
+                    assert_eq!(c.border_weak, t.color("border-weak-base"));
+                    assert_eq!(c.border_hover, t.color("border-hover"));
+                    assert_eq!(c.border_active, t.color("border-active"));
+                    assert_eq!(c.border_disabled, t.color("border-disabled"));
+                    assert_eq!(c.text_strong, t.color("text-strong"));
+                    assert_eq!(c.text_weak, t.color("text-weak"));
+                    assert_eq!(c.text_invert_strong, t.color("text-invert-strong"));
+                    assert_eq!(c.icon_weaker, t.try_color("icon-weaker").unwrap_or_else(|| t.color("text-base")));
+                    assert_eq!(c.std_border, t.color("border-base"));
+                    assert_eq!(c.std_icon, t.color("icon-base"));
+                    assert_eq!(c.std_icon_invert, t.color("icon-invert-base"));
+                    assert_eq!(c.std_icon_strong, t.color("icon-strong-base"));
+                    assert_eq!(c.std_text, t.color("text-base"));
+                    assert_eq!(c.scrim, t.color("v2-overlay-simple-overlay-scrim"));
+                    assert_eq!(c.contrast_hover, super::authored(dark, "v2-overlay-simple-overlay-contrast-hover"));
+                    assert_eq!(c.depth_top, super::authored(dark, "v2-overlay-gradient-depth-overlay-depth-top"));
+                    assert_eq!(c.depth_bottom, super::authored(dark, "v2-overlay-gradient-depth-overlay-depth-bot"));
+                });
+            }
         }
     }
 }
