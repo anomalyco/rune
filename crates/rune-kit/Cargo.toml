@@ -62,9 +62,7 @@ required-features = ["markdown", "math"]
 name = "markdown_resize"
 required-features = ["markdown", "frame-profile"]
 
-[[example]]
-name = "scroll_bench"
-required-features = ["markdown", "frame-profile"]
+# `scroll_bench` lives in `examples/kit-bench` to avoid unifying `[dev-dependencies]`.
 
 [[example]]
 name = "layout_text_cost"
