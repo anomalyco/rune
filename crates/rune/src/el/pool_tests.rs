@@ -954,7 +954,7 @@ fn push_and_extend_children_grow_via_pool_and_preserve_on_miss() {
     let cap10: Vec<El> = Vec::with_capacity(10);
     let ptr10 = cap10.as_ptr().addr();
     pool::recycle_children(cap10);
-    let mut ext = Vec::with_capacity(4);
+    let mut ext: Vec<El> = Vec::with_capacity(4);
     let old_ext_ptr = ext.as_ptr().addr();
     ext.push(row().opacity(0.25));
     ext.push(row().opacity(0.5));
