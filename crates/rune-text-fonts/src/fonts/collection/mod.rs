@@ -268,7 +268,7 @@ impl Clone for CollectionId {
 #[derive(Clone, Default)]
 struct CollectionData {
     families: Vec<FamilyEntry>,
-    by_lower: FxHashMap<String, FamilyId>,
+    by_lower: std::collections::HashMap<String, FamilyId>,
     generics: [Vec<FamilyId>; GenericFamily::COUNT],
     fallbacks: FxHashMap<Script, PerScriptFallbacks>,
     blobs: FxHashMap<u64, FontBlob>,

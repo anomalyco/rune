@@ -7,6 +7,8 @@
 //! so Tibetan and similar scripts render at full legible optical size beside Latin UI text.
 
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
+use std::collections::HashMap;
+#[cfg(any(windows, any(test, feature = "test-hooks")))]
 use std::ops::ControlFlow;
 use std::ops::Range;
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
@@ -37,13 +39,13 @@ const MAX_BLOB_CACHE: usize = 512;
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
 static HAS_SCALES: AtomicBool = AtomicBool::new(false);
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
-static FAMILY_SCALES: OnceLock<RwLock<FxHashMap<String, f32>>> = OnceLock::new();
+static FAMILY_SCALES: OnceLock<RwLock<HashMap<String, f32>>> = OnceLock::new();
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
 static BLOB_SCALES: OnceLock<RwLock<FxHashMap<(u64, u32), Option<(f32, Box<str>)>>>> = OnceLock::new();
 
 #[cfg(any(windows, any(test, feature = "test-hooks")))]
-fn family_scales() -> &'static RwLock<FxHashMap<String, f32>> {
-    FAMILY_SCALES.get_or_init(|| RwLock::new(FxHashMap::default()))
+fn family_scales() -> &'static RwLock<HashMap<String, f32>> {
+    FAMILY_SCALES.get_or_init(|| RwLock::new(HashMap::new()))
 }
 
 #[cfg(any(windows, any(test, feature = "test-hooks")))]

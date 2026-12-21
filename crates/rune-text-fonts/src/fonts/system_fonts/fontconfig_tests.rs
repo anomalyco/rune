@@ -1,6 +1,9 @@
 //! Fontconfig path-cache prewarming tests (Linux and the BSDs).
 
+use crate::fonts::locale::Script;
+
 use super::super::blobs;
+use super::super::fontconfig_ffi::{SCRIPT_SAMPLES, script_sample};
 use super::{
     COMMON_FALLBACK_SAMPLES, preload_common_fallbacks, push_unique, try_cached_emoji,
     try_cached_fallback_family_files, try_cached_family_files, try_cached_monospace,
@@ -62,5 +65,39 @@ fn preload_common_fallbacks_warms_path_caches_without_mapping_blobs() {
                 .expect("lazy load must cache the loaded blob");
             assert_eq!(cached.id(), blob.id());
         }
+    }
+}
+
+#[test]
+fn packed_script_samples_round_trip_every_entry_and_reject_unknown_tags() {
+    assert_eq!(SCRIPT_SAMPLES.len(), 161);
+    for win in SCRIPT_SAMPLES.windows(2) {
+        assert!(win[0].0 < win[1].0, "tags must be strictly sorted: {:?} >= {:?}", win[0].0, win[1].0);
+    }
+    let mut total_bytes = 0usize;
+    for &(tag, expected) in SCRIPT_SAMPLES {
+        assert!(!expected.is_empty(), "empty sample for {:?}", std::str::from_utf8(&tag));
+        assert_eq!(
+            script_sample(Script::from_bytes(tag)),
+            Some(expected),
+            "packed lookup mismatch for {:?}",
+            std::str::from_utf8(&tag),
+        );
+        total_bytes += expected.len();
+    }
+    assert_eq!(total_bytes, 2_584);
+    assert!(total_bytes <= usize::from(u16::MAX));
+    for (tag, expected) in [
+        (*b"Adlm", "𞤀𞤁𞤂𞤃"),
+        (*b"Bali", "\u{1b00}\u{1b01}\u{1b02}\u{1b03}ᬄᬅ"),
+        (*b"Hang", "가"),
+        (*b"Latn", "abcdefgABCDEFG"),
+        (*b"Ogam", "\u{1680}ᚁᚂᚃ"),
+        (*b"Zanb", "𑨀\u{11a01}\u{11a02}𑨋"),
+    ] {
+        assert_eq!(script_sample(Script::from_bytes(tag)), Some(expected));
+    }
+    for unknown in [*b"\0\0\0\0", *b"AAAA", *b"Arac", *b"Zzzz", *b"zzzz"] {
+        assert_eq!(script_sample(Script::from_bytes(unknown)), None);
     }
 }

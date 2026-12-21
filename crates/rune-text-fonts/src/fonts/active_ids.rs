@@ -1,9 +1,8 @@
 //! Cached active non-emoji `FamilyId` slices for fallback coverage checks, owned directly by
 //! [`super::FontState`].
 
+use std::collections::HashMap;
 use std::rc::Rc;
-
-use rune_core::HashMap as FxHashMap;
 
 use super::collection::FamilyId;
 
@@ -65,7 +64,7 @@ struct ActiveFamilyIdCacheInner {
     sans_ids: Option<Rc<[FamilyId]>>,
     mono_ids: Option<Rc<[FamilyId]>>,
     system_mono_ids: Option<Rc<[FamilyId]>>,
-    named_ids: FxHashMap<Box<str>, Rc<[FamilyId]>>,
+    named_ids: HashMap<Box<str>, Rc<[FamilyId]>>,
     nnbsp_cov_identity: (u64, u64),
     nnbsp_cov_len: u8,
     nnbsp_cov: [(NnbspCovKey, bool); MAX_NNBSP_COV],
@@ -94,7 +93,7 @@ impl Default for ActiveFamilyIdCacheInner {
             sans_ids: None,
             mono_ids: None,
             system_mono_ids: None,
-            named_ids: FxHashMap::default(),
+            named_ids: HashMap::new(),
             nnbsp_cov_identity: (0, 0),
             nnbsp_cov_len: 0,
             nnbsp_cov: [(EMPTY_NNBSP_KEY, false); MAX_NNBSP_COV],

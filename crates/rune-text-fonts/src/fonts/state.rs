@@ -3,11 +3,11 @@
 //! tracking/hidden-axis caches, deferred PUA/on-demand font tracking, and pending invalidation
 //! effects consumed by [`crate::TextSystem`].
 
-use std::rc::Rc;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::{rc::Rc, sync::Arc};
 
+use rune_core::HashMap as FxHashMap;
 use rune_core::tok::Family;
-use rune_core::{HashMap as FxHashMap, HashSet as FxHashSet};
 use rune_text_types::engine_types::Variation;
 
 pub use super::active_ids::ActiveFamilyIdCache;
@@ -160,11 +160,11 @@ pub struct FontState {
     /// Localized and alternate family-name aliases mapping into `self.fonts`.
     pub family_aliases: FamilyAliases,
     /// Installed families looked up by name (`load_installed`), lowercase.
-    pub installed: FxHashSet<String>,
+    pub installed: HashSet<String>,
     /// Lowercase named families with an in-flight async `InstalledFamily` worker lookup.
-    pub pending_installed: FxHashSet<String>,
+    pub pending_installed: HashSet<String>,
     /// Raw CSS family lists already resolved by `load_installed` (non-emoji mode).
-    pub installed_lists: FxHashSet<String>,
+    pub installed_lists: HashSet<String>,
     #[cfg(any(test, feature = "test-hooks"))]
     pub installed_list_parses: u32,
     pub fonts_gauge: procwatch::Lease,
@@ -743,7 +743,7 @@ impl FontState {
     }
 
     pub fn private_font_metadata_bytes(&self, color_faces_bytes: usize) -> usize {
-        let set_bytes = |s: &FxHashSet<String>| {
+        let set_bytes = |s: &HashSet<String>| {
             s.capacity()
                 .saturating_mul(std::mem::size_of::<String>().saturating_add(1))
                 .saturating_add(s.iter().map(String::capacity).sum::<usize>())
