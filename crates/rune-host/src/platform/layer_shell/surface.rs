@@ -766,7 +766,7 @@ impl Drop for LayerSurface {
         // Drain pending events before destroying proxies so any queued `wl_keyboard.keymap` fd is
         // received and closed via `OwnedFd` rather than dropped open by libwayland.
         self.globals.dispatch_inner_queue().ok();
-        drop(self.globals.drain_peer_queue(&mut self.queue, &mut self.state));
+        let _ = self.globals.drain_peer_queue(&mut self.queue, &mut self.state);
         self.globals.drain_seat_queue();
         // Destroy shortcuts inhibitor strictly before unregistering from the shared seat so
         // `DestroyInhibitor` precedes any `ReleaseKeyboard` when the last key consumer drops.
@@ -780,7 +780,7 @@ impl Drop for LayerSurface {
         // Drain again after destroying every per-surface proxy so `EventQueueInner` holds no
         // queued events (each retains `QueueHandle` in a cycle) and no proxy can enqueue more.
         self.globals.dispatch_inner_queue().ok();
-        drop(self.globals.drain_peer_queue(&mut self.queue, &mut self.state));
+        let _ = self.globals.drain_peer_queue(&mut self.queue, &mut self.state);
         self.globals.drain_seat_queue();
         self.queue.flush().ok();
     }

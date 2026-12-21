@@ -90,7 +90,7 @@ impl Wire for StartWire<'_> {
 
     fn drain_pending(&mut self) {
         self.globals.dispatch_inner_queue().ok();
-        drop(self.globals.drain_peer_queue(&mut self.queue, &mut self.state));
+        let _ = self.globals.drain_peer_queue(&mut self.queue, &mut self.state);
     }
 
     fn flush(&mut self) {
@@ -202,14 +202,14 @@ impl PendingActivationToken {
         // events (each holds a `QueueHandle` cycle) when this queue drops, then flush best-effort.
         if let Some(globals) = &self.globals {
             globals.dispatch_inner_queue().ok();
-            drop(globals.drain_peer_queue(&mut self.queue, &mut self.state));
+            let _ = globals.drain_peer_queue(&mut self.queue, &mut self.state);
         }
         if let Some(token) = self.token.take() {
             token.destroy();
         }
         if let Some(globals) = &self.globals {
             globals.dispatch_inner_queue().ok();
-            drop(globals.drain_peer_queue(&mut self.queue, &mut self.state));
+            let _ = globals.drain_peer_queue(&mut self.queue, &mut self.state);
         }
         self.queue.flush().ok();
         self.globals = None;

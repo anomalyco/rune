@@ -361,7 +361,7 @@ impl State {
             pointer::Event::Frame { .. } => {
                 let Some(axis) = self.pointer_axes.get_mut(&seat) else { return };
                 let effects = pointer::step(axis, event);
-                if *axis == pointer::State::Idle { pending: None } {
+                if matches!(*axis, pointer::State::Idle { pending: None }) {
                     self.pointer_axes.remove(&seat);
                 }
                 effects

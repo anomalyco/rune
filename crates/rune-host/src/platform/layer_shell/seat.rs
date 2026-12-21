@@ -129,12 +129,13 @@ impl SeatRouter {
         Self { queue, state: SeatRouterState::default() }
     }
 
-    pub(super) fn drain_queue(&mut self) -> Option<DispatchError> {
+    pub(super) fn drain_queue(&mut self) -> (bool, Option<DispatchError>) {
+        let mut any = false;
         loop {
             match self.queue.dispatch_pending(&mut self.state) {
-                Ok(0) => return None,
-                Ok(_) | Err(DispatchError::BadMessage { .. }) => {}
-                Err(err) => return Some(err),
+                Ok(0) => return (any, None),
+                Ok(_) | Err(DispatchError::BadMessage { .. }) => any = true,
+                Err(err) => return (true, Some(err)),
             }
         }
     }
@@ -311,13 +312,13 @@ impl SeatRouter {
         drain_wire: bool,
         token: SurfaceToken,
         serial_out: &mut Vec<WaylandSerialEvent>,
-    ) -> (VecDeque<RoutedSeatEvent>, Option<DispatchError>) {
-        let err = if drain_wire {
-            let err = self.drain_queue();
+    ) -> (VecDeque<RoutedSeatEvent>, bool, Option<DispatchError>) {
+        let (any, err) = if drain_wire {
+            let (any, err) = self.drain_queue();
             if err.is_none() { self.flush_if_needed(); }
-            err
+            (any, err)
         } else {
-            None
+            (false, None)
         };
         let mut inbox = VecDeque::new();
         if let Some(slot) = self.state.surfaces.get_mut(&token) {
@@ -325,17 +326,17 @@ impl SeatRouter {
             std::mem::swap(&mut inbox, &mut slot.inbox);
         }
         serial_out.append(&mut self.state.serial_events);
-        (inbox, err)
+        (inbox, any, err)
     }
 
     #[doc(hidden)] pub fn drain_wire_only(
         &mut self,
         serial_out: &mut Vec<WaylandSerialEvent>,
-    ) -> Option<DispatchError> {
-        let err = self.drain_queue();
+    ) -> (bool, Option<DispatchError>) {
+        let (any, err) = self.drain_queue();
         if err.is_none() { self.flush_if_needed(); }
         serial_out.append(&mut self.state.serial_events);
-        err
+        (any, err)
     }
 
     #[doc(hidden)] pub fn primary_seat(&self) -> Option<WlSeat> {

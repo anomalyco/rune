@@ -205,7 +205,7 @@ impl SeatRouter {
     }
 
     #[doc(hidden)] pub fn release_all(&mut self, conn: &Connection) {
-        drop(self.drain_queue());
+        let _ = self.drain_queue();
         let seats: Vec<SeatSlot> = self.state.seats.drain().map(|(_, s)| s).collect();
         for seat in seats {
             release_seat_slot(conn, seat);
@@ -217,7 +217,7 @@ impl SeatRouter {
         self.state.text_input_manager = None;
         self.state.serial_events.clear();
         self.state.needs_flush = false;
-        drop(self.drain_queue());
+        let _ = self.drain_queue();
         self.queue.flush().ok();
     }
 

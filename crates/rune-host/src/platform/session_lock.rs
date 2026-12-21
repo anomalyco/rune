@@ -641,6 +641,6 @@ impl Drop for SessionLockWire {
         if let Some((_, cb)) = self.unlock_sync.take() {
             self.globals.conn().backend().destroy_object(&cb.id()).ok();
         }
-        drop(self.globals.drain_peer_queue(&mut self.queue, &mut self.queue_state));
+        let _ = self.globals.drain_peer_queue(&mut self.queue, &mut self.queue_state);
     }
 }
