@@ -32,7 +32,6 @@ const DEFAULT_MIN_PATCH_BYTES: u64 = 4096;
 const DEFAULT_SCAN_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIFF_WORKERS: usize = 8;
 const MAX_BATCH_INPUT_BYTES: u64 = 256 * 1024 * 1024;
-#[cfg(any(feature = "fast-diff", test))]
 const MIB: u64 = 1024 * 1024;
 #[cfg(any(feature = "fast-diff", test))]
 const ZSTD_MT_JOB_MIN_BYTES: u32 = 4 * 1024 * 1024;
@@ -53,6 +52,8 @@ pub struct DiffOptions {
     /// for [`create_patch`]'s scan/diff worker pool (clamped to `1..=8`). `None` uses
     /// available parallelism capped at `8`; `Some(0)` or `Some(1)` stays single-threaded.
     pub zstd_threads: Option<u32>,
+    /// Suffix-sort partitions (`>= 1`, used under `fast-diff`). Default `1` auto-scales to
+    /// `(workers / batch_len).max(1)` for bases `>= 1 MiB`; explicit values `> 1` are kept.
     pub sort_partitions: usize,
     pub scan_chunk_size: Option<usize>,
     pub min_patch_bytes: u64,
@@ -307,6 +308,17 @@ pub(crate) fn resolve_diff_workers(zstd_threads: Option<u32>) -> usize {
         .clamp(1, MAX_DIFF_WORKERS)
 }
 
+/// Returns per-file suffix-sort partitions (`>= 1`). Keeps explicit `requested > 1` overrides;
+/// default `1` scales to `(max_workers / batch_len).max(1)` when `old_bytes >= 1 MiB` so
+/// single-file large batches use the worker pool without oversubscribing parallel batches.
+pub(crate) fn effective_sort_partitions(
+    requested: usize, max_workers: usize, batch_len: usize, old_bytes: u64,
+) -> usize {
+    if requested > 1 { return requested; }
+    if old_bytes < MIB { return 1; }
+    (max_workers / batch_len.max(1)).max(1)
+}
+
 /// Picks `(job_size_bytes, overlap_log)` for `zstdmt` (8 MiB window), targeting `>= 3` jobs
 /// per worker rounded to 1 MiB and clamped to `4 MiB..=32 MiB`.
 ///
@@ -360,7 +372,7 @@ pub(crate) fn create_patch_with_workers(
         }
     }
     let max_workers = max_workers.clamp(1, MAX_DIFF_WORKERS);
-    let diff_params = DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
+    DiffParams::new(opts.sort_partitions, opts.scan_chunk_size)
         .map_err(|e| format!("invalid bidiff params: {e}"))?;
     let old_tree = scan_tree(old_dir, max_workers)?;
     let new_tree = scan_tree(new_dir, max_workers)?;
@@ -377,27 +389,14 @@ pub(crate) fn create_patch_with_workers(
         fs::create_dir_all(parent).map_err(|e| format!("could not create output dir: {e}"))?;
     }
     let tmp_payload = out_path.with_extension(format!("payload-{}.tmp", std::process::id()));
-    let result = build_patch_files(
-        &old,
-        &new_tree,
-        &diff_params,
-        opts,
-        max_workers,
-        &tmp_payload,
-        out_path,
-    );
+    let result = build_patch_files(&old, &new_tree, opts, max_workers, &tmp_payload, out_path);
     fs::remove_file(&tmp_payload).ok();
     result
 }
 
 fn build_patch_files(
-    old: &OldIndex<'_>,
-    new_tree: &ScannedTree,
-    diff_params: &DiffParams,
-    opts: &DiffOptions,
-    max_workers: usize,
-    tmp_payload: &Path,
-    out_path: &Path,
+    old: &OldIndex<'_>, new_tree: &ScannedTree, opts: &DiffOptions,
+    max_workers: usize, tmp_payload: &Path, out_path: &Path,
 ) -> Result<DiffStats, String> {
     let payload_file =
         File::create(tmp_payload).map_err(|e| format!("could not create temp payload: {e}"))?;
@@ -477,7 +476,7 @@ fn build_patch_files(
                         if !cands.is_empty() && bytes.saturating_add(pair) > MAX_BATCH_INPUT_BYTES {
                             flush_batch(
                                 &mut pending, &mut cands, &mut bytes,
-                                diff_params, max_workers, &mut sink,
+                                opts, max_workers, &mut sink,
                             )?;
                         }
                         cands.push((rel.as_str(), old_same, new_file));
@@ -486,7 +485,7 @@ fn build_patch_files(
                         if max_workers <= 1 || bytes >= MAX_BATCH_INPUT_BYTES {
                             flush_batch(
                                 &mut pending, &mut cands, &mut bytes,
-                                diff_params, max_workers, &mut sink,
+                                opts, max_workers, &mut sink,
                             )?;
                         }
                     }
@@ -495,7 +494,7 @@ fn build_patch_files(
             }
         }
     }
-    flush_batch(&mut pending, &mut cands, &mut bytes, diff_params, max_workers, &mut sink)?;
+    flush_batch(&mut pending, &mut cands, &mut bytes, opts, max_workers, &mut sink)?;
     let PatchSink { entries, mut stats, mut io_buf, .. } = sink;
 
     let mut payload_writer = encoder
@@ -538,15 +537,20 @@ fn emit_replace(
 }
 
 fn compute_patch(
-    cand: &PatchCandidate<'_>, params: &DiffParams,
+    cand: &PatchCandidate<'_>, opts: &DiffOptions, max_workers: usize, batch_len: usize,
 ) -> Result<Option<Vec<u8>>, String> {
     let (rel, old_file, new_file) = *cand;
     let old_bytes = fs::read(&old_file.full)
         .map_err(|e| format!("could not read {}: {e}", old_file.full.display()))?;
     let new_bytes = fs::read(&new_file.full)
         .map_err(|e| format!("could not read {}: {e}", new_file.full.display()))?;
+    let partitions = effective_sort_partitions(
+        opts.sort_partitions, max_workers, batch_len, old_bytes.len() as u64,
+    );
+    let params = DiffParams::new(partitions, opts.scan_chunk_size)
+        .map_err(|e| format!("invalid bidiff params: {e}"))?;
     let mut raw = Vec::with_capacity(new_bytes.len().saturating_add(4096));
-    super::gear::diff_file_bytes(&old_bytes, &new_bytes, &mut raw, params)
+    super::gear::diff_file_bytes(&old_bytes, &new_bytes, &mut raw, &params)
         .map_err(|e| format!("bidiff failed for {rel}: {e}"))?;
     if !patch_is_worthwhile(&raw, new_file.size) {
         return Ok(None);
@@ -561,19 +565,20 @@ fn flush_batch<W: Write>(
     pending: &mut Vec<Pending<'_>>,
     cands: &mut Vec<PatchCandidate<'_>>,
     bytes: &mut u64,
-    params: &DiffParams,
+    opts: &DiffOptions,
     max_workers: usize,
     sink: &mut PatchSink<'_, W>,
 ) -> Result<(), String> {
     if pending.is_empty() {
         return Ok(());
     }
+    let batch_len = cands.len();
     let results = run_lpt_with_state(
         cands,
         max_workers,
         || (),
         |&(_, old_f, new_f)| old_f.size.saturating_add(new_f.size),
-        |_, cand| compute_patch(cand, params),
+        |_, cand| compute_patch(cand, opts, max_workers, batch_len),
     );
     let mut patches = cands.iter().zip(results);
     for item in pending.drain(..) {
