@@ -305,6 +305,24 @@ fn trace_strokes<'a>(t: &'a crate::canvas::hover::Trace) -> impl Iterator<Item =
     })
 }
 
+fn seg_hits_rect(a: [f32; 2], b: [f32; 2], r: [f32; 4]) -> bool {
+    let inside = |p: [f32; 2]| p[0] > r[0] + 1e-3 && p[0] < r[2] - 1e-3 && p[1] > r[1] + 1e-3 && p[1] < r[3] - 1e-3;
+    if inside(a) || inside(b) {
+        return true;
+    }
+    let edges = [
+        ([r[0], r[1]], [r[2], r[1]]),
+        ([r[2], r[1]], [r[2], r[3]]),
+        ([r[2], r[3]], [r[0], r[3]]),
+        ([r[0], r[3]], [r[0], r[1]]),
+    ];
+    edges.iter().any(|&(c, d)| seg_crosses(a, b, c, d))
+}
+
+fn stroke_hits_rect(t: &crate::canvas::hover::Trace, r: [f32; 4]) -> bool {
+    trace_strokes(t).any(|pts| pts.windows(2).any(|w| seg_hits_rect(w[0], w[1], r)))
+}
+
 fn strokes_cross(a: &crate::canvas::hover::Trace, b: &crate::canvas::hover::Trace) -> bool {
     trace_strokes(a).any(|sa| {
         sa.windows(2).any(|wa| {
@@ -417,12 +435,34 @@ fn multiple_self_loops_spread_and_stack_without_overlap() {
             for j in i + 1..count {
                 assert_ne!(c.traces[i].line, c.traces[j].line, "loops {i} and {j} must not stack identically");
                 assert!(!strokes_cross(&c.traces[i], &c.traces[j]), "{count}-loop: {i} crosses {j}");
+                let li = c.traces[i].label.unwrap().1;
+                let lj = c.traces[j].label.unwrap().1;
+                assert!(!stroke_hits_rect(&c.traces[i], lj), "{count}-loop: stroke {i} hits label {j} {lj:?}");
+                assert!(!stroke_hits_rect(&c.traces[j], li), "{count}-loop: stroke {j} hits label {i} {li:?}");
             }
         }
         if count == 5 {
             let first = c.traces[0].label.unwrap().1;
             let fifth = c.traces[4].label.unwrap().1;
             assert!(fifth[0] > first[2], "5th loop stacks concentrically outside 1st: {fifth:?} vs {first:?}");
+        }
+    }
+    // Stress case: tall multi-line right label + wide top label + 5th stacked right loop.
+    let stress = "flowchart TD\n  A[Node]\n  \
+        A -->|\"r1<br/>r2<br/>r3<br/>r4<br/>r5<br/>r6<br/>r7<br/>r8\"| A\n  \
+        A -->|\"left\"| A\n  \
+        A -->|\"a very wide top self-loop label that reaches far past both sides\"| A\n  \
+        A -->|\"bottom\"| A\n  \
+        A -->|\"outer\"| A";
+    let sc = canvas(stress, &paint);
+    assert_eq!(sc.traces.len(), 5);
+    assert_no_label_overlaps(&sc, "stress 5 self-loops");
+    for i in 0..5 {
+        for j in 0..5 {
+            if i != j {
+                let lj = sc.traces[j].label.unwrap().1;
+                assert!(!stroke_hits_rect(&sc.traces[i], lj), "stress: stroke {i} hits label {j} {lj:?}");
+            }
         }
     }
 }

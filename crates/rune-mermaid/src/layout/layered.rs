@@ -75,7 +75,8 @@ pub struct Placed {
     /// direction), through dummy nodes.
     pub paths: Vec<Vec<[f32; 2]>>,
     pub labels: Vec<Option<[f32; 2]>>,
-    /// Per edge: screen-space self-loop placement (`None` for inter-node and invisible edges).
+    /// Per edge: screen-space self-loop placement (empty when the graph has no visible self-loops;
+    /// `None` for inter-node and invisible edges).
     pub loops: Vec<Option<LoopSlot>>,
     /// Per cluster: `[x0, y0, x1, y1]`.
     pub clusters: Vec<[f32; 4]>,
@@ -490,7 +491,7 @@ fn place(g: &Graph, sp: &Spacing, held: Option<&Memo>) -> Option<(Placed, Memo)>
         if e.from == e.to {
             paths.push(vec![at(e.from)]);
             let swap = |p: [f32; 2]| if g.across { [p[1], p[0]] } else { p };
-            labels.push(loops[i].zip(e.label).map(|(slot, b)| {
+            labels.push(loops.get(i).copied().flatten().zip(e.label).map(|(slot, b)| {
                 swap(label_center(swap(at(e.from)), swap(g.sizes[e.from]), slot, swap(b)))
             }));
             continue;

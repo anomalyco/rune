@@ -286,3 +286,73 @@ fn self_loop_side_selection_and_stacking() {
         p_pack.centers
     );
 }
+
+#[test]
+fn self_loop_empty_when_absent_and_span_preserves_tall_right_side() {
+    let plain = layout(&graph(2, &[(0, 1)]), &SP).unwrap();
+    assert!(plain.loops.is_empty(), "no-self-loop graph skips slot allocation");
+
+    let mut only_inv = graph(1, &[(0, 0)]);
+    only_inv.edges[0].invisible = true;
+    only_inv.edges[0].label = Some([40.0, 16.0]);
+    let p_inv = layout(&only_inv, &SP).unwrap();
+    assert!(p_inv.loops.is_empty(), "invisible-only self-loop graph skips slot allocation");
+    assert!(p_inv.labels[0].is_none());
+
+    assert_eq!(loop_span(LoopSide::Right, [60.0, 120.0]), 30.0);
+    assert_eq!(loop_span(LoopSide::Left, [60.0, 120.0]), 30.0);
+    assert_eq!(loop_span(LoopSide::Top, [160.0, 120.0]), 18.0);
+    assert_eq!(loop_span(LoopSide::Bottom, [160.0, 120.0]), 18.0);
+}
+
+#[test]
+fn self_loop_cross_face_and_stacked_labels_do_not_overlap() {
+    let overlap = |a: [f32; 4], b: [f32; 4]| {
+        a[0] < b[2] - 1e-2 && a[2] > b[0] + 1e-2 && a[1] < b[3] - 1e-2 && a[3] > b[1] + 1e-2
+    };
+    let check_stress = |right0: [f32; 2], top0: [f32; 2], count: usize| {
+        let mut g = graph(1, &vec![(0, 0); count]);
+        g.sizes[0] = [60.0, 30.0];
+        let labels = [right0, [40.0, 20.0], top0, [40.0, 20.0], [40.0, 20.0]];
+        for i in 0..count {
+            g.edges[i].label = Some(labels[i]);
+        }
+        let p = layout(&g, &SP).unwrap();
+        let ctr = p.centers[0];
+        let lrects: Vec<[f32; 4]> = (0..count)
+            .map(|i| {
+                let c = p.labels[i].unwrap();
+                let b = labels[i];
+                [c[0] - b[0] / 2.0, c[1] - b[1] / 2.0, c[0] + b[0] / 2.0, c[1] + b[1] / 2.0]
+            })
+            .collect();
+        let crects: Vec<[f32; 4]> = (0..count)
+            .map(|i| {
+                let s = p.loops[i].unwrap();
+                let out = s.offset + 26.0;
+                match s.side {
+                    LoopSide::Right => [ctr[0] + 30.0, ctr[1] - s.rail, ctr[0] + 30.0 + out, ctr[1] + s.rail],
+                    LoopSide::Left => [ctr[0] - 30.0 - out, ctr[1] - s.rail, ctr[0] - 30.0, ctr[1] + s.rail],
+                    LoopSide::Bottom => [ctr[0] - s.rail, ctr[1] + 15.0, ctr[0] + s.rail, ctr[1] + 15.0 + out],
+                    LoopSide::Top => [ctr[0] - s.rail, ctr[1] - 15.0 - out, ctr[0] + s.rail, ctr[1] - 15.0],
+                }
+            })
+            .collect();
+        for i in 0..count {
+            assert!(lrects[i][0] >= -1e-2 && lrects[i][1] >= -1e-2, "label {i} inside origin: {:?}", lrects[i]);
+            for j in i + 1..count {
+                assert!(!overlap(lrects[i], lrects[j]), "labels {i} {:?} and {j} {:?} overlap", lrects[i], lrects[j]);
+                if p.loops[i].unwrap().side != p.loops[j].unwrap().side {
+                    assert!(!overlap(crects[i], lrects[j]), "curve {i} {:?} hits label {j} {:?}", crects[i], lrects[j]);
+                    assert!(!overlap(crects[j], lrects[i]), "curve {j} {:?} hits label {i} {:?}", crects[j], lrects[i]);
+                }
+            }
+        }
+    };
+    // Tall 40x140 right label + wide 180x22 top label (3 loops: R, L, T).
+    check_stress([40.0, 140.0], [180.0, 22.0], 3);
+    // 5 loops with 40x84 first right label (50 px stacked rail) + wide 180x22 top label.
+    check_stress([40.0, 84.0], [180.0, 22.0], 5);
+    // 5 loops with 40x140 first right label + wide 180x22 top label.
+    check_stress([40.0, 140.0], [180.0, 22.0], 5);
+}

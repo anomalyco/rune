@@ -374,18 +374,26 @@ fn self_loop(
         (smooth(&path), [(tip_start, dir_start), (tip_end, dir_end)])
     } else {
         let tip = slot.offset + 26.0;
-        let knee = (slot.offset * 0.4 + 8.0).min(14.0);
+        let knee = 14.0_f32;
         let r = slot.rail.min(12.0).min((tip - knee).max(0.0));
+        let flat = 22.0_f32.min(tip - r);
         let (k0, k1) = (pt(knee, -slot.rail), pt(knee, slot.rail));
+        let (f0, f1) = (pt(flat, -slot.rail), pt(flat, slot.rail));
         let (dir_start, dir_end) = (unit(k0, a), unit(k1, b));
         let start = [a[0] - dir_start[0] * inset(e.start), a[1] - dir_start[1] * inset(e.start)];
         let end = [b[0] - dir_end[0] * inset(e.end), b[1] - dir_end[1] * inset(e.end)];
         let (t0, apex, t1) = (pt(tip - r, -slot.rail), pt(tip, 0.0), pt(tip - r, slot.rail));
         let mut curve = vec![start];
-        push_cubic(&mut curve, start, k0, k0, t0);
+        push_cubic(&mut curve, start, k0, k0, f0);
+        if tip - r > flat {
+            curve.push(t0);
+        }
         push_cubic(&mut curve, t0, pt(tip, -slot.rail), pt(tip, -r), apex);
         push_cubic(&mut curve, apex, pt(tip, r), pt(tip, slot.rail), t1);
-        push_cubic(&mut curve, t1, k1, k1, end);
+        if tip - r > flat {
+            curve.push(f1);
+        }
+        push_cubic(&mut curve, f1, k1, k1, end);
         (curve, [(a, dir_start), (b, dir_end)])
     };
     connector(c, &[curve], tips, e, paint);
