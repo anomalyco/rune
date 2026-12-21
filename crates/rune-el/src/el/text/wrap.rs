@@ -83,6 +83,7 @@ impl El {
         /// ```
         [fn(e)] nowrap / set_nowrap() => {
             if let Some(t) = &mut e.text {
+                if t.truncate || t.truncate_fade { TextSpec::ensure_unsealed_isolates(t); }
                 t.wrap = false;
                 t.set_wrap_anywhere(false);
             }
@@ -356,7 +357,8 @@ impl El {
 
     #[inline]
     fn set_one_line(&mut self, cut: impl FnOnce(&mut TextSpec)) {
-        if let Some(t) = self.text.as_deref_mut() {
+        if let Some(t) = self.text.as_mut() {
+            TextSpec::ensure_unsealed_isolates(t);
             t.wrap = false;
             t.set_wrap_anywhere(false);
             t.max_lines = 0;

@@ -246,6 +246,7 @@ impl TextSpec {
         if let Some(cold) = self.cold.get_mut_if_some() {
             cold.secure_concealed = false;
         }
+        if let Some(mut src) = self.take_source() && self.redacted { wipe_string(&mut src.text); }
         self.clear_shape();
     }
 
@@ -712,9 +713,8 @@ impl TextSpec {
         self.clear_shape();
         if self.redacted {
             self.set_case(None);
-            if let Some(extra) = self
-                .cold
-                .get_mut_if_some()
+            if let Some(mut src) = self.take_source() { wipe_string(&mut src.text); }
+            if let Some(extra) = self.cold.get_mut_if_some()
                 .and_then(|c| c.rare.get_mut_if_some())
                 .and_then(|r| r.extra.get_mut_if_some())
             {
@@ -725,62 +725,59 @@ impl TextSpec {
                 wipe_replacements(&mut extra.source_a11y_replacements);
                 extra.source_uncopied.clear();
             }
+            if self.collapses_hard_breaks()
+                && self.cold.get().is_some_and(|c| c.secure_revealed)
+                && crate::text::CaseSource::contains_hard_line_break(self.content.as_str())
+            {
+                self.content.materialize_owned();
+                let (mut shown, mut src) = crate::text::CaseSource::project_with(
+                    std::mem::take(&mut self.content).into_string(), None, &[], &[], &[], true,
+                );
+                self.remap_byte_ranges(|s, e| (src.shown(s, false), src.shown(e, true)), |a| src.shown(a, false));
+                self.content = TextStr::owned_from_str(&shown);
+                wipe_string(&mut shown);
+                wipe_string(&mut src.text);
+            }
             return;
         }
+        if self.cold.get().is_some_and(|c| c.source.is_some()) { return; }
         // Ring boundaries need distinct brushes even when the surrounding styles match.
         // Do this once before shaping, not once per glyph run at paint time.
         if !self.spans.is_empty() && !self.cold.rings.is_empty() { split_spans_at_rings(&mut self.spans, &self.cold.rings); }
-        if !self.has_display_projection() {
-            return;
-        }
+        if !self.has_display_projection() { return; }
+        let collapse_hb = self.collapses_hard_breaks()
+            && crate::text::CaseSource::contains_hard_line_break(self.content.as_str());
         let (concealed, replacements, prev_uncopied, prev_a11y) = if let Some(cold) = self.cold.get_mut_if_some() {
-            let may_conceal = !cold.concealed.is_empty()
+            let may_conceal = collapse_hb
+                || !cold.concealed.is_empty()
                 || cold.replacements.iter().any(|(_, _, rep)| rep.is_empty());
-            let prev_uncopied = if may_conceal && !cold.uncopied.is_empty() {
-                cold.uncopied.clone()
-            } else {
-                Vec::new()
-            };
-            let prev_a11y = if may_conceal && !cold.a11y_replacements.is_empty() {
-                cold.a11y_replacements.clone()
-            } else {
-                Vec::new()
-            };
-            (
-                std::mem::take(&mut cold.concealed),
-                std::mem::take(&mut cold.replacements),
-                prev_uncopied,
-                prev_a11y,
-            )
+            let prev_uncopied = if may_conceal && !cold.uncopied.is_empty() { cold.uncopied.clone() } else { Vec::new() };
+            let prev_a11y = if may_conceal && !cold.a11y_replacements.is_empty() { cold.a11y_replacements.clone() } else { Vec::new() };
+            (std::mem::take(&mut cold.concealed), std::mem::take(&mut cold.replacements), prev_uncopied, prev_a11y)
         } else {
             (Vec::new(), Vec::new(), Vec::new(), Vec::new())
         };
-        let (shown, source) = crate::text::CaseSource::project(
+        let (shown, source) = crate::text::CaseSource::project_with(
             std::mem::take(&mut self.content).into_string(),
             self.case(),
             &self.cold.case_ranges,
             &concealed,
             &replacements,
+            collapse_hb,
         );
-        self.remap_byte_ranges(
-            |start, end| (source.shown(start, false), source.shown(end, true)),
-            |at| source.shown(at, false),
-        );
+        self.remap_byte_ranges(|s, e| (source.shown(s, false), source.shown(e, true)), |a| source.shown(a, false));
         if let Some(cold) = self.cold.get_mut_if_some() {
-            if !cold.case_ranges.is_empty() {
-                cold.case_ranges.retain(|&(s, e, _)| s < e);
-            }
-            if !cold.a11y_replacements.is_empty() {
-                sort_dedup_a11y_replacements(&mut cold.a11y_replacements);
-            }
-            if source.has_concealed() && !prev_uncopied.is_empty() {
+            if !cold.case_ranges.is_empty() { cold.case_ranges.retain(|&(s, e, _)| s < e); }
+            if !cold.a11y_replacements.is_empty() { sort_dedup_a11y_replacements(&mut cold.a11y_replacements); }
+            let keep_cuts = source.has_concealed() || collapse_hb;
+            if keep_cuts && !prev_uncopied.is_empty() {
                 cold.source_uncopied = prev_uncopied;
-            } else {
+            } else if !cold.source_uncopied.is_empty() {
                 cold.source_uncopied.clear();
             }
-            if source.has_concealed() && !prev_a11y.is_empty() {
+            if keep_cuts && !prev_a11y.is_empty() {
                 cold.source_a11y_replacements = prev_a11y;
-            } else {
+            } else if !cold.source_a11y_replacements.is_empty() {
                 cold.source_a11y_replacements.clear();
             }
         }
