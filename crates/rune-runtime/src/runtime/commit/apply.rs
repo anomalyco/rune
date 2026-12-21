@@ -15,6 +15,7 @@ mod cold;
 #[doc(hidden)] pub use growth::{resolve_margin_len, resolve_stack_margins};
 #[doc(hidden)] pub mod keep_epoch;
 #[doc(hidden)] pub mod reflow;
+#[doc(hidden)] pub mod relayout_fast;
 #[doc(hidden)] pub mod scan;
 #[doc(hidden)] pub mod unkeyed;
 
@@ -293,6 +294,16 @@ impl RuntimeCore {
         );
         let mut live_row = None;
         let mut i = 0usize;
+        if pure_static_relayout
+            && in_place_info.is_none() && can_skip_apply && !has_virtuals && !has_above
+            && !any_gone && !time_scaled && fit_ride == 0.0 && fit_shift == 0.0 && !tx.commit.lands()
+            && scratch.entering_ids.is_empty() && holds.is_empty() && held.is_empty()
+            && unfroze_ids.is_empty() && whole_mounted.is_empty() && growth_shifted.is_empty()
+        {
+            debug_assert!(arrivals.is_empty() && mounted.is_empty() && slid.is_empty() && top_moved.is_empty() && rides_y.is_empty() && parent_dh.is_empty() && parent_slots.is_empty() && unkeyed_snap.is_empty() && unseen_ids.is_empty());
+            i = self.apply_pure_static_relayout(&nodes, geom, &skip_spans, &scratch.prev_summary, &next_summary);
+            if i > 0 && i < nodes.len() { last.advance(i); }
+        }
         while i < nodes.len() {
             while skip_cursor < skip_spans.len() && skip_spans[skip_cursor].new_start + skip_spans[skip_cursor].len <= i {
                 skip_cursor += 1;
