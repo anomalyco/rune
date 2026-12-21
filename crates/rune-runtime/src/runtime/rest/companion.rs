@@ -351,7 +351,9 @@ pub fn runtime_slot_with_trim<T: 'static>(
 ) -> std::rc::Rc<RefCell<T>> {
     let mut init = Some(init);
     let any = get_or_insert_slot_any(std::any::TypeId::of::<T>(), &mut || {
-        let make = init.take().unwrap_or_else(slot_init_consumed);
+        let Some(make) = init.take() else {
+            slot_init_consumed();
+        };
         CompanionSlot {
             value: std::rc::Rc::new(RefCell::new(make())) as std::rc::Rc<dyn std::any::Any>,
             rest: wrap_slot_callback(rest),
