@@ -231,8 +231,9 @@ impl SharedSpans {
     }
 
     /// Clips all spans to UTF-8 byte range `a..b` and shifts offsets by `-a`, preserving compact
-    /// [`ColorSpan`] storage when backed by [`Self::ColorShared`].
+    /// [`ColorSpan`] storage and any certified sorted-disjoint [`SpanProof`].
     #[doc(hidden)] pub fn clip_range(&self, a: u32, b: u32) -> Self {
+        if a >= b { return Self::Empty; }
         match self {
             Self::Empty => Self::Empty,
             Self::ColorShared(rc, _) => {
@@ -242,34 +243,33 @@ impl SharedSpans {
                 let first = rc.partition_point(|s| s.end <= a);
                 let mut out: Vec<ColorSpan> = Vec::new();
                 for &s in &rc[first..] {
-                    if s.start >= b {
-                        break;
-                    }
-                    let start = s.start.max(a);
-                    let end = s.end.min(b);
-                    if start < end {
-                        out.push(ColorSpan::new(start - a, end - a, s.color));
-                    }
+                    if s.start >= b { break; }
+                    let (start, end) = (s.start.max(a), s.end.min(b));
+                    if start < end { out.push(ColorSpan::new(start - a, end - a, s.color)); }
                 }
                 Self::from_color_shared(out.into())
+            }
+            _ if self.proof().is_sorted_disjoint() => {
+                let spans = self.as_slice();
+                if a == 0 && spans.last().is_some_and(|s| s.end <= b) { return self.clone(); }
+                let first = spans.partition_point(|s| s.end <= a);
+                let mut out = Vec::new();
+                for s in &spans[first..] {
+                    if s.start >= b { break; }
+                    let (start, end) = (s.start.max(a), s.end.min(b));
+                    if start < end { out.push(Span { start: start - a, end: end - a, ..s.clone() }); }
+                }
+                if out.is_empty() { Self::Empty } else { Self::owned_certified(out, self.proof()) }
             }
             _ => {
                 let spans = self.as_slice();
                 if a == 0 && !spans.is_empty() && spans.iter().all(|s| s.start < s.end && s.end <= b) {
                     return self.clone();
                 }
-                let out: Vec<Span> = spans
-                    .iter()
-                    .filter_map(|s| {
-                        let start = s.start.max(a);
-                        let end = s.end.min(b);
-                        (start < end).then(|| Span {
-                            start: start - a,
-                            end: end - a,
-                            ..s.clone()
-                        })
-                    })
-                    .collect();
+                let out: Vec<Span> = spans.iter().filter_map(|s| {
+                    let (start, end) = (s.start.max(a), s.end.min(b));
+                    (start < end).then(|| Span { start: start - a, end: end - a, ..s.clone() })
+                }).collect();
                 Self::from_vec(out)
             }
         }
