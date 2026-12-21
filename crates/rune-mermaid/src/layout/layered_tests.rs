@@ -356,3 +356,118 @@ fn self_loop_cross_face_and_stacked_labels_do_not_overlap() {
     // 5 loops with 40x140 first right label + wide 180x22 top label.
     check_stress([40.0, 140.0], [180.0, 22.0], 5);
 }
+
+#[test]
+fn flat_self_loops_match_sorted_and_unsorted_edges() {
+    let nodes: Vec<LNode> = (0..5).map(|v| LNode { kind: Kind::Real(v), rank: 0, size: [60.0, 30.0], cluster: None }).collect();
+    let layers = crate::layout::order::FlatLayers { nodes: (0..5).collect(), offs: vec![0, 5] };
+    let chains: [&[usize]; 5] = [&[]; 5];
+    let empty = graph(5, &[(0, 1), (2, 3)]);
+    let (empty_slots, empty_pad) = loops::assign(&empty, &nodes, &[false, false], &layers, &chains);
+    assert!(empty_slots.is_empty() && empty_slots.capacity() == 0);
+    assert!(empty_pad.is_empty() && empty_pad.capacity() == 0);
+
+    // 24 visible self-loops (> 20 insertion-sort threshold) + 1 invisible loop on node 4.
+    let edge_for = |v: usize, k: usize| GEdge {
+        from: v,
+        to: v,
+        label: Some([40.0 + k as f32 * 25.0, 16.0 + k as f32 * 18.0]),
+        minlen: 1,
+        invisible: false,
+        on_cluster: [false; 2],
+    };
+    let mut sorted = graph(5, &[]);
+    let mut unsorted = graph(5, &[]);
+    for v in 0..4 {
+        for k in 0..6 {
+            sorted.edges.push(edge_for(v, k));
+        }
+    }
+    for k in 0..6 {
+        for v in (0..4).rev() {
+            unsorted.edges.push(edge_for(v, k));
+        }
+    }
+    let hidden = || GEdge { from: 4, to: 4, label: Some([50.0, 20.0]), minlen: 1, invisible: true, on_cluster: [false; 2] };
+    sorted.edges.push(hidden());
+    unsorted.edges.push(hidden());
+    let rev = vec![false; sorted.edges.len()];
+    let (s_slots, s_pad) = loops::assign(&sorted, &nodes, &rev, &layers, &chains);
+    let (u_slots, u_pad) = loops::assign(&unsorted, &nodes, &rev, &layers, &chains);
+    assert_eq!(s_pad, u_pad);
+    assert_eq!(s_pad[4], [0.0; 4]);
+    assert!(s_slots[24].is_none() && u_slots[24].is_none());
+    for v in 0..4 {
+        for k in 0..6 {
+            let si = v * 6 + k;
+            let ui = k * 4 + (3 - v);
+            assert!(s_slots[si].is_some());
+            assert_eq!(s_slots[si], u_slots[ui]);
+        }
+    }
+
+    // Small unsorted batch (<= 20) via full layout.
+    let small = layout(&graph(3, &[(2, 2), (0, 0), (2, 2), (0, 1)]), &SP).unwrap();
+    assert_ne!(small.loops[0].unwrap().side, small.loops[2].unwrap().side);
+    assert!(small.loops[1].is_some() && small.loops[3].is_none());
+}
+
+#[test]
+fn cluster_ends_and_multi_cell_duplicate_labels_route_consistently() {
+    use crate::layout::draw::NodeShape;
+    use crate::layout::route::Ctx;
+
+    let make_placed = |clusters: Vec<[f32; 4]>| Placed {
+        centers: vec![[0.0, 0.0], [0.0, 600.0], [400.0, 0.0], [400.0, 600.0]],
+        paths: vec![
+            vec![[0.0, 0.0], [260.0, 300.0], [0.0, 600.0]],
+            vec![[400.0, 0.0], [400.0, 600.0]],
+            vec![[400.0, 600.0], [400.0, 0.0]],
+        ],
+        labels: vec![Some([0.0, 300.0]), None, None],
+        loops: Vec::new(),
+        clusters,
+    };
+    let sizes = [[60.0, 30.0]; 4];
+    let ends = vec![(0, 1), (2, 1), (3, 2)];
+    let labels = vec![Some([320.0, 160.0]), None, None];
+    let block = [-160.0, 220.0, 160.0, 380.0];
+    let open = make_placed(vec![[0.0; 4], [500.0, 560.0, 580.0, 640.0]]);
+
+    // Empty and out-of-bounds cluster refs are ignored; repeated valid refs reuse first node index.
+    let noop = Ctx::new(&open, &sizes, vec![NodeShape::Rect; 4], labels.clone(), false, ends.clone(), 0.0)
+        .cluster_ends(&[[None, None], [Some(99), Some(0)], [None, None]]);
+    assert_eq!(noop.ends, ends);
+    assert_eq!(noop.sizes.len(), 4);
+
+    let on = [[None, None], [None, Some(1)], [Some(1), Some(0)]];
+    let own = Ctx::new(&open, &sizes, vec![NodeShape::Rect; 4], labels.clone(), false, ends.clone(), 0.0)
+        .cluster_ends(&on);
+    assert_eq!(own.ends, vec![(0, 1), (2, 4), (4, 2)]);
+    assert_eq!(own.sizes.len(), 5);
+    assert!(own.route(0, false, [0.0, 0.0]).curve.iter().all(|p| p[0].abs() < 1e-2));
+
+    // Distinct multi-cell title rects identical to edge 0's own label still block edge 0 identically.
+    let single = Ctx::new(&open, &sizes, vec![NodeShape::Rect; 4], labels.clone(), false, ends.clone(), 0.0)
+        .titles([block])
+        .cluster_ends(&on)
+        .route(0, false, [0.0, 0.0]);
+    let dups = Ctx::new(&open, &sizes, vec![NodeShape::Rect; 4], labels.clone(), false, ends.clone(), 0.0)
+        .titles([block, block, block])
+        .cluster_ends(&on)
+        .route(0, false, [0.0, 0.0]);
+    assert!(single.curve.iter().any(|p| p[0] > 160.0));
+    assert_eq!(dups.curve, single.curve);
+    assert_eq!(dups.label, single.label);
+
+    // Multi-cell foreign cluster box forces detour while cluster-attached twins route cleanly.
+    let blocked = make_placed(vec![[0.0; 4], [500.0, 560.0, 580.0, 640.0], [-180.0, 210.0, 180.0, 390.0]]);
+    let ctx = Ctx::new(&blocked, &sizes, vec![NodeShape::Rect; 4], labels, false, ends, 0.0)
+        .cluster_ends(&on)
+        .fanned(false);
+    let r0 = ctx.route(0, false, [0.0, 0.0]);
+    assert!(r0.curve.iter().any(|p| p[0] > 180.0));
+    assert!(r0.curve.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+    let r1 = ctx.route(1, false, [0.0, 0.0]);
+    assert!(r1.curve.len() >= 2 && r1.curve.iter().all(|p| p[0].is_finite() && p[1].is_finite()));
+}
