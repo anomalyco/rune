@@ -338,7 +338,7 @@ pub(crate) fn enter_flex(
                 if let Some((st, oc)) = fast_row::try_enter_fast_row(solver, node, eff_inputs, &metrics) {
                     return match (st, oc) {
                         (None, done @ StepOutcome::Done(_)) => (None, done),
-                        (Some(rs), push @ StepOutcome::PushChild { .. }) => (Some(frames.push_fast_row(rs)), push),
+                        (Some(rs), push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. })) => (Some(frames.push_fast_row(rs)), push),
                         _ => unreachable!(),
                     };
                 }
@@ -347,7 +347,7 @@ pub(crate) fn enter_flex(
                 if let Some((st, oc)) = fast_col::try_enter_fast_col(solver, node, eff_inputs, &metrics, whole_col) {
                     return match (st, oc) {
                         (None, done @ StepOutcome::Done(_)) => (None, done),
-                        (Some(cs), push @ StepOutcome::PushChild { .. }) => (Some(frames.push_fast_col(cs)), push),
+                        (Some(cs), push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. })) => (Some(frames.push_fast_col(cs)), push),
                         _ => unreachable!(),
                     };
                 }
@@ -386,7 +386,7 @@ pub(crate) fn enter_flex(
     };
     match step_flex(solver, &mut state, None) {
         StepOutcome::Done(out) => (None, StepOutcome::Done(out)),
-        push @ StepOutcome::PushChild { .. } => (Some(frames.push_flex(state)), push),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(frames.push_flex(state)), push),
     }
 }
 

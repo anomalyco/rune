@@ -502,7 +502,7 @@ pub(super) fn try_enter_culled_column(
     };
     match step_culled_column(solver, &mut state, None) {
         done @ StepOutcome::Done(_) => Some((None, done)),
-        push @ StepOutcome::PushChild { .. } => Some((Some(state), push)),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => Some((Some(state), push)),
     }
 }
 
