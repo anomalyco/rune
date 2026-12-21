@@ -613,3 +613,133 @@ fn same_axis_and_scroll_arbitration_with_touch_drag_axis_and_claims_drag_axis() 
     assert_eq!(rt.state.inner_claim.last(), Some(&(Phase::Up, false)));
     assert_eq!(rt.state.inner_claim_child, vec![(Phase::Down, false), (Phase::Up, true)]);
 }
+
+#[test]
+fn direct_hit_claims_drag_axis_yields_off_axis_to_inner_scroll_and_cancels_on_padding() {
+    #[derive(Default)]
+    struct DrawerState {
+        drags: Vec<(Phase, bool)>,
+    }
+    fn view(_: &DrawerState, _: &mut Cx<DrawerState>) -> El {
+        el().key("root")
+            .size(240.0, 240.0)
+            .on_drag(|s: &mut DrawerState, d: &mut Drag, _| s.drags.push((d.phase, d.cancelled())))
+            .claims_drag_axis(true)
+            .child(
+                col().key("vlist")
+                    .absolute(20.0, 20.0)
+                    .size(200.0, 200.0)
+                    .gap(16.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..20).map(|i| {
+                        let item = el().key(format!("row{i}")).w_full().h(30.0);
+                        if i % 2 == 0 { item.on_press(|_: &mut DrawerState| {}) } else { item }
+                    })),
+            )
+    }
+    let mut rt = Runtime::new(DrawerState::default(), view, (240.0, 240.0), Env::default());
+    rt.frame(0.0);
+    let vlist = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
+
+    // 1. Vertical swipe starting in a gap between rows inside vlist pans vlist and cancels root.
+    rt.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 101.0, 80.0, 0.02);
+    rt.touch(1, TouchPhase::Ended, 101.0, 80.0, 0.04);
+    rt.frame(1.0 / 60.0);
+    let after_gap = rt.scroll.scrolls[&vlist].offset;
+    assert!(after_gap >= 50.0, "vertical swipe on gap must pan vlist, got {after_gap}");
+    assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 2. Vertical swipe starting on a non-pressable row inside vlist pans vlist and cancels root.
+    rt.update(|_, tx| tx.scroll_to_instant("vlist", 0.0, 0.0));
+    rt.frame(1.0 / 60.0);
+    rt.state.drags.clear();
+    rt.touch(2, TouchPhase::Started, 100.0, 172.0, 0.10);
+    rt.touch(2, TouchPhase::Moved, 101.0, 102.0, 0.12);
+    rt.touch(2, TouchPhase::Ended, 101.0, 102.0, 0.14);
+    rt.frame(1.0 / 60.0);
+    let after_row = rt.scroll.scrolls[&vlist].offset;
+    assert!(after_row >= 50.0, "vertical swipe on non-pressable row must pan vlist, got {after_row}");
+    assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 3. Vertical swipe on root's outer padding cancels root's drag without panning vlist.
+    rt.update(|_, tx| tx.scroll_to_instant("vlist", 0.0, 0.0));
+    rt.frame(1.0 / 60.0);
+    rt.state.drags.clear();
+    rt.touch(3, TouchPhase::Started, 10.0, 120.0, 0.20);
+    rt.touch(3, TouchPhase::Moved, 11.0, 60.0, 0.22);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Cancelled));
+    rt.touch(3, TouchPhase::Ended, 11.0, 60.0, 0.24);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.touching());
+    assert_eq!(rt.scroll.scrolls[&vlist].offset, 0.0);
+    assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 4. Horizontal swipe inside vlist (gap and non-pressable row) and on outer padding drags root.
+    for (id, x0, y0, t0) in [(4, 100.0, 150.0, 0.30), (5, 100.0, 172.0, 0.40), (6, 10.0, 120.0, 0.50)] {
+        rt.state.drags.clear();
+        rt.touch(id, TouchPhase::Started, x0, y0, t0);
+        rt.touch(id, TouchPhase::Moved, x0 + 60.0, y0 + 2.0, t0 + 0.02);
+        rt.touch(id, TouchPhase::Ended, x0 + 60.0, y0 + 2.0, t0 + 0.04);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.scroll.scrolls[&vlist].offset, 0.0);
+        assert_eq!(rt.state.drags.first(), Some(&(Phase::Down, false)));
+        assert!(rt.state.drags.contains(&(Phase::Move, false)));
+        assert_eq!(rt.state.drags.last(), Some(&(Phase::Up, false)));
+    }
+}
+
+#[test]
+fn direct_hit_same_axis_claims_drag_axis_yields_to_inner_scroll_but_drags_from_header() {
+    #[derive(Default)]
+    struct SheetState {
+        drags: Vec<(Phase, bool)>,
+    }
+    fn view(_: &SheetState, _: &mut Cx<SheetState>) -> El {
+        col().key("sheet")
+            .size(200.0, 200.0)
+            .on_drag(|s: &mut SheetState, d: &mut Drag, _| s.drags.push((d.phase, d.cancelled())))
+            .claims_drag_axis(false)
+            .child(el().key("header").size(200.0, 50.0))
+            .child(
+                col().key("list")
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .children((0..15).map(|i| el().key(format!("item{i}")).w_full().h(40.0))),
+            )
+    }
+    let mut rt = Runtime::new(SheetState::default(), view, (200.0, 200.0), Env::default());
+    rt.frame(0.0);
+    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+
+    // 1. Vertical swipe on non-pressable row inside inner vertical scroll pans the list first.
+    rt.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);
+    rt.touch(1, TouchPhase::Moved, 100.0, 90.0, 0.02);
+    rt.touch(1, TouchPhase::Ended, 100.0, 90.0, 0.04);
+    rt.frame(1.0 / 60.0);
+    let scrolled = rt.scroll.scrolls[&list].offset;
+    assert!(scrolled >= 45.0, "inner vertical scroll must pan first, got {scrolled}");
+    assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
+
+    // 2. Vertical swipe on non-pressable header outside inner scroll drags the sheet.
+    rt.update(|_, tx| tx.scroll_to_instant("list", 0.0, 0.0));
+    rt.frame(1.0 / 60.0);
+    rt.state.drags.clear();
+    rt.touch(2, TouchPhase::Started, 100.0, 25.0, 0.10);
+    rt.touch(2, TouchPhase::Moved, 100.0, 85.0, 0.12);
+    rt.touch(2, TouchPhase::Ended, 100.0, 85.0, 0.14);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.scroll.scrolls[&list].offset, 0.0);
+    assert_eq!(rt.state.drags.first(), Some(&(Phase::Down, false)));
+    assert!(rt.state.drags.contains(&(Phase::Move, false)));
+    assert_eq!(rt.state.drags.last(), Some(&(Phase::Up, false)));
+
+    // 3. Horizontal swipe on non-pressable header cancels the vertical-only sheet drag.
+    rt.state.drags.clear();
+    rt.touch(3, TouchPhase::Started, 100.0, 25.0, 0.20);
+    rt.touch(3, TouchPhase::Moved, 160.0, 26.0, 0.22);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Cancelled));
+    rt.touch(3, TouchPhase::Ended, 160.0, 26.0, 0.24);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.drags, vec![(Phase::Down, false), (Phase::Up, true)]);
+}

@@ -434,3 +434,81 @@ fn perpendicular_claims_drag_axis_ancestor_claims_out_of_caught_coasting_list() 
         Some((Phase::Up, false))
     );
 }
+
+#[test]
+fn claims_drag_axis_ancestor_catches_and_claims_over_non_pressable_rows() {
+    #[derive(Default)]
+    struct PagerState {
+        drags: Vec<(Phase, bool, f32)>,
+    }
+    fn view(_: &PagerState, _: &mut Cx<PagerState>) -> El {
+        row()
+            .key("pager")
+            .size(240.0, 240.0)
+            .on_drag(|s: &mut PagerState, d: &mut Drag, _| {
+                s.drags.push((d.phase, d.cancelled(), d.dx))
+            })
+            .claims_drag_axis(true)
+            .child(
+                col()
+                    .key("vlist")
+                    .size(240.0, 240.0)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .children((0..40).map(|i| el().key(format!("row{i}")).w_full().h(40.0))),
+            )
+    }
+    let mut rt = Runtime::new(PagerState::default(), view, (240.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let vlist = node_id(&rt, "vlist");
+
+    // 1. Tap on a non-pressable row inside a coasting list catches and halts without dragging root.
+    fling_y(&mut rt, 1, 120.0, 200.0, -100.0, 0.0);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].coast() > 1500.0);
+    rt.state.drags.clear();
+    rt.touch(2, TouchPhase::Started, 80.0, 120.0, 0.10);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    assert!(!rt.pressing() && !rt.core().pointer.any_button_down());
+    rt.touch(2, TouchPhase::Ended, 80.0, 120.0, 0.12);
+    rt.frame(FRAME);
+    assert!(rt.state.drags.is_empty());
+    assert_eq!(rt.scroll.scrolls[&vlist].coast(), 0.0);
+
+    // 2. Horizontal swipe out of Mode::Caught claims the enclosing pager with paired button state.
+    fling_y(&mut rt, 3, 120.0, 200.0, -100.0, 0.20);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].coast() > 1500.0);
+    rt.state.drags.clear();
+    rt.touch(4, TouchPhase::Started, 80.0, 120.0, 0.30);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    rt.touch(4, TouchPhase::Moved, 140.0, 120.0, 0.32);
+    assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Drag));
+    assert!(rt.pressing() && rt.core().pointer.any_button_down());
+    rt.touch(4, TouchPhase::Ended, 140.0, 120.0, 0.34);
+    rt.frame(FRAME);
+    assert!(!rt.pressing() && !rt.core().pointer.any_button_down());
+    assert_eq!(rt.scroll.scrolls[&vlist].coast(), 0.0);
+    assert_eq!(rt.state.drags.first().map(|&(p, c, _)| (p, c)), Some((Phase::Down, false)));
+    assert!(rt.state.drags.iter().any(|&(p, c, dx)| p == Phase::Move && !c && dx >= 50.0));
+    assert_eq!(rt.state.drags.last().map(|&(p, c, _)| (p, c)), Some((Phase::Up, false)));
+
+    // 3. Vertical swipe out of Mode::Caught resumes panning vlist without dragging pager.
+    fling_y(&mut rt, 5, 120.0, 200.0, -100.0, 0.40);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].coast() > 1500.0);
+    rt.state.drags.clear();
+    rt.touch(6, TouchPhase::Started, 120.0, 180.0, 0.50);
+    assert!(matches!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Caught { .. })));
+    let before = rt.scroll.scrolls[&vlist].offset;
+    rt.touch(6, TouchPhase::Moved, 120.0, 120.0, 0.52);
+    assert!(matches!(
+        rt.pointer.touch.single().map(|f| f.mode),
+        Some(Mode::Pan { horizontal: false, origin: PanOrigin::Caught(_), .. })
+    ));
+    rt.touch(6, TouchPhase::Ended, 120.0, 120.0, 0.54);
+    rt.frame(FRAME);
+    assert!(rt.scroll.scrolls[&vlist].offset > before + 40.0);
+    assert!(rt.state.drags.is_empty());
+}

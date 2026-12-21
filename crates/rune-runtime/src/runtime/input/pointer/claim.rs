@@ -202,6 +202,61 @@ impl RuntimeCore {
         candidates
     }
 
+    fn encloses_scroll(&self, ancestor: usize, scroll: Option<NodeId>) -> bool {
+        scroll
+            .and_then(|sid| self.tree.node_index.get(&sid).copied())
+            .is_some_and(|si| si != ancestor && self.node_holds(ancestor, si))
+    }
+
+    /// Effective touch drag axis at slop exit: starts from [`Self::press_drag_axis`], and when the
+    /// held direct `on_drag` node declares [`El::claims_drag_axis`] for `horizontal` while
+    /// strictly enclosing `same_axis_scroll` (a touch that fell through a gap or non-pressable
+    /// child inside the scroller), flips to `Some(!horizontal)` so the inner same-axis scroller
+    /// pans first — matching [`Self::touch_drag_claim`] for presses on interactive children.
+    pub(crate) fn effective_touch_drag_axis(
+        &self,
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<bool> {
+        let axis = self.press_drag_axis()?;
+        if axis == horizontal
+            && self.press_drag_source().is_some_and(|(h, app_drag)| {
+                !app_drag && h.claims_drag_axis == Some(horizontal)
+            })
+            && let Some(held_idx) = self.pointer.press.path().and_then(|p| self.live_index(p))
+            && self.encloses_scroll(held_idx, same_axis_scroll)
+        {
+            return Some(!horizontal);
+        }
+        Some(axis)
+    }
+
+    /// Whether hitting primary target `ti` when touching down on coasting/rebounding scroll
+    /// viewport `caught_id` should bypass `Mode::Caught` and run normal `press_down`.
+    ///
+    /// A touch that falls through non-pressable content inside `caught_id` to a strict ancestor
+    /// with no direct drag, or only an axis-constrained drag (`claims_drag_axis` or
+    /// `touch_drag_axis`), still enters `Mode::Caught` so the viewport catches cleanly.
+    pub(crate) fn touch_target_bypasses_catch(&self, ti: usize, caught_id: NodeId) -> bool {
+        if self.bare_resize_edge(ti).is_some() || self.bare_drag_region(ti) {
+            return true;
+        }
+        let Some(&ci) = self.tree.node_index.get(&caught_id) else { return true };
+        if self.node_holds(ci, ti) {
+            return self.has_direct_drag_in_subtree(ti, ci);
+        }
+        let fallthrough_ancestor = ti != ci && self.node_holds(ti, ci) && {
+            let h = &*self.tree.node(ti).handlers;
+            let has_direct_payload =
+                h.touch_at_once && h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
+            !has_direct_payload
+                && (h.on_drag.is_none()
+                    || h.claims_drag_axis.is_some()
+                    || h.touch_drag_axis.is_some())
+        };
+        !fallthrough_ancestor
+    }
+
     fn claiming_ancestor(
         &self,
         start: usize,
@@ -216,10 +271,8 @@ impl RuntimeCore {
                 && self.drags_with(a, crate::PointerButton::Primary)
                 && self.tree.node(a).handlers.claims_drag_axis == Some(horizontal)
             {
-                let inner_scroll_wins = same_axis_scroll
-                    .and_then(|sid| self.tree.node_index.get(&sid).copied())
-                    .is_some_and(|si| si != a && self.node_holds(a, si));
-                return (!inner_scroll_wins).then_some(self.tree.node(a).id);
+                return (!self.encloses_scroll(a, same_axis_scroll))
+                    .then_some(self.tree.node(a).id);
             }
             p = self.tree.node(a).parent();
         }
@@ -265,8 +318,23 @@ impl RuntimeCore {
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
     ) -> Option<NodeId> {
-        let start = self.primary_target(origin.0, origin.1)
-            .or_else(|| self.chain_start(origin.0, origin.1))?;
+        let start = match (self.primary_target(origin.0, origin.1), self.chain_start(origin.0, origin.1)) {
+            (Some(ti), Some(cs)) if ti != cs && self.node_holds(ti, cs) => {
+                let tn = self.tree.node(ti);
+                let th = &*tn.handlers;
+                let tn_axis = th.touch_drag_axis.or(th.claims_drag_axis);
+                let allows_walk = th.on_drag.is_none()
+                    || th.claims_drag_axis == Some(horizontal)
+                    || tn_axis == Some(!horizontal);
+                if self.drags_out(tn) || th.app_drag.is_some() || !allows_walk {
+                    return None;
+                }
+                cs
+            }
+            (Some(ti), _) => ti,
+            (None, Some(cs)) => cs,
+            (None, None) => return None,
+        };
         let n = self.tree.node(start);
         if self.drags_out(n) || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some() {
             return None;
