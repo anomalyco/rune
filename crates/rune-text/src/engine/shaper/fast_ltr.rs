@@ -568,7 +568,7 @@ impl Shaper {
                 None => return Some(rs),
                 Some(probe) => probe,
             }
-        } else if !self.capture_last_ascii_table && flattened.get().styles[r.style_index as usize].locale.is_none() {
+        } else if flattened.get().styles[r.style_index as usize].locale.is_none() {
             let (fl, an, run_styles) = (flattened.get(), analysis.get(), run_styles_for(flattened, r));
             let style = &fl.styles[r.style_index as usize];
             let selected = CachedFace::Slot(r.face_slot);
@@ -617,7 +617,7 @@ impl Shaper {
         builder: &mut ShapedParagraphBuilder,
     ) -> Option<HotProbe> {
         let ascii_slot = usize::from(rs.ascii_slot);
-        let Some((_, AsciiTableState::Ready(table, punct_seed), _)) = self.ascii_cache.entries.get(ascii_slot)
+        let Some((ascii_key, AsciiTableState::Ready(table, punct_seed), _)) = self.ascii_cache.entries.get(ascii_slot)
         else { return Some(HotProbe::Lookup); };
         if (r.used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() { return Some(HotProbe::Skip); }
         #[cfg(test)] cache::test_counters::note_ctx_check();
@@ -629,6 +629,7 @@ impl Shaper {
             *touched_ascii |= 1_u64 << rs.ascii_slot;
             return Some(HotProbe::Rejected(ascii_slot));
         }
+        if self.capture_last_ascii_table { super::capture_ascii_hit(&mut self.last_ascii_table, &mut self.features_scratch, table, style.font_size / rs.upem, &ascii_key.features); }
         self.last_certified_ascii_table = if whole_text && analysis.is_plain_ascii { table.id() } else { None };
         emit_ascii_run_with_hint(
             builder, text, byte_range.clone(), char_range.clone(), char_flags(analysis), run_styles,

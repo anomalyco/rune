@@ -8,8 +8,8 @@ use std::str::FromStr;
 use std::sync::Arc;
 
 use rune_font::{
-    BufferClusterLevel, Direction, FontRef, Language as FontLanguage, ShapeOptions, ShapePlan,
-    ShaperData, ShaperInstance, Tag,
+    BufferClusterLevel, Direction, Feature, FontRef, Language as FontLanguage, ShapeOptions,
+    ShapePlan, ShaperData, ShaperInstance, Tag,
 };
 
 use crate::fonts::locale::{Language, Script};
@@ -19,11 +19,95 @@ use super::super::ascii_table::{AsciiShapeTable, PUNCT_VIRTUAL_MASK, SegmentPlan
 use super::super::shaped::ShapedParagraphBuilder;
 use super::super::spans::{FlattenedSpans, SpanInput};
 use super::super::BidiLevel;
-use super::cache::{AsciiHotKeyRef, DataKey, InstanceKeyRef, PlanKeyRef, resolve_metrics_in};
+use super::cache::{AsciiHotKeyRef, DataKey, InstanceKeyRef, LookupKey, PlanKeyRef, resolve_metrics_in};
 use super::cluster_map::{emit_ascii_run_with_hint, emit_segmented_ascii_run, emit_shaped_run};
 use super::emit_punct::{CharFlags, RunStyles};
 use super::face_select::CachedFace;
 use super::{AsciiTableState, Shaper, segmented};
+
+/// Variation-invariant key for [`ShapePlan`]: `ShapePlan::for_shaper` depends on axis coordinates
+/// solely through resolved `GSUB`/`GPOS` `FeatureVariations` indices, so weights/optical sizes
+/// matching the same variation record share one compiled plan and its lazy digests/LUTs.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct ShapePlanKey {
+    blob_id: u64,
+    index: u32,
+    gsub_var: Option<u32>,
+    gpos_var: Option<u32>,
+    dir: u8,
+    script: [u8; 4],
+    lang: Option<String>,
+    features: Vec<([u8; 4], u32)>,
+}
+
+impl ShapePlanKey {
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.lang.as_ref().map_or(0, String::capacity)
+            + self.features.capacity() * std::mem::size_of::<([u8; 4], u32)>()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ShapePlanKeyRef<'a> {
+    blob_id: u64,
+    index: u32,
+    gsub_var: Option<u32>,
+    gpos_var: Option<u32>,
+    dir: u8,
+    script: [u8; 4],
+    lang: Option<&'a str>,
+    features: &'a [Feature],
+}
+
+impl<'a> ShapePlanKeyRef<'a> {
+    #[inline]
+    pub(super) const fn from_plan(plan: PlanKeyRef<'a>, instance: &ShaperInstance) -> Self {
+        Self {
+            blob_id: plan.instance.blob_id,
+            index: plan.instance.index,
+            gsub_var: instance.gsub_feature_variations_index(),
+            gpos_var: instance.gpos_feature_variations_index(),
+            dir: plan.dir,
+            script: plan.script,
+            lang: plan.lang,
+            features: plan.features,
+        }
+    }
+}
+
+impl LookupKey<ShapePlanKey> for ShapePlanKeyRef<'_> {
+    #[inline]
+    fn matches(self, stored: &ShapePlanKey) -> bool {
+        self.dir == stored.dir
+            && self.script == stored.script
+            && self.gsub_var == stored.gsub_var
+            && self.gpos_var == stored.gpos_var
+            && self.blob_id == stored.blob_id
+            && self.index == stored.index
+            && self.lang == stored.lang.as_deref()
+            && self.features.len() == stored.features.len()
+            && self
+                .features
+                .iter()
+                .zip(stored.features.iter())
+                .all(|(f, &(st, sv))| f.tag.to_bytes() == st && f.value == sv)
+    }
+
+    fn to_owned_key(self) -> ShapePlanKey {
+        #[cfg(test)]
+        super::cache::test_counters::note_plan_owned();
+        ShapePlanKey {
+            blob_id: self.blob_id,
+            index: self.index,
+            gsub_var: self.gsub_var,
+            gpos_var: self.gpos_var,
+            dir: self.dir,
+            script: self.script,
+            lang: self.lang.map(str::to_owned),
+            features: self.features.iter().map(|f| (f.tag.to_bytes(), f.value)).collect(),
+        }
+    }
+}
 
 pub(super) struct RunContext<'a, 'b, 'c, 'd> {
     pub(super) text: &'a str,
@@ -94,8 +178,9 @@ impl Shaper {
             ShaperInstance::from_coords(&font_ref, ctx.inst_key.coords)
         });
         *grew |= i_new;
+        let shape_plan_key = ShapePlanKeyRef::from_plan(plan_key, instance);
         let harf_shaper = shaper_data.shaper(&font_ref).instance(Some(instance)).build();
-        let Ok((plan, p_new)) = self.plan_cache.try_get_or_insert_with(plan_key, || {
+        let Ok((plan, p_new)) = self.plan_cache.try_get_or_insert_with(shape_plan_key, || {
             #[cfg(test)]
             super::note_plan_compile();
             ShapePlan::for_shaper(&harf_shaper, ctx.direction, Some(ctx.hb_script), hb_lang.as_ref(), &self.features_scratch)

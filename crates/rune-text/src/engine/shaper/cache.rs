@@ -705,6 +705,7 @@ impl Shaper {
                 && metrics_key.size_bits == hot_key.size_bits,
             "AsciiHotCache metrics slot drifted from SmallLru key",
         );
+        if self.capture_last_ascii_table { super::capture_ascii_hit(&mut self.last_ascii_table, &mut self.features_scratch, table, style.font_size / upem, &ascii_key.features); }
         if whole_text && analysis.is_plain_ascii && !require_ascii_table {
             self.last_certified_ascii_table = table.id();
         }
@@ -859,7 +860,7 @@ pub(super) mod test_counters {
         INSTANCE_OWNED.with(|c| c.set(c.get().saturating_add(1)));
     }
 
-    pub(super) fn note_plan_owned() {
+    pub(in crate::engine::shaper) fn note_plan_owned() {
         PLAN_OWNED.with(|c| c.set(c.get().saturating_add(1)));
     }
 

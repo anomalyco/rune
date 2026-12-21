@@ -621,7 +621,7 @@ fn instance_key_normalizes_and_deduplicates_clamped_opsz_and_static_fonts() {
         LineBreakConfig::default(), true, &var_col,
     );
     assert_eq!(eng.shaper.instance_cache.entries.len(), 2);
-    assert_eq!(eng.shaper.plan_cache.entries.len(), 2);
+    assert_eq!(eng.shaper.plan_cache.entries.len(), 1);
     assert_eq!(eng.shaper.ascii_cache.entries.len(), 2);
     assert_eq!(eng.shaper.ascii_hits, 5);
 
@@ -950,7 +950,7 @@ fn ascii_hot_cache_touch_eviction_and_capture_bypass() {
     assert_eq!(eng.shaper.ascii_hot.len(), 2);
     assert!(eng.shaper.take_last_ascii_table().is_none());
 
-    // Armed capture bypasses ascii_hot so both last_ascii_table and last_features refresh.
+    // Armed capture stays on ascii_hot while refreshing both last_ascii_table and last_features.
     eng.shaper.clear_last_ascii_table();
     let _ = shape(&mut eng, &span_a, "Hello world");
     assert!(eng.shaper.take_last_ascii_table().is_some());
