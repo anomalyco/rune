@@ -11,6 +11,8 @@
 
 use super::*;
 
+mod cold;
+
 #[inline(always)]
 fn boxes_clean_since_apply(taffy: &LayoutEngine) -> bool {
     taffy.boxes_clean_since_apply()
@@ -168,7 +170,7 @@ impl WebSpanRing {
             return false;
         }
         let oldest = (self.head + WEB_SPAN_RING_CAP - self.len) % WEB_SPAN_RING_CAP;
-        let Some(mut off) = (0..self.len).find(|&o| {
+        let Some(off) = (0..self.len).find(|&o| {
             let s = &self.slots[(oldest + o) % WEB_SPAN_RING_CAP];
             self.resolve_alias(from_gen, s.from_gen) == s.from_gen
         }) else {
@@ -176,29 +178,11 @@ impl WebSpanRing {
         };
         let first = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
         out.extend_from_slice(&first.spans);
-        let mut cur_gen = first.to_gen;
-        off += 1;
+        let cur_gen = first.to_gen;
         if self.resolve_alias(cur_gen, to_gen) == to_gen {
             return true;
         }
-        let mut tmp = Vec::with_capacity(out.len());
-        while off < self.len {
-            let slot = &self.slots[(oldest + off) % WEB_SPAN_RING_CAP];
-            if self.resolve_alias(cur_gen, slot.from_gen) != slot.from_gen {
-                out.clear();
-                return false;
-            }
-            tmp.clear();
-            compose_spans(out, &slot.spans, &mut tmp);
-            std::mem::swap(out, &mut tmp);
-            cur_gen = slot.to_gen;
-            if self.resolve_alias(cur_gen, to_gen) == to_gen {
-                return true;
-            }
-            off += 1;
-        }
-        out.clear();
-        false
+        self.compose_multi_slot(oldest, off + 1, cur_gen, to_gen, out)
     }
 }
 
@@ -231,110 +215,6 @@ fn push_merged(out: &mut Vec<A11yReusedSpan>, span: A11yReusedSpan) {
         return;
     }
     out.push(span);
-}
-
-fn compose_spans(s1: &[A11yReusedSpan], s2: &[A11yReusedSpan], out: &mut Vec<A11yReusedSpan>) {
-    let mut hint = 0usize;
-    for b in s2 {
-        let b_old_start = b.old_start;
-        let b_old_end = b.old_start + b.len;
-        let mut j = if hint < s1.len()
-            && s1[hint].new_start <= b_old_start
-            && (hint == 0 || s1[hint - 1].new_start + s1[hint - 1].len <= b_old_start)
-        {
-            let mut k = hint;
-            while k < s1.len() && s1[k].new_start + s1[k].len <= b_old_start {
-                k += 1;
-            }
-            k
-        } else {
-            s1.partition_point(|a| a.new_start + a.len <= b_old_start)
-        };
-        while j < s1.len() {
-            let a = s1[j];
-            if a.new_start >= b_old_end {
-                break;
-            }
-            let mid_lo = a.new_start.max(b_old_start);
-            let mid_hi = (a.new_start + a.len).min(b_old_end);
-            if mid_hi > mid_lo {
-                push_merged(
-                    out,
-                    A11yReusedSpan {
-                        new_start: b.new_start + (mid_lo - b_old_start),
-                        old_start: a.old_start + (mid_lo - a.new_start),
-                        len: mid_hi - mid_lo,
-                        box_clean: a.box_clean && b.box_clean,
-                        local_xy_clean: a.local_xy_clean && b.local_xy_clean,
-                    },
-                );
-            }
-            if a.new_start + a.len <= b_old_end {
-                j += 1;
-            } else {
-                break;
-            }
-        }
-        hint = j;
-    }
-}
-
-fn build_prune_spans(
-    prefix_identity: usize,
-    tail_remap: &[Option<usize>],
-    out: &mut Vec<A11yReusedSpan>,
-) {
-    let mut run_old = 0usize;
-    let mut run_new = 0usize;
-    let mut run_len = prefix_identity;
-    for (k, &mapped) in tail_remap.iter().enumerate() {
-        let old_i = prefix_identity + k;
-        if let Some(new_i) = mapped {
-            if run_len > 0 && old_i == run_old + run_len && new_i == run_new + run_len {
-                run_len += 1;
-            } else {
-                if run_len > 0 {
-                    push_merged(
-                        out,
-                        A11yReusedSpan {
-                            new_start: run_new as u32,
-                            old_start: run_old as u32,
-                            len: run_len as u32,
-                            box_clean: true,
-                            local_xy_clean: true,
-                        },
-                    );
-                }
-                run_old = old_i;
-                run_new = new_i;
-                run_len = 1;
-            }
-        } else if run_len > 0 {
-            push_merged(
-                out,
-                A11yReusedSpan {
-                    new_start: run_new as u32,
-                    old_start: run_old as u32,
-                    len: run_len as u32,
-                    box_clean: true,
-                    local_xy_clean: true,
-                },
-            );
-            run_len = 0;
-        }
-    }
-    if run_len > 0 {
-        push_merged(
-            out,
-            A11yReusedSpan {
-                new_start: run_new as u32,
-                old_start: run_old as u32,
-                len: run_len as u32,
-                box_clean: true,
-                local_xy_clean: true,
-            },
-        );
-    }
 }
 
 impl A11yReusedTracker {
@@ -719,11 +599,7 @@ impl A11yReusedTracker {
             self.identity = false;
             self.to_nodes_gen = cur_nodes_gen;
         } else {
-            let mut composed = Vec::with_capacity(self.scratch.len());
-            compose_spans(&self.spans, &self.scratch, &mut composed);
-            self.spans = composed;
-            self.scratch.clear();
-            self.to_nodes_gen = cur_nodes_gen;
+            self.compose_pending(cur_nodes_gen);
         }
     }
 
@@ -746,123 +622,6 @@ impl A11yReusedTracker {
         tail_remap: &[Option<usize>],
     ) {
         self.on_prune_with(prev_nodes_gen, cur_nodes_gen, present_len, tail_remap);
-    }
-
-    fn on_prune_with(
-        &mut self,
-        prev_nodes_gen: u64,
-        cur_nodes_gen: u64,
-        prefix_identity: usize,
-        tail_remap: &[Option<usize>],
-    ) {
-        let desktop_active =
-            self.to_nodes_gen == prev_nodes_gen && (self.identity || !self.spans.is_empty());
-        #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-        {
-            self.scratch.clear();
-            build_prune_spans(prefix_identity, tail_remap, &mut self.scratch);
-            self.web_ring.push(prev_nodes_gen, cur_nodes_gen, &self.scratch);
-        }
-        if !desktop_active {
-            self.clear_desktop();
-            self.scratch.clear();
-            return;
-        }
-        if self.identity {
-            #[cfg(not(any(target_arch = "wasm32", any(test, feature = "test-helpers"))))]
-            {
-                self.scratch.clear();
-                build_prune_spans(prefix_identity, tail_remap, &mut self.scratch);
-            }
-            std::mem::swap(&mut self.spans, &mut self.scratch);
-            self.scratch.clear();
-            self.identity = false;
-            self.to_nodes_gen = cur_nodes_gen;
-            return;
-        }
-        let map_idx = |i: usize| -> Option<usize> {
-            if i < prefix_identity {
-                Some(i)
-            } else {
-                tail_remap.get(i - prefix_identity).copied().flatten()
-            }
-        };
-        self.scratch.clear();
-        for &s in &self.spans {
-            if s.len == 0 {
-                continue;
-            }
-            let start = s.new_start as usize;
-            let last = start + s.len as usize - 1;
-            if let (Some(ns), Some(nl)) = (map_idx(start), map_idx(last))
-                && nl + 1 == ns + s.len as usize
-            {
-                push_merged(
-                    &mut self.scratch,
-                    A11yReusedSpan {
-                        new_start: ns as u32,
-                        old_start: s.old_start,
-                        len: s.len,
-                        box_clean: s.box_clean,
-                        local_xy_clean: s.local_xy_clean,
-                    },
-                );
-                continue;
-            }
-            let mut run_k = 0usize;
-            let mut run_new = 0usize;
-            let mut run_len = 0usize;
-            for k in 0..s.len as usize {
-                if let Some(new_i) = map_idx(start + k) {
-                    if run_len > 0 && k == run_k + run_len && new_i == run_new + run_len {
-                        run_len += 1;
-                    } else {
-                        if run_len > 0 {
-                            push_merged(
-                                &mut self.scratch,
-                                A11yReusedSpan {
-                                    new_start: run_new as u32,
-                                    old_start: s.old_start + run_k as u32,
-                                    len: run_len as u32,
-                                    box_clean: s.box_clean,
-                                    local_xy_clean: s.local_xy_clean,
-                                },
-                            );
-                        }
-                        run_k = k;
-                        run_new = new_i;
-                        run_len = 1;
-                    }
-                } else if run_len > 0 {
-                    push_merged(
-                        &mut self.scratch,
-                        A11yReusedSpan {
-                            new_start: run_new as u32,
-                            old_start: s.old_start + run_k as u32,
-                            len: run_len as u32,
-                            box_clean: s.box_clean,
-                            local_xy_clean: s.local_xy_clean,
-                        },
-                    );
-                    run_len = 0;
-                }
-            }
-            if run_len > 0 {
-                push_merged(
-                    &mut self.scratch,
-                    A11yReusedSpan {
-                        new_start: run_new as u32,
-                        old_start: s.old_start + run_k as u32,
-                        len: run_len as u32,
-                        box_clean: s.box_clean,
-                        local_xy_clean: s.local_xy_clean,
-                    },
-                );
-            }
-        }
-        std::mem::swap(&mut self.spans, &mut self.scratch);
-        self.scratch.clear();
-        self.to_nodes_gen = cur_nodes_gen;
     }
 }
 
