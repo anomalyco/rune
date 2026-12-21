@@ -37,13 +37,19 @@ const _: () = assert!(ROLE_INDEX_LEN.is_power_of_two());
 const _: () = assert!(ROLES_DATA.len() < EMPTY_SLOT as usize);
 const _: () = assert!(ROLES_DATA.len() * 2 <= ROLE_INDEX_LEN);
 
-const fn str_eq(a: &str, b: &str) -> bool {
-    let (a, b) = (a.as_bytes(), b.as_bytes());
+const fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
     let mut i = 0;
-    while i < a.len() && i < b.len() && a[i] == b[i] {
+    while i < a.len() && a[i] == b[i] {
         i += 1;
     }
-    i == a.len() && i == b.len()
+    i == a.len()
+}
+
+const fn str_eq(a: &str, b: &str) -> bool {
+    bytes_eq(a.as_bytes(), b.as_bytes())
 }
 
 #[doc(hidden)] pub const fn hash_role(bytes: &[u8]) -> usize {
@@ -87,6 +93,44 @@ const fn build_role_index() -> [u8; ROLE_INDEX_LEN] {
     table
 }
 
+const NO_TAG: u8 = u8::MAX;
+
+/// Relocation-free runtime metadata for one entry in [`ROLES`].
+#[derive(Clone, Copy)]
+struct PackedRoleMeta {
+    ak: AkRole,
+    flags: u8,
+    container_tag: u8,
+}
+
+const _: () = assert!(core::mem::size_of::<PackedRoleMeta>() <= 4);
+
+impl PackedRoleMeta {
+    const WARN_NAMELESS: u8 = 1 << 0;
+    const TAKES_POINTER: u8 = 1 << 1;
+    const CONTAINER_ARIA: u8 = 1 << 2;
+    const WEB_CONTROL_ROLE: u8 = 1 << 3;
+    const LIVE_MASK: u8 = 0b11 << 4;
+    const LIVE_POLITE: u8 = 1 << 4;
+    const LIVE_ASSERTIVE: u8 = 2 << 4;
+    const LIVE_OFF: u8 = 3 << 4;
+
+    #[inline]
+    const fn has(self, bit: u8) -> bool {
+        (self.flags & bit) != 0
+    }
+
+    #[inline]
+    const fn default_live(self) -> Option<LiveRegion> {
+        match self.flags & Self::LIVE_MASK {
+            Self::LIVE_POLITE => Some(LiveRegion::Polite),
+            Self::LIVE_ASSERTIVE => Some(LiveRegion::Assertive),
+            Self::LIVE_OFF => Some(LiveRegion::Off),
+            _ => None,
+        }
+    }
+}
+
 const fn build_role_names() -> [&'static str; ROLES_LEN] {
     let (mut names, mut i) = ([""; ROLES_LEN], 0);
     while i < ROLES_LEN {
@@ -96,15 +140,160 @@ const fn build_role_names() -> [&'static str; ROLES_LEN] {
     names
 }
 
+const fn total_role_name_len() -> usize {
+    let (mut sum, mut i) = (0, 0);
+    while i < ROLES_LEN {
+        sum += ROLES_DATA[i].name.len();
+        i += 1;
+    }
+    sum
+}
+
+const fn pack_pool<const B: usize>(items: &[&str], count: usize) -> [u8; B] {
+    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
+    while i < count {
+        let (bytes, mut j) = (items[i].as_bytes(), 0);
+        while j < bytes.len() {
+            out[pos] = bytes[j];
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(pos == B, "role string pool length mismatch");
+    out
+}
+
+const fn pack_offsets<const N: usize>(items: &[&str], count: usize) -> [u16; N] {
+    assert!(count + 1 == N, "role string offset count mismatch");
+    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+    while i < count {
+        let (bytes, mut j) = (items[i].as_bytes(), 0);
+        assert!(!bytes.is_empty(), "role string entry must be non-empty");
+        assert!(pos <= u16::MAX as usize, "role string pool exceeds u16::MAX");
+        while j < bytes.len() {
+            assert!(bytes[j].is_ascii(), "role string entry must be ASCII");
+            j += 1;
+        }
+        out[i] = pos as u16;
+        pos += bytes.len();
+        i += 1;
+    }
+    assert!(pos <= u16::MAX as usize, "role string pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+
+const fn pool_bytes(pool: &'static [u8], offs: &[u16], idx: usize) -> &'static [u8] {
+    pool.split_at(offs[idx + 1] as usize).0.split_at(offs[idx] as usize).1
+}
+
+const fn pool_str(pool: &'static [u8], offs: &[u16], idx: usize) -> &'static str {
+    match core::str::from_utf8(pool_bytes(pool, offs, idx)) {
+        Ok(s) => s,
+        Err(_) => panic!("role string pool is verified ASCII at compile time"),
+    }
+}
+
+const fn find_tag(tags: &[&str], count: usize, needle: &str) -> Option<usize> {
+    let mut i = 0;
+    while i < count {
+        if str_eq(tags[i], needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn collect_container_tags() -> ([&'static str; ROLES_LEN], usize, usize) {
+    let (mut tags, mut count, mut bytes, mut i) = ([""; ROLES_LEN], 0, 0, 0);
+    while i < ROLES_LEN {
+        if let Some(tag) = ROLES_DATA[i].container_tag {
+            if find_tag(&tags, count, tag).is_none() {
+                assert!(count < NO_TAG as usize, "container tag count exceeds u8 sentinel");
+                tags[count] = tag;
+                count += 1;
+                bytes += tag.len();
+            }
+        }
+        i += 1;
+    }
+    (tags, count, bytes)
+}
+
+const fn build_role_meta(tags: &[&str], tag_count: usize) -> [PackedRoleMeta; ROLES_LEN] {
+    let mut out = [PackedRoleMeta { ak: AkRole::Fallback, flags: 0, container_tag: NO_TAG }; ROLES_LEN];
+    let mut i = 0;
+    while i < ROLES_LEN {
+        let r = &ROLES_DATA[i];
+        let mut flags = match r.default_live {
+            None => 0,
+            Some(LiveRegion::Polite) => PackedRoleMeta::LIVE_POLITE,
+            Some(LiveRegion::Assertive) => PackedRoleMeta::LIVE_ASSERTIVE,
+            Some(LiveRegion::Off) => PackedRoleMeta::LIVE_OFF,
+        };
+        if r.warn_nameless {
+            flags |= PackedRoleMeta::WARN_NAMELESS;
+        }
+        if r.takes_pointer {
+            flags |= PackedRoleMeta::TAKES_POINTER;
+        }
+        if let Some(aria) = r.container_aria {
+            assert!(str_eq(aria, r.name), "container_aria must match role name");
+            flags |= PackedRoleMeta::CONTAINER_ARIA;
+        }
+        if let Some(ctrl) = r.web_control_role {
+            assert!(str_eq(ctrl, r.name), "web_control_role must match role name");
+            flags |= PackedRoleMeta::WEB_CONTROL_ROLE;
+        }
+        let container_tag = match r.container_tag {
+            Some(tag) => match find_tag(tags, tag_count, tag) {
+                Some(idx) => idx as u8,
+                None => panic!("container tag missing from collected tag table"),
+            },
+            None => NO_TAG,
+        };
+        out[i] = PackedRoleMeta { ak: r.ak, flags, container_tag };
+        i += 1;
+    }
+    out
+}
+
 const ROLE_LEN_BOUNDS: (usize, usize) = role_len_bounds();
-const ROLE_NAMES: [&'static str; ROLES_LEN] = build_role_names();
+// Compile-time-only sources; never referenced at runtime.
+const RAW_ROLE_NAMES: [&str; ROLES_LEN] = build_role_names();
+const RAW_TAGS: ([&str; ROLES_LEN], usize, usize) = collect_container_tags();
+const TAG_COUNT: usize = RAW_TAGS.1;
+const TAG_POOL_LEN: usize = RAW_TAGS.2;
+const ROLE_NAME_POOL_LEN: usize = total_role_name_len();
+// `const` backing slices (promoted to `.rodata`) keep `index` and `intern_role` usable as
+// `const fn` with zero dynamic relocations.
+const ROLE_NAME_POOL_DATA: [u8; ROLE_NAME_POOL_LEN] = pack_pool(&RAW_ROLE_NAMES, ROLES_LEN);
+const ROLE_NAME_POOL: &[u8] = &ROLE_NAME_POOL_DATA;
+const ROLE_NAME_OFFS_DATA: [u16; ROLES_LEN + 1] = pack_offsets(&RAW_ROLE_NAMES, ROLES_LEN);
+const ROLE_NAME_OFFS: &[u16] = &ROLE_NAME_OFFS_DATA;
+static TAG_POOL: [u8; TAG_POOL_LEN] = pack_pool(&RAW_TAGS.0, TAG_COUNT);
+static TAG_OFFS: [u16; TAG_COUNT + 1] = pack_offsets(&RAW_TAGS.0, TAG_COUNT);
+static ROLE_META: [PackedRoleMeta; ROLES_LEN] = build_role_meta(&RAW_TAGS.0, TAG_COUNT);
 #[doc(hidden)] pub const ROLE_INDEX: [u8; ROLE_INDEX_LEN] = build_role_index();
+
+const _: () = {
+    let mut i = 0;
+    while i < ROLES_LEN {
+        assert!(
+            bytes_eq(pool_bytes(ROLE_NAME_POOL, ROLE_NAME_OFFS, i), ROLES_DATA[i].name.as_bytes()),
+            "packed role name pool entry mismatch",
+        );
+        i += 1;
+    }
+};
 
 /// Index of `role` in `ROLES`, for compile-time and compact `RoleTag` lookup.
 ///
-/// Outlined so runtime callers share one `ROLE_INDEX` / `ROLE_NAMES` copy inside `rune-el`
-/// instead of promoting duplicates into every caller CGU; `const` callers still fold at
-/// compile time.
+/// Outlined so runtime callers share one `ROLE_INDEX` / `ROLE_NAME_POOL` / `ROLE_NAME_OFFS` copy
+/// inside `rune-el` instead of promoting duplicates into every caller CGU; `const` callers still
+/// fold at compile time.
 #[inline(never)]
 #[doc(hidden)] pub const fn index(role: &str) -> Option<u8> {
     let bytes = role.as_bytes();
@@ -117,7 +306,7 @@ const ROLE_NAMES: [&'static str; ROLES_LEN] = build_role_names();
         if entry == EMPTY_SLOT {
             return None;
         }
-        if str_eq(ROLE_NAMES[entry as usize], role) {
+        if bytes_eq(pool_bytes(ROLE_NAME_POOL, ROLE_NAME_OFFS, entry as usize), bytes) {
             return Some(entry);
         }
         slot = (slot + 1) & ROLE_INDEX_MASK;
@@ -132,9 +321,42 @@ const ROLE_NAMES: [&'static str; ROLES_LEN] = build_role_names();
 #[inline(never)]
 pub const fn intern_role(role: &str) -> Option<&'static str> {
     match index(role) {
-        Some(i) => Some(ROLE_NAMES[i as usize]),
+        Some(i) => Some(pool_str(ROLE_NAME_POOL, ROLE_NAME_OFFS, i as usize)),
         None => None,
     }
+}
+
+/// Canonical role string for a `ROLES` index, read from the packed `.rodata` pool.
+#[inline(never)]
+pub(crate) fn name_at(idx: u8) -> Option<&'static str> {
+    let i = usize::from(idx);
+    if i >= ROLES_LEN {
+        return None;
+    }
+    Some(pool_str(ROLE_NAME_POOL, ROLE_NAME_OFFS, i))
+}
+
+#[inline]
+fn meta_at(idx: u8) -> Option<PackedRoleMeta> {
+    ROLE_META.get(usize::from(idx)).copied()
+}
+
+#[inline]
+fn meta(role: &str) -> Option<PackedRoleMeta> {
+    meta_at(index(role)?)
+}
+
+fn role_name_if(role: &str, flag: u8) -> Option<&'static str> {
+    let idx = index(role)?;
+    if meta_at(idx)?.has(flag) {
+        return name_at(idx);
+    }
+    None
+}
+
+/// AccessKit mapping strategy for `role`, read from the packed `ROLE_META` table.
+pub(crate) fn ak_role(role: &str) -> Option<AkRole> {
+    meta(role).map(|m| m.ak)
 }
 
 /// The canonical metadata for `role`, if it is a known Rune role.
@@ -147,7 +369,7 @@ pub const fn intern_role(role: &str) -> Option<&'static str> {
 /// children belong to its parent (`"none"`, `"presentation"`, an unlabelled decorative icon,
 /// a plain layout box).
 #[doc(hidden)] pub fn map(role: &str, cx: &RoleCtx) -> Option<Role> {
-    match spec(role).map_or(AkRole::Fallback, |s| s.ak) {
+    match ak_role(role).unwrap_or(AkRole::Fallback) {
         _ if cx.input => Some(match role {
             _ if cx.secure => Role::PasswordInput,
             "searchbox" => Role::SearchInput,
@@ -209,35 +431,39 @@ fn button(cx: &RoleCtx) -> Role {
 /// Whether debug builds warn when a focusable element with this role has no accessible name.
 #[cfg_attr(not(debug_assertions), allow(dead_code))]
 #[doc(hidden)] pub fn warn_nameless(role: &str) -> bool {
-    spec(role).is_some_and(|s| s.warn_nameless)
+    meta(role).is_some_and(|m| m.has(PackedRoleMeta::WARN_NAMELESS))
 }
 
 /// Default live-region politeness for `role` when `El::live_region` isn't explicitly set.
 #[doc(hidden)] pub fn default_live(role: &str) -> Option<LiveRegion> {
-    spec(role).and_then(|s| s.default_live)
+    meta(role).and_then(PackedRoleMeta::default_live)
 }
 
 /// The HTML element a landmark, list or role-carrying container stands for in the web DOM mirror
 /// and static HTML export.
 #[doc(hidden)] pub fn container_tag(role: &str) -> Option<&'static str> {
-    spec(role).and_then(|s| s.container_tag)
+    let tag = meta(role)?.container_tag;
+    if tag == NO_TAG {
+        return None;
+    }
+    Some(pool_str(&TAG_POOL, &TAG_OFFS, usize::from(tag)))
 }
 
 /// The ARIA role a container `div` carries (listbox, dialogs, and table parts).
 #[doc(hidden)] pub fn container_aria(role: &str) -> Option<&'static str> {
-    spec(role).and_then(|s| s.container_aria)
+    role_name_if(role, PackedRoleMeta::CONTAINER_ARIA)
 }
 
 /// The ARIA role a mirrored button carries when Rune's role is a control (a palette's option,
 /// a tab, a switch, a checkbox, a radio, a menu item, a tree item).
 #[doc(hidden)] pub fn web_control_role(role: &str) -> Option<&'static str> {
-    spec(role).and_then(|s| s.web_control_role)
+    role_name_if(role, PackedRoleMeta::WEB_CONTROL_ROLE)
 }
 
 /// Roles of controls a press works, which keep the pointer in a web page even without their own
 /// handler.
 #[doc(hidden)] pub fn takes_pointer(role: &str) -> bool {
-    spec(role).is_some_and(|s| s.takes_pointer)
+    meta(role).is_some_and(|m| m.has(PackedRoleMeta::TAKES_POINTER))
 }
 
 /// Per-AccessKit-`Role` traits shared by the native tree, JSON dump, and web focus proxy.
