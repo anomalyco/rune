@@ -46,7 +46,7 @@ impl BufPairHasher {
 impl std::hash::Hasher for BufPairHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        debug_assert_eq!(self.len, 0, "BufPairHasher::finish requires prior flush");
+        assert_eq!(self.len, 0, "BufPairHasher::finish called with buffered bytes; use finish128");
         self.inner.finish()
     }
 
@@ -517,14 +517,14 @@ mod tests {
 
     #[test]
     fn buf_pair_hasher_matches_pair_hasher_across_writes_and_boundaries() {
-        let feed = |h: &mut dyn std::hash::Hasher| {
+        fn feed<H: std::hash::Hasher>(h: &mut H) {
             h.write_u8(0x5a);
             h.write_u16(0x1234);
             h.write_u32(0x1234_5678);
             h.write_u64(0x0123_4567_89ab_cdef);
             h.write_usize(0x42);
-            h.write_str("ab");
-            h.write_str("c");
+            "ab".hash(h);
+            "c".hash(h);
             h.write(&[0x11u8; 100]);
             h.write_u32(0xdead_beef);
             h.write(&[0x44u8; 122]);
@@ -535,7 +535,7 @@ mod tests {
             h.write(&[0x33u8; HASH_BUF_LEN * 2 + 44]);
             h.write(&[]);
             h.write_u8(0xff);
-        };
+        }
         let mut buffered = BufPairHasher::new();
         feed(&mut buffered);
         let mut direct = PairHasher::new();
@@ -543,11 +543,11 @@ mod tests {
         assert_eq!(buffered.finish128(), direct.finish128());
 
         let mut split_a = BufPairHasher::new();
-        split_a.write_str("ab");
-        split_a.write_str("c");
+        "ab".hash(&mut split_a);
+        "c".hash(&mut split_a);
         let mut split_b = BufPairHasher::new();
-        split_b.write_str("a");
-        split_b.write_str("bc");
+        "a".hash(&mut split_b);
+        "bc".hash(&mut split_b);
         assert_ne!(split_a.finish128(), split_b.finish128());
     }
 
