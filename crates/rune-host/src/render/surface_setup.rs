@@ -295,6 +295,7 @@ impl Gpu {
     /// Launch speed: when the prewarmed GPU or first picked adapter succeeds, no other adapters
     /// are enumerated, `make_surface` is called once, and no fallback instance is created.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn for_surface_setup<'w, T>(
         wanted: rune_gpu::Features,
         translucent: bool,
@@ -309,6 +310,7 @@ impl Gpu {
     /// parked warm device that died while waiting trips the owner's latch and never falls back to
     /// creating a replacement device), and disables adapter fallback under `Terminal`.
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn for_surface_setup_with_latch<'w, T>(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
         wanted: rune_gpu::Features,
@@ -345,24 +347,38 @@ impl Gpu {
     }
 
     #[cfg(not(target_arch = "wasm32"))]
+    #[inline(never)]
+    fn for_surface_setup_with_latch_policy_dyn<'w>(
+        latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
+        policy: fallback::SetupPolicy,
+        cb: &mut fallback::SurfaceCallbacks<'_, 'w>,
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
+        let early = Self::take_prewarm_with_latch(latch)?;
+        Self::for_surface_setup_from_policy_dyn(early, latch.is_none(), policy, cb)
+            .map_err(SurfaceSetupFailure::into_error)
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
     #[doc(hidden)] pub fn for_surface_setup_with_latch_policy<'w, T>(
         latch: Option<&std::sync::Arc<super::loss_latch::GpuLossLatch>>,
         wanted: rune_gpu::Features,
         translucent: bool,
         allow_software_gl: bool,
-        make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
-        setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
+        mut make_surface: impl FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+        mut setup: impl FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<T, SurfaceSetupError>,
     ) -> Result<(Gpu, rune_gpu::Surface<'w>, T), SurfaceSetupError> {
-        let early = Self::take_prewarm_with_latch(latch)?;
-        Self::for_surface_setup_from_policy(
-            early,
-            latch.is_none(),
-            wanted,
-            translucent,
-            allow_software_gl,
-            make_surface,
-            setup,
-        )
+        let mut out = None;
+        let mut cb = fallback::SurfaceCallbacks {
+            make: &mut make_surface,
+            setup: &mut |gpu, surface, early| {
+                out = Some(setup(gpu, surface, early)?);
+                Ok(())
+            },
+        };
+        let policy = fallback::SetupPolicy { wanted, translucent, allow_software_gl, hardware_only: false };
+        let (gpu, surface) = Self::for_surface_setup_with_latch_policy_dyn(latch, policy, &mut cb)?;
+        Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
     }
 
     /// Like [`Self::for_surface_setup`], on a caller-supplied `wgpu::Instance` (such as
