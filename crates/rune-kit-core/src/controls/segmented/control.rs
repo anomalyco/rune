@@ -64,7 +64,7 @@ struct SegmentCtx<'a> {
     aria_disabled: bool,
     selected: Option<usize>,
     focus_ring: FocusRingMetrics,
-    has_pick: bool,
+    pick: Option<&'a (dyn Fn(usize, &mut Acts) + 'static)>,
 }
 
 struct SegmentMeta {
@@ -289,7 +289,6 @@ fn build_segment(
     mut extra: Segment,
     st: State,
     fixed_w: Option<f32>,
-    acts: Acts,
 ) -> headless::SegmentedItem {
     let disabled = st == State::Disabled;
     let aria_disabled = !disabled && (ctx.aria_disabled || extra.aria_disabled);
@@ -305,7 +304,7 @@ fn build_segment(
     };
     // An unselected segment lights under the pointer on the first frame and fades as it
     // leaves (the runtime's default hover motion); the selected one already reads raised.
-    let hovers = st == State::Rest && !on && !aria_disabled && ctx.has_pick;
+    let hovers = st == State::Rest && !on && !aria_disabled && ctx.pick.is_some();
     // Hide text only when the segment actually has an icon, so icon_only(true) never
     // produces blank segments if an icon is missing.
     let hide_label = ctx.icon_only && extra.glyph.is_some();
@@ -370,6 +369,10 @@ fn build_segment(
         seg = ctx.k.interactive(seg);
     }
 
+    let mut acts = Acts::new();
+    if let Some(p) = ctx.pick {
+        p(i, &mut acts);
+    }
     let mut item = headless::SegmentedItem::new(seg_key, meta.a11y_name)
         .disabled(disabled)
         .aria_disabled(aria_disabled)
@@ -424,7 +427,7 @@ impl SegmentedControl {
             aria_disabled: self.aria_disabled,
             selected: self.selected,
             focus_ring: k.focus_ring_metrics_or(FocusRingMetrics::inset(2.0)),
-            has_pick: self.pick.is_some(),
+            pick: self.pick.as_deref(),
         };
         let mut seg_items = Vec::with_capacity(count);
         let mut extras = self.segments.into_iter();
@@ -432,11 +435,7 @@ impl SegmentedControl {
             let extra = extras.next().unwrap_or_default();
             let st = self.states.get(i).copied().unwrap_or_default();
             let fixed_w = sized.as_deref().map(|ws| ws[i]);
-            let mut acts = Acts::new();
-            if let Some(p) = &self.pick {
-                p(i, &mut acts);
-            }
-            seg_items.push(build_segment(&ctx, i, l, extra, st, fixed_w, acts));
+            seg_items.push(build_segment(&ctx, i, l, extra, st, fixed_w));
         }
 
         let mut segmented = headless::Segmented::new("")
