@@ -40,8 +40,8 @@ pub(crate) use deps::{InlineHold, InlineRev, PullDep};
 #[doc(hidden)]
 pub use deps::{DepsCheck, RecordedDep, all_deps_hold, check_deps_inline, dedup_deps};
 use slab::{
-    CellKey, DEAD, alloc_cell, alloc_id, bump_cell, entry_holds, free_cell, read_live_version,
-    read_token_version, snapshot_version,
+    CellKey, DEAD, alloc_cell, alloc_id, bump_tracked_key, drop_tracked_key, entry_holds,
+    read_live_version, read_token_version, snapshot_version,
 };
 
 /// Maximum number of inactive [`ReadFrame`] slots retained in the thread-local stack once idle.
@@ -231,7 +231,7 @@ impl<T> Tracked<T> {
             return false;
         }
         let prev = std::mem::replace(&mut this.value, value);
-        bump(this.key);
+        bump_tracked_key(this.key);
         drop(prev);
         true
     }
@@ -239,7 +239,7 @@ impl<T> Tracked<T> {
     /// Marks the value changed without borrowing it: for a value with interior mutability that
     /// changed behind a shared reference.
     pub fn touch(this: &Self) {
-        bump(this.key);
+        bump_tracked_key(this.key);
     }
 
     /// The value's unique, strictly monotonic 64-bit cell id.
@@ -327,33 +327,34 @@ impl TrackedToken {
 }
 
 #[inline]
+fn with_active_frame(f: impl FnOnce(&mut ReadFrame)) {
+    // `try_with` fails only once this thread's locals are torn down; no region can be
+    // recording reads then, so there is nothing to record into.
+    READS.try_with(|r| {
+        if let Some(frame) = r.borrow_mut().active_mut() { f(frame); }
+    }).ok();
+}
+
+#[inline]
 fn record_key(key: CellKey) {
-    if is_recording() {
-        // `try_with` fails only once this thread's locals are torn down; no region can be
-        // recording reads then, so there is nothing to record into.
-        READS
-            .try_with(|r| {
-                if let Some(frame) = r.borrow_mut().active_mut()
-                    && frame.keys.last() != Some(&key)
-                {
-                    frame.keys.push(key);
-                }
-            })
-            .ok();
-    }
+    if is_recording() { record_key_active(key); }
+}
+
+#[inline(never)]
+fn record_key_active(key: CellKey) {
+    with_active_frame(|frame| {
+        if frame.keys.last() != Some(&key) { frame.keys.push(key); }
+    });
 }
 
 #[inline]
 pub(crate) fn record_dep(dep: RecordedDep) {
-    if is_recording() {
-        READS
-            .try_with(|r| {
-                if let Some(frame) = r.borrow_mut().active_mut() {
-                    frame.deps.push(dep);
-                }
-            })
-            .ok();
-    }
+    if is_recording() { record_dep_active(dep); }
+}
+
+#[inline(never)]
+fn record_dep_active(dep: RecordedDep) {
+    with_active_frame(|frame| frame.deps.push(dep));
 }
 
 /// Appends already-recorded pull-validated selector dependencies into the active read frame
@@ -361,15 +362,12 @@ pub(crate) fn record_dep(dep: RecordedDep) {
 #[doc(hidden)]
 #[inline]
 pub fn record_deps(deps: &[RecordedDep]) {
-    if is_recording() && !deps.is_empty() {
-        READS
-            .try_with(|r| {
-                if let Some(frame) = r.borrow_mut().active_mut() {
-                    frame.deps.extend_from_slice(deps);
-                }
-            })
-            .ok();
-    }
+    if is_recording() && !deps.is_empty() { record_deps_active(deps); }
+}
+
+#[inline(never)]
+fn record_deps_active(deps: &[RecordedDep]) {
+    with_active_frame(|frame| frame.deps.extend_from_slice(deps));
 }
 
 impl<T> std::ops::Deref for Tracked<T> {
@@ -384,7 +382,7 @@ impl<T> std::ops::Deref for Tracked<T> {
 impl<T> std::ops::DerefMut for Tracked<T> {
     #[inline]
     fn deref_mut(&mut self) -> &mut T {
-        bump(self.key);
+        bump_tracked_key(self.key);
         &mut self.value
     }
 }
@@ -393,10 +391,9 @@ impl<T> std::ops::DerefMut for Tracked<T> {
 /// dropped, so a region that read it builds again; a swapped-out value kept alive doesn't, so
 /// assign through it (`*field = value`) instead.
 impl<T> Drop for Tracked<T> {
+    #[inline]
     fn drop(&mut self) {
-        if free_cell(self.key) {
-            bump_epoch();
-        }
+        drop_tracked_key(self.key);
     }
 }
 
@@ -471,13 +468,6 @@ impl<'a, T> IntoIterator for &'a mut Tracked<T> where &'a mut T: IntoIterator {
 impl<T> From<T> for Tracked<T> {
     fn from(value: T) -> Self {
         Tracked::new(value)
-    }
-}
-
-#[inline]
-fn bump(key: CellKey) {
-    if bump_cell(key) {
-        bump_epoch();
     }
 }
 

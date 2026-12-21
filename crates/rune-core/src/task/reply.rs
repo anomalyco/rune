@@ -82,7 +82,7 @@ impl<T> Reply<T> {
             };
             (result, slot.wake.take())
         };
-        drop(wake);
+        drop_waker(wake);
         result
     }
 
@@ -99,9 +99,7 @@ impl<T> Reply<T> {
                 None
             }
         };
-        if let Some(wake) = wake {
-            catch_unwind(AssertUnwindSafe(|| wake())).ok();
-        }
+        wake_quietly(wake);
     }
 }
 
@@ -157,6 +155,8 @@ impl<T> fmt::Debug for Reply<T> {
 }
 
 impl<T> Drop for Reply<T> {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         let (discarded, wake) = {
             let mut slot = lock_unpoisoned(&self.inner);
@@ -165,7 +165,7 @@ impl<T> Drop for Reply<T> {
             (prev, wake)
         };
         drop(discarded);
-        drop(wake);
+        drop_waker(wake);
     }
 }
 
@@ -182,18 +182,46 @@ impl<T> JobGuard<T> {
         self.delivered = true;
         deliver_slot(&self.inner, result, true);
     }
+
+    #[cold]
+    #[inline(never)]
+    fn disconnect(&self) {
+        deliver_slot(&self.inner, Err(ReplyError::Disconnected), false);
+    }
 }
 
 impl<T> Drop for JobGuard<T> {
+    #[inline]
     fn drop(&mut self) {
         if !self.delivered {
-            deliver_slot(&self.inner, Err(ReplyError::Disconnected), false);
+            self.disconnect();
         }
     }
 }
 
+#[inline(never)]
+fn drop_waker(wake: Option<Waker>) {
+    drop(wake);
+}
+
+#[inline(never)]
+fn wake_quietly(wake: Option<Waker>) {
+    if let Some(wake) = wake {
+        catch_unwind(AssertUnwindSafe(|| wake())).ok();
+    }
+}
+
+#[inline(never)]
+fn finish_deliver(has_discarded: bool, drop_discarded: &mut dyn FnMut(), wake: Option<Waker>) {
+    if has_discarded {
+        catch_unwind(AssertUnwindSafe(drop_discarded)).ok();
+    }
+    wake_quietly(wake);
+}
+
+#[inline(never)]
 fn deliver_slot<T>(inner: &Mutex<Slot<T>>, result: Result<T, ReplyError>, ran: bool) {
-    let (discarded, wake) = {
+    let (mut discarded, wake) = {
         let mut slot = lock_unpoisoned(inner);
         match slot.state {
             State::Pending => {
@@ -208,12 +236,7 @@ fn deliver_slot<T>(inner: &Mutex<Slot<T>>, result: Result<T, ReplyError>, ran: b
             State::Ready(_) | State::Closed => (Some(result), None),
         }
     };
-    if let Some(discarded) = discarded {
-        catch_unwind(AssertUnwindSafe(|| drop(discarded))).ok();
-    }
-    if let Some(wake) = wake {
-        catch_unwind(AssertUnwindSafe(|| wake())).ok();
-    }
+    finish_deliver(discarded.is_some(), &mut || drop(discarded.take()), wake);
 }
 
 /// Runs `work` off the UI thread with [`crate::task::spawn`] and returns a one-shot [`Reply`]

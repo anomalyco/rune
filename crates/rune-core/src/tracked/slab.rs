@@ -308,8 +308,7 @@ pub(super) fn bump_version_atomic(version: &AtomicU64) {
 /// Increments the cell's global atomic version. Returns `true` when this cell is still exclusive
 /// to the calling thread (so only the caller's local selector epoch needs bumping); otherwise
 /// advances [`GLOBAL_EPOCH`] so selectors on every thread revalidate.
-#[inline]
-pub(super) fn bump_cell(key: CellKey) -> bool {
+fn bump_cell(key: CellKey) -> bool {
     let caller = current_thread_tag();
     let local_only = get_slot_meta(key.slot).is_some_and(|meta| {
         bump_version_atomic(&meta.version);
@@ -325,7 +324,7 @@ pub(super) fn bump_cell(key: CellKey) -> bool {
 
 /// Marks `key` dropped, bumps its global version with `DEAD`, recycles the slot unless retired,
 /// and returns `true` when only the caller's local selector epoch needs bumping.
-pub(super) fn free_cell(key: CellKey) -> bool {
+fn free_cell(key: CellKey) -> bool {
     let (dead_gen, recycle) = next_dead_generation(key.generation);
     let caller = current_thread_tag();
     let local_only = get_slot_meta(key.slot).is_some_and(|meta| {
@@ -357,6 +356,30 @@ pub(super) fn free_cell(key: CellKey) -> bool {
         }
     }
     local_only
+}
+
+/// Increments `key`'s global atomic version and advances the calling thread's local selector epoch
+/// when the cell remains thread-exclusive.
+///
+/// Kept out of line so monomorphized [`super::Tracked`] write sites share a single implementation.
+#[inline(never)]
+pub(super) fn bump_tracked_key(key: CellKey) {
+    if bump_cell(key) {
+        super::bump_epoch();
+    }
+}
+
+/// Marks `key` dropped, recycles its slot unless retired, and advances the calling thread's local
+/// selector epoch when the cell remained thread-exclusive.
+///
+/// Kept cold and out of line so monomorphized [`super::Tracked`] drop glue shares a single teardown
+/// path without duplicating atomic updates, TLS free-list access, or mutex fallback logic.
+#[cold]
+#[inline(never)]
+pub(super) fn drop_tracked_key(key: CellKey) {
+    if free_cell(key) {
+        super::bump_epoch();
+    }
 }
 
 #[inline]

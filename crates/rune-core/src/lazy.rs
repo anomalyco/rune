@@ -197,6 +197,16 @@ fn wake_quietly(waker: Option<Waker>) {
 }
 
 #[inline(never)]
+fn drop_waker(waker: Option<Waker>) { drop(waker); }
+
+#[cold]
+#[inline(never)]
+fn finish_drop(has_stale: bool, drop_stale: &mut dyn FnMut(), waker: Option<Waker>) {
+    if has_stale { drop_quietly(drop_stale); }
+    drop_waker(waker);
+}
+
+#[inline(never)]
 fn finish_complete(was_rejected: bool, drop_rejected: &mut dyn FnMut(), waker: Option<Waker>) -> bool {
     if was_rejected {
         drop_quietly(drop_rejected);
@@ -440,13 +450,13 @@ impl<T, E> LazySlot<T, E> {
     /// current off-thread [`LazyCompleter`] deposits a reply).
     pub fn set_waker(&mut self, waker: Waker) {
         let old = lock_unpoisoned(&self.shared.inner).waker.replace(waker);
-        drop(old);
+        drop_waker(old);
     }
 
     /// Removes any attached [`Waker`].
     pub fn clear_waker(&mut self) {
         let old = lock_unpoisoned(&self.shared.inner).waker.take();
-        drop(old);
+        drop_waker(old);
     }
 
     /// Returns the configured [`LazyOptions`].
@@ -754,16 +764,15 @@ impl<T: fmt::Debug, E: fmt::Debug> fmt::Debug for LazySlot<T, E> {
 }
 
 impl<T, E> Drop for LazySlot<T, E> {
+    #[cold]
+    #[inline(never)]
     fn drop(&mut self) {
         let (mut stale, waker) = {
             let mut mailbox = lock_unpoisoned(&self.shared.inner);
             self.shared.active_attempt.store(0, Ordering::Release);
             (mailbox.pending.take(), mailbox.waker.take())
         };
-        if stale.is_some() {
-            drop_quietly(&mut || drop(stale.take()));
-        }
-        drop(waker);
+        finish_drop(stale.is_some(), &mut || drop(stale.take()), waker);
     }
 }
 
