@@ -1,7 +1,7 @@
 //! Parity and scratch-buffer reuse tests for `range_boxes_into`, `range_boxes_unclamped_into`,
 //! `RangeBoxCache::range_boxes_into`, and `TextFlow::Columns::inline_range_boxes`.
 
-use super::selection::range_boxes_unclamped_into;
+use super::selection::{INLINE_INTERVALS, finish_line_intervals, range_boxes_unclamped_into};
 use super::*;
 
 const PROSE: &str = "Selected text highlighting must tile cleanly across wrapped lines and columns without leaving stray boxes when reusable scratch buffers are shared across ranges of varying sizes and empty queries.";
@@ -170,4 +170,96 @@ fn columns_inline_range_boxes_matches_reference_and_skips_unmapped_lines() {
     let got_full = to_bits(TextFlow::Columns(&cl).inline_range_boxes(0, n));
     assert_eq!(got_full, to_bits(reference_column_inline_boxes(&cl, 0, n)));
     assert!(TextFlow::Columns(&cl).inline_range_boxes(ds, de).is_empty());
+}
+
+fn reference_finish_line_intervals(
+    mut intervals: Vec<(f64, f64, f64, f64)>,
+    line_ix: usize,
+) -> Vec<(BoundingBox, usize)> {
+    intervals.sort_by(|p, q| p.0.total_cmp(&q.0));
+    intervals.dedup_by(|&mut (x0, x1, y0, y1), last| {
+        let touches = x0 <= last.1 + 0.5;
+        if touches {
+            last.1 = last.1.max(x1);
+            last.2 = last.2.min(y0);
+            last.3 = last.3.max(y1);
+        }
+        touches
+    });
+    intervals
+        .into_iter()
+        .filter(|&(x0, x1, _, _)| x1 > x0)
+        .map(|(x0, x1, y0, y1)| (BoundingBox::new(x0 as f32, y0 as f32, x1 as f32, y1 as f32), line_ix))
+        .collect()
+}
+
+#[test]
+fn finish_line_intervals_handles_sorted_unsorted_spill_and_special_floats() {
+    let sorted_long: Vec<(f64, f64, f64, f64)> = (0..(INLINE_INTERVALS + 24))
+        .map(|i| {
+            let x0 = (i as f64) * 3.0;
+            let gap = if i % 3 == 0 { 2.5 } else { 2.4 };
+            (x0, x0 + gap, (i % 4) as f64, 12.0 + (i % 3) as f64)
+        })
+        .collect();
+    let mut rev_long = sorted_long.clone();
+    rev_long.reverse();
+    let cases: [(&str, Vec<(f64, f64, f64, f64)>); 12] = [
+        ("empty", vec![]),
+        ("single", vec![(2.0, 5.0, 1.0, 9.0)]),
+        ("zero_width", vec![(3.0, 3.0, 0.0, 10.0), (10.0, 10.0, 0.0, 10.0)]),
+        ("touch_vs_gap", vec![(0.0, 4.0, 0.0, 10.0), (4.5, 8.0, -1.0, 11.0), (8.51, 12.0, 2.0, 8.0)]),
+        ("duplicates", vec![(5.0, 7.0, 2.0, 9.0), (5.0, 9.0, 1.0, 8.0), (5.0, 6.0, 3.0, 12.0)]),
+        ("negative", vec![(-12.0, -8.0, -4.0, 2.0), (-7.6, -3.0, -2.0, 5.0), (-2.0, 1.0, 0.0, 3.0)]),
+        ("signed_zero_sorted", vec![(-0.0, 1.0, 0.0, 10.0), (0.0, 2.0, 0.0, 10.0)]),
+        ("signed_zero_unsorted", vec![(0.0, 2.0, 0.0, 10.0), (-0.0, 1.0, 0.0, 10.0)]),
+        (
+            "nan_mix",
+            vec![
+                (10.0, 12.0, 0.0, 5.0),
+                (f64::NAN, 20.0, 0.0, 5.0),
+                (1.0, 3.0, 0.0, 5.0),
+                (-f64::NAN, 0.5, 0.0, 5.0),
+            ],
+        ),
+        (
+            "nan_sorted",
+            vec![
+                (-f64::NAN, 0.5, 0.0, 5.0),
+                (1.0, 3.0, 0.0, 5.0),
+                (10.0, 12.0, 0.0, 5.0),
+                (f64::NAN, 20.0, 0.0, 5.0),
+            ],
+        ),
+        ("sorted_spill", sorted_long),
+        ("reversed_spill", rev_long),
+    ];
+    for (name, input) in cases {
+        let mut work = input.clone();
+        let mut got = Vec::new();
+        finish_line_intervals(&mut work, 3, &mut got);
+        let want = reference_finish_line_intervals(input, 3);
+        assert_eq!(pairs_bits(&got), pairs_bits(&want), "case={name}");
+    }
+
+    // Inline (<= INLINE_INTERVALS) and spilled (> INLINE_INTERVALS) allocating and cached paths.
+    let mut ts = TextSystem::default();
+    let style = TextStyle::new(14.5, 400.0).lh(23.0);
+    let long = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+    let bidi = "Hello مرحبا world שלום 1234567890 abcdefghij";
+    let mut cache = RangeBoxCache::default();
+    let (mut rects, mut scratch) = (Vec::new(), Vec::new());
+    for (pid, sample) in [long, bidi].into_iter().enumerate() {
+        let layout = ts.layout_rich(sample, &[], style, 1.0, None);
+        let n = sample.len();
+        for (a, b) in [(0, 0), (8, 3), (0, 6), (2, 10), (3, n.saturating_sub(2)), (0, n)] {
+            for pill in [false, true] {
+                range_boxes_into(&layout, a, b, pill, &mut rects, &mut scratch);
+                assert_eq!(pairs_bits(&range_boxes(&layout, a, b, pill)), pairs_bits(&rects));
+                range_boxes_unclamped_into(&layout, a, b, pill, &mut rects, &mut scratch);
+                assert_eq!(pairs_bits(&range_boxes_unclamped(&layout, a, b, pill)), pairs_bits(&rects));
+            }
+            assert_eq!(pairs_bits(&cache.range_boxes(&layout, pid, a, b)), pairs_bits(&range_boxes(&layout, a, b, false)));
+        }
+    }
 }
