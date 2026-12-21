@@ -266,7 +266,7 @@ impl RuntimeCore {
                 } else {
                     crate::el::Commit::Instant
                 },
-                preserve_scroll_slack: true, unprompted: !self.commit.layout_seen.is_empty() && self.layout_reads_moved_peek(),
+                preserve_scroll_slack: true, unprompted: self.commit.layout_seen.pending_unprompted_scroll_read || (!self.commit.layout_seen.is_empty() && self.layout_reads_moved_peek()),
                 ..Tx::default()
             };
             self.commit.dirty = false;

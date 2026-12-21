@@ -340,4 +340,57 @@ impl RuntimeCore {
             self.host.haptics.push_at(end_of_frame.haptics, now);
         }
     }
+
+    /// Flushes a pending scroll-triggered layout-read swap (from a `PoseOnly` rejection or a
+    /// deferred post-clamp / timer-substep follow-up) as an unprompted `CommitWhy::READ` commit
+    /// before `poll` or queued input handlers mutate app state on the new frame.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn flush_pending_unprompted_scroll_read_cold(
+        &mut self,
+        app: &mut dyn AppDriver,
+    ) {
+        self.commit.layout_seen.pending_unprompted_scroll_read = false;
+        if !self.layout_reads_moved() {
+            return;
+        }
+        self.count_layout_echo(true, false);
+        let follow_tx = Tx {
+            commit: if self.settled {
+                crate::el::Commit::SettleKeepScroll
+            } else {
+                crate::el::Commit::Unprompted
+            },
+            unprompted: true,
+            preserve_scroll_slack: true,
+            ..Tx::default()
+        };
+        let state_unchanged = !self.commit.dirty
+            && !self.commit.state_dirty
+            && !self.commit.relayout
+            && !self.scroll_tell_pending()
+            && self.commit.commits > 0;
+        self.commit.dirty = false;
+        self.commit.set_read_moved(true);
+        self.commit.set_state_unchanged(state_unchanged);
+        self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
+        {
+            let _motion = StageGuard::enter(FrameStage::Motion);
+            self.apply_keeps(app);
+            self.step_scroll(0.0);
+        }
+        let clamped = std::mem::take(&mut self.scroll.clamp_pending);
+        if clamped && !self.commit.virtuals.is_empty() && self.virtual_viewport_uncovered() {
+            self.commit_uncovered_virtual_scroll_cold(app);
+        }
+        self.scene.present();
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        self.commit.sync_scene_gauge(&self.scene);
+        if (clamped || self.scroll_offset_changed_for_reads())
+            && self.layout_feedback_open()
+            && self.layout_reads_moved_peek()
+        {
+            self.commit.layout_seen.pending_unprompted_scroll_read = true;
+        }
+    }
 }

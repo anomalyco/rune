@@ -95,13 +95,34 @@ impl RetentionPhase {
     #[doc(hidden)] pub scroll_read_recommitted_frame: Option<u64>,
     /// Fallback per-`frame_step` guard used only when `last_outer_frame_id() == 0`.
     #[doc(hidden)] pub scroll_read_recommitted: bool,
-    /// Order-independent hash of scroll viewport offsets at the last layout-read check or commit.
-    #[doc(hidden)] pub last_scroll_mix: Option<u64>,
+    /// Whether `last_scroll_offsets` currently holds a recorded snapshot (distinct from empty).
+    #[doc(hidden)] pub has_scroll_offsets: bool,
+    /// Exact sorted `(node_id, offset_bits, x_shift_bits)` snapshot recorded when layout reads
+    /// were last checked or committed; populated only while `!self.is_empty()`.
+    #[doc(hidden)] pub last_scroll_offsets: Vec<(u64, u64, u64)>,
+    /// Preserves unprompted commit semantics across a `PoseOnly` rejection or deferred
+    /// post-clamp / timer-substep follow-up frame.
+    #[doc(hidden)] pub pending_unprompted_scroll_read: bool,
 }
 
 impl LayoutSeen {
     #[doc(hidden)] pub fn is_empty(&self) -> bool {
         self.reads.is_empty()
+    }
+
+    /// Drops the cached scroll-offset snapshot and pending unprompted flag when no layout reads
+    /// remain, releasing any heap allocation once unused.
+    #[inline]
+    #[doc(hidden)] pub fn clear_scroll_offsets(&mut self) {
+        if self.has_scroll_offsets
+            || self.pending_unprompted_scroll_read
+            || self.last_scroll_offsets.capacity() > 0
+        {
+            self.has_scroll_offsets = false;
+            self.pending_unprompted_scroll_read = false;
+            self.last_scroll_offsets.clear();
+            self.last_scroll_offsets.shrink_to_fit();
+        }
     }
 }
 

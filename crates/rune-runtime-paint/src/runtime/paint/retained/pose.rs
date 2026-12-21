@@ -486,6 +486,7 @@ impl PaintRetainedPoseCoreExt for RuntimeCore {
             None
         };
         if !self.commit.layout_seen.is_empty() && self.layout_reads_moved_peek() {
+            self.commit.layout_seen.pending_unprompted_scroll_read = true;
             return Err(self.finish_pose_slide_reject(
                 wheel_step,
                 PoseRejectReason::OutsidePaintedCoverage,

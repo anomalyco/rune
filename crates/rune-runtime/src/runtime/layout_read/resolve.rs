@@ -275,7 +275,7 @@ impl RuntimeCore {
         }
         self.commit.layout_seen.reads = reads;
         if commit && seed { self.seed_checked(!changed); }
-        if commit && pass.is_none() { self.commit.layout_seen.last_scroll_mix = Some(self.scroll_offsets_mix()); }
+        if commit && pass.is_none() && !self.commit.layout_seen.is_empty() { self.record_scroll_offsets(); }
         changed
     }
 
@@ -284,7 +284,7 @@ impl RuntimeCore {
     /// last settled rect or placement when absent from `self.tree.nodes`, so switching back to a
     /// resident tab sees its cached rect in Pass 1 and settles in one pass unless it moved.
     #[doc(hidden)] pub fn refresh_layout_seen(&mut self) {
-        self.commit.layout_seen.last_scroll_mix = Some(self.scroll_offsets_mix());
+        if !self.commit.layout_seen.is_empty() { self.record_scroll_offsets(); }
         self.commit
             .layout_seen
             .flush_cold_if_env_changed(self.viewport, self.env.scale);
@@ -385,7 +385,7 @@ impl RuntimeCore {
     /// discarded immediately, so switching back to a resident tab settles in one pass.
     #[doc(hidden)] pub fn settle_layout_reads(&mut self, app: &dyn ViewDriver, mut measured: Measured, tx: &Tx) -> Measured {
         if measured.layout_reads.is_empty() {
-            self.commit.layout_seen.reads.clear();
+            self.commit.layout_seen.reads.clear(); self.commit.layout_seen.clear_scroll_offsets();
             if self.seed_unchecked() {
                 self.seed_checked(true);
             }
@@ -405,6 +405,7 @@ impl RuntimeCore {
             measured = without_layout_fallback(|| self.measure(app, tx));
         }
         if !settled { let full = measured.in_place_retained.is_none(); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } }
+        self.record_scroll_offsets();
         self.commit
             .layout_seen
             .finish_settle(self.viewport, self.env.scale);

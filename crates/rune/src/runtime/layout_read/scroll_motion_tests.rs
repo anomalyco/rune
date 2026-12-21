@@ -648,3 +648,312 @@ fn pose_only_wheel_ease_crossing_band_rejects_and_commits_on_full_frame() {
     assert!(!rt.core().scene.store().running());
     assert!(rt.core().scene.exiting().is_empty());
 }
+
+#[test]
+fn synchronized_horizontal_scroll_offsets_do_not_hash_collide() {
+    use rune_motion::NodeId;
+
+    // 1. Direct regression for the exact XOR/mix collision (IDs 2 and 4 both moving 184 -> 186),
+    //    plus verifying `layout_seen` releases its offset buffer when empty.
+    fn empty_view(_: &(), _: &mut Cx<()>) -> El {
+        el().size(100.0, 100.0)
+    }
+    let mut empty_rt = Runtime::new((), empty_view, (100.0, 100.0), Env::new(true, 1.0));
+    empty_rt.frame(0.0);
+    assert!(!empty_rt.core().commit.layout_seen.has_scroll_offsets);
+    assert_eq!(empty_rt.core().commit.layout_seen.last_scroll_offsets.capacity(), 0);
+
+    // 2. Real dual horizontal scrollports both moving 184 -> 186 simultaneously.
+    struct DualH {
+        band: Cell<usize>,
+        read_layout: bool,
+    }
+    fn dual_view(s: &DualH, cx: &mut Cx<DualH>) -> El {
+        let band = if s.read_layout {
+            cx.window_layout_with("c1", |r| ((-r[0]).max(0.0) / BAND_STEP).floor() as usize)
+                .unwrap_or(0)
+        } else {
+            0
+        };
+        s.band.set(band);
+        let mk = |sk: &'static str, ck: &'static str| {
+            col()
+                .key(sk)
+                .size(200.0, 80.0)
+                .items_start()
+                .scroll_x()
+                .child(el().key(ck).size(800.0, 80.0))
+        };
+        col()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(mk("h1", "c1"))
+            .child(mk("h2", "c2"))
+            .child(el().key(format!("band-{band}")).size(100.0, 20.0).fill(badge_color(band)))
+    }
+    let mut rt = Runtime::new(
+        DualH { band: Cell::new(0), read_layout: true },
+        dual_view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    // Direct exact-ID (2, 4) collision check on the snapshot helper.
+    {
+        let core = rt.core_mut();
+        let saved = std::mem::take(&mut core.scroll.scrolls);
+        let mut s2 = crate::runtime::ScrollState::default();
+        let mut s4 = crate::runtime::ScrollState::default();
+        s2.x.offset = 184.0;
+        s4.x.offset = 184.0;
+        core.scroll.scrolls.insert(NodeId(2), s2);
+        core.scroll.scrolls.insert(NodeId(4), s4);
+        core.record_scroll_offsets();
+        assert!(!core.scroll_offset_changed_for_reads());
+        core.scroll.scrolls.get_mut(&NodeId(2)).unwrap().x.offset = 186.0;
+        core.scroll.scrolls.get_mut(&NodeId(4)).unwrap().x.offset = 186.0;
+        assert!(
+            core.scroll_offset_changed_for_reads(),
+            "exact snapshot must detect synchronized IDs 2 and 4 moving 184 -> 186 without collision",
+        );
+        core.scroll.scrolls = saved;
+        core.record_scroll_offsets();
+    }
+
+    rt.update_if(|_, tx| {
+        tx.scroll_to_x("h1", 184.0);
+        tx.scroll_to_x("h2", 184.0);
+        false
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.band.get(), 0);
+    assert!(has_rect_fill(&rt, BAND_0_COLOR));
+
+    rt.update_if(|_, tx| {
+        tx.scroll_to_x("h1", 186.0);
+        tx.scroll_to_x("h2", 186.0);
+        false
+    });
+    let animating = rt.frame(DT);
+    assert!(!animating);
+    assert_eq!(rt.state.band.get(), 1, "synchronized 184 -> 186 horizontal jump must commit same frame");
+    assert!(has_rect_fill(&rt, BAND_1_COLOR) && !has_rect_fill(&rt, BAND_0_COLOR));
+    assert!(!rt.core_mut().layout_reads_moved());
+
+    // Dropping all layout reads clears and frees the snapshot buffer.
+    rt.update(|s, tx| {
+        s.read_layout = false;
+        tx.instant();
+    });
+    rt.frame(DT);
+    assert!(rt.core().commit.layout_seen.is_empty());
+    assert!(!rt.core().commit.layout_seen.has_scroll_offsets);
+    assert_eq!(rt.core().commit.layout_seen.last_scroll_offsets.capacity(), 0);
+}
+
+#[test]
+fn deferred_shrink_clamp_followup_with_coincident_click_commits_unprompted() {
+    const STEP: f32 = 100.0;
+    struct S {
+        band: Cell<usize>,
+        clicks: usize,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        let band = cx
+            .window_layout_with("content", |r| ((-r[1]).max(0.0) / STEP).floor() as usize)
+            .unwrap_or(0);
+        s.band.set(band);
+        let content_h = if band >= 2 { 250.0 } else { 1000.0 };
+        row()
+            .key("root")
+            .size(300.0, 200.0)
+            .child(
+                col()
+                    .key("scroll")
+                    .size(200.0, 200.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().key("content").w_full().h(content_h)),
+            )
+            .child(
+                col()
+                    .size(100.0, 200.0)
+                    .child(
+                        el().key("btn")
+                            .size(100.0, 40.0)
+                            .fill(NEUTRAL_COLOR)
+                            .on_press(|st: &mut S| st.clicks += 1),
+                    )
+                    .child(
+                        el().key(format!("band-{band}"))
+                            .size(100.0, 20.0)
+                            .fill(badge_color(band))
+                            .transition(Transition::opacity())
+                            .enter_in_instant(),
+                    ),
+            )
+    }
+
+    let mut rt =
+        Runtime::new(S { band: Cell::new(0), clicks: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    rt.update_if(|_, tx| {
+        tx.scroll_to_instant("scroll", 0.0, 194.0);
+        false
+    });
+    settle(&mut rt);
+    assert_eq!(rt.state.band.get(), 1);
+
+    rt.update_if(|_, tx| {
+        tx.animated();
+        tx.scroll_to_with("scroll", 0.0, 200.0, Spring::new(0.18, 0.0));
+        false
+    });
+    for _ in 0..60 {
+        let animating = rt.frame(DT);
+        if rt.state.band.get() == 2 {
+            assert!(animating);
+            assert!(rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+            break;
+        }
+    }
+    assert_eq!(rt.state.band.get(), 2);
+
+    // Coincident user click on the follow-up frame must still swap band 2 -> 0 unprompted.
+    rt.pointer_move(250.0, 20.0);
+    rt.pointer_down(250.0, 20.0);
+    rt.pointer_up(250.0, 20.0);
+    let animating_next = rt.frame(DT);
+    assert!(!animating_next && !rt.core().animating);
+    assert_eq!(rt.state.band.get(), 0);
+    assert_eq!(rt.state.clicks, 1);
+    assert!(!rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+    assert!(!rt.core().scene.store().running(), "deferred band swap must not animate enter_in_instant");
+    assert!(rt.core().scene.exiting().is_empty());
+    assert!(has_rect_fill(&rt, BAND_0_COLOR) && !has_rect_fill(&rt, BAND_2_COLOR));
+    assert!(!rt.core_mut().layout_reads_moved());
+}
+
+#[cfg(feature = "retained-paint")]
+#[test]
+fn pose_only_direct_wheel_reject_commits_unprompted_without_cause_and_with_click() {
+    use crate::{GesturePhase, WheelEvent};
+    use crate::present::{
+        PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
+    };
+
+    const BG: Color = Color { r: 0.07, g: 0.09, b: 0.12, a: 1.0 };
+    const CARD: Color = Color { r: 0.20, g: 0.25, b: 0.32, a: 1.0 };
+
+    struct DirectPose {
+        band: Cell<usize>,
+        clicks: usize,
+    }
+    fn view(s: &DirectPose, cx: &mut Cx<DirectPose>) -> El {
+        let band = cx
+            .window_layout_with("content", |r| ((-r[1]).max(0.0) / BAND_STEP).floor() as usize)
+            .unwrap_or(0);
+        s.band.set(band);
+        let spec = RetainedLayerSpec::new(RetainedLayerId(42)).with_scroll(ScrollConfig::vertical(
+            PopulatedRange::vertical(0.0, 800.0),
+            0.0,
+        ));
+        el().w_full()
+            .h_full()
+            .fill(BG)
+            .child(
+                col()
+                    .key("scroll")
+                    .absolute(0.0, 0.0)
+                    .size(200.0, 150.0)
+                    .scroll(ScrollSpec { stick_bottom: false })
+                    .child(el().key("content").w_full().h(800.0).fill(CARD))
+                    .retained_layer(spec),
+            )
+            .child(
+                el().key(format!("band-{band}"))
+                    .absolute(210.0, 10.0)
+                    .size(70.0, 20.0)
+                    .fill(badge_color(band))
+                    .transition(Transition::opacity())
+                    .enter_in_instant(),
+            )
+            .child(
+                el().key("btn")
+                    .absolute(210.0, 50.0)
+                    .size(70.0, 30.0)
+                    .fill(NEUTRAL_COLOR)
+                    .on_press(|st: &mut DirectPose| st.clicks += 1),
+            )
+    }
+
+    // Intentionally leave `motion_needs_cause == false`.
+    let mut rt = Runtime::new(
+        DirectPose { band: Cell::new(0), clicks: 0 },
+        view,
+        (300.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().frame.enable_trace_channels(true);
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    rt.update_if(|_, tx| {
+        tx.scroll_to_instant("scroll", 0.0, 180.0);
+        false
+    });
+    settle(&mut rt);
+    let _ = rt.present_arm_pose_headless([300, 200]).expect("arm at 180");
+
+    // 1. Direct precise wheel crossing 180 -> 190 rejected by PoseOnly (no wheel_step rollback).
+    rt.wheel_event(
+        WheelEvent::new(0.0, -10.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Moved)
+            .precise(true)
+            .notch(false),
+    );
+    assert_eq!(
+        rt.present_step_pose_headless([300, 200]).err(),
+        Some(PoseRejectReason::OutsidePaintedCoverage),
+    );
+    assert!(rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+    let _ = rt.core_mut().take_commit_kind();
+    let animating = rt.frame(DT);
+    assert!(!animating);
+    assert_eq!(rt.state.band.get(), 1);
+    assert_eq!(rt.core_mut().take_commit_kind(), Some("unprompted"));
+    assert!(!rt.core().scene.store().running(), "must snap unprompted even without motion_needs_cause");
+    assert!(rt.core().scene.exiting().is_empty());
+    assert!(has_rect_fill(&rt, BAND_1_COLOR) && !has_rect_fill(&rt, BAND_0_COLOR));
+
+    // 2. Re-arm at 190, reject 190 -> 180 with a coincident click on the fallback frame.
+    settle(&mut rt);
+    let _ = rt.present_arm_pose_headless([300, 200]).expect("re-arm at 190");
+    rt.wheel_event(
+        WheelEvent::new(0.0, 10.0)
+            .at(100.0, 80.0)
+            .phase(GesturePhase::Moved)
+            .precise(true)
+            .notch(false),
+    );
+    assert_eq!(
+        rt.present_step_pose_headless([300, 200]).err(),
+        Some(PoseRejectReason::OutsidePaintedCoverage),
+    );
+    assert!(rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+    rt.pointer_move(245.0, 65.0);
+    rt.pointer_down(245.0, 65.0);
+    rt.pointer_up(245.0, 65.0);
+    let animating = rt.frame(DT);
+    assert!(!animating);
+    assert_eq!(rt.state.band.get(), 0);
+    assert_eq!(rt.state.clicks, 1);
+    assert!(!rt.core().commit.layout_seen.pending_unprompted_scroll_read);
+    assert!(!rt.core().scene.store().running(), "coincident click must not animate deferred band swap");
+    assert!(rt.core().scene.exiting().is_empty());
+    assert!(has_rect_fill(&rt, BAND_0_COLOR) && !has_rect_fill(&rt, BAND_1_COLOR));
+}

@@ -7,6 +7,11 @@
 
 use super::*;
 
+#[inline]
+fn norm_f64_bits(v: f64) -> u64 {
+    if v == 0.0 { 0.0_f64.to_bits() } else { v.to_bits() }
+}
+
 impl RuntimeCore {
     #[cold]
     #[inline(never)]
@@ -230,30 +235,41 @@ impl RuntimeCore {
         }
     }
 
-    /// Order-independent hash of every viewport's vertical and horizontal scroll offset
-    /// (including `Flow` sign via `st.x.shift()`). Used to detect any offset change since the
-    /// last layout-read check or commit regardless of which scroll setter moved it.
+    /// Records an exact, sorted `(node_id, offset_bits, x_shift_bits)` snapshot of all scroll
+    /// viewports while `layout_seen` is non-empty (reusing capacity with zero steady-state
+    /// allocations). Clears and frees the buffer when no layout reads are registered.
     #[inline]
-    #[doc(hidden)] pub fn scroll_offsets_mix(&self) -> u64 {
-        const FX_K: u64 = 0x517c_c1b7_2722_0a95;
-        let step = |acc: u64, word: u64| (acc.rotate_left(5) ^ word).wrapping_mul(FX_K);
-        let mut mix = 0u64;
-        for (&id, st) in &self.scroll.scrolls {
-            let h = step(step(step(0, id.0), st.offset.to_bits()), st.x.shift().to_bits());
-            mix = mix.wrapping_add(h);
+    #[doc(hidden)] pub fn record_scroll_offsets(&mut self) {
+        if self.commit.layout_seen.is_empty() {
+            self.commit.layout_seen.clear_scroll_offsets();
+            return;
         }
-        mix
+        let out = &mut self.commit.layout_seen.last_scroll_offsets;
+        out.clear();
+        out.extend(self.scroll.scrolls.iter().map(|(&id, st)| {
+            (id.0, norm_f64_bits(st.offset), norm_f64_bits(st.x.shift()))
+        }));
+        out.sort_unstable_by_key(|&(id, _, _)| id);
+        self.commit.layout_seen.has_scroll_offsets = true;
     }
 
-    /// Whether any scroll viewport's offset differs from the hash recorded at the last
-    /// layout-read check or commit (covering glides, wheel eases, momentum, touch, snaps,
-    /// `scroll_to_bottom_instant`, reveal/stop/keep shifts, and shrink clamps).
+    /// Whether any scroll viewport was added, removed, or moved since the last exact snapshot
+    /// (covering glides, wheel eases, momentum, touch, snaps, `scroll_to_bottom_instant`,
+    /// reveal/stop/keep shifts, and shrink clamps) with zero collisions and zero allocations.
     #[inline]
-    pub(super) fn scroll_offset_changed_for_reads(&self) -> bool {
-        if self.scroll.scrolls.is_empty() {
-            return self.commit.layout_seen.last_scroll_mix.is_some_and(|m| m != 0);
+    #[doc(hidden)] pub fn scroll_offset_changed_for_reads(&self) -> bool {
+        if !self.commit.layout_seen.has_scroll_offsets {
+            return !self.scroll.scrolls.is_empty();
         }
-        self.commit.layout_seen.last_scroll_mix != Some(self.scroll_offsets_mix())
+        let last = &self.commit.layout_seen.last_scroll_offsets;
+        if self.scroll.scrolls.len() != last.len() {
+            return true;
+        }
+        last.iter().any(|&(id, y_bits, x_bits)| {
+            self.scroll.scrolls.get(&NodeId(id)).is_none_or(|st| {
+                norm_f64_bits(st.offset) != y_bits || norm_f64_bits(st.x.shift()) != x_bits
+            })
+        })
     }
 
     /// Non-mutating check run after `tell_scroll_offsets` in case a scroll-tell re-commit clamped
@@ -261,16 +277,19 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn scroll_reads_changed_after_tell_cold(&mut self) -> bool {
-        self.scroll_offset_changed_for_reads()
+        let pending = self.scroll_offset_changed_for_reads()
             && self.layout_feedback_open()
-            && self.layout_reads_moved_peek()
+            && self.layout_reads_moved_peek();
+        self.commit.layout_seen.pending_unprompted_scroll_read |= pending;
+        pending
     }
 
     /// Re-commits at most once per outer frame when post-commit scroll motion crossed a layout-read
     /// threshold (such as a quantized `window_layout_with` band), before `tell_scroll_offsets` and
     /// `paint::build`. Returns `true` when a follow-up frame must run to pick up a subsequent
     /// threshold crossing (a later timer substep sharing the same outer frame, or a post-commit
-    /// `step_scroll(0.0)` shrink clamp on non-virtual content).
+    /// `step_scroll(0.0)` shrink clamp on non-virtual content), setting
+    /// `pending_unprompted_scroll_read` so that follow-up remains unprompted even with `INPUT`.
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn recommit_after_scroll_reads_cold(
@@ -288,7 +307,9 @@ impl RuntimeCore {
             self.commit.layout_seen.scroll_read_recommitted
         };
         if already_recommitted {
-            return self.layout_feedback_open() && self.layout_reads_moved_peek();
+            let pending = self.layout_feedback_open() && self.layout_reads_moved_peek();
+            self.commit.layout_seen.pending_unprompted_scroll_read |= pending;
+            return pending;
         }
         if !self.layout_feedback_open()
             && frame_id != 0
@@ -300,6 +321,7 @@ impl RuntimeCore {
         if !self.layout_reads_moved() {
             return false;
         }
+        self.commit.layout_seen.pending_unprompted_scroll_read = false;
         if frame_id != 0 {
             self.commit.layout_seen.scroll_read_recommitted_frame = Some(frame_id);
         } else {
@@ -326,7 +348,6 @@ impl RuntimeCore {
         self.commit.set_state_unchanged(state_unchanged);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
-        let mix_after_commit = self.scroll_offsets_mix();
         self.apply_keeps(app);
         self.step_scroll(0.0);
         let clamped = std::mem::take(&mut self.scroll.clamp_pending);
@@ -336,8 +357,10 @@ impl RuntimeCore {
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         self.commit.sync_scene_gauge(&self.scene);
-        (clamped || self.scroll_offsets_mix() != mix_after_commit)
+        let pending = (clamped || self.scroll_offset_changed_for_reads())
             && self.layout_feedback_open()
-            && self.layout_reads_moved_peek()
+            && self.layout_reads_moved_peek();
+        self.commit.layout_seen.pending_unprompted_scroll_read |= pending;
+        pending
     }
 }

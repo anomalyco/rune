@@ -249,6 +249,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
                 "fn fire_frame_input_timers_cold(",
                 "fn release_pointer_for_popup_cold(",
                 "fn deliver_end_of_frame_requests_cold(",
+                "fn flush_pending_unprompted_scroll_read_cold(",
             ][..],
         ),
         ("frame/drain.rs", drain, &["fn run_action_queue_active("][..]),
