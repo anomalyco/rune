@@ -321,6 +321,7 @@ impl RuntimeCore {
         }
         self.commit.memo_reuse.scroll_overflow_gen = Some((self.tree.nodes_gen(), live_layout_gen));
         let any_loop = self.prune_detached_tables_from_summary(true, present_len);
+        self.commit.recent_virtuals.confirm_applied_drops(&self.commit.virtuals);
         self.sync_unmount_lifecycle_on_commit();
         self.sync_layer_paint_order(present_len, landed, layer_order_structurally_same);
         self.refresh_modal_index();

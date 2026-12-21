@@ -503,6 +503,7 @@ impl CommitState {
     #[inline]
     fn keep_memo_since(&mut self, since: u64, now_s: f64) {
         self.flush_dead_built_ids();
+        self.recent_virtuals.flush_dropped_rows(&self.virtuals, &mut self.memo);
         if self.memo.keep_since(since, now_s) { self.memo_reuse.prune_against(&self.memo, Some(&mut self.layout)); }
         self.memo_reuse.sync_tables_gauge();
     }

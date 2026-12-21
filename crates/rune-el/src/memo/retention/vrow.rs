@@ -60,12 +60,14 @@ impl VirtualRowColdBudget {
 
 /// Queued dropped `virtual_rows` tags for the active commit.
 ///
-/// Tracks exact distinct tags up to [`MAX_DROPPED_VIRTUAL_TAGS`], then transitions to
-/// [`Self::All`] so bulk removals still evict every cold (non-live) virtual-row memo in
-/// `keep_since` while keeping rows that stayed live (`e.pass >= since`) and tab/view
-/// (`e.virtual_row == 0`) memos intact.
+/// Tracks exact distinct tags up to [`MAX_DROPPED_VIRTUAL_TAGS`], an explicit survival set
+/// ([`Self::AllExcept`]) when an overflowed flush still fits within the tag cap, or [`Self::All`]
+/// so bulk removals still evict every cold (non-live) virtual-row memo in `keep_since` while
+/// keeping rows that stayed live (`e.pass >= since`) and tab/view (`e.virtual_row == 0`) memos
+/// intact.
 #[doc(hidden)] pub enum DroppedVirtualRows {
     Tags(rune_core::HashSet<u64>),
+    AllExcept(rune_core::HashSet<u64>),
     All,
 }
 
@@ -82,15 +84,38 @@ impl DroppedVirtualRows {
         if tag == 0 {
             return;
         }
-        if let Self::Tags(tags) = self {
-            if tags.contains(&tag) {
-                return;
+        match self {
+            Self::Tags(tags) => {
+                if tags.contains(&tag) {
+                    return;
+                }
+                if tags.len() < MAX_DROPPED_VIRTUAL_TAGS {
+                    tags.insert(tag);
+                } else {
+                    *self = Self::All;
+                }
             }
-            if tags.len() < MAX_DROPPED_VIRTUAL_TAGS {
-                tags.insert(tag);
-            } else {
-                *self = Self::All;
+            Self::AllExcept(keep) => {
+                keep.remove(&tag);
             }
+            Self::All => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn mark_all_except(&mut self, mut keep: rune_core::HashSet<u64>) {
+        match self {
+            Self::Tags(tags) => {
+                if !tags.is_empty() {
+                    keep.retain(|tag| !tags.contains(tag));
+                }
+                *self = if keep.is_empty() { Self::All } else { Self::AllExcept(keep) };
+            }
+            Self::AllExcept(existing) => {
+                keep.retain(|tag| existing.contains(tag));
+                *self = if keep.is_empty() { Self::All } else { Self::AllExcept(keep) };
+            }
+            Self::All => {}
         }
     }
 
@@ -108,6 +133,7 @@ impl DroppedVirtualRows {
     pub(super) fn contains(&self, tag: u64) -> bool {
         match self {
             Self::Tags(tags) => !tags.is_empty() && tags.contains(&tag),
+            Self::AllExcept(keep) => tag != 0 && !keep.contains(&tag),
             Self::All => true,
         }
     }
@@ -116,7 +142,7 @@ impl DroppedVirtualRows {
     pub(super) fn clear(&mut self) {
         match self {
             Self::Tags(tags) => tags.clear(),
-            Self::All => *self = Self::default(),
+            Self::AllExcept(_) | Self::All => *self = Self::default(),
         }
     }
 
@@ -129,14 +155,14 @@ impl DroppedVirtualRows {
                     tags.shrink_to(64);
                 }
             }
-            Self::All => *self = Self::default(),
+            Self::AllExcept(_) | Self::All => *self = Self::default(),
         }
     }
 
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
         match self {
-            Self::Tags(tags) => super::set_cap_bytes(tags),
+            Self::Tags(tags) | Self::AllExcept(tags) => super::set_cap_bytes(tags),
             Self::All => 0,
         }
     }
@@ -214,6 +240,14 @@ impl MemoCache {
     #[inline]
     #[doc(hidden)] pub fn note_dropped_virtual_rows_overflow(&mut self) {
         self.dropped_virtual_rows.mark_overflow();
+    }
+
+    /// Marks all cold virtual-row entries dropped for the active commit except those whose
+    /// `virtual_row_tag` appears in `keep` (preserving live rows on `e.pass >= since`, tab/view
+    /// entries with `e.virtual_row == 0`, and any tags already queued as dropped).
+    #[inline]
+    #[doc(hidden)] pub fn note_dropped_virtual_rows_except(&mut self, keep: rune_core::HashSet<u64>) {
+        self.dropped_virtual_rows.mark_all_except(keep);
     }
 
     /// Evicts oldest cold `virtual_rows` (`e.virtual_row != 0`) entries down to
@@ -357,5 +391,64 @@ impl MemoCache {
     });
     if !routed {
         fallback.note_dropped_virtual_rows_overflow();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn set_of(tags: &[u64]) -> rune_core::HashSet<u64> {
+        tags.iter().copied().collect()
+    }
+
+    #[test]
+    fn all_except_keeps_listed_tags_ignores_zero_and_resets_on_clear() {
+        let mut cache = MemoCache::default();
+        cache.note_dropped_virtual_rows_except(set_of(&[10, 20]));
+        assert!(!cache.dropped_virtual_rows.is_empty());
+        assert!(!cache.dropped_virtual_rows.contains(0));
+        assert!(!cache.dropped_virtual_rows.contains(10));
+        assert!(!cache.dropped_virtual_rows.contains(20));
+        assert!(cache.dropped_virtual_rows.contains(30));
+        assert!(cache.dropped_virtual_rows.heap_bytes() > 0);
+
+        cache.note_dropped_virtual_row(10);
+        assert!(cache.dropped_virtual_rows.contains(10));
+        assert!(!cache.dropped_virtual_rows.contains(20));
+
+        cache.dropped_virtual_rows.clear();
+        assert!(cache.dropped_virtual_rows.is_empty());
+        assert_eq!(cache.dropped_virtual_rows.heap_bytes(), 0);
+
+        cache.note_dropped_virtual_rows_except(set_of(&[40]));
+        cache.dropped_virtual_rows.clear_and_shrink();
+        assert!(cache.dropped_virtual_rows.is_empty());
+        assert_eq!(cache.dropped_virtual_rows.heap_bytes(), 0);
+    }
+
+    #[test]
+    fn all_except_merges_with_prior_drops_and_overflow() {
+        let mut from_tags = MemoCache::default();
+        from_tags.note_dropped_virtual_row(10);
+        from_tags.note_dropped_virtual_rows_except(set_of(&[10, 20]));
+        assert!(from_tags.dropped_virtual_rows.contains(10));
+        assert!(!from_tags.dropped_virtual_rows.contains(20));
+        assert!(from_tags.dropped_virtual_rows.contains(30));
+
+        from_tags.note_dropped_virtual_rows_except(set_of(&[20, 40]));
+        assert!(!from_tags.dropped_virtual_rows.contains(20));
+        assert!(from_tags.dropped_virtual_rows.contains(40));
+
+        let mut from_all = MemoCache::default();
+        from_all.note_dropped_virtual_rows_overflow();
+        from_all.note_dropped_virtual_rows_except(set_of(&[10]));
+        assert!(matches!(from_all.dropped_virtual_rows, DroppedVirtualRows::All));
+
+        let mut drained = MemoCache::default();
+        drained.note_dropped_virtual_row(10);
+        drained.note_dropped_virtual_rows_except(set_of(&[10]));
+        assert!(matches!(drained.dropped_virtual_rows, DroppedVirtualRows::All));
+        assert_eq!(drained.dropped_virtual_rows.heap_bytes(), 0);
     }
 }

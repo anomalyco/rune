@@ -398,7 +398,8 @@ pub(super) fn build_prefix_bootstrap(
 }
 
 /// Attempts the `O(drop_front + added + log N)` evicted-front append fast path, promoting
-/// `splice_undo` lazily and forwarding dropped virtual-row tags to `memo` only after validation.
+/// `splice_undo` lazily and staging dropped virtual-row keys in `recent_virtuals` only after
+/// validation.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_evict_append(
     v: &mut VirtualList,
@@ -411,7 +412,7 @@ pub(super) fn try_evict_append(
     committing: bool,
     anchor_offset: Option<f64>,
     splice_undo: &mut Option<retained::VirtualSpliceCheckpoint>,
-    memo: &mut crate::memo::MemoCache,
+    recent_virtuals: &mut parked_virtuals::RecentVirtuals,
 ) -> Option<Option<(RowKey, f64)>> {
     let has_height_callbacks =
         el.cold.virtual_row_heights.is_some() || el.cold.virtual_row_estimates.is_some();
@@ -431,11 +432,8 @@ pub(super) fn try_evict_append(
         |dropped_key| {
             if committing {
                 match dropped_key {
-                    Some(key) => crate::memo::note_dropped_virtual_row_active(
-                        memo,
-                        crate::memo::virtual_row_tag(path, key),
-                    ),
-                    None => crate::memo::note_dropped_virtual_rows_overflow_active(memo),
+                    Some(key) => recent_virtuals.note_dropped_row(path, key),
+                    None => recent_virtuals.note_dropped_rows_overflow(path),
                 }
             }
         },

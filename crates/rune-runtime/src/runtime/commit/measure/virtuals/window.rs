@@ -125,12 +125,12 @@ impl Measurement<'_> {
         if let Some(undo) = self.splice_undo.as_mut() { undo.promote_full(path, v); }
         let mut mid_keys = v.take_splice_mid_keys();
         input.rows.collect_keys_range_into(state, prefix..new_hi, &mut mid_keys);
-        let (memo, committing) = (&mut *self.memo, self.committing);
+        let (recent_virtuals, committing) = (&mut *self.recent_virtuals, self.committing);
         let res = v.try_splice_rekey_with_buf(
             prefix..old_hi, &mut mid_keys, self.commits, input.anchor_offset, skip_anchor_on_reorder,
             |dropped_key| {
                 if committing {
-                    crate::memo::note_dropped_virtual_row_active(memo, crate::memo::virtual_row_tag(path, dropped_key));
+                    recent_virtuals.note_dropped_row(path, dropped_key);
                 }
             },
         );
@@ -409,7 +409,7 @@ impl Measurement<'_> {
             .filter(|_| can_evict_append && prefix_extended.is_none() && appended.is_none())
             .and_then(|rows| prefix::try_evict_append(
                 v, path, el, rows, state, evicted_delta?, self.commits, self.committing,
-                anchor_offset, &mut self.splice_undo, &mut *self.memo,
+                anchor_offset, &mut self.splice_undo, &mut *self.recent_virtuals,
             ));
         let appended_from = appended.as_ref().map(|_| prev_len);
         let (spliced, prefetched_last, prepended) = if !same
