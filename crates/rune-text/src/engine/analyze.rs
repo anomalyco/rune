@@ -659,7 +659,7 @@ fn push_unicode_info(out: &mut Vec<CharInfo>, ch: char, is_g: bool, is_w: bool, 
     if is_w { flags |= F_WORD_BOUNDARY; }
     if is_sw { flags |= F_SOFT_WRAP; }
     if gc == GeneralCategory::Control { flags |= F_CONTROL; }
-    if contributes_to_shaping(gc, script) { flags |= F_CONTRIBUTES; }
+    if contributes_to_shaping(gc, script, gcb) { flags |= F_CONTRIBUTES; }
     if should_force_normalize(ch, gcb, is_vs) { flags |= F_FORCE_NORM; }
     if is_emoji_pres { flags |= F_EMOJI_PRES; }
     if is_vs { flags |= F_VAR_SEL; }

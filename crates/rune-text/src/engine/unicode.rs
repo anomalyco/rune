@@ -223,18 +223,29 @@ pub const fn is_cjk_common_char(ch: char, script: UnicodeScript) -> bool {
     crate::fonts::script_fonts::is_cjk_common_char(ch, script)
 }
 
-/// Whether a character contributes to font coverage / shaping (matching `parley_engine`).
+/// Whether a character contributes to font coverage / shaping.
+///
+/// Visible prepended `Cf` controls (`UAX #29` `Prepend`, including `U+06DD`, `U+0605`, and
+/// `U+08E2`) and Mongolian's format separator (`U+180E`) vote in font `cmap` coverage; invisible
+/// bidi and zero-width `Cf` controls (such as `U+061C`, `U+200B`, `U+2066`, `U+2069`) do not.
 #[inline]
-pub const fn contributes_to_shaping(gc: GeneralCategory, script: UnicodeScript) -> bool {
-    !matches!(
-        gc,
-        GeneralCategory::Format
-            | GeneralCategory::Control
-            | GeneralCategory::LineSeparator
-            | GeneralCategory::ParagraphSeparator
-            | GeneralCategory::Surrogate
-            | GeneralCategory::Unassigned
-    ) || matches!(script, UnicodeScript::Arabic | UnicodeScript::Syriac | UnicodeScript::Mongolian)
+pub const fn contributes_to_shaping(
+    gc: GeneralCategory,
+    script: UnicodeScript,
+    gcb: GraphemeClusterBreak,
+) -> bool {
+    match gc {
+        GeneralCategory::Format => {
+            matches!(gcb, GraphemeClusterBreak::Prepend)
+                || matches!(script, UnicodeScript::Mongolian)
+        }
+        GeneralCategory::Control
+        | GeneralCategory::LineSeparator
+        | GeneralCategory::ParagraphSeparator
+        | GeneralCategory::Surrogate
+        | GeneralCategory::Unassigned => false,
+        _ => true,
+    }
 }
 
 /// Whether a character should prefer composed normalization during cluster coverage matching.
