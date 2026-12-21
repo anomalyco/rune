@@ -7,6 +7,7 @@ use rune_wayland::protocol::wl_pointer::AxisSource;
 
 use crate::dpi::PhysicalPosition;
 use crate::event::{MouseButton, MouseScrollDelta, MouseScrollSource, TouchPhase};
+use crate::keyboard::ModifiersState;
 use crate::window::WindowId;
 
 use super::super::shm::checked_shm_layout;
@@ -16,7 +17,10 @@ use super::super::state::reset_pinch_for_window;
 use super::axis::{AxisFrame, PendingAxisFrame, translate_axis_frame};
 #[cfg(feature = "wayland-full")]
 use super::gestures::{PinchGestureData, PinchState};
-use super::keyboard::{evdev_to_xkb_keycode, should_clear_keyboard_focus};
+use super::keyboard::{
+    enter_modifiers_update, evdev_to_xkb_keycode, keymap_modifiers_update,
+    should_clear_keyboard_focus,
+};
 use super::pointer::{should_clear_pointer_surface, wayland_button_to_mouse};
 
 #[test]
@@ -206,4 +210,32 @@ fn wayland_button_to_mouse_maps_side_extra_back_and_forward() {
     assert_eq!(wayland_button_to_mouse(0x115), MouseButton::Forward);
     assert_eq!(wayland_button_to_mouse(0x116), MouseButton::Back);
     assert_eq!(wayland_button_to_mouse(0x117), MouseButton::Other(0x117));
+}
+
+#[test]
+fn keyboard_modifier_sync_across_leave_enter_and_keymap_reload() {
+    let empty = ModifiersState::empty();
+    let ctrl = ModifiersState::CONTROL;
+
+    // Leave clears cached modifiers; re-entering while XKB still holds Ctrl re-emits Ctrl.
+    let mut cached = empty;
+    let mut pending = false;
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
+    assert_eq!(cached, ctrl);
+    assert!(!pending);
+
+    // Re-entering with matching empty modifiers emits nothing.
+    cached = empty;
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, empty), None);
+
+    // Keymap reload while focused emits only when effective modifiers actually change.
+    cached = ModifiersState::ALT_GRAPH;
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, empty, true), Some(empty));
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, empty, true), None);
+
+    // Keymap reload while unfocused marks pending; subsequent Enter delivers the updated state.
+    assert_eq!(keymap_modifiers_update(&mut cached, &mut pending, ctrl, false), None);
+    assert!(pending);
+    assert_eq!(enter_modifiers_update(&mut cached, &mut pending, ctrl), Some(ctrl));
+    assert!(!pending);
 }

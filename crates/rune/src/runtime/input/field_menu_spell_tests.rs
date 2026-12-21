@@ -87,6 +87,7 @@ fn pick_cached_suggestion(rt: &mut Runtime<State>, path: &str) {
         toggle: None,
         languages: None,
         custom_pick: None,
+        copy_text: None,
     };
     let (core, mut app) = rt.split_mut();
     let mut tx = core.transaction(&app);

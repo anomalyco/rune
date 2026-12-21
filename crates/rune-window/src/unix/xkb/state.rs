@@ -205,6 +205,13 @@ impl XkbState {
         unsafe { (xkbh().xkb_state_serialize_mods)(self.state.as_ptr(), components) }
     }
 
+    /// Serializes the layout index matching `components`.
+    #[cfg(any(feature = "wayland", feature = "wayland-core"))]
+    pub(crate) fn serialize_layout(&self, components: xkb_state_component) -> u32 {
+        // SAFETY: `self.state` is a live `xkb_state`.
+        unsafe { (xkbh().xkb_state_serialize_layout)(self.state.as_ptr(), components) }
+    }
+
     /// Returns whether modifier `name` is active in `components`.
     pub fn mod_name_is_active(&self, name: &CStr, components: xkb_state_component) -> bool {
         // SAFETY: `self.state` is live and `name` is NUL-terminated.

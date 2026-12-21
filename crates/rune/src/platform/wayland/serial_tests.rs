@@ -277,6 +277,14 @@ fn serial_wire_tracks_guards_and_records_serials_without_foreign_queue() {
         super::wire::latest_input(display_ptr),
         Some(CapturedSerial { seat: 1, serial: 888, kind: InputKind::Keyboard }),
     );
+    super::wire::test_record_event(
+        display_ptr,
+        SerialEvent::KeyboardKey { seat: 1, serial: 889, pressed: false },
+    );
+    assert_eq!(
+        super::wire::latest_selection(display_ptr),
+        Some(CapturedSerial { seat: 1, serial: 888, kind: InputKind::Keyboard }),
+    );
 
     // Serial tracking never arms wake_on_wayland_read on its own.
     let mut wake_state = wayland_wake::State::default();
@@ -286,4 +294,40 @@ fn serial_wire_tracks_guards_and_records_serials_without_foreign_queue() {
 
     drop(guard);
     assert!(!super::wire::has_listeners());
+}
+
+#[test]
+fn latest_selection_prefers_press_over_release_and_clears_on_leave_or_destroy() {
+    let mut s = SerialState::default();
+    step(&mut s, SerialEvent::Capabilities { seat: 1, pointer: true, touch: true, keyboard: true });
+    step(&mut s, SerialEvent::PointerEnter { seat: 1, surface: 10 });
+
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 50, pressed: false });
+    assert_eq!(s.latest_selection(), Some(CapturedSerial { seat: 1, serial: 50, kind: InputKind::Pointer }));
+
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 100, pressed: true });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 101, pressed: false });
+    assert_eq!(s.latest_selection(), Some(CapturedSerial { seat: 1, serial: 100, kind: InputKind::Pointer }));
+    assert_eq!(s.latest_input(), Some(CapturedSerial { seat: 1, serial: 101, kind: InputKind::Pointer }));
+
+    step(&mut s, SerialEvent::KeyboardEnter { seat: 1, surface: 10 });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 200, pressed: true });
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 201, pressed: false });
+    assert_eq!(s.latest_selection(), Some(CapturedSerial { seat: 1, serial: 200, kind: InputKind::Keyboard }));
+    assert_eq!(s.latest_input(), Some(CapturedSerial { seat: 1, serial: 201, kind: InputKind::Keyboard }));
+
+    step(&mut s, SerialEvent::TouchDown { seat: 1, surface: 10, id: 0, serial: 300 });
+    step(&mut s, SerialEvent::TouchUp { seat: 1, id: 0 });
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 301, pressed: false });
+    assert_eq!(s.latest_selection(), Some(CapturedSerial { seat: 1, serial: 300, kind: InputKind::Touch }));
+
+    step(&mut s, SerialEvent::PointerButton { seat: 1, serial: 400, pressed: true });
+    assert_eq!(s.latest_selection(), Some(CapturedSerial { seat: 1, serial: 400, kind: InputKind::Pointer }));
+
+    step(&mut s, SerialEvent::PointerLeave { seat: 1, surface: 10 });
+    assert_eq!(s.latest_selection(), None);
+
+    step(&mut s, SerialEvent::KeyboardKey { seat: 1, serial: 500, pressed: true });
+    step(&mut s, SerialEvent::SurfaceDestroyed { surface: 10 });
+    assert_eq!(s.latest_selection(), None);
 }

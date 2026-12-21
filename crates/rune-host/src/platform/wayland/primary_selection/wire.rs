@@ -42,7 +42,7 @@ use crate::platform::wayland::pipe::ReadOutcome;
 use crate::platform::wayland::pipe::unix::{ActiveReader, CancelToken, make_pipe};
 use crate::platform::wayland::pipe_write::PIPE_WRITE_TIMEOUT;
 use crate::platform::wayland::pipe_write::unix::ActiveWriter;
-use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input};
+use crate::platform::wayland::serial::wire::{SerialGuard, attach as attach_serial, latest_input, latest_selection};
 
 mod lazy;
 #[doc(hidden)] pub use lazy::{ClaimDispatch, provide, take_wanted, try_claim};

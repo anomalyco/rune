@@ -39,13 +39,24 @@ fn is_one_char(s: &str) -> bool {
     chars.next().is_some() && chars.next().is_none()
 }
 
-/// Rewrites a non-ASCII command chord (`Ctrl+М`, `Ctrl+Ö`) to the US character at `physical`,
-/// matching Windows, Linux and web shortcut conventions.
+/// Rewrites a non-ASCII command chord (single-scalar like `Ctrl+М` / `Ctrl+Ö` or multi-scalar
+/// non-ASCII text under `mods.cmd`) to the US character at `physical`, matching Windows, Linux
+/// and web shortcut conventions while leaving Windows AltGr (`Ctrl+Alt`) text intact.
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
-fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
-    if let Key::Command(c) = ev.key
-        && !c.is_ascii()
-        && let winit::keyboard::PhysicalKey::Code(code) = physical
+fn remap_non_ascii_command(windows: bool, ev: &mut KeyEvent, physical: PhysicalKey) {
+    let remap = match &ev.key {
+        Key::Command(c) => !c.is_ascii(),
+        Key::Text(s) => {
+            ev.mods.cmd
+                && !(windows && ev.mods.ctrl && ev.mods.alt)
+                && !s.is_empty()
+                && !s.is_ascii()
+                && !s.chars().any(char::is_control)
+        }
+        _ => false,
+    };
+    if remap
+        && let PhysicalKey::Code(code) = physical
         && let Some(us) = rune_el::shortcuts::us_char(code)
     {
         ev.key = Key::Command(us);
@@ -71,8 +82,19 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
     m: ModifiersState,
     mods: Mods,
 ) -> Option<KeyEvent> {
+    map_key_event_for_platform(cfg!(target_os = "windows"), cfg!(target_os = "macos"), event, m, mods)
+}
+
+#[cfg(not(any(target_os = "ios", target_os = "android")))]
+fn map_key_event_for_platform(
+    windows: bool,
+    macos: bool,
+    event: &winit::event::KeyEvent,
+    m: ModifiersState,
+    mods: Mods,
+) -> Option<KeyEvent> {
     let mut ev = map_parts_with_mods(
-        cfg!(target_os = "windows"),
+        windows,
         event.physical_key,
         &event.logical_key,
         typed_text(event),
@@ -80,8 +102,8 @@ fn remap_non_ascii_command(ev: &mut KeyEvent, physical: PhysicalKey) {
         m.super_key(),
     )
     .or_else(|| unidentified_with_mods(event, mods))?;
-    if !cfg!(target_os = "macos") {
-        remap_non_ascii_command(&mut ev, event.physical_key);
+    if !macos {
+        remap_non_ascii_command(windows, &mut ev, event.physical_key);
     }
     Some(ev)
 }
@@ -91,11 +113,21 @@ fn unidentified_with_mods(event: &winit::event::KeyEvent, mods: Mods) -> Option<
     let WKey::Unidentified(_) = event.logical_key else { return None };
     // Ctrl+Pause is Break, which Windows names `VK_CANCEL` and winit leaves unnamed: it arrives as
     // Ctrl+Pause, so a terminal can send Ctrl+Break.
-    if event.physical_key == winit::keyboard::PhysicalKey::Code(winit::keyboard::KeyCode::Pause) {
+    if event.physical_key == PhysicalKey::Code(winit::keyboard::KeyCode::Pause) {
         return Some(KeyEvent { key: Key::Pause, mods });
     }
     if !(mods.cmd || mods.ctrl) { return None; }
     let c = key_base_from(event, key_without_modifiers_ref(event), mods)
+        .or_else(|| {
+            if cfg!(not(target_arch = "wasm32"))
+                && mods.cmd
+                && let PhysicalKey::Code(code) = event.physical_key
+            {
+                rune_el::shortcuts::us_char(code)
+            } else {
+                None
+            }
+        })
         .filter(|c| !c.is_control() && *c != ' ')?;
     let key = if mods.cmd { Key::Command(c.to_ascii_lowercase()) } else { Key::Text(c.to_string()) };
     Some(KeyEvent { key, mods })
@@ -316,7 +348,7 @@ use rune_el::runtime_pods::window::web_char_base;
     let mods = crate::input::key_table::web_mods(shift, ctrl, alt, meta);
     let mut ev = map_parts_with_mods(false, physical, logical, text, mods, meta);
     if let Some(ev) = &mut ev {
-        remap_non_ascii_command(ev, physical);
+        remap_non_ascii_command(false, ev, physical);
     }
     (ev, web_key_base(logical, mods))
 }
@@ -401,5 +433,84 @@ mod tests {
     fn text_with_no_key_is_only_special_on_windows() {
         let m = ModifiersState::CONTROL;
         assert_eq!(map_parts(false, NO_KEY, &ch("a"), Some("a"), m), map_key(&ch("a"), m));
+    }
+
+    #[test]
+    fn non_ascii_multi_scalar_and_unidentified_command_chords_remap_and_preserve_altgr() {
+        use winit::event::ElementState;
+        use winit::keyboard::{KeyCode, KeyLocation, NativeKey};
+
+        let make = |code: KeyCode, logical: WKey, unmod: WKey| winit::event::KeyEvent {
+            physical_key: PhysicalKey::Code(code),
+            logical_key: logical,
+            text: None,
+            location: KeyLocation::Standard,
+            state: ElementState::Pressed,
+            repeat: false,
+            text_with_all_modifiers: None,
+            key_without_modifiers: unmod,
+        };
+        let unid = WKey::Unidentified(NativeKey::Unidentified);
+        let ctrl = Mods { ctrl: true, cmd: true, ..Mods::default() };
+        let altgr = Mods { ctrl: true, alt: true, cmd: true, ..Mods::default() };
+        let none = Mods::default();
+
+        // Linux: Russian single-scalar, multi-scalar non-ASCII, and Unidentified map to Command('c').
+        for logical in [ch("с"), ch("\u{0441}\u{0301}"), ch("\u{0644}\u{0627}"), ch("\u{0915}\u{094d}\u{0937}"), unid.clone()] {
+            let ev = make(KeyCode::KeyC, logical.clone(), unid.clone());
+            assert_eq!(
+                map_key_event_for_platform(false, false, &ev, ModifiersState::CONTROL, ctrl).map(|e| e.key.clone()),
+                Some(Key::Command('c')),
+                "linux Ctrl+KeyC for {logical:?}",
+            );
+        }
+        // Unidentified with a non-ASCII or Latin unmodified base resolves via base then non-ASCII remap.
+        assert_eq!(
+            map_key_event_for_platform(false, false, &make(KeyCode::KeyC, unid.clone(), ch("с")), ModifiersState::CONTROL, ctrl).map(|e| e.key.clone()),
+            Some(Key::Command('c')),
+        );
+        assert_eq!(
+            map_key_event_for_platform(false, false, &make(KeyCode::KeyQ, unid.clone(), ch("a")), ModifiersState::CONTROL, ctrl).map(|e| e.key.clone()),
+            Some(Key::Command('a')),
+        );
+        // Plain multi-scalar non-ASCII text and Ctrl+Space stay untouched; Ctrl+Unidentified Space drops.
+        assert_eq!(
+            map_key_event_for_platform(false, false, &make(KeyCode::KeyC, ch("\u{0441}\u{0301}"), unid.clone()), ModifiersState::empty(), none).map(|e| e.key.clone()),
+            Some(Key::Text("\u{0441}\u{0301}".into())),
+        );
+        assert_eq!(
+            map_key_event_for_platform(false, false, &make(KeyCode::Space, ch(" "), unid.clone()), ModifiersState::CONTROL, ctrl).map(|e| e.key.clone()),
+            Some(Key::Text(" ".into())),
+        );
+        assert_eq!(
+            map_key_event_for_platform(false, false, &make(KeyCode::Space, unid.clone(), unid.clone()), ModifiersState::CONTROL, ctrl),
+            None,
+        );
+
+        // Windows AltGr (Ctrl+Alt) preserves typed characters (ASCII, non-ASCII, and multi-scalar).
+        let altgr_m = ModifiersState::CONTROL | ModifiersState::ALT;
+        for (code, text) in [(KeyCode::KeyQ, "@"), (KeyCode::KeyE, "€"), (KeyCode::KeyC, "\u{0441}\u{0301}")] {
+            assert_eq!(
+                map_key_event_for_platform(true, false, &make(code, ch(text), unid.clone()), altgr_m, altgr).map(|e| e.key.clone()),
+                Some(Key::Text(text.into())),
+                "windows AltGr+{text}",
+            );
+        }
+        // Windows Ctrl+Alt+B producing Unidentified (no AltGr glyph) still maps to Command('b').
+        assert_eq!(
+            map_key_event_for_platform(true, false, &make(KeyCode::KeyB, unid.clone(), ch("b")), altgr_m, altgr).map(|e| e.key.clone()),
+            Some(Key::Command('b')),
+        );
+        // Linux AltGr (no Ctrl/cmd) does not trigger command remap.
+        assert_eq!(
+            map_key_event_for_platform(false, false, &make(KeyCode::KeyE, ch("€"), unid.clone()), ModifiersState::ALT_GRAPH, none).map(|e| e.key.clone()),
+            Some(Key::Text("€".into())),
+        );
+        // macOS skips non-ASCII command remapping.
+        let cmd = Mods { logo: true, cmd: true, ..Mods::default() };
+        assert_eq!(
+            map_key_event_for_platform(false, true, &make(KeyCode::KeyC, ch("с"), ch("с")), ModifiersState::SUPER, cmd).map(|e| e.key.clone()),
+            Some(Key::Command('с')),
+        );
     }
 }

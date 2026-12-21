@@ -895,3 +895,103 @@ fn in_window_popup_menus_enables_on_field_menu_on_native_platforms_without_test_
         assert!(rt.popup_menu().is_some());
     }
 }
+
+#[test]
+fn unmounted_field_menu_copies_snapshot_skips_secure_and_ignores_cut() {
+    struct S {
+        show: bool,
+        secure: bool,
+        modal: bool,
+        url: TextEdit,
+        other: TextEdit,
+        menu: Option<FieldMenuRequest>,
+    }
+    fn v(s: &S, _: &mut Cx<S>) -> El {
+        let mut root = col().size(400.0, 200.0);
+        if s.show {
+            let mut f = text_input(&s.url, TextStyle::new(14.0, 400.0))
+                .key("url").on_edit(|s: &mut S| &mut s.url).size(240.0, 32.0);
+            if s.secure { f = f.secure(); }
+            root = root.child(f);
+        }
+        root = root.child(
+            text_input(&s.other, TextStyle::new(14.0, 400.0))
+                .key("other").on_edit(|s: &mut S| &mut s.other).size(240.0, 32.0),
+        );
+        if s.modal && s.menu.is_some() {
+            root = root.child(el().key("m").size(100.0, 60.0).modal_tx(true, |s: &mut S, tx: &mut Tx| {
+                s.menu = None;
+                tx.resolve_field_menu(None);
+            }));
+        }
+        root
+    }
+    let init = || {
+        let mut url = TextEdit::new("https://example.com");
+        url.focused = true;
+        url.set_selection(0, "https://example.com".len());
+        let mut other = TextEdit::new("keep-me");
+        other.set_selection(0, "keep-me".len());
+        S { show: true, secure: false, modal: false, url, other, menu: None }
+    };
+    let board = crate::clipboard::memory();
+    let mut rt = App::new(AppSpec::new("fm-unmount", (400.0, 200.0), init, v))
+        .on_field_menu(|s: &mut S, req: FieldMenuRequest, _| s.menu = Some(req))
+        .headless_runtime((400.0, 200.0), Env::new(true, 1.0));
+    rt.core_mut().host.force_field_menu_fallback = true;
+    rt.use_clipboard(&board);
+    rt.frame(0.0);
+
+    // 1. Non-modal: unmount field while menu is open -> Copy writes snapshotted URL even if another field focuses.
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    rt.update(|s, _| { s.show = false; s.other.focused = true; });
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.menu = None; tx.resolve_field_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("https://example.com"));
+    assert!(rt.core().host.field_menu_fallback.is_none());
+
+    // 2. Modal: unmount field and close modal together -> deferred Copy still writes snapshotted URL.
+    rt.update(|s, _| {
+        s.show = true; s.modal = true; s.url = TextEdit::new("https://rune.dev");
+        s.url.focused = true; s.url.set_selection(0, "https://rune.dev".len());
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert!(rt.core().active_modal().is_some());
+    rt.update(|s, tx| { s.show = false; s.menu = None; tx.resolve_field_menu(Some("copy")); });
+    rt.frame(0.0);
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("https://rune.dev"));
+
+    // 3. Cut on unmounted field is a no-op and does not mutate the newly focused field or clipboard.
+    rt.update(|s, _| { s.show = true; s.modal = false; s.url.focused = true; });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    rt.update(|s, _| { s.show = false; s.other.focused = true; });
+    rt.frame(0.0);
+    rt.update(|s, tx| { s.menu = None; tx.resolve_field_menu(Some("cut")); });
+    rt.frame(0.0);
+    assert_eq!(rt.state.url.text, "https://rune.dev");
+    assert_eq!(rt.state.other.text, "keep-me");
+    assert_eq!(board.content().as_ref().map(|c| c.text()), Some("https://rune.dev"));
+
+    // 4. Secure field never snapshots copy_text.
+    rt.update(|s, _| {
+        s.show = true; s.secure = true; s.url = TextEdit::new("s3cr3t");
+        s.url.focused = true; s.url.set_selection(0, 6);
+    });
+    rt.frame(0.0);
+    rt.key(KeyEvent::from(Key::ContextMenu));
+    rt.frame(0.0);
+    assert_eq!(rt.core().host.field_menu_fallback.as_ref().unwrap().field.copy_text, None);
+    let pending = rt.core_mut().host.field_menu_fallback.take().unwrap();
+    rt.update(|s, _| { s.show = false; s.other.focused = true; });
+    rt.frame(0.0);
+    let (core, mut app) = rt.split_mut();
+    let mut tx = core.transaction(&app);
+    core.field_menu_pick(&mut app, pending.field, "copy", &mut tx);
+    assert!(!tx.has_pending_copy());
+}

@@ -236,7 +236,7 @@ fn has_data_control(display_ptr: usize) -> Option<bool> {
                 controller.mark_dead_and_abandon_clipboard(true);
                 continue;
             }
-            let Some(input) = serial::wire::latest_input(controller.display_ptr) else {
+            let Some(input) = serial::wire::latest_selection(controller.display_ptr) else {
                 continue;
             };
             if controller.state.manager.is_none() || !controller.state.seats.contains_key(&input.seat) {
@@ -757,7 +757,7 @@ impl Controller {
 
     /// Owns the selection on the seat of the latest input, whose serial the compositor asks for.
     fn write_clipboard(&mut self, offer: ClipboardOffer, secret: bool) -> Result<(), String> {
-        let input = serial::wire::latest_input(self.display_ptr);
+        let input = serial::wire::latest_selection(self.display_ptr);
         let Some(input) = input.filter(|_| self.state.manager.is_some()) else {
             offer.fire_lost();
             return Err("no Wayland input to own the clipboard with yet".into());
