@@ -778,3 +778,73 @@ fn chunked_labelled_pills_and_unicode_leading_lines_preserve_word_starts() {
     assert_eq!(gl[2].word_starts, vec![0]);
     assert_eq!(gl[3].word_starts, vec![1]);
 }
+
+#[test]
+fn lang_split_of_over_255_char_line_preserves_labelled_pill_word_starts() {
+    use crate::{InlineImage, Pixels, TextStyle};
+
+    const INTER: &[u8] = include_bytes!("../../../assets/Inter-Regular.ttf");
+    const PLEX: &[u8] = include_bytes!("../../../assets/IBMPlexMono-Regular.ttf");
+    let _fonts = crate::text::with_fonts(&[INTER, PLEX], ("Inter", "IBM Plex Mono"));
+
+    fn runs_for<'a>(tree: &'a rune_a11y::TreeUpdate, key: &str) -> Vec<&'a rune_a11y::Node> {
+        let (_, owner) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some(key)).unwrap();
+        owner
+            .children()
+            .iter()
+            .filter_map(|cid| tree.nodes.iter().find(|(id, _)| id == cid).map(|(_, n)| n))
+            .filter(|n| n.role() == Role::TextRun)
+            .collect()
+    }
+
+    struct State {
+        adj: String,
+        edge: String,
+    }
+    let adj = format!("{} a  b {}", "x".repeat(199), "y".repeat(66));
+    let edge = format!("{}   b {}", "x".repeat(199), "y".repeat(66));
+    let mut rt = Runtime::with_text(
+        State { adj, edge },
+        |s: &State, _: &mut Cx<State>| {
+            col()
+                .size(8000.0, 200.0)
+                .child(
+                    text(s.adj.as_str())
+                        .key("adj")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .span_lang(0..200, "fr")
+                        .inline_image(201..202, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("icon")),
+                )
+                .child(
+                    text(s.edge.as_str())
+                        .key("edge")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .span_lang(0..200, "fr")
+                        .inline_image(200..201, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("icon")),
+                )
+        },
+        (8000.0, 200.0),
+        Env::new(true, 1.0),
+        crate::text::TextSystem::new(&[INTER, PLEX], ("Inter", "IBM Plex Mono")),
+    );
+    rt.a11y_activate("Test");
+    rt.frame(0.0);
+    let _ = rt.a11y_update();
+    let tree = rt.accessibility_tree();
+
+    // >255-char spoken line split at 200 into two <=255-char runs; run 1 ("aicon b yyyy...") keeps 1.
+    let adj_runs = runs_for(&tree, "adj");
+    assert_eq!(adj_runs.len(), 2);
+    assert!(adj_runs[0].character_lengths().len() <= 255);
+    assert!(adj_runs[1].character_lengths().len() <= 255);
+    assert_eq!(adj_runs[1].word_starts(), &[0, 1, 6, 8]);
+
+    // Split landing right on the labelled pill: run 1 ("icon b yyyy...") starts at 0.
+    let edge_runs = runs_for(&tree, "edge");
+    assert_eq!(edge_runs.len(), 2);
+    assert!(edge_runs[0].character_lengths().len() <= 255);
+    assert!(edge_runs[1].character_lengths().len() <= 255);
+    assert_eq!(edge_runs[1].word_starts(), &[0, 5, 7]);
+}

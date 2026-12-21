@@ -47,18 +47,41 @@ fn full_word_starts(text: &str, lengths: &[u8]) -> Vec<usize> {
     chunk_lines_with_pills(content, lines, &[])
 }
 
+fn line_labelled_starts(line: &Line, labelled: &[(usize, usize, &str)]) -> Vec<usize> {
+    if labelled.is_empty() {
+        return Vec::new();
+    }
+    let (Some(text), Some(raw)) = (line.text.as_deref(), line.raw_offsets.as_deref()) else {
+        return Vec::new();
+    };
+    let (vis, vis_lens) = strip_trailing_break(text, &line.lengths);
+    labelled_image_word_starts(vis, vis_lens, raw, labelled)
+}
+
+fn merge_u8_starts(word_starts: &mut Vec<u8>, extra: &[usize]) {
+    let mut added = false;
+    for &idx in extra {
+        if let Ok(u) = u8::try_from(idx) && u > 0 && !word_starts.contains(&u) {
+            word_starts.push(u);
+            added = true;
+        }
+    }
+    if added {
+        word_starts.sort_unstable();
+    }
+}
+
 /// Splits any `Line` in `lines` exceeding [`A11Y_MAX_CHARS`] characters into linked chunks,
-/// preserving start indices of labelled replaced inline images whose first segment is a word.
+/// preserving start indices of labelled replaced inline images whose first segment is a word
+/// (including on `<= 255`-char sub-runs recomputed after language, link, or spelling splits).
 pub(crate) fn chunk_lines_with_pills(
     content: &str,
-    lines: Vec<Line>,
+    mut lines: Vec<Line>,
     pills: &[crate::text::PillChip],
 ) -> Vec<Line> {
-    if lines.iter().all(|l| l.lengths.len() <= A11Y_MAX_CHARS) {
-        return lines;
-    }
+    let needs_chunk = lines.iter().any(|l| l.lengths.len() > A11Y_MAX_CHARS);
     let labelled: Vec<(usize, usize, &str)> = if !pills.is_empty()
-        && lines.iter().any(|l| l.lengths.len() > A11Y_MAX_CHARS && l.raw_offsets.is_some())
+        && lines.iter().any(|l| l.raw_offsets.is_some())
     {
         pills
             .iter()
@@ -70,16 +93,19 @@ pub(crate) fn chunk_lines_with_pills(
     } else {
         Vec::new()
     };
+    if !needs_chunk && labelled.is_empty() {
+        return lines;
+    }
+    if !needs_chunk {
+        for line in &mut lines {
+            let extra = line_labelled_starts(line, &labelled);
+            merge_u8_starts(&mut line.word_starts, &extra);
+        }
+        return lines;
+    }
     let mut out = Vec::with_capacity(lines.len());
     for line in lines {
-        let extra = if line.lengths.len() > A11Y_MAX_CHARS && !labelled.is_empty()
-            && let (Some(text), Some(raw)) = (line.text.as_deref(), line.raw_offsets.as_deref())
-        {
-            let (vis, vis_lens) = strip_trailing_break(text, &line.lengths);
-            labelled_image_word_starts(vis, vis_lens, raw, &labelled)
-        } else {
-            Vec::new()
-        };
+        let extra = line_labelled_starts(&line, &labelled);
         push_chunked_line_with(line, content, &extra, &mut out);
     }
     out
@@ -92,12 +118,13 @@ pub(crate) fn chunk_lines_with_pills(
 }
 
 fn push_chunked_line_with(
-    line: Line,
+    mut line: Line,
     content: &str,
     extra_starts: &[usize],
     out: &mut Vec<Line>,
 ) {
     if line.lengths.len() <= A11Y_MAX_CHARS {
+        merge_u8_starts(&mut line.word_starts, extra_starts);
         out.push(line);
         return;
     }
