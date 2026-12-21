@@ -635,12 +635,13 @@ pub(crate) fn apply_gvar_glyph_advances(
 }
 
 /// Emits the TrueType outline of `gid` in unscaled font units (y-up) at `coords`.
-pub(crate) fn outline_glyf_glyph<S: OutlineSink + ?Sized>(
+#[inline(never)]
+pub(crate) fn outline_glyf_glyph(
     font: &FontRef<'_>,
     gid: GlyphId,
     coords: &[F2Dot14],
     scratch: &mut GlyphScratch,
-    sink: &mut S,
+    sink: &mut dyn OutlineSink,
 ) -> Result<GlyphMetrics, FontError> {
     scratch.reset();
     let mut ctx = OutlineCtx::from_font(font, coords)?;

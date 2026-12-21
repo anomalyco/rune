@@ -84,7 +84,7 @@ pub fn outline_glyph_hinted(
         );
     }
     let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
-    crate::outline::outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
+    crate::outline::outline_glyph_scaled_dyn(font, gid, instance.coords(), scale, scratch, sink)
         .map_err(HintError::Font)
 }
 

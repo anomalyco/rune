@@ -16,7 +16,7 @@ use crate::hint::zone::{DefTable, ON_CURVE, ProgramKind};
 use crate::hint::{HintError, HintInstance, HintMode, HintScratch, copy_into};
 use crate::hvar::Hvar;
 use crate::metrics::{Head, Hhea, Hmtx, Vmtx};
-use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, outline_glyph_scaled};
+use crate::outline::{GlyphMetrics, OutlineSink, compute_bbox, emit_contours, outline_glyph_scaled_dyn};
 use crate::sfnt::{FontRef, TableRecord};
 use crate::var::has_non_zero_coords;
 
@@ -55,7 +55,7 @@ pub fn outline_glyph_hinted(
     }
     if !instance.has_glyf || instance.effective_mode() == HintMode::None {
         let scale = instance.ppem() / instance.units_per_em().max(1) as f32;
-        return outline_glyph_scaled(font, gid, instance.coords(), scale, scratch, sink)
+        return outline_glyph_scaled_dyn(font, gid, instance.coords(), scale, scratch, sink)
             .map_err(HintError::Font);
     }
     scratch.hint.reset();
