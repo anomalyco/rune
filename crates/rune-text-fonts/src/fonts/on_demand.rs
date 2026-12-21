@@ -22,6 +22,8 @@ use crate::fonts::css::FontFamilyName;
 use rune_core::tok::TextStyle;
 
 use super::FontState;
+use super::aliases::FamilyAliases;
+use super::collection::FontCollection;
 use rune_text_types::Span;
 
 use super::shaped_runs::ShapedLayoutRuns;
@@ -61,6 +63,14 @@ struct Rule {
     weight: Option<RangeInclusive<f32>>,
     italic: Option<bool>,
     unicode_ranges: Vec<RangeInclusive<u32>>,
+    matches_ascii: bool,
+}
+
+#[derive(Clone, Copy)]
+struct IdleSummary {
+    family: bool,
+    family_ranged: bool,
+    fallback: bool,
 }
 
 impl Rule {
@@ -164,12 +174,18 @@ impl OnDemandState {
                 idx
             }
         };
+        let matches_ascii = unicode_ranges.is_empty()
+            || unicode_ranges.iter().any(|range| {
+                let start = *range.start();
+                start <= 0x7F && start <= *range.end()
+            });
         let candidate = Rule {
             family,
             url_idx,
             weight,
             italic,
             unicode_ranges,
+            matches_ascii,
         };
         if self.rules.iter().any(|existing| {
             existing.url_idx == candidate.url_idx
@@ -202,6 +218,34 @@ impl OnDemandState {
         self.rules.iter().any(|r| {
             r.family.is_none() && self.urls[r.url_idx].status == FetchStatus::Idle
         })
+    }
+
+    fn idle_summary(&self, ascii_only: bool) -> IdleSummary {
+        let mut family = false;
+        let mut family_ranged = false;
+        let mut fallback = false;
+        for rule in &self.rules {
+            if self.urls[rule.url_idx].status != FetchStatus::Idle {
+                continue;
+            }
+            if ascii_only && !rule.matches_ascii {
+                continue;
+            }
+            if rule.family.is_some() {
+                family = true;
+                family_ranged |= !rule.unicode_ranges.is_empty();
+            } else {
+                fallback = true;
+            }
+            if family_ranged && fallback {
+                break;
+            }
+        }
+        IdleSummary {
+            family,
+            family_ranged,
+            fallback,
+        }
     }
 
     pub fn has_fallback_families(&self) -> bool {
@@ -301,6 +345,8 @@ static GLOBAL: Mutex<GlobalRegistry> = Mutex::new(GlobalRegistry {
 
 /// Lock-free mirror of `GLOBAL.state.has_idle()`.
 static HAS_IDLE: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of whether any idle rule in `GLOBAL.state` can match ASCII (`U+0000..=U+007F`).
+static HAS_IDLE_ASCII: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of `GLOBAL.state.has_fallback_families()`.
 static HAS_FALLBACK_FAMILIES: AtomicBool = AtomicBool::new(false);
 /// Monotonic counter incremented whenever a new on-demand rule is registered.
@@ -309,7 +355,9 @@ static REG_EPOCH: AtomicU64 = AtomicU64::new(0);
 static FALLBACK_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 fn apply_global_mirrors(state: &OnDemandState, bump_reg: bool, bump_fallback: bool) {
+    let ascii_idle = state.idle_summary(true);
     HAS_FALLBACK_FAMILIES.store(state.has_fallback_families(), Ordering::Release);
+    HAS_IDLE_ASCII.store(ascii_idle.family || ascii_idle.fallback, Ordering::Release);
     HAS_IDLE.store(state.has_idle(), Ordering::Release);
     if bump_reg {
         REG_EPOCH.fetch_add(1, Ordering::Release);
@@ -491,12 +539,11 @@ impl FontState {
         script_families: &[(Range<usize>, S)],
         routes: &[(Range<usize>, super::fallback::Route)],
     ) {
-        #[cfg(any(test, feature = "test-hooks"))]
-        if let Some(mut local) = self.local_on_demand.take() {
-            let urls = collect_matching_urls(
-                &mut local.state,
-                &self.family_aliases,
-                &self.fonts,
+        self.request_on_demand_fonts_inner(text, &mut |state, aliases, fonts, preferred_emoji| {
+            collect_matching_urls(
+                state,
+                aliases,
+                fonts,
                 layout,
                 text,
                 style,
@@ -506,6 +553,31 @@ impl FontState {
                 span_families,
                 script_families,
                 routes,
+                preferred_emoji,
+            )
+        });
+    }
+
+    #[inline(never)]
+    fn request_on_demand_fonts_inner(
+        &mut self,
+        text: &str,
+        collect: &mut dyn FnMut(
+            &mut OnDemandState,
+            &FamilyAliases,
+            &FontCollection,
+            Option<&str>,
+        ) -> Vec<String>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        #[cfg(any(test, feature = "test-hooks"))]
+        if let Some(mut local) = self.local_on_demand.take() {
+            let urls = collect(
+                &mut local.state,
+                &self.family_aliases,
+                &self.fonts,
                 self.preferred_emoji.as_deref(),
             );
             let hook = local.fetcher.clone();
@@ -522,24 +594,18 @@ impl FontState {
             }
             return;
         }
-        if self.isolated || !has_idle() {
+        if self.isolated
+            || !has_idle()
+            || (text.is_ascii() && !HAS_IDLE_ASCII.load(Ordering::Acquire))
+        {
             return;
         }
         let (urls, hook) = {
             let mut guard = GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
-            let urls = collect_matching_urls(
+            let urls = collect(
                 &mut guard.state,
                 &self.family_aliases,
                 &self.fonts,
-                layout,
-                text,
-                style,
-                spans,
-                sans,
-                mono,
-                span_families,
-                script_families,
-                routes,
                 self.preferred_emoji.as_deref(),
             );
             if urls.is_empty() {
