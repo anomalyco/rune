@@ -31,16 +31,38 @@ impl GlobalRenderers {
             + self.placeholders.len()
     }
 
+    fn flags(&self) -> usize {
+        let mut flags = 0;
+        if self.diagram.is_some() { flags |= BIT_DIAGRAM; }
+        if self.math.is_some() { flags |= BIT_MATH; }
+        if self.inline_math.is_some() { flags |= BIT_INLINE_MATH; }
+        flags
+            | map_lang_bits(&self.fences, BIT_MERMAID_FENCE, BIT_MATH_FENCE, BIT_CUSTOM_FENCE)
+            | map_lang_bits(
+                &self.placeholders,
+                BIT_MERMAID_PLACEHOLDER,
+                BIT_MATH_PLACEHOLDER,
+                BIT_CUSTOM_PLACEHOLDER,
+            )
+            | map_lang_bits(
+                &self.lang_generations,
+                BIT_EVER_MERMAID_LANG,
+                BIT_EVER_MATH_LANG,
+                BIT_EVER_CUSTOM_LANG,
+            )
+    }
+
     /// Publishes an already-applied registry update while the write lock is still held:
-    /// records `lang_generations` and `ACTIVE_COUNT` first, then publishes `DIAGRAM_GENERATION`
-    /// (when applicable) and `GENERATION` with `Ordering::Release`, so no concurrent reader can
-    /// observe a bumped generation while the previous hook is still visible.
+    /// records `lang_generations`, `HOOK_FLAGS`, and `ACTIVE_COUNT` first, then publishes
+    /// `DIAGRAM_GENERATION` (when applicable) and `GENERATION` with `Ordering::Release`, so no
+    /// concurrent reader can observe a bumped generation while the previous hook is still visible.
     fn publish(&mut self, langs: &[&str], diagram: bool) {
         self.generation = self.generation.wrapping_add(1);
         let gen_value = self.generation;
         for &lang in langs {
             self.lang_generations.insert(lang.to_owned(), gen_value);
         }
+        HOOK_FLAGS.store(self.flags(), Ordering::Release);
         ACTIVE_COUNT.store(self.active_len(), Ordering::Release);
         if diagram {
             DIAGRAM_GENERATION.store(gen_value, Ordering::Release);
@@ -49,11 +71,74 @@ impl GlobalRenderers {
     }
 }
 
+const BIT_DIAGRAM: usize = 1 << 0;
+const BIT_MATH: usize = 1 << 1;
+const BIT_INLINE_MATH: usize = 1 << 2;
+const BIT_MERMAID_FENCE: usize = 1 << 3;
+const BIT_MATH_FENCE: usize = 1 << 4;
+const BIT_CUSTOM_FENCE: usize = 1 << 5;
+const BIT_MERMAID_PLACEHOLDER: usize = 1 << 6;
+const BIT_MATH_PLACEHOLDER: usize = 1 << 7;
+const BIT_CUSTOM_PLACEHOLDER: usize = 1 << 8;
+// Sticky per-category bits derived from `lang_generations` (retained across uninstalls for cache
+// invalidation, and cleared automatically if `lang_generations` is ever cleared).
+const BIT_EVER_MERMAID_LANG: usize = 1 << 9;
+const BIT_EVER_MATH_LANG: usize = 1 << 10;
+const BIT_EVER_CUSTOM_LANG: usize = 1 << 11;
+const STACK_LOWER_LEN: usize = 64;
+
 static GLOBAL: OnceLock<RwLock<GlobalRenderers>> = OnceLock::new();
+static HOOK_FLAGS: AtomicUsize = AtomicUsize::new(0);
 static ACTIVE_COUNT: AtomicUsize = AtomicUsize::new(0);
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 static DIAGRAM_GENERATION: AtomicU64 = AtomicU64::new(0);
 static CLIENTS: Mutex<Vec<Weak<ClientState>>> = Mutex::new(Vec::new());
+
+fn map_lang_bits<V>(map: &HashMap<String, V>, mermaid: usize, math: usize, custom: usize) -> usize {
+    let all = mermaid | math | custom;
+    let mut bits = 0;
+    for key in map.keys() {
+        bits |= match key.as_str() {
+            "mermaid" => mermaid,
+            "math" | "latex" => math,
+            _ => custom,
+        };
+        if bits == all { break; }
+    }
+    bits
+}
+
+#[inline]
+fn lang_bit(lang: &str, mermaid: usize, math: usize, custom: usize) -> usize {
+    if lang.eq_ignore_ascii_case("mermaid") { mermaid }
+    else if is_math_fence(Some(lang)) { math }
+    else { custom }
+}
+
+#[inline]
+fn hook_flags() -> usize { HOOK_FLAGS.load(Ordering::Acquire) }
+
+#[inline]
+fn is_global_poisoned() -> bool { GLOBAL.get().is_some_and(RwLock::is_poisoned) }
+
+#[inline]
+fn has_active_hook(mask: usize) -> bool { hook_flags() & mask != 0 && !is_global_poisoned() }
+
+fn with_ascii_lower<R>(s: &str, f: impl FnOnce(&str) -> R) -> R {
+    if !s.bytes().any(|b| b.is_ascii_uppercase()) {
+        return f(s);
+    }
+    if s.len() <= STACK_LOWER_LEN {
+        let mut buf = [0u8; STACK_LOWER_LEN];
+        let slice = &mut buf[..s.len()];
+        slice.copy_from_slice(s.as_bytes());
+        slice.make_ascii_lowercase();
+        if let Ok(lower) = std::str::from_utf8(slice) {
+            return f(lower);
+        }
+    }
+    f(&s.to_ascii_lowercase())
+}
 
 fn global() -> &'static RwLock<GlobalRenderers> {
     GLOBAL.get_or_init(|| RwLock::new(GlobalRenderers::default()))
@@ -131,16 +216,18 @@ pub(in crate::markdown) fn has_any_global_renderer() -> bool {
 }
 
 pub(in crate::markdown) fn lang_generation(lang: Option<&str>) -> u64 {
-    if GENERATION.load(Ordering::Acquire) == 0 {
+    let Some(lang) = lang else { return 0 };
+    let needed = lang_bit(lang, BIT_EVER_MERMAID_LANG, BIT_EVER_MATH_LANG, BIT_EVER_CUSTOM_LANG);
+    if hook_flags() & needed == 0 {
         return 0;
     }
-    let Some(lang) = lang else { return 0 };
-    let key = lang.to_ascii_lowercase();
-    global()
-        .read()
-        .ok()
-        .and_then(|guard| guard.lang_generations.get(&key).copied())
-        .unwrap_or(0)
+    with_ascii_lower(lang, |key| {
+        global()
+            .read()
+            .ok()
+            .and_then(|guard| guard.lang_generations.get(key).copied())
+            .unwrap_or(0)
+    })
 }
 
 /// Installs a process-wide runtime renderer for fenced code blocks tagged `lang` (ASCII
@@ -307,79 +394,68 @@ pub fn uninstall_inline_math_renderer() -> bool {
 
 /// Whether a process-wide fence renderer is currently installed for `lang`.
 pub fn has_fence_renderer(lang: &str) -> bool {
-    if !has_any_global_renderer() {
+    let needed = lang_bit(lang, BIT_MERMAID_FENCE, BIT_MATH_FENCE, BIT_CUSTOM_FENCE);
+    if hook_flags() & needed == 0 {
         return false;
     }
-    let key = lang.to_ascii_lowercase();
-    global()
-        .read()
-        .ok()
-        .is_some_and(|guard| guard.fences.contains_key(&key))
+    with_ascii_lower(lang, |key| {
+        global()
+            .read()
+            .ok()
+            .is_some_and(|guard| guard.fences.contains_key(key))
+    })
 }
 
 /// Whether a process-wide runtime diagram renderer (or `"mermaid"` fence renderer) is installed.
 pub fn has_diagram_renderer() -> bool {
-    if !has_any_global_renderer() {
-        return false;
-    }
-    global()
-        .read()
-        .ok()
-        .is_some_and(|guard| guard.diagram.is_some() || guard.fences.contains_key("mermaid"))
+    has_active_hook(BIT_DIAGRAM | BIT_MERMAID_FENCE)
 }
 
 pub(in crate::markdown) fn has_diagram_hook() -> bool {
-    if !has_any_global_renderer() {
-        return false;
-    }
-    global().read().ok().is_some_and(|guard| {
-        guard.diagram.is_some()
-            || guard.fences.contains_key("mermaid")
-            || guard.placeholders.contains_key("mermaid")
-    })
+    has_active_hook(BIT_DIAGRAM | BIT_MERMAID_FENCE | BIT_MERMAID_PLACEHOLDER)
 }
 
 pub(in crate::markdown) fn has_global_code_hook(lang: Option<&str>) -> bool {
-    if !has_any_global_renderer() {
+    let Some(lang) = lang else { return false };
+    let flags = hook_flags();
+    let is_math = is_math_fence(Some(lang));
+    let (exact_mask, lookup_mask) = if is_math {
+        (BIT_MATH | BIT_MATH_PLACEHOLDER, BIT_MATH_FENCE)
+    } else if lang.eq_ignore_ascii_case("mermaid") {
+        (BIT_MERMAID_FENCE | BIT_MERMAID_PLACEHOLDER, 0)
+    } else {
+        (0, BIT_CUSTOM_FENCE | BIT_CUSTOM_PLACEHOLDER)
+    };
+    if flags & exact_mask != 0 {
+        return !is_global_poisoned();
+    }
+    if flags & lookup_mask == 0 {
         return false;
     }
-    let Some(lang) = lang else { return false };
-    let key = lang.to_ascii_lowercase();
-    global().read().ok().is_some_and(|guard| {
-        guard.fences.contains_key(&key)
-            || guard.placeholders.contains_key(&key)
-            || (is_math_fence(Some(lang))
-                && (guard.math.is_some()
-                    || guard.placeholders.contains_key("math")
-                    || guard.placeholders.contains_key("latex")))
+    with_ascii_lower(lang, |key| {
+        global().read().ok().is_some_and(|guard| {
+            guard.fences.contains_key(key)
+                || guard.placeholders.contains_key(key)
+                || (is_math
+                    && (guard.math.is_some()
+                        || guard.placeholders.contains_key("math")
+                        || guard.placeholders.contains_key("latex")))
+        })
     })
 }
 
 /// Whether a process-wide runtime display-math renderer is installed.
 pub fn has_math_renderer() -> bool {
-    if !has_any_global_renderer() {
-        return false;
-    }
-    global().read().ok().is_some_and(|guard| {
-        guard.math.is_some()
-            || guard.fences.contains_key("math")
-            || guard.fences.contains_key("latex")
-    })
+    has_active_hook(BIT_MATH | BIT_MATH_FENCE)
 }
 
 /// Whether a process-wide runtime inline-math renderer is installed.
 pub fn has_inline_math_renderer() -> bool {
-    if !has_any_global_renderer() {
-        return false;
-    }
-    global()
-        .read()
-        .ok()
-        .is_some_and(|guard| guard.inline_math.is_some())
+    has_active_hook(BIT_INLINE_MATH)
 }
 
 pub(in crate::markdown) fn global_diagram_renderer() -> Option<SharedFenceRenderer> {
-    if !has_any_global_renderer() {
+    if hook_flags() & (BIT_DIAGRAM | BIT_MERMAID_FENCE) == 0 {
         return None;
     }
     global()
@@ -389,7 +465,7 @@ pub(in crate::markdown) fn global_diagram_renderer() -> Option<SharedFenceRender
 }
 
 pub(in crate::markdown) fn global_diagram_placeholder() -> Option<SharedFenceRenderer> {
-    if !has_any_global_renderer() {
+    if hook_flags() & BIT_MERMAID_PLACEHOLDER == 0 {
         return None;
     }
     global()
@@ -402,14 +478,15 @@ pub(in crate::markdown) fn global_code_renderer(
     lang: &str,
     open: bool,
 ) -> Option<SharedFenceRenderer> {
-    if !has_any_global_renderer() {
+    let math_mask = if open { BIT_MATH_FENCE } else { BIT_MATH_FENCE | BIT_MATH };
+    let needed = lang_bit(lang, BIT_MERMAID_FENCE, math_mask, BIT_CUSTOM_FENCE);
+    if hook_flags() & needed == 0 {
         return None;
     }
     let guard = global().read().ok()?;
     if !guard.fences.is_empty() {
-        let key = lang.to_ascii_lowercase();
-        if let Some(f) = guard.fences.get(&key) {
-            return Some(Arc::clone(f));
+        if let Some(f) = with_ascii_lower(lang, |key| guard.fences.get(key).cloned()) {
+            return Some(f);
         }
     }
     if !open && is_math_fence(Some(lang)) {
@@ -419,16 +496,17 @@ pub(in crate::markdown) fn global_code_renderer(
 }
 
 pub(in crate::markdown) fn global_code_placeholder(lang: &str) -> Option<SharedFenceRenderer> {
-    if !has_any_global_renderer() {
+    let needed =
+        lang_bit(lang, BIT_MERMAID_PLACEHOLDER, BIT_MATH_PLACEHOLDER, BIT_CUSTOM_PLACEHOLDER);
+    if hook_flags() & needed == 0 {
         return None;
     }
     let guard = global().read().ok()?;
     if guard.placeholders.is_empty() {
         return None;
     }
-    let key = lang.to_ascii_lowercase();
-    if let Some(f) = guard.placeholders.get(&key) {
-        return Some(Arc::clone(f));
+    if let Some(f) = with_ascii_lower(lang, |key| guard.placeholders.get(key).cloned()) {
+        return Some(f);
     }
     if is_math_fence(Some(lang)) {
         return guard
@@ -441,7 +519,7 @@ pub(in crate::markdown) fn global_code_placeholder(lang: &str) -> Option<SharedF
 }
 
 pub(in crate::markdown) fn global_inline_math_renderer() -> Option<SharedInlineMathRenderer> {
-    if !has_any_global_renderer() {
+    if hook_flags() & BIT_INLINE_MATH == 0 {
         return None;
     }
     global()
