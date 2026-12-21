@@ -172,7 +172,7 @@ impl GraphemeCluster {
                 let mut dt = 0_u8;
                 for ch in [a, b] {
                     let props = rune_unicode::lookup(ch);
-                    if contributes_to_shaping(props.general_category(), props.script()) {
+                    if contributes_to_shaping(props.general_category(), props.script(), props.grapheme_cluster_break()) {
                         dt += 1;
                         if map(ch) { dc += 1; }
                     }

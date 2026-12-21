@@ -12,7 +12,7 @@ use rune_unicode::Script as UnicodeScript;
 use crate::fonts::collection::FontCollection;
 use crate::fonts::locale::{Language, Script, Synthesis};
 
-use super::super::analyze::Analysis;
+use super::super::analyze::{Analysis, CharInfo};
 use super::super::ascii_table::{MAX_CONTEXT_PAD, decode_punct_at, scan_plain_ascii};
 use super::super::incremental::VerifiedFace;
 use super::super::shaped::{ShapedParagraphBuilder, snap_sorted_offsets};
@@ -488,6 +488,19 @@ pub(super) struct ItemizedSegment {
 const fn is_audited_ascii(b: u8) -> bool { matches!(b, 0x20..=0x7E | b'\r' | b'\n') }
 
 #[inline(always)]
+fn grapheme_script(infos: &[CharInfo], levels: &[BidiLevel], para_lvl: BidiLevel, ci: usize, lvl: BidiLevel) -> UnicodeScript {
+    let sc = infos[ci].script;
+    if !is_neutral_script(sc) { return sc; }
+    let mut k = ci + 1;
+    while k < infos.len() && !infos[k].is_grapheme_start() && levels.get(k).copied().unwrap_or(para_lvl) == lvl {
+        let ks = infos[k].script;
+        if !is_neutral_script(ks) { return ks; }
+        k += 1;
+    }
+    sc
+}
+
+#[inline(always)]
 fn resolved_iso_script(resolved_script: UnicodeScript, cjk_common_seen: bool) -> Script {
     if is_neutral_script(resolved_script) {
         if cjk_common_seen { Script::from_bytes(*b"Hani") } else { Script::from_bytes(*b"Latn") }
@@ -628,16 +641,17 @@ fn itemize_segments_by_runs(
         while ci < run_c_end {
             let lvl = if has_levels { levels[ci] } else { para_lvl };
             if !has_seg {
-                let (b, sc) = (bytes[bi], infos[ci].script);
+                let (b, raw_sc) = (bytes[bi], infos[ci].script);
                 let (ch_len, cjk, ok_ap) = if b < 0x80 {
                     (1, false, !need_audit || is_audited_ascii(b))
                 } else if let Some((_, plen)) = decode_punct_at(bytes, bi) {
-                    debug_assert!(is_neutral_script(sc));
+                    debug_assert!(is_neutral_script(raw_sc));
                     (plen, false, true)
                 } else {
                     let ch = text[bi..].chars().next().expect("valid UTF-8 char");
-                    (ch.len_utf8(), is_cjk_common_char(ch, sc), false)
+                    (ch.len_utf8(), is_cjk_common_char(ch, raw_sc), false)
                 };
+                let sc = if cjk { raw_sc } else { grapheme_script(infos, levels, para_lvl, ci, lvl) };
                 has_seg = true;
                 (seg_start_c, seg_start_b, start_si, start_lvl) = (ci, bi, run_si, lvl);
                 (resolved_script, cjk_common_seen) = (sc, cjk);
@@ -649,17 +663,20 @@ fn itemize_segments_by_runs(
             let can_latin = !cjk_common_seen
                 && (is_neutral_script(resolved_script) || resolved_script == UnicodeScript::Latin);
             if is_ascii && !check_style && can_latin && infos[ci].is_grapheme_start() {
-                let seg_end_c = if !has_levels { run_c_end } else {
+                let mut seg_end_c = if !has_levels { run_c_end } else {
                     match super::fast_ltr::find_level_change(&levels[ci..run_c_end], start_lvl) {
                         Some(0) => { flush!(bi, ci); continue; }
                         Some(rel) => ci + rel,
                         None => run_c_end,
                     }
                 };
-                (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
-                absorb_ascii!(&bytes[bi..bi + (seg_end_c - ci)]);
-                (bi, ci) = (bi + (seg_end_c - ci), seg_end_c);
-                continue;
+                if seg_end_c < infos.len() && !infos[seg_end_c].is_grapheme_start() { seg_end_c -= 1; }
+                if seg_end_c > ci {
+                    (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
+                    absorb_ascii!(&bytes[bi..bi + (seg_end_c - ci)]);
+                    (bi, ci) = (bi + (seg_end_c - ci), seg_end_c);
+                    continue;
+                }
             }
             if lvl != start_lvl { flush!(bi, ci); continue; }
             let b = bytes[bi];
@@ -673,7 +690,8 @@ fn itemize_segments_by_runs(
                 continue;
             }
             if check_style { flush!(bi, ci); continue; }
-            if b < 0x80 {
+            let has_cont = ci + 1 < infos.len() && !infos[ci + 1].is_grapheme_start();
+            if b < 0x80 && !has_cont {
                 if can_latin {
                     let max_c = if !has_levels { run_c_end } else {
                         super::fast_ltr::find_level_change(&levels[ci..run_c_end], start_lvl).map_or(run_c_end, |r| ci + r)
@@ -681,6 +699,7 @@ fn itemize_segments_by_runs(
                     let max_k = (max_c - ci).min(run_b_end - bi);
                     let mut k = 1;
                     while k < max_k && bytes[bi + k] < 0x80 { k += 1; }
+                    if ci + k < infos.len() && !infos[ci + k].is_grapheme_start() { k -= 1; }
                     (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
                     absorb_ascii!(&bytes[bi..bi + k]);
                     (ci, bi) = (ci + k, bi + k);
@@ -690,13 +709,15 @@ fn itemize_segments_by_runs(
                 (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
                 all_ascii_punct &= !need_audit || is_audited_ascii(b);
                 (ci, bi) = (ci + 1, bi + 1);
-            } else if let Some((_, plen)) = decode_punct_at(bytes, bi) {
+            } else if let Some((_, plen)) = (!has_cont).then(|| decode_punct_at(bytes, bi)).flatten() {
                 debug_assert!(is_neutral_script(infos[ci].script));
                 (single_style, uniform_font) = (single_style & same_style, uniform_font & same_font);
                 (ci, bi) = (ci + 1, bi + plen);
             } else {
-                let (ch, sc) = (text[bi..].chars().next().expect("valid UTF-8 char"), infos[ci].script);
-                let must_split = if is_cjk_common_char(ch, sc) {
+                let (ch, raw_sc) = (text[bi..].chars().next().expect("valid UTF-8 char"), infos[ci].script);
+                let cjk = is_cjk_common_char(ch, raw_sc);
+                let sc = if cjk { raw_sc } else { grapheme_script(infos, levels, para_lvl, ci, start_lvl) };
+                let must_split = if cjk {
                     if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) { true } else { cjk_common_seen = true; false }
                 } else if !is_neutral_script(sc) {
                     if cjk_common_seen && !is_cjk_script(sc) { true }
@@ -704,7 +725,7 @@ fn itemize_segments_by_runs(
                     else { sc != resolved_script }
                 } else { false };
                 if must_split { flush!(bi, ci); continue; }
-                (single_style, uniform_font, all_ascii_punct) = (single_style & same_style, uniform_font & same_font, false);
+                (single_style, uniform_font, all_ascii_punct) = (single_style & same_style, uniform_font & same_font, all_ascii_punct && b < 0x80 && (!need_audit || is_audited_ascii(b)));
                 (ci, bi) = (ci + 1, bi + ch.len_utf8());
             }
         }
@@ -720,7 +741,7 @@ fn itemize_segments_scalar(
     box_splits: &[usize],
     out: &mut Vec<ItemizedSegment>,
 ) {
-    let infos = analysis.char_info();
+    let (infos, levels, para_lvl) = (analysis.char_info(), analysis.bidi_levels(), analysis.paragraph_level());
     let char_count = infos.len();
     let slice = &text[byte_range.clone()];
     let mut box_idx = 0_usize;
@@ -730,9 +751,9 @@ fn itemize_segments_scalar(
         let start_si = flattened.char_style_index(seg_start_c);
         let start_style = &flattened.styles[start_si as usize];
         let start_lvl = analysis.level_at(seg_start_c);
-        let mut resolved_script = infos[seg_start_c].script;
-        let start_ch = chars.next().map(|(_, (_, ch))| ch);
-        let mut cjk_common_seen = start_ch.is_some_and(|ch| is_cjk_common_char(ch, resolved_script));
+        let raw_sc = infos[seg_start_c].script;
+        let mut cjk_common_seen = chars.next().is_some_and(|(_, (_, ch))| is_cjk_common_char(ch, raw_sc));
+        let mut resolved_script = if cjk_common_seen { raw_sc } else { grapheme_script(infos, levels, para_lvl, seg_start_c, start_lvl) };
         while box_idx < box_splits.len() && box_splits[box_idx] <= seg_start_b {
             box_idx += 1;
         }
@@ -753,8 +774,9 @@ fn itemize_segments_scalar(
             if si != start_si && !flattened.styles[si as usize].same_shaping_as(start_style) {
                 break (ci, bi);
             }
-            let sc = infos[ci].script;
-            if is_cjk_common_char(ch, sc) {
+            let (raw_sc, cjk) = (infos[ci].script, is_cjk_common_char(ch, infos[ci].script));
+            let sc = if cjk { raw_sc } else { grapheme_script(infos, levels, para_lvl, ci, start_lvl) };
+            if cjk {
                 if !is_neutral_script(resolved_script) && !is_cjk_script(resolved_script) {
                     break (ci, bi);
                 }
@@ -1094,6 +1116,34 @@ mod tests {
             ("\u{2066}1.0\u{2069} \u{2066}\u{202f}\u{202f}\u{2066}code\u{2069}\u{202f}\u{202f}\u{2069} tail", BaseDirection::Ltr, vec![ov(&big, 10..20), ov(&italic, 20..30)]),
             ("plain bold italic big", BaseDirection::Ltr, vec![ov(&bold, 6..10), ov(&italic, 11..17), ov(&big, 18..21)]),
             ("   123   ", BaseDirection::Rtl, vec![ov(&big, 3..6)]),
+            ("\u{06DD}\u{0661}", BaseDirection::Rtl, vec![]),
+            ("\u{06DD}\u{0661}", BaseDirection::Ltr, vec![]),
+            ("\u{06DD}\u{0661}", BaseDirection::Rtl, vec![ov(&big, 2..4)]),
+            ("\u{06DD}\u{0661}", BaseDirection::Ltr, vec![ov(&bold, 2..4)]),
+            ("\u{06DD}\u{0661}\u{0660}", BaseDirection::Rtl, vec![]),
+            ("\u{06DD}\u{0661}\u{0660}", BaseDirection::Ltr, vec![]),
+            ("\u{0605}\u{0661}", BaseDirection::Rtl, vec![]),
+            ("\u{0605}\u{0661}", BaseDirection::Ltr, vec![]),
+            ("\u{08E2}\u{0661}", BaseDirection::Rtl, vec![]),
+            ("\u{08E2}\u{0661}", BaseDirection::Ltr, vec![]),
+            ("\u{0628} \u{06DD}\u{0661} \u{0628}", BaseDirection::Rtl, vec![]),
+            ("\u{0628} \u{06DD}\u{0661} \u{0628}", BaseDirection::Ltr, vec![]),
+            ("abc\u{06DD}\u{0661}", BaseDirection::Rtl, vec![]),
+            ("abc\u{06DD}\u{0661}", BaseDirection::Ltr, vec![]),
+            ("abc\u{06DD}\u{0661}\u{0660}", BaseDirection::Rtl, vec![]),
+            ("abc\u{06DD}\u{0661}\u{0660}", BaseDirection::Ltr, vec![]),
+            ("\u{25CC}\u{093F}", BaseDirection::Ltr, vec![]),
+            ("\u{25CC}\u{093F}", BaseDirection::Rtl, vec![]),
+            ("abc\u{25CC}\u{093F}", BaseDirection::Ltr, vec![]),
+            ("abc\u{25CC}\u{093F}", BaseDirection::Rtl, vec![]),
+            ("abc \u{093F}", BaseDirection::Ltr, vec![ov(&big, 4..7)]),
+            ("abc \u{093F}", BaseDirection::Rtl, vec![ov(&big, 4..7)]),
+            ("abc \u{093F}", BaseDirection::Ltr, vec![ov(&bold, 0..4)]),
+            ("abc \u{093F}", BaseDirection::Rtl, vec![ov(&bold, 0..4)]),
+            ("a\u{202F}\u{093F}", BaseDirection::Ltr, vec![]),
+            ("a \u{0301}", BaseDirection::Ltr, vec![]),
+            ("#\u{0661}", BaseDirection::Rtl, vec![]),
+            ("#\u{0661}", BaseDirection::Ltr, vec![]),
         ];
         let mut analyzer = Analyzer::new();
         let mut analysis = Analysis::default();
@@ -1166,5 +1216,64 @@ mod tests {
         itemize_segments_scalar(win_text, 0..win_text.len(), &analysis, &empty_runs, &[], &mut exp);
         assert_eq!(got, exp);
         assert!(!got.is_empty());
+
+        // Cross-StyleRun `\r\n` keeps `all_ascii_or_ext_punct == true`.
+        let crlf_base = SpanInput::plain(FamilyStack::from_slice(&[]), 14.0);
+        let crlf_ov = vec![ov(&bold, 4..8)];
+        analyzer.analyze("abc\r\ndef", BaseDirection::Ltr, AnalysisMode::default(), LineBreakConfig::default(), &[], &mut analysis);
+        let crlf_flat = flatten_spans("abc\r\ndef", &crlf_base, &crlf_ov, &mut scratch);
+        itemize_segments_into("abc\r\ndef", 0..8, &analysis, &crlf_flat, &[], &mut splits, &mut got);
+        assert!(got.iter().all(|s| s.all_ascii_or_ext_punct));
+
+        // Neutral-start grapheme clusters resolve their script from same-level continuations.
+        let (arab, deva, latn) = (
+            crate::fonts::locale::Script::from_bytes(*b"Arab"),
+            crate::fonts::locale::Script::from_bytes(*b"Deva"),
+            crate::fonts::locale::Script::from_bytes(*b"Latn"),
+        );
+        let check_scripts = |analyzer: &mut Analyzer,
+                             analysis: &mut Analysis,
+                             scratch: &mut SpanScratch,
+                             splits: &mut Vec<usize>,
+                             got: &mut Vec<ItemizedSegment>,
+                             text: &str,
+                             dir: BaseDirection,
+                             ovs: &[SpanInput<'static>],
+                             expected: &[(&str, crate::fonts::locale::Script)]| {
+            analyzer.analyze(text, dir, AnalysisMode::default(), LineBreakConfig::default(), &[], analysis);
+            let flat = flatten_spans(text, &crlf_base, ovs, scratch);
+            itemize_segments_into(text, 0..text.len(), analysis, &flat, &[], splits, got);
+            let actual: Vec<(&str, crate::fonts::locale::Script)> =
+                got.iter().map(|s| (&text[s.byte_range.clone()], s.script)).collect();
+            assert_eq!(actual, expected, "{text:?} ({dir:?})");
+        };
+        for dir in [BaseDirection::Rtl, BaseDirection::Ltr] {
+            for s in ["\u{06DD}\u{0661}", "\u{06DD}\u{0661}\u{0660}", "\u{0605}\u{0661}", "\u{08E2}\u{0661}"] {
+                check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, s, dir, &[], &[(s, arab)]);
+            }
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "\u{06DD}\u{0661}", dir, &[ov(&big, 2..4)], &[("\u{06DD}\u{0661}", arab)]);
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "\u{0628} \u{06DD}\u{0661} \u{0628}", dir, &[], &[("\u{0628} ", arab), ("\u{06DD}\u{0661}", arab), (" \u{0628}", arab)]);
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "abc\u{06DD}\u{0661}", dir, &[], &[("abc", latn), ("\u{06DD}\u{0661}", arab)]);
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "abc\u{06DD}\u{0661}\u{0660}", dir, &[], &[("abc", latn), ("\u{06DD}\u{0661}\u{0660}", arab)]);
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "abc\u{25CC}\u{093F}", dir, &[], &[("abc", latn), ("\u{25CC}\u{093F}", deva)]);
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "abc \u{093F}", dir, &[ov(&big, 4..7)], &[("abc", latn), (" \u{093F}", deva)]);
+            check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "#\u{0661}", dir, &[], &[("#", latn), ("\u{0661}", arab)]);
+        }
+        check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "\u{25CC}\u{093F}", BaseDirection::Ltr, &[], &[("\u{25CC}\u{093F}", deva)]);
+        check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "\u{25CC}\u{093F}", BaseDirection::Rtl, &[], &[("\u{25CC}", latn), ("\u{093F}", deva)]);
+        check_scripts(&mut analyzer, &mut analysis, &mut scratch, &mut splits, &mut got, "a \u{0301}", BaseDirection::Ltr, &[], &[("a \u{0301}", latn)]);
+    }
+
+    #[test]
+    fn contributes_to_shaping_includes_prepend_cf_and_excludes_invisible_bidi_controls() {
+        use crate::engine::unicode::contributes_to_shaping;
+        for ch in ['\u{06DD}', '\u{0605}', '\u{08E2}', '\u{0600}', '\u{070F}', '\u{180E}'] {
+            let p = rune_unicode::lookup(ch);
+            assert!(contributes_to_shaping(p.general_category(), p.script(), p.grapheme_cluster_break()), "U+{:04X}", ch as u32);
+        }
+        for ch in ['\u{200B}', '\u{061C}', '\u{2066}', '\u{2069}', '\u{200E}', '\u{200F}'] {
+            let p = rune_unicode::lookup(ch);
+            assert!(!contributes_to_shaping(p.general_category(), p.script(), p.grapheme_cluster_break()), "U+{:04X}", ch as u32);
+        }
     }
 }
