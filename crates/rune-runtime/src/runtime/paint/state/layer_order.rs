@@ -35,6 +35,7 @@ impl PaintState {
     /// Subtree (preorder) paint order, then each flying, raised, or lifted-anchor element's
     /// subtree on top. A sticky element paints after its normal siblings (and before overlay
     /// siblings), so it covers the rows it's stuck over.
+    #[inline]
     #[doc(hidden)] pub fn update_layer_paint_order(
         &mut self,
         tree: &types::TreeState,
@@ -43,6 +44,26 @@ impl PaintState {
         is_launched: impl Fn(NodeId) -> bool,
         sticky_of: impl Fn(usize) -> bool,
         exiting: impl Fn(usize) -> bool,
+    ) {
+        self.update_layer_paint_order_dyn(
+            tree,
+            key_index,
+            flying,
+            &is_launched,
+            &sticky_of,
+            &exiting,
+        );
+    }
+
+    #[inline(never)]
+    fn update_layer_paint_order_dyn(
+        &mut self,
+        tree: &types::TreeState,
+        key_index: Option<&crate::runtime::key_index::KeyIndex>,
+        flying: &[(NodeId, MRect)],
+        is_launched: &dyn Fn(NodeId) -> bool,
+        sticky_of: &dyn Fn(usize) -> bool,
+        exiting: &dyn Fn(usize) -> bool,
     ) {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
         let n = tree.nodes.len();
@@ -202,10 +223,10 @@ impl PaintState {
                 for &i_u32 in &self.order_above {
                     let i = i_u32 as usize;
                     let anchor_dep = tree.nodes[i].above.as_ref().and_then(|a| {
-                        crate::runtime::anchor::scope_index_live_in(&tree.nodes, key_index, i, a, &exiting)
+                        crate::runtime::anchor::scope_index_live_in(&tree.nodes, key_index, i, a, exiting)
                     });
                     let boundary_dep = tree.nodes[i].above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
-                        crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, i, &exiting)
+                        crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, i, exiting)
                     });
                     let owner_dep = tree.nodes[i].portal_owner_path().and_then(|owner| {
                         tree.index_of_path(owner).filter(|&j| j != i && !exiting(j) && !tree.is_descendant(j, i))

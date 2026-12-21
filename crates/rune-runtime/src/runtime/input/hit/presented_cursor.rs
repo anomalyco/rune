@@ -458,16 +458,33 @@ impl RuntimeCore {
     /// Variant of [`Self::find_hit_with_presented`] allowing callers to bypass `SpatialGrid` on
     /// fractional-zoom 1-ULP cell boundaries while preserving cached retained runs and zero-alloc
     /// traversal. Holds a shared `self.hit.grids.borrow()` across `f`.
+    #[inline]
     #[doc(hidden)] pub fn find_hit_with_presented_opt_grid<T>(
         &self, x: f32, y: f32, allow_grid: bool, mut f: impl FnMut(usize, NodeId, [f32; 4]) -> Option<T>,
     ) -> Option<T> {
+        let mut out = None;
+        self.find_hit_with_presented_opt_grid_dyn(x, y, allow_grid, &mut |k, id, r| {
+            out = f(k, id, r);
+            out.is_some()
+        });
+        out
+    }
+
+    #[inline(never)]
+    fn find_hit_with_presented_opt_grid_dyn(
+        &self,
+        x: f32,
+        y: f32,
+        allow_grid: bool,
+        visit: &mut dyn FnMut(usize, NodeId, [f32; 4]) -> bool,
+    ) -> bool {
         let slice = &self.hit.hits;
         let base_len = slice.len();
         let Some(bridge) = self.paint.present.as_deref() else {
             return if allow_grid {
-                self.find_base_hit_index_at(x, y, f)
+                self.find_base_hit_index_at(x, y, |k, id, r| visit(k, id, r).then_some(())).is_some()
             } else {
-                slice.iter().enumerate().rev().find_map(|(k, &(id, r))| f(k, id, r))
+                slice.iter().enumerate().rev().any(|(k, &(id, r))| visit(k, id, r))
             };
         };
         let point = Vec2::new(x, y);
@@ -545,10 +562,10 @@ impl RuntimeCore {
                                     return None;
                                 }
                                 let unified_k = run.hit_slot + run.prefix_targets + local_idx;
-                                f(unified_k, binding.node_id, clipped_rect.edges())
+                                visit(unified_k, binding.node_id, clipped_rect.edges()).then_some(())
                             });
                             if hit.is_some() {
-                                return hit;
+                                return true;
                             }
                             continue;
                         }
@@ -573,8 +590,8 @@ impl RuntimeCore {
                                 .map_or(0, |idx| { local_cursor = idx; idx })
                         };
                         let unified_k = run.hit_slot + run.prefix_targets + local_idx;
-                        if let Some(out) = f(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
-                            return Some(out);
+                        if visit(unified_k, NodeId(entry.target.0), entry.clipped_rect.edges()) {
+                            return true;
                         }
                     }
                 }
@@ -585,10 +602,10 @@ impl RuntimeCore {
                     rem_targets = rem_targets.saturating_sub(bridge.contents[c_end].targets.len());
                 }
                 let (id, r) = slice[k];
-                if let Some(out) = f(k + rem_targets, id, r) { return Some(out); }
+                if visit(k + rem_targets, id, r) { return true; }
             }
         }
-        None
+        false
     }
 
     /// Visits merged normal UI hits and retained `PresentedFrame::hit_order` entries at `(x, y)`
