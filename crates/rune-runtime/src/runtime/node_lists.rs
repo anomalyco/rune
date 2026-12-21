@@ -111,8 +111,9 @@ impl NodeLists {
     }
 
     fn lists_mut(&mut self) -> [&mut Vec<usize>; 16] {
-        // Every mutating operation on `NodeLists` goes through `lists_mut`, so resetting here
-        // prevents a cached `rewind_targets` slice from outliving the lists it matched.
+        // Every bulk mutating operation goes through `lists_mut` (`push_node` calls
+        // `clear_rewind_targets` directly), so resetting here prevents a cached `rewind_targets`
+        // slice from outliving the lists it matched.
         self.clear_rewind_targets();
         let Self {
             scrolls,
@@ -182,129 +183,208 @@ impl NodeLists {
             .collect()
     }
 
-    /// Classifies a single node into the lists it belongs in, in the order of [`Self::lists`].
+    // Bit positions match the slot order of `Self::lists`.
+    const BIT_SCROLLS: u16 = 1 << 0;
+    const BIT_ON_LAYOUT: u16 = 1 << 1;
+    const BIT_ON_SCREEN_LAYOUT: u16 = 1 << 2;
+    const BIT_ON_DRAWN_LAYOUT: u16 = 1 << 3;
+    const BIT_ON_VISIBLE: u16 = 1 << 4;
+    const BIT_ON_VISIBLE_ROWS: u16 = 1 << 5;
+    const BIT_ON_SCROLL_OFFSET: u16 = 1 << 6;
+    const BIT_AT_BOTTOM: u16 = 1 << 7;
+    const BIT_LIVE: u16 = 1 << 8;
+    const BIT_SCROLL_SNAPS: u16 = 1 << 9;
+    const BIT_DRAWN_RECT: u16 = 1 << 10;
+    const BIT_REVEAL_CARET: u16 = 1 << 11;
+    const BIT_HOVER_GROUP_MEMBERS: u16 = 1 << 12;
+    const BIT_LIVE_SOURCES: u16 = 1 << 13;
+    const BIT_ON_SCROLL_OFFSET_TX: u16 = 1 << 14;
+    const BIT_HOVER_OR_PRESS_NODES: u16 = 1 << 15;
+
+    /// Classifies a single node into a bitmask of the lists it belongs in, matching the slot order
+    /// of [`Self::lists`].
     #[inline]
-    fn sort_node(i: usize, n: &Node, mut put: impl FnMut(usize, usize)) {
-        let mut has_live = false;
-        let mut has_scroll_chrome = false;
-        let mut has_hover_or_press =
-            n.vis_flags.hover_group() || n.vis.hover().a > 0.0 || n.vis.press().a > 0.0;
-        if let Some(c) = n.cold.get() {
-            if c.scroll.is_some() {
-                put(0, i);
-                if c.rare
-                    .get()
-                    .and_then(|r| r.scroll_snap.as_deref())
-                    .is_some_and(|s| s.snap_type.is_active())
-                    || n.handlers.get().is_some_and(|h| h.on_scroll_snap.is_some())
-                {
-                    put(9, i);
+    fn classify_mask(n: &Node) -> u16 {
+        let cold_extra = n.cold.extra();
+        let handlers = n.handlers.get();
+        let vis_extra = n.vis.cold.extra_get();
+        let mut mask = if n.vis_flags.hover_group() {
+            Self::BIT_HOVER_OR_PRESS_NODES
+        } else {
+            0
+        };
+        if cold_extra.is_none() && handlers.is_none() && vis_extra.is_none() {
+            return mask;
+        }
+        if let Some(ex) = cold_extra {
+            if let Some(c) = ex.cold.get() {
+                let is_scroll = c.scroll.is_some();
+                if is_scroll {
+                    mask |= Self::BIT_SCROLLS;
+                }
+                if let Some(r) = c.rare.get() {
+                    if is_scroll
+                        && r.scroll_snap
+                            .as_deref()
+                            .is_some_and(|s| s.snap_type.is_active())
+                    {
+                        mask |= Self::BIT_SCROLL_SNAPS;
+                    }
+                    if !r.live.is_empty() {
+                        mask |= Self::BIT_LIVE | Self::BIT_LIVE_SOURCES;
+                    }
+                    if r.scroll_chrome.is_some() {
+                        mask |= Self::BIT_ON_SCROLL_OFFSET;
+                    }
+                    if (mask & Self::BIT_HOVER_OR_PRESS_NODES) == 0
+                        && !r.data.is_empty()
+                        && crate::el::data::press_visual_extra(r.data.as_slice())
+                            .is_some_and(|p| p.press_inset_bits.is_some())
+                    {
+                        mask |= Self::BIT_HOVER_OR_PRESS_NODES;
+                    }
                 }
             }
-            if let Some(r) = c.rare.get() {
-                has_live = !r.live.is_empty();
-                has_scroll_chrome = r.scroll_chrome.is_some();
-            }
-            if !has_hover_or_press
-                && n.press_visual_extra()
-                    .is_some_and(|p| p.press_inset_bits.is_some())
+            if let Some(te) = ex
+                .text
+                .as_ref()
+                .and_then(|nt| nt.spec.cold.get())
+                .and_then(|tc| tc.rare.get())
+                .and_then(|tr| tr.extra.get())
             {
-                has_hover_or_press = true;
+                if te.live.is_some() {
+                    mask |= Self::BIT_LIVE | Self::BIT_LIVE_SOURCES;
+                } else if (mask & Self::BIT_LIVE_SOURCES) == 0
+                    && te.pills.iter().any(crate::text::PillChip::has_image)
+                {
+                    mask |= Self::BIT_LIVE_SOURCES;
+                }
             }
         }
-        let mut put_scroll_offset = false;
-        if let Some(h) = n.handlers.get() {
-            if h.on_layout.is_some() {
-                put(1, i);
-            }
-            if h.on_screen_layout.is_some() {
-                put(2, i);
-            }
-            if h.on_drawn_layout.is_some() {
-                put(3, i);
-            }
-            if h.drawn_rect.is_some() {
-                put(10, i);
-            }
-            if h.reveal_caret.is_some() {
-                put(11, i);
-            }
-            if h.on_visible.is_some() || h.on_intersection.is_some() {
-                put(4, i);
-            }
-            if h.on_visible_rows.is_some()
-                || h.on_fully_visible_rows.is_some()
-                || h.on_visible_rows_detail.is_some()
-            {
-                put(5, i);
-            }
-            if h.on_scroll_offset.is_some() {
-                put(6, i);
-                put_scroll_offset = true;
-            }
-            if h.on_scroll_offset_tx.is_some() {
-                put(14, i);
-            }
-            if h.on_at_bottom.is_some() || h.on_far_from_bottom.is_some() || h.on_near_top.is_some()
-            {
-                put(7, i);
-            }
+        if let Some(h) = handlers {
             if h.has_press_scale() || h.press_offset.is_some() {
-                has_hover_or_press = true;
+                mask |= Self::BIT_HOVER_OR_PRESS_NODES;
+            }
+            if let Some(m) = h.mid.get() {
+                if m.on_layout.is_some() {
+                    mask |= Self::BIT_ON_LAYOUT;
+                }
+                if m.on_visible.is_some() {
+                    mask |= Self::BIT_ON_VISIBLE;
+                }
+                if let Some(hr) = m.rare.get() {
+                    if hr.on_screen_layout.is_some() {
+                        mask |= Self::BIT_ON_SCREEN_LAYOUT;
+                    }
+                    if hr.on_drawn_layout.is_some() {
+                        mask |= Self::BIT_ON_DRAWN_LAYOUT;
+                    }
+                    if hr.drawn_rect.is_some() {
+                        mask |= Self::BIT_DRAWN_RECT;
+                    }
+                    if hr.reveal_caret.is_some() {
+                        mask |= Self::BIT_REVEAL_CARET;
+                    }
+                    if hr.on_intersection.is_some() {
+                        mask |= Self::BIT_ON_VISIBLE;
+                    }
+                    if hr.on_visible_rows.is_some()
+                        || hr.on_fully_visible_rows.is_some()
+                        || hr.on_visible_rows_detail.is_some()
+                    {
+                        mask |= Self::BIT_ON_VISIBLE_ROWS;
+                    }
+                    if hr.on_scroll_offset.is_some() {
+                        mask |= Self::BIT_ON_SCROLL_OFFSET;
+                    }
+                    if hr.on_scroll_offset_tx.is_some() {
+                        mask |= Self::BIT_ON_SCROLL_OFFSET_TX;
+                    }
+                    if hr.on_at_bottom.is_some()
+                        || hr.on_far_from_bottom.is_some()
+                        || hr.on_near_top.is_some()
+                    {
+                        mask |= Self::BIT_AT_BOTTOM;
+                    }
+                    if (mask & Self::BIT_SCROLLS) != 0 && hr.on_scroll_snap.is_some() {
+                        mask |= Self::BIT_SCROLL_SNAPS;
+                    }
+                }
             }
         }
-        if has_scroll_chrome && !put_scroll_offset {
-            put(6, i);
-        }
-        let mut has_live_source = has_live;
-        if let Some(v) = n.vis.cold.get() {
-            let shader_live = v.shader.as_ref().is_some_and(|s| s.has_live());
-            let shape_live = v.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some());
-            if shader_live || shape_live {
-                has_live = true;
-                has_live_source = true;
+        if let Some(vx) = vis_extra {
+            if vx.box_paint.hover.a > 0.0 || vx.box_paint.press.a > 0.0 {
+                mask |= Self::BIT_HOVER_OR_PRESS_NODES;
             }
-            if v.pixels.is_some()
-                || v.shader.as_ref().is_some_and(|s| s.has_textures())
-            {
-                has_live_source = true;
+            if let Some(v) = vx.cold.get() {
+                if v.hover_alone || v.hover_fill.is_some() || v.press_fill.is_some() {
+                    mask |= Self::BIT_HOVER_OR_PRESS_NODES;
+                }
+                if let Some(ve) = v.rare.get().and_then(|r| r.extra.get()) {
+                    if let Some(shader) = ve.shader.as_ref() {
+                        if shader.has_live() {
+                            mask |= Self::BIT_LIVE | Self::BIT_LIVE_SOURCES;
+                        } else if shader.has_textures() {
+                            mask |= Self::BIT_LIVE_SOURCES;
+                        }
+                    }
+                    if ve.shape_builder.as_ref().is_some_and(|sb| sb.live_source().is_some()) {
+                        mask |= Self::BIT_LIVE | Self::BIT_LIVE_SOURCES;
+                    }
+                    if ve.pixels.is_some() {
+                        mask |= Self::BIT_LIVE_SOURCES;
+                    }
+                    if ve.group_motion.is_some()
+                        || ve.hover_share.is_some()
+                        || ve.group_scale.is_some()
+                    {
+                        mask |= Self::BIT_HOVER_GROUP_MEMBERS | Self::BIT_HOVER_OR_PRESS_NODES;
+                    } else if (mask & Self::BIT_HOVER_OR_PRESS_NODES) == 0
+                        && (ve.hover_scale.is_some()
+                            || ve.hover_border.is_some()
+                            || ve.hover_radius.is_some()
+                            || ve.hover_brightness.is_some()
+                            || ve.press_color.is_some()
+                            || ve.press_border.is_some()
+                            || ve.press_brightness.is_some())
+                    {
+                        mask |= Self::BIT_HOVER_OR_PRESS_NODES;
+                    }
+                }
             }
-            if v.group_motion.is_some() || v.hover_share.is_some() || v.group_scale.is_some() {
-                put(12, i);
-                has_hover_or_press = true;
-            } else if v.hover_alone
-                || v.hover_scale.is_some()
-                || v.hover_fill.is_some()
-                || v.hover_border.is_some()
-                || v.hover_radius.is_some()
-                || v.hover_brightness.is_some()
-                || v.press_color.is_some()
-                || v.press_fill.is_some()
-                || v.press_border.is_some()
-                || v.press_brightness.is_some()
-            {
-                has_hover_or_press = true;
-            }
         }
-        if has_hover_or_press {
-            put(15, i);
-        }
-        let tc = n.text_spec().and_then(|t| t.cold.get());
-        if has_live || tc.is_some_and(|c| c.live.is_some()) {
-            put(8, i);
-            has_live_source = true;
-        }
-        if has_live_source
-            || tc.is_some_and(|c| c.pills.iter().any(crate::text::PillChip::has_image))
-        {
-            put(13, i);
-        }
+        mask
     }
 
-    /// Each node, with the lists it belongs in, in the order of [`Self::lists`].
-    fn sort(nodes: &[Node], mut put: impl FnMut(usize, usize)) {
-        for (i, n) in nodes.iter().enumerate() {
-            Self::sort_node(i, n, &mut put);
+    /// Appends `i` to every list whose bit is set in `mask` (ordered by [`Self::lists`]), without
+    /// materializing a temporary `[&mut Vec<usize>; 16]` array on the caller's stack.
+    #[inline(never)]
+    fn push_mask(&mut self, i: usize, mut mask: u16) {
+        while mask != 0 {
+            let bit = mask.trailing_zeros();
+            mask &= mask - 1;
+            let list = match bit {
+                0 => &mut self.scrolls,
+                1 => &mut self.on_layout,
+                2 => &mut self.on_screen_layout,
+                3 => &mut self.on_drawn_layout,
+                4 => &mut self.on_visible,
+                5 => &mut self.on_visible_rows,
+                6 => &mut self.on_scroll_offset,
+                7 => &mut self.at_bottom,
+                8 => &mut self.live,
+                9 => &mut self.scroll_snaps,
+                10 => &mut self.drawn_rect,
+                11 => &mut self.reveal_caret,
+                12 => &mut self.hover_group_members,
+                13 => &mut self.live_sources,
+                14 => &mut self.on_scroll_offset_tx,
+                _ => {
+                    debug_assert_eq!(bit, 15);
+                    &mut self.hover_or_press_nodes
+                }
+            };
+            list.push(i);
         }
     }
 
@@ -316,8 +396,11 @@ impl NodeLists {
 
     #[inline]
     #[doc(hidden)] pub fn push_node(&mut self, i: usize, n: &Node) {
-        let mut lists = self.lists_mut();
-        Self::sort_node(i, n, |k, idx| lists[k].push(idx));
+        self.clear_rewind_targets();
+        let mask = Self::classify_mask(n);
+        if mask != 0 {
+            self.push_mask(i, mask);
+        }
     }
 
     /// Carries every sparse list's indices within `old_start..old_end` from `prev` into `self`,
@@ -376,8 +459,12 @@ impl NodeLists {
 
     fn fill(&mut self, nodes: &[Node]) {
         self.clear();
-        let mut lists = self.lists_mut();
-        Self::sort(nodes, |k, i| lists[k].push(i));
+        for (i, n) in nodes.iter().enumerate() {
+            let mask = Self::classify_mask(n);
+            if mask != 0 {
+                self.push_mask(i, mask);
+            }
+        }
     }
 
     /// Whether these are the lists of `nodes`, found without allocating (a test counting a
@@ -387,10 +474,15 @@ impl NodeLists {
         let lists = self.lists();
         let mut next = [0usize; 16];
         let mut same = true;
-        Self::sort(nodes, |k, i| {
-            same &= lists[k].get(next[k]) == Some(&i);
-            next[k] += 1;
-        });
+        for (i, n) in nodes.iter().enumerate() {
+            let mut mask = Self::classify_mask(n);
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                same &= lists[k].get(next[k]) == Some(&i);
+                next[k] += 1;
+            }
+        }
         same && lists.iter().zip(next).all(|(list, n)| list.len() == n)
     }
 }
