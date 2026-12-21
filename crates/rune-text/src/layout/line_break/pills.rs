@@ -5,6 +5,9 @@ use crate::*;
 
 use super::{ActiveCap, Anchor, BoxMetaMap, CapsMap, LineCap};
 
+/// Minimum `PILL_BOX` count on a line before indexing trailing boxes in `PillBreakScratch::trails`.
+const PILL_TRAIL_INDEX_THRESHOLD: usize = 8;
+
 /// Reusable scratch buffers shared across lines of a single `collect_misplaced_pills` pass.
 #[derive(Default)]
 struct PillBreakScratch<'a> {
@@ -13,6 +16,7 @@ struct PillBreakScratch<'a> {
     atoms: Vec<(usize, usize, f32, bool, bool)>,
     stale_lines: Vec<bool>,
     boxes: Vec<InlineBoxView<'a>>,
+    trails: FxHashMap<u64, usize>,
 }
 
 impl PillBreakScratch<'_> {
@@ -22,6 +26,7 @@ impl PillBreakScratch<'_> {
         self.next_clusters.clear();
         self.atoms.clear();
         self.boxes.clear();
+        self.trails.clear();
     }
 }
 
@@ -282,11 +287,23 @@ pub(super) fn collect_misplaced_pills(
             PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
             _ => None,
         }));
+        let use_trail_index = scratch.boxes.len() > PILL_TRAIL_INDEX_THRESHOLD;
+        if use_trail_index {
+            for (i, b) in scratch.boxes.iter().enumerate() {
+                if b.id & 1 == 1 {
+                    scratch.trails.entry(b.id).or_insert(i);
+                }
+            }
+        }
         let m = line.metrics();
         let at = |x: f32| x - m.inline_min_coord - m.offset;
         let mut adjusted = false;
         for (k, lead) in scratch.boxes.iter().enumerate().filter(|(_, b)| b.id & 1 == 0) {
-            let trail = scratch.boxes.iter().find(|b| b.id == lead.id | 1);
+            let trail = if use_trail_index {
+                scratch.trails.get(&(lead.id | 1)).map(|&i| &scratch.boxes[i])
+            } else {
+                scratch.boxes.iter().find(|b| b.id == lead.id | 1)
+            };
             if trail.is_some_and(|t| at(t.x) + t.width <= room + 0.5) { continue; }
             let Some(&(lead_index, _)) = box_meta.get(&lead.id) else { continue };
             let trail_end = box_meta.get(&(lead.id | 1)).map_or(usize::MAX, |&(idx, _)| idx);

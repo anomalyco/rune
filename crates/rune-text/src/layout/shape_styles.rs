@@ -2,6 +2,7 @@
 //! [`TextSystem::layout_input`](super::shape).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::ops::{Deref, Range};
 use std::rc::Rc;
 
@@ -332,7 +333,7 @@ pub(super) fn family_slice_bytes(slice: Option<&[FontFamilyName<'static>]>) -> u
 }
 
 #[inline]
-fn named_map_bytes<V>(map: &FxHashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> usize) -> usize {
+fn named_map_bytes<V>(map: &HashMap<Box<str>, V>, value_bytes: impl Fn(&V) -> usize) -> usize {
     let table = crate::layout::cache::hashbrown_map_bytes(map.capacity(), std::mem::size_of::<(Box<str>, V)>());
     let entries: usize = map.iter().map(|(k, v)| k.len().saturating_add(value_bytes(v))).sum();
     table.saturating_add(entries)
@@ -411,7 +412,7 @@ pub(crate) struct FamilyStackCache {
     pub(super) mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) system_mono: Option<(Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) resolved_ids: [Option<crate::engine::FamilyStack>; 3],
-    named: FxHashMap<Box<str>, (Rc<[FontFamilyName<'static>]>, usize)>,
+    named: HashMap<Box<str>, (Rc<[FontFamilyName<'static>]>, usize)>,
     pub(super) plain_ascii_plan: PlainAsciiPlanCache,
     shape_scratch: Option<Box<ShapeScratch>>,
     lease: crate::layout::cache::CacheLease,
@@ -508,7 +509,7 @@ impl FamilyStackCache {
         self.mono = None;
         self.system_mono = None;
         self.resolved_ids = Default::default();
-        self.named = FxHashMap::default();
+        self.named = HashMap::new();
         self.plain_ascii_plan.clear();
         self.shape_scratch = None;
         self.sync_gauge();

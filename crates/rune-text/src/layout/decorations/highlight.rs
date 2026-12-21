@@ -69,7 +69,6 @@ impl TextSystem {
             intervals: Vec::new(),
             para_lines: None,
         };
-        let mut col_boxes = Vec::new();
         for h in highlights {
             let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
             if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) { continue; }
@@ -101,13 +100,26 @@ impl TextSystem {
                 TextFlow::Columns(cl) => {
                     let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
                     fill_range_boxes(&cl.layout, 0, (a, b), &mut scratch);
+                    if scratch.rects.is_empty() || 0.0 > rows.end { continue; }
+                    debug_assert!(scratch.rects.is_sorted_by_key(|&(_, li)| li));
+                    let (mut cursor, mut prev_start) = (0usize, 0usize);
                     for (ci, col) in cl.columns.iter().enumerate() {
-                        if col.height < rows.start || 0.0 > rows.end { continue; }
-                        col_boxes.clear();
-                        col_boxes.extend(scratch.rects.iter().copied().filter(|&(_, li)| col.lines.contains(&li)));
-                        if col_boxes.is_empty() { continue; }
+                        if col.height < rows.start || col.lines.start >= col.lines.end { continue; }
+                        if col.lines.start < prev_start {
+                            cursor = scratch.rects.partition_point(|&(_, li)| li < col.lines.start);
+                        } else {
+                            while cursor < scratch.rects.len() && scratch.rects[cursor].1 < col.lines.start {
+                                cursor += 1;
+                            }
+                        }
+                        prev_start = col.lines.start;
+                        let mut end = cursor;
+                        while end < scratch.rects.len() && scratch.rects[end].1 < col.lines.end {
+                            end += 1;
+                        }
+                        if cursor == end { continue; }
                         push_highlight_boxes(
-                            &cl.layout, ci, 0, scratch.lines.as_mut(), &col_boxes, a..b,
+                            &cl.layout, ci, 0, scratch.lines.as_mut(), &scratch.rects[cursor..end], a..b,
                             [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
                         );
                     }

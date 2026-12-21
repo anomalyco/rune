@@ -7,7 +7,7 @@ use rune_core::HashMap;
 
 use std::sync::Arc;
 
-use super::retire::{RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
+use super::retire::{EvictScratch, RETIRE_SYNC_SHAPED_CAP, RetiredEntryMode};
 use super::tracker::{apply_cost_delta, shaped_heap_bytes, stage2_heap_bytes};
 #[cfg(test)]
 use super::layout_heap_bytes;
@@ -457,13 +457,37 @@ impl Cache<Rc<BrokenParagraph>> {
         }
     }
 
+    /// Transfers evicted Stage-1 ownership via `shapes`, indexing shared survivors after one miss.
+    fn credit_shared_evicted(&mut self, shapes: &ShapeIndex, mut s: Box<EvictScratch>) {
+        let (mut fallback, mut scanned): (Option<HashMap<(u64, usize), u64>>, bool) = (None, false);
+        for (shaped, s_cost, shape_key) in s.shared_evicted.drain(..) {
+            if Arc::strong_count(&shaped) <= 1 || self.map.is_empty() { continue; }
+            let key = (shape_key, Arc::as_ptr(&shaped).addr());
+            let target_key = shapes.get(&shape_key).copied()
+                .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
+                .or_else(|| if let Some(fb) = fallback.as_ref() {
+                    fb.get(&key).copied()
+                } else if !scanned {
+                    scanned = true;
+                    self.map.iter().find(|(_, e)| e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).map(|(&k, _)| k)
+                } else {
+                    fallback.get_or_insert_with(|| self.map.iter()
+                        .filter(|(_, e)| Arc::strong_count(&e.value.shaped) > 1)
+                        .map(|(&k, e)| ((e.shape, Arc::as_ptr(&e.value.shaped).addr()), k))
+                        .collect()).get(&key).copied()
+                });
+            if let Some(tk) = target_key { self.credit_stage1_sibling(tk, s_cost); }
+        }
+        self.restore_evict_scratch(s);
+    }
+
     /// Like [`Self::retain`], transferring Stage-1 byte ownership to surviving sibling widths
     /// sharing the same `Arc<ShapedParagraph>`.
     #[inline]
-    pub(super) fn retain_broken(&mut self, mut f: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_broken_inner(&mut f); }
+    pub(super) fn retain_broken(&mut self, shapes: &ShapeIndex, mut f: impl FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) { self.retain_broken_inner(shapes, &mut f); }
 
     #[inline(never)]
-    fn retain_broken_inner(&mut self, f: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
+    fn retain_broken_inner(&mut self, shapes: &ShapeIndex, f: &mut dyn FnMut(&u64, &mut Entry<Rc<BrokenParagraph>>) -> bool) {
         let mut scratch = self.evict_scratch.take();
         let tracker = &self.tracker;
         let bytes = &mut self.bytes;
@@ -492,16 +516,7 @@ impl Cache<Rc<BrokenParagraph>> {
         } else {
             for (_, e) in map.extract_if(|k, e| !f(k, e)) { drop_one(e, None); }
         }
-        if let Some(mut s) = scratch {
-            for (shaped, s_cost, shape_key) in s.shared_evicted.drain(..) {
-                if Arc::strong_count(&shaped) <= 1 { continue; }
-                let target_key = self.map.iter().find_map(|(&k, e)| {
-                    (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)
-                });
-                if let Some(tk) = target_key { self.credit_stage1_sibling(tk, s_cost); }
-            }
-            self.restore_evict_scratch(s);
-        }
+        if let Some(s) = scratch { self.credit_shared_evicted(shapes, s); }
         if let Some(l1) = self.l1.as_deref_mut() { l1.invalidate_all(); }
         self.l1_len = self.map.len();
         self.clear_prob_if_empty();
@@ -627,17 +642,7 @@ impl Cache<Rc<BrokenParagraph>> {
         } else {
             release(None);
         }
-        if let Some(mut s) = scratch {
-            for (shaped, s_cost, shape_key) in s.shared_evicted.drain(..) {
-                if Arc::strong_count(&shaped) <= 1 { continue; }
-                let hint = shapes.get(&shape_key).copied();
-                let target_key = hint
-                    .filter(|k| self.map.get(k).is_some_and(|e| Arc::ptr_eq(&e.value.shaped, &shaped)))
-                    .or_else(|| self.map.iter().find_map(|(&k, e)| (e.shape == shape_key && Arc::ptr_eq(&e.value.shaped, &shaped)).then_some(k)));
-                if let Some(tk) = target_key { self.credit_stage1_sibling(tk, s_cost); }
-            }
-            self.restore_evict_scratch(s);
-        }
+        if let Some(s) = scratch { self.credit_shared_evicted(shapes, s); }
         if evicted {
             self.l1_len = self.map.len();
             self.clear_prob_if_empty();
