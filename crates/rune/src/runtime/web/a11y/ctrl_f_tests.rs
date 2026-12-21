@@ -173,6 +173,14 @@ fn wrapped_hanging_ws_sibling_control_labels_and_textbox_clip_box() {
                     .child(text("Ctrl+S").font(TextStyle::new(12.0, 400.0))),
             )
             .child(
+                row().key("wrap-latin-btn").role("button").w(34.0).on_press(|_: &mut State| {})
+                    .child(text("foobar").font(TextStyle::new(14.0, 400.0)).wrap().wrap_anywhere().w(24.0)),
+            )
+            .child(
+                row().key("wrap-cjk-btn").role("button").w(56.0).on_press(|_: &mut State| {})
+                    .child(text("日本語テスト").font(TextStyle::new(14.0, 400.0)).wrap().wrap_anywhere().w(44.0)),
+            )
+            .child(
                 text_input(&s.query, TextStyle::new(14.0, 400.0)).key("padded-field").single_line()
                     .label("Query").placeholder("Find", ph).padding(8.0).size(160.0, 32.0)
                     .on_edit(|s: &mut State| &mut s.query),
@@ -197,8 +205,24 @@ fn wrapped_hanging_ws_sibling_control_labels_and_textbox_clip_box() {
     assert_eq!(save.text, "Save Ctrl+S");
     assert!(!save.label_only);
     assert_eq!(save.runs.len(), 2);
-    assert_eq!(save.runs[0].text, "Save");
-    assert_eq!(save.runs[1].text, "Ctrl+S");
+    assert_eq!((save.runs[0].text.as_str(), save.runs[0].sep_before), ("Save", false));
+    assert_eq!((save.runs[1].text.as_str(), save.runs[1].sep_before), ("Ctrl+S", true));
+    let jsave = find_json(&json_items, "save-btn");
+    assert_eq!(jsave["u"][0].get("sb"), None);
+    assert_eq!(jsave["u"][1]["sb"], json!(1));
+
+    let wrap_latin = find_item(&items, "wrap-latin-btn");
+    assert_eq!(wrap_latin.text, "foobar");
+    assert!(!wrap_latin.label_only);
+    assert!(wrap_latin.runs.len() >= 2, "expected 'foobar' to wrap at 24pt: {:?}", wrap_latin.runs);
+    assert!(wrap_latin.runs.iter().all(|r| !r.sep_before), "wrapped lines of one leaf must not set sep_before");
+    assert_eq!(wrap_latin.runs.iter().map(|r| r.text.as_str()).collect::<String>(), "foobar");
+
+    let wrap_cjk = find_item(&items, "wrap-cjk-btn");
+    assert_eq!(wrap_cjk.text, "日本語テスト");
+    assert!(!wrap_cjk.label_only);
+    assert!(wrap_cjk.runs.iter().all(|r| !r.sep_before), "wrapped CJK lines must not set sep_before");
+    assert_eq!(wrap_cjk.runs.iter().map(|r| r.text.as_str()).collect::<String>(), "日本語テスト");
 
     let padded = find_item(&items, "padded-field");
     assert_eq!(padded.clip_box, Some([8.0, 0.0, 144.0, 32.0]));

@@ -17840,7 +17840,23 @@ test('syncA11y separates sibling positioned control runs with a space text node,
                 s: 13, f: ['sans', 500, 16, 0, false, 'start'],
                 u: [
                     { t: 'Save', r: [8, 4, 30, 16] },
-                    { t: 'Ctrl+S', r: [56, 4, 48, 16] },
+                    { t: 'Ctrl+S', r: [56, 4, 48, 16], sb: 1 },
+                ],
+            },
+            {
+                k: 'button', p: '#0/wrap-latin', r: [0, 0, 40, 40], t: 'foobar',
+                s: 13, f: ['sans', 400, 16, 0, false, 'start'],
+                u: [
+                    { t: 'foo', r: [4, 4, 24, 16] },
+                    { t: 'bar', r: [4, 20, 24, 16] },
+                ],
+            },
+            {
+                k: 'button', p: '#0/wrap-cjk', r: [0, 0, 56, 40], t: '日本語テスト',
+                s: 13, f: ['sans', 400, 16, 0, false, 'start'],
+                u: [
+                    { t: '日本語', r: [4, 4, 42, 16] },
+                    { t: 'テスト', r: [4, 20, 42, 16] },
                 ],
             },
             {
@@ -17875,6 +17891,14 @@ test('syncA11y separates sibling positioned control runs with a space text node,
         assert.equal(save.children.map(c => c.textContent).join(''), 'Save Ctrl+S');
         assert.match(save.children[0].style.cssText, /left:8px;top:4px;/);
         assert.match(save.children[2].style.cssText, /left:56px;top:4px;/);
+
+        const wrapLatin = h.a11yNodes.get('button:#0/wrap-latin');
+        assert.equal(wrapLatin.children.length, 2);
+        assert.equal(wrapLatin.children.map(c => c.textContent).join(''), 'foobar');
+
+        const wrapCjk = h.a11yNodes.get('button:#0/wrap-cjk');
+        assert.equal(wrapCjk.children.length, 2);
+        assert.equal(wrapCjk.children.map(c => c.textContent).join(''), '日本語テスト');
 
         const solo = h.a11yNodes.get('button:#0/solo');
         assert.equal(solo.children.length, 1);

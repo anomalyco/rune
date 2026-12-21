@@ -150,7 +150,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                 out.push(A11yRun {
                     text, href: None, path: None, link: None, description: None,
                     rect: Some(scale_positioned_rect(r, scale)), lang,
-                    shaped_width: None, soft_wrap_slack: None,
+                    shaped_width: None, soft_wrap_slack: None, sep_before: false,
                 });
             }
         });
@@ -185,12 +185,12 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                             out.push(A11yRun {
                                 text: label, href: real_href, path: Some(path.to_owned()),
                                 link: Some(idx), description, rect: scaled, lang,
-                                shaped_width: None, soft_wrap_slack: None,
+                                shaped_width: None, soft_wrap_slack: None, sep_before: false,
                             });
                         } else {
                             out.push(A11yRun {
                                 text: label, href: None, path: None, link: None, description: None, rect: scaled, lang,
-                                shaped_width: None, soft_wrap_slack: None,
+                                shaped_width: None, soft_wrap_slack: None, sep_before: false,
                             });
                         }
                     }
@@ -227,7 +227,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
         if lang.is_none() && let Some(last) = out.last_mut().filter(|r| r.is_plain()) {
             last.text.push_str(&text);
         } else {
-            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang, shaped_width: None, soft_wrap_slack: None });
+            out.push(A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang, shaped_width: None, soft_wrap_slack: None, sep_before: false });
         }
     };
     let push_plain_range = |out: &mut Vec<A11yRun>, a: usize, b: usize| {
@@ -253,7 +253,7 @@ fn union_source_rect(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
                         out.push(A11yRun {
                             text: label, href: real_href, path: Some(path.to_owned()),
                             link: Some(idx), description, rect: None, lang,
-                            shaped_width: None, soft_wrap_slack: None,
+                            shaped_width: None, soft_wrap_slack: None, sep_before: false,
                         });
                     } else {
                         push_plain(&mut out, label, lang);
@@ -524,11 +524,19 @@ fn push_leaf_control_runs(
         if nj.role() != "list-marker"
             && let Some(spec) = nj.text_spec().filter(|t| !t.redacted && nj.input.is_none())
             && let Some(rel) = rel_box_pts(core, root_idx, j)
-            && let Some(leaf) = push_leaf_control_runs(core, j, spec, rel, root_scale, &mut runs)
         {
-            if !visible.is_empty() { visible.push(' '); }
-            visible.push_str(&leaf);
-            primary.get_or_insert_with(|| (clean_zero(round1(spec.style.size * root_scale)), a11y_font_for(core, spec, root_scale)));
+            let start_len = runs.len();
+            if let Some(leaf) = push_leaf_control_runs(core, j, spec, rel, root_scale, &mut runs) {
+                if start_len > 0 && runs.len() > start_len
+                    && runs[start_len - 1].text.chars().last().is_some_and(|c| !c.is_whitespace())
+                    && !runs[start_len].text.starts_with(char::is_whitespace)
+                {
+                    runs[start_len].sep_before = true;
+                }
+                if !visible.is_empty() { visible.push(' '); }
+                visible.push_str(&leaf);
+                primary.get_or_insert_with(|| (clean_zero(round1(spec.style.size * root_scale)), a11y_font_for(core, spec, root_scale)));
+            }
         }
         true
     };
@@ -667,9 +675,12 @@ mod tests {
         let mut with_tw = plain.clone();
         with_tw.shaped_width = Some(12.3);
         assert!(!with_tw.is_plain());
-        let mut with_sw = plain;
+        let mut with_sw = plain.clone();
         with_sw.soft_wrap_slack = Some(4.5);
         assert!(!with_sw.is_plain());
+        let mut with_sb = plain;
+        with_sb.sep_before = true;
+        assert!(!with_sb.is_plain());
 
         let base = A11yItem::new("button", "#0/b", [0.0, 0.0, 40.0, 20.0]).to_json();
         assert_eq!(base.get("lo"), None);
@@ -680,15 +691,17 @@ mod tests {
         item.label_only = true;
         item.shaped_width = Some(48.4);
         item.clip_box = Some([8.0, 0.0, 84.0, 20.0]);
-        item.runs = vec![with_tw, with_sw];
+        item.runs = vec![with_tw, with_sw, with_sb];
         let v = item.to_json();
         assert_eq!(v["lo"], true);
         assert_eq!(v["tw"], 48.4);
         assert_eq!(v["cb"], rune_json::json!([8.0, 0.0, 84.0, 20.0]));
         assert_eq!(v["u"][0]["tw"], 12.3);
         assert_eq!(v["u"][0].get("sw"), None);
+        assert_eq!(v["u"][0].get("sb"), None);
         assert_eq!(v["u"][1].get("tw"), None);
         assert_eq!(v["u"][1]["sw"], 4.5);
+        assert_eq!(v["u"][2]["sb"], 1);
     }
 
     #[test]

@@ -5148,17 +5148,10 @@ function runs(h, el, item) {
         el.append(clip);
         target = clip;
     }
-    let prevPosText = null;
     for (const run of item.u) {
         const href = run.h ? safeHref(run.h) : null;
         const pos = Array.isArray(run.r) && run.r.length === 4 ? run.r : null;
-        if (pos && isCtrl) {
-            const curText = String(run.t ?? '');
-            if (prevPosText !== null && !/\s$/.test(prevPosText) && !/^\s/.test(curText)) {
-                target.append(document.createTextNode(' '));
-            }
-            prevPosText = curText;
-        }
+        if (pos && isCtrl && run.sb) target.append(document.createTextNode(' '));
         let posBefore = '';
         let posAfter = '';
         let posLs = null;

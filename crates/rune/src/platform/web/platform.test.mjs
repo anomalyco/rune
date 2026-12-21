@@ -3703,6 +3703,7 @@ test('addFontFace deduplicates identical faces per FontFaceSet while allowing di
         const mockFonts = {
             add(face) { added.add(face); },
             has(face) { return added.has(face); },
+            delete(face) { added.delete(face); },
         };
         Object.defineProperty(globalThis, 'FontFace', { value: MockFontFace, configurable: true, writable: true });
         Object.defineProperty(globalThis, 'document', { value: { fonts: mockFonts }, configurable: true, writable: true });
@@ -3726,9 +3727,10 @@ test('addFontFace deduplicates identical faces per FontFaceSet while allowing di
         assert.equal(added.size, 4);
         await Promise.resolve();
         await Promise.resolve();
+        assert.equal(added.size, 3, 'failed FontFace is removed from document.fonts on rejection');
         shouldFail = false;
         platform.addFontFace('RetryFont', bytesC, '400', 'normal');
-        assert.equal(added.size, 5, 'failed load clears dedup entry for retry');
+        assert.equal(added.size, 4, 'failed load clears dedup entry and allows clean retry');
     } finally {
         if (origDocDesc) Object.defineProperty(globalThis, 'document', origDocDesc);
         else delete globalThis.document;

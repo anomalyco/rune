@@ -304,6 +304,7 @@ pub(super) fn write_item_json(w: &mut JsonWriter<'_, String>, it: &A11yItem, par
             if let Some(lg) = r.lang { w.field_str("lg", lg.as_str())?; }
             if let Some(tw) = r.shaped_width { w.field_f64("tw", json_f32_1(tw))?; }
             if let Some(sw) = r.soft_wrap_slack { w.field_f64("sw", json_f32_1(sw))?; }
+            if r.sep_before { w.field_u64("sb", 1)?; }
             w.end_object()?;
         }
         w.end_array()?;

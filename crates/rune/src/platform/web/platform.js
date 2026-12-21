@@ -1604,6 +1604,7 @@ export function addFontFace(family, bytes, weight, style) {
         }
     }, () => {
         if (byKey?.get(key) === face) byKey.delete(key);
+        if (typeof fonts.delete === 'function') fonts.delete(face);
     });
 }
 

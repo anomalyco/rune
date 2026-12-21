@@ -404,14 +404,14 @@ fn differential_random_patch_sequences_match_full_rebuild() {
             });
             if r % 3 == 0 {
                 row.runs = vec![
-                    A11yRun { text: format!("Row {r} "), href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None },
+                    A11yRun { text: format!("Row {r} "), href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None, sep_before: false },
                     A11yRun {
                         text: "link".into(),
                         href: Some("https://example.com".into()),
                         path: Some(row.path.clone()),
                         link: Some(0),
                         description: next_u64(&mut seed).is_multiple_of(2).then(|| "Open link".into()),
-                        rect: None, lang: None, shaped_width: None, soft_wrap_slack: None,
+                        rect: None, lang: None, shaped_width: None, soft_wrap_slack: None, sep_before: false,
                     },
                 ];
             } else {

@@ -352,17 +352,20 @@ const _: () = assert!(std::mem::size_of::<MirrorAria>() <= 216);
     pub shaped_width: Option<f32>,
     /// Remaining width in zoomed CSS pixels to the wrap boundary after a soft-wrapped inline line.
     pub soft_wrap_slack: Option<f32>,
+    /// Emit a literal space separator before this run (first run of a subsequent sibling leaf
+    /// inside a control, never between wrapped lines of the same text leaf).
+    pub sep_before: bool,
 }
 
 #[cfg(any(feature = "json", target_arch = "wasm32", any(test, feature = "test-helpers")))]
 impl A11yRun {
     #[doc(hidden)] pub fn plain(text: String) -> Self {
-        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None }
+        A11yRun { text, href: None, path: None, link: None, description: None, rect: None, lang: None, shaped_width: None, soft_wrap_slack: None, sep_before: false }
     }
 
     #[doc(hidden)] pub fn is_plain(&self) -> bool {
         self.href.is_none() && self.link.is_none() && self.rect.is_none() && self.lang.is_none()
-            && self.shaped_width.is_none() && self.soft_wrap_slack.is_none()
+            && self.shaped_width.is_none() && self.soft_wrap_slack.is_none() && !self.sep_before
     }
 }
 
