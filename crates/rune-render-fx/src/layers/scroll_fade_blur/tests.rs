@@ -931,25 +931,20 @@ fn borrowed_draw_range_blocks_strip_reuse_and_rotates_quad_slab() {
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
     let mut enc_a = device.create_command_encoder(&Default::default());
     renderer.encode_layers(&mut enc_a);
-    renderer.submit(&queue, enc_a);
-    poll();
-
+    renderer.submit(&queue, enc_a); poll();
     renderer.next_instances(2, None, &instances);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
     assert!(top_strip(&renderer).skip_render);
     let (cached_id, cached_slot, cached_slab) = (top_strip(&renderer).src.identity, top_strip(&renderer).quad_slot, slab_handle(&renderer));
 
     // Tracked encode_layers + draw leaves `borrowed_read` clear and keeps `quad_slab` intact.
-    let mut enc_tracked = device.create_command_encoder(&Default::default());
-    renderer.encode_layers(&mut enc_tracked);
-    renderer.draw(&mut enc_tracked, &view, [0.0; 4]);
-    assert!(!top_strip(&renderer).borrowed_read.load(Ordering::Acquire));
-    assert!(!renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
-    renderer.submit(&queue, enc_tracked);
-    poll();
+    let mut enc_t = device.create_command_encoder(&Default::default());
+    renderer.encode_layers(&mut enc_t);
+    renderer.draw(&mut enc_t, &view, [0.0; 4]);
+    assert!(!top_strip(&renderer).borrowed_read.load(Ordering::Acquire) && !renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
+    renderer.submit(&queue, enc_t); poll();
     renderer.prepare_layers(&device, &queue, &instances, vp);
-    assert_eq!(slab_handle(&renderer), cached_slab);
-    assert_eq!(top_strip(&renderer).quad_slot, cached_slot);
+    assert_eq!((slab_handle(&renderer), top_strip(&renderer).quad_slot), (cached_slab.clone(), cached_slot));
 
     // Caller-owned `draw_range` on held encoder B (no `encode_layers`) latches `borrowed_read`.
     let mut enc_b = device.create_command_encoder(&Default::default());
@@ -964,23 +959,31 @@ fn borrowed_draw_range_blocks_strip_reuse_and_rotates_quad_slab() {
         });
         renderer.draw_range(&mut rpass, crate::OFFSCREEN_FORMAT, 0..instances.len() as u32);
     }
-    assert!(top_strip(&renderer).borrowed_read.load(Ordering::Acquire));
-    assert!(renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
-
-    // Subsequent prepares while B is unsubmitted rotate away from B's strip, slot, and quad slab.
+    assert!(top_strip(&renderer).borrowed_read.load(Ordering::Acquire) && renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
     instances[1].fill = [0.0, 1.0, 0.0, 1.0];
-    renderer.next_instances(3, None, &instances);
-    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    renderer.next_instances(3, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
     assert_ne!(top_strip(&renderer).src.identity, cached_id);
     assert_ne!(top_strip(&renderer).quad_slot, cached_slot);
     assert_ne!(slab_handle(&renderer), cached_slab);
     assert!(!renderer.layers_fx().scroll_fade_blur.borrowed_read_pending.load(Ordering::Acquire));
-
     instances[1].fill = [0.0, 0.0, 1.0, 1.0];
-    renderer.next_instances(4, None, &instances);
-    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    renderer.next_instances(4, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
     assert_ne!(slab_handle(&renderer), cached_slab);
+    renderer.submit(&queue, enc_b); poll();
 
-    renderer.submit(&queue, enc_b);
-    poll();
+    // Two tracked encoders: A encodes, B composites via `draw_target_range_with`, A submits;
+    // next prepare rotates away from B's strip, slot, and `quad_slab` while B stays unsubmitted.
+    renderer.next_instances(5, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    let (id_t, slot_t, slab_t) = (top_strip(&renderer).src.identity, top_strip(&renderer).quad_slot, slab_handle(&renderer));
+    let (mut enc_ta, mut enc_tb) = (device.create_command_encoder(&Default::default()), device.create_command_encoder(&Default::default()));
+    renderer.encode_layers(&mut enc_ta);
+    renderer.draw_target_range_with(&mut enc_tb, &view, crate::OFFSCREEN_FORMAT, rune_gpu::LoadOp::Load, 0..instances.len() as u32, &mut |_, _| {});
+    renderer.submit(&queue, enc_ta); poll();
+    assert!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire) > 0);
+    instances[1].fill = [1.0, 1.0, 0.0, 1.0];
+    renderer.next_instances(6, None, &instances); renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_ne!(top_strip(&renderer).src.identity, id_t);
+    assert_ne!(top_strip(&renderer).quad_slot, slot_t);
+    assert_ne!(slab_handle(&renderer), slab_t);
+    renderer.submit(&queue, enc_tb); poll();
 }

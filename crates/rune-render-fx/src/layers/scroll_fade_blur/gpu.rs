@@ -14,7 +14,8 @@ use super::encode::trim_child_composites;
 use super::{
     ChildCompositeSpec, QuadSlotPool, STRIP_UNIFORM_SLOTS, ScrollFadeBlurPipelines,
     ScrollFadeBlurUniforms, ScrollFadeExemptRange, StripGeometry, StripLayout, StripRenderSig,
-    compute_strip_render_sig, pack_strip_uniforms, quad_slot_offset, rect_overlaps, strip_bucket,
+    compute_strip_render_sig, pack_strip_uniforms, quad_slot_offset, rect_overlaps,
+    release_owned_buffer, release_owned_texture, strip_bucket,
     strip_bucket_fits, strip_composite_quad, strip_sync_busy, strip_sync_confirmed,
     strip_uniform_stride,
     write_pod_at,
@@ -142,6 +143,14 @@ impl StripTarget {
     fn total_bytes(&self) -> u64 {
         self.src_bytes().saturating_add(self.tmp_bytes())
     }
+
+    fn drop_maybe_borrowed(self) {
+        let skip = self.borrowed_read.load(Ordering::Acquire);
+        release_owned_texture(self.src.texture, skip);
+        if let Some((globals, _)) = self.src.composite_globals { release_owned_buffer(globals, skip); }
+        release_owned_texture(self.tmp, skip);
+        release_owned_buffer(self.uniforms, skip);
+    }
 }
 
 /// Active scroll-fade-blur state for one `Kind::Layer` scope this frame.
@@ -183,18 +192,16 @@ impl ScrollFadeBlurState {
         Some(slab.slice(start..end))
     }
 
-    fn ensure_quad_slab(&mut self, device: &rune_gpu::Device, force_recreate: bool) -> Option<bool> {
+    fn ensure_quad_slab(&mut self, device: &rune_gpu::Device, force_recreate: bool, borrowed: bool) -> Option<bool> {
         let need_cap = self.quad_slots.capacity();
-        if need_cap == 0
-            || (!force_recreate && self.quad_slab.is_some() && need_cap <= self.quad_slab_cap)
-        {
+        if need_cap == 0 || (!force_recreate && self.quad_slab.is_some() && need_cap <= self.quad_slab_cap) {
             return Some(false);
         }
         let byte_len = (need_cap as u64).checked_mul(QUAD_BYTES as u64)?;
+        if let Some(old) = self.quad_slab.take() { release_owned_buffer(old, borrowed); }
         self.quad_slab = Some(rune_staging::OwnedBuffer::from(device.create_buffer(
             &rune_gpu::BufferDescriptor {
-                label: Some("scroll fade blur quad slab"),
-                size: byte_len,
+                label: Some("scroll fade blur quad slab"), size: byte_len,
                 usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             },
@@ -205,12 +212,14 @@ impl ScrollFadeBlurState {
     }
 
     /// Drops all active strip targets and the shared quad slab while keeping pipelines warm.
-    pub fn release_targets(&mut self) {
-        self.active.clear();
-        self.quad_slab = None;
+    pub fn release_targets(&mut self) { self.release_targets_with(false); }
+
+    fn release_targets_with(&mut self, extra_borrowed: bool) {
+        let borrowed = self.borrowed_read_pending.swap(false, Ordering::AcqRel) | extra_borrowed;
+        for st in self.active.drain(..).flat_map(|a| a.strips.into_iter().flatten()) { st.drop_maybe_borrowed(); }
+        if let Some(old) = self.quad_slab.take() { release_owned_buffer(old, borrowed); }
         self.quad_slab_cap = 0;
         self.quad_slots.reset();
-        self.borrowed_read_pending.store(false, Ordering::Release);
     }
 
     /// Drops compiled pipelines, active strip targets, and the shared quad slab.
@@ -293,6 +302,10 @@ impl ScrollFadeBlurState {
     }
 }
 
+impl Drop for ScrollFadeBlurState {
+    fn drop(&mut self) { self.release_targets(); }
+}
+
 impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
     /// Ensures Pass 1 and Pass 2 pipelines exist for active scroll-fade-blur layers.
     fn ensure_scroll_fade_blur_pipelines(
@@ -364,20 +377,22 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
             return;
         };
         fx.scroll_fade_blur.quad_slots.reclaim();
-        let rotate_quad_slab = fx.scroll_fade_blur.borrowed_read_pending.swap(false, Ordering::AcqRel);
         let mut old_strips: Vec<StripTarget> = std::mem::take(&mut fx.scroll_fade_blur.active)
             .into_iter()
             .flat_map(|a| a.strips.into_iter().flatten())
             .collect();
         if self.layers.pending_scroll_fade_blurs.is_empty() || fx.scroll_fade_blur.pipelines.is_none() {
-            // Drop any old strips and the shared quad slab immediately when inactive.
+            for st in old_strips { st.drop_maybe_borrowed(); }
             fx.scroll_fade_blur.release_targets();
             return;
         }
+        let borrowed_pending = fx.scroll_fade_blur.borrowed_read_pending.swap(false, Ordering::AcqRel);
         let layer_fmt = self.layer_format();
         let max_dim = self.max_texture_dim;
         let viewport_valid = self.layers.viewport.0 > 0 && self.layers.viewport.1 > 0 && max_dim > 0;
         let unsubmitted_flush = self.uploads.unsubmitted_flush.load(Ordering::Acquire);
+        // Match `drop_shadow`: keep strips/slab untouched while another tracked encoder is open.
+        let in_flight = unsubmitted_flush || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0;
         let ctx = self.descriptor_ctx(staging);
         let mut next_active = Vec::new();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -423,7 +438,8 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
                 let p1 = geom.pass1_uniforms(draw.clip_rect);
                 let sig = compute_strip_render_sig(self, index, &geom, p1.valid_bounds, &draw.exempt_ranges, instances);
                 let fits = |st: &StripTarget| {
-                    !strip_sync_busy(&st.src.encode_sync)
+                    !in_flight
+                        && !strip_sync_busy(&st.src.encode_sync)
                         && !st.borrowed_read.load(Ordering::Acquire)
                         && strip_bucket_fits(&st.src.texture, cap_bucket, layer_fmt)
                         && strip_bucket_fits(&st.tmp, tmp_bucket, layer_fmt)
@@ -555,18 +571,22 @@ impl LayersScrollFadeBlurGpuFxExt for crate::Renderer {
         #[cfg(any(test, feature = "test-hooks"))]
         { fx.scroll_fade_blur.child_bind_creates += child_bind_creates; }
         if next_active.is_empty() {
-            fx.scroll_fade_blur.release_targets();
+            for st in old_strips { st.drop_maybe_borrowed(); }
+            fx.scroll_fade_blur.release_targets_with(borrowed_pending);
             return;
         }
-        let Some(reallocated) = fx.scroll_fade_blur.ensure_quad_slab(device, rotate_quad_slab) else {
-            fx.scroll_fade_blur.release_targets();
+        let Some(reallocated) = fx.scroll_fade_blur.ensure_quad_slab(device, borrowed_pending || in_flight, borrowed_pending) else {
+            for st in old_strips { st.drop_maybe_borrowed(); }
             for a in next_active {
                 fx.planner.dispositions[a.layer_index] = Disposition::Inline;
+                for st in a.strips.into_iter().flatten() { st.drop_maybe_borrowed(); }
             }
+            fx.scroll_fade_blur.release_targets_with(borrowed_pending);
             return;
         };
         for st in old_strips {
             fx.scroll_fade_blur.quad_slots.release(st.quad_slot, &st.src.encode_sync, reallocated);
+            st.drop_maybe_borrowed();
         }
         fx.scroll_fade_blur.active = next_active;
         if let Some(quad_buf) = fx.scroll_fade_blur.quad_slab.as_ref() {

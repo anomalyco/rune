@@ -256,6 +256,28 @@ pub(super) fn strip_sync_busy(sync: &super::encode::TargetEncodeSync) -> bool {
     sync.has_unsubmitted() || sync.has_unsubmitted_readers()
 }
 
+/// Drops an [`OwnedTexture`](rune_staging::OwnedTexture) without calling `.destroy()` on `wasm32`
+/// when `skip_destroy` is `true`, letting WebGPU GC collect it after an untracked raw encoder ends.
+#[inline]
+pub(super) fn release_owned_texture(tex: rune_staging::OwnedTexture, skip_destroy: bool) {
+    if skip_destroy {
+        drop(tex.into_inner());
+        return;
+    }
+    drop(tex);
+}
+
+/// Drops an [`OwnedBuffer`](rune_staging::OwnedBuffer) without calling `.destroy()` on `wasm32`
+/// when `skip_destroy` is `true`, letting WebGPU GC collect it after an untracked raw encoder ends.
+#[inline]
+pub(super) fn release_owned_buffer(buf: rune_staging::OwnedBuffer, skip_destroy: bool) {
+    if skip_destroy {
+        drop(buf.into_inner());
+        return;
+    }
+    drop(buf);
+}
+
 /// Returns `true` when `sync` records a confirmed submitted encode for `ctx` with no pending
 /// unsubmitted upload flush, device loss, or intervening upload-loss / device-error generation.
 #[inline]

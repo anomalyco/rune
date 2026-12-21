@@ -225,7 +225,8 @@ impl LayersScrollFadeBlurEncodeFxExt for crate::Renderer {
                 // before the pass opens (`Borrowed` has no encoder, and Metal locks `encoder` while
                 // `Owned`'s render pass is active). External `draw_range` passes carry
                 // `tracked_encoder = false` (and draws on an encoder that did not encode the strip
-                // have an idle `encode_sync`), so latch `borrowed_read` to rotate on next prepare.
+                // have an idle `encode_sync`), so latch `borrowed_read` to rotate on next prepare;
+                // overlapping tracked encoders are separated via `outstanding_encoders` in prepare.
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, &st.composite, &[]);
                 pass.set_bind_group(1, &st.pass2_bind, &[]);
