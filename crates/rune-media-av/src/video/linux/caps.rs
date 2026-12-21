@@ -4,7 +4,7 @@
 //! Pure Rust (zero `unsafe`) so format negotiation and frame packing tests run on every platform.
 
 use super::pool::{FramePoolKey, PlaneBufferPool, PooledByteFrame};
-use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, PlaneRecycler, Transfer};
+use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, PlaneRecycler, Transfer, matrix_kr_kb};
 use std::sync::Arc;
 
 /// Caps string requested on the video `appsink` when dmabuf import is unavailable or disabled.
@@ -488,24 +488,24 @@ pub(super) fn unpack_video_frame_pooled(
     Ok(PooledByteFrame::new(frame, recycler.expect("pool always supplies a recycler")))
 }
 
+fn try_reserve_plane(size: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(size).map_err(|_| "decoded video plane allocation failed".to_owned())?;
+    Ok(buf)
+}
+
 fn acquire_planes(
     caps: &NegotiatedCaps,
     pool: Option<&PlaneBufferPool>,
     sizes: [usize; 2],
-) -> ([Vec<u8>; 2], Option<Arc<dyn PlaneRecycler>>) {
+) -> Result<([Vec<u8>; 2], Option<Arc<dyn PlaneRecycler>>), String> {
     match pool {
         Some(pool) => {
             let key = FramePoolKey { width: caps.width, height: caps.height, format: caps.format };
             let (planes, recycler) = pool.acquire_frame(key, sizes);
-            (planes, Some(recycler))
+            Ok((planes, Some(recycler)))
         }
-        None => (
-            [
-                if sizes[0] == 0 { Vec::new() } else { Vec::with_capacity(sizes[0]) },
-                if sizes[1] == 0 { Vec::new() } else { Vec::with_capacity(sizes[1]) },
-            ],
-            None,
-        ),
+        None => Ok(([try_reserve_plane(sizes[0])?, try_reserve_plane(sizes[1])?], None)),
     }
 }
 
@@ -540,7 +540,7 @@ fn unpack_video_frame_inner(
             let p0 = planes.first().ok_or_else(|| "missing BGRA plane layout".to_owned())?;
             let row_bytes = w.checked_mul(4).ok_or_else(|| "BGRA row overflow".to_owned())?;
             let total = checked_plane_total(data.len(), p0, row_bytes, h)?;
-            let ([out, empty], recycler) = acquire_planes(caps, pool, [total, 0]);
+            let ([out, empty], recycler) = acquire_planes(caps, pool, [total, 0])?;
             let mut out = copy_plane_rows(data, p0, row_bytes, h, total, out);
             if opaque {
                 for px in out.chunks_exact_mut(4) {
@@ -554,18 +554,18 @@ fn unpack_video_frame_inner(
             let p0 = planes.first().ok_or_else(|| "missing RGBA plane layout".to_owned())?;
             let row_bytes = w.checked_mul(4).ok_or_else(|| "RGBA row overflow".to_owned())?;
             let total = checked_plane_total(data.len(), p0, row_bytes, h)?;
-            let ([mut out, empty], recycler) = acquire_planes(caps, pool, [total, 0]);
-            out.resize(total, 0);
+            let ([mut out, empty], recycler) = acquire_planes(caps, pool, [total, 0])?;
+            debug_assert!(out.capacity() >= total);
+            out.clear();
+            let (mut batch, mut filled) = ([[0u8; 4]; 64], 0usize);
             for y in 0..h {
-                let src = &data[p0.offset + y * p0.stride..p0.offset + y * p0.stride + row_bytes];
-                let dst = &mut out[y * row_bytes..(y + 1) * row_bytes];
-                for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-                    d[0] = s[2]; // B
-                    d[1] = s[1]; // G
-                    d[2] = s[0]; // R
-                    d[3] = if opaque { 255 } else { s[3] }; // A
+                let start = p0.offset + y * p0.stride;
+                for s in data[start..start + row_bytes].chunks_exact(4) {
+                    push_pixel(&mut out, &mut batch, &mut filled, [s[2], s[1], s[0], if opaque { 255 } else { s[3] }]);
                 }
             }
+            out.extend_from_slice(batch[..filled].as_flattened());
+            debug_assert_eq!(out.len(), total);
             (Format::Bgra, caps.color, [out, empty], recycler)
         }
         GstPixelFormat::P010 => {
@@ -577,7 +577,7 @@ fn unpack_video_frame_inner(
             let row_bytes = w.checked_mul(2).ok_or_else(|| "P010 row overflow".to_owned())?;
             let y_total = checked_plane_total(data.len(), p0, row_bytes, h)?;
             let uv_total = checked_plane_total(data.len(), p1, row_bytes, h / 2)?;
-            let ([y_buf, uv_buf], recycler) = acquire_planes(caps, pool, [y_total, uv_total]);
+            let ([y_buf, uv_buf], recycler) = acquire_planes(caps, pool, [y_total, uv_total])?;
             let y_plane = copy_plane_rows(data, p0, row_bytes, h, y_total, y_buf);
             let uv_plane = copy_plane_rows(data, p1, row_bytes, h / 2, uv_total, uv_buf);
             let format = if caps.full_range { Format::P010Full } else { Format::P010Video };
@@ -589,7 +589,7 @@ fn unpack_video_frame_inner(
             if (caps.width & 1) == 0 && (caps.height & 1) == 0 {
                 let y_total = checked_plane_total(data.len(), p0, w, h)?;
                 let uv_total = checked_plane_total(data.len(), p1, w, h / 2)?;
-                let ([y_buf, uv_buf], recycler) = acquire_planes(caps, pool, [y_total, uv_total]);
+                let ([y_buf, uv_buf], recycler) = acquire_planes(caps, pool, [y_total, uv_total])?;
                 let y_plane = copy_plane_rows(data, p0, w, h, y_total, y_buf);
                 let uv_plane = copy_plane_rows(data, p1, w, h / 2, uv_total, uv_buf);
                 let format = if caps.full_range { Format::Nv12Full } else { Format::Nv12Video };
@@ -605,7 +605,7 @@ fn unpack_video_frame_inner(
                     .ok_or_else(|| "BGRA frame size overflow".to_owned())?;
                 check_plane_bounds(data.len(), p0, w, h)?;
                 check_plane_bounds(data.len(), p1, uv_w, uv_h)?;
-                let ([out, empty], recycler) = acquire_planes(caps, pool, [total, 0]);
+                let ([out, empty], recycler) = acquire_planes(caps, pool, [total, 0])?;
                 let bgra = odd_nv12_to_bgra(
                     data,
                     p0,
@@ -700,6 +700,16 @@ fn copy_plane_rows(
     out
 }
 
+#[inline]
+fn push_pixel(out: &mut Vec<u8>, batch: &mut [[u8; 4]; 64], filled: &mut usize, px: [u8; 4]) {
+    batch[*filled] = px;
+    *filled += 1;
+    if *filled == batch.len() {
+        out.extend_from_slice(batch.as_flattened());
+        *filled = 0;
+    }
+}
+
 /// Converts an odd-dimension NV12 frame into packed BGRA, preserving the stream's transfer curve
 /// and color gamut.
 #[allow(clippy::too_many_arguments)]
@@ -713,41 +723,45 @@ fn odd_nv12_to_bgra(
     matrix: Matrix,
     mut out: Vec<u8>,
 ) -> Vec<u8> {
-    let (kr, kb) = match matrix {
-        Matrix::Bt601 => (0.299_f32, 0.114_f32),
-        Matrix::Bt709 => (0.2126_f32, 0.0722_f32),
-        Matrix::Bt2020 => (0.2627_f32, 0.0593_f32),
-    };
+    let (kr, kb) = matrix_kr_kb(matrix);
     let kg = 1.0 - kr - kb;
     let r_v = 2.0 * (1.0 - kr);
     let b_u = 2.0 * (1.0 - kb);
     let g_u = -2.0 * kb * (1.0 - kb) / kg;
     let g_v = -2.0 * kr * (1.0 - kr) / kg;
-
-    out.resize(w * h * 4, 0);
+    let (mut y_lut, mut r_cr_lut, mut g_cb_lut, mut g_cr_lut, mut b_cb_lut) =
+        ([0.0_f32; 256], [0.0_f32; 256], [0.0_f32; 256], [0.0_f32; 256], [0.0_f32; 256]);
+    for i in 0..256 {
+        let raw = i as f32;
+        let (y, c) = if full_range {
+            (raw / 255.0, (raw - 128.0) / 255.0)
+        } else {
+            ((raw - 16.0) / 219.0, (raw - 128.0) / 224.0)
+        };
+        y_lut[i] = y;
+        (r_cr_lut[i], g_cb_lut[i], g_cr_lut[i], b_cb_lut[i]) = (r_v * c, g_u * c, g_v * c, b_u * c);
+    }
+    let (total, uv_bytes) = (w * h * 4, w.div_ceil(2) * 2);
+    debug_assert!(out.capacity() >= total);
+    out.clear();
+    let (mut batch, mut filled) = ([[0u8; 4]; 64], 0usize);
     for row in 0..h {
-        let y_row = y_plane.offset + row * y_plane.stride;
-        let uv_row = uv_plane.offset + (row / 2) * uv_plane.stride;
-        for col in 0..w {
-            let y_raw = f32::from(data[y_row + col]);
-            let uv_idx = uv_row + (col / 2) * 2;
-            let cb_raw = f32::from(data[uv_idx]);
-            let cr_raw = f32::from(data[uv_idx + 1]);
-            let (y, cb, cr) = if full_range {
-                (y_raw / 255.0, (cb_raw - 128.0) / 255.0, (cr_raw - 128.0) / 255.0)
-            } else {
-                ((y_raw - 16.0) / 219.0, (cb_raw - 128.0) / 224.0, (cr_raw - 128.0) / 224.0)
-            };
-            let r = (y + r_v * cr).clamp(0.0, 1.0);
-            let g = (y + g_u * cb + g_v * cr).clamp(0.0, 1.0);
-            let b = (y + b_u * cb).clamp(0.0, 1.0);
-            let dst = (row * w + col) * 4;
-            out[dst] = (b * 255.0).round() as u8;
-            out[dst + 1] = (g * 255.0).round() as u8;
-            out[dst + 2] = (r * 255.0).round() as u8;
-            out[dst + 3] = 255;
+        let y_row = &data[y_plane.offset + row * y_plane.stride..][..w];
+        let uv_row = &data[uv_plane.offset + (row / 2) * uv_plane.stride..][..uv_bytes];
+        for (ys, uv) in y_row.chunks(2).zip(uv_row.chunks_exact(2)) {
+            let (cb, cr) = (usize::from(uv[0]), usize::from(uv[1]));
+            let (b_off, gu, gv, r_off) = (b_cb_lut[cb], g_cb_lut[cb], g_cr_lut[cr], r_cr_lut[cr]);
+            for &y_u8 in ys {
+                let y = y_lut[usize::from(y_u8)];
+                let b = ((y + b_off).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = ((y + gu + gv).clamp(0.0, 1.0) * 255.0).round() as u8;
+                let r = ((y + r_off).clamp(0.0, 1.0) * 255.0).round() as u8;
+                push_pixel(&mut out, &mut batch, &mut filled, [b, g, r, 255]);
+            }
         }
     }
+    out.extend_from_slice(batch[..filled].as_flattened());
+    debug_assert_eq!(out.len(), total);
     out
 }
 

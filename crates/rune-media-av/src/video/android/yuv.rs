@@ -185,38 +185,65 @@ fn validate_yuv420_planes(planes: &Yuv420Planes<'_>) -> Result<(usize, usize), S
     Ok((w, h))
 }
 
+struct PixelBatch {
+    buf: [[u8; 4]; 64],
+    len: usize,
+}
+
+impl PixelBatch {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [[0; 4]; 64], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, out: &mut Vec<u8>, px: [u8; 4]) {
+        self.buf[self.len] = px;
+        self.len += 1;
+        if self.len == self.buf.len() {
+            out.extend_from_slice(self.buf.as_flattened());
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if self.len > 0 {
+            out.extend_from_slice(self.buf[..self.len].as_flattened());
+            self.len = 0;
+        }
+    }
+}
+
+fn alloc_frame_out(len: usize) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).map_err(|_| "decoded video frame allocation failed".to_owned())?;
+    Ok(out)
+}
+
 fn convert_yuv420_888<const BGRA: bool>(planes: &Yuv420Planes<'_>) -> Result<Vec<u8>, String> {
     let (w, h) = validate_yuv420_planes(planes)?;
     let coeffs = YuvCoeffs::for_matrix(planes.matrix);
     let full = planes.full_range;
-    let mut out = vec![0u8; w * h * 4];
+    let len = w * h * 4;
+    let mut out = alloc_frame_out(len)?;
+    let mut batch = PixelBatch::new();
 
     if planes.u_pixel_stride == 1 && planes.v_pixel_stride == 1 {
         // Planar I420 fast path: contiguous chroma samples per row.
+        let uv_cols = w.div_ceil(2);
         for row in 0..h {
             let y_base = row * planes.y_row_stride;
             let u_base = (row / 2) * planes.u_row_stride;
             let v_base = (row / 2) * planes.v_row_stride;
             let y_row = &planes.y[y_base..y_base + w];
-            let uv_cols = w.div_ceil(2);
             let u_row = &planes.u[u_base..u_base + uv_cols];
             let v_row = &planes.v[v_base..v_base + uv_cols];
-            let dst_row = &mut out[row * w * 4..(row + 1) * w * 4];
 
-            for (col, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
+            for (col, &y_val) in y_row.iter().enumerate() {
                 let c = col / 2;
-                let [r, g, b] = coeffs.to_rgb_u8(y_row[col], u_row[c], v_row[c], full);
-                if BGRA {
-                    dst_px[0] = b;
-                    dst_px[1] = g;
-                    dst_px[2] = r;
-                    dst_px[3] = 255;
-                } else {
-                    dst_px[0] = r;
-                    dst_px[1] = g;
-                    dst_px[2] = b;
-                    dst_px[3] = 255;
-                }
+                let [r, g, b] = coeffs.to_rgb_u8(y_val, u_row[c], v_row[c], full);
+                batch.push(&mut out, if BGRA { [b, g, r, 255] } else { [r, g, b, 255] });
             }
         }
     } else {
@@ -228,28 +255,19 @@ fn convert_yuv420_888<const BGRA: bool>(planes: &Yuv420Planes<'_>) -> Result<Vec
             let u_base = (row / 2) * planes.u_row_stride;
             let v_base = (row / 2) * planes.v_row_stride;
             let y_row = &planes.y[y_base..y_base + w];
-            let dst_row = &mut out[row * w * 4..(row + 1) * w * 4];
 
-            for (col, dst_px) in dst_row.chunks_exact_mut(4).enumerate() {
+            for (col, &y_val) in y_row.iter().enumerate() {
                 let c = col / 2;
                 let u_val = planes.u[u_base + c * u_ps];
                 let v_val = planes.v[v_base + c * v_ps];
-                let [r, g, b] = coeffs.to_rgb_u8(y_row[col], u_val, v_val, full);
-                if BGRA {
-                    dst_px[0] = b;
-                    dst_px[1] = g;
-                    dst_px[2] = r;
-                    dst_px[3] = 255;
-                } else {
-                    dst_px[0] = r;
-                    dst_px[1] = g;
-                    dst_px[2] = b;
-                    dst_px[3] = 255;
-                }
+                let [r, g, b] = coeffs.to_rgb_u8(y_val, u_val, v_val, full);
+                batch.push(&mut out, if BGRA { [b, g, r, 255] } else { [r, g, b, 255] });
             }
         }
     }
 
+    batch.flush(&mut out);
+    debug_assert_eq!(out.len(), len);
     Ok(out)
 }
 
@@ -298,17 +316,17 @@ pub(crate) fn rgba8_to_bgra_frame(
         return Err(plane_buffer_too_small("RGBA", needed, rgba.len()));
     }
 
-    let mut out = vec![0u8; row_bytes * h];
+    let len = row_bytes * h;
+    let mut out = alloc_frame_out(len)?;
+    let mut batch = PixelBatch::new();
     for row in 0..h {
         let src = &rgba[row * row_stride..row * row_stride + row_bytes];
-        let dst = &mut out[row * row_bytes..(row + 1) * row_bytes];
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
-            d[0] = s[2];
-            d[1] = s[1];
-            d[2] = s[0];
-            d[3] = s[3];
+        for s in src.chunks_exact(4) {
+            batch.push(&mut out, [s[2], s[1], s[0], s[3]]);
         }
     }
+    batch.flush(&mut out);
+    debug_assert_eq!(out.len(), len);
 
     Ok(ByteFrame {
         width,
