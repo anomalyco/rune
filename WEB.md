@@ -143,7 +143,14 @@ validates and instantiates, and validate minimal probes for each required WebAss
   `target_features` custom section for extra opt-in features (`extended-const`, `simd128`,
   `relaxed-simd`, `tail-call`, `exception-handling`, `atomics` → `threads`, and
   `wide-arithmetic`), recording the merged list in `assets.json` (`wasm_features`) and stamping
-  it into `loader.js`.
+  it into `loader.js`. However, `rune`'s default `jspi` feature links a
+  `#[wasm_bindgen(catch, suspending)]` import (via `js_sys::futures::jspi_block_on_promise`),
+  causing `wasm-bindgen` to emit `new WebAssembly.Suspending(...)` in the generated JS glue and
+  post-link `exnref` (`try_table`) instructions in the `.wasm` module (which are absent from the
+  pre-`wasm-bindgen` `target_features` custom section), so apps targeting browsers without JSPI or
+  `exnref` (such as Safari, Firefox, or Chromium < 137) must disable `jspi` with
+  `default-features = false` (see
+  [All browsers: `spawn_local` and `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate)).
 - **Content Security Policy:** Sites serving a CSP header must include `script-src
   'wasm-unsafe-eval'`. If the browser blocks compiling the 8-byte probe, the check reports
   `reason: 'csp-blocked'` with `unsupported: ['wasm-unsafe-eval']` without downloading the app.
@@ -281,8 +288,11 @@ From your app's workspace, run `path/to/rune/scripts/web-build.sh your-package`.
 selects one cdylib, or one binary if there is no cdylib. `--example NAME` selects a Cargo
 example. `--features LIST` and `--no-default-features` go to the app's build as cargo takes
 them, so an app can turn off for the web what a browser can't do. Disable Rune's `hot` and
-`native-file-dialog` features on wasm. Move native filesystem, process and thread dependencies
-behind target conditions in your app too.
+`native-file-dialog` features on wasm; apps targeting browsers without WebAssembly JSPI and
+`exnref` must also disable Rune's default `jspi` feature (`default-features = false` on `rune`,
+re-enabling the browser features they need as shown in
+[All browsers: `spawn_local` and `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate)).
+Move native filesystem, process and thread dependencies behind target conditions in your app too.
 Use `rune::time::Instant` for deadlines passed to Rune; it is `std::time::Instant` on native.
 
 ## PsychoScript scripts
@@ -844,10 +854,16 @@ work today:
 
 ### All browsers: `spawn_local` and `AppHandle::update`
 
-Works in every browser that runs WebGPU (no JSPI required). Take `App::handle()` before calling
-`app.run()`, pass clones into `App::init` (for user-triggered requests) and `App::on_ready` (to
-start an initial fetch after the first frame presents), run `fetch` in
-`wasm_bindgen_futures::spawn_local`, and write the parsed answer on the UI thread with
+Works in every browser that runs WebGPU (no JSPI required), provided the wasm build disables Rune's
+default `jspi` feature (`default-features = false` on `rune`). With `jspi` enabled (the default),
+`rune-core` links `js_sys::futures::jspi_block_on_promise` even when `start_runners()` is never
+called, so `wasm-bindgen` emits `new WebAssembly.Suspending(...)` during `init()`
+(`TypeError: WebAssembly.Suspending is not a constructor`) and `exnref` (`try_table`) instructions
+(`CompileError: ... 'exn'`) before app code runs.
+
+Take `App::handle()` before calling `app.run()`, pass clones into `App::init` (for user-triggered
+requests) and `App::on_ready` (to start an initial fetch after the first frame presents), run
+`fetch` in `js_sys::futures::spawn_local`, and write the parsed answer on the UI thread with
 `AppHandle::update` or `AppHandle::update_if`:
 
 ```rust,ignore
@@ -865,12 +881,51 @@ app.init(move || State::new(init_handle))
     .run();
 ```
 
+Disable default features on `rune` for `wasm32` and keep them on non-wasm targets:
+
+```toml
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>", default-features = false, features = [
+    "a11y-tree",
+    "cpu-boot",
+    "embedded-fonts",
+    "partial-damage",
+    "retained-paint",
+    "text-edit",
+    "web-browser",
+] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "<dev rev>", default-features = true }
+```
+
+Workspaces need `resolver = "2"` or `"3"` in `[workspace]` so target-inactive features do not unify
+into `wasm32` (standalone packages on Rust 2021 or 2024 enable resolver `2` or `3` by default). In
+the list above, `web-browser` already implies `text-full`, `icons`, `uber-shaders`,
+`rune-image/web-browser`, and `rune-text/web-browser`, while `text-edit` implies `full-runtime` and
+`text-selection`. Add optional features such as `css-grid`, `virtual-list`, `layer-effects`, `json`,
+`svg`, `png`, `animated`, or `web-video` as needed.
+
+Because Cargo features are additive, any workspace crate or third-party dependency that enables
+default features on `rune` or `rune-core` (or enables `jspi` directly) turns `rune-core/jspi` back
+on for the entire `wasm32` build. First-party companion crates (`rune-kit`, `rune-mermaid`,
+`rune-i18n`, `rune-psychoscript`, and `rune-theme-opencode`) already leave
+`default-features = false` on `rune`/`rune-core`. Confirm `jspi` does not appear in your resolved wasm
+feature graph (use `-e features,no-dev` if your crate's `[dev-dependencies]` enable `rune`'s
+default features):
+
+```sh
+cargo tree -e features -i rune-core --target wasm32-unknown-unknown
+```
+
 Track a request sequence number in state and return `false` from `AppHandle::update_if` when an
 older response finishes after a newer request, so stale answers are dropped without redrawing.
 Call `tx.instant()` when landing an answer that arrives right after launch so the first second
 stays still. On native, pair the same state and view with `rune::task::spawn` + `AppHandle::update`
 or with `rune::Latest` calling any blocking Rust HTTP crate. See `examples/fetch` for a complete
-cross-target example (`scripts/web-build.sh fetch --out target/web-fetch`).
+cross-target example (`scripts/web-build.sh fetch --out target/web-fetch`); it sets
+`default-features = true` for desktop tooling, so copy its `spawn_local` pattern with
+`default-features = false` when targeting browsers without JSPI or `exnref`.
 
 ### JSPI fibers: `rune::task` and `Latest`
 
@@ -888,15 +943,18 @@ pub fn start() {
 }
 ```
 
-`start_runners()` spawns four JSPI fibers that run queued `rune::task::spawn` and `Latest` work
-in 8 ms slices. Inside task work, check `rune::task::can_wait()` before starting a request and
-suspend the current fiber on a `js_sys::Promise` with `rune::task::wait(&promise)`; frames, input
-and the other fibers continue while that fiber waits. Without calling `start_runners()` (when task
-work runs on main-thread 8 ms timer slices instead of fibers) or outside task work (such as in
-`view`, handlers or `poll`), `can_wait()` returns `false` and `wait` returns `None`. Because
-`#[wasm_bindgen(jspi)]` and `wait` require WebAssembly JSPI support in the browser, apps targeting
-all browsers should skip `#[wasm_bindgen(jspi)]` and `start_runners()` and use the `spawn_local` +
-`AppHandle::update` pattern above instead.
+`start_runners()` spawns 16 JSPI fibers (12 shared and 4 foreground-reserve) that run queued
+`rune::task::spawn` and `Latest` work in 8 ms slices. Inside task work, check
+`rune::task::can_wait()` before starting a request and suspend the current fiber on a
+`js_sys::Promise` with `rune::task::wait(&promise)`; frames, input and the other fibers continue
+while that fiber waits. Without calling `start_runners()` (when task work runs on main-thread 8 ms
+timer slices instead of fibers) or outside task work (such as in `view`, handlers or `poll`),
+`can_wait()` returns `false` and `wait` returns `None`. Because `#[wasm_bindgen(jspi)]`, `wait`,
+and Rune's default `jspi` feature require WebAssembly JSPI and `exnref` support in the browser,
+apps targeting all browsers must disable Rune's default `jspi` feature (`default-features = false`)
+in addition to skipping `#[wasm_bindgen(jspi)]` and `start_runners()`, and use the
+[`spawn_local` + `AppHandle::update`](#all-browsers-spawn_local-and-apphandleupdate) pattern above
+instead.
 
 ## Media playback
 
