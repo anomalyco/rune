@@ -6,6 +6,7 @@ use std::ops::Range;
 use rune::{Align, Color, TextStyle};
 
 use super::draw::{Edge, Head, Line};
+use super::grid::{Grid, overlaps};
 use super::layered::{LoopSide, LoopSlot, label_center, loop_span};
 use super::route::{Ctx, Route};
 use crate::canvas::model::cut::RunScratch;
@@ -15,6 +16,8 @@ use crate::{DiagramStyle, adapt_stroke};
 
 /// An arrowhead's length past its line's width, about Mermaid's 8 px marker.
 const ARROW: f32 = 7.0;
+/// Combined title and label-gap count at or below which [`edges`] scans linearly.
+const CUT_SPATIAL_THRESHOLD: usize = 32;
 
 /// The room a label takes on its edge: its text with a little air, where the line breaks off.
 pub(crate) fn label_box(m: &Measured) -> [f32; 2] {
@@ -102,6 +105,8 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
             EdgePlan::SelfLoop(label) => label.map(|(_, g)| (j, g)),
         })
         .collect();
+    let has_routed = plans.iter().any(|p| matches!(p, EdgePlan::Route(..)));
+    let mut cuts = CutIndex::new(titles, &all_gaps, has_routed);
     let mut scratch = RunScratch::default();
     for (i, (e, plan)) in edges.iter().zip(plans).enumerate() {
         c.part(Some(Part::Index(Kind::Edge, i)));
@@ -133,15 +138,12 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                 let curve_box = r.curve.iter().fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
                     [b[0].min(p[0]), b[1].min(p[1]), b[2].max(p[0]), b[3].max(p[1])]
                 });
-                let hits_curve = |rect: [f32; 4]| {
-                    curve_box[2] >= rect[0] && curve_box[0] <= rect[2] && curve_box[3] >= rect[1] && curve_box[1] <= rect[3]
-                };
                 // Cut the edge's own label first. Further cuts (titles and other labels)
                 // and dash expansion must preserve which side of this gap owns each op.
                 // When no obstacle hits `curve_box`, skip `RunScratch` and pass `r.curve` directly.
                 let mut in_scratch = false;
                 let (joins, mut split) = match gap {
-                    Some(g) if hits_curve(g) => {
+                    Some(g) if overlaps(curve_box, g) => {
                         scratch.cut_single(&r.curve, g);
                         in_scratch = true;
                         let ranges = scratch.ranges();
@@ -165,15 +167,14 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
                         (joins, None)
                     }
                 };
-                let others = all_gaps.iter().filter(|&&(j, _)| j != i).map(|&(_, g)| g);
-                for rect in titles.iter().copied().chain(others).filter(|&rect| hits_curve(rect)) {
+                cuts.for_each_hit(i, curve_box, |rect| {
                     if in_scratch {
                         scratch.cut_all(rect, &mut split);
                     } else {
                         scratch.cut_single(&r.curve, rect);
                         in_scratch = true;
                     }
-                }
+                });
                 let tips = [(r.tip_start, r.dir_start), (r.tip_end, r.dir_end)];
                 let runs = if in_scratch {
                     Runs::Flat { pts: scratch.pts(), ranges: scratch.ranges() }
@@ -200,6 +201,96 @@ pub(crate) fn edges(c: &mut Canvas, ctx: &Ctx, edges: &[Edge], labels: &[Option<
         c.trace(e.from, e.to, start, color, lit_label);
     }
     c.part(None);
+}
+
+/// Spatial index over subgraph `titles` (`0..titles.len()`) followed by edge label `gaps`
+/// (`titles.len()..`), preserving exact ascending index order for sequential polyline cuts.
+struct CutIndex<'a> {
+    titles: &'a [[f32; 4]],
+    gaps: &'a [(usize, [f32; 4])],
+    grid: Option<Grid>,
+    seen: Vec<u32>,
+    stamp: u32,
+    hits: Vec<usize>,
+}
+
+impl<'a> CutIndex<'a> {
+    fn new(titles: &'a [[f32; 4]], gaps: &'a [(usize, [f32; 4])], has_routed: bool) -> Self {
+        let len = titles.len() + gaps.len();
+        let grid = if has_routed && len > CUT_SPATIAL_THRESHOLD {
+            Grid::try_new_indexed(len, |idx| {
+                if idx < titles.len() { titles[idx] } else { gaps[idx - titles.len()].1 }
+            })
+        } else {
+            None
+        };
+        let seen = if grid.is_some() { vec![0; len] } else { Vec::new() };
+        Self { titles, gaps, grid, seen, stamp: 0, hits: Vec::new() }
+    }
+
+    fn for_each_hit(&mut self, edge: usize, curve_box: [f32; 4], mut visit: impl FnMut([f32; 4])) {
+        let valid_box = curve_box[0].is_finite()
+            && curve_box[1].is_finite()
+            && curve_box[2].is_finite()
+            && curve_box[3].is_finite()
+            && curve_box[0] <= curve_box[2]
+            && curve_box[1] <= curve_box[3];
+        if valid_box && let Some(grid) = &self.grid {
+            let span = grid.query_span(curve_box);
+            if span.entries == 0 {
+                return;
+            }
+            if span.rows.saturating_add(span.entries) < self.seen.len() {
+                self.hits.clear();
+                self.stamp = self.stamp.wrapping_add(1);
+                if self.stamp == 0 {
+                    self.seen.fill(0);
+                    self.stamp = 1;
+                }
+                let stamp = self.stamp;
+                let title_len = self.titles.len();
+                let titles = self.titles;
+                let gaps = self.gaps;
+                let seen = &mut self.seen;
+                let hits = &mut self.hits;
+                grid.query(curve_box, |idx| {
+                    if seen[idx] == stamp {
+                        return;
+                    }
+                    seen[idx] = stamp;
+                    let rect = if idx < title_len {
+                        titles[idx]
+                    } else {
+                        let (owner, r) = gaps[idx - title_len];
+                        if owner == edge {
+                            return;
+                        }
+                        r
+                    };
+                    if overlaps(curve_box, rect) {
+                        hits.push(idx);
+                    }
+                });
+                if hits.len() > 1 {
+                    crate::sort::sort_usize(hits);
+                }
+                for &idx in &self.hits {
+                    visit(if idx < title_len { titles[idx] } else { gaps[idx - title_len].1 });
+                }
+                return;
+            }
+        }
+        for &rect in self.titles {
+            if overlaps(curve_box, rect) {
+                visit(rect);
+            }
+        }
+        for &(owner, rect) in self.gaps {
+            if owner != edge && overlaps(curve_box, rect) {
+                visit(rect);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -396,3 +396,277 @@ fn fan_departure_and_spread_order_by_slope_and_skip_collinear_bends() {
     let p_slots = spread(&parallel, 100.0, 40.0);
     assert!(p_slots[0] < p_slots[1], "parallel left port must stay left of right port: {p_slots:?}");
 }
+
+#[test]
+fn grid_matches_bruteforce_across_flat_indexed_and_edge_cases() {
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u32 = || -> u32 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 32) as u32
+    };
+    let mut next_f32 = |lo: f32, hi: f32| lo + (hi - lo) * (next_u32() as f32 / u32::MAX as f32);
+
+    for n in [0usize, 1, 16, 17, 32, 33, 80, 128] {
+        let boxes: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let x = next_f32(-400.0, 2_800.0);
+                let y = next_f32(-200.0, 1_600.0);
+                let (w, h) = if i % 19 == 0 {
+                    (0.0, 0.0)
+                } else if i % 17 == 0 {
+                    (320.0, 240.0)
+                } else {
+                    (next_f32(1.0, 140.0), next_f32(1.0, 90.0))
+                };
+                [x, y, x + w, y + h]
+            })
+            .collect();
+        let grid = Grid::new(&boxes);
+        let strict = Grid::try_new_indexed(boxes.len(), |idx| boxes[idx]).expect("valid boxes");
+        let mut queries = vec![
+            [-9_000.0, -9_000.0, -8_000.0, -8_000.0],
+            [50.0, 50.0, 10.0, 10.0],
+            [-1_000.0, -1_000.0, 4_000.0, 4_000.0],
+        ];
+        if let Some(&b) = boxes.first() {
+            queries.push([b[0], b[1], b[0], b[1]]);
+            queries.push([b[2], b[3], b[2], b[3]]);
+        }
+        for _ in 0..48 {
+            let x = next_f32(-600.0, 3_000.0);
+            let y = next_f32(-400.0, 1_800.0);
+            queries.push([x, y, x + next_f32(0.0, 600.0), y + next_f32(0.0, 400.0)]);
+        }
+        for q in queries {
+            let expected: Vec<usize> = boxes.iter().enumerate().filter(|&(_, &b)| overlaps(b, q)).map(|(i, _)| i).collect();
+            for (tag, g) in [("lenient", &grid), ("strict", &strict)] {
+                let mut seen = Vec::new();
+                let mut callbacks = 0usize;
+                g.query(q, |idx| {
+                    callbacks += 1;
+                    if overlaps(boxes[idx], q) {
+                        seen.push(idx);
+                    }
+                });
+                seen.sort_unstable();
+                seen.dedup();
+                assert_eq!(seen, expected, "{tag} n={n} q={q:?}");
+                assert_eq!(g.query_span(q).entries, callbacks, "{tag} span n={n} q={q:?}");
+                assert_eq!(g.query_any(q, |idx| overlaps(boxes[idx], q)), !expected.is_empty(), "{tag} any n={n}");
+            }
+        }
+    }
+
+    assert!(Grid::try_new_indexed(1, |_| [f32::NAN, 0.0, 1.0, 1.0]).is_none());
+    assert!(Grid::try_new_indexed(1, |_| [f32::NEG_INFINITY, 0.0, 1.0, 1.0]).is_none());
+    assert!(Grid::try_new_indexed(1, |_| [10.0, 0.0, 5.0, 1.0]).is_none());
+    assert!(Grid::try_new_indexed(20, |i| if i % 2 == 0 { [-3.0e38, 0.0, -3.0e38, 1.0] } else { [3.0e38, 0.0, 3.0e38, 1.0] }).is_none());
+    assert!(Grid::try_new_indexed(40, |_| [0.0, 0.0, 10_000.0, 10_000.0]).is_none());
+
+    for n in [6usize, 24] {
+        let mixed: Vec<[f32; 4]> = (0..n)
+            .map(|i| match i {
+                1 => [f32::NAN, 0.0, 10.0, 10.0],
+                3 => [0.0, f32::INFINITY, 10.0, f32::INFINITY],
+                _ => [i as f32 * 20.0, 0.0, i as f32 * 20.0 + 10.0, 10.0],
+            })
+            .collect();
+        let g = Grid::new(&mixed);
+        let q = [0.0, 0.0, 1_000.0, 20.0];
+        let mut got = Vec::new();
+        g.query(q, |idx| got.push(idx));
+        got.sort_unstable();
+        got.dedup();
+        let want: Vec<usize> = (0..n).filter(|&i| i != 1 && i != 3).collect();
+        assert_eq!(got, want, "mixed non-finite n={n}");
+    }
+
+    let mut wide_boxes = vec![[-3.0e38_f32, 0.0, -3.0e38, 1.0]; 10];
+    wide_boxes.resize(20, [3.0e38, 0.0, 3.0e38, 1.0]);
+    let wide = Grid::new(&wide_boxes);
+    let mut wide_hits = Vec::new();
+    wide.query([-3.0e38, 0.0, 3.0e38, 1.0], |idx| wide_hits.push(idx));
+    wide_hits.sort_unstable();
+    wide_hits.dedup();
+    assert_eq!(wide_hits, (0..20).collect::<Vec<_>>());
+}
+
+#[test]
+fn clear_segment_streaming_and_connector_spatial_cuts_match_bruteforce() {
+    use crate::canvas::{Canvas, measure_balanced};
+    use crate::layout::connector::{self, label_box, outside};
+    use crate::layout::draw::{Edge, Head, Line};
+    use crate::layout::layered::{LoopSlot, label_center};
+
+    // Dense 96-node, 48-label, 40-cluster layout forcing per-sample streaming across all 3 grids.
+    let mut centers = Vec::with_capacity(96);
+    for row in 0..3 {
+        for col in 0..32 {
+            centers.push([col as f32 * 100.0, row as f32 * 180.0]);
+        }
+    }
+    let paths: Vec<Vec<[f32; 2]>> = (0..48)
+        .map(|k| vec![[k as f32 * 60.0, 0.0], [50.0 + k as f32 * 60.0, if k % 2 == 0 { 90.0 } else { 270.0 }], [k as f32 * 60.0, 360.0]])
+        .collect();
+    let label_pos: Vec<Option<[f32; 2]>> = paths.iter().map(|p| Some(p[1])).collect();
+    let label_sizes: Vec<Option<[f32; 2]>> = vec![Some([36.0, 16.0]); 48];
+    let clusters: Vec<[f32; 4]> = (0..40).map(|k| [30.0 + k as f32 * 75.0, 140.0, 58.0 + k as f32 * 75.0, 162.0]).collect();
+    let placed = Placed { centers, paths, labels: label_pos, loops: Vec::new(), clusters };
+    let ends: Vec<(usize, usize)> = (0..48).map(|k| (k % 32, 64 + (k % 32))).collect();
+    let ctx = Ctx::new(&placed, &[[40.0, 24.0]; 96], vec![NodeShape::Rect; 96], label_sizes, false, ends, 0.0);
+
+    let wide_q = [0.0, 0.0, 3_100.0, 360.0];
+    assert!(ctx.node_grid.query_span(wide_q).cells > 4 && ctx.node_grid.query_span(wide_q).entries > STREAM_THRESHOLD);
+    assert!(ctx.label_grid.query_span(wide_q).cells > 4 && ctx.label_grid.query_span(wide_q).entries > STREAM_THRESHOLD);
+    assert!(ctx.cluster_grid.query_span(wide_q).cells > 4 && ctx.cluster_grid.query_span(wide_q).entries > STREAM_THRESHOLD);
+
+    let brute_clear = |ctx: &Ctx, edge: usize, a: [f32; 2], b: [f32; 2], m0: f32, m1: f32, skip: (usize, usize)| {
+        let q = [a[0].min(b[0]) - 1e-3, a[1].min(b[1]) - 1e-3, a[0].max(b[0]) + 1e-3, a[1].max(b[1]) + 1e-3];
+        let (from, to) = ctx.ends[edge];
+        samples_ok(a, b, m0, m1, |p| {
+            let n_ok = (0..ctx.node_boxes.len()).all(|v| {
+                v == skip.0 || v == skip.1 || !overlaps(ctx.node_boxes[v], q) || ctx.clear_of(v, p, NODE_GAP)
+            });
+            let l_ok = ctx.label_rects.iter().all(|&(j, r)| {
+                j == edge || !overlaps(r, q) || p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3]
+            });
+            let c_ok = ctx.cluster_rects.iter().all(|&(c, r)| {
+                !overlaps(r, q) || ctx.in_home(from, c) || ctx.in_home(to, c) || p[0] < r[0] || p[0] > r[2] || p[1] < r[1] || p[1] > r[3]
+            });
+            n_ok && l_ok && c_ok
+        })
+    };
+    let probes = [
+        (0, [0.0, 0.0], [100.0, 0.0], 0.0, 0.0, (0, 1)),
+        (0, [-500.0, -500.0], [-400.0, -400.0], 0.0, 0.0, (0, 1)),
+        (0, [0.0, 0.0], [3_100.0, 360.0], 0.0, 0.0, (0, 95)),
+        (3, [0.0, 0.0], [3_100.0, 360.0], 1.5, -0.8, (0, 95)),
+        (1, [0.0, 50.0], [3_100.0, 52.0], 0.0, 0.0, (0, 95)),
+        (1, [0.0, 90.0], [3_100.0, 90.0], 0.0, 0.0, (0, 95)),
+        (1, [0.0, 150.0], [3_100.0, 150.0], 0.0, 0.0, (0, 95)),
+        (1, [0.0, 220.0], [3_100.0, 222.0], 0.0, 0.0, (0, 95)),
+        (2, [0.0, 17.0], [3_100.0, 17.0], 0.0, 0.0, (0, 95)),
+        (2, [0.0, 17.5], [3_100.0, 17.5], 0.0, 0.0, (0, 95)),
+    ];
+    for &(edge, a, b, m0, m1, skip) in &probes {
+        assert_eq!(ctx.clear_segment(edge, a, b, m0, m1, skip), brute_clear(&ctx, edge, a, b, m0, m1, skip), "probe {a:?}->{b:?}");
+    }
+
+    // Small 4-node layout exercising the zero-alloc flat grid path.
+    let small = Placed {
+        centers: vec![[0.0, 0.0], [120.0, 0.0], [0.0, 120.0], [120.0, 120.0]],
+        paths: vec![vec![[0.0, 0.0], [120.0, 120.0]]],
+        labels: vec![None],
+        loops: Vec::new(),
+        clusters: Vec::new(),
+    };
+    let sctx = Ctx::new(&small, &[[40.0, 24.0]; 4], vec![NodeShape::Rect; 4], vec![None], false, vec![(0, 3)], 0.0);
+    for &(a, b) in &[([0.0, 0.0], [120.0, 120.0]), ([0.0, 60.0], [120.0, 60.0]), ([0.0, 0.0], [120.0, 0.0])] {
+        assert_eq!(sctx.clear_segment(0, a, b, 0.0, 0.0, (0, 3)), brute_clear(&sctx, 0, a, b, 0.0, 0.0, (0, 3)));
+    }
+
+    // `connector::edges` spatial cuts vs brute-force sequential `outside` across 0, small, and >64 edges.
+    let paint = DiagramStyle::neutral(false);
+    let font = paint.font;
+    let measured = measure_balanced("L", font);
+    let lbox = label_box(&measured);
+    let make_edge = |from: usize, to: usize, width: f32| Edge {
+        from,
+        to,
+        label: Some("L".to_owned()),
+        line: Line::Solid,
+        start: Head::None,
+        end: Head::None,
+        minlen: 1,
+        style: crate::EdgeStyle { stroke: None, width: Some(width) },
+        on_cluster: [None, None],
+    };
+    let base_titles = [
+        [40.0, 120.0, 180.0, 150.0],
+        [40.0, 120.0, 180.0, 150.0],
+        [120.0, 140.0, 420.0, 175.0],
+        [500.0, 200.0, 760.0, 230.0],
+    ];
+    let inf_titles = [[f32::NEG_INFINITY, 120.0, 200.0, 150.0], [500.0, 200.0, 760.0, 230.0]];
+    for (count, titles) in [
+        (0usize, &[][..]),
+        (1, &base_titles[..1]),
+        (16, &base_titles[..]),
+        (32, &base_titles[..]),
+        (33, &base_titles[..]),
+        (72, &base_titles[..]),
+        (72, &inf_titles[..]),
+    ] {
+        let mut centers = Vec::with_capacity(count * 2);
+        let mut paths = Vec::with_capacity(count + 1);
+        let mut labels = Vec::with_capacity(count + 1);
+        let mut ends = Vec::with_capacity(count + 1);
+        let mut edge_list = Vec::with_capacity(count + 1);
+        let mut edge_labels = Vec::with_capacity(count + 1);
+        let mut loops = vec![None; count];
+        for i in 0..count {
+            let x0 = i as f32 * 40.0;
+            let x1 = ((i + 11) % count) as f32 * 40.0;
+            let xm = ((count - 1 - i) as f32) * 40.0;
+            centers.push([x0, 0.0]);
+            centers.push([x1, 300.0]);
+            paths.push(vec![[x0, 0.0], [xm, 150.0], [x1, 300.0]]);
+            labels.push(Some([xm, 150.0]));
+            ends.push((i * 2, i * 2 + 1));
+            edge_list.push(make_edge(i * 2, i * 2 + 1, 1.5));
+            edge_labels.push(Some(measured.clone()));
+        }
+        if count > 0 {
+            paths.push(vec![centers[0]]);
+            let slot = LoopSlot { side: LoopSide::Right, offset: 0.0, rail: 10.0 };
+            labels.push(Some(label_center(centers[0], [20.0, 10.0], slot, lbox)));
+            loops.push(Some(slot));
+            ends.push((0, 0));
+            edge_list.push(make_edge(0, 0, 3.0));
+            edge_labels.push(Some(measured.clone()));
+        }
+        let placed = Placed { centers, paths, labels, loops, clusters: Vec::new() };
+        let sizes = vec![[20.0, 10.0]; count * 2];
+        let ctx_labels: Vec<Option<[f32; 2]>> = vec![Some(lbox); edge_list.len()];
+        let ctx = Ctx::new(&placed, &sizes, vec![NodeShape::Rect; count * 2], ctx_labels, false, ends, 0.0);
+        let mut canvas = Canvas::default();
+        connector::edges(&mut canvas, &ctx, &edge_list, &edge_labels, &[], titles, false, font, &paint);
+        let got: Vec<Vec<[f32; 2]>> = canvas
+            .ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Stroke { points, closed: false, width, .. } if (width - 1.5).abs() < 0.1 => Some(points),
+                _ => None,
+            })
+            .collect();
+        let all_gaps: Vec<(usize, [f32; 4])> = (0..edge_list.len())
+            .filter_map(|j| {
+                let at = if j < count { ctx.route(j, false, [0.0, 0.0]).label? } else { placed.labels[j]? };
+                Some((j, [at[0] - lbox[0] / 2.0, at[1] - lbox[1] / 2.0, at[0] + lbox[0] / 2.0, at[1] + lbox[1] / 2.0]))
+            })
+            .collect();
+        let mut want = Vec::new();
+        for i in 0..count {
+            let r = ctx.route(i, false, [0.0, 0.0]);
+            let mut runs = match r.label {
+                Some(at) => outside(&r.curve, [at[0] - lbox[0] / 2.0, at[1] - lbox[1] / 2.0, at[0] + lbox[0] / 2.0, at[1] + lbox[1] / 2.0]),
+                None => vec![r.curve],
+            };
+            for &rect in titles.iter().chain(all_gaps.iter().filter(|&&(j, _)| j != i).map(|(_, g)| g)) {
+                runs = runs.into_iter().flat_map(|run| outside(&run, rect)).collect();
+            }
+            want.extend(runs);
+        }
+        assert_eq!(got, want, "connector cuts mismatch count={count} titles={}", titles.len());
+    }
+
+    // End-to-end 72-edge labelled flowchart crossing past the spatial cut threshold.
+    let mut src = String::from("flowchart TD\n");
+    for i in 0..72 {
+        src.push_str(&format!("  A{} -->|e{}| B{}\n", i % 18, i, (i * 5 + i / 18) % 18));
+    }
+    let rendered = scene(&src, &paint, None).expect("72-edge flowchart renders");
+    assert_eq!(rendered.pieces.iter().filter(|p| p.kind == Some(crate::canvas::parts::Kind::Edge)).count(), 72);
+}
