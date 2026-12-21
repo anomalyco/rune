@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use super::{
     AcquireMode, DeviceDiskCache, DiskReleaseAction, METAL_DIRECT_MAGIC, METAL_SIDECAR_LEN,
@@ -198,8 +198,10 @@ fn note_compiled_on_released_disk_cache_does_not_mark_dirty_or_flush() {
     assert_eq!(dc.coordinator().try_begin_spawn(), None);
     assert!(matches!(dc.request_release(), DiskReleaseAction::None));
 
-    let snapped = Arc::new(AtomicU64::new(0));
+    let snapped = Arc::new(AtomicUsize::new(0));
     let snapped_w = Arc::clone(&snapped);
+    let released = Arc::new(AtomicUsize::new(0));
+    let released_w = Arc::clone(&released);
     DeviceDiskCache::flush_async_with_release(
         VulkanCacheTier::Auxiliary,
         key,
@@ -209,9 +211,12 @@ fn note_compiled_on_released_disk_cache_does_not_mark_dirty_or_flush() {
             snapped_w.fetch_add(1, Ordering::Relaxed);
             None
         },
-        |_| panic!("released clean cache must not fire release callback"),
+        move |_| {
+            released_w.fetch_add(1, Ordering::Relaxed);
+        },
     );
     dc.coordinator().shutdown_and_join();
     assert_eq!(snapped.load(Ordering::Relaxed), 0);
+    assert_eq!(released.load(Ordering::Relaxed), 0);
     assert!(!dc.has_pending());
 }

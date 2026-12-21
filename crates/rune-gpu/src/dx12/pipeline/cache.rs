@@ -126,10 +126,10 @@ fn lookup_epoch_counter(device_key: types::DeviceKey, cache_id: u64) -> Option<W
         .map(|(_, counter)| Weak::clone(counter))
 }
 
-fn unregister_epoch(device_key: types::DeviceKey, cache_id: u64) {
+fn unregister_epoch(device_key: types::DeviceKey, cache_id: u64, owner: &Weak<AtomicU64>) {
     if cache_id == 0 { return; }
     let key = (device_key, cache_id);
-    CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, _)| *k != key);
+    CACHE_EPOCHS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(k, c)| *k != key || !Weak::ptr_eq(c, owner));
 }
 
 /// Stable adapter and driver identity encoded inside the `RUNEDXC1` cache header.
@@ -394,8 +394,8 @@ pub struct Dx12PipelineCache {
     /// Lock ordering: always acquired *after* `DX12_PSO_LOCK` when both are held; [`Self::get_data`]
     /// acquires only this mutex and never acquires `DX12_PSO_LOCK`.
     inner: Option<Mutex<LibraryState>>,
-    /// Non-zero while registered in `CACHE_EPOCHS` for `RUNEDXE1` miss tracking.
-    registry_id: u64,
+    /// Present while registered in `CACHE_EPOCHS` for `RUNEDXE1` miss tracking (`(cache_id, owner)`).
+    registry: Option<(u64, Weak<AtomicU64>)>,
     /// Present only on lightweight `RUNEDXE1` epoch probe handles; holds no D3D12 resources.
     probe_epoch: Option<Weak<AtomicU64>>,
 }
@@ -416,7 +416,9 @@ impl fmt::Debug for Dx12PipelineCache {
 impl Drop for Dx12PipelineCache {
     fn drop(&mut self) {
         // Runs before `self.inner` drops; `unregister_epoch` releases `CACHE_EPOCHS` before any COM release.
-        if self.registry_id != 0 { unregister_epoch(self.device_key, self.registry_id); }
+        if let Some((cache_id, owner)) = self.registry.take() {
+            unregister_epoch(self.device_key, cache_id, &owner);
+        }
     }
 }
 
@@ -426,7 +428,7 @@ impl Dx12PipelineCache {
         identity: PipelineCacheIdentity,
         probe_epoch: Option<Weak<AtomicU64>>,
     ) -> Self {
-        Self { device_key, identity, inner: None, registry_id: 0, probe_epoch }
+        Self { device_key, identity, inner: None, registry: None, probe_epoch }
     }
 
     fn from_library(
@@ -439,13 +441,15 @@ impl Dx12PipelineCache {
     ) -> Self {
         set_debug_name(&raw, label);
         let stored_count = Arc::new(AtomicU64::new(0));
-        register_epoch(device_key, cache_id, Arc::downgrade(&stored_count));
+        let registry = if cache_id != 0 {
+            let owner = Arc::downgrade(&stored_count);
+            register_epoch(device_key, cache_id, Weak::clone(&owner));
+            Some((cache_id, owner))
+        } else {
+            None
+        };
         Self {
-            device_key,
-            identity,
-            inner: Some(Mutex::new(LibraryState { raw, backing, stored_count })),
-            registry_id: cache_id,
-            probe_epoch: None,
+            device_key, identity, inner: Some(Mutex::new(LibraryState { raw, backing, stored_count })), registry, probe_epoch: None,
         }
     }
 

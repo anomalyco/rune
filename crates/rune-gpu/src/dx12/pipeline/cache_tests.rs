@@ -397,14 +397,14 @@ fn epoch_probe_and_label_parsing_and_registry_lifecycle() {
         device_key: dev_a,
         identity: sample_identity(),
         inner: None,
-        registry_id: cache_id,
+        registry: Some((cache_id, Arc::downgrade(&counter_a))),
         probe_epoch: None,
     };
     let tracked_b = Dx12PipelineCache {
         device_key: dev_b,
         identity: sample_identity(),
         inner: None,
-        registry_id: cache_id,
+        registry: Some((cache_id, Arc::downgrade(&counter_b))),
         probe_epoch: None,
     };
     drop(tracked_a);
@@ -412,15 +412,29 @@ fn epoch_probe_and_label_parsing_and_registry_lifecycle() {
     assert!(lookup_epoch_counter(dev_b, cache_id).is_some());
     assert_eq!(probe_b.get_data(), Some(30u64.to_le_bytes().to_vec()));
 
+    // Dropping an older owner for the same (device_key, cache_id) leaves the newer entry intact.
+    let counter_b2 = Arc::new(AtomicU64::new(99));
+    register_epoch(dev_b, cache_id, Arc::downgrade(&counter_b2));
+    drop(tracked_b);
+    let probe_b2 = Dx12PipelineCache::without_library(
+        dev_b,
+        sample_identity(),
+        lookup_epoch_counter(dev_b, cache_id),
+    );
+    assert_eq!(probe_b2.get_data(), Some(99u64.to_le_bytes().to_vec()));
+
     // Dropping the owning counter invalidates its weak probe so it never returns a frozen epoch.
     drop(counter_a);
     assert!(!probe_a.is_valid());
     assert_eq!(probe_a.get_data(), None);
 
-    drop(tracked_b);
     drop(counter_b);
-    assert!(lookup_epoch_counter(dev_b, cache_id).is_none());
     assert!(!probe_b.is_valid());
     assert_eq!(probe_b.get_data(), None);
-    unregister_epoch(dev_a, 0);
+    unregister_epoch(dev_b, cache_id, &Arc::downgrade(&counter_b2));
+    drop(counter_b2);
+    assert!(lookup_epoch_counter(dev_b, cache_id).is_none());
+    assert!(!probe_b2.is_valid());
+    assert_eq!(probe_b2.get_data(), None);
+    unregister_epoch(dev_a, 0, &Arc::downgrade(&zero_counter));
 }

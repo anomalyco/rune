@@ -1,8 +1,6 @@
 //! Live `wgpu::PipelineCache` handle management and background save thread for Android, Linux
 //! desktop (Vulkan), and macOS (`MTLBinaryArchive`).
 
-#[cfg(target_os = "windows")]
-use std::cell::Cell;
 #[cfg(any(target_os = "macos", all(test, unix)))]
 use std::fs::{self, OpenOptions};
 #[cfg(any(target_os = "macos", all(test, unix)))]
@@ -215,20 +213,6 @@ fn create_epoch_probe(device: &rune_gpu::Device, cache_id: u64) -> Option<rune_g
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 fn read_epoch(probe: &rune_gpu::PipelineCache) -> Option<u64> {
     Some(u64::from_le_bytes(probe.get_data()?.try_into().ok()?))
-}
-
-#[cfg(target_os = "windows")]
-struct PendingDx12Probe { key: [u8; 32], loaded_hash: Option<[u8; 32]>, loaded_from_disk: bool, probe: rune_gpu::PipelineCache }
-
-#[cfg(target_os = "windows")]
-std::thread_local! { static PENDING_DX12_PROBE: Cell<Option<PendingDx12Probe>> = const { Cell::new(None) }; }
-
-#[cfg(target_os = "windows")]
-fn take_pending_dx12_probe(key: &[u8; 32], loaded_hash: Option<[u8; 32]>, loaded_from_disk: bool) -> Option<rune_gpu::PipelineCache> {
-    PENDING_DX12_PROBE
-        .with(Cell::take)
-        .filter(|p| p.key == *key && p.loaded_hash == loaded_hash && p.loaded_from_disk == loaded_from_disk && p.probe.get_data().is_some())
-        .map(|p| p.probe)
 }
 
 #[cfg(target_os = "macos")]
@@ -495,8 +479,8 @@ impl DeviceDiskCache {
             shader_fingerprint: current_shader_fingerprint_for_tier(tier), app_id: current_app_identity(),
         });
         if !eager { return Some(Self::new_released(key)); }
-        #[cfg(target_os = "windows")] let (reopened, epoch_probe) = Self::reopen_handle_windows(device, &key, tier);
-        #[cfg(not(target_os = "windows"))] let reopened = Self::reopen_handle(device, &key, tier);
+        #[cfg(target_os = "windows")] let (reopened, epoch_probe) = Self::reopen_handle_with_probe(device, &key, tier);
+        #[cfg(not(target_os = "windows"))] let (reopened, _) = Self::reopen_handle_with_probe(device, &key, tier);
         let coordinator = Arc::new(SaveCoordinator::new(reopened.loaded_hash));
         #[cfg(target_os = "macos")] if reopened.metal_legacy_migrate { coordinator.mark_dirty(); }
         Some(Self {
@@ -507,17 +491,6 @@ impl DeviceDiskCache {
         })
     }
 
-    #[cfg(target_os = "windows")]
-    fn reopen_handle_windows(device: &rune_gpu::Device, key: &[u8; 32], tier: VulkanCacheTier) -> (ReopenedHandle, Option<rune_gpu::PipelineCache>) {
-        let loaded = platform_cache_dir().and_then(|dir| read_cache_file(&cache_file_path_in_dir_with_prefix(&dir, tier_file_prefix(tier), key), key));
-        let (initial_data, loaded_hash) = match loaded { Some((b, h)) => (Some(b), Some(h)), None => (None, None) };
-        let loaded_from_disk = initial_data.as_ref().is_some_and(|b| !b.is_empty());
-        let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
-        let label = format!("{}#rune-epoch={cache_id}", tier.cache_label());
-        let cache = create_wgpu_pipeline_cache(device, Some(&label), initial_data.as_deref());
-        (ReopenedHandle { cache, loaded_hash, loaded_from_disk }, create_epoch_probe(device, cache_id))
-    }
-
     /// Loads the persisted cache (direct `.metalar` URL on macOS, `vku-*.bin` / `vk-*.bin` on
     /// Vulkan) and opens a fresh `wgpu::PipelineCache` outside all locks.
     pub fn reopen_handle(
@@ -525,6 +498,17 @@ impl DeviceDiskCache {
         key: &[u8; 32],
         tier: VulkanCacheTier,
     ) -> ReopenedHandle {
+        Self::reopen_handle_with_probe(device, key, tier).0
+    }
+
+    /// Crate-internal reopen returning the paired DX12 `RUNEDXE1` epoch probe on Windows (`None`
+    /// elsewhere, since macOS stores its probe on [`ReopenedHandle`]) without changing the public
+    /// [`ReopenedHandle`] struct shape.
+    pub(crate) fn reopen_handle_with_probe(
+        device: &rune_gpu::Device,
+        key: &[u8; 32],
+        tier: VulkanCacheTier,
+    ) -> (ReopenedHandle, Option<rune_gpu::PipelineCache>) {
         #[cfg(target_os = "macos")]
         {
             let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
@@ -545,30 +529,31 @@ impl DeviceDiskCache {
                     let desc = encode_metal_direct_desc(cache_id, target);
                     let cache = create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&desc));
                     let metal_epoch_probe = create_epoch_probe(device, cache_id);
-                    return ReopenedHandle { cache, loaded_hash: None, loaded_from_disk, metal_epoch_probe, metal_legacy_migrate: false };
+                    return (ReopenedHandle { cache, loaded_hash: None, loaded_from_disk, metal_epoch_probe, metal_legacy_migrate: false }, None);
                 }
                 // Legacy `RUNEMPC1` `.bin`: leave `loaded_hash: None` and trigger one-time migration
                 // to the direct `.metalar` + 160 B sidecar format so later launches avoid `/tmp`.
-                return ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&payload)), loaded_hash: None, loaded_from_disk: !payload.is_empty(), metal_epoch_probe: None, metal_legacy_migrate: true };
+                return (ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&payload)), loaded_hash: None, loaded_from_disk: !payload.is_empty(), metal_epoch_probe: None, metal_legacy_migrate: true }, None);
             }
             let desc = encode_metal_direct_desc(cache_id, None);
             let cache = create_wgpu_pipeline_cache(device, Some(tier.cache_label()), Some(&desc));
             let metal_epoch_probe = create_epoch_probe(device, cache_id);
-            ReopenedHandle { cache, loaded_hash: None, loaded_from_disk: false, metal_epoch_probe, metal_legacy_migrate: false }
+            (ReopenedHandle { cache, loaded_hash: None, loaded_from_disk: false, metal_epoch_probe, metal_legacy_migrate: false }, None)
         }
-        #[cfg(target_os = "windows")]
-        {
-            let (reopened, probe) = Self::reopen_handle_windows(device, key, tier);
-            let pending = probe.map(|probe| PendingDx12Probe { key: *key, loaded_hash: reopened.loaded_hash, loaded_from_disk: reopened.loaded_from_disk, probe });
-            PENDING_DX12_PROBE.with(|c| c.set(pending));
-            reopened
-        }
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(not(target_os = "macos"))]
         {
             let loaded = platform_cache_dir().and_then(|dir| read_cache_file(&cache_file_path_in_dir_with_prefix(&dir, tier_file_prefix(tier), key), key));
             let (initial_data, loaded_hash) = match loaded { Some((b, h)) => (Some(b), Some(h)), None => (None, None) };
             let loaded_from_disk = initial_data.as_ref().is_some_and(|b| !b.is_empty());
-            ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(tier.cache_label()), initial_data.as_deref()), loaded_hash, loaded_from_disk }
+            #[cfg(target_os = "windows")]
+            {
+                let cache_id = NEXT_CACHE_ID.fetch_add(1, Ordering::Relaxed);
+                let label = format!("{}#rune-epoch={cache_id}", tier.cache_label());
+                let cache = create_wgpu_pipeline_cache(device, Some(&label), initial_data.as_deref());
+                (ReopenedHandle { cache, loaded_hash, loaded_from_disk }, create_epoch_probe(device, cache_id))
+            }
+            #[cfg(not(target_os = "windows"))]
+            (ReopenedHandle { cache: create_wgpu_pipeline_cache(device, Some(tier.cache_label()), initial_data.as_deref()), loaded_hash, loaded_from_disk }, None)
         }
     }
 
@@ -586,10 +571,7 @@ impl DeviceDiskCache {
                 }
                 Ok((handle, Arc::clone(&self.coordinator)))
             }
-            CacheHandleEffect::Reopen => {
-                #[cfg(target_os = "windows")] PENDING_DX12_PROBE.with(|c| c.set(None));
-                Err((self.key, self.coordinator.reopen_gen()))
-            }
+            CacheHandleEffect::Reopen => Err((self.key, self.coordinator.reopen_gen())),
             _ => unreachable!("Acquire only yields Use or Reopen"),
         }
     }
@@ -602,8 +584,17 @@ impl DeviceDiskCache {
         observed_reopen_gen: u64,
         mode: AcquireMode,
     ) -> InstallReopenedResult {
-        #[cfg(target_os = "windows")]
-        let dx12_epoch_probe = take_pending_dx12_probe(&self.key, reopened.loaded_hash, reopened.loaded_from_disk);
+        self.install_reopened_with_probe(reopened, None, observed_reopen_gen, mode)
+    }
+
+    pub(crate) fn install_reopened_with_probe(
+        &mut self,
+        reopened: ReopenedHandle,
+        dx12_epoch_probe: Option<rune_gpu::PipelineCache>,
+        observed_reopen_gen: u64,
+        mode: AcquireMode,
+    ) -> InstallReopenedResult {
+        #[cfg(not(target_os = "windows"))] drop(dx12_epoch_probe);
         let current_reopen_gen = self.coordinator.reopen_gen();
         let stale = current_reopen_gen != observed_reopen_gen;
         match step_cache_handle(&mut self.handle, CacheHandleEvent::InstallReopened { handle: reopened.cache, stale }) {
