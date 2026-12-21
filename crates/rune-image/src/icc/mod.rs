@@ -73,13 +73,12 @@ fn is_srgb_identity(compiled: &CompiledTransform) -> bool {
 /// Returns `true` when `profile` maps the 125-colour 5×5×5 RGB probe to Display P3 within ±1
 /// channel level (allowing for `s15Fixed16` matrix and 1024-entry `curv` TRC rounding in real
 /// Apple `Display P3.icc` profiles, while rejecting sRGB, DCI-P3, Adobe RGB, Rec.709, and Rec.2020
-/// which all diverge by ≥ 6 levels).
-fn is_display_p3_profile(profile: &Profile) -> bool {
-    let Some(compiled) = CompiledTransform::compile_rgb(profile, TargetSpace::DisplayP3) else {
-        return false;
-    };
+/// which all diverge by ≥ 6 levels). Reuses `compiled`'s precomputed TRC / `a_curves` LUTs.
+fn is_display_p3_profile(profile: &Profile, compiled: &CompiledTransform) -> bool {
     let mut probe = PROBE_RGB;
-    compiled.apply_rgb_in_place(&mut probe);
+    if !compiled.apply_rgb_retargeted(profile, TargetSpace::DisplayP3, &mut probe) {
+        return false;
+    }
     probe.iter().zip(PROBE_RGB.iter()).all(|(&a, &b)| a.abs_diff(b) <= 1)
 }
 
@@ -229,7 +228,7 @@ pub(crate) fn classify_rgba(icc: Option<&[u8]>, cicp: Option<ColorGamut>) -> Rgb
     if is_srgb_identity(&compiled) {
         return RgbaColorAction::Keep(ColorGamut::Srgb);
     }
-    if profile.color_space == DataColorSpace::Rgb && is_display_p3_profile(&profile) {
+    if profile.color_space == DataColorSpace::Rgb && is_display_p3_profile(&profile, &compiled) {
         return RgbaColorAction::Keep(ColorGamut::DisplayP3);
     }
     RgbaColorAction::Convert(Transform(Arc::new(compiled)))
@@ -252,7 +251,7 @@ pub(crate) fn classify_rgb(icc: Option<&[u8]>, cicp: Option<ColorGamut>) -> RgbC
     if is_srgb_identity(&compiled) {
         return RgbColorAction::Keep(ColorGamut::Srgb);
     }
-    if profile.color_space == DataColorSpace::Rgb && is_display_p3_profile(&profile) {
+    if profile.color_space == DataColorSpace::Rgb && is_display_p3_profile(&profile, &compiled) {
         return RgbColorAction::Keep(ColorGamut::DisplayP3);
     }
     RgbColorAction::Convert(RgbTransform(Arc::new(compiled)))
