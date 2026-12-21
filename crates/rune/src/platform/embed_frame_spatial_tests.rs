@@ -378,7 +378,8 @@ fn embed_damage_all_identity_spatial_nodes_with_cached_layer_stays_partial() {
         let tween = rune_motion::Curve::tween(0.4, rune_motion::Easing::LINEAR);
         rt.update(|s, tx| { s.badge_op = 0.9; tx.motion_curve(tween); });
         rt.frame(DT);
-        let _ = draw_embed(&gpu, &mut renderer, &mut damage, &view_tex, rt.core_mut(), target);
+        let (warmup_res, _) = draw_embed(&gpu, &mut renderer, &mut damage, &view_tex, rt.core_mut(), target);
+        assert!(warmup_res.is_ok(), "warmup draw failed: {warmup_res:?}");
 
         rt.state.spacer_w.set(24.0);
         rt.frame(DT);
