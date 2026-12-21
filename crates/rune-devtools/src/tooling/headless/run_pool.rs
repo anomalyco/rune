@@ -69,17 +69,38 @@ rune_core::tls::thread_local! {
         && !has_initial_gpu
 }
 
+#[inline]
 #[doc(hidden)] pub fn run_headless_pool(
     args: Args,
     scale: f32,
     fallback_size: (f32, f32),
     build_initial: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
 ) -> Result<(), StartError> {
+    let mut build_initial = Some(build_initial);
+    run_headless_pool_dyn(
+        args,
+        scale,
+        fallback_size,
+        &mut |args: &Args, scale: f32, dark: bool, wake: HeadlessWake| {
+            build_initial
+                .take()
+                .expect("headless initial builder runs once")(args, scale, dark, wake)
+        },
+    )
+}
+
+#[inline(never)]
+fn run_headless_pool_dyn(
+    args: Args,
+    scale: f32,
+    fallback_size: (f32, f32),
+    build_initial: &mut dyn FnMut(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
+) -> Result<(), StartError> {
     #[cfg(not(target_arch = "wasm32"))]
     super::enter_process_headless_handoff();
     if args.headless_inspect_socket() {
         #[cfg(all(not(target_arch = "wasm32"), any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks")))]
-        return inspect::run(args, scale, build_initial);
+        return inspect::run_dyn(args, scale, build_initial);
         #[cfg(all(not(target_arch = "wasm32"), not(any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-hooks"))))]
         {
             let _ = (scale, fallback_size, build_initial);

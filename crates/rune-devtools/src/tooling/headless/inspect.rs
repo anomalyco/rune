@@ -81,10 +81,29 @@ impl HostedWindow {
 
 /// Runs an offscreen GPU headless host serving `--inspect-socket` until quit, all windows
 /// closing, Unix `SIGTERM`, or an optional `--duration` / `--max-duration` cap.
+#[inline]
 #[doc(hidden)] pub fn run(
     args: Args,
     scale: f32,
     build_initial: impl FnOnce(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
+) -> Result<(), StartError> {
+    let mut build_initial = Some(build_initial);
+    run_dyn(
+        args,
+        scale,
+        &mut |args: &Args, scale: f32, dark: bool, wake: HeadlessWake| {
+            build_initial
+                .take()
+                .expect("headless inspect initial builder runs once")(args, scale, dark, wake)
+        },
+    )
+}
+
+#[inline(never)]
+pub(super) fn run_dyn(
+    args: Args,
+    scale: f32,
+    build_initial: &mut dyn FnMut(&Args, f32, bool, HeadlessWake) -> Result<Vec<HostedWindow>, StartError>,
 ) -> Result<(), StartError> {
     crate::tooling::inspect_socket::check_launch_support(dev_tooling_enabled())
         .map_err(StartError::Headless)?;
