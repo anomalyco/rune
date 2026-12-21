@@ -192,24 +192,77 @@ fn encode_rgb(rgb: [f32; 3], transfer: Transfer, gamut: ColorGamut, _lut: &[u8; 
     TransferPlan::new(transfer, gamut).encode_rgb(rgb)
 }
 
-#[inline]
-fn source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (usize, usize) {
-    let [m0, m1, m2, m3] = orient.0;
-    let sx = match (m0, m1) {
-        (1, 0) => x,
-        (-1, 0) => bw - 1 - x,
-        (0, 1) => y,
-        (0, -1) => bw - 1 - y,
-        _ => x.min(bw - 1),
-    };
-    let sy = match (m2, m3) {
-        (1, 0) => x,
-        (-1, 0) => bh - 1 - x,
-        (0, 1) => y,
-        (0, -1) => bh - 1 - y,
-        _ => y.min(bh - 1),
-    };
-    (sx.min(bw - 1), sy.min(bh - 1))
+const PIXEL_BATCH_LEN: usize = 64;
+const TILE_SIDE: usize = 32;
+
+/// Small 256-byte stack staging buffer for sequential RGBA appends into an unzeroed `Vec<u8>`.
+struct PixelBatch {
+    buf: [[u8; 4]; PIXEL_BATCH_LEN],
+    len: usize,
+}
+
+impl PixelBatch {
+    #[inline]
+    fn new() -> Self {
+        Self { buf: [[0; 4]; PIXEL_BATCH_LEN], len: 0 }
+    }
+
+    #[inline]
+    fn push(&mut self, out: &mut Vec<u8>, px: [u8; 4]) {
+        self.buf[self.len] = px;
+        self.len += 1;
+        if self.len == self.buf.len() {
+            out.extend_from_slice(self.buf.as_flattened());
+            self.len = 0;
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, out: &mut Vec<u8>) {
+        if self.len > 0 {
+            out.extend_from_slice(self.buf[..self.len].as_flattened());
+            self.len = 0;
+        }
+    }
+}
+
+/// Precomputed `5 × [f32; 256]` (5.00 KiB) per-code NV12 terms built with the exact scalar `f32`
+/// expressions so callers avoid per-pixel divisions while remaining bit-identical (`0` LSB drift).
+struct Nv12Luts {
+    y: [f32; 256],
+    r_cr: [f32; 256],
+    g_cb: [f32; 256],
+    g_cr: [f32; 256],
+    b_cb: [f32; 256],
+}
+
+impl Nv12Luts {
+    fn new(kr: f32, kb: f32, limited: bool) -> Self {
+        let kg = 1.0 - kr - kb;
+        let r_cr = 2.0 * (1.0 - kr);
+        let b_cb = 2.0 * (1.0 - kb);
+        let g_cr = -kr * r_cr / kg;
+        let g_cb = -kb * b_cb / kg;
+        let mut y = [0.0_f32; 256];
+        let mut r_cr_lut = [0.0_f32; 256];
+        let mut g_cb_lut = [0.0_f32; 256];
+        let mut g_cr_lut = [0.0_f32; 256];
+        let mut b_cb_lut = [0.0_f32; 256];
+        for i in 0..256 {
+            let mut yv = i as f32 / 255.0;
+            let mut c = i as f32 / 255.0 - 128.0 / 255.0;
+            if limited {
+                yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
+                c *= 255.0 / 224.0;
+            }
+            y[i] = yv;
+            r_cr_lut[i] = r_cr * c;
+            g_cb_lut[i] = g_cb * c;
+            g_cr_lut[i] = g_cr * c;
+            b_cb_lut[i] = b_cb * c;
+        }
+        Self { y, r_cr: r_cr_lut, g_cb: g_cb_lut, g_cr: g_cr_lut, b_cb: b_cb_lut }
+    }
 }
 
 fn alloc_rgba_out(uw: usize, uh: usize) -> Result<Vec<u8>, String> {
@@ -220,8 +273,74 @@ fn alloc_rgba_out(uw: usize, uh: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     out.try_reserve_exact(len)
         .map_err(|_| "decoded RGBA frame allocation failed".to_string())?;
-    out.resize(len, 0);
     Ok(out)
+}
+
+fn alloc_tile_band(uw: usize, uh: usize) -> Result<Vec<[u8; 4]>, String> {
+    let len = TILE_SIDE
+        .min(uh)
+        .checked_mul(uw)
+        .ok_or_else(|| "decoded RGBA frame dimensions overflow".to_string())?;
+    let mut band = Vec::new();
+    band.try_reserve_exact(len)
+        .map_err(|_| "decoded RGBA frame allocation failed".to_string())?;
+    band.resize(len, [0; 4]);
+    Ok(band)
+}
+
+/// Emits all pixels for a validated non-identity `orient` sequentially into unzeroed `out`.
+///
+/// Non-swapping flips/180° turns stream directly through a 256-byte stack batch with zero
+/// scratch heap buffer. Axis-swapping turns (`ROTATE_90_CW`, `ROTATE_270_CW`, `TRANSPOSE`,
+/// `TRANSVERSE`) transpose into a reusable `32×32` (4.00 KiB) stack tile in source-row-major
+/// order and copy rows into a single `min(32, uh) × uw` output band before appending each band.
+#[inline]
+fn write_oriented(
+    out: &mut Vec<u8>,
+    orient: Orient,
+    bw: usize,
+    bh: usize,
+    mut sample: impl FnMut(usize, usize) -> [u8; 4],
+) -> Result<(), String> {
+    if !orient.swaps() {
+        let flip_x = orient.0[0] == -1;
+        let flip_y = orient.0[3] == -1;
+        let mut batch = PixelBatch::new();
+        for y in 0..bh {
+            let sy = if flip_y { bh - 1 - y } else { y };
+            for x in 0..bw {
+                let sx = if flip_x { bw - 1 - x } else { x };
+                batch.push(out, sample(sx, sy));
+            }
+        }
+        batch.flush(out);
+        return Ok(());
+    }
+    let (uw, uh) = (bh, bw);
+    let flip_sx = orient.0[1] == -1;
+    let flip_sy = orient.0[2] == -1;
+    let mut band = alloc_tile_band(uw, uh)?;
+    let mut tile = [[[0u8; 4]; TILE_SIDE]; TILE_SIDE];
+    for by in (0..uh).step_by(TILE_SIDE) {
+        let rows = (uh - by).min(TILE_SIDE);
+        for bx in (0..uw).step_by(TILE_SIDE) {
+            let cols = (uw - bx).min(TILE_SIDE);
+            // Output `x` selects `sy` and output `y` selects `sx`, so walking `lx` outer and `ly`
+            // inner streams contiguous source pixels into the L1-resident tile.
+            for lx in 0..cols {
+                let sy = if flip_sy { bh - 1 - (bx + lx) } else { bx + lx };
+                for (ly, tile_row) in tile[..rows].iter_mut().enumerate() {
+                    let sx = if flip_sx { bw - 1 - (by + ly) } else { by + ly };
+                    tile_row[lx] = sample(sx, sy);
+                }
+            }
+            for (ly, tile_row) in tile[..rows].iter().enumerate() {
+                band[ly * uw + bx..ly * uw + bx + cols].copy_from_slice(&tile_row[..cols]);
+            }
+        }
+        out.extend_from_slice(band[..rows * uw].as_flattened());
+    }
+    Ok(())
 }
 
 /// Converts `frame` (NV12/P010 limited/full, BGRA, or Rgba16Float) into upright opaque sRGB RGBA8,
@@ -252,25 +371,13 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             };
             let limited = frame.format == Format::Nv12Video;
             let (kr, kb) = matrix_kr_kb(frame.color.matrix);
-            let kg = 1.0 - kr - kb;
-            let r_cr = 2.0 * (1.0 - kr);
-            let b_cb = 2.0 * (1.0 - kb);
-            let g_cr = -kr * r_cr / kg;
-            let g_cb = -kb * b_cb / kg;
+            let luts = Nv12Luts::new(kr, kb, limited);
             let decode_chroma = |cb_u8: u8, cr_u8: u8| -> [f32; 3] {
-                let mut cb = cb_u8 as f32 / 255.0 - 128.0 / 255.0;
-                let mut cr = cr_u8 as f32 / 255.0 - 128.0 / 255.0;
-                if limited {
-                    cb *= 255.0 / 224.0;
-                    cr *= 255.0 / 224.0;
-                }
-                [r_cr * cr, g_cb * cb + g_cr * cr, b_cb * cb]
+                let (cb, cr) = (usize::from(cb_u8), usize::from(cr_u8));
+                [luts.r_cr[cr], luts.g_cb[cb] + luts.g_cr[cr], luts.b_cb[cb]]
             };
             let encode_ycbcr = |y_u8: u8, [r_off, g_off, b_off]: [f32; 3]| -> [u8; 4] {
-                let mut yv = y_u8 as f32 / 255.0;
-                if limited {
-                    yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
-                }
+                let yv = luts.y[usize::from(y_u8)];
                 let [er, eg, eb] = plan.encode_rgb([yv + r_off, yv + g_off, yv + b_off]);
                 [er, eg, eb, 255]
             };
@@ -278,35 +385,24 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let chroma_pairs = chroma.as_chunks::<2>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
-                for (y, (luma_row, out_row)) in luma
-                    .chunks_exact(bw)
-                    .zip(out.chunks_exact_mut(bw * 4))
-                    .enumerate()
-                {
+                let mut batch = PixelBatch::new();
+                for (y, luma_row) in luma.chunks_exact(bw).enumerate() {
                     let chroma_row = &chroma_pairs[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
-                    for ((dst_pair, y_pair), &[cb_u8, cr_u8]) in out_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .chunks_mut(2)
-                        .zip(luma_row.chunks(2))
-                        .zip(chroma_row)
-                    {
+                    for (y_pair, &[cb_u8, cr_u8]) in luma_row.chunks(2).zip(chroma_row) {
                         let offsets = decode_chroma(cb_u8, cr_u8);
-                        for (dst_px, &y_u8) in dst_pair.iter_mut().zip(y_pair) {
-                            *dst_px = encode_ycbcr(y_u8, offsets);
+                        for &y_u8 in y_pair {
+                            batch.push(&mut out, encode_ycbcr(y_u8, offsets));
                         }
                     }
                 }
+                batch.flush(&mut out);
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [cb_u8, cr_u8] = chroma_pairs[(sy / 2) * chroma_w + (sx / 2)];
-                        let offsets = decode_chroma(cb_u8, cr_u8);
-                        *dst_px = encode_ycbcr(luma[sy * bw + sx], offsets);
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [cb_u8, cr_u8] = chroma_pairs[(sy / 2) * chroma_w + (sx / 2)];
+                    encode_ycbcr(luma[sy * bw + sx], decode_chroma(cb_u8, cr_u8))
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
         Format::P010Video | Format::P010Full => {
@@ -358,35 +454,24 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let chroma_quads = chroma.as_chunks::<4>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
-                for (y, (luma_row, out_row)) in luma_words
-                    .chunks_exact(bw)
-                    .zip(out.chunks_exact_mut(bw * 4))
-                    .enumerate()
-                {
+                let mut batch = PixelBatch::new();
+                for (y, luma_row) in luma_words.chunks_exact(bw).enumerate() {
                     let chroma_row = &chroma_quads[(y / 2) * chroma_w..(y / 2 + 1) * chroma_w];
-                    for ((dst_pair, y_pair), &[cb0, cb1, cr0, cr1]) in out_row
-                        .as_chunks_mut::<4>()
-                        .0
-                        .chunks_mut(2)
-                        .zip(luma_row.chunks(2))
-                        .zip(chroma_row)
-                    {
+                    for (y_pair, &[cb0, cb1, cr0, cr1]) in luma_row.chunks(2).zip(chroma_row) {
                         let offsets = decode_chroma([cb0, cb1], [cr0, cr1]);
-                        for (dst_px, &y_bytes) in dst_pair.iter_mut().zip(y_pair) {
-                            *dst_px = encode_ycbcr(y_bytes, offsets);
+                        for &y_bytes in y_pair {
+                            batch.push(&mut out, encode_ycbcr(y_bytes, offsets));
                         }
                     }
                 }
+                batch.flush(&mut out);
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [cb0, cb1, cr0, cr1] = chroma_quads[(sy / 2) * chroma_w + (sx / 2)];
-                        let offsets = decode_chroma([cb0, cb1], [cr0, cr1]);
-                        *dst_px = encode_ycbcr(luma_words[sy * bw + sx], offsets);
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [cb0, cb1, cr0, cr1] = chroma_quads[(sy / 2) * chroma_w + (sx / 2)];
+                    encode_ycbcr(luma_words[sy * bw + sx], decode_chroma([cb0, cb1], [cr0, cr1]))
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
         Format::Bgra | Format::Bgrx | Format::Rgbx => {
@@ -404,34 +489,33 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let is_srgb = transfer == Transfer::Srgb && gamut == ColorGamut::Srgb;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP && is_srgb {
-                for (dst_px, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                let mut batch = PixelBatch::new();
+                for &px in src_px {
                     let [r, g, b] = unpack(px);
-                    *dst_px = [r, g, b, 255];
+                    batch.push(&mut out, [r, g, b, 255]);
                 }
+                batch.flush(&mut out);
             } else if orient == Orient::UP {
-                for (dst_px, &px) in out.as_chunks_mut::<4>().0.iter_mut().zip(src_px) {
+                let mut batch = PixelBatch::new();
+                for &px in src_px {
                     let [r, g, b] = unpack(px);
                     let [er, eg, eb] = plan.encode_rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
-                    *dst_px = [er, eg, eb, 255];
+                    batch.push(&mut out, [er, eg, eb, 255]);
                 }
+                batch.flush(&mut out);
             } else if is_srgb {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [r, g, b] = unpack(src_px[sy * bw + sx]);
-                        *dst_px = [r, g, b, 255];
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [r, g, b] = unpack(src_px[sy * bw + sx]);
+                    [r, g, b, 255]
+                })?;
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [r, g, b] = unpack(src_px[sy * bw + sx]);
-                        let [er, eg, eb] = plan.encode_rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
-                        *dst_px = [er, eg, eb, 255];
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [r, g, b] = unpack(src_px[sy * bw + sx]);
+                    let [er, eg, eb] = plan.encode_rgb([r as f32 / 255.0, g as f32 / 255.0, b as f32 / 255.0]);
+                    [er, eg, eb, 255]
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
         Format::Rgba16Float => {
@@ -441,28 +525,26 @@ pub(crate) fn byte_frame_to_rgba(frame: &ByteFrame, orient: Orient) -> Result<(u
             let src_px = src.as_chunks::<8>().0;
             let mut out = alloc_rgba_out(uw, uh)?;
             if orient == Orient::UP {
-                for (dst_px, &[r0, r1, g0, g1, b0, b1, _, _]) in
-                    out.as_chunks_mut::<4>().0.iter_mut().zip(src_px)
-                {
+                let mut batch = PixelBatch::new();
+                for &[r0, r1, g0, g1, b0, b1, _, _] in src_px {
                     let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
                     let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
                     let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
                     let [er, eg, eb] = plan.encode_rgb([r, g, b]);
-                    *dst_px = [er, eg, eb, 255];
+                    batch.push(&mut out, [er, eg, eb, 255]);
                 }
+                batch.flush(&mut out);
             } else {
-                for (y, out_row) in out.chunks_exact_mut(uw * 4).enumerate() {
-                    for (x, dst_px) in out_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                        let (sx, sy) = source_coord(orient, bw, bh, x, y);
-                        let [r0, r1, g0, g1, b0, b1, _, _] = src_px[sy * bw + sx];
-                        let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
-                        let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
-                        let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
-                        let [er, eg, eb] = plan.encode_rgb([r, g, b]);
-                        *dst_px = [er, eg, eb, 255];
-                    }
-                }
+                write_oriented(&mut out, orient, bw, bh, |sx, sy| {
+                    let [r0, r1, g0, g1, b0, b1, _, _] = src_px[sy * bw + sx];
+                    let r = f16_to_f32(u16::from_le_bytes([r0, r1]));
+                    let g = f16_to_f32(u16::from_le_bytes([g0, g1]));
+                    let b = f16_to_f32(u16::from_le_bytes([b0, b1]));
+                    let [er, eg, eb] = plan.encode_rgb([r, g, b]);
+                    [er, eg, eb, 255]
+                })?;
             }
+            debug_assert_eq!(out.len(), uw * uh * 4);
             Ok((uw_u32, uh_u32, out))
         }
     }
@@ -583,7 +665,7 @@ mod tests {
             );
         }
 
-        assert_eq!(alloc_rgba_out(2, 3).expect("2x3 RGBA").len(), 24);
+        assert!(matches!(alloc_rgba_out(2, 3), Ok(buf) if buf.is_empty() && buf.capacity() >= 24));
         assert!(alloc_rgba_out(usize::MAX / 2, 4).is_err());
         assert!(alloc_rgba_out(usize::MAX, 1).is_err());
         assert!(alloc_rgba_out(usize::MAX / 4 + 1, 1).is_err());

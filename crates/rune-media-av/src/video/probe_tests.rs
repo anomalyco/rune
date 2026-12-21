@@ -1,5 +1,7 @@
+use super::nv12::byte_frame_to_rgba;
 use super::probe::gamut_from_cicp_primaries;
 use super::{MediaInfo, MediaSource, Meta, probe_media};
+use crate::native_surface::{ByteFrame, ColorInfo, Format, Matrix, Orient, Transfer, matrix_kr_kb};
 use rune_image::ColorGamut;
 use std::path::{Path, PathBuf};
 
@@ -274,5 +276,178 @@ fn windows_probes_synthetic_wav_concurrently_on_worker_threads() {
         assert_eq!(info.natural_size, None);
         assert!(info.has_sound);
         assert_eq!(info.gamut, ColorGamut::Srgb);
+    }
+}
+
+fn ref_source_coord(orient: Orient, bw: usize, bh: usize, x: usize, y: usize) -> (usize, usize) {
+    let [m0, m1, m2, m3] = orient.0;
+    let sx = match (m0, m1) {
+        (1, 0) => x,
+        (-1, 0) => bw - 1 - x,
+        (0, 1) => y,
+        (0, -1) => bw - 1 - y,
+        _ => unreachable!("test only passes valid Orient values"),
+    };
+    let sy = match (m2, m3) {
+        (1, 0) => x,
+        (-1, 0) => bh - 1 - x,
+        (0, 1) => y,
+        (0, -1) => bh - 1 - y,
+        _ => unreachable!("test only passes valid Orient values"),
+    };
+    (sx, sy)
+}
+
+fn assert_all_orients_match_up(frame: &ByteFrame) {
+    const ALL_ORIENTS: [Orient; 8] = [
+        Orient::UP,
+        Orient::ROTATE_90_CW,
+        Orient::ROTATE_180,
+        Orient::ROTATE_270_CW,
+        Orient::FLIP_H,
+        Orient::FLIP_V,
+        Orient::TRANSPOSE,
+        Orient::TRANSVERSE,
+    ];
+    let (up_w, up_h, up) = match byte_frame_to_rgba(frame, Orient::UP) {
+        Ok(res) => res,
+        Err(err) => panic!("UP decode failed: {err}"),
+    };
+    assert_eq!((up_w, up_h), (frame.width, frame.height));
+    let (bw, bh) = (frame.width as usize, frame.height as usize);
+    assert_eq!(up.len(), bw * bh * 4);
+    for orient in ALL_ORIENTS {
+        let (uw, uh, got) = match byte_frame_to_rgba(frame, orient) {
+            Ok(res) => res,
+            Err(err) => panic!("oriented decode failed for {orient:?}: {err}"),
+        };
+        assert_eq!([uw, uh], orient.upright([frame.width, frame.height]), "{orient:?}");
+        let (uw_u, uh_u) = (uw as usize, uh as usize);
+        assert_eq!(got.len(), uw_u * uh_u * 4, "{orient:?}");
+        let mut expected = Vec::with_capacity(uw_u * uh_u * 4);
+        for y in 0..uh_u {
+            for x in 0..uw_u {
+                let (sx, sy) = ref_source_coord(orient, bw, bh, x, y);
+                let idx = (sy * bw + sx) * 4;
+                expected.extend_from_slice(&up[idx..idx + 4]);
+            }
+        }
+        assert_eq!(
+            got, expected,
+            "mismatch for {:?} {}x{} orient={orient:?}",
+            frame.format, frame.width, frame.height
+        );
+    }
+}
+
+#[test]
+fn nv12_all_orientations_match_reference_on_odd_and_tile_boundary_sizes() {
+    let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    for (w, h) in [(1u32, 1u32), (3, 5), (33, 31), (65, 63)] {
+        let (wu, hu) = (w as usize, h as usize);
+        let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
+        let y_plane: Vec<u8> =
+            (0..wu * hu).map(|i| ((i * 29 + (i / wu) * 17 + 16) % 256) as u8).collect();
+        let uv_plane: Vec<u8> = (0..cw * ch * 2).map(|i| ((i * 43 + 31) % 256) as u8).collect();
+        for format in [Format::Nv12Video, Format::Nv12Full] {
+            assert_all_orients_match_up(&ByteFrame {
+                width: w,
+                height: h,
+                format,
+                color,
+                planes: [y_plane.clone(), uv_plane.clone()],
+            });
+        }
+    }
+    for (w, h) in [(3u32, 5u32), (33, 31)] {
+        let (wu, hu) = (w as usize, h as usize);
+        let (cw, ch) = (wu.div_ceil(2), hu.div_ceil(2));
+        let p010_y: Vec<u8> = (0..wu * hu)
+            .flat_map(|i| ((((i * 37) % 1024) as u16) << 6).to_le_bytes())
+            .collect();
+        let p010_uv: Vec<u8> = (0..cw * ch * 2)
+            .flat_map(|i| ((((i * 53 + 128) % 1024) as u16) << 6).to_le_bytes())
+            .collect();
+        assert_all_orients_match_up(&ByteFrame {
+            width: w,
+            height: h,
+            format: Format::P010Video,
+            color,
+            planes: [p010_y, p010_uv],
+        });
+        let bgra: Vec<u8> = (0..wu * hu * 4).map(|i| (i.wrapping_mul(37) % 256) as u8).collect();
+        for transfer in [Transfer::Srgb, Transfer::Bt709] {
+            assert_all_orients_match_up(&ByteFrame {
+                width: w,
+                height: h,
+                format: Format::Bgra,
+                color: ColorInfo { matrix: Matrix::Bt709, transfer, gamut: ColorGamut::Srgb },
+                planes: [bgra.clone(), Vec::new()],
+            });
+        }
+        let f16: Vec<u8> = (0..wu * hu * 4)
+            .flat_map(|i| (0x3400u16 + ((i % 16) as u16) * 64).to_le_bytes())
+            .collect();
+        assert_all_orients_match_up(&ByteFrame {
+            width: w,
+            height: h,
+            format: Format::Rgba16Float,
+            color: ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Linear, gamut: ColorGamut::Srgb },
+            planes: [f16, Vec::new()],
+        });
+    }
+}
+
+#[test]
+fn nv12_luts_match_scalar_formula_across_matrices_and_ranges() {
+    const CHROMA_SAMPLES: [u8; 16] =
+        [0, 1, 15, 16, 17, 64, 96, 127, 128, 129, 192, 234, 235, 236, 240, 255];
+    let luma: Vec<u8> = (0u8..=255).collect();
+    for matrix in [Matrix::Bt601, Matrix::Bt709, Matrix::Bt2020] {
+        let (kr, kb) = matrix_kr_kb(matrix);
+        let kg = 1.0 - kr - kb;
+        let r_cr = 2.0 * (1.0 - kr);
+        let b_cb = 2.0 * (1.0 - kb);
+        let g_cr = -kr * r_cr / kg;
+        let g_cb = -kb * b_cb / kg;
+        for (format, limited) in [(Format::Nv12Video, true), (Format::Nv12Full, false)] {
+            let color = ColorInfo { matrix, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+            for cb_u8 in CHROMA_SAMPLES {
+                for cr_u8 in CHROMA_SAMPLES {
+                    let frame = ByteFrame {
+                        width: 256,
+                        height: 1,
+                        format,
+                        color,
+                        planes: [luma.clone(), [cb_u8, cr_u8].repeat(128)],
+                    };
+                    let (_, _, got) = match byte_frame_to_rgba(&frame, Orient::UP) {
+                        Ok(res) => res,
+                        Err(err) => panic!("decode failed: {err}"),
+                    };
+                    let mut cb = cb_u8 as f32 / 255.0 - 128.0 / 255.0;
+                    let mut cr = cr_u8 as f32 / 255.0 - 128.0 / 255.0;
+                    if limited {
+                        cb *= 255.0 / 224.0;
+                        cr *= 255.0 / 224.0;
+                    }
+                    let (r_off, g_off, b_off) = (r_cr * cr, g_cb * cb + g_cr * cr, b_cb * cb);
+                    for y_u8 in 0u8..=255 {
+                        let mut yv = y_u8 as f32 / 255.0;
+                        if limited {
+                            yv = (yv - 16.0 / 255.0) * (255.0 / 219.0);
+                        }
+                        let want = [yv + r_off, yv + g_off, yv + b_off]
+                            .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8);
+                        let idx = usize::from(y_u8) * 4;
+                        assert_eq!(
+                            &got[idx..idx + 4],
+                            &[want[0], want[1], want[2], 255],
+                            "matrix={matrix:?} limited={limited} y={y_u8} cb={cb_u8} cr={cr_u8}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
