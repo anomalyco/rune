@@ -202,6 +202,76 @@ impl RuntimeCore {
         candidates
     }
 
+    fn encloses_scroll(&self, ancestor: usize, scroll: Option<NodeId>) -> bool {
+        scroll
+            .and_then(|sid| self.tree.node_index.get(&sid).copied())
+            .is_some_and(|si| si != ancestor && self.node_holds(ancestor, si))
+    }
+
+    /// Effective touch drag axis at slop exit: starts from [`Self::press_drag_axis`], and when the
+    /// held direct `on_drag` node declares [`El::claims_drag_axis`] for `horizontal` while
+    /// strictly enclosing `same_axis_scroll` (a touch that fell through a gap or non-pressable
+    /// child inside the scroller), flips to `Some(!horizontal)` so the inner same-axis scroller
+    /// pans first — matching [`Self::touch_drag_claim`] for presses on interactive children.
+    pub(crate) fn effective_touch_drag_axis(
+        &self,
+        horizontal: bool,
+        same_axis_scroll: Option<NodeId>,
+    ) -> Option<bool> {
+        let axis = self.press_drag_axis()?;
+        if axis == horizontal
+            && self.press_drag_source().is_some_and(|(h, app_drag)| {
+                !app_drag && h.claims_drag_axis == Some(horizontal)
+            })
+            && let Some(held_idx) = self.pointer.press.path().and_then(|p| self.live_index(p))
+            && self.encloses_scroll(held_idx, same_axis_scroll)
+        {
+            return Some(!horizontal);
+        }
+        Some(axis)
+    }
+
+    /// Whether `i` is a primary `on_drag` element whose [`El::claims_drag_axis`] can be reclaimed
+    /// cleanly out of `Mode::Caught` by [`Self::touch_drag_claim_at`] without losing `drag_out`,
+    /// an in-app payload drag, or a conflicting [`El::touch_drag_axis`] constraint.
+    fn is_reclaimable_claims_ancestor(&self, i: usize) -> bool {
+        let n = self.tree.node(i);
+        let h = &*n.handlers;
+        let Some(claim_axis) = h.claims_drag_axis else { return false };
+        !self.drags_out(n)
+            && h.app_drag.is_none()
+            && self.drags_with(i, crate::PointerButton::Primary)
+            && h.touch_drag_axis.is_none_or(|a| a == claim_axis)
+    }
+
+    /// Whether hitting primary target `ti` when touching down on coasting/rebounding scroll
+    /// viewport `caught_id` should bypass `Mode::Caught` and run normal `press_down`.
+    ///
+    /// A touch that falls through non-pressable content inside `caught_id` to a strict ancestor
+    /// with neither `on_drag` nor `drag_payload`, or to a reclaimable [`El::claims_drag_axis`]
+    /// ancestor (see [`Self::is_reclaimable_claims_ancestor`]), still enters `Mode::Caught`.
+    /// Ancestors with `touch_drag_axis` only, `drag_payload` sources, unconstrained `on_drag`, or
+    /// conflicting `touch_drag_axis`/`claims_drag_axis` keep the existing bypass so their direct
+    /// drag is never trapped in `Mode::Caught`.
+    pub(crate) fn touch_target_bypasses_catch(&self, ti: usize, caught_id: NodeId) -> bool {
+        if self.bare_resize_edge(ti).is_some() || self.bare_drag_region(ti) {
+            return true;
+        }
+        let Some(&ci) = self.tree.node_index.get(&caught_id) else { return true };
+        if self.node_holds(ci, ti) {
+            return self.has_direct_drag_in_subtree(ti, ci);
+        }
+        if ti == ci || !self.node_holds(ti, ci) {
+            return true;
+        }
+        let h = &*self.tree.node(ti).handlers;
+        let has_payload = h.app_drag.as_ref().is_some_and(|s| s.payload.is_some());
+        if h.on_drag.is_none() && !has_payload {
+            return false;
+        }
+        !self.is_reclaimable_claims_ancestor(ti)
+    }
+
     fn claiming_ancestor(
         &self,
         start: usize,
@@ -210,16 +280,16 @@ impl RuntimeCore {
     ) -> Option<NodeId> {
         let mut p = self.tree.node(start).parent();
         while let Some(a) = p {
+            let ah = &*self.tree.node(a).handlers;
             if !self.subtree_exiting(a)
                 && !self.subtree_unmounted(a)
                 && self.allowed(a)
                 && self.drags_with(a, crate::PointerButton::Primary)
-                && self.tree.node(a).handlers.claims_drag_axis == Some(horizontal)
+                && ah.claims_drag_axis == Some(horizontal)
+                && ah.touch_drag_axis.is_none_or(|t| t == horizontal)
             {
-                let inner_scroll_wins = same_axis_scroll
-                    .and_then(|sid| self.tree.node_index.get(&sid).copied())
-                    .is_some_and(|si| si != a && self.node_holds(a, si));
-                return (!inner_scroll_wins).then_some(self.tree.node(a).id);
+                return (!self.encloses_scroll(a, same_axis_scroll))
+                    .then_some(self.tree.node(a).id);
             }
             p = self.tree.node(a).parent();
         }
@@ -265,8 +335,30 @@ impl RuntimeCore {
         horizontal: bool,
         same_axis_scroll: Option<NodeId>,
     ) -> Option<NodeId> {
-        let start = self.primary_target(origin.0, origin.1)
-            .or_else(|| self.chain_start(origin.0, origin.1))?;
+        let start = match (self.primary_target(origin.0, origin.1), self.chain_start(origin.0, origin.1)) {
+            (Some(ti), Some(cs)) if ti != cs && self.node_holds(ti, cs) => {
+                let tn = self.tree.node(ti);
+                let th = &*tn.handlers;
+                if self.drags_out(tn) || th.app_drag.is_some() {
+                    return None;
+                }
+                if th.on_drag.is_some() {
+                    let tn_axis = th.touch_drag_axis.or(th.claims_drag_axis);
+                    if self.is_reclaimable_claims_ancestor(ti) && tn_axis == Some(horizontal) {
+                        cs
+                    } else if tn_axis == Some(!horizontal) {
+                        return self.claiming_ancestor(ti, horizontal, same_axis_scroll);
+                    } else {
+                        return None;
+                    }
+                } else {
+                    cs
+                }
+            }
+            (Some(ti), _) => ti,
+            (None, Some(cs)) => cs,
+            (None, None) => return None,
+        };
         let n = self.tree.node(start);
         if self.drags_out(n) || n.handlers.on_drag.is_some() || n.handlers.app_drag.is_some() {
             return None;
