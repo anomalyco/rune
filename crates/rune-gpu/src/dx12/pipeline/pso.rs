@@ -13,7 +13,7 @@ use crate::win_com::{D3D_PRIMITIVE_TOPOLOGY, DXGI_FORMAT, DXGI_FORMAT_UNKNOWN, D
 use super::cache::{Dx12PipelineCache, format_pso_name, hash_compute_pso, hash_graphics_pso};
 use super::Dx12PipelineLayout;
 use crate::dx12::command::pass_state::MAX_VERTEX_BUFFERS;
-use crate::dx12::shader::{Dx12ShaderModule, ShaderStageKind};
+use crate::dx12::shader::{Dx12ShaderModule, Dx12ShaderRef, ShaderStageKind};
 use crate::dx12::{
     Dx12Error, borrow_interface_temporarily, map_blend_factor, map_blend_op, map_compare_function,
     map_stencil_op, map_texture_format, map_topology, map_vertex_format, set_debug_name,
@@ -56,6 +56,30 @@ pub struct Dx12RenderPipelineDescriptor<'a> {
     pub fragment: Option<Dx12FragmentState<'a>>,
 }
 
+pub(crate) struct Dx12VertexStageRef<'a> {
+    pub(crate) module: Dx12ShaderRef<'a>,
+    pub(crate) entry_point: &'a str,
+    pub(crate) buffers: &'a [Option<types::VertexBufferLayout<'a>>],
+    pub(crate) constants: &'a [(&'a str, f64)],
+}
+
+pub(crate) struct Dx12FragmentStageRef<'a> {
+    pub(crate) module: Dx12ShaderRef<'a>,
+    pub(crate) entry_point: &'a str,
+    pub(crate) targets: &'a [Option<types::ColorTargetState>],
+    pub(crate) constants: &'a [(&'a str, f64)],
+}
+
+pub(crate) struct Dx12RenderPipelineRef<'a> {
+    pub(crate) label: types::Label<'a>,
+    pub(crate) layout: &'a Dx12PipelineLayout,
+    pub(crate) vertex: Dx12VertexStageRef<'a>,
+    pub(crate) primitive: types::PrimitiveState,
+    pub(crate) depth_stencil: Option<types::DepthStencilState>,
+    pub(crate) multisample: types::MultisampleState,
+    pub(crate) fragment: Option<Dx12FragmentStageRef<'a>>,
+}
+
 /// Concrete zero-vtable DX12 graphics pipeline state.
 ///
 /// Drops all shader bytecode/IR immediately after `CreateGraphicsPipelineState` returns.
@@ -80,6 +104,33 @@ impl Dx12RenderPipeline {
     pub(crate) fn new_with_cache(
         device: &ID3D12Device,
         desc: &Dx12RenderPipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Self, Dx12Error> {
+        let ref_desc = Dx12RenderPipelineRef {
+            label: desc.label,
+            layout: desc.layout,
+            vertex: Dx12VertexStageRef {
+                module: Dx12ShaderRef::Module(desc.vertex.module),
+                entry_point: desc.vertex.entry_point,
+                buffers: desc.vertex.buffers,
+                constants: desc.vertex.constants,
+            },
+            primitive: desc.primitive,
+            depth_stencil: desc.depth_stencil.clone(),
+            multisample: desc.multisample,
+            fragment: desc.fragment.as_ref().map(|f| Dx12FragmentStageRef {
+                module: Dx12ShaderRef::Module(f.module),
+                entry_point: f.entry_point,
+                targets: f.targets,
+                constants: f.constants,
+            }),
+        };
+        Self::new_with_cache_ref(device, &ref_desc, cache)
+    }
+
+    pub(crate) fn new_with_cache_ref(
+        device: &ID3D12Device,
+        desc: &Dx12RenderPipelineRef<'_>,
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Self, Dx12Error> {
         let vs_pre = desc.vertex.module.try_resolve_precompiled(
@@ -389,6 +440,14 @@ pub struct Dx12ComputePipelineDescriptor<'a> {
     pub constants: &'a [(&'a str, f64)],
 }
 
+pub(crate) struct Dx12ComputePipelineRef<'a> {
+    pub(crate) label: types::Label<'a>,
+    pub(crate) layout: &'a Dx12PipelineLayout,
+    pub(crate) module: Dx12ShaderRef<'a>,
+    pub(crate) entry_point: &'a str,
+    pub(crate) constants: &'a [(&'a str, f64)],
+}
+
 /// Concrete zero-vtable DX12 compute pipeline state (zero retained shader IR).
 #[derive(Clone)]
 pub struct Dx12ComputePipeline {
@@ -408,6 +467,21 @@ impl Dx12ComputePipeline {
     pub(crate) fn new_with_cache(
         device: &ID3D12Device,
         desc: &Dx12ComputePipelineDescriptor<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Self, Dx12Error> {
+        let ref_desc = Dx12ComputePipelineRef {
+            label: desc.label,
+            layout: desc.layout,
+            module: Dx12ShaderRef::Module(desc.module),
+            entry_point: desc.entry_point,
+            constants: desc.constants,
+        };
+        Self::new_with_cache_ref(device, &ref_desc, cache)
+    }
+
+    pub(crate) fn new_with_cache_ref(
+        device: &ID3D12Device,
+        desc: &Dx12ComputePipelineRef<'_>,
         cache: Option<&Dx12PipelineCache>,
     ) -> Result<Self, Dx12Error> {
         let cs_bytes = desc

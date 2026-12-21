@@ -544,11 +544,9 @@ void cs_main(uint3 tid : SV_DispatchThreadID) {
     }
 }
 ";
-    let cs = exports::ShaderModule {
-        raw: Some(Arc::new(
-            device.0.create_shader_hlsl(Some("cs"), cs_hlsl, "cs_main", "cs_5_1").expect("HLSL CS"),
-        )),
-    };
+    let cs = exports::ShaderModule::from_module(
+        device.0.create_shader_hlsl(Some("cs"), cs_hlsl, "cs_main", "cs_5_1").expect("HLSL CS"),
+    );
     let bgl = device.create_bind_group_layout(&exports::BindGroupLayoutDescriptor {
         label: Some("cs_bgl"),
         entries: &[BindGroupLayoutEntry {
@@ -684,10 +682,10 @@ VsOut vs_main(VsIn i, uint vid : SV_VertexID) {
 }
 float4 ps_main(VsOut i) : SV_Target { return (i.color + style_color) * g0_mask * i.ok; }
 ";
-    let compile = |label: &str, src: &str, entry: &str, profile: &str| exports::ShaderModule {
-        raw: Some(Arc::new(
+    let compile = |label: &str, src: &str, entry: &str, profile: &str| {
+        exports::ShaderModule::from_module(
             device.0.create_shader_hlsl(Some(label), src, entry, profile).expect("compile HLSL"),
-        )),
+        )
     };
     let wide_vs = compile("wide_vs", wide_hlsl, "vs_main", "vs_5_1");
     let wide_ps = compile("wide_ps", wide_hlsl, "ps_main", "ps_5_1");

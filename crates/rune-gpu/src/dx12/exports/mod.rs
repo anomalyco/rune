@@ -37,8 +37,8 @@ use crate::types::{
 use super::device::{Dx12Adapter, Dx12Device, Dx12Instance, Dx12Live};
 use super::pipeline::{
     Dx12BindGroupDescriptor, Dx12BindGroupEntry, Dx12BindingResource, Dx12BufferBinding,
-    Dx12ComputePipelineDescriptor, Dx12FragmentState, Dx12PipelineLayoutDescriptor,
-    Dx12RenderPipelineDescriptor, Dx12VertexState, MAX_BIND_GROUPS,
+    Dx12ComputePipelineRef, Dx12FragmentStageRef, Dx12PipelineLayoutDescriptor,
+    Dx12RenderPipelineRef, Dx12VertexStageRef, MAX_BIND_GROUPS,
 };
 use super::swapchain::Dx12Surface;
 use scratch::ExportsScratchPool;
@@ -542,12 +542,9 @@ impl Device {
     #[must_use]
     pub fn create_shader_module(&self, desc: ShaderModuleDescriptor<'_>) -> ShaderModule {
         match desc.source {
-            ShaderSource::Wgsl(src) => ShaderModule {
-                raw: Some(Arc::new(super::shader::Dx12ShaderModule::from_wgsl_cow(
-                    desc.label,
-                    std::borrow::Cow::Owned(src.into_owned()),
-                ))),
-            },
+            ShaderSource::Wgsl(src) => ShaderModule::from_module(
+                super::shader::Dx12ShaderModule::from_wgsl_cow(desc.label, src),
+            ),
             _ => {
                 self.0
                     .error_hub
@@ -559,21 +556,20 @@ impl Device {
 
     #[must_use]
     pub fn create_shader_dxbc(&self, label: Label<'_>, bytecode: &[u8]) -> ShaderModule {
-        self.finish_shader_module(self.0.create_shader_dxbc(label, bytecode))
+        match self.0.create_shader_dxbc(label, bytecode) {
+            Ok(m) => ShaderModule::from_module(m),
+            Err(err) => {
+                self.0.error_hub.report_validation(err.to_string());
+                ShaderModule { raw: None }
+            }
+        }
     }
 
     #[doc(hidden)]
     #[must_use]
-    pub fn create_shader_dxbc_static(&self, label: Label<'_>, bytecode: &'static [u8]) -> ShaderModule {
-        self.finish_shader_module(self.0.create_shader_dxbc_static(label, bytecode))
-    }
-
-    fn finish_shader_module(
-        &self,
-        created: Result<super::shader::Dx12ShaderModule, super::shader::ShaderError>,
-    ) -> ShaderModule {
-        match created {
-            Ok(m) => ShaderModule { raw: Some(Arc::new(m)) },
+    pub fn create_shader_dxbc_static(&self, _label: Label<'_>, bytecode: &'static [u8]) -> ShaderModule {
+        match super::shader::validate_dxbc_container(bytecode) {
+            Ok(()) => ShaderModule { raw: Some(resources::ShaderBacking::StaticDxbc(bytecode)) },
             Err(err) => {
                 self.0.error_hub.report_validation(err.to_string());
                 ShaderModule { raw: None }
@@ -586,7 +582,7 @@ impl Device {
         let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(vs)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
-            desc.vertex.module.raw.as_deref(),
+            desc.vertex.module.raw.as_ref().map(resources::ShaderBacking::as_shader_ref),
         ) else {
             self.0
                 .error_hub
@@ -595,8 +591,8 @@ impl Device {
         };
         let vbs = desc.vertex.buffers;
         let frag = match &desc.fragment {
-            Some(f) => match f.module.raw.as_deref() {
-                Some(m) => Some(Dx12FragmentState {
+            Some(f) => match f.module.raw.as_ref().map(resources::ShaderBacking::as_shader_ref) {
+                Some(m) => Some(Dx12FragmentStageRef {
                     module: m,
                     entry_point: f.entry_point.unwrap_or("fs_main"),
                     targets: f.targets,
@@ -606,10 +602,10 @@ impl Device {
             },
             None => None,
         };
-        let raw_desc = Dx12RenderPipelineDescriptor {
+        let raw_desc = Dx12RenderPipelineRef {
             label: desc.label,
             layout,
-            vertex: Dx12VertexState {
+            vertex: Dx12VertexStageRef {
                 module: vs,
                 entry_point: desc.vertex.entry_point.unwrap_or("vs_main"),
                 buffers: vbs,
@@ -621,7 +617,7 @@ impl Device {
             fragment: frag,
         };
         let cache = desc.cache.and_then(|c| c.raw.as_deref());
-        match self.0.create_render_pipeline_cached(&raw_desc, cache) {
+        match self.0.create_render_pipeline_cached_ref(&raw_desc, cache) {
             Ok(p) => RenderPipeline::new(Some(p), saved_layouts, Some(Dx12Live::new(&self.0.counters.render_pipelines))),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);
@@ -635,14 +631,14 @@ impl Device {
         let saved_layouts = desc.layout.map(|l| Arc::clone(&l.layouts)).unwrap_or_default();
         let (Some(layout), Some(module)) = (
             desc.layout.and_then(|l| l.raw.as_ref()),
-            desc.module.raw.as_deref(),
+            desc.module.raw.as_ref().map(resources::ShaderBacking::as_shader_ref),
         ) else {
             self.0
                 .error_hub
                 .report_validation("ComputePipeline requires explicit layout and valid compute module");
             return ComputePipeline::new(None, saved_layouts);
         };
-        let raw_desc = Dx12ComputePipelineDescriptor {
+        let raw_desc = Dx12ComputePipelineRef {
             label: desc.label,
             layout,
             module,
@@ -650,7 +646,7 @@ impl Device {
             constants: desc.compilation_options.constants,
         };
         let cache = desc.cache.and_then(|c| c.raw.as_deref());
-        match self.0.create_compute_pipeline_cached(&raw_desc, cache) {
+        match self.0.create_compute_pipeline_cached_ref(&raw_desc, cache) {
             Ok(p) => ComputePipeline::new(Some(p), saved_layouts),
             Err(err) => {
                 resources::report_dx12_error(&self.0.error_hub, &err);

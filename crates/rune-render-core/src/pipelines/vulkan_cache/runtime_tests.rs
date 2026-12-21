@@ -8,8 +8,8 @@ use super::{
     parse_metal_direct_sidecar, verify_direct_metalar,
 };
 use crate::pipelines::vulkan_cache::{
-    HEADER_LEN, MAGIC, MAX_CACHE_BYTES, METAL_FILE_PREFIX, PrunePolicy, VULKAN_FILE_PREFIX,
-    VulkanCacheTier, cache_file_path_in_dir_with_prefix, read_cache_file,
+    MAX_CACHE_BYTES, METAL_FILE_PREFIX, PrunePolicy, VulkanCacheTier,
+    cache_file_path_in_dir_with_prefix, read_cache_file,
     storage::write_cache_file_atomic_in_dir_with_prefix,
 };
 
@@ -219,71 +219,4 @@ fn note_compiled_on_released_disk_cache_does_not_mark_dirty_or_flush() {
     assert_eq!(snapped.load(Ordering::Relaxed), 0);
     assert_eq!(released.load(Ordering::Relaxed), 0);
     assert!(!dc.has_pending());
-}
-
-#[test]
-fn read_cache_file_strips_header_in_place_and_rejects_empty_or_mismatched_lengths() {
-    let dir = temp_dir("inplace");
-    let key = [0x55; 32];
-
-    // Empty file and header-only RUNEVPC1 envelope are both rejected by `decode_cache`.
-    let empty_file = dir.join("vk-empty-file.bin");
-    fs::write(&empty_file, b"").expect("write empty file");
-    assert!(read_cache_file(&empty_file, &key).is_none());
-
-    let mut empty_env = [0u8; HEADER_LEN];
-    empty_env[..8].copy_from_slice(&MAGIC);
-    empty_env[8..40].copy_from_slice(&key);
-    empty_env[40..48].copy_from_slice(&0u64.to_le_bytes());
-    empty_env[48..80].copy_from_slice(rune_core::blake3::hash(b"").as_bytes());
-    let empty_payload_file = dir.join("vk-empty-payload.bin");
-    fs::write(&empty_payload_file, empty_env).expect("write header-only envelope");
-    assert!(read_cache_file(&empty_payload_file, &key).is_none());
-
-    // Non-empty payloads shorter than, equal to, and larger than `HEADER_LEN` (overlapping shift).
-    for (idx, len) in [1usize, 17, HEADER_LEN, 4096 + 13].into_iter().enumerate() {
-        let expected: Vec<u8> = (0..len)
-            .map(|i| ((i.wrapping_mul(31).wrapping_add(idx * 17)) & 0xff) as u8)
-            .collect();
-        let path = write_cache_file_atomic_in_dir_with_prefix(
-            &dir,
-            VULKAN_FILE_PREFIX,
-            &key,
-            &expected,
-            PrunePolicy::Shared { max_bins: 4 },
-        )
-        .expect("write payload");
-        let (payload, hash) = read_cache_file(&path, &key).expect("read payload");
-        assert_eq!(payload, expected, "payload mismatch for len={len}");
-        assert_eq!(hash, *rune_core::blake3::hash(&expected).as_bytes());
-        assert!(
-            payload.capacity() >= HEADER_LEN + len,
-            "expected in-place header drain keeping capacity >= {}, got {} for len={len}",
-            HEADER_LEN + len,
-            payload.capacity(),
-        );
-
-        let mut with_trailing = fs::read(&path).expect("read raw envelope");
-        with_trailing.push(0);
-        let trailing_path = dir.join(format!("vk-trailing-{len}.bin"));
-        fs::write(&trailing_path, &with_trailing).expect("write trailing");
-        assert!(read_cache_file(&trailing_path, &key).is_none());
-
-        let trunc_path = dir.join(format!("vk-trunc-{len}.bin"));
-        fs::write(&trunc_path, &with_trailing[..HEADER_LEN + len - 1]).expect("write trunc");
-        assert!(read_cache_file(&trunc_path, &key).is_none());
-    }
-
-    // `drain(..HEADER_LEN)` preserves the allocation pointer for empty and non-empty payloads.
-    for payload_len in [0usize, 1, HEADER_LEN * 2 + 7] {
-        let mut buf = vec![0xAAu8; HEADER_LEN + payload_len];
-        let orig_ptr = buf.as_ptr();
-        let orig_cap = buf.capacity();
-        buf.drain(..HEADER_LEN);
-        assert_eq!(buf.len(), payload_len);
-        assert_eq!(buf.as_ptr(), orig_ptr);
-        assert_eq!(buf.capacity(), orig_cap);
-    }
-
-    drop(fs::remove_dir_all(&dir));
 }

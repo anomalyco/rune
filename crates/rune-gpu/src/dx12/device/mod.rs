@@ -20,9 +20,9 @@ use crate::dx12::command::{Dx12CommandEncoder, Dx12QuerySet};
 use crate::dx12::descriptor_heap::{DescriptorHeapStats, DescriptorHeaps};
 use crate::dx12::pipeline::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupLayout, Dx12ComputePipeline,
-    Dx12ComputePipelineDescriptor, Dx12PipelineCache, Dx12PipelineLayout,
+    Dx12ComputePipelineDescriptor, Dx12ComputePipelineRef, Dx12PipelineCache, Dx12PipelineLayout,
     Dx12PipelineLayoutDescriptor, Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
-    PipelineCacheIdentity,
+    Dx12RenderPipelineRef, PipelineCacheIdentity,
 };
 use crate::dx12::shader::{Dx12ShaderModule, ShaderError};
 use crate::dx12::sync::Dx12SyncState;
@@ -250,14 +250,6 @@ impl Dx12Device {
         Dx12ShaderModule::from_dxbc(label, bytecode)
     }
 
-    pub(crate) fn create_shader_dxbc_static(
-        &self,
-        label: types::Label<'_>,
-        bytecode: &'static [u8],
-    ) -> Result<Dx12ShaderModule, ShaderError> {
-        Dx12ShaderModule::from_dxbc_static(label, bytecode)
-    }
-
     pub fn create_shader_dxil(
         &self,
         label: types::Label<'_>,
@@ -359,6 +351,15 @@ impl Dx12Device {
         Dx12RenderPipeline::new_with_cache(&self.raw, desc, cache)
     }
 
+    pub(crate) fn create_render_pipeline_cached_ref(
+        &self,
+        desc: &Dx12RenderPipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12RenderPipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12RenderPipeline::new_with_cache_ref(&self.raw, desc, cache)
+    }
+
     pub fn create_compute_pipeline(
         &self,
         desc: &Dx12ComputePipelineDescriptor<'_>,
@@ -373,6 +374,15 @@ impl Dx12Device {
     ) -> Result<Dx12ComputePipeline, Dx12Error> {
         self.check_pipeline_cache_device(cache)?;
         Dx12ComputePipeline::new_with_cache(&self.raw, desc, cache)
+    }
+
+    pub(crate) fn create_compute_pipeline_cached_ref(
+        &self,
+        desc: &Dx12ComputePipelineRef<'_>,
+        cache: Option<&Dx12PipelineCache>,
+    ) -> Result<Dx12ComputePipeline, Dx12Error> {
+        self.check_pipeline_cache_device(cache)?;
+        Dx12ComputePipeline::new_with_cache_ref(&self.raw, desc, cache)
     }
 
     pub fn create_command_encoder(
