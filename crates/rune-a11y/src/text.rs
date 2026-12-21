@@ -262,23 +262,38 @@ impl<'a> TextPosition<'a> {
         if self.root_node.is_password_input() { &[] } else { node.data().word_starts() }
     }
 
-    fn run_starts_with_non_whitespace(&self, node: &NodeRef<'a>) -> bool {
+    fn run_starts_with_word(&self, node: &NodeRef<'a>) -> bool {
         if self.root_node.is_password_input() {
             return true;
         }
-        let Some(&first_len) = node.data().character_lengths().first() else {
+        let lengths = node.data().character_lengths();
+        let Some(&first_len) = lengths.first() else {
             return false;
         };
-        node.data().value().is_none_or(|v| {
-            v.get(..usize::from(first_len))
-                .and_then(|s| s.chars().next())
-                .is_some_and(|c| !c.is_whitespace())
-        })
+        let Some(v) = node.data().value() else {
+            return true;
+        };
+        if first_len > 0
+            && let Some(&b) = v.as_bytes().first()
+            && b < 0x80
+            && !matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+        {
+            return true;
+        }
+        let end_char = self
+            .word_starts(node)
+            .iter()
+            .map(|&s| usize::from(s))
+            .filter(|&s| s > 0 && s < lengths.len())
+            .min()
+            .unwrap_or_else(|| lengths.len().min(256));
+        let end_byte: usize = lengths[..end_char].iter().map(|&n| usize::from(n)).sum();
+        v.get(..end_byte).is_some_and(rune_text_types::segmenter::is_word_segment)
     }
 
     #[inline]
     fn is_word_paragraph_start(&self) -> bool {
-        self.is_paragraph_start() && self.run_starts_with_non_whitespace(&self.inner.node)
+        self.is_paragraph_start() && self.run_starts_with_word(&self.inner.node)
     }
 
     #[inline]

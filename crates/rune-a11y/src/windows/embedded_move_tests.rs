@@ -384,6 +384,29 @@ fn uia_word_navigation_skips_whitespace_with_real_word_starts() {
     assert_eq!(fwd, ["ab\n    cd\n\nef", "cd\n\nef", "ef", ""]);
     assert_eq!(bwd, ["ef", "cd\n\nef", "ab\n    cd\n\nef"]);
 
+    // First-segment paragraph-start classification matches is_word_segment:
+    // U+202F joins "ls" into one UAX #29 segment (must be visited, not skipped), while U+2066
+    // (Word_Break=Format) + space is non-word (must be skipped in both directions).
+    let nnbsp_runs = [("ab\n", false, false), ("\u{202F}ls", false, false)];
+    let (fwd, bwd, _, _ctx) = word_tails(Role::Document, &nnbsp_runs);
+    assert_eq!(fwd, ["ab\n\u{202F}ls", "\u{202F}ls", ""]);
+    assert_eq!(bwd, ["\u{202F}ls", "ab\n\u{202F}ls"]);
+
+    let lri_space_runs = [("ab\n", false, false), ("\u{2066} cd", false, false)];
+    let (fwd, bwd, _, _ctx) = word_tails(Role::Document, &lri_space_runs);
+    assert_eq!(fwd, ["ab\n\u{2066} cd", "cd", ""]);
+    assert_eq!(bwd, ["cd", "ab\n\u{2066} cd"]);
+
+    let lri_word_runs = [("ab\n", false, false), ("\u{2066}cd", false, false)];
+    let (fwd, bwd, _, _ctx) = word_tails(Role::Document, &lri_word_runs);
+    assert_eq!(fwd, ["ab\n\u{2066}cd", "cd", ""]);
+    assert_eq!(bwd, ["cd", "ab\n\u{2066}cd"]);
+
+    let lri_blank_runs = [("ab\n", false, false), ("\u{2066} \n", false, false), ("ef", false, false)];
+    let (fwd, bwd, _, _ctx) = word_tails(Role::Document, &lri_blank_runs);
+    assert_eq!(fwd, ["ab\n\u{2066} \nef", "ef", ""]);
+    assert_eq!(bwd, ["ef", "ab\n\u{2066} \nef"]);
+
     // ExpandToEnclosingUnit includes trailing space (matching Notepad / long_text), both at start
     // and when starting on the space itself, and Move on a non-degenerate range steps by words.
     let (_, _, doc, _ctx) = word_tails(Role::MultilineTextInput, &[("ab   cd", false, false)]);

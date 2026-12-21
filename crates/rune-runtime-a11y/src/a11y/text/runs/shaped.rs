@@ -353,6 +353,7 @@ fn push_bidi_line_runs(
         if has_label {
             let mut spoken = String::new();
             let mut raw_offsets = Vec::new();
+            let mut label_starts = Vec::new();
             for (r, vis_left, vis_w, _, _, label_pill) in slice {
                 if r.end <= cur_byte { continue; }
                 let pos = if run_rtl {
@@ -380,8 +381,11 @@ fn push_bidi_line_runs(
                     .and_then(|pill| pill.bare.as_deref())
                     .and_then(|b| b.label.as_deref())
                 {
-                    spoken.push_str(lbl);
                     let start_len = lengths.len();
+                    if start_len > 0 && start_len < 256 && first_segment_is_word(lbl) {
+                        label_starts.push(start_len as u8);
+                    }
+                    spoken.push_str(lbl);
                     if lbl.is_ascii() { lengths.resize(start_len + lbl.len(), 1); } else { lengths.extend(lbl.chars().map(|ch| ch.len_utf8() as u8)); }
                     let count = lengths.len() - start_len;
                     let cw = if count > 0 { vis_w.max(0.0) / count as f32 } else { 0.0 };
@@ -419,7 +423,12 @@ fn push_bidi_line_runs(
             }
             raw_offsets.push(cur_byte);
             word_starts = rune_text::segmenter::word_starts_for_lengths(&spoken, &lengths);
-            if (si > 0 || li > 0) && spoken.chars().next().is_some_and(|c| !c.is_whitespace()) {
+            if !label_starts.is_empty() {
+                word_starts.extend(label_starts);
+                word_starts.sort_unstable();
+                word_starts.dedup();
+            }
+            if (si > 0 || li > 0) && first_segment_is_word(&spoken) && word_starts.first() != Some(&0) {
                 word_starts.insert(0, 0);
             }
             word_starts.retain(|&w| (w as usize) < lengths.len());
@@ -490,6 +499,12 @@ fn push_bidi_line_runs(
         idx = end_idx;
     }
     true
+}
+
+fn first_segment_is_word(s: &str) -> bool {
+    rune_text::segmenter::split_word_bound_indices(s)
+        .next()
+        .is_some_and(|(_, seg)| rune_text::segmenter::is_word_segment(seg))
 }
 
 /// Clears `is_word_boundary` flags whose logical segment (including any skipped ignorable gap

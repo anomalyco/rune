@@ -575,6 +575,20 @@ fn shaped_waiting_indented_pill_and_uncopied_skip_whitespace_word_starts() {
                         .font(TextStyle::new(14.0, 400.0))
                         .inline_image(1..2, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("icon")),
                 )
+                .child(
+                    text("a  b")
+                        .key("pill-ws")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .inline_image(1..2, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label("   ")),
+                )
+                .child(
+                    text("a  b")
+                        .key("pill-lead")
+                        .selectable(true)
+                        .font(TextStyle::new(14.0, 400.0))
+                        .inline_image(1..2, InlineImage::new(Pixels::new(), 12.0, 10.0, 0.5).label(" icon")),
+                )
                 .child(text("foo bar baz").key("unc").selectable(true).uncopied(4..7))
         },
         (600.0, 200.0),
@@ -593,11 +607,19 @@ fn shaped_waiting_indented_pill_and_uncopied_skip_whitespace_word_starts() {
     assert!(shaped[2].word_starts().is_empty(), "blank line 2: {:?}", shaped[2].value());
     assert!(shaped[3].word_starts().is_empty() || shaped[3].word_starts() == [0]);
 
-    // Labelled pill replaces byte 1 ("aicon b"): "aicon" (0..5), " " (5, skipped), "b" (6).
+    // Labelled pill replaces byte 1 ("aicon b"): preserves image start at 1, skips space at 5, keeps "b" at 6.
     let pill = runs_for(&tree, "pill");
     assert_eq!(pill.len(), 1);
     assert_eq!(pill[0].value(), Some("aicon b"));
-    assert_eq!(pill[0].word_starts(), &[6]);
+    assert_eq!(pill[0].word_starts(), &[1, 6]);
+
+    let pill_ws = runs_for(&tree, "pill-ws");
+    assert_eq!(pill_ws[0].value(), Some("a    b"));
+    assert_eq!(pill_ws[0].word_starts(), &[5]);
+
+    let pill_lead = runs_for(&tree, "pill-lead");
+    assert_eq!(pill_lead[0].value(), Some("a icon b"));
+    assert_eq!(pill_lead[0].word_starts(), &[2, 7]);
 
     // Stripping "bar" leaves "foo  baz": remapped word start at 4 lands on space and is dropped.
     let unc = runs_for(&tree, "unc");
