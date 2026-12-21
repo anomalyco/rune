@@ -3,7 +3,6 @@
 
 mod ident;
 
-use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use core::mem;
 
@@ -21,6 +20,7 @@ const FLAG_BOS: u8 = 0x02;
 const FLAG_EOS: u8 = 0x04;
 const FLAG_VALID_MASK: u8 = FLAG_CONTINUED | FLAG_BOS | FLAG_EOS;
 const MAX_OGG_STREAMS: usize = 64;
+const MAX_RETAINED_PACKET_CAP: usize = 256 * 1024;
 
 static CRC32_TABLE: [u32; 256] = make_crc32_table();
 
@@ -223,21 +223,47 @@ pub struct OggPacket {
     pub is_eos: bool,
 }
 
-enum PacketAssembly {
-    Idle,
-    Building { data: Vec<u8>, is_bos: bool },
+/// A demuxed Ogg packet borrowing from `page.body` (single-page) or the stream's reusable buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct BorrowedOggPacket<'a> {
+    pub(crate) serial: u32,
+    pub(crate) data: &'a [u8],
+    pub(crate) granule_position: Option<u64>,
+    pub(crate) is_bos: bool,
+    pub(crate) is_eos: bool,
 }
 
 struct StreamState {
     serial: u32,
     next_sequence: u32,
-    assembly: PacketAssembly,
+    buf: Vec<u8>,
+    in_progress: bool,
+    is_bos: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ReaderState {
-    Reading,
-    Finished,
+#[derive(Clone, Copy)]
+struct ActivePage<'a> {
+    page: OggPage<'a>,
+    stream_idx: usize,
+    seg_idx: usize,
+    body_off: usize,
+    last_end: usize,
+    first_bos: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Payload<'a> {
+    Slice(&'a [u8]),
+    Buf(usize),
+}
+
+#[derive(Clone, Copy)]
+struct PacketRef<'a> {
+    serial: u32,
+    payload: Payload<'a>,
+    granule_position: Option<u64>,
+    is_bos: bool,
+    is_eos: bool,
 }
 
 /// Streaming Ogg demuxer that reassembles packets across lacing segments and multiple pages for
@@ -246,9 +272,10 @@ pub struct OggPacketReader<'a> {
     pages: OggPageIter<'a>,
     limits: DecodeLimits,
     streams: Vec<StreamState>,
-    pending: VecDeque<OggPacket>,
+    active: Option<ActivePage<'a>>,
+    pending_cleanup: Option<(usize, bool)>,
     buffered_bytes: usize,
-    state: ReaderState,
+    finished: bool,
 }
 
 impl<'a> OggPacketReader<'a> {
@@ -262,59 +289,127 @@ impl<'a> OggPacketReader<'a> {
     #[inline]
     pub fn with_limits(data: &'a [u8], limits: DecodeLimits) -> Self {
         Self {
-            pages: OggPageIter::new(data),
-            limits,
-            streams: Vec::new(),
-            pending: VecDeque::new(),
-            buffered_bytes: 0,
-            state: ReaderState::Reading,
+            pages: OggPageIter::new(data), limits, streams: Vec::new(), active: None,
+            pending_cleanup: None, buffered_bytes: 0, finished: false,
         }
     }
 
     /// Returns the next completed [`OggPacket`], or `Ok(None)` at a clean end of stream.
     pub fn next_packet(&mut self) -> Result<Option<OggPacket>, AudioError> {
-        loop {
-            if let Some(pkt) = self.pending.pop_front() {
-                self.buffered_bytes -= pkt.data.len();
-                return Ok(Some(pkt));
+        self.next_packet_matching(|_| true)
+    }
+
+    /// Returns the next completed packet as a borrowed view, or `Ok(None)` at a clean end of
+    /// stream. Single-page packets slice the input directly; multi-page packets borrow the
+    /// stream's reusable assembly buffer until the next read.
+    pub(crate) fn next_packet_borrowed(
+        &mut self,
+    ) -> Result<Option<BorrowedOggPacket<'_>>, AudioError> {
+        let Some(pkt) = self.advance_packet()? else { return Ok(None) };
+        Ok(Some(self.borrow_packet(pkt)))
+    }
+
+    /// Skips non-matching packets without allocating and returns the first match as an owned
+    /// [`OggPacket`], moving a multi-page assembly buffer without copying it twice.
+    pub(crate) fn next_packet_matching(
+        &mut self,
+        mut predicate: impl FnMut(&BorrowedOggPacket<'_>) -> bool,
+    ) -> Result<Option<OggPacket>, AudioError> {
+        while let Some(pkt) = self.advance_packet()? {
+            if !predicate(&self.borrow_packet(pkt)) {
+                continue;
             }
-            if self.state == ReaderState::Finished {
-                return Ok(None);
-            }
-            match self.pages.next() {
-                Some(Ok(page)) => {
-                    if let Err(err) = self.ingest_page(page) {
+            let data = match pkt.payload {
+                Payload::Slice(slice) => {
+                    let mut buf = Vec::new();
+                    if let Err(err) = try_reserve_exact(&mut buf, slice.len()) {
                         self.abort();
                         return Err(err);
                     }
+                    buf.extend_from_slice(slice);
+                    buf
                 }
-                Some(Err(err)) => {
-                    self.abort();
-                    return Err(err);
+                Payload::Buf(idx) => {
+                    let mut buf = mem::take(&mut self.streams[idx].buf);
+                    buf.shrink_to_fit();
+                    self.cleanup_pending();
+                    buf
                 }
+            };
+            return Ok(Some(OggPacket {
+                serial: pkt.serial, data, granule_position: pkt.granule_position,
+                is_bos: pkt.is_bos, is_eos: pkt.is_eos,
+            }));
+        }
+        Ok(None)
+    }
+
+    #[inline]
+    fn borrow_packet(&self, pkt: PacketRef<'a>) -> BorrowedOggPacket<'_> {
+        let data = match pkt.payload {
+            Payload::Slice(slice) => slice,
+            Payload::Buf(idx) => self.streams[idx].buf.as_slice(),
+        };
+        BorrowedOggPacket {
+            serial: pkt.serial, data, granule_position: pkt.granule_position,
+            is_bos: pkt.is_bos, is_eos: pkt.is_eos,
+        }
+    }
+
+    fn advance_packet(&mut self) -> Result<Option<PacketRef<'a>>, AudioError> {
+        let res = self.advance_packet_inner();
+        if res.is_err() {
+            self.abort();
+        }
+        res
+    }
+
+    fn advance_packet_inner(&mut self) -> Result<Option<PacketRef<'a>>, AudioError> {
+        self.cleanup_pending();
+        loop {
+            if let Some(active) = self.active.take() {
+                if let Some(pkt) = self.step_active_page(active)? {
+                    return Ok(Some(pkt));
+                }
+                continue;
+            }
+            if self.finished {
+                return Ok(None);
+            }
+            match self.pages.next() {
+                Some(page) => self.activate_page(page?)?,
                 None => {
-                    let has_incomplete = self
-                        .streams
-                        .iter()
-                        .any(|s| !matches!(s.assembly, PacketAssembly::Idle));
+                    let incomplete = self.streams.iter().any(|s| s.in_progress);
                     self.abort();
-                    if has_incomplete {
-                        return Err(AudioError::UnexpectedEof);
-                    }
-                    return Ok(None);
+                    return if incomplete { Err(AudioError::UnexpectedEof) } else { Ok(None) };
                 }
             }
         }
     }
 
+    fn cleanup_pending(&mut self) {
+        let Some((idx, remove)) = self.pending_cleanup.take() else { return };
+        if remove {
+            self.streams.swap_remove(idx);
+            return;
+        }
+        let mult = self.streams.len() > 1;
+        let buf = &mut self.streams[idx].buf;
+        buf.clear();
+        if mult || buf.capacity() > MAX_RETAINED_PACKET_CAP {
+            buf.shrink_to_fit();
+        }
+    }
+
     fn abort(&mut self) {
-        self.state = ReaderState::Finished;
-        self.pending.clear();
+        self.finished = true;
+        self.active = None;
+        self.pending_cleanup = None;
         self.streams.clear();
         self.buffered_bytes = 0;
     }
 
-    fn ingest_page(&mut self, page: OggPage<'_>) -> Result<(), AudioError> {
+    fn activate_page(&mut self, page: OggPage<'a>) -> Result<(), AudioError> {
         if page.is_continued() && page.is_bos() {
             return Err(AudioError::InvalidHeader);
         }
@@ -333,110 +428,236 @@ impl<'a> OggPacketReader<'a> {
                 if self.streams.len() >= MAX_OGG_STREAMS {
                     return Err(AudioError::UnsupportedFormat);
                 }
-                // Drop doubling slack before multiplexing so combined capacity stays <= max_bytes.
+                // Drop slack and retained idle buffers before multiplexing so capacity <= max_bytes.
                 for stream in &mut self.streams {
-                    if let PacketAssembly::Building { data, .. } = &mut stream.assembly {
-                        if data.capacity() > data.len() {
-                            data.shrink_to_fit();
-                        }
-                    }
+                    stream.buf.shrink_to_fit();
                 }
                 try_reserve_bounded(&mut self.streams, 1, MAX_OGG_STREAMS)?;
                 self.streams.push(StreamState {
-                    serial: page.serial,
-                    next_sequence: 1,
-                    assembly: PacketAssembly::Idle,
+                    serial: page.serial, next_sequence: 1,
+                    buf: Vec::new(), in_progress: false, is_bos: false,
                 });
                 self.streams.len() - 1
             }
         };
 
-        let is_building = matches!(self.streams[idx].assembly, PacketAssembly::Building { .. });
+        let is_building = self.streams[idx].in_progress;
         if page.is_continued() != is_building {
             return Err(AudioError::InvalidChunk);
         }
-
-        let completed_count = page.segment_table.iter().filter(|&&l| l < 255).count();
-        self.pending
-            .try_reserve_exact(completed_count)
-            .map_err(|_| AudioError::OutOfMemory)?;
-
-        let first_pending = self.pending.len();
-        let mut is_first_on_bos = page.is_bos();
-        let mut seg_idx = 0usize;
-        let mut body_off = 0usize;
-
+        // Validate per-chunk byte limits and EOS termination before yielding any packet on this
+        // page so error ordering and `needed` counts match page-at-a-time ingestion.
+        let mut probe_buffered = self.buffered_bytes;
+        let (mut seg_idx, mut last_end, mut ends_unterminated) = (0usize, 0usize, is_building);
         while seg_idx < page.segment_table.len() {
-            let chunk_start = body_off;
-            let mut terminated = false;
-            while let Some(&lacing) = page.segment_table.get(seg_idx) {
-                seg_idx += 1;
-                body_off += usize::from(lacing);
-                if lacing < 255 {
-                    terminated = true;
-                    break;
-                }
-            }
-            let chunk = &page.body[chunk_start..body_off];
-            let next_buffered =
-                self.buffered_bytes
-                    .checked_add(chunk.len())
-                    .ok_or(AudioError::MemoryLimitExceeded {
-                        needed: None,
-                        max: self.limits.max_bytes,
-                    })?;
-            self.limits.check_bytes(next_buffered)?;
-
-            let prev = mem::replace(&mut self.streams[idx].assembly, PacketAssembly::Idle);
-            let (mut data, is_bos) = match prev {
-                PacketAssembly::Idle => {
-                    let bos = is_first_on_bos;
-                    is_first_on_bos = false;
-                    let mut buf = Vec::new();
-                    try_reserve_exact(&mut buf, chunk.len())?;
-                    (buf, bos)
-                }
-                PacketAssembly::Building { mut data, is_bos } => {
-                    if terminated || self.streams.len() > 1 {
-                        try_reserve_exact(&mut data, chunk.len())?;
-                    } else {
-                        let max_packet = self.limits.max_bytes - (self.buffered_bytes - data.len());
-                        try_reserve_bounded(&mut data, chunk.len(), max_packet)?;
-                    }
-                    (data, is_bos)
-                }
-            };
-            data.extend_from_slice(chunk);
-            self.buffered_bytes = next_buffered;
-
+            let (len, terminated) = next_lacing_chunk(page.segment_table, &mut seg_idx);
+            probe_buffered = probe_buffered.checked_add(len).ok_or(
+                AudioError::MemoryLimitExceeded { needed: None, max: self.limits.max_bytes },
+            )?;
+            self.limits.check_bytes(probe_buffered)?;
+            ends_unterminated = !terminated;
             if terminated {
-                if data.capacity() > data.len() {
-                    data.shrink_to_fit();
-                }
-                self.pending.push_back(OggPacket {
-                    serial: page.serial,
-                    data,
-                    granule_position: None,
-                    is_bos,
-                    is_eos: false,
-                });
-            } else {
-                self.streams[idx].assembly = PacketAssembly::Building { data, is_bos };
+                last_end = seg_idx;
             }
         }
-
-        if self.pending.len() > first_pending {
-            if let Some(last) = self.pending.back_mut() {
-                last.granule_position = page.granule();
-                last.is_eos = page.is_eos();
-            }
+        if page.is_eos() && ends_unterminated {
+            return Err(AudioError::InvalidChunk);
         }
-        if page.is_eos() {
-            if !matches!(self.streams[idx].assembly, PacketAssembly::Idle) {
-                return Err(AudioError::InvalidChunk);
-            }
+        if !page.segment_table.is_empty() {
+            self.active = Some(ActivePage {
+                page, stream_idx: idx, seg_idx: 0, body_off: 0,
+                last_end, first_bos: page.is_bos(),
+            });
+        } else if page.is_eos() {
             self.streams.swap_remove(idx);
         }
         Ok(())
+    }
+
+    fn step_active_page(&mut self, mut active: ActivePage<'a>) -> Result<Option<PacketRef<'a>>, AudioError> {
+        let chunk_start = active.body_off;
+        let (len, terminated) = next_lacing_chunk(active.page.segment_table, &mut active.seg_idx);
+        active.body_off += len;
+        let body = active.page.body;
+        let chunk = &body[chunk_start..active.body_off];
+        let at_page_end = active.seg_idx == active.page.segment_table.len();
+        let (idx, is_eos_page) = (active.stream_idx, active.page.is_eos());
+
+        if !terminated {
+            let mult = self.streams.len() > 1;
+            let stream = &mut self.streams[idx];
+            if !stream.in_progress || mult {
+                try_reserve_exact(&mut stream.buf, len)?;
+            } else {
+                let max_packet = self.limits.max_bytes - (self.buffered_bytes - stream.buf.len());
+                try_reserve_bounded(&mut stream.buf, len, max_packet)?;
+            }
+            if !stream.in_progress {
+                stream.in_progress = true;
+                stream.is_bos = active.first_bos;
+            }
+            stream.buf.extend_from_slice(chunk);
+            self.buffered_bytes += len;
+            return Ok(None);
+        }
+
+        let (payload, is_bos) = if !self.streams[idx].in_progress {
+            let is_bos = mem::take(&mut active.first_bos);
+            if !at_page_end {
+                self.active = Some(active);
+            } else if is_eos_page {
+                self.streams.swap_remove(idx);
+            }
+            (Payload::Slice(chunk), is_bos)
+        } else {
+            let stream = &mut self.streams[idx];
+            try_reserve_exact(&mut stream.buf, len)?;
+            self.buffered_bytes -= stream.buf.len();
+            stream.buf.extend_from_slice(chunk);
+            stream.in_progress = false;
+            self.pending_cleanup = Some((idx, at_page_end && is_eos_page));
+            if !at_page_end {
+                self.active = Some(active);
+            }
+            (Payload::Buf(idx), mem::take(&mut stream.is_bos))
+        };
+        let is_last = active.seg_idx == active.last_end;
+        Ok(Some(PacketRef {
+            serial: active.page.serial, payload,
+            granule_position: if is_last { active.page.granule() } else { None },
+            is_bos, is_eos: is_last && is_eos_page,
+        }))
+    }
+}
+
+#[inline]
+fn next_lacing_chunk(segs: &[u8], seg_idx: &mut usize) -> (usize, bool) {
+    let mut len = 0usize;
+    while let Some(&lacing) = segs.get(*seg_idx) {
+        *seg_idx += 1;
+        len += usize::from(lacing);
+        if lacing < 255 {
+            return (len, true);
+        }
+    }
+    (len, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloc::vec;
+
+    fn page(flags: u8, granule: u64, serial: u32, seq: u32, segs: &[u8], body: &[u8]) -> Vec<u8> {
+        assert_eq!(segs.iter().map(|&s| usize::from(s)).sum::<usize>(), body.len());
+        let mut out = Vec::with_capacity(OGG_PAGE_HEADER_LEN + segs.len() + body.len());
+        out.extend_from_slice(&[b'O', b'g', b'g', b'S', 0, flags]);
+        out.extend_from_slice(&granule.to_le_bytes());
+        out.extend_from_slice(&serial.to_le_bytes());
+        out.extend_from_slice(&seq.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0, segs.len() as u8]);
+        out.extend_from_slice(segs);
+        out.extend_from_slice(body);
+        let crc = crc32(&out);
+        out[22..26].copy_from_slice(&crc.to_le_bytes());
+        out
+    }
+
+    fn ptr_in_slice(haystack: &[u8], needle: &[u8]) -> bool {
+        let r = haystack.as_ptr_range();
+        needle.as_ptr() >= r.start && needle.as_ptr().wrapping_add(needle.len()) <= r.end
+    }
+
+    fn assert_parity(stream: &[u8], limits: DecodeLimits) {
+        let mut owned = OggPacketReader::with_limits(stream, limits);
+        let mut borrowed = OggPacketReader::with_limits(stream, limits);
+        loop {
+            let a = owned.next_packet().map(|o| o.map(|p| (p.serial, p.data, p.granule_position, p.is_bos, p.is_eos)));
+            let b = borrowed.next_packet_borrowed().map(|o| o.map(|p| (p.serial, p.data.to_vec(), p.granule_position, p.is_bos, p.is_eos)));
+            assert_eq!(b, a);
+            if !matches!(a, Ok(Some(_))) { break; }
+        }
+    }
+
+    #[test]
+    fn single_page_borrows_and_multipage_reuses_buffer() {
+        let s = page(FLAG_BOS | FLAG_EOS, 42, 1, 0, &[3, 0, 2], b"abcde");
+        let mut r = OggPacketReader::new(&s);
+        let mut seen = Vec::new();
+        while let Some(p) = r.next_packet_borrowed().unwrap() {
+            assert!(ptr_in_slice(&s, p.data));
+            seen.push((p.data.to_vec(), p.granule_position, p.is_bos, p.is_eos));
+        }
+        assert_eq!(seen, vec![
+            (b"abc".to_vec(), None, true, false),
+            (Vec::new(), None, false, false),
+            (b"de".to_vec(), Some(42), false, true),
+        ]);
+        assert_parity(&s, DecodeLimits::default());
+
+        let multi = [
+            page(FLAG_BOS, u64::MAX, 7, 0, &[255], &[1; 255]),
+            page(FLAG_CONTINUED, u64::MAX, 7, 1, &[255], &[2; 255]),
+            page(FLAG_CONTINUED, 100, 7, 2, &[20], &[3; 20]),
+            page(0, u64::MAX, 7, 3, &[255], &[4; 255]),
+            page(FLAG_CONTINUED | FLAG_EOS, 200, 7, 4, &[10], &[5; 10]),
+            page(FLAG_BOS | FLAG_EOS, 300, 7, 0, &[3], b"end"),
+        ].concat();
+        let mut r = OggPacketReader::new(&multi);
+        let p1_ptr = {
+            let p = r.next_packet_borrowed().unwrap().unwrap();
+            assert_eq!((p.data.len(), p.is_bos, p.is_eos, p.granule_position), (530, true, false, Some(100)));
+            p.data.as_ptr()
+        };
+        let cap1 = r.streams[0].buf.capacity();
+        let p2_ptr = {
+            let p = r.next_packet_borrowed().unwrap().unwrap();
+            assert_eq!((p.data.len(), p.is_bos, p.is_eos, p.granule_position), (265, false, true, Some(200)));
+            p.data.as_ptr()
+        };
+        assert_eq!((p2_ptr, r.streams[0].buf.capacity()), (p1_ptr, cap1));
+        assert!(ptr_in_slice(&multi, r.next_packet_borrowed().unwrap().unwrap().data));
+        assert_eq!(r.next_packet_borrowed(), Ok(None));
+        assert_parity(&multi, DecodeLimits::default());
+    }
+
+    #[test]
+    fn mux_limits_eof_eos_and_spike_shrink() {
+        let lim = |max_bytes| DecodeLimits { max_bytes, ..DecodeLimits::default() };
+        let tail = [[8u8, 8].as_slice(), [6u8; 255].as_slice()].concat();
+        let mux = [
+            page(FLAG_BOS, u64::MAX, 10, 0, &[255], &[9; 255]),
+            page(FLAG_BOS | FLAG_EOS, 50, 20, 0, &[0], &[]),
+            page(FLAG_CONTINUED | FLAG_EOS, 99, 10, 1, &[2, 255, 0], &tail),
+        ].concat();
+        assert_parity(&mux, DecodeLimits::default());
+        assert_parity(&mux, lim(256));
+        let mut mr = OggPacketReader::new(&mux);
+        assert_eq!(mr.next_packet_matching(|p| p.serial == 10).unwrap().unwrap().data.len(), 257);
+        let last = mr.next_packet_borrowed().unwrap().unwrap();
+        assert_eq!((last.data.len(), last.is_eos, last.granule_position), (255, true, Some(99)));
+        assert!(ptr_in_slice(&mux, last.data));
+        assert_eq!(mr.next_packet_borrowed(), Ok(None));
+
+        let two = page(FLAG_BOS | FLAG_EOS, 1, 3, 0, &[60, 60], &[7; 120]);
+        assert_eq!(OggPacketReader::with_limits(&two, lim(100)).next_packet_borrowed(), Err(AudioError::MemoryLimitExceeded { needed: Some(120), max: 100 }));
+        let bad_eos = page(FLAG_BOS | FLAG_EOS, 1, 4, 0, &[4, 255], &[1; 259]);
+        assert_eq!(OggPacketReader::new(&bad_eos).next_packet_borrowed(), Err(AudioError::InvalidChunk));
+        let mut eof = OggPacketReader::new(&mux[..27 + 1 + 255]);
+        assert_eq!(eof.next_packet_borrowed(), Err(AudioError::UnexpectedEof));
+        assert_eq!(eof.next_packet_borrowed(), Ok(None));
+
+        let full = vec![0u8; 255 * 255];
+        let mut spike = page(FLAG_BOS, u64::MAX, 9, 0, &[255; 255], &full);
+        for seq in 1..=3 { spike.extend_from_slice(&page(FLAG_CONTINUED, u64::MAX, 9, seq, &[255; 255], &full)); }
+        let mut end_segs = [255u8; 11];
+        end_segs[10] = 1;
+        spike.extend_from_slice(&page(FLAG_CONTINUED, 1, 9, 4, &end_segs, &full[..2551]));
+        spike.extend_from_slice(&page(0, 2, 9, 5, &[1], &[7]));
+        let mut r = OggPacketReader::new(&spike);
+        assert_eq!(r.next_packet_borrowed().unwrap().unwrap().data.len(), 262_651);
+        assert!(r.streams[0].buf.capacity() > MAX_RETAINED_PACKET_CAP);
+        assert_eq!(r.next_packet_borrowed().unwrap().unwrap().data, [7u8].as_slice());
+        assert_eq!(r.streams[0].buf.capacity(), 0);
     }
 }

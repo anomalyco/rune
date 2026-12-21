@@ -35,14 +35,9 @@ pub(super) fn decode_ogg(
         return Err(AudioError::UnsupportedFormat);
     }
     let mut reader = OggPacketReader::with_limits(bytes, *limits);
-    let mut bos = None;
-    while let Some(pkt) = reader.next_packet()? {
-        if pkt.is_bos && pkt.serial == probed.serial {
-            bos = Some(pkt);
-            break;
-        }
-    }
-    let bos = bos.ok_or(AudioError::MissingData)?;
+    let bos = reader
+        .next_packet_matching(|pkt| pkt.is_bos && pkt.serial == probed.serial)?
+        .ok_or(AudioError::MissingData)?;
     out.clear();
     match probed.codec {
         OggCodec::Opus => decode_ogg_opus(
@@ -107,7 +102,7 @@ fn decode_ogg_opus(
     let mut initial_offset: Option<u64> = None;
     let mut last_granule: Option<u64> = None;
 
-    while let Some(pkt) = reader.next_packet()? {
+    while let Some(pkt) = reader.next_packet_borrowed()? {
         if pkt.serial != serial {
             continue;
         }
@@ -122,7 +117,7 @@ fn decode_ogg_opus(
             continue;
         }
         let mut decoded_ok = false;
-        match opus_packet_frames(&pkt.data, dec.last_frame_size()) {
+        match opus_packet_frames(pkt.data, dec.last_frame_size()) {
             Ok(pkt_frames) => {
                 let next_decoded = checked_add_frames(decoded_frames, pkt_frames as u64, limits)?;
                 let write_frames = if apply_trim {
@@ -135,10 +130,10 @@ fn decode_ogg_opus(
                     .ok_or_else(|| overflow_err(limits))?;
                 reserve_audio_samples(out, add_samples, scratch_bytes, limits, max_samples)?;
                 let res = if apply_trim {
-                    dec.decode_packet_with_skip(&pkt.data, out)
+                    dec.decode_packet_with_skip(pkt.data, out)
                         .map(|(_written, skipped)| skipped)
                 } else {
-                    dec.decode_packet(&pkt.data, out).map(|_written| 0)
+                    dec.decode_packet(pkt.data, out).map(|_written| 0)
                 };
                 match res {
                     Ok(skipped) => {
@@ -221,16 +216,16 @@ fn decode_ogg_vorbis(
     }
 
     // Verify cumulative header and buffered Ogg bytes without allocating before reading comment
-    // and setup; ident is on the stack and comment is dropped right after validation so the reader
-    // never allocates against bytes still retained on the heap.
+    // and setup; ident is on the stack and comment/setup are borrowed so single-page headers do
+    // not allocate against bytes still retained on the heap.
     let trailing_buffered = check_vorbis_header_budget(bytes, serial, limits)?;
     let mut saw_comment = false;
     let mut comment_err: Option<AudioError> = None;
-    let mut setup: Option<Vec<u8>> = None;
+    let mut dec: Option<VorbisDecoder> = None;
     let mut headers_ended = false;
     let mut header_bytes = ident_len;
     limits.check_bytes(header_bytes)?;
-    while let Some(pkt) = reader.next_packet()? {
+    while let Some(pkt) = reader.next_packet_borrowed()? {
         if pkt.serial != serial {
             continue;
         }
@@ -243,29 +238,26 @@ fn decode_ogg_vorbis(
             if pkt.is_eos {
                 return Err(AudioError::MissingData);
             }
-            comment_err = validate_vorbis_comment(&pkt.data).err();
-            drop(pkt);
+            comment_err = validate_vorbis_comment(pkt.data).err();
         } else {
+            if let Some(err) = comment_err {
+                return Err(err);
+            }
             headers_ended = pkt.is_eos;
-            setup = Some(pkt.data);
+            let held_setup = pkt.data.len().saturating_add(trailing_buffered);
+            let dec_budget = limits.max_bytes.saturating_sub(held_setup);
+            dec = Some(VorbisDecoder::from_headers_with_limit(
+                &ident_buf,
+                EMPTY_VORBIS_COMMENT,
+                pkt.data,
+                dec_budget,
+            )?);
             break;
         }
     }
-    let Some(setup) = setup else {
+    let Some(mut dec) = dec else {
         return Err(AudioError::MissingData);
     };
-    if let Some(err) = comment_err {
-        return Err(err);
-    }
-    let held_setup = setup.capacity().saturating_add(trailing_buffered);
-    let dec_budget = limits.max_bytes.saturating_sub(held_setup);
-    let mut dec = VorbisDecoder::from_headers_with_limit(
-        &ident_buf,
-        EMPTY_VORBIS_COMMENT,
-        &setup,
-        dec_budget,
-    )?;
-    drop(setup);
     let max_samples = max_samples_for(limits, ch_u16);
     let mut pkt_buf = Vec::new();
     let mut decoded_frames = 0u64;
@@ -273,7 +265,7 @@ fn decode_ogg_vorbis(
     let mut last_granule: Option<u64> = None;
 
     if !headers_ended {
-        while let Some(pkt) = reader.next_packet()? {
+        while let Some(pkt) = reader.next_packet_borrowed()? {
             if pkt.serial != serial {
                 continue;
             }
@@ -296,7 +288,7 @@ fn decode_ogg_vorbis(
                 .and_then(|n| n.checked_mul(size_of::<f32>()))
                 .ok_or_else(|| overflow_err(limits))?;
             dec.set_max_bytes(limits.max_bytes.saturating_sub(buf_bytes));
-            match dec.decode_packet(&pkt.data, &mut pkt_buf) {
+            match dec.decode_packet(pkt.data, &mut pkt_buf) {
                 Ok(frames) => {
                     primed = true;
                     decoded_frames = checked_add_frames(decoded_frames, frames as u64, limits)?;
@@ -351,19 +343,19 @@ fn decode_ogg_flac(
     let mut last_granule: Option<u64> = None;
 
     if !bos_is_eos {
-        while let Some(pkt) = reader.next_packet()? {
+        while let Some(pkt) = reader.next_packet_borrowed()? {
             if pkt.serial != serial {
                 continue;
             }
             if skip_headers > 0 {
-                let _is_last = validate_ogg_flac_meta(&pkt.data)?;
+                let _is_last = validate_ogg_flac_meta(pkt.data)?;
                 skip_headers -= 1;
             } else if scan_until_last {
-                if validate_ogg_flac_meta(&pkt.data)? {
+                if validate_ogg_flac_meta(pkt.data)? {
                     scan_until_last = false;
                 }
             } else {
-                match flac::decode_flac_frame(&pkt.data, &flac_info, limits, &mut scratch, out) {
+                match flac::decode_flac_frame(pkt.data, &flac_info, limits, &mut scratch, out) {
                     Ok(_frames) => {}
                     Err(e) if skip_corrupt && is_skippable_flac_packet_err(e) => {}
                     Err(e) => return Err(e),
