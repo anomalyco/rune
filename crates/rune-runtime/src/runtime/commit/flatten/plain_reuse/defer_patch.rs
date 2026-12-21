@@ -459,8 +459,6 @@ fn plain_text_style_eq(
         || old_t.reveal >= 0.0
         || new_t.has_display_projection()
         || old_t.has_display_projection()
-        || new_t.is_input_plain_content()
-        || old_t.is_input_plain_content()
         || old_t.shape_scale != scale_bits
     {
         return false;
@@ -501,6 +499,9 @@ pub(super) fn match_plain_text(
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> TextMatch {
+    if new_t.is_input_plain_content() || old_t.is_input_plain_content() {
+        return TextMatch::Mismatch;
+    }
     let same_content = match content {
         ContentCheck::Unchecked => new_t.content_eq(old_t),
         ContentCheck::KnownEqual => {
