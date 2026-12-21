@@ -11,13 +11,14 @@ use rune_core::com::{ComPtr, ComResult, HResult, base_from_slot, ffi_guard_or};
 use rune_win32::Win32::{System::Com::SAFEARRAY, UI::Accessibility::*};
 use rune_win32::core::{BOOL, BSTR, PCWSTR};
 
-use crate::{Action, ActionData, ActionRequest, Role, common_filter as filter};
+use crate::{Action, ActionData, ActionRequest, NodeId, NodeRef, common_filter as filter};
 
 use super::com::*;
+use super::context::Context;
 use super::node::{PlatformNode, PlatformNodeCom, com_out_ptr};
 use super::table_scroll::{
-    cell_column_headers, cell_row_headers, containing_grid, grid_item, providers_safe_array,
-    table_headers,
+    cell_column_headers_cached, cell_row_headers_cached, containing_grid, grid_item_cached,
+    providers_safe_array, table_column_headers_cached, table_row_headers_cached,
 };
 use super::util::{
     QueuedEvent, StringBuffer, element_not_available, element_not_enabled, invalid_operation,
@@ -715,8 +716,8 @@ unsafe extern "system" fn grid_get_item(
             let (Ok(row), Ok(column)) = (usize::try_from(row), usize::try_from(column)) else {
                 return Err(HResult::E_INVALIDARG);
             };
-            match grid_item(&node, row, column) {
-                Some(c) => Ok(context.get_or_create_platform_node(c.id())?.into_simple().into_raw()),
+            match grid_item_cached(context, &node, row, column) {
+                Some(id) => Ok(context.get_or_create_platform_node(id)?.into_simple().into_raw()),
                 None => Err(HResult::E_INVALIDARG),
             }
         })
@@ -727,6 +728,13 @@ unsafe extern "system" fn grid_get_item(
 prop_getter!(grid_row_count, 15, UIA_GridPatternId, grid_row_count, i32);
 prop_getter!(grid_column_count, 15, UIA_GridPatternId, grid_column_count, i32);
 
+fn table_headers_thunk(
+    node: &PlatformNode,
+    collect: fn(&Context, &NodeRef<'_>) -> Vec<NodeId>,
+) -> ComResult<*mut SAFEARRAY> {
+    node.resolve_with_context(|node, context| providers_safe_array(context, collect(context, &node)))
+}
+
 // Slot 16: ITableItemProvider
 pub(crate) static VTBL_TABLE_ITEM: ITableItemProviderVtbl = ITableItemProviderVtbl {
     base: agile_iunknown_vtbl_for_slot::<PlatformNodeCom, 16>(),
@@ -734,29 +742,18 @@ pub(crate) static VTBL_TABLE_ITEM: ITableItemProviderVtbl = ITableItemProviderVt
     GetColumnHeaderItems: table_item_get_column_header_items,
 };
 
-unsafe extern "system" fn table_item_get_row_header_items(
-    this: *mut c_void,
-    ret_val: *mut *mut SAFEARRAY,
-) -> HResult {
+unsafe extern "system" fn table_item_get_row_header_items(this: *mut c_void, ret_val: *mut *mut SAFEARRAY) -> HResult {
     let body = || {
         // SAFETY: `this` is non-null slot 16 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<16>(&this) }.resolve_with_context(|node, context| {
-            providers_safe_array(context, cell_row_headers(&node).into_iter().map(|n| n.id()))
-        })
+        table_headers_thunk(unsafe { node_at_slot::<16>(&this) }, cell_row_headers_cached)
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
-
-unsafe extern "system" fn table_item_get_column_header_items(
-    this: *mut c_void,
-    ret_val: *mut *mut SAFEARRAY,
-) -> HResult {
+unsafe extern "system" fn table_item_get_column_header_items(this: *mut c_void, ret_val: *mut *mut SAFEARRAY) -> HResult {
     let body = || {
         // SAFETY: `this` is non-null slot 16 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<16>(&this) }.resolve_with_context(|node, context| {
-            providers_safe_array(context, cell_column_headers(&node).into_iter().map(|n| n.id()))
-        })
+        table_headers_thunk(unsafe { node_at_slot::<16>(&this) }, cell_column_headers_cached)
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
@@ -770,29 +767,18 @@ pub(crate) static VTBL_TABLE: ITableProviderVtbl = ITableProviderVtbl {
     RowOrColumnMajor: table_row_or_column_major,
 };
 
-unsafe extern "system" fn table_get_row_headers(
-    this: *mut c_void,
-    ret_val: *mut *mut SAFEARRAY,
-) -> HResult {
+unsafe extern "system" fn table_get_row_headers(this: *mut c_void, ret_val: *mut *mut SAFEARRAY) -> HResult {
     let body = || {
         // SAFETY: `this` is non-null slot 17 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<17>(&this) }.resolve_with_context(|node, context| {
-            providers_safe_array(context, table_headers(&node, Role::RowHeader).into_iter().map(|n| n.id()))
-        })
+        table_headers_thunk(unsafe { node_at_slot::<17>(&this) }, table_row_headers_cached)
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }
 }
-
-unsafe extern "system" fn table_get_column_headers(
-    this: *mut c_void,
-    ret_val: *mut *mut SAFEARRAY,
-) -> HResult {
+unsafe extern "system" fn table_get_column_headers(this: *mut c_void, ret_val: *mut *mut SAFEARRAY) -> HResult {
     let body = || {
         // SAFETY: `this` is non-null slot 17 of a live `PlatformNodeCom`.
-        unsafe { node_at_slot::<17>(&this) }.resolve_with_context(|node, context| {
-            providers_safe_array(context, table_headers(&node, Role::ColumnHeader).into_iter().map(|n| n.id()))
-        })
+        table_headers_thunk(unsafe { node_at_slot::<17>(&this) }, table_column_headers_cached)
     };
     // SAFETY: COM caller provides a valid aligned writable out-pointer when non-null.
     unsafe { com_out_ptr(this, ret_val, ptr::null_mut(), body) }

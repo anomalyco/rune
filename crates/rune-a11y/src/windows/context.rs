@@ -17,6 +17,7 @@ use rune_win32::Win32::Foundation::HWND;
 use crate::{A11yTree, ActionHandler, ActionRequest, NodeId, Point, Role, SharedA11yTree, TreeId};
 
 use super::node::{PlatformNode, PlatformNodeHandle};
+use super::table_scroll::WindowsTableCache;
 use super::util::{client_top_left, element_not_available, upgrade};
 
 static UIA_QUERY_EPOCH: OnceLock<Instant> = OnceLock::new();
@@ -175,20 +176,11 @@ struct DormantActions {
     queue: VecDeque<PendingDormantAction>,
 }
 
+#[derive(Default)]
 struct PlatformNodesCache {
     nodes: FxHashMap<NodeId, PlatformNodeHandle>,
     placeholder_root: Option<PlatformNodeHandle>,
     disconnected: bool,
-}
-
-impl PlatformNodesCache {
-    fn new() -> Self {
-        Self {
-            nodes: FxHashMap::default(),
-            placeholder_root: None,
-            disconnected: false,
-        }
-    }
 }
 
 const ACT_ACTIVE: u8 = 0;
@@ -212,6 +204,7 @@ pub(crate) struct Context {
     last_uia_query_ms: AtomicU64,
     activity: AtomicU8,
     awaiting_snapshot: AtomicBool,
+    pub(crate) table_cache: Mutex<WindowsTableCache>,
     dormant_actions: Mutex<DormantActions>,
     platform_nodes: Mutex<PlatformNodesCache>,
 }
@@ -289,8 +282,9 @@ impl Context {
             last_uia_query_ms: AtomicU64::new(0),
             activity: AtomicU8::new(ACT_ACTIVE),
             awaiting_snapshot: AtomicBool::new(false),
+            table_cache: Mutex::new(WindowsTableCache::new()),
             dormant_actions: Mutex::new(DormantActions::default()),
-            platform_nodes: Mutex::new(PlatformNodesCache::new()),
+            platform_nodes: Mutex::new(PlatformNodesCache::default()),
         })
     }
 

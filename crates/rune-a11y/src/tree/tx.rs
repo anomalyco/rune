@@ -34,7 +34,7 @@ pub struct UpsertOutcome {
     pub moved: bool,
 }
 
-#[cfg(any(all(target_os = "macos", feature = "macos"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
+#[cfg(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux")))]
 mod rev {
     use core::sync::atomic::{AtomicU64, Ordering};
     use super::{NodeId, NodeRef, TreeView};
@@ -48,7 +48,7 @@ mod rev {
         }
     }
 }
-#[cfg(not(any(all(target_os = "macos", feature = "macos"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux"))))]
+#[cfg(not(any(all(target_os = "macos", feature = "macos"), all(target_os = "windows", feature = "windows"), all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android")), feature = "linux"))))]
 mod rev {
     #[derive(Default, Debug)] pub(super) struct StructuralRev;
     impl StructuralRev { pub(super) fn bump(&mut self) {} }
