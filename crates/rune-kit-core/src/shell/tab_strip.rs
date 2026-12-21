@@ -263,23 +263,34 @@ fn seg_matches(seg: &str, key: &str) -> bool {
 
 /// Matches `path` ending in `[..., list_key, (#n...), "t-{id}", "pill"]` so nested strips and
 /// unrelated ancestors keyed `t-{id}` cannot trigger another strip's keyboard reorder. Returns
-/// `(index, scope_path, direct)` where `scope_path` is the canonical wrapper path when `t-{id}`
-/// sits directly under `list_key` (`direct == true`), or `list_key`'s canonical path otherwise
-/// (since an intervening `#n` sibling index can change after reorder).
-fn focused_tab_in_list<'a>(path: &'a str, list_key: &str, ids: &[String]) -> Option<(usize, &'a str, bool)> {
+/// `(index, wrapper_path, list_scope_len)` where `wrapper_path` ends at `t-{id}`.
+fn focused_tab_in_list<'a>(path: &'a str, list_key: &str, ids: &[String]) -> Option<(usize, &'a str, usize)> {
     let rest = path.strip_suffix("/pill")?;
     let (mut above, slot_seg) = rest.rsplit_once('/').unwrap_or(("", rest));
     let mut buf = String::new();
     let idx = ids.iter().position(|id| { buf.clear(); buf.push_str("t-"); buf.push_str(id); seg_matches(slot_seg, &buf) })?;
-    let mut direct = true;
     while !above.is_empty() {
         let (head, seg) = above.rsplit_once('/').unwrap_or(("", above));
-        if seg_matches(seg, list_key) { return Some((idx, if direct { rest } else { above }, direct)); }
+        if seg_matches(seg, list_key) { return Some((idx, rest, above.len())); }
         let b = seg.as_bytes();
-        if b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit) { above = head; direct = false; continue; }
+        if b.len() > 1 && b[0] == b'#' && b[1..].iter().all(u8::is_ascii_digit) { above = head; continue; }
         break;
     }
     None
+}
+
+/// Shifts the first unkeyed `#n` segment immediately after `list_len` by `delta`, preserving
+/// deeper `#k` segments and the trailing `/t-{id}` (unchanged when `t-{id}` sits directly under `list_key`).
+fn shifted_wrapper_path(wrapper: &str, list_len: usize, delta: isize) -> String {
+    let tail = &wrapper[list_len + 1..];
+    if let Some((first, after)) = tail.split_once('/')
+        && let Some(num) = first.strip_prefix('#')
+        && let Ok(n) = num.parse::<usize>()
+        && let Some(next) = n.checked_add_signed(delta)
+    {
+        return format!("{}/#{next}/{after}", &wrapper[..list_len]);
+    }
+    wrapper.to_owned()
 }
 
 fn close_handler<S: 'static>(access: Option<Access<S>>, close: Option<Each<S>>, id: String, lock: f32, ratio_lock: Option<f32>) -> impl Fn(&mut S, &mut Tx) + 'static {
@@ -536,10 +547,10 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 _ => return false,
             };
             if tx.focused() != Some("pill") { return false; }
-            let Some((idx, scope, direct)) = tx.focused_path().and_then(|p| focused_tab_in_list(p, &ctx.list_key, &ctx.ids)) else {
+            let Some((idx, wrapper, list_len)) = tx.focused_path().and_then(|p| focused_tab_in_list(p, &ctx.list_key, &ctx.ids)) else {
                 return false;
             };
-            let scope = scope.to_owned();
+            let wrapper = wrapper.to_owned();
             let (lo, hi) = ctx.partitions[idx];
             if hi <= lo {
                 return false;
@@ -549,7 +560,8 @@ impl<S: 'static> TabBind for TabHandlers<S> {
                 let id = ctx.ids[idx].clone();
                 let tab_key = ["t-", id.as_str()].concat();
                 reorder(s, TabReorder { id, from: idx, to: dst }, tx);
-                if direct { tx.focus_in_path(scope, "pill", true); } else { tx.focus_in_path(scope, tab_key.clone(), true); }
+                let scope = shifted_wrapper_path(&wrapper, list_len, dst as isize - idx as isize);
+                tx.focus_in_path(scope, "pill", true);
                 tx.scroll_into_view_in(ctx.scroll_key.clone(), tab_key);
             }
             true
