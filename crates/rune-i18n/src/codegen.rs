@@ -73,7 +73,8 @@ impl Options {
 /// Reads the catalogs in `dir` and writes `i18n.rs` to `out_dir`, with each locale's text blob,
 /// span table, and `manifest.json` beside it in `out_dir/i18n/`. Include the result with
 /// `include!(concat!(env!("OUT_DIR"), "/i18n.rs"))`; it defines `KEYS`, `PLURALS` and `CATALOG`.
-/// Prints `cargo:rerun-if-changed` for `dir`, so a new or edited catalog rebuilds.
+/// Prints `cargo:rerun-if-changed` for `dir`, `locales.json`, each existing layer directory, and
+/// each existing locale file read, so a new or edited catalog rebuilds.
 ///
 /// A web build keeps the source locale's messages in its module and loads the one a page shows
 /// at run time (`Messages::later_web` / `LocaleLoader` / `Catalog::load_json`), as
@@ -109,7 +110,8 @@ pub fn generate_with(dir: &Path, out_dir: &Path, options: Options) -> io::Result
 
 fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Result<()> {
     println!("cargo:rerun-if-changed={}", dir.display());
-    let manifest = read_json(&dir.join("locales.json"))?;
+    let manifest_path = dir.join("locales.json");
+    let manifest = read_json(&manifest_path)?;
     let layers: Vec<&str> = manifest
         .get("layers")
         .and_then(Value::as_array)
@@ -118,6 +120,16 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
         .filter_map(Value::as_str)
         .collect();
     let mut locales = locales(&manifest)?;
+
+    // Cargo checks directory mtimes non-recursively, so also watch `locales.json`, each existing
+    // layer directory (to catch newly added locale files), and each existing `<id>.json` read.
+    let mut watched = BTreeSet::from([manifest_path]);
+    for layer in &layers {
+        let layer_dir = dir.join(layer);
+        if layer_dir != dir && layer_dir.is_dir() {
+            watched.insert(layer_dir);
+        }
+    }
 
     let mut messages: Vec<BTreeMap<String, String>> = locales
         .iter()
@@ -133,6 +145,7 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
                 let Some(entries) = value.as_object() else {
                     return Err(invalid(format!("{} is not a JSON object", path.display())));
                 };
+                watched.insert(path);
                 // Last duplicate key within a single file wins (including non-string overrides),
                 // while non-string values in a later layer leave an earlier layer's message intact.
                 let mut file_map: BTreeMap<&str, Option<&str>> = BTreeMap::new();
@@ -148,6 +161,10 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
             Ok(merged)
         })
         .collect::<io::Result<_>>()?;
+
+    for path in watched {
+        println!("cargo:rerun-if-changed={}", path.display());
+    }
 
     if options.icu {
         for (locale, map) in locales.iter().zip(&messages) {
@@ -251,8 +268,8 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
         let spans_file = [locale.id.as_str(), ".spans"].concat();
         let txt_hash = sha256::sha256_16(text.as_bytes());
         let spans_hash = sha256::sha256_16(&spans);
-        fs::write(blobs.join(&txt_file), &text)?;
-        fs::write(blobs.join(&spans_file), &spans)?;
+        write_if_changed(&blobs.join(&txt_file), text.as_bytes())?;
+        write_if_changed(&blobs.join(&spans_file), &spans)?;
         assets.push(LocaleAssets {
             txt_asset: format!("i18n/{}.{txt_hash}.txt", locale.id),
             spans_asset: format!("i18n/{}.{spans_hash}.spans", locale.id),
@@ -265,7 +282,7 @@ fn write(dir: &Path, out_dir: &Path, later: bool, options: Options) -> io::Resul
 
     write_manifest(&blobs.join("manifest.json"), &locales, &assets, later)?;
     let generated = source_file(&keys, &plurals, &locales, &assets, later)?;
-    fs::write(out_dir.join("i18n.rs"), generated)
+    write_if_changed(&out_dir.join("i18n.rs"), generated.as_bytes())
 }
 
 struct Locale {
@@ -340,7 +357,7 @@ fn write_manifest(
     })();
     write_res.map_err(|e| invalid(e.to_string()))?;
     rendered.push('\n');
-    fs::write(path, rendered)
+    write_if_changed(path, rendered.as_bytes())
 }
 
 fn locales(manifest: &Value) -> io::Result<Vec<Locale>> {
@@ -523,6 +540,13 @@ fn read_json(path: &Path) -> io::Result<Value> {
     let text = fs::read_to_string(path)
         .map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
     rune_json::parse_owned(&text).map_err(|e| invalid(format!("{}: {e}", path.display())))
+}
+
+fn write_if_changed(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    if fs::read(path).ok().as_deref() != Some(bytes) {
+        fs::write(path, bytes)?;
+    }
+    Ok(())
 }
 
 #[cold]
