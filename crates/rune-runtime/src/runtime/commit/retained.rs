@@ -158,18 +158,12 @@ impl Measurement<'_> {
         let mut initial_cx = self.fresh_cx();
         initial_cx.caret = caret;
         let cx_base = apply::SpliceCxBase {
-            a11y_active: base_a11y_active, zoom: self.zoom,
-            reduced_motion: self.reduced_motion, time_scale: self.time_scale,
-            defaults: &self.defaults, titlebar: self.titlebar,
-            env: self.env, window_size: self.window_size,
-            viewport_metrics: self.viewport_metrics, window_key: &self.window_key,
-            wm_state: self.wm_state, titlebar_inset: self.titlebar_inset,
-            chrome: self.chrome, maximized: self.maximized, full_screen: self.full_screen,
-            has_native_menubar: self.has_native_menubar, app_menu_title: &self.app_menu_title,
-            window_backdrop: self.window_backdrop,
-            window_backdrop_supported: self.window_backdrop_supported,
-            renderer_kind: self.renderer_kind, render_tier: self.render_tier,
-            gpu_adapter_info: &self.gpu_adapter_info,
+            a11y_active: base_a11y_active,
+            zoom: self.zoom,
+            reduced_motion: self.reduced_motion,
+            time_scale: self.time_scale,
+            defaults: &self.defaults,
+            titlebar: self.titlebar,
         };
         apply::init_splice_cx(&mut initial_cx, &cx_base);
         self.key_diagnostics.begin_commit();

@@ -1,4 +1,4 @@
-//! Shared reusable [`cx::CxCore`] wiring, child flattening, override seeding, bounds verification,
+//! Shared [`cx::CxCore`] template wiring, child flattening, override seeding, bounds verification,
 //! and cold rollback helpers for isolated [`RetainedRegion`](crate::RetainedRegion) splices.
 //!
 //! Marked `#[inline(never)]` / `#[cold]` outside `splice_retained_cold` and
@@ -7,8 +7,6 @@
 //! without inflating the main splice function body.
 
 use std::cell::Cell;
-use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::memo::retained::RetainedFallbackReason;
 
@@ -16,8 +14,8 @@ use super::eligibility::{arr_close, el_splice_blocker_with_focus, path_eq_or_und
 use super::solve::{has_definite_size, mark_plans_dirty_to_root};
 use super::*;
 
-/// Immutable baseline settings and stage-mutable `CxCore` fields captured once from `Measurement`
-/// before running dirty `RetainedRegion` builders on a single reused [`cx::CxCore`].
+/// Committed view-setting baselines borrowed/copied once from `Measurement` before building
+/// dirty `RetainedRegion` plans.
 pub(super) struct SpliceCxBase<'a> {
     pub(super) a11y_active: bool,
     pub(super) zoom: f32,
@@ -25,22 +23,6 @@ pub(super) struct SpliceCxBase<'a> {
     pub(super) time_scale: f32,
     pub(super) defaults: &'a cx::ViewDefaults,
     pub(super) titlebar: crate::titlebar::TitlebarSet,
-    pub(super) env: Env,
-    pub(super) window_size: (f32, f32),
-    pub(super) viewport_metrics: cx::viewport::ViewportMetrics,
-    pub(super) window_key: &'a Option<Rc<str>>,
-    pub(super) wm_state: crate::WindowManagerState,
-    pub(super) titlebar_inset: f32,
-    pub(super) chrome: crate::ChromeInsets,
-    pub(super) maximized: bool,
-    pub(super) full_screen: bool,
-    pub(super) has_native_menubar: bool,
-    pub(super) app_menu_title: &'a Option<Rc<str>>,
-    pub(super) window_backdrop: crate::WindowBackdrop,
-    pub(super) window_backdrop_supported: u8,
-    pub(super) renderer_kind: crate::RendererKind,
-    pub(super) render_tier: Option<crate::RenderTier>,
-    pub(super) gpu_adapter_info: &'a Option<Arc<rune_core::AdapterInfo>>,
 }
 
 /// Accumulated host-level read latches observed across dirty `RetainedRegion` builders.
@@ -67,8 +49,8 @@ pub(super) struct SpliceBuilderCtx<'a, 'b> {
     pub(super) extra_layout_reads: &'a mut layout_read::LayoutReads,
 }
 
-/// Applies committed view-setting baselines onto a fresh [`cx::CxCore`] once before iterating
-/// dirty plans.
+/// Applies committed view-setting baselines onto a pristine [`cx::CxCore`] template once before
+/// iterating dirty plans so multi-plan clones do not overwrite `defaults` a second time.
 #[inline(never)]
 pub(super) fn init_splice_cx(cx: &mut cx::CxCore, base: &SpliceCxBase<'_>) {
     cx.a11y_active = base.a11y_active;
@@ -79,94 +61,14 @@ pub(super) fn init_splice_cx(cx: &mut cx::CxCore, base: &SpliceCxBase<'_>) {
     cx.titlebar = base.titlebar;
 }
 
-#[inline]
-fn sync_opt_rc<T: ?Sized>(dst: &mut Option<Rc<T>>, src: &Option<Rc<T>>) {
-    let same = (dst.is_none() && src.is_none())
-        || dst.as_ref().zip(src.as_ref()).is_some_and(|(a, b)| Rc::ptr_eq(a, b));
-    if !same {
-        dst.clone_from(src);
-    }
-}
-
-#[inline]
-fn sync_opt_arc<T: ?Sized>(dst: &mut Option<Arc<T>>, src: &Option<Arc<T>>) {
-    let same = (dst.is_none() && src.is_none())
-        || dst.as_ref().zip(src.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b));
-    if !same {
-        dst.clone_from(src);
-    }
-}
-
-/// Resets every mutable setting, stage field, read latch, and scratch read buffer on a reused
-/// [`cx::CxCore`] between dirty plans so zero state leaks from `plans[i]` into `plans[i + 1]`.
+/// Runs every dirty plan's builder in ingress order from a pristine [`cx::CxCore`] template:
+/// - `plans.len() == 1`: moves `initial_cx` directly into the lone plan (`0` `CxCore::clone()`).
+/// - `plans.len() > 1`: clones the untouched template for plans `0..N - 1` (assigning each clone a
+///   fresh pooled `keyboard_inset_read` cell) and moves the untouched template into the final plan
+///   (`N - 1` clones).
 ///
-/// Exhaustively destructures `CxCore` (without `..`) so any newly added field fails to compile
-/// until it is classified here as reset or immutable.
-#[inline(never)]
-fn reset_splice_cx(cx: &mut cx::CxCore, base: &SpliceCxBase<'_>) {
-    let cx::CxCore {
-        env, window_key, a11y_active, a11y_read, system_screen_reader_read,
-        titlebar_inset, chrome, maximized, full_screen, has_native_menubar, app_menu_title,
-        window_backdrop, window_backdrop_supported, renderer_kind, render_tier, gpu_adapter_info,
-        caption_color, defaults, titlebar, window_focused_read, reduced_motion, time_scale, zoom,
-        window_size, viewport_metrics, window_size_read, caret_read, wm_state, wm_state_read,
-        primary_pointer_read, app_drag_read, keyboard_inset_read, edr_headroom_read,
-        shader_status_reads, network_status_read, clock_generation_read,
-        shortcuts_inhibit_status_read, blur_allowed_read, wall_wake, layout_reads, provided,
-        // Immutable snapshot fields and shared host cells (never mutated through `Cx<S>`).
-        current_url: _, system_screen_reader: _, keep_awake: _, system_chrome: _,
-        system_accent: _, system_contrast: _, system_increased_contrast: _, system_text_scale: _,
-        large_content_viewer_enabled: _, system_reduced_transparency: _, system_bold_text: _,
-        system_button_shapes: _, system_differentiate_without_color: _, system_invert_colors: _,
-        system_scroll_bars: _, system_languages: _, system_hour_cycle: _, system_reduced_motion: _,
-        double_click_interval: _, pointer_locked: _, window_focused: _, pointer_mode: _,
-        caret: _, primary_pointer: _, app_drag_pointer: _, safe_area: _,
-        keyboard_inset: _, keyboard_inset_target: _, popup_fallback_open: _, keymap: _,
-        edr_headroom: _, shader_statuses: _, network_status: _, clock_generation: _,
-        shortcuts_inhibit_status: _, blur_allowed: _, wall_now_ns: _, display_features: _,
-        layout: _,
-    } = cx;
-    *env = base.env;
-    *window_size = base.window_size;
-    *viewport_metrics = base.viewport_metrics;
-    *wm_state = base.wm_state;
-    *titlebar_inset = base.titlebar_inset;
-    *chrome = base.chrome;
-    *maximized = base.maximized;
-    *full_screen = base.full_screen;
-    *has_native_menubar = base.has_native_menubar;
-    *window_backdrop = base.window_backdrop;
-    *window_backdrop_supported = base.window_backdrop_supported;
-    *renderer_kind = base.renderer_kind;
-    *render_tier = base.render_tier;
-    sync_opt_rc(window_key, base.window_key);
-    sync_opt_rc(app_menu_title, base.app_menu_title);
-    sync_opt_arc(gpu_adapter_info, base.gpu_adapter_info);
-    *a11y_active = base.a11y_active;
-    *zoom = base.zoom;
-    *reduced_motion = base.reduced_motion;
-    *time_scale = base.time_scale;
-    *caption_color = None;
-    *titlebar = base.titlebar;
-    defaults.clone_from(base.defaults);
-    for flag in [
-        a11y_read, system_screen_reader_read, window_focused_read, caret_read, wm_state_read,
-        primary_pointer_read, edr_headroom_read, network_status_read, clock_generation_read,
-        shortcuts_inhibit_status_read, blur_allowed_read,
-    ] {
-        flag.set(false);
-    }
-    window_size_read.set(cx::WindowSizeRead::NONE);
-    app_drag_read.set(0);
-    wall_wake.set(None);
-    *keyboard_inset_read = measure::scratch::acquire_keyboard_inset_read();
-    shader_status_reads.get_mut().clear();
-    layout_reads.get_mut().clear();
-    *provided = None;
-}
-
-/// Runs every dirty plan's builder in ingress order, reusing one [`cx::CxCore`] (and draining its
-/// read buffers in place) instead of cloning a template `CxCore` and `ViewDefaults` per plan.
+/// The returned `child_cx` is never reused for a later plan, so even a builder that replaces its
+/// entire context via `*cx = saved.retype()` cannot leak fields into sibling plans.
 #[inline(never)]
 pub(super) fn run_splice_builders(
     plans: &mut [SplicePlan],
@@ -177,13 +79,24 @@ pub(super) fn run_splice_builders(
 ) -> Option<RetainedFallbackReason> {
     let (base, state, cues, menubar) = (ctx.base, ctx.state, ctx.cues, ctx.menubar);
     let plan_count = plans.len();
-    let mut reusable_cx = Some(initial_cx);
+    let mut template_cx = Some(initial_cx);
     let mut fallback = None;
     crate::text::lend(&mut *text, || {
         for (plan_idx, plan) in plans.iter_mut().enumerate() {
             ctx.active_plan_idx.set(Some(plan_idx));
-            let Some(mut sub_cx) = reusable_cx.take() else {
-                unreachable!("reusable splice Cx present for every plan");
+            let mut sub_cx = if plan_idx + 1 < plan_count {
+                let mut cloned = template_cx
+                    .as_ref()
+                    .expect("pristine splice Cx present for every plan")
+                    .clone();
+                // `CxCore::clone()` shares `keyboard_inset_read`'s `Rc<Cell<bool>>`; give each
+                // cloned plan its own pooled cell while keeping the template's cell untouched.
+                cloned.keyboard_inset_read = measure::scratch::acquire_keyboard_inset_read();
+                cloned
+            } else {
+                template_cx
+                    .take()
+                    .expect("pristine splice Cx present for every plan")
             };
             sub_cx.provided.clone_from(&plan.provided);
 
@@ -245,12 +158,12 @@ pub(super) fn run_splice_builders(
             }
             .merge(region_replayed);
             reads.edr |= child_cx.edr_headroom_read.get();
-            for hash in child_cx.shader_status_reads.get_mut().drain(..) {
+            for hash in child_cx.shader_status_reads.into_inner() {
                 cx::shader_status::note_shader_read(ctx.extra_shader_reads, hash);
             }
             reads.network |= child_cx.network_status_read.get();
             reads.shortcuts_inhibit |= child_cx.shortcuts_inhibit_status_read.get();
-            for read in child_cx.layout_reads.get_mut().drain(..) {
+            for read in child_cx.layout_reads.into_inner() {
                 layout_read::note_read_at(ctx.extra_layout_reads, &read.key, read.same, read.at);
             }
             #[cfg(debug_assertions)]
@@ -261,10 +174,6 @@ pub(super) fn run_splice_builders(
                 }
             }
             plan.child = Some(child);
-            if plan_idx + 1 < plan_count {
-                reset_splice_cx(&mut child_cx, base);
-                reusable_cx = Some(child_cx);
-            }
         }
     });
     fallback
@@ -622,5 +531,85 @@ impl Measurement<'_> {
             #[cfg(debug_assertions)]
             retained_snapshots,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::{Cell, RefCell};
+
+    use crate::{Cx, El, Env, RetainedRegion, Runtime, col, el};
+
+    #[test]
+    fn retype_replacement_in_retained_builder_does_not_leak_to_next_plan() {
+        struct State {
+            region_a: RetainedRegion,
+            region_b: RetainedRegion,
+            saved: RefCell<Option<Cx<()>>>,
+            replace_a: bool,
+            seen_b_url: RefCell<Option<String>>,
+            views: Cell<u32>,
+        }
+
+        fn view(s: &State, _cx: &mut Cx<State>) -> El {
+            s.views.set(s.views.get() + 1);
+            let panel_a = s
+                .region_a
+                .view("panel-a", |s: &State, cx: &mut Cx<State>| {
+                    if s.saved.borrow().is_none() {
+                        *s.saved.borrow_mut() = Some(cx.retype());
+                    } else if s.replace_a {
+                        let saved = s.saved.borrow();
+                        if let Some(prev) = saved.as_ref() {
+                            *cx = prev.retype();
+                        }
+                    }
+                    el().key("a").w_full().h_full()
+                })
+                .size(160.0, 40.0);
+            let panel_b = s
+                .region_b
+                .view("panel-b", |s: &State, cx: &mut Cx<State>| {
+                    *s.seen_b_url.borrow_mut() = cx.current_url().map(str::to_owned);
+                    el().key("b").w_full().h_full()
+                })
+                .size(160.0, 40.0);
+            col().key("root").w_full().h_full().child(panel_a).child(panel_b)
+        }
+
+        let mut rt = Runtime::new(
+            State {
+                region_a: RetainedRegion::new(),
+                region_b: RetainedRegion::new(),
+                saved: RefCell::new(None),
+                replace_a: false,
+                seen_b_url: RefCell::new(None),
+                views: Cell::new(0),
+            },
+            view,
+            (200.0, 120.0),
+            Env::new(true, 1.0),
+        );
+        rt.set_current_url(Some("https://app.example/old"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.views.get(), 1);
+        assert_eq!(rt.state.seen_b_url.borrow().as_deref(), Some("https://app.example/old"));
+
+        rt.set_current_url(Some("https://app.example/new"));
+        rt.frame(0.0);
+        assert_eq!(rt.state.views.get(), 2);
+        assert_eq!(rt.state.seen_b_url.borrow().as_deref(), Some("https://app.example/new"));
+
+        rt.update_retained(|s, tx| {
+            s.replace_a = true;
+            tx.instant();
+            assert!(s.region_a.invalidate());
+            assert!(s.region_b.invalidate());
+        });
+        rt.frame(0.0);
+        assert_eq!(rt.state.views.get(), 2);
+        assert_eq!(rt.retained_stats().splices, 1);
+        assert_eq!(rt.retained_stats().fallbacks, 0);
+        assert_eq!(rt.state.seen_b_url.borrow().as_deref(), Some("https://app.example/new"));
     }
 }
