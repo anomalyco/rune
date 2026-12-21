@@ -1,4 +1,3 @@
-#![allow(unsafe_code)]
 //! Headless `--profile perf` benchmark for large and ordinary `Markdown` documents.
 //!
 //! Measures first-frame time, active live heap delta (via `procwatch::alloc::Counting`), mounted
@@ -7,8 +6,8 @@
 //!
 //! Build and run under `--profile perf` (non-perf builds are refused):
 //! ```sh
-//! cargo build --profile perf -p rune-kit --example markdown_large_bench --features markdown
-//! target/perf/examples/markdown_large_bench [--case large|chat|all] [--json]
+//! cargo build --profile perf -p kit-bench
+//! target/perf/markdown_large_bench [--case large|chat|all] [--json]
 //! ```
 
 #[global_allocator]
@@ -17,7 +16,7 @@ static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
 mod fixture;
 
 use rune::{Env, Runtime, ScrollSpec, col, el, text};
-use rune_kit::{Kit, Markdown};
+use rune_kit_core::{Kit, Markdown};
 
 struct AppState {
     doc: Option<String>,
