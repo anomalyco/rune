@@ -203,8 +203,12 @@ use crate::frame::host_step::{
         unreachable!("overlay surface, renderer and gpu live across frame");
     };
     let target_format = crate::window::blend_target(live.config.format, overlay.app.rt().srgb_blend());
+    let view_format = (target_format != live.config.format).then_some(target_format);
+    #[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+    let view = drawable.cached_view(view_format);
+    #[cfg(not(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop"))))]
     let view = drawable.texture.create_view(&rune_gpu::TextureViewDescriptor {
-        format: (target_format != live.config.format).then_some(target_format),
+        format: view_format,
         ..Default::default()
     });
     let size = (live.config.width, live.config.height);
