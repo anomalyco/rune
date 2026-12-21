@@ -13,6 +13,8 @@ pub mod apply;
 pub mod cow;
 #[cfg(feature = "diff")]
 pub mod diff;
+#[cfg(feature = "diff")]
+mod feeder;
 pub mod format;
 #[cfg(feature = "diff")]
 mod gear;
