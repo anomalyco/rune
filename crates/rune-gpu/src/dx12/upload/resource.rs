@@ -5,7 +5,7 @@
 
 use std::ops::Deref;
 use std::ptr::{self, NonNull};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use crate::win_com::d3d12::*;
@@ -28,6 +28,7 @@ pub struct Dx12BufferInner {
     pub usage: types::BufferUsages,
     pub(crate) heap_type: D3D12_HEAP_TYPE,
     pub(crate) needs_zero_init: AtomicBool,
+    pub(crate) destroyed: AtomicBool,
     pub(crate) mapped_ptr: Option<NonNull<u8>>,
     pub(crate) creation_staging: Mutex<Option<super::UploadSlice>>,
     pub(crate) last_used_serial: AtomicU64,
@@ -186,6 +187,18 @@ impl Dx12Buffer {
                 set_debug_name(&resource, desc.label);
 
                 let mapped_ptr = if heap_type != D3D12_HEAP_TYPE_DEFAULT {
+                    let zero_len = if desc.mapped_at_creation
+                        && desc.usage == types::BufferUsages::COPY_SRC
+                    {
+                        usize::try_from(aligned_size)
+                            .ok()
+                            .filter(|&n| n <= isize::MAX as usize)
+                            .ok_or_else(|| {
+                                Dx12Error::OutOfMemory("staging buffer exceeds address space".into())
+                            })?
+                    } else {
+                        0
+                    };
                     let mut ptr_raw = ptr::null_mut();
                     let read_range = if heap_type == D3D12_HEAP_TYPE_UPLOAD {
                         Some(D3D12_RANGE { Begin: 0, End: 0 })
@@ -195,7 +208,17 @@ impl Dx12Buffer {
                     // SAFETY: committed `UPLOAD`/`READBACK` buffer supports persistent CPU mapping.
                     unsafe { resource.Map(0, read_range.as_ref().map(ptr::from_ref), Some(&mut ptr_raw)) }
                         .map_err(|e| Dx12Error::from_win("Map(persistent buffer)", &e))?;
-                    NonNull::new(ptr_raw.cast::<u8>())
+                    let mapped = NonNull::new(ptr_raw.cast::<u8>());
+                    if zero_len > 0 {
+                        if let Some(base) = mapped {
+                            // SAFETY: `resource` was just mapped for `aligned_size` writable bytes
+                            // (`<= isize::MAX`) and is uniquely owned; omitting `CREATE_NOT_ZEROED`
+                            // is only "almost always" zeroed, so zero-fill explicitly to match the
+                            // prior `mapped_at_creation` staging guarantee.
+                            unsafe { ptr::write_bytes(base.as_ptr(), 0, zero_len) };
+                        }
+                    }
+                    mapped
                 } else {
                     None
                 };
@@ -231,6 +254,7 @@ impl Dx12Buffer {
             needs_zero_init: AtomicBool::new(
                 heap_type == D3D12_HEAP_TYPE_DEFAULT && !desc.mapped_at_creation && is_recycled,
             ),
+            destroyed: AtomicBool::new(false),
             mapped_ptr,
             creation_staging: Mutex::new(creation_staging),
             last_used_serial: AtomicU64::new(0),
@@ -259,6 +283,9 @@ impl Dx12Buffer {
     }
 
     pub fn destroy(&self) {
+        // Set `destroyed` before `destroy_buffer()` clears `mapped_or_pending` so a concurrent
+        // `ensure_buffer_submittable` observing `!is_mapped_or_pending()` cannot miss destruction.
+        self.destroyed.store(true, Ordering::Release);
         self.destroy_buffer();
     }
 

@@ -48,8 +48,14 @@ type SubmittedBuffers = SmallBuf<Dx12CommandBuffer, INLINE_SUBMIT_BUFFERS>;
 
 #[inline]
 pub(crate) fn ensure_buffer_submittable(buf: &Dx12Buffer, upcoming_serial: u64) -> Result<(), Dx12Error> {
-    if !buf.map_state.is_mapped_or_pending() { return Ok(()); }
-    cold::ensure_buffer_submittable_slow(buf, upcoming_serial)
+    if !buf.map_state.is_mapped_or_pending() && !buf.destroyed.load(Ordering::Acquire) { return Ok(()); }
+    cold::ensure_buffer_submittable_slow(buf, upcoming_serial, false)
+}
+
+#[inline]
+fn ensure_staged_buffer_submittable(buf: &Dx12Buffer, upcoming_serial: u64) -> Result<(), Dx12Error> {
+    if !buf.map_state.is_mapped_or_pending() && !buf.destroyed.load(Ordering::Acquire) { return Ok(()); }
+    cold::ensure_buffer_submittable_slow(buf, upcoming_serial, true)
 }
 
 #[inline]
@@ -657,7 +663,7 @@ impl Dx12Queue {
             let mut preamble = PendingPreamble::new(&self.sync);
             if self.sync.upload_ring.has_staged() {
                 self.sync.upload_ring.try_for_each_staged_buffer_destination(|buf| {
-                    ensure_buffer_submittable(buf, upcoming_serial)
+                    ensure_staged_buffer_submittable(buf, upcoming_serial)
                 })?;
                 staged_uploads = self.sync.upload_ring.flush_staged_copies(
                     &self.sync,
