@@ -1,8 +1,10 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
+use std::path::PathBuf;
 
 use super::super::{QuitReason, ScopedQuit, spawn_relaunch, with_scoped_quit};
 use super::{
-    AFTER, allows_relaunch, spawn, start, strip_macos_psn_args, with_launch_attempt_probe,
+    AFTER, allows_relaunch, resolve_linux_relaunch_exe, spawn, start, strip_macos_psn_args,
+    with_launch_attempt_probe, with_launch_commands_probe,
 };
 
 #[test]
@@ -127,6 +129,177 @@ fn strip_macos_psn_args_removes_psn_prefix_and_preserves_other_flags_and_non_utf
     }
 
     assert_eq!(strip_macos_psn_args(input), expected);
+}
+
+#[test]
+fn resolve_linux_relaunch_exe_validates_appimage_and_falls_back() {
+    let fallback = PathBuf::from("/tmp/.mount_RuneAbCdEf/usr/bin/rune");
+    let current_exe = || Ok(fallback.clone());
+
+    assert_eq!(resolve_linux_relaunch_exe(|_| None, current_exe).unwrap(), fallback);
+
+    for invalid in [
+        "",
+        "App.AppImage",
+        "./App.AppImage",
+        "dir/App.AppImage",
+        "/",
+        "/path/dir/",
+        "/path/a\0b.AppImage",
+    ] {
+        assert_eq!(
+            resolve_linux_relaunch_exe(
+                |k| (k == "APPIMAGE").then(|| OsString::from(invalid)),
+                current_exe,
+            )
+            .unwrap(),
+            fallback,
+            "invalid APPIMAGE={invalid:?} must fall back to current_exe",
+        );
+    }
+
+    for valid in ["/path/App.AppImage", "/path with spaces/My App.AppImage"] {
+        let mut called = false;
+        let resolved = resolve_linux_relaunch_exe(
+            |k| (k == "APPIMAGE").then(|| OsString::from(valid)),
+            || {
+                called = true;
+                Ok(fallback.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, PathBuf::from(valid));
+        assert!(!called, "current_exe must not be called for valid APPIMAGE={valid:?}");
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let non_utf8 = OsStr::from_bytes(b"/path/\xff.AppImage").to_os_string();
+        let mut called = false;
+        let resolved = resolve_linux_relaunch_exe(
+            |k| (k == "APPIMAGE").then(|| non_utf8.clone()),
+            || {
+                called = true;
+                Ok(fallback.clone())
+            },
+        )
+        .unwrap();
+        assert_eq!(resolved, PathBuf::from(&non_utf8));
+        assert!(!called, "current_exe must not be called for valid non-UTF-8 APPIMAGE");
+
+        let with_nul = OsStr::from_bytes(b"/path/a\0b.AppImage").to_os_string();
+        assert_eq!(
+            resolve_linux_relaunch_exe(
+                |k| (k == "APPIMAGE").then(|| with_nul.clone()),
+                current_exe,
+            )
+            .unwrap(),
+            fallback,
+        );
+    }
+
+    let err = resolve_linux_relaunch_exe(
+        |_| None,
+        || Err(std::io::Error::new(std::io::ErrorKind::NotFound, "missing")),
+    )
+    .unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotFound);
+}
+
+#[test]
+fn with_launch_commands_probe_records_command_and_restores_on_panic() {
+    let (_, outer) = with_launch_commands_probe(|| {
+        with_scoped_quit(ScopedQuit::Quitting(QuitReason::User), || {
+            assert!(start(vec![OsString::from("--outer")], None, AFTER, None).is_ok());
+            let unwind = std::panic::catch_unwind(|| {
+                let _ = with_launch_commands_probe(|| {
+                    assert!(start(vec![OsString::from("--inner")], None, AFTER, None).is_ok());
+                    panic!("probe unwind");
+                });
+            });
+            assert!(unwind.is_err());
+            assert!(start(vec![OsString::from("--after")], None, AFTER, None).is_ok());
+        });
+    });
+    assert_eq!(outer.len(), 2, "inner panicked probe must not drop or leak into outer probe");
+    assert_eq!(outer[0].get_args().collect::<Vec<_>>(), vec![OsStr::new("--outer")]);
+    assert_eq!(outer[1].get_args().collect::<Vec<_>>(), vec![OsStr::new("--after")]);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_relaunch_start_records_appimage_command_without_spawning() {
+    use std::path::Path;
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "RUNE_TEST_APPIMAGE_RELAUNCH_CHILD";
+    const APPIMAGE_PATH: &str = "/path/App.AppImage";
+    const EXPECTED_CWD: &str = "/tmp";
+
+    if let Some(expected_mode) = rune_core::env::var_os(CHILD_ENV) {
+        let current_exe = std::env::current_exe().expect("current test exe");
+        let args = vec![OsString::from("--flag"), OsString::from("value with spaces")];
+        let (res, cmds) = with_launch_commands_probe(|| {
+            with_scoped_quit(ScopedQuit::Quitting(QuitReason::User), || {
+                start(args, Some(PathBuf::from(EXPECTED_CWD)), AFTER, None)
+            })
+        });
+        assert!(res.is_ok(), "start should succeed under launch command probe: {res:?}");
+        assert_eq!(cmds.len(), 1, "expected exactly one recorded relaunch command");
+        let cmd = &cmds[0];
+        let expected_program = if expected_mode == OsStr::new("appimage") {
+            Path::new(APPIMAGE_PATH).as_os_str()
+        } else {
+            current_exe.as_os_str()
+        };
+        assert_eq!(cmd.get_program(), expected_program);
+        assert_eq!(
+            cmd.get_args().collect::<Vec<_>>(),
+            vec![OsStr::new("--flag"), OsStr::new("value with spaces")],
+        );
+        assert_eq!(cmd.get_current_dir(), Some(Path::new(EXPECTED_CWD)));
+        let pid = std::process::id().to_string();
+        assert_eq!(
+            cmd.get_envs().find(|(k, _)| *k == OsStr::new(AFTER)),
+            Some((OsStr::new(AFTER), Some(OsStr::new(&pid)))),
+        );
+        return;
+    }
+
+    let exe = std::env::current_exe().expect("current test exe");
+    let cases = [
+        ("valid", Some(APPIMAGE_PATH), "appimage"),
+        ("empty", Some(""), "fallback"),
+        ("relative", Some("relative/App.AppImage"), "fallback"),
+        ("unset", None, "fallback"),
+    ];
+    for (label, appimage, expected_mode) in cases {
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "quit::relaunch::tests::linux_relaunch_start_records_appimage_command_without_spawning",
+            "--nocapture",
+        ])
+        .env(CHILD_ENV, expected_mode);
+        match appimage {
+            Some(val) => {
+                cmd.env("APPIMAGE", val);
+            }
+            None => {
+                cmd.env_remove("APPIMAGE");
+            }
+        }
+        let output = cmd.output().expect("spawn appimage relaunch child");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "case {label} (APPIMAGE={appimage:?}) failed (status={}):\nstdout: {stdout}\nstderr: {stderr}",
+            output.status,
+        );
+    }
 }
 
 #[cfg(target_os = "macos")]
