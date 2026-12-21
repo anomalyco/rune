@@ -2,7 +2,7 @@ use alloc::vec::Vec;
 
 use crate::be::{F2Dot14, round_f32, round_f32_to_i32, try_reserve, vec_bytes};
 use crate::cff::CachedCff;
-use crate::cff::index::Index;
+use crate::cff::index::{CachedCff2, Index};
 use crate::error::FontError;
 use crate::hvar::ItemVariationStore;
 use crate::outline::OutlineSink;
@@ -21,6 +21,7 @@ pub(crate) struct CffScratch {
     pub stack: Vec<f32>,
     pub scalars: Vec<f32>,
     pub(crate) cache: Vec<CachedCff>,
+    pub(crate) cff2_cache: Vec<CachedCff2>,
     pub(crate) active_font: Option<(u64, u32)>,
 }
 
@@ -30,6 +31,7 @@ impl Clone for CffScratch {
             stack: self.stack.clone(),
             scalars: self.scalars.clone(),
             cache: self.cache.clone(),
+            cff2_cache: self.cff2_cache.clone(),
             // Never inherit an active `with_font_id` scope into a clone that may outlive it.
             active_font: None,
         }
@@ -43,20 +45,48 @@ impl CffScratch {
             stack: Vec::new(),
             scalars: Vec::new(),
             cache: Vec::new(),
+            cff2_cache: Vec::new(),
             active_font: None,
         }
     }
 
     #[inline]
     pub(crate) fn allocated_bytes(&self) -> usize {
-        let Self { stack, scalars, cache, active_font: _ } = self;
+        let Self { stack, scalars, cache, cff2_cache, active_font: _ } = self;
         let cache_bytes = cache
             .iter()
             .fold(vec_bytes(cache), |acc, entry| acc.saturating_add(entry.allocated_bytes()));
+        let cff2_bytes = cff2_cache
+            .iter()
+            .fold(vec_bytes(cff2_cache), |acc, e| acc.saturating_add(e.allocated_bytes()));
         vec_bytes(stack)
             .saturating_add(vec_bytes(scalars))
             .saturating_add(cache_bytes)
+            .saturating_add(cff2_bytes)
     }
+}
+
+/// Returns `true` if a CFF2 `Private` DICT uses `blend` (op `23`) or an invalid/truncated token.
+pub(super) fn private_dict_has_blend(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while let Some(&b) = data.get(i) {
+        let step = match b {
+            23 | 31 | 255 => return true,
+            0..=11 | 13..=22 | 24..=27 | 32..=246 => 1,
+            12 | 247..=254 => 2,
+            28 => 3,
+            29 => 5,
+            30 => {
+                let Some(rel) = data.get(i + 1..).and_then(|s| {
+                    s.iter().position(|&bcd| (bcd >> 4) == 0xF || (bcd & 0x0F) == 0xF)
+                }) else { return true };
+                rel + 2
+            }
+        };
+        i = i.saturating_add(step);
+        if i > data.len() { return true; }
+    }
+    false
 }
 
 /// Deferred CFF v1 deprecated `endchar` 4-operand `seac` composite component request.
