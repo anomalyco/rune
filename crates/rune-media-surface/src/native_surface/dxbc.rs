@@ -4,9 +4,9 @@
 //! wgpu's DX12 backend translates the WGSL through Naga to HLSL and compiles it with FXC each time
 //! a pipeline is made: 270 ms of D3DCompile on a laptop (i7-12800H) for the first browser picture
 //! of every launch, again for the punch pipeline, and on the UI thread for each other target format
-//! and the additive pipeline. Rune ships what FXC makes of that HLSL (`video.vs.dxbc`, `video.fs.dxbc`,
-//! written with the WGSL's hash by `cargo run -p rune --example regen_dxbc` on Windows, which
-//! `video_dxbc_is_fresh` checks) and loads it with `Device::create_shader_module_passthrough`, as
+//! and the additive pipeline. Rune resolves the precompiled SM 5.1 stages from the crate-local
+//! `surface_dx12.dxbc` archive (`scripts/precompile-dxbc-shaders.ps1`), checked against the WGSL's
+//! recorded digest in `dxbc_hash.rs`, and loads them via `Device::create_shader_dxbc`, as
 //! Rune's own passes do (`rune/src/render/dxbc.rs`). Every pipeline of the pass has the one layout,
 //! so the two stages serve them all. The bytecode is used only while the WGSL hashes as it did when
 //! it was compiled; a pipeline the driver refuses compiles the WGSL instead. `RUNE_DISABLE_DXBC=1`
@@ -14,8 +14,16 @@
 
 include!("dxbc_hash.rs");
 
-static VERTEX: &[u8] = include_bytes!("../../shaders/dxbc/video.vs.dxbc");
-static FRAGMENT: &[u8] = include_bytes!("../../shaders/dxbc/video.fs.dxbc");
+fn stages() -> Option<(&'static [u8], &'static [u8])> {
+    crate::dxbc_archive::register_builtin_library();
+    let prefix = VIDEO_DXBC_WGSL_BLAKE3.get(..32)?;
+    let vs_key = format!("{prefix}:vs");
+    let fs_key = format!("{prefix}:fs");
+    Some((
+        rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(&vs_key)?,
+        rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(&fs_key)?,
+    ))
+}
 
 /// `make`'s pipeline from the precompiled stages, or `None` (the caller compiles the WGSL) when this
 /// isn't a DX12 device that takes bytecode, the bytecode isn't this WGSL's, or the driver refuses it.
@@ -41,11 +49,12 @@ fn pipeline_inner(
     if rune_core::env::flag("RUNE_DISABLE_DXBC") || !fresh() {
         return None;
     }
+    let (vertex, fragment) = stages()?;
     let validation = device.push_error_scope(rune_gpu::ErrorFilter::Validation);
     let internal = device.push_error_scope(rune_gpu::ErrorFilter::Internal);
     let made = make(
-        &device.create_shader_dxbc(Some("video"), VERTEX),
-        &device.create_shader_dxbc(Some("video"), FRAGMENT),
+        &device.create_shader_dxbc(Some("video"), vertex),
+        &device.create_shader_dxbc(Some("video"), fragment),
     );
     let refused = rune_core::task::block_on(internal.pop()).or(rune_core::task::block_on(validation.pop()));
     let Some(error) = refused else { return made };
@@ -77,7 +86,7 @@ fn fresh() -> bool {
         // `rune_gpu::shader_hash` is crate-private; `builtin_spv` re-exports `source_hash`
         // unconditionally without pulling SPIR-V archives or registry statics on Windows.
         let now = rune_gpu::builtin_spv::source_hash(super::pipeline::WGSL).to_hex();
-        let fresh = !VERTEX.is_empty() && !FRAGMENT.is_empty() && now.as_str() == VIDEO_DXBC_WGSL_BLAKE3;
+        let fresh = now.as_str() == VIDEO_DXBC_WGSL_BLAKE3;
         if !fresh {
             let msg = format!("the precompiled DX12 video shader was built from other WGSL (blake3 {VIDEO_DXBC_WGSL_BLAKE3}, now {now}); compiling WGSL. Rebuild it with `cargo run -p rune --example regen_dxbc` on Windows");
             eprintln!("rune: {msg}");

@@ -9,7 +9,7 @@ fn dxbc_freshness_accepts_b3_sentinels_and_rejects_invalid() {
     let paired = [
         (
             "GLYPH_COMPACT",
-            GLYPH_COMPACT,
+            glyph_compact_blobs().expect("GLYPH_COMPACT DXBC"),
             glyph_abi,
             GLYPH_COMPACT_DXBC_WGSL_BLAKE3,
             GLYPH_COMPACT_DXBC_VS_BLAKE3,
@@ -18,7 +18,7 @@ fn dxbc_freshness_accepts_b3_sentinels_and_rejects_invalid() {
         ),
         (
             "GLYPH_COMPACT_LCD",
-            GLYPH_COMPACT_LCD,
+            glyph_compact_lcd_blobs().expect("GLYPH_COMPACT_LCD DXBC"),
             glyph_abi,
             GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3,
             GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3,
@@ -27,7 +27,7 @@ fn dxbc_freshness_accepts_b3_sentinels_and_rejects_invalid() {
         ),
         (
             "IMAGE_FAST",
-            IMAGE_FAST,
+            image_fast_blobs().expect("IMAGE_FAST DXBC"),
             windfoil_abi,
             IMAGE_FAST_DXBC_WGSL_BLAKE3,
             IMAGE_FAST_DXBC_VS_BLAKE3,
@@ -36,12 +36,14 @@ fn dxbc_freshness_accepts_b3_sentinels_and_rejects_invalid() {
         ),
     ];
 
-    let alpha_vs = rune_core::blake3::hash(ALPHA_VERTEX).to_hex();
-    let alpha_fs = rune_core::blake3::hash(ALPHA_FRAGMENT).to_hex();
+    let alpha_vs_blob = alpha_vertex().expect("ALPHA_VERTEX DXBC");
+    let alpha_fs_blob = alpha_fragment().expect("ALPHA_FRAGMENT DXBC");
+    let alpha_vs = rune_core::blake3::hash(alpha_vs_blob).to_hex();
+    let alpha_fs = rune_core::blake3::hash(alpha_fs_blob).to_hex();
     let standalone = [
         (
             "SURFACE_ALPHA",
-            [ALPHA_VERTEX, ALPHA_FRAGMENT],
+            [alpha_vs_blob, alpha_fs_blob],
             1u64,
             ALPHA_DXBC_WGSL_BLAKE3,
             alpha_vs.as_str(),

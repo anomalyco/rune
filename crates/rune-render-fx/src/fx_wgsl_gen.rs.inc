@@ -68,220 +68,41 @@ pub(crate) const MOTION_BLUR: &str = "struct Globals {\nviewport: vec2<f32>,\npa
 #[cfg(target_arch = "wasm32")]
 pub(crate) const LAYER_FILTER: &str = "struct Globals {\nviewport: vec2<f32>,\npad: vec2<f32>,\nflags: vec4<f32>,\n};\n@group(0) @binding(0) var<uniform> g: Globals;\n@group(0) @binding(2) var images: texture_2d<f32>;\n@group(0) @binding(3) var<uniform> projection: vec4<f32>;\n@group(0) @binding(4) var image_sampler: sampler;\nstruct In {\n@builtin(vertex_index) vi: u32,\n@location(0) rect: vec4<f32>,\n@location(1) radii: vec4<f32>,\n@location(2) fill: vec4<f32>,\n@location(3) border: vec4<f32>,\n@location(4) params: vec4<f32>,\n@location(5) uv: vec4<f32>,\n@location(6) clip: vec4<f32>,\n@location(7) fade: vec4<u32>,\n};\nstruct Out {\n@builtin(position) pos: vec4<f32>,\n@location(0) @interpolate(flat) rect: vec4<f32>,\n@location(1) @interpolate(flat) radii: vec4<f32>,\n@location(2) @interpolate(flat) fill: vec4<f32>,\n@location(3) @interpolate(flat) border: vec4<f32>,\n@location(4) @interpolate(flat) params: vec4<f32>,\n@location(5) @interpolate(flat) uv: vec4<f32>,\n@location(6) @interpolate(flat) clip: vec4<f32>,\n@location(7) @interpolate(flat) fade: vec4<u32>,\n@location(8) local_p: vec2<f32>,\n};\n@vertex\nfn vs(i: In) -> Out {\nlet corner = vec2<f32>(f32(i.vi & 1u), f32(i.vi >> 1u));\nlet lo = i.rect.xy - vec2<f32>(1.0);\nlet hi = i.rect.xy + i.rect.zw + vec2<f32>(1.0);\nlet p = select(lo, hi, corner > vec2<f32>(0.5));\nlet is_persp = i.params.w == 5.0;\nlet sx = i.border.x * p.x + i.border.y * p.y + i.uv.x;\nlet sy = i.border.z * p.x + i.border.w * p.y + i.uv.y;\nlet w = select(1.0, i.fill.x * p.x + i.fill.y * p.y + i.fill.z, is_persp);\nlet size_px = select(g.viewport, projection.zw, projection.z > 0.0);\nlet local_x = sx - projection.x * w;\nlet local_y = sy - projection.y * w;\nvar o: Out;\no.pos = vec4<f32>(local_x / size_px.x * 2.0 - w, w - local_y / size_px.y * 2.0, 0.0, w);\no.rect = i.rect;\no.radii = i.radii;\no.fill = i.fill;\no.border = i.border;\no.params = i.params;\no.uv = i.uv;\no.clip = i.clip;\no.fade = i.fade;\no.local_p = p - i.rect.xy;\nreturn o;\n}\nfn filtered_hole_alpha(p: vec2<f32>, h: vec4<f32>) -> f32 {\nif (h.w <= 0.0) { return 1.0; }\nreturn clamp((length(p - h.xy) - (h.z + h.w) * 0.5) / max(h.w - h.z, 1.0) + 0.5, 0.0, 1.0);\n}\nfn filtered_texel(t: vec2<i32>, size: vec2<f32>, clamp_unit: bool) -> vec4<f32> {\nif (any(t < vec2<i32>(0)) || any(t >= vec2<i32>(size))) { return vec4<f32>(0.0); }\nlet c = textureLoad(images, t, 0);\nreturn select(c, clamp(c, vec4<f32>(0.0), vec4<f32>(1.0)), clamp_unit);\n}\nfn filtered_bilinear(p: vec2<f32>, span: vec2<f32>, fw: vec2<f32>, sharp: bool, additive: bool) -> vec4<f32> {\nlet local = p - vec2<f32>(0.5);\nlet base = floor(local);\nlet frac_p = local - base;\nlet sharp_f = clamp(\n(frac_p - vec2<f32>(0.5)) / clamp(fw, vec2<f32>(1e-5), vec2<f32>(1.0)) + vec2<f32>(0.5),\nvec2<f32>(0.0),\nvec2<f32>(1.0),\n);\nlet f = select(frac_p, sharp_f, sharp);\nlet t0 = vec2<i32>(base);\nreturn mix(\nmix(filtered_texel(t0, span, additive), filtered_texel(t0 + vec2<i32>(1, 0), span, additive), f.x),\nmix(filtered_texel(t0 + vec2<i32>(0, 1), span, additive), filtered_texel(t0 + vec2<i32>(1, 1), span, additive), f.x),\nf.y,\n);\n}\n@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {\nlet screen = i.pos.xy + projection.xy;\nlet is_persp = i.params.w == 5.0;\nlet a = i.border.x;\nlet b = i.border.y;\nlet c = i.border.z;\nlet d = i.border.w;\nlet det = a * d - b * c;\nlet norm_sq = a * a + b * b + c * c + d * d;\nlet singular = !is_persp && abs(det) <= 1e-12 * max(norm_sq, 1.0);\nlet behind = is_persp && i.pos.w <= 1e-6;\nlet safe_det = select(det, 1.0, singular);\nlet q = screen - i.uv.xy;\nlet aff_p = vec2<f32>(d * q.x - b * q.y, -c * q.x + a * q.y) / safe_det - i.rect.xy;\nlet p_raw = select(aff_p, i.local_p, is_persp);\nlet scaled = i.uv.z > 0.0 && i.uv.w > 0.0 && i.rect.z > 0.0 && i.rect.w > 0.0;\nlet span = select(i.rect.zw, i.uv.zw, scaled);\nlet safe_rw = select(vec2<f32>(1.0), i.rect.zw, scaled);\nlet p = select(p_raw, p_raw * span / safe_rw, scaled);\nlet dpx = dpdx(p);\nlet dpy = dpdy(p);\nif (behind || singular || span.x <= 0.0 || span.y <= 0.0) {\ndiscard;\n}\nlet fw = max(vec2<f32>(length(vec2<f32>(dpx.x, dpy.x)), length(vec2<f32>(dpx.y, dpy.y))), vec2<f32>(1e-5));\nlet rho = max(length(dpx), length(dpy));\nlet flags = u32(max(i.params.x, 0.0) + 0.5);\nlet additive = (flags & 1u) != 0u;\nlet filter_mode = (flags >> 9u) & 3u;\nlet has_mips = (flags & 2048u) != 0u;\nvar color: vec4<f32>;\nif (has_mips && rho > 1.0) {\nlet dims = max(vec2<f32>(textureDimensions(images, 0)), vec2<f32>(1.0));\nlet half_span = span * 0.5;\nlet uv_lo = min(vec2<f32>(0.5), half_span);\nlet uv_hi = max(span - vec2<f32>(0.5), half_span);\nlet uv = clamp(p, uv_lo, uv_hi) / dims;\nvar sampled = textureSampleGrad(images, image_sampler, uv, dpx / dims, dpy / dims);\nif (additive) {\nsampled = clamp(sampled, vec4<f32>(0.0), vec4<f32>(1.0));\n}\nlet edge_lo = clamp(p / fw + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));\nlet edge_hi = clamp((span - p) / fw + vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(1.0));\ncolor = sampled * (edge_lo.x * edge_lo.y * edge_hi.x * edge_hi.y);\n} else if (filter_mode == 1u) {\ncolor = filtered_texel(vec2<i32>(floor(p)), span, additive);\n} else {\ncolor = filtered_bilinear(p, span, fw, filter_mode == 2u, additive);\n}\nreturn color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * filtered_hole_alpha(screen, i.radii);\n}";
 #[cfg(target_os = "windows")]
-#[allow(unused_macros)]
-macro_rules! dxbc_static { ($name:ident, $bytes:expr) => { static $name: [u8; $bytes.len()] = *$bytes; }; }
+pub(crate) const LAYER_BLUR_VS_DXBC_KEY: &str = "aa3c4f0be11b22d24ba3cd91ff70168e:vs";
 #[cfg(target_os = "windows")]
-dxbc_static!(LAYER_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.vs.dxbc")));
+pub(crate) const LAYER_BLUR_FS_DXBC_KEYS: [&str; 5] = ["aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=0:fs", "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=0:fs", "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=2:fs", "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=1,MODE=2:fs", "aa3c4f0be11b22d24ba3cd91ff70168e|ADDITIVE=0,MODE=3:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(LAYER_BLUR_FS0_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs0.dxbc")));
+pub(crate) const BACKDROP_BLUR_DXBC_KEYS: [&str; 3] = ["71d5e66fff21415bedc5d5bbc68554e2:vs", "71d5e66fff21415bedc5d5bbc68554e2:fs_down", "71d5e66fff21415bedc5d5bbc68554e2:fs_up"];
 #[cfg(target_os = "windows")]
-dxbc_static!(LAYER_BLUR_FS1_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs1.dxbc")));
+pub(crate) const BACKDROP_COMPOSITE_DXBC_KEYS: [&str; 2] = ["f26fb8d826a5b3b5d399532c0824c5f5:vs", "f26fb8d826a5b3b5d399532c0824c5f5:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(LAYER_BLUR_FS2_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs2.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(LAYER_BLUR_FS3_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs3.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(LAYER_BLUR_FS4_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs4.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_BLUR_FS_DOWN_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_down.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_BLUR_FS_UP_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_up.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const LAYER_BLUR_VS_DXBC_BYTES: &[u8] = &LAYER_BLUR_VS_DXBC;
-#[cfg(target_os = "windows")]
-pub(crate) const LAYER_BLUR_FS_DXBC_BYTES: [&[u8]; 5] = [&LAYER_BLUR_FS0_DXBC, &LAYER_BLUR_FS1_DXBC, &LAYER_BLUR_FS2_DXBC, &LAYER_BLUR_FS3_DXBC, &LAYER_BLUR_FS4_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const BACKDROP_BLUR_DXBC_BYTES: [&[u8]; 3] = [&BACKDROP_BLUR_VS_DXBC, &BACKDROP_BLUR_FS_DOWN_DXBC, &BACKDROP_BLUR_FS_UP_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const BACKDROP_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BACKDROP_COMPOSITE_VS_DXBC, &BACKDROP_COMPOSITE_FS_DXBC];
-#[cfg(target_os = "windows")]
-dxbc_static!(BLUR_ATLAS_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BLUR_ATLAS_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const BLUR_ATLAS_DXBC_BYTES: [&[u8]; 2] = [&BLUR_ATLAS_VS_DXBC, &BLUR_ATLAS_FS_DXBC];
+pub(crate) const BLUR_ATLAS_DXBC_KEYS: [&str; 2] = ["108a239706554ec9f7700541bc8ab807:vs_blur_atlas", "108a239706554ec9f7700541bc8ab807:fs_blur_atlas"];
 #[cfg(target_os = "windows")]
 pub(crate) const BLUR_ATLAS_WGSL_BLAKE3: &str = "108a239706554ec9f7700541bc8ab807ba0aee1ee76ccf9d24d084469f8b390a";
 #[cfg(target_os = "windows")]
-pub(crate) const BLUR_ATLAS_VS_BLAKE3: &str = "b03404c0b08b6bef7bf768e8987569aef9e9d38065664579d86efd52a38e50e6";
-#[cfg(target_os = "windows")]
-pub(crate) const BLUR_ATLAS_FS_BLAKE3: &str = "5dca0c12f471816a11e47c3db27af35904faa845ce22e4aff64a3760a38122c2";
-#[cfg(target_os = "windows")]
-dxbc_static!(BLUR_ATLAS_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(BLUR_ATLAS_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const BLUR_ATLAS_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BLUR_ATLAS_COMPOSITE_VS_DXBC, &BLUR_ATLAS_COMPOSITE_FS_DXBC];
+pub(crate) const BLUR_ATLAS_COMPOSITE_DXBC_KEYS: [&str; 2] = ["7c8e9e24bdb506405eac43c8f775146a:vs_blur_atlas_composite", "7c8e9e24bdb506405eac43c8f775146a:fs_blur_atlas_composite"];
 #[cfg(target_os = "windows")]
 pub(crate) const BLUR_ATLAS_COMPOSITE_WGSL_BLAKE3: &str = "7c8e9e24bdb506405eac43c8f775146a3ead9bacb45f07461f2664ce71a84d88";
 #[cfg(target_os = "windows")]
-pub(crate) const BLUR_ATLAS_COMPOSITE_VS_BLAKE3: &str = "651d0c55bcca40061090a6706a292c9b34f20f6e8bb3fbe7f74b703d8d0acddb";
+pub(crate) const BACKDROP_FILTER_COMPOSITE_DXBC_KEYS: [&str; 2] = ["bcc5cd32fca4d503d52d60d13fbe3f5e:vs", "bcc5cd32fca4d503d52d60d13fbe3f5e:fs"];
 #[cfg(target_os = "windows")]
-pub(crate) const BLUR_ATLAS_COMPOSITE_FS_BLAKE3: &str = "678ee87b0b804fb1ac6b3d976638a677fafbb789c03bf827bda9a91549d4050e";
+pub(crate) const AFFINE_DXBC_KEYS: [&str; 2] = ["f1d9486cd283335752d2aca27a3545d7:vs", "f1d9486cd283335752d2aca27a3545d7:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_FILTER_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.vs.dxbc")));
+pub(crate) const LAYER_MASK_DXBC_KEYS: [&str; 2] = ["a8d87a331b2771be2309bdb3576af345:vs", "a8d87a331b2771be2309bdb3576af345:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(BACKDROP_FILTER_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.fs.dxbc")));
+pub(crate) const SCROLL_FADE_BLUR_PASS1_DXBC_KEYS: [&str; 2] = ["828b7d9936fb989d00b9d6aa33f6aefe:vs", "828b7d9936fb989d00b9d6aa33f6aefe:fs"];
 #[cfg(target_os = "windows")]
-pub(crate) const BACKDROP_FILTER_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&BACKDROP_FILTER_COMPOSITE_VS_DXBC, &BACKDROP_FILTER_COMPOSITE_FS_DXBC];
+pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_DXBC_KEYS: [&str; 2] = ["5d77ef4c1db2dc04af6ff164dee258a4:vs", "5d77ef4c1db2dc04af6ff164dee258a4:fs"];
 #[cfg(target_os = "windows")]
-pub(crate) const BACKDROP_FILTER_COMPOSITE_VS_BLAKE3: &str = "085e375ecd3defc7d7974b248ea2661a727acd870d4414d07c8c7fe9f62abd2e";
+pub(crate) const DROP_SHADOW_ALPHA_BLUR_DXBC_KEYS: [&str; 2] = ["45958fda20c2194944535aa44101a1d0:vs", "45958fda20c2194944535aa44101a1d0:fs"];
 #[cfg(target_os = "windows")]
-pub(crate) const BACKDROP_FILTER_COMPOSITE_FS_BLAKE3: &str = "f4b1d905f8d7cec95eda1c708cf3345715c94ee805f2a261aa1656fdda1acd21";
+pub(crate) const DROP_SHADOW_COMPOSITE_DXBC_KEYS: [&str; 2] = ["7211b9b0e7f7da9fc3a59acf3ea8904c:vs", "7211b9b0e7f7da9fc3a59acf3ea8904c:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(AFFINE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.vs.dxbc")));
+pub(crate) const CUTOUT_DXBC_KEYS: [&str; 2] = ["b5fc51ba84ddea67a405c0945419fb70:vs", "b5fc51ba84ddea67a405c0945419fb70:fs"];
 #[cfg(target_os = "windows")]
-dxbc_static!(AFFINE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const AFFINE_DXBC_BYTES: [&[u8]; 2] = [&AFFINE_VS_DXBC, &AFFINE_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const AFFINE_VS_BLAKE3: &str = "873dd924ba169e6a4cdfbecbc0e86789c6bc8b152701263b972bd62a6cb0aee6";
-#[cfg(target_os = "windows")]
-pub(crate) const AFFINE_FS_BLAKE3: &str = "737dfda20d46e0b4ae570868bd3c40c9c0e41a4e1101dba3d0790b1458e4581d";
-#[cfg(target_os = "windows")]
-dxbc_static!(LAYER_MASK_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(LAYER_MASK_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const LAYER_MASK_DXBC_BYTES: [&[u8]; 2] = [&LAYER_MASK_VS_DXBC, &LAYER_MASK_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const LAYER_MASK_VS_BLAKE3: &str = "9ebd849eb9d8be5da0780726eb7d584a205b4b6d5984f70410b82e41661e7c83";
-#[cfg(target_os = "windows")]
-pub(crate) const LAYER_MASK_FS_BLAKE3: &str = "701ba0dc292cdac854338304cd47b7d6e39ab75f885013ffe6f650e69ca1ef37";
-#[cfg(target_os = "windows")]
-dxbc_static!(SCROLL_FADE_BLUR_PASS1_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(SCROLL_FADE_BLUR_PASS1_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const SCROLL_FADE_BLUR_PASS1_DXBC_BYTES: [&[u8]; 2] = [&SCROLL_FADE_BLUR_PASS1_VS_DXBC, &SCROLL_FADE_BLUR_PASS1_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const SCROLL_FADE_BLUR_PASS1_VS_BLAKE3: &str = "d8f57b79793d55924378efa691183bab2d345ee7bb6dac153b75dfb332c3c572";
-#[cfg(target_os = "windows")]
-pub(crate) const SCROLL_FADE_BLUR_PASS1_FS_BLAKE3: &str = "12851856eaaa0e2fd09d85728228c9106b2d84f769979ca66fe44c13e9e52bd2";
-#[cfg(target_os = "windows")]
-dxbc_static!(SCROLL_FADE_BLUR_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(SCROLL_FADE_BLUR_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&SCROLL_FADE_BLUR_COMPOSITE_VS_DXBC, &SCROLL_FADE_BLUR_COMPOSITE_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_VS_BLAKE3: &str = "a1c8167910e14786ebcafdd8f56ed91d210024500dcbfd19c49e328298dc1a07";
-#[cfg(target_os = "windows")]
-pub(crate) const SCROLL_FADE_BLUR_COMPOSITE_FS_BLAKE3: &str = "598499db64d3e8ddbd07601e25116b9f7cdea03c8263939af0d51de0b884f5b1";
-#[cfg(target_os = "windows")]
-dxbc_static!(DROP_SHADOW_ALPHA_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(DROP_SHADOW_ALPHA_BLUR_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const DROP_SHADOW_ALPHA_BLUR_DXBC_BYTES: [&[u8]; 2] = [&DROP_SHADOW_ALPHA_BLUR_VS_DXBC, &DROP_SHADOW_ALPHA_BLUR_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const DROP_SHADOW_ALPHA_BLUR_VS_BLAKE3: &str = "d8f57b79793d55924378efa691183bab2d345ee7bb6dac153b75dfb332c3c572";
-#[cfg(target_os = "windows")]
-pub(crate) const DROP_SHADOW_ALPHA_BLUR_FS_BLAKE3: &str = "9e38a2be855a4d0eb2c0ee2e5d6e01f2fa87d794b17ba2db09ecc419ea62d85e";
-#[cfg(target_os = "windows")]
-dxbc_static!(DROP_SHADOW_COMPOSITE_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(DROP_SHADOW_COMPOSITE_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const DROP_SHADOW_COMPOSITE_DXBC_BYTES: [&[u8]; 2] = [&DROP_SHADOW_COMPOSITE_VS_DXBC, &DROP_SHADOW_COMPOSITE_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const DROP_SHADOW_COMPOSITE_VS_BLAKE3: &str = "3c921be0f164fa2f3d6ba1fd1cd038a5a72b5f3714a51288790676c1afffbe79";
-#[cfg(target_os = "windows")]
-pub(crate) const DROP_SHADOW_COMPOSITE_FS_BLAKE3: &str = "9b83af62b6475c2412bd0b1af35451772c3e4f68b49964167ac2e3bb2131cd3a";
-#[cfg(target_os = "windows")]
-dxbc_static!(CUTOUT_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(CUTOUT_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const CUTOUT_DXBC_BYTES: [&[u8]; 2] = [&CUTOUT_VS_DXBC, &CUTOUT_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const CUTOUT_VS_BLAKE3: &str = "ac85c578a9694a41cc1a71697575a1d07ce328d4dcf8bf3eb9952c32f4ad2540";
-#[cfg(target_os = "windows")]
-pub(crate) const CUTOUT_FS_BLAKE3: &str = "d0471faf0e413c515594e6c066546f08d674b298cf2d875500fdc967ea86e9ba";
-#[cfg(target_os = "windows")]
-dxbc_static!(MOTION_BLUR_VS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.vs.dxbc")));
-#[cfg(target_os = "windows")]
-dxbc_static!(MOTION_BLUR_FS_DXBC, include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.fs.dxbc")));
-#[cfg(target_os = "windows")]
-pub(crate) const MOTION_BLUR_DXBC_BYTES: [&[u8]; 2] = [&MOTION_BLUR_VS_DXBC, &MOTION_BLUR_FS_DXBC];
-#[cfg(target_os = "windows")]
-pub(crate) const MOTION_BLUR_VS_BLAKE3: &str = "5c8422a53270f1f268ff5ec17586582b62c0d39e05e1c9fa87fdd415ad3b76c3";
-#[cfg(target_os = "windows")]
-pub(crate) const MOTION_BLUR_FS_BLAKE3: &str = "e0b16b564387f70623929e24d2d23a9220e67db348b65b8f3392fe534de2f5c2";
+pub(crate) const MOTION_BLUR_DXBC_KEYS: [&str; 2] = ["01cdc66592d6430dbc4ec44d19f07afc:vs", "01cdc66592d6430dbc4ec44d19f07afc:fs"];
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/layer_blur.wgsl")) == 0xb177436761ac7fe3, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/layer_blur.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/blur_atlas.wgsl")) == 0x102e31c41e2902c1, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/blur_atlas.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/blur_atlas_composite.wgsl")) == 0x2164e167e9a53a81, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/blur_atlas_composite.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/backdrop_blur.wgsl")) == 0xa00c3c21b842c82f, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/backdrop_blur.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
 const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64_lf(include_bytes!("shaders/backdrop_composite.wgsl")) == 0xf454504075182106, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and src/shaders/backdrop_composite.wgsl drifted; run `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.vs.dxbc"))) == 0x056e1942a123bcff, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_blur.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs0.dxbc"))) == 0x3b9810b3ea0006ca, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_blur.fs0.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs1.dxbc"))) == 0x5241fab7bf350adf, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_blur.fs1.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs2.dxbc"))) == 0x19ad3b021aa53ada, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_blur.fs2.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs3.dxbc"))) == 0x76e44fc4949f4885, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_blur.fs3.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_blur.fs4.dxbc"))) == 0x5c9d9ba7a04adffb, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_blur.fs4.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.vs.dxbc"))) == 0x69c3f67bc4c36e13, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_blur.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_down.dxbc"))) == 0x77b8a5ba2ade96b1, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_blur.fs_down.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_blur.fs_up.dxbc"))) == 0xa8a1a9fc3aaf0aaf, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_blur.fs_up.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.vs.dxbc"))) == 0xfd57cdc090762797, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_composite.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_composite.fs.dxbc"))) == 0x8fcf9eb5de1e990b, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_composite.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.vs.dxbc"))) == 0x55bd34dd7fed12fd, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/blur_atlas.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas.fs.dxbc"))) == 0x1a52819ecf01eeda, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/blur_atlas.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.vs.dxbc"))) == 0x50d550743bf1e7cc, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/blur_atlas_composite.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/blur_atlas_composite.fs.dxbc"))) == 0x2c64f6db8993eecb, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/blur_atlas_composite.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.vs.dxbc"))) == 0xf2b39d23328af1c9, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_filter_composite.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/backdrop_filter_composite.fs.dxbc"))) == 0xbc0d3782a09be95e, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/backdrop_filter_composite.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.vs.dxbc"))) == 0xd4800d6603f316e6, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/affine.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/affine.fs.dxbc"))) == 0x7af67966ed93ee0c, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/affine.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.vs.dxbc"))) == 0x650854537a2f59fd, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_mask.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/layer_mask.fs.dxbc"))) == 0x540cd532c6405a73, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/layer_mask.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc"))) == 0x056e1942a123bcff, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/scroll_fade_blur_pass1.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc"))) == 0x1fee8c051c59e754, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/scroll_fade_blur_pass1.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.vs.dxbc"))) == 0x9140d097189395a1, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/scroll_fade_blur_composite.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/scroll_fade_blur_composite.fs.dxbc"))) == 0x020988bfeaf3a758, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/scroll_fade_blur_composite.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.vs.dxbc"))) == 0x056e1942a123bcff, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/drop_shadow_alpha_blur.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_alpha_blur.fs.dxbc"))) == 0x46749a42c3686467, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/drop_shadow_alpha_blur.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.vs.dxbc"))) == 0xe4adbfd32cae1b47, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/drop_shadow_composite.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/drop_shadow_composite.fs.dxbc"))) == 0x941fb5bed597cb11, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/drop_shadow_composite.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.vs.dxbc"))) == 0x5df0c66789315674, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/cutout.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/cutout.fs.dxbc"))) == 0x47e7e55ad5d2b668, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/cutout.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.vs.dxbc"))) == 0xa2460ed7f2514c2e, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/motion_blur.vs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };
-#[cfg(target_os = "windows")]
-const _: () = if REQUIRE_PRECOMPILED_SHADERS { assert!(fnv1a_64(include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/shaders/dxbc/motion_blur.fs.dxbc"))) == 0x1bfafcbf19da9145, "RUNE_REQUIRE_PRECOMPILED_SHADERS is set, and shaders/dxbc/motion_blur.fs.dxbc is missing or drifted; run `cargo run -p rune --example regen_dxbc` and `UPDATE_UBER_WGSL=1 cargo test -p rune-render-fx --lib -- generated_fx_wgsl_is_up_to_date`"); };

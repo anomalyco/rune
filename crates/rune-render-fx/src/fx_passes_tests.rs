@@ -9,7 +9,7 @@ fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {
     let passes: [(&str, [&[u8]; 2], bool, bool, &str, &str, &str, u64, u64, String); 4] = [
         (
             "drop_shadow_alpha_blur",
-            DROP_SHADOW_ALPHA_BLUR,
+            drop_shadow_alpha_blur_blobs().expect("DROP_SHADOW_ALPHA_BLUR DXBC"),
             DROP_SHADOW_ALPHA_BLUR_ABI_MATCHES,
             DROP_SHADOW_ALPHA_BLUR_FRESH,
             DROP_SHADOW_ALPHA_BLUR_DXBC_WGSL_BLAKE3,
@@ -21,7 +21,7 @@ fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {
         ),
         (
             "drop_shadow_composite",
-            DROP_SHADOW_COMPOSITE,
+            drop_shadow_composite_blobs().expect("DROP_SHADOW_COMPOSITE DXBC"),
             DROP_SHADOW_COMPOSITE_ABI_MATCHES,
             DROP_SHADOW_COMPOSITE_FRESH,
             DROP_SHADOW_COMPOSITE_DXBC_WGSL_BLAKE3,
@@ -33,7 +33,7 @@ fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {
         ),
         (
             "cutout",
-            CUTOUT,
+            cutout_blobs().expect("CUTOUT DXBC"),
             CUTOUT_ABI_MATCHES,
             CUTOUT_FRESH,
             CUTOUT_DXBC_WGSL_BLAKE3,
@@ -45,7 +45,7 @@ fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {
         ),
         (
             "motion_blur",
-            MOTION_BLUR,
+            motion_blur_blobs().expect("MOTION_BLUR DXBC"),
             MOTION_BLUR_ABI_MATCHES,
             MOTION_BLUR_FRESH,
             MOTION_BLUR_DXBC_WGSL_BLAKE3,
@@ -105,14 +105,15 @@ fn layer_pass_dxbc_blobs_are_non_empty_valid_dxbc_and_fresh() {
 
 #[test]
 fn fx_dxbc_freshness_accepts_b3_sentinels_and_rejects_invalid() {
-    let backdrop_vs = rune_core::blake3::hash(BACKDROP_BLUR[0]).to_hex();
-    let backdrop_fs = rune_core::blake3::hash(BACKDROP_BLUR[1]).to_hex();
+    let backdrop_blur = backdrop_blur_blobs().expect("BACKDROP_BLUR DXBC");
+    let backdrop_vs = rune_core::blake3::hash(backdrop_blur[0]).to_hex();
+    let backdrop_fs = rune_core::blake3::hash(backdrop_blur[1]).to_hex();
     let rec_wgsl = BACKDROP_BLUR_DXBC_WGSL_BLAKE3;
     let valid = format!("b3:{rec_wgsl}");
     assert!(compiled_from(&valid, rec_wgsl, "BACKDROP_BLUR"));
     assert!(glyph_compact_fresh_for(
-        BACKDROP_BLUR[0],
-        BACKDROP_BLUR[1],
+        backdrop_blur[0],
+        backdrop_blur[1],
         &valid,
         1,
         rec_wgsl,
@@ -134,8 +135,8 @@ fn fx_dxbc_freshness_accepts_b3_sentinels_and_rejects_invalid() {
     ] {
         assert!(!compiled_from(&bad, rec_wgsl, "BACKDROP_BLUR"));
         assert!(!glyph_compact_fresh_for(
-            BACKDROP_BLUR[0],
-            BACKDROP_BLUR[1],
+            backdrop_blur[0],
+            backdrop_blur[1],
             &bad,
             1,
             rec_wgsl,

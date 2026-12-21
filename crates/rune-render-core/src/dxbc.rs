@@ -25,9 +25,20 @@ include!("uber/dxbc_hash.rs");
 include!("uber/dxbc_pinned_hash.rs");
 
 #[inline]
+fn lookup_flat_dxbc(key: &str) -> Option<&'static [u8]> {
+    if key.is_empty() {
+        return None;
+    }
+    rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
+}
+
+#[inline]
 fn lookup_uber_dxbc(key: &str) -> Option<&'static [u8]> {
     #[cfg(any(feature = "uber-shaders", test))]
     {
+        if key.is_empty() {
+            return None;
+        }
         rune_gpu::register_uber_shader_library();
         rune_gpu::builtin_dxbc::lookup_builtin_dxbc_key(key)
     }

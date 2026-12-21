@@ -237,7 +237,11 @@ fn pass_dxbc_is_fresh() {
     super::with_dxbc_enabled(false, || crate::render::make_straight_alpha(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm));
     let logged = logged_here();
     let (alpha_vs, alpha_fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
-    assert!(alpha_vs == super::ALPHA_VERTEX && alpha_fs == super::ALPHA_FRAGMENT, "alpha.dxbc: {STALE}");
+    assert!(
+        super::alpha_vertex().is_some_and(|b| dxbc_chunks_match(&alpha_vs, b))
+            && super::alpha_fragment().is_some_and(|b| dxbc_chunks_match(&alpha_fs, b)),
+        "alpha.dxbc: {STALE}"
+    );
 
     assert_eq!(wgsl_hash(crate::render::layer_blur::WGSL), super::LAYER_BLUR_DXBC_WGSL_BLAKE3, "layer_blur: {STALE}");
     let start = logged_here().len();
@@ -245,14 +249,15 @@ fn pass_dxbc_is_fresh() {
     let logged = logged_here();
     let blur_vs_src = stage(&logged[start..], "vs");
     let blur_fragments = stages(&logged[start..], "fs");
-    assert_eq!(blur_fragments.len(), super::LAYER_BLUR_FRAGMENTS.len(), "layer_blur pipelines: {STALE}");
+    let blur_frags = super::layer_blur_fragments().unwrap_or([&[]; 5]);
+    assert_eq!(blur_fragments.len(), blur_frags.len(), "layer_blur pipelines: {STALE}");
     let mut blur_jobs: Vec<(&str, &str, &str)> = Vec::with_capacity(1 + blur_fragments.len());
     blur_jobs.push((&blur_vs_src, "vs", "vs_5_1"));
     for hlsl in &blur_fragments { blur_jobs.push((hlsl.as_str(), "fs", "ps_5_1")); }
     let blur_compiled = fxc_batch(&blur_jobs);
-    assert!(blur_compiled[0].as_slice() == super::LAYER_BLUR_VERTEX, "layer_blur.vs.dxbc: {STALE}");
+    assert!(super::layer_blur_vertex().is_some_and(|b| dxbc_chunks_match(&blur_compiled[0], b)), "layer_blur.vs.dxbc: {STALE}");
     for (i, got) in blur_compiled[1..].iter().enumerate() {
-        assert!(got.as_slice() == super::LAYER_BLUR_FRAGMENTS[i], "layer_blur.fs{i}.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(got, blur_frags[i]), "layer_blur.fs{i}.dxbc: {STALE}");
     }
 
     assert_eq!(wgsl_hash(crate::render::backdrop_blur::BLUR_WGSL), super::BACKDROP_BLUR_DXBC_WGSL_BLAKE3, "backdrop_blur: {STALE}");
@@ -263,12 +268,14 @@ fn pass_dxbc_is_fresh() {
     let logged = logged_here();
     let (vertices, down, up, fragments) = (stages(&logged[start..], "vs"), stages(&logged[start..], "fs_down"), stages(&logged[start..], "fs_up"), stages(&logged[start..], "fs"));
     assert!(vertices.len() >= 2 && down.len() == 1 && up.len() == 1 && !fragments.is_empty());
-    assert!(fxc(&vertices[0], "vs", "vs_5_1") == super::BACKDROP_BLUR[0], "backdrop_blur.vs.dxbc: {STALE}");
-    assert!(fxc(&down[0], "fs_down", "ps_5_1") == super::BACKDROP_BLUR[1], "backdrop_blur.fs_down.dxbc: {STALE}");
-    assert!(fxc(&up[0], "fs_up", "ps_5_1") == super::BACKDROP_BLUR[2], "backdrop_blur.fs_up.dxbc: {STALE}");
-    assert!(fxc(vertices.last().unwrap(), "vs", "vs_5_1") == super::BACKDROP_COMPOSITE[0], "backdrop_composite.vs.dxbc: {STALE}");
+    let backdrop_blur = super::backdrop_blur_blobs().unwrap_or([&[]; 3]);
+    let backdrop_comp = super::backdrop_composite_blobs().unwrap_or([&[]; 2]);
+    assert!(dxbc_chunks_match(&fxc(&vertices[0], "vs", "vs_5_1"), backdrop_blur[0]), "backdrop_blur.vs.dxbc: {STALE}");
+    assert!(dxbc_chunks_match(&fxc(&down[0], "fs_down", "ps_5_1"), backdrop_blur[1]), "backdrop_blur.fs_down.dxbc: {STALE}");
+    assert!(dxbc_chunks_match(&fxc(&up[0], "fs_up", "ps_5_1"), backdrop_blur[2]), "backdrop_blur.fs_up.dxbc: {STALE}");
+    assert!(dxbc_chunks_match(&fxc(vertices.last().unwrap(), "vs", "vs_5_1"), backdrop_comp[0]), "backdrop_composite.vs.dxbc: {STALE}");
     for hlsl in &fragments {
-        assert!(fxc(hlsl, "fs", "ps_5_1") == super::BACKDROP_COMPOSITE[1], "backdrop_composite.fs.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(&fxc(hlsl, "fs", "ps_5_1"), backdrop_comp[1]), "backdrop_composite.fs.dxbc: {STALE}");
     }
 
     let start = logged_here().len();
@@ -279,7 +286,8 @@ fn pass_dxbc_is_fresh() {
         fxc(&stage(&logged[start..], "fs_glyph_compact"), "fs_glyph_compact", "ps_5_1"),
     );
     assert!(!compact_vs.is_empty() && !compact_fs.is_empty(), "FXC produced empty bytecode for glyph_compact");
-    if super::GLYPH_COMPACT[0].is_empty() && super::GLYPH_COMPACT[1].is_empty() {
+    let archived = super::glyph_compact_blobs().unwrap_or([&[]; 2]);
+    if archived[0].is_empty() && archived[1].is_empty() {
         assert!(!super::GLYPH_COMPACT_FRESH, "absent glyph_compact DXBC must not be marked fresh");
         assert!(
             super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_none(),
@@ -289,10 +297,10 @@ fn pass_dxbc_is_fresh() {
         assert!(super::GLYPH_COMPACT_FRESH, "glyph_compact: {STALE}");
         assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_compact()), super::GLYPH_COMPACT_DXBC_WGSL_BLAKE3, "glyph_compact WGSL: {STALE}");
         assert_eq!(crate::render::glyph_compact_abi_hash(), super::GLYPH_COMPACT_DXBC_ABI_FNV64, "glyph_compact ABI: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&compact_vs).to_hex().as_str(), super::GLYPH_COMPACT_DXBC_VS_BLAKE3, "glyph_compact.vs.dxbc hash: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&compact_fs).to_hex().as_str(), super::GLYPH_COMPACT_DXBC_FS_BLAKE3, "glyph_compact.fs.dxbc hash: {STALE}");
-        assert!(compact_vs == super::GLYPH_COMPACT[0], "glyph_compact.vs.dxbc: {STALE}");
-        assert!(compact_fs == super::GLYPH_COMPACT[1], "glyph_compact.fs.dxbc: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::GLYPH_COMPACT_DXBC_VS_BLAKE3, "glyph_compact.vs.dxbc hash: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::GLYPH_COMPACT_DXBC_FS_BLAKE3, "glyph_compact.fs.dxbc hash: {STALE}");
+        assert!(dxbc_chunks_match(&compact_vs, archived[0]), "glyph_compact.vs.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(&compact_fs, archived[1]), "glyph_compact.fs.dxbc: {STALE}");
     }
 
     let (_, _, windfoil_abi) = crate::render::uber_shader_identity();
@@ -304,7 +312,8 @@ fn pass_dxbc_is_fresh() {
         fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
     );
     assert!(!opaque_vs.is_empty() && !opaque_fs.is_empty(), "FXC produced empty bytecode for rect_opaque");
-    if super::RECT_OPAQUE[0].is_empty() && super::RECT_OPAQUE[1].is_empty() {
+    let archived = super::rect_opaque_blobs().unwrap_or([&[]; 2]);
+    if archived[0].is_empty() && archived[1].is_empty() {
         assert!(!super::RECT_OPAQUE_FRESH, "absent rect_opaque DXBC must not be marked fresh");
         assert!(
             super::rect_opaque(&gpu.device, crate::render::variant::rect_opaque_wgsl(), |_| ()).is_none(),
@@ -314,10 +323,10 @@ fn pass_dxbc_is_fresh() {
         assert!(super::RECT_OPAQUE_FRESH, "rect_opaque: {STALE}");
         assert_eq!(wgsl_hash(crate::render::variant::rect_opaque_wgsl()), super::RECT_OPAQUE_DXBC_WGSL_BLAKE3, "rect_opaque WGSL: {STALE}");
         assert_eq!(windfoil_abi, super::RECT_OPAQUE_DXBC_ABI_FNV64, "rect_opaque ABI: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&opaque_vs).to_hex().as_str(), super::RECT_OPAQUE_DXBC_VS_BLAKE3, "rect_opaque.vs.dxbc hash: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&opaque_fs).to_hex().as_str(), super::RECT_OPAQUE_DXBC_FS_BLAKE3, "rect_opaque.fs.dxbc hash: {STALE}");
-        assert!(opaque_vs == super::RECT_OPAQUE[0], "rect_opaque.vs.dxbc: {STALE}");
-        assert!(opaque_fs == super::RECT_OPAQUE[1], "rect_opaque.fs.dxbc: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::RECT_OPAQUE_DXBC_VS_BLAKE3, "rect_opaque.vs.dxbc hash: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::RECT_OPAQUE_DXBC_FS_BLAKE3, "rect_opaque.fs.dxbc hash: {STALE}");
+        assert!(dxbc_chunks_match(&opaque_vs, archived[0]), "rect_opaque.vs.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(&opaque_fs, archived[1]), "rect_opaque.fs.dxbc: {STALE}");
     }
 
     let start = logged_here().len();
@@ -328,7 +337,8 @@ fn pass_dxbc_is_fresh() {
         fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"),
     );
     assert!(!fast_vs.is_empty() && !fast_fs.is_empty(), "FXC produced empty bytecode for rect_fast");
-    if super::RECT_FAST[0].is_empty() && super::RECT_FAST[1].is_empty() {
+    let archived = super::rect_fast_blobs().unwrap_or([&[]; 2]);
+    if archived[0].is_empty() && archived[1].is_empty() {
         assert!(!super::RECT_FAST_FRESH, "absent rect_fast DXBC must not be marked fresh");
         assert!(
             super::rect_fast(&gpu.device, crate::render::variant::rect_fast_wgsl(), |_| ()).is_none(),
@@ -338,10 +348,10 @@ fn pass_dxbc_is_fresh() {
         assert!(super::RECT_FAST_FRESH, "rect_fast: {STALE}");
         assert_eq!(wgsl_hash(crate::render::variant::rect_fast_wgsl()), super::RECT_FAST_DXBC_WGSL_BLAKE3, "rect_fast WGSL: {STALE}");
         assert_eq!(windfoil_abi, super::RECT_FAST_DXBC_ABI_FNV64, "rect_fast ABI: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&fast_vs).to_hex().as_str(), super::RECT_FAST_DXBC_VS_BLAKE3, "rect_fast.vs.dxbc hash: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&fast_fs).to_hex().as_str(), super::RECT_FAST_DXBC_FS_BLAKE3, "rect_fast.fs.dxbc hash: {STALE}");
-        assert!(fast_vs == super::RECT_FAST[0], "rect_fast.vs.dxbc: {STALE}");
-        assert!(fast_fs == super::RECT_FAST[1], "rect_fast.fs.dxbc: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::RECT_FAST_DXBC_VS_BLAKE3, "rect_fast.vs.dxbc hash: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::RECT_FAST_DXBC_FS_BLAKE3, "rect_fast.fs.dxbc hash: {STALE}");
+        assert!(dxbc_chunks_match(&fast_vs, archived[0]), "rect_fast.vs.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(&fast_fs, archived[1]), "rect_fast.fs.dxbc: {STALE}");
     }
 
     let start = logged_here().len();
@@ -352,7 +362,8 @@ fn pass_dxbc_is_fresh() {
         fxc(&stage(&logged[start..], "fs_blur_atlas"), "fs_blur_atlas", "ps_5_1"),
     );
     assert!(!ba_vs.is_empty() && !ba_fs.is_empty(), "FXC produced empty bytecode for blur_atlas");
-    if super::BLUR_ATLAS[0].is_empty() && super::BLUR_ATLAS[1].is_empty() {
+    let archived = super::blur_atlas_blobs().unwrap_or([&[]; 2]);
+    if archived[0].is_empty() && archived[1].is_empty() {
         assert!(!super::BLUR_ATLAS_FRESH, "absent blur_atlas DXBC must not be marked fresh");
         assert!(
             super::blur_atlas(&gpu.device, crate::render::fx_wgsl::blur_atlas(), |_| ()).is_none(),
@@ -362,17 +373,18 @@ fn pass_dxbc_is_fresh() {
         assert!(super::BLUR_ATLAS_FRESH, "blur_atlas: {STALE}");
         assert_eq!(wgsl_hash(crate::render::fx_wgsl::blur_atlas()), super::BLUR_ATLAS_DXBC_WGSL_BLAKE3, "blur_atlas WGSL: {STALE}");
         assert_eq!(crate::render::blur_atlas_abi_hash(), super::BLUR_ATLAS_DXBC_ABI_FNV64, "blur_atlas ABI: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&ba_vs).to_hex().as_str(), super::BLUR_ATLAS_DXBC_VS_BLAKE3, "blur_atlas.vs.dxbc hash: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&ba_fs).to_hex().as_str(), super::BLUR_ATLAS_DXBC_FS_BLAKE3, "blur_atlas.fs.dxbc hash: {STALE}");
-        assert!(ba_vs == super::BLUR_ATLAS[0], "blur_atlas.vs.dxbc: {STALE}");
-        assert!(ba_fs == super::BLUR_ATLAS[1], "blur_atlas.fs.dxbc: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::BLUR_ATLAS_DXBC_VS_BLAKE3, "blur_atlas.vs.dxbc hash: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::BLUR_ATLAS_DXBC_FS_BLAKE3, "blur_atlas.fs.dxbc hash: {STALE}");
+        assert!(dxbc_chunks_match(&ba_vs, archived[0]), "blur_atlas.vs.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(&ba_fs, archived[1]), "blur_atlas.fs.dxbc: {STALE}");
     }
     let (bac_vs, bac_fs) = (
         fxc(&stage(&logged[start..], "vs_blur_atlas_composite"), "vs_blur_atlas_composite", "vs_5_1"),
         fxc(&stage(&logged[start..], "fs_blur_atlas_composite"), "fs_blur_atlas_composite", "ps_5_1"),
     );
     assert!(!bac_vs.is_empty() && !bac_fs.is_empty(), "FXC produced empty bytecode for blur_atlas_composite");
-    if super::BLUR_ATLAS_COMPOSITE[0].is_empty() && super::BLUR_ATLAS_COMPOSITE[1].is_empty() {
+    let archived = super::blur_atlas_composite_blobs().unwrap_or([&[]; 2]);
+    if archived[0].is_empty() && archived[1].is_empty() {
         assert!(!super::BLUR_ATLAS_COMPOSITE_FRESH, "absent blur_atlas_composite DXBC must not be marked fresh");
         assert!(
             super::blur_atlas_composite(&gpu.device, crate::render::fx_wgsl::blur_atlas_composite(), |_| ()).is_none(),
@@ -382,10 +394,10 @@ fn pass_dxbc_is_fresh() {
         assert!(super::BLUR_ATLAS_COMPOSITE_FRESH, "blur_atlas_composite: {STALE}");
         assert_eq!(wgsl_hash(crate::render::fx_wgsl::blur_atlas_composite()), super::BLUR_ATLAS_COMPOSITE_DXBC_WGSL_BLAKE3, "blur_atlas_composite WGSL: {STALE}");
         assert_eq!(windfoil_abi, super::BLUR_ATLAS_COMPOSITE_DXBC_ABI_FNV64, "blur_atlas_composite ABI: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&bac_vs).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3, "blur_atlas_composite.vs.dxbc hash: {STALE}");
-        assert_eq!(rune_core::blake3::hash(&bac_fs).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3, "blur_atlas_composite.fs.dxbc hash: {STALE}");
-        assert!(bac_vs == super::BLUR_ATLAS_COMPOSITE[0], "blur_atlas_composite.vs.dxbc: {STALE}");
-        assert!(bac_fs == super::BLUR_ATLAS_COMPOSITE[1], "blur_atlas_composite.fs.dxbc: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_VS_BLAKE3, "blur_atlas_composite.vs.dxbc hash: {STALE}");
+        assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::BLUR_ATLAS_COMPOSITE_DXBC_FS_BLAKE3, "blur_atlas_composite.fs.dxbc hash: {STALE}");
+        assert!(dxbc_chunks_match(&bac_vs, archived[0]), "blur_atlas_composite.vs.dxbc: {STALE}");
+        assert!(dxbc_chunks_match(&bac_fs, archived[1]), "blur_atlas_composite.fs.dxbc: {STALE}");
     }
 
     if gpu.device.features().contains(rune_gpu::Features::DUAL_SOURCE_BLENDING) {
@@ -397,7 +409,8 @@ fn pass_dxbc_is_fresh() {
             fxc(&stage(&logged[start..], "fs_glyph_compact_lcd"), "fs_glyph_compact_lcd", "ps_5_1"),
         );
         assert!(!lcd_vs.is_empty() && !lcd_fs.is_empty(), "FXC produced empty bytecode for glyph_compact_lcd");
-        if super::GLYPH_COMPACT_LCD[0].is_empty() && super::GLYPH_COMPACT_LCD[1].is_empty() {
+        let archived = super::glyph_compact_lcd_blobs().unwrap_or([&[]; 2]);
+        if archived[0].is_empty() && archived[1].is_empty() {
             assert!(!super::GLYPH_COMPACT_LCD_FRESH, "absent glyph_compact_lcd DXBC must not be marked fresh");
             assert!(
                 super::glyph_compact_lcd(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd(), |_| ()).is_none(),
@@ -407,10 +420,10 @@ fn pass_dxbc_is_fresh() {
             assert!(super::GLYPH_COMPACT_LCD_FRESH, "glyph_compact_lcd: {STALE}");
             assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_compact_lcd()), super::GLYPH_COMPACT_LCD_DXBC_WGSL_BLAKE3, "glyph_compact_lcd WGSL: {STALE}");
             assert_eq!(crate::render::glyph_compact_abi_hash(), super::GLYPH_COMPACT_LCD_DXBC_ABI_FNV64, "glyph_compact_lcd ABI: {STALE}");
-            assert_eq!(rune_core::blake3::hash(&lcd_vs).to_hex().as_str(), super::GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3, "glyph_compact_lcd.vs.dxbc hash: {STALE}");
-            assert_eq!(rune_core::blake3::hash(&lcd_fs).to_hex().as_str(), super::GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3, "glyph_compact_lcd.fs.dxbc hash: {STALE}");
-            assert!(lcd_vs == super::GLYPH_COMPACT_LCD[0], "glyph_compact_lcd.vs.dxbc: {STALE}");
-            assert!(lcd_fs == super::GLYPH_COMPACT_LCD[1], "glyph_compact_lcd.fs.dxbc: {STALE}");
+            assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::GLYPH_COMPACT_LCD_DXBC_VS_BLAKE3, "glyph_compact_lcd.vs.dxbc hash: {STALE}");
+            assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::GLYPH_COMPACT_LCD_DXBC_FS_BLAKE3, "glyph_compact_lcd.fs.dxbc hash: {STALE}");
+            assert!(dxbc_chunks_match(&lcd_vs, archived[0]), "glyph_compact_lcd.vs.dxbc: {STALE}");
+            assert!(dxbc_chunks_match(&lcd_fs, archived[1]), "glyph_compact_lcd.fs.dxbc: {STALE}");
         }
 
         let start = logged_here().len();
@@ -421,7 +434,8 @@ fn pass_dxbc_is_fresh() {
             fxc(&stage(&logged[start..], "fs_glyph_lcd_atlas"), "fs_glyph_lcd_atlas", "ps_5_1"),
         );
         assert!(!atlas_vs.is_empty() && !atlas_fs.is_empty(), "FXC produced empty bytecode for glyph_lcd_atlas");
-        if super::GLYPH_LCD_ATLAS[0].is_empty() && super::GLYPH_LCD_ATLAS[1].is_empty() {
+        let archived = super::glyph_lcd_atlas_blobs().unwrap_or([&[]; 2]);
+        if archived[0].is_empty() && archived[1].is_empty() {
             assert!(!super::GLYPH_LCD_ATLAS_FRESH, "absent glyph_lcd_atlas DXBC must not be marked fresh");
             assert!(
                 super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ()).is_none(),
@@ -431,10 +445,10 @@ fn pass_dxbc_is_fresh() {
             assert!(super::GLYPH_LCD_ATLAS_FRESH, "glyph_lcd_atlas: {STALE}");
             assert_eq!(wgsl_hash(crate::render::uber_wgsl::glyph_lcd_atlas()), super::GLYPH_LCD_ATLAS_DXBC_WGSL_BLAKE3, "glyph_lcd_atlas WGSL: {STALE}");
             assert_eq!(crate::render::variant::windfoil_abi_hash(), super::GLYPH_LCD_ATLAS_DXBC_ABI_FNV64, "glyph_lcd_atlas ABI: {STALE}");
-            assert_eq!(rune_core::blake3::hash(&atlas_vs).to_hex().as_str(), super::GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3, "glyph_lcd_atlas.vs.dxbc hash: {STALE}");
-            assert_eq!(rune_core::blake3::hash(&atlas_fs).to_hex().as_str(), super::GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3, "glyph_lcd_atlas.fs.dxbc hash: {STALE}");
-            assert!(atlas_vs == super::GLYPH_LCD_ATLAS[0], "glyph_lcd_atlas.vs.dxbc: {STALE}");
-            assert!(atlas_fs == super::GLYPH_LCD_ATLAS[1], "glyph_lcd_atlas.fs.dxbc: {STALE}");
+            assert_eq!(rune_core::blake3::hash(archived[0]).to_hex().as_str(), super::GLYPH_LCD_ATLAS_DXBC_VS_BLAKE3, "glyph_lcd_atlas.vs.dxbc hash: {STALE}");
+            assert_eq!(rune_core::blake3::hash(archived[1]).to_hex().as_str(), super::GLYPH_LCD_ATLAS_DXBC_FS_BLAKE3, "glyph_lcd_atlas.fs.dxbc hash: {STALE}");
+            assert!(dxbc_chunks_match(&atlas_vs, archived[0]), "glyph_lcd_atlas.vs.dxbc: {STALE}");
+            assert!(dxbc_chunks_match(&atlas_fs, archived[1]), "glyph_lcd_atlas.fs.dxbc: {STALE}");
         }
 
     }
@@ -464,10 +478,10 @@ pub(super) fn verify_paired_dxbc(spec: PairedDxbcExpect<'_>, make: impl FnOnce()
     assert!(spec.fresh, "{}: {STALE}", spec.name);
     assert_eq!(wgsl_hash(spec.wgsl), spec.rec_wgsl, "{} WGSL: {STALE}", spec.name);
     assert_eq!(spec.abi_now, spec.rec_abi, "{} ABI: {STALE}", spec.name);
-    assert_eq!(rune_core::blake3::hash(&vs).to_hex().as_str(), spec.rec_vs, "{}.vs.dxbc hash: {STALE}", spec.name);
-    assert_eq!(rune_core::blake3::hash(&fs).to_hex().as_str(), spec.rec_fs, "{}.fs.dxbc hash: {STALE}", spec.name);
-    assert!(vs == spec.blobs[0], "{}.vs.dxbc: {STALE}", spec.name);
-    assert!(fs == spec.blobs[1], "{}.fs.dxbc: {STALE}", spec.name);
+    assert_eq!(rune_core::blake3::hash(spec.blobs[0]).to_hex().as_str(), spec.rec_vs, "{}.vs.dxbc hash: {STALE}", spec.name);
+    assert_eq!(rune_core::blake3::hash(spec.blobs[1]).to_hex().as_str(), spec.rec_fs, "{}.fs.dxbc hash: {STALE}", spec.name);
+    assert!(dxbc_chunks_match(&vs, spec.blobs[0]), "{}.vs.dxbc: {STALE}", spec.name);
+    assert!(dxbc_chunks_match(&fs, spec.blobs[1]), "{}.fs.dxbc: {STALE}", spec.name);
 }
 
 #[test]
@@ -485,7 +499,7 @@ fn fast_pass_dxbc_is_fresh() {
             fs_entry: "fs_glyph_compact_unfaded",
             wgsl: crate::render::uber_wgsl::glyph_compact_unfaded(),
             abi_now: compact_abi,
-            blobs: super::GLYPH_COMPACT_UNFADED,
+            blobs: super::glyph_compact_unfaded_blobs().unwrap_or([&[]; 2]),
             fresh: super::GLYPH_COMPACT_UNFADED_FRESH,
             rec_wgsl: super::GLYPH_COMPACT_UNFADED_DXBC_WGSL_BLAKE3,
             rec_vs: super::GLYPH_COMPACT_UNFADED_DXBC_VS_BLAKE3,
@@ -501,7 +515,7 @@ fn fast_pass_dxbc_is_fresh() {
             fs_entry: "fs_glyph_compact_lcd_gray",
             wgsl: crate::render::uber_wgsl::glyph_compact(),
             abi_now: compact_abi,
-            blobs: super::GLYPH_COMPACT_LCD_GRAY,
+            blobs: super::glyph_compact_lcd_gray_blobs().unwrap_or([&[]; 2]),
             fresh: super::GLYPH_COMPACT_LCD_GRAY_FRESH,
             rec_wgsl: super::GLYPH_COMPACT_LCD_GRAY_DXBC_WGSL_BLAKE3,
             rec_vs: super::GLYPH_COMPACT_LCD_GRAY_DXBC_VS_BLAKE3,
@@ -517,7 +531,7 @@ fn fast_pass_dxbc_is_fresh() {
             fs_entry: "fs",
             wgsl: crate::render::variant::image_fast_wgsl(),
             abi_now: windfoil_abi,
-            blobs: super::IMAGE_FAST,
+            blobs: super::image_fast_blobs().unwrap_or([&[]; 2]),
             fresh: super::IMAGE_FAST_FRESH,
             rec_wgsl: super::IMAGE_FAST_DXBC_WGSL_BLAKE3,
             rec_vs: super::IMAGE_FAST_DXBC_VS_BLAKE3,
@@ -534,7 +548,7 @@ fn fast_pass_dxbc_is_fresh() {
             fs_entry: "fs",
             wgsl: &filter_wgsl,
             abi_now: crate::render::backdrop_filter_composite_abi_hash(),
-            blobs: super::BACKDROP_FILTER_COMPOSITE,
+            blobs: super::backdrop_filter_composite_blobs().unwrap_or([&[]; 2]),
             fresh: super::BACKDROP_FILTER_COMPOSITE_FRESH,
             rec_wgsl: super::BACKDROP_FILTER_COMPOSITE_DXBC_WGSL_BLAKE3,
             rec_vs: super::BACKDROP_FILTER_COMPOSITE_DXBC_VS_BLAKE3,
@@ -551,7 +565,7 @@ fn fast_pass_dxbc_is_fresh() {
                 fs_entry: "fs_glyph_compact_lcd_unfaded",
                 wgsl: crate::render::uber_wgsl::glyph_compact_lcd_unfaded(),
                 abi_now: compact_abi,
-                blobs: super::GLYPH_COMPACT_LCD_UNFADED,
+                blobs: super::glyph_compact_lcd_unfaded_blobs().unwrap_or([&[]; 2]),
                 fresh: super::GLYPH_COMPACT_LCD_UNFADED_FRESH,
                 rec_wgsl: super::GLYPH_COMPACT_LCD_UNFADED_DXBC_WGSL_BLAKE3,
                 rec_vs: super::GLYPH_COMPACT_LCD_UNFADED_DXBC_VS_BLAKE3,
@@ -578,8 +592,8 @@ fn video_dxbc_is_fresh() {
     crate::native_surface::SurfaceRenderer::compile_wgsl_now(&gpu.device, rune_gpu::TextureFormat::Bgra8Unorm);
     let logged = logged_here();
     let (vs, fs) = (fxc(&stage(&logged[start..], "vs"), "vs", "vs_5_1"), fxc(&stage(&logged[start..], "fs"), "fs", "ps_5_1"));
-    assert!(vs == std::fs::read(format!("{media}/shaders/dxbc/video.vs.dxbc")).unwrap(), "video.vs.dxbc: {STALE}");
-    assert!(fs == std::fs::read(format!("{media}/shaders/dxbc/video.fs.dxbc")).unwrap(), "video.fs.dxbc: {STALE}");
+    assert!(rune_gpu::lookup_builtin_dxbc(&wgsl, "vs").is_some_and(|b| dxbc_chunks_match(&vs, b)), "video.vs.dxbc: {STALE}");
+    assert!(rune_gpu::lookup_builtin_dxbc(&wgsl, "fs").is_some_and(|b| dxbc_chunks_match(&fs, b)), "video.fs.dxbc: {STALE}");
 }
 
 /// A DX12 device loads every precompiled shader (general uber, pinned kinds and built-in passes),
@@ -610,7 +624,7 @@ fn renderers_load_the_precompiled_uber_shader() {
     assert!(super::layer_blur(&gpu.device, crate::render::layer_blur::WGSL, |_| ()).is_some(), "layer blur loads");
     assert!(super::backdrop_blur(&gpu.device, crate::render::backdrop_blur::BLUR_WGSL, |_| ()).is_some(), "backdrop blur loads");
     assert!(super::backdrop_composite(&gpu.device, &crate::render::backdrop_blur::composite_wgsl()).is_some(), "backdrop composite loads");
-    if super::GLYPH_COMPACT[0].is_empty() && super::GLYPH_COMPACT[1].is_empty() {
+    if super::glyph_compact_blobs().is_none() {
         assert!(!super::GLYPH_COMPACT_FRESH, "absent glyph_compact must not be fresh");
         assert!(
             super::glyph_compact(&gpu.device, crate::render::uber_wgsl::glyph_compact(), |_| ()).is_none(),
@@ -630,7 +644,7 @@ fn renderers_load_the_precompiled_uber_shader() {
         })
         .is_none()
     );
-    if super::RECT_OPAQUE[0].is_empty() && super::RECT_OPAQUE[1].is_empty() {
+    if super::rect_opaque_blobs().is_none() {
         assert!(!super::RECT_OPAQUE_FRESH, "absent rect_opaque must not be fresh");
         assert!(
             super::rect_opaque(&gpu.device, crate::render::variant::rect_opaque_wgsl(), |_| ()).is_none(),
@@ -643,7 +657,7 @@ fn renderers_load_the_precompiled_uber_shader() {
             "rect_opaque loads",
         );
     }
-    if super::RECT_FAST[0].is_empty() && super::RECT_FAST[1].is_empty() {
+    if super::rect_fast_blobs().is_none() {
         assert!(!super::RECT_FAST_FRESH, "absent rect_fast must not be fresh");
         assert!(
             super::rect_fast(&gpu.device, crate::render::variant::rect_fast_wgsl(), |_| ()).is_none(),
@@ -656,7 +670,7 @@ fn renderers_load_the_precompiled_uber_shader() {
             "rect_fast loads",
         );
     }
-    if super::GLYPH_COMPACT_LCD[0].is_empty() && super::GLYPH_COMPACT_LCD[1].is_empty() {
+    if super::glyph_compact_lcd_blobs().is_none() {
         assert!(!super::GLYPH_COMPACT_LCD_FRESH, "absent glyph_compact_lcd must not be fresh");
         assert!(
             super::glyph_compact_lcd(&gpu.device, crate::render::uber_wgsl::glyph_compact_lcd(), |_| ()).is_none(),
@@ -669,7 +683,7 @@ fn renderers_load_the_precompiled_uber_shader() {
             "compact LCD glyph loads",
         );
     }
-    if super::GLYPH_LCD_ATLAS[0].is_empty() && super::GLYPH_LCD_ATLAS[1].is_empty() {
+    if super::glyph_lcd_atlas_blobs().is_none() {
         assert!(!super::GLYPH_LCD_ATLAS_FRESH, "absent glyph_lcd_atlas must not be fresh");
         assert!(
             super::glyph_lcd_atlas(&gpu.device, crate::render::uber_wgsl::glyph_lcd_atlas(), |_| ()).is_none(),
@@ -733,7 +747,7 @@ fn layer_effect_dxbc_is_fresh() {
             fs_entry: "fs",
             wgsl: &crate::render::affine_layer_wgsl(),
             abi_now: crate::render::variant::windfoil_abi_hash(),
-            blobs: super::AFFINE,
+            blobs: super::affine_blobs().unwrap_or([&[]; 2]),
             fresh: super::AFFINE_FRESH,
             rec_wgsl: super::AFFINE_DXBC_WGSL_BLAKE3,
             rec_vs: super::AFFINE_DXBC_VS_BLAKE3,
@@ -749,7 +763,7 @@ fn layer_effect_dxbc_is_fresh() {
             fs_entry: "fs",
             wgsl: &crate::render::layer_mask_wgsl(),
             abi_now: crate::render::layer_mask_abi_hash(),
-            blobs: super::LAYER_MASK,
+            blobs: super::layer_mask_blobs().unwrap_or([&[]; 2]),
             fresh: super::LAYER_MASK_FRESH,
             rec_wgsl: super::LAYER_MASK_DXBC_WGSL_BLAKE3,
             rec_vs: super::LAYER_MASK_DXBC_VS_BLAKE3,
@@ -765,7 +779,7 @@ fn layer_effect_dxbc_is_fresh() {
             fs_entry: "fs",
             wgsl: &crate::render::scroll_fade_blur_pass1_wgsl(),
             abi_now: crate::render::scroll_fade_blur_pass1_abi_hash(),
-            blobs: super::SCROLL_FADE_BLUR_PASS1,
+            blobs: super::scroll_fade_blur_pass1_blobs().unwrap_or([&[]; 2]),
             fresh: super::SCROLL_FADE_BLUR_PASS1_FRESH,
             rec_wgsl: super::SCROLL_FADE_BLUR_PASS1_DXBC_WGSL_BLAKE3,
             rec_vs: super::SCROLL_FADE_BLUR_PASS1_DXBC_VS_BLAKE3,
@@ -781,7 +795,7 @@ fn layer_effect_dxbc_is_fresh() {
             fs_entry: "fs",
             wgsl: &crate::render::scroll_fade_blur_composite_wgsl(),
             abi_now: crate::render::scroll_fade_blur_composite_abi_hash(),
-            blobs: super::SCROLL_FADE_BLUR_COMPOSITE,
+            blobs: super::scroll_fade_blur_composite_blobs().unwrap_or([&[]; 2]),
             fresh: super::SCROLL_FADE_BLUR_COMPOSITE_FRESH,
             rec_wgsl: super::SCROLL_FADE_BLUR_COMPOSITE_DXBC_WGSL_BLAKE3,
             rec_vs: super::SCROLL_FADE_BLUR_COMPOSITE_DXBC_VS_BLAKE3,
