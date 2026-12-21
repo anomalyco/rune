@@ -238,6 +238,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
                 "fn follow_keeps_repaint_loop_cold(",
                 "fn edge_scroll_repaint_cold(",
                 "fn finish_motion_wakes_cold(",
+                "fn recommit_after_scroll_reads_cold(",
             ][..],
         ),
         (

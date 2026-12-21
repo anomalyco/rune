@@ -166,6 +166,7 @@ impl RuntimeCore {
         };
         self.frame.set_poll_capped(false);
         self.frame.visible_rows_followups = 0;
+        self.commit.layout_seen.scroll_read_recommitted = false;
         let mut frame_had_input = self.frame.queue.has_input();
         if !polled && app.has_poll() {
             self.poll_frame_staged(app, &mut tx, frame_had_input, &mut ran, &mut ran_shared, &mut why);

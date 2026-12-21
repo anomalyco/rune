@@ -454,6 +454,7 @@ impl RuntimeCore {
         if !scroll_tell_followup && !self.scroll_tell_pending() {
             self.scroll.tell_followups = 0;
         }
+        if !self.commit.layout_seen.is_empty() && self.scroll_moved_for_layout_reads(scroll_anim, scroll_clamped, snap_moved) { self.recommit_after_scroll_reads_cold(app, completions_queued, &mut sources, &mut waits, &mut animating); }
         let materialized_scroll = self.materialize_eager_scroll_culls();
         let wrapped_text = self.wrap_presented_text();
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());

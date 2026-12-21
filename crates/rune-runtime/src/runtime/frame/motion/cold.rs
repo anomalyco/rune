@@ -229,4 +229,91 @@ impl RuntimeCore {
             self.wake_for_scroll_hold(scroll_hold_wake);
         }
     }
+
+    /// Whether any viewport scrolled during this frame, including final settling ticks (where
+    /// `scroll_anim` just dropped to `false`) and instant `finish_scroll_requests` jumps.
+    /// When an outer frame ID is active, skips re-checking layout reads on later non-scroll
+    /// frames even while `frame_scroll_motion` remains latched.
+    #[inline]
+    pub(super) fn scroll_moved_for_layout_reads(
+        &self,
+        scroll_anim: bool,
+        scroll_clamped: bool,
+        snap_moved: bool,
+    ) -> bool {
+        if scroll_anim || scroll_clamped || snap_moved {
+            return true;
+        }
+        let frame_id = self.frame.last_outer_frame_id();
+        if frame_id != 0 && self.scroll.scroll_motion_frame == frame_id {
+            return true;
+        }
+        self.scroll
+            .scrolls
+            .values()
+            .any(|st| st.user_direct || (frame_id == 0 && st.frame_scroll_motion))
+    }
+
+    /// Re-commits at most once per frame when post-commit scroll motion crossed a layout-read
+    /// threshold (such as a quantized `window_layout_with` band), before `paint::build` runs.
+    /// Uses an unprompted commit so swapped band content snaps without enter/exit transitions
+    /// while leaving unrelated active streaming growth and `fold_glide` springs intact.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn recommit_after_scroll_reads_cold(
+        &mut self,
+        app: &mut dyn AppDriver,
+        completions_queued: bool,
+        sources: &mut u16,
+        waits: &mut Option<f64>,
+        animating: &mut bool,
+    ) {
+        if self.commit.layout_seen.scroll_read_recommitted {
+            return;
+        }
+        let frame_id = self.frame.last_outer_frame_id();
+        if !self.layout_feedback_open()
+            && frame_id != 0
+            && self.scroll.scroll_motion_frame == frame_id
+        {
+            self.commit
+                .step_feedback(crate::runtime::layout_read::FeedbackEvent::Reopened);
+        }
+        if !self.layout_reads_moved() {
+            return;
+        }
+        self.commit.layout_seen.scroll_read_recommitted = true;
+        self.count_layout_echo(true, false);
+        let follow_tx = Tx {
+            commit: if self.settled {
+                crate::el::Commit::SettleKeepScroll
+            } else {
+                crate::el::Commit::Unprompted
+            },
+            unprompted: true,
+            preserve_scroll_slack: true,
+            ..Tx::default()
+        };
+        let state_unchanged = !self.commit.dirty
+            && !self.commit.state_dirty
+            && !self.commit.relayout
+            && !self.scroll_tell_pending()
+            && self.commit.commits > 0;
+        self.commit.dirty = false;
+        self.commit.set_read_moved(true);
+        self.commit.set_state_unchanged(state_unchanged);
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
+        self.apply_keeps(app);
+        self.step_scroll(0.0);
+        if std::mem::take(&mut self.scroll.clamp_pending)
+            && !self.commit.virtuals.is_empty()
+            && self.virtual_viewport_uncovered()
+        {
+            self.commit_uncovered_virtual_scroll_cold(app);
+        }
+        self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+        hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        self.commit.sync_scene_gauge(&self.scene);
+    }
 }

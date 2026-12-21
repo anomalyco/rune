@@ -90,6 +90,8 @@ impl RetentionPhase {
     /// Whether `rects` are the last launch's, for the first view (`layout_seed`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub seeded: super::layout_seed::Seeded,
+    /// Guards post-motion layout-read re-commits to at most one per `frame_step`.
+    #[doc(hidden)] pub scroll_read_recommitted: bool,
 }
 
 impl LayoutSeen {
