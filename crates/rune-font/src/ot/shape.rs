@@ -1,10 +1,10 @@
 use alloc::vec::Vec;
 use core::cell::{Cell, OnceCell};
 
-use crate::be::{F2Dot14, Tag, round_f32_to_i32, tags, try_reserve};
+use crate::be::{F2Dot14, Tag, tags, try_reserve};
 use crate::cmap::Cmap;
 use crate::error::FontError;
-use crate::glyf::{GlyphScratch, apply_gvar_glyph_advances};
+use crate::glyf::GlyphScratch;
 use crate::latin::ShapedGlyph;
 #[cfg(feature = "aat")]
 use crate::ot::aat::AatPlan;
@@ -12,25 +12,25 @@ use crate::ot::buffer::{
     BufferClusterLevel, LazyContext, enforce_monotone_clusters, flip_rtl_to_native_ltr,
     is_non_decreasing_clusters, merge_grapheme_clusters, populate_glyphs, vec_bytes,
 };
-use crate::ot::complex::{self, ComplexShaper, collect_staged_lookups, glyph_mask};
+use crate::ot::complex::ComplexShaper;
 use crate::ot::context::{BufEdit, OuterContext};
-use crate::ot::fallback::position_marks_fallback;
-use crate::ot::features::{
-    Feature, RangedPlan, TAG_DNOM, TAG_FRAC, TAG_NUMR, TAG_RAND, TAG_RVRN, globals_match,
-    is_kern_enabled_at,
-};
+use crate::ot::features::{Feature, RangedPlan, TAG_RAND, TAG_RVRN, globals_match};
 use crate::ot::gdef::Gdef;
-use crate::ot::gsub::{MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS};
+use crate::ot::gsub::{
+    Gsub, MAX_GSUB_EXPANSION_BASE, MAX_GSUB_EXPANSION_FACTOR, MAX_LOOKUP_OPS,
+};
 use crate::ot::lang::{LangTags, Language};
-use crate::ot::layout::{GlyphInfo, LookupEntry, resolve_feature_value};
+use crate::ot::layout::{GlyphInfo, LookupEntry};
 use crate::ot::normalize::{
     hide_default_ignorables, mark_hidden_default_ignorables, normalize_missing_glyphs,
-    resolve_script_tag, zero_width_default_ignorables,
+    zero_width_default_ignorables,
 };
 use crate::ot::shaper::{Shaper, ShaperData, ShaperInstance, TableView};
 use crate::ot::value::resolve_attachments;
 use crate::sfnt::FontRef;
 use crate::var::has_non_zero_coords;
+
+mod cold;
 
 /// Default horizontal OpenType features enabled automatically during shaping unless overridden.
 ///
@@ -279,17 +279,12 @@ impl ShapePlan {
         features: &[FeatureSetting],
         coords: &[F2Dot14],
     ) -> Result<Self, FontError> {
-        Self::compile(
-            font,
-            None,
-            script,
-            language.as_slice(),
-            direction,
-            features,
-            &[],
-            coords,
-            None,
-            None,
+        cold::compile_plan(
+            TableView::new(font, None),
+            cold::PlanSpec {
+                script, languages: language.as_slice(), direction, globals: features,
+                raw_features: &[], coords, gsub_var: None, gpos_var: None,
+            },
         )
     }
 
@@ -316,122 +311,14 @@ impl ShapePlan {
         let gpos_var = shaper
             .instance()
             .map(ShaperInstance::gpos_feature_variations_index);
-        Self::compile(
-            shaper.font(),
-            Some(shaper.data()),
-            script.unwrap_or(tags::DFLT),
-            lang_tags.as_slice(),
-            direction,
-            &globals,
-            features,
-            shaper.coords(),
-            gsub_var,
-            gpos_var,
+        cold::compile_plan(
+            TableView::new(shaper.font(), Some(shaper.data())),
+            cold::PlanSpec {
+                script: script.unwrap_or(tags::DFLT), languages: lang_tags.as_slice(), direction,
+                globals: &globals, raw_features: features, coords: shaper.coords(), gsub_var,
+                gpos_var,
+            },
         )
-    }
-
-    fn compile(
-        font: &FontRef<'_>,
-        tables: Option<&ShaperData>,
-        script: Tag,
-        languages: &[Tag],
-        direction: Direction,
-        globals: &[FeatureSetting],
-        raw_features: &[Feature],
-        coords: &[F2Dot14],
-        gsub_var: Option<Option<u32>>,
-        gpos_var: Option<Option<u32>>,
-    ) -> Result<Self, FontError> {
-        let tv = TableView::new(font, tables);
-        let is_rtl = direction.is_rtl();
-        let gsub = tv.gsub()?;
-        let gpos = tv.gpos()?;
-        let script = resolve_script_tag(gsub.as_ref(), gpos.as_ref(), script);
-        let mut complex = ComplexShaper::from_script(script);
-        // Match HarfBuzz `ot/shaper/mod.rs`: fall back to the default shaper when USE's `GSUB`
-        // table resolves only to `DFLT`.
-        if complex == ComplexShaper::Use
-            && let Some(gsub) = gsub.as_ref()
-            && !gsub.layout.has_script(script)
-            && gsub.layout.has_script(tags::DFLT)
-        {
-            complex = ComplexShaper::Default;
-        }
-        let enable_auto_frac = !globals
-            .iter()
-            .any(|f| matches!(f.tag, TAG_FRAC | TAG_NUMR | TAG_DNOM));
-        let ranged = RangedPlan::build(raw_features, is_rtl, enable_auto_frac)?;
-        #[cfg(feature = "aat")]
-        let aat = AatPlan::compile(tv, gsub.is_some(), globals, raw_features, &ranged)?;
-        #[cfg(feature = "aat")]
-        let (use_morx, use_kerx) = (aat.use_morx, aat.use_kerx);
-        #[cfg(not(feature = "aat"))]
-        let (use_morx, use_kerx) = (false, false);
-        let mut gsub_lookups = Vec::new();
-        if !use_morx && let Some(gsub) = gsub {
-            if complex == ComplexShaper::Default {
-                gsub.layout.collect_lookups(
-                    script, languages, is_rtl, globals, &ranged, gsub_var, coords,
-                    &mut gsub_lookups,
-                )?;
-            } else {
-                collect_staged_lookups(
-                    &gsub.layout, complex, false, script, languages, is_rtl, globals, &ranged,
-                    gsub_var, coords, &mut gsub_lookups,
-                )?;
-            }
-        }
-        let mut gpos_lookups = Vec::new();
-        let has_gpos_kern = if !use_kerx && let Some(gpos) = gpos {
-            if complex == ComplexShaper::Default {
-                gpos.layout.collect_lookups(
-                    script, languages, is_rtl, globals, &ranged, gpos_var, coords,
-                    &mut gpos_lookups,
-                )?
-            } else {
-                collect_staged_lookups(
-                    &gpos.layout, complex, true, script, languages, is_rtl, globals, &ranged,
-                    gpos_var, coords, &mut gpos_lookups,
-                )?
-            }
-        } else {
-            false
-        };
-        let has_rphf = matches!(complex, ComplexShaper::Indic { .. } | ComplexShaper::Use)
-            && gsub_lookups
-                .iter()
-                .any(|e| (e.mask & glyph_mask::RPHF) != 0);
-        let has_thai_ot = matches!(complex, ComplexShaper::ThaiLao { is_lao: false })
-            && complex::thai_lao::has_ot_shaping(
-                gsub.as_ref(),
-                gpos.as_ref(),
-                script,
-                languages.first().copied(),
-                globals,
-                coords,
-            );
-        let kern_enabled = resolve_feature_value(tags::KERN, false, is_rtl, globals) != 0;
-        let use_legacy_kern = (kern_enabled || ranged.is_ranged_tag(tags::KERN))
-            && !has_gpos_kern
-            && !use_kerx
-            && tv.has_kern();
-        let mut global_features = Vec::new();
-        try_reserve(&mut global_features, globals.len())?;
-        global_features.extend_from_slice(globals);
-        let active_gsub = gsub.filter(|_| !use_morx);
-        let active_gpos = gpos.filter(|_| !use_kerx);
-        let gsub_digests = super::digest::TableDigests::build_gsub(active_gsub, tv, &mut gsub_lookups)?;
-        let gpos_digests = super::digest::TableDigests::build_gpos(active_gpos, tv, &mut gpos_lookups)?;
-        let (gsub_sig, gpos_sig) = (gsub_digests.sig().or_else(|| active_gsub.and_then(|_| tv.data?.gsub_sig)), gpos_digests.sig().or_else(|| active_gpos.and_then(|_| tv.data?.gpos_sig)));
-        Ok(Self {
-            script, direction, complex, has_rphf, has_thai_ot,
-            gsub_digests, gsub_sig, gsub_lig_luts: OnceCell::new(),
-            gpos_digests, gpos_sig, gpos_pair_luts: OnceCell::new(), pair_lut_seen: Cell::new(0),
-            gsub_lookups, gpos_lookups, global_features, ranged,
-            #[cfg(feature = "aat")]
-            aat,
-            kern_enabled, use_legacy_kern,
-        })
     }
 
     /// True when `script`, `direction`, and compiled global `features` match this plan (matching
@@ -611,16 +498,36 @@ impl ShapePlan {
         self.shape_slots(tv, &cmap, coords, cluster_level, outer, features, point_size, buf)
     }
 
+    fn resolve_lig_luts(
+        &self, tv: TableView<'_>, gsub: Option<Gsub<'_>>, glyph_len: usize,
+    ) -> Result<Option<&super::gsub_lig::GsubLigLuts>, FontError> {
+        Ok(lazy_lut(
+            &self.gsub_lig_luts, glyph_len >= 2 && gsub.is_some(),
+            tv.data.and_then(|d| d.gsub_sig), self.gsub_sig,
+            |s| super::gsub_lig::GsubLigLuts::build(gsub, tv, Some(s), &self.gsub_lookups),
+        )?.and_then(|l| l.for_view(tv)))
+    }
+
+    #[inline(never)]
+    fn run_default_gsub(
+        &self, tv: TableView<'_>, ctx: &cold::GsubCtx<'_>, gdef: Option<&Gdef<'_>>,
+        buf: &mut ShapeBuffer, budget: &mut usize,
+    ) -> Result<Option<bool>, FontError> {
+        let Some(gsub) = tv.gsub()? else { return Ok(None) };
+        let lig_luts = self.resolve_lig_luts(tv, Some(gsub), buf.glyphs.len())?;
+        let mut state = super::gsub_lig::GsubRunState::new();
+        gsub.run_stage(
+            &self.gsub_lookups, 0..=u8::MAX, ctx.has_fraction, self.gsub_digests.for_view(tv),
+            lig_luts, &mut state, gdef, ctx.ascii_luts, ctx.outer, &mut buf.glyphs,
+            &mut buf.next_lig_id, &mut buf.gsub_edits, ctx.max_len, budget,
+        )?;
+        Ok(state.cached_marks())
+    }
+
     fn shape_slots(
-        &self,
-        tv: TableView<'_>,
-        cmap: &Cmap<'_>,
-        coords: &[F2Dot14],
-        cluster_level: BufferClusterLevel,
-        outer: OuterContext<'_>,
-        features: &[Feature],
-        point_size: Option<f32>,
-        buf: &mut ShapeBuffer,
+        &self, tv: TableView<'_>, cmap: &Cmap<'_>, coords: &[F2Dot14],
+        cluster_level: BufferClusterLevel, outer: OuterContext<'_>, features: &[Feature],
+        _point_size: Option<f32>, buf: &mut ShapeBuffer,
     ) -> Result<(), FontError> {
         let target_rtl = self.direction.is_rtl();
         let hmtx = tv.hmtx()?;
@@ -644,70 +551,47 @@ impl ShapePlan {
         let has_fraction = self.ranged.apply_masks(&mut buf.glyphs, features, target_rtl, is_rtl);
 
         let input_len = buf.glyphs.len();
-        let max_len = input_len
-            .saturating_mul(MAX_GSUB_EXPANSION_FACTOR)
-            .saturating_add(MAX_GSUB_EXPANSION_BASE);
-        let mut budget = input_len
-            .saturating_mul(1024)
-            .saturating_add(MAX_LOOKUP_OPS);
+        let max_len = input_len.saturating_mul(MAX_GSUB_EXPANSION_FACTOR).saturating_add(MAX_GSUB_EXPANSION_BASE);
+        let mut budget = input_len.saturating_mul(1024).saturating_add(MAX_LOOKUP_OPS);
 
         #[cfg(feature = "aat")]
         self.aat.apply_morx(tv, is_rtl, features, input_len, max_len, &mut buf.glyphs)?;
         let ascii_luts = tv.ascii_luts();
         let cached_gdef = if !self.has_morx() {
-            complex::preprocess(
-                self.complex, self.script, cmap, outer, &mut buf.glyphs,
-                &mut buf.complex_scratch, self.has_thai_ot, max_len,
-            )?;
-            let gsub = if self.gsub_lookups.is_empty() { None } else { tv.gsub()? };
-            let lig_luts = lazy_lut(&self.gsub_lig_luts, buf.glyphs.len() >= 2 && gsub.is_some(), tv.data.and_then(|d| d.gsub_sig), self.gsub_sig, |s| super::gsub_lig::GsubLigLuts::build(gsub, tv, Some(s), &self.gsub_lookups))?.and_then(|l| l.for_view(tv));
-            complex::run_gsub(
-                self.complex, self.script, cmap, gsub, &self.gsub_lookups,
-                self.gsub_digests.for_view(tv), lig_luts, gdef.as_ref(),
-                ascii_luts, outer, has_fraction, &mut buf.glyphs, &mut buf.complex_scratch,
-                &mut buf.next_lig_id, &mut buf.gsub_edits, self.has_rphf, max_len, &mut budget,
-            )?
+            let ctx = cold::GsubCtx { cmap, ascii_luts, outer, has_fraction, max_len };
+            if self.complex != ComplexShaper::Default {
+                cold::run_complex_gsub(self, tv, &ctx, gdef.as_ref(), buf, &mut budget)?
+            } else if !self.gsub_lookups.is_empty() {
+                self.run_default_gsub(tv, &ctx, gdef.as_ref(), buf, &mut budget)?
+            } else {
+                None
+            }
         } else {
             None
         };
 
         let has_hidden_ignorables = mark_hidden_default_ignorables(cmap, &mut buf.glyphs);
-        if input_monotone {
-            enforce_monotone_clusters(&mut buf.glyphs);
-        }
+        if input_monotone { enforce_monotone_clusters(&mut buf.glyphs); }
 
-        for g in &mut buf.glyphs {
-            let base = hmtx.advance(g.gid).unwrap_or(0) as i32;
-            let delta = hvar.map_or(0, |h| round_f32_to_i32(h.advance_delta(g.gid, coords)));
-            g.x_advance = base.saturating_add(delta) as f32;
-        }
-        if varied && hvar.is_none() && tv.has_gvar_outlines() {
-            apply_gvar_glyph_advances(&tv.font, &mut buf.glyphs, coords, &mut buf.glyf_scratch)?;
-        }
-
-        let has_gpos_table = tv.has_gpos();
-        // Match HarfBuzz `ZeroWidthMarks::ByGdefEarly` for USE (`use_.rs`, `shape.rs`).
-        if !self.has_morx() && !self.has_kerx() && self.complex == ComplexShaper::Use
-            && let Some(gd) = gdef.as_ref()
-        {
-            let adjust_offsets = !has_gpos_table && !is_rtl;
+        if let Some(hvar) = hvar {
+            cold::fill_hvar_advances(hmtx, hvar, coords, &mut buf.glyphs);
+        } else {
             for g in &mut buf.glyphs {
-                if gd.is_mark(g.gid) {
-                    if adjust_offsets {
-                        g.x_offset -= g.x_advance;
-                        g.y_offset -= g.y_advance;
-                    }
-                    g.x_advance = 0.0;
-                    g.y_advance = 0.0;
-                }
+                g.x_advance = f32::from(hmtx.advance(g.gid).unwrap_or(0));
+            }
+            if varied && tv.has_gvar_outlines() {
+                cold::apply_gvar_advances(tv, coords, buf)?;
             }
         }
 
-        let mut gpos_budget = buf
-            .glyphs
-            .len()
-            .saturating_mul(1024)
-            .saturating_add(MAX_LOOKUP_OPS);
+        let has_gpos_table = tv.has_gpos();
+        if !self.has_morx() && !self.has_kerx() && self.complex == ComplexShaper::Use
+            && let Some(gd) = gdef.as_ref()
+        {
+            cold::zero_use_marks_early(gd, !has_gpos_table && !is_rtl, &mut buf.glyphs);
+        }
+
+        let mut gpos_budget = buf.glyphs.len().saturating_mul(1024).saturating_add(MAX_LOOKUP_OPS);
         if !self.gpos_lookups.is_empty() && let Some(gpos) = tv.gpos()? {
             let tv_sig = tv.data.and_then(|d| d.gpos_sig);
             let pair_on = buf.glyphs.len() >= 2 && !self.has_kerx() && (self.gpos_pair_luts.get().is_some()
@@ -722,66 +606,20 @@ impl ShapePlan {
         }
         #[cfg(feature = "aat")]
         if self.gpos_lookups.is_empty() {
-            self.aat.apply_kerx(
-                tv, coords, is_rtl, self.kern_enabled, features, &mut buf.glyphs,
-                &mut buf.glyf_scratch,
-            );
+            self.aat.apply_kerx(tv, coords, is_rtl, self.kern_enabled, features, &mut buf.glyphs, &mut buf.glyf_scratch);
         }
 
-        if self.use_legacy_kern
-            && buf.glyphs.len() >= 2
-            && let Some(kern) = tv.kern()?
-        {
-            let mut prev: Option<usize> = None;
-            for i in 0..buf.glyphs.len() {
-                if buf.glyphs[i].hidden_ignorable {
-                    continue;
-                }
-                if let Some(p) = prev
-                    && is_kern_enabled_at(
-                        self.kern_enabled,
-                        features,
-                        buf.glyphs[p].cluster as usize,
-                    )
-                    && is_kern_enabled_at(
-                        self.kern_enabled,
-                        features,
-                        buf.glyphs[i].cluster as usize,
-                    )
-                {
-                    buf.glyphs[p].x_advance +=
-                        kern.pair_value(buf.glyphs[p].gid, buf.glyphs[i].gid) as f32;
-                }
-                prev = Some(i);
-            }
+        if self.use_legacy_kern && buf.glyphs.len() >= 2 {
+            cold::apply_legacy_kern(tv, self.kern_enabled, features, &mut buf.glyphs)?;
         }
-
-        if gdef.is_none() && !has_gpos_table {
-            position_marks_fallback(
-                &tv.font, coords, is_rtl, &mut buf.glyphs, &mut buf.glyf_scratch,
-            );
-        }
-
+        if gdef.is_none() && !has_gpos_table { cold::apply_fallback_marks(tv, coords, is_rtl, buf); }
         #[cfg(feature = "aat")]
-        self.aat.apply_trak(tv, point_size, features, &mut buf.glyphs);
-        #[cfg(not(feature = "aat"))]
-        let _ = point_size;
+        self.aat.apply_trak(tv, _point_size, features, &mut buf.glyphs);
 
-        if has_hidden_ignorables {
-            zero_width_default_ignorables(&mut buf.glyphs);
-        }
-
-        if is_rtl {
-            buf.glyphs.reverse();
-            for g in &mut buf.glyphs {
-                g.attach_chain = -g.attach_chain;
-            }
-        }
-
+        if has_hidden_ignorables { zero_width_default_ignorables(&mut buf.glyphs); }
+        if is_rtl { cold::finish_rtl(&mut buf.glyphs); }
         resolve_attachments(&mut buf.glyphs, is_rtl, &mut buf.adv_prefix, &mut buf.attach_stack)?;
-        if has_hidden_ignorables {
-            hide_default_ignorables(cmap, &mut buf.glyphs);
-        }
+        if has_hidden_ignorables { hide_default_ignorables(cmap, &mut buf.glyphs); }
         Ok(())
     }
 

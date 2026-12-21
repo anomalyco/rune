@@ -315,19 +315,10 @@ impl<'a> Gpos<'a> {
                 GPOS_PAIR | GPOS_CURSIVE | GPOS_MARK_TO_BASE | GPOS_MARK_TO_LIG | GPOS_MARK_TO_MARK
                     if glyphs.len() < 2 => None,
                 GPOS_PAIR => apply_pair(sub, pos, limit, filter.feat_mask, gdef, cached_marks, header, ivs, coords, glyphs),
-                GPOS_CURSIVE => apply_cursive(
-                    sub,
-                    pos,
-                    limit,
-                    direction,
-                    gdef,
-                    header,
-                    ivs,
-                    coords,
-                    glyphs,
-                    attach_stack,
-                    budget,
-                ),
+                GPOS_CURSIVE => {
+                    let args = CursiveArgs { header, gdef, ivs, coords, direction, limit };
+                    apply_cursive(sub, pos, &args, glyphs, attach_stack, budget)
+                }
                 GPOS_MARK_TO_BASE => {
                     apply_mark_to_base(sub, pos, gdef, ivs, coords, prev_non_mark, glyphs)
                 }
@@ -450,20 +441,25 @@ fn apply_pair(
     Some(if vf2 != 0 { second + 1 } else { pos + 1 })
 }
 
+struct CursiveArgs<'a> {
+    header: &'a LookupHeader<'a>,
+    gdef: Option<&'a Gdef<'a>>,
+    ivs: Option<ItemVariationStore<'a>>,
+    coords: &'a [F2Dot14],
+    direction: Direction,
+    limit: usize,
+}
+
 fn read_cursive_pair(
     sub: &[u8],
     pos: usize,
-    limit: usize,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
-    ivs: Option<ItemVariationStore<'_>>,
-    coords: &[F2Dot14],
+    args: &CursiveArgs<'_>,
     glyphs: &[GlyphInfo],
 ) -> Option<(usize, (f32, f32), (f32, f32))> {
     if u16_at(sub, 0) != Some(1) {
         return None;
     }
-    let second = next_glyph(glyphs, pos, limit, gdef, header)?;
+    let second = next_glyph(glyphs, pos, args.limit, args.gdef, args.header)?;
     let cov = tail_at(sub, u16_at(sub, 2)? as usize)?;
     let count = u16_at(sub, 4)? as usize;
     let idx1 = coverage_index(cov, glyphs[pos].gid)?;
@@ -471,32 +467,25 @@ fn read_cursive_pair(
     if idx1 >= count || idx2 >= count {
         return None;
     }
-    let exit = read_anchor(sub, u16_at(sub, 6 + idx1 * 4 + 2)?, ivs, coords)?;
-    let entry = read_anchor(sub, u16_at(sub, 6 + idx2 * 4)?, ivs, coords)?;
+    let exit = read_anchor(sub, u16_at(sub, 6 + idx1 * 4 + 2)?, args.ivs, args.coords)?;
+    let entry = read_anchor(sub, u16_at(sub, 6 + idx2 * 4)?, args.ivs, args.coords)?;
     Some((second, exit, entry))
 }
 
+#[cold]
+#[inline(never)]
 fn apply_cursive(
     sub: &[u8],
     pos: usize,
-    limit: usize,
-    direction: Direction,
-    gdef: Option<&Gdef<'_>>,
-    header: &LookupHeader<'_>,
-    ivs: Option<ItemVariationStore<'_>>,
-    coords: &[F2Dot14],
+    args: &CursiveArgs<'_>,
     glyphs: &mut [GlyphInfo],
     attach_stack: &mut Vec<(u32, u32, i32)>,
     budget: &mut usize,
 ) -> Option<usize> {
-    let Some((second, exit, entry)) =
-        read_cursive_pair(sub, pos, limit, gdef, header, ivs, coords, glyphs)
-    else {
-        return None;
-    };
+    let (second, exit, entry) = read_cursive_pair(sub, pos, args, glyphs)?;
 
     // Horizontal advance/offset adjustment matches HarfBuzz `CursivePosFormat1::apply`.
-    match direction {
+    match args.direction {
         Direction::Ltr => {
             glyphs[pos].x_advance = exit.0 + glyphs[pos].x_offset;
             let d = entry.0 + glyphs[second].x_offset;
@@ -514,7 +503,7 @@ fn apply_cursive(
     // Cross-axis attachment: `RIGHT_TO_LEFT` keeps the later glyph as baseline parent.
     let (mut child, mut parent) = (pos, second);
     let mut y_offset = entry.1 - exit.1;
-    if (header.flag & lookup_flag::RIGHT_TO_LEFT) == 0 {
+    if (args.header.flag & lookup_flag::RIGHT_TO_LEFT) == 0 {
         core::mem::swap(&mut child, &mut parent);
         y_offset = -y_offset;
     }
@@ -599,6 +588,8 @@ fn apply_mark_to_base(
     Some(pos + 1)
 }
 
+#[cold]
+#[inline(never)]
 fn apply_mark_to_lig(
     sub: &[u8],
     pos: usize,
@@ -642,6 +633,8 @@ fn apply_mark_to_lig(
     Some(pos + 1)
 }
 
+#[cold]
+#[inline(never)]
 fn apply_mark_to_mark(
     sub: &[u8],
     pos: usize,
