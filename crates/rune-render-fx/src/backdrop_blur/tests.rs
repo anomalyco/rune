@@ -650,3 +650,252 @@ fn draw_backdrop_blur_clamps_scissor_to_smaller_owned_attachment_and_saturates_b
         assert_eq!(active.scissor(), Some([10, 10, 38, 22]));
     }
 }
+
+fn ref_plan_batches(
+    inputs: &[PreparedInput],
+    instances: &[Instance],
+    surfaces: &[u32],
+    max_dim: u32,
+    max_area: u64,
+    layer_at: impl Fn(u32) -> Option<LayerStep>,
+) -> Vec<BatchGroup> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let mut by_target: Vec<(Option<usize>, Vec<usize>)> = Vec::new();
+    for (idx, inp) in inputs.iter().enumerate() {
+        if let Some((_, list)) = by_target.iter_mut().find(|(t, _)| *t == inp.target) {
+            list.push(idx);
+        } else {
+            by_target.push((inp.target, vec![idx]));
+        }
+    }
+    let mut frame_need = [STEP; 2];
+    for inp in inputs {
+        frame_need[0] = frame_need[0].max(inp.plan.size[0]);
+        frame_need[1] = frame_need[1].max(inp.plan.size[1]);
+    }
+    let mut out = Vec::with_capacity(inputs.len());
+    for (_, list) in by_target {
+        let gaps: Vec<GapSummary> = list
+            .windows(2)
+            .map(|w| {
+                summarize_gap(inputs[w[0]].at, inputs[w[1]].at, instances, surfaces, &layer_at)
+            })
+            .collect();
+        let mut batch_start = 0usize;
+        let mut cand = vec![inputs[list[0]].plan];
+        let mut cur = ref_pack_batch(&cand, frame_need, max_dim, max_area).unwrap();
+        for pos in 1..list.len() {
+            let r = inputs[list[pos]].plan.region;
+            let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
+            let independent = inputs[list[batch_start]].batchable
+                && inputs[list[pos]].batchable
+                && cand.len() < MAX_BATCH_MEMBERS
+                && (batch_start..pos)
+                    .all(|g| !gap_touches_region(gaps[g], region_px, instances, &layer_at));
+            let next = if independent {
+                cand.push(inputs[list[pos]].plan);
+                ref_pack_batch(&cand, frame_need, max_dim, max_area)
+            } else {
+                None
+            };
+            if let Some(packed) = next {
+                cur = packed;
+            } else {
+                frame_need[0] = frame_need[0].max(cur.total_size[0]);
+                frame_need[1] = frame_need[1].max(cur.total_size[1]);
+                out.push(BatchGroup {
+                    members: SmallVec::from(&list[batch_start..pos]),
+                    tiles: cur.tiles,
+                    total_size: cur.total_size,
+                });
+                batch_start = pos;
+                cand.clear();
+                cand.push(inputs[list[pos]].plan);
+                cur = ref_pack_batch(&cand, frame_need, max_dim, max_area).unwrap();
+            }
+        }
+        frame_need[0] = frame_need[0].max(cur.total_size[0]);
+        frame_need[1] = frame_need[1].max(cur.total_size[1]);
+        out.push(BatchGroup {
+            members: SmallVec::from(&list[batch_start..]),
+            tiles: cur.tiles,
+            total_size: cur.total_size,
+        });
+    }
+    rune_core::sort::small_sort_unstable_by(&mut out, |a, b| {
+        inputs[a.members[0]].at < inputs[b.members[0]].at
+    });
+    out
+}
+
+#[test]
+fn precomputed_tile_packing_and_running_gap_union_match_reference() {
+    let custom = Plan {
+        levels: 2,
+        share: 0.5,
+        region: [12.25, 18.75, 44.5, 50.25],
+        origin: [-0.0, 16.0],
+        size: [STEP * 3, STEP * 2],
+    };
+    assert!(pack_batch(&[], [STEP; 2], 4096, 4096 * 4096).is_none());
+    assert!(pack_batch(&[custom, custom], [STEP; 2], STEP - 1, u64::MAX).is_none());
+    for (max_dim, max_area) in [(0, 0), (STEP - 1, 0), (4096, 4096 * 4096)] {
+        let got = pack_batch(&[custom], [STEP * 5, STEP], max_dim, max_area).unwrap();
+        assert_eq!(got.total_size, custom.size);
+        assert_tiles_bit_eq(
+            &got.tiles,
+            &[PackedTile { origin: [-0.0, 16.0], tile_origin: [0, 0], tile_size: custom.size }],
+        );
+    }
+
+    let plans: Vec<Plan> = (0..MAX_BATCH_MEMBERS)
+        .map(|i| {
+            let f = i as f32;
+            let ox = if i % 7 == 0 { -0.0 } else { f * 17.25 - 8.5 };
+            let oy = f * 11.75;
+            let w = 24.5 + (i % 6) as f32 * 41.25;
+            let h = 19.75 + (i % 4) as f32 * 37.5;
+            Plan {
+                levels: 1 + (i % 5),
+                share: 0.25,
+                region: [ox, oy, ox + w, oy + h],
+                origin: [ox, oy],
+                size: [STEP * (1 + (i % 2) as u32), STEP * (1 + u32::from(i % 3 == 0))],
+            }
+        })
+        .collect();
+    let empties = vec![empty_inst(); MAX_BATCH_MEMBERS];
+    let batch_inputs: Vec<PreparedInput> = plans
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|(i, plan)| PreparedInput { at: i as u32, target: None, batchable: i != 9, plan })
+        .collect();
+    let step_sq = u64::from(STEP) * u64::from(STEP);
+    for (max_dim, max_area, frame_need) in [
+        (STEP - 1, u64::MAX, [STEP, STEP]),
+        (STEP, step_sq * 4, [STEP, STEP]),
+        (STEP * 3, step_sq * 18, [STEP * 2, STEP]),
+        (STEP * 5, step_sq * 64, [STEP * 4, STEP * 2]),
+        (4096, 4096 * 4096, [STEP * 3, STEP]),
+    ] {
+        for len in 1..=MAX_BATCH_MEMBERS {
+            let got = pack_batch(&plans[..len], frame_need, max_dim, max_area);
+            let want = ref_pack_batch(&plans[..len], frame_need, max_dim, max_area);
+            assert_eq!(got.is_some(), want.is_some(), "len={len} max_dim={max_dim}");
+            if let (Some(g), Some(w)) = (got, want) {
+                assert_eq!(g.total_size, w.total_size, "len={len} max_dim={max_dim}");
+                assert_tiles_bit_eq(&g.tiles, &w.tiles);
+            }
+        }
+        let got = plan_batches(&batch_inputs, &empties, &[], true, max_dim, max_area, |_| None);
+        let want = ref_plan_batches(&batch_inputs, &empties, &[], max_dim, max_area, |_| None);
+        assert_groups_bit_eq(&got, &want);
+    }
+
+    // Disjoint empty, inline, and bucketed gaps merge in one batch with a single summary visit.
+    let mk_plan = |x: f32, y: f32| Plan {
+        levels: 1,
+        share: 0.0,
+        region: [x, y, x + 20.0, y + 20.0],
+        origin: [x, y],
+        size: [STEP, STEP],
+    };
+    let mut disjoint = vec![empty_inst(); 20];
+    disjoint[2] = rect_inst([0.0, 0.0, 8.0, 8.0]);
+    for k in 0..12usize {
+        let p = k as f32 * 2.0;
+        disjoint[4 + k] = rect_inst([p, p, 4.0, 4.0]);
+    }
+    disjoint[10] = layer_inst();
+    let d_inputs: Vec<PreparedInput> = [0u32, 1, 3, 16, 17, 18]
+        .into_iter()
+        .enumerate()
+        .map(|(i, at)| PreparedInput {
+            at,
+            target: None,
+            batchable: true,
+            plan: mk_plan(400.0 + i as f32 * 40.0, 400.0),
+        })
+        .collect();
+    let calls = Cell::new(0usize);
+    let d_step = |idx: u32| {
+        if idx == 10 {
+            Some(LayerStep::Composite { end: 11, bounds: [10.0, 10.0, 18.0, 18.0] })
+        } else {
+            None
+        }
+    };
+    let d_layers = |idx: u32| {
+        calls.set(calls.get() + 1);
+        d_step(idx)
+    };
+    let d_got = plan_batches(&d_inputs, &disjoint, &[], true, 4096, 4096 * 4096, &d_layers);
+    assert_eq!(calls.get(), 1, "running gap-union prune must avoid rescanning disjoint buckets");
+    let d_want = ref_plan_batches(&d_inputs, &disjoint, &[], 4096, 4096 * 4096, d_step);
+    assert_eq!(d_got.len(), 1);
+    assert_groups_bit_eq(&d_got, &d_want);
+
+    // Overlapping gaps, barriers, non-finite composite bounds, and NaN regions/origins.
+    let mut nan_clip = rect_inst([10.0, 10.0, 20.0, 20.0]);
+    nan_clip.clip = [f32::NAN, 0.0, 100.0, 100.0];
+    let stream = [
+        empty_inst(),                         // 0: in[0]
+        rect_inst([50.0, 50.0, 20.0, 20.0]),  // 1: overlaps in[1]
+        empty_inst(),                         // 2: in[1]
+        effect_inst([0.0, 0.0, 5.0, 5.0]),    // 3: effect barrier
+        empty_inst(),                         // 4: in[2]
+        empty_inst(),                         // 5: surface barrier before 5; in[3]
+        layer_inst(),                         // 6: LayerStep::Barrier
+        empty_inst(),                         // 7: in[4]
+        nan_clip,                             // 8: NaN clip -> barrier
+        empty_inst(),                         // 9: in[5]
+        layer_inst(),                         // 10: -inf composite [-inf, 0, 80, 80]
+        empty_inst(),                         // 11: in[6] (disjoint -> merges with in[5])
+        empty_inst(),                         // 12: in[7] (hits -inf -> splits)
+        empty_inst(),                         // 13: in[8] (post-split empty -> merges with in[7])
+        layer_inst(),                         // 14: NaN composite bounds (ignored)
+        empty_inst(),                         // 15: in[9] (NaN origin -> merges)
+        empty_inst(),                         // 16: in[10] (NaN region over empty gap -> merges)
+        rect_inst([0.0, 0.0, 10.0, 10.0]),    // 17: finite write
+        empty_inst(),                         // 18: in[11] (all-NaN over non-empty -> splits)
+        rect_inst([0.0, 0.0, 10.0, 10.0]),    // 19: finite write
+        empty_inst(),                         // 20: in[12] (partial-NaN region)
+    ];
+    let mut nan_origin = mk_plan(240.0, 20.0);
+    nan_origin.origin = [f32::NAN, 0.0];
+    let mut nan_region_all = mk_plan(280.0, 20.0);
+    nan_region_all.region = [f32::NAN; 4];
+    let mut nan_region_part = mk_plan(320.0, 20.0);
+    nan_region_part.region = [500.0, 500.0, f32::NAN, 520.0];
+    let s_inputs = [
+        PreparedInput { at: 0, target: None, batchable: true, plan: mk_plan(300.0, 300.0) },
+        PreparedInput { at: 2, target: None, batchable: true, plan: mk_plan(55.0, 55.0) },
+        PreparedInput { at: 4, target: None, batchable: true, plan: mk_plan(300.0, 300.0) },
+        PreparedInput { at: 5, target: None, batchable: true, plan: mk_plan(300.0, 300.0) },
+        PreparedInput { at: 7, target: None, batchable: true, plan: mk_plan(300.0, 300.0) },
+        PreparedInput { at: 9, target: None, batchable: true, plan: mk_plan(300.0, 300.0) },
+        PreparedInput { at: 11, target: None, batchable: true, plan: mk_plan(200.0, 20.0) },
+        PreparedInput { at: 12, target: None, batchable: true, plan: mk_plan(-100.0, 20.0) },
+        PreparedInput { at: 13, target: None, batchable: true, plan: mk_plan(-200.0, 20.0) },
+        PreparedInput { at: 15, target: None, batchable: true, plan: nan_origin },
+        PreparedInput { at: 16, target: None, batchable: true, plan: nan_region_all },
+        PreparedInput { at: 18, target: None, batchable: true, plan: nan_region_all },
+        PreparedInput { at: 20, target: None, batchable: true, plan: nan_region_part },
+    ];
+    let s_layers = |idx: u32| match idx {
+        6 => Some(LayerStep::Barrier),
+        10 => Some(LayerStep::Composite { end: 10, bounds: [f32::NEG_INFINITY, 0.0, 80.0, 80.0] }),
+        14 => Some(LayerStep::Composite { end: 14, bounds: [f32::NAN, 0.0, 50.0, 50.0] }),
+        _ => None,
+    };
+    let s_got = plan_batches(&s_inputs, &stream, &[5], true, 4096, 4096 * 4096, s_layers);
+    let s_want = ref_plan_batches(&s_inputs, &stream, &[5], 4096, 4096 * 4096, s_layers);
+    assert_groups_bit_eq(&s_got, &s_want);
+    let groups: Vec<&[usize]> = s_got.iter().map(|g| g.members.as_slice()).collect();
+    let expected: &[&[usize]] =
+        &[&[0], &[1], &[2], &[3], &[4], &[5, 6], &[7, 8, 9, 10], &[11, 12]];
+    assert_eq!(groups.as_slice(), expected);
+}

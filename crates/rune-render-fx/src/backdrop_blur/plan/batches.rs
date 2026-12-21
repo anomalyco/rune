@@ -1,8 +1,9 @@
 use rune_alloc::{SmallBuf, SmallVec};
 
 use super::{
-    BatchGroup, GapSummary, INLINE_BATCH_CAP, LayerStep, MAX_BATCH_MEMBERS, PackedTile, PreparedInput, STEP,
-    best_shelf_width, materialize_shelf_pack, single_batch_item,
+    BatchGroup, BatchStats, GapSummary, INLINE_BATCH_CAP, LayerStep, MAX_BATCH_MEMBERS, PackedTile,
+    Plan, PrecomputedTile, PreparedInput, STEP, best_shelf_width_precomputed,
+    materialize_shelf_pack_precomputed, single_batch_item,
 };
 use crate::{Instance, Kind};
 
@@ -48,6 +49,31 @@ fn union_rect(cur: Option<[f32; 4]>, r: [f32; 4]) -> [f32; 4] {
         Some(c) => [c[0].min(r[0]), c[1].min(r[1]), c[2].max(r[2]), c[3].max(r[3])],
         None => r,
     }
+}
+
+#[inline]
+fn rect_is_finite(r: [f32; 4]) -> bool {
+    r[0].is_finite() && r[1].is_finite() && r[2].is_finite() && r[3].is_finite()
+}
+
+#[inline]
+fn finish_batch_tiles(
+    first_plan: Plan,
+    cand_tiles: &[PrecomputedTile],
+    cur_width: u32,
+    cur_size: [u32; 2],
+) -> SmallVec<PackedTile, INLINE_BATCH_CAP> {
+    if cand_tiles.len() == 1 {
+        debug_assert_eq!(first_plan.size, cur_size);
+        return single_batch_item(PackedTile {
+            origin: first_plan.origin,
+            tile_origin: [0, 0],
+            tile_size: first_plan.size,
+        });
+    }
+    let packed = materialize_shelf_pack_precomputed(cand_tiles, cur_width);
+    debug_assert_eq!(packed.total_size, cur_size);
+    packed.tiles
 }
 
 enum WriteBounds {
@@ -287,7 +313,7 @@ pub fn plan_batches(
         frame_need[1] = frame_need[1].max(inp.plan.size[1]);
     }
     let mut out = Vec::with_capacity(inputs.len());
-    let mut cand_plans = [inputs[0].plan; MAX_BATCH_MEMBERS];
+    let mut cand_tiles = [PrecomputedTile::default(); MAX_BATCH_MEMBERS];
     // One gap scratch reused across every target pass instead of a fresh `Vec` per pass.
     let mut gaps: SmallBuf<IndexedGap, 8> = SmallBuf::new();
     for (_, mut list) in by_target {
@@ -317,48 +343,93 @@ pub fn plan_batches(
             )
         }));
         let mut batch_start = 0usize;
-        let first_plan = inputs[list[0]].plan;
-        cand_plans[0] = first_plan;
+        let mut first_plan = inputs[list[0]].plan;
         let mut cand_len = 1usize;
         let mut cur_width = first_plan.size[0];
         let mut cur_size = first_plan.size;
+        let mut stats: Option<BatchStats> = None;
+        let mut batch_gap_union: Option<[f32; 4]> = None;
+        let mut batch_has_barrier = false;
         for pos in 1..list.len() {
-            let r = inputs[list[pos]].plan.region;
-            let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
-            let independent = inputs[list[batch_start]].batchable
+            let can_extend = inputs[list[batch_start]].batchable
                 && inputs[list[pos]].batchable
-                && cand_len < MAX_BATCH_MEMBERS
-                && (batch_start..pos).all(|g| !indexed_gap_touches_region(gaps[g], region_px, instances, &layer_at));
-            let next_pack = if independent {
-                cand_plans[cand_len] = inputs[list[pos]].plan;
-                best_shelf_width(&cand_plans[..=cand_len], frame_need, max_dim, max_area)
+                && cand_len < MAX_BATCH_MEMBERS;
+            let independent = if can_extend {
+                if !batch_has_barrier {
+                    let summary = gaps[pos - 1].summary;
+                    if summary.barrier {
+                        batch_has_barrier = true;
+                    } else if let Some(bounds) = summary.bounds {
+                        if rect_is_finite(bounds) {
+                            batch_gap_union = Some(union_rect(batch_gap_union, bounds));
+                        } else {
+                            // Disable the AABB prune on non-finite bounds so `f32::{min,max}`
+                            // can never drop a `NaN` or turn a gap probe into a false skip.
+                            batch_has_barrier = true;
+                        }
+                    }
+                }
+                let r = inputs[list[pos]].plan.region;
+                let region_px = [r[0].floor(), r[1].floor(), r[2].ceil(), r[3].ceil()];
+                (!batch_has_barrier
+                    && rect_is_finite(region_px)
+                    && batch_gap_union.is_none_or(|u| !rects_overlap(u, region_px)))
+                    || (batch_start..pos).all(|g| {
+                        !indexed_gap_touches_region(gaps[g], region_px, instances, &layer_at)
+                    })
             } else {
-                None
+                false
             };
-            if let Some((width, size)) = next_pack {
+            let (computed_tile, next_pack) = if independent && max_dim >= STEP {
+                let cur_stats = stats.unwrap_or_else(|| {
+                    let first_tile = PrecomputedTile::from_plan(&first_plan);
+                    cand_tiles[0] = first_tile;
+                    BatchStats::from_first(first_tile)
+                });
+                let tile = PrecomputedTile::from_plan(&inputs[list[pos]].plan);
+                cand_tiles[cand_len] = tile;
+                let next_stats = cur_stats.push(tile);
+                let pack = best_shelf_width_precomputed(
+                    &cand_tiles[..=cand_len],
+                    next_stats,
+                    frame_need,
+                    max_dim,
+                    max_area,
+                )
+                .map(|(width, size)| (width, size, next_stats));
+                (Some(tile), pack)
+            } else {
+                (None, None)
+            };
+            if let Some((width, size, next_stats)) = next_pack {
                 cand_len += 1;
+                stats = Some(next_stats);
                 cur_width = width;
                 cur_size = size;
             } else {
-                let packed = materialize_shelf_pack(&cand_plans[..cand_len], cur_width);
-                debug_assert_eq!(packed.total_size, cur_size);
+                let tiles =
+                    finish_batch_tiles(first_plan, &cand_tiles[..cand_len], cur_width, cur_size);
                 frame_need[0] = frame_need[0].max(cur_size[0]);
                 frame_need[1] = frame_need[1].max(cur_size[1]);
                 out.push(BatchGroup {
                     members: SmallVec::from(&list[batch_start..pos]),
-                    tiles: packed.tiles,
+                    tiles,
                     total_size: cur_size,
                 });
                 batch_start = pos;
-                let p = inputs[list[pos]].plan;
-                cand_plans[0] = p;
+                first_plan = inputs[list[pos]].plan;
                 cand_len = 1;
-                cur_width = p.size[0];
-                cur_size = p.size;
+                cur_width = first_plan.size[0];
+                cur_size = first_plan.size;
+                stats = computed_tile.map(|first_tile| {
+                    cand_tiles[0] = first_tile;
+                    BatchStats::from_first(first_tile)
+                });
+                batch_gap_union = None;
+                batch_has_barrier = false;
             }
         }
-        let packed = materialize_shelf_pack(&cand_plans[..cand_len], cur_width);
-        debug_assert_eq!(packed.total_size, cur_size);
+        let tiles = finish_batch_tiles(first_plan, &cand_tiles[..cand_len], cur_width, cur_size);
         frame_need[0] = frame_need[0].max(cur_size[0]);
         frame_need[1] = frame_need[1].max(cur_size[1]);
         // Keep the final batch inline when a spilled pass shrinks within INLINE_BATCH_CAP;
@@ -373,7 +444,7 @@ pub fn plan_batches(
         };
         out.push(BatchGroup {
             members,
-            tiles: packed.tiles,
+            tiles,
             total_size: cur_size,
         });
     }
