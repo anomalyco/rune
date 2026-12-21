@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use rune_runtime::runtime::input::hit::packed::HitEntry;
+use super::grid::GRID_THRESHOLD;
 use rune_runtime::runtime::paint::spatial::{spatial_nodes_enabled, with_spatial_nodes_enabled};
 use rune_runtime_paint::runtime::paint::PaintSlotExt;
 use rune_runtime_paint::runtime::paint::keep::shift::layers::{
@@ -541,10 +542,12 @@ fn pure_scroll_fast_path_rebuilds_zero_grids_and_calls_zero_shift_instances() {
     let chunk_rb0 = on.core().hit.chunk_grid_rebuilds();
     let packed_rb0 = on.core().hit.packed_hits_rebuilds();
     let pick_rb0 = on.core().hit.pick_grid_rebuilds();
+    assert_eq!(pick_rb0, 1, "expected initial query to build lazy PickGrid");
     let mut prev_geom_gen = on.core().tree.hit_geom_gen;
     reset_shift_instances_calls();
 
     for (step, y) in [10.0, 20.0, 40.0].into_iter().enumerate() {
+        let pick_before = on.core().hit.pick_grid_rebuilds();
         with_spatial_nodes_enabled(false, || {
             set_scroll(&mut off, "vp", None, Some(y));
             let _ = off.build();
@@ -553,6 +556,11 @@ fn pure_scroll_fast_path_rebuilds_zero_grids_and_calls_zero_shift_instances() {
             set_scroll(&mut on, "vp", None, Some(y));
             let _ = on.build();
         });
+        assert_eq!(
+            on.core().hit.pick_grid_rebuilds(),
+            pick_before,
+            "step={step}: pure scroll build must not eagerly rebuild PickGrid"
+        );
         let cur_geom_gen = on.core().tree.hit_geom_gen;
         assert_ne!(
             cur_geom_gen, prev_geom_gen,
@@ -563,6 +571,11 @@ fn pure_scroll_fast_path_rebuilds_zero_grids_and_calls_zero_shift_instances() {
         for py in [5.0, 35.0, 95.0, 185.0] {
             assert_point_parity(&off, &on, 40.0, py, &format!("pure_scroll y={y} py={py}"));
         }
+        assert_eq!(
+            on.core().hit.pick_grid_rebuilds(),
+            pick_before + 1,
+            "step={step}: PickGrid must rebuild once per queried scroll offset"
+        );
     }
 
     assert_eq!(
@@ -593,8 +606,8 @@ fn pure_scroll_fast_path_rebuilds_zero_grids_and_calls_zero_shift_instances() {
     );
     assert_eq!(
         on.core().hit.pick_grid_rebuilds(),
-        pick_rb0,
-        "PickGrid must not rebuild on pure scroll"
+        pick_rb0 + 3,
+        "PickGrid must rebuild lazily once per distinct queried scroll offset"
     );
 }
 
@@ -760,4 +773,213 @@ fn a11y_bounds_match_disabled_across_scroll() {
             }
         }
     }
+}
+
+fn brute_pick_all<S>(rt: &Runtime<S>, x: f32, y: f32, transparent: bool) -> Vec<usize> {
+    let core = rt.core();
+    let order = core.paint.layer_paint_order();
+    let count = if order.is_empty() { core.tree.nodes.len() } else { order.len() };
+    (0..count)
+        .rev()
+        .map(|k| if order.is_empty() { k } else { order[k] as usize })
+        .filter(|&i| {
+            core.paint.drawn.get(i).is_some()
+                && core.paint.inh_scratch.get(i).is_some_and(|h| transparent || h.opacity > 0.0)
+                && !core.subtree_exiting(i)
+                && core.node_contains(i, x, y)
+        })
+        .collect()
+}
+
+#[test]
+fn pick_grid_spatial_parity_and_invalidation() {
+    fn view(rotated: &bool, _: &mut Cx<bool>) -> El {
+        let mut root = col()
+            .key("root")
+            .size(200.0, 200.0)
+            .child(el().key("hdr").size(200.0, 20.0).shrink_by(0.0).fill(rgb(0.2, 0.2, 0.3)))
+            .child(
+                col()
+                    .key("vp")
+                    .size(200.0, 120.0)
+                    .shrink_by(0.0)
+                    .scroll(ScrollSpec::default())
+                    .children((0..(GRID_THRESHOLD + 24)).map(|i| {
+                        let mut item = col()
+                            .key(format!("r{i}"))
+                            .size(160.0, 20.0)
+                            .shrink_by(0.0)
+                            .fill(palette(i));
+                        if i % 2 == 0 {
+                            item = item.on_press(|_: &mut bool| {});
+                        }
+                        if i == 2 {
+                            item = item
+                                .child(
+                                    el().key("r2-passive")
+                                        .absolute(10.0, 2.0)
+                                        .size(60.0, 16.0)
+                                        .fill(rgb(0.9, 0.1, 0.1)),
+                                )
+                                .child(
+                                    el().key("r2-ghost")
+                                        .absolute(10.0, 2.0)
+                                        .size(30.0, 16.0)
+                                        .opacity(0.0),
+                                )
+                                .child(
+                                    el().key("r2-slant")
+                                        .absolute(80.0, 2.0)
+                                        .size(40.0, 16.0)
+                                        .slant(0.35)
+                                        .fill(rgb(0.1, 0.9, 0.2)),
+                                );
+                        }
+                        if i == 3 {
+                            item = item.scale(1.25);
+                        }
+                        if i == 4 {
+                            item = item.clip_x().child(
+                                el().key("r4-clip-child")
+                                    .absolute(140.0, 0.0)
+                                    .size(40.0, 20.0)
+                                    .fill(rgb(0.1, 0.3, 0.9)),
+                            );
+                        }
+                        item
+                    })),
+            )
+            .child(el().key("ftr").size(200.0, 60.0).shrink_by(0.0).fill(rgb(0.2, 0.3, 0.2)));
+        if *rotated {
+            root = root.child(
+                el().key("rot")
+                    .absolute(20.0, 150.0)
+                    .size(40.0, 30.0)
+                    .rotate(0.4)
+                    .fill(rgb(0.8, 0.6, 0.1)),
+            );
+        }
+        root
+    }
+
+    let probes = [
+        (150.0, 10.0),  // hdr above scrollport
+        (150.0, 25.0),  // clipped top row after scroll
+        (15.0, 45.0),   // overlapping ghost + passive over interactive r2 (after scroll)
+        (100.0, 45.0),  // slanted r2-slant center (after scroll)
+        (81.0, 38.0),   // slanted r2-slant corner (after scroll)
+        (150.0, 45.0),  // plain r2 (after scroll)
+        (15.0, 70.0),   // overlapping layers before scroll (y=0)
+        (100.0, 70.0),  // slanted center before scroll (y=0)
+        (150.0, 70.0),  // plain r2 before scroll (y=0)
+        (80.0, 65.0),   // scaled r3 (after scroll)
+        (150.0, 85.0),  // r4-clip-child inside clip_x (after scroll)
+        (170.0, 85.0),  // r4-clip-child clipped outside clip_x (after scroll)
+        (150.0, 100.0), // r5 (after scroll, clipped by direct spatial clip mutation)
+        (150.0, 160.0), // ftr below scrollport
+        (40.0, 165.0),  // rotated node center when enabled
+        (22.0, 152.0),  // rotated node corner when enabled
+    ];
+
+    let check_bit_exact = |rt: &Runtime<bool>, ctx: &str| {
+        let core = rt.core();
+        for transparent in [false, true] {
+            let pick = Pick::new().transparent(transparent);
+            for &(x, y) in &probes {
+                let want_all = brute_pick_all(rt, x, y, transparent);
+                let got_all = rt.elements_at_with(x, y, pick);
+                let got_keys: Vec<_> = got_all.iter().map(|p| p.key()).collect();
+                let want_keys: Vec<_> = want_all.iter().map(|&i| core.tree.nodes[i].key.as_deref()).collect();
+                assert_eq!(got_keys, want_keys, "{ctx} t={transparent} ({x},{y}): elements_at");
+                let got_top = rt.element_at_with(x, y, pick);
+                assert_eq!(got_top.as_ref().map(|p| p.key()), want_keys.first().copied(), "{ctx} t={transparent} ({x},{y}): element_at");
+                if let (Some(g), Some(&wi)) = (&got_top, want_all.first()) {
+                    let wr = core.offset_xywh_for_presented(wi, core.paint.drawn[wi]);
+                    let wl = core.to_local(wi, x, y);
+                    assert_eq!(g.rect().map(f32::to_bits), wr.map(f32::to_bits), "{ctx} t={transparent} ({x},{y}): rect bits");
+                    assert_eq!(g.local().map(f32::to_bits), wl.map(f32::to_bits), "{ctx} t={transparent} ({x},{y}): local bits");
+                }
+            }
+        }
+    };
+
+    let mut off = with_spatial_nodes_enabled(false, || new_rt(false, view, (200.0, 200.0), 1.0));
+    let mut on = with_spatial_nodes_enabled(true, || new_rt(false, view, (200.0, 200.0), 1.0));
+    assert!(on.core().paint.spatial.is_active());
+    assert_eq!(on.spatial_nodes().len(), 2);
+
+    // (a) Before scroll: builds once and stays cached across repeated queries.
+    check_bit_exact(&on, "pre-scroll");
+    for &(x, y) in &probes {
+        assert_point_parity(&off, &on, x, y, &format!("pre-scroll ({x},{y})"));
+    }
+    assert_eq!(on.core().hit.pick_grid_rebuilds(), 1);
+
+    // (b) Immediately after a pure scroll frame: lazy rebuild on next query, zero double-offset.
+    let full0 = on.core().paint.spatial.full_builds;
+    let fast0 = on.core().paint.spatial.fast_scroll_hits;
+    with_spatial_nodes_enabled(false, || {
+        set_scroll(&mut off, "vp", None, Some(25.0));
+        let _ = off.build();
+    });
+    with_spatial_nodes_enabled(true, || {
+        set_scroll(&mut on, "vp", None, Some(25.0));
+        let _ = on.build();
+    });
+    assert_eq!(on.core().paint.spatial.full_builds, full0);
+    assert_eq!(on.core().paint.spatial.fast_scroll_hits, fast0 + 1);
+    assert_eq!(on.core().hit.pick_grid_rebuilds(), 1);
+
+    check_bit_exact(&on, "post-scroll");
+    for &(x, y) in &probes {
+        assert_point_parity(&off, &on, x, y, &format!("post-scroll ({x},{y})"));
+    }
+    assert_eq!(on.core().hit.pick_grid_rebuilds(), 2);
+
+    // Verify exact single-offset Picked::rect and local (no PICK_RECT_IS_DRAWN double-offset),
+    // partially clipped row, clipped child, and overlapping passive vs interactive targeting.
+    let r2 = on.element_at(150.0, 45.0).expect("r2 hit");
+    assert_eq!(r2.key(), Some("r2"));
+    assert_eq!(r2.rect(), [0.0, 35.0, 160.0, 20.0]);
+    assert_eq!(r2.local(), [150.0, 10.0]);
+    let r1 = on.element_at(150.0, 25.0).expect("r1 clipped hit");
+    assert_eq!(r1.key(), Some("r1"));
+    assert_eq!(r1.rect(), [0.0, 15.0, 160.0, 20.0]);
+    assert_eq!(r1.local(), [150.0, 10.0]);
+    assert_eq!(on.element_at(150.0, 85.0).as_ref().and_then(|p| p.key()), Some("r4-clip-child"));
+    assert_eq!(on.element_at(170.0, 85.0).as_ref().and_then(|p| p.key()), Some("vp"));
+    assert_eq!(on.element_at(15.0, 45.0).as_ref().and_then(|p| p.key()), Some("r2-passive"));
+    assert_eq!(on.element_at_with(15.0, 45.0, Pick::new().interactive(true)).as_ref().and_then(|p| p.key()), Some("r2"));
+    assert_eq!(on.element_at(150.0, 100.0).as_ref().and_then(|p| p.key()), Some("r5"));
+
+    // (c) Direct SpatialNode clip mutation without bumping hit_geom_gen/grid_seq refreshes PickGrid.
+    on.core_mut().paint.spatial.nodes[1].clip[3] = 80.0;
+    assert_eq!(on.element_at(150.0, 100.0).as_ref().and_then(|p| p.key()), Some("vp"));
+    assert_eq!(on.core().hit.pick_grid_rebuilds(), 3);
+    check_bit_exact(&on, "post-clip-mutation");
+    assert_eq!(on.core().hit.pick_grid_rebuilds(), 3);
+
+    // (d) Rotated node under active SpatialTree fails closed to linear scan without rebuilding PickGrid.
+    with_spatial_nodes_enabled(false, || {
+        off.update(|r, tx| {
+            *r = true;
+            tx.instant();
+        });
+        off.frame(1.0 / 60.0);
+    });
+    with_spatial_nodes_enabled(true, || {
+        on.update(|r, tx| {
+            *r = true;
+            tx.instant();
+        });
+        on.frame(1.0 / 60.0);
+    });
+    assert!(on.core().paint.spatial.is_active());
+    assert!(!on.core().paint.turn_scratch.is_empty());
+    let rb_rot = on.core().hit.pick_grid_rebuilds();
+    check_bit_exact(&on, "rotated-fail-closed");
+    for &(x, y) in &probes {
+        assert_point_parity(&off, &on, x, y, &format!("rotated ({x},{y})"));
+    }
+    assert_eq!(on.core().hit.pick_grid_rebuilds(), rb_rot);
 }
