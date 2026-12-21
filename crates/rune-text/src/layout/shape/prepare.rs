@@ -106,7 +106,7 @@ impl TextScanFlags {
             is_plain_ascii: self.is_ascii && ok,
             is_plain_ascii_or_ext_punct: self.is_ascii_or_ext_punct && ok,
             has_newline: self.has_newline,
-            ext_punct_mask: self.ext_punct_mask,
+            ext_punct_mask: self.ext_punct_mask, compact: false,
         }
     }
 }

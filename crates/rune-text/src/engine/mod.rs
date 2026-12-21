@@ -516,8 +516,8 @@ impl EngineScratch {
             Some(text.len()),
             "shape_analyzed_paragraph requires analyze_paragraph for the same text",
         );
-        let char_count = self.analysis.char_info().len();
-        let flattened = spans::flatten_spans_analyzed(
+        let char_count = self.analysis.char_len();
+        let (mut flattened, lazy_styles) = spans::flatten_spans_analyzed_lazy(
             text,
             char_count,
             default_span,
@@ -526,7 +526,7 @@ impl EngineScratch {
         );
         debug_assert!(
             flattened.char_style_indices.is_empty()
-                || self.analysis.char_info().len() == flattened.char_style_indices.len(),
+                || char_count == flattened.char_style_indices.len(),
             "analysis char count must match flattened text char count",
         );
         let (mut builder, recycled_arc, recycled_boxes, recycled_items) =
@@ -542,7 +542,7 @@ impl EngineScratch {
         if !text.is_empty() {
             if recycled_arc.is_none() {
                 builder.clusters.reserve_exact(char_count);
-                if !flattened.char_style_indices.is_empty() {
+                if !flattened.char_style_indices.is_empty() || lazy_styles.is_some() {
                     builder.expected_clusters = char_count as u32;
                 }
                 let levels = self.analysis.bidi_levels();
@@ -602,10 +602,11 @@ impl EngineScratch {
                     }
                 }
             }
-            self.shaper.shape_into(
+            self.shaper.shape_into_mut(
                 text,
-                &self.analysis,
-                &flattened,
+                &mut self.analysis,
+                &mut flattened,
+                lazy_styles,
                 inline_boxes,
                 collection,
                 &mut builder,
@@ -750,6 +751,7 @@ impl EngineScratch {
         self.shaper.clear_caches();
         self.analysis.clear();
         self.analysis.info.shrink_to(0);
+        self.analysis.fast_flags.shrink_to(0);
         self.analysis.levels.shrink_to(0);
         self.analysis.para_levels.shrink_to(0);
         self.analysis.para_byte_levels.shrink_to(0);

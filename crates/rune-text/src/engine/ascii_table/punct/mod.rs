@@ -16,6 +16,8 @@ mod ctx;
 mod ext_tests;
 mod gpos;
 mod probe;
+#[cfg(test)]
+mod zero_copy_tests;
 
 use rune_font::audit::{Gpos, Gsub};
 use rune_font::{Feature, FontRef, GlyphId, Language, ShapePlan, Shaper, UnicodeBuffer};
@@ -28,7 +30,10 @@ use self::cache::{audit_gpos_cached, audit_gsub_cached};
 #[cfg(test)]
 pub(super) use self::ctx::can_shape_with_punct;
 pub(super) use self::ctx::can_shape_with_punct_in_context;
-use self::ctx::{ActiveAsciiCtx, PunctContextRuleSet, SMALL_WIN_CAP, pair_falls_back_ascii};
+use self::ctx::{
+    ActiveAsciiCtx, PunctContextRuleSet, SMALL_WIN_CAP, pair_falls_back, pair_falls_back_ascii,
+    pair_falls_back_punct,
+};
 use self::gpos::{PairState, audit_legacy_kern_punct};
 use self::probe::probe_punct;
 use super::audit::GposVar;
@@ -38,8 +43,8 @@ use super::context::{
 use super::face_cache::FaceAuditCache;
 use super::index::SlotReach;
 use super::{
-    ALL_AUDITED_MASK, ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable, PRINTABLE_MASK,
-    TOTAL_SLOTS, has_byte, round_f32_to_i32, slot_to_byte,
+    ALL_AUDITED_MASK, ASCII_BIT_LUT, ASCII_COUNT, ASCII_END, ASCII_START, AsciiShapeTable,
+    PRINTABLE_MASK, TOTAL_SLOTS, has_byte, round_f32_to_i32, slot_to_byte,
 };
 
 /// Prefix of [`PUNCT_CHARS`] admitted by the plain-ASCII layout fast path (`0..10`). Slots
@@ -191,11 +196,12 @@ fn scan_ascii_punct_with(
                 if (b0 | b1 | b2 | b3) >= 0x80 {
                     break;
                 }
-                ascii |= (1_u128 << b0) | (1_u128 << b1) | (1_u128 << b2) | (1_u128 << b3);
+                ascii |= ASCII_BIT_LUT[usize::from(b0)] | ASCII_BIT_LUT[usize::from(b1)]
+                    | ASCII_BIT_LUT[usize::from(b2)] | ASCII_BIT_LUT[usize::from(b3)];
                 i += 4;
             }
             while i < len && bytes[i] < 0x80 {
-                ascii |= 1_u128 << bytes[i];
+                ascii |= ASCII_BIT_LUT[usize::from(bytes[i])];
                 i += 1;
             }
             if (ascii & !ALL_AUDITED_MASK) != 0 {
@@ -228,8 +234,7 @@ pub(crate) fn scan_plain_ascii_or_punct(bytes: &[u8]) -> Option<u128> {
 }
 
 const MAX_CTX_FWD: usize = MAX_CTX_REST + MAX_CTX_LOOK;
-const _: () = assert!(2 * MAX_CTX_BACK + MAX_CTX_FWD <= SMALL_WIN_CAP);
-const _: () = assert!(MAX_CTX_BACK + 2 * MAX_CTX_FWD <= SMALL_WIN_CAP);
+const _: () = assert!(2 * MAX_CTX_BACK + 2 * MAX_CTX_FWD - 1 <= SMALL_WIN_CAP);
 
 #[inline]
 fn ascii_ctx_hit(
@@ -260,123 +265,128 @@ fn seam_ctx_hit(
     ascii_ctx_hit(ac, &win[..total], anchors, ignore)
 }
 
-/// Zero-copy fast path for `ctx::check_punct_run` when `!pure_ascii_run`, no punctuation pairs or
-/// punctuation contextual rules are active, and contextual `GPOS` cannot bridge hidden ignorables.
+#[inline]
+fn ascii_sub_ctx_hit(
+    ac: (&ContextRuleSet, u64, u128),
+    pre: &[u8],
+    sub: &[u8],
+    post: &[u8],
+    at_start: bool,
+    at_end: bool,
+) -> bool {
+    let is_ascii =
+        |&&c: &&u8| (ASCII_START..=ASCII_END).contains(&c) || matches!(c, b'\r' | b'\n' | b'\t');
+    let pt = if at_start { pre.iter().rev().take(MAX_CTX_BACK).take_while(is_ascii).count() } else { 0 };
+    let qt = if at_end { post.iter().take(MAX_CTX_FWD).take_while(is_ascii).count() } else { 0 };
+    if pt > 0 && qt > 0 && sub.len() < MAX_CTX_BACK + MAX_CTX_FWD {
+        let (mut win, mid) = ([0_u8; SMALL_WIN_CAP], pt + sub.len());
+        win[..pt].copy_from_slice(&pre[pre.len() - pt..]);
+        win[pt..mid].copy_from_slice(sub);
+        win[mid..mid + qt].copy_from_slice(&post[..qt]);
+        return ascii_ctx_hit(ac, &win[..mid + qt], pt..mid, pt..mid);
+    }
+    let (mut cs, mut ce) = (0_usize, sub.len());
+    if pt > 0 {
+        let (st, lim) = (sub.len().min(MAX_CTX_BACK + MAX_CTX_FWD), sub.len().min(MAX_CTX_BACK));
+        if seam_ctx_hit(ac, &pre[pre.len() - pt..], &sub[..st], pt..pt + lim, pt..pt + st) { return true; }
+        cs = lim;
+    }
+    if qt > 0 {
+        let seam = sub.len().saturating_sub(MAX_CTX_FWD);
+        let copy = seam.saturating_sub(MAX_CTX_BACK);
+        let st = sub.len() - copy;
+        if seam_ctx_hit(ac, &sub[copy..], &post[..qt], seam - copy..st, 0..st) { return true; }
+        ce = seam;
+    }
+    cs < ce && ascii_ctx_hit(ac, sub, cs..ce, 0..sub.len())
+}
+
+/// Zero-copy fast path for `ctx::check_punct_run` when no punctuation contextual rules are active
+/// and contextual `GPOS` cannot bridge hidden ignorables.
 #[allow(clippy::too_many_arguments)]
 fn check_punct_run_zero_copy(
     table: &AsciiShapeTable,
+    punct: &UiPunctTable,
     pre: &[u8],
     run: &[u8],
     post: &[u8],
     used_mask: u128,
+    pre_mask: u128,
+    post_mask: u128,
     hidden_mask: u128,
-    has_pair: bool,
+    has_ascii_pair: bool,
+    has_punct_pair: bool,
     ascii_ctx: ActiveAsciiCtx<'_>,
-) -> Option<bool> {
-    let is_ascii =
-        |&&c: &&u8| (ASCII_START..=ASCII_END).contains(&c) || matches!(c, b'\r' | b'\n' | b'\t');
-    let bridge = has_pair && (used_mask & hidden_mask) != 0;
+) -> bool {
+    if has_punct_pair
+        && (((pre_mask & PUNCT_VIRTUAL_MASK) != 0 && pre.windows(2).any(|w| pair_falls_back_punct(punct, w[0], w[1])))
+            || ((post_mask & PUNCT_VIRTUAL_MASK) != 0 && post.windows(2).any(|w| pair_falls_back_punct(punct, w[0], w[1]))))
+    {
+        return false;
+    }
+    let (has_hidden, len) = ((used_mask & hidden_mask) != 0, run.len());
+    let (bridge_ascii, bridge_any) = (has_ascii_pair && has_hidden, (has_ascii_pair || has_punct_pair) && has_hidden);
     let only_hidden = (used_mask & PUNCT_VIRTUAL_MASK & !hidden_mask) == 0;
-    let (mut prev, mut i, len) = (None::<(usize, u8)>, 0_usize, run.len());
+    let (mut prev, mut i) = (None::<(usize, u8)>, 0_usize);
+    let (mut prev_tok, mut prev_vis, mut saw_hidden) = (pre.last().copied(), None::<u8>, false);
     while i < len {
-        while i < len && run[i] >= 0x80 {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let a = i;
-        while i < len && run[i] < 0x80 {
-            i += 1;
-        }
-        if a == 0 && i == len {
-            return None;
-        }
-        let sub = &run[a..i];
-        if bridge
-            && let Some((mut g, pb)) = prev
-            && pair_falls_back_ascii(table, pb, sub[0])
-        {
-            if only_hidden {
-                return Some(false);
+        if has_punct_pair {
+            while i < len && run[i] >= 0x80 {
+                let Some((slot, n)) = decode_punct_at(run, i) else { return false; };
+                let tok = punct_tok(slot);
+                if prev_tok.is_some_and(|p| pair_falls_back_punct(punct, p, tok)) { return false; }
+                prev_tok = Some(tok);
+                if bridge_any {
+                    if has_byte(hidden_mask, tok) {
+                        saw_hidden = true;
+                    } else {
+                        if saw_hidden && prev_vis.is_some_and(|p| pair_falls_back_punct(punct, p, tok)) { return false; }
+                        (prev_vis, saw_hidden) = (Some(tok), false);
+                    }
+                }
+                i += n;
             }
+        } else {
+            while i < len && run[i] >= 0x80 { i += 1; }
+        }
+        if i >= len { break; }
+        let a = i;
+        while i < len && run[i] < 0x80 { i += 1; }
+        let sub = &run[a..i];
+        if has_punct_pair {
+            if prev_tok.is_some_and(|p| pair_falls_back_punct(punct, p, sub[0]))
+                || (bridge_any && saw_hidden && prev_vis.is_some_and(|p| pair_falls_back(table, punct, p, sub[0], has_ascii_pair, true)))
+            {
+                return false;
+            }
+            let last = sub[sub.len() - 1];
+            (prev_tok, prev_vis, saw_hidden) = (Some(last), Some(last), false);
+        } else if bridge_ascii && let Some((mut g, pb)) = prev && pair_falls_back_ascii(table, pb, sub[0]) {
+            if only_hidden { return false; }
             let mut all = true;
             while g < a {
-                let Some((slot, n)) = decode_punct_at(run, g) else {
-                    return Some(false);
-                };
-                if !has_byte(hidden_mask, punct_tok(slot)) {
-                    all = false;
-                    break;
-                }
+                let Some((slot, n)) = decode_punct_at(run, g) else { return false; };
+                if !has_byte(hidden_mask, punct_tok(slot)) { all = false; break; }
                 g += n;
             }
-            if all {
-                return Some(false);
-            }
+            if all { return false; }
         }
-        if has_pair
-            && ((a == 0
-                && pre
-                    .last()
-                    .is_some_and(|&p| pair_falls_back_ascii(table, p, sub[0])))
-                || sub
-                    .windows(2)
-                    .any(|w| pair_falls_back_ascii(table, w[0], w[1]))
-                || (i == len
-                    && post
-                        .first()
-                        .is_some_and(|&q| pair_falls_back_ascii(table, sub[sub.len() - 1], q))))
+        if has_ascii_pair
+            && ((a == 0 && pre.last().is_some_and(|&p| pair_falls_back_ascii(table, p, sub[0])))
+                || sub.windows(2).any(|w| pair_falls_back_ascii(table, w[0], w[1]))
+                || (i == len && post.first().is_some_and(|&q| pair_falls_back_ascii(table, sub[sub.len() - 1], q))))
         {
-            return Some(false);
+            return false;
         }
-        if let Some(ac) = ascii_ctx {
-            let (mut cs, mut ce) = (0_usize, sub.len());
-            if a == 0 {
-                let pt = pre
-                    .iter()
-                    .rev()
-                    .take(MAX_CTX_BACK)
-                    .take_while(is_ascii)
-                    .count();
-                if pt > 0 {
-                    let st = sub.len().min(MAX_CTX_BACK + MAX_CTX_FWD);
-                    let lim = sub.len().min(MAX_CTX_BACK);
-                    if seam_ctx_hit(
-                        ac,
-                        &pre[pre.len() - pt..],
-                        &sub[..st],
-                        pt..pt + lim,
-                        pt..pt + st,
-                    ) {
-                        return Some(false);
-                    }
-                    cs = lim;
-                }
-            }
-            if i == len {
-                let qt = post
-                    .iter()
-                    .take(MAX_CTX_FWD)
-                    .take_while(is_ascii)
-                    .count();
-                if qt > 0 {
-                    let seam = sub.len().saturating_sub(MAX_CTX_FWD);
-                    let copy = seam.saturating_sub(MAX_CTX_BACK);
-                    let st = sub.len() - copy;
-                    if seam_ctx_hit(ac, &sub[copy..], &post[..qt], seam - copy..st, 0..st) {
-                        return Some(false);
-                    }
-                    ce = seam;
-                }
-            }
-            if cs < ce && ascii_ctx_hit(ac, sub, cs..ce, 0..sub.len()) {
-                return Some(false);
-            }
+        if let Some(ac) = ascii_ctx && ascii_sub_ctx_hit(ac, pre, sub, post, a == 0, i == len) {
+            return false;
         }
         prev = Some((i, sub[sub.len() - 1]));
     }
-    Some(true)
+    if has_punct_pair && let (Some(p), Some(&q)) = (prev_tok, post.first()) && pair_falls_back_punct(punct, p, q) {
+        return false;
+    }
+    true
 }
 
 /// Scans a shaping run with the pure-ASCII scanner when `is_ascii_len` is `true`, or the extended
@@ -406,6 +416,7 @@ pub(in crate::engine) struct UiPunctTable {
     edge_unsafe_mask: u128,
     pair_first_mask: u128,
     pair_second_mask: u128,
+    pair_adj_punct: [u128; PUNCT_COUNT],
     fallback_next_ascii: [u16; ASCII_COUNT],
     fallback_next_punct: [u128; PUNCT_COUNT],
     context_rules: Option<Box<PunctContextRuleSet>>,
@@ -707,29 +718,26 @@ pub(super) fn build(
 
     let elig_ap = st.eligible_ap();
     let (mut pair_first_mask, mut pair_second_mask) = (0_u128, 0_u128);
+    let mut pair_adj_punct = [0_u128; PUNCT_COUNT];
     for s1 in 0..ASCII_COUNT {
         let b1 = ASCII_START + s1 as u8;
-        let m = if has_byte(st.ascii_eligible, b1) {
-            st.fallback_next_ascii[s1] & st.punct_eligible
-        } else {
-            0
-        };
+        let m = if has_byte(st.ascii_eligible, b1) { st.fallback_next_ascii[s1] & st.punct_eligible } else { 0 };
         st.fallback_next_ascii[s1] = m;
         if m != 0 {
-            pair_first_mask |= 1_u128 << b1;
+            let bit = 1_u128 << b1;
+            pair_first_mask |= bit;
             pair_second_mask |= (m as u128) << PUNCT_BIT_BASE;
+            let mut rem = m;
+            while rem != 0 { pair_adj_punct[rem.trailing_zeros() as usize] |= bit; rem &= rem - 1; }
         }
     }
     for p1 in 0..PUNCT_COUNT {
-        let m = if st.has_punct(p1) {
-            st.fallback_next_punct[p1] & elig_ap
-        } else {
-            0
-        };
+        let m = if st.has_punct(p1) { st.fallback_next_punct[p1] & elig_ap } else { 0 };
         st.fallback_next_punct[p1] = m;
         if m != 0 {
             pair_first_mask |= 1_u128 << punct_tok(p1);
             pair_second_mask |= m;
+            pair_adj_punct[p1] |= m;
         }
     }
     let context_rules = PunctContextRuleSet::from_audited(st.context_rules, elig_ap);
@@ -742,6 +750,7 @@ pub(super) fn build(
         edge_unsafe_mask: st.edge_unsafe & elig_ap,
         pair_first_mask,
         pair_second_mask,
+        pair_adj_punct,
         fallback_next_ascii: st.fallback_next_ascii,
         fallback_next_punct: st.fallback_next_punct,
         context_rules,

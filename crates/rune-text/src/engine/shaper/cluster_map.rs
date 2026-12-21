@@ -21,6 +21,7 @@ use super::super::unicode::{
     is_zero_width_format_control,
 };
 use super::super::BidiLevel;
+use super::emit_punct::{CharFlags, RunStyles, emit_clean_ascii_punct_slice, emit_clean_ascii_slice};
 
 /// Resolved face selected for one grapheme cluster or ASCII run.
 #[derive(Clone, Debug)]
@@ -568,8 +569,8 @@ pub fn emit_ascii_run(
         text,
         byte_range,
         char_range,
-        infos,
-        char_style_indices,
+        CharFlags::Info(infos),
+        RunStyles::from_slice(char_style_indices),
         style,
         run_style_idx,
         face_id,
@@ -588,8 +589,8 @@ pub(super) fn emit_ascii_run_with_hint(
     text: &str,
     byte_range: Range<usize>,
     char_range: Range<usize>,
-    infos: &[CharInfo],
-    char_style_indices: &[u32],
+    char_flags: CharFlags<'_>,
+    run_styles: RunStyles<'_>,
     style: &SpanInput<'_>,
     run_style_idx: u32,
     face_id: u32,
@@ -619,47 +620,28 @@ pub(super) fn emit_ascii_run_with_hint(
 
     builder.clusters.reserve(char_len);
     if bytes.len() == char_len {
-        super::emit_punct::emit_clean_ascii_slice(
-            builder,
-            bytes,
-            0,
-            bytes.len(),
-            byte_range.start,
-            char_range.start,
-            infos,
-            char_style_indices,
-            style,
-            run_style_idx,
-            single_style,
-            scale,
-            table,
-            used_mask,
-            has_kern,
-            &mut run_advance,
-            &mut run_multi_span,
-        );
+        match char_flags {
+            CharFlags::Info(infos) => emit_clean_ascii_slice(
+                builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, infos, run_styles,
+                style, run_style_idx, single_style, scale, table, used_mask, has_kern, &mut run_advance, &mut run_multi_span,
+            ),
+            CharFlags::Compact(compact) => emit_clean_ascii_slice(
+                builder, bytes, 0, bytes.len(), byte_range.start, char_range.start, compact, run_styles,
+                style, run_style_idx, single_style, scale, table, used_mask, has_kern, &mut run_advance, &mut run_multi_span,
+            ),
+        }
     } else {
-        let punct =
-            punct.or_else(|| table.punct_table()).expect("verified UI punctuation table");
-        super::emit_punct::emit_clean_ascii_punct_slice(
-            builder,
-            bytes,
-            char_len,
-            byte_range.start,
-            char_range.start,
-            infos,
-            char_style_indices,
-            style,
-            run_style_idx,
-            single_style,
-            scale,
-            table,
-            punct,
-            used_mask,
-            has_kern,
-            &mut run_advance,
-            &mut run_multi_span,
-        );
+        let punct = punct.or_else(|| table.punct_table()).expect("verified UI punctuation table");
+        match char_flags {
+            CharFlags::Info(infos) => emit_clean_ascii_punct_slice(
+                builder, bytes, char_len, byte_range.start, char_range.start, infos, run_styles,
+                style, run_style_idx, single_style, scale, table, punct, used_mask, has_kern, &mut run_advance, &mut run_multi_span,
+            ),
+            CharFlags::Compact(compact) => emit_clean_ascii_punct_slice(
+                builder, bytes, char_len, byte_range.start, char_range.start, compact, run_styles,
+                style, run_style_idx, single_style, scale, table, punct, used_mask, has_kern, &mut run_advance, &mut run_multi_span,
+            ),
+        }
     }
 
     let flags = if run_multi_span { RUN_FLAG_HAS_MULTI_SPAN } else { 0 };
@@ -726,10 +708,10 @@ pub fn emit_segmented_ascii_run(
     for &(d_start_u32, d_end_u32, g_end_u32) in span_glyphs {
         let (d_start, d_end, g_end) = (d_start_u32 as usize, d_end_u32 as usize, g_end_u32 as usize);
         if cursor < d_start {
-            super::emit_punct::emit_clean_ascii_slice(
+            emit_clean_ascii_slice(
                 builder, bytes, cursor, d_start, byte_range.start, char_range.start, infos,
-                char_style_indices, style, run_style_idx, false, scale, table, used_mask, has_kern,
-                &mut run_advance, &mut run_multi_span,
+                RunStyles::from_slice(char_style_indices), style, run_style_idx, false, scale, table,
+                used_mask, has_kern, &mut run_advance, &mut run_multi_span,
             );
         }
         emit_shaped_slice(
@@ -753,10 +735,10 @@ pub fn emit_segmented_ascii_run(
         glyph_cursor = g_end;
     }
     if cursor < bytes.len() {
-        super::emit_punct::emit_clean_ascii_slice(
+        emit_clean_ascii_slice(
             builder, bytes, cursor, bytes.len(), byte_range.start, char_range.start, infos,
-            char_style_indices, style, run_style_idx, false, scale, table, used_mask, has_kern,
-            &mut run_advance, &mut run_multi_span,
+            RunStyles::from_slice(char_style_indices), style, run_style_idx, false, scale, table,
+            used_mask, has_kern, &mut run_advance, &mut run_multi_span,
         );
     }
 

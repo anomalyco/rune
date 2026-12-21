@@ -95,42 +95,29 @@ fn next_table_id() -> Option<NonZeroU64> {
 /// Matches `rune_font`'s final `GlyphPosition` rounding (ties away from zero, saturating).
 #[inline]
 const fn round_f32_to_i32(x: f32) -> i32 {
-    if !x.is_finite() {
-        return 0;
-    }
-    if x >= 2_147_483_520.0 {
-        return i32::MAX;
-    }
-    if x <= -2_147_483_648.0 {
-        return i32::MIN;
-    }
-    if x >= 8_388_608.0 || x <= -8_388_608.0 {
-        return x as i32;
-    }
+    if !x.is_finite() { return 0; }
+    if x >= 2_147_483_520.0 { return i32::MAX; }
+    if x <= -2_147_483_648.0 { return i32::MIN; }
+    if x >= 8_388_608.0 || x <= -8_388_608.0 { return x as i32; }
     let trunc = (x as i32) as f32;
     let frac = x - trunc;
-    if frac >= 0.5 {
-        (trunc + 1.0) as i32
-    } else if frac <= -0.5 {
-        (trunc - 1.0) as i32
-    } else {
-        trunc as i32
-    }
+    if frac >= 0.5 { (trunc + 1.0) as i32 } else if frac <= -0.5 { (trunc - 1.0) as i32 } else { trunc as i32 }
 }
 
 #[inline]
 pub(crate) const fn slot_to_byte(slot: usize) -> u8 {
-    match slot {
-        SLOT_CR => b'\r',
-        SLOT_LF => b'\n',
-        _ => ASCII_START + slot as u8,
-    }
+    match slot { SLOT_CR => b'\r', SLOT_LF => b'\n', _ => ASCII_START + slot as u8 }
 }
 
 #[inline]
-pub(crate) const fn has_byte(mask: u128, byte: u8) -> bool {
-    (mask & (1_u128 << byte)) != 0
-}
+pub(crate) const fn has_byte(mask: u128, byte: u8) -> bool { (mask & (1_u128 << byte)) != 0 }
+
+/// Precomputed single-bit `u128` masks for ASCII bytes `0..128` (replaces multi-insn `1_u128 << b`).
+pub(crate) static ASCII_BIT_LUT: [u128; 128] = {
+    let (mut t, mut b) = ([0_u128; 128], 0_usize);
+    while b < 128 { t[b] = 1_u128 << b; b += 1; }
+    t
+};
 
 /// Scans `bytes` in one pass for plain ASCII (`0x20..=0x7E`, `\r`, `\n`), returning its 128-bit
 /// presence mask or `None` if any byte lies outside that set.
@@ -141,16 +128,13 @@ pub fn scan_plain_ascii(bytes: &[u8]) -> Option<u128> {
     let rem = chunks.remainder();
     for c in chunks {
         let (b0, b1, b2, b3) = (c[0], c[1], c[2], c[3]);
-        if (b0 | b1 | b2 | b3) >= 0x80 {
-            return None;
-        }
-        all |= (1_u128 << b0) | (1_u128 << b1) | (1_u128 << b2) | (1_u128 << b3);
+        if (b0 | b1 | b2 | b3) >= 0x80 { return None; }
+        all |= ASCII_BIT_LUT[usize::from(b0)] | ASCII_BIT_LUT[usize::from(b1)]
+            | ASCII_BIT_LUT[usize::from(b2)] | ASCII_BIT_LUT[usize::from(b3)];
     }
     for &b in rem {
-        if b >= 0x80 {
-            return None;
-        }
-        all |= 1_u128 << b;
+        if b >= 0x80 { return None; }
+        all |= ASCII_BIT_LUT[usize::from(b)];
     }
     ((all & !ALL_AUDITED_MASK) == 0).then_some(all)
 }

@@ -258,6 +258,7 @@ impl TextSystem {
         }
 
         let engine: &mut crate::engine::EngineScratch = &mut *self.engine_scratch;
+        engine.analysis.ensure_info(text);
         let mut out = engine.shaper.take_pre_trak_scratch();
         {
             let override_spans = arena.compose(text, &default_span);

@@ -21,6 +21,7 @@ use super::super::spans::{FlattenedSpans, SpanInput};
 use super::super::BidiLevel;
 use super::cache::{AsciiHotKeyRef, DataKey, InstanceKeyRef, PlanKeyRef, resolve_metrics_in};
 use super::cluster_map::{emit_ascii_run_with_hint, emit_segmented_ascii_run, emit_shaped_run};
+use super::emit_punct::{CharFlags, RunStyles};
 use super::face_select::CachedFace;
 use super::{AsciiTableState, Shaper, segmented};
 
@@ -145,7 +146,8 @@ impl Shaper {
                         let metrics_index = builder.intern_metrics(metrics);
                         emit_ascii_run_with_hint(
                             builder, ctx.text, ctx.byte_range.clone(), ctx.char_range.clone(),
-                            ctx.analysis.char_info(), ctx.flattened.char_style_indices, ctx.style,
+                            CharFlags::Info(ctx.analysis.char_info()),
+                            RunStyles::from_slice(ctx.flattened.char_style_indices), ctx.style,
                             ctx.run_style_idx, ctx.face_id, metrics_index, upem, ctx.bidi_level, t,
                             used_mask, ctx.single_style,
                         );

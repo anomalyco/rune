@@ -20,9 +20,10 @@ use crate::fonts::collection::FamilyId;
 use super::super::analyze::Analysis;
 use super::super::ascii_table::PUNCT_VIRTUAL_MASK;
 use super::super::shaped::{ShapedFace, ShapedParagraphBuilder};
-use super::super::spans::{FlattenedSpans, SpanInput};
+use super::super::spans::SpanInput;
 use super::super::{BidiLevel, Feature as SpanFeature, FontMetrics, Variation};
 use super::cluster_map::emit_ascii_run_with_hint;
+use super::emit_punct::{RunStyles, char_flags};
 use super::face_select::{CachedFace, SelectedFaceRef};
 use super::{
     ASCII_CACHE_CAP, AsciiTableState, EST_SHAPE_PLAN_BYTES, EST_SHAPER_DATA_BYTES,
@@ -670,7 +671,7 @@ impl Shaper {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn try_shape_ascii_hot(
         &mut self, hot_key: &AsciiHotKeyRef<'_>, text: &str, analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>, style: &SpanInput<'_>, run_style_idx: u32,
+        run_styles: RunStyles<'_>, style: &SpanInput<'_>, run_style_idx: u32,
         byte_range: &Range<usize>, char_range: &Range<usize>, bidi_level: BidiLevel,
         selected: &CachedFace, used_mask: u128, whole_text: bool, require_ascii_table: bool,
         single_style: bool, builder: &mut ShapedParagraphBuilder,
@@ -710,8 +711,8 @@ impl Shaper {
         let face_id = intern_selected_face(builder, selected.as_ref(self.face_buckets.first_face()));
         let metrics_index = builder.intern_metrics(metrics);
         emit_ascii_run_with_hint(
-            builder, text, byte_range.clone(), char_range.clone(), analysis.char_info(),
-            flattened.char_style_indices, style, run_style_idx, face_id, metrics_index, upem,
+            builder, text, byte_range.clone(), char_range.clone(), char_flags(analysis),
+            run_styles, style, run_style_idx, face_id, metrics_index, upem,
             bidi_level, table, used_mask, single_style,
         );
         self.ascii_cache.touch(ascii_slot);

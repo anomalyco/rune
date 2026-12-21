@@ -17,20 +17,69 @@ use crate::fonts::locale::Script;
 
 use super::super::analyze::Analysis;
 use super::super::ascii_table::{
-    ALL_AUDITED_MASK, PUNCT_BIT_BASE, PUNCT_VIRTUAL_MASK, decode_punct_at, scan_plain_ascii,
-    scan_plain_ascii_or_punct, scan_punct_bits,
+    ALL_AUDITED_MASK, ASCII_BIT_LUT, PUNCT_BIT_BASE, PUNCT_VIRTUAL_MASK, decode_punct_at,
+    scan_plain_ascii, scan_plain_ascii_or_punct, scan_punct_bits,
 };
 use super::super::shaped::ShapedParagraphBuilder;
-use super::super::spans::{FlattenedSpans, SpanInput};
+use super::super::spans::{FlattenedSpans, SpanInput, StyleRun};
 use super::super::{BidiLevel, InlineBox};
 #[cfg(test)]
 use super::cache;
 use super::cache::{AsciiHotKeyRef, HotOutcome, HotProbe};
 use super::cluster_map::emit_ascii_run_with_hint;
+use super::emit_punct::{RunStyles, char_flags};
 use super::face_select::{CachedFace, FirstFaceCache, masks_cover};
-use super::{AsciiFontHint, AsciiTableState, Shaper};
+use super::{ASCII_CACHE_CAP, AsciiFontHint, AsciiTableState, METRICS_CACHE_CAP, Shaper, window};
 
-const RESOLVED_SLOTS: usize = 32;
+const STYLE_CACHE_SLOTS: usize = 8;
+const _: () = assert!(ASCII_CACHE_CAP <= 64 && METRICS_CACHE_CAP <= 128);
+
+pub(super) enum AnalysisRef<'a> { Shared(&'a Analysis), Mut(&'a mut Analysis) }
+impl AnalysisRef<'_> {
+    #[inline] fn get(&self) -> &Analysis { match self { Self::Shared(a) => a, Self::Mut(a) => a } }
+    #[inline] fn ensure_info(&mut self, text: &str) { if let Self::Mut(a) = self { a.ensure_info(text); } }
+}
+
+pub(super) enum FlattenedRef<'f, 'a, 's> {
+    Shared(&'f FlattenedSpans<'a, 's>),
+    Lazy(&'f mut FlattenedSpans<'a, 's>, Option<&'s mut Vec<u32>>),
+}
+impl<'a, 's> FlattenedRef<'_, 'a, 's> {
+    #[inline] fn get(&self) -> &FlattenedSpans<'a, 's> { match self { Self::Shared(f) => f, Self::Lazy(f, _) => f } }
+    #[inline] fn ensure_char_styles(&mut self) {
+        if let Self::Lazy(f, buf) = self && let Some(v) = buf.take() {
+            f.char_style_indices = fill_char_styles(f.runs, v);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn fill_char_styles<'s>(runs: &[StyleRun], v: &'s mut Vec<u32>) -> &'s [u32] {
+    v.clear();
+    v.reserve(runs.last().map_or(0, |r| r.char_range.end));
+    for sr in runs { v.resize(sr.char_range.end, sr.style_index); }
+    v.as_slice()
+}
+
+#[inline]
+fn run_styles_for<'a>(flattened: &'a FlattenedRef<'_, '_, '_>, r: FusedRun) -> RunStyles<'a> {
+    let fl = flattened.get();
+    if !fl.char_style_indices.is_empty() { RunStyles::Slice(fl.char_style_indices) }
+    else if matches!(flattened, FlattenedRef::Lazy(_, Some(_))) {
+        if r.single_style { RunStyles::Uniform }
+        else { RunStyles::Runs(&fl.runs[(r.first_sr as usize)..=(r.last_sr as usize)]) }
+    } else { RunStyles::DefaultZero }
+}
+
+#[inline]
+fn same_resolved_style(a: &SpanInput<'_>, b: &SpanInput<'_>) -> bool {
+    a.font_size.to_bits() == b.font_size.to_bits()
+        && a.locale == b.locale
+        && (a.letter_spacing.abs() > 1e-6) == (b.letter_spacing.abs() > 1e-6)
+        && a.variations == b.variations
+        && a.features == b.features
+}
 
 /// 128-bit mask of ASCII alphabetic bytes (`'A'..='Z'` and `'a'..='z'`).
 pub(super) const ASCII_ALPHA_MASK: u128 =
@@ -64,71 +113,21 @@ pub(in crate::engine) struct StyleMetricsHint {
 impl Default for StyleMetricsHint {
     #[inline]
     fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            identity: EMPTY_HINT_IDENTITY,
-            styles_len: 0,
-            metrics_len: 0,
-            runs_len: 0,
-            faces_len: 0,
-            text_len: 0,
-            first_blob_id: 0,
-        }
+        Self { entries: Vec::new(), identity: EMPTY_HINT_IDENTITY, styles_len: 0, metrics_len: 0, runs_len: 0, faces_len: 0, text_len: 0, first_blob_id: 0 }
     }
 }
 
 impl StyleMetricsHint {
     const UNSET: u32 = u32::MAX;
-
+    #[inline] fn clear_meta(&mut self) { (self.identity, self.styles_len, self.metrics_len, self.runs_len, self.faces_len, self.text_len, self.first_blob_id) = (EMPTY_HINT_IDENTITY, 0, 0, 0, 0, 0, 0); }
+    #[inline] pub(super) fn clear(&mut self) { self.entries.clear(); self.clear_meta(); }
+    pub(super) fn clear_and_shrink(&mut self) { self.clear(); self.entries.shrink_to(0); }
+    #[inline] fn prepare(&mut self, styles_len: usize) { self.entries.clear(); self.entries.resize(styles_len, Self::UNSET); }
+    #[inline] fn record(&mut self, style_index: u32, metrics_index: u32) { if let Some(slot) = self.entries.get_mut(style_index as usize) { *slot = metrics_index; } }
     #[inline]
-    fn clear_meta(&mut self) {
-        self.identity = EMPTY_HINT_IDENTITY;
-        self.styles_len = 0;
-        self.metrics_len = 0;
-        self.runs_len = 0;
-        self.faces_len = 0;
-        self.text_len = 0;
-        self.first_blob_id = 0;
-    }
-
-    #[inline]
-    pub(super) fn clear(&mut self) {
-        self.entries.clear();
-        self.clear_meta();
-    }
-
-    pub(super) fn clear_and_shrink(&mut self) {
-        self.clear();
-        self.entries.shrink_to(0);
-    }
-
-    #[inline]
-    fn prepare(&mut self, styles_len: usize) {
-        self.entries.clear();
-        self.entries.resize(styles_len, Self::UNSET);
-    }
-
-    #[inline]
-    fn record(&mut self, style_index: u32, metrics_index: u32) {
-        if let Some(slot) = self.entries.get_mut(style_index as usize) {
-            *slot = metrics_index;
-        }
-    }
-
-    #[inline]
-    fn commit(
-        &mut self,
-        identity: (u64, u64),
-        styles_len: usize,
-        builder: &ShapedParagraphBuilder,
-    ) {
-        self.identity = identity;
-        self.styles_len = styles_len;
-        self.metrics_len = builder.font_metrics.len();
-        self.runs_len = builder.runs.len();
-        self.faces_len = builder.faces.len();
-        self.text_len = builder.text_len;
-        self.first_blob_id = builder.faces.first().map_or(0, |f| f.blob.id());
+    fn commit(&mut self, identity: (u64, u64), styles_len: usize, builder: &ShapedParagraphBuilder) {
+        (self.identity, self.styles_len, self.metrics_len, self.runs_len, self.faces_len, self.text_len, self.first_blob_id) =
+            (identity, styles_len, builder.font_metrics.len(), builder.runs.len(), builder.faces.len(), builder.text_len, builder.faces.first().map_or(0, |f| f.blob.id()));
     }
 
     #[inline]
@@ -212,52 +211,28 @@ pub(super) struct FusedRun {
 }
 
 #[derive(Clone, Copy)]
-struct ResolvedStyle {
-    ascii_slot: u8,
-    metrics_slot: u8,
-    face_id: u32,
-    metrics_index: u32,
-    upem: f32,
-}
-
+struct ResolvedStyle { ascii_slot: u8, metrics_slot: u8, face_id: u32, metrics_index: u32, upem: f32 }
 impl ResolvedStyle {
-    const EMPTY: Self = Self {
-        ascii_slot: 0,
-        metrics_slot: 0,
-        face_id: 0,
-        metrics_index: 0,
-        upem: 0.0,
-    };
+    const EMPTY: Self = Self { ascii_slot: 0, metrics_slot: 0, face_id: 0, metrics_index: 0, upem: 0.0 };
+}
+#[derive(Clone, Copy)]
+struct ResolvedEntry { style_index: u32, face_slot: u8, resolved: ResolvedStyle }
+impl ResolvedEntry {
+    const EMPTY: Self = Self { style_index: 0, face_slot: 0, resolved: ResolvedStyle::EMPTY };
 }
 
 /// Returns the first index `i` in `levels` where `levels[i] != target`, scanning 8 entries per
 /// iteration with safe, alignment- and endian-independent little-endian SWAR loads.
 #[inline(always)]
 pub(super) fn find_level_change(levels: &[BidiLevel], target: BidiLevel) -> Option<usize> {
-    let want = target.to_u8();
-    let splat = u64::from_le_bytes([want; 8]);
-    let mut offset = 0_usize;
-    for chunk in levels.chunks_exact(8) {
-        let word = u64::from_le_bytes([
-            chunk[0].to_u8(),
-            chunk[1].to_u8(),
-            chunk[2].to_u8(),
-            chunk[3].to_u8(),
-            chunk[4].to_u8(),
-            chunk[5].to_u8(),
-            chunk[6].to_u8(),
-            chunk[7].to_u8(),
-        ]);
-        let diff = word ^ splat;
-        if diff != 0 {
-            return Some(offset + ((diff.trailing_zeros() as usize) >> 3));
-        }
+    let (splat, mut offset) = (u64::from_le_bytes([target.to_u8(); 8]), 0_usize);
+    for c in levels.chunks_exact(8) {
+        let w = u64::from_le_bytes([c[0].to_u8(), c[1].to_u8(), c[2].to_u8(), c[3].to_u8(), c[4].to_u8(), c[5].to_u8(), c[6].to_u8(), c[7].to_u8()]);
+        let diff = w ^ splat;
+        if diff != 0 { return Some(offset + ((diff.trailing_zeros() as usize) >> 3)); }
         offset += 8;
     }
-    levels[offset..]
-        .iter()
-        .position(|&l| l != target)
-        .map(|rel| offset + rel)
+    levels[offset..].iter().position(|&l| l != target).map(|rel| offset + rel)
 }
 
 /// Scans exactly `rem_chars` UTF-8 scalars from `bytes` (audited ASCII or `decode_punct_at`
@@ -275,20 +250,14 @@ fn scan_n_chars_ascii_or_punct(bytes: &[u8], mut rem_chars: usize) -> Option<(us
             let mut ascii = 0_u128;
             let mut k = 0_usize;
             while k + 4 <= max_ascii {
-                let (b0, b1, b2, b3) = (
-                    bytes[i + k],
-                    bytes[i + k + 1],
-                    bytes[i + k + 2],
-                    bytes[i + k + 3],
-                );
-                if (b0 | b1 | b2 | b3) >= 0x80 {
-                    break;
-                }
-                ascii |= (1_u128 << b0) | (1_u128 << b1) | (1_u128 << b2) | (1_u128 << b3);
+                let (b0, b1, b2, b3) = (bytes[i + k], bytes[i + k + 1], bytes[i + k + 2], bytes[i + k + 3]);
+                if (b0 | b1 | b2 | b3) >= 0x80 { break; }
+                ascii |= ASCII_BIT_LUT[usize::from(b0)] | ASCII_BIT_LUT[usize::from(b1)]
+                    | ASCII_BIT_LUT[usize::from(b2)] | ASCII_BIT_LUT[usize::from(b3)];
                 k += 4;
             }
             while k < max_ascii && bytes[i + k] < 0x80 {
-                ascii |= 1_u128 << bytes[i + k];
+                ascii |= ASCII_BIT_LUT[usize::from(bytes[i + k])];
                 k += 1;
             }
             if (ascii & !ALL_AUDITED_MASK) != 0 {
@@ -309,37 +278,69 @@ fn scan_n_chars_ascii_or_punct(bytes: &[u8], mut rem_chars: usize) -> Option<(us
 }
 
 impl Shaper {
+    /// Like [`Self::shape_into`], accepting mutable `analysis` and an optional lazy
+    /// `char_style_indices` scratch buffer materialized only when falling off `fast_ltr`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn shape_into_mut<'a, 's>(
+        &mut self, text: &str, analysis: &mut Analysis, flattened: &mut FlattenedSpans<'a, 's>,
+        lazy_styles: Option<&'s mut Vec<u32>>, inline_boxes: &[InlineBox],
+        collection: &FontCollection, builder: &mut ShapedParagraphBuilder,
+    ) {
+        self.shape_into_ref(text, AnalysisRef::Mut(analysis), FlattenedRef::Lazy(flattened, lazy_styles), inline_boxes, collection, builder);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn shape_into_ref(
+        &mut self, text: &str, mut analysis: AnalysisRef<'_>, mut flattened: FlattenedRef<'_, '_, '_>,
+        inline_boxes: &[InlineBox], collection: &FontCollection, builder: &mut ShapedParagraphBuilder,
+    ) {
+        self.last_certified_ascii_table = None;
+        if text.is_empty() || flattened.get().styles.is_empty() { return; }
+        let char_count = analysis.get().char_len();
+        self.face_buckets.begin_shape();
+        let identity = collection.cache_identity();
+        self.seg_scratch.on_shape_text_start(char_count);
+        if self.try_shape_fast_ltr(text, &mut analysis, &mut flattened, inline_boxes, collection, identity, builder) {
+            let _ = self.seg_scratch.on_shape_text_end(char_count);
+            self.sync_retained_bytes();
+            return;
+        }
+        analysis.ensure_info(text);
+        flattened.ensure_char_styles();
+        let (an, fl) = (analysis.get(), flattened.get());
+        let mut segments = std::mem::take(&mut self.segments_scratch);
+        let mut box_splits = std::mem::take(&mut self.box_splits_scratch);
+        window::itemize_segments_into(text, 0..text.len(), an, fl, inline_boxes, &mut box_splits, &mut segments);
+        let mut grew = false;
+        for seg in &segments {
+            let style = &fl.styles[seg.style_index as usize];
+            let _ = self.shape_segment(text, an, fl, style, seg, collection, identity, builder, &mut grew, true, None);
+        }
+        (self.segments_scratch, self.box_splits_scratch) = (segments, box_splits);
+        let _ = (grew, self.seg_scratch.on_shape_text_end(char_count));
+        self.sync_retained_bytes();
+    }
+
     /// Attempts to itemize, select faces, and shape `text` in a single fused LTR ASCII/punct pass.
     /// Returns `false` with `builder` completely untouched on any unsupported case.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn try_shape_fast_ltr(
-        &mut self,
-        text: &str,
-        analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>,
-        inline_boxes: &[InlineBox],
-        collection: &FontCollection,
-        identity: (u64, u64),
+    fn try_shape_fast_ltr(
+        &mut self, text: &str, analysis: &mut AnalysisRef<'_>, flattened: &mut FlattenedRef<'_, '_, '_>,
+        inline_boxes: &[InlineBox], collection: &FontCollection, identity: (u64, u64),
         builder: &mut ShapedParagraphBuilder,
     ) -> bool {
-        let char_count = analysis.char_info().len();
-        let levels = analysis.bidi_levels();
-        if !self.ascii_fast_path
-            || !inline_boxes.is_empty()
-            || !analysis.paragraph_level().is_ltr()
-            || flattened.runs.is_empty()
-            || char_count == 0
-            || text.len() > u32::MAX as usize
-            || char_count > u32::MAX as usize
-            || flattened.runs.len() > u32::MAX as usize
+        let (an, fl) = (analysis.get(), flattened.get());
+        let (char_count, levels) = (an.char_len(), an.bidi_levels());
+        if !self.ascii_fast_path || !inline_boxes.is_empty() || !an.paragraph_level().is_ltr()
+            || fl.runs.is_empty() || char_count == 0 || text.len() > u32::MAX as usize
+            || char_count > u32::MAX as usize || fl.runs.len() > u32::MAX as usize
             || (!levels.is_empty() && levels.len() < char_count)
         {
             return false;
         }
         let mut runs = std::mem::take(&mut self.fused_runs_scratch);
         runs.clear();
-        let ok =
-            self.collect_fast_ltr_runs(text, analysis, flattened, collection, identity, &mut runs);
+        let ok = self.collect_fast_ltr_runs(text, an, fl, collection, identity, &mut runs);
         if !ok || runs.is_empty() {
             self.fused_runs_scratch = runs;
             return false;
@@ -350,43 +351,27 @@ impl Shaper {
     }
 
     fn collect_fast_ltr_runs(
-        &mut self,
-        text: &str,
-        analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>,
-        collection: &FontCollection,
-        identity: (u64, u64),
-        runs: &mut Vec<FusedRun>,
+        &mut self, text: &str, analysis: &Analysis, flattened: &FlattenedSpans<'_, '_>,
+        collection: &FontCollection, identity: (u64, u64), runs: &mut Vec<FusedRun>,
     ) -> bool {
-        let bytes = text.as_bytes();
-        let infos = analysis.char_info();
-        let levels = analysis.bidi_levels();
-        let para_lvl = analysis.paragraph_level();
+        let (bytes, char_count, levels, para_lvl) = (text.as_bytes(), analysis.char_len(), analysis.bidi_levels(), analysis.paragraph_level());
         let has_levels = !levels.is_empty();
         let cache_faces = flattened.runs.len() > 1 || has_levels;
-        let mut style_face = [u8::MAX; RESOLVED_SLOTS];
+        let (mut face_cache, mut face_cache_len) = ([(0_u32, u8::MAX); STYLE_CACHE_SLOTS], 0_usize);
         self.face_buckets.first_face_mut().sync_identity(identity);
         let start_evictions = self.face_buckets.first_face().evictions();
 
         for (sr_idx, sr) in flattened.runs.iter().enumerate() {
             let (mut ci, run_c_end) = (sr.char_range.start, sr.char_range.end);
             let (mut bi, run_b_end) = (sr.byte_range.start, sr.byte_range.end);
-            if ci >= run_c_end {
-                continue;
-            }
+            if ci >= run_c_end { continue; }
             let run_si = sr.style_index;
-            if run_b_end > bytes.len()
-                || run_c_end > infos.len()
-                || bi >= run_b_end
-                || (run_si as usize) >= flattened.styles.len()
-            {
+            if run_b_end > bytes.len() || run_c_end > char_count || bi >= run_b_end || (run_si as usize) >= flattened.styles.len() {
                 return false;
             }
             let style = &flattened.styles[run_si as usize];
             while ci < run_c_end {
-                if !infos[ci].is_grapheme_start() {
-                    return false;
-                }
+                if !analysis.is_grapheme_start(ci) { return false; }
                 let (lvl, seg_end_c) = if !has_levels {
                     (para_lvl, run_c_end)
                 } else {
@@ -418,37 +403,27 @@ impl Shaper {
                     };
                     (bi + blen, mask)
                 };
-                let si_usize = run_si as usize;
-                let cached_slot = if cache_faces && si_usize < RESOLVED_SLOTS {
-                    style_face[si_usize]
-                } else {
-                    u8::MAX
-                };
+                let (mut cached_slot, mut cached_pos) = (u8::MAX, usize::MAX);
+                if cache_faces {
+                    for (pos, &(csi, slot)) in face_cache[..face_cache_len].iter().enumerate() {
+                        if csi == run_si || flattened.styles[csi as usize].same_font_query_as(style) {
+                            (cached_slot, cached_pos) = (slot, pos);
+                            break;
+                        }
+                    }
+                }
                 let face_slot = if cached_slot != u8::MAX
-                    && first_face_slot_covers(
-                        self.face_buckets.first_face(),
-                        cached_slot,
-                        sub_mask,
-                        self.ascii_font_hint,
-                    ) {
+                    && first_face_slot_covers(self.face_buckets.first_face(), cached_slot, sub_mask, self.ascii_font_hint)
+                {
                     cached_slot
                 } else {
                     let Some(CachedFace::Slot(slot)) = self.face_buckets.select_ascii_face_cached(
-                        collection,
-                        identity,
-                        &style.families,
-                        style.attributes(),
-                        sub_mask,
-                        self.ascii_font_hint,
-                        None,
-                    ) else {
-                        return false;
-                    };
-                    if self.face_buckets.first_face().evictions() != start_evictions {
-                        return false;
-                    }
-                    if cache_faces && si_usize < RESOLVED_SLOTS {
-                        style_face[si_usize] = slot;
+                        collection, identity, &style.families, style.attributes(), sub_mask, self.ascii_font_hint, None,
+                    ) else { return false; };
+                    if self.face_buckets.first_face().evictions() != start_evictions { return false; }
+                    if cache_faces {
+                        if cached_pos < face_cache_len { face_cache[cached_pos] = (run_si, slot); }
+                        else if face_cache_len < STYLE_CACHE_SLOTS { face_cache[face_cache_len] = (run_si, slot); face_cache_len += 1; }
                     }
                     slot
                 };
@@ -488,77 +463,67 @@ impl Shaper {
                 bi = seg_end_b;
             }
         }
-        runs.first()
-            .is_some_and(|r| r.byte_start == 0 && r.char_start == 0)
-            && runs.last().is_some_and(|r| {
-                r.byte_end as usize == bytes.len() && r.char_end as usize == infos.len()
-            })
+        runs.first().is_some_and(|r| r.byte_start == 0 && r.char_start == 0)
+            && runs.last().is_some_and(|r| r.byte_end as usize == bytes.len() && r.char_end as usize == char_count)
+    }
+
+    #[inline]
+    fn flush_touches(&mut self, ascii: &mut u64, metrics: &mut u128) {
+        let (mut a, mut m) = (*ascii, *metrics);
+        if a == 0 && m == 0 { return; }
+        while a != 0 { self.ascii_cache.touch(a.trailing_zeros() as usize); a &= a - 1; }
+        while m != 0 { self.metrics_cache.touch(m.trailing_zeros() as usize); m &= m - 1; }
+        (*ascii, *metrics) = (0, 0);
     }
 
     fn emit_fast_ltr_runs(
-        &mut self,
-        text: &str,
-        analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>,
-        identity: (u64, u64),
-        runs: &[FusedRun],
-        builder: &mut ShapedParagraphBuilder,
+        &mut self, text: &str, analysis: &mut AnalysisRef<'_>, flattened: &mut FlattenedRef<'_, '_, '_>,
+        identity: (u64, u64), runs: &[FusedRun], builder: &mut ShapedParagraphBuilder,
     ) {
         let mut grew = false;
-        let styles_len = flattened.styles.len();
-        self.face_buckets
-            .first_face_mut()
-            .style_metrics
-            .prepare(styles_len);
+        let styles_len = flattened.get().styles.len();
+        self.face_buckets.first_face_mut().style_metrics.prepare(styles_len);
         if let [only] = *runs {
             let whole_text = only.byte_start == 0 && (only.byte_end as usize) == text.len();
             let runs_before = builder.runs.len();
-            let _ = self.emit_fast_ltr_run(
-                text, analysis, flattened, only, whole_text, None, builder, &mut grew,
-            );
-            self.record_fused_style_metrics(flattened, only, runs_before, builder);
+            let (mut ta, mut tm) = (0_u64, 0_u128);
+            let _ = self.emit_fast_ltr_run(text, analysis, flattened, only, whole_text, None, &mut ta, &mut tm, builder, &mut grew);
+            self.record_fused_style_metrics(flattened.get(), only, runs_before, builder);
         } else {
             self.emit_multi_fast_ltr_runs(text, analysis, flattened, runs, builder, &mut grew);
         }
-        self.face_buckets
-            .first_face_mut()
-            .style_metrics
-            .commit(identity, styles_len, builder);
+        self.face_buckets.first_face_mut().style_metrics.commit(identity, styles_len, builder);
         let _ = grew;
     }
 
     fn emit_multi_fast_ltr_runs(
-        &mut self,
-        text: &str,
-        analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>,
-        runs: &[FusedRun],
-        builder: &mut ShapedParagraphBuilder,
-        grew: &mut bool,
+        &mut self, text: &str, analysis: &mut AnalysisRef<'_>, flattened: &mut FlattenedRef<'_, '_, '_>,
+        runs: &[FusedRun], builder: &mut ShapedParagraphBuilder, grew: &mut bool,
     ) {
-        let mut resolved = [ResolvedStyle::EMPTY; RESOLVED_SLOTS];
-        let mut resolved_mask = 0_u32;
-        let mut hot_gen = self.ascii_hot.generation();
+        let (mut resolved, mut resolved_len) = ([ResolvedEntry::EMPTY; STYLE_CACHE_SLOTS], 0_usize);
+        let (mut hot_gen, mut touched_ascii, mut touched_metrics) = (self.ascii_hot.generation(), 0_u64, 0_u128);
         for &r in runs {
-            let si = r.style_index as usize;
-            let cached =
-                (si < RESOLVED_SLOTS && (resolved_mask & (1_u32 << si)) != 0).then(|| resolved[si]);
+            let cached = {
+                let (fl, ff) = (flattened.get(), self.face_buckets.first_face());
+                let style = &fl.styles[r.style_index as usize];
+                resolved[..resolved_len].iter().find_map(|e| {
+                    ((e.style_index == r.style_index || same_resolved_style(&fl.styles[e.style_index as usize], style))
+                        && same_first_face_slot(ff, e.face_slot, r.face_slot))
+                        .then_some(e.resolved)
+                })
+            };
             let runs_before = builder.runs.len();
-            let updated =
-                self.emit_fast_ltr_run(text, analysis, flattened, r, false, cached, builder, grew);
+            let updated = self.emit_fast_ltr_run(text, analysis, flattened, r, false, cached, &mut touched_ascii, &mut touched_metrics, builder, grew);
             let cur_gen = self.ascii_hot.generation();
             if cur_gen != hot_gen {
-                resolved_mask = 0;
-                hot_gen = cur_gen;
-            } else if cached.is_none()
-                && let Some(rs) = updated
-                && si < RESOLVED_SLOTS
-            {
-                resolved[si] = rs;
-                resolved_mask |= 1_u32 << si;
+                (resolved_len, hot_gen, touched_ascii, touched_metrics) = (0, cur_gen, 0, 0);
+            } else if cached.is_none() && let Some(rs) = updated && resolved_len < STYLE_CACHE_SLOTS {
+                resolved[resolved_len] = ResolvedEntry { style_index: r.style_index, face_slot: r.face_slot, resolved: rs };
+                resolved_len += 1;
             }
-            self.record_fused_style_metrics(flattened, r, runs_before, builder);
+            self.record_fused_style_metrics(flattened.get(), r, runs_before, builder);
         }
+        self.flush_touches(&mut touched_ascii, &mut touched_metrics);
     }
 
     #[inline]
@@ -587,36 +552,25 @@ impl Shaper {
 
     #[allow(clippy::too_many_arguments)]
     fn emit_fast_ltr_run(
-        &mut self,
-        text: &str,
-        analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>,
-        r: FusedRun,
-        whole_text: bool,
-        cached: Option<ResolvedStyle>,
-        builder: &mut ShapedParagraphBuilder,
-        grew: &mut bool,
+        &mut self, text: &str, analysis: &mut AnalysisRef<'_>, flattened: &mut FlattenedRef<'_, '_, '_>,
+        r: FusedRun, whole_text: bool, cached: Option<ResolvedStyle>,
+        touched_ascii: &mut u64, touched_metrics: &mut u128,
+        builder: &mut ShapedParagraphBuilder, grew: &mut bool,
     ) -> Option<ResolvedStyle> {
-        let style = &flattened.styles[r.style_index as usize];
         let byte_range = (r.byte_start as usize)..(r.byte_end as usize);
         let char_range = (r.char_start as usize)..(r.char_end as usize);
         let hot_probe = if let Some(rs) = cached {
+            let (fl, an, run_styles) = (flattened.get(), analysis.get(), run_styles_for(flattened, r));
+            let style = &fl.styles[r.style_index as usize];
             match self.try_emit_resolved_ascii_run(
-                rs,
-                text,
-                analysis,
-                flattened,
-                style,
-                r,
-                &byte_range,
-                &char_range,
-                whole_text,
-                builder,
+                rs, text, an, run_styles, style, r, &byte_range, &char_range, whole_text, touched_ascii, touched_metrics, builder,
             ) {
                 None => return Some(rs),
                 Some(probe) => probe,
             }
-        } else if !self.capture_last_ascii_table && style.locale.is_none() {
+        } else if !self.capture_last_ascii_table && flattened.get().styles[r.style_index as usize].locale.is_none() {
+            let (fl, an, run_styles) = (flattened.get(), analysis.get(), run_styles_for(flattened, r));
+            let style = &fl.styles[r.style_index as usize];
             let selected = CachedFace::Slot(r.face_slot);
             let (blob_id, face_index, synthesis) = {
                 let sel = selected.as_ref(self.face_buckets.first_face());
@@ -624,68 +578,32 @@ impl Shaper {
             };
             let synth = synthesis.variation_settings();
             if let Some(hk) = AsciiHotKeyRef::try_new(
-                blob_id,
-                face_index,
-                style.font_size.to_bits(),
-                style.letter_spacing.abs() > 1e-6,
-                synth,
-                style.variations,
-                style.features,
+                blob_id, face_index, style.font_size.to_bits(), style.letter_spacing.abs() > 1e-6,
+                synth, style.variations, style.features,
             ) {
                 self.last_certified_ascii_table = None;
                 match self.try_shape_ascii_hot(
-                    &hk,
-                    text,
-                    analysis,
-                    flattened,
-                    style,
-                    r.style_index,
-                    &byte_range,
-                    &char_range,
-                    r.bidi_level,
-                    &selected,
-                    r.used_mask,
-                    whole_text,
-                    false,
-                    r.single_style,
-                    builder,
+                    &hk, text, an, run_styles, style, r.style_index, &byte_range, &char_range,
+                    r.bidi_level, &selected, r.used_mask, whole_text, false, r.single_style, builder,
                 ) {
-                    HotOutcome::Hit(hit) => {
-                        return Some(ResolvedStyle {
-                            ascii_slot: hit.ascii_slot as u8,
-                            metrics_slot: hit.metrics_slot as u8,
-                            face_id: hit.face_id,
-                            metrics_index: hit.metrics_index,
-                            upem: hit.upem,
-                        });
-                    }
+                    HotOutcome::Hit(hit) => return Some(ResolvedStyle {
+                        ascii_slot: hit.ascii_slot as u8, metrics_slot: hit.metrics_slot as u8,
+                        face_id: hit.face_id, metrics_index: hit.metrics_index, upem: hit.upem,
+                    }),
                     HotOutcome::RejectedByContext(slot) => HotProbe::Rejected(slot),
                     HotOutcome::Miss => HotProbe::Skip,
                 }
-            } else {
-                HotProbe::Skip
-            }
-        } else {
-            HotProbe::Skip
-        };
+            } else { HotProbe::Skip }
+        } else { HotProbe::Skip };
+        self.flush_touches(touched_ascii, touched_metrics);
+        analysis.ensure_info(text);
+        flattened.ensure_char_styles();
+        let (fl, an) = (flattened.get(), analysis.get());
+        let style = &fl.styles[r.style_index as usize];
         let _ = self.shape_single_run(
-            text,
-            analysis,
-            flattened,
-            style,
-            r.style_index,
-            byte_range,
-            char_range,
-            Script::from_bytes(*b"Latn"),
-            r.bidi_level,
-            CachedFace::Slot(r.face_slot),
-            Some(r.used_mask),
-            r.single_style,
-            builder,
-            grew,
-            true,
-            false,
-            hot_probe,
+            text, an, fl, style, r.style_index, byte_range, char_range, Script::from_bytes(*b"Latn"),
+            r.bidi_level, CachedFace::Slot(r.face_slot), Some(r.used_mask), r.single_style,
+            builder, grew, true, false, hot_probe,
         );
         None
     }
@@ -693,66 +611,32 @@ impl Shaper {
     #[allow(clippy::too_many_arguments)]
     #[inline]
     fn try_emit_resolved_ascii_run(
-        &mut self,
-        rs: ResolvedStyle,
-        text: &str,
-        analysis: &Analysis,
-        flattened: &FlattenedSpans<'_, '_>,
-        style: &SpanInput<'_>,
-        r: FusedRun,
-        byte_range: &Range<usize>,
-        char_range: &Range<usize>,
-        whole_text: bool,
+        &mut self, rs: ResolvedStyle, text: &str, analysis: &Analysis, run_styles: RunStyles<'_>,
+        style: &SpanInput<'_>, r: FusedRun, byte_range: &Range<usize>, char_range: &Range<usize>,
+        whole_text: bool, touched_ascii: &mut u64, touched_metrics: &mut u128,
         builder: &mut ShapedParagraphBuilder,
     ) -> Option<HotProbe> {
         let ascii_slot = usize::from(rs.ascii_slot);
-        let Some((_, AsciiTableState::Ready(table, punct_seed), _)) =
-            self.ascii_cache.entries.get(ascii_slot)
-        else {
-            return Some(HotProbe::Lookup);
-        };
-        if (r.used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() {
-            return Some(HotProbe::Skip);
-        }
-        #[cfg(test)]
-        cache::test_counters::note_ctx_check();
+        let Some((_, AsciiTableState::Ready(table, punct_seed), _)) = self.ascii_cache.entries.get(ascii_slot)
+        else { return Some(HotProbe::Lookup); };
+        if (r.used_mask & PUNCT_VIRTUAL_MASK) != 0 && punct_seed.is_some() { return Some(HotProbe::Skip); }
+        #[cfg(test)] cache::test_counters::note_ctx_check();
         if !table.can_shape_or_punct_in_context(
-            text.as_bytes(),
-            byte_range.clone(),
-            r.used_mask,
-            analysis.is_plain_ascii,
-            analysis.is_plain_ascii_or_ui_punct,
-            whole_text,
+            text.as_bytes(), byte_range.clone(), r.used_mask,
+            analysis.is_plain_ascii, analysis.is_plain_ascii_or_ui_punct, whole_text,
         ) {
-            #[cfg(test)]
-            cache::test_counters::note_hot_reject();
-            self.ascii_cache.touch(ascii_slot);
+            #[cfg(test)] cache::test_counters::note_hot_reject();
+            *touched_ascii |= 1_u64 << rs.ascii_slot;
             return Some(HotProbe::Rejected(ascii_slot));
         }
-        self.last_certified_ascii_table = if whole_text && analysis.is_plain_ascii {
-            table.id()
-        } else {
-            None
-        };
+        self.last_certified_ascii_table = if whole_text && analysis.is_plain_ascii { table.id() } else { None };
         emit_ascii_run_with_hint(
-            builder,
-            text,
-            byte_range.clone(),
-            char_range.clone(),
-            analysis.char_info(),
-            flattened.char_style_indices,
-            style,
-            r.style_index,
-            rs.face_id,
-            rs.metrics_index,
-            rs.upem,
-            r.bidi_level,
-            table,
-            r.used_mask,
-            r.single_style,
+            builder, text, byte_range.clone(), char_range.clone(), char_flags(analysis), run_styles,
+            style, r.style_index, rs.face_id, rs.metrics_index, rs.upem, r.bidi_level, table,
+            r.used_mask, r.single_style,
         );
-        self.ascii_cache.touch(ascii_slot);
-        self.metrics_cache.touch(usize::from(rs.metrics_slot));
+        *touched_ascii |= 1_u64 << rs.ascii_slot;
+        *touched_metrics |= 1_u128 << rs.metrics_slot;
         self.ascii_hits += 1;
         None
     }
@@ -1194,5 +1078,167 @@ mod tests {
         assert_eq!(b2.span_flags, b_ref2.span_flags);
         eng.shaper.clear_caches();
         assert_eq!(eng.shaper.retained_bytes(), 0);
+    }
+
+    #[test]
+    fn fast_ltr_dedup_lazy_styles_and_compact_flags_parity() {
+        let mut col = FontCollection::new();
+        col.register_fonts(FontBlob::from_static(INTER_REG), None);
+        col.register_fonts(FontBlob::from_static(IBM_MONO), None);
+        let sans = col.family_id("Inter").expect("Inter");
+        let mono = col.family_id("IBM Plex Mono").expect("IBM Plex Mono");
+        col.set_generic_families(GenericFamily::SansSerif, [sans]);
+        col.set_generic_families(GenericFamily::Monospace, [mono]);
+
+        let base = SpanInput::plain(FamilyStack::from_slice(&[sans]), 14.0);
+        // > 32 duplicate CodePad / Code overrides plus a merged same-shaping link run & CRLF.
+        let mut text = String::new();
+        let mut ov = Vec::new();
+        for i in 0_u32..14 {
+            text.push_str("see ");
+            let p1 = text.len();
+            text.push_str("\u{202f}\u{202f}");
+            let c1 = text.len();
+            text.push_str("\u{2066}");
+            text.push_str(&format!("id_{i}"));
+            text.push_str("\u{2069}");
+            let p2 = text.len();
+            text.push_str("\u{202f}\u{202f}");
+            let end = text.len();
+            let mut pad_l = SpanInput::plain(FamilyStack::from_slice(&[sans]), 9.63);
+            pad_l.range = p1..c1;
+            pad_l.span_id = i * 3 + 1;
+            let mut code = SpanInput::plain(FamilyStack::from_slice(&[mono]), 12.6);
+            code.range = c1..p2;
+            code.span_id = i * 3 + 2;
+            let mut pad_r = SpanInput::plain(FamilyStack::from_slice(&[sans]), 9.63);
+            pad_r.range = p2..end;
+            pad_r.span_id = i * 3 + 3;
+            ov.extend([pad_l, code, pad_r]);
+            text.push_str("\u{200b}, ");
+        }
+        let link_s = text.len();
+        text.push_str("reference\r\nlink");
+        let link_e = text.len();
+        let mut link = base.clone();
+        link.range = link_s..link_e;
+        link.span_id = 999;
+        ov.push(link);
+        text.push_str(" tail A -> B");
+
+        let mut fast = EngineScratch::new();
+        let mut slow = EngineScratch::new();
+        slow.shaper.ascii_fast_path = false;
+        // Warm tables, then compare compact + lazy path against full non-fast-path reference.
+        let hint = crate::layout::shape::prepare::TextScanFlags::scan(&text)
+            .analysis_hint()
+            .with_compact(true);
+        for _ in 0..2 {
+            fast.analyzer.analyze_with_hint(
+                &text,
+                BaseDirection::Ltr,
+                AnalysisMode::default(),
+                LineBreakConfig::default(),
+                &[],
+                Some(hint),
+                &mut fast.analysis,
+            );
+            let got = fast.shape_analyzed_paragraph(&text, &base, &ov, &[], true, &col);
+            let exp = slow.shape_paragraph(
+                &text,
+                &base,
+                &ov,
+                &[],
+                &[],
+                BaseDirection::Ltr,
+                AnalysisMode::default(),
+                LineBreakConfig::default(),
+                true,
+                &col,
+            );
+            assert_shaped_bit_eq(&exp, &got, 1 + ov.len(), "dedup-lazy-compact");
+        }
+        // Single full-range override (styles.len() == 2, style_index == 1) must stay single-style.
+        let single_text = "uniform override \u{202f}\u{202f}";
+        let mut full_ov = SpanInput::plain(FamilyStack::from_slice(&[sans]), 9.63);
+        full_ov.range = 0..single_text.len();
+        full_ov.span_id = 7;
+        let sh = crate::layout::shape::prepare::TextScanFlags::scan(single_text)
+            .analysis_hint()
+            .with_compact(true);
+        fast.analyzer.analyze_with_hint(
+            single_text,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            &[],
+            Some(sh),
+            &mut fast.analysis,
+        );
+        let got_s = fast.shape_analyzed_paragraph(single_text, &base, &[full_ov.clone()], &[], true, &col);
+        assert_eq!(got_s.runs[0].flags, 0);
+        let exp_s = slow.shape_paragraph(
+            single_text,
+            &base,
+            &[full_ov],
+            &[],
+            &[],
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            true,
+            &col,
+        );
+        assert_shaped_bit_eq(&exp_s, &got_s, 2, "single-override-lazy");
+        let pad_text = "\u{202f}\u{202f}";
+        let mut pad_ov = SpanInput::plain(FamilyStack::from_slice(&[sans]), 9.63);
+        pad_ov.range = 0..pad_text.len();
+        pad_ov.span_id = 8;
+        let ph = crate::layout::shape::prepare::TextScanFlags::scan(pad_text)
+            .analysis_hint()
+            .with_compact(true);
+        fast.analyzer.analyze_with_hint(
+            pad_text,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            &[],
+            Some(ph),
+            &mut fast.analysis,
+        );
+        let got_p = fast.shape_analyzed_paragraph(pad_text, &base, &[pad_ov], &[], true, &col);
+        assert!(fast.analysis.info.is_empty() && !fast.analysis.fast_flags.is_empty());
+        assert_eq!(got_p.clusters.len(), 2);
+        // Bail-out from compact fast_flags + lazy char_style_indices when fast_ltr declines.
+        fast.analyzer.analyze_with_hint(
+            &text,
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            &[],
+            Some(hint),
+            &mut fast.analysis,
+        );
+        assert!(fast.analysis.info.is_empty() && !fast.analysis.fast_flags.is_empty());
+        fast.shaper.ascii_fast_path = false;
+        let got_b = fast.shape_analyzed_paragraph(&text, &base, &ov, &[], true, &col);
+        assert!(!fast.analysis.info.is_empty() && fast.analysis.fast_flags.is_empty());
+        let exp_b = slow.shape_paragraph(
+            &text,
+            &base,
+            &ov,
+            &[],
+            &[],
+            BaseDirection::Ltr,
+            AnalysisMode::default(),
+            LineBreakConfig::default(),
+            true,
+            &col,
+        );
+        assert_shaped_bit_eq(&exp_b, &got_b, 1 + ov.len(), "bailout-materialize");
+        fast.shaper.ascii_fast_path = true;
+        fast.clear_caches();
+        assert_eq!(fast.analysis.fast_flags.capacity(), 0);
+        assert_eq!(fast.shaper.retained_bytes(), 0);
     }
 }

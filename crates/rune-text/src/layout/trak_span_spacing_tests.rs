@@ -581,7 +581,7 @@ fn tab_widened_mixed_script_trak_retry_with_no_wrap_ranges_isolates_probe_from_p
     let space_in_nowrap = text[..nowrap_end as usize].rfind(' ').unwrap();
     let space_ci = text[..space_in_nowrap].chars().count();
     assert!(
-        !ts.engine_scratch.analysis.char_info()[space_ci + 1].is_soft_wrap_before(),
+        !layout.shaped.clusters[space_ci + 1].is_soft_wrap_before(),
         "no_wrap_ranges must suppress soft wrap inside 'keep together'"
     );
 }
@@ -643,6 +643,7 @@ fn sequential_single_byte_edits_secret_isolation_and_rest_trim_counters_and_buff
     ts.rest();
     assert_eq!(ts.engine_scratch.analysis.analyzed_text_len(), None);
     assert_eq!(ts.engine_scratch.analysis.info.capacity(), 0);
+    assert_eq!(ts.engine_scratch.analysis.fast_flags.capacity(), 0);
     assert_eq!(ts.engine_scratch.analysis.levels.capacity(), 0);
     assert_eq!(ts.engine_scratch.analysis.para_levels.capacity(), 0);
     assert_eq!(ts.engine_scratch.analysis.para_byte_levels.capacity(), 0);
