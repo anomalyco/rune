@@ -78,6 +78,9 @@ pub mod damage {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "surface/spatial_damage_tests.rs"]
     mod spatial_damage_tests;
+    #[cfg(all(test, not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")), feature = "cpu-boot"))]
+    #[path = "surface/spatial_damage_identity_tests.rs"]
+    mod spatial_damage_identity_tests;
     #[path = "surface/damage_tests.rs"]
     mod tests;
     #[doc(hidden)]
