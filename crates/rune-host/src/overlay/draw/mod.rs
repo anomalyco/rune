@@ -20,9 +20,9 @@ use warm::{deliver_layer_ime, sync_layer_ime};
 use warm::layer_resize_scale;
 
 #[doc(hidden)] pub struct PreparedOverlayFrame {
-    #[doc(hidden)] pub frame: rune_gpu::SurfaceTexture,
-    #[doc(hidden)] pub view: rune_gpu::TextureView,
     encoder: rune_gpu::CommandEncoder,
+    #[doc(hidden)] pub view: rune_gpu::TextureView,
+    #[doc(hidden)] pub frame: rune_gpu::SurfaceTexture,
     target_format: rune_gpu::TextureFormat,
     #[doc(hidden)] pub size: (u32, u32),
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
