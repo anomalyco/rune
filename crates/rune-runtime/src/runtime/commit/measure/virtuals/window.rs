@@ -288,7 +288,7 @@ impl Measurement<'_> {
         let prior_list_extent = v.extent();
         let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.prev_geom(self.layout), self.path_ids, self.node_index, self.motion, self.virtuals,
+            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals,
             raw_scroll_offset, held, tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let top_known = list.is_some() || !self.pass.trusts_estimates();
@@ -504,7 +504,7 @@ impl Measurement<'_> {
         };
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, self.prev_geom(self.layout), self.path_ids, self.node_index, self.motion, self.virtuals,
+            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals,
             raw_scroll_offset, held, tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let mut v = self.virtuals.get_mut(path).expect("inserted above");
