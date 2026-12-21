@@ -1,20 +1,22 @@
 //! Select a surface adapter and retry setup on the remaining candidates.
 
 use super::{
-    InstanceFallback, SurfaceSetupError, report_surface_adapter_fallback, should_refresh_stale_instance,
+    InstanceFallback, SurfaceSetupError, SurfaceSetupFailure, report_surface_adapter_fallback,
+    should_refresh_stale_instance,
 };
 use crate::render::{Gpu, Renderer, gpu_events};
 
 #[derive(Clone, Copy)]
-struct SetupPolicy {
-    wanted: rune_gpu::Features,
-    translucent: bool,
-    allow_software_gl: bool,
+pub(super) struct SetupPolicy {
+    pub(super) wanted: rune_gpu::Features,
+    pub(super) translucent: bool,
+    pub(super) allow_software_gl: bool,
+    pub(super) hardware_only: bool,
 }
 
-struct SurfaceCallbacks<'a, 'w> {
-    make: &'a mut dyn FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
-    setup: &'a mut dyn FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
+pub(super) struct SurfaceCallbacks<'a, 'w> {
+    pub(super) make: &'a mut dyn FnMut(&rune_gpu::Instance) -> Result<rune_gpu::Surface<'w>, String>,
+    pub(super) setup: &'a mut dyn FnMut(&Gpu, &rune_gpu::Surface<'w>, Option<Renderer>) -> Result<(), SurfaceSetupError>,
 }
 
 struct TrySetupArgs {
@@ -45,7 +47,7 @@ trait SetupOps {
         tried_linux_gl: &mut bool,
         policy_override: Option<crate::gpu::fallback::Policy>,
         policy: SetupPolicy,
-    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError>;
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupFailure>;
     fn setup(&mut self, gpu: &Gpu) -> Result<(), SurfaceSetupError>;
 }
 
@@ -77,12 +79,12 @@ where
         tried_linux_gl: &mut bool,
         policy_override: Option<crate::gpu::fallback::Policy>,
         policy: SetupPolicy,
-    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupFailure> {
         let mut make: &mut dyn FnMut(&rune_gpu::Instance) -> Result<S, String> = &mut self.make_surface;
         let sref: &dyn Fn(&S) -> Option<&rune_gpu::Surface<'_>> = &self.surface_ref;
         let picked = Gpu::pick_first_adapter_for_setup(
             instance, &mut self.surface, tried_linux_gl, policy_override,
-            policy.translucent, policy.allow_software_gl, &mut make, sref,
+            policy.translucent, policy.allow_software_gl, policy.hardware_only, &mut make, sref,
         )?;
         assert!(self.surface.is_some(), "surface present after adapter pick");
         Ok(picked)
@@ -95,6 +97,20 @@ where
 }
 
 fn surface_some<'a>(s: &'a rune_gpu::Surface<'_>) -> Option<&'a rune_gpu::Surface<'a>> { Some(s) }
+
+/// Classifies an exhausted `run_fallback_chain`: returns `NoHardwareAdapter` only when software
+/// candidates were skipped and no genuine hardware setup error occurred (so hardware failures like
+/// `ShaderRejected` or `SurfaceRefused` are never swallowed as `SoftwareDeferred`).
+#[doc(hidden)] pub fn exhausted_fallback_failure(
+    saw_software: bool, last_stopped: bool, had_hardware_error: bool,
+    kind: crate::gpu::fallback::Failure, message: String,
+) -> SurfaceSetupFailure {
+    if saw_software && !last_stopped && !had_hardware_error {
+        SurfaceSetupFailure::NoHardwareAdapter(message)
+    } else {
+        SurfaceSetupError { kind, message }.into()
+    }
+}
 
 impl Gpu {
     /// Enters the fallback chain directly after an already-open or pooled GPU failed `setup` with
@@ -120,9 +136,9 @@ impl Gpu {
             instance, state: crate::gpu::fallback::State::need_fallbacks(first_error),
             first_kind, first_device_create_failed: false, tried: vec![excluded],
             first_info, compositor: crate::gpu::pick::compositor_pci(),
-            policy: SetupPolicy { wanted, translucent, allow_software_gl: true },
+            policy: SetupPolicy { wanted, translucent, allow_software_gl: true, hardware_only: false },
         };
-        let (gpu, surface) = Self::for_surface_setup_excluding_dyn(chain, &mut cb)?;
+        let (gpu, surface) = Self::for_surface_setup_excluding_dyn(chain, &mut cb).map_err(SurfaceSetupFailure::into_error)?;
         Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
     }
 
@@ -130,7 +146,7 @@ impl Gpu {
     fn for_surface_setup_excluding_dyn<'w>(
         chain: FallbackChain,
         cb: &mut SurfaceCallbacks<'_, 'w>,
-    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupFailure> {
         let mut fallback = Self::instance_fallback(&chain.instance);
         let setup = &mut *cb.setup;
         let mut slot = SurfaceSetupSlot {
@@ -169,18 +185,18 @@ impl Gpu {
             make: &mut make_surface,
             setup: &mut |gpu, surface, early| { out = Some(setup(gpu, surface, early)?); Ok(()) },
         };
-        let policy = SetupPolicy { wanted, translucent, allow_software_gl };
-        let (gpu, surface) = Self::for_surface_setup_from_policy_dyn(early, allow_fallback, policy, &mut cb)?;
+        let policy = SetupPolicy { wanted, translucent, allow_software_gl, hardware_only: false };
+        let (gpu, surface) = Self::for_surface_setup_from_policy_dyn(early, allow_fallback, policy, &mut cb).map_err(SurfaceSetupFailure::into_error)?;
         Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
     }
 
     #[inline(never)]
-    fn for_surface_setup_from_policy_dyn<'w>(
+    pub(super) fn for_surface_setup_from_policy_dyn<'w>(
         early: Option<(Gpu, Renderer)>,
         allow_fallback: bool,
         policy: SetupPolicy,
         cb: &mut SurfaceCallbacks<'_, 'w>,
-    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupFailure> {
         use crate::gpu::fallback::{self, Decision, Failure};
         let early = early.filter(|(gpu, _)| !gpu.is_lost() && crate::gpu::backend::serves(&gpu.device, policy.wanted));
         let (instance, initial_surface) = match early {
@@ -191,7 +207,7 @@ impl Gpu {
                         match (cb.setup)(&early, &surface, Some(renderer)) {
                             Ok(()) => { Self::log_surface_gpu(&early); return Ok((early, surface)); }
                             Err(err) => match if allow_fallback { fallback::decide(crate::gpu::pick::env_policy(), err.kind) } else { Decision::Stop } {
-                                Decision::Stop => { drop((surface, early)); return Err(err); }
+                                Decision::Stop => { drop((surface, early)); return Err(err.into()); }
                                 Decision::MoveOn => {
                                     let first_info = early.adapter.get_info();
                                     let first_candidate = Self::candidate_info(0, &early.adapter, Some(&surface));
@@ -222,7 +238,7 @@ impl Gpu {
                 Err(first_err) => {
                     if !allow_fallback {
                         drop((renderer, early));
-                        return Err(SurfaceSetupError { kind: Failure::SurfaceCreate, message: first_err });
+                        return Err(SurfaceSetupError { kind: Failure::SurfaceCreate, message: first_err }.into());
                     }
                     if crate::gpu::health::instance_is_current(&early.instance) {
                         let instance = early.instance.clone();
@@ -260,20 +276,20 @@ impl Gpu {
             make: &mut make_surface,
             setup: &mut |gpu, surface, early| { out = Some(setup(gpu, surface, early)?); Ok(()) },
         };
-        let policy = SetupPolicy { wanted, translucent, allow_software_gl };
-        let (gpu, surface) = Self::finish_surface_setup_on_dyn(instance, initial_surface, allow_fallback, allow_stale_refresh, policy, &mut cb)?;
+        let policy = SetupPolicy { wanted, translucent, allow_software_gl, hardware_only: false };
+        let (gpu, surface) = Self::finish_surface_setup_on_dyn(instance, initial_surface, allow_fallback, allow_stale_refresh, policy, &mut cb).map_err(SurfaceSetupFailure::into_error)?;
         Ok((gpu, surface, out.expect("surface setup returned Ok without producing output")))
     }
 
     #[inline(never)]
-    fn finish_surface_setup_on_dyn<'w>(
+    pub(super) fn finish_surface_setup_on_dyn<'w>(
         instance: rune_gpu::Instance,
         initial_surface: rune_gpu::Surface<'w>,
         allow_fallback: bool,
         allow_stale_refresh: bool,
         policy: SetupPolicy,
         cb: &mut SurfaceCallbacks<'_, 'w>,
-    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupError> {
+    ) -> Result<(Gpu, rune_gpu::Surface<'w>), SurfaceSetupFailure> {
         gpu_events::starting();
         let mut fallback = Self::instance_fallback_with_policy(&instance, policy.allow_software_gl);
         let policy_override = (!allow_fallback).then_some(crate::gpu::fallback::Policy::Pinned);
@@ -337,9 +353,9 @@ impl Gpu {
         let mut slot = SurfaceSetupSlot { surface: Some(surface), out: None, make_surface, surface_ref, setup };
         let args = TrySetupArgs {
             instance, policy_override, refreshed_stale,
-            policy: SetupPolicy { wanted, translucent, allow_software_gl },
+            policy: SetupPolicy { wanted, translucent, allow_software_gl, hardware_only: false },
         };
-        let gpu = Self::try_setup_on_with_fallback_dyn(args, &mut fallback_instance, &mut slot)?;
+        let gpu = Self::try_setup_on_with_fallback_dyn(args, &mut fallback_instance, &mut slot).map_err(SurfaceSetupFailure::into_error)?;
         Ok((gpu, slot.surface.expect("surface present after setup"), slot.out.expect("output present after setup")))
     }
 
@@ -348,7 +364,7 @@ impl Gpu {
         mut args: TrySetupArgs,
         fallback_instance: &mut dyn FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
         ops: &mut dyn SetupOps,
-    ) -> Result<Gpu, SurfaceSetupError> {
+    ) -> Result<Gpu, SurfaceSetupFailure> {
         use crate::gpu::fallback::{self, Effect, Event, Failure, Policy, State};
         let mut widened = false;
         let mut tried_linux_gl = false;
@@ -357,7 +373,11 @@ impl Gpu {
                 &mut args.instance, &mut tried_linux_gl, args.policy_override, args.policy,
             ) {
                 Ok(picked) => picked,
-                Err(err) => {
+                Err(err @ SurfaceSetupFailure::NoHardwareAdapter(_)) => {
+                    ops.drop_surface();
+                    return Err(err);
+                }
+                Err(SurfaceSetupFailure::Error(err)) => {
                     ops.drop_surface();
                     if should_refresh_stale_instance(
                         args.refreshed_stale, args.policy_override == Some(Policy::Pinned),
@@ -378,7 +398,7 @@ impl Gpu {
                         ops.ensure_surface(&args.instance).map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
                         continue;
                     }
-                    return Err(err);
+                    return Err(err.into());
                 }
             };
             let first_info = adapter.get_info();
@@ -440,7 +460,7 @@ impl Gpu {
                         ops.ensure_surface(&args.instance).map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
                         continue;
                     }
-                    return Err(SurfaceSetupError { kind: fail_kind, message });
+                    return Err(SurfaceSetupError { kind: fail_kind, message }.into());
                 }
                 other => unreachable!("unexpected fallback effect after first failure: {other:?}"),
             }
@@ -452,19 +472,21 @@ impl Gpu {
         mut chain: FallbackChain,
         fallback_instance: &mut dyn FnMut(crate::gpu::fallback::Failure, bool, &str) -> Option<InstanceFallback>,
         ops: &mut dyn SetupOps,
-    ) -> Result<Gpu, SurfaceSetupError> {
+    ) -> Result<Gpu, SurfaceSetupFailure> {
         use crate::gpu::fallback::{self, Candidate, Decision, Effect, Event, Failure, Policy, State};
         ops.ensure_surface(&chain.instance).map_err(|message| SurfaceSetupError { kind: Failure::SurfaceCreate, message })?;
         let mut adapters = Self::enumerate_adapters_serialized(&chain.instance);
         let mut candidates: Vec<Candidate> = adapters
             .iter().enumerate().map(|(i, adapter)| Self::candidate_info(i, adapter, ops.surface_ref())).collect();
-        let ordered = fallback::order_fallbacks(
+        let mut ordered = fallback::order_fallbacks(
             &chain.tried, &candidates, &crate::gpu::pick::display_devices(),
             chain.compositor.as_deref(), chain.policy.translucent,
         );
+        let mut saw_software = Self::filter_hardware_only_fallbacks(&mut ordered, chain.policy.hardware_only, Policy::Automatic, &adapters, |a| a.get_info());
         let mut event = Event::Candidates(ordered);
         let mut last_kind = chain.first_kind;
         let mut last_stopped = false;
+        let mut had_hardware_error = !crate::gpu::pick::is_auto_deferred_info(&chain.first_info);
         let mut widened = false;
         let mut switched_backend = false;
         #[cfg(target_vendor = "apple")]
@@ -506,6 +528,7 @@ impl Gpu {
                                     Err(err) => {
                                         last_kind = err.kind;
                                         last_stopped = fallback::decide(Policy::Automatic, err.kind) == Decision::Stop;
+                                        had_hardware_error |= !crate::gpu::pick::is_auto_deferred_info(&candidate.get_info());
                                         chain.tried.push(candidates[index].clone());
                                         ops.drop_surface();
                                         drop(gpu);
@@ -516,6 +539,7 @@ impl Gpu {
                             Err(error) => {
                                 last_kind = Failure::DeviceCreate;
                                 last_stopped = false;
+                                had_hardware_error |= !crate::gpu::pick::is_auto_deferred_info(&candidate.get_info());
                                 chain.tried.push(candidates[index].clone());
                                 next_event = Some(Event::Failed { kind: Failure::DeviceCreate, error });
                             }
@@ -538,10 +562,11 @@ impl Gpu {
                             adapters = Self::enumerate_adapters_serialized(&chain.instance);
                             candidates = adapters
                                 .iter().enumerate().map(|(i, adapter)| Self::candidate_info(i, adapter, ops.surface_ref())).collect();
-                            let ordered = fallback::order_fallbacks(
+                            let mut ordered = fallback::order_fallbacks(
                                 &chain.tried, &candidates, &crate::gpu::pick::display_devices(),
                                 chain.compositor.as_deref(), chain.policy.translucent,
                             );
+                            saw_software |= Self::filter_hardware_only_fallbacks(&mut ordered, chain.policy.hardware_only, Policy::Automatic, &adapters, |a| a.get_info());
                             #[cfg(target_os = "linux")]
                             let ordered: Vec<usize> = if !chain.policy.allow_software_gl {
                                 ordered.into_iter().filter(|&i| !(candidates[i].backend == rune_gpu::Backend::Gl && candidates[i].is_software())).collect()
@@ -560,7 +585,7 @@ impl Gpu {
                         ) {
                             crate::gpu::backend::mark_metal_unavailable(message.as_str());
                         }
-                        return Err(SurfaceSetupError { kind, message });
+                        return Err(exhausted_fallback_failure(saw_software, last_stopped, had_hardware_error, kind, message));
                     }
                     Effect::EnumerateFallbacks | Effect::FinishOk { .. } => {
                         unreachable!("unexpected fallback effect in run_fallback_chain")

@@ -208,7 +208,7 @@ impl Dx12Instance {
                 return None;
             }
             tried_luids.push(key);
-            self.wrap_adapter_checked(raw, desc)
+            self.wrap_adapter_checked(raw, desc).ok()
         };
         if let Ok(factory6) = self.factory.cast::<IDXGIFactory6>() {
             let pref = match options.power_preference {
@@ -273,11 +273,12 @@ impl Dx12Instance {
     }
 
     /// Probes a single `IDXGIAdapter1` via [`create_tier2_device`] and wraps it with the created
-    /// device stashed for `O(1)` handoff on the first [`Dx12Adapter::request_device`] call.
-    /// Returns `None` if `GetDesc1`, `D3D12CreateDevice`, or the Tier 2+ check fails.
-    pub(crate) fn wrap_dxgi_adapter_checked(&self, raw: IDXGIAdapter1) -> Option<Dx12Adapter> {
+    /// device stashed for `O(1)` handoff on the first [`Dx12Adapter::request_device`] call,
+    /// preserving the underlying [`Dx12Error`] so callers distinguish Tier 1 exclusion from real errors.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn wrap_dxgi_adapter_checked(&self, raw: IDXGIAdapter1) -> Result<Dx12Adapter, Dx12Error> {
         // SAFETY: `raw` is a live `IDXGIAdapter1`.
-        let desc = unsafe { raw.GetDesc1() }.ok()?;
+        let desc = unsafe { raw.GetDesc1() }.map_err(|e| Dx12Error::from_win("GetDesc1", &e))?;
         self.wrap_adapter_checked(raw, desc)
     }
 
@@ -285,10 +286,10 @@ impl Dx12Instance {
         &self,
         raw: IDXGIAdapter1,
         desc: DXGI_ADAPTER_DESC1,
-    ) -> Option<Dx12Adapter> {
+    ) -> Result<Dx12Adapter, Dx12Error> {
         let name = decode_adapter_name(&desc);
-        let precreated = create_tier2_device(&self.lib, &raw, &name).ok()?;
-        Some(self.wrap_adapter_inner(raw, desc, name, Some(precreated)))
+        let precreated = create_tier2_device(&self.lib, &raw, &name)?;
+        Ok(self.wrap_adapter_inner(raw, desc, name, Some(precreated)))
     }
 
     fn wrap_adapter(&self, raw: IDXGIAdapter1, desc: DXGI_ADAPTER_DESC1) -> Dx12Adapter {
@@ -356,6 +357,21 @@ impl Dx12Adapter {
 
     pub fn raw_dxgi_adapter(&self) -> &IDXGIAdapter1 {
         &self.raw
+    }
+
+    /// Verifies D3D12 Resource Binding Tier 2+ on a metadata-only adapter and stashes the created
+    /// device for single-shot reuse by [`Self::request_device`] so no duplicate device is created.
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    pub(crate) fn qualify_tier2(&self) -> Result<(), Dx12Error> {
+        if self.precreated.lock().unwrap_or_else(|e| e.into_inner()).is_some() {
+            return Ok(());
+        }
+        let dev = create_tier2_device(&self.lib, &self.raw, &self.info.name)?;
+        let mut slot = self.precreated.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            *slot = Some(dev);
+        }
+        Ok(())
     }
 
     #[must_use]

@@ -1,6 +1,8 @@
 //! Native adapter selection and lazy GL fallback on Linux.
 
-use crate::render::{Gpu, SurfaceSetupError};
+use crate::render::Gpu;
+#[cfg(target_os = "linux")]
+use crate::render::SurfaceSetupError;
 #[cfg(target_os = "linux")]
 use crate::render::surface_setup::InstanceFallback;
 
@@ -245,25 +247,27 @@ impl Gpu {
         policy_override: Option<crate::gpu::fallback::Policy>,
         translucent: bool,
         allow_software_gl: bool,
+        hardware_only: bool,
         make_surface: &mut impl FnMut(&rune_gpu::Instance) -> Result<S, String>,
         surface_ref: impl Fn(&S) -> Option<&rune_gpu::Surface<'_>>,
-    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), SurfaceSetupError> {
+    ) -> Result<(rune_gpu::Adapter, crate::gpu::fallback::Policy, Option<String>), crate::render::surface_setup::SurfaceSetupFailure> {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (tried_linux_gl, allow_software_gl, make_surface);
             let surf = surface.as_ref().and_then(&surface_ref);
-            Self::pick_first_adapter(instance, surf, policy_override, translucent)
+            Self::pick_first_adapter_with_requirement(instance, surf, policy_override, translucent, hardware_only)
         }
         #[cfg(target_os = "linux")]
         {
             use crate::gpu::fallback::{self, Failure, LazyGlChoice, Policy};
             let surf = surface.as_ref().and_then(&surface_ref);
             let allow_gl = !*tried_linux_gl
+                && !hardware_only
                 && crate::gpu::backend::linux_lazy_gl_enabled()
                 && is_cached_vulkan_instance(instance)
                 && !Self::is_direct_driver_instance(instance);
             if !allow_gl {
-                return Self::pick_first_adapter(instance, surf, policy_override, translucent);
+                return Self::pick_first_adapter_with_requirement(instance, surf, policy_override, translucent, hardware_only);
             }
             let has_surface = surf.is_some();
             let primary = Self::pick_first_adapter_quiet(instance, surf, policy_override, translucent);
@@ -339,7 +343,7 @@ impl Gpu {
                 },
             );
             if let Some(err) = restore_err {
-                return Err(err);
+                return Err(err.into());
             }
             match choice {
                 Ok(LazyGlChoice::Primary(picked)) => Ok(picked),
@@ -353,7 +357,7 @@ impl Gpu {
                 }
                 Err(err) => {
                     crate::gpu::pick::report_failure(&err.message);
-                    Err(err)
+                    Err(err.into())
                 }
             }
         }

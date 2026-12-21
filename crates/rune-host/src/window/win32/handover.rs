@@ -138,6 +138,27 @@ use waiting::{WaitingTurn, waiting_turn};
     IdleHandover::Start { defer_software: false, direct_warp_hwnd: false }
 }
 
+/// Whether `prepare` should reject software (WARP) adapters before `request_device`.
+#[doc(hidden)] pub const fn should_pick_hardware_only(defer_software: bool, policy: Policy) -> bool {
+    defer_software && matches!(policy, Policy::Automatic)
+}
+
+/// Maps a hardware-aware surface setup error into `PrepareResult`, deferring
+/// `NoHardwareAdapter` to `SoftwareDeferred` when `defer_software` is true.
+#[cfg(not(target_arch = "wasm32"))]
+#[doc(hidden)] pub fn prepare_setup_error<P>(
+    defer_software: bool,
+    err: crate::render::surface_setup::SurfaceSetupFailure,
+    format: impl FnOnce(crate::render::SurfaceSetupError) -> String,
+) -> PrepareResult<P> {
+    use crate::render::surface_setup::SurfaceSetupFailure;
+    match err {
+        SurfaceSetupFailure::NoHardwareAdapter(_) if defer_software => PrepareResult::SoftwareDeferred,
+        SurfaceSetupFailure::NoHardwareAdapter(msg) => PrepareResult::Failed(msg),
+        SurfaceSetupFailure::Error(err) => PrepareResult::Failed(format(err)),
+    }
+}
+
 /// Whether `prepare` should abort and defer when the picked adapter is a software GPU.
 #[doc(hidden)] pub const fn should_defer_prepared_adapter(
     defer_software: bool,
@@ -247,6 +268,24 @@ use waiting::{WaitingTurn, waiting_turn};
         policy: mode.needs_gpu_policy(policy, effective_state, first_frame_ready, reason),
         defer_software_now,
     }
+}
+
+/// Reuses a cached `win32_needs_gpu_decision` only when it was computed for `reason`,
+/// re-evaluating `CpuFirst::needs_gpu_policy` when degraded painting failed on a different blocker.
+#[doc(hidden)] pub fn resolve_win32_needs_gpu_escalation(
+    cached: Option<(NeedsGpu, Win32NeedsGpuDecision)>,
+    mode: CpuFirst,
+    policy: Policy,
+    gpu_state: CpuGpuState,
+    first_frame_ready: bool,
+    reason: NeedsGpu,
+) -> NeedsGpuEscalation {
+    let effective_state = match cached {
+        Some((prev, d)) if prev == reason => return d.policy.escalation,
+        Some((_, d)) if d.defer_software_now => CpuGpuState::SoftwareDeferred,
+        _ => gpu_state,
+    };
+    mode.needs_gpu_policy(policy, effective_state, first_frame_ready, reason).escalation
 }
 
 /// Formats a caught panic payload from the background GPU preparation worker.

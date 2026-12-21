@@ -234,6 +234,7 @@ where
         };
         return Ok((adapters.swap_remove(index), Reason::EnvName, enumerated));
     }
+    let no_hw_msg = |infos: &[(crate::AdapterInfo, bool)], label: &str| if infos.iter().any(|(i, u)| *u && crate::present_policy::is_nvidia_kepler_nvk(i)) { format!("only deferred NVIDIA Kepler NVK GPU adapter available ({label})") } else { format!("only software GPU adapter available ({label})") };
     let mut check_hw = |adapter: A, reason: Reason, power: crate::PowerPreference, count: Option<usize>, cached: &mut Option<(Vec<A>, Vec<(crate::AdapterInfo, bool)>)>, enumerate: &mut E| {
         if hardware_only && let Some(label) = software_label(&adapter) {
             let (adapters, infos) = cached.get_or_insert_with(enumerate);
@@ -241,14 +242,16 @@ where
             if let Some(index) = crate::fallback::pick_best_adapter_filtered(power, infos, |info| !is_auto_deferred_info(info)) {
                 return Ok((adapters.swap_remove(index), reason, count));
             }
-            let msg = if infos.iter().any(|(info, usable)| *usable && crate::present_policy::is_nvidia_kepler_nvk(info)) {
-                format!("only deferred NVIDIA Kepler NVK GPU adapter available ({label})")
-            } else {
-                format!("only software GPU adapter available ({label})")
-            };
-            return Err(PickError::NoHardwareAdapter(msg));
+            return Err(PickError::NoHardwareAdapter(no_hw_msg(infos, &label)));
         }
         Ok((adapter, reason, count))
+    };
+    let mut try_request = |power: crate::PowerPreference, reason: Reason, count: Option<usize>, cached: &mut Option<(Vec<A>, Vec<(crate::AdapterInfo, bool)>)>, enumerate: &mut E| {
+        if hardware_only && let Some((_, infos)) = cached.as_ref() && !infos.iter().any(|(i, u)| *u && !is_auto_deferred_info(i)) && let Some((info, _)) = infos.iter().find(|(_, u)| *u) {
+            let label = if info.name.is_empty() { format!("{:?}", info.device_type) } else { info.name.clone() };
+            return Err(PickError::NoHardwareAdapter(no_hw_msg(infos, &label)));
+        }
+        check_hw(request(power).map_err(PickError::Unavailable)?, reason, power, count, cached, enumerate)
     };
     if !matches!(app_selector, AppSelector::None | AppSelector::Preselected(None)) {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
@@ -265,8 +268,7 @@ where
         }
     }
     if let Some((power, reason)) = explicit_power(env_power, app_power) {
-        let adapter = request(power).map_err(PickError::Unavailable)?;
-        return check_hw(adapter, reason, power, enumerated, &mut cached, &mut enumerate);
+        return try_request(power, reason, enumerated, &mut cached, &mut enumerate);
     }
     if let Some(pci) = compositor {
         let (adapters, infos) = cached.get_or_insert_with(&mut enumerate);
@@ -292,8 +294,7 @@ where
             return Ok((adapters.swap_remove(index), reason, enumerated));
         }
     }
-    let adapter = request(crate::PowerPreference::LowPower).map_err(PickError::Unavailable)?;
-    check_hw(adapter, Reason::LowPower, crate::PowerPreference::LowPower, enumerated, &mut cached, &mut enumerate)
+    try_request(crate::PowerPreference::LowPower, Reason::LowPower, enumerated, &mut cached, &mut enumerate)
 }
 
 #[cfg(test)]
@@ -415,6 +416,8 @@ pub fn pick_quiet_with_requirement_and_choice(
         (None, Some(selector)) => AppSelector::Callback(selector),
         (None, None) => AppSelector::None,
     };
+    #[cfg(target_os = "windows")]
+    if env_name.is_none() && let Some((p, n)) = dxgi::pick_with_selector(instance, surface, presented, hardware_only, &app_selector, compositor.as_deref())? { return Ok(log(p, n)); }
     let (adapter, reason, enumerated) = pick_with_selector_and_requirement(
         env_name.as_deref(),
         app_selector,

@@ -124,6 +124,7 @@ fn prepare_warp_hwnd(
     let swapchain_kind = Gpu::dx12_swapchain_kind();
     let env_override = rune_gpu::Dx12SwapchainKind::from_env();
     let policy = crate::gpu::pick::env_policy();
+    let hardware_only = should_pick_hardware_only(defer_software, policy);
     let prefer_warp_hwnd = should_prefer_warp_hwnd_handover(policy, env_override);
     if should_start_warp_hwnd_directly(direct_warp_hwnd, swapchain_kind, policy, env_override) {
         return prepare_warp_hwnd(hwnd, size, srgb, wide_color, wide_color_blend, vsync, present_mode, frame_latency, features, latest);
@@ -211,20 +212,16 @@ fn prepare_warp_hwnd(
         Some(res) => res,
         None => {
             let setup_result = match dcomp_fallback_error {
-                Some(dcomp_error) => Gpu::for_surface_setup_on(
-                    Gpu::wgpu_dx12_hwnd_instance(),
-                    features,
-                    false,
-                    make_surface,
-                    setup_surface,
+                Some(dcomp_error) => Gpu::for_surface_setup_on_with_requirement(
+                    Gpu::wgpu_dx12_hwnd_instance(), features, false, hardware_only, make_surface, setup_surface,
                 )
-                .map_err(|err| format!("{dcomp_error}; plain HWND fallback failed: {}", err.message)),
-                None => Gpu::for_surface_setup(features, false, make_surface, setup_surface)
-                    .map_err(format_window_setup_error),
+                .map_err(|err| prepare_setup_error(defer_software, err, |e| format!("{dcomp_error}; plain HWND fallback failed: {}", e.message))),
+                None => Gpu::for_surface_setup_with_requirement(features, false, hardware_only, make_surface, setup_surface)
+                    .map_err(|err| prepare_setup_error(defer_software, err, format_window_setup_error)),
             };
             match setup_result {
                 Ok((gpu, surface, outcome)) => (Arc::new(gpu), surface, outcome),
-                Err(error) => return PrepareOutcome::Failed(error),
+                Err(outcome) => return outcome,
             }
         }
     };

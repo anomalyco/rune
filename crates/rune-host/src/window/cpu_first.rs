@@ -37,20 +37,20 @@
 ///   transparent window or overlay. On a confirmed software-only opaque window or explicit
 ///   [`CpuFirst::Only`], purely cosmetic modifiers (`El::blur`, non-90° `TurnedLayer`,
 ///   `ScrollFade::blur`, `LayerMotionBlur`, nested `El::backdrop_blur`) paint degraded live on
-///   `CpuPainter` on both frame 1 and mid-session without escalating to WARP. When a frame
-///   requires hard GPU content (`NativeSurface`, semantic `LayerMask`, `ElementShader`,
-///   compositor `Effect`, `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`),
-///   WARP builds off the UI thread without waiting for an idle frame, while mid-session degradable
-///   elements paint live instead of freezing the window and frame 1 stays cloaked until drawn.
-///   Under [`CpuFirst::Gpu`], opaque windows still open on `CpuPainter` for instant first paint,
-///   then always hand over to the GPU once ready in the background—including WARP—and reuse a live
-///   pooled software GPU, staying gracefully on `CpuPainter` if no GPU device can be created at all.
-///   Hardware GPU machines, transparent windows, overlays, pinned `WGPU_ADAPTER_NAME` adapters, and
-///   [`CpuFirst::Off`] are unchanged.
+///   `CpuPainter` on both frame 1 and mid-session without escalating to WARP. Under
+///   [`CpuFirst::Auto`] + `Policy::Automatic` once `SoftwareDeferred`, degradable
+///   non-`NativeSurface` blockers (`LayerMask`, `ElementShader`, `Effect`, `LinearBlend`) also stay
+///   on degraded `CpuPainter` to avoid WARP; [`CpuFirst::Only`] + `Policy::Automatic` never
+///   escalates (painting degradable non-`NativeSurface` blockers degraded and returning
+///   `GpuUnavailable` for hard blockers). Non-degradable blockers (`SlugText`, `OutlineGlyph`,
+///   `UnknownKind`, `Target`), `NativeSurface`, [`CpuFirst::Gpu`], [`CpuFirst::Off`], and
+///   pinned `WGPU_ADAPTER_NAME` adapters still allow WARP (with [`CpuFirst::Gpu`] deferring WARP
+///   at idle under `Policy::Automatic`).
 /// - **Linux**: applies to visible opaque windows that do not already hold a GPU device. Under
-///   [`CpuFirst::Only`], background GPU handover does not start on idle and cosmetic modifiers
-///   paint degraded on `CpuPainter` on both frame 1 and mid-session without starting a GPU; hard
-///   GPU content still triggers GPU handover. Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME`
+///   [`CpuFirst::Only`] with `Policy::Automatic`, background GPU handover does not start on idle
+///   and `NeedsGpu` frames never escalate (degradable non-`NativeSurface` blockers paint degraded;
+///   hard blockers return `GpuUnavailable`); `Policy::Pinned` still escalates on hard blockers.
+///   Under [`CpuFirst::Auto`] with `WGPU_ADAPTER_NAME`
 ///   unset, the background GPU starts on idle, and when its adapter is a software one
 ///   (`wgpu::DeviceType::Cpu`: lavapipe, llvmpipe) the window stays on `CpuPainter` for plain and
 ///   cosmetic-only frames instead of handing over to it; a frame that requires hard GPU content
@@ -157,8 +157,8 @@ pub enum CpuFirst {
     Gpu,
     /// Open opaque windows on the CPU renderer and do not start background GPU handover on idle.
     ///
-    /// On Windows and Linux, a frame that hits a GPU-only feature still triggers GPU handover so
-    /// the frame can render; transparent windows (unless Linux pre-swapchain GPU startup fails
+    /// Under `Policy::Automatic` on Windows and Linux, stays on CPU for `NeedsGpu` frames (painting
+    /// degradable blockers degraded, never escalating); `Policy::Pinned`, transparent windows (unless Linux pre-swapchain GPU startup fails
     /// with no pinned adapter) and windows that already have a GPU keep using the GPU. On web
     /// full-window pages, inline canvases (`App::canvas_id`), and web islands, stays on the 2D
     /// CPU canvas without requesting WebGPU or WebGL2.
@@ -313,20 +313,17 @@ impl CpuFirst {
     ///   and explicit [`CpuFirst::Only`] windows paint cosmetic modifiers (`LayerBlur`,
     ///   `TurnedLayer`, `ScrollFadeBlur`, `LayerMotionBlur`, nested `BackdropBlur`) degraded on
     ///   both frame 1 and mid-session with zero GPU escalation.
-    /// - After permanent GPU failure (`CpuGpuState::Failed`), hard blockers never silently degrade
-    ///   as cosmetic OK: they return `NeedsGpuEscalation::GpuUnavailable` so hosts record/log the
-    ///   diagnostic, and `NativeSurface` refuses degraded painting (`Unavailable` on frame 1 so
-    ///   Linux gives up the surface instead of presenting blank, `KeepPreviousFrame` mid-session)
-    ///   rather than silently painting blank forever.
-    /// - Windows whose hardware probe is still pending (`CpuFirst::Auto` + `Policy::Automatic`,
-    ///   `Waiting` or `Building`) probe hardware only (`ProbeHardwareOnly`) on cosmetic modifiers:
-    ///   a hardware GPU promotes cleanly once; a software-only host defers into
-    ///   `SoftwareDeferred` without escalating to WARP or `lavapipe`.
-    /// - Hard content blockers (`NativeSurface`, `LayerMask`, `ElementShader`, `Effect`,
-    ///   `LinearBlend`, `SlugText`, `OutlineGlyph`, `UnknownKind`, `Target`), pinned adapters
-    ///   (`Policy::Pinned`), [`CpuFirst::Gpu`], and [`CpuFirst::Off`] still escalate
-    ///   (`EscalateAllowSoftware`) while painting degradable mid-session frames live so the window
-    ///   does not freeze.
+    /// - After permanent GPU failure (`CpuGpuState::Failed`) or under [`CpuFirst::Only`] with
+    ///   `Policy::Automatic`, hard blockers never escalate or silently degrade as cosmetic OK: they
+    ///   return `GpuUnavailable` so hosts log the diagnostic once, and `NativeSurface` (or any
+    ///   non-degradable blocker) returns `Unavailable` on frame 1 and `KeepPreviousFrame` mid-session.
+    /// - On Windows, `CpuGpuState::SoftwareDeferred` under [`CpuFirst::Auto`] + `Policy::Automatic`
+    ///   also keeps degradable non-`NativeSurface` blockers on CPU (`PaintDegraded` + `StayOnCpu`)
+    ///   to avoid escalating to D3D12 WARP across multi-PSO sessions.
+    /// - Pending probes (`Auto`/`Gpu` + `Policy::Automatic`, `Waiting`/`Building`) use
+    ///   `ProbeHardwareOnly` on cosmetic modifiers. Non-degradable blockers, `NativeSurface`,
+    ///   `Policy::Pinned`, [`CpuFirst::Gpu`], and [`CpuFirst::Off`] still escalate
+    ///   (`EscalateAllowSoftware`), painting degradable mid-session frames live so the window never freezes.
     #[cfg(not(target_arch = "wasm32"))]
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", test, feature = "test-hooks")), allow(dead_code))]
     #[doc(hidden)] pub const fn needs_gpu_policy(
@@ -341,53 +338,43 @@ impl CpuFirst {
         let cosmetic = reason.is_cosmetic_modifier();
         let degradable = reason.is_degradable();
 
-        match gpu_state {
-            CpuGpuState::Failed => {
-                let paint = if degradable
-                    && !matches!(reason, crate::render::cpu_boot::NeedsGpu::NativeSurface)
-                {
+        match (gpu_state, matches!(self, Self::Only) && matches!(policy, Policy::Automatic)) {
+            #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
+            (CpuGpuState::HandingOver, _) => NeedsGpuPolicy {
+                paint: if first_frame_ready { NeedsGpuPaint::KeepPreviousFrame } else { NeedsGpuPaint::WaitForGpu },
+                escalation: NeedsGpuEscalation::StayOnCpu,
+            },
+            (CpuGpuState::Failed, _) | (_, true) => {
+                let paint = if degradable && !matches!(reason, crate::render::cpu_boot::NeedsGpu::NativeSurface) {
                     NeedsGpuPaint::PaintDegraded
                 } else if first_frame_ready {
                     NeedsGpuPaint::KeepPreviousFrame
                 } else {
                     NeedsGpuPaint::Unavailable
                 };
-                let escalation = if cosmetic {
-                    NeedsGpuEscalation::StayOnCpu
-                } else {
-                    NeedsGpuEscalation::GpuUnavailable
-                };
+                let escalation = if cosmetic { NeedsGpuEscalation::StayOnCpu } else { NeedsGpuEscalation::GpuUnavailable };
                 NeedsGpuPolicy { paint, escalation }
             }
-            #[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
-            CpuGpuState::HandingOver => NeedsGpuPolicy {
-                paint: if first_frame_ready {
-                    NeedsGpuPaint::KeepPreviousFrame
-                } else {
-                    NeedsGpuPaint::WaitForGpu
-                },
-                escalation: NeedsGpuEscalation::StayOnCpu,
-            },
-            CpuGpuState::SoftwareDeferred => {
-                if cosmetic {
-                    NeedsGpuPolicy {
-                        paint: NeedsGpuPaint::PaintDegraded,
-                        escalation: NeedsGpuEscalation::StayOnCpu,
-                    }
+            (CpuGpuState::SoftwareDeferred, false) => {
+                // Windows 11 `d3d10warp.dll` 10.0.26100.10248 overflows its 1,024-slot shader-JIT
+                // alloca table inside `ExecuteCommandLists` across multi-PSO sessions; reserve WARP
+                // for explicit `CpuFirst::Gpu`/`Off`, `Policy::Pinned`, or non-degradable blockers
+                // like `NativeSurface`.
+                let win_keep_degraded = cfg!(target_os = "windows")
+                    && matches!(self, Self::Auto)
+                    && matches!(policy, Policy::Automatic)
+                    && degradable
+                    && !matches!(reason, crate::render::cpu_boot::NeedsGpu::NativeSurface);
+                if cosmetic || win_keep_degraded {
+                    NeedsGpuPolicy { paint: NeedsGpuPaint::PaintDegraded, escalation: NeedsGpuEscalation::StayOnCpu }
                 } else {
                     NeedsGpuPolicy {
-                        paint: if !first_frame_ready {
-                            NeedsGpuPaint::WaitForGpu
-                        } else if degradable {
-                            NeedsGpuPaint::PaintDegraded
-                        } else {
-                            NeedsGpuPaint::KeepPreviousFrame
-                        },
+                        paint: if !first_frame_ready { NeedsGpuPaint::WaitForGpu } else if degradable { NeedsGpuPaint::PaintDegraded } else { NeedsGpuPaint::KeepPreviousFrame },
                         escalation: NeedsGpuEscalation::EscalateAllowSoftware,
                     }
                 }
             }
-            CpuGpuState::Waiting | CpuGpuState::Building => {
+            (CpuGpuState::Waiting | CpuGpuState::Building, false) => {
                 if matches!(self, Self::Only) && cosmetic {
                     return NeedsGpuPolicy {
                         paint: NeedsGpuPaint::PaintDegraded,
