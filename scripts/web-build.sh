@@ -2113,27 +2113,30 @@ optimize_split_chunk() {
 optimize_split_chunks() {
     local split_stage=$1 keep_names=$2 run_wasm_opt=$3
     shift 3
-    local max_jobs="${RUNE_WEB_OPT_JOBS:-}"
-    if [[ -n $max_jobs ]]; then
-        if [[ ! $max_jobs =~ ^[1-9][0-9]*$ ]]; then
-            echo "invalid RUNE_WEB_OPT_JOBS: $max_jobs (expected positive integer)" >&2
+    local max_jobs=""
+    if [[ -n ${RUNE_WEB_OPT_JOBS+x} ]]; then
+        max_jobs=$RUNE_WEB_OPT_JOBS
+        if [[ ! $max_jobs =~ ^[1-9][0-9]*$ ]] || (( ${#max_jobs} > 6 )); then
+            echo "invalid RUNE_WEB_OPT_JOBS: $max_jobs (expected positive integer <= 999999)" >&2
             return 1
         fi
     else
+        local detected=""
         if command -v nproc >/dev/null 2>&1; then
-            max_jobs=$(nproc 2>/dev/null || true)
+            detected=$(nproc 2>/dev/null || true)
         fi
-        if [[ -z $max_jobs ]] && command -v sysctl >/dev/null 2>&1; then
-            max_jobs=$(sysctl -n hw.ncpu 2>/dev/null || true)
+        if [[ -z $detected ]] && command -v sysctl >/dev/null 2>&1; then
+            detected=$(sysctl -n hw.ncpu 2>/dev/null || true)
         fi
-        max_jobs=${max_jobs%$'\r'}
-        if [[ -z $max_jobs ]]; then
-            max_jobs=${NUMBER_OF_PROCESSORS:-}
-            max_jobs=${max_jobs%$'\r'}
+        detected=${detected%$'\r'}
+        if [[ -z $detected ]]; then
+            detected=${NUMBER_OF_PROCESSORS:-}
+            detected=${detected%$'\r'}
         fi
-        if [[ ! $max_jobs =~ ^[1-9][0-9]*$ ]]; then
-            max_jobs=4
+        if [[ ! $detected =~ ^[1-9][0-9]*$ ]] || (( ${#detected} > 6 )); then
+            detected=4
         fi
+        max_jobs=$detected
     fi
     local -a chunk_files=()
     if (($#)); then
@@ -2144,7 +2147,7 @@ optimize_split_chunks() {
         return 0
     fi
     local cf chunk_path
-    for cf in "${chunk_files[@]}"; do
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
         chunk_path="$split_stage/$cf"
         if [[ ! -f $chunk_path ]]; then
             echo "split chunk missing from stage: $chunk_path" >&2
@@ -2154,11 +2157,13 @@ optimize_split_chunks() {
     if $keep_names && ! $run_wasm_opt; then
         return 0
     fi
-    if (( max_jobs > chunk_count )); then
+    if (( max_jobs < 1 )); then
+        max_jobs=1
+    elif (( max_jobs > chunk_count )); then
         max_jobs=$chunk_count
     fi
     if (( max_jobs == 1 )); then
-        for cf in "${chunk_files[@]}"; do
+        for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
             optimize_split_chunk "$split_stage/$cf" "$keep_names" "$run_wasm_opt" || return 1
         done
         return 0
@@ -2167,20 +2172,17 @@ optimize_split_chunks() {
     log_dir=$(mktemp -d "$split_stage/.opt-logs-XXXXXX") || return 1
     local -a active_pids=() remaining_pids=()
     local failed=0 idx=0 pid
-    for cf in "${chunk_files[@]}"; do
+    for cf in ${chunk_files[@]+"${chunk_files[@]}"}; do
         while (( ${#active_pids[@]} >= max_jobs )); do
             remaining_pids=()
-            for pid in "${active_pids[@]}"; do
+            for pid in ${active_pids[@]+"${active_pids[@]}"}; do
                 if kill -0 "$pid" 2>/dev/null; then
                     remaining_pids+=("$pid")
                 elif ! wait "$pid"; then
                     failed=1
                 fi
             done
-            active_pids=()
-            if (( ${#remaining_pids[@]} > 0 )); then
-                active_pids=("${remaining_pids[@]}")
-            fi
+            active_pids=(${remaining_pids[@]+"${remaining_pids[@]}"})
             if (( ${#active_pids[@]} >= max_jobs )); then
                 sleep 0.05 2>/dev/null || sleep 1
             fi
