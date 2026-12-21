@@ -52,6 +52,15 @@ pub(crate) fn ensure_buffer_submittable(buf: &Dx12Buffer, upcoming_serial: u64) 
     cold::ensure_buffer_submittable_slow(buf, upcoming_serial)
 }
 
+#[inline]
+fn mark_buffer_used(buf: &Dx12Buffer, serial: u64) {
+    // All readers and writers of `last_used_serial` hold `submit_lock` and `serial` is strictly
+    // monotonic, so skipping `fetch_max` once `>= serial` drops repeat `AcqRel` RMWs safely.
+    if buf.last_used_serial.load(Ordering::Relaxed) < serial {
+        buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct PendingWorkCallback {
     pub submission: u64,
     pub callback: Box<dyn FnOnce() + Send>,
@@ -742,11 +751,11 @@ impl Dx12Queue {
             for cb in &submitted_buffers {
                 cb.scratch.retained.commit_query_writes();
                 for buf in &cb.scratch.retained.buffers {
-                    buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                    mark_buffer_used(buf, serial);
                 }
                 for bg in &cb.scratch.retained.bind_groups {
                     for (buf, _) in bg.buffers_to_bind.iter() {
-                        buf.last_used_serial.fetch_max(serial, Ordering::AcqRel);
+                        mark_buffer_used(buf, serial);
                     }
                 }
             }
