@@ -115,12 +115,32 @@ pub(crate) fn next_preorder_descendant(
 
 /// Stackless reverse pre-order walk of `root`'s subtree, skipping retained exiting subtrees when
 /// `root` is present, stopping early on [`std::ops::ControlFlow::Break`].
+#[inline]
 pub(crate) fn for_each_rev_preorder<T>(
     tree: &types::TreeState,
     root: usize,
     mut visit: impl FnMut(usize) -> std::ops::ControlFlow<T>,
 ) -> Option<T> {
-    tree.get_node(root)?;
+    let mut out = None;
+    for_each_rev_preorder_dyn(tree, root, &mut |cur| match visit(cur) {
+        std::ops::ControlFlow::Break(v) => {
+            out = Some(v);
+            true
+        }
+        std::ops::ControlFlow::Continue(()) => false,
+    });
+    out
+}
+
+#[inline(never)]
+fn for_each_rev_preorder_dyn(
+    tree: &types::TreeState,
+    root: usize,
+    visit: &mut dyn FnMut(usize) -> bool,
+) -> bool {
+    if tree.get_node(root).is_none() {
+        return false;
+    }
     let root_present = tree.is_present(root);
     let skip = |s: usize| root_present && tree.is_exiting(s);
     let descend_right = |mut u: usize| -> usize {
@@ -131,11 +151,11 @@ pub(crate) fn for_each_rev_preorder<T>(
     };
     let mut cur = descend_right(root);
     loop {
-        if let std::ops::ControlFlow::Break(v) = visit(cur) {
-            return Some(v);
+        if visit(cur) {
+            return true;
         }
         if cur == root {
-            return None;
+            return false;
         }
         let mut prev = tree.prev_sibling(cur);
         while let Some(s) = prev {
@@ -144,9 +164,12 @@ pub(crate) fn for_each_rev_preorder<T>(
             }
             prev = tree.prev_sibling(s);
         }
-        cur = match prev {
-            Some(p) => descend_right(p),
-            None => tree.parent_of(cur)?,
+        cur = if let Some(p) = prev {
+            descend_right(p)
+        } else if let Some(p) = tree.parent_of(cur) {
+            p
+        } else {
+            return false;
         };
     }
 }
@@ -159,14 +182,29 @@ pub(crate) fn for_each_rev_present_safe<T>(
     tree: &types::TreeState,
     mut visit: impl FnMut(usize) -> std::ops::ControlFlow<T>,
 ) -> Option<T> {
+    let mut out = None;
+    for_each_rev_present_safe_dyn(tree, &mut |cur| match visit(cur) {
+        std::ops::ControlFlow::Break(v) => {
+            out = Some(v);
+            true
+        }
+        std::ops::ControlFlow::Continue(()) => false,
+    });
+    out
+}
+
+#[inline(never)]
+fn for_each_rev_present_safe_dyn(
+    tree: &types::TreeState,
+    visit: &mut dyn FnMut(usize) -> bool,
+) -> bool {
     if tree.fresh_input_indices().is_some() {
-        let root = tree.root_slot().filter(|&r| tree.is_present(r))?;
-        for_each_rev_preorder(tree, root, visit)
+        let Some(root) = tree.root_slot().filter(|&r| tree.is_present(r)) else {
+            return false;
+        };
+        for_each_rev_preorder_dyn(tree, root, visit)
     } else {
-        (0..tree.nodes.len()).rev().find_map(|i| match visit(i) {
-            std::ops::ControlFlow::Break(v) => Some(v),
-            std::ops::ControlFlow::Continue(()) => None,
-        })
+        (0..tree.nodes.len()).rev().any(visit)
     }
 }
 
