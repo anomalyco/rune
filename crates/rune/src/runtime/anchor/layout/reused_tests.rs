@@ -368,9 +368,9 @@ fn preceding_deferred_anchor_keeps_downstream_deferred_span_fast_copies_active()
 
 #[test]
 fn deferred_anchor_isolation_reused_span_chain_and_live_check_parity() {
-    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+    fn view(_tick: &u32, _: &mut Cx<u32>) -> El {
         col()
-            .key(format!("root-{}", tick * 0))
+            .key("root-0")
             .size(800.0, 600.0)
             .child(el().key("early-ref").absolute(20.0, 20.0).size(60.0, 20.0))
             .child(

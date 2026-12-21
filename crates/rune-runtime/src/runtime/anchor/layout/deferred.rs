@@ -18,8 +18,6 @@ pub(super) type DeferredEntry = (usize, Option<usize>, Option<usize>);
 #[doc(hidden)] pub struct PlaceScratch {
     #[doc(hidden)] pub clean_text_spans: Vec<(usize, usize)>,
     #[doc(hidden)] pub deferred: Vec<(usize, Option<usize>, Option<usize>)>,
-    pub(super) deferred_next: Vec<DeferredEntry>,
-    pub(super) deferred_roots: HashSet<usize>,
     #[doc(hidden)] pub span_y: Vec<usize>,
     #[doc(hidden)] pub moved_roots: Vec<usize>,
 }
@@ -30,8 +28,6 @@ impl PlaceScratch {
     #[doc(hidden)] pub fn clear(&mut self) {
         self.clean_text_spans.clear();
         self.deferred.clear();
-        self.deferred_next.clear();
-        self.deferred_roots.clear();
         self.span_y.clear();
         self.moved_roots.clear();
     }
@@ -40,9 +36,6 @@ impl PlaceScratch {
     #[doc(hidden)] pub fn rest(&mut self) {
         crate::runtime::rest::shrink_clear(&mut self.clean_text_spans, 16);
         crate::runtime::rest::shrink_clear(&mut self.deferred, 8);
-        crate::runtime::rest::shrink_clear(&mut self.deferred_next, 8);
-        self.deferred_roots.clear();
-        crate::runtime::rest::shrink_set(&mut self.deferred_roots, 8);
         crate::runtime::rest::shrink_clear(&mut self.span_y, 8);
         crate::runtime::rest::shrink_clear(&mut self.moved_roots, 8);
     }
@@ -56,13 +49,7 @@ impl PlaceScratch {
             .saturating_add(
                 self.deferred
                     .capacity()
-                    .saturating_add(self.deferred_next.capacity())
-                    .saturating_mul(size_of::<DeferredEntry>()),
-            )
-            .saturating_add(
-                self.deferred_roots
-                    .capacity()
-                    .saturating_mul(size_of::<usize>().saturating_add(1)),
+                    .saturating_mul(size_of::<(usize, Option<usize>, Option<usize>)>()),
             )
             .saturating_add(self.span_y.capacity().saturating_mul(size_of::<usize>()))
             .saturating_add(self.moved_roots.capacity().saturating_mul(size_of::<usize>()))

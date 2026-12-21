@@ -4,7 +4,7 @@
 #[doc(hidden)] pub use deferred::PlaceScratch;
 
 use super::{
-    Align, Anchor, CompactStyle, HashMap, LayoutEngine, MRect, Measurement, Node, NodeId,
+    Align, Anchor, CompactStyle, HashMap, HashSet, LayoutEngine, MRect, Measurement, Node, NodeId,
     ScrollState, Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
     clean_viewport_bounds, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
     types, zoomed_gap, zoomed_rect,
@@ -419,7 +419,8 @@ impl Measurement<'_> {
         let boxes_clean = !reused.is_empty() && boxes_clean_since_apply(taffy);
         let any_written = !boxes_clean || taffy.has_any_box_written();
         scratch.clear();
-        let PlaceScratch { clean_text_spans, deferred, deferred_next, deferred_roots, span_y, moved_roots } = scratch;
+        let PlaceScratch { clean_text_spans, deferred, span_y, moved_roots } = scratch;
+        let mut deferred_roots = HashSet::default();
         let (mut above_count, mut has_above_fit, mut span_idx, mut i) = (0usize, false, 0usize, 0usize);
         let mut unplaced_root: Option<usize> = None;
         while i < nodes.len() {
@@ -473,7 +474,7 @@ impl Measurement<'_> {
                     let ready = unplaced_root.is_none()
                         && j.is_none_or(|j| j < i)
                         && b.is_none_or(|b| b < i)
-                        && !deferred::has_deferred_dep(nodes, deferred_roots, i, j, b);
+                        && !deferred::has_deferred_dep(nodes, &deferred_roots, i, j, b);
                     if ready {
                         origin = self.place_ready_anchor(taffy, nodes, (i, j, b), [px, py], (l.w, l.h));
                     } else {
@@ -675,7 +676,8 @@ impl Measurement<'_> {
         }
         debug_assert_eq!(self.next_origins.len(), nodes.len());
         if !deferred.is_empty() {
-            self.place_deferred_with(taffy, nodes, deferred, deferred_next, deferred_roots, &mut |_| {});
+            let mut deferred_next = Vec::new();
+            self.place_deferred_with(taffy, nodes, deferred, &mut deferred_next, &mut deferred_roots, &mut |_| {});
         }
         let has_span_y = !span_y.is_empty();
         if has_span_y {
