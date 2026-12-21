@@ -6,7 +6,7 @@ use super::super::{
     SurfacePlace,
 };
 use super::byte_ring::clamp_dirty_rect;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct SurfaceGeomStamp {
@@ -223,6 +223,7 @@ pub(super) struct SurfaceDamageTracker {
     committed_mode: Option<(bool, u32, (u32, u32))>,
     latest_mode: Option<(bool, u32, (u32, u32))>,
     committed_flag: AtomicBool,
+    submit_epoch: AtomicU64,
     active_rects: Vec<[u32; 4]>,
     removed_rects: Vec<[u32; 4]>,
     active_bounds: Vec<[i32; 4]>,
@@ -234,11 +235,12 @@ impl SurfaceDamageTracker {
     #[inline]
     pub(super) fn mark_committed(&self) {
         self.committed_flag.store(true, Ordering::Relaxed);
+        self.submit_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     #[inline]
-    pub(super) fn is_committed(&mut self) -> bool {
-        *self.committed_flag.get_mut()
+    pub(super) fn submit_epoch(&self) -> u64 {
+        self.submit_epoch.load(Ordering::Relaxed)
     }
 
     #[inline]

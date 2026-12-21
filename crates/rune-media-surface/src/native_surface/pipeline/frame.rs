@@ -2,7 +2,7 @@ use super::super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use super::TimingPool;
 use super::damage::{TrackedSurfaceDraw, insert_draw_slot};
-use super::{Prepared, SurfaceRenderer};
+use super::{Prepared, PreparedBinding, SurfaceRenderer};
 use rune_core::Blend;
 use rune_gpu::util::DeviceExt;
 
@@ -137,28 +137,27 @@ pub(super) fn color_uniform(
 /// encoders.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct UniformCache {
-    bytes: Option<[u8; UNIFORM_BYTES]>,
+    bytes: [u8; UNIFORM_BYTES],
+    dirty: bool,
     staging_lost: u64,
 }
 
 impl UniformCache {
     pub(super) const fn initialized(bytes: [u8; UNIFORM_BYTES], staging_lost: u64) -> Self {
-        Self {
-            bytes: Some(bytes),
-            staging_lost,
-        }
+        Self { bytes, dirty: false, staging_lost }
     }
 
     pub(super) fn invalidate(&mut self) {
-        self.bytes = None;
+        self.dirty = true;
     }
 
     /// Returns `true` when `next` must be written to the GPU uniform buffer.
     pub(super) fn update_full(&mut self, next: [u8; UNIFORM_BYTES], staging_lost: u64) -> bool {
-        if self.bytes.as_ref() == Some(&next) && self.staging_lost == staging_lost {
+        if !self.dirty && self.bytes == next && self.staging_lost == staging_lost {
             return false;
         }
-        self.bytes = Some(next);
+        self.bytes = next;
+        self.dirty = false;
         self.staging_lost = staging_lost;
         true
     }
@@ -168,13 +167,10 @@ impl UniformCache {
     /// last full upload, keeps the prior `staging_lost` so the next `update_full` still resends
     /// bytes `16..UNIFORM_BYTES`.
     pub(super) fn update_viewport(&mut self, viewport: [u8; 16], staging_lost: u64) -> bool {
-        let Some(bytes) = &mut self.bytes else {
-            return true;
-        };
-        if self.staging_lost == staging_lost && bytes[..16] == viewport {
+        if !self.dirty && self.staging_lost == staging_lost && self.bytes[..16] == viewport {
             return false;
         }
-        bytes[..16].copy_from_slice(&viewport);
+        self.bytes[..16].copy_from_slice(&viewport);
         true
     }
 }
@@ -190,15 +186,11 @@ fn create_uniform_buffer(device: &rune_gpu::Device, contents: &[u8]) -> rune_sta
     }))
 }
 
+const UNENCODED_EPOCH: u64 = u64::MAX;
+
 #[inline]
-const fn should_replace_uniform(
-    frame_committed: bool,
-    was_encoded: bool,
-    prev_drawn: bool,
-    uniform_changed: bool,
-) -> (bool, bool) {
-    let in_flight = !frame_committed && (was_encoded || prev_drawn);
-    if in_flight && uniform_changed { (true, false) } else { (false, in_flight) }
+const fn should_replace_uniform(encoded_epoch: u64, submit_epoch: u64, uniform_changed: bool) -> bool {
+    encoded_epoch == submit_epoch && uniform_changed
 }
 
 fn write_uniform(
@@ -217,6 +209,24 @@ fn write_uniform(
 }
 
 impl SurfaceRenderer {
+    #[inline]
+    fn current_submit_epoch(&self) -> u64 {
+        self.staging.as_deref().map_or(0, |e| e.damage.submit_epoch())
+    }
+
+    #[inline]
+    fn bind_and_draw(&self, pass: &mut rune_gpu::RenderPass<'_>, index: usize) {
+        let p = &self.draws[index];
+        let epoch = self.current_submit_epoch();
+        p.drawn.store(true, std::sync::atomic::Ordering::Relaxed);
+        let binding = p.binding.lock().unwrap_or_else(|e| e.into_inner());
+        p.uniform_encoded_epoch.store(epoch, std::sync::atomic::Ordering::Relaxed);
+        pass.set_bind_group(0, &binding.bind, &[]);
+        drop(binding);
+        self.record_sampled_surface(index);
+        pass.draw(0..4, 0..1);
+    }
+
     pub fn prepare(
         &mut self,
         device: &rune_gpu::Device,
@@ -241,7 +251,7 @@ impl SurfaceRenderer {
         let effective_headroom =
             hdr::effective_headroom(self.target_format, self.srgb_blend, self.edr_headroom);
         let use_live_keys = draws.len() > super::LIVE_KEY_SET_THRESHOLD;
-        let (staging_lost, frame_committed, mut tracked) = {
+        let (staging_lost, submit_epoch, mut tracked) = {
             let extras = self.staging.get_or_insert_with(Default::default);
             let live_keys = if use_live_keys {
                 extras.live_keys.clear();
@@ -257,7 +267,7 @@ impl SurfaceRenderer {
             });
             // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
             let staging_lost = extras.staging.as_ref().map_or(0, rune_staging::Staging::lost);
-            (staging_lost, extras.damage.is_committed(), extras.damage.take_scratch(draws.len()))
+            (staging_lost, extras.damage.submit_epoch(), extras.damage.take_scratch(draws.len()))
         };
         let mut slot_index_built = false;
         let mut count = 0;
@@ -294,7 +304,7 @@ impl SurfaceRenderer {
             };
             if let Some(retired) = &retired_tex {
                 for p in &mut self.draws {
-                    p.binds.retain(|(tex, _, _)| &tex[0] != retired);
+                    p.binding.get_mut().unwrap_or_else(|e| e.into_inner()).binds.retain(|(tex, _, _)| &tex[0] != retired);
                 }
             }
             let f = &imported.frame;
@@ -303,10 +313,7 @@ impl SurfaceRenderer {
             let crop = display.crop();
             let image = super::super::place::image_rect(d.rect, upright, d.fit, d.place);
             let filter = d.filter;
-            let sampler = match filter {
-                ImageFilter::Linear => &self.sampler,
-                ImageFilter::Nearest => &self.sampler_nearest,
-            };
+            let sampler = match filter { ImageFilter::Linear => &self.sampler, ImageFilter::Nearest => &self.sampler_nearest };
             let exact = display.sample_aspect().is_square()
                 && (image[2] - upright[0] as f32).abs() < 0.001
                 && (image[3] - upright[1] as f32).abs() < 0.001
@@ -354,24 +361,21 @@ impl SurfaceRenderer {
                     }
                 }
                 let p = &mut self.draws[count];
-                let prev_drawn = std::mem::replace(p.drawn.get_mut(), false);
+                *p.drawn.get_mut() = false;
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
-                {
-                    *p.wait_encoded.get_mut() = false;
-                }
-                let uniform_changed = p.uniform_cache.get_mut().unwrap_or_else(|e| e.into_inner()).update_full(uniform_bytes, staging_lost);
-                let (replace_uniform, next_encoded) =
-                    should_replace_uniform(frame_committed, p.uniform_encoded, prev_drawn, uniform_changed);
-                p.uniform_encoded = next_encoded;
-                if replace_uniform {
-                    p.uniform = create_uniform_buffer(device, &uniform_bytes);
-                    p.bind = bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures);
-                    p.binds.clear();
+                { *p.wait_encoded.get_mut() = false; }
+                let binding = p.binding.get_mut().unwrap_or_else(|e| e.into_inner());
+                let uniform_changed = binding.uniform_cache.update_full(uniform_bytes, staging_lost);
+                if should_replace_uniform(*p.uniform_encoded_epoch.get_mut(), submit_epoch, uniform_changed) {
+                    binding.uniform = create_uniform_buffer(device, &uniform_bytes);
+                    binding.bind = bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures);
+                    binding.binds.clear();
+                    *p.uniform_encoded_epoch.get_mut() = UNENCODED_EPOCH;
                 } else {
                     if uniform_changed {
                         let staging_ref = self.staging.as_deref().and_then(|e| e.staging.as_ref());
                         write_uniform(
-                            staging_ref, queue, &p.uniform, &uniform_bytes,
+                            staging_ref, queue, &binding.uniform, &uniform_bytes,
                             #[cfg(test)] &self.uniform_writes,
                         );
                     }
@@ -381,22 +385,22 @@ impl SurfaceRenderer {
                         let same_stream = p.imported.frame.size == imported.frame.size
                             && p.imported.frame.format == imported.frame.format
                             && std::mem::discriminant(&p.imported.frame.source) == std::mem::discriminant(&imported.frame.source);
-                        if !same_stream { p.binds.clear(); }
+                        if !same_stream { binding.binds.clear(); }
                         let next_bind = if same_stream && imported.reusable {
-                            p.binds
+                            binding.binds
                                 .iter()
                                 .position(|(t, flt, _)| *flt == filter && *t == imported.textures)
-                                .and_then(|i| p.binds.remove(i))
+                                .and_then(|i| binding.binds.remove(i))
                                 .map(|entry| entry.2)
-                                .unwrap_or_else(|| bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures))
+                                .unwrap_or_else(|| bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures))
                         } else {
-                            bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures)
+                            bind_group(device, &self.layout, sampler, &binding.uniform, &imported.textures)
                         };
                         let prev_exported = self.staging.as_deref().is_some_and(|e| e.byte_rings.is_exported(key, &p.imported.textures[0]));
-                        let old = std::mem::replace(&mut p.bind, next_bind);
+                        let old = std::mem::replace(&mut binding.bind, next_bind);
                         if same_stream && p.imported.reusable && !prev_exported {
-                            p.binds.push_back((p.imported.textures.clone(), prev_filter, old));
-                            if p.binds.len() > KEPT_BINDS { p.binds.pop_front(); }
+                            binding.binds.push_back((p.imported.textures.clone(), prev_filter, old));
+                            if binding.binds.len() > KEPT_BINDS { binding.binds.pop_front(); }
                         }
                     }
                 }
@@ -413,9 +417,12 @@ impl SurfaceRenderer {
                     #[cfg(any(target_os = "macos", target_os = "ios"))]
                     wait_encoded: std::sync::atomic::AtomicBool::new(false),
                     before: d.before_instance,
-                    bind,
-                    uniform,
-                    uniform_cache: std::sync::Mutex::new(UniformCache::initialized(uniform_bytes, staging_lost)),
+                    binding: std::sync::Mutex::new(PreparedBinding {
+                        bind,
+                        uniform,
+                        uniform_cache: UniformCache::initialized(uniform_bytes, staging_lost),
+                        binds: std::collections::VecDeque::new(),
+                    }),
                     imported,
                     surface: d.surface.clone(),
                     surface_id: d.surface.id(),
@@ -423,8 +430,7 @@ impl SurfaceRenderer {
                     clip: d.clip,
                     visible: std::sync::atomic::AtomicBool::new(false),
                     filter,
-                    binds: std::collections::VecDeque::new(),
-                    uniform_encoded: false,
+                    uniform_encoded_epoch: std::sync::atomic::AtomicU64::new(UNENCODED_EPOCH),
                     punch: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };
@@ -594,13 +600,8 @@ impl SurfaceRenderer {
     ) {
         match (self.punch_for(format), self.draws[index].punch && format == self.target_format) {
             (Some(punch), true) => {
-                self.draws[index]
-                    .drawn
-                    .store(true, std::sync::atomic::Ordering::Relaxed);
-                self.record_sampled_surface(index);
                 pass.set_pipeline(punch);
-                pass.set_bind_group(0, &self.draws[index].bind, &[]);
-                pass.draw(0..4, 0..1);
+                self.bind_and_draw(pass, index);
             }
             _ => self.draw_blended(pass, index, format, blend),
         }
@@ -635,20 +636,35 @@ impl SurfaceRenderer {
             surface_draw_visible(p.rect, p.clip, bounds),
             std::sync::atomic::Ordering::Relaxed,
         );
-        if p.uniform_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .update_viewport(viewport, staging_lost)
+        let submit_epoch = self.current_submit_epoch();
+        let mut retired = None;
         {
-            write_uniform(
-                staging_ref,
-                queue,
-                &p.uniform,
-                &viewport,
-                #[cfg(test)]
-                &self.uniform_writes,
-            );
+            let mut guard = p.binding.lock().unwrap_or_else(|e| e.into_inner());
+            let binding = &mut *guard;
+            if binding.uniform_cache.update_viewport(viewport, staging_lost) {
+                let encoded = p.uniform_encoded_epoch.load(std::sync::atomic::Ordering::Relaxed);
+                if encoded == submit_epoch {
+                    let device = self.importer.device();
+                    let next_uniform = create_uniform_buffer(device, &binding.uniform_cache.bytes);
+                    let sampler = match p.filter { ImageFilter::Linear => &self.sampler, ImageFilter::Nearest => &self.sampler_nearest };
+                    let next_bind = bind_group(device, &self.layout, sampler, &next_uniform, &p.imported.textures);
+                    retired = Some((
+                        std::mem::replace(&mut binding.uniform, next_uniform),
+                        std::mem::replace(&mut binding.bind, next_bind),
+                        std::mem::take(&mut binding.binds),
+                    ));
+                    binding.uniform_cache.dirty = false;
+                    binding.uniform_cache.staging_lost = staging_lost;
+                    p.uniform_encoded_epoch.store(UNENCODED_EPOCH, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    write_uniform(
+                        staging_ref, queue, &binding.uniform, &viewport,
+                        #[cfg(test)] &self.uniform_writes,
+                    );
+                }
+            }
         }
+        drop(retired);
     }
     pub fn draw(&self, pass: &mut rune_gpu::RenderPass<'_>, index: usize) {
         self.draw_format(pass, index, self.target_format);
@@ -670,10 +686,6 @@ impl SurfaceRenderer {
         format: rune_gpu::TextureFormat,
         blend: Blend,
     ) {
-        self.draws[index]
-            .drawn
-            .store(true, std::sync::atomic::Ordering::Relaxed);
-        self.record_sampled_surface(index);
         pass.set_pipeline(if blend == Blend::PlusLighter {
             let (f, pipeline) = self.additive.as_ref().expect("prepared dissolve surface");
             assert_eq!(*f, format);
@@ -688,8 +700,7 @@ impl SurfaceRenderer {
                 .expect("SurfaceRenderer::add_format first")
                 .1
         });
-        pass.set_bind_group(0, &self.draws[index].bind, &[]);
-        pass.draw(0..4, 0..1);
+        self.bind_and_draw(pass, index);
     }
 }
 
@@ -761,28 +772,24 @@ mod abi_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::should_replace_uniform;
+    use super::{UNENCODED_EPOCH, should_replace_uniform};
 
     #[test]
-    fn should_replace_uniform_guards_only_unsubmitted_changed_uniforms() {
-        assert_eq!(should_replace_uniform(true, false, true, true), (false, false));
-        assert_eq!(should_replace_uniform(true, true, false, true), (false, false));
-        assert_eq!(should_replace_uniform(false, false, false, true), (false, false));
-        assert_eq!(should_replace_uniform(false, false, true, false), (false, true));
-        assert_eq!(should_replace_uniform(false, true, false, false), (false, true));
-        assert_eq!(should_replace_uniform(false, false, true, true), (true, false));
-        assert_eq!(should_replace_uniform(false, true, false, true), (true, false));
+    fn should_replace_uniform_matches_current_submit_epoch_and_change() {
+        assert!(!should_replace_uniform(UNENCODED_EPOCH, 0, true));
+        assert!(!should_replace_uniform(0, 1, true));
+        assert!(!should_replace_uniform(1, 1, false));
+        assert!(should_replace_uniform(0, 0, true));
+        assert!(should_replace_uniform(1, 1, true));
     }
 
     #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn shifted_reprepare_before_submit_preserves_unsubmitted_uniforms() {
-        use super::super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw, pixel};
-        use super::super::super::{ByteFrame, ColorInfo, Format, NativeSurface};
-        use super::SurfaceRenderer;
+    mod gpu_uniform_lifetime_tests {
+        use super::super::super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw, pixel};
+        use super::super::super::super::{ByteFrame, ColorInfo, Format, NativeSurface};
+        use super::super::SurfaceRenderer;
 
-        let Some(gpu) = Gpu::headless_wgpu() else { return };
-        let make_surface = |bgra: [u8; 4]| {
+        fn make_surface(bgra: [u8; 4]) -> NativeSurface {
             let s = NativeSurface::new();
             let mut plane = Vec::with_capacity(4 * 4 * 4);
             for _ in 0..16 {
@@ -800,8 +807,9 @@ mod tests {
             )
             .unwrap();
             s
-        };
-        let encode_one = |r: &SurfaceRenderer, enc: &mut rune_gpu::CommandEncoder, target: &Offscreen, idx: usize| {
+        }
+
+        fn encode_one(r: &SurfaceRenderer, enc: &mut rune_gpu::CommandEncoder, target: &Offscreen, idx: usize) {
             let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
                 color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
                     view: &target.view,
@@ -815,55 +823,129 @@ mod tests {
                 ..Default::default()
             });
             r.draw(&mut pass, idx);
-        };
+        }
 
-        let a = make_surface([255, 0, 0, 255]);
-        let b = make_surface([0, 255, 0, 255]);
-        let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
-        let t1 = Offscreen::new(&gpu.device, 16, 16);
-        let t2 = Offscreen::new(&gpu.device, 16, 16);
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        fn uniform_handle(r: &SurfaceRenderer, idx: usize) -> rune_gpu::Buffer {
+            r.draws[idx].binding.lock().unwrap_or_else(|e| e.into_inner()).uniform.clone_handle()
+        }
 
-        // Prepare [A, B], encode B (index 1) at x=0..8 without submitting.
-        renderer.prepare(
-            &gpu.device,
-            &gpu.queue,
-            &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [0.0, 0.0, 8.0, 8.0])],
-            (16, 16),
-        );
-        let b_buf_first = renderer.draws[1].uniform.clone_handle();
-        encode_one(&renderer, &mut enc, &t1, 1);
+        #[test]
+        fn shifted_reprepare_before_submit_preserves_unsubmitted_uniforms() {
+            let Some(gpu) = Gpu::headless_wgpu() else { return };
+            let (a, b) = (make_surface([255, 0, 0, 255]), make_surface([0, 255, 0, 255]));
+            let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let (t1, t2) = (Offscreen::new(&gpu.device, 16, 16), Offscreen::new(&gpu.device, 16, 16));
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
 
-        // Re-prepare [B] (shifted to index 0, moved to x=8..16) before submit.
-        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [8.0, 0.0, 8.0, 8.0])], (16, 16));
-        assert_ne!(renderer.draws[0].uniform, b_buf_first);
-        assert_eq!(renderer.uniform_writes(), 0);
-        encode_one(&renderer, &mut enc, &t2, 0);
+            renderer.prepare(
+                &gpu.device, &gpu.queue,
+                &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [0.0, 0.0, 8.0, 8.0])],
+                (16, 16),
+            );
+            let b_buf_first = uniform_handle(&renderer, 1);
+            encode_one(&renderer, &mut enc, &t1, 1);
 
-        t1.copy(&mut enc);
-        t2.copy(&mut enc);
-        renderer.submit(&gpu.queue, enc);
-        let p1 = t1.read(&gpu.device);
-        let p2 = t2.read(&gpu.device);
-        assert_eq!(pixel(&p1, 16, 2, 2), [0, 255, 0, 255]);
-        assert_eq!(pixel(&p1, 16, 10, 2), [0, 0, 0, 0]);
-        assert_eq!(pixel(&p2, 16, 2, 2), [0, 0, 0, 0]);
-        assert_eq!(pixel(&p2, 16, 10, 2), [0, 255, 0, 255]);
+            renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [8.0, 0.0, 8.0, 8.0])], (16, 16));
+            assert_ne!(uniform_handle(&renderer, 0), b_buf_first);
+            assert_eq!(renderer.uniform_writes(), 0);
+            encode_one(&renderer, &mut enc, &t2, 0);
 
-        // After submit, shifting B across prepend (0 -> 1) and removal (1 -> 0) reuses its buffer.
-        let b_buf_committed = renderer.draws[0].uniform.clone_handle();
-        renderer.prepare(
-            &gpu.device,
-            &gpu.queue,
-            &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [8.0, 8.0, 8.0, 8.0])],
-            (16, 16),
-        );
-        assert_eq!(renderer.draws[1].uniform, b_buf_committed);
-        assert_eq!(renderer.uniform_writes(), 1);
+            t1.copy(&mut enc);
+            t2.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let (p1, p2) = (t1.read(&gpu.device), t2.read(&gpu.device));
+            assert_eq!(pixel(&p1, 16, 2, 2), [0, 255, 0, 255]);
+            assert_eq!(pixel(&p1, 16, 10, 2), [0, 0, 0, 0]);
+            assert_eq!(pixel(&p2, 16, 2, 2), [0, 0, 0, 0]);
+            assert_eq!(pixel(&p2, 16, 10, 2), [0, 255, 0, 255]);
 
-        renderer.note_frame_submitted();
-        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [0.0, 0.0, 8.0, 8.0])], (16, 16));
-        assert_eq!(renderer.draws[0].uniform, b_buf_committed);
-        assert_eq!(renderer.uniform_writes(), 2);
+            // Post-submit shifts (0 -> 1 and 1 -> 0) reuse B's buffer in place.
+            let b_buf_committed = uniform_handle(&renderer, 0);
+            renderer.prepare(
+                &gpu.device, &gpu.queue,
+                &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [8.0, 8.0, 8.0, 8.0])],
+                (16, 16),
+            );
+            assert_eq!(uniform_handle(&renderer, 1), b_buf_committed);
+            assert_eq!(renderer.uniform_writes(), 1);
+
+            renderer.note_frame_submitted();
+            renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [0.0, 0.0, 8.0, 8.0])], (16, 16));
+            assert_eq!(uniform_handle(&renderer, 0), b_buf_committed);
+            assert_eq!(renderer.uniform_writes(), 2);
+        }
+
+        #[test]
+        fn redraw_after_submit_without_reprepare_guards_next_reprepare() {
+            let Some(gpu) = Gpu::headless_wgpu() else { return };
+            let (a, b) = (make_surface([255, 0, 0, 255]), make_surface([0, 255, 0, 255]));
+            let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let t1 = Offscreen::new(&gpu.device, 16, 16);
+            let t2 = Offscreen::new(&gpu.device, 16, 16);
+            let t3 = Offscreen::new(&gpu.device, 16, 16);
+
+            renderer.prepare(
+                &gpu.device, &gpu.queue,
+                &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [0.0, 0.0, 8.0, 8.0])],
+                (16, 16),
+            );
+            let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+            encode_one(&renderer, &mut enc1, &t1, 1);
+            renderer.submit(&gpu.queue, enc1);
+
+            // Draw B a second time without another prepare; committed_flag is still true, yet
+            // the new unsubmitted draw must not be overwritten by the upcoming prepare([B]).
+            let mut enc2 = gpu.device.create_command_encoder(&Default::default());
+            let b_buf_before = uniform_handle(&renderer, 1);
+            encode_one(&renderer, &mut enc2, &t2, 1);
+
+            renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [8.0, 0.0, 8.0, 8.0])], (16, 16));
+            assert_ne!(uniform_handle(&renderer, 0), b_buf_before);
+            assert_eq!(renderer.uniform_writes(), 0);
+            encode_one(&renderer, &mut enc2, &t3, 0);
+
+            t2.copy(&mut enc2);
+            t3.copy(&mut enc2);
+            renderer.submit(&gpu.queue, enc2);
+            let (p2, p3) = (t2.read(&gpu.device), t3.read(&gpu.device));
+            assert_eq!(pixel(&p2, 16, 2, 2), [0, 255, 0, 255]);
+            assert_eq!(pixel(&p2, 16, 10, 2), [0, 0, 0, 0]);
+            assert_eq!(pixel(&p3, 16, 2, 2), [0, 0, 0, 0]);
+            assert_eq!(pixel(&p3, 16, 10, 2), [0, 255, 0, 255]);
+        }
+
+        #[test]
+        fn target_viewport_change_before_submit_allocates_fresh_uniform_buffer() {
+            let Some(gpu) = Gpu::headless_wgpu() else { return };
+            let (a, b) = (make_surface([255, 0, 0, 255]), make_surface([0, 255, 0, 255]));
+            let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+            let (t1, t2) = (Offscreen::new(&gpu.device, 16, 16), Offscreen::new(&gpu.device, 16, 16));
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+
+            renderer.prepare(
+                &gpu.device, &gpu.queue,
+                &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [8.0, 0.0, 8.0, 8.0])],
+                (16, 16),
+            );
+            let b_buf_first = uniform_handle(&renderer, 1);
+            encode_one(&renderer, &mut enc, &t1, 1);
+
+            // Identical uniforms keep the encoded buffer; shifting viewport via target() replaces it.
+            renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [8.0, 0.0, 8.0, 8.0])], (16, 16));
+            assert_eq!(uniform_handle(&renderer, 0), b_buf_first);
+            renderer.target(&gpu.queue, 0, [8.0, 0.0, 16.0, 16.0]);
+            assert_ne!(uniform_handle(&renderer, 0), b_buf_first);
+            assert_eq!(renderer.uniform_writes(), 0);
+            encode_one(&renderer, &mut enc, &t2, 0);
+
+            t1.copy(&mut enc);
+            t2.copy(&mut enc);
+            renderer.submit(&gpu.queue, enc);
+            let (p1, p2) = (t1.read(&gpu.device), t2.read(&gpu.device));
+            assert_eq!(pixel(&p1, 16, 10, 2), [0, 255, 0, 255]);
+            assert_eq!(pixel(&p1, 16, 2, 2), [0, 0, 0, 0]);
+            assert_eq!(pixel(&p2, 16, 2, 2), [0, 255, 0, 255]);
+            assert_eq!(pixel(&p2, 16, 10, 2), [0, 0, 0, 0]);
+        }
     }
 }
