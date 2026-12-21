@@ -735,3 +735,67 @@ fn stationary_spans_validation_composite_and_hit_order() {
     assert_eq!(stat_hit.clipped_rect.y, 0.0);
     assert_eq!(scroll_hit.clipped_rect.y, 10.0);
 }
+
+#[test]
+fn stationary_spans_cursor_handles_multi_span_untranslated_and_unsorted() {
+    let vp = PresentRect::new(0.0, 0.0, 200.0, 150.0);
+    let base_insts: Vec<Instance> = (0..10)
+        .map(|i| rect_inst(0.0, 60.0 + i as f32 * 5.0, 80.0, 4.0))
+        .collect();
+    let base_overlays: Vec<PresentRect> = (0..10)
+        .map(|i| PresentRect::new(0.0, 60.0 + i as f32 * 5.0, 40.0, 4.0))
+        .collect();
+    let cases = [
+        (50.0f32, 4u8, [[1, 3], [3, 4], [6, 8], [9, 10]], [[0, 0], [1, 3], [3, 3], [7, 9]]),
+        (50.0, 5, [[0, 2], [2, 3], [5, 7], [8, 10]], [[0, 1], [1, 1], [4, 6], [9, 10]]),
+        (0.0, 2, [[1, 4], [6, 9], [0, 0], [0, 0]], [[2, 5], [7, 8], [0, 0], [0, 0]]),
+        (50.0, 2, [[6, 8], [1, 3], [0, 0], [0, 0]], [[5, 7], [2, 3], [0, 0], [0, 0]]),
+        (50.0, 2, [[1, 6], [2, 4], [0, 0], [0, 0]], [[2, 6], [4, 8], [0, 0], [0, 0]]),
+        (50.0, 2, [[5, 2], [2, 4], [0, 0], [0, 0]], [[4, 1], [8, 10], [0, 0], [0, 0]]),
+    ];
+    for (scroll_y, count, spans, ov_spans) in cases {
+        let mut content = make_content(1, 0, 0, base_insts[0]);
+        content.instances = Arc::new(base_insts.clone());
+        content.base_bounds = vp;
+        content.base_clip = vp;
+        content.stationary_span_count = count;
+        content.stationary_spans = spans;
+        content.overlay_local_rects = base_overlays.clone();
+        content.stationary_targets.count = count;
+        content.stationary_targets.overlay = ov_spans;
+        let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 1.0);
+        let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
+            .with_scroll(crate::types::ScrollConfig::vertical(
+                crate::geom::PopulatedRange::vertical(0.0, 400.0),
+                scroll_y,
+            ));
+        let snap = SceneSnapshot::new(
+            SceneGeneration(1),
+            SurfaceGeneration(1),
+            DeviceGeneration(1),
+            1,
+            vp,
+            1.0,
+            vec![desc],
+        );
+        let frame = presenter.apply_snapshot(snap, 0.0).unwrap();
+        let contents = [content];
+        let mut out = Vec::new();
+        let mut shifts = CompositeShifts::default();
+        composite_presented_instances(&[], None, &frame, &contents, &mut out, None, &mut shifts);
+        let mut out_ov = Vec::new();
+        splice_presented_overlay_hits(&[], &frame, &contents, &mut out_ov);
+        assert_eq!(out.len(), 10);
+        assert_eq!(out_ov.len(), 10);
+        let n = (count as usize).min(spans.len());
+        for i in 0..10usize {
+            let u = i as u32;
+            let base_y = 60.0 + i as f32 * 5.0;
+            let stat_inst = spans[..n].iter().any(|&[s, e]| (s..e).contains(&u));
+            let stat_ov = ov_spans[..n].iter().any(|&[s, e]| (s..e).contains(&u));
+            assert_eq!(out[i].rect[1], if stat_inst { base_y } else { base_y - scroll_y });
+            let oy = if stat_ov { base_y } else { base_y - scroll_y };
+            assert_eq!(out_ov[i], [0.0, oy, 40.0, oy + 4.0]);
+        }
+    }
+}
