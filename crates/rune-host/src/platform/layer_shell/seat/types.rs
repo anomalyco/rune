@@ -92,7 +92,7 @@ use crate::platform::layer_shell_machine::{keyboard, pointer};
     KeyboardKeymap { seat: u32, map: Arc<str> },
     KeyboardModifiers { seat: u32, mods: keyboard::ModState },
     KeyboardRepeatInfo { seat: u32, rate: i32, delay_ms: i32 },
-    KeyboardEnter { seat: u32, serial: u32, ours: bool },
+    KeyboardEnter { seat: u32, serial: u32, ours: bool, keys: Vec<u32> },
     KeyboardLeave { seat: u32 },
     KeyboardKey { seat: u32, serial: u32, key: u32, state: KeyPressState },
     KeyboardGone { seat: u32, remaining_keyboard: bool },

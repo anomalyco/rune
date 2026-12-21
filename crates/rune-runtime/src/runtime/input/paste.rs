@@ -412,6 +412,19 @@ impl PasteQueue {
         out
     }
 
+    /// Number of `Action::Physical` entries currently buffered behind pending paste replies.
+    #[inline]
+    #[doc(hidden)] pub fn buffered_physical_count(&self) -> usize {
+        if self.buffered_count == 0 {
+            return 0;
+        }
+        self.pending
+            .iter()
+            .flat_map(|p| &p.buffered)
+            .filter(|q| matches!(q.action, Action::Physical(..)))
+            .count()
+    }
+
     /// Cancels all outbound, pending, and expired pastes and drops stale buffered keystrokes
     /// waiting behind them. Returns whether anything was cancelled.
     #[doc(hidden)] pub fn cancel_all(&mut self) -> bool {
@@ -438,7 +451,15 @@ impl RuntimeCore {
     /// Cancels all pending/outbound paste reads and discards stale buffered keystrokes waiting
     /// behind them (called on focus change, window blur/hide, and close).
     #[doc(hidden)] pub fn cancel_pending_pastes(&mut self) {
+        let dropped_physical = if self.kbd.modifier_keys.pending_seeds.is_empty() {
+            0
+        } else {
+            self.edit.paste_queue.buffered_physical_count()
+        };
         let _ = self.edit.paste_queue.cancel_all();
+        for _ in 0..dropped_physical {
+            self.kbd.modifier_keys.tick_pending_seeds();
+        }
     }
 
     /// Takes and clears outbound interactive paste requests queued since the last call, in FIFO

@@ -338,7 +338,7 @@ impl Dispatch<WlKeyboard, SeatGlobal> for SeatRouterState {
     ) {
         if !state.seats.get(&seat_name).is_some_and(|s| s.keyboard.as_ref() == Some(proxy)) { return; }
         match event {
-            wl_keyboard::Event::Enter { serial, surface, .. } => {
+            wl_keyboard::Event::Enter { serial, surface, keys } => {
                 state.serial_events.push(WaylandSerialEvent::KeyboardEnter {
                     seat: seat_name,
                     surface: surface.id().protocol_id(),
@@ -359,13 +359,23 @@ impl Dispatch<WlKeyboard, SeatGlobal> for SeatRouterState {
                 for prev in stale {
                     state.push_event(
                         prev,
-                        RoutedSeatEvent::KeyboardEnter { seat: seat_name, serial, ours: false },
+                        RoutedSeatEvent::KeyboardEnter {
+                            seat: seat_name,
+                            serial,
+                            ours: false,
+                            keys: Vec::new(),
+                        },
                     );
                 }
                 if let Some(token) = next {
                     state.push_event(
                         token,
-                        RoutedSeatEvent::KeyboardEnter { seat: seat_name, serial, ours: true },
+                        RoutedSeatEvent::KeyboardEnter {
+                            seat: seat_name,
+                            serial,
+                            ours: true,
+                            keys: keyboard::decode_entered_keys(&keys),
+                        },
                     );
                 }
             }

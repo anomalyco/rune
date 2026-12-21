@@ -363,6 +363,8 @@ impl<S: 'static> Runtime<S> {
         core pub fn has_focus(&self) -> bool;
         core_mut pub fn set_modifier_keys(&mut self, enabled: bool);
         core pub fn modifier_keys(&self) -> bool;
+        core_mut #[doc(hidden)] pub fn seed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);
+        core_mut #[doc(hidden)] pub fn unseed_held_modifiers(&mut self, keys: &[(crate::PhysicalKeyCode, Option<crate::Modifier>)]);
         /// Set the extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).
         core_mut pub fn set_key_modifier_state(&mut self, state: crate::KeyModifierState);
         /// Current extended modifier and lock state reported by [`Tx::key_modifier_state`](crate::Tx::key_modifier_state).

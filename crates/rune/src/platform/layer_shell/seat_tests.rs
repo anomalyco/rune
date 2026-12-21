@@ -611,3 +611,346 @@ fn late_keyboard_overlay_receives_cached_keymap_modifiers_and_repeat_info() -> s
     srv.join().unwrap();
     Ok(())
 }
+
+#[test]
+fn keyboard_enter_emits_entered_keys_and_defers_until_keymap() -> std::io::Result<()> {
+    use crate::{Modifier, PhysicalInput, PhysicalKeyCode};
+
+    const ALT_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "test" { minimum = 8; maximum = 255; <TAB> = 23; <LALT> = 64; <RALT> = 108; };
+        xkb_types "test" {
+            virtual_modifiers Alt, LevelThree;
+            type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; };
+        };
+        xkb_compat "test" {
+            virtual_modifiers Alt, LevelThree;
+            interpret Alt_L+AnyOf(all) { virtualModifier = Alt; action = SetMods(modifiers=modMapMods); };
+            interpret ISO_Level3_Shift+AnyOf(all) { virtualModifier = LevelThree; action = SetMods(modifiers=modMapMods); };
+        };
+        xkb_symbols "test" {
+            key <TAB> { [ Tab ] };
+            key <LALT> { [ Alt_L ] };
+            key <RALT> { [ ISO_Level3_Shift ] };
+            modifier_map Mod1 { <LALT> };
+            modifier_map Mod5 { <RALT> };
+        };
+    };"#;
+
+    let send_enter = |tx: &mut UnixStream, kbd_id, serial, surf, keys: &[u32]| {
+        let mut payload = Vec::new();
+        push_u32(&mut payload, serial);
+        push_u32(&mut payload, surf);
+        push_u32(&mut payload, (keys.len() * 4) as u32);
+        for &k in keys { push_u32(&mut payload, k); }
+        send_msg(tx, kbd_id, 1, &payload)
+    };
+    let send_leave = |tx: &mut UnixStream, kbd_id, serial, surf| {
+        let mut payload = Vec::new();
+        push_u32(&mut payload, serial);
+        push_u32(&mut payload, surf);
+        send_msg(tx, kbd_id, 2, &payload)
+    };
+    let send_key = |tx: &mut UnixStream, kbd_id, serial, time, key, state| {
+        let mut payload = Vec::new();
+        for w in [serial, time, key, state] { push_u32(&mut payload, w); }
+        send_msg(tx, kbd_id, 3, &payload)
+    };
+
+    let (client, server) = UnixStream::pair()?;
+    let mut tx = server.try_clone()?;
+    let (_, srv) = spawn_seat_compositor(server, vec![(3, 2)]);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+    let display = display_of(&host);
+    let opts = OverlayOptions { input: OverlayInput::None, keys: KeyPolicy::Exclusive, ..Default::default() };
+    let mut ov = LayerSurface::new(display, "entered", test_placement(), false, &opts, None, false).expect("ov");
+    pump_until(&host, &mut [&mut ov], |ss| ss[0].is_configured() && ss[0].keyboard_id().is_some());
+    let kbd_id = ov.keyboard_id().unwrap();
+    let surf = ov.surface.id().protocol_id();
+    let has_xkb = xkb::Context::new().is_some();
+
+    // 1. Enter before keymap buffers scancodes; leave clears them.
+    send_enter(&mut tx, kbd_id, 1, surf, &[56, 15])?;
+    host_read_once(&host);
+    let pre = ov.dispatch().input;
+    assert!(pre.iter().any(|e| matches!(e, Input::Focus(true))));
+    assert!(pre.iter().all(|e| !matches!(e, Input::EnteredKeys(_))));
+    assert_eq!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys, [56, 15]);
+    send_leave(&mut tx, kbd_id, 2, surf)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    assert!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys.is_empty());
+
+    // 2. Enter before keymap strips keys released pre-keymap, then flushes when keymap compiles.
+    send_enter(&mut tx, kbd_id, 3, surf, &[56, 100, 15])?;
+    send_key(&mut tx, kbd_id, 4, 10, 15, 0)?; // Tab released before keymap
+    host_read_once(&host);
+    drop(ov.dispatch());
+    assert_eq!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys, [56, 100]);
+    send_keymap(&tx, kbd_id, ALT_KEYMAP)?;
+    host_read_once(&host);
+    let after_km = ov.dispatch().input;
+    if has_xkb {
+        assert!(ov.state.keyboards.get(&3).unwrap().pending_entered_keys.is_empty());
+        assert!(after_km.iter().any(|e| matches!(
+            e,
+            Input::EnteredKeys(keys)
+                if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::AltRight, Some(Modifier::AltGraph))]
+        )));
+    }
+    send_leave(&mut tx, kbd_id, 5, surf)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+
+    // 3. With keymap loaded, Focus(true) -> EnteredKeys -> Physical(Key release) arrive in order.
+    send_enter(&mut tx, kbd_id, 6, surf, &[56, 15])?;
+    send_key(&mut tx, kbd_id, 7, 20, 56, 0)?;
+    host_read_once(&host);
+    let got = ov.dispatch().input;
+    if has_xkb {
+        let focus_idx = got.iter().position(|e| matches!(e, Input::Focus(true))).expect("focus");
+        let entered_idx = got
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::EnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::Tab, None)]
+            ))
+            .expect("entered keys");
+        let rel_idx = got
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::Physical(PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+            ))
+            .expect("alt release");
+        assert!(focus_idx < entered_idx && entered_idx < rel_idx);
+    }
+
+    drop(ov);
+    drop(host);
+    drop(tx);
+    srv.join().unwrap();
+    Ok(())
+}
+
+#[test]
+fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::Result<()> {
+    use crate::{Modifier, PhysicalKeyCode};
+
+    const ALT_KEYMAP: &str = r#"xkb_keymap {
+        xkb_keycodes "test" { minimum = 8; maximum = 255; <TAB> = 23; <LALT> = 64; <RALT> = 108; };
+        xkb_types "test" { type "ONE_LEVEL" { modifiers = none; level_name[Level1] = "Any"; }; };
+        xkb_compat "test" {};
+        xkb_symbols "test" {
+            key <TAB> { [ Tab ] };
+            key <LALT> { [ Alt_L ] };
+            key <RALT> { [ ISO_Level3_Shift ] };
+            modifier_map Mod1 { <LALT> };
+        };
+    };"#;
+
+    let send_enter = |tx: &mut UnixStream, kbd_id, serial, surf, keys: &[u32]| {
+        let mut payload = Vec::new();
+        push_u32(&mut payload, serial);
+        push_u32(&mut payload, surf);
+        push_u32(&mut payload, (keys.len() * 4) as u32);
+        for &k in keys { push_u32(&mut payload, k); }
+        send_msg(tx, kbd_id, 1, &payload)
+    };
+    let send_leave = |tx: &mut UnixStream, kbd_id, serial, surf| {
+        let mut payload = Vec::new();
+        push_u32(&mut payload, serial);
+        push_u32(&mut payload, surf);
+        send_msg(tx, kbd_id, 2, &payload)
+    };
+    let send_key = |tx: &mut UnixStream, kbd_id, serial, time, key, state| {
+        let mut payload = Vec::new();
+        for w in [serial, time, key, state] { push_u32(&mut payload, w); }
+        send_msg(tx, kbd_id, 3, &payload)
+    };
+
+    let (client, server) = UnixStream::pair()?;
+    let mut tx = server.try_clone()?;
+    let (_, srv) = spawn_seat_compositor(server, vec![(3, 3), (4, 2)]);
+    let Ok(host) = Connection::from_socket(client) else { return Ok(()) };
+    let display = display_of(&host);
+    let opts = OverlayOptions { input: OverlayInput::All, keys: KeyPolicy::OnDemand, ..Default::default() };
+    let mut ov = LayerSurface::new(display, "multi-seed", test_placement(), true, &opts, None, false).expect("ov");
+    pump_until(&host, &mut [&mut ov], |ss| {
+        ss[0].is_configured()
+            && ss[0].globals.seat_device_ids(3).is_some_and(|d| d.keyboard.is_some() && d.pointer.is_some())
+            && ss[0].globals.seat_device_ids(4).is_some_and(|d| d.keyboard.is_some())
+    });
+    let ptr_a = ov.globals.seat_device_ids(3).unwrap().pointer.unwrap();
+    let kbd_a = ov.globals.seat_device_ids(3).unwrap().keyboard.unwrap();
+    let kbd_b = ov.globals.seat_device_ids(4).unwrap().keyboard.unwrap();
+    let surf = ov.surface.id().protocol_id();
+    let has_xkb = xkb::Context::new().is_some();
+
+    send_keymap(&tx, kbd_a, ALT_KEYMAP)?;
+    send_keymap(&tx, kbd_b, ALT_KEYMAP)?;
+    send_enter(&mut tx, kbd_a, 1, surf, &[])?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+
+    // 1. Seat B enters holding AltLeft + Tab, then leaves while seat A stays focused:
+    //    emits ClearEnteredKeys([AltLeft]) (not Tab) and no Focus(false).
+    send_enter(&mut tx, kbd_b, 2, surf, &[56, 15])?;
+    host_read_once(&host);
+    let entered = ov.dispatch().input;
+    if has_xkb {
+        assert!(entered.iter().any(|e| matches!(
+            e,
+            Input::EnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None), (PhysicalKeyCode::Tab, None)]
+        )));
+    }
+    send_leave(&mut tx, kbd_b, 3, surf)?;
+    host_read_once(&host);
+    let left = ov.dispatch().input;
+    assert!(left.iter().all(|e| !matches!(e, Input::Focus(false))));
+    if has_xkb {
+        assert!(left.iter().any(|e| matches!(
+            e,
+            Input::ClearEnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None)]
+        )));
+    }
+
+    // 2. Seat B enters holding AltLeft + Tab, releases AltLeft, then leaves: no ClearEnteredKeys.
+    send_enter(&mut tx, kbd_b, 4, surf, &[56, 15])?;
+    send_key(&mut tx, kbd_b, 5, 10, 56, 0)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    send_leave(&mut tx, kbd_b, 6, surf)?;
+    host_read_once(&host);
+    let left_after_rel = ov.dispatch().input;
+    assert!(left_after_rel.iter().all(|e| !matches!(e, Input::ClearEnteredKeys(_) | Input::Focus(false))));
+
+    // 3. When seat A also holds AltLeft seeded, seat B leaving does not emit ClearEnteredKeys.
+    send_leave(&mut tx, kbd_a, 7, surf)?;
+    send_enter(&mut tx, kbd_a, 8, surf, &[56])?;
+    send_enter(&mut tx, kbd_b, 9, surf, &[56])?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    send_leave(&mut tx, kbd_b, 10, surf)?;
+    host_read_once(&host);
+    let left_shared = ov.dispatch().input;
+    assert!(left_shared.iter().all(|e| !matches!(e, Input::ClearEnteredKeys(_) | Input::Focus(false))));
+
+    // 4. Seat A physically presses AltLeft, seat B enters holding AltLeft and leaves while A stays
+    //    focused: must NOT emit ClearEnteredKeys, and seat A's subsequent release still emits.
+    send_leave(&mut tx, kbd_a, 11, surf)?;
+    send_enter(&mut tx, kbd_a, 12, surf, &[])?;
+    send_key(&mut tx, kbd_a, 13, 20, 56, 1)?;
+    send_enter(&mut tx, kbd_b, 14, surf, &[56])?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    send_leave(&mut tx, kbd_b, 15, surf)?;
+    host_read_once(&host);
+    let left_while_a_live = ov.dispatch().input;
+    assert!(left_while_a_live.iter().all(|e| !matches!(e, Input::ClearEnteredKeys(_) | Input::Focus(false))));
+    send_key(&mut tx, kbd_a, 16, 21, 56, 0)?;
+    host_read_once(&host);
+    let a_rel = ov.dispatch().input;
+    if has_xkb {
+        assert!(a_rel.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+        )));
+    }
+
+    // 5. Overlapping seeded seats: A and B both enter holding AltLeft (A enters second so A is
+    //    keyboard_seat). A releases AltLeft + sends modifiers(0) -> emits re-seed EnteredKeys and
+    //    keeps merged Modifiers.alt == true while B still holds AltLeft. Then B releases AltLeft ->
+    //    emits B's release with NO re-seed.
+    let send_mods = |tx: &mut UnixStream, kbd_id, serial, depressed| {
+        let mut payload = Vec::new();
+        for w in [serial, depressed, 0, 0, 0] { push_u32(&mut payload, w); }
+        send_msg(tx, kbd_id, 4, &payload)
+    };
+    send_leave(&mut tx, kbd_a, 17, surf)?;
+    send_enter(&mut tx, kbd_b, 18, surf, &[56])?;
+    send_mods(&mut tx, kbd_b, 19, 8)?;
+    send_enter(&mut tx, kbd_a, 20, surf, &[56])?;
+    send_mods(&mut tx, kbd_a, 21, 8)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+
+    send_key(&mut tx, kbd_a, 22, 30, 56, 0)?;
+    send_mods(&mut tx, kbd_a, 23, 0)?;
+    host_read_once(&host);
+    let after_a_rel = ov.dispatch().input;
+    if has_xkb {
+        let rel_idx = after_a_rel
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::Physical(crate::PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+            ))
+            .expect("seat A AltLeft release");
+        let reseed_idx = after_a_rel
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::EnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None)]
+            ))
+            .expect("re-seed AltLeft for seat B");
+        assert!(rel_idx < reseed_idx, "re-seed must follow seat A release");
+        assert!(
+            after_a_rel
+                .iter()
+                .all(|e| !matches!(e, Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if !m.alt)),
+            "merged Modifiers must keep alt true while seat B still holds AltLeft"
+        );
+    }
+
+    // 5b. Seat A clicking primary button while seat B still holds AltLeft must keep merged alt.
+    let mut p_enter = Vec::new();
+    for w in [24u32, surf, 10 << 8, 10 << 8] { push_u32(&mut p_enter, w); }
+    send_msg(&mut tx, ptr_a, 0, &p_enter)?;
+    let mut p_btn = Vec::new();
+    for w in [25u32, 31, 0x110, 1] { push_u32(&mut p_btn, w); }
+    send_msg(&mut tx, ptr_a, 3, &p_btn)?;
+    host_read_once(&host);
+    let after_ptr = ov.dispatch().input;
+    if has_xkb {
+        assert!(after_ptr.iter().any(|e| matches!(e, Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if m.alt)));
+    }
+
+    send_key(&mut tx, kbd_b, 26, 32, 56, 0)?;
+    send_mods(&mut tx, kbd_b, 27, 0)?;
+    host_read_once(&host);
+    let after_b_rel = ov.dispatch().input;
+    if has_xkb {
+        assert!(after_b_rel.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+        )));
+        assert!(after_b_rel.iter().all(|e| !matches!(e, Input::EnteredKeys(_))));
+        assert!(after_b_rel.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if !m.alt
+        )));
+    }
+
+    // 6. Overlapping live AltGraph (no Mods flag): A and B press 100, A releases (re-seeding B),
+    //    then B leaves while A stays focused -> emits ClearEnteredKeys for AltGraph.
+    send_key(&mut tx, kbd_a, 28, 40, 100, 1)?;
+    send_key(&mut tx, kbd_b, 29, 41, 100, 1)?;
+    send_key(&mut tx, kbd_a, 30, 42, 100, 0)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    send_leave(&mut tx, kbd_b, 31, surf)?;
+    host_read_once(&host);
+    let after_ag_leave = ov.dispatch().input;
+    if has_xkb {
+        assert!(after_ag_leave.iter().any(|e| matches!(
+            e,
+            Input::ClearEnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltRight, Some(Modifier::AltGraph))]
+        )));
+    }
+
+    drop(ov);
+    drop(host);
+    drop(tx);
+    srv.join().unwrap();
+    Ok(())
+}

@@ -119,3 +119,77 @@ fn overlay_hide_and_surface_failure_clear_key_hold() {
     overlay.surface_refused("refused".into());
     assert_eq!(overlay.core.key_hold, KeyHold::Released);
 }
+
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+#[test]
+fn overlay_surface_input_seeded_entered_alt_releases_then_taps() {
+    use crate::platform::layer_shell::Input;
+    use crate::{Cx, El, Key, Modifier, Mods, PhysicalInput, PhysicalKeyCode, el};
+
+    type Seen = Vec<(Key, Mods, bool)>;
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().size(200.0, 80.0)
+    }
+    let none = Mods::default();
+    let alt = Mods { alt: true, ..none };
+    let alt_key = |pressed, mods| {
+        Input::Physical(
+            PhysicalInput::Key {
+                key: PhysicalKeyCode::AltLeft,
+                mods,
+                pressed,
+                repeat: false,
+                text: None,
+                consumed_mods: none,
+            },
+            None,
+            None,
+        )
+    };
+
+    let app = AppSpec::new("entered-alt", (200.0, 80.0), Seen::new, view);
+    let spec = OverlaySpec::new("entered-alt", app.size, view)
+        .options(OverlayOptions { keys: KeyPolicy::Exclusive, ..Default::default() })
+        .modifier_keys()
+        .on_key(|seen, ev, tx| {
+            seen.push((ev.key.clone(), ev.mods, tx.key_inferred()));
+            true
+        });
+    let (mut overlay, _) = Overlay::new(spec, Seen::new(), &app);
+    overlay.core.presence = Presence::Shown { occluded: false };
+    overlay.rt.set_viewport(app.size, 1.0);
+    overlay.rt.frame(0.0);
+
+    overlay.surface_input(Input::Focus(true));
+    overlay.dirty = false;
+    overlay.surface_input(Input::EnteredKeys(vec![
+        (PhysicalKeyCode::AltLeft, None),
+        (PhysicalKeyCode::Tab, None),
+    ]));
+    assert!(!overlay.dirty, "seeding entered modifiers must not mark the overlay dirty");
+    overlay.surface_input(Input::Physical(PhysicalInput::Modifiers(alt), None, None));
+    overlay.rt.frame(0.0);
+    assert!(overlay.rt.state.is_empty(), "seeding must not emit a press");
+
+    overlay.surface_input(alt_key(false, alt));
+    overlay.surface_input(Input::Physical(PhysicalInput::Modifiers(none), None, None));
+    overlay.rt.frame(0.0);
+    assert_eq!(
+        overlay.rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false)]
+    );
+
+    overlay.rt.state.clear();
+    overlay.surface_input(alt_key(true, none));
+    overlay.surface_input(Input::Physical(PhysicalInput::Modifiers(alt), None, None));
+    overlay.surface_input(alt_key(false, alt));
+    overlay.surface_input(Input::Physical(PhysicalInput::Modifiers(none), None, None));
+    overlay.rt.frame(0.0);
+    assert_eq!(
+        overlay.rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: true }, alt, false),
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false),
+        ]
+    );
+}

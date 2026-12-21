@@ -318,3 +318,16 @@ impl FocusState {
     }
     String::from_utf8(buf).ok()
 }
+
+/// Maximum number of evdev keycodes decoded from a single `wl_keyboard.enter` payload.
+#[doc(hidden)] pub const MAX_ENTERED_KEYS: usize = 256;
+
+/// Decodes the native-endian `u32` evdev scancode array carried by `wl_keyboard.enter`,
+/// ignoring any trailing partial word and capping the result at [`MAX_ENTERED_KEYS`].
+#[doc(hidden)] pub fn decode_entered_keys(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .take(MAX_ENTERED_KEYS)
+        .map(|c| u32::from_ne_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}

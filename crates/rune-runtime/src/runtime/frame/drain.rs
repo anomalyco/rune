@@ -365,6 +365,9 @@ impl RuntimeCore {
                 break;
             }
         }
+        if self.commit.panic.caught_in_frame() {
+            self.kbd.modifier_keys.pending_seeds.clear();
+        }
         self.recycle_action_deque(pending_actions);
     }
 

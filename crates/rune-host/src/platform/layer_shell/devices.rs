@@ -88,9 +88,10 @@ impl State {
                             crate::PointerButton::Primary => {
                                 self.input.push(Input::Button(pressed));
                                 if pressed && let Some((mods, mod_state)) = self.seat_xkb_mods(Some(seat)) {
+                                    let merged = self.merge_focused_held_mods(Some(seat), mods);
                                     self.input.push(Input::KeyModifierState(mod_state));
                                     self.input.push(Input::Physical(
-                                        crate::PhysicalInput::Modifiers(mods),
+                                        crate::PhysicalInput::Modifiers(merged),
                                         None,
                                         None,
                                     ));
@@ -209,9 +210,10 @@ impl State {
                     && (self.keyboard_seat == Some(seat)
                         || (self.focused_seats.is_empty() && self.keyboards.len() == 1))
                 {
+                    let merged = self.merge_focused_held_mods(Some(seat), logical_mods);
                     self.input.push(Input::KeyModifierState(mod_state));
                     self.input.push(Input::Physical(
-                        crate::PhysicalInput::Modifiers(logical_mods),
+                        crate::PhysicalInput::Modifiers(merged),
                         None,
                         None,
                     ));
@@ -221,7 +223,8 @@ impl State {
                 let kb = self.keyboards.entry(seat).or_default();
                 repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::RepeatInfo { rate, delay_ms });
             }
-            RoutedSeatEvent::KeyboardEnter { seat, serial, ours } => {
+            RoutedSeatEvent::KeyboardEnter { seat, serial, ours, keys } => {
+                let (prev_seeded, prev_pressed) = self.take_seat_modifiers(seat);
                 self.stop_repeat_for(seat);
                 if ours {
                     let was_empty = self.focused_seats.is_empty();
@@ -232,6 +235,22 @@ impl State {
                         .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: true });
                     self.input_serial_seat = Some(seat);
                     self.step_keyboard_focus(keyboard::FocusEvent::EnterOurs);
+                    if self.is_seat_focused(seat) {
+                        let translated = self.keyboards.get_mut(&seat).and_then(|kb| {
+                            let (entered, seeded) =
+                                Self::translate_entered_keys(kb.xkb.as_ref()?, &keys);
+                            kb.seeded_entered = seeded;
+                            Some(entered)
+                        });
+                        self.finish_seat_modifier_drop(prev_seeded, prev_pressed);
+                        if let Some(entered) = translated {
+                            if !entered.is_empty() {
+                                self.input.push(Input::EnteredKeys(entered));
+                            }
+                        } else if !keys.is_empty() {
+                            self.keyboards.entry(seat).or_default().pending_entered_keys = keys;
+                        }
+                    }
                 } else {
                     self.input_serial
                         .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: false });
@@ -242,10 +261,13 @@ impl State {
                     if removed && self.focused_seats.is_empty() {
                         self.reset_compose();
                         self.step_keyboard_focus(keyboard::FocusEvent::EnterOther);
+                    } else {
+                        self.finish_seat_modifier_drop(prev_seeded, prev_pressed);
                     }
                 }
             }
             RoutedSeatEvent::KeyboardLeave { seat } => {
+                let (prev_seeded, prev_pressed) = self.take_seat_modifiers(seat);
                 self.stop_repeat_for(seat);
                 let removed = self.focused_seats.remove(&seat);
                 if self.keyboard_seat == Some(seat) {
@@ -254,11 +276,14 @@ impl State {
                 if removed && self.focused_seats.is_empty() {
                     self.reset_compose();
                     self.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
+                } else {
+                    self.finish_seat_modifier_drop(prev_seeded, prev_pressed);
                 }
             }
             RoutedSeatEvent::KeyboardKey { seat, serial, key, state }
                 if self.is_seat_focused(seat) =>
             {
+                use rune_runtime::runtime::input::modifier_keys::modifier;
                 match state {
                     KeyPressState::Pressed => {
                         self.input_serial.step(activation_machine::InputEvent::Key {
@@ -267,8 +292,15 @@ impl State {
                             pressed: true,
                         });
                         self.input_serial_seat = Some(seat);
-                        self.emit_key(seat, key, true, false);
+                        let emitted = self.emit_key(seat, key, true, false);
                         let kb = self.keyboards.entry(seat).or_default();
+                        kb.seeded_entered.retain(|&(k, _, _)| k != key);
+                        if let Some((code, logical)) = emitted
+                            && modifier(code, logical).is_some()
+                        {
+                            kb.pressed_modifiers.retain(|&(k, _, _)| k != key);
+                            kb.pressed_modifiers.push((key, code, logical));
+                        }
                         let repeats = kb.xkb.as_ref().is_some_and(|xkb| {
                             keyboard::xkb_keycode(key)
                                 .is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
@@ -280,16 +312,44 @@ impl State {
                         );
                     }
                     KeyPressState::Released => {
-                        self.emit_key(seat, key, false, false);
+                        let emitted = self.emit_key(seat, key, false, false);
+                        let mut released_mod = emitted.and_then(|(c, l)| modifier(c, l));
                         if let Some(kb) = self.keyboards.get_mut(&seat) {
+                            for list in [&mut kb.seeded_entered, &mut kb.pressed_modifiers] {
+                                list.retain(|&(k, code, logical)| {
+                                    if k == key {
+                                        if released_mod.is_none() {
+                                            released_mod = modifier(code, logical);
+                                        }
+                                        false
+                                    } else {
+                                        true
+                                    }
+                                });
+                            }
+                            if kb.xkb.is_none() {
+                                kb.pending_entered_keys.retain(|&k| k != key);
+                            }
                             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Release { key });
                         }
+                        if emitted.is_some()
+                            && let Some(target) = released_mod
+                        {
+                            if let Some(holder) = self.focused_modifier_holder(Some(seat), target) {
+                                self.input.push(Input::EnteredKeys(vec![holder]));
+                            } else if self.keyboard_seat != Some(seat) && self.focused_seats.len() > 1 {
+                                self.emit_keyboard_seat_modifiers();
+                            }
+                        }
                     }
-                    KeyPressState::Repeated => self.emit_key(seat, key, true, true),
+                    KeyPressState::Repeated => { self.emit_key(seat, key, true, true); }
                 }
             }
             RoutedSeatEvent::KeyboardGone { seat, remaining_keyboard } => {
-                self.keyboards.remove(&seat);
+                let (prev_seeded, prev_pressed) = self.keyboards.remove(&seat).map_or_else(
+                    || (Vec::new(), Vec::new()),
+                    |kb| (kb.seeded_entered, kb.pressed_modifiers),
+                );
                 let removed = self.focused_seats.remove(&seat);
                 if self.keyboard_seat == Some(seat) {
                     self.keyboard_seat = self.focused_seats.iter().copied().min();
@@ -299,6 +359,7 @@ impl State {
                     self.input_serial_seat = None;
                 }
                 if !remaining_keyboard {
+                    self.stop_surface_repeats();
                     self.compose.clear();
                     self.escape_cancel.reset();
                     self.focused_seats.clear();
@@ -307,6 +368,8 @@ impl State {
                 } else if removed && self.focused_seats.is_empty() {
                     self.reset_compose();
                     self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
+                } else {
+                    self.finish_seat_modifier_drop(prev_seeded, prev_pressed);
                 }
             }
             RoutedSeatEvent::TextInputEnter { seat } => {
@@ -374,7 +437,8 @@ impl State {
 
     fn apply_keymap(&mut self, seat: u32, map: &str) {
         let compiled = keymap::compile_keymap_ref(map);
-        let has_any_xkb = {
+        let focused = self.is_seat_focused(seat);
+        let (has_any_xkb, entered) = {
             let kb = self.keyboards.entry(seat).or_default();
             kb.xkb = compiled.and_then(|compiled| {
                 let mut xkb_state = xkb::State::new(&compiled.keymap)?;
@@ -394,8 +458,113 @@ impl State {
             }) {
                 repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
             }
-            self.keyboards.values().any(|k| k.xkb.is_some())
+            let entered = if let Some(xkb) = kb.xkb.as_ref() {
+                let pending = std::mem::take(&mut kb.pending_entered_keys);
+                if focused && !pending.is_empty() {
+                    let (entered, seeded) = Self::translate_entered_keys(xkb, &pending);
+                    kb.seeded_entered = seeded;
+                    entered
+                } else {
+                    if !focused {
+                        kb.seeded_entered.clear();
+                        kb.pressed_modifiers.clear();
+                    }
+                    Vec::new()
+                }
+            } else {
+                if !focused {
+                    kb.pending_entered_keys.clear();
+                    kb.seeded_entered.clear();
+                    kb.pressed_modifiers.clear();
+                }
+                Vec::new()
+            };
+            (self.keyboards.values().any(|k| k.xkb.is_some()), entered)
         };
         self.compose.on_keymap(has_any_xkb);
+        if !entered.is_empty() {
+            self.input.push(Input::EnteredKeys(entered));
+        }
+    }
+
+    pub(super) fn focused_modifier_holder(
+        &self,
+        exclude_seat: Option<u32>,
+        target: crate::Modifier,
+    ) -> Option<(rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)> {
+        use rune_runtime::runtime::input::modifier_keys::modifier;
+        let mut best: Option<(u32, rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)> = None;
+        for &other in &self.focused_seats {
+            if Some(other) == exclude_seat || best.is_some_and(|(id, _, _)| other >= id) {
+                continue;
+            }
+            let Some(kb) = self.keyboards.get(&other) else { continue };
+            if let Some(&(_, code, logical)) = kb
+                .seeded_entered
+                .iter()
+                .chain(&kb.pressed_modifiers)
+                .find(|&&(_, oc, ol)| modifier(oc, ol) == Some(target))
+            {
+                best = Some((other, code, logical));
+            }
+        }
+        best.map(|(_, code, logical)| (code, logical))
+    }
+
+    fn merge_focused_held_mods(&self, exclude_seat: Option<u32>, mut mods: crate::Mods) -> crate::Mods {
+        if !self.keyboard_focus.focused()
+            || self.focused_seats.is_empty()
+            || (self.focused_seats.len() == 1
+                && exclude_seat.is_some_and(|s| self.focused_seats.contains(&s)))
+        {
+            return mods;
+        }
+        use crate::Modifier::*;
+        use rune_runtime::runtime::input::modifier_keys::modifier;
+        for &other in &self.focused_seats {
+            if Some(other) == exclude_seat { continue; }
+            let Some(kb) = self.keyboards.get(&other) else { continue };
+            for &(_, code, logical) in kb.seeded_entered.iter().chain(&kb.pressed_modifiers) {
+                match modifier(code, logical) {
+                    Some(ShiftLeft | ShiftRight) => mods.shift = true,
+                    Some(ControlLeft | ControlRight) => {
+                        mods.ctrl = true;
+                        mods.cmd = true;
+                    }
+                    Some(AltLeft | AltRight) => mods.alt = true,
+                    Some(SuperLeft | SuperRight) => mods.logo = true,
+                    _ => {}
+                }
+            }
+        }
+        mods
+    }
+
+    fn emit_keyboard_seat_modifiers(&mut self) {
+        if !self.keyboard_focus.focused() || self.focused_seats.is_empty() {
+            return;
+        }
+        if let Some(ks) = self.keyboard_seat
+            && let Some((logical_mods, mod_state)) = self.seat_xkb_mods(Some(ks))
+        {
+            let merged = self.merge_focused_held_mods(Some(ks), logical_mods);
+            self.input.push(Input::KeyModifierState(mod_state));
+            self.input.push(Input::Physical(
+                crate::PhysicalInput::Modifiers(merged),
+                None,
+                None,
+            ));
+        }
+    }
+
+    fn finish_seat_modifier_drop(
+        &mut self,
+        mut prev_seeded: Vec<super::SeededKey>,
+        prev_pressed: Vec<super::SeededKey>,
+    ) {
+        prev_seeded.extend(prev_pressed);
+        if self.emit_clear_entered(prev_seeded) {
+            self.emit_keyboard_seat_modifiers();
+        }
     }
 }

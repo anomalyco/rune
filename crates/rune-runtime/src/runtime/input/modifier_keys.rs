@@ -47,6 +47,11 @@ const ALL: [Modifier; 14] = [
     /// The last `PhysicalInput::Modifiers`, to see a flag turn off. A flag that was never on
     /// says nothing: AltGr (Right Alt on many layouts) is down without `alt` on X11 and Wayland.
     #[doc(hidden)] pub last: Mods,
+    /// Pending modifier seed/unseed operations waiting behind queued `Action::Physical` events so
+    /// they apply in strict FIFO order without adding a new `Action` variant. Each entry is
+    /// `(after_physical, add, mask)`: applied in insertion order once `after_physical` queued
+    /// physical events finish dispatching (`add == true` sets `mask`, `false` clears `mask`).
+    #[doc(hidden)] pub pending_seeds: Vec<(usize, bool, u16)>,
 }
 
 /// Modifier keys that have an upcoming physical release in `rest` (the remainder of the current
@@ -249,9 +254,11 @@ impl ModifierKeys {
         }
     }
 
-    /// Whether `event` presses or releases a modifier key.
+    /// Whether `event` presses or releases a modifier key (or must stay queued behind pending
+    /// modifier seed/unseed entries waiting on earlier physical events).
     fn pending(&self, event: &PhysicalInput, logical_modifier: Option<Modifier>) -> bool {
         self.changes(event, logical_modifier, ALTGR_CLEARS_FLAGS, 0) != (0, 0)
+            || (self.enabled && !self.pending_seeds.is_empty())
     }
 
     /// Takes `event` in, with the `Key::Modifier` events it makes. None when a physical handler
@@ -295,12 +302,35 @@ impl ModifierKeys {
                 }
             }
         }
+        self.tick_pending_seeds();
         out
+    }
+
+    /// Advances every pending seed/unseed entry by one completed `Action::Physical` and applies
+    /// entries whose counter reaches zero in insertion order.
+    #[inline]
+    #[doc(hidden)] pub fn tick_pending_seeds(&mut self) {
+        if self.pending_seeds.is_empty() {
+            return;
+        }
+        let enabled = self.enabled;
+        let held = &mut self.held;
+        self.pending_seeds.retain_mut(|(remaining, add, mask)| {
+            *remaining = remaining.saturating_sub(1);
+            if *remaining == 0 {
+                if enabled {
+                    if *add { *held |= *mask; } else { *held &= !*mask; }
+                }
+                false
+            } else {
+                true
+            }
+        });
     }
 
     #[inline]
     #[doc(hidden)] pub fn has_held(&self) -> bool {
-        self.held != 0
+        self.held != 0 || self.pending_seeds.iter().any(|&(_, add, _)| add)
     }
 }
 
@@ -312,6 +342,7 @@ impl focus_machine::KeyboardState {
         if self.modifier_keys.enabled != enabled {
             self.modifier_keys.held = 0;
             self.modifier_keys.defer_releases = 0;
+            self.modifier_keys.pending_seeds.clear();
         }
         self.modifier_keys.enabled = enabled;
     }
@@ -438,6 +469,57 @@ impl RuntimeCore {
     #[inline]
     #[doc(hidden)] pub fn modifier_keys(&self) -> bool {
         self.kbd.modifier_keys()
+    }
+
+    /// Records modifier keys that were already held when the host granted keyboard focus (such as
+    /// Wayland `wl_keyboard.enter`), so their later key-up emits a release without fabricating a
+    /// press. Ordered behind all queued `Action::Physical` events (including paste-buffered ones).
+    #[doc(hidden)] pub fn seed_held_modifiers(&mut self, keys: &[(Code, Option<Modifier>)]) {
+        self.queue_modifier_seed(keys, true);
+    }
+
+    /// Silently clears seeded modifier keys without emitting a release callback (used when one
+    /// focused Wayland seat leaves while another seat keeps surface keyboard focus). Ordered
+    /// behind all queued `Action::Physical` events using the same FIFO counter as seeding.
+    #[doc(hidden)] pub fn unseed_held_modifiers(&mut self, keys: &[(Code, Option<Modifier>)]) {
+        self.queue_modifier_seed(keys, false);
+    }
+
+    fn queue_modifier_seed(&mut self, keys: &[(Code, Option<Modifier>)], add: bool) {
+        if !self.kbd.modifier_keys.enabled {
+            return;
+        }
+        let mask = keys
+            .iter()
+            .filter_map(|&(code, logical)| modifier(code, logical))
+            .fold(0u16, |all, m| all | bit(m));
+        if mask == 0 {
+            return;
+        }
+        let after_physical = self
+            .frame
+            .queue
+            .iter()
+            .filter(|a| matches!(a, Action::Physical(..)))
+            .count()
+            + self.edit.paste_queue.buffered_physical_count();
+        if after_physical == 0 {
+            if add {
+                self.kbd.modifier_keys.held |= mask;
+            } else {
+                self.kbd.modifier_keys.held &= !mask;
+            }
+        } else if let Some((_, _, existing)) = self
+            .kbd
+            .modifier_keys
+            .pending_seeds
+            .last_mut()
+            .filter(|(rem, entry_add, _)| *rem == after_physical && *entry_add == add)
+        {
+            *existing |= mask;
+        } else {
+            self.kbd.modifier_keys.pending_seeds.push((after_physical, add, mask));
+        }
     }
 
     /// Ctrl+Left Shift and Ctrl+Right Shift (Windows with an RTL keyboard layout installed,
