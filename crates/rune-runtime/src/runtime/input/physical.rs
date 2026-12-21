@@ -371,6 +371,7 @@ impl RuntimeCore {
                 let logical_key = fallback.as_ref().and_then(|f| f.key.as_ref()).map(|k| &k.key);
                 if self.kbd.held_gate(Some(key), logical_key, repeat) {
                     self.kbd.note_key_consumed(false);
+                    self.kbd.modifier_keys.tick_pending_seeds();
                     return false;
                 }
                 if !is_mod(key) { self.note_key_down(app, Some(key), logical_key, repeat); }

@@ -736,3 +736,104 @@ fn seed_held_modifiers_releases_without_press_and_preserves_focus_lost_order() {
     rt.frame(0.0);
     assert!(rt.state.is_empty());
 }
+
+#[test]
+fn seed_and_unseed_order_behind_all_queued_physical_events() {
+    type Seen = Vec<(Key, Mods, bool, Option<PhysicalKeyCode>)>;
+    fn view(_: &Seen, _: &mut Cx<Seen>) -> El {
+        el().size(120.0, 80.0)
+    }
+    let none = Mods::default();
+    let alt = Mods { alt: true, ..none };
+    let key_ev = |key, pressed, mods| PhysicalInput::Key {
+        key,
+        mods,
+        pressed,
+        repeat: false,
+        text: None,
+        consumed_mods: none,
+    };
+
+    let mut rt = Runtime::new(Seen::new(), view, (120.0, 80.0), Env::new(true, 1.0));
+    rt.set_modifier_keys(true);
+    rt.on_key = Some(|s, ev, tx| {
+        s.push((ev.key.clone(), ev.mods, tx.key_inferred(), tx.physical_key()));
+        true
+    });
+    rt.frame(0.0);
+
+    // 1. Seat A's queued AltLeft release -> seat B enters holding AltLeft (no blur) ->
+    //    seat B's AltLeft release must still fire (not be swallowed by A's earlier release).
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, true, alt));
+    rt.frame(0.0);
+    rt.state.clear();
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft)),
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft)),
+        ]
+    );
+    rt.state.clear();
+
+    // 2. Same scenario when AltLeft was not previously held: A's orphaned release advances past
+    //    the seed without consuming it, so B's real release fires once.
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft))]
+    );
+    rt.state.clear();
+
+    // 3. Direct seed -> unseed clears held silently and lets the next press emit pressed: true.
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    assert!(rt.core().kbd.modifier_keys.has_held());
+    rt.unseed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    assert!(!rt.core().kbd.modifier_keys.has_held());
+    rt.frame(0.0);
+    assert!(rt.state.is_empty(), "unseed must not emit a spurious release");
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, true, alt));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: true }, alt, false, Some(PhysicalKeyCode::AltLeft))]
+    );
+    rt.state.clear();
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.frame(0.0);
+    rt.state.clear();
+
+    // 4. Same-turn seed -> Key(Released) -> unseed -> Key(Pressed) stays in strict FIFO order.
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.unseed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, true, alt));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft)),
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: true }, alt, false, Some(PhysicalKeyCode::AltLeft)),
+        ]
+    );
+    rt.state.clear();
+
+    // 5. Same after_physical slot preserves alternating seed -> unseed -> seed order (no wrong merge).
+    rt.physical_input(key_ev(PhysicalKeyCode::KeyA, true, none));
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.unseed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, none));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft))]
+    );
+}

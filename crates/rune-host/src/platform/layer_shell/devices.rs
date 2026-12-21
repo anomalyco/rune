@@ -222,6 +222,7 @@ impl State {
                 repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::RepeatInfo { rate, delay_ms });
             }
             RoutedSeatEvent::KeyboardEnter { seat, serial, ours, keys } => {
+                let prev_seeded = self.take_seat_seeded(seat);
                 self.stop_repeat_for(seat);
                 if ours {
                     let was_empty = self.focused_seats.is_empty();
@@ -233,8 +234,14 @@ impl State {
                     self.input_serial_seat = Some(seat);
                     self.step_keyboard_focus(keyboard::FocusEvent::EnterOurs);
                     if self.is_seat_focused(seat) {
-                        if let Some(xkb) = self.keyboards.get(&seat).and_then(|kb| kb.xkb.as_ref()) {
-                            let entered = Self::translate_entered_keys(xkb, &keys);
+                        let translated = self.keyboards.get_mut(&seat).and_then(|kb| {
+                            let (entered, seeded) =
+                                Self::translate_entered_keys(kb.xkb.as_ref()?, &keys);
+                            kb.seeded_entered = seeded;
+                            Some(entered)
+                        });
+                        self.emit_clear_entered(prev_seeded);
+                        if let Some(entered) = translated {
                             if !entered.is_empty() {
                                 self.input.push(Input::EnteredKeys(entered));
                             }
@@ -252,10 +259,13 @@ impl State {
                     if removed && self.focused_seats.is_empty() {
                         self.reset_compose();
                         self.step_keyboard_focus(keyboard::FocusEvent::EnterOther);
+                    } else {
+                        self.emit_clear_entered(prev_seeded);
                     }
                 }
             }
             RoutedSeatEvent::KeyboardLeave { seat } => {
+                let prev_seeded = self.take_seat_seeded(seat);
                 self.stop_repeat_for(seat);
                 let removed = self.focused_seats.remove(&seat);
                 if self.keyboard_seat == Some(seat) {
@@ -264,6 +274,8 @@ impl State {
                 if removed && self.focused_seats.is_empty() {
                     self.reset_compose();
                     self.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
+                } else {
+                    self.emit_clear_entered(prev_seeded);
                 }
             }
             RoutedSeatEvent::KeyboardKey { seat, serial, key, state }
@@ -279,6 +291,7 @@ impl State {
                         self.input_serial_seat = Some(seat);
                         self.emit_key(seat, key, true, false);
                         let kb = self.keyboards.entry(seat).or_default();
+                        kb.seeded_entered.retain(|&(k, _, _)| k != key);
                         let repeats = kb.xkb.as_ref().is_some_and(|xkb| {
                             keyboard::xkb_keycode(key)
                                 .is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
@@ -292,6 +305,7 @@ impl State {
                     KeyPressState::Released => {
                         self.emit_key(seat, key, false, false);
                         if let Some(kb) = self.keyboards.get_mut(&seat) {
+                            kb.seeded_entered.retain(|&(k, _, _)| k != key);
                             if kb.xkb.is_none() {
                                 kb.pending_entered_keys.retain(|&k| k != key);
                             }
@@ -302,7 +316,10 @@ impl State {
                 }
             }
             RoutedSeatEvent::KeyboardGone { seat, remaining_keyboard } => {
-                self.keyboards.remove(&seat);
+                let prev_seeded = self
+                    .keyboards
+                    .remove(&seat)
+                    .map_or_else(Vec::new, |kb| kb.seeded_entered);
                 let removed = self.focused_seats.remove(&seat);
                 if self.keyboard_seat == Some(seat) {
                     self.keyboard_seat = self.focused_seats.iter().copied().min();
@@ -312,6 +329,7 @@ impl State {
                     self.input_serial_seat = None;
                 }
                 if !remaining_keyboard {
+                    self.stop_surface_repeats();
                     self.compose.clear();
                     self.escape_cancel.reset();
                     self.focused_seats.clear();
@@ -320,6 +338,8 @@ impl State {
                 } else if removed && self.focused_seats.is_empty() {
                     self.reset_compose();
                     self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
+                } else {
+                    self.emit_clear_entered(prev_seeded);
                 }
             }
             RoutedSeatEvent::TextInputEnter { seat } => {
@@ -411,13 +431,19 @@ impl State {
             let entered = if let Some(xkb) = kb.xkb.as_ref() {
                 let pending = std::mem::take(&mut kb.pending_entered_keys);
                 if focused && !pending.is_empty() {
-                    Self::translate_entered_keys(xkb, &pending)
+                    let (entered, seeded) = Self::translate_entered_keys(xkb, &pending);
+                    kb.seeded_entered = seeded;
+                    entered
                 } else {
+                    if !focused {
+                        kb.seeded_entered.clear();
+                    }
                     Vec::new()
                 }
             } else {
                 if !focused {
                     kb.pending_entered_keys.clear();
+                    kb.seeded_entered.clear();
                 }
                 Vec::new()
             };
