@@ -18,6 +18,7 @@ mod cull_tests;
 #[cfg(test)]
 mod park_tests;
 mod partial;
+mod prev;
 mod query;
 mod slot;
 mod splice;
@@ -27,7 +28,7 @@ mod trim;
 pub(crate) mod uniform;
 
 #[doc(hidden)]
-pub use query::PrevBoxesCursor;
+pub use prev::PrevBoxesCursor;
 pub use slot::{BoxLayout, SlotChildIter, SlotId};
 #[cfg(test)]
 pub(crate) use slot::SlotMeta as TestSlotMeta;
