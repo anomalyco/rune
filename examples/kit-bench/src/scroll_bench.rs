@@ -2,7 +2,7 @@
 //! Times input dispatch through draw-list construction, excluding GPU submission.
 use std::cell::Cell;
 use rune::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, Tx, col, el, row, text};
-use rune_kit::{Markdown, MarkdownStyle};
+use rune_kit_core::{Markdown, MarkdownStyle};
 
 #[global_allocator]
 static ALLOC: procwatch::alloc::Counting = procwatch::alloc::Counting::system();
