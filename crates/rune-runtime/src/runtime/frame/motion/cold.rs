@@ -230,34 +230,47 @@ impl RuntimeCore {
         }
     }
 
-    /// Whether any viewport scrolled during this frame, including final settling ticks (where
-    /// `scroll_anim` just dropped to `false`) and instant `finish_scroll_requests` jumps.
-    /// When an outer frame ID is active, skips re-checking layout reads on later non-scroll
-    /// frames even while `frame_scroll_motion` remains latched.
+    /// Order-independent hash of every viewport's vertical and horizontal scroll offset
+    /// (including `Flow` sign via `st.x.shift()`). Used to detect any offset change since the
+    /// last layout-read check or commit regardless of which scroll setter moved it.
     #[inline]
-    pub(super) fn scroll_moved_for_layout_reads(
-        &self,
-        scroll_anim: bool,
-        scroll_clamped: bool,
-        snap_moved: bool,
-    ) -> bool {
-        if scroll_anim || scroll_clamped || snap_moved {
-            return true;
+    #[doc(hidden)] pub fn scroll_offsets_mix(&self) -> u64 {
+        const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+        let step = |acc: u64, word: u64| (acc.rotate_left(5) ^ word).wrapping_mul(FX_K);
+        let mut mix = 0u64;
+        for (&id, st) in &self.scroll.scrolls {
+            let h = step(step(step(0, id.0), st.offset.to_bits()), st.x.shift().to_bits());
+            mix = mix.wrapping_add(h);
         }
-        let frame_id = self.frame.last_outer_frame_id();
-        if frame_id != 0 && self.scroll.scroll_motion_frame == frame_id {
-            return true;
-        }
-        self.scroll
-            .scrolls
-            .values()
-            .any(|st| st.user_direct || (frame_id == 0 && st.frame_scroll_motion))
+        mix
     }
 
-    /// Re-commits at most once per frame when post-commit scroll motion crossed a layout-read
-    /// threshold (such as a quantized `window_layout_with` band), before `paint::build` runs.
-    /// Uses an unprompted commit so swapped band content snaps without enter/exit transitions
-    /// while leaving unrelated active streaming growth and `fold_glide` springs intact.
+    /// Whether any scroll viewport's offset differs from the hash recorded at the last
+    /// layout-read check or commit (covering glides, wheel eases, momentum, touch, snaps,
+    /// `scroll_to_bottom_instant`, reveal/stop/keep shifts, and shrink clamps).
+    #[inline]
+    pub(super) fn scroll_offset_changed_for_reads(&self) -> bool {
+        if self.scroll.scrolls.is_empty() {
+            return self.commit.layout_seen.last_scroll_mix.is_some_and(|m| m != 0);
+        }
+        self.commit.layout_seen.last_scroll_mix != Some(self.scroll_offsets_mix())
+    }
+
+    /// Non-mutating check run after `tell_scroll_offsets` in case a scroll-tell re-commit clamped
+    /// an offset across another layout-read threshold without leaving a pending scroll-tell commit.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn scroll_reads_changed_after_tell_cold(&mut self) -> bool {
+        self.scroll_offset_changed_for_reads()
+            && self.layout_feedback_open()
+            && self.layout_reads_moved_peek()
+    }
+
+    /// Re-commits at most once per outer frame when post-commit scroll motion crossed a layout-read
+    /// threshold (such as a quantized `window_layout_with` band), before `tell_scroll_offsets` and
+    /// `paint::build`. Returns `true` when a follow-up frame must run to pick up a subsequent
+    /// threshold crossing (a later timer substep sharing the same outer frame, or a post-commit
+    /// `step_scroll(0.0)` shrink clamp on non-virtual content).
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn recommit_after_scroll_reads_cold(
@@ -267,11 +280,16 @@ impl RuntimeCore {
         sources: &mut u16,
         waits: &mut Option<f64>,
         animating: &mut bool,
-    ) {
-        if self.commit.layout_seen.scroll_read_recommitted {
-            return;
-        }
+    ) -> bool {
         let frame_id = self.frame.last_outer_frame_id();
+        let already_recommitted = if frame_id != 0 {
+            self.commit.layout_seen.scroll_read_recommitted_frame == Some(frame_id)
+        } else {
+            self.commit.layout_seen.scroll_read_recommitted
+        };
+        if already_recommitted {
+            return self.layout_feedback_open() && self.layout_reads_moved_peek();
+        }
         if !self.layout_feedback_open()
             && frame_id != 0
             && self.scroll.scroll_motion_frame == frame_id
@@ -280,9 +298,13 @@ impl RuntimeCore {
                 .step_feedback(crate::runtime::layout_read::FeedbackEvent::Reopened);
         }
         if !self.layout_reads_moved() {
-            return;
+            return false;
         }
-        self.commit.layout_seen.scroll_read_recommitted = true;
+        if frame_id != 0 {
+            self.commit.layout_seen.scroll_read_recommitted_frame = Some(frame_id);
+        } else {
+            self.commit.layout_seen.scroll_read_recommitted = true;
+        }
         self.count_layout_echo(true, false);
         let follow_tx = Tx {
             commit: if self.settled {
@@ -304,16 +326,18 @@ impl RuntimeCore {
         self.commit.set_state_unchanged(state_unchanged);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
+        let mix_after_commit = self.scroll_offsets_mix();
         self.apply_keeps(app);
         self.step_scroll(0.0);
-        if std::mem::take(&mut self.scroll.clamp_pending)
-            && !self.commit.virtuals.is_empty()
-            && self.virtual_viewport_uncovered()
-        {
+        let clamped = std::mem::take(&mut self.scroll.clamp_pending);
+        if clamped && !self.commit.virtuals.is_empty() && self.virtual_viewport_uncovered() {
             self.commit_uncovered_virtual_scroll_cold(app);
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
         self.commit.sync_scene_gauge(&self.scene);
+        (clamped || self.scroll_offsets_mix() != mix_after_commit)
+            && self.layout_feedback_open()
+            && self.layout_reads_moved_peek()
     }
 }

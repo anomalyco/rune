@@ -160,7 +160,8 @@ impl RuntimeCore {
     /// `None`), by what each read depends on. When one moved, or when `force`, the next view
     /// gets the current rects; otherwise it keeps what the reads last saw, so drift below a
     /// read's threshold adds up. Returns whether one moved.
-    #[doc(hidden)] pub fn layout_moved(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool) -> bool {
+    #[doc(hidden)] pub fn layout_moved(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool) -> bool { self.layout_moved_inner(reads, pass, force, true) }
+    pub(super) fn layout_moved_inner(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool, commit: bool) -> bool {
         let reads = reads.unwrap_or_else(|| std::mem::take(&mut self.commit.layout_seen.reads));
         #[cfg(debug_assertions)]
         let nodes_given = pass.is_some();
@@ -229,7 +230,7 @@ impl RuntimeCore {
             || field_moved
             || field_bounds_moved
             || touch_moved;
-        if seed && moved.is_some() {
+        if commit && seed && moved.is_some() {
             for (r, rect) in reads.iter().zip(&now) {
                 if r.key == SELECTION || r.key == TOUCH_SELECTION || r.key.starts_with(ANCHOR) || is_field_selection_read_key(&r.key) { continue; }
                 let seeded = rects.get(&r.key).copied();
@@ -238,9 +239,9 @@ impl RuntimeCore {
         }
         // The once-a-frame check names the read for the scroll warning.
         #[cfg(debug_assertions)]
-        if !nodes_given && let Some(k) = moved { self.commit.watch.meter.read(&reads[k].key, reads[k].at); }
+        if commit && !nodes_given && let Some(k) = moved { self.commit.watch.meter.read(&reads[k].key, reads[k].at); }
         let mut field_selection_updated = false;
-        if changed || force {
+        if commit && (changed || force) {
             if let Some(b) = boxes { rects.selection = b.into(); }
             if let Some(fs) = field_boxes {
                 rects.field_selection = fs;
@@ -273,7 +274,8 @@ impl RuntimeCore {
             self.commit.layout_seen.note_field_selection_seen_updated();
         }
         self.commit.layout_seen.reads = reads;
-        if seed { self.seed_checked(!changed); }
+        if commit && seed { self.seed_checked(!changed); }
+        if commit && pass.is_none() { self.commit.layout_seen.last_scroll_mix = Some(self.scroll_offsets_mix()); }
         changed
     }
 
@@ -282,6 +284,7 @@ impl RuntimeCore {
     /// last settled rect or placement when absent from `self.tree.nodes`, so switching back to a
     /// resident tab sees its cached rect in Pass 1 and settles in one pass unless it moved.
     #[doc(hidden)] pub fn refresh_layout_seen(&mut self) {
+        self.commit.layout_seen.last_scroll_mix = Some(self.scroll_offsets_mix());
         self.commit
             .layout_seen
             .flush_cold_if_env_changed(self.viewport, self.env.scale);

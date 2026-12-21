@@ -90,8 +90,13 @@ impl RetentionPhase {
     /// Whether `rects` are the last launch's, for the first view (`layout_seed`).
     #[cfg(not(target_arch = "wasm32"))]
     #[doc(hidden)] pub seeded: super::layout_seed::Seeded,
-    /// Guards post-motion layout-read re-commits to at most one per `frame_step`.
+    /// Outer-frame ID that already ran a post-motion layout-read re-commit (caps re-commits
+    /// and feedback reopens to one per outer frame across timer substeps).
+    #[doc(hidden)] pub scroll_read_recommitted_frame: Option<u64>,
+    /// Fallback per-`frame_step` guard used only when `last_outer_frame_id() == 0`.
     #[doc(hidden)] pub scroll_read_recommitted: bool,
+    /// Order-independent hash of scroll viewport offsets at the last layout-read check or commit.
+    #[doc(hidden)] pub last_scroll_mix: Option<u64>,
 }
 
 impl LayoutSeen {
@@ -105,6 +110,11 @@ impl RuntimeCore {
     /// Whether layout feedback may still cause a commit (see the module docs).
     #[doc(hidden)] pub fn layout_feedback_open(&self) -> bool {
         self.commit.feedback_open()
+    }
+
+    /// Non-mutating check for whether any recorded layout read differs from `layout_seen`.
+    #[doc(hidden)] pub fn layout_reads_moved_peek(&mut self) -> bool {
+        !self.commit.layout_seen.is_empty() && self.layout_moved_inner(None, None, false, false)
     }
 
     /// Counts a frame's commit toward [`ECHOES`]: `feedback` when layout reads or `on_layout`

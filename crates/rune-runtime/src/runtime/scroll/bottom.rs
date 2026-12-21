@@ -366,7 +366,7 @@ impl RuntimeCore {
                 }
             }
         }
-        let mut restored = Vec::with_capacity(targets.len());
+        let (mut restored, mut instant_moved) = (Vec::with_capacity(targets.len()), false);
         for t in targets {
             let snap_end = (!t.sticky)
                 .then(|| self.tree.node_index.get(&t.id).copied())
@@ -376,9 +376,7 @@ impl RuntimeCore {
                     let max = self.scroll.scrolls.get(&t.id).map_or(0.0, |st| st.max);
                     self.snap_offset_target(vi, false, max, max)
                 });
-            let Some(st) = self.scroll.scrolls.get_mut(&t.id) else {
-                continue;
-            };
+            let Some(st) = self.scroll.scrolls.get_mut(&t.id) else { continue; };
             st.clear_fling_axis(1);
             let end = snap_end.unwrap_or(st.max);
             let needs_glide = if snap_end.is_some() {
@@ -400,16 +398,15 @@ impl RuntimeCore {
             } else {
                 if (end - t.start).abs() > 1e-6 {
                     st.note_source(crate::ScrollSource::Programmatic);
+                    st.frame_scroll_motion = true;
+                    instant_moved = true;
                 }
                 st.offset = end;
-                if t.sticky {
-                    st.pin()
-                } else {
-                    st.mode = st.mode.to_rest()
-                }
+                if t.sticky { st.pin() } else { st.mode = st.mode.to_rest() }
             }
             restored.push((t.id, t.prev_disarmed));
         }
+        if instant_moved { let fid = self.frame.last_outer_frame_id(); if fid != 0 { self.scroll.scroll_motion_frame = fid; } }
         if self.virtual_window_changed() {
             self.commit_virtual_scroll(app, &Tx::default());
             self.step_scroll(0.0);
