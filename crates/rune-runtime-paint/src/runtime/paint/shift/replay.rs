@@ -5,6 +5,8 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 use crate::runtime::paint::retained::keep::copy_prev_slices;
 
+#[path = "replay/cold.rs"]
+mod cold;
 #[path = "replay/plain.rs"]
 mod plain;
 
@@ -53,69 +55,10 @@ fn shifted_cold_remap_miss(h: &mut Inh, old_cold: u32, parent_idx: Option<usize>
     }
 }
 
-#[cold] #[inline(never)]
-fn set_shifted_group_rect_slow(src: &InhCold, new_gr: [f32; 4], parent_cold: u32, inh_cold: &mut Vec<InhCold>) -> u32 {
-    let mut cold = *src;
-    cold.group_rect = new_gr;
-    inh::store_inh_cold_in(inh_cold, parent_cold, &cold, true)
-}
-
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn set_shifted_group_rect(old_cold: u32, new_gr: [f32; 4], parent_idx: Option<usize>, inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, prev_cold: &[InhCold]) -> u32 {
-    let (parent_cold, slot) = (parent_idx.map_or(0, |p| inh_scratch[p].cold), inh_cold.len());
-    let src = if old_cold == 0 { &InhCold::DEFAULT } else { &prev_cold[old_cold as usize - 1] };
-    let start = slot.saturating_sub(8);
-    let ne = |r: [f32; 4]| r[1] != new_gr[1] || r != new_gr;
-    if ne(InhCold::DEFAULT.group_rect) && (parent_cold == 0 || inh_cold.get(parent_cold as usize - 1).is_none_or(|p| ne(p.group_rect))) && inh_cold[start..].iter().all(|e| ne(e.group_rect)) {
-        inh_cold.push(*src);
-        inh_cold[slot].group_rect = new_gr;
-        debug_assert!(inh_cold[slot] != InhCold::DEFAULT && (parent_cold == 0 || inh_cold.get(parent_cold as usize - 1).is_none_or(|p| *p != inh_cold[slot])) && inh_cold[start..slot].iter().all(|e| *e != inh_cold[slot]));
-        return (slot + 1) as u32;
-    }
-    set_shifted_group_rect_slow(src, new_gr, parent_cold, inh_cold)
-}
-
-#[inline(always)]
-fn apply_uniform_cold_fields(cold: &mut InhCold, plan: &ShiftPlan, rigid_glide_changed: bool, (new_rg, new_rc): ([bool; 2], [f32; 2])) {
-    if plan.fade_origin_changed {
-        for e in 0..4 {
-            if cold.fade[e] != 0.0 { cold.fade_origin[e] = plan.outer_fade_origin[e]; }
-            if cold.paint_fade[e] != 0.0 { cold.paint_fade_origin[e] = plan.outer_paint_fade_origin[e]; }
-        }
-    }
-    if plan.growth_bottom_changed { cold.growth_bottom = plan.outer_growth_bottom; }
-    if rigid_glide_changed { (cold.rigid_gliding, cold.rigid_corr) = (new_rg, new_rc); }
-}
-
+#[cold]
 #[inline(never)]
-fn mutate_shifted_cold(h: &mut Inh, old_cold: u32, idx: usize, parent_idx: Option<usize>, is_sib_root: bool, (has_hover, shift_contain_x, shift_node_round, rigid_glide_changed): (bool, bool, bool, bool), new_rigid: ([bool; 2], [f32; 2]), (s, pow2): (f32, bool), ps_flags: u16, plan: &ShiftPlan, nodes: &[Node], inh_scratch: &[Inh], inh_cold: &mut Vec<InhCold>, prev_cold: &[InhCold]) -> u32 {
-    let mut cold = if old_cold == 0 { InhCold::DEFAULT } else { prev_cold[old_cold as usize - 1] };
-    if plan.has_scroll_err {
-        shift_scroll_y(h, &mut cold.scroll_dy_err, &mut cold.scroll_rigid_err, plan, s, pow2);
-        if plan.snap_shift_int_delta != 0 { cold.snap_shift_int = cold.snap_shift_int.saturating_sub(plan.snap_shift_int_delta); }
-    }
-    if has_hover || plan.group_rect_moved {
-        cold.group_rect = if plain::is_hover_owner(nodes, idx, ps_flags) { shift_hit(cold.group_rect, plan) }
-            else if is_sib_root { plan.outer_group_rect }
-            else { let pc = inh_scratch[parent_idx.unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { inh_cold[pc as usize - 1].group_rect } };
-    }
-    apply_uniform_cold_fields(&mut cold, plan, rigid_glide_changed, new_rigid);
-    if shift_contain_x {
-        cold.snap_steady[0] = shift_offset(cold.snap_steady[0], plan.ddx, s, pow2);
-        cold.snap_contain[0] = shift_offset(cold.snap_contain[0], plan.ddx, s, pow2);
-    }
-    if shift_node_round { layers::shift_rounded_mask(&mut cold.rounded, plan.shift_x, plan.shift_y); }
-    intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, &cold, true)
-}
-
-#[cfg(debug_assertions)]
-#[inline(never)]
-fn debug_assert_mut_cold_eq(mapped: u32, old_cold: u32, rigid_glide_changed: bool, new_rigid: ([bool; 2], [f32; 2]), plan: &ShiftPlan, inh_cold: &[InhCold], prev_cold: &[InhCold], group_rect_override: Option<[f32; 4]>) {
-    let mut expected = if old_cold == 0 { InhCold::DEFAULT } else { prev_cold[old_cold as usize - 1] };
-    if let Some(gr) = group_rect_override { expected.group_rect = gr; }
-    apply_uniform_cold_fields(&mut expected, plan, rigid_glide_changed, new_rigid);
-    let actual = if mapped == 0 { &InhCold::DEFAULT } else { &inh_cold[mapped as usize - 1] };
-    debug_assert!(if group_rect_override.is_some() { actual.eq_sans_clip_spill(&expected) } else { *actual == expected }, "paint shift: mut-cold cache mismatch for old_cold={old_cold}");
+fn shift_drawn_slow(old: [f32; 4], h: &Inh, plan: &ShiftPlan, (s, pow2): (f32, bool), scene: &rune_motion::Scene, node: &Node, (local_h, row_h): (f32, f32)) -> [f32; 4] {
+    shift_drawn(old, h, plan, s, pow2, (scene, node, local_h, row_h))
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
@@ -422,71 +365,17 @@ fn remap_kept_inh_cold_with_parent(
                 && !plan.growth_bottom_changed
                 && !rigid_glide_changed
                 && !shift_contain_x;
-            let mut remap_cold = false;
-            if hover_only {
-                let is_owner = plain::is_hover_owner(nodes, idx, ps.flags);
-                if !is_owner
-                    && !is_sib_root
-                    && old_h.clip_id != inh::CLIP_OVERFLOW
-                    && let Some(pr) = parent_idx
-                    && k.inh[o + (pr - i)].cold == old_cold
-                    && k.inh[o + (pr - i)].clip_id != inh::CLIP_OVERFLOW
-                    && paint.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
-                {
-                    h.cold = paint.inh_scratch[pr].cold;
-                } else {
-                    let old_gr = if old_cold == 0 {
-                        inh::DEFAULT_GROUP_RECT
-                    } else {
-                        k.inh_cold[old_cold as usize - 1].group_rect
-                    };
-                    let new_gr = if is_owner {
-                        shift_hit(old_gr, plan)
-                    } else if is_sib_root {
-                        plan.outer_group_rect
-                    } else {
-                        let pc = paint.inh_scratch[parent_idx.unwrap()].cold;
-                        if pc == 0 { inh::DEFAULT_GROUP_RECT } else { paint.inh_cold[pc as usize - 1].group_rect }
-                    };
-                    if new_gr.map(f32::to_bits) == old_gr.map(f32::to_bits) {
-                        remap_cold = old_cold != 0;
-                    } else {
-                        h.cold = set_shifted_group_rect(old_cold, new_gr, parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &k.inh_cold);
-                    }
-                }
+            let remap_cold = if hover_only {
+                let ctx = cold::ColdMut { nodes, inh_scratch: &paint.inh_scratch, inh_cold: &mut paint.inh_cold, prev_inh: &k.inh, prev_cold: &k.inh_cold, plan };
+                cold::apply_hover_only(ctx, &mut h, (old_h.clip_id, old_cold, ps.flags), (i, o, idx), parent_idx, is_sib_root)
             } else if shift_node_round || plan.fade_origin_changed || plan.growth_bottom_changed || rigid_glide_changed || shift_contain_x || plan.has_scroll_err {
-                let mut_cold_uniform = !has_hover && !plan.group_rect_moved && !shift_contain_x && !shift_node_round && !plan.has_scroll_err;
-                if mut_cold_uniform && old_cold == last_mut_cold.0 {
-                    h.cold = last_mut_cold.1;
-                    #[cfg(debug_assertions)]
-                    debug_assert_mut_cold_eq(h.cold, old_cold, rigid_glide_changed, (new_rigid_gliding, new_rigid_corr), plan, &paint.inh_cold, &k.inh_cold, None);
-                } else if !mut_cold_uniform && !shift_contain_x && !shift_node_round && !plan.has_scroll_err
-                    && !is_sib_root && !plain::is_hover_owner(nodes, idx, ps.flags)
-                    && old_h.clip_id != inh::CLIP_OVERFLOW
-                    && let Some(pr) = parent_idx
-                    && k.inh[o + (pr - i)].cold == old_cold
-                    && k.inh[o + (pr - i)].clip_id != inh::CLIP_OVERFLOW
-                    && paint.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
-                {
-                    h.cold = paint.inh_scratch[pr].cold;
-                    #[cfg(debug_assertions)]
-                    debug_assert_mut_cold_eq(
-                        h.cold, old_cold, rigid_glide_changed, (new_rigid_gliding, new_rigid_corr), plan, &paint.inh_cold, &k.inh_cold,
-                        Some(if h.cold == 0 { inh::DEFAULT_GROUP_RECT } else { paint.inh_cold[h.cold as usize - 1].group_rect }),
-                    );
-                } else {
-                    let mapped = mutate_shifted_cold(
-                        &mut h, old_cold, idx, parent_idx, is_sib_root,
-                        (has_hover, shift_contain_x, shift_node_round, rigid_glide_changed),
-                        (new_rigid_gliding, new_rigid_corr), (s, pow2), ps.flags,
-                        plan, nodes, &paint.inh_scratch, &mut paint.inh_cold, &k.inh_cold,
-                    );
-                    h.cold = mapped;
-                    if mut_cold_uniform { last_mut_cold = (old_cold, mapped); }
-                }
+                let ctx = cold::ColdMut { nodes, inh_scratch: &paint.inh_scratch, inh_cold: &mut paint.inh_cold, prev_inh: &k.inh, prev_cold: &k.inh_cold, plan };
+                let mf = cold::MutColdFlags { is_sib_root, has_hover, shift_contain_x, shift_node_round, rigid_glide_changed, new_rigid: (new_rigid_gliding, new_rigid_corr), s, pow2 };
+                cold::apply_mut_cold(ctx, &mut h, (old_h.clip_id, old_cold, ps.flags), (i, o, idx), parent_idx, mf, &mut last_mut_cold);
+                false
             } else {
-                remap_cold = old_cold != 0;
-            }
+                old_cold != 0
+            };
             if remap_cold {
                 h.cold = if old_cold == last_cold.0 {
                     last_cold.1
@@ -515,7 +404,7 @@ fn remap_kept_inh_cold_with_parent(
             [nx, ny, old_d[2], old_d[3]]
         } else {
             let row_h = paint.row_h.get(idx).copied().unwrap_or(-1.0);
-            shift_drawn(old_d, &h, plan, s, pow2, (scene, &nodes[idx], geom.h(&nodes[idx]), row_h))
+            shift_drawn_slow(old_d, &h, plan, (s, pow2), scene, &nodes[idx], (geom.h(&nodes[idx]), row_h))
         };
         paint.drawn[idx] = new_drawn;
 
@@ -566,75 +455,23 @@ fn remap_kept_inh_cold_with_parent(
                     let (cp_err, cp_si) = if pc == 0 { ([0.0; 2], 0) } else { let c = &paint.inh_cold[pc as usize - 1]; ([c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int) };
                     inh_key_from_base(ps.inh_base, o_new, cp_err, cp_si, [plan.outer_snap_steady_x, plan.outer_snap_contain_x, 0.0, 0.0], plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin)
                 } else {
-                    let mut cpinh = paint.inh_scratch[pr];
-                    let row_dy = if row_dy_empty && no_virtual_growth {
-                        debug_assert_eq!(crate::runtime::motion::growth_rows::virtual_growth_origin_in(nodes, motion, virtuals, idx), 0.0);
-                        0.0
-                    } else {
-                        let rdy = if row_dy_empty { 0.0 } else { paint.row_dy.get(idx).copied().unwrap_or(0.0) };
-                        let vgo = if no_virtual_growth { 0.0 } else { crate::runtime::motion::growth_rows::virtual_growth_origin_in(nodes, motion, virtuals, idx) };
-                        (f64::from(rdy) + vgo) as f32
+                    let env = cold::ChildKeyEnv {
+                        nodes, sticky_frame, pixel_snap, inh_mods: &paint.inh_mods, inh_clips: &paint.inh_clips,
+                        inh_cold: &paint.inh_cold, inh_scratch: &paint.inh_scratch, row_dy: &paint.row_dy,
+                        motion, virtuals, plan, s, has_sticky, sticky_base_kept, shift_round,
+                        row_dy_empty, no_virtual_growth, fast_clean_child_key,
                     };
-                    cpinh.dy += row_dy;
-                    cpinh.grow_rigid(row_dy);
-                    let cp_origin_bits = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]].map(f32::to_bits);
-                    if let Some(full) = child_key_cache.get(ps.inh_base, cp_origin_bits, cpinh.cold, cpinh.clip_id) {
-                        #[cfg(debug_assertions)]
-                        plain::debug_assert_child_key_eq(full, ps.inh_base, nodes, has_sticky, sticky_frame, pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh);
-                        full
-                    } else {
-                        let cp_cold = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &paint.inh_cold[cpinh.cold as usize - 1] };
-                        let base_kept = sticky_base_kept && cp_cold.snap_layer == 0 && !(shift_round && cp_cold.rounded.is_some());
-                        let (full, base) = plain::shifted_child_inh_keys(nodes, has_sticky, sticky_frame, pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold, ps.inh_base, base_kept);
-                        ps.inh_base = base;
-                        if base_kept { child_key_cache.insert(base, cp_origin_bits, cpinh.cold, cpinh.clip_id, full); }
-                        full
-                    }
+                    cold::child_key_no_err_slow(&env, idx, pr, &mut ps.inh_base, &mut child_key_cache)
                 };
                 (oid, key)
             } else {
-                let mut cpinh = paint.inh_scratch[pr];
-                let rdy = if row_dy_empty { 0.0 } else { paint.row_dy.get(idx).copied().unwrap_or(0.0) };
-                let (o_new, full) = if rdy == 0.0 && fast_clean_child_key && f32_same(cpinh.dy, plan.new_dy) && f32_same(cpinh.rigid[1], plan.new_rigid_y) {
-                    let (cp_err, cp_si) = if cpinh.cold == 0 { ([0.0; 2], 0) } else { let c = &paint.inh_cold[cpinh.cold as usize - 1]; ([c.scroll_dy_err, c.scroll_rigid_err], c.snap_shift_int) };
-                    let o_new = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                    (o_new, inh_key_from_base(ps.inh_base, o_new, cp_err, cp_si, [plan.outer_snap_steady_x, plan.outer_snap_contain_x, 0.0, 0.0], plan.outer_group_rect, plan.outer_clip, plan.outer_paint_clip, plan.outer_fade_origin, plan.outer_paint_fade_origin))
-                } else {
-                    let o_base = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                    let cp_origin_bits = o_base.map(f32::to_bits);
-                    if rdy == 0.0 && let Some(full) = child_key_cache.get(ps.inh_base, cp_origin_bits, cpinh.cold, cpinh.clip_id) {
-                        #[cfg(debug_assertions)]
-                        plain::debug_assert_child_key_eq(full, ps.inh_base, nodes, has_sticky, sticky_frame, pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh);
-                        (o_base, full)
-                    } else {
-                        let cp_cold_ref = if cpinh.cold == 0 { &InhCold::DEFAULT } else { &paint.inh_cold[cpinh.cold as usize - 1] };
-                        let round_moved = shift_round && cp_cold_ref.rounded.is_some();
-                        let scroll_err_kept = rdy == 0.0 && f32_same(cpinh.dy, plan.new_dy) && f32_same(cpinh.rigid[1], plan.new_rigid_y)
-                            && f64_same(cp_cold_ref.scroll_dy_err, plan.new_scroll_dy_err) && f64_same(cp_cold_ref.scroll_rigid_err, plan.new_scroll_rigid_err);
-                        let base_kept = sticky_base_kept && cp_cold_ref.snap_layer == 0 && !round_moved && scroll_err_kept;
-                        let (o_new, full, base) = if base_kept {
-                            let (full, base) = plain::shifted_child_inh_keys(nodes, has_sticky, sticky_frame, pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, cp_cold_ref, ps.inh_base, true);
-                            child_key_cache.insert(base, cp_origin_bits, cpinh.cold, cpinh.clip_id, full);
-                            (o_base, full, base)
-                        } else {
-                            let mut cp_cold = *cp_cold_ref;
-                            if rdy != 0.0 {
-                                if cp_cold.in_scroll && (cp_cold.scroll_dy_err != 0.0 || cp_cold.scroll_rigid_err != 0.0 || grid(rdy, s) != rdy) {
-                                    inh::add_f32_err(&mut cpinh.dy, &mut cp_cold.scroll_dy_err, rdy);
-                                    inh::add_f32_err(&mut cpinh.rigid[1], &mut cp_cold.scroll_rigid_err, rdy);
-                                } else {
-                                    cpinh.dy += rdy;
-                                    cpinh.grow_rigid(rdy);
-                                }
-                            }
-                            let o_new = [cpinh.dx, cpinh.dy, cpinh.rigid[0], cpinh.rigid[1]];
-                            let (full, base) = plain::shifted_child_inh_keys(nodes, has_sticky, sticky_frame, pixel_snap, &paint.inh_mods, &paint.inh_clips, &paint.inh_cold, idx, &cpinh, &cp_cold, ps.inh_base, false);
-                            (o_new, full, base)
-                        };
-                        ps.inh_base = base;
-                        (o_new, full)
-                    }
+                let env = cold::ChildKeyEnv {
+                    nodes, sticky_frame, pixel_snap, inh_mods: &paint.inh_mods, inh_clips: &paint.inh_clips,
+                    inh_cold: &paint.inh_cold, inh_scratch: &paint.inh_scratch, row_dy: &paint.row_dy,
+                    motion, virtuals, plan, s, has_sticky, sticky_base_kept, shift_round,
+                    row_dy_empty, no_virtual_growth, fast_clean_child_key,
                 };
+                let (o_new, full) = cold::child_key_scroll_err(&env, idx, pr, &mut ps.inh_base, &mut child_key_cache);
                 (origin_cache.intern(o_new, &mut k.shift_origins), full)
             }
         };
