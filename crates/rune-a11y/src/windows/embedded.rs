@@ -286,7 +286,7 @@ pub(super) fn next_preorder<'a>(
     None
 }
 
-fn prev_preorder<'a>(tree: &'a A11yTree, root_id: NodeId, cur: NodeRef<'a>) -> Option<NodeRef<'a>> {
+pub(super) fn prev_preorder<'a>(tree: &'a A11yTree, root_id: NodeId, cur: NodeRef<'a>) -> Option<NodeRef<'a>> {
     if cur.id() == root_id {
         return None;
     }
@@ -354,7 +354,7 @@ pub(super) fn adjacent_same_anchor_embedded(
     None
 }
 
-fn last_preorder<'a>(root: NodeRef<'a>) -> Option<NodeRef<'a>> {
+pub(super) fn last_preorder<'a>(root: NodeRef<'a>) -> Option<NodeRef<'a>> {
     let mut cur = root.children().next_back()?;
     while !is_text_boundary(&cur) {
         let Some(last) = cur.children().next_back() else {

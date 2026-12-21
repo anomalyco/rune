@@ -786,3 +786,94 @@ fn control_only_and_edge_embedded_documents_report_children_and_enclosing_elemen
         assert_eq!(child_aids(&doc), want_children);
     }
 }
+
+fn move_ep_unit(r: &ComPtr<ITextRangeProvider>, ep: TextPatternRangeEndpoint, unit: TextUnit, count: i32) -> i32 {
+    let mut moved = 0i32;
+    // SAFETY: in-process COM call in unit test.
+    unsafe { (r.vtbl().MoveEndpointByUnit)(r.as_raw(), ep, unit, count, &mut moved) }.ok().unwrap();
+    moved
+}
+
+#[test]
+fn mixed_seam_expand_move_and_move_endpoint_preserve_embedded_button() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2), NodeId(4), NodeId(5)])),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3)])),
+        (NodeId(3), run_n("Hello")),
+        (NodeId(4), box_n(Role::Button, "btn", vec![])),
+        (NodeId(5), box_n(Role::Paragraph, "p2", vec![NodeId(6)])),
+        (NodeId(6), run_n("World")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let r_a = rfc(&ctx, &tp, 2);
+    let r_b = rfc(&ctx, &tp, 5);
+    let make_seam = || {
+        let s = clone_r(&r_b);
+        // SAFETY: in-process COM calls in unit test.
+        unsafe {
+            test_client::range_move_endpoint_by_range(
+                &s, TextPatternRangeEndpoint_End, &r_b, TextPatternRangeEndpoint_Start,
+            ).unwrap();
+            test_client::range_move_endpoint_by_range(
+                &s, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End,
+            ).unwrap();
+        }
+        s
+    };
+
+    // ExpandToEnclosingUnit(Character) on A.End..B.Start covers `btn` (not "W").
+    let exp = make_seam();
+    // SAFETY: in-process COM call in unit test.
+    unsafe { test_client::range_expand_to_enclosing_unit(&exp, TextUnit_Character) }.unwrap();
+    assert_eq!(text_of(&exp), "\u{FFFC}");
+    assert_eq!(enclosing_aid(&exp), "btn");
+
+    // Move(Character, +1) -> "W"; Move(Character, -1) -> "o".
+    let fwd = make_seam();
+    assert_eq!(move_r(&fwd, TextUnit_Character, 1), 1);
+    assert_eq!(text_of(&fwd), "W");
+    let back = make_seam();
+    assert_eq!(move_r(&back, TextUnit_Character, -1), -1);
+    assert_eq!(text_of(&back), "o");
+
+    // MoveEndpointByUnit(Character, ±1) from both ends preserves `btn` step.
+    let s_fwd = make_seam();
+    assert_eq!(move_ep_unit(&s_fwd, TextPatternRangeEndpoint_Start, TextUnit_Character, 1), 1);
+    assert_eq!(move_ep_unit(&s_fwd, TextPatternRangeEndpoint_Start, TextUnit_Character, -1), -1);
+    let s_back = make_seam();
+    assert_eq!(move_ep_unit(&s_back, TextPatternRangeEndpoint_Start, TextUnit_Character, -1), -1);
+    assert_eq!(text_of(&s_back), "o");
+    let e_back = make_seam();
+    assert_eq!(move_ep_unit(&e_back, TextPatternRangeEndpoint_End, TextUnit_Character, -1), -1);
+    assert_eq!(move_ep_unit(&e_back, TextPatternRangeEndpoint_End, TextUnit_Character, 1), 1);
+    let e_fwd = make_seam();
+    assert_eq!(move_ep_unit(&e_fwd, TextPatternRangeEndpoint_End, TextUnit_Character, 1), 1);
+    assert_eq!(text_of(&e_fwd), "W");
+    assert_eq!(cmp(&e_fwd, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End), 0);
+}
+
+#[test]
+fn get_children_includes_paragraph_when_range_covers_its_trailing_embedded_button() {
+    let ctx = make_ctx(vec![
+        (NodeId(0), box_n(Role::Window, "win", vec![NodeId(1)])),
+        (NodeId(1), box_n(Role::Document, "doc", vec![NodeId(2), NodeId(5)])),
+        (NodeId(2), box_n(Role::Paragraph, "p1", vec![NodeId(3), NodeId(4)])),
+        (NodeId(3), run_n("Hello")),
+        (NodeId(4), box_n(Role::Button, "btn", vec![])),
+        (NodeId(5), box_n(Role::Paragraph, "p2", vec![NodeId(6)])),
+        (NodeId(6), run_n("World")),
+    ]);
+    let tp = tp_of(&ctx, 1);
+    let r_a = rfc(&ctx, &tp, 2);
+    let r_b = rfc(&ctx, &tp, 5);
+    let span = clone_r(&r_b);
+    // SAFETY: in-process COM call in unit test.
+    unsafe {
+        test_client::range_move_endpoint_by_range(
+            &span, TextPatternRangeEndpoint_Start, &r_a, TextPatternRangeEndpoint_End,
+        ).unwrap();
+    }
+    assert_eq!(enclosing_aid(&span), "doc");
+    assert_eq!(child_aids(&span), vec!["p1", "p2"]);
+}

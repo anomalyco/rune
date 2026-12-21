@@ -804,7 +804,7 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     let r = unsafe { test_client::document_range(&tp) }.unwrap();
     assert_eq!(range_text(&r), "");
     assert_eq!(enclosing_id(&r), "empty");
-    assert!(child_ids(&r).is_empty());
+    assert_eq!(child_ids(&r), vec!["btn"]);
     assert!(visible_texts(&tp).is_empty());
     let cloned = clone_range(&r);
     // SAFETY: in-process COM provider call in unit test.
@@ -850,4 +850,18 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
     assert_eq!(range_text(&r), "hi");
     assert_eq!(supported_sel(&tp), SupportedTextSelection_Single);
+}
+
+#[test]
+fn truly_empty_document_has_no_children_and_encloses_self() {
+    let ctx = make_context(vec![
+        (NodeId(0), container(Role::Window, "win", vec![NodeId(1)], None)),
+        (NodeId(1), container(Role::Document, "empty", vec![], None)),
+    ]);
+    let tp = text_provider_of(&ctx, NodeId(1));
+    // SAFETY: in-process COM call in unit test.
+    let r = unsafe { test_client::document_range(&tp) }.unwrap();
+    assert_eq!(range_text(&r), "");
+    assert_eq!(enclosing_id(&r), "empty");
+    assert!(child_ids(&r).is_empty());
 }

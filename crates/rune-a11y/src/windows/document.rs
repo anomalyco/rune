@@ -641,21 +641,33 @@ pub(super) fn get_children_for_keys<'a>(
         if cid == root_id || cid == enclosing_id || child.role() == Role::TextRun {
             continue;
         }
-        let included = if let Some((first, last)) = child_text_run_span(root_id, &child) {
-            let cs = (0i8, first.relative_index_path(root_id), 0usize, 0u8);
-            let ce = (0i8, last.relative_index_path(root_id), last.data().character_lengths().len(), 0u8);
-            if cs < ce { &cs < end_key && &ce > start_key } else { start_key <= &cs && &cs <= end_key }
-        } else if is_embedded_object(&root, &child) {
+        let text_span = child_text_run_span(root_id, &child).map(|(first, last)| {
+            (
+                (0i8, first.relative_index_path(root_id), 0usize, 0u8),
+                (0i8, last.relative_index_path(root_id), last.data().character_lengths().len(), 0u8),
+            )
+        });
+        let emb_span = if text_span.is_none() && is_embedded_object(&root, &child) {
             let p = child.relative_index_path(root_id);
-            let (cs, ce) = ((0i8, p.clone(), 0usize, 0u8), (0i8, p, 0usize, 1u8));
-            &cs < end_key && &ce > start_key
-        } else if let Some((fe, le)) = child_embedded_span(tree, &root, &child) {
-            let cs = (0i8, fe.relative_index_path(root_id), 0usize, 0u8);
-            let ce = (0i8, le.relative_index_path(root_id), 0usize, 1u8);
-            &cs < end_key && &ce > start_key
+            Some(((0i8, p.clone(), 0usize, 0u8), (0i8, p, 0usize, 1u8)))
         } else {
-            let cp = (0i8, child.relative_index_path(root_id), 0usize, 0u8);
-            start_key < &cp && &cp < end_key
+            child_embedded_span(tree, &root, &child).map(|(fe, le)| {
+                (
+                    (0i8, fe.relative_index_path(root_id), 0usize, 0u8),
+                    (0i8, le.relative_index_path(root_id), 0usize, 1u8),
+                )
+            })
+        };
+        let included = match (text_span, emb_span) {
+            (Some((ts, te)), Some((es, ee))) => &ts.min(es) < end_key && &te.max(ee) > start_key,
+            (Some((cs, ce)), None) => {
+                if cs < ce { &cs < end_key && &ce > start_key } else { start_key <= &cs && &cs <= end_key }
+            }
+            (None, Some((cs, ce))) => &cs < end_key && &ce > start_key,
+            (None, None) => {
+                let cp = (0i8, child.relative_index_path(root_id), 0usize, 0u8);
+                start_key < &cp && &cp < end_key
+            }
         };
         if included {
             ids.push(cid);
