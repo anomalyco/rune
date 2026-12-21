@@ -6,7 +6,7 @@ use crate::bit::BitReader;
 use crate::context::{
     DISTANCE_CONTEXT_BITS, LITERAL_CONTEXT_BITS, context_lookup, decode_context_map,
 };
-use crate::dict::{MAX_TRANSFORMED_WORD_LEN, MAX_WORD_LEN, MIN_WORD_LEN, decode_word};
+use crate::dict::{MAX_TRANSFORMED_WORD_LEN, MAX_WORD_LEN, MIN_WORD_LEN, StaticDict, decode_word};
 use crate::error::{BrotliError, try_vec_with_capacity};
 use crate::huffman::{HuffmanTable, HuffmanTreeGroup};
 use crate::tables::{
@@ -49,6 +49,25 @@ pub fn decompress_into(
     out: &mut Vec<u8>,
     max_output_bytes: usize,
 ) -> Result<usize, BrotliError> {
+    decompress_into_with_dict(input, out, max_output_bytes, StaticDict::allowed())
+}
+
+/// Appends the decompressed bytes of a static-dictionary-free RFC 7932 stream into `out`,
+/// rejecting any `dist > max_dist` lookup without loading the embedded static dictionary.
+pub(crate) fn decompress_into_no_dict(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+) -> Result<usize, BrotliError> {
+    decompress_into_with_dict(input, out, max_output_bytes, StaticDict::disabled())
+}
+
+fn decompress_into_with_dict(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+    dict: StaticDict,
+) -> Result<usize, BrotliError> {
     if out.len() > max_output_bytes {
         return Err(BrotliError::OutputLimitExceeded {
             needed: Some(out.len()),
@@ -58,7 +77,10 @@ pub fn decompress_into(
     let mut bits = BitReader::new(input);
     let wbits = decode_window_bits(&mut bits)?;
     let max_backward = (1usize << wbits) - WINDOW_GAP;
-    let mut dist_ring = DistRing::new();
+    let mut state = DecodeState {
+        dist_ring: DistRing::new(),
+        dict,
+    };
 
     loop {
         let header = read_metablock_header(&mut bits)?;
@@ -88,7 +110,7 @@ pub fn decompress_into(
                     max_backward,
                     len,
                     target_len,
-                    &mut dist_ring,
+                    &mut state,
                 )?;
             }
         }
@@ -225,6 +247,11 @@ impl DistRing {
         self.rb[self.idx & 3] = dist;
         self.idx = self.idx.wrapping_add(1);
     }
+}
+
+struct DecodeState {
+    dist_ring: DistRing,
+    dict: StaticDict,
 }
 
 enum BlockSwitch {
@@ -390,7 +417,7 @@ fn decode_compressed_metablock(
     max_backward: usize,
     mlen: usize,
     target_len: usize,
-    dist_ring: &mut DistRing,
+    state: &mut DecodeState,
 ) -> Result<(), BrotliError> {
     let mut lit_block = BlockStream::read(bits)?;
     let mut cmd_block = BlockStream::read(bits)?;
@@ -496,13 +523,13 @@ fn decode_compressed_metablock(
         }
 
         let (dist, is_code0) = if cmd.implicit_distance {
-            (dist_ring.last(), true)
+            (state.dist_ring.last(), true)
         } else {
             let dist_type = dist_block.next_type(bits)?;
             let dctx = usize::from(cmd.dist_context);
             let dtree_idx = usize::from(dist_cmap[(dist_type << DISTANCE_CONTEXT_BITS) + dctx]);
             let dcode = usize::from(dist_trees.decode(dtree_idx, bits)?);
-            decode_distance(bits, dcode, npostfix, ndirect, dist_ring)?
+            decode_distance(bits, dcode, npostfix, ndirect, &state.dist_ring)?
         };
 
         let max_dist = (out.len() - out_base).min(max_backward);
@@ -511,7 +538,7 @@ fn decode_compressed_metablock(
                 return Err(BrotliError::InvalidBlockLength);
             }
             if !is_code0 {
-                dist_ring.push(dist);
+                state.dist_ring.push(dist);
             }
             ensure_capacity(out, copy_len, target_len)?;
             let dist_usize = dist as usize;
@@ -537,7 +564,7 @@ fn decode_compressed_metablock(
                 return Err(BrotliError::InvalidDistance);
             }
             let word_id = (dist - (max_dist as u64) - 1) as usize;
-            let word_len = decode_word(copy_len, word_id, &mut word_buf)?;
+            let word_len = decode_word(&mut state.dict, copy_len, word_id, &mut word_buf)?;
             if word_len == 0 && insert_len == 0 && bits.bit_pos() == bit_start {
                 return Err(BrotliError::InvalidBlockLength);
             }

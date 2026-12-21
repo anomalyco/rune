@@ -659,3 +659,37 @@ fn uniform_and_switch_streams_reject_every_byte_truncation() {
         }
     }
 }
+
+/// Hand-crafted RFC 7932 streams referencing the middle (`len = 12, idx = 512`, `"dependent on"`)
+/// and final 24-byte (`len = 24, idx = 31`, offsets `122_760..122_784`) Appendix A static
+/// dictionary words to verify the lazily decompressed payload covers the entire table.
+const DICT_MID_WORD_12: &[u8] = &[0x62, 0x01, 0x00, 0x00, 0x04, 0x40, 0x04, 0x13, 0x1e, 0x02];
+const DICT_LAST_WORD_24: &[u8] = &[0xe2, 0x02, 0x00, 0x00, 0x04, 0x40, 0x10, 0x13, 0x96, 0x06];
+const DICT_LAST_WORD_24_T1: &[u8] = &[0x02, 0x03, 0x00, 0x00, 0x04, 0x40, 0x10, 0x13, 0x98, 0x06];
+
+#[test]
+fn static_dictionary_lazy_load_spans_tail_and_repeats() {
+    let want_mid = b"dependent on";
+    let want_last: &[u8] = &[
+        0xe0, 0xa4, 0xb8, 0xe0, 0xa4, 0x95, 0xe0, 0xa5, 0x8d, 0xe0, 0xa4, 0xb0, 0xe0, 0xa4, 0xbf,
+        0xe0, 0xa4, 0xaf, 0xe0, 0xa4, 0xa4, 0xe0, 0xa4, 0xbe,
+    ];
+    let mut want_last_space = want_last.to_vec();
+    want_last_space.push(b' ');
+
+    for _ in 0..2 {
+        assert_eq!(decompress(DICT_TIME_UPPER).unwrap(), b"Time ");
+        assert_eq!(decompress(DICT_MID_WORD_12).unwrap(), want_mid);
+        assert_eq!(decompress(DICT_LAST_WORD_24).unwrap(), want_last);
+        assert_eq!(decompress(DICT_LAST_WORD_24_T1).unwrap(), want_last_space);
+        assert_eq!(decompress(BAD_TRANSFORM), Err(BrotliError::InvalidTransform));
+    }
+
+    // Lazily inflating the 122,784-byte dictionary must not count against the caller's output cap.
+    let mut out = Vec::new();
+    assert_eq!(
+        decompress_into(DICT_LAST_WORD_24, &mut out, want_last.len()),
+        Ok(DICT_LAST_WORD_24.len())
+    );
+    assert_eq!(out, want_last);
+}
