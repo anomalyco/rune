@@ -15,6 +15,11 @@ const CLICK_THROUGH_TRUE: u8 = 2;
     committed: u8,
 }
 
+#[cfg(any(test, feature = "test-hooks"))]
+impl ClickThroughState {
+    #[doc(hidden)] pub const fn generation(self) -> u64 { self.generation }
+}
+
 const fn encode_click_through_slot(click_through: bool) -> u8 {
     if click_through { CLICK_THROUGH_TRUE } else { CLICK_THROUGH_FALSE }
 }
@@ -121,7 +126,7 @@ impl WindowHandle {
     fn read_click_through_state(&self) -> ClickThroughState {
         *crate::sync::lock_unpoisoned(&self.native.click_through_state)
     }
-    fn record_click_through_pending(&self, click_through: bool) -> ClickThroughState {
+    #[doc(hidden)] pub fn record_click_through_pending(&self, click_through: bool) -> ClickThroughState {
         let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
         st.generation = st.generation.wrapping_add(1);
         st.desired = encode_click_through_slot(click_through);
@@ -150,7 +155,7 @@ impl WindowHandle {
             Some(*st)
         }
     }
-    fn fail_click_through(&self, expected_gen: u64) -> Option<ClickThroughState> {
+    #[doc(hidden)] pub fn fail_click_through(&self, expected_gen: u64) -> Option<ClickThroughState> {
         let mut st = crate::sync::lock_unpoisoned(&self.native.click_through_state);
         if st.generation != expected_gen {
             return Some(*st);
@@ -251,24 +256,33 @@ impl WindowHandle {
     #[doc(hidden)] pub fn sync_click_through_to_window(&self, window: &Window, fallback: bool) -> Result<bool, String> {
         self.sync_click_through_with(fallback, |target| self.apply_cursor_hittest(window, target))
     }
-    /// Disables (`true`) or enables (`false`) pointer hit-testing for this window, retained across
-    /// native recreation.
-    ///
     #[cfg(target_os = "windows")]
     #[doc(hidden)] pub fn should_queue_click_through_off_thread(&self) -> bool {
-        crate::sync::lock_unpoisoned(&self.native.owner_thread)
-            .is_some_and(|owner| owner != std::thread::current().id())
+        *crate::sync::lock_unpoisoned(&self.native.owner_thread) != Some(std::thread::current().id())
     }
     #[cfg(not(any(target_os = "ios", target_os = "android")))]
-    fn queue_click_through(&self, click_through: bool) -> Result<(), String> {
+    #[doc(hidden)] pub fn queue_click_through_with(&self, click_through: bool, dispatch: impl FnOnce() -> bool) -> Result<(), String> {
         if self.is_closed() {
             return Err("window is closed".into());
         }
-        self.record_click_through_pending(click_through);
-        #[cfg(not(target_arch = "wasm32"))]
-        self.send(move |slot| WakeEvent::ClickThrough(slot, click_through));
-        Ok(())
+        let st = self.record_click_through_pending(click_through);
+        if dispatch() {
+            Ok(())
+        } else {
+            let _superseded = self.fail_click_through(st.generation);
+            Err("window is closed".into())
+        }
     }
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
+    fn queue_click_through(&self, click_through: bool) -> Result<(), String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        { self.queue_click_through_with(click_through, || self.try_send(move |slot| WakeEvent::ClickThrough(slot, click_through))) }
+        #[cfg(target_arch = "wasm32")]
+        { self.queue_click_through_with(click_through, || true) }
+    }
+    /// Disables (`true`) or enables (`false`) pointer hit-testing for this window, retained across
+    /// native recreation.
+    ///
     /// Applies synchronously when the native window is already attached (on Windows, calls from
     /// outside the owning event-loop thread publish the latest state and queue a wake so an older
     /// posted update cannot overtake a newer inline UI-thread call). Before native creation (or

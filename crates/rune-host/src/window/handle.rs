@@ -201,13 +201,12 @@ impl NativeWindow {
 
 #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
 impl BoundSink {
-    #[doc(hidden)] pub fn send(&self, event: WakeEvent) {
+    #[doc(hidden)] pub fn send(&self, event: WakeEvent) { self.try_send(event); }
+    #[doc(hidden)] pub fn try_send(&self, event: WakeEvent) -> bool {
         match self {
-            Self::EventLoop(proxy) => {
-                proxy.send_event(event).ok();
-            }
+            Self::EventLoop(proxy) => proxy.send_event(event).is_ok(),
             #[cfg(any(test, feature = "test-hooks"))]
-            Self::Test(send) => send(event),
+            Self::Test(send) => { send(event); true }
         }
     }
 }
@@ -330,26 +329,24 @@ impl WindowHandle {
         matches!(&*crate::sync::lock_unpoisoned(&self.native.route), Route::Unbound { queued } if !queued.is_empty())
     }
 
-    #[doc(hidden)] pub fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) {
+    #[doc(hidden)] pub fn send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) { self.try_send(request); }
+    #[doc(hidden)] pub fn try_send(&self, request: impl FnOnce(usize) -> WakeEvent + Send + 'static) -> bool {
         #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        enum Dispatch { Bound(BoundSink, usize), Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize) }
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        let dispatch = {
-            let mut route = crate::sync::lock_unpoisoned(&self.native.route);
-            match &mut *route {
-                Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
-                Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
-                Route::Unbound { queued } => {
-                    queued.push(Box::new(request));
-                    return;
+        {
+            enum Dispatch { Bound(BoundSink, usize), Callback(Arc<dyn Fn(WakeEvent) + Send + Sync>, usize) }
+            let dispatch = {
+                let mut route = crate::sync::lock_unpoisoned(&self.native.route);
+                match &mut *route {
+                    Route::Bound { proxy, slot, .. } => Dispatch::Bound(proxy.clone(), *slot),
+                    Route::Callback { send, slot } => Dispatch::Callback(Arc::clone(send), *slot),
+                    Route::Unbound { queued } => { queued.push(Box::new(request)); return true; }
+                    Route::Closed => return false,
                 }
-                Route::Closed => return,
+            };
+            match dispatch {
+                Dispatch::Bound(proxy, slot) => proxy.try_send(request(slot)),
+                Dispatch::Callback(send, slot) => { send(request(slot)); true }
             }
-        };
-        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-        match dispatch {
-            Dispatch::Bound(proxy, slot) => proxy.send(request(slot)),
-            Dispatch::Callback(send, slot) => send(request(slot)),
         }
         #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
         {
@@ -357,11 +354,12 @@ impl WindowHandle {
                 let mut route = crate::sync::lock_unpoisoned(&self.native.route);
                 match &mut *route {
                     Route::Callback { send, slot } => (Arc::clone(send), *slot),
-                    Route::Unbound { queued } => { queued.push(Box::new(request)); return; }
-                    Route::Closed => return,
+                    Route::Unbound { queued } => { queued.push(Box::new(request)); return true; }
+                    Route::Closed => return false,
                 }
             };
             send(request(slot));
+            true
         }
     }
 

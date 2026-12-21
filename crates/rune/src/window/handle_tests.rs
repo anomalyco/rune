@@ -901,8 +901,7 @@ fn set_click_through_publishes_before_apply_and_converges_across_generations() {
     assert_eq!(direct_log, vec![true, false]);
     assert!(!handle.native.click_through.load(Ordering::Acquire));
 
-    // Overlapping failures restore the last committed state (false), never A's failed true:
-    // false -> A(true) -> B(false) -> A fails -> B fails => stays false.
+    // Overlapping failures (both B-before-A and A-before-B) restore committed false, never A's failed true.
     let err_h = WindowHandle::new("err");
     assert!(!err_h.seed_click_through(false));
     let mut a_calls = 0;
@@ -910,22 +909,27 @@ fn set_click_through_publishes_before_apply_and_converges_across_generations() {
         a_calls += 1;
         if a_calls == 1 {
             assert!(target);
-            let b_res = err_h.apply_click_through_with(false, |_| Err("b-fail".into()));
-            assert_eq!(b_res, Err("b-fail".into()));
+            assert_eq!(err_h.apply_click_through_with(false, |_| Err("b-fail".into())), Err("b-fail".into()));
         }
         Err("a-fail".into())
     });
     assert_eq!(a_res, Err("a-fail".into()));
     assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
-
+    let ga = err_h.record_click_through_pending(true).generation();
+    let gb = err_h.record_click_through_pending(false).generation();
+    assert_eq!(err_h.fail_click_through(ga).map(|s| s.generation()), Some(gb));
+    assert_eq!(err_h.fail_click_through(gb), None);
+    assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
+    // Failed wake delivery rolls back unsuperseded generation to committed, and skips rollback if superseded.
+    assert_eq!(err_h.queue_click_through_with(true, || false), Err("window is closed".into()));
+    assert!(!err_h.resolve_click_through(true) && !err_h.native.click_through.load(Ordering::Acquire));
+    assert_eq!(err_h.queue_click_through_with(false, || { assert_eq!(err_h.set_click_through(true), Ok(())); false }), Err("window is closed".into()));
+    assert!(err_h.resolve_click_through(false) && err_h.native.click_through.load(Ordering::Acquire));
     // Stable-generation failure in the convergence retry loop propagates Err and restores committed.
     let mut r_calls = 0;
     let retry_res = err_h.apply_click_through_with(true, |target| {
         r_calls += 1;
-        if r_calls == 1 {
-            assert_eq!(err_h.set_click_through(false), Ok(()));
-            return Ok(());
-        }
+        if r_calls == 1 { assert_eq!(err_h.set_click_through(false), Ok(())); return Ok(()); }
         assert!(!target);
         Err("retry-fail".into())
     });
@@ -933,6 +937,7 @@ fn set_click_through_publishes_before_apply_and_converges_across_generations() {
     assert!(err_h.resolve_click_through(false) && err_h.native.click_through.load(Ordering::Acquire));
     #[cfg(target_os = "windows")]
     {
+        assert!(err_h.should_queue_click_through_off_thread());
         *err_h.native.owner_thread.lock().unwrap() = Some(std::thread::current().id());
         assert!(!err_h.should_queue_click_through_off_thread());
         let bg = err_h.clone();
