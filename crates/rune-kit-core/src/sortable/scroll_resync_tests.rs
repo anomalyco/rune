@@ -6,9 +6,9 @@ use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::rc::Rc;
 
-use rune::{Cx, El, Env, GesturePhase, Runtime, ScrollSpec, WheelEvent, col, el, text};
+use rune::{Cx, El, Env, GesturePhase, Live, Runtime, ScrollSpec, WheelEvent, col, el, text};
 
-use super::measure::{SortableMeasure, for_list};
+use super::measure::{MeasuredGroup, MeasuredItem, SortableMeasure, for_list};
 use super::*;
 use crate::Kit;
 
@@ -500,4 +500,82 @@ fn runtime_viewport_shrink_and_move_reclamps_ghost_under_stationary_pointer() {
 
     rt.pointer_up(320.0, 260.0);
     settle(&mut rt);
+}
+
+#[test]
+fn sync_groups_preserves_rects_across_reorders_and_duplicate_ids() {
+    let rects = |i: usize| {
+        let y = i as f32 * 60.0;
+        ([0.0, y, 100.0, 20.0], [0.0, y + 20.0, 100.0, 40.0], [1.0, y + 21.0, 90.0, 18.0])
+    };
+    let mk = |id: Option<&str>, hdr: [f32; 4], body: [f32; 4], item: (&str, [f32; 4])| MeasuredGroup {
+        id: id.map(str::to_owned),
+        label: String::new(),
+        collapsed: false,
+        locked: false,
+        header_rect: Some(Live::new(hdr)),
+        body_rect: Live::new(body),
+        items: vec![MeasuredItem {
+            id: item.0.to_owned(),
+            label: String::new(),
+            rect: Live::new(item.1),
+            allow_drop_onto: false,
+        }],
+    };
+    let z = [0.0; 4];
+    let m = for_list("sync-groups-reorder-parity");
+
+    // 12 groups (> 8) exercise the lazy HashMap index, including None and duplicate ids.
+    let mut initial = Vec::with_capacity(12);
+    let (h0, b0, i0) = rects(0);
+    initial.push(mk(None, h0, b0, ("i0", i0)));
+    let (h1, b1, i1) = rects(1);
+    initial.push(mk(Some("dup"), h1, b1, ("i1", i1)));
+    for idx in 2..10usize {
+        let (h, b, ir) = rects(idx);
+        let gid = format!("g{idx}");
+        let iid = format!("i{idx}");
+        initial.push(mk(Some(&gid), h, b, (&iid, ir)));
+    }
+    let (h10, b10, i10) = rects(10);
+    initial.push(mk(Some("dup"), h10, b10, ("i10", i10)));
+    let (h11, b11, i11) = rects(11);
+    initial.push(mk(Some("g11"), h11, b11, ("i11", i11)));
+    m.sync_groups(initial);
+
+    let (h9, b9, i9) = rects(9);
+    m.sync_groups(vec![
+        mk(Some("g11"), z, z, ("i0", z)),
+        mk(Some("g9"), z, z, ("i9", z)),
+        mk(Some("dup"), z, z, ("i10", z)),
+        mk(None, z, z, ("i11", z)),
+        mk(Some("fresh"), z, z, ("new", z)),
+    ]);
+    m.with_snapshot(|layout| {
+        assert_eq!((layout.groups[0].header_rect, layout.groups[0].body_rect), (Some(h11), Some(b11)));
+        assert_eq!(layout.groups[0].items[0].rect, i0);
+        assert_eq!((layout.groups[1].header_rect, layout.groups[1].body_rect), (Some(h9), Some(b9)));
+        assert_eq!(layout.groups[1].items[0].rect, i9);
+        // Duplicate group id matches the first occurrence (index 1), matching Iterator::find.
+        assert_eq!((layout.groups[2].header_rect, layout.groups[2].body_rect), (Some(h1), Some(b1)));
+        assert_eq!(layout.groups[2].items[0].rect, i10);
+        assert_eq!((layout.groups[3].header_rect, layout.groups[3].body_rect), (Some(h0), Some(b0)));
+        assert_eq!(layout.groups[3].items[0].rect, i11);
+        assert_eq!((layout.groups[4].header_rect, layout.groups[4].body_rect), (Some(z), Some(z)));
+        assert_eq!(layout.groups[4].items[0].rect, z);
+    });
+
+    // Follow-up reorder with 5 groups (<= 8) exercises the allocation-free linear scan.
+    m.sync_groups(vec![
+        mk(Some("fresh"), z, z, ("new", z)),
+        mk(None, z, z, ("i11", z)),
+        mk(Some("dup"), z, z, ("i10", z)),
+        mk(Some("g9"), z, z, ("i9", z)),
+        mk(Some("g11"), z, z, ("i0", z)),
+    ]);
+    m.with_snapshot(|layout| {
+        assert_eq!((layout.groups[1].header_rect, layout.groups[1].body_rect), (Some(h0), Some(b0)));
+        assert_eq!((layout.groups[2].header_rect, layout.groups[2].body_rect), (Some(h1), Some(b1)));
+        assert_eq!((layout.groups[4].header_rect, layout.groups[4].body_rect), (Some(h11), Some(b11)));
+    });
 }
