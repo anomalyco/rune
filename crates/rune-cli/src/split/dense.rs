@@ -3,6 +3,7 @@
 //! Replaces pointer-heavy `BTreeSet<u32>`, `BTreeMap<u32, u32>`, and per-function edge `Vec<u32>`
 //! allocations while preserving strictly ascending iteration order and exact edge ordering.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::ops::Range;
 
@@ -304,6 +305,18 @@ impl DenseMap {
         }
     }
 
+    /// Removes `key` from the map, returning its previous value if one existed.
+    pub fn remove(&mut self, key: u32) -> Option<u32> {
+        let slot = self.entries.get_mut(key as usize)?;
+        let prev = std::mem::replace(slot, EMPTY_VALUE);
+        if prev == EMPTY_VALUE {
+            None
+        } else {
+            self.count -= 1;
+            Some(prev)
+        }
+    }
+
     /// Returns the number of populated entries.
     pub fn len(&self) -> usize {
         self.count
@@ -359,6 +372,50 @@ impl Iterator for DenseMapIter<'_> {
             }
         }
         None
+    }
+}
+
+/// Bounded `DenseMap` over table-0 slots (`< limit`) with lazy `BTreeMap` overflow for sparse keys.
+pub(super) struct SlotMap {
+    dense: DenseMap,
+    overflow: BTreeMap<u32, u32>,
+    pub(super) null_slots: BTreeSet<u32>,
+    pub(super) limit: usize,
+    pub(super) max_end: u32,
+}
+
+impl SlotMap {
+    pub(super) fn new(limit: usize) -> Self {
+        Self {
+            dense: DenseMap::new(),
+            overflow: BTreeMap::new(),
+            null_slots: BTreeSet::new(),
+            limit: limit.min((isize::MAX as usize / std::mem::size_of::<u32>()).min(1 << 24)),
+            max_end: 0,
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        self.dense.is_empty() && self.overflow.is_empty()
+    }
+
+    pub(super) fn insert(&mut self, k: u32, v: u32) {
+        self.null_slots.remove(&k);
+        if (k as usize) < self.limit { self.dense.insert(k, v); } else { self.overflow.insert(k, v); }
+    }
+
+    pub(super) fn remove(&mut self, k: u32) -> Option<u32> {
+        self.null_slots.remove(&k);
+        if (k as usize) < self.limit { self.dense.remove(k) } else { self.overflow.remove(&k) }
+    }
+
+    pub(super) fn insert_null(&mut self, k: u32) {
+        self.remove(k);
+        self.null_slots.insert(k);
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (u32, u32)> + '_ {
+        self.dense.iter().chain(self.overflow.iter().map(|(&k, &v)| (k, v)))
     }
 }
 

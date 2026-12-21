@@ -121,9 +121,11 @@ fn collect_pinned(
     }
     // Pin every address-taken function in active, passive, and declarative element segments.
     for elem in &module.elements {
-        for &f in &elem.funcs {
-            check_dense_index(f, total, "element segment function")?;
-            pinned.insert(f);
+        for &item in &elem.funcs {
+            if let crate::split::reloc::ParsedElemItem::Func(f) = item {
+                check_dense_index(f, total, "element segment function")?;
+                pinned.insert(f);
+            }
         }
     }
     for &f in &module.edges.ref_funcs {
