@@ -5,12 +5,109 @@ use crate::fonts::locale::Script;
 
 /// Returns the representative Fontconfig `FC_CHARSET` sample string for `script`, if known.
 pub fn script_sample(script: Script) -> Option<&'static str> {
-    let bytes = script.to_bytes();
-    SCRIPT_SAMPLES
-        .binary_search_by_key(&bytes, |&(tag, _)| tag)
-        .ok()
-        .map(|i| SCRIPT_SAMPLES[i].1)
+    let idx = SCRIPT_SAMPLE_TAGS.binary_search(&script.to_bytes()).ok()?;
+    let start = usize::from(SCRIPT_SAMPLE_OFFS[idx]);
+    let end = usize::from(SCRIPT_SAMPLE_OFFS[idx + 1]);
+    std::str::from_utf8(&SCRIPT_SAMPLE_POOL[start..end]).ok()
 }
+
+const SCRIPT_SAMPLE_COUNT: usize = SCRIPT_SAMPLES.len();
+const SCRIPT_SAMPLE_POOL_LEN: usize = total_sample_bytes();
+
+const fn total_sample_bytes() -> usize {
+    let mut sum = 0;
+    let mut i = 0;
+    while i < SCRIPT_SAMPLE_COUNT {
+        sum += SCRIPT_SAMPLES[i].1.len();
+        i += 1;
+    }
+    sum
+}
+
+const fn pack_tags() -> [[u8; 4]; SCRIPT_SAMPLE_COUNT] {
+    let mut out = [[0u8; 4]; SCRIPT_SAMPLE_COUNT];
+    let mut i = 0;
+    while i < SCRIPT_SAMPLE_COUNT {
+        let tag = SCRIPT_SAMPLES[i].0;
+        if i > 0 {
+            assert!(
+                u32::from_be_bytes(SCRIPT_SAMPLES[i - 1].0) < u32::from_be_bytes(tag),
+                "SCRIPT_SAMPLES must be strictly sorted",
+            );
+        }
+        out[i] = tag;
+        i += 1;
+    }
+    out
+}
+
+const fn pack_offs() -> [u16; SCRIPT_SAMPLE_COUNT + 1] {
+    let mut out = [0u16; SCRIPT_SAMPLE_COUNT + 1];
+    let mut pos = 0;
+    let mut i = 0;
+    while i < SCRIPT_SAMPLE_COUNT {
+        let len = SCRIPT_SAMPLES[i].1.len();
+        assert!(len > 0, "script sample must be non-empty");
+        assert!(pos <= u16::MAX as usize, "script sample pool exceeds u16::MAX");
+        out[i] = pos as u16;
+        pos += len;
+        i += 1;
+    }
+    assert!(pos == SCRIPT_SAMPLE_POOL_LEN, "script sample offset length mismatch");
+    assert!(pos <= u16::MAX as usize, "script sample pool exceeds u16::MAX");
+    out[i] = pos as u16;
+    out
+}
+
+const fn pack_pool() -> [u8; SCRIPT_SAMPLE_POOL_LEN] {
+    let mut out = [0u8; SCRIPT_SAMPLE_POOL_LEN];
+    let mut pos = 0;
+    let mut i = 0;
+    while i < SCRIPT_SAMPLE_COUNT {
+        let bytes = SCRIPT_SAMPLES[i].1.as_bytes();
+        let mut j = 0;
+        while j < bytes.len() {
+            out[pos] = bytes[j];
+            pos += 1;
+            j += 1;
+        }
+        i += 1;
+    }
+    assert!(pos == SCRIPT_SAMPLE_POOL_LEN, "script sample pool length mismatch");
+    out
+}
+
+// Relocation-free `.rodata` backing derived at compile time from `SCRIPT_SAMPLES` so production
+// binaries emit a single packed table with zero `.data.rel.ro` pointer relocations.
+static SCRIPT_SAMPLE_TAGS: [[u8; 4]; SCRIPT_SAMPLE_COUNT] = pack_tags();
+static SCRIPT_SAMPLE_OFFS: [u16; SCRIPT_SAMPLE_COUNT + 1] = pack_offs();
+static SCRIPT_SAMPLE_POOL: [u8; SCRIPT_SAMPLE_POOL_LEN] = pack_pool();
+
+const _: () = {
+    let tags = pack_tags();
+    let offs = pack_offs();
+    let pool = pack_pool();
+    let mut i = 0;
+    while i < SCRIPT_SAMPLE_COUNT {
+        let (tag, sample) = SCRIPT_SAMPLES[i];
+        assert!(u32::from_be_bytes(tags[i]) == u32::from_be_bytes(tag));
+        let start = offs[i] as usize;
+        let end = offs[i + 1] as usize;
+        let slice = pool.as_slice().split_at(end).0.split_at(start).1;
+        let Ok(decoded) = std::str::from_utf8(slice) else {
+            panic!("packed script sample is not valid UTF-8");
+        };
+        let actual = decoded.as_bytes();
+        let expected = sample.as_bytes();
+        assert!(actual.len() == expected.len());
+        let mut j = 0;
+        while j < expected.len() {
+            assert!(actual[j] == expected[j], "packed script sample byte mismatch");
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 /// Returns the preferred OpenType layout script tag for `script` when picking a fallback font.
 #[inline]
