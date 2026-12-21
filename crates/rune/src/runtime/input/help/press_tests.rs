@@ -331,7 +331,9 @@ fn touch_tap_and_forced_help_sibling_click_behave_cleanly() {
     settle_past_delay(&mut rt);
     assert_eq!(tip(&rt), None);
 
-    // Clicking "b" while "a" had .help_open(true) suppresses "b" (not "a").
+    // Clicking "b" while "a" has .help_open(true) suppresses "b" even when a frame runs between
+    // down and up (so Over::Forced(a) does not wipe out b's suppression or skip-open b via Warm).
+    let (ex, ey) = empty();
     let mut rt = setup();
     rt.update(|s, _| s.forced_a = true);
     rt.frame(0.0);
@@ -342,7 +344,49 @@ fn touch_tap_and_forced_help_sibling_click_behave_cleanly() {
         "expected Tip::Suppressed for b, got {:?}",
         rt.core().pointer.help.state,
     );
+    rt.frame(0.0);
+    assert_eq!(tip(&rt), Some("Tip A"), "forced a stays open while still held open");
+    rt.pointer_up(bx, by);
+    rt.frame(0.01);
+    assert_eq!(tip(&rt), None, "b must not skip-open within warm skip_delay when forced a closes");
+    assert!(rt.core().pointer.help.leaving.is_some(), "closing forced a must fade out");
+    assert!(
+        matches!(&rt.core().pointer.help.state, Tip::Suppressed { target } if target.path.ends_with("b")),
+        "expected Tip::Suppressed for b after forced a closes, got {:?}",
+        rt.core().pointer.help.state,
+    );
+    settle_past_delay(&mut rt);
+    assert_eq!(tip(&rt), None, "b must stay suppressed past help_delay while pointer remains");
+    rt.pointer_move(ex, ey);
+    rt.frame(0.01);
+    hover_open(&mut rt, bx, by, "Tip B");
+
+    // If forced "a" clears while "b" is still held down (captured), "b" stays suppressed; leaving
+    // "b" during a forced frame marks help_changes and clears the stashed suppression.
+    let mut rt = setup();
+    rt.update(|s, _| s.forced_a = true);
+    rt.frame(0.0);
+    rt.pointer_down(bx, by);
+    rt.frame(0.0);
+    rt.frame(0.01);
+    rt.update(|s, _| s.forced_a = false);
+    rt.frame(0.01);
+    assert_eq!(tip(&rt), None, "b stays hidden when forced a clears mid-hold");
     rt.pointer_up(bx, by);
     settle_past_delay(&mut rt);
-    assert_eq!(tip(&rt), None, "clicked b must stay suppressed after forced a closes");
+    assert_eq!(tip(&rt), None);
+
+    let mut rt = setup();
+    rt.update(|s, _| s.forced_a = true);
+    rt.frame(0.0);
+    rt.pointer_down(bx, by);
+    rt.frame(0.0);
+    assert!(!rt.core().help_changes());
+    rt.pointer_move(ex, ey);
+    assert!(rt.core().help_changes(), "leaving b under forced a must schedule a frame to clear suppression");
+    rt.frame(0.01);
+    rt.pointer_up(ex, ey);
+    rt.update(|s, _| s.forced_a = false);
+    rt.frame(0.6);
+    hover_open(&mut rt, bx, by, "Tip B");
 }

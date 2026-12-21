@@ -89,6 +89,16 @@ impl Tip {
     Forced(Target),
 }
 
+impl Over {
+    #[inline]
+    #[doc(hidden)] pub fn target(&self) -> Option<&Target> {
+        match self {
+            Over::Help(t, _) | Over::Covered(t) | Over::Focused(t) | Over::Forced(t) => Some(t),
+            Over::Away | Over::Nothing => None,
+        }
+    }
+}
+
 /// Borrowed counterpart of [`Over`] for zero-allocation tooltip change detection in `help_changes`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[doc(hidden)] pub enum OverRef<'a> {

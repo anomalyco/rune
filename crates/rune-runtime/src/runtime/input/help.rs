@@ -26,6 +26,8 @@ use machine::*;
 #[derive(Default)]
 #[doc(hidden)] pub struct HelpState {
     #[doc(hidden)] pub state: Tip,
+    /// Suppressed target carried across `Over::Forced` frames while another element holds `help_open`.
+    forced_suppressed: Option<Target>,
     /// The tooltip showing this frame: its text and box in points.
     #[doc(hidden)] pub tip: Option<(String, [f32; 4])>,
     /// Painted tooltip backgrounds this frame (leaving fade-out first, then active).
@@ -454,15 +456,25 @@ impl RuntimeCore {
     /// still fading from before goes too.
     #[doc(hidden)] pub fn dismiss_help_on_scroll(&mut self) { self.pointer.help.leaving = None; self.dismiss_help_fading(false); }
 
+    fn pointer_help_pos(&self) -> Option<(f32, f32)> {
+        let ok = !self.pointer.left() && !self.pointer.is_touch_input() && (!self.pointer.is_touch_coasting() || self.pointer.any_button_down());
+        ok.then_some(self.pointer.pos).flatten().filter(|&(x, y)| self.in_viewport(x, y))
+    }
+
+    fn suppressed_target_active(&self, target: &Target) -> bool {
+        if !self.host.popups.is_empty() { return true; }
+        if let Some((x, y)) = self.pointer_help_pos() {
+            return self.held_hover().is_some()
+                || self.help_under(x, y).is_some_and(|(i, link, _)| target.matches(self.help_target_ref(i, link)));
+        }
+        self.focused_help().is_some_and(|(i, link)| target.matches(self.help_target_ref(i, link)))
+    }
+
     fn dismiss_help_target_ref(&self) -> Option<TargetRef<'_>> {
-        let existing = self.pointer.help.state.target().map(TargetRef::from_target);
+        let existing = self.pointer.help.forced_suppressed.as_ref().or_else(|| self.pointer.help.state.target()).map(TargetRef::from_target);
         if !self.host.popups.is_empty() { return existing; }
         let mut over_nothing = false;
-        if !self.pointer.left()
-            && !self.pointer.is_touch_input()
-            && (!self.pointer.is_touch_coasting() || self.pointer.any_button_down())
-            && let Some((x, y)) = self.pointer.pos.filter(|&(x, y)| self.in_viewport(x, y))
-        {
+        if let Some((x, y)) = self.pointer_help_pos() {
             if self.held_hover().is_some() { return existing; }
             match self.help_under(x, y) {
                 Some((i, link, true)) => return Some(self.help_target_ref(i, link)),
@@ -475,7 +487,7 @@ impl RuntimeCore {
     }
 
     fn dismiss_help_fading(&mut self, fade: bool) {
-        let has_state = self.pointer.help.state.target().is_some();
+        let has_state = self.pointer.help.state.target().is_some() || self.pointer.help.forced_suppressed.is_some();
         let skip = !has_state
             && (self.pointer.native_help(self.commit.defaults.help.is_some())
                 || (!self.hit.has_help_hits() && !self.has_retained_help_hits() && !self.kbd.focus.keyboard()));
@@ -484,6 +496,7 @@ impl RuntimeCore {
             let same = matches!(&self.pointer.help.state, Tip::Suppressed { target: t } if target.is_some_and(|at| t.matches(at)));
             if !same && (has_state || target.is_some()) {
                 let target = target.map(TargetRef::into_owned);
+                self.pointer.help.forced_suppressed = None;
                 let look = self.help_look();
                 let delays = Delays { open: look.delay.unwrap_or(self.help_delay), skip: look.skip };
                 let fade_out = fade && look.fade[1] > 0.0 && !self.reduced_motion;
@@ -531,7 +544,8 @@ impl RuntimeCore {
         }
         let tip_matches = |at: TargetRef<'_>| tip.target().is_some_and(|t| t.matches(at));
         match self.help_over_ref().0 {
-            OverRef::Forced(at) => !matches!(tip, Tip::Open { target, .. } if target.matches(at)),
+            OverRef::Forced(at) => !matches!(tip, Tip::Open { target, .. } if target.matches(at))
+                || self.pointer.help.forced_suppressed.as_ref().is_some_and(|b| !self.suppressed_target_active(b)),
             OverRef::Focused(at) => !tip_matches(at),
             OverRef::Help(at, pos) => match tip {
                 Tip::Waiting { target, at: wait_at, .. } if target.matches(at) => {
@@ -573,15 +587,9 @@ impl RuntimeCore {
     fn pointer_help_over_ref(&self) -> (OverRef<'_>, Option<usize>) {
         // A menu is up or about to open and has the pointer: the element it came from keeps
         // its tooltip hidden.
+        let active = || self.pointer.help.forced_suppressed.as_ref().or_else(|| self.pointer.help.state.target());
         if !self.host.popups.is_empty() {
-            return (
-                self.pointer
-                    .help
-                    .state
-                    .target()
-                    .map_or(OverRef::Away, |t| OverRef::Covered(TargetRef::from_target(t))),
-                None,
-            );
+            return (active().map_or(OverRef::Away, |t| OverRef::Covered(TargetRef::from_target(t))), None);
         }
         if !self.pointer.hovers() {
             return (OverRef::Away, None);
@@ -592,24 +600,17 @@ impl RuntimeCore {
         // While moving layout holds hover, the tooltip keeps its element, and nothing sliding
         // under the pointer starts a wait.
         if self.held_hover().is_some() {
-            let kept = self
-                .pointer
-                .help
-                .state
-                .target()
-                .and_then(|t| Some((self.hover_live(&t.path)?, t.link)));
-            return kept.map_or((OverRef::Nothing, None), |(i, k)| {
-                (OverRef::Help(self.help_target_ref(i, k), (x, y)), Some(i))
-            });
+            let kept = active().and_then(|t| Some((self.hover_live(&t.path)?, t.link)));
+            return kept.map_or((OverRef::Nothing, None), |(i, k)| (OverRef::Help(self.help_target_ref(i, k), (x, y)), Some(i)));
         }
         let Some((i, link, reaches)) = self.help_under(x, y) else {
             return (OverRef::Nothing, None);
         };
         let at = self.help_target_ref(i, link);
         // A press holds the pointer: a drag across other elements starts no tooltip.
-        if self.pointer.captured()
-            && !self.pointer.help.state.target().is_some_and(|t| t.matches(at))
-        {
+        let keep = self.pointer.help.state.target().is_some_and(|t| t.matches(at))
+            || self.pointer.help.forced_suppressed.as_ref().is_some_and(|t| t.matches(at));
+        if self.pointer.captured() && !keep {
             return (OverRef::Nothing, None);
         }
         if reaches {
@@ -677,6 +678,7 @@ impl RuntimeCore {
             self.pointer.help.regions = regions;
             self.pointer.help.tip = None;
             self.pointer.help.state = Tip::Idle;
+            self.pointer.help.forced_suppressed = None;
             self.pointer.help.drawn = None;
             self.pointer.help.leaving = None;
             self.pointer.help.instances_end = self.instances.len();
@@ -685,13 +687,21 @@ impl RuntimeCore {
         let (over_ref, under) = self.help_over_ref();
         let over = over_ref.into_owned();
         let look = self.help_look();
-        let over_link = match &over {
-            Over::Help(t, _) | Over::Covered(t) | Over::Focused(t) | Over::Forced(t) => t.link,
-            Over::Away | Over::Nothing => None,
-        };
-        let delays = self.help_delays(under, over_link, &look);
+        let delays = self.help_delays(under, over.target().and_then(|t| t.link), &look);
         let fade_out = look.fade[1] > 0.0 && !self.reduced_motion;
-        self.pointer.step_help(Event::Frame { over, now: self.clock }, delays, self.clock, fade_out);
+        let stashed = self.pointer.help.forced_suppressed.take().or_else(|| match &self.pointer.help.state {
+            Tip::Suppressed { target } if matches!(over, Over::Forced(_)) => Some(target.clone()),
+            _ => None,
+        });
+        let event = match (&over, stashed) {
+            (Over::Forced(a), Some(b)) => {
+                if b != *a && self.suppressed_target_active(&b) { self.pointer.help.forced_suppressed = Some(b); }
+                Event::Frame { over, now: self.clock }
+            }
+            (Over::Help(t, _) | Over::Covered(t) | Over::Focused(t), Some(b)) if *t == b => Event::Dismiss(Some(b)),
+            _ => Event::Frame { over, now: self.clock },
+        };
+        self.pointer.step_help(event, delays, self.clock, fade_out);
         let prev_tip = self.pointer.help.tip.take();
         let motion = !self.reduced_motion;
         // The closed tooltip fades out first, under the next one.
