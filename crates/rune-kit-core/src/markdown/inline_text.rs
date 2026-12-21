@@ -41,10 +41,17 @@ pub struct InlineTextCtx<'a> {
     spans: &'a [(u32, u32, Style)],
     links: &'a [(usize, usize, String)],
     images: &'a [(u32, u32)],
+    spans_disjoint: bool,
+    images_disjoint: bool,
     list_depth: u32,
     quoted: bool,
     streaming: bool,
     selectable: bool,
+}
+
+#[inline]
+fn is_excluded_style(st: Style) -> bool {
+    matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math)
 }
 
 impl<'a> InlineTextCtx<'a> {
@@ -124,7 +131,7 @@ impl<'a> InlineTextCtx<'a> {
         let mut excluded: Vec<(usize, usize)> = self
             .spans
             .iter()
-            .filter(|(_, _, st)| matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math))
+            .filter(|(_, _, st)| is_excluded_style(*st))
             .map(|&(a, b, _)| (a as usize, b as usize))
             .chain(self.links.iter().map(|&(a, b, _)| (a, b)))
             .chain(self.images.iter().map(|&(a, b)| (a as usize, b as usize)))
@@ -160,21 +167,30 @@ impl<'a> InlineTextCtx<'a> {
             || range.end > self.text.len()
             || !self.text.is_char_boundary(range.start)
             || !self.text.is_char_boundary(range.end)
+            || super::links::links_overlap(self.links, range.start, range.end)
         {
             return false;
         }
-        let overlaps = |a: usize, b: usize| {
-            if range.start == range.end {
-                a < range.start && range.start < b
-            } else {
-                a < range.end && range.start < b
-            }
+        let img_hit = if self.images_disjoint {
+            let i = self.images.partition_point(|&(a, _)| (a as usize) < range.end);
+            i > 0 && range.start < self.images[i - 1].1 as usize
+        } else {
+            self.images.iter().any(|&(a, b)| (a as usize) < range.end && range.start < b as usize)
         };
-        !self.spans.iter().any(|&(a, b, st)| {
-            matches!(st, Style::Code | Style::CodePad | Style::Link | Style::Math)
-                && overlaps(a as usize, b as usize)
-        }) && !self.links.iter().any(|&(a, b, _)| overlaps(a, b))
-            && !self.images.iter().any(|&(a, b)| overlaps(a as usize, b as usize))
+        if img_hit { return false; }
+        if !self.spans_disjoint {
+            return !self.spans.iter().any(|&(a, b, st)| {
+                is_excluded_style(st) && (a as usize) < range.end && range.start < b as usize
+            });
+        }
+        let mut i = self.spans.partition_point(|&(a, _, _)| (a as usize) < range.end);
+        while i > 0 {
+            i -= 1;
+            let (_, b, st) = self.spans[i];
+            if range.start >= b as usize { break; }
+            if is_excluded_style(st) { return false; }
+        }
+        true
     }
 }
 
@@ -504,30 +520,32 @@ fn resolve_decorations(
         .filter(|th| valid_nonempty_range(text, th.start as usize, th.end as usize))
         .collect();
 
+    let shortcuts_sorted = !raw.boxes.is_empty()
+        && shortcuts.iter().all(|h| { let r = h.full_range(); r.start <= r.end })
+        && shortcuts.windows(2).all(|w| w[0].full_range().end <= w[1].full_range().start);
+    let hits_shortcut = |start: usize, end: usize| {
+        if shortcuts.is_empty() { return false; }
+        if shortcuts_sorted {
+            let i = shortcuts.partition_point(|h| h.full_range().end <= start);
+            shortcuts.get(i).is_some_and(|h| h.full_range().start < end)
+        } else {
+            shortcuts.iter().any(|h| { let full = h.full_range(); full.start < end && start < full.end })
+        }
+    };
+
     let mut replaces = Vec::new();
     let mut inserts = Vec::new();
     for (idx, mut item) in raw.boxes.into_iter().enumerate() {
         item.order = idx as u32;
         match &item.placement {
             InlineBoxPlacement::Replace(r) => {
-                if valid_nonempty_range(text, r.start, r.end)
-                    && !shortcuts.iter().any(|h| {
-                        let full = h.full_range();
-                        full.start < r.end && r.start < full.end
-                    })
-                {
+                if valid_nonempty_range(text, r.start, r.end) && !hits_shortcut(r.start, r.end) {
                     replaces.push(item);
                 }
             }
             InlineBoxPlacement::At(at) => {
                 let at = *at;
-                if at <= text.len()
-                    && text.is_char_boundary(at)
-                    && !shortcuts.iter().any(|h| {
-                        let full = h.full_range();
-                        full.start < at && at < full.end
-                    })
-                {
+                if at <= text.len() && text.is_char_boundary(at) && !hits_shortcut(at, at) {
                     inserts.push(item);
                 }
             }
@@ -535,25 +553,21 @@ fn resolve_decorations(
     }
 
     rune_core::sort::small_sort_unstable_by(&mut replaces, |a, b| (a.anchor_offset(), a.order) < (b.anchor_offset(), b.order));
-    let mut accepted_replaces: Vec<InlineBoxItem> = Vec::with_capacity(replaces.len());
-    let mut accepted_ranges: Vec<Range<usize>> = Vec::with_capacity(replaces.len());
+    let mut boxes: Vec<InlineBoxItem> = Vec::with_capacity(replaces.len());
     let mut last_end = 0usize;
     for item in replaces {
         let InlineBoxPlacement::Replace(r) = &item.placement else { continue };
-        if r.start < last_end {
-            continue;
-        }
+        if r.start < last_end { continue; }
         last_end = r.end;
-        accepted_ranges.push(r.clone());
-        accepted_replaces.push(item);
+        boxes.push(item);
     }
 
-    let mut boxes = accepted_replaces;
+    let replace_count = boxes.len();
     for item in inserts {
         let InlineBoxPlacement::At(at) = item.placement else { continue };
-        if accepted_ranges.iter().any(|r| r.start < at && at < r.end) {
-            continue;
-        }
+        let i = boxes[..replace_count]
+            .partition_point(|b| matches!(&b.placement, InlineBoxPlacement::Replace(r) if r.end <= at));
+        if i < replace_count && boxes[i].anchor_offset() < at { continue; }
         boxes.push(item);
     }
     rune_core::sort::small_sort_unstable_by(&mut boxes, |a, b| {
@@ -597,6 +611,10 @@ impl Renderer<'_> {
     ) -> Option<ResolvedInlineDecorations> {
         let wire = self.inline_text.as_ref()?;
         let flow = self.flow.get();
+        let spans_disjoint = resolved.spans.iter().all(|&(a, b, _)| a <= b)
+            && resolved.spans.windows(2).all(|w| w[0].1 <= w[1].0);
+        let images_disjoint = images.iter().all(|&(a, b)| a <= b)
+            && images.windows(2).all(|w| w[0].1 <= w[1].0);
         let ctx = InlineTextCtx {
             kind,
             font,
@@ -606,6 +624,8 @@ impl Renderer<'_> {
             spans: &resolved.spans,
             links: &resolved.links,
             images,
+            spans_disjoint,
+            images_disjoint,
             list_depth: flow.lists,
             quoted: flow.quoted,
             streaming: self.streaming,
