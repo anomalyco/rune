@@ -836,4 +836,54 @@ fn seed_and_unseed_order_behind_all_queued_physical_events() {
         rt.state,
         [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft))]
     );
+    rt.state.clear();
+
+    // 6. Overlapping seats both hold AltLeft: seat A releases -> re-seed keeps AltLeft held
+    //    behind A's release -> A's merged Modifiers(alt) does not drop it -> seat B's release
+    //    fires a second non-inferred release (both within a single frame batch and across frames).
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.frame(0.0);
+    assert!(rt.state.is_empty());
+
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.physical_input(PhysicalInput::Modifiers(none));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft)),
+            (Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft)),
+        ]
+    );
+    assert!(!rt.core().kbd.modifier_keys.has_held());
+    rt.state.clear();
+
+    // 7. Same overlapping-seat flow split across frames (A releases on frame 1, B on frame 2).
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.frame(0.0);
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.seed_held_modifiers(&[(PhysicalKeyCode::AltLeft, None)]);
+    rt.physical_input(PhysicalInput::Modifiers(alt));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft))]
+    );
+    assert!(rt.core().kbd.modifier_keys.has_held());
+    rt.state.clear();
+
+    rt.physical_input(key_ev(PhysicalKeyCode::AltLeft, false, alt));
+    rt.physical_input(PhysicalInput::Modifiers(none));
+    rt.frame(0.0);
+    assert_eq!(
+        rt.state,
+        [(Key::Modifier { modifier: Modifier::AltLeft, pressed: false }, none, false, Some(PhysicalKeyCode::AltLeft))]
+    );
+    assert!(!rt.core().kbd.modifier_keys.has_held());
 }

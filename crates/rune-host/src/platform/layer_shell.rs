@@ -133,7 +133,12 @@ impl CloseSyncState {
     /// Modifier keys from `wl_keyboard.enter` already emitted via [`Input::EnteredKeys`] for
     /// this seat, kept until a live key event on this seat or focus loss clears them.
     #[doc(hidden)] pub seeded_entered: Vec<(u32, rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)>,
+    /// Modifier keys physically pressed on this seat while focused, kept until released or focus
+    /// loss so sibling seats do not clear or drop live modifier holds.
+    #[doc(hidden)] pub pressed_modifiers: Vec<(u32, rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)>,
 }
+
+pub(super) type SeededKey = (u32, rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>);
 
 #[derive(Default)]
 #[doc(hidden)] pub struct State {
@@ -278,6 +283,7 @@ impl State {
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
             kb.pending_entered_keys.clear();
             kb.seeded_entered.clear();
+            kb.pressed_modifiers.clear();
         }
     }
 
@@ -286,6 +292,7 @@ impl State {
             repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
             kb.pending_entered_keys.clear();
             kb.seeded_entered.clear();
+            kb.pressed_modifiers.clear();
         }
     }
 
@@ -412,42 +419,34 @@ impl State {
         let mods = self.seat_xkb_mods(Some(seat)).map_or_else(crate::Mods::default, |(m, _)| m);
         self.step_pointer_for(seat, pointer::Event::Frame { mods, framed });
     }
-    pub(super) fn take_seat_seeded(
-        &mut self,
-        seat: u32,
-    ) -> Vec<(u32, rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)> {
-        self.keyboards
-            .get_mut(&seat)
-            .map_or_else(Vec::new, |kb| std::mem::take(&mut kb.seeded_entered))
+    pub(super) fn take_seat_modifiers(&mut self, seat: u32) -> (Vec<SeededKey>, Vec<SeededKey>) {
+        self.keyboards.get_mut(&seat).map_or_else(
+            || (Vec::new(), Vec::new()),
+            |kb| (std::mem::take(&mut kb.seeded_entered), std::mem::take(&mut kb.pressed_modifiers)),
+        )
     }
 
     /// Emits `Input::ClearEnteredKeys` for modifiers drained from a leaving/re-entered seat that
-    /// no other currently focused seat still holds as seeded, while the surface stays focused.
-    pub(super) fn emit_clear_entered(
-        &mut self,
-        drained: Vec<(u32, rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)>,
-    ) {
+    /// no remaining focused seat still holds (seeded or live-pressed). Returns `true` if emitted.
+    pub(super) fn emit_clear_entered(&mut self, drained: Vec<SeededKey>) -> bool {
         if drained.is_empty() || !self.keyboard_focus.focused() || self.focused_seats.is_empty() {
-            return;
+            return false;
         }
         use rune_runtime::runtime::input::modifier_keys::modifier;
         let to_clear: Vec<_> = drained
             .into_iter()
             .filter_map(|(_, code, logical)| {
                 let target = modifier(code, logical)?;
-                let held_elsewhere = self.focused_seats.iter().any(|&other| {
-                    self.keyboards.get(&other).is_some_and(|kb| {
-                        kb.seeded_entered
-                            .iter()
-                            .any(|&(_, oc, ol)| modifier(oc, ol) == Some(target))
-                    })
-                });
-                (!held_elsewhere).then_some((code, logical))
+                self.focused_modifier_holder(None, target)
+                    .is_none()
+                    .then_some((code, logical))
             })
             .collect();
-        if !to_clear.is_empty() {
-            self.input.push(Input::ClearEnteredKeys(to_clear));
+        if to_clear.is_empty() {
+            return false;
         }
+        self.input.push(Input::ClearEnteredKeys(to_clear));
+        true
     }
 
     pub(super) fn translate_entered_keys(
@@ -477,13 +476,19 @@ impl State {
         (entered, seeded)
     }
 
-    fn emit_key(&mut self, seat: u32, key: u32, pressed: bool, repeat: bool) {
+    fn emit_key(
+        &mut self,
+        seat: u32,
+        key: u32,
+        pressed: bool,
+        repeat: bool,
+    ) -> Option<(rune_el::shortcuts::PhysicalKeyCode, Option<crate::Modifier>)> {
         use winit::platform::scancode::PhysicalKeyExtScancode;
         // A wire key that overflows XKB's offset (`u32::MAX - 7..=u32::MAX`) is dropped here, so
         // nothing below can wrap onto keycode 7 or panic on the addition.
-        let Some(keycode) = keyboard::xkb_keycode(key) else { return };
-        let Some(kb) = self.keyboards.get(&seat) else { return };
-        let Some(xkb) = &kb.xkb else { return };
+        let keycode = keyboard::xkb_keycode(key)?;
+        let kb = self.keyboards.get(&seat)?;
+        let xkb = kb.xkb.as_ref()?;
         let masks = kb.xkb_mod_masks;
         let physical = match rune_el::shortcuts::PhysicalKeyCode::from_scancode(key) {
             winit::keyboard::PhysicalKey::Code(code) => Some(code),
@@ -500,12 +505,16 @@ impl State {
                 fallback,
                 logical_modifier,
             ));
-        } else if let Some(key) = fallback {
-            self.input.push(match (pressed, repeat) {
-                (true, true) => Input::KeyRepeat(key),
-                (true, false) => Input::Key(key),
-                (false, _) => Input::KeyUp(key),
-            });
+            Some((code, logical_modifier))
+        } else {
+            if let Some(key) = fallback {
+                self.input.push(match (pressed, repeat) {
+                    (true, true) => Input::KeyRepeat(key),
+                    (true, false) => Input::Key(key),
+                    (false, _) => Input::KeyUp(key),
+                });
+            }
+            None
         }
     }
 

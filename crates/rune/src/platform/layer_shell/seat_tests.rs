@@ -833,6 +833,89 @@ fn multi_seat_seeded_modifiers_clear_only_on_unreleased_seat_exit() -> std::io::
     let left_shared = ov.dispatch().input;
     assert!(left_shared.iter().all(|e| !matches!(e, Input::ClearEnteredKeys(_) | Input::Focus(false))));
 
+    // 4. Seat A physically presses AltLeft, seat B enters holding AltLeft and leaves while A stays
+    //    focused: must NOT emit ClearEnteredKeys, and seat A's subsequent release still emits.
+    send_leave(&mut tx, kbd_a, 11, surf)?;
+    send_enter(&mut tx, kbd_a, 12, surf, &[])?;
+    send_key(&mut tx, kbd_a, 13, 20, 56, 1)?;
+    send_enter(&mut tx, kbd_b, 14, surf, &[56])?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+    send_leave(&mut tx, kbd_b, 15, surf)?;
+    host_read_once(&host);
+    let left_while_a_live = ov.dispatch().input;
+    assert!(left_while_a_live.iter().all(|e| !matches!(e, Input::ClearEnteredKeys(_) | Input::Focus(false))));
+    send_key(&mut tx, kbd_a, 16, 21, 56, 0)?;
+    host_read_once(&host);
+    let a_rel = ov.dispatch().input;
+    if has_xkb {
+        assert!(a_rel.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+        )));
+    }
+
+    // 5. Overlapping seeded seats: A and B both enter holding AltLeft (A enters second so A is
+    //    keyboard_seat). A releases AltLeft + sends modifiers(0) -> emits re-seed EnteredKeys and
+    //    keeps merged Modifiers.alt == true while B still holds AltLeft. Then B releases AltLeft ->
+    //    emits B's release with NO re-seed.
+    let send_mods = |tx: &mut UnixStream, kbd_id, serial, depressed| {
+        let mut payload = Vec::new();
+        for w in [serial, depressed, 0, 0, 0] { push_u32(&mut payload, w); }
+        send_msg(tx, kbd_id, 4, &payload)
+    };
+    send_leave(&mut tx, kbd_a, 17, surf)?;
+    send_enter(&mut tx, kbd_b, 18, surf, &[56])?;
+    send_mods(&mut tx, kbd_b, 19, 8)?;
+    send_enter(&mut tx, kbd_a, 20, surf, &[56])?;
+    send_mods(&mut tx, kbd_a, 21, 8)?;
+    host_read_once(&host);
+    drop(ov.dispatch());
+
+    send_key(&mut tx, kbd_a, 22, 30, 56, 0)?;
+    send_mods(&mut tx, kbd_a, 23, 0)?;
+    host_read_once(&host);
+    let after_a_rel = ov.dispatch().input;
+    if has_xkb {
+        let rel_idx = after_a_rel
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::Physical(crate::PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+            ))
+            .expect("seat A AltLeft release");
+        let reseed_idx = after_a_rel
+            .iter()
+            .position(|e| matches!(
+                e,
+                Input::EnteredKeys(keys) if keys.as_slice() == [(PhysicalKeyCode::AltLeft, None)]
+            ))
+            .expect("re-seed AltLeft for seat B");
+        assert!(rel_idx < reseed_idx, "re-seed must follow seat A release");
+        assert!(
+            after_a_rel
+                .iter()
+                .all(|e| !matches!(e, Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if !m.alt)),
+            "merged Modifiers must keep alt true while seat B still holds AltLeft"
+        );
+    }
+
+    send_key(&mut tx, kbd_b, 24, 31, 56, 0)?;
+    send_mods(&mut tx, kbd_b, 25, 0)?;
+    host_read_once(&host);
+    let after_b_rel = ov.dispatch().input;
+    if has_xkb {
+        assert!(after_b_rel.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Key { key: PhysicalKeyCode::AltLeft, pressed: false, .. }, ..)
+        )));
+        assert!(after_b_rel.iter().all(|e| !matches!(e, Input::EnteredKeys(_))));
+        assert!(after_b_rel.iter().any(|e| matches!(
+            e,
+            Input::Physical(crate::PhysicalInput::Modifiers(m), ..) if !m.alt
+        )));
+    }
+
     drop(ov);
     drop(host);
     drop(tx);
