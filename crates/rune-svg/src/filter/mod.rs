@@ -250,13 +250,9 @@ impl<'a> FilterExecState<'a> {
                         let blurred = blur::gaussian_blur(&lin, sx, sy, budget);
                         drop(lin);
                         budget.release_bytes(plane);
-                        let blurred = blurred?;
-                        let srgb = charge_and_make(budget, plane, || {
-                            ops::linear_to_srgb_pixmap(&blurred)
-                        });
-                        drop(blurred);
-                        budget.release_bytes(plane);
-                        srgb?
+                        let mut blurred = blurred?;
+                        ops::linear_to_srgb_in_place(&mut blurred);
+                        blurred
                     } else {
                         blur::gaussian_blur(inp_ref, sx, sy, budget)?
                     };

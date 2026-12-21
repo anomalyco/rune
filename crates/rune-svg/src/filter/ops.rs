@@ -173,6 +173,7 @@ pub(super) fn srgb_to_linear_in_place(pm: &mut Pixmap) {
 }
 
 /// Converts a premultiplied linear-RGB pixmap back to premultiplied sRGB.
+#[cfg(test)]
 pub(crate) fn linear_to_srgb_pixmap(pm: &Pixmap) -> Result<Pixmap, SvgError> {
     map_premul_pixmap(pm, lin_to_srgb_opaque(), lin_to_srgb_premul, lin_to_srgb_channel)
 }
