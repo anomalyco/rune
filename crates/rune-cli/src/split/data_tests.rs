@@ -5,7 +5,9 @@ use std::sync::Arc;
 use wasmparser::{ElementItems, ElementKind, Operator, Parser, Payload, TypeRef, Validator};
 
 use crate::split::abi::{MAIN_IMPORT_MODULE, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION};
-use crate::split::data::{coalesce_data_segments, collect_indexed_data_segments, write_data_section};
+use crate::split::data::{
+    coalesce_data_segments, collect_indexed_data_segments, write_data_section, write_element_section,
+};
 use crate::split::dense::{DenseBitSet, DenseMap};
 use crate::split::graph::{Owner, build_split_plan};
 use crate::split::names::DenseNames;
@@ -529,4 +531,64 @@ fn imported_table_emits_explicit_ref_null_overwrites_and_local_table_omits_them(
     assert!(loc_plan.main.import_table.is_none() && loc_plan.main.null_elements.is_empty());
     let loc_out = split_wasm_bytes(&loc_wasm, false).expect("split local table");
     assert_eq!(read_elems(&loc_out.files["main.wasm"]), (vec![2, 4], vec![]));
+}
+#[test]
+fn element_section_encodes_high_bit_slot_as_signed_i32_and_init_table_emits_nulls() {
+    let mut wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut wasm);
+    write_section(3, &[0x01, 0x00], &mut wasm);
+    write_section(4, &[0x01, 0x70, 0x00, 0x01], &mut wasm);
+    let mut sec = Vec::new();
+    let elem_start = wasm.len();
+    write_element_section(&[(0x8000_0000, 0)], &DenseBitSet::new(), &[0x8000_0000], &mut sec, &mut wasm);
+    let elem_bytes = wasm[elem_start..].to_vec();
+    write_section(10, &[0x01, 0x02, 0x00, 0x0B], &mut wasm);
+    Validator::new().validate_all(&wasm).expect("valid high-bit element offset wasm");
+    assert!(elem_bytes.windows(7).any(|w| w == [0x00, 0x41, 0x80, 0x80, 0x80, 0x80, 0x78]), "{elem_bytes:02x?}");
+    assert!(elem_bytes.windows(7).any(|w| w == [0x04, 0x41, 0x80, 0x80, 0x80, 0x80, 0x78]), "{elem_bytes:02x?}");
+
+    // Locally defined Table(0) with explicit `ref.func 0` initializer must keep `ref.null` overwrites.
+    let mut init_wasm = vec![0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    write_section(1, &[0x01, 0x60, 0x00, 0x00], &mut init_wasm); // ord 0
+    write_section(3, &[0x02, 0x00, 0x00], &mut init_wasm); // ord 1: 0 aaa_main, 1 split_alpha
+    write_section(4, &[0x01, 0x40, 0x00, 0x70, 0x00, 0x02, 0xD2, 0x00, 0x0B], &mut init_wasm); // ord 2
+    let mut exp = vec![0x01];
+    write_str("aaa_main", &mut exp);
+    exp.extend_from_slice(&[0x00, 0x00]);
+    write_section(7, &exp, &mut init_wasm); // ord 3
+    // ord 4: active 0x04 @0: [ref.null func, ref.func 0]
+    write_section(9, &[0x01, 0x04, 0x41, 0x00, 0x0B, 0x02, 0xD0, 0x70, 0x0B, 0xD2, 0x00, 0x0B], &mut init_wasm);
+    write_section(10, &[0x02, 0x02, 0x00, 0x0B, 0x02, 0x00, 0x0B], &mut init_wasm); // ord 5
+    let mut symtab = vec![2];
+    push_sym_fn(&mut symtab, 0, 0, "aaa_main");
+    push_sym_fn(&mut symtab, 0, 1, "split_alpha");
+    push_link_sec(&mut init_wasm, &symtab);
+    write_custom_section("reloc.CODE", &encode_reloc_sec(5, &[]), &mut init_wasm);
+    write_custom_section(SPLIT_POINTS_SECTION, b"split_alpha\talpha\n", &mut init_wasm);
+    Validator::new().validate_all(&init_wasm).expect("valid init-table fixture");
+
+    let plan = build_split_plan(&parse_wasm_module(&init_wasm).unwrap()).unwrap();
+    assert!(plan.main.import_table.is_none() && plan.main.define_table.as_ref().is_some_and(|t| t.init_expr.is_some()));
+    assert_eq!(plan.main.null_elements, vec![0]);
+    assert!(plan.chunks[0].null_elements.is_empty());
+    let out = split_wasm_bytes(&init_wasm, false).expect("split init-table");
+    let main = &out.files["main.wasm"];
+    Validator::new().validate_all(main).expect("valid emitted init-table main");
+    let (mut has_init, mut null_runs) = (false, Vec::new());
+    for p in Parser::new(0).parse_all(main) {
+        match p.expect("parse") {
+            Payload::TableSection(r) => for t in r {
+                has_init |= matches!(t.unwrap().init, wasmparser::TableInit::Expr(_));
+            },
+            Payload::ElementSection(r) => for e in r {
+                let e = e.expect("elem");
+                if let (ElementKind::Active { offset_expr, .. }, ElementItems::Expressions(_, ex)) = (e.kind, e.items) {
+                    let base = match offset_expr.get_operators_reader().read().unwrap() { Operator::I32Const { value } => value as u32, _ => unreachable!() };
+                    null_runs.push((base, ex.count()));
+                }
+            },
+            _ => {}
+        }
+    }
+    assert!(has_init && null_runs == vec![(0, 1)], "has_init={has_init} null_runs={null_runs:?}");
 }

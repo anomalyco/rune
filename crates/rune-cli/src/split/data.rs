@@ -362,7 +362,7 @@ fn range_is_empty(spans: &[(u32, u32)], start: u32, end: u32) -> bool {
 }
 /// Emits Section 9 (Element) with contiguous active `Table(0)` function runs, an optional
 /// declarative segment for surviving `ref.func` targets, and explicit `ref.null func` runs
-/// when overwriting slots of an imported `Table(0)`.
+/// when overwriting slots of an imported or explicitly initialized `Table(0)`.
 pub(super) fn write_element_section(
     mapped_active: &[(u32, u32)],
     declared: &DenseBitSet,
@@ -379,7 +379,7 @@ pub(super) fn write_element_section(
     write_uleb128_u32((runs.len() + usize::from(!declared.is_empty()) + null_runs.len()) as u32, sec);
     for (start_slot, range) in runs {
         sec.extend_from_slice(&[0x00, 0x41]);
-        write_sleb128_i64(start_slot as i64, sec);
+        write_sleb128_i64(start_slot as i32 as i64, sec);
         sec.push(0x0B);
         write_uleb128_u32(range.len() as u32, sec);
         for &(_, mapped) in &mapped_active[range] {
@@ -395,7 +395,7 @@ pub(super) fn write_element_section(
     }
     for (start_slot, len) in null_runs {
         sec.extend_from_slice(&[0x04, 0x41]);
-        write_sleb128_i64(start_slot as i64, sec);
+        write_sleb128_i64(start_slot as i32 as i64, sec);
         sec.push(0x0B);
         write_uleb128_u32(len, sec);
         for _ in 0..len {
@@ -409,7 +409,7 @@ fn coalesce_element_runs(entries: &[(u32, u32)]) -> Vec<(u32, Range<usize>)> {
     let mut runs: Vec<(u32, Range<usize>)> = Vec::new();
     for (idx, &(slot, _)) in entries.iter().enumerate() {
         if let Some((start, range)) = runs.last_mut()
-            && *start + range.len() as u32 == slot
+            && start.checked_add(range.len() as u32) == Some(slot)
         {
             range.end = idx + 1;
             continue;

@@ -458,7 +458,7 @@ pub(super) fn build_main_plan(
         manifest_imports.insert(m.clone());
     }
 
-    let null_elements = if import_table.is_some() {
+    let null_elements = if import_table.is_some() || define_table.as_ref().is_some_and(|t| t.init_expr.is_some()) {
         existing_slots.null_slots.iter().copied().collect()
     } else {
         Vec::new()
