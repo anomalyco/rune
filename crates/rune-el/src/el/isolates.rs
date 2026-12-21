@@ -1000,7 +1000,7 @@ mod tests {
             .isolate(3..6, Direction::Rtl)
             .isolate(6..9, Direction::Auto)
             .isolate(2..2, Direction::Ltr)
-            .isolate(5..3, Direction::Ltr)
+            .isolate(std::ops::Range { start: 5, end: 3 }, Direction::Ltr)
             .isolate(0..99, Direction::Ltr);
         el.text.as_mut().unwrap().key_shape(1.0);
         let keyed = el.text.as_deref().unwrap().shape();

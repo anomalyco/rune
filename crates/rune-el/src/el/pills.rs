@@ -839,4 +839,10 @@ mod tests {
         assert_eq!(ranges, [(0, 2, None), (3, 5, Some(RED)), (6, 8, None)]);
         assert_eq!(spec.shape(), keyed);
     }
+
+    #[test]
+    fn inline_icon_color_does_not_tint_spans_after_plain_pill() {
+        let el = text("aa bb").inline_icon(0, InlineIcon::glyph(&ICON).color(RED)).pill(3..5, PillStyle::new());
+        assert!(el.text.as_deref().unwrap().spans.is_empty());
+    }
 }
