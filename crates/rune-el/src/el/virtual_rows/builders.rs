@@ -597,7 +597,7 @@ impl El {
     /// the view runs again in that frame), or `false` when it only updated bookkeeping (so
     /// scrolling or rekeying when the view's output does not depend on the range skips an extra
     /// view run and frame).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_visible_rows<S: 'static>(
         mut self,
         f: impl Fn(&mut S, std::ops::Range<usize>) -> bool + 'static,
@@ -617,7 +617,7 @@ impl El {
     /// Reports `0..0` when no row fits completely inside the inset viewport. Delivery timing and
     /// return-value semantics match [`El::on_visible_rows`]: return `true` when `f` changed state
     /// the view reads, or `false` when it only updated bookkeeping (such as marking rows seen).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_fully_visible_rows<S: 'static>(
         mut self,
         f: impl Fn(&mut S, std::ops::Range<usize>) -> bool + 'static,
@@ -636,7 +636,7 @@ impl El {
     /// Delivery timing and return-value semantics match [`El::on_visible_rows`]: fires only when
     /// either range changes; return `true` when `f` changed state the view reads, or `false` for
     /// bookkeeping only.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     pub fn on_visible_rows_detail<S: 'static>(
         mut self,
         f: impl Fn(&mut S, crate::el::VisibleRows) -> bool + 'static,

@@ -116,7 +116,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? handlers_tracked($site:ident)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[track_caller] #[inline(never)]
+        $(#[$m])* #[cfg_attr(debug_assertions, track_caller)] #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             self.handlers.$slot = Some($p.0);
@@ -165,7 +165,7 @@ macro_rules! el_handler_setters {
         }
     };
     (@one $(#[$m:meta])* [$(@ $iso:ident)? chain_handlers_tracked($site:ident, $cf:path)] $f:ident ($p:ident : $H:ty) => $slot:ident) => {
-        $(#[$m])* #[track_caller] #[inline(never)]
+        $(#[$m])* #[cfg_attr(debug_assertions, track_caller)] #[inline(never)]
         pub fn $f(mut self, $p: $H) -> Self {
             $(crate::el::handlers::setters::el_handler_setters!(@mark $iso);)?
             let h = &mut *self.handlers;
