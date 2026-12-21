@@ -898,3 +898,100 @@ fn settled_scroll_offset_half_pixel_tie_matches_pixel_snap_round() {
         );
     }
 }
+
+#[test]
+fn incremental_scene_index_matches_ops_and_clear_shrinks_registries() {
+    let vp = PresentRect::new(0.0, 0.0, 400.0, 400.0);
+    let (tg, sf, dv) = (
+        TargetGeneration(1),
+        SurfaceGeneration(1),
+        DeviceGeneration(1),
+    );
+    let make = |id| {
+        let hit = HitRegion::new(TargetId(id), tg, vp).with_stationary(true);
+        RetainedLayerDesc::new(RetainedLayerId(id), tg, vp, vp).with_hit_region(hit)
+    };
+    let mut s = CommittedScene::new(vp, 1.0, SnapPolicy::Unsnapped, 0.0);
+    let (mut f, mut rel) = (FenceTracker::default(), Vec::new());
+    let ins = |id, index| StructuralOp::Insert {
+        layer: Box::new(make(id)),
+        index,
+    };
+    let reo = |id, new_index| StructuralOp::Reorder {
+        id: RetainedLayerId(id),
+        new_index,
+    };
+    let rem = |id| StructuralOp::Remove {
+        id: RetainedLayerId(id),
+    };
+    let dirty = |id, c| StructuralOp::MarkContentDirty {
+        id: RetainedLayerId(id),
+        content_id: Some(c),
+    };
+    let steps: [(StructuralOp, &[u64], &[u64]); 16] = [
+        (ins(1, None), &[1], &[]),
+        (ins(2, None), &[1, 2], &[]),
+        (ins(3, Some(1)), &[1, 3, 2], &[]),
+        (ins(4, Some(0)), &[4, 1, 3, 2], &[]),
+        (ins(5, Some(99)), &[4, 1, 3, 2, 5], &[]),
+        (ins(1, Some(1)), &[4, 1, 3, 2, 5], &[]),
+        (ins(2, Some(0)), &[2, 4, 1, 3, 5], &[]),
+        (ins(2, None), &[4, 1, 3, 5, 2], &[]),
+        (reo(4, 3), &[1, 3, 5, 4, 2], &[]),
+        (reo(2, 1), &[1, 2, 3, 5, 4], &[]),
+        (reo(3, 2), &[1, 2, 3, 5, 4], &[]),
+        (reo(1, 99), &[2, 3, 5, 4, 1], &[]),
+        (rem(2), &[3, 5, 4, 1], &[2]),
+        (rem(4), &[3, 5, 1], &[2, 4]),
+        (rem(1), &[3, 5], &[1, 2, 4, 9]),
+        (rem(9), &[3, 5], &[1, 2, 4, 9]),
+    ];
+    for (step, (op, want, gone)) in steps.into_iter().enumerate() {
+        let (seq, tag) = (step as u64 + 1, (step as u64 + 1) * 100);
+        let mut p = ScenePatch::new(seq, SceneGeneration(seq), sf, dv).with_structural(op);
+        for (i, &id) in want.iter().enumerate() {
+            p = p.with_structural(dirty(id, tag + i as u64));
+        }
+        for &id in gone {
+            p = p.with_structural(dirty(id, u64::MAX));
+        }
+        assert!(s.apply_patch(p, 0.0, &mut f, &mut rel).fallbacks.is_empty());
+        let got = s.snapshot_at(seq + 1, 0.0).layers;
+        assert_eq!(got.len(), want.len());
+        for (i, &id) in want.iter().enumerate() {
+            assert_eq!((got[i].id.0, got[i].content_id), (id, Some(tag + i as u64)));
+        }
+    }
+    let mut load = |scene: &mut CommittedScene, ids: &[u64], sg| {
+        let ls = ids.iter().map(|&id| make(id)).collect();
+        let sn = SceneSnapshot::new(SceneGeneration(sg), sf, dv, 1, vp, 1.0, ls);
+        assert!(scene.install_snapshot(sn, 0.0, &mut f, &mut rel).is_empty());
+    };
+    let (big, small): (Vec<u64>, Vec<u64>) = ((0..512).collect(), (0..16).collect());
+    load(&mut s, &big, 100);
+    let mut base = CommittedScene::new(vp, 1.0, SnapPolicy::Unsnapped, 0.0);
+    load(&mut base, &small, 1);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use std::sync::Arc;
+        let (ptr, g0) = (Arc::as_ptr(s.targets_arc()), s.targets_gen());
+        load(&mut s, &[7], 101);
+        assert_eq!(Arc::as_ptr(s.targets_arc()), ptr);
+        assert_eq!(s.targets_gen(), g0.wrapping_add(1));
+        assert!(s.targets().approx_heap_bytes() <= 64 * 32);
+        let held = Arc::clone(s.targets_arc());
+        load(&mut s, &[99], 102);
+        assert!(!Arc::ptr_eq(&held, s.targets_arc()));
+        assert!(held.check_layer(RetainedLayerId(7), tg).is_ok());
+        assert!(s.targets().check_layer(RetainedLayerId(99), tg).is_ok());
+        assert!(s.targets().check_layer(RetainedLayerId(7), tg).is_err());
+        load(&mut s, &big, 103);
+    }
+    assert!(s.targets().approx_heap_bytes() >= 512 * 32);
+    s.clear(&mut f, &mut rel);
+    base.clear(&mut f, &mut rel);
+    assert_eq!(s.layer_count(), 0);
+    assert!(s.targets().approx_heap_bytes() <= 64 * 32);
+    assert!(s.approx_heap_bytes() <= base.approx_heap_bytes() + 64 * 48);
+    assert!(base.targets().approx_heap_bytes() > 0);
+}
