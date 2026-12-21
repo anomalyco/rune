@@ -816,3 +816,182 @@ fn resolve_gsub_active_rejects_corrupt_lookup_list_when_empty() {
     let bad_gsub = Gsub::from_font(&bad_font).expect("bad gsub header").expect("present");
     assert_eq!(super::audit::resolve_gsub_active(&bad_gsub, &[], false), None);
 }
+
+#[test]
+fn pair_pos_preindex_and_fmt2_scratch_parity() {
+    use rune_core::HashMap as FxHashMap;
+    use rune_font::GlyphId;
+    use rune_font::audit::{Gpos, PairPos, PairPosFormat2, PositionSubtables};
+
+    use super::bounds::{PairLookupBounds, Reachable, accumulate_gpos_bounds};
+    use super::bounds_exact::{
+        MAX_DENSE_CLASSES, PairFmt2Scratch, collect_gpos_tables, lookup_pair_x, pair_closure_exact,
+    };
+
+    fn cov1(gs: &[u16]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(4 + gs.len() * 2);
+        pu16(&mut b, 1); pu16(&mut b, gs.len() as u16);
+        for &g in gs { pu16(&mut b, g); }
+        b
+    }
+    fn cov2_one(g: u16, start_idx: u16) -> Vec<u8> {
+        let mut b = Vec::with_capacity(10);
+        for v in [2, 1, g, g, start_idx] { pu16(&mut b, v); }
+        b
+    }
+    fn cd2(ranges: &[(u16, u16, u16)]) -> Vec<u8> {
+        let mut b = Vec::with_capacity(4 + ranges.len() * 6);
+        pu16(&mut b, 2); pu16(&mut b, ranges.len() as u16);
+        for &(s, e, c) in ranges { pu16(&mut b, s); pu16(&mut b, e); pu16(&mut b, c); }
+        b
+    }
+    fn pair_f1(cov: &[u8], sets: &[&[(u16, i16)]]) -> Vec<u8> {
+        let cov_off = 10 + sets.len() * 2;
+        let mut b = Vec::new();
+        for v in [1, cov_off as u16, 0x0004, 0, sets.len() as u16] { pu16(&mut b, v); }
+        let mut cur = cov_off + cov.len();
+        for s in sets { pu16(&mut b, cur as u16); cur += 2 + s.len() * 4; }
+        b.extend_from_slice(cov);
+        for s in sets {
+            pu16(&mut b, s.len() as u16);
+            for &(g2, xa) in *s { pu16(&mut b, g2); pi16(&mut b, xa); }
+        }
+        b
+    }
+    fn pair_f2(
+        cov: &[u8], c1d: &[u8], c2d: &[u8], vf: (u16, u16),
+        counts: (u16, u16), cells: &[(u16, u16, i16, i16)],
+    ) -> Vec<u8> {
+        let (has1, has2) = ((vf.0 & 0x0004) != 0, (vf.1 & 0x0004) != 0);
+        let (s1, stride) = (usize::from(has1) * 2, (usize::from(has1) + usize::from(has2)) * 2);
+        let mat_len = usize::from(counts.0) * usize::from(counts.1) * stride;
+        let cov_off = 16 + mat_len;
+        let (c1_off, c2_off) = (cov_off + cov.len(), cov_off + cov.len() + c1d.len());
+        let mut b = vec![0_u8; cov_off];
+        for (k, v) in [2, cov_off as u16, vf.0, vf.1, c1_off as u16, c2_off as u16, counts.0, counts.1].into_iter().enumerate() {
+            b[k * 2..k * 2 + 2].copy_from_slice(&v.to_be_bytes());
+        }
+        for &(r, c, x1, x2) in cells {
+            let off = 16 + (usize::from(r) * usize::from(counts.1) + usize::from(c)) * stride;
+            if has1 { b[off..off + 2].copy_from_slice(&x1.to_be_bytes()); }
+            if has2 { b[off + s1..off + s1 + 2].copy_from_slice(&x2.to_be_bytes()); }
+        }
+        b.extend_from_slice(cov); b.extend_from_slice(c1d); b.extend_from_slice(c2d);
+        b
+    }
+    fn gpos_of(lookups: &[&[&[u8]]]) -> Vec<u8> {
+        let mut enc = Vec::with_capacity(lookups.len());
+        for subs in lookups {
+            let mut l = Vec::new();
+            for v in [2, 0, subs.len() as u16] { pu16(&mut l, v); }
+            let mut off = 6 + subs.len() * 2;
+            for s in *subs { pu16(&mut l, off as u16); off += s.len(); }
+            for s in *subs { l.extend_from_slice(s); }
+            enc.push(l);
+        }
+        let mut b = Vec::new();
+        for v in [1, 0, 10, 12, 14, 0, 0, enc.len() as u16] { pu16(&mut b, v); }
+        let mut off = 2 + enc.len() * 2;
+        for l in &enc { pu16(&mut b, off as u16); off += l.len(); }
+        for l in enc { b.extend_from_slice(&l); }
+        b
+    }
+    fn first_f2<'a>(gpos: &Gpos<'a>, li: usize) -> PairPosFormat2<'a> {
+        let PositionSubtables::Pair(ps) = gpos.lookup_list().unwrap().get(li).unwrap().subtables().unwrap() else { panic!() };
+        let PairPos::Format2(f2) = ps.iter().next().unwrap().unwrap() else { panic!() };
+        f2
+    }
+
+    let glyphs: Vec<GlyphId> = [2, 3, 4, 5, 6, 9].into_iter().map(GlyphId::new).collect();
+    let mut index_of = FxHashMap::default();
+    for (i, &g) in glyphs.iter().enumerate() { index_of.insert(g, i); }
+    let reach = Reachable { glyphs, raw_adv: vec![500; 6], index_of };
+
+    // Lookup 0: F1 (2,3->-12; 2,4->0) then F2 (cov 2,5; class2==0 for unlisted g2; g2=9 uncovered
+    // in F2 coverage still uses ClassDef2 class 2). Lookup 1: F2 accumulates across lookups.
+    let s0a = pair_f1(&cov1(&[2]), &[&[(3, -12), (4, 0)]]);
+    let s0b = pair_f2(
+        &cov1(&[2, 5]), &cd2(&[(2, 2, 1), (5, 5, 0)]), &cd2(&[(3, 3, 1), (9, 9, 2)]),
+        (0x0004, 0), (2, 3), &[(0, 0, 5, 0), (0, 2, -4, 0), (1, 0, -50, 0), (1, 1, -99, 0), (1, 2, 8, 0)],
+    );
+    let s1 = pair_f2(
+        &cov1(&[2, 5]), &cd2(&[(2, 2, 0), (5, 5, 1)]), &cd2(&[(3, 3, 1)]),
+        (0x0004, 0), (2, 2), &[(0, 0, 3, 0), (0, 1, 2, 0), (1, 0, 3, 0), (1, 1, -10, 0)],
+    );
+    let bytes = gpos_of(&[&[s0a.as_slice(), s0b.as_slice()], &[s1.as_slice()]]);
+    let gpos = Gpos::parse(&bytes).unwrap();
+    let tbl = collect_gpos_tables(Some(&gpos), &[0, 1], &reach).unwrap();
+    assert!(tbl.all_pair_x_advance_only);
+    let ll = gpos.lookup_list().unwrap();
+    let raw_subs: Vec<Vec<PairPos<'_>>> = (0..2).map(|li| {
+        let PositionSubtables::Pair(ps) = ll.get(li).unwrap().subtables().unwrap() else { panic!() };
+        ps.iter().map(Result::unwrap).collect()
+    }).collect();
+    let indexed: Vec<_> = tbl.pair_lookups.iter().collect();
+    for (i1, &g1) in reach.glyphs.iter().enumerate() {
+        for (i2, &g2) in reach.glyphs.iter().enumerate() {
+            for (subs, raw) in indexed.iter().zip(&raw_subs) {
+                let want = raw.iter().find_map(|s| match s {
+                    PairPos::Format1(f1) => f1.coverage().get(g1).and_then(|ci| {
+                        f1.pair_set(usize::from(ci)).ok()?.iter()
+                            .find(|r| r.second_glyph == g2).map(|r| i32::from(r.value1.x_advance))
+                    }),
+                    PairPos::Format2(f2) => f2.coverage().get(g1).and_then(|_| {
+                        f2.values(f2.class_def1().get(g1), f2.class_def2().get(g2)).ok()
+                            .map(|[v, _]| i32::from(v.x_advance))
+                    }),
+                }).unwrap_or(0);
+                assert_eq!(lookup_pair_x(subs, i1, i2, g2), Some(want));
+            }
+        }
+    }
+    assert_eq!(lookup_pair_x(indexed[0], 0, 2, GlyphId::new(4)), Some(0));
+    assert_eq!(lookup_pair_x(indexed[0], 0, 4, GlyphId::new(6)), Some(-50));
+    assert_eq!(lookup_pair_x(indexed[0], 0, 5, GlyphId::new(9)), Some(8));
+    assert_eq!(lookup_pair_x(indexed[0], 4, 1, GlyphId::new(3)), Some(0));
+    assert!(!pair_closure_exact(&tbl.pair_lookups, &reach.glyphs, 0, &[3], 4, &[]));
+    // Multi-lookup sum parity: (2,3) = -12 + 2 = -10 == (5,3) = 0 + (-10), though lookups differ.
+    assert!(pair_closure_exact(&tbl.pair_lookups, &reach.glyphs, 0, &[3], 1, &[]));
+    assert!(pair_closure_exact(&tbl.pair_lookups, &reach.glyphs, 4, &[], 0, &[1, 2]));
+
+    // u16::MAX coverage & class boundary: never collides with NOT_COVERED sentinel.
+    let f1_max = gpos_of(&[&[pair_f1(&cov2_one(5, u16::MAX), &[&[(6, -1)]]).as_slice()]]);
+    assert!(collect_gpos_tables(Some(&Gpos::parse(&f1_max).unwrap()), &[0], &reach).is_none());
+    let f2_oob = gpos_of(&[&[pair_f2(&cov2_one(5, u16::MAX), &cd2(&[(5, 5, u16::MAX)]), &cd2(&[]), (0, 0), (u16::MAX, u16::MAX), &[]).as_slice()]]);
+    let g_oob = Gpos::parse(&f2_oob).unwrap();
+    let t_oob = collect_gpos_tables(Some(&g_oob), &[0], &reach).unwrap();
+    assert!(!t_oob.all_pair_x_advance_only);
+    let l_oob = t_oob.pair_lookups.iter().next().unwrap();
+    assert_eq!(lookup_pair_x(l_oob, 3, 4, GlyphId::new(6)), None);
+    assert_eq!(lookup_pair_x(l_oob, 4, 4, GlyphId::new(6)), Some(0));
+    assert!(accumulate_gpos_bounds(Some(&g_oob), &[0], &reach).is_none());
+    let f2_cm = gpos_of(&[&[pair_f2(&cov2_one(5, u16::MAX), &cd2(&[]), &cd2(&[]), (0x0004, 0), (1, 1), &[(0, 0, -7, 0)]).as_slice()]]);
+    let g_cm = Gpos::parse(&f2_cm).unwrap();
+    let t_cm = collect_gpos_tables(Some(&g_cm), &[0], &reach).unwrap();
+    assert_eq!(lookup_pair_x(t_cm.pair_lookups.iter().next().unwrap(), 3, 4, GlyphId::new(6)), Some(-7));
+
+    // PairFmt2Scratch reuse across dense, failed, shrinking dense, sparse (> MAX_DENSE_CLASSES), empty.
+    let d_big = pair_f2(&cov1(&[2, 5]), &cd2(&[(2, 2, 1), (5, 5, 2)]), &cd2(&[(3, 3, 1), (4, 4, 2)]), (0x0004, 0x0004), (3, 3), &[(1, 1, -10, 4), (2, 0, 6, -3), (2, 2, -2, 9)]);
+    let d_small = pair_f2(&cov1(&[2]), &cd2(&[(2, 2, 0)]), &cd2(&[]), (0x0004, 0), (1, 1), &[(0, 0, 11, 0)]);
+    let sp_cnt = (MAX_DENSE_CLASSES + 1) as u16;
+    let sp1 = pair_f2(&cov1(&[5]), &cd2(&[(5, 5, sp_cnt - 1)]), &cd2(&[]), (0x0004, 0x0004), (sp_cnt, 1), &[(sp_cnt - 1, 0, -25, 13)]);
+    let sp2 = pair_f2(&cov1(&[2]), &cd2(&[]), &cd2(&[(9, 9, sp_cnt - 1)]), (0x0004, 0x0004), (1, sp_cnt), &[(0, sp_cnt - 1, 7, -17)]);
+    let sp_bytes = gpos_of(&[&[d_big.as_slice()], &[d_small.as_slice()], &[sp1.as_slice()], &[sp2.as_slice()]]);
+    let sp_gpos = Gpos::parse(&sp_bytes).unwrap();
+    let (emn, emx, hv2) = accumulate_gpos_bounds(Some(&sp_gpos), &[0, 1, 2, 3], &reach).unwrap();
+    assert!(hv2 && emn == [-13, 0, 0, -30, -3, -20] && emx == [31, 17, 22, 19, 13, 13]);
+    let mut sc = PairFmt2Scratch::new();
+    let (mut mn1, mut mx1, mut mn2, mut mx2, mut v2) = ([0; 6], [0; 6], [0; 6], [0; 6], false);
+    let mut out = PairLookupBounds { min1: &mut mn1, max1: &mut mx1, min2: &mut mn2, max2: &mut mx2, has_value2: &mut v2 };
+    assert!(sc.accumulate(first_f2(&sp_gpos, 0), &reach.glyphs, &mut out).is_some());
+    let caps = (sc.c1_slot.capacity(), sc.used_c1.capacity(), sc.row_min.capacity(), sc.map1.entries.capacity());
+    assert!(sc.accumulate(first_f2(&g_oob, 0), &reach.glyphs, &mut out).is_none());
+    out.min1.fill(0); out.max1.fill(0); out.min2.fill(0); out.max2.fill(0); *out.has_value2 = false;
+    assert!(sc.accumulate(first_f2(&sp_gpos, 1), &reach.glyphs, &mut out).is_some());
+    assert_eq!((&*out.min1, &*out.max1, &*out.min2, &*out.max2, *out.has_value2), ([0; 6].as_slice(), [11, 0, 0, 0, 0, 0].as_slice(), [0; 6].as_slice(), [0; 6].as_slice(), false));
+    assert_eq!((sc.c1_slot.capacity(), sc.used_c1.capacity(), sc.row_min.capacity(), sc.map1.entries.capacity()), caps);
+    assert!(sc.accumulate(first_f2(&sp_gpos, 2), &reach.glyphs, &mut out).is_some());
+    assert!(sc.accumulate(first_f2(&sp_gpos, 3), &reach.glyphs, &mut out).is_some());
+    assert!(sc.map1.entries.capacity() <= MAX_DENSE_CLASSES && sc.map2.entries.capacity() <= MAX_DENSE_CLASSES);
+    assert!(sc.accumulate(first_f2(&sp_gpos, 0), &[], &mut out).is_some());
+}

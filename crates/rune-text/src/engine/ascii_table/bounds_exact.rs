@@ -12,10 +12,16 @@
 
 use std::cmp::Ordering;
 
-use rune_font::audit::{Gdef, Gpos, Gsub, PairPos, PairPosFormat1, PositionSubtables, SinglePos, ValueFormat};
+use rune_core::SmallVec;
+use rune_font::audit::{
+    Gdef, Gpos, Gsub, PairPos, PairPosFormat1, PairPosFormat2, PositionSubtables, SinglePos,
+    ValueFormat,
+};
 use rune_font::{Feature, FontRef, GlyphId};
 
-use super::bounds::{BoundsInput, LigEdges, MAX_REACHABLE_GLYPHS, Reachable, collect_gsub_closure};
+use super::bounds::{
+    BoundsInput, LigEdges, MAX_REACHABLE_GLYPHS, PairLookupBounds, Reachable, collect_gsub_closure,
+};
 use super::index::SlotReach;
 use super::{ASCII_COUNT, ASCII_START, AsciiShapeTable, SLOT_CR, SLOT_LF, TOTAL_SLOTS, audit, has_byte};
 
@@ -47,6 +53,11 @@ impl ExactMasks {
 
 const REACH_WORDS: usize = MAX_REACHABLE_GLYPHS / 64;
 const _: () = assert!(REACH_WORDS * 64 == MAX_REACHABLE_GLYPHS);
+const _: () = assert!(MAX_REACHABLE_GLYPHS <= u16::MAX as usize);
+/// Sentinel for an uncovered reachable glyph; valid `u16` coverage/class indices are `0..=65535`.
+const NOT_COVERED: u32 = u32::MAX;
+/// Per-slot reachable alternative indices into `Reachable::glyphs` (inline up to 4).
+type ReachAlts = SmallVec<u16, 4>;
 
 #[inline]
 fn bit_set(bits: &mut [u64; REACH_WORDS], idx: usize) -> bool {
@@ -57,10 +68,16 @@ fn bit_set(bits: &mut [u64; REACH_WORDS], idx: usize) -> bool {
     added
 }
 
-/// Flat CSR storage for active `GPOS` `PairPos` lookup subtables (zero heap allocation when empty).
-struct PairLookups<'f> {
-    subs: Vec<PairPos<'f>>,
-    offs: Vec<u32>,
+/// Active `GPOS` `PairPos` subtable pre-indexed once over `Reachable::glyphs`.
+pub(super) enum IndexedPairSub<'f> {
+    Format1 { f1: PairPosFormat1<'f>, cov_idx: Vec<u32> },
+    Format2 { f2: PairPosFormat2<'f>, c1_covered: Vec<u32>, c2: Vec<u16> },
+}
+
+/// Flat CSR storage for pre-indexed `GPOS` `PairPos` subtables (zero heap allocation when empty).
+pub(super) struct PairLookups<'f> {
+    pub(super) subs: Vec<IndexedPairSub<'f>>,
+    pub(super) offs: Vec<u32>,
 }
 
 impl<'f> PairLookups<'f> {
@@ -69,28 +86,29 @@ impl<'f> PairLookups<'f> {
     }
 
     #[inline]
-    fn iter(&self) -> impl Iterator<Item = &[PairPos<'f>]> {
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[IndexedPairSub<'f>]> {
         self.offs.windows(2).map(|w| &self.subs[w[0] as usize..w[1] as usize])
     }
 }
 
-struct GposExactTables<'f> {
-    sp_adv: Vec<i32>,
-    sp_bad: Vec<bool>,
-    pair_lookups: PairLookups<'f>,
-    all_pair_x_advance_only: bool,
+pub(super) struct GposExactTables<'f> {
+    pub(super) sp_adv: Vec<i32>,
+    pub(super) sp_bad: Vec<bool>,
+    pub(super) pair_lookups: PairLookups<'f>,
+    pub(super) all_pair_x_advance_only: bool,
 }
 
-/// Validates that every `PairPos` Format 1 `PairSet` reachable from `reach.glyphs` has strictly
-/// ascending `second_glyph` IDs (the precondition of `rune-font`'s binary search in `gpos_pair.rs`)
-/// and an empty `value_format2`.
-fn validate_pair_format1(f1: &PairPosFormat1<'_>, reach: &Reachable) -> Option<()> {
-    let cov = f1.coverage();
+/// Pre-indexes `f1`'s coverage over `reach.glyphs` while validating that every covered `PairSet`
+/// has strictly ascending `second_glyph` IDs and an empty `value_format2`.
+fn index_pair_format1(f1: PairPosFormat1<'_>, reach: &Reachable) -> Option<Vec<u32>> {
+    let (cov, has_vf2) = (f1.coverage(), !f1.value_format2().is_empty());
+    let mut cov_idx = Vec::with_capacity(reach.glyphs.len());
     for &g in &reach.glyphs {
         let Some(ci) = cov.get(g) else {
+            cov_idx.push(NOT_COVERED);
             continue;
         };
-        if !f1.value_format2().is_empty() {
+        if has_vf2 {
             return None;
         }
         let mut prev: Option<u16> = None;
@@ -101,25 +119,57 @@ fn validate_pair_format1(f1: &PairPosFormat1<'_>, reach: &Reachable) -> Option<(
             }
             prev = Some(cur);
         }
+        cov_idx.push(u32::from(ci));
     }
-    Some(())
+    Some(cov_idx)
 }
 
-/// Evaluates one `PairPos` lookup (first matching subtable, OpenType order) on `(g1, g2)`.
-/// Assumes Format 1 pair sets covered by `reach.glyphs` were already validated strictly ascending
-/// by [`validate_pair_format1`], so early exit on `Ordering::Greater` matches `rune-font`'s
-/// binary search identically.
-fn lookup_pair_x(subs: &[PairPos<'_>], g1: GlyphId, g2: GlyphId) -> Option<i32> {
+/// Pre-indexes `f2`'s `Coverage` + `ClassDef1` (sentinel [`NOT_COVERED`] when uncovered) and
+/// `ClassDef2` (uncovered second glyphs map to class `0` in OpenType), reporting whether all
+/// resolved classes are strictly within `class1_count` / `class2_count`.
+fn index_pair_format2(f2: PairPosFormat2<'_>, reach: &Reachable) -> (Vec<u32>, Vec<u16>, bool) {
+    let (cov, cd1, cd2) = (f2.coverage(), f2.class_def1(), f2.class_def2());
+    let (c1_count, c2_count, n) = (f2.class1_count(), f2.class2_count(), reach.glyphs.len());
+    let (mut c1_covered, mut c2, mut valid) = (Vec::with_capacity(n), Vec::with_capacity(n), true);
+    for &g in &reach.glyphs {
+        if cov.get(g).is_some() {
+            let c1 = cd1.get(g);
+            if c1 >= c1_count {
+                valid = false;
+            }
+            c1_covered.push(u32::from(c1));
+        } else {
+            c1_covered.push(NOT_COVERED);
+        }
+        let cls2 = cd2.get(g);
+        if cls2 >= c2_count {
+            valid = false;
+        }
+        c2.push(cls2);
+    }
+    (c1_covered, c2, valid)
+}
+
+/// Evaluates one `PairPos` lookup (first matching subtable, OpenType order) on reachable indices
+/// `(i1, i2)` (with `g2 == reach.glyphs[i2]`). Format 1 pair sets were validated strictly
+/// ascending by [`index_pair_format1`], matching `rune-font`'s binary search identically.
+pub(super) fn lookup_pair_x(
+    subs: &[IndexedPairSub<'_>],
+    i1: usize,
+    i2: usize,
+    g2: GlyphId,
+) -> Option<i32> {
     for sub in subs {
         match sub {
-            PairPos::Format1(f1) => {
-                let Some(ci) = f1.coverage().get(g1) else {
+            IndexedPairSub::Format1 { f1, cov_idx } => {
+                let ci = cov_idx[i1];
+                if ci == NOT_COVERED {
                     continue;
-                };
+                }
                 if !f1.value_format2().is_empty() {
                     return None;
                 }
-                let set = f1.pair_set(usize::from(ci)).ok()?;
+                let set = f1.pair_set(ci as usize).ok()?;
                 let (mut lo, mut hi) = (0_usize, set.len());
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2;
@@ -137,14 +187,15 @@ fn lookup_pair_x(subs: &[PairPos<'_>], g1: GlyphId, g2: GlyphId) -> Option<i32> 
                     }
                 }
             }
-            PairPos::Format2(f2) => {
-                if f2.coverage().get(g1).is_none() {
+            IndexedPairSub::Format2 { f2, c1_covered, c2 } => {
+                let c1 = c1_covered[i1];
+                if c1 == NOT_COVERED {
                     continue;
                 }
                 if !f2.value_format2().is_empty() {
                     return None;
                 }
-                let (c1, c2) = (f2.class_def1().get(g1), f2.class_def2().get(g2));
+                let (c1, c2) = (c1 as u16, c2[i2]);
                 if c1 >= f2.class1_count() || c2 >= f2.class2_count() {
                     return None;
                 }
@@ -159,15 +210,17 @@ fn lookup_pair_x(subs: &[PairPos<'_>], g1: GlyphId, g2: GlyphId) -> Option<i32> 
     Some(0)
 }
 
-fn total_pair_x(lookups: &PairLookups<'_>, g1: GlyphId, g2: GlyphId) -> Option<i32> {
+fn total_pair_x(lookups: &PairLookups<'_>, glyphs: &[GlyphId], i1: u16, i2: u16) -> Option<i32> {
+    let (i1, i2) = (usize::from(i1), usize::from(i2));
+    let g2 = glyphs[i2];
     let mut sum = 0_i32;
     for subs in lookups.iter() {
-        sum = sum.checked_add(lookup_pair_x(subs, g1, g2)?)?;
+        sum = sum.checked_add(lookup_pair_x(subs, i1, i2, g2)?)?;
     }
     Some(sum)
 }
 
-fn collect_gpos_tables<'f>(
+pub(super) fn collect_gpos_tables<'f>(
     gpos: Option<&Gpos<'f>>,
     gpos_active: &[u16],
     reach: &Reachable,
@@ -205,30 +258,28 @@ fn collect_gpos_tables<'f>(
             PositionSubtables::Pair(subs) => {
                 let start = u32::try_from(pair_lookups.subs.len()).ok()?;
                 for sub in subs.iter() {
-                    let sub = sub.ok()?;
-                    match &sub {
+                    let indexed = match sub.ok()? {
                         PairPos::Format1(f1) => {
-                            validate_pair_format1(f1, reach)?;
+                            let cov_idx = index_pair_format1(f1, reach)?;
                             if !f1.value_format2().is_empty()
                                 || (f1.value_format1().bits() & !ValueFormat::X_ADVANCE.bits()) != 0
                             {
                                 all_pair_x_advance_only = false;
                             }
+                            IndexedPairSub::Format1 { f1, cov_idx }
                         }
                         PairPos::Format2(f2) => {
+                            let (c1_covered, c2, valid) = index_pair_format2(f2, reach);
                             if !f2.value_format2().is_empty()
                                 || (f2.value_format1().bits() & !ValueFormat::X_ADVANCE.bits()) != 0
-                                || !reach.glyphs.iter().all(|&g| {
-                                    f2.class_def2().get(g) < f2.class2_count()
-                                        && (f2.coverage().get(g).is_none()
-                                            || f2.class_def1().get(g) < f2.class1_count())
-                                })
+                                || !valid
                             {
                                 all_pair_x_advance_only = false;
                             }
+                            IndexedPairSub::Format2 { f2, c1_covered, c2 }
                         }
-                    }
-                    pair_lookups.subs.push(sub);
+                    };
+                    pair_lookups.subs.push(indexed);
                 }
                 let end = u32::try_from(pair_lookups.subs.len()).ok()?;
                 if end > start {
@@ -250,29 +301,30 @@ fn collect_gpos_tables<'f>(
     Some(GposExactTables { sp_adv, sp_bad, pair_lookups, all_pair_x_advance_only })
 }
 
-fn pair_closure_exact(
+pub(super) fn pair_closure_exact(
     lookups: &PairLookups<'_>,
-    slot1: GlyphId,
-    alt1: &[GlyphId],
-    slot2: GlyphId,
-    alt2: &[GlyphId],
+    glyphs: &[GlyphId],
+    slot1: u16,
+    alt1: &[u16],
+    slot2: u16,
+    alt2: &[u16],
 ) -> bool {
-    let Some(base_k) = total_pair_x(lookups, slot1, slot2) else {
+    let Some(base_k) = total_pair_x(lookups, glyphs, slot1, slot2) else {
         return false;
     };
     for &g1 in alt1 {
-        if total_pair_x(lookups, g1, slot2) != Some(base_k) {
+        if total_pair_x(lookups, glyphs, g1, slot2) != Some(base_k) {
             return false;
         }
     }
     for &g2 in alt2 {
-        if total_pair_x(lookups, slot1, g2) != Some(base_k) {
+        if total_pair_x(lookups, glyphs, slot1, g2) != Some(base_k) {
             return false;
         }
     }
     for &g1 in alt1 {
         for &g2 in alt2 {
-            if total_pair_x(lookups, g1, g2) != Some(base_k) {
+            if total_pair_x(lookups, glyphs, g1, g2) != Some(base_k) {
                 return false;
             }
         }
@@ -446,7 +498,7 @@ fn compute_single_exact_masks(
         }
     }
     let mut tail_mask = 0_u128;
-    let mut alts: Vec<(GlyphId, SlotReach)> = vec![(GlyphId::NOTDEF, SlotReach::new()); ASCII_COUNT];
+    let mut alts: Vec<(u16, ReachAlts)> = vec![(0, ReachAlts::new()); ASCII_COUNT];
     let mut closure = Vec::new();
     for s in 0..ASCII_COUNT {
         let b = ASCII_START + s as u8;
@@ -488,7 +540,7 @@ fn compute_single_exact_masks(
         if (0..REACH_WORDS).any(|w| (visited[w] & has_unit_lig[w]) != 0) {
             continue;
         }
-        let mut slot_alts = SlotReach::new();
+        let mut slot_alts = ReachAlts::new();
         let mut ok = true;
         for &gi in &closure {
             if gi == slot_idx {
@@ -500,11 +552,11 @@ fn compute_single_exact_masks(
                 ok = false;
                 break;
             }
-            slot_alts.push(reach.glyphs[gi]);
+            slot_alts.push(gi as u16);
         }
         if ok {
             tail_mask |= 1_u128 << b;
-            alts[s] = (slot_g, slot_alts);
+            alts[s] = (slot_idx as u16, slot_alts);
         }
     }
     if tail_mask == 0 {
@@ -528,7 +580,7 @@ fn compute_single_exact_masks(
             // `PairPos` subtable was already verified `X_ADVANCE`-only with empty `value_format2`
             // and valid Format 2 class indices across all reachable glyphs.
             if (all_pair_x_advance_only && alt1.is_empty() && alt2.is_empty())
-                || pair_closure_exact(&pair_lookups, slot1, alt1, slot2, alt2)
+                || pair_closure_exact(&pair_lookups, &reach.glyphs, slot1, alt1, slot2, alt2)
             {
                 row |= 1_u128 << b2;
             }
@@ -536,6 +588,148 @@ fn compute_single_exact_masks(
         pairs[s1] = row;
     }
     ExactMasks { single_tail: tail_mask, pair: Some(pairs) }
+}
+
+/// Upper bound on `class1_count` / `class2_count` for epoch-stamped `O(1)` dense class interning.
+pub(super) const MAX_DENSE_CLASSES: usize = 4096;
+
+pub(super) struct DenseClassMap {
+    epoch: u16,
+    /// Packed `(epoch << 16) | compact_slot`; epoch `0` is always stale.
+    pub(super) entries: Vec<u32>,
+}
+
+impl DenseClassMap {
+    const fn new() -> Self { Self { epoch: 0, entries: Vec::new() } }
+
+    fn begin(&mut self, class_count: usize) {
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.epoch == 0 {
+            self.entries.fill(0);
+            self.epoch = 1;
+        }
+        if self.entries.len() < class_count {
+            self.entries.resize(class_count, 0);
+        }
+    }
+
+    #[inline]
+    fn intern(&mut self, cls: u16, used: &mut Vec<u16>) -> u16 {
+        let tag = u32::from(self.epoch) << 16;
+        let entry = &mut self.entries[usize::from(cls)];
+        if (*entry & 0xFFFF_0000) == tag {
+            return *entry as u16;
+        }
+        let slot = used.len() as u16;
+        used.push(cls);
+        *entry = tag | u32::from(slot);
+        slot
+    }
+}
+
+#[inline]
+fn reset_zeros(buf: &mut Vec<i32>, len: usize) {
+    buf.clear();
+    buf.resize(len, 0);
+}
+
+/// Reusable scratch for `PairPos` Format 2 bounds accumulation across lookups and subtables.
+/// Uses [`DenseClassMap`] when `class_count <= MAX_DENSE_CLASSES` and falls back to sort + dedup +
+/// `binary_search` on larger sparse tables so malformed fonts cannot trigger `O(65535)` clears.
+pub(super) struct PairFmt2Scratch {
+    pub(super) c1_slot: Vec<u32>,
+    pub(super) c2_slot: Vec<u16>,
+    pub(super) used_c1: Vec<u16>,
+    pub(super) used_c2: Vec<u16>,
+    pub(super) row_min: Vec<i32>,
+    pub(super) row_max: Vec<i32>,
+    pub(super) col_min: Vec<i32>,
+    pub(super) col_max: Vec<i32>,
+    pub(super) map1: DenseClassMap,
+    pub(super) map2: DenseClassMap,
+}
+
+impl PairFmt2Scratch {
+    pub(super) const fn new() -> Self {
+        Self {
+            c1_slot: Vec::new(), c2_slot: Vec::new(), used_c1: Vec::new(), used_c2: Vec::new(),
+            row_min: Vec::new(), row_max: Vec::new(), col_min: Vec::new(), col_max: Vec::new(),
+            map1: DenseClassMap::new(), map2: DenseClassMap::new(),
+        }
+    }
+
+    pub(super) fn accumulate(
+        &mut self,
+        f2: PairPosFormat2<'_>,
+        glyphs: &[GlyphId],
+        out: &mut PairLookupBounds<'_>,
+    ) -> Option<()> {
+        if glyphs.is_empty() {
+            return Some(());
+        }
+        let (cov, cd1, cd2) = (f2.coverage(), f2.class_def1(), f2.class_def2());
+        let (c1_count, c2_count) = (f2.class1_count(), f2.class2_count());
+        let dense1 = usize::from(c1_count) <= MAX_DENSE_CLASSES;
+        let dense2 = usize::from(c2_count) <= MAX_DENSE_CLASSES;
+        self.c1_slot.clear();
+        self.c2_slot.clear();
+        self.used_c1.clear();
+        self.used_c2.clear();
+        self.c1_slot.reserve(glyphs.len());
+        self.c2_slot.reserve(glyphs.len());
+        if dense1 { self.map1.begin(usize::from(c1_count)); }
+        if dense2 { self.map2.begin(usize::from(c2_count)); }
+        for &g in glyphs {
+            if cov.get(g).is_some() {
+                let c1 = cd1.get(g);
+                if c1 >= c1_count { return None; }
+                let slot = if dense1 { self.map1.intern(c1, &mut self.used_c1) } else { self.used_c1.push(c1); c1 };
+                self.c1_slot.push(u32::from(slot));
+            } else {
+                self.c1_slot.push(NOT_COVERED);
+            }
+            let c2 = cd2.get(g);
+            if c2 >= c2_count { return None; }
+            let slot = if dense2 { self.map2.intern(c2, &mut self.used_c2) } else { self.used_c2.push(c2); c2 };
+            self.c2_slot.push(slot);
+        }
+        if !self.used_c1.is_empty() && !f2.value_format2().is_empty() {
+            *out.has_value2 = true;
+        }
+        if !dense1 {
+            rune_core::sort::small_sort_unstable_by(&mut self.used_c1, |a, b| a < b);
+            self.used_c1.dedup();
+        }
+        if !dense2 {
+            rune_core::sort::small_sort_unstable_by(&mut self.used_c2, |a, b| a < b);
+            self.used_c2.dedup();
+        }
+        reset_zeros(&mut self.row_min, self.used_c1.len());
+        reset_zeros(&mut self.row_max, self.used_c1.len());
+        reset_zeros(&mut self.col_min, self.used_c2.len());
+        reset_zeros(&mut self.col_max, self.used_c2.len());
+        for (r, &c1) in self.used_c1.iter().enumerate() {
+            for (c, &c2) in self.used_c2.iter().enumerate() {
+                let [v1, v2] = f2.values(c1, c2).ok()?;
+                let (d1, d2) = (i32::from(v1.x_advance), i32::from(v2.x_advance));
+                self.row_min[r] = self.row_min[r].min(d1);
+                self.row_max[r] = self.row_max[r].max(d1);
+                self.col_min[c] = self.col_min[c].min(d2);
+                self.col_max[c] = self.col_max[c].max(d2);
+            }
+        }
+        for (i, (&c1_raw, &c2_raw)) in self.c1_slot.iter().zip(&self.c2_slot).enumerate() {
+            if c1_raw != NOT_COVERED {
+                let r = if dense1 { c1_raw as usize } else { self.used_c1.binary_search(&(c1_raw as u16)).ok()? };
+                out.min1[i] = out.min1[i].min(self.row_min[r]);
+                out.max1[i] = out.max1[i].max(self.row_max[r]);
+            }
+            let c = if dense2 { usize::from(c2_raw) } else { self.used_c2.binary_search(&c2_raw).ok()? };
+            out.min2[i] = out.min2[i].min(self.col_min[c]);
+            out.max2[i] = out.max2[i].max(self.col_max[c]);
+        }
+        Some(())
+    }
 }
 
 #[cfg(test)]
@@ -627,18 +821,21 @@ mod tests {
         let gpos = Gpos::parse(&bytes).expect("parse gpos");
         let tbl = collect_gpos_tables(Some(&gpos), &[0], &reach).expect("sorted");
         assert!(!tbl.all_pair_x_advance_only);
-        assert!(pair_closure_exact(&tbl.pair_lookups, GlyphId::new(5), &[], GlyphId::new(10), &[]));
-        assert!(!pair_closure_exact(&tbl.pair_lookups, GlyphId::new(5), &[], GlyphId::new(20), &[]));
+        assert!(pair_closure_exact(&tbl.pair_lookups, &reach.glyphs, 0, &[], 1, &[]));
+        assert!(!pair_closure_exact(&tbl.pair_lookups, &reach.glyphs, 0, &[], 2, &[]));
 
         // Strictly `X_ADVANCE`-only PairSet sets `all_pair_x_advance_only` and binary-searches hits/misses.
+        let x_reach = reach_of(&[4, 5, 8, 9, 10, 15, 20, 25]);
         let x_bytes = build_gpos_pair_fmt1(5, 0x0004, &[(8, -5, None), (10, -10, None), (20, 7, None)]);
         let x_gpos = Gpos::parse(&x_bytes).expect("parse x-only gpos");
-        let x_tbl = collect_gpos_tables(Some(&x_gpos), &[0], &reach).expect("x-only sorted");
+        let x_tbl = collect_gpos_tables(Some(&x_gpos), &[0], &x_reach).expect("x-only sorted");
         assert!(x_tbl.all_pair_x_advance_only);
         assert_eq!(x_tbl.pair_lookups.iter().count(), 1);
         let first_lookup = x_tbl.pair_lookups.iter().next().expect("one pair lookup");
+        let i5 = x_reach.index_of[&GlyphId::new(5)];
         for (g2, want) in [(4, 0), (8, -5), (9, 0), (10, -10), (15, 0), (20, 7), (25, 0)] {
-            assert_eq!(lookup_pair_x(first_lookup, GlyphId::new(5), GlyphId::new(g2)), Some(want));
+            let gid2 = GlyphId::new(g2);
+            assert_eq!(lookup_pair_x(first_lookup, i5, x_reach.index_of[&gid2], gid2), Some(want));
         }
 
         // SinglePos with `y_advance != 0` marks the slot glyph bad (`sp_bad`).

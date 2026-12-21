@@ -11,7 +11,7 @@ use rune_font::audit::{Gpos, Gsub, LookupFlag, PairPos, PositionSubtables, Subst
 use rune_font::{FontRef, GlyphId};
 
 use super::audit::AuditState;
-use super::bounds_exact::ExactMasks;
+use super::bounds_exact::{ExactMasks, PairFmt2Scratch};
 use super::{ASCII_COUNT, ASCII_START, has_byte};
 
 /// Sentinel in `AsciiShapeTable::max_x_advance` indicating no verified bound for that byte.
@@ -614,15 +614,15 @@ fn any_coverage_hits(covs: &mut dyn Iterator<Item = Result<rune_font::audit::Cov
     Some(false)
 }
 
-struct PairLookupBounds<'a> {
-    min1: &'a mut [i32],
-    max1: &'a mut [i32],
-    min2: &'a mut [i32],
-    max2: &'a mut [i32],
-    has_value2: &'a mut bool,
+pub(super) struct PairLookupBounds<'a> {
+    pub(super) min1: &'a mut [i32],
+    pub(super) max1: &'a mut [i32],
+    pub(super) min2: &'a mut [i32],
+    pub(super) max2: &'a mut [i32],
+    pub(super) has_value2: &'a mut bool,
 }
 
-fn accumulate_gpos_bounds(
+pub(super) fn accumulate_gpos_bounds(
     gpos: Option<&Gpos<'_>>,
     gpos_active: &[u16],
     reach: &Reachable,
@@ -635,6 +635,7 @@ fn accumulate_gpos_bounds(
     };
     let lookups = gpos.lookup_list().ok()?;
     let mut scratch: Vec<i32> = Vec::new();
+    let mut fmt2 = PairFmt2Scratch::new();
     for &li in gpos_active {
         let lookup = lookups.get(usize::from(li)).ok()?;
         let flag = lookup.lookup_flag();
@@ -669,7 +670,7 @@ fn accumulate_gpos_bounds(
                 let (p1, p2) = scratch.split_at_mut(n * 2);
                 let ((min1, max1), (min2, max2)) = (p1.split_at_mut(n), p2.split_at_mut(n));
                 let mut out = PairLookupBounds { min1, max1, min2, max2, has_value2: &mut has_pair_value2 };
-                for sub in subs.iter() { accumulate_pair_subtable(sub.ok()?, reach, &mut out)?; }
+                for sub in subs.iter() { accumulate_pair_subtable(sub.ok()?, reach, &mut fmt2, &mut out)?; }
                 for ((e, &d1), &d2) in extra_min.iter_mut().zip(out.min1.iter()).zip(out.min2.iter()) {
                     *e = e.checked_add(d1)?.checked_add(d2)?;
                 }
@@ -693,6 +694,7 @@ fn accumulate_gpos_bounds(
 fn accumulate_pair_subtable(
     sub: PairPos<'_>,
     reach: &Reachable,
+    fmt2: &mut PairFmt2Scratch,
     out: &mut PairLookupBounds<'_>,
 ) -> Option<()> {
     match sub {
@@ -718,66 +720,7 @@ fn accumulate_pair_subtable(
                 }
             }
         }
-        PairPos::Format2(f2) => {
-            let (cov, cd1, cd2) = (f2.coverage(), f2.class_def1(), f2.class_def2());
-            let (c1_count, c2_count) = (f2.class1_count(), f2.class2_count());
-            let (mut c1_of, mut c2_of) = (
-                Vec::with_capacity(reach.glyphs.len()),
-                Vec::with_capacity(reach.glyphs.len()),
-            );
-            let (mut used_c1, mut used_c2) = (Vec::new(), Vec::new());
-            for &g in &reach.glyphs {
-                if cov.get(g).is_some() {
-                    let c1 = cd1.get(g);
-                    if c1 >= c1_count {
-                        return None;
-                    }
-                    c1_of.push(Some(c1));
-                    used_c1.push(c1);
-                } else {
-                    c1_of.push(None);
-                }
-                let c2 = cd2.get(g);
-                if c2 >= c2_count {
-                    return None;
-                }
-                c2_of.push(c2);
-                used_c2.push(c2);
-            }
-            if !used_c1.is_empty() && !f2.value_format2().is_empty() {
-                *out.has_value2 = true;
-            }
-            rune_core::sort::small_sort_unstable_by(&mut used_c1, |a, b| a < b);
-            used_c1.dedup();
-            rune_core::sort::small_sort_unstable_by(&mut used_c2, |a, b| a < b);
-            used_c2.dedup();
-            let (mut row_min, mut row_max) =
-                (vec![0_i32; used_c1.len()], vec![0_i32; used_c1.len()]);
-            let (mut col_min, mut col_max) =
-                (vec![0_i32; used_c2.len()], vec![0_i32; used_c2.len()]);
-            for (r, &c1) in used_c1.iter().enumerate() {
-                for (c, &c2) in used_c2.iter().enumerate() {
-                    let [v1, v2] = f2.values(c1, c2).ok()?;
-                    let (d1, d2) = (i32::from(v1.x_advance), i32::from(v2.x_advance));
-                    row_min[r] = row_min[r].min(d1);
-                    row_max[r] = row_max[r].max(d1);
-                    col_min[c] = col_min[c].min(d2);
-                    col_max[c] = col_max[c].max(d2);
-                }
-            }
-            for (i, (c1_opt, c2)) in c1_of.into_iter().zip(c2_of).enumerate() {
-                if let Some(c1) = c1_opt
-                    && let Ok(r) = used_c1.binary_search(&c1)
-                {
-                    out.min1[i] = out.min1[i].min(row_min[r]);
-                    out.max1[i] = out.max1[i].max(row_max[r]);
-                }
-                if let Ok(c) = used_c2.binary_search(&c2) {
-                    out.min2[i] = out.min2[i].min(col_min[c]);
-                    out.max2[i] = out.max2[i].max(col_max[c]);
-                }
-            }
-        }
+        PairPos::Format2(f2) => fmt2.accumulate(f2, &reach.glyphs, out)?,
     }
     Some(())
 }
