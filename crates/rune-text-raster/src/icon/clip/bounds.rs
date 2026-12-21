@@ -3,7 +3,7 @@
 use rune_svg::Transform;
 
 use crate::icon::convex::{self, El, V};
-use crate::icon::{NON_RENDERING, attr, ctm_is_safe, element_path, num, then, transform};
+use crate::icon::{attr, ctm_is_safe, element_path, is_non_rendering, num, then, transform};
 
 use super::{MAX_SCAN_DEPTH, MAX_SCAN_ELEMENTS, is_shape_tag, next_tag};
 
@@ -253,7 +253,7 @@ pub fn group_bbox(after_group: &str) -> Option<BBox> {
         let open = !el.ends_with('/');
         let &(up_ctm, up_paints) = scopes.last()?;
         let ctm = attr(el, "transform").map_or(up_ctm, |t| then(transform(t), up_ctm));
-        let paints = up_paints && ctm_is_safe(ctm) && attr(el, "display") != Some("none") && !NON_RENDERING.contains(&tag);
+        let paints = up_paints && ctm_is_safe(ctm) && attr(el, "display") != Some("none") && !is_non_rendering(tag);
         if tag == "g" || tag == "a" || tag == "svg" {
             if open {
                 scopes.push((ctm, paints));
