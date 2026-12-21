@@ -4,15 +4,15 @@ use std::rc::Rc;
 
 use rune::{El, TextStr, text};
 
-use super::Children;
+use super::{ChildSource, Children};
 use crate::bridge::{HostCtx, Val};
 use crate::ui::props::{Atom, Props};
 use crate::ui::{Callback, Env, Frame, Reuse, rich, top, unknown_prop, wrap_handle};
 
-pub(super) enum Base {
+pub(crate) enum Base<'a> {
     Box(fn() -> El, u8),
     Text(TextStr),
-    Rich(Val),
+    Rich(ChildSource<'a>),
 }
 
 #[derive(Clone, Copy)]
@@ -37,14 +37,19 @@ impl Layers {
 
 /// Builds a `ui.rich(items, ...)` node from the segment array `items`.
 pub(crate) fn build_rich(ctx: &mut HostCtx<'_>, items: Val, layers: Layers) -> Result<Val, String> {
-    build(ctx, Base::Rich(items), layers, None)
+    build(
+        ctx,
+        Base::Rich(ChildSource::JsArray(items)),
+        layers,
+        ChildSource::None,
+    )
 }
 
-pub(super) fn build(
+pub(crate) fn build(
     ctx: &mut HostCtx<'_>,
-    base: Base,
+    base: Base<'_>,
     layers: Layers,
-    children: Option<Val>,
+    children: ChildSource<'_>,
 ) -> Result<Val, String> {
     let Some(handle) = top(|frame| -> Result<u64, String> {
         let is_text = matches!(base, Base::Text(_) | Base::Rich(_));
@@ -174,10 +179,10 @@ pub(super) fn build(
             }
         };
 
-        if let Some(children_arr) = children {
+        if !matches!(children, ChildSource::None) {
             let (slots, el) = arena.split(slot);
             let mut failed = None;
-            el.extend_children(Children::new(ctx, children_arr, slots, env, &mut failed));
+            el.extend_children(Children::new(ctx, children, slots, env, &mut failed));
             if let Some(message) = failed {
                 return Err(message);
             }

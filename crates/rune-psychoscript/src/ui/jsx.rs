@@ -2,9 +2,11 @@
 //! whose static literal attributes were hoisted into a module-level frozen template.
 //!
 //! Installed from Rust at VM boot (when `@rune/ui` is enabled) so `prelude.js` and its precompiled
-//! `.psbc` blobs stay untouched. Untouched native built-ins and lazy [`HostNode`]s dispatch directly
-//! to their two-object constructors (`(style, props, ...)`), preserving frozen-template caching,
-//! lazy host-node materialization, and post-boot tamper resistance. When host setup touched or
+//! `.psbc` blobs stay untouched. Untouched native built-ins pass [`Layers`] and [`ChildSource`]
+//! straight to [`build`] without temporary JS arrays, empty JS strings, or wrapper argument probes,
+//! while lazy [`HostNode`]s still receive `(style, props, ...)` with a real JS array when children
+//! are present, preserving frozen-template caching, lazy host-node materialization, and post-boot
+//! tamper resistance. When host setup touched or
 //! replaced `@rune/ui` (or for non-string, unknown, reserved, `virtualList`, or shadowed
 //! `text`/`rich` tags), `style` is shallow-cloned (and merged with `props` when present) into a
 //! fresh mutable plain object before forwarding to the captured `__rune_jsx` closure.
@@ -12,14 +14,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use rune::TextStr;
+
 use crate::bridge::{DirectArgs, HostCtx, Val};
 use crate::handle::JsFn;
 
 use super::host::{HostNode, ui_host};
 use super::nodes::{
-    MAX_CHILD_NEST_DEPTH, MAX_CHILDREN, is_props_obj, ui_box, ui_col, ui_row, ui_spacer, ui_text,
+    BOX, Base, COL, ChildSource, Layers, MAX_CHILD_NEST_DEPTH, MAX_CHILDREN, ROW, SPACER, build,
+    is_props_obj, text_from_str,
 };
-use super::rich::ui_rich;
 
 const BIT_ROW: u8 = 1 << 0;
 const BIT_COL: u8 = 1 << 1;
@@ -30,13 +34,18 @@ const BIT_RICH: u8 = 1 << 5;
 const ALL_BUILTINS: u8 = BIT_ROW | BIT_COL | BIT_BOX | BIT_SPACER | BIT_TEXT | BIT_RICH;
 
 #[derive(Clone, Copy)]
-enum Target {
+enum Builtin {
     Row,
     Col,
     Box,
     Spacer,
-    Text,
     Rich,
+}
+
+#[derive(Clone, Copy)]
+enum Target {
+    Builtin(Builtin),
+    Text,
     Host(usize, bool),
 }
 
@@ -87,12 +96,12 @@ pub(crate) fn install_styled_jsx(
 
 fn builtin_target(name: &str) -> Option<(u8, Target)> {
     match name {
-        "row" => Some((BIT_ROW, Target::Row)),
-        "col" => Some((BIT_COL, Target::Col)),
-        "box" => Some((BIT_BOX, Target::Box)),
-        "spacer" => Some((BIT_SPACER, Target::Spacer)),
+        "row" => Some((BIT_ROW, Target::Builtin(Builtin::Row))),
+        "col" => Some((BIT_COL, Target::Builtin(Builtin::Col))),
+        "box" => Some((BIT_BOX, Target::Builtin(Builtin::Box))),
+        "spacer" => Some((BIT_SPACER, Target::Builtin(Builtin::Spacer))),
         "text" => Some((BIT_TEXT, Target::Text)),
-        "rich" => Some((BIT_RICH, Target::Rich)),
+        "rich" => Some((BIT_RICH, Target::Builtin(Builtin::Rich))),
         _ => None,
     }
 }
@@ -107,7 +116,7 @@ fn lookup(name: &str, state: &State) -> Option<Target> {
         }
         // A `HostNode` shadowing `text` or `rich` still goes through `makeJsx`'s specialized
         // child-coercion branch, so keep it on the fallback path.
-        if matches!(target, Target::Text | Target::Rich) {
+        if matches!(target, Target::Text | Target::Builtin(Builtin::Rich)) {
             return None;
         }
     }
@@ -137,55 +146,45 @@ fn dispatch(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>, state: &State) -> Resul
     let Some(target) = target else {
         return fallback_jsx(ctx, args, tag, style, props_val, state.fallback.as_ref());
     };
-
-    if args.len() <= 3 {
-        return match target {
-            Target::Row => call_with_props(ctx, None, style, props_val, None, ui_row),
-            Target::Col => call_with_props(ctx, None, style, props_val, None, ui_col),
-            Target::Box => call_with_props(ctx, None, style, props_val, None, ui_box),
-            Target::Spacer => call_with_props(ctx, None, style, props_val, None, ui_spacer),
-            Target::Text => {
-                let empty = ctx.new_str("");
-                call_with_props(ctx, Some(empty), style, props_val, None, ui_text)
-            }
-            Target::Rich => {
-                let empty = ctx.new_array(0);
-                call_with_props(ctx, Some(empty), style, props_val, None, ui_rich)
-            }
-            Target::Host(idx, _) => {
-                ensure_host_resolved(ctx, tag, idx, state)?;
-                let (buf, n) = pack_args(None, style, props_val, None);
-                ui_host(ctx, DirectArgs::new(Val::UNDEFINED, &buf[..n]), idx)
-            }
-        };
-    }
-
-    if matches!(target, Target::Text) && args.len() == 4 && args.get(3).is_str() {
-        return call_with_props(ctx, Some(args.get(3)), style, props_val, None, ui_text);
-    }
-
-    let flat = flatten_children(ctx, args)?;
+    let layers = build_layers(style, props_val);
+    let raw = args.tail().tail().tail();
     match target {
-        Target::Row => call_container(ctx, style, props_val, &flat, ui_row),
-        Target::Col => call_container(ctx, style, props_val, &flat, ui_col),
-        Target::Box => call_container(ctx, style, props_val, &flat, ui_box),
-        Target::Spacer => call_container(ctx, style, props_val, &flat, ui_spacer),
-        Target::Text => {
-            let label = join_text_children(ctx, &flat)?;
-            call_with_props(ctx, Some(label), style, props_val, None, ui_text)
+        Target::Builtin(builtin) if raw.is_empty() => {
+            build_builtin(ctx, builtin, layers, ChildSource::None)
         }
-        Target::Rich => {
-            let items = ctx.new_array_from(&flat);
-            call_with_props(ctx, Some(items), style, props_val, None, ui_rich)
+        Target::Builtin(builtin) if are_children_flat(ctx, raw) => {
+            build_builtin(ctx, builtin, layers, ChildSource::Args(raw))
+        }
+        Target::Builtin(builtin) => {
+            let flat = flatten_children(ctx, raw)?;
+            let items = flat.as_slice();
+            let source = if items.is_empty() {
+                ChildSource::None
+            } else {
+                ChildSource::Slice(items)
+            };
+            build_builtin(ctx, builtin, layers, source)
+        }
+        Target::Text => {
+            let content = read_text_children(ctx, raw)?;
+            build(ctx, Base::Text(content), layers, ChildSource::None)
+                .map_err(|msg| ctx.error(&msg))
         }
         Target::Host(idx, is_container) => {
-            ensure_host_resolved(ctx, tag, idx, state)?;
-            let (lead, tail) = if !is_container && !flat.is_empty() && all_text_or_num(&flat) {
-                (Some(join_text_children(ctx, &flat)?), None)
+            let (buf, n) = if raw.is_empty() {
+                ensure_host_resolved(ctx, tag, idx, state)?;
+                pack_args(None, style, props_val, None)
             } else {
-                (None, (!flat.is_empty()).then(|| ctx.new_array_from(&flat)))
+                let flat = flatten_children(ctx, raw)?;
+                let items = flat.as_slice();
+                ensure_host_resolved(ctx, tag, idx, state)?;
+                let (lead, tail) = if !is_container && !items.is_empty() && all_text_or_num(items) {
+                    (Some(join_text_children(ctx, items)?), None)
+                } else {
+                    (None, (!items.is_empty()).then(|| ctx.new_array_from(items)))
+                };
+                pack_args(lead, style, props_val, tail)
             };
-            let (buf, n) = pack_args(lead, style, props_val, tail);
             ui_host(ctx, DirectArgs::new(Val::UNDEFINED, &buf[..n]), idx)
         }
     }
@@ -213,15 +212,84 @@ fn ensure_host_resolved(
     Ok(())
 }
 
-fn call_container(
+const INLINE_CHILDREN: usize = 16;
+
+/// Stack storage for up to [`INLINE_CHILDREN`] flattened JSX children before spilling to a `Vec`.
+enum FlatChildren {
+    Inline { items: [Val; INLINE_CHILDREN], len: usize },
+    Heap(Vec<Val>),
+}
+
+impl FlatChildren {
+    #[inline]
+    fn new() -> Self {
+        Self::Inline { items: [Val::UNDEFINED; INLINE_CHILDREN], len: 0 }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[Val] {
+        match self {
+            Self::Inline { items, len } => &items[..*len],
+            Self::Heap(vec) => vec.as_slice(),
+        }
+    }
+
+    fn push(&mut self, item: Val) {
+        match self {
+            Self::Inline { items, len } if *len < INLINE_CHILDREN => {
+                items[*len] = item;
+                *len += 1;
+            }
+            Self::Inline { items, len } => {
+                let mut vec: Vec<Val> = Vec::with_capacity(INLINE_CHILDREN * 2);
+                vec.extend_from_slice(&items[..*len]);
+                vec.push(item);
+                *self = Self::Heap(vec);
+            }
+            Self::Heap(vec) => vec.push(item),
+        }
+    }
+}
+
+#[inline]
+fn build_layers(style: Val, props_val: Val) -> Layers {
+    match (style.is_nullish(), props_val.is_nullish()) {
+        (false, false) => Layers { style: Some(style), props: Some(props_val) },
+        (false, true) => Layers::one(style),
+        (true, false) => Layers::one(props_val),
+        (true, true) => Layers::NONE,
+    }
+}
+
+#[inline]
+fn build_builtin(
     ctx: &mut HostCtx<'_>,
-    style: Val,
-    props_val: Val,
-    flat: &[Val],
-    f: fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
+    builtin: Builtin,
+    layers: Layers,
+    source: ChildSource<'_>,
 ) -> Result<Val, Val> {
-    let tail = (!flat.is_empty()).then(|| ctx.new_array_from(flat));
-    call_with_props(ctx, None, style, props_val, tail, f)
+    let (base, children) = match builtin {
+        Builtin::Row => (Base::Box(ROW.0, ROW.1), source),
+        Builtin::Col => (Base::Box(COL.0, COL.1), source),
+        Builtin::Box => (Base::Box(BOX.0, BOX.1), source),
+        Builtin::Spacer => (Base::Box(SPACER.0, SPACER.1), source),
+        Builtin::Rich => (Base::Rich(source), ChildSource::None),
+    };
+    build(ctx, base, layers, children).map_err(|msg| ctx.error(&msg))
+}
+
+#[inline]
+fn are_children_flat(ctx: &HostCtx<'_>, children: DirectArgs<'_>) -> bool {
+    if children.len() > MAX_CHILDREN {
+        return false;
+    }
+    for i in 0..children.len() {
+        let item = children.get(i);
+        if item.is_nullish() || item.as_bool().is_some() || ctx.is_array(item) {
+            return false;
+        }
+    }
+    true
 }
 
 fn pack_args(
@@ -251,29 +319,17 @@ fn pack_args(
     (buf, n)
 }
 
-fn call_with_props(
-    ctx: &mut HostCtx<'_>,
-    lead: Option<Val>,
-    style: Val,
-    props_val: Val,
-    tail: Option<Val>,
-    f: fn(&mut HostCtx<'_>, DirectArgs<'_>) -> Result<Val, Val>,
-) -> Result<Val, Val> {
-    let (buf, n) = pack_args(lead, style, props_val, tail);
-    f(ctx, DirectArgs::new(Val::UNDEFINED, &buf[..n]))
-}
-
 enum ChildErr {
     Depth,
     TooMany,
     Thrown(Val),
 }
 
-fn flatten_children(ctx: &mut HostCtx<'_>, args: DirectArgs<'_>) -> Result<Vec<Val>, Val> {
-    let mut flat = Vec::with_capacity(args.len().saturating_sub(3));
+fn flatten_children(ctx: &mut HostCtx<'_>, children: DirectArgs<'_>) -> Result<FlatChildren, Val> {
+    let mut flat = FlatChildren::new();
     let mut seen = 0usize;
-    for i in 3..args.len() {
-        if let Err(err) = push_jsx_child(ctx, args.get(i), 0, &mut seen, &mut flat) {
+    for i in 0..children.len() {
+        if let Err(err) = push_jsx_child(ctx, children.get(i), 0, &mut seen, &mut flat) {
             return Err(match err {
                 ChildErr::Depth => ctx.error("children arrays nested too deeply"),
                 ChildErr::TooMany => ctx.error(&format!("too many children (max {MAX_CHILDREN})")),
@@ -289,7 +345,7 @@ fn push_jsx_child(
     item: Val,
     depth: usize,
     seen: &mut usize,
-    out: &mut Vec<Val>,
+    out: &mut FlatChildren,
 ) -> Result<(), ChildErr> {
     if item.is_nullish() || item.as_bool().is_some() {
         return Ok(());
@@ -308,7 +364,7 @@ fn push_jsx_child(
         }
         return Ok(());
     }
-    if out.len() >= MAX_CHILDREN {
+    if out.as_slice().len() >= MAX_CHILDREN {
         return Err(ChildErr::TooMany);
     }
     out.push(item);
@@ -319,13 +375,29 @@ fn all_text_or_num(flat: &[Val]) -> bool {
     flat.iter().all(|c| c.is_str() || c.as_f64().is_some())
 }
 
-fn join_text_children(ctx: &mut HostCtx<'_>, flat: &[Val]) -> Result<Val, Val> {
-    if flat.is_empty() {
-        return Ok(ctx.new_str(""));
+fn read_text_children(ctx: &mut HostCtx<'_>, raw: DirectArgs<'_>) -> Result<TextStr, Val> {
+    if raw.is_empty() {
+        return Ok(TextStr::EMPTY);
     }
-    if flat.len() == 1 && flat[0].is_str() {
-        return Ok(flat[0]);
+    if raw.len() == 1
+        && let Some(s) = ctx.with_str(raw.get(0), text_from_str)
+    {
+        return Ok(s);
     }
+    let flat = flatten_children(ctx, raw)?;
+    let items = flat.as_slice();
+    if items.is_empty() {
+        return Ok(TextStr::EMPTY);
+    }
+    if items.len() == 1
+        && let Some(s) = ctx.with_str(items[0], text_from_str)
+    {
+        return Ok(s);
+    }
+    Ok(TextStr::from(join_text_buf(ctx, items)?))
+}
+
+fn join_text_buf(ctx: &mut HostCtx<'_>, flat: &[Val]) -> Result<String, Val> {
     let mut out = String::new();
     for &c in flat {
         if c.as_f64().is_some() {
@@ -339,6 +411,17 @@ fn join_text_children(ctx: &mut HostCtx<'_>, flat: &[Val]) -> Result<Val, Val> {
             )));
         }
     }
+    Ok(out)
+}
+
+fn join_text_children(ctx: &mut HostCtx<'_>, flat: &[Val]) -> Result<Val, Val> {
+    if flat.is_empty() {
+        return Ok(ctx.new_str(""));
+    }
+    if flat.len() == 1 && flat[0].is_str() {
+        return Ok(flat[0]);
+    }
+    let out = join_text_buf(ctx, flat)?;
     Ok(ctx.new_str(&out))
 }
 
@@ -378,4 +461,239 @@ fn fallback_jsx(
         call_args.push(args.get(i));
     }
     ctx.call_fn_val(f, Val::UNDEFINED, &call_args)
+}
+
+#[cfg(test)]
+#[cfg(feature = "compiler")]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use rune::{El, TextStr};
+
+    use super::super::rich::APPLIED;
+    use super::{FlatChildren, INLINE_CHILDREN, build_layers};
+    use crate::bridge::Val;
+    use crate::{HostNode, Script, ScriptOptions, Sources};
+
+    fn find_by_key<'a>(el: &'a El, key: &str) -> Option<&'a El> {
+        if el.key_ref() == Some(key) {
+            return Some(el);
+        }
+        el.children.iter().find_map(|child| find_by_key(child, key))
+    }
+
+    fn text_of<'a>(root: &'a El, key: &str) -> &'a TextStr {
+        let el = find_by_key(root, key).unwrap_or_else(|| panic!("missing key {key}"));
+        &el.text
+            .as_ref()
+            .unwrap_or_else(|| panic!("key {key} is not a text element"))
+            .content
+    }
+
+    fn child_texts(root: &El, key: &str) -> Vec<String> {
+        let el = find_by_key(root, key).unwrap_or_else(|| panic!("missing key {key}"));
+        el.children
+            .iter()
+            .map(|c| {
+                c.text
+                    .as_ref()
+                    .map_or_else(String::new, |t| t.content.as_str().to_owned())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn flat_children_stays_inline_through_cap_and_spills_in_order() {
+        let mut buf = FlatChildren::new();
+        assert!(matches!(buf, FlatChildren::Inline { .. }));
+        assert!(buf.as_slice().is_empty());
+
+        for i in 0..INLINE_CHILDREN {
+            buf.push(Val::num(i as f64));
+        }
+        assert!(matches!(buf, FlatChildren::Inline { .. }));
+        assert_eq!(buf.as_slice().len(), INLINE_CHILDREN);
+        let inline_vals: Vec<Option<f64>> = buf.as_slice().iter().map(|v| v.as_f64()).collect();
+        let want_inline: Vec<Option<f64>> = (0..INLINE_CHILDREN).map(|i| Some(i as f64)).collect();
+        assert_eq!(inline_vals, want_inline);
+
+        buf.push(Val::num(INLINE_CHILDREN as f64));
+        buf.push(Val::num((INLINE_CHILDREN + 1) as f64));
+        assert!(matches!(buf, FlatChildren::Heap(_)));
+        let heap_vals: Vec<Option<f64>> = buf.as_slice().iter().map(|v| v.as_f64()).collect();
+        let want_heap: Vec<Option<f64>> =
+            (0..INLINE_CHILDREN + 2).map(|i| Some(i as f64)).collect();
+        assert_eq!(heap_vals, want_heap);
+    }
+
+    #[test]
+    fn build_layers_normalizes_single_and_paired_objects() {
+        let a = Val::token(1);
+        let b = Val::token(2);
+
+        let none = build_layers(Val::NULL, Val::UNDEFINED);
+        assert!(none.style.is_none() && none.props.is_none());
+
+        let style_only = build_layers(a, Val::NULL);
+        assert_eq!(style_only.style.and_then(Val::as_token), Some(1));
+        assert!(style_only.props.is_none());
+
+        let props_only = build_layers(Val::UNDEFINED, b);
+        assert_eq!(props_only.style.and_then(Val::as_token), Some(2));
+        assert!(props_only.props.is_none());
+
+        let both = build_layers(a, b);
+        assert_eq!(both.style.and_then(Val::as_token), Some(1));
+        assert_eq!(both.props.and_then(Val::as_token), Some(2));
+    }
+
+    #[test]
+    fn direct_children_inline_spill_empty_text_rich_and_host() {
+        let host_counts: Rc<RefCell<Vec<(usize, Option<String>)>>> = Rc::default();
+        let host_counts_in = Rc::clone(&host_counts);
+        let card = HostNode::new("card", move |a| {
+            host_counts_in
+                .borrow_mut()
+                .push((a.children.len(), a.content().map(str::to_owned)));
+            Ok(rune::el())
+        });
+
+        let src = r#"
+export default {
+  render() {
+    const many = [];
+    for (let i = 0; i < 18; i++) many.push("s" + i);
+    const propsOnly = { key: "np", w: 12 };
+    let nested32 = "ok32";
+    for (let i = 0; i < 32; i++) nested32 = [nested32];
+    return (
+      <col w={320} h={200}>
+        <row key="er" w={10} />
+        <col key="ec" w={10} />
+        <box key="eb" w={10} />
+        <spacer key="es" grow={1} />
+        <text key="et" size={12} />
+        <text key="st" size={12}>{"hi {1}"}</text>
+        <text key="ft" size={12}>{false}{true}{null}{undefined}</text>
+        <row key="fr" w={10}>{false}{true}{null}{undefined}{[]}</row>
+        <row key="flat18" w={10}>
+          {"f0"}{"f1"}{"f2"}{"f3"}{"f4"}{"f5"}{"f6"}{"f7"}{"f8"}
+          {"f9"}{"f10"}{"f11"}{"f12"}{"f13"}{"f14"}{"f15"}{"f16"}{"f17"}
+        </row>
+        <row key="flt" w={10}>{true}{"a"}{false}{<>{"b"}{"c"}</>}{["d", [null, "e"]]}</row>
+        <row key="spill" w={10}>{false}{many}</row>
+        <row key="d32" w={10}>{nested32}</row>
+        <rich key="erich" size={12} />
+        <rich key="frich" size={12}>{"a"}{ { text: "b", bold: true } }{3}</rich>
+        <rich key="fltrich" size={12}>{true}{false}{["x", { text: "y", italic: true }]}</rich>
+        <card w={10}><box w={1} />{[<box w={2} />, false]}</card>
+        <card w={10}>hi {4}</card>
+        {__rune_jsx_s("box", null, propsOnly, "ok")}
+      </col>
+    );
+  },
+  deep() {
+    let a = "x";
+    for (let i = 0; i < 33; i++) a = [a];
+    return <row w={10}>{a}</row>;
+  },
+  badProps() {
+    return __rune_jsx_s("row", 42, null);
+  },
+  throwing() {
+    const arr = new Array(1);
+    Object.defineProperty(Object.prototype, 0, {
+      configurable: true,
+      get() {
+        throw new Error("getter-boom");
+      },
+    });
+    try {
+      return <row w={10}>{arr}</row>;
+    } finally {
+      delete Object.prototype[0];
+    }
+  },
+};
+"#;
+        let script = Script::with_options(
+            "jsx_direct_children",
+            Sources::new().with("init.tsx", src),
+            ScriptOptions::new().node(card),
+        );
+        assert!(script.error().is_none(), "start: {:?}", script.error());
+
+        APPLIED.with(|a| a.borrow_mut().clear());
+        let root = script.render_uncached::<()>("render", false);
+        assert!(script.log().is_empty(), "logs: {:?}", script.log());
+
+        for key in ["er", "ec", "eb", "es", "fr"] {
+            assert!(child_texts(&root, key).is_empty(), "key={key}");
+        }
+        assert!(matches!(text_of(&root, "et"), TextStr::Static("")));
+        assert!(matches!(text_of(&root, "ft"), TextStr::Static("")));
+        assert_eq!(text_of(&root, "st").as_str(), "hi {1}");
+
+        let want_flat: Vec<String> = (0..18).map(|i| format!("f{i}")).collect();
+        assert_eq!(child_texts(&root, "flat18"), want_flat);
+        assert_eq!(child_texts(&root, "flt"), ["a", "b", "c", "d", "e"]);
+        let want_spill: Vec<String> = (0..18).map(|i| format!("s{i}")).collect();
+        assert_eq!(child_texts(&root, "spill"), want_spill);
+        assert_eq!(child_texts(&root, "d32"), ["ok32"]);
+        assert_eq!(child_texts(&root, "np"), ["ok"]);
+
+        assert_eq!(text_of(&root, "erich").as_str(), "");
+        assert_eq!(text_of(&root, "frich").as_str(), "ab3");
+        assert_eq!(text_of(&root, "fltrich").as_str(), "xy");
+        APPLIED.with(|a| {
+            let applied = a.borrow();
+            assert_eq!(applied.len(), 3);
+            assert_eq!((applied[0].content.as_str(), applied[0].spans.len()), ("", 0));
+            assert_eq!(
+                (applied[1].content.as_str(), applied[1].spans.len()),
+                ("ab3", 1)
+            );
+            assert_eq!(
+                (applied[2].content.as_str(), applied[2].spans.len()),
+                ("xy", 1)
+            );
+        });
+        assert_eq!(
+            host_counts.borrow().as_slice(),
+            &[(2, None), (0, Some("hi 4".to_owned()))]
+        );
+
+        assert!(find_by_key(&script.render_uncached::<()>("deep", false), "deep").is_none());
+        assert!(
+            script
+                .log()
+                .iter()
+                .any(|l| l.message.contains("children arrays nested too deeply")),
+            "expected depth error in {:?}",
+            script.log()
+        );
+        assert!(
+            find_by_key(&script.render_uncached::<()>("badProps", false), "badProps").is_none()
+        );
+        assert!(
+            script
+                .log()
+                .iter()
+                .any(|l| l.message.contains("JSX props must be an object, null, or undefined")),
+            "expected props error in {:?}",
+            script.log()
+        );
+        assert!(
+            find_by_key(&script.render_uncached::<()>("throwing", false), "throwing").is_none()
+        );
+        assert!(
+            script
+                .log()
+                .iter()
+                .any(|l| l.message.contains("getter-boom")),
+            "expected getter error in {:?}",
+            script.log()
+        );
+    }
 }
