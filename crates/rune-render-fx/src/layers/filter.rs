@@ -38,6 +38,7 @@ use super::*;
 ///   bits 9..=10 = `LayerFilter` (`0 = Linear`, `1 = Nearest`, `2 = Sharp`),
 ///   bit 11 (`2048`) = target carries generated mips (`mip_level_count > 1`).
 /// - `radii` carries an optional `El::cutout_circle` hole `[cx, cy, r_in, r_out]`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) const FILTERED_WGSL: &str = r#"
 struct Globals {
     viewport: vec2<f32>,
@@ -185,6 +186,9 @@ fn fs(i: Out) -> @location(0) vec4<f32> {
     return color * i.fill.a * clip_alpha_stops(screen, i.clip, i.fade, g.flags.zw) * filtered_hole_alpha(screen, i.radii);
 }
 "#;
+/// Filtered affine/perspective composite shader body (pre-minified on `wasm32`).
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FILTERED_WGSL: &str = crate::fx_wgsl::LAYER_FILTER;
 
 /// Complete WGSL source (`clip.wgsl` + [`FILTERED_WGSL`]) for filtered affine layer composites.
 #[inline]

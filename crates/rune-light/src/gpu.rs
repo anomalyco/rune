@@ -2,24 +2,29 @@
 
 #![forbid(unsafe_code)]
 
-pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions))))]
+pub(crate) const COMMON: &str = crate::wgsl::COMMON;
 
 pub(crate) fn module(device: &rune_gpu::Device, label: &str, src: &str) -> rune_gpu::ShaderModule {
     crate::metal::register_builtin_library();
     crate::dxbc::register_builtin_library();
     crate::spv::register_builtin_library();
+    // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
+    // regrows through the whole shader text. Release Apple builds pass a pre-joined sentinel.
+    #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions))))]
+    let source = [COMMON, "\n", src].concat().into();
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions)))]
+    let source = src.into();
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
-        // `concat` sizes the buffer once; `format!` of only arguments starts at zero capacity and
-        // regrows through the whole shader text.
-        source: rune_gpu::ShaderSource::Wgsl([COMMON, "\n", src].concat().into()),
+        source: rune_gpu::ShaderSource::Wgsl(source),
     })
 }
 
 /// `gi.wgsl`'s shared header and its `// ---- <name>` section.
+#[cfg(all(not(target_arch = "wasm32"), not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions)))))]
 fn gi_parts(name: &str) -> (&'static str, &'static str) {
-    let src: &'static str = include_str!("shaders/gi.wgsl");
-    let mut parts = src.split("// ---- ");
+    let mut parts = crate::wgsl::GI.split("// ---- ");
     let header = parts.next().unwrap_or_default();
     let body = parts.find(|p| p.starts_with(name)).unwrap_or_default();
     (header, body)
@@ -32,16 +37,38 @@ pub(crate) fn gi_section(name: &str) -> String {
     [header, "\n// ---- ", body].concat()
 }
 
-/// [`module`] of `COMMON` plus one `gi.wgsl` section, joined in one exact-size `concat`
-/// instead of building the section first and copying it again behind `COMMON`.
+/// [`module`] of the shared lighting header plus one `gi.wgsl` section, joined in one exact-size
+/// `concat` (or a pre-joined `"b3:<64-hex>"` sentinel on release Apple builds).
 pub(crate) fn gi_module(device: &rune_gpu::Device, label: &str, name: &str) -> rune_gpu::ShaderModule {
     crate::metal::register_builtin_library();
     crate::dxbc::register_builtin_library();
     crate::spv::register_builtin_library();
-    let (header, body) = gi_parts(name);
+    #[cfg(all(not(target_arch = "wasm32"), not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions)))))]
+    let source = {
+        let (header, body) = gi_parts(name);
+        [COMMON, "\n", header, "\n// ---- ", body].concat().into()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let source = {
+        let body = match name {
+            "scene" => crate::wgsl::GI_SCENE,
+            "cascades" => crate::wgsl::GI_CASCADES,
+            "fluence" => crate::wgsl::GI_FLUENCE,
+            _ => "",
+        };
+        [COMMON, "\n", crate::wgsl::GI_HEADER, "\n", body].concat().into()
+    };
+    #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions)))]
+    let source = match name {
+        "scene" => crate::wgsl::GI_SCENE,
+        "cascades" => crate::wgsl::GI_CASCADES,
+        "fluence" => crate::wgsl::GI_FLUENCE,
+        _ => "",
+    }
+    .into();
     device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
         label: Some(label),
-        source: rune_gpu::ShaderSource::Wgsl([COMMON, "\n", header, "\n// ---- ", body].concat().into()),
+        source: rune_gpu::ShaderSource::Wgsl(source),
     })
 }
 

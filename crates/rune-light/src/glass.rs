@@ -318,9 +318,16 @@ pub struct GlassRenderer {
 }
 
 pub(crate) fn section(name: &str) -> &'static str {
-    let src = include_str!("shaders/glass.wgsl");
-    let (main, pyr) = src.split_once("// ---- pyramid ----").unwrap_or((src, ""));
-    if name == "pyramid" { pyr } else { main }
+    #[cfg(any(target_arch = "wasm32", all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions))))]
+    {
+        if name == "pyramid" { crate::wgsl::GLASS_PYRAMID } else { crate::wgsl::GLASS }
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions)))))]
+    {
+        let src = crate::wgsl::GLASS;
+        let (main, pyr) = src.split_once("// ---- pyramid ----").unwrap_or((src, ""));
+        if name == "pyramid" { pyr } else { main }
+    }
 }
 
 /// Dimensions of each level in the glass frost pyramid for a target of `(width, height)`.

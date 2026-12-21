@@ -13,17 +13,19 @@ use crate::pack::KINDS;
 // `tests::clip_wgsl_matches_rune`) so `rune-fx` builds without reaching outside its crate root
 // under name-version vendoring (e.g. Nix `importCargoLock`) or `cargo package`, while keeping
 // `rune-fx` free of a runtime dependency on `rune`.
-pub(crate) const CLIP: &str = include_str!("shaders/clip.wgsl");
-pub(crate) const COMMON: &str = include_str!("shaders/common.wgsl");
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions))))]
+pub(crate) const CLIP: &str = crate::wgsl::CLIP;
+#[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions))))]
+pub(crate) const COMMON: &str = crate::wgsl::COMMON;
 pub(crate) const SOURCES: [(&str, &str); KINDS] = [
-    ("glow", include_str!("shaders/glow.wgsl")),
-    ("pulse", include_str!("shaders/pulse.wgsl")),
-    ("electric", include_str!("shaders/electric.wgsl")),
-    ("fire", include_str!("shaders/fire.wgsl")),
-    ("distort", include_str!("shaders/distort.wgsl")),
-    ("motion", include_str!("shaders/motion.wgsl")),
-    ("extras", include_str!("shaders/extras.wgsl")),
-    ("fill", include_str!("shaders/fill.wgsl")),
+    ("glow", crate::wgsl::GLOW),
+    ("pulse", crate::wgsl::PULSE),
+    ("electric", crate::wgsl::ELECTRIC),
+    ("fire", crate::wgsl::FIRE),
+    ("distort", crate::wgsl::DISTORT),
+    ("motion", crate::wgsl::MOTION),
+    ("extras", crate::wgsl::EXTRAS),
+    ("fill", crate::wgsl::FILL),
 ];
 
 pub(crate) const BLENDS: usize = 2;
@@ -185,11 +187,15 @@ impl Pipes {
     fn module(&self, kind: usize) -> &rune_gpu::ShaderModule {
         self.modules[kind].get_or_init(|| {
             let (name, src) = SOURCES[kind];
+            // One exact-size allocation for the joined shader text, instead of `format!` regrowing
+            // from zero capacity. Release Apple builds pass a pre-joined `"b3:<64-hex>"` sentinel.
+            #[cfg(not(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions))))]
+            let source = [CLIP, "\n", COMMON, "\n", src].concat().into();
+            #[cfg(all(any(target_os = "macos", target_os = "ios"), not(test), not(debug_assertions)))]
+            let source = src.into();
             self.device.create_shader_module(rune_gpu::ShaderModuleDescriptor {
                 label: Some(name),
-                // One exact-size allocation for the joined shader text, instead of `format!` regrowing
-                // from zero capacity.
-                source: rune_gpu::ShaderSource::Wgsl([CLIP, "\n", COMMON, "\n", src].concat().into()),
+                source: rune_gpu::ShaderSource::Wgsl(source),
             })
         })
     }
