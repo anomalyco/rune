@@ -39,9 +39,9 @@
 //! macOS on Apple silicon only; `scripts/cost-attribution.py` buckets them. `--repeat N` runs each
 //! case N times on fresh runtimes, for more samples.
 //!
-//! CARGO_PROFILE_PERF_DEBUG=limited cargo build --profile perf -p rune-kit \
-//!   --example layout_text_cost --features markdown,frame-profile
-//! target/perf/examples/layout_text_cost [--case stack,list] [--kb 50] [--mode time|sample|heap] [--out FILE] [--repeat N]
+//! CARGO_PROFILE_PERF_DEBUG=limited cargo build --profile perf -p kit-bench \
+//!   --bin layout_text_cost --features frame-profile,text-edit
+//! target/perf/layout_text_cost [--case stack,list] [--kb 50] [--mode time|sample|heap] [--out FILE] [--repeat N]
 mod probe;
 
 use std::borrow::Cow;
@@ -50,7 +50,7 @@ use std::fmt::Write as _;
 
 use rune::text::TextSystem;
 use rune::{Color, Cx, El, Env, GrowthSpec, Ime, Runtime, ScrollSpec, TextEdit, TextStyle, col, row, text, text_input};
-use rune_kit::{Badge, Button, ButtonVariant, Card, Kit, Markdown, MarkdownStyle, Switch};
+use rune_kit_core::{Badge, Button, ButtonVariant, Card, Kit, Markdown, MarkdownStyle, Switch};
 
 #[global_allocator]
 static ALLOC: probe::Probe = probe::Probe;
