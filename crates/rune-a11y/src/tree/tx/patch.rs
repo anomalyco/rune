@@ -72,13 +72,14 @@ impl TxScratch {
     }
 }
 
-/// Partitions `updated` in place in `O(n)` with one `is_text_run` query per entry so every
-/// `TextRun` precedes all non-`TextRun` entries without heap allocation.
+/// Stably partitions `updated` in `O(n)` using reusable scratch `non_text_runs` so every
+/// `TextRun` precedes all non-`TextRun` entries while preserving relative order in both groups.
 ///
-/// Relative order among `TextRun` entries is preserved; non-`TextRun` order is unspecified
-/// (matching the prior unstable sort contract).
+/// Queries `is_text_run` once per entry and returns without touching `non_text_runs` when every
+/// `TextRun` already sits before every non-`TextRun` (zero steady-state allocation once warmed).
 pub(super) fn partition_text_runs_first(
     updated: &mut [(NodeId, ChangeFlags)],
+    non_text_runs: &mut Vec<(NodeId, ChangeFlags)>,
     mut is_text_run: impl FnMut(NodeId) -> bool,
 ) {
     let len = updated.len();
@@ -86,12 +87,31 @@ pub(super) fn partition_text_runs_first(
     while write < len && is_text_run(updated[write].0) {
         write += 1;
     }
-    for read in (write + 1)..len {
-        if is_text_run(updated[read].0) {
-            updated.swap(write, read);
+    if write == len {
+        return;
+    }
+    let mut read = write + 1;
+    while read < len && !is_text_run(updated[read].0) {
+        read += 1;
+    }
+    if read == len {
+        return;
+    }
+    non_text_runs.clear();
+    non_text_runs.extend_from_slice(&updated[write..read]);
+    updated[write] = updated[read];
+    write += 1;
+    for pos in (read + 1)..len {
+        let item = updated[pos];
+        if is_text_run(item.0) {
+            updated[write] = item;
             write += 1;
+        } else {
+            non_text_runs.push(item);
         }
     }
+    updated[write..].copy_from_slice(non_text_runs);
+    non_text_runs.clear();
 }
 
 impl TreeTx<'_> {
@@ -103,10 +123,10 @@ impl TreeTx<'_> {
     /// pre-transaction [`NodeEntry`] in `old_overrides` and recording
     /// [`ChangeFlags::BOUNDS_OR_TRANSFORM`] (plus [`ChangeFlags::ROLE_OR_FLAGS`] when `HAS_BOUNDS`
     /// toggles between `Some` and `None`, matching `diff_node`) for
-    /// `BridgeChangeHandler::node_updated`. When either the old or new `transform` is `Some`,
-    /// `stats` is updated around the transform mutation (and any newly empty out-of-line
-    /// `NodeMore` box is pruned when clearing `transform`); `None -> None` bounds-only patches
-    /// leave `NodeStats` unchanged and skip recomputing it.
+    /// `BridgeChangeHandler::node_updated`. When either the old or new `transform` is `Some`, or
+    /// `transform` is `None` on a node holding an already-empty out-of-line `NodeMore` box,
+    /// `stats` is updated around the mutation and any empty `NodeMore` box is pruned; `None ->
+    /// None` bounds-only patches on nodes without an empty `NodeMore` skip recomputing `NodeStats`.
     #[doc(hidden)]
     pub fn patch_geometry(
         &mut self,
@@ -138,9 +158,9 @@ impl TreeTx<'_> {
             Some(r) => entry.node.set_bounds(r),
             None => entry.node.clear_bounds(),
         }
-        // Inline `bounds` and `HAS_BOUNDS` do not affect `NodeStats` or `NodeMore`, so only
-        // refresh `stats` and prune `NodeMore` when a transform is added, replaced, or cleared.
-        if had_transform || transform.is_some() {
+        // Inline `bounds` and `HAS_BOUNDS` do not affect `NodeStats`, so skip recomputing `stats`
+        // on `None -> None` patches unless a pre-existing empty `NodeMore` can be pruned.
+        if had_transform || transform.is_some() || entry.node.has_empty_more() {
             self.stats.sub(NodeStats::of(&entry.node));
             match transform {
                 Some(tf) => entry.node.set_transform(tf),

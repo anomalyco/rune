@@ -63,6 +63,7 @@ pub(super) struct TxScratch {
     added: Vec<NodeId>,
     removed: Vec<NodeId>,
     updated: Vec<(NodeId, ChangeFlags)>,
+    pub(super) non_text_runs: Vec<(NodeId, ChangeFlags)>,
     updated_idx: FxHashMap<NodeId, usize>,
     pub(super) updated_has_text_run: bool,
     relink_parents: Vec<NodeId>,
@@ -79,6 +80,7 @@ impl TxScratch {
         self.old_overrides.clear();
         self.old_parent_overrides.clear();
         self.updated.clear();
+        self.non_text_runs.clear();
         self.updated_has_text_run = false;
         self.old_children_to_prune.clear();
         self.detach_queue.clear();
@@ -94,6 +96,7 @@ impl TxScratch {
             + self.added.capacity() * core::mem::size_of::<NodeId>()
             + self.removed.capacity() * core::mem::size_of::<NodeId>()
             + self.updated.capacity() * core::mem::size_of::<(NodeId, ChangeFlags)>()
+            + self.non_text_runs.capacity() * core::mem::size_of::<(NodeId, ChangeFlags)>()
             + self.updated_idx.capacity() * core::mem::size_of::<(NodeId, usize)>()
             + self.relink_parents.capacity() * core::mem::size_of::<NodeId>()
             + self.old_children_to_prune.capacity() * core::mem::size_of::<(NodeId, usize, usize)>()
@@ -113,6 +116,7 @@ impl TxScratch {
         for m in [&mut self.updated_idx, &mut self.cur_child_pos] { cap_map(m); }
         for v in [&mut self.added, &mut self.removed, &mut self.relink_parents, &mut self.child_ids, &mut self.link_stack] { cap_vec(v); }
         cap_vec(&mut self.updated);
+        cap_vec(&mut self.non_text_runs);
         cap_vec(&mut self.old_children_to_prune);
         if self.detach_queue.capacity() > VEC_CAP { self.detach_queue.shrink_to(VEC_CAP); }
     }
@@ -405,14 +409,13 @@ impl A11yTree {
                 prune_detached(guard.nodes, old_root, guard.stats, guard.tx);
             }
 
-            // Emit TextRun updates before their parent TextInput with zero heap allocation so
-            // macOS EventGenerator records text_changed hints first.
+            // Emit TextRun updates first while preserving non-TextRun order (e.g. `Label` before
+            // parent `Button` for Windows UIA) with zero steady-state heap allocation.
             if guard.tx.updated_has_text_run && guard.tx.updated.len() > 1 {
                 let nodes_ref = &*guard.nodes;
-                patch::partition_text_runs_first(&mut guard.tx.updated, |id| {
-                    nodes_ref
-                        .get(&id)
-                        .is_some_and(|e| e.node.role() == Role::TextRun)
+                let tx = &mut *guard.tx;
+                patch::partition_text_runs_first(&mut tx.updated, &mut tx.non_text_runs, |id| {
+                    nodes_ref.get(&id).is_some_and(|e| e.node.role() == Role::TextRun)
                 });
             }
 

@@ -510,10 +510,16 @@ impl NodeMore {
 }
 
 impl Node {
+    /// Returns whether an out-of-line `NodeMore` allocation is present with all fields empty.
+    #[inline]
+    pub(crate) fn has_empty_more(&self) -> bool {
+        self.more.as_deref().is_some_and(NodeMore::is_empty)
+    }
+
     /// Drops an out-of-line `NodeMore` allocation once all of its fields are empty.
     #[inline]
     pub(crate) fn prune_empty_more(&mut self) {
-        if self.more.as_deref().is_some_and(NodeMore::is_empty) {
+        if self.has_empty_more() {
             self.more = None;
         }
     }
