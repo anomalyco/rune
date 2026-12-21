@@ -1,208 +1,368 @@
-//! Pointer, touch and keyboard events from the surface's own seat.
+//! Applying routed pointer, touch, pinch, keyboard, and text-input events on a `LayerSurface`'s
+//! UI-thread [`State`].
 
+use super::seat::{KeyPressState, PointerTarget, RoutedSeatEvent, SurfaceToken};
 use super::*;
 
-fn pointer_axis(axis: wl_pointer::Axis) -> Option<pointer::Axis> {
-    match axis {
-        wl_pointer::Axis::VerticalScroll => Some(pointer::Axis::Vertical),
-        wl_pointer::Axis::HorizontalScroll => Some(pointer::Axis::Horizontal),
-        _ => None,
-    }
-}
-
-fn pointer_axis_source(source: wl_pointer::AxisSource) -> Option<pointer::AxisSource> {
-    match source {
-        wl_pointer::AxisSource::Wheel => Some(pointer::AxisSource::Wheel),
-        wl_pointer::AxisSource::Finger => Some(pointer::AxisSource::Finger),
-        wl_pointer::AxisSource::Continuous => Some(pointer::AxisSource::Continuous),
-        wl_pointer::AxisSource::WheelTilt => Some(pointer::AxisSource::WheelTilt),
-        _ => None,
-    }
-}
-
-impl Dispatch<WlPointer, ()> for State {
-    fn event(state: &mut Self, wl_pointer: &WlPointer, event: wl_pointer::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+impl State {
+    pub(super) fn apply_seat_event(
+        &mut self,
+        globals: &SharedGlobals,
+        token: SurfaceToken,
+        event: RoutedSeatEvent,
+    ) {
         match event {
-            wl_pointer::Event::Enter { serial, surface, surface_x, surface_y } => {
-                let was_overlay = state.over.inside_overlay();
-                let prev_catcher = state.over.catcher_output();
-                let over_overlay = state.want_overlay_pointer && state.surface.as_ref() == Some(&surface);
-                let next_catcher = state.catcher.output_for_surface(&surface);
-                if was_overlay && !over_overlay {
-                    state.step_pointer(pointer::Event::Reset);
-                    state.step_pinch(pinch::Event::Reset);
-                    state.input.push(Input::Leave);
+            RoutedSeatEvent::PointerEnterOverlay { seat, serial, x, y } => {
+                if let Some(prev) = self.pointer_over.get(&seat).and_then(|o| o.catcher_output()) {
+                    self.step_catcher_gesture_on(seat, prev, outside_machine::GestureEvent::PointerLeave);
                 }
-                if let Some(prev) = prev_catcher && next_catcher != Some(prev) {
-                    state.step_catcher_gesture_on(prev, outside_machine::GestureEvent::PointerLeave);
+                // Until the surface sets a cursor, the pointer keeps the one it arrived with.
+                self.pointer_axes.remove(&seat);
+                self.pointer_over.insert(seat, Over::Overlay { serial, cursor: None, pos: (x, y) });
+                self.pointer_seat = Some(seat);
+                self.sync_over_summary();
+                self.record_overlay_pointer(x, y);
+                self.input.push(Input::Move(x, y));
+            }
+            RoutedSeatEvent::PointerEnterCatcher { seat, output, x, y } => {
+                self.pointer_over.insert(seat, Over::Catcher(output));
+                if self.pointer_seat.is_none() || self.pointer_seat == Some(seat) {
+                    self.pointer_seat = Some(seat);
                 }
-                if was_overlay && !over_overlay {
-                    state.last_pointer_local = None;
-                }
-                if over_overlay {
-                    // Until the surface sets a cursor, the pointer keeps the one it arrived with.
-                    let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
-                    state.step_pointer(pointer::Event::Reset);
-                    state.over = Over::Overlay { serial, cursor: None, pos: (x, y) };
-                    state.record_overlay_pointer(x, y);
-                    state.input.push(Input::Move(x, y));
-                } else if let Some(output_id) = next_catcher {
-                    let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
-                    state.over = Over::Catcher(output_id);
-                    state.record_catcher_pointer(output_id, x, y);
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::PointerEnter { x, y });
-                } else {
-                    state.over = Over::Outside;
+                self.sync_over_summary();
+                self.record_catcher_pointer(output, x, y);
+                self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerEnter { x, y });
+            }
+            RoutedSeatEvent::PointerMotion { seat, target, x, y } => {
+                match (target, self.pointer_over.get_mut(&seat)) {
+                    (PointerTarget::Overlay, Some(Over::Overlay { pos, .. })) => {
+                        *pos = (x, y);
+                        self.pointer_seat = Some(seat);
+                        self.sync_over_summary();
+                        self.record_overlay_pointer(x, y);
+                        self.input.push(Input::Move(x, y));
+                    }
+                    (PointerTarget::Catcher(output), Some(&mut Over::Catcher(cur))) if cur == output => {
+                        self.record_catcher_pointer(output, x, y);
+                        self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerMotion { x, y });
+                    }
+                    _ => {}
                 }
             }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.inside_overlay() => {
-                let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
-                if let Over::Overlay { pos, .. } = &mut state.over {
-                    *pos = (x, y);
-                }
-                state.record_overlay_pointer(x, y);
-                state.input.push(Input::Move(x, y));
-            }
-            wl_pointer::Event::Motion { surface_x, surface_y, .. } if state.over.catcher_output().is_some() => {
-                if let Some(output_id) = state.over.catcher_output() {
-                    let (x, y) = (pointer::clean_wire(surface_x), pointer::clean_wire(surface_y));
-                    state.record_catcher_pointer(output_id, x, y);
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::PointerMotion { x, y });
-                }
-            }
-            wl_pointer::Event::Leave { surface, .. } if state.over.inside_overlay() && state.surface.as_ref() == Some(&surface) => {
-                state.over = Over::Outside;
-                state.last_pointer_local = None;
-                state.step_pointer(pointer::Event::Reset);
-                state.step_pinch(pinch::Event::Reset);
-                state.input.push(Input::Leave);
-            }
-            wl_pointer::Event::Leave { surface, .. } if state.over.catcher_output().is_some() && state.catcher.output_for_surface(&surface) == state.over.catcher_output() => {
-                if let Some(output_id) = state.over.catcher_output() {
-                    state.over = Over::Outside;
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::PointerLeave);
-                }
-            }
-            wl_pointer::Event::Button { serial, button, state: rune_wayland::WEnum::Value(button_state), .. } if state.over.inside_overlay() => {
-                let pressed = button_state == wl_pointer::ButtonState::Pressed;
-                if pressed {
-                    state.reset_compose();
-                    if let Over::Overlay { pos: (x, y), .. } = state.over {
-                        state.input.push(Input::Move(x, y));
+            RoutedSeatEvent::PointerLeaveOverlay { seat } => {
+                if self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay()) {
+                    self.pointer_over.remove(&seat);
+                    self.pointer_axes.remove(&seat);
+                    if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
+                    self.sync_over_summary();
+                    if !self.over.inside_overlay() {
+                        self.last_pointer_local = None;
+                        self.step_pinch(pinch::Event::Reset);
+                        self.input.push(Input::Leave);
                     }
                 }
-                state.input_serial.step(activation_machine::InputEvent::PointerButton { serial, inside: true, pressed });
-                state.dnd.record_pointer_button(serial, true, pressed);
-                match pointer::button_from_linux(button) {
-                    crate::PointerButton::Primary => {
-                        state.input.push(Input::Button(pressed));
-                        if pressed && let Some(xkb) = &state.xkb {
-                            let masks = state.xkb_mod_masks;
-                            state.input.push(Input::KeyModifierState(key_modifier_state(xkb, masks)));
-                            state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb, masks)), None, None));
+            }
+            RoutedSeatEvent::PointerLeaveCatcher { seat, output } => {
+                if self.pointer_over.get(&seat) == Some(&Over::Catcher(output)) {
+                    self.pointer_over.remove(&seat);
+                    if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
+                    self.sync_over_summary();
+                }
+                self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::PointerLeave);
+            }
+            RoutedSeatEvent::PointerButton { seat, target, serial, button, pressed } => {
+                match (target, self.pointer_over.get(&seat).copied()) {
+                    (PointerTarget::Overlay, Some(Over::Overlay { pos: (x, y), .. })) => {
+                        if pressed {
+                            self.reset_compose();
+                            self.input.push(Input::Move(x, y));
+                            self.input_serial_seat = Some(seat);
+                        }
+                        self.input_serial.step(activation_machine::InputEvent::PointerButton {
+                            serial,
+                            inside: true,
+                            pressed,
+                        });
+                        self.dnd.record_pointer_button(serial, true, pressed);
+                        match pointer::button_from_linux(button) {
+                            crate::PointerButton::Primary => {
+                                self.input.push(Input::Button(pressed));
+                                if pressed && let Some((mods, mod_state)) = self.seat_xkb_mods(Some(seat)) {
+                                    self.input.push(Input::KeyModifierState(mod_state));
+                                    self.input.push(Input::Physical(
+                                        crate::PhysicalInput::Modifiers(mods),
+                                        None,
+                                        None,
+                                    ));
+                                }
+                            }
+                            crate::PointerButton::Secondary => self.input.push(Input::Secondary(pressed)),
+                            other => self.input.push(Input::ExtraButton(other, pressed)),
                         }
                     }
-                    crate::PointerButton::Secondary => state.input.push(Input::Secondary(pressed)),
-                    other => state.input.push(Input::ExtraButton(other, pressed)),
+                    (PointerTarget::Catcher(output), Some(Over::Catcher(cur))) if cur == output => {
+                        self.step_catcher_gesture_on(
+                            seat,
+                            output,
+                            outside_machine::GestureEvent::PointerButton {
+                                button: pointer::button_from_linux(button),
+                                pressed,
+                            },
+                        );
+                    }
+                    _ => {}
                 }
             }
-            wl_pointer::Event::Button { button, state: rune_wayland::WEnum::Value(button_state), .. } if state.over.catcher_output().is_some() => {
-                if let Some(output_id) = state.over.catcher_output() {
-                    let pressed = button_state == wl_pointer::ButtonState::Pressed;
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::PointerButton {
-                        button: pointer::button_from_linux(button),
-                        pressed,
-                    });
+            RoutedSeatEvent::PointerAxis { seat, axis, value, framed }
+                if self.seat_over_overlay(seat) =>
+            {
+                self.step_pointer_for(seat, pointer::Event::Axis { axis, value });
+                if !framed { self.flush_pointer_frame(seat, false); }
+            }
+            RoutedSeatEvent::PointerAxisSource { seat, source } if self.seat_over_overlay(seat) => {
+                self.step_pointer_for(seat, pointer::Event::AxisSource(source));
+            }
+            RoutedSeatEvent::PointerAxisDiscrete { seat, axis, discrete }
+                if self.seat_over_overlay(seat) =>
+            {
+                self.step_pointer_for(seat, pointer::Event::AxisDiscrete { axis, discrete });
+            }
+            RoutedSeatEvent::PointerAxisValue120 { seat, axis, value120 }
+                if self.seat_over_overlay(seat) =>
+            {
+                self.step_pointer_for(seat, pointer::Event::AxisValue120 { axis, value120 });
+            }
+            RoutedSeatEvent::PointerAxisStop { seat, axis } if self.seat_over_overlay(seat) => {
+                self.step_pointer_for(seat, pointer::Event::AxisStop { axis });
+            }
+            RoutedSeatEvent::PointerFrame { seat } if self.seat_over_overlay(seat) => {
+                self.flush_pointer_frame(seat, true);
+            }
+            RoutedSeatEvent::PointerGone { seat, reset_dnd } => {
+                let was_overlay = self.pointer_over.remove(&seat).is_some_and(|o| o.inside_overlay());
+                self.pointer_axes.remove(&seat);
+                if self.pointer_seat == Some(seat) { self.pointer_seat = None; }
+                self.sync_over_summary();
+                if was_overlay && !self.over.inside_overlay() {
+                    self.last_pointer_local = None;
+                    self.step_pinch(pinch::Event::Reset);
+                }
+                self.step_all_catcher_gestures_for_seat(seat, outside_machine::GestureEvent::PointerLeave);
+                if reset_dnd { self.dnd.reset_serial(); }
+            }
+            RoutedSeatEvent::PinchBegin => self.step_pinch(pinch::Event::Begin),
+            RoutedSeatEvent::PinchUpdate { scale, rotation_cw_deg } => {
+                self.step_pinch(pinch::Event::Update { scale, rotation_cw_deg });
+            }
+            RoutedSeatEvent::PinchEnd { cancelled } => self.step_pinch(pinch::Event::End { cancelled }),
+            RoutedSeatEvent::PinchReset => self.step_pinch(pinch::Event::Reset),
+            RoutedSeatEvent::TouchDownOverlay { seat, serial, id, x, y } => {
+                self.record_overlay_pointer(x, y);
+                self.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
+                self.input_serial_seat = Some(seat);
+                self.dnd.record_touch_down(serial, true);
+                self.apply_touch(seat, touch::Event::Down { id, x, y });
+            }
+            RoutedSeatEvent::TouchDownCatcher { seat, output, id, x, y } => {
+                self.record_catcher_pointer(output, x, y);
+                self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::TouchDown { id, x, y });
+            }
+            RoutedSeatEvent::TouchMotion { seat, id, x, y } => {
+                if let Some(output) = self.catcher.touch_owner(seat, id) {
+                    self.record_catcher_pointer(output, x, y);
+                    self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::TouchMotion { id, x, y });
+                } else if self.fingers.contains_key(&seat) {
+                    self.record_overlay_pointer(x, y);
+                    self.apply_touch(seat, touch::Event::Motion { id, x, y });
                 }
             }
-            wl_pointer::Event::Axis { axis: rune_wayland::WEnum::Value(axis), value, .. } if state.over.inside_overlay() => {
-                if let Some(axis) = pointer_axis(axis) {
-                    state.step_pointer(pointer::Event::Axis { axis, value });
-                    if wl_pointer.version() < 5 { state.flush_pointer_frame(false); }
-                }
-            }
-            wl_pointer::Event::AxisSource { axis_source: rune_wayland::WEnum::Value(source) } if state.over.inside_overlay() => {
-                if let Some(source) = pointer_axis_source(source) { state.step_pointer(pointer::Event::AxisSource(source)); }
-            }
-            wl_pointer::Event::AxisDiscrete { axis: rune_wayland::WEnum::Value(axis), discrete } if state.over.inside_overlay() => {
-                if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisDiscrete { axis, discrete }); }
-            }
-            wl_pointer::Event::AxisValue120 { axis: rune_wayland::WEnum::Value(axis), value120 } if state.over.inside_overlay() => {
-                if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisValue120 { axis, value120 }); }
-            }
-            wl_pointer::Event::AxisStop { axis: rune_wayland::WEnum::Value(axis), .. } if state.over.inside_overlay() => {
-                if let Some(axis) = pointer_axis(axis) { state.step_pointer(pointer::Event::AxisStop { axis }); }
-            }
-            wl_pointer::Event::Frame if state.over.inside_overlay() => state.flush_pointer_frame(true),
-            _ => {}
-        }
-    }
-}
-impl Dispatch<ZwpPointerGesturePinchV1, ()> for State {
-    fn event(state: &mut Self, _: &ZwpPointerGesturePinchV1, event: zwp_pointer_gesture_pinch_v1::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match event {
-            zwp_pointer_gesture_pinch_v1::Event::Begin { surface, .. } => {
-                if state.want_overlay_pointer && state.surface.as_ref() == Some(&surface) {
-                    state.step_pinch(pinch::Event::Begin);
+            RoutedSeatEvent::TouchUp { seat, id } => {
+                if let Some(output) = self.catcher.touch_owner(seat, id) {
+                    self.step_catcher_gesture_on(seat, output, outside_machine::GestureEvent::TouchUp { id });
                 } else {
-                    state.step_pinch(pinch::Event::Reset);
+                    self.apply_touch(seat, touch::Event::Up { id });
                 }
             }
-            zwp_pointer_gesture_pinch_v1::Event::Update { scale, rotation, .. } => {
-                state.step_pinch(pinch::Event::Update { scale, rotation_cw_deg: rotation });
+            RoutedSeatEvent::TouchCancel { seat } => {
+                self.step_all_catcher_gestures_for_seat(seat, outside_machine::GestureEvent::TouchCancel);
+                self.apply_touch(seat, touch::Event::Cancel);
             }
-            zwp_pointer_gesture_pinch_v1::Event::End { cancelled, .. } => {
-                state.step_pinch(pinch::Event::End { cancelled: cancelled != 0 });
+            RoutedSeatEvent::TouchGone { seat, reset_dnd } => {
+                if let Some(mut finger) = self.fingers.remove(&seat) {
+                    touch::step(&mut finger, touch::Event::Gone);
+                }
+                self.step_all_catcher_gestures_for_seat(seat, outside_machine::GestureEvent::TouchCancel);
+                if reset_dnd { self.dnd.reset_serial(); }
+            }
+            RoutedSeatEvent::KeyboardKeymap { seat, map } => self.apply_keymap(seat, &map),
+            RoutedSeatEvent::KeyboardModifiers { seat, mods } => {
+                let emit = {
+                    let kb = self.keyboards.entry(seat).or_default();
+                    kb.mod_state = Some(mods);
+                    let masks = kb.xkb_mod_masks;
+                    kb.xkb.as_mut().map(|xkb| {
+                        xkb.update_mask(mods.depressed, mods.latched, mods.locked, 0, 0, mods.group);
+                        (key_modifier_state(xkb, masks), key_mods(xkb, masks))
+                    })
+                };
+                if let Some((mod_state, logical_mods)) = emit
+                    && (self.keyboard_seat == Some(seat)
+                        || (self.focused_seats.is_empty() && self.keyboards.len() == 1))
+                {
+                    self.input.push(Input::KeyModifierState(mod_state));
+                    self.input.push(Input::Physical(
+                        crate::PhysicalInput::Modifiers(logical_mods),
+                        None,
+                        None,
+                    ));
+                }
+            }
+            RoutedSeatEvent::KeyboardRepeatInfo { seat, rate, delay_ms } => {
+                let kb = self.keyboards.entry(seat).or_default();
+                repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::RepeatInfo { rate, delay_ms });
+            }
+            RoutedSeatEvent::KeyboardEnter { seat, serial, ours } => {
+                self.stop_repeat_for(seat);
+                if ours {
+                    let was_empty = self.focused_seats.is_empty();
+                    self.focused_seats.insert(seat);
+                    self.keyboard_seat = Some(seat);
+                    if was_empty { self.reset_compose(); }
+                    self.input_serial
+                        .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: true });
+                    self.input_serial_seat = Some(seat);
+                    self.step_keyboard_focus(keyboard::FocusEvent::EnterOurs);
+                } else {
+                    self.input_serial
+                        .step(activation_machine::InputEvent::KeyboardEnter { serial, ours: false });
+                    let removed = self.focused_seats.remove(&seat);
+                    if self.keyboard_seat == Some(seat) {
+                        self.keyboard_seat = self.focused_seats.iter().copied().min();
+                    }
+                    if removed && self.focused_seats.is_empty() {
+                        self.reset_compose();
+                        self.step_keyboard_focus(keyboard::FocusEvent::EnterOther);
+                    }
+                }
+            }
+            RoutedSeatEvent::KeyboardLeave { seat } => {
+                self.stop_repeat_for(seat);
+                let removed = self.focused_seats.remove(&seat);
+                if self.keyboard_seat == Some(seat) {
+                    self.keyboard_seat = self.focused_seats.iter().copied().min();
+                }
+                if removed && self.focused_seats.is_empty() {
+                    self.reset_compose();
+                    self.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
+                }
+            }
+            RoutedSeatEvent::KeyboardKey { seat, serial, key, state }
+                if self.is_seat_focused(seat) =>
+            {
+                match state {
+                    KeyPressState::Pressed => {
+                        self.input_serial.step(activation_machine::InputEvent::Key {
+                            serial,
+                            focused: true,
+                            pressed: true,
+                        });
+                        self.input_serial_seat = Some(seat);
+                        self.emit_key(seat, key, true, false);
+                        let kb = self.keyboards.entry(seat).or_default();
+                        let repeats = kb.xkb.as_ref().is_some_and(|xkb| {
+                            keyboard::xkb_keycode(key)
+                                .is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
+                        });
+                        repeat::step(
+                            &mut self.repeat_seq,
+                            &mut kb.repeat,
+                            repeat::Event::Press { key, repeats, now: crate::time::now() },
+                        );
+                    }
+                    KeyPressState::Released => {
+                        self.emit_key(seat, key, false, false);
+                        if let Some(kb) = self.keyboards.get_mut(&seat) {
+                            repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Release { key });
+                        }
+                    }
+                    KeyPressState::Repeated => self.emit_key(seat, key, true, true),
+                }
+            }
+            RoutedSeatEvent::KeyboardGone { seat, remaining_keyboard } => {
+                self.keyboards.remove(&seat);
+                let removed = self.focused_seats.remove(&seat);
+                if self.keyboard_seat == Some(seat) {
+                    self.keyboard_seat = self.focused_seats.iter().copied().min();
+                }
+                if self.input_serial_seat == Some(seat) {
+                    self.input_serial.step(activation_machine::InputEvent::Reset);
+                    self.input_serial_seat = None;
+                }
+                if !remaining_keyboard {
+                    self.compose.clear();
+                    self.escape_cancel.reset();
+                    self.focused_seats.clear();
+                    self.keyboard_seat = None;
+                    self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
+                } else if removed && self.focused_seats.is_empty() {
+                    self.reset_compose();
+                    self.step_keyboard_focus(keyboard::FocusEvent::KeyboardGone);
+                }
+            }
+            RoutedSeatEvent::TextInputEnter { seat } => {
+                self.text_input_seat = Some(seat);
+                self.step_text_input(globals, token, text_input_machine::Event::Enter { ours: true });
+            }
+            RoutedSeatEvent::TextInputLeave { seat } => {
+                if self.text_input_seat == Some(seat) {
+                    self.text_input_seat = None;
+                    self.step_text_input_local(text_input_machine::Event::Leave { ours: true });
+                }
+            }
+            RoutedSeatEvent::TextInputPreedit { text, cursor_begin, cursor_end } => {
+                self.step_text_input(
+                    globals,
+                    token,
+                    text_input_machine::Event::Preedit { text, cursor_begin, cursor_end },
+                );
+            }
+            RoutedSeatEvent::TextInputCommit { text } => {
+                self.step_text_input(globals, token, text_input_machine::Event::Commit { text });
+            }
+            RoutedSeatEvent::TextInputDone => {
+                self.step_text_input(globals, token, text_input_machine::Event::Done);
+            }
+            RoutedSeatEvent::TextInputGone { seat } => {
+                if self.text_input_seat == Some(seat) {
+                    self.text_input_seat = None;
+                    self.reset_text_input_gone();
+                }
             }
             _ => {}
         }
     }
-}
-impl Dispatch<WlTouch, ()> for State {
-    fn event(state: &mut Self, _: &WlTouch, event: wl_touch::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        use touch::Event as Touch;
-        let event = match event {
-            wl_touch::Event::Down { serial, surface, id, x, y, .. } => {
-                if let Some(output_id) = state.catcher.output_for_surface(&surface) {
-                    let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
-                    state.record_catcher_pointer(output_id, x, y);
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::TouchDown { id, x, y });
-                    return;
-                }
-                if !(state.want_overlay_pointer && state.surface.as_ref() == Some(&surface)) {
-                    return;
-                }
-                let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
-                state.record_overlay_pointer(x, y);
-                state.input_serial.step(activation_machine::InputEvent::TouchDown { serial, ours: true });
-                state.dnd.record_touch_down(serial, true);
-                Touch::Down { id, x, y }
+
+    fn seat_over_overlay(&self, seat: u32) -> bool {
+        self.pointer_over.get(&seat).is_some_and(|o| o.inside_overlay())
+    }
+
+    fn apply_touch(&mut self, seat: u32, event: touch::Event) {
+        let effects = match event {
+            touch::Event::Down { .. } => {
+                let finger = self.fingers.entry(seat).or_default();
+                let effects = touch::step(finger, event);
+                if *finger == touch::State::Up { self.fingers.remove(&seat); }
+                effects
             }
-            wl_touch::Event::Motion { id, x, y, .. } => {
-                let (x, y) = (pointer::clean_wire(x), pointer::clean_wire(y));
-                if let Some(output_id) = state.catcher.touch_owner(id) {
-                    state.record_catcher_pointer(output_id, x, y);
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::TouchMotion { id, x, y });
-                    return;
-                }
-                state.record_overlay_pointer(x, y);
-                Touch::Motion { id, x, y }
+            _ => {
+                let Some(finger) = self.fingers.get_mut(&seat) else { return };
+                let effects = touch::step(finger, event);
+                if *finger == touch::State::Up { self.fingers.remove(&seat); }
+                effects
             }
-            wl_touch::Event::Up { id, .. } => {
-                if let Some(output_id) = state.catcher.touch_owner(id) {
-                    state.step_catcher_gesture_on(output_id, outside_machine::GestureEvent::TouchUp { id });
-                    return;
-                }
-                Touch::Up { id }
-            }
-            wl_touch::Event::Cancel => {
-                state.step_all_catcher_gestures(outside_machine::GestureEvent::TouchCancel);
-                Touch::Cancel
-            }
-            _ => return,
         };
-        for effect in touch::step(&mut state.finger, event) {
-            state.input.push(match effect {
+        for effect in effects {
+            self.input.push(match effect {
                 touch::Effect::Move(x, y) => Input::Move(x, y),
                 touch::Effect::Press => Input::Button(true),
                 touch::Effect::Release => Input::Button(false),
@@ -211,83 +371,31 @@ impl Dispatch<WlTouch, ()> for State {
             });
         }
     }
-}
-impl Dispatch<WlKeyboard, ()> for State {
-    fn event(state: &mut Self, _: &WlKeyboard, event: wl_keyboard::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
-        match event {
-            wl_keyboard::Event::Enter { serial, surface, .. } => {
-                state.step_repeat(repeat::Event::Stop);
-                state.reset_compose();
-                let ours = state.surface.as_ref() == Some(&surface);
-                state.input_serial.step(activation_machine::InputEvent::KeyboardEnter { serial, ours });
-                let focus_event = if ours {
-                    keyboard::FocusEvent::EnterOurs
-                } else {
-                    keyboard::FocusEvent::EnterOther
-                };
-                state.step_keyboard_focus(focus_event);
-            }
-            wl_keyboard::Event::Leave { surface, .. } if state.surface.as_ref() == Some(&surface) => {
-                state.step_repeat(repeat::Event::Stop);
-                state.reset_compose();
-                state.step_keyboard_focus(keyboard::FocusEvent::LeaveOurs);
-            }
-            wl_keyboard::Event::Keymap { format: rune_wayland::WEnum::Value(wl_keyboard::KeymapFormat::XkbV1), fd, size } => {
-                if let Some(map) = read_keymap_fd(fd, size) {
-                    state.xkb = keymap::compile_keymap(map).and_then(|compiled| {
-                        let mut xkb_state = xkb::State::new(&compiled.keymap)?;
-                        state.xkb_mod_masks = compiled.mod_masks;
-                        if let Some(m) = state.mod_state {
-                            xkb_state.update_mask(m.depressed, m.latched, m.locked, 0, 0, m.group);
-                        }
-                        Some(xkb_state)
-                    });
-                    if state.xkb.is_none() {
-                        state.xkb_mod_masks = crate::input::xkb_mods::ResolvedModMasks::fallback();
-                    }
-                    state.compose.on_keymap(state.xkb.is_some());
-                    if let Some(held) = state.repeat.key()
-                        && !keyboard::xkb_keycode(held).is_some_and(|code| {
-                            state.xkb.as_ref().is_some_and(|xkb| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
-                        })
-                    {
-                        state.step_repeat(repeat::Event::Stop);
-                    }
+
+    fn apply_keymap(&mut self, seat: u32, map: &str) {
+        let compiled = keymap::compile_keymap_ref(map);
+        let has_any_xkb = {
+            let kb = self.keyboards.entry(seat).or_default();
+            kb.xkb = compiled.and_then(|compiled| {
+                let mut xkb_state = xkb::State::new(&compiled.keymap)?;
+                kb.xkb_mod_masks = compiled.mod_masks;
+                if let Some(m) = kb.mod_state {
+                    xkb_state.update_mask(m.depressed, m.latched, m.locked, 0, 0, m.group);
                 }
+                Some(xkb_state)
+            });
+            if kb.xkb.is_none() {
+                kb.xkb_mod_masks = crate::input::xkb_mods::ResolvedModMasks::fallback();
             }
-            wl_keyboard::Event::Modifiers { mods_depressed, mods_latched, mods_locked, group, .. } => {
-                state.mod_state = Some(keyboard::ModState { depressed: mods_depressed, latched: mods_latched, locked: mods_locked, group });
-                let masks = state.xkb_mod_masks;
-                if let Some(xkb) = &mut state.xkb {
-                    xkb.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
-                    state.input.push(Input::KeyModifierState(key_modifier_state(xkb, masks)));
-                    state.input.push(Input::Physical(crate::PhysicalInput::Modifiers(key_mods(xkb, masks)), None, None));
-                }
+            if kb.repeat.key().is_some_and(|held| {
+                !keyboard::xkb_keycode(held).is_some_and(|code| {
+                    kb.xkb.as_ref().is_some_and(|xkb| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
+                })
+            }) {
+                repeat::step(&mut self.repeat_seq, &mut kb.repeat, repeat::Event::Stop);
             }
-            wl_keyboard::Event::RepeatInfo { rate, delay } => {
-                state.step_repeat(repeat::Event::RepeatInfo { rate, delay_ms: delay });
-            }
-            wl_keyboard::Event::Key { serial, key, state: rune_wayland::WEnum::Value(key_state), .. } if state.keyboard_focus.focused() => {
-                match key_state {
-                    wl_keyboard::KeyState::Pressed => {
-                        state.input_serial.step(activation_machine::InputEvent::Key { serial, focused: true, pressed: true });
-                        state.emit_key(key, true, false);
-                        let repeats = state.xkb.as_ref().is_some_and(|xkb| {
-                            keyboard::xkb_keycode(key).is_some_and(|code| xkb.keymap().key_repeats(xkb::Keycode::new(code)))
-                        });
-                        state.step_repeat(repeat::Event::Press { key, repeats, now: crate::time::now() });
-                    }
-                    wl_keyboard::KeyState::Released => {
-                        state.emit_key(key, false, false);
-                        state.step_repeat(repeat::Event::Release { key });
-                    }
-                    wl_keyboard::KeyState::Repeated => {
-                        state.emit_key(key, true, true);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
+            self.keyboards.values().any(|k| k.xkb.is_some())
+        };
+        self.compose.on_keymap(has_any_xkb);
     }
 }

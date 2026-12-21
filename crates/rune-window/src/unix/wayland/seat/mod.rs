@@ -45,6 +45,7 @@ pub(crate) struct SeatData;
 pub(crate) struct SeatState {
     pub(crate) global_name: u32,
     pub(crate) seat: WlSeat,
+    pub(crate) capabilities: Capability,
     pub(crate) keyboard: Option<KeyboardState>,
     pub(crate) pointer: Option<PointerState>,
     #[cfg(feature = "wayland-full")]
@@ -62,6 +63,7 @@ impl SeatState {
         Self {
             global_name,
             seat,
+            capabilities: Capability::empty(),
             keyboard: None,
             pointer: None,
             #[cfg(feature = "wayland-full")]
@@ -183,37 +185,30 @@ pub(crate) fn teardown_seat_touch(
     }
 }
 
-impl Dispatch<WlSeat, SeatData> for WaylandState {
-    fn event(
-        state: &mut Self,
-        proxy: &WlSeat,
-        event: wl_seat::Event,
-        _data: &SeatData,
-        _conn: &Connection,
-        qh: &QueueHandle<Self>,
-    ) {
-        let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event else {
+impl WaylandState {
+    /// Materializes or tears down `seat_id`'s input-device proxies to match its cached
+    /// `wl_seat.capabilities` (and binds `zwp_text_input_v3` when its manager is available).
+    pub(crate) fn materialize_seat_devices(&mut self, seat_id: &ObjectId, qh: &QueueHandle<Self>) {
+        let Some((proxy, seat_global_name, caps)) =
+            self.seats.get(seat_id).map(|s| (s.seat.clone(), s.global_name, s.capabilities))
+        else {
             return;
         };
-        let seat_id = proxy.id();
         let has_kb = caps.contains(Capability::Keyboard);
         let has_ptr = caps.contains(Capability::Pointer);
         let has_touch = caps.contains(Capability::Touch);
 
         #[cfg(feature = "wayland-full")]
-        let ti_mgr = state.text_input_manager.clone();
-        let cursor_shape_mgr = state.cursor_shape_manager.clone();
-        let compositor = state.compositor.clone();
-        let viewporter = state.viewporter.clone();
+        let ti_mgr = self.text_input_manager.clone();
+        let cursor_shape_mgr = self.cursor_shape_manager.clone();
+        let compositor = self.compositor.clone();
+        let viewporter = self.viewporter.clone();
         #[cfg(feature = "wayland-full")]
-        let rel_ptr_mgr = state.relative_pointer_manager.clone();
+        let rel_ptr_mgr = self.relative_pointer_manager.clone();
         #[cfg(feature = "wayland-full")]
-        let gestures_mgr = state.pointer_gestures.clone();
+        let gestures_mgr = self.pointer_gestures.clone();
 
-        let Some(seat_global_name) = state.seats.get(&seat_id).map(|s| s.global_name) else {
-            return;
-        };
-        let Some(seat) = state.seats.get_mut(&seat_id) else {
+        let Some(seat) = self.seats.get_mut(seat_id) else {
             return;
         };
         // `zwp_text_input_v3` belongs to the `wl_seat`, not to any individual capability: bind it
@@ -226,14 +221,14 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
             let kb_proxy = proxy.get_keyboard(qh, KeyboardData { seat: proxy.clone() });
             seat.keyboard = KeyboardState::new(kb_proxy);
         } else if !has_kb {
-            state.serial_tracker.lock().unwrap().on_keyboard_removed(seat_global_name);
+            self.serial_tracker.lock().unwrap().on_keyboard_removed(seat_global_name);
             teardown_seat_keyboard(
                 seat,
-                &seat_id,
-                &mut state.timer_queue,
-                &mut state.repeat_timer_seats,
-                &state.windows,
-                &mut state.events_sink,
+                seat_id,
+                &mut self.timer_queue,
+                &mut self.repeat_timer_seats,
+                &self.windows,
+                &mut self.events_sink,
             );
         }
 
@@ -263,17 +258,56 @@ impl Dispatch<WlSeat, SeatData> for WaylandState {
                 rel_ptr,
             ));
         } else if !has_ptr {
-            state.serial_tracker.lock().unwrap().on_pointer_removed(seat_global_name);
-            teardown_seat_pointer(seat, &state.windows, &mut state.events_sink);
+            self.serial_tracker.lock().unwrap().on_pointer_removed(seat_global_name);
+            teardown_seat_pointer(seat, &self.windows, &mut self.events_sink);
         }
 
         // Touch capability
         if has_touch && seat.touch.is_none() {
             seat.touch = Some(proxy.get_touch(qh, TouchData { seat: proxy.clone() }));
         } else if !has_touch {
-            state.serial_tracker.lock().unwrap().on_touch_removed(seat_global_name);
-            teardown_seat_touch(seat, &state.windows, &mut state.events_sink);
+            self.serial_tracker.lock().unwrap().on_touch_removed(seat_global_name);
+            teardown_seat_touch(seat, &self.windows, &mut self.events_sink);
         }
+    }
+
+    /// Lazily activates seat input-device bindings on first window creation, materializing every
+    /// bound seat from its cached `wl_seat.capabilities` and promoting this state's serial tracker
+    /// as the primary live writer.
+    pub(crate) fn activate_seats(&mut self, qh: &QueueHandle<Self>) {
+        if self.seats_activated {
+            return;
+        }
+        self.seats_activated = true;
+        self.serial_tracker.lock().unwrap().primary_active = true;
+        let seat_ids: Vec<ObjectId> = self.seats.keys().cloned().collect();
+        for seat_id in seat_ids {
+            self.materialize_seat_devices(&seat_id, qh);
+        }
+    }
+}
+
+impl Dispatch<WlSeat, SeatData> for WaylandState {
+    fn event(
+        state: &mut Self,
+        proxy: &WlSeat,
+        event: wl_seat::Event,
+        _data: &SeatData,
+        _conn: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_seat::Event::Capabilities { capabilities: WEnum::Value(caps) } = event else {
+            return;
+        };
+        let seat_id = proxy.id();
+        let Some(seat) = state.seats.get_mut(&seat_id) else {
+            return;
+        };
+        seat.capabilities = caps;
+        if !state.seats_activated {
+            return;
+        }
+        state.materialize_seat_devices(&seat_id, qh);
     }
 }
 

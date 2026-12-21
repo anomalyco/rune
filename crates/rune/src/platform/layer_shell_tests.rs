@@ -801,15 +801,15 @@ fn activation_token_names_keyboard_enter_and_touch_down_serials_on_our_surface()
     let options = OverlayOptions { keys: KeyPolicy::Exclusive, ..OverlayOptions::default() };
     let mut layer = super::LayerSurface::new(display, "test-activation", placement, true, &options, None, false)
         .expect("layer surface");
-    while !layer.is_configured() && layer.is_live() {
+    while (!layer.is_configured() || layer.keyboard_id().is_none() || layer.touch_id().is_none()) && layer.is_live() {
         host_read_once(&host);
         let _ = layer.dispatch();
     }
     assert!(layer.is_configured());
 
-    let seat_id = layer.seat.as_ref().expect("bound wl_seat").id().protocol_id();
-    let keyboard_id = layer.state.keyboard.as_ref().expect("bound wl_keyboard").id().protocol_id();
-    let touch_id = layer.state.touch.as_ref().expect("bound wl_touch").id().protocol_id();
+    let seat_id = layer.seat().expect("bound wl_seat").id().protocol_id();
+    let keyboard_id = layer.keyboard_id().expect("bound wl_keyboard");
+    let touch_id = layer.touch_id().expect("bound wl_touch");
     let surface_id = layer.surface.id().protocol_id();
     let other_surface = layer.globals.compositor().create_surface(&layer.queue.handle(), ());
     let other_surface_id = other_surface.id().protocol_id();

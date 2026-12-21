@@ -13,6 +13,7 @@ mod lifecycle;
 
 use std::os::fd::{AsFd, AsRawFd, FromRawFd, OwnedFd};
 
+use rune_core::fx::FxHashMap;
 use rune_wayland::protocol::wl_buffer::WlBuffer;
 use rune_wayland::protocol::wl_shm::{self};
 use rune_wayland::protocol::wl_shm_pool::WlShmPool;
@@ -66,7 +67,7 @@ impl CatcherObjects {
     output: u32,
     id: u64,
     lifecycle: outside_machine::LifecycleState,
-    gesture: outside_machine::GestureState,
+    gestures: FxHashMap<u32, outside_machine::GestureState>,
     surface: Option<WlSurface>,
     objects: Option<CatcherObjects>,
     grown_holes: Vec<[i32; 4]>,
@@ -79,7 +80,7 @@ impl CatcherSlot {
             output,
             id: 0,
             lifecycle: outside_machine::LifecycleState::Inactive,
-            gesture: outside_machine::GestureState::default(),
+            gestures: FxHashMap::default(),
             surface: None,
             objects: None,
             grown_holes: Vec::new(),
@@ -133,23 +134,27 @@ fn area_ref(area: Option<&OutsideArea>) -> outside_machine::AreaRef<'_> {
     slots: Vec<CatcherSlot>,
     closed_outputs: Vec<u32>,
     pending_events: Vec<CatcherWireEvent>,
+    pub(super) seat_dirty: bool,
 }
 
 impl CatcherState {
-    #[doc(hidden)] pub fn output_for_surface(&self, surface: &WlSurface) -> Option<u32> {
+    #[doc(hidden)] pub fn touch_owner(&self, seat: u32, id: i32) -> Option<u32> {
         self.slots
             .iter()
-            .find_map(|s| (s.surface.as_ref() == Some(surface)).then_some(s.output))
-    }
-
-    #[doc(hidden)] pub fn touch_owner(&self, id: i32) -> Option<u32> {
-        self.slots.iter().find_map(|s| s.gesture.owns_touch(id).then_some(s.output))
+            .find_map(|s| s.gestures.get(&seat).is_some_and(|g| g.owns_touch(id)).then_some(s.output))
     }
 
     #[doc(hidden)] pub fn clear_surfaces(&mut self) {
         for slot in &mut self.slots {
             slot.surface = None;
         }
+    }
+
+    pub(super) fn live_surfaces(&self) -> Vec<(WlSurface, u32)> {
+        self.slots
+            .iter()
+            .filter_map(|s| s.surface.as_ref().map(|surf| (surf.clone(), s.output)))
+            .collect()
     }
 
     fn output_for_id(&self, id: u64) -> Option<u32> {
@@ -210,38 +215,58 @@ impl Dispatch<WlShmPool, ()> for State {
 impl State {
     #[doc(hidden)] pub fn step_catcher_gesture_on(
         &mut self,
+        seat: u32,
         output: u32,
         event: outside_machine::GestureEvent,
     ) {
         let Some(slot) = slot_mut(&mut self.catcher.slots, output) else {
             return;
         };
-        let Some(bounds) = slot.lifecycle.mapped_size() else {
-            for _ in outside_machine::step_gesture(&mut slot.gesture, event, (0, 0), &[]) {}
-            return;
-        };
-        for effect in outside_machine::step_gesture(
-            &mut slot.gesture,
-            event,
-            bounds,
-            &slot.grown_holes,
-        ) {
-            let outside_machine::GestureEffect::Press(button) = effect;
-            self.input.push(Input::OutsidePress(button));
+        let gesture = slot.gestures.entry(seat).or_default();
+        if let Some(bounds) = slot.lifecycle.mapped_size() {
+            for effect in outside_machine::step_gesture(gesture, event, bounds, &slot.grown_holes) {
+                let outside_machine::GestureEffect::Press(button) = effect;
+                self.input.push(Input::OutsidePress(button));
+            }
+        } else {
+            for _ in outside_machine::step_gesture(gesture, event, (0, 0), &[]) {}
+        }
+        if gesture.hover.is_none() && gesture.contact == outside_machine::Contact::Idle {
+            slot.gestures.remove(&seat);
         }
     }
 
-    #[doc(hidden)] pub fn step_all_catcher_gestures(&mut self, event: outside_machine::GestureEvent) {
+    #[doc(hidden)] pub fn step_all_catcher_gestures_for_seat(
+        &mut self,
+        seat: u32,
+        event: outside_machine::GestureEvent,
+    ) {
         for slot in &mut self.catcher.slots {
+            let Some(gesture) = slot.gestures.get_mut(&seat) else { continue };
             let (bounds, holes) = match slot.lifecycle.mapped_size() {
                 Some(bounds) => (bounds, slot.grown_holes.as_slice()),
                 None => ((0, 0), &[][..]),
             };
-            for effect in outside_machine::step_gesture(&mut slot.gesture, event, bounds, holes) {
+            for effect in outside_machine::step_gesture(gesture, event, bounds, holes) {
                 let outside_machine::GestureEffect::Press(button) = effect;
                 self.input.push(Input::OutsidePress(button));
             }
+            if gesture.hover.is_none() && gesture.contact == outside_machine::Contact::Idle {
+                slot.gestures.remove(&seat);
+            }
         }
+    }
+
+    #[doc(hidden)] pub fn invalidate_catcher_gestures_on(&mut self, output: u32) {
+        let Some(slot) = slot_mut(&mut self.catcher.slots, output) else { return };
+        let (bounds, holes) = match slot.lifecycle.mapped_size() {
+            Some(bounds) => (bounds, slot.grown_holes.as_slice()),
+            None => ((0, 0), &[][..]),
+        };
+        slot.gestures.retain(|_, gesture| {
+            for _ in outside_machine::step_gesture(gesture, outside_machine::GestureEvent::Invalidate, bounds, holes) {}
+            gesture.hover.is_some() || gesture.contact != outside_machine::Contact::Idle
+        });
     }
 }
 

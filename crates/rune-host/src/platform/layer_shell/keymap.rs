@@ -47,19 +47,24 @@ thread_local! {
 ///
 /// A payload that fails to compile returns `None` and leaves any existing cached entry intact.
 #[doc(hidden)] pub fn compile_keymap(text: String) -> Option<CompiledKeymap> {
+    compile_keymap_ref(&text)
+}
+
+/// Borrowed counterpart to [`compile_keymap`] for shared `Arc<str>` keymap payloads.
+#[doc(hidden)] pub fn compile_keymap_ref(text: &str) -> Option<CompiledKeymap> {
     CACHE.with(|cell| {
         let mut state = cell.borrow_mut();
         #[cfg(any(test, feature = "test-hooks"))]
         let ThreadCache { cache, compiles } = &mut *state;
         #[cfg(not(any(test, feature = "test-hooks")))]
         let ThreadCache { cache } = &mut *state;
-        cache.get_or_compile(text, |map| {
+        cache.get_or_compile_ref(text, |map| {
             #[cfg(any(test, feature = "test-hooks"))]
             {
                 *compiles += 1;
             }
             let context = xkb::Context::new()?;
-            let keymap = xkb::Keymap::new_from_str(&context, &map)?;
+            let keymap = xkb::Keymap::new_from_str(&context, map)?;
             let mod_masks = resolve_keymap_masks(&keymap);
             Some(CompiledKeymap { keymap, mod_masks })
         })

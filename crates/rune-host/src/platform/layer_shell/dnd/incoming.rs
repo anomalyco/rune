@@ -1,17 +1,15 @@
 //! Delivers incoming `FileStep`s to a layer-shell overlay and forwards drop feedback / `Ask`
 //! completions to the display's shared Wayland data-device controller.
 
-use crate::platform::layer_shell::{Input, LayerSurface, State, key_mods};
+use crate::platform::layer_shell::{Input, LayerSurface, State};
 use crate::platform::wayland::drop::wire::overlay as overlay_drop;
 use crate::window::FileStep;
 
 impl State {
     pub(super) fn push_file_step(&mut self, mut step: FileStep) {
         let live_mods = self
-            .xkb
-            .as_ref()
-            .map(|xkb| key_mods(xkb, self.xkb_mod_masks))
-            .unwrap_or_default();
+            .seat_xkb_mods(self.pointer_seat)
+            .map_or_else(crate::Mods::default, |(mods, _)| mods);
         match &mut step {
             FileStep::EnterWith { mods, .. }
             | FileStep::EnterTextWith { mods, .. }

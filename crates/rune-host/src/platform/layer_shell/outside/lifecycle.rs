@@ -1,5 +1,6 @@
 //! Reconciles per-output catcher lifetimes and applies their Wayland protocol effects.
 
+use rune_wayland::Proxy;
 use rune_wayland::protocol::wl_surface::WlSurface;
 use rune_wayland::wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity};
 
@@ -13,6 +14,12 @@ use crate::platform::layer_shell_machine::{outside as outside_machine, placement
 impl LayerSurface {
     /// Permanently tears down all catchers when the owning overlay surface ends or drops.
     #[doc(hidden)] pub fn end_catcher(&mut self) -> bool {
+        self.end_catcher_inner(true)
+    }
+
+    /// Permanently tears down all catchers; when `sync_seat` is `false`, leaves seat teardown to
+    /// the caller's immediate `unregister_seat_surface` so drop ordering is preserved.
+    #[doc(hidden)] pub fn end_catcher_inner(&mut self, sync_seat: bool) -> bool {
         self.state.catcher.ended = true;
         self.state.catcher.pending_events.clear();
         self.state.catcher.closed_outputs.clear();
@@ -32,7 +39,12 @@ impl LayerSurface {
             destroyed |= self.destroy_catcher_slot(output);
         }
         self.state.catcher.slots.clear();
-        self.sync_catcher_seat();
+        if sync_seat {
+            self.sync_catcher_seat();
+        } else {
+            self.state.want_catcher_pointer = false;
+            self.state.catcher.seat_dirty = false;
+        }
         destroyed
     }
 
@@ -218,7 +230,7 @@ impl LayerSurface {
             slot.needs_commit = false;
             slot.grown_holes = outside_machine::normalize_area(size, area);
         }
-        self.state.step_catcher_gesture_on(output, outside_machine::GestureEvent::Invalidate);
+        self.state.invalidate_catcher_gestures_on(output);
     }
 
     fn create_catcher(&mut self, output_id: u32) -> bool {
@@ -272,6 +284,7 @@ impl LayerSurface {
             exclusive_zone,
         });
         slot.needs_commit = false;
+        self.state.catcher.seat_dirty = true;
         true
     }
 
@@ -324,8 +337,10 @@ impl LayerSurface {
     }
 
     fn destroy_catcher_slot(&mut self, output: u32) -> bool {
+        self.state.pointer_over.retain(|_, o| *o != Over::Catcher(output));
         if self.state.over == Over::Catcher(output) {
-            self.state.over = Over::Outside;
+            self.state.pointer_seat = None;
+            self.state.sync_over_summary();
         }
         let Some(slot) = slot_mut(&mut self.state.catcher.slots, output) else {
             return false;
@@ -333,14 +348,12 @@ impl LayerSurface {
         slot.surface = None;
         slot.grown_holes.clear();
         slot.needs_commit = false;
-        for _ in outside_machine::step_gesture(
-            &mut slot.gesture,
-            outside_machine::GestureEvent::Reset,
-            (0, 0),
-            &[],
-        ) {}
+        slot.gestures.clear();
         if let Some(objects) = slot.objects.take() {
+            let catcher_id = objects.surface.id().protocol_id();
+            self.state.catcher.seat_dirty = true;
             objects.destroy();
+            winit::platform::wayland::note_surface_destroyed(self.globals.display, catcher_id);
             return true;
         }
         false
@@ -348,15 +361,18 @@ impl LayerSurface {
 
     fn sync_catcher_seat(&mut self) {
         let want = self.state.catcher.has_any_objects();
-        if want == self.state.want_catcher_pointer {
+        let dirty = std::mem::take(&mut self.state.catcher.seat_dirty);
+        if want == self.state.want_catcher_pointer && !dirty {
             return;
         }
         self.state.want_catcher_pointer = want;
-        if want && self.seat.is_none() {
-            self.seat = self.globals.bind_seat(&self.queue.handle());
-        }
-        if let Some(seat) = &self.seat {
-            self.state.update_seat(seat, &self.queue.handle());
-        }
+        let catchers = self.state.catcher.live_surfaces();
+        self.globals.update_seat_surface(
+            self.seat_token,
+            self.state.want_overlay_pointer,
+            want,
+            self.state.want_keys,
+            Some(catchers),
+        );
     }
 }
