@@ -77,13 +77,61 @@ fn command_pool_scratch_reuses_caps_trims_and_rejects_after_loss() {
     assert_eq!(pool.scratch_pool_len(), 0);
 }
 
+#[test]
+fn pending_trim_tracks_serial_mode_upgrades_and_cancel() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+
+    use super::pool::{CommandPool, TRIM_PENDING_NONE, TRIM_PENDING_REST, TRIM_PENDING_SOFT};
+
+    let pool = CommandPool::new(0, Arc::new(AtomicBool::new(false)));
+    assert!(!pool.has_pending_trim());
+    assert_eq!(pool.take_pending_trim(0, 0, 0), TRIM_PENDING_NONE);
+
+    // Stale poll snapshot `N`, outstanding `N + 1`, or publication lag (`published < target`)
+    // must not consume `(REST, N + 1)`.
+    pool.arm_pending_trim(TRIM_PENDING_REST, 6);
+    assert!(pool.has_pending_trim());
+    assert_eq!(pool.take_pending_trim(5, 5, 5), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(6, 7, 7), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(6, 6, 5), TRIM_PENDING_NONE);
+    assert!(pool.has_pending_trim());
+    assert_eq!(pool.take_pending_trim(6, 6, 6), TRIM_PENDING_REST);
+    assert!(!pool.has_pending_trim());
+    assert_eq!(pool.take_pending_trim(6, 6, 6), TRIM_PENDING_NONE);
+
+    // Mode and target serial merge monotonically (`REST` never downgrades to `SOFT`).
+    pool.arm_pending_trim(TRIM_PENDING_SOFT, 10);
+    pool.arm_pending_trim(TRIM_PENDING_REST, 9);
+    assert_eq!(pool.take_pending_trim(9, 9, 9), TRIM_PENDING_NONE);
+    pool.arm_pending_trim(TRIM_PENDING_SOFT, 11);
+    assert_eq!(pool.take_pending_trim(10, 10, 10), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(11, 11, 10), TRIM_PENDING_NONE);
+    assert_eq!(pool.take_pending_trim(11, 11, 11), TRIM_PENDING_REST);
+
+    // Target serial 0 remains distinguishable from unarmed `0`.
+    pool.arm_pending_trim(TRIM_PENDING_SOFT, 0);
+    assert!(pool.has_pending_trim());
+    assert_eq!(pool.take_pending_trim(0, 0, 0), TRIM_PENDING_SOFT);
+
+    // Cancel clears strictly older target serials while preserving trims armed at `>= serial`.
+    pool.arm_pending_trim(TRIM_PENDING_REST, 4);
+    pool.cancel_pending_trim(4);
+    assert!(pool.has_pending_trim());
+    pool.cancel_pending_trim(5);
+    assert!(!pool.has_pending_trim());
+    assert_eq!(pool.take_pending_trim(5, 5, 5), TRIM_PENDING_NONE);
+
+    pool.arm_pending_trim(TRIM_PENDING_REST, 0);
+    pool.cancel_pending_trim(1);
+    assert!(!pool.has_pending_trim());
+}
+
 /// Serializes WARP pool tests because `rune_core::rest_hooks` global trim/rest hooks drain every
 /// live DX12 device's idle command pool across the process.
-#[cfg(not(feature = "test-gpu-noop"))]
 static WARP_POOL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(not(feature = "test-gpu-noop"))]
-pub(super) fn lock_warp_pool_tests() -> std::sync::MutexGuard<'static, ()> {
+pub(crate) fn lock_warp_pool_tests() -> std::sync::MutexGuard<'static, ()> {
     WARP_POOL_TEST_LOCK
         .lock()
         .unwrap_or_else(|e| e.into_inner())
@@ -553,4 +601,115 @@ fn trim_unused_and_global_hooks_trim_recycled_upload_slabs() {
 
     super::pool::trim_all_pools();
     assert_eq!(ring.stats().recycled_slabs, 1);
+}
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[test]
+fn trim_reaps_completed_work_drops_empty_placed_heaps_and_rest_drops_upload_slab() {
+    use crate::types::{
+        BufferDescriptor, BufferUsages, Extent3d, PollStatus, PollType, TextureDescriptor,
+        TextureDimension, TextureFormat, TextureUsages,
+    };
+
+    let _test_guard = lock_warp_pool_tests();
+    let (_instance, device, queue) = open_warp_device();
+    assert!(device.memory_stats().placed_suballoc_enabled);
+
+    let buf = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("trim_placed_buf"),
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create placed buf");
+    let tex = device
+        .create_texture(&TextureDescriptor {
+            label: Some("trim_placed_tex"),
+            size: Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: TextureDimension::D2,
+            format: TextureFormat::Rgba8Unorm,
+            usage: TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            view_formats: &[] as &[TextureFormat],
+        })
+        .expect("create placed tex");
+    assert_eq!(device.memory_stats().placed_heaps, 2);
+
+    // Keep >= 1 idle entry in every CommandPool bucket after submit so `needs_reap()` stays false.
+    let (a1, t1, l1) = queue.sync.acquire_command_pair("a1", "l1").expect("pair 1");
+    let (a2, t2, l2) = queue.sync.acquire_command_pair("a2", "l2").expect("pair 2");
+    let s1 = queue.sync.cmd_pool.acquire_scratch();
+    let s2 = queue.sync.cmd_pool.acquire_scratch();
+    queue.sync.release_abandoned_open(l1, a1, t1);
+    queue.sync.release_abandoned_open(l2, a2, t2);
+    queue.sync.cmd_pool.release_scratch(s1);
+    queue.sync.cmd_pool.release_scratch(s2);
+
+    queue.write_buffer(&buf, 0, &[1u8; 64]).expect("write placed buf");
+    let sub = queue.submit(std::iter::empty()).expect("submit write");
+    assert!(!queue.sync.cmd_pool.needs_reap());
+    assert!(queue.sync.fence.wait(&device.raw, sub.index, None).expect("wait fence"));
+    drop(buf);
+    assert_eq!(queue.sync.in_flight.lock().unwrap_or_else(|e| e.into_inner()).len(), 1);
+    assert_eq!(device.memory_stats().placed_heaps, 2);
+
+    // `trim_unused` reaps completed work despite warm pools, drops `buf`'s empty 4 MiB heap,
+    // preserves `tex`'s live 4 MiB heap, drains `cmd_pool`, and keeps 1 warm upload slab.
+    device.trim_unused();
+    assert!(queue.sync.in_flight.lock().unwrap_or_else(|e| e.into_inner()).is_empty());
+    assert_eq!(queue.sync.cmd_pool.pool_lens(), (0, 0));
+    assert_eq!(queue.sync.cmd_pool.scratch_pool_len(), 0);
+    assert_eq!(device.upload_ring_stats().recycled_slabs, 1);
+    assert_eq!(device.upload_ring_stats().in_flight_slabs, 0);
+    let st = device.memory_stats();
+    assert_eq!(st.placed_heaps, 1);
+    assert!(st.placed_live_bytes > 0);
+
+    // Global rest hook drops the final 2 MiB warm upload slab while keeping `tex`'s live heap, and
+    // arms the deferred post-poll trim so a heap emptied right after the hook drops on empty poll.
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    assert_eq!(device.upload_ring_stats().recycled_slabs, 0);
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    drop(tex);
+    let st = device.memory_stats();
+    assert_eq!((st.placed_heaps, st.placed_live_bytes), (1, 0));
+    assert_eq!(device.poll(PollType::Poll).expect("poll after rest"), PollStatus::QueueEmpty);
+    assert_eq!(device.memory_stats().placed_heaps, 0);
+
+    // A new submission cancels an armed pending rest trim so the following poll keeps 1 warm slab.
+    let buf2 = device
+        .create_buffer(&BufferDescriptor {
+            label: Some("trim_cancel_buf"),
+            size: 64,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        })
+        .expect("create buf2");
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    queue.write_buffer(&buf2, 0, &[2u8; 64]).expect("write buf2");
+    queue.submit(std::iter::empty()).expect("submit buf2");
+    assert_eq!(
+        device.poll(PollType::wait_indefinitely()).expect("poll buf2"),
+        PollStatus::QueueEmpty
+    );
+    assert_eq!(device.upload_ring_stats().recycled_slabs, 1);
+
+    // Contended `reap_lock` leaves deferred trim armed, and an unsubmitted (`serial == 0`) upload
+    // slab does not block deferred trim from dropping unrelated empty heaps once uncontended.
+    drop(device.sync.upload_ring.alloc_upload_slice(&device.raw, 64, 16).expect("unsealed slab"));
+    assert!(!device.sync.upload_ring.has_in_flight());
+    assert_eq!(device.upload_ring_stats().active_slabs, 1);
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    drop(buf2);
+    let reap_guard = queue.sync.reap_lock.lock().unwrap_or_else(|e| e.into_inner());
+    queue.sync.finish_pending_trim();
+    assert!(queue.sync.cmd_pool.has_pending_trim());
+    assert_eq!(device.memory_stats().placed_heaps, 1);
+    drop(reap_guard);
+    assert_eq!(device.poll(PollType::Poll).expect("poll unsealed"), PollStatus::QueueEmpty);
+    assert!(!queue.sync.cmd_pool.has_pending_trim());
+    assert_eq!(device.memory_stats().placed_heaps, 0);
+    assert_eq!(device.upload_ring_stats().active_slabs, 1);
 }

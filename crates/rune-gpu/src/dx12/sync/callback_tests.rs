@@ -32,6 +32,7 @@ fn open_warp_device() -> (Dx12Instance, Dx12Device, Dx12Queue) {
 
 #[test]
 fn submit_drains_ready_callbacks_outside_locks_and_skips_locks_when_empty() {
+    let _pool_guard = super::pool_tests::lock_warp_pool_tests();
     let (_instance, device, queue) = open_warp_device();
     let sync = &queue.sync;
 

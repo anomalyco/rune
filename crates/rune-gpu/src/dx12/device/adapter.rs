@@ -452,7 +452,7 @@ impl Dx12Adapter {
             upload_ring,
             Arc::clone(&removed),
         )?);
-        Dx12SyncState::register_trim_hooks(&sync);
+        Dx12SyncState::register_trim_hooks(&sync, &allocator);
 
         // SAFETY: `GetAdapterLuid` is a plain query on a live `ID3D12Device`.
         let adapter_luid = unsafe { raw.GetAdapterLuid() };

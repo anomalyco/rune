@@ -126,6 +126,7 @@ fn destroyed_default_buffer_releases_creation_staging_when_last_view_drops() {
         RequestAdapterOptions,
     };
 
+    let _pool_guard = crate::dx12::sync::pool_tests::lock_warp_pool_tests();
     let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
     let adapter = instance
         .request_adapter(&RequestAdapterOptions {

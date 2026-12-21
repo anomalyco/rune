@@ -340,6 +340,12 @@ impl Dx12MemoryAllocator {
         }
         drop(retired_heap);
     }
+    /// Drops empty 4 MiB placed `DEFAULT` heaps strictly outside `self.pools`.
+    pub(crate) fn trim(&self) {
+        let (mut out, mut g) = (Vec::new(), self.pools.lock().unwrap_or_else(|e| e.into_inner()));
+        { let p = &mut *g; for v in [&mut p.buffers, &mut p.textures, &mut p.rtds] { out.extend(v.iter_mut().filter_map(|s| s.take_if(|b| b.live_bytes == 0))); while v.last().is_some_and(Option::is_none) { v.pop(); } if v.is_empty() { v.shrink_to_fit(); } } }
+        drop(g); drop(out);
+    }
 
     pub fn stats(&self) -> MemoryStats {
         let pools = self.pools.lock().unwrap_or_else(|e| e.into_inner());
