@@ -369,7 +369,7 @@ impl<'a> TabStripCore<'a> {
         let ResolvedWidths { tab_w, pinned_w, measured, shrink_ratio, manual_cap, .. } = resolved;
         let measured_widths = measured.slice(natural_slice, widths.as_slice());
         let group_layout = if prepared.groups.is_empty() {
-            GroupLayout { tab_unit: (0..count).map(|i| (i >= pinned).then_some(i - pinned)).collect(), lanes: Vec::new() }
+            GroupLayout { tab_unit: (0..count).map(|i| i.checked_sub(pinned)).collect(), lanes: Vec::new() }
         } else {
             cold::layout_groups(&prepared, &pitches, pinned, broken, (gap, self.tear, drag_slop), (group_unit, barrier))
         };
