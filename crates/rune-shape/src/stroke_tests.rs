@@ -519,4 +519,54 @@ fn clipped_dashed_strokes_preserve_phase_and_cull_offscreen() {
     assert!(!ok && !culled);
     assert!(!expand_stroke_clipped_into(&[[-1000.0, 0.0], [1000.0, 0.0]], false, 2.0, &micro, &mut cv, &mut ct, Some([0.0, -5.0, 50.0, 5.0])));
     assert!((mesh_area(&cv, &ct) - 4000.0).abs() < 1.0);
+
+    // ULP-stalled tiny dash at a corner-touching clip must terminate immediately as solid.
+    let ulp_line = [[-100_005.0f32, 99_995.0], [99_995.0, -100_005.0]];
+    let tiny = 2.0_f32.powi(-39);
+    let ulp_clip = Some([0.0, 0.0, 100.0, 100.0]);
+    segs.clear();
+    let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+        &ulp_line, false, 2.0, LineCap::Butt, LineJoin::Round, 4.0, &[tiny, tiny], 0.0,
+        |a, b| segs.push((a, b)), &mut cv, &mut ct, ulp_clip,
+    );
+    assert!(!ok && !culled);
+    let ulp_style = StrokeStyle::new().with_cap(LineCap::Butt).with_join(LineJoin::Round).with_dash_array([tiny, tiny]);
+    assert!(!expand_stroke_clipped_into(&ulp_line, false, 2.0, &ulp_style, &mut cv, &mut ct, ulp_clip));
+    assert!(mesh_area(&cv, &ct) > 500_000.0);
+
+    // Merged zero-gap pieces use identical accounting unclipped and under an enclosing clip.
+    let merged_line = [[0.0f32, 0.0], [40_000.0, 0.0]];
+    let merged_style = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([2.0, 0.0, 2.0, 4.0]);
+    for c in [None, Some([-100.0, -100.0, 40_100.0, 100.0])] {
+        segs.clear();
+        let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+            &merged_line, false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 0.0, 2.0, 4.0], 0.0,
+            |a, b| segs.push((a, b)), &mut cv, &mut ct, c,
+        );
+        assert!(ok && !culled && segs.len() == 5_000, "clip={c:?} got {}", segs.len());
+        assert!(!expand_stroke_clipped_into(&merged_line, false, 2.0, &merged_style, &mut cv, &mut ct, c));
+        assert!((mesh_area(&cv, &ct) - 40_000.0).abs() < 1.0);
+    }
+
+    // Sub-DASH_EPS positive gaps still cull disjoint/empty clips before falling back to solid.
+    let sub_eps_style = StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([2.0, 1e-13]);
+    let line100 = [[0.0f32, 0.0], [100.0, 0.0]];
+    for c in [Some([500.0, 500.0, 600.0, 600.0]), Some([10.0, 10.0, 10.0, 10.0])] {
+        segs.clear();
+        let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+            &line100, false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 1e-13], 0.0,
+            |a, b| segs.push((a, b)), &mut cv, &mut ct, c,
+        );
+        assert!(ok && culled && segs.is_empty() && ct.is_empty());
+        assert!(expand_stroke_clipped_into(&line100, false, 2.0, &sub_eps_style, &mut cv, &mut ct, c));
+        assert!(ct.is_empty());
+    }
+    segs.clear();
+    let (ok, culled) = expand_opaque_dashed_stroke_clipped_into(
+        &line100, false, 2.0, LineCap::Butt, LineJoin::Miter, 4.0, &[2.0, 1e-13], 0.0,
+        |a, b| segs.push((a, b)), &mut cv, &mut ct, Some([0.0, -5.0, 50.0, 5.0]),
+    );
+    assert!(!ok && !culled);
+    assert!(!expand_stroke_clipped_into(&line100, false, 2.0, &sub_eps_style, &mut cv, &mut ct, Some([0.0, -5.0, 50.0, 5.0])));
+    assert!((mesh_area(&cv, &ct) - 200.0).abs() < 1.0);
 }

@@ -828,23 +828,37 @@ fn long_clipped_dashed_strokes_stay_dashed_and_bypass_stroke_cache() {
         assert_eq!(stroke_cache_stats(), (0, 0), "clipped dashed mesh must bypass STROKE_CACHE");
     }
 
-    // Rotated long dashed stroke (`turn_sc.is_some()`): culls via inverse-rotated clip AABB.
+    // Directly rotated long dashed stroke without `.clip()` still culls to viewport via Runtime.
     let rot_shape = Shape::new().stroke_styled(
-        [[-10_000.0, 0.0], [10_000.0, 0.0]],
-        false,
-        2.0,
-        StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([4.0, 4.0]),
-        Color::WHITE,
+        [[-30_000.0, 100.0], [30_000.0, 100.0]], false, 2.0,
+        StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([2.0, 4.0]), Color::WHITE,
+    );
+    let mut rot_rt = Runtime::new(
+        rot_shape,
+        |s, _| el().w_full().h_full().fill(Color::BLACK).child(canvas(s.clone()).size(200.0, 200.0).rotate(0.5)),
+        (200.0, 200.0), Env::new(true, 1.0),
+    );
+    rot_rt.frame(0.0);
+    let r_segs = rot_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Segment)).count();
+    assert!((30..=75).contains(&r_segs), "expected direct-rotated viewport-culled dashes, got {r_segs}");
+    assert_eq!(rot_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Triangle)).count(), 0);
+    assert_eq!(rot_rt.instances.iter().filter(|i| i.kind() == Some(crate::render::Kind::Layer)).count(), 0);
+    let r_px = cpu_render(&rot_rt, 200.0, 200.0, 1.0);
+    assert!(rgba_at(&r_px, 200, 100, 100)[0] < 10, "center gap must stay dark on rotated line");
+
+    // Asymmetric rotated cull rect verifies inverse-rotation sign (+PI/2 maps +X to +Y).
+    let asym = Shape::new().stroke_styled(
+        [[-10_000.0, 0.0], [10_000.0, 0.0]], false, 2.0,
+        StrokeStyle::new().with_cap(LineCap::Butt).with_dash_array([4.0, 4.0]), Color::WHITE,
     );
     let mut insts = Vec::new();
     let flags = super::super::push_shape_culled(
-        &mut insts, &rot_shape, [100.0, 100.0], [1.0, 1.0], 1.0, 1.0,
-        RectSnap::Exact { origin: [100.0, 100.0] },
-        Some((0.5, [100.0, 100.0])),
-        1.0, false, crate::render::NO_CLIP, [0.0, 0.0, 200.0, 200.0], [0.0; 4], None,
+        &mut insts, &asym, [100.0, 100.0], [1.0, 1.0], 1.0, 1.0, RectSnap::Exact { origin: [100.0, 100.0] },
+        Some((std::f32::consts::FRAC_PI_2, [100.0, 100.0])),
+        1.0, false, crate::render::NO_CLIP, [0.0, 120.0, 200.0, 200.0], [0.0; 4], None,
     );
-    assert!(flags.clip_culled);
-    assert!((25..=60).contains(&insts.len()), "expected rotated culled dash count, got {}", insts.len());
+    assert!(flags.clip_culled && (8..=20).contains(&insts.len()), "got {}", insts.len());
+    assert!(insts.iter().all(|i| i.radii[1].max(i.radii[3]) >= 110.0));
 }
 
 #[test]
