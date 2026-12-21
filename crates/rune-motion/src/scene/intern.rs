@@ -15,6 +15,27 @@ use crate::value::{Color, Corners};
 /// Linear-scan threshold before lazily populating the hash lookup index.
 const LINEAR_SCAN_LIMIT: usize = 32;
 
+/// Stack-backed slot-remap threshold for table compaction before spilling to the heap.
+const REMAP_INLINE: usize = 64;
+
+const _: () = assert!(LINEAR_SCAN_LIMIT > 1 && LINEAR_SCAN_LIMIT < u16::MAX as usize);
+
+fn alloc_remap<'a>(
+    inline: &'a mut [u16; REMAP_INLINE],
+    heap: &'a mut Vec<u16>,
+    old_len: usize,
+    node_count: usize,
+) -> &'a mut [u16] {
+    if old_len <= REMAP_INLINE {
+        &mut inline[..old_len]
+    } else if node_count > old_len {
+        heap.resize(old_len, u16::MAX);
+        heap.as_mut_slice()
+    } else {
+        &mut []
+    }
+}
+
 const DEFAULT_EFFECT: Effect = Effect { opacity: 0.0, ..Effect::IDENTITY };
 
 /// Default `Transition::opacity()` value cached in [`TransitionTable`] for O(1) interning.
@@ -177,6 +198,25 @@ impl TransitionTable {
             return TransitionId(idx);
         }
         if !self.lookup.is_empty() {
+            // Use `entry` only while spare capacity remains and the `u16` table is not full, so
+            // lookup hits and overflow spills never allocate or rehash `lookup`.
+            if self.entries.len() < u16::MAX as usize
+                && self.lookup.len() < self.lookup.capacity()
+            {
+                let idx = *self.lookup.entry(key).or_insert_with(|| {
+                    let idx = self.entries.len() as u16;
+                    self.entries.push(transition);
+                    self.keys.push(key);
+                    if key == TransitionKey::DEFAULT {
+                        self.default_slot = Some(idx);
+                    }
+                    idx
+                });
+                if !self.overflow.is_empty() {
+                    self.overflow.remove(&node_id.0);
+                }
+                return TransitionId(idx);
+            }
             if let Some(&idx) = self.lookup.get(&key) {
                 if !self.overflow.is_empty() {
                     self.overflow.remove(&node_id.0);
@@ -257,19 +297,41 @@ impl TransitionTable {
             return;
         }
         let mut fresh = Self::new();
-        for node in nodes.iter_mut() {
-            if !node.is_alive() {
-                continue;
+        let mut inline_remap = [u16::MAX; REMAP_INLINE];
+        let mut heap_remap = Vec::new();
+        let remap = alloc_remap(
+            &mut inline_remap,
+            &mut heap_remap,
+            self.entries.len(),
+            nodes.len().saturating_add(resting.len()),
+        );
+        let mut remap_id = |id: TransitionId, node_id: NodeId| -> TransitionId {
+            let idx = id.0 as usize;
+            if id != TransitionId::OVERFLOW && idx < self.entries.len() {
+                if let Some(&mapped) = remap.get(idx) && mapped != u16::MAX {
+                    if !fresh.overflow.is_empty() {
+                        fresh.overflow.remove(&node_id.0);
+                    }
+                    return TransitionId(mapped);
+                }
+                let next = fresh.intern_with_key(node_id, self.entries[idx], self.keys[idx]);
+                if next != TransitionId::OVERFLOW && let Some(slot) = remap.get_mut(idx) {
+                    *slot = next.0;
+                }
+                return next;
             }
-            let transition = self.get(node.transition, node.id);
-            node.transition = fresh.intern(node.id, transition);
+            let transition = self.get(id, node_id);
+            fresh.intern(node_id, transition)
+        };
+        for node in nodes.iter_mut() {
+            if node.is_alive() {
+                node.transition = remap_id(node.transition, node.id);
+            }
         }
         for rn in resting.iter_mut() {
-            if !rn.is_alive() {
-                continue;
+            if rn.is_alive() {
+                rn.transition = remap_id(rn.transition, rn.id);
             }
-            let transition = self.get(rn.transition, rn.id);
-            rn.transition = fresh.intern(rn.id, transition);
         }
         *self = fresh;
     }
@@ -439,6 +501,21 @@ impl VisualTable {
         key: VisualKey,
     ) -> VisualId {
         if !self.lookup.is_empty() {
+            // Use `entry` only while spare capacity remains and the `u16` table is not full, so
+            // lookup hits and overflow spills never allocate or rehash `lookup`.
+            if self.entries.len() < u16::MAX as usize
+                && self.lookup.len() < self.lookup.capacity()
+            {
+                let idx = *self.lookup.entry(key).or_insert_with(|| {
+                    let idx = self.entries.len() as u16;
+                    self.entries.push((radius, fill));
+                    idx
+                });
+                if !self.overflow.is_empty() {
+                    self.overflow.remove(&node_id.0);
+                }
+                return VisualId(idx);
+            }
             if let Some(&idx) = self.lookup.get(&key) {
                 if !self.overflow.is_empty() {
                     self.overflow.remove(&node_id.0);
@@ -447,10 +524,10 @@ impl VisualTable {
             }
         } else if let Some(idx) = self
             .entries
-            .iter()
-            .position(|&(r, c)| VisualKey::from_visual(r, c) == key)
+            .get(1..)
+            .and_then(|custom| custom.iter().position(|&(r, c)| VisualKey::from_visual(r, c) == key))
         {
-            return VisualId(idx as u16);
+            return VisualId((idx + 1) as u16);
         }
 
         if self.entries.is_empty() {
@@ -462,8 +539,9 @@ impl VisualTable {
             if !self.lookup.is_empty() {
                 self.lookup.insert(key, idx);
             } else if self.entries.len() >= LINEAR_SCAN_LIMIT {
-                self.lookup.reserve(self.entries.len());
-                for (k, &(r, c)) in self.entries.iter().enumerate() {
+                // Slot 0 is always `VisualKey::DEFAULT`, handled before `intern_non_default`.
+                self.lookup.reserve(self.entries.len() - 1);
+                for (k, &(r, c)) in self.entries.iter().enumerate().skip(1) {
                     self.lookup.insert(VisualKey::from_visual(r, c), k as u16);
                 }
             }
@@ -523,19 +601,42 @@ impl VisualTable {
             return;
         }
         let mut fresh = Self::new();
-        for node in nodes.iter_mut() {
-            if !node.is_alive() || node.visual == VisualId::DEFAULT {
-                continue;
+        let mut inline_remap = [u16::MAX; REMAP_INLINE];
+        let mut heap_remap = Vec::new();
+        let remap = alloc_remap(
+            &mut inline_remap,
+            &mut heap_remap,
+            self.entries.len(),
+            nodes.len().saturating_add(resting.len()),
+        );
+        let mut remap_id = |id: VisualId, node_id: NodeId| -> VisualId {
+            let idx = id.0 as usize;
+            if id != VisualId::OVERFLOW && idx < self.entries.len() {
+                if let Some(&mapped) = remap.get(idx) && mapped != u16::MAX {
+                    if !fresh.overflow.is_empty() {
+                        fresh.overflow.remove(&node_id.0);
+                    }
+                    return VisualId(mapped);
+                }
+                let (radius, fill) = self.entries[idx];
+                let next = fresh.intern(node_id, radius, fill);
+                if next != VisualId::OVERFLOW && let Some(slot) = remap.get_mut(idx) {
+                    *slot = next.0;
+                }
+                return next;
             }
-            let (radius, fill) = self.get(node.visual, node.id);
-            node.visual = fresh.intern(node.id, radius, fill);
+            let (radius, fill) = self.get(id, node_id);
+            fresh.intern(node_id, radius, fill)
+        };
+        for node in nodes.iter_mut() {
+            if node.is_alive() && node.visual != VisualId::DEFAULT {
+                node.visual = remap_id(node.visual, node.id);
+            }
         }
         for rn in resting.iter_mut() {
-            if !rn.is_alive() || rn.visual == VisualId::DEFAULT {
-                continue;
+            if rn.is_alive() && rn.visual != VisualId::DEFAULT {
+                rn.visual = remap_id(rn.visual, rn.id);
             }
-            let (radius, fill) = self.get(rn.visual, rn.id);
-            rn.visual = fresh.intern(rn.id, radius, fill);
         }
         *self = fresh;
     }
