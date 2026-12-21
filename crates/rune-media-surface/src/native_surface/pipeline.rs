@@ -260,8 +260,12 @@ struct SurfaceExtras {
     byte_rings: byte_ring::ByteRingPool,
     damage: damage::SurfaceDamageTracker,
     live_keys: rune_core::FxHashSet<usize>,
+    slot_index: damage::DrawSlotIndex,
     quiet_prepares: u32,
 }
+
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
+const LIVE_KEY_SET_THRESHOLD: usize = 16;
 
 #[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "web-surface"))]
 #[inline]
@@ -299,6 +303,9 @@ struct Prepared {
     /// Bind groups this draw made for other textures/filters, newest last: a decoder cycles a
     /// few, so a new picture in one it drew before binds with no allocation.
     binds: std::collections::VecDeque<([rune_gpu::Texture; 2], ImageFilter, rune_gpu::BindGroup)>,
+    /// True when `uniform` was bound into a draw encoded since the last submission, so a later
+    /// pre-submit `prepare` with changed uniforms allocates a fresh buffer instead of overwriting.
+    uniform_encoded: bool,
     /// Its place is punched out of the window's pixels, for the clip's own layer underneath.
     punch: bool,
     /// It was drawn inside an isolated layer, where a punch can't reach the window.
@@ -559,6 +566,7 @@ impl SurfaceRenderer {
             extras.damage.trim_unused();
             extras.live_keys.clear();
             extras.live_keys.shrink_to_fit();
+            extras.slot_index.trim_unused();
         }
         if !evicted.is_empty() {
             for p in &mut self.draws {

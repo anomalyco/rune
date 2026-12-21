@@ -1,7 +1,7 @@
 use super::super::*;
 #[cfg(not(target_arch = "wasm32"))]
 use super::TimingPool;
-use super::damage::TrackedSurfaceDraw;
+use super::damage::{TrackedSurfaceDraw, insert_draw_slot};
 use super::{Prepared, SurfaceRenderer};
 use rune_core::Blend;
 use rune_gpu::util::DeviceExt;
@@ -182,31 +182,23 @@ impl UniformCache {
 /// Bind groups a draw keeps for textures it may show again (a video decoder's ring).
 const KEPT_BINDS: usize = 8;
 
-const LIVE_KEY_SET_THRESHOLD: usize = 16;
-
-/// Returns the relative offset in `slots[start..]` to reuse, checking exact `key` matches before
-/// falling back to `same_imported` so an earlier payload match cannot shadow a later key match.
-#[inline]
-fn match_draw_slot<T>(
-    slots: &[T],
-    start: usize,
-    key: usize,
-    mut key_of: impl FnMut(&T) -> usize,
-    same_imported: impl FnMut(&T) -> bool,
-) -> Option<usize> {
-    let tail = slots.get(start..)?;
-    tail.iter().position(|p| key_of(p) == key).or_else(|| tail.iter().position(same_imported))
+fn create_uniform_buffer(device: &rune_gpu::Device, contents: &[u8]) -> rune_staging::OwnedBuffer {
+    rune_staging::OwnedBuffer::from(device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor {
+        label: Some("video node"),
+        contents,
+        usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
+    }))
 }
 
 #[inline]
-fn insert_draw_slot<T>(slots: &mut Vec<T>, index: usize, value: T, keep_displaced: bool) {
-    let last = slots.len();
-    if index < last && !keep_displaced {
-        slots[index] = value;
-        return;
-    }
-    slots.push(value);
-    if index < last { slots.swap(index, last); }
+const fn should_replace_uniform(
+    frame_committed: bool,
+    was_encoded: bool,
+    prev_drawn: bool,
+    uniform_changed: bool,
+) -> (bool, bool) {
+    let in_flight = !frame_committed && (was_encoded || prev_drawn);
+    if in_flight && uniform_changed { (true, false) } else { (false, in_flight) }
 }
 
 fn write_uniform(
@@ -248,8 +240,8 @@ impl SurfaceRenderer {
         }
         let effective_headroom =
             hdr::effective_headroom(self.target_format, self.srgb_blend, self.edr_headroom);
-        let use_live_keys = draws.len() > LIVE_KEY_SET_THRESHOLD;
-        let (staging_lost, mut tracked) = {
+        let use_live_keys = draws.len() > super::LIVE_KEY_SET_THRESHOLD;
+        let (staging_lost, frame_committed, mut tracked) = {
             let extras = self.staging.get_or_insert_with(Default::default);
             let live_keys = if use_live_keys {
                 extras.live_keys.clear();
@@ -265,8 +257,9 @@ impl SurfaceRenderer {
             });
             // Keep uniforms/bindings on unchanged frames. The source is latched here, after scene build.
             let staging_lost = extras.staging.as_ref().map_or(0, rune_staging::Staging::lost);
-            (staging_lost, extras.damage.take_scratch(draws.len()))
+            (staging_lost, extras.damage.is_committed(), extras.damage.take_scratch(draws.len()))
         };
+        let mut slot_index_built = false;
         let mut count = 0;
         for (draw_idx, d) in draws.iter().enumerate() {
             let Some((frame, mirrored, revision, byte_delta)) = d.surface.latest_draw_snapshot()
@@ -346,92 +339,74 @@ impl SurfaceRenderer {
             let uniform_bytes: [u8; UNIFORM_BYTES] = bytemuck::cast(u.to_words());
             // The same draw with a new picture keeps its uniform buffer, and its bind group too
             // when the picture is in textures it bound before with the same filter.
-            if let Some(rel) = match_draw_slot(
-                &self.draws, count, key, |p| p.surface.key(), |p| Arc::ptr_eq(&p.imported, &imported),
-            ) {
-                if rel > 0 { self.draws.swap(count, count + rel); }
+            let matched = self.staging.as_deref_mut().expect("initialized").slot_index.match_slot(
+                &mut slot_index_built,
+                &self.draws,
+                count,
+                (key, Arc::as_ptr(&imported).addr()),
+                |p| (p.surface.key(), Arc::as_ptr(&p.imported).addr()),
+            );
+            if let Some(rel) = matched {
+                if rel > 0 {
+                    self.draws.swap(count, count + rel);
+                    if slot_index_built {
+                        self.staging.as_deref_mut().expect("initialized").slot_index.on_swap(count, count + rel);
+                    }
+                }
                 let p = &mut self.draws[count];
-                *p.drawn.get_mut() = false;
+                let prev_drawn = std::mem::replace(p.drawn.get_mut(), false);
                 #[cfg(any(target_os = "macos", target_os = "ios"))]
                 {
                     *p.wait_encoded.get_mut() = false;
                 }
-                let staging_ref = self.staging.as_deref().and_then(|e| e.staging.as_ref());
-                if p.uniform_cache
-                    .get_mut()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .update_full(uniform_bytes, staging_lost)
-                {
-                    write_uniform(
-                        staging_ref,
-                        queue,
-                        &p.uniform,
-                        &uniform_bytes,
-                        #[cfg(test)]
-                        &self.uniform_writes,
-                    );
-                }
-                let prev_filter = p.filter;
-                let textures_changed = !Arc::ptr_eq(&p.imported, &imported)
-                    && p.imported.textures != imported.textures;
-                if prev_filter != filter || textures_changed {
-                    let same_stream = p.imported.frame.size == imported.frame.size
-                        && p.imported.frame.format == imported.frame.format
-                        && std::mem::discriminant(&p.imported.frame.source)
-                            == std::mem::discriminant(&imported.frame.source);
-                    if !same_stream {
-                        p.binds.clear();
+                let uniform_changed = p.uniform_cache.get_mut().unwrap_or_else(|e| e.into_inner()).update_full(uniform_bytes, staging_lost);
+                let (replace_uniform, next_encoded) =
+                    should_replace_uniform(frame_committed, p.uniform_encoded, prev_drawn, uniform_changed);
+                p.uniform_encoded = next_encoded;
+                if replace_uniform {
+                    p.uniform = create_uniform_buffer(device, &uniform_bytes);
+                    p.bind = bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures);
+                    p.binds.clear();
+                } else {
+                    if uniform_changed {
+                        let staging_ref = self.staging.as_deref().and_then(|e| e.staging.as_ref());
+                        write_uniform(
+                            staging_ref, queue, &p.uniform, &uniform_bytes,
+                            #[cfg(test)] &self.uniform_writes,
+                        );
                     }
-                    let next_bind = if same_stream && imported.reusable {
-                        p.binds
-                            .iter()
-                            .position(|(t, flt, _)| *flt == filter && *t == imported.textures)
-                            .and_then(|i| p.binds.remove(i))
-                            .map(|entry| entry.2)
-                            .unwrap_or_else(|| {
-                                bind_group(
-                                    device,
-                                    &self.layout,
-                                    sampler,
-                                    &p.uniform,
-                                    &imported.textures,
-                                )
-                            })
-                    } else {
-                        bind_group(
-                            device,
-                            &self.layout,
-                            sampler,
-                            &p.uniform,
-                            &imported.textures,
-                        )
-                    };
-                    let prev_exported = self
-                        .staging
-                        .as_deref()
-                        .is_some_and(|e| e.byte_rings.is_exported(key, &p.imported.textures[0]));
-                    let old = std::mem::replace(&mut p.bind, next_bind);
-                    if same_stream && p.imported.reusable && !prev_exported {
-                        p.binds
-                            .push_back((p.imported.textures.clone(), prev_filter, old));
-                        if p.binds.len() > KEPT_BINDS {
-                            p.binds.pop_front();
+                    let prev_filter = p.filter;
+                    let textures_changed = !Arc::ptr_eq(&p.imported, &imported) && p.imported.textures != imported.textures;
+                    if prev_filter != filter || textures_changed {
+                        let same_stream = p.imported.frame.size == imported.frame.size
+                            && p.imported.frame.format == imported.frame.format
+                            && std::mem::discriminant(&p.imported.frame.source) == std::mem::discriminant(&imported.frame.source);
+                        if !same_stream { p.binds.clear(); }
+                        let next_bind = if same_stream && imported.reusable {
+                            p.binds
+                                .iter()
+                                .position(|(t, flt, _)| *flt == filter && *t == imported.textures)
+                                .and_then(|i| p.binds.remove(i))
+                                .map(|entry| entry.2)
+                                .unwrap_or_else(|| bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures))
+                        } else {
+                            bind_group(device, &self.layout, sampler, &p.uniform, &imported.textures)
+                        };
+                        let prev_exported = self.staging.as_deref().is_some_and(|e| e.byte_rings.is_exported(key, &p.imported.textures[0]));
+                        let old = std::mem::replace(&mut p.bind, next_bind);
+                        if same_stream && p.imported.reusable && !prev_exported {
+                            p.binds.push_back((p.imported.textures.clone(), prev_filter, old));
+                            if p.binds.len() > KEPT_BINDS { p.binds.pop_front(); }
                         }
                     }
                 }
-                if p.surface.key() != d.surface.key() {
-                    p.surface_id = d.surface.id();
-                }
+                if p.surface.key() != d.surface.key() { p.surface_id = d.surface.id(); }
                 p.imported = imported;
                 p.before = d.before_instance;
                 p.surface = d.surface.clone();
                 p.filter = filter;
             } else {
-                let uniform = rune_staging::OwnedBuffer::from(device.create_buffer_init(&rune_gpu::util::BufferInitDescriptor {
-                    label: Some("video node"),
-                    contents: &uniform_bytes,
-                    usage: rune_gpu::BufferUsages::UNIFORM | rune_gpu::BufferUsages::COPY_DST,
-                }));
+                let uniform = create_uniform_buffer(device, &uniform_bytes);
                 let bind = bind_group(device, &self.layout, sampler, &uniform, &imported.textures);
                 let p = Prepared {
                     drawn: std::sync::atomic::AtomicBool::new(false),
@@ -440,10 +415,7 @@ impl SurfaceRenderer {
                     before: d.before_instance,
                     bind,
                     uniform,
-                    uniform_cache: std::sync::Mutex::new(UniformCache::initialized(
-                        uniform_bytes,
-                        staging_lost,
-                    )),
+                    uniform_cache: std::sync::Mutex::new(UniformCache::initialized(uniform_bytes, staging_lost)),
                     imported,
                     surface: d.surface.clone(),
                     surface_id: d.surface.id(),
@@ -452,15 +424,20 @@ impl SurfaceRenderer {
                     visible: std::sync::atomic::AtomicBool::new(false),
                     filter,
                     binds: std::collections::VecDeque::new(),
+                    uniform_encoded: false,
                     punch: false,
                     isolated: std::sync::atomic::AtomicBool::new(false),
                 };
-                let keep_displaced = count < self.draws.len() && super::key_in_draws(
+                let last = self.draws.len();
+                let keep_displaced = count < last && super::key_in_draws(
                     &draws[draw_idx + 1..],
                     self.staging.as_deref().filter(|_| use_live_keys).map(|e| &e.live_keys),
                     self.draws[count].surface.key(),
                 );
                 insert_draw_slot(&mut self.draws, count, p, keep_displaced);
+                if slot_index_built {
+                    self.staging.as_deref_mut().expect("initialized").slot_index.on_insert(count, last, keep_displaced);
+                }
             }
             let punch = self.punch_for(self.target_format).is_some() && self.punched.contains(&key);
             let p = &mut self.draws[count];
@@ -784,73 +761,109 @@ mod abi_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{insert_draw_slot, match_draw_slot};
-
-    #[derive(Debug, PartialEq, Eq)]
-    struct Slot {
-        key: usize,
-        imp: usize,
-        id: u32,
-    }
+    use super::should_replace_uniform;
 
     #[test]
-    fn match_draw_slot_finds_shifted_prioritizes_key_and_separates_duplicates() {
-        let mut slots = [
-            Slot { key: 1, imp: 10, id: 1 },
-            Slot { key: 2, imp: 20, id: 2 },
-            Slot { key: 3, imp: 30, id: 3 },
-        ];
-        assert_eq!(match_draw_slot(&slots, 0, 2, |s| s.key, |s| s.imp == 20), Some(1));
-        slots.swap(0, 1);
-        assert_eq!(match_draw_slot(&slots, 1, 3, |s| s.key, |s| s.imp == 30), Some(1));
-        slots.swap(1, 2);
-        assert_eq!(slots[0].id, 2);
-        assert_eq!(slots[1].id, 3);
-        assert_eq!(slots[2].id, 1);
-
-        // Earlier imported payload match must not shadow a later exact surface-key match.
-        let priority = [
-            Slot { key: 99, imp: 7, id: 1 },
-            Slot { key: 10, imp: 8, id: 2 },
-        ];
-        assert_eq!(match_draw_slot(&priority, 0, 10, |s| s.key, |s| s.imp == 7), Some(1));
-        assert_eq!(match_draw_slot(&priority, 0, 42, |s| s.key, |s| s.imp == 7), Some(0));
-        assert_eq!(match_draw_slot(&priority, 0, 42, |s| s.key, |s| s.imp == 99), None);
-
-        // Duplicate keys consume distinct slots from the unmatched tail only.
-        let dups = [
-            Slot { key: 10, imp: 1, id: 100 },
-            Slot { key: 10, imp: 1, id: 101 },
-            Slot { key: 20, imp: 2, id: 200 },
-        ];
-        assert_eq!(match_draw_slot(&dups, 0, 10, |s| s.key, |s| s.imp == 1), Some(0));
-        assert_eq!(dups[0].id, 100);
-        assert_eq!(match_draw_slot(&dups, 1, 10, |s| s.key, |s| s.imp == 1), Some(0));
-        assert_eq!(dups[1].id, 101);
-        assert_eq!(match_draw_slot(&dups, 2, 10, |s| s.key, |s| s.imp == 1), None);
-        assert_eq!(match_draw_slot(&dups, 3, 10, |s| s.key, |s| s.imp == 1), None);
-        assert_eq!(match_draw_slot(&dups, 9, 10, |s| s.key, |s| s.imp == 1), None);
+    fn should_replace_uniform_guards_only_unsubmitted_changed_uniforms() {
+        assert_eq!(should_replace_uniform(true, false, true, true), (false, false));
+        assert_eq!(should_replace_uniform(true, true, false, true), (false, false));
+        assert_eq!(should_replace_uniform(false, false, false, true), (false, false));
+        assert_eq!(should_replace_uniform(false, false, true, false), (false, true));
+        assert_eq!(should_replace_uniform(false, true, false, false), (false, true));
+        assert_eq!(should_replace_uniform(false, false, true, true), (true, false));
+        assert_eq!(should_replace_uniform(false, true, false, true), (true, false));
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
-    fn insert_draw_slot_preserves_live_displaced_on_prepend_and_overwrites_dead() {
-        let mut slots = vec![
-            Slot { key: 1, imp: 10, id: 1 },
-            Slot { key: 2, imp: 20, id: 2 },
-        ];
-        insert_draw_slot(&mut slots, 0, Slot { key: 9, imp: 90, id: 3 }, true);
-        assert_eq!(match_draw_slot(&slots, 1, 1, |s| s.key, |s| s.imp == 10), Some(1));
-        slots.swap(1, 2);
-        assert_eq!(match_draw_slot(&slots, 2, 2, |s| s.key, |s| s.imp == 20), Some(0));
-        assert_eq!(slots.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 1, 2]);
+    fn shifted_reprepare_before_submit_preserves_unsubmitted_uniforms() {
+        use super::super::super::gpu_tests::{Gpu, OFFSCREEN_FORMAT, Offscreen, draw, pixel};
+        use super::super::super::{ByteFrame, ColorInfo, Format, NativeSurface};
+        use super::SurfaceRenderer;
 
-        let mut dead = vec![
-            Slot { key: 1, imp: 10, id: 1 },
-            Slot { key: 2, imp: 20, id: 2 },
-        ];
-        insert_draw_slot(&mut dead, 0, Slot { key: 9, imp: 90, id: 3 }, false);
-        assert_eq!(dead.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 2]);
-        insert_draw_slot(&mut dead, 2, Slot { key: 4, imp: 40, id: 4 }, true);
-        assert_eq!(dead.iter().map(|s| s.id).collect::<Vec<_>>(), [3, 2, 4]);
+        let Some(gpu) = Gpu::headless_wgpu() else { return };
+        let make_surface = |bgra: [u8; 4]| {
+            let s = NativeSurface::new();
+            let mut plane = Vec::with_capacity(4 * 4 * 4);
+            for _ in 0..16 {
+                plane.extend_from_slice(&bgra);
+            }
+            s.push_bytes(
+                ByteFrame {
+                    width: 4,
+                    height: 4,
+                    format: Format::Bgra,
+                    color: ColorInfo::default(),
+                    planes: [plane, Vec::new()],
+                },
+                1,
+            )
+            .unwrap();
+            s
+        };
+        let encode_one = |r: &SurfaceRenderer, enc: &mut rune_gpu::CommandEncoder, target: &Offscreen, idx: usize| {
+            let mut pass = enc.begin_render_pass(&rune_gpu::RenderPassDescriptor {
+                color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                    view: &target.view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: rune_gpu::Operations {
+                        load: rune_gpu::LoadOp::Clear(rune_gpu::Color::TRANSPARENT),
+                        store: rune_gpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            r.draw(&mut pass, idx);
+        };
+
+        let a = make_surface([255, 0, 0, 255]);
+        let b = make_surface([0, 255, 0, 255]);
+        let mut renderer = SurfaceRenderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        let t1 = Offscreen::new(&gpu.device, 16, 16);
+        let t2 = Offscreen::new(&gpu.device, 16, 16);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+
+        // Prepare [A, B], encode B (index 1) at x=0..8 without submitting.
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [0.0, 0.0, 8.0, 8.0])],
+            (16, 16),
+        );
+        let b_buf_first = renderer.draws[1].uniform.clone_handle();
+        encode_one(&renderer, &mut enc, &t1, 1);
+
+        // Re-prepare [B] (shifted to index 0, moved to x=8..16) before submit.
+        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [8.0, 0.0, 8.0, 8.0])], (16, 16));
+        assert_ne!(renderer.draws[0].uniform, b_buf_first);
+        assert_eq!(renderer.uniform_writes(), 0);
+        encode_one(&renderer, &mut enc, &t2, 0);
+
+        t1.copy(&mut enc);
+        t2.copy(&mut enc);
+        renderer.submit(&gpu.queue, enc);
+        let p1 = t1.read(&gpu.device);
+        let p2 = t2.read(&gpu.device);
+        assert_eq!(pixel(&p1, 16, 2, 2), [0, 255, 0, 255]);
+        assert_eq!(pixel(&p1, 16, 10, 2), [0, 0, 0, 0]);
+        assert_eq!(pixel(&p2, 16, 2, 2), [0, 0, 0, 0]);
+        assert_eq!(pixel(&p2, 16, 10, 2), [0, 255, 0, 255]);
+
+        // After submit, shifting B across prepend (0 -> 1) and removal (1 -> 0) reuses its buffer.
+        let b_buf_committed = renderer.draws[0].uniform.clone_handle();
+        renderer.prepare(
+            &gpu.device,
+            &gpu.queue,
+            &[draw(&a, [0.0, 8.0, 8.0, 8.0]), draw(&b, [8.0, 8.0, 8.0, 8.0])],
+            (16, 16),
+        );
+        assert_eq!(renderer.draws[1].uniform, b_buf_committed);
+        assert_eq!(renderer.uniform_writes(), 1);
+
+        renderer.note_frame_submitted();
+        renderer.prepare(&gpu.device, &gpu.queue, &[draw(&b, [0.0, 0.0, 8.0, 8.0])], (16, 16));
+        assert_eq!(renderer.draws[0].uniform, b_buf_committed);
+        assert_eq!(renderer.uniform_writes(), 2);
     }
 }

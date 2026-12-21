@@ -237,6 +237,11 @@ impl SurfaceDamageTracker {
     }
 
     #[inline]
+    pub(super) fn is_committed(&mut self) -> bool {
+        *self.committed_flag.get_mut()
+    }
+
+    #[inline]
     pub(super) fn take_scratch(&mut self, cap: usize) -> Vec<TrackedSurfaceDraw> {
         let mut buf = std::mem::take(&mut self.scratch);
         buf.clear();
@@ -464,6 +469,164 @@ impl SurfaceDamageTracker {
     }
 }
 
+const NO_SLOT: usize = usize::MAX;
+
+/// Lazy, reusable `O(N)` index mapping unmatched `Prepared` slots by `surface.key()` and
+/// imported-payload address across in-place swaps and tail-parked inserts during `prepare`.
+#[derive(Default)]
+pub(super) struct DrawSlotIndex {
+    base: usize,
+    old_pos: Vec<usize>,
+    cur_id: Vec<usize>,
+    key_head: rune_core::FxHashMap<usize, usize>,
+    ptr_head: rune_core::FxHashMap<usize, usize>,
+    key_next: Vec<usize>,
+    ptr_next: Vec<usize>,
+}
+
+impl DrawSlotIndex {
+    /// Returns the relative offset in `slots[start..]` to reuse, checking `slots[start]` first,
+    /// then exact `target.0` (surface key) before falling back to `target.1` (imported payload
+    /// address). Stays allocation-free linear when the remaining tail is `<= 16` or unshifted.
+    #[inline]
+    pub(super) fn match_slot<T>(
+        &mut self,
+        built: &mut bool,
+        slots: &[T],
+        start: usize,
+        target: (usize, usize),
+        mut meta: impl FnMut(&T) -> (usize, usize),
+    ) -> Option<usize> {
+        let tail = slots.get(start..)?;
+        if meta(tail.first()?).0 == target.0 {
+            return Some(0);
+        }
+        if *built {
+            return self.take_match(start, target.0, target.1);
+        }
+        if tail.len() > super::LIVE_KEY_SET_THRESHOLD {
+            self.build(slots, start, meta);
+            *built = true;
+            return self.take_match(start, target.0, target.1);
+        }
+        if let Some(rel) = tail.iter().position(|p| meta(p).0 == target.0) {
+            return Some(rel);
+        }
+        tail.iter().position(|p| meta(p).1 == target.1)
+    }
+
+    fn build<T>(&mut self, slots: &[T], base: usize, mut meta: impl FnMut(&T) -> (usize, usize)) {
+        let n = slots.len().saturating_sub(base);
+        self.base = base;
+        self.old_pos.clear();
+        self.old_pos.extend(base..base + n);
+        self.cur_id.clear();
+        self.cur_id.extend(0..n);
+        self.key_next.clear();
+        self.key_next.resize(n, NO_SLOT);
+        self.ptr_next.clear();
+        self.ptr_next.resize(n, NO_SLOT);
+        self.key_head.clear();
+        self.key_head.reserve(n);
+        self.ptr_head.clear();
+        self.ptr_head.reserve(n);
+        for id in (0..n).rev() {
+            let (key, ptr) = meta(&slots[base + id]);
+            if let Some(prev) = self.key_head.insert(key, id) {
+                self.key_next[id] = prev;
+            }
+            if let Some(prev) = self.ptr_head.insert(ptr, id) {
+                self.ptr_next[id] = prev;
+            }
+        }
+    }
+
+    #[inline]
+    fn take_match(&mut self, start: usize, key: usize, ptr: usize) -> Option<usize> {
+        pop_slot_head(&mut self.key_head, &self.key_next, &self.old_pos, key, start)
+            .or_else(|| pop_slot_head(&mut self.ptr_head, &self.ptr_next, &self.old_pos, ptr, start))
+    }
+
+    #[inline]
+    pub(super) fn on_swap(&mut self, a: usize, b: usize) {
+        let (ia, ib) = (a - self.base, b - self.base);
+        self.cur_id.swap(ia, ib);
+        let (id_a, id_b) = (self.cur_id[ia], self.cur_id[ib]);
+        if id_a != NO_SLOT {
+            self.old_pos[id_a] = a;
+        }
+        if id_b != NO_SLOT {
+            self.old_pos[id_b] = b;
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_insert(&mut self, index: usize, last: usize, keep_displaced: bool) {
+        if index < last && !keep_displaced {
+            self.cur_id[index - self.base] = NO_SLOT;
+            return;
+        }
+        self.cur_id.push(NO_SLOT);
+        if index < last {
+            self.on_swap(index, last);
+        }
+    }
+
+    pub(super) fn trim_unused(&mut self) {
+        self.key_head.clear();
+        self.key_head.shrink_to_fit();
+        self.ptr_head.clear();
+        self.ptr_head.shrink_to_fit();
+        for buf in [&mut self.old_pos, &mut self.cur_id, &mut self.key_next, &mut self.ptr_next] {
+            buf.clear();
+            buf.shrink_to_fit();
+        }
+        self.base = 0;
+    }
+}
+
+#[inline]
+fn pop_slot_head(
+    heads: &mut rune_core::FxHashMap<usize, usize>,
+    next: &[usize],
+    old_pos: &[usize],
+    lookup: usize,
+    start: usize,
+) -> Option<usize> {
+    let std::collections::hash_map::Entry::Occupied(mut entry) = heads.entry(lookup) else {
+        return None;
+    };
+    let mut id = *entry.get();
+    while id != NO_SLOT {
+        let next_id = next[id];
+        let pos = old_pos[id];
+        if pos >= start {
+            if next_id == NO_SLOT {
+                entry.remove();
+            } else {
+                entry.insert(next_id);
+            }
+            return Some(pos - start);
+        }
+        id = next_id;
+    }
+    entry.remove();
+    None
+}
+
+#[inline]
+pub(super) fn insert_draw_slot<T>(slots: &mut Vec<T>, index: usize, value: T, keep_displaced: bool) {
+    let last = slots.len();
+    if index < last && !keep_displaced {
+        slots[index] = value;
+        return;
+    }
+    slots.push(value);
+    if index < last {
+        slots.swap(index, last);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -591,5 +754,123 @@ mod tests {
         assert_eq!(tracker.committed.capacity(), 0);
         assert_eq!(tracker.latest.capacity(), 0);
         assert_eq!(tracker.scratch.capacity(), 0);
+    }
+
+    #[test]
+    fn draw_slot_index_handles_linear_priority_duplicates_and_linear_time_prepends() {
+        use super::{DrawSlotIndex, insert_draw_slot};
+
+        #[derive(Clone, Copy)]
+        struct Slot {
+            key: usize,
+            imp: usize,
+            id: usize,
+        }
+        let meta = |s: &Slot| (s.key, s.imp);
+        let mut index = DrawSlotIndex::default();
+
+        // Linear path (<= 16): shifted reuse, key-over-ptr priority, and duplicate separation.
+        let mut built = false;
+        let mut slots = [
+            Slot { key: 1, imp: 10, id: 1 },
+            Slot { key: 2, imp: 20, id: 2 },
+            Slot { key: 3, imp: 30, id: 3 },
+        ];
+        assert_eq!(index.match_slot(&mut built, &slots, 0, (2, 20), meta), Some(1));
+        slots.swap(0, 1);
+        assert_eq!(index.match_slot(&mut built, &slots, 1, (3, 30), meta), Some(1));
+        slots.swap(1, 2);
+        assert!(!built);
+        assert_eq!([slots[0].id, slots[1].id, slots[2].id], [2, 3, 1]);
+
+        let priority = [Slot { key: 99, imp: 7, id: 1 }, Slot { key: 10, imp: 8, id: 2 }];
+        assert_eq!(index.match_slot(&mut built, &priority, 0, (10, 7), meta), Some(1));
+        assert_eq!(index.match_slot(&mut built, &priority, 0, (42, 7), meta), Some(0));
+        assert_eq!(index.match_slot(&mut built, &priority, 0, (42, 99), meta), None);
+
+        let dups = [
+            Slot { key: 10, imp: 1, id: 100 },
+            Slot { key: 10, imp: 1, id: 101 },
+            Slot { key: 20, imp: 2, id: 200 },
+        ];
+        assert_eq!(index.match_slot(&mut built, &dups, 0, (10, 1), meta), Some(0));
+        assert_eq!(index.match_slot(&mut built, &dups, 1, (10, 1), meta), Some(0));
+        assert_eq!(index.match_slot(&mut built, &dups, 2, (10, 1), meta), None);
+        assert_eq!(index.match_slot(&mut built, &dups, 9, (10, 1), meta), None);
+
+        // Large steady frame (> 16): stays lazy without building the index.
+        let n = 64usize;
+        let steady: Vec<_> = (1..=n).map(|i| Slot { key: i, imp: i * 10, id: i }).collect();
+        let mut built = false;
+        let mut calls = 0usize;
+        for i in 0..n {
+            let rel = index.match_slot(&mut built, &steady, i, (i + 1, (i + 1) * 10), |s| {
+                calls += 1;
+                (s.key, s.imp)
+            });
+            assert_eq!(rel, Some(0));
+        }
+        assert!(!built);
+        assert_eq!(calls, n);
+
+        // Large prepend (> 16): builds once lazily and matches all 64 shifted slots in O(N).
+        let mut prepended = steady.clone();
+        let mut built = false;
+        let mut calls = 0usize;
+        let miss = index.match_slot(&mut built, &prepended, 0, (999, 9990), |s| {
+            calls += 1;
+            (s.key, s.imp)
+        });
+        assert_eq!(miss, None);
+        assert!(built);
+        let last = prepended.len();
+        insert_draw_slot(&mut prepended, 0, Slot { key: 999, imp: 9990, id: 999 }, true);
+        index.on_insert(0, last, true);
+        for i in 0..n {
+            let count = i + 1;
+            let rel = index
+                .match_slot(&mut built, &prepended, count, (i + 1, (i + 1) * 10), |s| {
+                    calls += 1;
+                    (s.key, s.imp)
+                })
+                .expect("surviving slot must match");
+            if rel > 0 {
+                prepended.swap(count, count + rel);
+                index.on_swap(count, count + rel);
+            }
+        }
+        assert!(calls <= n * 3, "expected O(N) lookups, got {calls}");
+        assert_eq!(prepended[0].id, 999);
+        assert!((1..=n).all(|i| prepended[i].id == i));
+
+        // Indexed path: key-over-ptr priority, duplicates, and overwrite of dead slot.
+        let mut mixed: Vec<_> = (0..20).map(|i| Slot { key: 100 + i, imp: 1000 + i, id: i }).collect();
+        mixed[1] = Slot { key: 500, imp: 77, id: 501 };
+        mixed[10] = Slot { key: 42, imp: 88, id: 420 };
+        mixed[15] = Slot { key: 42, imp: 88, id: 421 };
+        let mut built = false;
+        assert_eq!(index.match_slot(&mut built, &mixed, 0, (8888, 8888), meta), None);
+        assert!(built);
+        let last = mixed.len();
+        insert_draw_slot(&mut mixed, 0, Slot { key: 8888, imp: 8888, id: 8888 }, false);
+        index.on_insert(0, last, false);
+        assert_eq!(mixed.len(), 20);
+        let rel = index.match_slot(&mut built, &mixed, 1, (42, 77), meta).unwrap();
+        assert_eq!(mixed[1 + rel].id, 420);
+        mixed.swap(1, 1 + rel);
+        index.on_swap(1, 1 + rel);
+        let rel2 = index.match_slot(&mut built, &mixed, 2, (42, 77), meta).unwrap();
+        assert_eq!(mixed[2 + rel2].id, 421);
+        mixed.swap(2, 2 + rel2);
+        index.on_swap(2, 2 + rel2);
+        let rel_ptr = index.match_slot(&mut built, &mixed, 3, (9999, 77), meta).unwrap();
+        assert_eq!(mixed[3 + rel_ptr].id, 501);
+        mixed.swap(3, 3 + rel_ptr);
+        index.on_swap(3, 3 + rel_ptr);
+        assert_eq!(index.match_slot(&mut built, &mixed, 4, (500, 9999), meta), None);
+
+        index.trim_unused();
+        assert_eq!(index.key_head.capacity(), 0);
+        assert_eq!(index.old_pos.capacity(), 0);
     }
 }
