@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
 use rune_core::time::web_timers::{self, WebTimerCancel};
-use rune_core::web_promise::{JsFuture, spawn_local};
+use rune_core::web_promise::{JsFuture, spawn_boxed};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 
@@ -106,10 +106,10 @@ fn retire_handle(mut handle: WebNotificationHandle, close: bool) {
             was_empty
         });
         if schedule {
-            spawn_local(async {
+            spawn_boxed(Box::pin(async {
                 let drained = DEFERRED_DROPS.with(|queue| std::mem::take(&mut *queue.borrow_mut()));
                 drop(drained);
-            });
+            }));
         }
     } else {
         drop(handle);
@@ -266,7 +266,7 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
         crate::caught("a notification permission callback", (), || cb(now));
         return;
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         let resolved = match JsFuture::from(promise).await {
             Ok(val) => web_format::permission_from_str(val.as_string().as_deref()),
             Err(_) => permission_now(),
@@ -275,7 +275,7 @@ pub(super) fn request_permission(cb: impl FnOnce(Permission) + Send + 'static) {
             crate::deliver_permission(resolved);
         }
         crate::caught("a notification permission callback", (), || cb(resolved));
-    });
+    }));
 }
 
 pub(super) fn post(n: &Notification) -> bool {
@@ -416,7 +416,7 @@ pub(super) fn remove_group(group: &str) {
     }
     if let Some(reg_promise) = service_worker_registration_promise() {
         let tag_filter = group.to_owned();
-        spawn_local(async move {
+        spawn_boxed(Box::pin(async move {
             let Ok(reg) = JsFuture::from(reg_promise).await else {
                 return;
             };
@@ -447,7 +447,7 @@ pub(super) fn remove_group(group: &str) {
                     close_fn.call0(&item).ok();
                 }
             }
-        });
+        }));
     }
 }
 
@@ -457,7 +457,7 @@ pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
         crate::caught("a delivered-notifications callback", (), || cb(list));
         return;
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         if let Ok(reg) = JsFuture::from(reg_promise).await
             && !reg.is_null()
             && !reg.is_undefined()
@@ -489,7 +489,7 @@ pub(super) fn delivered(cb: impl FnOnce(Vec<DeliveredNotification>) + Send + 'st
             }
         }
         crate::caught("a delivered-notifications callback", (), || cb(list));
-    });
+    }));
 }
 
 pub(super) fn app_focused() -> bool {

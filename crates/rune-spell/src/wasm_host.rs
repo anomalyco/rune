@@ -20,13 +20,13 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
-use rune_core::{time::web_timers::{self, WebTimerCancel}, web_promise::JsFuture};
+use js_sys::{Function, Object, Promise, Reflect, Uint8Array, WebAssembly};
+use rune_core::time::web_timers::{self, WebTimerCancel};
+use rune_core::web_promise::{JsFuture, ignore_promise, read_stream_bounded, spawn_boxed};
 use wasm_bindgen::closure::Closure;
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::{
-    AbortController, AbortSignal, Headers, ReadableStreamDefaultReader, RequestInit, RequestMode,
-    Response, Window,
+    AbortController, AbortSignal, Headers, RequestInit, RequestMode, Response, Window,
 };
 
 #[path = "bridge.rs"]
@@ -216,7 +216,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
     match effect {
         None => {}
         Some(ModuleEffect::StartFetch { attempt, url }) => {
-            rune_core::web_promise::spawn_local(async move {
+            spawn_boxed(Box::pin(async move {
                 let outcome = fetch_and_compile(url).await;
                 let event = match outcome {
                     Some(module) => ModuleEvent::Loaded { attempt, module },
@@ -224,7 +224,7 @@ fn run_effect(effect: Option<ModuleEffect>) {
                 };
                 let next = LOADER.with(|cell| cell.borrow_mut().step(event));
                 run_effect(next);
-            });
+            }));
         }
         Some(ModuleEffect::ModuleReady) => {
             if let Some(module) = LOADER.with(|cell| cell.borrow().ready_module().cloned()) {
@@ -304,7 +304,7 @@ fn validate_compiled_module(module: &WebAssembly::Module) -> bool {
 
 fn cancel_response_body(response: &Response) {
     if let Some(body) = response.body() {
-        drop(body.cancel());
+        ignore_promise(&body.cancel());
     }
 }
 
@@ -326,85 +326,6 @@ fn declared_content_length(headers: &Headers) -> Option<u64> {
     raw.split(',')
         .filter_map(|part| part.trim().parse::<u64>().ok())
         .max()
-}
-
-async fn read_response_bounded(
-    response: &Response,
-    limit: usize,
-    timeout: Option<&FetchTimeoutGuard>,
-) -> Option<Vec<u8>> {
-    let signal = timeout.map(FetchTimeoutGuard::signal);
-    if signal.as_ref().is_some_and(AbortSignal::aborted) {
-        cancel_response_body(response);
-        return None;
-    }
-    let Some(body) = response.body() else {
-        let ab_promise = response.array_buffer().ok()?;
-        let buf: ArrayBuffer = JsFuture::from(ab_promise).await.ok()?.dyn_into().ok()?;
-        if signal.as_ref().is_some_and(AbortSignal::aborted) {
-            return None;
-        }
-        let total = buf.byte_length() as usize;
-        if total < MIN_WASM_BYTES || total > limit {
-            return None;
-        }
-        let mut out = vec![0u8; total];
-        Uint8Array::new(&buf).copy_to(&mut out);
-        return Some(out);
-    };
-    let reader: ReadableStreamDefaultReader = body.get_reader().dyn_into().ok()?;
-    let mut out = Vec::new();
-    loop {
-        if signal.as_ref().is_some_and(AbortSignal::aborted) {
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        }
-        let chunk_val = match JsFuture::from(reader.read()).await {
-            Ok(v) => v,
-            Err(_) => {
-                drop(reader.cancel());
-                reader.release_lock();
-                return None;
-            }
-        };
-        let done = Reflect::get(&chunk_val, &JsValue::from_str("done"))
-            .ok()
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
-        if done {
-            reader.release_lock();
-            break;
-        }
-        let Ok(val) = Reflect::get(&chunk_val, &JsValue::from_str("value")) else {
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        };
-        if val.is_undefined() || val.is_null() {
-            continue;
-        }
-        let Ok(chunk) = val.dyn_into::<Uint8Array>() else {
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        };
-        let chunk_len = chunk.length() as usize;
-        if out.len().saturating_add(chunk_len) > limit {
-            if let Some(guard) = timeout {
-                guard.abort();
-            }
-            drop(reader.cancel());
-            reader.release_lock();
-            return None;
-        }
-        if chunk_len > 0 {
-            let prev = out.len();
-            out.resize(prev + chunk_len, 0);
-            chunk.copy_to(&mut out[prev..]);
-        }
-    }
-    Some(out)
 }
 
 async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
@@ -471,7 +392,21 @@ async fn fetch_and_compile(url: String) -> Option<WebAssembly::Module> {
         }
     }
 
-    let bytes = read_response_bounded(&response, MAX_WASM_BYTES, timeout.as_ref()).await?;
+    let signal = timeout.as_ref().map(FetchTimeoutGuard::signal);
+    let bytes = read_stream_bounded(
+        response.as_ref(),
+        MIN_WASM_BYTES,
+        MAX_WASM_BYTES,
+        signal.as_ref().map(<AbortSignal as AsRef<JsValue>>::as_ref),
+    )
+    .await;
+    drop(signal);
+    let Some(bytes) = bytes else {
+        if let Some(ref guard) = timeout {
+            guard.abort();
+        }
+        return None;
+    };
     // Network transfer is complete; disarm the fetch timeout before offline Wasm compilation.
     drop(timeout);
     if !is_valid_wasm_header(&bytes, bytes.len()) {

@@ -3,12 +3,12 @@
 //! Uses `js_sys::Reflect` so `rune-notify` requires no extra `web-sys` feature flags. Every JS
 //! `Promise` created or read is awaited through [`JsFuture`] to avoid unhandled rejections, and
 //! `Notification.requestPermission()` runs synchronously inside [`subscribe_push`] before
-//! `spawn_local` so Safari/WebKit preserves transient user activation.
+//! `spawn_boxed` so Safari/WebKit preserves transient user activation.
 
 #![forbid(unsafe_code)]
 
 use js_sys::{ArrayBuffer, Function, Object, Promise, Reflect, Uint8Array};
-use rune_core::web_promise::{JsFuture, spawn_local};
+use rune_core::web_promise::{JsFuture, spawn_boxed};
 use wasm_bindgen::{JsCast, JsValue};
 
 use super as web;
@@ -321,7 +321,7 @@ pub(crate) fn subscribe_push(
                 crate::caught("a Web Push subscribe callback", (), || cb(Err(err)));
                 return;
             };
-            // Invoke synchronously before `spawn_local` to stay inside the triggering user gesture.
+            // Invoke synchronously before `spawn_boxed` to stay inside the triggering user gesture.
             match req_fn.call0(ctor.as_ref()) {
                 Ok(result) => match result.dyn_into::<Promise>() {
                     Ok(promise) => Some(promise),
@@ -345,10 +345,10 @@ pub(crate) fn subscribe_push(
             }
         }
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         let res = subscribe_inner(sw, key_bytes, initial_perm, perm_promise).await;
         crate::caught("a Web Push subscribe callback", (), || cb(res));
-    });
+    }));
 }
 
 pub(crate) fn current_push_subscription(
@@ -363,7 +363,7 @@ pub(crate) fn current_push_subscription(
         });
         return;
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         let res = match active_push_manager(&sw).await {
             Ok(Some(pm)) => match get_subscription(&pm).await {
                 Ok(Some(sub)) => extract_subscription(&sub).map(Some),
@@ -374,7 +374,7 @@ pub(crate) fn current_push_subscription(
             Err(err) => Err(err),
         };
         crate::caught("a Web Push subscription callback", (), || cb(res));
-    });
+    }));
 }
 
 pub(crate) fn unsubscribe_push(cb: impl FnOnce(Result<bool, PushError>) + Send + 'static) {
@@ -387,7 +387,7 @@ pub(crate) fn unsubscribe_push(cb: impl FnOnce(Result<bool, PushError>) + Send +
         });
         return;
     };
-    spawn_local(async move {
+    spawn_boxed(Box::pin(async move {
         let res = match active_push_manager(&sw).await {
             Ok(Some(pm)) => match get_subscription(&pm).await {
                 Ok(Some(sub)) => call_unsubscribe(&sub).await,
@@ -398,5 +398,5 @@ pub(crate) fn unsubscribe_push(cb: impl FnOnce(Result<bool, PushError>) + Send +
             Err(err) => Err(err),
         };
         crate::caught("a Web Push unsubscribe callback", (), || cb(res));
-    });
+    }));
 }
