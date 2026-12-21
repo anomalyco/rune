@@ -121,20 +121,20 @@ fn capture_early_snapshot(
             })?;
         }
     }
-    if let Some(g) = state.gpu.as_deref_mut()
-        && !g.target.has_readback()
-    {
-        let (w, h, fmt) = (g.target.width, g.target.height, g.target_format);
-        let hdr_encode = g.gpu_sink.as_ref().is_some_and(|d| d.encode().is_hdr());
-        g.target = super::gpu_sink::make_headless_target_with_binding(
-            &g.gpu.device,
-            w,
-            h,
-            fmt,
-            false,
-            true,
-            hdr_encode,
-        );
+    if let Some(g) = state.gpu.as_deref_mut() {
+        if !g.target.has_readback() {
+            let (w, h, fmt) = (g.target.width, g.target.height, g.target_format);
+            let hdr_encode = g.gpu_sink.as_ref().is_some_and(|d| d.encode().is_hdr());
+            g.target = super::gpu_sink::make_headless_target_with_binding(
+                &g.gpu.device,
+                w,
+                h,
+                fmt,
+                false,
+                true,
+                hdr_encode,
+            );
+        }
         g.renderer.disarm_damage();
     }
     state.capture_last_frame_srgb_rgba8(win, k)

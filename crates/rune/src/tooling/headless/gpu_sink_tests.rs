@@ -411,3 +411,72 @@ fn headless_gpu_sink_errors_abort_without_calling_finish() {
         assert_eq!(log.lock().unwrap().finish_calls, 0, "mode {mode}: finish() must not run on error");
     }
 }
+
+#[test]
+fn headless_gpu_sink_early_quit_renders_snap_without_duplicate_sink_frame() {
+    if !crate::render::Gpu::test_adapter_available() {
+        return;
+    }
+    let _turn = headless_run::test_turn();
+    let dir = std::env::temp_dir().join(format!("rune-gpu-sink-quit-{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let script = dir.join("quit.json");
+    let snap = dir.join("snap.png");
+    std::fs::write(&script, r#"[{"t": 0.2, "type": "tap", "key": "quit-btn"}]"#).unwrap();
+    let log = Arc::new(Mutex::new(PoolLog::default()));
+
+    let spec = AppSpec::new(
+        "gpu-sink-quit",
+        (32.0, 20.0),
+        || false,
+        |quitting: &bool, _: &mut Cx<bool>| -> El {
+            let color = if *quitting {
+                Color { r: 0.0, g: 0.0, b: 1.0, a: 1.0 }
+            } else {
+                Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 }
+            };
+            el().key("quit-btn").w_full().h_full().fill(color).on_press(|quitting: &mut bool, tx: &mut Tx| {
+                *quitting = true;
+                tx.quit();
+            })
+        },
+    );
+    App::new(spec)
+        .gpu_frame_sink(PooledGpuSink::new(None, Arc::clone(&log)))
+        .args(
+            [
+                "--script",
+                script.to_str().unwrap(),
+                "--frames",
+                "10",
+                "--fps",
+                "10",
+                "--scale",
+                "1",
+                "--size",
+                "32x20",
+                "--snap",
+                snap.to_str().unwrap(),
+            ]
+            .map(String::from),
+        )
+        .try_run()
+        .expect("non-HDR GpuFrameSink early quit with --snap must succeed");
+
+    let img = crate::tooling::test_png::open(&snap).unwrap();
+    assert_eq!(img.dimensions(), (32, 20));
+    assert_eq!(
+        img.get_pixel(16, 10).0,
+        [0, 0, 255, 255],
+        "early-quit --snap must reflect the final frame rather than a blank or stale offscreen target",
+    );
+    let log = log.lock().unwrap();
+    assert_eq!(log.finish_calls, 1);
+    assert_eq!(
+        log.completed_indices,
+        vec![0, 1, 2],
+        "rerendering --snap into the offscreen target must not emit a duplicate GpuFrameSink frame",
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
