@@ -124,9 +124,7 @@ impl RuntimeCore {
         self.kbd.disarm_direction_chord();
         one.key_repeat = repeat;
         let shown = self.kbd.focus.keyboard() || self.kbd.focus.hovered();
-        if !(one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta()) && focus::navigates(ev) {
-            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
-        }
+        self.note_nav_key(ev, one.key_modifier_state.hyper() || one.key_modifier_state.xkb_meta());
         // With no focused element, app-owned navigation (e.g. a toolbar)
         // gets first refusal before Rune starts a new Tab traversal.
         let app_first = self.kbd.focus.path().is_none();

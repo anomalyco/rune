@@ -198,9 +198,9 @@ fn node_shown(nodes: &[Node], geom: types::NodeGeom<'_>, i: usize) -> bool {
 }
 
 /// Whether `ev` navigates (Tab, an arrow, Home, End, Page Up or Page Down, unmodified but for
-/// Shift), which shows focus from then on, as CSS `:focus-visible` after keyboard navigation.
-/// Other keys keep whatever showed: Space on a clicked button, Escape, or typing shows no ring.
-/// Type-select shows it when it moves focus.
+/// Shift). Tab shows focus up front; the other keys show it once they move focus or step/open a
+/// control, as CSS `:focus-visible`. Space on a clicked button, Escape, or typing shows no ring;
+/// type-select shows it when it moves focus.
 #[doc(hidden)] pub fn navigates(ev: &KeyEvent) -> bool {
     !(ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo)
         && matches!(ev.key, Key::Tab | Key::Up | Key::Down | Key::Left | Key::Right | Key::Home | Key::End | Key::PageUp | Key::PageDown)

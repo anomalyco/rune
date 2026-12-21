@@ -124,7 +124,7 @@ pub fn scrim<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S) + 'stati
 /// struct App { open: bool }
 /// let _scrim = scrim_tx("popover-scrim", |s: &mut App, tx: &mut Tx| {
 ///     s.open = false;
-///     tx.focus("after", true);
+///     tx.focus("after", tx.by_keys());
 /// });
 /// ```
 pub fn scrim_tx<S: 'static>(key: impl Into<String>, close: impl Fn(&mut S, &mut Tx) + 'static) -> El {

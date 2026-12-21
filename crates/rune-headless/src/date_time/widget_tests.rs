@@ -580,3 +580,122 @@ fn render_nav_receives_localized_nav_label() {
         );
     }
 }
+#[test]
+fn date_field_picker_focus_ring_tracks_input_modality() {
+    struct App {
+        date: DateFieldState,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let df = DateField::new(&s.date)
+            .key("hdf")
+            .label("Start date")
+            .render_segment(|seg| {
+                row().size(36.0, 20.0).child(text(seg.display.to_owned()).a11y_hidden())
+            })
+            .render_picker_button(|_| row().size(20.0, 20.0).child(text("v").a11y_hidden()))
+            .on_edit(|s: &mut App| &mut s.date)
+            .build(&mut layer);
+        root(col().padding(8.0).child(df), layer)
+    }
+    let has_ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let apr15 = DateValue::new(2026, 4, 15).unwrap();
+    let apr16 = DateValue::new(2026, 4, 16).unwrap();
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::new(Some(apr15)) },
+        view,
+        (480.0, 480.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // Mouse click opens popover without a focus ring; clicking a day closes without a ring.
+    click_key(&mut rt, "hdf-picker");
+    assert!(rt.state.date.is_picker_open());
+    assert_eq!(focused_key(&rt).as_deref(), Some(day_key("hdf-calendar", apr15).as_str()));
+    assert!(!has_ring(&rt), "mouse-opened picker must not show focus ring");
+
+    click_key(&mut rt, &day_key("hdf-calendar", apr16));
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(focused_key(&rt).as_deref(), Some("hdf-picker"));
+    assert!(!has_ring(&rt), "clicking a day must not show focus ring on trigger");
+
+    // Clicking outside scrim closes without a focus ring.
+    click_key(&mut rt, "hdf-picker");
+    assert!(rt.state.date.is_picker_open() && !has_ring(&rt));
+    rt.pointer_down(460.0, 460.0);
+    rt.pointer_up(460.0, 460.0);
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(focused_key(&rt).as_deref(), Some("hdf-picker"));
+    assert!(!has_ring(&rt), "outside scrim click must not show focus ring on trigger");
+
+    // Keyboard open (Space) shows the focus ring; Escape returns focus with the ring.
+    send_key(&mut rt, Key::Text(" ".into()));
+    assert!(rt.state.date.is_picker_open());
+    assert_eq!(focused_key(&rt).as_deref(), Some(day_key("hdf-calendar", apr16).as_str()));
+    assert!(has_ring(&rt), "keyboard-opened picker must show focus ring");
+
+    send_key(&mut rt, Key::Escape);
+    assert!(!rt.state.date.is_picker_open());
+    assert_eq!(focused_key(&rt).as_deref(), Some("hdf-picker"));
+    assert!(has_ring(&rt), "Escape close must return focus with ring");
+}
+#[test]
+fn date_field_segment_step_restores_focus_ring_after_click() {
+    struct App {
+        date: DateFieldState,
+        ro: DateFieldState,
+        blur_on_change: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut layer = Vec::new();
+        let make = |key: &str, st: &DateFieldState| {
+            DateField::new(st)
+                .key(key)
+                .label(key)
+                .render_segment(|seg| {
+                    row().size(36.0, 20.0).child(text(seg.display.to_owned()).a11y_hidden())
+                })
+                .show_picker(false)
+        };
+        let df = make("hdf", &s.date)
+            .on_edit(|s: &mut App| &mut s.date)
+            .on_change_tx(|s: &mut App, _, tx| if s.blur_on_change { tx.blur(); })
+            .build(&mut layer);
+        let rdf = make("rdf", &s.ro).read_only(true).on_edit(|s: &mut App| &mut s.ro).build(&mut layer);
+        root(col().padding(8.0).gap(8.0).child(df).child(rdf), layer)
+    }
+    let has_ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let d0 = DateValue::new(2026, 4, 15).unwrap();
+    let mut rt = Runtime::new(
+        App { date: DateFieldState::new(Some(d0)), ro: DateFieldState::new(Some(d0)), blur_on_change: false },
+        view,
+        (400.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    click_key(&mut rt, "hdf-day");
+    assert_eq!(focused_key(&rt).as_deref(), Some("hdf-day"));
+    assert!(!has_ring(&rt));
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.date.value(), Some(DateValue::new(2026, 4, 16).unwrap()));
+    assert!(has_ring(&rt), "ArrowUp stepping an editable segment must restore focus ring");
+
+    click_key(&mut rt, "hdf-day");
+    assert!(!has_ring(&rt));
+    send_key(&mut rt, Key::Home);
+    assert_eq!(rt.state.date.value(), Some(DateValue::new(2026, 4, 1).unwrap()));
+    assert!(has_ring(&rt), "Home jumping an editable segment must restore focus ring");
+
+    click_key(&mut rt, "rdf-day");
+    send_key(&mut rt, Key::Up);
+    assert_eq!(rt.state.ro.value(), Some(d0));
+    assert!(!has_ring(&rt), "read-only segment must not gain focus ring on ArrowUp");
+
+    click_key(&mut rt, "hdf-day");
+    rt.state.blur_on_change = true;
+    send_key(&mut rt, Key::Up);
+    assert_eq!(focused_key(&rt), None, "tx.blur() in on_change_tx must not be overridden");
+}

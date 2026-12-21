@@ -545,6 +545,7 @@ impl RuntimeCore {
         }
         if self.kbd.focus_request.is_some()
             || self.kbd.pending_virtual_focus.is_some()
+            || (self.kbd.pending_nav_key && self.commit.defaults.focus_into_popovers)
             || (self.edit.ime_empty_preedit
                 && self
                     .kbd

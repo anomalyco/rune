@@ -570,7 +570,7 @@ impl RuntimeCore {
         struct StagedDropsGuard<'a>(&'a mut RuntimeCore);
         impl Drop for StagedDropsGuard<'_> {
             #[inline]
-            fn drop(&mut self) { self.0.commit.recent_virtuals.clear_staged_drops(); }
+            fn drop(&mut self) { self.0.commit.recent_virtuals.clear_staged_drops(); self.0.kbd.pending_nav_key = false; }
         }
         let mut guard = StagedDropsGuard(self);
         guard.0.commit_inner(app, tx);

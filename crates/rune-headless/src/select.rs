@@ -513,6 +513,7 @@ impl Select {
                     .iter()
                     .map(|opt| (opt.id.clone(), opt.disabled))
                     .collect();
+                let focus_key = trigger_key(&self.key);
                 let current = self.current.clone();
                 let allow_repeat = self.key_repeat;
                 trigger = trigger.on_key_handler(KeyHandler::from_erased(move |s, ev, tx| {
@@ -530,6 +531,9 @@ impl Select {
                     };
                     if current.as_deref() != Some(next) {
                         step(s, next, tx);
+                        if tx.by_keys() && !tx.blur && tx.cold().is_none_or(|c| c.focus_to.is_none()) {
+                            tx.focus(focus_key.clone(), true);
+                        }
                     }
                     true
                 }));

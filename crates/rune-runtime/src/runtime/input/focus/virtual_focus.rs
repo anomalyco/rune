@@ -575,17 +575,17 @@ impl RuntimeCore {
             tx.local_only = true;
             return Local;
         }
-        self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
         if !(vf.press_disabled || self.node_press_disabled(vl))
             && let Some(f) = vf.on_press
         {
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
             tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
             if vf.local_only.unwrap_or_else(|| self.is_node_local_only(vl)) {
                 tx.local_only = true;
             }
             return Handled;
         }
-        tx.local_only = true;
+        self.kbd.pending_nav_key = false; tx.local_only = true;
         Local
     }
 
@@ -627,6 +627,7 @@ impl RuntimeCore {
                 _ => None,
             };
             if let Some(delta) = delta {
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 step(app.states(), delta, tx);
                 if node_local {
                     tx.local_only = true;
@@ -637,6 +638,7 @@ impl RuntimeCore {
                 let Some(f) = vf.step_limit.clone() else {
                     return Ignored;
                 };
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 f(app.states(), ev.key == Key::End, tx);
                 if node_local {
                     tx.local_only = true;
@@ -697,13 +699,14 @@ impl RuntimeCore {
                 return Local;
             }
             if !press_disabled && let Some(f) = vf.on_press.clone() {
+                self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
                 tx.with_physical_key(physical_key, |tx| f(app.states(), tx));
                 if node_local {
                     tx.local_only = true;
                 }
                 return Handled;
             }
-            tx.local_only = true;
+            self.kbd.pending_nav_key = false; tx.local_only = true;
             return Local;
         }
 

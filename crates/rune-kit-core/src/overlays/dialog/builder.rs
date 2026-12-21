@@ -543,7 +543,7 @@ impl Dialog {
     ///     .open(s.open)
     ///     .on_close_tx(|s: &mut App, tx: &mut Tx| {
     ///         s.open = false;
-    ///         tx.focus("after", true);
+    ///         tx.focus("after", tx.by_keys());
     ///     })
     ///     .build(&kit, &mut layer);
     /// ```

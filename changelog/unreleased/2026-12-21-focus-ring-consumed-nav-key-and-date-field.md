@@ -1,0 +1,1 @@
+- Keep the keyboard focus ring hidden when an `on_key` handler consumes a non-`Tab` navigation key without moving focus or acting on a control, while preserving keyboard modality for arrow-opened comboboxes, roving groups, and range stepping, and pass `tx.by_keys()` for `DateField`/`DateTimeField` picker focus transitions.

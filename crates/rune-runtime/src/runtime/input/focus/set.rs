@@ -29,6 +29,19 @@ impl RuntimeCore {
         self.kbd.focus_gen
     }
 
+    /// Records an incoming navigation key: `Tab` enters keyboard focus modality up front; other
+    /// navigation keys defer that flip until focus moves, a control acts, or a new popover/modal
+    /// opens in the same commit.
+    #[inline]
+    pub(crate) fn note_nav_key(&mut self, ev: &KeyEvent, ext_mod: bool) {
+        if !ext_mod && navigates(ev) && ev.key == crate::Key::Tab {
+            self.kbd.pending_nav_key = false;
+            self.kbd.focus.step(focus_machine::FocusEvent::Navigated);
+        } else {
+            self.kbd.pending_nav_key = !ext_mod && navigates(ev);
+        }
+    }
+
     /// The occupied, non-inert, non-disabled, non-modal-blocked `NativeViewId` on the currently
     /// focused node, if any.
     fn focused_native_view_id(&self) -> Option<crate::NativeViewId> {

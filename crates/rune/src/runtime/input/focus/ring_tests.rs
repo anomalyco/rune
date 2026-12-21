@@ -102,3 +102,138 @@ fn replacing_the_nodes_forgets_the_ring_owner_table() {
     assert!(rings, "the control still draws the default ring after its node moved");
     assert!(scans > 0, "the ring owners kept indices from the nodes they were built for");
 }
+#[test]
+fn nav_key_opening_popover_or_modal_enters_keyboard_modality_without_leaking() {
+    #[derive(Default)]
+    struct App { open_popover: bool, open_modal: bool, mode: u8 }
+    fn view(s: &App, cx: &mut Cx<App>) -> El {
+        cx.focus_into_popovers();
+        let mut root = col().key("root").size(320.0, 240.0)
+            .child(el().key("trig").size(80.0, 28.0).focusable(true).role("button").on_key(|s: &mut App, ev, tx| {
+                if ev.key != Key::Down { return false; }
+                match s.mode {
+                    0 => tx.live_only(),
+                    1 => s.open_popover = true,
+                    _ => s.open_modal = true,
+                }
+                true
+            }));
+        if s.open_popover {
+            root = root.child(col().key("pop").role("dialog").focus_return("trig")
+                .absolute(0.0, 40.0).size(120.0, 40.0)
+                .child(el().key("pop-btn").size(80.0, 28.0).focusable(true).role("button")));
+        }
+        if s.open_modal {
+            root = root.child(col().key("modal").absolute(0.0, 90.0).size(120.0, 40.0)
+                .focus_return("trig").modal(true, |s: &mut App| s.open_modal = false)
+                .child(col().role("menu").focus_group()
+                    .child(el().key("m0").size(80.0, 28.0).focusable(true).role("menuitem")
+                        .focus_highlight(Color::WHITE))));
+        }
+        root
+    }
+    let click = |rt: &mut Runtime<App>, k: &str| {
+        let (x, y) = rt.find(k).unwrap();
+        rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    };
+    let focused = |rt: &Runtime<App>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).unwrap_or_default()
+    };
+    let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let down = |rt: &mut Runtime<App>| {
+        rt.key(KeyEvent { key: Key::Down, mods: crate::Mods::default() }); rt.frame(0.0);
+    };
+    let mut rt = Runtime::new(App::default(), view, (320.0, 240.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    // Consumed ArrowDown that does not open anything (live_only, no commit) stays in pointer mode
+    // and must not leak pending_nav_key to a later timer/update-opened popover.
+    click(&mut rt, "trig");
+    down(&mut rt);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("trig", false));
+    rt.update(|s, _| s.open_popover = true);
+    rt.frame(0.1);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("trig", false));
+
+    // Consumed ArrowDown that opens a non-modal popover enters it with keyboard modality.
+    rt.update(|s, tx| { tx.instant(); s.open_popover = false; s.mode = 1; });
+    rt.frame(0.0);
+    for _ in 0..2 { rt.frame(1.0); }
+    assert!(rt.find("pop").is_none());
+    click(&mut rt, "trig");
+    down(&mut rt);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("pop-btn", true));
+
+    // Consumed ArrowDown that opens a modal menu opens it as Opened::Dialog (not PointerMenu).
+    rt.update(|s, tx| { tx.instant(); s.open_popover = false; s.mode = 2; });
+    rt.frame(0.0);
+    click(&mut rt, "trig");
+    down(&mut rt);
+    assert_eq!((focused(&rt).as_str(), ring(&rt)), ("m0", true));
+    rt.key(KeyEvent { key: Key::Escape, mods: crate::Mods::default() });
+    rt.frame(0.0);
+    assert_eq!((rt.state.open_modal, focused(&rt).as_str(), ring(&rt)), (false, "trig", true));
+}
+
+#[test]
+fn inert_combobox_arrow_down_keeps_focus_ring_hidden() {
+    #[derive(Default)]
+    struct App { presses: usize }
+    fn view(_: &App, _: &mut Cx<App>) -> El {
+        col().key("root").size(200.0, 120.0)
+            .child(el().key("no-press").size(80.0, 28.0).focusable(true).role("combobox"))
+            .child(el().key("aria-dis").size(80.0, 28.0).focusable(true).role("combobox")
+                .disabled(true).on_press(|s: &mut App| s.presses += 1))
+            .child(el().key("aria-only").size(80.0, 28.0).focusable(true).role("combobox")
+                .aria_disabled(true).on_press(|s: &mut App| s.presses += 1))
+    }
+    let click = |rt: &mut Runtime<App>, k: &str| {
+        let (x, y) = rt.find(k).unwrap();
+        rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    };
+    let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let mut rt = Runtime::new(App::default(), view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    for mods in [crate::Mods::default(), crate::Mods { alt: true, ..Default::default() }] {
+        for k in ["no-press", "aria-only"] {
+            click(&mut rt, k);
+            rt.key(KeyEvent { key: Key::Down, mods }); rt.frame(0.0);
+            assert!(!ring(&rt), "inert combobox {k} must not show focus ring");
+        }
+    }
+    assert_eq!(rt.state.presses, 0);
+}
+
+#[test]
+fn queued_secondary_press_after_arrow_down_opens_menu_in_pointer_mode() {
+    #[derive(Default)]
+    struct App { open: bool }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let mut root = col().key("root").size(240.0, 200.0)
+            .child(el().key("trig").size(80.0, 28.0).focusable(true).role("button")
+                .on_key(|_: &mut App, ev, tx| { if ev.key == Key::Down { tx.live_only(); true } else { false } })
+                .on_secondary_press(|s: &mut App, _, _| s.open = true));
+        if s.open {
+            root = root.child(col().key("ctx").absolute(0.0, 40.0).size(100.0, 40.0)
+                .focus_return("trig").modal(true, |s: &mut App| s.open = false)
+                .child(col().role("menu").focus_group()
+                    .child(el().key("c0").size(80.0, 28.0).focusable(true).role("menuitem")
+                        .focus_highlight(Color::WHITE))));
+        }
+        root
+    }
+    let focused = |rt: &Runtime<App>| {
+        rt.elements().into_iter().find(|e| e.focused).and_then(|e| e.key).unwrap_or_default()
+    };
+    let ring = |rt: &Runtime<App>| rt.elements().iter().any(|e| e.focused && e.focus_visible);
+    let mut rt = Runtime::new(App::default(), view, (240.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let (x, y) = rt.find("trig").unwrap();
+    rt.pointer_down(x, y); rt.pointer_up(x, y); rt.frame(0.0);
+    rt.key(KeyEvent { key: Key::Down, mods: crate::Mods::default() });
+    rt.secondary_down(x, y); rt.secondary_up(x, y);
+    rt.frame(0.0);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (true, "c0", false));
+    rt.key(KeyEvent { key: Key::Escape, mods: crate::Mods::default() }); rt.frame(0.0);
+    assert_eq!((rt.state.open, focused(&rt).as_str(), ring(&rt)), (false, "trig", false));
+}

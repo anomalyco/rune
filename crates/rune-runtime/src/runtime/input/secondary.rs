@@ -318,7 +318,7 @@ impl RuntimeCore {
         let activation = (!touch).then(|| self.classify_mouse_press());
         if starts_gesture { self.queue_any_press(crate::PointerButton::Secondary, x, y, touch, activation); }
         self.release_hover_hold();
-        self.kbd.focus.step(focus_machine::FocusEvent::Pointed);
+        self.kbd.focus.step(focus_machine::FocusEvent::Pointed); self.kbd.pending_nav_key = false;
         self.dismiss_help();
         if let Some(i) = self.modal_blocking_point(x, y) {
             let _ = self.disarm_space_for_pointer(None);

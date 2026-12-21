@@ -391,6 +391,7 @@ impl RuntimeCore {
     /// Ends the outer frame scope started by [`Self::begin_outer_frame_scope`].
     #[inline]
     #[doc(hidden)] pub fn end_outer_frame_scope(&mut self) {
+        self.kbd.pending_nav_key = false;
         self.text.end_runtime_frame();
         self.frame.end_outer_frame();
     }

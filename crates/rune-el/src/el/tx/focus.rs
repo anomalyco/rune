@@ -46,8 +46,11 @@ impl Tx {
     /// Focus the element keyed `key` once this handler's change is on screen, as a web page's
     /// `element.focus()`: a menu's trigger as the menu closes, say. The first shown, focusable
     /// element with that key takes it (or its first focusable child), drawing its focus ring when
-    /// `ring` (`:focus-visible`). A text field focused through its model (`TextEdit::focused`)
-    /// in the same change wins over it. Nothing happens when no such element shows.
+    /// `ring` (`:focus-visible`). In handlers reachable from both pointer and keyboard, pass
+    /// [`Self::by_keys`] (such as `tx.focus(key, tx.by_keys())` or
+    /// `tx.return_focus(key, tx.by_keys())`) so pointer clicks do not show a focus ring. A text
+    /// field focused through its model (`TextEdit::focused`) in the same change wins over it.
+    /// Nothing happens when no such element shows.
     pub fn focus(&mut self, key: impl Into<String>, ring: bool) {
         rune_core::render_used::mark_layer_isolation(); self.cold_mut().focus_to = Some((None, key.into(), ring, FocusAsk::Focus));
     }
