@@ -26,7 +26,7 @@ impl<S> Cx<S> {
     ///
     /// A view that uses only part of the rect should read that part with [`Self::layout_size`]
     /// or [`Self::layout_with`], which don't re-run it while the part it uses holds.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn layout(&self, key: &str) -> Option<[f32; 4]> {
         self.core.layout(key)
@@ -44,7 +44,7 @@ impl<S> Cx<S> {
     /// reading it again in the same view counts once. A closure that captures something, or a
     /// `fn` pointer, isn't zero-sized: it costs an allocation per read, and each read counts
     /// (and is checked) separately, so keep those out of loops.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.core.layout_with(key, f)
@@ -53,7 +53,7 @@ impl<S> Cx<S> {
     /// `[w, h]` of the rect [`Self::layout`] returns: [`Self::layout_with`] the size. Prefer it
     /// whenever the view uses only the size: it re-runs when the width or height changes, not
     /// when the element only moves.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn layout_size(&self, key: &str) -> Option<[f32; 2]> {
         self.core.layout_size(key)
@@ -64,7 +64,7 @@ impl<S> Cx<S> {
     /// A view that reads it re-runs the next frame a scroll moves the element past half a
     /// point, so every frame of a scroll: read it only for what has to follow the scroll, and
     /// prefer [`Self::window_layout_with`] for a value that changes less often.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn window_layout(&self, key: &str) -> Option<[f32; 4]> {
         self.core.window_layout(key)
@@ -73,7 +73,7 @@ impl<S> Cx<S> {
     /// [`Self::layout_with`] of the rect [`Self::window_layout`] returns:
     /// `window_layout_with("r1", |r| r[1] < 0.0)` re-runs a header on the frames row 1 scrolls
     /// past the top of the window, not on every frame of the scroll.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn window_layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.core.window_layout_with(key, f)
@@ -82,21 +82,21 @@ impl<S> Cx<S> {
     /// [`Self::layout`] for the first element keyed `key` inside the element keyed `scope`, or
     /// `None` when `scope` is missing or contains no matching element. Mirrors
     /// [`Tx::scroll_into_view_in`](crate::Tx::scroll_into_view_in) when two subtrees reuse keys.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
         self.core.layout_in(scope, key)
     }
 
     /// [`Self::layout_with`] for the first element keyed `key` inside the element keyed `scope`.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.core.layout_in_with(scope, key, f)
     }
 
     /// [`Self::layout_size`] for the first element keyed `key` inside the element keyed `scope`.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
         self.core.layout_size_in(scope, key)
@@ -104,7 +104,7 @@ impl<S> Cx<S> {
 
     /// [`Self::window_layout`] for the first element keyed `key` inside the element keyed
     /// `scope`, after its viewports' scrolling and sticky positioning.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
         self.core.window_layout_in(scope, key)
@@ -112,7 +112,7 @@ impl<S> Cx<S> {
 
     /// [`Self::window_layout_with`] for the first element keyed `key` inside the element keyed
     /// `scope`, re-running the view only when `f` of that scoped element's rect changes.
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.core.window_layout_in_with(scope, key, f)
@@ -135,7 +135,7 @@ impl<S> Cx<S> {
     ///     col().key("submenu").w(120.0).h(80.0).anchored("item", submenu_side, Align::Start, 4.0)
     /// }
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn anchor_placement(&self, key: &str) -> Option<(crate::Side, crate::Align)> {
         self.core.anchor_placement(key)

@@ -124,14 +124,14 @@ impl cx::CxCore {
         self.layout.selection.to_vec()
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn field_selection_rects(&self, key: &str) -> Vec<[f32; 4]> {
         let read_key = field_selection_key(key);
         layout_read::note_read_at(
             &mut self.layout_reads.borrow_mut(),
             &read_key,
             None,
-            Some(std::panic::Location::caller()),
+            layout_read::debug_caller(),
         );
         let boxes = match &self.layout.field_selection {
             Some((path, boxes)) if field_path_matches(path, key) => boxes.clone(),
@@ -141,14 +141,14 @@ impl cx::CxCore {
         boxes.to_vec()
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn field_selection_bounds(&self, key: &str) -> Option<[f32; 4]> {
         let read_key = field_selection_bounds_key(key);
         layout_read::note_read_at(
             &mut self.layout_reads.borrow_mut(),
             &read_key,
             None,
-            Some(std::panic::Location::caller()),
+            layout_read::debug_caller(),
         );
         let bounds = seen_field_selection_bounds_for(&self.layout, key);
         crate::memo::read_layout(&read_key, bounds);
@@ -204,7 +204,7 @@ impl<S> Cx<S> {
     /// let mut rt = Runtime::new(edit, view, (240.0, 80.0), Env::new(true, 1.0));
     /// rt.frame(0.0);
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn field_selection_rects(&self, key: &str) -> Vec<[f32; 4]> {
         self.core.field_selection_rects(key)
@@ -241,7 +241,7 @@ impl<S> Cx<S> {
     /// let mut rt = Runtime::new(edit, view, (240.0, 80.0), Env::new(true, 1.0));
     /// rt.frame(0.0);
     /// ```
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn field_selection_bounds(&self, key: &str) -> Option<[f32; 4]> {
         self.core.field_selection_bounds(key)

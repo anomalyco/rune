@@ -107,7 +107,7 @@ pub(super) struct TableHandlers<S> {
 }
 
 impl<S: 'static> TableHandlers<S> {
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     fn bind_layout(&self, el: El, kind: TableLayoutBind) -> El {
         let Some(get_mut) = self.get_mut.clone() else { return el };
         el.on_layout_handler(LayoutHandler::from_erased(move |s: StateAccess<'_>, r, tx| {

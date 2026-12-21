@@ -388,17 +388,17 @@ fn fallback_rect(rects: &LayoutRects, key: &str) -> Option<[f32; 4]> {
 }
 
 impl cx::CxCore {
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout(&self, key: &str) -> Option<[f32; 4]> {
         let key = encode_user_key(key);
         let key = key.as_ref();
-        note_read_at(&mut self.layout_reads.borrow_mut(), key, None, Some(std::panic::Location::caller()));
+        note_read_at(&mut self.layout_reads.borrow_mut(), key, None, debug_caller());
         let rect = seen_rect(&self.layout, key);
         crate::memo::read_layout(key, rect);
         rect
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         let key = encode_user_key(key);
         let key = key.as_ref();
@@ -406,53 +406,53 @@ impl cx::CxCore {
         let value = rect.map(&f);
         let same = Same::new(f);
         crate::memo::read_layout_with(key, &same, rect);
-        note_read_at(&mut self.layout_reads.borrow_mut(), key, Some(same), Some(std::panic::Location::caller()));
+        note_read_at(&mut self.layout_reads.borrow_mut(), key, Some(same), debug_caller());
         value
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_size(&self, key: &str) -> Option<[f32; 2]> {
         self.layout_with(key, size)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout(&self, key: &str) -> Option<[f32; 4]> {
         self.layout(&window_key(key))
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout_with<T: PartialEq + 'static>(&self, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&window_key(key), f)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
         self.layout(&scoped_key(scope, key))
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&scoped_key(scope, key), f)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn layout_size_in(&self, scope: &str, key: &str) -> Option<[f32; 2]> {
         self.layout_with(&scoped_key(scope, key), size)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout_in(&self, scope: &str, key: &str) -> Option<[f32; 4]> {
         self.layout(&window_key(&scoped_key(scope, key)))
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn window_layout_in_with<T: PartialEq + 'static>(&self, scope: &str, key: &str, f: impl Fn([f32; 4]) -> T + 'static) -> Option<T> {
         self.layout_with(&window_key(&scoped_key(scope, key)), f)
     }
 
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[doc(hidden)] pub fn anchor_placement(&self, key: &str) -> Option<(crate::Side, crate::Align)> {
-        note_read_at(&mut self.layout_reads.borrow_mut(), &anchor_key(key), None, Some(std::panic::Location::caller()));
+        note_read_at(&mut self.layout_reads.borrow_mut(), &anchor_key(key), None, debug_caller());
         let placement = seen_placement(&self.layout, key);
         crate::memo::read_anchor_placement(key, placement);
         placement
@@ -562,4 +562,17 @@ const SCOPE_SEP: char = '\u{2}';
         (None, None) => false,
         _ => true,
     }
+}
+
+#[cfg(debug_assertions)]
+#[inline(always)]
+#[track_caller]
+pub(super) fn debug_caller() -> Option<&'static std::panic::Location<'static>> {
+    Some(std::panic::Location::caller())
+}
+
+#[cfg(not(debug_assertions))]
+#[inline(always)]
+pub(super) fn debug_caller() -> Option<&'static std::panic::Location<'static>> {
+    None
 }

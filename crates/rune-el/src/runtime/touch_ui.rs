@@ -150,14 +150,14 @@ impl<S> Cx<S> {
     /// [`Tx::touch_handle_grab`](crate::Tx::touch_handle_grab),
     /// [`Tx::touch_handle_drag`](crate::Tx::touch_handle_drag), and
     /// [`Tx::touch_handle_release`](crate::Tx::touch_handle_release).
-    #[track_caller]
+    #[cfg_attr(debug_assertions, track_caller)]
     #[inline(always)]
     pub fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> {
         layout_read::note_read_at(
             &mut self.core.layout_reads.borrow_mut(),
             TOUCH_SELECTION,
             None,
-            Some(std::panic::Location::caller()),
+            layout_read::debug_caller(),
         );
         let snap = self.core.layout.touch_selection.as_deref().copied();
         crate::memo::read_touch_selection(snap);
