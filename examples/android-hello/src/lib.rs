@@ -122,5 +122,14 @@ mod tests {
             manifest.contains(perm),
             "android-hello manifest must declare ACCESS_NETWORK_STATE for network status",
         );
+        let activity_tag = manifest
+            .split("<activity")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("activity opening tag");
+        assert!(
+            activity_tag.contains(r#"android:hardwareAccelerated="false""#),
+            "android-hello RuneActivity must disable activity-window HWUI to avoid retaining extra BLAST buffers",
+        );
     }
 }

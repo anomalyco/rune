@@ -47,6 +47,15 @@ mod tests {
             manifest.contains(perm),
             "android-gallery manifest must declare ACCESS_NETWORK_STATE for network status",
         );
+        let activity_tag = manifest
+            .split("<activity")
+            .nth(1)
+            .and_then(|rest| rest.split('>').next())
+            .expect("activity opening tag");
+        assert!(
+            activity_tag.contains(r#"android:hardwareAccelerated="false""#),
+            "android-gallery RuneActivity must disable activity-window HWUI to avoid retaining extra BLAST buffers",
+        );
 
         let mut rt = kit_gallery::build_app().headless_runtime((390.0, 844.0), Env::new(true, 3.0));
         rt.set_safe_area([48.0, 0.0, 34.0, 0.0]);

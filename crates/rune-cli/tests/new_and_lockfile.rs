@@ -732,7 +732,26 @@ fn rune_new_android_scaffolds_shared_desktop_and_android_project() {
     assert!(manifest_xml.contains("android.permission.ACCESS_NETWORK_STATE"));
     assert!(manifest_xml.contains("@android:style/Theme.DeviceDefault.NoActionBar"));
     assert!(manifest_xml.contains("androidx.window.extensions"));
+    assert!(manifest_xml.contains("android:hardwareAccelerated=\"false\""));
     assert!(manifest_xml.contains("android:windowSoftInputMode=\"adjustNothing\""));
+    let activity_tag = manifest_xml
+        .split("<activity")
+        .nth(1)
+        .and_then(|rest| rest.split('>').next())
+        .expect("activity opening tag");
+    assert!(
+        activity_tag.contains("android:hardwareAccelerated=\"false\""),
+        "hardwareAccelerated=false must be scoped to RuneActivity:\n{activity_tag}"
+    );
+    let application_tag = manifest_xml
+        .split("<application")
+        .nth(1)
+        .and_then(|rest| rest.split('>').next())
+        .expect("application opening tag");
+    assert!(
+        !application_tag.contains("hardwareAccelerated"),
+        "application tag should not disable hardware acceleration globally:\n{application_tag}"
+    );
     assert!(manifest_xml.contains("android:name=\"dev.rune.lib_name\""));
     assert!(manifest_xml.contains("android:value=\"my_mobile_app\""));
     assert!(manifest_xml.contains("android:name=\"dev.rune.RuneClipboardProvider\""));

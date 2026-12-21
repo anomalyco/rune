@@ -32,6 +32,12 @@ import android.window.OnBackInvokedDispatcher
  * resizing the layout viewport, forwards dark mode, system font scale, and lifecycle events, and delegates Back
  * presses to Rune (as `Key::Escape`). When Back is unconsumed, task-root activities move to the
  * back (preserving app state across launcher re-entry) while non-root activities finish.
+ *
+ * Declare `android:hardwareAccelerated="false"` on this `<activity>` in `AndroidManifest.xml`
+ * unless the activity hosts a hardware-only Android view (such as `WebView`, `TextureView`, or a
+ * map view): [RuneView] renders into its own [android.view.SurfaceView] surface, and disabling
+ * HWUI on the surrounding activity window avoids retaining extra full-screen window buffers across
+ * soft-keyboard inset animations.
  */
 open class RuneActivity : Activity() {
 
