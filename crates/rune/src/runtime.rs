@@ -3,7 +3,7 @@
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_runtime::runtime::*;
-#[cfg(not(test))]
+#[cfg(not(all(test, target_arch = "wasm32")))]
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_paint::runtime::paint;
@@ -20,7 +20,7 @@ pub use rune_runtime_paint::paint_ext;
 #[cfg(test)]
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_runtime_paint::paint_ext::*;
-#[cfg(not(test))]
+#[cfg(not(all(test, target_arch = "wasm32")))]
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_a11y::runtime::web;
@@ -229,12 +229,13 @@ use std::rc::Rc;
 #[allow(unused_imports)]
 use std::sync::Arc;
 
-// Retained in `rune --lib` because these 7 files depend on `rune`-private `platform::web_math`,
-// `platform::embed_frame`, or `module_path!().strip_prefix("rune::")`; all remaining runtime
-// unit tests are mounted by `crates/rune/tests/runtime_*.rs`.
-#[cfg(test)]
+// Retained in `rune --lib` because these files depend on `platform::embed_frame`,
+// `module_path!().strip_prefix("rune::")`, or (on `wasm32`) `platform::web_math`; desktop
+// `platform::web_math` runtime tests live in `crates/rune/tests/platform_web_math.rs`, and all
+// remaining runtime unit tests are mounted by `crates/rune/tests/runtime_*.rs`.
+#[cfg(all(test, target_arch = "wasm32"))]
 mod hidden_wake_tests;
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 #[doc(hidden)]
 #[path = "runtime"]
 pub mod input {
@@ -283,7 +284,7 @@ pub mod input {
         mod tests;
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 #[doc(hidden)]
 #[path = "runtime"]
 pub mod paint {
@@ -372,7 +373,7 @@ pub mod selection {
         mod tests;
     }
 }
-#[cfg(test)]
+#[cfg(all(test, target_arch = "wasm32"))]
 #[doc(hidden)]
 #[path = "runtime"]
 pub mod web {

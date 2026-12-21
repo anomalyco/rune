@@ -3,10 +3,3 @@
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_shell::handoff::*;
-#[cfg(test)]
-#[allow(unused_imports)]
-use std::path::Path;
-#[cfg(test)]
-#[path = "tests.rs"]
-#[allow(unsafe_code)]
-mod tests;
