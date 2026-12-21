@@ -11,7 +11,7 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::Hasher;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::blob::FontBlob as Blob;
 use super::collection::{FamilyId, scan};
@@ -43,7 +43,9 @@ pub enum RegisterMode {
 }
 
 pub struct RegisteredFace {
-    hash: u64,
+    /// Lazily populated SipHash-1-3 digest of `blob.data()`, computed only once two or more
+    /// same-length candidates collide (or a caller already hashed the bytes).
+    hash: Option<u64>,
     pub blob: Blob,
     families: Vec<String>,
     mode: RegisterMode,
@@ -54,40 +56,108 @@ pub struct Registry {
     pub faces: Vec<RegisteredFace>,
 }
 
+struct RegistryPoisoned;
+
+enum LengthProbe {
+    Hit(Vec<String>),
+    UniqueLen,
+    SameLen(Vec<(Blob, Option<u64>)>),
+}
+
 impl Registry {
-    fn find(&self, hash: u64, bytes: &[u8]) -> Option<&[String]> {
-        self.faces
-            .iter()
-            .find(|face| face.hash == hash && face.blob.data() == bytes)
-            .map(|face| face.families.as_slice())
+    /// Returns the index of an existing face matching `bytes` by live pointer-and-length or exact
+    /// content. Skips SipHash-1-3 hashing when no existing face shares `bytes.len()`, compares
+    /// bytes directly for a single unhashed same-length candidate, and lazily computes and caches
+    /// SipHash-1-3 digests once multiple same-length candidates exist (always confirming byte
+    /// equality before deduplicating).
+    fn find_index_mut(&mut self, bytes: &[u8], incoming_hash: &mut Option<u64>) -> Option<usize> {
+        let mut same_len_count = 0usize;
+        let mut single_idx = 0usize;
+        for (i, face) in self.faces.iter().enumerate() {
+            let data = face.blob.data();
+            if data.len() != bytes.len() {
+                continue;
+            }
+            // Both `face.blob` and `bytes` are simultaneously live immutable non-empty slices.
+            if std::ptr::eq(data.as_ptr(), bytes.as_ptr()) {
+                return Some(i);
+            }
+            same_len_count += 1;
+            single_idx = i;
+        }
+        if same_len_count == 0 {
+            return None;
+        }
+        if same_len_count == 1 && incoming_hash.is_none() && self.faces[single_idx].hash.is_none() {
+            if self.faces[single_idx].blob.data() == bytes {
+                return Some(single_idx);
+            }
+            return None;
+        }
+        let hash = *incoming_hash.get_or_insert_with(|| content_hash(bytes));
+        for (i, face) in self.faces.iter_mut().enumerate() {
+            let data = face.blob.data();
+            if data.len() != bytes.len() {
+                continue;
+            }
+            let face_hash = *face.hash.get_or_insert_with(|| content_hash(data));
+            if face_hash == hash && data == bytes {
+                return Some(i);
+            }
+        }
+        None
     }
 
-    /// Pointer-and-length check for a repeat `&'static [u8]` registration without rehashing raw
-    /// SFNT bytes.
-    fn find_by_ptr(&self, bytes: &'static [u8]) -> Option<&[String]> {
-        self.faces
-            .iter()
-            .find(|face| {
-                let data = face.blob.data();
-                data.len() == bytes.len() && std::ptr::eq(data.as_ptr(), bytes.as_ptr())
-            })
-            .map(|face| face.families.as_slice())
+    /// Probes under the registry lock for an exact live pointer-and-length hit or collects
+    /// same-length candidates to compare/hash outside the lock.
+    fn probe_same_len(&self, bytes: &[u8]) -> LengthProbe {
+        let mut matches = Vec::new();
+        for face in &self.faces {
+            let data = face.blob.data();
+            if data.len() != bytes.len() {
+                continue;
+            }
+            // Both `face.blob` and `bytes` are simultaneously live immutable non-empty slices.
+            if std::ptr::eq(data.as_ptr(), bytes.as_ptr()) {
+                return LengthProbe::Hit(face.families.clone());
+            }
+            matches.push((face.blob.clone(), face.hash));
+        }
+        if matches.is_empty() {
+            LengthProbe::UniqueLen
+        } else {
+            LengthProbe::SameLen(matches)
+        }
+    }
+
+    fn families_by_blob_id(&self, id: u64) -> Option<Vec<String>> {
+        self.faces.iter().find(|face| face.blob.id() == id).map(|face| face.families.clone())
+    }
+
+    fn push_new(
+        &mut self,
+        hash: Option<u64>,
+        blob: Blob,
+        families: Vec<String>,
+        mode: RegisterMode,
+    ) -> (Vec<String>, bool) {
+        self.faces.push(RegisteredFace { hash, blob, families: families.clone(), mode });
+        (families, true)
     }
 
     /// Inserts a pre-validated face if not already present. Returns its family names and whether
     /// it was newly added.
     fn insert(
         &mut self,
-        hash: u64,
+        mut hash: Option<u64>,
         blob: Blob,
         families: Vec<String>,
         mode: RegisterMode,
     ) -> (Vec<String>, bool) {
-        if let Some(existing) = self.find(hash, blob.data()) {
-            return (existing.to_vec(), false);
+        if let Some(idx) = self.find_index_mut(blob.data(), &mut hash) {
+            return (self.faces[idx].families.clone(), false);
         }
-        self.faces.push(RegisteredFace { hash, blob, families: families.clone(), mode });
-        (families, true)
+        self.push_new(hash, blob, families, mode)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -95,16 +165,19 @@ impl Registry {
         let Some(bytes) = super::woff2::decode_if_woff2(bytes, max_bytes) else {
             return (Vec::new(), false);
         };
-        let hash = content_hash(&bytes);
-        if let Some(existing) = self.find(hash, &bytes) {
-            return (existing.to_vec(), false);
+        if rune_font::face_count(&bytes).is_err() {
+            return (Vec::new(), false);
+        }
+        let mut hash = None;
+        if let Some(idx) = self.find_index_mut(&bytes, &mut hash) {
+            return (self.faces[idx].families.clone(), false);
         }
         let blob = Blob::from_arc_slice(bytes);
         let families = extract_families(&blob);
         if families.is_empty() {
             return (Vec::new(), false);
         }
-        self.insert(hash, blob, families, RegisterMode::Replace)
+        self.push_new(hash, blob, families, RegisterMode::Replace)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -118,19 +191,19 @@ impl Registry {
             };
             return self.add_with_limit(Arc::from(decoded), max_bytes);
         }
-        if let Some(existing) = self.find_by_ptr(bytes) {
-            return (existing.to_vec(), false);
+        if rune_font::face_count(bytes).is_err() {
+            return (Vec::new(), false);
         }
-        let hash = content_hash(bytes);
-        if let Some(existing) = self.find(hash, bytes) {
-            return (existing.to_vec(), false);
+        let mut hash = None;
+        if let Some(idx) = self.find_index_mut(bytes, &mut hash) {
+            return (self.faces[idx].families.clone(), false);
         }
         let blob = Blob::from_static(bytes);
         let families = extract_families(&blob);
         if families.is_empty() {
             return (Vec::new(), false);
         }
-        self.insert(hash, blob, families, RegisterMode::Replace)
+        self.push_new(hash, blob, families, RegisterMode::Replace)
     }
 
     #[cfg(any(test, feature = "test-hooks"))]
@@ -142,11 +215,7 @@ impl Registry {
             if is_new {
                 added += 1;
             }
-            for name in registered {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
+            push_unique_owned(&mut names, registered);
         }
         (names, added)
     }
@@ -160,6 +229,87 @@ fn content_hash(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     hasher.write(bytes);
     hasher.finish()
+}
+
+fn lock_registry(
+    registry: &Mutex<Registry>,
+    recover_poison: bool,
+) -> Result<MutexGuard<'_, Registry>, RegistryPoisoned> {
+    match registry.lock() {
+        Ok(guard) => Ok(guard),
+        Err(poisoned) if recover_poison => Ok(poisoned.into_inner()),
+        Err(_) => Err(RegistryPoisoned),
+    }
+}
+
+/// Checks `registry` for a duplicate of `bytes` while running any byte comparison and lazy
+/// SipHash-1-3 digest computation outside the mutex, backfilling newly computed digests by blob ID.
+fn find_duplicate_outside_lock(
+    registry: &Mutex<Registry>,
+    bytes: &[u8],
+    incoming_hash: &mut Option<u64>,
+    recover_poison: bool,
+) -> Result<Option<Vec<String>>, RegistryPoisoned> {
+    let candidates = {
+        let arrived = lock_registry(registry, recover_poison)?;
+        match arrived.probe_same_len(bytes) {
+            LengthProbe::Hit(families) => return Ok(Some(families)),
+            LengthProbe::UniqueLen => return Ok(None),
+            LengthProbe::SameLen(candidates) => candidates,
+        }
+    };
+    if candidates.len() == 1 && incoming_hash.is_none() && candidates[0].1.is_none() {
+        if candidates[0].0.data() != bytes {
+            return Ok(None);
+        }
+        let id = candidates[0].0.id();
+        let arrived = lock_registry(registry, recover_poison)?;
+        return Ok(arrived.families_by_blob_id(id));
+    }
+    let hash = *incoming_hash.get_or_insert_with(|| content_hash(bytes));
+    let mut computed: Vec<(u64, u64)> = Vec::new();
+    let mut matched_id: Option<u64> = None;
+    for (blob, cached) in &candidates {
+        let data = blob.data();
+        let face_hash = match *cached {
+            Some(h) => h,
+            None => {
+                let h = content_hash(data);
+                computed.push((blob.id(), h));
+                h
+            }
+        };
+        if face_hash == hash && data == bytes {
+            matched_id = Some(blob.id());
+            break;
+        }
+    }
+    if computed.is_empty() && matched_id.is_none() {
+        return Ok(None);
+    }
+    let mut arrived = lock_registry(registry, recover_poison)?;
+    for (id, face_hash) in computed {
+        if let Some(face) = arrived.faces.iter_mut().find(|f| f.blob.id() == id) {
+            face.hash = Some(face_hash);
+        }
+    }
+    Ok(matched_id.and_then(|id| arrived.families_by_blob_id(id)))
+}
+
+fn push_unique_names(names: &mut Vec<String>, extra: &[String]) {
+    for name in extra {
+        if !names.contains(name) {
+            names.push(name.clone());
+        }
+    }
+}
+
+fn push_unique_owned(names: &mut Vec<String>, extra: Vec<String>) {
+    for name in extra {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
 }
 
 fn extract_families(blob: &Blob) -> Vec<String> {
@@ -245,23 +395,14 @@ fn add_static_font_into(
         };
         return add_sfnt_arc_into(registry, count, Arc::from(decoded), mode);
     }
-    let ptr_hit = {
-        let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
-        arrived.find_by_ptr(bytes).map(<[String]>::to_vec)
-    };
-    if let Some(existing) = ptr_hit {
+    if rune_font::face_count(bytes).is_err() {
+        return (Vec::new(), false);
+    }
+    let mut hash = None;
+    if let Ok(Some(existing)) = find_duplicate_outside_lock(registry, bytes, &mut hash, true) {
         return (existing, false);
     }
-    let hash = content_hash(bytes);
-    let existing = {
-        let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
-        arrived.find(hash, bytes).map(<[String]>::to_vec)
-    };
-    if let Some(existing) = existing {
-        return (existing, false);
-    }
-    let blob = Blob::from_static(bytes);
-    commit_blob_into(registry, count, hash, blob, mode)
+    commit_blob_into(registry, count, hash, Blob::from_static(bytes), mode)
 }
 
 /// Like [`add_font`], also returning whether the blob was newly registered (`false` when
@@ -295,22 +436,20 @@ fn add_sfnt_arc_into(
     bytes: Arc<[u8]>,
     mode: RegisterMode,
 ) -> (Vec<String>, bool) {
-    let hash = content_hash(&bytes);
-    let existing = {
-        let arrived = registry.lock().unwrap_or_else(|e| e.into_inner());
-        arrived.find(hash, &bytes).map(<[String]>::to_vec)
-    };
-    if let Some(existing) = existing {
+    if rune_font::face_count(&bytes).is_err() {
+        return (Vec::new(), false);
+    }
+    let mut hash = None;
+    if let Ok(Some(existing)) = find_duplicate_outside_lock(registry, &bytes, &mut hash, true) {
         return (existing, false);
     }
-    let blob = Blob::from_arc_slice(bytes);
-    commit_blob_into(registry, count, hash, blob, mode)
+    commit_blob_into(registry, count, hash, Blob::from_arc_slice(bytes), mode)
 }
 
 fn commit_blob_into(
     registry: &Mutex<Registry>,
     count: &AtomicUsize,
-    hash: u64,
+    hash: Option<u64>,
     blob: Blob,
     mode: RegisterMode,
 ) -> (Vec<String>, bool) {
@@ -326,9 +465,7 @@ fn commit_blob_into(
     (families, added)
 }
 
-/// Decodes a single owned font buffer (dropping the compressed WOFF2 input before returning the
-/// uncompressed SFNT `Vec<u8>`) and wraps it zero-copy in a `fontique::Blob`.
-pub fn decode_owned_face_to_blob(raw: Vec<u8>, max_bytes: usize) -> Option<(u64, Blob)> {
+fn decode_owned_sfnt(raw: Vec<u8>, max_bytes: usize) -> Option<Blob> {
     if raw.is_empty() || raw.len() > max_bytes {
         return None;
     }
@@ -339,22 +476,28 @@ pub fn decode_owned_face_to_blob(raw: Vec<u8>, max_bytes: usize) -> Option<(u64,
     } else {
         raw
     };
-    let hash = content_hash(&sfnt);
-    Some((hash, Blob::from_vec(sfnt)))
+    Some(Blob::from_vec(sfnt))
+}
+
+/// Decodes a single owned font buffer (dropping the compressed WOFF2 input before returning the
+/// uncompressed SFNT `Vec<u8>`) and wraps it zero-copy in a `fontique::Blob`.
+pub fn decode_owned_face_to_blob(raw: Vec<u8>, max_bytes: usize) -> Option<(u64, Blob)> {
+    let blob = decode_owned_sfnt(raw, max_bytes)?;
+    Some((content_hash(blob.data()), blob))
 }
 
 /// Registers a single runtime-arrived face immediately (decoding WOFF2 in place and dropping any
 /// temporary buffer before returning), returning its family names and whether it was newly added.
 #[doc(hidden)]
 pub fn arrive_one(raw: Vec<u8>) -> (Vec<String>, bool) {
-    let Some((hash, blob)) = decode_owned_face_to_blob(raw, MAX_FONT_BYTES) else {
+    let Some(blob) = decode_owned_sfnt(raw, MAX_FONT_BYTES) else {
         return (Vec::new(), false);
     };
-    let existing = {
-        let arrived = ARRIVED.lock().unwrap_or_else(|e| e.into_inner());
-        arrived.find(hash, blob.data()).map(<[String]>::to_vec)
-    };
-    if let Some(existing) = existing {
+    if rune_font::face_count(blob.data()).is_err() {
+        return (Vec::new(), false);
+    }
+    let mut hash = None;
+    if let Ok(Some(existing)) = find_duplicate_outside_lock(&ARRIVED, blob.data(), &mut hash, true) {
         return (existing, false);
     }
     commit_blob_into(&ARRIVED, &COUNT, hash, blob, RegisterMode::Replace)
@@ -366,34 +509,36 @@ pub fn arrive_one(raw: Vec<u8>) -> (Vec<String>, bool) {
 /// partial batch. Returns the deduplicated family names registered across the batch.
 #[doc(hidden)]
 pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
-    let mut staged: Vec<(u64, Blob, Vec<String>)> = Vec::with_capacity(faces.len());
+    arrive_into(&ARRIVED, &COUNT, faces)
+}
+
+fn arrive_into(
+    registry: &Mutex<Registry>,
+    count: &AtomicUsize,
+    faces: Vec<Vec<u8>>,
+) -> Vec<String> {
+    let mut staged = Registry { faces: Vec::with_capacity(faces.len()) };
     let mut names: Vec<String> = Vec::new();
     for raw in faces {
-        let Some((hash, blob)) = decode_owned_face_to_blob(raw, MAX_FONT_BYTES) else {
+        let Some(blob) = decode_owned_sfnt(raw, MAX_FONT_BYTES) else {
             continue;
         };
-        if let Some((_, _, existing)) =
-            staged.iter().find(|(h, b, _)| *h == hash && b.data() == blob.data())
-        {
+        if rune_font::face_count(blob.data()).is_err() {
             drop(blob);
-            for name in existing {
-                if !names.contains(name) {
-                    names.push(name.clone());
-                }
-            }
             continue;
         }
-        let existing = {
-            let Ok(arrived) = ARRIVED.lock() else { return Vec::new() };
-            arrived.find(hash, blob.data()).map(<[String]>::to_vec)
+        let mut hash = None;
+        if let Some(idx) = staged.find_index_mut(blob.data(), &mut hash) {
+            drop(blob);
+            push_unique_names(&mut names, &staged.faces[idx].families);
+            continue;
+        }
+        let Ok(existing) = find_duplicate_outside_lock(registry, blob.data(), &mut hash, false) else {
+            return Vec::new();
         };
         if let Some(existing) = existing {
             drop(blob);
-            for name in existing {
-                if !names.contains(&name) {
-                    names.push(name);
-                }
-            }
+            push_unique_owned(&mut names, existing);
             continue;
         }
         let families = extract_families(&blob);
@@ -401,24 +546,20 @@ pub fn arrive(faces: Vec<Vec<u8>>) -> Vec<String> {
             drop(blob);
             continue;
         }
-        for name in &families {
-            if !names.contains(name) {
-                names.push(name.clone());
-            }
-        }
-        staged.push((hash, blob, families));
+        push_unique_names(&mut names, &families);
+        staged.faces.push(RegisteredFace { hash, blob, families, mode: RegisterMode::Replace });
     }
-    if staged.is_empty() {
+    if staged.faces.is_empty() {
         return names;
     }
-    let Ok(mut arrived) = ARRIVED.lock() else { return Vec::new() };
+    let Ok(mut arrived) = registry.lock() else { return Vec::new() };
     let mut any_added = false;
-    for (hash, blob, families) in staged {
-        let (_, added) = arrived.insert(hash, blob, families, RegisterMode::Replace);
+    for face in staged.faces {
+        let (_, added) = arrived.insert(face.hash, face.blob, face.families, face.mode);
         any_added |= added;
     }
     if any_added {
-        COUNT.store(arrived.faces.len(), Ordering::Release);
+        count.store(arrived.faces.len(), Ordering::Release);
     }
     names
 }
@@ -643,3 +784,6 @@ impl FontState {
         added_families
     }
 }
+
+#[cfg(test)]
+mod tests;
