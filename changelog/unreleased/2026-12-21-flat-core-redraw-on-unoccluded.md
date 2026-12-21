@@ -1,0 +1,1 @@
+- **flat-core: request a redraw when a window becomes un-occluded (#11224).** Handle `WindowEvent::Occluded` in `Ready::handle_event` so un-occluding a non-zero-sized window schedules a redraw via `Effect::RequestRedraw`, preventing windows whose initial frames were skipped as occluded from staying empty until another event arrives.
