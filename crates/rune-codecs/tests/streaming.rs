@@ -390,3 +390,90 @@ fn multi_idat_wide_png_streams_across_window_and_chunk_boundaries() {
         }
     }
 }
+
+fn collect_idat_chunks(png: &[u8]) -> (Vec<usize>, Vec<u8>) {
+    assert!(png.starts_with(&PNG_SIGNATURE));
+    let mut pos = PNG_SIGNATURE.len();
+    let mut lengths = Vec::new();
+    let mut payload = Vec::new();
+    while pos + 12 <= png.len() {
+        let len = u32::from_be_bytes(png[pos..pos + 4].try_into().unwrap()) as usize;
+        let kind: [u8; 4] = png[pos + 4..pos + 8].try_into().unwrap();
+        let data = &png[pos + 8..pos + 8 + len];
+        if &kind == b"IDAT" {
+            lengths.push(len);
+            payload.extend_from_slice(data);
+        }
+        pos += 12 + len;
+    }
+    assert_eq!(pos, png.len());
+    (lengths, payload)
+}
+
+#[test]
+fn streaming_encode_matches_one_shot_zlib_across_window_and_filters() {
+    let (w, h) = (256u32, 320u32); // stride = 1025, filtered = 328_000 > 256 KiB rolling window
+    let row_bytes = (w as usize) * 4;
+    let mut rgba = prng_bytes(77_777, row_bytes * (h as usize));
+    for y in 0..80usize {
+        rgba[y * row_bytes..(y + 1) * row_bytes].fill(0x20);
+    }
+    for y in 160..240usize {
+        let src_start = (y - 31) * row_bytes;
+        rgba.copy_within(src_start..src_start + row_bytes, y * row_bytes);
+    }
+
+    let mut raw_filtered = Vec::with_capacity((row_bytes + 1) * (h as usize));
+    for row in rgba.chunks_exact(row_bytes) {
+        raw_filtered.push(0);
+        raw_filtered.extend_from_slice(row);
+    }
+
+    let limits = DecodeLimits::default();
+    for compression in [0u8, 1, 3, 6] {
+        let opts = EncodeOptions { compression, filter: FilterStrategy::None, ..Default::default() };
+        let png = encode_rgba8_with_options(w, h, &rgba, &opts).unwrap();
+        let (lengths, idat) = collect_idat_chunks(&png);
+        assert_eq!(lengths.len(), 1);
+        assert_eq!(idat, compress_zlib(&raw_filtered, compression), "level={compression}");
+        assert_eq!(decode_rgba8(&png, limits).unwrap().pixels, rgba);
+    }
+
+    for filter in [
+        FilterStrategy::Sub,
+        FilterStrategy::Up,
+        FilterStrategy::Average,
+        FilterStrategy::Paeth,
+        FilterStrategy::Adaptive,
+    ] {
+        let icc = b"fake-icc-profile-bytes";
+        let opts = EncodeOptions {
+            compression: 1,
+            filter,
+            iccp: if filter == FilterStrategy::Adaptive { Some(("sRGB", icc)) } else { None },
+            ..Default::default()
+        };
+        let png = encode_rgba8_with_options(w, h, &rgba, &opts).unwrap();
+        let decoded = decode_rgba8(&png, limits).unwrap();
+        assert_eq!(decoded.pixels, rgba, "filter={filter:?}");
+        if filter == FilterStrategy::Adaptive {
+            assert_eq!(decoded.info.icc_profile(), Some(icc.as_slice()));
+        }
+    }
+}
+
+#[test]
+fn streaming_encode_splits_idat_chunks_at_16_mib_boundary() {
+    let (w, h) = (2048u32, 2048u32); // stride = 8193, filtered = 16_779_264 > 16 MiB
+    let rgba: Vec<u8> =
+        (0..(w as usize) * (h as usize) * 4).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+    let opts = EncodeOptions { compression: 0, filter: FilterStrategy::None, ..Default::default() };
+    let png = encode_rgba8_with_options(w, h, &rgba, &opts).unwrap();
+    let max_idat = 16 * 1024 * 1024usize;
+    let filtered_len = ((w as usize) * 4 + 1) * (h as usize);
+    let expected_zlib = 2 + filtered_len + filtered_len.div_ceil(65_535) * 5 + 4;
+    let (lengths, idat) = collect_idat_chunks(&png);
+    assert_eq!(lengths, vec![max_idat, expected_zlib - max_idat]);
+    assert_eq!(idat.len(), expected_zlib);
+    assert_eq!(decode_rgba8(&png, DecodeLimits::default()).unwrap().pixels, rgba);
+}

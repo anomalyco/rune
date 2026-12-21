@@ -2,8 +2,8 @@
 
 use alloc::vec::Vec;
 
-use crate::adler32::adler32;
-use crate::deflate::compress_raw_with_scratch;
+use crate::adler32::{Adler32, adler32};
+use crate::deflate::{RawDeflater, compress_raw_with_scratch};
 use crate::error::DeflateError;
 use crate::inflate::{InflateLimits, inflate_raw_stream_with_limits, initial_buffer};
 use crate::stream::{DeflateScratch, InflateScratch};
@@ -101,4 +101,54 @@ pub fn compress_zlib_with_scratch(
     write_zlib_header(level, out);
     compress_raw_with_scratch(src, level, out, scratch);
     out.extend_from_slice(&adler32(src).to_be_bytes());
+}
+
+/// Incremental RFC 1950 zlib compressor reusing a caller-owned [`DeflateScratch`] with a bounded
+/// rolling input buffer while emitting output byte-identical to [`compress_zlib_with_scratch`].
+#[doc(hidden)]
+#[derive(Debug)]
+pub struct ZlibDeflater {
+    level: u8,
+    header_written: bool,
+    adler: Adler32,
+    deflater: RawDeflater,
+}
+
+impl ZlibDeflater {
+    /// Creates a new streaming zlib compressor at `level` (`0..=9`; values `> 9` clamp to `9`).
+    #[inline]
+    pub fn new(level: u8) -> Self {
+        let level = level.min(9);
+        Self {
+            level,
+            header_written: false,
+            adler: Adler32::new(),
+            deflater: RawDeflater::new(level),
+        }
+    }
+
+    /// Feeds `input` into the stream, appending any completed compressed bytes to `out`.
+    ///
+    /// Callers must pass the same `scratch` across every `write` and the final [`Self::finish`]
+    /// call without modifying it in between.
+    pub fn write(&mut self, input: &[u8], out: &mut Vec<u8>, scratch: &mut DeflateScratch) {
+        if !self.header_written {
+            write_zlib_header(self.level, out);
+            self.header_written = true;
+        }
+        if input.is_empty() {
+            return;
+        }
+        self.adler.update(input);
+        self.deflater.write(input, out, scratch);
+    }
+
+    /// Flushes the final `BFINAL = 1` DEFLATE block and big-endian Adler-32 trailer into `out`.
+    pub fn finish(self, out: &mut Vec<u8>, scratch: &mut DeflateScratch) {
+        if !self.header_written {
+            write_zlib_header(self.level, out);
+        }
+        self.deflater.finish(out, scratch);
+        out.extend_from_slice(&self.adler.finalize().to_be_bytes());
+    }
 }
