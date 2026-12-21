@@ -6,8 +6,9 @@
 //!
 //! When the helper binary (or its companion DLL) is already mapped from an NTFS hardlink to the
 //! staged bundle, prefetching operates directly on the in-process PE mapping with zero handles
-//! opened inside `<staged>`. Otherwise, a cancelable background mapping opens and closes `<staged>`
-//! cleanly before `PublishSwap` renames the directory.
+//! opened inside `<staged>` and stops via a detached cancellation guard when the wait ends.
+//! Otherwise, a cancelable background mapping opens and closes `<staged>` cleanly before
+//! `PublishSwap` renames the directory.
 
 use std::ffi::{OsString, c_void};
 use std::fs;
@@ -32,6 +33,9 @@ use rune_win32::Win32::System::Threading::{
 use super::bundle::file_id_128_of;
 
 const PAGE: usize = 4096;
+/// Maximum bytes issued in a single `PrefetchVirtualMemory` call (`4 MiB`), releasing the Windows
+/// VM lock frequently so the helper's main thread is never stalled behind a full-image prefetch.
+const PREFETCH_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 const PAGE_READONLY: u32 = 0x02;
 const FILE_MAP_READ: u32 = 0x0004;
 const IMAGE_SCN_MEM_DISCARDABLE: u32 = 0x0200_0000;
@@ -116,17 +120,22 @@ struct MappedBase(*const u8);
 #[allow(unsafe_code)]
 unsafe impl Send for MappedBase {}
 
-/// Handle returned when a standby warm worker touches files inside `<staged>` directly.
+/// Handle returned when a standby warm worker thread is spawned.
 ///
-/// Calling [`StandbyWarmGuard::finish`] (or dropping the guard) signals cancellation and waits for
-/// any `<staged>` file mappings/handles to close before `PublishSwap` renames `<staged>`.
+/// Calling [`StandbyWarmGuard::finish`] (or dropping the guard) signals cancellation so the worker
+/// stops issuing further `PrefetchVirtualMemory` chunks. When the worker opens unmapped files
+/// inside `<staged>`, the guard retains its [`JoinHandle`] and waits for all `<staged>` file
+/// mappings and handles to close before `PublishSwap` renames `<staged>`. When only already-mapped
+/// in-process modules are warmed, the worker is detached (`handle: None`) because zero `<staged>`
+/// handles are opened and `PublishSwap` must not block on an in-flight chunk.
 pub struct StandbyWarmGuard {
     cancel: Arc<AtomicBool>,
     handle: Option<JoinHandle<()>>,
 }
 
 impl StandbyWarmGuard {
-    /// Cancels remaining unmapped file prefetches and waits for all `<staged>` handles to close.
+    /// Signals cancellation for remaining prefetch chunks and, when the worker touches unmapped
+    /// files inside `<staged>`, waits for all `<staged>` handles to close.
     pub fn finish(mut self) {
         self.cancel.store(true, Ordering::Release);
         if let Some(h) = self.handle.take() {
@@ -144,14 +153,16 @@ impl Drop for StandbyWarmGuard {
     }
 }
 
-/// Spawns a background standby page prefetcher (`PrefetchVirtualMemory`) for the staged bundle's
-/// executable and optional companion DLL `.text`/`.rdata` sections.
+/// Spawns a background standby page prefetcher (`PrefetchVirtualMemory`, in `4 MiB` chunks) for
+/// the staged bundle's executable and optional companion DLL `.text`/`.rdata` sections.
 ///
 /// Returns `None` when prewarming is disabled via `RUNE_IMAGE_PAGES` / `RUNE_UPDATE_IMAGE_PAGES`,
-/// when there is nothing to warm, or when every target binary is already mapped as a hardlinked
-/// module in this helper process (so zero `<staged>` handles are opened and no pre-swap join is
-/// required). Mapped modules already marked via `rune_core::handoff::mark_image_base_warmed` are
-/// skipped to avoid issuing a duplicate `PrefetchVirtualMemory` call.
+/// when there is nothing to warm, or when the worker thread cannot be spawned. When every target
+/// binary is already mapped as a hardlinked module in this helper process, returns a detached
+/// cancellation-only guard (zero `<staged>` handles opened, no pre-swap join). When any target is
+/// read directly from `<staged>`, the guard joins on [`StandbyWarmGuard::finish`] / drop so every
+/// `<staged>` handle closes before swap. Mapped modules already marked via
+/// `rune_core::handoff::mark_image_base_warmed` are skipped to avoid duplicate prefetching.
 pub fn warm_standby_image_pages(
     staged_dir: &Path,
     exe_name: &str,
@@ -199,21 +210,11 @@ pub fn warm_standby_image_pages(
         }
     }
 
-    if unmapped_paths.is_empty() {
-        if !mapped_bases.is_empty() {
-            std::thread::Builder::new()
-                .name("rune-update-warm".into())
-                .spawn(move || {
-                    lower_thread_priority();
-                    for base in mapped_bases {
-                        prefetch_mapped_pe_image(base.0);
-                    }
-                })
-                .ok();
-        }
+    if mapped_bases.is_empty() && unmapped_paths.is_empty() {
         return None;
     }
 
+    let needs_join = !unmapped_paths.is_empty();
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_bg = cancel.clone();
     let handle = std::thread::Builder::new()
@@ -224,19 +225,19 @@ pub fn warm_standby_image_pages(
                 if cancel_bg.load(Ordering::Acquire) {
                     return;
                 }
-                prefetch_mapped_pe_image(base.0);
+                prefetch_mapped_pe_image(base.0, &cancel_bg);
             }
             for path in unmapped_paths {
                 if cancel_bg.load(Ordering::Acquire) {
                     return;
                 }
-                prefetch_pe_file(&path);
+                prefetch_pe_file(&path, &cancel_bg);
             }
         })
         .ok()?;
     Some(StandbyWarmGuard {
         cancel,
-        handle: Some(handle),
+        handle: needs_join.then_some(handle),
     })
 }
 
@@ -361,32 +362,64 @@ fn parse_pe_ro_section_ranges(
     Some(ranges)
 }
 
-#[allow(unsafe_code)]
-fn issue_prefetch(base: *const u8, ranges: &[(usize, usize)]) {
-    if ranges.is_empty() {
+/// Visits contiguous `(offset, len)` slices of at most `chunk_bytes` across `ranges`, skipping
+/// empty ranges, clamping against `usize` overflow, and stopping before the next chunk once
+/// `cancel` is set.
+fn for_each_prefetch_chunk(
+    ranges: &[(usize, usize)],
+    chunk_bytes: usize,
+    cancel: &AtomicBool,
+    mut visit: impl FnMut(usize, usize),
+) {
+    if chunk_bytes == 0 {
         return;
     }
-    let entries: Vec<MemoryRangeEntry> = ranges
-        .iter()
-        .map(|&(off, len)| MemoryRangeEntry {
+    for &(start, len) in ranges {
+        let mut off = start;
+        let mut rem = len.min(usize::MAX - start);
+        while rem > 0 {
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+            let take = rem.min(chunk_bytes);
+            visit(off, take);
+            rem -= take;
+            off += take;
+        }
+    }
+}
+
+#[allow(unsafe_code)]
+fn issue_prefetch(base: *const u8, ranges: &[(usize, usize)], cancel: &AtomicBool) {
+    let mut issued = false;
+    for_each_prefetch_chunk(ranges, PREFETCH_CHUNK_BYTES, cancel, |off, len| {
+        if issued {
+            std::thread::yield_now();
+            if cancel.load(Ordering::Acquire) {
+                return;
+            }
+        }
+        issued = true;
+        let entry = MemoryRangeEntry {
             virtual_address: base.wrapping_byte_add(off).cast_mut().cast(),
             number_of_bytes: len,
-        })
-        .collect();
-    // SAFETY: caller verified every `(off, len)` lies within the live mapped memory at `base`.
-    unsafe {
-        let _ = PrefetchVirtualMemory(GetCurrentProcess(), entries.len(), entries.as_ptr(), 0);
-    }
+        };
+        // SAFETY: caller verified every `(off, len)` chunk lies within the live mapped memory at
+        // `base`, and `entry` outlives the call.
+        unsafe {
+            let _ = PrefetchVirtualMemory(GetCurrentProcess(), 1, &raw const entry, 0);
+        }
+    });
 }
 
 /// Issues `PrefetchVirtualMemory` for `.text` and `.rdata` sections of a PE image already mapped
 /// in virtual address space (`SEC_IMAGE` layout).
 #[allow(unsafe_code)]
-fn prefetch_mapped_pe_image(base: *const u8) {
+fn prefetch_mapped_pe_image(base: *const u8, cancel: &AtomicBool) {
     // SAFETY: `base` is a live process-lifetime PE image whose first `PAGE` contains DOS/PE headers.
     let header = unsafe { core::slice::from_raw_parts(base, PAGE) };
     if let Some(ranges) = parse_pe_ro_section_ranges(header, 0, true) {
-        issue_prefetch(base, &ranges);
+        issue_prefetch(base, &ranges, cancel);
     }
 }
 
@@ -394,7 +427,7 @@ fn prefetch_mapped_pe_image(base: *const u8) {
 /// `PrefetchVirtualMemory` over its `.text` and `.rdata` raw file ranges, and deterministically
 /// unmaps and closes all handles via RAII guards.
 #[allow(unsafe_code)]
-fn prefetch_pe_file(path: &Path) {
+fn prefetch_pe_file(path: &Path, cancel: &AtomicBool) {
     let Ok(file) = fs::OpenOptions::new()
         .read(true)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
@@ -412,7 +445,7 @@ fn prefetch_pe_file(path: &Path) {
     let Ok(file_len) = usize::try_from(meta.len()) else {
         return;
     };
-    if file_len < PAGE {
+    if file_len < PAGE || cancel.load(Ordering::Acquire) {
         return;
     }
     // SAFETY: `file` is a live read handle; `FileMappingGuard` closes the returned handle on drop.
@@ -441,13 +474,19 @@ fn prefetch_pe_file(path: &Path) {
     // SAFETY: `base` points to `file_len >= PAGE` mapped read-only bytes owned by `_view`.
     let header = unsafe { core::slice::from_raw_parts(base, header_len) };
     if let Some(ranges) = parse_pe_ro_section_ranges(header, file_len, false) {
-        issue_prefetch(base, &ranges);
+        issue_prefetch(base, &ranges, cancel);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_pe_ro_section_ranges;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::{
+        PREFETCH_CHUNK_BYTES, StandbyWarmGuard, for_each_prefetch_chunk,
+        parse_pe_ro_section_ranges,
+    };
 
     #[test]
     fn crafted_overflowing_pe_headers_return_none_without_panic() {
@@ -462,5 +501,86 @@ mod tests {
         buf[0x86..0x88].copy_from_slice(&u16::MAX.to_le_bytes());
         buf[0x94..0x96].copy_from_slice(&u16::MAX.to_le_bytes());
         assert!(parse_pe_ro_section_ranges(&buf, buf.len(), false).is_none());
+    }
+
+    #[test]
+    fn for_each_prefetch_chunk_handles_zero_exact_tail_and_overflow() {
+        let c = PREFETCH_CHUNK_BYTES;
+        assert_eq!(c, 4 * 1024 * 1024);
+        let cancel = AtomicBool::new(false);
+        let collect = |ranges: &[(usize, usize)], chunk: usize| {
+            let mut out = Vec::new();
+            for_each_prefetch_chunk(ranges, chunk, &cancel, |off, len| out.push((off, len)));
+            out
+        };
+        assert!(collect(&[], c).is_empty());
+        assert!(collect(&[(0, 0), (4096, 0)], c).is_empty());
+        assert!(collect(&[(0, c)], 0).is_empty());
+        assert_eq!(collect(&[(4096, 512)], c), vec![(4096, 512)]);
+        assert_eq!(collect(&[(0, c)], c), vec![(0, c)]);
+        assert_eq!(collect(&[(0, 2 * c)], c), vec![(0, c), (c, c)]);
+        assert_eq!(
+            collect(&[(4096, 2 * c + 128), (10 * c, 0), (12 * c, 64)], c),
+            vec![(4096, c), (4096 + c, c), (4096 + 2 * c, 128), (12 * c, 64)]
+        );
+        assert_eq!(
+            collect(&[(usize::MAX - 3, 10)], 2),
+            vec![(usize::MAX - 3, 2), (usize::MAX - 1, 1)]
+        );
+    }
+
+    #[test]
+    fn for_each_prefetch_chunk_stops_early_when_cancelled() {
+        let c = PREFETCH_CHUNK_BYTES;
+        let already = AtomicBool::new(true);
+        let mut seen = Vec::new();
+        for_each_prefetch_chunk(&[(0, 3 * c)], c, &already, |off, len| seen.push((off, len)));
+        assert!(seen.is_empty());
+
+        let cancel = AtomicBool::new(false);
+        for_each_prefetch_chunk(&[(0, 3 * c), (10 * c, c)], c, &cancel, |off, len| {
+            seen.push((off, len));
+            cancel.store(true, Ordering::Release);
+        });
+        assert_eq!(seen, vec![(0, c)]);
+
+        seen.clear();
+        cancel.store(false, Ordering::Release);
+        for_each_prefetch_chunk(&[(0, 3 * c), (10 * c, c)], c, &cancel, |off, len| {
+            seen.push((off, len));
+            if seen.len() == 2 {
+                cancel.store(true, Ordering::Release);
+            }
+        });
+        assert_eq!(seen, vec![(0, c), (c, c)]);
+    }
+
+    #[test]
+    fn standby_warm_guard_cancels_detached_and_joins_when_handle_present() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = StandbyWarmGuard {
+            cancel: cancel.clone(),
+            handle: None,
+        };
+        drop(guard);
+        assert!(cancel.load(Ordering::Acquire));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let closed_bg = closed.clone();
+        let handle = std::thread::spawn(move || {
+            while !cancel_bg.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            closed_bg.store(true, Ordering::Release);
+        });
+        StandbyWarmGuard {
+            cancel: cancel.clone(),
+            handle: Some(handle),
+        }
+        .finish();
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(closed.load(Ordering::Acquire));
     }
 }
