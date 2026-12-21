@@ -642,6 +642,7 @@ impl ImageAtlas {
     /// (plus mip-count and block-alignment bounds) before calling `write_rect`, and releases
     /// `with_gpu_only(true)` CPU buffers only when `write_rect` returns `true`.
     #[doc(hidden)]
+    #[inline]
     pub fn drain_block_tail_uploads(
         &mut self,
         index: usize,
@@ -649,6 +650,15 @@ impl ImageAtlas {
         native_ok: bool,
         mut check_rect: impl FnMut(u32, u32, u32, u32, usize) -> bool,
         mut write_rect: impl FnMut(u32, u32, u32, u32, &[u8]) -> bool,
+    ) -> bool {
+        self.drain_block_tail_uploads_dyn(index, force_full, native_ok, &mut check_rect, &mut write_rect)
+    }
+
+    #[inline(never)]
+    fn drain_block_tail_uploads_dyn(
+        &mut self, index: usize, force_full: bool, native_ok: bool,
+        check_rect: &mut dyn FnMut(u32, u32, u32, u32, usize) -> bool,
+        write_rect: &mut dyn FnMut(u32, u32, u32, u32, &[u8]) -> bool,
     ) -> bool {
         struct TailWrite {
             rect: (u32, u32, u32, u32),
