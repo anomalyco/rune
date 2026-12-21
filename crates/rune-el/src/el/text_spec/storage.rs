@@ -26,7 +26,6 @@ use super::{LineFill, TextShadow, TextSpec, TextStroke};
 /// Common cold scalars kept inline (<= 96 B) so texts that only set `selection_color`,
 /// `copy_breaks`, `copy_prefix`, or `span_radius` avoid allocating [`TextRare`] (`<= 160 B`).
 /// Rare fields auto-deref through `rare: Cold<TextRare>` with zero allocation on reads.
-#[derive(Clone)]
 #[doc(hidden)] pub struct TextCold {
     pub rare: Cold<TextRare>,
     /// See [`El::selection_color`](crate::El::selection_color).
@@ -75,7 +74,6 @@ impl std::ops::DerefMut for TextCold {
 /// ranges, find highlights, or primary/secondary link handlers avoid allocating the ~1.2 KiB
 /// [`TextExtra`] tail. Extra fields auto-deref through `extra: Cold<TextExtra>` with zero
 /// allocation on reads.
-#[derive(Clone)]
 #[doc(hidden)] pub struct TextRare {
     pub extra: Cold<TextExtra>,
     #[doc(hidden)] pub links: Vec<Link>,
@@ -100,7 +98,6 @@ impl std::ops::DerefMut for TextRare {
 
 /// Rarely set vectors, auxiliary closures, and rich-editor palettes stored behind
 /// `TextRare::extra`.
-#[derive(Clone)]
 #[doc(hidden)] pub struct TextExtra {
     pub source: Option<Box<crate::text::CaseSource>>,
     #[doc(hidden)] pub live: Option<crate::LiveText>,
@@ -157,6 +154,104 @@ impl std::ops::DerefMut for TextRare {
     /// Optional out-of-line spans and decorations for pinned [`crate::el::grid::GridCell`]s,
     /// keyed by index into `GridRow::cells` and kept sorted by `cell_index`.
     #[doc(hidden)] pub grid_cell_extras: Vec<crate::el::grid::GridCellExtra>,
+}
+
+impl Clone for TextCold {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            rare: self.rare.clone(),
+            selection: self.selection,
+            copy_prefix: self.copy_prefix.clone(),
+            span_radius: self.span_radius,
+            text_indent: self.text_indent,
+            fade_em: self.fade_em,
+            copy_breaks: self.copy_breaks,
+            align_y: self.align_y,
+            mono_tab_columns: self.mono_tab_columns,
+            secure_revealed: self.secure_revealed,
+            secure_concealed: self.secure_concealed,
+            no_drag_selection: self.no_drag_selection,
+            lang: self.lang,
+            isolates: self.isolates.clone(),
+        }
+    }
+}
+
+impl Clone for TextRare {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            extra: self.extra.clone(),
+            links: self.links.clone(),
+            on_link: self.on_link.clone(),
+            on_link_secondary: self.on_link_secondary.clone(),
+            uncopied: self.uncopied.clone(),
+            no_wrap_ranges: self.no_wrap_ranges.clone(),
+            span_styles: self.span_styles.clone(),
+            highlights: self.highlights.clone(),
+        }
+    }
+}
+
+impl Clone for TextExtra {
+    #[inline(never)]
+    fn clone(&self) -> Self {
+        Self {
+            source: self.source.clone(),
+            live: self.live.clone(),
+            live_reflow: self.live_reflow,
+            #[cfg(debug_assertions)]
+            live_source: self.live_source,
+            positioned: self.positioned.clone(),
+            link_cursor: self.link_cursor,
+            helps: self.helps.clone(),
+            on_link_hover: self.on_link_hover.clone(),
+            on_link_focus: self.on_link_focus.clone(),
+            on_hover_offset: self.on_hover_offset.clone(),
+            advance_in: self.advance_in.clone(),
+            caret: self.caret,
+            caret_style: self.caret_style,
+            selection_style: self.selection_style,
+            rings: self.rings.clone(),
+            hanging_indent: self.hanging_indent,
+            line_layouts: self.line_layouts.clone(),
+            middle_truncate: self.middle_truncate.clone(),
+            middle_truncate_options: self.middle_truncate_options.clone(),
+            strikes: self.strikes.clone(),
+            double_strikes: self.double_strikes.clone(),
+            double_underlines: self.double_underlines.clone(),
+            overlines: self.overlines.clone(),
+            text_decorations: self.text_decorations.clone(),
+            span_boxes: self.span_boxes.clone(),
+            case_ranges: self.case_ranges.clone(),
+            concealed: self.concealed.clone(),
+            replacements: self.replacements.clone(),
+            source_uncopied: self.source_uncopied.clone(),
+            a11y_replacements: self.a11y_replacements.clone(),
+            source_a11y_replacements: self.source_a11y_replacements.clone(),
+            font_features: self.font_features.clone(),
+            line_height_mode: self.line_height_mode,
+            text_columns: self.text_columns,
+            inline_boxes: self.inline_boxes.clone(),
+            inline_anchors: self.inline_anchors.clone(),
+            trailing_last_line: self.trailing_last_line,
+            line_widgets: self.line_widgets.clone(),
+            line_fills: self.line_fills.clone(),
+            blocks: self.blocks.clone(),
+            soft_breaks: self.soft_breaks.clone(),
+            pills: self.pills.clone(),
+            pill_colors: self.pill_colors,
+            rich_style: self.rich_style,
+            text_stroke: self.text_stroke,
+            text_shadows: self.text_shadows.clone(),
+            code_block_style: self.code_block_style,
+            text_gradient: self.text_gradient.clone(),
+            text_path: self.text_path.clone(),
+            copy_edit: self.copy_edit.clone(),
+            grid_cell_extras: self.grid_cell_extras.clone(),
+        }
+    }
 }
 
 impl TextCold {
