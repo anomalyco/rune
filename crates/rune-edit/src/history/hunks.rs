@@ -360,12 +360,13 @@ impl Change {
     #[inline]
     pub(crate) fn join_with_after(&mut self, next: Change, after: &str) {
         let mut cursor = (0usize, 0isize);
-        let mut mid = MidAdapter(
-            |s: usize, e: usize| next.slice_before(after, s, e, &mut cursor),
-            std::marker::PhantomData::<fn() -> String>,
-        );
-        self.join_change_hunks(&next, &mut mid);
-        drop(mid);
+        {
+            let mut mid = MidAdapter(
+                |s: usize, e: usize| next.slice_before(after, s, e, &mut cursor),
+                std::marker::PhantomData::<fn() -> String>,
+            );
+            self.join_change_hunks(&next, &mut mid);
+        }
         self.after = next.after;
     }
 

@@ -251,7 +251,7 @@ impl TextEdit {
         if text_unchanged && change.before.same_attrs(self) {
             return;
         }
-        if !text_unchanged && !raw_shifts.is_empty() && !change.shifts_match_hunks(raw_shifts) {
+        if !raw_shifts.is_empty() && !change.shifts_match_hunks(raw_shifts) {
             change.shifts = raw_shifts.to_vec();
         }
         change.after = self.meta_now();

@@ -439,6 +439,9 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
     {
         let old = last.bytes();
         last.join_with_after(change, after);
+        if !last.extra.is_empty() && last.is_identity_against_after(after) {
+            last.clear_hunks();
+        }
         let new = last.bytes();
         h.sub_bytes(old);
         h.add_bytes(new);

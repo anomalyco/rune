@@ -235,12 +235,14 @@ fn multi_caret_mixed_lengths_utf8_abutting_and_shift_cancel_parity() {
     assert_eq!(cancel.history_len(), (0, 1));
     assert_history_bytes_exact(&cancel);
 
-    // Shift-cancelling edit that drops a pill still records an attribute-only undo step.
+    // Shift-cancelling edit that drops a pill still records an attribute-only undo step
+    // and preserves raw display-transform shifts across undo and redo.
     let mut pill = TextEdit::from_parts(
         "aaaa",
         vec![MarkRange::new(0..1, Mark::Pill("p:1".into()))],
         vec![Block::Paragraph],
     )
+    .with_replacements([(2..3, "R")])
     .rich();
     pill.apply_multi_replace(
         vec![(0, true, (0, 1), String::new()), (1, false, (4, 4), "a".into())],
@@ -251,11 +253,53 @@ fn multi_caret_mixed_lengths_utf8_abutting_and_shift_cancel_parity() {
     );
     assert_eq!(pill.text, "aaaa");
     assert!(pill.marks().is_empty());
+    assert_eq!(pill.replacements(), &[(1..2, "R".to_owned())]);
     assert_eq!(pill.history_len(), (1, 0));
     let step = pill.history.undo.back().expect("step");
     assert!(step.extra.is_empty() && step.removed.is_empty() && step.inserted.is_empty());
+    assert_eq!(step.shifts.len(), 2);
+    assert_history_bytes_exact(&pill);
+    let rev = pill.content_revision();
     pill.undo();
+    assert_eq!(pill.content_revision(), rev);
     assert_eq!(pill.marks().len(), 1);
+    assert_eq!(pill.replacements(), &[(2..3, "R".to_owned())]);
+    pill.redo();
+    assert_eq!(pill.content_revision(), rev);
+    assert!(pill.marks().is_empty());
+    assert_eq!(pill.replacements(), &[(1..2, "R".to_owned())]);
+    assert_history_bytes_exact(&pill);
+
+    // Coalesced multi-caret delete + type that cancel to identical text clear their hunks,
+    // keep `history.bytes` exact, preserve raw shifts, and skip bumping `content_revision`.
+    let mut coal = TextEdit::new("aaaa").with_replacements([(2..3, "R")]);
+    coal.set_carets(Caret::selection(0, 2), [Caret::caret(4)]);
+    coal.key(&key_plain(Key::Delete), None);
+    assert_eq!(coal.text, "aa");
+    assert_eq!(coal.replacements(), &[(0..1, "R".to_owned())]);
+    coal.key(&key_text("a"), None);
+    assert_eq!(coal.text, "aaaa");
+    assert_eq!(coal.replacements(), &[(1..2, "R".to_owned())]);
+    assert_eq!(coal.history_len(), (1, 0));
+    let coal_step = coal.history.undo.back().expect("coalesced step");
+    assert!(
+        coal_step.extra.is_empty()
+            && coal_step.removed.is_empty()
+            && coal_step.inserted.is_empty()
+    );
+    assert_history_bytes_exact(&coal);
+    let coal_rev = coal.content_revision();
+    coal.undo();
+    assert_eq!(coal.content_revision(), coal_rev);
+    assert_eq!(coal.text, "aaaa");
+    assert_eq!(coal.carets(), vec![Caret::selection(0, 2), Caret::caret(4)]);
+    assert_eq!(coal.replacements(), &[(2..3, "R".to_owned())]);
+    coal.redo();
+    assert_eq!(coal.content_revision(), coal_rev);
+    assert_eq!(coal.text, "aaaa");
+    assert_eq!(coal.carets(), vec![Caret::caret(1), Caret::caret(4)]);
+    assert_eq!(coal.replacements(), &[(1..2, "R".to_owned())]);
+    assert_history_bytes_exact(&coal);
 
     // Identity multi-caret edit records no step and preserves redo.
     let mut noop = TextEdit::new("foo bar foo");
