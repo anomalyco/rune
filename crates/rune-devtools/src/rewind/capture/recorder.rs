@@ -317,23 +317,36 @@ impl CaptureRecorder {
 
     /// Records a semantic delta directly from [`RuntimeCore`].
     #[doc(hidden)] pub fn record_semantic_core(&mut self, rt: &RuntimeCore) {
+        // `snapshot_semantic_core` anchors `revision` to `rt.commit.commits`, and `CaptureRecorder`
+        // only appends a delta when `revision` advances (`policy` is fixed in `Self::new`, and
+        // `prepare_runecap_core` takes a fresh snapshot at export time). Skip building a full
+        // snapshot when no commit landed since the last recorded one; keeping `last_semantic` also
+        // preserves any intermediate same-commit field changes in the next commit's delta.
+        if self
+            .last_semantic
+            .as_ref()
+            .is_some_and(|prev| prev.revision == rt.commit.commits)
+        {
+            return;
+        }
         let (snap, _id_map, unmarked, secure_nodes) =
             snapshot_semantic_core(rt, &mut self.ids, &self.policy);
         self.omitted.unmarked_keys = self.omitted.unmarked_keys.max(unmarked);
         self.omitted.secure_nodes = self.omitted.secure_nodes.max(secure_nodes);
+        let mut evicted_removed = false;
         if let Some(prev) = &self.last_semantic {
-            if prev.revision == snap.revision {
-                self.last_semantic = Some(snap);
-                return;
-            }
             let delta = diff_semantic_snapshots(prev, &snap);
             if !delta.added.is_empty() || !delta.updated.is_empty() || !delta.removed.is_empty() {
                 self.observed_deltas = self.observed_deltas.saturating_add(1);
                 if self.max_deltas == 0 {
                     self.dropped_deltas = self.dropped_deltas.saturating_add(1);
+                    evicted_removed = !delta.removed.is_empty();
                 } else {
                     if self.deltas.len() >= self.max_deltas {
-                        self.deltas.pop_front();
+                        evicted_removed = self
+                            .deltas
+                            .pop_front()
+                            .is_some_and(|old| !old.removed.is_empty());
                         self.dropped_deltas = self.dropped_deltas.saturating_add(1);
                     }
                     self.deltas.push_back(delta);
@@ -341,7 +354,11 @@ impl CaptureRecorder {
             }
         }
         self.last_semantic = Some(snap);
-        self.prune_ids();
+        // Every interned ID remains referenced by `last_semantic` or a retained delta until a
+        // dropped/evicted delta contains removals.
+        if evicted_removed {
+            self.prune_ids();
+        }
     }
 
     fn prune_ids(&mut self) {

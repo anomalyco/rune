@@ -53,7 +53,14 @@ impl Trace {
             let name = e.trace_name.unwrap_or(&e.path);
             let (class, host) = e.trace_namespace.unwrap_or(("rune", "rune"));
             seen.insert(id);
-            if self.described.get(&id).is_none_or(|old| old.0 != name || old.1 != class || old.2 != host) {
+            let (described_stale, name_changed) = match self.described.get(&id) {
+                Some(old) => {
+                    let renamed = old.0 != name;
+                    (renamed || old.1 != class || old.2 != host, renamed)
+                }
+                None => (true, true),
+            };
+            if described_stale {
                 self.described.insert(id, (name.to_owned(), class, host));
                 let mut meta = json!({ "id": id, "cls": class, "nm": name, "host": host, "role": e.role });
                 if let Some(p) = e.parent.and_then(|p| els.get(p)).filter(|p| traced(p)) {
@@ -61,24 +68,28 @@ impl Trace {
                 }
                 metas.push(meta);
             }
-            let effects = [format!("{name}.scale"), format!("{name}.blur")];
-            for (name, value, unit) in [(&effects[0], e.scale, "ratio"), (&effects[1], e.blur, "pt")] {
-                self.channels.sample(name, "position", value);
-                self.channels.owner(name, id, unit);
+            // Reuse formatted effect-channel names while the element's trace name holds so steady
+            // frames allocate nothing. `TraceChannels::owner` takes `&str` with zero allocation
+            // and only clears `described` when ownership changes, preserving exact last-writer-wins
+            // semantics across duplicate-name inserts, reorders, and renames.
+            let mut inserted = false;
+            let effects = self.effects.entry(id).or_insert_with(|| {
+                inserted = true;
+                [format!("{name}.scale"), format!("{name}.blur")]
+            });
+            if !inserted && name_changed && effects[0].strip_suffix(".scale") != Some(name) {
+                let next = [format!("{name}.scale"), format!("{name}.blur")];
+                for old in effects.iter().filter(|n| !next.contains(n)) {
+                    self.channels.remove(old);
+                }
+                *effects = next;
             }
-            // Replace in place without cloning both names: an unchanged pair (every frame of an
-            // element whose name holds) drops the new one.
-            match self.effects.get_mut(&id) {
-                Some(old) if *old != effects => {
-                    for name in old.iter().filter(|n| !effects.contains(n)) {
-                        self.channels.remove(name);
-                    }
-                    *old = effects;
-                }
-                Some(_) => {}
-                None => {
-                    self.effects.insert(id, effects);
-                }
+            for (channel, value, unit) in [
+                (effects[0].as_str(), e.scale, "ratio"),
+                (effects[1].as_str(), e.blur, "pt"),
+            ] {
+                self.channels.sample(channel, "position", value);
+                self.channels.owner(channel, id, unit);
             }
             let [x, y, w, h] = e.rect;
             // A settle commit is a deliberate cut (everything lands at once); a growth row reveals
