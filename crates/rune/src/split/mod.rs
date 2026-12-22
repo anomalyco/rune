@@ -33,6 +33,8 @@ mod prefetch_tests;
 #[forbid(unsafe_code)]
 mod slot_tests;
 #[cfg(test)]
+mod sync_tests;
+#[cfg(test)]
 mod tests;
 
 pub use error::SplitError;

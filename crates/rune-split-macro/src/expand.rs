@@ -452,12 +452,13 @@ fn build_wasm_abi(
     )
 }
 
-/// Returns `true` when `block` contains no `.await` token pair and no `!` punctuation anywhere in
-/// its token tree (recursing through all delimiter groups).
+/// Returns `true` when `block` contains no `.await` token pair, no inner attribute (`#![...]`),
+/// no `macro_rules!` definition, and no macro invocation (`ident!(...)` / `[...]` / `{...}`)
+/// anywhere in its token tree (recursing through all delimiter groups).
 ///
-/// The `!` exclusion is intentionally conservative so macro invocations (which could expand to
-/// `.await` after this attribute macro runs) and inner attributes (`#![...]`) stay on the boxed
-/// future ABI.
+/// Unary `!` (including `if !(...)` and `return !{ ... }`) and `!=` stay eligible for the direct
+/// out-pointer ABI, while macro invocations (which could expand to `.await` after this attribute
+/// macro runs), `macro_rules!`, and inner attributes stay on the boxed future ABI.
 fn is_sync_macro_free_body(block: &Tok) -> bool {
     match block {
         Tok::Group(_, inner, _) => is_sync_macro_free_slice(inner),
@@ -468,7 +469,7 @@ fn is_sync_macro_free_body(block: &Tok) -> bool {
 fn is_sync_macro_free_slice(tokens: &[Tok]) -> bool {
     for (idx, tok) in tokens.iter().enumerate() {
         match tok {
-            Tok::Punct('!', _, _) => return false,
+            Tok::Punct('!', _, _) if is_disallowed_bang(tokens, idx) => return false,
             Tok::Punct('.', _, _)
                 if tokens.get(idx + 1).is_some_and(|next| next.is_ident("await")) =>
             {
@@ -479,6 +480,46 @@ fn is_sync_macro_free_slice(tokens: &[Tok]) -> bool {
         }
     }
     true
+}
+
+fn is_disallowed_bang(tokens: &[Tok], idx: usize) -> bool {
+    let prev = idx.checked_sub(1).map(|i| &tokens[i]);
+    let next = tokens.get(idx + 1);
+    if matches!(
+        (&tokens[idx], next),
+        (Tok::Punct('!', true, _), Some(Tok::Punct('=', _, _)))
+    ) {
+        return false;
+    }
+    if matches!(
+        (prev, next),
+        (
+            Some(Tok::Punct('#', _, _)),
+            Some(Tok::Group(Delim::Bracket, _, _)),
+        )
+    ) || matches!(prev, Some(Tok::Group(Delim::None, _, _)))
+    {
+        return true;
+    }
+    if let Some(Tok::Ident(name, _)) = prev {
+        if name == "macro_rules" {
+            return true;
+        }
+        let allows_unary_group = matches!(
+            name.as_str(),
+            "if" | "while"
+                | "match"
+                | "return"
+                | "break"
+                | "in"
+                | "else"
+                | "as"
+                | "yield"
+                | "become"
+        );
+        return !allows_unary_group && matches!(next, Some(Tok::Group(_, _, _)));
+    }
+    false
 }
 
 /// Builds the `async move { ... }` body group, splicing `block`'s inner tokens directly when safe

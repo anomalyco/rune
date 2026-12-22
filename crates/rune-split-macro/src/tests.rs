@@ -557,6 +557,13 @@ fn sync_macro_free_bodies_use_direct_out_pointer_abi() {
         "async fn make() -> fn(i32) -> i32 { let _ = async { 42 }; |x| { return x + 1; } }",
         r#"async fn label() -> &'static str { "not.await!really" }"#,
         "async fn raw_field(s: Foo) -> u32 { s.r#await }",
+        "async fn unary_not(flag: bool) -> bool { !flag }",
+        "async fn if_not_call() -> bool { if !foo() { true } else { false } }",
+        "async fn if_not_group(a: bool, b: bool) -> bool { if !(a && b) { true } else { false } }",
+        "async fn return_not_block(x: bool) -> bool { return !{ x }; }",
+        "async fn not_eq(a: u32, b: u32) -> bool { a != b }",
+        "async fn leading_not_group(a: bool, b: bool) -> bool { !(a && b) }",
+        "async fn bool_or_not(a: bool, b: bool) -> bool { a || !b }",
     ] {
         let out = expand_str("\"c\"", item).expect("sync edge case should succeed");
         assert!(out.contains("__call_sync_split"), "expected sync ABI for: {item}\n{out}");
@@ -565,15 +572,21 @@ fn sync_macro_free_bodies_use_direct_out_pointer_abi() {
 }
 
 #[test]
-fn await_bang_and_never_return_bodies_keep_boxed_future_abi() {
+fn await_macro_and_never_return_bodies_keep_boxed_future_abi() {
     for item in [
         "async fn direct() -> u32 { fetch().await }",
         "async fn nested() -> u32 { ({ [fetch().await][0] }) }",
         "async fn inner_async() -> u32 { let _ = async { fetch().await }; 1 }",
         r#"async fn mac(id: u32) -> String { format!("{id}") }"#,
         "async fn nested_mac() -> Vec<u32> { (vec![1, 2]) }",
-        "async fn unary_not(flag: bool) -> bool { !flag }",
-        "async fn not_eq(a: u32, b: u32) -> bool { a != b }",
+        "async fn vec_mac() -> Vec<u32> { vec![1] }",
+        "async fn call_mac(x: u32) -> u32 { foo!(x) }",
+        "async fn spaced_mac(x: u32) -> u32 { foo ! (x) }",
+        "async fn path_mac(x: u32) -> u32 { a::b!(x) }",
+        "async fn decl_mac() -> u32 { macro_rules! m { () => {} } 1 }",
+        "async fn inner_attr() -> u32 { #![allow(dead_code)] 1 }",
+        "async fn raw_kw_mac(x: u32) -> u32 { r#if!(x) }",
+        "async fn try_mac(x: u32) -> u32 { try!(x) }",
         "async fn halt() -> ! { loop {} }",
     ] {
         let out = expand_str("\"c\"", item).expect("async fallback should succeed");
@@ -622,4 +635,25 @@ fn sync_split_isolates_param_names_unsafe_lint_and_lifetimes() {
     let borrowed = expand_str("\"c\"", "async fn borrow(x: &str) -> &str { x }")
         .expect("elided lifetime signature should succeed");
     assert!(borrowed.contains("fn __rune_split_body (x : & str) -> & str { x }"));
+}
+
+#[test]
+fn invisible_group_before_bang_stays_boxed_and_macro_rules_ne_stays_sync() {
+    let (attr, sp) = (lex_str("\"c\"").expect("attr lex"), SpanId::default());
+    let mut item = lex_str("async fn forwarded() -> u32").expect("header lex");
+    let path_frag = Tok::Group(Delim::None, lex_str("foo").expect("path lex"), sp);
+    item.push(Tok::Group(Delim::Brace, vec![path_frag, Tok::Punct('!', false, sp), Tok::Group(Delim::Paren, Vec::new(), sp)], sp));
+    let expanded = format_toks(&expand_split(&attr, &item).expect("forwarded expansion"));
+    assert!(expanded.contains("Box :: pin"), "expected boxed ABI:\n{expanded}");
+    assert!(!expanded.contains("__call_sync_split"), "unexpected sync ABI:\n{expanded}");
+
+    let mut ne_item = lex_str("async fn forwarded_ne(v: u32) -> bool").expect("header lex");
+    let expr_frag = Tok::Group(Delim::None, lex_str("v").expect("expr lex"), sp);
+    ne_item.push(Tok::Group(Delim::Brace, vec![expr_frag, Tok::Punct('!', true, sp), Tok::Punct('=', false, sp), Tok::Lit("0".to_owned(), sp)], sp));
+    let ne_out = format_toks(&expand_split(&attr, &ne_item).expect("ne expansion"));
+    assert!(ne_out.contains("__call_sync_split"), "expected sync ABI:\n{ne_out}");
+
+    let kw_ne = expand_str("\"c\"", "async fn mr(macro_rules: u32, value: u32) -> bool { macro_rules != value }")
+        .expect("macro_rules != value should succeed");
+    assert!(kw_ne.contains("__call_sync_split"), "expected sync ABI:\n{kw_ne}");
 }

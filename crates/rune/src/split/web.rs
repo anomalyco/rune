@@ -21,6 +21,7 @@ use rune_core::machine::Attempt;
 use wasm_bindgen::{JsCast, JsValue};
 
 use super::error::SplitError;
+use super::hook::SplitHookFuture;
 use super::loader::{
     CallerId, ChunkState, SplitEffect, SplitEvent, SplitLoader, is_valid_build_id,
     note_stale_build, stale_build, validate_chunk_build_id,
@@ -335,62 +336,109 @@ pub async fn load_chunk(logical_name: &str) -> Result<Box<str>, SplitError> {
 /// Ensures `logical_name` is loaded in the browser, deduplicating concurrent callers through
 /// [`SplitLoader`] and enforcing the configured deadline and build-ID check.
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
-    super::hook::check(logical_name).await?;
-    let (caller, effects) = with_runtime(|rt| {
+    EnsureLoaded::new(logical_name).await
+}
+
+enum EnsureLoadedState {
+    Init(&'static str),
+    Hook {
+        logical_name: &'static str,
+        fut: SplitHookFuture,
+    },
+    Waiting(CallerId),
+    Done,
+}
+
+/// Concrete, non-generic future driving [`ensure_loaded`] so synchronous split wrappers share one
+/// monomorphized poll/drop state machine without retaining return-value storage.
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub(super) struct EnsureLoaded(EnsureLoadedState);
+
+impl EnsureLoaded {
+    pub(super) const fn new(logical_name: &'static str) -> Self {
+        Self(EnsureLoadedState::Init(logical_name))
+    }
+}
+
+fn begin_load(logical_name: &'static str) -> Option<CallerId> {
+    let pending = with_runtime(|rt| {
+        if rt.loader.is_loaded(logical_name) {
+            return None;
+        }
         rt.refresh_main_build_id();
         let caller = rt.loader.next_caller();
-        rt.waiters.insert(
-            caller,
-            WaiterSlot {
-                result: None,
-                waker: None,
-            },
-        );
+        rt.waiters.insert(caller, WaiterSlot { result: None, waker: None });
         let now = rt.now_secs();
-        let effects = rt.loader.request(caller, logical_name, now);
-        (caller, effects)
+        Some((caller, rt.loader.request(caller, logical_name, now)))
     });
+    let (caller, effects) = pending?;
     dispatch_effects(effects);
-    ChunkLoadFuture {
-        caller,
-        done: false,
-    }
-    .await
+    Some(caller)
 }
 
-struct ChunkLoadFuture {
-    caller: CallerId,
-    done: bool,
-}
-
-impl Future for ChunkLoadFuture {
+impl Future for EnsureLoaded {
     type Output = Result<(), SplitError>;
 
+    #[inline(never)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let caller = self.caller;
-        let polled = with_runtime(|rt| {
-            let Some(slot) = rt.waiters.get_mut(&caller) else {
-                return Poll::Ready(Err(SplitError::Fetch(0)));
+        loop {
+            let logical_name = match &mut self.0 {
+                EnsureLoadedState::Init(name) => {
+                    let logical_name = *name;
+                    if super::hook::is_installed() {
+                        self.0 = EnsureLoadedState::Hook {
+                            logical_name,
+                            fut: Box::pin(super::hook::check(logical_name)),
+                        };
+                        continue;
+                    }
+                    logical_name
+                }
+                EnsureLoadedState::Hook { logical_name, fut } => {
+                    let logical_name = *logical_name;
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => return Poll::Pending,
+                        Poll::Ready(Err(err)) => {
+                            self.0 = EnsureLoadedState::Done;
+                            return Poll::Ready(Err(err));
+                        }
+                        Poll::Ready(Ok(())) => logical_name,
+                    }
+                }
+                EnsureLoadedState::Waiting(caller) => {
+                    let caller = *caller;
+                    let polled = with_runtime(|rt| {
+                        let Some(slot) = rt.waiters.get_mut(&caller) else {
+                            return Poll::Ready(Err(SplitError::Fetch(0)));
+                        };
+                        if let Some(res) = slot.result.take() {
+                            rt.waiters.remove(&caller);
+                            Poll::Ready(res)
+                        } else {
+                            slot.waker = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    });
+                    if polled.is_ready() {
+                        self.0 = EnsureLoadedState::Done;
+                    }
+                    return polled;
+                }
+                EnsureLoadedState::Done => panic!("EnsureLoaded polled after completion"),
             };
-            if let Some(res) = slot.result.take() {
-                rt.waiters.remove(&caller);
-                Poll::Ready(res)
-            } else {
-                slot.waker = Some(cx.waker().clone());
-                Poll::Pending
+            // Drop any finished hook future before borrowing the runtime or invoking JS.
+            self.0 = EnsureLoadedState::Done;
+            match begin_load(logical_name) {
+                None => return Poll::Ready(Ok(())),
+                Some(caller) => self.0 = EnsureLoadedState::Waiting(caller),
             }
-        });
-        if polled.is_ready() {
-            self.done = true;
         }
-        polled
     }
 }
 
-impl Drop for ChunkLoadFuture {
+impl Drop for EnsureLoaded {
     fn drop(&mut self) {
-        if !self.done {
-            let caller = self.caller;
+        if let EnsureLoadedState::Waiting(caller) = self.0 {
             with_runtime(|rt| {
                 rt.waiters.remove(&caller);
             });
