@@ -363,7 +363,7 @@ impl RuntimeCore {
     /// The selection's line boxes laid out in the last commit's nodes.
     #[doc(hidden)] pub fn selection_boxes(&self) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
-        for (i, a, b) in self.selection_ranges() { self.text_boxes(&self.tree.nodes, i, a, b, &mut out); }
+        for (i, a, b) in self.selection_ranges() { self.text_boxes(None, i, a, b, &mut out); }
         out
     }
 
@@ -374,24 +374,35 @@ impl RuntimeCore {
         self.selection_ranges().into_iter().map(|(i, a, b)| (self.tree.node(i).path.to_string(), a, b)).collect()
     }
 
+    /// [`Self::selection_boxes_in`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn selection_boxes_in_tree(&self, ranges: &[SelectedRange]) -> Vec<[f32; 4]> {
+        self.selection_boxes_opt(None, ranges)
+    }
+
     /// The line boxes of `ranges` laid out in a measure's `nodes`, found there by path.
     #[doc(hidden)] pub fn selection_boxes_in(&self, nodes: &[Node], ranges: &[SelectedRange]) -> Vec<[f32; 4]> {
+        self.selection_boxes_opt(self.normalize_slice_nodes(nodes), ranges)
+    }
+
+    fn selection_boxes_opt(&self, nodes: Option<&[Node]>, ranges: &[SelectedRange]) -> Vec<[f32; 4]> {
         let mut out = Vec::new();
         for (path, a, b) in ranges {
-            if let Some(j) = find_node_at_path(&self.tree, nodes, path) { self.text_boxes(nodes, j, *a, *b, &mut out); }
+            let found = nodes.map_or_else(|| self.find_path_in_tree(path), |ns| find_node_at_path(&self.tree, ns, path));
+            if let Some(j) = found { self.text_boxes(nodes, j, *a, *b, &mut out); }
         }
         out
     }
 
     /// Pushes the line boxes of bytes `a..b` of node `j`'s text onto `out`.
-    fn text_boxes(&self, nodes: &[Node], j: usize, a: usize, b: usize, out: &mut Vec<[f32; 4]>) {
-        let n = &nodes[j];
+    fn text_boxes(&self, nodes: Option<&[Node]>, j: usize, a: usize, b: usize, out: &mut Vec<[f32; 4]>) {
+        let n = nodes.map_or_else(|| self.tree.node(j), |ns| &ns[j]);
         let Some(spec) = n.text() else { return };
+        let laid_out = || nodes.map_or_else(|| self.placed_tree(j, true), |ns| self.laid_out(ns, j));
         if let Some(pt) = spec.positioned() {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));
             if a >= b { return; }
-            let [x, y, w, h] = self.laid_out(nodes, j);
+            let [x, y, w, h] = laid_out();
             let tf = super::selection::positioned::PositionedTransform::from_window_box(self.node_inset(n), pt, [x, y, x + w, y + h], 1.0);
             pt.for_each_range_box(a, b, |r| out.push(tf.rect_xywh(r)));
             return;
@@ -402,7 +413,7 @@ impl RuntimeCore {
         let (a, b) = (a.min(len), b.min(len));
         if a >= b { return; }
         let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
-        let [x, y, w, h] = self.laid_out(nodes, j);
+        let [x, y, w, h] = laid_out();
         let s = self.env.scale;
         let [ox, oy] = links::origin(self.node_inset(n), spec, flow, [x, y, x + w, y + h], s, 1.0);
         for (bb, _) in flow.range_boxes(a, b, true) {
@@ -412,11 +423,17 @@ impl RuntimeCore {
     }
 
     /// The focused (or menu-held) non-secure text field's path and selection line boxes in `nodes`.
+    #[doc(hidden)] pub fn field_selection_boxes_in_tree(&self) -> FieldSelection {
+        self.field_selection_boxes_opt(None)
+    }
+
     #[doc(hidden)] pub fn field_selection_boxes_in(&self, nodes: &[Node]) -> FieldSelection {
+        self.field_selection_boxes_opt(self.normalize_slice_nodes(nodes))
+    }
+
+    fn field_selection_boxes_opt(&self, nodes: Option<&[Node]>) -> FieldSelection {
         let out = self.resolve_field_selection(nodes, true);
-        if out.is_none() {
-            self.commit.layout_seen.clear_field_selection_cache();
-        }
+        if out.is_none() { self.commit.layout_seen.clear_field_selection_cache(); }
         out
     }
 
@@ -425,17 +442,24 @@ impl RuntimeCore {
     #[cfg(any(test, feature = "test-helpers"))]
     #[allow(dead_code)]
     #[doc(hidden)] pub fn field_selection_boxes_uncached(&self, nodes: &[Node]) -> FieldSelection {
-        self.resolve_field_selection(nodes, false)
+        self.resolve_field_selection(self.normalize_slice_nodes(nodes), false)
+    }
+
+    /// [`Self::field_selection_bounds_in`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn field_selection_bounds_in_tree(&self) -> FieldSelectionBounds {
+        self.field_selection_bounds_opt(None)
     }
 
     /// The focused (or menu-held) non-secure text field's path and unclipped selection union in
     /// `nodes`, cached in device pixels so scrolls re-project in O(1) and single-endpoint moves on
     /// `ParagraphLayout` reuse the unchanged interior.
     #[doc(hidden)] pub fn field_selection_bounds_in(&self, nodes: &[Node]) -> FieldSelectionBounds {
+        self.field_selection_bounds_opt(self.normalize_slice_nodes(nodes))
+    }
+
+    fn field_selection_bounds_opt(&self, nodes: Option<&[Node]>) -> FieldSelectionBounds {
         let out = self.resolve_field_selection_bounds(nodes, true);
-        if out.is_none() {
-            self.commit.layout_seen.clear_field_selection_bounds_cache();
-        }
+        if out.is_none() { self.commit.layout_seen.clear_field_selection_bounds_cache(); }
         out
     }
 
@@ -444,7 +468,7 @@ impl RuntimeCore {
     #[cfg(any(test, feature = "test-helpers"))]
     #[allow(dead_code)]
     #[doc(hidden)] pub fn field_selection_bounds_uncached(&self, nodes: &[Node]) -> FieldSelectionBounds {
-        self.resolve_field_selection_bounds(nodes, false)
+        self.resolve_field_selection_bounds(self.normalize_slice_nodes(nodes), false)
     }
 
     /// Uncached oracle folding each per-rect projected [`crate::text::TextFlow::range_boxes`] box
@@ -452,36 +476,24 @@ impl RuntimeCore {
     #[cfg(any(test, feature = "test-helpers"))]
     #[allow(dead_code)]
     #[doc(hidden)] pub fn field_selection_bounds_from_boxes(&self, nodes: &[Node]) -> FieldSelectionBounds {
-        let target = self.active_field_selection(nodes)?;
-        let rect = fold_projected_range_boxes(
-            target.laid.view(),
-            target.ranges.as_slice(),
-            target.ox,
-            target.oy,
-            target.s,
-        )?;
+        let target = self.active_field_selection(self.normalize_slice_nodes(nodes))?;
+        let rect = fold_projected_range_boxes(target.laid.view(), target.ranges.as_slice(), target.ox, target.oy, target.s)?;
         Some((target.node.path.to_rc(), rect))
     }
 
-    fn active_field_selection<'a>(&self, nodes: &'a [Node]) -> Option<ActiveFieldSelection<'a>> {
-        let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        let i = nodes
-            .iter()
-            .enumerate()
-            .position(|(i, n)| {
-                (!live_tree || !self.subtree_exiting(i))
-                    && n.input.as_ref().is_some_and(|inp| inp.edit.focused)
-            })
-            .or_else(|| {
-                let held = self.menu_held_input()?;
-                if live_tree {
-                    Some(held)
-                } else {
-                    let path = &self.tree.node(held).path;
-                    find_node_at_path(&self.tree, nodes, path)
-                }
-            })?;
-        let node = &nodes[i];
+    fn active_field_selection<'a>(&'a self, nodes: Option<&'a [Node]>) -> Option<ActiveFieldSelection<'a>> {
+        let i = match nodes {
+            None => self.tree.walk_nodes()
+                .find_map(|(i, n)| (!self.subtree_exiting(i) && n.input.as_ref().is_some_and(|inp| inp.edit.focused)).then_some(i))
+                .or_else(|| self.menu_held_input())?,
+            Some(ns) => ns.iter()
+                .position(|n| n.input.as_ref().is_some_and(|inp| inp.edit.focused))
+                .or_else(|| {
+                    let held = self.menu_held_input()?;
+                    find_node_at_path(&self.tree, ns, &self.tree.node(held).path)
+                })?,
+        };
+        let node = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         if node.is_secure() {
             return None;
         }
@@ -528,11 +540,11 @@ impl RuntimeCore {
             }
             DisplayedRanges::Multi(multi)
         };
-        let [ox, oy] = self.field_text_origin(nodes, i, inp, spec, laid);
+        let [ox, oy] = self.field_text_origin_opt(nodes, i, inp, spec, laid);
         Some(ActiveFieldSelection { node, laid, ranges, ox, oy, s: self.env.scale })
     }
 
-    fn resolve_field_selection(&self, nodes: &[Node], use_cache: bool) -> FieldSelection {
+    fn resolve_field_selection(&self, nodes: Option<&[Node]>, use_cache: bool) -> FieldSelection {
         let target = self.active_field_selection(nodes)?;
         let (n, laid, ox, oy, s) = (target.node, target.laid, target.ox, target.oy, target.s);
         let displayed_ranges = target.ranges.as_slice();
@@ -599,7 +611,7 @@ impl RuntimeCore {
         seen.contains_key(SELECTION) && boxes_moved(&seen.selection, &self.selection_boxes())
     }
 
-    fn resolve_field_selection_bounds(&self, nodes: &[Node], use_cache: bool) -> FieldSelectionBounds {
+    fn resolve_field_selection_bounds(&self, nodes: Option<&[Node]>, use_cache: bool) -> FieldSelectionBounds {
         let target = self.active_field_selection(nodes)?;
         let (n, laid, ox, oy, s) = (target.node, target.laid, target.ox, target.oy, target.s);
         let displayed_ranges = target.ranges.as_slice();
@@ -705,7 +717,7 @@ impl RuntimeCore {
         let seen = &self.commit.layout_seen;
         let mut keys = seen.reads.iter().filter_map(|r| field_selection_read_key(&r.key)).peekable();
         if keys.peek().is_some() {
-            let now = self.field_selection_boxes_in(&self.tree.nodes);
+            let now = self.field_selection_boxes_in_tree();
             if seen.field_selection_changed_for_keys(&now, keys) {
                 return true;
             }
@@ -714,7 +726,7 @@ impl RuntimeCore {
         if bkeys.peek().is_none() {
             return false;
         }
-        let now = self.field_selection_bounds_in(&self.tree.nodes);
+        let now = self.field_selection_bounds_in_tree();
         seen.field_selection_bounds_changed_for_keys(&now, bkeys)
     }
 }

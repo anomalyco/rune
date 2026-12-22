@@ -30,10 +30,12 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
+            let n = self.tree.node(j);
+            if self.node_target(j) == [0.0; 4]
+                && n.parent().is_some_and(|p| self.tree.node(p).text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()))
+            {
                 return true;
             }
-            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -45,7 +47,7 @@ impl RuntimeCore {
                 let resolved = if a.rect.is_some() {
                     a.explicit_target().is_some()
                 } else {
-                    anchor_index_live(&self.tree.nodes, j, a, |idx| self.subtree_exiting(idx)).is_some()
+                    self.anchor_of(j).is_some()
                 };
                 if !resolved && !(self.subtree_exiting(j) && self.paint.last_anchor_targets.contains_key(&n.id)) {
                     return true;

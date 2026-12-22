@@ -41,8 +41,7 @@ impl RuntimeCore {
         self.tree.node_is_secure(i)
             || self
                 .tree
-                .nodes
-                .get(i)
+                .get_node(i)
                 .is_some_and(|n| n.text().is_some_and(|t| t.redacted))
     }
 

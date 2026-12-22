@@ -294,6 +294,21 @@ impl MotionState {
         self.step_loops_into_scene_cold(nodes, geom, node_index, scene, reduced_motion);
     }
 
+    /// [`Self::step_loops_into_scene`] backed by `TreeState` slot helpers.
+    #[inline]
+    #[doc(hidden)] pub fn step_loops_into_scene_tree(
+        &self,
+        tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
+        scene: &mut Scene,
+        reduced_motion: bool,
+    ) {
+        if self.loops.is_empty() {
+            return;
+        }
+        self.step_loops_into_scene_tree_cold(tree, geom, scene, reduced_motion);
+    }
+
     #[cold]
     #[inline(never)]
     fn step_loops_into_scene_cold(
@@ -304,8 +319,32 @@ impl MotionState {
         scene: &mut Scene,
         reduced_motion: bool,
     ) {
+        self.step_loops_into_scene_with(geom, scene, reduced_motion, |id| node_index.get(id).map(|&i| &nodes[i]));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_loops_into_scene_tree_cold(
+        &self,
+        tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
+        scene: &mut Scene,
+        reduced_motion: bool,
+    ) {
+        self.step_loops_into_scene_with(geom, scene, reduced_motion, |&id| tree.slot_of_id(id).map(|i| tree.node(i)));
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn step_loops_into_scene_with<'a>(
+        &self,
+        geom: types::NodeGeom<'_>,
+        scene: &mut Scene,
+        reduced_motion: bool,
+        mut node_of: impl FnMut(&NodeId) -> Option<&'a Node>,
+    ) {
         for (id, track) in &self.loops {
-            let Some(n) = node_index.get(id).map(|&i| &nodes[i]) else {
+            let Some(n) = node_of(id) else {
                 continue;
             };
             if n.hidden() {

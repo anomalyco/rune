@@ -12,8 +12,8 @@ use super::links::origin;
 use super::positioned::PositionedTransform;
 use crate::el::{ClipAxes, SubtreeTransform, TextSpec};
 use crate::runtime::{
-    AppDriver, Node, P_HOVER, P_SCALE, PresencePhase, RuntimeCore, Tx, anchor_index_live,
-    group_factor, group_lit, is_3d_culled_or_singular, is_elided_inline_child, presented_rotate_x,
+    AppDriver, Node, P_HOVER, P_SCALE, PresencePhase, RuntimeCore, Tx, group_factor, group_lit,
+    is_3d_culled_or_singular, presented_rotate_x,
     presented_rotate_y, prop,
 };
 use crate::text::{INLINE_BOX, PillChip, PositionedItem, TextFlow, bare_icons_in_lines};
@@ -190,10 +190,12 @@ impl RuntimeCore {
         let mut opacity = 1.0_f32;
         let mut layer_opacity = 1.0_f32;
         while let Some(j) = cur {
-            if is_elided_inline_child(&self.tree.nodes, self.geom(), j) {
+            let n = self.tree.node(j);
+            if self.node_target(j) == [0.0; 4]
+                && n.parent().is_some_and(|p| self.tree.node(p).text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()))
+            {
                 return true;
             }
-            let n = self.tree.node(j);
             if n.hidden() || n.vis.opacity <= 0.001 || n.vis.layer_opacity <= 0.001 {
                 return true;
             }
@@ -205,8 +207,7 @@ impl RuntimeCore {
                 let resolved = if a.rect.is_some() {
                     a.explicit_target().is_some()
                 } else {
-                    anchor_index_live(&self.tree.nodes, j, a, |idx| self.subtree_exiting(idx))
-                        .is_some()
+                    self.anchor_of(j).is_some()
                 };
                 if !resolved
                     && !(self.subtree_exiting(j)

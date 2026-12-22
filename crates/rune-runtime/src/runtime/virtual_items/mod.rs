@@ -557,6 +557,25 @@ impl VirtualItemsState {
     /// Updates each container's `focused_item` from the committed node tree and focus path.
     /// `focused_idx` is the index in `nodes` of the node at `focused_path`, if it's mounted.
     #[doc(hidden)] pub fn track_focused(&mut self, nodes: &[Node], focused_path: Option<&str>, focused_idx: Option<usize>) {
+        self.track_focused_with(focused_path, focused_idx, |i| &nodes[i]);
+    }
+
+    /// [`Self::track_focused`] backed by `TreeState` slot helpers.
+    #[doc(hidden)] pub fn track_focused_tree(
+        &mut self,
+        tree: &crate::runtime::types::TreeState,
+        focused_path: Option<&str>,
+        focused_idx: Option<usize>,
+    ) {
+        self.track_focused_with(focused_path, focused_idx, |i| tree.node(i));
+    }
+
+    fn track_focused_with<'a>(
+        &mut self,
+        focused_path: Option<&str>,
+        focused_idx: Option<usize>,
+        node_at: impl Fn(usize) -> &'a Node,
+    ) {
         if self.containers.is_empty() {
             return;
         }
@@ -570,9 +589,9 @@ impl VirtualItemsState {
             };
             if let Some(mut i) = focused_idx {
                 let mut found = None;
-                while let Some(p) = nodes[i].parent() {
-                    if nodes[p].path == *path {
-                        found = nodes[i].key.as_deref().map(|k| {
+                while let Some(p) = node_at(i).parent() {
+                    if node_at(p).path == *path {
+                        found = node_at(i).key.as_deref().map(|k| {
                             entry
                                 .mounted_set
                                 .get(k)

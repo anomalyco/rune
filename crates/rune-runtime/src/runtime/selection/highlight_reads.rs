@@ -100,7 +100,7 @@ impl RuntimeCore {
         if key.is_empty() {
             return None;
         }
-        let vp_win = self.placed(&self.tree.nodes, viewport, true);
+        let vp_win = self.placed_tree(viewport, true);
         let mut first_match: Option<(NodeId, std::ops::Range<usize>)> = None;
         let mut win_union: Option<[f32; 4]> = None;
 
@@ -152,7 +152,7 @@ impl RuntimeCore {
                 return;
             }
             let nt = self.node_target(i);
-            let node_win = self.placed(&self.tree.nodes, i, true);
+            let node_win = self.placed_tree(i, true);
             let dx = node_win[0] - nt[0];
             let dy = node_win[1] - nt[1];
             let field_scroll_x = self.single_line_field_scroll(n, spec);
@@ -246,7 +246,7 @@ impl RuntimeCore {
         let Some(v) = self.live_vertical_scroll_viewport(index, &query.viewport) else {
             return HighlightLayoutBatch::from_parts(None, [0.0, 0.0], [0.0, 0.0], previous_anchor, None, vec![None; query.keys.len()]);
         };
-        let vp_win = self.placed(&self.tree.nodes, v, true);
+        let vp_win = self.placed_tree(v, true);
         let st = self.scroll.scrolls.get(&self.tree.node(v).id);
         let scroll_offset = st.map_or([0.0, 0.0], |s| [s.x.shift() as f32, s.offset as f32]);
         let scroll_max = st.map_or([0.0, 0.0], |s| [s.x.max as f32, s.max as f32]);
@@ -309,7 +309,7 @@ impl RuntimeCore {
                 return;
             }
             let nt = self.node_target(i);
-            let node_win = self.placed(&self.tree.nodes, i, true);
+            let node_win = self.placed_tree(i, true);
             let dx = node_win[0] - nt[0];
             let dy = node_win[1] - nt[1];
             let field_scroll_x = self.single_line_field_scroll(n, spec);

@@ -382,7 +382,9 @@ fn propagate_live_check_subtree(tree: &types::TreeState, geom: types::NodeGeom<'
     cur.next();
     while let Some(c) = cur.next() {
         let node = tree.node(c);
-        if (root_present && tree.is_exiting(c)) || node.above.is_some() || is_elided_inline_child(&tree.nodes, geom, c) {
+        let elided = geom.target_of(node, geom.origin(c)) == [0.0; 4]
+            && node.parent().is_some_and(|p| tree.node(p).text().is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty()));
+        if (root_present && tree.is_exiting(c)) || node.above.is_some() || elided {
             cur.skip_subtree(c);
             continue;
         }

@@ -200,6 +200,133 @@ pub(super) fn ride_nested_deficit(
 /// / `motion.grows`, absent from `c`'s new direct children, and not yet inserted into
 /// `stack.closing` before `apply_growth_stack` runs), yielding `(old_id, eff_h)` with
 /// `stack.nested_deficits` subtracted for newly closing rows to match `apply/growth.rs`.
+#[inline]
+fn ride_nested_deficit_tree(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    motion: &tracks::MotionState,
+    ride_idx: usize,
+) -> f32 {
+    // TODO(EG2-PR8b): route directly once `compute_nested_growth_deficit_with` accepts `TreeState`.
+    ride_nested_deficit(&tree.nodes, geom, motion, ride_idx, None)
+}
+
+fn stack_unsettled_outside_row_tree(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    c: usize,
+    rid: NodeId,
+    stack: &Stack,
+    motion: &tracks::MotionState,
+) -> bool {
+    if super::stack_unsettled_header(rid, stack, motion) {
+        return true;
+    }
+    let check_child = |oi: usize, node: &Node| -> bool {
+        if !node.in_flow() || node.id == rid {
+            return false;
+        }
+        motion.grows.get(&node.id).is_some_and(|og| {
+            let ot = geom.target_of(node, geom.origin(oi));
+            (f64::from(og.h) - f64::from(ot[3] - ot[1])).abs() > 0.5
+        })
+    };
+    if tree.topo_is_synced() {
+        tree.children(c).any(|oi| check_child(oi, tree.node(oi)))
+    } else {
+        tree.walk_nodes().any(|(oi, node)| node.parent() == Some(c) && check_child(oi, node))
+    }
+}
+
+pub(super) fn project_applied_tree(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    list_idx: usize,
+    scroll_idx: usize,
+    motion: &tracks::MotionState,
+) -> super::EnclosingGrowthProjection {
+    let len = tree.live_len();
+    if motion.stacks.is_empty()
+        || list_idx == scroll_idx
+        || list_idx >= len
+        || scroll_idx >= len
+        || !tree.contains_descendant(scroll_idx, list_idx)
+    {
+        return super::EnclosingGrowthProjection::default();
+    }
+    let list_node = tree.node(list_idx);
+    let list_path = list_node.path.as_str();
+    let list_own_d = super::own_list_deficit_node(list_node, geom.origin(list_idx), geom, motion);
+    let mut r = list_idx;
+    let mut steps = 0usize;
+    let mut dy = 0.0f64;
+    let mut unsettled = false;
+    let mut pending_ride: Option<PendingTreeRide> = None;
+    while r != scroll_idx && steps <= len {
+        steps += 1;
+        let node_r = tree.node(r);
+        if node_r.above.is_some() {
+            break;
+        }
+        if r != list_idx && node_r.scroll.is_some() {
+            pending_ride = None;
+        }
+        let Some(c) = tree.parent_of(r) else {
+            break;
+        };
+        if c == r {
+            break;
+        }
+        let node_c = tree.node(c);
+        if node_c.growth.is_some()
+            && node_r.in_flow()
+            && let Some(stack) = motion.stacks.get(&node_c.id)
+        {
+            if node_c.instant_changes() {
+                clear_tree_ride_stop(&mut pending_ride, node_r, r, &mut dy);
+                record_tree_ride(&mut pending_ride, node_r, r, dy);
+            } else if let Some(g) = motion.grows.get(&node_r.id) {
+                let rt = geom.target_of(node_r, geom.origin(r));
+                let layout_h = rt[3] - rt[1];
+                let r_nested_d = stack.nested_deficits.get(&node_r.id).copied().unwrap_or(0.0);
+                let consumed_ride = apply_tree_ride_stop(
+                    &mut pending_ride, node_r, r, &mut dy, &mut unsettled,
+                    |ride_idx, min_top_bits| {
+                        let row_h = (f64::from(g.h) - r_nested_d).max(0.0) as f32;
+                        let local_y = geom.target_of(tree.node(ride_idx), geom.origin(ride_idx))[1] - rt[1];
+                        let deficit = ride_nested_deficit_tree(tree, geom, motion, ride_idx);
+                        shift_for_row(row_h, layout_h, deficit, local_y, min_top_bits)
+                    },
+                );
+                if !consumed_ride && r != list_idx && !super::under_fold_header(motion, node_r.id, list_path) {
+                    dy -= f64::from(g.lift());
+                }
+                record_tree_ride(&mut pending_ride, node_r, r, dy);
+                let top = stack
+                    .tops
+                    .get(&node_r.id)
+                    .copied()
+                    .unwrap_or_else(|| rt[1] - geom.target_of(node_c, geom.origin(c))[1]);
+                if let Some(pres_top) = stack.presented_row_top(&stack.order, &motion.grows, node_r.id) {
+                    dy += pres_top - f64::from(top);
+                }
+                if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
+                    || g.moving()
+                    || stack.slides.has_row(node_r.id)
+                    || stack_unsettled_outside_row_tree(tree, geom, c, node_r.id, stack, motion)
+                    || (r_nested_d - list_own_d).abs() > 0.5
+                    || stack.row_margin_unsettled(&node_r.id, g.h)
+                {
+                    unsettled = true;
+                }
+            }
+        }
+        record_tree_ride(&mut pending_ride, node_r, r, dy);
+        r = c;
+    }
+    super::EnclosingGrowthProjection { unsettled, dy }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn for_each_closing_row(
     nodes: &[Node],

@@ -53,7 +53,31 @@ impl Finder {
 
     #[inline]
     #[doc(hidden)] pub fn find(&mut self, old: &[Node], id: NodeId) -> Option<usize> {
-        self.find_inner(old, id, &[], false)
+        self.find_inner(
+            old.len(),
+            #[cfg(debug_assertions)]
+            old.first().map_or(0, |n| std::ptr::from_ref(n) as usize),
+            |i| old.get(i).map(|n| n.id),
+            |f| for (i, n) in old.iter().enumerate() { f(i, n.id); },
+            id,
+            &[],
+            false,
+        )
+    }
+
+    /// [`Self::find`] backed by `TreeState` slot helpers.
+    #[inline]
+    #[doc(hidden)] pub fn find_in_tree(&mut self, old: &types::TreeState, id: NodeId) -> Option<usize> {
+        self.find_inner(
+            old.live_len(),
+            #[cfg(debug_assertions)]
+            old.get_node(0).map_or(0, |n| std::ptr::from_ref(n) as usize),
+            |i| old.get_node(i).map(|n| n.id),
+            |f| for (i, n) in old.walk_nodes() { f(i, n.id); },
+            id,
+            &[],
+            false,
+        )
     }
 
     /// Like [`Self::find`], skipping matched `CleanApplySpan` old intervals when lazily populating
@@ -65,13 +89,46 @@ impl Finder {
         id: NodeId,
         skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
     ) -> Option<usize> {
-        self.find_inner(old, id, skip, !skip.is_empty())
+        self.find_inner(
+            old.len(),
+            #[cfg(debug_assertions)]
+            old.first().map_or(0, |n| std::ptr::from_ref(n) as usize),
+            |i| old.get(i).map(|n| n.id),
+            |f| for (i, n) in old.iter().enumerate() { f(i, n.id); },
+            id,
+            skip,
+            !skip.is_empty(),
+        )
     }
 
+    /// [`Self::find_skipping`] backed by `TreeState` slot helpers.
+    #[inline]
+    #[doc(hidden)] pub fn find_skipping_in_tree(
+        &mut self,
+        old: &types::TreeState,
+        id: NodeId,
+        skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
+    ) -> Option<usize> {
+        self.find_inner(
+            old.live_len(),
+            #[cfg(debug_assertions)]
+            old.get_node(0).map_or(0, |n| std::ptr::from_ref(n) as usize),
+            |i| old.get_node(i).map(|n| n.id),
+            |f| for (i, n) in old.walk_nodes() { f(i, n.id); },
+            id,
+            skip,
+            !skip.is_empty(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn find_inner(
         &mut self,
-        old: &[Node],
+        n_old: usize,
+        #[cfg(debug_assertions)] old_ptr: usize,
+        id_at: impl Fn(usize) -> Option<NodeId>,
+        for_all: impl FnOnce(&mut dyn FnMut(usize, NodeId)),
         id: NodeId,
         skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
         allow_partial: bool,
@@ -79,7 +136,7 @@ impl Finder {
         #[cfg(debug_assertions)]
         if self.built {
             debug_assert!(
-                old.len() == self.old_len && (old.is_empty() || old.as_ptr() as usize == self.old_ptr),
+                n_old == self.old_len && (n_old == 0 || old_ptr == self.old_ptr),
                 "Finder reused across distinct old_nodes slices without reset()",
             );
             if self.partial && allow_partial {
@@ -89,13 +146,12 @@ impl Finder {
                 );
             }
         }
-        let at = match old.get(self.next) {
-            Some(n) if n.id == id => self.next,
+        let at = match id_at(self.next) {
+            Some(nid) if nid == id => self.next,
             _ => {
                 if !self.built || (self.partial && !allow_partial) {
                     self.map.clear();
                     if allow_partial && !skip.is_empty() {
-                        let n_old = old.len();
                         let ordered = skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
                         if ordered {
                             let mut cur = 0usize;
@@ -104,16 +160,20 @@ impl Finder {
                                 let s = sp.old_start.min(n_old);
                                 let e = sp.old_start.saturating_add(sp.len).min(n_old);
                                 for idx in cur..s {
-                                    self.map.insert(old[idx].id, idx);
-                                    #[cfg(any(test, feature = "test-helpers"))]
-                                    { self.indexed += 1; }
+                                    if let Some(nid) = id_at(idx) {
+                                        self.map.insert(nid, idx);
+                                        #[cfg(any(test, feature = "test-helpers"))]
+                                        { self.indexed += 1; }
+                                    }
                                 }
                                 cur = cur.max(e);
                             }
                             for idx in cur..n_old {
-                                self.map.insert(old[idx].id, idx);
-                                #[cfg(any(test, feature = "test-helpers"))]
-                                { self.indexed += 1; }
+                                if let Some(nid) = id_at(idx) {
+                                    self.map.insert(nid, idx);
+                                    #[cfg(any(test, feature = "test-helpers"))]
+                                    { self.indexed += 1; }
+                                }
                             }
                         } else {
                             let mut ranges: Vec<(usize, usize)> = skip
@@ -125,37 +185,41 @@ impl Finder {
                             let mut cur = 0usize;
                             for (s, e) in ranges {
                                 for idx in cur..s {
-                                    self.map.insert(old[idx].id, idx);
-                                    #[cfg(any(test, feature = "test-helpers"))]
-                                    { self.indexed += 1; }
+                                    if let Some(nid) = id_at(idx) {
+                                        self.map.insert(nid, idx);
+                                        #[cfg(any(test, feature = "test-helpers"))]
+                                        { self.indexed += 1; }
+                                    }
                                 }
                                 cur = cur.max(e);
                             }
                             for idx in cur..n_old {
-                                self.map.insert(old[idx].id, idx);
-                                #[cfg(any(test, feature = "test-helpers"))]
-                                { self.indexed += 1; }
+                                if let Some(nid) = id_at(idx) {
+                                    self.map.insert(nid, idx);
+                                    #[cfg(any(test, feature = "test-helpers"))]
+                                    { self.indexed += 1; }
+                                }
                             }
                         }
                         self.partial = true;
                     } else {
-                        let sparse = old.len().saturating_mul(4).max(128);
+                        let sparse = n_old.saturating_mul(4).max(128);
                         if self.map.capacity() > sparse {
-                            self.map.shrink_to(old.len().max(64));
+                            self.map.shrink_to(n_old.max(64));
                         }
-                        self.map.reserve(old.len());
-                        for (i, n) in old.iter().enumerate() {
-                            self.map.insert(n.id, i);
-                        }
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        { self.indexed += old.len() as u64; }
+                        self.map.reserve(n_old);
+                        for_all(&mut |i, nid| {
+                            self.map.insert(nid, i);
+                            #[cfg(any(test, feature = "test-helpers"))]
+                            { self.indexed += 1; }
+                        });
                         self.partial = false;
                     }
                     self.built = true;
                     #[cfg(debug_assertions)]
                     {
-                        self.old_ptr = old.as_ptr() as usize;
-                        self.old_len = old.len();
+                        self.old_ptr = old_ptr;
+                        self.old_len = n_old;
                         self.skip_ptr = skip.as_ptr() as usize;
                         self.skip_len = skip.len();
                     }
