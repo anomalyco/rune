@@ -55,6 +55,32 @@ impl UnseenScratch {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum UnseenNodes<'a> {
+    Slice(&'a [Node]),
+    Tree(&'a types::TreeState),
+}
+
+impl<'a> UnseenNodes<'a> {
+    #[inline] pub(super) fn is_empty(self) -> bool { match self { Self::Slice(n) => n.is_empty(), Self::Tree(t) => t.is_empty() } }
+    #[inline] pub(super) fn live_len(self) -> usize { match self { Self::Slice(n) => n.len(), Self::Tree(t) => t.live_len() } }
+    #[inline] pub(super) fn slot_cap(self) -> usize { match self { Self::Slice(n) => n.len(), Self::Tree(t) => t.slot_cap() } }
+    #[inline] pub(super) fn is_alive(self, i: usize) -> bool { match self { Self::Slice(n) => i < n.len(), Self::Tree(t) => t.is_alive(i) } }
+    #[inline] pub(super) fn node(self, i: usize) -> &'a Node { match self { Self::Slice(n) => &n[i], Self::Tree(t) => t.node(i) } }
+    #[inline] pub(super) fn get(self, i: usize) -> Option<&'a Node> { match self { Self::Slice(n) => n.get(i), Self::Tree(t) => t.get_node(i) } }
+    #[inline] pub(super) fn parent_of(self, i: usize) -> Option<usize> { match self { Self::Slice(n) => n.get(i).and_then(Node::parent), Self::Tree(t) => t.parent_of(i) } }
+    #[inline] pub(super) fn target(self, geom: types::NodeGeom<'_>, i: usize) -> [f32; 4] { let n = self.node(i); geom.target_of(n, geom.origin(i)) }
+    #[inline] pub(super) fn is_strict_descendant(self, idx: usize, anc: usize) -> bool {
+        match self {
+            Self::Slice(n) => is_descendant_of(n, idx, anc),
+            Self::Tree(t) => idx != anc && t.contains_descendant(anc, idx),
+        }
+    }
+    #[inline] pub(super) fn virtual_omitted_under(self, virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, j: usize, vp_path: &str) -> f64 {
+        super::tracks::scrolling::virtual_omitted_under_path(self.node(j).path.as_str(), virtuals, vp_path)
+    }
+}
+
 /// True when `idx` lies strictly inside `anc`'s subtree in preorder (`idx > anc`).
 #[inline]
 fn is_descendant_of(nodes: &[Node], mut idx: usize, anc: usize) -> bool {
@@ -241,27 +267,6 @@ impl RuntimeCore {
         g.h + room / k
     }
 
-    /// Node `i` of the commit is out of sight before and after (`unseen_before_and_after`), so
-    /// its entrance, colours and blur land. A matched element still flies to its match.
-    #[doc(hidden)] pub fn enters_unseen(&self, nodes: &[Node], unseen: &[bool], i: usize) -> bool {
-        unseen.get(i).copied().unwrap_or(false) && nodes[i].matched.is_none()
-    }
-
-    /// Node `i` of the commit mounts out of sight: either out of sight before and after
-    /// (`enters_unseen`), or hidden at rest under an `El::group_opacity` whose effective rest
-    /// opacity is invisible (`< 1/512`). While `unseen_before_and_after` counts `g[0].max(g[1])`
-    /// so existing hover-revealable elements keep riding a widening parent's layout spring, a
-    /// newly mounting subtree hidden at rest by `group_opacity` lands its presence entrance at
-    /// once (`Mount::Initial`) so a hidden `Transition::opacity()` fade does not fight
-    /// `group_motion` or `P_HOVER` when hover reveals it right after mount. A matched element
-    /// still flies to its match.
-    #[doc(hidden)] pub fn mounts_unseen(&self, nodes: &[Node], unseen: &[bool], i: usize) -> bool {
-        if nodes[i].matched.is_some() {
-            return false;
-        }
-        unseen.get(i).copied().unwrap_or(false) || rest_group_hidden(nodes, i)
-    }
-
     /// Ends the exits that drew nothing last frame. A flight paints outside its clips, so it stays.
     #[doc(hidden)] pub fn end_unseen_exits(&mut self) {
         if !self.tree.built || self.scene.exiting().is_empty() { return; }
@@ -421,7 +426,7 @@ impl RuntimeCore {
         if self.paint.seen()[o] {
             return (true, 0);
         }
-        let old_len = self.tree.live_len();
+        let old_len = self.tree.slot_cap();
         let synced = self.tree.topo_is_synced();
         if synced {
             if self.tree.first_child(o).is_none() {
@@ -463,8 +468,33 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn unseen_before_and_after(
+        &self, nodes: &[Node], old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+        skip: &[memo_reuse::CleanApplySpan], needed: bool, has_non_preorder: bool, has_above: bool,
+        old_preorder: bool, scratch: &mut UnseenScratch, last: &mut paint_tracks::Finder,
+    ) -> Vec<bool> {
+        self.unseen_before_and_after_with(
+            UnseenNodes::Slice(nodes), old_geom, new_geom, skip, needed, has_non_preorder,
+            has_above, old_preorder, scratch, last,
+        )
+    }
+
+    /// `TreeState` counterpart of [`Self::unseen_before_and_after`].
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn unseen_before_and_after_tree(
+        &self, tree: &types::TreeState, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+        skip: &[memo_reuse::CleanApplySpan], needed: bool, has_non_preorder: bool, has_above: bool,
+        old_preorder: bool, scratch: &mut UnseenScratch, last: &mut paint_tracks::Finder,
+    ) -> Vec<bool> {
+        self.unseen_before_and_after_with(
+            UnseenNodes::Tree(tree), old_geom, new_geom, skip, needed, has_non_preorder,
+            has_above, old_preorder, scratch, last,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unseen_before_and_after_with(
         &self,
-        nodes: &[Node],
+        nodes: UnseenNodes<'_>,
         old_geom: types::NodeGeom<'_>,
         new_geom: types::NodeGeom<'_>,
         skip: &[memo_reuse::CleanApplySpan],
@@ -488,17 +518,19 @@ impl RuntimeCore {
         }
         dirty_unseen.clear();
         let old_len = self.tree.live_len();
+        let old_cap = self.tree.slot_cap();
+        let n_live = nodes.live_len();
         if !needed
             || nodes.is_empty()
             || !self.tree.built
-            || self.paint.seen().len() != old_len
-            || self.paint.inh_scratch.len() != old_len
-            || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == nodes.len())
+            || self.paint.seen().len() != old_cap
+            || self.paint.inh_scratch.len() != old_cap
+            || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == n_live)
         {
             return std::mem::take(unseen);
         }
         // New nodes may mount out of sight however much drew.
-        let mounts = nodes.len() > old_len;
+        let mounts = n_live > old_len;
         let lazy_seen = !skip.is_empty() && !has_non_preorder && !self.tree.has_portal;
         let skip_old_ordered = lazy_seen && skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
         if lazy_seen {
@@ -511,13 +543,17 @@ impl RuntimeCore {
                 if ordered {
                     let mut os_idx = 0usize;
                     let mut o = 0usize;
-                    while o < old_len {
+                    while o < old_cap {
                         while os_idx < skip.len() && skip[os_idx].old_start + skip[os_idx].len <= o {
                             os_idx += 1;
                         }
                         if let Some(span) = skip.get(os_idx) && span.old_start == o && span.len > 0 {
-                            o = (span.old_start + span.len).min(old_len);
+                            o = (span.old_start + span.len).min(old_cap);
                             os_idx += 1;
+                            continue;
+                        }
+                        if !self.tree.is_alive(o) {
+                            o += 1;
                             continue;
                         }
                         #[cfg(any(test, feature = "test-helpers"))]
@@ -533,12 +569,12 @@ impl RuntimeCore {
                         o += 1;
                     }
                 } else {
-                    for o in 0..old_len {
+                    for (o, old_node) in self.tree.walk_nodes() {
                         #[cfg(any(test, feature = "test-helpers"))]
                         { *visited_nodes += 1; }
                         let seen_o = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes).0;
                         if !seen_o
-                            && self.tree.slot_of_id(self.tree.node(o).id)
+                            && self.tree.slot_of_id(old_node.id)
                                 .is_some_and(|ni| !memo_reuse::is_in_clean_spans(skip, ni))
                         {
                             any_active_unseen = true;
@@ -575,7 +611,7 @@ impl RuntimeCore {
             *generation = 1;
         }
         let cur_gen = *generation;
-        let n_len = nodes.len();
+        let n_len = nodes.slot_cap();
         if stamp.len() < n_len { stamp.resize(n_len, 0); }
         if olds.len() < n_len { olds.resize(n_len, None); }
         if inner.len() < n_len { inner.resize(n_len, (window, [0.0f64; 2], [0.0f64; 2])); }
@@ -602,32 +638,38 @@ impl RuntimeCore {
             while skip_idx < skip.len() && skip[skip_idx].new_start + skip[skip_idx].len <= i {
                 skip_idx += 1;
             }
+            if !nodes.is_alive(i) {
+                i += 1;
+                continue;
+            }
             if !has_non_preorder && let Some(span) = skip.get(skip_idx) && span.new_start <= i {
                 let raw_end = span.new_start + span.len;
                 let span_end = raw_end.min(n_len);
-                let jump_end = nodes[i]
+                let jump_end = nodes
+                    .node(i)
                     .parent()
                     .filter(|&p| p < i && stamp[p] == cur_gen)
                     .and_then(|p| {
-                        let span_closed = span_end == n_len || nodes[span_end].parent().is_none_or(|q| q < i);
+                        let span_closed = span_end == n_len
+                            || nodes.get(span_end).is_some_and(|m| m.parent().is_none_or(|q| q < i));
                         if anc_seen_before[p] || after[p] {
                             if span_closed { return Some(span_end); }
                             let mut stop = span_end;
-                            while let Some(q) = nodes[stop].parent() {
+                            while let Some(q) = nodes.parent_of(stop) {
                                 if q < i || q >= stop { break; }
                                 stop = q;
                             }
-                            return (stop > i && nodes[stop].parent().is_none_or(|r| r <= p)).then_some(stop);
+                            return (stop > i && nodes.get(stop).is_some_and(|m| m.parent().is_none_or(|r| r <= p))).then_some(stop);
                         }
                         let clip_empty = inner[p].0[2] <= inner[p].0[0] || inner[p].0[3] <= inner[p].0[1];
                         if alpha[p] >= 1.0 / 512.0 && (has_above || !clip_empty) { return None; }
-                        if span_closed && is_descendant_of(nodes, span_end - 1, p) { return Some(span_end); }
+                        if span_closed && nodes.is_strict_descendant(span_end - 1, p) { return Some(span_end); }
                         // `push_clean_span` coalesces adjacent spans across parent boundaries; cap
                         // the jump to the contiguous preorder prefix `i..lo` strictly under `p`.
                         let (mut lo, mut hi) = (i + 1, span_end);
                         while lo < hi {
                             let mid = lo + (hi - lo) / 2;
-                            if is_descendant_of(nodes, mid, p) { lo = mid + 1; } else { hi = mid; }
+                            if nodes.is_strict_descendant(mid, p) { lo = mid + 1; } else { hi = mid; }
                         }
                         (lo < span_end || span_closed).then_some(lo)
                     });
@@ -642,7 +684,7 @@ impl RuntimeCore {
             { *visited_nodes += 1; }
             stamp[i] = cur_gen;
             after[i] = false;
-            let n = &nodes[i];
+            let n = nodes.node(i);
             let span_old = skip
                 .get(skip_idx)
                 .filter(|sp| i >= sp.new_start && i < sp.new_start + sp.len)
@@ -703,7 +745,7 @@ impl RuntimeCore {
             if !after[vi] {
                 continue;
             }
-            let mut p = nodes[vi].parent();
+            let mut p = nodes.parent_of(vi);
             while let Some(j) = p {
                 #[cfg(any(test, feature = "test-helpers"))]
                 { *visited_nodes += 1; }
@@ -712,7 +754,7 @@ impl RuntimeCore {
                 }
                 stamp[j] = cur_gen;
                 after[j] = true;
-                p = nodes[j].parent();
+                p = nodes.parent_of(j);
             }
         }
         // A node new out of sight (a ticking digit in a row scrolled out of view, a row mounting

@@ -66,7 +66,7 @@ impl PaintState {
         exiting: &dyn Fn(usize) -> bool,
     ) {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
-        let n = tree.live_len();
+        let n = tree.slot_cap();
         assert!(n < u32::MAX as usize, "tree exceeds u32::MAX nodes ({n})");
         self.order_first.clear();
         self.order_first.resize(n + 1, NONE);
@@ -100,7 +100,7 @@ impl PaintState {
         let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
-            for i in (0..n).rev() {
+            for (i, _) in tree.walk_nodes_rev() {
                 let r = rank(i);
                 if r != (0, 0) {
                     self.order_ranks.push((r, i as u32));
@@ -117,7 +117,7 @@ impl PaintState {
                     prepend(&mut self.order_first, &mut self.order_next, i as usize);
                 }
                 let mut skip = 0usize;
-                for i in (0..n).rev() {
+                for (i, _) in tree.walk_nodes_rev() {
                     if self.order_lifted.get(skip) == Some(&(i as u32)) {
                         skip += 1;
                     } else {
@@ -131,7 +131,7 @@ impl PaintState {
             }
         }
         if !used_ranked {
-            for i in (0..n).rev() {
+            for (i, _) in tree.walk_nodes_rev() {
                 prepend(&mut self.order_first, &mut self.order_next, i);
             }
         }

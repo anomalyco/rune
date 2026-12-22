@@ -404,7 +404,7 @@ impl RuntimeCore {
         leaf_a: OrderStep,
         leaf_b: Option<OrderStep>,
     ) -> TreeOrder {
-        build_tree_order_with(&self.commit.virtuals, self.tree.live_len(), |s| self.tree.node(s), start_node, leaf_a, leaf_b)
+        build_tree_order_with(&self.commit.virtuals, self.tree.slot_cap(), |s| self.tree.node(s), start_node, leaf_a, leaf_b)
     }
 
     /// Canonical outermost-first lexicographic pre-order key for any mounted or offscreen
@@ -412,7 +412,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn tree_order(&self, end: EndRef) -> TreeOrder {
         match end {
             EndRef::Mounted(i) => {
-                build_tree_order_with(&self.commit.virtuals, self.tree.live_len(), |s| self.tree.node(s), i, OrderStep::node(i), None)
+                build_tree_order_with(&self.commit.virtuals, self.tree.slot_cap(), |s| self.tree.node(s), i, OrderStep::node(i), None)
             }
             EndRef::Offscreen(vi, ti) => {
                 let t = self.offscreen_text(vi, ti);
@@ -422,7 +422,7 @@ impl RuntimeCore {
                     .unwrap_or(t.row_index);
                 build_tree_order_with(
                     &self.commit.virtuals,
-                    self.tree.live_len(),
+                    self.tree.slot_cap(),
                     |s| self.tree.node(s),
                     list_node,
                     OrderStep::virtual_row(list_node, row_index),

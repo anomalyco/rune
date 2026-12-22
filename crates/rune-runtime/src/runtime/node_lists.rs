@@ -63,6 +63,13 @@ impl NodeLists {
         lists
     }
 
+    /// Sparse-slot counterpart of [`Self::of`] iterating live nodes in `tree`.
+    #[doc(hidden)] pub fn of_tree(tree: &types::TreeState) -> Self {
+        let mut lists = Self::default();
+        lists.fill_tree(tree);
+        lists
+    }
+
     #[doc(hidden)] pub fn lists(&self) -> [&Vec<usize>; 16] {
         let Self {
             scrolls,
@@ -403,6 +410,14 @@ impl NodeLists {
         Self::sort(nodes, |k, i| lists[k].push(i));
     }
 
+    fn fill_tree(&mut self, tree: &types::TreeState) {
+        self.clear();
+        let mut lists = self.lists_mut();
+        for (i, n) in tree.walk_nodes() {
+            Self::sort_node(i, n, |k, idx| lists[k].push(idx));
+        }
+    }
+
     /// Whether these are the lists of `nodes`, found without allocating (a test counting a
     /// frame's allocations runs this check too).
     #[cfg(any(test, feature = "test-helpers"))]
@@ -414,6 +429,20 @@ impl NodeLists {
             same &= lists[k].get(next[k]) == Some(&i);
             next[k] += 1;
         });
+        same && lists.iter().zip(next).all(|(list, n)| list.len() == n)
+    }
+
+    #[cfg(any(test, feature = "test-helpers"))]
+    fn describe_tree(&self, tree: &types::TreeState) -> bool {
+        let lists = self.lists();
+        let mut next = [0usize; 16];
+        let mut same = true;
+        for (i, n) in tree.walk_nodes() {
+            Self::sort_node(i, n, |k, idx| {
+                same &= lists[k].get(next[k]) == Some(&idx);
+                next[k] += 1;
+            });
+        }
         same && lists.iter().zip(next).all(|(list, n)| list.len() == n)
     }
 }
@@ -627,6 +656,41 @@ impl types::TreeState {
             lists.describe(&self.nodes),
             "the incrementally installed node lists are out of step with the nodes"
         );
+    }
+
+    /// Sparse-slot counterpart of [`Self::install_node_lists`] appending live exiting slots from
+    /// [`Self::exiting_slots`] onto a pre-scanned `present` summary.
+    #[doc(hidden)] pub fn install_node_lists_tree(&mut self, commit: u64, present: &NodeLists) {
+        let made = MadeFrom {
+            commit,
+            nodes_gen: self.nodes_gen(),
+            len: self.live_len(),
+            at: self.nodes.as_ptr(),
+        };
+        unregister_fresh(self.lists.made.take());
+        let mut out_rc = self.lists.lists.take().unwrap_or_default();
+        let populate = |out: &mut NodeLists| {
+            out.copy_from(present);
+            for i in self.exiting_slots() {
+                out.push_node(i, self.node(i));
+            }
+        };
+        match Rc::get_mut(&mut out_rc) {
+            Some(out) => populate(out),
+            None => {
+                let mut out = NodeLists::default();
+                populate(&mut out);
+                out_rc = Rc::new(out);
+            }
+        }
+        register_fresh(made, &out_rc);
+        #[cfg(any(test, feature = "test-helpers"))]
+        assert!(
+            out_rc.describe_tree(self),
+            "the incrementally installed node lists are out of step with the nodes"
+        );
+        self.lists.made = Some(made);
+        self.lists.lists = Some(out_rc);
     }
 
     /// The first node at `path` that `keep` takes, as a scan from the first node finds it, but

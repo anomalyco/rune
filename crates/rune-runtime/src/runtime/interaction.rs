@@ -27,13 +27,13 @@ impl types::TreeState {
     /// `memo`, largest first; each the most specific keyed element holding nearly all of its
     /// count. Runs only for a slow interaction.
     fn rebuilt_subtrees(&self, reused_spans: &[(usize, usize)], mut label: impl FnMut(&str) -> Arc<str>) -> Vec<(Arc<str>, usize)> {
-        let n = self.live_len();
-        let mut reused = vec![false; n];
+        let cap = self.slot_cap();
+        let mut reused = vec![false; cap];
         for &(start, len) in reused_spans {
             for r in reused.iter_mut().skip(start).take(len) { *r = true; }
         }
-        let mut count = vec![0usize; n];
-        for i in (0..n).filter(|&i| !reused[i]) {
+        let mut count = vec![0usize; cap];
+        for (i, _) in self.walk_nodes().filter(|&(i, _)| !reused[i]) {
             let mut at = Some(i);
             while let Some(j) = at {
                 if self.node(j).key.is_some() { count[j] += 1; }
@@ -41,15 +41,20 @@ impl types::TreeState {
             }
         }
         // The largest count among each keyed element's nearest keyed descendants.
-        let mut inner = vec![0usize; n];
-        for i in (0..n).filter(|&i| count[i] > 0 && self.node(i).key.is_some()) {
-            let mut at = self.parent_of(i);
+        let mut inner = vec![0usize; cap];
+        for (i, n) in self.walk_nodes() {
+            if count[i] == 0 || n.key.is_none() { continue; }
+            let mut at = n.parent();
             while let Some(j) = at {
                 if self.node(j).key.is_some() { inner[j] = inner[j].max(count[i]); break; }
                 at = self.parent_of(j);
             }
         }
-        let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.node(i).key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
+        let mut top: Vec<usize> = self
+            .walk_nodes()
+            .filter(|&(i, n)| count[i] > 0 && n.key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64)
+            .map(|(i, _)| i)
+            .collect();
         rune_core::sort::small_sort_unstable_by(&mut top, |&a, &b| (count[b], a) < (count[a], b));
         top.truncate(3);
         top.into_iter().map(|i| (label(&self.node(i).path), count[i])).collect()

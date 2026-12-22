@@ -77,36 +77,86 @@ fn skip_subtree(nodes: &[Node], j: usize) -> usize {
     k
 }
 
+enum SubtreeCursor<'a> {
+    Slice { nodes: &'a [Node], root: usize, next: usize, n_len: usize },
+    TreeSynced(types::PreorderCursor<'a>),
+    TreeUnsync { tree: &'a types::TreeState, root: usize, next: usize, cap: usize },
+}
+
+impl<'a> SubtreeCursor<'a> {
+    #[inline] fn new(nodes: UnseenNodes<'a>, root: usize) -> Self {
+        match nodes {
+            UnseenNodes::Slice(n) => Self::Slice { nodes: n, root, next: root + 1, n_len: n.len() },
+            UnseenNodes::Tree(t) if t.topo_is_synced() => {
+                let mut c = t.walk_preorder_skip(root);
+                c.next();
+                Self::TreeSynced(c)
+            }
+            UnseenNodes::Tree(t) => Self::TreeUnsync { tree: t, root, next: root + 1, cap: t.slot_cap() },
+        }
+    }
+    #[inline] fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Slice { nodes, root, next, n_len } => {
+                let j = *next;
+                if j < *n_len && nodes[j].parent() >= Some(*root) { *next = j + 1; Some(j) } else { None }
+            }
+            Self::TreeSynced(c) => c.next(),
+            Self::TreeUnsync { tree, root, next, cap } => {
+                while *next < *cap {
+                    let j = *next;
+                    *next = j + 1;
+                    if !tree.is_alive(j) { continue; }
+                    return tree.contains_descendant(*root, j).then_some(j);
+                }
+                None
+            }
+        }
+    }
+    #[inline] fn skip(&mut self, j: usize) {
+        match self {
+            Self::Slice { nodes, next, .. } => *next = skip_subtree(nodes, j),
+            Self::TreeSynced(c) => c.skip_subtree(j),
+            Self::TreeUnsync { tree, next, cap, .. } => {
+                while *next < *cap {
+                    if !tree.is_alive(*next) { *next += 1; continue; }
+                    if tree.contains_descendant(j, *next) { *next += 1; } else { break; }
+                }
+            }
+        }
+    }
+}
+
 #[inline]
-fn mark_after_true(stamp: &mut [u32], nodes: &[Node], start: usize, stop_anc: usize, base: u32) {
+fn mark_after_true(stamp: &mut [u32], nodes: UnseenNodes<'_>, start: usize, stop_anc: usize, base: u32) {
     let mut cur = Some(start);
-    for _ in 0..nodes.len() {
+    for _ in 0..nodes.live_len() {
         let Some(k) = cur else { break };
         if k == start || has_geom(stamp[k], base) {
             stamp[k] = base + ST_GEOM_AFTER_TRUE;
         }
-        if k <= stop_anc {
+        if k == stop_anc {
             break;
         }
-        cur = nodes[k].parent().filter(|&p| p != k);
+        cur = nodes.parent_of(k).filter(|&p| p != k);
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn eval_at(
-    core: &RuntimeCore, nodes: &[Node], k: usize, old_k: Option<usize>,
+    core: &RuntimeCore, nodes: UnseenNodes<'_>, k: usize, old_k: Option<usize>,
     old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
     skip: &[memo_reuse::CleanApplySpan], flags: &EvalFlags, window: [f32; 4],
     scratch: &mut UnseenScratch,
 ) -> (bool, f32, InnerClip) {
     #[cfg(any(test, feature = "test-helpers"))]
     { scratch.visited_nodes += 1; scratch.olds[k] = old_k; }
-    let (parent_alpha, parent_inner) = match nodes[k].parent() {
+    let (parent_alpha, parent_inner) = match nodes.parent_of(k) {
         Some(p) => (scratch.alpha[p], scratch.inner[p]),
         None => (1.0, (window, [0.0; 2], [0.0; 2])),
     };
-    let skip_idx = if !skip.is_empty() && nodes[k].scroll.is_some() {
+    let skip_idx = if !skip.is_empty() && nodes.node(k).scroll.is_some() {
         skip.partition_point(|sp| sp.new_start + sp.len <= k + 1)
     } else {
         0
@@ -176,6 +226,16 @@ impl UnseenState {
         new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
         last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
+        self.is_unseen_with(core, UnseenNodes::Slice(nodes), old_geom, new_geom, skip, last, i, old_i)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn is_unseen_with(
+        &mut self, core: &RuntimeCore, nodes: UnseenNodes<'_>, old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
+    ) -> bool {
         match self {
             Self::Empty(_) => false,
             Self::Eager(scratch) => scratch.unseen.get(i).copied().unwrap_or(false),
@@ -186,7 +246,7 @@ impl UnseenState {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn promote_to_eager(
-        &mut self, core: &RuntimeCore, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        &mut self, core: &RuntimeCore, nodes: UnseenNodes<'_>, old_geom: types::NodeGeom<'_>,
         new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
         last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
@@ -196,7 +256,7 @@ impl UnseenState {
         let mut scratch = lazy.scratch;
         #[cfg(any(test, feature = "test-helpers"))]
         let sweeps_before = scratch.sweep_runs;
-        let unseen_vec = core.unseen_before_and_after(
+        let unseen_vec = core.unseen_before_and_after_with(
             nodes, old_geom, new_geom, skip, true, false, false, true, &mut scratch, last,
         );
         #[cfg(any(test, feature = "test-helpers"))]
@@ -211,12 +271,13 @@ impl UnseenState {
     #[allow(clippy::too_many_arguments)]
     #[inline(never)]
     fn query_lazy(
-        &mut self, core: &RuntimeCore, nodes: &[Node], old_geom: types::NodeGeom<'_>,
+        &mut self, core: &RuntimeCore, nodes: UnseenNodes<'_>, old_geom: types::NodeGeom<'_>,
         new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
         last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
-        let n_len = nodes.len();
-        if i >= n_len {
+        let n_len = nodes.slot_cap();
+        let n_live = nodes.live_len();
+        if !nodes.is_alive(i) {
             return false;
         }
         let promote = {
@@ -244,7 +305,7 @@ impl UnseenState {
                 }
             }
             lazy.queries += 1;
-            lazy.queries > n_len / 4
+            lazy.queries > n_live / 4
         };
         if promote { return self.promote_to_eager(core, nodes, old_geom, new_geom, skip, last, i, old_i); }
         let Self::Lazy(lazy) = self else { return false };
@@ -290,17 +351,17 @@ impl UnseenState {
         let restore_next = old_i.map(|o| o + 1);
         if lazy.scratch.stamp[i] != base + ST_GEOM {
             lazy.scratch.visited.clear();
-            let mut cur = nodes[i].parent();
-            for _ in 0..nodes.len() {
+            let mut cur = nodes.parent_of(i);
+            for _ in 0..n_live {
                 let Some(a) = cur else { break };
                 if has_geom(lazy.scratch.stamp[a], base) {
                     break;
                 }
                 lazy.scratch.visited.push(a);
-                cur = nodes[a].parent().filter(|&p| p != a);
+                cur = nodes.parent_of(a).filter(|&p| p != a);
             }
             while let Some(a) = lazy.scratch.visited.pop() {
-                let old_a = find_old(&core.tree, skip, a, nodes[a].id, None, last, restore_next);
+                let old_a = find_old(&core.tree, skip, a, nodes.node(a).id, None, last, restore_next);
                 let (sa, al, inn) = eval_at(
                     core, nodes, a, old_a, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
                 );
@@ -332,15 +393,15 @@ impl UnseenState {
             return true;
         }
         lazy.scratch.visited.clear();
-        let mut j = i + 1;
-        while j < n_len && nodes[j].parent() >= Some(i) {
+        let mut cursor = SubtreeCursor::new(nodes, i);
+        while let Some(j) = cursor.next() {
             let d = stamp_state(lazy.scratch.stamp[j], base);
             if d == ST_GEOM_AFTER_TRUE {
                 mark_after_true(&mut lazy.scratch.stamp, nodes, j, i, base);
                 return false;
             }
             if d == ST_GEOM_AFTER_FALSE || d == ST_GEOM_UNSEEN {
-                j = skip_subtree(nodes, j);
+                cursor.skip(j);
                 continue;
             }
             if d == ST_GEOM || d == ST_GEOM_SEEN {
@@ -349,17 +410,14 @@ impl UnseenState {
                     if d == ST_GEOM {
                         lazy.scratch.stamp[j] = base + ST_GEOM_AFTER_FALSE;
                     }
-                    j = skip_subtree(nodes, j);
-                } else {
-                    if d == ST_GEOM {
-                        lazy.scratch.visited.push(j);
-                    }
-                    j += 1;
+                    cursor.skip(j);
+                } else if d == ST_GEOM {
+                    lazy.scratch.visited.push(j);
                 }
                 continue;
             }
-            let hint_j = old_i.and_then(|oi| oi.checked_add(j - i));
-            let old_j = find_old(&core.tree, skip, j, nodes[j].id, hint_j, last, restore_next);
+            let hint_j = old_i.and_then(|oi| j.checked_sub(i).and_then(|delta| oi.checked_add(delta)));
+            let old_j = find_old(&core.tree, skip, j, nodes.node(j).id, hint_j, last, restore_next);
             let (sa, al, inn) = eval_at(
                 core, nodes, j, old_j, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
             );
@@ -378,7 +436,9 @@ impl UnseenState {
                 lazy.scratch.stamp[j] = base + ST_GEOM;
                 lazy.scratch.visited.push(j);
             }
-            j = if hidden_or_empty { skip_subtree(nodes, j) } else { j + 1 };
+            if hidden_or_empty {
+                cursor.skip(j);
+            }
         }
         for &k in &lazy.scratch.visited {
             if lazy.scratch.stamp[k] == base + ST_GEOM {
@@ -397,7 +457,7 @@ impl RuntimeCore {
     #[inline]
     pub(super) fn eval_unseen_node(
         &self,
-        nodes: &[Node],
+        nodes: UnseenNodes<'_>,
         i: usize,
         old_i: Option<usize>,
         parent_alpha: f32,
@@ -409,8 +469,7 @@ impl RuntimeCore {
         flags: &EvalFlags,
         #[cfg(any(test, feature = "test-helpers"))] visited_nodes: &mut u64,
     ) -> (bool, f32, InnerClip) {
-        let n = &nodes[i];
-        let n_len = nodes.len();
+        let n = nodes.node(i);
         // A hover group's actions (`El::group_opacity`) show at their hovered level once the
         // pointer or focus arrives, which may happen while their layout is still moving:
         // landing them unseen would place them at their destination apart from a moving
@@ -446,7 +505,7 @@ impl RuntimeCore {
         } else {
             (0.0, 0.0)
         };
-        let t = new_geom.target(nodes, i);
+        let t = nodes.target(new_geom, i);
         let r = [
             (f64::from(t[0]) - shift_max[0]) as f32,
             (f64::from(t[1]) - shift_max[1]) as f32,
@@ -524,51 +583,73 @@ impl RuntimeCore {
                     let any_corr = want_y && any_virtual_extent_correction(&self.commit.virtuals);
                     let end_x = f64::from(if st.x.flow == Flow::Ltr { ins[2] } else { ins[0] }.max(0.0));
                     let end_y = f64::from(ins[3].max(0.0));
-                    let mut cur_child: Option<usize> = None;
-                    let mut c_skip = skip_idx;
-                    let mut j = i + 1;
-                    while j < n_len && nodes[j].parent() >= Some(i) {
-                        if !flags.has_non_preorder && let Some(cc) = cur_child {
-                            while c_skip < skip.len()
-                                && skip[c_skip].new_start + skip[c_skip].len <= j
-                            {
-                                c_skip += 1;
-                            }
-                            if let Some(sp) = skip.get(c_skip)
-                                && sp.new_start == j
-                                && sp.len > 0
-                                && is_descendant_of(nodes, sp.new_start + sp.len - 1, cc)
-                            {
-                                j = sp.new_start + sp.len;
-                                c_skip += 1;
-                                continue;
+                    let mut visit_child = |j: usize| {
+                        if want_x {
+                            let jt = nodes.target(new_geom, j);
+                            let span_x = match st.x.flow {
+                                Flow::Ltr => f64::from(jt[2] - t[2]) + end_x,
+                                Flow::Rtl => f64::from(t[0] - jt[0]) + end_x,
+                            };
+                            max_x = max_x.max(span_x);
+                        }
+                        if want_y {
+                            let extra = if any_corr {
+                                nodes.virtual_omitted_under(&self.commit.virtuals, j, &n.path)
+                            } else {
+                                0.0
+                            };
+                            max_y = max_y.max(
+                                f64::from(nodes.target(new_geom, j)[3] - t[3]) + extra + end_y,
+                            );
+                        }
+                    };
+                    match nodes {
+                        UnseenNodes::Slice(ns) => {
+                            let mut cur_child: Option<usize> = None;
+                            let mut c_skip = skip_idx;
+                            let mut j = i + 1;
+                            while j < ns.len() && ns[j].parent() >= Some(i) {
+                                if !flags.has_non_preorder && let Some(cc) = cur_child {
+                                    while c_skip < skip.len()
+                                        && skip[c_skip].new_start + skip[c_skip].len <= j
+                                    {
+                                        c_skip += 1;
+                                    }
+                                    if let Some(sp) = skip.get(c_skip)
+                                        && sp.new_start == j
+                                        && sp.len > 0
+                                        && is_descendant_of(ns, sp.new_start + sp.len - 1, cc)
+                                    {
+                                        j = sp.new_start + sp.len;
+                                        c_skip += 1;
+                                        continue;
+                                    }
+                                }
+                                #[cfg(any(test, feature = "test-helpers"))]
+                                { *visited_nodes += 1; }
+                                if ns[j].parent() == Some(i) {
+                                    cur_child = Some(j);
+                                    visit_child(j);
+                                }
+                                j += 1;
                             }
                         }
-                        #[cfg(any(test, feature = "test-helpers"))]
-                        {
-                            *visited_nodes += 1;
-                        }
-                        if nodes[j].parent() == Some(i) {
-                            cur_child = Some(j);
-                            if want_x {
-                                let span_x = match st.x.flow {
-                                    Flow::Ltr => f64::from(new_geom.target(nodes, j)[2] - t[2]) + end_x,
-                                    Flow::Rtl => f64::from(t[0] - new_geom.target(nodes, j)[0]) + end_x,
-                                };
-                                max_x = max_x.max(span_x);
-                            }
-                            if want_y {
-                                let extra = if any_corr {
-                                    virtual_omitted_under_in(nodes, &self.commit.virtuals, j, &n.path)
-                                } else {
-                                    0.0
-                                };
-                                max_y = max_y.max(
-                                    f64::from(new_geom.target(nodes, j)[3] - t[3]) + extra + end_y,
-                                );
+                        UnseenNodes::Tree(tr) if tr.topo_is_synced() => {
+                            for j in tr.children(i) {
+                                #[cfg(any(test, feature = "test-helpers"))]
+                                { *visited_nodes += 1; }
+                                visit_child(j);
                             }
                         }
-                        j += 1;
+                        UnseenNodes::Tree(tr) => {
+                            for (j, cn) in tr.walk_nodes() {
+                                if cn.parent() == Some(i) {
+                                    #[cfg(any(test, feature = "test-helpers"))]
+                                    { *visited_nodes += 1; }
+                                    visit_child(j);
+                                }
+                            }
+                        }
                     }
                 }
                 let ox1 = match st.x.flow {
@@ -606,21 +687,51 @@ impl RuntimeCore {
         &self, nodes: &[Node], old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
         skip: &[memo_reuse::CleanApplySpan], needed: bool, has_non_preorder: bool, has_above: bool,
         old_preorder: bool, new_has_portal: bool, old_all_present: bool, any_gone: bool,
+        scratch: UnseenScratch, last: &mut paint_tracks::Finder,
+    ) -> UnseenState {
+        self.unseen_state_with(
+            UnseenNodes::Slice(nodes), old_geom, new_geom, skip, needed, has_non_preorder,
+            has_above, old_preorder, new_has_portal, old_all_present, any_gone, scratch, last,
+        )
+    }
+
+    /// `TreeState` counterpart of [`Self::unseen_state`].
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)]
+    pub fn unseen_state_tree(
+        &self, tree: &types::TreeState, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+        skip: &[memo_reuse::CleanApplySpan], needed: bool, has_non_preorder: bool, has_above: bool,
+        old_preorder: bool, new_has_portal: bool, old_all_present: bool, any_gone: bool,
+        scratch: UnseenScratch, last: &mut paint_tracks::Finder,
+    ) -> UnseenState {
+        self.unseen_state_with(
+            UnseenNodes::Tree(tree), old_geom, new_geom, skip, needed, has_non_preorder,
+            has_above, old_preorder, new_has_portal, old_all_present, any_gone, scratch, last,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn unseen_state_with(
+        &self, nodes: UnseenNodes<'_>, old_geom: types::NodeGeom<'_>, new_geom: types::NodeGeom<'_>,
+        skip: &[memo_reuse::CleanApplySpan], needed: bool, has_non_preorder: bool, has_above: bool,
+        old_preorder: bool, new_has_portal: bool, old_all_present: bool, any_gone: bool,
         mut scratch: UnseenScratch, last: &mut paint_tracks::Finder,
     ) -> UnseenState {
         let old_len = self.tree.live_len();
+        let old_cap = self.tree.slot_cap();
+        let n_live = nodes.live_len();
         if !needed || nodes.is_empty() || !self.tree.built || old_len == 0
-            || self.paint.seen().len() != old_len || self.paint.inh_scratch.len() != old_len
-            || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == nodes.len())
+            || self.paint.seen().len() != old_cap || self.paint.inh_scratch.len() != old_cap
+            || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == n_live)
         {
             return UnseenState::Empty(scratch);
         }
         if !has_non_preorder && !has_above && !self.tree.has_portal && !new_has_portal
-            && old_preorder && old_all_present && (nodes.len() > old_len || !any_gone)
+            && old_preorder && old_all_present && (n_live > old_len || !any_gone)
         {
             return UnseenState::Lazy(LazyUnseen::new(scratch));
         }
-        scratch.unseen = self.unseen_before_and_after(
+        scratch.unseen = self.unseen_before_and_after_with(
             nodes, old_geom, new_geom, skip, needed, has_non_preorder, has_above, old_preorder,
             &mut scratch, last,
         );
@@ -635,10 +746,22 @@ impl RuntimeCore {
         new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
         last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
     ) -> bool {
-        unseen.is_unseen(self, nodes, old_geom, new_geom, skip, last, i, old_i)
+        unseen.is_unseen_with(self, UnseenNodes::Slice(nodes), old_geom, new_geom, skip, last, i, old_i)
     }
 
-    /// [`Self::enters_unseen`] backed by [`UnseenState`], short-circuiting on `matched`.
+    /// `TreeState` counterpart of [`Self::is_unseen_at`].
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_unseen_at_tree(
+        &self, unseen: &mut UnseenState, tree: &types::TreeState, old_geom: types::NodeGeom<'_>,
+        new_geom: types::NodeGeom<'_>, skip: &[memo_reuse::CleanApplySpan],
+        last: &mut paint_tracks::Finder, i: usize, old_i: Option<usize>,
+    ) -> bool {
+        unseen.is_unseen_with(self, UnseenNodes::Tree(tree), old_geom, new_geom, skip, last, i, old_i)
+    }
+
+    /// Whether an unmatched node is out of sight before and after via [`UnseenState`].
     #[allow(clippy::too_many_arguments)]
     #[inline]
     #[doc(hidden)]
@@ -650,7 +773,7 @@ impl RuntimeCore {
         nodes[i].matched.is_none() && unseen.is_unseen(self, nodes, old_geom, new_geom, skip, last, i, old_i)
     }
 
-    /// [`Self::mounts_unseen`] backed by [`UnseenState`], avoiding lazy queries when `matched` or
+    /// Whether an unmatched node mounts out of sight via [`UnseenState`], avoiding lazy queries when `matched` or
     /// already hidden at rest under `El::group_opacity`.
     #[allow(clippy::too_many_arguments)]
     #[inline]

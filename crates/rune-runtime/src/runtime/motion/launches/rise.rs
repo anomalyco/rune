@@ -177,14 +177,6 @@ impl Launches {
     // While a new row grows, its local clip can be much shorter than the
     // viewport. The airborne copy passes over the rows, so the scrollport
     // itself is the edge it leaves through when the hand takes over.
-    #[doc(hidden)] pub fn rise_bottom(
-        &self, id: NodeId, parent: Option<usize>, nodes: &[Node], paint: &crate::runtime::paint_state::PaintState, scale: f32,
-    ) -> Option<f32> {
-        let viewport = self.flight(id)?.rise.as_ref()?.viewport?;
-        let index = std::iter::successors(parent, |&p| nodes[p].parent()).find(|&i| nodes[i].id == viewport)?;
-        rise_bottom_at(index, paint, scale)
-    }
-
     pub(in crate::runtime::motion) fn rise_bottom_tree(
         &self, id: NodeId, parent: Option<usize>, tree: &types::TreeState, paint: &crate::runtime::paint_state::PaintState, scale: f32,
     ) -> Option<f32> {

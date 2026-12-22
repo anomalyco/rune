@@ -75,7 +75,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn begin_exit_mask_cold(&mut self) {
-        let len = self.tree.live_len();
+        let len = self.tree.slot_cap();
         let nodes_gen = self.tree.nodes_gen();
         if matches!(
             &self.tree.exit_mask,
@@ -117,11 +117,11 @@ impl RuntimeCore {
     }
 
     fn subtree_exiting_slow(&self, mut i: usize) -> bool {
-        let len = self.tree.live_len();
-        if let Some(exiting) = self.tree.exit_mask.get(i, len, self.tree.nodes_gen(), self.scene.exiting()) {
+        let cap = self.tree.slot_cap();
+        if let Some(exiting) = self.tree.exit_mask.get(i, cap, self.tree.nodes_gen(), self.scene.exiting()) {
             return exiting;
         }
-        for _ in 0..len {
+        for _ in 0..self.tree.live_len() {
             let Some(node) = self.tree.get_node(i) else {
                 return false;
             };

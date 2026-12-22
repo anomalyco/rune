@@ -96,12 +96,7 @@ impl MotionState {
         f64::from(stack.pad_top) + rows + gaps + f64::from(stack.pad_bottom)
     }
 
-    /// Presented content extent of node `c` if it is a growth stack (points).
-    #[inline]
-    #[doc(hidden)] pub fn stack_extent(&self, nodes: &[Node], c: usize) -> Option<f64> {
-        self.stack_extent_node(&nodes[c])
-    }
-
+    /// Presented content extent of node `n` if it is a growth stack (points).
     #[inline]
     #[doc(hidden)] pub fn stack_extent_node(&self, n: &Node) -> Option<f64> {
         n.growth.as_ref()?;

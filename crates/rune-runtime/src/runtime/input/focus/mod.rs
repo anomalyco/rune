@@ -16,7 +16,6 @@ use crate::edit::Key;
 
 #[doc(hidden)] pub use keys::FocusKeyOutcome;
 #[doc(hidden)] pub use link_focus::ReportedLinkFocus;
-#[doc(hidden)] pub use query::is_menu_modal_node;
 
 /// Groups whose items stack vertically: only Up and Down move between them.
 const VERTICAL_ROLES: [&str; 4] = ["menu", "listbox", "list", "tree"];
@@ -362,7 +361,7 @@ fn is_window_caption(tree: &types::TreeState, n: &Node) -> bool {
 pub(super) fn node_in_subtree_tree(tree: &types::TreeState, candidate: usize, root: usize) -> bool {
     ancestor_indices(tree, Some(candidate)).any(|k| k == root)
 }
-/// Like [`is_menu_modal_node`], walking `SlotTopo` direct children when `input_indices` is fresh.
+/// Whether modal node `i` is a menu modal, walking `SlotTopo` direct children when `input_indices` is fresh.
 #[inline] pub(super) fn is_menu_modal_in(tree: &types::TreeState, i: usize) -> bool {
     let Some(node) = tree.get_node(i) else { return false };
     let role = node.role();

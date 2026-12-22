@@ -297,14 +297,6 @@ impl<'a> NodeGeom<'a> {
         self.target_of(&nodes[i], self.origin(i))
     }
 
-    /// Snapshot of `n`'s resolved `(local, inset)` as a `BoxLayout`.
-    #[inline]
-    #[doc(hidden)]
-    pub fn snapshot_box(self, nodes: &[Node], n: &Node) -> BoxLayout {
-        let r = self.local_of(nodes, n);
-        let inset = self.inset(n);
-        BoxLayout { x: r.x, y: r.y, w: r.w, h: r.h, inset }
-    }
 }
 
 /// Records an explicit parent-space `local` override on `n` (leaving `LayoutStore::boxes` raw).
@@ -325,13 +317,6 @@ pub fn set_local_override(overrides: &mut HashMap<NodeId, MRect>, n: &mut Node, 
 pub fn set_zero_target(n: &mut Node, origin: &mut [f32; 2]) {
     *origin = [0.0, 0.0];
     n.geom_flags.set(NodeGeomFlags::ZERO_TARGET, true);
-}
-
-/// Reconstructs node `i`'s root-space target `[x0, y0, x1, y1]` via `geom`.
-#[inline(always)]
-#[doc(hidden)]
-pub fn node_target(geom: NodeGeom<'_>, nodes: &[Node], i: usize) -> [f32; 4] {
-    geom.target(nodes, i)
 }
 
 /// Marks `n` as placed directly from `LayoutStore::boxes[n.taffy]` (optionally RTL-mirrored).
@@ -456,13 +441,18 @@ impl RuntimeCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn node_local(&self, i: usize) -> MRect {
-        self.geom().local(&self.tree.nodes, i)
+        self.node_local_of(self.tree.node(i))
     }
 
     #[inline(always)]
     #[doc(hidden)]
     pub fn node_local_of(&self, n: &Node) -> MRect {
-        self.geom().local_of(&self.tree.nodes, n)
+        let parent = if n.geom_flags.0 & NodeGeomFlags::RTL_MIRRORED_PARENT != 0 {
+            n.parent().and_then(|p| self.tree.get_node(p))
+        } else {
+            None
+        };
+        self.geom().local_with_parent(n, parent)
     }
 
     #[inline(always)]
@@ -492,7 +482,8 @@ impl RuntimeCore {
     #[inline(always)]
     #[doc(hidden)]
     pub fn node_target(&self, i: usize) -> [f32; 4] {
-        self.geom().target(&self.tree.nodes, i)
+        let g = self.geom();
+        g.target_of(self.tree.node(i), g.origin(i))
     }
 
     #[inline(always)]

@@ -67,16 +67,17 @@ impl RuntimeCore {
         if !self.tree.walk_nodes().any(|(_, n)| n.above.is_some()) {
             return None;
         }
-        let len = self.tree.live_len();
+        let cap = self.tree.slot_cap();
         let g = self.geom();
-        let mut rects: Vec<[f32; 4]> = (0..len).map(|i| g.target_of(self.tree.node(i), g.origin(i))).collect();
-        let mut modes = vec![TargetMode::Exact; len];
+        let mut rects: Vec<[f32; 4]> = (0..cap)
+            .map(|i| self.tree.get_node(i).map_or([0.0; 4], |n| g.target_of(n, g.origin(i))))
+            .collect();
+        let mut modes = vec![TargetMode::Exact; cap];
         let inset_win = self.anchor_window_bounds(false);
         let mut deferred: Vec<(usize, Option<usize>, Option<usize>)> = Vec::new();
         let mut deferred_roots: HashSet<usize> = HashSet::default();
         let mut span_y: Vec<usize> = Vec::new();
-        for i in 0..len {
-            let ni = self.tree.node(i);
+        for (i, ni) in self.tree.walk_nodes() {
             if ni.deferred_offscreen() {
                 continue;
             }

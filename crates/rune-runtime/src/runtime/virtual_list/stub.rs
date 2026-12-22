@@ -34,6 +34,12 @@ type VL = VirtualList;
 #[doc(hidden)] pub mod enclosing_growth {
     use super::{MotionState, Node, Tx, VL, types};
 
+    #[derive(Clone, Copy, Debug, Default)]
+    #[doc(hidden)] pub struct EnclosingGrowthProjection {
+        #[doc(hidden)] pub unsettled: bool,
+        #[doc(hidden)] pub dy: f64,
+    }
+
     #[derive(Clone, Copy)]
     pub enum TreeGrowthMode<'a> {
         Applied,
@@ -74,20 +80,49 @@ type VL = VirtualList;
         (0.0, false)
     }
 
-    pub fn has_unsettled_enclosing_growth_for_cert(
-        _: &[Node],
+    #[doc(hidden)] pub fn project_in_tree_state(
+        _: &types::TreeState,
         _: types::NodeGeom<'_>,
         _: usize,
         _: usize,
         _: &MotionState,
-    ) -> bool {
-        false
+        _: TreeGrowthMode<'_>,
+    ) -> EnclosingGrowthProjection {
+        EnclosingGrowthProjection::default()
+    }
+
+    #[doc(hidden)] pub fn at_in_tree_state(
+        _: &types::TreeState,
+        _: types::NodeGeom<'_>,
+        _: usize,
+        _: usize,
+        _: Option<&MotionState>,
+        _: &VL,
+        _: f64,
+        _: bool,
+        _: TreeGrowthMode<'_>,
+    ) -> (f64, bool) {
+        (0.0, false)
+    }
+
+    #[doc(hidden)] pub fn locate_in_tree_state(
+        _: &types::TreeState,
+        _: types::NodeGeom<'_>,
+        _: usize,
+        _: usize,
+        _: Option<&MotionState>,
+        _: &mut VL,
+        _: f64,
+        _: bool,
+        _: TreeGrowthMode<'_>,
+    ) -> (f64, bool) {
+        (0.0, false)
     }
 }
 
 #[doc(hidden)]
 pub mod window {
-    use super::{MotionState, Node, NodeIndex, VL};
+    use super::{MotionState, Node, NodeIndex, VL, types};
 
     #[inline]
     #[doc(hidden)]
@@ -95,6 +130,19 @@ pub mod window {
         _: &mut VL,
         _: Option<usize>,
         _: &[Node],
+        _: &NodeIndex,
+        _: Option<&MotionState>,
+        _: f64,
+        _: bool,
+    ) {
+    }
+
+    #[inline]
+    #[doc(hidden)]
+    pub fn extend_for_active_growth_tree(
+        _: &mut VL,
+        _: Option<usize>,
+        _: &types::TreeState,
         _: &NodeIndex,
         _: Option<&MotionState>,
         _: f64,

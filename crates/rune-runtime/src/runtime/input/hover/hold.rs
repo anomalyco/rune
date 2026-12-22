@@ -335,22 +335,8 @@ pub(super) fn anim_acts_at_target(anim: Anim) -> bool {
     }
 }
 
-/// Updates `dst` in place to hold `nodes[i].path` for each `i` in `indices`, reusing `String`
+/// Updates `dst` in place to hold `tree.node(i).path` for each `i` in `indices`, reusing `String`
 /// allocations across row-to-row hover transitions.
-#[inline]
-#[doc(hidden)] pub fn sync_within_paths(dst: &mut Vec<String>, nodes: &[Node], indices: &[usize]) {
-    for (s, &i) in dst.iter_mut().zip(indices) {
-        s.clear();
-        s.push_str(&nodes[i].path);
-    }
-    if indices.len() < dst.len() {
-        dst.truncate(indices.len());
-    } else {
-        dst.extend(indices[dst.len()..].iter().map(|&i| nodes[i].path.to_string()));
-    }
-}
-
-/// `TreeState` counterpart of [`sync_within_paths`].
 #[inline]
 #[doc(hidden)] pub fn sync_within_paths_tree(dst: &mut Vec<String>, tree: &types::TreeState, indices: &[usize]) {
     for (s, &i) in dst.iter_mut().zip(indices) {

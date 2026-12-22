@@ -153,16 +153,6 @@ fn apply_stack_slides(
 }
 
 #[inline]
-#[doc(hidden)] pub fn virtual_growth_origin_in(
-    nodes: &[Node],
-    motion: &tracks::MotionState,
-    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    i: usize,
-) -> f64 {
-    virtual_growth_origin_of(&nodes[i], motion, virtuals)
-}
-
-#[inline]
 #[doc(hidden)] pub fn virtual_growth_origin_tree(
     tree: &types::TreeState,
     motion: &tracks::MotionState,

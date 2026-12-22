@@ -247,7 +247,7 @@ fn frame_step_and_step_motion_cold_boundaries_stay_outlined() {
             &["fn open_urls(", "fn apply_history_urls("][..],
         ),
         ("motion/tracks/growth.rs", growth, &["fn step_growth_cold("][..]),
-        ("motion/tracks/loops.rs", loops, &["fn step_loops_into_scene_cold("][..]),
+        ("motion/tracks/loops.rs", loops, &["fn step_loops_into_scene_tree_cold("][..]),
         (
             "motion/props.rs",
             props,

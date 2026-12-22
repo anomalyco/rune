@@ -541,13 +541,16 @@ impl RuntimeCore {
                     }
                     self.finish_keyed_matches(scratch, &mut paths);
                 } else {
-                    let count = if order.is_empty() { n } else { order.len() };
                     scratch.leaves.clear();
-                    for rev in (0..count).rev() {
-                        let i = if order.is_empty() { rev } else { order[rev] as usize };
+                    let mut visit = |i: usize| {
                         if self.tree.node(i).key.is_some() && self.node_visually_contains(i, x, y) {
                             self.push_hover_leaf_index(&mut scratch.leaves, i);
                         }
+                    };
+                    if order.is_empty() {
+                        for (i, _) in self.tree.walk_nodes_rev() { visit(i); }
+                    } else {
+                        for &i in order.iter().rev() { visit(i as usize); }
                     }
                     paths.extend(scratch.leaves.drain(..).map(|j| self.tree.node(j).path.to_string()));
                 }

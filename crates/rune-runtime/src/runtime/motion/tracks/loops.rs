@@ -280,22 +280,6 @@ impl MotionState {
     /// sequence or rotation loop writes nothing, and commit springs the element home. A channel a
     /// live binding owns (`El::live_offset`, `El::live_rotation`) is left alone.
     #[inline]
-    #[doc(hidden)] pub fn step_loops_into_scene(
-        &self,
-        nodes: &[Node],
-        geom: types::NodeGeom<'_>,
-        node_index: &NodeIndex,
-        scene: &mut Scene,
-        reduced_motion: bool,
-    ) {
-        if self.loops.is_empty() {
-            return;
-        }
-        self.step_loops_into_scene_cold(nodes, geom, node_index, scene, reduced_motion);
-    }
-
-    /// [`Self::step_loops_into_scene`] backed by `TreeState` slot helpers.
-    #[inline]
     #[doc(hidden)] pub fn step_loops_into_scene_tree(
         &self,
         tree: &types::TreeState,
@@ -307,19 +291,6 @@ impl MotionState {
             return;
         }
         self.step_loops_into_scene_tree_cold(tree, geom, scene, reduced_motion);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn step_loops_into_scene_cold(
-        &self,
-        nodes: &[Node],
-        geom: types::NodeGeom<'_>,
-        node_index: &NodeIndex,
-        scene: &mut Scene,
-        reduced_motion: bool,
-    ) {
-        self.step_loops_into_scene_with(geom, scene, reduced_motion, |id| node_index.get(id).map(|&i| &nodes[i]));
     }
 
     #[cold]

@@ -364,7 +364,7 @@ pub mod runtime {
         #[path = "."]
         pub mod hover {
             #[allow(unused_imports)]
-            use self::hold::{Within, set_opt_path, sync_within_paths};
+            use self::hold::{Within, set_opt_path};
             #[allow(unused_imports)]
             use super::*;
             #[allow(unused_imports)]

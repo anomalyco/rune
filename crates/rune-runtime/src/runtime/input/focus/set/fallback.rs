@@ -296,6 +296,132 @@ impl RuntimeCore {
         }
         None
     }
+
+    /// `TreeState` counterpart of [`Self::fallback_in_new`].
+    #[doc(hidden)] pub fn fallback_in_new_tree(
+        &self,
+        gone: &str,
+        tree: &types::TreeState,
+        new_geom: types::NodeGeom<'_>,
+    ) -> Option<String> {
+        if self.has_window_modal()
+            || self
+                .tree
+                .path_ids
+                .get(gone)
+                .and_then(|&id| self.tree.slot_of_id(id))
+                .is_some_and(|old_idx| self.modal_containing(old_idx).is_some())
+            || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
+                scope.layers.iter().any(|l| {
+                    self.tree
+                        .get_node(l.index)
+                        .is_some_and(|n| self.path_in_modal(l.index, &n.path, gone))
+                })
+            })
+        {
+            return None;
+        }
+        let can = |j: usize| {
+            self.locally_focusable(tree.node(j))
+                && node_sized_tree(tree, new_geom, j)
+                && node_visible_tree(tree, j)
+                && !ancestor_disabled_tree(tree, j)
+        };
+        let path_inside = |m: usize, prefix: &str| {
+            let path = tree.node(m).path.as_str();
+            path.len() > prefix.len()
+                && path.starts_with(prefix)
+                && path.as_bytes()[prefix.len()] == b'/'
+        };
+        let collect_descendants = |root: usize, prefix: &str| -> Vec<usize> {
+            if tree.topo_is_synced() {
+                tree.walk_preorder(root).skip(1).filter(|&m| path_inside(m, prefix)).collect()
+            } else {
+                tree.walk_nodes()
+                    .skip_while(|&(m, _)| m <= root)
+                    .take_while(|&(m, _)| path_inside(m, prefix))
+                    .map(|(m, _)| m)
+                    .collect()
+            }
+        };
+        if let Some(at) = tree.find_path(gone, |_| true) {
+            if self.locally_focusable(tree.node(at)) && !ancestor_disabled_tree(tree, at) {
+                return None;
+            }
+            let mut scopes: Vec<(usize, Vec<usize>)> = Vec::new();
+            let mut p = gone;
+            while let Some(k) = p.rfind('/') {
+                p = &p[..k];
+                let Some(c) = tree.find_path(p, |_| true) else {
+                    continue;
+                };
+                scopes.push((c, collect_descendants(c, p)));
+            }
+            let tab_stop = |j: usize| {
+                let Some(node) = tree.get_node(j) else { return false };
+                if node.focus.order < 0 {
+                    return false;
+                }
+                if node.focus.group_opt_out {
+                    return true;
+                }
+                for i in ancestor_indices(tree, node.parent()) {
+                    let an = tree.node(i);
+                    if an.focus.group {
+                        return false;
+                    }
+                    if self.takes_focus(an) {
+                        return true;
+                    }
+                }
+                true
+            };
+            let home = ancestor_indices(tree, tree.parent_of(at)).find(|&i| tree.node(i).focus.group);
+            let web_focus = self.commit.defaults.web_focus;
+            let any = |m: usize| can(m).then_some(m);
+            let item = |m: usize| {
+                (can(m)
+                    && home.is_some()
+                    && super::super::query::node_focus_group_tree(tree, m, web_focus) == home)
+                    .then_some(m)
+            };
+            let tab = |m: usize| (can(m) && tab_stop(m)).then_some(m);
+            let pass = |ok: &dyn Fn(usize) -> Option<usize>| {
+                scopes.iter().find_map(|(s, members)| {
+                    let (after, before) = match members.iter().position(|&m| m == at) {
+                        Some(idx) => (&members[idx + 1..], &members[..idx]),
+                        None => (members.as_slice(), &[][..]),
+                    };
+                    after
+                        .iter()
+                        .copied()
+                        .find_map(ok)
+                        .or_else(|| before.iter().rev().copied().find_map(ok))
+                        .or_else(|| ok(*s))
+                })
+            };
+            let picked = pass(&item).or_else(|| {
+                if tab_stop(at) {
+                    pass(&tab).or_else(|| pass(&any))
+                } else {
+                    pass(&any)
+                }
+            });
+            return picked.map(|m| tree.node(m).path.to_string());
+        }
+        let mut p = gone;
+        while let Some(k) = p.rfind('/') {
+            p = &p[..k];
+            let Some(j) = tree.find_path(p, |_| true) else {
+                continue;
+            };
+            return std::iter::once(j)
+                .chain(collect_descendants(j, p))
+                .find(|&m| can(m))
+                .map(|m| tree.node(m).path.to_string());
+        }
+        None
+    }
 }
 
 #[cfg(test)]

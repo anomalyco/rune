@@ -48,6 +48,53 @@ pub fn extend_for_active_growth(
     offset: f64,
     pinned: bool,
 ) {
+    extend_for_active_growth_with(
+        v,
+        list,
+        |i| nodes.get(i),
+        |id| nodes.iter().find(|n| n.id == *id),
+        node_index,
+        motion,
+        offset,
+        pinned,
+    );
+}
+
+/// `TreeState` counterpart of [`extend_for_active_growth`].
+#[inline]
+#[doc(hidden)]
+pub fn extend_for_active_growth_tree(
+    v: &mut crate::el::virtual_list::VirtualList,
+    list: Option<usize>,
+    tree: &types::TreeState,
+    node_index: &NodeIndex,
+    motion: Option<&tracks::MotionState>,
+    offset: f64,
+    pinned: bool,
+) {
+    extend_for_active_growth_with(
+        v,
+        list,
+        |i| tree.get_node(i),
+        |id| tree.walk_nodes().find_map(|(_, n)| (n.id == *id).then_some(n)),
+        node_index,
+        motion,
+        offset,
+        pinned,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn extend_for_active_growth_with<'a>(
+    v: &mut crate::el::virtual_list::VirtualList,
+    list: Option<usize>,
+    get_node: impl Fn(usize) -> Option<&'a Node>,
+    find_by_id: impl Fn(&NodeId) -> Option<&'a Node>,
+    node_index: &NodeIndex,
+    motion: Option<&tracks::MotionState>,
+    offset: f64,
+    pinned: bool,
+) {
     let rows = v.row_count();
     let (start, end) = (v.range.start, v.range.end);
     if pinned
@@ -65,20 +112,20 @@ pub fn extend_for_active_growth(
         return;
     };
     let Some(stack) = list
-        .and_then(|li| nodes.get(li))
+        .and_then(|li| get_node(li))
         .and_then(|n| motion.stacks.get(&n.id))
         .filter(|s| s.moving || s.growing || !s.nested_deficits.is_empty())
     else {
         return;
     };
     // `node_index` can describe a provisional retried pass after `recycle_pass()`, so fall back to
-    // scanning committed `nodes` by `NodeId` when the indexed slot misses.
+    // scanning committed nodes by `NodeId` when the indexed slot misses.
     let committed_node = |id: &NodeId| {
         node_index
             .get(id)
-            .and_then(|&ri| nodes.get(ri))
+            .and_then(|&ri| get_node(ri))
             .filter(|n| n.id == *id)
-            .or_else(|| nodes.iter().find(|n| n.id == *id))
+            .or_else(|| find_by_id(id))
     };
     let presented_h = |id: &NodeId| {
         let g = motion.grows.get(id)?;
@@ -157,7 +204,7 @@ impl types::TreeState {
         if virtuals.is_empty() { return; }
         let drawn = &paint.drawn;
         // The last frame's rects describe these nodes only until a commit replaces them.
-        let fresh = self.is_built() && drawn.len() == self.live_len();
+        let fresh = self.is_built() && drawn.len() == self.slot_cap();
         for (path, v) in virtuals.iter_mut() {
             if let Some(list) = self.index_of_path(path) && self.node(list).hidden() { continue; }
             if let Some(view) = self.index_of_path(&v.scroll_path) && self.node(view).hidden() { continue; }
