@@ -214,8 +214,8 @@ fn hidden_tab_fallback_clears_suppressed_armed_raf_so_new_wait_until_timer_wakes
 
     // Startup armed rAF, then browser suppressed rAF while hidden/occluded flags had not landed.
     let mut raf = WebRafState::default();
-    let _ = step_web_raf(&mut raf, WebRafEvent::RequestRedraw);
-    assert_eq!(raf.phase, WebRafPhase::Armed);
+    let _ = step_web_raf(&mut raf, WebRafEvent::RequestRedraw { now });
+    assert_eq!(raf.phase, WebRafPhase::Armed { since: now });
     assert_eq!(
         plan_canvas_wake_with_cap(raf, false, false, Some(1.25), None, None, None, None, 1.0, 1.0),
         CanvasWakeAction::WaitOnly,

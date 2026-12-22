@@ -13,9 +13,9 @@ fn continuous_raf_suppresses_wait_until_and_arms_once_on_idle_settle() {
     assert!(!state.is_armed());
 
     // Requesting a redraw transitions Idle -> Armed and emits RequestRedraw.
-    let effects = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
+    let effects = step_web_raf(&mut state, WebRafEvent::RequestRedraw { now: crate::time::now() });
     assert_eq!(effects, Effects::one(WebRafEffect::RequestRedraw));
-    assert_eq!(state.phase, WebRafPhase::Armed);
+    assert!(matches!(state.phase, WebRafPhase::Armed { .. }));
     assert!(state.is_armed());
     assert!(!state.is_idle());
 
@@ -26,9 +26,9 @@ fn continuous_raf_suppresses_wait_until_and_arms_once_on_idle_settle() {
         // rAF arrives -> Idle; frame settles and requests next rAF -> Armed.
         assert!(step_web_raf(&mut state, WebRafEvent::RedrawDelivered).is_empty());
         assert_eq!(state.phase, WebRafPhase::Idle);
-        let req = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
+        let req = step_web_raf(&mut state, WebRafEvent::RequestRedraw { now: crate::time::now() });
         assert_eq!(req, Effects::one(WebRafEffect::RequestRedraw));
-        assert_eq!(state.phase, WebRafPhase::Armed);
+        assert!(matches!(state.phase, WebRafPhase::Armed { .. }));
 
         assert_eq!(
             plan_canvas_wake(state, false, false, Some(elapsed + 0.008), elapsed, elapsed),
@@ -66,8 +66,8 @@ fn continuous_raf_suppresses_wait_until_and_arms_once_on_idle_settle() {
 #[test]
 fn hidden_suspended_and_occluded_tabs_never_suppress_wait_until_timers() {
     let mut state = idle_state();
-    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
-    assert_eq!(state.phase, WebRafPhase::Armed);
+    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw { now: crate::time::now() });
+    assert!(matches!(state.phase, WebRafPhase::Armed { .. }));
 
     let frame_floor = crate::window::TIMER_FRAME.as_secs_f64();
 
@@ -112,7 +112,7 @@ fn hidden_suspended_and_occluded_tabs_never_suppress_wait_until_timers() {
     );
 
     // RequestRedraw while Occluded forwards the redraw request without leaving Occluded.
-    let req = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
+    let req = step_web_raf(&mut state, WebRafEvent::RequestRedraw { now: crate::time::now() });
     assert_eq!(req, Effects::one(WebRafEffect::RequestRedraw));
     assert_eq!(state.phase, WebRafPhase::Occluded { dirty: false });
 
@@ -126,8 +126,8 @@ fn hidden_suspended_and_occluded_tabs_never_suppress_wait_until_timers() {
     );
 
     // Reset returns any state cleanly to Idle.
-    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
-    assert_eq!(state.phase, WebRafPhase::Armed);
+    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw { now: crate::time::now() });
+    assert!(matches!(state.phase, WebRafPhase::Armed { .. }));
     assert!(step_web_raf(&mut state, WebRafEvent::Reset).is_empty());
     assert_eq!(state, WebRafState::default());
 }
@@ -152,7 +152,7 @@ fn hidden_or_occluded_startup_initializes_occluded_and_never_deadlocks_wait() {
     // initial RequestRedraw, so ControlFlow::WaitUntil still arms for background timers.
     let mut hidden_start = initial_web_raf_state(false, true);
     assert_eq!(
-        step_web_raf(&mut hidden_start, WebRafEvent::RequestRedraw),
+        step_web_raf(&mut hidden_start, WebRafEvent::RequestRedraw { now: crate::time::now() }),
         Effects::one(WebRafEffect::RequestRedraw)
     );
     assert_eq!(hidden_start.phase, WebRafPhase::Occluded { dirty: false });
@@ -163,7 +163,7 @@ fn hidden_or_occluded_startup_initializes_occluded_and_never_deadlocks_wait() {
     );
 
     let mut offscreen_start = initial_web_raf_state(true, false);
-    let _ = step_web_raf(&mut offscreen_start, WebRafEvent::RequestRedraw);
+    let _ = step_web_raf(&mut offscreen_start, WebRafEvent::RequestRedraw { now: crate::time::now() });
     assert_eq!(offscreen_start.phase, WebRafPhase::Occluded { dirty: false });
     assert!(web_timer_wake_covered(offscreen_start, false, false));
     assert_eq!(
@@ -175,10 +175,10 @@ fn hidden_or_occluded_startup_initializes_occluded_and_never_deadlocks_wait() {
 #[test]
 fn multi_island_deadlines_are_never_starved_by_primary_armed_raf() {
     let mut primary = idle_state();
-    let _ = step_web_raf(&mut primary, WebRafEvent::RequestRedraw);
+    let _ = step_web_raf(&mut primary, WebRafEvent::RequestRedraw { now: crate::time::now() });
     let island_idle = idle_state();
     let mut island_active = idle_state();
-    let _ = step_web_raf(&mut island_active, WebRafEvent::RequestRedraw);
+    let _ = step_web_raf(&mut island_active, WebRafEvent::RequestRedraw { now: crate::time::now() });
 
     // Primary is in continuous 120 Hz rAF (WaitOnly), while sibling island is idle with a timer
     // at t = 1.25s: merging actions still preserves the island's WaitUntil deadline!
@@ -214,8 +214,8 @@ fn occluded_canvas_app_wake_runs_covered_while_visible_and_triggers_catch_up_red
         "visible, unoccluded, non-suspended idle canvas should request rAF redraw"
     );
 
-    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw);
-    assert_eq!(state.phase, WebRafPhase::Armed);
+    let _ = step_web_raf(&mut state, WebRafEvent::RequestRedraw { now: crate::time::now() });
+    assert!(matches!(state.phase, WebRafPhase::Armed { .. }));
     assert!(!web_canvas_wake_covered(state, false, false));
 
     // Offscreen / occluded canvas while document is still visible (!hidden) and non-suspended:
@@ -260,7 +260,7 @@ fn occluded_canvas_app_wake_runs_covered_while_visible_and_triggers_catch_up_red
 
     // Hidden or suspended canvases always deliver wakes via covered_wake().
     let armed = WebRafState {
-        phase: WebRafPhase::Armed,
+        phase: WebRafPhase::Armed { since: crate::time::now() },
         ..WebRafState::default()
     };
     assert!(web_canvas_wake_covered(idle_state(), true, false));
@@ -285,7 +285,7 @@ fn frame_cap_defers_unsteered_web_redraws_and_lifts_on_input_or_focus() {
         request_web_redraw_capped(&mut raf, &mut cap, t0),
         Effects::one(WebRafEffect::RequestRedraw),
     );
-    assert_eq!(raf.phase, WebRafPhase::Armed);
+    assert!(matches!(raf.phase, WebRafPhase::Armed { .. }));
 
     // Frame presents at t0 + 4 ms; 8 ms later (120 Hz) another unsteered frame is deferred under 60 Hz cap.
     let _ = step_web_raf(&mut raf, WebRafEvent::RedrawDelivered);
@@ -326,7 +326,7 @@ fn frame_cap_defers_unsteered_web_redraws_and_lifts_on_input_or_focus() {
         request_web_redraw_capped(&mut raf, &mut cap, t_early),
         Effects::one(WebRafEffect::RequestRedraw),
     );
-    assert_eq!(raf.phase, WebRafPhase::Armed);
+    assert!(matches!(raf.phase, WebRafPhase::Armed { .. }));
 }
 
 #[test]
@@ -617,7 +617,7 @@ fn sustained_covered_wake_bursts_fire_30s_trim_unused_without_waking_raf() {
     // Hidden tab (`hidden = true` even while phase is Idle/Armed) also schedules the earlier of
     // runtime_deadline and covered_trim_deadline via WaitUntil without waking rAF.
     let mut hidden_raf = idle_state();
-    let _ = step_web_raf(&mut hidden_raf, WebRafEvent::RequestRedraw);
+    let _ = step_web_raf(&mut hidden_raf, WebRafEvent::RequestRedraw { now: crate::time::now() });
     assert!(step_covered_trim(&mut hidden_raf.covered_trim, CoveredTrimEvent::CoveredWake { now: t0 }).is_empty());
     assert_eq!(
         plan_canvas_wake_with_cap(hidden_raf, true, false, Some(60.0), None, None, Some(30.0), None, 1.0, 1.0),
@@ -676,10 +676,10 @@ fn occluded_false_while_hidden_or_suspended_defers_reveal_until_fully_visible() 
         CanvasWakeAction::RequestRedraw,
     );
     assert_eq!(
-        step_web_raf(&mut raf, WebRafEvent::RequestRedraw),
+        step_web_raf(&mut raf, WebRafEvent::RequestRedraw { now: crate::time::now() }),
         Effects::one(WebRafEffect::RequestRedraw),
     );
-    assert_eq!(raf.phase, WebRafPhase::Armed);
+    assert!(matches!(raf.phase, WebRafPhase::Armed { .. }));
 }
 
 #[test]
@@ -967,7 +967,7 @@ fn about_to_wait_skips_same_turn_rest_woke_with_zero_rest_after_then_fires_next_
     // a later drawless timer `Woke` transition to `Idle`.
     let t1 = t0 + Duration::from_secs(2);
     assert!(step_after_draw(&mut raf, &mut rest_state, t1).is_empty());
-    assert_eq!(step_web_raf(&mut raf, WebRafEvent::RequestRedraw), Effects::one(WebRafEffect::RequestRedraw));
+    assert_eq!(step_web_raf(&mut raf, WebRafEvent::RequestRedraw { now: crate::time::now() }), Effects::one(WebRafEffect::RequestRedraw));
     assert!(trailing_wake(&mut raf, &mut rest_state, t1).is_empty());
     assert_eq!(rest_state.wake_deadline(true, false, t1), None);
     assert_eq!(plan(raf, None, 3.0), CanvasWakeAction::WaitOnly);
