@@ -6,7 +6,6 @@
 
 use rune_core::HashMap;
 use std::hash::Hasher;
-use std::sync::OnceLock;
 
 pub use crate::ResidentTileEntry;
 use crate::{
@@ -16,6 +15,11 @@ use crate::{
 };
 
 mod cull;
+mod rgba;
+
+#[doc(hidden)]
+pub use cull::SubtreeTileCuller;
+pub use rgba::{premul_to_straight_rgba, straight_alpha};
 
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a custom element
 /// shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
@@ -190,6 +194,13 @@ impl<S: Clone> SubtreeCapture<S> {
     #[doc(hidden)]
     pub fn shifted_tile(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
         cull::shifted_tile(self, x, y, width, height)
+    }
+
+    /// Builds a reusable [`SubtreeTileCuller`] that precomputes sidecar sort order and
+    /// 64-instance block summaries once for repeated [`SubtreeTileCuller::shifted_tile`] calls.
+    #[doc(hidden)]
+    pub fn tile_culler(&self) -> SubtreeTileCuller<'_, S> {
+        cull::tile_culler(self)
     }
 }
 
@@ -671,170 +682,4 @@ pub fn is_unit_aligned_image(inst: &Instance) -> bool {
 pub fn is_promotable_unit_image(inst: &Instance) -> bool {
     is_unit_aligned_image(inst)
         && (((inst.params[2] + 0.5) as u32) & shader_consts::IMAGE_FLAG_NEAREST) == 0
-}
-
-// Heap-allocated 254x256 (63.5 KiB) table for `1 <= alpha <= 254` (full 256 columns because
-// sRGB-encoded premultiplied bytes can exceed `alpha`), avoiding a 63.5 KiB stack frame.
-#[cold]
-#[inline(never)]
-fn srgb_unpremul_lut() -> &'static [[u8; 256]] {
-    static LUT: OnceLock<Box<[[u8; 256]]>> = OnceLock::new();
-    LUT.get_or_init(|| {
-        let decode: [f32; 256] =
-            std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0));
-        let mut rows = vec![[0u8; 256]; 254];
-        for (idx, row) in rows.iter_mut().enumerate() {
-            let alpha = f32::from((idx + 1) as u8) / 255.0;
-            for (c, out) in row.iter_mut().enumerate() {
-                let linear = decode[c] / alpha;
-                *out =
-                    (rune_core::color::srgb_encode(linear.clamp(0.0, 1.0)) * 255.0).round() as u8;
-            }
-        }
-        rows.into_boxed_slice()
-    })
-}
-
-fn srgb_unpremul_in_place<const BGRA: bool>(pixels: &mut [u8]) {
-    let mut lut: Option<&'static [[u8; 256]]> = None;
-    for p in pixels.as_chunks_mut::<4>().0 {
-        match p[3] {
-            0 => p[..3].fill(0),
-            255 if BGRA => p.swap(0, 2),
-            255 => {}
-            a => {
-                let table = *lut.get_or_insert_with(srgb_unpremul_lut);
-                let row = &table[usize::from(a - 1)];
-                let (r, b) = if BGRA { (p[2], p[0]) } else { (p[0], p[2]) };
-                p[0] = row[usize::from(r)];
-                p[1] = row[usize::from(p[1])];
-                p[2] = row[usize::from(b)];
-            }
-        }
-    }
-}
-
-fn linear_unpremul_in_place<const BGRA: bool>(pixels: &mut [u8]) {
-    for p in pixels.as_chunks_mut::<4>().0 {
-        match p[3] {
-            0 => p[..3].fill(0),
-            255 if BGRA => p.swap(0, 2),
-            255 => {}
-            a => {
-                let au = u32::from(a);
-                let half = au / 2;
-                let (r, b) = if BGRA { (p[2], p[0]) } else { (p[0], p[2]) };
-                p[0] = ((u32::from(r) * 255 + half) / au).min(255) as u8;
-                p[1] = ((u32::from(p[1]) * 255 + half) / au).min(255) as u8;
-                p[2] = ((u32::from(b) * 255 + half) / au).min(255) as u8;
-            }
-        }
-    }
-}
-
-/// Un-premultiplies `*Srgb` target RGBA8 pixels in linear light into straight sRGB bytes.
-pub fn straight_alpha(pixels: &mut [u8]) {
-    srgb_unpremul_in_place::<false>(pixels);
-}
-
-/// Converts premultiplied RGBA8/BGRA8 target pixels in place into straight-alpha sRGB RGBA8
-/// pixels suitable for `Pixels::set`.
-pub fn premul_to_straight_rgba(pixels: &mut [u8], bgra: bool, srgb_target: bool) {
-    match (bgra, srgb_target) {
-        (false, true) => srgb_unpremul_in_place::<false>(pixels),
-        (true, true) => srgb_unpremul_in_place::<true>(pixels),
-        (false, false) => linear_unpremul_in_place::<false>(pixels),
-        (true, false) => linear_unpremul_in_place::<true>(pixels),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{premul_to_straight_rgba, straight_alpha};
-
-    fn ref_srgb(decode: &[f32; 256], c: u8, a: u8) -> u8 {
-        let alpha = f32::from(a) / 255.0;
-        if alpha == 0.0 {
-            0
-        } else if alpha < 1.0 {
-            let linear = decode[usize::from(c)] / alpha;
-            (rune_core::color::srgb_encode(linear.clamp(0.0, 1.0)) * 255.0).round() as u8
-        } else {
-            c
-        }
-    }
-
-    #[test]
-    fn straight_alpha_lut_matches_scalar_for_all_byte_pairs() {
-        let decode: [f32; 256] =
-            std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0));
-        for a in 0u8..=255 {
-            for c in 0u8..=255 {
-                let g = c.wrapping_add(85);
-                let b = c.wrapping_add(170);
-                let mut px = [c, g, b, a];
-                straight_alpha(&mut px);
-                assert_eq!(
-                    px,
-                    [ref_srgb(&decode, c, a), ref_srgb(&decode, g, a), ref_srgb(&decode, b, a), a],
-                    "mismatch for c={c}, a={a}"
-                );
-            }
-        }
-        // Explicit `c > a` clamp, `a == 0` zeroing, `a == 255` passthrough, and empty/short slices.
-        let mut edge = [188, 255, 0, 128, 255, 128, 64, 0, 12, 34, 56, 255, 0xAA, 0xBB];
-        straight_alpha(&mut edge);
-        assert_eq!(edge, [255, 255, 0, 128, 0, 0, 0, 0, 12, 34, 56, 255, 0xAA, 0xBB]);
-        let mut empty: [u8; 0] = [];
-        straight_alpha(&mut empty);
-    }
-
-    #[test]
-    fn premul_to_straight_rgba_matches_reference_all_modes() {
-        let decode: [f32; 256] =
-            std::array::from_fn(|c| rune_core::color::srgb_decode(c as f32 / 255.0));
-        const SAMPLES: &[u8] = &[
-            17, 99, 240, 0,   // fully transparent
-            0, 1, 255, 1,     // minimum nonzero alpha with c > a clamp
-            188, 64, 12, 128, // mid alpha with sRGB c > a clamp and asymmetric RGB
-            250, 128, 3, 254, // near-opaque alpha
-            12, 34, 56, 255,  // fully opaque
-        ];
-        const TAIL: &[u8] = &[0xDE, 0xAD, 0xBE];
-
-        for bgra in [false, true] {
-            for srgb_target in [false, true] {
-                let mut empty: [u8; 0] = [];
-                premul_to_straight_rgba(&mut empty, bgra, srgb_target);
-                for tail_len in 0..=TAIL.len() {
-                    let mut actual = SAMPLES.to_vec();
-                    actual.extend_from_slice(&TAIL[..tail_len]);
-                    let mut expected = actual.clone();
-                    for p in expected.as_chunks_mut::<4>().0 {
-                        if bgra {
-                            p.swap(0, 2);
-                        }
-                        let a = p[3];
-                        if srgb_target {
-                            for c in &mut p[..3] {
-                                *c = ref_srgb(&decode, *c, a);
-                            }
-                        } else if a == 0 {
-                            p[..3].fill(0);
-                        } else if a != 255 {
-                            for c in &mut p[..3] {
-                                *c = ((u32::from(*c) * 255 + u32::from(a) / 2) / u32::from(a))
-                                    .min(255) as u8;
-                            }
-                        }
-                    }
-                    premul_to_straight_rgba(&mut actual, bgra, srgb_target);
-                    assert_eq!(
-                        actual, expected,
-                        "mismatch for bgra={bgra}, srgb_target={srgb_target}, tail_len={tail_len}"
-                    );
-                }
-            }
-        }
-    }
 }
