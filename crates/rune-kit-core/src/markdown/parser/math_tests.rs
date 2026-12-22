@@ -270,10 +270,9 @@ fn many_code_spans_and_long_lines_keep_their_math() {
     }
     let expected: Vec<String> = (0..1000).map(|k| format!("\\(a_{k}\\)")).collect();
     assert_eq!(maths(&many), expected);
-    // A line of `\(` that never closes, a line where only a later one closes, then a closed one.
-    // (A paragraph's text starts after an escape's backslash, so its first `\(` opens nothing.)
+    // A line of `\(` that never closes, a paragraph opening with `\(` before an empty `\( \)`, then a closed one.
     let src = format!("{}\n\n\\( \\( b \\) and \\( \\)\n\nthen \\(x\\) here", "\\( ".repeat(1000));
-    assert_eq!(maths(&src), ["\\( b \\)", "\\(x\\)"]);
+    assert_eq!(maths(&src), ["\\( \\( b \\)", "\\(x\\)"]);
 }
 
 #[test]
@@ -968,4 +967,28 @@ fn inline_math_is_opaque_to_emphasis_strong_and_strikethrough() {
         "{:?}",
         normal.spans
     );
+}
+
+#[test]
+fn leading_inline_paren_math_in_blocks_and_escape_parity() {
+    for src in [
+        r"see \(x\)", r"\(x\)", r"\(x\) starts", "# \\(x\\)\n", "- \\(x\\)\n", "- [ ] \\(x\\)\n",
+        "- intro\n\n  \\(x\\)\n", "> \\(x\\)\n", r"**\(x\)**", r"[\(x\)](https://example.com)",
+        r"\\\(x\)", r"\\\(x\) starts", r"**bold**\\\(x\)",
+    ] {
+        assert_eq!(maths(src), [r"\(x\)"], "{src:?}");
+        assert!(display(src).is_empty(), "display({src:?}): {:?}", display(src));
+    }
+    assert_eq!(maths("| \\(a\\) | b |\n|---|---|\n| \\(x\\) | \\(y\\) |\n"), [r"\(a\)", r"\(x\)", r"\(y\)"]);
+    assert_eq!(maths("| \\(x\\) | \\(y\\) |"), [r"\(x\)", r"\(y\)"]);
+    assert_eq!(maths(r"\(a^*\) and \(b^*\)"), [r"\(a^*\)", r"\(b^*\)"]);
+    assert_eq!(maths(r"\( \) and \(b\)"), [r"\(b\)"]);
+    let p = para(r"\(x\) starts");
+    assert_eq!((p.text.as_str(), &p.spans[..]), (r"\(x\) starts", &[(0, 5, Style::Math)][..]));
+    assert_eq!(streamed(r"\(x\) starts"), [r"\(x\)"]);
+    assert_eq!(maths_in(&crate::markdown::cache::stream_cached(r"\(x\) starts").0), [r"\(x\)"]);
+    for literal in [r"\\(x\)", r"\\(x\) starts", r"\\\\(x\)", r"**bold**\\(x\)", r"\(x", r"\(\)", r"\(   \)"] {
+        assert!(maths(literal).is_empty(), "literal {literal:?}: {:?}", maths(literal));
+    }
+    assert_eq!(para(r"\\(x\)").text, r"\(x)");
 }
