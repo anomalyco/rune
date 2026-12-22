@@ -54,9 +54,11 @@ struct CachedDocSnapshot {
 impl CachedDocSnapshot {
     fn span_bytes(&self) -> usize {
         if self.spans.is_color_shared() {
-            self.spans.len().saturating_mul(size_of::<ColorSpan>())
+            let cap = self.spans.as_color_shared_vec().map_or_else(|| self.spans.len(), |r| r.capacity());
+            cap.saturating_mul(size_of::<ColorSpan>())
         } else {
-            self.spans.len().saturating_mul(size_of::<Span>())
+            let cap = self.spans.as_certified_rc().map_or_else(|| self.spans.len(), |r| r.capacity());
+            cap.saturating_mul(size_of::<Span>())
         }
     }
 }

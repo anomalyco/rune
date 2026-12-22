@@ -1,7 +1,7 @@
 use std::rc::Rc;
 
 use rune::text::reset_span_proof_stats;
-use rune::{Color, ColorSpan, SharedSpans, TextEdit};
+use rune::{Color, ColorSpan, SharedSpans, Span, TextEdit};
 
 use super::super::session_cache::{
     editor_syntax_cache_stats, editor_syntax_splice_buf_bytes, resolve_editor_spans, rest_editor_syntax_cache,
@@ -13,7 +13,7 @@ use super::{
 use crate::syntax::{Highlight, SYNTAX_GAUGE, Syntax, SyntaxSession, SyntaxTheme};
 
 #[test]
-fn splice_buf_reuses_scratch_without_retaining_doc_color() {
+fn splice_buf_reuses_scratch_across_in_place_and_cow() {
     let theme = SyntaxTheme::neutral(true);
     let src = "let alpha = 1;\nlet beta = 2;\n";
     let mut session = SyntaxSession::new(Some("rust"), src);
@@ -340,7 +340,17 @@ fn cow_splice_matches_fresh_collect_across_edges() {
 }
 
 #[test]
-fn cow_splice_retains_zero_duplicate_doc_color_in_syntax_gauge() {
+fn cow_splice_tracks_span_capacity_without_retaining_duplicate_buffer() {
+    fn resolve_settled(edit: &TextEdit, theme: &SyntaxTheme) -> SharedSpans {
+        for _ in 0..64 {
+            let (spans, pending) = resolve_editor_spans(edit, "rust", theme, 0);
+            if pending.is_none() {
+                return spans;
+            }
+        }
+        panic!("incremental highlighting did not settle");
+    }
+
     std::thread::spawn(|| {
         rest_editor_syntax_cache();
         let theme = SyntaxTheme::neutral(true);
@@ -348,43 +358,84 @@ fn cow_splice_retains_zero_duplicate_doc_color_in_syntax_gauge() {
         for i in 0..600 {
             src.push_str(&format!("fn item_{i}(x: usize) -> usize {{ x + {i} }}\n"));
         }
-        let resolve = |edit: &TextEdit| {
-            for _ in 0..64 {
-                let (spans, pending) = resolve_editor_spans(edit, "rust", &theme, 0);
-                if pending.is_none() {
-                    return spans;
-                }
-            }
-            panic!("incremental highlighting did not settle");
-        };
 
         let mut edit = TextEdit::new(&src);
-        let held = resolve(&edit);
-        assert!(Rc::strong_count(held.as_color_shared_vec().expect("ColorSharedVec")) >= 2);
+        let held = resolve_settled(&edit, &theme);
+        let held_rc = held.as_color_shared_vec().expect("ColorSharedVec");
+        assert!(Rc::strong_count(held_rc) >= 2);
 
         let r = edit.line_range(0);
         edit.set_caret(r.start + 4);
         edit.insert("x");
-        let spans_v1 = resolve(&edit);
+        let spans_v1 = resolve_settled(&edit, &theme);
         assert!(!spans_v1.ptr_eq(&held));
 
         let (count, pool_bytes, meta_bytes, prev_count) = editor_syntax_cache_stats();
         let buf_bytes = editor_syntax_splice_buf_bytes();
-        let cur_bytes = spans_v1.len() * size_of::<ColorSpan>();
-        let prev_bytes = held.len() * size_of::<ColorSpan>();
+        let cur_bytes = spans_v1.as_color_shared_vec().expect("ColorSharedVec").capacity() * size_of::<ColorSpan>();
+        let prev_bytes = held_rc.capacity() * size_of::<ColorSpan>();
         let max_scratch = MAX_MID_COLOR_CAP * size_of::<ColorSpan>() + MAX_LINE_HL_CAP * size_of::<Highlight>();
         assert_eq!((count, prev_count), (1, 1));
         assert!(cur_bytes > max_scratch);
         assert!(buf_bytes <= max_scratch, "CoW splice must not retain a full-document buffer");
         assert!(buf_bytes < cur_bytes);
         assert!(meta_bytes >= cur_bytes + prev_bytes + buf_bytes);
-        assert!(SYNTAX_GAUGE.get() >= (pool_bytes + meta_bytes) as i64);
+        if procwatch::gauges_enabled() {
+            assert!(SYNTAX_GAUGE.get() >= (pool_bytes + meta_bytes) as i64);
+        }
 
         trim_editor_syntax_cache();
         let (count_t, _, meta_t, prev_t) = editor_syntax_cache_stats();
         assert_eq!((count_t, prev_t), (1, 0));
         assert_eq!(editor_syntax_splice_buf_bytes(), 0);
         assert_eq!(meta_bytes - meta_t, prev_bytes + buf_bytes);
+
+        // Sparse documents preallocate 4 spans/line; `meta_gauge` must charge full `capacity()`
+        // (not just `len()`) for both unweighted `ColorSharedVec` and weighted `SharedCertifiedVec`.
+        let sparse_src = format!("let x = 1;\n{}", "\n".repeat(200));
+
+        rest_editor_syntax_cache();
+        let mut s_edit = TextEdit::new(&sparse_src);
+        let sparse = resolve_settled(&s_edit, &theme);
+        let s_rc = sparse.as_color_shared_vec().expect("ColorSharedVec");
+        assert!(s_rc.capacity() > s_rc.len(), "sparse ColorSharedVec must retain spare capacity");
+        let s_cap_bytes = s_rc.capacity() * size_of::<ColorSpan>();
+        let (_, s_pool, s_meta, _) = editor_syntax_cache_stats();
+        assert!(s_meta >= s_cap_bytes + editor_syntax_splice_buf_bytes());
+        if procwatch::gauges_enabled() {
+            assert!(SYNTAX_GAUGE.get() >= (s_pool + s_meta) as i64);
+        }
+        s_edit.set_selection(0, s_edit.text.len());
+        s_edit.insert("");
+        assert!(resolve_settled(&s_edit, &theme).is_empty());
+        let (_, _, s_before, s_prev_before) = editor_syntax_cache_stats();
+        assert_eq!(s_prev_before, 1);
+        trim_editor_syntax_cache();
+        let (s_count, _, s_after, s_prev_after) = editor_syntax_cache_stats();
+        assert_eq!((s_count, s_prev_after), (1, 0));
+        assert_eq!(s_before - s_after, s_cap_bytes);
+
+        rest_editor_syntax_cache();
+        let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Keyword, 700.0);
+        let mut w_edit = TextEdit::new(&sparse_src);
+        let w_sparse = resolve_settled(&w_edit, &weighted);
+        let w_rc = w_sparse.as_certified_rc().expect("SharedCertifiedVec");
+        assert!(w_rc.capacity() > w_rc.len(), "sparse SharedCertifiedVec must retain spare capacity");
+        let w_cap_bytes = w_rc.capacity() * size_of::<Span>();
+        let (_, w_pool, w_meta, _) = editor_syntax_cache_stats();
+        assert!(w_meta >= w_cap_bytes + editor_syntax_splice_buf_bytes());
+        if procwatch::gauges_enabled() {
+            assert!(SYNTAX_GAUGE.get() >= (w_pool + w_meta) as i64);
+        }
+        w_edit.set_selection(0, w_edit.text.len());
+        w_edit.insert("");
+        assert!(resolve_settled(&w_edit, &weighted).is_empty());
+        let (_, _, w_before, w_prev_before) = editor_syntax_cache_stats();
+        assert_eq!(w_prev_before, 1);
+        trim_editor_syntax_cache();
+        let (w_count, _, w_after, w_prev_after) = editor_syntax_cache_stats();
+        assert_eq!((w_count, w_prev_after), (1, 0));
+        assert_eq!(w_before - w_after, w_cap_bytes);
 
         rest_editor_syntax_cache();
         assert_eq!(editor_syntax_cache_stats(), (0, 0, 0, 0));
