@@ -1,10 +1,13 @@
+use std::cell::{Cell, RefCell};
 use std::f32::consts::FRAC_PI_2;
 use std::fmt::Write as _;
 
 use rune::{Color, El, Icon, Span, TextStyle, TxHandler, el, icon, rich, row, text};
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 use crate::Kit;
 use crate::overlays::combobox::builder_setters;
+use crate::search::{Fold, FoldScratch, FoldSearcher, eq_byte, read_u64_le};
 
 use super::{FileNode, TreeRow};
 
@@ -293,21 +296,254 @@ fn leading_slot(leading: El) -> El {
         .child(leading)
 }
 
+/// ASCII case bit (`0x20`) replicated across every byte lane.
+const SWAR_CASE: u64 = 0x2020_2020_2020_2020;
+/// Maximum retained `query` byte capacity after an active thread trim hook fires.
+const ACTIVE_TRIM_QUERY_CAP: usize = 256;
+/// Maximum retained `query` byte capacity between calls in steady state.
+const MAX_RETAINED_QUERY_CAP: usize = 1024;
+/// Maximum folded label length (in UTF-8 bytes) whose `FoldScratch` stays retained after trim.
+const ACTIVE_TRIM_SCRATCH_BYTES: usize = 4 * 1024;
+/// Maximum folded label length (in UTF-8 bytes) whose `FoldScratch` stays retained in steady state.
+const MAX_RETAINED_SCRATCH_BYTES: usize = 64 * 1024;
+
+#[derive(Default)]
+struct TreeFindCache {
+    query: String,
+    searcher: Option<FoldSearcher>,
+    scratch: FoldScratch,
+    scratch_peak: usize,
+}
+
+rune_core::tls::thread_local! {
+    static TREE_FIND_CACHE: RefCell<Option<TreeFindCache>> = const { RefCell::new(None) };
+    static TREE_FIND_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static TREE_FIND_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn cap_tree_find_cache(cache: &mut TreeFindCache, max_query_cap: usize, max_scratch_bytes: usize) -> bool {
+    if cache.query.len() > max_query_cap {
+        cache.query = String::new();
+        cache.searcher = None;
+    } else if cache.query.capacity() > max_query_cap {
+        cache.query.shrink_to(max_query_cap);
+        if cache.query.capacity() > max_query_cap {
+            cache.query = String::new();
+            cache.searcher = None;
+        }
+    }
+    if cache.scratch_peak > max_scratch_bytes {
+        cache.scratch = FoldScratch::new();
+        cache.scratch_peak = 0;
+    }
+    cache.searcher.is_some() || cache.query.capacity() > 0 || cache.scratch_peak > 0
+}
+
+fn park_tree_find_cache(cache: TreeFindCache, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(cache);
+    TREE_FIND_CACHE
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && TREE_FIND_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+            {
+                *slot = incoming.take();
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_tree_find_cache() {
+    let epoch = TREE_FIND_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok();
+    let taken = TREE_FIND_CACHE
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    let Some(mut cache) = taken else {
+        return;
+    };
+    let Some(epoch) = epoch else {
+        drop(cache);
+        return;
+    };
+    if cap_tree_find_cache(&mut cache, ACTIVE_TRIM_QUERY_CAP, ACTIVE_TRIM_SCRATCH_BYTES) {
+        park_tree_find_cache(cache, epoch);
+    }
+}
+
+fn release_tree_find_cache() {
+    TREE_FIND_REST_EPOCH
+        .try_with(|epoch| epoch.set(epoch.get().wrapping_add(1)))
+        .ok();
+    let evicted = TREE_FIND_CACHE
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_tree_find_hooks() {
+    register_thread_trim_hook(trim_tree_find_cache);
+    register_thread_rest_hook(release_tree_find_cache);
+}
+
+struct TreeFindCacheGuard {
+    cache: Option<TreeFindCache>,
+    rest_epoch: u64,
+}
+
+impl Drop for TreeFindCacheGuard {
+    fn drop(&mut self) {
+        let Some(mut cache) = self.cache.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        let stale_epoch = self.rest_epoch.wrapping_add(1);
+        if TREE_FIND_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch {
+            return;
+        }
+        if cap_tree_find_cache(&mut cache, MAX_RETAINED_QUERY_CAP, MAX_RETAINED_SCRATCH_BYTES) {
+            park_tree_find_cache(cache, self.rest_epoch);
+        }
+    }
+}
+
+/// Runs `f` with this thread's cached [`TreeFindCache`], or a fresh fallback when entered
+/// re-entrantly, under borrow contention, or during TLS teardown.
+fn with_tree_find_cache<R>(f: impl FnOnce(&mut TreeFindCache) -> R) -> R {
+    if !TREE_FIND_HOOKS_REGISTERED
+        .try_with(|flag| flag.replace(true))
+        .unwrap_or(true)
+    {
+        register_tree_find_hooks();
+    }
+    let rest_epoch = TREE_FIND_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let cache = TREE_FIND_CACHE
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let mut guard = TreeFindCacheGuard { cache: Some(cache), rest_epoch };
+    let out = f(guard.cache.get_or_insert_default());
+    drop(guard);
+    out
+}
+
+/// Sets bit 7 of each byte lane iff that lane matches `target` under ASCII case folding.
+///
+/// Only ASCII alphabetic targets apply `SWAR_CASE` (`0x20`), so non-letters such as `[` (`0x5b`)
+/// and `{` (`0x7b`) or `@` (`0x40`) and `` ` `` (`0x60`) never collide.
+#[inline]
+const fn match_lane(w: u64, target: u8) -> u64 {
+    if target.is_ascii_alphabetic() { eq_byte(w | SWAR_CASE, target | 0x20) } else { eq_byte(w, target) }
+}
+
+/// Returns the byte range of the first ASCII case-insensitive match of `needle` in `hay`.
+fn find_first_ascii_ci(hay: &[u8], needle: &[u8]) -> Option<(usize, usize)> {
+    let m = needle.len();
+    if m == 0 {
+        return Some((0, 0));
+    }
+    let end = hay.len().checked_sub(m)?;
+    let n_first = needle[0];
+    if m == 1 {
+        let (chunks, tail) = hay.as_chunks::<8>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mask = match_lane(u64::from_le_bytes(*chunk), n_first);
+            if mask != 0 {
+                let pos = chunk_idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+                return Some((pos, pos + 1));
+            }
+        }
+        let base = chunks.len() * 8;
+        for (offset, &b) in tail.iter().enumerate() {
+            if b.eq_ignore_ascii_case(&n_first) {
+                let pos = base + offset;
+                return Some((pos, pos + 1));
+            }
+        }
+        return None;
+    }
+    let n_last = needle[m - 1];
+    let n_mid = &needle[1..m - 1];
+    let mut i = 0;
+    if let Some(swar_end) = end.checked_sub(7) {
+        while i <= swar_end {
+            let w_first = read_u64_le(&hay[i..i + 8]);
+            let w_last = read_u64_le(&hay[i + m - 1..i + m + 7]);
+            let mut mask = match_lane(w_first, n_first) & match_lane(w_last, n_last);
+            while mask != 0 {
+                let pos = i + (mask.trailing_zeros() >> 3) as usize;
+                if hay[pos + 1..pos + m - 1].eq_ignore_ascii_case(n_mid) {
+                    return Some((pos, pos + m));
+                }
+                mask &= mask - 1;
+            }
+            i += 8;
+        }
+    }
+    while i <= end {
+        if hay[i..i + m].eq_ignore_ascii_case(needle) {
+            return Some((i, i + m));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn first_fold_match(searcher: &FoldSearcher, s: &str, scratch: &mut FoldScratch) -> Option<(usize, usize)> {
+    let mut first = None;
+    searcher.for_each_match(s, scratch, |r| {
+        if first.is_none() {
+            first = Some((r.start, r.end));
+        }
+    });
+    first
+}
+
 /// The byte range of the first case-insensitive match of `q` in `s`, on valid UTF-8 boundaries.
 fn find_ci(s: &str, q: &str) -> Option<(usize, usize)> {
     if q.is_empty() {
         return Some((0, 0));
     }
+    if s.is_empty() {
+        return None;
+    }
     // ASCII folds byte for byte, so a search never has to fold a whole row: every mounted row
     // runs this on every build.
     if s.is_ascii() && q.is_ascii() {
-        return s.as_bytes().windows(q.len()).position(|w| w.eq_ignore_ascii_case(q.as_bytes())).map(|a| (a, a + q.len()));
+        return find_first_ascii_ci(s.as_bytes(), q.as_bytes());
     }
-    crate::search::Fold::default()
-        .find(s, q)
-        .into_iter()
-        .next()
-        .map(|r| (r.start, r.end))
+    let found = with_tree_find_cache(|cache| {
+        let matched = if q.len() > MAX_RETAINED_QUERY_CAP {
+            let searcher = FoldSearcher::new(Fold::default(), q);
+            first_fold_match(&searcher, s, &mut cache.scratch)
+        } else {
+            if cache.searcher.is_none() || cache.query != q {
+                cache.searcher = None;
+                cache.query.clear();
+                cache.query.push_str(q);
+                cache.searcher = Some(FoldSearcher::new(Fold::default(), q));
+            }
+            let scratch = &mut cache.scratch;
+            cache.searcher.as_ref().and_then(|searcher| first_fold_match(searcher, s, scratch))
+        };
+        cache.scratch_peak = cache.scratch_peak.max(s.len());
+        matched
+    });
+    found
         .or_else(|| s.find(q).map(|a| (a, a + q.len())))
         .filter(|&(a, b)| a <= b && b <= s.len() && s.is_char_boundary(a) && s.is_char_boundary(b))
 }
@@ -482,3 +718,24 @@ mod tests {
         assert_eq!(base.fade_long_labels(-8.0).label_fade, Some(0.0));
     }
 }
+
+#[cfg(test)]
+fn tree_find_cache_stats() -> Option<(usize, usize, bool, usize)> {
+    TREE_FIND_CACHE
+        .try_with(|cell| {
+            let slot = cell.try_borrow().ok()?;
+            let c = slot.as_ref()?;
+            Some((c.query.len(), c.query.capacity(), c.searcher.is_some(), c.scratch_peak))
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+fn tree_find_cache_rest_epoch() -> u64 {
+    TREE_FIND_REST_EPOCH.try_with(Cell::get).unwrap_or(0)
+}
+
+#[cfg(test)]
+#[path = "item_fast_tests.rs"]
+mod item_fast_tests;

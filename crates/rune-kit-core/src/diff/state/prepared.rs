@@ -14,6 +14,7 @@ use super::{
     empty_shared_files, hunks_ordered,
 };
 use crate::diff::{FileDiff, LineKind, LineRef, Side};
+use crate::search::eq_byte;
 use crate::syntax::Paint;
 
 /// Pre-computed or asynchronously settled syntax highlight runs for one diff line.
@@ -135,15 +136,29 @@ pub(super) struct AttachedText(Arc<str>, Vec<u32>);
 
 impl AttachedText {
     pub(super) fn new(text: Arc<str>) -> Self {
-        if text.is_empty() {
+        let bytes = text.as_bytes();
+        if bytes.is_empty() {
             return Self(text, Vec::new());
         }
-        let bytes = text.as_bytes();
+        if bytes.len() == 1 {
+            return Self(text, vec![0]);
+        }
         let mut starts = Vec::with_capacity(bytes.len() / 40 + 1);
         starts.push(0);
-        for (i, &b) in bytes.iter().enumerate() {
-            if b == b'\n' && i + 1 < bytes.len() {
-                starts.push((i + 1) as u32);
+        // Exclude the final byte so a trailing `\n` never starts an empty extra line.
+        let (chunks, tail) = bytes[..bytes.len() - 1].as_chunks::<8>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mut mask = eq_byte(u64::from_le_bytes(*chunk), b'\n');
+            let base = chunk_idx * 8;
+            while mask != 0 {
+                starts.push((base + (mask.trailing_zeros() >> 3) as usize + 1) as u32);
+                mask &= mask - 1;
+            }
+        }
+        let base = chunks.len() * 8;
+        for (offset, &b) in tail.iter().enumerate() {
+            if b == b'\n' {
+                starts.push((base + offset + 1) as u32);
             }
         }
         Self(text, starts)
