@@ -343,3 +343,81 @@ fn app_wake_during_inferred_wayland_stall_polls_without_timer_or_callback() {
     assert_eq!(timer_frame.asked(), None);
     assert!(!is_wayland_stalled_wake(true, false, rt.live_visible(), rest_state, false, timer_frame.asked().is_some()));
 }
+
+#[test]
+fn wayland_stalled_input_deadline_bounds_batched_close_without_spinning() {
+    use std::time::Duration;
+
+    use crate::frame::clock::FrameClock;
+    use crate::titlebar::Caption;
+    use crate::titlebar::linux::{ButtonLayout, Sides, WindowState};
+    use crate::window::host::any_host::wayland_stalled_input_deadline;
+    use crate::window::host::lifecycle::{ShellCloseAction, take_shell_action};
+    use crate::window::step_immediate_input_core;
+    use crate::window::surface::pacing::TIMER_FRAME_STALL;
+    use crate::window::surface::{Redraw, RedrawEvent, timer_deadline_core};
+
+    let t0 = crate::time::now();
+    let asked = Redraw::Asked { at: t0 };
+    assert_eq!(
+        wayland_stalled_input_deadline(true, true, true, true, asked),
+        Some(t0 + TIMER_FRAME_STALL),
+    );
+    // Every gating condition is required.
+    assert_eq!(wayland_stalled_input_deadline(false, true, true, true, asked), None);
+    assert_eq!(wayland_stalled_input_deadline(true, false, true, true, asked), None);
+    assert_eq!(wayland_stalled_input_deadline(true, true, false, true, asked), None);
+    assert_eq!(wayland_stalled_input_deadline(true, true, true, false, asked), None);
+    for other in [
+        Redraw::Idle,
+        Redraw::Satisfied,
+        Redraw::Painting,
+        Redraw::PaintingAgain,
+        Redraw::Wants,
+    ] {
+        assert_eq!(wayland_stalled_input_deadline(true, true, true, true, other), None);
+    }
+
+    // Batched mouse click on Linux caption close with no timer armed (`timer_deadline_core == None`)
+    // and Wayland withholding `wl_surface.frame` (`Redraw::Asked` never transitions to `Paint`).
+    let floating = WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: Sides::NONE,
+    };
+    let mut rt = Runtime::new((), |_, _| crate::el().key("root"), (400.0, 240.0), crate::Env::default());
+    rt.set_caption(Some(Caption::own_frame(44.0, ButtonLayout::parse("appmenu:close"), floating)));
+    rt.frame(0.0);
+    let close_slot = rt
+        .tree
+        .find_slot(|n| n.key.as_deref() == Some("rune-caption-close"))
+        .expect("close button mounted");
+    let [x0, y0, x1, y1] = rt.drawn_box(close_slot);
+    let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+    rt.pointer_move(cx, cy);
+    rt.pointer_down(cx, cy);
+    rt.pointer_up(cx, cy);
+    assert_eq!(timer_deadline_core(rt.core()), None);
+    assert!(rt.core().has_input_waiting());
+
+    let (redraw, _) = Redraw::Idle.step(RedrawEvent::Ask(t0));
+    let due = wayland_stalled_input_deadline(true, true, true, rt.core().has_input_waiting(), redraw)
+        .expect("stalled Wayland input must arm a bounded deadline");
+    assert_eq!(due, t0 + TIMER_FRAME_STALL);
+    assert!(due > t0 + Duration::from_millis(16), "must not preempt normal 60 Hz frame pacing");
+
+    // Once `due` arrives, immediate dispatch drains the click and requests user close without a redraw.
+    let mut clock = FrameClock::new(t0);
+    let (core, mut app) = rt.split_mut();
+    assert!(step_immediate_input_core(true, core, &mut app, &mut clock, due, false));
+    assert_eq!(take_shell_action(core), ShellCloseAction::UserCloseRequest);
+    assert!(!core.has_input_waiting());
+    assert_eq!(
+        wayland_stalled_input_deadline(true, true, true, core.has_input_waiting(), redraw),
+        None,
+        "clearing input must drop the deadline so the loop does not spin",
+    );
+}

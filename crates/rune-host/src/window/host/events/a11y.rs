@@ -93,9 +93,49 @@ impl A11yTurnState {
     host_motion_moving || os_live_resize
 }
 
+/// Follow-up work [`Host::a11y_receive`] performs after draining the accessibility inbox.
+#[cfg_attr(
+    not(any(test, feature = "test-hooks", all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))),
+    allow(dead_code)
+)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)] pub enum A11yReceiveAction {
+    None,
+    CoveredFrame,
+    ImmediateDispatchOrRedraw,
+    RequestRedraw,
+}
+
+/// Chooses how [`Host::a11y_receive`] delivers queued accessibility work without draining
+/// unrelated batched input on stale-activation, preference-change, or screen-reader-only
+/// refreshes.
+#[cfg_attr(
+    not(any(test, feature = "test-hooks", all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))),
+    allow(dead_code)
+)]
+#[inline]
+#[doc(hidden)] pub const fn a11y_receive_action(
+    needs_redraw: bool,
+    action_queued: bool,
+    covered: bool,
+    sr_covered_dirty: bool,
+    sr_view_dirty: bool,
+) -> A11yReceiveAction {
+    if !needs_redraw && !action_queued && !sr_covered_dirty && !sr_view_dirty {
+        A11yReceiveAction::None
+    } else if covered {
+        A11yReceiveAction::CoveredFrame
+    } else if action_queued {
+        A11yReceiveAction::ImmediateDispatchOrRedraw
+    } else {
+        A11yReceiveAction::RequestRedraw
+    }
+}
+
 impl Host {
-    /// Runs what assistive clients asked; an action or stale first activation builds or draws
-    /// the frame that runs it.
+    /// Runs what assistive clients asked; queued actions dispatch immediately (so they cannot
+    /// stall behind a withheld compositor frame callback, such as Wayland `wl_surface.frame`),
+    /// while activation or screen-reader refreshes request a redraw.
     #[doc(hidden)] pub fn a11y_receive(&mut self, event_loop: &ActiveEventLoop) {
         if crate::a11y::env_a11y_disabled() {
             return;
@@ -113,7 +153,7 @@ impl Host {
             self.app.rt_mut().set_a11y_expand_static_text_runs(
                 screen_reader || adapter.is_text_pattern_requested(),
             );
-            let queued = adapter.receive_core(self.app.rt_mut(), &self.geometry.title);
+            let received = adapter.receive_outcome_core(self.app.rt_mut(), &self.geometry.title);
             let covered = self.life.shown() && (self.life.covered() || w.minimized());
             let sr_covered_dirty = !was_screen_reader
                 && screen_reader
@@ -124,13 +164,30 @@ impl Host {
                 && self.life.shown()
                 && !covered
                 && self.app.rt().system_screen_reader_read();
-            if !queued && !sr_covered_dirty && !sr_view_dirty { return; }
-            if covered {
-                self.covered_frame();
-                self.shell(event_loop);
-            } else {
-                w.request_redraw();
-                self.reset_frame_hold();
+            match a11y_receive_action(
+                received.needs_redraw,
+                received.action_queued,
+                covered,
+                sr_covered_dirty,
+                sr_view_dirty,
+            ) {
+                A11yReceiveAction::None => {}
+                A11yReceiveAction::CoveredFrame => {
+                    self.covered_frame();
+                    self.shell(event_loop);
+                }
+                A11yReceiveAction::ImmediateDispatchOrRedraw => {
+                    if !self.run_immediate_dispatch(event_loop) {
+                        if !self.gpu_loss_failed() && let Some(w) = self.win.as_ref() {
+                            w.request_redraw();
+                        }
+                        self.reset_frame_hold();
+                    }
+                }
+                A11yReceiveAction::RequestRedraw => {
+                    w.request_redraw();
+                    self.reset_frame_hold();
+                }
             }
         }
         #[cfg(not(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux"))))]

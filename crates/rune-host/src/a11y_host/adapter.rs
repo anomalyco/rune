@@ -4,6 +4,8 @@
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use rune_runtime::a11y::batch::PreparedBatch;
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+use rune_runtime::runtime::semantic::link::ReceiveOutcome;
+#[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use rune_runtime::runtime::semantic::{AccessibilityLink, Actions, Activation, env_a11y_disabled, throttle};
 #[cfg(all(feature = "accessibility", any(target_os = "windows", target_os = "macos", target_os = "linux")))]
 use super::worker::{A11yWorkerHandle, QueuedBatch, UrgentA11yOp};
@@ -244,9 +246,19 @@ impl Adapter {
     /// Runs what the adapter heard on `rt`: activation, deactivation, actions, and (on macOS)
     /// main-thread draining of `NSAccessibility` notifications queued by the `"rune-a11y"` worker.
     #[doc(hidden)] pub fn receive_core(&mut self, rt: &mut crate::runtime::RuntimeCore, name: &str) -> bool {
+        self.receive_outcome_core(rt, name).needs_redraw
+    }
+
+    /// Like [`Self::receive_core`], distinguishing accepted accessibility actions from
+    /// redraw-only stale-activation or preference-change notifications.
+    #[doc(hidden)] pub fn receive_outcome_core(
+        &mut self,
+        rt: &mut crate::runtime::RuntimeCore,
+        name: &str,
+    ) -> ReceiveOutcome {
         #[cfg(target_os = "macos")]
         self.inner.drain_pending_events();
-        let queued = self.link.receive(rt, name);
+        let outcome = self.link.receive_detail(rt, name);
         #[cfg(target_os = "windows")]
         self.sync_static_text_runs(rt);
         if !rt.a11y_active() {
@@ -264,7 +276,7 @@ impl Adapter {
             #[cfg(target_os = "macos")]
             self.inner.ensure_active();
         }
-        queued
+        outcome
     }
 
     /// Tells assistive clients the window's content changed, so one that looked before this

@@ -7,6 +7,17 @@
 
 #![forbid(unsafe_code)]
 
+/// Outcome of draining [`AccessibilityLink`]'s inbox without conflating accepted accessibility
+/// actions with stale-activation, view-change, or preference-change redraw requests.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct ReceiveOutcome {
+    /// An accepted action, preference change, or stale activation/view change requires a frame.
+    pub needs_redraw: bool,
+    /// At least one accessibility action from the inbox was accepted and queued for dispatch.
+    pub action_queued: bool,
+}
+
 #[cfg(any(feature = "a11y-tree", test))]
 mod active {
     use std::sync::{Arc, Mutex};
@@ -216,15 +227,28 @@ mod active {
         #[doc(hidden)]
         #[allow(private_interfaces)]
         pub fn receive(&mut self, rt: &mut RuntimeCore, name: &str) -> bool {
+            self.receive_detail(rt, name).needs_redraw
+        }
+
+        /// Drains the pending inbox, reporting separately whether a frame is needed and whether at
+        /// least one accessibility action was accepted and queued for dispatch.
+        #[doc(hidden)]
+        #[allow(private_interfaces)]
+        pub fn receive_detail(
+            &mut self,
+            rt: &mut RuntimeCore,
+            name: &str,
+        ) -> super::ReceiveOutcome {
             let inbox = self.take();
             let view_was_current =
                 (!self.adopted || inbox.asked != Asked::Nothing) && !rt.a11y_view_changed();
             self.adopt(rt);
             let hooks = hooks::a11y();
             let mut host = rt.semantic_host();
-            let mut queued = false;
+            let mut needs_redraw = false;
+            let mut action_queued = false;
             if inbox.settings {
-                queued |= host.refresh_system_preferences();
+                needs_redraw |= host.refresh_system_preferences();
             }
             match inbox.asked {
                 Asked::Activate | Asked::Reactivate => {
@@ -233,7 +257,7 @@ mod active {
                         host.clear_revisioned_a11y_actions();
                     }
                     (hooks.activate)(&mut host, name);
-                    queued |= (hooks.activation_build_pending)(host.view());
+                    needs_redraw |= (hooks.activation_build_pending)(host.view());
                 }
                 Asked::Deactivate => (hooks.deactivate)(&mut host),
                 Asked::Nothing => {}
@@ -247,7 +271,7 @@ mod active {
                 eprintln!("rune: a11y {name:?}: {said}");
             }
             // Hidden surfaces can keep an outdated view until shown. Wake only on the change.
-            queued |= view_was_current && (hooks.view_changed)(host.view());
+            needs_redraw |= view_was_current && (hooks.view_changed)(host.view());
             for item in &inbox.actions {
                 let result = if host.a11y_slot().is_some() {
                     match &item.action {
@@ -288,9 +312,13 @@ mod active {
                         ),
                     }
                 }
-                queued |= ran;
+                action_queued |= ran;
+                needs_redraw |= ran;
             }
-            queued
+            super::ReceiveOutcome {
+                needs_redraw,
+                action_queued,
+            }
         }
 
         /// True while an unprocessed deactivation or reactivation waits in `inbox`, so `update`
