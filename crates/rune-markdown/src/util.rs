@@ -37,24 +37,39 @@ pub(crate) const fn eq_byte(w: u64, b: u8) -> u64 {
     !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
 }
 
-/// Returns the offset of the first `\n` or `\r` byte in `bytes`, or `bytes.len()` when absent.
+/// Returns the offset of the first `needle` byte in `bytes`, using 8-byte carry-free SWAR chunks.
 #[inline]
-pub(crate) fn find_line_ending(bytes: &[u8]) -> usize {
+pub(crate) fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
     let (chunks, tail) = bytes.as_chunks::<8>();
     for (idx, chunk) in chunks.iter().enumerate() {
-        let w = u64::from_le_bytes(*chunk);
-        let mask = eq_byte(w, b'\n') | eq_byte(w, b'\r');
+        let mask = eq_byte(u64::from_le_bytes(*chunk), needle);
         if mask != 0 {
-            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
         }
     }
     let base = chunks.len() * 8;
-    for (idx, &b) in tail.iter().enumerate() {
-        if b == b'\n' || b == b'\r' {
-            return base + idx;
+    tail.iter().position(|&b| b == needle).map(|lane| base + lane)
+}
+
+/// Returns the offset of the first `a` or `b` byte in `bytes`, using 8-byte carry-free SWAR chunks.
+#[inline]
+pub(crate) fn find_byte2(bytes: &[u8], a: u8, b: u8) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = eq_byte(w, a) | eq_byte(w, b);
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
         }
     }
-    bytes.len()
+    let base = chunks.len() * 8;
+    tail.iter().position(|&byte| byte == a || byte == b).map(|lane| base + lane)
+}
+
+/// Returns the offset of the first `\n` or `\r` byte in `bytes`, or `bytes.len()` when absent.
+#[inline]
+pub(crate) fn find_line_ending(bytes: &[u8]) -> usize {
+    find_byte2(bytes, b'\n', b'\r').unwrap_or(bytes.len())
 }
 
 /// Returns `true` if `s` consists solely of spaces and tabs.
@@ -182,18 +197,24 @@ pub(crate) const fn is_cjk_char(c: char) -> bool {
     )
 }
 
-/// Normalizes a CommonMark §4.7 link label: trims ASCII whitespace, collapses internal
-/// whitespace runs to a single `' '`, checks the 999-character bound and non-emptiness,
-/// and applies Unicode case folding.
-pub(crate) fn normalize_label(raw: &str) -> Option<String> {
+/// Normalizes a CommonMark §4.7 link label into `out`, reusing its capacity.
+/// Returns `false` (leaving `out` empty) when empty, blank, or over [`MAX_LABEL_CHARS`] chars.
+pub(crate) fn normalize_label_into(raw: &str, out: &mut String) -> bool {
+    out.clear();
+    if raw.len() > MAX_LABEL_CHARS * 4 {
+        return false;
+    }
+    if out.capacity() < raw.len() {
+        out.reserve(raw.len());
+    }
     let mut char_count = 0usize;
-    let mut out = String::new();
     let mut pending_space = false;
     let mut started = false;
     for ch in raw.chars() {
         char_count += 1;
         if char_count > MAX_LABEL_CHARS {
-            return None;
+            out.clear();
+            return false;
         }
         if matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0B' | '\x0C') {
             if started {
@@ -209,10 +230,18 @@ pub(crate) fn normalize_label(raw: &str) -> Option<String> {
         if ch.is_ascii() {
             out.push(ch.to_ascii_lowercase());
         } else {
-            push_case_folded(ch, &mut out);
+            push_case_folded(ch, out);
         }
     }
-    if out.is_empty() { None } else { Some(out) }
+    !out.is_empty()
+}
+
+/// Normalizes a CommonMark §4.7 link label: trims ASCII whitespace, collapses internal
+/// whitespace runs to a single `' '`, checks the 999-character bound and non-emptiness,
+/// and applies Unicode case folding.
+pub(crate) fn normalize_label(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    normalize_label_into(raw, &mut out).then_some(out)
 }
 
 /// Returns the offset of the first `\`, `&`, or `0` byte in `bytes`, or `bytes.len()` when absent.

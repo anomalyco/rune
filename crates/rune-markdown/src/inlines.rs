@@ -17,7 +17,7 @@ use crate::blocks::table::TableCellSlice;
 use crate::entities::decode_entity;
 use crate::event::{Event, LinkType, ReferenceDefinitions, Tag, TagEnd};
 use crate::options::Options;
-use crate::util::{is_space_or_tab, normalize_label};
+use crate::util::{find_byte2, is_space_or_tab, normalize_label_into};
 
 use delim::{DelimList, DelimStack, DelimTagNode, flanking_flags};
 use emit::emit_tokens;
@@ -125,6 +125,7 @@ struct ParseScratch<'a> {
     delims: DelimStack,
     brackets: Vec<BracketEntry>,
     open_kept: Vec<bool>,
+    label_buf: String,
     /// Lazily initialized on the first `` ` `` in the document to avoid zeroing the 512-byte
     /// inline cursor arrays when no backticks appear.
     backticks: Option<BacktickIndex>,
@@ -143,6 +144,7 @@ impl ParseScratch<'_> {
         self.delims.clear();
         self.brackets.clear();
         self.open_kept.clear();
+        self.label_buf.clear();
         if self.backticks_dirty {
             if let Some(backticks) = &mut self.backticks {
                 backticks.clear();
@@ -559,36 +561,39 @@ fn trim_trailing_spaces(toks: &mut Vec<Tok>, bytes: &[u8]) -> usize {
     spaces
 }
 
+#[inline]
+fn has_code_span_pad(bytes: &[u8]) -> bool {
+    bytes.len() >= 2
+        && bytes[0] == b' '
+        && bytes[bytes.len() - 1] == b' '
+        && !bytes.iter().all(|&b| b == b' ')
+}
+
 fn normalize_code_span<'a>(segs: &SegMap<'a, '_>, mut start: usize, mut end: usize) -> Cow<'a, str> {
     let raw = &segs.as_str()[start..end];
-    let has_nl = raw.as_bytes().contains(&b'\n');
-    let has_nul = raw.as_bytes().contains(&0);
-    if !has_nl && !has_nul {
-        let bytes = raw.as_bytes();
-        if bytes.len() >= 2
-            && bytes[0] == b' '
-            && bytes[bytes.len() - 1] == b' '
-            && !bytes.iter().all(|&b| b == b' ')
-        {
+    let bytes = raw.as_bytes();
+    let Some(first) = find_byte2(bytes, b'\n', 0) else {
+        if has_code_span_pad(bytes) {
             start += 1;
             end -= 1;
         }
         return segs.to_cow(start, end);
-    }
+    };
     let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '\n' => out.push(' '),
-            '\0' => out.push('\u{FFFD}'),
-            _ => out.push(ch),
-        }
+    let mut last = 0usize;
+    let mut i = first;
+    loop {
+        out.push_str(&raw[last..i]);
+        out.push(if bytes[i] == b'\n' { ' ' } else { '\u{FFFD}' });
+        i += 1;
+        last = i;
+        let Some(rel) = find_byte2(&bytes[i..], b'\n', 0) else {
+            break;
+        };
+        i += rel;
     }
-    let bytes = out.as_bytes();
-    if bytes.len() >= 2
-        && bytes[0] == b' '
-        && bytes[bytes.len() - 1] == b' '
-        && !bytes.iter().all(|&b| b == b' ')
-    {
+    out.push_str(&raw[last..]);
+    if has_code_span_pad(out.as_bytes()) {
         out.pop();
         out.remove(0);
     }
@@ -620,21 +625,21 @@ fn handle_close_bracket<'a>(
     // Footnote reference `[^label]` (when enabled, defined, and not followed by `(`).
     if !bracket.is_image
         && ctx.options.contains(Options::ENABLE_FOOTNOTES)
+        && !ctx.footnotes.is_empty()
         && bytes.get(after) != Some(&b'(')
     {
         let raw = &buf[bracket.buf_end..close_pos];
-        if let Some(label) = extract_footnote_label(raw) {
-            if let Some(norm) = normalize_label(label) {
-                if ctx.footnotes.contains(&norm) {
-                    let cow = segs.to_cow(bracket.buf_end + 1, close_pos);
-                    let range = segs.span(bracket.buf_start, after);
-                    let idx = push_arena(&mut scratch.strings, cow);
-                    scratch.toks[bracket.tok_idx] = Tok::FootnoteRef(idx, range);
-                    scratch.toks.truncate(bracket.tok_idx + 1);
-                    scratch.delims.remove_above(bracket.delim_bottom);
-                    return after;
-                }
-            }
+        if let Some(label) = extract_footnote_label(raw)
+            && normalize_label_into(label, &mut scratch.label_buf)
+            && ctx.footnotes.contains(scratch.label_buf.as_str())
+        {
+            let cow = segs.to_cow(bracket.buf_end + 1, close_pos);
+            let range = segs.span(bracket.buf_start, after);
+            let idx = push_arena(&mut scratch.strings, cow);
+            scratch.toks[bracket.tok_idx] = Tok::FootnoteRef(idx, range);
+            scratch.toks.truncate(bracket.tok_idx + 1);
+            scratch.delims.remove_above(bracket.delim_bottom);
+            return after;
         }
     }
 
@@ -651,56 +656,55 @@ fn handle_close_bracket<'a>(
         }
     }
 
-    if matched.is_none() {
+    if matched.is_none() && !ctx.refdefs.is_empty() {
         let mut try_shortcut = true;
-        if after < end && bytes[after] == b'[' {
-            if let Some((ls, le, label_end)) = parse_link_label(buf, after, end, &mut scratch.cache) {
-                try_shortcut = false;
-                if ls == le {
-                    let raw = &buf[bracket.buf_end..close_pos];
-                    if is_valid_raw_label(raw) {
-                        if let Some(key) = normalize_label(raw) {
-                            if let Some((dest, title)) = ctx.resolve_ref(&key) {
-                                matched = Some((
-                                    LinkType::Collapsed,
-                                    dest,
-                                    title,
-                                    segs.to_cow(bracket.buf_end, close_pos),
-                                    label_end,
-                                ));
-                            }
-                        }
-                    }
-                } else {
-                    let raw = &buf[ls..le];
-                    if let Some(key) = normalize_label(raw) {
-                        if let Some((dest, title)) = ctx.resolve_ref(&key) {
-                            matched = Some((
-                                LinkType::Reference,
-                                dest,
-                                title,
-                                segs.to_cow(ls, le),
-                                label_end,
-                            ));
-                        }
-                    }
+        if after < end
+            && bytes[after] == b'['
+            && let Some((ls, le, label_end)) = parse_link_label(buf, after, end, &mut scratch.cache)
+        {
+            try_shortcut = false;
+            if ls == le {
+                let raw = &buf[bracket.buf_end..close_pos];
+                if is_valid_raw_label(raw)
+                    && normalize_label_into(raw, &mut scratch.label_buf)
+                    && let Some((dest, title)) = ctx.resolve_ref(scratch.label_buf.as_str())
+                {
+                    matched = Some((
+                        LinkType::Collapsed,
+                        dest,
+                        title,
+                        segs.to_cow(bracket.buf_end, close_pos),
+                        label_end,
+                    ));
+                }
+            } else {
+                let raw = &buf[ls..le];
+                if normalize_label_into(raw, &mut scratch.label_buf)
+                    && let Some((dest, title)) = ctx.resolve_ref(scratch.label_buf.as_str())
+                {
+                    matched = Some((
+                        LinkType::Reference,
+                        dest,
+                        title,
+                        segs.to_cow(ls, le),
+                        label_end,
+                    ));
                 }
             }
         }
         if matched.is_none() && try_shortcut {
             let raw = &buf[bracket.buf_end..close_pos];
-            if is_valid_raw_label(raw) {
-                if let Some(key) = normalize_label(raw) {
-                    if let Some((dest, title)) = ctx.resolve_ref(&key) {
-                        matched = Some((
-                            LinkType::Shortcut,
-                            dest,
-                            title,
-                            segs.to_cow(bracket.buf_end, close_pos),
-                            after,
-                        ));
-                    }
-                }
+            if is_valid_raw_label(raw)
+                && normalize_label_into(raw, &mut scratch.label_buf)
+                && let Some((dest, title)) = ctx.resolve_ref(scratch.label_buf.as_str())
+            {
+                matched = Some((
+                    LinkType::Shortcut,
+                    dest,
+                    title,
+                    segs.to_cow(bracket.buf_end, close_pos),
+                    after,
+                ));
             }
         }
     }
@@ -739,5 +743,7 @@ fn handle_close_bracket<'a>(
     end_pos
 }
 
+#[cfg(test)]
+mod fast_tests;
 #[cfg(test)]
 mod tests;

@@ -8,7 +8,7 @@ use core::ops::Range;
 
 use crate::MAX_NESTING_DEPTH;
 use crate::event::{Event, LinkType, Tag, TagEnd};
-use crate::util::replace_nul;
+use crate::util::{find_byte2, replace_nul};
 
 use super::{ParseScratch, Tok};
 use super::scan::{BareUrlCache, find_bare_url_lead, scan_bare_url};
@@ -258,7 +258,8 @@ fn emit_text_segment<'a>(
     let bytes = segs.as_str().as_bytes();
     let mut cursor = start;
     let mut i = start;
-    while i < end {
+    while let Some(rel) = find_byte2(&bytes[i..end], b'.', b'-') {
+        i += rel;
         match bytes[i] {
             b'.' if i + 2 < end && bytes[i + 1] == b'.' && bytes[i + 2] == b'.' => {
                 segs.emit_text(cursor, i, out);

@@ -9,7 +9,9 @@ use alloc::vec::Vec;
 use crate::blocks::html::{TagScan, find_bytes, scan_close_tag, scan_open_tag_cached};
 use crate::event::LinkType;
 use crate::options::Options;
-use crate::util::{SWAR_HI, SWAR_LO, SWAR_LO7, SWAR_SPACE, eq_byte, is_ascii_ws};
+use crate::util::{
+    SWAR_HI, SWAR_LO, SWAR_LO7, SWAR_SPACE, eq_byte, find_byte, find_byte2, is_ascii_ws,
+};
 
 const TRIG_ALWAYS: u8 = 1 << 0;
 const TRIG_STRIKE: u8 = 1 << 1;
@@ -228,27 +230,24 @@ impl BacktickIndex {
             }
             let scan_from = open_end.max(self.small_cursor[idx]);
             let mut i = scan_from;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    let start = i;
-                    while i < bytes.len() && bytes[i] == b'`' {
-                        i += 1;
-                    }
-                    let run_len = i - start;
-                    if run_len <= SMALL_BACKTICK_MAX {
-                        let r_idx = run_len - 1;
-                        if start > self.small_last[r_idx] {
-                            self.small_last[r_idx] = start;
-                            self.small_dirty |= 1u32 << r_idx;
-                        }
-                    }
-                    if run_len == len {
-                        self.small_cursor[idx] = start;
-                        self.small_dirty |= 1u32 << idx;
-                        return Some((start, i));
-                    }
-                } else {
+            while let Some(rel) = find_byte(&bytes[i..], b'`') {
+                let start = i + rel;
+                i = start + 1;
+                while i < bytes.len() && bytes[i] == b'`' {
                     i += 1;
+                }
+                let run_len = i - start;
+                if run_len <= SMALL_BACKTICK_MAX {
+                    let r_idx = run_len - 1;
+                    if start > self.small_last[r_idx] {
+                        self.small_last[r_idx] = start;
+                        self.small_dirty |= 1u32 << r_idx;
+                    }
+                }
+                if run_len == len {
+                    self.small_cursor[idx] = start;
+                    self.small_dirty |= 1u32 << idx;
+                    return Some((start, i));
                 }
             }
             self.small_cursor[idx] = bytes.len();
@@ -261,28 +260,25 @@ impl BacktickIndex {
         if !self.overflow_built {
             self.overflow_built = true;
             let mut i = open_end;
-            while i < bytes.len() {
-                if bytes[i] == b'`' {
-                    let start = i;
-                    while i < bytes.len() && bytes[i] == b'`' {
-                        i += 1;
-                    }
-                    let run_len = i - start;
-                    if run_len <= SMALL_BACKTICK_MAX {
-                        let r_idx = run_len - 1;
-                        if start > self.small_last[r_idx] {
-                            self.small_last[r_idx] = start;
-                            self.small_dirty |= 1u32 << r_idx;
-                        }
-                    } else {
-                        self.overflow
-                            .entry(run_len)
-                            .or_insert_with(|| (0, Vec::new()))
-                            .1
-                            .push((start, i));
+            while let Some(rel) = find_byte(&bytes[i..], b'`') {
+                let start = i + rel;
+                i = start + 1;
+                while i < bytes.len() && bytes[i] == b'`' {
+                    i += 1;
+                }
+                let run_len = i - start;
+                if run_len <= SMALL_BACKTICK_MAX {
+                    let r_idx = run_len - 1;
+                    if start > self.small_last[r_idx] {
+                        self.small_last[r_idx] = start;
+                        self.small_dirty |= 1u32 << r_idx;
                     }
                 } else {
-                    i += 1;
+                    self.overflow
+                        .entry(run_len)
+                        .or_insert_with(|| (0, Vec::new()))
+                        .1
+                        .push((start, i));
                 }
             }
             self.scanned_to_eof = true;
@@ -705,19 +701,21 @@ pub(super) fn scan_math(
                 .then_some((true, start + 2, start + 2, start + 4));
         }
         let mut i = start + 2;
-        while i + 1 < end {
+        let limit = end - 1;
+        while i < limit {
+            let Some(rel) = find_byte2(&bytes[i..limit], b'$', b'\\') else {
+                break;
+            };
+            i += rel;
             if bytes[i] == b'\\' {
-                i += if i + 1 < end && bytes[i + 1].is_ascii() { 2 } else { 1 };
+                i += if bytes[i + 1].is_ascii() { 2 } else { 1 };
                 continue;
             }
-            if bytes[i] == b'$' {
-                if bytes[i + 1] == b'$' {
-                    return Some((true, start + 2, i, i + 2));
-                }
-                cache.no_double_dollar = cache.no_double_dollar.max(i.saturating_sub(1));
-                return None;
+            if bytes[i + 1] == b'$' {
+                return Some((true, start + 2, i, i + 2));
             }
-            i += 1;
+            cache.no_double_dollar = cache.no_double_dollar.max(i.saturating_sub(1));
+            return None;
         }
         cache.no_double_dollar = end;
         return None;
@@ -730,17 +728,18 @@ pub(super) fn scan_math(
     }
     let mut i = start + 1;
     while i < end {
+        let Some(rel) = find_byte2(&bytes[i..end], b'$', b'\\') else {
+            break;
+        };
+        i += rel;
         if bytes[i] == b'\\' {
             i += if i + 1 < end && bytes[i + 1].is_ascii() { 2 } else { 1 };
             continue;
         }
-        if bytes[i] == b'$' {
-            if is_ascii_ws(bytes[i - 1]) {
-                return None;
-            }
-            return Some((false, start + 1, i, i + 1));
+        if is_ascii_ws(bytes[i - 1]) {
+            return None;
         }
-        i += 1;
+        return Some((false, start + 1, i, i + 1));
     }
     cache.no_single_dollar = end;
     None
