@@ -1,33 +1,128 @@
 //! Pill-chip and span-box orphan detection and per-line cap fixup for [`super`].
 
-use crate::engine::{BrokenParagraph, InlineBoxKind, InlineBoxView, LineView, PositionedItem};
-use crate::*;
+#![forbid(unsafe_code)]
 
-use super::{ActiveCap, Anchor, BoxMetaMap, CapsMap, LineCap};
+use std::cell::{Cell, RefCell};
+use std::hash::Hash;
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+use crate::engine::{BrokenParagraph, InlineBoxKind, LineView, PositionedItem};
+use crate::*;
+use super::{ActiveCap, Anchor, BoxMetaMap, CapsMap, LineBreakFixupScratch, LineCap};
 
 /// Minimum `PILL_BOX` count on a line before indexing trailing boxes in `PillBreakScratch::trails`.
 const PILL_TRAIL_INDEX_THRESHOLD: usize = 8;
+/// Element cap kept warm per pooled buffer on active trim (`hash_usable_cap(64) == 112`).
+const ACTIVE_TRIM_CAP: usize = 64;
+/// Element cap kept warm per pooled buffer between calls in steady state.
+const MAX_RETAINED_CAP: usize = 256;
 
-/// Reusable scratch buffers shared across lines of a single `collect_misplaced_pills` pass.
+/// `'static` `Copy` subset of `InlineBoxView` fields read during pill fixup.
+#[derive(Clone, Copy)]
+struct PillBox { id: u64, x: f32, width: f32 }
+
+/// Reusable scratch buffers shared across lines of a `collect_misplaced_pills` pass.
 #[derive(Default)]
-struct PillBreakScratch<'a> {
+pub(super) struct PillBreakScratch {
     before: Vec<(usize, usize, f32, bool)>,
     next_clusters: Vec<(usize, usize, f32, bool, bool)>,
     atoms: Vec<(usize, usize, f32, bool, bool)>,
     stale_lines: Vec<bool>,
-    boxes: Vec<InlineBoxView<'a>>,
+    boxes: Vec<PillBox>,
     trails: FxHashMap<u64, usize>,
 }
-
-impl PillBreakScratch<'_> {
-    #[inline]
-    fn clear_line(&mut self) {
-        self.before.clear();
-        self.next_clusters.clear();
-        self.atoms.clear();
-        self.boxes.clear();
-        self.trails.clear();
+#[inline]
+pub(super) fn clear_and_cap_vec<T>(v: &mut Vec<T>, cap: usize) -> bool {
+    v.clear();
+    if v.capacity() > cap { v.shrink_to(cap); if v.capacity() > cap { *v = Vec::new(); } }
+    v.capacity() > 0
+}
+#[inline]
+pub(super) fn clear_and_cap_map<K: Eq + Hash, V>(m: &mut FxHashMap<K, V>, cap: usize) -> bool {
+    m.clear();
+    let b = crate::hash_usable_cap(cap);
+    if m.capacity() > b { m.shrink_to(cap); if m.capacity() > b { *m = FxHashMap::default(); } }
+    m.capacity() > 0
+}
+#[inline]
+pub(super) fn clear_and_cap_set<T: Eq + Hash>(s: &mut FxHashSet<T>, cap: usize) -> bool {
+    s.clear();
+    let b = crate::hash_usable_cap(cap);
+    if s.capacity() > b { s.shrink_to(cap); if s.capacity() > b { *s = FxHashSet::default(); } }
+    s.capacity() > 0
+}
+impl PillBreakScratch {
+    pub(super) fn clear(&mut self) {
+        self.before.clear(); self.next_clusters.clear(); self.atoms.clear();
+        self.stale_lines.clear(); self.boxes.clear(); self.trails.clear();
     }
+    pub(super) fn clear_and_cap(&mut self, cap: usize) -> bool {
+        clear_and_cap_vec(&mut self.before, cap) | clear_and_cap_vec(&mut self.next_clusters, cap)
+            | clear_and_cap_vec(&mut self.atoms, cap) | clear_and_cap_vec(&mut self.stale_lines, cap)
+            | clear_and_cap_vec(&mut self.boxes, cap) | clear_and_cap_map(&mut self.trails, cap)
+    }
+}
+
+rune_core::tls::thread_local! {
+    static FIXUP_SCRATCH: RefCell<Option<LineBreakFixupScratch>> = const { RefCell::new(None) };
+    static FIXUP_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static FIXUP_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+fn take_fixup_scratch() -> Option<LineBreakFixupScratch> {
+    FIXUP_SCRATCH.try_with(|c| c.try_borrow_mut().ok().and_then(|mut s| s.take())).ok().flatten()
+}
+fn park_fixup_scratch(scratch: LineBreakFixupScratch, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    let evicted = FIXUP_SCRATCH.try_with(|c| {
+        let mut slot = c.try_borrow_mut().ok()?;
+        if slot.is_some() || FIXUP_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != expected_epoch {
+            return None;
+        }
+        slot.replace(incoming.take()?)
+    }).ok().flatten();
+    drop(evicted);
+    drop(incoming);
+}
+fn trim_fixup_scratch() {
+    let epoch = FIXUP_REST_EPOCH.try_with(|e| { let n = e.get().wrapping_add(1); e.set(n); n }).ok();
+    let taken = take_fixup_scratch();
+    if let (Some(mut scratch), Some(epoch)) = (taken, epoch) && scratch.clear_and_cap(ACTIVE_TRIM_CAP) {
+        park_fixup_scratch(scratch, epoch);
+    }
+}
+fn release_fixup_scratch() {
+    FIXUP_REST_EPOCH.try_with(|e| e.set(e.get().wrapping_add(1))).ok();
+    let evicted = take_fixup_scratch();
+    drop(evicted);
+}
+#[cold]
+#[inline(never)]
+fn register_fixup_hooks() {
+    register_thread_trim_hook(trim_fixup_scratch);
+    register_thread_rest_hook(release_fixup_scratch);
+}
+struct FixupScratchGuard { scratch: LineBreakFixupScratch, rest_epoch: u64 }
+impl Drop for FixupScratchGuard {
+    fn drop(&mut self) {
+        let stale = self.rest_epoch.wrapping_add(1);
+        if FIXUP_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch { return; }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.clear_and_cap(MAX_RETAINED_CAP) { park_fixup_scratch(scratch, self.rest_epoch); }
+    }
+}
+/// Runs `f` with a cleared [`LineBreakFixupScratch`] from this thread's pool, or a fresh fallback
+/// when entered re-entrantly, under borrow contention, or during TLS teardown.
+pub(super) fn with_fixup_scratch<R>(f: impl FnOnce(&mut LineBreakFixupScratch) -> R) -> R {
+    if !FIXUP_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_fixup_hooks();
+    }
+    let rest_epoch = FIXUP_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut scratch = take_fixup_scratch().unwrap_or_default();
+    scratch.clear();
+    let mut guard = FixupScratchGuard { scratch, rest_epoch };
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
 }
 
 /// Logical advance before `first_box` on `line`, and the advance of any contiguous non-whitespace
@@ -36,7 +131,7 @@ fn logical_prefix_before(
     layout: &BrokenParagraph,
     box_meta: &BoxMetaMap,
     line: LineView<'_>,
-    first_box: &InlineBoxView<'_>,
+    first_box: PillBox,
     first_start: usize,
     at: impl Fn(f32) -> f32,
     before: &mut Vec<(usize, usize, f32, bool)>,
@@ -248,16 +343,18 @@ fn shrink_before_box(logical_x: f32, prefix_w: f32, box_w: f32, zero_width_backs
 /// one pass, returning whether `caps` changed.
 pub(super) fn collect_misplaced_pills(
     layout: &BrokenParagraph,
-    box_meta: &BoxMetaMap,
-    lines_meta: &[((usize, usize), f32)],
     wrap_anywhere: bool,
-    caps: &mut CapsMap,
+    has_pills: bool,
+    has_span_boxes: bool,
+    fixup: &mut LineBreakFixupScratch,
 ) -> bool {
+    let (box_meta, lines_meta) = (&fixup.box_meta, fixup.lines_meta.as_slice());
+    let (caps, live_keys, scratch) = (&mut fixup.caps, &mut fixup.live_keys, &mut fixup.pill_scratch);
     let mut changed = false;
-    let mut scratch = PillBreakScratch::default();
+    scratch.stale_lines.clear();
     if !caps.by_anchor.is_empty() || !caps.active.is_empty() {
         scratch.stale_lines.resize(lines_meta.len(), false);
-        let mut live_keys = FxHashSet::default();
+        live_keys.clear();
         for (li, line) in layout.lines().enumerate() {
             let Some(&(key, _)) = lines_meta.get(li) else { break };
             live_keys.insert(key);
@@ -281,108 +378,111 @@ pub(super) fn collect_misplaced_pills(
     for (li, line) in layout.lines().enumerate() {
         let Some(&(key, room)) = lines_meta.get(li) else { break };
         if scratch.stale_lines.get(li).copied().unwrap_or(false) || skip_line == Some(key) { continue; }
-        let anchor = line_anchor(line, box_meta);
-        scratch.clear_line();
-        scratch.boxes.extend(line.items().filter_map(|it| match it {
-            PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(b),
-            _ => None,
-        }));
-        let use_trail_index = scratch.boxes.len() > PILL_TRAIL_INDEX_THRESHOLD;
-        if use_trail_index {
-            for (i, b) in scratch.boxes.iter().enumerate() {
-                if b.id & 1 == 1 {
-                    scratch.trails.entry(b.id).or_insert(i);
-                }
-            }
-        }
+        let mut anchor: Option<Anchor> = None;
+        let mut get_anchor = || *anchor.get_or_insert_with(|| line_anchor(line, box_meta));
         let m = line.metrics();
         let at = |x: f32| x - m.inline_min_coord - m.offset;
-        let mut adjusted = false;
-        for (k, lead) in scratch.boxes.iter().enumerate().filter(|(_, b)| b.id & 1 == 0) {
-            let trail = if use_trail_index {
-                scratch.trails.get(&(lead.id | 1)).map(|&i| &scratch.boxes[i])
-            } else {
-                scratch.boxes.iter().find(|b| b.id == lead.id | 1)
-            };
-            if trail.is_some_and(|t| at(t.x) + t.width <= room + 0.5) { continue; }
-            let Some(&(lead_index, _)) = box_meta.get(&lead.id) else { continue };
-            let trail_end = box_meta.get(&(lead.id | 1)).map_or(usize::MAX, |&(idx, _)| idx);
-            let bare_icon = lead.id & PILL_BARE != 0;
-            let has_label = has_label_on_line(line, lead_index, trail_end);
-            if bare_icon && has_label && m.advance - m.hanging_advance <= room + 0.5 { continue; }
-            let mut first = k;
-            while first >= 2
-                && scratch.boxes[first - 1].id & 1 == 1
-                && (scratch.boxes[first - 1].x + scratch.boxes[first - 1].width - scratch.boxes[first].x).abs() < 0.5
-                && scratch.boxes[first - 2].id == scratch.boxes[first - 1].id & !1
-            {
-                first -= 2;
-            }
-            let first_start = box_meta.get(&scratch.boxes[first].id).map_or(lead_index, |&(idx, _)| idx);
-            let (logical_x, prefix_w) =
-                logical_prefix_before(layout, box_meta, line, &scratch.boxes[first], first_start, at, &mut scratch.before);
-            let prefix_start = (logical_x - prefix_w).max(0.0);
-
-            let fix = if prefix_start < 0.5 {
-                if trail.is_some() {
-                    None
-                } else if !has_label {
-                    layout.get(li + 1).and_then(|next| {
-                        orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(lead.id | 1), caps, key, &mut scratch.next_clusters)
-                    })
-                } else if !wrap_anywhere {
-                    layout.get(li + 1).and_then(|next| {
-                        let nm = next.metrics();
-                        let t = next.items().find_map(|it| match it { PositionedItem::InlineBox(b) if b.id == lead.id | 1 => Some(b), _ => None })?;
-                        let x = t.x - nm.inline_min_coord - nm.offset;
-                        (x < 0.5).then_some(LineCap::Width(m.advance + x + t.width + 1.0))
-                    })
-                } else {
-                    None
+        if has_pills {
+            scratch.boxes.clear();
+            scratch.boxes.extend(line.items().filter_map(|it| match it {
+                PositionedItem::InlineBox(b) if b.id & PILL_BOX != 0 => Some(PillBox { id: b.id, x: b.x, width: b.width }),
+                _ => None,
+            }));
+            let use_trail_index = scratch.boxes.len() > PILL_TRAIL_INDEX_THRESHOLD;
+            if use_trail_index {
+                scratch.trails.clear();
+                for (i, b) in scratch.boxes.iter().enumerate() {
+                    if b.id & 1 == 1 { scratch.trails.entry(b.id).or_insert(i); }
                 }
-            } else {
-                Some(shrink_before_box(logical_x, prefix_w, scratch.boxes[first].width, true))
-            };
-            if let Some(cap_val) = fix && caps.insert_anchored(key, anchor, cap_val) {
+            }
+            let mut adjusted = false;
+            for (k, lead) in scratch.boxes.iter().enumerate().filter(|(_, b)| b.id & 1 == 0) {
+                let trail = if use_trail_index {
+                    scratch.trails.get(&(lead.id | 1)).map(|&i| &scratch.boxes[i])
+                } else {
+                    scratch.boxes.iter().find(|b| b.id == lead.id | 1)
+                };
+                if trail.is_some_and(|t| at(t.x) + t.width <= room + 0.5) { continue; }
+                let Some(&(lead_index, _)) = box_meta.get(&lead.id) else { continue };
+                let trail_end = box_meta.get(&(lead.id | 1)).map_or(usize::MAX, |&(idx, _)| idx);
+                let bare_icon = lead.id & PILL_BARE != 0;
+                let has_label = has_label_on_line(line, lead_index, trail_end);
+                if bare_icon && has_label && m.advance - m.hanging_advance <= room + 0.5 { continue; }
+                let mut first = k;
+                while first >= 2
+                    && scratch.boxes[first - 1].id & 1 == 1
+                    && (scratch.boxes[first - 1].x + scratch.boxes[first - 1].width - scratch.boxes[first].x).abs() < 0.5
+                    && scratch.boxes[first - 2].id == scratch.boxes[first - 1].id & !1
+                {
+                    first -= 2;
+                }
+                let first_start = box_meta.get(&scratch.boxes[first].id).map_or(lead_index, |&(idx, _)| idx);
+                let (logical_x, prefix_w) =
+                    logical_prefix_before(layout, box_meta, line, scratch.boxes[first], first_start, at, &mut scratch.before);
+                let prefix_start = (logical_x - prefix_w).max(0.0);
+                let fix = if prefix_start < 0.5 {
+                    if trail.is_some() {
+                        None
+                    } else if !has_label {
+                        layout.get(li + 1).and_then(|next| {
+                            orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(lead.id | 1), caps, key, &mut scratch.next_clusters)
+                        })
+                    } else if !wrap_anywhere {
+                        layout.get(li + 1).and_then(|next| {
+                            let nm = next.metrics();
+                            let t = next.items().find_map(|it| match it { PositionedItem::InlineBox(b) if b.id == lead.id | 1 => Some(b), _ => None })?;
+                            let x = t.x - nm.inline_min_coord - nm.offset;
+                            (x < 0.5).then_some(LineCap::Width(m.advance + x + t.width + 1.0))
+                        })
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(shrink_before_box(logical_x, prefix_w, scratch.boxes[first].width, true))
+                };
+                if let Some(cap_val) = fix && caps.insert_anchored(key, get_anchor(), cap_val) {
+                    changed = true;
+                    skip_line = Some((key.0, key.1 + 1));
+                    adjusted = true;
+                    break;
+                }
+            }
+            if adjusted { continue; }
+            if wrap_anywhere
+                && scratch.boxes.iter().any(|b| b.id & PILL_BARE == 0)
+                && let Some(cap_val) = split_overflowing_pill_line(box_meta, line, room, &mut scratch.atoms)
+                && caps.insert_anchored(key, get_anchor(), cap_val)
+            {
                 changed = true;
                 skip_line = Some((key.0, key.1 + 1));
-                adjusted = true;
-                break;
+                continue;
             }
         }
-        if adjusted { continue; }
-        if wrap_anywhere
-            && scratch.boxes.iter().any(|b| b.id & PILL_BARE == 0)
-            && let Some(cap_val) = split_overflowing_pill_line(box_meta, line, room, &mut scratch.atoms)
-            && caps.insert_anchored(key, anchor, cap_val)
-        {
-            changed = true;
-            skip_line = Some((key.0, key.1 + 1));
-            continue;
-        }
-        let lr = line.text_range();
-        let orphaned_lead = line.items().find_map(|it| match it {
-            PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 && b.id & 1 == 0 => {
-                let &(ib_index, _) = box_meta.get(&b.id)?;
-                if !(lr.start >= lr.end || ib_index >= lr.end) { return None; }
-                let (logical_x, prefix_w) =
-                    logical_prefix_before(layout, box_meta, line, &b, ib_index, at, &mut scratch.before);
-                if (logical_x - prefix_w).max(0.0) < 0.5 {
-                    layout.get(li + 1).and_then(|next| {
-                        orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(b.id | 1), caps, key, &mut scratch.next_clusters)
-                    })
-                } else {
-                    Some(shrink_before_box(logical_x, prefix_w, b.width, false))
+        if has_span_boxes {
+            let lr = line.text_range();
+            let orphaned_lead = line.items().find_map(|it| match it {
+                PositionedItem::InlineBox(b) if b.id & SPAN_BOX != 0 && b.id & 1 == 0 => {
+                    let &(ib_index, _) = box_meta.get(&b.id)?;
+                    if !(lr.start >= lr.end || ib_index >= lr.end) { return None; }
+                    let pb = PillBox { id: b.id, x: b.x, width: b.width };
+                    let (logical_x, prefix_w) = logical_prefix_before(layout, box_meta, line, pb, ib_index, at, &mut scratch.before);
+                    if (logical_x - prefix_w).max(0.0) < 0.5 {
+                        layout.get(li + 1).and_then(|next| {
+                            orphan_line_fix(layout, box_meta, line, next, room, wrap_anywhere, Some(b.id | 1), caps, key, &mut scratch.next_clusters)
+                        })
+                    } else {
+                        Some(shrink_before_box(logical_x, prefix_w, b.width, false))
+                    }
                 }
+                _ => None,
+            });
+            if let Some(cap_val) = orphaned_lead && caps.insert_anchored(key, get_anchor(), cap_val) {
+                changed = true;
+                skip_line = Some((key.0, key.1 + 1));
+                continue;
             }
-            _ => None,
-        });
-        if let Some(cap_val) = orphaned_lead && caps.insert_anchored(key, anchor, cap_val) {
-            changed = true;
-            skip_line = Some((key.0, key.1 + 1));
-            continue;
         }
-        if let Some(next) = layout.get(li + 1) {
+        if (has_span_boxes || (wrap_anywhere && has_pills)) && let Some(next) = layout.get(li + 1) {
             let (nm, nr) = (next.metrics(), next.text_range());
             let orphaned_trail = next.items().find_map(|it| match it {
                 PositionedItem::InlineBox(b)
@@ -407,22 +507,22 @@ pub(super) fn collect_misplaced_pills(
                             Some(LineCap::Chars(prev_n + 1))
                         } else if vis_clusters >= 2 && prev_n > in_flow_boxes + 1 {
                             let dec = LineCap::Chars(prev_n - 1);
-                            (!caps.contains_anchored(key.0, anchor, dec)).then_some(dec)
+                            (!caps.contains_anchored(key.0, get_anchor(), dec)).then_some(dec)
                         } else {
                             None
                         }
                     } else if m.advance + x + tw <= room
-                        && !caps.contains_anchored(key.0, anchor, LineCap::Width(room))
+                        && !caps.contains_anchored(key.0, get_anchor(), LineCap::Width(room))
                     {
                         Some(LineCap::Width(room))
                     } else {
                         let shrink = (m.advance - 1.0).min((room - tw).max(1.0)).max(1.0);
-                        (m.advance > 1.5 && !caps.contains_anchored(key.0, anchor, LineCap::Width(shrink)))
+                        (m.advance > 1.5 && !caps.contains_anchored(key.0, get_anchor(), LineCap::Width(shrink)))
                             .then_some(LineCap::Width(shrink))
                     }
                 } else if tid & PILL_BOX == 0 {
                     let shrink = (m.advance - 1.0).max(1.0);
-                    Some(if m.advance > 1.5 && !caps.contains_anchored(key.0, anchor, LineCap::Width(shrink)) {
+                    Some(if m.advance > 1.5 && !caps.contains_anchored(key.0, get_anchor(), LineCap::Width(shrink)) {
                         LineCap::Width(shrink)
                     } else {
                         LineCap::Width(m.advance + x + tw + 1.0)
@@ -430,7 +530,7 @@ pub(super) fn collect_misplaced_pills(
                 } else {
                     None
                 };
-                if let Some(cap_val) = cap_val && caps.insert_anchored(key, anchor, cap_val) {
+                if let Some(cap_val) = cap_val && caps.insert_anchored(key, get_anchor(), cap_val) {
                     changed = true;
                     skip_line = Some((key.0, key.1 + 1));
                 }
@@ -439,3 +539,6 @@ pub(super) fn collect_misplaced_pills(
     }
     changed
 }
+#[cfg(test)]
+#[path = "pills_fast_tests.rs"]
+mod fast_tests;
