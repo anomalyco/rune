@@ -6,6 +6,79 @@ use std::f32::consts::PI;
 
 use super::{gnoise, hu, push_samples, ss, u01};
 
+const MAX_STRANDS: usize = 3;
+
+#[derive(Default, Debug)]
+struct PingPong {
+    a: Vec<f32>,
+    b: Vec<f32>,
+    peak: usize,
+}
+
+impl PingPong {
+    fn clear(&mut self) {
+        self.a = Vec::new();
+        self.b = Vec::new();
+        self.peak = 0;
+    }
+
+    fn shrink_4x(&mut self) {
+        shrink_buf(&mut self.a, self.peak);
+        shrink_buf(&mut self.b, self.peak);
+    }
+}
+
+/// Reusable scratch buffers for `Fx::Electric` CPU table generation.
+///
+/// Starts empty (zero heap allocation) until an electric layer survives culling.
+/// Call [`Self::begin_frame`] before packing a frame's layers and [`Self::finish_frame`]
+/// (or [`Self::clear`] when no electric layer survived) afterward to drop burst capacity.
+#[derive(Default, Debug)]
+pub(crate) struct LightningScratch {
+    paths: [Vec<f32>; MAX_STRANDS],
+    peak_paths: [usize; MAX_STRANDS],
+    mpd: PingPong,
+    blur: PingPong,
+}
+
+impl LightningScratch {
+    /// Resets per-frame high-water marks before preparing a frame's layers.
+    pub(crate) fn begin_frame(&mut self) {
+        self.peak_paths = [0; MAX_STRANDS];
+        self.mpd.peak = 0;
+        self.blur.peak = 0;
+    }
+
+    /// Drops all retained scratch buffers back to zero capacity.
+    pub(crate) fn clear(&mut self) {
+        for buf in &mut self.paths {
+            *buf = Vec::new();
+        }
+        self.mpd.clear();
+        self.blur.clear();
+        self.begin_frame();
+    }
+
+    /// Shrinks buffers at least 4x larger than the frame's peak, releasing unused ones.
+    pub(crate) fn finish_frame(&mut self) {
+        for (buf, &peak) in self.paths.iter_mut().zip(&self.peak_paths) {
+            shrink_buf(buf, peak);
+        }
+        self.mpd.shrink_4x();
+        self.blur.shrink_4x();
+    }
+}
+
+#[inline]
+fn shrink_buf(buf: &mut Vec<f32>, peak: usize) {
+    buf.clear();
+    if peak == 0 {
+        *buf = Vec::new();
+    } else if peak.checked_mul(4).is_some_and(|t| buf.capacity() >= t) {
+        buf.shrink_to(peak);
+    }
+}
+
 /// Multi-octave lateral displacement for bolts, ~[-1.6, 1.6].
 fn disp(x0: f32, t0: f32, per0: i32, seed: u32, oct: u32) -> f32 {
     let (mut x, mut t, mut a, mut s, mut n, mut per) = (x0, t0, 1.0f32, 0.0f32, 0.0f32, per0);
@@ -26,17 +99,21 @@ fn disp(x0: f32, t0: f32, per0: i32, seed: u32, oct: u32) -> f32 {
 
 /// Approximate Gaussian blur (three box passes) of a sampled path, radius in samples.
 /// `wrap`: periodic (border loops) or clamped (arcs).
-fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
+fn blur3<'a>(v: &'a [f32], radius: f32, wrap: bool, blur: &'a mut PingPong) -> &'a [f32] {
     if v.len() < 4 || !radius.is_finite() || radius <= 0.0 {
-        return v.to_vec();
+        return v;
     }
     let n = v.len() as i64;
     let r = ((radius * 0.58).round() as i64).clamp(0, n / 2 - 1);
     if r == 0 {
-        return v.to_vec();
+        return v;
     }
-    let mut a = v.to_vec();
-    let mut b = vec![0.0f32; v.len()];
+    blur.peak = blur.peak.max(v.len());
+    let (a, b) = (&mut blur.a, &mut blur.b);
+    a.clear();
+    a.extend_from_slice(v);
+    b.clear();
+    b.resize(v.len(), 0.0);
     let idx = |i: i64| -> usize {
         if wrap {
             i.rem_euclid(n) as usize
@@ -67,9 +144,9 @@ fn blur3(v: &[f32], radius: f32, wrap: bool) -> Vec<f32> {
                 lo = logical_lo.max(0) as usize;
             }
         }
-        std::mem::swap(&mut a, &mut b);
+        std::mem::swap(a, b);
     }
-    a
+    &blur.a
 }
 
 fn rrect_total(rect: Rect, r: f32) -> f32 {
@@ -158,17 +235,21 @@ fn ghost_env(g: f32) -> f32 {
     0.9 * (-g / 0.07).exp()
 }
 
-/// Midpoint displacement. `pts` are the coarse points (pinned arc ends, or a loop); every level
-/// halves each segment and pushes the new midpoint sideways by `amp(level)` x gaussian. Levels
-/// below `memory` follow the channel seed (shared by re-strikes), finer ones the strike's own.
-fn mpd(mut pts: Vec<f32>, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32, channel: u32, strike: u32, memory: u32) -> Vec<f32> {
+/// Midpoint displacement in place inside `buf.a` (using `buf.b` as the ping-pong target).
+/// `buf.a` holds the coarse points (pinned arc ends, or a loop); every level halves each segment
+/// and pushes the new midpoint sideways by `amp(level)` x gaussian. Levels below `memory` follow
+/// the channel seed (shared by re-strikes), finer ones the strike's own.
+fn mpd(buf: &mut PingPong, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32, channel: u32, strike: u32, memory: u32) {
     let final_cap = if periodic {
-        pts.len().checked_shl(levels).unwrap_or(pts.len())
+        buf.a.len().checked_shl(levels).unwrap_or(buf.a.len())
     } else {
-        pts.len().saturating_sub(1).checked_shl(levels).map_or(pts.len(), |n| n + 1)
+        buf.a.len().saturating_sub(1).checked_shl(levels).map_or(buf.a.len(), |n| n + 1)
     };
+    buf.peak = buf.peak.max(final_cap);
+    let (pts, next) = (&mut buf.a, &mut buf.b);
     pts.reserve(final_cap.saturating_sub(pts.len()));
-    let mut next = Vec::with_capacity(final_cap);
+    next.clear();
+    next.reserve(final_cap);
     for lv in 0..levels {
         let m = pts.len();
         let seg = if periodic { m } else { m - 1 };
@@ -183,9 +264,8 @@ fn mpd(mut pts: Vec<f32>, periodic: bool, levels: u32, amp: impl Fn(u32) -> f32,
         if !periodic {
             next.push(pts[m - 1]);
         }
-        std::mem::swap(&mut pts, &mut next);
+        std::mem::swap(pts, next);
     }
-    pts
 }
 
 /// Linear resample of control points: keeps the kinks sharp. `limit` soft-clamps the offset (0 flattens it).
@@ -247,12 +327,18 @@ pub(crate) fn arc_reach(p: &ElectricParams, l: f32) -> f32 {
     fin(2.0 * arc_amp(p, l) + forks, forks)
 }
 
-fn push_blurred(data: &mut Vec<[f32; 4]>, v: &[f32], glow: f32, step: f32, wrap: bool) {
+fn push_blurred(data: &mut Vec<[f32; 4]>, v: &[f32], glow: f32, step: f32, wrap: bool, blur: &mut PingPong) {
     if step.is_finite() && step > 0.0 {
-        push_samples(data, &blur3(v, fin(glow * 1.2 / step, 0.0), wrap));
+        push_samples(data, blur3(v, fin(glow * 1.2 / step, 0.0), wrap, blur));
     } else {
         push_samples(data, v);
     }
+}
+
+/// Convenience wrapper using throwaway scratch buffers for unit tests.
+#[cfg(test)]
+pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, reduced: bool, data: &mut Vec<[f32; 4]>) -> [f32; 4] {
+    electric_with_scratch(p, shape, t, seed, reduced, data, &mut LightningScratch::default())
 }
 
 /// Electric tables. Layout at `first`: [N, strands, forks, 0], [strand brightness k0..k2, 0],
@@ -262,7 +348,15 @@ fn push_blurred(data: &mut Vec<[f32; 4]>, v: &[f32], glow: f32, step: f32, wrap:
 /// Arc and Border are lightning: a fractal (midpoint-displacement) bolt that strikes, holds,
 /// and re-strikes, mostly down the same channel. Strand 0 is the live strike; strands 1 and 2
 /// are the previous strikes' afterimages. Forks branch off at the strike and die away.
-pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, reduced: bool, data: &mut Vec<[f32; 4]>) -> [f32; 4] {
+pub(crate) fn electric_with_scratch(
+    p: &ElectricParams,
+    shape: Shape,
+    t: f32,
+    seed: u32,
+    reduced: bool,
+    data: &mut Vec<[f32; 4]>,
+    scratch: &mut LightningScratch,
+) -> [f32; 4] {
     let first = data.len() as f32;
     let amplitude = fin(p.amplitude, 0.0).max(0.0);
     let freq = fin(p.frequency, 0.0).max(0.0) / 100.0;
@@ -270,7 +364,7 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
     let glow = fin(p.glow, 0.0).max(0.0);
     let flicker = fin(p.flicker, 0.0).clamp(0.0, 1.0);
     let fork_len = fin(p.fork_len, 0.0).max(0.0);
-    let strands = if p.zap.is_some() { 1 } else { p.strands.clamp(1, 3) as usize };
+    let strands = if p.zap.is_some() { 1 } else { p.strands.clamp(1, MAX_STRANDS as u32) as usize };
     let rate = if reduced { 0.0 } else { fin(p.forks, 0.0).max(0.0) };
     let st = Strikes::new(if reduced || p.zap.is_some() { 0.0 } else { speed }, seed);
     let (k, age, dur) = if reduced && p.zap.is_none() { (0, 1.0, f32::INFINITY) } else { st.at(t - p.zap.unwrap_or(0.0)) };
@@ -306,19 +400,26 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
             let amp = arc_amp(p, l);
             let levels = (fin(l * freq * 6.0, 8.0).max(8.0).log2().ceil() as u32).clamp(3, 8);
             // Self-similar roughness: each halving keeps 2^-0.62 of the offset.
-            let path = |ks: i32| {
-                let ctrl = mpd(vec![0.0, 0.0], false, levels, |lv| amp * 0.65 * 2f32.powf(-0.62 * lv as f32), st.channel(ks), st.strike_seed(ks), 2);
-                let mut v = vec![0.0f32; n];
-                resample(&ctrl, &mut v, false, amp * 2.0);
-                v
-            };
-            let paths: Vec<Vec<f32>> = (0..strands.max(2) as i32).map(|j| path(k.saturating_sub(j))).collect();
-            for v in &paths[..strands] {
+            let count = strands.max(2);
+            let mpd_cap = (1usize << levels) + 1;
+            for j in 0..count {
+                let ks = k.saturating_sub(j as i32);
+                scratch.mpd.a.clear();
+                scratch.mpd.a.reserve(mpd_cap);
+                scratch.mpd.a.extend_from_slice(&[0.0, 0.0]);
+                mpd(&mut scratch.mpd, false, levels, |lv| amp * 0.65 * 2f32.powf(-0.62 * lv as f32), st.channel(ks), st.strike_seed(ks), 2);
+                scratch.peak_paths[j] = scratch.peak_paths[j].max(n);
+                let v = &mut scratch.paths[j];
+                v.clear();
+                v.resize(n, 0.0);
+                resample(&scratch.mpd.a, v, false, amp * 2.0);
+            }
+            for v in &scratch.paths[..strands] {
                 push_samples(data, v);
             }
             // The halo follows the blurred path (a real bloom of the line), so it never striates.
-            for v in &paths[..strands] {
-                push_blurred(data, v, glow, step, false);
+            for v in &scratch.paths[..strands] {
+                push_blurred(data, v, glow, step, false, &mut scratch.blur);
             }
             let dir = [(dx / l64) as f32, (dy / l64) as f32];
             let nrm = [-dir[1], dir[0]];
@@ -338,7 +439,7 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
                     if u01(hk) > rate || fage > life || fage < 0.0 {
                         continue;
                     }
-                    let path = &paths[j as usize];
+                    let path = &scratch.paths[j as usize];
                     let u0 = 0.12 + 0.73 * u01(hk + 3);
                     let i0 = ((u0 * (n - 1) as f32) as usize).clamp(2, n - 3);
                     let slope = if step > 0.0 { fin((path[i0 + 2] - path[i0 - 2]) / (4.0 * step), 0.0) } else { 0.0 };
@@ -367,25 +468,34 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
             let n = (total.ceil() as usize).clamp(64, 2048).next_multiple_of(4);
             let step = total / n as f32;
             let cells = fin(total * freq, 0.0).round().clamp(3.0, 4096.0) as usize;
-            let path = |ks: i32| {
+            let count = strands.max(2);
+            let mpd_cap = cells << 3;
+            for j in 0..count {
+                let ks = k.saturating_sub(j as i32);
                 let ch = st.channel(ks);
-                let coarse: Vec<f32> = (0..cells).map(|i| fin(amplitude * 0.7 * gauss3(hu(ch, i as u32 * 3 + 5)), 0.0)).collect();
-                let ctrl = mpd(coarse, true, 3, |lv| amplitude * 0.7 * 2f32.powf(-0.62 * (lv + 1) as f32), ch, st.strike_seed(ks), 1);
-                let mut v = vec![0.0f32; n];
-                resample(&ctrl, &mut v, true, amplitude * 1.7);
-                v
-            };
-            let paths: Vec<Vec<f32>> = (0..strands.max(2) as i32).map(|j| path(k.saturating_sub(j))).collect();
-            for v in &paths[..strands] {
+                scratch.mpd.a.clear();
+                scratch.mpd.a.reserve(mpd_cap);
+                scratch.mpd.a.extend((0..cells).map(|i| fin(amplitude * 0.7 * gauss3(hu(ch, i as u32 * 3 + 5)), 0.0)));
+                mpd(&mut scratch.mpd, true, 3, |lv| amplitude * 0.7 * 2f32.powf(-0.62 * (lv + 1) as f32), ch, st.strike_seed(ks), 1);
+                scratch.peak_paths[j] = scratch.peak_paths[j].max(n);
+                let v = &mut scratch.paths[j];
+                v.clear();
+                v.resize(n, 0.0);
+                resample(&scratch.mpd.a, v, true, amplitude * 1.7);
+            }
+            for v in &scratch.paths[..strands] {
                 push_samples(data, v);
             }
-            for v in &paths[..strands] {
-                push_blurred(data, v, glow, step, true);
+            for v in &scratch.paths[..strands] {
+                push_blurred(data, v, glow, step, true, &mut scratch.blur);
             }
-            let mut buf = vec![0.0f32; n];
+            scratch.blur.peak = scratch.blur.peak.max(n);
+            let buf = &mut scratch.blur.a;
+            buf.clear();
+            buf.resize(n, 0.0);
             for j in 0..strands {
-                crawl(&mut buf, cells, speed, t, seed.wrapping_add(j as u32 * 7919), j as f32, false);
-                push_samples(data, &buf);
+                crawl(buf, cells, speed, t, seed.wrapping_add(j as u32 * 7919), j as f32, false);
+                push_samples(data, buf);
             }
             let mut forks = 0;
             'strikes: for j in 0..2 {
@@ -406,7 +516,7 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
                     let i0 = ((u01(hk + 3) * n as f32) as usize).min(n - 1);
                     let len = fin(fork_len * (0.6 + 0.6 * u01(hk + 4)), 0.0);
                     let (grow, lifee, heat) = fork_env(fage, life);
-                    data.push([i0 as f32 * step, total, paths[j as usize][i0], 0.0]);
+                    data.push([i0 as f32 * step, total, scratch.paths[j as usize][i0], 0.0]);
                     data.push([len, grow, lifee * bright[0].max(0.6), heat]);
                     push_samples(data, &fork_walk(hk, len));
                     forks += 1;
@@ -424,15 +534,18 @@ pub(crate) fn electric(p: &ElectricParams, shape: Shape, t: f32, seed: u32, redu
             let cells = fin(total * freq, 0.0).round().clamp(3.0, 4096.0) as i32;
             let sp = speed * 0.35;
             let tm = if reduced { 0.0 } else { t };
-            let mut buf = vec![0.0f32; n];
+            scratch.peak_paths[0] = scratch.peak_paths[0].max(n);
+            let buf = &mut scratch.paths[0];
+            buf.clear();
+            buf.resize(n, 0.0);
             for (i, v) in buf.iter_mut().enumerate() {
                 let x = i as f32 / n as f32 * cells as f32;
                 *v = fin(disp(x, tm * sp, cells, seed, 3) * amplitude, 0.0);
             }
-            push_samples(data, &buf);
-            push_blurred(data, &buf, glow, step, true);
-            crawl(&mut buf, cells as usize, speed, tm, seed, 0.0, true);
-            push_samples(data, &buf);
+            push_samples(data, buf);
+            push_blurred(data, buf, glow, step, true, &mut scratch.blur);
+            crawl(buf, cells as usize, speed, tm, seed, 0.0, true);
+            push_samples(data, buf);
             let mut forks = 0;
             for j in 0..5u32 {
                 let Some(f) = fork_slot(seed, j, t, rate * 0.5, 0.3, 0.25) else { continue };
@@ -493,3 +606,7 @@ fn fork_slot(seed: u32, j: u32, t: f32, rate: f32, base_p: f32, var_p: f32) -> O
     }
     Some(ForkSlot { hk, age, life })
 }
+
+#[cfg(test)]
+#[path = "lightning_tests.rs"]
+mod lightning_tests;
