@@ -106,14 +106,15 @@ pub(super) fn is_owned_sub_id(id: AkId) -> bool {
 pub(super) fn remove_sent_subtree(
     sent_prints: &mut rune_core::fx::FxHashMap<AkId, u64>,
     sent_sub_children: &mut rune_core::fx::FxHashMap<u64, Vec<AkId>>,
+    stack: &mut Vec<AkId>,
     root: AkId,
 ) {
-    let mut stack = vec![root];
+    stack.clear(); sent_prints.remove(&root);
+    let Some(kids) = sent_sub_children.remove(&root.0) else { return };
+    stack.extend(kids);
     while let Some(id) = stack.pop() {
         sent_prints.remove(&id);
-        if let Some(kids) = sent_sub_children.remove(&id.0) {
-            stack.extend(kids);
-        }
+        if let Some(kids) = sent_sub_children.remove(&id.0) { stack.extend(kids); }
     }
 }
 
@@ -290,7 +291,7 @@ impl A11yTree {
             let (s_len, k_len) = { let v = self.cache.as_view(); (v.slots.len(), v.kids.len()) };
             self.cache.shrink_oversized();
             self.key_index.shrink_oversized(self.cache.prev_nodes_len(), self.cache.prev_nodes_gen());
-            self.build_scratch.shrink_oversized(s_len, k_len);
+            self.build_scratch.shrink_oversized(s_len, k_len, self.live_modal.len());
         }
         let cs = if release_scratch { 0 } else { spr };
         self.changed_scratch.clear(); if self.changed_scratch.capacity() > cs.max(64) { self.changed_scratch.shrink_to(cs); }
@@ -308,7 +309,7 @@ impl A11yTree {
             || cache::is_hash_oversized(self.sent_text_hashes.capacity(), self.sent_text_hashes.len(), 8)
             || self.cache.is_oversized()
             || self.key_index.is_oversized(n_len, n_gen)
-            || self.build_scratch.is_oversized(s_len, k_len)
+            || self.build_scratch.is_oversized(s_len, k_len, self.live_modal.len())
     }
 
     /// Reclaims oversized canonical tree, `WalkCache`, and `KeyIndexCache` buffers with 2x
@@ -353,46 +354,35 @@ impl A11yTree {
         matches!(self.live_modal.get(&id.0), Some(ModalLive::Muted(_)))
     }
 
-    fn sync_modal_live(&mut self, found: WalkView<'_>, full: bool) {
+    fn sync_modal_live(&mut self, found: WalkView<'_>, full: bool, keep: &mut rune_core::fx::FxHashSet<u64>) {
+        keep.clear();
+        if self.live_modal.is_empty() && found.modal_hidden_live.is_empty() { return; }
         if full {
             self.live_modal.clear();
-            for &(id, sig) in found.modal_hidden_live {
-                self.live_modal.insert(id, ModalLive::Hidden(sig));
-            }
+            self.live_modal.extend(found.modal_hidden_live.iter().map(|&(id, sig)| (id, ModalLive::Hidden(sig))));
             return;
         }
-        let mut keep = rune_core::fx::FxHashSet::default();
         for &(id, _) in found.modal_hidden_live {
             match self.live_modal.get(&id).copied() {
                 Some(ModalLive::Hidden(_)) => { keep.insert(id); }
-                Some(ModalLive::Muted(sig)) => {
-                    self.live_modal.insert(id, ModalLive::Hidden(sig));
-                    keep.insert(id);
-                }
-                None => {
-                    if let Some(prev_sig) = self.live_sigs.get(&id).copied() {
-                        self.live_modal.insert(id, ModalLive::Hidden(prev_sig));
-                        keep.insert(id);
-                    }
-                }
+                Some(ModalLive::Muted(sig)) => { self.live_modal.insert(id, ModalLive::Hidden(sig)); keep.insert(id); }
+                None => if let Some(sig) = self.live_sigs.get(&id).copied() {
+                    self.live_modal.insert(id, ModalLive::Hidden(sig)); keep.insert(id);
+                },
             }
         }
+        if self.live_modal.is_empty() { return; }
         for s in found.slots {
-            let id = s.id.0;
-            let Some(entry) = self.live_modal.get(&id).copied() else { continue };
-            let Some(cur_sig) = s.live_sig else { continue };
-            match entry {
-                ModalLive::Hidden(prev_sig) if cur_sig == prev_sig && !self.sent_top_ids.contains(&id) => {
-                    self.live_modal.insert(id, ModalLive::Muted(prev_sig));
-                    keep.insert(id);
+            let (id, Some(cur)) = (s.id.0, s.live_sig) else { continue };
+            match self.live_modal.get(&id).copied() {
+                Some(ModalLive::Hidden(p)) if cur == p && !self.sent_top_ids.contains(&id) => {
+                    self.live_modal.insert(id, ModalLive::Muted(p)); keep.insert(id);
                 }
-                ModalLive::Muted(prev_sig) if cur_sig == prev_sig => {
-                    keep.insert(id);
-                }
+                Some(ModalLive::Muted(p)) if cur == p => { keep.insert(id); }
                 _ => {}
             }
         }
-        self.live_modal.retain(|id, _| keep.contains(id));
+        self.live_modal.retain(|id, _| keep.contains(id)); keep.clear();
     }
 }
 

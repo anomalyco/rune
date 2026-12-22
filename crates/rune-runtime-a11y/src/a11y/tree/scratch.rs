@@ -1,6 +1,6 @@
 //! Reusable per-update scratch buffers owned by [`super::A11yTree`] for changed-slot
 //! classification, flat child-CSR construction in `walk::build_with_scratch`, temporary text-node
-//! staging, and delta removal `live_slots` lookup.
+//! staging, delta/scroll `live_slots` lookup, `modal_keep` retention, and `remove_stack` traversal.
 
 #![forbid(unsafe_code)]
 
@@ -25,6 +25,8 @@ pub struct BuildScratch {
     pub(super) elem_kids: Vec<(u64, u32)>,
     pub(super) text_out: Vec<(AkId, AkNode)>,
     pub(super) live_slots: FxHashSet<u64>,
+    pub(super) modal_keep: FxHashSet<u64>,
+    pub(super) remove_stack: Vec<AkId>,
 }
 
 impl BuildScratch {
@@ -48,10 +50,12 @@ impl BuildScratch {
             + vec_bytes(&self.elem_kids)
             + vec_bytes(&self.text_out)
             + self.live_slots.capacity().saturating_mul(std::mem::size_of::<u64>())
+            + self.modal_keep.capacity().saturating_mul(std::mem::size_of::<u64>())
+            + vec_bytes(&self.remove_stack)
     }
 
     #[inline]
-    pub(super) fn is_oversized(&self, live_slots: usize, live_kids: usize) -> bool {
+    pub(super) fn is_oversized(&self, live_slots: usize, live_kids: usize, live_modal: usize) -> bool {
         let s_thresh = live_slots.saturating_mul(2).max(OVERSIZED_FLOOR);
         let k_thresh = live_kids.saturating_mul(2).max(OVERSIZED_FLOOR);
         self.slot_bucket.capacity() > s_thresh
@@ -59,7 +63,9 @@ impl BuildScratch {
             || self.child_cursor.capacity() > s_thresh
             || self.child_ids.capacity() > k_thresh
             || self.elem_kids.capacity() > s_thresh
+            || self.remove_stack.capacity() > k_thresh
             || is_hash_oversized(self.live_slots.capacity(), live_slots, 64)
+            || is_hash_oversized(self.modal_keep.capacity(), live_modal, 16)
     }
 
     /// Trims the transient `text_out` staging buffer independently so a single multi-line text
@@ -72,7 +78,7 @@ impl BuildScratch {
         }
     }
 
-    pub(super) fn shrink_oversized(&mut self, live_slots: usize, live_kids: usize) {
+    pub(super) fn shrink_oversized(&mut self, live_slots: usize, live_kids: usize, live_modal: usize) {
         let s_cap = target_cap(live_slots.saturating_add(1), 64);
         let k_cap = target_cap(live_kids, 64);
         clear_cap(&mut self.slot_bucket, s_cap);
@@ -80,11 +86,17 @@ impl BuildScratch {
         clear_cap(&mut self.child_cursor, s_cap);
         clear_cap(&mut self.child_ids, k_cap);
         clear_cap(&mut self.elem_kids, s_cap);
+        clear_cap(&mut self.remove_stack, k_cap);
         self.trim_text_out();
         let ls_cap = target_cap(live_slots, 64);
         self.live_slots.clear();
         if self.live_slots.capacity() > crate::runtime::hash_usable_cap(ls_cap) {
             self.live_slots.shrink_to(ls_cap);
+        }
+        let mk_cap = target_cap(live_modal, 16);
+        self.modal_keep.clear();
+        if self.modal_keep.capacity() > crate::runtime::hash_usable_cap(mk_cap) {
+            self.modal_keep.shrink_to(mk_cap);
         }
     }
 
@@ -99,6 +111,9 @@ impl BuildScratch {
         clear_cap(&mut self.text_out, 0);
         self.live_slots.clear();
         self.live_slots.shrink_to_fit();
+        self.modal_keep.clear();
+        self.modal_keep.shrink_to_fit();
+        clear_cap(&mut self.remove_stack, 0);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]
@@ -123,3 +138,7 @@ impl BuildScratch {
         self.text_out.reserve(additional);
     }
 }
+
+#[cfg(test)]
+#[path = "tree_update_fast_tests.rs"]
+mod fast_tests;
