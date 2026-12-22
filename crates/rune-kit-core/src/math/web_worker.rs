@@ -23,7 +23,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use js_sys::{Array, ArrayBuffer, Object, Reflect, Uint8Array};
-use rune::Color;
+use rune::{Color, Pixels};
 use rune::machine::Attempt;
 use rune_core::time::web_timers::{self, WebTimerCancel};
 use wasm_bindgen::closure::Closure;
@@ -33,7 +33,7 @@ use web_sys::{
     RequestInit, Response, Url, Worker,
 };
 
-use super::cache::MATH_GAUGE;
+use super::cache::{self, MATH_GAUGE};
 use super::raster;
 use super::web_assets::{
     ASSET_FETCH_TIMEOUT_MS, AssetEffect, AssetEvent, AssetMachine, BundleStatus, MAX_ASSET_FETCH_BYTES, MathAsset,
@@ -87,6 +87,7 @@ struct Job {
     em_pt: f32,
     ink: Color,
     scale: f32,
+    reload: Option<Pixels>,
 }
 
 /// A started worker and the handlers it calls.
@@ -496,7 +497,7 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                     } else {
                         for job in pending {
                             if cell.borrow().assets.is_failed() {
-                                finish_job(job.key, None);
+                                finish(job, None);
                             } else {
                                 drive(cell, Event::Enqueue { job, now: now() });
                             }
@@ -518,7 +519,7 @@ fn drive_assets(cell: &Rc<RefCell<WebSandbox>>, first: AssetEvent) {
                         abort_guard(&g);
                     }
                     for job in pending {
-                        finish_job(job.key, None);
+                        finish(job, None);
                     }
                     fail_waiting();
                 }
@@ -566,13 +567,7 @@ fn drive(cell: &Rc<RefCell<WebSandbox>>, first: Event<Job>) {
                         arm_timer(cell, attempt, due);
                     }
                 }
-                Effect::Finish { job, bytes } => {
-                    let rendered = bytes
-                        .as_deref()
-                        .and_then(wire::decode)
-                        .and_then(|dl| raster::rasterize(&dl, job.em_pt, job.ink, job.scale));
-                    finish_job(job.key, rendered);
-                }
+                Effect::Finish { job, bytes } => finish(job, bytes.as_deref()),
             }
         }
         if trigger_wasm_decode_failed {
@@ -747,7 +742,26 @@ pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
     })
 }
 
+fn finish(job: Job, bytes: Option<&[u8]>) {
+    let dl = bytes.and_then(wire::decode);
+    let Some(target) = job.reload else {
+        let rendered = dl.as_ref().and_then(|d| raster::rasterize_with_reload(d, job.em_pt, job.ink, job.scale, &job.key));
+        finish_job(job.key, rendered);
+        return;
+    };
+    let rendered = dl.as_ref().and_then(|d| raster::rasterize_bytes_for_key(d, &job.key));
+    cache::finish_reload(job.key, target, rendered);
+}
+
 pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
+    enqueue_job(Job { key, em_pt, ink, scale, reload: None })
+}
+
+pub(super) fn enqueue_reload(key: MathKey, target: Pixels) -> bool {
+    enqueue_job(Job { key, em_pt: 0.0, ink: Color::BLACK, scale: 1.0, reload: Some(target) })
+}
+
+fn enqueue_job(job: Job) -> bool {
     SANDBOX.with(|cell| {
         let status = {
             let st = cell.borrow();
@@ -758,7 +772,6 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
                 _ => status,
             }
         };
-        let job = Job { key, em_pt, ink, scale };
         match status {
             BundleStatus::Ready => {
                 drive(cell, Event::Enqueue { job, now: now() });
@@ -774,7 +787,7 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
                 true
             }
             BundleStatus::Failed => {
-                finish_job(job.key, None);
+                finish(job, None);
                 true
             }
         }

@@ -280,7 +280,7 @@ fn cache() -> &'static Mutex<MathCache> {
     CACHE.get_or_init(|| Mutex::new(MathCache::default()))
 }
 
-fn resume_from_rest() { if let Ok(mut g) = cache().lock() { g.finished.bump_all(); } notify_clients(); }
+fn resume_from_rest() { if let Ok(mut g) = cache().lock() { g.finished.bump_all(); } pump_waiting(); notify_clients(); }
 
 #[derive(Default)]
 struct ClientState {
@@ -356,6 +356,7 @@ impl Client {
             }
             drop(dropped_bitmaps);
             if still_resting {
+                cache::prune_waiting_reloads();
                 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
                 sandbox::request_rest();
                 raster::clear_font_store();
@@ -481,6 +482,7 @@ fn finish_job(key: MathKey, rendered: Option<raster::Rasterized>) {
     } else { (Vec::new(), Some(entry)) };
     drop(evicted);
     drop(discarded);
+    cache::drain_waiting_reloads_native();
     notify_clients();
 }
 
@@ -520,7 +522,7 @@ pub(super) fn read_stamped_math_urls() -> (Option<String>, Option<String>) {
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn fail_waiting() {
     let waiting: Vec<Waiting> =
-        CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| guard.waiting.drain(..).collect())).unwrap_or_default();
+        CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| { guard.clear_waiting_reloads(); guard.waiting.drain(..).collect() })).unwrap_or_default();
     for job in waiting {
         finish_job(job.key, None);
     }
@@ -556,7 +558,7 @@ fn set_web_math_base_url_inner(base_url: &str) {
 /// lives there).
 fn pump_waiting() {
     while !RESTING_ALL.load(Ordering::Acquire) {
-        let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { return };
+        let Some(job) = CACHE.get().and_then(|c| c.lock().ok()?.waiting.pop_front()) else { break };
         if !send(job.key.clone(), job.em_pt, job.ink, job.scale) {
             if let Ok(mut guard) = cache().lock() {
                 guard.waiting.push_front(job);
@@ -564,6 +566,7 @@ fn pump_waiting() {
             return;
         }
     }
+    cache::pump_waiting_reloads();
 }
 
 fn send(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
@@ -783,7 +786,7 @@ pub(crate) fn warm_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f
     let ratex_input = key.ratex_tex();
     let rendered = eval_wire_for_proof(&ratex_input).and_then(|bytes| {
         let dl = wire::decode(&bytes)?;
-        raster::rasterize(&dl, body_pt, ink, scale)
+        raster::rasterize_with_reload(&dl, body_pt, ink, scale, &key)
     });
     RESTING_ALL.store(false, Ordering::Release);
     finish_job(key, rendered);

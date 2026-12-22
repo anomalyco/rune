@@ -6,9 +6,14 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::rc::Rc;
-use rune::Color;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use rune::{Color, Pixels};
 
-use super::{BorrowedMathKey, MathKey, MathKeyRef, MathSrcKey, MathSrcRef, MathStatus, RenderedMath};
+use super::{
+    BorrowedMathKey, CACHE, MAX_WAITING, MathKey, MathKeyRef, MathSrcKey, MathSrcRef, MathStatus,
+    RESTING_ALL, RenderedMath, cache,
+};
 
 /// Rust-heap breakdown gauge for math rendering: cached RGBA bitmaps, live native `wasmi`
 /// sandbox bytes (compiled module + guest linear memory), and the inflated KaTeX font pack.
@@ -17,8 +22,10 @@ pub(super) static MATH_GAUGE: procwatch::Gauge = procwatch::Gauge::heap("rune.ki
 /// Cached entries (ready + failed) kept for rows that aren't showing them; what the last two commits
 /// drew and what is still rendering are never evicted, so a screen of math may go over it.
 const MAX_CACHE_ENTRIES: usize = 256;
-/// RGBA bytes kept the same way beyond the active `KEEP_COMMITS` window (one bitmap is at most
-/// 4 MiB; typical rendered equations are 10–150 KiB).
+/// Logical RGBA8 bytes kept the same way beyond the active `KEEP_COMMITS` window (one bitmap is at
+/// most 4 MiB; typical rendered equations are 10–150 KiB). GPU-only handles release their duplicate
+/// CPU RGBA8 bytes (tracked under `rune.image.caches`) after GPU upload; keeping `byte_len` as
+/// `w * h * 4` continues to bound GPU atlas residency pinned by cached handles.
 const MAX_CACHE_BYTES: usize = 8 * 1024 * 1024;
 /// Commits a bitmap stays after a view drew it or it finished, whatever the caps.
 const KEEP_COMMITS: u64 = 16;
@@ -231,6 +238,7 @@ pub(super) struct MathCache {
     /// builds again once it moves, and only then.
     pub(super) finished: Finished,
     pub(super) waiting: VecDeque<Waiting>,
+    pub(super) waiting_reloads: VecDeque<(MathKey, Pixels)>,
     gauge: procwatch::Lease,
 }
 
@@ -244,6 +252,7 @@ impl Default for MathCache {
             commit: 0,
             finished: Finished::default(),
             waiting: VecDeque::new(),
+            waiting_reloads: VecDeque::new(),
             gauge: procwatch::Lease::empty(&MATH_GAUGE),
         }
     }
@@ -405,9 +414,164 @@ impl MathCache {
         self.gauge.bytes()
     }
 
+    fn prune_waiting_reloads_locked(&mut self) {
+        self.waiting_reloads.retain(|(_, px)| reload_needed(px));
+    }
+
+    fn push_waiting_reload(&mut self, key: MathKey, target: Pixels) -> bool {
+        if self.waiting_reloads.len() >= MAX_WAITING {
+            self.prune_waiting_reloads_locked();
+        }
+        if self.waiting_reloads.len() >= MAX_WAITING
+            || self.waiting_reloads.iter().any(|(_, px)| Arc::ptr_eq(&px.source, &target.source))
+        {
+            return !self.waiting_reloads.is_empty();
+        }
+        self.waiting_reloads.push_back((key, target));
+        true
+    }
+
+    fn pop_waiting_reload(&mut self) -> Option<(MathKey, Pixels)> {
+        while let Some((key, px)) = self.waiting_reloads.pop_front() {
+            if reload_needed(&px) {
+                return Some((key, px));
+            }
+        }
+        if self.waiting_reloads.capacity() > 0 {
+            self.waiting_reloads.shrink_to(0);
+        }
+        None
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    pub(super) fn clear_waiting_reloads(&mut self) {
+        self.waiting_reloads.clear();
+        self.waiting_reloads.shrink_to(0);
+        HAS_WAITING_RELOADS.store(false, Ordering::Release);
+    }
+
     #[cfg(test)]
     pub(super) fn lru_keys(&self) -> Vec<MathKey> {
         self.order.iter().cloned().collect()
+    }
+}
+
+/// Set and cleared under `CACHE`'s mutex so steady-state completions skip locking `CACHE` when no
+/// GPU-only reload is deferred.
+static HAS_WAITING_RELOADS: AtomicBool = AtomicBool::new(false);
+
+/// Whether `target` still has an owner outside the caller's handle and still lacks CPU RGBA8 bytes.
+#[inline]
+pub(super) fn reload_needed(target: &Pixels) -> bool {
+    Arc::strong_count(&target.source) > 1 && target.with_rgba(|_, _, _| ()).is_none()
+}
+
+fn send_reload(key: MathKey, target: Pixels) -> bool {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    return super::sandbox::enqueue_reload(key, target);
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+    return super::web_worker::enqueue_reload(key, target);
+}
+
+/// Parks `(key, target)` in `waiting_reloads` without spawning the worker when all math clients are
+/// resting, returning `Some((key, target))` when active so the caller may proceed immediately.
+pub(super) fn defer_reload_if_resting(key: MathKey, target: Pixels) -> Option<(MathKey, Pixels)> {
+    if !RESTING_ALL.load(Ordering::Acquire) {
+        return Some((key, target));
+    }
+    if let Ok(mut guard) = cache().lock()
+        && RESTING_ALL.load(Ordering::Acquire)
+    {
+        if guard.push_waiting_reload(key, target) {
+            HAS_WAITING_RELOADS.store(true, Ordering::Release);
+        }
+        return None;
+    }
+    Some((key, target))
+}
+
+/// Non-blocking `Pixels::on_reload` handler: defers while all clients rest, otherwise enqueues
+/// off-thread re-rasterization into `target` (spilling to `waiting_reloads` if the queue is full).
+pub(super) fn request_reload(key: &MathKey, target: &Pixels) {
+    if !reload_needed(target) {
+        return;
+    }
+    let Some((key, target)) = defer_reload_if_resting(key.clone(), target.clone()) else { return };
+    if !send_reload(key.clone(), target.clone()) {
+        if let Ok(mut guard) = cache().lock()
+            && reload_needed(&target)
+            && guard.push_waiting_reload(key, target)
+        {
+            HAS_WAITING_RELOADS.store(true, Ordering::Release);
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if !RESTING_ALL.load(Ordering::Acquire) {
+            pump_waiting_reloads();
+        }
+    }
+}
+
+/// Installs re-rasterized GPU-only RGBA8 bytes onto `target` unless it was dropped or all clients
+/// entered rest while the reload ran (re-deferring with zero retained RGBA8 bytes until resume).
+pub(super) fn finish_reload(key: MathKey, target: Pixels, rendered: Option<(u32, u32, Vec<u8>)>) {
+    if reload_needed(&target)
+        && let Some((_key, target)) = defer_reload_if_resting(key, target)
+        && let Some((w, h, rgba)) = rendered
+    {
+        target.set_gpu_only(w, h, rgba);
+    }
+    if HAS_WAITING_RELOADS.load(Ordering::Acquire) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        pump_waiting_reloads();
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        super::notify_clients();
+    }
+}
+
+/// Dispatches deferred GPU-only reloads while active and the worker queue has room.
+pub(super) fn pump_waiting_reloads() {
+    while !RESTING_ALL.load(Ordering::Acquire) && HAS_WAITING_RELOADS.load(Ordering::Acquire) {
+        let reload = CACHE.get().and_then(|c| {
+            let mut guard = c.lock().ok()?;
+            let item = guard.pop_waiting_reload();
+            if item.is_none() {
+                HAS_WAITING_RELOADS.store(false, Ordering::Release);
+            }
+            item
+        });
+        let Some((key, target)) = reload else { return };
+        if !send_reload(key.clone(), target.clone()) {
+            if let Ok(mut guard) = cache().lock() {
+                guard.waiting_reloads.push_front((key, target));
+                HAS_WAITING_RELOADS.store(true, Ordering::Release);
+            }
+            return;
+        }
+    }
+}
+
+/// Drains deferred reloads from the native worker thread after a regular render completes.
+#[inline]
+pub(super) fn drain_waiting_reloads_native() {
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+    if HAS_WAITING_RELOADS.load(Ordering::Acquire) {
+        pump_waiting_reloads();
+    }
+}
+
+/// Prunes unreferenced deferred reloads after `Client::rest` drops cached bitmaps outside the lock.
+pub(super) fn prune_waiting_reloads() {
+    if !HAS_WAITING_RELOADS.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(c) = CACHE.get()
+        && let Ok(mut guard) = c.lock()
+    {
+        guard.prune_waiting_reloads_locked();
+        if guard.waiting_reloads.is_empty() {
+            HAS_WAITING_RELOADS.store(false, Ordering::Release);
+            guard.waiting_reloads.shrink_to(0);
+        }
     }
 }
 

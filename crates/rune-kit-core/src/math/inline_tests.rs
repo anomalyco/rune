@@ -375,3 +375,129 @@ fn resuming_from_rest_advances_pending_row_version_and_schedules_miss() {
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
     assert_eq!(raster::font_store_bytes(), 0);
 }
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn gpu_only_math_releases_cpu_bytes_and_reloads_on_invalidate_second_atlas_and_resume() {
+    use rune::image::pixels::{Backing, ImageAtlas};
+
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let client = Client::default();
+    let tex = r"\int_0^\infty e^{-x^2}\,dx";
+    warm_inline_for_test(&format!("$${tex}$$"), 14.0, Color::WHITE, 2.0);
+
+    let MathStatus::Ready(rendered) = poll_or_enqueue(tex, 14.0, Color::WHITE, 2.0) else {
+        panic!("warmed math formula must be Ready");
+    };
+    let (w, h, orig_rgba) = rendered.pixels.to_rgba().expect("CPU bytes resident before GPU upload");
+    assert_eq!(rendered.pixels.size(), (w, h));
+    assert_eq!(orig_rgba.len(), rendered.byte_len);
+
+    let wait_resident = |px: &Pixels| {
+        let deadline = rune::time::now() + std::time::Duration::from_secs(5);
+        while px.with_rgba(|_, _, _| ()).is_none() && rune::time::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(px.with_rgba(|_, _, _| ()).is_some(), "timed out waiting for math GPU-only reload");
+    };
+
+    // 1. Initial GPU upload drops CPU RGBA8 bytes while preserving dimensions.
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(&rendered.pixels, [w as f32, h as f32]).expect("places math bitmap");
+    let mut uploaded = None;
+    atlas.drain_page_uploads(placed.page, false, |_, _, uw, uh, bytes| uploaded = Some((uw, uh, bytes.len())));
+    assert_eq!(uploaded, Some((w, h, orig_rgba.len())));
+    assert!(rendered.pixels.with_rgba(|_, _, _| ()).is_none(), "GPU upload must release CPU bytes");
+    assert_eq!(rendered.pixels.size(), (w, h));
+    assert!(!rendered.pixels.needs_reload());
+    atlas.end_frame();
+
+    // 2. Atlas invalidation (device loss) triggers async lazy reload with identical RGBA8 bytes.
+    atlas.invalidate();
+    wait_resident(&rendered.pixels);
+    assert_eq!(rendered.pixels.to_rgba(), Some((w, h, orig_rgba.clone())));
+    assert!(!rendered.pixels.needs_reload());
+    atlas.drain_page_uploads(placed.page, true, |_, _, _, _, _| {});
+    assert!(rendered.pixels.with_rgba(|_, _, _| ()).is_none(), "re-upload must release CPU bytes again");
+
+    // 3. Second window atlas cache miss reloads cleanly and releases after upload.
+    let mut atlas2 = ImageAtlas::default();
+    atlas2.set_backing(Backing::Gpu);
+    assert!(atlas2.place(&rendered.pixels, [w as f32, h as f32]).is_none());
+    wait_resident(&rendered.pixels);
+    assert_eq!(rendered.pixels.to_rgba(), Some((w, h, orig_rgba.clone())));
+    let placed2 = atlas2.place(&rendered.pixels, [w as f32, h as f32]).expect("places reloaded bitmap");
+    atlas2.drain_page_uploads(placed2.page, false, |_, _, _, _, _| {});
+    assert!(rendered.pixels.with_rgba(|_, _, _| ()).is_none());
+
+    // 4. Eviction while all clients rest defers without waking the worker or inflating fonts, then
+    //    reloads once a client resumes via `hold()`.
+    client.rest();
+    hibernate_worker_for_test();
+    assert_eq!(raster::font_store_bytes(), 0);
+    atlas2.invalidate();
+    assert!(rendered.pixels.needs_reload());
+    assert!(rendered.pixels.with_rgba(|_, _, _| ()).is_none());
+    assert_eq!(raster::font_store_bytes(), 0, "reload while resting must not inflate fonts");
+    assert!(
+        cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .waiting_reloads
+            .iter()
+            .any(|(_, px)| Arc::ptr_eq(&px.source, &rendered.pixels.source)),
+        "evicted live handle while resting must queue in waiting_reloads",
+    );
+
+    client.hold();
+    wait_resident(&rendered.pixels);
+    assert_eq!(rendered.pixels.to_rgba(), Some((w, h, orig_rgba)));
+    assert!(cache().lock().unwrap_or_else(|e| e.into_inner()).waiting_reloads.is_empty());
+
+    drop(rendered);
+    drop(client);
+    hibernate_worker_for_test();
+    assert_eq!(raster::font_store_bytes(), 0);
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+#[test]
+fn gpu_only_math_skips_when_reload_key_meets_or_exceeds_bitmap_bytes() {
+    use rune::image::pixels::{Backing, ImageAtlas};
+
+    let _font_guard = raster::FONT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let long_src = "x".repeat(128);
+    let key = MathKey::new(&long_src, 8.0, Color::WHITE, 0.5);
+    let tiny_dl = wire::DisplayList { width: 0.1, height: 0.1, depth: 0.0, items: Vec::new() };
+    let tiny = raster::rasterize_with_reload(&tiny_dl, 8.0, Color::WHITE, 0.5, &key).expect("tiny raster");
+    assert!(raster::reload_retained_bytes(&key) >= tiny.byte_len);
+
+    let (w, h) = tiny.pixels.size();
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(&tiny.pixels, [w as f32, h as f32]).expect("places tiny bitmap");
+    atlas.drain_page_uploads(placed.page, false, |_, _, _, _, _| {});
+    assert!(
+        tiny.pixels.with_rgba(|_, _, _| ()).is_some(),
+        "tiny bitmap smaller than reload key must retain CPU RGBA8 backing",
+    );
+    assert!(!tiny.pixels.needs_reload());
+
+    let wide_key = MathKey::new("x", 14.0, Color::WHITE, 2.0);
+    let wide_dl = wire::DisplayList { width: 10.0, height: 2.0, depth: 0.0, items: Vec::new() };
+    let wide = raster::rasterize_with_reload(&wide_dl, 14.0, Color::WHITE, 2.0, &wide_key).expect("wide raster");
+    assert!(raster::reload_retained_bytes(&wide_key) < wide.byte_len);
+    let (ww, wh) = wide.pixels.size();
+    let placed_wide = atlas.place(&wide.pixels, [ww as f32, wh as f32]).expect("places wide bitmap");
+    atlas.drain_page_uploads(placed_wide.page, false, |_, _, _, _, _| {});
+    assert!(
+        wide.pixels.with_rgba(|_, _, _| ()).is_none(),
+        "bitmap larger than reload key must release CPU RGBA8 backing after GPU upload",
+    );
+
+    drop(wide);
+    drop(tiny);
+    drop(atlas);
+    raster::clear_font_store();
+}
