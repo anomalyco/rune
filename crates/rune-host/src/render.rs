@@ -68,7 +68,7 @@ pub mod residency {
 };
 #[allow(unused_imports)]
 #[doc(hidden)] pub use rune_render_core::{
-    element_shader, instance, metallib, pipelines, pose, shader_check, upload, variant,
+    element_shader, instance, metallib, pipelines, shader_check, upload, variant,
 };
 #[cfg(any(feature = "layer-effects", feature = "test-hooks"))]
 #[allow(unused_imports)]
