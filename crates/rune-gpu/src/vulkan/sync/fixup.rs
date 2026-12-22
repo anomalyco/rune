@@ -11,7 +11,7 @@
 use core::borrow::Borrow;
 use std::sync::Arc;
 
-use rune_alloc::{SmallBuf, SmallVec};
+use rune_alloc::SmallBuf;
 use rune_core::FxHashMap;
 
 use super::pending_init::SkippedPendingInits;
@@ -359,12 +359,10 @@ pub(crate) fn build_interleaved_layout_fixups(
     let has_images = prefix.into_iter().chain(cbs.iter()).any(|cb| !cb.uses.image_transitions.is_empty());
     let has_buf_writes = prefix.into_iter().chain(cbs.iter()).any(|cb| cb.uses.has_transfer_writes);
     let (buf_barriers, any_buf) = if has_buf_writes {
-        let mut refs: SmallVec<&VulkanCommandBuffer, INLINE_SUBMIT_SCRATCH> = SmallVec::with_capacity(total);
-        if let Some(p) = prefix { refs.push(p); }
-        refs.extend(cbs.iter());
         let completed = shared.sync.last_completed_serial();
         plan_batch_pre_transfer(
-            refs.as_slice(),
+            prefix,
+            cbs,
             |cb| cb.uses.has_transfer_writes,
             |cb| {
                 cb.uses.buffer_access.iter().filter_map(move |(&key, entry)| {

@@ -43,6 +43,7 @@ impl FakeCb {
 
 fn plan_fake_batch(cbs: &[FakeCb], completed: u64) -> (Vec<Option<PreTransferBarrier>>, bool) {
     let (buf, any) = plan_batch_pre_transfer(
+        None,
         cbs,
         |cb| !cb.checks.is_empty(),
         |cb| {

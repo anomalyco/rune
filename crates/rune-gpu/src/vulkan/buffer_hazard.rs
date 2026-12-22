@@ -629,6 +629,7 @@ where
 /// write, so single-CB submissions and standard `[upload, render]` batches do zero map work.
 #[must_use]
 pub(crate) fn plan_batch_pre_transfer<'a, S, CI, AI>(
+    prefix: Option<&'a S>,
     cbs: &'a [S],
     has_writes: impl Fn(&S) -> bool,
     checks_of: impl Fn(&'a S) -> CI,
@@ -638,14 +639,21 @@ where
     CI: IntoIterator<Item = PreTransferCheck>,
     AI: IntoIterator<Item = (usize, u8)>,
 {
-    let mut out = SmallBuf::with_capacity(cbs.len());
-    let Some(last_writer) = cbs.iter().rposition(&has_writes) else {
-        out.extend(core::iter::repeat_n(None, cbs.len()));
+    let total = usize::from(prefix.is_some()) + cbs.len();
+    let mut out = SmallBuf::with_capacity(total);
+    let mut last_writer = None;
+    for (idx, cb) in prefix.into_iter().chain(cbs.iter()).enumerate() {
+        if has_writes(cb) {
+            last_writer = Some(idx);
+        }
+    }
+    let Some(last_writer) = last_writer else {
+        out.extend(core::iter::repeat_n(None, total));
         return (out, false);
     };
     let mut earlier = EarlierAccess::new();
     let mut any = false;
-    for (idx, cb) in cbs.iter().enumerate() {
+    for (idx, cb) in prefix.into_iter().chain(cbs.iter()).enumerate() {
         if idx > last_writer {
             out.push(None);
             continue;
