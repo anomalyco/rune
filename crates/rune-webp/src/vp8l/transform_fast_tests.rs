@@ -141,7 +141,7 @@ fn subtract_green_batches_lengths_wraparound_and_sentinel() {
         inverse_subtract_green(&mut got);
         assert_eq!(got, expected, "len={len}");
     }
-    let sentinel = [0xde, 0xad, 0xbe, 0xef];
+    let sentinel: [u8; 4] = [0xde, 0xad, 0xbe, 0xef];
     let mut buf = [
         [0xff, 0xff, 0x01, 0x7f],
         [0x80, 0x80, 0xff, 0x00],
