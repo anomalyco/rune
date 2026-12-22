@@ -537,7 +537,7 @@ impl Renderer {
         let pinned_ready = pinned.map(|(_, ready)| ready);
         let avoid_warp_uber = pinned_enabled
             && self.avoid_warp_uber_for_spatial()
-            && self.uploads.has_active_spatial_nodes();
+            && self.warp_frame_has_spatial();
         let base_pipeline = if avoid_warp_uber {
             self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
         } else {

@@ -18,6 +18,8 @@ use std::thread::JoinHandle;
 
 use super::*;
 
+pub(crate) mod warp_spatial;
+
 /// Owned state of an in-flight native `rune-subpixel-shader` worker thread.
 ///
 /// UI-thread transitions retire `thread` into `Renderer::lcd_draining` via [`Self::retire`] so
@@ -107,6 +109,16 @@ fn build_lcd_atlas_native(job: &LcdBuildJob) -> (Option<dxbc::Shaders>, Option<r
 
 #[cfg(not(target_arch = "wasm32"))]
 fn run_lcd_worker(job: LcdBuildJob) {
+    #[cfg(all(target_os = "windows", any(test, feature = "test-hooks")))]
+    if !job.use_dxbc {
+        rune_gpu::builtin_dxbc::with_enabled(false, || run_lcd_worker_inner(job));
+        return;
+    }
+    run_lcd_worker_inner(job);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_lcd_worker_inner(job: LcdBuildJob) {
     if job.cancel.load(Ordering::Acquire) {
         return;
     }
@@ -224,6 +236,7 @@ impl Lcd {
         }
     }
 
+    #[cfg(any(target_os = "windows", test))]
     #[inline]
     pub(crate) const fn warp_avoid_spatial_uber(&self) -> bool {
         matches!(self, Self::Built { warp_avoid_spatial_uber: true, .. })
@@ -547,12 +560,12 @@ impl Renderer {
     }
 
     /// Whether this renderer must avoid monolithic Windfoil uber shaders (`uber.fs` and
-    /// `uber.fs-dual`) whenever active spatial nodes are present.
+    /// `uber.fs-dual`) whenever active spatial nodes or nonzero instance `spatial_id`s are present.
     #[inline]
     pub(crate) fn avoid_warp_uber_for_spatial(&self) -> bool {
         #[cfg(target_os = "windows")]
         {
-            (self.pinned_building.is_dx12_warp
+            (self.pinned_building.warp.is_dx12_warp
                 && self.is_software_adapter
                 && self.uber.outlines().is_some())
                 || self.lcd.warp_avoid_spatial_uber()
@@ -563,7 +576,24 @@ impl Renderer {
         }
     }
 
+    /// Whether the current frame carries unflattened spatial nodes or nonzero instance
+    /// `spatial_id`s on Windows DX12 WARP.
+    #[inline]
+    pub(crate) fn warp_frame_has_spatial(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            !self.pinned_building.warp.flattened_current_frame
+                && (self.uploads.has_active_spatial_nodes()
+                    || self.pinned_building.warp.has_nonzero_spatial_ids)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
+        }
+    }
+
     /// Returns the cached outline-free Classic fallback pipeline for `format` on Windows DX12 WARP.
+    #[cfg(any(feature = "uber-shaders", test))]
     #[inline]
     pub(crate) fn warp_classic_general_for(
         &self,
@@ -571,77 +601,13 @@ impl Renderer {
     ) -> Option<&rune_gpu::RenderPipeline> {
         #[cfg(target_os = "windows")]
         {
-            self.pinned_building
-                .warp_classic_general
-                .as_ref()
-                .filter(|(f, _)| *f == format)
-                .and_then(|(_, p)| p.as_ref())
+            self.pinned_building.warp.classic_for(format)
         }
         #[cfg(not(target_os = "windows"))]
         {
             let _ = format;
             None
         }
-    }
-
-    /// On Windows DX12 WARP with active spatial nodes, ensures pinned pipelines are ready before
-    /// drawing (and lazily builds the outline-free Classic fallback when draw-pinned pipelines are
-    /// absent, e.g. `RUNE_DISABLE_DXBC=1`, or the frame contains `Other`/`Unknown` kinds).
-    #[cfg(target_os = "windows")]
-    pub(crate) fn ensure_warp_spatial_pipelines(&mut self, device: &rune_gpu::Device) {
-        if !self.avoid_warp_uber_for_spatial() || !self.uploads.has_active_spatial_nodes() {
-            return;
-        }
-        if self.pinned.is_none() && !self.pinned_building.is_building() {
-            self.start_pinned(device);
-        }
-        if self.pinned_building.is_building() {
-            self.wait_pinned();
-        }
-        if self.pinned_building.warp_classic_checked(self.format) {
-            return;
-        }
-        let has_draw_pinned = self
-            .pinned
-            .as_deref()
-            .is_some_and(|p| crate::draw::has_draw_pinned(crate::draw::pinned_mask(p)));
-        if has_draw_pinned && !self.active_frame_has_general_only_kind() {
-            return;
-        }
-        let classic = crate::uber_wgsl::classic();
-        let built = if !classic.is_empty() && !classic.starts_with("b3:") {
-            compile(device, classic, |shader| {
-                Renderer::pipeline(
-                    device,
-                    &self.layout,
-                    shader,
-                    self.format,
-                    self.vertex_entry,
-                    Blend::SourceOver,
-                )
-            })
-            .ok()
-            .map(|(_, p)| p)
-        } else {
-            None
-        };
-        self.pinned_building.warp_classic_general = Some((self.format, built));
-    }
-
-    #[cfg(target_os = "windows")]
-    fn active_frame_has_general_only_kind(&self) -> bool {
-        use crate::draw::RunKind;
-        let has_other = |ks: &[RunKind]| ks.iter().any(|k| matches!(k, RunKind::Other | RunKind::Unknown));
-        #[cfg(any(feature = "uber-shaders", test))]
-        if let Some(arena) = self.uploads.chunks.as_deref()
-            && arena.is_active()
-        {
-            return arena
-                .active_chunks
-                .iter()
-                .any(|ac| arena.slots.get(&ac.chunk_id).is_some_and(|s| has_other(&s.kinds)));
-        }
-        has_other(&self.kinds)
     }
 }
 

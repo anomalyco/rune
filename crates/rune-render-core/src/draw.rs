@@ -136,8 +136,9 @@ impl Renderer {
             target.is_none(),
             format == self.format,
         );
-        let avoid_warp_uber =
-            pinned_enabled && self.avoid_warp_uber_for_spatial() && spatial_active;
+        let avoid_warp_uber = pinned_enabled
+            && self.avoid_warp_uber_for_spatial()
+            && self.warp_frame_has_spatial();
         #[cfg(any(feature = "uber-shaders", test))]
         let base_pipeline = if avoid_warp_uber {
             self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
@@ -182,6 +183,7 @@ impl Renderer {
         let hoist_toggle = true;
         let hoist_bounds = if hoist_toggle
             && !spatial_active
+            && !avoid_warp_uber
             && target.is_none()
             && self.layer_blend(target) != Blend::PlusLighter
             && !self.layer_has_shader(target)

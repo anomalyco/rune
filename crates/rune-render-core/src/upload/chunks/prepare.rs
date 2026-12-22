@@ -569,7 +569,10 @@ impl Renderer {
         self.set_spatial_nodes(spatial_nodes);
         self.flush_spatial_if_needed(&staging);
         #[cfg(target_os = "windows")]
-        self.ensure_warp_spatial_pipelines(device);
+        if self.prepare_warp_spatial_chunks_needs_flatten(device, chunks) {
+            self.prepare_chunks_fallback(device, queue, atlas, spatial_nodes, chunks, viewport);
+            return;
+        }
         self.count = total_len as u32;
         self.ground = draw::ground::ground_of(first_inst.as_ref(), viewport, self.srgb_blend);
         if !was_chunk_mode

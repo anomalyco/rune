@@ -412,7 +412,7 @@ fn downgrade_stop_edges_to_linear(mut fade: [u32; 4]) -> [u32; 4] {
 }
 
 #[inline]
-fn compose_clip_fade(
+pub(crate) fn compose_clip_fade(
     outer_clip: [f32; 4],
     outer_fade: [u32; 4],
     inner_clip: [f32; 4],
