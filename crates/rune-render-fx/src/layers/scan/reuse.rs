@@ -540,53 +540,15 @@ impl LayersScanReuseFxExt for crate::Renderer {
         }
         let core = &mut self.layers;
         let fx = core.fx.layers_mut().unwrap();
-        let active_pages = fx.blur_atlas.active_pages;
-        for page_idx in 0..active_pages {
-            let slot_idx = fx.blur_atlas.pages[page_idx].capture.slab_slot.index();
-            let proj_ok = fx.slabs.projection_is_submitted(slot_idx, ctx);
-            let page = &mut fx.blur_atlas.pages[page_idx];
-            let valid = page.capture_valid
-                && page.rendered_fade_stops == fade_stops
-                && page.composite_binding == bindings;
-            let confirmed = valid
-                && proj_ok
-                && page.encode_sync.is_confirmed()
-                && !unsubmitted_flush
-                && !ctx.device_lost
-                && page.encoded_lost_gen == ctx.lost_gen
-                && page.encoded_error_gen == ctx.error_gen;
-            if confirmed {
-                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
-                page.skip_blur = true;
-            } else if valid {
-                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
-                page.skip_blur = false;
-                page.encoded_lost_gen = ctx.lost_gen;
-                page.encoded_error_gen = ctx.error_gen;
-                page.encode_sync.invalidate();
-                fx.slabs.reupload_projection_if_unconfirmed(
-                    slot_idx,
-                    ctx,
-                    &mut core.descriptor_commit,
-                );
-            } else {
-                page.invalidate_render_reuse();
-                fx.slabs.reupload_projection_if_unconfirmed(
-                    slot_idx,
-                    ctx,
-                    &mut core.descriptor_commit,
-                );
-            }
-            for ts in fx.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
-                if fx.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
-                    fx.slabs.reupload_projection_if_unconfirmed(
-                        ts.slab_slot.index(),
-                        ctx,
-                        &mut core.descriptor_commit,
-                    );
-                }
-            }
-        }
+        super::blur_atlas::plan::sync_kept_blur_atlas_pages(
+            fx,
+            &mut core.descriptor_commit,
+            format,
+            fade_stops,
+            bindings,
+            ctx,
+            unsubmitted_flush,
+        );
         fx.slabs.flush_cached(staging, ctx, &mut core.descriptor_commit);
     }
 }

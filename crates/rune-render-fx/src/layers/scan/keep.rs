@@ -498,7 +498,8 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let has_retained_effects = !core.pending_masks.is_empty()
             || !core.pending_scroll_fade_blurs.is_empty()
             || !layers.tiled.active.is_empty()
-            || !layers.inline_cutouts.is_empty();
+            || !layers.inline_cutouts.is_empty()
+            || layers.blur_atlas.has_active();
         if layers.plan.is_empty()
             || layers.targets.len() != layers.plan.len()
             || layers.planner.dispositions.len() != layers.plan.len()
@@ -540,6 +541,10 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     })
             }
         };
+        let unsubmitted_flush = (layers.blur_atlas.has_active()
+            || !layers.scroll_fade_blur.active.is_empty())
+            && self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        let mut checked_blur_pages = 0u64;
         let mut any_target = false;
         let mut tiled_count = 0usize;
         let mut sfb_count = 0usize;
@@ -573,7 +578,9 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { cache: None, .. } => return false,
                 Disposition::BlurAtlas { .. } => {
-                    if l.fade_stops.is_some() || !self.can_keep_blur_atlas_layer(i) {
+                    if l.fade_stops.is_some()
+                        || !self.can_keep_blur_atlas_layer(i, ctx, unsubmitted_flush, &mut checked_blur_pages)
+                    {
                         return false;
                     }
                     any_target = true;
@@ -617,10 +624,6 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     let Some(active) = layers.scroll_fade_blur.get(i) else {
                         return false;
                     };
-                    let unsubmitted_flush = self
-                        .uploads
-                        .unsubmitted_flush
-                        .load(std::sync::atomic::Ordering::Acquire);
                     if !active.strips.iter().any(Option::is_some)
                         || active.exempt_ranges != draw.exempt_ranges
                         || !active.strips.iter().flatten().all(|st| {

@@ -8,8 +8,8 @@ use super::super::plan::{Planned, rect_of};
 use super::super::*;
 use super::pack::{bucket_dim, pack_depth_pages_into, pack_reduced_layout_into};
 use super::{
-    BlurAtlasPlan, BlurAtlasScratch, BlurTier, MAX_ATLAS_DIM, PackInput, PackedPage,
-    axis_aligned_positive_scale, blur_tier,
+    AtlasPage, BlurAtlasPlan, BlurAtlasScratch, BlurTier, CaptureCmd, MAX_ATLAS_DIM, PackInput,
+    PageCaptureMode, PackedPage, axis_aligned_positive_scale, blur_tier,
 };
 
 #[inline]
@@ -373,6 +373,159 @@ pub(super) fn finalize_packed_range(
     }
 }
 
+#[inline]
+fn blur_atlas_fade_stops(fade_stops: [f32; 2]) -> [u32; 2] {
+    [
+        crate::hash_bits::f32_bits(fade_stops[0]),
+        crate::hash_bits::f32_bits(fade_stops[1]),
+    ]
+}
+
+#[inline]
+fn blur_atlas_page_is_valid(
+    page: &AtlasPage,
+    layer_fmt: rune_gpu::TextureFormat,
+    fade_stops: [u32; 2],
+    bindings: u64,
+) -> bool {
+    page.format == layer_fmt
+        && page.capture_valid
+        && page.rendered_fade_stops == fade_stops
+        && page.composite_binding == bindings
+}
+
+#[inline]
+fn blur_atlas_page_is_confirmed(
+    slabs: &slab::LayerSlabs,
+    page: &AtlasPage,
+    ctx: descriptor::DescriptorCtx,
+    unsubmitted_flush: bool,
+) -> bool {
+    !unsubmitted_flush
+        && !ctx.device_lost
+        && page.encoded_lost_gen == ctx.lost_gen
+        && page.encoded_error_gen == ctx.error_gen
+        && page.encode_sync.is_confirmed()
+        && slabs.projection_is_confirmed(page.capture.slab_slot.index(), ctx)
+        && page
+            .tile_slots
+            .iter()
+            .flatten()
+            .all(|ts| slabs.projection_is_confirmed(ts.slab_slot.index(), ctx))
+}
+
+#[inline]
+fn blur_atlas_page_cutout_confirmed(
+    layers: &Layers,
+    page: &AtlasPage,
+    ctx: descriptor::DescriptorCtx,
+) -> bool {
+    !page
+        .capture_cmds
+        .iter()
+        .any(|c| matches!(c, CaptureCmd::InlineCutout { .. }))
+        || layers
+            .cutout
+            .as_ref()
+            .is_some_and(|c| c.is_confirmed_for(ctx) && c.get(page.format).is_some())
+}
+
+fn blur_atlas_page_scratch_ready(layers: &Layers, page: &AtlasPage) -> bool {
+    if page.direct_count > 0 {
+        if page.pool_exclusive {
+            if layers.blur_pool.primary_texture().is_none()
+                || page.direct_main_composite.is_none()
+                || !page.direct_comp_uses_pool
+                || page.direct_comp_gen != layers.blur_pool.primary_gen()
+            {
+                return false;
+            }
+        } else if page.direct_scratch.is_none() || page.direct_main_composite.is_none() {
+            return false;
+        }
+    }
+    if page.reduced_count > 0 {
+        if layers.blur_pool.primary_view().is_none()
+            || page.primary_v_bind.is_none()
+            || page.primary_gen != layers.blur_pool.primary_gen()
+        {
+            return false;
+        }
+        if page.pool_exclusive {
+            if layers.blur_pool.work_view().is_none()
+                || page.work_h_bind.is_none()
+                || page.work_gen != layers.blur_pool.work_gen()
+                || page.reduced_main_composite.is_none()
+                || !page.reduced_comp_uses_pool
+                || page.reduced_comp_gen != layers.blur_pool.work_gen()
+            {
+                return false;
+            }
+        } else if page.reduced_scratch.is_none()
+            || page.reduced_scratch_bind.is_none()
+            || page.reduced_main_composite.is_none()
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Refreshes `capture_mode` and `skip_blur` for every active blur-atlas page on the
+/// `layers_kept == true` path. Confirmed pages stay skipped; unconfirmed valid pages only arm
+/// `PageCaptureMode::Full` when `capture_cmds_full` holds a complete command stream (and any
+/// referenced inline-cutout descriptors are confirmed). Otherwise the page is invalidated and
+/// left in `PageCaptureMode::Skip` with `skip_blur = true` so a same-frame encode never clears
+/// `page.view` over empty or partial commands before the next re-plan.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_kept_blur_atlas_pages(
+    fx: &mut Layers,
+    commit: &mut descriptor::DescriptorCommit,
+    layer_fmt: rune_gpu::TextureFormat,
+    fade_stops: [u32; 2],
+    bindings: u64,
+    ctx: descriptor::DescriptorCtx,
+    unsubmitted_flush: bool,
+) {
+    let active_pages = fx.blur_atlas.active_pages;
+    for page_idx in 0..active_pages {
+        let (slot_idx, confirmed, can_full_replay) = {
+            let page = &fx.blur_atlas.pages[page_idx];
+            let valid = blur_atlas_page_is_valid(page, layer_fmt, fade_stops, bindings);
+            let confirmed =
+                valid && blur_atlas_page_is_confirmed(&fx.slabs, page, ctx, unsubmitted_flush);
+            let can_full_replay = !confirmed
+                && valid
+                && page.capture_cmds_full
+                && blur_atlas_page_cutout_confirmed(fx, page, ctx);
+            (page.capture.slab_slot.index(), confirmed, can_full_replay)
+        };
+        let page = &mut fx.blur_atlas.pages[page_idx];
+        if confirmed {
+            page.capture_mode = PageCaptureMode::Skip;
+            page.skip_blur = true;
+        } else if can_full_replay {
+            page.capture_mode = PageCaptureMode::Full;
+            page.skip_blur = false;
+            page.encoded_lost_gen = ctx.lost_gen;
+            page.encoded_error_gen = ctx.error_gen;
+            page.encode_sync.invalidate();
+            fx.slabs.reupload_projection_if_unconfirmed(slot_idx, ctx, commit);
+        } else {
+            page.invalidate_render_reuse();
+            page.capture_mode = PageCaptureMode::Skip;
+            page.skip_blur = true;
+            fx.slabs.reupload_projection_if_unconfirmed(slot_idx, ctx, commit);
+        }
+        if page.capture_mode != PageCaptureMode::Skip {
+            for ts in page.tile_slots.iter().flatten() {
+                fx.slabs
+                    .reupload_projection_if_unconfirmed(ts.slab_slot.index(), ctx, commit);
+            }
+        }
+    }
+}
+
 impl LayersBlurAtlasPlanFxExt for crate::Renderer {
 
     /// Identifies all eligible blurred layers (`N >= 1`, explicit `El::blur`, `Transition::blur`,
@@ -504,78 +657,89 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
         BlurAtlasPlan { pages }
     }
 
-    /// Validates that `Disposition::BlurAtlas` layer `index` has valid, format/fade-matched atlas,
-    /// scratch-pool, composite, and pipeline state on the `can_keep_unchanged_layers` fast path.
-    fn can_keep_blur_atlas_layer(&self, index: usize) -> bool {
+    /// Validates that `Disposition::BlurAtlas` layer `index` has valid, confirmed, format/fade-
+    /// matched atlas, scratch-pool, composite, and pipeline state on the
+    /// `can_keep_unchanged_layers` fast path. Uses `checked_pages` (for `page_idx < 64`) so each
+    /// active atlas page is validated at most once per call.
+    fn can_keep_blur_atlas_layer(
+        &self,
+        index: usize,
+        ctx: descriptor::DescriptorCtx,
+        unsubmitted_flush: bool,
+        checked_pages: &mut u64,
+    ) -> bool {
         let Some(layers) = self.layers.fx.layers_ref() else { return false };
+        let Some((page_idx, _)) = layers.blur_atlas.lookup(index) else {
+            return false;
+        };
+        let bit = if page_idx < 64 { 1u64 << page_idx } else { 0 };
+        if bit != 0 && (*checked_pages & bit) != 0 {
+            return true;
+        }
+        let layer_fmt = self.layer_format();
+        if *checked_pages == 0
+            && (!self.breakers.blur_atlas.working()
+                || !layers.blur_atlas.has_pipelines_for(layer_fmt, self.format, &self.extra))
+        {
+            return false;
+        }
+        let Some(page) = layers.blur_atlas.active_pages().get(page_idx) else {
+            return false;
+        };
+        let fade_stops = blur_atlas_fade_stops(self.fade_stops);
+        if !blur_atlas_page_is_valid(page, layer_fmt, fade_stops, self.layers.bindings)
+            || !blur_atlas_page_is_confirmed(&layers.slabs, page, ctx, unsubmitted_flush)
+            || !blur_atlas_page_scratch_ready(layers, page)
+        {
+            return false;
+        }
+        *checked_pages |= bit;
+        true
+    }
+
+    /// Whether every active blur-atlas page is safe to keep across a `cycle_leaves_layers()`
+    /// loop frame without re-planning: each page must be valid with ready scratch, and either
+    /// confirmed (skipping capture) or holding a complete `Full` capture command stream (with
+    /// confirmed inline-cutout descriptors if referenced).
+    fn can_keep_blur_atlas_pages_on_loop(&self, staging: &rune_staging::Staging) -> bool {
+        let Some(layers) = self.layers.fx.layers_ref() else { return true };
+        if !layers.blur_atlas.has_active() {
+            return true;
+        }
         let layer_fmt = self.layer_format();
         if !self.breakers.blur_atlas.working()
             || !layers.blur_atlas.has_pipelines_for(layer_fmt, self.format, &self.extra)
         {
             return false;
         }
-        let Some((page_idx, _)) = layers.blur_atlas.lookup(index) else {
-            return false;
-        };
-        let Some(page) = layers.blur_atlas.active_pages().get(page_idx) else {
-            return false;
-        };
-        let fade_stops = [
-            crate::hash_bits::f32_bits(self.fade_stops[0]),
-            crate::hash_bits::f32_bits(self.fade_stops[1]),
-        ];
-        if page.format != layer_fmt
-            || !page.capture_valid
-            || page.rendered_fade_stops != fade_stops
-            || page.composite_binding != self.layers.bindings
-        {
-            return false;
-        }
-        if page.direct_count > 0 {
-            if page.pool_exclusive {
-                if layers.blur_pool.primary_texture().is_none()
-                    || page.direct_main_composite.is_none()
-                    || !page.direct_comp_uses_pool
-                    || page.direct_comp_gen != layers.blur_pool.primary_gen()
-                {
-                    return false;
-                }
-            } else if page.direct_scratch.is_none() || page.direct_main_composite.is_none() {
-                return false;
-            }
-        }
-        if page.reduced_count > 0 {
-            if layers.blur_pool.primary_view().is_none()
-                || page.primary_v_bind.is_none()
-                || page.primary_gen != layers.blur_pool.primary_gen()
-            {
-                return false;
-            }
-            if page.pool_exclusive {
-                if layers.blur_pool.work_view().is_none()
-                    || page.work_h_bind.is_none()
-                    || page.work_gen != layers.blur_pool.work_gen()
-                    || page.reduced_main_composite.is_none()
-                    || !page.reduced_comp_uses_pool
-                    || page.reduced_comp_gen != layers.blur_pool.work_gen()
-                {
-                    return false;
-                }
-            } else if page.reduced_scratch.is_none()
-                || page.reduced_scratch_bind.is_none()
-                || page.reduced_main_composite.is_none()
-            {
-                return false;
-            }
-        }
-        true
+        let ctx = self.descriptor_ctx(staging);
+        let unsubmitted_flush = self
+            .uploads
+            .unsubmitted_flush
+            .load(std::sync::atomic::Ordering::Acquire);
+        let fade_stops = blur_atlas_fade_stops(self.fade_stops);
+        let bindings = self.layers.bindings;
+        layers.blur_atlas.active_pages().iter().all(|page| {
+            blur_atlas_page_is_valid(page, layer_fmt, fade_stops, bindings)
+                && blur_atlas_page_scratch_ready(layers, page)
+                && (blur_atlas_page_is_confirmed(&layers.slabs, page, ctx, unsubmitted_flush)
+                    || (page.capture_cmds_full
+                        && blur_atlas_page_cutout_confirmed(layers, page, ctx)))
+        })
     }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersBlurAtlasPlanFxExt {
     fn plan_blur_atlas(&mut self, p0: bool) -> BlurAtlasPlan;
-    fn can_keep_blur_atlas_layer(&self, p0: usize) -> bool;
+    fn can_keep_blur_atlas_layer(
+        &self,
+        p0: usize,
+        p1: descriptor::DescriptorCtx,
+        p2: bool,
+        p3: &mut u64,
+    ) -> bool;
+    fn can_keep_blur_atlas_pages_on_loop(&self, p0: &rune_staging::Staging) -> bool;
 }
 
 impl LayersBlurAtlasPlanPrivFxExt for crate::Renderer {

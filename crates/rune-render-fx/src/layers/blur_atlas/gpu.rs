@@ -96,7 +96,7 @@ fn fail_close_page_vertices(
         if let Some(sig) = inner_sigs.get_mut(tile.layer_index) { *sig = None; }
     }
     page.tiles.clear(); page.capture_cmds.clear(); page.occupied_tiles.clear();
-    page.capture_valid = false; page.capture_mode = PageCaptureMode::Skip; page.skip_blur = true;
+    page.capture_valid = false; page.capture_cmds_full = false; page.capture_mode = PageCaptureMode::Skip; page.skip_blur = true;
     page.direct_count = 0; page.direct_extent = [0, 0]; page.reduced_count = 0; page.reduced_extent = [0, 0];
     page.last_direct_quads.clear(); page.last_direct_extent = [0, 0];
     page.last_reduced_quads.clear(); page.last_reduced_extent = [0, 0];
@@ -657,6 +657,7 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 fail_close_page_vertices(page, &mut fx.blur_atlas.layer_map, &mut scratch.inner_sigs, &packed.tiles);
                 continue;
             }
+            page.capture_cmds_full = capture_mode == PageCaptureMode::Full;
             if run_capture {
                 if capture_mode == PageCaptureMode::Full { page.occupied_tiles.clear(); }
                 for (si, tile) in packed.tiles.iter().enumerate() {
