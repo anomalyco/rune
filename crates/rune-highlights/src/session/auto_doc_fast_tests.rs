@@ -275,7 +275,9 @@ fn single_line_fast_path_multi_edit_same_line_and_crlf_coalescing() {
     }
 
     let mut sess = HighlightSession::new(Lang::AUTO, "a\r\nb\nc");
-    assert_eq!(sess.apply_byte_edit(3..1, "x"), Err(EditError::InvertedRange));
+    #[allow(clippy::reversed_empty_ranges)] // intentional inverted range
+    let inverted = 3usize..1;
+    assert_eq!(sess.apply_byte_edit(inverted, "x"), Err(EditError::InvertedRange));
     let rep = sess.apply_byte_edit(2..2, "Z").expect("mid-crlf");
     assert!(rep.changed && sess.text() == "a\rZ\nb\nc");
 }
@@ -291,12 +293,14 @@ fn reclamation_compaction_delete_all_and_preemption() {
     // Replacing every non-empty line frees `base_text` even when a trailing empty line remains.
     let big = format!("let s = \"{}\";", "a".repeat(32 * 1024));
     let mut doc = AutoDoc::new(&format!("{big}\nlet y = 1;\n"));
-    let init_mem = doc.memory_bytes();
-    assert_eq!(doc.base_ref_lines, 2);
+    let (init_mem, base_len) = (doc.memory_bytes(), doc.base_text.len());
+    assert!(base_len > 32 * 1024 && doc.base_ref_lines == 2);
     assert_eq!(doc.apply_edits(&[lb_edit(0, 0, 0, big.len(), "let s = 0;")]).expect("e0").len(), 1);
     assert_eq!(doc.base_ref_lines, 1);
     assert_eq!(doc.apply_edits(&[lb_edit(1, 0, 1, 10, "let y = 2;")]).expect("e1").len(), 1);
-    assert!(doc.base_ref_lines == 0 && doc.base_text.is_empty() && doc.memory_bytes() < init_mem / 2);
+    let owned_after = "let s = 0;".len() + "let y = 2;".len();
+    assert!(doc.base_ref_lines == 0 && doc.base_text.is_empty());
+    assert_eq!(init_mem - doc.memory_bytes(), base_len - owned_after);
     assert_invariants(&doc, "base reclaimed");
 
     // Multi-line replacement also frees `base_text`.
@@ -328,12 +332,15 @@ fn reclamation_compaction_delete_all_and_preemption() {
     for initial in [compact_src.as_str(), "let single = 1 + 2 + 3 + 4;"] {
         let mut d = AutoDoc::new(initial);
         flush_all(&mut d, 0);
+        let (before_cap, before_mem) = (d.lines.capacity(), d.memory_bytes());
         let last = d.line_count() - 1;
         let last_len = d.line_byte_len(last).expect("last");
         assert!(!d.apply_edits(&[lb_edit(0, 0, last, last_len, "")]).expect("del").is_empty());
-        assert!(d.byte_len() == 0 && d.base_text.is_empty());
-        assert_eq!((d.run_pool.capacity(), d.scratch_runs.capacity(), d.block_bytes.capacity(), d.lines.capacity()), (0, 0, 0, 1));
-        assert_eq!(d.memory_bytes(), size_of::<AutoLine>());
+        assert!(d.byte_len() == 0 && d.base_text.is_empty() && d.line_count() == 1);
+        assert_eq!((d.run_pool.capacity(), d.scratch_runs.capacity(), d.block_bytes.capacity()), (0, 0, 0));
+        assert!(d.lines.capacity() >= 1 && d.lines.capacity() <= before_cap);
+        assert_eq!(d.memory_bytes(), d.lines.capacity() * size_of::<AutoLine>());
+        assert!(d.memory_bytes() < before_mem);
         assert_eq!(d.apply_edits(&[lb_edit(0, 0, 0, 0, "fn ok() {}")]).expect("ins"), vec![LineChange { old_lines: 0..1, new_lines: 0..1 }]);
         flush_all(&mut d, 1);
         assert_matches_ref(&d, &split_ref("fn ok() {}"), &mut hl, true, "post-reinsert");

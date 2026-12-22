@@ -137,7 +137,7 @@ pub(super) fn build_lines(src: &str) -> BuiltLines {
     let bytes = src.as_bytes();
     let est_lines = bytes.len() / 40 + 1;
     let mut lines = Vec::with_capacity(est_lines);
-    let mut block_bytes = Vec::with_capacity(est_lines.div_ceil(BLOCK_LINES));
+    let mut block_bytes = Vec::<usize>::with_capacity(est_lines.div_ceil(BLOCK_LINES));
     let mut base_ref_lines = 0usize;
     let mut owned_text_bytes = 0usize;
     let mut start = 0usize;
@@ -155,7 +155,7 @@ pub(super) fn build_lines(src: &str) -> BuiltLines {
             AutoLine::new_dirty_owned(slice.into(), ending)
         };
         if lines.len() % BLOCK_LINES == 0 {
-            block_bytes.push(0);
+            block_bytes.push(0usize);
         }
         if let Some(last) = block_bytes.last_mut() {
             *last = last.saturating_add(entry.total_bytes());
