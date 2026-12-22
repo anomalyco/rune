@@ -184,7 +184,7 @@ impl<'a> LineCursor<'a> {
     }
 }
 
-fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
+pub(super) fn parse_unpaired(patch: &str) -> Vec<FileDiff> {
     let clean = strip_ansi(patch);
     let mut files: Vec<FileDiff> = Vec::new();
     let mut cursor = LineCursor::new(&clean);
@@ -640,6 +640,9 @@ fn hunk_body(mut h: Hunk, cursor: &mut LineCursor<'_>) -> Hunk {
         };
         h.lines.push(line);
         cursor.bump();
+    }
+    if (old_left > 0 || new_left > 0) && h.lines.len() < h.lines.capacity() {
+        h.lines.shrink_to_fit();
     }
     h.old_count -= old_left;
     h.new_count -= new_left;

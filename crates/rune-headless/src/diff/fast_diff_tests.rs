@@ -9,6 +9,7 @@ use super::compute;
 use super::model::Source;
 use super::myers::{self, Op};
 use super::pairs;
+use super::parse::parse_unpaired;
 use super::words::js_space;
 use super::{DiffOptions, FileDiff, Line, LineKind, parse, parse_folded, strip_ansi};
 
@@ -273,8 +274,27 @@ fn parse_and_parse_folded_handle_line_endings_and_trimmed_blanks() {
     assert!(with_blank[0].hunks[0].lines[3].text.is_empty());
     assert!(parse("").is_empty());
 
-    let huge = parse("--- a/h\n+++ b/h\n@@ -1,999999 +1,999999 @@\n ok\n");
-    assert!(huge[0].hunks[0].lines.capacity() <= 4096);
+    let huge = parse_unpaired("--- a/h\n+++ b/h\n@@ -1,100000 +1,100000 @@\n one\n+two\n");
+    assert_eq!(huge[0].hunks[0].lines.len(), 2);
+    assert!(huge[0].hunks[0].lines.capacity() <= 64);
+
+    let multi_trunc = parse_unpaired(concat!(
+        "diff --git a/t.rs b/t.rs\n",
+        "--- a/t.rs\n",
+        "+++ b/t.rs\n",
+        "@@ -1,4096 +1,4096 @@\n",
+        " keep\n",
+        "@@ -5000,100000 +5000,100000 @@\n",
+        "@@ -9000,8192 +9000,8192 @@\n",
+        "-gone\n",
+        "+here\n",
+    ));
+    assert_eq!(multi_trunc.len(), 1);
+    assert_eq!(multi_trunc[0].hunks.len(), 3);
+    for (h, exp_len) in multi_trunc[0].hunks.iter().zip([1usize, 0, 2]) {
+        assert_eq!(h.lines.len(), exp_len);
+        assert!(h.lines.capacity() <= 64);
+    }
 }
 
 #[test]
