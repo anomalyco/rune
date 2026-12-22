@@ -353,11 +353,14 @@ impl<T> BackgroundQueue<T> {
         self.count.load(Ordering::Acquire) > 0
     }
 
-    fn purge_observer(&self, observer_id: u64, keep_reg_id: Option<u64>) {
+    /// Removes queued entries for `observer_id` strictly older than `min_keep_reg_id`, or all
+    /// entries for `observer_id` when `min_keep_reg_id` is `None`.
+    fn purge_observer(&self, observer_id: u64, min_keep_reg_id: Option<u64>) {
         let mut guard = self.items.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.is_empty() {
             guard.retain(|entry| {
-                entry.session.observer_id != observer_id || keep_reg_id == Some(entry.reg_id)
+                entry.session.observer_id != observer_id
+                    || min_keep_reg_id.is_some_and(|min_reg| entry.reg_id >= min_reg)
             });
             self.count.store(guard.len(), Ordering::Release);
         }

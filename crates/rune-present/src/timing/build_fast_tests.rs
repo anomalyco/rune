@@ -309,6 +309,25 @@ fn same_id_replacement_purges_old_epoch_without_infinite_retry() {
 }
 
 #[test]
+fn delayed_purge_preserves_newer_registration_events() {
+    let queue = BackgroundQueue::<u64>::new();
+    let (id, other) = (BASE_OBSERVER_ID + 16_001, BASE_OBSERVER_ID + 16_002);
+    {
+        let mut g = queue.items.lock().unwrap_or_else(|e| e.into_inner());
+        BackgroundQueue::push_locked(&mut g, &queue.count, qev(sess(id, 0), 1, 10));
+        BackgroundQueue::push_locked(&mut g, &queue.count, qev(sess(id, 0), 2, 20));
+        BackgroundQueue::push_locked(&mut g, &queue.count, qev(sess(id, 0), 3, 30));
+        BackgroundQueue::push_locked(&mut g, &queue.count, qev(sess(other, 0), 1, 99));
+    }
+    queue.purge_observer(id, Some(2));
+    assert_eq!(queue.count.load(Ordering::Acquire), 3);
+    assert_eq!(queue.items.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.event).collect::<Vec<_>>(), vec![20, 30, 99]);
+    queue.purge_observer(id, None);
+    assert_eq!(queue.count.load(Ordering::Acquire), 1);
+    assert_eq!(queue.items.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|e| e.event).collect::<Vec<_>>(), vec![99]);
+}
+
+#[test]
 fn snapshot_observer_states_inline_spill_and_disabled_entries() {
     let _lock = GATE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for total in [1_usize, INLINE_OBSERVERS - 1, INLINE_OBSERVERS, INLINE_OBSERVERS + 1, 16] {
