@@ -489,7 +489,7 @@ impl DiffState {
         self.attach_file_texts(std::iter::once((file, text))) > 0
     }
     pub fn attach_file_texts(&mut self, texts: impl IntoIterator<Item = (usize, impl Into<Arc<str>>)>) -> usize {
-        let (mut n, max) = (0, self.files.len());
+        let (mut n, mut last, max) = (0, 0, self.files.len());
         for (f, text) in texts.into_iter().filter(|(f, _)| *f < max) {
             let att = AttachedText::new(text.into());
             let len = att.1.len() as u32;
@@ -502,16 +502,19 @@ impl DiffState {
             }
             self.step_file_gaps(f, GapEvent::TextArrived);
             n += 1;
+            last = f;
         }
-        if n > 0 {
-            self.rebuild();
+        match n {
+            0 => {}
+            1 => self.rebuild_file(last),
+            _ => self.rebuild(),
         }
         n
     }
 
     pub fn fail_file_text(&mut self, file: usize) {
         if file < self.files.len() && self.step_file_gaps(file, GapEvent::TextFailed) {
-            self.rebuild();
+            self.rebuild_file(file);
         }
     }
 
@@ -519,7 +522,7 @@ impl DiffState {
         let removed = self.attached_texts.remove(&file)?;
         if file < self.files.len() {
             self.reset_detached_file(file);
-            self.rebuild();
+            self.rebuild_file(file);
         }
         Some(removed.0)
     }

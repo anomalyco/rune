@@ -318,12 +318,14 @@ fn build_layout_presizes_est_rows_with_expanded_folds_and_gaps() {
     assert_eq!(s.rows.capacity(), s.rows.len());
     assert_eq!(s.keys.capacity(), s.keys.len());
 
-    // Partial fold expansion in Unified: still exact single allocation.
+    // Partial fold expansion in Unified: splice matches a fresh exact-capacity `build_layout`.
     s.set_gaps_expanded(false);
     s.expand(0, 1, Expand::Down);
     s.expand(0, 1, Expand::Up);
-    assert_eq!(s.rows.capacity(), s.rows.len());
-    assert_eq!(s.keys.capacity(), s.keys.len());
+    assert_matches_full_layout(&s, "partial fold expansion");
+    let built = layout::build_layout(&s.files, &s.ui, &s.gaps, DiffMode::Unified, s.only, None);
+    assert_eq!(built.rows.capacity(), built.rows.len());
+    assert_eq!(built.keys.capacity(), built.keys.len());
 
     // Split mode pre-sizes without reallocation (capacity >= len).
     s.set_mode(DiffMode::Split);
@@ -389,4 +391,201 @@ fn find_key_row_binary_search_matches_linear_scan_across_all_key_kinds() {
         assert_eq!(s.find_key_row(CompactDiffKey::new(99, DiffKeyKind::File, 0, 0)), None);
         assert_eq!(s.find_key_row(CompactDiffKey::new(2, DiffKeyKind::Gap, 99, 0)), None);
     }
+}
+
+fn assert_matches_full_layout(s: &DiffState, label: &str) {
+    let expected = layout::build_layout(
+        &s.files,
+        &s.ui,
+        &s.gaps,
+        s.mode,
+        s.only,
+        s.edit.as_ref().map(|e| (e.file, e.line, e.line_count())),
+    );
+    let mut expected_keys = expected.keys;
+    if let Some(e) = &s.edit
+        && let Some(r) = s.row_of_line(e.file, Side::New, e.line)
+    {
+        expected_keys[r] = CompactDiffKey::edit(e.file);
+    }
+    assert_eq!(s.rows, expected.rows, "{label}: rows");
+    assert_eq!(s.keys, expected_keys, "{label}: keys");
+    assert_eq!(s.file_rows, expected.file_rows, "{label}: file_rows");
+    assert_eq!(s.hunk_rows, expected.hunk_rows, "{label}: hunk_rows");
+}
+
+#[test]
+fn rebuild_file_and_move_edit_key_match_full_layout() {
+    use crate::diff::edit::Keyed;
+    use rune::{Key, KeyEvent, Mods, Tx};
+
+    let key = |k: Key| KeyEvent { key: k, mods: Mods::default() };
+    let mut tx = Tx::default();
+
+    for mode in [DiffMode::Unified, DiffMode::Split] {
+        let mut base = multi_hunk_diff();
+        let files = vec![
+            base.remove(0),
+            FileDiff::from_texts("noeof.rs", "alpha\nbeta\n", "alpha\nBETA"),
+            base.remove(0),
+            FileDiff::from_texts("same.rs", "one\ntwo\n", "one\ntwo\n"),
+        ];
+        let mut s = DiffState::new(files);
+        s.set_mode(mode);
+
+        // Collapse / unfold file 0 shifts trailing files and remaps anchored visible_rows.
+        let f2 = s.file_rows[2] as usize;
+        s.set_visible_rows(f2..f2 + 5);
+        s.set_collapsed(0, true);
+        assert_matches_full_layout(&s, "collapse file 0");
+        assert_eq!(s.visible_rows().start, s.file_rows[2] as usize);
+        s.set_collapsed(0, false);
+        assert_matches_full_layout(&s, "unfold file 0");
+        assert_eq!(s.visible_rows().start, s.file_rows[2] as usize);
+
+        // Gap expansion splices file 0 cleanly.
+        s.expand(0, 1, Expand::Down);
+        assert_matches_full_layout(&s, "expand file 0 down");
+        s.expand(0, 1, Expand::Up);
+        assert_matches_full_layout(&s, "expand file 0 up");
+
+        // EditTail creation and in-place caret moves (Up/Down, Left/Right across and within lines).
+        assert!(s.start_edit(1, 2, DiffOptions::new()));
+        assert_matches_full_layout(&s, "start_edit file 1");
+        s.edit_field_opt().unwrap().set_caret(4);
+        assert_eq!(s.edit_typed(&key(Key::Enter), &mut tx), Keyed::Changed);
+        assert!(s.rows.iter().any(|r| matches!(r, Row::EditTail { f: 1, new: 3 })));
+        assert_matches_full_layout(&s, "enter creates EditTail");
+
+        let rows_ptr = s.rows.as_ptr();
+        let krev = s.keys_rev();
+        assert_eq!(s.edit_typed(&key(Key::Up), &mut tx), Keyed::Moved);
+        assert_eq!(s.rows.as_ptr(), rows_ptr, "Up must move edit key without reallocating rows");
+        assert_ne!(s.keys_rev(), krev);
+        assert_matches_full_layout(&s, "Up from EditTail");
+
+        assert_eq!(s.edit_typed(&key(Key::Down), &mut tx), Keyed::Moved);
+        assert_matches_full_layout(&s, "Down back to EditTail");
+        assert_eq!(s.edit_typed(&key(Key::Up), &mut tx), Keyed::Moved);
+
+        // Same-line place_byte bumps rev while preserving keys_rev and rows buffer.
+        s.edit_place_byte(1, 2, 0);
+        let (rev_same, krev_same) = (s.rev(), s.keys_rev());
+        s.edit_place_byte(1, 2, 0);
+        assert_eq!(s.rev(), rev_same + 1);
+        assert_eq!(s.keys_rev(), krev_same);
+        assert_eq!(s.rows.as_ptr(), rows_ptr);
+
+        // Left crosses from start of line 2 to end of line 1; same-line Left/Right pass through.
+        assert_eq!(s.edit_typed(&key(Key::Left), &mut tx), Keyed::Moved);
+        assert_matches_full_layout(&s, "Left across line boundary");
+        s.edit_place_byte(1, 1, 2);
+        let (rev_mid, krev_mid) = (s.rev(), s.keys_rev());
+        assert_eq!(s.edit_typed(&key(Key::Left), &mut tx), Keyed::Pass);
+        assert_eq!(s.edit_typed(&key(Key::Right), &mut tx), Keyed::Pass);
+        assert_eq!(s.rev(), rev_mid);
+        assert_eq!(s.keys_rev(), krev_mid);
+        s.edit_place_byte(1, 1, "alpha".len());
+        assert_eq!(s.edit_typed(&key(Key::Right), &mut tx), Keyed::Moved);
+        assert_matches_full_layout(&s, "Right across line boundary");
+
+        // Cross-line edit_place_byte jumps directly to EditTail without reallocating rows.
+        let krev_jump = s.keys_rev();
+        s.edit_place_byte(1, 3, 0);
+        assert_ne!(s.keys_rev(), krev_jump);
+        assert_eq!(s.rows.as_ptr(), rows_ptr);
+        assert_matches_full_layout(&s, "place_byte to EditTail");
+
+        // Switching edit to another file clears the previous file's edit key and EditTail.
+        assert!(s.start_edit(0, 10, DiffOptions::new()));
+        assert_matches_full_layout(&s, "switch edit from file 1 to file 0");
+
+        // Moving into and out of a collapsed gap while editing matches full layout.
+        s.set_gaps_expanded(false);
+        assert_matches_full_layout(&s, "collapse gaps while editing");
+        s.edit_place_byte(0, 30, 0);
+        assert_matches_full_layout(&s, "caret into hidden gap");
+        let krev_hidden = s.keys_rev();
+        s.edit_place_byte(0, 31, 0);
+        assert_eq!(s.keys_rev(), krev_hidden);
+        assert_matches_full_layout(&s, "caret stays in hidden gap");
+        s.edit_place_byte(0, 60, 0);
+        assert_ne!(s.keys_rev(), krev_hidden);
+        assert_matches_full_layout(&s, "caret back to visible hunk");
+
+        // Collapsing a sibling file while editing shifts the edited file's edit key intact.
+        assert!(s.start_edit(2, 10, DiffOptions::new()));
+        s.set_collapsed(0, true);
+        assert_matches_full_layout(&s, "collapse sibling while editing file 2");
+        s.set_collapsed(0, false);
+
+        // Zero-hunk edited file and `show_only` filter both fall back cleanly.
+        assert!(s.start_edit(3, 1, DiffOptions::new()));
+        assert_eq!(s.edit_typed(&key(Key::Down), &mut tx), Keyed::Moved);
+        assert_matches_full_layout(&s, "zero-hunk file caret move");
+        s.show_only(Some(3));
+        assert_eq!(s.edit_typed(&key(Key::Up), &mut tx), Keyed::Moved);
+        assert_matches_full_layout(&s, "show_only caret move");
+        s.set_collapsed(3, true);
+        assert_matches_full_layout(&s, "show_only collapse");
+        s.set_collapsed(3, false);
+        s.show_only(None);
+        s.stop_edit();
+        assert_matches_full_layout(&s, "stop_edit");
+    }
+
+    // Deferred attached text lifecycle splices only the target file.
+    let patch = concat!(
+        "diff --git a/p0.rs b/p0.rs\n--- a/p0.rs\n+++ b/p0.rs\n@@ -20,3 +20,3 @@\n line 20\n-line 21\n+line A\n line 22\n",
+        "diff --git a/p1.rs b/p1.rs\n--- a/p1.rs\n+++ b/p1.rs\n@@ -20,3 +20,3 @@\n line 20\n-line 21\n+line B\n line 22\n",
+        "diff --git a/p2.rs b/p2.rs\n--- a/p2.rs\n+++ b/p2.rs\n@@ -20,3 +20,3 @@\n line 20\n-line 21\n+line C\n line 22\n",
+    );
+    let mut p = DiffState::new(crate::diff::parse(patch));
+    assert!(p.request_expand(1, 0, Expand::Down));
+    assert_matches_full_layout(&p, "request_expand pending");
+    let krev_pending = p.keys_rev();
+    p.fail_file_text(1);
+    assert_eq!(p.keys_rev(), krev_pending);
+    assert_matches_full_layout(&p, "fail_file_text");
+    assert!(p.request_expand(1, 0, Expand::Down));
+    assert!(p.attach_file_text(1, numbered(40)));
+    assert_matches_full_layout(&p, "attach_file_text");
+    assert!(p.detach_file_text(1).is_some());
+    assert_matches_full_layout(&p, "detach_file_text");
+}
+
+#[test]
+fn start_edit_switch_preserves_visible_rows_and_bumps_rev_once() {
+    let ten = numbered(10);
+    let mut s = DiffState::new(vec![
+        FileDiff::from_texts("a.rs", &ten, &ten),
+        FileDiff::from_texts("b.rs", &ten, &ten),
+    ]);
+    assert!(s.start_edit(0, 1, DiffOptions::new()));
+    assert_eq!(s.row_count(), 13);
+    s.set_visible_rows(0..10);
+    let (rev_before, krev_before) = (s.rev(), s.keys_rev());
+
+    // Switching from file 0 to file 1 must splice both files before remapping `visible_rows`,
+    // rather than clamping `0..10` to `0..4` on the intermediate 4-row layout.
+    assert!(s.start_edit(1, 1, DiffOptions::new()));
+    assert_eq!(s.row_count(), 13);
+    assert_eq!(s.visible_rows(), 0..10);
+    assert_eq!(s.rev(), rev_before + 1);
+    assert_ne!(s.keys_rev(), krev_before);
+    assert_matches_full_layout(&s, "switch edit from unchanged file 0 to file 1");
+
+    // Reverse switch (1 -> 0) preserves `0..10` as well, and `a == b` deduplicates cleanly.
+    let rev_rev = s.rev();
+    assert!(s.start_edit(0, 2, DiffOptions::new()));
+    assert_eq!(s.row_count(), 13);
+    assert_eq!(s.visible_rows(), 0..10);
+    assert_eq!(s.rev(), rev_rev + 1);
+    assert_matches_full_layout(&s, "switch edit from unchanged file 1 back to file 0");
+
+    let rev_dup = s.rev();
+    s.rebuild_two_files(0, 0);
+    assert_eq!(s.visible_rows(), 0..10);
+    assert_eq!(s.rev(), rev_dup + 1);
+    assert_matches_full_layout(&s, "rebuild_two_files deduplicates identical indices");
 }

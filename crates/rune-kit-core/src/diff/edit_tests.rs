@@ -312,3 +312,143 @@ fn bare_cr_paste_and_sync_split_lines_cleanly_without_noop_undo_churn() {
     assert_eq!(split_edit_breaks("é\r\n🦀", 3), (vec!["é".into(), "🦀".into()], 1, 0));
     assert_eq!(split_edit_breaks("é\r\n🦀", 99), (vec!["é".into(), "🦀".into()], 1, "🦀".len()));
 }
+
+#[test]
+fn splice_delta_undo_shares_untouched_arcs_and_is_send_static() {
+    fn assert_send<T: Send + 'static>() {}
+    assert_send::<Editing>();
+
+    let undo = with(Key::Command('z'), |m| m.cmd = true);
+    let redo = with(Key::Command('z'), |m| (m.cmd, m.shift) = (true, true));
+
+    let mut e = editing("keep0\n  target\nkeep2\nkeep3\n", "keep0\n  target\nkeep2\nkeep3\n", 2);
+    let keep0 = Arc::clone(&e.lines[0]);
+    let orig_target = Arc::clone(&e.lines[1]);
+    let keep2 = Arc::clone(&e.lines[2]);
+    let keep3 = Arc::clone(&e.lines[3]);
+
+    // Coalesced single-line typing shares untouched lines and stays one undo step.
+    e.field.set_caret("  target".len());
+    assert!(typed(&mut e, "1"));
+    assert!(typed(&mut e, "2"));
+    assert_eq!(e.undo.len(), 1);
+    assert!(Arc::ptr_eq(&e.lines[0], &keep0));
+    assert!(Arc::ptr_eq(&e.lines[2], &keep2));
+    assert!(Arc::ptr_eq(&e.lines[3], &keep3));
+    let after_typing = Arc::clone(&e.lines[1]);
+
+    // Multi-line paste immediately after coalesced typing starts a distinct undo step.
+    assert!(e.paste("A\nB\nC"));
+    assert_eq!(e.undo.len(), 2);
+    assert_eq!(e.text(), "keep0\n  target12A\nB\nC\nkeep2\nkeep3\n");
+    assert!(Arc::ptr_eq(&e.lines[0], &keep0));
+    assert!(Arc::ptr_eq(&e.lines[4], &keep2));
+    assert!(Arc::ptr_eq(&e.lines[5], &keep3));
+    assert_eq!(e.key(&undo), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  target12\nkeep2\nkeep3\n");
+    assert!(Arc::ptr_eq(&e.lines[1], &after_typing));
+    assert_eq!(e.key(&undo), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  target\nkeep2\nkeep3\n");
+    assert!(Arc::ptr_eq(&e.lines[1], &orig_target));
+    assert_eq!(e.key(&redo), Keyed::Changed);
+    assert!(Arc::ptr_eq(&e.lines[1], &after_typing));
+    assert_eq!(e.key(&redo), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  target12A\nB\nC\nkeep2\nkeep3\n");
+    assert_eq!(e.key(&undo), Keyed::Changed);
+    assert_eq!(e.key(&undo), Keyed::Changed);
+
+    // Enter, cross-line Backspace, cross-line Delete, Tab, and Shift-Tab all round-trip.
+    e.place_byte(2, 4);
+    assert_eq!(e.key(&key(Key::Enter)), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  ta\n  rget\nkeep2\nkeep3\n");
+    assert!(Arc::ptr_eq(&e.lines[0], &keep0));
+    assert!(Arc::ptr_eq(&e.lines[3], &keep2));
+
+    e.place_byte(3, 0);
+    assert_eq!(e.key(&key(Key::Backspace)), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  ta  rget\nkeep2\nkeep3\n");
+
+    e.place_byte(2, e.lines[1].len());
+    assert_eq!(e.key(&key(Key::Delete)), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  ta  rgetkeep2\nkeep3\n");
+    assert!(Arc::ptr_eq(&e.lines[2], &keep3));
+
+    e.place_byte(2, 0);
+    assert_eq!(e.key(&key(Key::Tab)), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n    ta  rgetkeep2\nkeep3\n");
+    assert_eq!(e.key(&with(Key::Tab, |m| m.shift = true)), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  ta  rgetkeep2\nkeep3\n");
+
+    let expected_undo = [
+        "keep0\n    ta  rgetkeep2\nkeep3\n",
+        "keep0\n  ta  rgetkeep2\nkeep3\n",
+        "keep0\n  ta  rget\nkeep2\nkeep3\n",
+        "keep0\n  ta\n  rget\nkeep2\nkeep3\n",
+        "keep0\n  target\nkeep2\nkeep3\n",
+    ];
+    for want in expected_undo {
+        assert_eq!(e.key(&undo), Keyed::Changed);
+        assert_eq!(e.text(), want);
+    }
+    assert_eq!(e.key(&undo), Keyed::Kept);
+    assert!(Arc::ptr_eq(&e.lines[0], &keep0));
+    assert!(Arc::ptr_eq(&e.lines[1], &orig_target));
+    assert!(Arc::ptr_eq(&e.lines[2], &keep2));
+    assert!(Arc::ptr_eq(&e.lines[3], &keep3));
+
+    for want in expected_undo.iter().rev().skip(1) {
+        assert_eq!(e.key(&redo), Keyed::Changed);
+        assert_eq!(e.text(), *want);
+    }
+    assert_eq!(e.key(&redo), Keyed::Changed);
+    assert_eq!(e.text(), "keep0\n  ta  rgetkeep2\nkeep3\n");
+    assert_eq!(e.key(&redo), Keyed::Kept);
+}
+
+#[test]
+fn splice_delta_undo_cap_preserves_exact_tail_across_variable_splices() {
+    let undo = with(Key::Command('z'), |m| m.cmd = true);
+    let redo = with(Key::Command('z'), |m| (m.cmd, m.shift) = (true, true));
+    let mut e = editing("head\nmid\ntail\n", "head\nmid\ntail\n", 2);
+    let head = Arc::clone(&e.lines[0]);
+    let tail = Arc::clone(&e.lines[2]);
+    let extra = 25usize;
+    let total = UNDO + extra;
+    let mut history = Vec::with_capacity(total + 1);
+    history.push(e.text());
+    for k in 0..total {
+        match k % 3 {
+            0 => {
+                e.place_byte(2, 0);
+                assert_eq!(e.key(&key(Key::Enter)), Keyed::Changed);
+            }
+            1 => {
+                e.place_byte(3, 0);
+                assert_eq!(e.key(&key(Key::Backspace)), Keyed::Changed);
+            }
+            _ => {
+                e.place_byte(2, 0);
+                assert!(typed(&mut e, "x"));
+            }
+        }
+        history.push(e.text());
+    }
+    assert_eq!(e.undo.len(), UNDO);
+    assert!(Arc::ptr_eq(&e.lines[0], &head));
+    assert!(Arc::ptr_eq(e.lines.last().unwrap(), &tail));
+
+    for step in 1..=UNDO {
+        assert_eq!(e.key(&undo), Keyed::Changed);
+        assert_eq!(e.text(), history[total - step]);
+    }
+    assert_eq!(e.key(&undo), Keyed::Kept);
+    assert_eq!(e.text(), history[extra]);
+
+    for step in 1..=UNDO {
+        assert_eq!(e.key(&redo), Keyed::Changed);
+        assert_eq!(e.text(), history[extra + step]);
+    }
+    assert_eq!(e.key(&redo), Keyed::Kept);
+    assert!(Arc::ptr_eq(&e.lines[0], &head));
+    assert!(Arc::ptr_eq(e.lines.last().unwrap(), &tail));
+}

@@ -149,7 +149,7 @@ impl DiffState {
     pub fn set_collapsed(&mut self, file: usize, collapsed: bool) {
         if let Some(u) = self.ui.get_mut(file).filter(|u| u.collapsed != collapsed) {
             u.collapsed = collapsed;
-            self.rebuild();
+            self.rebuild_file(file);
         }
     }
 
@@ -205,7 +205,7 @@ impl DiffState {
         let (next, needs_fetch) = prev.step(event, g.len, self.can_expand(file), gap == 0, last);
         if next != prev {
             self.ui[file].folds[gap] = next;
-            self.rebuild();
+            self.rebuild_file(file);
         }
         needs_fetch
     }

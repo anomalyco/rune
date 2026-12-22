@@ -7,8 +7,11 @@ use std::rc::Rc;
 use super::chunks::Chunk;
 use super::prepared::{ProvidedHighlights, row_line_in};
 use super::{DiffMode, DiffState, FileUi, Gap, GapsCsr, Row};
-use crate::diff::{FileDiff, LineKind, LineRef, Side, SplitRow};
+use crate::diff::{FileDiff, LineKind, LineRef, Side};
 use crate::syntax::Highlight;
+
+mod file_splice;
+use file_splice::{build_file_layout_into, estimate_file_rows};
 
 /// Row-key category stored inline in [`CompactDiffKey`].
 #[repr(u8)]
@@ -602,134 +605,43 @@ pub(super) fn build_layout(
         if only.is_some_and(|o| o != f) {
             continue;
         }
-        est_rows += 1;
-        if !ui[f].collapsed {
-            est_hunks += file.hunks.len();
-            let editing_here = edit.filter(|&(ef, _, _)| ef == f);
-            if file.hunks.is_empty() {
-                if let Some((_, _, total)) = editing_here {
-                    let n = file.new_len().unwrap_or(0).min(file.old_len().unwrap_or(u32::MAX));
-                    est_rows += n.max(total) as usize;
-                } else {
-                    est_rows += 1;
-                }
-            } else {
-                let mut last_new = 0u32;
-                for (gap, &g) in gaps[f].iter().enumerate() {
-                    let (top, bottom) = ui[f].folds[gap].shown(g.len);
-                    let top = g.len.map_or(top, |n| top.min(n));
-                    let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
-                    let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
-                    est_rows += top as usize + bottom as usize + usize::from(hidden.is_some_and(|n| n > 0));
-                    if editing_here.is_some() {
-                        if top > 0 {
-                            last_new = last_new.max(g.new.saturating_add(top - 1));
-                        }
-                        if bottom > 0
-                            && let Some(n) = g.len
-                        {
-                            last_new = last_new.max(g.new.saturating_add(n - 1));
-                        }
-                        if let Some(h) = file.hunks.get(gap) {
-                            last_new = last_new.max(
-                                h.lines.iter().filter_map(|l| l.number(Side::New)).max().unwrap_or(0),
-                            );
-                        }
-                    }
-                }
-                est_rows += file.hunks.iter().map(|h| h.lines.len()).sum::<usize>();
-                if let Some((_, _, total)) = editing_here {
-                    est_rows += total.saturating_sub(last_new) as usize;
-                }
-            }
-        }
+        let editing_total = edit.filter(|&(ef, _, _)| ef == f).map(|(_, _, total)| total);
+        let (r, h) = estimate_file_rows(file, &ui[f], &gaps[f], editing_total);
+        est_rows += r;
+        est_hunks += h;
     }
     let mut rows = Vec::with_capacity(est_rows);
     let mut keys = Vec::with_capacity(est_rows);
     let mut file_rows = Vec::with_capacity(files.len());
     let mut hunk_rows = Vec::with_capacity(est_hunks);
     let mut seen: HashMap<(u8, u32), u32, BuildHasherDefault<rune_motion::Fx>> = HashMap::default();
-    for (f, file) in files.iter().enumerate() {
-        let fu = f as u32;
-        file_rows.push(rows.len() as u32);
+    for f in 0..files.len() {
+        let base_row = rows.len();
+        file_rows.push(base_row as u32);
         if only.is_some_and(|o| o != f) {
             continue;
         }
-        let file_start = rows.len();
-        rows.push(Row::File(fu));
-        if !ui[f].collapsed {
-            let editing_here = edit.filter(|&(ef, _, _)| ef == f);
-            if file.hunks.is_empty() {
-                if editing_here.is_some() {
-                    let n = file.new_len().unwrap_or(0).min(file.old_len().unwrap_or(u32::MAX));
-                    rows.extend((1..=n).map(|k| Row::Ctx { f: fu, old: k, new: k }));
-                } else {
-                    rows.push(Row::Note(fu));
-                }
-            } else {
-                for (gap, &g) in gaps[f].iter().enumerate() {
-                    let (top, bottom) = ui[f].folds[gap].shown(g.len);
-                    let top = g.len.map_or(top, |n| top.min(n));
-                    let bottom = g.len.map_or(0, |n| bottom.min(n.saturating_sub(top)));
-                    let ctx = |k: u32| Row::Ctx { f: fu, old: g.old.saturating_add(k), new: g.new.saturating_add(k) };
-                    rows.extend((0..top).map(ctx));
-                    let hidden = g.len.map(|n| n.saturating_sub(top.saturating_add(bottom)));
-                    let first_row = rows.len() as u32;
-                    if hidden.is_some_and(|n| n > 0) {
-                        rows.push(Row::Gap { f: fu, gap: gap as u32 });
-                    }
-                    if let Some(n) = g.len {
-                        rows.extend((n - bottom..n).map(ctx));
-                    }
-                    let Some(h) = file.hunks.get(gap) else { break };
-                    let hu = gap as u32;
-                    match mode {
-                        DiffMode::Split => rows.extend(h.split_rows().map(|r| match r {
-                            SplitRow::Pair { del, add } => Row::Pair { f: fu, h: hu, del: del as u32, add: add as u32 },
-                            SplitRow::Line(i) => Row::Line { f: fu, h: hu, i: i as u32 },
-                        })),
-                        DiffMode::Unified => rows.extend((0..h.lines.len() as u32).map(|i| Row::Line { f: fu, h: hu, i })),
-                    }
-                    if rows.len() > first_row as usize {
-                        hunk_rows.push(first_row);
-                    }
-                }
-            }
-            if let Some((_, _, total)) = editing_here {
-                let last_new = rows
-                    .iter()
-                    .rev()
-                    .take_while(|r| r.file() == f)
-                    .filter_map(|&r| row_line_in(files, r, Side::New))
-                    .max()
-                    .unwrap_or(0);
-                if last_new < total {
-                    rows.extend((last_new + 1..=total).map(|new| Row::EditTail { f: fu, new }));
-                }
-            }
-        }
-        let file_slice = &rows[file_start..];
-        keys.reserve(file_slice.len());
-        if file_slice.len() == 1 {
-            let (kind, n) = key_kind_n(files, file_slice[0]);
-            keys.push(CompactDiffKey::new(fu, kind, n, 0));
-        } else {
-            if seen.capacity() > file_slice.len().saturating_mul(4).max(64) {
-                seen = HashMap::default();
-            } else {
-                seen.clear();
-            }
-            for &r in file_slice {
-                let (kind, n) = key_kind_n(files, r);
-                let dup = seen.entry((kind as u8, n)).or_insert(0);
-                keys.push(CompactDiffKey::new(fu, kind, n, *dup));
-                *dup = dup.saturating_add(1);
-            }
-        }
+        let editing_total = edit.filter(|&(ef, _, _)| ef == f).map(|(_, _, total)| total);
+        build_file_layout_into(
+            files,
+            f,
+            &ui[f],
+            &gaps[f],
+            mode,
+            editing_total,
+            base_row,
+            &mut rows,
+            &mut keys,
+            &mut hunk_rows,
+            &mut seen,
+        );
     }
+    BuiltLayout { rows, keys, file_rows, hunk_rows, keys_rev: next_keys_rev() }
+}
+
+fn next_keys_rev() -> u64 {
     static KEYS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let keys_rev = KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    BuiltLayout { rows, keys, file_rows, hunk_rows, keys_rev }
+    KEYS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 fn key_kind_n(files: &[FileDiff], r: Row) -> (DiffKeyKind, u32) {

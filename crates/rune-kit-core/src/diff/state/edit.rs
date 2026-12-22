@@ -31,17 +31,15 @@ impl DiffState {
         let Some(e) = self.files.get(file).and_then(|f| Editing::new(file, f, line, options, self.wrap)) else {
             return false;
         };
-        let prev = self.edit.replace(e).map(|old| old.file);
+        let switched_from = self.edit.replace(e).map(|old| old.file).filter(|&old_f| old_f != file);
         self.edit_settled_rev = None;
-        if let Some(old_f) = prev
-            && old_f != file
-        {
+        if let Some(old_f) = switched_from {
             self.refresh_file_width(old_f, false);
         }
         self.set_selection(None);
         self.cursor = None;
         self.cursor_before_drag = None;
-        self.apply_edit();
+        self.apply_edit_files(switched_from);
         true
     }
 
@@ -142,10 +140,11 @@ impl DiffState {
     /// A key in the field, before the field takes it.
     pub(crate) fn edit_typed(&mut self, ev: &KeyEvent, tx: &mut Tx) -> Keyed {
         let Some(e) = self.edit.as_mut() else { return Keyed::Pass };
+        let old_line = e.line;
         let k = e.key(ev);
         match k {
             Keyed::Changed => self.apply_edit(),
-            Keyed::Moved => self.rebuild(),
+            Keyed::Moved => self.move_edit_key(old_line),
             _ => {}
         }
         if matches!(k, Keyed::Changed | Keyed::Moved) {
@@ -171,10 +170,10 @@ impl DiffState {
         if self.editing() != Some(f) && !self.start_edit(f, line, options) {
             return;
         }
-        if let Some(e) = self.edit.as_mut() {
-            e.place_byte(line, byte);
-        }
-        self.rebuild();
+        let Some(e) = self.edit.as_mut() else { return };
+        let old_line = e.line;
+        e.place_byte(line, byte);
+        self.move_edit_key(old_line);
     }
 
     /// A press on file `f`'s new line `line`, `column` drawn columns into its code: moves the
@@ -185,19 +184,26 @@ impl DiffState {
         if self.editing() != Some(f) && !self.start_edit(f, line, options) {
             return;
         }
-        if let Some(e) = self.edit.as_mut() {
-            e.place(line, column);
-        }
-        self.rebuild();
+        let Some(e) = self.edit.as_mut() else { return };
+        let old_line = e.line;
+        e.place(line, column);
+        self.move_edit_key(old_line);
     }
 
-    /// Re-diff the file being edited and rebuild the virtual row layout.
+    /// Re-diff the file being edited and splice its rows into the virtual row layout.
     fn apply_edit(&mut self) {
+        self.apply_edit_files(None);
+    }
+
+    fn apply_edit_files(&mut self, prev: Option<usize>) {
         let Some(e) = &self.edit else { return };
         let f = e.file;
         let file = e.diff();
         self.replace_file_diff(f, file, true);
-        self.rebuild();
+        match prev.filter(|&old_f| old_f != f) {
+            Some(old_f) => self.rebuild_two_files(old_f, f),
+            None => self.rebuild_file(f),
+        }
     }
 
     fn replace_file_diff(&mut self, f: usize, file: FileDiff, keep_expanded: bool) {
