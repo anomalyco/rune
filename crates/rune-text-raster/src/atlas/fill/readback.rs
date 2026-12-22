@@ -299,7 +299,7 @@ fn commit_bitmap_slots(atlas: &mut Atlas, to_write: Vec<MaterializedSlot>) {
         atlas.write_cpu_fill(slot.page, slot.rect, &slot.bytes);
         if let Some(entry) = atlas.map.get_mut(&slot.key) {
             let prev = std::mem::replace(entry, Residency::Uploaded(slot.glyph));
-            atlas.untrack_gpu_residency(prev);
+            atlas.untrack_gpu_residency(slot.key, prev);
         }
         if slot.was_pending {
             pending_removed

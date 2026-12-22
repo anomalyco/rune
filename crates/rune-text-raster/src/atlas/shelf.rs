@@ -312,15 +312,18 @@ impl Atlas {
         if evicted_pending > 0 {
             self.pending_fill_total = self.pending_fill_total.saturating_sub(evicted_pending);
         }
-        self.clear_page_gpu_only(page);
         if !outline_fills {
             self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
             self.gpu_mask_counts = [0; MAX_OVERFLOW_PAGES];
             self.pending_fill_total = 0;
             self.set_outline_fills(false);
             self.gpu_keys.clear();
-        } else if let Some(keys) = self.gpu_keys.get_mut(page) {
-            *keys = Vec::new();
+            self.gpu_key_index.clear();
+        } else {
+            self.clear_page_gpu_only(page);
+            if let Some(keys) = self.gpu_keys.get_mut(page) {
+                *keys = Vec::new();
+            }
         }
         if let Some(queue) = self.fills.get_mut(page) {
             queue.clear();
@@ -402,8 +405,9 @@ impl Atlas {
                     break;
                 }
                 self.pages.pop();
-                if self.gpu_keys.len() > self.page_count() {
-                    self.gpu_keys.truncate(self.page_count());
+                let page_count = self.page_count();
+                if self.gpu_keys.len() > page_count {
+                    self.gpu_keys.truncate(page_count);
                 }
             }
             self.sync_gauge();

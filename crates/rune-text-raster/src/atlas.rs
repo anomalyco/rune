@@ -310,9 +310,11 @@ pub struct Atlas {
     pub lcd_wanted: bool,
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     #[doc(hidden)] pub fills: Vec<Vec<GlyphKey>>,
-    /// Per page, dense candidate keys whose `Residency` may be GPU-only (`Pending`, `Filled`, or
-    /// `GpuMask`); may temporarily hold stale or duplicate keys until compacted or cleared.
+    /// Per page, dense exact keys whose current `Residency` is GPU-only (`Pending`, `Filled`, or
+    /// `GpuMask`), with zero stale or duplicate entries.
     pub(crate) gpu_keys: Vec<Vec<GlyphKey>>,
+    /// Index of each live GPU-only `GlyphKey` inside `gpu_keys[page]` for O(1) swap-removal.
+    pub(crate) gpu_key_index: GlyphMap<u32>,
     #[doc(hidden)] pub icons: FxHashMap<IconKey, Option<AtlasGlyph>>,
     /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
     #[doc(hidden)] pub outline_epoch: fill::OutlineEpochState,
@@ -578,6 +580,7 @@ impl Atlas {
             lcd_wanted: false,
             fills: Vec::new(),
             gpu_keys: Vec::new(),
+            gpu_key_index: GlyphMap::default(),
             icons: FxHashMap::default(),
             outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),

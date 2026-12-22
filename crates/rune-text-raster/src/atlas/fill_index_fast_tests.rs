@@ -59,13 +59,14 @@ fn fills_snapshot(fills: &[Vec<GlyphKey>]) -> Vec<(usize, Vec<u32>)> {
 
 fn assert_index_matches_map(atlas: &Atlas, ctx: &str) {
     let (mut gpu_only, mut gpu_masks, mut pending) = ([0u32; MAX_OVERFLOW_PAGES], [0u32; MAX_OVERFLOW_PAGES], 0u32);
+    let mut expected: [Vec<u32>; MAX_OVERFLOW_PAGES] = std::array::from_fn(|_| Vec::new());
     for (&k, &r) in &atlas.map {
         let (Residency::Pending(g, _) | Residency::Filled(g, _) | Residency::GpuMask(g)) = r else { continue };
         let p = usize::from(g.page);
         gpu_only[p] += 1;
         if matches!(r, Residency::Pending(..)) { pending += 1; }
         if matches!(r, Residency::GpuMask(_)) { gpu_masks[p] += 1; }
-        assert!(atlas.gpu_keys.get(p).is_some_and(|ks| ks.contains(&k)), "{ctx}: missing key {} on p{p}", k.glyph());
+        expected[p].push(k.glyph());
     }
     assert!(atlas.gpu_keys.len() <= atlas.page_count(), "{ctx}: gpu_keys len");
     assert_eq!(atlas.gpu_only_counts, gpu_only, "{ctx}: gpu_only_counts");
@@ -73,10 +74,20 @@ fn assert_index_matches_map(atlas: &Atlas, ctx: &str) {
     assert_eq!(atlas.pending_fill_total, pending, "{ctx}: pending_fill_total");
     assert_eq!(atlas.outline_fills, gpu_only.iter().any(|&c| c > 0), "{ctx}: outline_fills");
     assert_eq!(atlas.has_gpu_masks(), gpu_masks.iter().any(|&c| c > 0), "{ctx}: has_gpu_masks");
+    let total_gpu: usize = expected.iter().map(Vec::len).sum();
+    assert_eq!(atlas.gpu_key_index.len(), total_gpu, "{ctx}: gpu_key_index len");
     for p in 0..=MAX_OVERFLOW_PAGES {
         assert_eq!(atlas.has_gpu_masks_on_page(p), p < MAX_OVERFLOW_PAGES && gpu_masks[p] > 0, "{ctx}: p{p}");
-        if p < MAX_OVERFLOW_PAGES && gpu_only[p] == 0 {
-            assert!(atlas.gpu_keys.get(p).is_none_or(Vec::is_empty), "{ctx}: non-empty gpu_keys on p{p}");
+        if p < MAX_OVERFLOW_PAGES {
+            expected[p].sort_unstable();
+            let actual = match atlas.gpu_keys.get(p) { Some(v) => v.as_slice(), None => &[] };
+            assert_eq!(actual.len(), expected[p].len(), "{ctx}: gpu_keys[{p}] cardinality");
+            let mut ids: Vec<u32> = actual.iter().map(|k| k.glyph()).collect();
+            ids.sort_unstable();
+            assert_eq!(ids, expected[p], "{ctx}: gpu_keys[{p}] exact set");
+            for (idx, &k) in actual.iter().enumerate() {
+                assert_eq!(atlas.gpu_key_index.get(&k).copied(), Some(idx as u32), "{ctx}: index p{p}[{idx}]");
+            }
         }
     }
 }
@@ -182,7 +193,7 @@ fn randomized_residency_index_matches_full_map_reference() {
                         placed.map(Residency::Uploaded)
                     };
                     if let Some(res) = next {
-                        if let Some(prev) = atlas.map.insert(key, res) { atlas.untrack_gpu_residency(prev); }
+                        if let Some(prev) = atlas.map.insert(key, res) { atlas.untrack_gpu_residency(key, prev); }
                         ref_map.insert(key, res);
                     }
                 }
@@ -258,6 +269,7 @@ fn randomized_residency_index_matches_full_map_reference() {
                         ref_map.clear();
                         ref_fills.clear();
                         assert_eq!(atlas.gpu_keys.capacity(), 0);
+                        assert_eq!(atlas.gpu_key_index.capacity(), 0);
                     }
                     1 => { atlas.begin_frame(0); ref_sync_evicted(before, atlas.page_gens(), &mut ref_map, &mut ref_fills); }
                     2 => {
@@ -291,7 +303,7 @@ fn duplicates_cross_page_overwrites_and_flush_all_keep_index_exact() {
         assert_eq!(atlas.pending_fill_total, 2);
         assert!(atlas.flush_all_fills_on_cpu());
     }
-    assert!(atlas.gpu_keys[0].len() <= 26);
+    assert_eq!(atlas.gpu_keys[0], [anchor]);
     assert!(atlas.reserve(ca, 12, 12, 0, 0, make_fill(1, 0)).is_some());
     assert!(atlas.reserve(cb, 12, 12, 0, 0, make_fill(1, 0)).is_some());
     assert_eq!(atlas.take_fills().len(), 1);
@@ -314,7 +326,21 @@ fn duplicates_cross_page_overwrites_and_flush_all_keep_index_exact() {
     atlas.forget_outline_records();
     atlas.trim_unused();
     assert_eq!(atlas.gpu_keys.capacity(), 0);
+    assert_eq!(atlas.gpu_key_index.capacity(), 0);
     assert_index_matches_map(&atlas, "after trim");
+    // A, B, A re-reserve keeps [A, B]; selective CPU materialization of A leaves exact [B].
+    atlas.evict_page(0);
+    let (ka, kb) = (glyph_key(10), glyph_key(11));
+    assert!(atlas.reserve(ka, 12, 12, 0, 0, make_fill(1, 0)).is_some());
+    assert!(atlas.reserve(kb, 12, 12, 0, 0, make_fill(1, 0)).is_some());
+    assert!(atlas.reserve(ka, 12, 12, 0, 0, make_fill(1, 0)).is_some());
+    assert_eq!(atlas.gpu_keys[0], [ka, kb]);
+    let ga = atlas.map.get(&ka).and_then(Residency::mask).expect("ka");
+    let prev = atlas.map.insert(ka, Residency::Uploaded(ga)).expect("prev ka");
+    atlas.untrack_gpu_residency(ka, prev);
+    assert_eq!(atlas.gpu_keys[0], [kb]);
+    assert!(!atlas.gpu_key_index.contains_key(&ka));
+    assert_index_matches_map(&atlas, "after A,B,A and selective materialize");
 }
 
 #[cfg(not(target_arch = "wasm32"))]

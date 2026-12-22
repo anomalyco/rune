@@ -5,6 +5,7 @@ use std::cell::{Cell, RefCell};
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use rune_core::tls::thread_local;
 
+use super::outline_epoch::remove_gpu_key_inner;
 use super::{OutlineEpochEvent, QueuedFill, Residency, ResidencyEvent};
 use crate::atlas::MAX_OVERFLOW_PAGES;
 use crate::{Atlas, GlyphKey, outline};
@@ -213,7 +214,13 @@ impl Atlas {
         }
         let mut guard = ScratchGuard::take();
         let s = &mut guard.scratch;
-        let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
+        let (fills, map, outlines, gpu_keys, gpu_key_index) = (
+            &mut self.fills,
+            &mut self.map,
+            &self.outlines,
+            &mut self.gpu_keys,
+            &mut self.gpu_key_index,
+        );
         for (page, keys) in fills.iter_mut().enumerate() {
             if keys.is_empty() {
                 continue;
@@ -232,6 +239,7 @@ impl Atlas {
                     }
                     let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
                     for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
+                    remove_gpu_key_inner(gpu_keys, gpu_key_index, page, key);
                     s.pages.push(page);
                     s.queued.push(QueuedFill { rect, fill });
                     false
@@ -293,6 +301,7 @@ impl Atlas {
                 let p = usize::from(g.page);
                 self.shelf_mut(p).forget(g);
                 self.pending_fill_total = self.pending_fill_total.saturating_sub(1);
+                self.remove_gpu_key(p, key);
                 self.dec_gpu_only(p);
                 if p < MAX_OVERFLOW_PAGES {
                     evicted_mask |= 1u32 << p;

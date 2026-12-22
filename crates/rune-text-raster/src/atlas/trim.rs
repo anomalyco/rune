@@ -273,6 +273,13 @@ impl Atlas {
         } else if self.gpu_keys.capacity() > keys_cap {
             self.gpu_keys.shrink_to(keys_cap);
         }
+        if self.gpu_key_index.is_empty() {
+            if self.gpu_key_index.capacity() > 0 {
+                self.gpu_key_index = GlyphMap::default();
+            }
+        } else {
+            shrink_map(&mut self.gpu_key_index, 16);
+        }
         self.trim_settled_outlines();
         self.sync_gauge();
         self.outlines.trim_unused();
@@ -342,6 +349,7 @@ impl Atlas {
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
         self.gpu_keys = Vec::new();
+        self.gpu_key_index = GlyphMap::default();
         self.icons = crate::FxHashMap::default();
         self.sync_gauge();
         if reset_backing {
