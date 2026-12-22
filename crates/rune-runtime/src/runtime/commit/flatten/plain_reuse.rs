@@ -13,12 +13,13 @@ use super::*;
 
 #[doc(hidden)] pub mod container;
 mod defer_patch;
+mod slot;
 
 #[doc(hidden)] pub use container::{PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref};
 pub(crate) use defer_patch::{
     DeferTextPatchGuard, DeferredTextUndo, commit_deferred_text_patches, restore_deferred_text_undo,
 };
-use defer_patch::{ContentCheck, TextMatch, opt_bytes_eq, short_bytes_eq};
+use defer_patch::{ContentCheck, TextMatch, short_bytes_eq};
 
 #[doc(hidden)] pub const MAX_PLAIN_REUSE_CHILDREN: usize = 4;
 const _: () = assert!(MAX_PLAIN_REUSE_CHILDREN <= 4);
@@ -161,10 +162,11 @@ fn keyed_path_matches(old_path: &str, parent_path: &str, key: &str) -> bool {
 
 #[inline(always)]
 fn color_bits_eq(a: Color, b: Color) -> bool {
-    a.r.to_bits() == b.r.to_bits()
-        && a.g.to_bits() == b.g.to_bits()
-        && a.b.to_bits() == b.b.to_bits()
-        && a.a.to_bits() == b.a.to_bits()
+    ((a.r.to_bits() ^ b.r.to_bits())
+        | (a.g.to_bits() ^ b.g.to_bits())
+        | (a.b.to_bits() ^ b.b.to_bits())
+        | (a.a.to_bits() ^ b.a.to_bits()))
+        == 0
 }
 
 #[inline(always)]
@@ -172,16 +174,24 @@ fn plain_vis_eq(a: &Visual, b: &Visual) -> bool {
     color_bits_eq(a.fill, b.fill)
         && a.radius.to_bits() == b.radius.to_bits()
         && a.opacity.to_bits() == b.opacity.to_bits()
-        && a.cold.is_empty()
-        && b.cold.is_empty()
-        && (crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold) || {
-            let (ab, bb) = (a.box_paint(), b.box_paint());
-            color_bits_eq(ab.border, bb.border)
-                && color_bits_eq(ab.hover, bb.hover)
-                && color_bits_eq(ab.press, bb.press)
-                && ab.corners.map(f32::to_bits) == bb.corners.map(f32::to_bits)
-                && ab.border_width.to_bits() == bb.border_width.to_bits()
-        })
+        && ((a.cold.extra_get().is_none() && b.cold.extra_get().is_none()) || plain_vis_extra_eq(a, b))
+}
+
+#[inline(never)]
+fn plain_vis_extra_eq(a: &Visual, b: &Visual) -> bool {
+    if a.cold.extra_get().is_some_and(|e| !e.cold.is_empty())
+        || b.cold.extra_get().is_some_and(|e| !e.cold.is_empty())
+    {
+        return false;
+    }
+    crate::el::VisualColdSlot::extra_ptr_eq(&a.cold, &b.cold) || {
+        let (ab, bb) = (a.box_paint(), b.box_paint());
+        color_bits_eq(ab.border, bb.border)
+            && color_bits_eq(ab.hover, bb.hover)
+            && color_bits_eq(ab.press, bb.press)
+            && ab.corners.map(f32::to_bits) == bb.corners.map(f32::to_bits)
+            && ab.border_width.to_bits() == bb.border_width.to_bits()
+    }
 }
 
 /// Returns `true` when `el` is a post-windowed virtual list/grid container whose `ElCold`
@@ -278,13 +288,33 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
     base
 }
 
+const PLAIN_REUSE_IGNORE_FLAGS: u32 = types::NodeFlags::REBUILT
+    | types::NodeFlags::REPAINTED
+    | types::NodeFlags::SCALE_TRACK
+    | types::NodeFlags::GROUP_FADE
+    | types::NodeFlags::VIRTUAL_MOUNT
+    | types::NodeFlags::DEFERRED_OFFSCREEN
+    | types::NodeFlags::IMPLICIT_STATIC;
+
+#[inline(always)]
+pub(super) fn split_plain_extra(old: &Node) -> Option<Option<&types::NodeText>> {
+    match old.cold.extra() {
+        None => Some(None),
+        Some(ex) if ex.cold.is_empty() => Some(ex.text.as_ref()),
+        Some(_) => None,
+    }
+}
+
+use defer_patch::PendingUndoGuard;
+use slot::{PlainChildCtx, ReuseRun, slot_needs_touch};
+
 #[allow(clippy::too_many_arguments)]
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn plain_node_matches(
+#[inline]
+pub(super) fn plain_node_matches<const IS_ROOT: bool, const IS_VIRTUAL: bool, const CHECK_MOTION: bool>(
     el: &El,
     old: &Node,
-    is_root: bool,
-    is_virtual: bool,
+    old_text: Option<&TextSpec>,
+    expected_inline_cold: u8,
     content: ContentCheck,
     expected_flags: types::NodeFlags,
     motion: Spring,
@@ -295,14 +325,12 @@ fn plain_node_matches(
     taffy: &LayoutEngine,
     tables: &types::NodeTables,
 ) -> bool {
-    if is_root {
-        debug_assert!(old.cold.get().is_none() && !el.cold.has_memo());
-    } else if old.cold.get().is_some() || el.cold.has_memo() {
+    debug_assert!(old.cold.get().is_none() && !el.cold.has_memo());
+    if CHECK_MOTION && old.layout_flags.inline_cold_bits() != expected_inline_cold {
         return false;
     }
+    debug_assert!(CHECK_MOTION || old.layout_flags.inline_cold_bits() == expected_inline_cold);
     if old.has_table_overflow()
-        || (is_virtual && old.has_inline_cold())
-        || (!is_virtual && !old.layout_flags.plain_motion_matches(&el.cold))
         || !plain_handlers_match(&el.handlers, &old.handlers)
         || el.role == crate::el::RoleTag::CUSTOM
         || el.role != old.role_tag
@@ -315,23 +343,14 @@ fn plain_node_matches(
         return false;
     }
     let mut el_flags = el.flags;
-    if is_root {
+    if IS_ROOT {
         el_flags.set(crate::el::ElFlags::VIRTUAL_MOUNT, false);
-        if is_virtual {
+        if IS_VIRTUAL {
             el_flags.set(crate::el::ElFlags::HAS_VIRTUAL, false);
         }
     }
-    if el_flags != crate::el::ElFlags::default() {
-        return false;
-    }
-    let mut old_flags = old.flags;
-    old_flags.clear_commit_marks();
-    old_flags.set(types::NodeFlags::SCALE_TRACK, false);
-    old_flags.set(types::NodeFlags::GROUP_FADE, false);
-    old_flags.set(types::NodeFlags::VIRTUAL_MOUNT, false);
-    old_flags.set(types::NodeFlags::DEFERRED_OFFSCREEN, false);
-    old_flags.set(types::NodeFlags::IMPLICIT_STATIC, false);
-    if old_flags != expected_flags
+    if el_flags != crate::el::ElFlags::default()
+        || (old.flags.0 & !PLAIN_REUSE_IGNORE_FLAGS) != expected_flags.0
         || old.hover_within_idx != parent_hover_within_idx
         || old.lang_idx != parent_lang_idx
         || tables.node_motion(old) != motion
@@ -339,20 +358,21 @@ fn plain_node_matches(
     {
         return false;
     }
-    match (el.text.as_deref(), old.text()) {
+    match (el.text.as_deref(), old_text) {
         (None, None) => {}
-        (Some(new_t), Some(old_t)) => match defer_patch::match_plain_text(
-            new_t,
-            old_t,
-            old.deferred_offscreen(),
-            content,
-            scale_bits,
-            foreground,
-        ) {
-            TextMatch::Equal => {}
-            TextMatch::DeferPatch if content == ContentCheck::KnownDifferDefer => {}
-            TextMatch::DeferPatch | TextMatch::Mismatch => return false,
-        },
+        (Some(new_t), Some(old_t)) => {
+            let no_hb = old.layout_flags.text_no_hard_break();
+            let tm = if content == ContentCheck::Unchecked {
+                defer_patch::match_plain_text(new_t, old_t, old.deferred_offscreen(), no_hb, content, scale_bits, foreground)
+            } else {
+                defer_patch::match_plain_text_checked(new_t, old_t, old.deferred_offscreen(), no_hb, content, scale_bits, foreground)
+            };
+            match tm {
+                TextMatch::Equal => {}
+                TextMatch::DeferPatch if content == ContentCheck::KnownDifferDefer => {}
+                TextMatch::DeferPatch | TextMatch::Mismatch => return false,
+            }
+        }
         _ => return false,
     }
     debug_assert!(taffy.can_reuse(old.id.0, old.taffy));
@@ -364,12 +384,9 @@ fn plain_node_matches(
 pub(super) struct MatchedPlainRoot {
     pub(super) parent_idx: usize,
     pub(super) slot: types::NodeSlot,
-    pub(super) root_flags: types::NodeFlags,
     pub(super) new_vm: bool,
     pub(super) is_virtual: bool,
-    pub(super) root_in_whole_rows: bool,
-    pub(super) hw_idx: u8,
-    pub(super) lang_idx: u8,
+    pub(super) needs_touch: bool,
 }
 
 /// Whether `parent_node` meets the plain-reuse parent preconditions required before matching or
@@ -398,11 +415,178 @@ pub(super) struct MatchedPlainRoot {
         && (!parent_node.virtual_list() || {
             let pst = taffy.style(parent_node.taffy);
             pst.display() == Display::Grid
-                || matches!(
-                    pst.flex_direction(),
-                    FlexDirection::Row | FlexDirection::RowReverse
-                )
+                || matches!(pst.flex_direction(), FlexDirection::Row | FlexDirection::RowReverse)
         })
+}
+
+#[inline(always)]
+fn keyed_slot_matches(
+    tree: &types::TreeState,
+    taffy: &LayoutEngine,
+    parent_idx: usize,
+    scope_parent: Option<types::NodeSlot>,
+    slot: types::NodeSlot,
+    k: &[u8],
+) -> bool {
+    if !tree.is_present(slot) {
+        return false;
+    }
+    let r = tree.node(slot);
+    let taffy_slot = SlotId(slot as u32);
+    r.parent() == Some(parent_idx)
+        && r.taffy == taffy_slot
+        && !r.has_inline_transition()
+        && r.cold.get().is_none()
+        && r.key.as_deref().is_some_and(|rk| short_bytes_eq(rk.as_bytes(), k))
+        && taffy.can_reuse(r.id.0, taffy_slot)
+        && node_prep::in_commit_scope(tree, scope_parent, slot)
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn find_keyed_root_miss(
+    el: &El,
+    index: usize,
+    k: &[u8],
+    parent_idx: usize,
+    scope_parent: Option<types::NodeSlot>,
+    tree: &types::TreeState,
+    taffy: &LayoutEngine,
+    path_buf: &mut String,
+) -> Option<types::NodeSlot> {
+    let prev_len = path_buf.len();
+    push_segment(path_buf, el.key.as_deref(), index);
+    let cand = tree
+        .path_ids
+        .get(path_buf.as_str())
+        .and_then(|id| tree.node_index.get(id))
+        .filter(|&s| keyed_slot_matches(tree, taffy, parent_idx, scope_parent, s, k));
+    path_buf.truncate(prev_len);
+    cand
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn match_plain_root_with_ctx<const IS_VIRTUAL: bool, const IN_CONTAINER: bool>(
+    el: &El,
+    index: usize,
+    hint_slot: Option<types::NodeSlot>,
+    expected_inline_cold: u8,
+    ctx: &PlainChildCtx,
+    mut reuse_run: Option<&mut ReuseRun>,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(types::NodeSlot, bool, bool, types::NodeFlags)> {
+    let scope_parent = if IN_CONTAINER { None } else { t.memo_ctx.scope_parent };
+    let (slot, old_text) = match el.key.as_bytes() {
+        Some(k) => {
+            let hit = hint_slot.and_then(|h| {
+                if !t.tree.is_present(h) { return None; }
+                let r = t.tree.node(h);
+                let taffy_slot = SlotId(h as u32);
+                if r.parent() != Some(ctx.parent_idx)
+                    || r.taffy != taffy_slot
+                    || r.has_inline_transition()
+                    || !r.key.as_deref().is_some_and(|rk| short_bytes_eq(rk.as_bytes(), k))
+                    || !t.taffy.can_reuse(r.id.0, taffy_slot)
+                    || !node_prep::in_commit_scope(t.tree, scope_parent, h)
+                {
+                    return None;
+                }
+                split_plain_extra(r).map(|tn| (h, tn.map(|x| &*x.spec)))
+            });
+            let (found, text) = if let Some(pair) = hit {
+                pair
+            } else {
+                if let Some(run) = reuse_run.as_deref_mut() {
+                    run.flush(t.taffy);
+                }
+                let f = find_keyed_root_miss(el, index, k, ctx.parent_idx, scope_parent, t.tree, t.taffy, t.path_buf)?;
+                (f, split_plain_extra(t.tree.node(f))?.map(|x| &*x.spec))
+            };
+            #[cfg(debug_assertions)]
+            {
+                debug_assert!(node_prep::in_commit_scope(t.tree, t.memo_ctx.scope_parent, found));
+                debug_assert_eq!(t.tree.node(ctx.parent_idx).path.as_str(), t.path_buf.as_str());
+                debug_assert!(el.key.as_deref().is_some_and(|ks| {
+                    keyed_path_matches(t.tree.node(found).path.as_str(), t.path_buf, ks)
+                }));
+            }
+            (found, text)
+        }
+        None => {
+            let tree = &*t.tree;
+            let cand = if IN_CONTAINER {
+                hint_slot?
+            } else {
+                hint_slot.or_else(|| (index == 0).then(|| tree.first_present_child(ctx.parent_idx)).flatten())?
+            };
+            if !tree.is_present(cand) {
+                return None;
+            }
+            let old_root = tree.node(cand);
+            let taffy_slot = SlotId(cand as u32);
+            if old_root.parent() != Some(ctx.parent_idx)
+                || old_root.taffy != taffy_slot
+                || old_root.key.is_some()
+                || old_root.has_inline_transition()
+                || !t.taffy.can_reuse(old_root.id.0, taffy_slot)
+                || !node_prep::in_commit_scope(tree, scope_parent, cand)
+                || !unkeyed_path_matches(old_root.path.as_str(), t.path_buf, index)
+            {
+                return None;
+            }
+            debug_assert!(node_prep::in_commit_scope(tree, t.memo_ctx.scope_parent, cand));
+            (cand, split_plain_extra(old_root)?.map(|x| &*x.spec))
+        }
+    };
+    let old_root = t.tree.node(slot);
+    let mut root_flags = ctx.base_root_flags;
+    let whole_col = el.style.whole_rows_column();
+    if whole_col {
+        root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, true);
+    }
+    if IS_VIRTUAL {
+        root_flags.set(types::NodeFlags::VIRTUAL_LIST, true);
+    }
+    plain_node_matches::<true, IS_VIRTUAL, true>(
+        el, old_root, old_text, expected_inline_cold, ContentCheck::Unchecked, root_flags,
+        ctx.motion, ctx.hw_idx, ctx.lang_idx, ctx.scale_bits, ctx.foreground, t.taffy, &t.tree.tables,
+    ).then_some((
+        slot,
+        el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT),
+        ctx.parent_in_whole_rows || whole_col,
+        old_root.flags,
+    ))
+}
+
+#[inline]
+fn build_standalone_ctx(
+    el: &El,
+    at: Place,
+    is_virtual: bool,
+    t: &FlattenTarget<'_, '_>,
+) -> Option<(PlainChildCtx, u8)> {
+    let parent_idx = at.parent?;
+    if at.parent_sx.is_some()
+        || !t.memo_ctx.committing
+        || el.cold.has_memo()
+        || t.memo_ctx.frozen_texts.is_some_and(|m| !m.is_empty())
+        || t.tree.present_count() == 0
+    {
+        return None;
+    }
+    let expected_inline_cold = if is_virtual {
+        0
+    } else {
+        let (f, o) = el.cold.plain_instant_motion()?;
+        types::NodeLayoutFlags::encode_instant_motion(f, o)
+    };
+    let ctx = PlainChildCtx::new(
+        parent_idx, t.tree.get_node(parent_idx)?, at.in_row, at.motion, t.scale.to_bits(),
+        t.memo_ctx.foreground, false, t.taffy.is_full_flattening(),
+    )?;
+    Some((ctx, expected_inline_cold))
 }
 
 /// Validates that `el` at `at` matches an unused live present slot under `parent_idx` in place
@@ -416,124 +600,18 @@ pub(super) fn match_plain_root(
     hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<MatchedPlainRoot> {
-    let parent_idx = at.parent?;
-    if at.parent_sx.is_some()
-        || !t.memo_ctx.committing
-        || (!is_virtual && el.cold.plain_instant_motion().is_none())
-        || el.cold.has_memo()
-        || t.memo_ctx.frozen_texts.is_some_and(|m| !m.is_empty())
-        || t.tree.present_count() == 0
-    {
-        return None;
-    }
-    let (tree, taffy, path_buf, scope_parent) =
-        (&*t.tree, &*t.taffy, &mut *t.path_buf, t.memo_ctx.scope_parent);
-    let parent_node = tree.get_node(parent_idx)?;
-    if !is_plain_reuse_parent(parent_node) {
-        return None;
-    }
-    let matches_key = |slot: types::NodeSlot, k: &[u8]| -> bool {
-        if !tree.is_present(slot) {
-            return false;
-        }
-        let r = tree.node(slot);
-        let taffy_slot = SlotId(slot as u32);
-        r.cold.get().is_none()
-            && !r.has_inline_transition()
-            && r.parent() == Some(parent_idx)
-            && r.taffy == taffy_slot
-            && r.key.as_deref().is_some_and(|rk| short_bytes_eq(rk.as_bytes(), k))
-            && taffy.can_reuse(r.id.0, taffy_slot)
-            && node_prep::in_commit_scope(tree, scope_parent, slot)
+    let (ctx, expected_inline_cold) = build_standalone_ctx(el, at, is_virtual, t)?;
+    let (slot, new_vm, _, old_flags) = if is_virtual {
+        match_plain_root_with_ctx::<true, false>(el, at.index, hint_slot, expected_inline_cold, &ctx, None, t)?
+    } else {
+        match_plain_root_with_ctx::<false, false>(el, at.index, hint_slot, expected_inline_cold, &ctx, None, t)?
     };
-    let slot = match el.key.as_bytes() {
-        Some(k) => {
-            let found = if let Some(h) = hint_slot.filter(|&h| matches_key(h, k)) {
-                h
-            } else {
-                let prev_len = path_buf.len();
-                push_segment(path_buf, el.key.as_deref(), at.index);
-                let cand = tree
-                    .path_ids
-                    .get(path_buf.as_str())
-                    .and_then(|id| tree.node_index.get(id))
-                    .filter(|&s| matches_key(s, k));
-                path_buf.truncate(prev_len);
-                cand?
-            };
-            #[cfg(debug_assertions)]
-            {
-                debug_assert_eq!(parent_node.path.as_str(), path_buf.as_str());
-                debug_assert!(el.key.as_deref().is_some_and(|ks| {
-                    keyed_path_matches(tree.node(found).path.as_str(), path_buf, ks)
-                }));
-            }
-            found
-        }
-        None => {
-            let cand = hint_slot
-                .or_else(|| (at.index == 0).then(|| tree.first_present_child(parent_idx)).flatten())?;
-            if !tree.is_present(cand) {
-                return None;
-            }
-            let old_root = tree.node(cand);
-            // `old_root.cold.get().is_none()` also proves `old_root` was not a relocated portal
-            // root (every portal root populates `NodeRare::portal.meta`).
-            let taffy_slot = SlotId(cand as u32);
-            if old_root.cold.get().is_some()
-                || old_root.has_inline_transition()
-                || old_root.key.is_some()
-                || old_root.parent() != Some(parent_idx)
-                || old_root.taffy != taffy_slot
-                || !taffy.can_reuse(old_root.id.0, taffy_slot)
-                || !node_prep::in_commit_scope(tree, scope_parent, cand)
-                || !unkeyed_path_matches(old_root.path.as_str(), path_buf, at.index)
-            {
-                return None;
-            }
-            cand
-        }
-    };
-    let old_root = tree.node(slot);
-    let mut root_flags = types::NodeFlags::default();
-    root_flags.set_in_row(at.in_row);
-    root_flags.set(types::NodeFlags::INSTANT_CHANGES, parent_node.instant_changes());
-    root_flags.set(types::NodeFlags::INSTANT_ENTRANCES, parent_node.instant_entrances());
-    root_flags.set(types::NodeFlags::INERT, parent_node.inert());
-    root_flags.set(types::NodeFlags::SELECTION_OFF, parent_node.selection_off());
-    root_flags.set(types::NodeFlags::IN_FLOW, true);
-    root_flags.set(types::NodeFlags::FREEZE_WHILE_SELECTED, parent_node.freeze_while_selected());
-    let root_in_whole_rows = parent_node.in_whole_rows() || el.style.whole_rows_column();
-    root_flags.set(types::NodeFlags::IN_WHOLE_ROWS, root_in_whole_rows);
-    root_flags.set(types::NodeFlags::VIRTUAL_LIST, is_virtual);
-    let hw_idx = parent_node.hover_within_idx;
-    let lang_idx = parent_node.lang_idx;
-    if !plain_node_matches(
-        el,
-        old_root,
-        true,
-        is_virtual,
-        ContentCheck::Unchecked,
-        root_flags,
-        at.motion,
-        hw_idx,
-        lang_idx,
-        t.scale.to_bits(),
-        t.memo_ctx.foreground,
-        taffy,
-        &tree.tables,
-    ) {
-        return None;
-    }
     Some(MatchedPlainRoot {
-        parent_idx,
+        parent_idx: ctx.parent_idx,
         slot,
-        root_flags,
-        new_vm: el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT),
+        new_vm,
         is_virtual,
-        root_in_whole_rows,
-        hw_idx,
-        lang_idx,
+        needs_touch: slot_needs_touch(old_flags, new_vm),
     })
 }
 
@@ -559,139 +637,44 @@ pub(super) fn touch_reused_plain_slot(
     }
 }
 
+/// Fast-path same-slot reuse called inside `PlainContainerFrame` with hoisted `ctx` and batched `reuse_run`.
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn match_plain_same_slot(
-    el: &El,
-    at: Place,
+pub(super) fn try_reuse_plain_in_container_owned(
+    el: &mut El,
+    index: usize,
     hint_slot: Option<types::NodeSlot>,
+    expected_inline_cold: u8,
+    ctx: &PlainChildCtx,
+    reuse_run: &mut ReuseRun,
+    patch_undo: &mut PendingUndoGuard,
     t: &mut FlattenTarget<'_, '_>,
-) -> Option<(MatchedPlainRoot, [types::NodeSlot; MAX_PLAIN_REUSE_CHILDREN], u8)> {
-    let child_len = el.children.len();
-    if child_len > MAX_PLAIN_REUSE_CHILDREN || (child_len > 0 && el.text.is_some()) {
-        return None;
-    }
-    let matched = match_plain_root(el, at, false, hint_slot, t)?;
-    let oi = matched.slot;
-    let mut child_slots = [0usize; MAX_PLAIN_REUSE_CHILDREN];
-    let mut found_children = 0usize;
-    for c in t.tree.children(oi) {
-        if !t.tree.is_present(c) {
-            continue;
-        }
-        if found_children >= child_len {
-            return None;
-        }
-        child_slots[found_children] = c;
-        found_children += 1;
-    }
-    if found_children != child_len {
-        return None;
-    }
-    let mut patch_mask: u8 = 0;
-    if child_len > 0 {
-        let tree = &*t.tree;
-        let taffy = &*t.taffy;
-        let parent_node = tree.node(matched.parent_idx);
-        let root_taffy = SlotId(oi as u32);
-        // Fast pre-check over child identity and text content so 1-dirty-leaf rows (e.g. steady
-        // child 0 + mutated child 1) bail before comparing styles on unchanged earlier children.
-        for (k, child) in el.children.iter().enumerate() {
-            let cs = child_slots[k];
-            let old_child = tree.node(cs);
-            if !child.children.is_empty()
-                || tree.first_present_child(cs).is_some()
-                || old_child.parent() != Some(oi)
-                || old_child.taffy != SlotId(cs as u32)
-                || old_child.cold.get().is_some()
-                || !old_child.layout_flags.plain_motion_matches(&child.cold)
-                || !opt_bytes_eq(old_child.key.as_deref().map(str::as_bytes), child.key.as_bytes())
-                || !taffy.can_reuse(old_child.id.0, SlotId(cs as u32))
-            {
-                return None;
-            }
-            if let (Some(nt), Some(ot)) = (child.text.as_deref(), old_child.text()) {
-                if nt.is_input_plain_content() || ot.is_input_plain_content() {
-                    return None;
-                }
-                if !nt.content_eq(ot) {
-                    if !defer_patch::can_patch_child(
-                        child, old_child, root_taffy, matched.lang_idx, taffy, patch_mask != 0,
-                    ) {
-                        return None;
-                    }
-                    patch_mask |= 1u8 << k;
-                }
-            }
-        }
-        let child_in_row = match at.in_row {
-            RowLayout::Free if parent_node.growth.is_some() => RowLayout::Snaps,
-            r => r,
-        };
-        let mut child_flags = matched.root_flags;
-        child_flags.set_in_row(child_in_row);
-        let (scale_bits, fg) = (t.scale.to_bits(), t.memo_ctx.foreground);
-        for (k, child) in el.children.iter().enumerate() {
-            child_flags.set(
-                types::NodeFlags::IN_WHOLE_ROWS,
-                matched.root_in_whole_rows || child.style.whole_rows_column(),
-            );
-            let old_child = tree.node(child_slots[k]);
-            let content = if (patch_mask & (1u8 << k)) != 0 {
-                ContentCheck::KnownDifferDefer
-            } else {
-                ContentCheck::KnownEqual
-            };
-            if !plain_node_matches(
-                child,
-                old_child,
-                false,
-                false,
-                content,
-                child_flags,
-                at.motion,
-                matched.hw_idx,
-                matched.lang_idx,
-                scale_bits,
-                fg,
-                taffy,
-                &tree.tables,
-            ) {
-                return None;
-            }
-            debug_assert_eq!(
-                old_child.path.as_str(),
-                node_path(tree.node(oi).path.as_str(), child.key.as_deref(), k).as_str()
-            );
-        }
-    }
-    Some((matched, child_slots, patch_mask))
+) -> Option<source::DoneNode> {
+    let (oi, new_vm, root_wh, root_flags) = match_plain_root_with_ctx::<false, true>(
+        el, index, hint_slot, expected_inline_cold, ctx, Some(reuse_run), t,
+    )?;
+    let m = slot::match_plain_children(el, oi, new_vm, root_wh, root_flags, ctx, Some(ctx.allow_defer_patch), t.tree, t.taffy)?;
+    Some(slot::commit_plain_match(&m, el.children.len(), ctx, Some(reuse_run), Some(patch_undo), t, |k| el.children[k].text.take()))
 }
 
-#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn reuse_plain_in_place(
-    matched: &MatchedPlainRoot,
-    child_slots: &[types::NodeSlot],
+/// Borrowed counterpart of [`try_reuse_plain_in_container_owned`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn try_reuse_plain_in_container_ref(
+    el: &El,
+    index: usize,
+    hint_slot: Option<types::NodeSlot>,
+    expected_inline_cold: u8,
+    ctx: &PlainChildCtx,
+    reuse_run: &mut ReuseRun,
+    patch_undo: &mut PendingUndoGuard,
     t: &mut FlattenTarget<'_, '_>,
-) -> SlotId {
-    let root_slot = matched.slot;
-    let root_taffy = SlotId(root_slot as u32);
-    if child_slots.is_empty() {
-        t.taffy.reuse_slot(root_taffy, root_slot as u32);
-    } else {
-        let mut batch = [SlotId(0); MAX_PLAIN_REUSE_CHILDREN + 1];
-        batch[0] = root_taffy;
-        for (k, &c) in child_slots.iter().enumerate() {
-            batch[k + 1] = SlotId(c as u32);
-        }
-        t.taffy
-            .reuse_slots_identity(batch[..1 + child_slots.len()].iter().copied());
-    }
-    touch_reused_plain_slot(t.tree, root_slot, matched.new_vm, t.undo, t.delta);
-    for &c in child_slots {
-        touch_reused_plain_slot(t.tree, c, false, t.undo, t.delta);
-    }
-    record_plain_reuse_hit();
-    root_taffy
+) -> Option<source::DoneNode> {
+    let (oi, new_vm, root_wh, root_flags) = match_plain_root_with_ctx::<false, true>(
+        el, index, hint_slot, expected_inline_cold, ctx, Some(reuse_run), t,
+    )?;
+    let m = slot::match_plain_children(el, oi, new_vm, root_wh, root_flags, ctx, Some(ctx.allow_defer_patch), t.tree, t.taffy)?;
+    Some(slot::commit_plain_match(&m, el.children.len(), ctx, Some(reuse_run), Some(patch_undo), t, |k| el.children[k].text.clone()))
 }
 
 /// Opportunistically reuses an unchanged keyed or unkeyed positional plain leaf or 1-level
@@ -712,33 +695,33 @@ fn reuse_plain_in_place(
 }
 
 #[inline]
+fn match_plain_standalone(
+    el: &El,
+    at: Place,
+    hint_slot: Option<types::NodeSlot>,
+    t: &mut FlattenTarget<'_, '_>,
+) -> Option<(slot::PlainMatch, PlainChildCtx)> {
+    let child_len = el.children.len();
+    if child_len > MAX_PLAIN_REUSE_CHILDREN || (child_len > 0 && el.text.is_some()) {
+        return None;
+    }
+    let (ctx, expected_inline_cold) = build_standalone_ctx(el, at, false, t)?;
+    let (oi, new_vm, root_wh, root_flags) = match_plain_root_with_ctx::<false, false>(
+        el, at.index, hint_slot, expected_inline_cold, &ctx, None, t,
+    )?;
+    let m = slot::match_plain_children(el, oi, new_vm, root_wh, root_flags, &ctx, None, t.tree, t.taffy)?;
+    Some((m, ctx))
+}
+
+#[inline]
 pub(super) fn try_reuse_plain_same_slot_hint(
     el: &El,
     at: Place,
     hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<source::DoneNode> {
-    let (matched, child_slots, patch_mask) = match_plain_same_slot(el, at, hint_slot, t)?;
-    let kids = &child_slots[..el.children.len()];
-    let root_taffy = reuse_plain_in_place(&matched, kids, t);
-    if patch_mask != 0 {
-        defer_patch::apply_patch_mask(
-            t.tree,
-            t.taffy,
-            matched.slot,
-            kids,
-            patch_mask,
-            t.scale.to_bits(),
-            t.memo_ctx.foreground,
-            |k| el.children[k].text.clone(),
-        );
-    }
-    Some(source::DoneNode {
-        slot: root_taffy,
-        dirty: false,
-        count: 1 + el.children.len(),
-        reused: true,
-    })
+    let (m, ctx) = match_plain_standalone(el, at, hint_slot, t)?;
+    Some(slot::commit_plain_match(&m, el.children.len(), &ctx, None, None, t, |k| el.children[k].text.clone()))
 }
 
 /// Owned counterpart of [`try_reuse_plain_same_slot_hint`] that moves
@@ -752,34 +735,16 @@ pub(super) fn try_reuse_plain_same_slot_owned_hint(
     hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> Option<source::DoneNode> {
-    let (matched, child_slots, patch_mask) = match_plain_same_slot(el, at, hint_slot, t)?;
-    let kids = &child_slots[..el.children.len()];
-    let root_taffy = reuse_plain_in_place(&matched, kids, t);
-    if patch_mask != 0 {
-        defer_patch::apply_patch_mask(
-            t.tree,
-            t.taffy,
-            matched.slot,
-            kids,
-            patch_mask,
-            t.scale.to_bits(),
-            t.memo_ctx.foreground,
-            |k| el.children[k].text.take(),
-        );
-    }
-    Some(source::DoneNode {
-        slot: root_taffy,
-        dirty: false,
-        count: 1 + el.children.len(),
-        reused: true,
-    })
+    let (m, ctx) = match_plain_standalone(el, at, hint_slot, t)?;
+    Some(slot::commit_plain_match(&m, el.children.len(), &ctx, None, None, t, |k| el.children[k].text.take()))
 }
 
 #[cfg(test)]
 mod tests {
-    use rune_layout::{Dimension, LayoutStyle};
+    use rune_layout::{Dimension, LayoutEngine, LayoutStyle};
 
-    use super::{ContentCheck, TextMatch, defer_patch, opt_bytes_eq, short_bytes_eq};
+    use super::defer_patch::opt_bytes_eq;
+    use super::{ContentCheck, TextMatch, defer_patch, short_bytes_eq};
     use crate::el::{TextSpec, TextStr};
 
     #[test]
@@ -822,49 +787,29 @@ mod tests {
         let diff = TextSpec::new(TextStr::from("beta"));
 
         for (old, is_def) in [(&old_keyed, false), (&old_deferred, true)] {
-            assert_eq!(
-                defer_patch::match_plain_text(&same, old, is_def, ContentCheck::Unchecked, scale_bits, None),
-                TextMatch::Equal
-            );
-            assert_eq!(
-                defer_patch::match_plain_text(&same, old, is_def, ContentCheck::KnownEqual, scale_bits, None),
-                TextMatch::Equal
-            );
-            assert_eq!(
-                defer_patch::match_plain_text(&diff, old, is_def, ContentCheck::Unchecked, scale_bits, None),
-                TextMatch::Mismatch
-            );
+            assert_eq!(defer_patch::match_plain_text(&same, old, is_def, false, ContentCheck::Unchecked, scale_bits, None), TextMatch::Equal);
+            assert_eq!(defer_patch::match_plain_text(&same, old, is_def, false, ContentCheck::KnownEqual, scale_bits, None), TextMatch::Equal);
+            assert_eq!(defer_patch::match_plain_text(&diff, old, is_def, false, ContentCheck::Unchecked, scale_bits, None), TextMatch::Mismatch);
         }
-        assert_eq!(
-            defer_patch::match_plain_text(&diff, &old_deferred, true, ContentCheck::KnownDifferDefer, scale_bits, None),
-            TextMatch::DeferPatch
-        );
-        assert_eq!(
-            defer_patch::match_plain_text(&diff, &old_keyed, false, ContentCheck::KnownDifferDefer, scale_bits, None),
-            TextMatch::Mismatch
-        );
+        assert_eq!(defer_patch::match_plain_text(&diff, &old_deferred, true, false, ContentCheck::KnownDifferDefer, scale_bits, None), TextMatch::DeferPatch);
+        assert_eq!(defer_patch::match_plain_text(&diff, &old_keyed, false, false, ContentCheck::KnownDifferDefer, scale_bits, None), TextMatch::Mismatch);
 
         let mut trunc = TextSpec::new(TextStr::from("beta"));
         trunc.truncate = true;
-        assert_eq!(
-            defer_patch::match_plain_text(&trunc, &old_deferred, true, ContentCheck::KnownDifferDefer, scale_bits, None),
-            TextMatch::Mismatch
-        );
+        assert_eq!(defer_patch::match_plain_text(&trunc, &old_deferred, true, false, ContentCheck::KnownDifferDefer, scale_bits, None), TextMatch::Mismatch);
 
         let mut wrapped_same = TextSpec::new(TextStr::from("alpha"));
         wrapped_same.wrap = true;
-        assert_eq!(
-            defer_patch::match_plain_text(&wrapped_same, &old_keyed, false, ContentCheck::KnownEqual, scale_bits, None),
-            TextMatch::Mismatch
-        );
+        assert_eq!(defer_patch::match_plain_text(&wrapped_same, &old_keyed, false, false, ContentCheck::KnownEqual, scale_bits, None), TextMatch::Mismatch);
 
-        // Truncated single-line text rejects hard line breaks (even when both specs share identical
-        // content and empty `cold`), accepts plain inline/heap ASCII, and wrapped text allows breaks.
         for (sample, has_break) in [
             ("R12C34", false),
             ("Item 00000 - amber lantern orchard quiet harbor", false),
             ("line1\nline2", true),
+            ("line1\rline2", true),
+            ("line1\u{000b}line2", true),
             ("Item 00000 - amber\u{2028}lantern orchard quiet", true),
+            ("Item 00000 - amber\u{2029}lantern orchard quiet", true),
         ] {
             let mut old_tr = TextSpec::new(TextStr::from(sample));
             old_tr.truncate = true;
@@ -873,19 +818,12 @@ mod tests {
             new_tr.truncate = true;
             let expected = if has_break { TextMatch::Mismatch } else { TextMatch::Equal };
             for check in [ContentCheck::Unchecked, ContentCheck::KnownEqual] {
-                assert_eq!(
-                    defer_patch::match_plain_text(&new_tr, &old_tr, false, check, scale_bits, None),
-                    expected,
-                    "sample={sample:?} check={check:?}"
-                );
+                assert_eq!(defer_patch::match_plain_text(&new_tr, &old_tr, false, !has_break, check, scale_bits, None), expected, "sample={sample:?} check={check:?}");
+                assert_eq!(defer_patch::match_plain_text(&new_tr, &old_tr, false, false, check, scale_bits, None), expected, "uncached sample={sample:?} check={check:?}");
             }
             old_tr.wrap = true;
             new_tr.wrap = true;
-            assert_eq!(
-                defer_patch::match_plain_text(&new_tr, &old_tr, false, ContentCheck::KnownEqual, scale_bits, None),
-                TextMatch::Equal,
-                "wrapped sample={sample:?}"
-            );
+            assert_eq!(defer_patch::match_plain_text(&new_tr, &old_tr, false, false, ContentCheck::KnownEqual, scale_bits, None), TextMatch::Equal, "wrapped sample={sample:?}");
         }
     }
 
@@ -902,21 +840,12 @@ mod tests {
             spec.set_input_plain_content(input_plain);
             spec
         };
-        let checks = [
-            ContentCheck::Unchecked,
-            ContentCheck::KnownEqual,
-            ContentCheck::KnownDifferDefer,
-        ];
         for (new_in, old_in) in [(true, false), (false, true), (true, true)] {
             for old_def in [false, true] {
                 let new_t = make("", new_in, None);
                 let old_t = make("alpha", old_in, Some(old_def));
-                for check in checks {
-                    assert_eq!(
-                        defer_patch::match_plain_text(&new_t, &old_t, old_def, check, scale_bits, None),
-                        TextMatch::Mismatch,
-                        "new_in={new_in} old_in={old_in} old_def={old_def} check={check:?}"
-                    );
+                for check in [ContentCheck::Unchecked, ContentCheck::KnownEqual, ContentCheck::KnownDifferDefer] {
+                    assert_eq!(defer_patch::match_plain_text(&new_t, &old_t, old_def, false, check, scale_bits, None), TextMatch::Mismatch);
                 }
             }
         }
@@ -945,5 +874,40 @@ mod tests {
         let cold_b = cold_a.clone();
         assert!(!cold_a.bits_eq(&cold_b));
         assert!(cold_a.bits_eq(&cold_b) || cold_a == cold_b);
+    }
+
+    #[test]
+    fn reuse_run_batches_contiguous_and_flushes_gaps_and_root() {
+        let mut st = LayoutEngine::with_capacity(0);
+        st.begin_commit();
+        for i in 0..8u32 {
+            let m = st.begin_children();
+            st.sync_node((i + 1) as u64, i, LayoutStyle::default(), None, false, m, false);
+        }
+        st.finish_flatten();
+        st.begin_commit();
+        let mut run = super::ReuseRun::default();
+        run.push_range(0, 2, &mut st);
+        run.push_range(2, 1, &mut st);
+        // Buffered, not yet mounted in LayoutEngine.
+        assert!(!st.is_used_this_commit(1));
+        // Gap triggers flush of 0..3.
+        run.push_range(5, 2, &mut st);
+        for i in 0..3u32 {
+            assert!(st.is_used_this_commit((i + 1) as u64));
+        }
+        assert!(!st.is_used_this_commit(6));
+        // Contiguous root prepend flushes 4..7 together.
+        run.flush_with_root(rune_layout::SlotId(4), &mut st);
+        for i in 4..7u32 {
+            assert!(st.is_used_this_commit((i + 1) as u64));
+        }
+        assert!(!st.is_used_this_commit(4));
+        assert!(!st.is_used_this_commit(8));
+        // Non-contiguous root prepend flushes 7 and root 3 separately.
+        let mut run2 = super::ReuseRun::default();
+        run2.push_range(7, 1, &mut st);
+        run2.flush_with_root(rune_layout::SlotId(3), &mut st);
+        assert!(st.is_used_this_commit(4) && st.is_used_this_commit(8));
     }
 }

@@ -179,9 +179,12 @@ impl NodeLayoutFlags {
     /// committed `BoxLayout` geometry intact; cleared whenever `set_text_layout` or
     /// `set_deferred_offscreen(true)` runs.
     #[doc(hidden)] pub const LAYOUT_RELEASED: u8 = 1 << 6;
+    /// Cached proof that this committed plain node's `TextSpec::content` contains no hard line
+    /// break bytes. Cleared on any mutable `Node` text access or deferred patch replacement.
+    #[doc(hidden)] pub const TEXT_NO_HARD_BREAK: u8 = 1 << 7;
     const INLINE_MOTION_MASK: u8 = Self::INSTANT_FRAME_MOTION | Self::INSTANT_OPACITY_MOTION;
     const INLINE_COLD_MASK: u8 = Self::TRANSITION_MASK | Self::INLINE_MOTION_MASK;
-    const EPOCH_IGNORE: u8 = Self::LAYOUT_RELEASED;
+    const EPOCH_IGNORE: u8 = Self::LAYOUT_RELEASED | Self::TEXT_NO_HARD_BREAK;
 
     #[inline(always)]
     #[doc(hidden)] pub fn from_style(style: &rune_layout::CompactStyle) -> Self {
@@ -325,14 +328,40 @@ impl NodeLayoutFlags {
         }
     }
 
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has(self, bit: u8) -> bool {
+        (self.0 & bit) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn text_no_hard_break(self) -> bool {
+        (self.0 & Self::TEXT_NO_HARD_BREAK) != 0
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn set_text_no_hard_break(&mut self, on: bool) {
+        if on { self.0 |= Self::TEXT_NO_HARD_BREAK; } else { self.0 &= !Self::TEXT_NO_HARD_BREAK; }
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn with_text_no_hard_break(self, on: bool) -> Self {
+        if on { Self(self.0 | Self::TEXT_NO_HARD_BREAK) } else { Self(self.0 & !Self::TEXT_NO_HARD_BREAK) }
+    }
+
+    /// Packs instant `frame_motion` / `opacity_motion` booleans into the `INLINE_COLD_MASK` layout
+    /// (with `TRANSITION_COLD == 0`) for single-mask comparison against [`Self::inline_cold_bits`].
+    #[inline(always)]
+    #[doc(hidden)] pub const fn encode_instant_motion(frame: bool, opacity: bool) -> u8 {
+        (if frame { Self::INSTANT_FRAME_MOTION } else { 0 })
+            | (if opacity { Self::INSTANT_OPACITY_MOTION } else { 0 })
+    }
+
     /// Whether `self` carries no inline transition and its inline instant motion bits exactly
     /// match a plain or cached instant-motion-only [`crate::el::ElColdSlot`].
     #[inline(always)]
     #[doc(hidden)] pub fn plain_motion_matches(self, cold: &crate::el::ElColdSlot) -> bool {
-        !self.has_inline_transition()
-            && cold.plain_instant_motion().is_some_and(|(frame, opacity)| {
-                self.has_inline_frame_motion() == frame && self.has_inline_opacity_motion() == opacity
-            })
+        cold.plain_instant_motion()
+            .is_some_and(|(frame, opacity)| self.inline_cold_bits() == Self::encode_instant_motion(frame, opacity))
     }
 }
 
@@ -364,5 +393,48 @@ impl NodeGeomFlags {
     #[inline(always)] #[doc(hidden)] pub const fn has_non_raw_size(self) -> bool { self.0 & Self::NON_RAW_SIZE_MASK != 0 }
     #[inline(always)] #[doc(hidden)] pub fn set(&mut self, bit: u8, on: bool) {
         if on { self.0 |= bit; } else { self.0 &= !bit; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::NodeLayoutFlags;
+    use crate::cold::{Cold, SharedBox};
+    use crate::el::{RoleTag, TextSpec, TextStr, Visual, VisualFlags};
+    use crate::runtime::types::{Node, NodeColdSlot, NodeFlags, NodeGeomFlags, NodeId, NodeKey, NodePath, NodeTables, NodeText, ParentIdx};
+
+    #[test]
+    fn text_no_hard_break_is_epoch_ignored_and_cleared_on_text_mut() {
+        assert_eq!(std::mem::size_of::<Node>(), 104);
+        let base = NodeLayoutFlags::default().with_inline_motion(true, false);
+        let marked = base.with_text_no_hard_break(true);
+        assert!(marked.has(NodeLayoutFlags::TEXT_NO_HARD_BREAK) && marked.text_no_hard_break());
+        assert!(base.same_for_epoch(marked));
+        assert_eq!(marked.inline_cold_bits(), NodeLayoutFlags::encode_instant_motion(true, false));
+
+        let mut spec = TextSpec::new(TextStr::from_static("plain"));
+        spec.truncate = true;
+        let mut node = Node {
+            id: NodeId(1),
+            path: NodePath::empty(),
+            key: NodeKey::NONE,
+            handlers: Cold::NONE,
+            cold: NodeColdSlot::from_parts(Some(NodeText::new(SharedBox::new(spec))), Cold::NONE),
+            vis: Visual::default(),
+            taffy: rune_layout::SlotId(0),
+            epoch: 1,
+            flags: NodeFlags::default(),
+            parent_idx: ParentIdx::NONE,
+            role_tag: RoleTag::GROUP,
+            vis_flags: VisualFlags::default(),
+            hover_within_idx: NodeTables::NO_HOVER_WITHIN,
+            motion_idx: NodeTables::DEFAULT_MOTION,
+            geom_flags: NodeGeomFlags::ZERO,
+            layout_flags: marked,
+            lang_idx: NodeTables::NO_LANG,
+        };
+        node.text_mut().unwrap().content = TextStr::from_static("line1\nline2");
+        assert!(!node.layout_flags.text_no_hard_break(), "text_mut must clear TEXT_NO_HARD_BREAK");
+        assert!(base.same_for_epoch(node.layout_flags), "clearing TEXT_NO_HARD_BREAK keeps paint epoch");
     }
 }

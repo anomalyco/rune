@@ -212,6 +212,7 @@ fn rollback_deferred_text_patches(
             let discarded = std::mem::replace(&mut tn.spec, u.prev_spec);
             tn.layout = None;
             tn.epoch = u.prev_text_epoch;
+            n.layout_flags.set_text_no_hard_break(false);
             crate::el::pool::recycle_text_spec_rc(discarded.into_rc());
         } else {
             crate::el::pool::recycle_text_spec_rc(u.prev_spec.into_rc());
@@ -267,6 +268,47 @@ pub(crate) fn restore_deferred_text_undo(
     #[cfg(not(target_arch = "wasm32"))]
     if !undo_list.is_empty() {
         rollback_deferred_text_patches(undo_list, tree, taffy);
+    }
+}
+
+/// Lazily borrows `PENDING_UNDO` out of TLS once per `PlainContainerFrame::next_child` run when
+/// the first deferred text patch fires, amortizing TLS + `RefCell` overhead across tens of
+/// thousands of offscreen rows while restoring on drop (including unwind).
+#[derive(Default)]
+pub(super) struct PendingUndoGuard {
+    #[cfg(not(target_arch = "wasm32"))]
+    buf: Option<Vec<DeferredTextUndo>>,
+}
+
+impl PendingUndoGuard {
+    #[inline(always)]
+    pub(super) const fn new() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            buf: None,
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline(always)]
+    fn get_mut(&mut self) -> &mut Vec<DeferredTextUndo> {
+        self.buf.get_or_insert_with(|| PENDING_UNDO.with(|u| std::mem::take(&mut *u.borrow_mut())))
+    }
+
+    #[inline(always)]
+    pub(super) fn restore(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(buf) = self.buf.take() {
+            PENDING_UNDO.try_with(|u| *u.borrow_mut() = buf).ok();
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for PendingUndoGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        self.restore();
     }
 }
 
@@ -416,10 +458,12 @@ pub(super) enum TextMatch {
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-fn plain_text_style_eq(
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plain_text_style_eq(
     new_t: &TextSpec,
     old_t: &TextSpec,
     old_deferred: bool,
+    old_no_hard_break: bool,
     same_content: bool,
     scale_bits: u32,
     foreground: Option<Color>,
@@ -495,8 +539,17 @@ fn plain_text_style_eq(
     // when `same_content`, scanning `new_t.content` once covers both specs via raw bytes
     // (skipping `InlineTextStr::as_str`'s UTF-8 re-validation).
     if same_content {
-        !(new_t.collapses_hard_breaks()
-            && rune_el::text::CaseSource::contains_hard_line_break_bytes(new_t.content.as_bytes()))
+        if !new_t.collapses_hard_breaks() {
+            return true;
+        }
+        if old_no_hard_break {
+            debug_assert!(
+                !rune_el::text::CaseSource::contains_hard_line_break_bytes(old_t.content.as_bytes()),
+                "TEXT_NO_HARD_BREAK set on committed Node containing hard line break"
+            );
+            return true;
+        }
+        !rune_el::text::CaseSource::contains_hard_line_break_bytes(new_t.content.as_bytes())
     } else {
         debug_assert!(!new_t.collapses_hard_breaks() && !old_t.collapses_hard_breaks());
         true
@@ -504,10 +557,12 @@ fn plain_text_style_eq(
 }
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments)]
 pub(super) fn match_plain_text(
     new_t: &TextSpec,
     old_t: &TextSpec,
     old_deferred: bool,
+    old_no_hard_break: bool,
     content: ContentCheck,
     scale_bits: u32,
     foreground: Option<Color>,
@@ -515,6 +570,23 @@ pub(super) fn match_plain_text(
     if new_t.is_input_plain_content() || old_t.is_input_plain_content() {
         return TextMatch::Mismatch;
     }
+    match_plain_text_checked(
+        new_t, old_t, old_deferred, old_no_hard_break, content, scale_bits, foreground,
+    )
+}
+
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn match_plain_text_checked(
+    new_t: &TextSpec,
+    old_t: &TextSpec,
+    old_deferred: bool,
+    old_no_hard_break: bool,
+    content: ContentCheck,
+    scale_bits: u32,
+    foreground: Option<Color>,
+) -> TextMatch {
+    debug_assert!(!new_t.is_input_plain_content() && !old_t.is_input_plain_content());
     let same_content = match content {
         ContentCheck::Unchecked => new_t.content_eq(old_t),
         ContentCheck::KnownEqual => {
@@ -535,40 +607,39 @@ pub(super) fn match_plain_text(
     {
         return TextMatch::Mismatch;
     }
-    if !plain_text_style_eq(new_t, old_t, old_deferred, same_content, scale_bits, foreground) {
+    if !plain_text_style_eq(
+        new_t, old_t, old_deferred, old_no_hard_break, same_content, scale_bits, foreground,
+    ) {
         return TextMatch::Mismatch;
     }
-    if same_content {
-        TextMatch::Equal
-    } else {
-        TextMatch::DeferPatch
-    }
+    if same_content { TextMatch::Equal } else { TextMatch::DeferPatch }
 }
 
 /// Fast pre-check for a dirty child text leaf inside a candidate 1-level row.
 ///
-/// Requires the child to be `DEFERRED_OFFSCREEN` with a committed `NodeId`, no retained layout or
-/// handlers, no inherited language override, empty Taffy caches on both the immediate parent and
-/// child (avoiding stale measurements without calling `clear_slot_cache` / `overflow_uniform_grids`
-/// or dirtying ancestor scrollport slots), and an active [`DeferTextPatchGuard`].
-#[inline]
+/// Requires an active [`DeferTextPatchGuard`] (`allow_defer`), no inherited language override,
+/// `DEFERRED_OFFSCREEN` with a committed `NodeId`, no retained layout or handlers, and empty Taffy
+/// caches on both the immediate parent and child.
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
 pub(super) fn can_patch_child(
     child: &El,
     old_child: &Node,
+    old_has_layout: bool,
     old_root_taffy: SlotId,
     lang_idx: u8,
     taffy: &LayoutEngine,
-    already_allowed: bool,
+    allow_defer: bool,
 ) -> bool {
-    old_child.deferred_offscreen()
+    allow_defer
+        && lang_idx == types::NodeTables::NO_LANG
+        && old_child.deferred_offscreen()
+        && !old_has_layout
         && old_child.id != NodeId(0)
-        && old_child.text_layout().is_none()
         && old_child.handlers.is_empty()
         && child.handlers.is_empty()
-        && lang_idx == types::NodeTables::NO_LANG
         && !taffy.has_cached_layout(old_child.taffy)
         && !taffy.has_cached_layout(old_root_taffy)
-        && (already_allowed || is_allowed())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -600,6 +671,7 @@ fn apply_deferred_text_patch(
     mut spec: crate::cold::SharedBox<TextSpec>,
     scale_bits: u32,
     foreground: Option<Color>,
+    undo_guard: &mut PendingUndoGuard,
 ) {
     let dir = crate::el::step_text_dir(spec.dir(), crate::el::TextDirEvent::Flatten(None));
     if spec.dir() != dir {
@@ -618,25 +690,24 @@ fn apply_deferred_text_patch(
     if let Some(tn) = n.cold.text_mut() {
         let prev_spec = std::mem::replace(&mut tn.spec, spec);
         tn.layout = None;
+        n.layout_flags.set_text_no_hard_break(false);
         let prev_text_epoch = std::mem::replace(&mut tn.epoch, DEFERRED_PATCH_TEXT_EPOCH);
         #[cfg(not(target_arch = "wasm32"))]
-        PENDING_UNDO.with(|u| {
-            u.borrow_mut().push(DeferredTextUndo {
-                slot,
-                row_slot,
-                prev_spec,
-                prev_text_epoch,
-                prev_node_epoch,
-                prev_leaf_hash,
-            });
+        undo_guard.get_mut().push(DeferredTextUndo {
+            slot,
+            row_slot,
+            prev_spec,
+            prev_text_epoch,
+            prev_node_epoch,
+            prev_leaf_hash,
         });
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = (row_slot, prev_text_epoch, prev_node_epoch, prev_leaf_hash);
+            let _ = (row_slot, prev_text_epoch, prev_node_epoch, prev_leaf_hash, undo_guard);
             crate::el::pool::recycle_text_spec_rc(prev_spec.into_rc());
         }
     } else {
-        let _ = (row_slot, prev_node_epoch, prev_leaf_hash);
+        let _ = (row_slot, prev_node_epoch, prev_leaf_hash, undo_guard);
         debug_assert!(
             false,
             "apply_deferred_text_patch requires existing NodeText"
@@ -649,21 +720,26 @@ fn apply_deferred_text_patch(
 /// Applies every child bit set in `patch_mask` to `tree.node_mut(child_slots[k])` using `take_spec`
 /// (which clones from `&El` or takes out of `&mut El`).
 #[allow(clippy::too_many_arguments)]
-#[inline]
+#[inline(never)]
 pub(super) fn apply_patch_mask(
     tree: &mut types::TreeState,
     taffy: &mut LayoutEngine,
     root_slot: types::NodeSlot,
+    root_deferred: bool,
     child_slots: &[types::NodeSlot],
     mut patch_mask: u8,
     scale_bits: u32,
     foreground: Option<Color>,
+    undo_guard: &mut PendingUndoGuard,
     mut take_spec: impl FnMut(usize) -> Option<crate::cold::SharedBox<TextSpec>>,
 ) {
     #[cfg(not(target_arch = "wasm32"))]
-    let row_slot = deferred_row_slot(tree, root_slot);
+    let row_slot = if root_deferred { deferred_row_slot(tree, root_slot) } else { root_slot };
     #[cfg(target_arch = "wasm32")]
-    let row_slot = root_slot;
+    let row_slot = {
+        let _ = root_deferred;
+        root_slot
+    };
     while patch_mask != 0 {
         let k = patch_mask.trailing_zeros() as usize;
         patch_mask &= patch_mask - 1;
@@ -677,6 +753,7 @@ pub(super) fn apply_patch_mask(
                 spec,
                 scale_bits,
                 foreground,
+                undo_guard,
             );
             super::record_defer_patch_hit();
         }
