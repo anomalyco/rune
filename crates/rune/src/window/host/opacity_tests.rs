@@ -776,7 +776,7 @@ fn drawable_promotion_ignores_opacity_monotonic_step_clamps_and_prepoll_pair_dra
 
     let spring = Spring::new(0.25, 0.0);
 
-    // 1. Drawable promotion ignores both pending `window_opacity` and animating opacity.
+    // 1. Drawable promotion ignores pending `window_opacity`, animating opacity, and idle tracing.
     let mut rt = sample_runtime(crate::time::now());
     rt.frame(0.0);
     rt.core_mut().host.window_opacity = Some(OpacityRequest::new(0.2, Some(spring)));
@@ -790,7 +790,8 @@ fn drawable_promotion_ignores_opacity_monotonic_step_clamps_and_prepoll_pair_dra
     assert!(op.is_animating());
     assert!(!frame_promotes_drawables_for_geometry(rt.core(), false, false, false, None));
     assert!(frame_promotes_drawables_for_geometry(rt.core(), true, false, true, None));
-    assert!(frame_promotes_drawables_for_geometry(rt.core(), false, true, false, None));
+    assert!(!frame_promotes_drawables_for_geometry(rt.core(), false, true, false, None));
+    assert!(frame_promotes_drawables_for_geometry(rt.core(), true, true, true, None));
     rt.core_mut().host.window_frame = Some(FrameRequest { size: Some((320.0, 220.0)), ..Default::default() });
     assert!(frame_promotes_drawables_for_geometry(rt.core(), false, false, false, None));
 
