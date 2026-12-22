@@ -5,6 +5,8 @@ use super::super::fx_ext::{LayersBlurAtlasPlanFxExt as _, LayersDescriptorFxExt 
 use super::super::plan::{bucket_of, rect_of};
 use super::*;
 
+mod stationary;
+
 #[inline]
 fn intersect_clip(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
     [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
@@ -244,8 +246,9 @@ impl LayersScanKeepFxExt for crate::Renderer {
     }
 
     /// Reuses the cached layer plan when `layers_touched` matches pure inline scissor scopes,
-    /// plain translated elided `Disposition::Cached` layers, or unchanged confirmed
-    /// `Disposition::Render { cache: None }` layers.
+    /// plain translated elided `Disposition::Cached` layers, unchanged confirmed
+    /// `Disposition::Render { cache: None }` or `Disposition::ScrollFadeBlur` layers, or
+    /// stationary elided `Disposition::Tiled` layers.
     fn try_keep_touched_layers(
         &mut self,
         instances: &[Instance],
@@ -266,11 +269,11 @@ pub(crate) trait LayersScanKeepFxExt {
 }
 
 impl LayersScanKeepPrivFxExt for crate::Renderer {
-    /// Reuses the cached layer plan in `O(#layers)` when `same_layer_structure` holds, the
-    /// viewport is unchanged, and every layer overlapping `first_changed..` is either an unchanged
-    /// pure `Disposition::Inline` scissor scope covering its effective clip or a plain elided
-    /// `Disposition::Cached` layer translating within `<= 1 px` of both `Target::content_size`
-    /// and the prior disposition rect in the same allocation bucket.
+    /// Reuses the cached layer plan when `same_layer_structure` holds, the viewport is unchanged,
+    /// and every layer overlapping `first_changed..` is a stationary `Inline`, elided `Tiled`,
+    /// unchanged confirmed `Render { cache: None }` or `ScrollFadeBlur`, or a plain elided
+    /// `Cached` layer translating within `<= 1 px` of `Target::content_size` and its prior rect
+    /// in the same allocation bucket. Fails closed without mutating `self`.
     fn try_keep_translated_cached_layers(
         &mut self,
         instances: &[Instance],
@@ -342,6 +345,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     {
                         return false;
                     }
+                    any_kept = true;
                 }
                 Disposition::Cached {
                     rect: old_rect,
@@ -443,6 +447,23 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         return false;
                     }
                     verified_end = l.end;
+                    any_kept = true;
+                }
+                Disposition::ScrollFadeBlur { rect } => {
+                    if !stationary::can_keep_stationary_scroll_fade_blur(
+                        self, layers, i, rect, instances, vp_clip, first_changed,
+                    ) {
+                        return false;
+                    }
+                    verified_end = l.end;
+                    any_kept = true;
+                }
+                Disposition::Tiled { rect } => {
+                    if !stationary::can_keep_stationary_tiled_layer(
+                        self, layers, i, rect, inst, vp_clip,
+                    ) {
+                        return false;
+                    }
                     any_kept = true;
                 }
                 _ => return false,
