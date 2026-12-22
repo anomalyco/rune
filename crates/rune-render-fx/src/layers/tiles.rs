@@ -473,7 +473,7 @@ impl TiledLayers {
     /// never be matched as cache hits or advertised as resident.
     pub fn park_active_to_retained(&mut self) {
         self.by_layer.clear();
-        self.retained.retain(RetainedTile::is_confirmed);
+        self.retained.retain(|rt| rt.is_confirmed() && rt.target.cache.is_some());
         let confirmed: usize = self
             .active
             .iter()
@@ -491,7 +491,7 @@ impl TiledLayers {
         for layer in active.drain(..) {
             for tile in layer.tiles {
                 recycle_runs_buf(runs_pool, tile.visible_runs);
-                if !tile.target.encode_sync.is_confirmed() {
+                if !tile.target.encode_sync.is_confirmed() || tile.target.cache.is_none() {
                     continue;
                 }
                 retained.push(RetainedTile {
@@ -562,19 +562,22 @@ impl TiledLayers {
         any
     }
 
-    pub(crate) fn purge_invalidated(&mut self, is_elided: &impl Fn((u64, u64)) -> bool, spare: &mut Vec<Target>) -> bool {
+    pub(crate) fn purge_invalidated(&mut self, is_elided: &impl Fn((u64, u64)) -> bool, evicted: &mut Vec<Target>) -> bool {
         let mut kept_stale = false;
         let mut i = 0;
         while i < self.retained.len() {
-            let rt = &self.retained[i];
-            if rt.target.image_invalidated && !is_elided((rt.key.node, rt.key.sig)) {
-                let mut rt = self.retained.swap_remove(i);
-                let reusable = target_is_reusable(&rt.target);
-                rt.target.recycle();
-                if reusable { spare.push(rt.target); }
-            } else {
-                kept_stale |= rt.target.image_invalidated;
+            if !self.retained[i].target.image_invalidated {
                 i += 1;
+                continue;
+            }
+            let key = (self.retained[i].key.node, self.retained[i].key.sig);
+            if is_elided(key) {
+                self.retained[i].target.cache = None;
+                kept_stale = true;
+                i += 1;
+            } else {
+                let rt = self.retained.swap_remove(i);
+                if target_is_reusable(&rt.target) { evicted.push(rt.target); }
             }
         }
         kept_stale

@@ -158,7 +158,7 @@ impl Layers {
     /// Drops `image_invalidated` cached targets/tiles unless referenced by an elided marker-only
     /// layer (`[Layer, LayerEnd]`) in `instances`, so elided frames keep displaying their prior
     /// baked texture for one frame instead of flashing blank.
-    pub(crate) fn resolve_invalidated_image_caches(&mut self, instances: &[Instance]) -> bool {
+    pub(crate) fn resolve_invalidated_image_caches(&mut self, instances: &[Instance], spare_cap: u64, max_targets: usize) -> bool {
         if !self.has_invalidated_image_cache {
             return false;
         }
@@ -180,17 +180,27 @@ impl Layers {
             if sorted { elided.binary_search(&key).is_ok() } else { elided.contains(&key) }
         };
         let mut kept_stale = false;
-        for t in &mut self.retained {
-            if !t.image_invalidated { continue; }
-            if t.cache.is_some_and(&is_elided) {
+        let mut evicted: Vec<Target> = Vec::new();
+        let mut i = 0;
+        while i < self.retained.len() {
+            if !self.retained[i].image_invalidated {
+                i += 1;
+                continue;
+            }
+            if self.retained[i].cache.is_some_and(&is_elided) {
                 kept_stale = true;
+                i += 1;
             } else {
-                t.cache = None;
-                t.clear_cached_images();
-                t.invalidate_render_reuse();
+                let t = self.retained.swap_remove(i);
+                if !t.encode_sync.has_unsubmitted() && !t.encode_sync.has_unsubmitted_readers() {
+                    evicted.push(t);
+                }
             }
         }
-        kept_stale |= self.tiled.purge_invalidated(&is_elided, &mut self.spare);
+        kept_stale |= self.tiled.purge_invalidated(&is_elided, &mut evicted);
+        for t in evicted {
+            self.park(t, spare_cap, max_targets);
+        }
         self.has_invalidated_image_cache = kept_stale;
         true
     }

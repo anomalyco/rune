@@ -170,6 +170,10 @@ impl LayersPrepareFxExt for crate::Renderer {
         }
         let staging = self.uploads.staging(device, queue);
         let had_top_scopes = scoped_scan && self.layers.top_scopes_for(instances.len()).is_some();
+        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
+        let spare_policy = self.layers.spare_policy;
+        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
+        let max_targets = spare_policy.max_targets;
         let fx = self.layers.fx.layers_or_init();
         #[cfg(any(test, feature = "test-hooks"))]
         {
@@ -179,7 +183,7 @@ impl LayersPrepareFxExt for crate::Renderer {
         let before = fx.plan.len();
         super::filter::retain_cached_targets(fx);
         self.layers.frame_seq = fx.tiled.park_active_to_retained_at(self.layers.frame_seq);
-        let had_stale_img = fx.resolve_invalidated_image_caches(instances);
+        let had_stale_img = fx.resolve_invalidated_image_caches(instances, spare_cap, max_targets);
         let use_scoped = had_top_scopes && !had_stale_img;
         fx.plan.clear();
         fx.stack.clear();
@@ -218,13 +222,9 @@ impl LayersPrepareFxExt for crate::Renderer {
         if !self.layers.fx.layers_ref().unwrap().inline_cutouts.is_empty() {
             super::hooks::ensure_inline_cutout_pipelines(self, device);
         }
-        let bpp = u64::from(self.layer_format().block_copy_size(None).unwrap());
         if let Some(next) = step_budget_sync(&mut self.layers.budget_sync, self.layers.cache_budget, bpp) {
             self.layers.cache_budget = next;
         }
-        let spare_policy = self.layers.spare_policy;
-        let spare_cap = spare_policy.max_bytes_for_bpp(bpp);
-        let max_targets = spare_policy.max_targets;
         let cache_budget = self.layers.cache_budget;
         let plan_empty = {
             let fx = self.layers.fx.layers_mut().unwrap();

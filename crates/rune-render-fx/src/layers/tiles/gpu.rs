@@ -448,6 +448,7 @@ impl LayersTilesGpuFxExt for crate::Renderer {
             }
             let mut tiles: Vec<ActiveTile> = Vec::with_capacity(cand.grid.visible_count());
             let missing_start = missing.len();
+            let mut woke_stale = false;
             for tp in cand.grid.visible_tiles() {
                 let key = TileKey {
                     node: cand.node,
@@ -460,9 +461,13 @@ impl LayersTilesGpuFxExt for crate::Renderer {
                     retained_indexed, key, cand.grid.tile_size, cand.grid.layer_size, want,
                 ) {
                     self.rebind_if_stale(device, &mut t);
-                    t.cache = Some((cand.node, cand.sig));
-                    t.last_used = stamp;
-                    if t.image_invalidated && let Some(wake) = &self.frame_wake { wake.notify(); }
+                    let borrowed_stale = t.image_invalidated;
+                    t.cache = (!borrowed_stale).then_some((cand.node, cand.sig));
+                    if !borrowed_stale { t.last_used = stamp; }
+                    if borrowed_stale && !woke_stale && let Some(wake) = &self.frame_wake {
+                        wake.notify();
+                        woke_stale = true;
+                    }
                     total_hit_bytes = total_hit_bytes.saturating_add(Self::target_bytes(&t));
                     total_hit_count += 1;
                     tiles.push(ActiveTile {

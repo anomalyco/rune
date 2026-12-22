@@ -271,3 +271,40 @@ fn layer_cache_still_pixels_idle_recovery_after_elided_page_invalidation_and_20_
     let (_, extra5) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
     assert_eq!(extra5, 1, "mutating 20th distinct pixel invalidates only its enclosing cache");
 }
+#[test]
+fn layer_cache_still_pixels_idle_recovery_after_resident_truncation_commit() {
+    fn view(px: &Pixels, _: &mut Cx<Pixels>) -> El {
+        el().size(64.0, 64.0).child(el().key("card").size(24.0, 24.0).cache().pixels(px))
+    }
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let target = Offscreen::new(&gpu.device, 64, 64);
+    let mut ren = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let px = Pixels::from_rgba(16, 16, solid(16, 16, [255, 0, 0, 255]));
+    let mut rt = Runtime::new(px, view, (64.0, 64.0), Env::new(true, 1.0));
+
+    // Frame 1 populates the cache (`is_resident == false`).
+    let (out1, extra1) = step_gpu(&gpu, &mut rt, &mut ren, &target, 0.0, (64, 64));
+    assert_eq!(extra1, 1);
+    assert_eq!(&out1[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255]);
+
+    // Frame 2: unrelated commit (`commit_gen` bumps) with unchanged raster contents enters
+    // `RasterPass::Paint` and truncates the resident body back to `[Layer, LayerEnd]`.
+    rt.invalidate();
+    let (out2, extra2) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra2, 0);
+    assert_eq!(rt.instances.len(), 2, "resident paint truncated to [Layer, LayerEnd]");
+    assert_eq!(&out2[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255]);
+
+    // Frame 3: whole-page invalidation while idle & elided borrows the prior red texture once.
+    ren.layers.invalidate_caches_for_image_page(0);
+    let (out3, extra3) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra3, 0);
+    assert_eq!(&out3[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255], "no blank flash on frame 3");
+    assert!(rt.text.atlas.resident_caches.is_empty());
+
+    // Frame 4: completely idle frame must still recover because `elided` tracked truncation.
+    let (out4, extra4) = step_gpu(&gpu, &mut rt, &mut ren, &target, 1.0 / 60.0, (64, 64));
+    assert_eq!(extra4, 1, "idle recovery must re-rasterize after resident truncation path");
+    assert_eq!(&out4[(12 * 64 + 12) * 4..][..4], &[255, 0, 0, 255]);
+    assert_eq!(rt.text.atlas.resident_caches.len(), 1);
+}

@@ -413,3 +413,149 @@ fn elided_cached_layer_survives_33_disjoint_siblings_and_whole_page_invalidation
     assert!(c4[0] < 20 && c4[1] > 200 && c4[2] < 20, "frame 4 refreshed to green, got {c4:?}");
     assert!(atlas.resident_caches.contains_key(&12));
 }
+#[test]
+fn tiled_cached_layer_borrows_stale_tile_once_without_wake_loop_and_recovers() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use rune_render_fx::layers::Disposition;
+
+    let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::layers::register_layer_effects();
+    let vp = (320u32, 320u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
+    let mut images = ImageAtlas::default();
+    let placed = images.place(&px, [128.0, 128.0]).expect("place tiled image");
+    images.end_frame();
+
+    let rect = [0.0, 0.0, 5000.0, 5000.0];
+    let mut open = Instance::begin_layer(rect, [0.0, 0.0, 256.0, 256.0], LayerSpec::default());
+    open.params[3] = 1.0;
+    open.radii = pack_u64_f32(77);
+    open.uv = pack_u64_f32(1);
+    let img = Instance {
+        rect: [0.0, 0.0, 128.0, 128.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: placed.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let full = vec![open, img, Instance::end_layer()];
+    let elided = vec![open, Instance::end_layer()];
+
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = Arc::clone(&wakes);
+    let wake = rune_core::live::Wake::new(Arc::new(move || {
+        wakes_cb.fetch_add(1, Ordering::Relaxed);
+    }));
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    renderer.set_cache_budget(16 * 1024 * 1024);
+    renderer.frame_wake = Some(Arc::clone(&wake));
+    let mut atlas = crate::text::Atlas::new();
+    let (tex, view) = render_target(&gpu, vp);
+    let readback = rune_staging::Readback::new(&gpu.device, "tiled-borrow-rb", vp.0, vp.1, 4);
+    let draw_sample = |ren: &mut Renderer| -> [u8; 4] {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        ren.draw(&mut enc, &view, clear);
+        readback.copy_from(&mut enc, &tex);
+        ren.submit(&gpu.queue, enc);
+        pixel_at(&readback.read(&gpu.device), vp.0, 64, 64)
+    };
+
+    // Frame 1: populate tiled cache with red pixels and submit so the tile is confirmed.
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &full, vp);
+    assert!(matches!(renderer.layers_fx().planner.dispositions[0], Disposition::Tiled { .. }));
+    let c1 = draw_sample(&mut renderer);
+    assert!(c1[0] > 200 && c1[1] < 20 && c1[2] < 20, "frame 1 tiled red, got {c1:?}");
+    renderer.sync_resident_caches(&mut atlas.resident_caches);
+    renderer.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+    assert_eq!(atlas.resident_caches.get(&77), Some(&1));
+    assert!(atlas.resident_cache_tiles.contains_key(&77));
+    let _ = wake.take_visible();
+    wakes.store(0, Ordering::Relaxed);
+
+    // Frame 2: invalidate page while marker-only -> borrows tile once (no blank flash), drops
+    // residency, and fires `frame_wake` once.
+    renderer.layers.invalidate_caches_for_image_page(placed.page);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &elided, vp);
+    assert!(!renderer.layers_fx().tiled.active.is_empty(), "frame 2 borrows prior tile");
+    assert!(!atlas.resident_caches.contains_key(&77));
+    assert!(!atlas.resident_cache_tiles.contains_key(&77));
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "frame 2 requests exactly one wake");
+    assert!(wake.take_visible(), "frame_wake latch was set on frame 2");
+    let c2 = draw_sample(&mut renderer);
+    assert!(c2[0] > 200 && c2[1] < 20 && c2[2] < 20, "frame 2 borrowed tile must stay red, got {c2:?}");
+
+    // Frame 3: 2nd consecutive marker-only prepare must NOT re-borrow or wake again.
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &elided, vp);
+    assert!(renderer.layers_fx().tiled.active.is_empty(), "frame 3 must not re-borrow stale tile");
+    assert!(renderer.layers_fx().tiled.retained.is_empty(), "consumed stale tile must not linger");
+    assert_eq!(wakes.load(Ordering::Relaxed), 1, "frame 3 must not loop frame_wake");
+    assert!(!wake.visible_pending());
+    let _ = draw_sample(&mut renderer);
+
+    // Frame 4: full re-emit after updating pixels to green re-rasterizes cleanly.
+    px.set(16, 16, solid_rgba(16, 16, [0, 255, 0, 255]));
+    assert!(images.try_refresh_shown_in_place().is_some());
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare(&gpu.device, &gpu.queue, &mut atlas, &full, vp);
+    assert!(renderer.layers_fx().has_pending_cache_renders());
+    let c4 = draw_sample(&mut renderer);
+    assert!(c4[0] < 20 && c4[1] > 200 && c4[2] < 20, "frame 4 refreshed to green, got {c4:?}");
+    renderer.sync_resident_caches(&mut atlas.resident_caches);
+    renderer.sync_resident_cache_tiles(&mut atlas.resident_cache_tiles);
+    assert_eq!(atlas.resident_caches.get(&77), Some(&1));
+    assert!(atlas.resident_cache_tiles.contains_key(&77));
+}
+
+#[test]
+fn invalidated_monolithic_cache_reclaims_target_into_spare_without_accumulating() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    rune_render_fx::layers::register_layer_effects();
+    let size = (96u32, 64u32);
+    let clear = [0.0, 0.0, 0.0, 1.0];
+    let px = Pixels::from_rgba(16, 16, solid_rgba(16, 16, [255, 0, 0, 255]));
+    let mut images = ImageAtlas::default();
+    let placed = images.place(&px, [32.0, 32.0]).expect("place");
+    images.end_frame();
+
+    let mut open = Instance::begin_layer([16.0, 16.0, 32.0, 32.0], NO_CLIP, LayerSpec::default());
+    open.params[3] = 1.0;
+    open.radii = pack_u64_f32(88);
+    open.uv = pack_u64_f32(5);
+    let img = Instance {
+        rect: [16.0, 16.0, 32.0, 32.0],
+        fill: [0.0, 0.0, 0.0, 1.0],
+        params: [placed.page as f32, KIND_IMAGE, 0.0, 1.0],
+        uv: placed.rect.map(|v| v as f32),
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let full = vec![open, img, Instance::end_layer()];
+
+    let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+    let mut atlas = crate::text::Atlas::new();
+    let (_tex, view) = render_target(&gpu, size);
+
+    renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+    renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+    let mut enc = gpu.device.create_command_encoder(&Default::default());
+    renderer.draw(&mut enc, &view, clear);
+    renderer.submit(&gpu.queue, enc);
+    let initial_allocs = renderer.layers_fx().allocations;
+
+    for i in 0..6u8 {
+        px.set(16, 16, solid_rgba(16, 16, [i * 40, 255 - i * 40, 0, 255]));
+        assert!(images.try_refresh_shown_in_place().is_some());
+        renderer.upload_images(&gpu.device, &gpu.queue, &mut images);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &full, size);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &view, clear);
+        renderer.submit(&gpu.queue, enc);
+        assert!(renderer.layers_fx().retained.is_empty(), "iter {i}: invalidated target must not linger in retained");
+        assert_eq!(renderer.layers_fx().allocations, initial_allocs, "iter {i}: invalidated target must be reused from spare");
+    }
+}

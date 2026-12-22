@@ -138,6 +138,7 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
             cached_materials = std::mem::take(&mut prev.materials);
             cached_materials.clear();
         }
+        let elided = is_resident && surfaces.len() == surface_start;
         let awaiting_elision = !is_resident && surfaces.len() == surface_start && !is_tiled;
         if !cached_pixels.is_empty() {
             images.note_cached_pixels(&cached_pixels);
@@ -145,10 +146,10 @@ impl PaintStateCacheLayerCloseExt for state::PaintState {
         self.node_caches.or_insert().insert(ac.node_id, NodeCache {
             signature: sig, raster_scale: ac.cur_scale, scale: ac.scale, env_scale: ac.env_scale,
             phase: RasterPhase::Raster { paint_hash: ac.paint_hash }, rel_bounds, glyphs,
-            commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision, elided: false,
+            commit_gen, has_screen_units: ac.has_screen_units, awaiting_elision, elided,
             materials: cached_materials, pixels: cached_pixels,
         });
-        if is_resident && surfaces.len() == surface_start {
+        if elided {
             instances.truncate(start + 1);
             self.truncate_selection_rects(start + 1);
             self.truncate_effect_draws_from(start + 1);
