@@ -3,9 +3,17 @@
 use std::io::Read;
 
 use crate::error::{Error, Result};
-use crate::headers::{Headers, is_field_value_byte, is_tchar, read_head, trim_ows};
+use crate::headers::{Headers, eq_byte, is_tchar, is_valid_field_value, read_head, trim_ows};
 
 const MAX_INTERIM_RESPONSES: usize = 8;
+const MAX_PREALLOC_HEADERS: usize = 16;
+
+/// Tracks `Transfer-Encoding` tokens without allocating on the common single `chunked` case.
+enum TeState {
+    None,
+    Chunked,
+    Unsupported(Vec<String>),
+}
 
 /// HTTP protocol version parsed from a response status line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,9 +80,8 @@ fn parse_response_head_inner(
     // RFC 9110 section 9.3.6: ignore Transfer-Encoding and Content-Length on 2xx CONNECT responses.
     let connect_2xx = is_connect && (200..=299).contains(&status);
 
-    let mut entries = Vec::new();
-    let mut saw_transfer_encoding = false;
-    let mut transfer_codings: Vec<String> = Vec::new();
+    let mut entries = Vec::with_capacity(max_headers.min(MAX_PREALLOC_HEADERS));
+    let mut transfer_encoding = TeState::None;
     let mut content_length: Option<u64> = None;
 
     while !rest.is_empty() {
@@ -110,13 +117,12 @@ fn parse_response_head_inner(
             });
         }
 
-        let raw_val = &line[colon + 1..];
-        if !raw_val.iter().copied().all(is_field_value_byte) {
+        let trimmed = trim_ows(&line[colon + 1..]);
+        if !is_valid_field_value(trimmed) {
             return Err(Error::InvalidResponse(
                 "response header value contains disallowed control byte".to_owned(),
             ));
         }
-        let trimmed = trim_ows(raw_val);
 
         // `is_tchar` guarantees `name_bytes` is pure ASCII.
         let name = std::str::from_utf8(name_bytes)
@@ -129,8 +135,7 @@ fn parse_response_head_inner(
                         "Transfer-Encoding is not permitted in HTTP/1.0 responses".to_owned(),
                     ));
                 }
-                saw_transfer_encoding = true;
-                parse_transfer_encoding(trimmed, &mut transfer_codings)?;
+                parse_transfer_encoding(trimmed, &mut transfer_encoding)?;
             } else if name.eq_ignore_ascii_case("content-length") {
                 parse_content_length(trimmed, &mut content_length)?;
             }
@@ -142,26 +147,23 @@ fn parse_response_head_inner(
     // RFC 9112 section 6.3 and RFC 9110 section 9.3.6: 1xx, 204, 304, and 2xx CONNECT responses
     // never carry a message body.
     let is_bodyless = connect_2xx || matches!(status, 100..=199 | 204 | 304);
-    let framing = match (saw_transfer_encoding, content_length) {
-        (true, Some(_)) => {
+    let framing = match (transfer_encoding, content_length) {
+        (TeState::Chunked | TeState::Unsupported(_), Some(_)) => {
             return Err(Error::InvalidResponse(
                 "response contains both Transfer-Encoding and Content-Length".to_owned(),
             ));
         }
-        (true, None) if is_bodyless => BodyFraming::None,
-        (true, None) => {
-            if transfer_codings.len() == 1 && transfer_codings[0] == "chunked" {
-                BodyFraming::Chunked
-            } else {
-                return Err(Error::InvalidResponse(format!(
-                    "unsupported Transfer-Encoding: {}",
-                    transfer_codings.join(", ")
-                )));
-            }
+        (TeState::Chunked | TeState::Unsupported(_), None) if is_bodyless => BodyFraming::None,
+        (TeState::Chunked, None) => BodyFraming::Chunked,
+        (TeState::Unsupported(codings), None) => {
+            return Err(Error::InvalidResponse(format!(
+                "unsupported Transfer-Encoding: {}",
+                codings.join(", ")
+            )));
         }
-        (false, _) if is_bodyless => BodyFraming::None,
-        (false, Some(len)) => BodyFraming::ContentLength(len),
-        (false, None) => BodyFraming::UntilEof,
+        (TeState::None, _) if is_bodyless => BodyFraming::None,
+        (TeState::None, Some(len)) => BodyFraming::ContentLength(len),
+        (TeState::None, None) => BodyFraming::UntilEof,
     };
 
     Ok(ParsedHead {
@@ -265,7 +267,7 @@ fn parse_status_line(line: &[u8]) -> Result<(HttpVersion, u16, String)> {
             "expected SP or CRLF after HTTP status code".to_owned(),
         ));
     };
-    if !reason_bytes.iter().copied().all(is_field_value_byte) {
+    if !is_valid_field_value(reason_bytes) {
         return Err(Error::InvalidResponse(
             "HTTP reason phrase contains disallowed control byte".to_owned(),
         ));
@@ -284,7 +286,7 @@ fn decode_field_text(bytes: &[u8]) -> String {
     }
 }
 
-fn parse_transfer_encoding(value: &[u8], out: &mut Vec<String>) -> Result<()> {
+fn parse_transfer_encoding(value: &[u8], state: &mut TeState) -> Result<()> {
     let mut saw_token = false;
     for part in value.split(|&b| b == b',') {
         let token = trim_ows(part);
@@ -296,11 +298,22 @@ fn parse_transfer_encoding(value: &[u8], out: &mut Vec<String>) -> Result<()> {
                 "malformed Transfer-Encoding header".to_owned(),
             ));
         }
-        let lower = std::str::from_utf8(token)
-            .map_err(|_| Error::InvalidResponse("malformed Transfer-Encoding header".to_owned()))?
-            .to_ascii_lowercase();
-        out.push(lower);
         saw_token = true;
+        match state {
+            TeState::None if token.eq_ignore_ascii_case(b"chunked") => {
+                *state = TeState::Chunked;
+            }
+            TeState::None => {
+                *state = TeState::Unsupported(vec![ascii_token_lower(token)?]);
+            }
+            TeState::Chunked => {
+                *state =
+                    TeState::Unsupported(vec!["chunked".to_owned(), ascii_token_lower(token)?]);
+            }
+            TeState::Unsupported(codings) => {
+                codings.push(ascii_token_lower(token)?);
+            }
+        }
     }
     if !saw_token {
         return Err(Error::InvalidResponse(
@@ -308,6 +321,14 @@ fn parse_transfer_encoding(value: &[u8], out: &mut Vec<String>) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn ascii_token_lower(token: &[u8]) -> Result<String> {
+    std::str::from_utf8(token)
+        .map(str::to_ascii_lowercase)
+        .map_err(|_| Error::InvalidResponse("malformed Transfer-Encoding header".to_owned()))
 }
 
 fn parse_content_length(value: &[u8], slot: &mut Option<u64>) -> Result<()> {
@@ -334,6 +355,29 @@ fn parse_content_length(value: &[u8], slot: &mut Option<u64>) -> Result<()> {
     Ok(())
 }
 
-fn find_crlf(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(2).position(|w| w == b"\r\n")
+pub(crate) fn find_crlf(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 2 {
+        return None;
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mut mask = eq_byte(u64::from_le_bytes(*chunk), b'\r');
+        while mask != 0 {
+            let pos = idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+            if bytes.get(pos + 1) == Some(&b'\n') {
+                return Some(pos);
+            }
+            mask &= mask - 1;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\r' {
+            let pos = base + idx;
+            if bytes.get(pos + 1) == Some(&b'\n') {
+                return Some(pos);
+            }
+        }
+    }
+    None
 }

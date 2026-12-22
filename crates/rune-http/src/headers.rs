@@ -12,37 +12,105 @@ pub const DEFAULT_MAX_HEADERS: usize = 128;
 
 const HEADER_READ_CHUNK: usize = 4 * 1024;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7fu64;
+const SWAR_LT20_BIAS: u64 = 0x6060_6060_6060_6060u64;
+
+const CLS_TCHAR: u8 = 1 << 0;
+const CLS_OWS: u8 = 1 << 1;
+const CLS_FIELD_ASCII: u8 = 1 << 2;
+const CLS_FIELD_VALUE: u8 = 1 << 3;
+
+/// Per-byte RFC 9110 classification LUT (`const` so `const fn` predicates can index it).
+const BYTE_CLASS: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let b = i as u8;
+        let mut flags = 0u8;
+        if b.is_ascii_alphanumeric()
+            || matches!(
+                b,
+                b'!' | b'#'
+                    | b'$'
+                    | b'%'
+                    | b'&'
+                    | b'\''
+                    | b'*'
+                    | b'+'
+                    | b'-'
+                    | b'.'
+                    | b'^'
+                    | b'_'
+                    | b'`'
+                    | b'|'
+                    | b'~'
+            )
+        {
+            flags |= CLS_TCHAR;
+        }
+        if b == b' ' || b == b'\t' {
+            flags |= CLS_OWS;
+        }
+        if b == b'\t' || b == b' ' || b.is_ascii_graphic() {
+            flags |= CLS_FIELD_ASCII;
+        }
+        if b == b'\t' || (b >= 0x20 && b != 0x7F) {
+            flags |= CLS_FIELD_VALUE;
+        }
+        lut[i] = flags;
+        i += 1;
+    }
+    lut
+};
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
+#[inline]
+pub(crate) const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane is disallowed in RFC 9110 `field-value`
+/// (`0x00..=0x08`, `0x0A..=0x1F`, or `0x7F`; strictly carry-free across lanes).
+#[inline]
+const fn invalid_field_value_mask(w: u64) -> u64 {
+    let lo7 = w & SWAR_LO7;
+    let lt_20 = !w & !lo7.wrapping_add(SWAR_LT20_BIAS) & SWAR_HI;
+    (lt_20 & !eq_byte(w, b'\t')) | eq_byte(w, 0x7F)
+}
+
 /// Returns `true` for RFC 9110 section 5.6.2 `tchar` token bytes.
+#[inline]
 pub(crate) const fn is_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#'
-                | b'$'
-                | b'%'
-                | b'&'
-                | b'\''
-                | b'*'
-                | b'+'
-                | b'-'
-                | b'.'
-                | b'^'
-                | b'_'
-                | b'`'
-                | b'|'
-                | b'~'
-        )
+    (BYTE_CLASS[b as usize] & CLS_TCHAR) != 0
 }
 
 /// Returns `true` for RFC 9110 optional whitespace (`SP` or `HTAB`).
+#[inline]
 pub(crate) const fn is_ows(b: u8) -> bool {
-    b == b' ' || b == b'\t'
+    (BYTE_CLASS[b as usize] & CLS_OWS) != 0
 }
 
 /// Returns `true` for bytes permitted inside an incoming RFC 9110 `field-value` or `reason-phrase`
 /// (`HTAB`, `SP`, `VCHAR`, and `obs-text`).
+#[inline]
 pub(crate) const fn is_field_value_byte(b: u8) -> bool {
-    b == b'\t' || (b >= 0x20 && b != 0x7F)
+    (BYTE_CLASS[b as usize] & CLS_FIELD_VALUE) != 0
+}
+
+/// Returns `true` when every byte in `bytes` satisfies [`is_field_value_byte`], scanning 8 bytes
+/// per word via carry-free SWAR.
+#[inline]
+pub(crate) fn is_valid_field_value(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        if invalid_field_value_mask(u64::from_le_bytes(*chunk)) != 0 {
+            return false;
+        }
+    }
+    tail.iter().copied().all(is_field_value_byte)
 }
 
 /// Strips leading and trailing `SP` and `HTAB` (RFC 9110 `OWS`) from `bytes`.
@@ -69,15 +137,8 @@ pub fn validate_header_name(name: &str) -> Result<()> {
         ));
     }
     for b in name.bytes() {
-        if b == b'\r' || b == b'\n' {
-            return Err(Error::InvalidHeader(
-                "header name contains CR or LF".to_owned(),
-            ));
-        }
-        if !is_tchar(b) {
-            return Err(Error::InvalidHeader(format!(
-                "header name contains disallowed byte 0x{b:02X}"
-            )));
+        if (BYTE_CLASS[b as usize] & CLS_TCHAR) == 0 {
+            return Err(invalid_header_byte("name", b));
         }
     }
     Ok(())
@@ -87,19 +148,32 @@ pub fn validate_header_name(name: &str) -> Result<()> {
 ///
 /// Rejects CR/LF, NUL, all other ASCII control bytes, DEL (`0x7F`), and non-ASCII bytes.
 pub fn validate_header_value(value: &str) -> Result<()> {
-    for b in value.bytes() {
-        if b == b'\r' || b == b'\n' {
-            return Err(Error::InvalidHeader(
-                "header value contains CR or LF".to_owned(),
+    let (chunks, tail) = value.as_bytes().as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let bad = (w & SWAR_HI) | invalid_field_value_mask(w);
+        if bad != 0 {
+            return Err(invalid_header_byte(
+                "value",
+                chunk[(bad.trailing_zeros() >> 3) as usize],
             ));
         }
-        if b != b'\t' && b != b' ' && !b.is_ascii_graphic() {
-            return Err(Error::InvalidHeader(format!(
-                "header value contains disallowed byte 0x{b:02X}"
-            )));
+    }
+    for &b in tail {
+        if (BYTE_CLASS[b as usize] & CLS_FIELD_ASCII) == 0 {
+            return Err(invalid_header_byte("value", b));
         }
     }
     Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn invalid_header_byte(kind: &str, b: u8) -> Error {
+    if b == b'\r' || b == b'\n' {
+        return Error::InvalidHeader(format!("header {kind} contains CR or LF"));
+    }
+    Error::InvalidHeader(format!("header {kind} contains disallowed byte 0x{b:02X}"))
 }
 
 /// Ordered collection of HTTP header name/value pairs with ASCII case-insensitive lookup.
@@ -317,7 +391,30 @@ pub fn read_head(
 }
 
 fn find_header_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|w| w == b"\r\n\r\n")
+    if bytes.len() < 4 {
+        return None;
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mut mask = eq_byte(u64::from_le_bytes(*chunk), b'\n');
+        while mask != 0 {
+            let pos = idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+            if pos >= 1 && bytes.get(pos - 1..pos + 3) == Some(b"\r\n\r\n".as_slice()) {
+                return Some(pos - 1);
+            }
+            mask &= mask - 1;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\n' {
+            let pos = base + idx;
+            if pos >= 1 && bytes.get(pos - 1..pos + 3) == Some(b"\r\n\r\n".as_slice()) {
+                return Some(pos - 1);
+            }
+        }
+    }
+    None
 }
 
 #[cold]
@@ -335,3 +432,7 @@ fn reserve_exact_checked(buf: &mut Vec<u8>, additional: usize) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "headers_fast_tests.rs"]
+mod headers_fast_tests;
