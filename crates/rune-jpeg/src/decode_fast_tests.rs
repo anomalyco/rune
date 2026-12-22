@@ -13,7 +13,7 @@ use crate::decode::{
     decode_rgba8_into_with_options, decode_rgba8_pixels, decode_rgba8_with_options, decode_rows,
 };
 use crate::error::{DecodeLimits, JpegError};
-use crate::idct::ZIGZAG;
+use crate::idct::{ZIGZAG, idct_8x8};
 use crate::info::ColorSpace;
 
 const DC_12_BITS: [u8; 16] = [0, 0, 0, 12, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
@@ -722,5 +722,229 @@ fn decode_rgb8_rows_aborts_immediately_on_callback_error_and_propagates_eof() {
         let no_eoi = &jpg[..jpg.len() - 2];
         assert_eq!(decode_rgba8_pixels(no_eoi, lim), Err(JpegError::UnexpectedEof));
         assert_eq!(decode_rgb8_rows(no_eoi, lim, |_| Ok(())), Err(JpegError::UnexpectedEof));
+    }
+}
+
+fn make_mixed_blocks(seed: &mut u32, w: u16, h: u16, comps: &[(u8, u8, u8, u8)]) -> Vec<Vec<[i16; 64]>> {
+    let mut all = make_blocks(seed, w, h, comps);
+    for grid in &mut all {
+        for (idx, block) in grid.iter_mut().enumerate() {
+            if idx % 3 == 0 {
+                block[1..].fill(0);
+            }
+        }
+    }
+    all
+}
+
+fn ref_general_raw(
+    w: u16,
+    h: u16,
+    comps: &[(u8, u8, u8, u8)],
+    blocks: &[Vec<[i16; 64]>],
+    filter: UpsampleFilter,
+) -> Vec<u8> {
+    let (w, h, nc) = (usize::from(w), usize::from(h), comps.len());
+    let max_h = comps.iter().map(|c| usize::from(c.1)).max().unwrap();
+    let max_v = comps.iter().map(|c| usize::from(c.2)).max().unwrap();
+    let (mcus_x, mcus_y) = (w.div_ceil(max_h * 8), h.div_ceil(max_v * 8));
+    let q = [1u16; 64];
+    let (mut planes, mut strides, mut sizes) = (Vec::new(), Vec::new(), Vec::new());
+    for (ci, &(_, hs, vs, _)) in comps.iter().enumerate() {
+        let (pbx, pby) = (mcus_x * usize::from(hs), mcus_y * usize::from(vs));
+        let stride = pbx * 8;
+        let mut plane = vec![0u8; stride * pby * 8];
+        for by in 0..pby {
+            for bx in 0..pbx {
+                let dst = &mut plane[by * 8 * stride + bx * 8..];
+                idct_8x8(&blocks[ci][by * pbx + bx], &q, dst, stride);
+            }
+        }
+        planes.push(plane);
+        strides.push(stride);
+        sizes.push(((w * usize::from(hs)).div_ceil(max_h), (h * usize::from(vs)).div_ceil(max_v)));
+    }
+    let tap = |pos: usize, samp: usize, max_s: usize, len: usize| -> (usize, usize, u64) {
+        let (den, num) = ((2 * max_s) as i64, (2 * pos as i64 + 1) * (samp as i64) - (max_s as i64));
+        if num <= 0 {
+            return (0, 0, 0);
+        }
+        let i0 = (num / den) as usize;
+        (i0.min(len - 1), (i0 + 1).min(len - 1), (num % den) as u64)
+    };
+    let (den_x, den_y) = ((2 * max_h) as u64, (2 * max_v) as u64);
+    let (denom, half) = (den_x * den_y, (den_x * den_y) / 2);
+    let mut out = Vec::with_capacity(w * h * nc);
+    let mut row_vals = vec![vec![0u8; w]; nc];
+    for y in 0..h {
+        for (ci, &(_, hs, vs, _)) in comps.iter().enumerate() {
+            let (hi, vi) = (usize::from(hs), usize::from(vs));
+            let ((cw, ch), stride, plane) = (sizes[ci], strides[ci], &planes[ci]);
+            if filter == UpsampleFilter::Nearest {
+                let row = &plane[(y * vi / max_v).min(ch - 1) * stride..][..cw];
+                for x in 0..w {
+                    row_vals[ci][x] = row[(x * hi / max_h).min(cw - 1)];
+                }
+                continue;
+            }
+            let (y0, y1, fy) = tap(y, vi, max_v, ch);
+            let (wy0, r0, r1) = (den_y - fy, &plane[y0 * stride..][..cw], &plane[y1 * stride..][..cw]);
+            for x in 0..w {
+                let (x0, x1, fx) = tap(x, hi, max_h, cw);
+                let wx0 = den_x - fx;
+                let top = u64::from(r0[x0]) * wx0 + u64::from(r0[x1]) * fx;
+                let bot = u64::from(r1[x0]) * wx0 + u64::from(r1[x1]) * fx;
+                row_vals[ci][x] = ((top * wy0 + bot * fy + half) / denom) as u8;
+            }
+        }
+        for x in 0..w {
+            for row in &row_vals {
+                out.push(row[x]);
+            }
+        }
+    }
+    out
+}
+
+#[test]
+fn general_ratio_streaming_matches_full_plane_reference_and_sinks() {
+    let mut seed = 0x2468_ACE1u32;
+    let ratios: [&[(u8, u8, u8, u8)]; 7] = [
+        &[(1, 3, 2, 0), (2, 2, 1, 0), (3, 2, 1, 0)],
+        &[(1, 3, 3, 0), (2, 2, 2, 0), (3, 2, 2, 0)],
+        &[(1, 4, 4, 0), (2, 3, 3, 0), (3, 3, 3, 0)],
+        &[(1, 3, 1, 0), (2, 2, 2, 0), (3, 2, 2, 0)],
+        &[(1, 4, 2, 0), (2, 3, 1, 0), (3, 3, 1, 0)],
+        &[(1, 1, 3, 0), (2, 2, 2, 0), (3, 2, 2, 0)],
+        &[(1, 3, 2, 0), (2, 3, 2, 0), (3, 2, 1, 0)],
+    ];
+    for comps in ratios {
+        for &(w, h) in &[(1u16, 1u16), (7, 9), (8, 8), (9, 17), (15, 16), (17, 33)] {
+            let blocks = make_mixed_blocks(&mut seed, w, h, comps);
+            let jpg = build_seq_jpeg(0xC0, w, h, comps, &blocks, false, 0, &[]);
+            for filter in [UpsampleFilter::Triangle, UpsampleFilter::Nearest] {
+                let opts = DecodeOptions::new(DecodeLimits::default()).with_upsample(filter);
+                let got = decode_raw_with_options(&jpg, opts).expect("general raw").pixels;
+                assert_eq!(got, ref_general_raw(w, h, comps, &blocks, filter), "{w}x{h} {filter:?}");
+            }
+            assert_alloc_matches_into(&jpg, ColorSpace::YCbCr);
+            assert_streaming_parity(&jpg, ColorSpace::YCbCr);
+        }
+    }
+    // Progressive SOF2 (sum(h*v) <= 10 for interleaved DC-first) across 64x64 and 86x29 callback.
+    let prog_ratios: [&[(u8, u8, u8, u8)]; 3] = [
+        &[(1, 3, 2, 0), (2, 2, 1, 0), (3, 2, 1, 0)],
+        &[(1, 3, 1, 0), (2, 2, 1, 0), (3, 1, 1, 0)],
+        &[(1, 1, 3, 0), (2, 1, 2, 0), (3, 1, 1, 0)],
+    ];
+    for comps in prog_ratios {
+        for &(w, h) in &[(64u16, 64u16), (86, 29)] {
+            let blocks = make_mixed_blocks(&mut seed, w, h, comps);
+            let prog = build_prog_jpeg(w, h, comps, &blocks, &[]);
+            for filter in [UpsampleFilter::Triangle, UpsampleFilter::Nearest] {
+                let opts = DecodeOptions::new(DecodeLimits::default()).with_upsample(filter);
+                let got = decode_raw_with_options(&prog, opts).expect("prog general raw").pixels;
+                assert_eq!(got, ref_general_raw(w, h, comps, &blocks, filter));
+            }
+            assert_streaming_parity(&prog, ColorSpace::YCbCr);
+        }
+    }
+    // 4-component CMYK/YCCK 3x2:2x1:2x1:3x2 and tight coefficient budget boundary.
+    let (mut app14_0, mut app14_2) = (Vec::new(), Vec::new());
+    push_app14_adobe(&mut app14_0, 0);
+    push_app14_adobe(&mut app14_2, 2);
+    let cmyk_32: &[(u8, u8, u8, u8)] = &[(1, 3, 2, 0), (2, 2, 1, 0), (3, 2, 1, 0), (4, 3, 2, 0)];
+    let cb = make_mixed_blocks(&mut seed, 17, 25, cmyk_32);
+    let cmyk_jpg = build_seq_jpeg(0xC0, 17, 25, cmyk_32, &cb, false, 0, &app14_0);
+    let raw_cmyk = decode_raw(&cmyk_jpg, DecodeLimits::default()).expect("cmyk 3:2").pixels;
+    assert_eq!(raw_cmyk, ref_general_raw(17, 25, cmyk_32, &cb, UpsampleFilter::Triangle));
+    assert_streaming_parity(&cmyk_jpg, ColorSpace::Cmyk);
+    assert_streaming_parity(&build_seq_jpeg(0xC0, 17, 25, cmyk_32, &cb, false, 0, &app14_2), ColorSpace::Ycck);
+    // 49x49 3x2:2x1:2x1 coeff buffer = (9*8 + 6*4 + 6*4) * 128 = 15,360 B (out = 7,203 B).
+    let g32 = ratios[0];
+    let jpg49 = build_seq_jpeg(0xC0, 49, 49, g32, &make_mixed_blocks(&mut seed, 49, 49, g32), false, 0, &[]);
+    assert_eq!(
+        decode_raw(&jpg49, DecodeLimits::new(49, 49, 49 * 49, 15_359)),
+        Err(JpegError::MemoryLimitExceeded { needed: Some(15_360), max: 15_359 })
+    );
+    assert!(decode_raw(&jpg49, DecodeLimits::new(49, 49, 49 * 49, 15_360)).is_ok());
+    assert!(decode_rgb8_rows(&jpg49, DecodeLimits::new(49, 49, 49 * 49, 15_360), |_| Ok(())).is_ok());
+}
+
+#[test]
+fn sequential_1x1_unzeroed_band_and_row_scratch_callback_parity() {
+    let (mut seed, lim, empty): (u32, DecodeLimits, &[u8]) = (0x9E37_79B9, DecodeLimits::default(), &[]);
+    let gray: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0)];
+    let y444: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let cmyk: &[(u8, u8, u8, u8)] = &[(1, 1, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0), (4, 1, 1, 0)];
+    let y420: &[(u8, u8, u8, u8)] = &[(1, 2, 2, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let y422: &[(u8, u8, u8, u8)] = &[(1, 2, 1, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let y440: &[(u8, u8, u8, u8)] = &[(1, 1, 2, 0), (2, 1, 1, 0), (3, 1, 1, 0)];
+    let (mut app14_0, mut app14_2) = (Vec::new(), Vec::new());
+    push_app14_adobe(&mut app14_0, 0);
+    push_app14_adobe(&mut app14_2, 2);
+
+    // h == 1 exercises direct-append (`band_rows == 0`) for Append and 1-row band for Callback.
+    for &w in &[1u16, 7, 8, 9, 17, 65, 86, 257] {
+        for &(comps, cs, pfx) in &[
+            (gray, ColorSpace::Gray, empty),
+            (y444, ColorSpace::YCbCr, empty),
+            (y444, ColorSpace::Rgb, app14_0.as_slice()),
+            (cmyk, ColorSpace::Cmyk, app14_0.as_slice()),
+            (cmyk, ColorSpace::Ycck, app14_2.as_slice()),
+        ] {
+            let jpg = build_seq_jpeg(0xC0, w, 1, comps, &make_mixed_blocks(&mut seed, w, 1, comps), true, 0, pfx);
+            assert_alloc_matches_into(&jpg, cs);
+            assert_streaming_parity(&jpg, cs);
+        }
+    }
+    // Multi-row 1x1 crossing band 0 -> band 1+ and partial bottom bands.
+    for &(w, h) in &[(1u16, 2u16), (7, 7), (8, 8), (9, 9), (17, 15), (16, 16), (17, 17), (86, 33)] {
+        for &(comps, cs) in &[(gray, ColorSpace::Gray), (y444, ColorSpace::YCbCr)] {
+            let jpg = build_seq_jpeg(0xC0, w, h, comps, &make_mixed_blocks(&mut seed, w, h, comps), true, 0, empty);
+            assert_alloc_matches_into(&jpg, cs);
+            assert_streaming_parity(&jpg, cs);
+        }
+    }
+    // RowScratch unzeroed callback row crossing the 256-byte tile threshold across formats.
+    for &(w, fmt, comps, prog) in &[
+        (64u16, OutputFormat::Rgba8, y420, false),
+        (65, OutputFormat::Rgba8, y420, false),
+        (85, OutputFormat::Rgb8, y422, false),
+        (86, OutputFormat::Rgb8, y422, false),
+        (86, OutputFormat::Rgb8, y440, false),
+        (256, OutputFormat::Raw, gray, true),
+        (257, OutputFormat::Raw, gray, true),
+    ] {
+        let b = make_mixed_blocks(&mut seed, w, 9, comps);
+        let jpg = if prog { build_prog_jpeg(w, 9, comps, &b, empty) } else { build_seq_jpeg(0xC0, w, 9, comps, &b, true, 0, empty) };
+        let mut streamed = Vec::new();
+        decode_rows(&jpg, DecodeOptions::new(lim), fmt, |row| { streamed.extend_from_slice(row); Ok(()) }).expect("decode_rows");
+        let expected = match fmt {
+            OutputFormat::Rgba8 => decode_rgba8(&jpg, lim).unwrap().pixels,
+            OutputFormat::Rgb8 => decode_rgb8(&jpg, lim).unwrap().pixels,
+            OutputFormat::Raw => decode_raw(&jpg, lim).unwrap().pixels,
+        };
+        assert_eq!(streamed, expected, "w={w} fmt={fmt:?}");
+    }
+    // Exact max_bytes boundaries, bad restart marker, truncation, and callback abort across bands.
+    let j86x1 = build_seq_jpeg(0xC0, 86, 1, y444, &make_mixed_blocks(&mut seed, 86, 1, y444), true, 0, empty);
+    assert_eq!(decode_rgba8(&j86x1, DecodeLimits::new(86, 1, 86, 343)), Err(JpegError::MemoryLimitExceeded { needed: Some(344), max: 343 }));
+    assert_eq!(decode_rgba8(&j86x1, DecodeLimits::new(86, 1, 86, 344)).unwrap().pixels.len(), 344);
+    assert!(decode_rgba8(&j86x1[..j86x1.len() - 4], lim).is_err());
+    let mut seen = 0usize;
+    assert_eq!(decode_rgb8_rows(&j86x1, lim, |_| { seen += 1; Err(JpegError::OutOfMemory) }), Err(JpegError::OutOfMemory));
+    assert_eq!(seen, 1);
+    let mut bad = build_seq_jpeg(0xC0, 17, 17, y444, &make_mixed_blocks(&mut seed, 17, 17, y444), true, 2, empty);
+    let start = find_first_scan_start(&bad);
+    let rel = bad[start..bad.len() - 2].windows(2).position(|p| p == [0xFF, 0xD0]).unwrap();
+    bad[start + rel + 1] = 0xD1;
+    assert!(matches!(decode_rgba8(&bad, lim), Err(JpegError::InvalidRestartMarker { expected: 0xD0, found: Some(0xD1) })));
+    let g32: &[(u8, u8, u8, u8)] = &[(1, 3, 2, 0), (2, 2, 1, 0), (3, 2, 1, 0)];
+    let j32 = build_seq_jpeg(0xC0, 17, 25, g32, &make_mixed_blocks(&mut seed, 17, 25, g32), false, 0, empty);
+    for &stop in &[0usize, 7, 8, 9, 15, 16] {
+        let mut count = 0usize;
+        let err = decode_rgb8_rows(&j32, lim, |_| { let i = count; count += 1; if i == stop { Err(JpegError::OutOfMemory) } else { Ok(()) } }).unwrap_err();
+        assert_eq!((err, count), (JpegError::OutOfMemory, stop + 1));
     }
 }

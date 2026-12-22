@@ -6,7 +6,7 @@
 use alloc::vec::Vec;
 
 use crate::color::{OutputFormat, UpsampleFilter, convert_row};
-use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed, try_alloc_zeroed_i16};
+use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed_i16};
 use crate::huffman::{BitReader, HuffmanTable, lookup_table};
 use crate::idct::{idct_8x8, idct_dc_only};
 use crate::info::{
@@ -470,9 +470,10 @@ fn collect_quants(
 
 /// Fast path for single-scan interleaved `1×1` (4:4:4 / Gray / RGB / CMYK) baseline streams.
 ///
-/// Writes 8×8 tiles directly into `RowSink::Slice` with zero scratch heap, or streams through a
-/// reusable `min(height, 8) * row_stride` band buffer for `RowSink::{Append, Callback}` so owned
-/// outputs avoid pre-zeroing and streaming outputs emit only the `h - y0` valid rows.
+/// Writes 8×8 tiles directly into `RowSink::Slice` with zero scratch heap, appends `h == 1`
+/// `RowSink::Append` output straight into the destination `Vec`, and otherwise streams through
+/// `min(height, 8)` unzeroed per-row `Vec<u8>` buffers (appended on band 0, overwritten in place
+/// on later bands) so neither output nor band storage is pre-zeroed.
 fn decode_sequential_1x1(
     bytes: &[u8],
     data_start: usize,
@@ -492,16 +493,22 @@ fn decode_sequential_1x1(
     let blocks_y = h.div_ceil(8);
     let total_mcus = blocks_x * blocks_y;
     let max_bytes = state.limits.max_bytes;
-    let mut band = match &dst {
-        RowSink::Slice(_) => Vec::new(),
+    let band_rows = match &dst {
+        RowSink::Slice(_) => 0,
+        RowSink::Append(_) if h == 1 => 0,
         RowSink::Append(_) | RowSink::Callback(_) => {
-            let band_rows = h.min(8);
+            let n = h.min(8);
             let band_bytes = row_stride
-                .checked_mul(band_rows)
+                .checked_mul(n)
                 .ok_or(JpegError::MemoryLimitExceeded { needed: None, max: max_bytes })?;
-            try_alloc_zeroed(band_bytes, max_bytes)?
+            state.limits.check_bytes(band_bytes as u64)?;
+            n
         }
     };
+    let mut band = [const { Vec::new() }; 8];
+    for row in &mut band[..band_rows] {
+        *row = try_alloc_vec(row_stride, max_bytes)?;
+    }
 
     let mut br = BitReader::new(bytes, data_start);
     let mut dc_preds = [0i32; MAX_COMPONENTS];
@@ -509,16 +516,13 @@ fn decode_sequential_1x1(
     let mut restart = RestartState::new(state.restart_interval);
     let mut coeff = [0i16; 64];
     let mut tiles = [[0u8; 64]; MAX_COMPONENTS];
+    let mut px_buf = [0u8; 8 * 4];
     let mut seen = 0usize;
 
     for my in 0..blocks_y {
         let y0 = my * 8;
         let rows = (h - y0).min(8);
-        let valid_bytes = rows * row_stride;
-        let band_dst = match &mut dst {
-            RowSink::Slice(slice) => &mut slice[y0 * row_stride..y0 * row_stride + valid_bytes],
-            RowSink::Append(_) | RowSink::Callback(_) => &mut band[..valid_bytes],
-        };
+        let first_band = my == 0;
         for mx in 0..blocks_x {
             let x0 = mx * 8;
             let cols = (w - x0).min(8);
@@ -540,41 +544,62 @@ fn decode_sequential_1x1(
                     idct_8x8(&coeff, q, &mut tiles[sc.comp_idx], 8);
                 }
             }
-            for r in 0..rows {
-                let off = r * 8;
-                let planes: [&[u8]; 4] = [
-                    &tiles[0][off..off + cols],
-                    &tiles[1][off..off + cols],
-                    &tiles[2][off..off + cols],
-                    &tiles[3][off..off + cols],
-                ];
-                let dst_off = r * row_stride + x0 * bpp;
-                convert_row(
-                    color_space,
-                    format,
-                    &planes,
-                    cols,
-                    &mut band_dst[dst_off..dst_off + cols * bpp],
-                );
+            let nbytes = cols * bpp;
+            match &mut dst {
+                RowSink::Slice(slice) => {
+                    for r in 0..rows {
+                        let planes = tile_row_planes(&tiles, r * 8, cols);
+                        let dst_off = (y0 + r) * row_stride + x0 * bpp;
+                        let dst_slice = &mut slice[dst_off..dst_off + nbytes];
+                        convert_row(color_space, format, &planes, cols, dst_slice);
+                    }
+                }
+                RowSink::Append(out) if band_rows == 0 => {
+                    let planes = tile_row_planes(&tiles, 0, cols);
+                    convert_row(color_space, format, &planes, cols, &mut px_buf[..nbytes]);
+                    out.extend_from_slice(&px_buf[..nbytes]);
+                }
+                RowSink::Append(_) | RowSink::Callback(_) if first_band => {
+                    for (r, row) in band[..rows].iter_mut().enumerate() {
+                        let planes = tile_row_planes(&tiles, r * 8, cols);
+                        convert_row(color_space, format, &planes, cols, &mut px_buf[..nbytes]);
+                        row.extend_from_slice(&px_buf[..nbytes]);
+                    }
+                }
+                RowSink::Append(_) | RowSink::Callback(_) => {
+                    let dst_off = x0 * bpp;
+                    for (r, row) in band[..rows].iter_mut().enumerate() {
+                        let planes = tile_row_planes(&tiles, r * 8, cols);
+                        let dst_slice = &mut row[dst_off..dst_off + nbytes];
+                        convert_row(color_space, format, &planes, cols, dst_slice);
+                    }
+                }
             }
             seen += 1;
             restart.step_if_due(&mut br, &mut dc_preds, &mut eob_run, seen < total_mcus)?;
         }
         match &mut dst {
             RowSink::Slice(_) => {}
+            RowSink::Append(out) if band_rows == 0 => debug_assert_eq!(out.len(), row_stride),
             RowSink::Append(out) => {
                 debug_assert_eq!(out.len(), y0 * row_stride);
-                out.extend_from_slice(&band[..valid_bytes]);
+                for row in &band[..rows] {
+                    out.extend_from_slice(row);
+                }
             }
             RowSink::Callback(cb) => {
-                for r in 0..rows {
-                    let row_off = r * row_stride;
-                    cb(&band[row_off..row_off + row_stride])?;
+                for row in &band[..rows] {
+                    cb(row)?;
                 }
             }
         }
     }
     Ok(br.finish_scan())
+}
+
+#[inline]
+fn tile_row_planes(t: &[[u8; 64]; MAX_COMPONENTS], o: usize, n: usize) -> [&[u8]; 4] {
+    [&t[0][o..o + n], &t[1][o..o + n], &t[2][o..o + n], &t[3][o..o + n]]
 }
 
 fn decode_mcu_row_into_strip(
