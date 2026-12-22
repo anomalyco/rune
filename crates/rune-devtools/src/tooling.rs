@@ -268,6 +268,13 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", any(feature = "tooling", feature = "devtools"), not(any(test, feature = "test-hooks"))))]
+struct NoopHdrEncoder;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", any(feature = "tooling", feature = "devtools"), not(any(test, feature = "test-hooks"))))]
+impl crate::app::headless_stepper::HdrEncoder for NoopHdrEncoder {
+    fn encode(&self, _: &rune_gpu::Device, _: &mut rune_gpu::CommandEncoder, _: &rune_gpu::TextureView, _: &rune_gpu::TextureView) {}
+}
+
 /// Lazily populates [`crate::app::tooling_hooks`] on first use by `crate::app`.
 #[doc(hidden)] pub fn ensure_registered() {
     crate::app::tooling_hooks::register(crate::app::tooling_hooks::ToolingHooks {
@@ -291,21 +298,36 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
             ),
         ))]
         is_process_headless,
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
         #[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
         help_text: || args::HELP.as_str(),
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "tooling", not(any(test, feature = "test-hooks"))))]
+        help_text: || "",
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
         parse_from: args::parse_from,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+        parse_from: |argv| { set_extra_args(argv); Args::defaults() },
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
         try_parse_from: args::try_parse_from,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+        try_parse_from: |argv| Ok((Args::defaults(), argv)),
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
         try_parse_process_split: args::try_parse_process_split,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+        try_parse_process_split: || Ok((Args::defaults(), Vec::new())),
         #[cfg(all(
             not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")),
             any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"),
         ))]
         run_headless_app: headless::run_headless_app,
         #[cfg(all(
+            not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))),
             any(not(target_arch = "wasm32"), feature = "tooling"),
             any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"),
         ))]
         run_headless_window_factory,
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "tooling", not(any(test, feature = "test-hooks"))))]
+        run_headless_window_factory: |_, _, _, _, _| Err(StartError::Window(crate::app::WITHOUT_TOOLING.into())),
         #[cfg(debug_assertions)]
         time_init,
         #[cfg(all(
@@ -319,15 +341,17 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
         connect_hot_session,
         #[cfg(any(feature = "devtools", test, feature = "test-hooks"))]
         playground_offered_by_env: crate::playground::offered_by_env,
-        #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))), any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
         make_hdr_encoder: headless::make_hdr_encoder,
-        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", any(feature = "tooling", feature = "devtools"), not(any(test, feature = "test-hooks"))))]
+        make_hdr_encoder: |_, _, _, _| Box::new(NoopHdrEncoder),
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))), any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
         decode_readback_to_srgb_rgba8: record::decode_readback_to_srgb_rgba8,
-        #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+        #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", any(feature = "tooling", feature = "devtools"), not(any(test, feature = "test-hooks"))), all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks")))))]
         decode_readback_to_srgb_rgba8: |raw, _, _| raw,
-        #[cfg(any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks"))]
+        #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))), any(feature = "tooling", feature = "hot", all(feature = "devtools", not(target_arch = "wasm32")), test, feature = "test-hooks")))]
         encode_linear_rgb_to_u16: record::encode_linear_rgb_to_u16,
-        #[cfg(all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks"))))]
+        #[cfg(any(all(target_arch = "wasm32", target_os = "unknown", any(feature = "tooling", feature = "devtools"), not(any(test, feature = "test-hooks"))), all(target_arch = "wasm32", feature = "devtools", not(any(feature = "tooling", feature = "hot", test, feature = "test-hooks")))))]
         encode_linear_rgb_to_u16: |_, _| [0; 3],
     });
 }
@@ -349,6 +373,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 }
 
 #[cfg(all(
+    not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))),
     any(not(target_arch = "wasm32"), feature = "tooling"),
     any(feature = "tooling", all(debug_assertions, feature = "devtools"), test, feature = "test-hooks"),
 ))]
@@ -478,6 +503,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub mod interaction;
 #[doc(hidden)] pub mod perf_warn;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 #[cfg(any(
     not(target_arch = "wasm32"),
     debug_assertions,
@@ -486,6 +512,7 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
     test, feature = "test-hooks",
 ))]
 #[doc(hidden)] pub mod runtime_hooks;
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 #[cfg(any(
     not(target_arch = "wasm32"),
     debug_assertions,
@@ -494,6 +521,10 @@ impl crate::overlay::headless::HeadlessDesktop for virtual_desktop::displays::Vi
     test, feature = "test-hooks",
 ))]
 #[doc(hidden)] pub use runtime_hooks::ensure_runtime_hooks;
+// Empty stub so `rune --tests` on browser `wasm32` (compiled without `test-hooks`) resolves the symbol.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+#[inline]
+#[doc(hidden)] pub fn ensure_runtime_hooks() {}
 #[cfg(all(
     any(target_os = "android", target_os = "ios"),
     any(
