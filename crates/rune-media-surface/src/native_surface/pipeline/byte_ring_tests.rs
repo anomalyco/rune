@@ -985,3 +985,6 @@ fn unstaged_direct_pitch_bounds_stride_and_falls_back_to_packing() {
     assert!(!can_use_direct_pitch(Copy, 2, 0, 4));
     assert!(!can_use_direct_pitch(Copy, 2, 16, 0));
 }
+
+#[path = "byte_ring_strip_tests.rs"]
+mod byte_ring_strip_tests;
