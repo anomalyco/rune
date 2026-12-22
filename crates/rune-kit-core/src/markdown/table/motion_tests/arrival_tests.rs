@@ -101,28 +101,55 @@ fn append(rt: &mut Card, chunk: &str) {
     });
 }
 
+fn spatial_offset<S>(rt: &Runtime<S>, g: &rune::render::Instance) -> [f32; 2] {
+    rt.spatial_nodes().get(usize::from(g.spatial_id())).map_or([0.0; 2], |n| n.offset)
+}
+
+fn screen_rect<S>(rt: &Runtime<S>, g: &rune::render::Instance) -> [f32; 4] {
+    let off = spatial_offset(rt, g);
+    [g.rect[0] + off[0], g.rect[1] + off[1], g.rect[2], g.rect[3]]
+}
+
+fn screen_clip<S>(rt: &Runtime<S>, g: &rune::render::Instance) -> [f32; 4] {
+    let nodes = rt.spatial_nodes();
+    let mut sid = usize::from(g.spatial_id());
+    let off = nodes.get(sid).map_or([0.0; 2], |n| n.offset);
+    let mut clip = [g.clip[0] + off[0], g.clip[1] + off[1], g.clip[2] + off[0], g.clip[3] + off[1]];
+    for _ in 0..4 {
+        let Some(sn) = (sid != 0).then(|| nodes.get(sid)).flatten() else { break };
+        clip = [
+            clip[0].max(sn.clip[0]),
+            clip[1].max(sn.clip[1]),
+            clip[2].min(sn.clip[2]),
+            clip[3].min(sn.clip[3]),
+        ];
+        sid = ((sn.meta >> 8) & 0xFF) as usize;
+    }
+    clip
+}
+
 // A rounded card can put the cell clip on a layer. Use the visible part
 // of each mask so an overflowing word isn't counted in the next cell.
 fn masks(rt: &Card, cell: &ElementInfo) -> impl Iterator<Item = ([f32; 4], [f32; 4])> {
-    use rune::render::{KIND_GLYPH, KIND_LAYER, KIND_LAYER_END};
+    use rune::render::Kind;
     let [x, y, w, h] = cell.rect;
     let mut layers = Vec::<[f32; 4]>::new();
     rt.instances.iter().filter_map(move |g| {
-        let kind = g.params[1];
-        if kind == KIND_LAYER_END {
+        let kind = g.kind();
+        if kind == Some(Kind::LayerEnd) {
             layers.pop().expect("unbalanced layer");
             return None;
         }
-        let [mut l, mut t, mut r, mut b] = g.clip.map(|v| v / 2.0);
+        let [mut l, mut t, mut r, mut b] = screen_clip(rt, g).map(|v| v / 2.0);
         if let Some(&[x0, y0, x1, y1]) = layers.last() {
             (l, t, r, b) = (l.max(x0), t.max(y0), r.min(x1), b.min(y1));
         }
-        if kind == KIND_LAYER {
+        if kind == Some(Kind::Layer) {
             layers.push([l, t, r, b]);
             return None;
         }
-        if kind != KIND_GLYPH || g.fill[3] <= 0.0 { return None; }
-        let [gx, gy, gw, gh] = g.rect.map(|v| v / 2.0);
+        if kind != Some(Kind::Glyph) || g.fill[3] <= 0.0 { return None; }
+        let [gx, gy, gw, gh] = screen_rect(rt, g).map(|v| v / 2.0);
         let (x0, x1) = (gx.max(l), (gx + gw).min(r));
         let (y0, y1) = (gy.max(t), (gy + gh).min(b));
         if x0 >= x1 || y0 >= y1 || !(x..x + w).contains(&((x0 + x1) * 0.5)) || !(y..y + h).contains(&((y0 + y1) * 0.5)) {
@@ -299,7 +326,7 @@ fn an_overwide_open_word_starts_at_its_normal_edge_before_settle() {
 
 #[test]
 fn overflowing_outline_pens_and_strikes_follow_the_same_edge() {
-    use rune::render::{KIND_GLYPH, KIND_RECT};
+    use rune::render::Kind;
     let mut rt = card("| A | B |\n|---|---:|\n");
     rt.set_font_smoothing(rune::FontSmoothing::WindfoilChromium);
     rt.paint_buffers_mut().atlas.outlines.set_support(rune::text::outline::Support::Drawn);
@@ -311,21 +338,22 @@ fn overflowing_outline_pens_and_strikes_follow_the_same_edge() {
         let cell = by_suffix(&rt, "/r1/c1");
         let [x, y, w, h] = cell.rect;
         let row = || rt.instances.iter().filter(|g| {
-            let [_, top, _, height] = g.rect.map(|v| v / 2.0);
+            let [_, top, _, height] = screen_rect(&rt, g).map(|v| v / 2.0);
             top > y + 4.0 && top + height < y + h - 4.0 && g.fill[3] > 0.0
         });
-        let first = row().find(|g| g.params[1] == KIND_GLYPH && g.rect[0] / 2.0 >= x)
+        let first = row().find(|g| g.kind() == Some(Kind::Glyph) && screen_rect(&rt, g)[0] / 2.0 >= x)
             .expect("open value must paint from the first frame");
         if first.radii[3] > 0.0 && cell.target[2] - w > 15.0 {
             // The outline shader reads its pen from radii, independently of the quad.
-            let pen = first.radii[0] / 2.0;
-            assert!((pen - x - 12.0).abs() < 1.0 && (pen - first.rect[0] / 2.0).abs() < 3.0,
-                "detached outline at {tick}: pen {pen}, quad {:?}, cell {:?}", first.rect, cell.rect);
+            let first_rect = screen_rect(&rt, first);
+            let pen = (first.radii[0] + spatial_offset(&rt, first)[0]) / 2.0;
+            assert!((pen - x - 12.0).abs() < 1.0 && (pen - first_rect[0] / 2.0).abs() < 3.0,
+                "detached outline at {tick}: pen {pen}, quad {first_rect:?}, cell {:?}", cell.rect);
             outlines += 1;
         }
-        let strike = row().find(|g| g.params[1] == KIND_RECT && g.rect[3] <= 5.0 && g.rect[2] > 100.0)
+        let strike = row().find(|g| g.kind() == Some(Kind::Rect) && g.rect[3] <= 5.0 && g.rect[2] > 100.0)
             .expect("missing strike on the overwide line");
-        assert!((strike.rect[0] / 2.0 - x - 12.0).abs() < 1.0, "strike slid off the value at {tick}");
+        assert!((screen_rect(&rt, strike)[0] / 2.0 - x - 12.0).abs() < 1.0, "strike slid off the value at {tick}");
     }
     assert!(outlines >= 3, "must exercise actual moving outlines: {outlines}");
 }
@@ -343,13 +371,14 @@ fn moving_decorations_reveal_with_their_words_including_a_partial_span() {
             let glyphs = ink(&rt, &cell, tick);
             let mut marks = Vec::new();
             for g in &rt.instances {
-                if g.params[1] != rune::render::KIND_RECT || g.fill[3] <= 0.0 { continue; }
-                let [l, t, width, height] = g.rect.map(|v| v / 2.0);
+                if g.kind() != Some(rune::render::Kind::Rect) || g.fill[3] <= 0.0 { continue; }
+                let rect = screen_rect(&rt, g);
+                let [l, t, width, height] = rect.map(|v| v / 2.0);
                 if width < 2.0 || t < y + 5.0 || t + height > y + h - 5.0 || !(x..x + w).contains(&(l + width * 0.5)) {
                     continue;
                 }
                 assert!(l >= x - 0.5 && l + width <= x + w + 0.5,
-                    "sliced decoration at {tick}, column {j}: {:?} vs {:?}", g.rect, cell.rect);
+                    "sliced decoration at {tick}, column {j}: {rect:?} vs {:?}", cell.rect);
                 marks.push((l - x, l + width - x));
             }
             if glyphs.len() != full {
@@ -384,9 +413,10 @@ fn aligned_overflow_uses_the_real_pen_phase_in_stationary_and_moving_columns() {
                 let cell = by_suffix(&rt, &format!("/r1/c{j}"));
                 let [x, y, w, h] = cell.rect;
                 let g = rt.instances.iter().rev().find(|g| {
-                    g.params[1] == rune::render::KIND_GLYPH && g.fill[3] > 0.0
-                        && (y..y + h).contains(&(g.rect[1] / 2.0))
-                        && (x + 7.0..x + 17.0).contains(&(g.rect[0] / 2.0))
+                    let r = screen_rect(&rt, g);
+                    g.kind() == Some(rune::render::Kind::Glyph) && g.fill[3] > 0.0
+                        && (y..y + h).contains(&(r[1] / 2.0))
+                        && (x + 7.0..x + 17.0).contains(&(r[0] / 2.0))
                 }).expect("missing leading digit");
                 if g.radii[3] > 0.0 {
                     assert!(outline);
@@ -394,12 +424,13 @@ fn aligned_overflow_uses_the_real_pen_phase_in_stationary_and_moving_columns() {
                     // the last sample, including the atlas handoff.
                     let target = 2.0 * (cell.target[0] + 12.0);
                     let pen = (target * 4.0).round() / 4.0 + 2.0 * (x - cell.target[0]);
-                    let delta = g.radii[0] - pen;
+                    let delta = g.radii[0] + spatial_offset(&rt, g)[0] - pen;
                     assert!(delta.abs() < 0.025,
                         "pen error {delta}px in {j} at {tick}: {:?}, cell {x} {w}", g.radii);
                     if cell.target[2] - w > 10.0 { *count += 1; }
                 } else {
-                    assert_eq!(g.rect[0].fract(), 0.0, "fractional atlas origin in {j} at {tick}: {:?}", g.rect);
+                    let rect = screen_rect(&rt, g);
+                    assert_eq!(rect[0].fract(), 0.0, "fractional atlas origin in {j} at {tick}: {rect:?}");
                 }
             }
         }
@@ -433,7 +464,7 @@ fn fading_pill_keeps_its_logo_outline_and_background_behind_its_ink() {
 }
 
 fn check_fading_pill(prefix: &str) {
-    use rune::render::{KIND_GLYPH, KIND_IMAGE, KIND_RECT};
+    use rune::render::Kind;
     let mut rt = card("| A | B |\n|---|---|\n");
     append(&mut rt, &format!("| 11111111111111111111 | 2222222222 |\n| {prefix}[cargo test](plugin:chip) | 1 |"));
     let mut fading = false;
@@ -442,13 +473,13 @@ fn check_fading_pill(prefix: &str) {
         let cell = by_suffix(&rt, "/r1/c0");
         let [x, y, w, h] = cell.rect.map(|v| 2.0 * v);
         let row = || rt.instances.iter().enumerate().filter(|(_, g)| {
-            let [gx, gy, gw, gh] = g.rect;
+            let [gx, gy, gw, gh] = screen_rect(&rt, g);
             (y..y + h).contains(&(gy + gh * 0.5)) && (x..x + w).contains(&(gx + gw * 0.5))
                 && gw > 0.0 && gh > 0.0
         });
-        let shapes: Vec<_> = row().filter(|(_, g)| g.params[1] == KIND_RECT && g.params[0] > 0.0 && g.border[3] > 0.0).collect();
-        let first = row().filter(|(_, g)| g.params[1] == KIND_GLYPH && g.fill[3] > 0.0).nth(prefix.trim().len());
-        let logo = row().find(|(_, g)| g.params[1] == KIND_IMAGE && g.fill[3] > 0.0);
+        let shapes: Vec<_> = row().filter(|(_, g)| g.kind() == Some(Kind::Rect) && g.params[0] > 0.0 && g.border[3] > 0.0).collect();
+        let first = row().filter(|(_, g)| g.kind() == Some(Kind::Glyph) && g.fill[3] > 0.0).nth(prefix.trim().len());
+        let logo = row().find(|(_, g)| g.kind() == Some(Kind::Image) && g.fill[3] > 0.0);
         assert_eq!(first.is_some(), logo.is_some(), "detached logo at {tick}");
         assert_eq!(first.is_none(), shapes.is_empty(), "detached background at {tick}");
         if let Some((i, _)) = first {
@@ -458,11 +489,13 @@ fn check_fading_pill(prefix: &str) {
         }
         if let [(_, left), (_, right)] = &shapes[..] {
             fading = true;
+            let (lr, rr) = (screen_rect(&rt, left), screen_rect(&rt, right));
+            let (lc, rc) = (screen_clip(&rt, left), screen_clip(&rt, right));
             // These are two opacity windows on *one* capsule. An independently
             // rounded or bordered half would put a notch or a bar at the join.
-            assert_eq!(left.rect, right.rect, "two shapes at {tick}");
-            assert_eq!(left.clip[2], right.clip[0], "gap or overlap at {tick}");
-            assert!((left.rect[0]..left.rect[0] + left.rect[2]).contains(&left.clip[2]));
+            assert_eq!(lr, rr, "two shapes at {tick}");
+            assert_eq!(lc[2], rc[0], "gap or overlap at {tick}");
+            assert!((lr[0]..lr[0] + lr[2]).contains(&lc[2]));
             assert_eq!(left.radii, right.radii);
             assert!(left.radii.iter().all(|r| *r > 0.0));
             assert!(left.border[3] > right.border[3]);
@@ -482,22 +515,28 @@ fn inline_math_without_glyphs_obeys_the_same_clearance_and_start_fallback() {
         let a = by_suffix(&rt, "/r1/c0");
         let b = by_suffix(&rt, "/r1/c1");
         let image = |width: f32| rt.instances.iter().find(|g| {
-            g.params[1] == rune::render::KIND_IMAGE && g.fill[3] > 0.0
-                && (g.rect[2] / 2.0 - width).abs() < 0.1
-                && (a.rect[1]..a.rect[1] + a.rect[3]).contains(&(g.rect[1] / 2.0))
+            let r = screen_rect(&rt, g);
+            g.kind() == Some(rune::render::Kind::Image) && g.fill[3] > 0.0
+                && (r[2] / 2.0 - width).abs() < 0.1
+                && (a.rect[1]..a.rect[1] + a.rect[3]).contains(&(r[1] / 2.0))
         });
         if let Some(g) = image(60.0) {
-            assert!((g.rect[0] + g.rect[2]) / 2.0 <= a.rect[0] + a.rect[2] + 0.2, "sliced math at {tick}");
+            let r = screen_rect(&rt, g);
+            assert!((r[0] + r[2]) / 2.0 <= a.rect[0] + a.rect[2] + 0.2, "sliced math at {tick}");
         } else {
             hidden = true;
             assert!(tick < 50, "missing formula at {tick}");
         }
         let wide = image(240.0).unwrap_or_else(|| {
-            let images: Vec<_> = rt.instances.iter().filter(|g| g.params[1] == rune::render::KIND_IMAGE).map(|g| g.rect).collect();
+            let images: Vec<_> = rt.instances.iter()
+                .filter(|g| g.kind() == Some(rune::render::Kind::Image))
+                .map(|g| screen_rect(&rt, g))
+                .collect();
             panic!("missing overwide formula at {tick}: {images:?} in {:?}", b.rect);
         });
-        assert!((wide.rect[0] / 2.0 - b.rect[0] - 12.0).abs() < 0.2,
-            "formula moved off Start at {tick}: {:?} in {:?}", wide.rect, b.rect);
+        let wide_rect = screen_rect(&rt, wide);
+        assert!((wide_rect[0] / 2.0 - b.rect[0] - 12.0).abs() < 0.2,
+            "formula moved off Start at {tick}: {wide_rect:?} in {:?}", b.rect);
     }
     assert!(hidden);
 }
@@ -517,7 +556,8 @@ pub(super) fn mask_center(rt: &Runtime<StreamDoc>, g: &rune::render::Instance) -
         }
     }
     assert!(mass > 0.0);
-    std::array::from_fn(|k| (g.rect[k] - 0.5).ceil() + moment[k] / mass)
+    let rect = screen_rect(rt, g);
+    std::array::from_fn(|k| (rect[k] - 0.5).ceil() + moment[k] / mass)
 }
 
 #[test]
@@ -545,8 +585,8 @@ fn undo_the_undo_wrap_moves_ink_at_subpixel_speed_on_both_axes() {
     let relative = |rt: &Runtime<StreamDoc>, direct: bool| {
         let [x, y, w, h] = by_suffix(rt, "/r1/c0").rect.map(|v| 2.0 * v);
         let letters: Vec<_> = rt.instances.iter().filter(|g| {
-            let [l, t, w0, h0] = g.rect;
-            g.params[1] == rune::render::KIND_GLYPH && g.fill[3] > 0.0
+            let [l, t, w0, h0] = screen_rect(rt, g);
+            g.kind() == Some(rune::render::Kind::Glyph) && g.fill[3] > 0.0
                 && (x..x + w).contains(&(l + w0 * 0.5)) && (y..y + h).contains(&(t + h0 * 0.5))
         }).collect();
         assert_eq!(letters.len(), 11, "lost a letter during wrap");
@@ -555,7 +595,8 @@ fn undo_the_undo_wrap_moves_ink_at_subpixel_speed_on_both_axes() {
             let g = letters[i];
             if direct {
                 assert!(g.radii[3] > 0.0);
-                return [g.radii[0], g.radii[1]];
+                let off = spatial_offset(rt, g);
+                return [g.radii[0] + off[0], g.radii[1] + off[1]];
             }
             mask_center(rt, g)
         };
