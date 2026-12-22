@@ -469,7 +469,35 @@ impl PaintBuildCoreExt for RuntimeCore {
             let (mut r, snap_rest) = if !snaps {
                 (r_paint_exact, None)
             } else if rest.is_none() && !press_gliding && frac_rest_edges.is_none() && unscaled {
-                self.paint.pixel_snap.or_insert().at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold_snap.snap_parent.filter(|_| !marquee_snap), cap_thin)
+                // Resting invisible nodes outside cache capture never paint; keep `at_rest_shifted`
+                // only when downstream clip, scroll, IME, turn, loop, or growth-card logic reads `r`.
+                if effective_opacity <= 0.001
+                    && !pinh.in_cache()
+                    && !n.vis_flags.cache()
+                    && !is_snapshot
+                    && !is_flight
+                    && !has_loop
+                    && n.looping.is_none()
+                    && pmod.turn == 0
+                    && gpu_presence_k.is_none()
+                    && p.mask.is_none()
+                    && !n.collapsing()
+                    && !n.ime_cursor()
+                    && n.input.is_none()
+                    && n.scroll.is_none()
+                    && !n.scroll_axes.x()
+                    && n.vis.cold.get().is_none_or(|c| {
+                        c.clip.is_none()
+                            && c.clip_radius.is_none()
+                            && c.clip_corners.is_none()
+                            && c.growth_card.is_none()
+                    })
+                    && self.paint.row_mask_at(i) < 0.0
+                {
+                    (r_paint_exact, None)
+                } else {
+                    self.paint.pixel_snap.or_insert().at_rest_shifted(n.id, r_paint_exact, rigid, eff_shift, pcold_snap.snap_parent.filter(|_| !marquee_snap), cap_thin)
+                }
             } else {
                 motion_cold::snap_moving_node(
                     self.paint.pixel_snap.or_insert(), &self.scene, n, &p,

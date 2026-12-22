@@ -683,3 +683,293 @@ fn group_fill_border_memo_reuse_helpers_and_size_invariants() {
     assert_eq!(std::mem::size_of::<El>(), 160);
     assert!(std::mem::size_of::<Tx>() <= 400);
 }
+
+#[test]
+fn resting_hidden_group_skips_snap_while_preserving_hits_focus_and_drawn() {
+    struct State {
+        clicks: usize,
+    }
+
+    fn view(_: &State, _: &mut Cx<State>) -> El {
+        col().size(320.0, 120.0).child(
+            row()
+                .key("card")
+                .absolute(10.0, 10.0)
+                .size(240.0, 60.0)
+                .hover_group()
+                .hover_motion(Anim::INSTANT, Anim::INSTANT)
+                .fill(Color::srgb_u8(24, 28, 36))
+                .child(
+                    row()
+                        .key("vis-bar")
+                        .absolute(20.0, 15.0)
+                        .size(40.0, 30.0)
+                        .fill(Color::WHITE)
+                        .child(el().size(10.0, 10.0).fill(Color::BLACK)),
+                )
+                .child(
+                    row()
+                        .key("hid-bar")
+                        .absolute(120.0, 15.0)
+                        .size(60.0, 30.0)
+                        .fill(Color::WHITE)
+                        .group_opacity(0.0, 1.0)
+                        .group_motion(Anim::INSTANT, Anim::INSTANT)
+                        .child(
+                            el().key("hid-btn")
+                                .size(40.0, 20.0)
+                                .focusable(true)
+                                .fill(Color::srgb_u8(60, 140, 240))
+                                .on_press(|st: &mut State| st.clicks += 1),
+                        ),
+                ),
+        )
+    }
+
+    let mut strict = Runtime::new(State { clicks: 0 }, view, (320.0, 120.0), Env::new(true, 1.5));
+    let mut copy = Runtime::new(State { clicks: 0 }, view, (320.0, 120.0), Env::new(true, 1.5));
+    let mut fresh = Runtime::new(State { clicks: 0 }, view, (320.0, 120.0), Env::new(true, 1.5));
+    strict.set_paint_keep_strict(true);
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        rt.frame(0.0);
+    }
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
+
+    let (vis_idx, hid_idx, btn_idx) = (idx_of(&copy, "vis-bar"), idx_of(&copy, "hid-bar"), idx_of(&copy, "hid-btn"));
+    let (hid_id, btn_id) = (copy.core().tree.node(hid_idx).id, copy.core().tree.node(btn_idx).id);
+    assert!(copy.core().paint.inh_cold_of(&copy.core().paint.inh_scratch[vis_idx]).snap_parent.is_some());
+    assert!(copy.core().paint.inh_cold_of(&copy.core().paint.inh_scratch[hid_idx]).snap_parent.is_none());
+    assert!(!copy.core().paint.pixel_snap.or_init().glides.contains_key(&hid_id));
+    assert!(!copy.core().paint.inh_scratch[hid_idx].skip_paint());
+    assert!(copy.core().paint.keep.or_init().recs[hid_idx].keep());
+    assert_eq!(copy.core().paint.seen.get(hid_idx).copied(), Some(true));
+    assert_eq!(copy.core().paint.seen.get(btn_idx).copied(), Some(true));
+    let btn_drawn = copy.core().paint.drawn[btn_idx];
+    assert!(btn_drawn[2] > 0.0 && btn_drawn[3] > 0.0);
+    assert!(copy.core().hit.hits.iter().any(|&(id, r)| id == btn_id && r[2] > r[0] && r[3] > r[1]));
+
+    // Force a second resting paint pass; PaintKeep stays byte-identical to fresh and reuses nodes.
+    for rt in [&mut strict, &mut copy, &mut fresh] {
+        if let Some(fast) = rt.core_mut().paint.fast.get_mut() { fast.idle_stamp = None; }
+    }
+    strict.frame(DT);
+    copy.frame(DT);
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+    fresh.frame(DT);
+    assert_eq!(strict.paint_keep_mismatches(), 0);
+    assert!(copy.core().paint.keep.or_init().last_kept >= 1);
+    assert_instances_eq(&copy, &fresh, "resting-hidden-group");
+    assert_eq!(copy.core().paint.drawn, fresh.core().paint.drawn);
+    assert_eq!(copy.core().hit.hits, fresh.core().hit.hits);
+
+    // Same-frame press hits the hidden hover-reveal button.
+    let (cx, cy) = (btn_drawn[0] + btn_drawn[2] * 0.5, btn_drawn[1] + btn_drawn[3] * 0.5);
+    copy.pointer_move(cx, cy);
+    copy.pointer_down(cx, cy);
+    copy.pointer_up(cx, cy);
+    copy.frame(DT);
+    assert_eq!(copy.state.clicks, 1);
+
+    // Keyboard Tab focuses the hidden button on a fresh unhovered runtime.
+    tab(&mut fresh);
+    fresh.frame(DT);
+    assert_eq!(fresh.focused_key().as_deref(), Some("hid-btn"));
+}
+
+#[test]
+fn hidden_clipped_group_preserves_hit_clip_and_hit_fade() {
+    struct State {
+        hidden: bool,
+        clicks: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut round_bar = row()
+            .key("round-bar")
+            .absolute(20.0, 20.0)
+            .size(80.0, 30.0)
+            .clip_rounded(6.0)
+            .child(
+                el().key("round-btn")
+                    .absolute(0.0, 0.0)
+                    .size(120.0, 50.0)
+                    .fill(Color::WHITE)
+                    .on_press(|st: &mut State| st.clicks += 1),
+            );
+        let mut rect_bar = row()
+            .key("rect-bar")
+            .absolute(20.0, 70.0)
+            .size(80.0, 30.0)
+            .clip_soft(0.0)
+            .child(
+                el().key("rect-btn")
+                    .absolute(0.0, 0.0)
+                    .size(120.0, 50.0)
+                    .fill(Color::WHITE)
+                    .on_press(|st: &mut State| st.clicks += 1),
+            );
+        if s.hidden {
+            round_bar = round_bar.group_opacity(0.0, 1.0).group_motion(Anim::INSTANT, Anim::INSTANT);
+            rect_bar = rect_bar.group_opacity(0.0, 1.0).group_motion(Anim::INSTANT, Anim::INSTANT);
+        }
+        col().size(240.0, 160.0)
+            .hover_group()
+            .hover_motion(Anim::INSTANT, Anim::INSTANT)
+            .clip_fade(4.0, 8.0, 4.0, 8.0)
+            .child(round_bar)
+            .child(rect_bar)
+    }
+
+    let mut hid = Runtime::new(State { hidden: true, clicks: 0 }, view, (240.0, 160.0), Env::new(true, 1.5));
+    let mut vis = Runtime::new(State { hidden: false, clicks: 0 }, view, (240.0, 160.0), Env::new(true, 1.5));
+    hid.frame(0.0);
+    vis.frame(0.0);
+
+    for key in ["round-bar", "round-btn", "rect-bar", "rect-btn"] {
+        let hi = idx_of(&hid, key);
+        let vi = idx_of(&vis, key);
+        let hh = hid.core().paint.inh_scratch[hi];
+        let vh = vis.core().paint.inh_scratch[vi];
+        assert_eq!(hid.core().paint.inh_clip_of(&hh).map(f32::to_bits), vis.core().paint.inh_clip_of(&vh).map(f32::to_bits), "{key}: hit clip");
+        let hc = hid.core().paint.inh_cold_of(&hh);
+        let vc = vis.core().paint.inh_cold_of(&vh);
+        assert_eq!(hc.fade.map(f32::to_bits), vc.fade.map(f32::to_bits), "{key}: hit fade");
+        assert_eq!(hc.fade_origin.map(f32::to_bits), vc.fade_origin.map(f32::to_bits), "{key}: hit fade origin");
+        assert_ne!(hc.fade, [0.0; 4], "{key}: expected non-zero inherited fade");
+    }
+
+    let round_btn_id = hid.core().tree.node(idx_of(&hid, "round-btn")).id;
+    let rect_btn_id = hid.core().tree.node(idx_of(&hid, "rect-btn")).id;
+    let round_hit = hid.core().hit.hits.iter().find(|&&(id, _)| id == round_btn_id).expect("round-btn hit").1;
+    let rect_hit = hid.core().hit.hits.iter().find(|&&(id, _)| id == rect_btn_id).expect("rect-btn hit").1;
+    assert_eq!(round_hit, [20.0, 20.0, 100.0, 50.0]);
+    assert_eq!(rect_hit, [20.0, 70.0, 100.0, 100.0]);
+
+    // Click outside the clipped 80x30 area (inside overflowing 120x50 child) must miss.
+    hid.pointer_move(110.0, 35.0);
+    hid.pointer_down(110.0, 35.0);
+    hid.pointer_up(110.0, 35.0);
+    hid.frame(DT);
+    assert_eq!(hid.state.clicks, 0);
+
+    hid.pointer_move(60.0, 35.0);
+    hid.pointer_down(60.0, 35.0);
+    hid.pointer_up(60.0, 35.0);
+    hid.frame(DT);
+    assert_eq!(hid.state.clicks, 1);
+}
+
+#[test]
+fn hidden_cached_node_keeps_full_snap_and_cache_path() {
+    struct State {
+        hidden: bool,
+        scale: f32,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let o = if s.hidden { 0.0 } else { 1.0 };
+        col().size(200.0, 120.0)
+            .child(
+                row().key("cached")
+                    .size(80.0, 30.0)
+                    .scale(s.scale)
+                    .opacity(o)
+                    .cache()
+                    .fill(Color::WHITE)
+                    .child(el().size(16.0, 16.0).fill(Color::BLACK)),
+            )
+            .child(
+                row().key("plain")
+                    .size(80.0, 30.0)
+                    .opacity(o)
+                    .fill(Color::WHITE)
+                    .child(el().size(16.0, 16.0).fill(Color::BLACK)),
+            )
+    }
+
+    let mut rt = Runtime::new(State { hidden: false, scale: 1.0 }, view, (200.0, 120.0), Env::new(true, 1.0));
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+    let cached_id = rt.core().tree.node(idx_of(&rt, "cached")).id;
+    assert!(rt.core().paint.node_caches.or_init().contains_key(&cached_id));
+
+    rt.update(|st, tx| {
+        tx.instant();
+        st.hidden = true;
+    });
+    rt.frame(DT);
+    let cached_idx = idx_of(&rt, "cached");
+    let plain_idx = idx_of(&rt, "plain");
+    assert!(rt.core().paint.inh_cold_of(&rt.core().paint.inh_scratch[cached_idx]).snap_parent.is_some());
+    assert!(rt.core().paint.inh_cold_of(&rt.core().paint.inh_scratch[plain_idx]).snap_parent.is_none());
+    assert!(rt.core().instances.is_empty());
+
+    // Scale updates while hidden still run through `open_node_layers` without panicking, and
+    // revealing restores output cleanly.
+    rt.update(|st, tx| {
+        tx.instant();
+        st.scale = 1.25;
+    });
+    rt.frame(DT);
+    rt.update(|st, tx| {
+        tx.instant();
+        st.hidden = false;
+    });
+    rt.frame(DT);
+    assert!(!rt.core().instances.is_empty());
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}
+
+#[test]
+fn zero_opacity_loop_tracks_drawn_loops_and_emits_cleanly() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(200.0, 100.0)
+            .hover_group()
+            .child(
+                el().key("pulse")
+                    .size(40.0, 40.0)
+                    .fill(Color::WHITE)
+                    .looping(crate::LoopSpec::opacity(1.0, 0.0, 0.0, 1.0)),
+            )
+            .child(
+                el().key("hidden-loop")
+                    .size(40.0, 40.0)
+                    .fill(Color::WHITE)
+                    .opacity(0.0)
+                    .looping(crate::LoopSpec::opacity(1.0, 0.0, 0.0, 1.0)),
+            )
+            .child(
+                row().key("hidden-grp")
+                    .size(40.0, 20.0)
+                    .fill(Color::WHITE)
+                    .group_opacity(0.0, 1.0)
+                    .child(el().size(10.0, 10.0).fill(Color::BLACK)),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (200.0, 100.0), Env::new(true, 1.0));
+    rt.set_system_reduced_motion(false);
+    rt.set_paint_keep_strict(true);
+    rt.frame(0.0);
+
+    let pulse_idx = idx_of(&rt, "pulse");
+    let hidden_loop_idx = idx_of(&rt, "hidden-loop");
+    let hidden_grp_idx = idx_of(&rt, "hidden-grp");
+    assert!(rt.core().paint.keep.or_init().cycles.drawn_loops.contains(&pulse_idx));
+    assert!(!rt.core().paint.keep.or_init().cycles.drawn_loops.contains(&hidden_loop_idx));
+    assert!(rt.core().paint.inh_cold_of(&rt.core().paint.inh_scratch[hidden_grp_idx]).snap_parent.is_none());
+    assert!(find_rect(&rt, 0.0, 0.0, 40.0).is_none());
+
+    // At peak t = 0.5 the loop emits normally and any accepted checked loop step has zero diffs.
+    for _ in 0..30 {
+        rt.frame(1.0 / 60.0);
+    }
+    let peak = find_rect(&rt, 0.0, 0.0, 40.0).expect("pulse rect at peak");
+    assert!(peak.fill[3] > 0.9);
+    for _ in 0..4 {
+        if let Ok((diffs, _)) = rt.loop_step_checked_headless(DT) {
+            assert_eq!(diffs, 0, "loop_step_checked_headless diverged from ordinary frame");
+        }
+    }
+    assert_eq!(rt.paint_keep_mismatches(), 0);
+}

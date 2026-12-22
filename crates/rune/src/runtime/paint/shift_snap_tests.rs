@@ -295,3 +295,200 @@ fn soft_fade_isolate_preserves_isolation_for_material_icon_and_outline_rows() {
     );
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
+
+#[test]
+fn recompute_shifted_hit_y_clamps_hidden_group_to_parent_group_rect() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
+    use crate::render::NO_CLIP;
+    use crate::runtime::paint::inh::DEFAULT_GROUP_RECT;
+    use super::{ShiftMode, ShiftPlan};
+
+    let make_plan = |outer_group_rect: [f32; 4]| ShiftPlan {
+        mode: ShiftMode::Visible,
+        ddx: 0.0,
+        ddy: 0.0,
+        ddy64: 0.0,
+        ddx_px: 0.0,
+        ddy_px: 0.0,
+        shift_x: 0.0,
+        shift_y: 0.0,
+        old_dy: 0.0,
+        new_dy: 0.0,
+        old_rigid_y: 0.0,
+        new_rigid_y: 0.0,
+        old_scroll_dy_err: 0.0,
+        new_scroll_dy_err: 0.0,
+        old_scroll_rigid_err: 0.0,
+        new_scroll_rigid_err: 0.0,
+        has_scroll_err: false,
+        recompute_drawn_y: true,
+        old_outer_clip: NO_CLIP,
+        old_outer_paint_clip: NO_CLIP,
+        outer_clip: NO_CLIP,
+        outer_paint_clip: NO_CLIP,
+        clip_changed: false,
+        outer_group_rect,
+        group_rect_moved: false,
+        outer_fade_origin: NO_CLIP,
+        outer_paint_fade_origin: NO_CLIP,
+        fade_origin_changed: false,
+        inh_base: 0,
+        inh_full: 0,
+        flags: 0,
+        contain: 0,
+        contain_x_shifted: false,
+        outer_snap_steady_x: 0.0,
+        outer_snap_contain_x: 0.0,
+        snap_layer: 0,
+        edge_clipped: false,
+        origin_rebase_y: 0.0,
+        snap_shift_int_delta: 0,
+        outer_growth_bottom: None,
+        growth_bottom_changed: false,
+        growth_bottom_base_xor: 0,
+        eff_opacity_base_xor: 0,
+    };
+
+    fn direct_view(_: &(), _: &mut Cx<()>) -> El {
+        col().size(240.0, 200.0)
+            .child(
+                crate::row()
+                    .key("grp")
+                    .absolute(10.0, 20.0)
+                    .size(120.0, 30.0)
+                    .hover_group()
+                    .hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                    .child(
+                        el().key("overflow-btn")
+                            .absolute(10.0, -10.0)
+                            .size(40.0, 60.0)
+                            .group_opacity(0.0, 1.0)
+                            .group_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                            .on_press(|_: &mut ()| {}),
+                    )
+                    .child(
+                        el().key("mid-btn")
+                            .absolute(60.0, -10.0)
+                            .size(40.0, 60.0)
+                            .group_opacity(0.5, 1.0)
+                            .group_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                            .on_press(|_: &mut ()| {}),
+                    ),
+            )
+            .child(
+                el().key("unbounded-btn")
+                    .absolute(150.0, 25.0)
+                    .size(40.0, 30.0)
+                    .group_opacity(0.0, 1.0)
+                    .group_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                    .on_press(|_: &mut ()| {}),
+            )
+    }
+
+    let s = 1.5_f32;
+    let mut rt = Runtime::new((), direct_view, (240.0, 200.0), Env::new(true, s));
+    rt.frame(0.0);
+
+    let slot_of = |rt: &Runtime<()>, key: &str| {
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
+    };
+    let grp_idx = slot_of(&rt, "grp");
+    let overflow_idx = slot_of(&rt, "overflow-btn");
+    let mid_idx = slot_of(&rt, "mid-btn");
+    let unbounded_idx = slot_of(&rt, "unbounded-btn");
+    let (overflow_id, mid_id, unbounded_id) = (
+        rt.tree.node(overflow_idx).id,
+        rt.tree.node(mid_idx).id,
+        rt.tree.node(unbounded_idx).id,
+    );
+    let hit_y = |rt: &Runtime<()>, target| {
+        let r = rt.hit.hits.iter().find(|&&(id, _)| id == target).expect("hit entry").1;
+        [r[1], r[3]]
+    };
+
+    let orig_overflow = hit_y(&rt, overflow_id);
+    let orig_unbounded = hit_y(&rt, unbounded_id);
+    let exp_overflow = rune_runtime_paint::runtime::paint::keep::layout_shift::node_hit_xy_bounds(
+        &rt.tree,
+        rt.tree.geom(&rt.commit.layout),
+        &rt.paint,
+        &rt.scene,
+        overflow_id,
+        grp_idx,
+        NO_CLIP,
+        s,
+        true,
+    )
+    .expect("node_hit_xy_bounds");
+    assert_eq!(orig_overflow, [exp_overflow[1], exp_overflow[3]]);
+    assert_eq!(orig_overflow, [20.0, 50.0]);
+    assert_eq!(orig_unbounded, [25.0, 55.0]);
+
+    for (id, rect) in &mut rt.hit.hits {
+        if *id == overflow_id { (rect[1], rect[3]) = (-999.0, 999.0); }
+        if *id == mid_id { (rect[1], rect[3]) = (-777.0, 777.0); }
+        if *id == unbounded_id { (rect[1], rect[3]) = (-888.0, 888.0); }
+    }
+    for (id, rect) in &mut rt.hit.wheel_hits {
+        if *id == overflow_id { (rect[1], rect[3]) = (-555.0, 555.0); }
+    }
+
+    let plan = make_plan(DEFAULT_GROUP_RECT);
+    super::replay::recompute_shifted_hit_y(rt.core_mut(), 0, None, [0; 8], &plan, s, false);
+    assert_eq!(hit_y(&rt, overflow_id), orig_overflow);
+    assert_eq!(hit_y(&rt, unbounded_id), orig_unbounded);
+    assert_eq!(hit_y(&rt, mid_id), [-777.0, 777.0], "group_hidden with opacity > 0.001 must fail closed");
+    let wheel_overflow = rt.hit.wheel_hits.iter().find(|&&(id, _)| id == overflow_id).expect("wheel entry").1;
+    assert_eq!([wheel_overflow[1], wheel_overflow[3]], [20.0, 50.0]);
+
+    // Root-entry disjoint `outer_group_rect` clamps vertically to the same inverted edges as `intersect`.
+    let disjoint_plan = make_plan([0.0, 100.3, 200.0, 120.3]);
+    super::replay::recompute_shifted_hit_y(rt.core_mut(), overflow_idx, Some(grp_idx), [0; 8], &disjoint_plan, s, false);
+    assert_eq!(hit_y(&rt, overflow_id), [(100.3_f32 * s) / s, (70.0_f32 * s) / s]);
+
+    // End-to-end fractional scroll of hover_group rows with hidden buttons matches fresh paint.
+    fn scroll_view(_: &(), _: &mut Cx<()>) -> El {
+        col().key("vp")
+            .size(240.0, 200.0)
+            .scroll(ScrollSpec { stick_bottom: false })
+            .children((0..24).map(|i| {
+                crate::row()
+                    .key(format!("row-{i}"))
+                    .size(220.0, 28.0)
+                    .hover_group()
+                    .hover_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                    .fill(Color { r: 0.16, g: 0.18, b: 0.22, a: 1.0 })
+                    .child(
+                        el().key(format!("act-{i}"))
+                            .absolute(180.0, -4.0)
+                            .size(28.0, 36.0)
+                            .fill(Color::WHITE)
+                            .group_opacity(0.0, 1.0)
+                            .group_motion(crate::Anim::INSTANT, crate::Anim::INSTANT)
+                            .on_press(|_: &mut ()| {}),
+                    )
+            }))
+    }
+
+    let mut strict = Runtime::new((), scroll_view, (240.0, 200.0), Env::new(true, s));
+    let mut copy = Runtime::new((), scroll_view, (240.0, 200.0), Env::new(true, s));
+    let mut fresh = Runtime::new((), scroll_view, (240.0, 200.0), Env::new(true, s));
+    strict.set_paint_keep_strict(true);
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.set_system_reduced_motion(false);
+        r.frame(0.0);
+    }
+    copy.paint.keep.or_insert().force_copy = true;
+    for step in 0..8 {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            // Wheel in the right gutter outside the 220 pt hover_group rows so rows stay unhovered.
+            r.wheel(230.0, 100.0, -1.7);
+        }
+        strict.frame(1.0 / 60.0);
+        copy.frame(1.0 / 60.0);
+        fresh.paint.keep.or_insert().off_once = true;
+        fresh.frame(1.0 / 60.0);
+        assert_eq!(strict.paint_keep_mismatches(), 0, "step={step}: strict mismatch");
+        super::tests::assert_matches_fresh(&mut copy, &mut fresh, &format!("hidden-scroll step={step}"));
+    }
+}
