@@ -149,18 +149,26 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     std::iter::successors(start.filter(|&k| k < len), move |&p| nodes.get(p)?.parent().filter(|&q| q < len)).take(len)
 }
 
-/// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
-pub(crate) fn node_takes_focus(n: &Node, web_focus: bool) -> bool {
+/// `El::focusable` or under `Cx::web_focus` a pressable control that didn't opt out,
+/// excluding dynamic `HostedNativeView::takes_tab_focus` occupancy checks.
+pub(crate) fn node_static_takes_focus(n: &Node, web_focus: bool) -> bool {
     if n.focus.disabled || n.focus.opt_out {
         return false;
     }
     n.focus.enabled
-        || n.native_view
-            .as_ref()
-            .is_some_and(crate::el::HostedNativeView::takes_tab_focus)
         || (web_focus
             && n.handlers.on_press.is_some()
             && PRESSABLE_ROLES.binary_search(&n.role()).is_ok())
+}
+
+/// `El::focusable`, or under `Cx::web_focus` a pressable control that didn't opt out.
+pub(crate) fn node_takes_focus(n: &Node, web_focus: bool) -> bool {
+    node_static_takes_focus(n, web_focus)
+        || (!n.focus.disabled
+            && !n.focus.opt_out
+            && n.native_view
+                .as_ref()
+                .is_some_and(crate::el::HostedNativeView::takes_tab_focus))
 }
 
 /// Whether node `i` in `nodes` is not inert and has positive opacity along its ancestor chain.
@@ -406,10 +414,9 @@ fn resolve_modal_host(tree: &types::TreeState, modal: usize, key: &str, key_inde
     }
     if let Some(ix) = key_index && !has_slash {
         let by_key = ix.keyed_tree(tree, key).find(|&j| ok(j));
-        let by_path = if tree.fresh_input_indices().is_some() {
-            tree.find_path(key, ok)
-        } else {
-            tree.walk_nodes().find_map(|(j, n)| (n.path == key && ok(j)).then_some(j))
+        let by_path = match query::modal::lookup_unique_path(tree, key) {
+            Some(opt) => opt.filter(|&j| ok(j)),
+            None => tree.walk_nodes().find_map(|(j, n)| (n.path == key && ok(j)).then_some(j)),
         };
         return match (by_key, by_path) {
             (Some(a), Some(b)) => Some(a.min(b)),
@@ -437,10 +444,10 @@ fn portal_owner_in_dyn(tree: &types::TreeState, cur: usize, is_exiting: &dyn Fn(
     for a in ancestor_indices(tree, Some(cur)) {
         if let Some(owner) = tree.node(a).portal_owner_path() {
             let ok = |j: usize| j != cur && !node_in_subtree_tree(tree, j, cur) && !is_exiting(j) && !is_unmounted(j);
-            if tree.fresh_input_indices().is_some() {
-                return tree.find_path(owner, ok);
-            }
-            return tree.walk_nodes().find_map(|(j, n)| (n.path == owner && ok(j)).then_some(j));
+            return match query::modal::lookup_unique_path(tree, owner) {
+                Some(opt) => opt.filter(|&j| ok(j)),
+                None => tree.walk_nodes().find_map(|(j, n)| (n.path == owner && ok(j)).then_some(j)),
+            };
         }
     }
     None

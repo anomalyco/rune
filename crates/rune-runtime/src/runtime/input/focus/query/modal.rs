@@ -36,8 +36,13 @@ pub(crate) struct TabBaseStamp {
 #[derive(Default)]
 pub(crate) struct TabBaseCache {
     pub(crate) stamp: Option<TabBaseStamp>,
-    /// Present, `focus.order >= 0`, reachable, native-view-deduped Tab candidates in
-    /// `walk_present()` pre-order, paired with their direct owning `focus_group`.
+    /// Whether any reachable non-disabled, non-opt-out present node carries a hosted native
+    /// view (whose `takes_tab_focus()` occupancy can flip without a commit).
+    pub(crate) has_native_views: bool,
+    /// Present, `focus.order >= 0`, reachable Tab candidates in `walk_present()` pre-order,
+    /// paired with their direct owning `focus_group`. When `has_native_views` is `true`,
+    /// non-disabled, non-opt-out native views are retained regardless of current occupancy
+    /// and filtered/deduplicated live on each read outside any `RefCell` borrow.
     pub(crate) entries: Vec<(usize, Option<usize>)>,
 }
 
@@ -93,12 +98,14 @@ impl ModalOwnRoots {
     }
 }
 
-/// Crate-private modal-root and Tab-order cache stored on `KeyboardState`.
+/// Crate-private modal-root, Tab-order, and forced-ring metadata cache on `KeyboardState`.
 #[derive(Default)]
 pub(crate) struct FocusIndexCache {
     pub(crate) modal_own_roots: Vec<(usize, ModalOwnRoots)>,
     pub(crate) modal_scope_gen: u64,
     pub(crate) tab_base: std::cell::RefCell<TabBaseCache>,
+    /// `(stamp, any_owner)` extending `CommitState::ring_owners` to all `can_focus()` inputs.
+    pub(crate) ring_meta: std::cell::Cell<Option<(TabBaseStamp, bool)>>,
 }
 
 impl FocusIndexCache {
@@ -110,6 +117,7 @@ impl FocusIndexCache {
 
     pub(crate) fn rest(&mut self, has_modal: bool, idle_rest: bool) {
         *self.tab_base.get_mut() = TabBaseCache::default();
+        self.ring_meta.set(None);
         if !has_modal {
             if idle_rest {
                 self.modal_own_roots = Vec::new();
@@ -117,6 +125,27 @@ impl FocusIndexCache {
                 crate::runtime::rest::shrink_clear(&mut self.modal_own_roots, 4);
             }
         }
+    }
+}
+
+/// Probes `path_ids` + `node_index` in `O(1)` when `fresh_input_indices` and
+/// `node_index.is_synced_len(live_len)` confirm a unique bijection over `tree` (matching
+/// `focus::set::fallback::find_node_at_path`). Returns `Some(slot_opt)` on an authoritative
+/// unique lookup, or `None` when duplicate paths or an unsynced index require `walk_nodes()`.
+#[inline]
+pub(crate) fn lookup_unique_path(tree: &types::TreeState, path: &str) -> Option<Option<usize>> {
+    if tree.is_empty() {
+        return Some(None);
+    }
+    if tree.fresh_input_indices().is_none() || !tree.node_index.is_synced_len(tree.live_len()) {
+        return None;
+    }
+    match tree.path_ids.get(path).and_then(|&id| tree.slot_of_id(id).map(|j| (id, j))) {
+        Some((id, j)) if tree.get_node(j).is_some_and(|n| n.path == path && n.id == id) => {
+            Some(Some(j))
+        }
+        Some(_) => None,
+        None => Some(None),
     }
 }
 
@@ -164,7 +193,6 @@ pub(crate) struct ModalBuildCtx<'a> {
     pub(crate) key_index: Option<&'a KeyIndex>,
     /// Present-prefix `(modal_exempt_nodes, above_backdrops)` when `prev_summary` matches.
     pub(crate) summary: Option<(&'a [usize], &'a [usize])>,
-    pub(crate) fresh_indices: Option<&'a types::InputIndices>,
     pub(crate) is_exiting: &'a dyn Fn(usize) -> bool,
     pub(crate) is_unmounted: &'a dyn Fn(usize) -> bool,
     /// Single-node (non-ancestor-walking) exiting/unmounted predicates used strictly on children
@@ -193,7 +221,6 @@ impl<'a> ModalBuildCtx<'a> {
             tree,
             key_index,
             summary,
-            fresh_indices,
             is_exiting,
             is_unmounted,
             is_self_exiting,
@@ -254,7 +281,6 @@ fn build_bridges(
     rune_core::sort::sort_usize(&mut cands);
     cands.dedup();
     let mut map = BridgeMap::default();
-    let has_fresh = fresh_indices.is_some();
     for i in cands {
         #[cfg(any(test, feature = "test-helpers"))]
         super::note_modal_mask_visit(1);
@@ -268,14 +294,14 @@ fn build_bridges(
             map.entry(t).or_default().push(i);
         }
         if let Some(owner) = n.portal_owner_path() {
-            if has_fresh {
-                if let Some(t) = tree.index_of_path(owner) {
-                    map.entry(t).or_default().push(i);
-                }
-            } else {
-                for (t, cand) in tree.walk_nodes() {
-                    if cand.path == owner {
-                        map.entry(t).or_default().push(i);
+            match lookup_unique_path(tree, owner) {
+                Some(Some(t)) => map.entry(t).or_default().push(i),
+                Some(None) => {}
+                None => {
+                    for (t, cand) in tree.walk_nodes() {
+                        if cand.path == owner {
+                            map.entry(t).or_default().push(i);
+                        }
                     }
                 }
             }
@@ -377,7 +403,6 @@ fn close_mask(
         return;
     }
     // Unsynced `SlotTopo` fallback (e.g. `nodes_replaced()` without `sync_topo()`).
-    let has_fresh = ctx.fresh_indices.is_some();
     loop {
         let mut changed = false;
         for (i, n) in ctx.tree.walk_nodes() {
@@ -399,12 +424,13 @@ fn close_mask(
             let portal_owner_inside = !parent_inside
                 && !anchor_inside
                 && n.portal_owner_path().is_some_and(|owner| {
-                    if has_fresh {
-                        ctx.tree.index_of_path(owner).is_some_and(|j| mask[j])
-                    } else {
-                        ctx.tree
+                    match lookup_unique_path(ctx.tree, owner) {
+                        Some(Some(j)) => mask[j],
+                        Some(None) => false,
+                        None => ctx
+                            .tree
                             .walk_nodes()
-                            .any(|(j, cand)| mask[j] && cand.path == owner)
+                            .any(|(j, cand)| mask[j] && cand.path == owner),
                     }
                 });
             if (parent_inside || anchor_inside || portal_owner_inside)

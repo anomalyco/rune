@@ -23,6 +23,23 @@ fn focus_group_above(tree: &types::TreeState, parent: Option<usize>, web_focus: 
     None
 }
 
+fn focus_group_above_static(
+    tree: &types::TreeState,
+    parent: Option<usize>,
+    web_focus: bool,
+    has_nv: &mut bool,
+) -> Option<usize> {
+    for i in ancestor_indices(tree, parent) {
+        let pn = tree.node(i);
+        if !pn.focus.disabled && !pn.focus.opt_out && pn.native_view.is_some() {
+            *has_nv = true;
+        }
+        if pn.focus.group { return Some(i); }
+        if node_static_takes_focus(pn, web_focus) { return None; }
+    }
+    None
+}
+
 fn dedup_native_views(tree: &types::TreeState, entries: &mut Vec<(usize, Option<usize>)>) {
     let mut last: rune_core::fx::FxHashMap<u64, usize> = rune_core::fx::FxHashMap::default();
     for (pos, &(i, _)) in entries.iter().enumerate() {
@@ -76,7 +93,7 @@ impl RuntimeCore {
                 continue;
             }
             let n = self.tree.node(j);
-            if n.inert() || n.vis.opacity <= 0.0 || n.focus.disabled || self.is_exiting(n.id) {
+            if n.inert() || !(n.vis.opacity > 0.0) || n.focus.disabled || self.is_exiting(n.id) {
                 cursor.skip_subtree(j);
                 continue;
             }
@@ -108,7 +125,7 @@ impl RuntimeCore {
     }
 
     #[inline]
-    fn tab_base_stamp(&self) -> TabBaseStamp {
+    pub(crate) fn tab_base_stamp(&self) -> TabBaseStamp {
         let (modal_present, modal_nodes_gen, modal_layers_len) = match self.kbd.modal_scope.as_ref() {
             Some(scope) => (true, scope.nodes_gen, scope.layers.len()),
             None => (false, 0, 0),
@@ -135,9 +152,11 @@ impl RuntimeCore {
         root: usize,
         include_root: bool,
         init_group: Option<usize>,
+        include_unoccupied_native: bool,
         out: &mut Vec<(usize, Option<usize>)>,
     ) -> bool {
         let geom = self.geom();
+        let web = self.commit.defaults.web_focus;
         let mut has_native_view = false;
         let mut group_stack: Vec<(usize, Option<usize>)> = Vec::new();
         let mut cursor = self.tree.walk_preorder_skip(root);
@@ -147,9 +166,13 @@ impl RuntimeCore {
                 continue;
             }
             let n = self.tree.node(i);
-            if n.inert() || n.vis.opacity <= 0.0 || n.focus.disabled || self.is_exiting(n.id) {
+            if n.inert() || !(n.vis.opacity > 0.0) || n.focus.disabled || self.is_exiting(n.id) {
                 cursor.skip_subtree(i);
                 continue;
+            }
+            let has_nv_slot = n.native_view.is_some() && !n.focus.opt_out;
+            if include_unoccupied_native && has_nv_slot {
+                has_native_view = true;
             }
             let cur_group = if i == root {
                 init_group
@@ -160,11 +183,17 @@ impl RuntimeCore {
                 }
                 group_stack.last().and_then(|&(_, g)| g)
             };
-            let takes = self.takes_focus(n);
+            let takes = if include_unoccupied_native {
+                node_static_takes_focus(n, web)
+            } else {
+                self.takes_focus(n)
+            };
             if (include_root || i != root)
                 && n.focus.order >= 0
                 && !n.focus.opt_out
-                && (takes || n.input.as_ref().is_some_and(|s| s.access.is_some()))
+                && (takes
+                    || (include_unoccupied_native && has_nv_slot)
+                    || n.input.as_ref().is_some_and(|s| s.access.is_some()))
                 && self.modal_member(i)
                 && node_sized_tree(&self.tree, geom, i)
             {
@@ -233,20 +262,24 @@ impl RuntimeCore {
         }
     }
 
+    /// When focus sits on a `tab_index(-1)` member of a roving `focus_group`, returns
+    /// `(group, focused)` so it can substitute as the group's single Tab stop when the group
+    /// still has at least one non-negative Tab stop.
+    #[inline]
+    fn focused_neg_group_member(&self) -> Option<(usize, usize)> {
+        self.focused_index()
+            .filter(|&f| self.tree.node(f).focus.order < 0 && self.can_focus(f))
+            .and_then(|f| self.focus_group(f).map(|g| (g, f)))
+    }
+
     fn finalize_tab_order(
         &self,
         entries: &[(usize, Option<usize>)],
+        focused_neg_member: Option<(usize, usize)>,
         in_scope: impl Fn(usize) -> bool,
         group_contained: impl Fn(usize) -> bool,
-    ) -> Vec<usize> {
-        // When focus sits on a `tab_index(-1)` member of a roving `focus_group` that still has at
-        // least one non-negative Tab stop (for example after arrow-key roving or
-        // `Cx::tab_into_view`), substitute that focused member as the group's single Tab stop so
-        // Tab and Shift+Tab leave the group instead of jumping back to its fallback stop.
-        let focused_neg_member = self
-            .focused_index()
-            .filter(|&f| self.tree.node(f).focus.order < 0 && self.can_focus(f))
-            .and_then(|f| self.focus_group(f).map(|g| (g, f)));
+        abort_on_partial_nv: bool,
+    ) -> Option<Vec<usize>> {
         let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(entries.len());
         let mut group_slots: Option<rune_core::fx::FxHashMap<usize, usize>> = None;
         let mut groups: Vec<(usize, GroupPick)> = Vec::new();
@@ -260,13 +293,21 @@ impl RuntimeCore {
                         continue;
                     }
                     if !group_contained(g) {
-                        let _: Option<std::convert::Infallible> =
-                            self.for_each_focus_group_item(g, |j| {
-                                if self.tree.node(j).focus.order >= 0 {
+                        if self
+                            .for_each_focus_group_item(g, |j| {
+                                let n = self.tree.node(j);
+                                if n.focus.order >= 0 {
+                                    if abort_on_partial_nv && n.native_view.is_some() {
+                                        return ControlFlow::Break(());
+                                    }
                                     self.record_group_member(g, j, &mut group_slots, &mut groups, true);
                                 }
                                 ControlFlow::Continue(())
-                            });
+                            })
+                            .is_some()
+                        {
+                            return None;
+                        }
                         continue;
                     }
                     self.record_group_member(g, i, &mut group_slots, &mut groups, false);
@@ -277,13 +318,20 @@ impl RuntimeCore {
             && in_scope(fi)
             && !group_contained(fg)
             && group_slots.as_ref().is_none_or(|m| !m.contains_key(&fg))
+            && self
+                .for_each_focus_group_item(fg, |j| {
+                    let n = self.tree.node(j);
+                    if n.focus.order >= 0 {
+                        if abort_on_partial_nv && n.native_view.is_some() {
+                            return ControlFlow::Break(());
+                        }
+                        self.record_group_member(fg, j, &mut group_slots, &mut groups, true);
+                    }
+                    ControlFlow::Continue(())
+                })
+                .is_some()
         {
-            let _: Option<std::convert::Infallible> = self.for_each_focus_group_item(fg, |j| {
-                if self.tree.node(j).focus.order >= 0 {
-                    self.record_group_member(fg, j, &mut group_slots, &mut groups, true);
-                }
-                ControlFlow::Continue(())
-            });
+            return None;
         }
         for (g, pick) in groups {
             let i = pick.focused.or(pick.active).or(pick.remembered).or(pick.selected).unwrap_or(pick.first);
@@ -304,7 +352,7 @@ impl RuntimeCore {
             }
         }
         rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.1 < b.1);
-        order.into_iter().map(|(i, _)| i).collect()
+        Some(order.into_iter().map(|(i, _)| i).collect())
     }
 
     /// Tab stops restricted to active modal `modal`'s `own` surface, matching
@@ -323,20 +371,23 @@ impl RuntimeCore {
             }
             ControlFlow::Continue(())
         });
-        if has_native_view && (!self.has_window_modal() || self.has_modal_exempt()) {
-            let mut order = self.tab_order();
-            order.retain(|&i| self.modal_own_member(modal, i));
-            return order;
+        let in_scope = |i: usize| self.modal_own_member(modal, i);
+        if !has_native_view {
+            let no_exempt = !self.has_modal_exempt();
+            let focused_neg = self.focused_neg_group_member();
+            if let Some(order) = self.finalize_tab_order(
+                &entries,
+                focused_neg,
+                in_scope,
+                |g| no_exempt && self.modal_own_member(modal, g),
+                true,
+            ) {
+                return order;
+            }
         }
-        if has_native_view {
-            dedup_native_views(&self.tree, &mut entries);
-        }
-        let no_exempt = !self.has_modal_exempt();
-        self.finalize_tab_order(
-            &entries,
-            |i| self.modal_own_member(modal, i),
-            |g| no_exempt && self.modal_own_member(modal, g),
-        )
+        let mut order = self.tab_order();
+        order.retain(|&i| in_scope(i));
+        order
     }
 
     /// Tab stops restricted to `scope`'s physical subtree, matching `tab_order()` filtered by
@@ -351,43 +402,82 @@ impl RuntimeCore {
         }
         let init_group = focus_group_above(&self.tree, parent, self.commit.defaults.web_focus);
         let mut entries = Vec::new();
-        let has_native_view = self.collect_subtree_tab_candidates(scope, include_root, init_group, &mut entries);
+        let has_native_view = self.collect_subtree_tab_candidates(scope, include_root, init_group, false, &mut entries);
         let in_scope = |i: usize| (include_root || i != scope) && self.tree.contains_descendant(scope, i);
-        if has_native_view {
-            let mut order = self.tab_order();
-            order.retain(|&i| in_scope(i));
-            return order;
+        if !has_native_view {
+            let focused_neg = self.focused_neg_group_member();
+            if let Some(order) = self.finalize_tab_order(
+                &entries,
+                focused_neg,
+                in_scope,
+                |g| g == scope || self.tree.contains_descendant(scope, g),
+                true,
+            ) {
+                return order;
+            }
         }
-        self.finalize_tab_order(
-            &entries,
-            in_scope,
-            |g| g == scope || self.tree.contains_descendant(scope, g),
-        )
+        let mut order = self.tab_order();
+        order.retain(|&i| in_scope(i));
+        order
     }
 
     #[doc(hidden)] pub fn tab_order(&self) -> Vec<usize> {
         if self.tree.present_count() == 0 {
             return Vec::new();
         }
+        // Evaluate before borrowing `tab_base` so `takes_tab_focus()` cannot re-enter
+        // while a `RefCell` guard is held.
+        let focused_neg = self.focused_neg_group_member();
         let stamp = self.tab_base_stamp();
-        {
-            let mut cache = self.kbd.focus_index.tab_base.borrow_mut();
-            if cache.stamp != Some(stamp) {
-                cache.stamp = Some(stamp);
-                cache.entries.clear();
+        let cached_hit = {
+            let cache = self.kbd.focus_index.tab_base.borrow();
+            (cache.stamp == Some(stamp)).then_some(cache.has_native_views)
+        };
+        let has_native_views = match cached_hit {
+            Some(has_nv) => has_nv,
+            None => {
                 #[cfg(any(test, feature = "test-helpers"))]
                 super::note_tab_base_build();
+                let mut entries = Vec::new();
+                let mut has_nv = false;
                 let p0 = self.tree.parent_of(0);
                 if p0.is_none_or(|p| self.ancestors_allow_focus(p)) {
-                    let init_group = focus_group_above(&self.tree, p0, self.commit.defaults.web_focus);
-                    if self.collect_subtree_tab_candidates(0, true, init_group, &mut cache.entries) {
-                        dedup_native_views(&self.tree, &mut cache.entries);
-                    }
+                    let init_group = focus_group_above_static(
+                        &self.tree,
+                        p0,
+                        self.commit.defaults.web_focus,
+                        &mut has_nv,
+                    );
+                    has_nv |= self.collect_subtree_tab_candidates(0, true, init_group, true, &mut entries);
                 }
+                let mut cache = self.kbd.focus_index.tab_base.borrow_mut();
+                cache.stamp = Some(stamp);
+                cache.has_native_views = has_nv;
+                cache.entries = entries;
+                has_nv
             }
+        };
+        if has_native_views {
+            let raw = self.kbd.focus_index.tab_base.borrow().entries.clone();
+            let web = self.commit.defaults.web_focus;
+            let mut live: Vec<(usize, Option<usize>)> = raw
+                .into_iter()
+                .filter(|&(i, _)| {
+                    let n = self.tree.node(i);
+                    n.native_view.is_none() || self.locally_focusable(n)
+                })
+                .collect();
+            dedup_native_views(&self.tree, &mut live);
+            for (i, group) in &mut live {
+                *group = node_focus_group_tree(&self.tree, *i, web);
+            }
+            return self
+                .finalize_tab_order(&live, focused_neg, |_| true, |_| true, false)
+                .unwrap_or_default();
         }
         let cache = self.kbd.focus_index.tab_base.borrow();
-        self.finalize_tab_order(&cache.entries, |_| true, |_| true)
+        self.finalize_tab_order(&cache.entries, focused_neg, |_| true, |_| true, false)
+            .unwrap_or_default()
     }
 
     /// Tab into a scrolled view from outside it starts where the reader is: at its first stop

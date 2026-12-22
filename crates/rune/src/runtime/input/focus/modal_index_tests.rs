@@ -4,7 +4,7 @@
 use super::query::{count_modal_mask_visits, count_tab_base_builds};
 use super::*;
 use crate::{
-    Color, Cx, El, Env, KeyEvent, Mods, OverlayTarget, Runtime, col, el, row,
+    Color, Cx, El, Env, KeyEvent, Mods, NativeView, OverlayTarget, Runtime, col, el, row,
 };
 use rune_runtime::runtime::selectable::caret_browse::TabFilterCtx;
 
@@ -455,7 +455,7 @@ fn tab_order_cache_groups_clamp_scope_ring_and_unsynced_fallback_parity() {
     let (_, b_rest) = count_tab_base_builds(|| rt.core().tab_order());
     assert_eq!(b_rest, 1);
 
-    rt.core_mut().kbd.set_modal_scope(Some(ModalScope {
+    let scope = ModalScope {
         layers: Vec::new(),
         members: vec![false; rt.core().tree.slot_cap()].into_boxed_slice(),
         outer_non_menu_blocked: None,
@@ -463,7 +463,8 @@ fn tab_order_cache_groups_clamp_scope_ring_and_unsynced_fallback_parity() {
         exempt: None,
         exempt_surface_nodes: Vec::new(),
         nodes_gen: rt.core().tree.nodes_gen(),
-    }));
+    };
+    rt.core_mut().kbd.set_modal_scope(Some(scope));
     let (empty_order, b_modal) = count_tab_base_builds(|| rt.core().tab_order());
     assert_eq!(b_modal, 1);
     assert!(empty_order.is_empty());
@@ -478,8 +479,206 @@ fn tab_order_cache_groups_clamp_scope_ring_and_unsynced_fallback_parity() {
     let (_, b_commit) = count_tab_base_builds(|| rt.core().tab_order());
     assert_eq!(b_commit, 1);
 
-    // Unsynced topology fallback (`nodes_replaced` without `sync_topo`) still works.
+}
+
+#[test]
+fn unsynced_topo_fallback_preserves_active_modal_portal_and_anchor_masks() {
+    const POPOVERS: OverlayTarget = OverlayTarget::new("popovers");
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let portaled = col().key("portal-pop").size(100.0, 40.0).child(btn("portal-btn"));
+        el().key("root")
+            .size(600.0, 400.0)
+            .child(btn("bg-btn"))
+            .child(
+                col()
+                    .key("dlg")
+                    .absolute(40.0, 40.0)
+                    .size(220.0, 140.0)
+                    .role("dialog")
+                    .label("Dialog")
+                    .modal(true, |_: &mut ()| {})
+                    .child(btn("dlg-btn").portal(POPOVERS, portaled))
+                    .child(el().key("dlg-anchor").size(16.0, 16.0)),
+            )
+            .child(
+                col()
+                    .key("anchor-pop")
+                    .size(100.0, 40.0)
+                    .above("dlg-anchor", 4.0)
+                    .child(btn("anchor-btn")),
+            )
+            .child(
+                el().key("overlay-host")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .overlay_target(POPOVERS),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let dlg = slot_of(&rt, "dlg");
+    let (synced_active, synced_members, synced_own) = {
+        let scope = rt.core().kbd.modal_scope.as_ref().expect("synced modal scope");
+        (rt.core().active_modal(), scope.members.to_vec(), scope.layers[0].own.to_vec())
+    };
+    assert_eq!(synced_active, Some(dlg));
+    assert!(synced_own[slot_of(&rt, "portal-btn")]);
+    assert!(synced_own[slot_of(&rt, "anchor-btn")]);
+    assert!(!synced_members[slot_of(&rt, "bg-btn")]);
+
     rt.core_mut().tree.nodes_replaced();
+    assert!(!rt.core().tree.topo_is_synced());
     rt.core_mut().refresh_modal_index();
-    assert_eq!(rt.core().active_modal(), None);
+    let scope = rt.core().kbd.modal_scope.as_ref().expect("fallback modal scope");
+    assert_eq!(rt.core().active_modal(), synced_active);
+    assert_eq!(scope.members.as_ref(), synced_members.as_slice());
+    assert_eq!(scope.layers[0].own.as_ref(), synced_own.as_slice());
+}
+
+#[test]
+fn duplicate_path_portal_owner_uses_existential_fallback() {
+    const POPOVERS: OverlayTarget = OverlayTarget::new("popovers");
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let pop = col().key("dup-pop").size(100.0, 40.0).child(btn("dup-pop-btn"));
+        el().key("root")
+            .size(600.0, 400.0)
+            .child(
+                col()
+                    .key("dup")
+                    .absolute(20.0, 20.0)
+                    .size(160.0, 80.0)
+                    .role("dialog")
+                    .label("DupModal")
+                    .modal(true, |_: &mut ()| {})
+                    .portal(POPOVERS, pop)
+                    .child(btn("dup-modal-btn")),
+            )
+            .child(col().key("dup").absolute(220.0, 20.0).size(100.0, 40.0))
+            .child(
+                el().key("overlay-host")
+                    .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                    .overlay_target(POPOVERS),
+            )
+    }
+
+    let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let first_dup = slot_of(&rt, "dup");
+    let pop = slot_of(&rt, "dup-pop");
+    let pop_btn = slot_of(&rt, "dup-pop-btn");
+    assert!(!rt.core().tree.node_index.is_synced_len(rt.core().tree.live_len()));
+    assert!(rt.core().modal_own_member(first_dup, pop));
+    assert!(rt.core().modal_member(pop_btn));
+    let owner = portal_owner_in(
+        &rt.core().tree,
+        pop,
+        &|i| rt.core().subtree_exiting(i),
+        &|i| rt.core().subtree_unmounted(i),
+    );
+    assert_eq!(owner, Some(first_dup));
+}
+
+#[test]
+fn native_view_occupancy_partial_group_dedup_forced_ring_and_nan_opacity() {
+    struct S {
+        slot: NativeView,
+        dup_last: bool,
+    }
+    fn view(s: &S, cx: &mut Cx<S>) -> El {
+        cx.force_focus_rings();
+        let red = Color { r: 1.0, g: 0.0, b: 0.0, a: 1.0 };
+        let mut root = col()
+            .key("root")
+            .size(600.0, 400.0)
+            .child(btn("plain"))
+            .child(col().key("nan-wrap").size(80.0, 24.0).child(btn("nan-btn")))
+            .child(
+                row()
+                    .key("grp")
+                    .role("radiogroup")
+                    .focus_group()
+                    .child(
+                        el().key("nv-a-first")
+                            .size(40.0, 24.0)
+                            .native_view(&s.slot)
+                            .child(el().size(10.0, 10.0).focus_ring(2.0, 0.0, red)),
+                    )
+                    .child(col().key("nan-grp").size(80.0, 24.0).child(btn("nan-grp-btn").role("radio")))
+                    .child(col().key("clamp").size(80.0, 24.0).child(btn("b").role("radio"))),
+            );
+        if s.dup_last {
+            root = root.child(el().key("nv-a-last").size(40.0, 24.0).native_view(&s.slot));
+        }
+        root
+    }
+
+    let slot = NativeView::new();
+    let mut rt = Runtime::new(S { slot: slot.clone(), dup_last: false }, view, (600.0, 400.0), Env::new(true, 1.0));
+    rt.set_tab_visits_controls(true);
+    rt.frame(0.0);
+
+    // NaN opacity prunes both standalone and focus-group subtrees identically to `opacity > 0.0`.
+    let nan_wrap = slot_of(&rt, "nan-wrap");
+    let nan_grp = slot_of(&rt, "nan-grp");
+    rt.core_mut().tree.node_mut(nan_wrap).vis.opacity = f32::NAN;
+    rt.core_mut().tree.node_mut(nan_grp).vis.opacity = f32::NAN;
+    rt.core_mut().tree.nodes_changed();
+    rt.core_mut().tree.sync_topo();
+
+    let plain = slot_of(&rt, "plain");
+    let plain_path = rt.core().tree.node(plain).path.to_string();
+    rt.set_focus(Some(plain_path), true);
+    let clamp_ctx = TabFilterCtx {
+        trap_modal_path: None,
+        layer_scope_path: None,
+        clamp_scope_path: Some(rt.core().tree.node(slot_of(&rt, "clamp")).path.to_string()),
+        option_tab: false,
+        ring: true,
+    };
+
+    // Toggling `set_occupied` without a commit updates `tab_order`, `filtered_tab_order`,
+    // and forced `default_ring_owner` without rebuilding `TabBaseCache`.
+    let (unocc, b0) = count_tab_base_builds(|| rt.core().tab_order());
+    assert_eq!(b0, 1);
+    assert_eq!(keys_of(&rt, &unocc), vec!["plain", "b"]);
+    assert_eq!(keys_of(&rt, &rt.core().filtered_tab_order(&clamp_ctx)), vec!["b"]);
+    assert_eq!(rt.core().default_ring_owner(), Some(plain));
+
+    slot.set_occupied(true);
+    let (occ, b1) = count_tab_base_builds(|| rt.core().tab_order());
+    assert_eq!(b1, 0);
+    assert_eq!(keys_of(&rt, &occ), vec!["plain", "nv-a-first"]);
+    assert!(rt.core().filtered_tab_order(&clamp_ctx).is_empty());
+    assert_eq!(rt.core().default_ring_owner(), None);
+
+    slot.set_occupied(false);
+    let (unocc2, b2) = count_tab_base_builds(|| rt.core().tab_order());
+    assert_eq!(b2, 0);
+    assert_eq!(keys_of(&rt, &unocc2), vec!["plain", "b"]);
+    assert_eq!(rt.core().default_ring_owner(), Some(plain));
+
+    // Duplicated native slot A later in the tree drops the earlier occurrence inside `grp`,
+    // leaving clamped button `b` as `grp`'s representative.
+    slot.set_occupied(true);
+    rt.update(|s, tx| {
+        tx.instant();
+        s.dup_last = true;
+    });
+    rt.frame(0.0);
+    let nan_wrap = slot_of(&rt, "nan-wrap");
+    let nan_grp = slot_of(&rt, "nan-grp");
+    rt.core_mut().tree.node_mut(nan_wrap).vis.opacity = f32::NAN;
+    rt.core_mut().tree.node_mut(nan_grp).vis.opacity = f32::NAN;
+    rt.core_mut().tree.nodes_changed();
+    rt.core_mut().tree.sync_topo();
+    let clamp_ctx = TabFilterCtx {
+        trap_modal_path: None,
+        layer_scope_path: None,
+        clamp_scope_path: Some(rt.core().tree.node(slot_of(&rt, "clamp")).path.to_string()),
+        option_tab: false,
+        ring: true,
+    };
+    let full = rt.core().tab_order();
+    assert_eq!(keys_of(&rt, &full), vec!["plain", "b", "nv-a-last"]);
+    assert_eq!(keys_of(&rt, &rt.core().filtered_tab_order(&clamp_ctx)), vec!["b"]);
 }

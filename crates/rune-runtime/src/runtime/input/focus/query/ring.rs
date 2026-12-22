@@ -120,7 +120,7 @@ impl RuntimeCore {
             return None;
         }
         if self.commit.defaults.force_focus_rings {
-            return (!self.ring_owners_ref().owners.contains(&true)).then_some(i);
+            return (!self.query_ring_owners(None)).then_some(i);
         }
         let own = if self.tree.topo_is_synced() {
             let subtree_has_own = |root: usize| -> bool {
@@ -178,35 +178,63 @@ impl RuntimeCore {
     /// The stamp is the nodes the table indexes, not the paint: `prune_exited` and a mid-commit
     /// node swap shift indices while bumping only the node generation, and every paint frame
     /// bumps the build generation without touching the tree at all.
-    fn ring_owners_ref(&self) -> std::cell::Ref<'_, crate::runtime::commit::measurement::RingOwners> {
-        let stamp = (
+    fn query_ring_owners(&self, query: Option<usize>) -> bool {
+        let basic = (
             self.commit.commit_gen(),
             self.tree.nodes_gen(),
             self.tree.live_len(),
             self.tree.storage_ptr(),
         );
+        let full = self.tab_base_stamp();
         {
-            let mut cache = self.commit.ring_owners.borrow_mut();
-            if cache.stamp != Some(stamp) {
-                cache.stamp = Some(stamp);
-                cache.owners.clear();
-                cache.owners.resize(self.tree.slot_cap(), false);
-                #[cfg(any(test, feature = "test-helpers"))]
-                super::note_ring_scan(self.tree.live_len());
-                for (j, n) in self.tree.walk_nodes() {
-                    if (n.focus.ring.is_some() || n.focus.ring_off)
-                        && let Some(owner) = self.owner_of(j)
-                    {
-                        cache.owners[owner] = true;
-                    }
-                }
+            let cache = self.commit.ring_owners.borrow();
+            if cache.stamp == Some(basic)
+                && let Some((cached_full, any_owner)) = self.kbd.focus_index.ring_meta.get()
+                && cached_full == full
+            {
+                return match query {
+                    Some(i) => cache.owners.get(i).copied().unwrap_or(false),
+                    None => any_owner,
+                };
             }
         }
-        self.commit.ring_owners.borrow()
+        // Rebuild strictly outside `RefCell` borrows so `can_focus()` / `takes_tab_focus()`
+        // dynamic dispatch cannot panic on re-entrancy.
+        let mut owners = vec![false; self.tree.slot_cap()];
+        let mut any_owner = false;
+        let mut has_native_view = false;
+        #[cfg(any(test, feature = "test-helpers"))]
+        super::note_ring_scan(self.tree.live_len());
+        for (j, n) in self.tree.walk_nodes() {
+            if !n.focus.disabled && !n.focus.opt_out && n.native_view.is_some() {
+                has_native_view = true;
+            }
+            if (n.focus.ring.is_some() || n.focus.ring_off)
+                && let Some(owner) = self.owner_of(j)
+            {
+                owners[owner] = true;
+                any_owner = true;
+            }
+        }
+        let result = match query {
+            Some(i) => owners.get(i).copied().unwrap_or(false),
+            None => any_owner,
+        };
+        let mut cache = self.commit.ring_owners.borrow_mut();
+        if has_native_view {
+            cache.stamp = None;
+            cache.owners.clear();
+            self.kbd.focus_index.ring_meta.set(None);
+        } else {
+            cache.stamp = Some(basic);
+            cache.owners = owners;
+            self.kbd.focus_index.ring_meta.set(Some((full, any_owner)));
+        }
+        result
     }
 
     fn custom_ring_owner(&self, i: usize) -> bool {
-        self.ring_owners_ref().owners.get(i).copied().unwrap_or(false)
+        self.query_ring_owners(Some(i))
     }
 
     /// The nearest node at or above `j` that can take focus.
