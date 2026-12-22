@@ -208,7 +208,7 @@ impl Keymap {
     }
 
     /// Appends an unconditional binding. Panics if `sequence` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind(mut self, sequence: &str, action: impl Into<String>) -> Self {
         self.bindings
             .push(KeyBinding::new(KeySequence::new(sequence), action));
@@ -216,7 +216,7 @@ impl Keymap {
     }
 
     /// Appends a context-guarded binding. Panics if `sequence` or `when` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_when(mut self, sequence: &str, when: &str, action: impl Into<String>) -> Self {
         self.bindings.push(
             KeyBinding::new(KeySequence::new(sequence), action).when(KeyPredicate::new(when)),
@@ -227,7 +227,7 @@ impl Keymap {
     /// Appends unconditional bindings parsed via [`KeyBindings::parse_alternatives`] (comma
     /// separates alternatives, whitespace separates chord strokes; `"none"` / `""` adds nothing).
     /// Panics if `spec` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_alternatives(mut self, spec: &str, action: impl Into<String>) -> Self {
         self.push_alternatives(KeyBindings::new(spec), action);
         self
@@ -235,20 +235,20 @@ impl Keymap {
 
     /// Appends context-guarded bindings parsed via [`KeyBindings::parse_alternatives`]. Panics if
     /// `spec` or `when` fails to parse.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_alternatives_when(self, spec: &str, when: &str, action: impl Into<String>) -> Self {
         self.try_bind_alternatives_when(spec, when, action)
             .unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// Appends an unconditional binding for typed action `A`. Panics if `sequence` is invalid.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_action<A: Action>(self, sequence: &str) -> Self {
         self.bind(sequence, A::ID)
     }
 
     /// Appends a context-guarded binding for typed action `A`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn bind_action_when<A: Action>(self, sequence: &str, when: &str) -> Self {
         self.bind_when(sequence, when, A::ID)
     }
@@ -316,7 +316,7 @@ impl Keymap {
     }
 
     /// Appends an unconditional unbind entry suppressing lower-precedence bindings for `sequence`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn unbind(mut self, sequence: &str) -> Self {
         self.bindings
             .push(KeyBinding::unbind(KeySequence::new(sequence)));
@@ -324,7 +324,7 @@ impl Keymap {
     }
 
     /// Appends a context-guarded unbind entry for `sequence`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn unbind_when(mut self, sequence: &str, when: &str) -> Self {
         self.bindings
             .push(KeyBinding::unbind(KeySequence::new(sequence)).when(KeyPredicate::new(when)));

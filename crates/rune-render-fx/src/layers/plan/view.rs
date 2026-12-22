@@ -27,7 +27,7 @@ pub struct Pools<'a, T> {
 }
 
 impl<T: Describe> Pools<'_, T> {
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub(super) fn held(&self, source: Source) -> Held {
         match source {
             Source::Slot(index) => self.slots[index]
@@ -93,7 +93,7 @@ impl View {
     }
 
     /// Starts a frame on a pool of `len` targets.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub(super) fn reset(&mut self, len: usize) {
         self.len = u32::try_from(len).expect("layer pool length fits in u32");
         self.order.clear();
@@ -109,7 +109,7 @@ impl View {
     }
 
     /// Where the target at `place` is before the frame's moves.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub(super) fn source(&self, place: usize) -> Source {
         if !self.order.is_empty() {
             self.order[place]
@@ -135,7 +135,7 @@ impl View {
     }
 
     /// The place of the least recently used target, the first of equals.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub(super) fn oldest<T: Describe>(&mut self, pools: &Pools<'_, T>) -> usize {
         (0..self.len as usize)
             .min_by_key(|&place| self.held(place, pools).last_used)
@@ -149,7 +149,7 @@ impl View {
         self.order.swap_remove(place)
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn push(&mut self, source: Source) {
         self.own_order();
         self.len = self

@@ -191,7 +191,7 @@ impl<K, V, S> FlatMap<K, V, S> {
     }
 
     /// Reserves capacity for at least `additional` more entries.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
             panic!("FlatMap allocation failed: {err}");

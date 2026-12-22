@@ -195,7 +195,7 @@ impl KeyBindings {
 
     /// Parses comma-separated alternative bindings, panicking if invalid. Use
     /// [`Self::parse_alternatives`] or [`str::parse`] for user-supplied input.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn new(spec: &str) -> Self {
         match Self::parse_alternatives(spec) {
             Ok(bindings) => bindings,

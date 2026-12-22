@@ -163,7 +163,7 @@ impl Clock {
 /// The deprecated [`Clock::step`]'s panic on a display clock, out of line of the stepping path.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn step_on_display_clock() -> ! {
     panic!(
         "Clock::step called on a display clock; use Clock::frame(host) for display clocks or ManualClock::new(hz) for manual stepping"

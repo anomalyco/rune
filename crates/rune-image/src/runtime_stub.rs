@@ -331,7 +331,7 @@ pub(crate) mod decode {
         }
 
         #[inline]
-        #[track_caller]
+        #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
         pub fn get_pixel(&self, x: u32, y: u32) -> RgbaPixel {
             panic!(
                 "pixel coordinates ({x}, {y}) out of bounds for {}x{} image",

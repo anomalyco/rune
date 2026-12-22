@@ -94,7 +94,7 @@ pub fn has_visible_in_range(runs: &[Range<u32>], range: &Range<u32>) -> bool {
 /// Scope markers (`Kind::Layer` / `Kind::LayerEnd`) and non-inline (`Planned::Hidden`) nested
 /// sublayers are omitted because `draw_tile_range` drives the inline scissor stack from `plan`
 /// and submits only primitive subranges between markers.
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 pub fn visit_dirty_tile_instances(
     instances: &[Instance],
     plan: &[Layer],

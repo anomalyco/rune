@@ -289,7 +289,7 @@ impl SecretInput {
     /// Grants short-lived read-only access to the plaintext inside `f` (e.g. on form submit)
     /// without cloning into an un-zeroized `String`.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn expose_secret<R>(&self, f: impl FnOnce(&str) -> R) -> R {
         assert!(self.inner.is_secure(), "SecretInput inner TextEdit must remain secure");
         f(&self.inner.text)
@@ -401,7 +401,7 @@ impl SecretInput {
     /// Internal runtime bridge for `rune::secret_input`. Always enforces `is_secure() == true`
     /// even in release builds.
     #[doc(hidden)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn as_secure_edit(&self) -> &TextEdit {
         assert!(self.inner.is_secure(), "SecretInput inner TextEdit must remain secure");
         &self.inner

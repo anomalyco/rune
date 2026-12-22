@@ -306,7 +306,7 @@ impl EditLens {
     ///
     /// Panics if a fallible lens (created with [`Self::new_opt`] or [`Self::from_erased_opt`])
     /// returns `None`. Use [`Self::try_call`] when the lens may decline.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[inline]
     pub fn call<'a>(&self, state: StateAccess<'a>) -> &'a mut TextEdit {
         let Some(edit) = self.try_call(state) else {
@@ -331,7 +331,7 @@ impl EditLens {
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn edit_lens_none_panic() -> ! {
     panic!("EditLens returned None; use EditLens::try_call for fallible lenses");
 }

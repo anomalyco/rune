@@ -12,7 +12,7 @@ use super::bindings::{tokenize_space_strokes, types_character};
 /// `KeyBindings::new` stay small; `#[track_caller]` reports the literal's call site.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[doc(hidden)] pub fn invalid_literal(e: &KeymapError) -> ! {
     panic!("{e}")
 }
@@ -39,7 +39,7 @@ pub struct KeySequence {
 impl KeySequence {
     /// Parses a sequence literal, panicking if invalid. Use [`Self::parse`] or [`str::parse`] for
     /// user-supplied input.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn new(spec: &str) -> Self {
         match Self::parse(spec) {
             Ok(seq) => seq,

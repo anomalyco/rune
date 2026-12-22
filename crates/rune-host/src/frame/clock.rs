@@ -79,7 +79,7 @@ impl FrameClock {
     }
 
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn step(&mut self, event: Event) -> Effects<Effect<'_>> {
         let last = self.last();
         match event {
@@ -136,7 +136,7 @@ impl FrameClock {
     }
 
     /// The step for a frame presented at `at`. See [`split`].
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn begin(&mut self, at: Instant, running: bool) -> (Step, &mut Vec<TrackId>) {
         let Effects::One(Effect::Frame(step, starts)) = self.step(Event::Advance { at, running })
         else {

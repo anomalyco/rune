@@ -302,7 +302,7 @@ pub struct KeyPredicate {
 /// [`KeyPredicate::new`].
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn bad_literal(e: &KeymapError) -> ! {
     panic!("{e}")
 }
@@ -310,7 +310,7 @@ fn bad_literal(e: &KeymapError) -> ! {
 impl KeyPredicate {
     /// Parses a predicate literal, panicking on syntax errors. For user-edited configuration
     /// files, use [`Self::parse`] or [`str::parse`].
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn new(expr: &str) -> Self {
         // A `match`, not `unwrap_or_else`: a closure would drop `#[track_caller]` and report
         // this line instead of the caller's.

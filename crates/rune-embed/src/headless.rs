@@ -175,7 +175,7 @@ impl HeadlessEmbed {
     }
 
     /// Clicks the visible centre of node `id`, panicking if it is not live or clickable.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn click_node(&mut self, id: NodeId) {
         self.rt.click(&id.element_key());
     }

@@ -652,7 +652,7 @@ pub struct Key(pub(crate) u32);
 impl Key {
     /// The key called `name` in `keys`, the generated sorted key list. Called in a `const`, a name
     /// missing from the catalog fails the build.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub const fn named(keys: &[&str], name: &str) -> Key {
         match find(keys, name) {
             Some(index) => Key(index as u32),
@@ -675,7 +675,7 @@ pub struct PluralKey(pub(crate) u32);
 impl PluralKey {
     /// The plural base `name` in `plurals`, the generated sorted base list. Called in a `const`,
     /// a base without `.one` and `.other` messages fails the build.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub const fn named(plurals: &[&str], name: &str) -> PluralKey {
         match find(plurals, name) {
             Some(index) => PluralKey(index as u32),

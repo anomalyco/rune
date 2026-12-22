@@ -538,7 +538,7 @@ impl<'a, 'p> ActivePass<'a, 'p> {
 /// Shared by `Deref` and `DerefMut`, out of line of every pass access.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn parked_pass() -> ! {
     panic!("no active pass: split ended the pass")
 }
