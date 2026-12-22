@@ -1,0 +1,345 @@
+//! Unit tests for indexed selection range lookups, host virtual-row matching, and `link_elements`.
+
+#![forbid(unsafe_code)]
+
+use super::{range_in, range_in_sorted};
+use crate::runtime::selection::links::{ElementPathIndex, fold_link_boxes_into};
+use crate::runtime::{ElementInfo, SelectionCopyBudget, SelectionCopyStep};
+use crate::{
+    Cx, El, Env, GrowthSpec, Link, Runtime, ScrollSpec, TextStyle, VirtualFill,
+    VirtualSelectionEndpoint, col, text,
+};
+
+const ROW_H: f32 = 24.0;
+const LIST_PATH: &str = "root/scroll/transcript";
+
+fn virtual_list_runtime(rows: Vec<String>) -> Runtime<Vec<String>> {
+    fn view(rows: &Vec<String>, _: &mut Cx<Vec<String>>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col().key("root").size(320.0, 400.0).child(
+            col()
+                .key("scroll")
+                .size(320.0, 400.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(
+                    col()
+                        .key("transcript")
+                        .w_full()
+                        .growth(GrowthSpec::default())
+                        .selection_group(true)
+                        .virtual_fill(VirtualFill::Eager)
+                        .virtual_rows(
+                            rows.len(),
+                            ROW_H,
+                            |_: &Vec<String>, i| format!("msg-{i:03}").into(),
+                            move |s, i| {
+                                text(s[i].clone())
+                                    .font(style)
+                                    .w_full()
+                                    .h(ROW_H)
+                                    .selectable(true)
+                            },
+                        ),
+                ),
+        )
+    }
+    let mut rt = Runtime::new(rows, view, (320.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt
+}
+
+fn slot_by_key(rt: &Runtime<Vec<String>>, key: &str) -> usize {
+    rt.core()
+        .tree
+        .nodes
+        .iter()
+        .position(|n| n.key.as_deref() == Some(key))
+        .expect("row node slot")
+}
+
+#[test]
+fn range_in_sorted_handles_empty_single_duplicates_and_bounds() {
+    assert_eq!(range_in_sorted(&[], 0), None);
+    assert_eq!(range_in(&[], 0), None);
+
+    let single = [(4, 1, 3)];
+    assert_eq!(range_in_sorted(&single, 3), None);
+    assert_eq!(range_in_sorted(&single, 4), Some((1, 3)));
+    assert_eq!(range_in_sorted(&single, 5), None);
+
+    let mut dup = vec![(5, 1, 4), (2, 0, 5), (5, 2, 9), (10, 3, 7), (5, 0, 1)];
+    if !dup.is_sorted_by_key(|r| r.0) {
+        dup.sort_by_key(|r| r.0);
+    }
+    for (q, want) in [
+        (0, None),
+        (2, Some((0, 5))),
+        (3, None),
+        (5, Some((1, 4))),
+        (7, None),
+        (10, Some((3, 7))),
+        (11, None),
+    ] {
+        assert_eq!(range_in_sorted(&dup, q), want);
+        assert_eq!(range_in(&dup, q), want);
+    }
+}
+
+#[test]
+fn host_ranges_preserve_reading_order_while_painted_and_elements_sort_by_node() {
+    let rows: Vec<String> = (0..8).map(|i| format!("Row {i:03}")).collect();
+    let mut rt = virtual_list_runtime(rows);
+    let slots: Vec<usize> = (0..8).map(|i| slot_by_key(&rt, &format!("msg-{i:03}"))).collect();
+
+    // In-order mounted rows: reading order and node order match.
+    let s1 = VirtualSelectionEndpoint::new(LIST_PATH, "msg-001", "", 4);
+    let e3 = VirtualSelectionEndpoint::new(LIST_PATH, "msg-003", "", 5);
+    let in_order = rt.core().host_mounted_ranges_between(&s1, &e3, None);
+    assert_eq!(in_order, vec![(slots[1], 4, 7), (slots[2], 0, 7), (slots[3], 0, 5)]);
+    assert_eq!(
+        rt.core().join_mounted_ranges(&in_order, usize::MAX, |_, _, _| {}).0,
+        "001\nRow 002\nRow 0"
+    );
+
+    // Reverse `v.keys` while keeping `tree.nodes` slots in ascending order so `selection_ranges`
+    // emits descending slot indices (row order) and `8 > 4` exercises `MountedRowIndex`'s map path.
+    let rev_keys: Vec<String> = (0..8).rev().map(|i| format!("msg-{i:03}")).collect();
+    {
+        let v = rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list");
+        v.set_keys(rev_keys, 2, None);
+        v.range = 0..8;
+    }
+    let start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 4);
+    let end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 5);
+    assert!(rt.set_virtual_selection(start, end));
+
+    let raw = rt.core().selection_ranges();
+    assert_eq!(raw.len(), 8);
+    assert_eq!(raw[0], (slots[7], 4, 7));
+    assert_eq!(raw[7], (slots[0], 0, 5));
+    assert!(raw.windows(2).all(|w| w[0].0 > w[1].0), "selection_ranges must preserve row order");
+
+    let mut painted = Vec::with_capacity(16);
+    let ptr = painted.as_ptr();
+    rt.core().painted_selection_ranges_into(&mut painted);
+    assert_eq!(painted.as_ptr(), ptr, "painted_selection_ranges_into must keep capacity");
+    assert!(painted.is_sorted_by_key(|r| r.0), "painted_selection_ranges_into must be sorted");
+    assert_eq!(painted[0], (slots[0], 0, 5));
+    assert_eq!(painted[7], (slots[7], 4, 7));
+    for &(slot, a, b) in &painted {
+        assert_eq!(range_in(&painted, slot), Some((a, b)));
+    }
+
+    assert_eq!(
+        rt.selected_text().as_deref(),
+        Some("007\nRow 006\nRow 005\nRow 004\nRow 003\nRow 002\nRow 001\nRow 0")
+    );
+
+    let elems = rt.elements();
+    let sel_of = |key: &str| {
+        elems
+            .iter()
+            .find(|e| e.key.as_deref() == Some(key))
+            .and_then(|e| e.selected.as_deref())
+    };
+    assert_eq!(sel_of("msg-007"), Some("007"));
+    assert_eq!(sel_of("msg-003"), Some("Row 003"));
+    assert_eq!(sel_of("msg-000"), Some("Row 0"));
+}
+
+#[test]
+fn host_ranges_skip_exiting_and_match_first_live_duplicate_child() {
+    let rows: Vec<String> = (0..8).map(|i| format!("Row {i:03}")).collect();
+    let mut rt = virtual_list_runtime(rows);
+    let slots: Vec<usize> = (0..8).map(|i| slot_by_key(&rt, &format!("msg-{i:03}"))).collect();
+
+    // Give slot 4 the same path as slot 3 (both live, 8 > 4 mounted rows exercises map indexing).
+    {
+        let core = rt.core_mut();
+        let dup_path = core.tree.nodes[slots[3]].path.clone();
+        core.tree.nodes[slots[4]].path = dup_path;
+    }
+    let start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 0);
+    let end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 7);
+    let before: Vec<usize> = rt
+        .core()
+        .host_mounted_ranges_between(&start, &end, None)
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(before, vec![slots[0], slots[1], slots[2], slots[3], slots[5], slots[6], slots[7]]);
+
+    // Mark slot 3 exiting; `"msg-003"` must skip it and pick the next live duplicate (slot 4).
+    let id3 = rt.core().tree.nodes[slots[3]].id;
+    {
+        let core = rt.core_mut();
+        core.scene.remove(id3);
+        core.tree.exit_mask.forget();
+    }
+    let after: Vec<usize> = rt
+        .core()
+        .host_mounted_ranges_between(&start, &end, None)
+        .into_iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(after, vec![slots[0], slots[1], slots[2], slots[4], slots[5], slots[6], slots[7]]);
+
+    // Duplicate key in `v.keys` emits the matched slot twice; `painted_selection_ranges_into` keeps
+    // sorted order and `range_in` still resolves it.
+    {
+        let v = rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list");
+        v.keys[2] = v.keys[1].clone();
+    }
+    assert!(rt.set_virtual_selection(start, end));
+    let mut painted = Vec::new();
+    rt.core().painted_selection_ranges_into(&mut painted);
+    assert!(painted.is_sorted_by_key(|r| r.0));
+    assert_eq!(painted.iter().filter(|r| r.0 == slots[1]).count(), 2);
+    assert_eq!(range_in(&painted, slots[1]), Some((0, 7)));
+}
+
+#[test]
+fn fold_link_boxes_and_element_path_index_preserve_first_match() {
+    let mut out = vec![Some([99.0; 4]); 5];
+    fold_link_boxes_into(0, &[], &mut out);
+    assert!(out.is_empty());
+
+    fold_link_boxes_into(
+        3,
+        &[
+            (0, [10.0, 2.0, 30.0, 12.0]),
+            (99, [0.0, 0.0, 1.0, 1.0]),
+            (2, [5.0, 5.0, 15.0, 15.0]),
+            (0, [0.0, 4.0, 25.0, 20.0]),
+        ],
+        &mut out,
+    );
+    assert_eq!(out, vec![Some([0.0, 2.0, 30.0, 20.0]), None, Some([5.0, 5.0, 15.0, 15.0])]);
+
+    // Small slice stays linear.
+    let small: Vec<ElementInfo> = (0..4).map(|i| ElementInfo::stub(format!("p{i}"))).collect();
+    let mut s_idx = ElementPathIndex::new(&small);
+    assert_eq!(s_idx.find_mut("p2").map(|(at, _)| at), Some(2));
+    assert!(!s_idx.is_indexed());
+
+    // Larger slice defers map build until second probe (even when first probe misses) and preserves
+    // first-match index + accumulated flag clears on duplicate paths.
+    let mut big: Vec<ElementInfo> = (0..20).map(|i| ElementInfo::stub(format!("p{i:02}"))).collect();
+    big[15].path = "p02".to_owned();
+    let mut b_idx = ElementPathIndex::new(&big);
+    assert!(b_idx.find_mut("missing-1").is_none());
+    assert!(!b_idx.is_indexed());
+    let (at1, f1) = b_idx.find_mut("p02").expect("first p02");
+    assert_eq!(at1, 2);
+    *f1 |= 1;
+    assert!(b_idx.is_indexed());
+    let (at2, f2) = b_idx.find_mut("p02").expect("duplicate p02");
+    assert_eq!(at2, 2);
+    assert_eq!(*f2, 1);
+    *f2 |= 2;
+    assert!(b_idx.find_mut("missing-2").is_none());
+    let clears: Vec<(usize, u8)> = b_idx.into_clears().into_iter().collect();
+    assert_eq!(clears, vec![(2, 3)]);
+}
+
+#[test]
+fn link_elements_matches_in_order_reversed_duplicates_wrapped_and_empty() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col().key("root").size(320.0, 800.0);
+        for i in 0..20 {
+            root = root.child(
+                text("alpha beta")
+                    .key(format!("t{i:02}"))
+                    .font(style)
+                    .size(200.0, 20.0)
+                    .link(Link::new(0..5, format!("l{i:02}_a")))
+                    .link(Link::new(6..10, format!("l{i:02}_b")))
+                    .link(Link::new(0..0, format!("l{i:02}_empty"))),
+            );
+        }
+        root.child(
+            text("one two three four five six")
+                .key("wrapped")
+                .font(style)
+                .wrap()
+                .w(50.0)
+                .link(Link::new(0..27, "wrap_link")),
+        )
+    }
+    let mut rt = Runtime::new((), view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+
+    let mut base: Vec<ElementInfo> =
+        rt.elements().into_iter().filter(|e| !e.path.contains("#link-")).collect();
+    assert!(base.len() > 16);
+    for e in &mut base {
+        e.focusable = true;
+        e.focused = false;
+        e.focus_visible = false;
+    }
+    let base_len = base.len();
+
+    let mut in_order = base.clone();
+    rt.core().link_elements(&mut in_order);
+
+    let mut reversed = base.clone();
+    reversed.reverse();
+    rt.core().link_elements(&mut reversed);
+
+    let summary = |slice: &[ElementInfo]| -> Vec<_> {
+        slice
+            .iter()
+            .map(|e| (e.path.clone(), e.key.clone(), e.rect, e.target, e.visible, e.text.clone(), e.focusable))
+            .collect()
+    };
+    let in_links = &in_order[base_len..];
+    let rev_links = &reversed[base_len..];
+    assert_eq!(summary(in_links), summary(rev_links));
+    assert_eq!(in_links.len(), 20 * 2 + 1, "zero-length links must be skipped");
+    assert!(in_links.iter().all(|e| !e.key.as_deref().is_some_and(|k| k.ends_with("_empty"))));
+
+    let wrapped_link = in_links.iter().find(|e| e.key.as_deref() == Some("wrap_link")).expect("wrapped link");
+    assert!(wrapped_link.rect[3] > 20.0, "wrapped multi-box link must fold across lines");
+
+    // Duplicate path: only the first matching element has `focusable`/`focused` cleared.
+    let t0_pos = base.iter().position(|e| e.key.as_deref() == Some("t00")).expect("t00");
+    let mut dup = base;
+    dup.swap(0, t0_pos);
+    dup[0].focused = true;
+    dup[0].focus_visible = true;
+    let tail_copy = dup[0].clone();
+    let tail_idx = dup.len();
+    dup.push(tail_copy);
+    rt.core().link_elements(&mut dup);
+    assert!(!dup[0].focusable && !dup[0].focused && !dup[0].focus_visible);
+    assert!(dup[tail_idx].focusable && dup[tail_idx].focused && dup[tail_idx].focus_visible);
+}
+
+#[test]
+fn copy_content_and_immediate_copy_use_sorted_ranges_with_provider() {
+    fn view(_: &(), _: &mut Cx<()>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        col()
+            .key("root")
+            .size(320.0, 120.0)
+            .selection_group(true)
+            .selection_copy(|sel| Some(sel.texts().iter().map(|t| t.text()).collect::<Vec<_>>().join("|")))
+            .child(text("first").key("a").font(style).selectable(true))
+            .child(text("second").key("b").font(style).selectable(true))
+            .child(text("third").key("c").font(style).selectable(true))
+    }
+    crate::runtime::hooks::register_selection();
+    let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    let a = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).expect("a");
+    let c = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("c")).expect("c");
+    rt.core_mut().select_span(a, c);
+    assert_eq!(rt.copy_content().map(|(t, _)| t).as_deref(), Some("first|second|third"));
+
+    let mut job = rt.begin_selection_copy().expect("copy job");
+    let SelectionCopyStep::Complete(res) = rt.step_selection_copy(&mut job, SelectionCopyBudget::default()) else {
+        panic!("expected immediate completion");
+    };
+    assert_eq!(res.text(), "first|second|third");
+}

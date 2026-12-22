@@ -1,7 +1,7 @@
 //! Read-only selectable text (`El::selectable` / `El::selection_group`) hit-testing, arming,
 //! payload extraction, and click-to-collapse helpers for [`super::TextDragState`].
 
-use super::super::selectable::{Unit, phase, range_in};
+use super::super::selectable::{Unit, phase};
 use super::{RuntimeCore, ViewDriver};
 
 fn cap_selectable_drag_content(
@@ -66,7 +66,7 @@ impl RuntimeCore {
         if ranges.iter().any(|&(j, _, _)| self.tree.node_is_secure(j)) {
             return false;
         }
-        let Some((a, b)) = range_in(&ranges, i) else { return false };
+        let Some(&(_, a, b)) = ranges.iter().find(|r| r.0 == i) else { return false };
         if a >= b {
             return false;
         }
