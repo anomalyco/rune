@@ -14,6 +14,8 @@
 use std::time::Duration;
 
 use crate::frame::stage::FramePacingCode;
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 
 /// Upper bound on Choreographer lag (timestamp behind `CLOCK_MONOTONIC` now) accepted before
@@ -24,6 +26,19 @@ pub(crate) const MAX_CHOREOGRAPHER_LEAD_NANOS: i128 = 50_000_000;
 /// Upper bound on Choreographer expected presentation lead (timestamp ahead of `CLOCK_MONOTONIC`
 /// now), covering multi-refresh `BufferQueue` and compositor pipelines.
 pub(crate) const MAX_EXPECTED_PRESENT_LEAD_NANOS: i128 = 250_000_000;
+
+/// Fallback display refresh rate (Hz) when the active panel rate is absent or invalid.
+const DEFAULT_REFRESH_HZ: f64 = 60.0;
+/// Minimum accepted display refresh rate (Hz), matching `perf_hint::target_duration_nanos_from_hz`.
+const MIN_REFRESH_HZ: f64 = 24.0;
+/// Maximum accepted display refresh rate (Hz), matching `perf_hint::target_duration_nanos_from_hz`.
+const MAX_REFRESH_HZ: f64 = 360.0;
+/// Maximum motion-wake span in display refreshes that schedules the next `Choreographer` frame
+/// directly instead of sleeping behind `Handler.postDelayed` (matching iOS `KEEP_LINK_WAKE_FACTOR`).
+const IMMEDIATE_MOTION_WAKE_FACTOR: f64 = 1.25;
+/// Lead time in display refreshes subtracted from multi-refresh motion wakes so
+/// `Handler.postDelayed` fires mid-interval ahead of the target vsync edge.
+const MOTION_WAKE_LEAD_FACTOR: f64 = 0.5;
 
 /// Separate animation-clock (`frame_start`) and presentation-target (`expected_present`) instants
 /// decoded from one Android `Choreographer` callback.
@@ -104,6 +119,89 @@ pub(crate) fn choreographer_target_from_mono_ns(
         frame_start,
         expected_present,
     }
+}
+
+/// Computes Android's next wake delay in seconds for `Choreographer` pacing.
+///
+/// Single-refresh motion wakes (`due - clock <= 1.25 * period`) return `0.0` so the lifecycle
+/// machine requests the next `Choreographer` frame directly without a `Handler.postDelayed` hop.
+/// Multi-refresh motion wakes lead the deadline by `0.5 * period`, anchored to `frame_start` (the
+/// vsync edge `V0`, in the same monotonic clock domain as `now`) when finite and falling back to
+/// `due - elapsed` otherwise. Poll wakes stay strictly unshifted (`(due - elapsed).max(0.0)`) so
+/// timed handlers never wake early for a no-op turn.
+pub(crate) fn wake_delay_for_choreographer(
+    clock: f64,
+    elapsed: f64,
+    motion_due: Option<f64>,
+    poll_due: Option<f64>,
+    frame_start: Option<f64>,
+    refresh_hz: Option<f64>,
+    now: f64,
+) -> Option<f64> {
+    let motion_delay = motion_due.map(|due| {
+        let hz = refresh_hz
+            .filter(|hz| hz.is_finite() && (MIN_REFRESH_HZ..=MAX_REFRESH_HZ).contains(hz))
+            .unwrap_or(DEFAULT_REFRESH_HZ);
+        let period = 1.0 / hz;
+        let span = (due - clock).max(0.0);
+        if span <= IMMEDIATE_MOTION_WAKE_FACTOR * period {
+            0.0
+        } else {
+            let lead = MOTION_WAKE_LEAD_FACTOR * period;
+            match frame_start {
+                Some(v0) if v0.is_finite() && now.is_finite() => {
+                    ((v0 + (span - lead)) - now).max(0.0)
+                }
+                _ => ((due - elapsed) - lead).max(0.0),
+            }
+        }
+    });
+    let poll_delay = poll_due.map(|due| (due - elapsed).max(0.0));
+    match (motion_delay, poll_delay) {
+        (Some(m), Some(p)) => Some(m.min(p)),
+        (Some(d), None) | (None, Some(d)) => Some(d),
+        (None, None) => None,
+    }
+}
+
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+#[inline]
+fn signed_secs_between(from: Instant, to: Instant) -> f64 {
+    match to.checked_duration_since(from) {
+        Some(d) => d.as_secs_f64(),
+        None => -from.saturating_duration_since(to).as_secs_f64(),
+    }
+}
+
+/// Computes Android's `wake_after_secs` for a frame ending at `now`, matching
+/// `embed_frame::wake_after_secs`'s `wall_clock` convention while leading motion wakes ahead of
+/// their target `Choreographer` vsync edge.
+///
+/// `frame_start` must be in the same `crate::time::Instant` monotonic domain as `now` and belong
+/// to the frame that just updated `rt.clock`; callers that did not step `rt` pass `None`.
+#[cfg(any(target_os = "android", all(test, not(target_arch = "wasm32"))))]
+pub(crate) fn choreographer_wake_after_secs(
+    rt: &RuntimeCore,
+    frame_start: Option<Instant>,
+    refresh_hz: Option<f64>,
+    now: Instant,
+) -> Option<f64> {
+    let motion_due = rt.motion_wake_deadline();
+    let poll_due = rt.poll_wake_deadline();
+    if motion_due.is_none() && poll_due.is_none() {
+        return None;
+    }
+    let elapsed = rt.wall_clock()?;
+    let frame_start_secs = frame_start.map(|v0| elapsed + signed_secs_between(now, v0));
+    wake_delay_for_choreographer(
+        rt.clock,
+        elapsed,
+        motion_due,
+        poll_due,
+        frame_start_secs,
+        refresh_hz,
+        elapsed,
+    )
 }
 
 #[cfg(test)]
