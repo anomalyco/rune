@@ -373,6 +373,14 @@ impl ApplicationHandler<WakeEvent> for Windows {
                                         h.look_stale();
                                     }
                                     h.look_and_flush_rest(event_loop);
+                                    if !inactive && let Some(w) = h.win.as_mut() {
+                                        let event = if h.life.shown() && h.life.covered() && !w.minimized() {
+                                            crate::window::win32::covered_draw::CoveredDrawEvent::Resume(crate::time::now())
+                                        } else {
+                                            crate::window::win32::covered_draw::CoveredDrawEvent::Drawn
+                                        };
+                                        w.covered_draw = w.covered_draw.step(event);
+                                    }
                                 });
                             }
                             if event_loop.exiting() {

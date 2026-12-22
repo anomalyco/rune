@@ -22,6 +22,10 @@ const LONGEST: Duration = Duration::from_millis(1000);
     Current,
     /// A frame was asked for while covered: drawn at `at`.
     Owed { first: Instant, at: Instant },
+    /// A frame was owed or asked for while the Windows session was locked or detached: holds no
+    /// wake deadline until the session returns, then reschedules `Owed` if still covered or clears
+    /// to `Current` if uncovered or drawn.
+    Deferred,
     /// Its time came: the next frame draws, covered or not.
     Drawing,
 }
@@ -30,6 +34,12 @@ const LONGEST: Duration = Duration::from_millis(1000);
 #[doc(hidden)] pub enum CoveredDrawEvent {
     /// A frame was asked for while the window was covered.
     Asked(Instant),
+    /// The session became locked or detached: suspend an `Owed` or `Drawing` frame without
+    /// dropping its repaint intent or keeping a wake timer armed.
+    Defer,
+    /// The session unlocked or reattached while the window is still covered: reschedule a
+    /// `Deferred` frame from `now` (no-op unless currently `Deferred`).
+    Resume(Instant),
     /// The owed frame's time came.
     Due,
     /// The owed frame is drawing, or the window was uncovered (its first frame then draws).
@@ -39,10 +49,27 @@ const LONGEST: Duration = Duration::from_millis(1000);
 impl CoveredDraw {
     #[doc(hidden)] pub fn step(self, event: CoveredDrawEvent) -> CoveredDraw {
         match (self, event) {
-            (CoveredDraw::Current, CoveredDrawEvent::Asked(now)) => CoveredDraw::Owed { first: now, at: now + QUIET },
-            (CoveredDraw::Owed { first, .. }, CoveredDrawEvent::Asked(now)) => CoveredDraw::Owed { first, at: (now + QUIET).min(first + LONGEST) },
+            (CoveredDraw::Current | CoveredDraw::Deferred, CoveredDrawEvent::Asked(now))
+            | (CoveredDraw::Deferred, CoveredDrawEvent::Resume(now)) => {
+                CoveredDraw::Owed { first: now, at: now + QUIET }
+            }
+            (CoveredDraw::Owed { first, .. }, CoveredDrawEvent::Asked(now)) => {
+                CoveredDraw::Owed { first, at: (now + QUIET).min(first + LONGEST) }
+            }
+            (CoveredDraw::Owed { .. } | CoveredDraw::Drawing, CoveredDrawEvent::Defer) => {
+                CoveredDraw::Deferred
+            }
             (CoveredDraw::Owed { .. }, CoveredDrawEvent::Due) => CoveredDraw::Drawing,
-            (CoveredDraw::Drawing, CoveredDrawEvent::Asked(_)) | (CoveredDraw::Current | CoveredDraw::Drawing, CoveredDrawEvent::Due) => self,
+            (CoveredDraw::Drawing, CoveredDrawEvent::Asked(_))
+            | (CoveredDraw::Current | CoveredDraw::Deferred, CoveredDrawEvent::Defer)
+            | (
+                CoveredDraw::Current | CoveredDraw::Owed { .. } | CoveredDraw::Drawing,
+                CoveredDrawEvent::Resume(_),
+            )
+            | (
+                CoveredDraw::Current | CoveredDraw::Deferred | CoveredDrawEvent::Drawing,
+                CoveredDrawEvent::Due,
+            ) => self,
             (_, CoveredDrawEvent::Drawn) => CoveredDraw::Current,
         }
     }
@@ -50,7 +77,7 @@ impl CoveredDraw {
     /// When the owed frame draws.
     #[doc(hidden)] pub fn deadline(self) -> Option<Instant> {
         match self {
-            CoveredDraw::Current | CoveredDraw::Drawing => None,
+            CoveredDraw::Current | CoveredDraw::Deferred | CoveredDraw::Drawing => None,
             CoveredDraw::Owed { at, .. } => Some(at),
         }
     }
