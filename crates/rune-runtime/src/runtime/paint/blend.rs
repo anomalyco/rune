@@ -202,7 +202,7 @@ impl RuntimeCore {
             if !self.host.backdrop_opaque_fallback {
                 return [0.0; 4];
             }
-            let root_fill = self.tree.nodes.get(self.app_root())
+            let root_fill = self.tree.get_node(self.app_root())
                 .map_or(Color::TRANSPARENT, |n| self.color(n.id, P_FILL, n.vis.fill));
             let c = if root_fill.a >= 1.0 {
                 root_fill
@@ -220,7 +220,7 @@ impl RuntimeCore {
                 [c.r, c.g, c.b, 1.0]
             };
         }
-        self.tree.nodes.get(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
+        self.tree.get_node(self.app_root()).map_or([0.0, 0.0, 0.0, 1.0], |n| {
             let c = self.color(n.id, P_FILL, n.vis.fill);
             if c.a <= 0.0
                 && let Some(fill) = self.first_opaque_ground_fill(target)

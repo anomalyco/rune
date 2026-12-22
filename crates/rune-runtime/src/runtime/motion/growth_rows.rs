@@ -63,7 +63,7 @@ fn resolve_cached_prefix(
             || store.touches_since(stack.place_prefix_touch_seq).is_some_and(|(h, t)| {
                 h.len() + t.len() <= 64
                     && !h.iter().chain(t).any(|&(aid, _)| {
-                        tree.node_index.get(&aid).is_some_and(|&ri| {
+                        tree.slot_of_id(aid).is_some_and(|ri| {
                             ri == ci
                                 || (tree.node(ri).parent() == Some(ci)
                                     && ri <= stack.place_prefix_max_ri)
@@ -75,7 +75,7 @@ fn resolve_cached_prefix(
                 && !store.active().any(|(aid, pid)| {
                     props::is_spatial_prop(pid)
                         && aid != cid
-                        && tree.node_index.get(&aid).is_some_and(|&ri| {
+                        && tree.slot_of_id(aid).is_some_and(|ri| {
                             tree.node(ri).parent() == Some(ci)
                                 && ri <= stack.place_prefix_max_ri
                         })
@@ -124,7 +124,7 @@ fn apply_stack_slides(
     slides: &content_slide::ContentSlides, n_nodes: usize,
 ) {
     for (id, dy) in slides.shifts() {
-        if let Some(&i) = tree.node_index.get(&id) {
+        if let Some(i) = tree.slot_of_id(id) {
             paint.row_dy[i] += dy;
             paint.mark_growth_dirty(i);
             if dy != 0.0 || !paint.row_dy_exact.is_empty() {
@@ -137,13 +137,11 @@ fn apply_stack_slides(
 
 /// Split-borrow variant of [`RuntimeCore::virtual_growth_origin`] for callers holding `&mut rt.paint`.
 #[inline]
-#[doc(hidden)] pub fn virtual_growth_origin_in(
-    nodes: &[Node],
+fn virtual_growth_origin_of(
+    n: &Node,
     motion: &tracks::MotionState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    i: usize,
 ) -> f64 {
-    let n = &nodes[i];
     if n.virtual_list() && n.growth.is_some() && motion.stacks.contains_key(&n.id) {
         virtuals
             .get(n.path.as_str())
@@ -154,6 +152,16 @@ fn apply_stack_slides(
     }
 }
 
+#[inline]
+#[doc(hidden)] pub fn virtual_growth_origin_in(
+    nodes: &[Node],
+    motion: &tracks::MotionState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> f64 {
+    virtual_growth_origin_of(&nodes[i], motion, virtuals)
+}
+
 impl commit::CommitState {
     /// Paint's inherited offset already restores the scene origin of each
     /// virtual growth list. Convert the layout target the same way as its
@@ -162,6 +170,17 @@ impl commit::CommitState {
         let mut y = f64::from(geom.target(nodes, i)[1]);
         for p in std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent()) {
             let n = &nodes[p];
+            if n.virtual_list() && let Some(v) = self.virtuals.get(n.path.as_str()) && v.uses_growth_rows() {
+                y -= v.scene_before();
+            }
+        }
+        y as f32
+    }
+
+    pub(super) fn flight_target_y_tree(&self, tree: &types::TreeState, geom: types::NodeGeom<'_>, i: usize) -> f32 {
+        let mut y = f64::from(geom.target_of(tree.node(i), geom.origin(i))[1]);
+        for p in std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p)) {
+            let n = tree.node(p);
             if n.virtual_list() && let Some(v) = self.virtuals.get(n.path.as_str()) && v.uses_growth_rows() {
                 y -= v.scene_before();
             }
@@ -191,7 +210,7 @@ impl RuntimeCore {
     /// rows' scene rects leave out.
     #[inline]
     #[doc(hidden)] pub fn virtual_growth_origin(&self, i: usize) -> f64 {
-        virtual_growth_origin_in(&self.tree.nodes, &self.motion, &self.commit.virtuals, i)
+        virtual_growth_origin_of(self.tree.node(i), &self.motion, &self.commit.virtuals)
     }
 
     /// Exact `f64` rounding residual lost by `scene_rect.y = v.scene_y(local.y)` in `f32`
@@ -241,7 +260,7 @@ impl RuntimeCore {
 
     #[inline(never)]
     fn place_growth_rows_cold(&mut self) {
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.live_len();
         if self.motion.stacks.is_empty() {
             self.prune_empty_stacks_cold(n_nodes);
             return;
@@ -259,7 +278,7 @@ impl RuntimeCore {
             self.motion
                 .stacks
                 .keys()
-                .filter_map(|&cid| self.tree.node_index.get(&cid).copied().map(|ci| (ci, cid))),
+                .filter_map(|&cid| self.tree.slot_of_id(cid).map(|ci| (ci, cid))),
         );
         if stack_order.len() > 1 {
             rune_core::sort::small_sort_unstable_by(&mut stack_order, |a, b| b.0 < a.0);
@@ -329,10 +348,11 @@ impl RuntimeCore {
                 for (dk, did) in stack.order[..cached_prefix].iter().enumerate() {
                     let dg = self.motion.grows.get(did).expect("cached place_prefix missing grow");
                     if dk > 0 { dbg_y += f64::from(stack.gap); }
-                    let dri = *self.tree.node_index.get(did).expect("cached place_prefix missing node_index");
+                    let dri = self.tree.slot_of_id(*did).expect("cached place_prefix missing node_index");
                     let drn = self.tree.node(dri);
-                    let dt = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, dri);
-                    let dri_h = self.tree.geom(&self.commit.layout).h(drn);
+                    let geom = self.tree.geom(&self.commit.layout);
+                    let dt = geom.target_of(drn, geom.origin(dri));
+                    let dri_h = geom.h(drn);
                     let dpres_h = f64::from(dg.h).max(0.0);
                     let dpres_f = dpres_h as f32;
                     let dtop_rel = f64::from(stack.tops.get(did).copied().unwrap_or(0.0)) - scene_before;
@@ -382,8 +402,9 @@ impl RuntimeCore {
                 y += f64::from(mt);
                 let top_rel = f64::from(stack.tops.get(id).copied().unwrap_or(0.0)) - scene_before;
                 let cur = y;
-                if let Some(&ri) = self.tree.node_index.get(id) {
-                    let target = self.tree.geom(&self.commit.layout).target(&self.tree.nodes, ri);
+                if let Some(ri) = self.tree.slot_of_id(*id) {
+                    let geom = self.tree.geom(&self.commit.layout);
+                    let target = geom.target_of(self.tree.node(ri), geom.origin(ri));
                     let row_unsettled = (presented_h - (target[3] - target[1])).abs() > 1e-4
                         || stack.row_margin_unsettled(id, g.h);
                     any_row_unsettled |= row_unsettled;
@@ -545,7 +566,7 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     fn clip_shut_exits_cold(&mut self, n_nodes: usize) {
         for id in self.scene.exiting() {
-            if let Some(&i) = self.tree.node_index.get(id)
+            if let Some(i) = self.tree.slot_of_id(*id)
                 && self.tree.node(i).parent().is_some_and(|p| {
                     self.motion.stacks.get(&self.tree.node(p).id).is_some_and(|s| s.shut_exits.contains(id))
                 })
@@ -622,7 +643,7 @@ impl RuntimeCore {
             first_row = false;
             let (mt, mb) = stack.row_margin(id, g.h);
             y += f64::from(mt);
-            let Some(&ri) = self.tree.node_index.get(id) else { return false };
+            let Some(ri) = self.tree.slot_of_id(*id) else { return false };
             let rn = self.tree.node(ri);
             if store.is_node_animating(rn.id) { return false; }
             let Some(rp) = self.scene.exact_rect(rn.id) else { return false };

@@ -31,6 +31,37 @@ fn find_built_id(built_ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize>
     if built_ids.get(hint) == Some(&id) { Some(hint) } else { built_ids.iter().position(|&built| built == id) }
 }
 
+fn is_preorder_le(tree: &types::TreeState, a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    if !tree.topo_is_synced() { return a <= b; }
+    let n = tree.live_len();
+    let depth = |mut s: usize| -> usize {
+        let mut d = 0usize;
+        while d < n && let Some(p) = tree.parent_of(s).filter(|&p| p != s) { d += 1; s = p; }
+        d
+    };
+    let (da0, db0) = (depth(a), depth(b));
+    let (mut da, mut db, mut ca, mut cb) = (da0, db0, a, b);
+    while da > db { let Some(p) = tree.parent_of(ca) else { return ca <= cb }; ca = p; da -= 1; }
+    while db > da { let Some(p) = tree.parent_of(cb) else { return ca <= cb }; cb = p; db -= 1; }
+    if ca == cb { return da0 <= db0; }
+    for _ in 0..da {
+        let (Some(pa), Some(pb)) = (tree.parent_of(ca), tree.parent_of(cb)) else { break };
+        if pa == pb {
+            let (mut fa, mut fb) = (tree.next_sibling(ca), tree.next_sibling(cb));
+            while let (Some(na), Some(nb)) = (fa, fb) {
+                if na == cb { return true; }
+                if nb == ca { return false; }
+                fa = tree.next_sibling(na);
+                fb = tree.next_sibling(nb);
+            }
+            return fa.is_some();
+        }
+        ca = pa; cb = pb;
+    }
+    ca <= cb
+}
+
 /// Row `j`'s leading in-flow `StickyEdge::Top` header `(node_index, effective_top_inset)`, if no
 /// nested scroll/growth/clipping/partial-height container or preceding non-ancestor block sits
 /// between row `j` and the header.
@@ -72,7 +103,7 @@ impl RuntimeCore {
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
     /// than that header shows.
     #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, to: f32, old_finder: &mut paint_tracks::Finder) -> Option<(f32, String)> {
-        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.nodes.len();
+        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.live_len();
         let stuck_matches_built = !self.tree.built
             && !self.scroll.stuck.is_empty()
             && self.tree.built_ids.len() == self.scroll.stuck.len();
@@ -89,11 +120,11 @@ impl RuntimeCore {
         // of an outer fold, both satisfy `to <= header_bottom + 0.5`, so defer to the inner
         // shutting fold here and let `cut_enclosing_shutting_folds` propagate its single cut up.
         let inner_fold_owns_header = std::iter::successors(nodes[header].parent(), |&p| nodes[p].parent())
-            .take_while(|&p| p > j)
+            .take_while(|&p| p != j)
             .any(|anc| {
                 nodes[anc].glide.is_some()
                     && nodes[anc].parent().is_some_and(|stack| {
-                        stack > j
+                        stack != j
                             && nodes[stack].growth.is_some()
                             && !nodes[stack].instant_changes()
                             && self.commit.virtuals.get(nodes[stack].path.as_str()).is_none_or(|v| v.uses_growth_rows())
@@ -300,7 +331,7 @@ impl RuntimeCore {
         self.motion
             .fold_headers
             .iter()
-            .find_map(|(id, path)| if path == header_path { self.tree.node_index.get(id).copied() } else { None })
+            .find_map(|(id, path)| if path == header_path { self.tree.slot_of_id(*id) } else { None })
             .or_else(|| {
                 std::iter::successors(self.tree.node(hi).parent(), |&a| self.tree.node(a).parent())
                     .take_while(|&a| a != viewport)
@@ -404,7 +435,7 @@ impl RuntimeCore {
         }
         let tree = &self.tree;
         self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| find_node_at_path_indexed(tree, nodes, path) });
-        let drawn_matches = self.paint.drawn.len() == self.tree.nodes.len();
+        let drawn_matches = self.paint.drawn.len() == self.tree.live_len();
         let mut cached_view: Option<Option<usize>> = None;
         if !pinned && drawn_matches
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))
@@ -487,9 +518,9 @@ impl RuntimeCore {
         if let ScrollMode::Glide { to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to), .. } = &mut st.mode {
             *to = (*to + delta).max(0.0);
         }
-        let Some(&ri) = self.tree.node_index.get(&row) else { return };
+        let Some(ri) = self.tree.slot_of_id(row) else { return };
         for k in self.scroll.requests.keeps_mut().filter(|k| k.viewport == path) {
-            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| i <= ri) { k.was -= r; }
+            if self.tree.find_path(&k.path, |_| true).is_some_and(|i| is_preorder_le(&self.tree, i, ri)) { k.was -= r; }
         }
     }
 }

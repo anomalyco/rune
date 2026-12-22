@@ -123,7 +123,7 @@ pub mod window {
     #[doc(hidden)] pub use crate::runtime::motion::reorder::Reorder;
 
     pub mod handoff {
-        use super::super::{Grows, Node, NodeId, NodeIndex, Scrolls};
+        use super::super::{Grows, NodeId, Scrolls};
         use rune_motion::Scene;
 
         #[derive(Clone, Copy, Debug, Default)]
@@ -141,9 +141,8 @@ pub mod window {
                 &mut self,
                 _: &mut Grows,
                 _: &mut Scene,
-                _: &[Node],
+                _: &crate::runtime::types::TreeState,
                 _: crate::runtime::types::NodeGeom<'_>,
-                _: &NodeIndex,
                 _: &mut Scrolls,
             ) -> bool {
                 false

@@ -80,14 +80,15 @@ fn skip_subtree(nodes: &[Node], j: usize) -> usize {
 #[inline]
 fn mark_after_true(stamp: &mut [u32], nodes: &[Node], start: usize, stop_anc: usize, base: u32) {
     let mut cur = Some(start);
-    while let Some(k) = cur {
+    for _ in 0..nodes.len() {
+        let Some(k) = cur else { break };
         if k == start || has_geom(stamp[k], base) {
             stamp[k] = base + ST_GEOM_AFTER_TRUE;
         }
         if k <= stop_anc {
             break;
         }
-        cur = nodes[k].parent().filter(|&p| p < k);
+        cur = nodes[k].parent().filter(|&p| p != k);
     }
 }
 
@@ -291,12 +292,13 @@ impl UnseenState {
         if lazy.scratch.stamp[i] != base + ST_GEOM {
             lazy.scratch.visited.clear();
             let mut cur = nodes[i].parent();
-            while let Some(a) = cur {
+            for _ in 0..nodes.len() {
+                let Some(a) = cur else { break };
                 if has_geom(lazy.scratch.stamp[a], base) {
                     break;
                 }
                 lazy.scratch.visited.push(a);
-                cur = nodes[a].parent().filter(|&p| p < a);
+                cur = nodes[a].parent().filter(|&p| p != a);
             }
             while let Some(a) = lazy.scratch.visited.pop() {
                 let old_a = find_old(&core.tree.nodes, skip, a, nodes[a].id, None, last, restore_next);
@@ -453,13 +455,13 @@ impl RuntimeCore {
             (f64::from(t[3]) + virtual_extra - shift_min[1]) as f32,
         ];
         let drew = old_i.filter(|&o| {
-            let t = old_geom.target(&self.tree.nodes, o);
+            let t = old_geom.target_of(self.tree.node(o), old_geom.origin(o));
             t[2] > t[0] || t[3] > t[1]
         });
         let swept = match drew.map(|o| {
             self.paint.drawn.get(o).map_or_else(
                 || {
-                    let t = old_geom.target(&self.tree.nodes, o);
+                    let t = old_geom.target_of(self.tree.node(o), old_geom.origin(o));
                     let dy = if self.host.page.is_some() {
                         self.root_y_offset()
                     } else {
@@ -607,7 +609,7 @@ impl RuntimeCore {
         old_preorder: bool, new_has_portal: bool, old_all_present: bool, any_gone: bool,
         mut scratch: UnseenScratch, last: &mut paint_tracks::Finder,
     ) -> UnseenState {
-        let old_len = self.tree.nodes.len();
+        let old_len = self.tree.live_len();
         if !needed || nodes.is_empty() || !self.tree.built || old_len == 0
             || self.paint.seen().len() != old_len || self.paint.inh_scratch.len() != old_len
             || (skip.len() == 1 && skip[0].new_start == 0 && skip[0].len == nodes.len())

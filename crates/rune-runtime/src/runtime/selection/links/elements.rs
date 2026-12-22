@@ -187,7 +187,7 @@ impl RuntimeCore {
     /// Reports each link as its own element after its text, which hands it its focus.
     #[doc(hidden)] pub fn link_elements(&self, elements: &mut Vec<ElementInfo>) {
         if elements.is_empty()
-            || !self.tree.nodes.iter().any(|n| n.text().is_some_and(|t| !t.cold.links.is_empty()))
+            || !self.tree.walk_nodes().any(|(_, n)| n.text().is_some_and(|t| !t.cold.links.is_empty()))
         {
             return;
         }
@@ -198,9 +198,8 @@ impl RuntimeCore {
         let clears = {
             let base = &elements[..base_len];
             let mut index = ElementPathIndex::new(base);
-            for i in 0..self.tree.nodes.len() {
+            for (i, n) in self.tree.walk_nodes() {
                 if self.tree.node_is_secure(i) { continue; }
-                let n = self.tree.node(i);
                 let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
                 let Some(found) = index.find_mut(&appended, n.path.as_str()) else { continue };
                 let text = match &found {
@@ -218,7 +217,7 @@ impl RuntimeCore {
                 let (hovered, pressed, _) = self.link_states(i);
                 let focused = self.edit.link_focus().filter(|_| self.kbd.focus.path() == Some(&n.path));
                 let boxes = self.link_boxes(i, self.drawn_box(i));
-                let targets = self.link_boxes_in(&self.tree.nodes, i, self.node_target(i), 1.0);
+                let targets = self.link_boxes_in(i, self.node_target(i), 1.0);
                 fold_link_boxes_into(spec.cold.links.len(), &boxes, &mut box_unions);
                 fold_link_boxes_into(spec.cold.links.len(), &targets, &mut target_unions);
                 let link_holds_focus = focused

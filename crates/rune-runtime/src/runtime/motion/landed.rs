@@ -264,16 +264,15 @@ impl RuntimeCore {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trace_cut_intents(&self) -> HashMap<&str, u32> {
         let has_landed = !self.motion.landed.nodes.is_empty();
-        let has_declared = self.tree.nodes.iter().any(|n| {
+        let has_declared = self.tree.walk_nodes().any(|(_, n)| {
             n.vis.cold.get().is_some_and(|c| declared_cuts(c.motion_intent) != 0)
         });
         let mut out: HashMap<&str, u32> = HashMap::default();
         if !has_landed && !has_declared {
             return out;
         }
-        let nodes = &self.tree.nodes;
-        let len = nodes.len();
-        for (i, n) in nodes.iter().enumerate() {
+        let len = self.tree.live_len();
+        for (i, n) in self.tree.walk_nodes() {
             let mut bits = self.motion.landed.of(n.id);
             if has_declared {
                 bits |= declared_cuts(n.vis.motion_intent);
@@ -282,7 +281,7 @@ impl RuntimeCore {
             let mut p = n.parent();
             let mut steps = 0usize;
             while let Some(pi) = p {
-                let anc = &nodes[pi];
+                let anc = self.tree.node(pi);
                 if has_declared {
                     bits |= declared_cuts(anc.vis.motion_intent);
                 }
@@ -300,15 +299,15 @@ impl RuntimeCore {
                 p = anc.parent();
             }
             if has_landed && n.above.is_some() {
-                let mut cur = step_up(nodes, i);
+                let mut cur = step_up(&self.tree.nodes, i);
                 let mut asteps = 0usize;
                 while let Some(ai) = cur {
-                    bits |= self.motion.landed.of(nodes[ai].id) & Intent::POSITION;
+                    bits |= self.motion.landed.of(self.tree.node(ai).id) & Intent::POSITION;
                     asteps += 1;
                     if asteps >= len {
                         break;
                     }
-                    cur = step_up(nodes, ai);
+                    cur = step_up(&self.tree.nodes, ai);
                 }
             }
             if bits != 0 {

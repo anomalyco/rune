@@ -43,30 +43,63 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
 /// Canonical spacer extent correction contributed by vertical virtual lists at or under `nodes[c]`
 /// belonging to scroll viewport `vp_path`.
 #[inline]
-#[doc(hidden)] pub fn virtual_omitted_under_in(
-    nodes: &[Node],
+fn virtual_omitted_under_path(
+    n_path: &str,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
-    c: usize,
     vp_path: &str,
 ) -> f64 {
     if !any_virtual_extent_correction(virtuals) {
         return 0.0;
     }
-    let n_path = &nodes[c].path;
     let mut extra = 0.0;
     for (path, v) in virtuals {
         if !v.horizontal
             && v.has_extent_correction()
             && v.scroll_path == vp_path
-            && (path == n_path
+            && (path.as_str() == n_path
                 || (path.len() > n_path.len()
-                    && path.starts_with(n_path.as_str())
+                    && path.starts_with(n_path)
                     && path.as_bytes()[n_path.len()] == b'/'))
         {
             extra += v.layout_extent_correction();
         }
     }
     extra
+}
+
+#[inline]
+#[doc(hidden)] pub fn virtual_omitted_under_in(
+    nodes: &[Node],
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    c: usize,
+    vp_path: &str,
+) -> f64 {
+    virtual_omitted_under_path(nodes[c].path.as_str(), virtuals, vp_path)
+}
+
+#[inline]
+fn virtual_layout_origin_between_tree(
+    tree: &types::TreeState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    node: usize,
+    stop_at: Option<usize>,
+) -> f64 {
+    if virtuals.is_empty() {
+        return 0.0;
+    }
+    let mut total = 0.0;
+    let mut cur = unabove_parent(tree.node(node));
+    while let Some(p) = cur {
+        if Some(p) == stop_at {
+            break;
+        }
+        let pn = tree.node(p);
+        if let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
+            total += origin;
+        }
+        cur = unabove_parent(pn);
+    }
+    total
 }
 
 /// Sum of omitted leading `layout_origin` spacers on rebased virtual lists strictly above `node`
@@ -94,6 +127,32 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
         cur = unabove_parent(pn);
     }
     total
+}
+
+/// Wide `f64` translation `[dx, dy]` mapping `tree.node(i)`'s target into scrolled window coordinates.
+#[cfg_attr(not(any(feature = "text-selection", debug_assertions, any(test, feature = "test-helpers"))), allow(dead_code))]
+#[inline]
+pub(crate) fn scrolled_delta_f64_tree(
+    tree: &types::TreeState,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> [f64; 2] {
+    let (mut dx, mut dy) = (0.0_f64, 0.0_f64);
+    let has_virtuals = !virtuals.is_empty();
+    let mut up = unabove_parent(tree.node(i));
+    while let Some(p) = up {
+        let pn = tree.node(p);
+        if has_virtuals && let Some(origin) = virtual_layout_origin_at(pn, virtuals) {
+            dy += origin;
+        }
+        if pn.scroll.is_some() && let Some(st) = scrolls.get(&pn.id) {
+            dx -= st.x.shift();
+            dy -= st.offset;
+        }
+        up = unabove_parent(pn);
+    }
+    [dx, dy]
 }
 
 /// Wide `f64` translation `[dx, dy]` mapping `nodes[i].target` into scrolled window coordinates,
@@ -140,6 +199,22 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
     }
 }
 
+pub(in crate::runtime::motion) fn mark_ancestors_tree(tree: &types::TreeState, marked: &mut [bool]) {
+    for (i, n) in tree.walk_nodes() {
+        if !marked[i] {
+            continue;
+        }
+        let mut p = n.parent();
+        while let Some(j) = p {
+            if marked[j] {
+                break;
+            }
+            marked[j] = true;
+            p = tree.parent_of(j);
+        }
+    }
+}
+
 impl RuntimeCore {
     /// Canonical `f64` spacer correction for vertical virtual list node `c`.
     #[inline]
@@ -167,8 +242,8 @@ impl RuntimeCore {
         node: usize,
         viewport: usize,
     ) -> f64 {
-        virtual_layout_origin_between_in(
-            &self.tree.nodes,
+        virtual_layout_origin_between_tree(
+            &self.tree,
             &self.commit.virtuals,
             node,
             Some(viewport),
@@ -180,13 +255,13 @@ impl RuntimeCore {
     /// virtual list is rebased or past `2^24` pt.
     #[inline]
     #[doc(hidden)] pub fn virtual_omitted_under(&self, c: usize, vp_path: &str) -> f64 {
-        virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+        virtual_omitted_under_path(self.tree.node(c).path.as_str(), &self.commit.virtuals, vp_path)
     }
 
     /// Presented content extent of node `c` if it is a growth stack (points).
     #[inline]
     #[doc(hidden)] pub fn stack_extent(&self, c: usize) -> Option<f64> {
-        Some(self.motion.stack_extent(&self.tree.nodes, c)? + self.virtual_omitted_extent(c))
+        Some(self.motion.stack_extent_node(self.tree.node(c))? + self.virtual_omitted_extent(c))
     }
 
     /// Bottom padding + laid-out bottom border inset of scroll viewport `i` (points), clamped at 0.
@@ -206,7 +281,7 @@ impl RuntimeCore {
             .scroll_children(i)
             .map(|c| {
                 let extra = if any_corr {
-                    virtual_omitted_under_in(&self.tree.nodes, &self.commit.virtuals, c, vp_path)
+                    virtual_omitted_under_path(self.tree.node(c).path.as_str(), &self.commit.virtuals, vp_path)
                 } else {
                     0.0
                 };
@@ -228,10 +303,9 @@ impl RuntimeCore {
             .map(|c| {
                 let ext = self.stack_extent(c).unwrap_or_else(|| {
                     let extra = if any_corr {
-                        virtual_omitted_under_in(
-                            &self.tree.nodes,
+                        virtual_omitted_under_path(
+                            self.tree.node(c).path.as_str(),
                             &self.commit.virtuals,
-                            c,
                             vp_path,
                         )
                     } else {

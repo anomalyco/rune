@@ -157,11 +157,10 @@ impl types::TreeState {
         if virtuals.is_empty() { return; }
         let drawn = &paint.drawn;
         // The last frame's rects describe these nodes only until a commit replaces them.
-        let fresh = self.is_built() && drawn.len() == self.nodes.len();
-        let nodes = &self.nodes;
+        let fresh = self.is_built() && drawn.len() == self.live_len();
         for (path, v) in virtuals.iter_mut() {
-            if let Some(list) = self.index_of_path(path) && nodes[list].hidden() { continue; }
-            if let Some(view) = self.index_of_path(&v.scroll_path) && nodes[view].hidden() { continue; }
+            if let Some(list) = self.index_of_path(path) && self.node(list).hidden() { continue; }
+            if let Some(view) = self.index_of_path(&v.scroll_path) && self.node(view).hidden() { continue; }
             v.drawn.clear();
             let (true, Some(list), Some(view)) = (fresh, self.index_of_path(path), self.index_of_path(&v.scroll_path)) else { continue };
             let vr = crate::runtime::elements::spatial_offset_xywh_from(paint, scale, view, drawn[view]);
@@ -175,7 +174,7 @@ impl types::TreeState {
                 let pos = if v.horizontal { jr[0] } else { jr[1] };
                 pos < end && pos + ext > start
             }) {
-                v.drawn.extend(nodes[j].key.as_deref().map(crate::el::virtual_list::RowKey::new));
+                v.drawn.extend(self.node(j).key.as_deref().map(crate::el::virtual_list::RowKey::new));
             }
         }
     }

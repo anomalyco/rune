@@ -57,7 +57,7 @@ pub(super) fn rebind_placeholder_receivers(
             let receiver = placeholder_receiver(env.tree, env.nodes, &pairs, source);
             launches.set_waiting_receiver(source, receiver);
         }
-        launches.rebind_recent_receivers(&env.tree.node_index, |receiver| {
+        launches.rebind_recent_receivers(env.tree, |receiver| {
             placeholder_receiver(env.tree, env.nodes, &pairs, receiver)
         });
     }
@@ -74,13 +74,13 @@ pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, 
         [h.dx - cover[0] + args.from_spatial_off[0], h.dy - cover[1] + args.from_spatial_off[1] + args.row]
     });
     let from_node = tree.node(args.from_i);
-    let anc_off = tracks::ancestor_scene_offset(&tree.nodes, scene, from_node.parent());
+    let anc_off = tracks::ancestor_scene_offset_tree(tree, scene, from_node.parent());
     let row_h = built.get(&args.from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
     let from_p = scene.presented(args.from);
-    let p_rect = from_p.map_or_else(|| env.old_geom.local(&tree.nodes, args.from_i), |p| p.rect);
+    let p_rect = from_p.map_or_else(|| env.old_geom.local_with_parent(from_node, from_node.parent().and_then(|p| tree.get_node(p))), |p| p.rect);
     let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
         * if from_node.scale_track() { scene.get(args.from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-        * tracks::interaction_scale(scene, from_node, env.old_geom.target(&tree.nodes, args.from_i));
+        * tracks::interaction_scale(scene, from_node, env.old_geom.target_of(from_node, env.old_geom.origin(args.from_i)));
     let delta = tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, env.root_dy);
     let travel = scene.store().sample(args.from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
     let radius_scale = 1.0 + (held.0 - 1.0) * (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
@@ -117,29 +117,29 @@ pub(super) fn find_launch_source(
     tree: &types::TreeState, geom: types::NodeGeom<'_>, paint: &paint_state::PaintState,
     i: usize, scale: f32, viewport: (f32, f32),
 ) -> Option<(NodeId, [f32; 2], Option<[f32; 4]>, [f32; 4])> {
-    let nodes = &tree.nodes;
     tree.walk_preorder(i).filter(|&j| !(tree.is_present(i) && tree.is_exiting(j))).find_map(|j| {
-        let (Some(spec), Some(laid)) = (&tree.node(j).text(), &tree.node(j).text_layout()) else { return None };
+        let jn = tree.node(j);
+        let (Some(spec), Some(laid)) = (&jn.text(), &jn.text_layout()) else { return None };
         let (r, raw_clip) = painted_source(tree, paint, j, scale)?;
         if r[2] <= 0.0 || r[3] <= 0.0 { return None; }
-        let (_, origin) = text_extent(geom.inset(&nodes[j]), spec, laid.view(), r, scale);
+        let (_, origin) = text_extent(geom.inset(jn), spec, laid.view(), r, scale);
         let has_clip = raw_clip[0] > -1e4 || raw_clip[1] > -1e4 || raw_clip[2] < 1e4 || raw_clip[3] < 1e4;
         let from_clip = has_clip.then_some([
             raw_clip[0].max(0.0), raw_clip[1].max(0.0), raw_clip[2].min(viewport.0), raw_clip[3].min(viewport.1),
         ]).filter(|c| c[2] > c[0] && c[3] > c[1]);
         let mut sr = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
         if let Some(fc) = from_clip { sr = [sr[0].max(fc[0]), sr[1].max(fc[1]), sr[2].min(fc[2]), sr[3].min(fc[3])]; }
-        Some((nodes[j].id, origin, from_clip, sr))
+        Some((jn.id, origin, from_clip, sr))
     })
 }
 
 #[cold] #[inline(never)]
-pub(super) fn composite_launch_fill(nodes: &[Node], i: usize, clearance: f32) -> Option<Color> {
+pub(super) fn composite_launch_fill(tree: &types::TreeState, i: usize, clearance: f32) -> Option<Color> {
     if !clearance.is_finite() || clearance <= 0.0 { return None; }
     // Composite solid and tinted field surfaces in front-to-back order.
     let mut surface = Color::TRANSPARENT;
-    for j in std::iter::successors(Some(i), |&j| nodes[j].parent()) {
-        let fill = nodes[j].vis.fill;
+    for j in std::iter::successors(Some(i), |&j| tree.parent_of(j)) {
+        let fill = tree.node(j).vis.fill;
         if fill.a <= 0.0 { continue; }
         let weight = (1.0 - surface.a) * fill.a;
         let alpha = surface.a + weight;
@@ -156,8 +156,8 @@ pub(super) fn composite_launch_fill(nodes: &[Node], i: usize, clearance: f32) ->
 /// flight anchor, to that anchor's host container—so a shared leaf key or outer matched shell
 /// never receives the guard.
 fn placeholder_receiver(tree: &types::TreeState, nodes: &[Node], pairs: &[(NodeId, usize)], source: NodeId) -> NodeId {
-    if pairs.is_empty() || tree.node_index.contains_key(&source) { return source; }
-    let Some(si) = tree.nodes.iter().position(|n| n.id == source) else { return source };
+    if pairs.is_empty() || tree.slot_of_id(source).is_some() { return source; }
+    let Some(si) = tree.find_slot(|n| n.id == source) else { return source };
     if tree.node(si).input.is_none() { return source; }
     let mut anchor_host: Option<usize> = None;
     let mut ancestor = Some(si);
@@ -170,7 +170,7 @@ fn placeholder_receiver(tree: &types::TreeState, nodes: &[Node], pairs: &[(NodeI
         if let Some(host) = anchor_host && ni != host && !is_descendant(nodes, ni, host) && !is_descendant(nodes, host, ni) {
             return source;
         }
-        let rel = keyed_path(&tree.nodes, p, si);
+        let rel = keyed_path_in_tree(tree, p, si);
         let mut matched_input = None;
         let mut ambiguous = false;
         for j in ni..nodes.len() {
@@ -198,10 +198,10 @@ fn placeholder_receiver(tree: &types::TreeState, nodes: &[Node], pairs: &[(NodeI
 }
 
 fn is_descendant(nodes: &[Node], ancestor: usize, mut cur: usize) -> bool {
-    while cur > ancestor {
-        let Some(parent) = nodes[cur].parent() else { return false };
+    if cur == ancestor { return false; }
+    for _ in 0..nodes.len() {
+        let Some(parent) = nodes[cur].parent().filter(|&p| p != cur) else { return false };
         if parent == ancestor { return true; }
-        if parent >= cur { return false; }
         cur = parent;
     }
     false
@@ -212,12 +212,29 @@ fn is_descendant(nodes: &[Node], ancestor: usize, mut cur: usize) -> bool {
 fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>> {
     let mut keys = Vec::new();
     let mut cur = node;
-    while cur != ancestor {
+    for _ in 0..nodes.len() {
+        if cur == ancestor {
+            keys.reverse();
+            return keys;
+        }
         keys.push(nodes[cur].key.as_deref());
-        let Some(parent) = nodes[cur].parent() else { return Vec::new() };
-        if parent >= cur { return Vec::new(); }
+        let Some(parent) = nodes[cur].parent().filter(|&p| p != cur) else { return Vec::new() };
         cur = parent;
     }
-    keys.reverse();
-    keys
+    Vec::new()
+}
+
+fn keyed_path_in_tree(tree: &types::TreeState, ancestor: usize, node: usize) -> Vec<Option<&str>> {
+    let mut keys = Vec::new();
+    let mut cur = node;
+    for _ in 0..tree.live_len() {
+        if cur == ancestor {
+            keys.reverse();
+            return keys;
+        }
+        keys.push(tree.node(cur).key.as_deref());
+        let Some(parent) = tree.parent_of(cur).filter(|&p| p != cur) else { return Vec::new() };
+        cur = parent;
+    }
+    Vec::new()
 }

@@ -163,8 +163,8 @@ fn host_ranges_skip_exiting_and_match_first_live_duplicate_child() {
     // Give slot 4 the same path as slot 3 (both live, 8 > 4 mounted rows exercises map indexing).
     {
         let core = rt.core_mut();
-        let dup_path = core.tree.nodes[slots[3]].path.clone();
-        core.tree.nodes[slots[4]].path = dup_path;
+        let dup_path = core.tree.node(slots[3]).path.clone();
+        core.tree.node_mut(slots[4]).path = dup_path;
     }
     let start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 0);
     let end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 7);
@@ -177,7 +177,7 @@ fn host_ranges_skip_exiting_and_match_first_live_duplicate_child() {
     assert_eq!(before, vec![slots[0], slots[1], slots[2], slots[3], slots[5], slots[6], slots[7]]);
 
     // Mark slot 3 exiting; `"msg-003"` must skip it and pick the next live duplicate (slot 4).
-    let id3 = rt.core().tree.nodes[slots[3]].id;
+    let id3 = rt.core().tree.node(slots[3]).id;
     {
         let core = rt.core_mut();
         core.scene.remove(id3);
@@ -402,8 +402,8 @@ fn copy_content_and_immediate_copy_use_sorted_ranges_with_provider() {
     crate::runtime::hooks::register_selection();
     let mut rt = Runtime::new((), view, (320.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let a = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).expect("a");
-    let c = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("c")).expect("c");
+    let a = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("a")).expect("a");
+    let c = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("c")).expect("c");
     rt.core_mut().select_span(a, c);
     assert_eq!(rt.copy_content().map(|(t, _)| t).as_deref(), Some("first|second|third"));
 
