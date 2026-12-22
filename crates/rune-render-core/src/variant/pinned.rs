@@ -118,7 +118,7 @@ pub struct PinnedState {
     /// `wait_pinned` joins any retired shared worker before GPU teardown.
     #[cfg(not(target_arch = "wasm32"))]
     shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>>,
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
     pub(crate) warp: super::lcd::warp_spatial::WarpSpatialState,
 }
 
@@ -131,7 +131,7 @@ impl Drop for PinnedState {
 
 impl PinnedState {
     /// Marks whether this renderer's adapter is Windows DX12 WARP.
-    #[cfg(target_os = "windows")]
+    #[cfg(all(target_os = "windows", any(feature = "uber-shaders", test)))]
     #[inline]
     pub(crate) fn for_warp(is_dx12_warp: bool) -> Self {
         let mut s = Self::default();
