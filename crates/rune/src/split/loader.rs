@@ -13,7 +13,12 @@ use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
 
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+use core::{future::Future, pin::Pin, task::{Context, Poll}};
+
 use super::error::SplitError;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+pub(super) use super::web::EnsureLoaded;
 
 /// Default deadline applied to an in-flight split chunk load (15 seconds).
 pub const DEFAULT_SPLIT_DEADLINE: Duration = Duration::from_secs(15);
@@ -585,21 +590,58 @@ fn resolve_all(
     effects
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+mod native_ensure {
+    use core::{future::Future, pin::Pin, task::{Context, Poll}};
+    use super::super::error::SplitError;
+    use super::super::hook::{SplitHookFuture, check, is_installed};
+
+    enum State { Init(&'static str), Hook(SplitHookFuture), Done }
+
+    /// Concrete, non-generic future driving [`super::ensure_loaded`] on non-browser targets.
+    #[must_use = "futures do nothing unless you `.await` or poll them"]
+    pub(in super::super) struct EnsureLoaded(State);
+
+    impl EnsureLoaded {
+        pub(in super::super) const fn new(logical_name: &'static str) -> Self {
+            Self(State::Init(logical_name))
+        }
+    }
+
+    impl Future for EnsureLoaded {
+        type Output = Result<(), SplitError>;
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            loop {
+                match &mut self.0 {
+                    State::Init(name) => {
+                        let name = *name;
+                        if is_installed() {
+                            self.0 = State::Hook(Box::pin(check(name)));
+                            continue;
+                        }
+                        self.0 = State::Done;
+                        return Poll::Ready(Ok(()));
+                    }
+                    State::Hook(fut) => {
+                        let polled = fut.as_mut().poll(cx);
+                        if polled.is_ready() { self.0 = State::Done; }
+                        return polled;
+                    }
+                    State::Done => panic!("EnsureLoaded polled after completion"),
+                }
+            }
+        }
+    }
+}
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+pub(super) use native_ensure::EnsureLoaded;
+
 /// Ensures `logical_name` is loaded before entering a split WebAssembly boundary.
 ///
 /// On `wasm32`, drives [`SplitLoader`] over the browser JS bridge (`window.__runeSplitLoad`).
 /// On native targets, checks any installed scoped test hook and returns immediately.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
-    super::web::ensure_loaded(logical_name).await
-}
-
-/// Ensures `logical_name` is loaded before entering a split boundary.
-///
-/// On native targets, checks any installed scoped test hook and otherwise returns `Ok(())`.
-#[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError> {
-    super::hook::check(logical_name).await
+    EnsureLoaded::new(logical_name).await
 }
 
 /// Stack-allocated transfer frame for synchronous multi-argument `#[rune::split]` calls.
@@ -613,63 +655,120 @@ pub struct __SyncSplitFrame<A, T> {
     pub out: core::mem::MaybeUninit<T>,
 }
 
-/// Awaits [`ensure_loaded`] and invokes a synchronous zero-argument `#[rune::split]` entrypoint
-/// that writes its initialized `T` into a caller-owned stack slot.
-///
-/// # Safety
-///
-/// `entry` must be the `#[rune::split]`-generated zero-argument entrypoint for `T`: it must treat
-/// its argument as a valid, aligned, exclusively writable `*mut T`, initialize `T` before
-/// returning, and never unwind across `extern "C"`.
-#[doc(hidden)]
 #[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[allow(unsafe_code)]
-pub async unsafe fn __call_sync_split<T>(
-    logical_name: &'static str,
-    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-) -> Result<T, SplitError> {
-    ensure_loaded(logical_name).await?;
-    let mut out = core::mem::MaybeUninit::<T>::uninit();
-    let entry = core::hint::black_box(entry);
-    // SAFETY: `ensure_loaded` returned `Ok(())`, so `entry`'s dispatch slot is populated.
-    // `out.as_mut_ptr()` is aligned and exclusively writable for `T` (including ZSTs), and the
-    // caller guarantees `entry` initializes `out` before returning without unwinding.
-    unsafe {
-        let _ = entry(out.as_mut_ptr().cast::<core::ffi::c_void>());
-        Ok(out.assume_init())
+type SyncSplitEntry = unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void;
+
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[inline(never)]
+fn poll_sync_entry(
+    load: &mut EnsureLoaded,
+    entry: &mut Option<SyncSplitEntry>,
+    cx: &mut Context<'_>,
+) -> Poll<Result<SyncSplitEntry, SplitError>> {
+    match core::task::ready!(Pin::new(load).poll(cx)) {
+        Err(err) => { *entry = None; Poll::Ready(Err(err)) }
+        Ok(()) => Poll::Ready(Ok(entry.take().expect("sync split future polled after completion"))),
     }
 }
 
-/// Awaits [`ensure_loaded`] and invokes a synchronous `#[rune::split]` entrypoint passing `args`
-/// and receiving `T` through a stack [`__SyncSplitFrame`].
-///
-/// Keeping `args` owned across the `await` ensures normal drops if loading fails or is cancelled.
+/// Concrete future returned by [`__call_sync_split`]; size and alignment do not depend on `T`.
+#[doc(hidden)]
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct __SyncSplitFuture<T> {
+    load: EnsureLoaded,
+    entry: Option<SyncSplitEntry>,
+    _marker: core::marker::PhantomData<fn() -> T>,
+}
+
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+impl<T> Future for __SyncSplitFuture<T> {
+    type Output = Result<T, SplitError>;
+    #[allow(unsafe_code)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let entry = match core::task::ready!(poll_sync_entry(&mut this.load, &mut this.entry, cx)) {
+            Ok(entry) => core::hint::black_box(entry),
+            Err(err) => return Poll::Ready(Err(err)),
+        };
+        let mut out = core::mem::MaybeUninit::<T>::uninit();
+        // SAFETY: load succeeded, `out` is aligned and exclusively writable for `T` (including
+        // ZSTs), and `entry` is taken once and promised to initialize `out` without unwinding.
+        unsafe { entry(out.as_mut_ptr().cast::<core::ffi::c_void>()); Poll::Ready(Ok(out.assume_init())) }
+    }
+}
+
+/// Concrete future returned by [`__call_sync_split_args`]; owns unpinned `args` until load settles.
+#[doc(hidden)]
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[must_use = "futures do nothing unless you `.await` or poll them"]
+pub struct __SyncSplitArgsFuture<A, T> {
+    load: EnsureLoaded,
+    entry: Option<SyncSplitEntry>,
+    args: Option<A>,
+    _marker: core::marker::PhantomData<fn() -> T>,
+}
+
+// `args` is moved out by value on poll and never structurally pinned, matching `core::future::Ready`.
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+impl<A, T> Unpin for __SyncSplitArgsFuture<A, T> {}
+
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+impl<A, T> Future for __SyncSplitArgsFuture<A, T> {
+    type Output = Result<T, SplitError>;
+    #[allow(unsafe_code)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let entry = match core::task::ready!(poll_sync_entry(&mut this.load, &mut this.entry, cx)) {
+            Ok(entry) => core::hint::black_box(entry),
+            Err(err) => { this.args = None; return Poll::Ready(Err(err)); }
+        };
+        let args = this.args.take().expect("sync split args future polled after completion");
+        let mut frame = __SyncSplitFrame::<A, T> {
+            args: core::mem::MaybeUninit::new(args),
+            out: core::mem::MaybeUninit::uninit(),
+        };
+        // SAFETY: load succeeded, `frame` is aligned and exclusively writable with initialized
+        // `args`, and `entry` is taken once and consumes `args` then writes `out` without unwinding.
+        unsafe {
+            entry(core::ptr::from_mut(&mut frame).cast::<core::ffi::c_void>());
+            Poll::Ready(Ok(frame.out.assume_init()))
+        }
+    }
+}
+
+/// Awaits chunk load and calls a zero-arg synchronous split entry writing into a stack slot.
 ///
 /// # Safety
-///
-/// `entry` must be the `#[rune::split]`-generated entrypoint for `(A, T)`: it must treat its
-/// argument as a valid, aligned, exclusively writable `*mut __SyncSplitFrame<A, T>`, move `args`
-/// out once, initialize `out` before returning, and never unwind across `extern "C"`.
+/// `entry` must be the generated zero-arg entrypoint for `T`, initializing `*mut T` without unwinding.
 #[doc(hidden)]
 #[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
 #[allow(unsafe_code)]
-pub async unsafe fn __call_sync_split_args<A, T>(
+#[inline]
+pub unsafe fn __call_sync_split<T>(
+    logical_name: &'static str,
+    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
+) -> __SyncSplitFuture<T> {
+    __SyncSplitFuture { load: EnsureLoaded::new(logical_name), entry: Some(entry), _marker: core::marker::PhantomData }
+}
+
+/// Awaits chunk load and calls a synchronous split entry via a stack [`__SyncSplitFrame`].
+///
+/// # Safety
+/// `entry` must be the generated entrypoint for `(A, T)`, moving `args` out once and writing `out` without unwinding.
+#[doc(hidden)]
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+#[allow(unsafe_code)]
+#[inline]
+pub unsafe fn __call_sync_split_args<A, T>(
     logical_name: &'static str,
     args: A,
     entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-) -> Result<T, SplitError> {
-    ensure_loaded(logical_name).await?;
-    let mut frame = __SyncSplitFrame::<A, T> {
-        args: core::mem::MaybeUninit::new(args),
-        out: core::mem::MaybeUninit::uninit(),
-    };
-    let entry = core::hint::black_box(entry);
-    // SAFETY: `ensure_loaded` returned `Ok(())`, so `entry`'s dispatch slot is populated.
-    // `ptr::from_mut(&mut frame)` is aligned and exclusively writable for `__SyncSplitFrame<A, T>`
-    // with `frame.args` initialized. The caller guarantees `entry` moves `args` out once (avoiding
-    // double-drop) and initializes `frame.out` before returning without unwinding.
-    unsafe {
-        let _ = entry(core::ptr::from_mut(&mut frame).cast::<core::ffi::c_void>());
-        Ok(frame.out.assume_init())
+) -> __SyncSplitArgsFuture<A, T> {
+    __SyncSplitArgsFuture {
+        load: EnsureLoaded::new(logical_name),
+        entry: Some(entry),
+        args: Some(args),
+        _marker: core::marker::PhantomData,
     }
 }
