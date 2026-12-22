@@ -82,6 +82,7 @@ impl Clone for ElRare {
             virtual_selection_skip_eager: self.virtual_selection_skip_eager,
             virtual_overscan: self.virtual_overscan,
             virtual_keep_mounted_up_to: self.virtual_keep_mounted_up_to,
+            virtual_initial_quiet_prefix: self.virtual_initial_quiet_prefix,
             virtual_fill: self.virtual_fill,
             virtual_row_heights: self.virtual_row_heights.clone(),
             virtual_row_heights_version: self.virtual_row_heights_version,

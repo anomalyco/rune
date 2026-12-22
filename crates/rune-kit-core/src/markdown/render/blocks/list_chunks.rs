@@ -307,6 +307,11 @@ impl Renderer<'_> {
         dirs: &bidi::Dirs,
         quote_plain_cache: &mut plain::QuotePlainCache,
     ) -> El {
+        let finish_leaf = |leaf: El, g: usize, c: usize| {
+            let e = leaf.key(chunk_key(c));
+            if g == 0 && c == 0 { e.mount_whole() } else { e }
+        };
+        root = root.child_exit(rune::Transition::none());
         let n = items.len();
         let real_n = list_real_count(n, item_maps);
         let set_size = (!(self.streaming && open_tail)).then_some(real_n);
@@ -343,7 +348,7 @@ impl Renderer<'_> {
                                 dirs,
                                 &mut sub_qpc,
                             );
-                            g_col = g_col.child(leaf.key(chunk_key(c)));
+                            g_col = g_col.child(finish_leaf(leaf, g, c));
                         }
                         debug_assert_eq!(self.next_source.get(), src_at + plan.src_n);
                         debug_assert_eq!(self.next_diff.get(), diff_at + plan.diff_n);
@@ -389,7 +394,7 @@ impl Renderer<'_> {
                             debug_assert_eq!(self.next_source.get(), src_at + plan.src_n);
                             debug_assert_eq!(self.next_diff.get(), diff_at + plan.diff_n);
                             debug_assert_eq!(self.next_task.get(), task_at + plan.task_n);
-                            leaf.key(chunk_key(c))
+                            finish_leaf(leaf, g, c)
                         });
                         self.next_source.set(src_at + plan.src_n);
                         self.next_diff.set(diff_at + plan.diff_n);
@@ -401,7 +406,7 @@ impl Renderer<'_> {
                 let leaf = self.render_list_item_range(
                     ctx, l_start..l_end, true, space, dirs, quote_plain_cache,
                 );
-                g_col = g_col.child(leaf.key(chunk_key(c)));
+                g_col = g_col.child(finish_leaf(leaf, g, c));
             }
             root = root.child(g_col);
         }

@@ -98,6 +98,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         virtual_selection_skip_eager,
         virtual_overscan,
         virtual_keep_mounted_up_to,
+        virtual_initial_quiet_prefix,
         virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
@@ -204,6 +205,7 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         virtual_keep_mounted_up_to,
         "virtual_keep_mounted_up_to"
     );
+    cmp_eq!(a.virtual_initial_quiet_prefix, virtual_initial_quiet_prefix, "virtual_initial_quiet_prefix");
     cmp_eq!(a.virtual_fill, virtual_fill, "virtual_fill");
     cmp_opt_presence!(a.virtual_row_heights, virtual_row_heights, "virtual_row_heights");
     cmp_opt_eq!(

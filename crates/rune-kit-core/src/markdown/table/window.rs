@@ -4,6 +4,7 @@
 
 use super::measure::SAMPLE_ROW_THRESHOLD;
 use super::super::render::Flow;
+use super::super::render::window_math::{WindowMathScope, table_has_math};
 use super::*;
 
 /// Minimum body-row count before [`Markdown::windowed`] virtualizes a GFM table's body rows
@@ -455,6 +456,7 @@ struct WindowedTable {
     tail_para_closed: bool,
     settled_greedy_tail: bool,
     card: bool,
+    math: WindowMathScope,
 }
 
 impl WindowedTable {
@@ -468,6 +470,7 @@ impl WindowedTable {
         geom: &Geometry,
         top_level: bool,
         card: bool,
+        math: WindowMathScope,
     ) -> Self {
         let block_idx = r.current_top_block.get();
         let slot_key = (rune::current_runtime_id() != 0).then(|| {
@@ -503,6 +506,7 @@ impl WindowedTable {
             tail_para_closed: r.tail_para_closed,
             settled_greedy_tail: r.settled_greedy_tail,
             card,
+            math,
         }
     }
 
@@ -587,7 +591,7 @@ impl WindowedTable {
             return el().w_full();
         };
         let r = self.renderer();
-        memo::with_renderer(&r, || {
+        self.math.run(|| memo::with_renderer(&r, || {
             let outline_clipped =
                 !self.card && self.geom.ring.is_some() && r.s.table_frame.is_none() && self.geom.fixed.is_none();
             let row = r
@@ -609,7 +613,7 @@ impl WindowedTable {
             } else {
                 col().w_full().child(r.table_rule(Some(i), false)).child(row)
             }
-        })
+        }))
     }
 
     /// Plain-text copy across unmounted table body rows (`sr < er`) without building intermediate
@@ -705,8 +709,9 @@ impl Renderer<'_> {
         let body_font = self.body_font();
         let uniform_est = (body_font.line_px() + 2.0 * self.s.table_pad[1] + if card { 1.0 } else { 0.5 }).max(1.0);
         let table_block_idx = self.current_top_block.get();
-        let snap = Rc::new(WindowedTable::new(self, t, pre_block, pre, row_maps, geom, top_level, card));
-        let prefix_ver = (self.doc_id, table_block_idx, card, snap.table.prefix_epoch);
+        let (math_scope, math_ver) = WindowMathScope::capture(table_has_math(t, pre_block));
+        let snap = Rc::new(WindowedTable::new(self, t, pre_block, pre, row_maps, geom, top_level, card, math_scope));
+        let prefix_ver = (self.doc_id, table_block_idx, card, snap.table.prefix_epoch, math_ver);
         let geom_est_ver = snap.estimates_version();
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);
@@ -733,6 +738,7 @@ impl Renderer<'_> {
             .virtual_rows_version(prefix_ver)
             .virtual_rows_prefix_version(prefix_ver)
             .virtual_rows_append_only()
+            .virtual_initial_quiet_prefix(if self.streaming { WINDOW_TABLE_MIN_ROWS.min(row_count) } else { 0 })
             .virtual_row_estimates_erased(move |_, i| est_snap.estimate_row(i))
             .virtual_row_estimates_version(geom_est_ver);
         if self.selectable {
@@ -818,6 +824,7 @@ mod tests {
             tail_para_closed: false,
             settled_greedy_tail: false,
             card,
+            math: WindowMathScope::default(),
         }
     }
 

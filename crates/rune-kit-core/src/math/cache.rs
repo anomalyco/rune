@@ -782,6 +782,21 @@ impl Rows {
         self.count += 1;
     }
 
+    /// Merges sorted, deduplicated `waiting` sources onto row `(runtime_id, key)` without
+    /// discarding earlier entries from the same frame, keeping the earliest finish count per source.
+    pub(super) fn extend_waiting(&mut self, runtime_id: u64, key: &str, mut waiting: Vec<(MathSrcKey, u64)>) {
+        if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
+            if row.waiting.is_empty() { row.waiting = waiting; } else {
+                row.waiting.append(&mut waiting);
+                rune_core::sort::small_sort_unstable_by(&mut row.waiting, |a, b| a < b);
+                row.waiting.dedup_by(|a, b| a.0 == b.0);
+            }
+            self.order.touch(row.slot);
+            return;
+        }
+        self.set_waiting(runtime_id, key, waiting);
+    }
+
     /// Row `(runtime_id, key)`'s version, moved when `advance` says a source it waits on finished.
     /// A row still waiting counts as used, so it isn't dropped before the finish it waits for.
     pub(super) fn version(

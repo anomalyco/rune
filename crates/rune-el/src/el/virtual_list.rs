@@ -166,6 +166,10 @@ pub enum VirtualFill {
     #[doc(hidden)] pub last_scroll_vel: f32,
     /// Opt-in item count cap (`El::virtual_keep_mounted_up_to`); `0` disables keep-mounted.
     #[doc(hidden)] pub keep_mounted_up_to: u32,
+    /// Leading row count that mounts quietly on the list's initial non-empty commit (`0` disables).
+    #[doc(hidden)] pub initial_quiet_prefix: u32,
+    /// Commit when `keys` transitioned from empty to non-empty with `initial_quiet_prefix > 0`.
+    #[doc(hidden)] pub initial_quiet_commit: Option<u64>,
     /// Offscreen overscan fill policy (`El::virtual_fill`); defaults to [`VirtualFill::Budgeted`].
     #[doc(hidden)] pub fill_mode: VirtualFill,
     /// App-supplied accessibility set position callback (`El::virtual_row_set_pos`), invoked
@@ -429,7 +433,10 @@ impl VirtualList {
     /// replaces leave with their exits. Rows mounting with their transition are noted in
     /// `entering`, and the runtime lands the ones that drew out of view, so only what shows fades.
     pub fn mounts_quietly(&mut self, i: usize, commit: u64) -> bool {
-        let quiet = self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i]));
+        let initial_quiet =
+            i < self.initial_quiet_prefix as usize && self.initial_quiet_commit == Some(commit);
+        let quiet = initial_quiet
+            || (self.born[i] < commit && !(self.replaced_view() && !self.shown.contains(&self.keys[i])));
         if !quiet { self.entering.insert(self.keys[i].clone()); }
         quiet
     }

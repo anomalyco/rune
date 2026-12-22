@@ -280,6 +280,7 @@ impl Measurement<'_> {
             v.set_scroll_vel(scroll_vel);
         }
         let keep_changed = v.set_keep_mounted_up_to(el.cold.virtual_keep_mounted_up_to);
+        v.initial_quiet_prefix = el.cold.virtual_initial_quiet_prefix;
         let fill_changed = v.set_fill_mode(el.cold.virtual_fill);
         let sticky_changed = v.set_sticky_headers(el.cold.virtual_sticky_headers.clone());
         v.set_visible_inset(el.cold.virtual_visible_inset);

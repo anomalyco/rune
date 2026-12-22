@@ -402,6 +402,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         virtual_selection_skip_eager,
         virtual_overscan,
         virtual_keep_mounted_up_to,
+        virtual_initial_quiet_prefix,
         virtual_fill,
         virtual_row_heights,
         virtual_row_heights_version,
@@ -487,6 +488,7 @@ fn same_el_rare(a: &crate::el::ElRare, b: &crate::el::ElRare, expanded_virtual_r
         && a.virtual_selection_skip_eager == *virtual_selection_skip_eager
         && a.virtual_overscan == *virtual_overscan
         && a.virtual_keep_mounted_up_to == *virtual_keep_mounted_up_to
+        && a.virtual_initial_quiet_prefix == *virtual_initial_quiet_prefix
         && a.virtual_fill == *virtual_fill
         && match (&a.virtual_row_heights, virtual_row_heights) {
             (Some(x), Some(y)) => x.ptr_eq(y),

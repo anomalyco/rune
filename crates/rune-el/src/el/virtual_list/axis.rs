@@ -642,6 +642,10 @@ impl super::VirtualList {
     /// (born strictly before `commit` and not in a view-replacing filter commit).
     #[inline]
     #[doc(hidden)] pub fn has_quiet_mounts_at(&self, commit: u64) -> bool {
+        if self.initial_quiet_commit == Some(commit) {
+            let q = self.initial_quiet_prefix as usize;
+            return self.mounted_indices().all(|i| i < q);
+        }
         !self.replaced_view() && self.max_mounted_born().is_none_or(|b| b < commit)
     }
 

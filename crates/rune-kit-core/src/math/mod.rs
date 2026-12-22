@@ -23,6 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rune::{Color, Direction, El, Pixels, Waker, col, el};
 
 mod cache;
+mod collect;
 mod raster;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod raster_web;
@@ -45,7 +46,11 @@ mod cache_tests;
 #[cfg(test)]
 mod inline_tests;
 
-use cache::{CacheEntry, MathCache, Rows, Waiting};
+use cache::{CacheEntry, MathCache, Waiting};
+#[cfg(test)]
+use collect::COLLECTING;
+use collect::rows_slot;
+pub(crate) use collect::{current_key as current_collect_key, with_deferred as with_deferred_collect};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use sandbox::MAX_INPUT_BYTES;
@@ -377,61 +382,15 @@ impl Drop for Client {
 
 type PendingMath = Vec<(MathSrcKey, u64)>;
 
-rune_core::tls::thread_local! {
-    // Scoped synchronous build stack popped on `Drop` by `CollectGuard`; never persists past `collect`.
-    static COLLECTING: std::cell::RefCell<Vec<PendingMath>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-fn rows_slot() -> std::rc::Rc<std::cell::RefCell<Rows>> {
-    rune::runtime_slot(Rows::default, None)
-}
-
-struct CollectGuard {
-    active: bool,
-}
-
-impl CollectGuard {
-    fn push() -> Self {
-        COLLECTING.with_borrow_mut(|stack| stack.push(Vec::new()));
-        Self { active: true }
-    }
-
-    fn finish(mut self) -> PendingMath {
-        self.active = false;
-        COLLECTING.with_borrow_mut(|stack| stack.pop()).unwrap_or_default()
-    }
-}
-
-impl Drop for CollectGuard {
-    fn drop(&mut self) {
-        if self.active {
-            COLLECTING
-                .try_with(|cell| {
-                    if let Ok(mut stack) = cell.try_borrow_mut() {
-                        stack.pop();
-                    }
-                })
-                .ok();
-        }
-    }
-}
-
 /// Builds `f` (a row of a host's own memo, under its `key`), noting which display math it drew
 /// that is still rendering, for [`version`].
 pub fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
-    let runtime_id = rune::current_runtime_id();
-    let guard = CollectGuard::push();
-    let out = f();
-    let mut waiting = guard.finish();
-    rune_core::sort::small_sort_unstable_by(&mut waiting, |a, b| a < b);
-    waiting.dedup_by(|a, b| a.0 == b.0);
-    COLLECTING.with_borrow_mut(|stack| {
-        if let Some(outer) = stack.last_mut() {
-            outer.extend_from_slice(&waiting);
-        }
-    });
-    rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);
-    out
+    collect::collect(key, f)
+}
+
+/// Global math-readiness version for windowed callers running outside any [`collect`] scope.
+pub(crate) fn generation() -> u64 {
+    combine_version(GENERATION.load(Ordering::Acquire), BASE_URL_EPOCH.load(Ordering::Acquire))
 }
 
 #[inline]
@@ -718,12 +677,7 @@ fn poll_or_enqueue_styled(source: &str, display: bool, body_pt: f32, ink: Color,
         }
     };
     if matches!(status, MathStatus::Pending) {
-        COLLECTING.with_borrow_mut(|stack| {
-            if let Some(top) = stack.last_mut() {
-                let src = pending_src.unwrap_or_else(|| Arc::from(trimmed));
-                top.push((MathSrcKey { src, display }, seen));
-            }
-        });
+        collect::note_pending(pending_src, trimmed, display, seen);
     }
     status
 }
