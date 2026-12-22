@@ -36,10 +36,8 @@ fn run_classify_scratch_tests() {
     assert!(scratch_stats().is_none());
 
     // Empty returns never park an empty scratch struct.
-    let ef = take_dirty_found();
-    return_dirty_found(ef);
-    let ep = take_dirty_paragraphs(0);
-    return_dirty_paragraphs(ep);
+    drop(take_dirty_found());
+    drop(take_dirty_paragraphs(0));
     with_shared_maps(|nm, om| { assert!(nm.is_empty() && om.is_empty()); });
     assert!(scratch_stats().is_none());
 
@@ -48,11 +46,11 @@ fn run_classify_scratch_tests() {
     let mut found = take_dirty_found();
     found.reserve(MAX_DIRTY_SCRATCH_CAP + 128);
     found.push((0, 3, Flow::Ltr, 1, Vec::new().into_boxed_slice(), None));
-    return_dirty_found(found);
+    drop(found);
 
     let mut paras = take_dirty_paragraphs(MAX_DIRTY_SCRATCH_CAP + 128);
     paras.push(waiting(3, &empty_bp));
-    return_dirty_paragraphs(paras);
+    drop(paras);
 
     let st = scratch_stats().expect("parked dirty vecs");
     assert_eq!(st[0].0, 0);
@@ -138,21 +136,64 @@ fn run_classify_scratch_tests() {
     let saved_first = std::mem::replace(&mut new_mid[0], shaped(6, &Rc::new(crate::BrokenParagraph::default()), true));
     assert_eq!(mid_shaped_cost_delta(&old_mid, &new_mid, out_addr), (0, 0, 0, 0, true));
     new_mid[0] = saved_first;
-    return_dirty_found(held_found);
-    return_dirty_paragraphs(held_paras);
+    drop(held_found);
+    drop(held_paras);
 
-    // Stale epoch drops in-flight returns without repopulating the slot.
-    run_thread_rest_hooks();
-    let mut stale_f = take_dirty_found();
-    stale_f.reserve(32);
-    run_thread_rest_hooks();
-    return_dirty_found(stale_f);
-    assert!(scratch_stats().is_none());
+    // Interleaved per-checkout epochs across rest and trim for both `dirty_found` and
+    // `dirty_paragraphs`: stale A is always dropped and fresh B always parks in either order.
+    for hook in [run_thread_rest_hooks as fn(), run_thread_trim_hooks as fn()] {
+        run_thread_rest_hooks();
+        let mut a = take_dirty_found(); a.reserve(40);
+        hook();
+        let mut b = take_dirty_found(); b.reserve(80);
+        let (ptr_b, cap_b) = (b.as_ptr(), b.capacity());
+        drop(a);
+        assert!(scratch_stats().is_none(), "stale dirty_found A must not park");
+        drop(b);
+        assert_eq!(scratch_stats().expect("fresh dirty_found B parks")[0], (0, cap_b));
+        let reused = take_dirty_found();
+        assert_eq!(reused.as_ptr(), ptr_b);
+        drop(reused);
 
-    let stale_p = take_dirty_paragraphs(32);
-    run_thread_trim_hooks();
-    return_dirty_paragraphs(stale_p);
-    assert!(scratch_stats().is_none());
+        run_thread_rest_hooks();
+        let mut a = take_dirty_found(); a.reserve(40);
+        hook();
+        let mut b = take_dirty_found(); b.reserve(80);
+        let (ptr_b, cap_b) = (b.as_ptr(), b.capacity());
+        drop(b);
+        assert_eq!(scratch_stats().expect("fresh dirty_found B parks first")[0], (0, cap_b));
+        drop(a);
+        assert_eq!(scratch_stats().expect("stale dirty_found A must not replace B")[0], (0, cap_b));
+        let reused = take_dirty_found();
+        assert_eq!(reused.as_ptr(), ptr_b);
+        drop(reused);
+
+        run_thread_rest_hooks();
+        let a = take_dirty_paragraphs(40);
+        hook();
+        let b = take_dirty_paragraphs(80);
+        let (ptr_b, cap_b) = (b.as_ptr(), b.capacity());
+        drop(a);
+        assert!(scratch_stats().is_none(), "stale dirty_paragraphs A must not park");
+        drop(b);
+        assert_eq!(scratch_stats().expect("fresh dirty_paragraphs B parks")[1], (0, cap_b));
+        let reused = take_dirty_paragraphs(80);
+        assert_eq!(reused.as_ptr(), ptr_b);
+        drop(reused);
+
+        run_thread_rest_hooks();
+        let a = take_dirty_paragraphs(40);
+        hook();
+        let b = take_dirty_paragraphs(80);
+        let (ptr_b, cap_b) = (b.as_ptr(), b.capacity());
+        drop(b);
+        assert_eq!(scratch_stats().expect("fresh dirty_paragraphs B parks first")[1], (0, cap_b));
+        drop(a);
+        assert_eq!(scratch_stats().expect("stale dirty_paragraphs A must not replace B")[1], (0, cap_b));
+        let reused = take_dirty_paragraphs(80);
+        assert_eq!(reused.as_ptr(), ptr_b);
+        drop(reused);
+    }
 
     with_shared_maps(|nm, om| {
         nm.insert(1, (1, 1, 1));
@@ -187,7 +228,22 @@ fn run_classify_scratch_tests() {
             });
         }));
         assert!(res.is_err());
-        assert!(scratch_stats().is_none(), "unwind must discard scratch");
+        assert!(scratch_stats().is_none(), "unwind must discard shared maps");
+
+        let res_f = catch_unwind(AssertUnwindSafe(|| {
+            let mut g = take_dirty_found();
+            g.reserve(48);
+            panic!("dirty_found unwind");
+        }));
+        assert!(res_f.is_err());
+        assert!(scratch_stats().is_none(), "unwind must discard dirty_found");
+
+        let res_p = catch_unwind(AssertUnwindSafe(|| {
+            let _g = take_dirty_paragraphs(48);
+            panic!("dirty_paragraphs unwind");
+        }));
+        assert!(res_p.is_err());
+        assert!(scratch_stats().is_none(), "unwind must discard dirty_paragraphs");
     }
     run_thread_rest_hooks();
     assert!(scratch_stats().is_none());

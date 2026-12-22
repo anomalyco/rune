@@ -5,6 +5,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::hash::Hash;
+use std::ops::{Deref, DerefMut};
 use rune_core::fx::FxHashMap;
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use super::super::*;
@@ -54,8 +55,6 @@ rune_core::tls::thread_local! {
     static SPLICE_CLASSIFY_SCRATCH: RefCell<Option<SpliceClassifyScratch>> = const { RefCell::new(None) };
     static SPLICE_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
     static SPLICE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
-    static FOUND_TAKE_EPOCH: Cell<u64> = const { Cell::new(0) };
-    static PARAS_TAKE_EPOCH: Cell<u64> = const { Cell::new(0) };
 }
 
 fn take_splice_slot() -> Option<SpliceClassifyScratch> {
@@ -139,28 +138,39 @@ fn with_shared_maps<R>(f: impl FnOnce(&mut NewSharedMap, &mut OldSharedMap) -> R
     out
 }
 
-pub(super) fn take_dirty_found() -> Vec<Found> {
-    ensure_splice_hooks_registered();
-    if let Ok(e) = SPLICE_REST_EPOCH.try_with(Cell::get) { FOUND_TAKE_EPOCH.try_with(|c| c.set(e)).ok(); }
-    let mut v = take_splice_field(|s| &mut s.dirty_found); v.clear(); v
+pub(super) struct DirtyVecGuard<T> {
+    vec: Vec<T>,
+    epoch: u64,
+    pick: fn(&mut SpliceClassifyScratch) -> &mut Vec<T>,
 }
-pub(super) fn return_dirty_found(mut v: Vec<Found>) {
-    if std::thread::panicking() || !clear_and_cap_vec(&mut v, MAX_DIRTY_SCRATCH_CAP) { return; }
-    ensure_splice_hooks_registered();
-    if let Ok(e) = FOUND_TAKE_EPOCH.try_with(Cell::get) { park_splice_field(v, e, |b| b.capacity() == 0, |s| &mut s.dirty_found); }
+impl<T> Deref for DirtyVecGuard<T> {
+    type Target = Vec<T>;
+    #[inline] fn deref(&self) -> &Vec<T> { &self.vec }
 }
-pub(super) fn take_dirty_paragraphs(min_cap: usize) -> Vec<Paragraph> {
-    ensure_splice_hooks_registered();
-    if let Ok(e) = SPLICE_REST_EPOCH.try_with(Cell::get) { PARAS_TAKE_EPOCH.try_with(|c| c.set(e)).ok(); }
-    let mut v = take_splice_field(|s| &mut s.dirty_paragraphs); v.clear();
-    if v.capacity() < min_cap { v.reserve(min_cap); }
-    v
+impl<T> DerefMut for DirtyVecGuard<T> {
+    #[inline] fn deref_mut(&mut self) -> &mut Vec<T> { &mut self.vec }
 }
-pub(super) fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
-    if std::thread::panicking() || !clear_and_cap_vec(&mut v, MAX_DIRTY_SCRATCH_CAP) { return; }
-    ensure_splice_hooks_registered();
-    if let Ok(e) = PARAS_TAKE_EPOCH.try_with(Cell::get) { park_splice_field(v, e, |b| b.capacity() == 0, |s| &mut s.dirty_paragraphs); }
+impl<T> Drop for DirtyVecGuard<T> {
+    fn drop(&mut self) {
+        if std::thread::panicking() { return; }
+        let stale = self.epoch.wrapping_add(1);
+        if SPLICE_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.epoch { return; }
+        let mut vec = std::mem::take(&mut self.vec);
+        if clear_and_cap_vec(&mut vec, MAX_DIRTY_SCRATCH_CAP) {
+            park_splice_field(vec, self.epoch, |b| b.capacity() == 0, self.pick);
+        }
+    }
 }
+fn take_dirty_vec<T>(min_cap: usize, pick: fn(&mut SpliceClassifyScratch) -> &mut Vec<T>) -> DirtyVecGuard<T> {
+    ensure_splice_hooks_registered();
+    let epoch = SPLICE_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut vec = take_splice_field(pick);
+    vec.clear();
+    if vec.capacity() < min_cap { vec.reserve(min_cap); }
+    DirtyVecGuard { vec, epoch, pick }
+}
+pub(super) fn take_dirty_found() -> DirtyVecGuard<Found> { take_dirty_vec(0, |s| &mut s.dirty_found) }
+pub(super) fn take_dirty_paragraphs(min_cap: usize) -> DirtyVecGuard<Paragraph> { take_dirty_vec(min_cap, |s| &mut s.dirty_paragraphs) }
 
 const OUTSIDE_NEAR_PROBE: usize = 64;
 const OUTSIDE_EXACT_SCAN_MAX: usize = 512;

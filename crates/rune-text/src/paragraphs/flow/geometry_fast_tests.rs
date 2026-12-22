@@ -110,10 +110,7 @@ fn run_flow_geom_tests() {
     let cl = ColumnLayout::build(Rc::clone(&bp), TextColumns::new(2, 16.0), 1.0, Some(300.0), None);
     assert_flow_parity(TextFlow::Columns(&cl), &[(0, 0), (10, 2), (0, prose.len())]);
 
-    let tight_doc = "First overlapping line
-
-Second overlapping line
-Third line here";
+    let tight_doc = "First overlapping line\n\nSecond overlapping line\nThird line here";
     let tight_spec = TextInput {
         by_paragraph: true, dir: TextDir::Plaintext(Some(Flow::Ltr)),
         ..TextInput::plain(tight_doc, &[], TextStyle::new(16.0, 400.0).lh(12.0))
@@ -125,8 +122,7 @@ Third line here";
 
     let mut waiting_doc = String::new();
     for i in 0..80usize {
-        if i > 0 { waiting_doc.push('
-'); }
+        if i > 0 { waiting_doc.push('\n'); }
         waiting_doc.push_str(&format!("line {i:02} sample text"));
     }
     let wait_spec = TextInput {
