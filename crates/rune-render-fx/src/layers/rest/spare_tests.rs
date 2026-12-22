@@ -466,6 +466,7 @@ fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_ca
     for desktop_apple in [
         info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4"),
         info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple M1"),
     ] {
         let p = SparePolicy::for_adapter_info_for_target(&desktop_apple, false);
         assert_eq!(p, SparePolicy::APPLE_SILICON);
@@ -474,6 +475,23 @@ fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_ca
         assert_eq!(p.max_bytes_for_bpp(8), 8 * 1024 * 1024);
         assert_eq!(p.trim_grace_frames, SPARE_TRIM_GRACE_FRAMES);
         assert_eq!(p.excess_trim_grace_frames, Some(APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES));
+    }
+    for non_hw_apple in [
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple Paravirtual device"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::DiscreteGpu, 0, "Apple Paravirtual device"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0x106B, "Apple Paravirtual device GPU"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::VirtualGpu, 0x106B, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::VirtualGpu, 0, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::Cpu, 0x106B, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::Cpu, 0, "Apple Software"),
+    ] {
+        assert_eq!(
+            SparePolicy::for_adapter_info_for_target(&non_hw_apple, false),
+            SparePolicy::STANDARD,
+            "virtual/CPU/paravirtual Apple Metal adapter must stay on STANDARD: {} ({:?})",
+            non_hw_apple.name,
+            non_hw_apple.device_type,
+        );
     }
     for intel_metal in [
         info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, rune_gpu::present_policy::INTEL_VENDOR_ID, "Intel(R) Iris(TM) Plus Graphics 655"),

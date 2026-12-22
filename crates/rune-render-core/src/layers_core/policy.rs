@@ -233,7 +233,21 @@ impl SparePolicy {
                         .get(..5)
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"apple"))));
         if is_apple_metal {
-            return Self::APPLE_SILICON;
+            const PARAVIRTUAL: &[u8] = b"paravirtual";
+            let is_hardware = matches!(
+                info.device_type,
+                rune_gpu::DeviceType::IntegratedGpu | rune_gpu::DeviceType::DiscreteGpu
+            );
+            let is_paravirtual = info
+                .name
+                .as_bytes()
+                .windows(PARAVIRTUAL.len())
+                .any(|w| w.eq_ignore_ascii_case(PARAVIRTUAL));
+            return if is_hardware && !is_paravirtual {
+                Self::APPLE_SILICON
+            } else {
+                Self::STANDARD
+            };
         }
         Self::for_device_type(info.device_type)
     }

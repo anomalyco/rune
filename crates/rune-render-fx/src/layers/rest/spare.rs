@@ -327,15 +327,15 @@ impl LayersRestSpareFxExt for crate::Renderer {
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
     fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
+        if self.layers.fx.layers_ref().is_none_or(|fx| fx.spare.is_empty()) {
+            return false;
+        }
         let policy = self.layers.spare_policy;
         let format = self.layer_format();
         let Some(fx) = self.layers.fx.layers_mut() else {
             return false;
         };
         let stamp = fx.frame_stamp;
-        if fx.spare.is_empty() {
-            return false;
-        }
         let sweep_due = (stamp & 15) == 0;
         let mut evicted = if sweep_due {
             fx.expire_aged_spares(stamp, policy.trim_grace_frames)
