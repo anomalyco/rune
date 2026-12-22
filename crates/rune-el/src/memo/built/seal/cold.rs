@@ -383,7 +383,7 @@ pub(super) fn push_seal_portal_descendants<'a>(
     child_ctx: SealCtx,
     total_flags: &mut SealFlags,
     deferred_handlers: Option<DeferredHandlers>,
-    work: &mut Vec<SealWork<'a>>,
+    work: &mut super::SealWorkStack<'a>,
 ) {
     // LIFO order runs `p.portals` -> `FinishPortal` -> deferred host `handlers` -> `el.children`,
     // matching the original recursive `seal_memo_el` order for `closure_seen` deduplication while
