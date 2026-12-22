@@ -806,9 +806,14 @@ fn shader_consts_and_clip_radii_invariants() {
     assert_eq!(sc::IMAGE_WRAP_MIRROR, 4);
 
     // `variant::LCD_MEAN_EPSILON` matches the threshold literal in `variant::DUAL_ENTRY`.
-    let eps_start = variant::DUAL_ENTRY.find("mean < ").expect("DUAL_ENTRY mean threshold") + "mean < ".len();
-    let eps_end = eps_start + variant::DUAL_ENTRY[eps_start..].find(')').expect("DUAL_ENTRY threshold paren");
-    let dual_eps: f32 = variant::DUAL_ENTRY[eps_start..eps_end].trim().parse().expect("parse DUAL_ENTRY epsilon");
+    let eps_str = variant::DUAL_ENTRY
+        .split("mean")
+        .skip(1)
+        .find_map(|rest| rest.trim_start().strip_prefix('<'))
+        .and_then(|rest| rest.split_once(')'))
+        .expect("DUAL_ENTRY mean threshold")
+        .0;
+    let dual_eps: f32 = eps_str.trim().parse().expect("parse DUAL_ENTRY epsilon");
     assert_eq!(dual_eps.to_bits(), variant::LCD_MEAN_EPSILON.to_bits());
 
     // `pack_clip_radii` / `unpack_clip_radii` agree on fine, coarse, uniform and continuous corners.

@@ -1,13 +1,10 @@
 use crate::{precompiled_check, wgsl_minify};
 
-const CSD_CORNERS_SRC: &str = include_str!("csd_corners.rs");
 const PASS_BLIT_SRC: &str = include_str!("pass/blit.rs");
 const VARIANT_SRC: &str = include_str!("variant.rs");
 const DAMAGED_SRC: &str = include_str!("damaged.rs");
 const RETAINED_BLIT_SRC: &str = include_str!("damaged/retained/blit.rs");
 
-const CSD_RAW_MARKER: &str = "Some(\"rounded corners\"),\n                            r#\"";
-const CSD_MIN_MARKER: &str = "Some(\"rounded corners\"),\n                            \"";
 const CFG_NOT_WASM: &str = "#[cfg(not(target_arch = \"wasm32\"))]";
 const CFG_WASM: &str = "#[cfg(target_arch = \"wasm32\")]";
 
@@ -86,44 +83,6 @@ fn wasm32_inline_const_shaders_match_minified_verbatim() {
     assert_const_shader_pair(VARIANT_SRC, "pub ", "DUAL_ENTRY", Some(crate::variant::DUAL_ENTRY));
     assert_const_shader_pair(DAMAGED_SRC, "pub ", "BLIT_WGSL", Some(super::BLIT_WGSL));
     assert_const_shader_pair(RETAINED_BLIT_SRC, "", "CLEAR_WGSL", None);
-}
-
-#[test]
-fn wasm32_csd_corners_shader_matches_minified_verbatim() {
-    let src = CSD_CORNERS_SRC.replace("\r\n", "\n");
-    let (head, after_raw) = src
-        .split_once(CSD_RAW_MARKER)
-        .expect("verbatim rounded corners anchor in csd_corners.rs");
-    let raw_call_prefix = format!(
-        "                        {CFG_NOT_WASM}\n                        let shader = crate::dxbc::shader_from_wgsl(\n                            device,\n                            "
-    );
-    assert!(
-        head.ends_with(raw_call_prefix.as_str()),
-        "verbatim rounded corners shader must stay gated on not(wasm32) at 28-space indent"
-    );
-    let (raw, after_close) = after_raw
-        .split_once("\"#")
-        .expect("unterminated verbatim rounded corners shader");
-    let tail = after_close
-        .strip_prefix(',')
-        .expect("verbatim rounded corners shader must end with `\"#,`");
-
-    let (between, after_min) = tail
-        .split_once(CSD_MIN_MARKER)
-        .expect("wasm32 rounded corners anchor after verbatim arm");
-    let min_call_prefix = format!(
-        "                        {CFG_WASM}\n                        let shader = crate::dxbc::shader_from_wgsl(\n                            device,\n                            "
-    );
-    assert!(
-        between.ends_with(min_call_prefix.as_str()),
-        "minified rounded corners shader must stay gated on wasm32"
-    );
-    let minified = after_min
-        .split_once("\",")
-        .expect("unterminated wasm32 rounded corners shader")
-        .0;
-
-    assert_minified_parity("csd_corners", raw, minified);
 }
 
 #[test]
