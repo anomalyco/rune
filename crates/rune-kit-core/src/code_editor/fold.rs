@@ -40,15 +40,8 @@ pub(super) fn resolve_line_starts(source: &str, explicit: Option<&[usize]>) -> V
         .collect()
 }
 
-/// Returns the byte offset marking the end of `line`'s content in `source` (excluding its
-/// trailing `"\r\n"` or `"\n"`).
-pub(super) fn line_content_end(source: &str, starts: &[usize], line: usize) -> usize {
-    if starts.is_empty() {
-        return 0;
-    }
-    let idx = line.min(starts.len() - 1);
-    let start = starts[idx].min(source.len());
-    let raw_end = if idx + 1 < starts.len() { starts[idx + 1].min(source.len()) } else { source.len() };
+#[inline]
+fn strip_line_ending(source: &str, start: usize, raw_end: usize) -> usize {
     let bytes = source.as_bytes();
     let mut end = raw_end;
     if end > start && bytes[end - 1] == b'\n' {
@@ -58,6 +51,18 @@ pub(super) fn line_content_end(source: &str, starts: &[usize], line: usize) -> u
         }
     }
     source.floor_char_boundary(end)
+}
+
+/// Returns the byte offset marking the end of `line`'s content in `source` (excluding its
+/// trailing `"\r\n"` or `"\n"`).
+pub(super) fn line_content_end(source: &str, starts: &[usize], line: usize) -> usize {
+    if starts.is_empty() {
+        return 0;
+    }
+    let idx = line.min(starts.len() - 1);
+    let start = starts[idx].min(source.len());
+    let raw_end = if idx + 1 < starts.len() { starts[idx + 1].min(source.len()) } else { source.len() };
+    strip_line_ending(source, start, raw_end)
 }
 
 /// A collapsible range of 0-based logical lines within a [`CodeView`](super::CodeView) or
@@ -351,6 +356,64 @@ impl FoldMap {
         out
     }
 
+    /// Projects visible 0-based line starts into `out` in one `O(V + F)` pass, matching
+    /// `resolve_line_starts`, `Self::visible_source_lines`, and `FoldByteMap::source_to_display_byte`.
+    pub(super) fn project_visible_line_starts_into(
+        &self,
+        source: &str,
+        line_starts: &[usize],
+        byte_map: Option<&FoldByteMap>,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        let vis_len = self.visible_line_count();
+        if vis_len == 0 { return; }
+        let owned_starts;
+        let raw = if line_starts.is_empty() { owned_starts = source_line_starts(source); owned_starts.as_slice() } else { line_starts };
+        out.reserve(vis_len);
+        let (base, max_line, source_len) = (raw[0], raw.len() - 1, source.len());
+        let clamp = |off: usize| source.floor_char_boundary(off.saturating_sub(base).min(source_len));
+        let step = |raw_max: &mut usize, idx: usize| match raw.get(idx) {
+            Some(&off) => { *raw_max = (*raw_max).max(off); clamp(*raw_max) }
+            None => source_len,
+        };
+        let (mut raw_max, mut prev_vis, mut hidden_idx, mut span_idx, mut inline_hidden, mut line) =
+            (base, 0usize, 0usize, 0usize, 0usize, 0usize);
+        while line < self.line_count {
+            let next_hidden = self.hidden.get(hidden_idx).filter(|h| h.start < self.line_count);
+            let run_end = next_hidden.map_or(self.line_count, |h| h.start);
+            while line < run_end {
+                prev_vis = step(&mut raw_max, line);
+                out.push(match byte_map {
+                    Some(bm) => bm.map_monotonic(prev_vis, &mut span_idx),
+                    None => prev_vis.saturating_sub(inline_hidden),
+                });
+                line += 1;
+            }
+            let Some(h) = next_hidden else { break };
+            hidden_idx += 1;
+            if byte_map.is_none() && source_len > 0 && h.start > 0 && h.start <= max_line {
+                let h_end_incl = (h.end - 1).min(max_line);
+                if h_end_incl >= h.start {
+                    let h_start_byte = step(&mut raw_max, h.start);
+                    let source_start = strip_line_ending(source, prev_vis, h_start_byte);
+                    let h_end_byte = if h_end_incl > h.start {
+                        raw_max = raw[(h.start + 1)..=h_end_incl].iter().copied().fold(raw_max, usize::max);
+                        clamp(raw_max)
+                    } else {
+                        h_start_byte
+                    };
+                    let next_byte = step(&mut raw_max, h_end_incl + 1);
+                    let source_end = strip_line_ending(source, h_end_byte, next_byte);
+                    inline_hidden += source_end.saturating_sub(source_start);
+                }
+            } else if h.start < raw.len() {
+                raw_max = raw[h.start..h.end.min(raw.len())].iter().copied().fold(raw_max, usize::max);
+            }
+            line = h.end;
+        }
+    }
+
     /// Computes canonical sorted, disjoint UTF-8 byte ranges to pass to
     /// [`El::conceal`](rune::El::conceal) so every collapsed body line—including the line break
     /// preceding each hidden span—takes zero height without leaving a phantom trailing blank line.
@@ -639,12 +702,20 @@ impl FoldByteMap {
             return clamped;
         }
         let idx = self.spans.partition_point(|s| s.source_end <= clamped);
+        self.map_at_span(clamped, idx)
+    }
+
+    #[inline]
+    fn map_monotonic(&self, source_byte: usize, span_idx: &mut usize) -> usize {
+        let clamped = source_byte.min(self.source_len);
+        while self.spans.get(*span_idx).is_some_and(|s| s.source_end <= clamped) { *span_idx += 1; }
+        self.map_at_span(clamped, *span_idx)
+    }
+
+    #[inline]
+    fn map_at_span(&self, clamped: usize, idx: usize) -> usize {
         let hidden_before = if idx == 0 { 0 } else { self.spans[idx - 1].hidden_after };
-        if let Some(span) = self.spans.get(idx)
-            && clamped > span.source_start
-        {
-            return span.display_start();
-        }
+        if let Some(span) = self.spans.get(idx) && clamped > span.source_start { return span.display_start(); }
         clamped.saturating_sub(hidden_before)
     }
 

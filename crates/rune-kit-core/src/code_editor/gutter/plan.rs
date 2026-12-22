@@ -1,9 +1,13 @@
 mod cache;
 mod numbers;
 #[cfg(test)]
+#[path = "plan_fast_tests.rs"]
+mod plan_fast_tests;
+#[cfg(test)]
 #[path = "plan_tests.rs"]
 mod plan_tests;
 
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
 
@@ -22,7 +26,73 @@ use super::wrap_rows::{
     CachedLineMetrics, line_metrics_per_logical_line, line_metrics_per_logical_line_uncached,
 };
 use super::{resolve_gutter_digits, resolve_gutter_width_with_folds};
-use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker, resolve_line_starts};
+use crate::code_editor::fold::{FoldByteMap, FoldMap, FoldMarker};
+
+const MAX_PROJECTED_STARTS_CAP: usize = 4096;
+
+#[derive(Default)]
+struct ProjectedStartsScratch {
+    starts: Vec<usize>,
+    epoch: u64,
+}
+
+impl ProjectedStartsScratch {
+    fn clear_and_shrink(&mut self, _commit_gen: u64) {
+        self.starts = Vec::new();
+        self.epoch = self.epoch.wrapping_add(1);
+    }
+}
+
+fn projected_starts_scratch_slot() -> Rc<RefCell<ProjectedStartsScratch>> {
+    rune::runtime_slot_with_trim(
+        ProjectedStartsScratch::default,
+        Some(ProjectedStartsScratch::clear_and_shrink),
+        Some(ProjectedStartsScratch::clear_and_shrink),
+    )
+}
+
+struct ProjectedStartsGuard {
+    slot: Option<Rc<RefCell<ProjectedStartsScratch>>>,
+    buf: Vec<usize>,
+    epoch: u64,
+}
+
+impl ProjectedStartsGuard {
+    fn acquire(secure: bool) -> Self {
+        if secure {
+            return Self { slot: None, buf: Vec::new(), epoch: 0 };
+        }
+        let slot = projected_starts_scratch_slot();
+        let taken = slot.try_borrow_mut().ok().map(|mut s| (std::mem::take(&mut s.starts), s.epoch));
+        let Some((mut buf, epoch)) = taken else {
+            return Self { slot: None, buf: Vec::new(), epoch: 0 };
+        };
+        buf.clear();
+        Self { slot: Some(slot), buf, epoch }
+    }
+}
+
+impl Drop for ProjectedStartsGuard {
+    fn drop(&mut self) {
+        let mut buf = std::mem::take(&mut self.buf);
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        if std::thread::panicking() || buf.capacity() > MAX_PROJECTED_STARTS_CAP {
+            return;
+        }
+        buf.clear();
+        let displaced = if let Ok(mut guard) = slot.try_borrow_mut()
+            && guard.epoch == self.epoch
+            && buf.capacity() > guard.starts.capacity()
+        {
+            std::mem::replace(&mut guard.starts, buf)
+        } else {
+            buf
+        };
+        drop(displaced);
+    }
+}
 
 /// One visible line number pinned to its measured vertical row when any row inflates above `line_px`.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,7 +415,6 @@ impl GutterPlan {
         let line_px = style.line_px();
 
         let vis_count = folds.map_or(line_count, FoldMap::visible_line_count).max(1);
-        let mut vis_sources: Option<Vec<usize>> = None;
         let active_vis = opts.active_line.map(|a| {
             let clamped = a.min(line_count - 1);
             folds.map_or(clamped, |f| f.source_to_visible_line(clamped)).min(vis_count - 1)
@@ -354,31 +423,19 @@ impl GutterPlan {
         let line_metrics = if opts.wrap_pending {
             CachedLineMetrics::empty_uniform(vis_count, line_px)
         } else {
-            let projected_starts: Option<Vec<usize>> = match (folds, line_starts) {
+            let projected_guard = match (folds, line_starts) {
                 (Some(fm), Some(ls)) if fm.has_collapsed() && opts.wrap_width.is_some() => {
-                    let vs = vis_sources.get_or_insert_with(|| fm.visible_source_lines());
-                    let starts = resolve_line_starts(authored_source, Some(ls));
-                    let owned_map;
-                    let map = match byte_map {
-                        Some(bm) => bm,
-                        None => {
-                            owned_map = fm.byte_map_with_starts(authored_source, &starts);
-                            &owned_map
-                        }
-                    };
-                    Some(
-                        vs.iter()
-                            .map(|&src| {
-                                let s = starts.get(src).copied().unwrap_or(authored_source.len());
-                                map.source_to_display_byte(s)
-                            })
-                            .collect(),
-                    )
+                    let mut guard = ProjectedStartsGuard::acquire(secure);
+                    fm.project_visible_line_starts_into(authored_source, ls, byte_map, &mut guard.buf);
+                    Some(guard)
                 }
                 _ => None,
             };
-            let measure_starts =
-                if folds.is_some_and(FoldMap::has_collapsed) { projected_starts.as_deref() } else { line_starts };
+            let measure_starts = if folds.is_some_and(FoldMap::has_collapsed) {
+                projected_guard.as_ref().map(|g| g.buf.as_slice())
+            } else {
+                line_starts
+            };
 
             let wrap_width = opts.wrap_width.filter(|&w| w > 0.0 && w.is_finite());
             if secure {
@@ -392,9 +449,7 @@ impl GutterPlan {
 
         if !opts.format_numbers {
             let count = line_metrics.line_count();
-            let vis_sources: Rc<[usize]> = vis_sources
-                .or_else(|| folds.map(FoldMap::visible_source_lines))
-                .map_or_else(empty_rows, Rc::from);
+            let vis_sources: Rc<[usize]> = folds.map(FoldMap::visible_source_lines).map_or_else(empty_rows, Rc::from);
             if !has_folds && line_metrics.is_uniform_one() && overrides.is_empty() {
                 let row_h = effective_row_h(default_h, line_px);
                 let (active_y, active_h) = match active_vis {
@@ -486,7 +541,6 @@ impl GutterPlan {
 
         let has_inflated = line_metrics.has_inflated(line_px);
         let is_uniform = !has_folds
-            && vis_sources.is_none()
             && line_metrics.is_uniform_one()
             && overrides.is_empty()
             && first_line.checked_add(vis_count).is_some();
@@ -546,7 +600,7 @@ impl GutterPlan {
             };
         }
 
-        let vis_sources: Option<Vec<usize>> = vis_sources.or_else(|| folds.map(FoldMap::visible_source_lines));
+        let vis_sources: Option<Vec<usize>> = folds.map(FoldMap::visible_source_lines);
         let total_rows = line_metrics.total_rows();
         let mut gutter_bytes = Vec::with_capacity(
             vis_count.saturating_mul(digits + 1).saturating_add(total_rows.saturating_sub(vis_count)),
@@ -564,6 +618,10 @@ impl GutterPlan {
         let mut active_y = 0.0f32;
         let mut active_h = line_px;
         let mut ov_idx = 0usize;
+        let fold_ranges = folds.map(FoldMap::ranges).unwrap_or_default();
+        let hidden_intervals = folds.map(FoldMap::hidden_intervals).unwrap_or_default();
+        let mut range_idx = 0usize;
+        let mut hidden_idx = 0usize;
 
         for vis_idx in 0..line_metrics.line_count() {
             let src_line = vis_sources.as_ref().and_then(|v| v.get(vis_idx).copied()).unwrap_or(vis_idx);
@@ -599,7 +657,13 @@ impl GutterPlan {
                 u32::try_from(num_end).unwrap_or(u32::MAX),
             ));
             line_bounds.push((row_y, line_h, first_subrow_h));
-            if let Some(fold) = folds.and_then(|f| f.fold_at(src_line)) {
+            while fold_ranges.get(range_idx).is_some_and(|r| r.start_line < src_line) {
+                range_idx += 1;
+            }
+            if let Some(&fold) = fold_ranges.get(range_idx)
+                && fold.start_line == src_line
+            {
+                range_idx += 1;
                 fold_markers.push(FoldMarker {
                     start_line: src_line,
                     line_number,
@@ -608,13 +672,14 @@ impl GutterPlan {
                     height: first_subrow_h,
                 });
                 if fold.collapsed {
-                    let end_line = folds
-                        .and_then(|f| {
-                            let hi = f.hidden_intervals();
-                            hi.binary_search_by_key(&(src_line + 1), |r| r.start)
-                                .ok()
-                                .map(|idx| hi[idx].end.saturating_sub(1))
-                        })
+                    let body_start = src_line.saturating_add(1);
+                    while hidden_intervals.get(hidden_idx).is_some_and(|r| r.start < body_start) {
+                        hidden_idx += 1;
+                    }
+                    let end_line = hidden_intervals
+                        .get(hidden_idx)
+                        .filter(|r| r.start == body_start)
+                        .map(|r| r.end.saturating_sub(1))
                         .map_or(fold.end_line, |end| end.max(fold.end_line));
                     collapsed_fold_ends.push((src_line, end_line));
                 }
