@@ -228,5 +228,24 @@ fn shared_syntax_spans_reuses_certified_vec_in_place_and_skips_reverify_on_hits(
     assert!(hl.shared_color_spans(Some("rust"), overflow_src, &weighted, u32::MAX as usize).is_none());
     assert!(hl.shared_color_spans(Some("rust"), overflow_src, &weighted, u32::MAX as usize).is_none());
 
+    // 5. Partial overflow on an unsettled tail invalidates proof and recovers on tail removal
+    //    (both when 0 tail spans fit and when a subset of tail spans fit before overflowing).
+    let plain = SyntaxTheme::neutral(true);
+    let part1 = "let a = 1;\n";
+    for (part2, off) in [
+        ("let a = 1;\nlet b = 2;", u32::MAX as usize - part1.len()),
+        ("let a = 1;\n1; let b = 2;", u32::MAX as usize - (part1.len() + 2)),
+    ] {
+        rest_syntax_cache();
+        let p_fit = hl.certified_spans_streaming(Some("rust"), part1, &plain, off);
+        assert!(!p_fit.is_empty() && p_fit.is_paint_only_and_disjoint());
+        let p_ov = hl.certified_spans_streaming(Some("rust"), part2, &plain, off);
+        assert_eq!(p_ov.proof(), SpanProof::UNCERTIFIED);
+        let p_rec = hl.certified_spans_streaming(Some("rust"), part1, &plain, off);
+        assert_eq!(p_rec.len(), p_fit.len());
+        assert!(p_rec.is_paint_only_and_disjoint(), "removing overflowing tail must recertify prefix");
+        assert_eq!(p_ov.proof(), SpanProof::UNCERTIFIED, "earlier overflow snapshot must stay uncertified");
+    }
+
     rest_syntax_cache();
 }

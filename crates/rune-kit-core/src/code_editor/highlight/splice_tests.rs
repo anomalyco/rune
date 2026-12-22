@@ -203,6 +203,7 @@ fn color_shared_vec_in_place_append_cow_and_proof_rejection() {
     }
 
     assert!(spans.try_splice_color_in_place(0..10, &[], 0).is_err());
+    #[allow(clippy::reversed_empty_ranges)]
     assert!(spans.try_splice_color_in_place(2..1, &[], 0).is_err());
     assert!(spans.try_splice_color_in_place(1..2, &[ColorSpan::new(2, 6, c1)], 0).is_err());
     assert!(spans.try_splice_color_in_place(0..1, &[ColorSpan::new(0, 5, c1)], 0).is_err());
@@ -220,6 +221,21 @@ fn color_shared_vec_in_place_append_cow_and_proof_rejection() {
 
     assert_eq!(spans.try_splice_color_in_place(0..4, &[], 0), Ok(true));
     assert!(spans.is_empty());
+
+    // Legacy ColorShared mutated via braced-pattern access must fail closed on promotion.
+    let mut tampered = SharedSpans::from_color_shared(Rc::from([
+        ColorSpan::new(0, 3, c1),
+        ColorSpan::new(4, 7, c2),
+        ColorSpan::new(8, 11, c1),
+    ]));
+    if let SharedSpans::ColorShared { 0: rc, .. } = &mut tampered {
+        *rc = Rc::from([ColorSpan::new(0, 6, c1), ColorSpan::new(2, 8, c2), ColorSpan::new(10, 12, c1)]);
+    }
+    assert!(!tampered.append_color_slice(&[ColorSpan::new(14, 16, c1)]));
+    assert!(!tampered.truncate_color(2));
+    assert!(tampered.as_color_shared_vec().is_none());
+    assert_eq!(tampered.len(), 3);
+    assert!(tampered.truncate_color(0) && tampered.is_empty());
 }
 
 #[test]

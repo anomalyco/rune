@@ -220,6 +220,7 @@ impl SharedSpans {
             }
             Self::ColorShared(rc, _) => {
                 if rc.last().is_some_and(|s| delta[0].start < s.end)
+                    || !SpanProof::verify_color_spans(rc.as_ref()).is_sorted_disjoint()
                     || !SpanProof::verify_color_spans(delta).is_sorted_disjoint()
                 {
                     return false;
@@ -250,11 +251,14 @@ impl SharedSpans {
                 true
             }
             Self::ColorShared(rc, _) if len < rc.len() => {
-                *self = if len == 0 {
-                    Self::Empty
-                } else {
-                    Self::ColorSharedVec(SealedColorSpans { spans: Rc::new(rc[..len].to_vec()), proof: SealedSpanProof::new(SpanProof::EMPTY, true) })
-                };
+                if len == 0 {
+                    *self = Self::Empty;
+                    return true;
+                }
+                if !SpanProof::verify_color_spans(&rc[..len]).is_sorted_disjoint() {
+                    return false;
+                }
+                *self = Self::ColorSharedVec(SealedColorSpans { spans: Rc::new(rc[..len].to_vec()), proof: SealedSpanProof::new(SpanProof::EMPTY, true) });
                 true
             }
             _ => false,
@@ -406,6 +410,17 @@ impl SharedSpans {
             SealedSpanProof::new(cert.proof(), sealed.1 || cert.proof().is_paint_only())
         };
         true
+    }
+
+    /// Re-verifies a `SharedCertifiedVec` (CoW-cloning when shared) and refreshes its
+    /// `SealedSpanProof`, e.g. after truncating away a `u32`-overflowed tail.
+    #[doc(hidden)]
+    pub fn recertify_certified(&mut self) {
+        if let Self::SharedCertifiedVec(rc, sealed) = self {
+            let cert = Rc::make_mut(rc);
+            let proof = cert.recertify();
+            *sealed = SealedSpanProof::for_spans(proof, cert.as_slice());
+        }
     }
 
     /// Shrinks excess capacity on a uniquely owned `SharedCertifiedVec` down to `min_cap`.

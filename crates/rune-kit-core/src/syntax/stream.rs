@@ -186,23 +186,27 @@ pub(super) fn push_highlights(out: &mut Vec<Highlight>, capped: &mut bool, runs:
 }
 
 enum StreamSpanBuf {
-    Full { spans: rune::SharedSpans, invalidated: bool, rc: Option<Rc<[rune::Span]>> },
+    Full { spans: rune::SharedSpans, overflow_at: Option<usize>, rc: Option<Rc<[rune::Span]>> },
     Color { spans: rune::SharedSpans, scratch: Vec<rune::ColorSpan>, rc: Option<Rc<[rune::ColorSpan]>> },
 }
 
 impl StreamSpanBuf {
     fn clear(&mut self) {
         match self {
-            Self::Full { spans, invalidated, rc } => { spans.clear(); *invalidated = false; *rc = None; }
+            Self::Full { spans, overflow_at, rc } => { spans.clear(); *overflow_at = None; *rc = None; }
             Self::Color { spans, scratch, rc } => { spans.clear(); scratch.clear(); *rc = None; }
         }
     }
 
     fn truncate(&mut self, len: usize) {
         match self {
-            Self::Full { spans, invalidated, rc } => {
-                if len == 0 { spans.clear(); *invalidated = false; *rc = None; }
-                else if spans.truncate_certified(len) { *invalidated = false; *rc = None; }
+            Self::Full { spans, overflow_at, rc } => {
+                let cleared = overflow_at.is_some_and(|at| len <= at);
+                if cleared { *overflow_at = None; }
+                if len == 0 { spans.clear(); *rc = None; return; }
+                let truncated = spans.truncate_certified(len);
+                if cleared && spans.proof() == rune::text::SpanProof::UNCERTIFIED { spans.recertify_certified(); }
+                if truncated || cleared { *rc = None; }
             }
             Self::Color { spans, rc, .. } => if spans.truncate_color(len) { *rc = None; },
         }
@@ -598,28 +602,31 @@ impl CachedStream {
             self.themed = Some(ThemedStreamSpans {
                 theme: *theme,
                 offset,
-                buf: StreamSpanBuf::Full { spans: rune::SharedSpans::EMPTY, invalidated: false, rc: None },
+                buf: StreamSpanBuf::Full { spans: rune::SharedSpans::EMPTY, overflow_at: None, rc: None },
             });
         }
         let Some(slot) = self.themed.as_mut() else { unreachable!() };
-        let StreamSpanBuf::Full { spans, invalidated, rc } = &mut slot.buf else { unreachable!() };
-        if spans.len() > self.highlights.len() { spans.clear(); *invalidated = false; *rc = None; }
+        let StreamSpanBuf::Full { spans, overflow_at, rc } = &mut slot.buf else { unreachable!() };
+        if spans.len() > self.highlights.len() { spans.clear(); *overflow_at = None; *rc = None; }
         let from = spans.len();
-        if from < self.highlights.len() && !*invalidated {
+        if from < self.highlights.len() && overflow_at.is_none() {
             let tail = &self.highlights[from..];
             if spans.is_empty() {
                 let mut cert = rune::text::CertifiedSpans::with_capacity(self.highlights.len());
                 theme.append_certified_spans(tail, offset, &mut cert);
-                *invalidated = cert.is_empty() && cert.proof() == rune::text::SpanProof::UNCERTIFIED;
+                if cert.len() < self.highlights.len() && cert.proof() == rune::text::SpanProof::UNCERTIFIED {
+                    *overflow_at = Some(cert.len());
+                }
                 *spans = rune::SharedSpans::from_certified_rc(Rc::new(cert));
             } else {
+                let mut overflowed = false;
                 spans.extend_certified_with(tail.len(), |push| {
                     rune::text::record_spans_converted(tail.len());
                     for (r, p) in tail {
                         let (Some(start), Some(end)) = (
                             r.start.checked_add(offset).and_then(|v| u32::try_from(v).ok()),
                             r.end.checked_add(offset).and_then(|v| u32::try_from(v).ok()),
-                        ) else { return true; };
+                        ) else { overflowed = true; return true; };
                         let mut sp = rune::Span::new(start as usize, end as usize);
                         sp.color = Some(theme.paint(*p));
                         if let Paint::Kind(k) = p { sp.weight = theme.weight(*k); }
@@ -627,6 +634,7 @@ impl CachedStream {
                     }
                     false
                 });
+                if overflowed { *overflow_at = Some(spans.len()); }
             }
             *rc = None;
         }
@@ -634,7 +642,7 @@ impl CachedStream {
         if spans.as_certified_rc().is_some_and(|r| r.capacity() > LINE_SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < r.capacity()) {
             spans.shrink_certified_vec(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
         }
-        (spans, *invalidated, rc)
+        (spans, overflow_at.is_some(), rc)
     }
 
     fn certified_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> rune::text::CertifiedSpans {
