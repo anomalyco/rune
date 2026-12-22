@@ -47,7 +47,7 @@ fn remove_at(lru: &mut VecDeque<ResidentRecord>, idx: usize) -> Option<ResidentR
     }
 }
 
-fn reap_dead_locked(st: &mut WorkerState) {
+fn reap_dead_locked(st: &mut WorkerState) -> bool {
     let mut reaped_bytes = 0u64;
     let mut removed = false;
     st.lru.retain(|rec| {
@@ -66,6 +66,7 @@ fn reap_dead_locked(st: &mut WorkerState) {
             st.lru_sorted = true;
         }
     }
+    removed
 }
 
 fn touch_matching_ptrs_locked(
@@ -233,20 +234,24 @@ pub(super) enum PopCandidate {
     UnderBudget,
 }
 
-/// Pops the single least-recently-used live candidate (oldest `last_used`, oldest queue position
-/// on ties) not matching `keep_slot` or `skipped` while the worker exceeds `max_entries` or
-/// `max_bytes`, advancing `scan_cursor` monotonically across skipped entries.
+/// Reaps dead `Weak` entries, then pops the single least-recently-used live candidate (oldest
+/// `last_used`, oldest queue position on ties) not matching `keep_slot` or `skipped` while the
+/// worker exceeds `max_entries` or `max_bytes`, advancing `scan_cursor` monotonically across
+/// skipped entries.
 ///
-/// Callers starting an eviction pass should run `reap_dead_locked` first; dead `Weak` entries
-/// encountered at `scan_cursor` are also reaped inline. Does not lock any `GpuResidentSlot`;
-/// callers must release `worker.state` and pass any returned candidate to
-/// [`ImageUploadWorker::commit_eviction_candidate`].
+/// Only resets `scan_cursor` to `0` (and bumps `lru_front_gen`) when reaping actually removes a
+/// dead entry or when an unsorted deque is sorted. Any dead `Weak` encountered at `scan_cursor`
+/// after reaping is also reaped inline. Does not lock any `GpuResidentSlot`; callers must release
+/// `worker.state` and pass any returned candidate to [`ImageUploadWorker::commit_eviction_candidate`].
 pub(super) fn pop_next_over_budget_locked(
     st: &mut WorkerState,
     keep_slot: Option<&Weak<GpuResidentSlot>>,
     skipped: &SkipSet,
     scan_cursor: &mut usize,
 ) -> PopCandidate {
+    if reap_dead_locked(st) {
+        *scan_cursor = 0;
+    }
     if st.lru.len() <= st.max_entries && st.resident_bytes <= st.max_bytes {
         return PopCandidate::UnderBudget;
     }
@@ -506,9 +511,6 @@ impl ImageUploadWorker {
                     return;
                 }
                 if seen_gen != Some(st.lru_front_gen) {
-                    if seen_gen.is_none() {
-                        reap_dead_locked(&mut st);
-                    }
                     scan_cursor = 0;
                 }
                 let next =

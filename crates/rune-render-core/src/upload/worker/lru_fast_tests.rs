@@ -75,10 +75,7 @@ impl RefLru {
 
     fn restore(&mut self, rec: (usize, u64, Instant), alive: &impl Fn(usize) -> bool) {
         if !alive(rec.0) { return; }
-        if let Some(ex) = self.entries.iter_mut().find(|r| r.0 == rec.0) {
-            ex.2 = ex.2.max(rec.2);
-            return;
-        }
+        if let Some(ex) = self.entries.iter_mut().find(|r| r.0 == rec.0) { ex.2 = ex.2.max(rec.2); return; }
         self.resident_bytes = self.resident_bytes.saturating_add(rec.1);
         let pos = self.entries.iter().position(|r| r.2 > rec.2).unwrap_or(self.entries.len());
         self.entries.insert(pos, rec);
@@ -113,7 +110,7 @@ impl RefLru {
         if self.stable_sort_on_pop && (self.entries.len() > self.max_entries || self.resident_bytes > self.max_bytes) {
             self.entries.sort_by_key(|r| r.2);
         }
-        while self.entries.len() > self.max_entries || self.resident_bytes > self.max_bytes {
+        if self.entries.len() > self.max_entries || self.resident_bytes > self.max_bytes {
             let mut victim: Option<(usize, Instant)> = None;
             for (i, &(ptr, _, lu)) in self.entries.iter().enumerate() {
                 if keep != Some(ptr) && !skipped.contains(&ptr) && victim.is_none_or(|(_, o)| lu < o) { victim = Some((i, lu)); }
@@ -167,7 +164,6 @@ fn run_oracle(device_key: u64, seed: u64, ops: usize, adversarial: bool) {
             if opt_slots.iter().filter(|s| s.is_some()).count() > 6 && !skipped_ptrs.contains(&ptrs[id]) {
                 opt_images[id] = None;
                 opt_slots[id] = None;
-                (seen_gen, cursor) = (None, 0);
             }
             continue;
         }
@@ -196,10 +192,7 @@ fn run_oracle(device_key: u64, seed: u64, ops: usize, adversarial: bool) {
             }
             keep_id = (rng.usize(2) == 0).then(|| rng.usize(N));
         } else if choice < 76 {
-            if seen_gen != Some(st.lru_front_gen) {
-                if seen_gen.is_none() { reap_dead_locked(&mut st); }
-                cursor = 0;
-            }
+            if seen_gen != Some(st.lru_front_gen) { cursor = 0; }
             let cand = pop_next_over_budget_locked(&mut st, keep_id.map(|i| &weaks[i]), &skipped, &mut cursor);
             seen_gen = Some(st.lru_front_gen);
             let (got, rec_opt, arc_opt) = match cand {
@@ -219,12 +212,14 @@ fn run_oracle(device_key: u64, seed: u64, ops: usize, adversarial: bool) {
                     if !skipped_ptrs.contains(&key.0) { skipped_ptrs.push(key.0); }
                     skipped.push(arc);
                 } else if popped_pool.len() < 8 {
+                    if !adversarial { popped_pool.retain(|p| p.slot_ptr != key.0); }
                     popped_pool.push(rec);
                 }
             }
         } else if choice < 85 && !popped_pool.is_empty() {
             let mut rec = popped_pool.swap_remove(rng.usize(popped_pool.len()));
-            if rng.usize(3) == 0 { rec.last_used = now; }
+            // Only `evict_stale_for_device_cold` overwrites `last_used = now` before restoring.
+            if adversarial && rng.usize(3) == 0 { rec.last_used = now; }
             let key = (rec.slot_ptr, rec.bytes, rec.last_used);
             restore_record_locked(&mut st, rec);
             model.restore(key, &alive);
@@ -252,14 +247,14 @@ fn run_oracle(device_key: u64, seed: u64, ops: usize, adversarial: bool) {
 }
 
 #[test]
-fn differential_oracle_monotonic_matches_unmodified_linear_scan() { run_oracle(0xfeed_a200_01, 0x9e37_79b9_7f4a_7c15, 600, false); }
+fn differential_oracle_monotonic_matches_unmodified_linear_scan() { run_oracle(0x00fe_eda2_0001, 0x9e37_79b9_7f4a_7c15, 600, false); }
 
 #[test]
-fn differential_oracle_adversarial_interleavings_and_stale() { run_oracle(0xfeed_a200_02, 0xd1b5_4a32_d192_ed03, 600, true); }
+fn differential_oracle_adversarial_interleavings_and_stale() { run_oracle(0x00fe_eda2_0002, 0xd1b5_4a32_d192_ed03, 600, true); }
 
 #[test]
 fn unsorted_heavy_tie_drain_preserves_exact_fifo_order() {
-    let fx = TestFixture::new(0xfeed_a200_03, 8, 0, 0);
+    let fx = TestFixture::new(0x00fe_eda2_0003, 8, 0, 0);
     let (t0, offsets) = (rune_core::time::now(), [2u64, 0, 1, 0, 2, 0, 1, 0]);
     let mut skipped = SkipSet::default();
     skipped.push(Arc::clone(&fx.slots[3]));
@@ -285,7 +280,7 @@ fn unsorted_heavy_tie_drain_preserves_exact_fifo_order() {
 
 #[test]
 fn cursor_resets_on_restore_ahead_and_in_place_bump_unsorts() {
-    let fx = TestFixture::new(0xfeed_a200_04, 4, 8, 50);
+    let fx = TestFixture::new(0x00fe_eda2_0004, 4, 8, 50);
     let t0 = rune_core::time::now();
     let mut skipped = SkipSet::default();
     skipped.push(Arc::clone(&fx.slots[0]));
@@ -295,9 +290,7 @@ fn cursor_resets_on_restore_ahead_and_in_place_bump_unsorts() {
         record_resident_locked(&mut st, Arc::downgrade(&fx.slots[i]), 50, t0 + Duration::from_secs(i as u64));
     }
     let mut cursor = 0usize;
-    let PopCandidate::Ready(mut rec2, _) = pop_next_over_budget_locked(&mut st, None, &skipped, &mut cursor) else {
-        panic!("expected slot 2");
-    };
+    let PopCandidate::Ready(mut rec2, _) = pop_next_over_budget_locked(&mut st, None, &skipped, &mut cursor) else { panic!("expected slot 2"); };
     let gen_after_pop = st.lru_front_gen;
     assert_eq!(cursor, 2);
 
@@ -307,18 +300,14 @@ fn cursor_resets_on_restore_ahead_and_in_place_bump_unsorts() {
     assert_ne!(st.lru_front_gen, gen_after_pop);
     assert!(st.lru_sorted);
     cursor = 0;
-    let PopCandidate::Ready(_, arc_next) = pop_next_over_budget_locked(&mut st, None, &skipped, &mut cursor) else {
-        panic!("expected restored slot 2 before slot 3");
-    };
+    let PopCandidate::Ready(_, arc_next) = pop_next_over_budget_locked(&mut st, None, &skipped, &mut cursor) else { panic!("expected slot 2"); };
     assert!(Arc::ptr_eq(&arc_next, &fx.slots[2]));
 
     restore_record_locked(&mut st, ResidentRecord::new(Arc::downgrade(&fx.slots[1]), 50, t0 + Duration::from_secs(10)));
     assert!(!st.lru_sorted);
     let mut skip0 = SkipSet::default();
     skip0.push(Arc::clone(&fx.slots[0]));
-    let PopCandidate::Ready(_, arc_oldest) = pop_next_over_budget_locked(&mut st, None, &skip0, &mut cursor) else {
-        panic!("expected slot 3");
-    };
+    let PopCandidate::Ready(_, arc_oldest) = pop_next_over_budget_locked(&mut st, None, &skip0, &mut cursor) else { panic!("expected slot 3"); };
     assert!(Arc::ptr_eq(&arc_oldest, &fx.slots[3]) && st.lru_sorted);
 
     // Dead entry is ignored by `touch_matching_ptrs_locked` even when the predicate matches its addr.
@@ -334,7 +323,7 @@ fn cursor_resets_on_restore_ahead_and_in_place_bump_unsorts() {
 
 #[test]
 fn scratch_reuse_cap_unpin_tiers_and_stale_evict() {
-    let fx = TestFixture::new(0xfeed_a200_05, 20, 20, 10_000);
+    let fx = TestFixture::new(0x00fe_eda2_0005, 20, 20, 10_000);
     let t0 = rune_core::time::now();
     let mut skip = SkipSet::default();
     for slot in &fx.slots {
@@ -384,4 +373,42 @@ fn scratch_reuse_cap_unpin_tiers_and_stale_evict() {
     let st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
     assert!(st.lru.is_empty() && st.resident_bytes == 0 && st.lru_sorted && st.touched_scratch.is_empty());
     assert_eq!(st.touched_scratch.capacity(), 0);
+}
+
+#[test]
+fn concurrent_drop_between_eviction_pops_avoids_excess_live_eviction() {
+    let mut fx = TestFixture::new(0x00fe_eda2_0006, 3, 8, 100);
+    let (img_c, slot_c) = (fx.images.pop().expect("img c"), fx.slots.pop().expect("slot c"));
+    let t0 = rune_core::time::now();
+    {
+        let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        record_resident_locked(&mut st, Arc::downgrade(&fx.slots[0]), 100, t0);
+        record_resident_locked(&mut st, Arc::downgrade(&fx.slots[1]), 100, t0 + Duration::from_secs(1));
+        record_resident_locked(&mut st, Arc::downgrade(&slot_c), 100, t0 + Duration::from_secs(2));
+        let gen_before = st.lru_front_gen;
+        assert!(!reap_dead_locked(&mut st));
+        assert_eq!(st.lru_front_gen, gen_before);
+    }
+    let (mut cursor, skipped) = (0usize, SkipSet::default());
+    let (PopCandidate::Ready(rec_a, arc_a), gen_after_a) = ({
+        let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        let cand = pop_next_over_budget_locked(&mut st, None, &skipped, &mut cursor);
+        (cand, st.lru_front_gen)
+    }) else {
+        panic!("expected slot A");
+    };
+    assert!(fx.worker.commit_eviction_candidate(rec_a, arc_a));
+    assert!(!fx.images[0].is_resident_on(fx.device_key));
+
+    // Drop C while unlocked; next pop must reap C without a manual reset and keep B resident.
+    let weak_c = Arc::downgrade(&slot_c);
+    drop((slot_c, img_c));
+    assert_eq!(weak_c.strong_count(), 0);
+    {
+        let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(matches!(pop_next_over_budget_locked(&mut st, None, &skipped, &mut cursor), PopCandidate::UnderBudget));
+        assert_ne!(st.lru_front_gen, gen_after_a);
+        assert_eq!((st.resident_bytes, st.lru.len(), cursor), (100, 1, 0));
+    }
+    assert!(fx.images[1].is_resident_on(fx.device_key));
 }
