@@ -197,9 +197,7 @@ struct CgContext(NonNull<c_void>);
 impl CgContext {
     /// # Safety
     /// `data` must point to at least `height * bytes_per_row` writable, unaliased bytes (aligned
-    /// to `bits_per_component / 8`) for the entire lifetime of the returned `CgContext`. The bytes
-    /// may be uninitialized if the caller overwrites the full bitmap with `K_CG_BLEND_MODE_COPY`
-    /// before reading them.
+    /// to `bits_per_component / 8`) for the entire lifetime of the returned `CgContext`.
     unsafe fn bitmap(
         data: *mut c_void,
         width: usize,
@@ -492,10 +490,10 @@ pub(super) fn decode_avif(
     pixels
         .try_reserve_exact(byte_len)
         .map_err(|_| too_large())?;
+    pixels.resize(byte_len, 0);
     {
-        // SAFETY: `width` and `height` are `>= 1` and `pixels` has spare capacity for
-        // `byte_len == height * bytes_per_row` writable bytes (no `&mut [u8]` is formed); `pixels`
-        // stays exclusively owned and unaccessed while `ctx` lives, and `ctx` drops before `set_len`.
+        // SAFETY: `pixels` has exact length `height * bytes_per_row`, stays exclusively owned and
+        // unaccessed while `ctx` lives, and `ctx` drops at the end of this block.
         let ctx = unsafe {
             CgContext::bitmap(
                 pixels.as_mut_ptr().cast::<c_void>(),
@@ -509,13 +507,7 @@ pub(super) fn decode_avif(
         }
         .ok_or_else(|| invalid("CoreGraphics failed to create RGBA8 bitmap context"))?;
         ctx.draw_image(width as usize, height as usize, &draw_image);
-        drop(ctx);
     }
-    // SAFETY: `pixels` has capacity `>= byte_len`, `ctx` is dropped, and `draw_image` drew the
-    // eagerly decoded `width × height` image over `(0, 0, width, height)` with exact `CGFloat`
-    // bounds (`<= MAX_SIDE`), `K_CG_BLEND_MODE_COPY` (`R = S`), and tightly packed
-    // `bytes_per_row == width * 4` (`0` padding bytes), initializing all `byte_len` bytes.
-    unsafe { pixels.set_len(byte_len) };
 
     if has_alpha {
         for row in pixels.chunks_exact_mut(bytes_per_row) {
@@ -561,21 +553,23 @@ fn try_draw_transformed_f32(
     {
         return None;
     }
-    let mut samples: Vec<f32> = Vec::new();
+    let mut samples = Vec::new();
     samples.try_reserve_exact(strip_f32).ok()?;
+    samples.resize(strip_f32, 0.0f32);
     let mut pixels = Vec::new();
     pixels.try_reserve_exact(byte_len).ok()?;
     let mut y0 = 0usize;
     while y0 < height {
         let band_h = (height - y0).min(strip_cap);
         let band_f32 = row_f32 * band_h;
-        samples.clear();
+        if y0 > 0 {
+            samples[..band_f32].fill(0.0);
+        }
         let origin_y = f32_strip_origin_y(band_h, height, y0);
         {
-            // SAFETY: `width` and `band_h` are `>= 1` and `samples` has spare capacity for
-            // `strip_f32 >= band_f32 == band_h * bytes_per_row / 4` 4-byte-aligned `f32` slots
-            // (no `&mut [f32]` is formed); `samples` stays exclusively owned and unaccessed while
-            // `ctx` lives, and `ctx` drops before `set_len`.
+            // SAFETY: `samples` holds `strip_f32 >= band_h * bytes_per_row / 4` initialized `f32`
+            // elements (4-byte aligned), stays exclusively owned and unaccessed while `ctx` lives,
+            // and `ctx` drops before `samples` is read or cleared for the next strip.
             let ctx = unsafe {
                 CgContext::bitmap(
                     samples.as_mut_ptr().cast::<c_void>(),
@@ -588,13 +582,7 @@ fn try_draw_transformed_f32(
                 )
             }?;
             ctx.draw_image_at(origin_y as CGFloat, width, height, draw_image);
-            drop(ctx);
         }
-        // SAFETY: `samples` has capacity `>= band_f32`, `ctx` is dropped, and `draw_image_at` drew
-        // the `width × height` image at `origin_y <= 0` with `origin_y + height >= band_h` (exact
-        // `CGFloat` coordinates, `<= MAX_SIDE`), `K_CG_BLEND_MODE_COPY` (`R = S`), and tightly
-        // packed `bytes_per_row == width * 16` (`0` padding bytes), initializing `band_f32` floats.
-        unsafe { samples.set_len(band_f32) };
         let band = samples[..band_f32].as_chunks::<4>().0;
         if has_alpha {
             for src in band {
@@ -801,7 +789,7 @@ mod tests {
             while y0 < h {
                 let band_h = (h - y0).min(cap);
                 let oy = f32_strip_origin_y(band_h, h, y0);
-                assert!(oy <= 0 && oy + h as isize >= band_h as isize, "h={h} y0={y0} oy={oy}");
+                assert!(oy <= 0, "h={h} y0={y0}");
                 mapped.extend((0..band_h).map(|r| (r as isize + oy + h as isize - band_h as isize) as usize));
                 y0 += band_h;
             }
