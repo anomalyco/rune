@@ -40,6 +40,9 @@ use super::{
     next_encoder_identity, release_unsubmitted_retained, retain_slice_stamped, retain_stamped,
 };
 
+pub(super) mod cache;
+use self::cache::{BgProbe, ComputePassCache, RenderPassCache};
+
 pub(crate) struct PendingBufferMap {
     pub(crate) buffer: WebGpuBuffer,
     pub(crate) mode: MapMode,
@@ -273,17 +276,22 @@ impl WebGpuCommandEncoder {
     }
 
     #[must_use] pub fn begin_compute_pass<'a>(&'a mut self, desc: &ComputePassDescriptor<'_>) -> WebGpuComputePass<'a> {
-        let obj = js_obj();
-        set_label(&obj, desc.label);
-        if let Some(ts) = &desc.timestamp_writes {
-            set_prop(
-                &obj,
-                Atom::TimestampWrites,
-                build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
-            );
-        }
+        let raw = if desc.label.is_none() && desc.timestamp_writes.is_none() {
+            self.raw.begin_compute_pass_empty()
+        } else {
+            let obj = js_obj();
+            set_label(&obj, desc.label);
+            if let Some(ts) = &desc.timestamp_writes {
+                set_prop(
+                    &obj,
+                    Atom::TimestampWrites,
+                    build_timestamp_writes(ts.query_set, ts.beginning_of_pass_write_index, ts.end_of_pass_write_index).as_ref(),
+                );
+            }
+            self.raw.begin_compute_pass(&obj)
+        };
         WebGpuComputePass {
-            raw: Some(self.raw.begin_compute_pass(&obj)),
+            raw: Some(raw),
             encoder_id: self.id,
             retained: Some(Rc::clone(&self.retained_buffers)),
             cache: ComputePassCache::default(),
@@ -422,36 +430,6 @@ impl WebGpuCommandEncoder {
     }
 }
 
-const CACHED_SLOTS: usize = 4;
-
-// Retains `Rc` handles so allocator reuse cannot ABA-alias an active pass slot; `reset()` drops all.
-struct ComputePassCache<P, G> { pipeline: Option<Rc<P>>, bg: [Option<Rc<G>>; CACHED_SLOTS] }
-impl<P, G> Default for ComputePassCache<P, G> {
-    fn default() -> Self { Self { pipeline: None, bg: [const { None }; CACHED_SLOTS] } }
-}
-impl<P, G> ComputePassCache<P, G> {
-    #[inline] fn reset(&mut self) { *self = Self::default(); }
-    #[inline] fn same_pipeline(&self, p: &Rc<P>) -> bool { self.pipeline.as_ref().is_some_and(|c| Rc::ptr_eq(c, p)) }
-    #[inline] fn set_pipeline(&mut self, p: &Rc<P>) { self.pipeline = Some(Rc::clone(p)); }
-    #[inline] fn hit_bg(&self, slot: u32, g: Option<&Rc<G>>, dynamic: bool) -> bool { !dynamic && g.zip(self.bg.get(slot as usize).and_then(Option::as_ref)).is_some_and(|(a, b)| Rc::ptr_eq(a, b)) }
-    #[inline] fn set_bg(&mut self, slot: u32, g: Option<&Rc<G>>, dynamic: bool) { if let Some(e) = self.bg.get_mut(slot as usize) { *e = if dynamic { None } else { g.map(Rc::clone) }; } }
-}
-struct RenderPassCache<P, G, B> {
-    common: ComputePassCache<P, G>,
-    vb: [Option<(Rc<B>, u64, u64)>; CACHED_SLOTS],
-    ib: Option<(Rc<B>, IndexFormat, u64, u64)>,
-    scissor: Option<(u32, u32, u32, u32)>,
-}
-impl<P, G, B> Default for RenderPassCache<P, G, B> {
-    fn default() -> Self { Self { common: ComputePassCache::default(), vb: [const { None }; CACHED_SLOTS], ib: None, scissor: None } }
-}
-impl<P, G, B> RenderPassCache<P, G, B> {
-    #[inline] fn reset(&mut self) { *self = Self::default(); }
-    #[inline] fn same_vb(&self, s: u32, b: &Rc<B>, off: u64, len: u64) -> bool { self.vb.get(s as usize).and_then(Option::as_ref).is_some_and(|(c, o, l)| *o == off && *l == len && Rc::ptr_eq(c, b)) }
-    #[inline] fn set_vb(&mut self, s: u32, b: &Rc<B>, off: u64, len: u64) { if let Some(e) = self.vb.get_mut(s as usize) { *e = Some((Rc::clone(b), off, len)); } }
-    #[inline] fn same_ib(&self, b: &Rc<B>, fmt: IndexFormat, off: u64, len: u64) -> bool { self.ib.as_ref().is_some_and(|(c, f, o, l)| *f == fmt && *o == off && *l == len && Rc::ptr_eq(c, b)) }
-    #[inline] fn set_ib(&mut self, b: &Rc<B>, fmt: IndexFormat, off: u64, len: u64) { self.ib = Some((Rc::clone(b), fmt, off, len)); }
-}
 #[inline] fn retain_bind_group(id: NonZeroU64, retained: Option<&RetainedList>, bg: Option<&WebGpuBindGroup>) {
     if let (Some(bg), Some(retained)) = (bg, retained) {
         let buffers = bg.buffers();
@@ -582,16 +560,19 @@ impl WebGpuRenderPass<'_> {
     }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
-        let (bg_opt, dynamic) = (bind_group.into(), !offsets.is_empty());
+        let bg_opt = bind_group.into();
         let raw_bg = bg_opt.map(|bg| &bg.raw);
-        if self.cache.common.hit_bg(index, raw_bg, dynamic) { return; }
-        retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt);
+        match self.cache.common.probe_bg(index, raw_bg, offsets) {
+            BgProbe::Hit => return,
+            BgProbe::SameGroupNewOffsets => {}
+            BgProbe::Miss => retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt),
+        }
         if index < 32 {
             let bit = 1u32 << index;
             if bg_opt.is_some() { self.bound_bind_groups |= bit; } else { self.bound_bind_groups &= !bit; }
         }
         set_bind_group_raw(RawPass::Render(self.raw()), index, bg_opt.map(WebGpuBindGroup::raw), offsets);
-        self.cache.common.set_bg(index, raw_bg, dynamic);
+        self.cache.common.set_bg(index, raw_bg, offsets);
     }
 
     pub fn set_vertex_buffer(&mut self, slot: u32, buffer_slice: WebGpuBufferSlice<'_>) {
@@ -690,12 +671,15 @@ impl WebGpuComputePass<'_> {
     }
 
     pub fn set_bind_group<'b>(&mut self, index: u32, bind_group: impl Into<Option<&'b WebGpuBindGroup>>, offsets: &[DynamicOffset]) {
-        let (bg_opt, dynamic) = (bind_group.into(), !offsets.is_empty());
+        let bg_opt = bind_group.into();
         let raw_bg = bg_opt.map(|bg| &bg.raw);
-        if self.cache.hit_bg(index, raw_bg, dynamic) { return; }
-        retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt);
+        match self.cache.probe_bg(index, raw_bg, offsets) {
+            BgProbe::Hit => return,
+            BgProbe::SameGroupNewOffsets => {}
+            BgProbe::Miss => retain_bind_group(self.encoder_id, self.retained.as_ref(), bg_opt),
+        }
         set_bind_group_raw(RawPass::Compute(self.raw()), index, bg_opt.map(WebGpuBindGroup::raw), offsets);
-        self.cache.set_bg(index, raw_bg, dynamic);
+        self.cache.set_bg(index, raw_bg, offsets);
     }
 
     /// Browser WebGPU does not support `Features::IMMEDIATES` (push constants).
@@ -798,12 +782,12 @@ fn build_depth_attachment(ds: &RenderPassDepthStencilAttachment<'_>) -> Object {
 
 #[cfg(test)]
 mod tests {
-    use super::{CACHED_SLOTS, ComputePassCache, IndexFormat, Rc, RenderPassCache};
+    use super::cache::{BgProbe, CACHED_SLOTS, ComputePassCache, RenderPassCache};
+    use super::{IndexFormat, Rc};
 
     fn bind_bg(cache: &mut ComputePassCache<u32, u32>, slot: u32, bg: Option<&Rc<u32>>, offsets: &[u32]) -> bool {
-        let dynamic = !offsets.is_empty();
-        if cache.hit_bg(slot, bg, dynamic) { return false; }
-        cache.set_bg(slot, bg, dynamic);
+        if cache.probe_bg(slot, bg, offsets) == BgProbe::Hit { return false; }
+        cache.set_bg(slot, bg, offsets);
         true
     }
 
@@ -828,9 +812,11 @@ mod tests {
         assert!(bind_bg(&mut c, 1, Some(&g1), &[]));
         assert_eq!(Rc::strong_count(&g1), 3);
 
-        // Non-empty dynamic offsets (including [0]) always forward and invalidate that slot only.
+        // Dynamic offsets (including [0]) cache inline per slot and retain the group in place.
+        assert_eq!(c.probe_bg(0, Some(&g1), &[0]), BgProbe::SameGroupNewOffsets);
         assert!(bind_bg(&mut c, 0, Some(&g1), &[0]));
-        assert_eq!(Rc::strong_count(&g1), 2);
+        assert_eq!(Rc::strong_count(&g1), 3);
+        assert!(!bind_bg(&mut c, 0, Some(&g1), &[0]));
         assert!(bind_bg(&mut c, 0, Some(&g1), &[]));
         assert!(!bind_bg(&mut c, 1, Some(&g1), &[]));
 
@@ -844,14 +830,14 @@ mod tests {
         // Slots >= CACHED_SLOTS bypass cache without retaining or clobbering 0..CACHED_SLOTS.
         for slot in [CACHED_SLOTS as u32, u32::MAX] {
             assert!(bind_bg(&mut c, slot, Some(&g2), &[]));
-            assert!(!c.hit_bg(slot, Some(&g2), false));
+            assert_eq!(c.probe_bg(slot, Some(&g2), &[]), BgProbe::Miss);
             assert_eq!(Rc::strong_count(&g2), 1);
         }
         assert!(!bind_bg(&mut c, 1, Some(&g1), &[]));
 
         c.reset();
         assert!(!c.same_pipeline(&p2));
-        assert!(!c.hit_bg(1, Some(&g1), false));
+        assert_eq!(c.probe_bg(1, Some(&g1), &[]), BgProbe::Miss);
         assert_eq!((Rc::strong_count(&p2), Rc::strong_count(&g1)), (1, 1));
     }
 
@@ -862,8 +848,8 @@ mod tests {
         let mut c: RenderPassCache<u32, u32, u32> = RenderPassCache::default();
 
         c.common.set_pipeline(&p);
-        c.common.set_bg(3, Some(&g), false);
-        assert!(c.common.hit_bg(3, Some(&g), false));
+        c.common.set_bg(3, Some(&g), &[]);
+        assert_eq!(c.common.probe_bg(3, Some(&g), &[]), BgProbe::Hit);
 
         // Vertex buffer: exact (buffer, offset, len) match; slot >= 4 bypasses.
         assert!(!c.same_vb(0, &b1, 0, 64));
@@ -909,7 +895,7 @@ mod tests {
         moved.reset();
         assert_eq!(moved.scissor, None);
         assert!(!moved.common.same_pipeline(&p));
-        assert!(!moved.common.hit_bg(3, Some(&g), false));
+        assert_eq!(moved.common.probe_bg(3, Some(&g), &[]), BgProbe::Miss);
         assert!(!moved.same_vb(0, &b1, 0, 0));
         assert!(!moved.same_ib(&b1, IndexFormat::Uint16, 8, 32));
         assert_eq!((Rc::strong_count(&p), Rc::strong_count(&g), Rc::strong_count(&b1)), (1, 1, 1));

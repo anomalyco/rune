@@ -978,3 +978,5 @@ fn wasm_empty_buffers_shares_single_rc() {
     assert!(a.is_empty());
     assert!(std::rc::Rc::ptr_eq(&a, &b));
 }
+#[path = "cache_tests.rs"]
+mod cache_tests;

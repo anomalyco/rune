@@ -208,6 +208,8 @@ extern "C" {
     #[wasm_bindgen(method, js_name = beginRenderPass)]
     pub fn begin_render_pass(this: &GpuCommandEncoder, descriptor: &Object) -> GpuRenderPassEncoder;
     #[wasm_bindgen(method, js_name = beginComputePass)]
+    pub fn begin_compute_pass_empty(this: &GpuCommandEncoder) -> GpuComputePassEncoder;
+    #[wasm_bindgen(method, js_name = beginComputePass)]
     pub fn begin_compute_pass(this: &GpuCommandEncoder, descriptor: &Object) -> GpuComputePassEncoder;
     #[wasm_bindgen(method, js_name = copyBufferToBuffer)]
     pub fn copy_buffer_to_buffer(
