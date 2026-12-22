@@ -58,63 +58,95 @@ fn is_safe_href(url: &str) -> bool {
     saw_any
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_LT20_BIAS: u64 = SWAR_LO * 0x60;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free).
+#[inline]
+const fn swar_eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+#[inline]
+fn swar_find(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_pred: impl Fn(u8) -> bool) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize);
+        }
+    }
+    tail.iter().position(|&b| byte_pred(b)).map(|lane| chunks.len() * 8 + lane)
+}
+
+/// Returns the offset of the first `needle` byte in `bytes` using 8-byte carry-free SWAR.
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    swar_find(bytes, |w| swar_eq_byte(w, needle), |b| b == needle)
+}
+
 /// Decodes HTML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&nbsp;`, `&#123;`, `&#x1F600;`),
 /// borrowing `input` without allocating when it contains no `&`.
 fn decode_entities_cow(input: &str) -> Cow<'_, str> {
-    if !input.contains('&') {
+    let Some(first) = find_byte(input.as_bytes(), b'&') else {
         return Cow::Borrowed(input);
-    }
+    };
     let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        rest = &rest[amp + 1..];
+    out.push_str(&input[..first]);
+    let mut rest = &input[first + 1..];
+    loop {
         // Entities are short: look for `;` in the next 33 bytes only, so a run of bare `&`s
         // stays linear.
         let window = &rest.as_bytes()[..rest.len().min(33)];
-        let Some(semi) = window.iter().position(|&b| b == b';') else {
-            out.push('&');
-            continue;
-        };
-        let entity = &rest[..semi];
-        if entity.is_empty() || entity.contains(char::is_whitespace) {
-            out.push('&');
-            continue;
-        }
-        let decoded = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
-            u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
-        } else if let Some(dec) = entity.strip_prefix('#') {
-            dec.parse::<u32>().ok().and_then(char::from_u32)
-        } else {
-            match entity {
-                "amp" | "AMP" => Some('&'),
-                "lt" | "LT" => Some('<'),
-                "gt" | "GT" => Some('>'),
-                "quot" | "QUOT" => Some('"'),
-                "apos" | "#39" => Some('\''),
-                "nbsp" | "NBSP" => Some('\u{00a0}'),
-                "copy" => Some('©'),
-                "mdash" => Some('—'),
-                "ndash" => Some('–'),
-                "hellip" => Some('…'),
-                "lsquo" => Some('‘'),
-                "rsquo" => Some('’'),
-                "ldquo" => Some('“'),
-                "rdquo" => Some('”'),
-                "bull" => Some('•'),
-                // Browsers decode these in an `href` too, so `javascript&colon;` is still a scheme.
-                "colon" => Some(':'),
-                "Tab" => Some('\t'),
-                "NewLine" => Some('\n'),
-                _ => None,
+        let decoded = window.iter().position(|&b| b == b';').and_then(|semi| {
+            let entity = &rest[..semi];
+            if entity.is_empty() || entity.contains(char::is_whitespace) {
+                return None;
             }
-        };
-        if let Some(ch) = decoded {
+            let ch = if let Some(hex) = entity.strip_prefix("#x").or_else(|| entity.strip_prefix("#X")) {
+                u32::from_str_radix(hex, 16).ok().and_then(char::from_u32)
+            } else if let Some(dec) = entity.strip_prefix('#') {
+                dec.parse::<u32>().ok().and_then(char::from_u32)
+            } else {
+                match entity {
+                    "amp" | "AMP" => Some('&'),
+                    "lt" | "LT" => Some('<'),
+                    "gt" | "GT" => Some('>'),
+                    "quot" | "QUOT" => Some('"'),
+                    "apos" | "#39" => Some('\''),
+                    "nbsp" | "NBSP" => Some('\u{00a0}'),
+                    "copy" => Some('©'),
+                    "mdash" => Some('—'),
+                    "ndash" => Some('–'),
+                    "hellip" => Some('…'),
+                    "lsquo" => Some('‘'),
+                    "rsquo" => Some('’'),
+                    "ldquo" => Some('“'),
+                    "rdquo" => Some('”'),
+                    "bull" => Some('•'),
+                    // Browsers decode these in an `href` too, so `javascript&colon;` is still a scheme.
+                    "colon" => Some(':'),
+                    "Tab" => Some('\t'),
+                    "NewLine" => Some('\n'),
+                    _ => None,
+                }
+            };
+            ch.map(|c| (c, semi))
+        });
+        if let Some((ch, semi)) = decoded {
             out.push(ch);
             rest = &rest[semi + 1..];
         } else {
             out.push('&');
         }
+        let Some(amp) = find_byte(rest.as_bytes(), b'&') else {
+            break;
+        };
+        out.push_str(&rest[..amp]);
+        rest = &rest[amp + 1..];
     }
     out.push_str(rest);
     Cow::Owned(out)
@@ -147,9 +179,16 @@ fn is_safe_img_src(url: &str) -> bool {
 }
 
 fn escape_html(s: &str, out: &mut String) {
-    let mut last = 0;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        let esc = match b {
+    let bytes = s.as_bytes();
+    let (mut pos, mut last) = (0usize, 0usize);
+    while let Some(rel) = swar_find(
+        &bytes[pos..],
+        |w| swar_eq_byte(w, b'&') | swar_eq_byte(w, b'<') | swar_eq_byte(w, b'>') | swar_eq_byte(w, b'"'),
+        |b| matches!(b, b'&' | b'<' | b'>' | b'"'),
+    ) {
+        let i = pos + rel;
+        pos = i + 1;
+        let esc = match bytes[i] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
@@ -158,7 +197,7 @@ fn escape_html(s: &str, out: &mut String) {
         };
         out.push_str(&s[last..i]);
         out.push_str(esc);
-        last = i + 1;
+        last = pos;
     }
     out.push_str(&s[last..]);
 }
@@ -166,9 +205,20 @@ fn escape_html(s: &str, out: &mut String) {
 /// Escapes `s` for a double-quoted HTML attribute value: escapes `&`, `<`, `>`, `"`, and `'`,
 /// strips `\0`, and encodes `\t`, `\r`, and `\n` as numeric character references.
 fn escape_html_attr(s: &str, out: &mut String) {
-    let mut last = 0;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        let esc = match b {
+    let bytes = s.as_bytes();
+    let (mut pos, mut last) = (0usize, 0usize);
+    while let Some(rel) = swar_find(
+        &bytes[pos..],
+        |w| {
+            let lo = w & SWAR_LO7;
+            let lt20 = !w & !lo.wrapping_add(SWAR_LT20_BIAS) & SWAR_HI;
+            lt20 | swar_eq_byte(w, b'&') | swar_eq_byte(w, b'<') | swar_eq_byte(w, b'>') | swar_eq_byte(w, b'"') | swar_eq_byte(w, b'\'')
+        },
+        |b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'' | b'\0' | b'\t' | b'\r' | b'\n'),
+    ) {
+        let i = pos + rel;
+        pos = i + 1;
+        let esc = match bytes[i] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
@@ -182,7 +232,7 @@ fn escape_html_attr(s: &str, out: &mut String) {
         };
         out.push_str(&s[last..i]);
         out.push_str(esc);
-        last = i + 1;
+        last = pos;
     }
     out.push_str(&s[last..]);
 }

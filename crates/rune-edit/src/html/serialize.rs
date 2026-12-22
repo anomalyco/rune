@@ -1,111 +1,221 @@
 //! Safe HTML serializer for a [`TextEdit`] range.
 
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
 
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use rune_text_types::{Direction, Flow};
 
-use super::{HtmlImage, ListKind, escape_html, escape_html_attr, is_safe_img_src};
-use crate::{Block, Mark, MarkRange, ParagraphInfo, TextEdit};
+use super::{HtmlImage, ListKind, escape_html, escape_html_attr, find_byte, is_safe_img_src};
+use crate::{Block, Mark, MarkRange, TextEdit};
 
 const MARK_TAG_COUNT: usize = 7;
+/// Maximum element capacity kept warm per pooled buffer after an active trim hook fires.
+const ACTIVE_TRIM_CAP: usize = 64;
+/// Maximum element capacity kept warm per pooled buffer between calls in steady state.
+const MAX_RETAINED_CAP: usize = 256;
+const DIR_NONE: u8 = 0;
+const DIR_LTR: u8 = 1;
+const DIR_RTL: u8 = 2;
 
 fn close_list(kind: ListKind, out: &mut String) {
     out.push_str(if kind == ListKind::Bullet { "</ul>" } else { "</ol>" });
 }
 
-struct InlineState<'a, 'b> {
-    text: &'a str,
-    export_image: Option<&'b mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
-    scratch: MarkSweepScratch<'a>,
+#[inline]
+fn dir_attr(dirs_rtl: &[u8], idx: usize) -> &'static str {
+    match dirs_rtl.get(idx).copied().unwrap_or(DIR_NONE) {
+        DIR_LTR => " dir=\"ltr\"",
+        DIR_RTL => " dir=\"rtl\"",
+        _ => "",
+    }
 }
 
-/// Reusable per-call scratch buffers for sweeping `edit.marks()` once across all serialized
-/// paragraphs instead of rescanning every mark and allocating fresh vectors per paragraph.
-struct MarkSweepScratch<'a> {
-    /// Prefix of `edit.marks()` (sorted by `start`, not `end`) with `m.start <= range_end`.
+/// Per-thread `'static` scratch buffers reused across [`serialize_html_with`] calls.
+#[derive(Default)]
+struct HtmlSerializeScratch {
+    paras: Vec<(Range<usize>, Block, bool)>,
+    /// Populated only when at least one collected non-code block resolves to RTL.
+    dirs_rtl: Vec<u8>,
+    open_lists: Vec<ListKind>,
+    marks: MarkSweepScratch,
+}
+
+#[inline]
+fn clear_and_cap_vec<T>(vec: &mut Vec<T>, max_cap: usize) -> usize {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+        if vec.capacity() > max_cap { *vec = Vec::new(); }
+    }
+    vec.capacity()
+}
+
+impl HtmlSerializeScratch {
+    fn clear_and_cap(&mut self, cap: usize) -> bool {
+        self.marks.cursor = 0;
+        self.marks.sub.cursor = 0;
+        self.marks.sub.pos = 0;
+        let kept = clear_and_cap_vec(&mut self.paras, cap)
+            | clear_and_cap_vec(&mut self.dirs_rtl, cap)
+            | clear_and_cap_vec(&mut self.open_lists, cap)
+            | clear_and_cap_vec(&mut self.marks.active_marks, cap)
+            | clear_and_cap_vec(&mut self.marks.active_pills, cap)
+            | clear_and_cap_vec(&mut self.marks.sub.active, cap)
+            | clear_and_cap_vec(&mut self.marks.span.bounds, cap)
+            | clear_and_cap_vec(&mut self.marks.span.covering, cap)
+            | clear_and_cap_vec(&mut self.marks.span.overflow, cap);
+        kept > 0
+    }
+}
+
+rune_core::tls::thread_local! {
+    static HTML_SERIALIZE_SCRATCH: RefCell<Option<HtmlSerializeScratch>> = const { RefCell::new(None) };
+    static HTML_SERIALIZE_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static HTML_SERIALIZE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn park_scratch(scratch: HtmlSerializeScratch, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    HTML_SERIALIZE_SCRATCH.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut()
+            && slot.is_none()
+            && HTML_SERIALIZE_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) == expected_epoch
+        {
+            *slot = incoming.take();
+        }
+    }).ok();
+    drop(incoming);
+}
+
+fn take_parked_scratch() -> Option<HtmlSerializeScratch> {
+    HTML_SERIALIZE_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+fn trim_html_serialize_scratch() {
+    let epoch = HTML_SERIALIZE_REST_EPOCH
+        .try_with(|e| { let next = e.get().wrapping_add(1); e.set(next); next })
+        .ok();
+    let Some(mut scratch) = take_parked_scratch() else { return };
+    if let Some(epoch) = epoch && scratch.clear_and_cap(ACTIVE_TRIM_CAP) {
+        park_scratch(scratch, epoch);
+    }
+}
+
+fn release_html_serialize_scratch() {
+    HTML_SERIALIZE_REST_EPOCH.try_with(|e| e.set(e.get().wrapping_add(1))).ok();
+    drop(take_parked_scratch());
+}
+
+#[cold]
+#[inline(never)]
+fn register_hooks() {
+    register_thread_trim_hook(trim_html_serialize_scratch);
+    register_thread_rest_hook(release_html_serialize_scratch);
+}
+
+struct HtmlSerializeScratchGuard {
+    scratch: HtmlSerializeScratch,
+    rest_epoch: u64,
+}
+
+impl Drop for HtmlSerializeScratchGuard {
+    fn drop(&mut self) {
+        let stale = self.rest_epoch.wrapping_add(1);
+        if HTML_SERIALIZE_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch { return; }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.clear_and_cap(MAX_RETAINED_CAP) { park_scratch(scratch, self.rest_epoch); }
+    }
+}
+
+/// Runs `f` with a cleared [`HtmlSerializeScratch`] from TLS, or a fresh fallback on re-entry or teardown.
+fn with_html_serialize_scratch<R>(f: impl FnOnce(&mut HtmlSerializeScratch) -> R) -> R {
+    if !HTML_SERIALIZE_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_hooks();
+    }
+    let rest_epoch = HTML_SERIALIZE_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut guard = HtmlSerializeScratchGuard { scratch: take_parked_scratch().unwrap_or_default(), rest_epoch };
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
+}
+
+struct InlineState<'a, 'b, 'c> {
+    text: &'a str,
     marks: &'a [MarkRange],
-    /// Next unread index in `marks`; advances monotonically across paragraphs.
+    export_image: Option<&'b mut dyn FnMut(&str, &str) -> Option<HtmlImage>>,
+    scratch: &'c mut MarkSweepScratch,
+}
+
+/// Reusable `'static` scratch buffers for sweeping `edit.marks()` once across serialized paragraphs.
+#[derive(Default)]
+struct MarkSweepScratch {
     cursor: usize,
-    /// Non-pill marks in original order with `m.start <= para_end && m.end >= para_start`.
-    active_marks: Vec<&'a MarkRange>,
-    /// Pill marks in original order with `m.start <= para_end && m.end >= para_start`.
-    active_pills: Vec<&'a MarkRange>,
-    /// Intra-paragraph sweep over `active_marks` when splitting around one or more pills.
-    sub: SubSweep<'a>,
-    /// Reused boundary, covering-mark, and duplicate-order overflow buffers for [`serialize_marks`].
-    span: SpanScratch<'a>,
+    active_marks: Vec<usize>,
+    active_pills: Vec<usize>,
+    sub: SubSweep,
+    span: SpanScratch,
 }
 
 #[derive(Default)]
-struct SubSweep<'a> {
+struct SubSweep {
     cursor: usize,
     pos: usize,
-    active: Vec<&'a MarkRange>,
+    active: Vec<usize>,
 }
 
 #[derive(Default)]
-struct SpanScratch<'a> {
+struct SpanScratch {
     bounds: Vec<usize>,
-    covering: Vec<&'a MarkRange>,
-    /// Empty (unallocated) for canonical documents where each `order` in `0..MARK_TAG_COUNT`
-    /// appears at most once per span; preserves duplicate-order tags in input order if
-    /// unnormalized marks reach [`serialize_html_with`] directly.
-    overflow: Vec<MarkTag<'a>>,
+    covering: Vec<usize>,
+    /// `(order, mark_idx)` pairs; empty (unallocated) when each `order` appears at most once per span.
+    overflow: Vec<(u8, usize)>,
 }
 
-impl<'a> MarkSweepScratch<'a> {
-    fn new(marks: &'a [MarkRange], end: usize) -> Self {
-        let limit = marks.partition_point(|m| m.start <= end);
-        Self {
-            marks: &marks[..limit],
-            cursor: 0,
-            active_marks: Vec::new(),
-            active_pills: Vec::new(),
-            sub: SubSweep::default(),
-            span: SpanScratch::default(),
-        }
+impl MarkSweepScratch {
+    fn reset<'a>(&mut self, marks: &'a [MarkRange], end: usize) -> &'a [MarkRange] {
+        self.cursor = 0;
+        self.active_marks.clear();
+        self.active_pills.clear();
+        self.sub.reset();
+        self.span.bounds.clear();
+        self.span.covering.clear();
+        self.span.overflow.clear();
+        &marks[..marks.partition_point(|m| m.start <= end)]
     }
 
-    /// Advances the sweep to a non-decreasing paragraph slice `start..end`.
-    ///
-    /// Because `marks` is ordered by `start` rather than `end`, a long spanning mark such as
-    /// `0..10_000` sits ahead of short marks like `50..60`; retain surviving marks across
-    /// paragraphs and stop only on `m.start <= end` instead of binary-searching `m.end`.
-    fn advance_to(&mut self, start: usize, end: usize) {
-        self.active_marks.retain(|m| m.end >= start);
-        self.active_pills.retain(|m| m.end >= start);
-        while self.cursor < self.marks.len() && self.marks[self.cursor].start <= end {
-            let m = &self.marks[self.cursor];
+    /// Advances the sweep to non-decreasing `start..end` (marks are sorted by `start`, not `end`).
+    fn advance_to(&mut self, marks: &[MarkRange], start: usize, end: usize) {
+        self.active_marks.retain(|&i| marks[i].end >= start);
+        self.active_pills.retain(|&i| marks[i].end >= start);
+        while self.cursor < marks.len() && marks[self.cursor].start <= end {
+            let m = &marks[self.cursor];
             if m.end >= start {
-                if m.mark.is_pill() {
-                    self.active_pills.push(m);
-                } else {
-                    self.active_marks.push(m);
-                }
+                if m.mark.is_pill() { self.active_pills.push(self.cursor); } else { self.active_marks.push(self.cursor); }
             }
             self.cursor += 1;
         }
     }
 }
 
-impl<'a> SubSweep<'a> {
+impl SubSweep {
     fn reset(&mut self) {
         self.cursor = 0;
         self.pos = 0;
         self.active.clear();
     }
 
-    fn window(&mut self, marks: &[&'a MarkRange], start: usize, end: usize) -> &[&'a MarkRange] {
-        if start < self.pos {
-            self.reset();
-        }
+    fn window(&mut self, marks: &[MarkRange], active: &[usize], start: usize, end: usize) -> &[usize] {
+        if start < self.pos { self.reset(); }
         self.pos = start;
-        self.active.retain(|m| m.end >= start);
-        while self.cursor < marks.len() && marks[self.cursor].start <= end {
-            let m = marks[self.cursor];
-            if m.end >= start {
-                self.active.push(m);
-            }
+        self.active.retain(|&i| marks[i].end >= start);
+        while self.cursor < active.len() && marks[active[self.cursor]].start <= end {
+            let idx = active[self.cursor];
+            if marks[idx].end >= start { self.active.push(idx); }
             self.cursor += 1;
         }
         &self.active
@@ -113,28 +223,83 @@ impl<'a> SubSweep<'a> {
 }
 
 fn emit_block(
-    paras: &[(usize, Range<usize>, Block, bool)],
-    dirs: &[&str],
+    paras: &[(Range<usize>, Block, bool)],
+    dirs_rtl: &[u8],
     idx: &mut usize,
     tag: &str,
     block: Block,
-    inline: &mut InlineState<'_, '_>,
+    inline: &mut InlineState<'_, '_, '_>,
     out: &mut String,
 ) {
     out.push('<');
     out.push_str(tag);
-    out.push_str(dirs[*idx]);
+    out.push_str(dir_attr(dirs_rtl, *idx));
     out.push('>');
-    serialize_inline(inline, paras[*idx].1.clone(), out);
+    serialize_inline(inline, paras[*idx].0.clone(), out);
     *idx += 1;
-    while *idx < paras.len() && paras[*idx].3 && paras[*idx].2 == block {
+    while *idx < paras.len() && paras[*idx].2 && paras[*idx].1 == block {
         out.push_str("<br>");
-        serialize_inline(inline, paras[*idx].1.clone(), out);
+        serialize_inline(inline, paras[*idx].0.clone(), out);
         *idx += 1;
     }
     out.push_str("</");
     out.push_str(tag);
     out.push('>');
+}
+
+/// Streams `\n`-delimited lines up through `end`, matching `edit.paragraphs()` and inherited direction,
+/// and populates `dirs_rtl` only once a collected non-code block resolves to RTL.
+fn collect_paragraphs(
+    edit: &TextEdit,
+    start: usize,
+    end: usize,
+    paras: &mut Vec<(Range<usize>, Block, bool)>,
+    dirs_rtl: &mut Vec<u8>,
+) {
+    let (bytes, soft) = (edit.text.as_bytes(), edit.soft_breaks.as_slice());
+    let len = bytes.len();
+    let forced = edit.forced_dir().map(|f| if f == Flow::Rtl { Direction::Rtl } else { Direction::Ltr });
+    let (mut sb, mut line_start, mut line_idx) = (0usize, 0usize, 0usize);
+    let (mut last_dir, mut first_strong_para, mut rtl) = (None, None, false);
+    while line_start <= end {
+        let line_end = find_byte(&bytes[line_start..], b'\n').map_or(len, |rel| line_start + rel);
+        last_dir = forced.or_else(|| Direction::of(&edit.text[line_start..line_end])).or(last_dir);
+        let p_end_with_nl = if line_end < len { line_end + 1 } else { line_end };
+        if p_end_with_nl >= start {
+            let (sub_start, sub_end) = (line_start.max(start), line_end.min(end));
+            if sub_start <= sub_end
+                && (sub_start < sub_end || start == end || (line_start >= start && line_end <= end))
+            {
+                let block = edit.blocks.get(line_idx);
+                let soft_break = if line_start > start && !soft.is_empty() {
+                    let key = line_idx as u32;
+                    while sb < soft.len() && soft[sb] < key { sb += 1; }
+                    soft.get(sb) == Some(&key)
+                } else { false };
+                let cur = paras.len();
+                if first_strong_para.is_none() && last_dir.is_some() { first_strong_para = Some(cur); }
+                if !rtl && block != Block::Code && last_dir == Some(Direction::Rtl) {
+                    rtl = true;
+                    let strong_from = first_strong_para.unwrap_or(cur);
+                    dirs_rtl.reserve(cur + 1);
+                    for (j, (_, blk, _)) in paras.iter().enumerate() {
+                        dirs_rtl.push(if *blk == Block::Code || j >= strong_from { DIR_LTR } else { DIR_NONE });
+                    }
+                }
+                if rtl {
+                    dirs_rtl.push(match (block, last_dir) {
+                        (Block::Code, _) | (_, Some(Direction::Ltr)) => DIR_LTR,
+                        (_, Some(Direction::Rtl)) => DIR_RTL,
+                        _ => DIR_NONE,
+                    });
+                }
+                paras.push((sub_start..sub_end, block, soft_break));
+            }
+        }
+        if line_end == len { break; }
+        line_start = line_end + 1;
+        line_idx += 1;
+    }
 }
 
 /// Serializes byte range `range` of `edit` to HTML, optionally mapping [`Mark::Pill`] runs to
@@ -146,168 +311,100 @@ pub(crate) fn serialize_html_with(
 ) -> String {
     let start = range.start.min(edit.text.len());
     let end = range.end.min(edit.text.len()).max(start);
-    if start == end && edit.blocks.is_empty() {
-        return String::new();
-    }
-
-    let all_paras = edit.paragraphs();
-    // Collect paragraphs intersecting `start..end`
-    let mut paras: Vec<(usize, Range<usize>, Block, bool)> = Vec::with_capacity(all_paras.len());
-    for p in &all_paras {
-        let p_end_with_nl = if p.range.end < edit.text.len() { p.range.end + 1 } else { p.range.end };
-        if p.range.start <= end && p_end_with_nl >= start {
-            let sub_start = p.range.start.max(start);
-            let sub_end = p.range.end.min(end);
-            if sub_start <= sub_end
-                && (sub_start < sub_end || start == end || (p.range.start >= start && p.range.end <= end))
-            {
-                paras.push((p.index, sub_start..sub_end, p.block, p.soft_break && p.range.start > start));
-            }
-        }
-    }
-
-    let dirs = block_dirs(edit, &all_paras, &paras);
-    let mut out = String::with_capacity(end.saturating_sub(start));
-    let mut inline = InlineState {
-        text: &edit.text,
-        export_image,
-        scratch: MarkSweepScratch::new(edit.marks(), end),
-    };
-    let mut idx = 0;
-    while idx < paras.len() {
-        let (_, _, block, _) = paras[idx];
-        match block {
-            Block::Code => {
-                out.push_str("<pre");
-                out.push_str(dirs[idx]);
-                out.push_str("><code>");
-                let mut first = true;
-                while idx < paras.len() && paras[idx].2 == Block::Code {
-                    if !first {
-                        out.push('\n');
+    if start == end && edit.blocks.is_empty() { return String::new(); }
+    with_html_serialize_scratch(|scratch| {
+        let HtmlSerializeScratch { paras, dirs_rtl, open_lists, marks: mark_scratch } = scratch;
+        paras.clear();
+        dirs_rtl.clear();
+        open_lists.clear();
+        collect_paragraphs(edit, start, end, paras, dirs_rtl);
+        if paras.is_empty() { return String::new(); }
+        let mut out = String::with_capacity(end.saturating_sub(start));
+        let marks = mark_scratch.reset(edit.marks(), end);
+        let mut inline = InlineState { text: &edit.text, marks, export_image, scratch: mark_scratch };
+        let mut idx = 0;
+        while idx < paras.len() {
+            let block = paras[idx].1;
+            match block {
+                Block::Code => {
+                    out.push_str("<pre");
+                    out.push_str(dir_attr(dirs_rtl, idx));
+                    out.push_str("><code>");
+                    let mut first = true;
+                    while idx < paras.len() && paras[idx].1 == Block::Code {
+                        if !first { out.push('\n'); }
+                        first = false;
+                        escape_html(&edit.text[paras[idx].0.clone()], &mut out);
+                        idx += 1;
                     }
-                    first = false;
-                    let r = &paras[idx].1;
-                    escape_html(&edit.text[r.clone()], &mut out);
+                    out.push_str("</code></pre>");
+                }
+                Block::Bullet(_) | Block::Numbered(_) => {
+                    open_lists.clear();
+                    while idx < paras.len() && paras[idx].1.is_list() {
+                        let blk = paras[idx].1;
+                        let (kind, level) = match blk {
+                            Block::Bullet(l) => (ListKind::Bullet, l as usize),
+                            Block::Numbered(l) => (ListKind::Numbered, l as usize),
+                            _ => unreachable!(),
+                        };
+                        let target_depth = level + 1;
+                        while open_lists.len() > target_depth && let Some(k) = open_lists.pop() { close_list(k, &mut out); }
+                        if open_lists.len() == target_depth && open_lists.last() != Some(&kind) && let Some(k) = open_lists.pop() { close_list(k, &mut out); }
+                        while open_lists.len() < target_depth {
+                            let k = if open_lists.len() + 1 == target_depth { kind } else { *open_lists.last().unwrap_or(&kind) };
+                            out.push_str(if k == ListKind::Bullet { "<ul" } else { "<ol" });
+                            out.push_str(dir_attr(dirs_rtl, idx));
+                            out.push('>');
+                            open_lists.push(k);
+                        }
+                        emit_block(paras, dirs_rtl, &mut idx, "li", blk, &mut inline, &mut out);
+                    }
+                    while let Some(k) = open_lists.pop() { close_list(k, &mut out); }
+                }
+                Block::Quote => emit_block(paras, dirs_rtl, &mut idx, "blockquote", Block::Quote, &mut inline, &mut out),
+                Block::Heading(l) => {
+                    let tag = match l.clamp(1, crate::MAX_HEADING_LEVEL) {
+                        1 => "h1",
+                        2 => "h2",
+                        3 => "h3",
+                        4 => "h4",
+                        5 => "h5",
+                        _ => "h6",
+                    };
+                    emit_block(paras, dirs_rtl, &mut idx, tag, block, &mut inline, &mut out);
+                }
+                Block::Rule => {
+                    out.push_str("<hr>");
                     idx += 1;
                 }
-                out.push_str("</code></pre>");
+                Block::Paragraph => emit_block(paras, dirs_rtl, &mut idx, "p", Block::Paragraph, &mut inline, &mut out),
             }
-            Block::Bullet(_) | Block::Numbered(_) => {
-                // Group consecutive list items and emit properly nested `<ul>` / `<ol>`
-                let mut open_lists: Vec<ListKind> = Vec::new();
-                while idx < paras.len() && paras[idx].2.is_list() {
-                    let blk = paras[idx].2;
-                    let (kind, level) = match blk {
-                        Block::Bullet(l) => (ListKind::Bullet, l as usize),
-                        Block::Numbered(l) => (ListKind::Numbered, l as usize),
-                        _ => unreachable!(),
-                    };
-                    let target_depth = level + 1;
-                    while open_lists.len() > target_depth && let Some(k) = open_lists.pop() { close_list(k, &mut out); }
-                    if open_lists.len() == target_depth && open_lists.last() != Some(&kind) && let Some(k) = open_lists.pop() { close_list(k, &mut out); }
-                    while open_lists.len() < target_depth {
-                        let k = if open_lists.len() + 1 == target_depth {
-                            kind
-                        } else {
-                            *open_lists.last().unwrap_or(&kind)
-                        };
-                        out.push_str(if k == ListKind::Bullet { "<ul" } else { "<ol" });
-                        out.push_str(dirs[idx]);
-                        out.push('>');
-                        open_lists.push(k);
-                    }
-                    emit_block(&paras, &dirs, &mut idx, "li", blk, &mut inline, &mut out);
-                }
-                while let Some(k) = open_lists.pop() {
-                    close_list(k, &mut out);
-                }
-            }
-            Block::Quote => emit_block(&paras, &dirs, &mut idx, "blockquote", Block::Quote, &mut inline, &mut out),
-            Block::Heading(l) => {
-                let tag = match l.clamp(1, crate::MAX_HEADING_LEVEL) {
-                    1 => "h1",
-                    2 => "h2",
-                    3 => "h3",
-                    4 => "h4",
-                    5 => "h5",
-                    _ => "h6",
-                };
-                emit_block(&paras, &dirs, &mut idx, tag, block, &mut inline, &mut out);
-            }
-            Block::Rule => {
-                out.push_str("<hr>");
-                idx += 1;
-            }
-            Block::Paragraph => emit_block(&paras, &dirs, &mut idx, "p", Block::Paragraph, &mut inline, &mut out),
         }
-    }
-    out
-}
-
-/// Each copied block's ` dir` attribute, by `paras` index: the direction the field showed it in
-/// (its first strong character's, else the paragraph before it's, or the one Ctrl+Shift set),
-/// and code left to right. Word, Mail and browsers then lay a right-to-left copy out as it was
-/// shown. A copy with no right-to-left block has none, so it is as it always was.
-fn block_dirs(
-    edit: &TextEdit,
-    all_paras: &[ParagraphInfo],
-    paras: &[(usize, Range<usize>, Block, bool)],
-) -> Vec<&'static str> {
-    let Some(last_idx) = paras.last().map(|p| p.0) else {
-        return Vec::new();
-    };
-    let forced = edit.forced_dir().map(|f| if f == Flow::Rtl { Direction::Rtl } else { Direction::Ltr });
-    let end_idx = (last_idx + 1).min(all_paras.len());
-    let mut last = None;
-    let shown: Vec<Option<Direction>> = all_paras[..end_idx]
-        .iter()
-        .map(|p| {
-            last = forced.or_else(|| Direction::of(&edit.text[p.range.clone()])).or(last);
-            last
-        })
-        .collect();
-    let at = |i: usize| shown.get(i).copied().flatten();
-    let rtl = paras.iter().any(|p| p.2 != Block::Code && at(p.0) == Some(Direction::Rtl));
-    paras
-        .iter()
-        .map(|p| match (p.2, at(p.0)) {
-            _ if !rtl => "",
-            (Block::Code, _) | (_, Some(Direction::Ltr)) => " dir=\"ltr\"",
-            (_, Some(Direction::Rtl)) => " dir=\"rtl\"",
-            _ => "",
-        })
-        .collect()
+        out
+    })
 }
 
 /// Serializes inline marks within `range` (a single line/paragraph slice) to HTML. A pill
 /// wholly inside `range` is exported via `export_image` when provided and safe (wrapped in any
 /// non-pill marks covering the entire pill range), or else as one `<span data-pill>` around its
-/// label's own marks so marks crossing its edges never split it; a pill cut by `range` is plain
-/// text.
-fn serialize_inline(inline: &mut InlineState<'_, '_>, range: Range<usize>, out: &mut String) {
-    let text = inline.text;
-    let export_image = &mut inline.export_image;
-    let scratch = &mut inline.scratch;
-    scratch.advance_to(range.start, range.end);
-    let has_pill = scratch
-        .active_pills
-        .iter()
-        .any(|m| range.start <= m.start && m.end <= range.end);
-    if !has_pill {
-        serialize_marks(text, range, &scratch.active_marks, &mut scratch.span, out);
+/// label's own marks so marks crossing its edges never split it; a pill cut by `range` is plain text.
+fn serialize_inline(inline: &mut InlineState<'_, '_, '_>, range: Range<usize>, out: &mut String) {
+    let (text, marks, export_image, scratch) = (inline.text, inline.marks, &mut inline.export_image, &mut *inline.scratch);
+    scratch.advance_to(marks, range.start, range.end);
+    if !scratch.active_pills.iter().any(|&i| range.start <= marks[i].start && marks[i].end <= range.end) {
+        serialize_marks(text, marks, range, &scratch.active_marks, &mut scratch.span, out);
         return;
     }
     scratch.sub.reset();
     let mut at = range.start;
-    for &m in &scratch.active_pills {
-        if m.start < range.start || m.end > range.end {
-            continue;
-        }
+    for &pill_idx in &scratch.active_pills {
+        let m = &marks[pill_idx];
+        if m.start < range.start || m.end > range.end { continue; }
         let Some(id) = m.mark.pill_id() else { continue };
         if at < m.start {
-            let cands = scratch.sub.window(&scratch.active_marks, at, m.start);
-            serialize_marks(text, at..m.start, cands, &mut scratch.span, out);
+            let cands = scratch.sub.window(marks, &scratch.active_marks, at, m.start);
+            serialize_marks(text, marks, at..m.start, cands, &mut scratch.span, out);
         }
         let exported = export_image
             .as_deref_mut()
@@ -316,16 +413,13 @@ fn serialize_inline(inline: &mut InlineState<'_, '_>, range: Range<usize>, out: 
         if let Some(img) = exported {
             let mut outer = [None; MARK_TAG_COUNT];
             scratch.span.overflow.clear();
-            let cands = scratch.sub.window(&scratch.active_marks, m.start, m.end);
-            for &om in cands {
-                if om.start <= m.start
-                    && m.end <= om.end
-                    && let Some(tag) = mark_tag(&om.mark)
-                {
-                    insert_mark_tag(&mut outer, &mut scratch.span.overflow, tag);
+            for &mark_idx in scratch.sub.window(marks, &scratch.active_marks, m.start, m.end) {
+                let om = &marks[mark_idx];
+                if om.start <= m.start && m.end <= om.end && let Some(tag) = mark_tag(&om.mark) {
+                    insert_mark_tag(&mut outer, &mut scratch.span.overflow, mark_idx, tag);
                 }
             }
-            open_mark_tags(&outer, &scratch.span.overflow, out);
+            open_mark_tags(marks, &outer, &scratch.span.overflow, out);
             out.push_str("<img src=\"");
             escape_html_attr(img.src(), out);
             out.push('"');
@@ -335,22 +429,22 @@ fn serialize_inline(inline: &mut InlineState<'_, '_>, range: Range<usize>, out: 
                 out.push('"');
             }
             out.push('>');
-            close_mark_tags(&outer, &scratch.span.overflow, out);
+            close_mark_tags(marks, &outer, &scratch.span.overflow, out);
         } else {
             out.push_str("<span data-pill=\"");
             escape_html_attr(id, out);
             out.push_str("\">");
             if m.start < m.end {
-                let cands = scratch.sub.window(&scratch.active_marks, m.start, m.end);
-                serialize_marks(text, m.range(), cands, &mut scratch.span, out);
+                let cands = scratch.sub.window(marks, &scratch.active_marks, m.start, m.end);
+                serialize_marks(text, marks, m.range(), cands, &mut scratch.span, out);
             }
             out.push_str("</span>");
         }
         at = m.end;
     }
     if at < range.end {
-        let cands = scratch.sub.window(&scratch.active_marks, at, range.end);
-        serialize_marks(text, at..range.end, cands, &mut scratch.span, out);
+        let cands = scratch.sub.window(marks, &scratch.active_marks, at, range.end);
+        serialize_marks(text, marks, at..range.end, cands, &mut scratch.span, out);
     }
 }
 
@@ -378,43 +472,32 @@ fn mark_tag(m: &Mark) -> Option<MarkTag<'_>> {
 
 fn insert_mark_tag<'a>(
     slots: &mut [Option<MarkTag<'a>>; MARK_TAG_COUNT],
-    overflow: &mut Vec<MarkTag<'a>>,
+    overflow: &mut Vec<(u8, usize)>,
+    mark_idx: usize,
     tag: MarkTag<'a>,
 ) {
     let slot = &mut slots[tag.order as usize];
-    if slot.is_none() {
-        *slot = Some(tag);
-    } else {
-        overflow.push(tag);
-    }
+    if slot.is_none() { *slot = Some(tag); } else { overflow.push((tag.order, mark_idx)); }
 }
 
-fn open_mark_tags(
-    slots: &[Option<MarkTag<'_>>; MARK_TAG_COUNT],
-    overflow: &[MarkTag<'_>],
-    out: &mut String,
-) {
+fn open_mark_tags(marks: &[MarkRange], slots: &[Option<MarkTag<'_>>; MARK_TAG_COUNT], overflow: &[(u8, usize)], out: &mut String) {
     for (order, slot) in slots.iter().enumerate() {
         let Some(t) = slot else { continue };
         open_mark_tag(t, out);
-        for extra in overflow {
-            if extra.order as usize == order {
-                open_mark_tag(extra, out);
+        for &(extra_order, mark_idx) in overflow {
+            if usize::from(extra_order) == order && let Some(extra) = mark_tag(&marks[mark_idx].mark) {
+                open_mark_tag(&extra, out);
             }
         }
     }
 }
 
-fn close_mark_tags(
-    slots: &[Option<MarkTag<'_>>; MARK_TAG_COUNT],
-    overflow: &[MarkTag<'_>],
-    out: &mut String,
-) {
+fn close_mark_tags(marks: &[MarkRange], slots: &[Option<MarkTag<'_>>; MARK_TAG_COUNT], overflow: &[(u8, usize)], out: &mut String) {
     for (order, slot) in slots.iter().enumerate().rev() {
         let Some(t) = slot else { continue };
-        for extra in overflow.iter().rev() {
-            if extra.order as usize == order {
-                close_mark_tag(extra, out);
+        for &(extra_order, mark_idx) in overflow.iter().rev() {
+            if usize::from(extra_order) == order && let Some(extra) = mark_tag(&marks[mark_idx].mark) {
+                close_mark_tag(&extra, out);
             }
         }
         close_mark_tag(t, out);
@@ -439,18 +522,18 @@ fn close_mark_tag(t: &MarkTag<'_>, out: &mut String) {
 }
 
 /// Serializes the inline marks other than pills within `range` from start-sorted `candidates`.
-fn serialize_marks<'a>(
+fn serialize_marks(
     text: &str,
+    marks: &[MarkRange],
     range: Range<usize>,
-    candidates: &[&'a MarkRange],
-    span: &mut SpanScratch<'a>,
+    candidates: &[usize],
+    span: &mut SpanScratch,
     out: &mut String,
 ) {
-    if range.is_empty() {
-        return;
-    }
+    if range.is_empty() { return; }
     span.bounds.clear();
-    for &m in candidates {
+    for &i in candidates {
+        let m = &marks[i];
         if m.start < range.end && m.end > range.start {
             span.bounds.push(m.start.clamp(range.start, range.end));
             span.bounds.push(m.end.clamp(range.start, range.end));
@@ -464,35 +547,27 @@ fn serialize_marks<'a>(
     span.bounds.push(range.end);
     rune_core::sort::sort_usize(&mut span.bounds);
     span.bounds.dedup();
-
-    // `candidates` is sorted by start (as `marks()` is): sweep it instead of rescanning.
     span.covering.clear();
     let mut next = 0;
     for w in span.bounds.windows(2) {
         let (a, b) = (w[0], w[1]);
-        if a >= b {
-            continue;
-        }
-        span.covering.retain(|m| m.end > a);
-        while next < candidates.len() && candidates[next].start <= a {
-            let m = candidates[next];
-            if m.end > a {
-                span.covering.push(m);
-            }
+        if a >= b { continue; }
+        span.covering.retain(|&i| marks[i].end > a);
+        while next < candidates.len() && marks[candidates[next]].start <= a {
+            let idx = candidates[next];
+            if marks[idx].end > a { span.covering.push(idx); }
             next += 1;
         }
-        // Canonical nesting order: Link, Color, Bold, Italic, Underline, Strike, Code.
-        // Normalized marks never overlap within a kind, so `order` is unique per covering span.
         let mut slots = [None; MARK_TAG_COUNT];
         span.overflow.clear();
-        for &m in &span.covering {
-            if let Some(tag) = mark_tag(&m.mark) {
-                insert_mark_tag(&mut slots, &mut span.overflow, tag);
+        for &mark_idx in &span.covering {
+            if let Some(tag) = mark_tag(&marks[mark_idx].mark) {
+                insert_mark_tag(&mut slots, &mut span.overflow, mark_idx, tag);
             }
         }
-        open_mark_tags(&slots, &span.overflow, out);
+        open_mark_tags(marks, &slots, &span.overflow, out);
         escape_html(&text[a..b], out);
-        close_mark_tags(&slots, &span.overflow, out);
+        close_mark_tags(marks, &slots, &span.overflow, out);
     }
 }
 
@@ -558,14 +633,15 @@ mod tests {
             MarkRange::new(10..12, Mark::Code),
             MarkRange::new(80..90, Mark::Underline),
         ];
-        let mut scratch = MarkSweepScratch::new(&marks, 20);
-        assert_eq!(scratch.marks.len(), 3);
-        scratch.advance_to(0, 5);
+        let mut scratch = MarkSweepScratch::default();
+        let prefix = scratch.reset(&marks, 20);
+        assert_eq!(prefix.len(), 3);
+        scratch.advance_to(prefix, 0, 5);
         assert_eq!((scratch.cursor, scratch.active_marks.len()), (2, 2));
-        scratch.advance_to(10, 15);
+        scratch.advance_to(prefix, 10, 15);
         assert_eq!((scratch.cursor, scratch.active_marks.len()), (3, 2));
-        assert_eq!(scratch.active_marks[0].mark, Mark::Bold);
-        assert_eq!(scratch.active_marks[1].mark, Mark::Code);
+        assert_eq!(prefix[scratch.active_marks[0]].mark, Mark::Bold);
+        assert_eq!(prefix[scratch.active_marks[1]].mark, Mark::Code);
     }
 
     #[test]
@@ -644,3 +720,4 @@ mod tests {
         );
     }
 }
+#[cfg(test)] #[path = "serialize_fast_tests.rs"] mod serialize_fast_tests;
