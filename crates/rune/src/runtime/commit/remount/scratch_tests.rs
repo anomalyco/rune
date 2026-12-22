@@ -51,8 +51,8 @@ fn scroll_remount_reuses_spine_and_old_to_new_scratch_and_rest_shrinks_them() {
         rt.commit.memo_reuse.remount_old_to_new.as_ptr(),
         rt.commit.memo_reuse.remount_old_to_new.capacity(),
     );
-    assert!(spine_buf0.1 >= rt.tree.nodes.len());
-    assert!(map_buf0.1 >= rt.tree.nodes.len());
+    assert!(spine_buf0.1 >= rt.tree.live_len());
+    assert!(map_buf0.1 >= rt.tree.live_len());
     assert!(rt.commit.memo_reuse.remount_spine.is_empty());
     assert!(rt.commit.memo_reuse.remount_old_to_new.is_empty());
 
@@ -121,16 +121,16 @@ fn remount_growth_reserves_spine_and_old_to_new_for_post_emit_node_count() {
     });
     rt.frame(1.0 / 60.0);
     assert!(
-        rt.commit.memo_reuse.remount_spine.capacity() >= rt.tree.nodes.len(),
+        rt.commit.memo_reuse.remount_spine.capacity() >= rt.tree.live_len(),
         "remount_spine capacity ({}) must cover post-emit nodes.len() ({})",
         rt.commit.memo_reuse.remount_spine.capacity(),
-        rt.tree.nodes.len()
+        rt.tree.live_len()
     );
     assert!(
-        rt.commit.memo_reuse.remount_old_to_new.capacity() >= rt.tree.nodes.len(),
+        rt.commit.memo_reuse.remount_old_to_new.capacity() >= rt.tree.live_len(),
         "remount_old_to_new capacity ({}) must cover post-emit nodes.len() ({})",
         rt.commit.memo_reuse.remount_old_to_new.capacity(),
-        rt.tree.nodes.len()
+        rt.tree.live_len()
     );
     assert!(rt.commit.memo_reuse.remount_spine.is_empty());
     assert!(rt.commit.memo_reuse.remount_old_to_new.is_empty());

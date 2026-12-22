@@ -46,8 +46,8 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
         "{step}: live_count must equal present_len"
     );
     assert_eq!(
-        memo_rt.tree.nodes.len(),
-        fresh_rt.tree.nodes.len(),
+        memo_rt.tree.live_len(),
+        fresh_rt.tree.live_len(),
         "{step}: node count"
     );
     for (idx, (a, b)) in memo_rt

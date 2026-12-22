@@ -40,7 +40,7 @@ fn frame_done(animating: bool, editor: Option<EditorConfig>) -> Event {
 
 fn scroll_y_of(core: &crate::runtime::RuntimeCore, key: &str) -> f64 {
     let i = core.live_named(None, key).expect("live scroll viewport");
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.offset)
 }
 

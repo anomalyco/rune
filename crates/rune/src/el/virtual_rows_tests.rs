@@ -141,7 +141,7 @@ fn only_the_window_builds_and_scrolling_builds_what_comes_in() {
     let first = built();
     assert!(!first.is_empty() && first.len() < 60, "built {} rows", first.len());
     assert!(first.iter().all(|&i| i >= 4900), "pinned to the bottom, the tail builds: {first:?}");
-    assert!(rt.tree.nodes.len() < 400, "{} nodes", rt.tree.nodes.len());
+    assert!(rt.tree.live_len() < 400, "{} nodes", rt.tree.live_len());
     let (count, commits) = (first.len(), rt.stats.commits);
     for _ in 0..5 {
         rt.state.tick += 1;
@@ -861,12 +861,12 @@ fn culled_rows_unmount_their_whole_subtree_immediately() {
     for _ in 0..6 {
         rt.frame(1.0 / 60.0);
     }
-    assert!(rt.tree.nodes.iter().any(|n| n.path.ends_with("/r0/cell/txt")));
+    assert!(rt.tree.find_slot(|n| n.path.ends_with("/r0/cell/txt")).is_some());
     // Scroll far enough down that row 0 leaves the mounted overscan window.
     rt.wheel(150.0, 100.0, -2_000.0);
     rt.frame(1.0 / 60.0);
     assert!(
-        !rt.tree.nodes.iter().any(|n| n.path.contains("/r0/")),
+        !rt.tree.find_slot(|n| n.path.contains("/r0/")).is_some(),
         "culled row descendants are unmounted immediately, not left orphaned in nodes"
     );
 }
@@ -949,7 +949,7 @@ fn virtual_rows_time() {
                 after = after.max(start.elapsed().as_secs_f64() * 1e3);
             }
             println!("{name} prepend 60 to 3700: {ms:6.2} ms, {} view runs ({:.2} ms), {} shaped, {} nodes; slowest frame after {after:.2} ms",
-                VIEWS.get() - views, VIEW_NS.get() as f64 / 1e6, rt.text.shaped - shaped, rt.tree.nodes.len());
+                VIEWS.get() - views, VIEW_NS.get() as f64 / 1e6, rt.text.shaped - shaped, rt.tree.live_len());
         }
 
         // Reading up through history: which frames are slow, and do they shape?

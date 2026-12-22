@@ -834,7 +834,7 @@ fn loop_step_rewind_guard_covers_keyed_cycle_unkeyed_cycle_and_slides() {
             assert_eq!(mq_clip_fast.frame_words(k), mq_clip_ref.frame_words(k), "marquee words {k} differ");
         }
         // While Rewind is paused, marquee still runs on loop_step and keeps paint.drawn fresh.
-        let strip_idx = mq_fast.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("strip")).unwrap();
+        let strip_idx = mq_fast.core().tree.find_slot(|n| n.key.as_deref() == Some("strip")).unwrap();
         let drawn_before = mq_fast.core().paint.drawn[strip_idx][0];
         assert!(mq_fast.core_mut().loop_step(DT).is_ok(), "paused Rewind marquee stays on loop_step");
         assert!(mq_fast.core().paint.drawn[strip_idx][0] < drawn_before, "paint.drawn must stay fresh while paused");

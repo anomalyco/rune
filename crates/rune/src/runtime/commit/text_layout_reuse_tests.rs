@@ -533,7 +533,7 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
 
     let inline_rc = node_by_key(&rt, "with_inline").text_layout().unwrap().single().unwrap().clone();
     let trailing_rc = node_by_key(&rt, "with_trailing").text_layout().unwrap().single().unwrap().clone();
-    let y_of = |rt: &Runtime<State>, k: &str| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap())[1];
+    let y_of = |rt: &Runtime<State>, k: &str| rt.node_target(rt.tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap())[1];
     let badge_y0 = y_of(&rt, "inline_badge");
     let trail_y0 = y_of(&rt, "trailing_label");
 
@@ -551,14 +551,14 @@ fn inline_and_trailing_children_reposition_when_preserved_text_shifts_vertically
     rt.set_viewport((120.0, 400.0), 2.0);
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let badge_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
+    let badge_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
     assert!(super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (120.0, 400.0), env, &keys);
 
     rt.set_viewport((440.0, 400.0), 2.0);
     rt.frame(3.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let badge_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
+    let badge_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("elided_badge")).unwrap();
     assert!(!super::inline::is_elided_inline_child(&rt.core().tree.nodes, rt.core().geom(), badge_idx));
     assert_matches_fresh(&rt, State { header_h: 60.0 }, view, (440.0, 400.0), env, &keys);
 }
@@ -642,7 +642,7 @@ fn by_line_paragraphs_and_line_widgets_resize_and_shift_cleanly() {
         rt.set_paint_keep_strict(true);
         rt.frame(0.0);
 
-        let wy_of = |rt: &Runtime<InputState>| rt.node_target(rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("widget_0")).unwrap())[1];
+        let wy_of = |rt: &Runtime<InputState>| rt.node_target(rt.tree.find_slot(|n| n.key.as_deref() == Some("widget_0")).unwrap())[1];
         let widget_y0 = wy_of(&rt);
 
         rt.update(|s, _| s.header_h = 44.0);

@@ -74,8 +74,8 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
     let a = rt.core();
     let b = fresh.core();
     assert_eq!(
-        a.tree.nodes.len(),
-        b.tree.nodes.len(),
+        a.tree.live_len(),
+        b.tree.live_len(),
         "{label}: node count mismatch"
     );
     for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
@@ -128,12 +128,12 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
             .tree
             .node_index
             .get(ida)
-            .map(|&i| a.tree.nodes[i].path.as_str());
+            .map(|&i| a.tree.node(i).path.as_str());
         let pb = b
             .tree
             .node_index
             .get(idb)
-            .map(|&i| b.tree.nodes[i].path.as_str());
+            .map(|&i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit target path mismatch at {idx}");
         assert_eq!(
             ra.map(f32::to_bits),
@@ -501,17 +501,13 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
     let core = rt.core_mut();
     let s1 = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("s-1"))
+        .find_slot(|n| n.key.as_deref() == Some("s-1"))
         .unwrap();
     let s3 = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("s-3"))
+        .find_slot(|n| n.key.as_deref() == Some("s-3"))
         .unwrap();
-    let span_len = core.tree.nodes.len() - s1;
+    let span_len = core.tree.live_len() - s1;
     let coalesced = [memo_reuse::ReusedSpan {
         new_start: s1,
         old_start: s1,
@@ -524,7 +520,7 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
 
     // Perturb later coalesced sibling `s-3`'s resting Scene frame without changing `local`:
     // `clean_apply_spans` must NOT skip `s-3` even though `s-1` (span root) is resting.
-    let s3_id = core.tree.nodes[s3].id;
+    let s3_id = core.tree.node(s3).id;
     let s3_local = core.node_local(s3);
     let shifted = crate::runtime::MRect::new(
         s3_local.x + 12.0,
@@ -561,11 +557,9 @@ fn clean_apply_spans_checks_resting_and_replaced_view_on_later_coalesced_sibling
         .set(s3_id, rune_motion::prop::FRAME, s3_local);
     let list_idx = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("list"))
+        .find_slot(|n| n.key.as_deref() == Some("list"))
         .unwrap();
-    let list_path = core.tree.nodes[list_idx].path.as_str().to_owned();
+    let list_path = core.tree.node(list_idx).path.as_str().to_owned();
     let mut nodes_v = nodes;
     nodes_v[list_idx]
         .flags

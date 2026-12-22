@@ -379,21 +379,21 @@ fn a11y_clip_clips_nodes_text_runs_links_grid_nested_disjoint_and_live_pan() {
     assert_eq!(mirror.by_key("left").unwrap().1.bounds().unwrap().x0, 50.0);
 
     use crate::text::TextLayout::Paragraphs;
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long")).unwrap();
-    let spec = rt.tree.nodes[i].text().cloned().unwrap();
-    let input = rt.tree.nodes[i].input.clone();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("long")).unwrap();
+    let spec = rt.tree.node(i).text().cloned().unwrap();
+    let input = rt.tree.node(i).input.clone();
     let Paragraphs(waiting) = rt
         .text
         .layout_text(&spec.as_text_input_with(input.as_deref(), 1.0), true, 1.0, Some(120.0), crate::text::Alignment::Start, None)
     else {
         panic!("expected paragraph layout");
     };
-    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(waiting.clone())));
+    rt.core_mut().tree.node_mut(i).set_text_layout(Some(Paragraphs(waiting.clone())));
     mirror.apply(rt.a11y_update().unwrap());
     let (filled, _) =
         rt.text.fill_paragraphs(&waiting, std::time::Duration::ZERO, (0.0, 100.0), f32::INFINITY).unwrap();
     assert!(filled.waiting());
-    rt.core_mut().tree.nodes[i].set_text_layout(Some(Paragraphs(filled)));
+    rt.core_mut().tree.node_mut(i).set_text_layout(Some(Paragraphs(filled)));
     let delta = rt.a11y_update().expect("lazy fill delta");
     assert!(delta.nodes.iter().any(|(_, n)| {
         n.class_name() == Some(super::tree::LINE_CLASS) && n.bounds().is_some_and(|b| b.x0 == 50.0)

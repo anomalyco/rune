@@ -262,7 +262,7 @@ fn key_index_cache_reused_and_matches_relations() {
         let view = core.semantic_view();
         let mask = core.a11y_modal_mask();
         let rels = Relations::with_modal_mask_and_cache(mask.as_ref(), std::mem::take(cache));
-        for i in 0..core.tree.nodes.len() {
+        for i in 0..core.tree.live_len() {
             assert_eq!(
                 rels.active_descendant(view, i),
                 core.a11y_active_descendant(i),

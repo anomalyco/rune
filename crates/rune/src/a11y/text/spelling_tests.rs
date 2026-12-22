@@ -120,9 +120,7 @@ fn assert_split_run_invariants<S>(rt: &Runtime<S>, key: &str, expected_value: &s
 
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .expect("node index");
     let (content, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     assert_eq!(lines.len(), runs.len());
@@ -429,9 +427,7 @@ fn spellcheck_inside_secure_container_never_emits_marks_or_menu_suggestions() {
     // Zero spelling ranges in a11y helper or emitted AccessKit nodes.
     let idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("nested-sec"))
+        .find_slot(|n| n.key.as_deref() == Some("nested-sec"))
         .expect("nested-sec node");
     assert!(
         super::spelling::field_display_misspelled(
@@ -660,7 +656,7 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
     rt.a11y_activate("Test");
     let snap = rt.frame_snapshot(0.0);
     let _ = rt.a11y_update();
-    let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("big")).unwrap();
+    let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("big")).unwrap();
     assert!(rt.core().a11y_uses_long_field(idx), "> 64 KiB field must use long-field path");
     assert_eq!(spelling_fill_count(&snap, "big"), 1, "only visible wrnog draws a spelling mark");
 
@@ -723,8 +719,8 @@ fn spellcheck_long_field_over_64kib_and_elided_field_stay_in_sync() {
     );
     ert.a11y_activate("Test");
     let esnap = ert.frame_snapshot(0.0);
-    let eidx = ert.tree.nodes.iter().position(|n| n.key.as_deref() == Some("trunc")).unwrap();
-    assert!(ert.tree.nodes[eidx].elided.is_some(), "overflowing truncated field must elide");
+    let eidx = ert.tree.find_slot(|n| n.key.as_deref() == Some("trunc")).unwrap();
+    assert!(ert.tree.node(eidx).elided.is_some(), "overflowing truncated field must elide");
     assert!(ert.core().a11y_uses_long_field(eidx));
     assert_eq!(spelling_fill_count(&esnap, "trunc"), 1, "only visible wrnog paints on elided field");
 

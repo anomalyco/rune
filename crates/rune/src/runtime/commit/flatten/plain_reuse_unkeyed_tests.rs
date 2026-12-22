@@ -450,7 +450,7 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
     let mut fresh = Runtime::new(rt.state.clone(), view, (640.0, 540.0), env);
     fresh.frame(0.0);
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "eager-grid-nchild-reuse");
-    assert_eq!(rt.tree.nodes.len(), fresh.tree.nodes.len());
+    assert_eq!(rt.tree.live_len(), fresh.tree.live_len());
     for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "node {i} path");
         assert_eq!(

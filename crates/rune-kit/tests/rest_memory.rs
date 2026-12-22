@@ -422,7 +422,7 @@ fn rest_releases_offscreen_layouts_on_large_markdown_and_is_zero_alloc_on_repeat
         "rest() must drop offscreen markdown layouts (before={cached_before}, after={cached_after})",
     );
     assert!(
-        rt.tree.nodes.iter().any(|n| n.layout_released() && n.text_layout().is_none()),
+        rt.tree.find_slot(|n| n.layout_released() && n.text_layout().is_none()).is_some(),
         "expected offscreen markdown nodes marked layout_released",
     );
 

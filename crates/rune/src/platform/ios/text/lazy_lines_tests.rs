@@ -199,8 +199,8 @@ fn lazy_session_drops_retained_layout_on_blur_focus_switch_security_and_close_al
     let _fonts = crate::text::with_fonts(&[INTER], ("Inter", "Inter"));
     let text = make_doc(1_200, "code and text", false);
     let weak_of = |rt: &Runtime<App>| {
-        let idx = rt.core().tree.nodes.iter().position(|n| n.named("input")).expect("input");
-        match rt.core().tree.nodes[idx].text_layout() {
+        let idx = rt.core().tree.find_slot(|n| n.named("input")).expect("input");
+        match rt.core().tree.node(idx).text_layout() {
             Some(TextLayout::Paragraphs(pl)) => Rc::downgrade(pl),
             _ => panic!("expected ParagraphLayout"),
         }
@@ -281,7 +281,7 @@ fn weak_ref_preserves_strong_count_and_supports_detach_rebind_and_stale_fallback
 
     let counts = |rt: &Runtime<App>| {
         let idx = rt.core().focused_index().expect("focused");
-        match rt.core().tree.nodes[idx].text_layout() {
+        match rt.core().tree.node(idx).text_layout() {
             Some(TextLayout::Paragraphs(pl)) => (Rc::strong_count(pl), Rc::weak_count(pl)),
             _ => panic!("expected ParagraphLayout"),
         }
@@ -408,7 +408,7 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
     // Raw a11y plain_piece_lines matches eager runs::lines including word_starts across pieces.
     {
         let idx = rt.core().focused_index().expect("focused");
-        let Some(TextLayout::Paragraphs(pl)) = rt.core().tree.nodes[idx].text_layout() else { panic!() };
+        let Some(TextLayout::Paragraphs(pl)) = rt.core().tree.node(idx).text_layout() else { panic!() };
         let full = crate::a11y::text::runs::lines(crate::text::TextFlow::Paragraphs(pl), &text, &[], 1.333, [0.0, 0.0]);
         let mut cursor = 0usize;
         for (pi, piece) in crate::text::TextFlow::Paragraphs(pl).pieces().enumerate() {
@@ -467,7 +467,7 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
     settle(&mut rt_w);
     let (fw_start, fw_end) = {
         let idx = rt_w.core().focused_index().expect("focused");
-        let Some(TextLayout::Paragraphs(pl)) = rt_w.core().tree.nodes[idx].text_layout() else {
+        let Some(TextLayout::Paragraphs(pl)) = rt_w.core().tree.node(idx).text_layout() else {
             panic!("expected ParagraphLayout");
         };
         let piece = crate::text::TextFlow::Paragraphs(pl)
@@ -532,7 +532,7 @@ fn lazy_lines_cover_multiline_selection_wrap_blanks_cache_eviction_and_raw_word_
     settle(&mut rt_s);
     {
         let idx = rt_s.core().focused_index().expect("focused");
-        let Some(TextLayout::Paragraphs(pl)) = rt_s.core().tree.nodes[idx].text_layout() else {
+        let Some(TextLayout::Paragraphs(pl)) = rt_s.core().tree.node(idx).text_layout() else {
             panic!("expected ParagraphLayout for 2-paragraph input");
         };
         assert_eq!(pl.paragraphs.len(), 2);

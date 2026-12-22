@@ -14,7 +14,7 @@ use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo, 
 
 fn assert_bit_exact<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(memo_rt.animating, fresh_rt.animating, "{step}: animating mismatch");
-    assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
+    assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] id");
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
@@ -136,7 +136,7 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
     let banner_id = node_id(&memo_rt, "banner");
     let toast_id = node_id(&memo_rt, "toast");
     let reveal_id = node_id(&memo_rt, "reveal-line");
-    let sidebar_start = memo_rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sidebar")).unwrap();
+    let sidebar_start = memo_rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sidebar")).unwrap();
 
     assert!(memo_rt.scene.store().is_node_animating(banner_id), "banner must be mid-spring before settle");
     assert_ne!(memo_rt.scene.phase(toast_id), Some(PresencePhase::Present), "toast must still be Entering before settle");

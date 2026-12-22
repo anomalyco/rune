@@ -10,7 +10,7 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Option<&'a crat
 }
 
 fn target_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).map(|i| rt.node_target(i))
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).map(|i| rt.node_target(i))
 }
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
@@ -31,9 +31,7 @@ fn scroll_x_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
 fn mounted_rows<S: 'static>(rt: &Runtime<S>, prefix: &str) -> Vec<(String, f32, f32)> {
     let mut rows: Vec<_> = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .filter_map(|(i, n)| {
             let k = n.key.as_deref()?;
             let y = rt.node_target(i)[1];
@@ -998,7 +996,7 @@ fn exiting_proportional_scrollport_is_ignored_and_does_not_block_sibling_bounded
         // 2. Unmounted scrollport sitting in the retained-exit tail `present_len..` is also skipped.
         rt.update(|s, _| s.show_exit = false);
         rt.frame(1.0 / 120.0);
-        let tail = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("exit_vp")).expect("tail");
+        let tail = rt.tree.find_slot(|n| n.key.as_deref() == Some("exit_vp")).expect("tail");
         assert!(tail >= rt.commit.memo.present_len && rt.scroll.scrolls.contains_key(&exit_vp_id));
         rt.core_mut().capture_resize_proportions(&crate::el::Tx::default());
         assert!(rt.commit.resize_proportions.is_empty(), "retained-exit tail skipped: exit_parent={exit_parent}");

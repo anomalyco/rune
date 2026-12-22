@@ -585,7 +585,7 @@ fn fixed_scrollport_inflow_and_pinned_virtual_remounts_match_reference_bit_for_b
             rt_ref_rebuild.frame(0.0);
             while rt_bounded.frame(DT) | rt_ref_remount.frame(DT) | rt_ref_rebuild.frame(DT) {}
 
-            let total_nodes = rt_bounded.core().tree.nodes.len();
+            let total_nodes = rt_bounded.core().tree.live_len();
             assert!(
                 total_nodes > 1_100,
                 "expected >1,100 total nodes, got {total_nodes}"

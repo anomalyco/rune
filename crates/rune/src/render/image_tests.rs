@@ -905,7 +905,7 @@ fn pixels_wrap_and_tile_layout_mip_edges_and_memo() {
     let mut rt = Runtime::new(wide, layout_view, (200.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let rect_of = |key: &str| {
-        let idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key);
+        let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect(key);
         rt.node_target(idx)
     };
     let r_plain = rect_of("plain");

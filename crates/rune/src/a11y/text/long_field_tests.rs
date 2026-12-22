@@ -38,9 +38,7 @@ fn field_view(s: &Field, _: &mut Cx<Field>) -> El {
 
 fn node_index_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing runtime node keyed {key:?}"))
 }
 
@@ -317,7 +315,7 @@ fn elided_field_over_64kib_still_emits_visible_drawn_and_spelling_runs() {
     rt.frame(0.0);
 
     let idx = node_index_by_key(&rt, "clamped_big");
-    let el = rt.tree.nodes[idx].elided.expect("clamped 130 KiB single-paragraph field must elide");
+    let el = rt.tree.node(idx).elided.expect("clamped 130 KiB single-paragraph field must elide");
     let full_len = rt.state.edit.text.len();
     assert!(
         el.drawn_len(full_len) > RUN_MAX_BYTES,

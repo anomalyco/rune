@@ -124,14 +124,14 @@ fn place_with_reused_keeps_anchored_overlay_and_origins_len_exact() {
 
     let mut rt = Runtime::new(State { tick: 0 }, view, (320.0, 240.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let pop0 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop")).expect("pop");
+    let pop0 = rt.tree.find_slot(|n| n.key.as_deref() == Some("pop")).expect("pop");
     let target0 = rt.node_target(pop0);
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
 
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
-    let pop1 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop")).expect("pop");
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.nodes.len());
+    let pop1 = rt.tree.find_slot(|n| n.key.as_deref() == Some("pop")).expect("pop");
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
     assert_eq!(rt.node_target(pop1), target0);
 }
 

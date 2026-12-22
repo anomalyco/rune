@@ -14,7 +14,7 @@ fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Option<&'a crat
 }
 
 fn target_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).map(|i| rt.node_target(i))
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).map(|i| rt.node_target(i))
 }
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {

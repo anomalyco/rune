@@ -73,11 +73,9 @@ fn scroll_state_for<'a, S: 'static>(
     let idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named(key))
+        .find_slot(|n| n.named(key))
         .expect("missing scroll node");
-    let id = rt.core().tree.nodes[idx].id;
+    let id = rt.core().tree.node(idx).id;
     rt.core()
         .scroll
         .scrolls
@@ -585,11 +583,9 @@ fn clamped_wheel_does_not_set_scroll_mode_hand_scrolling_or_by_hand() {
         let idx = rt
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.named("xy"))
+            .find_slot(|n| n.named("xy"))
             .unwrap();
-        let id = rt.core().tree.nodes[idx].id;
+        let id = rt.core().tree.node(idx).id;
         let _ = crate::runtime::scroll::mode::step(
             &mut rt.core_mut().scroll.scrolls.get_mut(&id).unwrap().mode,
             crate::runtime::scroll::mode::Event::Take,
@@ -744,18 +740,14 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
     let vp_idx = fast
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("scroll"))
+        .find_slot(|n| n.key.as_deref() == Some("scroll"))
         .unwrap();
     let target_idx = fast
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("r15"))
+        .find_slot(|n| n.key.as_deref() == Some("r15"))
         .unwrap();
-    let vp_id = fast.core().tree.nodes[vp_idx].id;
+    let vp_id = fast.core().tree.node(vp_idx).id;
     assert!(
         fast.core().scroll.scrolls[&vp_id].slack.height().abs() > 0.5,
         "expected passive non-zero slack hold before SLACK_WAIT expires"
@@ -768,8 +760,8 @@ fn passive_scroll_keep_allows_idle_build_skip_and_moved_target_rebuilds() {
         crate::runtime::scroll::requests::Event::Arrive(
             crate::runtime::scroll::requests::Request::Capture(
                 crate::runtime::scroll::sticky::Keep {
-                    path: rt.core().tree.nodes[target_idx].path.clone(),
-                    viewport: rt.core().tree.nodes[vp_idx].path.clone(),
+                    path: rt.core().tree.node(target_idx).path.clone(),
+                    viewport: rt.core().tree.node(vp_idx).path.clone(),
                     was: y,
                     virtual_row: None,
                     hold: None,

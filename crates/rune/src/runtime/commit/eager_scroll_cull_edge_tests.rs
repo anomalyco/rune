@@ -236,8 +236,8 @@ fn fractional_horizontal_margin_mx_matches_taffy_zero_ulp() {
     for i in 0..200 {
         let k = format!("row-{i}");
         assert_eq!(
-            culled.node_target(culled.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
-            reference.node_target(reference.tree.nodes.iter().position(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            culled.node_target(culled.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
+            reference.node_target(reference.tree.find_slot(|n| n.key.as_deref() == Some(k.as_str())).unwrap()).map(f32::to_bits),
             "row {i} horizontal target with mx(0.1) must be 0-ULP bit-identical"
         );
     }
@@ -602,7 +602,7 @@ fn eager_auto_height_nowrap_grid_rows_activate_scroll_cull_and_match_unculled_pa
         "Auto-height NoWrap grid rows must arm ScrollCullTarget"
     );
     assert!(
-        culled.tree.nodes.iter().any(|n| n.deferred_offscreen()),
+        culled.tree.find_slot(|n| n.deferred_offscreen()).is_some(),
         "offscreen derived-height grid rows must defer interior layout"
     );
     assert_eq!(
@@ -799,9 +799,7 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
     let idx_of = |key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap()
     };
     let (r59, r60, r61, r62, r63, r64, r65, r66) = (
@@ -814,10 +812,10 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
         idx_of("r65"),
         idx_of("r66"),
     );
-    let r60_id = rt.core().tree.nodes[r60].id;
-    let r61_id = rt.core().tree.nodes[r61].id;
-    let r62_id = rt.core().tree.nodes[r62].id;
-    let r62_child_id = rt.core().tree.nodes[r62 + 1].id;
+    let r60_id = rt.core().tree.node(r60).id;
+    let r61_id = rt.core().tree.node(r61).id;
+    let r62_id = rt.core().tree.node(r62).id;
+    let r62_child_id = rt.core().tree.node(r62 + 1).id;
     let r61_rect = rt.node_local(r61);
     let r62_rect = rt.node_local(r62);
 
@@ -870,7 +868,7 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
 
     let flying = FlyingIndex::new(&core.motion.flying);
     let empty_live = HashMap::default();
-    let present_len = core.commit.memo.present_len.min(core.tree.nodes.len());
+    let present_len = core.commit.memo.present_len.min(core.tree.live_len());
     let old_geom = core.tree.prev_geom(&core.commit.layout);
     let new_geom = NodeGeom::with_overrides(&core.commit.layout, &overrides)
         .with_origins(&core.tree.root_origins);

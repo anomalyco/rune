@@ -136,7 +136,7 @@ fn composer_w_full_auto_height_uses_subtree_layout_and_fails_closed_on_wrap() {
             rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 24,
             "expected subtree-only layout, got {} of {}",
             rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len(),
+            rt_iso.core().tree.live_len(),
         );
     }
     assert_layout_parity(&rt_iso, &rt_full, "composer same-line insert");
@@ -223,9 +223,7 @@ fn unrelated_clamped_anchored_fit_allows_retained_subtree_and_dependent_anchor_f
     let pop_idx = |rt: &Runtime<State>| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("pop"))
+            .find_slot(|n| n.key.as_deref() == Some("pop"))
             .unwrap()
     };
     let old_pop = pop_idx(&rt_iso);
@@ -374,11 +372,11 @@ fn clamped_anchored_fit_refit_replaces_only_overlay_subtree() {
     });
     rt.frame(DT);
 
-    let total = rt.core().tree.nodes.len();
+    let total = rt.core().tree.live_len();
     assert_eq!(rt.stats.layout_placed_nodes, total + 3);
-    let idx_of = |k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let idx_of = |k: &str| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
     let (mi, i0i, i1i) = (idx_of("menu"), idx_of("i0"), idx_of("i1"));
-    let (mw, mh) = rt.node_size(&rt.core().tree.nodes[mi]); assert!(mw <= 240.0 && mh <= 160.0);
+    let (mw, mh) = rt.node_size(rt.core().tree.node(mi)); assert!(mw <= 240.0 && mh <= 160.0);
     let (mt, t0, t1) = (rt.node_target(mi), rt.node_target(i0i), rt.node_target(i1i));
     assert_eq!(t0[0], mt[0]);
     assert_eq!(t0[1], mt[1]);
@@ -472,12 +470,12 @@ fn stretch_height_child_inside_auto_height_retained_host_matches_root_solve() {
                 rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16,
                 "{label}: expected two-pass subtree solve, got {} of {}",
                 rt_iso.stats.layout_nodes,
-                rt_iso.core().tree.nodes.len(),
+                rt_iso.core().tree.live_len(),
             );
         } else {
             assert_eq!(
                 rt_iso.stats.layout_nodes,
-                rt_iso.core().tree.nodes.len(),
+                rt_iso.core().tree.live_len(),
                 "{label}: auto-height parent must fail closed to full root solve",
             );
         }

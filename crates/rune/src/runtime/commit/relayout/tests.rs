@@ -733,8 +733,8 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
 
     let origin_x = |rt: &Runtime<()>, key: &str| -> f32 {
         let core = rt.core();
-        let i = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-        let n = &core.tree.nodes[i];
+        let i = core.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = core.tree.node(i);
         let ins = core.node_inset(n);
         let (_, origin) = crate::runtime::commit::text_layout::text_extent(
             ins,
@@ -941,7 +941,7 @@ fn relayout_scan_cache_gates_and_invalidates_across_rebuild() {
         }
     }
     // Dropping both caches forces the fused full scan without missing flags, then caches again.
-    let len = rt.core().tree.nodes.len();
+    let len = rt.core().tree.live_len();
     rt.core_mut().tree.node_index.mark_synced_unscanned(len);
     rt.core_mut().commit.reuse.layout_scan = None;
     rt.set_viewport((360.0, 240.0), 1.0);
@@ -992,7 +992,7 @@ fn steady_state_virtual_relayout_reuses_anchor_buffer_and_marks_quiet_rows() {
     }
     assert_eq!(rt.stats.rebuilds, rebuilds_before, "steady resize must stay on Relayout");
     assert_eq!(rt.stats.relayouts, relayouts_before + 3);
-    let list_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
+    let list_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("list")).unwrap();
     let mounted_rows: Vec<_> = rt.core().tree.nodes.iter().filter(|n| n.parent() == Some(list_idx)).collect();
     assert!(!mounted_rows.is_empty() && mounted_rows.iter().all(|n| n.virtual_mount()));
 }

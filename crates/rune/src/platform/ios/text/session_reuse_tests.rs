@@ -213,7 +213,7 @@ fn edits_geometry_changes_focus_and_composition_invalidate_reuse() {
     // 2. Out-of-band same-length mutation on live node text (no frame, unchanged rev/layout id).
     assert!(sync_reusing(&mut rt, &mut mgr).0, "re-primed before oob");
     let idx = rt.core_mut().focused_index().expect("focused");
-    rt.core_mut().tree.nodes[idx]
+    rt.core_mut().tree.node_mut(idx)
         .input_mut()
         .expect("input")
         .edit
@@ -221,7 +221,7 @@ fn edits_geometry_changes_focus_and_composition_invalidate_reuse() {
         .replace_range(0..1, "Z");
     assert!(!sync_reusing(&mut rt, &mut mgr).0, "out-of-band byte mutation must rebuild");
     assert_lines_match_fresh(&mut rt, &mgr, "oob");
-    rt.core_mut().tree.nodes[idx]
+    rt.core_mut().tree.node_mut(idx)
         .input_mut()
         .expect("input")
         .edit
@@ -274,7 +274,7 @@ fn edits_geometry_changes_focus_and_composition_invalidate_reuse() {
 
     // 5. Focus switch, blur/refocus, and no lingering `Rc<ParagraphLayout>` retention.
     let idx = rt.core_mut().focused_index().expect("focused");
-    let weak_old = match rt.core_mut().tree.nodes[idx].text_layout() {
+    let weak_old = match rt.core_mut().tree.node(idx).text_layout() {
         Some(TextLayout::Paragraphs(pl)) => Rc::downgrade(pl),
         _ => panic!("expected ParagraphLayout"),
     };
@@ -339,7 +339,7 @@ fn unsupported_field_kinds_never_stamp_for_reuse() {
         if label == "pill" {
             let core = rt.core();
             let idx = core.focused_index().expect("focused");
-            let spec = core.tree.nodes[idx].text_spec().expect("text_spec");
+            let spec = core.tree.node(idx).text_spec().expect("text_spec");
             assert!(!spec.cold.pills.is_empty(), "pill case must attach a real input pill");
         }
         let mut mgr = SessionManager::default();
@@ -400,7 +400,7 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     {
         let core = rt.core_mut();
         let idx = core.focused_index().expect("focused");
-        let Some(TextLayout::Paragraphs(pl)) = core.tree.nodes[idx].text_layout() else {
+        let Some(TextLayout::Paragraphs(pl)) = core.tree.node(idx).text_layout() else {
             panic!("expected ParagraphLayout");
         };
         assert!(pl.waiting(), "clipped >64 KiB input must retain deferred waiting rows");
@@ -448,7 +448,7 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
     let (id_before, id_after) = {
         let core = rt.core_mut();
         let idx = core.focused_index().expect("focused");
-        let Some(TextLayout::Paragraphs(mut pl)) = core.tree.nodes[idx].take_text_layout() else {
+        let Some(TextLayout::Paragraphs(mut pl)) = core.tree.node_mut(idx).take_text_layout() else {
             panic!("expected ParagraphLayout");
         };
         assert!(!TextFlow::Paragraphs(&pl).piece_at(row600_pos).shaped, "row 600 must remain deferred");
@@ -463,7 +463,7 @@ fn scroll_and_deferred_waiting_multiline_field_reuse_and_invalidate() {
         assert!(filled.is_some(), "fill_paragraphs_in_place must shape deferred row 600");
         assert!(TextFlow::Paragraphs(&pl).piece_at(row600_pos).shaped, "row 600 must now be shaped");
         let id_after = pl.id();
-        core.tree.nodes[idx].set_text_layout(Some(TextLayout::Paragraphs(pl)));
+        core.tree.node_mut(idx).set_text_layout(Some(TextLayout::Paragraphs(pl)));
         (id_before, id_after)
     };
     assert_ne!(id_after, id_before, "filling a deferred row must bump ParagraphLayout::id");

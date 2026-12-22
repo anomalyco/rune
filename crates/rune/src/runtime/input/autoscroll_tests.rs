@@ -51,14 +51,14 @@ fn state_machine_room_rearms_only_when_stuck_with_velocity() {
 }
 
 fn scroll_y<S>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("scroll viewport");
-    let st = rt.scroll.scrolls.get(&rt.tree.nodes[i].id).expect("scroll state");
+    let i = rt.tree.find_slot(|n| n.named(key)).expect("scroll viewport");
+    let st = rt.scroll.scrolls.get(&rt.tree.node(i).id).expect("scroll state");
     (st.offset, st.max)
 }
 
 fn scroll_x<S>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("scroll viewport");
-    let st = rt.scroll.scrolls.get(&rt.tree.nodes[i].id).expect("scroll state");
+    let i = rt.tree.find_slot(|n| n.named(key)).expect("scroll viewport");
+    let st = rt.scroll.scrolls.get(&rt.tree.node(i).id).expect("scroll state");
     (st.x.offset, st.x.max)
 }
 

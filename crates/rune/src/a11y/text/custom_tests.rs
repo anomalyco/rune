@@ -258,7 +258,7 @@ fn custom_long_field_publishes_visible_lines_and_offscreen_caret_line() {
     );
     rt.frame(0.0);
 
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("long")).unwrap();
     assert!(rt.core().a11y_uses_long_field(i), "custom >64KB field must use long-field path");
 
     let tree = rt.accessibility_tree();
@@ -372,7 +372,7 @@ fn custom_lines_scale_bounds_and_character_rects_under_el_scale() {
             let ts = text_system_with(GridMeasurer::new(10.0, 20.0));
             let mut rt = Runtime::with_text(el_scale, view, (500.0, 200.0), Env::new(true, dpi), ts);
             rt.frame(0.0);
-            let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap();
+            let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("t")).unwrap();
             rt.core().a11y_lines(i).expect("custom a11y_lines").1
         };
 
@@ -544,7 +544,7 @@ fn custom_long_field_full_512_viewport_reserves_offscreen_caret_and_honors_soft_
     let ts = text_system_with(GridMeasurer::new(8.0, 2.0));
     let mut rt = Runtime::with_text(State { edit }, view_tall, (400.0, 1400.0), Env::new(true, 1.0), ts);
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("long512")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("long512")).unwrap();
     assert!(rt.core().a11y_uses_long_field(i));
 
     let ids = drawn_line_ids(&rt.accessibility_tree());

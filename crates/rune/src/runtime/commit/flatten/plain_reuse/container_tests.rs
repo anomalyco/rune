@@ -113,7 +113,7 @@ fn keyed_plain_reuse_resyncs_cursor_after_head_churn_and_swap() {
     let fresh_items = rt.state.items.clone();
     let mut fresh = Runtime::new(S { items: fresh_items }, view, (400.0, 800.0), Env::new(true, 1.0));
     fresh.frame(0.0);
-    assert_eq!(rt.core().tree.nodes.len(), fresh.core().tree.nodes.len());
+    assert_eq!(rt.core().tree.live_len(), fresh.core().tree.live_len());
     for (idx, (a, b)) in rt.core().tree.nodes.iter().zip(fresh.core().tree.nodes.iter()).enumerate() {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.core().node_local_of(a), fresh.core().node_local_of(b), "local mismatch at {}", a.path);
@@ -222,7 +222,7 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     assert_instances_parity(rt, fresh, label);
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "{label}: a11y_json mismatch");
     let (a, b) = (rt.core(), fresh.core());
-    assert_eq!(a.tree.nodes.len(), b.tree.nodes.len(), "{label}: node count mismatch");
+    assert_eq!(a.tree.live_len(), b.tree.live_len(), "{label}: node count mismatch");
     for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
         let (la, lb) = (a.node_local(idx), b.node_local(idx));
@@ -245,8 +245,8 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     }
     assert_eq!(a.hit.hits.len(), b.hit.hits.len(), "{label}: hit len mismatch");
     for (idx, ((ida, ra), (idb, rb))) in a.hit.hits.iter().zip(&b.hit.hits).enumerate() {
-        let pa = a.tree.node_index.get(ida).map(|&i| a.tree.nodes[i].path.as_str());
-        let pb = b.tree.node_index.get(idb).map(|&i| b.tree.nodes[i].path.as_str());
+        let pa = a.tree.node_index.get(ida).map(|&i| a.tree.node(i).path.as_str());
+        let pb = b.tree.node_index.get(idb).map(|&i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit path at {idx}");
         assert_eq!(ra.map(f32::to_bits), rb.map(f32::to_bits), "{label}: hit rect at {idx}");
     }
@@ -318,7 +318,7 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
     assert!(rt.state.drawn_count >= 4, "initial on_drawn_layout must fire");
 
     let idx_of = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
     let b0_idx = idx_of(&rt, "b-0");
     let cap_idx = idx_of(&rt, "cap");
@@ -348,13 +348,13 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
             .any(|sp| (sp.new_start..sp.new_start + sp.len).contains(&cap_idx)),
         "capturing closure node must not enter a ReusedSpan"
     );
-    assert!(rt.core().tree.nodes[b0_idx].is_moved_stub());
+    assert!(rt.core().tree.node(b0_idx).is_moved_stub());
 
     // 2. Roll back via discard_measured and confirm handlers return intact without stubs.
     rt.core_mut().discard_measured(measured);
     assert!(rt.core().tree.nodes.iter().all(|n| !n.is_moved_stub()));
     assert!(
-        rt.core().tree.nodes[b0_idx]
+        rt.core().tree.node(b0_idx)
             .handlers
             .get()
             .is_some_and(|h| h.on_press.is_some() && h.on_hover.is_some() && h.on_drawn_layout.is_some()),
@@ -435,7 +435,7 @@ fn modal_nodes_stay_excluded_including_cloned_templates() {
     rt.frame(0.0);
 
     let idx_of = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
     let fresh_idx = idx_of(&rt, "modal-fresh");
     let cloned_idx = idx_of(&rt, "modal-cloned");
@@ -543,7 +543,7 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
     rt.set_paint_keep_strict(true);
     rt.frame(0.0);
     let builds0 = rt.core().commit.memo_builds();
-    let card_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("card")).unwrap();
+    let card_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("card")).unwrap();
 
     // 1. Steady tick: `card` (6 nodes) + `memo-only-wrap` (3 nodes) coalesce into one ReusedSpan (9).
     reset_plain_slot_reuse_hits();
@@ -754,7 +754,7 @@ fn deferred_offscreen_dirty_text_patches_in_place_and_matches_fresh_on_scroll() 
     assert_eq!(m80_l.y.to_bits(), r80_l.y.to_bits());
     assert_eq!(m80_l.w.to_bits(), r80_l.w.to_bits());
     assert_eq!(m80_l.h.to_bits(), r80_l.h.to_bits());
-    assert_eq!(rt.node_target(rt.tree.nodes.iter().position(|n| std::ptr::eq(n, m80_vis)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.nodes.iter().position(|n| std::ptr::eq(n, r80_vis)).unwrap()).map(f32::to_bits));
+    assert_eq!(rt.node_target(rt.tree.find_slot(|n| std::ptr::eq(n, m80_vis)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.find_slot(|n| std::ptr::eq(n, r80_vis)).unwrap()).map(f32::to_bits));
     assert_instances_parity(&rt, &reference, "scrolled-to-row-80-vs-ref");
 
     // Compare settled output against a brand-new Runtime built directly at the final state.
@@ -929,7 +929,7 @@ fn deferred_offscreen_text_patch_aba_clears_leaf_hash() {
     let (m_a, r_a) = (find_node_by_key(&rt, "meta-2"), find_node_by_key(&reference, "meta-2"));
     assert_eq!(rt.geom().w(m_a).to_bits(), a_w.to_bits());
     assert_eq!(rt.geom().w(m_a).to_bits(), reference.geom().w(r_a).to_bits());
-    assert_eq!(rt.node_target(rt.tree.nodes.iter().position(|n| std::ptr::eq(n, m_a)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.nodes.iter().position(|n| std::ptr::eq(n, r_a)).unwrap()).map(f32::to_bits));
+    assert_eq!(rt.node_target(rt.tree.find_slot(|n| std::ptr::eq(n, m_a)).unwrap()).map(f32::to_bits), reference.node_target(reference.tree.find_slot(|n| std::ptr::eq(n, r_a)).unwrap()).map(f32::to_bits));
     assert_eq!(rt.core().commit.layout.measure_hash(id.0), a_hash);
     assert_instances_parity(&rt, &reference, "aba-visible-A");
 }
@@ -992,8 +992,8 @@ fn deferred_offscreen_text_patch_child_memo_gate_and_discard_rollback() {
     // Child-level memo rooted strictly inside a row disables deferred patching via interval overlap.
     rt.update(|s, tx| { s.label = "old"; s.unscroll = false; s.child_memo = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
-    let r50_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("r50")).unwrap();
-    assert!(rt.core().commit.memo_reuse.flattened.values().any(|f| rt.core().tree.nodes[f.start].parent() == Some(r50_idx)));
+    let r50_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("r50")).unwrap();
+    assert!(rt.core().commit.memo_reuse.flattened.values().any(|f| rt.core().tree.node(f.start).parent() == Some(r50_idx)));
     reset_plain_slot_reuse_hits();
     rt.update(|s, tx| { s.label = "new"; tx.instant(); });
     rt.frame(2.0 / 60.0);

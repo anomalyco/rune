@@ -30,8 +30,8 @@ pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runt
         "{step}: live_count must equal present_len (tree.nodes.len() - exiting_count)"
     );
     assert_eq!(
-        memo_rt.tree.nodes.len(),
-        fresh_rt.tree.nodes.len(),
+        memo_rt.tree.live_len(),
+        fresh_rt.tree.live_len(),
         "{step}: node count"
     );
     for (idx, (a, b)) in memo_rt
@@ -77,7 +77,7 @@ pub(super) fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runt
         );
     }
     fn hit_paths<S: 'static>(rt: &Runtime<S>) -> Vec<(&str, [f32; 4])> {
-        rt.hit.hits.iter().map(|&(id, r)| (rt.tree.nodes[rt.tree.node_index[&id]].path.as_str(), r)).collect()
+        rt.hit.hits.iter().map(|&(id, r)| (rt.tree.node(rt.tree.node_index[&id]).path.as_str(), r)).collect()
     }
     assert_eq!(hit_paths(memo_rt), hit_paths(fresh_rt), "{step}: hit rects");
     let bytes_a: &[u8] = bytemuck::cast_slice::<Instance, u8>(&memo_rt.instances);
@@ -429,7 +429,7 @@ fn parked_subtrees_respect_lru_cap_rest_clear_and_age_expiry() {
             s.active_tab = tab;
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.commit.layout.live_count(), rt.tree.nodes.len());
+        assert_eq!(rt.commit.layout.live_count(), rt.tree.live_len());
         assert!(rt.commit.memo_reuse.parked.len() <= MAX_PARKED_SUBTREES);
         assert!(rt.commit.memo_reuse.parked.total_nodes() <= MAX_PARKED_NODES);
         assert!(rt.commit.memo_reuse.parked.accounted_bytes() <= super::MAX_PARKED_BYTES);
@@ -616,7 +616,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
         },
     );
     assert!(
-        rt_m.tree.nodes.len() > rt_m.commit.memo.present_len,
+        rt_m.tree.live_len() > rt_m.commit.memo.present_len,
         "animated unmount must retain exiting nodes in tree.nodes"
     );
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 1);
@@ -654,7 +654,7 @@ fn animated_exit_and_rapid_remount_keep_parity_and_live_count() {
             |_| {},
         );
     }
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.live_len());
 }
 
 #[test]
@@ -732,7 +732,7 @@ fn measurement_retry_preserves_parking_and_pass2_parked_splice() {
         1,
         "Tab 1 parked on retry switch"
     );
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.live_len());
 }
 
 #[test]
@@ -834,7 +834,7 @@ fn retained_sibling_range_parks_and_splices_across_tab_restore() {
         1,
         "restoring tab with RetainedRegion must warm-splice parked sibling range"
     );
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.nodes.len());
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.live_len());
 }
 
 #[test]

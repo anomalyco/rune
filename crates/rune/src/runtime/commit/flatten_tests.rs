@@ -177,8 +177,8 @@ fn memo_children_and_plain_children_flatten_to_matching_node_tables() {
     plain.frame(0.0);
     memoed.frame(0.0);
     assert_nodes_match(&plain.tree.nodes, &plain.tree.tables, &memoed.tree.nodes, &memoed.tree.tables, None, None);
-    for i in 0..plain.tree.nodes.len() { assert_eq!(plain.node_target(i), memoed.node_target(i), "node {i} target"); }
-    for i in 0..plain.tree.nodes.len() {
+    for i in 0..plain.tree.live_len() { assert_eq!(plain.node_target(i), memoed.node_target(i), "node {i} target"); }
+    for i in 0..plain.tree.live_len() {
         assert_eq!(plain.node_local(i), memoed.node_local(i), "node {i} local");
     }
 }
@@ -844,7 +844,7 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     fresh.frame(0.0);
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "toggle-2-of-200");
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "toggle-2-of-200 a11y");
-    assert_eq!(rt.tree.nodes.len(), fresh.tree.nodes.len());
+    assert_eq!(rt.tree.live_len(), fresh.tree.live_len());
     for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.node_local_of(a), fresh.node_local_of(b), "local rect mismatch at {}", a.path);

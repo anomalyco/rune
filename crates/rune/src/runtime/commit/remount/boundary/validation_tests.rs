@@ -854,22 +854,18 @@ fn contained_pin_inside_unclipped_relative_row_admits_bounded_remount_and_escapi
     let core = rt_esc.core();
     let vp_idx = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("vp"))
+        .find_slot(|n| n.key.as_deref() == Some("vp"))
         .expect("vp");
     let pin_idx = core
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("escaping-pin"))
+        .find_slot(|n| n.key.as_deref() == Some("escaping-pin"))
         .expect("escaping-pin");
     assert_eq!(
         super::validate_interior_node(
             &core.commit.layout,
             &core.tree.nodes,
             vp_idx,
-            &core.tree.nodes[pin_idx],
+            core.tree.node(pin_idx),
         ),
         Err(super::RemountBoundaryBlocker::InteriorHazard),
         "Position::Absolute escaping above static scrollport must still be rejected"

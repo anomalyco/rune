@@ -124,7 +124,7 @@ fn any_gone_parity_across_streaming_memo_reuse_removal_and_revival() {
         fresh_rt.update(|s, _| f(s));
         memo_rt.frame(*t);
         fresh_rt.frame(*t);
-        assert_eq!(memo_rt.core().tree.nodes.len(), fresh_rt.core().tree.nodes.len());
+        assert_eq!(memo_rt.core().tree.live_len(), fresh_rt.core().tree.live_len());
         assert_eq!(memo_rt.core().scene.exiting().len(), fresh_rt.core().scene.exiting().len());
         for (a, b) in memo_rt.core().tree.nodes.iter().zip(&fresh_rt.core().tree.nodes) {
             assert_eq!((a.id, a.parent(), memo_rt.core().node_local_of(a)), (b.id, b.parent(), fresh_rt.core().node_local_of(b)));
@@ -561,7 +561,7 @@ fn prune_exited_invalidates_prev_summary_and_rebuilds_cleanly() {
     // Commit after `prune_exited`: invalidated summary falls back cleanly and rebuilds exact indices.
     rt.update(|s, _| s.tick = 1);
     rt.frame(5.1);
-    let scroll_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("scroll-memo")).unwrap();
+    let scroll_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("scroll-memo")).unwrap();
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.scroll, vec![scroll_idx]);
 
     // Follow-up streaming commit reuses the rebuilt summary cleanly.
@@ -1081,7 +1081,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
     );
     rt.frame(0.0);
     assert_eq!((rt.state.mounts, rt.state.unmounts), (1, 0));
-    let panel_idx0 = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel-memo")).unwrap();
+    let panel_idx0 = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("panel-memo")).unwrap();
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.mount_nodes, vec![panel_idx0]);
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.flags.unmount_nodes, vec![panel_idx0]);
 

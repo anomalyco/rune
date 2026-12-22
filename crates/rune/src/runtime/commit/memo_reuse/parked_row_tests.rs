@@ -26,7 +26,7 @@ fn assert_same_tree<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, ste
         memo_rt.commit.memo.present_len,
         "{step}: live_count must equal present_len",
     );
-    assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
+    assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
@@ -930,7 +930,7 @@ fn candidate_scoped_park_seeding_reuses_scratch_and_promotes_parked_text() {
     #[cfg(feature = "text-full")]
     {
         assert!(
-            rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("t0") && n.text_layout().is_some()),
+            rt.tree.find_slot(|n| n.key.as_deref() == Some("t0") && n.text_layout().is_some()).is_some(),
             "spliced tab text must re-link its cached TextLayout",
         );
         assert_eq!(

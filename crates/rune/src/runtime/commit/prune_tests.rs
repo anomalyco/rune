@@ -21,9 +21,9 @@ fn static_scales_entry_is_pruned_when_exit_finishes() {
     rt.update(|on, _| *on = false);
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
-        if !rt.tree.nodes.iter().any(|n| n.id == id) { break; }
+        if !rt.tree.find_slot(|n| n.id == id).is_some() { break; }
     }
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == id), "scaled node finished exiting");
+    assert!(!rt.tree.find_slot(|n| n.id == id).is_some(), "scaled node finished exiting");
     assert!(!rt.paint.tracks_static_scale(id), "exited node's static_scales entry must be pruned without waiting for another commit");
 }
 
@@ -52,15 +52,15 @@ fn launch_for_exited_flight_is_dropped_when_exit_finishes() {
     // Remove the flying destination with an animated exit while still airborne.
     rt.update(|s, _| s.show_target = false);
     rt.frame(1.0 / 60.0);
-    assert!(rt.tree.nodes.iter().any(|n| n.id == dst_id), "destination stays mounted while exiting");
+    assert!(rt.tree.find_slot(|n| n.id == dst_id).is_some(), "destination stays mounted while exiting");
     assert!(rt.motion.flying.iter().any(|f| f.0 == dst_id), "exiting flight stays lifted");
 
     // Let the exit finish with no further commit.
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
-        if !rt.tree.nodes.iter().any(|n| n.id == dst_id) { break; }
+        if !rt.tree.find_slot(|n| n.id == dst_id).is_some() { break; }
     }
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == dst_id), "destination finished exiting");
+    assert!(!rt.tree.find_slot(|n| n.id == dst_id).is_some(), "destination finished exiting");
     assert!(!rt.motion.flying.iter().any(|f| f.0 == dst_id), "exited flight left flying");
     assert!(!rt.motion.launches().flying(dst_id), "airborne launch entry must be dropped when its exiting flight is pruned");
 }
@@ -115,9 +115,9 @@ fn resident_caches_and_node_flags_clear_when_exit_finishes() {
     rt.update(|on, _| *on = false);
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
-        if !rt.tree.nodes.iter().any(|n| n.id == hdr_id) { break; }
+        if !rt.tree.find_slot(|n| n.id == hdr_id).is_some() { break; }
     }
-    assert!(!rt.tree.nodes.iter().any(|n| n.id == hdr_id), "section finished exiting");
+    assert!(!rt.tree.find_slot(|n| n.id == hdr_id).is_some(), "section finished exiting");
     assert!(!rt.tree.has_sticky, "has_sticky clears when the last sticky node finishes exiting");
     assert!(!rt.tree.has_cache, "has_cache clears when the last cached node finishes exiting");
     assert!(!rt.text.atlas.resident_caches.contains_key(&hdr_id.0), "resident_caches clears even if node_caches was empty");
@@ -142,14 +142,14 @@ fn virtual_list_stays_during_exit_and_prunes_when_exit_finishes() {
 
     rt.update(|on, _| *on = false);
     rt.frame(1.0 / 60.0);
-    assert!(rt.tree.nodes.iter().any(|n| n.path == list_path), "list stays in nodes mid-exit");
+    assert!(rt.tree.find_slot(|n| n.path == list_path).is_some(), "list stays in nodes mid-exit");
     assert!(rt.commit.virtuals.contains_key(list_path), "virtual metadata stays while exiting");
 
     for _ in 0..180 {
         rt.frame(1.0 / 60.0);
-        if !rt.tree.nodes.iter().any(|n| n.path == list_path) { break; }
+        if !rt.tree.find_slot(|n| n.path == list_path).is_some() { break; }
     }
-    assert!(!rt.tree.nodes.iter().any(|n| n.path == list_path), "list finished exiting");
+    assert!(!rt.tree.find_slot(|n| n.path == list_path).is_some(), "list finished exiting");
     assert!(rt.commit.virtuals.is_empty(), "virtual metadata pruned when exit finishes");
 }
 
@@ -477,14 +477,14 @@ fn input_scroll_prunes_when_unpainted_exit_finishes() {
     // Start an animated exit without painting it (as when scrolled out of view).
     rt.state.present = false;
     rt.commit(&Tx::default());
-    assert!(rt.tree.nodes.iter().any(|n| n.path == path), "field stays mounted while exiting");
+    assert!(rt.tree.find_slot(|n| n.path == path).is_some(), "field stays mounted while exiting");
     assert!(rt.edit.input_scroll.contains_key(path.as_str()), "commit keeps input_scroll while exiting node is still in tree");
 
     // Once the exit finishes and prunes with no further commit, input_scroll is cleaned up too.
     rt.scene.set_time(10.0);
     rt.scene.frame();
     rt.prune_exited();
-    assert!(!rt.tree.nodes.iter().any(|n| n.path == path), "field finished exiting");
+    assert!(!rt.tree.find_slot(|n| n.path == path).is_some(), "field finished exiting");
     assert!(!rt.edit.input_scroll.contains_key(path.as_str()), "prune_exited must prune finished exiting field's input_scroll");
 }
 
@@ -805,7 +805,7 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     rt.frame(1.0 / 60.0);
     let present_len = rt.commit.memo.present_len;
     assert_eq!(present_len, 3);
-    assert!(rt.tree.nodes.len() >= present_len + 2);
+    assert!(rt.tree.live_len() >= present_len + 2);
     let ptr_before = rt.tree.nodes.as_ptr();
     let prefix_before: Vec<_> = rt.tree.nodes[..present_len]
         .iter()
@@ -822,15 +822,15 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     assert_eq!(rt.tree.nodes.as_ptr(), ptr_before, "tail-only prune must compact in place");
     assert_eq!(rt.commit.memo.present_len, present_len);
     for (i, &(id, taffy, parent)) in prefix_before.iter().enumerate() {
-        assert_eq!((rt.tree.nodes[i].id, rt.tree.nodes[i].taffy, rt.tree.nodes[i].parent()), (id, taffy, parent));
+        assert_eq!((rt.tree.node(i).id, rt.tree.node(i).taffy, rt.tree.node(i).parent()), (id, taffy, parent));
         assert_eq!(rt.tree.node_index.get(&id), Some(&i));
     }
     let slow_idx = *rt.tree.node_index.get(&slow_id).expect("slow exit must still be alive");
-    assert!(slow_idx >= present_len && rt.tree.nodes[slow_idx].id == slow_id);
+    assert!(slow_idx >= present_len && rt.tree.node(slow_idx).id == slow_id);
     if let Some(&child_idx) = rt.tree.node_index.get(&slow_child_id) {
-        assert_eq!(rt.tree.nodes[child_idx].parent(), Some(slow_idx));
+        assert_eq!(rt.tree.node(child_idx).parent(), Some(slow_idx));
     }
-    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
 
     for _ in 0..360 {
         rt.frame(1.0 / 60.0);
@@ -840,7 +840,7 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     }
     assert!(!rt.tree.node_index.contains_key(&slow_id), "slow exit must prune once delay finishes");
     assert_eq!(rt.tree.nodes.as_ptr(), ptr_before, "second consecutive prune must stay tail-only");
-    assert_eq!(rt.tree.nodes.len(), present_len);
+    assert_eq!(rt.tree.live_len(), present_len);
     assert!(rt.tree.node_index.is_synced_len(present_len));
 
     // External Scene removal of a present node bumps presence_gen and forces the full rebuild path.
@@ -848,7 +848,7 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     rt.prune_exited();
     assert!(!rt.tree.node_index.contains_key(&keep_b));
     assert_eq!(rt.commit.memo.present_len, present_len - 1);
-    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
 }
 
 #[test]
@@ -954,7 +954,7 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     }
     assert!(!rt.tree.node_index.contains_key(&host_id), "host must prune after exit finishes");
     assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
-    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
     assert!(rt.tree.nodes.iter().all(|n| rt.scene.contains(n.id)));
 
     // Direct `prune_exited()` right after an instant commit (matching `last_apply_scene_gen`)
@@ -971,6 +971,6 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert!(rt.tree.has_portal);
     assert_eq!(rt.commit.apply_scratch.last_apply_scene_gen, Some(rt.scene.presence_gen()));
     rt.prune_exited();
-    assert!(rt.tree.node_index.is_synced_len(rt.tree.nodes.len()));
+    assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
     assert!(rt.tree.nodes.iter().all(|n| rt.scene.contains(n.id)));
 }

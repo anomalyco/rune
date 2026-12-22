@@ -95,12 +95,10 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
         let idx = rt
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("expected exiting node {key:?}"));
         assert!(idx >= present_len, "{key} must sit in the retired exiting tail");
-        let n = &rt.core().tree.nodes[idx];
+        let n = rt.core().tree.node(idx);
         assert!(rt.core().is_exiting(n.id));
         assert!(rt.core().commit.layout.mounted_style(n.id.0, n.taffy).is_none());
     }
@@ -130,7 +128,7 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
     settle(&mut rt, 240);
     for key in ["plain", "reflow", "wrapped"] {
         assert!(
-            !rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some(key)),
+            !rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).is_some(),
             "exiting {key} must prune once its fade finishes"
         );
     }
@@ -185,7 +183,7 @@ fn exiting_inline_box_live_text_survives_layout_store_compaction() {
     assert_eq!(find_node(&rt, "inline_lbl").text().unwrap().content, "Done now");
 
     settle(&mut rt, 240);
-    assert!(!rt.core().tree.nodes.iter().any(|n| n.key.as_deref() == Some("inline_lbl")));
+    assert!(!rt.core().tree.find_slot(|n| n.key.as_deref() == Some("inline_lbl")).is_some());
 }
 
 #[test]
@@ -380,9 +378,7 @@ fn above_span_y_or_aspect_fit_inside_subroot_falls_back_with_exact_geometry() {
 fn node_index_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -867,7 +863,7 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
             continue;
         }
         let epoch0 = rt.core().text.text_epoch();
-        let root_taffy = rt.core().tree.nodes[0].taffy;
+        let root_taffy = rt.core().tree.node(0).taffy;
         let slot_taffy = find_node(&rt, "slot").taffy;
         let lbl_idx = node_index_of(&rt, "lbl");
         let lbl_id = find_node(&rt, "lbl").id;
@@ -878,7 +874,7 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
         assert!(rt.core().commit.layout.has_cached_layout(root_taffy));
         assert!(rt.core().commit.layout.has_cached_layout(slot_taffy));
 
-        rt.core_mut().tree.nodes[lbl_idx].set_text_layout(None);
+        rt.core_mut().tree.node_mut(lbl_idx).set_text_layout(None);
         let present = rt.core().commit.memo.present_len;
         let _ = arm_subtree_epoch_bump(stage);
         let res = rt.core_mut().try_reflow_subtree(

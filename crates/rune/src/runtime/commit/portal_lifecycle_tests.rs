@@ -166,7 +166,7 @@ fn logical_owner_rtl_direction_and_focus_within_flow_across_portal() {
     let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
     settle(&mut rt);
     let pop_idx = node_index_by_key(&rt, "pop").unwrap();
-    assert_eq!(rt.core().tree.nodes[pop_idx].flow(), crate::el::Flow::Rtl);
+    assert_eq!(rt.core().tree.node(pop_idx).flow(), crate::el::Flow::Rtl);
 
     press_key(&mut rt, Key::Tab);
     assert_eq!(focused_key(&rt).as_deref(), Some("trig"));
@@ -236,7 +236,7 @@ fn trigger_unmount_mid_open_and_mid_exit_cleans_up_without_origin_jump() {
         open_rect[0] >= 100.0 && open_rect[1] >= 100.0,
         "got {open_rect:?}"
     );
-    let pop_id = rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()].id;
+    let pop_id = rt.core().tree.node(node_index_by_key(&rt, "pop").unwrap()).id;
 
     rt.key(KeyEvent {
         key: Key::Escape,
@@ -256,7 +256,7 @@ fn trigger_unmount_mid_open_and_mid_exit_cleans_up_without_origin_jump() {
     assert!(!rt.state.show_trigger);
     assert!(
         node_index_by_key(&rt, "trig")
-            .is_none_or(|i| !rt.core().scene.contains(rt.core().tree.nodes[i].id)),
+            .is_none_or(|i| !rt.core().scene.contains(rt.core().tree.node(i).id)),
         "trigger unmounted immediately from scene via instant_changes"
     );
     rt.frame(0.016);
@@ -297,7 +297,7 @@ fn trigger_unmount_mid_open_and_mid_exit_cleans_up_without_origin_jump() {
         Env::new(true, 1.0),
     );
     settle(&mut rt2);
-    let pop_id2 = rt2.core().tree.nodes[node_index_by_key(&rt2, "pop").unwrap()].id;
+    let pop_id2 = rt2.core().tree.node(node_index_by_key(&rt2, "pop").unwrap()).id;
     let (dx2, dy2) = center(&rt2, "drop-trigger");
     rt2.pointer_move(dx2, dy2);
     rt2.pointer_down(dx2, dy2);
@@ -453,7 +453,7 @@ fn sibling_portals_keep_distinct_identities_and_focus_return_stays_on_owner() {
     );
     settle(&mut rt);
 
-    let b_item_before = rt.core().tree.nodes[node_index_by_key(&rt, "b-item").unwrap()].id;
+    let b_item_before = rt.core().tree.node(node_index_by_key(&rt, "b-item").unwrap()).id;
     let menu_ids: HashSet<_> = rt
         .core()
         .tree
@@ -475,7 +475,7 @@ fn sibling_portals_keep_distinct_identities_and_focus_return_stays_on_owner() {
     settle(&mut rt);
     assert_eq!(
         b_item_before,
-        rt.core().tree.nodes[node_index_by_key(&rt, "b-item").unwrap()].id
+        rt.core().tree.node(node_index_by_key(&rt, "b-item").unwrap()).id
     );
 
     // focus_return("trig-b") returns to trig-b, not sibling portal b-item (focus_selected).
@@ -580,7 +580,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
     assert_eq!(rt.portal_warnings().len(), 1);
     assert!(rt.portal_warnings()[0].contains("missing-layer"));
     assert!(
-        rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()]
+        rt.core().tree.node(node_index_by_key(&rt, "pop").unwrap())
             .portal_meta()
             .unwrap()
             .fallback()
@@ -599,11 +599,11 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
     assert!(rt.portal_warnings().is_empty());
     let pop_idx = node_index_by_key(&rt, "pop").unwrap();
     assert_eq!(
-        rt.core().tree.nodes[pop_idx].parent(),
+        rt.core().tree.node(pop_idx).parent(),
         node_index_by_key(&rt, "host-now-mounted")
     );
     assert!(
-        !rt.core().tree.nodes[pop_idx]
+        !rt.core().tree.node(pop_idx)
             .portal_meta()
             .unwrap()
             .fallback()
@@ -625,7 +625,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
     assert_eq!(rt.portal_warnings().len(), 1);
     assert!(rt.portal_warnings()[0].contains("duplicate OverlayTarget"));
     assert_eq!(
-        rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()].parent(),
+        rt.core().tree.node(node_index_by_key(&rt, "pop").unwrap()).parent(),
         node_index_by_key(&rt, "second-host")
     );
 
@@ -636,7 +636,7 @@ fn missing_empty_duplicate_and_cyclic_overlay_targets_degrade_safely() {
     settle(&mut rt);
     assert_eq!(rt.portal_warnings().len(), 1);
     assert!(
-        rt.core().tree.nodes[node_index_by_key(&rt, "pop").unwrap()]
+        rt.core().tree.node(node_index_by_key(&rt, "pop").unwrap())
             .portal_meta()
             .unwrap()
             .fallback()

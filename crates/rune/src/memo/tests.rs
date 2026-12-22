@@ -230,7 +230,7 @@ fn virtual_rows_scroll_out_and_back_in_without_building() {
     let mut rt = Runtime::new(Rows { n: 500, tick: 0, memo: true }, rows, (400.0, 600.0), Env::default());
     rt.frame(0.0);
     assert_eq!(BUILDS.get(), 500, "a miss builds in the view, mounted or not");
-    assert!(rt.tree.nodes.len() < 200, "offscreen rows' children never reach the element tree: {}", rt.tree.nodes.len());
+    assert!(rt.tree.live_len() < 200, "offscreen rows' children never reach the element tree: {}", rt.tree.live_len());
     for _ in 0..5 {
         rt.state.tick += 1;
         commit(&mut rt);

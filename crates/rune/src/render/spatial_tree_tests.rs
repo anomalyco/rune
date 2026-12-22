@@ -498,7 +498,7 @@ fn pure_scroll_syncs_sticky_index_and_paint_exact_y() {
     }
     let mut rt = with_spatial_nodes_enabled(true, || new_rt(view, (140.0, 100.0), 1.0));
     let vp_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
-    let hdr_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hdr_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     let hits0 = rt.core().paint.spatial.fast_scroll_hits;
 
     with_spatial_nodes_enabled(true, || {
@@ -693,7 +693,7 @@ fn sticky_in_virtual_row_with_stuck_shadow_uses_spatial_node() {
     };
     let (mut off, mut on) = (init(view, false), init(view, true));
     assert_eq!(on.spatial_nodes().len(), 3);
-    let hdr_idx = on.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hdr_idx = on.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     let (mut full, mut hits) = (on.core().paint.spatial.full_builds, on.core().paint.spatial.fast_scroll_hits);
 
     for (y, rebuild, alpha) in [
@@ -776,7 +776,7 @@ fn spatial_retry_preserves_paint_keep_on_unrelated_subtree() {
             .child(s1.children(rows("a", 0)))
     }
     let mk = |en| with_spatial_nodes_enabled(en, || { let mut r = Runtime::new(false, view, (160.0, 120.0), Env::new(true, 1.0)); r.frame(0.0); r.frame(1.0 / 60.0); r });
-    let idx = |rt: &Runtime<bool>, k| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let idx = |rt: &Runtime<bool>, k| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
     let (mut off, mut on) = (mk(false), mk(true));
     assert_eq!(on.spatial_nodes().len(), 3);
     on.set_paint_keep_copies(true);
@@ -808,7 +808,7 @@ fn pretagged_range_skips_matching_glyphs_and_falls_back_on_mismatch_or_spill() {
         }, (160.0, 120.0), Env::new(true, 1.0));
         r.frame(0.0); r.frame(1.0 / 60.0); r
     });
-    let leaf_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).unwrap();
+    let leaf_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("leaf")).unwrap();
     let sc_idx = rt.core().paint.spatial.entries[1].node_idx;
     let core = rt.core_mut();
     let tagged_g = pack_kind_spatial(Kind::Glyph, 1);

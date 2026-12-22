@@ -111,11 +111,11 @@ fn snapshot_flags(core: &RuntimeCore) -> FlagsSnapshot {
 
 fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str, expect_summary_valid: bool) {
     let inc_flags = snapshot_flags(rt.core());
-    let present_len = rt.core().commit.memo.present_len.min(rt.core().tree.nodes.len());
+    let present_len = rt.core().commit.memo.present_len.min(rt.core().tree.live_len());
     let summary_matches = rt.core().commit.apply_scratch.prev_summary.matches(
         rt.core().tree.nodes_gen(),
         present_len,
-        rt.core().tree.nodes.len(),
+        rt.core().tree.live_len(),
         rt.core().tree.nodes.as_ptr() as usize,
     );
     if expect_summary_valid {
@@ -136,7 +136,7 @@ fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str
     let fresh_flags = snapshot_flags(rt.core());
     assert_eq!(inc_flags, fresh_flags, "{label}: incremental TreeState flags / InputIndices diverged from full refresh_node_flags");
     assert_eq!(inc_loop, fresh_loop, "{label}: incremental any_loop diverged from full refresh_node_flags");
-    let expected_loop = rt.core().tree.nodes.iter().any(|n| n.looping.is_some());
+    let expected_loop = rt.core().tree.find_slot(|n| n.looping.is_some()).is_some();
     assert_eq!(fresh_loop, expected_loop, "{label}: any_loop mismatch");
 }
 
@@ -442,7 +442,7 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
     });
     rt.frame(DT);
     let present_len = rt.core().commit.memo.present_len;
-    assert!(rt.core().tree.nodes.len() > present_len, "expected exiting tail node");
+    assert!(rt.core().tree.live_len() > present_len, "expected exiting tail node");
     assert_incremental_matches_fresh(&mut rt, "while exiting in tail", true);
     assert!(rt.core().tree.has_raise, "exiting tail node must still contribute raise flag");
     assert!(rt.core().tree.has_drawn_layout, "exiting tail node must still contribute drawn_layout flag");
@@ -450,11 +450,11 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
     // Advance fixed-dt frames until the exit finishes and `prune_exited` drops the tail node.
     for _ in 0..180 {
         rt.frame(DT);
-        if rt.core().tree.nodes.len() == rt.core().commit.memo.present_len {
+        if rt.core().tree.live_len() == rt.core().commit.memo.present_len {
             break;
         }
     }
-    assert_eq!(rt.core().tree.nodes.len(), rt.core().commit.memo.present_len, "exit should have pruned");
+    assert_eq!(rt.core().tree.live_len(), rt.core().commit.memo.present_len, "exit should have pruned");
     assert_incremental_matches_fresh(&mut rt, "after prune_exited", false);
     assert!(!rt.core().tree.has_raise);
     assert!(!rt.core().tree.has_drawn_layout);

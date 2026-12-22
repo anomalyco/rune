@@ -198,9 +198,9 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
     // Start exiting sibling `c-13` so it sits in the `old_nodes[live_end..]` retained-exit tail.
     rt.update(|s, _| s.revive_tail = false);
     rt.frame(1.0 / 120.0);
-    let c13_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("c-13")).expect("c-13 exiting");
+    let c13_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("c-13")).expect("c-13 exiting");
     assert!(c13_idx >= rt.commit.memo.present_len, "c-13 should sit in retained-exit tail");
-    let c13_id = rt.tree.nodes[c13_idx].id;
+    let c13_id = rt.tree.node(c13_idx).id;
     assert!(matches!(rt.scene.phase(c13_id), Some(PresencePhase::Exiting { .. })));
 
     // Revive `c-13` while removing `c-12` in a 23-sibling flex strip (> 16 threshold).
@@ -401,7 +401,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
     rt.commit(&tx);
 
     assert_eq!(
-        rt.tree.nodes.len(),
+        rt.tree.live_len(),
         rt.commit.memo.present_len,
         "immediate cut-root unmount must push zero zombie nodes onto nodes[present_len..]",
     );
@@ -420,7 +420,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
     // Next frame delivers the queued hover leave and keeps nodes.len() == present_len.
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.hovers, vec![true, false], "hovered descendant under cut root must hear leave");
-    assert_eq!(rt.tree.nodes.len(), rt.commit.memo.present_len);
+    assert_eq!(rt.tree.live_len(), rt.commit.memo.present_len);
 }
 
 #[test]

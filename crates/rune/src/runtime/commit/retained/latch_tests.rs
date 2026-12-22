@@ -500,12 +500,12 @@ fn retained_splice_fallback_restores_moved_nested_memo_cleanly() {
         Some(crate::RetainedFallbackReason::LayoutBoundsChanged),
     );
     let tree = &rt.core().tree;
-    assert_eq!(tree.node_index.len(), tree.nodes.len());
+    assert_eq!(tree.node_index.len(), tree.live_len());
     let mut seen = StdHashSet::new();
-    for (i, n) in tree.nodes.iter().enumerate() {
+    for (i, n) in tree.walk_nodes() {
         assert!(!n.is_moved_stub(), "restored tree must contain no moved_stub at {i}");
         assert!(seen.insert(n.id), "duplicate NodeId {:?} after fallback rollback", n.id);
-        assert_eq!(tree.node_index.get(&n.id).copied(), Some(i));
+        assert_eq!(tree.slot_of_id(n.id), Some(i));
     }
     let stable_el = rt
         .elements()
@@ -614,7 +614,7 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
     assert_ne!(left_id1, right_id0);
     assert_ne!(left_slot1, right_slot0);
     let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
-    assert_eq!(ids.len(), rt.core().tree.nodes.len());
+    assert_eq!(ids.len(), rt.core().tree.live_len());
 
     // 2. Restore phase 0 via full rebuild so `left` owns `left_captured`'s `FlattenedMemo`, then
     // dirty BOTH regions in one splice where `left` drops it and `right` renders a clone of it.
@@ -638,7 +638,7 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
     assert_ne!(right_id2, left_id2);
     assert_ne!(right_slot2, left_slot2);
     let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
-    assert_eq!(ids.len(), rt.core().tree.nodes.len());
+    assert_eq!(ids.len(), rt.core().tree.live_len());
 }
 
 #[test]
@@ -725,7 +725,7 @@ fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
             rt_iso.stats.layout_nodes > 0 && rt_iso.stats.layout_nodes <= 16,
             "unrelated exterior above/span_y_of must keep subtree layout, got {} of {}",
             rt_iso.stats.layout_nodes,
-            rt_iso.core().tree.nodes.len(),
+            rt_iso.core().tree.live_len(),
         );
     }
     let iso_nodes = &rt_iso.core().tree.nodes;

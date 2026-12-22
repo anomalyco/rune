@@ -162,7 +162,7 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
     let (mut rt_iso, views_iso) = make(0);
     let ptr_before = rt_iso.core().tree.nodes.as_ptr();
     let spare_cap_before = rt_iso.core().tree.spare_nodes.capacity();
-    assert!(rt_iso.core().tree.nodes.len() > 1200);
+    assert!(rt_iso.core().tree.live_len() > 1200);
 
     for step in 1..=3u32 {
         rt_iso.stats.layout_nodes = 0;

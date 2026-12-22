@@ -723,7 +723,7 @@ fn fail_closed_negative_guards_for_host_scroll_sticky_static_auto_height_and_vir
         rt_full.update(|s, tx| { s.x = 24.0; tx.instant(); });
         rt_iso.frame(DT);
         rt_full.frame(DT);
-        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.nodes.len(), "Position::Static host must bypass subtree solve");
+        assert_eq!(rt_iso.stats.layout_nodes, rt_iso.core().tree.live_len(), "Position::Static host must bypass subtree solve");
         assert_full_parity(&rt_iso, &rt_full, "static host abs child");
     }
 

@@ -101,7 +101,7 @@ fn assert_run_invariants<S>(rt: &Runtime<S>, key: &str, expected_spoken: &str) {
     }
     assert_eq!(joined, expected_spoken, "concatenated TextRuns match node spoken value for {key}");
 
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect("tree node");
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("tree node");
     let (content, lines) = rt.core().a11y_lines(i).expect("a11y_lines");
     assert_eq!(lines.len(), runs.len());
     for (k, l) in lines.iter().enumerate() {
@@ -222,7 +222,7 @@ fn overlapping_leading_and_trailing_uncopied_ranges_strip_cleanly() {
 
     let rt = mount_single((), view);
     assert_run_invariants(&rt, "ov", "alphabeta");
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("ov")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("ov")).unwrap();
     let (_, lines) = rt.core().a11y_lines(i).unwrap();
     // Leading uncopied bytes map to character 0, and byte_at(0, 0) points to 'a' (byte 6).
     assert_eq!(runs::position(&lines, 0), Some((0, 0)));
@@ -326,7 +326,7 @@ fn plain_selectable_text_without_uncopied_stays_unmodified_and_toggling_uncopied
     }
 
     let mut rt = mount_single(false, view);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("plain")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("plain")).unwrap();
     let (_, lines) = rt.core().a11y_lines(i).unwrap();
     assert!(lines[0].text.is_none(), "no substitution without uncopied ranges");
     assert!(lines[0].raw_offsets.is_none(), "no raw_offsets without uncopied ranges");
@@ -380,10 +380,10 @@ fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() 
 
     let mut rt = mount_single(Mode::Plain, view);
     let idx = |rt: &Runtime<Mode>| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("msg")).unwrap()
+        rt.tree.find_slot(|n| n.key.as_deref() == Some("msg")).unwrap()
     };
     let plain_rect = rt.core().drawn_box(idx(&rt));
-    let plain_copy = rt.tree.nodes[idx(&rt)].text_spec().unwrap().copy_slice(0, 14);
+    let plain_copy = rt.tree.node(idx(&rt)).text_spec().unwrap().copy_slice(0, 14);
     assert_eq!(plain_copy.as_deref(), Some("See secret now"));
 
     // Replaced mode: incremental a11y update emitted, zero leaked plaintext, uniform label widths.
@@ -413,7 +413,7 @@ fn a11y_replace_and_exclude_hide_inline_spoiler_without_reflow_or_copy_change() 
     );
     // Visual layout and clipboard copy behavior remain bit-for-bit identical.
     assert_eq!(rt.core().drawn_box(idx(&rt)), plain_rect, "a11y_replace must not reflow layout");
-    let rep_spec = rt.tree.nodes[idx(&rt)].text_spec().unwrap();
+    let rep_spec = rt.tree.node(idx(&rt)).text_spec().unwrap();
     assert_eq!(rep_spec.copy_slice(0, 14).as_deref(), Some("See secret now"));
     assert_eq!(
         rep_spec.extract_slice(0, 14, crate::el::Extract::EXPORT).as_deref(),
@@ -476,7 +476,7 @@ fn a11y_replace_multibyte_utf8_mid_boundary_and_selection_collapse() {
     }
 
     // Every byte strictly inside the hidden range collapses to the same reader boundary.
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("utf8")).unwrap();
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("utf8")).unwrap();
     let (content, lines) = rt.core().a11y_lines(i).unwrap();
     let start = "Hi ".len();
     let end = content.len() - "!".len();
@@ -569,7 +569,7 @@ fn a11y_exclude_entire_text_and_precedence_over_images_uncopied_and_overlaps() {
     assert_eq!(runs_all.len(), 1);
     assert_eq!(runs_all[0].1.value(), Some(""));
     assert!(runs_all[0].1.character_lengths().is_empty());
-    let i = rt_all.tree.nodes.iter().position(|n| n.key.as_deref() == Some("all")).unwrap();
+    let i = rt_all.tree.find_slot(|n| n.key.as_deref() == Some("all")).unwrap();
     let (_, lines_all) = rt_all.core().a11y_lines(i).unwrap();
     for b in 0..=10 {
         assert_eq!(runs::position(&lines_all, b), Some((0, 0)));

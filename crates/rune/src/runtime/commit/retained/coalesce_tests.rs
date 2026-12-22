@@ -81,8 +81,8 @@ fn assert_tree_parity<S: 'static>(
     }
     let (a, b) = (rt_iso.core(), rt_full.core());
     assert_eq!(
-        a.tree.nodes.len(),
-        b.tree.nodes.len(),
+        a.tree.live_len(),
+        b.tree.live_len(),
         "{label}: node count mismatch"
     );
     for (i, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {

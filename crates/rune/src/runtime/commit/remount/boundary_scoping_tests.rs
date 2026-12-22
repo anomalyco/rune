@@ -36,11 +36,9 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let i = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let n = &rt.core().tree.nodes[i];
+    let n = rt.core().tree.node(i);
     let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;
@@ -656,9 +654,7 @@ fn exterior_anchored_fit_popover_preserves_and_reindexes_style_on_resize_after_b
     let pop_idx = |rt: &Runtime<()>| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("sib-pop"))
+            .find_slot(|n| n.key.as_deref() == Some("sib-pop"))
             .expect("sib-pop node")
     };
     let old_pop_idx = pop_idx(&rt_cand);
@@ -914,7 +910,7 @@ fn fallback_remount_restores_and_reindexes_clamped_anchored_fit_popover_on_resiz
     while rt.frame(DT) {}
 
     let pop_idx = |rt: &Runtime<App>| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sib-pop")).expect("sib-pop")
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sib-pop")).expect("sib-pop")
     };
     let old_pop_idx = pop_idx(&rt);
     assert!(rect_of(&rt, "sib-pop")[3] < 300.0, "popover starts clamped in 300pt viewport");

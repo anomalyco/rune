@@ -12,7 +12,7 @@ use crate::{
 fn scroll_y<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let core = rt.core();
     let Some(i) = core.live_named(None, key) else { panic!("missing live scroll viewport {key:?}") };
-    let id = core.tree.nodes[i].id;
+    let id = core.tree.node(i).id;
     core.semantic_view().scroll_state(id).map_or(0.0, |st| st.offset)
 }
 

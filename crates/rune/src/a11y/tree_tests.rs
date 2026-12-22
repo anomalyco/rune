@@ -211,9 +211,9 @@ fn toggling_invalid_behind_modal_keeps_live_sig_and_stays_muted() {
     }
     let sig_of = |rt: &Runtime<S>| {
         let core = rt.core();
-        let i = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("status")).unwrap();
+        let i = core.tree.find_slot(|n| n.key.as_deref() == Some("status")).unwrap();
         let rels = super::key_index::Relations::lazy();
-        (core.tree.nodes[i].a11y.more.is_some(), super::node::live_sig(core.semantic_view(), i, 0, &rels))
+        (core.tree.node(i).a11y.more.is_some(), super::node::live_sig(core.semantic_view(), i, 0, &rels))
     };
     let mut rt = Runtime::new(S { open: false, invalid: false, touched: false }, view, (400.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
