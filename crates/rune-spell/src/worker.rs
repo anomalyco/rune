@@ -137,26 +137,31 @@ pub(super) fn on_global_rest() {
     super::linux::clear_dicts_on_rest();
 }
 
-pub(super) fn ask(generation: u64, words: Vec<String>, inbox: &Arc<Inbox>, wake: Option<&Arc<rune_core::live::Wake>>) {
-    if words.is_empty() { return; }
+/// Enqueues `words` on the background worker, spawning or replacing it once if needed. Returns
+/// `true` only when the batch was accepted by a live worker channel.
+pub(super) fn ask(generation: u64, words: Vec<String>, inbox: &Arc<Inbox>, wake: Option<&Arc<rune_core::live::Wake>>) -> bool {
+    if words.is_empty() { return false; }
     REST_HOOK.call_once(|| rune_core::rest_hooks::register_global_rest_hook(on_global_rest));
     let job = Job { generation, words, inbox: Arc::clone(inbox), wake: wake.map(Arc::downgrade) };
     let mut state = JOBS.lock().unwrap_or_else(|e| e.into_inner());
     let job = if let Some(handle) = &state.active {
         match handle.send.send(Cmd::Job(job)) {
-            Ok(()) => return,
+            Ok(()) => return true,
             Err(mpsc::SendError(Cmd::Job(job))) => {
                 state.active = None;
                 job
             }
-            Err(mpsc::SendError(Cmd::Rest)) => return,
+            Err(mpsc::SendError(Cmd::Rest)) => return false,
         }
     } else {
         job
     };
-    if let Some(send) = spawn_locked(&mut state) {
-        send.send(Cmd::Job(job)).ok();
+    let Some(send) = spawn_locked(&mut state) else { return false; };
+    if send.send(Cmd::Job(job)).is_ok() {
+        return true;
     }
+    state.active = None;
+    false
 }
 
 /// Drops jobs older than `current_generation()`, deduplicates remaining words for one `check`
@@ -215,7 +220,7 @@ fn drain_batch(first: Cmd, take: &mpsc::Receiver<Cmd>) -> (Vec<Job>, bool) {
 
 fn clear_backend_on_rest() {
     #[cfg(target_os = "windows")]
-    super::platform::clear_checkers_on_worker();
+    super::platform::clear_checkers_current_thread();
     #[cfg(all(target_os = "linux", feature = "hunspell"))]
     super::linux::clear_dicts_on_rest();
 }

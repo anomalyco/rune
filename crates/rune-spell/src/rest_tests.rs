@@ -199,7 +199,8 @@ fn worker_exits_on_rest_ignores_stale_id_and_respawns() {
     worker::on_global_rest();
     assert!(wait_until(|| !worker::is_started()));
     let (inbox1, mut got1) = (worker::Inbox::new(), Vec::new());
-    worker::ask(generation(), vec!["hello".into()], &inbox1, None);
+    assert!(!worker::ask(generation(), Vec::new(), &inbox1, None) && !worker::is_started());
+    assert!(worker::ask(generation(), vec!["hello".into()], &inbox1, None));
     assert!(wait_until(|| { got1.extend(inbox1.take_all()); !got1.is_empty() }));
     assert_eq!(&*got1[0].1, "hello");
     assert!(worker::is_started());
@@ -218,7 +219,7 @@ fn worker_exits_on_rest_ignores_stale_id_and_respawns() {
     worker::on_global_rest();
     assert!(wait_until(|| !worker::is_started()), "worker must exit on global rest");
     let (inbox2, mut got2) = (worker::Inbox::new(), Vec::new());
-    worker::ask(generation(), vec!["world".into()], &inbox2, None);
+    assert!(worker::ask(generation(), vec!["world".into()], &inbox2, None));
     assert!(wait_until(|| { got2.extend(inbox2.take_all()); !got2.is_empty() }));
     assert_eq!(&*got2[0].1, "world");
     worker::on_global_rest();

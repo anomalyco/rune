@@ -197,6 +197,8 @@ fn clear_thread_caches() {
     if WORDS_INIT.try_with(Cell::get).unwrap_or(false) {
         WORDS.try_with(|w| { if let Ok(mut w) = w.try_borrow_mut() { w.reset(current); } }).ok();
     }
+    #[cfg(target_os = "windows")]
+    platform::clear_checkers_current_thread();
 }
 
 /// The dictionaries a field's Spellcheck Languages menu offers, as language tags (`en-US`).
@@ -498,10 +500,9 @@ fn by_words(text: &str, wake: Option<&std::sync::Arc<rune_core::live::Wake>>) ->
         if !fresh.is_empty() {
             w.clear_known_if_over(fresh.len());
             if platform::OFF_THREAD {
-                for &s in &fresh {
-                    w.insert_asked(Box::<str>::from(s));
+                if worker::ask(w.generation, fresh.iter().map(|&s| s.to_owned()).collect(), &w.inbox, wake) {
+                    for &s in &fresh { w.insert_asked(Box::<str>::from(s)); }
                 }
-                worker::ask(w.generation, fresh.iter().map(|&s| s.to_owned()).collect(), &w.inbox, wake);
             } else {
                 for (word, parts) in check_words(&fresh) {
                     w.insert_known(word, parts);
