@@ -8,6 +8,8 @@
 #![forbid(unsafe_code)]
 
 use std::cell::{Cell, RefCell};
+#[cfg(not(target_arch = "wasm32"))]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use rune_core::tls::thread_local;
@@ -27,7 +29,7 @@ pub(super) const TRIM_POOLED_POINTS: usize = 128;
 /// [`MAX_POOLED_RINGS`] and `ring`'s capacity fits within `1..=MAX_POOLED_POINTS`; empty and
 /// oversized buffers are dropped immediately so large clip polygons do not linger.
 #[inline]
-pub(super) fn recycle_ring(mut ring: Vec<[f32; 2]>, spare_rings: &mut Vec<Vec<[f32; 2]>>) {
+pub(crate) fn recycle_ring(mut ring: Vec<[f32; 2]>, spare_rings: &mut Vec<Vec<[f32; 2]>>) {
     let cap = ring.capacity();
     if cap == 0 || cap > MAX_POOLED_POINTS || spare_rings.len() >= MAX_POOLED_RINGS {
         return;
@@ -87,10 +89,15 @@ impl SinkScratch {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+static NEXT_THREAD_ID: AtomicU64 = AtomicU64::new(1);
+
 thread_local! {
     pub(super) static SINK_SCRATCH: RefCell<Option<SinkScratch>> = const { RefCell::new(None) };
     pub(super) static SINK_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
     pub(super) static SINK_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    #[cfg(not(target_arch = "wasm32"))]
+    static SINK_THREAD_ID: Cell<u64> = const { Cell::new(0) };
 }
 
 fn take_parked() -> Option<SinkScratch> {
@@ -155,6 +162,8 @@ fn register_hooks() {
 pub(super) struct SinkScratchGuard {
     pub(super) scratch: SinkScratch,
     rest_epoch: u64,
+    #[cfg(not(target_arch = "wasm32"))]
+    origin_thread: u64,
 }
 
 impl SinkScratchGuard {
@@ -165,6 +174,19 @@ impl SinkScratchGuard {
         {
             register_hooks();
         }
+        #[cfg(not(target_arch = "wasm32"))]
+        let origin_thread = SINK_THREAD_ID
+            .try_with(|id| {
+                let cur = id.get();
+                if cur != 0 {
+                    cur
+                } else {
+                    let next = NEXT_THREAD_ID.fetch_add(1, Ordering::Relaxed);
+                    id.set(next);
+                    next
+                }
+            })
+            .unwrap_or(0);
         let rest_epoch = SINK_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
         let scratch = match take_parked() {
             Some(mut parked) => {
@@ -173,7 +195,12 @@ impl SinkScratchGuard {
             }
             None => SinkScratch::default(),
         };
-        Self { scratch, rest_epoch }
+        Self {
+            scratch,
+            rest_epoch,
+            #[cfg(not(target_arch = "wasm32"))]
+            origin_thread,
+        }
     }
 }
 
@@ -182,10 +209,14 @@ impl Drop for SinkScratchGuard {
         if std::thread::panicking() {
             return;
         }
-        let stale = self.rest_epoch.wrapping_add(1);
-        if !SINK_HOOKS_REGISTERED.try_with(Cell::get).unwrap_or(false)
-            || SINK_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.origin_thread == 0
+            || SINK_THREAD_ID.try_with(Cell::get).ok() != Some(self.origin_thread)
         {
+            return;
+        }
+        let stale = self.rest_epoch.wrapping_add(1);
+        if SINK_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch {
             return;
         }
         let mut scratch = std::mem::take(&mut self.scratch);

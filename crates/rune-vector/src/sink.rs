@@ -15,7 +15,7 @@ use super::transform::Affine2;
 mod scratch;
 mod shape_sink;
 
-pub(super) use scratch::recycle_ring;
+pub(crate) use scratch::recycle_ring;
 use scratch::SinkScratchGuard;
 
 const ALPHA_EPS: f32 = 1e-4;

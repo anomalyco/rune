@@ -282,7 +282,8 @@ fn sink_scratch_lifecycle_reuse_caps_trim_rest_and_epochs() {
         sink.push_matte(VectorMatteMode::Alpha, &square(2.0, 2.0, 10.0, 10.0), FillRule::NonZero, Affine2::IDENTITY);
         sink.push_clip(&concave_l(), FillRule::NonZero, Affine2::IDENTITY);
     }
-    assert_eq!(parked().expect("unbalanced recycled").spare.len(), 2);
+    // Rejected concave clip recycles 1 ring immediately; guard drop recycles both valid rings.
+    assert_eq!(parked().expect("unbalanced recycled").spare.len(), 3);
     assert!(!ShapeSink::new(&mut out).has_active_clip());
 
     let mut spare = Vec::new();
@@ -403,5 +404,18 @@ fn sink_scratch_isolated_across_threads() {
     let mut moved = SinkScratchGuard::checkout();
     moved.scratch.clip_a.reserve(16);
     thread::spawn(move || { drop(moved); assert!(parked().is_none()); }).join().expect("unhooked worker");
+    let mk = || thread::spawn(|| {
+        assert_eq!(epoch(), 0);
+        let mut g = SinkScratchGuard::checkout(); g.scratch.clip_a.reserve(64); g
+    }).join().expect("origin worker");
+    let (from_a1, from_a2) = (mk(), mk());
+    thread::spawn(move || {
+        drop(SinkScratchGuard::checkout());
+        assert!(epoch() == 0 && parked().is_none());
+        drop(from_a1); assert!(parked().is_none());
+        { let mut g = SinkScratchGuard::checkout(); g.scratch.clip_a.reserve(16); }
+        let bp = parked().expect("dest warm").clip_a;
+        drop(from_a2); assert!(ptr::eq(parked().expect("dest kept").clip_a, bp));
+    }).join().expect("registered worker");
     run_thread_rest_hooks();
 }
