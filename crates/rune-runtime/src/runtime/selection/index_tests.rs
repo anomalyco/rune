@@ -540,6 +540,53 @@ fn elements_link_and_highlight_parents_track_output_index_across_slot_drift() {
 }
 
 #[test]
+fn highlight_parent_prefers_real_text_over_colliding_synthetic_link() {
+    fn view(banner: &bool, _: &mut Cx<bool>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col().key("root").size(320.0, 200.0);
+        if *banner {
+            root = root.child(text("New banner").key("banner").font(style).size(200.0, 20.0));
+        }
+        root.child(text("alpha").key("t00").font(style).size(120.0, 20.0).link(Link::new(0..5, "l0")))
+            .child(
+                text("beta")
+                    .key("t00#link-0")
+                    .font(style)
+                    .size(120.0, 20.0)
+                    .text_highlight(TextHighlight::new(0..4, Color::WHITE).key("mk")),
+            )
+    }
+    let check = |rt: &Runtime<bool>, stage: &str| {
+        let els = rt.elements();
+        let t00_idx = els.iter().position(|e| e.path == "root/t00").expect("t00");
+        let real_idx = els
+            .iter()
+            .position(|e| e.path == "root/t00#link-0" && e.key.as_deref() == Some("t00#link-0"))
+            .expect("real colliding text");
+        let link_idx = els
+            .iter()
+            .position(|e| e.path == "root/t00#link-0" && e.key.as_deref() == Some("l0"))
+            .expect("synthetic link");
+        assert!(link_idx > real_idx, "{stage}: synthetic link must follow real text");
+        assert_eq!(els[real_idx].role, "text", "{stage}: real entry must be text");
+        assert_eq!(els[link_idx].parent, Some(t00_idx), "{stage}: synthetic link parent must be t00");
+        let mark = els.iter().find(|e| e.path == "root/t00#link-0#mark-0").expect("highlight mark");
+        assert_ne!(mark.parent, Some(link_idx), "{stage}: highlight must not parent to synthetic link");
+        assert_eq!(mark.parent, Some(real_idx), "{stage}: highlight parent must be real text index");
+        real_idx
+    };
+    let mut rt = Runtime::new(false, view, (320.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    check(&rt, "initial");
+
+    rt.update(|banner, _| *banner = true);
+    rt.frame(0.1);
+    let real_idx = check(&rt, "after-banner-insert");
+    let real_slot = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("t00#link-0")).expect("real slot");
+    assert_ne!(real_slot, real_idx, "colliding text slot must differ from output index");
+}
+
+#[test]
 fn copy_content_and_immediate_copy_use_sorted_ranges_with_provider() {
     fn view(_: &(), _: &mut Cx<()>) -> El {
         let style = TextStyle::new(14.0, 400.0).lh(20.0);
