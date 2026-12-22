@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use wasmparser::{KnownCustom, Name, Parser, Payload, RelocationEntry, RelocationType, Validator};
+use wasmparser::{KnownCustom, Name, Parser, Payload, RelocationEntry, RelocationType, TypeRef, Validator};
 
 use crate::split::abi::{
     MAIN_IMPORT_MODULE, MAIN_MODULE_NAME, SHARED_IMPORT_MODULE, SPLIT_POINTS_SECTION,
@@ -19,6 +19,7 @@ use crate::split::split_wasm_bytes;
 
 #[derive(Default)]
 struct Inspected {
+    import_func_count: u32,
     imports: Vec<(String, String)>,
     func_names: BTreeMap<u32, String>,
 }
@@ -30,6 +31,7 @@ fn inspect(bytes: &[u8]) -> Inspected {
         match payload.expect("parse wasm") {
             Payload::ImportSection(r) => for imp in r {
                 let imp = imp.expect("imp");
+                if matches!(imp.ty, TypeRef::Func(_)) { out.import_func_count += 1; }
                 out.imports.push((imp.module.to_string(), imp.name.to_string()));
             },
             Payload::CustomSection(c) => if let KnownCustom::Name(reader) = c.as_known() {
@@ -45,7 +47,9 @@ fn inspect(bytes: &[u8]) -> Inspected {
     out
 }
 
-fn has_fn(m: &Inspected, name: &str) -> bool { m.func_names.values().any(|n| n == name) }
+fn has_defined_fn(m: &Inspected, name: &str) -> bool {
+    m.func_names.iter().any(|(&idx, n)| idx >= m.import_func_count && n == name)
+}
 
 #[derive(Default)]
 struct WasmBuilder {
@@ -213,7 +217,7 @@ fn demotes_stack_pointer_and_multivalue_block_helpers_and_drops_shared() {
         assert_eq!(chunk.imports, [MAIN_MODULE_NAME]);
         let m = inspect(&out.files[&chunk.file]);
         assert!(m.imports.contains(&(MAIN_IMPORT_MODULE.into(), "__stack_pointer".into())));
-        assert!(has_fn(&m, "sp_helper") && has_fn(&m, "mv_helper"));
+        assert!(has_defined_fn(&m, "sp_helper") && has_defined_fn(&m, "mv_helper"));
     }
 }
 
@@ -256,10 +260,10 @@ fn pins_shared_or_unknown_globals_and_indirect_calls_and_enforces_caller_budgets
     let shared_m = inspect(&out.files[&out.manifest.shared.as_ref().expect("shared").file]);
     let alpha_m = inspect(&out.files[&out.manifest.chunks.iter().find(|c| c.name == "alpha").unwrap().file]);
     for moved in ["k2_48", "k2_64", "k3_28", "k3_32", "g_safe"] {
-        assert!(has_fn(&alpha_m, moved) && !has_fn(&shared_m, moved), "expected demoted: {moved}");
+        assert!(has_defined_fn(&alpha_m, moved) && !has_defined_fn(&shared_m, moved), "expected demoted: {moved}");
     }
     for kept in ["shared_cb", "g_imp", "g_slot", "g_chain", "g_guard", "ci_fn", "k2_65", "k2_80", "k3_33", "k3_40"] {
-        assert!(has_fn(&shared_m, kept) && !has_fn(&alpha_m, kept), "expected kept: {kept}");
+        assert!(has_defined_fn(&shared_m, kept) && !has_defined_fn(&alpha_m, kept), "expected kept: {kept}");
     }
 }
 
@@ -285,15 +289,15 @@ fn demotes_closed_dags_and_pins_overflow_budget_and_cycles() {
 
     let out = split_wasm_bytes(&b.build(), true).expect("split succeeds");
     let shared_m = inspect(&out.files[&out.manifest.shared.as_ref().expect("shared").file]);
+    let kept_dag = ["p_ovf", "l_ovf", "p_bud", "l_bud", "cyc_a", "cyc_b", "self_rec", "p_big", "l_down"];
     for cname in ["alpha", "beta"] {
         let cm = inspect(&out.files[&out.manifest.chunks.iter().find(|c| c.name == cname).unwrap().file]);
-        assert!(has_fn(&cm, "p_ok") && has_fn(&cm, "l_ok"), "{cname} missing p_ok/l_ok");
+        assert!(has_defined_fn(&cm, "p_ok") && has_defined_fn(&cm, "l_ok"), "{cname} missing p_ok/l_ok");
         assert!(cm.imports.iter().any(|(m, _)| m == SHARED_IMPORT_MODULE));
+        for kept in kept_dag { assert!(!has_defined_fn(&cm, kept), "{cname} defined kept {kept}"); }
     }
-    assert!(!has_fn(&shared_m, "p_ok") && !has_fn(&shared_m, "l_ok"));
-    for kept in ["p_ovf", "l_ovf", "p_bud", "l_bud", "cyc_a", "cyc_b", "self_rec", "p_big", "l_down"] {
-        assert!(has_fn(&shared_m, kept), "expected kept: {kept}");
-    }
+    assert!(!has_defined_fn(&shared_m, "p_ok") && !has_defined_fn(&shared_m, "l_ok"));
+    for kept in kept_dag { assert!(has_defined_fn(&shared_m, kept), "expected kept: {kept}"); }
 }
 
 #[test]
@@ -335,4 +339,53 @@ fn demotes_single_caller_up_to_128_bytes_and_pins_main_dead_and_i32_global_reloc
     assert_eq!(chunk_funcs, [1, 2, 3]);
     assert!(slots[2] == OwnerSlot::Unassigned && slots[3] == OwnerSlot::Unassigned);
     assert!(slots[4] == OwnerSlot::Shared && slots[6] == OwnerSlot::Shared && slots[8] == OwnerSlot::Shared && slots[9] == OwnerSlot::Shared);
+}
+
+#[test]
+fn pins_call_ref_return_call_ref_misplaced_reloc_and_decode_error() {
+    let mut b = WasmBuilder { table_min: 2, splits: "split_alpha\talpha\nsplit_beta\tbeta\n", ..Default::default() };
+    b.types = vec![vec![0x60, 0, 0], vec![0x60, 1, 0x7E, 1, 0x7E]];
+    for (tag, name, tgts) in [(0, "main_entry", &[1u32, 2][..]), (1, "split_alpha", &[3, 4]), (2, "split_beta", &[3, 4])] {
+        let (body, rel) = call_body(tag, tgts, 0);
+        b.add_fn(0, name, body, rel);
+    }
+    b.add_fn(0, "cr_fn", vec![0x00, 0x41, 0x2C, 0x1A, 0x00, 0x14, 0x00, 0x0B], vec![]);  // unreachable; call_ref 0
+    b.add_fn(0, "rcr_fn", vec![0x00, 0x41, 0x2D, 0x1A, 0x00, 0x15, 0x00, 0x0B], vec![]); // unreachable; return_call_ref 0
+    b.exports = vec![("main_entry", 0x00, 0)];
+    let wasm = b.build();
+    Validator::new().validate_all(&wasm).expect("valid call_ref fixture");
+    let out = split_wasm_bytes(&wasm, true).expect("split succeeds");
+    let shared_m = inspect(&out.files[&out.manifest.shared.as_ref().expect("shared").file]);
+    for name in ["cr_fn", "rcr_fn"] { assert!(has_defined_fn(&shared_m, name), "expected kept: {name}"); }
+    for cname in ["alpha", "beta"] {
+        let cm = inspect(&out.files[&out.manifest.chunks.iter().find(|c| c.name == cname).unwrap().file]);
+        assert!(cm.imports.iter().any(|(m, _)| m == SHARED_IMPORT_MODULE));
+        for name in ["cr_fn", "rcr_fn"] { assert!(!has_defined_fn(&cm, name), "{cname} defined {name}"); }
+    }
+
+    // Direct check: TypeIndexLeb after interior 0x02 payload byte in f32.const and truncated op stream stay pinned.
+    let mut d = WasmBuilder { table_min: 2, splits: "chunk_a\talpha\n", ..Default::default() };
+    d.types = vec![vec![0x60, 0, 0]];
+    let (mb, mr) = call_body(0, &[1], 0);
+    let (ab, ar) = call_body(1, &[2, 3], 0);
+    d.add_fn(0, "main_entry", mb, mr); d.add_fn(0, "chunk_a", ab, ar);
+    d.add_fn(0, "bad_reloc", vec![0x00, 0x43, 0x02, 0, 0, 0, 0x1A, 0x0B], vec![]);
+    d.add_fn(0, "bad_decode", sized_leaf(3, 8), vec![]);
+    d.exports = vec![("main_entry", 0x00, 0)];
+    let dwasm = d.build();
+    Validator::new().validate_all(&dwasm).expect("valid direct fixture");
+    let mut module = parse_wasm_module(&dwasm).expect("parse");
+    module.bodies[2].relocs.push(BodyReloc {
+        entry: RelocationEntry { ty: RelocationType::TypeIndexLeb, offset: 0, index: 0, addend: 0 },
+        body_offset: 3, // preceded by 0x02 payload byte inside f32.const, not a `block` opcode
+    });
+    let op_start = module.bodies[3].ops_start;
+    module.raw[op_start] = 0x10;
+    module.bodies[3].body_range.end = op_start + 1;
+    let mut split_set = DenseBitSet::new(); split_set.insert(1);
+    let mut slots = [OwnerSlot::Main, OwnerSlot::Chunk(0), OwnerSlot::Shared, OwnerSlot::Shared];
+    let (mut shared, mut func_off, mut chunk_funcs) = (vec![2u32, 3], vec![0usize, 1], vec![1u32]);
+    demote_tiny_shared_leaves(&module, &split_set, &[0], &mut slots, &mut shared, &mut func_off, &mut chunk_funcs);
+    assert_eq!(shared, [2, 3]);
+    assert_eq!(chunk_funcs, [1]);
 }

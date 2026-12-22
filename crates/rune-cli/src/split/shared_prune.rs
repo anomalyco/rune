@@ -3,14 +3,15 @@
 //! Each `shared` export adds an export entry plus one `"h"` import entry per calling chunk and
 //! forces the caller to list `"shared"` in `split-manifest.json`. Duplicating eligible
 //! non-address-taken helpers (including helpers using safe `main`-kept globals such as
-//! `__stack_pointer`, multi-value `block`/`loop`/`if` function types without `call_indirect`, and
+//! `__stack_pointer`, multi-value `block`/`loop`/`if` function types without `call_indirect` or
+//! `call_ref`, and
 //! closed acyclic `shared -> shared` direct-call DAGs) into `1..=3` distinct calling chunks under
 //! a caller-count byte budget (`128` / `64` / `32` bytes) drops that bridge overhead and lets
 //! helper-only chunks load without fetching `shared.wasm`.
 
 use std::collections::VecDeque;
 
-use wasmparser::{ExternalKind, RelocationType};
+use wasmparser::{BinaryReader, BlockType, ExternalKind, Operator, OperatorsReader, RelocationType};
 
 use crate::split::dense::DenseBitSet;
 use crate::split::graph::{OwnerSlot, func_slot};
@@ -424,6 +425,75 @@ fn is_demotable_candidate(
             }
             _ => false,
         })
+        && body_ops_and_relocs_demotable(module, body)
+}
+
+/// Decodes a candidate body's operator stream (using `body.ops_start` recorded by `reloc.rs`
+/// from `FunctionBody::get_binary_reader_for_operators`) to reject unrewritten `call_ref` /
+/// `return_call_ref` instructions, fail closed on decode errors, and verify each relocation lands
+/// on the exact 5-byte immediate of a matching decoded operator rather than a payload byte.
+fn body_ops_and_relocs_demotable(module: &ParsedModule, body: &ParsedFuncBody) -> bool {
+    if body.body_range.start > body.ops_start
+        || body.ops_start >= body.body_range.end
+        || body.body_range.end > module.raw.len()
+    {
+        return false;
+    }
+    let reloc_count = body.relocs.len();
+    let mut matched = [false; 32];
+    if reloc_count > matched.len() {
+        return false;
+    }
+    let reader = BinaryReader::new(&module.raw[body.ops_start..body.body_range.end], body.ops_start);
+    let mut ops = OperatorsReader::new(reader).into_iter_with_offsets().peekable();
+    while let Some(item) = ops.next() {
+        let Ok((op, start)) = item else { return false };
+        if matches!(
+            op,
+            Operator::CallRef { .. }
+                | Operator::ReturnCallRef { .. }
+                | Operator::CallIndirect { .. }
+                | Operator::ReturnCallIndirect { .. }
+        ) {
+            return false;
+        }
+        if reloc_count == 0 {
+            continue;
+        }
+        let end = match ops.peek() {
+            Some(Ok((_, next))) => *next,
+            Some(Err(_)) => return false,
+            None => body.body_range.end,
+        };
+        let op_rel_off = start - body.body_range.start;
+        if op_rel_off + 6 > end - body.body_range.start {
+            continue;
+        }
+        for (i, r) in body.relocs.iter().enumerate() {
+            if r.body_offset != op_rel_off + 1 {
+                continue;
+            }
+            let ok = match r.entry.ty {
+                RelocationType::FunctionIndexLeb => {
+                    matches!(op, Operator::Call { .. } | Operator::ReturnCall { .. })
+                }
+                RelocationType::GlobalIndexLeb => {
+                    matches!(op, Operator::GlobalGet { .. } | Operator::GlobalSet { .. })
+                }
+                RelocationType::TypeIndexLeb => matches!(
+                    op,
+                    Operator::Block { blockty: BlockType::FuncType(_) }
+                        | Operator::Loop { blockty: BlockType::FuncType(_) }
+                        | Operator::If { blockty: BlockType::FuncType(_) }
+                ),
+                _ => false,
+            };
+            if ok {
+                matched[i] = true;
+            }
+        }
+    }
+    matched[..reloc_count].iter().all(|&m| m)
 }
 
 fn for_each_shared_direct_call(
