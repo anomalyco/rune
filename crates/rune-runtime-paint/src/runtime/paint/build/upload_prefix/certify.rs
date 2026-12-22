@@ -708,13 +708,16 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
                 return false;
             }
         }
-        self.kept_dot_cycles_unchanged(i, end, o, was_end)
+        self.kept_dot_cycles_unchanged(i, now.end_from(i), o, was.end_from(o))
     }
 
     fn kept_dot_cycles_unchanged(&self, i: usize, end: usize, o: usize, was_end: usize) -> bool {
         let k = self.paint.keep.or_init();
         if k.prev_dot_cycles.is_empty() && k.dot_cycles.is_empty() {
             return true;
+        }
+        if !k.cur_dense_preorder || !k.prev_dense_preorder {
+            return false;
         }
         let mut prev_it = k
             .prev_dot_cycles
