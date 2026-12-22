@@ -3,9 +3,24 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
+use crate::runtime::paint::helpers::decorations::{
+    ActiveCodeRun, push_code_line, take_code_gutter_run, with_snapshot_deco_scratch,
+};
 use super::{RunDeco, emit_layout_runs};
 use super::super::*;
 use super::super::super::*;
+
+#[allow(clippy::too_many_arguments)]
+fn push_block_bg(
+    rec: &mut SnapshotRecorder, element_index: Option<usize>, key: &Option<Arc<str>>,
+    r_px: [f32; 4], radius_px: f32, inv_s: f32, color: Color,
+) {
+    rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
+        element_index, key: key.clone(), role: "block_background",
+        shape: rounded_box_pt(r_px, [radius_px; 4], inv_s), color,
+        text_line_index: None, text_bytes: None, decoration_style: None, composition_target: false,
+    }));
+}
 
 fn inline_fit_rect(at: [f32; 2], drawn: [f32; 2], size: [f32; 2]) -> [f32; 4] {
     let [w, h] = size;
@@ -185,44 +200,38 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         }
         if has_blocks {
             use crate::edit::{Block, MAX_LIST_LEVEL};
-            type CodeGutterRun = (f32, f32, usize, Vec<(f32, usize, u32)>);
-            let mut code_gutter_runs: Vec<CodeGutterRun> = Vec::new();
-            let mut markers: Vec<(f32, f32, usize, Block, u32)> = Vec::new();
+            let has_line_numbers = code_style.has_line_numbers();
+            let completed = with_snapshot_deco_scratch(|scratch| {
             {
                 let (Some(spec), Some(laid)) =
                     (&self.tree.node(i).text(), &self.tree.node(i).text_layout())
                 else {
-                    return;
+                    return false;
                 };
                 let flow = laid.view();
-                let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return };
+                let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) else { return false };
+                let code_gutter_runs = &mut scratch.code_gutter_runs;
+                let code_nums = &mut scratch.code_nums;
+                let markers = &mut scratch.markers;
                 let line_h_default = spec_style.line_px() * s * tk;
                 let box_w = (x1 - x0).max(flow.full_width() * tk).max(40.0 * s * tk);
                 let mut para_idx = 0usize;
                 let mut first_line_of_para = true;
                 let mut list_counts = [0u32; (MAX_LIST_LEVEL as usize) + 1];
-                let mut code_run: Option<CodeGutterRun> = None;
+                let mut code_run: Option<ActiveCodeRun> = None;
                 let mut quote_run: Option<(f32, f32)> = None;
-                let mut flush_code = |rec: &mut SnapshotRecorder, run: &mut Option<CodeGutterRun>| {
-                    if let Some((top, bot, para_count, nums)) = run.take() {
+                let mut flush_code = |rec: &mut SnapshotRecorder, run: &mut Option<ActiveCodeRun>, nums_len: usize| {
+                    if let Some((top, bot, para_count, nums_range)) = take_code_gutter_run(run, nums_len) {
                         let pad_y = code_style.layout().paint_pad_y_px(s, tk);
                         let bg_top = top - pad_y;
                         let bg_h = (bot - top) + 2.0 * pad_y;
                         let r_px = [x0 + glide[0], bg_top + glide[1], box_w, bg_h];
                         let c = scale_color_alpha(rich_style.code_block_bg, o);
                         if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
-                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                                element_index: Some(i),
-                                key: key.clone(),
-                                role: "block_background",
-                                shape: rounded_box_pt(r_px, [6.0 * s * tk; 4], inv_s),
-                                color: c,
-                                text_line_index: None,
-                                text_bytes: None, decoration_style: None, composition_target: false,
-                            }));
+                            push_block_bg(rec, Some(i), key, r_px, 6.0 * s * tk, inv_s, c);
                         }
-                        if code_style.has_line_numbers() {
-                            code_gutter_runs.push((bg_top, bg_h, para_count, nums));
+                        if has_line_numbers {
+                            code_gutter_runs.push((bg_top, bg_h, para_count, nums_range));
                         }
                     }
                 };
@@ -234,15 +243,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         let r_px = [bar_x, top + inset_y + glide[1], bar_w, (bot - top - 2.0 * inset_y).max(4.0 * s * tk)];
                         let c = scale_color_alpha(rich_style.quote_bar, o);
                         if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
-                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                                element_index: Some(i),
-                                key: key.clone(),
-                                role: "block_background",
-                                shape: rounded_box_pt(r_px, [bar_w * 0.5; 4], inv_s),
-                                color: c,
-                                text_line_index: None,
-                                text_bytes: None, decoration_style: None, composition_target: false,
-                            }));
+                            push_block_bg(rec, Some(i), key, r_px, bar_w * 0.5, inv_s, c);
                         }
                     }
                 };
@@ -253,15 +254,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     let r_px = [x0 + glide[0], ry + glide[1], box_w, rule_h];
                     let c = scale_color_alpha(rich_style.quote_bar, o);
                     if c.a > 0.0005 && r_px[2] > 0.0 && r_px[3] > 0.0 {
-                        rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                            element_index: Some(i),
-                            key: key.clone(),
-                            role: "block_background",
-                            shape: rounded_box_pt(r_px, [rule_h * 0.5; 4], inv_s),
-                            color: c,
-                            text_line_index: None,
-                            text_bytes: None, decoration_style: None, composition_target: false,
-                        }));
+                        push_block_bg(rec, Some(i), key, r_px, rule_h * 0.5, inv_s, c);
                     }
                 };
                 let mut had_lines = false;
@@ -274,32 +267,17 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     let baseline = origin[1] + line.baseline * tk;
                     if blk == Block::Code {
                         flush_quote(rec, &mut quote_run);
-                        match &mut code_run {
-                            Some((_, b, count, nums)) => {
-                                *b = bot;
-                                if first_line_of_para {
-                                    *count += 1;
-                                    if code_style.has_line_numbers() {
-                                        nums.push((baseline, line_idx, *count as u32));
-                                    }
-                                }
-                            }
-                            None => {
-                                let mut nums = Vec::new();
-                                if first_line_of_para && code_style.has_line_numbers() {
-                                    nums.push((baseline, line_idx, 1));
-                                }
-                                code_run = Some((top, bot, 1, nums));
-                            }
-                        }
+                        push_code_line(&mut code_run, code_nums, top, bot, first_line_of_para, |n| {
+                            has_line_numbers.then_some((baseline, line_idx, n))
+                        });
                     } else if blk == Block::Quote {
-                        flush_code(rec, &mut code_run);
+                        flush_code(rec, &mut code_run, code_nums.len());
                         match &mut quote_run {
                             Some((_, b)) => *b = bot,
                             None => quote_run = Some((top, bot)),
                         }
                     } else {
-                        flush_code(rec, &mut code_run);
+                        flush_code(rec, &mut code_run, code_nums.len());
                         flush_quote(rec, &mut quote_run);
                         if blk == Block::Rule {
                             emit_rule(rec, top, bot);
@@ -349,8 +327,9 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     let baseline = top + spec_style.size * 0.8 * s * tk;
                     match blk {
                         Block::Code => {
-                            let nums = if code_style.has_line_numbers() { vec![(baseline, 0, 1)] } else { Vec::new() };
-                            code_run = Some((top, bot, 1, nums));
+                            push_code_line(&mut code_run, code_nums, top, bot, true, |n| {
+                                has_line_numbers.then_some((baseline, 0, n))
+                            });
                         }
                         Block::Quote => quote_run = Some((top, bot)),
                         Block::Bullet(_) => {
@@ -365,11 +344,11 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                         Block::Paragraph | Block::Heading(_) => {}
                     }
                 }
-                flush_code(rec, &mut code_run);
+                flush_code(rec, &mut code_run, code_nums.len());
                 flush_quote(rec, &mut quote_run);
             }
 
-            if !code_gutter_runs.is_empty() {
+            if !scratch.code_gutter_runs.is_empty() {
                 let mono_family: Arc<str> = Arc::from(
                     self.text
                         .resolved_family(crate::tok::Family::Mono)
@@ -388,53 +367,32 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 let div_w = if tk == 1.0 { (1.0 * s).round().max(1.0) } else { (1.0 * s * tk).max(1.0 * tk) };
                 let cull_pad = spec_style.line_px() * 2.0 * s * tk;
                 if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                    for (bg_top, bg_h, para_count, nums) in code_gutter_runs {
+                    for run in &scratch.code_gutter_runs {
+                        let (bg_top, bg_h, para_count) = (run.0, run.1, run.2);
                         let digits = crate::text::code_digits_for_count(para_count);
                         let geom = code_style.layout().line_geometry(spec_style.size, s, digits);
                         if let Some(div_x_px) = geom.divider_x && dc.a > 0.0005 && bg_h > 0.0 {
                             let dx = origin[0] + div_x_px * tk;
                             let dx = if tk == 1.0 { dx.round() } else { dx };
-                            rec.push(PaintCommand::fill(rune_runtime::runtime::paint::build::snapshot::types::PaintFillFields {
-                                element_index: Some(i),
-                                key: key.clone(),
-                                role: "block_background",
-                                shape: rounded_box_pt([dx + glide[0], bg_top + glide[1], div_w, bg_h], [0.0; 4], inv_s),
-                                color: dc,
-                                text_line_index: None,
-                                text_bytes: None, decoration_style: None, composition_target: false,
-                            }));
+                            push_block_bg(rec, Some(i), key, [dx + glide[0], bg_top + glide[1], div_w, bg_h], 0.0, inv_s, dc);
                         }
-                        for (baseline_y, line_idx, num) in nums {
+                        for &(baseline_y, line_idx, num) in &scratch.code_nums[run.3.clone()] {
                             if baseline_y + glide[1] + cull_pad < clip[1] || baseline_y + glide[1] - cull_pad > clip[3] {
                                 continue;
                             }
                             let mut label_buf = [0u8; 12];
                             let label = helpers::fmt_u32_label(&mut label_buf, num, false);
                             emit_marker_run(
-                                &mut self.text,
-                                rec,
-                                label,
-                                num_style,
-                                &mono_family,
-                                num_color,
-                                o,
-                                s,
-                                inv_s,
-                                tk,
-                                glide,
-                                clip,
-                                Some(i),
-                                key,
-                                line_idx,
-                                |nw| origin[0] + (geom.number_right_x - nw) * tk,
-                                baseline_y,
+                                &mut self.text, rec, label, num_style, &mono_family, num_color,
+                                o, s, inv_s, tk, glide, clip, Some(i), key, line_idx,
+                                |nw| origin[0] + (geom.number_right_x - nw) * tk, baseline_y,
                             );
                         }
                     }
                 }
             }
 
-            if !markers.is_empty() {
+            if !scratch.markers.is_empty() {
                 let base_family: Arc<str> = Arc::from(
                     self.text
                         .resolved_family(spec_style.family)
@@ -443,7 +401,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 );
                 let marker_color = rich_style.marker.unwrap_or_else(|| text_color.alpha(0.68));
                 if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-                    for (indent_px, baseline_y, line_idx, blk, num) in markers {
+                    for &(indent_px, baseline_y, line_idx, blk, num) in &scratch.markers {
                         match blk {
                             Block::Bullet(lvl) => {
                                 let label = match lvl {
@@ -457,46 +415,18 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                                     marker_color
                                 };
                                 emit_marker_run(
-                                    &mut self.text,
-                                    rec,
-                                    label,
-                                    spec_style,
-                                    &base_family,
-                                    c,
-                                    o,
-                                    s,
-                                    inv_s,
-                                    tk,
-                                    glide,
-                                    clip,
-                                    Some(i),
-                                    key,
-                                    line_idx,
-                                    |bw| origin[0] + (indent_px - (7.0 * s).round() - bw) * tk,
-                                    baseline_y,
+                                    &mut self.text, rec, label, spec_style, &base_family, c,
+                                    o, s, inv_s, tk, glide, clip, Some(i), key, line_idx,
+                                    |bw| origin[0] + (indent_px - (7.0 * s).round() - bw) * tk, baseline_y,
                                 );
                             }
                             Block::Numbered(_) => {
                                 let mut label_buf = [0u8; 12];
                                 let label = helpers::fmt_u32_label(&mut label_buf, num, true);
                                 emit_marker_run(
-                                    &mut self.text,
-                                    rec,
-                                    label,
-                                    spec_style,
-                                    &base_family,
-                                    marker_color,
-                                    o,
-                                    s,
-                                    inv_s,
-                                    tk,
-                                    glide,
-                                    clip,
-                                    Some(i),
-                                    key,
-                                    line_idx,
-                                    |mw| origin[0] + (indent_px - (5.0 * s).round() - mw) * tk,
-                                    baseline_y,
+                                    &mut self.text, rec, label, spec_style, &base_family, marker_color,
+                                    o, s, inv_s, tk, glide, clip, Some(i), key, line_idx,
+                                    |mw| origin[0] + (indent_px - (5.0 * s).round() - mw) * tk, baseline_y,
                                 );
                             }
                             _ => {}
@@ -504,6 +434,9 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                     }
                 }
             }
+            true
+            });
+            if !completed { return; }
         }
         if has_line_fills {
             let (Some(spec), Some(laid)) =
@@ -570,18 +503,20 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         link_fx: &selection::links::LinkFx,
     ) {
         let base_d_origin = if tk == 1.0 { base_rest } else { [0.0, 0.0] };
-        let mut meta: Vec<(&'static str, Option<crate::DecorationStyle>)> = Vec::new();
-        if !self.collect_text_decorations(i, s, color, base_d_origin, rows, link_fx, Some(&mut meta)) {
+        with_snapshot_deco_scratch(|scratch| {
+        if !self.collect_text_decorations(i, s, color, base_d_origin, rows, link_fx, Some(&mut scratch.meta)) {
             return;
         }
         let n = self.tree.node(i);
         let Some(spec) = n.text() else { return };
         let reveal = if spec.cold.advance_in.is_none() { self.motion.reveal_fade(n.id) } else { None };
         let node_time = if reveal.is_some() { self.scene.store().node_time(n.id) } else { 0.0 };
-        let mut order: Vec<usize> = (0..self.paint.deco_scratch.len()).collect();
-        if Self::deco_needs_sort(spec) {
+        let deco_len = self.paint.deco_scratch.len();
+        let sorted = Self::deco_needs_sort(spec) && deco_len > 1;
+        if sorted {
+            scratch.order.extend(0..deco_len);
             let decos = &self.paint.deco_scratch;
-            rune_core::sort::sort_by_u64_key_stable(&mut order, |&idx| {
+            rune_core::sort::sort_by_u64_key_stable(&mut scratch.order, |&idx| {
                 u64::from(Self::deco_sort_key(&decos[idx]))
             });
         }
@@ -589,7 +524,8 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
         let unelided_display = n.elided.is_none().then(|| spec.display_str(n.input.as_deref()));
 
         if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
-            for idx in order {
+            for pos in 0..deco_len {
+                let idx = if sorted { scratch.order[pos] } else { pos };
                 let d = &self.paint.deco_scratch[idx];
                 let mut rect = if base_d_origin != base_rest || tk != 1.0 {
                     scale_about(d.rect, base_rest, base_d_origin, tk)
@@ -605,7 +541,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
                 let shape = rounded_box_pt(rect, radii_px, inv_s);
                 let alpha = reveal.map_or(1.0, |fade_rev| fade_rev.alpha(d.byte, node_time));
                 let fc = scale_color_alpha(d.color, o * alpha);
-                let (role, decoration_style) = meta
+                let (role, decoration_style) = scratch.meta
                     .get(idx)
                     .copied()
                     .unwrap_or(("span_background", None));
@@ -706,6 +642,7 @@ impl PaintBuildSnapshotTextDecoCoreExt for RuntimeCore {
             }
         }
         self.paint.bare_all_scratch.clear();
+        });
     }
 
     /// Emits shaped text runs, keycap fills, keycap text runs, and keycap icons for a tooltip's

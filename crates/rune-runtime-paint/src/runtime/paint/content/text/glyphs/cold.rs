@@ -1,10 +1,13 @@
 //! Outlined cold and slow-path helpers for `glyphs::paint_text_glyphs`.
 
+use std::cell::{Cell, RefCell};
 use std::collections::BinaryHeap;
 use std::ops::Range;
 use std::rc::Rc;
 
 use rune_core::Color;
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+use rune_core::tls::thread_local;
 use rune_motion::{NodeId, Scene};
 
 use super::super::field::byte_in_selected_ink_indexed;
@@ -324,41 +327,203 @@ fn finalize_flat_entries<T: Copy + PartialEq>(
         raw.truncate(write);
         return raw;
     }
-    let mut coords = Vec::with_capacity(raw.len().saturating_mul(2));
-    let mut order = Vec::with_capacity(raw.len());
-    for (idx, &(a, b, _)) in raw.iter().enumerate() {
-        coords.push(a);
-        coords.push(b);
-        order.push(idx);
-    }
-    rune_core::sort::sort_usize(&mut coords);
-    coords.dedup();
-    rune_core::sort::small_sort_unstable_by(&mut order, |&a, &b| raw[a].0 < raw[b].0);
-    // Max-heap keyed by unique priority (`idx` for last-wins, `usize::MAX - idx` for first-wins);
-    // intervals whose `end <= a` are evicted lazily when they surface at the top.
-    let mut active: BinaryHeap<(usize, usize)> = BinaryHeap::new();
-    let mut out: Vec<(usize, usize, T)> = Vec::with_capacity(coords.len().saturating_sub(1));
-    let mut next = 0usize;
-    for w in coords.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        while next < order.len() && raw[order[next]].0 <= a {
-            let idx = order[next];
-            let prio = if first_wins { usize::MAX - idx } else { idx };
-            active.push((prio, idx));
-            next += 1;
+    with_flat_sweep_scratch(|scratch| {
+        let coords = &mut scratch.coords;
+        let order = &mut scratch.order;
+        let active = &mut scratch.active;
+        coords.reserve(raw.len().saturating_mul(2));
+        order.reserve(raw.len());
+        for (idx, &(a, b, _)) in raw.iter().enumerate() {
+            coords.push(a);
+            coords.push(b);
+            order.push(idx);
         }
-        while active.peek().is_some_and(|&(_, idx)| raw[idx].1 <= a) {
-            active.pop();
-        }
-        if let Some(&(_, idx)) = active.peek() {
-            let val = raw[idx].2;
-            if let Some(last) = out.last_mut() && last.1 == a && last.2 == val {
-                last.1 = b;
-            } else {
-                out.push((a, b, val));
+        rune_core::sort::sort_usize(coords);
+        coords.dedup();
+        rune_core::sort::small_sort_unstable_by(order, |&a, &b| raw[a].0 < raw[b].0);
+        // Max-heap keyed by unique priority (`idx` for last-wins, `usize::MAX - idx` for first-wins);
+        // intervals whose `end <= a` are evicted lazily when they surface at the top.
+        let mut out: Vec<(usize, usize, T)> = Vec::with_capacity(coords.len().saturating_sub(1));
+        let mut next = 0usize;
+        for w in coords.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            while next < order.len() && raw[order[next]].0 <= a {
+                let idx = order[next];
+                let prio = if first_wins { usize::MAX - idx } else { idx };
+                active.push((prio, idx));
+                next += 1;
+            }
+            while active.peek().is_some_and(|&(_, idx)| raw[idx].1 <= a) {
+                active.pop();
+            }
+            if let Some(&(_, idx)) = active.peek() {
+                let val = raw[idx].2;
+                if let Some(last) = out.last_mut() && last.1 == a && last.2 == val {
+                    last.1 = b;
+                } else {
+                    out.push((a, b, val));
+                }
             }
         }
+        out
+    })
+}
+
+/// Logical entry floor retained per pooled sweep-line buffer after an active thread trim.
+pub(crate) const ACTIVE_TRIM_CAP: usize = 64;
+/// Logical entry ceiling retained per pooled sweep-line buffer in steady state.
+pub(crate) const MAX_RETAINED_CAP: usize = 1024;
+
+/// Reusable thread-local scratch for overlapping [`FlatByteMap`] sweep-line flattening.
+#[derive(Default)]
+pub(crate) struct FlatSweepScratch {
+    pub(crate) coords: Vec<usize>,
+    pub(crate) order: Vec<usize>,
+    pub(crate) active: BinaryHeap<(usize, usize)>,
+}
+
+impl FlatSweepScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.coords.clear();
+        self.order.clear();
+        self.active.clear();
     }
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.coords.capacity() > 0 || self.order.capacity() > 0 || self.active.capacity() > 0
+    }
+
+    #[inline]
+    fn clear_and_cap(&mut self, max_cap: usize) -> bool {
+        let keep_coords = clear_and_cap_vec(&mut self.coords, max_cap);
+        let keep_order = clear_and_cap_vec(&mut self.order, max_cap);
+        let keep_active = clear_and_cap_heap(&mut self.active, max_cap);
+        keep_coords || keep_order || keep_active
+    }
+}
+
+thread_local! {
+    pub(crate) static FLAT_SWEEP_SCRATCH: RefCell<Option<FlatSweepScratch>> = const { RefCell::new(None) };
+    pub(crate) static FLAT_SWEEP_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static FLAT_SWEEP_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+#[inline]
+fn clear_and_cap_vec<T>(vec: &mut Vec<T>, max_cap: usize) -> bool {
+    vec.clear();
+    if vec.capacity() > max_cap {
+        vec.shrink_to(max_cap);
+        if vec.capacity() > max_cap {
+            *vec = Vec::new();
+        }
+    }
+    vec.capacity() > 0
+}
+
+#[inline]
+fn clear_and_cap_heap<T: Ord>(heap: &mut BinaryHeap<T>, max_cap: usize) -> bool {
+    heap.clear();
+    if heap.capacity() > max_cap {
+        heap.shrink_to(max_cap);
+        if heap.capacity() > max_cap {
+            *heap = BinaryHeap::new();
+        }
+    }
+    heap.capacity() > 0
+}
+
+#[inline]
+fn take_flat_sweep_scratch() -> Option<FlatSweepScratch> {
+    FLAT_SWEEP_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+#[inline]
+fn bump_flat_sweep_rest_epoch() -> Option<u64> {
+    FLAT_SWEEP_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok()
+}
+
+pub(crate) fn park_flat_sweep_scratch(scratch: FlatSweepScratch, expected_epoch: u64) {
+    let stale_epoch = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    FLAT_SWEEP_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && FLAT_SWEEP_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+            {
+                *slot = incoming.take();
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+pub(crate) fn trim_flat_sweep_scratch() {
+    let epoch = bump_flat_sweep_rest_epoch();
+    let Some(mut scratch) = take_flat_sweep_scratch() else { return };
+    let Some(epoch) = epoch else { drop(scratch); return; };
+    if scratch.clear_and_cap(ACTIVE_TRIM_CAP) {
+        park_flat_sweep_scratch(scratch, epoch);
+    }
+}
+
+pub(crate) fn release_flat_sweep_scratch() {
+    bump_flat_sweep_rest_epoch();
+    let evicted = take_flat_sweep_scratch();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_flat_sweep_hooks() {
+    register_thread_trim_hook(trim_flat_sweep_scratch);
+    register_thread_rest_hook(release_flat_sweep_scratch);
+}
+
+struct FlatSweepScratchGuard {
+    scratch: FlatSweepScratch,
+    rest_epoch: u64,
+}
+
+impl Drop for FlatSweepScratchGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() || !self.scratch.has_capacity() {
+            self.scratch.clear();
+            return;
+        }
+        let stale_epoch = self.rest_epoch.wrapping_add(1);
+        if FLAT_SWEEP_REST_EPOCH.try_with(Cell::get).unwrap_or(stale_epoch) != self.rest_epoch {
+            self.scratch.clear();
+            return;
+        }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.clear_and_cap(MAX_RETAINED_CAP) {
+            park_flat_sweep_scratch(scratch, self.rest_epoch);
+        }
+    }
+}
+
+pub(crate) fn with_flat_sweep_scratch<R>(f: impl FnOnce(&mut FlatSweepScratch) -> R) -> R {
+    if !FLAT_SWEEP_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_flat_sweep_hooks();
+    }
+    let rest_epoch = FLAT_SWEEP_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut scratch = take_flat_sweep_scratch().unwrap_or_default();
+    scratch.clear();
+    let mut guard = FlatSweepScratchGuard { scratch, rest_epoch };
+    let out = f(&mut guard.scratch);
+    drop(guard);
     out
 }
 
