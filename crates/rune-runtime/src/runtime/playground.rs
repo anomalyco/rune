@@ -167,7 +167,7 @@ impl RuntimeCore {
     /// handlers were built for it. Its exits end now, nothing it held hears a release or a
     /// hover ending, and the time scale it set goes back to the app's.
     fn leave_stage(&mut self, app: &mut dyn AppDriver, was_open: bool) {
-        let exiting: Vec<_> = self.tree.nodes.iter().map(|n| n.id).filter(|&id| self.is_exiting(id)).collect();
+        let exiting: Vec<_> = self.tree.walk_nodes().map(|(_, n)| n.id).filter(|&id| self.is_exiting(id)).collect();
         for id in exiting { self.scene.unmount(id); }
         self.drop_drag_out_request();
         self.select_step(selectable::phase::Event::Release);

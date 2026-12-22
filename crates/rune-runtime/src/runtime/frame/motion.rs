@@ -52,7 +52,7 @@ impl RuntimeCore {
         (!self.reduced_motion && self.paint.animated_icons_shown())
             || self.paint.shader_clocks_active()
             || self.edit.caret_blink.is_pulsing()
-            || self.tree.nodes.iter().enumerate().any(|(i, n)| {
+            || self.tree.walk_nodes().any(|(i, n)| {
                 n.looping.is_some()
                     && self.paint.was_seen(i, false)
                     && self.motion.loop_runs(
@@ -302,7 +302,7 @@ impl RuntimeCore {
             self.reduced_motion,
         );
         let nodes_gen = self.tree.nodes_gen();
-        let nodes_len = self.tree.nodes.len();
+        let nodes_len = self.tree.live_len();
         let present_len = self.commit.memo.present_len.min(nodes_len);
         let gen_before = self.scene.presence_gen();
         let scratch = &self.commit.apply_scratch;

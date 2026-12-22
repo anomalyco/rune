@@ -67,18 +67,18 @@ struct DrawnGate {
 #[inline]
 #[doc(hidden)] pub fn observer_nodes_sig(
     observers: &[usize],
-    nodes: &[Node],
+    tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     include_target: bool,
 ) -> u64 {
     let mut h = rune_motion::Fx::default();
     observers.len().hash(&mut h);
     for &i in observers {
-        let n = &nodes[i];
+        let n = tree.node(i);
         n.id.0.hash(&mut h);
         n.epoch.hash(&mut h);
         if include_target {
-            geom.target(nodes, i).map(f32::to_bits).hash(&mut h);
+            geom.target(&tree.nodes, i).map(f32::to_bits).hash(&mut h);
             let (w, nh) = geom.size(n); (w.to_bits(), nh.to_bits()).hash(&mut h);
         }
     }
@@ -280,7 +280,7 @@ impl RuntimeCore {
                     && gate.no_exiting
                     && kind_ok
                     && gate.entries.iter().all(|e| !e.springing)
-                    && *cached_sig.get_or_insert_with(|| observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, self.geom(), true)) == gate.observer_sig
+                    && *cached_sig.get_or_insert_with(|| observer_nodes_sig(&observers.on_drawn_layout, &self.tree, self.geom(), true)) == gate.observer_sig
                     && observers.on_drawn_layout.iter().zip(&gate.entries)
                         .all(|(&i, e)| self.paint.drawn.get(i).map(|&r| self.spatial_offset_xywh(i, r).map(f32::to_bits)) == e.rect);
                 if skip_hit {
@@ -354,7 +354,7 @@ impl RuntimeCore {
         spring_touched.clear();
         self.commit.set_drawn_fired(fired, last);
         let observer_sig = cached_sig.unwrap_or_else(|| {
-            observer_nodes_sig(&observers.on_drawn_layout, &self.tree.nodes, self.geom(), true)
+            observer_nodes_sig(&observers.on_drawn_layout, &self.tree, self.geom(), true)
         });
         let gate = &mut self.tree.report_gates.drawn;
         gate.active = true;
@@ -468,8 +468,8 @@ impl RuntimeCore {
         {
             return true;
         }
-        if memo.len() < self.tree.nodes.len() {
-            memo.resize(self.tree.nodes.len(), 0);
+        if memo.len() < self.tree.live_len() {
+            memo.resize(self.tree.live_len(), 0);
         }
         for p in anchor_ancestors(&self.tree.nodes, i) {
             let cached = memo[p];
@@ -598,13 +598,13 @@ impl RuntimeCore {
 
     /// Verifies that every observer's ancestor chain on a `same_id_topo` rebuild remains free of
     /// `above`, `sticky`, and active `virtual_list` modifiers and matches `gate.obs_scrolls` in order.
-    fn same_topo_layout_ancestors_ok(nodes: &[Node], scrolls: &HashMap<NodeId, ScrollState>, observers: &[usize], gate: &LayoutGate, has_sticky: bool, has_virtuals: bool) -> bool {
+    fn same_topo_layout_ancestors_ok(tree: &types::TreeState, scrolls: &HashMap<NodeId, ScrollState>, observers: &[usize], gate: &LayoutGate, has_sticky: bool, has_virtuals: bool) -> bool {
         for (idx, &i) in observers.iter().enumerate() {
             let (start, len, _) = gate.obs_spans[idx];
             let span = &gate.obs_scrolls[start as usize..start as usize + len as usize];
             let (mut seen, mut cur) = (0usize, Some(i));
             while let Some(p) = cur {
-                let pn = &nodes[p];
+                let pn = tree.node(p);
                 if pn.above.is_some() || (has_sticky && pn.sticky.is_some()) || (has_virtuals && pn.virtual_list()) { return false; }
                 if p != i && (pn.scroll.is_some() || scrolls.contains_key(&pn.id)) {
                     if span.get(seen).is_none_or(|&sp| gate.scrollports[sp as usize].0 != pn.id) { return false; }
@@ -737,9 +737,9 @@ impl RuntimeCore {
                     && gate.observer_count == observers.len()
                     && !gate.has_any_above
                     && gate.scrollports.iter().all(|&(id, prev)| scroll_offset_bits(&self.scroll.scrolls, id) == prev)
-                    && *cached_sig.get_or_insert_with(|| observer_nodes_sig(observers, &self.tree.nodes, self.geom(), true)) == gate.observer_sig
+                    && *cached_sig.get_or_insert_with(|| observer_nodes_sig(observers, &self.tree, self.geom(), true)) == gate.observer_sig
                     && if same_topo_ok {
-                        Self::same_topo_layout_ancestors_ok(&self.tree.nodes, &self.scroll.scrolls, observers, gate, self.tree.has_sticky, !self.commit.virtuals.is_empty())
+                        Self::same_topo_layout_ancestors_ok(&self.tree, &self.scroll.scrolls, observers, gate, self.tree.has_sticky, !self.commit.virtuals.is_empty())
                     } else {
                         !self.tree.has_above || observers.iter().all(|&i| std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).all(|p| self.tree.node(p).above.is_none()))
                     };
@@ -761,7 +761,7 @@ impl RuntimeCore {
             }
         }
 
-        let observer_sig = cached_sig.unwrap_or_else(|| observer_nodes_sig(observers, &self.tree.nodes, self.geom(), true));
+        let observer_sig = cached_sig.unwrap_or_else(|| observer_nodes_sig(observers, &self.tree, self.geom(), true));
         #[cfg(any(test, feature = "test-helpers"))]
         if screen { self.tree.report_gates.screen_layout_passes += 1; } else { self.tree.report_gates.layout_passes += 1; }
         let (last, mut fired) = self.commit.take_layout_fired(screen);

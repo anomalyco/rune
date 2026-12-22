@@ -69,10 +69,9 @@ impl RuntimeCore {
     /// Resolves the [`KeyboardDismissMode`] configured on scroll viewport `id`.
     fn scroll_keyboard_dismiss_mode(&self, id: NodeId) -> KeyboardDismissMode {
         self.tree
-            .node_index
-            .get(&id)
-            .map_or(KeyboardDismissMode::None, |&i| {
-                self.tree.nodes[i].scroll_edges.keyboard_dismiss
+            .slot_of_id(id)
+            .map_or(KeyboardDismissMode::None, |i| {
+                self.tree.node(i).scroll_edges.keyboard_dismiss
             })
     }
 
@@ -84,7 +83,7 @@ impl RuntimeCore {
             if self.subtree_exiting(i) || !self.allowed(i) {
                 break;
             }
-            let n = &self.tree.nodes[i];
+            let n = self.tree.node(i);
             if n.scroll.is_some() && n.scroll_axes.y() {
                 let mode = n.scroll_edges.keyboard_dismiss;
                 return (mode != KeyboardDismissMode::None).then_some((n.id, mode));

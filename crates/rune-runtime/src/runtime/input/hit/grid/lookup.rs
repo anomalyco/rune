@@ -45,7 +45,7 @@ impl RuntimeCore {
 
     #[inline]
     fn conservative_hit_rect(&self, id: NodeId, r: [f32; 4]) -> [f32; 4] {
-        let Some(&i) = self.tree.node_index.get(&id) else { return r };
+        let Some(i) = self.tree.slot_of_id(id) else { return r };
         let Some(t) = self.turn_of(i) else { return r };
         conservative_turned_bbox(t, r, self.env.scale)
     }

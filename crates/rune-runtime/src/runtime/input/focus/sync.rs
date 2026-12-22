@@ -171,18 +171,18 @@ impl RuntimeCore {
         no_focus_rescue: bool,
         revalidating: bool,
     ) -> bool {
-        let old_present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+        let old_present_len = self.commit.memo.present_len.min(self.tree.live_len());
         let summary_ready = self.commit.summary_ready_for_apply(
             self.tree.nodes_gen(),
             old_present_len,
-            self.tree.nodes.len(),
+            self.tree.live_len(),
             self.tree.nodes.as_ptr() as usize,
         );
         #[cfg(any(test, feature = "test-helpers"))]
         if summary_ready {
             let sum_inputs = self.commit.prev_summary_inputs();
             let sum_return_to = self.commit.prev_summary_return_to();
-            for (i, old) in self.tree.nodes[..old_present_len].iter().enumerate() {
+            for (i, old) in self.tree.walk_nodes().filter(|&(i, _)| i < old_present_len) {
                 if old.cold.get().and_then(|c| c.rare.get()).is_some_and(|r| r.input.is_some()) {
                     assert!(sum_inputs.binary_search(&i).is_ok(), "prev_summary.flags.inputs missed old present node {i}");
                 }
@@ -227,7 +227,7 @@ impl RuntimeCore {
             .filter(|(.., ask)| *ask == crate::el::FocusAsk::WhenShown)
             .map(|(scope, key, ring, _)| (scope.clone(), key.clone(), *ring));
         let has_old_inputs = !summary_ready
-            || old_present_len < self.tree.nodes.len()
+            || old_present_len < self.tree.live_len()
             || !self.commit.prev_summary_inputs().is_empty();
         if has_old_inputs {
             self.kbd.record_unmounted_focused(
@@ -240,7 +240,7 @@ impl RuntimeCore {
         let new_geom = types::NodeGeom::curr(&self.commit.layout, new_overrides, &self.tree.exiting_boxes, &[], new_origins);
         let mut restore_suppressed = false;
         let has_return_to = !summary_ready
-            || old_present_len < self.tree.nodes.len()
+            || old_present_len < self.tree.live_len()
             || !self.commit.prev_summary_return_to().is_empty();
         let restore = if !blurred && has_return_to {
             self.resolve_focus_restore(nodes, old_geom, new_geom, summary_ready, old_present_len, &mut restore_suppressed)
@@ -371,7 +371,7 @@ impl RuntimeCore {
             // Detach `modal_scope` (prior commit's indices) and reuse `topo` / `kbd.swap_topo` across the swap.
             let before_swap_gen = self.tree.nodes_gen();
             let saved_modal_scope = self.kbd.modal_scope.take();
-            let identity_topo = self.tree.topo_is_synced() && self.tree.nodes.len() == nodes.len()
+            let identity_topo = self.tree.topo_is_synced() && self.tree.live_len() == nodes.len()
                 && self.tree.present_len == nodes.len() && old_present_len == nodes.len()
                 && is_same_parent_topo(&self.tree.nodes, nodes, reused);
             let saved_topo = (!identity_topo).then(|| {
@@ -386,7 +386,7 @@ impl RuntimeCore {
                 self.tree.on_identity_nodes_gen(before_swap_gen, swap_in_gen);
             } else {
                 #[cfg(any(test, feature = "test-helpers"))] FOCUS_SWAP_TOPO_REBUILDS.with(|c| c.set(c.get() + 1));
-                let swapped_len = self.tree.nodes.len(); self.tree.sync_topo_with_present(swapped_len);
+                let swapped_len = self.tree.live_len(); self.tree.sync_topo_with_present(swapped_len);
             }
             changed = self.set_focus_entry_with_inputs(app, next, keyboard, focus_machine::FocusPass::SyncAll { keep_entry }, select_all, Some(&new_inputs));
             if let Some(link) = target_link {
@@ -474,11 +474,11 @@ impl RuntimeCore {
             let key = old.cold.get().and_then(|c| c.focus.get()).and_then(|f| f.return_to.as_deref())?;
             if self.subtree_exiting(i) || any_node_at_path(&self.tree.path_ids, &self.tree.node_index, nodes, old.path.as_str(), |_, _| true) { return None; }
             let focused = self.kbd.focus.now_or_blurred()?;
-            let has_children = if self.tree.topo_is_synced() { self.tree.first_child(i).is_some() } else { self.tree.nodes.iter().any(|m| m.parent() == Some(i)) };
+            let has_children = if self.tree.topo_is_synced() { self.tree.first_child(i).is_some() } else { self.tree.walk_nodes().any(|(_, m)| m.parent() == Some(i)) };
             let scope = if !has_children && !self.takes_focus(old) && old.input.is_none()
                 && { let (ow, oh) = old_geom.size(old); ow == 0.0 && oh == 0.0 } {
                 let p = self.tree.get_node(old.parent()?)?;
-                if p.is_moved_stub() || p.path.is_empty() { nodes.get(*self.tree.node_index.get(&p.id)?)?.path.as_str() } else { p.path.as_str() }
+                if p.is_moved_stub() || p.path.is_empty() { nodes.get(self.tree.slot_of_id(p.id)?)?.path.as_str() } else { p.path.as_str() }
             } else { old.path.as_str() };
             if !path_within(focused, scope) { return None; }
             let by_key = nodes.iter().enumerate().find(|(_, n)| n.key.as_deref() == Some(key)).and_then(|(anchor_idx, anchor)| {
@@ -494,9 +494,9 @@ impl RuntimeCore {
             Some((nodes[j].path.to_string(), link))
         };
         if summary_ready {
-            (old_present_len..self.tree.nodes.len()).rev().chain(self.commit.prev_summary_return_to().iter().copied().rev()).find_map(check_restore)
+            (old_present_len..self.tree.live_len()).rev().chain(self.commit.prev_summary_return_to().iter().copied().rev()).find_map(check_restore)
         } else {
-            (0..self.tree.nodes.len()).rev().find_map(check_restore)
+            (0..self.tree.live_len()).rev().find_map(check_restore)
         }
     }
 
@@ -518,7 +518,7 @@ impl RuntimeCore {
             let path = n.path.as_str();
             let existed = if let Some(seen) = old_paths.as_ref() {
                 seen.contains(path)
-            } else if self.tree.path_ids.get(path).and_then(|id| self.tree.node_index.get(id)).and_then(|&j| old_nodes.get(j)).is_some_and(|old| old.path == path) {
+            } else if self.tree.path_ids.get(path).and_then(|&id| self.tree.slot_of_id(id)).and_then(|j| old_nodes.get(j)).is_some_and(|old| old.path == path) {
                 true
             } else if old_path_scanned {
                 let seen: std::collections::HashSet<&str> = old_nodes.iter().map(|old| old.path.as_str()).collect();
@@ -616,9 +616,9 @@ impl RuntimeCore {
         };
         let in_old = if summary_ready {
             self.commit.prev_summary_inputs().iter().any(|&i| matches_old(self.tree.node(i)))
-                || self.tree.nodes[old_present_len..].iter().any(matches_old)
+                || (old_present_len..self.tree.live_len()).any(|i| matches_old(self.tree.node(i)))
         } else {
-            self.tree.nodes.iter().any(matches_old)
+            self.tree.walk_nodes().any(|(_, n)| matches_old(n))
         };
         in_old || (input_focused && self.kbd.was_unmounted_focused(edit))
     }

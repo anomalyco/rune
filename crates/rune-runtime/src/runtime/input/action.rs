@@ -661,7 +661,7 @@ impl RuntimeCore {
         if !input.coalesce_edits || input.access.is_none() || input.edit.is_composing() {
             return None;
         }
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                 .or_else(|| self.tree.get_node(j)?.parent())

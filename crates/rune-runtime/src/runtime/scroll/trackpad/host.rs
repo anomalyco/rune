@@ -453,7 +453,7 @@ impl RuntimeCore {
             .trackpad_state()
             .host()
             .active_pan(horizontal)
-            .filter(|&id| self.tree.node_index.get(&id).is_some_and(|&i| self.is_scroll_viewport(i, horizontal)))
+            .filter(|&id| self.tree.slot_of_id(id).is_some_and(|i| self.is_scroll_viewport(i, horizontal)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -487,7 +487,7 @@ impl RuntimeCore {
             let run = self
                 .scroll
                 .wheel_vertical_run(now, x, y, dy, mods, true)
-                .filter(|&id| self.tree.node_index.get(&id).is_some_and(|&i| self.is_scroll_viewport(i, false)));
+                .filter(|&id| self.tree.slot_of_id(id).is_some_and(|i| self.is_scroll_viewport(i, false)));
             let Some((id, held)) = run
                 .map(|id| (id, true))
                 .or_else(|| self.wheel_target(x, y, dy, start).map(|id| (id, false)))
@@ -499,7 +499,7 @@ impl RuntimeCore {
             (id, held)
         };
         self.cancel_glide_reveal_for(id);
-        let stick = self.tree.node_index.get(&id).and_then(|&i| self.tree.node(i).scroll).is_some_and(|s| s.stick_bottom);
+        let stick = self.tree.slot_of_id(id).and_then(|i| self.tree.node(i).scroll).is_some_and(|s| s.stick_bottom);
         let allow_rubber = self.allows_rubber_band(id, false);
         let track_hand = self.tracks_hand_scroll_hover();
         self.prepare_host_target(id, false, momentum);
@@ -578,7 +578,7 @@ impl RuntimeCore {
         }
         let latched_owner = match self.scroll.wheel_owner_of(gesture) {
             Some(scroll_x::WheelOwner::Horizontal(id))
-                if self.tree.node_index.get(id).is_some_and(|&i| self.is_scroll_viewport(i, true)) =>
+                if self.tree.slot_of_id(*id).is_some_and(|i| self.is_scroll_viewport(i, true)) =>
             {
                 Some(*id)
             }

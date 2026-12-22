@@ -14,7 +14,7 @@ fn find_node_at_path_inner(
     }
     let scan = || nodes.iter().position(|n| n.path == path);
     let found = if unique {
-        match tree.path_ids.get(path).and_then(|id| tree.node_index.get(id).map(|&j| (*id, j))) {
+        match tree.path_ids.get(path).and_then(|&id| tree.slot_of_id(id).map(|j| (id, j))) {
             Some((id, j)) if nodes.get(j).is_some_and(|n| n.path == path && n.id == id) => Some(j),
             Some(_) => scan(),
             None => None,
@@ -120,8 +120,7 @@ impl RuntimeCore {
             }
             let old = self
                 .tree
-                .nodes
-                .get(*self.tree.node_index.get(self.tree.path_ids.get(gone)?)?)?;
+                .get_node(self.tree.slot_of_id(*self.tree.path_ids.get(gone)?)?)?;
             if !old.is_moved_stub() {
                 return None;
             }
@@ -157,9 +156,7 @@ impl RuntimeCore {
                 return new.get(n.path.as_str()).copied();
             }
             self.tree
-                .node_index
-                .get(&n.id)
-                .copied()
+                .slot_of_id(n.id)
                 .filter(|&j| nodes.get(j).is_some_and(|m| m.id == n.id))
         };
         // A node built this commit may have no box yet, and is judged by the size its old node
@@ -192,9 +189,9 @@ impl RuntimeCore {
             if at_new(s).is_some() {
                 scopes.push((
                     s,
-                    (s + 1..self.tree.nodes.len())
+                    (s + 1..self.tree.live_len())
                         .find(|&j| !within(j, s))
-                        .unwrap_or(self.tree.nodes.len()),
+                        .unwrap_or(self.tree.live_len()),
                 ));
             }
         }
@@ -231,7 +228,7 @@ impl RuntimeCore {
                 .tree
                 .path_ids
                 .get(gone)
-                .and_then(|id| self.tree.node_index.get(id).copied())
+                .and_then(|&id| self.tree.slot_of_id(id))
                 .is_some_and(|old_idx| self.modal_containing(old_idx).is_some())
             || self.kbd.modal_scope.as_ref().is_some_and(|scope| {
                 scope.layers.iter().any(|l| {

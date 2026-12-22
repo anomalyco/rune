@@ -275,24 +275,19 @@ impl RuntimeCore {
         };
         let im = *self.paint.inh_mod_of(&inh);
         let cold = *cold_in;
-        let nodes = &self.tree.nodes;
         let mut max_right_px: Option<f32> = None;
         let mut min_left_px: Option<f32> = None;
-        let mut c = row + 1;
-        while c < nodes.len() {
-            let Some(parent) = nodes[c].parent() else {
-                break;
-            };
-            if parent < row {
-                break;
+        let row_present = self.tree.is_present(row);
+        for c in self.tree.children(row) {
+            if row_present && self.tree.is_exiting(c) {
+                continue;
             }
-            if parent == row
-                && !nodes[c].hidden()
-                && nodes[c].above.is_none()
-                && let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, c)
-                && let Some(p) = self.scene.presented(nodes[c].id)
+            let n = self.tree.node(c);
+            if !n.hidden()
+                && n.above.is_none()
+                && let Some((edge, inset)) = self.scroll.sticky_x_of(&self.tree.nodes, c)
+                && let Some(p) = self.scene.presented(n.id)
             {
-                let n = &nodes[c];
                 let own = self
                     .scene
                     .get(n.id, prop::OFFSET)
@@ -359,7 +354,6 @@ impl RuntimeCore {
                     }
                 }
             }
-            c += 1;
         }
         if max_right_px.is_none() && min_left_px.is_none() {
             return;

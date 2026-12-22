@@ -607,7 +607,7 @@ impl RuntimeCore {
         self.wheel_input_begins();
         let now = self.now_clock();
         let live_id = |rt: &Self, id: NodeId, h: bool| {
-            rt.tree.node_index.get(&id).is_some_and(|&i| rt.is_scroll_viewport(i, h))
+            rt.tree.slot_of_id(id).is_some_and(|i| rt.is_scroll_viewport(i, h))
         };
         let latched_pan = self.scroll.trackpad_state().panning()
             .filter(|&(id, h)| h == horizontal && live_id(self, id, h))
@@ -758,8 +758,8 @@ impl RuntimeCore {
         });
         if velocity == 0.0 && !overscrolled {
             if !horizontal {
-                let stick = self.tree.node_index.get(&id)
-                    .and_then(|&i| self.tree.node(i).scroll)
+                let stick = self.tree.slot_of_id(id)
+                    .and_then(|i| self.tree.node(i).scroll)
                     .is_some_and(|s| s.stick_bottom);
                 if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                     st.land(stick);

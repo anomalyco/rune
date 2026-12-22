@@ -197,7 +197,7 @@ impl RuntimeCore {
     }
 
     fn viewport_allows_drag_kind(&self, id: NodeId, kind: PointerKind) -> bool {
-        self.tree.node_index.get(&id).is_some_and(|&i| {
+        self.tree.slot_of_id(id).is_some_and(|i| {
             !self.subtree_exiting(i)
                 && !self.subtree_unmounted(i)
                 && self.allowed(i)
@@ -230,7 +230,7 @@ impl RuntimeCore {
     }
 
     fn has_same_axis_drag_claimer(&self, start: usize, viewport: NodeId, horizontal: bool) -> bool {
-        let Some(&vp_idx) = self.tree.node_index.get(&viewport) else { return false };
+        let Some(vp_idx) = self.tree.slot_of_id(viewport) else { return false };
         if start == vp_idx || !self.node_holds(vp_idx, start) {
             return false;
         }
@@ -352,7 +352,7 @@ impl RuntimeCore {
                         .as_ref()
                         .is_some_and(|s| s.payload.is_some())
                     || press_on_down
-                    || self.tree.node_index.get(&caught.id).is_none_or(|&ci| {
+                    || self.tree.slot_of_id(caught.id).is_none_or(|ci| {
                         !self.node_holds(ci, ti) || self.has_direct_drag_inside(ti, ci)
                     })
             }

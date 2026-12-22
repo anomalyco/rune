@@ -407,9 +407,8 @@ impl RuntimeCore {
         let stick = !horizontal
             && self
                 .tree
-                .node_index
-                .get(&id)
-                .and_then(|&i| self.tree.node(i).scroll)
+                .slot_of_id(id)
+                .and_then(|i| self.tree.node(i).scroll)
                 .is_some_and(|s| s.stick_bottom);
         let moved = {
             let Some(st) = self.scroll.scrolls.get_mut(&id) else {

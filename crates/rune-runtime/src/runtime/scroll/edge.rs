@@ -210,7 +210,6 @@ impl RuntimeCore {
         if !self.tree.has_sticky || !self.scroll.sticky_frame.is_ancestor(vp) {
             return 0;
         }
-        let nodes = &self.tree.nodes;
         let vp_present = self.tree.is_present(vp);
         let mut mask = 0u8;
         let mut cur = self.tree.walk_preorder_skip(vp);
@@ -223,7 +222,7 @@ impl RuntimeCore {
             }
             if !n.hidden()
                 && n.above.is_none()
-                && let Some((edge, _)) = self.scroll.sticky_x_of(nodes, j)
+                && let Some((edge, _)) = self.scroll.sticky_x_of(&self.tree.nodes, j)
             {
                 match edge {
                     crate::el::StickyEdge::Left => mask |= 1 << 0,

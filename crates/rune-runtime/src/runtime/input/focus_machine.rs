@@ -710,20 +710,20 @@ impl KeyboardState {
     #[inline]
     #[doc(hidden)] pub fn highlight_visible(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        self.focus.shown() && self.focus.is(&nodes[i].path)
+        self.focus.shown() && self.focus.is(&tree.node(i).path)
     }
 
     /// Focus is on node `i` or inside it (CSS `:focus-within`), however it got there.
     #[inline]
     #[doc(hidden)] pub fn focus_within(
         &self,
-        nodes: &[crate::runtime::Node],
+        tree: &crate::runtime::types::TreeState,
         i: usize,
     ) -> bool {
-        let path = nodes[i].path.as_str();
+        let path = tree.node(i).path.as_str();
         self.focus.path().is_some_and(|f| {
             f.strip_prefix(path)
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))

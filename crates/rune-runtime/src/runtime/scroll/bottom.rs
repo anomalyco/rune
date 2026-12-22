@@ -369,7 +369,7 @@ impl RuntimeCore {
         let (mut restored, mut instant_moved) = (Vec::with_capacity(targets.len()), false);
         for t in targets {
             let snap_end = (!t.sticky)
-                .then(|| self.tree.node_index.get(&t.id).copied())
+                .then(|| self.tree.slot_of_id(t.id))
                 .flatten()
                 .filter(|&vi| self.snap_axis_active(vi, false))
                 .map(|vi| {
@@ -415,7 +415,7 @@ impl RuntimeCore {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.stop.restore(prev_disarmed);
             }
-            if let Some(&i) = self.tree.node_index.get(&id) {
+            if let Some(i) = self.tree.slot_of_id(id) {
                 self.disarm_stop_if_past(i);
             }
         }
@@ -566,9 +566,7 @@ impl RuntimeCore {
             st.growing
                 && self
                     .tree
-                    .node_index
-                    .get(id)
-                    .copied()
+                    .slot_of_id(*id)
                     .is_some_and(|c| self.viewport_of(c) == Some(s))
         })
     }
@@ -590,9 +588,7 @@ impl RuntimeCore {
             (st.moving || st.growing || st.slides.shifts().next().is_some())
                 && self
                     .tree
-                    .node_index
-                    .get(id)
-                    .copied()
+                    .slot_of_id(*id)
                     .is_some_and(|c| self.viewport_of(c) == Some(s))
         })
     }
@@ -621,7 +617,7 @@ impl RuntimeCore {
             let Some(at) = st.slack.hold_wake_at().filter(|&at| at > self.t) else {
                 continue;
             };
-            let Some(&i) = self.tree.node_index.get(&id) else {
+            let Some(i) = self.tree.slot_of_id(id) else {
                 continue;
             };
             let n = self.tree.node(i);

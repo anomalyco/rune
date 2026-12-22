@@ -504,7 +504,7 @@ impl RuntimeCore {
         {
             // Exclusive end index retained for cross-crate `rune-runtime-a11y` callers.
             let mut j = root + 1;
-            while j < self.tree.nodes.len() && self.tree.contains_descendant(root, j) {
+            while j < self.tree.live_len() && self.tree.contains_descendant(root, j) {
                 j += 1;
             }
             j

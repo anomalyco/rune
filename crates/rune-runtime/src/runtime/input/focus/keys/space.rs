@@ -170,7 +170,7 @@ impl RuntimeCore {
         if !delivered {
             return None;
         }
-        self.tree.node_index.get(&node).copied()
+        self.tree.slot_of_id(node)
             .filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == node))
             .and_then(|i| {
                 self.tree.node(i).handlers.get()?.on_pressing_change.clone()
@@ -221,9 +221,7 @@ impl RuntimeCore {
         if let Some((fallback, _)) = on_pressing_change {
             let live_idx = self
                 .tree
-                .node_index
-                .get(&node)
-                .copied()
+                .slot_of_id(node)
                 .filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == node));
             let handler = live_idx
                 .and_then(|i| self.tree.node(i).handlers.get()?.on_pressing_change.clone())

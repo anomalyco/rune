@@ -518,12 +518,12 @@ impl RuntimeCore {
     fn help_under(&self, x: f32, y: f32) -> Option<(usize, Option<usize>, bool)> {
         let (id, seq, link) = self.top_help_at(x, y, |id, r, link| {
             self.hit_contains(id, r, x, y)
-                && self.tree.node_index.get(&id).is_some_and(|&h| !self.subtree_exiting(h) && (link.is_some() || self.node_help_text(h).is_some()))
+                && self.tree.slot_of_id(id).is_some_and(|h| !self.subtree_exiting(h) && (link.is_some() || self.node_help_text(h).is_some()))
         })?;
-        let h = *self.tree.node_index.get(&id)?;
+        let h = self.tree.slot_of_id(id)?;
         let over = self.top_hit_index_at(x, y);
         let covered = over.is_some_and(|(k, top)| {
-            k >= seq && self.tree.node_index.get(&top).is_some_and(|&t| !std::iter::successors(Some(t), |&p| self.tree.node(p).parent()).any(|p| p == h))
+            k >= seq && self.tree.slot_of_id(top).is_some_and(|t| !self.tree.contains_descendant(h, t))
         });
         Some((h, link, self.allowed(h) && !covered))
     }
@@ -575,7 +575,7 @@ impl RuntimeCore {
         if let Some(i) = self
             .hit
             .help_held
-            .and_then(|id| self.tree.node_index.get(&id).copied())
+            .and_then(|id| self.tree.slot_of_id(id))
             .filter(|&i| self.node_help_text(i).is_some())
         {
             return (OverRef::Forced(self.help_target_ref(i, None)), Some(i));
@@ -644,8 +644,8 @@ impl RuntimeCore {
         for &(id, o) in self.hit.hits_since(seq) {
             let o = self.hit_screen_rect(id, o);
             if !(o[2] > o[0] && o[3] > o[1]) || !parts.iter().any(|p| overlaps(*p, o)) { continue; }
-            let Some(&t) = self.tree.node_index.get(&id) else { continue };
-            if std::iter::successors(Some(t), |&p| self.tree.node(p).parent()).any(|p| p == h) { continue; }
+            let Some(t) = self.tree.slot_of_id(id) else { continue };
+            if self.tree.contains_descendant(h, t) { continue; }
             scratch.clear();
             for &p in parts.iter() {
                 subtract_into(p, o, scratch);
@@ -670,7 +670,7 @@ impl RuntimeCore {
             regions.clear();
             let (mut parts, mut scratch) = (RectScratch::new(), RectScratch::new());
             for &(id, r, seq, link) in self.hit.help_hits() {
-                let Some(&i) = self.tree.node_index.get(&id) else { continue };
+                let Some(i) = self.tree.slot_of_id(id) else { continue };
                 let Some(text) = self.help_text(i, link) else { continue };
                 if self.subtree_exiting(i) || !self.allowed(i) { continue; }
                 let words = crate::el::help_words(text);

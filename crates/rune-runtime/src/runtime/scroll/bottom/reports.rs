@@ -18,7 +18,7 @@ impl RuntimeCore {
             crate::el::FarFromBottomBasis::Frame(k) => {
                 let mut tall = self.node_h(n);
                 let mut cur = viewport_idx;
-                let mut limit = self.tree.nodes.len();
+                let mut limit = self.tree.live_len();
                 while limit > 0 {
                     limit -= 1;
                     let next = commit::portal::portal_owner_index(&self.tree, cur)

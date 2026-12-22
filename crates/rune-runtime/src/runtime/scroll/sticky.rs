@@ -210,20 +210,20 @@ impl requests::ScrollTables {
     }
 
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
-    #[doc(hidden)] pub fn stuck_header(&self, nodes: &[Node], has_sticky: bool, i: usize, s: usize) -> Option<usize> {
-        if !has_sticky || self.stuck.len() != nodes.len() { return None; }
-        self.stuck_header_shifted(nodes, i, s, s)
+    #[doc(hidden)] pub fn stuck_header(&self, tree: &types::TreeState, has_sticky: bool, i: usize, s: usize) -> Option<usize> {
+        if !has_sticky || self.stuck.len() != tree.live_len() { return None; }
+        self.stuck_header_shifted(tree, i, s, s)
     }
 
     /// Like [`Self::stuck_header`] when `s`'s contiguous subtree starts at `old_s` in `self.stuck`.
-    #[doc(hidden)] pub fn stuck_header_shifted(&self, nodes: &[Node], i: usize, s: usize, old_s: usize) -> Option<usize> {
-        std::iter::successors(Some(i), |&p| nodes[p].parent())
+    #[doc(hidden)] pub fn stuck_header_shifted(&self, tree: &types::TreeState, i: usize, s: usize, old_s: usize) -> Option<usize> {
+        std::iter::successors(Some(i), |&p| tree.parent_of(p))
             .take_while(|&p| p != s)
             .find(|&h| {
                 let oh = if old_s == s { Some(h) } else { h.checked_sub(s).and_then(|d| old_s.checked_add(d)) };
                 oh.and_then(|oh| self.stuck.get(oh))
                     .is_some_and(|st| st[1] > 0.0)
-                    && self.sticky_y_of(nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
+                    && self.sticky_y_of(&tree.nodes, h).is_some_and(|(edge, ..)| edge == StickyEdge::Top)
             })
     }
 
@@ -425,7 +425,7 @@ impl RuntimeCore {
 
     /// Like [`Self::stuck_cover`], also matching an optional `TextHighlight` key inside `key`.
     #[doc(hidden)] pub fn stuck_cover_for(&self, path: &str, scope: Option<&str>, key: &str, highlight: Option<&str>) -> Option<f64> {
-        if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.nodes.len() || self.paint.drawn.len() != self.tree.nodes.len() { return Some(0.0) }
+        if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.live_len() || self.paint.drawn.len() != self.tree.live_len() { return Some(0.0) }
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.spatial_offset_xywh(s, self.paint.drawn[s]);
         let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
@@ -444,7 +444,7 @@ impl RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         debug_assert_eq!(
             cover,
-            (0..self.tree.nodes.len())
+            (0..self.tree.live_len())
                 .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
                 .map(|j| { let d = self.spatial_offset_xywh(j, self.paint.drawn[j]); d[1] + d[3] - view[1] })
                 .fold(0.0f32, f32::max),
@@ -480,10 +480,10 @@ impl RuntimeCore {
         self.for_each_sticky_candidate(Some(s), |a| {
             if horizontal {
                 let Some((edge, inset)) = self.scroll.sticky_x_of(nodes, a) else { return };
-                if nodes[a].hidden() || self.subtree_exiting(a) { return; }
-                let Some(p) = nodes[a].parent() else { return };
-                let Some(vp) = std::iter::successors(Some(p), |&u| nodes[u].parent())
-                    .find(|&u| nodes[u].scroll.is_some() && nodes[u].scroll_axes.x())
+                if self.tree.node(a).hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = self.tree.parent_of(a) else { return };
+                let Some(vp) = std::iter::successors(Some(p), |&u| self.tree.parent_of(u))
+                    .find(|&u| self.tree.node(u).scroll.is_some() && self.tree.node(u).scroll_axes.x())
                 else { return };
                 if vp != s { return; }
                 let at = geom.target(nodes, a);
@@ -502,8 +502,8 @@ impl RuntimeCore {
                 }
             } else {
                 let Some((edge, inset, tail)) = self.scroll.sticky_y_of(nodes, a) else { return };
-                if nodes[a].hidden() || self.subtree_exiting(a) { return; }
-                let Some(p) = nodes[a].parent() else { return };
+                if self.tree.node(a).hidden() || self.subtree_exiting(a) { return; }
+                let Some(p) = self.tree.parent_of(a) else { return };
                 if vertical_viewport(nodes, a) != Some(s) { return; }
                 let at = geom.target(nodes, a);
                 if check_cross
@@ -577,7 +577,7 @@ impl RuntimeCore {
             return Err(());
         }
         let nodes = &self.tree.nodes;
-        let node = &nodes[node_idx];
+        let node = self.tree.node(node_idx);
         let Some(sticky) = node.sticky.as_deref() else {
             return Err(());
         };
@@ -603,7 +603,7 @@ impl RuntimeCore {
         let mut ancestor_clips = false;
         let mut cur = node_idx;
         while cur != viewport_idx {
-            let cn = &nodes[cur];
+            let cn = self.tree.node(cur);
             if cur != node_idx {
                 if cn.sticky.is_some() {
                     return Err(());
@@ -644,10 +644,10 @@ impl RuntimeCore {
             virtual_layout_origin_between_in(nodes, &self.commit.virtuals, p, Some(viewport_idx))
         };
         let origin = p_origin
-            + if nodes[p].virtual_list() {
+            + if self.tree.node(p).virtual_list() {
                 self.commit
                     .virtuals
-                    .get(nodes[p].path.as_str())
+                    .get(self.tree.node(p).path.as_str())
                     .map_or(0.0, |v| v.layout_origin)
             } else {
                 0.0
@@ -666,20 +666,20 @@ impl RuntimeCore {
             if depth > 0 {
                 depth_zero = false;
                 stack_inset = f64::from(virtual_sticky_stack_inset(
-                    nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| self.node_h(&nodes[an]),
+                    nodes, Some(&self.scroll), v, node_idx, p, row_idx, depth, |an| self.node_h(self.tree.node(an)),
                 ));
                 if !stack_inset.is_finite() { return Err(()); }
             }
-            let pins = self.node_inset(&nodes[p]);
+            let pins = self.node_inset(self.tree.node(p));
             f64::from(self.node_target(p)[1]) - st_y + f64::from(pins[1] - v.taffy_before())
                 + p_origin
                 + sec_end
         } else {
-            let pins = self.node_inset(&nodes[p]);
-            let p_extra = if nodes[p].virtual_list() {
+            let pins = self.node_inset(self.tree.node(p));
+            let p_extra = if self.tree.node(p).virtual_list() {
                 self.commit
                     .virtuals
-                    .get(nodes[p].path.as_str())
+                    .get(self.tree.node(p).path.as_str())
                     .filter(|v| !v.horizontal)
                     .map_or(0.0, crate::el::virtual_list::VirtualList::layout_extent_correction)
             } else {
@@ -687,7 +687,7 @@ impl RuntimeCore {
             };
             f64::from(self.node_target(p)[3]) - st_y - f64::from(pins[3]) + p_origin + p_extra
         };
-        let mut anc = (p != viewport_idx).then(|| nodes[p].parent()).flatten();
+        let mut anc = (p != viewport_idx).then(|| self.tree.parent_of(p)).flatten();
         while let Some(a) = anc {
             if a == viewport_idx {
                 break;
@@ -699,11 +699,11 @@ impl RuntimeCore {
                     a,
                     Some(viewport_idx),
                 );
-                let a_pins = self.node_inset(&nodes[a]);
+                let a_pins = self.node_inset(self.tree.node(a));
                 let a_bot = f64::from(self.node_target(a)[3]) - st_y - f64::from(a_pins[3]) + a_origin;
                 b0 = b0.min(a_bot);
             }
-            anc = nodes[a].parent();
+            anc = self.tree.parent_of(a);
         }
         if b0.is_nan() || b0 == f64::NEG_INFINITY {
             return Err(());

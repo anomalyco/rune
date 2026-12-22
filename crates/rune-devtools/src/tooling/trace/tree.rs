@@ -249,7 +249,7 @@ fn shadow_json(s: &crate::el::Shadow) -> Value {
     // that sets none (and inherits none) and outside the window.
     if let Some((x, y)) = rt.pointer() { tree["pointer"] = json!({ "at": [r2(x), r2(y)], "cursor": cursor }); }
     let mut secure_a11y = crate::runtime::HashSet::default();
-    for (i, n) in rt.tree.nodes.iter().enumerate() {
+    for (i, n) in rt.tree.walk_nodes() {
         if rt.tree.node_is_secure(i) {
             secure_a11y.insert(crate::a11y::tree::element_id(n.id).0);
         }

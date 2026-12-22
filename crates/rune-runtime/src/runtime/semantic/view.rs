@@ -257,12 +257,12 @@ impl<'a> SemanticView<'a> {
 
     #[inline(always)]
     #[doc(hidden)] pub fn present_len(self) -> usize {
-        self.core.commit.memo.present_len.min(self.core.tree.nodes.len())
+        self.core.commit.memo.present_len.min(self.core.tree.live_len())
     }
 
     #[inline(always)]
     #[doc(hidden)] pub fn is_preorder(self) -> bool {
-        self.core.commit.memo.present_len == self.core.tree.nodes.len()
+        self.core.commit.memo.present_len == self.core.tree.live_len()
     }
 
     #[inline(always)]
@@ -368,17 +368,17 @@ impl<'a> SemanticView<'a> {
         let Some(scope) = self.core.kbd.modal_scope.as_ref() else {
             return 0;
         };
-        let nodes = &self.core.tree.nodes;
+        let tree = &self.core.tree;
         let mut sig = hash_modal_layers(scope.layers.iter().map(|layer| {
-            let id = nodes.get(layer.index).map_or(0, |n| n.id.0);
-            let host = layer.host.and_then(|hi| nodes.get(hi)).map(|n| n.id.0);
+            let id = tree.get_node(layer.index).map_or(0, |n| n.id.0);
+            let host = layer.host.and_then(|hi| tree.get_node(hi)).map(|n| n.id.0);
             (id, host)
         }));
         if let Some(exempt) = scope.exempt.as_deref() {
             let mut count = 0u64;
             for (i, &ex) in exempt.iter().enumerate() {
                 if ex {
-                    let id = nodes.get(i).map_or(0, |n| n.id.0);
+                    let id = tree.get_node(i).map_or(0, |n| n.id.0);
                     sig = (sig.rotate_left(5) ^ id).wrapping_mul(0x517c_c1b7_2722_0a95);
                     count += 1;
                 }

@@ -25,8 +25,8 @@ use super::{
     policy: &PrivacyPolicy,
 ) -> (SemanticSnapshot, Vec<(u32, NodeId)>, u64, u64) {
     let mut path_to_node: HashMap<&str, (usize, NodeId)> = HashMap::default();
-    path_to_node.reserve(rt.tree.nodes.len());
-    for (idx, node) in rt.tree.nodes.iter().enumerate() {
+    path_to_node.reserve(rt.tree.live_len());
+    for (idx, node) in rt.tree.walk_nodes() {
         path_to_node.insert(node.path.as_str(), (idx, node.id));
     }
 
@@ -118,7 +118,7 @@ fn collect_unsupported_features<'a>(
         }
     };
 
-    for n in &rt.tree.nodes {
+    for (_, n) in rt.tree.walk_nodes() {
         let cid = ids.get_key(StableKey::for_path(n.path.as_str(), n.id.0));
         if n.vis.backdrop_blur > 0.0 {
             bump("backdrop_blur", cid);
@@ -268,7 +268,7 @@ pub fn freeze_from_runtime<S: 'static>(
             }
         }
         let mut secure_keys: HashSet<StableKey> = HashSet::default();
-        for (ni, n) in rt.tree.nodes.iter().enumerate() {
+        for (ni, n) in rt.tree.walk_nodes() {
             if rt.tree.node_is_secure(ni) {
                 secure_keys.insert(StableKey::for_path(n.path.as_str(), n.id.0));
             }

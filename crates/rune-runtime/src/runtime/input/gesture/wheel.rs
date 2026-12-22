@@ -300,9 +300,8 @@ impl RuntimeCore {
             .wheel_vertical_run(now, ev.x, ev.y, dy, ev.mods, phased)
             .is_some_and(|id| {
                 self.tree
-                    .node_index
-                    .get(&id)
-                    .is_some_and(|&i| self.is_scroll_viewport(i, false))
+                    .slot_of_id(id)
+                    .is_some_and(|i| self.is_scroll_viewport(i, false))
             });
         has_vertical_run
             || self.wheel_target(ev.x, ev.y, dy, start).is_some()
@@ -363,9 +362,7 @@ impl RuntimeCore {
         let id = self.scroll.wheel_forward_of(gesture)?;
         let node = self
             .tree
-            .node_index
-            .get(&id)
-            .copied()
+            .slot_of_id(id)
             .filter(|&i| !self.subtree_exiting(i) && self.allowed(i));
         Some(WheelStart::At(node))
     }

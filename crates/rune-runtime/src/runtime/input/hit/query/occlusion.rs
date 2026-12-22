@@ -22,7 +22,7 @@ fn rect_inside(inner: [f32; 4], outer: [f32; 4]) -> bool {
 impl RuntimeCore {
     #[inline]
     fn modal_geom_stamp(&self) -> Option<crate::runtime::focus::ModalGeomStamp> {
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         (self.tree.built
             && !self.paint.spatial.is_active()
             && self.paint.drawn.len() == n
@@ -94,7 +94,7 @@ impl RuntimeCore {
 
     #[cold] #[inline(never)]
     fn point_in_modal_layer_stale(&self, layer: &crate::runtime::focus::ActiveModal, x: f32, y: f32) -> bool {
-        (0..self.tree.nodes.len()).any(|j| {
+        (0..self.tree.live_len()).any(|j| {
             layer.own.get(j).copied().unwrap_or(false)
                 && self.allowed(j)
                 && !self.subtree_exiting(j)
@@ -109,7 +109,7 @@ impl RuntimeCore {
 
     #[cold] #[inline(never)]
     fn point_in_host_stale(&self, host_nodes: &[bool], x: f32, y: f32) -> bool {
-        (0..self.tree.nodes.len()).any(|j| {
+        (0..self.tree.live_len()).any(|j| {
             host_nodes.get(j).copied().unwrap_or(false)
                 && !self.subtree_exiting(j) && !self.tree.node(j).above.as_ref().is_some_and(|a| a.backdrop)
                 && self.authored_opaque(j)
@@ -130,7 +130,7 @@ impl RuntimeCore {
         let in_own = |j: usize| layer.own.get(j).copied().unwrap_or(false) && self.allowed(j);
         if self.top_hit_where(x, y, in_own).is_some() { return true; }
         if !fresh_scope { return self.point_in_modal_layer_stale(layer, x, y); }
-        let root_ok = layer.index < self.tree.nodes.len()
+        let root_ok = layer.index < self.tree.live_len()
             && in_own(layer.index)
             && !self.subtree_exiting(layer.index)
             && self.authored_opaque(layer.index);
@@ -157,7 +157,7 @@ impl RuntimeCore {
     fn point_in_host(&self, layer: &crate::runtime::focus::ActiveModal, fresh_scope: bool, x: f32, y: f32) -> bool {
         let Some(host_nodes) = &layer.host_nodes else { return true; };
         let Some(h) = layer.host else { return true; };
-        let host_opaque = h < self.tree.nodes.len() && self.authored_opaque(h);
+        let host_opaque = h < self.tree.live_len() && self.authored_opaque(h);
         if host_opaque && self.node_contains(h, x, y) { return true; }
         if !fresh_scope { return self.point_in_host_stale(host_nodes, x, y); }
         if layer.host_surface_nodes.is_empty() { return false; }
@@ -193,7 +193,7 @@ impl RuntimeCore {
         if fresh_scope {
             scope.exempt_surface_nodes.iter().copied().any(check)
         } else {
-            (0..self.tree.nodes.len()).any(|j| {
+            (0..self.tree.live_len()).any(|j| {
                 check(j) && crate::runtime::input::focus::is_modal_exempt_surface(self.tree.node(j))
             })
         }
@@ -204,7 +204,7 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     #[doc(hidden)] pub fn modal_blocking_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
         if scope.exempt.is_some() && self.point_in_modal_exempt(scope, fresh, x, y) {
             return None;
@@ -242,7 +242,7 @@ impl RuntimeCore {
     /// Innermost active modal layer whose own surface contains `(x, y)`, if any.
     #[doc(hidden)] pub fn modal_at_point(&self, x: f32, y: f32) -> Option<usize> {
         let scope = self.kbd.modal_scope.as_ref()?;
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let fresh = scope.nodes_gen == self.tree.nodes_gen() && scope.members.len() == len;
         scope.layers.iter().rfind(|l| l.index < len && self.point_in_modal_layer(l, fresh, x, y)).map(|l| l.index)
     }
@@ -266,7 +266,7 @@ impl RuntimeCore {
             let start = indices.above_overlays.partition_point(|&j| j <= i);
             return indices.above_overlays[start..].iter().copied().any(covers);
         }
-        (i + 1..self.tree.nodes.len()).any(|j| {
+        (i + 1..self.tree.live_len()).any(|j| {
             self.tree.node(j).above.as_ref().is_some_and(|a| !a.backdrop) && covers(j)
         })
     }
@@ -274,7 +274,6 @@ impl RuntimeCore {
     /// Whether node `j` and every ancestor have authored `El::opacity` above the hit threshold
     /// (independent of presence entrance fades).
     fn authored_opaque(&self, j: usize) -> bool {
-        let nodes = &self.tree.nodes;
-        j < nodes.len() && crate::runtime::input::focus::ancestor_indices(nodes, Some(j)).all(|k| nodes[k].vis.opacity > 0.001)
+        self.tree.get_node(j).is_some() && crate::runtime::input::focus::ancestor_indices(&self.tree.nodes, Some(j)).all(|k| self.tree.node(k).vis.opacity > 0.001)
     }
 }

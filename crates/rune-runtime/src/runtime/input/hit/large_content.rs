@@ -106,7 +106,7 @@ impl RuntimeCore {
         if self.modal_blocking_point(x, y).is_some() {
             return None;
         }
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let order = self.paint.layer_paint_order();
         let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
         let count = if order.is_empty() { n } else { order.len() };

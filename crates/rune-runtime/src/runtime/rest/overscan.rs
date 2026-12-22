@@ -12,7 +12,7 @@ impl RuntimeCore {
         if self.commit.eager_scroll_cull.is_empty()
             || !self.commit.layout.supports_subtree_layout()
             || !self.tree.built
-            || self.paint.seen().len() != self.tree.nodes.len()
+            || self.paint.seen().len() != self.tree.live_len()
         {
             return;
         }
@@ -22,9 +22,9 @@ impl RuntimeCore {
         let layout = &mut self.commit.layout;
         let mut any_changed = false;
         for entry in self.commit.eager_scroll_cull.viewports_mut() {
-            let (Some(&vp_idx), Some(&list_idx)) = (
-                tree.node_index.get(&entry.vp_id),
-                tree.node_index.get(&entry.list_id),
+            let (Some(vp_idx), Some(list_idx)) = (
+                tree.slot_of_id(entry.vp_id),
+                tree.slot_of_id(entry.list_id),
             ) else {
                 continue;
             };

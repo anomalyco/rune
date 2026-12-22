@@ -16,7 +16,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn trace_scene_nodes_cold(&mut self) {
-        for node in &self.tree.nodes {
+        for (_, node) in self.tree.walk_nodes() {
             self.scene.trace_name(node.id, node.trace_name);
             self.scene.trace_namespace(node.id, node.trace_namespace);
         }

@@ -43,10 +43,10 @@ impl RuntimeCore {
     #[cfg_attr(not(any(any(test, feature = "test-helpers"), all(unix, not(target_os = "macos"), not(target_os = "ios"), not(target_os = "android")))), allow(dead_code))]
     #[doc(hidden)] pub fn has_drag_out(&self) -> bool {
         self.pointer.os_drag
-            && (0..self.tree.nodes.len()).any(|i| {
+            && self.tree.walk_nodes().any(|(i, n)| {
                 !self.subtree_exiting(i)
                     && self.allowed(i)
-                    && (self.tree.nodes[i].handlers.get().is_some_and(|h| h.drag_out.is_some())
+                    && (n.handlers.get().is_some_and(|h| h.drag_out.is_some())
                         || self.can_drag_selection_out(i))
             })
     }
@@ -79,7 +79,7 @@ impl RuntimeCore {
             if self.subtree_exiting(cursor) || !self.allowed(cursor) {
                 return None;
             }
-            let n = &self.tree.nodes[cursor];
+            let n = self.tree.node(cursor);
             if n.handlers.drag_out.is_some() {
                 break cursor;
             }
@@ -92,9 +92,9 @@ impl RuntimeCore {
             }
             cursor = n.parent()?;
         };
-        let f = self.tree.nodes[idx].handlers.drag_out.clone()?;
+        let f = self.tree.node(idx).handlers.drag_out.clone()?;
         let item = f(app.states_ref()).filter(|item| !item.is_empty())?;
-        let n = &self.tree.nodes[idx];
+        let n = self.tree.node(idx);
         let node_path = n.path.clone();
         let path = node_path.to_string();
         let r = self.offset_xywh_for_presented(

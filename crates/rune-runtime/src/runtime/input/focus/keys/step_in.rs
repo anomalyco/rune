@@ -11,16 +11,15 @@ impl RuntimeCore {
         if scope.is_empty() {
             return None;
         }
-        let nodes = &self.tree.nodes;
-        let len = nodes.len();
+        let len = self.tree.live_len();
         let has_slash = scope.contains('/');
         let live_match = |j: usize| {
             j < len
-                && !nodes[j].hidden()
-                && !nodes[j].inert()
+                && !self.tree.node(j).hidden()
+                && !self.tree.node(j).inert()
                 && !self.subtree_exiting(j)
                 && !self.subtree_unmounted(j)
-                && matches_scope_key(&nodes[j], scope, has_slash)
+                && matches_scope_key(self.tree.node(j), scope, has_slash)
         };
         let is_exiting = |j: usize| self.subtree_exiting(j);
         let is_unmounted = |j: usize| self.subtree_unmounted(j);
@@ -28,8 +27,8 @@ impl RuntimeCore {
         let walk_from = |start: usize| {
             std::iter::successors(Some(start).filter(|&k| k < len), |&j| {
                 crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
-                    .or_else(|| nodes.get(j)?.parent())
-                    .or_else(|| portal_owner_in(nodes, j, &is_exiting, &is_unmounted))
+                    .or_else(|| self.tree.parent_of(j))
+                    .or_else(|| portal_owner_in(&self.tree.nodes, j, &is_exiting, &is_unmounted))
                     .filter(|&p| p < len)
             })
             .take(len)

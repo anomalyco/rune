@@ -232,7 +232,7 @@ impl RuntimeCore {
                 let n = self.tree.node(i);
                 if n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
                     && self.allowed(i)
-                    && self.tree.node_index.get(&n.id) == Some(&i)
+                    && self.tree.slot_of_id(n.id) == Some(i)
                 {
                     w.inside.push(i);
                 }

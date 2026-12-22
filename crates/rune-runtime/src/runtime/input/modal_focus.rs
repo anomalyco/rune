@@ -257,16 +257,16 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn is_menu_or_listbox_modal(&self, i: usize) -> bool {
         let menu = |j: usize| self.tree.get_node(j).is_some_and(|n| MENU_ROLES.contains(&n.role()));
-        if i >= self.tree.nodes.len() { return false; }
+        if self.tree.get_node(i).is_none() { return false; }
         if menu(i) { return true; }
         if self.tree.fresh_input_indices().is_some() {
             let i_present = self.tree.is_present(i);
             self.tree.children(i).any(|j| !(i_present && self.tree.is_exiting(j)) && menu(j))
         } else {
             // EG2-PR7A: fallback when `tree.nodes_replaced()` ran without `sync_topo()`.
-            (i.saturating_add(1)..self.tree.nodes.len())
-                .take_while(|&j| self.tree.node(j).parent().is_some_and(|p| p >= i))
-                .any(|j| self.tree.node(j).parent() == Some(i) && menu(j))
+            (i.saturating_add(1)..self.tree.live_len())
+                .take_while(|&j| self.tree.contains_descendant(i, j))
+                .any(|j| self.tree.parent_of(j) == Some(i) && menu(j))
         }
     }
 

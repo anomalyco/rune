@@ -309,7 +309,7 @@ impl RuntimeCore {
         {
             return Vec::new();
         }
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.live_len();
         let order = self.paint.layer_paint_order();
         let fallback: Vec<usize> = if order.is_empty() {
             self.tree.walk_present().chain(self.tree.exiting_slots()).collect()

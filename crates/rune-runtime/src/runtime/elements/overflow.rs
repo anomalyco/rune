@@ -214,7 +214,7 @@ impl RuntimeCore {
     ///   fields) with a line or unbreakable word wider than their content box by more than `1.0`
     ///   pt (single-line text inputs are exempt).
     pub fn overflow_warnings(&self) -> Vec<OverflowWarning> {
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         if len == 0 {
             return Vec::new();
         }
@@ -364,7 +364,7 @@ impl RuntimeCore {
         if order.is_empty() {
             return Vec::new();
         }
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let mut skipped = vec![false; len];
         let mut in_textbox = vec![false; len];
         let mut has_editable = vec![false; len];

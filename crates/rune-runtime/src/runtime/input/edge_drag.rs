@@ -152,7 +152,7 @@ impl RuntimeCore {
     ) {
         match phase {
             Phase::Down => {
-                let Some(&i) = self.tree.node_index.get(&id) else { return };
+                let Some(i) = self.tree.slot_of_id(id) else { return };
                 if self.subtree_exiting(i) || !self.allowed(i) || self.node_disabled(i) { return; }
                 let Some((_, handler)) = self.tree.node(i).handlers.edge_drags.as_deref().and_then(|e| e.get(edge)) else { return };
                 let handler = handler.clone();

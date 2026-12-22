@@ -174,7 +174,7 @@ impl RuntimeCore {
     /// Current fitted-window vertical anchor offset for the committed root.
     #[inline]
     #[doc(hidden)] pub fn fit_anchor_offset(&self) -> f32 {
-        let Some(root) = self.tree.nodes.first() else { return 0.0 };
+        let Some(root) = self.tree.root_slot().map(|r| self.tree.node(r)) else { return 0.0 };
         self.fit_anchor_offset_for(self.node_h(root), self.host.resize_anchor)
     }
 
@@ -203,7 +203,7 @@ impl RuntimeCore {
     /// layout (not interpolated spring rects).
     #[cfg(all(any(test, feature = "test-helpers"), not(target_arch = "wasm32")))]
     #[doc(hidden)] pub fn committed_content_size(&self) -> Option<(f32, f32)> {
-        let root = self.tree.nodes.first()?;
+        let root = self.tree.node(self.tree.root_slot()?);
         let (w, h) = self.node_size(root);
         Some((w * self.host.zoom.k, h * self.host.zoom.k))
     }

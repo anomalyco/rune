@@ -197,7 +197,7 @@ impl RuntimeCore {
             }
         }
         let jump_now = self.now_clock();
-        self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
+        self.scroll.apply_jumps(&self.tree, jump_now, &jumps, &mut hand_moved);
         // Landing mounts the virtual rows there, which measure and can move the end it clamped to.
         // Pass 0 shifts the window if needed; follow-up passes run only when the measured jump left
         // part of the viewport uncovered, letting remaining overscan fill over subsequent frames.
@@ -229,7 +229,7 @@ impl RuntimeCore {
                     jumps[*j].2 = self.snap_offset_target(vi, horiz, raw_to, max);
                 }
             }
-            self.scroll.apply_jumps(&self.tree.nodes, &self.tree.node_index, jump_now, &jumps, &mut hand_moved);
+            self.scroll.apply_jumps(&self.tree, jump_now, &jumps, &mut hand_moved);
         }
         self.materialize_eager_scroll_culls();
         if self.paint.pixel_snap.as_slot().is_some() {
@@ -308,12 +308,12 @@ impl RuntimeCore {
                 (a, b) => a.or(b),
             }
         } else {
-            self.tree.nodes.iter().enumerate().position(|(i, n)| n.named(key) && pred(i))
+            self.tree.walk_nodes().find_map(|(i, n)| (n.named(key) && pred(i)).then_some(i))
         };
         #[cfg(any(test, feature = "test-helpers"))]
         debug_assert_eq!(
             found,
-            self.tree.nodes.iter().enumerate().position(|(i, n)| n.named(key) && pred(i)),
+            self.tree.walk_nodes().find_map(|(i, n)| (n.named(key) && pred(i)).then_some(i)),
             "find_named_node({key:?}) diverged from linear scan"
         );
         found
@@ -642,9 +642,9 @@ fn shift_axis_offset(before: f64, max: &mut f64, delta: f64, touch: scroll_touch
 
 impl requests::ScrollTables {
     /// Lands each jump, adding the viewports a hand-driven one moved to `hand_moved` (once each).
-    #[doc(hidden)] pub fn apply_jumps(&mut self, nodes: &[Node], node_index: &NodeIndex, now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)], hand_moved: &mut Vec<NodeId>) {
+    #[doc(hidden)] pub fn apply_jumps(&mut self, tree: &types::TreeState, now: f64, jumps: &[(NodeId, bool, f64, crate::ScrollSource, bool)], hand_moved: &mut Vec<NodeId>) {
         for &(id, horizontal, to, source, hand) in jumps {
-            let stick = node_index.get(&id).and_then(|&i| nodes.get(i)).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
+            let stick = tree.slot_of_id(id).and_then(|i| tree.get_node(i)).and_then(|n| n.scroll).is_some_and(|s| s.stick_bottom);
             let Some(st) = self.scrolls.get_mut(&id) else { continue };
             st.moved();
             let was = if horizontal { st.x.offset } else { st.offset };

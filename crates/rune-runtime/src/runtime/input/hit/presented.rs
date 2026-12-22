@@ -413,7 +413,7 @@ impl RuntimeCore {
             self.hit.grids.borrow().as_deref().is_some_and(|g| g.hits.cell_safe_for_ulp(vx, vy))
         };
         let mut hit_pred = |unified_k: usize, id: NodeId, r: [f32; 4]| {
-            let &i = self.tree.node_index.get(&id)?;
+            let i = self.tree.slot_of_id(id)?;
             if self.subtree_exiting(i) || !self.allowed(i) { return None; }
             let rect = self.to_window(self.hit_screen_rect(id, r));
             (rect[2] > rect[0] && rect[3] > rect[1] && crate::overlay::options::contains(rect, x, y))
@@ -435,7 +435,7 @@ impl RuntimeCore {
         };
         if !self.hit.has_help_hits() && !self.has_retained_help_hits() { return hit; }
         let mut help_pred = |hid: NodeId, hr: [f32; 4], link: Option<usize>| {
-            let Some(&j) = self.tree.node_index.get(&hid) else { return false };
+            let Some(j) = self.tree.slot_of_id(hid) else { return false };
             if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() {
                 return false;
             }
@@ -696,7 +696,7 @@ impl RuntimeCore {
             y,
             true,
             true,
-            |id| self.tree.node_index.get(&id).copied(),
+            |id| self.tree.slot_of_id(id),
             &mut both,
         );
         (wheel, help, both)

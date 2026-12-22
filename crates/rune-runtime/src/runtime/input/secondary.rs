@@ -104,7 +104,7 @@ impl RuntimeCore {
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
         }
-        let mut inputs = (0..self.tree.nodes.len()).filter(|&j| matches(j));
+        let mut inputs = (0..self.tree.live_len()).filter(|&j| matches(j));
         let first = inputs.next()?;
         inputs.next().is_none().then_some(first)
     }
@@ -122,7 +122,7 @@ impl RuntimeCore {
     /// wrappers keep unchanged targeting behavior.
     #[doc(hidden)] pub fn secondary_target_for(&self, x: f32, y: f32, from_touch: bool) -> Option<&str> {
         let id = self.top_hit_id_at(x, y)?;
-        let start = *self.tree.node_index.get(&id)?;
+        let start = self.tree.slot_of_id(id)?;
         let mut text: Option<(usize, &str)> = None;
         let mut group = None;
         let mut first = true;
@@ -414,7 +414,7 @@ impl RuntimeCore {
             return false;
         }
         let hit = self.top_hit_id_at(x, y)
-            .and_then(|id| self.tree.node_index.get(&id).copied());
+            .and_then(|id| self.tree.slot_of_id(id));
         let Some(di) = focus::ancestor_indices(&self.tree.nodes, hit)
             .take_while(|&i| !self.subtree_exiting(i) && self.allowed(i))
             .find(|&i| !self.node_disabled(i) && self.drags_with(i, crate::PointerButton::Secondary))
@@ -765,7 +765,7 @@ impl RuntimeCore {
                 focused
             }
         });
-        let len = self.tree.nodes.len();
+        let len = self.tree.live_len();
         let mut index = caret_target.unwrap_or(focused);
         for _ in 0..len {
             let Some(n) = self.tree.get_node(index) else { break };

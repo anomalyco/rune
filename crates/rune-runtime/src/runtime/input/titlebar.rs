@@ -369,7 +369,7 @@ impl RuntimeCore {
         let (_, _, _, out) = self.visit_window_drag_source_hits(
             init,
             |(bounds, min_idx, _, _), idx, id, r| {
-                let Some(&i) = self.tree.node_index.get(&id) else { return };
+                let Some(i) = self.tree.slot_of_id(id) else { return };
                 if self.subtree_exiting(i) || !self.allowed(i) || !self.win32_bare_drag_region(i) || (exempt_only && !self.is_modal_exempt(i)) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] { return; }
@@ -385,13 +385,13 @@ impl RuntimeCore {
                 while *hi > 0 && help[*hi - 1].2 > idx {
                     *hi -= 1;
                     let (hid, hr, _, link) = help[*hi];
-                    let Some(&j) = self.tree.node_index.get(&hid) else { continue };
+                    let Some(j) = self.tree.slot_of_id(hid) else { continue };
                     if self.subtree_exiting(j) || !self.allowed(j) || self.win32_bare_drag_region(j) || self.help_text(j, link).is_none() { continue; }
                     let rect = self.to_window(self.hit_screen_rect(hid, hr));
                     if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { continue; }
                     out.push(DragHit { rect, drag: false, double_click: false });
                 }
-                let Some(&i) = self.tree.node_index.get(&id) else { return };
+                let Some(i) = self.tree.slot_of_id(id) else { return };
                 if self.subtree_exiting(i) || !self.allowed(i) { return; }
                 let rect = self.to_window(self.hit_screen_rect(id, r));
                 if rect[2] <= rect[0] || rect[3] <= rect[1] || !overlaps(rect) { return; }

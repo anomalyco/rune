@@ -119,7 +119,7 @@ impl RuntimeCore {
         }) {
             return None;
         }
-        let own = self.tree.nodes.iter().enumerate().any(|(j, m)| {
+        let own = self.tree.walk_nodes().any(|(j, m)| {
             (m.focus.ring.is_some() || m.focus.ring_off) && self.focus_ring_visible(j)
         });
         (!own).then_some(i)
@@ -157,17 +157,17 @@ impl RuntimeCore {
         let stamp = (
             self.commit.commit_gen(),
             self.tree.nodes_gen(),
-            self.tree.nodes.len(),
+            self.tree.live_len(),
             self.tree.nodes.as_ptr() as usize,
         );
         let mut cache = self.commit.ring_owners.borrow_mut();
         if cache.stamp != Some(stamp) {
             cache.stamp = Some(stamp);
             cache.owners.clear();
-            cache.owners.resize(self.tree.nodes.len(), false);
+            cache.owners.resize(self.tree.live_len(), false);
             #[cfg(any(test, feature = "test-helpers"))]
-            super::note_ring_scan(self.tree.nodes.len());
-            for (j, n) in self.tree.nodes.iter().enumerate() {
+            super::note_ring_scan(self.tree.live_len());
+            for (j, n) in self.tree.walk_nodes() {
                 if (n.focus.ring.is_some() || n.focus.ring_off)
                     && let Some(owner) = self.owner_of(j)
                 {

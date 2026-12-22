@@ -98,16 +98,16 @@ impl RuntimeCore {
         intended: f64,
         cross_state: Option<(f64, f64)>,
     ) -> Option<SnapHit> {
-        let &j = self.tree.node_index.get(&node_id)?;
-        if j <= v || self.is_exiting(node_id) || !self.scene.contains(node_id) { return None; }
-        let mut cur = self.tree.node(j).parent();
+        let j = self.tree.slot_of_id(node_id)?;
+        if j == v || self.is_exiting(node_id) || !self.scene.contains(node_id) { return None; }
+        let mut cur = self.tree.parent_of(j);
         loop {
             let p = cur?;
             if p == v { break; }
-            if p < v || self.is_exiting(self.tree.node(p).id) || self.tree.node(p).scroll.is_some() {
+            if self.is_exiting(self.tree.node(p).id) || self.tree.node(p).scroll.is_some() {
                 return None;
             }
-            cur = self.tree.node(p).parent();
+            cur = self.tree.parent_of(p);
         }
         let (vspec, cspec) = (self.snap_spec(v)?, self.snap_spec(j)?);
         let vn = self.tree.node(v);
@@ -348,7 +348,7 @@ impl RuntimeCore {
         &mut self, id: NodeId, h: bool, delta: f64, ticks: Option<f32>, now: f64,
     ) -> Option<(f64, (f64, f64, f64))> {
         const EMPTY_REM: (f64, f64, f64) = (0.0, 0.0, f64::NEG_INFINITY);
-        if !self.tree.node_index.get(&id).is_some_and(|&vi| self.snap_axis_mandatory(vi, h)) {
+        if !self.tree.slot_of_id(id).is_some_and(|vi| self.snap_axis_mandatory(vi, h)) {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.clear_wheel_accum(h); }
             return Some((delta, EMPTY_REM));
         }
@@ -458,7 +458,7 @@ impl RuntimeCore {
         natural_distance: f64,
         keep_reduced: bool,
     ) -> bool {
-        let Some(&i) = self.tree.node_index.get(&id) else { return false };
+        let Some(i) = self.tree.slot_of_id(id) else { return false };
         if !self.snap_axis_active(i, h) { return false; }
         let Some((cur, max, preferred, cross)) = self.scroll.scrolls.get(&id).map(|st| {
             let (cur, max) = axis_cur_max(st, h);
@@ -502,7 +502,7 @@ impl RuntimeCore {
 
     /// Records a direct (non-notched) 1:1 wheel delta on viewport `id`.
     #[doc(hidden)] pub fn note_wheel_direct_snap(&mut self, id: NodeId, h: bool, before: f64, delta: f64, phased: bool) {
-        let Some(&i) = self.tree.node_index.get(&id) else { return };
+        let Some(i) = self.tree.slot_of_id(id) else { return };
         if !self.snap_axis_active(i, h) { return; }
         if phased {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) { st.snap.set_pending(h, PendingSnap::Phased); }
@@ -536,7 +536,7 @@ impl RuntimeCore {
     /// on viewport `id`, clearing any stale snap target while holding off settlement until the
     /// gesture ends.
     #[doc(hidden)] pub fn note_continuous_scroll_snap(&mut self, id: NodeId, h: bool) {
-        let Some(&i) = self.tree.node_index.get(&id) else { return };
+        let Some(i) = self.tree.slot_of_id(id) else { return };
         if !self.snap_axis_active(i, h) { return; }
         if let Some(st) = self.scroll.scrolls.get_mut(&id) {
             st.snap.set_target(h, None, None);

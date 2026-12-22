@@ -111,21 +111,20 @@ impl RuntimeCore {
     /// Presented top edge of mounted descendant `target` relative to `viewport.target[1]`,
     /// including any active `GrowthSpec` row shifts strictly inside `viewport`.
     fn presented_top_in_viewport(&self, viewport: usize, target: usize) -> f64 {
-        let nodes = &self.tree.nodes;
         let mut y = f64::from(self.node_target(target)[1]) - f64::from(self.node_target(viewport)[1])
             + self.virtual_layout_origin_between(target, viewport);
         if self.motion.stacks.is_empty() {
             return y;
         }
         for r in std::iter::successors(Some(target), |&p| {
-            nodes[p].parent().filter(|&par| par != viewport && nodes[p].above.is_none())
+            self.tree.parent_of(p).filter(|&par| par != viewport && self.tree.node(p).above.is_none())
         }) {
-            let Some(c) = nodes[r].parent().filter(|&c| nodes[c].growth.is_some()) else { continue };
-            let Some(stack) = self.motion.stacks.get(&nodes[c].id) else { continue };
-            if !nodes[r].in_flow() {
+            let Some(c) = self.tree.parent_of(r).filter(|&c| self.tree.node(c).growth.is_some()) else { continue };
+            let Some(stack) = self.motion.stacks.get(&self.tree.node(c).id) else { continue };
+            if !self.tree.node(r).in_flow() {
                 continue;
             }
-            let rid = nodes[r].id;
+            let rid = self.tree.node(r).id;
             if let Some(&top) = stack.tops.get(&rid)
                 && let Some(presented) = stack.presented_row_top(&stack.order, &self.motion.grows, rid)
             {
@@ -336,7 +335,7 @@ impl RuntimeCore {
                     let mut idx = 0;
                     while idx < pending.len() {
                         let (vp_id, _) = pending[idx];
-                        let Some(&vi) = self.tree.node_index.get(&vp_id) else {
+                        let Some(vi) = self.tree.slot_of_id(vp_id) else {
                             pending.swap_remove(idx);
                             continue;
                         };

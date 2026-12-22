@@ -16,7 +16,7 @@ impl types::TreeState {
     fn page_of(&self, geom: types::NodeGeom<'_>, mut i: usize, viewport: (f32, f32)) -> Option<usize> {
         let area = (viewport.0 * viewport.1 * PAGE_AREA).max(1.0);
         loop {
-            let n = &self.nodes[i];
+            let n = self.node(i);
             let [x0, y0, x1, y1] = geom.target(&self.nodes, i);
             if n.key.is_some() && (x1 - x0) * (y1 - y0) >= area { return Some(i); }
             i = n.parent()?;
@@ -27,7 +27,7 @@ impl types::TreeState {
     /// `memo`, largest first; each the most specific keyed element holding nearly all of its
     /// count. Runs only for a slow interaction.
     fn rebuilt_subtrees(&self, reused_spans: &[(usize, usize)], mut label: impl FnMut(&str) -> Arc<str>) -> Vec<(Arc<str>, usize)> {
-        let n = self.nodes.len();
+        let n = self.live_len();
         let mut reused = vec![false; n];
         for &(start, len) in reused_spans {
             for r in reused.iter_mut().skip(start).take(len) { *r = true; }
@@ -36,23 +36,23 @@ impl types::TreeState {
         for i in (0..n).filter(|&i| !reused[i]) {
             let mut at = Some(i);
             while let Some(j) = at {
-                if self.nodes[j].key.is_some() { count[j] += 1; }
-                at = self.nodes[j].parent();
+                if self.node(j).key.is_some() { count[j] += 1; }
+                at = self.parent_of(j);
             }
         }
         // The largest count among each keyed element's nearest keyed descendants.
         let mut inner = vec![0usize; n];
-        for i in (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some()) {
-            let mut at = self.nodes[i].parent();
+        for i in (0..n).filter(|&i| count[i] > 0 && self.node(i).key.is_some()) {
+            let mut at = self.parent_of(i);
             while let Some(j) = at {
-                if self.nodes[j].key.is_some() { inner[j] = inner[j].max(count[i]); break; }
-                at = self.nodes[j].parent();
+                if self.node(j).key.is_some() { inner[j] = inner[j].max(count[i]); break; }
+                at = self.parent_of(j);
             }
         }
-        let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.nodes[i].key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
+        let mut top: Vec<usize> = (0..n).filter(|&i| count[i] > 0 && self.node(i).key.is_some() && (inner[i] as f64) < 0.9 * count[i] as f64).collect();
         rune_core::sort::small_sort_unstable_by(&mut top, |&a, &b| (count[b], a) < (count[a], b));
         top.truncate(3);
-        top.into_iter().map(|i| (label(&self.nodes[i].path), count[i])).collect()
+        top.into_iter().map(|i| (label(&self.node(i).path), count[i])).collect()
     }
 }
 
@@ -69,7 +69,7 @@ impl RuntimeCore {
         {
         if !crate::runtime::tooling_hooks::interaction_on() { return None; }
         let focused = self.kbd.focus.path();
-        let editing = || focused.and_then(|p| self.tree.index_of_path(p)).is_some_and(|i| self.tree.nodes[i].input.is_some());
+        let editing = || focused.and_then(|p| self.tree.index_of_path(p)).is_some_and(|i| self.tree.node(i).input.is_some());
         let (name, rank, path): (&'static str, u8, Option<&str>) = match action {
             Action::Press(p, ..) => ("on_press", 3, Some(p)),
             Action::DoublePress(p, ..) => ("on_double_press", 3, Some(p)),
@@ -108,8 +108,8 @@ impl RuntimeCore {
             _ => return None,
         };
         let at = path.and_then(|p| self.tree.index_of_path(p));
-        let page = at.and_then(|i| self.tree.page_of(self.geom(), i, self.viewport)).map(|i| self.tree.nodes[i].path.as_str());
-        let modal = self.active_modal().map(|i| self.tree.nodes[i].path.as_str());
+        let page = at.and_then(|i| self.tree.page_of(self.geom(), i, self.viewport)).map(|i| self.tree.node(i).path.as_str());
+        let modal = self.active_modal().map(|i| self.tree.node(i).path.as_str());
         self.commit.watch.interaction.note(name, rank, path, page, modal)
         }
     }
@@ -121,7 +121,7 @@ impl RuntimeCore {
         if crate::runtime::tooling_hooks::interaction_on() {
             let queued = !self.frame.queue.is_empty();
             let tree = &self.tree;
-            let nodes_len = tree.nodes.len();
+            let nodes_len = tree.live_len();
             let mut rebuilt = |spans: &[(usize, usize)], label: &mut dyn FnMut(&str) -> Arc<str>| {
                 tree.rebuilt_subtrees(spans, label)
             };
@@ -153,7 +153,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn interaction_built(&mut self) {
         #[cfg(any(feature = "tooling", feature = "devtools", any(test, feature = "test-helpers")))]
         if crate::runtime::tooling_hooks::interaction_on() {
-            self.commit.watch.interaction.built_and_send(self.stats.shaped, self.tree.nodes.len());
+            self.commit.watch.interaction.built_and_send(self.stats.shaped, self.tree.live_len());
         }
     }
 
@@ -164,7 +164,7 @@ impl RuntimeCore {
         #[cfg(any(feature = "tooling", feature = "devtools", any(test, feature = "test-helpers")))]
         if crate::runtime::tooling_hooks::interaction_on() {
             let tree = &self.tree;
-            let nodes_len = tree.nodes.len();
+            let nodes_len = tree.live_len();
             let mut rebuilt = |spans: &[(usize, usize)], label: &mut dyn FnMut(&str) -> Arc<str>| {
                 tree.rebuilt_subtrees(spans, label)
             };
@@ -177,7 +177,7 @@ impl RuntimeCore {
         #[cfg(any(feature = "tooling", feature = "devtools", any(test, feature = "test-helpers")))]
         if crate::runtime::tooling_hooks::interaction_on() {
             let tree = &self.tree;
-            let nodes_len = tree.nodes.len();
+            let nodes_len = tree.live_len();
             let mut rebuilt = |spans: &[(usize, usize)], label: &mut dyn FnMut(&str) -> Arc<str>| {
                 tree.rebuilt_subtrees(spans, label)
             };
