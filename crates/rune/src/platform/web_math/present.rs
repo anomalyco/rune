@@ -345,11 +345,13 @@ pub(crate) const fn should_release_retained_for_whole_frames(
 /// Pre-planning inputs for deciding whether `platform::web::gpu::prepare_gpu_frame` should
 /// short-circuit to whole-frame rendering before scanning instances for partial damage.
 ///
-/// On `wasm32`, scroll-blit planning is compiled out and `AppleTbdr` rejects retained-damage
-/// allocation above `8 MiB`, so evaluating static whole-frame blockers and active scroll motion
-/// up front avoids running an O(N) damage diff whose result would be discarded.
+/// On `wasm32`, scroll-blit planning is compiled out, partial-damage chunk hints are not wired
+/// into `prepare_gpu_frame`, and `AppleTbdr` rejects retained-damage allocation above `8 MiB`, so
+/// evaluating active/just-retired non-identity spatial nodes, static whole-frame blockers, and
+/// active scroll motion up front avoids diffing content-local coordinates or discarding O(N) work.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WebGpuDamageGate {
+    pub(crate) spatial_whole: bool,
     pub(crate) images_changed: bool,
     pub(crate) has_surfaces: bool,
     pub(crate) compositor_draws_own: bool,
@@ -364,7 +366,9 @@ pub(crate) struct WebGpuDamageGate {
 /// partial-damage planning, or `None` when loop-patching / partial-damage diffing may proceed.
 #[inline]
 pub(crate) const fn web_gpu_whole_damage_reason(gate: WebGpuDamageGate) -> Option<&'static str> {
-    if gate.images_changed {
+    if gate.spatial_whole {
+        Some("spatial")
+    } else if gate.images_changed {
         Some("image")
     } else if gate.has_surfaces {
         Some("surface")

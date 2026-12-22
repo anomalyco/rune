@@ -1,12 +1,10 @@
 //! Parity and unit tests for EG1-PR3 gated `SpatialTree` flattening, content-local emission,
-//! isolated-layer / overflow spill, and the pure-scroll fast path (`RUNE_SPATIAL_NODES=1`).
+//! isolated-layer / overflow spill, and the pure-scroll fast path.
 
 #![forbid(unsafe_code)]
 
 use rune_runtime::runtime::paint::inh::Inh;
-use rune_runtime::runtime::paint::spatial::{
-    SPATIAL_NODES_ENV, spatial_nodes_enabled, with_spatial_nodes_enabled,
-};
+use rune_runtime::runtime::paint::spatial::{spatial_nodes_enabled, with_spatial_nodes_enabled};
 use rune_runtime::runtime::scroll::nudge::HAND_HOLD;
 
 use rune_paint::MAX_SPATIAL_NODES;
@@ -87,10 +85,7 @@ fn vertical_rows_view(_: &(), _: &mut Cx<()>) -> El {
 #[test]
 fn disabled_is_zero_heap_and_inh_stays_32_bytes() {
     assert_eq!(std::mem::size_of::<Inh>(), 32);
-    #[cfg(not(target_arch = "wasm32"))]
-    if rune_core::env::var(SPATIAL_NODES_ENV).is_none() {
-        assert!(spatial_nodes_enabled());
-    }
+    assert!(spatial_nodes_enabled());
     with_spatial_nodes_enabled(false, || {
         assert!(!spatial_nodes_enabled());
         let mut rt = new_rt(vertical_rows_view, (160.0, 100.0), 1.0);
@@ -535,7 +530,7 @@ fn raise_and_above_scope_per_scrollport() {
 
     // 1. Sibling `.raise()` declared before `vp` (lifted to Pass 1 via `layer_paint_order`) keeps
     //    `vp` on `SpatialNode`, increments `fast_scroll_hits`, suppresses overlapping `ScrollBlit`,
-    //    and matches `RUNE_SPATIAL_NODES=0` with 0 pixel diff.
+    //    and matches the test-disabled flat path with 0 pixel diff.
     fn sibling_raise_view(_: &(), _: &mut Cx<()>) -> El {
         col()
             .size(160.0, 100.0)

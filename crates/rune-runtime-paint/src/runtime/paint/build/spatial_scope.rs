@@ -1,12 +1,12 @@
 //! Content-local spatial scope push/pop, instance tagging, sticky placement, and pure-scroll fast
-//! path for `RUNE_SPATIAL_NODES` (default `1`; opt-out `0`).
+//! path for `SpatialNode` emission (always enabled outside test overrides).
 //!
 //! Isolated `Kind::Layer` scopes (`El::cache`, blur, backdrop blur, effect, shader, affine,
 //! perspective, turn, `scroll_fade_blur`), active `.growth(...)` stacks, `below_sticky` / sticky
 //! fade-exemption, `stuck_fade`, fractional-edge sticky nodes, scrollports containing an
 //! `El::above` / `El::raise` descendant or an `El::above` anchor/boundary target, and overflow
 //! past 255 non-identity nodes fail closed to `sid = 0` (or the enclosing scope) so unrelated
-//! sibling scrollports stay on `SpatialNode` while rendered pixels match `RUNE_SPATIAL_NODES=0`.
+//! sibling scrollports stay on `SpatialNode` while rendered pixels match the flat (`sid = 0`) path.
 
 #![forbid(unsafe_code)]
 

@@ -319,7 +319,7 @@ fn rigid_translate_centered_max_w_rows_inside_scroll_at_nonpow2() {
             } else {
                 retained = fresh.clone();
             }
-            // With `paint_contained_self`, the `RUNE_SPATIAL_NODES=0` path also translates rigidly
+            // With `paint_contained_self`, the test-disabled flat path also translates rigidly
             // without per-edge 1-px width rounding flicker on fractional `dw / 2` shifts.
             if self_origin {
                 assert_pixels_eq(
