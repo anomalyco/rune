@@ -140,7 +140,7 @@ pub(super) fn ngram_len_upper_bound(l1: usize, l2: usize, any_mismatch: bool) ->
 /// `adj2`, and consecutive 3-hit runs `adj3`.
 #[inline]
 pub(super) fn ngram_unigram_upper_bound(m1: i32, adj2: i32, adj3: i32, max_n: usize, penalty: i32) -> i32 {
-    match max_n { 0 => 0, 1 => m1, 2 => m1 + adj2, _ => m1 + adj2 + adj3 } - penalty
+    (match max_n { 0 => 0, 1 => m1, 2 => m1 + adj2, _ => m1 + adj2 + adj3 }) - penalty
 }
 
 #[inline]

@@ -179,7 +179,8 @@ fn first_byte_index_matches_unindexed_partition_point_and_handles_empty() {
 
     assert!(wl.base_bucket("").is_empty());
     assert!(wl.base_bucket("q").is_empty());
-    assert!(wl.base_bucket("added").is_empty());
+    assert_eq!(wl.base_bucket("added").len(), 3);
+    assert!(wl.base_bucket("missing").is_empty());
     assert_eq!(wl.base_bucket("a").len(), 3);
     assert_eq!(wl.base_bucket("\u{00df}").len(), 2);
     assert_eq!(wl.base_bucket("\u{0130}").len(), 1);
@@ -348,7 +349,7 @@ fn ngram_bounds_ascii_path_and_lcs_match_reference() {
         let pen = ngram_penalty(l1, l2, any_mm);
         assert!(ngram_len_upper_bound(l1, l2, any_mm) >= exact);
         let m1 = n_c.iter().filter(|c| h_c.contains(c)).count() as i32;
-        assert!(ngram_unigram_upper_bound(m1, m1.saturating_sub(1), m1.saturating_sub(2), max_n, pen) >= exact);
+        assert!(ngram_unigram_upper_bound(m1, (m1 - 1).max(0), (m1 - 2).max(0), max_n, pen) >= exact);
         let pre = NeedleNgrams::new(&n_c);
         let hm = slice_mask(&h_c);
         assert_eq!(ngram_3_chars_bounded(&n_c, pre.as_ref(), &h_c, hm, any_mm, Some(exact)), None);
