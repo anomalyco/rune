@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 use core::fmt;
 use core::str::FromStr;
 
-use crate::error::{TomlError, TomlErrorKind};
+use crate::error::{Span, TomlError, TomlErrorKind};
 use crate::parser::{ParseOptions, parse_indexed};
 use crate::span::{InlineTableSpan, SpanIndex};
 use crate::value::{Value, values_identical};
@@ -177,26 +177,7 @@ impl DocumentMut {
             let parent_inline = self.index.entries[entry_idx].parent_inline;
             let line_span = self.index.entries[entry_idx].line_span;
             if let Some((it_idx, pos)) = parent_inline {
-                let it = &self.index.inline_tables[it_idx];
-                if it.entries.len() == 1 {
-                    let open = it.open_brace;
-                    let close = it.close_brace;
-                    let interior = &self.source[open + 1..close];
-                    if !interior.contains(['#', '\n']) {
-                        self.apply_replace(open, close + 1, "{}")?;
-                    } else {
-                        let (start, end) = inline_sole_removal_range(&self.source, it);
-                        self.apply_inline_removal(start, end, close)?;
-                    }
-                } else if pos + 1 < it.entries.len() {
-                    let start = it.entries[pos].start;
-                    let end = it.entries[pos + 1].start;
-                    self.apply_replace(start, end, "")?;
-                } else {
-                    let close = it.close_brace;
-                    let (start, end) = inline_last_removal_range(&self.source, it, pos);
-                    self.apply_inline_removal(start, end, close)?;
-                }
+                self.remove_inline_positions(it_idx, &[pos])?;
                 return Ok(Some(prev));
             }
             if let Some(span) = line_span {
@@ -209,23 +190,12 @@ impl DocumentMut {
         // itself lies strictly inside that inline table (never when removing an outer section).
         let parent = &path[..path.len() - 1];
         if let Some(it_idx) = self.find_enclosing_inline(parent) {
-            let inline_leaves: Vec<Vec<String>> = self
-                .index
-                .entries
-                .iter()
-                .filter(|e| {
-                    e.parent_inline.is_some_and(|(idx, _)| idx == it_idx)
-                        && path_starts_with(&e.path, path)
-                })
-                .map(|e| e.path.clone())
-                .collect();
-            if !inline_leaves.is_empty() {
-                let mut staged = self.clone();
-                for leaf in inline_leaves.into_iter().rev() {
-                    let refs: Vec<&str> = leaf.iter().map(String::as_str).collect();
-                    let _removed = staged.remove(&refs)?;
-                }
-                *self = staged;
+            let positions: Vec<usize> = self.index.entries.iter().filter_map(|e| {
+                let (idx, pos) = e.parent_inline?;
+                (idx == it_idx && self.index.path_starts_with(e.path, path)).then_some(pos)
+            }).collect();
+            if !positions.is_empty() {
+                self.remove_inline_positions(it_idx, &positions)?;
                 return Ok(Some(prev));
             }
         }
@@ -236,7 +206,7 @@ impl DocumentMut {
         let mut raw_sections: Vec<(usize, usize)> = Vec::new();
         for (idx, sec) in self.index.sections.iter().enumerate() {
             if let Some(header_line) = sec.header_line
-                && path_starts_with(&sec.path, path)
+                && self.index.path_starts_with(sec.path, path)
             {
                 removed_sections.push(idx);
                 raw_sections.push((header_line.start, sec.last_entry_end));
@@ -248,7 +218,7 @@ impl DocumentMut {
             .collect();
         for entry in &self.index.entries {
             if let Some(span) = entry.line_span
-                && path_starts_with(&entry.path, path)
+                && self.index.path_starts_with(entry.path, path)
                 && !entry
                     .section_idx
                     .is_some_and(|si| removed_sections.contains(&si))
@@ -325,7 +295,7 @@ impl DocumentMut {
         // Case A: parent lies inside an existing inline table (pick deepest matching prefix).
         if let Some(it_idx) = self.find_enclosing_inline(parent) {
             let it = &self.index.inline_tables[it_idx];
-            let rel = &path[it.path.len()..];
+            let rel = &path[self.index.path_len(it.path)..];
             let mut pair = String::new();
             write_dotted_key(&mut pair, rel).expect("writing to String is infallible");
             pair.push_str(" = ");
@@ -401,22 +371,23 @@ impl DocumentMut {
         self.index
             .entries
             .iter()
-            .position(|e| path_eq(&e.path, path))
+            .position(|e| self.index.path_eq(e.path, path))
     }
 
     fn find_inline_table(&self, path: &[&str]) -> Option<usize> {
         self.index
             .inline_tables
             .iter()
-            .position(|it| path_eq(&it.path, path))
+            .position(|it| self.index.path_eq(it.path, path))
     }
 
     fn find_enclosing_inline(&self, parent: &[&str]) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (idx, it) in self.index.inline_tables.iter().enumerate() {
-            if !it.path.is_empty() && path_is_prefix(&it.path, parent) {
-                if best.is_none_or(|(_, len)| it.path.len() > len) {
-                    best = Some((idx, it.path.len()));
+            let it_len = self.index.path_len(it.path);
+            if !it.path.is_empty() && self.index.path_is_prefix(it.path, parent) {
+                if best.is_none_or(|(_, len)| it_len > len) {
+                    best = Some((idx, it_len));
                 }
             }
         }
@@ -427,7 +398,7 @@ impl DocumentMut {
         self.index
             .sections
             .iter()
-            .position(|s| !s.in_aot && path_eq(&s.path, path))
+            .position(|s| !s.in_aot && self.index.path_eq(s.path, path))
     }
 
     fn find_last_dotted_sibling(&self, parent: &[&str]) -> Option<(usize, usize)> {
@@ -436,20 +407,19 @@ impl DocumentMut {
             let (Some(span), Some(sec_idx)) = (entry.line_span, entry.section_idx) else {
                 continue;
             };
-            let sec_len = self.index.sections[sec_idx].path.len();
-            if sec_len < parent.len() && path_starts_with(&entry.path, parent) {
+            let sec_len = self.index.path_len(self.index.sections[sec_idx].path);
+            if sec_len < parent.len() && self.index.path_starts_with(entry.path, parent) {
                 best = Some((span.end, sec_len));
             }
         }
         best
     }
 
-    fn apply_inline_removal(&mut self, start: usize, end: usize, close: usize) -> Result<(), TomlError> {
-        if let Some(comma_range) = trailing_comma_range(self.source.as_bytes(), end, close) {
-            let next = remove_ranges(&self.source, alloc::vec![(start, end), comma_range]);
-            return self.commit(next);
-        }
-        self.apply_replace(start, end, "")
+    fn remove_inline_positions(&mut self, it_idx: usize, positions: &[usize]) -> Result<(), TomlError> {
+        let it = &self.index.inline_tables[it_idx];
+        let (open, close) = (it.open_brace, it.close_brace);
+        let table = splice_inline_group(&self.source, it, positions);
+        self.apply_replace(open, close + 1, &table)
     }
 
     fn apply_replace(
@@ -474,38 +444,53 @@ impl DocumentMut {
     }
 }
 
-fn path_eq(a: &[String], b: &[&str]) -> bool {
-    a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.as_str() == *y)
+/// Splices out the entries at strictly ascending `positions` inside `it` in reverse order,
+/// returning the updated `{ ... }` substring matching iterative single-leaf removal.
+fn splice_inline_group(source: &str, it: &InlineTableSpan, positions: &[usize]) -> String {
+    debug_assert!(positions.windows(2).all(|w| w[0] < w[1]));
+    let open = it.open_brace;
+    let mut table = String::from(&source[open..=it.close_brace]);
+    let (mut close, mut prev_removed, mut next_kept) = (it.close_brace - open, it.entries.len(), None);
+    for &pos in positions.iter().rev() {
+        let next_start = (pos + 1 < prev_removed).then(|| it.entries[pos + 1].start - open).or(next_kept);
+        let curr = Span::new(it.entries[pos].start - open, it.entries[pos].end - open);
+        if let Some(next) = next_start {
+            table.replace_range(curr.start..next, "");
+            close -= next - curr.start;
+        } else if pos == 0 && !table[1..close].contains(['#', '\n']) {
+            table.replace_range(0..=close, "{}");
+            close = 1;
+        } else {
+            let (start, end) = if pos > 0 {
+                inline_last_removal_range(&table, it.entries[pos - 1].end - open, curr, close)
+            } else {
+                inline_sole_removal_range(&table, close, curr)
+            };
+            if let Some((cs, ce)) = trailing_comma_range(table.as_bytes(), end, close) {
+                table.replace_range(cs..ce, "");
+                close -= ce - cs;
+            }
+            table.replace_range(start..end, "");
+            close -= end - start;
+        }
+        next_kept = next_start.map(|_| curr.start);
+        prev_removed = pos;
+    }
+    table
 }
 
-fn path_starts_with(a: &[String], prefix: &[&str]) -> bool {
-    a.len() >= prefix.len()
-        && a.iter()
-            .zip(prefix.iter())
-            .all(|(x, y)| x.as_str() == *y)
-}
-
-fn path_is_prefix(prefix: &[String], full: &[&str]) -> bool {
-    prefix.len() <= full.len()
-        && prefix
-            .iter()
-            .zip(full.iter())
-            .all(|(x, y)| x.as_str() == *y)
-}
-
-/// Primary byte range to remove for the sole entry of a multiline/commented inline table.
-fn inline_sole_removal_range(source: &str, it: &InlineTableSpan) -> (usize, usize) {
-    let (bytes, curr, after_open) = (source.as_bytes(), it.entries[0], it.open_brace + 1);
-    match bytes[after_open..curr.start].iter().rposition(|&b| b == b'\n') {
-        Some(nl) => (after_open + nl + 1, consume_tail(bytes, curr.end, it.close_brace, true)),
-        None => (after_open, consume_tail(bytes, curr.end, it.close_brace, false)),
+/// Primary byte range to remove for the sole entry of an inline-table slice rooted at `{` (`0`).
+fn inline_sole_removal_range(source: &str, close: usize, curr: Span) -> (usize, usize) {
+    let bytes = source.as_bytes();
+    match bytes[1..curr.start].iter().rposition(|&b| b == b'\n') {
+        Some(nl) => (nl + 2, consume_tail(bytes, curr.end, close, true)),
+        None => (1, consume_tail(bytes, curr.end, close, false)),
     }
 }
 
-/// Primary byte range to remove for the final entry (`pos > 0`) of an inline table.
-fn inline_last_removal_range(source: &str, it: &InlineTableSpan, pos: usize) -> (usize, usize) {
-    let (bytes, prev_end, curr, close) =
-        (source.as_bytes(), it.entries[pos - 1].end, it.entries[pos], it.close_brace);
+/// Primary byte range to remove for the final entry (`pos > 0`) of an inline-table slice.
+fn inline_last_removal_range(source: &str, prev_end: usize, curr: Span, close: usize) -> (usize, usize) {
+    let bytes = source.as_bytes();
     if let Some(nl) = bytes[prev_end..curr.start].iter().rposition(|&b| b == b'\n') {
         return (prev_end + nl + 1, consume_tail(bytes, curr.end, close, true));
     }
@@ -758,3 +743,5 @@ fn remove_ranges(source: &str, mut ranges: Vec<(usize, usize)>) -> String {
     }
     out
 }
+
+#[cfg(test)] #[path = "edit_fast_tests.rs"] mod edit_fast_tests;

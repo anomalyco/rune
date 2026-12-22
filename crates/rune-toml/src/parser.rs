@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use crate::arena::{Arena, TableKind};
 use crate::error::{Span, TomlError, TomlErrorKind};
 use crate::lex::Lexer;
-use crate::span::{EntrySpan, InlineTableSpan, SectionSpan, SpanIndex, line_span_of};
+use crate::span::{EntrySpan, InlineTableSpan, PathSpan, SectionSpan, SpanIndex, line_span_of};
 use crate::value::Value;
 
 /// Default maximum nesting depth for arrays, inline tables, and table key paths.
@@ -55,7 +55,7 @@ pub(crate) fn parse_indexed(
 struct PendingInlineEntry {
     target_table: usize,
     leaf_key: String,
-    full_path: Vec<String>,
+    full_path: PathSpan,
     stmt_start: usize,
 }
 
@@ -70,20 +70,10 @@ enum ValFrame {
         start: usize,
         pending_base: usize,
         span_idx: Option<usize>,
-        path: Vec<String>,
+        path: PathSpan,
         in_aot: bool,
         entry: PendingInlineEntry,
     },
-}
-
-fn build_full_path(prefix: &[String], suffix: &[Cow<'_, str>]) -> Vec<String> {
-    let mut path = Vec::with_capacity(prefix.len() + suffix.len());
-    path.extend(prefix.iter().cloned());
-    for seg in suffix {
-        let key: &str = seg.as_ref();
-        path.push(String::from(key));
-    }
-    path
 }
 
 struct Parser<'a> {
@@ -91,7 +81,7 @@ struct Parser<'a> {
     arena: Arena,
     current_table: usize,
     spans: Option<SpanIndex>,
-    current_path: Vec<String>,
+    current_path: PathSpan,
     active_section: Option<usize>,
     keys_scratch: Vec<Cow<'a, str>>,
 }
@@ -101,7 +91,7 @@ impl<'a> Parser<'a> {
         let (spans, active_section) = if track_spans {
             let mut index = SpanIndex::default();
             index.sections.push(SectionSpan {
-                path: Vec::new(),
+                path: PathSpan::EMPTY,
                 header_line: None,
                 last_entry_end: 0,
                 in_aot: false,
@@ -115,7 +105,7 @@ impl<'a> Parser<'a> {
             arena: Arena::new(max_depth),
             current_table: 0,
             spans,
-            current_path: Vec::new(),
+            current_path: PathSpan::EMPTY,
             active_section,
             keys_scratch: Vec::new(),
         }
@@ -162,13 +152,10 @@ impl<'a> Parser<'a> {
         self.active_section = None;
 
         if let Some(spans) = &mut self.spans {
-            self.current_path.clear();
-            self.current_path.reserve(self.keys_scratch.len());
-            for seg in &self.keys_scratch {
-                let key: &str = seg.as_ref();
-                self.current_path.push(String::from(key));
-            }
-            let path = self.keys_scratch.drain(..).map(Cow::into_owned).collect();
+            let Some(path) = spans.push_path(PathSpan::EMPTY, &self.keys_scratch) else {
+                return Err(self.lex.err(TomlErrorKind::UnsupportedEdit, open));
+            };
+            self.current_path = path;
             let header_line = line_span_of(self.lex.input(), Span::new(open, close_end));
             let idx = spans.sections.len();
             spans.sections.push(SectionSpan {
@@ -197,13 +184,18 @@ impl<'a> Parser<'a> {
             .resolve_dotted_target(self.current_table, &self.keys_scratch)
             .map_err(|kind| self.lex.err(kind, stmt_start))?;
         let in_aot = self.arena.table_in_aot(target_table);
-        let full_path = if self.spans.is_some() && !in_aot {
-            Some(build_full_path(&self.current_path, &self.keys_scratch))
+        let full_path = if !in_aot
+            && let Some(spans) = &mut self.spans
+        {
+            let Some(path) = spans.push_path(self.current_path, &self.keys_scratch) else {
+                return Err(self.lex.err(TomlErrorKind::UnsupportedEdit, stmt_start));
+            };
+            Some(path)
         } else {
             None
         };
-        let value_path = if self.spans.is_some() && self.lex.peek() == Some(b'{') {
-            full_path.clone()
+        let value_path = if self.lex.peek() == Some(b'{') {
+            full_path
         } else {
             None
         };
@@ -239,7 +231,7 @@ impl<'a> Parser<'a> {
         &mut self,
         tbl_node: usize,
         span_idx: Option<usize>,
-        table_path: &[String],
+        table_path: PathSpan,
     ) -> Result<PendingInlineEntry, TomlError> {
         let stmt_start = self.lex.pos();
         self.lex.scan_key_into(&mut self.keys_scratch)?;
@@ -256,10 +248,15 @@ impl<'a> Parser<'a> {
             .arena
             .resolve_dotted_target(tbl_node, &self.keys_scratch)
             .map_err(|kind| self.lex.err(kind, stmt_start))?;
-        let full_path = if span_idx.is_some() {
-            build_full_path(table_path, &self.keys_scratch)
+        let full_path = if span_idx.is_some()
+            && let Some(spans) = &mut self.spans
+        {
+            let Some(path) = spans.push_path(table_path, &self.keys_scratch) else {
+                return Err(self.lex.err(TomlErrorKind::UnsupportedEdit, stmt_start));
+            };
+            path
         } else {
-            Vec::new()
+            PathSpan::EMPTY
         };
         let Some(leaf_key) = self.keys_scratch.pop() else {
             return Err(self.lex.err(TomlErrorKind::ExpectedKey, stmt_start));
@@ -275,7 +272,7 @@ impl<'a> Parser<'a> {
     fn parse_value(
         &mut self,
         base_depth: usize,
-        record_path: Option<Vec<String>>,
+        record_path: Option<PathSpan>,
         in_aot: bool,
     ) -> Result<(usize, Span), TomlError> {
         let mut frames: Vec<ValFrame> = Vec::new();
@@ -324,7 +321,7 @@ impl<'a> Parser<'a> {
                         self.spans.as_mut().map(|spans| {
                             let idx = spans.inline_tables.len();
                             spans.inline_tables.push(InlineTableSpan {
-                                path: table_path.clone(),
+                                path: table_path,
                                 open_brace: val_start,
                                 close_brace: val_start,
                                 entries: Vec::new(),
@@ -346,10 +343,10 @@ impl<'a> Parser<'a> {
                             (node_idx, Span::new(val_start, close_pos + 1))
                         }
                         _ => {
-                            let entry = self.start_inline_entry(node_idx, span_idx, &table_path)?;
+                            let entry = self.start_inline_entry(node_idx, span_idx, table_path)?;
                             next_depth = self.arena.table_depth(entry.target_table);
                             next_path = if span_idx.is_some() && self.lex.peek() == Some(b'{') {
-                                Some(entry.full_path.clone())
+                                Some(entry.full_path)
                             } else {
                                 None
                             };
@@ -423,11 +420,11 @@ impl<'a> Parser<'a> {
                         in_aot: tbl_in_aot,
                         entry,
                     } => {
-                        let (tbl_node, tbl_start, p_base, s_idx, parent_in_aot) =
-                            (*node_idx, *start, *pending_base, *span_idx, *tbl_in_aot);
+                        let (tbl_node, tbl_start, p_base, s_idx, tbl_path, parent_in_aot) =
+                            (*node_idx, *start, *pending_base, *span_idx, *path, *tbl_in_aot);
                         let stmt_span = Span::new(entry.stmt_start, val_span.end);
                         let leaf_key = core::mem::take(&mut entry.leaf_key);
-                        let full_path = core::mem::take(&mut entry.full_path);
+                        let full_path = entry.full_path;
 
                         self.arena.table_insert(entry.target_table, leaf_key, val_node);
                         if let (Some(spans), Some(si)) = (&mut self.spans, s_idx) {
@@ -459,11 +456,11 @@ impl<'a> Parser<'a> {
                                     val_span = Span::new(tbl_start, close_pos + 1);
                                     continue;
                                 }
-                                let new_entry = self.start_inline_entry(tbl_node, s_idx, path)?;
+                                let new_entry = self.start_inline_entry(tbl_node, s_idx, tbl_path)?;
                                 next_depth = self.arena.table_depth(new_entry.target_table);
                                 next_in_aot = parent_in_aot;
                                 next_path = if s_idx.is_some() && self.lex.peek() == Some(b'{') {
-                                    Some(new_entry.full_path.clone())
+                                    Some(new_entry.full_path)
                                 } else {
                                     None
                                 };
@@ -494,16 +491,16 @@ impl<'a> Parser<'a> {
 
 #[cfg(test)]
 mod tests {
-    use alloc::string::String;
     use alloc::vec::Vec;
 
     use crate::error::TomlErrorKind;
+    use crate::span::{PathSpan, SpanIndex};
     use crate::value::Value;
 
     use super::{ParseOptions, parse, parse_indexed};
 
-    fn assert_path(actual: &[String], expected: &[&str]) {
-        let borrowed: Vec<&str> = actual.iter().map(String::as_str).collect();
+    fn assert_path(spans: &SpanIndex, actual: PathSpan, expected: &[&str]) {
+        let borrowed: Vec<&str> = spans.path_iter(actual).collect();
         assert_eq!(borrowed.as_slice(), expected);
     }
 
@@ -559,20 +556,20 @@ mod tests {
             );
 
             assert_eq!(spans.sections.len(), 5);
-            assert_path(&spans.sections[0].path, &[]);
-            assert_path(&spans.sections[1].path, &["pkg", "meta", "one"]);
-            assert_path(&spans.sections[2].path, &["pkg", "meta", "two"]);
-            assert_path(&spans.sections[3].path, &["items"]);
+            assert_path(&spans, spans.sections[0].path, &[]);
+            assert_path(&spans, spans.sections[1].path, &["pkg", "meta", "one"]);
+            assert_path(&spans, spans.sections[2].path, &["pkg", "meta", "two"]);
+            assert_path(&spans, spans.sections[3].path, &["items"]);
             assert!(spans.sections[3].in_aot);
-            assert_path(&spans.sections[4].path, &["items"]);
+            assert_path(&spans, spans.sections[4].path, &["items"]);
             assert!(spans.sections[4].in_aot);
 
             assert_eq!(spans.inline_tables.len(), 3);
-            assert_path(&spans.inline_tables[0].path, &["empty_inline"]);
+            assert_path(&spans, spans.inline_tables[0].path, &["empty_inline"]);
             assert!(spans.inline_tables[0].entries.is_empty());
-            assert_path(&spans.inline_tables[1].path, &["cfg"]);
+            assert_path(&spans, spans.inline_tables[1].path, &["cfg"]);
             assert_eq!(spans.inline_tables[1].entries.len(), 4);
-            assert_path(&spans.inline_tables[2].path, &["cfg", "nested"]);
+            assert_path(&spans, spans.inline_tables[2].path, &["cfg", "nested"]);
             assert_eq!(spans.inline_tables[2].entries.len(), 1);
 
             let bytes = doc.as_bytes();
@@ -584,7 +581,7 @@ mod tests {
             let entry_paths: Vec<Vec<&str>> = spans
                 .entries
                 .iter()
-                .map(|e| e.path.iter().map(String::as_str).collect())
+                .map(|e| spans.path_iter(e.path).collect())
                 .collect();
             assert!(entry_paths.iter().any(|p| p.as_slice() == ["a", "b", "d"]));
             assert!(
