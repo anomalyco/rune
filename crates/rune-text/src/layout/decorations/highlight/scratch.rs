@@ -8,12 +8,11 @@ use std::cell::{Cell, RefCell};
 use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 
 use super::super::super::cursor::RangeBoxCache;
-use super::super::{Visit, count_visit};
-use super::{HighlightLineCache, HighlightRun, HighlightScratch};
+use super::{HighlightLineCache, HighlightScratch};
 use crate::{BoundingBox, hash_usable_cap};
 
-/// Maximum logical entry target retained for pooled `HighlightLineCache` and `RangeBoxCache` maps
-/// (gated with `hash_usable_cap` so `shrink_to` stays idempotent).
+/// Logical entry target retained for pooled `HighlightLineCache` and `RangeBoxCache` maps
+/// (gated with `hash_usable_cap` so `shrink_to` stays idempotent; `64` resolves to `112` usable).
 pub(super) const MAX_MAP_ENTRIES: usize = 64;
 
 /// Maximum number of cleared `HighlightLine` run vectors retained in the free-list.
@@ -72,13 +71,14 @@ fn clear_and_cap_line_cache(cache: &mut HighlightLineCache) {
         true
     });
     cache.free_runs.truncate(MAX_FREE_RUN_VECS);
-    for (_, mut line) in cache.lines.drain() {
-        let cap = line.runs.capacity();
+    for (_, line) in cache.lines.drain() {
+        let mut runs = line.index.entries;
+        let cap = runs.capacity();
         if cap == 0 || cap > MAX_VEC_CAP || cache.free_runs.len() >= MAX_FREE_RUN_VECS {
             continue;
         }
-        line.runs.clear();
-        cache.free_runs.push(line.runs);
+        runs.clear();
+        cache.free_runs.push(runs);
     }
     if cache.free_runs.capacity() > MAX_FREE_RUN_VECS {
         cache.free_runs.shrink_to(MAX_FREE_RUN_VECS);
@@ -119,17 +119,20 @@ impl Drop for HighlightScratchGuard {
         clear_and_cap_vec(&mut rects, MAX_VEC_CAP);
         let mut intervals = std::mem::take(&mut self.scratch.intervals);
         clear_and_cap_vec(&mut intervals, MAX_VEC_CAP);
-        let mut pending = Some(PooledHighlightScratch { lines, boxes, rects, intervals });
+        let mut incoming = Some(PooledHighlightScratch { lines, boxes, rects, intervals });
         let evicted = HIGHLIGHT_SCRATCH
             .try_with(|cell| {
                 let mut slot = cell.try_borrow_mut().ok()?;
-                let item = pending.take()?;
+                if HIGHLIGHT_REST_GEN.try_with(Cell::get).unwrap_or(stale_gen) != self.rest_gen {
+                    return None;
+                }
+                let item = incoming.take()?;
                 slot.replace(item)
             })
             .ok()
             .flatten();
         drop(evicted);
-        drop(pending);
+        drop(incoming);
     }
 }
 
@@ -179,55 +182,6 @@ pub(super) fn with_highlight_scratch<R>(
     let out = f(&mut guard.scratch);
     drop(guard);
     out
-}
-
-/// Sorts unsorted highlight runs by `start` and populates prefix-max end offsets in place,
-/// matching `IntervalIndex::new` while retaining ownership of the recyclable `Vec`.
-pub(super) fn finish_runs(runs: &mut [(HighlightRun, usize)], sorted: bool) {
-    if !sorted {
-        rune_core::sort::small_sort_unstable_by(runs, |a, b| a.0.start < b.0.start);
-    }
-    let mut cur_max = 0usize;
-    for (_, max_end) in runs {
-        cur_max = cur_max.max(*max_end);
-        *max_end = cur_max;
-    }
-}
-
-/// Binary-searches the first run whose prefix-max end fails `before`, counting
-/// `Visit::HighlightRun` identically to `IntervalIndex::partition_from`.
-pub(super) fn partition_runs_from(
-    runs: &[(HighlightRun, usize)],
-    before: impl Fn(usize) -> bool,
-) -> &[(HighlightRun, usize)] {
-    let first = runs.partition_point(|(_, p)| {
-        count_visit(Visit::HighlightRun);
-        before(*p)
-    });
-    &runs[first..]
-}
-
-/// Advances monotonic `cursor` to the first run whose prefix-max end fails `before`, falling back
-/// to binary search when moving backward, matching `IntervalIndex::seek`.
-pub(super) fn seek_runs(
-    runs: &[(HighlightRun, usize)],
-    cursor: &mut usize,
-    before: impl Fn(usize) -> bool,
-) -> &[(HighlightRun, usize)] {
-    let mut i = *cursor;
-    if i == 0 || before(runs[i - 1].1) {
-        while i < runs.len() && before(runs[i].1) {
-            count_visit(Visit::HighlightRun);
-            i += 1;
-        }
-    } else {
-        i = runs.partition_point(|(_, p)| {
-            count_visit(Visit::HighlightRun);
-            before(*p)
-        });
-    }
-    *cursor = i;
-    &runs[i..]
 }
 
 #[cfg(test)]

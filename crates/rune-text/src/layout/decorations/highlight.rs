@@ -8,7 +8,7 @@ use rune_core::color::Color;
 mod scratch;
 
 use super::{
-    Deco, Decoration, PaintedDeco, Visit, count_visit, custom_fragment_byte_range,
+    Deco, Decoration, IntervalIndex, PaintedDeco, Visit, count_visit, custom_fragment_byte_range,
     line_fragment_byte_range, snap_custom_range, snap_range_to_clusters,
 };
 use crate::{Flow, TextFlow, TextHighlight, TextSystem, is_hidden_size};
@@ -713,7 +713,7 @@ fn scan_highlight_line(layout: &BrokenParagraph, l: &LineView<'_>, range: std::o
 }
 
 struct HighlightRun { start: usize, end: usize, x0: f32, x1: f32, y0: f32, y1: f32 }
-struct HighlightLine { runs: Vec<(HighlightRun, usize)>, cursor: usize, has_shift: bool }
+struct HighlightLine { index: IntervalIndex<HighlightRun, usize>, has_shift: bool }
 
 impl HighlightLine {
     fn new(layout: &BrokenParagraph, l: &LineView<'_>, mut runs: Vec<(HighlightRun, usize)>) -> Self {
@@ -742,15 +742,17 @@ impl HighlightLine {
                 runs.push((HighlightRun { start, end, x0: ib.x, x1: ib.x + ib.width, y0: ib.y, y1: ib.y + ib.height }, end));
             }
         });
-        scratch::finish_runs(&mut runs, sorted);
-        Self { runs, cursor: 0, has_shift }
+        Self {
+            index: IntervalIndex::new(runs, sorted, |a, b| a.start.cmp(&b.start), 0, std::cmp::max),
+            has_shift,
+        }
     }
 
     fn metrics(&mut self, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
         let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
         if range.is_empty() {
             let pos = range.end;
-            for (r, _) in scratch::partition_runs_from(&self.runs, |max_end| max_end < pos) {
+            for (r, _) in self.index.partition_from(Visit::HighlightRun, |max_end| max_end < pos) {
                 if r.start > pos { break; }
                 count_visit(Visit::HighlightRun);
                 if r.end == pos { y0 = y0.min(r.y0); y1 = y1.max(r.y1); }
@@ -758,7 +760,7 @@ impl HighlightLine {
             return ((y0 <= y1).then_some((y0, y1)), self.has_shift);
         }
         let (mut xy0, mut xy1) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (r, _) in scratch::seek_runs(&self.runs, &mut self.cursor, |max_end| max_end <= range.start) {
+        for (r, _) in self.index.seek(Visit::HighlightRun, |max_end| max_end <= range.start) {
             if r.start >= range.end { break; }
             count_visit(Visit::HighlightRun);
             if r.end > range.start {

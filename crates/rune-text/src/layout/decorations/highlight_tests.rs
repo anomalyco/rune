@@ -263,31 +263,53 @@ fn highlight_scratch_reuses_capacity_and_returns_bit_identical_decos() {
     use rune_core::rest_hooks::run_thread_rest_hooks;
     use crate::{Alignment, PaintedDecoKind, TextDir, TextInput, TextLayout};
 
-    type FullSnap = (
-        [u32; 4],
-        [u32; 4],
-        u32,
-        Option<([u32; 4], u32)>,
-        u32,
-        u32,
-        u32,
-        u32,
-        PaintedDecoKind,
-    );
+    #[derive(Debug, PartialEq, Eq)]
+    struct FullSnap {
+        rect: [u32; 4],
+        color: [u32; 4],
+        radius: u32,
+        ring: Option<([u32; 4], u32)>,
+        ring_sides: Option<[u32; 4]>,
+        corners: Option<[u32; 4]>,
+        pattern: Option<[u32; 5]>,
+        byte: u32,
+        start_byte: u32,
+        end_byte: u32,
+        line_index: u32,
+        kind: PaintedDecoKind,
+    }
     let snap = |list: &[PaintedDeco]| -> Vec<FullSnap> {
         list.iter()
             .map(|d| {
-                (
-                    d.rect.map(f32::to_bits),
-                    [d.color.r, d.color.g, d.color.b, d.color.a].map(f32::to_bits),
-                    d.radius.to_bits(),
-                    d.ring.map(|(c, w)| ([c.r, c.g, c.b, c.a].map(f32::to_bits), w.to_bits())),
-                    d.byte,
-                    d.start_byte,
-                    d.end_byte,
-                    d.line_index,
-                    d.kind,
-                )
+                let PaintedDeco {
+                    deco,
+                    ring,
+                    ring_sides,
+                    corners,
+                    pattern,
+                    byte,
+                    start_byte,
+                    end_byte,
+                    line_index,
+                    kind,
+                } = d;
+                let Deco { rect, color, radius } = *deco;
+                FullSnap {
+                    rect: rect.map(f32::to_bits),
+                    color: [color.r, color.g, color.b, color.a].map(f32::to_bits),
+                    radius: radius.to_bits(),
+                    ring: ring.map(|(c, w)| ([c.r, c.g, c.b, c.a].map(f32::to_bits), w.to_bits())),
+                    ring_sides: ring_sides.map(|s| s.map(f32::to_bits)),
+                    corners: corners.map(|c| c.map(f32::to_bits)),
+                    pattern: pattern.map(|p| {
+                        [p.mode, p.thickness, p.period, p.aux, p.phase].map(f32::to_bits)
+                    }),
+                    byte: *byte,
+                    start_byte: *start_byte,
+                    end_byte: *end_byte,
+                    line_index: *line_index,
+                    kind: *kind,
+                }
             })
             .collect()
     };
@@ -490,16 +512,16 @@ fn highlight_scratch_bounds_free_list_and_caps_range_box_cache() {
         lines.free_runs.push(Vec::new());
         lines.free_runs.push(Vec::with_capacity(scratch::MAX_VEC_CAP + 32));
         lines.free_runs.reserve(64);
-        lines.lines.insert((0, 0), HighlightLine { runs: Vec::new(), cursor: 0, has_shift: false });
+        lines.lines.insert((0, 0), HighlightLine { index: IntervalIndex { entries: Vec::new(), cursor: 0 }, has_shift: false });
         for i in 1..=5 {
             let mut runs = Vec::with_capacity(scratch::MAX_VEC_CAP + 64);
             runs.push((sample_run(), 1));
-            lines.lines.insert((0, i), HighlightLine { runs, cursor: 0, has_shift: false });
+            lines.lines.insert((0, i), HighlightLine { index: IntervalIndex { entries: runs, cursor: 0 }, has_shift: false });
         }
         for i in 6..160 {
             let mut runs = Vec::with_capacity(8);
             runs.push((sample_run(), 1));
-            lines.lines.insert((0, i), HighlightLine { runs, cursor: 0, has_shift: false });
+            lines.lines.insert((0, i), HighlightLine { index: IntervalIndex { entries: runs, cursor: 0 }, has_shift: false });
         }
         assert!(lines.lines.capacity() > usable64);
         s.rects.reserve(scratch::MAX_VEC_CAP + 128);
@@ -526,7 +548,7 @@ fn highlight_scratch_bounds_free_list_and_caps_range_box_cache() {
     scratch::with_highlight_scratch(true, |s| {
         let lines = s.lines.as_mut().expect("multi scratch provides lines cache");
         for i in 0..8 {
-            lines.lines.insert((0, i), HighlightLine { runs: Vec::new(), cursor: 0, has_shift: false });
+            lines.lines.insert((0, i), HighlightLine { index: IntervalIndex { entries: Vec::new(), cursor: 0 }, has_shift: false });
         }
     });
     assert_eq!(scratch::pooled_stats().expect("pool present").free_runs_len, 0);
@@ -645,7 +667,7 @@ fn highlight_scratch_panic_clears_caps_and_returns_slot() {
                 let cap = if i < 5 { scratch::MAX_VEC_CAP + 32 } else { 8 };
                 let mut runs = Vec::with_capacity(cap);
                 runs.push((HighlightRun { start: 0, end: 1, x0: 0.0, x1: 1.0, y0: 0.0, y1: 1.0 }, 1));
-                lines.lines.insert((0, i), HighlightLine { runs, cursor: 0, has_shift: false });
+                lines.lines.insert((0, i), HighlightLine { index: IntervalIndex { entries: runs, cursor: 0 }, has_shift: false });
             }
             s.rects.reserve(scratch::MAX_VEC_CAP + 80);
             s.rects.push((BoundingBox::new(0.0, 0.0, 1.0, 1.0), 0));
@@ -655,7 +677,8 @@ fn highlight_scratch_panic_clears_caps_and_returns_slot() {
             panic!("simulated highlight panic");
         });
     });
-    assert!(res.is_err());
+    let err = res.expect_err("closure must panic");
+    assert_eq!(err.downcast_ref::<&str>().copied(), Some("simulated highlight panic"));
 
     let st = scratch::pooled_stats().expect("guard returns scratch on unwind");
     assert_eq!(st.lines_len, 0);
