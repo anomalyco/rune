@@ -195,7 +195,7 @@ fn swar_equal_mask_count_and_common_prefix_len_exact() {
         let b = rng.next_u64() & 0x0303_0303_0303_0303;
         let ab = a.to_ne_bytes();
         let bb = b.to_ne_bytes();
-        let expected = ab.iter().zip(bb.iter()).filter(|(&x, &y)| x == y).count() as u32;
+        let expected = ab.iter().zip(bb.iter()).filter(|pair| *pair.0 == *pair.1).count() as u32;
         assert_eq!(swar_count_equal_bytes(a, b), expected);
     }
     for len in 0usize..=64 {
@@ -374,10 +374,10 @@ impl From<PatchError> for SinkErr {
 
 #[test]
 fn translator_propagates_callback_errors_and_resets_state() {
-    let mut calls = 0usize;
+    let calls = core::cell::Cell::new(0usize);
     let mut tr = Translator::new(b"abcdef", b"abcdef", |_: &Control<'_>| {
-        calls += 1;
-        if calls == 1 {
+        calls.set(calls.get() + 1);
+        if calls.get() == 1 {
             return Err(SinkErr::Fail(1));
         }
         Ok(())
@@ -387,12 +387,12 @@ fn translator_propagates_callback_errors_and_resets_state() {
     assert_eq!(tr.translate(bad), Err(SinkErr::Patch(PatchError::InvalidMatch)));
     let m1 = Match { add_old_start: 2, add_new_start: 0, add_length: 2, copy_end: 2 };
     assert_eq!(tr.translate(m1), Err(SinkErr::Fail(1)));
-    assert_eq!(calls, 1);
+    assert_eq!(calls.get(), 1);
     // Subsequent translate succeeds and close flushes once.
     let m2 = Match { add_old_start: 0, add_new_start: 0, add_length: 3, copy_end: 3 };
     assert_eq!(tr.translate(m2), Ok(()));
     assert_eq!(tr.close(), Ok(()));
-    assert_eq!(calls, 2);
+    assert_eq!(calls.get(), 2);
 }
 
 #[cfg(feature = "std")]
