@@ -182,9 +182,9 @@ impl Pixels {
                 && let FrameData::RgbaGpuOnly { bytes, gamut: ColorGamut::Srgb, .. } = &mut frame.data
                 && bytes.is_none()
             {
+                *bytes = Some(next);
                 frame.clear_reload();
                 self.inner.gpu_only_released.store(false, Ordering::Release);
-                *bytes = Some(next);
                 FrameData::Empty
             } else {
                 self.advance_ticket();

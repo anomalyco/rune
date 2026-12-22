@@ -521,8 +521,9 @@ pub(super) fn read_stamped_math_urls() -> (Option<String>, Option<String>) {
 /// when lazy asset fetching fails so no `Pending` entries remain stuck in the cache).
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 fn fail_waiting() {
-    let waiting: Vec<Waiting> =
-        CACHE.get().and_then(|c| c.lock().ok().map(|mut guard| { guard.clear_waiting_reloads(); guard.waiting.drain(..).collect() })).unwrap_or_default();
+    let (waiting, reloads): (Vec<Waiting>, Vec<_>) =
+        CACHE.get().and_then(|c| c.lock().ok().map(|mut g| (g.waiting.drain(..).collect(), g.take_waiting_reloads()))).unwrap_or_default();
+    for item in reloads { item.target.rearm_gpu_only_reload(); }
     for job in waiting {
         finish_job(job.key, None);
     }

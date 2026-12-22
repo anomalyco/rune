@@ -446,10 +446,11 @@ impl MathCache {
     }
 
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    pub(super) fn clear_waiting_reloads(&mut self) {
-        self.waiting_reloads.clear();
+    pub(super) fn take_waiting_reloads(&mut self) -> Vec<WaitingReload> {
+        let drained = self.waiting_reloads.drain(..).collect();
         self.waiting_reloads.shrink_to(0);
         HAS_WAITING_RELOADS.store(false, Ordering::Release);
+        drained
     }
 
     #[cfg(test)]
@@ -494,10 +495,12 @@ fn park_reload(key: MathKey, target: Pixels, retries: u8, check_needed: bool) {
 /// returning `Some((key, target))` when active so the caller may proceed immediately.
 pub(super) fn defer_reload_if_resting(key: MathKey, target: Pixels, retries: u8) -> Option<(MathKey, Pixels)> {
     if !RESTING_ALL.load(Ordering::Acquire) { return Some((key, target)); }
-    let overflow = if let Ok(mut guard) = cache().lock() && RESTING_ALL.load(Ordering::Acquire) {
-        record_waiting_reload(&mut guard, key, target, retries)
-    } else {
-        return Some((key, target));
+    let overflow = match cache().lock() {
+        Ok(mut guard) => {
+            if !RESTING_ALL.load(Ordering::Acquire) { return Some((key, target)); }
+            record_waiting_reload(&mut guard, key, target, retries)
+        }
+        Err(err) => { drop(err); Some(target) }
     };
     if let Some(target) = overflow { target.rearm_gpu_only_reload(); }
     None
@@ -550,10 +553,15 @@ pub(super) fn finish_reload(key: MathKey, target: Pixels, rendered: Option<(u32,
                     );
                     if !same { return None; }
                     let old = guard.take_entry(&key);
-                    if old.is_some() { guard.gauge.set(guard.total_bytes); }
+                    if old.is_some() {
+                        let total = guard.total_bytes;
+                        guard.gauge.set(total);
+                    }
                     old
                 });
+                let evicted = dropped.is_some();
                 drop(dropped);
+                if evicted { super::notify_clients(); }
             }
         }
     }
