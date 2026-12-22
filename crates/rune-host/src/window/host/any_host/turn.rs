@@ -374,10 +374,31 @@ impl Host {
                 // A frame the due timer asked for that the window never drew (a Wayland surface
                 // covered before its frame callback fires) would come back here for the same
                 // overdue timer and turn the loop at once. Let the timer run covered, and give
-                // the next frame it asks for the stall bound afresh.
+                // the next frame it asks for the stall bound afresh. On Wayland, also pause live
+                // visibility and rest unseen (while keeping `redraw_flags` latched behind the
+                // in-flight frame callback) so ambient loops and caret blink stop re-waking the
+                // loop at `TIMER_FRAME_STALL`; the next draw on `wl_callback.done` restores
+                // `live_visible` (`WindowFrame::acquire` / `LinuxCpuFrame::gate`).
                 if self.win.as_ref().is_some_and(|w| w.timer_frame.stalled(now)) {
-                    if let Some(w) = &mut self.win {
+                    let wayland_stalled = if let Some(w) = &mut self.win {
                         w.timer_frame.stalled_again(now);
+                        if self.wayland && !launcher && matches!(w.redraw.get(), Redraw::Asked { .. }) {
+                            w.window.request_redraw();
+                            true
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if wayland_stalled {
+                        self.idle = true;
+                        if self.app.rt().live_visible() {
+                            self.app.set_live_visible(false);
+                        }
+                        if self.rest_step_and_flush(event_loop, RestEvent::Unseen) {
+                            return;
+                        }
                     }
                     self.app.covered_wake();
                     self.clipboard.flush_core(self.app.rt_mut());
