@@ -100,25 +100,32 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         cull_root_blurs: bool,
     ) {
         self.layers.encode_tracker.prune_finished();
-        if let Some(b) = self.backdrop_blur.blur_mut() {
-            b.records.clear();
-            b.batches.clear();
-            b.batch_members.clear();
-            b.batch_regions.clear();
-            b.prepared_prefix_sig = None;
-            b.prev_unsubmitted_flush = unsubmitted_flush;
+        let cur_prepare_seq = self.uploads.prepare_seq;
+        let mut inputs = if let Some(b) = self.backdrop_blur.blur_mut() {
+            b.records.clear(); b.batches.clear(); b.batch_members.clear(); b.batch_regions.clear();
+            b.prepared_prefix_sig = None; b.prev_unsubmitted_flush = unsubmitted_flush;
+            std::mem::take(&mut b.inputs)
+        } else {
+            Vec::new()
+        };
+        inputs.clear();
+        if vw > 0 && vh > 0 {
+            for (at, i) in &self.effects {
+                if i.kind() != Some(Kind::BackdropBlur) { continue; }
+                let Some((target, _)) = self.effect_target(*at) else { continue };
+                if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
+                let Some(plan) = plan_region(i, (vw, vh)) else { continue };
+                let batchable = target.is_none() || {
+                    let (origin, size) = self.target_frame(target);
+                    plan::composite_within_viewport(i, origin, size, (vw, vh))
+                };
+                inputs.push(plan::PreparedInput { at: *at, target, batchable, plan });
+            }
         }
-        let any = vw > 0
-            && vh > 0
-            && self.effects.iter().any(|(at, i)| {
-                i.kind() == Some(Kind::BackdropBlur)
-                    && self.effect_target(*at).is_some_and(|(target, _)| {
-                        !(target.is_none() && self.root_blur_occluded(*at, cull_root_blurs))
-                    })
-                    && plan_region(i, (vw, vh)).is_some()
-            });
-        if !any {
+        if inputs.is_empty() {
             if let Some(blur) = self.backdrop_blur.blur_mut() {
+                blur.inputs = inputs;
+                blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
                 if unsubmitted_flush || blur_pyramid_in_flight(blur) {
                     blur.white_uploaded = false;
                 }
@@ -132,25 +139,6 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
                 }
             }
             return;
-        }
-        let mut inputs = self
-            .backdrop_blur
-            .blur_mut()
-            .map_or_else(Vec::new, |b| std::mem::take(&mut b.inputs));
-        inputs.clear();
-        for (at, i) in &self.effects {
-            if i.kind() != Some(Kind::BackdropBlur) { continue; }
-            let Some((target, _)) = self.effect_target(*at) else { continue };
-            if target.is_none() && self.root_blur_occluded(*at, cull_root_blurs) { continue; }
-            let Some(plan) = plan_region(i, (vw, vh)) else { continue };
-            let batchable = match target {
-                None => true,
-                Some(_) => {
-                    let (origin, size) = self.target_frame(target);
-                    plan::composite_within_viewport(i, origin, size, (vw, vh))
-                }
-            };
-            inputs.push(plan::PreparedInput { at: *at, target, batchable, plan });
         }
         let mut surface_positions = self
             .backdrop_blur
@@ -215,10 +203,9 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         };
         inputs.truncate(slots);
         if inputs.is_empty() {
-            blur.inputs = inputs;
-            blur.surface_positions = surface_positions;
-            blur.sync_cpu_gauge();
-            return;
+            blur.inputs = inputs; blur.surface_positions = surface_positions;
+            blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
+            blur.sync_cpu_gauge(); return;
         }
         let groups = plan::plan_batches(
             &inputs,
@@ -243,10 +230,9 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
             blur.ensure_pyramid(device, need, cap);
         }
         let Some(pyramid_size) = blur.pyramid.as_ref().map(|p| p.size) else {
-            blur.inputs = inputs;
-            blur.surface_positions = surface_positions;
-            blur.sync_cpu_gauge();
-            return;
+            blur.inputs = inputs; blur.surface_positions = surface_positions;
+            blur.prefix_sig_cache = None; blur.prefix_sig_prepare_seq = cur_prepare_seq;
+            blur.sync_cpu_gauge(); return;
         };
         blur.records.resize(
             inputs.len(),
@@ -346,11 +332,11 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
         staging.write_buffer(&blur.uniforms, 0, &blur.levels);
-        let prefix_sig = self.compute_backdrop_prefix_sig(instances, (vw, vh), byte_source);
+        let (prefix_sig, prefix_sig_cache) = self.resolve_backdrop_prefix_sig(instances, (vw, vh), byte_source);
         let image_gen = self.layers.page_bindings.image_mutation_gen();
         if let Some(blur) = self.backdrop_blur.blur_mut() {
-            blur.prepared_prefix_sig = prefix_sig;
-            blur.prepared_image_gen = image_gen;
+            blur.prepared_prefix_sig = prefix_sig; blur.prepared_image_gen = image_gen;
+            blur.prefix_sig_cache = prefix_sig_cache; blur.prefix_sig_prepare_seq = cur_prepare_seq;
             blur.sync_cpu_gauge();
         }
     }

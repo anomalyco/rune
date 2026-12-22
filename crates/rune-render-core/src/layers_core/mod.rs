@@ -109,6 +109,10 @@ pub struct LayersCore {
     pub staging_cpu_gauge: std::sync::Mutex<procwatch::Lease>,
     #[doc(hidden)]
     pub scaled_pad: Option<Box<crate::scaled::ScaledPadScratch>>,
+    /// `(buffer_gen, unchanged_len)` from `Renderer::prepare_inner_impl`, proving
+    /// `instances[..unchanged_len]` matched the prior uploaded slice under `buffer_gen`.
+    #[doc(hidden)]
+    pub unchanged_prefix: (u64, usize),
     pub fx: Option<Box<dyn LayersFxBackend>>,
 }
 
@@ -148,6 +152,7 @@ impl Default for LayersCore {
             descriptor_commit: DescriptorCommit::default(),
             staging_cpu_gauge: std::sync::Mutex::new(procwatch::Lease::empty(&STAGING_CPU_GAUGE)),
             scaled_pad: None,
+            unchanged_prefix: (0, 0),
             fx: None,
         }
     }
@@ -343,6 +348,7 @@ impl LayersCore {
         self.top_scopes = Vec::new();
         self.core_composites.clear();
         self.scaled_pad = None;
+        self.unchanged_prefix = (0, 0);
         if let Some(fx) = &mut self.fx {
             fx.clear_all();
         }

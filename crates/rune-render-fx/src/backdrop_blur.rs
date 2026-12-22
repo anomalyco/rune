@@ -198,6 +198,10 @@ pub struct BackdropBlur {
     pub prepared_prefix_sig: Option<BackdropPrefixSig>,
     /// `PageBindings::image_mutation_gen()` captured when `prepared_prefix_sig` was computed.
     pub prepared_image_gen: u64,
+    /// Cached prefix signature and pre-layer instance hash for O(1) reuse across unchanged prefixes.
+    pub(crate) prefix_sig_cache: Option<prefix::PrefixSigCache>,
+    /// `Uploads::prepare_seq` observed on the last `prepare_backdrop_blur_impl` call.
+    pub(crate) prefix_sig_prepare_seq: u64,
     /// Whether an earlier `flush_uploads` remained unsubmitted when this frame prepared.
     pub prev_unsubmitted_flush: bool,
     /// Lazily allocated colour-matrix composite pipelines and uniforms (none on plain blurs).
@@ -244,7 +248,7 @@ impl BackdropBlur {
             shrink_pending: false, pyramid: None, pyramid_retention: pass::BackdropRetention::Active,
             first: Vec::new(), records: Vec::new(), batches: Vec::new(), batch_members: Vec::new(),
             batch_regions: Vec::new(), inputs: Vec::new(), surface_positions: Vec::new(), levels: Vec::new(),
-            prepared_prefix_sig: None, prepared_image_gen: 0, prev_unsubmitted_flush: false, filter: None,
+            prepared_prefix_sig: None, prepared_image_gen: 0, prefix_sig_cache: None, prefix_sig_prepare_seq: 0, prev_unsubmitted_flush: false, filter: None,
             cpu_gauge: procwatch::Lease::empty(&BACKDROP_BLUR_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
@@ -294,6 +298,7 @@ impl BackdropBlur {
         self.levels = Vec::new();
         self.prepared_prefix_sig = None;
         self.prepared_image_gen = 0;
+        self.prefix_sig_cache = None;
         self.prev_unsubmitted_flush = false;
         self.sync_cpu_gauge();
     }
@@ -411,6 +416,7 @@ impl BackdropBlur {
         self.capacity = target;
         self.shrink_pending = false;
         self.pyramid = None;
+        self.prefix_sig_cache = None;
         if let Some(f) = &mut self.filter {
             f.result = None;
             f.result_pyramid_gen = 0;
@@ -717,6 +723,7 @@ impl BackdropBlur {
     #[inline]
     pub(crate) fn invalidate_prefix_sig(&mut self) {
         self.prepared_prefix_sig = None;
+        self.prefix_sig_cache = None;
     }
 
     #[inline]
@@ -772,6 +779,6 @@ impl crate::layers_core::BackdropBlurBackend for BackdropBlur {
     fn drop_pyramid(&mut self) { hooks::drop_pyramid(self); }
     fn give_back(&mut self) { hooks::give_back(self); }
     fn drop_shader_module(&mut self) { hooks::drop_shader_module(self); }
-    fn invalidate_prefix_sig(&mut self) { self.prepared_prefix_sig = None; }
+    fn invalidate_prefix_sig(&mut self) { BackdropBlur::invalidate_prefix_sig(self); }
     fn mark_white_unloaded(&mut self) { self.white_uploaded = false; }
 }
