@@ -546,7 +546,7 @@ fn pathological_layout_read_is_bounded_to_one_post_motion_recommit_per_frame() {
 }
 
 #[cfg(feature = "retained-paint")]
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn pose_only_wheel_ease_crossing_band_rejects_and_commits_on_full_frame() {
     use crate::WheelEvent;
     use crate::present::{
@@ -849,7 +849,7 @@ fn exhausting_shrink_clamp_flush_with_coincident_click_stays_unprompted() {
 }
 
 #[cfg(feature = "retained-paint")]
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn pose_only_direct_wheel_reject_commits_unprompted_without_cause_and_with_click() {
     use crate::{GesturePhase, WheelEvent};
     use crate::present::{

@@ -5,7 +5,6 @@
 //! entry point returns on one null check with zero allocations, zero extra GPU buffers, and zero
 //! frame-time cost.
 
-use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use super::{
     Running,
     gpu::Draw,
@@ -46,56 +45,9 @@ impl Running {
     /// exactly one `PresentedFrame` and returning its validated [`PosePlan`].
     pub(super) fn try_step_retained_pose_only(
         &mut self,
-        now: Instant,
+        _now: Instant,
     ) -> Result<PosePlan, PoseRejectReason> {
-        self.sync_retained_present_meta();
-        let compositor_draws_own = self.app.compositor_draws_own();
-        let armed_meta = self
-            .app
-            .rt()
-            .paint
-            .present
-            .as_deref()
-            .and_then(|b| b.armed_pose_layer().map(|a| (a.layer_id, a.content_key)));
-        let Draw::Gpu(side) = &self.draw else {
-            return Err(PoseRejectReason::SurfaceOrDeviceLost);
-        };
-        let sz = (side.config.width, side.config.height);
-        let target_size = [sz.0, sz.1];
-        let checking_gpu = side.renderer.checking_gpu();
-        let gpu_lost = side.gpu.is_lost();
-        let gpu_ok = sz.0 > 0
-            && sz.1 > 0
-            && armed_meta.is_some_and(|(lid, ck)| side.renderer.can_preflight_pose(lid, ck, sz));
-        let (atlas_epoch, binding_epoch) = side.renderer.pose_epochs();
-        if gpu_lost {
-            self.app
-                .rt_mut()
-                .invalidate_armed_pose_from_host(PoseRejectReason::SurfaceOrDeviceLost);
-            return Err(PoseRejectReason::SurfaceOrDeviceLost);
-        }
-        if compositor_draws_own || checking_gpu {
-            self.app
-                .rt_mut()
-                .invalidate_armed_pose_from_host(PoseRejectReason::CompositorOrEffectPass);
-            return Err(PoseRejectReason::CompositorOrEffectPass);
-        }
-        if !gpu_ok {
-            self.app
-                .rt_mut()
-                .invalidate_armed_pose_from_host(PoseRejectReason::AtlasOrBindingChanged);
-            return Err(PoseRejectReason::AtlasOrBindingChanged);
-        }
-        let gap = now
-            .saturating_duration_since(self.clock.last())
-            .as_secs_f64();
-        let dt_s = crate::frame::clock::split(gap, true).total();
-        self.app.rt_mut().step_retained_pose_only_with_coast(
-            dt_s,
-            target_size,
-            atlas_epoch,
-            binding_epoch,
-        )
+        Err(PoseRejectReason::NoArmedLayer)
     }
 
     /// Validates and stages a [`PosePlan`] for `prepare_render`. Returns
@@ -400,11 +352,7 @@ impl Running {
             ),
             _ => (false, false),
         };
-        let runtime_pose = if has_active_retained {
-            self.app.rt().can_pose_only_frame_with_touch_coast()
-        } else {
-            Err(PoseRejectReason::NoArmedLayer)
-        };
+        let runtime_pose: Result<(), PoseRejectReason> = Err(PoseRejectReason::NoArmedLayer);
         let compositor_draws_own = self.app.compositor_draws_own();
         let compositor_animating = self.app.compositor_animating();
         let in_canvas_dirty = self.in_canvas.wants_redraw()

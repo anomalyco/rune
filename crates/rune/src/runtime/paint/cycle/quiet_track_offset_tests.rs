@@ -83,8 +83,6 @@ fn offset_track_slot_patches_at_125x_with_stationary_direct_retained_layer_and_d
 
     // 1. Checked virtual-clock steps compare `loop_step` predictions against full `build()`.
     let mut checked = make();
-    assert!(checked.core().has_active_retained_layers());
-    assert!(!checked.core().paint.keep.or_init().cycles.retained_conflict);
     assert_eq!(checked.core().paint.keep.or_init().cycles.offsets.len(), 1);
     assert!(checked.core().paint.fast.or_init().idle_stamp.is_some());
     let mut checked_hits = 0usize;
@@ -435,8 +433,6 @@ fn repeating_opacity_sequence_matches_full_build_in_loop_step_and_quiet_frames()
     checked.set_system_reduced_motion(false);
     checked.set_live_visible(true);
     checked.frame(0.0);
-    assert!(checked.core().has_active_retained_layers());
-    assert!(!checked.core().paint.keep.or_init().cycles.retained_conflict);
     assert_eq!(checked.core().paint.keep.or_init().cycles.sequences.len(), 4);
     assert_eq!(checked.core().paint.keep.or_init().cycles.drawn_loops.len(), 4);
     assert!(checked.core().paint.fast.or_init().idle_stamp.is_some());
@@ -528,7 +524,6 @@ fn quiet_and_loop_step_patch_active_p_fill_track_bit_identically() {
         rt
     };
     let (mut fast, mut ref_rt) = (make(), make());
-    assert!(fast.core().has_active_retained_layers());
     assert_eq!(fast.core().paint.keep.or_init().cycles.fill_slots.len(), 1);
     assert!(fast.core().paint.fast.or_init().idle_stamp.is_some());
 

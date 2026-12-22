@@ -255,8 +255,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                 _ => None,
             };
             let is_scroll_or_growth = n.scroll.is_some() || n.scroll_axes.x() || n.growth.is_some();
-            let has_baked_fallback = self.tree.has_retained_layer && self.paint.present.as_deref().is_some_and(|b| b.open_fallback_baked.is_some());
-            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || has_baked_fallback || open_cache;
+            let needs_cold_setup = origin_contain.is_some() || is_scroll_or_growth || open_cache;
             if self.paint.spatial.has_open() && (!layers.is_empty() || ((spatial::has_nonzero_fade(fade) || spatial::has_nonzero_fade(own_child_fade)) && self.paint.spatial.has_soft_fade(self.paint.spatial.cur_sid()))) { self.spill_active_spatial(); }
             let pre_offset = (dx, dy, next_rigid);
             let mut next_cold_opt = if needs_cold_setup {
@@ -528,11 +527,6 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
                         && !pc_snap_parent_left_moving
                         && self.paint.pixel_snap.or_init().layer_settled(snap_layer));
                 self.keep_painted(i, !self.paint.node_animated_icon && own_turn.is_none() && turn_index == 0 && !opens_snap_layer && snap_kept && !in_cache && !skip_paint && cover.is_none() && !is_flight && !raised && !opened_spatial && !(self.tree.node(i).vis_flags.hit() && self.paint.spatial.cur_sid_of(i) != 0), Some(paint_keep::ShiftNode { screen_r, r, rect_pt, m, visible, can_snap, gliding, isolate, unmasked: p.mask.is_none(), hover_owner, group_hidden, effective_opacity, unclamped_r3, sc }));
-            }
-            if (!self.paint.keep.or_init().recording || self.paint.keep.or_init().in_lifted)
-                && self.tree.has_retained_layer
-            {
-                self.record_retained_chrome_span_cold(i, first_instance, layers);
             }
     }
 

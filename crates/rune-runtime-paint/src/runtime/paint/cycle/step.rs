@@ -3,8 +3,6 @@
 
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
-#[path = "step/retained.rs"]
-#[doc(hidden)] pub mod retained;
 #[path = "step/tick.rs"]
 #[doc(hidden)] pub mod tick;
 
@@ -89,66 +87,6 @@ impl CyclePaint {
         self.open.is_some_and(|k| self.slides[k].owns_node(node))
     }
 
-    #[inline]
-    fn retained_slot_counts(&self) -> [usize; 7] {
-        [
-            self.drawn_loops.len(),
-            self.dot_cycle_count,
-            self.icons.len(),
-            self.track_slots.len(),
-            self.slides.len(),
-            self.offsets.len(),
-            usize::from(self.caret_pulse.is_some()),
-        ]
-    }
-
-    #[inline]
-    pub(super) fn has_any_retained_slot(&self) -> bool {
-        !self.slots.is_empty()
-            || !self.sequences.is_empty()
-            || !self.dot_cycles.is_empty()
-            || !self.rotations.is_empty()
-            || !self.icons.is_empty()
-            || !self.track_slots.is_empty()
-            || !self.fill_slots.is_empty()
-            || !self.slides.is_empty()
-            || !self.offsets.is_empty()
-            || self.caret_pulse.is_some()
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn begin_retained_capture(&mut self) {
-        if self.open.is_some() || self.has_open_cycle() || self.open_track.is_some() {
-            self.retained_conflict = true;
-        }
-        self.retained_capture_counts = self.retained_slot_counts();
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn end_retained_capture(&mut self, allow_stationary_direct: bool) {
-        if self.open.is_some()
-            || self.has_open_cycle()
-            || self.open_track.is_some()
-            || (!allow_stationary_direct
-                && self.retained_slot_counts() != self.retained_capture_counts)
-        {
-            self.retained_conflict = true;
-        }
-    }
-
-    #[inline]
-    #[doc(hidden)] pub fn mark_retained_conflict(&mut self) {
-        self.retained_conflict = true;
-    }
-
-    #[inline]
-    fn map_slot_kind(kind: &mut SlotKind, map: impl Fn(&mut usize) -> bool) -> bool {
-        match kind {
-            SlotKind::Rect { at, .. } => map(at),
-            SlotKind::Layer { at, end, .. } => map(at) && map(end),
-            SlotKind::Instances(items) => items.iter_mut().all(|it| map(&mut it.at)),
-        }
-    }
 }
 
 impl PaintCycleStepCoreExt for RuntimeCore {
@@ -264,9 +202,6 @@ impl PaintCycleStepCoreExt for RuntimeCore {
                 not(test),
                 not(feature = "test-helpers"),
             ));
-        if self.paint.has_busy_retained_layers() || self.paint.keep.or_init().cycles.retained_conflict {
-            return Err("retained present");
-        }
         // Checked on the virtual clock (headless), the step is due where the frame will be.
         let virtual_check = check && self.wall_start.is_none();
         let wall = if virtual_check { self.clock + dt } else { self.now_clock() };
@@ -294,9 +229,6 @@ impl PaintCycleStepCoreExt for RuntimeCore {
         let caret_hard_due = !self.paint.caret_offloaded() && self.edit.caret_blink.due().is_some_and(|(_, d)| wall + 1e-9 >= d || (!self.animating && self.loop_wake_due(d, wall)));
         let has_hard_caret_step = caret_hard_due && has_caret_hard_slot;
         let has_dirty_shapes = self.has_dirty_shape_for_mode();
-        if has_scroll && self.paint.has_active_retained_layers() {
-            return Err("retained present");
-        }
         let max_dt = if !self.animating && let Some(step) = self.ambient {
             f64::from(step) + crate::frame::clock::MAX_GAP
         } else {
@@ -548,7 +480,6 @@ impl PaintCycleStepCoreExt for RuntimeCore {
             && c.offsets.iter().all(|s| s.holds(&self.instances))
             && c.scrolls.iter().all(|s| s.holds(&self.instances))
             && c.caret_pulse.as_ref().is_none_or(|cp| cp.holds(&self.instances))
-            && self.retained_slides_pose_valid()
     }
 
     /// True when every recorded animated icon already has both double-buffered atlas slots on

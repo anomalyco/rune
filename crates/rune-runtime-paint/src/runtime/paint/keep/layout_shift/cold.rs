@@ -4,7 +4,7 @@
 
 use crate::frame::stage::PaintKeepMissReason;
 use crate::runtime::paint::PaintSlotExt;
-use crate::runtime::paint::retained::keep::prev_paint_slices;
+use crate::runtime::paint::keep::slices::prev_paint_slices;
 use super::*;
 
 type ClipTables<'a> = (&'a [Inh], &'a mut Vec<([f32; 4], [f32; 4])>, &'a mut Vec<InhCold>);

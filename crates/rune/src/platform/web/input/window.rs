@@ -1,7 +1,6 @@
 //! Winit window events on the web: the pointer, wheel, keys and touches the canvas hears,
 //! committed inside the DOM handler when the input needs a user activation.
 
-use rune_runtime_paint::paint_ext::PaintRetainedLatchCoreExt as _;
 use crate::platform::web::app::WebAppExt as _;
 use std::sync::Arc;
 
@@ -259,8 +258,7 @@ impl Running {
                         was_select_drag,
                     );
                     immediate = plan.immediate;
-                    touch_scroll_only = plan.scroll_only
-                        && self.app.rt_mut().prepare_deferred_touch_coast_for_pose();
+                    touch_scroll_only = false;
                 } else {
                     if web_math::focus_policy::should_skip_noop_web_touch_move(
                         matches!(touch.phase, TouchPhase::Moved),

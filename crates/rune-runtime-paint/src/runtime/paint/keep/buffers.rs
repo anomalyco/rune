@@ -381,7 +381,6 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.swap();
         k.clip_remap.clear();
         k.clip_remap.resize(k.inh_clips.len(), 0);
         k.cold_remap.clear();

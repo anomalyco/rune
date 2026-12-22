@@ -402,7 +402,7 @@ fn styled_square_dashed_view_box_and_gradient_shapes_match_fresh_across_scrolls(
     }
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn retained_fallback_expanded_stroke_integer_shift_matches_fresh_bit_exact() {
     struct State {
         y: f32,

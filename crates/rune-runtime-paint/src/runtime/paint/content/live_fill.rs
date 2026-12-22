@@ -168,7 +168,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             .and_then(|k| k.pending_direct_fill.take());
         if !direct_ok
             || self.paint.is_snapshot()
-            || self.paint.is_capturing_retained()
             || self
                 .paint
                 .fast
@@ -295,7 +294,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
             return false;
         }
         if self.paint.is_snapshot()
-            || self.paint.has_active_retained_layers()
             || self.paint.has_custom_layer_draws()
             || self
                 .paint
@@ -318,7 +316,6 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         if k.direct_fill_slots.is_empty()
             || !k.recording
             || k.cycles.has_open_cycle()
-            || k.cycles.retained_conflict
         {
             return false;
         }

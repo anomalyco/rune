@@ -123,7 +123,7 @@ fn scrolled_y<S>(rt: &Runtime<S>) -> f32 {
     es.iter().find(|c| c.parent == Some(vp)).expect("scroller child").scrolled[1]
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit_targets() {
     let (vp_w, vp_h) = (280.0f32, 200.0f32);
     let target_px = [280u32, 200u32];
@@ -294,7 +294,7 @@ fn pose_only_scroll_updates_same_frame_thumb_press_track_page_and_thumb_only_hit
     );
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_styles() {
     let (vp_w, vp_h) = (280.0f32, 200.0f32);
     let target_px = [280u32, 200u32];
@@ -425,7 +425,7 @@ fn fail_closed_rejection_for_hidden_overlay_custom_observer_and_non_native_style
     assert!(slot_after > slot_before, "kit chrome updated bar.slot right after user observer");
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_at_deadline() {
     #[derive(Clone)]
     struct TimelineState {
@@ -579,7 +579,7 @@ fn scroll_view_and_hover_target_certify_once_settled_advance_hold_and_fade_out_a
     }
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_at_800ms() {
     #[derive(Clone)]
     struct HoldState {
@@ -687,7 +687,7 @@ fn unrevealed_held_scrolled_scroll_view_bar_survives_hand_hold_frame_and_fades_a
     assert_eq!(bar_opacity(&rt), 0.0, "bar must complete fade-out to 0.0 after 200 ms CSS_FADE");
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn custom_hold_fade_and_min_thumb_ratio_certification_and_pose_parity() {
     use std::time::Duration;
 
@@ -855,7 +855,7 @@ mod gpu_parity {
         (ref_rt, pixels)
     }
 
-    #[test]
+    #[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
     fn native_inside_scrollbar_pose_only_gpu_pixels_and_thumb_match_plain_reference_across_dpis() {
         let Some(gpu) = Gpu::test_headless() else {
             return;

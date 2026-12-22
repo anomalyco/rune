@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::frame::stage::PaintKeepMissReason;
-use crate::runtime::{RuntimeCore, paint::{PaintSlotExt, inh::{self, Inh, InhCold}, pixel_snap, retained::latch::PaintRetainedLatchCoreExt}, types::Node};
+use crate::runtime::{RuntimeCore, paint::{PaintSlotExt, inh::{self, Inh, InhCold}, pixel_snap}, types::Node};
 use crate::text::TextSystem;
 use super::spatial_empty;
 use super::super::{KeepBases, NONE, PaintKeep, PaintRec, SCAN_KEEP, SCAN_LIFTED_EXCL, SCAN_MOVED, SCAN_RANGED, pages, reclip, scan, shift};
@@ -15,20 +15,6 @@ pub(super) struct BeginOffArgs {
     pub(super) n: usize, pub(super) has_flights: bool,
     pub(super) prev_key: Option<u64>, pub(super) key: Option<u64>,
     pub(super) retry_stamp_ok: bool, pub(super) was_off_once: bool, pub(super) recording: bool,
-}
-
-pub(super) struct SibScan {
-    pub(super) i: usize, pub(super) parent: usize, pub(super) slot: u8, pub(super) first_sticky: u16,
-    pub(super) inh: u64, pub(super) order_pos: usize,
-    pub(super) flags: (bool, bool, bool, bool, bool, bool, bool),
-    pub(super) cull_shift: Option<(u16, [f32; 4], [f32; 4])>,
-}
-
-pub(super) struct SibRun {
-    pub(super) inst_lo: u32, pub(super) inst_hi: u32, pub(super) total_glyphs: usize,
-    pub(super) merged_ranges: [[u32; 2]; 7], pub(super) end: usize, pub(super) sib_count: usize,
-    pub(super) has_marker: bool, pub(super) has_unboxed: bool, pub(super) all_kept_copy: bool,
-    pub(super) any_range_mask: u8, pub(super) own_inh_lo: usize, pub(super) own_inh_hi: usize,
 }
 
 #[cfg(debug_assertions)] #[cold] #[inline(never)]
@@ -178,19 +164,10 @@ pub(super) fn plan_shifted_replay(rt: &RuntimeCore, (i, o): (usize, usize), pinh
 }
 
 #[cold] #[inline(never)]
-pub(super) fn check_slot_and_images(rt: &mut RuntimeCore, (i, o, end): (usize, usize, usize), r: PaintRec, r_imgs: [u32; 2], plan: Option<shift::ShiftPlan>) -> bool {
+pub(super) fn check_slot_and_images(rt: &mut RuntimeCore, _span: (usize, usize, usize), r: PaintRec, r_imgs: [u32; 2], plan: Option<shift::ShiftPlan>) -> bool {
     if r.capture_slot() != 0 {
-        let k = rt.paint.keep.or_init();
-        if k.vp_changed() && !k.prev_dot_cycles.is_empty() && k.prev_dot_cycles.iter().any(|kd| kd.node >= o && kd.node < o + (end - i)) {
-            if k.track_reasons { rt.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::ClipChanged); }
-            return false;
-        }
-        let sr = k.prev_shift[o];
-        let shift_px = plan.map_or([0.0; 2], |p| [p.ddx_px, p.ddy_px]);
-        if !rt.retained_keep_can_copy(r, (i, o, end), ((sr.flags & shift::ANY_SEEN) != 0, sr.bounds, sr.cull, shift_px)) {
-            if k.track_reasons { rt.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::EffectOrLayer); }
-            return false;
-        }
+        if rt.paint.keep.or_init().track_reasons { rt.paint.keep.or_insert().bump_pass_miss_reason(PaintKeepMissReason::EffectOrLayer); }
+        return false;
     }
     if r_imgs[1] > r_imgs[0] && plan.is_none_or(|p| p.mode == shift::ShiftMode::Visible) {
         let k = rt.paint.keep.or_init();
@@ -218,41 +195,6 @@ pub(super) fn arm_debug_verify(k: &mut PaintKeep, i: usize, o: usize, end: usize
     }
 }
 
-#[cold] #[inline(never)] pub(super) fn extend_retained_siblings(rt: &mut RuntimeCore, s: &SibScan, run: &mut SibRun) {
-    let n = rt.tree.nodes.len();
-    let cap_budget_rem = rt.paint.present.as_deref().and_then(|p| p.open_capture.as_ref()).and_then(|c| {
-        c.spec.scroll.map(|_| rune_present::POSE_MAX_RETAINED_INSTANCES.saturating_sub(rt.instances.len().saturating_sub(c.inst_start)))
-    });
-    let cull_shift = s.cull_shift.as_ref();
-    while run.end < n {
-        let next = run.end;
-        let (r_next, sr_next, next_end, r_next_hi, cand, next_glyphs) = {
-            let k = rt.paint.keep.or_init();
-            let Some((r_next, sr_next, next_end, r_next_hi, cand)) = super::try_extend_keep_sibling(
-                &rt.tree.nodes, k, &rt.paint.spatial, &rt.scroll.sticky_frame, &rt.scene,
-                &rt.paint.layer_paint_order,
-                (&rt.paint.row_dy[..], &rt.paint.row_dy_exact[..], &rt.paint.row_phase_pt[..]),
-                (s.i, next, s.parent, s.slot, s.first_sticky, s.inh, run.inst_hi, s.order_pos),
-                s.flags, cull_shift, run.merged_ranges,
-            ) else { break };
-            (r_next, sr_next, next_end, r_next_hi, cand, r_next.glyphs(&k.prev_rec_extras) as usize)
-        };
-        if cap_budget_rem.is_some_and(|rem| r_next_hi.saturating_sub(run.inst_lo) as usize > rem) { break; }
-        rt.paint.keep.or_insert().recs[next].inh = s.inh;
-        if !rt.retained_keep_can_copy(r_next, (next, next, next_end), ((sr_next.flags & shift::ANY_SEEN) != 0, sr_next.bounds, sr_next.cull, [0.0, 0.0])) { break; }
-        run.has_unboxed |= (sr_next.flags & shift::HAS_UNBOXED_SHAPE) != 0;
-        if (sr_next.extra_flags & shift::HAS_OWN_INH_HANDLE) != 0 {
-            if run.own_inh_lo == usize::MAX { run.own_inh_lo = next; }
-            run.own_inh_hi = next_end;
-        }
-        (run.merged_ranges, run.inst_hi, run.total_glyphs, run.end, run.sib_count) =
-            (cand, r_next_hi, run.total_glyphs + next_glyphs, next_end, run.sib_count + 1);
-        run.has_marker |= r_next.has_marker();
-        run.all_kept_copy &= r_next.kept_copy();
-        run.any_range_mask |= r_next.range_mask;
-    }
-}
-
 #[cold] #[inline(never)] pub(super) fn copy_kept_marks(k: &PaintKeep, marks: &mut Vec<u32>, base0: usize, ilo: usize, ihi: usize, has_markers: bool) -> bool {
     marks.resize(base0, 0);
     let mhi = ihi.min(k.marks.len());
@@ -263,16 +205,6 @@ pub(super) fn arm_debug_verify(k: &mut PaintKeep, i: usize, o: usize, end: usize
         return found;
     }
     false
-}
-
-#[cold] #[inline(never)] pub(super) fn copy_retained_siblings_slices(rt: &mut RuntimeCore, i: usize, end: usize, has_unboxed: bool) {
-    let mut sib = i;
-    while sib < end {
-        let (ib, hb, r_sib) = (rt.instances.len(), rt.hit.hits.len(), rt.paint.keep.or_init().prev[sib]);
-        crate::runtime::paint::retained::keep::copy_prev_slices(rt, r_sib, ib, hb, None);
-        sib = rt.paint.keep.or_init().end[sib] as usize;
-    }
-    if has_unboxed { rt.paint.fast.or_insert().retained_unshiftable_shape = true; }
 }
 
 #[cold] #[inline(never)] pub(super) fn copy_kept_pages_and_images(k: &mut PaintKeep, text: &mut TextSystem, pages_r: [u32; 2], imgs_r: [u32; 2]) {

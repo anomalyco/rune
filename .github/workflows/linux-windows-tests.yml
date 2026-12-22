@@ -86,8 +86,8 @@ jobs:
           -p rune-zstd -p rune-dbus -p rune-unix -p rune-xkb -p rune-wayland -p rune-x11 -p rune-vk-ffi -p rune-win-com
           --features rune-window/wayland
 
-  # Linux Shard 2 is split into two target-disjoint parallel jobs (2a and 2b) covering all 40
-  # test binaries (7 `--lib` targets + 33 `[[test]]` targets declared in `crates/rune/Cargo.toml`,
+  # Linux Shard 2 is split into two target-disjoint parallel jobs (2a and 2b) covering all 39
+  # test binaries (7 `--lib` targets + 32 `[[test]]` targets declared in `crates/rune/Cargo.toml`,
   # which sets `autotests = false`), balanced across both compile/link and Mesa lavapipe execution
   # time (distinct from the Windows D3D12 WARP partition below) while keeping CARGO_BUILD_JOBS=1
   # per nextest run for 16 GB runner RAM headroom.
@@ -239,7 +239,7 @@ jobs:
             --test credentials_full_runtime --test heap_trim_custom_alloc --test host_app_input \
             --test integration --test layer_hook_unregistered --test nested_fold_stability \
             --test pixel_stability --test platform_mobile --test platform_web_math \
-            --test render_suites --test retained_layers_disabled --test runtime_input \
+            --test render_suites --test runtime_input \
             --test runtime_misc --test runtime_scroll_sel_web --test stationary_fold_paint_stability \
             --test transcript_wheel_fold_tests \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters || rc=$?
@@ -412,7 +412,7 @@ jobs:
           --features rune-a11y/windows
 
   # Windows Shard 2 is split into three target-disjoint parallel jobs (2a, 2b, and 2c) covering all
-  # 40 test binaries (7 `--lib` targets + 33 `[[test]]` targets declared in `crates/rune/Cargo.toml`,
+  # 39 test binaries (7 `--lib` targets + 32 `[[test]]` targets declared in `crates/rune/Cargo.toml`,
   # which sets `autotests = false`), balanced on combined serial compile/link plus D3D12 WARP exec
   # time from live run 50819191980 (accounting for the 7 `--lib` test-harness compile cost on 2c)
   # while keeping CARGO_BUILD_JOBS=1 per nextest run for 16 GB runner RAM headroom.
@@ -536,7 +536,7 @@ jobs:
             --config 'profile.test.package.rune-devtools.codegen-units=32' \
             -p rune \
             --test macos_harness --test pixel_stability --test platform_web_math \
-            --test render_core --test retained_layers_disabled --test runtime_commit \
+            --test render_core --test runtime_commit \
             --test runtime_paint --test shell_desktop --test stationary_fold_paint_stability \
             --test tooling_devtools --test transcript_reading_virtual_tests --test window_core \
             --features rune/speech,rune/keys-overlay,rune/test-gpu-counters,rune-gpu/test-gpu-counters

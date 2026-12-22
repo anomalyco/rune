@@ -439,7 +439,7 @@ pub mod runtime {
                 #[allow(unused_imports)]
                 use crate::runtime::paint::build::pose;
                 #[allow(unused_imports)]
-                use crate::runtime::paint::retained::keep::prev_paint_slices;
+                use crate::runtime::paint::keep::slices::prev_paint_slices;
                 #[allow(unused_imports)]
                 use crate::runtime::rect::intersect;
                 #[allow(unused_imports)]
@@ -476,8 +476,6 @@ pub mod runtime {
                     #[allow(unused_imports)]
                     use super::*;
                     #[allow(unused_imports)]
-                    pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::retained;
-                    #[allow(unused_imports)]
                     pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::*;
                     #[path = "paint/build/upload_prefix_layers_tests.rs"]
                     mod upload_prefix_layers_tests;
@@ -492,8 +490,6 @@ pub mod runtime {
                         pub use rune_runtime_paint::runtime::paint::keep::scan::upload_prefix::certify::*;
                         #[path = "paint/build/upload_prefix/certify_tests.rs"]
                         mod tests;
-                        #[path = "paint/build/upload_prefix/certify_retained_tests.rs"]
-                        mod retained_tests;
                     }
                 }
             }
@@ -628,117 +624,6 @@ pub mod runtime {
                 pub use rune_runtime_paint::runtime::paint::quads::packed::*;
                 #[path = "paint/quads/packed_tests.rs"]
                 mod emit_fast_path_tests;
-            }
-        }
-        #[doc(hidden)]
-        #[path = "."]
-        pub mod retained {
-            #[allow(unused_imports)]
-            use super::content::clip::trim_round_mask;
-            #[allow(unused_imports)]
-            use crate::present::{
-                CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
-                RetainedLayerContent, RetainedTargetBinding, TargetId, instances_bytes_eq,
-            };
-            #[allow(unused_imports)]
-            use crate::runtime::RuntimeCore;
-            #[allow(unused_imports)]
-            use crate::runtime::rect::intersect;
-            #[allow(unused_imports)]
-            use rune_paint::{Kind, NO_CLIP};
-            #[allow(unused_imports)]
-            pub use rune_runtime_paint::runtime::paint::retained::*;
-            #[allow(unused_imports)]
-            use std::sync::Arc;
-            #[path = "paint/retained/auto_pose_tests.rs"]
-            mod auto_pose_tests;
-            #[path = "paint/retained/chrome_splice_tests.rs"]
-            mod chrome_splice_tests;
-            #[path = "paint/retained/chrome_tests.rs"]
-            mod chrome_tests;
-            #[path = "paint/retained/coverage_tests.rs"]
-            mod coverage_tests;
-            #[path = "paint/retained/keep_tests.rs"]
-            mod keep_tests;
-            #[path = "paint/retained/motion_passthrough_tests.rs"]
-            mod motion_passthrough_tests;
-            #[path = "paint/retained/pose_focus_hold_tests.rs"]
-            mod pose_focus_hold_tests;
-            #[path = "paint/retained/side_table_tests.rs"]
-            mod side_table_tests;
-            #[path = "paint/retained/scroll_fade_pose_tests.rs"]
-            mod scroll_fade_pose_tests;
-            #[path = "paint/retained/sticky_pose_tests.rs"]
-            mod sticky_pose_tests;
-            #[path = "paint/retained/timeline_pose_tests.rs"]
-            mod timeline_pose_tests;
-            #[cfg(not(target_arch = "wasm32"))]
-            #[path = "paint/retained/virtual_pose_gpu_tests.rs"]
-            mod virtual_pose_gpu_tests;
-            #[path = "paint/retained/virtual_pose_tests.rs"]
-            mod virtual_pose_tests;
-            #[path = "paint/retained/wheel_pose_tests.rs"]
-            mod wheel_pose_tests;
-            #[doc(hidden)]
-            #[path = "."]
-            pub mod fallback {
-                #[allow(unused_imports)]
-                use crate::present::{
-                    CapturedLayer, FallbackReason, LayerTraits, MAX_OVERLAY_OCCLUDERS,
-                    OpenRetainedCapture, PresentRect, intersect_instance_clip,
-                };
-                #[allow(unused_imports)]
-                use crate::runtime::RuntimeCore;
-                #[allow(unused_imports)]
-                use crate::runtime::paint::pixel_snap;
-                #[allow(unused_imports)]
-                use rune_paint::{Blend, ClipCurve, Instance, Kind, LayerSpec};
-                #[allow(unused_imports)]
-                pub use rune_runtime_paint::runtime::paint::retained::fallback::*;
-                #[doc(hidden)]
-                #[path = "."]
-                pub mod traits {
-                    #[allow(unused_imports)]
-                    use crate::present::LayerTraits;
-                    #[allow(unused_imports)]
-                    use crate::runtime::RuntimeCore;
-                    #[allow(unused_imports)]
-                    use crate::runtime::paint::retained::RetainedOpenArgs;
-                    #[allow(unused_imports)]
-                    use crate::runtime::paint::retained::virtual_window::{
-                        has_blocking_viewport_root_observer, has_non_visible_rows_observer,
-                    };
-                    #[allow(unused_imports)]
-                    use rune_motion::NodeId;
-                    #[allow(unused_imports)]
-                    pub use rune_runtime_paint::runtime::paint::retained::fallback::traits::*;
-                    #[path = "paint/retained/fallback/traits_tests.rs"]
-                    mod tests;
-                }
-            }
-            #[doc(hidden)]
-            #[path = "."]
-            pub mod wheel_pose {
-                #[allow(unused_imports)]
-                use crate::present::{
-                    ArmedPoseLayer, PoseRejectReason, PresentBridge, PropertyUpdate, RetainedLayerId,
-                };
-                #[allow(unused_imports)]
-                use crate::runtime::scroll_mode::ScrollMode;
-                #[allow(unused_imports)]
-                use crate::runtime::scroll_nudge::Nudge;
-                #[allow(unused_imports)]
-                use crate::runtime::scroll_touch::TouchScroll;
-                #[allow(unused_imports)]
-                use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
-                #[allow(unused_imports)]
-                use rune_motion::{NodeId, Vec2};
-                #[allow(unused_imports)]
-                pub use rune_runtime_paint::runtime::paint::retained::wheel_pose::*;
-                #[path = "paint/retained/wheel_pose/survival_tests.rs"]
-                mod survival_tests;
-                #[path = "paint/retained/wheel_pose/visible_slide_tests.rs"]
-                mod visible_slide_tests;
             }
         }
         #[doc(hidden)]

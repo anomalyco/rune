@@ -211,7 +211,6 @@ pub struct PaintHooks {
     #[doc(hidden)] pub fill_text_near_for: fn(&mut RuntimeCore, &Action),
     #[doc(hidden)] pub fill_text_near_node: fn(&mut RuntimeCore, usize),
     #[doc(hidden)] pub step_retired_text: fn(&mut RuntimeCore, bool) -> bool,
-    #[doc(hidden)] pub sync_scroll_observers_before_build: fn(&mut RuntimeCore, &mut dyn AppDriver, bool, bool, &mut u16, &mut Option<f64>, &mut bool) -> bool,
     #[doc(hidden)] pub push_shadow: fn(&mut Vec<Instance>, &Shadow, Color, &Caster),
     #[doc(hidden)] pub rest: fn(&mut PaintState, usize, usize, [usize; 5], usize, usize, bool, &types::TreeState),
     #[doc(hidden)] pub clear_isolated_caches: fn(&mut PaintState),
@@ -317,7 +316,6 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     fill_text_near_for: |_, _| {},
     fill_text_near_node: |_, _| {},
     step_retired_text: |_, _| false,
-    sync_scroll_observers_before_build: |_, _, _, _, _, _, _| false,
     push_shadow: |_, _, _, _| {},
     rest: |_, _, _, _, _, _, _, _| {},
     clear_isolated_caches: |_| {},
@@ -455,7 +453,6 @@ fn table() -> &'static PaintHooks {
 #[inline] #[doc(hidden)] pub fn fill_text_near_node(rt: &mut RuntimeCore, target: usize) { (table().fill_text_near_node)(rt, target) }
 #[inline] #[doc(hidden)] pub fn step_retired_text(rt: &mut RuntimeCore, quiet_skip: bool) -> bool { (table().step_retired_text)(rt, quiet_skip) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn sync_scroll_observers_before_build(rt: &mut RuntimeCore, app: &mut dyn AppDriver, completions_queued: bool, observer_snaps: bool, sources: &mut u16, waits: &mut Option<f64>, animating: &mut bool) -> bool { (table().sync_scroll_observers_before_build)(rt, app, completions_queued, observer_snaps, sources, waits, animating) }
 #[inline] #[doc(hidden)] pub fn push_shadow(out: &mut Vec<Instance>, sh: &Shadow, color: Color, cast: &Caster) { (table().push_shadow)(out, sh, color, cast) }
 #[allow(clippy::too_many_arguments)]
 fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {

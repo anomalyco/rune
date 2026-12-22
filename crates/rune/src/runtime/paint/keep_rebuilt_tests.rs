@@ -920,7 +920,7 @@ fn fractional_scale_1_8x_shifted_copy_preserves_bit_exact_drawn_width_on_resize(
     assert_paint_matches(&copy, &fresh, "1.8x horizontal shift across viewport resize");
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn retained_dot_cycle_in_overscan_wakes_on_viewport_widen() {
     use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
     use crate::{Cycle, DotCycle, DotCycleDot, ScrollSpec};

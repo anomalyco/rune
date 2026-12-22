@@ -567,7 +567,7 @@ impl super::PaintRec {
             }
             new_base
         };
-        let new_slot = if self.capture_slot() == 0 { 0 } else { super::super::retained::keep::ACTIVE_CAPTURE_SLOT };
+        let new_slot = if self.capture_slot() == 0 { 0 } else { u8::MAX };
         super::PaintRec {
             up,
             inh,
@@ -600,39 +600,6 @@ impl super::PaintRec {
         self.rebase_with_deltas(&deltas, prev_extras, cur_extras, up, inh, false)
     }
 
-    /// Subtracts retained-capture start offsets `[hits, wheel, overlay, help, drop]` from every
-    /// present hit-list range in `extras` (leaving `pages`, `images`, and `glyphs` untouched).
-    #[inline]
-    #[doc(hidden)] pub fn rebase_retained_hit_ranges(&self, extras: &mut [[u32; 2]], bases: [u32; 5]) {
-        let mut rem = self.range_mask & super::RANGE_HIT_ANY;
-        if rem == 0 { return; }
-        let mut slot = self.extra_base() as usize;
-        while rem != 0 {
-            let idx = rem.trailing_zeros() as usize;
-            let b = bases[idx];
-            let r = &mut extras[slot];
-            r[0] = r[0].saturating_sub(b);
-            r[1] = r[1].saturating_sub(b);
-            slot += 1;
-            rem &= rem - 1;
-        }
-    }
-
-    /// Clamps closing ends of `[hits, wheel, overlay, help, drop]` to the capture start on a
-    /// closing retained capture root.
-    #[inline]
-    #[doc(hidden)] pub fn clamp_retained_hit_ends(&self, extras: &mut [[u32; 2]], ends: [u32; 5]) {
-        let mut rem = self.range_mask & super::RANGE_HIT_ANY;
-        if rem == 0 { return; }
-        let mut slot = self.extra_base() as usize;
-        while rem != 0 {
-            let idx = rem.trailing_zeros() as usize;
-            let r = &mut extras[slot];
-            r[1] = r[1].min(ends[idx]);
-            slot += 1;
-            rem &= rem - 1;
-        }
-    }
 }
 
 /// Precomputed wrapping index deltas for rebasing every [`super::PaintRec`] in a kept subtree.

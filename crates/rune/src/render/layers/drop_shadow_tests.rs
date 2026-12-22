@@ -198,7 +198,7 @@ fn draw_record_reach_dedup_translate_and_visual_diff() {
     assert!(MAX_DROP_SHADOWS == 16);
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn retained_opacity_fallback_shifts_and_truncates_drop_shadow_indices() {
     let mut rt = Runtime::new(
         0.5f32,

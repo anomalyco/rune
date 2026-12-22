@@ -595,7 +595,6 @@ fn resolve_moving_to_one_cold(rt: &RuntimeCore, a: &MovingToOneArgs<'_>) -> ([f3
 fn is_ca_caret_eligible_cold(rt: &RuntimeCore, a: &CaCaretCheck<'_>) -> bool {
     if !(a.untransformed && rt.paint.spatial.cur_sid_of(a.i) == 0 && !rt.paint.is_snapshot()
         && rt.frame.live.visible() && (rt.time_scale - 1.0).abs() <= 1e-5 && rt.paint.srgb_blend
-        && !rt.paint.is_capturing_retained() && !rt.paint.has_manual_retained_layers()
         && rt.motion.flying.is_empty() && rt.motion.flights().is_empty() && !rt.subtree_exiting(a.i)
         && rt.modal_member(a.i) && !(rt.tree.has_cache && rt.paint.cache_inside_scratch.get(a.i).copied().unwrap_or(false))
         && (a.sc - 1.0).abs() <= 1e-5 && a.o.is_finite() && a.o >= 1.0 / 255.0 && a.fade == [0.0; 4])

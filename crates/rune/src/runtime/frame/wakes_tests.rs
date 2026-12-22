@@ -582,10 +582,6 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
     assert_eq!(rt.core().text.atlas.page_count(), 1);
     assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep stays clean after ScaleFactorChanged");
-    let ret_2x = rt
-        .present_layer_content(crate::present::RetainedLayerId(77))
-        .expect("retained layer re-captured at 2x");
-    assert_eq!(ret_2x.dpi_scale, 2.0);
 
     let mut fresh_2x = Runtime::new(ScaleState { zoom: 1.0 }, scale_view, (420.0, 220.0), Env::new(true, 2.0));
     fresh_2x.frame(0.0);
@@ -609,10 +605,6 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
     assert!(rt.core().text.atlas.data.is_empty() && rt.core().text.atlas.data.capacity() == 0);
     assert_eq!(rt.core().text.atlas.page_count(), 1);
     assert_eq!(rt.paint_keep_mismatches(), 0, "PaintKeep stays clean after Cx::zoom");
-    let ret_3x = rt
-        .present_layer_content(crate::present::RetainedLayerId(77))
-        .expect("retained layer re-captured at 3x");
-    assert_eq!(ret_3x.dpi_scale, 3.0);
 
     let mut fresh_3x = Runtime::new(ScaleState { zoom: 1.5 }, scale_view, (420.0, 220.0), Env::new(true, 2.0));
     fresh_3x.frame(0.0);

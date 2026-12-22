@@ -406,7 +406,7 @@ fn forty_ticks_cap_at_16_with_host_reservation_and_collapse_discards() {
     assert_eq!(full_acq.load(Ordering::Relaxed), LEASE_REPORT_CAP);
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn ring_evicts_discarded_before_submitted_and_never_evicts_newest_confirmed_or_hits_predicted() {
     let mut ring = PresentedFrameRing::new(3, 0.0, 0.25, true);
     let f1 = Arc::new(make_frame(1, 0.010, 0.0, false));

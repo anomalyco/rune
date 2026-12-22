@@ -870,7 +870,7 @@ fn native_window_and_shared_defaults_honour_app_trackpad_momentum() {
     assert!(shared_rt_on.core.trackpad_momentum());
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn trackpad_and_horizontal_scroll_prearm_passthrough_retained_scrollport() {
     use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 

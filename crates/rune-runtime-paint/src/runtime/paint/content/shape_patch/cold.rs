@@ -5,7 +5,6 @@
 #![forbid(unsafe_code)]
 
 use crate::runtime::paint::PaintSlotExt;
-use crate::runtime::paint::retained::latch::PaintStateRetainedLatchExt;
 use crate::runtime::paint::state::PaintState;
 use super::*;
 
@@ -15,7 +14,7 @@ const MAX_STAGED_SHAPE_SPARE_OPS: usize = 16_384;
 
 pub(super) struct PlanCtx {
     pub(super) mode: crate::el::PassiveShapeMode, pub(super) s: f32, pub(super) scale_bits: u32,
-    pub(super) srgb: bool, pub(super) retained_active: bool, pub(super) base_len: usize, pub(super) inst_len: usize,
+    pub(super) srgb: bool, pub(super) base_len: usize,
 }
 
 pub(super) struct PlanBufs {
@@ -98,7 +97,7 @@ pub(super) fn finish_versioned_shape_slot_cold(
         return;
     };
     let in_open_cycle = rt.paint.keep.or_init().cycles.has_open_cycle();
-    let in_retained_capture = rt.paint.is_capturing_retained();
+    let in_retained_capture = false;
     let isolate_sensitive = isolate || own_faded || layer_opacity < 1.0 || has_loop;
     let slot = match pending.filter(|p| p.node_idx == i && p.node_id == node_id) {
         Some(p) if p.abs_inst[0] >= rec_inst0 && p.abs_inst[1] >= p.abs_inst[0] => VersionedShapeSlot {
@@ -140,13 +139,6 @@ pub(super) fn prune_versioned_shape_slots(rt: &mut RuntimeCore) {
 }
 
 #[cold] #[inline(never)]
-pub(super) fn retained_base_len(paint: &PaintState, track_marks: bool) -> Option<usize> {
-    let bridge = paint.present.as_deref()?;
-    if track_marks && bridge.base_marks.as_ref().is_none_or(|m| m.len() != bridge.base_instances.len()) { return None; }
-    Some(bridge.base_instances.len())
-}
-
-#[cold] #[inline(never)]
 pub(super) fn take_plan_buffers(paint: &mut PaintState) -> PlanBufs {
     let (mut scratch, spares) = match paint.fast.get_mut() {
         Some(fast) => (std::mem::take(&mut fast.splice_scratch), std::mem::take(&mut fast.staged_shape_spares)),
@@ -154,16 +146,6 @@ pub(super) fn take_plan_buffers(paint: &mut PaintState) -> PlanBufs {
     };
     scratch.clear();
     PlanBufs { scratch, spares }
-}
-
-#[cold] #[inline(never)]
-fn resolve_retained_range(paint: &PaintState, base_start: usize, base_end: usize, old_len: usize, inst_len: usize) -> Option<(usize, usize)> {
-    let bridge = paint.present.as_deref()?;
-    if old_len == 0 { return Some((0, 0)); }
-    if !bridge.shifts.range_is_contiguous(base_start, base_end) { return None; }
-    let cs = bridge.shifts.offset_for(base_start as u32) as usize;
-    let ce = cs.saturating_add(old_len);
-    (ce <= inst_len).then_some((cs, ce))
 }
 
 #[cold] #[inline(never)]
@@ -196,17 +178,11 @@ pub(super) fn plan_dirty_shape_node(
     let base_end = rec_inst[0].checked_add(slot.rel_inst[1])? as usize;
     if base_start > base_end || base_end > rec_inst[1] as usize || rec_inst[1] as usize > ctx.base_len { return None; }
     let old_len = base_end - base_start;
-    let (abs_start, abs_end) = if ctx.retained_active {
-        resolve_retained_range(&rt.paint, base_start, base_end, old_len, ctx.inst_len)?
-    } else { (base_start, base_end) };
+    let (abs_start, abs_end) = (base_start, base_end);
     if rt.paint.spatial.cur_sid_of(i) != 0
         || rt.paint.keep.or_init().cycles.shape_conflicts_with_step_slots(i, abs_start, abs_end)
     { return None; }
-    let base_insts = if ctx.retained_active {
-        rt.paint.present.as_deref().map_or(rt.instances.as_slice(), |b| b.base_instances.as_slice())
-    } else {
-        rt.instances.as_slice()
-    };
+    let base_insts = rt.instances.as_slice();
     // Reject a lone primitive directly wrapped by `KIND_LAYER..KIND_LAYER_END` because
     // `apply_rounded_clip_to_instance` (`residual_clip_radii`) can flip `inst.fade[3]`
     // between zero and non-zero, changing `end_layer`'s `primitives == 1` fold decision.

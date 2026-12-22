@@ -731,10 +731,6 @@ name = "hold_layout"
 required-features = ["full-runtime"]
 
 [[example]]
-name = "independent_present"
-required-features = ["full-runtime"]
-
-[[example]]
 name = "interaction_cost"
 required-features = ["full-runtime"]
 
@@ -897,10 +893,6 @@ required-features = ["full-runtime"]
 [[test]]
 name = "layer_hook_unregistered"
 required-features = ["text-selection", "virtual-list"]
-
-[[test]]
-name = "retained_layers_disabled"
-required-features = ["retained-paint", "virtual-list"]
 
 [[test]]
 name = "macos_harness"

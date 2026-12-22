@@ -397,7 +397,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         } else if self.marks.capacity() > 0 {
             self.marks = Vec::new();
         }
-        self.paint.keep.or_insert().retained.swap();
     }
 
     #[cold]
@@ -405,7 +404,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn keep_reset_retry(&mut self) {
         let k = self.paint.keep.or_insert();
         k.cycles.begin(self.commit.commits);
-        k.retained.clear_cur();
         k.node_unquantized_tri = false;
         k.record_retained_retry();
         k.off_once = true;
@@ -599,16 +597,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         }
     }
 
-    #[inline(always)]
-    fn rebase_retained_dot_cycles(
-        _k: &mut PaintKeep,
-        _start_node: usize,
-        _end_node: usize,
-        _inst_start: usize,
-        _slot: u8,
-    ) {
-    }
-
     #[inline]
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>) {
         if let Some(dt) = self.paint.dot_cycle_ambient.take() {
@@ -743,19 +731,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
         None
     }
     #[inline(always)]
-    fn close_retained_capture_slide(
-        &mut self,
-        _cap: &crate::present::OpenRetainedCapture,
-    ) {
-    }
-    #[inline(always)]
-    fn apply_retained_cycle_shifts(
-        &mut self,
-        _bridge: &crate::present::PresentBridge,
-        _frame: &crate::present::PresentedFrame,
-    ) {
-    }
-    #[inline(always)]
     fn paint_cycle_tick(&mut self) -> bool {
         false
     }
@@ -811,17 +786,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     ) -> Option<crate::render::UploadPrefixProof> {
         None
     }
-    #[inline(always)]
-    fn record_active_retained_upload_sig(
-        &mut self,
-        _bridge: &crate::present::PresentBridge,
-        _frame: &crate::present::PresentedFrame,
-    ) {
-    }
-    #[inline(always)]
-    fn clear_active_retained_upload_sig(&mut self) {}
-    #[inline(always)]
-    fn record_retained_upload_prefix_baseline(&mut self) {}
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -840,7 +804,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String>;
     fn arm_dot_cycle_wake(&mut self, spec: &crate::DotCycle, wakes: bool, node_time_scale: f32, ambient_slot: Option<&mut Option<f64>>);
     fn paint_dot_cycle(&mut self, p: cycle::dot_cycle::DotCyclePaint<'_>);
-    fn rebase_retained_dot_cycles(_k: &mut PaintKeep, _start_node: usize, _end_node: usize, _inst_start: usize, _slot: u8);
     fn resolve_ca_dot_cycles(&mut self, ambient: &mut Option<f64>);
     fn resolve_ca_carets(&mut self);
     fn wants_leaf_opacity_slot(&self, _i: usize) -> bool;
@@ -867,8 +830,6 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn icon_slots_ready_impl(&self) -> bool;
     fn predict_icon_slots_impl(&mut self, _t: f64, _predicted: &mut [Instance]);
     fn sample_icon_slots_impl(&mut self, _patched: &mut Vec<u32>) -> Option<f64>;
-    fn close_retained_capture_slide(&mut self, _cap: &crate::present::OpenRetainedCapture);
-    fn apply_retained_cycle_shifts(&mut self, _bridge: &crate::present::PresentBridge, _frame: &crate::present::PresentedFrame);
     fn paint_cycle_tick(&mut self) -> bool;
     fn begin_upload_prefix_frame(&mut self);
     fn finish_upload_prefix_frame(&mut self);
@@ -879,7 +840,4 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
     fn note_upload_prefix_submitted(&mut self, _paint: u64, _proof: Option<crate::render::UploadPrefixProof>, _len: usize);
     fn restore_unchanged_upload_prefix(&mut self);
     fn upload_prefix_proof(&self, _looped: bool) -> Option<crate::render::UploadPrefixProof>;
-    fn record_active_retained_upload_sig(&mut self, _bridge: &crate::present::PresentBridge, _frame: &crate::present::PresentedFrame);
-    fn clear_active_retained_upload_sig(&mut self);
-    fn record_retained_upload_prefix_baseline(&mut self);
 }

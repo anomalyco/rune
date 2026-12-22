@@ -795,7 +795,7 @@ mod resting_app_wake_tests {
     }
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn pose_frame_gate_prepolls_nonmutating_timer_and_app_wake_and_falls_back_on_mutation() {
     use std::time::Duration;
 

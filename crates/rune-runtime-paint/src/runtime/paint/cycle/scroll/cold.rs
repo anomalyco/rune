@@ -7,7 +7,6 @@
 
 use crate::runtime::paint::PaintSlotExt;
 use crate::runtime::paint::inh::InhCold;
-use crate::runtime::paint::retained::wheel_pose::PaintRetainedWheelPoseCoreExt;
 use super::super::super::shift::SELF_LAYER;
 use super::*;
 
@@ -183,9 +182,21 @@ pub(super) fn validate_scroll_step(rt: &RuntimeCore, sl: &ScrollSlot, [ddx, ddy,
 }
 
 #[cold] #[inline(never)]
+fn earliest_scroll_hold_due(rt: &RuntimeCore, now: f64) -> Option<f64> {
+    let phased_hold_due = (rt.pointer.hover_held() && rt.tracks_hand_scroll_hover())
+        .then(|| rt.scroll.wheel_phased_hover_hold_due(now))
+        .flatten();
+    rt.scroll.scrolls.values()
+        .flat_map(|st| [st.nudge.due(), st.hand.due()])
+        .flatten()
+        .chain(phased_hold_due)
+        .min_by(f64::total_cmp)
+}
+
+#[cold] #[inline(never)]
 pub(super) fn note_hand_scroll_hover(rt: &mut RuntimeCore, node_id: NodeId) {
     rt.note_hand_scroll_frame(node_id, rt.clock);
-    let due = rt.earliest_retained_scroll_hold_due(rt.clock);
+    let due = earliest_scroll_hold_due(rt, rt.clock);
     rt.wake_for_scroll_hold(due);
 }
 

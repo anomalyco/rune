@@ -490,10 +490,7 @@ fn mark_own_inh_handle_chain(nodes: &[Node], shift: &mut [ShiftRec], idx: usize,
         }
     }
 
-    let (prev_vp, vp) = rt.paint.retained_capture_cull_px().map_or_else(
-        || if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) },
-        |cull| (cull, cull),
-    );
+    let (prev_vp, vp) = if rt.paint.spatial.cur_sid() != 0 { let c = rt.paint.spatial.active_cull_vp(k.vp); (c, c) } else { (k.prev_vp, k.vp) };
     let vp_edges = super::reclip::changed_edges(prev_vp, vp, prev_vp, vp);
     // At non-pow2 scales (e.g. 1.8x), `grid(x + w, s) * s - grid(x, s) * s` can differ by 1 ULP
     // after a translation, so fail closed on shifted copies when viewport edges change.

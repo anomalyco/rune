@@ -533,7 +533,6 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             && self.motion.flights().is_empty()
             && self.motion.flying.is_empty()
             && self.paint.paint_rank.is_none()
-            && !self.paint.has_busy_retained_layers()
             && crate::app_drag::peek_global().is_none()
             && self.paint.keep.or_init().recs_len() == self.tree.nodes.len()
             && (!self.track_marks || self.marks.len() == self.instances.len())
@@ -549,19 +548,14 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
         if !self.tree.has_versioned_shapes() || !self.loop_shape_splice_preconditions() {
             return Err("versioned shape changed");
         }
-        let retained_active = self.paint.has_active_retained_layers();
-        let base_len = if retained_active {
-            cold::retained_base_len(&self.paint, self.track_marks).ok_or("versioned shape changed")?
-        } else {
-            self.instances.len()
-        };
+        let base_len = self.instances.len();
         let _blend = crate::theme::scope(self.paint.srgb_blend);
         self.begin_versioned_shape_frame();
         let mode = self.paint.passive_shape_mode;
         let s = self.env.scale;
         let ctx = cold::PlanCtx {
             mode, s, scale_bits: s.to_bits(), srgb: self.paint.srgb_blend,
-            retained_active, base_len, inst_len: self.instances.len(),
+            base_len,
         };
         let mut bufs = cold::take_plan_buffers(&mut self.paint);
         let mut patches = Vec::with_capacity(self.tree.versioned_shape_nodes.len());

@@ -263,9 +263,6 @@ impl PaintContentTextCoreExt for RuntimeCore {
             }
             self.paint_text_carets(&leaf);
         }
-        if self.paint.is_capturing_retained() {
-            self.record_captured_text_coverage(&leaf);
-        }
         if let Some(at) = leaf.inline_image_wake {
             self.wake_clock(now).arm_image_wake(&mut self.paint, &mut self.motion, at);
         }

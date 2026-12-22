@@ -170,7 +170,6 @@ impl PaintKeepPagesCoreExt for RuntimeCore {
         k.open_starts.clear();
         k.has_lifted = false;
         k.in_lifted = false;
-        k.retained.clear_cur();
         k.clip_remap.fill(0);
         k.cold_remap.fill(0);
         k.shifted_cold_remap.fill(shift::ShiftedColdEntry::default());

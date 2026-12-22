@@ -99,7 +99,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let Some((due, _)) = self.motion.loop_wake() else { return false };
         let wall = self.now_clock();
         let keep = &self.paint.keep.or_init().cycles;
-        if !self.loop_wake_due(due, wall) || keep.mixed || keep.retained_conflict || self.paint.has_busy_retained_layers()
+        if !self.loop_wake_due(due, wall) || keep.mixed
             || !keep.icons.is_empty() || keep.generation != self.commit.commits
             // No slot, no tick: under reduced motion only an essential cycle or dot cycle has one.
             || (keep.slots.is_empty() && keep.dot_cycles.is_empty())

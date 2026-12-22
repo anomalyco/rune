@@ -192,7 +192,7 @@ fn interaction_changes_reuses_hover_hold_scratch_and_matches_known_top() {
     assert!(rt.core().pointer.hover_hold.shared_hovered.is_empty());
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn observe_pointer_falls_back_to_live_hit_when_retained_layers_are_active() {
     use crate::present::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
     use rune_motion::Vec2;

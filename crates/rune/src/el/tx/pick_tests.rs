@@ -780,7 +780,7 @@ fn read_scroll_offset_none_for_missing_unmounted_exiting_and_runs_in_close_quit(
     assert_eq!(rt_q.state.on_close.map(|p| p.offset), Some([0.0, 110.0]));
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn read_scroll_offset_does_not_block_pose_only_scrolling() {
     const BG: Color = Color { r: 0.08, g: 0.10, b: 0.14, a: 1.0 };
     const ROW_A: Color = Color { r: 0.82, g: 0.24, b: 0.28, a: 1.0 };

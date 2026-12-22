@@ -71,9 +71,6 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         }
         let allow = !self.paint.is_snapshot()
             && self.paint.paint_rank.is_none()
-            && !self.tree.has_retained_layer
-            && !self.paint.has_active_retained_layers()
-            && !self.paint.has_busy_retained_layers()
             && !self.paint.has_lifted_anchors()
             && (!retry || self.paint.spatial.retry_count < MAX_SPATIAL_RETRIES);
         let nodes_gen = self.tree.nodes_gen();
@@ -270,7 +267,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             || a.turn_index != 0 || a.has_own_turn || a.has_cover || a.has_origin_contain
             || a.loop_drawn || n.looping.is_some() || n.growth.is_some()
             || self.motion.growth_active() || !self.paint.row_dy.is_empty()
-            || self.scroll.requests.has_keeps() || self.paint.has_active_retained_layers()
+            || self.scroll.requests.has_keeps()
             || (has_edge_fade && (n.scroll_edges.fade_style.has_blur()
                 || n.scroll_edges.fade_style.below_sticky
                 || (self.tree.has_sticky && self.scroll.sticky_frame.is_ancestor(a.i))))
@@ -379,7 +376,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             && self.motion.flying.is_empty() && !self.motion.loops_active()
             && self.scene.exiting().is_empty() && !self.paint.videos_active()
             && !self.paint.shader_clocks_active() && !self.paint.animated_icons()
-            && !self.has_pull_video_surface() && !self.paint.has_active_retained_layers()
+            && !self.has_pull_video_surface()
             && !self.paint.has_lifted_anchors() && !self.paint.drawn_rect_wrote && !self.paint.scale_settling();
         let tracks_ok = !self.scene.store().running() || live_leaf::waiting_opacity_deadline(self).is_some();
         self.paint.spatial.pure_scroll_stamp = (stamp_ok && tracks_ok).then(|| SpatialPureScrollStamp {
@@ -399,7 +396,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
         if crate::app_drag::peek_global().is_some() { return false; }
         if len <= 1 || len > MAX_SPATIAL_NODES || !self.paint.spatial.is_active()
-            || self.commit.dirty || self.commit.relayout || self.paint.is_snapshot() || self.paint.has_active_retained_layers()
+            || self.commit.dirty || self.commit.relayout || self.paint.is_snapshot()
             || self.paint.has_lifted_anchors() || self.hit.has_spatial_overlay_hit || !self.frame.queue.is_empty()
             || stamp.scale.to_bits() != s.to_bits() || stamp.vp.map(f32::to_bits) != vp.map(f32::to_bits)
             || stamp.scroll_count != self.scroll.scrolls.len() || stamp.virtual_count != self.commit.virtuals.len()

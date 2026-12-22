@@ -150,14 +150,9 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
             if sink.instances.len() != before + 1 {
-                self.invalidate_retained_stationary_after(start);
                 if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
             }
-        } else if self.retained_drained_after(start) {
-            sink.instances.push(Instance::end_layer());
-            if let Some(&mark) = sink.marks.get(start) { sink.marks.push(mark); }
         } else if self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
-            self.invalidate_retained_stationary_after(start);
             if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
         }
     }
@@ -203,8 +198,6 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         if layers.is_empty()
             && !self.paint.is_snapshot()
             && self.paint.open_sfb_exempt.is_empty()
-            && !self.retained_stationary_span_active()
-            && !self.retained_capture_exits(to_parent)
         {
             return;
         }
@@ -300,7 +293,6 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 && !in_cache && !open_cache
                 && node_turn.is_none() && own_turn.is_none() && pmod.turn == 0
                 && !is_flight && layers.is_empty() && (sc - 1.0).abs() <= 1e-5
-                && self.paint.retained_capture_cull_px().is_none()
                 && let Some(cull) = self.paint.spatial.active_cull_local_rect()
             {
                 let n = self.tree.node(i);

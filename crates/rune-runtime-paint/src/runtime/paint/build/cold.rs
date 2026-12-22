@@ -501,55 +501,6 @@ impl PaintBuildColdCoreExt for RuntimeCore {
         if !self.paint.open_sfb_exempt.is_empty() {
             self.close_sfb_exempt_to_parent(to_parent);
         }
-        if self.retained_stationary_span_active()
-            && let Some(sticky_node) = self.retained_stationary_span_exiting(to_parent)
-        {
-            let mut inner_sink = layers::LayerSink {
-                nodes: &self.tree.nodes,
-                instances: &mut self.instances,
-                surfaces: &mut self.surfaces,
-                marks: &mut self.marks,
-                track_marks: self.track_marks,
-                text: &mut self.text,
-                commit_gen: self.commit.commit_gen(),
-                layers,
-                active_cache,
-                glyph_count,
-            };
-            while let Some(&(owner, start, surface_start)) = inner_sink.layers.last() {
-                if !self.tree.contains_descendant(sticky_node, owner)
-                {
-                    break;
-                }
-                inner_sink.layers.pop();
-                self.paint
-                    .close_one_layer(&mut inner_sink, start, surface_start);
-            }
-            self.close_retained_stationary_span_if_node(sticky_node);
-        }
-        if self.retained_capture_exits(to_parent) {
-            let depth = self.retained_capture_layer_depth();
-            let mut inner_sink = layers::LayerSink {
-                nodes: &self.tree.nodes,
-                instances: &mut self.instances,
-                surfaces: &mut self.surfaces,
-                marks: &mut self.marks,
-                track_marks: self.track_marks,
-                text: &mut self.text,
-                commit_gen: self.commit.commit_gen(),
-                layers,
-                active_cache,
-                glyph_count,
-            };
-            while inner_sink.layers.len() > depth {
-                let Some((_, start, surface_start)) = inner_sink.layers.pop() else {
-                    break;
-                };
-                self.paint
-                    .close_one_layer(&mut inner_sink, start, surface_start);
-            }
-            self.close_open_retained_capture();
-        }
         let mut sink = layers::LayerSink {
             nodes: &self.tree.nodes,
             instances: &mut self.instances,
@@ -612,13 +563,6 @@ pub(super) fn apply_masked_or_exact_pose_cold(rt: &RuntimeCore, i: usize, node_i
 #[cold] #[inline(never)]
 pub(super) fn try_open_spatial_promoted_cold(rt: &mut RuntimeCore, (i, is_flight, raised, s): (usize, bool, bool, f32), p: &mut rune_motion::Presented, pinh: &mut Inh, pinh_clips: &mut ([f32; 4], [f32; 4]), pcold_buf: &mut Option<InhCold>, layers: &[(usize, usize, usize)]) {
     rt.try_open_spatial_promoted_scope(i, p, pinh, pinh_clips, pcold_buf, layers, is_flight, raised, s);
-}
-
-#[cold] #[inline(never)]
-pub(super) fn prepare_retained_node_cold(rt: &mut RuntimeCore, i: usize, s: f32, pinh: &mut Inh, pcold_buf: &mut Option<InhCold>) -> Option<crate::runtime::paint::retained::BakedRetainedFallback> {
-    let baked = rt.maybe_prepare_retained_fallback_paint(i, s, pinh, pcold_buf);
-    if rt.tree.has_sticky { rt.maybe_open_retained_stationary_span(i); }
-    baked
 }
 
 #[cold] #[inline(never)]
@@ -729,11 +673,6 @@ pub(super) fn fold_unpulled_video_cold(signature: u64, surface: &rune_core::host
 }
 
 #[cold] #[inline(never)]
-pub(super) fn should_retry_paint_frame_cold(rt: &mut RuntimeCore, retained_retried: &mut bool, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>, glyph_count: &mut usize) -> bool {
-    if rt.paint.spatial.needs_retry && rt.abort_spatial_pass_for_retry(layers, active_cache) { return true; }
-    if !*retained_retried && !rt.paint.is_masked_snapshot_pass() && rt.tree.has_retained_layer && rt.maybe_retry_retained_fallback_cold(layers, active_cache, glyph_count) {
-        *retained_retried = true;
-        return true;
-    }
-    false
+pub(super) fn should_retry_paint_frame_cold(rt: &mut RuntimeCore, layers: &mut Vec<(usize, usize, usize)>, active_cache: &mut Option<ActiveCache>) -> bool {
+    rt.paint.spatial.needs_retry && rt.abort_spatial_pass_for_retry(layers, active_cache)
 }
