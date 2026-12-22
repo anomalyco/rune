@@ -563,6 +563,8 @@ fn page_vertex_slab_overflow_on_skip_fails_closed_and_retries() {
 
     run(&mut renderer, &mut atlas, &scene(2.0));
     if !renderer.layers_fx().blur_atlas.has_active() || renderer.layers_fx().blur_atlas.active_pages().len() != 1 { return; }
+    run(&mut renderer, &mut atlas, &scene(2.0));
+    assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Skip);
     let (slab_bytes, buf1, uw1) = {
         let ba = &renderer.layers_fx().blur_atlas;
         let p = &ba.active_pages()[0];
