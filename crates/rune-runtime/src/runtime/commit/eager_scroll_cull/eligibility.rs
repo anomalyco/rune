@@ -453,7 +453,6 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
                 || r.growth.is_some()
                 || r.aspect_fit.is_some()
                 || r.pixel_aspect.is_some()
-                || r.retained_layer.is_some()
                 || r.native_view.is_some())
         {
             return true;

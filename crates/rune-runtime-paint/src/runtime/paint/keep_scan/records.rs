@@ -37,7 +37,6 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
         || n.cold.get().is_some_and(|c| {
             c.material.is_some()
                 || c.native_view.is_some()
-                || c.retained_layer.is_some()
                 || c.above.is_some()
                 || c.help_open
         })

@@ -94,8 +94,6 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// Some element is a relocated `El::portal` root.
     #[doc(hidden)] pub has_portal: bool,
     #[doc(hidden)] pub has_cache: bool,
-    /// Some element carries `El::retained_layer` (independent presentation).
-    #[doc(hidden)] pub has_retained_layer: bool,
     /// Some picture sizes a side from its image's ratio (`pixel_aspect`).
     #[doc(hidden)] pub has_pixel_aspect: bool,
     #[doc(hidden)] pub has_drawn_layout: bool,
@@ -343,7 +341,6 @@ impl TreeState {
             has_above: false,
             has_portal: false,
             has_cache: false,
-            has_retained_layer: false,
             has_pixel_aspect: false,
             has_drawn_layout: false,
             has_mount: false,

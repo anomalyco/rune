@@ -431,7 +431,6 @@ fn resolve_node_id(n: &Node, path_ids: &HashMap<types::NodePath, NodeId>) -> Opt
                 || vp.virtual_items()
                 || vp.flow() != Flow::Ltr
                 || vp.growth.is_some()
-                || vp.retained_layer.is_some()
                 || vp.scroll_snap.is_some()
                 || vp.stick_bottom_stop.is_some()
             {

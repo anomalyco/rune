@@ -434,15 +434,15 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if !keep.is_recording() || recs.len() != tree.live_len() {
             return true;
         }
-        // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached/
-        // retained shrinking, and `recs` is verified non-decreasing by `inst_start` (empty
+        // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached
+        // shrinking, and `recs` is verified non-decreasing by `inst_start` (empty
         // scroll-fade-blur layers closed before a sticky child skip `unmark_after`, leaving e.g.
         // `[0, 0, 1, 0]`).
         let mono_recs = draws.len() > 2
             && keep.cur_nodes_gen == Some(self.tree.nodes_gen())
             && self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order)
             && !keep.has_lifted && !self.tree.has_raise && !self.paint.has_lifted_anchors()
-            && !self.tree.has_cache && !self.tree.has_retained_layer
+            && !self.tree.has_cache
             && self.motion.flying.is_empty()
             && recs.is_sorted_by_key(|r| r.inst_start);
         let (mut seen_layers, mut prev_layer, mut sorted_draws) = (None::<FxHashSet<u32>>, 0u32, true);

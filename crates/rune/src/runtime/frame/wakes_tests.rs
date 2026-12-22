@@ -508,9 +508,6 @@ fn scale_factor_changed_and_cx_zoom_purge_stale_masks_preserve_gpu_backing_and_k
                 crate::el()
                     .key("retained")
                     .size(200.0, 48.0)
-                    .retained_layer(crate::present::RetainedLayerSpec::new(
-                        crate::present::RetainedLayerId(77),
-                    ))
                     .child(crate::el::text("Retained label").key("retained_label")),
             )
     }

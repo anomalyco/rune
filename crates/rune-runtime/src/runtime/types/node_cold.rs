@@ -147,8 +147,6 @@ impl NodeCold {
     #[doc(hidden)] pub large_content: Option<Box<crate::el::LargeContentSpec>>,
     /// `El::data`.
     #[doc(hidden)] pub data: Vec<crate::el::data::ElData>,
-    /// Opt-in Phase 1 independently presented retained 2D layer spec (`El::retained_layer`).
-    #[doc(hidden)] pub retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
     /// `El::window_drag` / `El::no_window_drag` / `El::window_resize` region mode.
     #[doc(hidden)] pub window_drag: crate::el::WindowDrag,
     /// `El::ime_purpose` content purpose hint (default `ImePurpose::Normal`).
@@ -412,7 +410,6 @@ impl crate::cold::Empty for NodeRare {
         help_anchor: None,
         large_content: None,
         data: Vec::new(),
-        retained_layer: None,
         window_drag: crate::el::WindowDrag::None,
         ime_purpose: crate::ImePurpose::Normal,
         motion_overflow: None,
@@ -517,7 +514,6 @@ impl NodeRare {
             .saturating_add(self.help_anchor.as_ref().map_or(0, String::capacity))
             .saturating_add(self.large_content.as_deref().map_or(0, crate::el::LargeContentSpec::heap_bytes))
             .saturating_add(vec_cap_bytes(&self.data))
-            .saturating_add(opt_box_bytes(&self.retained_layer))
             .saturating_add(opt_box_bytes(&self.hover_within_overflow));
         if let Some(lp) = self.live_placeholder.as_deref() {
             bytes = bytes

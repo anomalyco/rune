@@ -192,8 +192,6 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub virtual_items: Option<Rc<dyn crate::el::items::VirtualItems>>,
     /// [`El::retained`](crate::El::retained): opt-in keyed retained reactive boundary.
     #[doc(hidden)] pub retained: Option<Rc<crate::memo::retained::RetainedSpec>>,
-    /// [`El::retained_layer`](crate::El::retained_layer): opt-in independently presented 2D layer.
-    #[doc(hidden)] pub retained_layer: Option<Box<crate::present::RetainedLayerSpec>>,
     /// The memo this element was expanded from (`El::expand_memo`) to mount virtual rows.
     #[doc(hidden)] pub expanded_memo: Option<crate::memo::BuiltRc>,
     /// Preserved public `memo` / `region` `(path, version)` identity when `El::expand_memo` runs.

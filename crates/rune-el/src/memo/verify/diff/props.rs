@@ -109,7 +109,6 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
         virtual_visible_inset,
         virtual_items,
         retained,
-        retained_layer,
         glide,
         help_icons: _,
         help_cut_target: _,
@@ -224,18 +223,6 @@ fn diff_el_rare_other(a: &ElRare, b: &ElRare, is_secure: bool) -> Option<String>
     cmp_opt_eq!(a.virtual_visible_inset, virtual_visible_inset, "virtual_visible_inset");
     cmp_opt_presence!(a.virtual_items, virtual_items, "virtual_items");
     cmp_opt_presence!(a.retained, retained, "retained");
-    let same_layer = match (&a.retained_layer, retained_layer) {
-        (Some(x), Some(y)) => x.same_bits(y),
-        (None, None) => true,
-        _ => false,
-    };
-    if !same_layer {
-        return Some(field_opt_changed(
-            "retained_layer",
-            a.retained_layer.is_some(),
-            retained_layer.is_some(),
-        ));
-    }
     cmp_opt_eq!(a.glide, glide, "glide");
     if !opt_box_eq(&a.large_content, large_content) {
         return Some(if is_secure {

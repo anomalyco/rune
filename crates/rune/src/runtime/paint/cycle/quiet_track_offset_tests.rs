@@ -1,5 +1,5 @@
 //! Regression tests for:
-//! 1. `OffsetTrackSlot` in `loop_step` at `1.25x` DPI under a stationary `Direct` retained layer
+//! 1. `OffsetTrackSlot` in `loop_step` at `1.25x` DPI beside a stationary sibling
 //!    with a distant pointer (and fail-closed fallback when the pointer is inside swept bounds).
 //! 2. Quiet ordinary `frame()` calls patching active `OpacityTrackSlot` (`Track`) and
 //!    `OffsetTrackSlot` (`LiveTween`) in place via `try_skip_quiet_loop_build` while preserving
@@ -11,7 +11,6 @@ use crate::runtime::paint::PaintSlotExt as _;
 use rune_runtime_paint::paint_ext::*;
 use std::time::Duration;
 
-use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::rewind::Rewind;
 use crate::{Beat, Color, Cx, Easing, El, Env, Live, LoopSpec, ManualClock, Runtime, Sequence, Spring, Tween, col, el, row};
 
@@ -37,9 +36,9 @@ fn attach_manual_clock<S: 'static>(rt: &mut Runtime<S>, start_s: f64) {
 }
 
 #[test]
-fn offset_track_slot_patches_at_125x_with_stationary_direct_retained_layer_and_distant_pointer() {
+fn offset_track_slot_patches_at_125x_with_stationary_sibling_and_distant_pointer() {
     fn view(x: &f32, _: &mut Cx<f32>) -> El {
-        // Place the retained layer before the moving sibling so splicing shifts `sl.inst` and `check_inst`.
+        // Place the stationary container before the moving sibling so splicing shifts `sl.inst` and `check_inst`.
         el().w_full()
             .h_full()
             .fill(BG)
@@ -47,7 +46,6 @@ fn offset_track_slot_patches_at_125x_with_stationary_direct_retained_layer_and_d
                 el().key("ret")
                     .absolute(16.0, 16.0)
                     .size(120.0, 32.0)
-                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9801)))
                     .child(el().size(40.0, 16.0).fill(CARD)),
             )
             .child(
@@ -400,7 +398,7 @@ const ONESHOT_SEQ: &[Beat] = &[
 
 #[test]
 fn repeating_opacity_sequence_matches_full_build_in_loop_step_and_quiet_frames() {
-    fn micro_grid_view(ring: &'static [[Beat; 5]; 4], fps: f32, layer_id: u64) -> El {
+    fn micro_grid_view(ring: &'static [[Beat; 5]; 4], fps: f32) -> El {
         const POS: [(f32, f32); 4] = [(0.0, 0.0), (3.75, 0.0), (3.75, 3.75), (0.0, 3.75)];
         let mut g = el().key("micro-grid").size(6.25, 6.25).pixel_snap(false);
         for (k, (x, y)) in POS.into_iter().enumerate() {
@@ -421,13 +419,12 @@ fn repeating_opacity_sequence_matches_full_build_in_loop_step_and_quiet_frames()
                 .absolute(16.0, 16.0)
                 .size(28.0, 28.0)
                 .fill(CARD)
-                .retained_layer(RetainedLayerSpec::new(RetainedLayerId(layer_id)))
                 .child(el().absolute(10.0, 10.0).size(6.25, 6.25).child(g)),
         )
     }
 
     // 1. Checked virtual-clock 30 Hz steps match OpenCode's `micro_grid` bit-for-bit.
-    fn view30(_: &(), _: &mut Cx<()>) -> El { micro_grid_view(&GRID2_RING_30, 30.0, 9802) }
+    fn view30(_: &(), _: &mut Cx<()>) -> El { micro_grid_view(&GRID2_RING_30, 30.0) }
     let dt30 = 1.0 / 30.0;
     let mut checked = Runtime::new((), view30, (120.0, 80.0), Env::new(true, 1.25));
     checked.set_system_reduced_motion(false);
@@ -452,7 +449,7 @@ fn repeating_opacity_sequence_matches_full_build_in_loop_step_and_quiet_frames()
     assert_eq!(checked_hits, 12, "every 30 Hz micro_grid tick must qualify for loop_step");
 
     // 2. Live `loop_step` and quiet ordinary `frame()` skip `build()` with bit-exact parity.
-    fn view32(_: &(), _: &mut Cx<()>) -> El { micro_grid_view(&GRID2_RING_32, 32.0, 9803) }
+    fn view32(_: &(), _: &mut Cx<()>) -> El { micro_grid_view(&GRID2_RING_32, 32.0) }
     let dt32 = 1.0 / 32.0;
     let dt64 = 1.0 / 64.0;
     let make = || {
@@ -505,7 +502,6 @@ fn quiet_and_loop_step_patch_active_p_fill_track_bit_identically() {
                 el().key("ret")
                     .absolute(8.0, 8.0)
                     .size(80.0, 24.0)
-                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9804)))
                     .child(el().size(24.0, 12.0).fill(CARD)),
             )
             .child(el().key("swatch").absolute(20.0, 48.0).size(48.0, 24.0).fill(*c))
@@ -670,7 +666,6 @@ fn p_fill_and_direct_live_fill_patch_in_place_under_rewind_with_tape_parity() {
                 el().key("ret")
                     .absolute(8.0, 8.0)
                     .size(80.0, 24.0)
-                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(9805)))
                     .child(el().size(24.0, 12.0).fill(CARD)),
             )
             .child(el().key("swatch").absolute(20.0, 48.0).size(48.0, 24.0).fill(s.color))

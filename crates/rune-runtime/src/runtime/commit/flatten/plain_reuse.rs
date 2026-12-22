@@ -220,7 +220,6 @@ pub fn is_plain_virtual_container(el: &El) -> bool {
         && r.expanded_memo.is_none()
         && r.memo_identity.is_none()
         && r.retained.is_none()
-        && r.retained_layer.is_none()
         && r.looping.is_none()
         && r.loop_times.is_none()
         && r.transition.is_none()

@@ -93,7 +93,6 @@ impl Clone for ElRare {
             virtual_visible_inset: self.virtual_visible_inset,
             virtual_items: self.virtual_items.clone(),
             retained: self.retained.clone(),
-            retained_layer: self.retained_layer.clone(),
             expanded_memo: self.expanded_memo.clone(),
             memo_identity: self.memo_identity.clone(),
             virtual_flat: self.virtual_flat,

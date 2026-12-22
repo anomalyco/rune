@@ -224,8 +224,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let caret_dirty = tree_changed || text_changed || caret_changed;
         let has_virtuals = !self.commit.virtuals.is_empty();
         let has_loops = !self.motion.loops_is_empty();
-        let has_retained = self.tree.has_retained_layer
-            || self.paint.present.as_deref().is_some_and(PresentBridge::has_active_layers);
+        let has_retained = self.paint.present.as_deref().is_some_and(PresentBridge::has_active_layers);
         let has_scale = !self.paint.drawn_scale.is_empty();
         let id_counts = &cache.id_counts;
         let eval_env = EvalEnv {

@@ -15,10 +15,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         };
         if !masked_pass {
             if retry {
-                // Only `build.rs` spatial-spill aborts and `has_retained_layer` fallback retries
-                // enter here (no glyph-atlas overflow callers); skipping implicit auto-`PoseOnly`
-                // in `auto_pose.rs` removes auto-pose retries without affecting explicit
-                // `El::retained_layer()` or spatial-spill resets.
+                // Only `build.rs` spatial-spill aborts enter here (no glyph-atlas overflow callers).
                 self.keep_reset_retry();
             } else {
                 self.begin_upload_prefix_frame();
