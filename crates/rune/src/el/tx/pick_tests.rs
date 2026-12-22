@@ -720,7 +720,7 @@ fn read_scroll_offset_none_for_missing_unmounted_exiting_and_runs_in_close_quit(
 
     // An exiting or unmounted descendant still present in tree.nodes must never resolve to its
     // surviving ancestor scroll viewport.
-    let body_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("body")).unwrap().id;
+    let body_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("body")).unwrap().id;
     rt.core_mut().scene.remove(body_id);
     assert_eq!(read_now(&mut rt, "body"), None);
     assert_eq!(read_now(&mut rt, "vp").map(|p| p.offset), Some([0.0, 80.0]));

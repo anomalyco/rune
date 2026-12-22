@@ -31,12 +31,12 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 }
 
 fn scroll_max_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.max)
 }
 
 fn scroll_max_x<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     rt.core().semantic_view().scroll_state(n.id).map_or(0.0, |s| s.x.max)
 }
 

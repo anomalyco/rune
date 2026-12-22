@@ -55,8 +55,7 @@ fn set_scroll(rt: &mut Runtime<()>, key: &str, x: Option<f64>, y: Option<f64>) {
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll node {key:?}"))
         .id;
@@ -497,7 +496,7 @@ fn pure_scroll_syncs_sticky_index_and_paint_exact_y() {
             )
     }
     let mut rt = with_spatial_nodes_enabled(true, || new_rt(view, (140.0, 100.0), 1.0));
-    let vp_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     let hdr_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     let hits0 = rt.core().paint.spatial.fast_scroll_hits;
 

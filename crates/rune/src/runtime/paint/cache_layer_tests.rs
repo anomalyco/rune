@@ -195,7 +195,7 @@ fn an_el_scale_animation_stops_asking_for_frames_when_it_lands() {
     }
     let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("box")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("box")).unwrap().id;
 
     // Spring from 0.9 to 1.0: stops asking for frames on the frame P_SCALE lands.
     rt.update(|k, _| *k = 1.0);
@@ -263,7 +263,7 @@ fn a_cached_el_scale_animation_stops_asking_for_frames_when_it_lands() {
     for (name, view) in [("self", self_cached as fn(&f32, &mut Cx<f32>) -> El), ("child", child_cached)] {
         let mut rt = Runtime::new(0.9f32, view, (64.0, 64.0), Env::new(true, 1.0));
         rt.frame(0.0);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
         rt.update(|k, _| *k = 1.0);
         let mut animating_frames = 0usize;
         let mut landed_animating = None;
@@ -359,7 +359,7 @@ fn cached_subtree_without_material_elides_inner_quads_unchanged() {
     }
     let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 1.0, system_dark: true });
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("plain-cache")).unwrap().id;
     let first_instances = rt.instances.len();
     assert!(first_instances >= 5, "initial frame paints cached children + layer markers: {first_instances}");
     let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("plain subtree must cache").signature;
@@ -391,7 +391,7 @@ fn cached_subtree_with_fallback_material_reuses_cache_and_keeps_material_list() 
     let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
     rt.paint.set_native_materials(false);
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
     let first_instances = rt.instances.len();
     let expected_materials = rt.system_materials().to_vec();
     assert_eq!(expected_materials.len(), 1);
@@ -435,7 +435,7 @@ fn elided_cached_material_tracks_ancestor_translation_scale_and_opacity() {
     let mut rt = Runtime::new((off.clone(), scale.clone(), opacity.clone()), view, (400.0, 240.0), Env { scale: 2.0, system_dark: true });
     rt.paint.set_native_materials(false);
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
     let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("cached").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
 
@@ -497,7 +497,7 @@ fn cached_material_stays_in_wayland_blur_region_when_wayland_mode_is_active() {
     let mut rt = Runtime::new(0.0_f32, view, (200.0, 120.0), Env { scale: 2.0, system_dark: true });
     // First cache as fallback-only (wayland_blur_materials off).
     rt.frame(0.0);
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
     let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("fallback caches").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
     assert!(rt.paint.wayland_material_blurs().is_empty());
@@ -584,7 +584,7 @@ fn scrolled_card_signatures(card: fn() -> El) -> (u64, u64) {
     }
     let mut rt = Runtime::new(card, view, (200.0, 200.0), Env { scale: 1.0, system_dark: true });
     for _ in 0..60 { if !rt.frame(1.0 / 60.0) { break; } }
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
     let before = rt.paint.node_caches.or_init().get(&id).expect("card caches").signature;
     rt.update(|_, tx| { tx.scroll_to_y("list", 40.0); });
     for _ in 0..120 { rt.frame(1.0 / 60.0); }
@@ -632,7 +632,7 @@ fn cached_material_clipped_out_with_shadow_is_not_listed_on_paint_or_elide_and_r
     rt.frame(0.0);
     assert!(rt.system_materials().is_empty(), "paint pass must not list clipped-out cached material");
     assert!(rt.paint.windows_material_draws().is_empty(), "paint pass must not list clipped-out cached Windows draw");
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("mat-cache")).unwrap().id;
     let sig = rt.paint.node_caches.or_init().get(&cache_id).expect("cached").signature;
     rt.text.atlas.resident_caches.insert(cache_id.0, sig);
 
@@ -682,7 +682,7 @@ fn a_held_loop_dropped_inside_a_cache_rests_in_the_cached_picture() {
     }
     fn frame(rt: &mut Runtime<S>, dt: f64) -> Option<[f32; 4]> {
         rt.frame(dt);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
         if let Some(sig) = rt.paint.node_caches.or_init().get(&id).map(|c| c.signature) {
             rt.text.atlas.resident_caches.insert(id.0, sig);
         }
@@ -894,8 +894,8 @@ fn resident_cache_commit_truncation_prunes_inner_mask_drop_shadow_and_shader_dra
     assert_eq!(rt.layer_drop_shadows().len(), 4);
     assert_eq!(rt.element_shaders().len(), 4);
 
-    let cache_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
-    let empty_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("empty-cache")).unwrap().id;
+    let cache_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+    let empty_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("empty-cache")).unwrap().id;
     assert!(!rt.paint.node_caches.or_init().contains_key(&empty_id));
     let sig = {
         let entry = rt.paint.node_caches.or_insert().get_mut(&cache_id).expect("cache entry");

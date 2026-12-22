@@ -336,8 +336,8 @@ fn quiet_poll_patches_opacity_and_offset_tracks_in_place_and_fails_closed_when_u
     mix.core_mut().frame.test_clock_mut().expect("manual test clock attached").seek(1.0 + DT);
     mix.frame(DT);
     {
-        let op_id = mix.tree.nodes.iter().find(|n| n.named("op")).expect("op node").id;
-        let off_id = mix.tree.nodes.iter().find(|n| n.named("off")).expect("off node").id;
+        let op_id = mix.tree.iter_nodes().find(|n| n.named("op")).expect("op node").id;
+        let off_id = mix.tree.iter_nodes().find(|n| n.named("off")).expect("off node").id;
         let store = mix.scene.store();
         assert!(store.running() && store.waiting_until().is_none(), "moving opacity hides delay from waiting_until");
         assert!(store.is_moving(op_id, rune_motion::prop::OPACITY), "opacity track must be moving");

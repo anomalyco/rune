@@ -119,17 +119,17 @@ fn assert_nodes_bit_exact(
     let a_core = rt_bounded.core();
     let b_core = rt_ref.core();
     assert_eq!(a_core.tree.live_len(), b_core.tree.live_len(), "{label}: node count");
-    for (i, (a, b)) in a_core.tree.nodes.iter().zip(b_core.tree.nodes.iter()).enumerate() {
+    for (i, ((ai, a), (bi, b))) in a_core.tree.iter_slot_nodes().zip(b_core.tree.iter_slot_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path {i}");
         assert_eq!(
-            { let l = a_core.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-            { let l = b_core.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = a_core.node_local(ai); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = b_core.node_local(bi); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
             "{label}: local {i} ({:?})",
             a.path.as_str(),
         );
         assert_eq!(
-            a_core.node_target(i).map(f32::to_bits),
-            b_core.node_target(i).map(f32::to_bits),
+            a_core.node_target(ai).map(f32::to_bits),
+            b_core.node_target(bi).map(f32::to_bits),
             "{label}: target {i} ({:?})",
             a.path.as_str(),
         );

@@ -7,8 +7,7 @@ use crate::{Cx, El, Env, Key, KeyEvent, Mods, RetainedRegion, Runtime, TextEdit,
 
 fn editor_node_text<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a String {
     &rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("input node mounted")
         .input
@@ -756,7 +755,7 @@ fn retained_sibling_view(s: &RetainedSiblingState, _: &mut Cx<RetainedSiblingSta
 }
 
 fn editor_layout_addr<S>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .and_then(|n| n.text_layout()).expect("editor layout present").address()
 }
 

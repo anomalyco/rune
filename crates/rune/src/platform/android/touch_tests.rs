@@ -133,7 +133,7 @@ fn android_touch_pipeline_drives_tap_batched_fling_and_400ms_long_press() {
     assert_eq!(rt.state.taps, 1, "lifting after long-press must not also tap");
 
     // 4. Batched ACTION_MOVE historical samples scroll under the finger and fling after lift.
-    let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     feed(&mut rt, ACTION_DOWN, 0, 0, 180.0 * scale, 300.0 * scale, 2_000);
     for i in 1..=5 {
         let y = (300.0 - 24.0 * i as f32) * scale;

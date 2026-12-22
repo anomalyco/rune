@@ -279,7 +279,7 @@ fn hover_within_inert_disabled_pass_below_and_unhit_ancestor_parity() {
 
     // Drop `ghost_parent` from live `hit.hits` while keeping `ghost_child` live: the ancestor
     // walk must filter `ghost_parent` out identically to the full live-hit scan.
-    let gp_id = rt.core().tree.nodes.iter().find(|n| n.path.ends_with("ghost_parent")).unwrap().id;
+    let gp_id = rt.core().tree.iter_nodes().find(|n| n.path.ends_with("ghost_parent")).unwrap().id;
     rt.core_mut().hit.hits.retain(|&(id, _)| id != gp_id);
     rt.core_mut().hit.invalidate_grids();
 

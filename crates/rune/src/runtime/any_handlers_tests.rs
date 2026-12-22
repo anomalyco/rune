@@ -288,7 +288,7 @@ fn on_layout_any_commits_when_not_live_only_and_records_debug_caller_site() {
 
     #[cfg(debug_assertions)]
     {
-        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("box")).unwrap();
+        let node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("box")).unwrap();
         let site = node.handlers.get().and_then(|h| h.sites.layout);
         assert!(site.is_some(), "on_layout_any must record debug caller site like on_layout_tx");
         assert!(site.unwrap().file().ends_with("any_handlers_tests.rs"));
@@ -767,7 +767,7 @@ fn on_wheel_any_declines_to_native_scroll_and_momentum_or_consumes_and_bubbles()
 
     // 1. Declining on_wheel_any observes horizontal wheel, bubbles to outer on_wheel, and lets
     //    native horizontal scrolling + momentum run when outer also declines.
-    let strip_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    let strip_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
     rt.wheel_event(WheelEvent::new(-30.0, 0.0).at(50.0, 40.0).phase(GesturePhase::Began).precise(true));
     rt.frame(1.0 / 60.0);
     rt.wheel_event(WheelEvent::new(-25.0, 0.0).at(50.0, 40.0).phase(GesturePhase::Moved).precise(true));

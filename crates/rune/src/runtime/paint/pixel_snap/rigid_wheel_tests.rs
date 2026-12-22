@@ -332,7 +332,7 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         rt.pointer_move(100.0, 100.0);
         assert!(!rt.frame(1.0 / 60.0));
 
-        let board_id = rt.tree.nodes.iter().find(|n| n.named("board")).unwrap().id;
+        let board_id = rt.tree.iter_nodes().find(|n| n.named("board")).unwrap().id;
 
         // Glide X to a half-pixel landing (41 pt @ 1.5x = 61.5 px) and advance until X enters
         // RIGID_SETTLE.
@@ -432,7 +432,7 @@ fn interrupt_scroll_coast_with_trackpad_momentum_off_only_snaps_interrupted_axis
         rt.pointer_move(100.0, 100.0);
         assert!(!rt.frame(1.0 / 60.0));
 
-        let board_id = rt.tree.nodes.iter().find(|n| n.named("board")).unwrap().id;
+        let board_id = rt.tree.iter_nodes().find(|n| n.named("board")).unwrap().id;
 
         // Glide Y to a half-pixel landing (41 pt @ 1.5x = 61.5 px) and advance until Y enters
         // RIGID_SETTLE.
@@ -562,8 +562,8 @@ fn wheel_glide_false_growth_virtual_rows_keeps_hot_with_zero_phantom_rigid_glide
             }
         }
 
-        let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
-        let list_id = rt.tree.nodes.iter().find(|n| n.named("vlist")).unwrap().id;
+        let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
+        let list_id = rt.tree.iter_nodes().find(|n| n.named("vlist")).unwrap().id;
 
         // Frame 0..1: fractional `-400.0 / 3.0` pt notches (-133.333... px at 1x) must land
         // immediately at `RigidPhase::Rest` on both the scroll viewport and its `.growth()` child.

@@ -112,7 +112,7 @@ fn nested_scroll_edge_fade_keeps_partial_ramp_while_inner_wheel_mask_is_rejected
 
         // Scroll by partial hidden extent (`hidden = 3.0 pt` for pad=20, `hidden = 9.0 pt` for pad=6).
         let hidden = if pad >= 12.0 { 3.0 } else { 9.0 };
-        let scroll_id = rt.tree.nodes.iter().find(|n| n.named("inner-scroll")).unwrap().id;
+        let scroll_id = rt.tree.iter_nodes().find(|n| n.named("inner-scroll")).unwrap().id;
         {
             let st = rt.scroll.scrolls.get_mut(&scroll_id).unwrap();
             st.offset = hidden;

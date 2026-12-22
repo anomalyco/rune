@@ -274,7 +274,7 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
                 rt.set_renderer_kind(kind);
                 rt.frame(0.0);
 
-                let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+                let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
                 rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = scroll_offset;
                 rt.frame(1.0 / 60.0);
 
@@ -340,7 +340,7 @@ fn co_located_mixed_bottom_fade_on_scrollport_stays_unisolated_and_preserves_fad
         Env::new(true, scale),
     );
     rt_inset.frame(0.0);
-    let scroll_id = rt_inset.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let scroll_id = rt_inset.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
     rt_inset.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 80.0;
     rt_inset.frame(1.0 / 60.0);
     let sample = eval_white_rect_stack(&rt_inset.instances, 150.0, 125.0);

@@ -8,7 +8,7 @@ use crate::{
 };
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key}"))
         .id;
     let st = &rt.scroll.scrolls[&id];
@@ -513,7 +513,7 @@ fn non_finite_wheel_inputs_and_bounds_are_ignored_and_sanitized() {
     // Lock a gliding wheel_notch run and verify corrupted bounds never panic or leak NaN.
     let mut rt_n = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt_n.frame(0.0);
-    let id_n = rt_n.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+    let id_n = rt_n.tree.iter_nodes().find(|n| n.named("vp")).expect("vp").id;
     assert!(rt_n.core().wheel_glides());
     rt_n.core_mut().wheel_notch(50.0, 50.0, -20.0, Mods::default(), false, WheelStart::Unknown);
     for bad_max in [-5.0, f64::NAN, f64::INFINITY] {
@@ -557,7 +557,7 @@ fn fling_rejects_non_finite_coords_and_sanitizes_velocity() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+    let id = rt.tree.iter_nodes().find(|n| n.named("vp")).expect("vp").id;
 
     for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         rt.fling(bad, 50.0, -500.0);

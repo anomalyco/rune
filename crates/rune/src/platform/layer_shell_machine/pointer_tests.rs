@@ -241,7 +241,7 @@ fn layer_shell_apply_wheel_line_scales_detents_and_keeps_touchpad_points() {
     rt.frame(0.0);
     rt.pointer_move(100.0, 100.0);
     let offset = |rt: &crate::Runtime<()>| {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
         let st = rt.core().semantic_view().scroll_state(id).unwrap();
         (st.offset, st.x.offset)
     };
@@ -462,7 +462,7 @@ fn shift_keeps_finger_and_continuous_scrolls_vertical_and_turns_wheel_notches() 
         wheel_core(rt.core_mut(), w);
     }
     rt.frame(1.0 / 60.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     let st = rt.core().semantic_view().scroll_state(id).unwrap();
     if crate::runtime::SHIFT_TURNS_WHEEL {
         assert_eq!((st.offset, st.x.offset), (0.0, 24.0));

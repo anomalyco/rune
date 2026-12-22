@@ -376,7 +376,7 @@ fn touch_slop_and_scroll_pan_stay_unchanged_and_sub_slop_does_not_edge_scroll() 
 
     let mut rt = Runtime::new(ScrollState::default(), view, (200.0, 120.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // 1. Touch on click_slop(1.0) still keeps 8 pt Euclidean TOUCH_SLOP: 6 pt wobble still taps.
     rt.touch(1, TouchPhase::Started, 50.0, 18.0, 0.0);

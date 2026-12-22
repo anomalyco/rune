@@ -34,8 +34,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("scroll viewport node")
         .id;
@@ -46,8 +45,7 @@ fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
 fn scroll_x_of<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .expect("scroll viewport node")
         .id;
@@ -794,7 +792,7 @@ fn drag_edge_scroll_by_ignores_zero_or_non_finite_delta_and_clamps_bad_bounds() 
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+    let id = rt.tree.iter_nodes().find(|n| n.named("vp")).expect("vp").id;
     let st = rt.scroll.scrolls.get_mut(&id).expect("state");
     st.offset = 50.0;
     st.x.offset = 30.0;

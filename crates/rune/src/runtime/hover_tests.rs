@@ -70,7 +70,7 @@ fn inherited_hover_curves_leave_descendants_visuals_shared() {
     rt.frame(0.0);
     rt.update(|s, _| s.rows += 1);
     rt.frame(1.0 / 120.0);
-    let rows: Vec<_> = rt.tree.nodes.iter().filter(|n| n.path.rsplit('/').next().is_some_and(|k| k.starts_with("row-"))).collect();
+    let rows: Vec<_> = rt.tree.iter_nodes().filter(|n| n.path.rsplit('/').next().is_some_and(|k| k.starts_with("row-"))).collect();
     assert_eq!(rows.len(), 4);
     for n in rows {
         assert!(n.hover_motion(&rt.tree.tables).is_some(), "{} goes by its group's curves", n.path);
@@ -94,7 +94,7 @@ fn a_hover_alone_child_keeps_the_row_around_it_unlit() {
     }
     let mut rt = Runtime::new(S, view, (240.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = |rt: &Runtime<S>, key: &str| rt.tree.nodes.iter().find(|n| n.path.rsplit('/').next() == Some(key)).map(|n| n.id).unwrap();
+    let id = |rt: &Runtime<S>, key: &str| rt.tree.iter_nodes().find(|n| n.path.rsplit('/').next() == Some(key)).map(|n| n.id).unwrap();
     let lit = |rt: &Runtime<S>, key: &str| rt.scene.store().target(id(rt, key), P_HOVER).unwrap_or(0.0);
     let commits = rt.stats.commits;
 
@@ -190,7 +190,7 @@ fn overhanging_child_keeps_its_hover_group_lit_and_blocks_row_underneath() {
         col().w_full().h_full().child(row(0)).child(row(1))
     }
     let lit = |rt: &Runtime<S>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         rt.scene.store().target(id, P_HOVER).unwrap_or(0.0)
     };
     let alpha = |rt: &Runtime<S>, key: &str| {
@@ -257,7 +257,7 @@ fn covering_interactive_sibling_blocks_hover_while_interactive_ancestor_allows_h
     let mut rt = Runtime::new(S, view, (300.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let lit = |rt: &Runtime<S>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         rt.scene.store().target(id, P_HOVER).unwrap_or(0.0)
     };
 
@@ -301,7 +301,7 @@ fn hover_passes_below_a_layer_that_asks_for_it_while_the_layer_keeps_its_press()
             .child(menu)
     }
     let lit = |rt: &Runtime<S>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         rt.scene.store().target(id, P_HOVER).unwrap_or(0.0)
     };
     let alpha = |rt: &Runtime<S>, key: &str| {
@@ -361,7 +361,7 @@ fn press_motion_drives_press_and_press_scale_tracks_with_defaults_and_reduced_mo
         col().size(200.0, 100.0).child(btn)
     }
 
-    let id = |rt: &Runtime<Mode>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+    let id = |rt: &Runtime<Mode>| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
     let press_v = |rt: &Runtime<Mode>| rt.scene.get(id(rt), P_PRESS).unwrap_or(0.0);
     let scale_v = |rt: &Runtime<Mode>| rt.scene.get(id(rt), P_PRESS_SCALE).unwrap_or(1.0);
 
@@ -471,7 +471,7 @@ fn press_motion_change_on_memo_root_is_not_reused_as_stale() {
     rt.frame(0.0);
     rt.update(|inst, _| *inst = true);
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
     rt.pointer_move(50.0, 20.0);
     rt.pointer_down(50.0, 20.0);
     rt.frame(1.0 / 120.0);
@@ -536,7 +536,7 @@ fn hit_only_cover_blocks_on_hover_and_focus_highlight_until_removed_or_pass_thro
         root
     }
     let lit = |rt: &Runtime<S>, key: &str| {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         rt.scene.store().target(id, P_HOVER).unwrap_or(0.0)
     };
     let focus_key = |rt: &Runtime<S>| {
@@ -673,7 +673,7 @@ fn hover_and_press_replacements_drive_tracks_groups_motion_and_memo_without_comm
     let mut rt = Runtime::new(S { variant: 0, inert: false }, view, (200.0, 100.0), Env::new(true, 1.0));
     rt.check_live_only(false);
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
     let commits = rt.stats.commits;
 
     // Hover activates P_HOVER and descendant group_opacity with zero commits.
@@ -704,7 +704,7 @@ fn hover_and_press_replacements_drive_tracks_groups_motion_and_memo_without_comm
     // Memo equality: changing replacement colours on a memo root updates the node's visual fields.
     rt.update(|s, _| s.variant = 1);
     rt.frame(0.0);
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap();
     assert_eq!(n.vis.hover_fill, Some(Color::BLACK));
     assert_eq!(n.vis.press_fill, Some(Color::BLACK.alpha(0.5)));
     assert_eq!(n.vis.hover_border, Some(Color::BLACK));
@@ -768,7 +768,7 @@ fn token_hover_and_press_motion_respect_explicit_within_and_memo_reuse() {
     let (x, y) = rt.find("tok-only").unwrap();
     rt.pointer_move(x, y);
     rt.frame(0.2);
-    let tok_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tok-only")).unwrap().id;
+    let tok_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("tok-only")).unwrap().id;
     let mid = rt.scene.get(tok_id, P_HOVER).unwrap_or(0.0);
     assert!((mid - 0.5).abs() < 0.08, "token_hover_motion drives 0.4 s linear enter: got {mid}");
 
@@ -776,7 +776,7 @@ fn token_hover_and_press_motion_respect_explicit_within_and_memo_reuse() {
     let (wx, wy) = rt.find("within-btn").unwrap();
     rt.pointer_move(wx, wy);
     rt.frame(1.0 / 120.0);
-    let wid = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("within-btn")).unwrap().id;
+    let wid = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("within-btn")).unwrap().id;
     assert_eq!(rt.scene.get(wid, P_HOVER).unwrap_or(0.0), 1.0, "hover_motion_within beats token_hover_motion");
 
     // Flipping the memoized child from token_hover_motion(slow) to explicit hover_motion(slow)
@@ -877,8 +877,8 @@ fn dropping_hover_group_and_press_capabilities_resets_tracks_and_unpins_active_t
     rt.pointer_down(tx, ty);
     rt.frame(1.0 / 60.0);
 
-    let tab_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("tab")).unwrap().id;
-    let badge_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
+    let tab_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("tab")).unwrap().id;
+    let badge_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
     assert_eq!(rt.scene.get(tab_id, P_HOVER), Some(1.0));
     assert_eq!(rt.scene.get(badge_id, P_GROUP_LIT), Some(1.0));
     assert_eq!(rt.scene.get(tab_id, P_PRESS), Some(1.0));
@@ -908,7 +908,7 @@ fn dropping_hover_group_and_press_capabilities_resets_tracks_and_unpins_active_t
     let (ex, ey) = rt.find("exiting-btn").unwrap();
     rt.pointer_move(ex, ey);
     rt.frame(1.0 / 60.0);
-    let exit_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("exiting-btn")).unwrap().id;
+    let exit_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("exiting-btn")).unwrap().id;
     assert_eq!(rt.scene.get(exit_id, P_HOVER), Some(1.0));
     rt.update(|s, _| s.show_exit = false);
     rt.frame(1.0 / 60.0);
@@ -937,7 +937,7 @@ fn apply_hovered_skips_action_hover_without_handler_and_queues_when_present() {
     assert!(rt.frame.queue.is_empty(), "plain target without on_hover must not queue Action::Hover");
     assert!(rt.pointer.hovered.as_deref().is_some_and(|p| p.ends_with("plain")));
     rt.frame(1.0 / 60.0);
-    let plain_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().id;
+    let plain_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("plain")).unwrap().id;
     assert_eq!(rt.scene.store().target(plain_id, P_HOVER), Some(1.0), "P_HOVER still updates without Action::Hover");
 
     let (hx, hy) = rt.find("with-hover").unwrap();
@@ -982,7 +982,7 @@ fn hover_change_and_hover_focus_suppress_reveal_selected_scroll() {
     assert_eq!(rt.state.selected, Some(80));
     assert!(rt.find("r80").is_none(), "HoverChange(_, true) must suppress reveal_selected auto-scroll");
 
-    let r1_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("r1")).unwrap().path.clone();
+    let r1_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("r1")).unwrap().path.clone();
     rt.frame.queue.push(Action::HoverFocus(Some(r1_path)));
     rt.update(|s, _| s.selected = Some(85));
     settle(&mut rt);
@@ -992,4 +992,3 @@ fn hover_change_and_hover_focus_suppress_reveal_selected_scroll() {
     settle(&mut rt);
     assert!(rt.find("r90").is_some(), "non-hover selection change still reveals selected row");
 }
-

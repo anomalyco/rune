@@ -592,8 +592,8 @@ fn tx_press_clicks_counts_consecutive_pointer_presses_and_zeroes_non_pointer_han
     rt.key(crate::KeyEvent { key: crate::Key::ContextMenu, mods: crate::Mods::default() });
     rt.frame(0.0);
 
-    let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
-    let doc_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
+    let btn_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
+    let doc_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
     rt.core_mut().queue_a11y_press(btn_path.to_string());
     rt.core_mut().queue_a11y_link(doc_path.to_string(), 0);
     assert!(rt.accessibility_action("sec", rune_a11y::Action::ShowContextMenu, None));

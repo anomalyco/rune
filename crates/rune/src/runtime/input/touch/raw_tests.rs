@@ -299,7 +299,7 @@ fn bubbling_and_declined_fallthrough_to_press_drag_scroll_and_pinch() {
     }
     let mut rts = Runtime::new(Sc::default(), sc_view, (200.0, 200.0), Env::new(true, 1.0));
     rts.frame(0.0);
-    let list_id = rts.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list_id = rts.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rts.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);
     rts.frame(1.0 / 60.0);
     assert!(rts.touching(), "declined finger stays touching via TouchState");

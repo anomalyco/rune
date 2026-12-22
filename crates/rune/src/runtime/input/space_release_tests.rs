@@ -60,7 +60,7 @@ fn space_ev() -> KeyEvent {
 }
 
 fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id
 }
 
 #[test]

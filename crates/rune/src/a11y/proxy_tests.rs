@@ -517,7 +517,7 @@ fn a11y_selected_sets_selected_on_selectable_roles_and_buttons_without_focus_gro
     assert_eq!(mirror.by_key("heading").unwrap().1.is_selected(), None);
 
     // Does not mutate focus.selected on runtime nodes.
-    let btn_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap();
+    let btn_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap();
     assert!(!btn_node.focus.selected);
 
     rt.update(|sel, _| *sel = false);
@@ -810,7 +810,7 @@ fn a11y_actions_delegates_explicit_set_keeps_custom_actions_and_expires_stale() 
     assert!(!rt.a11y_action(&click));
     let nid = super::tree::split_id(stale_id).0;
     let (core, mut app) = rt.split_mut();
-    let path = core.tree.nodes.iter().find(|n| n.id == nid).unwrap().path.clone();
+    let path = core.tree.iter_nodes().find(|n| n.id == nid).unwrap().path.clone();
     assert!(!core.run_a11y(
         &mut app,
         path.to_string(),

@@ -115,7 +115,7 @@ fn modal_open_keeps_unchanged_background_and_modal_subtrees_and_invalidates_hits
         )
     };
     let node_id = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let idx_of = |rt: &Runtime<State>, k: &str| {
         rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
@@ -326,7 +326,7 @@ fn modal_transitions_backdrop_blur_move_and_nested_stay_exact() {
         assert_copy_matches_fresh(copy, fresh, label);
     };
     let node_id = |rt: &Runtime<S>, k: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
 
     // Baseline closed frame.
@@ -558,4 +558,3 @@ fn modal_open_keeps_non_modal_reading_background_and_invalidates_dot_cycle_and_n
     assert!(rt_copy.core().hit.hits.iter().any(|(id, _)| *id == btn_id), "bg-btn hit restored on close");
     assert_eq!(rt_copy.native_views().len(), 1, "bg-nv restored on close");
 }
-

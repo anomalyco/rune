@@ -559,7 +559,7 @@ fn handlerless_explicit_cursor_child_overrides_hit_target_without_intercepting_i
     let picked = rt.element_at_with(10.0, 20.0, Pick::default().interactive(true));
     assert_eq!(picked.as_ref().and_then(|p| p.key()), Some("row"));
     assert!(rt.core().pointer.hovered.as_deref().is_some_and(|p| p.ends_with("row")));
-    let grip_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("grip")).map(|n| n.id);
+    let grip_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("grip")).map(|n| n.id);
     assert!(grip_id.is_some_and(|id| rt.core().hit.hits().iter().all(|&(hid, _)| hid != id)));
 
     rt.pointer_down(10.0, 20.0);

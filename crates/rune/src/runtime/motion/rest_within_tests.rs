@@ -34,7 +34,7 @@ fn strip_view(s: &StripApp, cx: &mut Cx<StripApp>) -> El {
 }
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id
+    rt.tree.iter_nodes().find(|n| n.named(key)).unwrap().id
 }
 
 fn measure_page_slide(scale: f32, mode: Mode) -> (usize, Vec<f32>, Vec2, Vec2) {

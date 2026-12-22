@@ -10,7 +10,7 @@ use crate::{Cx, El, Env, Live, Runtime, Spring};
 const DT: f64 = 1.0 / 60.0;
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id
+    rt.tree.iter_nodes().find(|n| n.named(key)).expect("node present").id
 }
 
 fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {

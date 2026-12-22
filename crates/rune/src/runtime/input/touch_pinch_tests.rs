@@ -87,7 +87,7 @@ fn chart_rig(s: ChartState) -> Runtime<ChartState> {
 }
 
 fn list_offset(rt: &Runtime<ChartState>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -322,7 +322,7 @@ fn pinch_cancels_pending_press_hold_timer_active_drag_and_touch_pan_without_clic
     }
     let mut rt3 = Runtime::new(ScrollChart::default(), scroll_chart_view, (400.0, 400.0), Env::new(true, 1.0));
     rt3.frame(0.0);
-    let list_id = rt3.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list_id = rt3.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     // Start a fast upward pan with finger 1.
     rt3.touch(1, TouchPhase::Started, 150.0, 300.0, 0.0);
     for i in 1..=5 {

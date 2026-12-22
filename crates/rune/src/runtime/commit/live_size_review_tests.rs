@@ -88,7 +88,7 @@ fn cached_subtree_invalidates_on_live_width_and_still_elides_on_live_offset() {
     rt_c.frame(0.0);
     rt_u.frame(0.0);
     // Simulate GPU renderer marking the freshly rasterized `card` cache resident.
-    let card_id = rt_c.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
+    let card_id = rt_c.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
     let mark_resident = |rt: &mut Runtime<S>| {
         if let Some(entry) = rt.core().paint.node_caches.or_init().get(&card_id) {
             let sig = entry.signature;
@@ -232,7 +232,7 @@ fn live_width_from_on_scroll_offset_applies_same_frame_and_node_id_keying_is_saf
 
     // Queue a patch addressed to `indicator`'s NodeId, reorder indices by inserting `extra` before
     // `indicator`, and verify `extra` keeps its own width (40.0) while `indicator` receives the patch.
-    let ind_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("indicator")).unwrap().id;
+    let ind_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("indicator")).unwrap().id;
     rt.core_mut().frame.live_size_patches.push(super::LiveSizePatch { id: ind_id, is_height: false, value: 185.0 });
     // `rest()` must not discard unapplied patches.
     rt.core_mut().frame.rest();
@@ -374,8 +374,7 @@ fn layout_size_reader_updates_after_live_width_and_smoothed_virtual_rows_remount
     let readout = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("readout"))
         .and_then(|n| n.text_spec())
         .map(|t| t.content.clone());

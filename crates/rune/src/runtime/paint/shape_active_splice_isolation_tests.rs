@@ -103,8 +103,7 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
     let sb_a = rt_a
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -112,8 +111,7 @@ fn two_windows_sharing_cloned_shape_builder_both_paint_shared_update() {
     let sb_b = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -229,8 +227,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     let sb_a = rt_a
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -238,8 +235,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     let sb_b = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -258,8 +254,7 @@ fn two_windows_sharing_cloned_shape_builder_non_recording_pass_still_repaints_wi
     let (shared_id_b, shared_epoch_b) = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared"))
         .map(|n| (n.id, n.epoch))
         .expect("Window B shared node");
@@ -429,8 +424,7 @@ fn two_cloned_nodes_sharing_shape_builder_in_one_window_survive_mid_paint_bump()
     let (id1, epoch1, sb1) = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("clone-1"))
         .map(|n| {
             let sb = Rc::clone(
@@ -446,8 +440,7 @@ fn two_cloned_nodes_sharing_shape_builder_in_one_window_survive_mid_paint_bump()
     let (id2, epoch2, sb2) = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("clone-2"))
         .map(|n| {
             let sb = Rc::clone(
@@ -554,8 +547,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     let sb_a = rt_a
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared-passive"))
         .and_then(|n| n.vis.cold.get())
         .and_then(|vc| vc.shape_builder.as_ref())
@@ -563,8 +555,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     let (id_b, epoch_b, sb_b) = rt_b
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared-passive"))
         .map(|n| {
             let sb = n
@@ -592,7 +583,7 @@ fn passive_hold_with_missing_local_painted_rev_does_not_inherit_other_window_rev
     RuntimeCore::with_passive_shape_mode_in(&mut rt_b, Runtime::core_mut, PassiveShapeMode::Hold, |r| {
         assert!(!r.frame(1.0 / 60.0));
     });
-    let epoch_b = rt_b.core().tree.nodes.iter().find(|n| n.id == id_b).expect("rebuilt Window B passive node").epoch;
+    let epoch_b = rt_b.core().tree.iter_nodes().find(|n| n.id == id_b).expect("rebuilt Window B passive node").epoch;
     assert_eq!(
         rt_b.core().shape_painted_rev(id_b, epoch_b),
         None,

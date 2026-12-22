@@ -128,7 +128,7 @@ fn interaction_stamp_skips_static_animation_and_updates_on_move_or_unkeyed_hover
     );
     let _ = rt.core().hover_snapshot();
     let geom_before_slide = rt.core().tree.hit_geom_gen;
-    let unkeyed_id = rt.core().tree.nodes.iter().find(|n| n.key.is_none() && n.vis.tracks_hover_paint()).unwrap().id;
+    let unkeyed_id = rt.core().tree.iter_nodes().find(|n| n.key.is_none() && n.vis.tracks_hover_paint()).unwrap().id;
     assert_eq!(rt.core().scene.store().target(unkeyed_id, P_HOVER).unwrap_or(0.0), 0.0);
 
     rt.state.unkeyed_offset.set([-25.0, 0.0]);
@@ -224,7 +224,7 @@ fn steady_text_rows_keep_hit_and_drag_gens_flat_and_bump_hit_gen_on_change() {
 
     // Scrolling deep into the unshaped waiting lines changes `text_rows` and runs a real lazy fill,
     // advancing `text_fill_gen` and `hit_geom_gen` while leaving titlebar `drag_hit_gen` steady.
-    let doc_scroll_id = rt.core().tree.nodes.iter().find(|n| n.named("doc-scroll")).unwrap().id;
+    let doc_scroll_id = rt.core().tree.iter_nodes().find(|n| n.named("doc-scroll")).unwrap().id;
     rt.core_mut().scroll.scrolls.get_mut(&doc_scroll_id).unwrap().offset = 1200.0;
     rt.frame(1.0 / 60.0);
     assert!(rt.core().tree.text_fill_gen > fill0, "scrolling into deferred lines ran a real lazy fill");
@@ -386,7 +386,7 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
     // - s-portal: threshold 260 (logical owner's "portal-pane") -> still NOT far
     // - s-missing / self-frame: threshold 150 -> FAR
     for key in ["s-nested", "s-missing", "self-frame", "s-portal"] {
-        let id = rt.core().tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.core().tree.iter_nodes().find(|n| n.named(key)).unwrap().id;
         let st = rt.core_mut().scroll.scrolls.get_mut(&id).unwrap();
         st.unpin();
         st.offset = (st.max - 200.0).max(0.0);
@@ -400,7 +400,7 @@ fn far_from_bottom_frame_walk_picks_nearest_ancestor_and_ignores_siblings() {
 
     // Scroll s-nested and s-portal up by 300 pt (> 250 and > 260) -> both become far.
     for key in ["s-nested", "s-portal"] {
-        let id = rt.core().tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+        let id = rt.core().tree.iter_nodes().find(|n| n.named(key)).unwrap().id;
         let st = rt.core_mut().scroll.scrolls.get_mut(&id).unwrap();
         st.offset = (st.max - 300.0).max(0.0);
     }
@@ -539,7 +539,7 @@ fn observer_reports_gate_static_frames_and_shared_hover_reuses_scratch() {
     // Scroll change invalidates report_layout without a commit.
     let layout_count0 = rt.state.layouts.len();
     let layout_passes0 = rt.core().tree.report_gates.layout_passes;
-    let scroller_id = rt.core().tree.nodes.iter().find(|n| n.named("scroller")).unwrap().id;
+    let scroller_id = rt.core().tree.iter_nodes().find(|n| n.named("scroller")).unwrap().id;
     rt.core_mut().scroll.scrolls.get_mut(&scroller_id).unwrap().offset = 30.0;
     rt.frame(1.0 / 60.0);
     rt.frame(1.0 / 60.0);
@@ -825,8 +825,8 @@ fn incremental_observer_gates_scroll_isolation_animated_opacity_and_quiet_transi
     assert_eq!(rt.state.b_inter_plain, vec![true]);
     assert_eq!(rt.state.b_inter_clipped, vec![true]);
 
-    let scroll_a_id = rt.core().tree.nodes.iter().find(|n| n.named("scroll_a")).unwrap().id;
-    let scroll_b_id = rt.core().tree.nodes.iter().find(|n| n.named("scroll_b")).unwrap().id;
+    let scroll_a_id = rt.core().tree.iter_nodes().find(|n| n.named("scroll_a")).unwrap().id;
+    let scroll_b_id = rt.core().tree.iter_nodes().find(|n| n.named("scroll_b")).unwrap().id;
 
     // 1. Scrolling observer-free viewport A must NOT trigger a LayoutGate pass or chrome reports.
     let layout_passes0 = rt.core().tree.report_gates.layout_passes;

@@ -322,7 +322,7 @@ fn fractional_zoom_stick_bottom_virtual_rows_hydration_and_wheel_notch_keep_pari
     };
 
     let scroll_y = |rt: &Runtime<State>| {
-        let id = rt.tree.nodes.iter().find(|n| n.named("vp")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.named("vp")).unwrap().id;
         rt.scroll.scrolls[&id].offset
     };
 

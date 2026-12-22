@@ -231,7 +231,7 @@ fn inline_image_a11y_label_substitutes_text_runs_name_from_content_and_fingerpri
     assert_eq!(btn_node.label(), Some("solve α² + β² now"));
 
     // 4. Web a11y mirror clean_slice also substitutes the inline image label.
-    let sel_tree_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("selectable")).unwrap();
+    let sel_tree_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("selectable")).unwrap();
     let spec = sel_tree_node.text_spec().unwrap();
     assert_eq!(crate::runtime::web_a11y::clean_slice(spec, 0, spec.content.len()), "solve α² + β² now");
 
@@ -519,7 +519,7 @@ fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
         );
         rt.frame(0.0);
 
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect("narrow row must elide");
         assert!(e.head >= 8, "clamp={clamp}: inline image 3..8 sits before the cut (head={})", e.head);
         assert_eq!(e.tail, BODY.len());
@@ -541,7 +541,7 @@ fn truncate_and_max_lines_1_preserve_inline_image_before_cut_and_fit_width() {
         // Widening the inline image to 60pt must shrink the kept text so the line still fits strictly.
         rt.update(|s, _| s.img_w = 60.0);
         rt.frame(0.1);
-        let n_wide = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n_wide = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e_wide = n_wide.elided.expect("wider inline image still elides");
         assert!(e_wide.head >= 8 && e_wide.head < e.head, "clamp={clamp}: wider image must leave fewer chars ({} < {})", e_wide.head, e.head);
         let layout_wide = n_wide.text_layout().and_then(crate::text::TextLayout::single).unwrap();
@@ -592,7 +592,7 @@ fn inline_image_at_or_past_cut_is_dropped_whole_without_slicing_or_leaking_raw_b
         for w in (20..220).step_by(5) {
             rt.update(|s, _| s.width = w as f32);
             rt.frame(0.0);
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+            let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
             let imgs = rt.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).count();
             if let Some(e) = n.elided {
                 assert!(e.head <= 3 || e.head >= 8, "clamp={clamp}, w={w}: head {} sliced mid-pill 3..8", e.head);
@@ -615,7 +615,7 @@ fn inline_image_at_or_past_cut_is_dropped_whole_without_slicing_or_leaking_raw_b
             Env::new(true, 2.0),
         );
         rt_tex.frame(0.0);
-        let n = rt_tex.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt_tex.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect("long TeX sentence elides in 90pt box");
         assert!(e.head >= tex_end, "clamp={clamp}: 14pt image must survive despite long TeX source (head={})", e.head);
         let imgs = rt_tex.instances.iter().filter(|q| q.kind() == Some(crate::render::Kind::Image)).count();
@@ -658,7 +658,7 @@ fn max_lines_2_keeps_inline_images_on_visible_lines_and_drops_later_ones() {
     );
     rt.frame(0.0);
 
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("3-line text with max_lines(2) must elide");
     assert!(e.head >= b0 + 3 && e.head <= c0, "head={} keeps $a$ ({a0}) and $b$ ({b0}) and drops $c$ ({c0})", e.head);
     let layout = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
@@ -718,7 +718,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("middle truncation elides");
     assert!(e.head >= a0 + 3 && e.head <= b0 && e.tail >= b0 + 3 && e.tail <= c0, "e={e:?}");
     let mut widths: Vec<f32> = rt
@@ -734,7 +734,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     // 2. truncate_head drops $a$ and $b$, keeps ONLY $c$ (pill 2, 60px).
     rt.update(|s, _| s.mode = 1);
     rt.frame(0.1);
-    let n_head = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n_head = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e_head = n_head.elided.expect("head truncation elides");
     assert_eq!(e_head.head, 0);
     assert!(e_head.tail <= c0, "head cut keeps $c$: {e_head:?}");
@@ -781,14 +781,14 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     rt_rich.frame(0.0);
 
     // Chip pill before cut draws its chip rect and fits strictly.
-    let pill_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pill")).unwrap();
+    let pill_node = rt_rich.tree.iter_nodes().find(|n| n.key.as_deref() == Some("pill")).unwrap();
     assert!(pill_node.elided.is_some_and(|e| e.head >= 8));
     let pill_layout = pill_node.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert!(pill_layout.full_width() <= 150.0 * 2.0 + 0.5);
     assert!(pill_layout.inline_boxes().count() >= 2, "chip pill lead/trail boxes present in elided layout");
 
     // InlineIcon surviving truncate_head maps back to pill index 1 ("docs-icon"), not pill 0 ("first").
-    let icon_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("icon")).unwrap();
+    let icon_node = rt_rich.tree.iter_nodes().find(|n| n.key.as_deref() == Some("icon")).unwrap();
     assert!(icon_node.elided.is_some());
     rt_rich.a11y_activate("Test");
     let update = rt_rich.a11y_update().expect("a11y update");
@@ -798,7 +798,7 @@ fn middle_and_head_truncation_remap_pill_indices_chips_icons_and_span_boxes() {
     assert_eq!(icon_nodes[0].description(), Some("docs tip"));
 
     // Padded SpanBox keeps its spacer boxes in elided layout and fits strictly.
-    let sbox_node = rt_rich.tree.nodes.iter().find(|n| n.key.as_deref() == Some("sbox")).unwrap();
+    let sbox_node = rt_rich.tree.iter_nodes().find(|n| n.key.as_deref() == Some("sbox")).unwrap();
     assert!(sbox_node.elided.is_some());
     let sbox_layout = sbox_node.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert!(sbox_layout.full_width() <= 150.0 * 2.0 + 0.5);

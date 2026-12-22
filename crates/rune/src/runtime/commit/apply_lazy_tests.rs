@@ -264,8 +264,7 @@ fn tab_switch_under_resized_resting_parent_skips_new_paint_changed_and_paints_id
     let panel_id = lazy
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("panel"))
         .expect("panel node")
         .id;
@@ -310,7 +309,7 @@ fn assert_relayout_parity<S: 'static>(
     assert_eq!(fc.scene.paint_changed(), gc.scene.paint_changed(), "{label}: paint_changed");
     assert_eq!(fc.paint.keep_check_mismatches(), 0, "{label}: fast paint_keep mismatches");
     assert_eq!(gc.paint.keep_check_mismatches(), 0, "{label}: general paint_keep mismatches");
-    for (idx, (fn_, gn_)) in fc.tree.nodes.iter().zip(gc.tree.nodes.iter()).enumerate() {
+    for (idx, (fn_, gn_)) in fc.tree.iter_nodes().zip(gc.tree.iter_nodes()).enumerate() {
         assert_eq!(fn_.id, gn_.id, "{label}[{idx}]: id");
         assert_eq!(
             rect_bits(fc.scene.get(fn_.id, rune_motion::prop::FRAME)),
@@ -490,8 +489,7 @@ fn pure_static_relayout_falls_back_cleanly_on_non_static_features() {
                 let id = rt
                     .core()
                     .tree
-                    .nodes
-                    .iter()
+                    .iter_nodes()
                     .find(|n| n.key.as_deref() == Some("sp"))
                     .expect("sp node")
                     .id;
