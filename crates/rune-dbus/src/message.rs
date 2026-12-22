@@ -81,13 +81,15 @@ pub struct Header {
 }
 
 /// Validated fixed 16-byte D-Bus message header prefix.
-struct FixedHeader {
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FixedHeader {
     big_endian: bool,
     msg_type: MessageType,
     flags: MessageFlags,
     serial: u32,
+    fields_end: usize,
     header_len: usize,
-    total_len: usize,
+    pub(crate) total_len: usize,
 }
 
 /// Validated D-Bus header paired with its framing offsets for single-pass [`Message`] assembly.
@@ -387,9 +389,15 @@ impl Message {
         Ok(out)
     }
 
+    /// Parses and validates the first 16 bytes of a D-Bus frame once so callers can carry the
+    /// result into [`Self::parse_header_with_fixed`] after reading the rest of the frame.
+    pub(crate) fn parse_fixed_header(prefix: &[u8; 16]) -> Result<FixedHeader> {
+        parse_fixed_header(prefix)
+    }
+
     /// Parses the first 16 bytes of a D-Bus frame, returning `(header_len, total_len)`.
     pub fn parse_frame_lengths(prefix: &[u8; 16]) -> Result<(usize, usize)> {
-        let fixed = parse_fixed_header(prefix)?;
+        let fixed = Self::parse_fixed_header(prefix)?;
         Ok((fixed.header_len, fixed.total_len))
     }
 
@@ -404,7 +412,13 @@ impl Message {
         let Some(prefix) = raw.first_chunk::<16>() else {
             return Err(Error::Protocol("truncated D-Bus message header".into()));
         };
-        let fixed = parse_fixed_header(prefix)?;
+        let fixed = Self::parse_fixed_header(prefix)?;
+        Self::parse_header_with_fixed(raw, fixed)
+    }
+
+    /// Parses the `a(yv)` header fields and trailing 8-byte padding using a 16-byte prefix
+    /// already validated by [`Self::parse_fixed_header`].
+    pub(crate) fn parse_header_with_fixed(raw: &[u8], fixed: FixedHeader) -> Result<ParsedHeader> {
         if raw.len() < fixed.total_len {
             return Err(Error::Protocol("truncated D-Bus message frame".into()));
         }
@@ -413,9 +427,9 @@ impl Message {
         let mut dec = Decoder::new(&raw[..fixed.header_len], fixed.big_endian, &[]);
         #[cfg(not(unix))]
         let mut dec = Decoder::new(&raw[..fixed.header_len], fixed.big_endian);
-        // Skip fixed 12-byte header so `dec` sits on the `a(yv)` array length at offset 12.
-        dec.skip_bytes(12)?;
-        let fields_end = dec.read_array_end(8)?;
+        // Skip the validated 16-byte prefix (12-byte fixed header + 4-byte `a(yv)` length).
+        dec.skip_bytes(16)?;
+        let fields_end = fixed.fields_end;
         let mut header = Header {
             msg_type: fixed.msg_type,
             flags: fixed.flags,
@@ -499,8 +513,8 @@ impl Message {
         })
     }
 
-    /// Builds a [`Message`] from a header already validated by [`Self::parse_header_checked`],
-    /// checking exact frame length and attached Unix FD count without re-parsing header fields.
+    /// Builds a [`Message`] from a header already validated by [`Self::parse_header_checked`] or
+    /// [`Self::parse_header_with_fixed`], checking exact frame length and attached Unix FD count.
     #[cfg(unix)]
     pub(crate) fn from_parsed_header(
         parsed: ParsedHeader,
@@ -614,7 +628,15 @@ fn parse_fixed_header(prefix: &[u8; 16]) -> Result<FixedHeader> {
     if total_len > MAX_MESSAGE_LEN {
         return Err(Error::Protocol("incoming D-Bus message exceeds 128 MiB limit".into()));
     }
-    Ok(FixedHeader { big_endian, msg_type, flags, serial, header_len, total_len })
+    Ok(FixedHeader {
+        big_endian,
+        msg_type,
+        flags,
+        serial,
+        fields_end: header_unpadded,
+        header_len,
+        total_len,
+    })
 }
 
 fn write_header_field(

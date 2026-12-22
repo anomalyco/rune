@@ -16,7 +16,7 @@ use crate::decode::DecodeBody;
 use crate::encode::{EncodeBody, EncodedBody};
 use crate::error::{Error, MethodError, Result};
 use crate::match_rule::MatchRule;
-use crate::message::{Message, MessageFlags, MessageType};
+use crate::message::{FixedHeader, Message, MessageFlags, MessageType};
 use crate::poll::{PollSource, Wakeup, poll_until};
 use crate::server::{Interface, ObjectServer, dispatch_method_call};
 use crate::sys;
@@ -40,7 +40,7 @@ pub struct SubscriptionId(u64);
 /// Explicit incremental frame reader state machine (zero over-read across message boundaries).
 enum FrameReadState {
     HeaderPrefix { buf: [u8; 16], filled: usize },
-    FrameBody { buf: Vec<u8>, total_len: usize },
+    FrameBody { buf: Vec<u8>, fixed: FixedHeader },
 }
 
 struct SubscriptionEntry {

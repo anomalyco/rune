@@ -238,6 +238,10 @@ fn single_pass_header_decodes_all_nine_fields_and_round_trips_both_endians() {
 
         let raw = build(0);
         let msg = decode_wire(&raw).unwrap();
+        let fixed = Message::parse_fixed_header(raw.first_chunk::<16>().unwrap()).unwrap();
+        assert_eq!(fixed.total_len, raw.len());
+        assert_eq!(Message::parse_header_with_fixed(&raw, fixed).unwrap().header, msg.header);
+        assert!(matches!(Message::parse_header_with_fixed(&raw[..15], fixed), Err(Error::Protocol(_))));
         assert_eq!(msg.header, Message::parse_header(&raw).unwrap().0);
         assert_eq!((msg.header.msg_type, msg.header.serial), (MessageType::MethodCall, 42));
         assert_eq!(msg.header.path.as_deref(), Some("/org/example/Obj"));

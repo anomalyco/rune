@@ -12,7 +12,7 @@ use super::{
 };
 use crate::encode::wipe_bytes;
 use crate::error::{Error, Result};
-use crate::message::{Message, MessageType};
+use crate::message::{FixedHeader, Message, MessageType};
 use crate::sys::{self, POLLOUT, PollEntry};
 
 /// Cap initial allocation for an incoming frame body until the peer transmits payload bytes.
@@ -27,7 +27,7 @@ const MAX_FRAME_FDS: usize = 256;
 enum ReadStep {
     NeedMore,
     WouldBlock,
-    Frame(Vec<u8>),
+    Frame(Vec<u8>, FixedHeader),
 }
 
 impl Connection {
@@ -123,17 +123,17 @@ impl Connection {
                 let ReaderState { frame, pending_fds, .. } = &mut *reader;
                 self.read_frame_step(frame, pending_fds, &mut recv_fds, &mut scratch)
             };
-            let raw = match step {
+            let (raw, fixed) = match step {
                 Ok(ReadStep::NeedMore) => continue,
                 Ok(ReadStep::WouldBlock) => break,
-                Ok(ReadStep::Frame(raw)) => raw,
+                Ok(ReadStep::Frame(raw, fixed)) => (raw, fixed),
                 Err(err) => {
                     self.poison_reader(&mut reader);
                     return Err(err);
                 }
             };
 
-            let parsed = match Message::parse_header_checked(&raw) {
+            let parsed = match Message::parse_header_with_fixed(&raw, fixed) {
                 Ok(parsed) => parsed,
                 Err(err) => {
                     self.poison_reader(&mut reader);
@@ -201,14 +201,15 @@ impl Connection {
                             return Ok(ReadStep::NeedMore);
                         }
                         let prefix = *buf;
-                        let (_hdr_len, total_len) = Message::parse_frame_lengths(&prefix)?;
-                        if total_len == 16 {
+                        let fixed = Message::parse_fixed_header(&prefix)?;
+                        if fixed.total_len == 16 {
                             *frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
-                            Ok(ReadStep::Frame(prefix.to_vec()))
+                            Ok(ReadStep::Frame(prefix.to_vec(), fixed))
                         } else {
-                            let mut full = Vec::with_capacity(total_len.min(INITIAL_FRAME_BUF_CAP));
+                            let mut full =
+                                Vec::with_capacity(fixed.total_len.min(INITIAL_FRAME_BUF_CAP));
                             full.extend_from_slice(&prefix);
-                            *frame = FrameReadState::FrameBody { buf: full, total_len };
+                            *frame = FrameReadState::FrameBody { buf: full, fixed };
                             Ok(ReadStep::NeedMore)
                         }
                     }
@@ -216,8 +217,9 @@ impl Connection {
                     Err(e) => Err(Error::Io(e)),
                 }
             }
-            FrameReadState::FrameBody { buf, total_len } => {
-                let to_read = (*total_len - buf.len()).min(scratch.len());
+            FrameReadState::FrameBody { buf, fixed } => {
+                let total_len = fixed.total_len;
+                let to_read = (total_len - buf.len()).min(scratch.len());
                 match sys::recv_with_fds(self.as_fd(), &mut scratch[..to_read], recv_fds) {
                     Ok(0) => Err(Error::Io(io::Error::new(
                         io::ErrorKind::UnexpectedEof,
@@ -226,12 +228,13 @@ impl Connection {
                     Ok(n) => {
                         ingest_fds(self.inner.unix_fd, pending_fds, recv_fds)?;
                         buf.extend_from_slice(&scratch[..n]);
-                        if buf.len() < *total_len {
+                        if buf.len() < total_len {
                             return Ok(ReadStep::NeedMore);
                         }
                         let raw = core::mem::take(buf);
+                        let done_fixed = *fixed;
                         *frame = FrameReadState::HeaderPrefix { buf: [0u8; 16], filled: 0 };
-                        Ok(ReadStep::Frame(raw))
+                        Ok(ReadStep::Frame(raw, done_fixed))
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(ReadStep::WouldBlock),
                     Err(e) => Err(Error::Io(e)),
