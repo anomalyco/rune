@@ -749,3 +749,105 @@ fn device_destroy_callback_emits_diagnostic_and_survives_panicking_hook() {
     assert!(gpu.is_lost());
     assert!(seen.load(Ordering::SeqCst) >= 1, "expected GpuDeviceLost diagnostic on destroy");
 }
+
+fn trigger_headless_policy_probe(gpu: &Gpu, label: &str) -> std::thread::Result<()> {
+    // DX12 accepts 4-byte `BufferUsages::empty()` descriptors, so exceed `max_buffer_size` to
+    // hit its pre-allocation `InvalidArgument` -> `report_validation` path on Windows.
+    if gpu.backend() == rune_gpu::Backend::Dx12 {
+        let size = gpu.device.limits().max_buffer_size.saturating_add(4);
+        return catch_unwind(AssertUnwindSafe(|| {
+            drop(gpu.device.create_buffer(&rune_gpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage: rune_gpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }));
+        }));
+    }
+    trigger_validation_error_labeled(&gpu.device, label)
+}
+
+#[test]
+#[ignore]
+fn install_headless_error_policy_child() {
+    super::enable_uncaptured_logging_for_test();
+
+    let headless = Gpu::try_new(Gpu::wgpu_instance(), None).expect("headless device");
+    let display = Gpu::try_for_display(Gpu::wgpu_instance(), rune_gpu::Features::empty())
+        .expect("display device");
+    assert!(!headless.has_surface_error_policy());
+    assert!(display.has_surface_error_policy());
+
+    display.install_headless_error_policy();
+    assert!(!display.has_surface_error_policy());
+    let headless_panics = trigger_headless_policy_probe(&headless, "fresh-headless-probe").is_err();
+    let restored_panics = trigger_headless_policy_probe(&display, "restored-headless-probe").is_err();
+    assert_eq!(
+        restored_panics, headless_panics,
+        "restored headless device must match a fresh headless device's uncaptured-error behavior",
+    );
+    #[cfg(all(target_vendor = "apple", feature = "metal-backend", not(feature = "test-gpu-noop")))]
+    assert!(restored_panics, "restored native Metal headless device must panic on uncaptured validation errors");
+
+    // `restore_device_callbacks` must not reinstall the surface logger once cleared.
+    let mut renderer = Renderer::new(&display.device, OFFSCREEN_FORMAT);
+    renderer.attach_gpu(&display);
+    renderer.restore_device_callbacks(&display.device);
+    assert!(!display.has_surface_error_policy());
+    assert_eq!(
+        trigger_headless_policy_probe(&display, "restored-headless-after-restore").is_err(),
+        headless_panics,
+        "restore_device_callbacks must preserve restored headless uncaptured-error behavior",
+    );
+
+    // A repeat call is a no-op and must not overwrite a handler installed afterward.
+    let foreign_seen = Arc::new(AtomicUsize::new(0));
+    let foreign_seen_cb = Arc::clone(&foreign_seen);
+    display.device.on_uncaptured_error(Arc::new(move |_| {
+        foreign_seen_cb.fetch_add(1, Ordering::SeqCst);
+    }));
+    display.install_headless_error_policy();
+    assert!(trigger_headless_policy_probe(&display, "restored-headless-foreign").is_ok());
+    assert_eq!(
+        foreign_seen.load(Ordering::SeqCst),
+        1,
+        "repeat install_headless_error_policy must not overwrite a foreign handler",
+    );
+
+    // Re-enabling surface policy succeeds once the flag is cleared.
+    display.install_surface_error_policy();
+    assert!(display.has_surface_error_policy());
+    assert!(trigger_headless_policy_probe(&display, "repromoted-surface-probe").is_ok());
+    assert_eq!(foreign_seen.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn headless_error_policy_restores_fresh_headless_behavior() {
+    if !Gpu::test_adapter_available() { return; }
+    let exe = std::env::current_exe().expect("test binary path");
+    let output = std::process::Command::new(&exe)
+        .args([
+            "--exact",
+            "render::gpu_loss::tests::install_headless_error_policy_child",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .expect("spawn child test");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        output.status.success(),
+        "child test failed: status={:?}\nstdout={}\nstderr={stderr}",
+        output.status,
+        String::from_utf8_lossy(&output.stdout),
+    );
+    assert!(
+        !stderr.lines().any(|l| l.contains("a GPU error went uncaptured:") && l.contains("restored-headless-")),
+        "restored headless probes must not hit the surface logger, got:\n{stderr}",
+    );
+    assert_eq!(
+        stderr.lines().filter(|l| l.contains("rune: a GPU error went uncaptured:")).count(),
+        1,
+        "expected only the repromoted surface probe to be logged, got:\n{stderr}",
+    );
+}

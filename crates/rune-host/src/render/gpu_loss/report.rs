@@ -112,6 +112,22 @@ use super::*;
     }));
 }
 
+/// Replaces the surface uncaptured-error logger when a prewarmed or parked device is adopted for
+/// headless rendering, matching the active backend's default behavior with no handler set
+/// (`metal::Shared::report` panics with the raw message; `ErrorHub::report` on other native
+/// backends ignores uncaptured errors, since `rune_gpu::Device` exposes no clear-handler method).
+#[doc(hidden)] pub fn restore_headless_uncaptured(device: &rune_gpu::Device, backend: rune_gpu::Backend) {
+    if backend == rune_gpu::Backend::Metal {
+        device.on_uncaptured_error(Arc::new(|error: rune_gpu::Error| match error {
+            rune_gpu::Error::Validation { description, .. }
+            | rune_gpu::Error::Internal { description, .. } => panic!("{description}"),
+            rune_gpu::Error::OutOfMemory { source } => panic!("{source}"),
+        }));
+        return;
+    }
+    device.on_uncaptured_error(Arc::new(|_: rune_gpu::Error| {}));
+}
+
 /// Serializes in-process tests that emit or reset diagnostics while asserting exact per-tap
 /// deduplication/muting counts, preventing parallel threads from consuming sibling tap slots.
 #[cfg(any(test, feature = "test-hooks"))]

@@ -116,6 +116,16 @@ impl Gpu {
         self.callbacks.install_surface_error_policy(&self.device);
     }
 
+    /// Restores the headless uncaptured-error policy on a device created for surfaces (such as a
+    /// prewarmed or parked GPU adopted by `HeadlessGpu::try_new_with_policy`), clearing the
+    /// surface-error-policy flag so `Frame::restore_device_callbacks` does not reinstall the
+    /// surface logger and replacing the active logger callback when `should_log_uncaptured()` is
+    /// enabled. Repeat calls and devices with an attached `Terminal` latch are no-ops.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn install_headless_error_policy(&self) {
+        self.callbacks.install_headless_error_policy(&self.device, self.backend);
+    }
+
     #[cfg(any(test, feature = "test-hooks"))]
     #[doc(hidden)] pub fn has_surface_error_policy(&self) -> bool {
         self.callbacks.has_surface_error_policy()
