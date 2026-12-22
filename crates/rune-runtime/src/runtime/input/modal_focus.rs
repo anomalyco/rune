@@ -490,13 +490,27 @@ impl RuntimeCore {
     /// itself, as a web dialog focuses its content (Kobalte's `onOpenAutoFocus` in OpenCode's
     /// `Dialog`).
     fn modal_initial_focus(&self, modal_path: &str) -> Option<String> {
+        use std::ops::ControlFlow;
         let i = self.node_index(modal_path).or_else(|| self.active_modal())?;
-        let inside = |j: usize| j != i && self.modal_own_member(i, j);
-        let autofocus = self.tree.walk_present().find(|&j| inside(j) && self.tree.node(j).focus.autofocus && self.can_focus(j));
-        let first = if self.commit.defaults.web_focus {
-            self.tree.walk_present().find(|&j| inside(j) && self.tree.node(j).input.is_some() && self.can_focus(j))
+        let autofocus = self.for_each_modal_own_present(i, |j| {
+            if j != i && self.tree.node(j).focus.autofocus && self.can_focus(j) {
+                ControlFlow::Break(j)
+            } else {
+                ControlFlow::Continue(())
+            }
+        });
+        let first = if autofocus.is_some() {
+            None
+        } else if self.commit.defaults.web_focus {
+            self.for_each_modal_own_present(i, |j| {
+                if j != i && self.tree.node(j).input.is_some() && self.can_focus(j) {
+                    ControlFlow::Break(j)
+                } else {
+                    ControlFlow::Continue(())
+                }
+            })
         } else {
-            self.tab_order().into_iter().find(|&j| inside(j))
+            self.tab_order_in_modal(i).into_iter().find(|&j| j != i)
         };
         Some(autofocus.or(first).map_or_else(|| self.tree.node(i).path.clone(), |j| self.tree.node(j).path.clone()).to_string())
     }
@@ -510,7 +524,7 @@ impl RuntimeCore {
         if self.commit.defaults.web_focus {
             return Some(self.tree.node(i).path.to_string());
         }
-        let first = self.tab_order().into_iter().find(|&j| j != i && self.modal_own_member(i, j));
+        let first = self.tab_order_in_modal(i).into_iter().find(|&j| j != i);
         Some(first.map_or_else(|| self.tree.node(i).path.to_string(), |j| self.tree.node(j).path.to_string()))
     }
 }

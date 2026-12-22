@@ -2,6 +2,7 @@
 
 use super::*;
 
+pub(crate) mod modal;
 #[doc(hidden)] pub mod ring;
 #[doc(hidden)] pub mod tab;
 
@@ -9,11 +10,15 @@ use super::*;
 /// ordered outermost-first (ascending DFS pre-order index) so enclosing whole-window or outer-host
 /// modals take precedence over nested or occluded hosts.
 #[doc(hidden)] pub fn resolve_modals_by_host(tree: &types::TreeState, modals: &[(usize, Option<usize>)], paint_pos: &impl Fn(usize) -> usize, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<(usize, usize)> {
+    resolve_modals_by_host_indexed(tree, modals, None, paint_pos, is_exiting, is_unmounted)
+}
+
+pub(crate) fn resolve_modals_by_host_indexed(tree: &types::TreeState, modals: &[(usize, Option<usize>)], key_index: Option<&crate::runtime::key_index::KeyIndex>, paint_pos: &dyn Fn(usize) -> usize, is_exiting: &dyn Fn(usize) -> bool, is_unmounted: &dyn Fn(usize) -> bool) -> Vec<(usize, usize)> {
     let mut by_host: Vec<(usize, usize)> = Vec::new();
     for &(m, h) in modals {
         let Some(h) = h else { continue };
         if let Some(slot) = by_host.iter_mut().find(|(eh, _)| *eh == h) {
-            if modal_beats(tree, m, slot.1, paint_pos, is_exiting, is_unmounted) { slot.1 = m; }
+            if modal_beats(tree, m, slot.1, key_index, paint_pos, is_exiting, is_unmounted) { slot.1 = m; }
         } else {
             by_host.push((h, m));
         }
@@ -37,52 +42,6 @@ fn anchor_scope_node(tree: &types::TreeState, key_index: Option<&crate::runtime:
     found.filter(|&j| !is_exiting(j) && !is_unmounted(j))
 }
 
-/// Closes `mask` over live, non-hidden descendants and transitive anchored or portaled overlays.
-fn close_modal_mask(tree: &types::TreeState, mask: &mut [bool], is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool, skip: impl Fn(usize, &Node) -> bool) {
-    loop {
-        let mut changed = false;
-        for (i, n) in tree.walk_nodes() {
-            if mask[i] || n.hidden() || is_exiting(i) || is_unmounted(i) || skip(i, n) { continue; }
-            let parent_inside = n.parent().is_some_and(|p| mask[p]);
-            let anchor_inside = anchor_scope_node(tree, None, i, is_exiting, is_unmounted).is_some_and(|j| mask[j]);
-            let portal_owner_inside = n.portal_owner_path().is_some_and(|owner| tree.walk_nodes().any(|(j, cand)| mask[j] && cand.path == owner));
-            if parent_inside || anchor_inside || portal_owner_inside { mask[i] = true; changed = true; }
-        }
-        if !changed { break; }
-    }
-}
-
-/// Builds the exempt-chrome mask for built-in window captions and `El::modal_exempt(true)` nodes,
-/// their descendants, and transitive non-modal anchored/portaled overlays.
-pub(super) fn build_exempt_mask(tree: &types::TreeState, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Option<Vec<bool>> {
-    let is_root = |i: usize, n: &Node| !n.hidden() && !is_exiting(i) && !is_unmounted(i) && (n.modal_exempt() || is_window_caption(tree, n));
-    if !tree.walk_nodes().any(|(i, n)| is_root(i, n)) { return None; }
-    let mut exempt = vec![false; tree.slot_cap()];
-    for (i, n) in tree.walk_nodes() { if is_root(i, n) { exempt[i] = true; } }
-    close_modal_mask(tree, &mut exempt, is_exiting, is_unmounted, |_, n| n.handlers.get().is_some_and(|h| h.modal.is_some()));
-    Some(exempt)
-}
-
-/// Builds the live-surface mask for modal `index` (excluding `El::modal_exempt` chrome and captions).
-pub(super) fn build_own_mask(tree: &types::TreeState, index: usize, exempt: Option<&[bool]>, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<bool> {
-    let mut own = vec![false; tree.slot_cap()];
-    own[index] = true;
-    close_modal_mask(tree, &mut own, is_exiting, is_unmounted, |_, _| false);
-    if let Some(ex) = exempt {
-        for (i, slot) in own.iter_mut().enumerate() { if i != index && ex[i] { *slot = false; } }
-    }
-    own
-}
-
-/// Builds the isolated host mask for `host` excluding `own` and `exempt`.
-pub(super) fn build_host_mask(tree: &types::TreeState, host: usize, own: &[bool], exempt: Option<&[bool]>, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Vec<bool> {
-    let is_exempt = |i: usize| exempt.is_some_and(|e| e[i]);
-    let mut mask = vec![false; tree.slot_cap()];
-    if !own[host] && !is_exempt(host) { mask[host] = true; }
-    close_modal_mask(tree, &mut mask, is_exiting, is_unmounted, |i, _| own[i] || is_exempt(i));
-    mask
-}
-
 /// Whether an exempt node qualifies as an interactive/hit/drag surface for frame-0 occlusion tests
 /// (omitting bare full-window wrappers such as `rune-frame-edges`).
 pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
@@ -98,26 +57,11 @@ pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
 /// (e.g. the frontmost dialog under an open menu), or `None` when no menu modal sits over a
 /// non-menu modal.
 #[doc(hidden)] pub fn outer_non_menu_blocked(tree: &types::TreeState, all: &[(usize, Option<usize>)], layers: &[ActiveModal], exempt: Option<&[bool]>, paint_pos: &impl Fn(usize) -> usize, is_exiting: &impl Fn(usize) -> bool, is_unmounted: &impl Fn(usize) -> bool) -> Option<Box<[bool]>> {
-    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_in(tree, l.index)) { return None; }
-    let non_menu: Vec<(usize, Option<usize>)> = all.iter().copied().filter(|&(m, _)| !is_menu_modal_in(tree, m)).collect();
-    if non_menu.is_empty() { return None; }
-    let mut nm_members = if let Some(w) = pick_top_window_modal(tree, &non_menu, paint_pos, is_exiting, is_unmounted) {
-        let mut m = build_own_mask(tree, w, exempt, is_exiting, is_unmounted);
-        if let Some(ex) = exempt {
-            for (slot, &keep) in m.iter_mut().zip(ex.iter()) { if keep { *slot = true; } }
-        }
-        m
-    } else {
-        vec![true; tree.slot_cap()]
-    };
-    for (h, m) in resolve_modals_by_host(tree, &non_menu, paint_pos, is_exiting, is_unmounted) {
-        if !nm_members[h] || !nm_members[m] { continue; }
-        let own = build_own_mask(tree, m, exempt, is_exiting, is_unmounted);
-        let host_nodes = build_host_mask(tree, h, &own, exempt, is_exiting, is_unmounted);
-        for (slot, &blocked) in nm_members.iter_mut().zip(host_nodes.iter()) { if blocked { *slot = false; } }
-    }
-    for slot in &mut nm_members { *slot = !*slot; }
-    Some(nm_members.into_boxed_slice())
+    let ctx = modal::ModalBuildCtx::new(tree, None, None, tree.fresh_input_indices(), is_exiting, is_unmounted, is_exiting, is_unmounted);
+    let ex_members = exempt.map(|ex| {
+        tree.walk_nodes().filter_map(|(i, _)| ex.get(i).copied().unwrap_or(false).then_some(i)).collect::<Vec<_>>()
+    });
+    modal::outer_non_menu_blocked_with_ctx(&ctx, all, layers, exempt.zip(ex_members.as_deref()), paint_pos)
 }
 
 impl focus_machine::KeyboardState {
@@ -674,11 +618,23 @@ pub(crate) fn node_focus_group_tree(tree: &types::TreeState, j: usize, web_focus
 rune_core::tls::thread_local! {
     static RING_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     static FOCUS_GROUP_WALKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static MODAL_MASK_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static TAB_BASE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
 fn note_ring_scan(steps: usize) {
     RING_SCANS.with(|c| c.set(c.get() + steps));
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn note_modal_mask_visit(steps: usize) {
+    MODAL_MASK_VISITS.with(|c| c.set(c.get() + steps));
+}
+
+#[cfg(any(test, feature = "test-helpers"))]
+fn note_tab_base_build() {
+    TAB_BASE_BUILDS.with(|c| c.set(c.get() + 1));
 }
 
 /// Runs `f` with the ring-owner table's node visits counted from zero.
@@ -695,4 +651,20 @@ fn note_ring_scan(steps: usize) {
     FOCUS_GROUP_WALKS.with(|c| c.set(0));
     let out = f();
     (out, FOCUS_GROUP_WALKS.with(|c| c.get()))
+}
+
+/// Runs `f` with `ModalScope` closure/candidate node visits counted from zero.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn count_modal_mask_visits<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    MODAL_MASK_VISITS.with(|c| c.set(0));
+    let out = f();
+    (out, MODAL_MASK_VISITS.with(|c| c.get()))
+}
+
+/// Runs `f` with full-tree `TabBaseCache` rebuilds counted from zero.
+#[cfg(any(test, feature = "test-helpers"))]
+#[doc(hidden)] pub fn count_tab_base_builds<R>(f: impl FnOnce() -> R) -> (R, usize) {
+    TAB_BASE_BUILDS.with(|c| c.set(0));
+    let out = f();
+    (out, TAB_BASE_BUILDS.with(|c| c.get()))
 }

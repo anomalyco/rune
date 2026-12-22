@@ -119,9 +119,34 @@ impl RuntimeCore {
         }) {
             return None;
         }
-        let own = self.tree.walk_nodes().any(|(j, m)| {
-            (m.focus.ring.is_some() || m.focus.ring_off) && self.focus_ring_visible(j)
-        });
+        if self.commit.defaults.force_focus_rings {
+            return (!self.ring_owners_ref().owners.contains(&true)).then_some(i);
+        }
+        let own = if self.tree.topo_is_synced() {
+            let subtree_has_own = |root: usize| -> bool {
+                let mut cursor = self.tree.walk_preorder_skip(root);
+                while let Some(j) = cursor.next() {
+                    let m = self.tree.node(j);
+                    if j != root && self.takes_focus(m) && !self.kbd.focus.is(&m.path) {
+                        cursor.skip_subtree(j);
+                        continue;
+                    }
+                    if m.focus.ring.is_some() || m.focus.ring_off {
+                        return true;
+                    }
+                }
+                false
+            };
+            subtree_has_own(i)
+                || self
+                    .tree
+                    .exiting_slots()
+                    .any(|k| k != i && self.kbd.focus.is(&self.tree.node(k).path) && subtree_has_own(k))
+        } else {
+            self.tree.walk_nodes().any(|(j, m)| {
+                (m.focus.ring.is_some() || m.focus.ring_off) && self.focus_ring_visible(j)
+            })
+        };
         (!own).then_some(i)
     }
 
@@ -153,29 +178,35 @@ impl RuntimeCore {
     /// The stamp is the nodes the table indexes, not the paint: `prune_exited` and a mid-commit
     /// node swap shift indices while bumping only the node generation, and every paint frame
     /// bumps the build generation without touching the tree at all.
-    fn custom_ring_owner(&self, i: usize) -> bool {
+    fn ring_owners_ref(&self) -> std::cell::Ref<'_, crate::runtime::commit::measurement::RingOwners> {
         let stamp = (
             self.commit.commit_gen(),
             self.tree.nodes_gen(),
             self.tree.live_len(),
             self.tree.storage_ptr(),
         );
-        let mut cache = self.commit.ring_owners.borrow_mut();
-        if cache.stamp != Some(stamp) {
-            cache.stamp = Some(stamp);
-            cache.owners.clear();
-            cache.owners.resize(self.tree.slot_cap(), false);
-            #[cfg(any(test, feature = "test-helpers"))]
-            super::note_ring_scan(self.tree.live_len());
-            for (j, n) in self.tree.walk_nodes() {
-                if (n.focus.ring.is_some() || n.focus.ring_off)
-                    && let Some(owner) = self.owner_of(j)
-                {
-                    cache.owners[owner] = true;
+        {
+            let mut cache = self.commit.ring_owners.borrow_mut();
+            if cache.stamp != Some(stamp) {
+                cache.stamp = Some(stamp);
+                cache.owners.clear();
+                cache.owners.resize(self.tree.slot_cap(), false);
+                #[cfg(any(test, feature = "test-helpers"))]
+                super::note_ring_scan(self.tree.live_len());
+                for (j, n) in self.tree.walk_nodes() {
+                    if (n.focus.ring.is_some() || n.focus.ring_off)
+                        && let Some(owner) = self.owner_of(j)
+                    {
+                        cache.owners[owner] = true;
+                    }
                 }
             }
         }
-        cache.owners.get(i).copied().unwrap_or(false)
+        self.commit.ring_owners.borrow()
+    }
+
+    fn custom_ring_owner(&self, i: usize) -> bool {
+        self.ring_owners_ref().owners.get(i).copied().unwrap_or(false)
     }
 
     /// The nearest node at or above `j` that can take focus.
