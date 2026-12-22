@@ -8,29 +8,29 @@ use crate::markdown::{Block, Source, Table, memo};
 #[cfg(feature = "math")]
 use crate::markdown::{Inline, Style};
 
-/// Captured math-collection key passed from view build into lazy `VirtualList` row builders.
+/// Captured enclosing math-collection keys passed from view build into lazy `VirtualList` row builders.
 #[derive(Clone, Default)]
 pub(in crate::markdown) struct WindowMathScope {
     #[cfg(feature = "math")]
-    key: Option<Rc<str>>,
+    keys: Option<Rc<[Rc<str>]>>,
 }
 
 impl WindowMathScope {
-    /// Captures the active `math::collect` key (if any) and readiness version when
-    /// `may_have_math` is `true`; returns a no-op scope and version `0` otherwise.
+    /// Captures all active enclosing `math::collect` keys (if any) and the innermost readiness
+    /// version when `may_have_math` is `true`; returns a no-op scope and version `0` otherwise.
     #[inline]
     pub(in crate::markdown) fn capture(may_have_math: bool) -> (Self, u64) {
         #[cfg(feature = "math")]
         {
             if !may_have_math {
-                return (Self { key: None }, 0);
+                return (Self { keys: None }, 0);
             }
-            let key = crate::math::current_collect_key();
-            let ver = match &key {
+            let keys = crate::math::current_collect_keys();
+            let ver = match keys.as_deref().and_then(<[Rc<str>]>::last) {
                 Some(k) => crate::math::version(k),
                 None => crate::math::generation(),
             };
-            (Self { key }, ver)
+            (Self { keys }, ver)
         }
         #[cfg(not(feature = "math"))]
         {
@@ -39,12 +39,12 @@ impl WindowMathScope {
         }
     }
 
-    /// Runs a lazy row builder inside the captured deferred collection scope (if any).
+    /// Runs a lazy row builder inside the captured deferred collection scopes (if any).
     #[inline]
     pub(in crate::markdown) fn run<R>(&self, f: impl FnOnce() -> R) -> R {
         #[cfg(feature = "math")]
-        if let Some(key) = &self.key {
-            return crate::math::with_deferred_collect(key, f);
+        if let Some(keys) = &self.keys {
+            return crate::math::with_deferred_collect(keys, f);
         }
         f()
     }

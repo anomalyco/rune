@@ -50,7 +50,7 @@ use cache::{CacheEntry, MathCache, Waiting};
 #[cfg(test)]
 use collect::COLLECTING;
 use collect::rows_slot;
-pub(crate) use collect::{current_key as current_collect_key, with_deferred as with_deferred_collect};
+pub(crate) use collect::{current_keys as current_collect_keys, with_deferred as with_deferred_collect};
 
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use sandbox::MAX_INPUT_BYTES;
@@ -400,7 +400,8 @@ fn combine_version(row_ver: u64, base_url_epoch: u64) -> u64 {
 
 fn version_with_epoch(key: &str, base_url_epoch: u64) -> u64 {
     let runtime_id = rune::current_runtime_id();
-    let row_ver = rows_slot().borrow_mut().version(runtime_id, key, |waiting| {
+    let cur_gen = GENERATION.load(Ordering::Acquire);
+    let row_ver = rows_slot().borrow_mut().version_with_gen(runtime_id, key, cur_gen, |waiting| {
         let Some(c) = CACHE.get() else { return false };
         c.lock().is_ok_and(|guard| guard.finished.advance(waiting))
     });
@@ -731,6 +732,15 @@ pub(crate) fn font_test_lock() -> &'static Mutex<()> {
 pub(crate) fn hibernate_worker_for_test() {
     sandbox::hibernate_for_test();
     raster::clear_font_store();
+}
+
+/// Inserts a `Pending` cache entry without enqueueing a worker job, for deterministic unit tests.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(crate) fn insert_pending_inline_for_test(raw: &str, body_pt: f32, ink: Color, scale: f32) {
+    let Some((tex, display)) = inline_tex(raw) else { return };
+    let Some(key) = BorrowedMathKey::new(tex, display, body_pt, ink, scale).map(|k| k.to_owned_key()) else { return };
+    let evicted = cache().lock().ok().map(|mut guard| guard.insert_returning_evicted(key, CacheEntry::Pending));
+    drop(evicted);
 }
 
 /// Synchronously populates [`poll_inline`]'s cache entry for deterministic unit tests.

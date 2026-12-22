@@ -732,6 +732,8 @@ impl Finished {
 /// finish count it had then, and how many times one of them has finished since rows began.
 struct Row {
     waiting: Vec<(MathSrcKey, u64)>,
+    waiting_bytes: usize,
+    overflow_gen: Option<u64>,
     version: u64,
     slot: u32,
 }
@@ -760,8 +762,9 @@ impl Rows {
 
     /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.
     pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>) {
+        let waiting_bytes = super::collect::waiting_bytes(&waiting);
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
-            row.waiting = waiting;
+            (row.waiting, row.waiting_bytes, row.overflow_gen) = (waiting, waiting_bytes, None);
             self.order.touch(row.slot);
             return;
         }
@@ -778,43 +781,36 @@ impl Rows {
         }
         let key: Rc<str> = Rc::from(key);
         let slot = self.order.push((runtime_id, key.clone()));
-        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, version: 0, slot });
+        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, waiting_bytes, overflow_gen: None, version: 0, slot });
         self.count += 1;
     }
 
-    /// Merges sorted, deduplicated `waiting` sources onto row `(runtime_id, key)` without
-    /// discarding earlier entries from the same frame, keeping the earliest finish count per source.
-    pub(super) fn extend_waiting(&mut self, runtime_id: u64, key: &str, mut waiting: Vec<(MathSrcKey, u64)>) {
+    /// Merges sorted, deduplicated `waiting` sources into row `(runtime_id, key)` under the per-row cap.
+    pub(super) fn extend_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>, start_gen: u64) {
+        if !self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key)) { self.set_waiting(runtime_id, key, Vec::new()); }
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
-            if row.waiting.is_empty() { row.waiting = waiting; } else {
-                row.waiting.append(&mut waiting);
-                rune_core::sort::small_sort_unstable_by(&mut row.waiting, |a, b| a < b);
-                row.waiting.dedup_by(|a, b| a.0 == b.0);
-            }
+            super::collect::merge_waiting(&mut row.waiting, &mut row.waiting_bytes, &mut row.overflow_gen, waiting, start_gen);
             self.order.touch(row.slot);
-            return;
         }
-        self.set_waiting(runtime_id, key, waiting);
     }
 
     /// Row `(runtime_id, key)`'s version, moved when `advance` says a source it waits on finished.
     /// A row still waiting counts as used, so it isn't dropped before the finish it waits for.
-    pub(super) fn version(
-        &mut self,
-        runtime_id: u64,
-        key: &str,
-        advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool,
-    ) -> u64 {
-        let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else {
-            return 0;
-        };
-        if row.waiting.is_empty() {
+    #[cfg(test)]
+    pub(super) fn version(&mut self, runtime_id: u64, key: &str, advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool) -> u64 {
+        self.version_with_gen(runtime_id, key, 0, advance)
+    }
+
+    pub(super) fn version_with_gen(&mut self, runtime_id: u64, key: &str, cur_gen: u64, advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool) -> u64 {
+        let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else { return 0 };
+        if let Some(since) = &mut row.overflow_gen {
+            self.order.touch(row.slot);
+            if *since != cur_gen { *since = cur_gen; row.version = row.version.wrapping_add(1); }
             return row.version;
         }
+        if row.waiting.is_empty() { return row.version; }
         self.order.touch(row.slot);
-        if advance(&mut row.waiting) {
-            row.version = row.version.wrapping_add(1);
-        }
+        if advance(&mut row.waiting) { row.version = row.version.wrapping_add(1); }
         row.version
     }
 
@@ -832,6 +828,16 @@ impl Rows {
     #[cfg(test)]
     pub(super) fn contains(&self, runtime_id: u64, key: &str) -> bool {
         self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key))
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_len(&self, runtime_id: u64, key: &str) -> usize {
+        self.rows.get(&runtime_id).and_then(|by_key| by_key.get(key)).map_or(0, |r| r.waiting.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_overflowed(&self, runtime_id: u64, key: &str) -> bool {
+        self.rows.get(&runtime_id).and_then(|by_key| by_key.get(key)).is_some_and(|r| r.overflow_gen.is_some())
     }
 }
 
