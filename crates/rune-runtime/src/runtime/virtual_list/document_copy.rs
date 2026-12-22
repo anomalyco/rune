@@ -391,19 +391,48 @@ impl RuntimeCore {
     }
 
     /// Builds a cached [`LazyVirtualSelection`] for `Tx` and `El::on_selection_change`. When an
-    /// `El::virtual_document_copy` provider covers the selection, collects only the 1–2 mounted or
-    /// pinned endpoint pieces so neither intermediate rows nor the full selected string are built
-    /// unless a handler explicitly calls `Tx::text_selection` / `SelectionChange::selection`.
+    /// `El::virtual_document_copy` provider covers the selection, keeps the provider lazy until a
+    /// handler calls `Tx::text_selection` / `SelectionChange::selection`. When every selected text
+    /// is already mounted (or both endpoints lie in the same pinned offscreen row), captures the
+    /// full `CopyJoin` fallback without building unmounted rows so a declining (`None`) provider
+    /// preserves middle pieces and `truncated() == false`; otherwise captures only the 1–2 mounted
+    /// or pinned endpoint pieces.
     #[doc(hidden)] pub fn lazy_virtual_selection(&self) -> Option<LazyVirtualSelection> {
         let resolved = self.resolve_virtual_document_ends()?;
         if !resolved.inner_selection_copy
             && let Some((p, provider)) = self.tree.virtual_document_copy_provider(resolved.list_node)
         {
-            let same_end = resolved.start.row_key == resolved.end.row_key
-                && resolved.start.child_path == resolved.end.child_path;
+            let range = VirtualDocumentCopyRange {
+                revision: provider.revision,
+                start: resolved.start,
+                end: resolved.end,
+                backward: resolved.backward,
+                list_path: strip_relative_path(resolved.list_path, Some(self.tree.node(p).path.as_str())),
+            };
+            if !self.selection_spans_unmounted()
+                && (!self.is_host_selection()
+                    || (resolved.first_end.is_some() && resolved.last_end.is_some()))
+            {
+                let ranges = self.selection_ranges_impl();
+                let texts = ranges.iter().map(|&(i, a, b)| self.selected_piece(i, a..b, None)).collect();
+                let (text, _) = self.join_mounted_ranges(&ranges, usize::MAX, |_, _, _| {});
+                return Some(LazyVirtualSelection::with_provider_collected(range, provider, texts, text, false));
+            }
+            if let (Some(EndRef::Offscreen(vi0, ti0)), Some(EndRef::Offscreen(vi1, ti1))) =
+                (resolved.first_end, resolved.last_end)
+                && vi0 == vi1
+                && ti0 != ti1
+                && let Some(g_path) = self.end_group_path(EndRef::Offscreen(vi0, ti0))
+                && let Some((texts, text, truncated)) =
+                    self.collect_same_pinned_row(vi0, ti0, resolved.first_byte, ti1, resolved.last_byte, g_path, None)
+            {
+                return Some(LazyVirtualSelection::with_provider_collected(range, provider, texts, text, truncated));
+            }
+            let same_end = range.start.row_key == range.end.row_key
+                && range.start.child_path == range.end.child_path;
             let has_middle = if same_end {
                 false
-            } else if resolved.start.row_index + 1 < resolved.end.row_index {
+            } else if range.start.row_index + 1 < range.end.row_index {
                 true
             } else if let (Some(fe), Some(le)) = (resolved.first_end, resolved.last_end) {
                 self.has_group_text_between_endpoints(resolved.list_node, fe, le)
@@ -430,13 +459,6 @@ impl RuntimeCore {
                     endpoints.push(piece);
                 }
             }
-            let range = VirtualDocumentCopyRange {
-                revision: provider.revision,
-                start: resolved.start,
-                end: resolved.end,
-                backward: resolved.backward,
-                list_path: strip_relative_path(resolved.list_path, Some(self.tree.node(p).path.as_str())),
-            };
             return Some(LazyVirtualSelection::with_provider(range, provider, endpoints, has_middle));
         }
         Some(LazyVirtualSelection::range_only(VirtualDocumentCopyRange {

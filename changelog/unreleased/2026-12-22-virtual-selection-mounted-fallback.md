@@ -1,0 +1,1 @@
+- Preserve full `CopyJoin` selected pieces and `truncated() == false` in `Tx::text_selection()` and `SelectionChange::selection()` when an `El::virtual_document_copy` provider declines (`None`) for a fully mounted selection or a selection within one pinned offscreen row, keeping provider invocation lazy (Refs anomalyco/opencode#75060).
