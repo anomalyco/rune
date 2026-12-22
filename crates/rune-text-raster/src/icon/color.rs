@@ -703,7 +703,11 @@ fn rasterize(
     if let Some(source) = reload_body {
         let weak = Arc::downgrade(&doc);
         pixels.set_gpu_only(w, h, rgba);
+        let expected_gen = pixels.signature().1;
         pixels.on_reload(move |target| {
+            if target.signature().1 != expected_gen {
+                return;
+            }
             let rendered = if let Some(d) = weak.upgrade() {
                 render_doc(&d, px, current_rgba, one_rgb, stroke_scale)
             } else {
@@ -711,9 +715,9 @@ fn rasterize(
                     .and_then(|d| render_doc(&d, px, current_rgba, one_rgb, stroke_scale))
             };
             if let Some((rw, rh, bytes)) = rendered {
-                target.restore_gpu_only(rw, rh, bytes);
+                target.restore_gpu_only_if_generation(expected_gen, rw, rh, bytes);
             }
-            // On failure, `reload_episode` stays latched so a failing reload never loops per frame.
+            // On failure or stale generation, `reload_episode` stays latched so reloads never loop per frame.
         });
     } else {
         pixels.set(w, h, rgba);

@@ -356,3 +356,39 @@ fn gpu_only_color_icon_restore_preserves_generation_and_existing_atlas_slot() {
     assert_eq!(got1, Some([0, 0xff, 0, 255]));
     assert!(px.rgba().is_empty());
 }
+
+#[cfg(feature = "svg")]
+#[test]
+fn replaced_color_icon_pixels_does_not_restore_stale_svg_on_second_atlas() {
+    let mut text = TextSystem::default();
+    let px = text.color_icon(&OWN, 16, Color::WHITE, false).expect("own icon").clone();
+    let orig_sig = px.signature();
+
+    let replaced = [0x11, 0x22, 0xee, 0xff];
+    px.set_gpu_only(16, 16, replaced.repeat(16 * 16));
+    let replaced_sig = px.signature();
+    assert_ne!(replaced_sig, orig_sig);
+
+    let mut atlas1 = ImageAtlas::default();
+    atlas1.set_backing(Backing::Gpu);
+    let p1 = atlas1.place(&px, [16.0, 16.0]).expect("place replaced pixels");
+    let mut got1 = None;
+    atlas1.drain_page_uploads(p1.page, false, |_, _, _, _, b| got1 = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got1, Some(replaced));
+    assert!(px.rgba().is_empty(), "GPU upload releases replaced CPU bytes");
+    atlas1.end_frame();
+
+    let mut atlas2 = ImageAtlas::default();
+    atlas2.set_backing(Backing::Gpu);
+    assert!(
+        atlas2.place(&px, [16.0, 16.0]).is_none(),
+        "stale SVG on_reload must not restore original icon bytes over replaced pixels"
+    );
+    assert_eq!(px.signature(), replaced_sig);
+    assert!(px.rgba().is_empty());
+    assert!(atlas1.all_shown_current());
+
+    assert!(!px.restore_gpu_only_if_generation(orig_sig.1, 16, 16, [0, 0xff, 0, 255].repeat(16 * 16)));
+    assert_eq!(px.signature(), replaced_sig);
+    assert!(px.rgba().is_empty());
+}

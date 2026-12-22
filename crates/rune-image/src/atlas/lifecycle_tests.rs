@@ -180,3 +180,42 @@ fn sync_restore_gpu_only_places_same_frame_without_bumping_generation() {
     assert_eq!(pending_reloads.load(Ordering::SeqCst), 1);
     assert!(pending.needs_reload());
 }
+
+#[test]
+fn restore_gpu_only_if_generation_ignores_stale_generation_and_wrong_state() {
+    let orig = [24, 180, 96, 255];
+    let replaced = [210, 40, 120, 255];
+    let px = Pixels::from_rgba_gpu_only(16, 16, orig.repeat(16 * 16));
+    let orig_gen = px.signature().1;
+
+    assert!(!px.restore_gpu_only_if_generation(orig_gen, 16, 16, orig.repeat(16 * 16)));
+    assert!(!px.restore_gpu_only_if_generation(0, 16, 16, orig.repeat(16 * 16)));
+
+    let mut atlas1 = ImageAtlas::default();
+    atlas1.set_backing(Backing::Gpu);
+    let p1 = atlas1.place(&px, [16.0, 16.0]).expect("place original");
+    atlas1.drain_page_uploads(p1.page, false, |_, _, _, _, _| {});
+    assert!(px.rgba().is_empty());
+
+    assert!(px.restore_gpu_only_if_generation(orig_gen, 16, 16, orig.repeat(16 * 16)));
+    assert_eq!(px.signature().1, orig_gen);
+
+    px.set_gpu_only(16, 16, replaced.repeat(16 * 16));
+    let next_gen = px.signature().1;
+    assert_ne!(next_gen, orig_gen);
+    let p1_next = atlas1.place(&px, [16.0, 16.0]).expect("place replacement");
+    atlas1.drain_page_uploads(p1_next.page, false, |_, _, _, _, _| {});
+    assert!(px.rgba().is_empty());
+
+    assert!(!px.restore_gpu_only_if_generation(orig_gen, 16, 16, orig.repeat(16 * 16)));
+    assert_eq!(px.signature().1, next_gen);
+    assert!(px.rgba().is_empty());
+
+    assert!(!px.restore_gpu_only_if_generation(next_gen, 8, 8, replaced.repeat(8 * 8)));
+    assert!(!px.restore_gpu_only_if_generation(next_gen, 0, 0, Vec::new()));
+    assert!(px.rgba().is_empty());
+
+    assert!(px.restore_gpu_only_if_generation(next_gen, 16, 16, replaced.repeat(16 * 16)));
+    assert_eq!(px.signature().1, next_gen);
+    assert_eq!(&px.rgba()[..4], &replaced);
+}
