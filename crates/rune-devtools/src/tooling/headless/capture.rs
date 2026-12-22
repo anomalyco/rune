@@ -159,32 +159,6 @@ impl OutputSink<'_> {
         Ok(())
     }
 
-    /// Fast path for standalone RGBA8 `--snap` frames with no `--cpu-boot` hook or traffic-light
-    /// overlay: encodes directly from the mapped staging slice (or a direct-stride crop) without
-    /// allocating a full-frame `Vec<u8>`. Returns `None` when the frame needs `deliver_frame`.
-    pub(super) fn try_deliver_mapped_snap(
-        &self,
-        shot: FrameShot,
-        format: rune_gpu::TextureFormat,
-        mapped: &crate::tooling::record::MappedReadback<'_>,
-    ) -> Option<Result<(), String>> {
-        let path = self.args.snap.as_deref()?;
-        if !shot.shot.snap
-            || shot.shot.dump
-            || shot.shot.video
-            || shot.shot.sink
-            || !is_passthrough_rgba8(format)
-            || mapped.height != shot.hp
-            || (shot.wp as usize).checked_mul(4) != Some(mapped.row_bytes)
-            || self.cpu_boot.borrow().is_some()
-            || shot.chrome.is_some_and(|c| c.traffic_light_rects_in(shot.size.0, crate::labels::rtl()).is_some())
-        {
-            return None;
-        }
-        let rect = self.snap_crop.get().unwrap_or([0, 0, shot.wp, shot.hp]);
-        Some(write_mapped_rgba8_snap(path, shot.wp, shot.hp, mapped, rect))
-    }
-
     #[doc(hidden)] pub fn rebind(&mut self, px: (u32, u32)) -> Result<bool, String> {
         if self.strip_size.is_none() {
             self.crops_px = crate::tooling::strip::crops_px(&self.args.crops, self.scale, px)?;
@@ -298,6 +272,55 @@ pub(super) fn write_mapped_rgba8_snap(
         .map_err(|e| crate::tooling::path_error(path, &e))
 }
 
+struct MappedDecodeCtx<'a> {
+    args: &'a Args,
+    snap_crop: &'a std::cell::Cell<Option<[u32; 4]>>,
+    cpu_boot: &'a std::cell::RefCell<Option<crate::render::cpu_boot::tool::Tool>>,
+    format: rune_gpu::TextureFormat,
+    premultiplied: bool,
+    high_depth: bool,
+    srgb_blend: bool,
+    encode: crate::tooling::CaptureEncode,
+}
+
+fn try_deliver_mapped_snap(
+    ctx: &MappedDecodeCtx<'_>,
+    shot: FrameShot,
+    mapped: &crate::tooling::record::MappedReadback<'_>,
+) -> Option<Result<(), String>> {
+    let path = ctx.args.snap.as_deref()?;
+    if !shot.shot.snap || shot.shot.dump || shot.shot.video || shot.shot.sink
+        || !is_passthrough_rgba8(ctx.format)
+        || mapped.height != shot.hp
+        || (shot.wp as usize).checked_mul(4) != Some(mapped.row_bytes)
+        || ctx.cpu_boot.borrow().is_some()
+        || shot.chrome.is_some_and(|c| c.traffic_light_rects_in(shot.size.0, crate::labels::rtl()).is_some())
+    {
+        return None;
+    }
+    let rect = ctx.snap_crop.get().unwrap_or([0, 0, shot.wp, shot.hp]);
+    Some(write_mapped_rgba8_snap(path, shot.wp, shot.hp, mapped, rect))
+}
+
+fn deliver_mapped_or_raw(
+    ctx: &MappedDecodeCtx<'_>,
+    shot: FrameShot,
+    mapped: &crate::tooling::record::MappedReadback<'_>,
+    first_err: &mut Option<String>,
+    deliver: &mut impl FnMut(FrameShot, DecodedFrame) -> Result<(), String>,
+) {
+    if first_err.is_some() { return; }
+    let res = try_deliver_mapped_snap(ctx, shot, mapped).unwrap_or_else(|| {
+        let Some(raw) = rune_staging::try_unpad_rows(mapped.data, mapped.row_bytes, mapped.height, mapped.padded_row) else {
+            return Err("failed to allocate GPU readback pixel buffer".to_owned());
+        };
+        let need_rgba16 = ctx.high_depth && (shot.shot.video || (shot.shot.dump && ctx.args.out.is_some()));
+        let need_rgba8 = !need_rgba16 || shot.shot.snap || shot.shot.sink || (shot.shot.dump && ctx.args.strip.is_some());
+        deliver(shot, DecodedFrame::decode_raw(raw, ctx.format, ctx.premultiplied, ctx.srgb_blend, ctx.encode, need_rgba8, need_rgba16))
+    });
+    if let Err(err) = res { *first_err = Some(err); }
+}
+
 /// Keeps fixed-dimension sinks (`--strip` tiles and `--video` frames) aligned after a mid-run
 /// resize by cropping overflow and zero-padding shortfall from the top-left corner.
 #[doc(hidden)] pub fn fit_frame_size<'a>(
@@ -343,11 +366,14 @@ impl HeadlessLoop<'_> {
         )
     }
 
-    #[doc(hidden)] pub fn finish_readbacks(&mut self, sink: &mut OutputSink<'_>) -> Result<(), String> {
+    fn drain_readbacks(
+        &mut self,
+        wait: bool,
+        deliver: &mut impl FnMut(FrameShot, DecodedFrame) -> Result<(), String>,
+    ) -> Result<(), String> {
         let encode = self.gpu_encode();
-        let has_out = self.args.out.is_some();
-        let has_strip = self.args.strip.is_some();
-        let single_shot = !self.has_video && !self.has_sink && !has_out && !has_strip;
+        let (args, snap_crop, cpu_boot) = (self.args, self.snap_crop, self.cpu_boot);
+        let single_shot = !self.has_video && !self.has_sink && args.out.is_none() && args.strip.is_none();
         let Some(g) = self.gpu.as_deref_mut() else { return Ok(()) };
         let (high_depth, srgb_blend) = (
             crate::tooling::record::is_high_depth_format(g.target_format),
@@ -356,35 +382,31 @@ impl HeadlessLoop<'_> {
         let mut first_err: Option<String> = None;
         let poll_res = {
             let Some(rb) = g.readback.as_mut() else { return Ok(()) };
-            let (fmt, premul) = (rb.format(), rb.premultiplied());
-            rb.try_finish_mapped_with(&g.gpu.device, |shot, mapped| {
-                if first_err.is_some() { return Ok(()); }
-                let res = if let Some(fast) = sink.try_deliver_mapped_snap(shot, fmt, &mapped) {
-                    fast
-                } else {
-                    let Some(raw) = rune_staging::try_unpad_rows(
-                        mapped.data,
-                        mapped.row_bytes,
-                        mapped.height,
-                        mapped.padded_row,
-                    ) else {
-                        first_err = Some("failed to allocate GPU readback pixel buffer".to_owned());
-                        return Ok(());
-                    };
-                    let need_rgba16 = high_depth && (shot.shot.video || (shot.shot.dump && has_out));
-                    let need_rgba8 = !need_rgba16 || shot.shot.snap || shot.shot.sink || (shot.shot.dump && has_strip);
-                    let frame = DecodedFrame::decode_raw(raw, fmt, premul, srgb_blend, encode, need_rgba8, need_rgba16);
-                    sink.deliver_frame(shot, frame)
-                };
-                if let Err(err) = res { first_err = Some(err); }
-                Ok(())
-            })
+            let ctx = MappedDecodeCtx {
+                args, snap_crop, cpu_boot, format: rb.format(), premultiplied: rb.premultiplied(),
+                high_depth, srgb_blend, encode,
+            };
+            if wait {
+                rb.try_finish_mapped_with(&g.gpu.device, |shot, mapped| {
+                    deliver_mapped_or_raw(&ctx, shot, &mapped, &mut first_err, deliver);
+                    Ok(())
+                })
+            } else {
+                rb.try_ready_mapped_with(&g.gpu.device, |shot, mapped| {
+                    deliver_mapped_or_raw(&ctx, shot, &mapped, &mut first_err, deliver);
+                    Ok(())
+                })
+            }
         };
         if single_shot && g.readback.as_ref().is_some_and(|rb| rb.pending.is_empty()) {
             g.readback = None;
         }
         if let Some(err) = first_err { return Err(err); }
         poll_res
+    }
+
+    #[doc(hidden)] pub fn finish_readbacks(&mut self, sink: &mut OutputSink<'_>) -> Result<(), String> {
+        self.drain_readbacks(true, &mut |shot, frame| sink.deliver_frame(shot, frame))
     }
 
     #[doc(hidden)] pub fn make_readback_room(
@@ -478,21 +500,8 @@ impl HeadlessLoop<'_> {
         &mut self,
         deliver: &mut impl FnMut(FrameShot, DecodedFrame) -> Result<(), String>,
     ) {
-        if self.gpu.as_ref().is_none_or(|g| g.readback.is_none()) { return; }
-        let res = {
-            let g = self.gpu.as_mut().unwrap();
-            let rb = g.readback.as_mut().unwrap();
-            let (rb_fmt, rb_premul) = (rb.format(), rb.premultiplied());
-            rb.try_ready_raw(&g.gpu.device).map(|done| (done, rb_fmt, rb_premul))
-        };
-        match res {
-            Ok((done, rb_fmt, rb_premul)) => {
-                for (shot, raw) in done {
-                    let frame = self.decode_readback_frame(shot, raw, rb_fmt, rb_premul);
-                    if let Err(err) = deliver(shot, frame) { self.error.get_or_insert(err); }
-                }
-            }
-            Err(err) => { self.error.get_or_insert(err); }
+        if let Err(err) = self.drain_readbacks(false, deliver) {
+            self.error.get_or_insert(err);
         }
     }
 }
