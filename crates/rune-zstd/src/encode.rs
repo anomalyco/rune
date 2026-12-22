@@ -164,11 +164,32 @@ fn hash4(src: &[u8], pos: usize) -> usize {
 
 #[inline]
 fn match_len(src: &[u8], a: usize, b: usize, limit: usize) -> usize {
-    let mut n = 0;
-    while n < limit && src[a + n] == src[b + n] {
-        n += 1;
+    let (ca, ra) = src[a..a + limit].as_chunks::<8>();
+    let (cb, rb) = src[b..b + limit].as_chunks::<8>();
+    for (idx, (wa, wb)) in ca.iter().zip(cb).enumerate() {
+        let diff = u64::from_le_bytes(*wa) ^ u64::from_le_bytes(*wb);
+        if diff != 0 {
+            return idx * 8 + (diff.trailing_zeros() >> 3) as usize;
+        }
     }
-    n
+    let base = ca.len() * 8;
+    for (idx, (&ba, &bb)) in ra.iter().zip(rb).enumerate() {
+        if ba != bb {
+            return base + idx;
+        }
+    }
+    limit
+}
+
+#[inline]
+fn is_all_same_byte(bytes: &[u8]) -> bool {
+    let Some((&first, _)) = bytes.split_first() else {
+        return true;
+    };
+    let pattern = u64::from_le_bytes([first; 8]);
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    chunks.iter().all(|chunk| u64::from_le_bytes(*chunk) == pattern)
+        && rem.iter().all(|&b| b == first)
 }
 
 #[inline]
@@ -287,7 +308,7 @@ pub(crate) fn write_frame_header(
 }
 
 fn write_raw_or_rle_literals(out: &mut Vec<u8>, literals: &[u8]) {
-    let is_rle = literals.len() >= 2 && literals[1..].iter().all(|&b| b == literals[0]);
+    let is_rle = literals.len() >= 2 && is_all_same_byte(literals);
     let lit_type: u8 = u8::from(is_rle);
     let len = literals.len();
     if len < 32 {
@@ -379,7 +400,7 @@ pub(crate) fn encode_block(
         write_block_header(out, last, 0, 0);
         return;
     }
-    if block_len >= 2 && block[1..].iter().all(|&b| b == block[0]) {
+    if block_len >= 2 && is_all_same_byte(block) {
         write_block_header(out, last, 1, block_len);
         out.push(block[0]);
         return;
@@ -427,6 +448,8 @@ pub(crate) fn encode_block(
         let stop_len = cfg.nice_len.min(max_match);
         if max_match >= 4 && best_len < stop_len {
             let h = hash4(src, pos);
+            let target4 = u32::from_le_bytes([src[pos], src[pos + 1], src[pos + 2], src[pos + 3]]);
+            let mut end_byte = src[pos + best_len];
             let mut cand = scratch.head[h];
             let mut chain = cfg.max_chain;
             let min_pos = pos.saturating_sub(max_dist);
@@ -435,8 +458,8 @@ pub(crate) fn encode_block(
                 if c < min_pos || c >= pos {
                     break;
                 }
-                if src[c + best_len] == src[pos + best_len]
-                    && src[c..c + 4] == src[pos..pos + 4]
+                if src[c + best_len] == end_byte
+                    && u32::from_le_bytes([src[c], src[c + 1], src[c + 2], src[c + 3]]) == target4
                 {
                     let ml = 4 + match_len(src, c + 4, pos + 4, max_match - 4);
                     if ml > best_len {
@@ -445,6 +468,7 @@ pub(crate) fn encode_block(
                         if best_len >= stop_len {
                             break;
                         }
+                        end_byte = src[pos + best_len];
                     }
                 }
                 let next = scratch.prev[c & ENC_WINDOW_MASK];
@@ -556,3 +580,7 @@ pub fn compress_with_scratch(
         out.extend_from_slice(&cs.to_le_bytes());
     }
 }
+
+#[cfg(test)]
+#[path = "codec_fast_tests.rs"]
+mod codec_fast_tests;
