@@ -29,7 +29,7 @@ fn vec_cap_bytes<T>(v: &Vec<T>) -> usize {
     }
 }
 
-/// Bitpacked subtree flags collected in one pass by [`seal_memo_el`].
+/// Bitpacked subtree flags collected in one pass by [`seal_memo_el_with`].
 #[derive(Clone, Copy, Default)]
 #[doc(hidden)] pub struct SealFlags(u16);
 
@@ -197,6 +197,10 @@ pub(super) enum SealWork<'a> {
     Handlers(DeferredHandlers),
 }
 
+/// Inline-buffered DFS work stack for [`seal_memo_el_with`], keeping up to 16 deferred
+/// sibling/portal frames on the stack before spilling to the heap for deeper chains.
+pub(super) type SealWorkStack<'a> = rune_core::SmallBuf<SealWork<'a>, 16>;
+
 /// Resolves the explicit, content-independent [`Flow`](crate::el::Flow) inside `el` when an
 /// ancestor or `el` itself sets `El::dir(Ltr | Rtl)` inside the memo without crossing an
 /// `InputSpec`, `TextDir::ByteOrder`, or `Direction::Auto`.
@@ -266,10 +270,9 @@ pub(super) fn seal_memo_el_with<'a>(
     scale: f32,
     initial_ctx: SealCtx,
     shared_root: Option<&El>,
-    hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
-    work: &mut Vec<SealWork<'a>>,
+    work: &mut SealWorkStack<'a>,
 ) -> SubtreeSeal {
     work.clear();
     let mut cur = el;
@@ -283,7 +286,7 @@ pub(super) fn seal_memo_el_with<'a>(
             secure: cur_ctx.secure || el_is_secure(cur),
         };
         let (ns, has_portals, deferred_handlers) = seal_memo_node(
-            cur, scale, node_ctx, shared, hashes, closure_seen, shared_extra_seen,
+            cur, scale, node_ctx, shared, closure_seen, shared_extra_seen,
         );
         shared = None;
         total.flags = total.flags.union(ns.flags.intersect(mask));
@@ -356,17 +359,18 @@ pub(super) fn seal_memo_el_with<'a>(
     }
 }
 
+#[cfg(test)]
 #[doc(hidden)] pub fn seal_memo_el(
     el: &mut El,
     scale: f32,
     shared_root: Option<&El>,
-    hashes: &mut Vec<u64>,
+    _hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> SubtreeSeal {
-    let mut work = Vec::new();
+    let mut work = SealWorkStack::new();
     seal_memo_el_with(
-        el, scale, SealCtx::default(), shared_root, hashes, closure_seen, shared_extra_seen, &mut work,
+        el, scale, SealCtx::default(), shared_root, closure_seen, shared_extra_seen, &mut work,
     )
 }
 
@@ -375,7 +379,6 @@ fn seal_memo_node(
     scale: f32,
     node_ctx: SealCtx,
     shared_root: Option<&El>,
-    hashes: &mut Vec<u64>,
     closure_seen: &mut rune_core::HashSet<usize>,
     shared_extra_seen: &mut rune_core::HashMap<usize, usize>,
 ) -> (SubtreeSeal, bool, Option<DeferredHandlers>) {
@@ -616,12 +619,12 @@ fn seal_memo_node(
         }
     }
 
-    if !flags.has(SealFlags::DUPLICATE_KEYS)
-        && el.cold.get().is_none_or(|c| c.virtual_estimate.is_none())
-        && !(el.memo_children().is_some() && el.children.is_empty())
-    {
+    if !flags.has(SealFlags::DUPLICATE_KEYS) && !el.children.is_empty() {
         let shared_kids: &[El] = el.memo_children().map_or(&[], |m| &m.children);
-        if !crate::input::key_diagnostics::unique(shared_kids, &el.children, hashes) {
+        if shared_kids.len() + el.children.len() > 1
+            && el.cold.get().is_none_or(|c| c.virtual_estimate.is_none())
+            && !crate::input::key_diagnostics::unique(shared_kids, &el.children, &mut Vec::new())
+        {
             flags.insert_if(SealFlags::DUPLICATE_KEYS, true);
         }
     }
