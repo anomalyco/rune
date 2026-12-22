@@ -10,16 +10,24 @@
 //! `spatial_id` (including identity-only spatial tables where `flat_fallback_spatial_nodes` passed
 //! `&[]`), this module:
 //! 1. Ensures pinned per-kind pipelines are started and ready without Frame-1 deferral.
-//! 2. Checks every required `RunKind`'s specific pinned slot (respecting `RUNE_PINNED=off` and
-//!    spatial fast-path blocks) rather than accepting any single ready slot.
+//! 2. Checks every required `RunKind`'s specific pinned slot at **pass** granularity (tracking
+//!    `Kind::Layer`..`Kind::LayerEnd` depth so offscreen layers, which render grayscale, do not
+//!    rely on the window-only `glyph_lcd_atlas` pipeline; honoring `RUNE_PINNED=off` and spatial
+//!    fast-path blocks).
 //! 3. Lazily compiles outline-free Classic `shader.wgsl` against the renderer's layout when a
-//!    general fallback is needed and a runtime WGSL compiler is registered (never caching `None`
-//!    merely because no compiler was registered yet, so later registration works).
+//!    general fallback is needed, a runtime WGSL compiler is registered (never caching `None`
+//!    merely because no compiler was registered yet), and **no** instance in the frame (tagged or
+//!    untagged) is a Windfoil-only record (`OutlineGlyph`, `LcdOutlineGlyph`, or uncovered
+//!    `LcdGlyph` whose 3-texel `lcd_mask` Classic cannot sample) that would lose fidelity under
+//!    the Classic base pipeline.
 //! 4. Falls back to CPU-flattening nonzero `spatial_id` instances to `spatial_id = 0` (exact
 //!    offset translation, opacity scaling, and up-to-4-hop clip/fade composition) whenever Classic
-//!    is unavailable (no WGSL compiler / lean build), an outline glyph lacks `PINNED_SLOT_GLYPH`,
-//!    or the frame uses extra formats or additive `Blend::PlusLighter` layers where pinned
-//!    splitting is disabled.
+//!    cannot be used or the frame uses extra formats or additive `Blend::PlusLighter` layers.
+//! 5. Retains the unflattened source instances on spatial WARP frames so a later
+//!    `set_spatial_nodes()` without `prepare` re-flattens and stages updated geometry, and a later
+//!    `add_format()` / `add_layer_target_format()` / `set_format()` without `prepare` immediately
+//!    flattens tagged geometry (including chunk-mode frames) before drawing on the secondary
+//!    format.
 
 #![forbid(unsafe_code)]
 
@@ -28,7 +36,9 @@ use crate::variant::{
     PINNED_SLOT_GLYPH, PINNED_SLOT_IMAGE_FAST, PINNED_SLOT_RECT_FAST, PINNED_SLOT_RECT_OPAQUE,
     PINNED_SLOTS,
 };
-use crate::{Instance, Kind, MAX_SPATIAL_NODES, SPATIAL_PARAMS_MASK, SPATIAL_PARAMS_TAG, SpatialNode};
+use crate::{
+    Blend, Instance, Kind, MAX_SPATIAL_NODES, SPATIAL_PARAMS_MASK, SPATIAL_PARAMS_TAG, SpatialNode,
+};
 
 const SPATIAL_ID_PAYLOAD_MASK: u32 = 0x000F_FFF0;
 
@@ -42,19 +52,20 @@ pub(crate) fn instance_has_spatial_id(inst: &Instance) -> bool {
 }
 
 /// Returns `true` when `kind` cannot be rendered solely by a specialized pinned or LCD-atlas
-/// pipeline under `(ready, has_lcd_atlas, is_lcd_frame)` without hitting the general base pipeline.
+/// pipeline under `(ready, pass_has_lcd_atlas, pass_is_lcd)` without hitting the general base
+/// pipeline.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[inline]
 pub(crate) const fn kind_needs_general_fallback(
     kind: RunKind,
     ready: [bool; PINNED_SLOTS],
-    has_lcd_atlas: bool,
-    is_lcd_frame: bool,
+    pass_has_lcd_atlas: bool,
+    pass_is_lcd: bool,
 ) -> bool {
-    match kind.pipeline(ready, is_lcd_frame) {
+    match kind.pipeline(ready, pass_is_lcd) {
         RunPipeline::General => true,
         RunPipeline::Lcd => match kind {
-            RunKind::LcdGlyph => !has_lcd_atlas && !ready[PINNED_SLOT_GLYPH],
+            RunKind::LcdGlyph => !pass_has_lcd_atlas && !ready[PINNED_SLOT_GLYPH],
             RunKind::LcdOutlineGlyph => !ready[PINNED_SLOT_GLYPH],
             _ => true,
         },
@@ -62,12 +73,107 @@ pub(crate) const fn kind_needs_general_fallback(
     }
 }
 
+/// Returns `true` when `kind` requires Windfoil (`outline.wgsl` curves or 3-texel `lcd_mask`) and
+/// is not covered by a specialized Windfoil-capable pipeline (`glyph_lcd_atlas` on a root LCD pass
+/// or `PINNED_SLOT_GLYPH`), so routing the pass's base pipeline to outline-free Classic
+/// `shader.wgsl` would misrender it—even if the instance itself has `spatial_id == 0`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[inline]
+pub(crate) const fn kind_incompatible_with_classic_base(
+    kind: RunKind,
+    ready: [bool; PINNED_SLOTS],
+    pass_has_lcd_atlas: bool,
+    pass_is_lcd: bool,
+) -> bool {
+    match kind {
+        RunKind::OutlineGlyph | RunKind::LcdOutlineGlyph => !ready[PINNED_SLOT_GLYPH],
+        RunKind::LcdGlyph => !(pass_is_lcd && pass_has_lcd_atlas) && !ready[PINNED_SLOT_GLYPH],
+        _ => false,
+    }
+}
+
+/// Summary of pass-level WARP spatial fallback requirements across an instance stream.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanSummary {
+    /// At least one tagged (`spatial_id != 0`) instance requires a general base pipeline.
+    pub(crate) needs_general: bool,
+    /// At least one instance (tagged or untagged) would lose Windfoil outline/`lcd_mask`
+    /// semantics if the pass's base pipeline were switched to outline-free Classic.
+    pub(crate) any_classic_incompatible: bool,
+    /// Frame contains an additive `Blend::PlusLighter` layer marker.
+    pub(crate) has_additive: bool,
+    /// Frame contains any `Kind::Layer` or `Kind::LayerEnd` marker.
+    pub(crate) has_layers: bool,
+}
+
+impl ScanSummary {
+    /// Returns `(force_flatten, needs_fallback)` given `has_extra_formats` and
+    /// `layer_format_differs`.
+    #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+    #[inline]
+    pub(crate) const fn resolve(
+        self,
+        has_extra_formats: bool,
+        layer_format_differs: bool,
+    ) -> (bool, bool) {
+        let force_flatten = (self.needs_general && self.any_classic_incompatible)
+            || self.has_additive
+            || has_extra_formats
+            || (self.has_layers && layer_format_differs);
+        (force_flatten, self.needs_general || force_flatten)
+    }
+}
+
+/// Scans `instances` in painter order tracking `Kind::Layer`..`Kind::LayerEnd` depth so window
+/// LCD atlas readiness only applies at root (`layer_depth == 0`), matching `Renderer::draw_pipeline`.
+#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+pub(crate) fn scan_instances_requirements(
+    instances: &[Instance],
+    ready: [bool; PINNED_SLOTS],
+    root_has_lcd_atlas: bool,
+    root_is_lcd: bool,
+) -> ScanSummary {
+    let mut out = ScanSummary::default();
+    let mut layer_depth = 0usize;
+    for inst in instances {
+        let pass_depth = match inst.kind() {
+            Some(Kind::Layer) => {
+                out.has_layers = true;
+                if inst.layer_blend() == Blend::PlusLighter {
+                    out.has_additive = true;
+                }
+                let parent_depth = layer_depth;
+                layer_depth += 1;
+                parent_depth
+            }
+            Some(Kind::LayerEnd) => {
+                out.has_layers = true;
+                layer_depth = layer_depth.saturating_sub(1);
+                continue;
+            }
+            _ => layer_depth,
+        };
+        let kind = RunKind::of(inst);
+        let pass_is_lcd = root_is_lcd && pass_depth == 0;
+        let pass_has_lcd_atlas = root_has_lcd_atlas && pass_depth == 0;
+        if !out.any_classic_incompatible
+            && kind_incompatible_with_classic_base(kind, ready, pass_has_lcd_atlas, pass_is_lcd)
+        {
+            out.any_classic_incompatible = true;
+        }
+        if instance_has_spatial_id(inst)
+            && !out.needs_general
+            && kind_needs_general_fallback(kind, ready, pass_has_lcd_atlas, pass_is_lcd)
+        {
+            out.needs_general = true;
+        }
+    }
+    out
+}
+
 /// Builds the conservative draw-time pinned readiness mask used at `prepare` time to decide
 /// whether a WARP spatial frame needs Classic or CPU-flatten fallback.
-///
-/// Clears all slots when `pinned_off` (`RUNE_PINNED=off`), always clears `PINNED_SLOT_RECT_OPAQUE`
-/// because `opaque_safe` depends on draw-time viewport/origin, and clears `RectFast`/`ImageFast`
-/// when spatial fast-path blocks are active.
 #[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
 #[inline]
 pub(crate) const fn conservative_ready_mask(
@@ -154,6 +260,9 @@ pub(crate) struct WarpSpatialState {
     /// Whether the currently uploaded flat instance buffer was CPU-flattened to `spatial_id = 0`
     /// so draw passes do not need to replace `&self.pipeline` or force-split.
     pub(crate) flattened_current_frame: bool,
+    /// Unflattened source instances retained for spatial WARP frames so `set_spatial_nodes()`
+    /// and post-`prepare` `add_format()` / `set_format()` can re-flatten without another `prepare`.
+    raw_instances: Vec<Instance>,
     /// Reusable scratch buffer for CPU-flattened flat-path frames.
     flat_scratch: Vec<Instance>,
     #[cfg(any(test, feature = "test-hooks"))]
@@ -181,6 +290,14 @@ impl WarpSpatialState {
     pub(crate) fn return_flat_scratch(&mut self, mut buf: Vec<Instance>) {
         buf.clear();
         self.flat_scratch = buf;
+    }
+
+    #[inline]
+    fn clear_raw(&mut self) {
+        self.raw_instances.clear();
+        if self.raw_instances.capacity() > 4096 {
+            self.raw_instances.shrink_to_fit();
+        }
     }
 }
 
@@ -239,7 +356,7 @@ impl crate::Renderer {
                 shader,
                 self.format,
                 self.vertex_entry,
-                crate::Blend::SourceOver,
+                Blend::SourceOver,
             )
         })
         .ok()
@@ -247,39 +364,6 @@ impl crate::Renderer {
         let ok = built.is_some();
         self.pinned_building.warp.classic_general = Some((self.format, built));
         ok
-    }
-
-    fn instances_warp_requirements(&self, instances: &[Instance]) -> (bool, bool) {
-        let (ready, has_lcd_atlas) = self.warp_ready_and_atlas();
-        let is_lcd = self.lcd_frame;
-        let has_glyph_pinned = ready[PINNED_SLOT_GLYPH];
-        let mut needs_general = false;
-        let mut has_outline_without_k2 = false;
-        let mut has_additive = false;
-        let mut has_layers = false;
-        for inst in instances {
-            if matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd)) {
-                has_layers = true;
-                if inst.layer_blend() == crate::Blend::PlusLighter {
-                    has_additive = true;
-                }
-            }
-            if !instance_has_spatial_id(inst) {
-                continue;
-            }
-            let kind = RunKind::of(inst);
-            if !has_glyph_pinned && matches!(kind, RunKind::OutlineGlyph | RunKind::LcdOutlineGlyph) {
-                has_outline_without_k2 = true;
-            }
-            if !needs_general && kind_needs_general_fallback(kind, ready, has_lcd_atlas, is_lcd) {
-                needs_general = true;
-            }
-        }
-        let force_flatten = has_outline_without_k2
-            || has_additive
-            || !self.extra.is_empty()
-            || (has_layers && self.layer_format() != self.format);
-        (force_flatten, needs_general || force_flatten)
     }
 
     /// Prepares Windows DX12 WARP spatial-node protection for a flat `prepare_inner_impl` frame.
@@ -292,15 +376,25 @@ impl crate::Renderer {
         self.pinned_building.warp.flattened_current_frame = false;
         if !self.avoid_warp_uber_for_spatial() {
             self.pinned_building.warp.has_nonzero_spatial_ids = false;
+            self.pinned_building.warp.clear_raw();
             return None;
         }
         let has_nz = instances.iter().any(instance_has_spatial_id);
         self.pinned_building.warp.has_nonzero_spatial_ids = has_nz;
+        if has_nz {
+            self.pinned_building.warp.raw_instances.clear();
+            self.pinned_building.warp.raw_instances.extend_from_slice(instances);
+        } else {
+            self.pinned_building.warp.clear_raw();
+        }
         if !has_nz && !self.uploads.has_active_spatial_nodes() {
             return None;
         }
         self.ensure_warp_pinned_ready(device);
-        let (force_flatten, needs_general) = self.instances_warp_requirements(instances);
+        let (ready, has_lcd_atlas) = self.warp_ready_and_atlas();
+        let summary = scan_instances_requirements(instances, ready, has_lcd_atlas, self.lcd_frame);
+        let (force_flatten, needs_general) =
+            summary.resolve(!self.extra.is_empty(), self.layer_format() != self.format);
         if !needs_general {
             return None;
         }
@@ -341,47 +435,123 @@ impl crate::Renderer {
         self.pinned_building.warp.flattened_current_frame = false;
         if !self.avoid_warp_uber_for_spatial() {
             self.pinned_building.warp.has_nonzero_spatial_ids = false;
+            self.pinned_building.warp.clear_raw();
             return false;
         }
         let has_nz = chunks
             .iter()
             .any(|c| c.spatial_id != 0 || c.instances.iter().any(instance_has_spatial_id));
         self.pinned_building.warp.has_nonzero_spatial_ids = has_nz;
-        if !has_nz && !self.uploads.has_active_spatial_nodes() {
-            return false;
+        if !has_nz {
+            self.pinned_building.warp.clear_raw();
+            if !self.uploads.has_active_spatial_nodes() {
+                return false;
+            }
         }
         self.ensure_warp_pinned_ready(device);
         let (ready, has_lcd_atlas) = self.warp_ready_and_atlas();
-        let is_lcd = self.lcd_frame;
-        let has_glyph_pinned = ready[PINNED_SLOT_GLYPH];
-        let mut needs_general = false;
-        let mut has_outline_without_k2 = false;
+        let mut combined = ScanSummary::default();
         for c in chunks {
-            for inst in c.instances {
-                if !instance_has_spatial_id(inst) {
-                    continue;
-                }
-                let kind = RunKind::of(inst);
-                if !has_glyph_pinned
-                    && matches!(kind, RunKind::OutlineGlyph | RunKind::LcdOutlineGlyph)
-                {
-                    has_outline_without_k2 = true;
-                }
-                if !needs_general
-                    && kind_needs_general_fallback(kind, ready, has_lcd_atlas, is_lcd)
-                {
-                    needs_general = true;
+            let s = scan_instances_requirements(c.instances, ready, has_lcd_atlas, self.lcd_frame);
+            combined.needs_general |= s.needs_general;
+            combined.any_classic_incompatible |= s.any_classic_incompatible;
+            combined.has_additive |= s.has_additive;
+            combined.has_layers |= s.has_layers;
+        }
+        let (force_flatten, needs_general) =
+            combined.resolve(!self.extra.is_empty(), self.layer_format() != self.format);
+        let stay_chunked = !needs_general
+            || (!force_flatten && self.ensure_warp_classic_general(device))
+            || !has_nz;
+        if stay_chunked {
+            if has_nz {
+                self.pinned_building.warp.raw_instances.clear();
+                for c in chunks {
+                    self.pinned_building.warp.raw_instances.extend_from_slice(c.instances);
                 }
             }
-        }
-        let force_flatten = has_outline_without_k2 || !self.extra.is_empty();
-        if !force_flatten && !needs_general {
             return false;
         }
-        if !force_flatten && self.ensure_warp_classic_general(device) {
-            return false;
+        true
+    }
+
+    /// Whether a post-`prepare` `add_format`, `add_layer_target_format`, or `set_format` must
+    /// immediately flatten retained spatial instances before drawing on a secondary format.
+    #[inline]
+    pub(crate) fn warp_needs_reflatten_on_format_change(&self) -> bool {
+        self.avoid_warp_uber_for_spatial()
+            && !self.pinned_building.warp.flattened_current_frame
+            && !self.pinned_building.warp.raw_instances.is_empty()
+    }
+
+    /// Re-flattens retained `raw_instances` against the current spatial node table, stages them
+    /// into `self.instances`, deactivates chunk mode and compact glyphs, and rebuilds batches.
+    ///
+    /// Called on Windows DX12 WARP when `set_spatial_nodes()` updates an already-flattened frame
+    /// or when `add_format()` / `add_layer_target_format()` / `set_format()` registers a new
+    /// target format while tagged geometry is live.
+    pub(crate) fn reflatten_warp_spatial_now(&mut self, device: Option<&rune_gpu::Device>) {
+        if !self.avoid_warp_uber_for_spatial()
+            || self.pinned_building.warp.raw_instances.is_empty()
+            || self.count == 0
+        {
+            return;
         }
-        has_nz
+        let Some(staging) = self.uploads.staging.clone() else {
+            return;
+        };
+        let dev = device.cloned().or_else(|| self.uploads.device.clone());
+        let mut scratch = std::mem::take(&mut self.pinned_building.warp.flat_scratch);
+        scratch.clear();
+        scratch.extend_from_slice(&self.pinned_building.warp.raw_instances);
+        let nodes = self.uploads.active_spatial_nodes();
+        for inst in &mut scratch {
+            flatten_instance_spatial(inst, nodes);
+        }
+        if crate::upload::flat_layers::can_flatten_layers(false)
+            && crate::upload::flat_layers::has_layer_marker(&scratch)
+        {
+            let mut tmp = std::mem::take(&mut self.uploads.lists);
+            let mut scopes = std::mem::take(&mut self.uploads.flat_layer_scopes);
+            crate::upload::flat_layers::flatten_layers_into(
+                &scratch,
+                self.fade_stops,
+                &mut tmp,
+                &mut scopes,
+            );
+            scratch.clear();
+            scratch.extend_from_slice(&tmp);
+            tmp.clear();
+            self.uploads.lists = tmp;
+            self.uploads.flat_layer_scopes = scopes;
+        }
+        self.uploads.deactivate_chunks();
+        let unsubmitted = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        if let Some(dev) = dev.as_ref() {
+            let _ = self.instances.ensure_or_recreate(dev, scratch.len(), unsubmitted);
+        }
+        let bytes: &[u8] = bytemuck::cast_slice(&scratch);
+        if self.instances.buffer().size() < bytes.len() as u64 {
+            self.pinned_building.warp.return_flat_scratch(scratch);
+            return;
+        }
+        staging.write_buffer(self.instances.buffer(), 0, bytes);
+        self.forget_instances();
+        self.uploads.next = None;
+        self.uploads.next_prefix = None;
+        self.count = scratch.len() as u32;
+        self.batch(&scratch);
+        let (_, vp) = self.target_frame(None);
+        self.ground =
+            crate::draw::ground::ground_of(scratch.first(), (vp[0], vp[1]), self.srgb_blend);
+        self.pinned_building.warp.has_nonzero_spatial_ids = false;
+        self.pinned_building.warp.flattened_current_frame = true;
+        #[cfg(any(test, feature = "test-hooks"))]
+        {
+            self.pinned_building.warp.flatten_count =
+                self.pinned_building.warp.flatten_count.saturating_add(1);
+        }
+        self.pinned_building.warp.return_flat_scratch(scratch);
     }
 
     /// Test-only: treat the runtime WGSL compiler as absent on this renderer so compiler-free
@@ -412,7 +582,7 @@ mod tests {
     use bytemuck::Zeroable as _;
 
     use super::*;
-    use crate::{KIND_RECT, NO_CLIP, SPATIAL_PARAMS_TAG};
+    use rune_paint::{KIND_GLYPH, KIND_GRADIENT, KIND_RECT, LayerSpec, NO_CLIP, SPATIAL_PARAMS_TAG, shader_consts};
 
     #[test]
     fn conservative_ready_and_per_kind_coverage_check_each_slot() {
@@ -426,7 +596,6 @@ mod tests {
         assert!(kind_needs_general_fallback(RunKind::Other, ready, true, true));
         assert!(kind_needs_general_fallback(RunKind::Unknown, ready, true, true));
 
-        // Only shadow ready does not cover Rect or LcdGlyph.
         let mut shadow_only = [false; PINNED_SLOTS];
         shadow_only[crate::variant::PINNED_SLOT_SHADOW] = true;
         let r_sh = conservative_ready_mask(shadow_only, false, (false, false, false));
@@ -436,15 +605,77 @@ mod tests {
         assert!(!kind_needs_general_fallback(RunKind::LcdGlyph, r_sh, true, true));
         assert!(kind_needs_general_fallback(RunKind::LcdOutlineGlyph, r_sh, true, true));
 
-        // RUNE_PINNED=off clears every slot.
         let off = conservative_ready_mask(all, true, (false, false, false));
         assert_eq!(off, [false; PINNED_SLOTS]);
         assert!(kind_needs_general_fallback(RunKind::RectFast, off, false, false));
 
-        // Fast-path block drops RectFast when Rect (k0) is absent.
         all[crate::variant::PINNED_SLOT_RECT] = false;
         let blocked = conservative_ready_mask(all, false, (false, true, false));
         assert!(kind_needs_general_fallback(RunKind::RectFast, blocked, false, false));
+    }
+
+    #[test]
+    fn scan_checks_untagged_outlines_and_layer_depth_lcd_readiness() {
+        let mut no_k2 = [true; PINNED_SLOTS];
+        no_k2[PINNED_SLOT_GLYPH] = false;
+        no_k2 = conservative_ready_mask(no_k2, false, (false, false, false));
+
+        let untagged_outline = Instance {
+            rect: [0.0, 0.0, 10.0, 12.0],
+            radii: [0.0, 10.0, 1.0, 1.0],
+            border: [0.0, 0.0, 0.0, shader_consts::OUTLINE_MODE_RGB as f32],
+            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        };
+        let tagged_rect = Instance {
+            rect: [0.0, 0.0, 10.0, 10.0],
+            params: [0.0, KIND_RECT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        }
+        .with_spatial_id(1);
+        let tagged_grad = Instance {
+            rect: [0.0, 0.0, 10.0, 10.0],
+            params: [0.0, KIND_GRADIENT, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        }
+        .with_spatial_id(1);
+        let tagged_lcd = Instance {
+            rect: [0.0, 0.0, 5.0, 12.0],
+            radii: [1.0, 0.0, 0.0, 0.0],
+            params: [0.0, KIND_GLYPH, 0.0, 1.0],
+            clip: NO_CLIP,
+            ..Instance::zeroed()
+        }
+        .with_spatial_id(1);
+
+        // Untagged outline + tagged Rect with k0 ready: Classic not needed -> no flatten.
+        let s1 = scan_instances_requirements(&[untagged_outline, tagged_rect], no_k2, true, true);
+        assert_eq!(s1.resolve(false, false), (false, false));
+
+        // Untagged outline + tagged Gradient with !k2: Classic would break outline -> force flatten.
+        let s2 = scan_instances_requirements(&[untagged_outline, tagged_grad], no_k2, true, true);
+        assert_eq!(s2.resolve(false, false), (true, true));
+
+        // Tagged LcdGlyph at root with lcd_atlas ready and !k2 -> covered by glyph_lcd_atlas.
+        let s3 = scan_instances_requirements(&[tagged_lcd], no_k2, true, true);
+        assert_eq!(s3.resolve(false, false), (false, false));
+
+        // Same tagged LcdGlyph inside a non-additive offscreen layer (grayscale) with !k2 ->
+        // window lcd_atlas is not bound inside layers, so force flatten!
+        let layer_scene = [
+            Instance::begin_layer([0.0, 0.0, 40.0, 40.0], NO_CLIP, LayerSpec::default()),
+            tagged_lcd,
+            Instance::end_layer(),
+        ];
+        let s4 = scan_instances_requirements(&layer_scene, no_k2, true, true);
+        assert_eq!(s4.resolve(false, false), (true, true));
+
+        // Tagged LcdGlyph at root when lcd_atlas is None and !k2 -> force flatten (not Classic).
+        let s5 = scan_instances_requirements(&[tagged_lcd], no_k2, false, true);
+        assert_eq!(s5.resolve(false, false), (true, true));
     }
 
     #[test]
@@ -482,7 +713,6 @@ mod tests {
         assert_eq!(r.clip, [5.0, 20.0, 150.0, 80.0]);
         assert_eq!(r.fill, [0.5, 0.0, 0.5, 0.5]);
 
-        // Identity-only / missing node simply clears spatial_id to 0.
         let mut id = Instance {
             rect: [4.0, 8.0, 10.0, 10.0],
             fill: [1.0; 4],
@@ -496,7 +726,6 @@ mod tests {
         assert_eq!(id.rect, [4.0, 8.0, 10.0, 10.0]);
         assert_eq!(id.clip, NO_CLIP);
 
-        // Raw-tagged unknown kind (low nibble 15) has its spatial tag stripped.
         let mut unk = Instance {
             params: [0.0, f32::from_bits(SPATIAL_PARAMS_TAG | (3 << 4) | 15), 0.0, 0.0],
             clip: NO_CLIP,

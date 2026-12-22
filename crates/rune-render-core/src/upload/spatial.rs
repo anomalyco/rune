@@ -462,6 +462,10 @@ impl Renderer {
         if allocated {
             self.uploads.sync_gauge();
         }
+        #[cfg(target_os = "windows")]
+        if changed && self.pinned_building.warp.flattened_current_frame {
+            self.reflatten_warp_spatial_now(None);
+        }
     }
 
     pub(crate) fn flush_spatial_if_needed(&mut self, staging: &Staging) {
