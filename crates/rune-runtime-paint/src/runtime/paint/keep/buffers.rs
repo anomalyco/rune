@@ -379,10 +379,18 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.swapped_from_bank = false;
         k.bank.on_swap();
         let n_nodes = self.tree.slot_cap();
-        #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
         resize_no_zerofill(&mut k.recs, n_nodes, PaintRec::default());
         resize_no_zerofill(&mut k.shift, n_nodes, shift::ShiftRec::default());
+        clear_dead_keep_slots(
+            self.tree.alive_bits(),
+            self.tree.live_len(),
+            n_nodes,
+            kept_recs,
+            kept_shift,
+            &mut k.recs,
+            &mut k.shift,
+        );
         #[cfg(any(test, feature = "test-helpers"))]
         {
             let poison_rec = PaintRec { id: NodeId(u64::MAX - 1), ..PaintRec::default() };
@@ -391,10 +399,14 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
                 ..shift::ShiftRec::default()
             };
             for s in 0..kept_recs {
-                k.recs[s] = if self.tree.is_alive(s) { poison_rec } else { PaintRec::default() };
+                if self.tree.is_alive(s) {
+                    k.recs[s] = poison_rec;
+                }
             }
             for s in 0..kept_shift {
-                k.shift[s] = if self.tree.is_alive(s) { poison_shift } else { shift::ShiftRec::default() };
+                if self.tree.is_alive(s) {
+                    k.shift[s] = poison_shift;
+                }
             }
         }
         k.open.clear();
@@ -563,4 +575,48 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
 pub(super) fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
     reserve_twin_headroom(v, n, 64);
     if v.len() > n { v.truncate(n); } else if v.len() < n { v.resize(n, default); }
+}
+
+/// Resets dead and parked slots inside the retained `0..kept_recs` / `0..kept_shift` prefixes of
+/// `recs` and `shift` after `resize_no_zerofill` so stale records from two frames ago cannot
+/// survive in `PaintKeep::prev` once a parked slot returns.
+///
+/// Newly grown slots beyond `kept_*` are already initialized to `default` by `resize_no_zerofill`.
+/// Returns in `O(1)` when the slot table is dense (`live_len >= slot_cap`).
+#[inline]
+pub(super) fn clear_dead_keep_slots(
+    alive_bits: &[u64],
+    live_len: usize,
+    slot_cap: usize,
+    kept_recs: usize,
+    kept_shift: usize,
+    recs: &mut [PaintRec],
+    shift: &mut [shift::ShiftRec],
+) {
+    if live_len >= slot_cap {
+        return;
+    }
+    let rec_end = kept_recs.min(recs.len()).min(slot_cap);
+    let shift_end = kept_shift.min(shift.len()).min(slot_cap);
+    let end = rec_end.max(shift_end);
+    if end == 0 {
+        return;
+    }
+    let words = end.div_ceil(64);
+    for wi in 0..words {
+        let base = wi << 6;
+        let rem = end - base;
+        let valid_mask = if rem >= 64 { u64::MAX } else { (1u64 << rem) - 1 };
+        let mut dead = !alive_bits.get(wi).copied().unwrap_or(0) & valid_mask;
+        while dead != 0 {
+            let s = base + dead.trailing_zeros() as usize;
+            dead &= dead - 1;
+            if s < rec_end {
+                recs[s] = PaintRec::default();
+            }
+            if s < shift_end {
+                shift[s] = shift::ShiftRec::default();
+            }
+        }
+    }
 }
