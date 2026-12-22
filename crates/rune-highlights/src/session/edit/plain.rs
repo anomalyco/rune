@@ -48,26 +48,20 @@ fn split_plain_lines(src: &str) -> Vec<PlainLine> {
     let bytes = src.as_bytes();
     let mut lines = Vec::new();
     let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                lines.push(PlainLine { start, end: i, ending: LineEnding::Lf });
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                if bytes.get(i + 1) == Some(&b'\n') {
-                    lines.push(PlainLine { start, end: i, ending: LineEnding::Crlf });
-                    i += 2;
-                } else {
-                    lines.push(PlainLine { start, end: i, ending: LineEnding::Cr });
-                    i += 1;
-                }
-                start = i;
-            }
-            _ => i += 1,
+    while start < bytes.len() {
+        let end = start + crate::find_eol(&bytes[start..]);
+        if end == bytes.len() {
+            break;
         }
+        let (ending, next) = if bytes[end] == b'\n' {
+            (LineEnding::Lf, end + 1)
+        } else if bytes.get(end + 1) == Some(&b'\n') {
+            (LineEnding::Crlf, end + 2)
+        } else {
+            (LineEnding::Cr, end + 1)
+        };
+        lines.push(PlainLine { start, end, ending });
+        start = next;
     }
     lines.push(PlainLine { start, end: bytes.len(), ending: LineEnding::None });
     lines

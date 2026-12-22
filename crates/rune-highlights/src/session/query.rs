@@ -122,22 +122,59 @@ impl HighlightSession {
         let lc = self.line_count();
         let start = lines.start.min(lc);
         let end = lines.end.min(lc).max(start);
-        if start == end
-            || !matches!(self.engine, Engine::Auto(_) | Engine::Live { .. } | Engine::Compact(_))
-        {
-            return Vec::new();
-        }
-        let mut offset = self.line_byte_offset(start).unwrap_or(0);
         let mut out = Vec::new();
-        let mut scratch = Vec::new();
-        for line in start..end {
-            if self.line_tokens_into(line, &mut scratch) == Some(LineStatus::Ready) {
-                // A slice-backed `extend` reserves once and skips the per-push capacity check.
-                out.extend(scratch.iter().map(|(r, tok)| (r.start + offset..r.end + offset, *tok)));
+        if start == end {
+            return out;
+        }
+        let max_bytes = self.config.max_line_bytes;
+        match &mut self.engine {
+            Engine::Compact(doc) => doc.append_doc_tokens(start, end, max_bytes, &mut out),
+            Engine::Auto(doc) => {
+                let ready_end = doc.next_pending_line().map_or(end, |n| n.min(end));
+                let mut offset = if start < ready_end { doc.line_byte_offset(start).unwrap_or(0) } else { return out };
+                for line in start..ready_end {
+                    let base = out.len();
+                    if doc.line_tokens_into(line, max_bytes, &mut out) != Some(LineStatus::Ready) {
+                        out.truncate(base);
+                    } else if offset != 0 {
+                        for (r, _) in &mut out[base..] { r.start += offset; r.end += offset; }
+                    }
+                    let len = doc.line_byte_len(line).unwrap_or(0);
+                    offset = offset.saturating_add(len).saturating_add(doc.line_ending(line).map_or(0, LineEnding::len_bytes));
+                }
             }
-            let len = self.line_byte_len(line).unwrap_or(0);
-            let term = self.line_ending(line).map_or(0, LineEnding::len_bytes);
-            offset = offset.saturating_add(len + term);
+            Engine::Live { wasm, pending, .. } => {
+                let ready_end = pending.map_or(end, |c| c.next_line.min(end));
+                let mut offset = if start < ready_end { live_line_byte_offset(wasm, start) } else { return out };
+                for line in start..ready_end {
+                    let li = line as i32;
+                    let byte_len = wasm.live_line_byte_len(li) as u32 as usize;
+                    let raw_flags = wasm.live_line_flags(li);
+                    let term = line_ending_from_flags(raw_flags).len_bytes();
+                    if byte_len > 0 && max_bytes.is_none_or(|limit| byte_len <= limit) {
+                        let tok_count = wasm.live_line_tok_count(li) as u32 as usize;
+                        let wide = (raw_flags & FLAG_WIDE32) != 0;
+                        if tok_count > 0
+                            && let Some(tok_bytes_len) = tok_count.checked_mul(if wide { 8 } else { 4 })
+                        {
+                            let utf16_len = wasm.live_line_len(li) as u32 as usize;
+                            let tok_ptr = wasm.live_line_tok_ptr(li) as u32 as usize;
+                            let text_ptr = wasm.live_line_text_ptr(li) as u32 as usize;
+                            if let Some((text_bytes, tok_bytes)) =
+                                wasm.read_line_and_tokens(text_ptr, byte_len, tok_ptr, tok_bytes_len)
+                                && let Ok(line_text) = std::str::from_utf8(text_bytes)
+                            {
+                                out.reserve(tok_count);
+                                for_each_line_token(line_text, utf16_len, tok_bytes, wide, |s, e, ty| {
+                                    out.push((offset + s..offset + e, Token(ty)));
+                                });
+                            }
+                        }
+                    }
+                    offset = offset.saturating_add(byte_len).saturating_add(term);
+                }
+            }
+            Engine::Plain(_) | Engine::Evicted | Engine::Faulted => {}
         }
         out
     }
@@ -225,14 +262,7 @@ impl HighlightSession {
                 if line >= *line_count {
                     return None;
                 }
-                let mut offset = 0usize;
-                for l in 0..line {
-                    let li = l as i32;
-                    offset = offset.saturating_add(wasm.live_line_byte_len(li) as u32 as usize);
-                    offset = offset
-                        .saturating_add(line_ending_from_flags(wasm.live_line_flags(li)).len_bytes());
-                }
-                Some(offset)
+                Some(live_line_byte_offset(wasm, line))
             }
             Engine::Compact(doc) => doc.line_byte_offset(line),
             Engine::Evicted | Engine::Faulted => None,
@@ -363,6 +393,53 @@ pub(super) fn live_line_str(wasm: &mut Wasm, line: usize) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
+fn live_line_byte_offset(wasm: &mut Wasm, line: usize) -> usize {
+    (0..line).fold(0usize, |off, l| {
+        let li = l as i32;
+        let len = wasm.live_line_byte_len(li) as u32 as usize;
+        off.saturating_add(len).saturating_add(line_ending_from_flags(wasm.live_line_flags(li)).len_bytes())
+    })
+}
+
+#[inline]
+pub(super) fn for_each_line_token(
+    line_text: &str, utf16_len: usize, tok_bytes: &[u8], wide: bool, emit: impl FnMut(usize, usize, u8),
+) {
+    #[inline(always)]
+    fn walk(tok_bytes: &[u8], wide: bool, mut map_end: impl FnMut(usize) -> usize, mut emit: impl FnMut(usize, usize, u8)) {
+        let mut start = 0usize;
+        if wide {
+            for c in tok_bytes.as_chunks::<8>().0 {
+                let raw = u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+                let end = map_end(raw).max(start);
+                let ty = u32::from_le_bytes([c[4], c[5], c[6], c[7]]);
+                if ty != 0 && end > start && (ty as usize) < Token::COUNT {
+                    emit(start, end, ty as u8);
+                }
+                start = end;
+            }
+            return;
+        }
+        for c in tok_bytes.as_chunks::<4>().0 {
+            let w = u32::from_le_bytes(*c);
+            let end = map_end((w & 0x00ff_ffff) as usize).max(start);
+            let ty = w >> 24;
+            if ty != 0 && end > start && (ty as usize) < Token::COUNT {
+                emit(start, end, ty as u8);
+            }
+            start = end;
+        }
+    }
+    // Every non-ASCII UTF-8 scalar has len_utf8() > len_utf16(), so equality proves pure ASCII.
+    let len = line_text.len();
+    if len == utf16_len {
+        walk(tok_bytes, wide, |e| e.min(len), emit);
+    } else {
+        let mut cursor = Utf16Cursor { src: line_text, byte: 0, unit: 0 };
+        walk(tok_bytes, wide, |e| cursor.byte_at(e), emit);
+    }
+}
+
 pub(crate) fn decode_line_tokens(
     out: &mut Vec<(Range<usize>, Token)>,
     line_text: &str,
@@ -370,61 +447,10 @@ pub(crate) fn decode_line_tokens(
     tok_bytes: &[u8],
     wide: bool,
 ) {
-    // Every non-ASCII UTF-8 scalar has len_utf8() > len_utf16(), so equality proves pure ASCII.
-    let len = line_text.len();
-    let mut start = 0usize;
-    if len == utf16_len {
-        if wide {
-            out.reserve(tok_bytes.len() / 8);
-            for chunk in tok_bytes.as_chunks::<8>().0 {
-                let end = (u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize)
-                    .min(len)
-                    .max(start);
-                let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-                if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-                    out.push((start..end, Token(ty as u8)));
-                }
-                start = end;
-            }
-        } else {
-            out.reserve(tok_bytes.len() / 4);
-            for chunk in tok_bytes.as_chunks::<4>().0 {
-                let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                let end = ((word & 0x00ff_ffff) as usize).min(len).max(start);
-                let ty = word >> 24;
-                if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-                    out.push((start..end, Token(ty as u8)));
-                }
-                start = end;
-            }
-        }
-        return;
-    }
-    let mut cursor = Utf16Cursor { src: line_text, byte: 0, unit: 0 };
-    if wide {
-        out.reserve(tok_bytes.len() / 8);
-        for chunk in tok_bytes.as_chunks::<8>().0 {
-            let end_u16 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize;
-            let ty = u32::from_le_bytes([chunk[4], chunk[5], chunk[6], chunk[7]]);
-            let end = cursor.byte_at(end_u16).max(start);
-            if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-                out.push((start..end, Token(ty as u8)));
-            }
-            start = end;
-        }
-    } else {
-        out.reserve(tok_bytes.len() / 4);
-        for chunk in tok_bytes.as_chunks::<4>().0 {
-            let word = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-            let end_u16 = (word & 0x00ff_ffff) as usize;
-            let ty = word >> 24;
-            let end = cursor.byte_at(end_u16).max(start);
-            if ty != 0 && end > start && (ty as usize) < Token::COUNT {
-                out.push((start..end, Token(ty as u8)));
-            }
-            start = end;
-        }
-    }
+    out.reserve(tok_bytes.len() / if wide { 8 } else { 4 });
+    for_each_line_token(line_text, utf16_len, tok_bytes, wide, |start, end, ty| {
+        out.push((start..end, Token(ty)));
+    });
 }
 
 #[cfg(test)]

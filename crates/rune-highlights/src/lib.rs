@@ -383,24 +383,51 @@ impl Default for Highlighter {
     }
 }
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b`, with no cross-lane carry.
+#[inline]
+const fn swar_eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Returns the byte offset of the first `\n` or `\r` in `bytes`, or `bytes.len()`.
+#[inline]
+pub(crate) fn find_eol(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = swar_eq_byte(w, b'\n') | swar_eq_byte(w, b'\r');
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'\n' || b == b'\r' {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
 fn push_non_eol_runs(
     out: &mut Vec<(Range<usize>, Token)>,
     src: &str,
     range: Range<usize>,
     token: Token,
 ) {
-    let mut seg_start = range.start;
-    for (rel, &b) in src.as_bytes()[range.clone()].iter().enumerate() {
-        if b == b'\n' || b == b'\r' {
-            let pos = range.start + rel;
-            if pos > seg_start {
-                out.push((seg_start..pos, token));
-            }
-            seg_start = pos + 1;
+    let slice = &src.as_bytes()[range.clone()];
+    let mut off = 0usize;
+    while off < slice.len() {
+        let rel = find_eol(&slice[off..]);
+        if rel > 0 {
+            out.push((range.start + off..range.start + off + rel, token));
         }
-    }
-    if range.end > seg_start {
-        out.push((seg_start..range.end, token));
+        off += rel + 1;
     }
 }
 
@@ -452,6 +479,18 @@ struct Utf16Cursor<'a> {
 impl Utf16Cursor<'_> {
     fn byte_at(&mut self, unit: usize) -> usize {
         if unit <= self.unit {
+            return self.byte;
+        }
+        let bytes = &self.src.as_bytes()[self.byte..];
+        let limit = (unit - self.unit).min(bytes.len());
+        for chunk in bytes[..limit].as_chunks::<8>().0 {
+            if (u64::from_le_bytes(*chunk) & SWAR_HI) != 0 {
+                break;
+            }
+            self.byte += 8;
+            self.unit += 8;
+        }
+        if self.unit >= unit {
             return self.byte;
         }
         for c in self.src[self.byte..].chars() {
