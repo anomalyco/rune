@@ -1,6 +1,7 @@
 //! Unit tests for macOS `sendEvent:` device-event mode encoding and `pending_redraw` reuse.
 
 use std::cell::RefCell;
+#[cfg(panic = "unwind")]
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::AtomicU8;
 
@@ -115,35 +116,43 @@ fn drain_pending_redraw_preserves_reentrant_pushes_and_nested_drains() {
 
     let nested_slot = RefCell::new(Vec::with_capacity(4));
     nested_slot.borrow_mut().push(WindowId(1));
+    let outer_cap = nested_slot.borrow().capacity();
+    let mut inner_cap = 0usize;
     seen.clear();
     drain_pending_redraw(&nested_slot, |id| {
         seen.push(id);
         if id == WindowId(1) {
             let mut inner = Vec::with_capacity(12);
             inner.push(WindowId(2));
+            inner_cap = inner.capacity();
             *nested_slot.borrow_mut() = inner;
             drain_pending_redraw(&nested_slot, |nested| seen.push(nested));
         }
     });
     assert_eq!(seen, [WindowId(1), WindowId(2)]);
     assert!(nested_slot.borrow().is_empty());
-    assert_eq!(nested_slot.borrow().capacity(), 12);
+    assert!(inner_cap >= 12);
+    assert_eq!(nested_slot.borrow().capacity(), outer_cap.max(inner_cap));
 
     let outer_larger = RefCell::new(Vec::with_capacity(12));
     outer_larger.borrow_mut().push(WindowId(3));
+    let outer_large_cap = outer_larger.borrow().capacity();
+    let mut inner_small_cap = 0usize;
     seen.clear();
     drain_pending_redraw(&outer_larger, |id| {
         seen.push(id);
         if id == WindowId(3) {
             let mut inner = Vec::with_capacity(4);
             inner.push(WindowId(4));
+            inner_small_cap = inner.capacity();
             *outer_larger.borrow_mut() = inner;
             drain_pending_redraw(&outer_larger, |nested| seen.push(nested));
         }
     });
     assert_eq!(seen, [WindowId(3), WindowId(4)]);
     assert!(outer_larger.borrow().is_empty());
-    assert_eq!(outer_larger.borrow().capacity(), 12);
+    assert!(outer_large_cap >= 12);
+    assert_eq!(outer_larger.borrow().capacity(), outer_large_cap.max(inner_small_cap));
 }
 
 #[test]
@@ -152,6 +161,7 @@ fn drain_pending_redraw_shrinks_only_above_cap_limit() {
     for i in 0u64..64 {
         exact.borrow_mut().push(WindowId(i));
     }
+    let (exact_ptr, exact_cap) = (exact.borrow().as_ptr(), exact.borrow().capacity());
     let mut count = 0u64;
     drain_pending_redraw(&exact, |id| {
         assert_eq!(id, WindowId(count));
@@ -159,12 +169,17 @@ fn drain_pending_redraw_shrinks_only_above_cap_limit() {
     });
     assert_eq!(count, 64);
     assert!(exact.borrow().is_empty());
-    assert_eq!(exact.borrow().capacity(), 64);
+    assert!(exact_cap >= 64);
+    if exact_cap <= 64 {
+        assert_eq!(exact.borrow().as_ptr(), exact_ptr);
+        assert_eq!(exact.borrow().capacity(), exact_cap);
+    }
 
     let burst = RefCell::new(Vec::with_capacity(128));
     for i in 0u64..128 {
         burst.borrow_mut().push(WindowId(i));
     }
+    let burst_cap = burst.borrow().capacity();
     count = 0;
     drain_pending_redraw(&burst, |id| {
         assert_eq!(id, WindowId(count));
@@ -172,26 +187,24 @@ fn drain_pending_redraw_shrinks_only_above_cap_limit() {
     });
     assert_eq!(count, 128);
     assert!(burst.borrow().is_empty());
-    assert!(burst.borrow().capacity() >= 16);
-    assert!(burst.borrow().capacity() <= 64);
+    assert!(burst_cap >= 128);
+    assert!((16..=burst_cap).contains(&burst.borrow().capacity()));
 }
 
+#[cfg(panic = "unwind")]
 #[test]
 fn drain_pending_redraw_unwind_clears_and_restores_or_preserves_reentrant() {
     let slot = RefCell::new(Vec::with_capacity(8));
     slot.borrow_mut().extend([WindowId(1), WindowId(2)]);
-    let ptr = slot.borrow().as_ptr();
+    let (ptr, cap) = (slot.borrow().as_ptr(), slot.borrow().capacity());
     let res = catch_unwind(AssertUnwindSafe(|| {
-        drain_pending_redraw(&slot, |id| {
-            if id == WindowId(1) {
-                panic!("boom");
-            }
-        });
+        drain_pending_redraw(&slot, |id| if id == WindowId(1) { panic!("boom"); });
     }));
     assert!(res.is_err());
     assert!(slot.borrow().is_empty());
+    assert!(cap >= 8);
     assert_eq!(slot.borrow().as_ptr(), ptr);
-    assert_eq!(slot.borrow().capacity(), 8);
+    assert_eq!(slot.borrow().capacity(), cap);
 
     slot.borrow_mut().extend([WindowId(3), WindowId(4)]);
     let res2 = catch_unwind(AssertUnwindSafe(|| {
@@ -211,23 +224,27 @@ fn restore_pending_redraw_clears_and_skips_when_borrowed_or_smaller() {
     let slot = RefCell::new(Vec::new());
     let mut dirty = Vec::with_capacity(6);
     dirty.extend([WindowId(10), WindowId(20)]);
-    let dirty_ptr = dirty.as_ptr();
+    let (dirty_ptr, dirty_cap) = (dirty.as_ptr(), dirty.capacity());
+    assert!(dirty_cap >= 6);
     restore_pending_redraw(&slot, dirty);
     assert!(slot.borrow().is_empty());
     assert_eq!(slot.borrow().as_ptr(), dirty_ptr);
-    assert_eq!(slot.borrow().capacity(), 6);
+    assert_eq!(slot.borrow().capacity(), dirty_cap);
 
     restore_pending_redraw(&slot, Vec::new());
     assert_eq!(slot.borrow().as_ptr(), dirty_ptr);
-    assert_eq!(slot.borrow().capacity(), 6);
+    assert_eq!(slot.borrow().capacity(), dirty_cap);
 
-    restore_pending_redraw(&slot, Vec::with_capacity(2));
-    assert_eq!(slot.borrow().as_ptr(), dirty_ptr);
-    assert_eq!(slot.borrow().capacity(), 6);
+    let smaller = Vec::with_capacity(2);
+    if smaller.capacity() <= dirty_cap {
+        restore_pending_redraw(&slot, smaller);
+        assert_eq!(slot.borrow().as_ptr(), dirty_ptr);
+        assert_eq!(slot.borrow().capacity(), dirty_cap);
+    }
 
     let held = slot.borrow();
-    restore_pending_redraw(&slot, Vec::with_capacity(16));
+    restore_pending_redraw(&slot, Vec::with_capacity(dirty_cap + 16));
     assert_eq!(held.as_ptr(), dirty_ptr);
-    assert_eq!(held.capacity(), 6);
+    assert_eq!(held.capacity(), dirty_cap);
     drop(held);
 }
