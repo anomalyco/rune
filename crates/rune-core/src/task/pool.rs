@@ -162,11 +162,26 @@ fn next_worker_action(
     WorkerAction::Wait(wait)
 }
 
+struct QueuedJob {
+    id: u64,
+    job: Job,
+}
+
 struct State {
-    jobs: VecDeque<Job>,
+    jobs: VecDeque<QueuedJob>,
+    /// Monotonic identifier assigned to each enqueued job so a failed cold spawn removes only its
+    /// own entry if another caller pushed while `state` was unlocked.
+    next_job_id: u64,
     /// Threads waiting for a task now.
     idle: usize,
+    /// Live worker threads currently executing inside [`PoolHandle::worker`].
     threads: usize,
+    /// Reserved worker slots between releasing `state` for thread creation and either entering
+    /// [`PoolHandle::worker`] or rolling back on failure or unwind.
+    spawning: usize,
+    /// Callers whose cold spawn failed while `threads == 0 && spawning > 0`, waiting on `cond` to
+    /// observe whether an in-flight sibling spawn starts a worker before rejecting their own job.
+    spawn_waiters: usize,
     /// Retention policy for baseline worker slots.
     keep_policy: KeepPolicy,
 }
@@ -221,8 +236,11 @@ impl Pool {
         Self {
             state: Mutex::new(State {
                 jobs: VecDeque::new(),
+                next_job_id: 0,
                 idle: 0,
                 threads: 0,
+                spawning: 0,
+                spawn_waiters: 0,
                 keep_policy,
             }),
             cond: Condvar::new(),
@@ -248,14 +266,24 @@ impl Pool {
         self.timer.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn set_keep(&self, keep: usize) {
-        let mut s = self.lock();
-        let next = KeepPolicy::Explicit { keep };
-        if s.keep_policy == next {
-            return;
+    fn release_spawning(&self, s: &mut State) {
+        s.spawning = s.spawning.saturating_sub(1);
+        if s.threads == 0 && s.spawning == 0 && s.spawn_waiters > 0 {
+            self.cond.notify_all();
         }
-        s.keep_policy = next;
-        if s.idle > 0 {
+    }
+
+    fn set_keep(&self, keep: usize) {
+        let notify = {
+            let mut s = self.lock();
+            let next = KeepPolicy::Explicit { keep };
+            if s.keep_policy == next {
+                return;
+            }
+            s.keep_policy = next;
+            s.idle > 0
+        };
+        if notify {
             self.cond.notify_all();
         }
     }
@@ -266,7 +294,14 @@ impl Pool {
 
     #[cfg(test)]
     fn threads(&self) -> usize {
-        self.lock().threads
+        let s = self.lock();
+        s.threads + s.spawning
+    }
+
+    #[cfg(test)]
+    fn counts(&self) -> (usize, usize, usize, usize) {
+        let s = self.lock();
+        (s.threads, s.spawning, s.jobs.len(), s.spawn_waiters)
     }
 
     #[cfg(test)]
@@ -305,35 +340,115 @@ impl Deref for PoolHandle {
     }
 }
 
-/// Decrements `threads` if a worker thread exits via an unexpected unwind (for example, a panicking
-/// `tidy` hook), spawning a replacement if queued jobs would otherwise be left with zero workers.
-struct WorkerGuard {
-    pool: PoolHandle,
+fn remove_job(jobs: &mut VecDeque<QueuedJob>, id: u64) -> Option<Job> {
+    let idx = jobs.iter().rposition(|entry| entry.id == id)?;
+    jobs.remove(idx).map(|entry| entry.job)
+}
+
+fn spawn_worker_thread(pool: PoolHandle) -> std::io::Result<()> {
+    std::thread::Builder::new()
+        .name("rune-task".into())
+        .stack_size(STACK)
+        .spawn(move || pool.worker())
+        .map(drop)
+}
+
+/// Releases a reserved `State::spawning` slot if thread creation fails or unwinds before handing
+/// ownership to [`PoolHandle::worker`].
+struct SpawnReservation<'a> {
+    pool: &'a Pool,
+    job_id: Option<u64>,
     armed: bool,
 }
 
-impl Drop for WorkerGuard {
+impl SpawnReservation<'_> {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+
+    fn rollback(mut self, s: &mut State) {
+        self.armed = false;
+        self.pool.release_spawning(s);
+    }
+}
+
+impl Drop for SpawnReservation<'_> {
     fn drop(&mut self) {
         if !self.armed {
             return;
         }
-        let mut s = self.pool.lock();
-        s.threads = s.threads.saturating_sub(1);
-        if !s.jobs.is_empty() && s.threads == 0 {
-            let handle = self.pool.clone();
-            if std::thread::Builder::new()
-                .name("rune-task".into())
-                .stack_size(STACK)
-                .spawn(move || handle.worker())
-                .is_ok()
-            {
-                s.threads += 1;
+        let orphaned = {
+            let mut s = self.pool.lock();
+            self.pool.release_spawning(&mut s);
+            if s.threads == 0 {
+                self.job_id.and_then(|id| remove_job(&mut s.jobs, id))
+            } else {
+                None
             }
+        };
+        drop(orphaned);
+    }
+}
+
+enum WorkerRegistration {
+    /// Reserved in `State::spawning`, not yet moved into `State::threads`.
+    Spawning,
+    /// Active inside [`PoolHandle::worker`] and accounted for in `State::threads`.
+    Running,
+    /// Cleanly exited and already removed from `State::threads`.
+    Exited,
+}
+
+/// Reconciles `spawning` or `threads` if a worker thread exits via an unexpected unwind (for
+/// example, a panicking `tidy` hook), spawning a replacement outside `state` if queued jobs would
+/// otherwise be left with zero live workers.
+struct WorkerGuard {
+    pool: PoolHandle,
+    registration: WorkerRegistration,
+}
+
+impl Drop for WorkerGuard {
+    fn drop(&mut self) {
+        let spawn_replacement = match self.registration {
+            WorkerRegistration::Exited => return,
+            WorkerRegistration::Spawning => {
+                let mut s = self.pool.lock();
+                self.pool.release_spawning(&mut s);
+                false
+            }
+            WorkerRegistration::Running => {
+                let mut s = self.pool.lock();
+                s.threads = s.threads.saturating_sub(1);
+                if !s.jobs.is_empty() && s.threads == 0 {
+                    s.spawning += 1;
+                    true
+                } else {
+                    false
+                }
+            }
+        };
+        if spawn_replacement {
+            self.pool.spawn_reserved_detached();
         }
     }
 }
 
 impl PoolHandle {
+    fn spawn_reserved_detached(&self) {
+        self.spawn_reserved_detached_with(spawn_worker_thread);
+    }
+
+    fn spawn_reserved_detached_with(&self, spawn: impl FnOnce(PoolHandle) -> std::io::Result<()>) {
+        let mut reservation = SpawnReservation {
+            pool: self,
+            job_id: None,
+            armed: true,
+        };
+        if spawn(self.clone()).is_ok() {
+            reservation.disarm();
+        }
+    }
+
     /// Queues `work` and returns ownership on failure outside `self.state` so the caller can retry
     /// or drop the user closure without holding a mutex.
     fn try_run(
@@ -341,27 +456,78 @@ impl PoolHandle {
         name: TaskName,
         work: Box<dyn FnOnce() + Send>,
     ) -> Result<(), (std::io::Error, Job)> {
-        let mut s = self.lock();
-        s.jobs.push_back((name, work));
-        self.cond.notify_one();
-        if s.idle >= s.jobs.len() {
-            return Ok(());
+        self.try_run_with(name, work, spawn_worker_thread)
+    }
+
+    fn try_run_with(
+        &self,
+        name: TaskName,
+        work: Box<dyn FnOnce() + Send>,
+        spawn: impl FnOnce(PoolHandle) -> std::io::Result<()>,
+    ) -> Result<(), (std::io::Error, Job)> {
+        let (job_id, notify, spawn_handle) = {
+            let mut s = self.lock();
+            let job_id = s.next_job_id;
+            s.next_job_id = s.next_job_id.wrapping_add(1);
+            s.jobs.push_back(QueuedJob {
+                id: job_id,
+                job: (name, work),
+            });
+            let notify = s.idle > 0;
+            // Skip spawning when idle workers already cover the queue, or when at least one live
+            // worker exists and idle plus in-flight spawns already cover it. When `threads == 0`,
+            // never rely on an unproven sibling spawn: if it fails, this caller must own its own
+            // rollback instead of stranding its job.
+            let covered = s.idle >= s.jobs.len()
+                || (s.threads > 0 && s.idle.saturating_add(s.spawning) >= s.jobs.len());
+            let spawn_handle = if covered {
+                None
+            } else {
+                let handle = self.clone();
+                s.spawning += 1;
+                Some(handle)
+            };
+            (job_id, notify, spawn_handle)
+        };
+        if notify {
+            self.cond.notify_one();
         }
-        let handle = self.clone();
-        match std::thread::Builder::new()
-            .name("rune-task".into())
-            .stack_size(STACK)
-            .spawn(move || handle.worker())
-        {
-            Ok(_) => {
-                s.threads += 1;
+        let Some(handle) = spawn_handle else {
+            return Ok(());
+        };
+        let mut reservation = SpawnReservation {
+            pool: self,
+            job_id: Some(job_id),
+            armed: true,
+        };
+        match spawn(handle) {
+            Ok(()) => {
+                // Ownership of the reserved `spawning` slot transfers to `worker()`, avoiding a
+                // second mutex acquisition on the caller's hot path.
+                reservation.disarm();
                 Ok(())
             }
-            // Another thread takes it once it's free.
-            Err(_) if s.threads > 0 => Ok(()),
             Err(error) => {
-                let rejected = s.jobs.pop_back();
-                drop(s);
+                let (notify_after, rejected) = {
+                    let mut s = self.lock();
+                    reservation.rollback(&mut s);
+                    if s.threads == 0 && s.spawning > 0 {
+                        s.spawn_waiters += 1;
+                        while s.threads == 0 && s.spawning > 0 {
+                            s = self.cond.wait(s).unwrap_or_else(|e| e.into_inner());
+                        }
+                        s.spawn_waiters -= 1;
+                    }
+                    // Another live worker takes it once free.
+                    if s.threads > 0 {
+                        (s.idle > 0 && !s.jobs.is_empty(), None)
+                    } else {
+                        (false, remove_job(&mut s.jobs, job_id))
+                    }
+                };
+                if notify_after {
+                    self.cond.notify_one();
+                }
                 match rejected {
                     Some(job) => Err((error, job)),
                     None => Ok(()),
@@ -385,9 +551,8 @@ impl PoolHandle {
     fn worker(self) {
         let mut guard = WorkerGuard {
             pool: self.clone(),
-            armed: true,
+            registration: WorkerRegistration::Spawning,
         };
-        let mut s = self.lock();
         // Overflow threads above `keep` retire `linger` after their last task. Default-policy
         // kept threads stay warm past `linger` across bursts and hibernate `keep_idle_exit` after
         // their last task; explicit `keep` floors wait without an exit timer. Spurious wakes and
@@ -396,9 +561,17 @@ impl PoolHandle {
         // exit whenever it ran work since its last tidy.
         let mut tidy = super::Tidy::new();
         let mut last_active = crate::time::now();
+        let mut s = self.lock();
+        s.spawning = s.spawning.saturating_sub(1);
+        s.threads += 1;
+        guard.registration = WorkerRegistration::Running;
+        if s.spawn_waiters > 0 {
+            self.cond.notify_all();
+        }
         loop {
-            if let Some((name, work)) = s.jobs.pop_front() {
+            if let Some(entry) = s.jobs.pop_front() {
                 drop(s);
+                let (name, work) = entry.job;
                 describe(name.as_str());
                 // A task that panics ends itself, not the thread (the panic hook has reported it).
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).ok();
@@ -429,12 +602,11 @@ impl PoolHandle {
                         continue;
                     }
                     s.threads -= 1;
-                    if s.threads == 0 {
-                        s.jobs.shrink_to_fit();
-                    }
-                    guard.armed = false;
+                    let retired_jobs = (s.threads == 0).then(|| std::mem::take(&mut s.jobs));
+                    guard.registration = WorkerRegistration::Exited;
                     let run_tidy = tidy.take_on_exit(has_tidy);
                     drop(s);
+                    drop(retired_jobs);
                     if run_tidy {
                         self.tidy.run();
                     }
@@ -530,3 +702,7 @@ fn describe(_: &str) {}
 #[cfg(test)]
 #[path = "pool_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "pool_spawn_tests.rs"]
+mod spawn_tests;
