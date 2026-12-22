@@ -1,7 +1,14 @@
 //! Batched post-layout geometry reads for keyed [`TextHighlight`](crate::TextHighlight) ranges
 //! mounted inside a vertical scroll viewport ([`Tx::read_highlights_after_layout`],
 //! [`Tx::read_highlights_after_layout_with`]).
+use std::cell::{Cell, RefCell};
+use std::hash::BuildHasher;
+
+use rune_core::tls::thread_local;
+
 use super::*;
+use crate::runtime::commit::apply::unkeyed::{PooledScratch, PooledScratchPool};
+use crate::runtime::rest::{hash_usable_cap, shrink_clear, shrink_map};
 
 #[doc(hidden)] pub mod types;
 
@@ -45,6 +52,137 @@ fn in_viewport(tree: &crate::runtime::types::TreeState, i: usize, viewport: usiz
     } else {
         false
     }
+}
+
+const ACTIVE_TRIM_CAP: usize = 64;
+const MAX_RETAINED_CAP: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct TailEntry { hash: u64, q_idx: usize, tail_start: usize }
+
+/// Strictly `'static`, epoch-guarded scratch reused across batched highlight layout reads.
+/// Uses `std::collections::HashMap` (SipHash `RandomState`) so untrusted selector tails keep
+/// hash-flooding protection, and verifies exact tail bytes on every bucket probe.
+#[derive(Default)]
+struct HighlightReadsScratch {
+    tail_entries: Vec<TailEntry>,
+    tail_buckets: std::collections::HashMap<u64, (usize, usize)>,
+    node_hits: Vec<(usize, usize, usize)>,
+    matched_queries: Vec<usize>,
+    candidates: Vec<usize>,
+}
+
+#[inline]
+fn shrink_vec_to<T>(v: &mut Vec<T>, cap: usize) {
+    shrink_clear(v, cap);
+    if v.capacity() > cap { *v = Vec::new(); }
+}
+
+impl HighlightReadsScratch {
+    #[inline]
+    fn clear_node(&mut self) { self.node_hits.clear(); self.matched_queries.clear(); }
+
+    #[inline]
+    fn hash_tail(&self, tail: &str) -> u64 { self.tail_buckets.hasher().hash_one(tail) }
+
+    fn populate_tails(&mut self, keys: &[String]) {
+        self.tail_entries.clear();
+        {
+            let hasher = self.tail_buckets.hasher();
+            for (q_idx, sel) in keys.iter().enumerate() {
+                if sel.is_empty() { continue; }
+                for tail in super::key_index::tails(sel) {
+                    self.tail_entries.push(TailEntry { hash: hasher.hash_one(tail), q_idx, tail_start: sel.len() - tail.len() });
+                }
+            }
+        }
+        self.finish_tail_buckets();
+    }
+
+    fn finish_tail_buckets(&mut self) {
+        self.tail_buckets.clear();
+        self.tail_entries.sort_unstable_by_key(|e| (e.hash, e.q_idx, e.tail_start));
+        let (mut i, n) = (0usize, self.tail_entries.len());
+        while i < n {
+            let (hash, start) = (self.tail_entries[i].hash, i);
+            i += 1;
+            while i < n && self.tail_entries[i].hash == hash { i += 1; }
+            self.tail_buckets.insert(hash, (start, i - start));
+        }
+    }
+
+    fn push_node_hit(&mut self, h_idx: usize, hkey: &str, hash: u64, node_path: &str, keys: &[String]) {
+        let Some(&(start, len)) = self.tail_buckets.get(&hash) else { return };
+        let q_start = self.matched_queries.len();
+        for &entry in &self.tail_entries[start..start + len] {
+            let sel = keys[entry.q_idx].as_str();
+            if sel.as_bytes().get(entry.tail_start..) == Some(hkey.as_bytes())
+                && crate::flight::selects_under(sel, node_path, hkey)
+            {
+                self.matched_queries.push(entry.q_idx);
+            }
+        }
+        let q_len = self.matched_queries.len() - q_start;
+        if q_len > 0 { self.node_hits.push((h_idx, q_start, q_len)); }
+    }
+
+    fn shrink_to(&mut self, cap: usize) -> bool {
+        self.clear();
+        shrink_vec_to(&mut self.tail_entries, cap);
+        shrink_map(&mut self.tail_buckets, cap);
+        if self.tail_buckets.capacity() > hash_usable_cap(cap) { self.tail_buckets = std::collections::HashMap::new(); }
+        shrink_vec_to(&mut self.node_hits, cap);
+        shrink_vec_to(&mut self.matched_queries, cap);
+        shrink_vec_to(&mut self.candidates, cap);
+        self.has_capacity()
+    }
+}
+
+impl PooledScratch for HighlightReadsScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.tail_entries.clear(); self.tail_buckets.clear(); self.clear_node(); self.candidates.clear();
+    }
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.tail_entries.capacity() > 0
+            || self.tail_buckets.capacity() > 0
+            || self.node_hits.capacity() > 0
+            || self.matched_queries.capacity() > 0
+            || self.candidates.capacity() > 0
+    }
+
+    fn cap(&mut self) -> bool { self.shrink_to(MAX_RETAINED_CAP) }
+    fn trim(&mut self) -> bool { self.shrink_to(ACTIVE_TRIM_CAP) }
+}
+
+thread_local! {
+    static HIGHLIGHT_READS_SCRATCH: RefCell<Option<HighlightReadsScratch>> = const { RefCell::new(None) };
+    static HIGHLIGHT_READS_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static HIGHLIGHT_READS_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn trim_highlight_reads_scratch() { highlight_reads_pool().trim(); }
+fn release_highlight_reads_scratch() { highlight_reads_pool().release(); }
+
+#[inline(always)]
+fn highlight_reads_pool() -> PooledScratchPool<HighlightReadsScratch> {
+    PooledScratchPool {
+        slot: &HIGHLIGHT_READS_SCRATCH,
+        epoch: &HIGHLIGHT_READS_REST_EPOCH,
+        registered: &HIGHLIGHT_READS_HOOKS_REGISTERED,
+        on_trim: trim_highlight_reads_scratch,
+        on_rest: release_highlight_reads_scratch,
+    }
+}
+
+#[inline]
+fn with_highlight_reads_scratch<R>(f: impl FnOnce(&mut HighlightReadsScratch) -> R) -> R {
+    let mut guard = highlight_reads_pool().checkout();
+    let out = f(&mut guard);
+    drop(guard);
+    out
 }
 
 impl RuntimeCore {
@@ -250,20 +388,7 @@ impl RuntimeCore {
         let st = self.scroll.scrolls.get(&self.tree.node(v).id);
         let scroll_offset = st.map_or([0.0, 0.0], |s| [s.x.shift() as f32, s.offset as f32]);
         let scroll_max = st.map_or([0.0, 0.0], |s| [s.x.max as f32, s.max as f32]);
-        if query.keys.is_empty() {
-            return HighlightLayoutBatch::from_parts(Some(vp_win), scroll_offset, scroll_max, previous_anchor, None, Vec::new());
-        }
-
-        let mut wanted_by_tail: HashMap<&str, Vec<usize>> = HashMap::default();
-        for (q_idx, sel) in query.keys.iter().enumerate() {
-            if sel.is_empty() {
-                continue;
-            }
-            for tail in super::key_index::tails(sel) {
-                wanted_by_tail.entry(tail).or_default().push(q_idx);
-            }
-        }
-        if wanted_by_tail.is_empty() {
+        if query.keys.iter().all(String::is_empty) {
             return HighlightLayoutBatch::from_parts(Some(vp_win), scroll_offset, scroll_max, previous_anchor, None, vec![None; query.keys.len()]);
         }
 
@@ -274,123 +399,105 @@ impl RuntimeCore {
             lines: Vec<[f32; 4]>,
             matched_anchor: bool,
         }
-        struct NodeHit<'a> {
-            highlight: &'a crate::text::TextHighlight,
-            queries: Vec<usize>,
-        }
 
         let mut accum: Vec<Option<Accum>> = (0..query.keys.len()).map(|_| None).collect();
-        let mut visit = |i: usize| {
-            let n = self.tree.node(i);
-            let Some(spec) = n.text_spec() else { return };
-            if spec.cold.highlights.is_empty()
-                || n.is_secure()
-                || self.subtree_exiting(i)
-                || self.subtree_unmounted(i)
-                || !in_viewport(&self.tree, i, v)
-            {
-                return;
-            }
-            let mut hits: Vec<NodeHit<'_>> = Vec::new();
-            for h in &spec.cold.highlights {
-                let Some(hkey) = h.key.as_deref() else { continue };
-                let Some(q_indices) = wanted_by_tail.get(hkey) else { continue };
-                let mut matched = Vec::new();
-                for &q_idx in q_indices {
-                    if crate::flight::selects_under(&query.keys[q_idx], &n.path, hkey) {
-                        matched.push(q_idx);
-                    }
-                }
-                if !matched.is_empty() {
-                    hits.push(NodeHit { highlight: h, queries: matched });
-                }
-            }
-            if hits.is_empty() {
-                return;
-            }
-            let nt = self.node_target(i);
-            let node_win = self.placed_tree(i, true);
-            let dx = node_win[0] - nt[0];
-            let dy = node_win[1] - nt[1];
-            let field_scroll_x = self.single_line_field_scroll(n, spec);
-            let mut boxes = self.span_boxes_indexed(
-                n,
-                nt,
-                1.0,
-                hits.iter().enumerate().filter_map(|(slot, hit)| {
-                    (!hit.highlight.is_caret()).then_some((slot, hit.highlight.start, hit.highlight.end))
-                }),
-            );
-            if field_scroll_x != 0.0 {
-                for (_, r) in &mut boxes {
-                    r[0] -= field_scroll_x;
-                    r[2] -= field_scroll_x;
-                }
-            }
-            for (slot, hit) in hits.iter().enumerate() {
-                if hit.highlight.is_caret()
-                    && let Some(r) = self.highlight_caret_box(n, spec, nt, 1.0, hit.highlight)
+        with_highlight_reads_scratch(|scratch| {
+            scratch.populate_tails(&query.keys);
+            let mut visit = |scratch: &mut HighlightReadsScratch, i: usize| {
+                let n = self.tree.node(i);
+                let Some(spec) = n.text_spec() else { return };
+                if spec.cold.highlights.is_empty()
+                    || n.is_secure()
+                    || self.subtree_exiting(i)
+                    || self.subtree_unmounted(i)
+                    || !in_viewport(&self.tree, i, v)
                 {
-                    boxes.push((slot, r));
+                    return;
                 }
-            }
-            for (slot, r) in boxes {
-                let hit = &hits[slot];
-                let range = authored_highlight_range(hit.highlight);
-                let wx0 = r[0] + dx;
-                let wy0 = r[1] + dy;
-                let wx1 = r[2] + dx;
-                let wy1 = r[3] + dy;
-                let vp_line = [wx0 - vp_win[0], wy0 - vp_win[1], wx1 - wx0, wy1 - wy0];
-                let is_anchor = previous_anchor
-                    .as_ref()
-                    .is_some_and(|a| a.node == n.id && a.range.start == range.start);
-                for &q_idx in &hit.queries {
-                    match &mut accum[q_idx] {
-                        Some(acc) => {
-                            acc.win_union = [
-                                acc.win_union[0].min(wx0),
-                                acc.win_union[1].min(wy0),
-                                acc.win_union[2].max(wx1),
-                                acc.win_union[3].max(wy1),
-                            ];
-                            acc.lines.push(vp_line);
-                            acc.matched_anchor |= is_anchor;
-                        }
-                        slot_acc @ None => {
-                            *slot_acc = Some(Accum {
-                                node: n.id,
-                                range: range.clone(),
-                                win_union: [wx0, wy0, wx1, wy1],
-                                lines: vec![vp_line],
-                                matched_anchor: is_anchor,
-                            });
+                scratch.clear_node();
+                for (h_idx, h) in spec.cold.highlights.iter().enumerate() {
+                    let Some(hkey) = h.key.as_deref() else { continue };
+                    let hash = scratch.hash_tail(hkey);
+                    scratch.push_node_hit(h_idx, hkey, hash, &n.path, &query.keys);
+                }
+                if scratch.node_hits.is_empty() {
+                    scratch.clear_node();
+                    return;
+                }
+                let nt = self.node_target(i);
+                let node_win = self.placed_tree(i, true);
+                let (dx, dy) = (node_win[0] - nt[0], node_win[1] - nt[1]);
+                let field_scroll_x = self.single_line_field_scroll(n, spec);
+                let mut boxes = self.span_boxes_indexed(
+                    n,
+                    nt,
+                    1.0,
+                    scratch.node_hits.iter().enumerate().filter_map(|(slot, &(h_idx, _, _))| {
+                        let h = &spec.cold.highlights[h_idx];
+                        (!h.is_caret()).then_some((slot, h.start, h.end))
+                    }),
+                );
+                if field_scroll_x != 0.0 {
+                    for (_, r) in &mut boxes {
+                        r[0] -= field_scroll_x;
+                        r[2] -= field_scroll_x;
+                    }
+                }
+                for (slot, &(h_idx, _, _)) in scratch.node_hits.iter().enumerate() {
+                    let h = &spec.cold.highlights[h_idx];
+                    if h.is_caret() && let Some(r) = self.highlight_caret_box(n, spec, nt, 1.0, h) {
+                        boxes.push((slot, r));
+                    }
+                }
+                for (slot, r) in boxes {
+                    let (h_idx, q_start, q_len) = scratch.node_hits[slot];
+                    let range = authored_highlight_range(&spec.cold.highlights[h_idx]);
+                    let (wx0, wy0, wx1, wy1) = (r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy);
+                    let vp_line = [wx0 - vp_win[0], wy0 - vp_win[1], wx1 - wx0, wy1 - wy0];
+                    let is_anchor = previous_anchor
+                        .as_ref()
+                        .is_some_and(|a| a.node == n.id && a.range.start == range.start);
+                    for &q_idx in &scratch.matched_queries[q_start..q_start + q_len] {
+                        match &mut accum[q_idx] {
+                            Some(acc) => {
+                                acc.win_union = [
+                                    acc.win_union[0].min(wx0), acc.win_union[1].min(wy0),
+                                    acc.win_union[2].max(wx1), acc.win_union[3].max(wy1),
+                                ];
+                                acc.lines.push(vp_line);
+                                acc.matched_anchor |= is_anchor;
+                            }
+                            slot_acc @ None => {
+                                *slot_acc = Some(Accum {
+                                    node: n.id, range: range.clone(),
+                                    win_union: [wx0, wy0, wx1, wy1],
+                                    lines: vec![vp_line], matched_anchor: is_anchor,
+                                });
+                            }
                         }
                     }
                 }
-            }
-        };
+                scratch.clear_node();
+            };
 
-        match index {
-            Some(ix) => {
-                let mut candidates = Vec::new();
-                for sel in &query.keys {
-                    if !sel.is_empty() {
-                        ix.extend_marked(sel, &mut candidates);
+            match index {
+                Some(ix) => {
+                    scratch.candidates.clear();
+                    for sel in &query.keys {
+                        if !sel.is_empty() { ix.extend_marked(sel, &mut scratch.candidates); }
+                    }
+                    rune_core::sort::sort_usize(&mut scratch.candidates);
+                    scratch.candidates.dedup();
+                    for ci in 0..scratch.candidates.len() {
+                        let i = scratch.candidates[ci];
+                        visit(scratch, i);
                     }
                 }
-                rune_core::sort::sort_usize(&mut candidates);
-                candidates.dedup();
-                for i in candidates {
-                    visit(i);
+                None => {
+                    for (i, _) in self.tree.walk_nodes() { visit(scratch, i); }
                 }
             }
-            None => {
-                for (i, _) in self.tree.walk_nodes() {
-                    visit(i);
-                }
-            }
-        }
+        });
 
         let mut matched_previous = None;
         let highlights = accum
@@ -494,3 +601,7 @@ impl RuntimeCore {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "highlights_fast_tests.rs"]
+mod fast_tests;
