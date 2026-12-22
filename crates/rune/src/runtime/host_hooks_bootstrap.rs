@@ -310,15 +310,11 @@ fn ensure_hot_dlopen_hooks() {
     crate::hot::ensure_dlopen_hooks();
 }
 
-#[cfg(all(
-    not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
-    any(
-        not(target_arch = "wasm32"),
-        debug_assertions,
-        feature = "tooling",
-        feature = "devtools",
-        test,
-    ),
+#[cfg(any(
+    not(target_arch = "wasm32"),
+    all(not(target_os = "unknown"), any(debug_assertions, feature = "tooling")),
+    feature = "devtools",
+    test,
 ))]
 #[cold]
 #[inline(never)]
@@ -475,15 +471,11 @@ pub(crate) fn register_bootstraps() {
     host_hooks::register_media_headless_bootstrap(ensure_media_headless);
     #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
-    #[cfg(all(
-        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
-        any(
-            not(target_arch = "wasm32"),
-            debug_assertions,
-            feature = "tooling",
-            feature = "devtools",
-            test,
-        ),
+    #[cfg(any(
+        not(target_arch = "wasm32"),
+        all(not(target_os = "unknown"), any(debug_assertions, feature = "tooling")),
+        feature = "devtools",
+        test,
     ))]
     host_hooks::register_runtime_tooling_bootstrap(ensure_runtime_tooling_hooks);
     #[cfg(all(

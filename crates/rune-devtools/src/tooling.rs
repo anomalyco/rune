@@ -521,8 +521,28 @@ impl crate::app::headless_stepper::HdrEncoder for NoopHdrEncoder {
     test, feature = "test-hooks",
 ))]
 #[doc(hidden)] pub use runtime_hooks::ensure_runtime_hooks;
-// Empty stub so `rune --tests` on browser `wasm32` (compiled without `test-hooks`) resolves the symbol.
-#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+/// Minimal [`crate::runtime::tooling_hooks::RuntimeToolingHooks`] for browser `wasm32`: preserves
+/// `is_playground_stage` for Playground focus, scripted keys, and stage paging while omitting
+/// `runtime_hooks` (`perf_warn`, `interaction`, and `hot` desktop backends).
+#[cfg(any(
+    all(target_arch = "wasm32", target_os = "unknown", feature = "devtools", not(any(test, feature = "test-hooks"))),
+    test,
+    feature = "test-hooks",
+))]
+#[doc(hidden)] pub fn lean_browser_runtime_hooks() -> crate::runtime::tooling_hooks::RuntimeToolingHooks {
+    crate::runtime::tooling_hooks::RuntimeToolingHooks {
+        is_playground_stage: crate::playground::is_stage,
+        ..crate::runtime::tooling_hooks::DEFAULT_RUNTIME_TOOLING_HOOKS
+    }
+}
+// Browser `wasm32` entry point: installs `lean_browser_runtime_hooks` when `devtools` is enabled;
+// empty stub otherwise so `rune --tests` on `wasm32` (without `test-hooks`) resolves the symbol.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "devtools", not(any(test, feature = "test-hooks"))))]
+#[inline]
+#[doc(hidden)] pub fn ensure_runtime_hooks() {
+    crate::runtime::tooling_hooks::register(lean_browser_runtime_hooks());
+}
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(feature = "devtools", test, feature = "test-hooks"))))]
 #[inline]
 #[doc(hidden)] pub fn ensure_runtime_hooks() {}
 #[cfg(all(

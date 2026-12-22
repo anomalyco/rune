@@ -92,6 +92,114 @@ use crate::time::Instant;
     #[doc(hidden)] pub hot_originals_only: fn() -> bool,
 }
 
+#[cfg(debug_assertions)]
+struct NoopIdleMeter;
+#[cfg(debug_assertions)]
+impl IdleMeterBackend for NoopIdleMeter {
+    fn polled(&mut self, changed: bool) -> bool { changed }
+    fn begins(&mut self, _: bool, _: bool, _: bool) {}
+    fn ends(&mut self, _: f64, _: bool, _: Drawn<'_>, _: &dyn Fn() -> Option<String>) {}
+}
+
+#[cfg(debug_assertions)]
+struct NoopCommitMeter;
+#[cfg(debug_assertions)]
+impl CommitMeterBackend for NoopCommitMeter {
+    fn poll(&mut self) {}
+    fn handler(&mut self, _: &'static str, _: Option<&str>, _: Option<&'static Location<'static>>) {}
+    fn read(&mut self, _: &str, _: Option<&'static Location<'static>>) {}
+    fn frame_ends(&mut self, _: bool, _: bool, _: Option<&str>) {}
+}
+
+struct NoopInteractionTracker;
+impl InteractionTrackerBackend for NoopInteractionTracker {
+    fn note(
+        &mut self,
+        action: &'static str,
+        rank: u8,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: Option<&str>,
+    ) -> InteractionNote {
+        let empty = std::sync::Arc::<str>::from("");
+        InteractionNote {
+            route: InteractionName { hash: 0, text: std::sync::Arc::clone(&empty) },
+            control: InteractionName { hash: 0, text: empty },
+            action,
+            rank,
+        }
+    }
+    fn frame_begins(&mut self, _: bool, _: usize, _: RebuiltSubtreesFn<'_>) {}
+    fn ran(&mut self, _: InteractionNote, _: Option<crate::time::Instant>, _: crate::time::Instant, _: std::time::Duration) {}
+    fn set_reused(&mut self, _: &mut dyn Iterator<Item = (usize, usize)>) {}
+    fn committed(&mut self, _: u16) {}
+    fn built_and_send(&mut self, _: u32, _: usize) {}
+    fn finish_and_send(&mut self, _: crate::time::Instant, _: Option<crate::time::Instant>, _: usize, _: RebuiltSubtreesFn<'_>) {}
+    fn flush_and_send(&mut self, _: usize, _: RebuiltSubtreesFn<'_>) {}
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+}
+
+#[cfg(debug_assertions)]
+fn default_stall_end(_: StallStamp, _: &mut dyn FnMut() -> (String, String)) {}
+#[cfg(debug_assertions)]
+fn default_idle_meter() -> Box<dyn IdleMeterBackend> { Box::new(NoopIdleMeter) }
+#[cfg(debug_assertions)]
+fn default_commit_meter() -> Box<dyn CommitMeterBackend> { Box::new(NoopCommitMeter) }
+fn default_interaction_tracker() -> Box<dyn InteractionTrackerBackend> { Box::new(NoopInteractionTracker) }
+#[cfg(feature = "hot")]
+fn default_hot_original_only(f: &mut dyn FnMut()) { f() }
+
+/// No-op defaults for [`RuntimeToolingHooks`], used by lean builds (such as browser `wasm32`) to
+/// override individual predicates like `is_playground_stage` without rooting desktop tooling.
+#[doc(hidden)]
+pub const DEFAULT_RUNTIME_TOOLING_HOOKS: RuntimeToolingHooks = RuntimeToolingHooks {
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_on: || false,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_add: |_, _| {},
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_commit_start: || None,
+    #[cfg(not(target_arch = "wasm32"))]
+    budget_commit_end: |_, _, _| {},
+    #[cfg(not(target_arch = "wasm32"))]
+    process_age: || None,
+    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
+    dev_tooling_enabled: || false,
+    #[cfg(debug_assertions)]
+    perf_warn_warm: || {},
+    #[cfg(all(debug_assertions, not(target_arch = "wasm32")))]
+    record_first_view: |_| {},
+    #[cfg(debug_assertions)]
+    live_text_ignored: |_, _| {},
+    #[cfg(debug_assertions)]
+    overbuilt: |_, _, _, _| {},
+    #[cfg(debug_assertions)]
+    virtual_remount_fallback: |_, _| {},
+    #[cfg(debug_assertions)]
+    poll_round_cap: |_| {},
+    #[cfg(debug_assertions)]
+    handler_site: |name, path| format!("{name} {path}"),
+    #[cfg(debug_assertions)]
+    stall_start: || None,
+    #[cfg(debug_assertions)]
+    stall_end: default_stall_end,
+    #[cfg(debug_assertions)]
+    stall_end_named: |_, _| {},
+    #[cfg(debug_assertions)]
+    new_idle_meter: default_idle_meter,
+    #[cfg(debug_assertions)]
+    new_commit_meter: default_commit_meter,
+    interaction_on: || false,
+    interaction_active: || false,
+    interaction_add: |_, _| {},
+    new_interaction_tracker: default_interaction_tracker,
+    is_playground_stage: |_| false,
+    #[cfg(feature = "hot")]
+    hot_original_only: default_hot_original_only,
+    #[cfg(all(feature = "hot", not(target_arch = "wasm32")))]
+    hot_originals_only: || false,
+};
+
 #[allow(dead_code)]
 static HOOKS: OnceLock<RuntimeToolingHooks> = OnceLock::new();
 
