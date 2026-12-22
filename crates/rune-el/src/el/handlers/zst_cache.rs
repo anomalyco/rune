@@ -4,26 +4,26 @@
 //! `.on_press(|_: &mut S| ...)`, `.on_hover(...)`, `.on_key(...)`, `.on_edit(|s: &mut S| &mut s.draft)`,
 //! `.on_submit(...)`, modal/scroll/canvas setters, or erased handle constructors otherwise
 //! allocates a fresh `Rc<dyn Fn(...)>` control block every build even though the closure carries
-//! zero runtime state. Caching those `Rc`s by `(Marker, S, F)` eliminates the repeated heap
+//! zero runtime state. Caching those `Rc`s by `(Marker, S, F, V)` eliminates the repeated heap
 //! allocation and makes `Rc::ptr_eq` hold across identical builds while keeping every distinct
-//! wrapper shape (for example [`TxHandler::new`](super::TxHandler::new) vs
+//! handler signature and wrapper shape (for example [`TxHandler::new`](super::TxHandler::new) vs
 //! [`TxHandler::try_new`](super::TxHandler::try_new), or
 //! [`EditLens::new`](super::EditLens::new) vs [`EditLens::new_opt`](super::EditLens::new_opt))
 //! disjoint.
 //!
-//! Each cache keeps a 4-slot inline MRU probed by [`TypeId`] equality (zero hashing and zero map
-//! allocation when a thread uses four or fewer distinct handlers) backed by an [`FxHashMap`]
-//! capped at [`MAX_CACHE_LEN`] total entries. All TLS accesses use `try_with` and
-//! `try_borrow_mut` with a direct-allocation fallback so TLS teardown or re-entrancy can never
-//! panic. A single per-thread [`rune_core::rest_hooks::register_thread_rest_hook`] callback
-//! drains all caches (and frees their overflow map capacity) back to `0 B` on idle `rest()`.
+//! All handler signatures share a single thread-local cache keeping a 4-slot inline MRU probed by
+//! [`TypeId`] equality (zero hashing and zero map allocation when a thread uses four or fewer
+//! distinct handlers) backed by an [`FxHashMap`] capped at [`MAX_CACHE_LEN`] entries per handler
+//! type. All TLS accesses use `try_with` and `try_borrow_mut` with a direct-allocation fallback so
+//! TLS teardown or re-entrancy can never panic. A single per-thread
+//! [`rune_core::rest_hooks::register_thread_rest_hook`] callback drains the cache (and frees its
+//! overflow map capacity) back to `0 B` on idle `rest()`.
 
 use std::any::TypeId;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use rune_core::fx::{FxBuildHasher, FxHashMap};
-use rune_core::tls::LocalKey;
 
 use crate::edit::TextEdit;
 use crate::el::{
@@ -45,8 +45,9 @@ use crate::states::{downcast, edit_fn};
 /// Inline MRU slots checked by [`TypeId`] equality before consulting the overflow map.
 pub(crate) const MRU_LEN: usize = 4;
 
-/// Maximum distinct `(Marker, S, F)` entries retained per thread-local cache (including inline
-/// MRU slots). When full, uncached keys fall back to fresh allocation without growing unbounded.
+/// Maximum distinct `(Marker, S, F)` entries retained per handler type in the thread-local cache
+/// (including inline MRU slots). When a handler type reaches the cap, uncached keys of that type
+/// fall back to fresh allocation without growing unbounded or starving other handler types.
 pub(crate) const MAX_CACHE_LEN: usize = 256;
 
 /// Wrapper marker for [`IntoPressHandler`](super::IntoPressHandler) (`Fn(&mut S)`).
@@ -144,10 +145,12 @@ struct OnKeyUp;
 struct CanvasGestureSetup;
 struct HandlerGestureSetup;
 
-/// Two-tier MRU + bounded overflow map whose key sets stay strictly disjoint.
+/// Two-tier MRU + bounded overflow map whose key sets stay strictly disjoint, capped per
+/// handler variant so one busy signature cannot starve the others.
 struct ZstCache {
     mru: [Option<(TypeId, CachedValue)>; MRU_LEN],
     overflow: FxHashMap<TypeId, CachedValue>,
+    counts: [u16; SLOT_COUNT],
 }
 
 impl ZstCache {
@@ -155,6 +158,7 @@ impl ZstCache {
         Self {
             mru: [const { None }; MRU_LEN],
             overflow: FxHashMap::with_hasher(FxBuildHasher),
+            counts: [0; SLOT_COUNT],
         }
     }
 
@@ -189,8 +193,8 @@ impl ZstCache {
         Some(hit)
     }
 
-    /// Inserts `(key, val)` if absent and under [`MAX_CACHE_LEN`]; returns `Some(val)` when
-    /// skipped so the caller can drop it outside the `RefCell` borrow.
+    /// Inserts `(key, val)` if absent and its handler variant is under [`MAX_CACHE_LEN`]; returns
+    /// `Some(val)` when skipped so the caller can drop it outside the `RefCell` borrow.
     fn insert(&mut self, key: TypeId, val: CachedValue) -> Option<CachedValue> {
         if self
             .mru
@@ -200,43 +204,41 @@ impl ZstCache {
         {
             return Some(val);
         }
+        let slot = val.slot();
+        if usize::from(self.counts[slot]) >= MAX_CACHE_LEN {
+            return Some(val);
+        }
         if let Some(empty) = self.mru.iter().position(Option::is_none) {
             self.mru[empty] = Some((key, val));
             self.mru[..=empty].rotate_right(1);
+            self.counts[slot] += 1;
             return None;
-        }
-        if self.overflow.len() >= MAX_CACHE_LEN - MRU_LEN {
-            return Some(val);
         }
         self.mru.rotate_right(1);
         if let Some((ev_k, ev_val)) = self.mru[0].replace((key, val)) {
             self.overflow.insert(ev_k, ev_val);
         }
+        self.counts[slot] += 1;
         None
     }
 
     fn clear(&mut self) -> ([Option<(TypeId, CachedValue)>; MRU_LEN], FxHashMap<TypeId, CachedValue>) {
+        self.counts = [0; SLOT_COUNT];
         (
             std::mem::replace(&mut self.mru, [const { None }; MRU_LEN]),
             std::mem::take(&mut self.overflow),
         )
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.mru.iter().flatten().count() + self.overflow.len()
-    }
 }
 
-/// Binds each handler `Rc` type to its slot and `CachedValue` arm so `ZstCache` and its
-/// `FxHashMap` compile once instead of once per handler signature.
+/// Binds each handler `Rc` type to its `CachedValue` arm so `ZstCache`, its `FxHashMap`, and the
+/// lookup/miss path compile once instead of once per handler signature.
 trait CacheSlotValue: Clone + 'static {
-    fn slot() -> &'static LocalKey<RefCell<ZstCache>>;
     fn into_cached(self) -> CachedValue;
-    fn from_cached(value: CachedValue) -> Option<Self>;
+    fn from_cached(value: CachedValue) -> Self;
 }
 
-/// Maps a cached erased handler `Rc` type to its bounded thread-local cache.
+/// Maps a cached erased handler `Rc` type to the bounded thread-local cache.
 pub(crate) trait CachedHandler: Clone + 'static {
     fn get_or_init<Tag: 'static, S: 'static, F: 'static>(
         f: F,
@@ -247,35 +249,37 @@ pub(crate) trait CachedHandler: Clone + 'static {
     fn cache_stats() -> (usize, usize);
 }
 
+rune_core::tls::thread_local! {
+    static ZST_CACHE: RefCell<ZstCache> = const { RefCell::new(ZstCache::new()) };
+    static REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
 macro_rules! define_cached_handlers {
-    ($($Slot:ident : $Ty:ident),* $(,)?) => {
+    ($($Ty:ident),* $(,)?) => {
+        enum CacheSlot { $($Ty,)* }
+
+        const SLOT_COUNT: usize = [$(CacheSlot::$Ty),*].len();
+
         #[derive(Clone)]
         enum CachedValue { $($Ty($Ty),)* }
 
-        rune_core::tls::thread_local! {
-            $(static $Slot: RefCell<ZstCache> = const { RefCell::new(ZstCache::new()) };)*
-            static REST_HOOK_REGISTERED: Cell<bool> = const { Cell::new(false) };
-        }
-
-        /// Drains all thread-local ZST handler caches and frees overflow map capacity back to `0 B`.
-        pub(crate) fn clear_caches() {
-            $(clear_slot(&$Slot);)*
+        impl CachedValue {
+            #[inline]
+            fn slot(&self) -> usize { match self { $(Self::$Ty(_) => CacheSlot::$Ty as usize,)* } }
         }
 
         #[cfg(test)]
         pub(super) fn all_slot_stats() -> Vec<(usize, usize)> {
-            vec![$(slot_stats(&$Slot)),*]
+            vec![$(slot_stats(CacheSlot::$Ty as usize)),*]
         }
 
         $(
             impl CacheSlotValue for $Ty {
                 #[inline]
-                fn slot() -> &'static LocalKey<RefCell<ZstCache>> { &$Slot }
-                #[inline]
                 fn into_cached(self) -> CachedValue { CachedValue::$Ty(self) }
                 #[inline]
-                fn from_cached(value: CachedValue) -> Option<Self> {
-                    match value { CachedValue::$Ty(v) => Some(v), _ => None }
+                fn from_cached(value: CachedValue) -> Self {
+                    match value { CachedValue::$Ty(v) => v, _ => variant_mismatch() }
                 }
             }
 
@@ -290,7 +294,7 @@ macro_rules! define_cached_handlers {
 
                 #[cfg(test)]
                 fn cache_stats() -> (usize, usize) {
-                    slot_stats(&$Slot)
+                    slot_stats(CacheSlot::$Ty as usize)
                 }
             }
         )*
@@ -299,95 +303,56 @@ macro_rules! define_cached_handlers {
 
 // Each entry must be a distinct underlying Rust `Rc<dyn Fn(...)>` type (identical aliases such as
 // `ActionFn` = `MagicTapFn`, `StepLimitFn` = `WindowFocusFn`, `LinkFocusHandlerFn` =
-// `LinkHoverHandlerFn`, and `SystemContextMenuActionFn` = `LinkHandlerFn` share one slot).
+// `LinkHoverHandlerFn`, and `SystemContextMenuActionFn` = `LinkHandlerFn` share one variant).
 define_cached_handlers! {
-    PRESS_CACHE: PressFn,
-    LAYOUT_TX_CACHE: LayoutTxFn,
-    EDIT_CACHE: EditFn,
-    INPUT_KEY_CACHE: InputKeyFn,
-    WINDOW_FOCUS_CACHE: WindowFocusFn,
-    DRAG_CACHE: DragFn,
-    POINTER_CACHE: PointerFn,
-    WHEEL_CACHE: WheelFn,
-    STEP_CACHE: StepFn,
-    SET_VALUE_CACHE: SetValueFn,
-    MAGNIFY_CACHE: MagnifyFn,
-    A11Y_ACTION_CACHE: A11yActionFn,
-    MAGIC_TAP_CACHE: MagicTapFn,
-    BACK_GESTURE_CACHE: BackGestureFn,
-    POINTER_MOTION_CACHE: PointerMotionFn,
-    PHYSICAL_INPUT_CACHE: PhysicalInputFn,
-    VISIBLE_ROWS_CACHE: VisibleRowsFn,
-    VISIBLE_ROWS_DETAIL_CACHE: VisibleRowsDetailFn,
-    AT_BOTTOM_CACHE: AtBottomFn,
-    SCROLL_SNAP_CACHE: ScrollSnapFn,
-    SELECTION_CHANGE_CACHE: SelectionChangeFn,
-    ROTATE_CACHE: RotateFn,
-    SMART_MAGNIFY_CACHE: SmartMagnifyFn,
-    BUTTON_CACHE: ButtonFn,
-    DRAG_END_CACHE: DragEndFn,
-    ANY_PRESS_CACHE: AnyPressFn,
-    LANGUAGES_CACHE: LanguagesFn,
-    TOUCH_CACHE: TouchFn,
-    GESTURE_ARENA_CACHE: GestureArenaFn,
-    GESTURE_ARENA_SETUP_CACHE: GestureArenaSetupFn,
-    INPUT_PASTE_CACHE: InputPasteFn,
-    INPUT_COPY_CACHE: InputCopyFn,
-    INPUT_PRESS_CACHE: InputPressFn,
-    LINK_CACHE: LinkHandlerFn,
-    LINK_SECONDARY_CACHE: LinkSecondaryHandlerFn,
-    LINK_HOVER_CACHE: LinkHoverHandlerFn,
-    HOVER_OFFSET_CACHE: HoverOffsetHandlerFn,
-    PILL_PRESS_CACHE: PillPressFn,
-    FIELD_MENU_BUILD_CACHE: FieldMenuBuildFn,
-    FIELD_MENU_PICK_CACHE: FieldMenuPickFn,
-    DRAG_OUT_CACHE: DragOutFn,
-    ANIM_COMPLETE_CACHE: AnimCompleteFn,
-    SELECTION_MENU_BUILD_CACHE: SelectionMenuBuildFn,
-    SELECTION_MENU_PICK_CACHE: SelectionMenuPickFn,
-    SYSTEM_CONTEXT_MENU_BUILD_CACHE: SystemContextMenuBuildFn,
+    PressFn, LayoutTxFn, EditFn, InputKeyFn, WindowFocusFn, DragFn, PointerFn, WheelFn, StepFn,
+    SetValueFn, MagnifyFn, A11yActionFn, MagicTapFn, BackGestureFn, PointerMotionFn,
+    PhysicalInputFn, VisibleRowsFn, VisibleRowsDetailFn, AtBottomFn, ScrollSnapFn,
+    SelectionChangeFn, RotateFn, SmartMagnifyFn, ButtonFn, DragEndFn, AnyPressFn, LanguagesFn,
+    TouchFn, GestureArenaFn, GestureArenaSetupFn, InputPasteFn, InputCopyFn, InputPressFn,
+    LinkHandlerFn, LinkSecondaryHandlerFn, LinkHoverHandlerFn, HoverOffsetHandlerFn, PillPressFn,
+    FieldMenuBuildFn, FieldMenuPickFn, DragOutFn, AnimCompleteFn, SelectionMenuBuildFn,
+    SelectionMenuPickFn, SystemContextMenuBuildFn,
 }
 
 const _: () = assert!(std::mem::size_of::<CachedValue>() <= std::mem::size_of::<PressFn>() + std::mem::align_of::<PressFn>());
+const _: () = assert!(MAX_CACHE_LEN <= u16::MAX as usize);
 
 #[inline(never)]
-fn get_cached(slot: &'static LocalKey<RefCell<ZstCache>>, key: TypeId) -> Option<CachedValue> {
-    slot.try_with(|cell| cell.try_borrow_mut().ok()?.get(key))
+fn get_or_init_zst(key: TypeId, make: &mut dyn FnMut() -> CachedValue) -> CachedValue {
+    if let Some(hit) = ZST_CACHE
+        .try_with(|cell| cell.try_borrow_mut().ok()?.get(key))
         .ok()
         .flatten()
-}
-
-#[inline(never)]
-fn get_typed<V: CacheSlotValue>(key: TypeId) -> Option<V> {
-    get_cached(V::slot(), key).and_then(V::from_cached)
+    {
+        return hit;
+    }
+    insert_cold(key, make)
 }
 
 #[cold]
 #[inline(never)]
-fn insert_cold(slot: &'static LocalKey<RefCell<ZstCache>>, key: TypeId, val: CachedValue) {
+fn insert_cold(key: TypeId, make: &mut dyn FnMut() -> CachedValue) -> CachedValue {
+    let val = make();
     let mut need_hook = false;
-    let mut val = Some(val);
-    slot.try_with(|cell| {
-        if let Ok(mut cache) = cell.try_borrow_mut()
-            && let Some(item) = val.take()
-        {
-            val = cache.insert(key, item);
-            if val.is_none() {
-                need_hook = true;
+    let mut entry = Some(val.clone());
+    ZST_CACHE
+        .try_with(|cell| {
+            if let Ok(mut cache) = cell.try_borrow_mut()
+                && let Some(item) = entry.take()
+            {
+                entry = cache.insert(key, item);
+                if entry.is_none() {
+                    need_hook = true;
+                }
             }
-        }
-    })
-    .ok();
-    drop(val);
+        })
+        .ok();
+    drop(entry);
     if need_hook {
         register_rest_hook_once();
     }
-}
-
-#[cold]
-#[inline(never)]
-fn insert_typed<V: CacheSlotValue>(key: TypeId, val: &V) {
-    insert_cold(V::slot(), key, val.clone().into_cached());
+    val
 }
 
 #[cold]
@@ -401,23 +366,22 @@ fn register_rest_hook_once() {
     }
 }
 
+/// Drains the thread-local ZST handler cache and frees overflow map capacity back to `0 B`.
 #[cold]
 #[inline(never)]
-fn clear_slot(slot: &'static LocalKey<RefCell<ZstCache>>) {
-    let drained = slot
+pub(crate) fn clear_caches() {
+    let drained = ZST_CACHE
         .try_with(|cell| cell.try_borrow_mut().ok().map(|mut cache| cache.clear()))
         .ok()
         .flatten();
     drop(drained);
 }
 
-#[cold]
-#[inline(never)]
-fn miss_zst<F, V: CacheSlotValue>(key: TypeId, f: F, init: impl FnOnce(F) -> V) -> V {
-    let val = init(f);
-    insert_typed(key, &val);
-    val
-}
+#[cold] #[inline(never)]
+fn variant_mismatch() -> ! { panic!("zst_cache entry variant does not match key type") }
+
+#[cold] #[inline(never)]
+fn init_called_twice() -> ! { unreachable!("zst_cache initializer called more than once") }
 
 #[inline]
 fn cached_in<Tag: 'static, S: 'static, F: 'static, V: CacheSlotValue>(
@@ -425,11 +389,12 @@ fn cached_in<Tag: 'static, S: 'static, F: 'static, V: CacheSlotValue>(
     init: impl FnOnce(F) -> V,
 ) -> V {
     if const { std::mem::size_of::<F>() == 0 && !std::mem::needs_drop::<F>() } {
-        let key = TypeId::of::<(Tag, S, F)>();
-        if let Some(hit) = get_typed::<V>(key) {
-            return hit;
-        }
-        miss_zst(key, f, init)
+        let mut pending = Some((f, init));
+        let value = get_or_init_zst(TypeId::of::<(Tag, S, F, V)>(), &mut || {
+            let Some((f, init)) = pending.take() else { init_called_twice(); };
+            init(f).into_cached()
+        });
+        V::from_cached(value)
     } else {
         init(f)
     }
@@ -798,27 +763,28 @@ pub(crate) fn cached_on_gesture_arena_any<F: Fn(crate::ArenaOutput, &mut Tx) + '
 pub(crate) fn cached_on_key_up<S: 'static, F: Fn(&mut S, &crate::KeyEvent, &mut Tx) -> bool + 'static>(f: F) -> InputKeyFn { cached_key_state::<OnKeyUp, S, F>(f) }
 
 #[cfg(test)]
-fn slot_stats(slot: &'static LocalKey<RefCell<ZstCache>>) -> (usize, usize) {
-    slot.try_with(|cell| {
-        cell.try_borrow()
-            .map_or((0, 0), |c| (c.len(), c.overflow.capacity()))
-    })
-    .unwrap_or((0, 0))
+fn slot_stats(slot: usize) -> (usize, usize) {
+    ZST_CACHE
+        .try_with(|cell| {
+            cell.try_borrow()
+                .map_or((0, 0), |c| (usize::from(c.counts[slot]), c.overflow.capacity()))
+        })
+        .unwrap_or((0, 0))
 }
 
 #[cfg(test)]
 pub(super) fn press_cache_stats() -> (usize, usize) {
-    slot_stats(&PRESS_CACHE)
+    PressFn::cache_stats()
 }
 
 #[cfg(test)]
 pub(super) fn layout_tx_cache_stats() -> (usize, usize) {
-    slot_stats(&LAYOUT_TX_CACHE)
+    LayoutTxFn::cache_stats()
 }
 
 #[cfg(test)]
 pub(super) fn with_press_cache_borrowed<R>(f: impl FnOnce() -> R) -> R {
-    PRESS_CACHE.with(|cell| {
+    ZST_CACHE.with(|cell| {
         let _guard = cell.borrow_mut();
         f()
     })
