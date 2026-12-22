@@ -431,7 +431,22 @@ impl ImageUploadWorker {
             }
             st.gpu.take()
         };
-        self.drain_staging_pool();
+        if staging_pool::finish_shutdown(self.staging_pool_key())
+            && let Some((device, _)) = &dropped_gpu
+            && rune_gpu::health::poll(
+                device,
+                rune_gpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(5)),
+                },
+            )
+            .is_err()
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                device.poll(rune_gpu::PollType::Poll).ok();
+            }))
+            .ok();
+        }
         drop(dropped_gpu);
     }
 }
@@ -440,7 +455,7 @@ impl ImageUploadWorker {
 impl Drop for ImageUploadWorker {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
-        self.drain_staging_pool();
+        staging_pool::finish_shutdown(self.staging_pool_key());
         #[cfg(any(test, feature = "test-hooks"))] set_disabled_compression_features(self.device_key, rune_gpu::Features::empty());
     }
 }
