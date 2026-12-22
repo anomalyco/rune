@@ -4,6 +4,56 @@ use super::*;
 use crate::hash_bits;
 use crate::layers::LayersFxSlotExt as _;
 
+/// How prefix-signature resolution produced its result.
+#[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PrefixSigHit {
+    Miss,
+    InstancePrefix,
+    Full,
+}
+
+/// Cached single-batch root prefix signature and pre-layer instance hash reused across
+/// consecutive `Renderer::prepare_inner_impl` calls when `instances[..=last_at]` is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixSigCache {
+    pub(crate) sig: BackdropPrefixSig,
+    pub(crate) instance_hash: (u64, u64),
+    pub(crate) last_at: usize,
+    pub(crate) buffer_gen: u64,
+    pub(crate) prepare_seq: u64,
+    pub(crate) image_mutation_gen: u64,
+    pub(crate) layers_stamp: u64,
+    pub(crate) bindings: u64,
+    pub(crate) lcd_frame: bool,
+    pub(crate) has_glyph: bool,
+    pub(crate) has_prefix_layers: bool,
+    pub(crate) has_surfaces: bool,
+}
+
+impl PrefixSigCache {
+    #[inline]
+    pub(super) fn matches_instance_prefix(
+        self, last_at: usize, cur_buffer_gen: u64, unchanged_len: usize, cur_prepare_seq: u64, image_mutation_gen: u64,
+    ) -> bool {
+        self.last_at == last_at && self.buffer_gen == cur_buffer_gen && unchanged_len > last_at
+            && self.prepare_seq != 0 && self.prepare_seq.wrapping_add(1).max(1) == cur_prepare_seq
+            && self.image_mutation_gen == image_mutation_gen
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn matches_full(
+        self, has_prefix_layers: bool, has_surfaces: bool, layers_stamp: u64,
+        atlas_content_gen: u64, bindings: u64, lcd_frame: bool, header: BackdropPrefixSig,
+    ) -> bool {
+        !has_prefix_layers && !self.has_prefix_layers && !has_surfaces && !self.has_surfaces
+            && self.layers_stamp == layers_stamp
+            && (!self.has_glyph || (atlas_content_gen == self.sig.atlas_gen && bindings == self.bindings && lcd_frame == self.lcd_frame))
+            && BackdropPrefixSig { atlas_gen: 0, hash: (0, 0), ..self.sig } == header
+    }
+}
+
 /// Canonicalizes `LoadOp::Clear` color channels (`-0.0 -> 0u64`, rejecting non-finite values),
 /// returning `None` for `LoadOp::Load` (`draw_over`).
 #[inline]
@@ -57,87 +107,140 @@ fn mix_opt_cache(h1: &mut u64, h2: &mut u64, cache: Option<(u64, u64)>) {
     }
 }
 
+/// Single-pass fused scan of `prefix` producing the exact dual 64-bit hash of
+/// `hash_bits::hash_instances(prefix)` followed by per-`Kind::Image` version mixing, alongside
+/// `has_glyph` (`Kind::Glyph` or unknown kind). Returns `None` on `Kind::Effect`, any record with
+/// `spatial_id() != 0` (external spatial-node tables are not hashed here), or non-finite/negative
+/// `Kind::Image` page indices.
+pub(super) fn scan_instance_prefix(
+    prefix: &[Instance],
+    page_bindings: &crate::layers_core::page_bindings::PageBindings,
+) -> Option<((u64, u64), bool)> {
+    let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (prefix.len() as u64);
+    let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (prefix.len() as u64).rotate_left(32);
+    let mut has_glyph = false;
+    let mut image_refs: rune_alloc::SmallVec<(u32, usize), 8> = rune_alloc::SmallVec::new();
+    let words = bytemuck::cast_slice::<Instance, [u32; crate::INSTANCE_WORDS]>(prefix);
+    for (idx, (inst, inst_words)) in prefix.iter().zip(words).enumerate() {
+        if inst.spatial_id() != 0 {
+            return None;
+        }
+        match inst.kind() {
+            Some(Kind::Effect) => return None,
+            Some(Kind::Image) => {
+                if !inst.params[0].is_finite() || inst.params[0] < 0.0 {
+                    return None;
+                }
+                image_refs.push((idx as u32, inst.params[0] as usize));
+            }
+            Some(Kind::Glyph) | None => {
+                has_glyph = true;
+            }
+            _ => {}
+        }
+        hash_bits::mix_words(&mut h1, &mut h2, inst_words);
+    }
+    h1 ^= h1 >> 30;
+    h1 = h1.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    h1 ^= h1 >> 27;
+    h2 ^= h2 >> 31;
+    h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
+    h2 ^= h2 >> 29;
+    for &(idx, page) in image_refs.iter() {
+        let (p, cv, bv) = (page as u64, page_bindings.image_content_version(page), page_bindings.image_bind_version(page));
+        hash_bits::mix_words(&mut h1, &mut h2, &[0x494d_4750, idx, p as u32, (p >> 32) as u32, cv as u32, (cv >> 32) as u32, bv as u32, (bv >> 32) as u32]);
+    }
+    Some(((h1, h2), has_glyph))
+}
+
 impl BackdropBlurPrefixFxExt for crate::Renderer {
     /// Computes the fail-closed prefix signature covering everything rendered into the root pass
     /// up to and including the final `KIND_BACKDROP_BLUR` record of a single root-pass batch, or
     /// `None` when multi-batch, layer-hosted, custom-effect, async-pending, or unconfirmed state
     /// requires fresh pyramid encoding.
-    fn compute_backdrop_prefix_sig(
-        &self,
-        instances: &[Instance],
-        viewport: (u32, u32),
-        byte_source: bool,
-    ) -> Option<BackdropPrefixSig> {
-        let blur = self.backdrop_blur.blur_ref()?;
-        if blur.batches.len() != 1
-            || blur.inputs.is_empty()
-            || blur.records.len() != blur.inputs.len()
+    fn compute_backdrop_prefix_sig(&self, instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> Option<BackdropPrefixSig> {
+        self.resolve_backdrop_prefix_sig_inner(instances, viewport, byte_source, false).0
+    }
+
+    fn resolve_backdrop_prefix_sig(&self, instances: &[Instance], viewport: (u32, u32), byte_source: bool) -> (Option<BackdropPrefixSig>, Option<PrefixSigCache>) {
+        let (sig, cache, _) = self.resolve_backdrop_prefix_sig_inner(instances, viewport, byte_source, true);
+        (sig, cache)
+    }
+
+    fn resolve_backdrop_prefix_sig_inner(
+        &self, instances: &[Instance], viewport: (u32, u32), byte_source: bool, allow_cache: bool,
+    ) -> (Option<BackdropPrefixSig>, Option<PrefixSigCache>, PrefixSigHit) {
+        let miss = (None, None, PrefixSigHit::Miss);
+        let Some(blur) = self.backdrop_blur.blur_ref() else { return miss };
+        if blur.batches.len() != 1 || blur.inputs.is_empty() || blur.records.len() != blur.inputs.len()
             || blur.inputs.iter().any(|inp| inp.target.is_some())
         {
-            return None;
+            return miss;
         }
-        let pyr = blur.pyramid.as_ref()?;
-        let last_at = blur.records.iter().map(|r| r.at).max()? as usize;
-        if last_at >= instances.len() {
-            return None;
-        }
-        let prefix_len = u32::try_from(last_at + 1).ok()?;
-        if self.layers.viewport != viewport
-            || self.layers.hazards.has_shader
-            || self.layers.hazards.non_finite
-            || self.async_pipelines_pending()
-            || !self.fade_stops[0].is_finite()
-            || !self.fade_stops[1].is_finite()
+        let Some(pyr) = blur.pyramid.as_ref() else { return miss };
+        let Some(last_at_u32) = blur.records.iter().map(|r| r.at).max() else { return miss };
+        let last_at = last_at_u32 as usize;
+        if last_at >= instances.len() { return miss; }
+        let Some(prefix_len) = last_at.checked_add(1).and_then(|n| u32::try_from(n).ok()) else { return miss };
+        if self.layers.viewport != viewport || self.layers.hazards.has_shader || self.layers.hazards.non_finite
+            || self.async_pipelines_pending() || !self.fade_stops[0].is_finite() || !self.fade_stops[1].is_finite()
         {
-            return None;
+            return miss;
         }
         let layers_fx = self.layers.fx.layers_ref();
-        if !self.layers.plan.is_empty() && layers_fx.is_none_or(|fx| fx.plan_guard.is_none()) {
-            return None;
+        if !self.layers.plan.is_empty() && layers_fx.is_none_or(|fx| fx.plan_guard.is_none()) { return miss; }
+        if self.effects.iter().any(|(at, inst)| (*at as usize) <= last_at && inst.kind() != Some(Kind::BackdropBlur)) {
+            return miss;
         }
-        if self
-            .effects
-            .iter()
-            .any(|(at, inst)| (*at as usize) <= last_at && inst.kind() != Some(Kind::BackdropBlur))
+        let header = BackdropPrefixSig {
+            viewport, pyramid_size: pyr.size, pyramid_gen: pyr.generation,
+            srgb_blend: self.srgb_blend, byte_source,
+            fade_stops: [hash_bits::f32_bits(self.fade_stops[0]), hash_bits::f32_bits(self.fade_stops[1])],
+            uber_key: self.uber_key, atlas_gen: 0, prefix_len, hash: (0, 0),
+        };
+        let image_mutation_gen = self.layers.page_bindings.image_mutation_gen();
+        let layers_stamp = layers_fx.map_or(0, |fx| fx.frame_stamp.wrapping_add(1).max(1));
+        let has_prefix_layers = layers_fx.is_some_and(|fx| fx.plan.first().is_some_and(|l| (l.begin as usize) < last_at));
+        #[cfg(feature = "media")]
+        let has_surfaces = self.surfaces.as_ref().is_some_and(|s| s.len() > 0);
+        #[cfg(not(feature = "media"))]
+        let has_surfaces = false;
+        let (unchanged_gen, unchanged_len) = self.uploads.unchanged_prefix;
+        let (cur_buffer_gen, cur_prepare_seq) = (self.uploads.buffer_gen, self.uploads.prepare_seq);
+        let can_store = allow_cache && cur_buffer_gen != 0 && unchanged_gen == cur_buffer_gen
+            && cur_prepare_seq != 0 && cur_prepare_seq != blur.prefix_sig_prepare_seq;
+        let reusable = if can_store {
+            blur.prefix_sig_cache.filter(|c| c.matches_instance_prefix(last_at, cur_buffer_gen, unchanged_len, cur_prepare_seq, image_mutation_gen))
+        } else {
+            None
+        };
+        if let Some(cache) = reusable
+            && cache.matches_full(has_prefix_layers, has_surfaces, layers_stamp, self.layers.atlas_content_gen, self.layers.bindings, self.lcd_frame, header)
         {
-            return None;
+            return (Some(cache.sig), Some(PrefixSigCache { prepare_seq: cur_prepare_seq, ..cache }), PrefixSigHit::Full);
         }
+        let (instance_hash, has_glyph, hit) = match reusable {
+            Some(cache) => (cache.instance_hash, cache.has_glyph, PrefixSigHit::InstancePrefix),
+            None => match scan_instance_prefix(&instances[..=last_at], &self.layers.page_bindings) {
+                Some((hash, has_glyph)) => (hash, has_glyph, PrefixSigHit::Miss),
+                None => return miss,
+            },
+        };
+        let Some(sig) = self.finish_backdrop_prefix_sig(last_at, header, layers_fx, instance_hash, has_glyph) else {
+            return (None, None, hit);
+        };
+        let next_cache = can_store.then_some(PrefixSigCache {
+            sig, instance_hash, last_at, buffer_gen: cur_buffer_gen, prepare_seq: cur_prepare_seq,
+            image_mutation_gen, layers_stamp, bindings: self.layers.bindings, lcd_frame: self.lcd_frame,
+            has_glyph, has_prefix_layers, has_surfaces,
+        });
+        (Some(sig), next_cache, hit)
+    }
 
-        let prefix = &instances[..=last_at];
-        let (mut h1, mut h2) = hash_bits::hash_instances(prefix);
-        let mut has_glyph = false;
-        for (idx, inst) in prefix.iter().enumerate() {
-            match inst.kind() {
-                Some(Kind::Effect) => return None,
-                Some(Kind::Image) => {
-                    if !inst.params[0].is_finite() || inst.params[0] < 0.0 {
-                        return None;
-                    }
-                    let page = inst.params[0] as usize;
-                    let page_u64 = page as u64;
-                    let content_ver = self.layers.page_bindings.image_content_version(page);
-                    let bind_ver = self.layers.page_bindings.image_bind_version(page);
-                    hash_bits::mix_words(
-                        &mut h1,
-                        &mut h2,
-                        &[
-                            0x494d_4750,
-                            idx as u32,
-                            page_u64 as u32,
-                            (page_u64 >> 32) as u32,
-                            content_ver as u32,
-                            (content_ver >> 32) as u32,
-                            bind_ver as u32,
-                            (bind_ver >> 32) as u32,
-                        ],
-                    );
-                }
-                Some(Kind::Glyph) | None => {
-                    has_glyph = true;
-                }
-                _ => {}
-            }
-        }
+    fn finish_backdrop_prefix_sig(
+        &self, last_at: usize, header: BackdropPrefixSig, layers_fx: Option<&crate::layers::Layers>,
+        (mut h1, mut h2): (u64, u64), has_glyph: bool,
+    ) -> Option<BackdropPrefixSig> {
         let atlas_gen = if has_glyph {
             let bindings = self.layers.bindings;
             hash_bits::mix_words(
@@ -434,21 +537,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
         h2 ^= h2 >> 31;
         h2 = h2.wrapping_mul(0x94d0_49bb_1331_11eb);
         h2 ^= h2 >> 29;
-        Some(BackdropPrefixSig {
-            viewport,
-            pyramid_size: pyr.size,
-            pyramid_gen: pyr.generation,
-            srgb_blend: self.srgb_blend,
-            byte_source,
-            fade_stops: [
-                hash_bits::f32_bits(self.fade_stops[0]),
-                hash_bits::f32_bits(self.fade_stops[1]),
-            ],
-            uber_key: self.uber_key,
-            atlas_gen,
-            prefix_len,
-            hash: (h1, h2),
-        })
+        Some(BackdropPrefixSig { atlas_gen, hash: (h1, h2), ..header })
     }
 
     /// Returns canonicalized `LoadOp::Clear` color bits iff this root pass draws the complete
@@ -559,7 +648,14 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait BackdropBlurPrefixFxExt {
     fn compute_backdrop_prefix_sig(&self, p0: &[Instance], p1: (u32, u32), p2: bool) -> Option<BackdropPrefixSig>;
+    fn resolve_backdrop_prefix_sig(&self, p0: &[Instance], p1: (u32, u32), p2: bool) -> (Option<BackdropPrefixSig>, Option<PrefixSigCache>);
+    fn resolve_backdrop_prefix_sig_inner(&self, p0: &[Instance], p1: (u32, u32), p2: bool, p3: bool) -> (Option<BackdropPrefixSig>, Option<PrefixSigCache>, PrefixSigHit);
+    fn finish_backdrop_prefix_sig(&self, p0: usize, p1: BackdropPrefixSig, p2: Option<&crate::layers::Layers>, p3: (u64, u64), p4: bool) -> Option<BackdropPrefixSig>;
     fn root_pass_clear_bits(&self, p0: &rune_gpu::TextureView, p1: &rune_gpu::LoadOp<rune_gpu::Color>, p2: &std::ops::Range<u32>, p3: bool) -> Option<[u64; 4]>;
     fn whole_pass_cached_blur_epoch(&self, p0: &rune_gpu::TextureView, p1: rune_gpu::TextureFormat, p2: &rune_gpu::LoadOp<rune_gpu::Color>, p3: &std::ops::Range<u32>, p4: bool) -> Option<u64>;
     fn record_backdrop_blur_read(&self, p0: &mut rune_gpu::CommandEncoder);
 }
+
+#[cfg(test)]
+#[path = "prefix_tests.rs"]
+mod prefix_tests;

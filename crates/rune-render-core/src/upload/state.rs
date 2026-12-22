@@ -55,6 +55,7 @@ pub struct Uploads {
     pub(super) bulk_dirty: block_hash::BulkDirtyState,
     /// Monotonic generation bumped whenever the GPU instance buffer or UI baseline is forgotten.
     pub buffer_gen: u64,
+    #[doc(hidden)] pub unchanged_prefix: (u64, usize),
     /// Monotonic sequence bumped on every `prepare*`, `forget_instances`, and
     /// `invalidate_ui_baseline` call so pre-encode UI latches fail closed on any intervening upload.
     pub prepare_seq: u64,
@@ -200,6 +201,7 @@ impl Default for Uploads {
             block_flags: Vec::new(),
             bulk_dirty: block_hash::BulkDirtyState::default(),
             buffer_gen: 1,
+            unchanged_prefix: (0, 0),
             prepare_seq: 0,
             unsubmitted_flush: AtomicBool::new(false),
             outstanding_encoders: std::sync::Arc::new(AtomicUsize::new(0)),
