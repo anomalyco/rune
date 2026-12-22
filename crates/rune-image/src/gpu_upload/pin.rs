@@ -19,9 +19,9 @@ impl GpuResidentSlot {
     #[doc(hidden)]
     #[inline]
     pub fn pin(&self) {
-        let _ = self
-            .pin_count
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1));
+        self.pin_count
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_add(1))
+            .ok();
     }
 
     /// Decrements the active on-screen pin count for this slot, saturating at `0`.
