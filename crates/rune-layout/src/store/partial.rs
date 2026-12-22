@@ -170,7 +170,6 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_boxes_clean: bool,
     pub(super) saved_box_written_len: usize,
     pub(super) saved_prev_boxes_len: usize,
-    pub(super) saved_prev_boxes_sorted_len: usize,
     pub(super) saved_retired_boxes_len: usize,
     pub(super) saved_retired_boxes_sorted: bool,
     pub(super) box_written_undo: Vec<(usize, u64)>,
@@ -211,7 +210,6 @@ impl PartialCommitLog {
         self.saved_boxes_clean = false;
         self.saved_box_written_len = 0;
         self.saved_prev_boxes_len = 0;
-        self.saved_prev_boxes_sorted_len = 0;
         self.saved_retired_boxes_len = 0;
         self.saved_retired_boxes_sorted = true;
         self.box_written_undo.clear();
@@ -558,7 +556,6 @@ impl LayoutStore {
         self.partial.saved_boxes_clean = self.boxes_clean_since_apply;
         self.partial.saved_box_written_len = self.box_written_slots.len();
         self.partial.saved_prev_boxes_len = self.prev_boxes.get_mut().len();
-        self.partial.saved_prev_boxes_sorted_len = *self.prev_boxes_sorted_len.get_mut();
         self.partial.saved_retired_boxes_len = self.retired_boxes.get_mut().len();
         self.partial.saved_retired_boxes_sorted = *self.retired_boxes_sorted.get_mut();
         self.child_scratch.clear();
@@ -767,8 +764,8 @@ impl LayoutStore {
                 }
             }
             prev.truncate(saved_prev);
+            self.prev_box_index.get_mut().clamp_len(saved_prev);
         }
-        *self.prev_boxes_sorted_len.get_mut() = self.partial.saved_prev_boxes_sorted_len;
         self.retired_boxes.get_mut().truncate(self.partial.saved_retired_boxes_len);
         *self.retired_boxes_sorted.get_mut() = self.partial.saved_retired_boxes_sorted;
         self.clear_cull_column_caches();
