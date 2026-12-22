@@ -799,8 +799,9 @@ fn blit_pools_guard_clears_caps_and_restores_on_unwind() {
         assert!(pools.path_builder.finish_into(&mut pools.dashed_out));
         pools.path_builder.move_to(5.0, 5.0);
         panic!("simulated warm blit panic");
-    });
-    assert!(warm_panic.is_err());
+    })
+    .expect_err("expected simulated warm blit panic");
+    assert_eq!(warm_panic.downcast_ref::<&str>().copied(), Some("simulated warm blit panic"));
     BLIT_POOLS.with(|cell| {
         let slot = cell.borrow();
         let pools = slot.as_ref().expect("pool restored after unwind");
@@ -823,8 +824,9 @@ fn blit_pools_guard_clears_caps_and_restores_on_unwind() {
         pools.mask_buf.resize(64, 0xBB);
         pools.dash_intervals.resize(2048, 2.0);
         panic!("simulated oversized blit panic");
-    });
-    assert!(big_panic.is_err());
+    })
+    .expect_err("expected simulated oversized blit panic");
+    assert_eq!(big_panic.downcast_ref::<&str>().copied(), Some("simulated oversized blit panic"));
     BLIT_POOLS.with(|cell| {
         let slot = cell.borrow();
         let pools = slot.as_ref().expect("oversized pool restored after unwind");
@@ -841,8 +843,9 @@ fn blit_pools_guard_clears_caps_and_restores_on_unwind() {
         let _guard = BlitPoolsGuard::acquire();
         run_thread_rest_hooks();
         panic!("simulated panic after rest hook");
-    });
-    assert!(fenced_panic.is_err());
+    })
+    .expect_err("expected simulated panic after rest hook");
+    assert_eq!(fenced_panic.downcast_ref::<&str>().copied(), Some("simulated panic after rest hook"));
     assert!(BLIT_POOLS.with(|cell| cell.borrow().is_none()));
 }
 

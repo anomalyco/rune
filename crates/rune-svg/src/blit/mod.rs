@@ -218,18 +218,20 @@ use crate::geom::Transform;
 
     impl Drop for BlitPoolsGuard {
         fn drop(&mut self) {
-            let (Some(mut pools), Some(rest_gen)) = (self.pools.take(), self.rest_gen) else {
-                return;
-            };
+            let mut incoming = self.pools.take();
+            let (Some(pools), Some(rest_gen)) = (incoming.as_mut(), self.rest_gen) else { return };
             if BLIT_REST_GEN.try_with(Cell::get).ok() != Some(rest_gen) {
                 return;
             }
             pools.clear_and_cap(MAX_POOLED_SCRATCH_BYTES);
-            let replaced = BLIT_POOLS
-                .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.replace(pools)))
-                .ok()
-                .flatten();
-            drop(replaced);
+            BLIT_POOLS
+                .try_with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        std::mem::swap(&mut *slot, &mut incoming);
+                    }
+                })
+                .ok();
+            drop(incoming);
         }
     }
 
