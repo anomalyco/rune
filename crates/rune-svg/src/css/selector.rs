@@ -1,5 +1,7 @@
 //! Bounded CSS selector parser and matcher against an XML ancestor stack.
 
+use std::collections::BTreeSet;
+
 use crate::limits::{
     CompileBudget, MAX_CSS_DESCENDANT_COMBINATORS, MAX_CSS_SELECTOR_COMPONENTS, SvgError,
 };
@@ -154,64 +156,188 @@ impl Selector {
         if last_idx == 0 {
             return Ok(true);
         }
-        let mut stack = SmallMatchStack::with_first((last_idx - 1, ancestors.len() - 1, elem));
-        while let Some((p_idx, anc_idx, right_node)) = stack.pop() {
-            let comb = self.combinators[p_idx];
-            match comb {
-                Combinator::Child => {
-                    if anc_idx == 0 {
+        if last_idx == 1 {
+            return self.matches_single(doc, ancestors, elem, budget);
+        }
+        self.matches_memoized(doc, ancestors, elem, last_idx, budget)
+    }
+
+    /// Fast path for two-part (single-combinator) selectors: zero backtracking and zero memo setup.
+    fn matches_single(
+        &self,
+        doc: &XmlDoc,
+        ancestors: &[NodeId],
+        elem: NodeId,
+        budget: &mut CompileBudget,
+    ) -> Result<bool, SvgError> {
+        let anc_idx = ancestors.len() - 1;
+        let part = &self.parts[0];
+        match self.combinators[0] {
+            Combinator::Child => {
+                let Some(parent_idx) = anc_idx.checked_sub(1) else {
+                    return Ok(false);
+                };
+                budget.charge_css_work(1)?;
+                matches_compound(doc, ancestors[parent_idx], part, budget)
+            }
+            Combinator::Descendant => {
+                let mut idx = anc_idx;
+                while idx > 0 {
+                    idx -= 1;
+                    budget.charge_css_work(1)?;
+                    if matches_compound(doc, ancestors[idx], part, budget)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Combinator::AdjacentSibling => {
+                let Some(prev) = prev_element_sibling(doc, elem, budget)? else {
+                    return Ok(false);
+                };
+                budget.charge_css_work(1)?;
+                matches_compound(doc, prev, part, budget)
+            }
+            Combinator::GeneralSibling => {
+                let mut cur = prev_element_sibling(doc, elem, budget)?;
+                while let Some(prev) = cur {
+                    budget.charge_css_work(1)?;
+                    if matches_compound(doc, prev, part, budget)? {
+                        return Ok(true);
+                    }
+                    cur = prev_element_sibling(doc, prev, budget)?;
+                }
+                Ok(false)
+            }
+        }
+    }
+
+    /// Iterative DFS matcher with proven-failure memoization for selectors with `>= 2` combinators.
+    ///
+    /// Because `matches_memoized` returns `Ok(true)` immediately on the first full match and
+    /// propagates `Err` immediately, popping `MarkFailed` proves no descendant branch matched.
+    fn matches_memoized(
+        &self,
+        doc: &XmlDoc,
+        ancestors: &[NodeId],
+        elem: NodeId,
+        last_idx: usize,
+        budget: &mut CompileBudget,
+    ) -> Result<bool, SvgError> {
+        let mut stack =
+            SmallMatchStack::with_first(MatchFrame::Visit(last_idx - 1, ancestors.len() - 1, elem));
+        let mut failed = FailedMemo::new();
+        while let Some(frame) = stack.pop() {
+            match frame {
+                MatchFrame::MarkFailed(p_idx, anc_idx, right_node) => {
+                    failed.mark(p_idx, anc_idx, right_node, self.combinators[p_idx], ancestors);
+                }
+                MatchFrame::Visit(p_idx, anc_idx, right_node) => {
+                    let comb = self.combinators[p_idx];
+                    if p_idx + 1 < last_idx
+                        && failed.contains(p_idx, anc_idx, right_node, comb, ancestors)
+                    {
                         continue;
                     }
-                    let parent_idx = anc_idx - 1;
-                    let parent = ancestors[parent_idx];
-                    budget.charge_css_work(1)?;
-                    if matches_compound(doc, parent, &self.parts[p_idx], budget)? {
-                        if p_idx == 0 {
-                            return Ok(true);
-                        }
-                        stack.push((p_idx - 1, parent_idx, parent));
+                    if p_idx > 0 && p_idx + 1 < last_idx {
+                        stack.push(MatchFrame::MarkFailed(p_idx, anc_idx, right_node));
                     }
-                }
-                Combinator::Descendant => {
-                    let mut idx = anc_idx;
-                    while idx > 0 {
-                        idx -= 1;
-                        let cand = ancestors[idx];
-                        budget.charge_css_work(1)?;
-                        if matches_compound(doc, cand, &self.parts[p_idx], budget)? {
-                            if p_idx == 0 {
+                    let part = &self.parts[p_idx];
+                    match comb {
+                        Combinator::Child => {
+                            if let Some(parent_idx) = anc_idx.checked_sub(1) {
+                                let parent = ancestors[parent_idx];
+                                if self.test_candidate(
+                                    doc, part, p_idx, parent_idx, parent, ancestors, &failed,
+                                    &mut stack, budget,
+                                )? {
+                                    return Ok(true);
+                                }
+                            }
+                        }
+                        Combinator::Descendant => {
+                            let mut idx = anc_idx;
+                            while idx > 0 {
+                                idx -= 1;
+                                let cand = ancestors[idx];
+                                if self.test_candidate(
+                                    doc, part, p_idx, idx, cand, ancestors, &failed, &mut stack,
+                                    budget,
+                                )? {
+                                    return Ok(true);
+                                }
+                                if failed.contains(p_idx, idx, cand, comb, ancestors) {
+                                    break;
+                                }
+                            }
+                        }
+                        Combinator::AdjacentSibling => {
+                            if let Some(prev) = prev_element_sibling(doc, right_node, budget)?
+                                && self.test_candidate(
+                                    doc, part, p_idx, anc_idx, prev, ancestors, &failed,
+                                    &mut stack, budget,
+                                )?
+                            {
                                 return Ok(true);
                             }
-                            stack.push((p_idx - 1, idx, cand));
+                        }
+                        Combinator::GeneralSibling => {
+                            let mut cur = prev_element_sibling(doc, right_node, budget)?;
+                            while let Some(prev) = cur {
+                                if self.test_candidate(
+                                    doc, part, p_idx, anc_idx, prev, ancestors, &failed,
+                                    &mut stack, budget,
+                                )? {
+                                    return Ok(true);
+                                }
+                                if failed.contains(p_idx, anc_idx, prev, comb, ancestors) {
+                                    break;
+                                }
+                                cur = prev_element_sibling(doc, prev, budget)?;
+                            }
                         }
                     }
-                }
-                Combinator::AdjacentSibling => {
-                    if let Some(prev) = prev_element_sibling(doc, right_node, budget)? {
-                        budget.charge_css_work(1)?;
-                        if matches_compound(doc, prev, &self.parts[p_idx], budget)? {
-                            if p_idx == 0 {
-                                return Ok(true);
-                            }
-                            stack.push((p_idx - 1, anc_idx, prev));
-                        }
-                    }
-                }
-                Combinator::GeneralSibling => {
-                    let mut cur = prev_element_sibling(doc, right_node, budget)?;
-                    while let Some(prev) = cur {
-                        budget.charge_css_work(1)?;
-                        if matches_compound(doc, prev, &self.parts[p_idx], budget)? {
-                            if p_idx == 0 {
-                                return Ok(true);
-                            }
-                            stack.push((p_idx - 1, anc_idx, prev));
-                        }
-                        cur = prev_element_sibling(doc, prev, budget)?;
+                    if p_idx == 0 {
+                        failed.mark(0, anc_idx, right_node, comb, ancestors);
                     }
                 }
             }
         }
+        Ok(false)
+    }
+
+    #[inline]
+    fn test_candidate(
+        &self,
+        doc: &XmlDoc,
+        part: &CompoundSelector,
+        p_idx: usize,
+        cand_anc_idx: usize,
+        cand: NodeId,
+        ancestors: &[NodeId],
+        failed: &FailedMemo,
+        stack: &mut SmallMatchStack,
+        budget: &mut CompileBudget,
+    ) -> Result<bool, SvgError> {
+        if p_idx > 0
+            && failed.contains(
+                p_idx - 1,
+                cand_anc_idx,
+                cand,
+                self.combinators[p_idx - 1],
+                ancestors,
+            )
+        {
+            return Ok(false);
+        }
+        budget.charge_css_work(1)?;
+        if !matches_compound(doc, cand, part, budget)? {
+            return Ok(false);
+        }
+        if p_idx == 0 {
+            return Ok(true);
+        }
+        stack.push(MatchFrame::Visit(p_idx - 1, cand_anc_idx, cand));
         Ok(false)
     }
 }
@@ -507,8 +633,83 @@ fn is_ident_char(b: u8) -> bool {
 }
 
 const INLINE_MATCH_STACK: usize = 16;
+const FAILED_INLINE_PARTS: usize = 16;
+const FAILED_INLINE_DEPTH: usize = 64;
 
-type MatchFrame = (usize, usize, NodeId);
+#[derive(Clone, Copy)]
+enum MatchFrame {
+    Visit(usize, usize, NodeId),
+    MarkFailed(usize, usize, NodeId),
+}
+
+struct FailedMemo {
+    bits: [u64; FAILED_INLINE_PARTS],
+    spill: BTreeSet<(u32, NodeId)>,
+}
+
+impl FailedMemo {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            bits: [0; FAILED_INLINE_PARTS],
+            spill: BTreeSet::new(),
+        }
+    }
+
+    #[inline]
+    fn memo_node(
+        comb: Combinator,
+        anc_idx: usize,
+        right_node: NodeId,
+        ancestors: &[NodeId],
+    ) -> NodeId {
+        match comb {
+            // `Child` and `Descendant` only inspect `ancestors[..anc_idx]`, independent of
+            // which sibling `right_node` sits at `anc_idx`.
+            Combinator::Child | Combinator::Descendant => ancestors[anc_idx],
+            Combinator::AdjacentSibling | Combinator::GeneralSibling => right_node,
+        }
+    }
+
+    #[inline]
+    fn contains(
+        &self,
+        p_idx: usize,
+        anc_idx: usize,
+        right_node: NodeId,
+        comb: Combinator,
+        ancestors: &[NodeId],
+    ) -> bool {
+        let node = Self::memo_node(comb, anc_idx, right_node, ancestors);
+        if p_idx < FAILED_INLINE_PARTS
+            && anc_idx < FAILED_INLINE_DEPTH
+            && ancestors[anc_idx] == node
+        {
+            return (self.bits[p_idx] & (1u64 << anc_idx)) != 0;
+        }
+        self.spill.contains(&(p_idx as u32, node))
+    }
+
+    #[inline]
+    fn mark(
+        &mut self,
+        p_idx: usize,
+        anc_idx: usize,
+        right_node: NodeId,
+        comb: Combinator,
+        ancestors: &[NodeId],
+    ) {
+        let node = Self::memo_node(comb, anc_idx, right_node, ancestors);
+        if p_idx < FAILED_INLINE_PARTS
+            && anc_idx < FAILED_INLINE_DEPTH
+            && ancestors[anc_idx] == node
+        {
+            self.bits[p_idx] |= 1u64 << anc_idx;
+        } else {
+            self.spill.insert((p_idx as u32, node));
+        }
+    }
+}
 
 struct SmallMatchStack {
     inline: [MatchFrame; INLINE_MATCH_STACK],
@@ -519,7 +720,7 @@ struct SmallMatchStack {
 impl SmallMatchStack {
     #[inline]
     fn with_first(first: MatchFrame) -> Self {
-        let mut inline = [(0, 0, 0); INLINE_MATCH_STACK];
+        let mut inline = [MatchFrame::Visit(0, 0, 0); INLINE_MATCH_STACK];
         inline[0] = first;
         Self {
             inline,
@@ -550,3 +751,7 @@ impl SmallMatchStack {
         Some(self.inline[self.len])
     }
 }
+
+#[cfg(all(test, feature = "svg"))]
+#[path = "selector_fast_tests.rs"]
+mod selector_fast_tests;
