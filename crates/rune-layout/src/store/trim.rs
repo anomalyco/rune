@@ -82,10 +82,13 @@ impl LayoutStore {
         idle_rest: bool,
         cap: usize,
         root: Option<&mut SlotId>,
+        remap_mounted_node_idx: bool,
         remap: &mut dyn FnMut(u32, SlotId),
         remap_parked: &mut dyn FnMut(&[u32]),
         on_move: &mut dyn FnMut(SlotId, SlotId),
+        on_remap: Option<&mut dyn FnMut(&[u32], usize)>,
     ) {
+        debug_assert!(self.staged_retire.is_empty());
         if self.dead_children > 0 {
             self.compact_children_arena();
         }
@@ -139,7 +142,12 @@ impl LayoutStore {
             new_hashes.push(store.leaf_hashes[oi]);
             new_ov.push(ov);
             new_born.push(store.born_commit[oi]);
-            new_node_idx.push(me);
+            new_node_idx.push(if remap_mounted_node_idx && is_mounted(me) {
+                debug_assert!(is_mounted(new_s));
+                new_s
+            } else {
+                me
+            });
             new_slot_keys.push(key);
             new_parents.push(store.parents[oi]);
             if key == 0 {
@@ -233,6 +241,9 @@ impl LayoutStore {
         }
         self.committed_free_len = 0;
         self.free = Vec::new();
+        if let Some(on_remap) = on_remap {
+            on_remap(&remap_table, self.meta.len());
+        }
     }
 
     fn trim_soa_vecs(&mut self, idle_rest: bool, cap: usize) {
@@ -301,6 +312,7 @@ impl LayoutStore {
         }
         self.prev_live_slots.clear();
         self.partial.trim(idle_rest);
+        self.full_undo.trim(idle_rest);
         if idle_rest {
             if self.box_written_slots.iter().any(|&w| w != 0) {
                 self.boxes_clean_since_apply = false;
@@ -323,6 +335,7 @@ impl LayoutStore {
         }
         shrink_vec(&mut self.prev_live_slots, idle_rest, live_cap);
         shrink_vec(&mut self.curr_live_slots, idle_rest, live_cap);
+        shrink_vec(&mut self.staged_retire, idle_rest, live_cap);
         shrink_vec(&mut self.curr_children, idle_rest, curr_cap);
         shrink_vec(&mut self.child_scratch, idle_rest, 64);
         shrink_vec(&mut self.commit_dirty_slots, idle_rest, 64);
@@ -396,13 +409,27 @@ impl LayoutStore {
         remap: &mut dyn FnMut(u32, SlotId),
         remap_parked: &mut dyn FnMut(&[u32]),
     ) {
+        self.compact_with_root_and_parked_ext(Some(root), false, remap, remap_parked, None);
+    }
+
+    #[inline(never)]
+    pub(super) fn compact_with_root_and_parked_ext(
+        &mut self,
+        root: Option<&mut SlotId>,
+        remap_mounted_node_idx: bool,
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
+        on_remap: Option<&mut dyn FnMut(&[u32], usize)>,
+    ) {
         self.drain_mutated_slots();
         let resident = self.resident_count();
         if self.meta.capacity() <= 64 || resident.saturating_mul(4) > self.meta.capacity() {
             return;
         }
         let cap = resident.saturating_mul(2).max(32);
-        self.compact_slots_inner(false, cap, Some(root), remap, remap_parked, &mut |_, _| {});
+        self.compact_slots_inner(
+            false, cap, root, remap_mounted_node_idx, remap, remap_parked, &mut |_, _| {}, on_remap,
+        );
         self.sparse_by_key.shrink_to(cap);
         let curr_cap = self.curr_children.len().max(cap);
         self.curr_children.shrink_to(curr_cap);
@@ -449,11 +476,25 @@ impl LayoutStore {
         remap: &mut dyn FnMut(u32, SlotId),
         remap_parked: &mut dyn FnMut(&[u32]),
     ) {
+        self.trim_with_parked_ext(idle_rest, root, false, remap, remap_parked, None);
+    }
+
+    #[inline(never)]
+    pub(super) fn trim_with_parked_ext(
+        &mut self,
+        idle_rest: bool,
+        root: Option<&mut SlotId>,
+        remap_mounted_node_idx: bool,
+        remap: &mut dyn FnMut(u32, SlotId),
+        remap_parked: &mut dyn FnMut(&[u32]),
+        on_remap: Option<&mut dyn FnMut(&[u32], usize)>,
+    ) {
         if self.phase != CommitPhase::BetweenCommits {
             return;
         }
         let resident = self.resident_count();
         if resident == 0 {
+            let old_len = self.meta.len();
             if self.free.len() > self.committed_free_len {
                 self.reclaim_floor = Some(0);
             }
@@ -478,6 +519,8 @@ impl LayoutStore {
             self.clear_cull_column_caches();
             self.curr_live_slots.clear();
             self.prev_live_slots.clear();
+            self.staged_retire.clear();
+            self.full_undo.clear();
             self.box_written_slots.clear();
             self.prev_boxes.get_mut().clear();
             *self.prev_boxes_sorted_len.get_mut() = 0;
@@ -501,6 +544,10 @@ impl LayoutStore {
                 *self.seen_styles_scratch.get_mut() = PtrSet::default();
             }
             self.trim_auxiliary_buffers(idle_rest, false);
+            if old_len > 0 && let Some(on_remap) = on_remap {
+                let remap_table = vec![UNMOUNTED; old_len];
+                on_remap(&remap_table, 0);
+            }
             return;
         }
         let should_compact = if idle_rest {
@@ -511,7 +558,10 @@ impl LayoutStore {
         let compacted = if should_compact {
             let cap =
                 if idle_rest { resident } else { resident.saturating_add(resident / 4).max(32) };
-            self.compact_slots_inner(idle_rest, cap, root, remap, remap_parked, &mut |_, _| {});
+            self.compact_slots_inner(
+                idle_rest, cap, root, remap_mounted_node_idx, remap, remap_parked,
+                &mut |_, _| {}, on_remap,
+            );
             true
         } else {
             self.trim_slots_in_place(idle_rest);
@@ -687,11 +737,13 @@ impl LayoutStore {
                 + self.mutated_slots.capacity()
                 + self.curr_live_slots.capacity()
                 + self.prev_live_slots.capacity()
+                + self.staged_retire.capacity()
                 + self.free.capacity()
                 + self.dense_by_key.capacity())
                 * size_of::<u32>()
             + key_map_bytes(&self.sparse_by_key)
-            + self.partial.heap_bytes();
+            + self.partial.heap_bytes()
+            + self.full_undo.heap_bytes();
 
         let mut cold_style_bytes = 0usize;
         let mut stack_seen = [0usize; 32];

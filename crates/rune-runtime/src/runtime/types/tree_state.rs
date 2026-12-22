@@ -1,8 +1,10 @@
 //! Retained node tree, id/key lookup tables, and per-commit node capability flags.
 
 #[doc(hidden)] pub mod gauges;
+mod slots;
 mod topo;
 #[doc(hidden)] pub use gauges::sync_tracked_slab_gauge;
+#[doc(hidden)] pub use slots::{NodesIter, SlotNodesIter};
 
 use super::*;
 

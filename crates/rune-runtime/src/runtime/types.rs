@@ -12,7 +12,7 @@ use super::*;
 #[doc(hidden)] pub mod topo;
 #[doc(hidden)] pub mod tree_state;
 
-#[doc(hidden)] pub use commit_delta::{CommitDelta, CommitUndo, UndoOp};
+#[doc(hidden)] pub use commit_delta::{CommitDelta, CommitUndo};
 #[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
 #[doc(hidden)] pub use solve_meta::{SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags, SolveMeta};
 #[doc(hidden)] pub use geom::{
@@ -28,7 +28,7 @@ use super::*;
 };
 #[cfg(debug_assertions)]
 #[doc(hidden)] pub use topo::debug_verify_topo;
-#[doc(hidden)] pub use tree_state::TreeState;
+#[doc(hidden)] pub use tree_state::{NodesIter, SlotNodesIter, TreeState};
 #[doc(hidden)] pub use tree_state::{HitGeomMeta, InputIndices, reserve_quarter_octave, sync_tracked_slab_gauge};
 
 /// Dense slot index into [`TreeState::nodes`] and [`TreeState::topo`].

@@ -298,6 +298,9 @@ impl LayoutStore {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
             debug_assert_eq!(self.node_idx[idx], UNMOUNTED);
+            if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {
+                self.full_undo.state_undo.push((slot.0, UNMOUNTED));
+            }
             any_cleared |=
                 self.detach_slot_for_park(slot, is_root(k), clear_cache(k), PARKED_STAGED);
             self.staged_parked_count += 1;
@@ -324,6 +327,12 @@ impl LayoutStore {
     /// `first_node_idx` without re-inserting keys, cloning styles, or copying child slices.
     pub fn unpark_slots(&mut self, slots: &[SlotId], first_node_idx: u32) {
         debug_assert_eq!(self.phase, CommitPhase::Flattening);
+        if self.phase == CommitPhase::Flattening && !slots.is_empty() {
+            self.full_undo.state_undo.reserve(slots.len());
+            for &slot in slots {
+                self.full_undo.state_undo.push((slot.0, PARKED));
+            }
+        }
         reserve_quarter_octave(&mut self.curr_live_slots, slots.len());
         let track_grids = !self.uniform_grids.is_empty();
         for (k, &slot) in slots.iter().enumerate() {
@@ -400,6 +409,24 @@ impl LayoutStore {
         self.release_detached_slots(&mut items, PARKED_STAGED);
     }
 
+    /// Frees resident `EXITING` slots whose owning key still matches `key`, decrementing
+    /// `exiting_count` and returning their child spans to `child_free` and slot indices to `free`.
+    ///
+    /// Out-of-bounds, mismatched-key, and non-`EXITING` (e.g. live or already freed) slots are
+    /// skipped. An empty iterator is a no-op.
+    #[inline]
+    #[doc(hidden)]
+    pub fn release_exiting_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
+        if self.exiting_count == 0 {
+            return;
+        }
+        let mut items = items.into_iter();
+        if matches!(items.size_hint(), (0, Some(0))) {
+            return;
+        }
+        self.release_detached_slots(&mut items, EXITING);
+    }
+
     #[inline(never)]
     fn release_detached_slots(
         &mut self,
@@ -414,13 +441,24 @@ impl LayoutStore {
             {
                 continue;
             }
-            if expected_state == PARKED {
-                self.parked_count -= 1;
-            } else {
-                self.staged_parked_count -= 1;
-            }
-            if expected_state == PARKED_STAGED {
-                self.record_retired_slot(key, s);
+            match expected_state {
+                PARKED => {
+                    debug_assert!(self.parked_count > 0);
+                    self.parked_count -= 1;
+                }
+                PARKED_STAGED => {
+                    debug_assert!(self.staged_parked_count > 0);
+                    self.staged_parked_count -= 1;
+                    self.record_retired_slot(key, s);
+                }
+                EXITING => {
+                    debug_assert!(self.exiting_count > 0);
+                    self.exiting_count -= 1;
+                }
+                _ => {
+                    debug_assert!(false, "unexpected detached slot state: {expected_state}");
+                    return;
+                }
             }
             self.key_remove(key);
             self.clear_slot(s);
