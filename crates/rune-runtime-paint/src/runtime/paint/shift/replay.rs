@@ -531,7 +531,8 @@ fn remap_kept_inh_cold_with_parent(
     let node_y = |id: NodeId, for_hit: bool| -> Option<[f32; 2]> {
         let idx = tree.slot_of_id(id)?;
         let (n, h) = (tree.node(idx), paint.inh_scratch[idx]);
-        if paint.inh_cold_of(&h).group_hidden { return None; }
+        let group_hidden = paint.inh_cold_of(&h).group_hidden;
+        if group_hidden && (h.opacity.is_nan() || h.opacity > 0.001) { return None; }
         if for_hit
             && (has_scale_hover || n.text().is_some_and(|t| !t.cold.links.is_empty())
                 || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some()))
@@ -539,6 +540,14 @@ fn remap_kept_inh_cold_with_parent(
             return None;
         }
         let [mut y0, mut y1] = presented_y_edges(scene, n, tree.geom(&rt.commit.layout).h(n), h.dy, paint.row_h_at(idx), h.snap_off(), s)?;
+        if group_hidden {
+            let gr = match n.parent() {
+                Some(p) if idx == i || (multi_sib && Some(p) == root_parent) => plan.outer_group_rect,
+                Some(p) => paint.inh_cold_of(&paint.inh_scratch[p]).group_rect,
+                None => inh::DEFAULT_GROUP_RECT,
+            };
+            (y0, y1) = (y0.max(gr[1]), y1.min(gr[3]));
+        }
         if for_hit { (y0, y1) = ((y0 * s) / s, (y1 * s) / s); }
         if let Some(p) = n.parent() {
             let c = if idx == i || (multi_sib && Some(p) == root_parent) { plan.outer_clip } else { paint.inh_clip_of(&paint.inh_scratch[p]) };

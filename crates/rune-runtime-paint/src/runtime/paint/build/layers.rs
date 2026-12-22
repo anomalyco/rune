@@ -211,16 +211,64 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             mixed_mask_fade, layers, active_cache,
         } = node;
         let n = self.tree.node(i);
+        let mut skip_paint = pinh.skip_paint();
+        let mut in_cache = pinh.in_cache();
+        let wants_cache = allow_cache && n.vis_flags.cache();
+        if effective_opacity <= 0.001
+            && !in_cache
+            && !wants_cache
+            && !is_flight
+            && active_cache.is_none()
+            && !(rounded.is_some() && !visible && self.paint.spatial.has_open())
+            && n.vis.cold.get().is_none_or(|vc| {
+                !vc.has_surface() && vc.clip_corners.is_none() && vc.clip_radius.is_none()
+            })
+        {
+            let o = (paint_own * self.paint.inh_mod_of(pinh).paint_opacity).clamp(0.0, 1.0);
+            if o <= 0.001 {
+                // Invisible nodes outside cache capture cannot emit layers, blurs, or primitives.
+                // Keep `skip_paint` inherited from `pinh` (`false` outside skipped caches) so
+                // `finish_node_paint`'s `keep_painted` gate and `Inh::flags` preserve `PaintKeep`,
+                // `PaintBank`, and `ScrollSlot` reuse on enclosing hover rows.
+                let hit_clip = intersect(pinh_clips.0, *clip);
+                if let Some((mask, _)) = *rounded {
+                    *clip = intersect(*clip, mask);
+                    let clip_non_empty = clip[2] > clip[0] && clip[3] > clip[1];
+                    if !clip_non_empty {
+                        *rounded = None;
+                    }
+                }
+                let (mut hit_fade, mut hit_origin) = {
+                    let pc = pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh));
+                    (pc.fade, pc.fade_origin)
+                };
+                inherit_fade(&mut hit_fade, &mut hit_origin, hit_clip, *fade_origin, *fade);
+                *isolate = false;
+                return LayerScope {
+                    o,
+                    skip_paint,
+                    in_cache,
+                    open_cache: false,
+                    blur_hole: None,
+                    effect_emitted: false,
+                    glyphs_clear: false,
+                    hit_clip,
+                    hit_fade,
+                    hit_origin,
+                    primitive_start: self.instances.len(),
+                    surface_start: self.surfaces.len(),
+                    own_round: None,
+                    layer_round: None,
+                };
+            }
+        }
         let screen_units = n.vis.resolve_screen_units(pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)).screen_units);
         let is_screen_box = n.vis.screen_box();
         let has_screen_units = screen_units.any() || is_screen_box;
         if let Some(ac) = active_cache.as_mut() {
             ac.has_screen_units |= has_screen_units;
         }
-        let mut skip_paint = pinh.skip_paint();
-        let mut in_cache = pinh.in_cache();
         let has_own_shader = n.vis.cold.get().is_some_and(|vc| vc.shader.is_some());
-        let wants_cache = allow_cache && n.vis_flags.cache();
         if wants_cache && self.paint.spatial.has_open() {
             self.spill_active_spatial();
         }
