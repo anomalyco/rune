@@ -186,14 +186,17 @@ fn new_files_end_a_gutter_press_so_its_cancel_restores_nothing_from_the_old_ones
 #[test]
 fn copy_follows_the_hovered_side_unless_a_press_holds_the_other() {
     let mut s = sample();
-    s.hover_text(Side::Old, "a", true);
+    let a = CompactDiffKey::new(0, DiffKeyKind::Old, 1, 0);
+    let b = CompactDiffKey::new(0, DiffKeyKind::New, 2, 0);
+    let c = CompactDiffKey::new(0, DiffKeyKind::New, 3, 0);
+    s.hover_text(Side::Old, a, true);
     assert_eq!(s.copy_side(), Side::Old);
     // A drag that started on the old side enters a new-side cell: the old one stays held.
-    s.hover_text(Side::New, "b", true);
+    s.hover_text(Side::New, b, true);
     assert_eq!(s.copy_side(), Side::Old);
-    s.hover_text(Side::Old, "a", false);
-    s.hover_text(Side::New, "b", false);
-    s.hover_text(Side::New, "c", true);
+    s.hover_text(Side::Old, a, false);
+    s.hover_text(Side::New, b, false);
+    s.hover_text(Side::New, c, true);
     assert_eq!(s.copy_side(), Side::New);
 }
 

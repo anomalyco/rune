@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use rune::{Drag, El, GrowthSpec, Icon, ScrollPos, ScrollSpec, TextHighlight, TextStyle, Tx, col, memo, row};
 
-use super::state::{Annotation, DiffState, Expand, LineRange, Row};
+use super::state::{Annotation, CompactDiffKey, DiffState, Expand, LineRange, Row};
 use super::{DiffMode, DiffRowMeta, LineKind, LineRef, Side};
 use crate::{FindHighlightColors, FocusRingMetrics, Kit, ScrollBar, ScrollBarStyle};
 
@@ -76,7 +76,7 @@ trait DiffBind {
     fn bind_list(&self, list: El, count: usize, view: Rc<View>) -> El;
     fn bind_number_drag(&self, el: El, drag: GutterDrag) -> El;
     fn bind_plus(&self, el: El, f: usize, at: LineRef) -> El;
-    fn bind_code_hover(&self, el: El, side: Side, cell: String) -> El;
+    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey) -> El;
     fn bind_code_tap(&self, el: El, f: usize, at: LineRef) -> El;
     fn bind_expand(&self, el: El, f: usize, gap: usize, how: Expand, shift_all: bool) -> El;
     fn bind_expand_both(&self, el: El, f: usize, gap: usize) -> El;
@@ -210,10 +210,10 @@ impl<S: 'static> DiffBind for DiffHandlers<S> {
             }
         })
     }
-    fn bind_code_hover(&self, el: El, side: Side, cell: String) -> El {
+    fn bind_code_hover(&self, el: El, side: Side, cell: CompactDiffKey) -> El {
         let get = self.get_mut.clone();
         el.on_hover_change(move |s: &mut S, inside, tx: &mut Tx| {
-            if !get(s).hover_text(side, &cell, inside) {
+            if !get(s).hover_text(side, cell, inside) {
                 tx.live_only();
             }
         })
@@ -280,6 +280,7 @@ pub struct DiffView<S> {
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
     caret_browsing: bool,
+    a11y_line_labels: bool,
     look: look::LookSpec,
     labels: Option<labels::LabelsFn>,
     scroll_bar: DiffScrollBar,
@@ -302,6 +303,7 @@ impl<S: 'static> DiffView<S> {
             trailing_space_on_double_click: false,
             touch_select_code: false,
             caret_browsing: false,
+            a11y_line_labels: true,
             look: look::LookSpec::default(),
             labels: None,
             scroll_bar: DiffScrollBar::None,
@@ -336,6 +338,17 @@ impl<S: 'static> DiffView<S> {
     /// Enables keyboard caret browsing across the diff's selectable rows (`false` by default).
     pub fn caret_browsing(mut self, on: bool) -> Self {
         self.caret_browsing = on;
+        self
+    }
+
+    /// Whether each diff line row carries a per-line accessible label and inline-change
+    /// `a11y_replace` prefix (`true` by default).
+    ///
+    /// Passing `false` skips per-line `DiffLabel::Line` formatting and `a11y_replace` attachment
+    /// while keeping list, file-header, gap, note, and visible comment-button labels intact.
+    /// Toggling back to `true` invalidates memoised rows and restores every line label and prefix.
+    pub fn a11y_line_labels(mut self, on: bool) -> Self {
+        self.a11y_line_labels = on;
         self
     }
 
@@ -391,6 +404,7 @@ impl<S: 'static> DiffView<S> {
             trailing_space_on_double_click: self.trailing_space_on_double_click,
             touch_select_code: self.touch_select_code,
             caret_browsing: self.caret_browsing,
+            a11y_line_labels: self.a11y_line_labels,
             labels: self.labels,
             labels_version,
             scroll_bar,
@@ -444,6 +458,7 @@ struct View {
     trailing_space_on_double_click: bool,
     touch_select_code: bool,
     caret_browsing: bool,
+    a11y_line_labels: bool,
     labels: Option<labels::LabelsFn>,
     labels_version: u64,
     scroll_bar: Option<ScrollBarStyle>,
@@ -592,7 +607,7 @@ impl View {
         let r = st.rows[i];
         let key_buf = st.keys[i].format_buf();
         let key = key_buf.as_str();
-        let base_ver = (self.look.version, st.rev, st.view_width().to_bits(), self.labels_version);
+        let base_ver = (self.look.version, st.rev, st.view_width().to_bits(), self.labels_version, self.a11y_line_labels);
         let el = match r {
             Row::File(f) => self.file_header(s, st, f as usize, false),
             Row::Note(f) => {
@@ -613,7 +628,7 @@ impl View {
                 let split_w = if !st.wraps() && st.mode() == DiffMode::Split { st.view_width().to_bits() } else { 0 };
                 let (highlights, marked) = (self.row_highlights(s, st, r), self.bind.row_marked(s, st, r));
                 let version = (
-                    (self.look.version, st.rev, split_w, self.labels_version),
+                    (self.look.version, st.rev, split_w, self.labels_version, self.a11y_line_labels),
                     (st.row_selected(i, Some(Side::Old)), st.row_selected(i, Some(Side::New)), marked),
                     (st.row_cursor(i), st.copy_side(), self.comment_sides(st, r)),
                     (

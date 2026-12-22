@@ -1,6 +1,20 @@
 //! The side a diff's text selection copies: the code the pointer is over, held to the side a
 //! press started on while the pointer drags across to the other.
+use rune_core::SmallVec;
+
 use super::Side;
+use super::state::CompactDiffKey;
+
+/// Inline-stored `(side, row_key)` cell identity for [`CopySide`]. Unused slots past `len` inside
+/// [`SmallVec`] are default-filled and never read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HoverCell(Side, CompactDiffKey);
+
+impl Default for HoverCell {
+    fn default() -> Self {
+        Self(Side::New, CompactDiffKey::edit(0))
+    }
+}
 
 /// The side a text selection copies: the side of the code the pointer is over, held to the one
 /// it started on while cells on both sides are entered at once (a press keeps its cell entered
@@ -10,7 +24,7 @@ use super::Side;
 pub(super) enum CopySide {
     Idle(Side),
     /// The cells whose code the pointer is over now (never empty), and the side they copy.
-    Hovering { cells: Vec<(Side, String)>, side: Side },
+    Hovering { cells: SmallVec<HoverCell, 4>, side: Side },
 }
 
 impl Default for CopySide {
@@ -23,22 +37,27 @@ impl CopySide {
             CopySide::Idle(side) | CopySide::Hovering { side, .. } => *side,
         }
     }
-    /// The pointer entered (`inside`) the text of the line on `side`, named `cell`; returns
+    /// The pointer entered (`inside`) the text of the line on `side`, keyed `cell`; returns
     /// whether that changed the side a selection copies.
-    pub(super) fn step(&mut self, side: Side, cell: &str, inside: bool) -> bool {
+    pub(super) fn step(&mut self, side: Side, cell: CompactDiffKey, inside: bool) -> bool {
         let was = self.side();
+        let entry = HoverCell(side, cell);
         let current = std::mem::replace(&mut *self, CopySide::Idle(side));
         *self = match (current, inside) {
-            (CopySide::Idle(_), true) => CopySide::Hovering { cells: vec![(side, cell.to_owned())], side },
+            (CopySide::Idle(_), true) => {
+                let mut cells = SmallVec::new();
+                cells.push(entry);
+                CopySide::Hovering { cells, side }
+            }
             (CopySide::Hovering { mut cells, side: copy }, true) => {
-                if !cells.iter().any(|(_, c)| c == cell) {
-                    cells.push((side, cell.to_owned()));
+                if !cells.contains(&entry) {
+                    cells.push(entry);
                 }
-                let copy = if cells.iter().all(|(s, _)| *s == side) { side } else { copy };
+                let copy = if cells.iter().all(|c| c.0 == side) { side } else { copy };
                 CopySide::Hovering { cells, side: copy }
             }
             (CopySide::Hovering { mut cells, side: copy }, false) => {
-                cells.retain(|(_, c)| c != cell);
+                cells.retain(|c| *c != entry);
                 if cells.is_empty() { CopySide::Idle(copy) } else { CopySide::Hovering { cells, side: copy } }
             }
             (idle @ CopySide::Idle(_), false) => idle,

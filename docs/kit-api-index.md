@@ -5956,6 +5956,7 @@ edits and unrelated parallel PRs stay churn- and conflict-free.
 - `pub fn DiffState::visible_rows(&self) -> Range<usize>` [crates/rune-kit-core/src/diff/state/display.rs]
 - `pub fn DiffState::wrap(&self) -> bool` [crates/rune-kit-core/src/diff/state/display.rs]
 - `pub struct DiffView<S>` [crates/rune-kit-core/src/diff/view.rs]
+- `pub fn DiffView::a11y_line_labels(self, on: bool) -> Self` [crates/rune-kit-core/src/diff/view.rs]
 - `pub fn DiffView::annotation(self, f: impl Fn(&S, &Annotation) -> El + 'static) -> Self` [crates/rune-kit-core/src/diff/view.rs]
 - `pub fn DiffView::annotation_gutter_w(&self, st: &DiffState, file: usize) -> f32` [crates/rune-kit-core/src/diff/view/rows.rs]
 - `pub fn DiffView::build(self, s: &S, k: &Kit) -> El` [crates/rune-kit-core/src/diff/view.rs]
