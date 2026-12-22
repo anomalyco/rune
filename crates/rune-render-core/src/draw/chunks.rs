@@ -406,20 +406,32 @@ pub(crate) fn emit_culled_batch_runs(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[inline]
-fn resolve_lcd<'a>(
+pub(super) fn resolve_lcd<'a>(
     kinds: &[RunKind],
     run: &Range<u32>,
     lcd_atlas: Option<&'a rune_gpu::RenderPipeline>,
     lcd: Option<&'a rune_gpu::RenderPipeline>,
     frame: &'a rune_gpu::RenderPipeline,
+    pinned: Option<&'a [Option<rune_gpu::RenderPipeline>]>,
+    base: &'a rune_gpu::RenderPipeline,
+    avoid_dual_uber: bool,
 ) -> &'a rune_gpu::RenderPipeline {
+    let slice = kinds.get(run.start as usize..run.end as usize);
     if let Some(atlas_pipe) = lcd_atlas
-        && kinds
-            .get(run.start as usize..run.end as usize)
-            .is_some_and(|ks| !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph))
+        && slice.is_some_and(|ks| !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph))
     {
         atlas_pipe
+    } else if avoid_dual_uber {
+        if slice.is_some_and(|ks| !ks.is_empty() && ks.iter().all(|k| matches!(k, RunKind::LcdGlyph | RunKind::LcdOutlineGlyph))) {
+            pinned
+                .and_then(|p| p.get(variant::PINNED_SLOT_GLYPH))
+                .and_then(Option::as_ref)
+                .unwrap_or(base)
+        } else {
+            base
+        }
     } else {
         lcd.unwrap_or(frame)
     }
@@ -433,6 +445,7 @@ fn resolve_wide_pipeline<'a>(
     pinned: Option<&'a [Option<rune_gpu::RenderPipeline>]>,
     slot: RunPipeline,
     is_lcd_pass: bool,
+    avoid_warp_uber: bool,
     lcd: Option<&'a rune_gpu::RenderPipeline>,
     lcd_atlas: Option<&'a rune_gpu::RenderPipeline>,
     kinds: &[RunKind],
@@ -442,8 +455,10 @@ fn resolve_wide_pipeline<'a>(
         p.get(idx).and_then(Option::as_ref).unwrap_or(base)
     };
     match (pinned, slot) {
-        (None, RunPipeline::General) if is_lcd_pass => base,
-        (None, RunPipeline::Lcd) => resolve_lcd(kinds, run, lcd_atlas, lcd, frame),
+        (None, RunPipeline::General) if is_lcd_pass || avoid_warp_uber => base,
+        (None | Some(_), RunPipeline::Lcd) => {
+            resolve_lcd(kinds, run, lcd_atlas, lcd, frame, pinned, base, avoid_warp_uber)
+        }
         (None, _) => frame,
         (Some(p), RunPipeline::PinnedRect) => pick(p, variant::PINNED_SLOT_RECT),
         (Some(p), RunPipeline::PinnedRectFast) => pick(p, variant::PINNED_SLOT_RECT_FAST),
@@ -455,7 +470,6 @@ fn resolve_wide_pipeline<'a>(
         (Some(p), RunPipeline::PinnedImageFast) => pick(p, variant::PINNED_SLOT_IMAGE_FAST),
         (Some(p), RunPipeline::PinnedTriangle) => pick(p, variant::PINNED_SLOT_TRIANGLE),
         (Some(_), RunPipeline::General) => base,
-        (Some(_), RunPipeline::Lcd) => resolve_lcd(kinds, run, lcd_atlas, lcd, frame),
     }
 }
 
@@ -521,10 +535,18 @@ impl Renderer {
         let pinned = pinned.filter(|_| pinned_forced() != Some(false));
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
+        let avoid_warp_uber = pinned_enabled
+            && self.avoid_warp_uber_for_spatial()
+            && self.warp_frame_has_spatial();
+        let base_pipeline = if avoid_warp_uber {
+            self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
+        } else {
+            &self.pipeline
+        };
         #[cfg(not(feature = "frame-profile"))]
-        let force_split = false;
+        let force_split = avoid_warp_uber;
         #[cfg(feature = "frame-profile")]
-        let force_split = pinned_forced() == Some(true);
+        let force_split = pinned_forced() == Some(true) || avoid_warp_uber;
         let compact_gpu_gen = arena.compact_gpu_generation();
         let compact_gpu = self.compact_glyphs.active().filter(|cg| {
             self.vertex_entry == "vs"
@@ -631,11 +653,12 @@ impl Renderer {
                                 raw_pass.set_vertex_buffer(0, cb.slice(..));
                             }
                             let pipeline = resolve_wide_pipeline(
-                                &self.pipeline,
+                                base_pipeline,
                                 frame_pipeline,
                                 pinned_slice,
                                 pipe_slot,
                                 is_lcd_pass,
+                                avoid_warp_uber,
                                 lcd_pipeline,
                                 lcd_atlas_pipeline,
                                 &slot.kinds,

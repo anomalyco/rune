@@ -566,8 +566,15 @@ impl Renderer {
             [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()],
         );
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
+        #[cfg(target_os = "windows")]
+        self.pinned_building.warp.begin_prepare();
         self.set_spatial_nodes(spatial_nodes);
         self.flush_spatial_if_needed(&staging);
+        #[cfg(target_os = "windows")]
+        if self.prepare_warp_spatial_chunks_needs_flatten(device, chunks) {
+            self.prepare_chunks_fallback(device, queue, atlas, spatial_nodes, chunks, viewport);
+            return;
+        }
         self.count = total_len as u32;
         self.ground = draw::ground::ground_of(first_inst.as_ref(), viewport, self.srgb_blend);
         if !was_chunk_mode
@@ -620,6 +627,8 @@ impl Renderer {
         viewport: (u32, u32),
     ) {
         self.uploads.deactivate_chunks();
+        #[cfg(target_os = "windows")]
+        self.pinned_building.warp.begin_prepare();
         self.set_spatial_nodes(spatial_nodes);
         let mut all = std::mem::take(&mut self.uploads.lists);
         all.clear();

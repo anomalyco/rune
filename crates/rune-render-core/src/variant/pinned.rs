@@ -118,6 +118,8 @@ pub struct PinnedState {
     /// `wait_pinned` joins any retired shared worker before GPU teardown.
     #[cfg(not(target_arch = "wasm32"))]
     shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>>,
+    #[cfg(target_os = "windows")]
+    pub(crate) warp: super::lcd::warp_spatial::WarpSpatialState,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -128,6 +130,15 @@ impl Drop for PinnedState {
 }
 
 impl PinnedState {
+    /// Marks whether this renderer's adapter is Windows DX12 WARP.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn for_warp(is_dx12_warp: bool) -> Self {
+        let mut s = Self::default();
+        s.warp = super::lcd::warp_spatial::WarpSpatialState::for_warp(is_dx12_warp);
+        s
+    }
+
     /// Whether a pinned-pipeline background worker is currently active.
     pub fn is_building(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -393,7 +404,9 @@ impl Renderer {
         // contends on `wgpu::Device`'s compiler mutex while Frame 1 is encoding/submitting.
         // Cached hits still attach in O(1); direct calls before any `prepare()` (`prepare_seq == 0`)
         // still start immediately.
-        let defer_bg = !self.first_frame_submitted() && self.uploads.prepare_seq > 0;
+        let defer_bg = !(self.avoid_warp_uber_for_spatial() && self.warp_frame_has_spatial())
+            && !self.first_frame_submitted()
+            && self.uploads.prepare_seq > 0;
         #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "linux")))]
         let _ = defer_bg;
         #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]

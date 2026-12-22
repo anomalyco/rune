@@ -16,7 +16,7 @@ use super::*;
 pub mod block_hash;
 pub mod chunks;
 mod compressed;
-mod flat_layers;
+pub(crate) mod flat_layers;
 mod head_control;
 pub mod hooks;
 pub mod image_fast;
@@ -543,6 +543,10 @@ impl Renderer {
         if atlas_reset {
             self.uploads.invalidate_chunk_arena();
         }
+        #[cfg(target_os = "windows")]
+        let warp_flat_buf = self.prepare_warp_spatial_flat(device, instances);
+        #[cfg(target_os = "windows")]
+        let instances = warp_flat_buf.as_deref().unwrap_or(instances);
         let buffer_reallocated = self.instances.ensure_or_recreate(device, instances.len(), unsubmitted_flush);
         if buffer_reallocated {
             if unsubmitted_flush { self.rotate_compact_glyphs(); }
@@ -684,6 +688,10 @@ impl Renderer {
         }
         #[cfg(all(feature = "alloc-sites", not(target_arch = "wasm32")))]
         self.report_pools();
+        #[cfg(target_os = "windows")]
+        if let Some(buf) = warp_flat_buf {
+            self.pinned_building.warp.return_flat_scratch(buf);
+        }
         write_out.matched_ui
     }
 }
