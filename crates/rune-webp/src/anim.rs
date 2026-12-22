@@ -3,13 +3,17 @@
 
 use alloc::vec::Vec;
 
-use crate::error::{ChunkBudget, DecodeLimits, WebpError, try_alloc_filled};
+use crate::error::{ChunkBudget, DecodeLimits, WebpError, try_alloc_vec};
 use crate::riff::{
     Bitstream, ChunkIter, ParsedPayload, WebpInfo, parse_container, validate_anmf_bounds,
 };
 use crate::{
-    AlphaMode, decode_bitstream_rgba8, decode_bitstream_rgba8_alloc, premultiply_rgba8, vp8, vp8l,
+    AlphaMode, decode_bitstream_rgba8, decode_bitstream_rgba8_alloc, premultiply_channel,
+    premultiply_rgba8, vp8, vp8l,
 };
+
+/// Stack tile size (256 RGBA8 pixels = 1 KiB) for single-pass fill and premultiply emission.
+const RGBA_TILE_BYTES: usize = 1024;
 
 /// Frame blending method from an `ANMF` header (RFC 9649 Section 2.7.1.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,19 +248,33 @@ impl<'a> AnimDecoder<'a> {
         }
 
         // Allocate and initialize the canvas only after the first sub-frame decodes.
+        let mut copied_full = false;
         if self.canvas.is_empty() {
-            self.canvas = try_alloc_filled(canvas_len, 0u8, self.limits.max_bytes)?;
-            fill_rgba(&mut self.canvas, self.background);
+            let mut canvas = try_alloc_vec(canvas_len, self.limits.max_bytes)?;
+            let full_overwrite = frame_info.x == 0
+                && frame_info.y == 0
+                && frame_info.width == self.info.width
+                && frame_info.height == self.info.height
+                && frame_info.blend == BlendOp::None;
+            if full_overwrite {
+                canvas.extend_from_slice(&self.frame_scratch[..canvas_len]);
+                copied_full = true;
+            } else {
+                push_filled_rgba(&mut canvas, canvas_len, self.background);
+            }
+            self.canvas = canvas;
         } else if let DecoderState::PendingDispose(rect) = self.state {
             fill_rect(&mut self.canvas, self.info.width, rect, self.background);
         }
 
-        composite_rect(
-            &mut self.canvas,
-            self.info.width,
-            frame_info,
-            &self.frame_scratch[..frame_len],
-        );
+        if !copied_full {
+            composite_rect(
+                &mut self.canvas,
+                self.info.width,
+                frame_info,
+                &self.frame_scratch[..frame_len],
+            );
+        }
 
         self.state = match frame_info.dispose {
             DisposeOp::None => DecoderState::Ready,
@@ -301,14 +319,17 @@ impl<'a> AnimDecoder<'a> {
                 return Some(Err(e));
             }
         };
-        let mut pixels = match try_alloc_filled(canvas_len, 0u8, self.limits.max_bytes) {
+        let mut pixels = match try_alloc_vec(canvas_len, self.limits.max_bytes) {
             Ok(v) => v,
             Err(e) => {
                 self.state = DecoderState::Done;
                 return Some(Err(e));
             }
         };
-        self.copy_canvas_to(&mut pixels, alpha_mode);
+        match alpha_mode {
+            AlphaMode::Straight => pixels.extend_from_slice(&self.canvas),
+            AlphaMode::Premultiplied => push_premultiplied_rgba8(&self.canvas, &mut pixels),
+        }
         Some(Ok(CompositedFrame {
             width: self.info.width,
             height: self.info.height,
@@ -538,6 +559,45 @@ fn decode_anmf_payload_alloc(
 ) -> Result<Vec<u8>, WebpError> {
     let bs = parse_anmf_bitstream(sub_bytes, width, height, limits, budget)?;
     decode_bitstream_rgba8_alloc(bs, width, height, limits)
+}
+
+fn push_filled_rgba(dst: &mut Vec<u8>, len: usize, color: [u8; 4]) {
+    if color == [0, 0, 0, 0] {
+        dst.resize(dst.len() + len, 0);
+        return;
+    }
+    let mut tile = [0u8; RGBA_TILE_BYTES];
+    fill_rgba(&mut tile[..len.min(RGBA_TILE_BYTES)], color);
+    let mut rem = len;
+    while rem > 0 {
+        let take = rem.min(RGBA_TILE_BYTES);
+        dst.extend_from_slice(&tile[..take]);
+        rem -= take;
+    }
+}
+
+fn push_premultiplied_rgba8(src: &[u8], dst: &mut Vec<u8>) {
+    let mut tile = [0u8; RGBA_TILE_BYTES];
+    for chunk in src.chunks(RGBA_TILE_BYTES) {
+        let len = chunk.len() & !3;
+        for (out, px) in tile[..len].chunks_exact_mut(4).zip(chunk.chunks_exact(4)) {
+            let a = px[3];
+            if a == 255 {
+                out.copy_from_slice(px);
+            } else if a == 0 {
+                out[0] = 0;
+                out[1] = 0;
+                out[2] = 0;
+                out[3] = 0;
+            } else {
+                out[0] = premultiply_channel(px[0], a);
+                out[1] = premultiply_channel(px[1], a);
+                out[2] = premultiply_channel(px[2], a);
+                out[3] = a;
+            }
+        }
+        dst.extend_from_slice(&tile[..len]);
+    }
 }
 
 fn fill_rgba(buf: &mut [u8], color: [u8; 4]) {

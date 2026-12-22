@@ -169,10 +169,24 @@ pub(crate) fn decode_payload_rgba(
     height: u32,
     limits: DecodeLimits,
 ) -> Result<Vec<u8>, WebpError> {
-    let parsed = parse_payload_stream(payload, width, height, limits)?;
-    let mut dst = try_alloc_filled(parsed.out_bytes, 0u8, limits.max_bytes)?;
-    finish_payload_stream(parsed, height, limits, &mut dst)?;
-    Ok(dst)
+    let mut parsed = parse_payload_stream(payload, width, height, limits)?;
+    let total_pixels = parsed.out_bytes / size_of::<[u8; 4]>();
+    let h = height as usize;
+    let stream_pixels = parsed.cur_width as usize * h;
+    let mut pixels = try_reserve_typed::<[u8; 4]>(total_pixels, limits.max_bytes)?;
+    decode_image_stream(
+        &mut parsed.br,
+        parsed.cur_width,
+        stream_pixels,
+        parsed.header,
+        &mut pixels,
+        limits,
+    )?;
+    if parsed.cur_width < width {
+        pixels.resize(total_pixels, [0u8; 4]);
+    }
+    apply_inverse_transforms(&parsed.transforms[..parsed.num_transforms], &mut pixels, h)?;
+    Ok(pixels.into_flattened())
 }
 
 /// Decodes a headerless `VP8L` payload directly into caller-supplied packed `RGBA8` `dst`.
@@ -187,8 +201,19 @@ pub(crate) fn decode_payload_rgba_into(
     if dst.len() != expected {
         return Err(WebpError::InvalidBufferLength { expected, actual: dst.len() });
     }
-    let parsed = parse_payload_stream(payload, width, height, limits)?;
-    finish_payload_stream(parsed, height, limits, dst)
+    let mut parsed = parse_payload_stream(payload, width, height, limits)?;
+    let h = height as usize;
+    let pixels = dst.as_chunks_mut::<4>().0;
+    let stream_pixels = parsed.cur_width as usize * h;
+    decode_image_stream(
+        &mut parsed.br,
+        parsed.cur_width,
+        stream_pixels,
+        parsed.header,
+        &mut pixels[..stream_pixels],
+        limits,
+    )?;
+    apply_inverse_transforms(&parsed.transforms[..parsed.num_transforms], pixels, h)
 }
 
 fn parse_payload_stream(
@@ -208,23 +233,13 @@ fn parse_payload_stream(
     Ok(ParsedPayloadStream { br, transforms, num_transforms, cur_width, header, out_bytes })
 }
 
-fn finish_payload_stream(
-    mut parsed: ParsedPayloadStream<'_>,
-    height: u32,
-    limits: DecodeLimits,
-    dst: &mut [u8],
+fn apply_inverse_transforms(
+    transforms: &[Option<Transform>],
+    pixels: &mut [[u8; 4]],
+    height: usize,
 ) -> Result<(), WebpError> {
-    let h = height as usize;
-    let pixels = dst.as_chunks_mut::<4>().0;
-    decode_image_stream(
-        &mut parsed.br,
-        parsed.cur_width,
-        parsed.header,
-        &mut pixels[..parsed.cur_width as usize * h],
-        limits,
-    )?;
-    for transform in parsed.transforms[..parsed.num_transforms].iter().rev().flatten() {
-        transform.apply_inverse(pixels, h)?;
+    for transform in transforms.iter().rev().flatten() {
+        transform.apply_inverse(pixels, height)?;
     }
     Ok(())
 }
@@ -320,8 +335,8 @@ fn decode_subimage_alloc(
         .ok_or(WebpError::MemoryLimitExceeded { needed: None, max: budget.max() })?;
     budget.charge(bytes)?;
     let header = read_stream_header(br, width, height, false, limits, budget)?;
-    let mut pixels = try_alloc_filled(count, [0u8; 4], limits.max_bytes)?;
-    decode_image_stream(br, width, header, &mut pixels, limits)?;
+    let mut pixels = try_reserve_typed::<[u8; 4]>(count, limits.max_bytes)?;
+    decode_image_stream(br, width, count, header, &mut pixels, limits)?;
     Ok(pixels)
 }
 
@@ -380,18 +395,130 @@ fn read_stream_header(
     Ok(StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups })
 }
 
-fn decode_image_stream(
+/// Sequential `RGBA8` pixel sink allowing `decode_image_stream` to append straight into a
+/// pre-reserved `Vec<[u8; 4]>` without pre-zeroing or write into a caller-supplied slice.
+trait PixelSink {
+    fn write_px(&mut self, pos: usize, px: [u8; 4]);
+    fn copy_cached(
+        &mut self,
+        pos: usize,
+        dist: usize,
+        length: usize,
+        cache: &mut [[u8; 4]],
+        cache_bits: u32,
+    );
+    fn fill_prev(&mut self, pos: usize, length: usize);
+    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize);
+    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize);
+}
+
+impl PixelSink for Vec<[u8; 4]> {
+    #[inline]
+    fn write_px(&mut self, _pos: usize, px: [u8; 4]) {
+        self.push(px);
+    }
+
+    #[inline]
+    fn copy_cached(
+        &mut self,
+        pos: usize,
+        dist: usize,
+        length: usize,
+        cache: &mut [[u8; 4]],
+        cache_bits: u32,
+    ) {
+        let mut src = pos - dist;
+        for _ in 0..length {
+            let px = self[src];
+            self.push(px);
+            cache[hash_rgba(px, cache_bits)] = px;
+            src += 1;
+        }
+    }
+
+    #[inline]
+    fn fill_prev(&mut self, pos: usize, length: usize) {
+        let px = self[pos - 1];
+        self.resize(pos + length, px);
+    }
+
+    #[inline]
+    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src = pos - dist;
+        self.extend_from_within(src..src + length);
+    }
+
+    #[inline]
+    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src_start = pos - dist;
+        let mut rem = length;
+        while rem > 0 {
+            let avail = self.len() - src_start;
+            let take = rem.min(avail);
+            self.extend_from_within(src_start..src_start + take);
+            rem -= take;
+        }
+    }
+}
+
+impl PixelSink for [[u8; 4]] {
+    #[inline]
+    fn write_px(&mut self, pos: usize, px: [u8; 4]) {
+        self[pos] = px;
+    }
+
+    #[inline]
+    fn copy_cached(
+        &mut self,
+        pos: usize,
+        dist: usize,
+        length: usize,
+        cache: &mut [[u8; 4]],
+        cache_bits: u32,
+    ) {
+        let mut src = pos - dist;
+        for i in 0..length {
+            let px = self[src];
+            self[pos + i] = px;
+            cache[hash_rgba(px, cache_bits)] = px;
+            src += 1;
+        }
+    }
+
+    #[inline]
+    fn fill_prev(&mut self, pos: usize, length: usize) {
+        let px = self[pos - 1];
+        self[pos..pos + length].fill(px);
+    }
+
+    #[inline]
+    fn copy_nonoverlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let src = pos - dist;
+        self.copy_within(src..src + length, pos);
+    }
+
+    #[inline]
+    fn copy_overlapping(&mut self, pos: usize, dist: usize, length: usize) {
+        let mut src = pos - dist;
+        for i in 0..length {
+            self[pos + i] = self[src];
+            src += 1;
+        }
+    }
+}
+
+fn decode_image_stream<S: PixelSink + ?Sized>(
     br: &mut BitReader<'_>,
     width: u32,
+    num_pixels: usize,
     header: StreamHeader,
-    out: &mut [[u8; 4]],
+    out: &mut S,
     limits: DecodeLimits,
 ) -> Result<(), WebpError> {
     let StreamHeader { cache_bits, cache_size, huffman_bits, meta_w, meta_img, groups } = header;
     let mut cache = try_alloc_filled(cache_size, [0u8; 4], limits.max_bytes)?;
 
     let w = width as usize;
-    let num_pixels = out.len();
     let tile_mask = if huffman_bits > 0 { (1usize << huffman_bits) - 1 } else { 0 };
     let mut pos = 0usize;
     let mut x = 0usize;
@@ -410,7 +537,7 @@ fn decode_image_stream(
             let blue = g.blue.decode(br)? as u8;
             let alpha = g.alpha.decode(br)? as u8;
             let px = [red, code as u8, blue, alpha];
-            out[pos] = px;
+            out.write_px(pos, px);
             if cache_bits > 0 {
                 cache[hash_rgba(px, cache_bits)] = px;
             }
@@ -425,29 +552,19 @@ fn decode_image_stream(
             let dist_sym = u32::from(g.dist.decode(br)?);
             let plane_code = read_copy_value(dist_sym, br)?;
             let dist = plane_code_to_distance(w, plane_code);
-            if dist > pos || length > num_pixels - pos {
+            if dist == 0 || dist > pos || length > num_pixels - pos {
                 return Err(WebpError::InvalidBitstream);
             }
             if cache_bits > 0 {
-                for _ in 0..length {
-                    let px = out[pos - dist];
-                    out[pos] = px;
-                    cache[hash_rgba(px, cache_bits)] = px;
-                    pos += 1;
-                }
+                out.copy_cached(pos, dist, length, &mut cache, cache_bits);
             } else if dist == 1 {
-                let px = out[pos - 1];
-                out[pos..pos + length].fill(px);
-                pos += length;
+                out.fill_prev(pos, length);
             } else if dist >= length {
-                out.copy_within(pos - dist..pos - dist + length, pos);
-                pos += length;
+                out.copy_nonoverlapping(pos, dist, length);
             } else {
-                for _ in 0..length {
-                    out[pos] = out[pos - dist];
-                    pos += 1;
-                }
+                out.copy_overlapping(pos, dist, length);
             }
+            pos += length;
             if huffman_bits > 0 {
                 x += length;
                 if x >= w {
@@ -465,7 +582,7 @@ fn decode_image_stream(
                 return Err(WebpError::InvalidBitstream);
             };
             // RFC 9649 Section 3.4.1: cache lookups are not re-inserted into the cache.
-            out[pos] = px;
+            out.write_px(pos, px);
             pos += 1;
             x += 1;
             if x == w {
