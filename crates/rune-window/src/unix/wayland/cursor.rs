@@ -66,6 +66,114 @@ pub(crate) const fn cursor_icon_to_shape(icon: CursorIcon) -> Shape {
 pub(crate) use crate::unix::xcursor::parse_xcursor;
 use crate::unix::xcursor::load_xcursor_icon;
 
+/// Maximum number of themed XCursor `wl_buffer` allocations pooled per pointer seat.
+pub(crate) const MAX_CACHED_CURSOR_BUFFERS: usize = 8;
+
+/// Key identifying a pooled themed Wayland cursor buffer.
+pub(crate) type CursorBufferKey = (CursorIcon, i32, WaylandCursorPlan);
+
+#[derive(Debug)]
+struct CursorBufferSlot<K, V> {
+    key: K,
+    value: V,
+    last_used: u64,
+}
+
+/// Bounded per-seat LRU cursor buffer pool with a dedicated slot for the active custom cursor.
+///
+/// The slot matching `active_icon` is excluded from eviction while the pointer stays focused.
+#[derive(Debug)]
+pub(crate) struct LruCursorBufferCache<K, V> {
+    /// Keeps the active custom cursor `wl_buffer` alive until replaced, focus is lost, or the
+    /// pointer is destroyed.
+    #[allow(dead_code)]
+    custom: Option<V>,
+    icons: Vec<CursorBufferSlot<K, V>>,
+    active_icon: Option<K>,
+    tick: u64,
+}
+
+/// Per-seat Wayland cursor `wl_buffer` pool holding the active custom cursor and up to
+/// [`MAX_CACHED_CURSOR_BUFFERS`] recently used immutable themed XCursor buffers.
+pub(crate) type CursorBufferCache = LruCursorBufferCache<CursorBufferKey, ShmBuffer>;
+
+impl<K, V> Default for LruCursorBufferCache<K, V> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<K, V> LruCursorBufferCache<K, V> {
+    /// Creates an empty cursor buffer pool without allocating heap storage.
+    pub(crate) const fn new() -> Self {
+        Self { custom: None, icons: Vec::new(), active_icon: None, tick: 0 }
+    }
+
+    /// Replaces the dedicated custom cursor buffer and clears any active themed-icon marker.
+    pub(crate) fn set_custom(&mut self, buffer: V) {
+        self.custom = Some(buffer);
+        self.active_icon = None;
+    }
+
+    /// Drops any previously active custom cursor buffer after committing a themed icon slot.
+    pub(crate) fn clear_custom(&mut self) {
+        self.custom = None;
+    }
+
+    /// Drops the custom cursor buffer, every pooled themed-icon buffer, and the pool's backing
+    /// allocation when pointer focus leaves or the pointer is destroyed.
+    pub(crate) fn clear(&mut self) {
+        self.custom = None;
+        self.icons = Vec::new();
+        self.active_icon = None;
+    }
+}
+
+impl<K: Eq + Copy, V> LruCursorBufferCache<K, V> {
+    /// Marks the matching pooled icon slot active and most-recently used, returning its immutable
+    /// buffer reference when present.
+    pub(crate) fn activate_icon(&mut self, key: K) -> Option<&V> {
+        let slot = self.icons.iter_mut().find(|slot| slot.key == key)?;
+        self.tick += 1;
+        slot.last_used = self.tick;
+        self.active_icon = Some(key);
+        Some(&slot.value)
+    }
+
+    /// Inserts or replaces a pooled icon buffer, marks it active and most-recently used, drops any
+    /// custom cursor buffer, and evicts the least-recently-used non-active slot once full.
+    pub(crate) fn insert_icon(&mut self, key: K, value: V) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(slot) = self.icons.iter_mut().find(|slot| slot.key == key) {
+            slot.value = value;
+            slot.last_used = tick;
+        } else {
+            if self.icons.len() >= MAX_CACHED_CURSOR_BUFFERS {
+                let victim = self
+                    .icons
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, slot)| self.active_icon != Some(slot.key))
+                    .min_by_key(|(_, slot)| slot.last_used)
+                    .or_else(|| {
+                        self.icons
+                            .iter()
+                            .enumerate()
+                            .min_by_key(|(_, slot)| slot.last_used)
+                    })
+                    .map(|(idx, _)| idx);
+                if let Some(idx) = victim {
+                    self.icons.swap_remove(idx);
+                }
+            }
+            self.icons.push(CursorBufferSlot { key, value, last_used: tick });
+        }
+        self.active_icon = Some(key);
+        self.custom = None;
+    }
+}
+
 fn commit_cursor_surface(
     pointer: &WlPointer,
     surface: &WlSurface,
@@ -101,7 +209,7 @@ pub(crate) fn apply_pointer_cursor(
     shape_device: Option<&WpCursorShapeDeviceV1>,
     cursor_surface: Option<&WlSurface>,
     cursor_viewport: Option<&WpViewport>,
-    active_buffer: &mut Option<ShmBuffer>,
+    active_buffer: &mut CursorBufferCache,
     shm: Option<&WlShm>,
     qh: &QueueHandle<WaylandState>,
     enter_serial: u32,
@@ -142,32 +250,49 @@ pub(crate) fn apply_pointer_cursor(
                     cursor_viewport.is_some(),
                     false,
                 );
-                let padded;
-                let bytes: &[u8] =
-                    if plan.buffer_width == img.width && plan.buffer_height == img.height {
-                        &img.argb
-                    } else {
-                        padded = pad_argb8888_buffer(
-                            &img.argb,
-                            img.width,
-                            img.height,
-                            plan.buffer_width,
-                            plan.buffer_height,
-                        );
-                        &padded
-                    };
-                if let Ok(buf) =
-                    ShmBuffer::new_argb8888(shm, qh, plan.buffer_width, plan.buffer_height, bytes)
-                {
+                let key = (*icon, xcursor_scale, plan);
+                if let Some(buf) = active_buffer.activate_icon(key) {
                     commit_cursor_surface(
                         pointer,
                         surface,
                         cursor_viewport,
-                        &buf,
+                        buf,
                         enter_serial,
                         plan,
                     );
-                    *active_buffer = Some(buf);
+                    active_buffer.clear_custom();
+                } else {
+                    let padded;
+                    let bytes: &[u8] =
+                        if plan.buffer_width == img.width && plan.buffer_height == img.height {
+                            &img.argb
+                        } else {
+                            padded = pad_argb8888_buffer(
+                                &img.argb,
+                                img.width,
+                                img.height,
+                                plan.buffer_width,
+                                plan.buffer_height,
+                            );
+                            &padded
+                        };
+                    if let Ok(buf) = ShmBuffer::new_argb8888(
+                        shm,
+                        qh,
+                        plan.buffer_width,
+                        plan.buffer_height,
+                        bytes,
+                    ) {
+                        commit_cursor_surface(
+                            pointer,
+                            surface,
+                            cursor_viewport,
+                            &buf,
+                            enter_serial,
+                            plan,
+                        );
+                        active_buffer.insert_icon(key, buf);
+                    }
                 }
             }
         }
@@ -209,7 +334,7 @@ pub(crate) fn apply_pointer_cursor(
                     enter_serial,
                     plan,
                 );
-                *active_buffer = Some(buf);
+                active_buffer.set_custom(buf);
             }
         }
     }
@@ -238,3 +363,7 @@ impl Dispatch<WpCursorShapeDeviceV1, ()> for WaylandState {
     ) {
     }
 }
+
+#[cfg(test)]
+#[path = "cursor_tests.rs"]
+mod tests;
