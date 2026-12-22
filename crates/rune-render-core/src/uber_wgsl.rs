@@ -1,7 +1,8 @@
 //! Embedded WGSL shader sources and precomputed BLAKE3 hashes (`uber_wgsl_gen.rs.inc`).
 //!
 //! Each shader file is embedded once (LF-normalized `src/shaders/*.wgsl` via `include_str!` on
-//! native; comment- and whitespace-stripped literals on `wasm32`; pre-hashed `"b3:<64-hex>"`
+//! native; token-exact minified literals on `wasm32` (with the shared `SPATIAL_PREAMBLE`
+//! deduplicated across `SHADER` and the clip-assembled glyph shaders); pre-hashed `"b3:<64-hex>"`
 //! sentinels on WGSL-compiler-free direct native builds). Classic and Windfoil uber sources are
 //! assembled on demand and cached in a `OnceLock` so `clip.wgsl` and `shader.wgsl` are never
 //! duplicated in `.rodata`.
@@ -81,6 +82,26 @@ macro_rules! lean_native_select {
 
 #[doc(hidden)]
 pub use crate::lean_native_select;
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const PINNED_OFF_WASM: &str = "const PINNED_KIND:f32=-1.0;";
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const FS_ENTRY_WASM: &str = "@fragment fn fs(i:Out)->@location(0)vec4<f32>{";
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) const SUBPIXEL_OFF_WASM: &str = "const OUTLINE_SUBPIXEL:bool=false;";
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const PINNED_OFF: &str = crate::shader_consts::PINNED_KIND_OFF_DECL;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const PINNED_OFF: &str = PINNED_OFF_WASM;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const FS_ENTRY: &str = crate::shader_consts::FS_ENTRY_DECL;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const FS_ENTRY: &str = FS_ENTRY_WASM;
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SUBPIXEL_OFF: &str = crate::shader_consts::OUTLINE_SUBPIXEL_OFF_DECL;
+#[cfg(target_arch = "wasm32")]
+pub(crate) const SUBPIXEL_OFF: &str = SUBPIXEL_OFF_WASM;
 
 #[cfg(any(feature = "uber-shaders", test))]
 include!("uber_wgsl_gen.rs.inc");
@@ -289,7 +310,14 @@ pub fn classic() -> &'static str {
         lean => CLASSIC_B3,
         full => {
             static CLASSIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-            CLASSIC.get_or_init(|| [CLIP, "\n", SHADER].concat()).as_str()
+            CLASSIC
+                .get_or_init(|| {
+                    #[cfg(target_arch = "wasm32")]
+                    { [CLIP, "\n", SPATIAL_PREAMBLE, "\n", SHADER].concat() }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { [CLIP, "\n", SHADER].concat() }
+                })
+                .as_str()
         },
     )
 }
@@ -308,14 +336,11 @@ pub fn windfoil() -> &'static str {
             static WINDFOIL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             WINDFOIL
                 .get_or_init(|| {
-                    [
-                        CLIP,
-                        "\n",
-                        SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1).as_str(),
-                        "\n",
-                        OUTLINE,
-                    ]
-                    .concat()
+                    let body = SHADER.replacen(GLYPH_BRANCH, OUTLINE_BRANCH, 1);
+                    #[cfg(target_arch = "wasm32")]
+                    { [CLIP, "\n", SPATIAL_PREAMBLE, "\n", body.as_str(), "\n", OUTLINE].concat() }
+                    #[cfg(not(target_arch = "wasm32"))]
+                    { [CLIP, "\n", body.as_str(), "\n", OUTLINE].concat() }
                 })
                 .as_str()
         },
@@ -372,7 +397,14 @@ pub fn glyph_compact() -> &'static str {
             lean => GLYPH_COMPACT,
             full => {
                 static COMPACT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                COMPACT.get_or_init(|| [CLIP, "\n", GLYPH_COMPACT].concat()).as_str()
+                COMPACT
+                    .get_or_init(|| {
+                        #[cfg(target_arch = "wasm32")]
+                        { [CLIP, "\n", SPATIAL_PREAMBLE, "\n", GLYPH_COMPACT].concat() }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { [CLIP, "\n", GLYPH_COMPACT].concat() }
+                    })
+                    .as_str()
             },
         )
     }
@@ -396,7 +428,12 @@ pub fn glyph_compact_lcd() -> &'static str {
             full => {
                 static COMPACT_LCD: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                 COMPACT_LCD
-                    .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat())
+                    .get_or_init(|| {
+                        #[cfg(target_arch = "wasm32")]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", SPATIAL_PREAMBLE, "\n", GLYPH_COMPACT_LCD].concat() }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_COMPACT_LCD].concat() }
+                    })
                     .as_str()
             },
         )
@@ -436,7 +473,12 @@ pub fn glyph_lcd_atlas() -> &'static str {
             full => {
                 static LCD_ATLAS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
                 LCD_ATLAS
-                    .get_or_init(|| ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat())
+                    .get_or_init(|| {
+                        #[cfg(target_arch = "wasm32")]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", SPATIAL_PREAMBLE, "\n", GLYPH_LCD_ATLAS].concat() }
+                        #[cfg(not(target_arch = "wasm32"))]
+                        { ["enable dual_source_blending;\n", CLIP, "\n", GLYPH_LCD_ATLAS].concat() }
+                    })
                     .as_str()
             },
         )
