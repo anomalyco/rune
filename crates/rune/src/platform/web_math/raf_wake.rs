@@ -279,11 +279,9 @@ pub(crate) enum WebRafEffect {
     /// A dirty occluded canvas just became visible (`Occluded { dirty: true } -> Idle`): host
     /// should schedule one catch-up redraw.
     NeedsRedraw,
-    /// Armed rAF crossed [`WEB_RAF_STALL`] (`Armed -> Stalled { dirty: true }`): host should run
-    /// enter-stall pause/rest side effects once and route wakes through `covered_wake()`.
+    /// Armed rAF crossed [`WEB_RAF_STALL`] (`Armed -> Stalled { dirty: true }`): wake-only pause.
     EnteredStall,
-    /// Stalled rAF delivered (`Stalled -> Idle`): host should reset frame pacing /
-    /// [`CoveredTrim`], settle reveal tracks, and paint a full catch-up frame.
+    /// Stalled rAF delivered (`Stalled -> Idle`): reset pacing/reveal and repaint in full.
     RecoveredFromStall,
 }
 
@@ -369,9 +367,8 @@ pub(crate) fn step_web_raf(state: &mut WebRafState, event: WebRafEvent) -> Effec
     }
 }
 
-/// Promotes [`WebRafPhase::Armed`] to [`WebRafPhase::Stalled`] when `now` reaches
-/// `since + WEB_RAF_STALL` on a visible, non-suspended canvas. Returns `true` only on the
-/// transition into `Stalled` so enter-stall side effects run once.
+/// Promotes [`WebRafPhase::Armed`] to [`WebRafPhase::Stalled`] at `since + WEB_RAF_STALL` on a
+/// visible, non-suspended canvas; returns `true` only on the transition into `Stalled`.
 #[inline]
 pub(crate) fn check_web_raf_stall(
     state: &mut WebRafState,
@@ -386,24 +383,25 @@ pub(crate) fn check_web_raf_stall(
             .any(|e| e == WebRafEffect::EnteredStall)
 }
 
-/// Remaining wait until an armed visible, non-suspended canvas reaches [`WEB_RAF_STALL`], or
-/// `None` when no stall watchdog is needed. Returns `Some(Duration::ZERO)` when overdue.
+/// Remaining wait until an armed visible, non-suspended canvas reaches [`WEB_RAF_STALL`].
 #[inline]
 pub(crate) fn web_raf_stall_remaining(
-    state: WebRafState,
-    hidden: bool,
-    suspended: bool,
-    now: Instant,
+    state: WebRafState, hidden: bool, suspended: bool, now: Instant,
 ) -> Option<Duration> {
-    if hidden || suspended {
-        return None;
-    }
     match state.phase {
-        WebRafPhase::Armed { since } => {
+        WebRafPhase::Armed { since } if !hidden && !suspended => {
             Some(WEB_RAF_STALL.saturating_sub(now.saturating_duration_since(since)))
         }
         _ => None,
     }
+}
+
+/// Earliest remaining stall wait across non-quitting canvases, or `None` when none is armed.
+#[inline]
+pub(crate) fn web_raf_watchdog_delay(
+    entries: impl IntoIterator<Item = (bool, Option<Duration>)>,
+) -> Option<Duration> {
+    entries.into_iter().filter_map(|(quitting, rem)| (!quitting).then_some(rem).flatten()).min()
 }
 
 /// Outcome of stepping a web canvas's [`WebRafState`], [`FrameCap`], and [`Rest`] machines on

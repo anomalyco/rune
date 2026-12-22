@@ -5,6 +5,12 @@ use std::time::Duration;
 use super::*;
 use crate::machine::Effects;
 
+struct QueuedState {
+    rx: std::sync::mpsc::Receiver<u32>,
+    received: Vec<u32>,
+    waker: Option<crate::Waker>,
+}
+
 fn armed_at(t0: Instant) -> WebRafState {
     let mut state = WebRafState::default();
     assert_eq!(
@@ -12,6 +18,81 @@ fn armed_at(t0: Instant) -> WebRafState {
         Effects::one(WebRafEffect::RequestRedraw),
     );
     state
+}
+
+fn start_queued_app(
+    t0: Instant,
+) -> (
+    crate::Runtime<QueuedState>,
+    Arc<crate::app::Shared<QueuedState>>,
+    std::sync::mpsc::Sender<u32>,
+    crate::Waker,
+) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut spec = crate::AppSpec::without_init("web-raf-stall", (160.0, 60.0), |s: &QueuedState, _| {
+        crate::el().size(20.0 + s.received.len() as f32 * 4.0, 20.0).fill(crate::Color::WHITE)
+    });
+    spec.setup = Some(|s: &mut QueuedState, waker| s.waker = Some(waker));
+    spec.poll = Some(|s: &mut QueuedState, _, _| {
+        let mut changed = false;
+        while let Ok(v) = s.rx.try_recv() {
+            s.received.push(v);
+            changed = true;
+        }
+        changed
+    });
+    let app = spec.with_state(QueuedState { rx, received: Vec::new(), waker: None });
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let (mut rt, shared, _, _, _) = super::super::start_web_runtime(
+        app,
+        (160.0, 60.0),
+        crate::Env::default(),
+        Arc::new({
+            let w = Arc::clone(&wakes);
+            move || { w.fetch_add(1, Ordering::AcqRel); }
+        }),
+        Arc::new(|| {}),
+    );
+    rt.wall_start = Some(t0);
+    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
+    rt.frame(0.0);
+    let waker = rt.state.waker.clone().expect("setup waker");
+    let _ = shared.core.take_window();
+    (rt, shared, tx, waker)
+}
+
+/// Mirrors `handler.rs` `Wake::App`: promotes an overdue `Armed` phase inline inside the wake
+/// path before computing `covered` and applying the wake plan.
+fn drive_app_wake_with_inline_stall(
+    raf: &mut WebRafState,
+    cap: &mut FrameCap,
+    rt: &mut crate::Runtime<QueuedState>,
+    shared: &crate::app::Shared<QueuedState>,
+    hidden: bool,
+    suspended: bool,
+    now: Instant,
+) -> (bool, WebAppWakeOutcome) {
+    let req = shared.core.take_window();
+    let updates_changed = rt.stale() || rt.needs_commit() || rt.patch_pending() || rt.has_pending_input();
+    let entered_stall = check_web_raf_stall(raf, hidden, suspended, now);
+    let covered = web_canvas_wake_covered(*raf, hidden, suspended);
+    let outcome = rt.with_scoped_driver(|core, drv| {
+        apply_web_app_wake(core, drv, WebAppWakeInput {
+            is_app_wake: true,
+            covered,
+            host_changed: false,
+            had_updates: false,
+            updates_changed,
+            explicit_wake: req.woken,
+            compositor_animating: false,
+        })
+    });
+    if outcome.needs_redraw {
+        let _ = request_web_redraw_capped(raf, cap, now);
+    } else if outcome.covered_dirty && covered {
+        let _ = step_web_raf(raf, WebRafEvent::CoveredDirty);
+    }
+    (entered_stall, outcome)
 }
 
 #[test]
@@ -152,15 +233,12 @@ fn stall_remaining_helper_matches_phase_and_earliest_across_canvases() {
     assert_eq!(web_raf_stall_remaining(armed_a, false, false, t1), Some(Duration::from_millis(90)));
     assert_eq!(web_raf_stall_remaining(armed_b, false, false, t1), Some(Duration::from_millis(190)));
 
-    let earliest = [
-        web_raf_stall_remaining(idle, false, false, t1),
-        web_raf_stall_remaining(armed_b, false, false, t1),
-        web_raf_stall_remaining(armed_a, false, false, t1),
-        web_raf_stall_remaining(stalled, false, false, t1),
-    ]
-    .into_iter()
-    .flatten()
-    .min();
+    let earliest = web_raf_watchdog_delay([
+        (false, web_raf_stall_remaining(idle, false, false, t1)),
+        (false, web_raf_stall_remaining(armed_b, false, false, t1)),
+        (false, web_raf_stall_remaining(armed_a, false, false, t1)),
+        (false, web_raf_stall_remaining(stalled, false, false, t1)),
+    ]);
     assert_eq!(earliest, Some(Duration::from_millis(90)));
 
     // Overdue armed canvas reports Duration::ZERO until promoted.
@@ -171,92 +249,141 @@ fn stall_remaining_helper_matches_phase_and_earliest_across_canvases() {
 }
 
 #[test]
-fn inline_stall_promotion_polls_queued_app_wake_immediately_without_hiding() {
-    struct State {
-        rx: std::sync::mpsc::Receiver<u32>,
-        received: Vec<u32>,
-        waker: Option<crate::Waker>,
-    }
-
-    let (tx, rx) = std::sync::mpsc::channel();
-    let mut spec = crate::AppSpec::without_init("web-raf-stall", (160.0, 60.0), |s: &State, _| {
-        crate::el().size(20.0 + s.received.len() as f32 * 4.0, 20.0).fill(crate::Color::WHITE)
-    });
-    spec.setup = Some(|s: &mut State, waker| s.waker = Some(waker));
-    spec.poll = Some(|s: &mut State, _, _| {
-        let mut changed = false;
-        while let Ok(v) = s.rx.try_recv() {
-            s.received.push(v);
-            changed = true;
-        }
-        changed
-    });
-    let app = spec.with_state(State { rx, received: Vec::new(), waker: None });
-    let wakes = Arc::new(AtomicUsize::new(0));
-    let (mut rt, shared, _, _, _) = super::super::start_web_runtime(
-        app,
-        (160.0, 60.0),
-        crate::Env::default(),
-        Arc::new({
-            let w = Arc::clone(&wakes);
-            move || { w.fetch_add(1, Ordering::AcqRel); }
-        }),
-        Arc::new(|| {}),
-    );
+fn surviving_island_watchdog_rearms_when_primary_is_quitting() {
     let t0 = crate::time::now();
-    rt.wall_start = Some(t0);
-    rt.frame.set_test_clock(crate::ManualClock::new(60.0));
-    rt.frame(0.0);
-    let waker = rt.state.waker.clone().expect("setup waker");
-    let _ = shared.core.take_window();
+    let t_now = t0 + Duration::from_millis(240);
+    let primary_armed = armed_at(t0); // 10 ms remaining, but primary is quitting
+    let quitting_island = armed_at(t0); // 10 ms remaining, also quitting
+    let surviving_island = armed_at(t0 + Duration::from_millis(80)); // 90 ms remaining
 
+    let delay = web_raf_watchdog_delay([
+        (true, web_raf_stall_remaining(primary_armed, false, false, t_now)),
+        (true, web_raf_stall_remaining(quitting_island, false, false, t_now)),
+        (false, web_raf_stall_remaining(surviving_island, false, false, t_now)),
+    ]);
+    assert_eq!(delay, Some(Duration::from_millis(90)));
+
+    // Once no non-quitting canvas remains armed, no watchdog is armed.
+    assert_eq!(
+        web_raf_watchdog_delay([
+            (true, web_raf_stall_remaining(primary_armed, false, false, t_now)),
+            (true, web_raf_stall_remaining(quitting_island, false, false, t_now)),
+            (false, None),
+        ]),
+        None,
+    );
+}
+
+#[test]
+fn entered_stall_is_wake_only_and_distinct_from_occluded_true() {
+    let t0 = crate::time::now();
+    let mut stalled_raf = armed_at(t0);
+    let mut rest_drawing = Rest::default();
+    assert!(rest::step(&mut rest_drawing, RestEvent::Drew { now: t0, low: false }).is_empty());
+    assert!(matches!(rest_drawing, Rest::Drawing { .. }));
+
+    // CheckStall emits EnteredStall (distinct from Occluded(true)) and does not step Rest.
+    let stall_effects = step_web_raf(&mut stalled_raf, WebRafEvent::CheckStall { now: t0 + WEB_RAF_STALL });
+    assert_eq!(stall_effects, Effects::one(WebRafEffect::EnteredStall));
+    assert_eq!(stalled_raf.phase, WebRafPhase::Stalled { dirty: true });
+    assert!(matches!(rest_drawing, Rest::Drawing { .. }));
+
+    // Confirmed Occluded(true) from Stalled transitions to Occluded { dirty: true } and emits GiveBackAll.
+    let mut cap = FrameCap::new(None, None, true);
+    let occ = step_web_occluded(&mut stalled_raf, &mut cap, &mut rest_drawing, true, false, false);
+    assert_eq!(stalled_raf.phase, WebRafPhase::Occluded { dirty: true });
+    assert_eq!(occ.rest_effects, Effects::one(RestEffect::GiveBackAll));
+    assert_eq!(rest_drawing, Rest::Rested);
+
+    // Source contract: `raf_stall.rs` stays wake-only (no destructive rest/unconfigure calls).
+    let code: String = include_str!("../web/frame/raf_stall.rs")
+        .lines()
+        .filter_map(|line| line.split("//").next())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(code.contains("pause_motion_wake"));
+    for forbidden in [
+        "RestEvent::Unseen",
+        "step_rest",
+        "unconfigure_webgpu_surface",
+        "reconfigure_webgpu_surface",
+        "flush_pending_unseen_rest",
+    ] {
+        assert!(!code.contains(forbidden), "raf_stall.rs must stay wake-only and not call `{forbidden}`");
+    }
+}
+
+#[test]
+fn inline_app_wake_promotes_armed_phase_inside_wake_path_at_threshold() {
+    let t0 = crate::time::now();
+    let (mut rt, shared, tx, waker) = start_queued_app(t0);
     let mut raf = WebRafState::default();
     let mut cap = FrameCap::new(None, None, true);
 
-    // Wake 1 while visible and idle runs TryQuietAppPoll and arms rAF at t0.
+    // Wake 1 while visible and idle polls item 1 and arms rAF at t0.
     tx.send(1).unwrap();
     waker();
-    let req1 = shared.core.take_window();
-    let out1 = rt.with_scoped_driver(|core, drv| {
-        apply_web_app_wake(core, drv, WebAppWakeInput {
-            is_app_wake: true,
-            covered: web_canvas_wake_covered(raf, false, false),
-            host_changed: false,
-            had_updates: false,
-            updates_changed: false,
-            explicit_wake: req1.woken,
-            compositor_animating: false,
-        })
-    });
+    let (entered1, out1) = drive_app_wake_with_inline_stall(&mut raf, &mut cap, &mut rt, &shared, false, false, t0);
+    assert!(!entered1);
     assert!(out1.needs_redraw);
     assert_eq!(rt.state.received, vec![1]);
-    let _ = request_web_redraw_capped(&mut raf, &mut cap, t0);
     assert_eq!(raf.phase, WebRafPhase::Armed { since: t0 });
 
-    // Wake 2 arrives after WEB_RAF_STALL with rAF never delivered and hidden=false, suspended=false.
-    let t_stall = t0 + WEB_RAF_STALL;
-    assert!(check_web_raf_stall(&mut raf, false, false, t_stall));
-    assert_eq!(raf.phase, WebRafPhase::Stalled { dirty: true });
-    let covered = web_canvas_wake_covered(raf, false, false);
-    assert!(covered);
-
+    // Wake 2 arrives at t0 + WEB_RAF_STALL while `raf` is STILL `Armed` (not pre-promoted).
     tx.send(2).unwrap();
     waker();
-    let req2 = shared.core.take_window();
-    let out2 = rt.with_scoped_driver(|core, drv| {
-        apply_web_app_wake(core, drv, WebAppWakeInput {
-            is_app_wake: true,
-            covered,
-            host_changed: false,
-            had_updates: false,
-            updates_changed: true,
-            explicit_wake: req2.woken,
-            compositor_animating: false,
-        })
-    });
+    assert_eq!(raf.phase, WebRafPhase::Armed { since: t0 });
+    let (entered2, out2) = drive_app_wake_with_inline_stall(
+        &mut raf,
+        &mut cap,
+        &mut rt,
+        &shared,
+        false,
+        false,
+        t0 + WEB_RAF_STALL,
+    );
+    assert!(entered2, "Wake::App must promote overdue Armed -> Stalled inline");
     assert_eq!(out2.plan, WebAppWakePlan::Redraw { invalidate: false });
     assert!(!out2.needs_redraw);
     assert!(out2.covered_dirty);
     assert_eq!(rt.state.received, vec![1, 2]);
     assert_eq!(raf.phase, WebRafPhase::Stalled { dirty: true });
+}
+
+#[test]
+fn lone_pre_threshold_update_is_drained_by_watchdog_catch_up_at_stall() {
+    let t0 = crate::time::now();
+    let (mut rt, shared, tx, waker) = start_queued_app(t0);
+    let mut raf = WebRafState::default();
+    let mut cap = FrameCap::new(None, None, true);
+
+    // Wake 1 at t0 polls item 1 and arms rAF at t0.
+    tx.send(1).unwrap();
+    waker();
+    let (entered1, out1) = drive_app_wake_with_inline_stall(&mut raf, &mut cap, &mut rt, &shared, false, false, t0);
+    assert!(!entered1);
+    assert!(out1.needs_redraw);
+    assert_eq!(rt.state.received, vec![1]);
+    assert_eq!(raf.phase, WebRafPhase::Armed { since: t0 });
+
+    // Lone update arrives at t = 50 ms (< 250 ms) while rAF is still Armed: not promoted yet,
+    // stays Armed with original `since: t0`, and item 2 waits behind the undelivered rAF.
+    tx.send(2).unwrap();
+    waker();
+    let t_early = t0 + Duration::from_millis(50);
+    let (entered_early, out_early) =
+        drive_app_wake_with_inline_stall(&mut raf, &mut cap, &mut rt, &shared, false, false, t_early);
+    assert!(!entered_early);
+    assert!(out_early.needs_redraw);
+    assert_eq!(raf.phase, WebRafPhase::Armed { since: t0 });
+    assert_eq!(rt.state.received, vec![1]);
+
+    // Watchdog fires at t = 250 ms with no further Wake::App: promotes and runs catch-up covered_wake.
+    let t_stall = t0 + WEB_RAF_STALL;
+    assert!(check_web_raf_stall(&mut raf, false, false, t_stall));
+    assert_eq!(raf.phase, WebRafPhase::Stalled { dirty: true });
+    let dirty = rt.with_scoped_driver(|core, drv| core.covered_wake(drv));
+    assert!(dirty);
+    assert_eq!(rt.state.received, vec![1, 2]);
+    assert_eq!(web_raf_watchdog_delay([(false, web_raf_stall_remaining(raf, false, false, t_stall))]), None);
 }

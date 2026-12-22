@@ -108,12 +108,7 @@ impl IslandManager {
             if let Some(r) = &mut *slot.running.borrow_mut() {
                 let now = crate::time::turn_now();
                 let hidden = !slot.shared.is_visible();
-                let stall = r.promote_raf_stall_if_due(hidden, &slot.window, now);
-                if stall.should_end {
-                    to_unmount.push(slot.id);
-                    continue;
-                }
-                let mut pending_stall_catch_up = stall.entered;
+                let mut pending_stall_catch_up = r.promote_raf_stall_if_due(hidden, now);
                 if r.app.rt().text.families_behind() {
                     r.frame_touch.mark_full();
                     slot.window.request_redraw();
@@ -352,9 +347,8 @@ impl IslandManager {
                 if r.app.sync_shared_state() {
                     let (hidden, now) = (!slot.shared.is_visible(), crate::time::turn_now());
                     r.frame_touch.mark_full();
-                    if r.promote_raf_stall_if_due(hidden, &slot.window, now).should_end {
-                        to_unmount.push(slot.id);
-                    } else if web_math::raf_wake::web_canvas_wake_covered(r.raf_wake, hidden, r.suspended) {
+                    let _ = r.promote_raf_stall_if_due(hidden, now);
+                    if web_math::raf_wake::web_canvas_wake_covered(r.raf_wake, hidden, r.suspended) {
                         if r.app.covered_wake() || r.app.rt().needs_commit() {
                             r.note_covered_dirty();
                         }
@@ -379,6 +373,11 @@ impl IslandManager {
     pub(in crate::platform::web) fn check_raf_stalls(&mut self, now: crate::time::Instant) {
         let mut to_unmount = Vec::new();
         for slot in &self.slots {
+            let quitting = slot.control.unmount_requested()
+                || (slot.independent_quit_unmounts && slot.shared.quitting.load(Ordering::Acquire));
+            if quitting {
+                continue;
+            }
             if let Ok(mut running) = slot.running.try_borrow_mut()
                 && let Some(r) = &mut *running
                 && r.check_and_catch_up_raf_stall(!slot.shared.is_visible(), &slot.window, now)
@@ -391,15 +390,15 @@ impl IslandManager {
         }
     }
 
-    /// Earliest remaining stall wait across mounted visible, non-suspended `Armed` islands.
+    /// Earliest remaining stall wait across mounted active, visible, non-suspended `Armed` islands.
     pub(in crate::platform::web) fn earliest_raf_stall_remaining(
         &self,
         now: crate::time::Instant,
     ) -> Option<std::time::Duration> {
-        self.slots
-            .iter()
-            .filter_map(|slot| {
-                let running = slot.running.try_borrow().ok()?;
+        web_math::raf_wake::web_raf_watchdog_delay(self.slots.iter().map(|slot| {
+            let quitting = slot.control.unmount_requested()
+                || (slot.independent_quit_unmounts && slot.shared.quitting.load(Ordering::Acquire));
+            let rem = slot.running.try_borrow().ok().and_then(|running| {
                 let r = running.as_ref()?;
                 web_math::raf_wake::web_raf_stall_remaining(
                     r.raf_wake,
@@ -407,7 +406,8 @@ impl IslandManager {
                     r.suspended,
                     now,
                 )
-            })
-            .min()
+            });
+            (quitting, rem)
+        }))
     }
 }

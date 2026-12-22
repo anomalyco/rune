@@ -657,13 +657,9 @@ impl IslandManager {
                 continue;
             }
             let hidden = !slot.shared.is_visible();
-            let stall = r.promote_raf_stall_if_due(hidden, &slot.window, now);
-            if stall.should_end {
-                to_unmount.push(slot.id);
-                continue;
-            }
+            let entered_stall = r.promote_raf_stall_if_due(hidden, now);
             if web_math::raf_wake::web_timer_wake_covered(r.raf_wake, hidden, r.suspended) {
-                let end = if stall.entered {
+                let end = if entered_stall {
                     r.run_stalled_catch_up_wake(&slot.window, now)
                 } else {
                     r.handle_covered_timer_wake(&slot.window, now)
