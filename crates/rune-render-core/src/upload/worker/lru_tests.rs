@@ -92,6 +92,9 @@ fn make_registered_worker(
             queue: UploadJobQueue::default(),
             gpu: None,
             lru: VecDeque::new(),
+            touched_scratch: Vec::new(),
+            lru_sorted: true,
+            lru_front_gen: 0,
             resident_bytes: 0,
             max_entries,
             max_bytes,
@@ -111,12 +114,12 @@ fn worker_stats(worker: &ImageUploadWorker) -> (u64, usize) {
     (st.resident_bytes, st.lru.len())
 }
 
-struct TestFixture {
-    device_key: u64,
+pub(super) struct TestFixture {
+    pub(super) device_key: u64,
     alive: Arc<AtomicBool>,
-    images: Vec<Image>,
-    slots: Vec<Arc<GpuResidentSlot>>,
-    worker: Arc<ImageUploadWorker>,
+    pub(super) images: Vec<Image>,
+    pub(super) slots: Vec<Arc<GpuResidentSlot>>,
+    pub(super) worker: Arc<ImageUploadWorker>,
     _guard: WorkerGuard,
     #[cfg(feature = "test-hooks")]
     _scope: rune_image::GpuBudgetTestScopeGuard,
@@ -124,7 +127,7 @@ struct TestFixture {
 }
 
 impl TestFixture {
-    fn new(device_key: u64, count: usize, max_entries: usize, max_bytes: u64) -> Self {
+    pub(super) fn new(device_key: u64, count: usize, max_entries: usize, max_bytes: u64) -> Self {
         let _budget_lock = crate::upload::images::tests::BUDGET_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
@@ -190,7 +193,7 @@ impl TestFixture {
         }
     }
 
-    fn resident_bytes_and_len(&self) -> (u64, usize) {
+    pub(super) fn resident_bytes_and_len(&self) -> (u64, usize) {
         worker_stats(&self.worker)
     }
 }
@@ -253,9 +256,9 @@ fn pop_over_budget_evicts_only_unpinned_in_true_last_used_lru_order() {
     fx.slots[0].pin_for_device(fx.device_key);
     {
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[0]), bytes: 40, last_used: t0 });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[1]), bytes: 40, last_used: t0 + Duration::from_secs(1) });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[2]), bytes: 40, last_used: t0 + Duration::from_secs(2) });
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[0]), 40, t0));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[1]), 40, t0 + Duration::from_secs(1)));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[2]), 40, t0 + Duration::from_secs(2)));
         st.resident_bytes = 120;
     }
     let mut active = rune_core::HashSet::default();
@@ -278,9 +281,9 @@ fn on_slots_unpinned_refreshes_recency_and_trims_excess_immediately() {
     fx.slots[2].pin_for_device(fx.device_key);
     {
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[0]), bytes: 50, last_used: t0 });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[1]), bytes: 50, last_used: t0 });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[2]), bytes: 50, last_used: t0 });
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[0]), 50, t0));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[1]), 50, t0));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[2]), 50, t0));
         st.resident_bytes = 150;
     }
 
@@ -382,16 +385,16 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
     let t0 = rune_core::time::now();
     {
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[0]), bytes: 50, last_used: t0 });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[1]), bytes: 50, last_used: t0 + Duration::from_secs(1) });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[2]), bytes: 50, last_used: t0 + Duration::from_secs(2) });
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[0]), 50, t0));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[1]), 50, t0 + Duration::from_secs(1)));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[2]), 50, t0 + Duration::from_secs(2)));
         st.resident_bytes = 150;
     }
 
     // Pop oldest unpinned candidate (slot 0) and drop worker mutex before pinning on the UI side.
     let PopCandidate::Ready(rec0, arc0) = ({
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_next_over_budget_locked(&mut st, None, &SkipSet::default())
+        pop_next_over_budget_locked(&mut st, None, &SkipSet::default(), &mut 0)
     }) else {
         panic!("expected candidate");
     };
@@ -414,7 +417,8 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
     {
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
         st.max_bytes = 200;
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[1]), bytes: 50, last_used: t0 });
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[1]), 50, t0));
+        st.lru_sorted = false;
         st.resident_bytes = 150;
         st.max_bytes = 100;
     }
@@ -422,7 +426,7 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
     skip.push(Arc::clone(&fx.slots[0]));
     let PopCandidate::Ready(rec2, arc2) = ({
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_next_over_budget_locked(&mut st, None, &skip)
+        pop_next_over_budget_locked(&mut st, None, &skip, &mut 0)
     }) else {
         panic!("expected candidate 2");
     };
@@ -443,9 +447,9 @@ fn lost_unpin_before_eviction_restore_is_rechecked_and_evicted() {
     fx.slots[2].pin_for_device(fx.device_key);
     {
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[0]), bytes: 50, last_used: t0 });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[1]), bytes: 50, last_used: t0 + Duration::from_secs(1) });
-        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[2]), bytes: 50, last_used: t0 + Duration::from_secs(2) });
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[0]), 50, t0));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[1]), 50, t0 + Duration::from_secs(1)));
+        st.lru.push_back(ResidentRecord::new(Arc::downgrade(&fx.slots[2]), 50, t0 + Duration::from_secs(2)));
         st.resident_bytes = 150;
     }
 
@@ -453,7 +457,7 @@ fn lost_unpin_before_eviction_restore_is_rechecked_and_evicted() {
     // rejected while slot 0 is still pinned.
     let PopCandidate::Ready(rec0, arc0) = ({
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_next_over_budget_locked(&mut st, None, &SkipSet::default())
+        pop_next_over_budget_locked(&mut st, None, &SkipSet::default(), &mut 0)
     }) else {
         panic!("expected candidate 0");
     };
