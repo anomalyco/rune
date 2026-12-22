@@ -42,7 +42,9 @@ pub(in crate::transform) fn contains_esm_keyword(source: &str) -> bool {
 ///
 /// Both 6-byte keywords share `b'p'` at byte index 2, so scanning `&bytes[2..len - 3]` inspects
 /// each byte at most once and rejects plain CommonJS files containing only `module.exports`,
-/// `exports.*`, `imported`, or `reexport` without entering `scan_js`.
+/// `exports.*`, `imported`, or `reexport` without entering `scan_js` (aligning them with other
+/// non-ESM `.js` files instead of triggering incidental Oxc ASI normalization on ambiguous
+/// `}` + `/.../` sequences; malformed `1import` is also skipped for the VM parser to reject).
 pub(super) fn has_standalone_esm_keyword(source: &str) -> bool {
     let bytes = source.as_bytes();
     let len = bytes.len();
@@ -493,9 +495,7 @@ fn skip_regex_literal(source: &str, start: usize) -> Option<usize> {
                 |c| c == b'/' || c == b'[' || c == b'\\' || is_line_break_candidate(c),
             )
         };
-        let Some(rel) = found else {
-            return None;
-        };
+        let rel = found?;
         i += rel;
         let c = b[i];
         if c == b'\\' {

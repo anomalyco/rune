@@ -215,6 +215,20 @@ fn prefilter_rejects_commonjs_and_adjacent_identifier_forms() {
     let mixed = "module.exports = {};\nexport default 1;";
     assert!(has_standalone_esm_keyword(mixed));
     assert!(contains_esm_keyword(mixed));
+
+    // Aligns `module.exports` with other non-ESM `.js` files: neither enters Oxc for incidental
+    // ASI semicolon insertion after `return` when an ambiguous `}` + `/re/` is present.
+    for src in [
+        "const x = 1; function f(){return\n(1)} /re/;",
+        "module.exports = 1; function f(){return\n(1)} /re/;",
+    ] {
+        assert!(!has_standalone_esm_keyword(src), "src={src:?}");
+        assert!(!contains_esm_keyword(src), "src={src:?}");
+        assert_borrowed_js(src);
+    }
+    // Malformed numeric-prefixed keyword is rejected as non-standalone; VM rejects it later.
+    assert!(!has_standalone_esm_keyword("1import"));
+    assert!(!contains_esm_keyword("1import"));
 }
 
 #[test]
