@@ -32,9 +32,11 @@ pub(super) fn waiting_bytes(waiting: &[(MathSrcKey, u64)]) -> usize {
 /// Inserts sorted, deduplicated `incoming` entries into sorted, deduplicated `dst` without
 /// re-sorting `dst`, retaining the earliest seen finish count per key and switching to
 /// conservative `overflow_gen` invalidation if the per-row entry or source-byte cap is exceeded.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn merge_waiting(
     dst: &mut PendingMath,
     dst_bytes: &mut usize,
+    waiting_gen: &mut Option<u64>,
     overflow_gen: &mut Option<u64>,
     incoming: PendingMath,
     start_gen: u64,
@@ -43,6 +45,11 @@ pub(super) fn merge_waiting(
         *since = (*since).min(start_gen);
         return;
     }
+    if incoming.is_empty() {
+        return;
+    }
+    let earliest = waiting_gen.map_or(start_gen, |g| g.min(start_gen));
+    *waiting_gen = Some(earliest);
     if dst.is_empty() {
         let total = incoming.iter().fold(0usize, |acc, (k, _)| acc.saturating_add(k.src.len()));
         if incoming.len() <= MAX_WAITING_PER_ROW && total <= MAX_WAITING_BYTES_PER_ROW {
@@ -65,7 +72,7 @@ pub(super) fn merge_waiting(
                 let idx = lo + rel;
                 let next_bytes = dst_bytes.saturating_add(src_key.src.len());
                 if dst.len() >= MAX_WAITING_PER_ROW || next_bytes > MAX_WAITING_BYTES_PER_ROW {
-                    *overflow_gen = Some(start_gen);
+                    *overflow_gen = Some(earliest);
                     return;
                 }
                 dst.insert(idx, (src_key, seen));
@@ -142,10 +149,11 @@ fn finish_scope(guard: CollectGuard) -> PendingMath {
 
 pub(super) fn collect<R>(key: &str, f: impl FnOnce() -> R) -> R {
     let runtime_id = rune::current_runtime_id();
+    let start_gen = GENERATION.load(Ordering::Acquire);
     let guard = CollectGuard::push(Rc::from(key));
     let out = f();
     let waiting = finish_scope(guard);
-    rows_slot().borrow_mut().set_waiting(runtime_id, key, waiting);
+    rows_slot().borrow_mut().set_waiting_at(runtime_id, key, waiting, start_gen);
     out
 }
 

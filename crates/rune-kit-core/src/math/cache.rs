@@ -733,6 +733,7 @@ impl Finished {
 struct Row {
     waiting: Vec<(MathSrcKey, u64)>,
     waiting_bytes: usize,
+    waiting_gen: Option<u64>,
     overflow_gen: Option<u64>,
     version: u64,
     slot: u32,
@@ -760,11 +761,16 @@ impl Rows {
         Rows { rows: FxHashMap::default(), order: Lru::new(), count: 0, max: max.max(1) }
     }
 
-    /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.
+    #[cfg(test)]
     pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>) {
-        let waiting_bytes = super::collect::waiting_bytes(&waiting);
+        self.set_waiting_at(runtime_id, key, waiting, 0);
+    }
+
+    /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered (sampled at `start_gen`).
+    pub(super) fn set_waiting_at(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>, start_gen: u64) {
+        let (waiting_bytes, waiting_gen) = (super::collect::waiting_bytes(&waiting), (!waiting.is_empty()).then_some(start_gen));
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
-            (row.waiting, row.waiting_bytes, row.overflow_gen) = (waiting, waiting_bytes, None);
+            (row.waiting, row.waiting_bytes, row.waiting_gen, row.overflow_gen) = (waiting, waiting_bytes, waiting_gen, None);
             self.order.touch(row.slot);
             return;
         }
@@ -781,15 +787,15 @@ impl Rows {
         }
         let key: Rc<str> = Rc::from(key);
         let slot = self.order.push((runtime_id, key.clone()));
-        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, waiting_bytes, overflow_gen: None, version: 0, slot });
+        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, waiting_bytes, waiting_gen, overflow_gen: None, version: 0, slot });
         self.count += 1;
     }
 
     /// Merges sorted, deduplicated `waiting` sources into row `(runtime_id, key)` under the per-row cap.
     pub(super) fn extend_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>, start_gen: u64) {
-        if !self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key)) { self.set_waiting(runtime_id, key, Vec::new()); }
+        if !self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key)) { self.set_waiting_at(runtime_id, key, Vec::new(), start_gen); }
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
-            super::collect::merge_waiting(&mut row.waiting, &mut row.waiting_bytes, &mut row.overflow_gen, waiting, start_gen);
+            super::collect::merge_waiting(&mut row.waiting, &mut row.waiting_bytes, &mut row.waiting_gen, &mut row.overflow_gen, waiting, start_gen);
             self.order.touch(row.slot);
         }
     }

@@ -543,3 +543,36 @@ fn extend_waiting_caps_per_row_entries_and_bytes_and_invalidates_conservatively(
     assert!(rows.waiting_len(1, "bytes") < 5);
     assert_eq!(rows.version_with_gen(1, "bytes", 31, |_| false), 1);
 }
+
+#[test]
+fn overflow_transition_preserves_earliest_pending_generation() {
+    use super::collect::MAX_WAITING_PER_ROW;
+
+    let mut rows = Rows::with_limit(8);
+    let fill = |prefix: &str, count: usize| -> Vec<_> {
+        (0..count).map(|i| (src_key(&format!("{prefix}{i:04}"), false), 0)).collect()
+    };
+
+    // 1. Sibling 1 records A at gen=10, A finishes (gen=11), sibling 2 overflows at start_gen=11:
+    //    version_with_gen must advance immediately at gen=11 without waiting for gen=12.
+    rows.set_waiting_at(1, "sib", Vec::new(), 10);
+    rows.extend_waiting(1, "sib", vec![(src_key("a_first", false), 0)], 10);
+    rows.extend_waiting(1, "sib", fill("s", MAX_WAITING_PER_ROW), 11);
+    assert!(rows.is_overflowed(1, "sib"));
+    assert_eq!(rows.waiting_len(1, "sib"), MAX_WAITING_PER_ROW);
+    assert_eq!(rows.version_with_gen(1, "sib", 11, |_| false), 1);
+    assert_eq!(rows.version_with_gen(1, "sib", 11, |_| false), 1);
+
+    // 2. Eager collect records E at gen=9, E finishes (gen=10), deferred sibling overflows at gen=10.
+    rows.set_waiting_at(1, "eager", vec![(src_key("e_first", false), 0)], 9);
+    rows.extend_waiting(1, "eager", fill("e", MAX_WAITING_PER_ROW), 10);
+    assert!(rows.is_overflowed(1, "eager"));
+    assert_eq!(rows.version_with_gen(1, "eager", 10, |_| false), 1);
+
+    // 3. An empty eager collect at gen=9 does not pin waiting_gen when overflow happens at gen=100.
+    rows.set_waiting_at(1, "fresh", Vec::new(), 9);
+    rows.extend_waiting(1, "fresh", fill("f", MAX_WAITING_PER_ROW + 1), 100);
+    assert!(rows.is_overflowed(1, "fresh"));
+    assert_eq!(rows.version_with_gen(1, "fresh", 100, |_| false), 0);
+    assert_eq!(rows.version_with_gen(1, "fresh", 101, |_| false), 1);
+}
