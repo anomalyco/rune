@@ -1,6 +1,7 @@
 //! Places anchored overlays during layout and constrains them to their boundary.
 
 #[doc(hidden)] pub mod deferred;
+#[doc(hidden)] pub mod incremental;
 #[doc(hidden)] pub use deferred::PlaceScratch;
 
 use super::{
@@ -106,7 +107,7 @@ pub(super) fn next_preorder_within(nodes: &[Node], topo: &[types::SlotTopo], roo
 }
 
 #[inline(always)]
-fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool {
+pub(crate) fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool {
     if n.deferred_offscreen() { return true; }
     let Some(tn) = n.cold.text_ref() else { return true };
     let spec = &tn.spec;
@@ -477,9 +478,17 @@ impl Measurement<'_> {
         self.tree.ensure_origins();
         scratch.clear();
         let Some(root) = self.tree.root_slot().filter(|&r| self.tree.is_present(r)) else {
+            if self.committing { incremental::invalidate_place_clean_stamp(&self.tree); }
             return PlaceSummary { has_above_fit: false, has_span_y: false, above_count: 0, clean_text_spans: Vec::new() };
         };
         let boxes_clean = allow_skip && boxes_clean_since_apply(taffy);
+        if boxes_clean && let Some((te, sb)) = text_check {
+            if let Some(summary) = incremental::try_place_incremental(self, taffy, root, cap, prev_origins_len, te, sb, scratch) {
+                return summary;
+            }
+            scratch.clear();
+        }
+        if self.committing { incremental::invalidate_place_clean_stamp(&self.tree); }
         let any_written = !boxes_clean || taffy.has_any_box_written();
         let words = cap.div_ceil(64);
         let track_visited = !self.no_above_or_span_y && cap > 0;
@@ -498,9 +507,22 @@ impl Measurement<'_> {
         } else {
             prev_origins_len
         };
+        let mut can_stamp = allow_skip
+            && self.committing
+            && matches!(self.tree, crate::runtime::commit::measurement::MeasureTree::Borrowed(_))
+            && !self.tree.has_exiting()
+            && self.tree.present_count() == self.tree.live_len()
+            && self.tree.local_overrides.is_empty()
+            && self.tree.hidden_boxes.is_empty()
+            && self.reflow_widths.is_none_or(|rw| rw.is_empty())
+            && cap < (usize::MAX >> 1) && cap <= (u32::MAX as usize);
+        let mut visited_count = 0usize;
+        #[cfg(any(test, feature = "test-helpers"))]
+        let mut total_deferred = 0u64;
         let (mut unplaced_root, mut unplaced_exit): (Option<usize>, Option<usize>) = (None, None);
         let mut cur = Some(root);
         while let Some(i) = cur {
+            visited_count += 1;
             if unplaced_root.is_some() && Some(i) == unplaced_exit {
                 (unplaced_root, unplaced_exit) = (None, None);
             }
@@ -512,8 +534,12 @@ impl Measurement<'_> {
             if allow_skip && parent_clean && !is_dirty && had_origin && unplaced_root.is_none()
                 && self.try_skip_clean_slot(taffy, i, parent, boxes_clean, any_written, text_check, scratch.span_y.is_empty(), &mut scratch.clean_text_spans, &mut clean_sorted)
             {
+                if can_stamp { can_stamp = incremental::node_stamp_eligible(&self.tree, i, parent); }
                 #[cfg(any(test, feature = "test-helpers"))]
-                if self.tree.node(i).deferred_offscreen() { deferred_fast_copies = deferred_fast_copies.wrapping_add(1); }
+                if self.tree.node(i).deferred_offscreen() {
+                    deferred_fast_copies = deferred_fast_copies.wrapping_add(1);
+                    total_deferred = total_deferred.wrapping_add(1);
+                }
                 bit_set(&mut scratch.parent_clean, i);
                 if track_visited { bit_set(&mut scratch.visited, i); }
                 cur = next_i;
@@ -541,6 +567,9 @@ impl Measurement<'_> {
                 if allow_skip && scratch.span_y.is_empty() && unplaced_root.is_none() && !is_dirty && !has_above_here {
                     deferred::push_clean_text_slot(&mut scratch.clean_text_spans, &mut clean_sorted, i);
                 }
+                if can_stamp { can_stamp = incremental::node_stamp_eligible(&self.tree, i, parent); }
+                #[cfg(any(test, feature = "test-helpers"))]
+                { total_deferred = total_deferred.wrapping_add(1); }
                 if track_visited { bit_set(&mut scratch.visited, i); }
                 cur = next_i;
                 continue;
@@ -633,6 +662,10 @@ impl Measurement<'_> {
                     deferred::push_clean_text_slot(&mut scratch.clean_text_spans, &mut clean_sorted, i);
                 }
             }
+            if can_stamp {
+                can_stamp = !has_above && !has_span_y_here && !has_inline && !deferred_anchor
+                    && incremental::node_stamp_eligible(&self.tree, i, parent);
+            }
             if has_span_y_here { scratch.span_y.push(i); }
             if track_visited { bit_set(&mut scratch.visited, i); }
             cur = next_i;
@@ -653,6 +686,19 @@ impl Measurement<'_> {
             if above_count > 0 && !scratch.moved_roots.is_empty() {
                 self.re_resolve_moved_overlays_with(taffy, &scratch.moved_roots, &mut scratch.skip_node_undo);
             }
+        }
+        if can_stamp
+            && let Some((te, sb)) = text_check
+            && above_count == 0
+            && !has_above_fit
+            && !has_span_y
+            && visited_count == self.tree.present_count()
+            && self.tree.local_overrides.is_empty()
+        {
+            incremental::record_pending_stamp(
+                self, root, te, sb,
+                #[cfg(any(test, feature = "test-helpers"))] total_deferred,
+            );
         }
         PlaceSummary { has_above_fit, has_span_y, above_count, clean_text_spans: std::mem::take(&mut scratch.clean_text_spans) }
     }
@@ -682,6 +728,7 @@ impl Measurement<'_> {
                 fit_roots.push(fit_idx);
             }
         }
+        if self.committing { incremental::invalidate_place_clean_stamp(&self.tree); }
         self.tree.node_index.clear_solve_meta();
         let mut skip_node_undo = Vec::new();
         deferred::populate_skip_node_undo(&mut skip_node_undo, &self.undo, &self.delta);

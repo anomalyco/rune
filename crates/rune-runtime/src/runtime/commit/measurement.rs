@@ -489,6 +489,7 @@ impl CommitState {
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
+        anchor::layout::incremental::invalidate_place_clean_stamp(tree);
         if measured.owns_layout {
             match measured.commit_phase {
                 LayoutCommitPhase::Full => measured.layout.abort_full_commit(),

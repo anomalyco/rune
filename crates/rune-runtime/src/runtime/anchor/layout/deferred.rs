@@ -143,8 +143,19 @@ rune_core::tls::thread_local! {
     static PLACE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-fn trim_place_scratch() { place_pool().trim(); }
-fn release_place_scratch() { place_pool().release(); }
+fn trim_place_scratch() {
+    place_pool().trim();
+    super::incremental::clear_place_clean_cache();
+}
+fn release_place_scratch() {
+    place_pool().release();
+    super::incremental::clear_place_clean_cache();
+}
+
+#[inline(always)]
+pub(super) fn ensure_place_hooks() {
+    place_pool().ensure_hooks();
+}
 
 #[inline(always)]
 fn place_pool() -> PooledScratchPool<PlaceScratch> {

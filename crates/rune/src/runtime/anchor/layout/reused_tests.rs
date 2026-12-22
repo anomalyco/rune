@@ -498,3 +498,205 @@ fn deferred_anchor_isolation_reused_span_chain_and_live_check_parity() {
     }
     *m.layout = taffy;
 }
+
+#[test]
+fn incremental_place_hits_on_rebuild_and_leaf_shift_and_falls_back_cleanly() {
+    use super::incremental;
+    use crate::Color;
+    use crate::el::Direction;
+
+    struct State {
+        tick: u32,
+        grow_header: bool,
+        wide_meta: bool,
+        with_above: bool,
+        with_span_y: bool,
+        rtl: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let hi = Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 };
+        let lo = Color { r: 0.05, g: 0.05, b: 0.05, a: 1.0 };
+        let mut root = col()
+            .key("root")
+            .size(400.0, 400.0)
+            .gap(4.0)
+            .child(el().key("hdr").size(200.0, if s.grow_header { 48.0 } else { 20.0 }));
+        let mut list = col().key("list").w_full().gap(2.0);
+        for i in 0..8usize {
+            let active = (s.tick as usize) % 8 == i;
+            let meta = if s.wide_meta && i == 0 { "wider-meta-text-9999" } else { "m" };
+            let mut r = row()
+                .key(format!("r{i}"))
+                .w_full()
+                .h(24.0)
+                .fill(if active { hi } else { lo })
+                .child(text(format!("item-{i}")).grow(1.0).truncate())
+                .child(text(meta));
+            if s.rtl && i == 1 {
+                r = r.dir(Direction::Rtl);
+            }
+            list = list.child(r);
+        }
+        root = root.child(list);
+        if s.with_above {
+            root = root.child(el().key("pop").size(40.0, 16.0).anchored("hdr", Side::Bottom, Align::Start, 4.0));
+        }
+        if s.with_span_y {
+            root = root.child(el().key("bar").w(4.0).span_y_of("list"));
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { tick: 0, grow_header: false, wide_meta: false, with_above: false, with_span_y: false, rtl: false },
+        view,
+        (400.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+
+    // 1. Fill-only rebuild hits the incremental path and matches full place.
+    incremental::reset_place_incremental_hits();
+    rt.update(|s, _| s.tick = 1);
+    rt.frame(1.0 / 60.0);
+    assert!(incremental::place_incremental_hits() >= 1, "fill-only rebuild should hit incremental place");
+
+    // 2. Leaf text width change shifts leaf origin without shifting any parent: stays incremental.
+    let before = incremental::place_incremental_hits();
+    rt.update(|s, _| s.wide_meta = true);
+    rt.frame(2.0 / 60.0);
+    assert!(incremental::place_incremental_hits() > before, "leaf-only origin shift should stay incremental");
+
+    // 3. Non-leaf height change shifts downstream siblings + clean children: falls back & propagates.
+    let r2_y_before = rt.node_target(find_key(&rt.core().tree, "r2"))[1];
+    let r2_child = rt.core().tree.first_present_child(find_key(&rt.core().tree, "r2")).unwrap();
+    let child_y_before = rt.core().tree.root_origins[r2_child][1];
+    rt.update(|s, _| s.grow_header = true);
+    rt.frame(3.0 / 60.0);
+    let dy = rt.node_target(find_key(&rt.core().tree, "r2"))[1] - r2_y_before;
+    assert!((dy - 28.0).abs() < 0.01, "expected sibling shift of 28.0, got {dy}");
+    assert!((rt.core().tree.root_origins[r2_child][1] - child_y_before - 28.0).abs() < 0.01);
+
+    // 4. `discard_measured` invalidates the stamp cleanly and preserves exact rollback + next frame.
+    let before_origins: Vec<[u32; 2]> = rt.core().tree.root_origins.iter().map(|p| p.map(f32::to_bits)).collect();
+    rt.update(|s, _| s.tick = 2);
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    rt.core_mut().discard_measured(measured);
+    assert_eq!(
+        rt.core().tree.root_origins.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>(),
+        before_origins,
+    );
+    incremental::reset_place_incremental_hits();
+    rt.frame(4.0 / 60.0);
+    assert_eq!(incremental::place_incremental_hits(), 0, "discard_measured must invalidate incremental stamp");
+
+    // 5. `above`, `span_y_of`, and `Direction::Rtl` fail closed to the full walk.
+    for (label, apply_flag) in [
+        ("above", (|s: &mut State| s.with_above = true) as fn(&mut State)),
+        ("span_y", |s: &mut State| s.with_span_y = true),
+        ("rtl", |s: &mut State| s.rtl = true),
+    ] {
+        rt.update(|s, _| {
+            s.with_above = false;
+            s.with_span_y = false;
+            s.rtl = false;
+            apply_flag(s);
+            s.tick += 1;
+        });
+        rt.frame(5.0 / 60.0);
+        incremental::reset_place_incremental_hits();
+        rt.update(|s, _| s.tick += 1);
+        rt.frame(6.0 / 60.0);
+        assert_eq!(incremental::place_incremental_hits(), 0, "{label} must stay on full place walk");
+    }
+}
+
+#[test]
+fn incremental_place_hits_on_deferred_offscreen_list_rebuild() {
+    use super::incremental;
+    use crate::Color;
+
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let hi = Color { r: 0.2, g: 0.4, b: 0.8, a: 1.0 };
+        let lo = Color { r: 0.03, g: 0.03, b: 0.03, a: 1.0 };
+        col().key("root").w_full().h_full().child(
+            col().key("vp").w_full().grow(1.0).min_h(0.0).scroll(ScrollSpec::default()).child(
+                col().key("list").w_full().children((0..96u32).map(|i| {
+                    row()
+                        .key(format!("r{i}"))
+                        .w_full()
+                        .h(32.0)
+                        .fill(if i == *tick % 96 { hi } else { lo })
+                        .child(text(format!("row-{i:02}")).grow(1.0).truncate())
+                        .child(text(format!("slot-{i} #{tick}")))
+                })),
+            ),
+        )
+    }
+
+    let mut culled = Runtime::new(0u32, view, (600.0, 240.0), Env::new(true, 1.0));
+    let mut unculled = Runtime::new(0u32, view, (600.0, 240.0), Env::new(true, 1.0));
+    unculled.core_mut().commit.eager_scroll_cull.disable_for_test = true;
+    culled.frame(0.0);
+    unculled.frame(0.0);
+    assert!(culled.core().tree.iter_present_nodes().any(|n| n.deferred_offscreen()));
+
+    let mut culled_hits = 0u64;
+    for step in 1u32..=3 {
+        culled.update(|t, _| *t = step);
+        unculled.update(|t, _| *t = step);
+        incremental::reset_place_incremental_hits();
+        culled.frame(f64::from(step) / 60.0);
+        culled_hits += incremental::place_incremental_hits();
+        unculled.frame(f64::from(step) / 60.0);
+    }
+    assert_eq!(culled_hits, 3, "each deferred eager list rebuild must hit incremental place");
+    for ((ci, cn), (ui, un)) in culled.core().tree.walk_nodes().zip(unculled.core().tree.walk_nodes()) {
+        if !cn.deferred_offscreen() {
+            assert_eq!(culled.node_target(ci).map(f32::to_bits), unculled.node_target(ui).map(f32::to_bits));
+            assert_eq!(cn.geom_flags, un.geom_flags);
+        }
+    }
+}
+
+#[test]
+fn finalize_dirty_epochs_clean_scales_past_quadratic_cap() {
+    use crate::Color;
+
+    fn view(tick: &u32, _: &mut Cx<u32>) -> El {
+        let a = Color { r: 0.1, g: 0.2, b: 0.3, a: 1.0 };
+        let b = Color { r: 0.4, g: 0.5, b: 0.6, a: 1.0 };
+        col().key("root").size(400.0, 400.0).children((0..64u32).map(|i| {
+            let flip = i < 48 && (*tick & 1) == 1;
+            el().key(format!("n{i}")).size(20.0, 4.0).fill(if flip { b } else { a })
+        }))
+    }
+
+    let mut rt = Runtime::new(0u32, view, (400.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert!(rt.core().paint.dirty_epochs_clean);
+    // 48 updated nodes -> 48 * 48 = 2304 > 1024; `dirty_epochs_clean` must stay true.
+    rt.update(|t, _| *t = 1);
+    let tx = rt.transaction();
+    let measured = rt.measure(&tx);
+    assert!(measured.delta.updated.len() >= 48);
+    assert!(measured.undo.updated_nodes.len() >= 48);
+    rt.apply(measured, &tx);
+    assert!(rt.core().paint.dirty_epochs_clean, "dirty_epochs_clean must stay true above 32 updated nodes");
+
+    // An untracked epoch bump recorded in `undo.updated_nodes` (absent from `delta.updated`)
+    // must still clear `dirty_epochs_clean` on the `O(U + D)` path.
+    rt.frame(1.0 / 60.0);
+    assert!(rt.core().paint.dirty_epochs_clean);
+    let clean_slot = find_key(&rt.core().tree, "n60");
+    rt.update(|t, _| *t = 2);
+    let tx2 = rt.transaction();
+    let mut measured2 = rt.measure(&tx2);
+    assert!(!measured2.delta.updated.contains(&clean_slot));
+    let mut stale = rt.core().tree.node(clean_slot).clone();
+    stale.epoch = stale.epoch.wrapping_add(1);
+    measured2.undo.updated_nodes.push((clean_slot, stale));
+    rt.apply(measured2, &tx2);
+    assert!(!rt.core().paint.dirty_epochs_clean, "untracked epoch drift must clear dirty_epochs_clean");
+}

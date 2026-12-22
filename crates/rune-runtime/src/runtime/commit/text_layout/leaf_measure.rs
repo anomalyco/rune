@@ -221,6 +221,7 @@ impl NodesRef<'_> {
         }
         n.set_text_layout(None);
         n.set_elided(None);
+        crate::runtime::anchor::layout::incremental::note_measure_dropped_text(i);
         true
     }
 }
