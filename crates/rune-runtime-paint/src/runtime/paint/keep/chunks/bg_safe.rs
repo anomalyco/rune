@@ -211,6 +211,39 @@ fn is_scroll_bg_safe(instances: &[Instance], prefix: &[DrawChunk], nodes: &[Spat
     true
 }
 
+const _: () = assert!(MAX_SPATIAL_NODES <= 256);
+
+/// Maps each spatial slot `s` in `0..entries.len().min(MAX_SPATIAL_NODES)` to its owning root
+/// scrollport (`1 <= owner < entries.len()`, `is_scroll()`, `parent == 0`), or `0` when unowned
+/// (`512 B` stack, `0 B` heap).
+///
+/// `Scroll` entries inherit only through contiguous `Scroll` ancestors with `parent < s`
+/// (rejecting non-preorder/cyclic `parent >= s` as `0`, matching `SpatialTree::push_entry`'s
+/// pre-order invariant and `LoopSpatialPatch::finish`). `Sticky` and `RigidTranslate` entries
+/// belong solely to a direct root-scroll parent, never a nested scrollport or non-scroll node.
+pub(super) fn build_root_scroll_owners(entries: &[SpatialEntry]) -> [u16; MAX_SPATIAL_NODES] {
+    let mut owners = [0u16; MAX_SPATIAL_NODES];
+    let len = entries.len().min(MAX_SPATIAL_NODES);
+    for (s, entry) in entries[..len].iter().enumerate().skip(1) {
+        let p = usize::from(entry.parent);
+        if entry.is_scroll() {
+            if p == 0 {
+                owners[s] = s as u16;
+            } else if p < s && entries[p].is_scroll() {
+                owners[s] = owners[p];
+            }
+        } else if (entry.is_sticky() || entry.is_rigid_translate())
+            && p != 0
+            && p < len
+            && entries[p].is_scroll()
+            && entries[p].parent == 0
+        {
+            owners[s] = entry.parent;
+        }
+    }
+    owners
+}
+
 pub(super) fn compute_scroll_bg_safe_mask(instances: &[Instance], chunks: &[DrawChunk], entries: &[SpatialEntry], nodes: &[SpatialNode], vp: [f32; 4]) -> [u64; 4] {
     let mut mask = [0u64; 4];
     let Some(size) = vp_to_size(vp) else { return mask; };
@@ -223,24 +256,16 @@ pub(super) fn compute_scroll_bg_safe_mask(instances: &[Instance], chunks: &[Draw
         }
     }
     if remaining == 0 { return mask; }
+    let owners = build_root_scroll_owners(&entries[..len]);
     for (ci, ch) in chunks.iter().enumerate() {
         let csid = usize::from(ch.spatial_id);
-        if csid < len && first_own[csid] == usize::MAX { first_own[csid] = ci; remaining -= 1; }
-        if let Some(e) = entries.get(csid) {
-            if e.is_scroll() {
-                let mut anc = usize::from(e.parent);
-                while anc != 0 && anc < len && entries[anc].is_scroll() {
-                    if first_own[anc] == usize::MAX { first_own[anc] = ci; remaining -= 1; }
-                    let next = usize::from(entries[anc].parent);
-                    if next >= anc { break; }
-                    anc = next;
-                }
-            } else if e.is_sticky() || e.is_rigid_translate() {
-                let parent = usize::from(e.parent);
-                if parent < len && first_own[parent] == usize::MAX { first_own[parent] = ci; remaining -= 1; }
-            }
+        if csid >= len { continue; }
+        let owner = usize::from(owners[csid]);
+        if owner != 0 && first_own[owner] == usize::MAX {
+            first_own[owner] = ci;
+            remaining -= 1;
+            if remaining == 0 { break; }
         }
-        if remaining == 0 { break; }
     }
     for sid in 1..len {
         if !entries[sid].is_scroll() || entries[sid].parent != 0 { continue; }

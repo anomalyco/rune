@@ -450,6 +450,14 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         }
         k.cur_scene_stamps.clear();
         if !k.cur_virtual_origins.is_empty() {
+            if k.cur_virtual_origins.len() > 1 {
+                // `self.motion.stacks` is a `HashMap` (unique `NodeId` keys); sort ascending so
+                // `reconcile_virtual_origin_steps` can merge against `prev_virtual_origins` in
+                // `O(V_cur + V_prev)` with zero heap allocation.
+                rune_core::sort::small_sort_unstable_by(&mut k.cur_virtual_origins, |a, b| {
+                    a.0.0 < b.0.0
+                });
+            }
             reserve_twin_headroom(&mut k.cur_scene_stamps, n, 64);
             k.cur_scene_stamps.resize(n, SceneStamp::NONE);
         }
@@ -468,11 +476,24 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         if k.cur_virtual_origins.is_empty() || k.prev_virtual_origins.is_empty() || k.prev_scene_stamps.is_empty() {
             return;
         }
+        debug_assert!(k.cur_virtual_origins.is_sorted_by_key(|entry| entry.0.0));
+        debug_assert!(k.prev_virtual_origins.is_sorted_by_key(|entry| entry.0.0));
+        let mut prev_i = 0usize;
         for &(cid, cur_origin) in &k.cur_virtual_origins {
-            let Some(&(_, prev_origin)) = k.prev_virtual_origins.iter().find(|&&(id, _)| id == cid) else {
-                continue;
+            while prev_i < k.prev_virtual_origins.len()
+                && k.prev_virtual_origins[prev_i].0.0 < cid.0
+            {
+                prev_i += 1;
+            }
+            let Some(prev) = k.prev_virtual_origins.get(prev_i) else {
+                break;
             };
-            let delta_origin = cur_origin - prev_origin;
+            if prev.0 != cid {
+                continue;
+            }
+            // Keep `prev_i` pinned on the first matching `cid` so duplicate keys in stably sorted
+            // inputs preserve `Iterator::find`'s first-wins semantics.
+            let delta_origin = cur_origin - prev.1;
             if delta_origin == 0.0
                 || !delta_origin.is_finite()
                 || (delta_origin % span) != 0.0
@@ -493,23 +514,14 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
                 a.0 < b.0
             });
         }
+        let overlap = compute_stepped_overlaps(&self.tree, &k.stepped_virtual_origins);
         let store = self.scene.store();
-        let stepped_count = k.stepped_virtual_origins.len();
-        for s_idx in 0..stepped_count {
-            let (start_u, delta_origin) = k.stepped_virtual_origins[s_idx];
-            let list_idx = start_u as usize;
-            let overlaps = (0..stepped_count).any(|other| {
-                if other == s_idx {
-                    return false;
-                }
-                let other_idx = k.stepped_virtual_origins[other].0 as usize;
-                list_idx == other_idx
-                    || self.tree.contains_descendant(list_idx, other_idx)
-                    || self.tree.contains_descendant(other_idx, list_idx)
-            });
-            if overlaps {
+        for (s_idx, entry) in k.stepped_virtual_origins.iter().enumerate() {
+            if overlap.get(s_idx) {
                 continue;
             }
+            let list_idx = entry.0 as usize;
+            let delta_origin = entry.1;
             let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(&self.tree, list_idx);
             while let Some(j) = sub.next(&self.tree) {
                 if (k.scan_flags[j] & SCAN_MOVED) == 0 {
@@ -557,6 +569,96 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
     fn keep_swap(&mut self);
     fn prepare_virtual_origins(&mut self, n: usize);
     fn reconcile_virtual_origin_steps(&mut self, n: usize, same_topo: bool);
+}
+
+const INLINE_STEP_WORDS: usize = 4;
+
+/// Stack-first bitset marking overlapping entries in `PaintKeep::stepped_virtual_origins`
+/// (`<= 256` stepped lists in `32 B` on the stack, `0 B` heap; cold `Vec<u64>` above `256`).
+struct StepOverlap {
+    inline: [u64; INLINE_STEP_WORDS],
+    heap: Vec<u64>,
+}
+
+impl StepOverlap {
+    #[inline]
+    fn new(len: usize) -> Self {
+        let heap = if len > INLINE_STEP_WORDS * 64 {
+            Self::alloc_heap(len)
+        } else {
+            Vec::new()
+        };
+        Self { inline: [0; INLINE_STEP_WORDS], heap }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn alloc_heap(len: usize) -> Vec<u64> {
+        vec![0u64; len.div_ceil(64)]
+    }
+
+    #[inline(always)]
+    fn set(&mut self, idx: usize) {
+        let words: &mut [u64] = if self.heap.is_empty() { &mut self.inline } else { &mut self.heap };
+        words[idx / 64] |= 1u64 << (idx % 64);
+    }
+
+    #[inline(always)]
+    fn get(&self, idx: usize) -> bool {
+        let words: &[u64] = if self.heap.is_empty() { &self.inline } else { &self.heap };
+        (words[idx / 64] >> (idx % 64)) & 1 != 0
+    }
+}
+
+/// Marks every index in sorted `stepped` that shares a `list_idx` with a sibling entry or belongs
+/// to a live ancestor/descendant pair in `stepped` (handling recycled `parent > child` slots).
+///
+/// Bounds each parent walk by `tree.slot_cap()` to match `is_ancestor_or_eq`'s cycle guard.
+fn compute_stepped_overlaps(
+    tree: &crate::runtime::types::TreeState,
+    stepped: &[(u32, f64)],
+) -> StepOverlap {
+    let mut overlap = StepOverlap::new(stepped.len());
+    if stepped.len() <= 1 {
+        return overlap;
+    }
+    let slot_cap = tree.slot_cap();
+    for (s_idx, entry) in stepped.iter().enumerate() {
+        let start_u = entry.0;
+        if s_idx > 0 && stepped[s_idx - 1].0 == start_u {
+            overlap.set(s_idx - 1);
+            overlap.set(s_idx);
+            continue;
+        }
+        let list_idx = start_u as usize;
+        if !tree.is_alive(list_idx) {
+            continue;
+        }
+        let mut cur = list_idx;
+        for _ in 1..slot_cap {
+            let Some(parent) = tree.parent_of(cur) else {
+                break;
+            };
+            if parent >= slot_cap || parent == cur {
+                break;
+            }
+            cur = parent;
+            if cur == list_idx {
+                break;
+            }
+            if let Ok(anc_u) = u32::try_from(cur)
+                && tree.is_alive(cur)
+                && let Ok(anc_idx) = stepped.binary_search_by_key(&anc_u, |item| item.0)
+            {
+                overlap.set(s_idx);
+                overlap.set(anc_idx);
+                if anc_idx < s_idx {
+                    break;
+                }
+            }
+        }
+    }
+    overlap
 }
 
 #[inline]
