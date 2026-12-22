@@ -345,12 +345,20 @@ fn remove_job(jobs: &mut VecDeque<QueuedJob>, id: u64) -> Option<Job> {
     jobs.remove(idx).map(|entry| entry.job)
 }
 
-fn spawn_worker_thread(pool: PoolHandle) -> std::io::Result<()> {
+fn spawn_worker_thread_with(pool: PoolHandle, allow_replace: bool) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("rune-task".into())
         .stack_size(STACK)
-        .spawn(move || pool.worker())
+        .spawn(move || pool.worker(allow_replace))
         .map(drop)
+}
+
+fn spawn_worker_thread(pool: PoolHandle) -> std::io::Result<()> {
+    spawn_worker_thread_with(pool, true)
+}
+
+fn spawn_replacement_worker_thread(pool: PoolHandle) -> std::io::Result<()> {
+    spawn_worker_thread_with(pool, false)
 }
 
 /// Releases a reserved `State::spawning` slot if thread creation fails or unwinds before handing
@@ -392,7 +400,9 @@ impl Drop for SpawnReservation<'_> {
 
 enum WorkerRegistration {
     /// Reserved in `State::spawning`, not yet moved into `State::threads`.
-    Spawning,
+    /// `allow_replace` permits a single replacement attempt if startup unwinds with queued work
+    /// and no live workers, preventing an infinite respawn loop on persistent startup panics.
+    Spawning { allow_replace: bool },
     /// Active inside [`PoolHandle::worker`] and accounted for in `State::threads`.
     Running,
     /// Cleanly exited and already removed from `State::threads`.
@@ -400,8 +410,8 @@ enum WorkerRegistration {
 }
 
 /// Reconciles `spawning` or `threads` if a worker thread exits via an unexpected unwind (for
-/// example, a panicking `tidy` hook), spawning a replacement outside `state` if queued jobs would
-/// otherwise be left with zero live workers.
+/// example, a startup panic or panicking `tidy` hook), spawning a replacement outside `state` if
+/// queued jobs would otherwise be left with zero live workers.
 struct WorkerGuard {
     pool: PoolHandle,
     registration: WorkerRegistration,
@@ -411,10 +421,17 @@ impl Drop for WorkerGuard {
     fn drop(&mut self) {
         let spawn_replacement = match self.registration {
             WorkerRegistration::Exited => return,
-            WorkerRegistration::Spawning => {
+            WorkerRegistration::Spawning { allow_replace } => {
                 let mut s = self.pool.lock();
-                self.pool.release_spawning(&mut s);
-                false
+                if allow_replace && !s.jobs.is_empty() && s.threads == 0 {
+                    // Retain the reserved slot for one replacement worker without waking
+                    // `spawn_waiters` prematurely while that replacement is still in flight.
+                    s.spawning = s.spawning.max(1);
+                    true
+                } else {
+                    self.pool.release_spawning(&mut s);
+                    false
+                }
             }
             WorkerRegistration::Running => {
                 let mut s = self.pool.lock();
@@ -435,7 +452,7 @@ impl Drop for WorkerGuard {
 
 impl PoolHandle {
     fn spawn_reserved_detached(&self) {
-        self.spawn_reserved_detached_with(spawn_worker_thread);
+        self.spawn_reserved_detached_with(spawn_replacement_worker_thread);
     }
 
     fn spawn_reserved_detached_with(&self, spawn: impl FnOnce(PoolHandle) -> std::io::Result<()>) {
@@ -474,12 +491,11 @@ impl PoolHandle {
                 job: (name, work),
             });
             let notify = s.idle > 0;
-            // Skip spawning when idle workers already cover the queue, or when at least one live
-            // worker exists and idle plus in-flight spawns already cover it. When `threads == 0`,
-            // never rely on an unproven sibling spawn: if it fails, this caller must own its own
-            // rollback instead of stranding its job.
-            let covered = s.idle >= s.jobs.len()
-                || (s.threads > 0 && s.idle.saturating_add(s.spawning) >= s.jobs.len());
+            // Skip spawning only when already-idle workers cover the queued depth. Never count
+            // unconfirmed `spawning` slots as guaranteed capacity: if a live worker steals job A,
+            // submits dependent job B, and blocks on B while A's spawn is still in flight,
+            // skipping B's spawn would deadlock if A's spawn subsequently fails.
+            let covered = s.idle >= s.jobs.len();
             let spawn_handle = if covered {
                 None
             } else {
@@ -548,10 +564,14 @@ impl PoolHandle {
         }
     }
 
-    fn worker(self) {
+    fn worker(self, allow_replace: bool) {
+        self.worker_with_startup(allow_replace, || {});
+    }
+
+    fn worker_with_startup(self, allow_replace: bool, before_register: impl FnOnce()) {
         let mut guard = WorkerGuard {
             pool: self.clone(),
-            registration: WorkerRegistration::Spawning,
+            registration: WorkerRegistration::Spawning { allow_replace },
         };
         // Overflow threads above `keep` retire `linger` after their last task. Default-policy
         // kept threads stay warm past `linger` across bursts and hibernate `keep_idle_exit` after
@@ -561,6 +581,7 @@ impl PoolHandle {
         // exit whenever it ran work since its last tidy.
         let mut tidy = super::Tidy::new();
         let mut last_active = crate::time::now();
+        before_register();
         let mut s = self.lock();
         s.spawning = s.spawning.saturating_sub(1);
         s.threads += 1;
