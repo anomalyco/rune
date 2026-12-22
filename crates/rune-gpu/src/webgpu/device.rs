@@ -339,6 +339,7 @@ impl Drop for DeviceInner {
 #[derive(Clone)]
 pub struct WebGpuDevice {
     pub(crate) inner: Rc<DeviceInner>,
+    mipmap_cache: Rc<crate::mipmap::DeviceMipmapCache>,
 }
 
 impl fmt::Debug for WebGpuDevice {
@@ -430,11 +431,12 @@ impl WebGpuDevice {
             }
         });
 
-        Self { inner }
+        Self { inner, mipmap_cache: Rc::default() }
     }
 
     #[inline] #[must_use] pub fn identity(&self) -> NonZeroU64 { self.inner.identity }
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { DeviceKey(self.inner.identity) }
+    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.mipmap_cache }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.inner.lost.get() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 { self.inner.error_gen.get().wrapping_add(self.inner.error_hub.error_gen()) }
     #[inline] #[must_use] pub fn as_js_value(&self) -> &JsValue { self.inner.raw.as_ref() }
@@ -480,6 +482,7 @@ impl WebGpuDevice {
     pub fn destroy(&self) {
         self.inner.lost.set(true);
         self.inner.queue.clear_retained_scratch_pool();
+        self.mipmap_cache.destroy();
         self.inner.raw.destroy();
     }
 

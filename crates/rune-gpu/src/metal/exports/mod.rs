@@ -301,6 +301,7 @@ pub(super) struct ExportsEncoderScratch {
 #[derive(Default)]
 pub(super) struct ExportsScratchPool {
     items: Mutex<Vec<Arc<ExportsEncoderScratch>>>,
+    mipmap_cache: crate::mipmap::DeviceMipmapCache,
 }
 
 impl ExportsScratchPool {
@@ -339,11 +340,16 @@ impl ExportsScratchPool {
         drop(overflow);
     }
 
+    /// Called only from `Device::destroy()`; marks `mipmap_cache` destroyed.
     pub(super) fn clear(&self) {
         let drained = core::mem::take(&mut *self.items.lock().unwrap_or_else(|e| e.into_inner()));
         drop(drained);
+        self.mipmap_cache.destroy();
     }
 }
+
+#[cfg(not(feature = "test-gpu-noop"))]
+#[inline] pub(crate) fn sampler_is_valid(sampler: &resources::Sampler) -> bool { sampler.raw.raw.raw.is_some() }
 
 /// Zero-vtable concrete Apple Metal logical device.
 #[derive(Clone)]
@@ -367,6 +373,8 @@ impl core::hash::Hash for Device {
 
 impl Device {
     #[inline] #[must_use] pub fn key(&self) -> DeviceKey { self.0.shared.key }
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    #[inline] pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache { &self.1.mipmap_cache }
     #[cfg(not(feature = "test-gpu-noop"))] pub(crate) fn error_hub(&self) -> Arc<crate::error_hub::ErrorHub> { Arc::clone(&self.0.shared.error_hub) }
     #[inline] #[must_use] pub fn is_lost(&self) -> bool { self.0.shared.is_lost() || self.0.shared.error_hub.is_lost() }
     #[inline] #[must_use] pub fn error_gen(&self) -> u64 {

@@ -31,6 +31,7 @@ impl ExportsEncoderSlot {
 #[derive(Default)]
 pub(super) struct ExportsScratchPool {
     items: Mutex<Vec<Arc<ExportsEncoderSlot>>>,
+    pub(super) mipmap_cache: crate::mipmap::DeviceMipmapCache,
 }
 
 impl ExportsScratchPool {
@@ -99,15 +100,26 @@ impl ExportsScratchPool {
         drop(overflow);
     }
 
-    /// Drains and drops all idle pooled slots strictly outside `self.items` mutex.
+    /// Drains idle pooled slots and marks `mipmap_cache` destroyed strictly outside every mutex.
+    ///
+    /// Called only from `Device::destroy()` (and unit tests).
     pub(super) fn clear(&self) {
         let drained = core::mem::take(&mut *lock_unpoison(&self.items));
         drop(drained);
+        self.mipmap_cache.destroy();
     }
 
     #[cfg(test)]
     pub(super) fn len(&self) -> usize {
         lock_unpoison(&self.items).len()
+    }
+}
+
+impl super::Device {
+    #[cfg_attr(feature = "test-gpu-noop", allow(dead_code))]
+    #[inline]
+    pub(crate) fn mipmap_cache(&self) -> &crate::mipmap::DeviceMipmapCache {
+        &self.1.mipmap_cache
     }
 }
 

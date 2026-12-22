@@ -29,6 +29,7 @@ impl ExportsEncoderSlot {
 #[derive(Default)]
 pub(super) struct ExportsScratchPool {
     items: Mutex<Vec<Arc<ExportsEncoderSlot>>>,
+    pub(super) mipmap_cache: crate::mipmap::DeviceMipmapCache,
 }
 
 impl ExportsScratchPool {
@@ -66,12 +67,14 @@ impl ExportsScratchPool {
         drop(overflow);
     }
 
+    /// Called only from `Device::destroy()` (and unit tests); marks `mipmap_cache` destroyed.
     pub(super) fn clear(&self) {
         let drained = {
             let mut items = self.items.lock().unwrap_or_else(|e| e.into_inner());
             core::mem::take(&mut *items)
         };
         drop(drained);
+        self.mipmap_cache.destroy();
     }
 
     #[cfg(test)]
