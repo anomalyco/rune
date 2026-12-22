@@ -113,7 +113,7 @@ fn a_tree_with_no_observers_lists_none_and_reports_nothing() {
     }
     let lists = rt.core_mut().node_lists();
     assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
-    assert_eq!(lists.rewind_targets(&rt.tree.nodes), keyed(&rt, "a").as_slice());
+    assert_eq!(lists.rewind_targets_tree(&rt.tree), keyed(&rt, "a").as_slice());
     assert!(lists.scrolls.is_empty() && lists.on_layout.is_empty() && lists.on_screen_layout.is_empty());
     assert!(lists.on_drawn_layout.is_empty() && lists.on_visible.is_empty() && lists.live.is_empty());
     assert!(!rt.core_mut().report_drawn());
@@ -135,8 +135,8 @@ fn a_tree_with_no_observers_lists_none_and_reports_nothing() {
 fn a_path_finds_its_node_through_its_id_or_a_scan_when_the_index_is_stale() {
     let mut rt = Runtime::new(S { show: true, rows: 10, extra: 2 }, view, (300.0, 400.0), Env::default());
     frames(&mut rt, 3, 1.0 / 60.0);
-    for i in 0..rt.tree.live_len() {
-        let path = rt.tree.node(i).path.clone();
+    for (i, n) in rt.tree.iter_slot_nodes() {
+        let path = n.path.clone();
         assert_eq!(rt.tree.find_path(&path, |_| true), Some(i), "{path}");
         assert_eq!(rt.tree.find_path(&path, |_| false), None, "{path}");
     }
@@ -252,10 +252,10 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
         .collect();
     assert_eq!(expected.len(), 3);
 
-    let got = lists.rewind_targets(&rt.tree.nodes);
+    let got = lists.rewind_targets_tree(&rt.tree);
     assert_eq!(got, expected.as_slice());
     assert!(got.windows(2).all(|w| w[0] < w[1]), "rewind_targets must stay strictly ascending");
-    assert!(std::ptr::eq(got.as_ptr(), lists.rewind_targets(&rt.tree.nodes).as_ptr()));
+    assert!(std::ptr::eq(got.as_ptr(), lists.rewind_targets_tree(&rt.tree).as_ptr()));
     assert!(lists.estimated_bytes() >= expected.len() * size_of::<usize>());
 
     // `PartialEq` compares only the 16 eager lists, without populating the lazy cache.
@@ -270,23 +270,23 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
         NodeLists::rest,
         NodeLists::rest_clear,
     ] {
-        assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+        assert_eq!(scratch.rewind_targets_tree(&rt.tree), expected.as_slice());
         assert!(scratch.estimated_bytes() > 0);
         reset(&mut scratch);
         assert_eq!(scratch.estimated_bytes(), 0);
     }
 
     // `copy_from` drops the destination cache and does not copy the source's populated cache.
-    assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+    assert_eq!(scratch.rewind_targets_tree(&rt.tree), expected.as_slice());
     scratch.copy_from(&lists);
     assert_eq!(scratch.estimated_bytes(), 0);
 
     // `push_node` and `carry_range` also clear a populated cache.
-    assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+    assert_eq!(scratch.rewind_targets_tree(&rt.tree), expected.as_slice());
     scratch.push_node(0, rt.tree.node(0));
     assert_eq!(scratch.estimated_bytes(), 0);
 
-    assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
+    assert_eq!(scratch.rewind_targets_tree(&rt.tree), expected.as_slice());
     scratch.carry_range(&unqueried, 0, rt.tree.live_len(), 0);
     assert_eq!(scratch.estimated_bytes(), 0);
 
@@ -299,6 +299,6 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
     );
     plain.frame(0.0);
     scratch.copy_from(&NodeLists::of(&plain.tree.nodes));
-    assert!(scratch.rewind_targets(&plain.tree.nodes).is_empty());
+    assert!(scratch.rewind_targets_tree(&plain.tree).is_empty());
     assert_eq!(scratch.estimated_bytes(), 0);
 }

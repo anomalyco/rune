@@ -334,7 +334,7 @@ fn check_unkeyed_shifts_matches_full_scan_with_ordered_reordered_and_unkeyed_reu
     rt.update(|s, _| *s = true);
     rt.frame(1.0 / 60.0);
     let core = rt.core();
-    let new_nodes = &core.tree.nodes[..core.commit.memo.present_len];
+    let new_nodes = &core.tree.nodes[..core.tree.present_count()];
     let new_a = new_nodes.iter().position(|n| n.key.as_deref() == Some("panel-a")).unwrap();
     let new_b = new_nodes.iter().position(|n| n.key.as_deref() == Some("panel-b")).unwrap();
     assert!(new_b < new_a && old_a < old_b, "spans must be reordered in old_nodes");

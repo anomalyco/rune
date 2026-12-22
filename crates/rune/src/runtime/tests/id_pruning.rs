@@ -54,7 +54,7 @@ fn pruning_left_rows_reuses_the_node_buffers() {
         rt.update(|n, _| *n += 3);
         for _ in 0..90 { rt.frame(1.0 / 60.0); }
         if round >= 4 {
-            buffers.insert(rt.tree.nodes.as_ptr() as usize);
+            buffers.insert(rt.tree.storage_ptr());
             assert!(rt.tree.spare_nodes.capacity() >= rt.tree.live_len(), "the spare holds a whole commit");
         }
     }

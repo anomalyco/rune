@@ -212,8 +212,7 @@ fn stale_text_epoch_virtual_rows_are_not_parked() {
     let vp_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("vp"))
         .unwrap()
         .id;
@@ -243,7 +242,7 @@ fn stale_text_epoch_virtual_rows_are_not_parked() {
     let shaped_after = rt.core().text.shaped;
     let mut seen_fresh = 0usize;
     let mut all_fresh = true;
-    for n in &rt.core().tree.nodes {
+    for n in rt.core().tree.iter_nodes() {
         if n.path.as_str().starts_with("root/vp/rows/") && n.text_layout().is_some() {
             seen_fresh += 1;
             all_fresh &= n.text_epoch() == epoch1;

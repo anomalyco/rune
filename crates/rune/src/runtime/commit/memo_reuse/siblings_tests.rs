@@ -25,7 +25,7 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         fb.tree.live_len(),
         "{step}: node count"
     );
-    for (idx, (a, b)) in ma.tree.nodes.iter().zip(&fb.tree.nodes).enumerate() {
+    for (idx, (a, b)) in ma.tree.iter_nodes().zip(fb.tree.iter_nodes()).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");

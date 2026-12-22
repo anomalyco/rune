@@ -110,8 +110,8 @@ fn wrap_glide_memo_keeps_moved_spans_clean_fast_path_and_width_promotion_parity(
     rt.frame(dt);
     ref_rt.frame(dt);
     assert!(rt.core().commit.apply_scratch.departing_glides.is_empty());
-    let cell_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell-txt")).unwrap().id;
-    let ref_id = ref_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell-txt")).unwrap().id;
+    let cell_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cell-txt")).unwrap().id;
+    let ref_id = ref_rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cell-txt")).unwrap().id;
     assert!(rt.core().motion.wrap_glides.contains_key(&cell_id), "moved memo cell must start WrapGlide");
     assert!(ref_rt.core().motion.wrap_glides.contains_key(&ref_id), "reference cell must start WrapGlide");
 

@@ -190,7 +190,7 @@ fn has_secure_nodes_and_record_rewind_redact_memo_and_exiting_children_under_tog
         );
         assert!(rt.tree.node_is_secure(idx));
     }
-    for i in 0..rt.tree.live_len() {
+    for (i, _) in rt.tree.iter_slot_nodes() {
         assert_eq!(
             rt.tree.node_is_secure(i),
             types::TreeState::node_is_secure_in(&rt.tree.nodes, i),
@@ -381,8 +381,7 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
     rt.frame(0.0);
     let fading_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("fading-box"))
         .unwrap()
         .id;
@@ -579,8 +578,7 @@ fn sparse_rewind_target_cache_matches_full_scan_across_scroll_needs_sync_compact
     // 2. Scroll viewport: moves rows while stationary chrome stays cached & skipped.
     let scroller_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("scroller"))
         .unwrap()
         .id;
@@ -714,10 +712,10 @@ fn record_rewind_slot_deltas_falls_back_on_duplicate_keys_preserving_first_sampl
         core.clock += 1.0 / 60.0;
         core.paint.drawn[second_idx] = [99.0, 77.0, 80.0, 30.0];
         let _ = core.node_lists();
-        core.motion.record_rewind_slot_deltas(
+        core.motion.record_rewind_slot_deltas_tree(
             core.clock,
             core.viewport,
-            &core.tree.nodes,
+            &core.tree,
             &core.paint,
             &[second_idx],
             &mut deltas,
@@ -800,7 +798,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
     record_ref(&rt, &ref_r);
 
     let find_id = |rt: &Runtime<CarryState>, k: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let (id_a, id_b, id_c) = (find_id(&rt, "a"), find_id(&rt, "b"), find_id(&rt, "c"));
     let slot_a0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_a).unwrap();
@@ -895,13 +893,13 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         core.clock += dt;
         core.motion.rewind_cache.borrow_mut().invalidate();
         let _ = core.node_lists();
-        core.motion.record_rewind(core.clock, core.viewport, &core.tree.nodes, &core.paint);
+        core.motion.record_rewind_tree(core.clock, core.viewport, &core.tree, &core.paint);
     };
     {
         let core = rt.core_mut();
         let lists = core.node_lists();
         let ng = core.tree.nodes_gen().wrapping_add(1);
-        let targets = lists.rewind_targets(&core.tree.nodes);
+        let targets = lists.rewind_targets_tree(&core.tree);
         let without_last = &targets[..targets.len() - 1];
         let mut c = core.motion.rewind_cache.borrow_mut();
         assert!(!c.rebuild_for_test(tape_id, &core.tree.nodes, ng, epoch, serial, delta_epoch, true, false, without_last, |_| None));
@@ -933,7 +931,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
             de + de_off,
             true,
             secure,
-            lists.rewind_targets(&core.tree.nodes),
+            lists.rewind_targets_tree(&core.tree),
             |_| None,
         ));
     }
@@ -953,7 +951,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let lists = core.node_lists();
         let ng = core.tree.nodes_gen();
         let mut c = core.motion.rewind_cache.borrow_mut();
-        assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, lists.rewind_targets(&core.tree.nodes), |_| None));
+        assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, lists.rewind_targets_tree(&core.tree), |_| None));
         assert!(!c.is_baseline_synced());
         core.tree.node_mut(e_idx).path = orig_path;
         core.tree.nodes_changed();

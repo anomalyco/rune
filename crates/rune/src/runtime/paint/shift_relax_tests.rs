@@ -800,10 +800,10 @@ fn shift_reuses_offscreen_rounded_and_isolated_rows_in_offscreen_mode() {
                 assert_eq!(strict.paint_keep_mismatches(), 0, "outer={outer_rounded} scale={scale} step={step}: verify mismatch");
                 assert_bit_exact(&copy, &fresh, &format!("offscreen_round outer={outer_rounded} scale={scale} step={step}"));
                 #[cfg(debug_assertions)]
-                if (0..strict.tree.live_len()).any(|idx| {
+                if strict.tree.iter_slot_nodes().any(|(idx, n)| {
                     !strict.paint.seen[idx]
-                        && (strict.tree.node(idx).vis.clip_radius.is_some()
-                            || strict.tree.node(idx).vis.clip_corners.is_some())
+                        && (n.vis.clip_radius.is_some()
+                            || n.vis.clip_corners.is_some())
                         && strict.paint.keep.or_init().verify_shift[idx]
                             .is_some_and(|p| p.mode == ShiftMode::Offscreen)
                 }) {

@@ -42,7 +42,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
+        memo_rt.tree.present_count(),
         "{step}: live_count must equal present_len"
     );
     assert_eq!(
@@ -52,9 +52,8 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
     );
     for (idx, (a, b)) in memo_rt
         .tree
-        .nodes
-        .iter()
-        .zip(&fresh_rt.tree.nodes)
+        .iter_nodes()
+        .zip(fresh_rt.tree.iter_nodes())
         .enumerate()
     {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
@@ -90,8 +89,7 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
 
 fn snapshot_ids<S: 'static>(rt: &Runtime<S>, needle: &str) -> HashMap<String, u64> {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains(needle))
         .map(|n| (n.path.as_str().to_owned(), n.id.0))
         .collect()
@@ -514,8 +512,7 @@ fn rest_flushes_parked_bytes_live_cores_and_parked_path_ids() {
     rt.frame(0.0);
     let tab0_paths: Vec<String> = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains("rest-tab-0"))
         .map(|n| n.path.as_str().to_owned())
         .collect();
@@ -653,8 +650,7 @@ fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
     assert_parity(&rt_m, &rt_f, "same-size-edit-remount-after-unmount");
     assert!(
         rt_m.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("note=22")),
         "remounted tab must show edited note=22"
@@ -662,8 +658,7 @@ fn same_size_edit_on_mounted_virtual_tab_never_resurrects_stale_text() {
     assert!(
         !rt_m
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("note=11")),
         "remounted tab must never resurrect stale note=11"
@@ -766,8 +761,7 @@ fn different_virtual_list_same_path_and_geometry_fails_closed_on_row_key_mismatc
     );
     assert!(
         rt_m.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("beta item")),
         "remounted list must show beta rows"

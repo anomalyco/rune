@@ -15,7 +15,7 @@ fn static_scales_entry_is_pruned_when_exit_finishes() {
     }
     let mut rt = Runtime::new(true, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("scaled")).unwrap().id;
     assert!(rt.paint.tracks_static_scale(id), "scaled node is tracked in static_scales");
 
     rt.update(|on, _| *on = false);
@@ -45,7 +45,7 @@ fn launch_for_exited_flight_is_dropped_when_exit_finishes() {
         tx.launch("src", "dst");
     });
     rt.frame(1.0 / 60.0);
-    let dst_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("dst")).unwrap().id;
+    let dst_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("dst")).unwrap().id;
     assert!(rt.motion.flying.iter().any(|f| f.0 == dst_id), "launched node is flying");
     assert!(rt.motion.launches().flying(dst_id), "launch state tracks airborne flight");
 
@@ -105,7 +105,7 @@ fn resident_caches_and_node_flags_clear_when_exit_finishes() {
     }
     let mut rt = Runtime::new(true, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let hdr_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("hdr")).unwrap().id;
+    let hdr_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("hdr")).unwrap().id;
     assert!(rt.tree.has_sticky, "sticky header sets has_sticky");
     assert!(rt.tree.has_cache, "cached header sets has_cache");
     // Simulate a resident GPU cache entry with no CPU-side node_caches entry.
@@ -185,8 +185,8 @@ fn removed_scroll_viewport_forgets_offset_across_exit_and_instant_unmount() {
         for _ in 0..3 { rt.frame(1.0 / 60.0); }
 
         let scroll_el = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("p0-scroll")).unwrap();
-        let scroll_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("p0-scroll")).unwrap().id;
-        let scroll_path = rt.tree.nodes.iter().find(|n| n.id == scroll_id).unwrap().path.clone();
+        let scroll_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("p0-scroll")).unwrap().id;
+        let scroll_path = rt.tree.iter_nodes().find(|n| n.id == scroll_id).unwrap().path.clone();
         rt.pointer_move(scroll_el.rect[0] + 10.0, scroll_el.rect[1] + 10.0);
         for _ in 0..2 { rt.frame(1.0 / 60.0); }
         rt.wheel(scroll_el.rect[0] + 10.0, scroll_el.rect[1] + 10.0, -200.0);
@@ -234,7 +234,7 @@ fn directly_unmounted_scroll_viewport_forgets_offset_before_next_frame() {
 
     let mut rt = Runtime::new(true, view, (300.0, 200.0), Env::new(false, 1.0));
     rt.frame(0.0);
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let scroll_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 180.0;
 
     let mut instant_tx = Tx::default();
@@ -245,7 +245,7 @@ fn directly_unmounted_scroll_viewport_forgets_offset_before_next_frame() {
 
     rt.state = true;
     rt.commit(&Tx::default());
-    let new_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let new_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&new_id].offset, 0.0, "remounted viewport starts at offset 0");
 }
 
@@ -354,8 +354,8 @@ fn a_closed_tabs_growth_stack_is_pruned_with_its_paths() {
     }
     let mut rt = Runtime::new(Some(0), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let stack = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rows")).unwrap().id;
-    let rows: Vec<NodeId> = rt.tree.nodes.iter().filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with('r') && k != "rows" && k != "root")).map(|n| n.id).collect();
+    let stack = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("rows")).unwrap().id;
+    let rows: Vec<NodeId> = rt.tree.iter_nodes().filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with('r') && k != "rows" && k != "root")).map(|n| n.id).collect();
     assert_eq!(rows.len(), 3);
     assert!(rt.motion.stacks.contains_key(&stack), "the open tab's stack is tracked");
     rt.update(|tab, tx| { tx.instant(); *tab = None; });
@@ -411,8 +411,8 @@ fn input_scroll_prunes_on_direct_unmount_and_keeps_mounted_sibling() {
             Env::new(reduced_motion, 2.0),
         );
         rt.frame(0.0);
-        let gone_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("gone")).unwrap().path.clone();
-        let stay_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("stay")).unwrap().path.clone();
+        let gone_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("gone")).unwrap().path.clone();
+        let stay_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("stay")).unwrap().path.clone();
         assert!(rt.edit.input_scroll[gone_path.as_str()] > 100.0, "gone input scrolled");
 
         // Directly unmount the scrolled focused input without blurring it first, while focusing its sibling.
@@ -471,7 +471,7 @@ fn input_scroll_prunes_when_unpainted_exit_finishes() {
     edit.focused = true;
     let mut rt = Runtime::new(S { present: true, edit }, view, (200.0, 80.0), Env::new(false, 2.0));
     rt.frame(0.0);
-    let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("fading")).unwrap().path.clone();
+    let path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("fading")).unwrap().path.clone();
     assert!(rt.edit.input_scroll[path.as_str()] > 100.0, "input scrolled before unmount");
 
     // Start an animated exit without painting it (as when scrolled out of view).
@@ -512,7 +512,7 @@ fn input_scroll_prunes_on_multiline_replacement_and_stays_bounded_across_unmount
     edit.focused = true;
     let mut rt = Runtime::new(S { key_id: Some(0), single_line: true, edit }, view, (200.0, 80.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let path0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field-0")).unwrap().path.clone();
+    let path0 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("field-0")).unwrap().path.clone();
     assert!(rt.edit.input_scroll[path0.as_str()] > 100.0);
 
     // Switching the same path to multi-line prunes its stale single-line scroll entry.
@@ -574,16 +574,14 @@ fn incremental_path_ids_pruning_matches_full_retain_including_parked_and_reveals
 
     let parked_paths: Vec<(String, NodeId)> = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.contains("parked-tab"))
         .map(|n| (n.path.to_string(), n.id))
         .collect();
     assert!(parked_paths.len() >= 12);
     let rev_path = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("rev"))
         .unwrap()
         .path
@@ -740,8 +738,7 @@ fn detached_picked_path_never_evades_pruning_after_active_trim_with_parked_tab()
     // across unmount so `NodePath::drop` does not hit `2 -> 1`, then verify it still prunes!
     let picked_path = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("picked-row"))
         .unwrap()
         .path
@@ -794,7 +791,7 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     let mut rt = Runtime::new(true, view, (200.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let id_of = |rt: &Runtime<bool>, k: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let keep_b = id_of(&rt, "keep-b");
     let fast_id = id_of(&rt, "fast-exit");
@@ -803,12 +800,12 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
 
     rt.update(|show, _| *show = false);
     rt.frame(1.0 / 60.0);
-    let present_len = rt.commit.memo.present_len;
-    assert_eq!(present_len, 3);
-    assert!(rt.tree.live_len() >= present_len + 2);
-    let ptr_before = rt.tree.nodes.as_ptr();
-    let prefix_before: Vec<_> = rt.tree.nodes[..present_len]
-        .iter()
+    let present = rt.tree.present_count();
+    assert_eq!(present, 3);
+    assert!(rt.tree.live_len() >= present + 2);
+    let ptr_before = rt.tree.storage_ptr();
+    let prefix_before: Vec<_> = rt.tree
+        .iter_present_nodes()
         .map(|n| (n.id, n.taffy, n.parent()))
         .collect();
 
@@ -819,14 +816,14 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
         }
     }
     assert!(!rt.tree.node_index.contains_key(&fast_id), "fast exit must prune first");
-    assert_eq!(rt.tree.nodes.as_ptr(), ptr_before, "tail-only prune must compact in place");
-    assert_eq!(rt.commit.memo.present_len, present_len);
+    assert_eq!(rt.tree.storage_ptr(), ptr_before, "tail-only prune must compact in place");
+    assert_eq!(rt.tree.present_count(), present);
     for (i, &(id, taffy, parent)) in prefix_before.iter().enumerate() {
         assert_eq!((rt.tree.node(i).id, rt.tree.node(i).taffy, rt.tree.node(i).parent()), (id, taffy, parent));
         assert_eq!(rt.tree.node_index.get(&id), Some(&i));
     }
     let slow_idx = *rt.tree.node_index.get(&slow_id).expect("slow exit must still be alive");
-    assert!(slow_idx >= present_len && rt.tree.node(slow_idx).id == slow_id);
+    assert!(rt.tree.is_exiting(slow_idx) && rt.tree.node(slow_idx).id == slow_id);
     if let Some(&child_idx) = rt.tree.node_index.get(&slow_child_id) {
         assert_eq!(rt.tree.node(child_idx).parent(), Some(slow_idx));
     }
@@ -839,15 +836,15 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
         }
     }
     assert!(!rt.tree.node_index.contains_key(&slow_id), "slow exit must prune once delay finishes");
-    assert_eq!(rt.tree.nodes.as_ptr(), ptr_before, "second consecutive prune must stay tail-only");
-    assert_eq!(rt.tree.live_len(), present_len);
-    assert!(rt.tree.node_index.is_synced_len(present_len));
+    assert_eq!(rt.tree.storage_ptr(), ptr_before, "second consecutive prune must stay tail-only");
+    assert_eq!(rt.tree.live_len(), present);
+    assert!(rt.tree.node_index.is_synced_len(present));
 
     // External Scene removal of a present node bumps presence_gen and forces the full rebuild path.
     rt.scene.unmount(keep_b);
     rt.prune_exited();
     assert!(!rt.tree.node_index.contains_key(&keep_b));
-    assert_eq!(rt.commit.memo.present_len, present_len - 1);
+    assert_eq!(rt.tree.present_count(), present - 1);
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
 }
 
@@ -932,8 +929,8 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
 
     let mut rt = Runtime::new(true, view, (200.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let host_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("host")).unwrap().id;
-    let pop_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pop")).unwrap().id;
+    let host_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("host")).unwrap().id;
+    let pop_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("pop")).unwrap().id;
     assert!(rt.tree.has_portal);
 
     // Unmounting the transitioning overlay_target relocates `pop` into `0..present_len` while
@@ -943,7 +940,7 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert!(rt.tree.has_portal);
     assert!(rt.tree.node_index.contains_key(&host_id), "host must remain while exiting");
     let pop_idx = *rt.tree.node_index.get(&pop_id).expect("relocated portal must remain mounted");
-    assert!(pop_idx < rt.commit.memo.present_len);
+    assert!(rt.tree.is_present(pop_idx));
     assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
 
     for _ in 0..180 {
@@ -955,7 +952,7 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert!(!rt.tree.node_index.contains_key(&host_id), "host must prune after exit finishes");
     assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
-    assert!(rt.tree.nodes.iter().all(|n| rt.scene.contains(n.id)));
+    assert!(rt.tree.iter_nodes().all(|n| rt.scene.contains(n.id)));
 
     // Direct `prune_exited()` right after an instant commit (matching `last_apply_scene_gen`)
     // must also skip tail-only compaction when `host` immediately cascade-unmounts `pop`.
@@ -972,5 +969,5 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert_eq!(rt.commit.apply_scratch.last_apply_scene_gen, Some(rt.scene.presence_gen()));
     rt.prune_exited();
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
-    assert!(rt.tree.nodes.iter().all(|n| rt.scene.contains(n.id)));
+    assert!(rt.tree.iter_nodes().all(|n| rt.scene.contains(n.id)));
 }

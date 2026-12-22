@@ -199,7 +199,7 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
     rt.update(|s, _| s.revive_tail = false);
     rt.frame(1.0 / 120.0);
     let c13_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("c-13")).expect("c-13 exiting");
-    assert!(c13_idx >= rt.commit.memo.present_len, "c-13 should sit in retained-exit tail");
+    assert!(rt.tree.is_exiting(c13_idx), "c-13 should sit in retained-exit tail");
     let c13_id = rt.tree.node(c13_idx).id;
     assert!(matches!(rt.scene.phase(c13_id), Some(PresencePhase::Exiting { .. })));
 
@@ -209,7 +209,7 @@ fn plan_hold_layout_collapses_matches_with_reentered_tail_sibling_and_many_sibli
         s.drop_mid = true;
     });
     rt.frame(1.0 / 120.0);
-    let c12 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c-12")).expect("c-12 exiting");
+    let c12 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("c-12")).expect("c-12 exiting");
     assert!(c12.collapsing(), "c-12 should collapse between c-11 and revived c-13");
     assert!(rt.tree.exiting_boxes.contains_key(&c12.id), "collapsed exiting node must read from exiting_boxes");
     let c12_local = rt.node_local_of(c12);
@@ -308,8 +308,8 @@ fn exit_delay_preserves_sizes_cold_alloc_memo_hold_layout_and_exit_slots() {
     rt.update(|s, _| s.rows.retain(|&k| k != "b"));
     rt.frame(1.0 / 60.0);
 
-    let b = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b")).expect("b waiting to exit");
-    let c = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c")).expect("c present");
+    let b = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("b")).expect("b waiting to exit");
+    let c = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("c")).expect("c present");
     assert!(!b.collapsing(), "delayed exit under hold_layout must pop instead of squashing");
     assert_eq!(rt.tree.exit_slots.get(&b.id), Some(&c.id), "exit_slots preserves b before c");
     let (b_rect, b_op) = rt.presented("b").expect("b presented while waiting");
@@ -361,8 +361,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
 
     let tab0_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("tab-0"))
         .expect("tab-0 mounted")
         .id;
@@ -402,7 +401,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
 
     assert_eq!(
         rt.tree.live_len(),
-        rt.commit.memo.present_len,
+        rt.tree.present_count(),
         "immediate cut-root unmount must push zero zombie nodes onto nodes[present_len..]",
     );
     assert!(!rt.tree.node_index.contains_key(&tab0_id), "cut root must not remain in node_index");
@@ -420,7 +419,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
     // Next frame delivers the queued hover leave and keeps nodes.len() == present_len.
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.hovers, vec![true, false], "hovered descendant under cut root must hear leave");
-    assert_eq!(rt.tree.live_len(), rt.commit.memo.present_len);
+    assert_eq!(rt.tree.live_len(), rt.tree.present_count());
 }
 
 #[test]
@@ -463,7 +462,7 @@ fn scratch_exit_slots_preserves_chaining_across_sequential_and_multi_parent_dele
     rt.frame(0.0);
 
     let id_of = |rt: &Runtime<ChurnState>, k: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let (id_b, id_c, id_d, id_r1, id_r2, id_x1, id_x2) = (
         id_of(&rt, "b"),

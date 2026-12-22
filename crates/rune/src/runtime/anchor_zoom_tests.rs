@@ -170,10 +170,10 @@ fn overflowed_nested_ancestor_scales_and_boundary_do_not_panic_or_emit_nan() {
             node_idx(&rt, "bound"),
         );
         let core = rt.core();
-        assert_eq!(inherited_zoom(&core.tree.nodes, pop_i, &|m: &Node| m.static_scale), MAX_ZOOM);
+        assert_eq!(inherited_zoom_tree(&core.tree, pop_i, &|m: &Node| m.static_scale), MAX_ZOOM);
         let raw_t = core.node_target(target_i);
         let zr = zoomed_rect(&core.tree.nodes, core.geom(), &core.scroll.scrolls, &core.commit.virtuals, target_i, raw_t, (800.0, 600.0), win);
-        let zb = anchor_bounds_zoomed(&core.tree.nodes, core.geom(), &core.scroll.scrolls, &core.commit.virtuals, Some(bound_i), (800.0, 600.0), win);
+        let zb = anchor_bounds_zoomed_tree(&core.tree, core.geom(), &core.scroll.scrolls, &core.commit.virtuals, Some(bound_i), (800.0, 600.0), win);
         assert!(rect_all_finite(zr), "scale={scale}: zoomed_rect={zr:?}");
         assert!(rect_all_finite(zb), "scale={scale}: anchor_bounds_zoomed={zb:?}");
         assert!(zb[0] >= 0.0 && zb[1] >= 0.0 && zb[2] <= 800.0 && zb[3] <= 600.0, "scale={scale}: zb={zb:?}");
@@ -193,7 +193,7 @@ fn overflowed_nested_ancestor_scales_and_boundary_do_not_panic_or_emit_nan() {
         assert_finite_inh(&pinh, &pcold, "overflow anchored_inh");
 
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(inherited_zoom(&core.tree.nodes, pop_i, &|_: &Node| bad), 1.0);
+            assert_eq!(inherited_zoom_tree(&core.tree, pop_i, &|_: &Node| bad), 1.0);
         }
     }
 
@@ -202,7 +202,7 @@ fn overflowed_nested_ancestor_scales_and_boundary_do_not_panic_or_emit_nan() {
     rt_zero.frame(0.0);
     let (pop_i, target_i) = (node_idx(&rt_zero, "pop"), node_idx(&rt_zero, "target"));
     let core = rt_zero.core();
-    assert_eq!(inherited_zoom(&core.tree.nodes, pop_i, &|m: &Node| m.static_scale), 0.0);
+    assert_eq!(inherited_zoom_tree(&core.tree, pop_i, &|m: &Node| m.static_scale), 0.0);
     let a = core.tree.node(pop_i).above.as_ref().unwrap();
     let p = core.scene.presented(core.tree.node(pop_i).id).unwrap();
     let (mut pinh, mut pcold) = (Inh::default(), InhCold::default());
@@ -239,8 +239,8 @@ fn non_finite_anchor_gaps_sanitize_to_zero_across_layout_fit_and_paint() {
         let p0 = rt0.core().scene.presented(rt0.core().tree.node(pop0).id).unwrap();
         let (mut inh0, mut cold0) = (Inh::default(), InhCold::default());
         rt0.core().anchored_inh_at(pop0, &a0, [100.0, 100.0, 180.0, 120.0], zoom, win, ScaleMotion::Still, &p0, &mut inh0, &mut cold0);
-        let want_place = resolved_placement(
-            &rt0.core().tree.nodes, rt0.core().geom(), &rt0.core().scroll.scrolls, &rt0.core().commit.virtuals,
+        let want_place = resolved_placement_tree(
+            &rt0.core().tree, rt0.core().geom(), &rt0.core().scroll.scrolls, &rt0.core().commit.virtuals,
             pop0, Some(target0), None, &a0, (120.0, 60.0), (800.0, 600.0), win,
         );
         let want_fit = fit::fit_bound(&a0, [100.0, 100.0, 180.0, 120.0], 800.0, win);
@@ -261,8 +261,8 @@ fn non_finite_anchor_gaps_sanitize_to_zero_across_layout_fit_and_paint() {
             assert_eq!(zoomed_gap(ab, zoom).gap, 0.0);
             assert_eq!(fit::fit_bound(ab, [100.0, 100.0, 180.0, 120.0], 800.0, win), want_fit);
             assert_eq!(
-                resolved_placement(
-                    &rt_bad.core().tree.nodes, rt_bad.core().geom(), &rt_bad.core().scroll.scrolls, &rt_bad.core().commit.virtuals,
+                resolved_placement_tree(
+                    &rt_bad.core().tree, rt_bad.core().geom(), &rt_bad.core().scroll.scrolls, &rt_bad.core().commit.virtuals,
                     pop_b, Some(target_b), None, ab, (120.0, 60.0), (800.0, 600.0), win,
                 ),
                 want_place,
@@ -319,8 +319,8 @@ fn negative_and_non_finite_viewports_with_backdrop_boundary_never_panic() {
     ] {
         assert_eq!(clean_viewport_bounds(vp), expected_win);
         assert_eq!(
-            resolved_placement(
-                &rt_ok.core().tree.nodes, rt_ok.core().geom(), &rt_ok.core().scroll.scrolls, &rt_ok.core().commit.virtuals,
+            resolved_placement_tree(
+                &rt_ok.core().tree, rt_ok.core().geom(), &rt_ok.core().scroll.scrolls, &rt_ok.core().commit.virtuals,
                 ok_scrim, Some(ok_target), Some(ok_bound), ok_a, (200.0, 200.0), vp, [0.0; 4],
             ),
             Some((Side::Bottom, Align::Start)),
@@ -436,17 +436,17 @@ fn compensating_ancestor_scales_accumulate_in_f64_before_clamping() {
         let mut rt = Runtime::new((outer, inner), view, (400.0, 300.0), Env::new(true, 1.0));
         rt.frame(0.0);
         let pop_i = node_idx(&rt, "pop");
-        let k = inherited_zoom(&rt.core().tree.nodes, pop_i, &|m: &Node| m.static_scale);
+        let k = inherited_zoom_tree(&rt.core().tree, pop_i, &|m: &Node| m.static_scale);
         assert_eq!(k, expected, "outer={outer} inner={inner}");
     }
 
     let mut rt = Runtime::new((1.0_f32, 1.0_f32), view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let pop_i = node_idx(&rt, "pop");
-    let nodes = &rt.core().tree.nodes;
-    assert_eq!(inherited_zoom(nodes, pop_i, &|_: &Node| -2.0), 1.0);
+    let tree = &rt.core().tree;
+    assert_eq!(inherited_zoom_tree(tree, pop_i, &|_: &Node| -2.0), 1.0);
     assert_eq!(
-        inherited_zoom(nodes, pop_i, &|m: &Node| match m.key.as_deref() {
+        inherited_zoom_tree(tree, pop_i, &|m: &Node| match m.key.as_deref() {
             Some("inner") => 1e38_f32,
             Some("outer") => 0.0_f32,
             _ => 1.0,
@@ -485,9 +485,10 @@ fn clear_and_store_resolved_anchor_reject_non_finite_dimensions_and_overflow() {
     let idx = node_idx(&rt, "pop-inline");
     let c = rt.core_mut();
     let taffy = &c.commit.layout;
-    let (nodes, ov, origins) = (&mut c.tree.nodes, &mut c.tree.local_overrides, &mut c.tree.root_origins);
-    let n = &mut nodes[idx];
-    let orig = &mut origins[idx];
+    let mut ov_map = std::mem::take(&mut c.tree.local_overrides);
+    let mut origins = std::mem::take(&mut c.tree.root_origins);
+    let n = c.tree.node_mut(idx);
+    let (ov, orig) = (&mut ov_map, &mut origins[idx]);
     let read_l = |n: &Node, ov: &crate::runtime::HashMap<NodeId, MRect>| crate::runtime::types::NodeGeom::with_overrides(taffy, ov).local_with_parent(n, None);
     let read_t = |n: &Node, ov: &crate::runtime::HashMap<NodeId, MRect>, o: [f32; 2]| crate::runtime::types::NodeGeom::with_overrides(taffy, ov).target_of(n, o);
     crate::runtime::types::set_local_override(ov, n, MRect::new(12.0, 34.0, f32::NAN, f32::INFINITY));
@@ -551,20 +552,20 @@ fn chained_anchored_target_sanitizes_gap_and_backdrop_viewport() {
     rt0.frame(0.0);
     let inner0 = node_idx(&rt0, "inner-a");
     let c0 = rt0.core();
-    let want = sticky::anchored_target(&c0.tree.nodes, c0.geom(), &c0.scroll.scrolls, &c0.commit.virtuals, inner0, (800.0, 600.0), win);
+    let want = sticky::anchored_target_tree(&c0.tree, c0.geom(), &c0.scroll.scrolls, &c0.commit.virtuals, inner0, (800.0, 600.0), win);
 
     for bad_gap in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let mut rt_bad = Runtime::new(bad_gap, view, (800.0, 600.0), Env::new(true, 1.0));
         rt_bad.frame(0.0);
         let inner_b = node_idx(&rt_bad, "inner-a");
         let cb = rt_bad.core();
-        let got = sticky::anchored_target(&cb.tree.nodes, cb.geom(), &cb.scroll.scrolls, &cb.commit.virtuals, inner_b, (800.0, 600.0), win);
+        let got = sticky::anchored_target_tree(&cb.tree, cb.geom(), &cb.scroll.scrolls, &cb.commit.virtuals, inner_b, (800.0, 600.0), win);
         assert_eq!(got, want, "bad_gap={bad_gap}");
     }
 
     let scrim_i = node_idx(&rt0, "scrim-a");
     for bad_vp in [(-100.0, f32::NAN), (f32::INFINITY, -50.0), (f32::NEG_INFINITY, f32::NAN)] {
-        let got = sticky::anchored_target(&c0.tree.nodes, c0.geom(), &c0.scroll.scrolls, &c0.commit.virtuals, scrim_i, bad_vp, [0.0; 4]);
+        let got = sticky::anchored_target_tree(&c0.tree, c0.geom(), &c0.scroll.scrolls, &c0.commit.virtuals, scrim_i, bad_vp, [0.0; 4]);
         assert!(rect_all_finite(got), "bad_vp={bad_vp:?} got={got:?}");
     }
 }
@@ -649,8 +650,8 @@ fn far_side_anchor_overflow_suppresses_while_exact_max_and_start_clamp_stay_plac
         assert_eq!(n.cold.get().and_then(|cold| cold.rare.get()).and_then(|r| r.resolved_anchor), None, "{key}");
         let a = n.above.as_ref().unwrap();
         assert_eq!(
-            resolved_placement(
-                &c.tree.nodes,
+            resolved_placement_tree(
+                &c.tree,
                 c.geom(),
                 &c.scroll.scrolls,
                 &c.commit.virtuals,

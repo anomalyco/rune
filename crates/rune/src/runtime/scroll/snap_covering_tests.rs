@@ -508,7 +508,7 @@ fn snap_fling_and_reveal_hit_handle_negative_epsilon_and_nan_bounds_without_pani
         st.coast_elastic[1] = true;
     }
     let core = rt.core();
-    assert!(!core.scroll.anchor_holds(&core.tree.nodes, idx));
+    assert!(!core.scroll.anchor_holds_tree(&core.tree, idx));
     assert_eq!(core.anchor_offset("s1", f64::NAN, ScrollKeyAnchor::Top), None);
     assert_eq!(core.anchor_offset("s1", f64::INFINITY, ScrollKeyAnchor::Top), None);
     rt.core_mut().env.scale = f32::INFINITY;

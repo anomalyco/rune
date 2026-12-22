@@ -127,22 +127,19 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
 
     let title_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#0")
         .unwrap()
         .epoch();
     let meta_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#1")
         .unwrap()
         .epoch();
     let badge_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#2")
         .unwrap()
         .epoch();
@@ -168,20 +165,17 @@ fn unkeyed_positional_children_reuse_while_sibling_mutates_without_coalescing() 
 
     let title = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#0")
         .unwrap();
     let meta = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#1")
         .unwrap();
     let badge = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/card/#2")
         .unwrap();
     assert_eq!(
@@ -280,8 +274,7 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
 
     let abs3_before = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/#3")
         .unwrap();
     let surviving_id = abs3_before.id;
@@ -312,8 +305,7 @@ fn unkeyed_plain_reuse_preserves_shift_diagnostics_and_absolute_snap() {
     );
     let abs3_after = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.as_str() == "root/#3")
         .unwrap();
     assert_eq!(
@@ -398,15 +390,13 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
 
     let row5_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("gr-5"))
         .unwrap()
         .epoch();
     let cell_r5c3_e0 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("g-63"))
         .unwrap()
         .epoch();
@@ -421,15 +411,13 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
     assert_eq!(rt.paint_keep_mismatches(), 0);
     let row5_e1 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("gr-5"))
         .unwrap()
         .epoch();
     let cell_r5c3_e1 = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("g-63"))
         .unwrap()
         .epoch();
@@ -451,7 +439,7 @@ fn eager_grid_nchild_plain_rows_reuse_coalesce_and_match_fresh_parity() {
     fresh.frame(0.0);
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "eager-grid-nchild-reuse");
     assert_eq!(rt.tree.live_len(), fresh.tree.live_len());
-    for (i, (a, b)) in rt.tree.nodes.iter().zip(&fresh.tree.nodes).enumerate() {
+    for (i, (a, b)) in rt.tree.iter_nodes().zip(fresh.tree.iter_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "node {i} path");
         assert_eq!(
             rt.node_target(i).map(f32::to_bits),
@@ -618,8 +606,7 @@ fn input_slot_view(s: &InputSlotState, _: &mut Cx<InputSlotState>) -> El {
 
 fn drawn_text_snapshot(rt: &Runtime<InputSlotState>) -> Vec<(Option<String>, String, bool)> {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter_map(|n| {
             let spec = n.text_spec()?;
             Some((

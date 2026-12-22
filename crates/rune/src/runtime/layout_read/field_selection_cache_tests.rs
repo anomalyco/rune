@@ -30,7 +30,7 @@ fn bits(boxes: &[[f32; 4]]) -> Vec<[u32; 4]> {
 fn assert_cached_parity<S: 'static>(rt: &Runtime<S>, label: &str) {
     let core = rt.core();
     let expected = core.field_selection_boxes_uncached(&core.tree.nodes);
-    let actual = core.field_selection_boxes_in(&core.tree.nodes);
+    let actual = core.field_selection_boxes_in_tree();
     match (&expected, &actual) {
         (None, None) => {}
         (Some((ep, eb)), Some((ap, ab))) => {
@@ -64,7 +64,7 @@ fn has_cache<S: 'static>(rt: &Runtime<S>) -> bool {
 }
 
 fn paragraph_layout_id<S: 'static>(rt: &Runtime<S>, key: &str) -> std::num::NonZeroU64 {
-    let node = rt.core().tree.nodes.iter().find(|n| n.named(key)).expect("named node");
+    let node = rt.core().tree.iter_nodes().find(|n| n.named(key)).expect("named node");
     match node.text_layout() {
         Some(TextLayout::Paragraphs(p)) => p.id(),
         _ => panic!("expected ParagraphLayout for {key:?}"),
@@ -72,7 +72,7 @@ fn paragraph_layout_id<S: 'static>(rt: &Runtime<S>, key: &str) -> std::num::NonZ
 }
 
 fn single_layout_rc<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<BrokenParagraph> {
-    let node = rt.core().tree.nodes.iter().find(|n| n.named(key)).expect("named node");
+    let node = rt.core().tree.iter_nodes().find(|n| n.named(key)).expect("named node");
     match node.text_layout() {
         Some(TextLayout::Single(l)) => Rc::clone(l),
         _ => panic!("expected Single layout for {key:?}"),
@@ -601,7 +601,7 @@ fn multi_caret_conceal_replace_bidi_preedit_focus_menu_secure_and_custom_measure
     );
     crt.frame(0.0);
     let _ = crt.frame(1.0 / 60.0);
-    let is_custom = crt.core().tree.nodes.iter().find(|n| n.named("custom"))
+    let is_custom = crt.core().tree.iter_nodes().find(|n| n.named("custom"))
         .and_then(|n| n.text_layout()).is_some_and(|l| matches!(l, TextLayout::Custom(_)));
     assert!(is_custom && !has_cache(&crt));
     assert_seen_parity(&crt, &crt.state.seen.borrow(), "custom", "custom measurer");

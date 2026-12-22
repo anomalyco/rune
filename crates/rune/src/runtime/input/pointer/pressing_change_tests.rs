@@ -12,7 +12,7 @@ fn thumb_width<S: 'static>(rt: &Runtime<S>, key: &str) -> f32 {
 }
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -446,7 +446,7 @@ fn rebind_press_path_before_queued_true_drains_delivers_balanced_true_then_false
     rt.frame(0.0);
 
     // 1. Direct commit while `Action::PressingChange(old_path, true, id)` is still in `frame.queue`.
-    let old_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    let old_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
     let (bx, by) = rt.find("btn").unwrap();
     rt.pointer_down(bx, by);
     assert!(rt.state.events.is_empty());
@@ -455,7 +455,7 @@ fn rebind_press_path_before_queued_true_drains_delivers_balanced_true_then_false
     let mut tx = Tx::default();
     tx.instant();
     rt.commit(&tx);
-    let new_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    let new_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
     assert_ne!(new_path, old_path, "unkeyed sibling insertion must shift the held button path");
     assert!(
         rt.core().frame.queue.iter().any(|a| matches!(
@@ -483,7 +483,7 @@ fn rebind_press_path_before_queued_true_drains_delivers_balanced_true_then_false
     });
     rt.frame(1.0 / 60.0);
 
-    let old_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    let old_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
     let (bx, by) = rt.find("btn").unwrap();
     rt.pointer_down(bx, by);
     rt.update(|s, tx| {
@@ -492,7 +492,7 @@ fn rebind_press_path_before_queued_true_drains_delivers_balanced_true_then_false
     });
     rt.settle_all();
     rt.frame(1.0 / 60.0);
-    let new_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
+    let new_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.to_string();
     assert_ne!(new_path, old_path);
     assert_eq!(rt.state.events, [true], "settle_before_input path shift must still deliver true");
 
@@ -679,7 +679,7 @@ fn press_group_and_reduced_motion_snap_and_inset_scope_to_inner_face() {
     rt.frame(0.0);
 
     let id_of = |r: &Runtime<()>, k: &str| {
-        r.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id
+        r.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id
     };
     let (outer, face, label) = (id_of(&rt, "outer"), id_of(&rt, "face"), id_of(&rt, "label"));
 
@@ -776,7 +776,7 @@ fn press_scale_inset_rejects_invalid_dims_and_clears_active_scale_track() {
         assert_eq!(rt.core().tree.node(idx).press_scale_opt(bad), None, "bad={bad:?}");
     }
     let mut active = vec![id];
-    { let c = rt.core_mut(); c.tree.root_origins[idx] = [0.0, 0.0]; crate::runtime::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[idx], crate::runtime::MRect::new(0.0, 0.0, f32::INFINITY, 40.0)); }
+    { let c = rt.core_mut(); c.tree.root_origins[idx] = [0.0, 0.0]; let mut ov = std::mem::take(&mut c.tree.local_overrides); crate::runtime::types::set_local_override(&mut ov, c.tree.node_mut(idx), crate::runtime::MRect::new(0.0, 0.0, f32::INFINITY, 40.0)); c.tree.local_overrides = ov; }
     assert!(rt.core_mut().apply_node_press_tracks(idx, true, &mut active));
     assert_eq!(rt.core().scene.get(id, P_PRESS_SCALE).unwrap_or(1.0), 1.0);
     assert_eq!(rt.core().scene.get(id, P_PRESS_SCALE_Y).unwrap_or(1.0), 1.0);

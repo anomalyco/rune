@@ -196,7 +196,7 @@ fn paint_bank_ignores_outgoing_frame_moved_when_stamp_matches() {
 
     banked.frame(0.0);
     fresh.frame(0.0);
-    let row0_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("row-0")).expect("row-0").id;
+    let row0_id = banked.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("row-0")).expect("row-0").id;
 
     for (step, next_tab) in [(1, 1usize), (2, 0usize)] {
         for rt in [&mut banked, &mut fresh] {
@@ -233,7 +233,7 @@ fn run_settled_prop_bank_invalidation(
     view: fn(&TabState, &mut Cx<TabState>) -> El,
     target_key: &str,
     hover_pt: Option<(f32, f32)>,
-    seed: impl Fn(&mut rune_motion::Scene, &[Node], NodeId),
+    seed: impl Fn(&mut rune_motion::Scene, &crate::runtime::types::TreeState, NodeId),
     mutate: impl Fn(&mut rune_motion::Scene, NodeId),
     check_value: impl Fn(&rune_motion::Scene, NodeId),
     check_instances: bool,
@@ -248,23 +248,23 @@ fn run_settled_prop_bank_invalidation(
 
     banked.frame(0.0);
     fresh.frame(0.0);
-    let b_id = banked.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target").id;
-    let f_id = fresh.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(target_key)).expect("fresh target").id;
+    let b_id = banked.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(target_key)).expect("banked target").id;
+    let f_id = fresh.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(target_key)).expect("fresh target").id;
 
     // Warm the initial tab-0 bank entry with an equivalent settled track so the node is already
     // promoted (`Presented::flags` identical before and after the swap); only the track value changes.
     {
         let c = banked.core_mut();
-        seed(&mut c.scene, &c.tree.nodes, b_id);
+        seed(&mut c.scene, &c.tree, b_id);
     }
     {
         let c = fresh.core_mut();
-        seed(&mut c.scene, &c.tree.nodes, f_id);
+        seed(&mut c.scene, &c.tree, f_id);
     }
     fresh.core_mut().paint.keep.or_insert().off_once = true;
     banked.frame(1.0 / 60.0);
     fresh.frame(1.0 / 60.0);
-    let b_node = banked.core().tree.nodes.iter().find(|n| n.id == b_id).expect("seeded target");
+    let b_node = banked.core().tree.iter_nodes().find(|n| n.id == b_id).expect("seeded target");
     let epoch0 = b_node.epoch;
     let flags0 = banked.core().scene.presented(b_id).expect("seeded presented").flags;
     assert!(!banked.core().scene.store().is_node_animating(b_id), "{target_key}: seed must be settled");
@@ -343,9 +343,9 @@ fn paint_bank_invalidates_changed_settled_group_lit() {
         view,
         "lbl",
         Some((10.0, 6.0)),
-        |s, nodes, id| {
+        |s, tree, id| {
             // Also promote `grp` before banking so hovering it on return does not flip `lbl`'s `ANCESTOR_ANIMATED` flag.
-            let grp_id = nodes.iter().find(|n| n.key.as_deref() == Some("grp")).expect("grp").id;
+            let grp_id = tree.iter_nodes().find(|n| n.key.as_deref() == Some("grp")).expect("grp").id;
             s.set(grp_id, P_HOVER, 0.0);
             s.set(id, P_GROUP_LIT, 0.0);
         },

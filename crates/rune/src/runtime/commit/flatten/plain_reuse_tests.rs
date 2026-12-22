@@ -78,7 +78,7 @@ fn assert_full_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &s
         b.tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+    for (idx, (na, nb)) in a.tree.iter_nodes().zip(b.tree.iter_nodes()).enumerate() {
         assert_eq!(na.path, nb.path, "{label}: path mismatch at {idx}");
         let (la, lb) = (a.node_local(idx), b.node_local(idx));
         assert_eq!(la.x.to_bits(), lb.x.to_bits(), "{label}: local.x mismatch at {}", na.path);
@@ -656,8 +656,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     tog.frame(0.0);
     assert!(
         tog.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r-")))
             .all(|n| !n.in_whole_rows())
     );
@@ -675,8 +674,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     );
     assert!(
         tog.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r-")))
             .all(|n| n.in_whole_rows())
     );
@@ -706,8 +704,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     );
     assert!(
         tog.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r-")))
             .all(|n| !n.in_whole_rows())
     );
@@ -759,14 +756,12 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     );
     let c0 = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c0"))
         .unwrap();
     let c1 = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c1"))
         .unwrap();
     assert!(
@@ -776,8 +771,7 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
 
     let pair_steady = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("pair"))
         .unwrap();
     assert!(
@@ -793,26 +787,22 @@ fn plain_same_slot_reuse_tracks_whole_rows_inheritance_toggles_and_mixed_sibling
     srt.frame(2.0 / 60.0);
     let pair_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("pair"))
         .unwrap();
     let c0_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c0"))
         .unwrap();
     let c1_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("c1"))
         .unwrap();
     let tick_after = srt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("tick"))
         .unwrap();
     assert!(
@@ -862,8 +852,7 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
     rt.frame(0.0);
     let row_epoch_before = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("plain-row"))
         .unwrap()
         .epoch();
@@ -878,8 +867,7 @@ fn plain_reuse_marks_frame_damage_rebuilt_without_repaint_or_memo_reuse_count() 
     assert_eq!(plain_slot_reuse_hits(), 2, "plain-row and plain-solo must both hit plain slot reuse");
     let row_epoch_after = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("plain-row"))
         .unwrap()
         .epoch();

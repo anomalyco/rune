@@ -75,11 +75,11 @@ fn a_resize_reuses_the_last_commits_node_buffer() {
     rt.invalidate();
     rt.frame(1.0 / 120.0);
     for w in [600.0, 420.0, 300.0] {
-        let (spare, last) = (rt.tree.spare_nodes.as_ptr(), rt.tree.nodes.as_ptr());
+        let (spare, last) = (rt.tree.spare_nodes.as_ptr().addr(), rt.tree.storage_ptr());
         assert!(rt.tree.spare_nodes.capacity() >= rt.tree.live_len());
         assert_eq!(resize(&mut rt, w, 2.0), 0, "at {w}");
-        assert_eq!(rt.tree.nodes.as_ptr(), spare, "at {w}");
-        assert_eq!(rt.tree.spare_nodes.as_ptr(), last, "at {w}");
+        assert_eq!(rt.tree.storage_ptr(), spare, "at {w}");
+        assert_eq!(rt.tree.spare_nodes.as_ptr().addr(), last, "at {w}");
     }
 }
 

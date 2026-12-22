@@ -85,9 +85,8 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
         for (i, (cn, un)) in culled
             .core()
             .tree
-            .nodes
-            .iter()
-            .zip(unculled.core().tree.nodes.iter())
+            .iter_nodes()
+            .zip(unculled.core().tree.iter_nodes())
             .enumerate()
         {
             assert_eq!(cn.path, un.path);
@@ -125,9 +124,8 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
     for (i, (cn, un)) in culled
         .core()
         .tree
-        .nodes
-        .iter()
-        .zip(unculled.core().tree.nodes.iter())
+        .iter_nodes()
+        .zip(unculled.core().tree.iter_nodes())
         .enumerate()
     {
         if cn.deferred_offscreen() {
@@ -144,16 +142,14 @@ fn deferred_offscreen_rows_fast_copy_across_width_and_height_resize_and_scroll()
     let vp_id = culled
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("vp"))
         .unwrap()
         .id;
     let vp_id_u = unculled
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("vp"))
         .unwrap()
         .id;
@@ -221,9 +217,8 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
         for (i, (cn, un)) in culled
             .core()
             .tree
-            .nodes
-            .iter()
-            .zip(unculled.core().tree.nodes.iter())
+            .iter_nodes()
+            .zip(unculled.core().tree.iter_nodes())
             .enumerate()
         {
             if cn.deferred_offscreen() {
@@ -238,8 +233,8 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
 
     // Scroll far into previously deferred rows after width resizes: Scene frame, paint.drawn,
     // layout, and text must materialize at the exact current 820 px width.
-    let vp_c = culled.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
-    let vp_u = unculled.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp_c = culled.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp_u = unculled.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     culled.core_mut().scroll.scrolls.entry(vp_c).or_default().offset = 2400.0;
     unculled.core_mut().scroll.scrolls.entry(vp_u).or_default().offset = 2400.0;
     culled.core_mut().materialize_eager_scroll_culls();
@@ -310,8 +305,8 @@ fn deferred_offscreen_text_skips_shape_key_and_keys_on_materialize() {
     }
 
     // Scroll to r80: materialization must key shape_key and match unculled geometry bit-for-bit.
-    let vp_c = culled.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
-    let vp_u = unculled.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp_c = culled.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp_u = unculled.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     culled.core_mut().scroll.scrolls.entry(vp_c).or_default().offset = 2400.0;
     unculled.core_mut().scroll.scrolls.entry(vp_u).or_default().offset = 2400.0;
     culled.core_mut().materialize_eager_scroll_culls();
@@ -505,9 +500,8 @@ fn isolated_splice_shifting_list_with_equal_node_count_keeps_relayout_sound() {
     for (i, (cn, un)) in culled
         .core()
         .tree
-        .nodes
-        .iter()
-        .zip(unculled.core().tree.nodes.iter())
+        .iter_nodes()
+        .zip(unculled.core().tree.iter_nodes())
         .enumerate()
     {
         assert_eq!(cn.path, un.path);

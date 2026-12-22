@@ -126,7 +126,7 @@ fn any_gone_parity_across_streaming_memo_reuse_removal_and_revival() {
         fresh_rt.frame(*t);
         assert_eq!(memo_rt.core().tree.live_len(), fresh_rt.core().tree.live_len());
         assert_eq!(memo_rt.core().scene.exiting().len(), fresh_rt.core().scene.exiting().len());
-        for (a, b) in memo_rt.core().tree.nodes.iter().zip(&fresh_rt.core().tree.nodes) {
+        for (a, b) in memo_rt.core().tree.iter_nodes().zip(fresh_rt.core().tree.iter_nodes()) {
             assert_eq!((a.id, a.parent(), memo_rt.core().node_local_of(a)), (b.id, b.parent(), fresh_rt.core().node_local_of(b)));
         }
     };
@@ -171,7 +171,7 @@ fn preserve_unchanged_epochs_skips_same_path_reused_spans_with_exact_parity() {
     rt.frame(0.0);
 
     let find_epoch = |rt: &Runtime<State>, key: &str| {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         (n.epoch(), n.repainted())
     };
     let same_before = find_epoch(&rt, "rebuilt-same");
@@ -290,7 +290,7 @@ fn scroll_viewport_sync_parity_across_memo_reused_scroll_containers() {
     fresh_rt.frame(0.0);
 
     let scroll_state = |rt: &Runtime<State>| {
-        let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-scroll")).unwrap().id;
+        let id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("memo-scroll")).unwrap().id;
         let st = rt.core().scroll.scrolls.get(&id).expect("scroll viewport registered");
         (st.pinned(), st.let_down, st.slack.follow, st.slack.window)
     };
@@ -338,7 +338,7 @@ fn landing_holds_skip_when_unchanged_and_fire_when_width_changes() {
 
     let mut rt = Runtime::new(State { width: 300.0, tick: 0 }, view, (500.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let held_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("held-col")).unwrap().id;
+    let held_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("held-col")).unwrap().id;
     assert_eq!(rt.core().commit.apply_scratch.prev_summary.hold_landing.len(), 1);
 
     // Streaming tick at unchanged width: `landing_holds` guard skips without activating a hold.
@@ -394,7 +394,7 @@ fn revealed_summary_detects_conceal_across_memo_reuse_and_clean_spans_keep_scale
     assert!(rt.core().commit.apply_scratch.has_revealed);
     assert!(!rt.core().commit.apply_scratch.prev_summary.revealed.is_empty());
     let scaled_track = |rt: &Runtime<State>| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("scaled-box")).unwrap().scale_track()
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("scaled-box")).unwrap().scale_track()
     };
     assert!(scaled_track(&rt));
 
@@ -408,7 +408,7 @@ fn revealed_summary_detects_conceal_across_memo_reuse_and_clean_spans_keep_scale
     // Mount an entering node -> recorded in `entering_ids` until it settles to `Present`.
     rt.update(|s, _| s.show_entering = true);
     rt.frame(2.0 / 60.0);
-    let entering_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("entering-box")).unwrap().id;
+    let entering_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("entering-box")).unwrap().id;
     assert!(rt.core().commit.apply_scratch.entering_ids.contains(&entering_id));
 
     // Once settled, `entering_ids` drains cleanly on the next commit.
@@ -449,7 +449,7 @@ fn entering_ids_prunes_unmounted_entering_nodes_without_leaking() {
     rt.frame(0.0);
     rt.update(|s, _| s.show = true);
     rt.frame(1.0 / 60.0);
-    let eph_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("ephemeral")).unwrap().id;
+    let eph_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("ephemeral")).unwrap().id;
     assert!(rt.core().commit.apply_scratch.entering_ids.contains(&eph_id));
 
     // Remove the node immediately with `tx.instant()` so it unmounts (`phase == None`) while
@@ -487,7 +487,7 @@ fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
 
     let mut rt = Runtime::new(State { tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let victim = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-b")).unwrap().id;
+    let victim = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("memo-b")).unwrap().id;
     assert!(rt.scene.contains(victim));
 
     // Externally unmount a settled memoized child AND insert an unrelated node so
@@ -812,10 +812,10 @@ fn by_line_paragraph_layout_preserves_epoch_when_unchanged_and_invalidates_on_ch
     rt.frame(t);
 
     let find = |rt: &Runtime<State>, key: &str| {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         (n.epoch(), n.repainted())
     };
-    let code_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("code")).unwrap();
+    let code_node = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("code")).unwrap();
     let TextLayout::Paragraphs(pl0) = code_node.text_layout().expect("code layout") else {
         panic!("by_line multi-line text must use TextLayout::Paragraphs");
     };
@@ -904,7 +904,7 @@ fn waiting_paragraph_layout_never_preserves_epoch_until_settled() {
     rt.frame(t);
 
     let inspect = |rt: &Runtime<State>| {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("long-code")).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("long-code")).unwrap();
         let TextLayout::Paragraphs(pl) = n.text_layout().expect("long-code layout") else {
             panic!("expected ParagraphLayout");
         };
@@ -975,7 +975,7 @@ fn preserve_unchanged_epochs_handles_same_index_shifted_index_and_ptr_eq_single_
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let steady0 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    let steady0 = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("steady")).unwrap();
     let e0 = steady0.epoch;
     let layout0 = steady0.text_layout().and_then(TextLayout::single).unwrap().clone();
 
@@ -984,7 +984,7 @@ fn preserve_unchanged_epochs_handles_same_index_shifted_index_and_ptr_eq_single_
     rt.core_mut().text.forget_stamp_for_test(&layout0);
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
-    let steady1 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    let steady1 = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("steady")).unwrap();
     assert_eq!(steady1.epoch, e0, "pointer-equal Single layout must preserve epoch even without LayoutId stamp");
     assert!(!steady1.repainted());
 
@@ -995,13 +995,13 @@ fn preserve_unchanged_epochs_handles_same_index_shifted_index_and_ptr_eq_single_
         s.tick = 2;
     });
     rt.frame(2.0 / 60.0);
-    let steady2 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    let steady2 = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("steady")).unwrap();
     assert_eq!(steady2.epoch, e0, "shifted-index unchanged node must still preserve epoch via node_index");
 
     // Changing text produces a new layout and must NOT preserve the old epoch.
     rt.update(|s, _| s.change_text = true);
     rt.frame(3.0 / 60.0);
-    let steady3 = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("steady")).unwrap();
+    let steady3 = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("steady")).unwrap();
     assert_ne!(steady3.epoch, e0, "changed text must get a fresh epoch");
 }
 
@@ -1107,7 +1107,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
         scan::sync_scroll_viewports(&mut fast, &c.tree.nodes, &sum.scroll, &sum.growth, false, &[], (300.0, 240.0), &tx);
         scan::sync_scroll_viewports(&mut legacy, &c.tree.nodes, &sum.scroll, &sum.growth, true, &[], (300.0, 240.0), &tx);
         for (key, expect) in [("sc-plain", true), ("sc-growth", expect_growth_follow)] {
-            let id = c.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+            let id = c.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
             assert_eq!(fast[&id].slack.follow, expect, "{key}: unexpected slack.follow");
             assert_eq!(fast[&id].slack.follow, legacy[&id].slack.follow, "{key}: parity vs subtree scan");
         }
@@ -1129,7 +1129,7 @@ fn sparse_mount_unmount_growth_scroll_and_live_binding_parity() {
     assert_eq!(rt.state.unmounts, 0);
 
     // Landing commit clears `seen` via `next_live`; unbinding snaps `live-card` opacity back to 0.9.
-    let live_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("live-card")).unwrap().id;
+    let live_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("live-card")).unwrap().id;
     assert!(rt.scene.store().is_animating(live_id, rune_motion::prop::OPACITY));
     rt.update(|s, tx| {
         s.tick = 3;

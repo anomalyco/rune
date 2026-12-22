@@ -474,7 +474,7 @@ fn offscreen_anchor_with_mounted_focus_at_zero_keeps_canonical_handle_order() {
     let view_snap = rt.state.seen.borrow().expect("view snapshot");
     let settle_snap = rt
         .core()
-        .touch_selection_snapshot_in(&rt.core().tree.nodes, Some(&ranges))
+        .touch_selection_snapshot_in_tree(Some(&ranges))
         .expect("settle snapshot");
 
     for (label, snap) in [("host", host_snap), ("view", view_snap), ("settle", settle_snap)] {
@@ -511,7 +511,7 @@ fn offscreen_anchor_with_mounted_focus_at_zero_keeps_canonical_handle_order() {
     let rev_view = rt.state.seen.borrow().expect("reverse view snapshot");
     let rev_settle = rt
         .core()
-        .touch_selection_snapshot_in(&rt.core().tree.nodes, Some(&rev_ranges))
+        .touch_selection_snapshot_in_tree(Some(&rev_ranges))
         .expect("reverse settle snapshot");
 
     for (label, snap) in [("host", rev_host), ("view", rev_view), ("settle", rev_settle)] {

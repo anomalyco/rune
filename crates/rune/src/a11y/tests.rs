@@ -576,7 +576,7 @@ fn rtl_a11y_scroll_left_and_right_step_in_visual_direction() {
     }
     let mut rt = Runtime::new((), view, (200.0, 60.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rtl_x")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("rtl_x")).unwrap().id;
     assert_eq!(rt.core().semantic_view().scroll_state(id).unwrap().x.offset, 0.0);
 
     // In RTL, content overflows to the left: ScrollLeft reveals it (offset increases).
@@ -738,7 +738,7 @@ fn sibling_keys_with_slashes_or_indices_produce_distinct_node_and_a11y_ids() {
 
     let mut seen_paths = std::collections::HashSet::new();
     let mut seen_ids = std::collections::HashSet::new();
-    for n in &rt.tree.nodes {
+    for n in rt.tree.iter_nodes() {
         assert!(seen_paths.insert(n.path.as_str()), "duplicate node path: {}", n.path);
         assert!(seen_ids.insert(n.id), "duplicate node id {:?} for path {}", n.id, n.path);
     }
@@ -757,11 +757,11 @@ fn sibling_keys_with_slashes_or_indices_produce_distinct_node_and_a11y_ids() {
     }
 
     // Unambiguous paths stay identical.
-    let plain = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ancestor:a")).unwrap();
+    let plain = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("ancestor:a")).unwrap();
     assert_eq!(plain.path, "#0/ancestor:a");
-    let plain_child = rt.tree.nodes.iter().find(|n| n.text().is_some_and(|t| t.content == "A")).unwrap();
+    let plain_child = rt.tree.iter_nodes().find(|n| n.text().is_some_and(|t| t.content == "A")).unwrap();
     assert_eq!(plain_child.path, "#0/ancestor:a/#0");
-    let pct = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("ancestor:a%2F#0")).unwrap();
+    let pct = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("ancestor:a%2F#0")).unwrap();
     assert_eq!(pct.path, "#0/ancestor:a%2F#0");
 }
 

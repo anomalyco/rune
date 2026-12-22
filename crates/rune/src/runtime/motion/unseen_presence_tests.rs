@@ -65,7 +65,7 @@ fn motion_frame_inspects_no_unseen_nodes_when_nothing_is_exiting() {
         tx.animated();
     });
     rt.frame(1.0 / 120.0);
-    let badge_id = rt.tree.nodes.iter().find(|n| n.named("badge")).expect("badge is exiting").id;
+    let badge_id = rt.tree.iter_nodes().find(|n| n.named("badge")).expect("badge is exiting").id;
     assert!(rt.is_exiting(badge_id));
 
     let before_exit_frame = rt.motion.unseen_exit_checks;
@@ -142,9 +142,9 @@ fn unseen_exit_under_hidden_group_ends_at_once_while_visible_exit_plays_on() {
     });
     rt.frame(1.0 / 120.0);
 
-    let hidden_id = rt.tree.nodes.iter().find(|n| n.named("hidden_row")).expect("hidden_row exiting").id;
-    let leaf_id = rt.tree.nodes.iter().find(|n| n.named("hidden_leaf")).expect("hidden_leaf still mounted").id;
-    let visible_id = rt.tree.nodes.iter().find(|n| n.named("visible_row")).expect("visible_row exiting").id;
+    let hidden_id = rt.tree.iter_nodes().find(|n| n.named("hidden_row")).expect("hidden_row exiting").id;
+    let leaf_id = rt.tree.iter_nodes().find(|n| n.named("hidden_leaf")).expect("hidden_leaf still mounted").id;
+    let visible_id = rt.tree.iter_nodes().find(|n| n.named("visible_row")).expect("visible_row exiting").id;
     assert!(rt.is_exiting(hidden_id));
     assert!(rt.is_exiting(visible_id));
 
@@ -214,12 +214,12 @@ fn exit_scrolled_out_of_clip_ends_at_once_and_unmounts() {
     });
     rt.frame(1.0 / 120.0);
 
-    let leaving_id = rt.tree.nodes.iter().find(|n| n.named("leaving")).expect("leaving row is exiting").id;
-    let child_id = rt.tree.nodes.iter().find(|n| n.named("leaving_child")).expect("child stays mounted").id;
+    let leaving_id = rt.tree.iter_nodes().find(|n| n.named("leaving")).expect("leaving row is exiting").id;
+    let child_id = rt.tree.iter_nodes().find(|n| n.named("leaving_child")).expect("child stays mounted").id;
     assert!(rt.is_exiting(leaving_id));
 
     // Scroll the exiting row well above the 100 pt viewport clip.
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
     rt.scroll.scrolls.get_mut(&scroll_id).unwrap().offset = 300.0;
     rt.frame(1.0 / 120.0);
     rt.frame(1.0 / 120.0);
@@ -289,7 +289,7 @@ fn virtual_growth_row_under_zero_scale_ancestor_is_not_trapped_in_entering() {
         "virtual growth row under zero-scale ancestor must not stay trapped in v.entering"
     );
     rt.frame(0.0);
-    let Some(cmd_node) = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cmd")) else { panic!("cmd mounted") };
+    let Some(cmd_node) = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cmd")) else { panic!("cmd mounted") };
     let Some(pres) = rt.scene.presented(cmd_node.id) else { panic!("cmd presented") };
     let op = pres.opacity;
     assert!((op - 1.0).abs() < 1e-3, "unseen zero-scale entrance lands immediately once g.h advances, got {op}");
@@ -321,7 +321,7 @@ fn hover_revealed_group_opacity_action_rides_widening_row_spring_while_invisible
         rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).expect("element present")
     };
     let node_id = |rt: &Runtime<State>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id
+        rt.tree.iter_nodes().find(|n| n.named(key)).expect("node present").id
     };
 
     let mut rt = Runtime::new(State { wide: false }, view, (500.0, 200.0), Env::new(true, 1.0));
@@ -439,7 +439,7 @@ fn hover_revealed_group_opacity_off_viewport_or_zero_clipped_still_lands_unseen(
     });
     rt.frame(1.0 / 120.0);
 
-    let id_of = |key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).expect("node present").id;
+    let id_of = |key: &str| rt.tree.iter_nodes().find(|n| n.named(key)).expect("node present").id;
 
     let in_view_id = id_of("a0");
     assert!(
@@ -643,8 +643,8 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
         sweeps_before_swap,
         "instant tab swap with no instant-animated nodes must short-circuit unseen_before_and_after",
     );
-    let t1_r0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t1-r0")).unwrap().id;
-    let t1_r39 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t1-r39")).unwrap().id;
+    let t1_r0 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t1-r0")).unwrap().id;
+    let t1_r39 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t1-r39")).unwrap().id;
     assert_eq!(rt.scene.phase(t1_r0), Some(PresencePhase::Present));
     assert_eq!(rt.scene.phase(t1_r39), Some(PresencePhase::Present));
 
@@ -670,8 +670,8 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
         rt.commit.unseen_sweep_runs() > sweeps_before_swap,
         "animated commit with newly mounting nodes must run unseen_before_and_after",
     );
-    let on_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-animated")).unwrap().id;
-    let off_anim = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-animated")).unwrap().id;
+    let on_anim = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("on-animated")).unwrap().id;
+    let off_anim = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("off-animated")).unwrap().id;
     assert_eq!(rt.scene.phase(on_anim), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_anim), Some(PresencePhase::Present));
 
@@ -687,8 +687,8 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
         rt.commit.unseen_sweep_runs() > sweeps_before_inst_enter,
         "instant commit with enter_in_instant must run unseen_before_and_after",
     );
-    let on_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-instant-enter")).unwrap().id;
-    let off_ie = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-instant-enter")).unwrap().id;
+    let on_ie = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("on-instant-enter")).unwrap().id;
+    let off_ie = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("off-instant-enter")).unwrap().id;
     assert_eq!(rt.scene.phase(on_ie), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_ie), Some(PresencePhase::Present));
 }
@@ -860,8 +860,7 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     );
     let new_id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("new-offscreen"))
         .unwrap()
         .id;
@@ -1220,8 +1219,8 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     });
     rt.frame(1.0 / 120.0);
     assert_eq!(rt.commit.unseen_sweep_runs(), sweeps_before + 1);
-    let on_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("on-new")).unwrap().id;
-    let off_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("off-new")).unwrap().id;
+    let on_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("on-new")).unwrap().id;
+    let off_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("off-new")).unwrap().id;
     assert_eq!(rt.scene.phase(on_id), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_id), Some(PresencePhase::Present));
 

@@ -34,8 +34,8 @@ fn menu_runtime(state: Menu) -> Runtime<Menu> {
     rt.frame(0.0); rt
 }
 fn highlighted(rt: &Runtime<Menu>) -> Option<String> {
-    (0..rt.tree.live_len()).find(|&i| rt.tree.node(i).focus.highlight.is_some() && rt.highlight_visible(i))
-        .and_then(|i| rt.tree.node(i).key.as_deref().map(str::to_owned))
+    rt.tree.iter_slot_nodes().find(|&(i, n)| n.focus.highlight.is_some() && rt.highlight_visible(i))
+        .and_then(|(_, n)| n.key.as_deref().map(str::to_owned))
 }
 
 #[test]
@@ -589,7 +589,7 @@ fn page_keys_move_a_scrolling_listbox_highlight_by_what_it_shows() {
     }
     let mut rt = Runtime::new((), view, (200.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    rt.set_focus(Some(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
+    rt.set_focus(Some(rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item0")).unwrap().path.to_string()), true);
     rt.frame(0.0);
     let shown = |rt: &Runtime<()>, key: &str| {
         let e = rt.elements().into_iter().find(|e| e.key.as_deref() == Some(key)).unwrap();
@@ -686,8 +686,8 @@ fn fallback_in_new_skips_collapsed_zero_size_controls() {
     }
     let mut rt = Runtime::new((), view, (200.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let line = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
-    let visible = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
+    let line = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("line")).unwrap().path.clone();
+    let visible = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("visible")).unwrap().path.clone();
     let gone = format!("{line}/comment");
     let picked = rt.core().fallback_in_new(&gone, &rt.tree.nodes, rt.geom());
     assert_eq!(picked.as_deref(), Some(visible.as_str()), "fallback_in_new must skip collapsed zero-size controls");

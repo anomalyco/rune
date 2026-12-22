@@ -182,7 +182,7 @@ fn a_wrapped_word_fills_the_last_line() {
     }
     let mut rt = Runtime::new((), anywhere, (200.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("the token wraps past two lines at 200 pt");
     let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
     assert_eq!(l.len(), 2, "wraps onto two lines before cutting");
@@ -261,7 +261,7 @@ fn max_lines_elide_middle_keeps_extension_measures_n_lines_and_is_order_independ
     let mut rt = Runtime::new(120.0f32, view, (400.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let shown_of = |rt: &Runtime<f32>, key: &str| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let content = &n.text().unwrap().content;
         let shown = match n.elided {
             Some(e) => [&content[..e.head], "…", &content[e.tail..]].concat(),
@@ -336,7 +336,7 @@ fn max_lines_elide_head_keeps_end_and_is_order_independent() {
     let mut rt = Runtime::new((), view, (300.0, 200.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let info = |key: &str| {
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let content = &n.text().unwrap().content;
         let e = n.elided.expect("overflowing path elides");
         let shown = [&content[..e.head], "…", &content[e.tail..]].concat();
@@ -387,7 +387,7 @@ fn max_lines_elide_middle_and_head_preserve_visible_spans_and_links() {
 
     let mut mid_rt = Runtime::new(false, view, (300.0, 200.0), Env::new(true, 2.0));
     mid_rt.frame(0.0);
-    let n = mid_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = mid_rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("middle elided");
     assert!(e.head >= head_mark.1 && e.head <= mid_mark.0 && e.tail >= mid_mark.1 && e.tail <= tail_mark.0, "{e:?}");
     let paths: Vec<_> = mid_rt.elements().into_iter().map(|e| e.path).collect();
@@ -425,7 +425,7 @@ fn max_lines_elide_middle_and_head_unicode_graphemes_and_rtl() {
         rt.update(move |s, _| *s = w as f32);
         rt.frame(0.1);
         for (key, bounds) in [("m_mid", &mixed_bounds), ("m_head", &mixed_bounds), ("r_mid", &rtl_bounds), ("r_head", &rtl_bounds)] {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
             let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
             assert!(l.len() <= 2, "{key} at {w}: {} lines", l.len());
             if let Some(e) = n.elided {
@@ -451,7 +451,7 @@ fn max_lines_elide_cache_separates_end_middle_and_head() {
     let mut rt = Runtime::new((), view, (300.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let cut_of = |rt: &Runtime<()>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().elided.expect(key)
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().elided.expect(key)
     };
     let (e_end, e_mid, e_head) = (cut_of(&rt, "end"), cut_of(&rt, "mid"), cut_of(&rt, "head"));
     assert_eq!(e_end.tail, FILE_NAME.len());
@@ -496,7 +496,7 @@ fn max_lines_elide_edges_empty_zero_narrow_huge_live_and_text_input() {
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<State>, key: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap()
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap()
     }
     assert!(find(&rt, "empty").elided.is_none());
     assert!(find(&rt, "zero_lines").elided.is_none());
@@ -555,7 +555,7 @@ fn huge_one_mb_single_line_and_multiline_clamp_stay_bounded_with_exact_parity() 
         rt.set_srgb_blend(false);
         rt.frame(0.0);
         let (max_layout_bytes, max_cut_bytes) = clamp_probe_stats();
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let c = &n.text().unwrap().content;
         let shown = match n.elided {
             Some(e) => [&c[..e.head], "…", &c[e.tail..]].concat(),
@@ -683,7 +683,7 @@ fn huge_one_mb_middle_and_head_elision_bound_both_ends() {
         rt.frame(0.0);
         let (max_lay, max_cut) = clamp_probe_stats();
         let extract = |key: &str| {
-            let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
             let c = &n.text().unwrap().content;
             let e = n.elided.expect(key);
             let ell = e.ellipsis_str(n.text().unwrap());
@@ -741,7 +741,7 @@ fn bounded_clamp_handles_combining_marks_zwj_emoji_cjk_and_rtl() {
         let mut rt = Runtime::new(S { content: content.clone(), is_rtl }, view, (320.0, 400.0), Env::new(true, 2.0));
         rt.frame(0.0);
         let (max_lay, max_cut) = clamp_probe_stats();
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect(label);
         let l = n.text_layout().and_then(crate::text::TextLayout::single).unwrap();
         assert_eq!(l.len(), 3, "{label}: clamped to 3 lines");
@@ -769,7 +769,7 @@ fn bounded_mixed_bidi_auto_matches_full_layout() {
     let mut rt = Runtime::new(content.clone(), view, (320.0, 400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let (max_lay, max_cut) = clamp_probe_stats();
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
     let spec = n.text().unwrap();
     assert_eq!(spec.dir(), crate::el::TextDir::Auto);
     let b_e = n.elided.expect("bounded mixed-BiDi must clamp");

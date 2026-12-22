@@ -113,16 +113,12 @@ impl VirtualItems for CanvasSource {
 }
 
 fn mounted_child_keys<S: 'static>(rt: &Runtime<S>, container_key: &str) -> Vec<String> {
-    let nodes = &rt.core().tree.nodes;
-    let Some(ci) = nodes.iter().position(|n| n.key.as_deref() == Some(container_key)) else {
+    let tree = &rt.core().tree;
+    let Some(ci) = tree.find_slot(|n| n.key.as_deref() == Some(container_key)) else {
         return Vec::new();
     };
-    nodes
-        .iter()
-        .skip(ci + 1)
-        .take_while(|n| n.parent().is_some_and(|p| p >= ci))
-        .filter(|n| n.parent() == Some(ci))
-        .filter_map(|n| n.key.as_deref().map(str::to_owned))
+    tree.children(ci)
+        .filter_map(|i| tree.node(i).key.as_deref().map(str::to_owned))
         .collect()
 }
 

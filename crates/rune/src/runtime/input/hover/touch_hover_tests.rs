@@ -109,8 +109,7 @@ fn rig() -> Runtime<TouchHoverState> {
 
 fn node_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
         .id
@@ -156,7 +155,7 @@ fn assert_no_row_hover(rt: &Runtime<TouchHoverState>, allow_kbd_btn: bool, label
         );
     }
     let store = rt.scene.store();
-    for n in &rt.tree.nodes {
+    for n in rt.tree.iter_nodes() {
         if allow_kbd_btn
             && matches!(n.key.as_deref(), Some("kbd_btn" | "kbd_badge"))
         {

@@ -66,7 +66,7 @@ fn parked_slots_stay_resident_across_unrelated_commits_warm_unpark_and_evict() {
     assert_eq!(rt_m.commit.memo_reuse.parked.len(), 0);
     assert_eq!(rt_m.commit.layout.parked_count(), 0);
     assert_eq!(rt_m.commit.layout.staged_parked_count(), 0);
-    assert_eq!(rt_m.commit.layout.live_count(), rt_m.commit.memo.present_len);
+    assert_eq!(rt_m.commit.layout.live_count(), rt_m.tree.present_count());
 
     rt_m.update(|s, tx| {
         tx.instant();
@@ -139,7 +139,7 @@ fn focus_change_evict_memos_releases_parked_layout_slots() {
     assert_eq!(rt.commit.memo_reuse.parked.total_nodes(), 0);
     assert_eq!(rt.commit.layout.parked_count(), 0);
     assert_eq!(rt.commit.layout.staged_parked_count(), 0);
-    assert_eq!(rt.commit.layout.live_count(), rt.commit.memo.present_len);
+    assert_eq!(rt.commit.layout.live_count(), rt.tree.present_count());
 
     // Returning to Tab 0 rebuilds cleanly without stale parked slots.
     rt.update(|s, tx| {
@@ -147,6 +147,6 @@ fn focus_change_evict_memos_releases_parked_layout_slots() {
         s.active_tab = 0;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.commit.layout.live_count(), rt.commit.memo.present_len);
+    assert_eq!(rt.commit.layout.live_count(), rt.tree.present_count());
     assert_eq!(rt.commit.layout.parked_count(), rt.commit.memo_reuse.parked.total_nodes());
 }

@@ -192,7 +192,7 @@ fn key_index_matches_linear_scans_across_duplicate_nested_exiting_and_special_ke
         let mask = core.a11y_modal_mask();
         let rels_known = Relations::with_modal_mask(mask.as_ref());
         let rels_lazy = Relations::lazy();
-        for i in 0..core.tree.live_len() {
+        for (i, _) in core.tree.iter_slot_nodes() {
             assert_eq!(
                 rels_known.active_descendant(view, i),
                 core.a11y_active_descendant(i),

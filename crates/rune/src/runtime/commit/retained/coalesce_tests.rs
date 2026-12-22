@@ -85,7 +85,7 @@ fn assert_tree_parity<S: 'static>(
         b.tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (i, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+    for (i, (na, nb)) in a.tree.iter_nodes().zip(b.tree.iter_nodes()).enumerate() {
         assert_eq!(na.path.as_str(), nb.path.as_str(), "{label}: path at {i}");
         assert_eq!(na.key.as_deref(), nb.key.as_deref(), "{label}: key at {i}");
         assert_eq!(na.parent(), nb.parent(), "{label}: parent at {i}");

@@ -49,7 +49,7 @@ fn assert_bounds_parity<S: 'static>(
 ) {
     let core = rt.core();
     let expected_uncached = core.field_selection_bounds_uncached(&core.tree.nodes);
-    let actual_cached = core.field_selection_bounds_in(&core.tree.nodes);
+    let actual_cached = core.field_selection_bounds_in_tree();
     assert_eq!(
         actual_cached
             .as_ref()

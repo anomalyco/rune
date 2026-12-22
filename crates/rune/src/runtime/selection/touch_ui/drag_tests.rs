@@ -406,13 +406,13 @@ fn cx_touch_selection_snapshot_blocks_copy_under_secure_ancestor() {
     let staged = rt.state.seen.borrow().expect("Cx snapshot under secure ancestor");
     assert_eq!(staged.kind, TouchSelectionKind::FieldRange);
     assert!(staged.editable && !staged.can_copy, "Cx snapshot must block can_copy under .secure() ancestor");
-    let live = rt.core().touch_selection_snapshot_in(&rt.core().tree.nodes, None).expect("live snapshot");
+    let live = rt.core().touch_selection_snapshot_in_tree(None).expect("live snapshot");
     assert!(!live.can_copy, "live snapshot_in must block can_copy under .secure() ancestor");
 
     rt.update(|s, _| s.secure = false);
     rt.frame(0.0);
     assert!(rt.state.seen.borrow().expect("plain Cx snapshot").can_copy);
-    assert!(rt.core().touch_selection_snapshot_in(&rt.core().tree.nodes, None).unwrap().can_copy);
+    assert!(rt.core().touch_selection_snapshot_in_tree(None).unwrap().can_copy);
 
     rt.update(|s, _| s.secure = true);
     rt.frame(0.0);

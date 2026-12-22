@@ -119,7 +119,7 @@ fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
         b.tree.live_len(),
         "{label}: node count"
     );
-    for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
+    for (idx, (na, nb)) in a.tree.iter_nodes().zip(b.tree.iter_nodes()).enumerate() {
         let pa = a.scene.presented(na.id).expect("rt presented");
         let pb = b.scene.presented(nb.id).expect("fresh presented");
         assert_eq!(
@@ -621,9 +621,9 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
     assert!(rt.core().paint.keep.or_init().fits_stamp.is_some_and(|(g, ..)| g == g1));
     assert!(rt.core().commit.prev_summary_matches(
         g1,
-        rt.core().commit.memo.present_len,
+        rt.core().tree.present_count(),
         rt.core().tree.live_len(),
-        rt.core().tree.nodes.as_ptr() as usize,
+        rt.core().tree.storage_ptr(),
     ));
 
     // Next same-topology commit still hits `same_topo_known` fast path with zero mismatches.

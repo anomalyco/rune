@@ -699,8 +699,7 @@ fn retry_aborted_remount_never_publishes_clean_scrollport_and_revalidates_cleanl
     let scroll_id = rt_cand
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("vp"))
         .expect("scrollport")
         .id;

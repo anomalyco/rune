@@ -584,8 +584,7 @@ fn rejects_invalid_utf8_out_of_bounds_and_stale_requests() {
     let (core, mut app) = rt.split_mut();
     let path = core
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.id == nid)
         .unwrap()
         .path
@@ -837,8 +836,7 @@ fn pointer_cursor_passthrough_and_web_value_dispatch() {
     let path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("ed"))
         .unwrap()
         .path
@@ -887,7 +885,7 @@ fn opt_ed_view(s: &EdState, cx: &mut Cx<EdState>) -> El {
 }
 
 fn key_path<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
-    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
+    rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().path.to_string()
 }
 
 fn drain_del<S: 'static>(rt: &mut Runtime<S>, path: &str, nid: rune_motion::NodeId, payload: DelegateTextPayload) -> bool {

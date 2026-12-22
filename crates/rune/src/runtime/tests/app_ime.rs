@@ -527,7 +527,7 @@ fn a_field_the_app_lays_out_puts_the_input_method_where_its_lines_say() {
     rt.frame(0.0);
     assert_eq!(rt.ime_area, Some([20.0, 25.0, 2.0, 20.0]), "the caret after \"w\", on the app's second line");
     let i = rt.core().focused_index().expect("the field has focus");
-    assert_eq!(rt.core().caret_rect(&rt.core().tree.nodes, i), Some([20.0, 25.0, 1.5, 20.0]));
+    assert_eq!(rt.core().caret_rect_in_tree(i), Some([20.0, 25.0, 1.5, 20.0]));
     // At a line's end: the next line's start.
     rt.update(|s, _| s.field.set_selection(6, 6));
     rt.frame(0.0);
@@ -556,7 +556,7 @@ fn a_field_the_app_lays_out_reports_its_caret_where_it_is_drawn() {
     let area = rt.ime_area.expect("the field's input method area");
     assert_eq!(area, [30.0, 17.0, 2.0, 20.0], "the caret after \"He\", on the field drawn 12 points down");
     let i = rt.core().focused_index().expect("the field has focus");
-    assert_eq!(rt.core().caret_rect(&rt.core().tree.nodes, i), Some([30.0, 17.0, 1.5, 20.0]), "the caret where the geometry and the input method area put it");
+    assert_eq!(rt.core().caret_rect_in_tree(i), Some([30.0, 17.0, 1.5, 20.0]), "the caret where the geometry and the input method area put it");
 }
 
 /// A clause being converted that ends where the app's line breaks: the input method's area

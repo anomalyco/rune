@@ -31,7 +31,7 @@ fn settle_step<S: 'static>(rt: &mut Runtime<S>) {
 fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(
         memo_rt.commit.layout.live_count(),
-        memo_rt.commit.memo.present_len,
+        memo_rt.tree.present_count(),
         "{step}: live_count must equal present_len"
     );
     assert_eq!(
@@ -41,9 +41,8 @@ fn assert_parity<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: 
     );
     for (idx, (a, b)) in memo_rt
         .tree
-        .nodes
-        .iter()
-        .zip(&fresh_rt.tree.nodes)
+        .iter_nodes()
+        .zip(fresh_rt.tree.iter_nodes())
         .enumerate()
     {
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
@@ -525,8 +524,7 @@ fn remount_excludes_non_reusable_and_frozen_rows_from_flattened_cache() {
     assert_parity(&rt_m, &rt_f, "rebuild-after-unfreeze");
     assert!(
         rt_m.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter_map(|n| n.text())
             .any(|t| t.content.contains("Item 0 v2")),
         "unfrozen row 0 must reflect live version v2 without stale cached frozen text"
@@ -664,13 +662,13 @@ fn rebuild_reused_span_preserves_geometry_across_reuse_and_discard_rollback() {
         let stub = rt.tree.node(orig.0);
         assert!(stub.is_moved_stub(), "{label} must leave a moved_stub while measured");
         assert_eq!(
-            (stub.parent(), prev_g.local(&rt.tree.nodes, orig.0), prev_g.target(&rt.tree.nodes, orig.0), prev_g.inset(stub)),
+            (stub.parent(), prev_g.local_with_parent(stub, stub.parent().and_then(|p| rt.tree.get_node(p))), prev_g.target_of(stub, prev_g.origin(orig.0)), prev_g.inset(stub)),
             (orig.1, orig.2, orig.3, orig.4),
             "{label} moved_stub must retain original parent/local/target/inset"
         );
     }
     rt.core_mut().discard_measured(measured);
-    assert!(rt.tree.nodes.iter().all(|n| !n.is_moved_stub()));
+    assert!(rt.tree.iter_nodes().all(|n| !n.is_moved_stub()));
     assert_eq!(snap(&rt, "card"), card0);
     assert_eq!(snap(&rt, "inner"), inner0);
     assert_eq!(snap(&rt, "body"), body0);
@@ -808,8 +806,7 @@ fn rebuild_text_epoch_skip_fails_closed_on_epoch_bump_and_parked_stale_epoch() {
     assert_eq!(rt.commit.memo_reuse.committed_text_epoch, bumped);
     assert!(
         rt.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .filter(|n| !n.deferred_offscreen() && n.has_text())
             .all(|n| n.text_epoch() == bumped),
         "every live non-deferred text node (including reused live-card) must refresh to bumped epoch"

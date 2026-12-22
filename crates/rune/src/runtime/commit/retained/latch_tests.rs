@@ -368,8 +368,7 @@ fn retained_splice_reuses_nested_memo_nodes_taffy_and_text_layout() {
         let n = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("expected node");
         (n.id, n.taffy, n.rebuilt(), n.text_layout().and_then(|l| l.single()).cloned())
@@ -590,8 +589,7 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
         let n = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.path.as_str().contains(prefix) && n.key.as_deref() == Some(key))
             .expect("expected node");
         (n.id, n.taffy)
@@ -613,7 +611,7 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
     assert_eq!((right_id1, right_slot1), (right_id0, right_slot0));
     assert_ne!(left_id1, right_id0);
     assert_ne!(left_slot1, right_slot0);
-    let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
+    let ids: StdHashSet<_> = rt.core().tree.iter_nodes().map(|n| n.id).collect();
     assert_eq!(ids.len(), rt.core().tree.live_len());
 
     // 2. Restore phase 0 via full rebuild so `left` owns `left_captured`'s `FlattenedMemo`, then
@@ -637,7 +635,7 @@ fn retained_splice_cannot_steal_flattened_memo_from_sibling_region() {
     let (right_id2, right_slot2) = find_under(&rt, "right", "shared");
     assert_ne!(right_id2, left_id2);
     assert_ne!(right_slot2, left_slot2);
-    let ids: StdHashSet<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
+    let ids: StdHashSet<_> = rt.core().tree.iter_nodes().map(|n| n.id).collect();
     assert_eq!(ids.len(), rt.core().tree.live_len());
 }
 
@@ -728,10 +726,10 @@ fn exterior_above_and_span_y_targeting_exterior_anchor_keep_subtree_layout() {
             rt_iso.core().tree.live_len(),
         );
     }
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let full_nodes = &rt_full.core().tree.nodes;
-    assert_eq!(iso_nodes.len(), full_nodes.len());
-    for i in 0..iso_nodes.len() {
+    let iso_tree = &rt_iso.core().tree;
+    let full_tree = &rt_full.core().tree;
+    assert_eq!(iso_tree.live_len(), full_tree.live_len());
+    for (i, _) in iso_tree.iter_slot_nodes() {
         assert_eq!(rt_iso.node_target(i).map(f32::to_bits), rt_full.node_target(i).map(f32::to_bits));
     }
 }

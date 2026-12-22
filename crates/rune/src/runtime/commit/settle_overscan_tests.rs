@@ -15,7 +15,7 @@ use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo, 
 fn assert_bit_exact<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(memo_rt.animating, fresh_rt.animating, "{step}: animating mismatch");
     assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
-    for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
+    for (idx, (a, b)) in memo_rt.tree.iter_nodes().zip(fresh_rt.tree.iter_nodes()).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] id");
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
@@ -131,7 +131,7 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
     assert_bit_exact(&memo_rt, &fresh_rt, "mid-animation");
 
     let node_id = |rt: &Runtime<State>, key: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id
     };
     let banner_id = node_id(&memo_rt, "banner");
     let toast_id = node_id(&memo_rt, "toast");

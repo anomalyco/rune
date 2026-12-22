@@ -21,9 +21,9 @@ const THUMB: Color = Color { r: 0.62, g: 0.72, b: 0.86, a: 0.9 };
 
 fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
     let (iso_core, full_core) = (rt_iso.core(), rt_full.core());
-    let (iso_nodes, full_nodes) = (&iso_core.tree.nodes, &full_core.tree.nodes);
-    assert_eq!(iso_nodes.len(), full_nodes.len(), "{label}: node count mismatch");
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    let (iso_tree, full_tree) = (&iso_core.tree, &full_core.tree);
+    assert_eq!(iso_tree.live_len(), full_tree.live_len(), "{label}: node count mismatch");
+    for (i, (a, b)) in iso_tree.iter_nodes().zip(full_tree.iter_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at {i}");
         let (la, lb) = (iso_core.node_local(i), full_core.node_local(i));
         assert_eq!(
@@ -116,12 +116,12 @@ fn assert_full_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, lab
 }
 
 fn node_epoch_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> u32 {
-    rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}")).epoch
 }
 
 fn scroll_state_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a crate::runtime::types::ScrollState {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport keyed {key:?}"));
     &rt.core().scroll.scrolls[&n.id]
 }

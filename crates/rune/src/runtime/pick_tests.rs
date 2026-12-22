@@ -312,7 +312,7 @@ fn hover_snapshot_indexed_subtree_matches_reference_with_raise_portal_and_captur
     rt.core().collect_keyed_descendants(host_idx, 25.0, 25.0, &mut paths);
     let expected: Vec<String> = ["lifted", "front", "back"]
         .into_iter()
-        .map(|k| rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().path.to_string())
+        .map(|k| rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().path.to_string())
         .collect();
     assert_eq!(paths, expected);
 
@@ -372,8 +372,7 @@ fn collect_keyed_descendants_large_bfs_falls_back_cleanly() {
     assert_eq!((branch, leaf, sibling), (1, 2, 3));
     let leaf_path = rt.core().tree.node(leaf).path.to_string();
     let core = rt.core_mut();
-    core.tree.nodes.swap(leaf, sibling);
-    core.tree.root_origins.swap(leaf, sibling);
+    core.tree.swap_slots_for_test(leaf, sibling);
     core.tree.node_mut(leaf).set_parent(Some(0));
     core.tree.node_mut(sibling).set_parent(Some(branch));
     core.paint.drawn.swap(leaf, sibling);

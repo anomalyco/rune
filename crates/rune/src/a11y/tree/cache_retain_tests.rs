@@ -262,7 +262,7 @@ fn key_index_cache_reused_and_matches_relations() {
         let view = core.semantic_view();
         let mask = core.a11y_modal_mask();
         let rels = Relations::with_modal_mask_and_cache(mask.as_ref(), std::mem::take(cache));
-        for i in 0..core.tree.live_len() {
+        for (i, _) in core.tree.iter_slot_nodes() {
             assert_eq!(
                 rels.active_descendant(view, i),
                 core.a11y_active_descendant(i),
@@ -326,16 +326,14 @@ fn key_index_cache_reused_and_matches_relations() {
     let extra_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("extra"))
         .expect("extra node")
         .id;
     let overlay_opt_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("opt") && n.path.contains("overlay"))
         .expect("overlay opt node")
         .id;
@@ -560,8 +558,7 @@ fn presence_swap_without_nodes_gen_updates_a11y_tree_end_to_end() {
     let find_id = |rt: &Runtime<S>, key: &str, seg: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key) && n.path.contains(seg))
             .unwrap_or_else(|| panic!("missing node {key:?} in {seg:?}"))
             .id
@@ -575,7 +572,7 @@ fn presence_swap_without_nodes_gen_updates_a11y_tree_end_to_end() {
     let _ = step_and_assert(&mut rt, &mut link, &mut mirror, "start decoy exits");
 
     let outer_panel_id = crate::a11y::tree::element_id(
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel") && !n.path.contains("inner")).expect("outer panel").id,
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("panel") && !n.path.contains("inner")).expect("outer panel").id,
     );
     let inner_panel_id = find_id(&rt, "panel", "inner");
     let inner_title_id = find_id(&rt, "title", "inner");
@@ -631,7 +628,7 @@ fn presence_swap_without_nodes_gen_updates_a11y_tree_end_to_end() {
     rt2.frame(0.0);
     let (mut link2, mut mirror2) = activate_mirror(&mut rt2);
     let outer_panel_id2 = crate::a11y::tree::element_id(
-        rt2.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel") && !n.path.contains("inner")).expect("outer panel 2").id,
+        rt2.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("panel") && !n.path.contains("inner")).expect("outer panel 2").id,
     );
     let inner_panel_id2 = find_id(&rt2, "panel", "inner");
     let ng2 = rt2.core().tree.nodes_gen();

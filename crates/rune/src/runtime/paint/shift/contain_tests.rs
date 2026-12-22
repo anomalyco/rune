@@ -907,7 +907,7 @@ fn deep_scrolled_exiting_subtree_reuses_descendants_during_stationary_fade() {
 
         let vi0 = node_idx_by_key(&copy, "viewer");
         let v_end0 = copy.paint.keep.or_init().recs[vi0].end_from(vi0);
-        let viewer_ids: Vec<_> = copy.tree.nodes[vi0..v_end0].iter().map(|n| n.id).collect();
+        let viewer_ids: Vec<_> = (vi0..v_end0).map(|i| copy.tree.node(i).id).collect();
         let mi0 = node_idx_by_key(&copy, "md_root");
         assert!(copy.paint.inh_scratch[mi0].dy.abs() > 65_536.0, "scale={scale}: expected dy past 65536 pt, got {}", copy.paint.inh_scratch[mi0].dy);
         let r0_id = copy.tree.node(node_idx_by_key(&copy, "r-0")).id;

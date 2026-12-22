@@ -10,14 +10,14 @@ use crate::{
 const DT: f64 = 1.0 / 60.0;
 
 fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, label: &str) {
-    let iso_nodes = &rt_iso.core().tree.nodes;
-    let full_nodes = &rt_full.core().tree.nodes;
+    let iso_tree = &rt_iso.core().tree;
+    let full_tree = &rt_full.core().tree;
     assert_eq!(
-        iso_nodes.len(),
-        full_nodes.len(),
+        iso_tree.live_len(),
+        full_tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (i, (a, b)) in iso_nodes.iter().zip(full_nodes.iter()).enumerate() {
+    for (i, (a, b)) in iso_tree.iter_nodes().zip(full_tree.iter_nodes()).enumerate() {
         assert_eq!(
             a.path.as_str(),
             b.path.as_str(),
@@ -482,15 +482,13 @@ fn stretch_height_child_inside_auto_height_retained_host_matches_root_solve() {
         let st_iso = rt_iso
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("st"))
             .unwrap();
         let st_full = rt_full
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("st"))
             .unwrap();
         assert_eq!(

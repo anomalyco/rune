@@ -28,8 +28,7 @@ pub(super) fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 pub(super) fn find_node<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
@@ -546,15 +545,15 @@ fn live_text_reflow_supports_text_case_and_live_only_and_degrades_on_conflicts()
 
 pub(super) fn probe_reflow_subroot<S: 'static>(rt: &Runtime<S>, reflow_key: &str) -> Option<(usize, usize)> {
     let core = rt.core();
-    let present_len = core.commit.memo.present_len.min(core.tree.live_len());
+    let present = core.tree.present_count();
     let id = find_node(rt, reflow_key).id;
     let reflows = [super::LiveTextReflow { id, instant: true, snap_only: false }];
     super::reflow::find_reflow_subroot(
         &core.commit.layout,
-        &core.tree.nodes[..present_len],
+        &core.tree.nodes[..present],
         &core.tree.node_index,
         core.tree.fresh_input_indices(),
-        core.tree.key_index_for(&core.tree.nodes[..present_len], core.commit.commit_gen()),
+        core.tree.key_index_for(&core.tree.nodes[..present], core.commit.commit_gen()),
         &core.scene,
         &reflows,
     )

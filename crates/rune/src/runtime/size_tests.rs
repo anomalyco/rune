@@ -520,7 +520,7 @@ fn runtime_commit_compacts_interior_layout_holes_and_rest_survives_measure_conte
             "rest() must compact >25% interior layout holes to live count: peak={cap_peak} rest={cap_rest}"
         );
     }
-    for n in &rt.tree.nodes[..rt.commit.memo.present_len] {
+    for n in rt.tree.iter_present_nodes() {
         assert!(
             rt.commit.layout.mounted_style(n.id.0, n.taffy).is_some(),
             "present node {:?} taffy handle must stay valid after measure_content() + rest()",
@@ -700,7 +700,7 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     });
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
-    let oi = find(&rt.tree.nodes, "box");
+    let oi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
     let ni = find(&measured.nodes, "box");
     assert_eq!(rt.tree.node(oi).taffy, measured.nodes[ni].taffy, "resized node keeps its SlotId");
     let lay = if measured.owns_layout { &measured.layout } else { &rt.commit.layout };
@@ -710,7 +710,7 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
 
     rt.invalidate();
     rt.frame(1.0 / 60.0);
-    let bi = find(&rt.tree.nodes, "box");
+    let bi = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
     let before_local = rt.node_local(bi);
     assert_eq!(before_local.w, 140.0);
     assert_eq!(rt.node_inset(rt.tree.node(bi)), [4.0; 4]);
@@ -724,7 +724,7 @@ fn shared_slot_diff_and_release_hidden_preserve_geometry() {
     rt.invalidate();
     rt.frame(2.0 / 60.0);
     assert!(rt.tree.hidden_boxes.is_empty());
-    let bi2 = find(&rt.tree.nodes, "box");
+    let bi2 = rt.tree.find_slot(|n| n.key.as_deref() == Some("box")).unwrap();
     assert_eq!(rt.node_local(bi2), before_local);
 }
 
@@ -748,7 +748,9 @@ fn retained_splice_preserves_container_local_override() {
     let pinned = crate::runtime::MRect::new(base.x + 12.0, base.y + 8.0, base.w, base.h);
     {
         let c = rt.core_mut();
-        super::types::set_local_override(&mut c.tree.local_overrides, &mut c.tree.nodes[hi], pinned);
+        let mut ov = std::mem::take(&mut c.tree.local_overrides);
+        super::types::set_local_override(&mut ov, c.tree.node_mut(hi), pinned);
+        c.tree.local_overrides = ov;
     }
     rt.update_retained(|s, tx| {
         s.phase = 1;

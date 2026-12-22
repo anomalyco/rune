@@ -83,8 +83,7 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
     });
     rt.frame(DT);
 
-    let present_len = rt.core().commit.memo.present_len;
-    assert_eq!(present_len, 1, "only root remains mounted after removing all children");
+    assert_eq!(rt.core().tree.present_count(), 1, "only root remains mounted after removing all children");
     if rt.core().commit.layout.supports_subtree_layout() {
         assert!(
             rt.core().commit.layout.storage_stats().slot_capacity < 400,
@@ -97,7 +96,7 @@ fn exiting_live_text_and_reflow_nodes_survive_layout_store_compaction() {
             .tree
             .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("expected exiting node {key:?}"));
-        assert!(idx >= present_len, "{key} must sit in the retired exiting tail");
+        assert!(rt.core().tree.is_exiting(idx), "{key} must sit in the retired exiting tail");
         let n = rt.core().tree.node(idx);
         assert!(rt.core().is_exiting(n.id));
         assert!(rt.core().commit.layout.mounted_style(n.id.0, n.taffy).is_none());
@@ -836,7 +835,7 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
     let epoch_b0 = rt_b.core().text.text_epoch();
     rt_b.core_mut().text.invalidate_measurements();
     let lbl_b_id = find_node(&rt_b, "lbl").id;
-    let present_b = rt_b.core().commit.memo.present_len;
+    let present_b = rt_b.core().tree.present_count();
     assert!(
         rt_b.core_mut()
             .try_reflow_subtree(present_b, &[LiveTextReflow { id: lbl_b_id, instant: true, snap_only: false }])
@@ -875,7 +874,7 @@ fn mid_pass_fallback_invalidates_layout_cache_and_text_epoch() {
         assert!(rt.core().commit.layout.has_cached_layout(slot_taffy));
 
         rt.core_mut().tree.node_mut(lbl_idx).set_text_layout(None);
-        let present = rt.core().commit.memo.present_len;
+        let present = rt.core().tree.present_count();
         let _ = arm_subtree_epoch_bump(stage);
         let res = rt.core_mut().try_reflow_subtree(
             present,

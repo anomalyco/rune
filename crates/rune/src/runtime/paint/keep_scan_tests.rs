@@ -350,7 +350,7 @@ fn follow_keeps_preserves_paint_keep_and_matches_fresh_paint() { let _sp = rune_
     copy.core_mut().paint.keep.or_insert().force_copy = true;
     let mut fresh = setup();
 
-    let pane_id = strict.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pane")).unwrap().id;
+    let pane_id = strict.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("pane")).unwrap().id;
     let mut kept_during_follow = 0usize;
     let mut max_kept_on_follow = 0usize;
 
@@ -932,12 +932,12 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
         col().key("root").size(240.0, 240.0).child(group_a).child(group_b)
     }
 
-    let oracle_ends = |nodes: &[Node]| -> Vec<u32> {
-        let n = nodes.len();
+    let oracle_ends = |tree: &types::TreeState| -> Vec<u32> {
+        let n = tree.live_len();
         let mut end = vec![n as u32; n];
         let mut open: Vec<usize> = Vec::new();
-        for i in 0..n {
-            let parent = nodes[i].parent();
+        for (i, node) in tree.iter_slot_nodes() {
+            let parent = node.parent();
             while let Some(&r) = open.last()
                 && parent.is_none_or(|p| r > p)
             {
@@ -991,7 +991,7 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
             let k = copy.core().paint.keep.or_init();
             assert!(k.on, "{label}: PaintKeep must be active");
             assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
-            assert_eq!(k.subtree_len, oracle_ends(&copy.core().tree.nodes).into_iter().enumerate().map(|(i, e)| e - i as u32).collect::<Vec<_>>(), "{label}: k.subtree_len diverged from stack oracle");
+            assert_eq!(k.subtree_len, oracle_ends(&copy.core().tree).into_iter().enumerate().map(|(i, e)| e - i as u32).collect::<Vec<_>>(), "{label}: k.subtree_len diverged from stack oracle");
             assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
         }
         assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");
