@@ -483,13 +483,25 @@ fn end_overlay_frame_one_head_budget_protects_shown_until_full_frame() {
     assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), Some(HeadState::Resident));
     assert!(atlas.all_shown_current());
 
-    // Normal full frame without `img_main` MUST still evict `img_main` to honor the 1-head budget.
+    // Visible idle `rest()` after releasing submission pins must retain BOTH shown heads (and
+    // their atlas slots) under the 1-head budget until the next full frame.
     crate::unpin_atlas_after_submit(atlas.atlas_id());
+    atlas.rest();
+    assert_eq!(crate::head_state_for_test(img_main.pixels().id), Some(HeadState::Resident));
+    assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), Some(HeadState::Resident));
+    assert!(atlas.has_slot(img_main.pixels(), 0));
+    assert!(atlas.has_slot(img_overlay.pixels(), 0));
+
+    // Normal full frame without `img_main` MUST still evict `img_main` to honor the 1-head budget.
     assert!(atlas.place(img_overlay.pixels(), [192.0; 2]).is_some());
     atlas.end_frame();
     assert_eq!(crate::head_state_for_test(img_main.pixels().id), None);
     assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), Some(HeadState::Resident));
     crate::unpin_atlas_after_submit(atlas.atlas_id());
+
+    // Hidden/unseen rest MUST still evict the remaining head (volatile == 0).
+    atlas.rest_unseen();
+    assert_eq!(crate::head_state_for_test(img_overlay.pixels().id), None);
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
@@ -591,12 +603,19 @@ fn end_overlay_frame_evict_and_reregister_does_not_grow_atlas_shown() {
     crate::unpin_atlas_after_submit(win_b.atlas_id());
     assert_eq!(crate::residency::atlas_shown_len_for_test(win_b.atlas_id()), 1);
 
-    for _ in 0..10 {
+    for iter in 0..10u32 {
         // `win_a` evicts `img_a` under the shared 1-head budget.
         assert!(win_a.place(img_b.pixels(), [192.0; 2]).is_some());
         win_a.end_frame();
         crate::unpin_atlas_after_submit(win_a.atlas_id());
         assert_eq!(crate::head_state_for_test(img_a.pixels().id), None);
+
+        // Alternate between untouched overlay pruning (0 entries) and immediate re-registration
+        // before `end_overlay_frame()` (stale key pruned before inserting fresh head).
+        if iter % 2 == 0 {
+            win_b.end_overlay_frame();
+            assert_eq!(crate::residency::atlas_shown_len_for_test(win_b.atlas_id()), 0);
+        }
 
         // `win_b` re-registers `img_a` during an overlay frame without a full build.
         assert!(win_b.place(img_a.pixels(), [192.0; 2]).is_some());

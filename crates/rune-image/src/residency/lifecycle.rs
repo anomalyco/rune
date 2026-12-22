@@ -233,7 +233,8 @@ pub(crate) fn drain_events_since(cursor: &mut u64, scope: u64) -> Result<Vec<Res
 
 impl super::BudgetCoordinator {
     fn clear_pinned_for_atlas(&mut self, atlas_id: u64, keep_drawn: bool) {
-        let Self { heads, atlas_pinned, .. } = self;
+        let Self { heads, atlas_pinned, dirty_pinned_atlases, .. } = self;
+        dirty_pinned_atlases.remove(atlas_id);
         if let Some(pinned) = atlas_pinned.get_mut(&atlas_id) {
             for key in pinned.drain(..) {
                 if let Some(rec) = heads.get_mut(&key)
@@ -246,15 +247,17 @@ impl super::BudgetCoordinator {
     }
 
     fn pin_shown_for_submit(&mut self, atlas_id: u64) {
-        let Self { heads, atlas_shown, atlas_pinned, .. } = self;
-        let Some(shown) = atlas_shown.get(&atlas_id) else {
-            return;
-        };
-        if shown.is_empty() {
-            return;
+        let Self { heads, atlas_shown, atlas_pinned, dirty_shown_atlases, dirty_pinned_atlases, .. } = self;
+        let Some(shown) = atlas_shown.get_mut(&atlas_id) else { return; };
+        if dirty_shown_atlases.remove(atlas_id) {
+            shown.retain(|k| heads.get(k).is_some_and(|r| r.shown_last_frame.contains(atlas_id)));
         }
+        if shown.is_empty() { return; }
         let pinned = atlas_pinned.entry(atlas_id).or_default();
-        for &key in shown {
+        if dirty_pinned_atlases.remove(atlas_id) {
+            pinned.retain(|k| heads.get(k).is_some_and(|r| r.pinned_for_submit.contains(atlas_id)));
+        }
+        for &key in shown.iter() {
             if let Some(rec) = heads.get_mut(&key)
                 && rec.pinned_for_submit.insert(atlas_id)
             {
@@ -344,6 +347,7 @@ fn clear_atlas_refs_locked(c: &mut super::BudgetCoordinator, atlas_id: u64) {
     let shown = c.atlas_shown.remove(&atlas_id);
     let drawn = c.atlas_drawn.remove(&atlas_id);
     let pinned = c.atlas_pinned.remove(&atlas_id);
+    c.dirty_shown_atlases.remove(atlas_id); c.dirty_pinned_atlases.remove(atlas_id);
     for key in shown
         .into_iter()
         .flatten()
@@ -398,7 +402,7 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
                 actions.push(DeferredAction::Release(ctrl));
             }
         }
-        let _excess = c.enforce_locked(None, None, &mut actions);
+        let _excess = c.enforce_locked(None, (!include_shown).then_some(atlas_id), &mut actions);
     }
     run_actions(actions);
 }
@@ -770,6 +774,7 @@ pub fn reset_residency_for_test() {
         c.atlas_drawn.clear();
         c.atlas_shown.clear();
         c.atlas_pinned.clear();
+        c.dirty_shown_atlases = Default::default(); c.dirty_pinned_atlases = Default::default();
         c.dead_heads.clear();
         c.events.clear();
         c.next_event_seq = 0;

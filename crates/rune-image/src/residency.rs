@@ -208,6 +208,8 @@ struct BudgetCoordinator {
     atlas_drawn: FxHashMap<u64, Vec<HeadKey>>,
     atlas_shown: FxHashMap<u64, Vec<HeadKey>>,
     atlas_pinned: FxHashMap<u64, Vec<HeadKey>>,
+    dirty_shown_atlases: SmallAtlasSet,
+    dirty_pinned_atlases: SmallAtlasSet,
     /// Heads whose source handle dropped while still drawn/pinned; reaped in O(dead).
     dead_heads: Vec<HeadKey>,
     /// Bounded monotonic event log of head evictions and source drops so atlases stay O(changed).
@@ -317,9 +319,8 @@ impl BudgetCoordinator {
                 self.scopes_by_source.remove(&key.source_id);
             }
         }
-        for &aid in rec.shown_last_frame.as_slice() {
-            if let Some(list) = self.atlas_shown.get_mut(&aid) { list.retain(|k| *k != key); }
-        }
+        for &aid in rec.shown_last_frame.as_slice() { self.dirty_shown_atlases.insert(aid); }
+        for &aid in rec.pinned_for_submit.as_slice() { self.dirty_pinned_atlases.insert(aid); }
         if emit_evicted {
             self.push_event(ResidencyEvent::HeadEvicted {
                 scope: key.scope,
@@ -391,17 +392,20 @@ impl BudgetCoordinator {
     }
 
     fn finish_frame_lists(&mut self, atlas_id: u64, defer_unpin_until_submit: bool, clear_shown: bool) {
-        let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, .. } = self;
-        if clear_shown && let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
-            for key in old_shown.drain(..) {
-                // Keep membership for heads redrawn this frame so a 2-window shared head does not
-                // demote `Many -> One` and immediately reallocate `Box<Vec<u64>>` below.
-                if let Some(rec) = heads.get_mut(&key)
-                    && !rec.drawn_this_frame.contains(atlas_id)
-                {
-                    rec.shown_last_frame.remove(atlas_id);
+        let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, dirty_shown_atlases, dirty_pinned_atlases, .. } = self;
+        if clear_shown {
+            dirty_shown_atlases.remove(atlas_id);
+            if let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
+                for key in old_shown.drain(..) {
+                    // Keep membership for heads redrawn this frame so a 2-window shared head does not
+                    // demote `Many -> One` and immediately reallocate `Box<Vec<u64>>` below.
+                    if let Some(rec) = heads.get_mut(&key) && !rec.drawn_this_frame.contains(atlas_id) {
+                        rec.shown_last_frame.remove(atlas_id);
+                    }
                 }
             }
+        } else if dirty_shown_atlases.remove(atlas_id) && let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
+            old_shown.retain(|k| heads.get(k).is_some_and(|r| r.shown_last_frame.contains(atlas_id)));
         }
         let Some(drawn) = atlas_drawn.get_mut(&atlas_id) else {
             return;
@@ -413,22 +417,17 @@ impl BudgetCoordinator {
         shown.reserve(drawn.len());
         let mut pinned = defer_unpin_until_submit.then(|| {
             let list = atlas_pinned.entry(atlas_id).or_default();
+            if dirty_pinned_atlases.remove(atlas_id) {
+                list.retain(|k| heads.get(k).is_some_and(|r| r.pinned_for_submit.contains(atlas_id)));
+            }
             list.reserve(drawn.len());
             list
         });
         for key in drawn.drain(..) {
-            if let Some(rec) = heads.get_mut(&key)
-                && rec.drawn_this_frame.remove(atlas_id)
-            {
-                let added_shown = rec.shown_last_frame.insert(atlas_id);
-                if clear_shown || (added_shown && !shown.contains(&key)) {
-                    shown.push(key);
-                }
-                if let Some(list) = pinned.as_mut() {
-                    let added_pinned = rec.pinned_for_submit.insert(atlas_id);
-                    if clear_shown || (added_pinned && !list.contains(&key)) {
-                        list.push(key);
-                    }
+            if let Some(rec) = heads.get_mut(&key) && rec.drawn_this_frame.remove(atlas_id) {
+                if rec.shown_last_frame.insert(atlas_id) || clear_shown { shown.push(key); }
+                if let Some(list) = pinned.as_mut() && (rec.pinned_for_submit.insert(atlas_id) || clear_shown) {
+                    list.push(key);
                 }
             }
         }
@@ -608,6 +607,7 @@ pub fn set_gpu_budget(budget: Option<GpuBudget>) {
             c.atlas_drawn.clear();
             c.atlas_shown.clear();
             c.atlas_pinned.clear();
+            c.dirty_shown_atlases = SmallAtlasSet::Empty; c.dirty_pinned_atlases = SmallAtlasSet::Empty;
             c.dead_heads.clear();
             c.atlas_tail_pages.clear();
             c.atlas_tail_bytes = 0;
