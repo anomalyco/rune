@@ -130,14 +130,14 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
     match kind {
         #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
         Kind::Gif => {
-            let Ok((frames, size, icc, _)) =
-                super::frames::GifFrames::open(Arc::from(bytes), limits, true)
+            let Ok((mut frames, size, icc, _)) =
+                super::frames::GifFrames::open(bytes, limits.with_first_frame_only(true), true)
             else {
                 return AnimatedFirstFrame::NotAnimated;
             };
             decode_first_iter_frame(
-                CodecFrames::Gif(frames),
                 size,
+                || frames.next_frame(),
                 icc,
                 None,
                 crate::decode::orient::Orientation::NoTransforms,
@@ -151,16 +151,16 @@ pub(crate) fn decode_first_frame_rgba(bytes: &[u8], limits: ImageLimits) -> Anim
             if !has_png_actl(bytes) {
                 return AnimatedFirstFrame::NotAnimated;
             }
-            let Ok(Some((frames, size, icc, orient, _))) = super::frames::ApngFrames::open(
-                Arc::from(bytes),
+            let Ok(Some((mut frames, size, icc, orient, _))) = super::frames::ApngFrames::open(
+                bytes,
                 limits.with_first_frame_only(true),
                 true,
             ) else {
                 return AnimatedFirstFrame::NotAnimated;
             };
             decode_first_iter_frame(
-                CodecFrames::Apng(frames),
                 size,
+                || frames.next_frame(),
                 icc,
                 Some(bytes),
                 orient,
@@ -241,8 +241,8 @@ fn finish_first_frame_rgba(
     all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif")
 ))]
 fn decode_first_iter_frame(
-    mut frames: CodecFrames,
     size: (u32, u32),
+    first: impl FnOnce() -> Option<Result<RawAnimFrame, ImageError>>,
     icc_profile: Option<Vec<u8>>,
     cicp_bytes: Option<&[u8]>,
     orientation: crate::decode::orient::Orientation,
@@ -252,7 +252,7 @@ fn decode_first_iter_frame(
     if !limits.source_fits_alloc(w, h, 4) {
         return AnimatedFirstFrame::Done(Err(too_large()));
     }
-    let first = match frames.next() {
+    let first = match first() {
         Some(Ok(frame)) => frame,
         Some(Err(e)) => return AnimatedFirstFrame::Done(Err(e)),
         None => return AnimatedFirstFrame::NotAnimated,

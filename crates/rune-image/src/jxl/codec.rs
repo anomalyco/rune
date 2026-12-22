@@ -24,9 +24,9 @@ use crate::{ImageError, ImageLimits};
 
 /// Chunk size fed to `jxl-oxide` while locating the header and keyframe 0.
 const FEED_CHUNK: usize = 64 * 1024;
-/// Scratch buffer length (divisible by 1, 2, 3, and 4) for streaming non-RGBA or associated-alpha
-/// channels without allocating an extra full-frame intermediate buffer.
-const STREAM_SCRATCH_SAMPLES: usize = 3072;
+/// Scratch buffer length (divisible by 1, 2, 3, and 4) for streaming decoded pixels without
+/// allocating an extra full-frame intermediate buffer or pre-zeroing the RGBA8 output.
+pub(super) const STREAM_SCRATCH_SAMPLES: usize = 3072;
 
 #[cold]
 #[inline(never)]
@@ -220,13 +220,7 @@ fn stream_to_rgba8(
         }
     } else {
         match channels {
-            4 => {
-                pixels.resize(rgba_len, 0);
-                let written = stream.write_to_buffer(&mut pixels);
-                if written != rgba_len {
-                    return Err(invalid("incomplete RGBA pixel stream"));
-                }
-            }
+            4 => read_rgba_stream(&mut pixels, rgba_len, |buf| stream.write_to_buffer(buf))?,
             3 => {
                 let mut scratch = [0u8; STREAM_SCRATCH_SAMPLES];
                 loop {
@@ -271,6 +265,28 @@ fn stream_to_rgba8(
         return Err(invalid("incomplete pixel stream"));
     }
     Ok((w, h, pixels))
+}
+
+/// Streams an exact `rgba_len`-byte 4-channel RGBA8 frame into pre-reserved `pixels` via a fixed
+/// stack scratch buffer so `pixels` is never pre-zeroed before filling.
+pub(super) fn read_rgba_stream(
+    pixels: &mut Vec<u8>,
+    rgba_len: usize,
+    mut write_chunk: impl FnMut(&mut [u8]) -> usize,
+) -> Result<(), ImageError> {
+    let mut scratch = [0u8; STREAM_SCRATCH_SAMPLES];
+    while pixels.len() < rgba_len {
+        let rem = (rgba_len - pixels.len()).min(scratch.len());
+        let n = write_chunk(&mut scratch[..rem]);
+        if n == 0 || n > rem {
+            break;
+        }
+        pixels.extend_from_slice(&scratch[..n]);
+    }
+    if pixels.len() != rgba_len || write_chunk(&mut [0u8; 4]) != 0 {
+        return Err(invalid("incomplete RGBA pixel stream"));
+    }
+    Ok(())
 }
 
 #[inline]

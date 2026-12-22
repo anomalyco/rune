@@ -441,3 +441,46 @@ fn jxl_enforces_image_limits_before_allocating_while_allowing_exact_rgba_budget(
     // Truncated codestream fails cleanly with no panic.
     assert!(rgba_with_limits(&RGB_LOSSLESS_3X2[..8], ImageLimits::new()).is_err());
 }
+
+#[cfg(all(feature = "jxl", not(all(target_arch = "wasm32", target_os = "unknown"))))]
+#[test]
+fn jxl_rgba_stream_handles_multi_chunk_parity_and_rejects_short_or_trailing() {
+    let scratch = codec::STREAM_SCRATCH_SAMPLES;
+    assert_eq!(scratch % 4, 0);
+    let incomplete = Err(ImageError("JPEG XL: incomplete RGBA pixel stream".into()));
+
+    let run = |src: &[u8], rgba_len: usize, chunk_cap: usize| -> Result<Vec<u8>, ImageError> {
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(rgba_len).unwrap();
+        let cap = pixels.capacity();
+        let mut pos = 0usize;
+        let res = codec::read_rgba_stream(&mut pixels, rgba_len, |buf| {
+            assert!(!buf.is_empty() && buf.len() <= scratch);
+            assert_eq!(buf.len() % 4, 0);
+            let n = (src.len() - pos).min(buf.len()).min(chunk_cap);
+            buf[..n].copy_from_slice(&src[pos..pos + n]);
+            pos += n;
+            n
+        });
+        assert_eq!(pixels.capacity(), cap, "must not reallocate past reserved rgba_len");
+        res.map(|()| pixels)
+    };
+
+    for rgba_len in [0usize, 16, scratch, scratch * 2 + 12] {
+        let expected: Vec<u8> = (0..rgba_len)
+            .map(|i| ((i.wrapping_mul(37)) ^ (i >> 4)).wrapping_add(1) as u8)
+            .collect();
+        for chunk_cap in [scratch, 100, 4] {
+            assert_eq!(run(&expected, rgba_len, chunk_cap), Ok(expected.clone()));
+            if rgba_len >= 4 {
+                assert_eq!(run(&expected[..rgba_len - 4], rgba_len, chunk_cap), incomplete);
+                assert_eq!(run(&[], rgba_len, chunk_cap), incomplete);
+            }
+            for extra in [1usize, 4] {
+                let mut trailing = expected.clone();
+                trailing.extend(std::iter::repeat_n(0xA5, extra));
+                assert_eq!(run(&trailing, rgba_len, chunk_cap), incomplete);
+            }
+        }
+    }
+}

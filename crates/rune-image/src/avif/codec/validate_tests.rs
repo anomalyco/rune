@@ -439,3 +439,23 @@ fn convert_appends_multi_batch_odd_dimensions_and_reuses_buffers() {
         assert_eq!(&hdr_out[i * 4..i * 4 + 4], &[v, v, v, 255], "hdr color px {i}");
     }
 }
+
+#[test]
+fn rgba_layout_invariants_guarantee_tight_nonempty_exact_float_bounds() {
+    use super::super::checked_rgba_bytes_with;
+
+    let max = crate::MAX_SIDE as usize;
+    let limits = ImageLimits::new();
+    assert!(checked_rgba_bytes_with(0, 1, limits).is_err());
+    assert!(checked_rgba_bytes_with(1, 0, limits).is_err());
+    assert!(checked_rgba_bytes_with(max + 1, 1, limits).is_err());
+    for (w, h) in [(1, 1), (3, 5), (67, 65), (3840, 2160), (max, max)] {
+        let (rw, rh, bytes) = checked_rgba_bytes_with(w, h, limits).unwrap();
+        assert_eq!((rw as usize, rh as usize), (w, h));
+        let stride = rw.checked_mul(4).unwrap();
+        assert_eq!(stride as usize * rh as usize, bytes);
+        assert!(u32::try_from(bytes).is_ok());
+        assert_eq!(((rw as f32) as u32, (rh as f32) as u32), (rw, rh));
+        assert!(w.checked_mul(16).is_some());
+    }
+}

@@ -59,29 +59,31 @@ impl Iterator for CodecFrames {
     fn next(&mut self) -> Option<Self::Item> {
         match self {
             #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
-            Self::Gif(g) => g.next(),
+            Self::Gif(g) => g.next_frame(),
             #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
             Self::WebP(w) => w.next(),
             #[cfg(feature = "png")]
-            Self::Apng(p) => p.next(),
+            Self::Apng(p) => p.next_frame(),
         }
     }
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
-pub(crate) struct GifFrames {
-    reader: rune_codecs::gif::OwnedGifDecoder<Arc<[u8]>>,
+pub(crate) struct GifFrames<B = Arc<[u8]>> {
+    reader: rune_codecs::gif::OwnedGifDecoder<B>,
     width: u32,
     height: u32,
-    canvas: Option<Vec<u8>>,
+    pub(super) canvas: Option<Vec<u8>>,
+    pub(super) frame_buf: Vec<u8>,
     max_alloc: u64,
+    first_frame_only: bool,
     ended: bool,
 }
 
 #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
-impl GifFrames {
+impl<B: AsRef<[u8]>> GifFrames<B> {
     pub(crate) fn open(
-        bytes: Arc<[u8]>,
+        bytes: B,
         limits: ImageLimits,
         scaled: bool,
     ) -> Result<(Self, (u32, u32), Option<Vec<u8>>, Option<u32>), ImageError> {
@@ -109,15 +111,16 @@ impl GifFrames {
             rune_codecs::gif::Repeat::Finite(n @ 1..) => Some(u32::from(n).saturating_add(1)),
             rune_codecs::gif::Repeat::Finite(0) | rune_codecs::gif::Repeat::Infinite => None,
         };
+        let first_frame_only = limits.first_frame_only();
         Ok((
-            Self { reader, width: w, height: h, canvas: None, max_alloc, ended: false },
+            Self { reader, width: w, height: h, canvas: None, frame_buf: Vec::new(), max_alloc, first_frame_only, ended: false },
             (w, h),
             icc,
             plays,
         ))
     }
 
-    fn next(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
+    pub(super) fn next_frame(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
         use rune_codecs::gif::DisposalMethod;
 
         if self.ended {
@@ -129,18 +132,7 @@ impl GifFrames {
             Some(n) if (n as u64) <= self.max_alloc => n,
             _ => return Some(Err(over_budget())),
         };
-        if self.canvas.is_none() {
-            let mut buf = Vec::new();
-            if buf.try_reserve_exact(canvas_len).is_err() {
-                return Some(Err(over_budget()));
-            }
-            buf.resize(canvas_len, 0);
-            self.canvas = Some(buf);
-        }
-        let non_disposed = self.canvas.as_mut().unwrap();
-
-        let mut frame_buf = Vec::new();
-        let (left, top, fw, fh, dispose, delay_ms) = match self.reader.next_frame_into(&mut frame_buf) {
+        let (left, top, fw, fh, dispose, delay_ms) = match self.reader.next_frame_into(&mut self.frame_buf) {
             Ok(Some(f)) => (
                 u32::from(f.left) as usize,
                 u32::from(f.top) as usize,
@@ -158,12 +150,29 @@ impl GifFrames {
             }
         };
 
-        if (frame_buf.len() as u64) > self.max_alloc {
+        if (self.frame_buf.len() as u64) > self.max_alloc {
             return Some(Err(over_budget()));
         }
-        if fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) != Some(frame_buf.len()) {
+        if fw.checked_mul(fh).and_then(|n| n.checked_mul(4)) != Some(self.frame_buf.len()) {
             return Some(Err(ImageError("GIF frame buffer size mismatch".into())));
         }
+
+        // `rune_codecs::gif` already emits `[0, 0, 0, 0]` for transparent pixels and opaque RGB
+        // with alpha `255`, matching compositing onto a fresh transparent-black canvas.
+        let full = left == 0 && top == 0 && fw == w && fh == h;
+        if self.canvas.is_none() && full && self.first_frame_only {
+            self.ended = true;
+            return Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: core::mem::take(&mut self.frame_buf), delay_ms }));
+        }
+        let non_disposed = match self.canvas.as_mut() {
+            Some(buf) => buf,
+            None => {
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(canvas_len).is_err() { return Some(Err(over_budget())); }
+                buf.resize(canvas_len, 0);
+                self.canvas.insert(buf)
+            }
+        };
 
         let blend_and_dispose = |dispose: DisposalMethod, prev: &mut [u8; 4], cur: &mut [u8; 4]| {
             if cur[3] == 0 {
@@ -176,23 +185,23 @@ impl GifFrames {
             }
         };
 
-        let out = if left == 0 && top == 0 && fw == w && fh == h {
+        let out = if full {
             for (prev, cur) in non_disposed
                 .as_chunks_mut::<4>()
                 .0
                 .iter_mut()
-                .zip(frame_buf.as_chunks_mut::<4>().0.iter_mut())
+                .zip(self.frame_buf.as_chunks_mut::<4>().0.iter_mut())
             {
                 blend_and_dispose(dispose, prev, cur);
             }
-            frame_buf
+            core::mem::take(&mut self.frame_buf)
         } else {
             let mut composed = Vec::new();
             if composed.try_reserve_exact(canvas_len).is_err() {
                 return Some(Err(over_budget()));
             }
             composed.extend_from_slice(non_disposed);
-            let frame_px = frame_buf.as_chunks::<4>().0;
+            let frame_px = self.frame_buf.as_chunks::<4>().0;
             let prev_px = non_disposed.as_chunks_mut::<4>().0;
             let out_px = composed.as_chunks_mut::<4>().0;
             for fy in 0..fh {
@@ -213,6 +222,10 @@ impl GifFrames {
             }
             composed
         };
+        if self.first_frame_only {
+            self.ended = true;
+            (self.canvas, self.frame_buf) = (None, Vec::new());
+        }
 
         Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: out, delay_ms }))
     }
@@ -575,8 +588,8 @@ pub(super) fn blend_over(dst: &mut [u8; 4], src: [u8; 4]) {
 /// 16-bit PNG samples are rounded to 8 bits via `(v + 128) / 257` (nearest-integer PNG spec
 /// scaling, matching still PNG decode) rather than truncated to the high byte.
 #[cfg(feature = "png")]
-pub(crate) struct ApngFrames {
-    reader: rune_codecs::png::OwnedApngDecoder<Arc<[u8]>>,
+pub(crate) struct ApngFrames<B = Arc<[u8]>> {
+    reader: rune_codecs::png::OwnedApngDecoder<B>,
     width: u32,
     height: u32,
     current: Option<Vec<u8>>,
@@ -588,9 +601,9 @@ pub(crate) struct ApngFrames {
 }
 
 #[cfg(feature = "png")]
-impl ApngFrames {
+impl<B: AsRef<[u8]>> ApngFrames<B> {
     pub(crate) fn open(
-        bytes: Arc<[u8]>,
+        bytes: B,
         limits: ImageLimits,
         scaled: bool,
     ) -> Result<Option<(Self, (u32, u32), Option<Vec<u8>>, crate::decode::orient::Orientation, Option<u32>)>, ImageError> {
@@ -598,7 +611,8 @@ impl ApngFrames {
         let max_pixels = if scaled { limits.max_source_pixels() } else { limits.max_pixels() };
         let max_alloc = if scaled { limits.max_source_alloc() } else { limits.max_alloc() };
 
-        let header = rune_codecs::png::read_header(&bytes).map_err(map_codec_err)?;
+        let raw = bytes.as_ref();
+        let header = rune_codecs::png::read_header(raw).map_err(map_codec_err)?;
         let (w, h) = (header.width, header.height);
         if w == 0 || h == 0 || w > max_side || h > max_side {
             return Err(over_budget());
@@ -607,22 +621,27 @@ impl ApngFrames {
         let max_bytes = usize::try_from(max_alloc.saturating_add(overhead)).unwrap_or(usize::MAX);
         let decode_limits = rune_codecs::DecodeLimits::new(max_side, max_side, max_pixels, max_bytes);
 
-        let reader = match rune_codecs::png::OwnedApngDecoder::new(Arc::clone(&bytes), decode_limits) {
+        let fallback_orient = if super::decode::has_png_actl(raw) {
+            crate::scaled::png_exif_orientation(raw)
+        } else {
+            crate::decode::orient::Orientation::NoTransforms
+        };
+        let reader = match rune_codecs::png::OwnedApngDecoder::new(bytes, decode_limits) {
             Ok(r) => r,
             Err(rune_codecs::CodecError::MissingData) => return Ok(None),
             Err(e) => return Err(map_codec_err(e)),
         };
         let actl = reader.animation_control();
         let icc = reader.info().icc_profile().map(<[u8]>::to_vec);
-        let mut orientation = reader
+        let orientation = match reader
             .info()
             .exif
             .as_deref()
             .and_then(crate::decode::orient::Orientation::from_exif_chunk)
-            .unwrap_or(crate::decode::orient::Orientation::NoTransforms);
-        if orientation == crate::decode::orient::Orientation::NoTransforms {
-            orientation = crate::scaled::png_exif_orientation(&bytes);
-        }
+        {
+            Some(o) if o != crate::decode::orient::Orientation::NoTransforms => o,
+            _ => fallback_orient,
+        };
         let plays = if actl.num_plays == 0 { None } else { Some(actl.num_plays) };
         let remaining = if limits.first_frame_only() { actl.num_frames.min(1) } else { actl.num_frames };
 
@@ -645,7 +664,7 @@ impl ApngFrames {
         )))
     }
 
-    fn next(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
+    pub(super) fn next_frame(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
         use rune_codecs::png::{BlendOp, DisposeOp};
 
         let remaining = self.remaining.checked_sub(1)?;
