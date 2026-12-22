@@ -79,7 +79,7 @@ fn nearest_rounded_ancestor_clip(
         }
         let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
             if anc.vis.radii() != [0.0; 4] {
-                rt.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
+                rt.scene_presented_at(p, anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
             } else {
                 [anc.vis.clip_radius.unwrap_or(0.0); 4]
             }

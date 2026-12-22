@@ -185,7 +185,7 @@ fn resolve_resting_top_down(
         }
     };
     let (p, origin, exact_size) =
-        scene.presented_stationary_top_down(n.id, parent_id, parent_origin)?;
+        crate::runtime::motion::scene_access::presented_stationary_top_down(scene, n.id, parent_id, parent_origin)?;
     if p.phase != Phase::Present
         || scene.store().is_node_animating(n.id)
         || !p.rect.x.is_finite()

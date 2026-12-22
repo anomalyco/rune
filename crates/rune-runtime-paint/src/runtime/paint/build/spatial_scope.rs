@@ -153,7 +153,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
             self.spill_active_spatial();
             return 1.0;
         }
-        let own_off = self.scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own_off = self.scene_get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let (top, left) = (p.rect.y - own_off.y + pinh.dy, p.rect.x - own_off.x + pinh.dx);
         let row_h = self.paint.row_h_at(i);
         let h = if row_h >= 0.0 { row_h } else { p.rect.h };

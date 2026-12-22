@@ -128,7 +128,7 @@ impl PaintBuildSnapshotNodeCoreExt for RuntimeCore {
         );
         let looped = if has_rot_loop { loop_value.unwrap_or(0.0) } else { 0.0 };
         let base_turn = if self.scene.store().has(node_id, P_ICON_TURN) {
-            self.scene.get(node_id, P_ICON_TURN).unwrap_or(n.vis.icon_turn)
+            self.scene_get(node_id, P_ICON_TURN).unwrap_or(n.vis.icon_turn)
         } else {
             n.vis.icon_turn
         };
@@ -357,12 +357,12 @@ impl SnapshotNodeBoxInner for RuntimeCore {
         let hov_v = if !focus_flat
             && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(node_id, P_HOVER_C))
         {
-            self.scene.get(node_id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(node_id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || self.scene.store().is_animating(node_id, P_PRESS_C) {
-            self.scene.get(node_id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(node_id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };

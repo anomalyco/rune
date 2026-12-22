@@ -650,7 +650,7 @@ fn remap_kept_inh_cold_with_parent(
 
 #[inline(always)]
 fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, local_h: f32, dy: f32, row_h: f32, snap_off: bool, s: f32) -> Option<[f32; 2]> {
-    let rect = if snap_off { scene.exact_rect(n.id).or_else(|| scene.presented(n.id).map(|p| p.rect))? } else { scene.presented(n.id)?.rect };
+    let rect = if snap_off { scene_access::exact_rect(scene, n.id).or_else(|| scene_access::presented(scene, n.id).map(|p| p.rect))? } else { scene_access::presented(scene, n.id)?.rect };
     let mut raw_edges = rect.edges();
     raw_edges[1] += dy;
     raw_edges[3] += dy;
@@ -674,7 +674,7 @@ fn presented_y_edges(scene: &rune_motion::Scene, n: &Node, local_h: f32, dy: f32
     (scene, n, local_h, row_h): (&rune_motion::Scene, &Node, f32, f32),
 ) -> [f32; 4] {
     if h.snap_off() {
-        if let Some(exact) = scene.exact_rect(n.id) {
+        if let Some(exact) = scene_access::exact_rect(scene, n.id) {
             let mut raw = exact.edges();
             (raw[0], raw[2], raw[1], raw[3]) = (raw[0] + h.dx, raw[2] + h.dx, raw[1] + h.dy, raw[3] + h.dy);
             if row_h >= 0.0 { raw[3] = raw[1] + row_h; }

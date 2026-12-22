@@ -60,7 +60,7 @@ impl PaintContentIconCoreExt for RuntimeCore {
             0.0
         };
         let base_turn = if self.scene.store().has(n.id, P_ICON_TURN) {
-            self.scene.get(n.id, P_ICON_TURN).unwrap_or(n.vis.icon_turn)
+            self.scene_get(n.id, P_ICON_TURN).unwrap_or(n.vis.icon_turn)
         } else {
             n.vis.icon_turn
         };
@@ -76,8 +76,7 @@ impl PaintContentIconCoreExt for RuntimeCore {
         let stroke_scale = n.vis.icon_stroke_scale;
         let anim_rate = n.vis.icon_anim_rate;
         let icon_playback = self
-            .scene
-            .get(node_id, P_ICON_PROGRESS)
+            .scene_get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         let icon_one_color = n.vis.icon_one_color;

@@ -90,7 +90,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             let n = self.tree.node(i);
             let inherited_group = n.parent().map_or(0.0, |p| self.paint.inh_mod_of(&self.paint.inh_scratch[p]).group);
             let next_group = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else {
                 inherited_group
             };
@@ -100,7 +100,7 @@ impl PaintBuildLayersColdCoreExt for RuntimeCore {
             let Some(parent) = n.parent().filter(|&p| self.tree.node(p).vis_flags.blend() == crate::render::Blend::PlusLighter) else {
                 continue;
             };
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let mut opacity = p.opacity * n.vis.layer_opacity;
             opacity *= group_factor(&self.scene, focus_keyboard, focus_path, n, group_lit(&self.scene, n, inherited_group));
             if fades(n.looping.as_deref().copied())

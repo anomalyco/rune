@@ -285,7 +285,7 @@ impl NodeLoopSample {
         && (!a.is_flight || (a.flight_dest_none && a.has_children && pixel_snap::frames(&n.vis)))
         && n.above.is_none()
         && let (Some(rest_key), Some((exact_rest, rest_y64))) =
-            (a.rest, scene.exact_rest_with_y_f64(n.id))
+            (a.rest, scene_access::exact_rest_with_y_f64(scene, n.id))
     {
         let rf = pose::rest_size_frac(scene, n, a.size_frac);
         let rsz = [
@@ -327,7 +327,7 @@ impl NodeLoopSample {
         if a.pcold.in_scroll
             && a.s > 0.0
             && a.s.is_finite()
-            && let Some((exact_now, now_y64, _)) = scene.exact_scroll_pose(n.id)
+            && let Some((exact_now, now_y64, _)) = scene_access::exact_scroll_pose(scene, n.id)
         {
             let h_now = if growth_row { f64::from(a.row_h) } else { f64::from(exact_now.h) };
             let h_rest = f64::from(exact_rest.h);
@@ -378,7 +378,7 @@ impl NodeLoopSample {
         && let Some(rest_key) = a.rest
     {
         let rf = pose::rest_size_frac(scene, n, a.size_frac);
-        let exact_rest = scene.exact_rest(n.id).unwrap_or(rest_key);
+        let exact_rest = scene_access::exact_rest(scene, n.id).unwrap_or(rest_key);
         let rsz = [
             exact_rest.w * rf[0].unwrap_or(1.0),
             exact_rest.h * rf[1].unwrap_or(1.0),
@@ -553,8 +553,8 @@ impl NodeLoopSample {
     if !s.is_finite() || s <= 0.0 {
         return None;
     }
-    let (exact_rest, rest_y64) = scene.exact_rest_with_y_f64(id)?;
-    let now_y64 = scene.exact_y_f64(id)?;
+    let (exact_rest, rest_y64) = scene_access::exact_rest_with_y_f64(scene, id)?;
+    let now_y64 = scene_access::exact_y_f64(scene, id)?;
     let dy_px = (now_y64 - rest_y64) * f64::from(s);
     (dy_px.is_finite() && quantize_px_f64(dy_px) != 0.0)
         .then(|| rune_motion::snap::snap_rect(exact_rest, s))

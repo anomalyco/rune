@@ -160,7 +160,7 @@ fn node_disallows_live_rect(rt: &RuntimeCore, i: usize) -> bool {
         })
         || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         || rt.paint.row_h_at(i) >= 0.0
-        || rt.scene.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+        || rt.scene_get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
 /// Clears dangling `spatial_id` tags and hit spatial runs when a frame emitted only `LiveRect`
@@ -229,7 +229,7 @@ pub(super) fn try_open_spatial_live_rect(
         || pcold.group_hidden || pcold.group_rect != inh::DEFAULT_GROUP_RECT
         || !rt.paint.row_dy.is_empty() || p.phase != Phase::Present || p.blur != 0.0
         || !p.mask.is_none() || !is_identity_transform(p.transform)
-        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene.rest(id).is_some()
+        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene_rest(id).is_some()
     {
         return false;
     }
@@ -298,7 +298,7 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
             while let Some(c) = sub.next(&rt.tree) {
                 let cn = rt.tree.node(c);
                 if cn.hidden() || rt.paint.inh_scratch[c].anchor_hidden() { continue; }
-                let Some(cp) = rt.scene.presented(cn.id) else { continue; };
+                let Some(cp) = rt.scene_presented_at(c, cn.id) else { continue; };
                 if !rt.paint.seen.get(c).copied().unwrap_or(false)
                     || rt.paint.spatial.cur_sid_of(c) != lr.sid
                 {
@@ -314,7 +314,7 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
                 if node_disallows_live_rect(rt, c) || inh_disallows_live_rect(&c_pinh, c_pmod, c_pcold)
                     || c_pcold.snap_parent.is_some() || cp.blur != 0.0 || !cp.mask.is_none()
                     || !is_identity_transform(cp.transform)
-                    || rt.scene.store().is_animating(cn.id, prop::FRAME) || rt.scene.rest(cn.id).is_some()
+                    || rt.scene.store().is_animating(cn.id, prop::FRAME) || rt.scene_rest(cn.id).is_some()
                 {
                     rt.paint.spatial.pure_scroll_stamp = None;
                     return;
@@ -356,7 +356,7 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
         } else {
             rt.paint.spatial.waiting_wake_at = Some(due);
             for &id in &ids[..count] {
-                if let Some(p) = rt.scene.presented(id) {
+                if let Some(p) = rt.scene_presented(id) {
                     let tracks_fp = rt.scene.store().node_tracks_fingerprint(id);
                     rt.paint.spatial.waiting_nodes.push(SpatialWaitingNode {
                         node_id: id, pos: [p.rect.x.to_bits(), p.rect.y.to_bits()],
@@ -394,7 +394,7 @@ fn is_hidden_in_both_frames(rt: &RuntimeCore, changed: &[Presented], idx: usize,
         let ah = rt.paint.inh_scratch[anc];
         if ah.opacity <= 0.001 && rt.paint.inh_mod_of(&ah).hit_opacity <= 0.001 {
             let anc_id = rt.tree.node(anc).id;
-            let presented_hidden = rt.scene.presented(anc_id).is_some_and(|ap| ap.opacity <= 0.001 && ap.phase != Phase::Entering);
+            let presented_hidden = rt.scene_presented_at(anc, anc_id).is_some_and(|ap| ap.opacity <= 0.001 && ap.phase != Phase::Entering);
             let stayed_hidden = !changed.iter().any(|cp| cp.node == anc_id && (cp.opacity > 0.001 || cp.phase == Phase::Entering));
             if presented_hidden && stayed_hidden && !store.is_moving(anc_id, prop::PRESENCE_OPACITY) {
                 return true;
@@ -466,7 +466,7 @@ pub(super) fn absorb_spatial_live_changes(
         let vb = visual_bits(p);
         let size_ok = size_within_tol(p.rect, lr.visual.size, s);
         if lr.node_idx != idx || sid == 0 || sid >= MAX_SPATIAL_NODES
-            || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
+            || store.is_animating(p.node, prop::FRAME) || rt.scene_rest(p.node).is_some()
             || !visual_eq_except_size(&vb, &lr.visual) || !size_ok
             || transform_bits(p.transform) != lr.transform
             || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != lr.tracks_fp
@@ -514,7 +514,7 @@ pub(super) fn absorb_spatial_live_changes(
             } else {
                 size_within_tol(p.rect, ch.visual.size, s)
             };
-            if ch.node_idx != idx || store.is_animating(p.node, prop::FRAME) || rt.scene.rest(p.node).is_some()
+            if ch.node_idx != idx || store.is_animating(p.node, prop::FRAME) || rt.scene_rest(p.node).is_some()
                 || !visual_eq_except_size(&vb, &ch.visual) || !size_ok
                 || transform_bits(p.transform) != ch.transform
                 || store.node_tracks_fingerprint_except(p.node, prop::FRAME.id) != ch.tracks_fp

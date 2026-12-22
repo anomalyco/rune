@@ -515,7 +515,7 @@ fn try_extend_keep_sibling(
         || (sr_next.flags & shift::HAS_OUTLINE_GLYPH) != 0
         || next_len == 0 || next_end > tree.slot_cap() || r_next.subtree_len as usize != next_len
         || (has_prev_dot_cycles && k.has_prev_dot_cycle_in_subtree(next))
-        || r_next_inst[0] != inst_hi || !scene.is_presented(node_next.id)
+        || r_next_inst[0] != inst_hi || !scene_access::is_presented_at(scene, next, node_next.id)
         || cull_shift.is_some_and(|&(_, pc, cc)| !spatial_empty::offscreen_empty_across_cull_shift(tree, next, next_end, r_next, sr_next, pc, cc))
     {
         return None;

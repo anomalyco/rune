@@ -156,7 +156,7 @@ pub(super) fn verify_self_origin_node(
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
     if anim
         && !steps
-        && (rt.scene.rest(n.id).is_some()
+        && (rt.scene_rest(n.id).is_some()
             || (in_scroll && in_scroll_rest_fallback(&rt.scene, n.id, s).is_some()))
     {
         return None;
@@ -205,7 +205,7 @@ pub(super) fn has_unrecomputable_text_hit(rt: &RuntimeCore, n: &Node, mask: u8) 
 #[inline(always)]
 pub(super) fn recompute_node_drawn(rt: &RuntimeCore, idx: usize, dx: f32, dy: f32, s: f32) -> [f32; 4] {
     let n = rt.tree.node(idx);
-    let p = rt.scene.presented(n.id).unwrap();
+    let p = rt.scene_presented_at(idx, n.id).unwrap();
     let (_, sr) = offscreen_node_rect_px(&p, n, rt.geom(), dx, dy, rt.paint.row_h_at(idx), s);
     [sr[0] / s, sr[1] / s, (sr[2] - sr[0]) / s, (sr[3] - sr[1]) / s]
 }
@@ -259,7 +259,7 @@ pub(super) fn resting_parent_x_matches(
     for_hit: bool,
 ) -> Option<[f32; 4]> {
     let idx = tree.slot_of_id(id)?;
-    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene.presented(id)?);
+    let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene_access::presented_at(scene, idx, id)?);
     let (mut rect_pt, _) = offscreen_node_rect_px(&p, n, geom, h.dx, h.dy, paint.row_h_at(idx), s);
     if h.opacity <= 0.001 && paint.inh_cold_of(&h).group_hidden {
         let gr = n

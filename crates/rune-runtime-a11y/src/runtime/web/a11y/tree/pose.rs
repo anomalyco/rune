@@ -195,7 +195,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     ) -> ([f32; 4], MirrorPose) {
         let n = self.tree.node(i);
         let own_force_drawn = !contiguous
-            || !self.scene.contains(n.id)
+            || !self.scene_contains_at(i, n.id)
             || (self.tree.has_above && n.above.is_some())
             || n.vis.screen_box();
         let drawn_fallback = || {
@@ -207,17 +207,17 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
         }
         let parent_id = n.parent().map(|p| self.tree.node(p).id);
         let Some((exact, y0_raw, anchor_y)) =
-            self.scene.resting_child_world_pose(n.id, parent_id, (up.scene_origin[0], up.scene_origin[1]))
+            self.scene_resting_child_world_pose(n.id, parent_id, (up.scene_origin[0], up.scene_origin[1]))
         else {
             return drawn_fallback();
         };
         let x0_raw = if let Some((pres, [ox, _])) =
-            self.scene.presented_resting_with_parent_origin(n.id, up.scene_origin)
+            self.scene_presented_resting_with_parent_origin(n.id, up.scene_origin)
             && pres.parent == parent_id
         {
             ox
         } else {
-            self.scene.exact_x_f64(n.id).unwrap_or_else(|| f64::from(exact.x))
+            self.scene_exact_x_f64_at(i, n.id).unwrap_or_else(|| f64::from(exact.x))
         };
         let mut extra = up.extra;
         let row_dy = if !self.paint.row_dy_exact.is_empty() {
@@ -237,8 +237,8 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
             extra[1] += f64::from(stuck[1]);
         }
         if n.handlers.get().is_some_and(|h| h.press_offset.is_some()) {
-            extra[0] += f64::from(self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0));
-            extra[1] += f64::from(self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0));
+            extra[0] += f64::from(self.scene_get_at(i, n.id, P_PRESS_OX).unwrap_or(0.0));
+            extra[1] += f64::from(self.scene_get_at(i, n.id, P_PRESS_OY).unwrap_or(0.0));
         }
         let base_w = f64::from(exact.w).max(0.0);
         let row_h = self.paint.row_h_at(i);

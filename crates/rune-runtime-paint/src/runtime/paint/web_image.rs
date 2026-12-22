@@ -134,7 +134,7 @@ impl PaintWebImageCoreExt for RuntimeCore {
             }
             let raw_radii = anc.vis.clip_corners.unwrap_or_else(|| {
                 if anc.vis.radii() != [0.0; 4] {
-                    self.scene.presented(anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
+                    self.scene_presented_at(p, anc.id).map_or_else(|| anc.vis.radii(), |pr| pr.radius.0)
                 } else {
                     [anc.vis.clip_radius.unwrap_or(0.0); 4]
                 }

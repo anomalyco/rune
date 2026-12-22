@@ -301,8 +301,8 @@ pub(super) fn record_slots(rt: &mut RuntimeCore) {
         {
             continue;
         }
-        if rt.scene.exact_rest(node_id).is_some()
-            || !rt.scene.presented(node_id).is_some_and(|p| {
+        if rt.scene_exact_rest(node_id).is_some()
+            || !rt.scene_presented_at(i, node_id).is_some_and(|p| {
                 p.phase == rune_motion::Phase::Present
                     && p.blur == 0.0
                     && p.mask.is_none()

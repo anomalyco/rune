@@ -561,7 +561,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             if crate::runtime::scroll::drawn::wrap_phase_px(f64::from(sl.parent_phase) + f64::from(phase_px)).to_bits() != sl.snap_phase.to_bits() {
                 return Err("motion: a scroll");
             }
-            let next_held = self.scene.presented(vn.id).is_some_and(|p| {
+            let next_held = self.scene_presented_at(v, vn.id).is_some_and(|p| {
                 self.bottom_offset(v, p.rect.edges()[3]).is_some_and(|b| (next_offset - b).abs() < 0.5)
             });
             let (total_ddx, total_ddy) = (-(next_drawn_x - sl.painted_drawn[0]), -(next_drawn_y - sl.painted_drawn[1]));

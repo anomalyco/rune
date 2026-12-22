@@ -125,7 +125,7 @@ impl PresentedOriginStack {
     ) -> Option<rune_motion::Presented> {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let (p, origin, child_intent) =
-            scene.presented_with_parent_origin(node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+            scene_access::presented_with_parent_origin(scene, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
@@ -148,7 +148,7 @@ impl PresentedOriginStack {
     ) -> Option<[f32; 4]> {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, floor);
         let (edges, origin, child_intent) =
-            scene.offscreen_rect_with_parent_origin(node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+            scene_access::offscreen_rect_with_parent_origin(scene, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
@@ -177,7 +177,7 @@ impl PresentedOriginStack {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let parent_anc_moving =
             (raw_intent & Self::RIGID_STATE_KNOWN) == 0 || (raw_intent & Self::RIGID_ANC_MOVING) != 0;
-        let (pose, origin, child_intent, anc_moving) = scene.rigid_child_pose_with_parent_origin(
+        let (pose, origin, child_intent, anc_moving) = scene_access::rigid_child_pose_with_parent_origin(scene,
             node_id,
             parent_id,
             parent_origin,
@@ -268,7 +268,7 @@ impl PresentedOriginStack {
     if let Some(rests) = rests
         && let Some(end) = scene.path_end(n.id)
     {
-        let own_off = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own_off = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let mut e = end.translated(own_off).edges();
         if row_h >= 0.0 {
             e[3] = e[1] + row_h;
@@ -369,7 +369,7 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
         if !on {
             return (1.0, 1.0, false);
         }
-        let cur = scene.get(n.id, prop).unwrap_or(1.0);
+        let cur = scene_access::get(scene, n.id, prop).unwrap_or(1.0);
         let anim = store.is_animating(n.id, prop);
         let end = if anim { store.target(n.id, prop).unwrap_or(cur) } else { cur };
         (cur, end, anim)
@@ -480,9 +480,9 @@ fn loop_visible_inner(
 ) -> bool {
     let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
-            let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            let mut o = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if let Some(pid) = counter_parent_id {
-                let po = scene.get(pid, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                let po = scene_access::get(scene, pid, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                 o.x += po.x;
                 o.y += po.y;
             }

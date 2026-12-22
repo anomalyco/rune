@@ -114,7 +114,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             || deferred_touches.0.iter().chain(deferred_touches.1)
                 .any(|&(_, p)| p != scroll_prop && is_spatial_prop(p));
         let has_active_non_scroll_track = has_deferred_non_scroll_track
-            || (!self.scene.is_all_resting()
+            || (!self.scene_is_all_resting()
                 && store.active().chain(store.touched())
                     .any(|(_, p)| p != scroll_prop && is_spatial_prop(p)));
         let non_scroll_spatial = self.animating && {
@@ -125,7 +125,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let spatial_changed = digest_changed || has_active_non_scroll_track || non_scroll_spatial
             || self.paint.drawn_rect_wrote || has_growth || growth_settled || has_fold;
         let caret_changed = can_use_prev && cache.cur.has_caret
-            && (caret_sel_rev != cache.cur.caret_sel_rev || (self.animating && !self.scene.is_all_resting()));
+            && (caret_sel_rev != cache.cur.caret_sel_rev || (self.animating && !self.scene_is_all_resting()));
 
         cache.next_build_id = cache.next_build_id.wrapping_add(1).max(1);
         let next_build_id = cache.next_build_id;
@@ -189,7 +189,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             && cache.dirty.can_scan_unclaimed_gaps(prev_slot_cap, UNCLAIMED_SCAN_LIMIT);
         let strict_preorder = is_preorder && !has_exiting
             && (!can_use_prev || (!cache.cur.has_exiting && !cache.cur.has_non_contig))
-            && self.scene.len() == n_nodes;
+            && self.scene_len() == n_nodes;
         cache.spatial_dirty.clear();
         if can_use_prev && !deferred_overflow {
             for &(id, prop) in deferred_touches.0.iter().chain(deferred_touches.1) {
@@ -197,7 +197,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     cache.spatial_dirty.push(idx);
                 }
             }
-            if !self.scene.is_all_resting() {
+            if !self.scene_is_all_resting() {
                 for (id, prop) in store.active().chain(store.touched()) {
                     if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < slot_cap {
                         cache.spatial_dirty.push(idx);

@@ -360,12 +360,12 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         let n_nodes = guard.core.tree.slot_cap();
         if crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree)
             .enumerate()
-            .any(|(pos, i)| i != pos || guard.core.scene.presented(guard.core.tree.node(i).id).is_none())
+            .any(|(pos, i)| i != pos || guard.core.scene_presented_at(i, guard.core.tree.node(i).id).is_none())
         {
             let mut next_elem = 0usize;
             let mut remap: Vec<Option<usize>> = vec![None; n_nodes];
             for i in crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree) {
-                if guard.core.scene.presented(guard.core.tree.node(i).id).is_some() {
+                if guard.core.scene_presented_at(i, guard.core.tree.node(i).id).is_some() {
                     remap[i] = Some(next_elem);
                     next_elem += 1;
                 }

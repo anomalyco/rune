@@ -116,12 +116,12 @@ impl PaintBorderCoreExt for RuntimeCore {
             0.0
         };
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
-            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || self.scene.store().is_animating(n.id, P_PRESS_C) {
-            self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };

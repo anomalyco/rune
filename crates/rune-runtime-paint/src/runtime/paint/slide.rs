@@ -382,7 +382,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     ) -> [f32; 4] {
         if !Self::slide_glides(tree, motion, reduced_motion, i) || !Self::slide_pair(tree, motion, i) { return r; }
         let n = tree.node(i);
-        let ow = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let ow = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let ow = [ow.x, ow.y];
         let here = Anchor { node: n.id, rect, offset: ow, k, s, size: { let (w, h) = geom.size(n); [grid(w, s), grid(h, s)] }, y: [r[1], r[3]] };
         let c = &mut self.keep.or_insert().cycles;
@@ -422,16 +422,16 @@ impl PaintStateSlideExt for paint_state::PaintState {
             Err(why) => { self.keep.or_insert().cycles.missed = Some(why); return; }
         };
         let n = tree.node(i);
-        let off = |j: usize| scene.get(tree.node(j).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let off = |j: usize| scene_access::get_at(scene, j, tree.node(j).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let (ow, oc) = (off(i), off(counter));
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
         let (parent_dx, anchor_x, anchor_to_x) = (parent.dx, pcold.anchor[0], pcold.anchor_to[0]);
         let unscaled_2d = (k - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
         let snap_disabled = parent.snap_off() || n.vis_flags.no_pixel_snap();
-        let exact_x64 = scene.exact_x_f64(n.id);
-        let exact_r = scene.exact_rect(n.id);
-        let presented_scale_ok = scene.presented(n.id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() <= 1e-5);
+        let exact_x64 = scene_access::exact_x_f64(scene, n.id);
+        let exact_r = scene_access::exact_rect(scene, n.id);
+        let presented_scale_ok = scene_access::presented_at(scene, i, n.id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() <= 1e-5);
         let screen_units_ok = !n.vis.resolve_screen_units(pcold.screen_units).screen_text && !n.vis.screen_box();
         let can_update_drawn = exact_x64.is_some()
             && exact_r.is_some()
@@ -535,7 +535,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
                     && t.cold.pills.is_empty() && t.cold.inline_boxes.is_empty() && t.cold.line_widgets.is_empty())
                 && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise();
             if !plain { return Err("a slide over input"); }
-            still &= scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
+            still &= scene_access::presented_at(scene, j, m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
                 && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                 && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())));
         }

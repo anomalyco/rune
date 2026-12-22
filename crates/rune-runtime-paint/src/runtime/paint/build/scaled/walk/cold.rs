@@ -358,7 +358,7 @@ pub(super) fn certify_offscreen_subtree_cull(
     let n_target = core.node_target(ctx.i);
     for j in (ctx.i + 1)..ctx.end {
         let d = tree.node(j);
-        if (!pass.all_resting && !core.scene.is_resting(d.id)) || d.sticky.is_some() {
+        if (!pass.all_resting && !core.scene_is_resting(d.id)) || d.sticky.is_some() {
             return None;
         }
         if let Some(vc) = d.vis.cold.get() {

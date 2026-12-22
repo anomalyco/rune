@@ -547,7 +547,7 @@ fn push_leaf_control_runs(
             while let Some(j) = cur.next() {
                 if map.dfs_of(j).is_none_or(|jd| jd >= end_dfs) { break; }
                 let skip = (rp && core.tree.is_exiting(j))
-                    || (j != root_idx && { let id = core.tree.node(j).id; core.is_exiting(id) || !core.scene.contains(id) });
+                    || (j != root_idx && { let id = core.tree.node(j).id; core.is_exiting(id) || !core.scene_contains_at(j, id) });
                 if skip || !visit(j) { cur.skip_subtree(j); }
             }
         }

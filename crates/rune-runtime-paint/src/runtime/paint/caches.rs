@@ -276,7 +276,7 @@ impl PaintStateCachesExt for PaintState {
         if let Some(scales) = self.static_scales.get_mut()
             && !scales.is_empty()
         {
-            scales.retain(|id, _| scene.contains(*id));
+            scales.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, *id));
         }
     }
 
@@ -315,10 +315,10 @@ impl PaintStateCachesExt for PaintState {
             if let Some(caches) = self.node_caches.get_mut()
                 && !caches.is_empty()
             {
-                caches.retain(|id, _| scene.contains(*id));
+                caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, *id));
             }
             if !resident_caches.is_empty() {
-                resident_caches.retain(|id, _| scene.contains(NodeId(*id)));
+                resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, NodeId(*id)));
             }
         }
     }

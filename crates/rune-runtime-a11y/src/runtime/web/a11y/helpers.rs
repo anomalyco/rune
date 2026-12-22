@@ -351,7 +351,7 @@ fn descendant_label_inner(
             }
             if j != root {
                 let id = core.tree.node(j).id;
-                if core.is_exiting(id) || !core.scene.contains(id) {
+                if core.is_exiting(id) || !core.scene_contains_at(j, id) {
                     cur.skip_subtree(j);
                     continue;
                 }

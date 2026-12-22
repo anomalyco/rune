@@ -59,7 +59,7 @@ fn has_anchored_overlay_targeting(
     let exiting = |idx: usize| -> bool {
         let mut cur = Some(idx);
         while let Some(c) = cur {
-            if matches!(scene.phase(tree.node(c).id), Some(rune_motion::Phase::Exiting { .. })) {
+            if matches!(scene_access::phase_at(scene, c, tree.node(c).id), Some(rune_motion::Phase::Exiting { .. })) {
                 return true;
             }
             cur = tree.node(c).parent();
@@ -196,7 +196,7 @@ fn x_shows_stable(at: [f32; 4], dx: f32, was: bool, clip: [f32; 4], vp: [f32; 4]
                 continue;
             }
             let (Some(ex_x64), Some(ex)) =
-                (scene.exact_x_f64(nj.id), scene.exact_rect(nj.id))
+                (scene_access::exact_x_f64(scene, nj.id), scene_access::exact_rect(scene, nj.id))
             else {
                 continue;
             };
@@ -297,7 +297,7 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
                 return;
             }
         };
-        let ow = scene.get(tree.node(i).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let ow = scene_access::get_at(scene, i, tree.node(i).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         if !ow.x.is_finite() || !ow.y.is_finite() || (ow.x * s).abs() >= MAX_MARQUEE_PX {
             self.keep.or_insert().cycles.missed = Some("a marquee out of range");
             return;
@@ -411,16 +411,16 @@ impl PaintStateSlideMarqueeExt for paint_state::PaintState {
             {
                 return Err("a marquee over dynamic or clipped text");
             }
-            let Some(p) = scene.presented(m.id) else { return Err("a marquee missing presented state") };
+            let Some(p) = scene_access::presented_at(scene, j, m.id) else { return Err("a marquee missing presented state") };
             if p.blur != 0.0 || !p.mask.is_none() || p.transform.rotate != 0.0 || has_presented_3d(scene, m)
                 || m.static_scale != 1.0 || m.scale_track()
                 || crate::runtime::paint::build::pose::size_frac(scene, m)[0].is_some()
                 || m.vis.resolve_screen_units(pcold.screen_units).screen_text
                 || m.vis.screen_box()
-                || (!m.hidden() && scene.exact_x_f64(m.id).is_none())
+                || (!m.hidden() && scene_access::exact_x_f64(scene, m.id).is_none())
                 || (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5
                 || (j == i && p.opacity != 1.0)
-                || (j != i && scene.get(m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))
+                || (j != i && scene_access::get(scene, m.id, prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO))
                 || (p.rect.x * s).abs() >= MAX_MARQUEE_PX || ((p.rect.x + p.rect.w) * s).abs() >= MAX_MARQUEE_PX
             {
                 return Err("a marquee over nested transforms");

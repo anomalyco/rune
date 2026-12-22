@@ -88,7 +88,7 @@ pub(super) fn pure_scroll_blocks_rigid(rt: &RuntimeCore, len: usize) -> bool {
 pub(super) fn node_spills_active_rigid(rt: &RuntimeCore, i: usize) -> bool {
     if rt.paint.spatial.active_rigid_sid().is_none() { return false; }
     let n = rt.tree.node(i);
-    n.looping.is_some() || rt.scene.rest(n.id).is_some() || rt.scene.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+    n.looping.is_some() || rt.scene_rest(n.id).is_some() || rt.scene_get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
 /// Rebases descendant `i`'s presented pose into the active enclosing `RigidTranslate` scope's
@@ -131,7 +131,7 @@ fn node_disallows_rigid(rt: &RuntimeCore, i: usize, id: NodeId) -> bool {
         || n.vis.layer_opacity < 1.0 || n.static_scale != 1.0 || n.vis.uniform_scale_xy() != 1.0
         || n.scale_track() || n.handlers.get().is_some_and(|h| h.press_offset.is_some())
         || pose::size_frac(&rt.scene, n) != [None, None] || rt.paint.row_h_at(i) >= 0.0
-        || rt.scene.get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
+        || rt.scene_get(id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
         || n.vis.cold.get().is_some_and(|c| {
             matches!(c.paint_contain, Some(PaintContain::Origin(_)))
                 || c.clip_in_scroll || c.no_offset_snap || c.hover_scale.is_some() || c.group_scale.is_some()
@@ -223,7 +223,7 @@ pub(super) fn try_open_spatial_rigid_translate(
         || !live_leaf::is_identity_transform(p.transform)
         || !(p.rect.x.is_finite() && p.rect.y.is_finite() && p.rect.w > 0.0 && p.rect.h > 0.0
             && p.rect.w.is_finite() && p.rect.h.is_finite() && s.is_finite() && s > 0.0)
-        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene.rest(id).is_some()
+        || rt.scene.store().is_animating(id, prop::FRAME) || rt.scene_rest(id).is_some()
     {
         return false;
     }
@@ -414,7 +414,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
             };
             let matches = if rp.is_resting {
                 pose_ok(rp.rect, rp.anchor) && resting_visual_eq(&rp, &ch.visual, ch.transform) && (rp.opacity > 0.001) == ch.visible
-            } else if let Some(cp) = rt.scene.presented(cn.id) {
+            } else if let Some(cp) = crate::runtime::motion::scene_access::presented_at(&rt.scene, c, cn.id) {
                 pose_ok(cp.rect, cp.anchor)
                     && live_leaf::visual_eq_except_size(&live_leaf::visual_bits(&cp), &ch.visual)
                     && live_leaf::transform_bits(cp.transform) == ch.transform

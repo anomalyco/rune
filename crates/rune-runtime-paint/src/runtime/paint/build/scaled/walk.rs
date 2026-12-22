@@ -242,7 +242,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
             write_drawn,
             tree_order,
             can_cull_subtrees,
-            all_resting: self.scene.is_all_resting(),
+            all_resting: self.scene_is_all_resting(),
             saved_scroll_drawn: Vec::new(),
             layers,
             active_cache: None,
@@ -331,7 +331,7 @@ impl PaintIsolatedNodesWith for RuntimeCore {
             let presented_opt = if use_origin_stack {
                 origin_stack.get(&self.scene, i, node_id, node_parent, has_children)
             } else {
-                self.scene.presented(node_id)
+                self.scene_presented_at(i, node_id)
             };
 
             let Some(mut p) = presented_opt else {
@@ -352,7 +352,7 @@ impl PaintIsolatedNodesWith for RuntimeCore {
             };
             let n = self.tree.node(i);
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
-            if snap_disabled && let Some(exact) = self.scene.exact_rect(n.id) {
+            if snap_disabled && let Some(exact) = self.scene_exact_rect(n.id) {
                 p.rect = exact;
             }
             let parent_cold = pinh.cold;

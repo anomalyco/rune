@@ -211,8 +211,8 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
         if (own_flags & F_CARET_MAYBE) != 0 && tspec.is_some() && self.caret_browsing_host_of(i).is_some() {
             own_flags |= F_CARET_BROWSABLE;
         }
-        let in_scene = self.scene.contains(n.id);
-        let is_resting = in_scene && (self.scene.is_all_resting() || self.scene.is_pose_settled(n.id));
+        let in_scene = self.scene_contains_at(i, n.id);
+        let is_resting = in_scene && (self.scene_is_all_resting() || self.scene_is_pose_settled(n.id));
         let geom_hash = if env.same_topology && !env.layout_changed && (own_flags & F_POSITIONED_TEXT) == 0
             && let Some(pr) = prev_r
             && (pr.flags & F_SUBTREE_GONE) == 0

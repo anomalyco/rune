@@ -141,13 +141,13 @@ impl PaintIsolatedNodeWith for RuntimeCore {
         let base_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
         let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
         let group = if hover_owner {
-            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             pmod.group
         };
         let pcold_in = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
         let (pressed, press_to) = match n.vis.cold.get().and_then(|c| c.press_color) {
-            Some(c) => (self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
+            Some(c) => (self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
             None => (pcold_in.pressed, pcold_in.press_to),
         };
         let track = if n.looping.is_some() { self.motion.loop_track(n.id) } else { None };
@@ -186,14 +186,14 @@ impl PaintIsolatedNodeWith for RuntimeCore {
         let press_xy = presented_press_scale_xy(&self.scene, n, nt);
         let has_press_offset = n.handlers.get().is_some_and(|h| h.press_offset.is_some());
         let press_off = if has_press_offset {
-            [self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0)]
+            [self.scene_get(n.id, P_PRESS_OX).unwrap_or(0.0), self.scene_get(n.id, P_PRESS_OY).unwrap_or(0.0)]
         } else {
             [0.0; 2]
         };
         let sequence = track.filter(|_| {
             matches!(n.looping.as_ref().map(|l| l.kind), Some(rune_motion::LoopKind::Sequence(_)))
         });
-        let static_k = (if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * n.vis.uniform_scale_xy();
+        let static_k = (if n.scale_track() { self.scene_get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * n.vis.uniform_scale_xy();
         let own_sc_rest = p.transform.scale.x
             * press_k
             * sequence.and_then(|l| l.pose(lnow, self.reduced_motion)).map_or(1.0, |pose| pose.scale);

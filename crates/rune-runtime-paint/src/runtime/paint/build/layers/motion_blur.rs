@@ -68,11 +68,11 @@ impl PaintBuildLayersMotionBlurCoreExt for RuntimeCore {
         let mut d_angle = 0.0f32;
         let mut d_scale = 0.0f32;
         let mut lin_resize = [0.0f32; 2];
-        if has_live_xy && let Some(v) = self.scene.get(n.id, P_MOTION_BLUR) {
+        if has_live_xy && let Some(v) = self.scene_get(n.id, P_MOTION_BLUR) {
             disp_pt[0] += v.x * exposure;
             disp_pt[1] += v.y * exposure;
         }
-        if has_live_affine && let Some(c) = self.scene.get(n.id, P_MOTION_BLUR_AFFINE) {
+        if has_live_affine && let Some(c) = self.scene_get(n.id, P_MOTION_BLUR_AFFINE) {
             disp_pt[0] += c.0[0] * exposure;
             disp_pt[1] += c.0[1] * exposure;
             d_angle += c.0[2] * exposure;
@@ -115,13 +115,13 @@ impl PaintBuildLayersMotionBlurCoreExt for RuntimeCore {
                 if store.is_animating(n.id, prop::SCALE)
                     && let Some(vs) = store.velocity::<f32>(n.id, prop::SCALE)
                 {
-                    let cur = self.scene.get(n.id, prop::SCALE).unwrap_or(1.0).abs().max(1e-3);
+                    let cur = self.scene_get(n.id, prop::SCALE).unwrap_or(1.0).abs().max(1e-3);
                     d_scale += (vs / cur) * exposure;
                 }
                 if store.is_animating(n.id, P_SCALE)
                     && let Some(vs) = store.velocity::<f32>(n.id, P_SCALE)
                 {
-                    let cur = self.scene.get(n.id, P_SCALE).unwrap_or(1.0).abs().max(1e-3);
+                    let cur = self.scene_get(n.id, P_SCALE).unwrap_or(1.0).abs().max(1e-3);
                     d_scale += (vs / cur) * exposure;
                 }
             }

@@ -241,7 +241,7 @@ impl PaintBuildScrollPoseRigidCoreExt for RuntimeCore {
         let raw_overflow = st
             .prev_layout_overflow
             .unwrap_or_else(|| self.scroll_layout_overflow(i));
-        let rest_rect = |id| self.scene.rest(id).or_else(|| self.scene.presented(id).map(|p| p.rect));
+        let rest_rect = |id| self.scene_rest(id).or_else(|| self.scene_presented(id).map(|p| p.rect));
         let rest_lag = self
             .scroll_content(i)
             .and_then(|c| {
