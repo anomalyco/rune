@@ -272,6 +272,13 @@ impl NodeArgs {
         Some(prop)
     }
 
+    fn peek(&self, name: &str) -> Option<&Prop> {
+        self.over
+            .rposition_some(name)
+            .or_else(|| self.base.rposition_some(name))
+            .map(|(_, prop)| prop)
+    }
+
     #[inline]
     fn is_used(&self, idx: usize, name: &str, has_override: bool) -> bool {
         let used = self.used.get();
@@ -366,11 +373,45 @@ impl NodeArgs {
         })
     }
 
-    pub fn on_hover(&self, el: El, name: &str) -> El {
-        let key = self.key();
+    fn attach_handler(
+        &self,
+        el: El,
+        name: &str,
+        hook: fn(El, Rc<Callback>, Option<Rc<str>>) -> El,
+    ) -> El {
         match self.handler(name) {
-            Some(h) => (self.attach.hover)(el, h.0, key),
+            Some(h) => hook(el, h.0, self.key()),
             None => el,
+        }
+    }
+
+    pub fn on_hover(&self, el: El, name: &str) -> El {
+        self.attach_handler(el, name, self.attach.hover)
+    }
+
+    pub fn on_middle_press(&self, el: El, name: &str) -> El {
+        self.attach_handler(el, name, self.attach.middle)
+    }
+
+    pub fn on_drag(&self, el: El, name: &str) -> El {
+        self.attach_handler(el, name, self.attach.drag)
+    }
+
+    pub fn on_link(&self, el: El, name: &str) -> El {
+        self.attach_handler(el, name, self.attach.link)
+    }
+
+    /// Attaches a scroll handler when `scrollX` or `scrollY` is enabled, leaving them unconsumed.
+    pub fn on_scroll(&self, el: El, name: &str) -> El {
+        let Some(h) = self.handler(name) else {
+            return el;
+        };
+        let scrolls = matches!(self.peek("scrollY"), Some(Prop::Bool(true)))
+            || matches!(self.peek("scrollX"), Some(Prop::Bool(true)));
+        if scrolls {
+            (self.attach.scroll)(el, h.0, self.key())
+        } else {
+            el
         }
     }
 }
