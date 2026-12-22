@@ -2,9 +2,8 @@
 //! [`super::PromisedFile`] and the platform drop sources and targets.
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::path::{Component, Path};
-
-use rune_core::fx::FxHashSet;
 
 /// Maximum leaf filename size enforced in both UTF-8 bytes (POSIX `NAME_MAX`) and UTF-16 code
 /// units (Windows `FILEDESCRIPTORW::cFileName` holds 260 units including the NUL terminator).
@@ -124,7 +123,7 @@ fn unique_sanitized_names_inner(iter: &mut dyn Iterator<Item = &str>) -> Vec<Str
         }
     }
     let cap = iter.size_hint().0;
-    let mut seen: FxHashSet<String> = FxHashSet::with_capacity_and_hasher(cap, Default::default());
+    let mut seen: HashSet<String> = HashSet::with_capacity(cap);
     let mut out = Vec::with_capacity(cap);
     let mut suffix = String::new();
     for base in iter {

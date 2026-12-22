@@ -4,8 +4,7 @@
 //! breakpoint differs. Identical rules share a class.
 
 use std::borrow::Cow;
-use std::collections::HashMap;
-use rune_core::fx::{FxHashMap, FxHashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 
 use super::ExportNode;
@@ -216,8 +215,7 @@ fn lcs_matches<'a>(
         return Vec::new();
     }
     // Store indices in descending order so one incoming node can never chain onto itself in `tails`.
-    let mut by_path: FxHashMap<&'a str, Vec<usize>> =
-        FxHashMap::with_capacity_and_hasher(merged.len(), Default::default());
+    let mut by_path: HashMap<&'a str, Vec<usize>> = HashMap::with_capacity(merged.len());
     for (i, m) in merged.iter().enumerate().rev() {
         if m.found[k].is_none() {
             by_path.entry(m.rep.path.as_str()).or_default().push(i);
@@ -304,7 +302,7 @@ fn flatten_merged<'a>(roots: Vec<MergedNode<'a>>) -> Vec<FlatNode<'a>> {
     out
 }
 
-fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut FxHashSet<String>>) -> Cow<'a, str> {
+fn emit_attrs<'a>(node: &FlatNode<'a>, seen_ids: Option<&mut HashSet<String>>) -> Cow<'a, str> {
     let mut attrs = Cow::Borrowed(node.rep.attrs.as_ref());
     if let Some(seen) = seen_ids {
         let dup_id = find_attr(&attrs, "id").is_some_and(|id| !seen.insert(id.to_owned()));
@@ -512,7 +510,7 @@ fn write_node_decls<'a>(
     }
 
     // Per range: declaration text to interned class ID in `class_names`.
-    let mut classes: Vec<FxHashMap<String, u32>> = vec![FxHashMap::default(); width_count];
+    let mut classes: Vec<HashMap<String, u32>> = vec![HashMap::new(); width_count];
     let mut class_names: Vec<String> = Vec::new();
     // Flat CSR table of assigned class IDs per merged node (`node_class_offs.len() == count + 1`).
     let mut node_class_offs: Vec<usize> = Vec::with_capacity(count + 1);
@@ -607,7 +605,7 @@ fn write_node_decls<'a>(
 
     let mut body = String::new();
     let mut open: Vec<&'static str> = Vec::new();
-    let mut seen_ids: Option<FxHashSet<String>> = (width_count > 1).then(FxHashSet::default);
+    let mut seen_ids: Option<HashSet<String>> = (width_count > 1).then(HashSet::new);
     let mut scroll_emitted = false;
     for (node_idx, node) in flat.iter().enumerate() {
         let cls = &node_class_ids[node_class_offs[node_idx]..node_class_offs[node_idx + 1]];
