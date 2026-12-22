@@ -343,6 +343,7 @@ use crate::geom::Transform;
                         continue;
                     }
                     let mut frame = cur.stack.pop().expect("len > 1");
+                    let cur_vp = cur.vp;
                     if let Some((rc, rtf)) = frame.rect_clip {
                         apply_rect_clip(
                             &mut frame.pixmap,
@@ -356,12 +357,13 @@ use crate::geom::Transform;
                     }
                     // Spec order (SVG 1.1 / Filter Effects): Filter -> ClipPath -> Mask -> Composite!
                     let pop = if let Some(fp) = frame.filter {
-                        let fs = Box::new(FilterExecState::new(
+                        let mut fs = Box::new(FilterExecState::new(
                             frame.pixmap,
                             fp,
                             frame.layer_tf,
-                            cur.vp,
+                            cur_vp,
                         ));
+                        fs.set_parent_saved_live(suspended_filter_saved_live(&sessions));
                         // Placeholder 1x1 pm swapped out when filter finishes.
                         PendingPop {
                             pm: Pixmap::new(1, 1).expect("1x1"),
@@ -389,8 +391,10 @@ use crate::geom::Transform;
                             filter_state: None,
                         }
                     };
-                    if let Some(sub) = advance_pop_layer(pop, cur, &mut pools, budget)? {
-                        sessions.push(sub);
+                    if let Some(cur) = sessions.last_mut() {
+                        if let Some(sub) = advance_pop_layer(pop, cur, &mut pools, budget)? {
+                            sessions.push(sub);
+                        }
                     }
                 }
                 DrawCmd::DrawPath {
@@ -532,6 +536,18 @@ use crate::geom::Transform;
                 }
             }
         }
+    }
+
+    fn suspended_filter_saved_live(sessions: &[RenderSession<'_>]) -> u64 {
+        sessions
+            .iter()
+            .filter_map(|s| match &s.cont {
+                SessionCont::FinishFilterImage(p) | SessionCont::FinishMask { pop: p, .. } => {
+                    p.filter_state.as_deref().map(FilterExecState::suspended_saved_live)
+                }
+                SessionCont::Root | SessionCont::FinishPattern(_) => None,
+            })
+            .fold(0u64, u64::saturating_add)
     }
 
     /// Advances a popped layer strictly through `Filter -> ClipPath -> Mask -> Composite` without recursion.

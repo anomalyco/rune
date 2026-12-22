@@ -55,6 +55,13 @@ fn blur_owned(pm: Pixmap, sx: f32, sy: f32, acc: bool, b: &mut CompileBudget) ->
     if acc { blur::gaussian_blur_owned(pm, sx, sy, b) } else { blur::gaussian_blur_owned_no_acc(pm, sx, sy, b) }
 }
 
+#[inline]
+fn clear_transparent_rgb(pm: &mut Pixmap) {
+    for px in pm.data_mut().chunks_exact_mut(4) {
+        if px[3] == 0 { px.copy_from_slice(&[0, 0, 0, 0]); }
+    }
+}
+
 fn for_each_prim_input(prim: &FilterPrim, mut visit: impl FnMut(&FilterInput)) {
     match &prim.kind {
         FilterPrimKind::GaussianBlur { input, .. }
@@ -174,6 +181,8 @@ pub(crate) struct FilterExecState<'a> {
     extra_live_bytes: u64,
     /// Net cumulative budget bytes saved versus unretired legacy execution (gates optional row-acc).
     saved_churn: i64,
+    /// Sum of `suspended_saved_live()` across enclosing paused `<feImage>` ancestor filters.
+    parent_saved_live: u64,
     /// Size of one `w x h` RGBA8 buffer in bytes.
     plane_bytes: u64,
 }
@@ -197,7 +206,7 @@ impl<'a> FilterExecState<'a> {
         Self {
             plan, prim_idx: 0, layer_tf, vp, unit_sx, unit_sy, source_graphic,
             src_alpha: None, named: HashMap::new(), last: None, liveness: None,
-            extra_live_bytes: 0, saved_churn: 0, plane_bytes,
+            extra_live_bytes: 0, saved_churn: 0, parent_saved_live: 0, plane_bytes,
         }
     }
 
@@ -219,6 +228,18 @@ impl<'a> FilterExecState<'a> {
         let before = u64::from(l.legacy_named.get(idx).copied().unwrap_or(0));
         let after = u64::from(l.legacy_named.get(idx + 1).copied().unwrap_or(0));
         (old_sa, has_sa + before + u64::from(idx > 0), u64::from(after > before))
+    }
+
+    /// Records live bytes saved by enclosing paused `<feImage>` filters so optional row-acc gating
+    /// sees the full unretired legacy live footprint.
+    pub(crate) fn set_parent_saved_live(&mut self, bytes: u64) {
+        self.parent_saved_live = bytes;
+    }
+
+    /// Extra live bytes unretired legacy execution would retain while this filter is paused.
+    pub(crate) fn suspended_saved_live(&self) -> u64 {
+        let (_, old_extra, _) = self.legacy_counts(self.prim_idx);
+        old_extra.saturating_mul(self.plane_bytes).saturating_sub(self.extra_live_bytes)
     }
 
     /// Allows the optional `16 * w`-byte vertical blur row accumulator only when legacy unretired
@@ -352,7 +373,7 @@ impl<'a> FilterExecState<'a> {
             let prim = &prims[idx];
             let (interp, result_name) = (prim.interp, prim.result.as_deref());
             let (used_before, caller_live) =
-                (budget.alloc_bytes_used, budget.live_alloc_bytes.saturating_sub(self.extra_live_bytes));
+                (budget.alloc_bytes_used, budget.live_alloc_bytes.saturating_sub(self.extra_live_bytes).saturating_add(self.parent_saved_live));
             let (old_sa, old_extra, old_new) = self.legacy_counts(idx);
 
             let (pm, old_body, old_acc) = match &prim.kind {
@@ -481,10 +502,32 @@ impl<'a> FilterExecState<'a> {
     ) -> Result<Pixmap, SvgError> {
         let plane = self.plane_bytes;
         for inp in inputs { self.ensure_input_ready(inp, budget)?; }
-        let mut out = charge_and_make(budget, plane, || blur::try_new_pixmap(w, h))?;
+        let mut resolved = Vec::with_capacity(inputs.len());
+        for inp in inputs { resolved.push(self.resolve_input(inp)); }
+        self.retire_inputs(self.prim_idx, budget);
+        let mut iter = resolved.into_iter();
+        let (mut out, first_pending) = match iter.next() {
+            Some(first) => match self.try_take_owned(first) {
+                Ok(mut pm) => {
+                    if interp == ColorInterp::LinearRgb { ops::srgb_to_linear_in_place(&mut pm); }
+                    else { clear_transparent_rgb(&mut pm); }
+                    (pm, None)
+                }
+                Err(shared) => match charge_and_make(budget, plane, || blur::try_new_pixmap(w, h)) {
+                    Ok(pm) => (pm, Some(shared)),
+                    Err(e) => {
+                        self.drop_input(shared, budget);
+                        for rest in iter { self.drop_input(rest, budget); }
+                        return Err(e);
+                    }
+                },
+            },
+            None => (charge_and_make(budget, plane, || blur::try_new_pixmap(w, h))?, None),
+        };
         let mut scratch: Option<Pixmap> = None;
-        for inp in inputs {
-            let layer = self.borrow_input(inp);
+        let mut remaining = first_pending.into_iter().chain(iter);
+        while let Some(item) = remaining.next() {
+            let layer = item.as_deref().unwrap_or(&self.source_graphic);
             if interp == ColorInterp::LinearRgb {
                 let lin = match scratch.take() {
                     Some(mut buf) if buf.width() == layer.width() && buf.height() == layer.height() && buf.data().len() == layer.data().len() => {
@@ -496,7 +539,13 @@ impl<'a> FilterExecState<'a> {
                         if let Some(old) = other { drop(old); budget.release_bytes(plane); }
                         match charge_and_make(budget, plane, || ops::srgb_to_linear_pixmap(layer)) {
                             Ok(buf) => buf,
-                            Err(e) => { drop(out); budget.release_bytes(plane); return Err(e); }
+                            Err(e) => {
+                                self.drop_input(item, budget);
+                                for rest in remaining { self.drop_input(rest, budget); }
+                                drop(out);
+                                budget.release_bytes(plane);
+                                return Err(e);
+                            }
                         }
                     }
                 };
@@ -505,10 +554,10 @@ impl<'a> FilterExecState<'a> {
             } else {
                 out.composite_pixmap(layer, 0, 0, 1.0, BlendMode::Normal);
             }
+            self.drop_input(item, budget);
         }
         if let Some(buf) = scratch { drop(buf); budget.release_bytes(plane); }
         if interp == ColorInterp::LinearRgb { ops::linear_to_srgb_in_place(&mut out); }
-        self.retire_inputs(self.prim_idx, budget);
         self.add_live_plane();
         Ok(out)
     }
@@ -535,10 +584,6 @@ impl<'a> FilterExecState<'a> {
     }
 
     fn resolve_input(&self, inp: &FilterInput) -> Option<Rc<Pixmap>> { self.resolve_slot(inp).map(Rc::clone) }
-
-    fn borrow_input(&self, inp: &FilterInput) -> &Pixmap {
-        self.resolve_slot(inp).map_or(&self.source_graphic, |rc| rc.as_ref())
-    }
 
     fn prepare_single_input(&mut self, inp: &FilterInput, budget: &mut CompileBudget) -> Result<Option<Rc<Pixmap>>, SvgError> {
         self.ensure_input_ready(inp, budget)?;

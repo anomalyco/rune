@@ -735,17 +735,11 @@ fn short_surface_mixed_blur_chain_skips_oversized_row_acc() {
 }
 
 fn must_ok<T, E: std::fmt::Debug>(res: Result<T, E>) -> T {
-    match res {
-        Ok(v) => v,
-        Err(e) => panic!("unexpected filter test error: {e:?}"),
-    }
+    match res { Ok(v) => v, Err(e) => panic!("unexpected filter test error: {e:?}") }
 }
 
 fn must_some<T>(opt: Option<T>) -> T {
-    match opt {
-        Some(v) => v,
-        None => panic!("unexpected None in filter test"),
-    }
+    match opt { Some(v) => v, None => panic!("unexpected None in filter test") }
 }
 
 fn mk_prim(kind: FilterPrimKind, result: Option<&str>, interp: ColorInterp) -> FilterPrim {
@@ -754,11 +748,8 @@ fn mk_prim(kind: FilterPrimKind, result: Option<&str>, interp: ColorInterp) -> F
 
 fn run_plan(src: &Pixmap, plan: &FilterPlan, max_bytes: Option<u64>) -> (Pixmap, CompileBudget) {
     let mut b = CompileBudget::root();
-    if let Some(cap) = max_bytes {
-        b.max_alloc_bytes = cap;
-    }
-    let vp = [src.width() as f32, src.height() as f32];
-    let st = Box::new(FilterExecState::new(src.clone(), plan, Transform::IDENTITY, vp));
+    if let Some(cap) = max_bytes { b.max_alloc_bytes = cap; }
+    let st = Box::new(FilterExecState::new(src.clone(), plan, Transform::IDENTITY, [src.width() as f32, src.height() as f32]));
     let out = must_some(must_ok(st.step(&mut b)).ok());
     assert_eq!(b.live_alloc_bytes, 0);
     (out, b)
@@ -768,10 +759,7 @@ fn run_plan(src: &Pixmap, plan: &FilterPlan, max_bytes: Option<u64>) -> (Pixmap,
 fn liveness_shadowing_fallback_and_empty_plan() {
     let src = must_some(Pixmap::from_premul_vec(2, 2, [90, 40, 20, 255].repeat(4)));
     let plane = src.data().len() as u64;
-    let inv = ColorMatrixOp::Matrix([
-        0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
-        1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0,
-    ]);
+    let inv = ColorMatrixOp::Matrix([0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
     // `tmp` at idx 1 dies at idx 2 (reused in place by ColorMatrix), then shadows at idx 3.
     let shadow_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [10, 20, 30, 255] }, Some("dead"), ColorInterp::SRgb),
@@ -781,9 +769,7 @@ fn liveness_shadowing_fallback_and_empty_plan() {
         mk_prim(FilterPrimKind::Offset { input: FilterInput::Named("tmp".into()), dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
     let (out, b) = run_plan(&src, &shadow_plan, Some(plane * 2));
-    assert_eq!(out.data(), [12u8, 34, 56, 255].repeat(4).as_slice());
-    assert_eq!((b.peak_alloc_bytes, b.alloc_bytes_used), (plane * 2, plane * 4));
-
+    assert_eq!((out.data(), b.peak_alloc_bytes, b.alloc_bytes_used), ([12u8, 34, 56, 255].repeat(4).as_slice(), plane * 2, plane * 4));
     // Self-shadowing `ColorMatrix(in="tmp", result="tmp")` preserves updated pixels for idx 2.
     let self_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [100, 150, 200, 255] }, Some("tmp"), ColorInterp::SRgb),
@@ -793,36 +779,28 @@ fn liveness_shadowing_fallback_and_empty_plan() {
     let want_self = must_ok(ops::fe_color_matrix(&must_ok(ops::fe_flood(2, 2, [100, 150, 200, 255])), &inv));
     let (out_self, bs) = run_plan(&src, &self_plan, Some(plane * 2));
     assert_eq!((out_self, bs.alloc_bytes_used), (want_self, plane * 2));
-
     // Unresolved `Named` falls back to `Previous`, so idx 0's `last` must stay retained.
     let fallback_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [77, 88, 99, 255] }, None, ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Offset { input: FilterInput::Named("later".into()), dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
-    let (out_fb, _) = run_plan(&src, &fallback_plan, Some(plane * 2));
-    assert_eq!(out_fb.data(), [77u8, 88, 99, 255].repeat(4).as_slice());
-
+    assert_eq!(run_plan(&src, &fallback_plan, Some(plane * 2)).0.data(), [77u8, 88, 99, 255].repeat(4).as_slice());
     // Empty primitive list returns `SourceGraphic` unchanged with zero budget usage.
     let (out_empty, be) = run_plan(&src, &empty_plan(vec![]), Some(0));
     assert_eq!((out_empty, be.peak_alloc_bytes, be.alloc_bytes_used), (src.clone(), 0, 0));
-
-    // Dead named result before `SourceAlpha` no longer blocks execution at `2 * plane`.
+    // Dead named result before `SourceAlpha` succeeds at `2 * plane`; shared `last` + `named` uses 1 plane.
     let dead_alpha = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [255, 0, 0, 255] }, Some("unused"), ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Offset { input: FilterInput::SourceAlpha, dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
-    let (out_da, _) = run_plan(&src, &dead_alpha, Some(plane * 2));
-    assert_eq!(out_da, must_ok(ops::source_alpha(&src)));
-
-    // Shared `last` + `named["s"]` charges 1 plane (not 2) with zero `Pixmap::clone()`.
+    assert_eq!(run_plan(&src, &dead_alpha, Some(plane * 2)).0, must_ok(ops::source_alpha(&src)));
     let shared_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [5, 15, 25, 255] }, Some("s"), ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Offset { input: FilterInput::Previous, dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Offset { input: FilterInput::Named("s".into()), dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
     let (out_sh, bsh) = run_plan(&src, &shared_plan, Some(plane * 2));
-    assert_eq!(out_sh.data(), [5u8, 15, 25, 255].repeat(4).as_slice());
-    assert_eq!((bsh.peak_alloc_bytes, bsh.alloc_bytes_used), (plane * 2, plane * 3));
+    assert_eq!((out_sh.data(), bsh.peak_alloc_bytes, bsh.alloc_bytes_used), ([5u8, 15, 25, 255].repeat(4).as_slice(), plane * 2, plane * 3));
 }
 
 #[test]
@@ -831,23 +809,27 @@ fn merge_duplicate_operands_and_source_graphic_isolation() {
     let src = must_some(Pixmap::from_premul_vec(2, 2, raw));
     let plane = src.data().len() as u64;
     let a_pm = must_ok(ops::fe_color_matrix(&src, &ColorMatrixOp::Saturate(0.25)));
-
-    // `feMerge` reading `SourceGraphic` + named `a` leaves `SourceGraphic` untouched afterward.
+    // `feMerge` reuses dead `a` in place (peak = 1 plane) and leaves `SourceGraphic` untouched.
     let merge_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::ColorMatrix { input: FilterInput::SourceGraphic, op: ColorMatrixOp::Saturate(0.25) }, Some("a"), ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Merge { inputs: vec![FilterInput::Named("a".into()), FilterInput::SourceGraphic] }, None, ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Offset { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
-    let (iso, bm) = run_plan(&src, &merge_plan, Some(plane * 2));
-    assert_eq!((iso, bm.peak_alloc_bytes), (src.clone(), plane * 2));
-
-    // Duplicate `in="a" in2="a"` (and `in="a" in2=Previous`) must not alias-mutate in sRGB/LinearRgb.
+    let (iso, bm) = run_plan(&src, &merge_plan, Some(plane));
+    assert_eq!((iso, bm.peak_alloc_bytes), (src.clone(), plane));
+    // Reusing `first_rc` in `feMerge` zeroes non-zero RGB bytes where alpha is 0.
+    let dirty = must_some(Pixmap::from_premul_vec(1, 1, vec![255, 10, 20, 0]));
+    let dirty_plan = empty_plan(vec![
+        mk_prim(FilterPrimKind::GaussianBlur { input: FilterInput::SourceGraphic, std_x: 0.0, std_y: 0.0 }, None, ColorInterp::SRgb),
+        mk_prim(FilterPrimKind::Merge { inputs: vec![FilterInput::Previous] }, None, ColorInterp::SRgb),
+    ]);
+    assert_eq!(run_plan(&dirty, &dirty_plan, None).0.data(), &[0, 0, 0, 0]);
+    // Duplicate `in="a" in2="a"` (and `in="a" in2=Previous`) preserve parity and live `a`.
     let want_comp_srgb = must_ok(ops::fe_composite(&a_pm, &a_pm, CompositeOp::Xor));
     let want_blend_srgb = must_ok(ops::fe_blend(&a_pm, &a_pm, BlendMode::Multiply));
     let a_lin = must_ok(ops::srgb_to_linear_pixmap(&a_pm));
     let mut comp_lin = must_ok(ops::fe_composite(&a_lin, &a_lin, CompositeOp::Xor));
     ops::linear_to_srgb_in_place(&mut comp_lin);
-
     for (interp, kind, want) in [
         (ColorInterp::SRgb, FilterPrimKind::Composite { in1: FilterInput::Named("a".into()), in2: FilterInput::Named("a".into()), op: CompositeOp::Xor }, want_comp_srgb.clone()),
         (ColorInterp::SRgb, FilterPrimKind::Composite { in1: FilterInput::Named("a".into()), in2: FilterInput::Previous, op: CompositeOp::Xor }, want_comp_srgb),
@@ -866,7 +848,6 @@ fn merge_duplicate_operands_and_source_graphic_isolation() {
         ]);
         assert_eq!(run_plan(&src, &p_live, None).0, a_pm);
     }
-
     // `sRGB` `Blend` reuses dead `in2` and `Composite` reuses dead `in1` with zero extra churn.
     let blend_reuse = empty_plan(vec![
         mk_prim(FilterPrimKind::ColorMatrix { input: FilterInput::SourceGraphic, op: ColorMatrixOp::Saturate(0.25) }, Some("a"), ColorInterp::SRgb),
@@ -874,7 +855,6 @@ fn merge_duplicate_operands_and_source_graphic_isolation() {
     ]);
     let (br_out, br_b) = run_plan(&src, &blend_reuse, Some(plane));
     assert_eq!((br_out, br_b.alloc_bytes_used), (must_ok(ops::fe_blend(&src, &a_pm, BlendMode::Multiply)), plane));
-
     let comp_reuse = empty_plan(vec![
         mk_prim(FilterPrimKind::ColorMatrix { input: FilterInput::SourceGraphic, op: ColorMatrixOp::Saturate(0.25) }, Some("a"), ColorInterp::SRgb),
         mk_prim(FilterPrimKind::Composite { in1: FilterInput::Named("a".into()), in2: FilterInput::SourceGraphic, op: CompositeOp::Atop }, None, ColorInterp::SRgb),
@@ -885,17 +865,13 @@ fn merge_duplicate_operands_and_source_graphic_isolation() {
 
 #[test]
 fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
-    let raw: Vec<u8> = (0..16u8)
-        .flat_map(|i| premul_rgba(i.wrapping_mul(59), i.wrapping_mul(97), i.wrapping_mul(131), if i % 4 == 0 { 0 } else { 180 }))
-        .collect();
+    let raw: Vec<u8> = (0..16u8).flat_map(|i| premul_rgba(i.wrapping_mul(59), i.wrapping_mul(97), i.wrapping_mul(131), if i % 4 == 0 { 0 } else { 180 })).collect();
     let src = must_some(Pixmap::from_premul_vec(4, 4, raw));
     let plane = src.data().len() as u64;
     let sat = ColorMatrixOp::Saturate(0.4);
     let mut rb = CompileBudget::root();
-
     // LinearRgb `GaussianBlur` + `ColorMatrix` over a dead `Previous` plane reuse it in place.
-    let f_pm = must_ok(ops::fe_flood(4, 4, [180, 90, 40, 220]));
-    let f_lin = must_ok(ops::srgb_to_linear_pixmap(&f_pm));
+    let f_lin = must_ok(ops::srgb_to_linear_pixmap(&must_ok(ops::fe_flood(4, 4, [180, 90, 40, 220]))));
     let mut b_lin = must_ok(blur::gaussian_blur(&f_lin, 1.0, 1.0, &mut rb));
     ops::linear_to_srgb_in_place(&mut b_lin);
     let mut c_lin = must_ok(ops::fe_color_matrix(&must_ok(ops::srgb_to_linear_pixmap(&b_lin)), &sat));
@@ -907,10 +883,9 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
     ]);
     let (lin_out, lin_b) = run_plan(&src, &lin_chain, Some(plane * 2));
     assert_eq!((lin_out, lin_b.peak_alloc_bytes, lin_b.alloc_bytes_used), (c_lin, plane * 2, plane * 2));
-
     // LinearRgb `Blend` with two distinct dead named planes converts both in place (0 extra churn).
-    let g_pm = must_ok(ops::fe_flood(4, 4, [40, 160, 200, 190]));
-    let mut want_lb = must_ok(ops::fe_blend(&f_lin, &must_ok(ops::srgb_to_linear_pixmap(&g_pm)), BlendMode::Screen));
+    let g_lin = must_ok(ops::srgb_to_linear_pixmap(&must_ok(ops::fe_flood(4, 4, [40, 160, 200, 190]))));
+    let mut want_lb = must_ok(ops::fe_blend(&f_lin, &g_lin, BlendMode::Screen));
     ops::linear_to_srgb_in_place(&mut want_lb);
     let lin_dual = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [180, 90, 40, 220] }, Some("x"), ColorInterp::SRgb),
@@ -919,12 +894,10 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
     ]);
     let (ld_out, ld_b) = run_plan(&src, &lin_dual, Some(plane * 2));
     assert_eq!((ld_out, ld_b.peak_alloc_bytes, ld_b.alloc_bytes_used), (want_lb, plane * 2, plane * 2));
-
-    // 4-primitive drop-shadow chain: peak drops to 2 planes (4 planes churn) with exact parity.
+    // 4-primitive drop-shadow chain: 2 planes peak, 3 planes churn (Merge reuses `shadow`).
     let sa = must_ok(ops::source_alpha(&src));
     let bl = must_ok(blur::gaussian_blur(&sa, 1.0, 1.0, &mut rb));
-    let cm = must_ok(ops::fe_color_matrix(&bl, &sat));
-    let sh = must_ok(ops::fe_offset(&cm, 1.0, 1.0));
+    let sh = must_ok(ops::fe_offset(&must_ok(ops::fe_color_matrix(&bl, &sat)), 1.0, 1.0));
     let mut want_ds = must_some(Pixmap::new(4, 4));
     want_ds.composite_pixmap(&sh, 0, 0, 1.0, BlendMode::Normal);
     want_ds.composite_pixmap(&src, 0, 0, 1.0, BlendMode::Normal);
@@ -935,8 +908,7 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
         mk_prim(FilterPrimKind::Merge { inputs: vec![FilterInput::Named("shadow".into()), FilterInput::SourceGraphic] }, None, ColorInterp::SRgb),
     ]);
     let (ds_out, ds_b) = run_plan(&src, &ds_plan, Some(plane * 2));
-    assert_eq!((ds_out, ds_b.peak_alloc_bytes, ds_b.alloc_bytes_used), (want_ds, plane * 2, plane * 4));
-
+    assert_eq!((ds_out, ds_b.peak_alloc_bytes, ds_b.alloc_bytes_used), (want_ds, plane * 2, plane * 3));
     // Live `SourceAlpha` + named entry survive `NeedSubRender`; dead sub-render drops immediately.
     let sub_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Offset { input: FilterInput::SourceAlpha, dx: 0.0, dy: 0.0 }, Some("keep"), ColorInterp::SRgb),
@@ -944,43 +916,50 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
         mk_prim(FilterPrimKind::Blend { in1: FilterInput::SourceAlpha, in2: FilterInput::Named("keep".into()), mode: BlendMode::Normal }, None, ColorInterp::SRgb),
     ]);
     let mut bs = CompileBudget::root();
-    let st = Box::new(FilterExecState::new(src.clone(), &sub_plan, Transform::IDENTITY, [4.0, 4.0]));
-    let (mut paused, _) = must_some(must_ok(st.step(&mut bs)).err());
-    assert_eq!((paused.extra_live_bytes, bs.live_alloc_bytes), (plane * 2, plane * 2));
-    let sub = must_some(Pixmap::new(4, 4));
+    let (mut paused, _) = must_some(must_ok(Box::new(FilterExecState::new(src.clone(), &sub_plan, Transform::IDENTITY, [4.0, 4.0])).step(&mut bs)).err());
+    assert_eq!((paused.extra_live_bytes, bs.live_alloc_bytes, paused.suspended_saved_live()), (plane * 2, plane * 2, plane));
     must_ok(bs.charge_bytes(plane));
-    must_ok(paused.supply_sub_render(sub, plane, &mut bs));
+    must_ok(paused.supply_sub_render(must_some(Pixmap::new(4, 4)), plane, &mut bs));
     assert_eq!((paused.extra_live_bytes, bs.live_alloc_bytes), (plane * 2, plane * 2));
     let got = must_some(must_ok(paused.step(&mut bs)).ok());
     assert_eq!((got, bs.live_alloc_bytes), (must_ok(ops::fe_blend(&sa, &sa, BlendMode::Normal)), 0));
-
-    // Mismatched `charged_bytes` in `supply_sub_render` returns `Err` and releases everything.
     let mut bm = CompileBudget::root();
-    let stm = Box::new(FilterExecState::new(src, &sub_plan, Transform::IDENTITY, [4.0, 4.0]));
-    let (mut pm_state, _) = must_some(must_ok(stm.step(&mut bm)).err());
+    let (mut pm_state, _) = must_some(must_ok(Box::new(FilterExecState::new(src, &sub_plan, Transform::IDENTITY, [4.0, 4.0])).step(&mut bm)).err());
     must_ok(bm.charge_bytes(plane * 2));
     assert!(pm_state.supply_sub_render(must_some(Pixmap::new(4, 4)), plane * 2, &mut bm).is_err());
     assert_eq!((pm_state.extra_live_bytes, bm.live_alloc_bytes), (0, 0));
 }
 
 #[test]
-fn early_retirement_preserves_cumulative_blur_budget() {
+fn early_retirement_preserves_cumulative_blur_and_nested_feimage_budgets() {
     let src = must_some(Pixmap::from_premul_vec(4, 4, [120, 80, 40, 255].repeat(16)));
-    let cap = src.data().len() as u64 * 3; // 192 B live, 768 B cumulative churn cap
+    let plane = src.data().len() as u64;
+    let cap = plane * 3; // 192 B live, 768 B cumulative churn cap
     let mut rb = CompileBudget::root();
-    let want = must_ok(blur::gaussian_blur(&src, 0.0, 1.0, &mut rb));
-    let blurs = empty_plan(vec![
-        mk_prim(FilterPrimKind::GaussianBlur { input: FilterInput::SourceGraphic, std_x: 0.0, std_y: 1.0 }, None, ColorInterp::SRgb);
-        5
-    ]);
+    let blurs = empty_plan(vec![mk_prim(FilterPrimKind::GaussianBlur { input: FilterInput::SourceGraphic, std_x: 0.0, std_y: 1.0 }, None, ColorInterp::SRgb); 5]);
     let (out, b) = run_plan(&src, &blurs, Some(cap));
-    assert_eq!((out, b.peak_alloc_bytes, b.alloc_bytes_used), (want, cap, 704));
-
-    let want_ds = must_ok(blur::drop_shadow(&src, 0.0, 0.0, 0.0, 1.0, [0, 0, 0, 255], &mut rb));
-    let shadows = empty_plan(vec![
-        mk_prim(FilterPrimKind::DropShadow { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0, std_x: 0.0, std_y: 1.0, color: [0, 0, 0, 255] }, None, ColorInterp::SRgb);
-        5
-    ]);
+    assert_eq!((out, b.peak_alloc_bytes, b.alloc_bytes_used), (must_ok(blur::gaussian_blur(&src, 0.0, 1.0, &mut rb)), cap, 704));
+    let shadows = empty_plan(vec![mk_prim(FilterPrimKind::DropShadow { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0, std_x: 0.0, std_y: 1.0, color: [0, 0, 0, 255] }, None, ColorInterp::SRgb); 5]);
     let (ds_out, bds) = run_plan(&src, &shadows, Some(cap));
-    assert_eq!((ds_out, bds.peak_alloc_bytes, bds.alloc_bytes_used), (want_ds, cap, 704));
+    assert_eq!((ds_out, bds.peak_alloc_bytes, bds.alloc_bytes_used), (must_ok(blur::drop_shadow(&src, 0.0, 0.0, 0.0, 1.0, [0, 0, 0, 255], &mut rb)), cap, 704));
+    // Repeated shadowing with Merge reusing dead `Previous` stays at 640 B (<= 704 B legacy, <= 768 B cap).
+    let mut cyc = Vec::new();
+    for _ in 0..3 {
+        cyc.push(mk_prim(FilterPrimKind::Offset { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0 }, Some("a"), ColorInterp::SRgb));
+        cyc.push(mk_prim(FilterPrimKind::GaussianBlur { input: FilterInput::Previous, std_x: 1.0, std_y: 0.0 }, None, ColorInterp::SRgb));
+        cyc.push(mk_prim(FilterPrimKind::Merge { inputs: vec![FilterInput::Previous, FilterInput::Named("a".into())] }, None, ColorInterp::SRgb));
+    }
+    cyc.push(mk_prim(FilterPrimKind::Offset { input: FilterInput::Previous, dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb));
+    let (_, bc) = run_plan(&src, &empty_plan(cyc), Some(cap));
+    assert_eq!((bc.peak_alloc_bytes, bc.alloc_bytes_used), (cap, 640));
+    // Nested `<feImage>` child inherits parent's retired 1-plane live savings (7-plane live / 28-plane cap).
+    let svg = format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><defs><filter id=\"cf\" x=\"0\" y=\"0\" width=\"4\" height=\"4\" filterUnits=\"userSpaceOnUse\"><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"0 1\"/>{}</filter><g id=\"ch\" filter=\"url(#cf)\"><rect width=\"4\" height=\"4\" fill=\"#00ff00\"/></g><filter id=\"pf\" x=\"0\" y=\"0\" width=\"4\" height=\"4\" filterUnits=\"userSpaceOnUse\"><feFlood flood-color=\"#ff0000\"/><feImage href=\"#ch\"/></filter></defs><g filter=\"url(#pf)\"><rect width=\"4\" height=\"4\" fill=\"#0000ff\"/></g></svg>",
+        "<feOffset in=\"SourceGraphic\"/>".repeat(21)
+    );
+    let compiled = must_ok(compile_svg(svg.as_bytes(), &SvgOptions::default()));
+    let mut bn = CompileBudget::root();
+    bn.max_alloc_bytes = plane * 7;
+    assert!(crate::blit::render_compiled(&compiled, 4, 4, Transform::IDENTITY, [4.0, 4.0], [0, 0, 0, 255], 1.0, &mut bn).is_ok());
+    assert_eq!((bn.live_alloc_bytes, bn.alloc_bytes_used), (plane, plane * 28));
 }
