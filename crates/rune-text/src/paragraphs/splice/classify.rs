@@ -1,60 +1,166 @@
 //! Scratch pools, waiting-run probes, and eager/classified splice thresholds for
 //! [`TextSystem::try_splice_paragraphs`].
 
+#![forbid(unsafe_code)]
+
+use std::cell::{Cell, RefCell};
+use std::hash::Hash;
+use rune_core::fx::FxHashMap;
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
 use super::super::*;
 
 const MAX_DIRTY_SCRATCH_CAP: usize = 256;
+const TRIM_SHARED_MAP_CAP: usize = 256;
+const MAX_SHARED_MAP_CAP: usize = 512;
+type NewSharedMap = FxHashMap<usize, (usize, usize, usize)>;
+type OldSharedMap = FxHashMap<usize, usize>;
+
+#[inline]
+fn clear_and_cap_vec<T>(v: &mut Vec<T>, cap: usize) -> bool {
+    v.clear();
+    if v.capacity() > cap { v.shrink_to(cap); if v.capacity() > cap { *v = Vec::new(); } }
+    v.capacity() > 0
+}
+
+#[inline]
+fn clear_and_cap_map<K: Eq + Hash, V>(m: &mut FxHashMap<K, V>, cap: usize) -> bool {
+    m.clear();
+    let b = crate::hash_usable_cap(cap);
+    if m.capacity() > b { m.shrink_to(cap); if m.capacity() > b { *m = FxHashMap::default(); } }
+    m.capacity() > 0
+}
+
+#[derive(Default)]
+struct SpliceClassifyScratch {
+    dirty_found: Vec<Found>,
+    dirty_paragraphs: Vec<Paragraph>,
+    new_shared: NewSharedMap,
+    old_shared: OldSharedMap,
+}
+impl SpliceClassifyScratch {
+    fn has_capacity(&self) -> bool {
+        self.dirty_found.capacity() > 0 || self.dirty_paragraphs.capacity() > 0
+            || self.new_shared.capacity() > 0 || self.old_shared.capacity() > 0
+    }
+    fn clear_and_cap(&mut self, map_cap: usize) -> bool {
+        clear_and_cap_vec(&mut self.dirty_found, MAX_DIRTY_SCRATCH_CAP)
+            | clear_and_cap_vec(&mut self.dirty_paragraphs, MAX_DIRTY_SCRATCH_CAP)
+            | clear_and_cap_map(&mut self.new_shared, map_cap)
+            | clear_and_cap_map(&mut self.old_shared, map_cap)
+    }
+}
 
 rune_core::tls::thread_local! {
-    static DIRTY_FOUND_SCRATCH: std::cell::RefCell<Vec<Found>> = const { std::cell::RefCell::new(Vec::new()) };
-    static DIRTY_PARAGRAPHS_SCRATCH: std::cell::RefCell<Vec<Paragraph>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SPLICE_CLASSIFY_SCRATCH: RefCell<Option<SpliceClassifyScratch>> = const { RefCell::new(None) };
+    static SPLICE_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static SPLICE_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+    static FOUND_TAKE_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static PARAS_TAKE_EPOCH: Cell<u64> = const { Cell::new(0) };
+}
+
+fn take_splice_slot() -> Option<SpliceClassifyScratch> {
+    SPLICE_CLASSIFY_SCRATCH.try_with(|c| c.try_borrow_mut().ok().and_then(|mut s| s.take())).ok().flatten()
+}
+fn park_splice_slot(scratch: SpliceClassifyScratch, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    let evicted = SPLICE_CLASSIFY_SCRATCH.try_with(|c| {
+        let mut slot = c.try_borrow_mut().ok()?;
+        if slot.is_some() || SPLICE_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != expected_epoch { return None; }
+        slot.replace(incoming.take()?)
+    }).ok().flatten();
+    drop(evicted);
+    drop(incoming);
+}
+fn trim_splice_classify_scratch() {
+    let epoch = SPLICE_REST_EPOCH.try_with(|e| { let n = e.get().wrapping_add(1); e.set(n); n }).ok();
+    let taken = take_splice_slot();
+    if let (Some(mut s), Some(epoch)) = (taken, epoch) && s.clear_and_cap(TRIM_SHARED_MAP_CAP) { park_splice_slot(s, epoch); }
+}
+fn release_splice_classify_scratch() {
+    SPLICE_REST_EPOCH.try_with(|e| e.set(e.get().wrapping_add(1))).ok();
+    drop(take_splice_slot());
+}
+#[cold]
+#[inline(never)]
+fn register_splice_hooks() {
+    register_thread_trim_hook(trim_splice_classify_scratch);
+    register_thread_rest_hook(release_splice_classify_scratch);
+}
+#[inline]
+fn ensure_splice_hooks_registered() {
+    if !SPLICE_HOOKS_REGISTERED.try_with(|f| f.replace(true)).unwrap_or(true) { register_splice_hooks(); }
+}
+fn take_splice_field<T: Default>(pick: impl FnOnce(&mut SpliceClassifyScratch) -> &mut T) -> T {
+    let mut empty: Option<SpliceClassifyScratch> = None;
+    let taken = SPLICE_CLASSIFY_SCRATCH.try_with(|c| {
+        let mut slot = c.try_borrow_mut().ok()?;
+        let s = slot.as_mut()?;
+        let val = std::mem::take(pick(s));
+        if !s.has_capacity() { empty = slot.take(); }
+        Some(val)
+    }).ok().flatten();
+    drop(empty);
+    taken.unwrap_or_default()
+}
+fn park_splice_field<T>(val: T, expected_epoch: u64, is_empty: impl FnOnce(&T) -> bool, pick: impl FnOnce(&mut SpliceClassifyScratch) -> &mut T) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(val);
+    let evicted = SPLICE_CLASSIFY_SCRATCH.try_with(|c| {
+        let mut slot = c.try_borrow_mut().ok()?;
+        if SPLICE_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != expected_epoch { return None; }
+        let target = pick(slot.get_or_insert_with(SpliceClassifyScratch::default));
+        if !is_empty(target) { return None; }
+        Some(std::mem::replace(target, incoming.take()?))
+    }).ok().flatten();
+    drop(evicted);
+    drop(incoming);
+}
+
+struct SharedMapsGuard { new_shared: NewSharedMap, old_shared: OldSharedMap, rest_epoch: u64 }
+impl Drop for SharedMapsGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() { return; }
+        let stale = self.rest_epoch.wrapping_add(1);
+        if SPLICE_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch { return; }
+        let (mut ns, mut os) = (std::mem::take(&mut self.new_shared), std::mem::take(&mut self.old_shared));
+        if clear_and_cap_map(&mut ns, MAX_SHARED_MAP_CAP) { park_splice_field(ns, self.rest_epoch, |m| m.capacity() == 0, |s| &mut s.new_shared); }
+        if clear_and_cap_map(&mut os, MAX_SHARED_MAP_CAP) { park_splice_field(os, self.rest_epoch, |m| m.capacity() == 0, |s| &mut s.old_shared); }
+    }
+}
+fn with_shared_maps<R>(f: impl FnOnce(&mut NewSharedMap, &mut OldSharedMap) -> R) -> R {
+    ensure_splice_hooks_registered();
+    let rest_epoch = SPLICE_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let (mut ns, mut os) = (take_splice_field(|s| &mut s.new_shared), take_splice_field(|s| &mut s.old_shared));
+    ns.clear(); os.clear();
+    let mut guard = SharedMapsGuard { new_shared: ns, old_shared: os, rest_epoch };
+    let out = f(&mut guard.new_shared, &mut guard.old_shared);
+    drop(guard);
+    out
 }
 
 pub(super) fn take_dirty_found() -> Vec<Found> {
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| cell.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default())
-        .unwrap_or_default()
+    ensure_splice_hooks_registered();
+    if let Ok(e) = SPLICE_REST_EPOCH.try_with(Cell::get) { FOUND_TAKE_EPOCH.try_with(|c| c.set(e)).ok(); }
+    let mut v = take_splice_field(|s| &mut s.dirty_found); v.clear(); v
 }
-
 pub(super) fn return_dirty_found(mut v: Vec<Found>) {
-    v.clear();
-    if v.capacity() > MAX_DIRTY_SCRATCH_CAP {
-        return;
-    }
-    DIRTY_FOUND_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = v;
-            }
-        })
-        .ok();
+    if std::thread::panicking() || !clear_and_cap_vec(&mut v, MAX_DIRTY_SCRATCH_CAP) { return; }
+    ensure_splice_hooks_registered();
+    if let Ok(e) = FOUND_TAKE_EPOCH.try_with(Cell::get) { park_splice_field(v, e, |b| b.capacity() == 0, |s| &mut s.dirty_found); }
 }
-
 pub(super) fn take_dirty_paragraphs(min_cap: usize) -> Vec<Paragraph> {
-    let mut v = DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| cell.try_borrow_mut().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default())
-        .unwrap_or_default();
-    v.clear();
-    if v.capacity() < min_cap {
-        v.reserve(min_cap);
-    }
+    ensure_splice_hooks_registered();
+    if let Ok(e) = SPLICE_REST_EPOCH.try_with(Cell::get) { PARAS_TAKE_EPOCH.try_with(|c| c.set(e)).ok(); }
+    let mut v = take_splice_field(|s| &mut s.dirty_paragraphs); v.clear();
+    if v.capacity() < min_cap { v.reserve(min_cap); }
     v
 }
-
 pub(super) fn return_dirty_paragraphs(mut v: Vec<Paragraph>) {
-    v.clear();
-    if v.capacity() > MAX_DIRTY_SCRATCH_CAP {
-        return;
-    }
-    DIRTY_PARAGRAPHS_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut slot) = cell.try_borrow_mut() {
-                *slot = v;
-            }
-        })
-        .ok();
+    if std::thread::panicking() || !clear_and_cap_vec(&mut v, MAX_DIRTY_SCRATCH_CAP) { return; }
+    ensure_splice_hooks_registered();
+    if let Ok(e) = PARAS_TAKE_EPOCH.try_with(Cell::get) { park_splice_field(v, e, |b| b.capacity() == 0, |s| &mut s.dirty_paragraphs); }
 }
-
 
 const OUTSIDE_NEAR_PROBE: usize = 64;
 const OUTSIDE_EXACT_SCAN_MAX: usize = 512;
@@ -442,54 +548,54 @@ pub(super) fn mid_shaped_cost_delta(
         return (old_bytes, old_count, new_bytes, new_count, false);
     }
 
-    // Large replacement path (`> 16` records): strictly O(|old_mid| + |new_mid|) via linear `FxHashMap`s.
-    let mut new_shared: rune_core::fx::FxHashMap<usize, (usize, usize, usize)> = rune_core::fx::FxHashMap::default();
-    let mut old_shared: rune_core::fx::FxHashMap<usize, usize> = rune_core::fx::FxHashMap::default();
-    for np in new_mid {
-        if !np.is_shaped() { continue; }
-        if np.extra.is_some() { return (0, 0, 0, 0, true); }
-        let sc = Rc::strong_count(&np.layout);
-        if sc == 1 {
-            new_bytes += np.byte_len();
-            new_count += 1;
-        } else {
-            let addr = Rc::as_ptr(&np.layout).addr();
-            let blen = np.byte_len();
-            let entry = new_shared.entry(addr).or_insert((0, blen, sc));
-            if entry.1 != blen { return (0, 0, 0, 0, true); }
-            entry.0 += 1;
+    // Large replacement path (`> 16` records): strictly O(|old_mid| + |new_mid|) via pooled `FxHashMap`s.
+    with_shared_maps(|new_shared, old_shared| {
+        for np in new_mid {
+            if !np.is_shaped() { continue; }
+            if np.extra.is_some() { return (0, 0, 0, 0, true); }
+            let sc = Rc::strong_count(&np.layout);
+            if sc == 1 {
+                new_bytes += np.byte_len();
+                new_count += 1;
+            } else {
+                let addr = Rc::as_ptr(&np.layout).addr();
+                let blen = np.byte_len();
+                let entry = new_shared.entry(addr).or_insert((0, blen, sc));
+                if entry.1 != blen { return (0, 0, 0, 0, true); }
+                entry.0 += 1;
+            }
         }
-    }
-    for old_p in old_mid {
-        if !old_p.is_shaped() { continue; }
-        if old_p.extra.is_some() { return (0, 0, 0, 0, true); }
-        if Rc::strong_count(&old_p.layout) == 1 {
-            old_bytes += old_p.byte_len();
-            old_count += 1;
-        } else {
-            let addr = Rc::as_ptr(&old_p.layout).addr();
-            let blen = old_p.byte_len();
+        for old_p in old_mid {
+            if !old_p.is_shaped() { continue; }
+            if old_p.extra.is_some() { return (0, 0, 0, 0, true); }
+            if Rc::strong_count(&old_p.layout) == 1 {
+                old_bytes += old_p.byte_len();
+                old_count += 1;
+            } else {
+                let addr = Rc::as_ptr(&old_p.layout).addr();
+                let blen = old_p.byte_len();
+                let persistent = outside_blank_addr == Some(addr)
+                    || new_shared.get(&addr).is_some_and(|&(_, nb, _)| nb == blen);
+                if !persistent || *old_shared.entry(addr).or_insert(blen) != blen {
+                    return (0, 0, 0, 0, true);
+                }
+            }
+        }
+        for (&addr, &(k_in_new, blen, sc)) in new_shared.iter() {
             let persistent = outside_blank_addr == Some(addr)
-                || new_shared.get(&addr).is_some_and(|&(_, nb, _)| nb == blen);
-            if !persistent || *old_shared.entry(addr).or_insert(blen) != blen {
+                || old_shared.get(&addr).is_some_and(|&ob| ob == blen);
+            if persistent {
+                continue;
+            }
+            if sc == k_in_new {
+                new_bytes += blen;
+                new_count += 1;
+            } else {
                 return (0, 0, 0, 0, true);
             }
         }
-    }
-    for (&addr, &(k_in_new, blen, sc)) in &new_shared {
-        let persistent = outside_blank_addr == Some(addr)
-            || old_shared.get(&addr).is_some_and(|&ob| ob == blen);
-        if persistent {
-            continue;
-        }
-        if sc == k_in_new {
-            new_bytes += blen;
-            new_count += 1;
-        } else {
-            return (0, 0, 0, 0, true);
-        }
-    }
-    (old_bytes, old_count, new_bytes, new_count, false)
+        (old_bytes, old_count, new_bytes, new_count, false)
+    })
 }
 
 #[inline]
@@ -646,3 +752,7 @@ pub(super) fn finish_spliced_lazy(
     }
     None
 }
+
+#[cfg(test)]
+#[path = "classify_fast_tests.rs"]
+mod fast_tests;
