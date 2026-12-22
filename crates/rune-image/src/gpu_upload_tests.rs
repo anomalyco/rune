@@ -157,8 +157,8 @@ fn warm_and_is_resident_lifecycle_pending_resident_evict_and_device_loss() {
 #[test]
 fn large_decoded_image_builds_sub_mips_off_ui_thread() {
     let cache = ImageCache::new(Arc::new(|| {}));
-    // Opaque 1280x720 photo (> STANDALONE_IMAGE_THRESHOLD): sub-mips stay lazy on decode so
-    // images drawn >= 0.5x avoid allocating ~33% extra CPU mip bytes while preserving mip_count().
+    // Opaque 1280x720 photo (> STANDALONE_IMAGE_THRESHOLD): sub-mips stay lazy on decode and
+    // placement so decode skips allocating ~33% extra CPU mip bytes while preserving mip_count().
     let rgba = [120u8, 120, 120, 255].repeat(1280 * 720);
     let mip0_bytes = 1280 * 720 * 4;
     let img = cache.rgba(1280, 720, rgba);
@@ -264,11 +264,7 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
 
     let payloads = uploader.take_payloads();
     assert_eq!(payloads.len(), 1);
-    let (gpu_only_sid, gpu_only_gen) = (payloads[0].source_id, payloads[0].generation);
-    assert!(crate::place::is_gpu_only_payload(gpu_only_sid, gpu_only_gen));
     let _slot = payloads[0].publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(7u32));
-    drop(payloads);
-    assert!(!crate::place::is_gpu_only_payload(gpu_only_sid, gpu_only_gen));
     assert!(img.is_resident_on(DEV_KEY));
     assert_eq!(
         img.decoded_bytes(),
@@ -452,20 +448,4 @@ fn device_key_zero_and_u64_max_report_residency_handle_and_pending_reload() {
         slot.note_pending_reload(None);
         assert_eq!(slot.take_pending_reload_device(), Some(None));
     }
-}
-
-#[test]
-fn gpu_only_payload_registry_tracks_refcount_and_clears_on_final_release() {
-    let key = (0xBEEF_0001u64, 7u64);
-    assert!(!crate::place::is_gpu_only_payload(key.0, key.1));
-    crate::place::retain_gpu_only_payload(key.0, key.1);
-    crate::place::retain_gpu_only_payload(key.0, key.1);
-    assert!(crate::place::is_gpu_only_payload(key.0, key.1));
-    crate::place::release_gpu_only_payload(key.0, key.1);
-    assert!(crate::place::is_gpu_only_payload(key.0, key.1));
-    crate::place::release_gpu_only_payload(key.0, key.1);
-    assert!(!crate::place::is_gpu_only_payload(key.0, key.1));
-    // Extra release on an absent entry is a safe no-op.
-    crate::place::release_gpu_only_payload(key.0, key.1);
-    assert!(!crate::place::is_gpu_only_payload(key.0, key.1));
 }

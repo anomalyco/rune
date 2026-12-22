@@ -616,8 +616,7 @@ fn extract_tail_plan(
             Some(_) => return None,
             None => first_tail_level(base, mip_count)?,
         };
-        let is_gpu_only = rune_image::place::is_gpu_only_payload(payload.source_id, payload.generation);
-        let (tw, th, owned_rgba) = if tail_lv >= 1 && !is_gpu_only {
+        let (tw, th, owned_rgba) = if tail_lv >= 1 {
             let exp_len = usize::try_from(exp_w).ok()?.checked_mul(usize::try_from(exp_h).ok()?)?.checked_mul(4)?;
             validate_tail_write_layout(TailPageMeta::Rgba8, false, exp_w, exp_h, page_w, page_h, max_texture_dim, exp_len)?;
             let (bw, bh, mip0) = payload.rgba_mip(0)?;

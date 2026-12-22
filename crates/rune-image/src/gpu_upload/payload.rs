@@ -34,9 +34,6 @@ impl GpuUploadPayload {
         gpu_only: Option<Arc<GpuOnlyImage>>,
         wake_cache: bool,
     ) -> Self {
-        if gpu_only.is_some() {
-            crate::place::retain_gpu_only_payload(state.pixels.id, generation);
-        }
         Self {
             id: state.id,
             source_id: state.pixels.id,
@@ -59,9 +56,6 @@ impl GpuUploadPayload {
         gpu_only: Option<Arc<GpuOnlyImage>>,
         level: usize,
     ) -> Self {
-        if gpu_only.is_some() {
-            crate::place::retain_gpu_only_payload(state.pixels.id, generation);
-        }
         Self {
             id: state.id,
             source_id: state.pixels.id,
@@ -265,14 +259,6 @@ impl GpuUploadPayload {
             } else {
                 slot.cancel_upload(device_key, self.generation);
             }
-        }
-    }
-}
-
-impl Drop for GpuUploadPayload {
-    fn drop(&mut self) {
-        if self.gpu_only.is_some() {
-            crate::place::release_gpu_only_payload(self.source_id, self.generation);
         }
     }
 }

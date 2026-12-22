@@ -78,15 +78,9 @@ impl Renderer {
             let same_identity = existing.generation == generation
                 && existing.alloc_id == alloc_id
                 && existing.format == format;
-            let covers_existing = base_mip <= existing.base_mip
-                && base_mip
-                    .checked_add(mip_count)
-                    .zip(existing.base_mip.checked_add(existing.mip_count))
-                    .is_some_and(|(new_end, old_end)| new_end >= old_end);
             let adopt_resident = prefer_new
                 && existing.texture.as_ref() != &texture
-                && mip_covers(base_mip, mip_count, mip_level)
-                && covers_existing;
+                && mip_covers(base_mip, mip_count, mip_level);
             if same_identity
                 && !adopt_resident
                 && mip_covers(existing.base_mip, existing.mip_count, mip_level)
@@ -449,7 +443,7 @@ impl Renderer {
             }
             let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
             #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-            let (texture, uploaded_mips) = match self.try_upload_external_standalone(
+            let texture = match self.try_upload_external_standalone(
                 device,
                 queue,
                 &upload,
@@ -459,7 +453,7 @@ impl Renderer {
                 meta.gamut,
                 mipmap_encoder,
             ) {
-                ExternalUpload::Uploaded(texture) => (texture, gpu_mips),
+                ExternalUpload::Uploaded(texture) => texture,
                 ExternalUpload::Failed => {
                     images.clear_page_uploads(index);
                     return false;
@@ -471,26 +465,15 @@ impl Renderer {
                         images.clear_page_uploads(index);
                         return false;
                     };
-                    (texture, gpu_mips)
+                    texture
                 }
             };
             #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-            let (texture, uploaded_mips) = if meta.mip_level > base_mip_u32
-                && let Some(expand_mips) =
-                    (meta.mip_level - base_mip_u32).checked_add(1).map(|m| m.min(gpu_mips))
-                && let Some(texture) = Self::try_upload_gpu_mipmapped_standalone(
-                    device, queue, &upload, base_mip, base_dims, expand_mips, self.max_texture_dim,
-                )
-            {
-                (texture, expand_mips)
-            } else {
-                let Some(texture) = Self::upload_cpu_standalone_texture(
-                    device, queue, &upload, format, base_mip, base_dims, gpu_mips, self.max_texture_dim,
-                ) else {
-                    images.clear_page_uploads(index);
-                    return false;
-                };
-                (texture, gpu_mips)
+            let Some(texture) = Self::upload_cpu_standalone_texture(
+                device, queue, &upload, format, base_mip, base_dims, gpu_mips, self.max_texture_dim,
+            ) else {
+                images.clear_page_uploads(index);
+                return false;
             };
             let uploaded_tex = images.is_gpu_budget_active().then(|| texture.clone());
             let Some(bound) = self.ensure_shared_standalone_entry(
@@ -504,7 +487,7 @@ impl Renderer {
                 meta.gpu_alloc_id,
                 format,
                 base_mip_u32,
-                uploaded_mips,
+                gpu_mips,
                 false,
                 dropped_or_replaced,
             ) else {
@@ -555,65 +538,6 @@ impl Renderer {
             dropped_or_replaced,
         );
         false
-    }
-
-    /// Allocates an `expand_mips`-level `Rgba8UnormSrgb` `RENDER_ATTACHMENT` texture, uploads only
-    /// `upload.mip(base_mip)` (avoiding lazy CPU sub-mip builds on the UI thread), and generates
-    /// levels `1..expand_mips` on the GPU via [`rune_gpu::MipmapGenerator`]. Returns `None` on
-    /// `Backend::Noop`, unsupported formats, invalid base bytes, or GPU mipmap errors so callers
-    /// fall back to [`Self::upload_cpu_standalone_texture`].
-    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    #[allow(clippy::too_many_arguments)]
-    fn try_upload_gpu_mipmapped_standalone(
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        upload: &rune_image::pixels::StandaloneUpload,
-        base_mip: usize,
-        base_dims: (u32, u32),
-        expand_mips: u32,
-        max_dim: u32,
-    ) -> Option<rune_gpu::Texture> {
-        let format = rune_gpu::TextureFormat::Rgba8UnormSrgb;
-        if expand_mips <= 1
-            || expand_mips > max_mip_level_count(base_dims.0, base_dims.1)
-            || device.adapter_info().backend == rune_gpu::Backend::Noop
-            || !rune_gpu::mipmap::supports_render_downsample_format(format, device.features())
-        {
-            return None;
-        }
-        let (w, h, bytes) = upload.mip(base_mip)?;
-        if (w, h) != base_dims { return None; }
-        let bytes_per_row = checked_rgba_write_layout(w, h, max_dim, bytes.len())?;
-        let texture =
-            Self::external_standalone_image_texture(device, base_dims.0, base_dims.1, expand_mips);
-        #[cfg(any(test, feature = "test-hooks"))]
-        crate::upload::worker::note_texture_write();
-        queue.write_texture(
-            rune_gpu::TexelCopyTextureInfo {
-                texture: &texture, mip_level: 0, origin: rune_gpu::Origin3d::ZERO,
-                aspect: rune_gpu::TextureAspect::All,
-            },
-            bytes,
-            rune_gpu::TexelCopyBufferLayout {
-                offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(h),
-            },
-            rune_gpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
-        );
-        let mut enc = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
-            label: Some("standalone image mipmaps"),
-        });
-        let (res, errors) = rune_gpu::health::with_error_scopes(device, || {
-            rune_gpu::MipmapGenerator::new(device).generate(&mut enc, &texture)
-        });
-        if res.is_err()
-            || errors.memory.is_some()
-            || errors.internal.is_some()
-            || errors.validation.is_some()
-        {
-            return None;
-        }
-        queue.submit([enc.finish()]);
-        Some(texture)
     }
 
     /// Uploads every required mip `0..gpu_mips` from CPU memory, returning `None` if any mip level

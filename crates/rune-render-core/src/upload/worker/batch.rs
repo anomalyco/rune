@@ -6,9 +6,9 @@ use std::sync::Arc;
 use rune_image::{GpuImageUploader, GpuUploadPayload};
 
 use super::encode::{
-    RgbaHeadRange, expected_mip_dims, finish_tail_only_payload, plan_block_levels,
-    plan_rgba_levels, rgba_head_range, run_validated_head_before_tail, upload_payload,
-    validate_rgba_mip_chain_header, validate_rgba_mip_level,
+    expected_mip_dims, finish_tail_only_payload, plan_block_levels, plan_rgba_levels,
+    run_validated_head_before_tail, upload_payload, validate_rgba_mip_chain_header,
+    validate_rgba_mip_level,
 };
 use super::{ImageUploadWorker, UploadedImageTexture};
 use crate::Renderer;
@@ -696,14 +696,45 @@ fn prepare_staged_head<'a>(
         );
     }
 
-    let (base_mip, base_mip_u32, base_dims, gpu_mips) =
-        match rgba_head_range(payload, budgeted, max_dim) {
-            RgbaHeadRange::Invalid => return StagedHeadPlan::Invalid,
-            RgbaHeadRange::TailOnly => return StagedHeadPlan::TailOnly,
-            RgbaHeadRange::Ready { base_mip, base_mip_u32, base_dims, gpu_mips } => {
-                (base_mip, base_mip_u32, base_dims, gpu_mips)
-            }
-        };
+    let total_mips = payload.mip_count();
+    let base_size = payload.size();
+    if total_mips == 0
+        || base_size[0] == 0
+        || base_size[1] == 0
+        || total_mips > max_mip_level_count(base_size[0], base_size[1]) as usize
+    {
+        return StagedHeadPlan::Invalid;
+    }
+    let effective_mips = if budgeted {
+        rune_image::head_mip_count(base_size, total_mips)
+    } else {
+        total_mips
+    };
+    if effective_mips == 0 {
+        return StagedHeadPlan::TailOnly;
+    }
+    let mut base_mip = 0usize;
+    let mut base_dims = (0u32, 0u32);
+    while base_mip < effective_mips {
+        if let Some((w, h, _)) = payload.rgba_mip(base_mip)
+            && w > 0
+            && h > 0
+            && w.max(h) <= max_dim
+        {
+            base_dims = (w, h);
+            break;
+        }
+        base_mip += 1;
+    }
+    if base_dims.0 == 0 || base_dims.1 == 0 {
+        return StagedHeadPlan::Invalid;
+    }
+    let (Some(gpu_mips), Some(base_mip_u32)) = (
+        u32::try_from(effective_mips - base_mip).ok(),
+        u32::try_from(base_mip).ok(),
+    ) else {
+        return StagedHeadPlan::Invalid;
+    };
     let Some(planned) = plan_rgba_levels(base_dims.0, base_dims.1, gpu_mips, max_dim, |lv| {
         payload.rgba_mip(base_mip + lv as usize)
     }) else {
