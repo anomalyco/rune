@@ -834,12 +834,12 @@ export function mount(canvas, callback, embedded, fitHeight, page, testIdAttr = 
         const container = canvasParentContainer(canvas);
         const styleHost = canvas.parentElement ?? (canvasShadowRoot(canvas)?.host || null);
         if (styleHost && getComputedStyle(styleHost).position === 'static') styleHost.style.position = 'relative';
-        a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
+        a11y.style.cssText = 'position:absolute;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         if (canvas.parentElement && typeof canvas.after === 'function') canvas.after(a11y);
         else if (typeof container.insertBefore === 'function') container.insertBefore(a11y, canvas.nextSibling ?? null);
         else if (typeof container.append === 'function') container.append(a11y);
     } else {
-        a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
+        a11y.style.cssText = 'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;text-align:start;font-kerning:normal;font-synthesis:none;box-sizing:border-box;';
         canvasRootContainer(canvas).append(a11y);
     }
     const h = { instanceId, canvas, form, textarea, input, password, textInputLabel: DEFAULT_TEXT_INPUT_LABEL, passwordInputLabel: DEFAULT_PASSWORD_INPUT_LABEL, textareaUsesFallback: true, inputUsesFallback: true, passwordUsesFallback: true, a11y, focusContainer: null, focusRow: null, focusProxies: null, focusTurn: 0, focusActive: false, focusSemSig: '', focusOwner: null, focusFieldKey: '', canvasObserver: null, addedRole: false, addedAriaLabel: false, docLangSaved: false, docLangBefore: null, docLangFallback: null, pickStyle: null, a11yStyle: null, automation: auto, testIdAttr: safeTestIdAttr(testIdAttr), a11yNodes: new Map(), a11yMasked: new Set(), a11yByPath: new Map(), a11yPointers: new Map(), a11yCalibrated: new Set(), a11yRecalPending: false, a11yFontGen: 0, sansCss: 'sans-serif', monoCss: 'monospace', measureCache: null, measureCtx: undefined, forwardedClick: null, webImages: null, webImageNodes: new Map(), nativeViews: null, nativeViewsUnder: null, nativeViewsShield: null, nvShieldActive: false, nvShieldClipPath: '', nvCanvasPeBefore: null, nvIsoHost: null, nvIsoBefore: '', nativeViewStyle: null, nativeViewSlots: new Map(), nativeViewFocusedId: null, nvEntering: null, nvReclaiming: false, nvFocusGen: 0, nvListeners: [], pageHeight: 0, mirrorSel: false, field: textarea, key: '', base: 0, value: '', domValue: '', crlfs: null,
@@ -4938,7 +4938,8 @@ function linkContains(h, a, x, y) {
     }
     if (!hit) return false;
     for (let p = a.parentElement; p && p !== h.a11y; p = p.parentElement) {
-        if (p.style?.overflow === 'hidden' && typeof p.getBoundingClientRect === 'function') {
+        const ov = p.style?.overflow;
+        if ((ov === 'hidden' || ov === 'clip') && typeof p.getBoundingClientRect === 'function') {
             const c = p.getBoundingClientRect();
             if (x < c.left || x >= c.right || y < c.top || y >= c.bottom) return false;
         }
@@ -5184,7 +5185,7 @@ function runs(h, el, item) {
         offX = round1(cb[0]);
         offY = round1(cb[1]);
         const clip = document.createElement('span');
-        clip.style.cssText = `position:absolute;left:${offX}px;top:${offY}px;width:${round1(cb[2])}px;height:${round1(cb[3])}px;overflow:hidden;pointer-events:none;`;
+        clip.style.cssText = `position:absolute;left:${offX}px;top:${offY}px;width:${round1(cb[2])}px;height:${round1(cb[3])}px;overflow:hidden;overflow:clip;pointer-events:none;`;
         el.append(clip);
         target = clip;
     }
@@ -5327,7 +5328,10 @@ function itemStyle(h, item, origin) {
     const auto = h.automation;
     let css = `position:absolute;left:${left}px;top:${top}px;width:${w}px;height:${bh}px;margin:0;padding:0;border:0;background:transparent;color:transparent;`;
     if (item.k === 'group') {
-        const overflow = item.sc ? 'overflow:hidden;' : 'overflow:visible;';
+        // Use `overflow:clip` (with `overflow:hidden` fallback) so browser focus,
+        // `scrollIntoViewIfNeeded()`, AT reveal, or `Ctrl+F` cannot create an internal
+        // scroll offset independent of Rune's translated content layer.
+        const overflow = item.sc ? 'overflow:hidden;overflow:clip;' : 'overflow:visible;';
         const list = item.g === 'ol' || item.g === 'li' ? '' : 'list-style:none;';
         const pe = auto && (item.ti || item.o || item.g === 'li') ? 'pointer-events:auto;' : 'pointer-events:none;';
         return css + overflow + list + pe;
@@ -5339,22 +5343,22 @@ function itemStyle(h, item, origin) {
     if (item.k === 'link' || item.k === 'textbox' || item.k === 'button') {
         const fc = item.f ? fontCss(h, item, !!item.u?.length) : 'font:14px/1.25 var(--rune-sans,sans-serif);text-align:start;';
         if (item.k === 'link') return css + (item.dis
-            ? `display:block;overflow:hidden;text-decoration:none;pointer-events:${auto ? 'auto' : 'none'};${fc}`
-            : `display:block;overflow:hidden;text-decoration:none;cursor:pointer;pointer-events:auto;${fc}`);
+            ? `display:block;overflow:hidden;overflow:clip;text-decoration:none;pointer-events:${auto ? 'auto' : 'none'};${fc}`
+            : `display:block;overflow:hidden;overflow:clip;text-decoration:none;cursor:pointer;pointer-events:auto;${fc}`);
         if (item.k === 'textbox') {
             return css + (auto
                 ? `overflow:hidden;pointer-events:auto;box-sizing:border-box;outline:none;caret-color:transparent;resize:none;appearance:none;-webkit-appearance:none;${fc}-webkit-text-fill-color:transparent;`
-                : `overflow:hidden;pointer-events:none;${fc}`);
+                : `overflow:hidden;overflow:clip;pointer-events:none;${fc}`);
         }
         const pe = auto && !item.ca ? 'pointer-events:auto;' : 'pointer-events:none;';
-        return css + `overflow:hidden;${pe}${fc}`;
+        return css + `overflow:hidden;overflow:clip;${pe}${fc}`;
     }
     if (item.k === 'image' || item.k === 'progressbar') {
         const pe = auto ? 'pointer-events:auto;' : 'pointer-events:none;';
-        return css + `overflow:hidden;${pe}font:14px/1.25 sans-serif;text-align:start;`;
+        return css + `overflow:hidden;overflow:clip;${pe}font:14px/1.25 sans-serif;text-align:start;`;
     }
     const fs = item.s || 14;
-    if (!item.f) return css + `font:${fs}px/1.25 sans-serif;text-align:start;overflow:hidden;white-space:pre-wrap;pointer-events:${auto ? 'auto' : 'none'};`;
+    if (!item.f) return css + `font:${fs}px/1.25 sans-serif;text-align:start;overflow:hidden;overflow:clip;white-space:pre-wrap;pointer-events:${auto ? 'auto' : 'none'};`;
     css += `${fontCss(h, item)}white-space:pre-wrap;overflow-wrap:break-word;overflow:visible;`;
     if (item.e) return css + 'pointer-events:auto;user-select:text;-webkit-user-select:text;cursor:text;';
     return css + (auto ? 'pointer-events:auto;user-select:none;-webkit-user-select:none;' : 'pointer-events:none;user-select:none;-webkit-user-select:none;');
@@ -6409,8 +6413,8 @@ export function focusA11y(h, json) {
         container.setAttribute('role', 'none');
         const embeddedOverlay = Boolean(h.embedded && canvasParentContainer(h.canvas));
         container.style.cssText = embeddedOverlay
-            ? 'position:absolute;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'
-            : 'position:fixed;inset:0;overflow:hidden;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
+            ? 'position:absolute;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;'
+            : 'position:fixed;inset:0;overflow:hidden;overflow:clip;pointer-events:none;z-index:1;color:transparent;forced-color-adjust:none;';
         if (h.keyboardShiftY > 0) {
             container.style.transform = `translate3d(0, ${-h.keyboardShiftY}px, 0)`;
         }
