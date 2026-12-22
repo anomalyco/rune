@@ -4,7 +4,7 @@
 use std::sync::{Arc, OnceLock};
 
 use rune_core::com::{BStr, ComPtr, ComResult, HResult, Variant as ComVariant};
-use rune_core::fx::{FxHashMap, FxHashSet};
+use rune_core::fx::FxHashSet;
 use rune_win32::Win32::{
     System::LibraryLoader::{GetModuleHandleW, GetProcAddress},
     UI::Accessibility::*,
@@ -24,7 +24,7 @@ use super::document::{
     visible_clip_rect,
 };
 use super::node::PlatformNode;
-use super::structure::StructureTracker;
+use super::structure::WindowsChangeScratchGuard;
 use super::util::{QueuedEvent, StringBuffer, WideString, trim_notification_wide};
 use super::wrapper::NodeWrapper;
 
@@ -56,8 +56,29 @@ pub(crate) fn notification_display_string(wide: &[u16]) -> Option<BStr> {
     BStr::from_wide(trimmed).ok()
 }
 
+const ACTIVITY_ID_PREFIX: &[u8; 15] = b"rune.a11y.live.";
+const ACTIVITY_ID_HEX_LEN: usize = 16;
+const ACTIVITY_ID_LEN: usize = ACTIVITY_ID_PREFIX.len() + ACTIVITY_ID_HEX_LEN;
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+
+const _: () = assert!(ACTIVITY_ID_LEN == 31);
+
+#[inline]
+fn notification_activity_id_wide(node_id: NodeId) -> [u16; ACTIVITY_ID_LEN] {
+    let mut buf = [0u16; ACTIVITY_ID_LEN];
+    for (slot, &byte) in buf.iter_mut().zip(ACTIVITY_ID_PREFIX) {
+        *slot = u16::from(byte);
+    }
+    for (nibble, slot) in buf[ACTIVITY_ID_PREFIX.len()..].iter_mut().enumerate() {
+        let shift = (ACTIVITY_ID_HEX_LEN - 1 - nibble) * 4;
+        *slot = u16::from(HEX_LOWER[((node_id.0 >> shift) & 0xF) as usize]);
+    }
+    buf
+}
+
 pub(crate) fn notification_activity_id(node_id: NodeId) -> BStr {
-    BStr::new(&format!("rune.a11y.live.{:016x}", node_id.0)).unwrap_or_default()
+    let buf = notification_activity_id_wide(node_id);
+    BStr::from_wide(&buf).unwrap_or_default()
 }
 
 #[inline]
@@ -206,26 +227,10 @@ pub(crate) fn focus_event(context: &Arc<Context>, node_id: NodeId) -> Option<Que
     })
 }
 
-struct SelectionChanges {
-    added_items: FxHashSet<NodeId>,
-    removed_items: FxHashSet<NodeId>,
-}
-
 pub(crate) struct AdapterChangeHandler<'a> {
     context: &'a Arc<Context>,
     pub(crate) queue: Vec<QueuedEvent>,
-    text_changed: FxHashSet<NodeId>,
-    pending_text_changed: Vec<NodeId>,
-    /// Nodes removed in this update; evicted from `Context::platform_nodes` in `finish()` after
-    /// all callbacks complete, and suppressed from `pending_text_changed` so removing a child
-    /// `TextRun` never recreates a cached `PlatformNode` for an evicted parent text field.
-    removed_ids: FxHashSet<NodeId>,
-    structure: StructureTracker,
-    /// Ancestors of any `TextRun` / `Label` added, removed, or modified outside pure geometry in
-    /// this update, populated before non-`TextRun` updates run so `is_bounds_or_transform_only`
-    /// detects descendant text edits (including grandchildren) in O(1).
-    dirty_text_ancestors: FxHashSet<NodeId>,
-    selection_changed: FxHashMap<NodeId, SelectionChanges>,
+    scratch: WindowsChangeScratchGuard,
 }
 
 impl<'a> AdapterChangeHandler<'a> {
@@ -233,12 +238,7 @@ impl<'a> AdapterChangeHandler<'a> {
         Self {
             context,
             queue: Vec::new(),
-            text_changed: FxHashSet::default(),
-            pending_text_changed: Vec::new(),
-            removed_ids: FxHashSet::default(),
-            structure: StructureTracker::default(),
-            dirty_text_ancestors: FxHashSet::default(),
-            selection_changed: FxHashMap::default(),
+            scratch: WindowsChangeScratchGuard::take(),
         }
     }
 
@@ -248,7 +248,7 @@ impl<'a> AdapterChangeHandler<'a> {
         }
         let mut parent = node.parent();
         while let Some(p) = parent {
-            if !self.dirty_text_ancestors.insert(p.id()) {
+            if !self.scratch.dirty_text_ancestors.insert(p.id()) {
                 break;
             }
             parent = p.parent();
@@ -260,10 +260,10 @@ impl<'a> AdapterChangeHandler<'a> {
             return;
         }
         let id = node.id();
-        if self.removed_ids.contains(&id) || !self.text_changed.insert(id) {
+        if self.scratch.removed_ids.contains(&id) || !self.scratch.text_changed.insert(id) {
             return;
         }
-        self.pending_text_changed.push(id);
+        self.scratch.pending_text_changed.push(id);
     }
 
     fn enqueue_live_notification(
@@ -350,31 +350,31 @@ impl<'a> AdapterChangeHandler<'a> {
     /// `UIA_Text_TextChangedEventId` events only for surviving nodes, and flushes selection
     /// change events.
     pub(crate) fn finish(&mut self, tree: &A11yTree) {
-        for &id in &self.removed_ids {
+        let scratch = &mut *self.scratch;
+        for &id in &scratch.removed_ids {
             self.context.remove_platform_node(id);
         }
-        let mut text_events = Vec::new();
-        for id in self.pending_text_changed.drain(..) {
-            if self.removed_ids.contains(&id) || tree.node_by_id(id).is_none() {
+        let orig_len = self.queue.len();
+        for id in scratch.pending_text_changed.drain(..) {
+            if scratch.removed_ids.contains(&id) || tree.node_by_id(id).is_none() {
                 continue;
             }
             if let Ok(platform_node) = self.context.get_or_create_platform_node(id) {
-                text_events.push(QueuedEvent::Simple {
+                self.queue.push(QueuedEvent::Simple {
                     element: platform_node.into_simple(),
                     event_id: UIA_Text_TextChangedEventId,
                 });
             }
         }
-        let mut struct_events =
-            self.structure
-                .take_events(self.context, tree, &self.removed_ids);
-        if !struct_events.is_empty() {
-            struct_events.append(&mut self.queue);
-            self.queue = struct_events;
-        }
-        if !text_events.is_empty() {
-            text_events.append(&mut self.queue);
-            self.queue = text_events;
+        scratch.structure.take_events_into(
+            self.context,
+            tree,
+            &scratch.removed_ids,
+            &mut self.queue,
+        );
+        let prefix_len = self.queue.len() - orig_len;
+        if orig_len > 0 && prefix_len > 0 {
+            self.queue.rotate_right(prefix_len);
         }
         self.enqueue_selection_changes(tree);
     }
@@ -386,13 +386,12 @@ impl<'a> AdapterChangeHandler<'a> {
             node.id()
         };
 
-        let changes = self
+        let scratch = &mut *self.scratch;
+        let pool = &mut scratch.selection_pool;
+        let changes = scratch
             .selection_changed
             .entry(key)
-            .or_insert_with(|| SelectionChanges {
-                added_items: FxHashSet::default(),
-                removed_items: FxHashSet::default(),
-            });
+            .or_insert_with(|| pool.pop().unwrap_or_default());
         if is_selected {
             changes.added_items.insert(node.id());
         } else {
@@ -401,7 +400,7 @@ impl<'a> AdapterChangeHandler<'a> {
     }
 
     pub(crate) fn enqueue_selection_changes(&mut self, tree: &A11yTree) {
-        for (id, changes) in &self.selection_changed {
+        for (id, changes) in &self.scratch.selection_changed {
             let Some(node) = tree.node_by_id(*id) else {
                 continue;
             };
@@ -506,7 +505,7 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         if filter(node) != FilterResult::Include {
             return;
         }
-        self.structure.record_child_added(node);
+        self.scratch.structure.record_child_added(node);
         let mut buffer = StringBuffer::acquire();
         let mut wrapper = NodeWrapper {
             node,
@@ -542,7 +541,9 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         let old_node_was_filtered_out = old_filter != FilterResult::Include;
         if new_filter != FilterResult::Include {
             if !old_node_was_filtered_out {
-                self.structure.record_became_excluded(old_node, new_filter);
+                self.scratch
+                    .structure
+                    .record_became_excluded(old_node, new_filter);
                 if old_node.is_dialog()
                     && let Ok(platform_node) = self.context.get_or_create_platform_node(old_node.id())
                 {
@@ -563,10 +564,12 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
                 && new_filter == FilterResult::ExcludeNode
                 && flags.contains(ChangeFlags::CHILDREN)
             {
-                self.structure
+                self.scratch
+                    .structure
                     .record_excluded_children_diff(old_node, new_node);
             } else {
-                self.structure
+                self.scratch
+                    .structure
                     .record_wrapper_visibility(old_node, new_node, old_filter, new_filter);
             }
             return;
@@ -574,18 +577,28 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         // UIA has no property-changed event for `BoundingRectangle`: skip creating a COM
         // `PlatformNode` and diffing every UIA property when only bounds or transform changed.
         if !old_node_was_filtered_out
-            && is_bounds_or_transform_only(old_node, new_node, flags, &self.dirty_text_ancestors)
+            && is_bounds_or_transform_only(
+                old_node,
+                new_node,
+                flags,
+                &self.scratch.dirty_text_ancestors,
+            )
         {
             return;
         }
         if old_node_was_filtered_out {
-            self.structure.record_became_included(old_filter, new_node);
+            self.scratch
+                .structure
+                .record_became_included(old_filter, new_node);
         } else {
             if old_node.parent_id() != new_node.parent_id() {
-                self.structure.record_reparented(old_node, new_node);
+                self.scratch
+                    .structure
+                    .record_reparented(old_node, new_node);
             }
             if flags.contains(ChangeFlags::CHILDREN) {
-                self.structure
+                self.scratch
+                    .structure
                     .record_children_diff(old_node, new_node, new_node.id());
             }
         }
@@ -651,13 +664,13 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
     }
 
     fn node_removed(&mut self, node: &NodeRef<'_>) {
-        self.removed_ids.insert(node.id());
+        self.scratch.removed_ids.insert(node.id());
         self.mark_dirty_text_ancestors(node);
         self.insert_text_change_if_needed(node);
         if filter(node) != FilterResult::Include {
             return;
         }
-        self.structure.record_child_removed(node);
+        self.scratch.structure.record_child_removed(node);
         if node.is_dialog() {
             let platform_node = PlatformNode::new(self.context, node.id());
             self.queue.push(QueuedEvent::Simple {
@@ -675,3 +688,8 @@ impl BridgeChangeHandler for AdapterChangeHandler<'_> {
         }
     }
 }
+
+#[cfg(test)]
+#[cfg(target_os = "windows")]
+#[path = "changes_fast_tests.rs"]
+mod changes_fast_tests;
