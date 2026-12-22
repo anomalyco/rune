@@ -137,7 +137,7 @@ fn apply_stack_slides(
 
 /// Split-borrow variant of [`RuntimeCore::virtual_growth_origin`] for callers holding `&mut rt.paint`.
 #[inline]
-fn virtual_growth_origin_of(
+#[doc(hidden)] pub fn virtual_growth_origin_of(
     n: &Node,
     motion: &tracks::MotionState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -162,6 +162,16 @@ fn virtual_growth_origin_of(
     virtual_growth_origin_of(&nodes[i], motion, virtuals)
 }
 
+#[inline]
+#[doc(hidden)] pub fn virtual_growth_origin_tree(
+    tree: &types::TreeState,
+    motion: &tracks::MotionState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    i: usize,
+) -> f64 {
+    virtual_growth_origin_of(tree.node(i), motion, virtuals)
+}
+
 impl commit::CommitState {
     /// Paint's inherited offset already restores the scene origin of each
     /// virtual growth list. Convert the layout target the same way as its
@@ -177,7 +187,7 @@ impl commit::CommitState {
         y as f32
     }
 
-    pub(super) fn flight_target_y_tree(&self, tree: &types::TreeState, geom: types::NodeGeom<'_>, i: usize) -> f32 {
+    #[doc(hidden)] pub fn flight_target_y_tree(&self, tree: &types::TreeState, geom: types::NodeGeom<'_>, i: usize) -> f32 {
         let mut y = f64::from(geom.target_of(tree.node(i), geom.origin(i))[1]);
         for p in std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p)) {
             let n = tree.node(p);

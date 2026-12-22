@@ -104,7 +104,7 @@ impl RuntimeCore {
             && self.tree.has_sticky
             && let Some(sf) = self.scroll.sticky_frame.get(i)
             && sf[0].is_finite()
-            && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.scroll.sticky_y_of(&self.tree.nodes, h)
+            && let Some((crate::el::StickyEdge::Top, st_inset, tail)) = self.sticky_y_of(h)
         {
             let hdr_h = (ht[3] - ht[1]).max(0.0);
             let stuck_top = (sf[0] + if tail { st_inset - hdr_h } else { st_inset }) * k;

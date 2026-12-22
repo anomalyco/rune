@@ -43,7 +43,7 @@ fn note_offset_source(st: &mut ScrollState, before: f64, source: crate::ScrollSo
 /// Canonical spacer extent correction contributed by vertical virtual lists at or under `nodes[c]`
 /// belonging to scroll viewport `vp_path`.
 #[inline]
-fn virtual_omitted_under_path(
+#[doc(hidden)] pub fn virtual_omitted_under_path(
     n_path: &str,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     vp_path: &str,
@@ -78,7 +78,17 @@ fn virtual_omitted_under_path(
 }
 
 #[inline]
-fn virtual_layout_origin_between_tree(
+#[doc(hidden)] pub fn virtual_omitted_under_tree(
+    tree: &types::TreeState,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    c: usize,
+    vp_path: &str,
+) -> f64 {
+    virtual_omitted_under_path(tree.node(c).path.as_str(), virtuals, vp_path)
+}
+
+#[inline]
+#[doc(hidden)] pub fn virtual_layout_origin_between_tree(
     tree: &types::TreeState,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     node: usize,
@@ -130,9 +140,8 @@ fn virtual_layout_origin_between_tree(
 }
 
 /// Wide `f64` translation `[dx, dy]` mapping `tree.node(i)`'s target into scrolled window coordinates.
-#[cfg_attr(not(any(feature = "text-selection", debug_assertions, any(test, feature = "test-helpers"))), allow(dead_code))]
 #[inline]
-pub(crate) fn scrolled_delta_f64_tree(
+#[doc(hidden)] pub fn scrolled_delta_f64_tree(
     tree: &types::TreeState,
     scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
@@ -199,7 +208,7 @@ pub(crate) fn scrolled_delta_f64_tree(
     }
 }
 
-pub(in crate::runtime::motion) fn mark_ancestors_tree(tree: &types::TreeState, marked: &mut [bool]) {
+#[doc(hidden)] pub fn mark_ancestors_tree(tree: &types::TreeState, marked: &mut [bool]) {
     for (i, n) in tree.walk_nodes() {
         if !marked[i] {
             continue;

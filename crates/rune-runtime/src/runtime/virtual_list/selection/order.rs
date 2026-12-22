@@ -398,6 +398,15 @@ impl RuntimeCore {
         build_tree_order_with(&self.commit.virtuals, nodes.len(), |i| &nodes[i], start_node, leaf_a, leaf_b)
     }
 
+    #[doc(hidden)] pub fn build_tree_order_in_tree(
+        &self,
+        start_node: usize,
+        leaf_a: OrderStep,
+        leaf_b: Option<OrderStep>,
+    ) -> TreeOrder {
+        build_tree_order_with(&self.commit.virtuals, self.tree.live_len(), |s| self.tree.node(s), start_node, leaf_a, leaf_b)
+    }
+
     /// Canonical outermost-first lexicographic pre-order key for any mounted or offscreen
     /// selectable text across arbitrarily nested and sibling virtual lists.
     #[doc(hidden)] pub fn tree_order(&self, end: EndRef) -> TreeOrder {

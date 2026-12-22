@@ -51,8 +51,8 @@ impl RuntimeCore {
     /// Caret line `[x, y, w, h]` in window points for text field `i` at `display_caret` /
     /// `affinity` (focused or not, including non-empty selections), applying presented scale and
     /// rotation transforms when present.
-    #[doc(hidden)] pub fn input_caret_rect_for(
-        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+    pub(super) fn input_caret_rect_for(
+        &self, nodes: Option<&[Node]>, i: usize, inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
     ) -> Option<[f32; 4]> {
         self.input_caret_rect_with(nodes, i, inp, spec, display_caret, affinity, false)
@@ -60,7 +60,7 @@ impl RuntimeCore {
 
     #[allow(clippy::too_many_arguments)]
     fn input_caret_rect_with(
-        &self, nodes: &[Node], i: usize, inp: &crate::el::InputSpec,
+        &self, nodes: Option<&[Node]>, i: usize, inp: &crate::el::InputSpec,
         spec: &crate::el::TextSpec, display_caret: usize, affinity: crate::text::Affinity,
         prefer_drawn: bool,
     ) -> Option<[f32; 4]> {
@@ -68,9 +68,7 @@ impl RuntimeCore {
         let width_pt = style.map_or(crate::CaretStyle::DEFAULT_WIDTH, |st| st.width);
         let half = crate::runtime::paint::state::caret_center_offset_px(style, width_pt);
         let s = self.env.scale;
-        let applied = std::ptr::eq(nodes, self.tree.nodes.as_slice())
-            && self.tree.built
-            && self.paint.drawn.len() == self.tree.live_len();
+        let applied = nodes.is_none() && self.tree.built && self.paint.drawn.len() == self.tree.live_len();
         let turn = applied.then(|| self.turn_of(i)).flatten();
         let z = if applied {
             self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4)
@@ -105,25 +103,25 @@ impl RuntimeCore {
             if let Some(b) = drawn_box {
                 return transform_caret_rect([b[0] + lx * z, b[1] + y * z, width_pt, h * z], turn, s);
             }
-            let t = sticky::anchored_target(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, self.anchor_window_bounds(false));
-            return Some([t[0] + lx, t[1] + self.stack_row_dy(nodes, i) + y, width_pt, h]);
+            let win = self.anchor_window_bounds(false);
+            let (t, dy) = nodes.map_or_else(
+                || (self.anchored_target_tree(i, win), self.stack_row_dy_in_tree(i)),
+                |ns| (sticky::anchored_target(ns, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win), self.stack_row_dy(ns, i)),
+            );
+            return Some([t[0] + lx, t[1] + dy + y, width_pt, h]);
         }
-        let laid = nodes[i].text_layout()?;
-        let redacted = spec.redacted
-            || if std::ptr::eq(nodes, self.tree.nodes.as_slice()) {
-                self.tree.node_is_secure(i)
-            } else {
-                types::TreeState::node_is_secure_in(nodes, i)
-            };
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
+        let laid = n.text_layout()?;
+        let redacted = spec.redacted || nodes.map_or_else(|| self.tree.node_is_secure(i), |ns| types::TreeState::node_is_secure_in(ns, i));
         let bb = self.edit.single_line_caret_box(&self.text, laid, inp, redacted, display_caret, affinity, width_pt * s);
         let h = if bb.y1 > bb.y0 { (bb.y1 - bb.y0) / s } else { spec.style.line_px() };
         let lx = if half > 0.0 { (bb.x0 / s - half).max(0.0) } else { bb.x0 / s };
         if let Some(b) = drawn_box && (prefer_drawn || turn.is_some() || (z - 1.0).abs() > 1e-5) {
             let flow = laid.view();
-            let ins = self.node_inset(&nodes[i]);
+            let ins = self.node_inset(n);
             let [mut ox, oy] = links::origin(ins, spec, flow, b, s, z);
             if inp.single_line && (laid.single().is_some() || laid.custom().is_some()) {
-                let prev = self.edit.single_line_scroll(&nodes[i].path);
+                let prev = self.edit.single_line_scroll(&n.path);
                 if inp.edit.focused {
                     let cw = (b[2] - b[0] - (ins[0] + ins[2]) * z).max(0.0);
                     ox -= single_line_offset(prev, inp, spec.display_str(Some(inp)), laid, redacted, &self.text, &self.edit, s, (cw / z) * s) * z / s;
@@ -133,7 +131,7 @@ impl RuntimeCore {
             }
             return transform_caret_rect([ox + lx * z, oy + (bb.y0 / s) * z, width_pt, h * z], turn, s);
         }
-        let [x, y] = self.field_text_origin(nodes, i, inp, spec, laid);
+        let [x, y] = self.field_text_origin_opt(nodes, i, inp, spec, laid);
         Some([x + lx, y + bb.y0 / s, width_pt, h])
     }
 
@@ -171,7 +169,7 @@ impl RuntimeCore {
         while let Some(p) = prev.filter(|&p| !heads(&map, p)) {
             prev = step(flow, len, p, false);
         }
-        let [x, y] = self.field_text_origin(&self.tree.nodes, i, inp, spec, laid);
+        let [x, y] = self.field_text_origin_in_tree(i, inp, spec, laid);
         let line_px = spec.style.line_px();
         let (top_y0, _) = flow.line_bounds(start, crate::text::Affinity::Downstream);
         let (bot_y0, bot_y1) = flow.line_bounds(last, crate::text::Affinity::Downstream);
@@ -232,7 +230,7 @@ impl RuntimeCore {
         } else {
             crate::el::InputVisualSource::Layout(std::rc::Rc::new(n.text_layout().cloned()?))
         };
-        let caret_rect = self.input_caret_rect_with(&self.tree.nodes, i, inp, spec, caret, affinity, true);
+        let caret_rect = self.input_caret_rect_with(None, i, inp, spec, caret, affinity, true);
         Some(crate::el::InputVisualSnapshot {
             path: n.path.to_string(),
             key: n.key.as_deref().map(str::to_owned),

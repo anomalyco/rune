@@ -20,10 +20,17 @@ fn max_end_sweep(viewport_h: f32) -> f32 {
     (viewport_h * 0.55).min(320.0)
 }
 
+#[cfg(test)]
 #[inline]
 fn find_old_node(old_nodes: &[Node], hint: usize, id: NodeId, old_finder: &mut paint_tracks::Finder) -> Option<usize> {
     if old_nodes.get(hint).is_some_and(|n| n.id == id) { return Some(hint); }
     old_finder.find(old_nodes, id)
+}
+
+#[inline]
+fn find_old_node_in_tree(old: &types::TreeState, hint: usize, id: NodeId, old_finder: &mut paint_tracks::Finder) -> Option<usize> {
+    if old.get_node(hint).is_some_and(|n| n.id == id) { return Some(hint); }
+    old_finder.find_in_tree(old, id)
 }
 
 #[inline]
@@ -143,7 +150,7 @@ impl RuntimeCore {
         }
         let header_id = nodes[header].id;
         let was = if stuck_matches_nodes {
-            find_old_node(&self.tree.nodes, header, header_id, old_finder).or_else(|| {
+            find_old_node_in_tree(&self.tree, header, header_id, old_finder).or_else(|| {
                 (self.tree.built_ids.len() == self.scroll.stuck.len())
                     .then(|| find_built_id(&self.tree.built_ids, header, header_id))
                     .flatten()
@@ -385,7 +392,7 @@ impl RuntimeCore {
             .map(|k| {
                 if k == c {
                     geom.target(nodes, c)[1] + stack_h
-                } else if let Some(ext) = self.motion.stack_extent(nodes, k) {
+                } else if let Some(ext) = self.motion.stack_extent_node(&nodes[k]) {
                     geom.target(nodes, k)[1] + ext as f32
                 } else {
                     geom.target(nodes, k)[3]
@@ -439,9 +446,9 @@ impl RuntimeCore {
         let mut cached_view: Option<Option<usize>> = None;
         if !pinned && drawn_matches
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))
-            && let Some(i) = find_old_node(&self.tree.nodes, end, below.id, old_finder)
+            && let Some(i) = find_old_node_in_tree(&self.tree, end, below.id, old_finder)
         {
-            let view = find_old_node(&self.tree.nodes, s, nodes[s].id, old_finder);
+            let view = find_old_node_in_tree(&self.tree, s, nodes[s].id, old_finder);
             cached_view = Some(view);
             if let Some(v) = view {
                 let was = sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v);
@@ -459,8 +466,8 @@ impl RuntimeCore {
         // How far below the viewport's top the fold's top (or its leading sticky top header)
         // showed: its header rises that far.
         let raw_row_y = drawn_matches.then(|| {
-            let row = find_old_node(&self.tree.nodes, j, nodes[j].id, old_finder)?;
-            let view = cached_view.unwrap_or_else(|| find_old_node(&self.tree.nodes, s, nodes[s].id, old_finder))?;
+            let row = find_old_node_in_tree(&self.tree, j, nodes[j].id, old_finder)?;
+            let view = cached_view.unwrap_or_else(|| find_old_node_in_tree(&self.tree, s, nodes[s].id, old_finder))?;
             let scale = self.paint.drawn_scale_at(view);
             if scale <= 1e-4 { return None; }
             let dr = self.spatial_offset_xywh(row, self.paint.drawn[row]);

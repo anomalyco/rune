@@ -55,15 +55,30 @@ impl RuntimeCore {
     ///
     /// Pass `ranges: Some(&measured.selection)` during Pass 1 / Pass 2 settle measurements (where
     /// `self.tree.nodes` may hold moved stubs) and `None` when querying `self.tree.nodes`.
+    #[doc(hidden)] pub fn touch_selection_snapshot_in_tree(
+        &self,
+        ranges: Option<&[SelectedRange]>,
+    ) -> Option<TouchSelectionSnapshot> {
+        self.touch_selection_snapshot_opt(None, ranges)
+    }
+
     #[doc(hidden)] pub fn touch_selection_snapshot_in(
         &self,
         nodes: &[Node],
         ranges: Option<&[SelectedRange]>,
     ) -> Option<TouchSelectionSnapshot> {
-        if let Some(snap) = self.field_touch_selection_snapshot_in(nodes) {
+        self.touch_selection_snapshot_opt(self.normalize_slice_nodes(nodes), ranges)
+    }
+
+    fn touch_selection_snapshot_opt(
+        &self,
+        nodes: Option<&[Node]>,
+        ranges: Option<&[SelectedRange]>,
+    ) -> Option<TouchSelectionSnapshot> {
+        if let Some(snap) = self.field_touch_selection_snapshot_opt(nodes) {
             return Some(snap);
         }
-        self.selectable_touch_selection_snapshot_in(nodes, ranges)
+        self.selectable_touch_selection_snapshot_opt(nodes, ranges)
     }
 
     /// Once a frame (or after programmatic scroll requests): whether a live
@@ -74,7 +89,7 @@ impl RuntimeCore {
             && seen.contains_key(TOUCH_SELECTION)
             && touch_selection_moved(
                 seen.touch_selection.as_deref(),
-                self.touch_selection_snapshot_in(&self.tree.nodes, None).as_ref(),
+                self.touch_selection_snapshot_in_tree(None).as_ref(),
             )
     }
 
@@ -107,20 +122,22 @@ impl RuntimeCore {
         }
     }
 
-    fn node_box_in(&self, nodes: &[Node], i: usize) -> [f32; 4] {
-        let [x, y, w, h] = self.placed(nodes, i, true);
+    fn node_box_opt(&self, nodes: Option<&[Node]>, i: usize) -> [f32; 4] {
+        let [x, y, w, h] = nodes.map_or_else(|| self.placed_tree(i, true), |ns| self.placed(ns, i, true));
         [x, y, x + w, y + h]
     }
 
-    fn node_visible_clip_in(&self, nodes: &[Node], i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
+    fn node_visible_clip_opt(&self, nodes: Option<&[Node]>, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
+        let node_at = |idx| nodes.map_or_else(|| self.tree.node(idx), |ns| &ns[idx]);
         let mut clip = [0.0, 0.0, self.viewport.0, self.viewport.1];
-        let mut cur = nodes[i].parent().filter(|_| nodes[i].above.is_none());
+        let start = node_at(i);
+        let mut cur = start.parent().filter(|_| start.above.is_none());
         while let Some(a) = cur {
-            let n = &nodes[a];
+            let n = node_at(a);
             if n.scroll.is_some() || n.collapsing() || n.vis.clip_radius.is_some() {
-                clip = intersect(clip, self.node_box_in(nodes, a));
+                clip = intersect(clip, self.node_box_opt(nodes, a));
             } else if n.vis.clip.is_some() {
-                clip = n.child_clip_axes().intersect(clip, self.node_box_in(nodes, a));
+                clip = n.child_clip_axes().intersect(clip, self.node_box_opt(nodes, a));
             }
             cur = n.parent().filter(|_| n.above.is_none());
         }
@@ -130,47 +147,45 @@ impl RuntimeCore {
         clip
     }
 
-    fn field_touch_selection_snapshot_in(&self, nodes: &[Node]) -> Option<TouchSelectionSnapshot> {
-        let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
-        let i = if live_tree {
-            self.focused_index().filter(|&i| !self.subtree_exiting(i))?
-        } else {
-            self.kbd
+    fn field_touch_selection_snapshot_opt(&self, nodes: Option<&[Node]>) -> Option<TouchSelectionSnapshot> {
+        let i = match nodes {
+            None => self.focused_index().filter(|&i| !self.subtree_exiting(i))?,
+            Some(ns) => self.kbd
                 .focus
                 .path()
                 .and_then(|p| {
-                    nodes.iter().position(|n| {
+                    ns.iter().position(|n| {
                         n.path == p && n.input.as_deref().is_some_and(|inp| inp.edit.focused)
                     })
                 })
                 .or_else(|| {
-                    nodes
-                        .iter()
+                    ns.iter()
                         .position(|n| n.input.as_deref().is_some_and(|inp| inp.edit.focused))
-                })?
+                })?,
         };
-        if node_disabled_in(nodes, i) {
+        if nodes.map_or_else(|| self.node_disabled(i), |ns| node_disabled_in(ns, i)) {
             return None;
         }
-        let n = &nodes[i];
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         let (inp, spec, laid) = (n.input.as_deref()?, n.text_spec()?, n.text_layout()?);
         if !inp.edit.focused || inp.edit.preedit().is_some() {
             return None;
         }
-        let read_only = node_read_only_in(nodes, i);
-        let secure = inp.edit.is_secure() || crate::runtime::types::TreeState::node_is_secure_in(nodes, i);
+        let read_only = nodes.map_or_else(|| self.is_node_read_only(i), |ns| node_read_only_in(ns, i));
+        let secure = inp.edit.is_secure()
+            || nodes.map_or_else(|| self.tree.node_is_secure(i), |ns| crate::runtime::types::TreeState::node_is_secure_in(ns, i));
         let (a, b) = inp.edit.range();
         if a == b && read_only {
             return None;
         }
-        let rect = self.node_box_in(nodes, i);
+        let rect = self.node_box_opt(nodes, i);
         let s = self.env.scale;
         let flow = laid.view();
         let [mut ox, oy] = links::origin(self.node_inset(n), spec, flow, rect, s, 1.0);
         if inp.single_line {
             ox -= self.edit.single_line_scroll(&n.path);
         }
-        let clip = self.node_visible_clip_in(nodes, i, Some(rect));
+        let clip = self.node_visible_clip_opt(nodes, i, Some(rect));
         let anchor_at = |byte: usize, affinity: crate::text::Affinity| -> HandleAnchor {
             let bb = flow.caret(byte, affinity, 0.0);
             let x = ox + bb.x0 / s;
@@ -229,16 +244,15 @@ impl RuntimeCore {
         })
     }
 
-    fn selectable_touch_selection_snapshot_in(
+    fn selectable_touch_selection_snapshot_opt(
         &self,
-        nodes: &[Node],
+        nodes: Option<&[Node]>,
         ranges: Option<&[SelectedRange]>,
     ) -> Option<TouchSelectionSnapshot> {
         if self.is_selection_ui_hidden() || self.pointer.touch_in_select_drag() {
             return None;
         }
         let sel = self.edit.selectable.phase.selection()?;
-        let live_tree = std::ptr::eq(nodes, self.tree.nodes.as_slice());
         let (start, end, content) = match ranges {
             None => {
                 let h = self.selection_holder_end()?;
@@ -259,15 +273,15 @@ impl RuntimeCore {
                     EndRef::Offscreen(..) => None,
                 };
                 let start = to_idx(se).map_or(HandleAnchor::hidden(), |i| {
-                    self.selectable_end_anchor_in(nodes, i, sb, crate::text::Affinity::Downstream, live_tree)
+                    self.selectable_end_anchor_opt(nodes, i, sb, crate::text::Affinity::Downstream)
                 });
                 let end = to_idx(ee).map_or(HandleAnchor::hidden(), |i| {
-                    self.selectable_end_anchor_in(nodes, i, eb, crate::text::Affinity::Upstream, live_tree)
+                    self.selectable_end_anchor_opt(nodes, i, eb, crate::text::Affinity::Upstream)
                 });
                 let mut content: Option<[f32; 4]> = None;
                 for (i, a, b) in self.selection_ranges() {
-                    let clip = self.node_visible_clip_in(nodes, i, None);
-                    self.for_each_selectable_box_in(nodes, i, a, b, |r| {
+                    let clip = self.node_visible_clip_opt(nodes, i, None);
+                    self.for_each_selectable_box_opt(nodes, i, a, b, |r| {
                         content = union_rect(content, intersect(r, clip));
                     });
                 }
@@ -280,12 +294,12 @@ impl RuntimeCore {
                         if a >= b {
                             return None;
                         }
-                        let (j, _) = self.resolve_end_in(nodes, &sel.path, sel.anchor_end.as_ref())?;
+                        let (j, _) = self.resolve_end_opt(nodes, &sel.path, sel.anchor_end.as_ref())?;
                         ((j, a), (j, b))
                     }
                     Some(far) => {
-                        let (ai, a_ord) = self.resolve_end_in(nodes, &sel.path, sel.anchor_end.as_ref())?;
-                        let (fi, f_ord) = self.resolve_end_in(nodes, &far.path, far.end.as_ref())?;
+                        let (ai, a_ord) = self.resolve_end_opt(nodes, &sel.path, sel.anchor_end.as_ref())?;
+                        let (fi, f_ord) = self.resolve_end_opt(nodes, &far.path, far.end.as_ref())?;
                         match a_ord.cmp(&f_ord) {
                             std::cmp::Ordering::Equal => {
                                 let (sa, sb) = (sel.anchor.min(sel.focus), sel.anchor.max(sel.focus));
@@ -300,16 +314,17 @@ impl RuntimeCore {
                     }
                 };
                 let start = si.map_or(HandleAnchor::hidden(), |i| {
-                    self.selectable_end_anchor_in(nodes, i, sb, crate::text::Affinity::Downstream, live_tree)
+                    self.selectable_end_anchor_opt(nodes, i, sb, crate::text::Affinity::Downstream)
                 });
                 let end = ei.map_or(HandleAnchor::hidden(), |i| {
-                    self.selectable_end_anchor_in(nodes, i, eb, crate::text::Affinity::Upstream, live_tree)
+                    self.selectable_end_anchor_opt(nodes, i, eb, crate::text::Affinity::Upstream)
                 });
                 let mut content: Option<[f32; 4]> = None;
                 for (path, a, b) in ranges {
-                    if let Some(j) = find_node_at_path(&self.tree, nodes, path) {
-                        let clip = self.node_visible_clip_in(nodes, j, None);
-                        self.for_each_selectable_box_in(nodes, j, *a, *b, |r| {
+                    let found = nodes.map_or_else(|| self.find_path_in_tree(path), |ns| find_node_at_path(&self.tree, ns, path));
+                    if let Some(j) = found {
+                        let clip = self.node_visible_clip_opt(nodes, j, None);
+                        self.for_each_selectable_box_opt(nodes, j, *a, *b, |r| {
                             content = union_rect(content, intersect(r, clip));
                         });
                     }
@@ -333,22 +348,26 @@ impl RuntimeCore {
     /// Resolves a selectable endpoint against `nodes` and computes its canonical `TreeOrder`
     /// (matching `RuntimeCore::tree_order`) so start/end orientation stays exact even when one end
     /// is offscreen and the mounted end sits at byte `0` or `len` with no nonempty `SelectedRange`.
-    fn resolve_end_in(
+    fn resolve_end_opt(
         &self,
-        nodes: &[Node],
+        nodes: Option<&[Node]>,
         path: &str,
         v_end: Option<&VirtualEnd>,
     ) -> Option<(Option<usize>, TreeOrder)> {
+        let find_path = |p: &str| nodes.map_or_else(|| self.find_path_in_tree(p), |ns| find_node_at_path(&self.tree, ns, p));
+        let build_ord = |start: usize, a: OrderStep, b: Option<OrderStep>| match nodes {
+            None => self.build_tree_order_in_tree(start, a, b),
+            Some(ns) => self.build_tree_order_in(ns, start, a, b),
+        };
         if let Some(end) = v_end
             && let Some(v) = self.commit.virtuals.get(&end.list_path)
         {
             let row_idx = v.index_of(&end.row_key)?;
             let full = end.full_path();
-            if let Some(i) = find_node_at_path(&self.tree, nodes, &full) {
-                let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
-                return Some((Some(i), ord));
+            if let Some(i) = find_path(&full) {
+                return Some((Some(i), build_ord(i, OrderStep::node(i), None)));
             }
-            let list_node = find_node_at_path(&self.tree, nodes, &end.list_path)?;
+            let list_node = find_path(&end.list_path)?;
             let order_in_row = v
                 .selection
                 .pins
@@ -356,24 +375,21 @@ impl RuntimeCore {
                 .iter()
                 .find(|t| t.row_key == end.row_key && t.rel_path == end.rel_path)
                 .map_or(0, |t| t.order_in_row);
-            let ord = self.build_tree_order_in(
-                nodes,
+            let ord = build_ord(
                 list_node,
                 OrderStep::virtual_row(list_node, row_idx),
                 Some(OrderStep::offscreen_leaf(order_in_row)),
             );
             return Some((None, ord));
         }
-        if let Some(i) = find_node_at_path(&self.tree, nodes, path) {
-            let ord = self.build_tree_order_in(nodes, i, OrderStep::node(i), None);
-            return Some((Some(i), ord));
+        if let Some(i) = find_path(path) {
+            return Some((Some(i), build_ord(i, OrderStep::node(i), None)));
         }
         for (list_path, v) in &self.commit.virtuals {
             if let Some(t) = v.selection.pins.texts().iter().find(|t| t.path == path) {
-                let list_node = find_node_at_path(&self.tree, nodes, list_path)?;
+                let list_node = find_path(list_path)?;
                 let row_idx = v.index_of(&t.row_key).unwrap_or(t.row_index);
-                let ord = self.build_tree_order_in(
-                    nodes,
+                let ord = build_ord(
                     list_node,
                     OrderStep::virtual_row(list_node, row_idx),
                     Some(OrderStep::offscreen_leaf(t.order_in_row)),
@@ -384,26 +400,25 @@ impl RuntimeCore {
         None
     }
 
-    fn selectable_end_anchor_in(
+    fn selectable_end_anchor_opt(
         &self,
-        nodes: &[Node],
+        nodes: Option<&[Node]>,
         i: usize,
         byte: usize,
         affinity: crate::text::Affinity,
-        live_tree: bool,
     ) -> HandleAnchor {
-        if if live_tree { self.is_text_hidden(i) } else { node_hidden_in(nodes, self.geom(), i) } {
+        if nodes.map_or_else(|| self.is_text_hidden(i), |ns| node_hidden_in(ns, self.geom(), i)) {
             return HandleAnchor::hidden();
         }
-        let n = &nodes[i];
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
-        let rect = self.node_box_in(nodes, i);
+        let rect = self.node_box_opt(nodes, i);
         if rect[2] <= rect[0] || rect[3] <= rect[1] {
             return HandleAnchor::hidden();
         }
-        let clip = self.node_visible_clip_in(nodes, i, None);
+        let clip = self.node_visible_clip_opt(nodes, i, None);
         if let Some(pt) = spec.positioned() {
             let tf = PositionedTransform::from_window_box(self.node_inset(n), pt, rect, 1.0);
             let Some(c) = pt.caret(byte.min(pt.len())) else {
@@ -435,17 +450,17 @@ impl RuntimeCore {
         HandleAnchor { x, top, bottom, visible }
     }
 
-    fn for_each_selectable_box_in(
+    fn for_each_selectable_box_opt(
         &self,
-        nodes: &[Node],
+        nodes: Option<&[Node]>,
         i: usize,
         a: usize,
         b: usize,
         mut f: impl FnMut([f32; 4]),
     ) {
-        let n = &nodes[i];
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         let Some(spec) = n.text_spec() else { return };
-        let rect = self.node_box_in(nodes, i);
+        let rect = self.node_box_opt(nodes, i);
         if let Some(pt) = spec.positioned() {
             let len = pt.len();
             let (a, b) = (a.min(len), b.min(len));

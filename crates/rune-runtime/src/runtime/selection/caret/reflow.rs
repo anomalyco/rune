@@ -402,7 +402,7 @@ impl RuntimeCore {
         let scaled_or_turned = self.turn_of(i).is_some()
             || self.paint.drawn_scale.get(i).is_some_and(|&z| (z - 1.0).abs() > 1e-5);
         if inp.geometry.is_some() || has_above || scaled_or_turned {
-            return self.caret_rect(&self.tree.nodes, i).map(|r| r.map(f64::from));
+            return self.caret_rect_in_tree(i).map(|r| r.map(f64::from));
         }
         let laid = n.text_layout()?;
         let display_caret = caret_index(&inp.edit, spec.display_str(Some(inp)));
@@ -421,7 +421,7 @@ impl RuntimeCore {
         } else {
             [0.0, 0.0]
         };
-        let stack_dy = f64::from(self.stack_row_dy(&self.tree.nodes, i));
+        let stack_dy = f64::from(self.stack_row_dy_in_tree(i));
         let ins = self.node_inset(n);
         let raw = self.node_target(i);
         let (local_x0, local_x1) = (ins[0], (raw[2] - raw[0]) - ins[2]);
@@ -550,21 +550,21 @@ impl RuntimeCore {
             self.step_scroll(0.0);
         }
         if self.tree.has_released_text_layouts
-            && let Some((fi, _, _)) = self.caret_browse_focus_in(&self.tree.nodes).or_else(|| self.selectable_focus_mounted())
+            && let Some((fi, _, _)) = self.caret_browse_focus_in_tree().or_else(|| self.selectable_focus_mounted())
         {
             self.ensure_text_layout(fi);
         }
         let follow_target = |rt: &Self| -> Option<(usize, [f32; 4])> {
-            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in(&rt.tree.nodes) {
-                return rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r));
+            if let Some((fi, byte, affinity)) = rt.caret_browse_focus_in_tree() {
+                return rt.caret_browse_node_rect_in_tree(fi, byte, affinity).map(|r| (fi, r));
             }
             if let Some(i) = rt.focused_index()
-                && let Some(r) = rt.caret_rect(&rt.tree.nodes, i)
+                && let Some(r) = rt.caret_rect_in_tree(i)
             {
                 return Some((i, r));
             }
             let (fi, byte, affinity) = rt.selectable_focus_mounted()?;
-            rt.caret_browse_node_rect(&rt.tree.nodes, fi, byte, affinity).map(|r| (fi, r))
+            rt.caret_browse_node_rect_in_tree(fi, byte, affinity).map(|r| (fi, r))
         };
         let Some((i, mut r)) = follow_target(self) else { return };
         let mut scrolled = false;

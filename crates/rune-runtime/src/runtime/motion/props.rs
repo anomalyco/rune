@@ -210,6 +210,15 @@ use super::*;
     land_group_fades_cold(scene, nodes, node_index);
 }
 
+/// [`land_group_fades`] backed by `TreeState` slot helpers.
+#[inline]
+#[doc(hidden)] pub fn land_group_fades_tree(scene: &mut Scene, tree: &mut types::TreeState) {
+    if scene.store().events().is_empty() {
+        return;
+    }
+    land_group_fades_tree_cold(scene, tree);
+}
+
 #[cold]
 #[inline(never)]
 fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
@@ -223,6 +232,27 @@ fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &Nod
     for i in landed {
         nodes[i].set_group_fade(false);
         scene.store_mut().remove(nodes[i].id, P_GROUP_REST);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn land_group_fades_tree_cold(scene: &mut Scene, tree: &mut types::TreeState) {
+    let landed: Vec<usize> = scene.store().events().iter()
+        .filter_map(|e| match *e {
+            rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => tree.slot_of_id(node),
+            _ => None,
+        })
+        .filter(|&i| {
+            let n = tree.node(i);
+            n.group_fade() && !scene.store().is_animating(n.id, P_GROUP_REST)
+        })
+        .collect();
+    for i in landed {
+        let n = tree.node_mut(i);
+        n.set_group_fade(false);
+        let id = n.id;
+        scene.store_mut().remove(id, P_GROUP_REST);
     }
 }
 

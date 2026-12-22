@@ -71,7 +71,7 @@ fn path_is_under(candidate: &str, ancestor: &str) -> bool {
 }
 
 #[inline]
-fn under_fold_header(motion: &tracks::MotionState, row_id: NodeId, list_path: &str) -> bool {
+pub(super) fn under_fold_header(motion: &tracks::MotionState, row_id: NodeId, list_path: &str) -> bool {
     motion
         .fold_headers
         .get(&row_id)
@@ -138,48 +138,37 @@ fn pre_apply_stack_shift(
     (dy, has_closing_above)
 }
 
-fn own_list_deficit(nodes: &[Node], geom: types::NodeGeom<'_>, motion: &tracks::MotionState, list_idx: usize) -> f64 {
-    let Some(node) = nodes.get(list_idx) else {
-        return 0.0;
-    };
-    if node.growth.is_none() {
-        return 0.0;
-    }
-    let Some(ls) = motion.stacks.get(&node.id) else {
-        return 0.0;
-    };
-    let lt = geom.target(nodes, list_idx);
+pub(super) fn own_list_deficit_node(node: &Node, origin: [f32; 2], geom: types::NodeGeom<'_>, motion: &tracks::MotionState) -> f64 {
+    if node.growth.is_none() { return 0.0; }
+    let Some(ls) = motion.stacks.get(&node.id) else { return 0.0 };
+    let lt = geom.target_of(node, origin);
     let layout_h = f64::from((lt[3] - lt[1]).max(0.0));
-    let presented_h = tracks::MotionState::stack_presented_h(ls, &ls.order, &motion.grows);
-    let d = layout_h - presented_h;
+    let d = layout_h - tracks::MotionState::stack_presented_h(ls, &ls.order, &motion.grows);
     if d.abs() <= 1e-6 { 0.0 } else { d }
+}
+
+fn own_list_deficit(nodes: &[Node], geom: types::NodeGeom<'_>, motion: &tracks::MotionState, list_idx: usize) -> f64 {
+    nodes.get(list_idx).map_or(0.0, |n| own_list_deficit_node(n, geom.origin(list_idx), geom, motion))
+}
+
+pub(super) fn stack_unsettled_header(rid: NodeId, stack: &Stack, motion: &tracks::MotionState) -> bool {
+    if !stack.closing.is_empty() || !stack.pending_heights.is_empty() || stack.width_hold != types::WidthHold::Off
+        || stack.handoff.row().is_some() || !stack.runs.is_empty() || stack.slides.has_other_row(rid)
+    {
+        return true;
+    }
+    stack.order.iter().copied().filter(|&oid| oid != rid).any(|oid| {
+        stack.nested_deficits.get(&oid).is_some_and(|d| d.abs() > 0.5)
+            || motion.grows.get(&oid).is_some_and(|og| og.moving() || stack.row_margin_unsettled(&oid, og.h))
+    })
 }
 
 fn stack_unsettled_outside_row(
     nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, rid: NodeId, stack: &Stack,
     motion: &tracks::MotionState,
 ) -> bool {
-    if !stack.closing.is_empty()
-        || !stack.pending_heights.is_empty()
-        || stack.width_hold != types::WidthHold::Off
-        || stack.handoff.row().is_some()
-        || !stack.runs.is_empty()
-        || stack.slides.has_other_row(rid)
-    {
+    if stack_unsettled_header(rid, stack, motion) {
         return true;
-    }
-    for &oid in &stack.order {
-        if oid == rid {
-            continue;
-        }
-        if stack.nested_deficits.get(&oid).is_some_and(|d| d.abs() > 0.5) {
-            return true;
-        }
-        if let Some(og) = motion.grows.get(&oid)
-            && (og.moving() || stack.row_margin_unsettled(&oid, og.h))
-        {
-            return true;
-        }
     }
     for (oi, node) in nodes.iter().enumerate().skip(c.saturating_add(1)) {
         if node.parent().is_none_or(|p| p < c) {
@@ -417,6 +406,29 @@ fn stack_unsettled_outside_row(
     } else {
         v.at(raw_scroll, held)
     }
+}
+
+/// `TreeState`-backed applied-mode variant of [`project_in_tree`] using `SlotTopo` traversal.
+#[inline]
+pub(super) fn project_applied_in_tree(
+    tree: &types::TreeState, geom: types::NodeGeom<'_>, list_idx: usize, scroll_idx: usize,
+    motion: &tracks::MotionState,
+) -> EnclosingGrowthProjection {
+    ride::project_applied_tree(tree, geom, list_idx, scroll_idx, motion)
+}
+
+/// `TreeState`-backed applied-mode variant of [`at_in_tree`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub(super) fn at_applied_in_tree(
+    tree: &types::TreeState, geom: types::NodeGeom<'_>, list_idx: usize, scroll_idx: usize,
+    motion: Option<&tracks::MotionState>, v: &crate::el::virtual_list::VirtualList,
+    raw_scroll: f64, held: bool,
+) -> (f64, bool) {
+    if v.horizontal { return v.at(raw_scroll, held); }
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else { return v.at(raw_scroll, held) };
+    let proj = project_applied_in_tree(tree, geom, list_idx, scroll_idx, motion);
+    if proj.unsettled { ((raw_scroll - (v.top + proj.dy)).max(0.0), false) } else { v.at(raw_scroll, held) }
 }
 
 /// Like [`at_in_tree`], also updating `v.passed` when an enclosing growth stack is unsettled.

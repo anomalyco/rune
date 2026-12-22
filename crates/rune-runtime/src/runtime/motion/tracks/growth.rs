@@ -103,7 +103,7 @@ impl MotionState {
     }
 
     #[inline]
-    pub(super) fn stack_extent_node(&self, n: &Node) -> Option<f64> {
+    #[doc(hidden)] pub fn stack_extent_node(&self, n: &Node) -> Option<f64> {
         n.growth.as_ref()?;
         let stack = self.stacks.get(&n.id)?;
         Some(Self::stack_presented_h(stack, &stack.order, &self.grows))

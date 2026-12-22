@@ -239,12 +239,15 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn caret_browse_collapsed_on(&self, _i: usize) -> Option<(usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browse_endpoints(&self) -> Option<(usize, usize, usize, usize, usize)> = None;
         #[doc(hidden)] pub fn caret_browse_focus_in(&self, _nodes: &[Node]) -> Option<(usize, usize, Affinity)> = None;
+        #[doc(hidden)] pub fn caret_browse_focus_in_tree(&self) -> Option<(usize, usize, Affinity)> = None;
         #[doc(hidden)] pub fn caret_browsing_contains(&self, _host: usize, _text_node: usize) -> bool = false;
         #[doc(hidden)] pub fn caret_browsing_focused_host(&self) -> Option<usize> = None;
         #[doc(hidden)] pub fn caret_browsing_host_of(&self, _i: usize) -> Option<usize> = None;
         #[doc(hidden)] pub fn caret_browsing_selection_in(&self, _host: usize) -> bool = false;
         #[doc(hidden)] pub fn caret_moved(&mut self, _nodes: Option<&[Node]>) -> bool = false;
+        #[doc(hidden)] pub fn caret_moved_in_tree(&mut self) -> bool = false;
         #[doc(hidden)] pub fn caret_rect(&self, _nodes: &[Node], _i: usize) -> Option<[f32; 4]> = None;
+        #[doc(hidden)] pub fn caret_rect_in_tree(&self, _i: usize) -> Option<[f32; 4]> = None;
         #[doc(hidden)] pub fn caret_row_owner(&self, _host: usize, _node: usize) -> Option<usize> = None;
         #[doc(hidden)] pub fn caret_row_stops_host_of(&self, _i: usize) -> Option<usize> = None;
         #[doc(hidden)] pub fn caret_row_tab(&mut self, _a: &mut dyn AppDriver, _b: bool, _c: &TabFilterCtx, _tx: &mut Tx) -> FocusKeyOutcome = FocusKeyOutcome::Ignored;
@@ -257,7 +260,9 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn default_link_at(&self, _i: usize, _x: f32, _y: f32) -> Option<usize> = None;
         #[doc(hidden)] pub fn dispatch_link_hover(&mut self, _a: &mut dyn AppDriver, _p: &str, _u: Option<&str>, _r: Option<[f32; 4]>, _tx: &mut Tx) -> bool = false;
         #[doc(hidden)] pub fn field_selection_boxes_in(&self, _nodes: &[Node]) -> FieldSelection = None;
+        #[doc(hidden)] pub fn field_selection_boxes_in_tree(&self) -> FieldSelection = None;
         #[doc(hidden)] pub fn field_selection_bounds_in(&self, _nodes: &[Node]) -> FieldSelectionBounds = None;
+        #[doc(hidden)] pub fn field_selection_bounds_in_tree(&self) -> FieldSelectionBounds = None;
         #[doc(hidden)] pub fn field_selection_read_moved(&self) -> bool = false;
         #[doc(hidden)] pub fn find_highlight(&self, _key: &str) -> Option<(f32, f32)> = None;
         #[doc(hidden)] pub fn find_highlight_box(&self, _key: &str) -> Option<(usize, [f32; 4])> = None;
@@ -273,9 +278,13 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn has_image_menu(&self, _i: usize) -> bool = false;
         #[doc(hidden)] pub fn has_nonempty_selection(&self) -> bool = false;
         #[doc(hidden)] pub fn has_virtual_document_copy_selection(&self) -> bool = false;
+        #[doc(hidden)] pub fn highlight_boxes_in_tree(&self, _i: usize, _r: [f32; 4], _z: f32) -> Vec<(usize, [f32; 4])> = Vec::new();
         #[doc(hidden)] pub fn highlight_inline_target_in(&self, _n: &[Node], _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
+        #[doc(hidden)] pub fn highlight_inline_target_in_tree(&self, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn highlight_target_in(&self, _n: &[Node], _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
+        #[doc(hidden)] pub fn highlight_target_in_tree(&self, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn highlight_target_with(&self, _n: &[Node], _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
+        #[doc(hidden)] pub fn highlight_target_with_tree(&self, _idx: Option<&KeyIndex>, _s: Option<&str>, _k: &str) -> Option<(usize, [f32; 4])> = None;
         #[doc(hidden)] pub fn hovered_link(&self) -> Option<(NodeId, usize)> = None;
         #[doc(hidden)] pub fn input_at_visual_edge(&self, _key: &str, _top: bool) -> Option<bool> = None;
         #[doc(hidden)] pub fn input_caret(&self, _key: &str) -> Option<[f32; 4]> = None;
@@ -321,6 +330,7 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn selection(&self, _app: &dyn ViewDriver) -> Option<TextSelection> = None;
         #[doc(hidden)] pub fn selection_boxes(&self) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn selection_boxes_in(&self, _n: &[Node], _r: &[SelectedRange]) -> Vec<[f32; 4]> = Vec::new();
+        #[doc(hidden)] pub fn selection_boxes_in_tree(&self, _r: &[SelectedRange]) -> Vec<[f32; 4]> = Vec::new();
         #[doc(hidden)] pub fn selection_by_path(&self) -> Vec<SelectedRange> = Vec::new();
         #[doc(hidden)] pub fn selection_drag_snapshot(&self) -> Option<(usize, usize, Option<String>)> = None;
         #[doc(hidden)] pub fn selection_holder(&self) -> Option<usize> = None;
@@ -339,7 +349,9 @@ impl RuntimeCore {
         #[doc(hidden)] pub fn touch_selection_handles(&self) -> Option<TouchSelectionSnapshot> = None;
         #[doc(hidden)] pub fn touch_selection_kind_and_rev(&self) -> Option<(TouchSelectionKind, u64)> = None;
         #[doc(hidden)] pub fn touch_selection_snapshot(&self) -> Option<TouchSelectionSnapshot> = None;
+        #[doc(hidden)] pub fn stack_row_dy_in_tree(&self, _i: usize) -> f32 = 0.0;
         #[doc(hidden)] pub fn touch_selection_snapshot_in(&self, _n: &[Node], _r: Option<&[SelectedRange]>) -> Option<TouchSelectionSnapshot> = None;
+        #[doc(hidden)] pub fn touch_selection_snapshot_in_tree(&self, _r: Option<&[SelectedRange]>) -> Option<TouchSelectionSnapshot> = None;
         #[doc(hidden)] pub fn try_virtual_document_copy(&self) -> Option<String> = None;
         #[doc(hidden)] pub fn virtual_document_copy_revision(&self) -> Option<u64> = None;
         #[doc(hidden)] pub fn virtual_document_selection(&self) -> Option<VirtualDocumentCopyRange> = None;

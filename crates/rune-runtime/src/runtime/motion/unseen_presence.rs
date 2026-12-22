@@ -158,7 +158,7 @@ impl RuntimeCore {
         // while `self.tree.node_index` already indexes the incoming `nodes`. Probe `hint` first to
         // stay O(1) without forcing `last`'s map build on in-step commits, then use `last`.
         let Some(i) = self.tree.get_node(hint).filter(|n| n.id == id).map(|_| hint)
-            .or_else(|| last.find(&self.tree.nodes, id))
+            .or_else(|| last.find_in_tree(&self.tree, id))
         else { return f32::INFINITY };
         // Only the held header's owner can cut a nested fold: it propagates the same
         // cut up the stack. Independent limits would desynchronize parent and child.
@@ -655,9 +655,9 @@ impl RuntimeCore {
                 #[cfg(any(test, feature = "test-helpers"))]
                 let indexed_before = last.indexed_nodes();
                 let found = if lazy_seen {
-                    last.find_skipping(&self.tree.nodes, n.id, skip)
+                    last.find_skipping_in_tree(&self.tree, n.id, skip)
                 } else {
-                    last.find(&self.tree.nodes, n.id)
+                    last.find_in_tree(&self.tree, n.id)
                 };
                 #[cfg(any(test, feature = "test-helpers"))]
                 { *visited_nodes += last.indexed_nodes() - indexed_before; }

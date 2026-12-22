@@ -198,17 +198,7 @@ impl types::TreeState {
         };
         let (raw, held) = if v.horizontal { (s.x.offset, false) } else { (s.offset, s.pinned()) };
         if let Some(li) = self.index_of_path(list_path) {
-            enclosing_growth::at_in_tree(
-                &self.nodes,
-                geom,
-                li,
-                si,
-                Some(motion),
-                v,
-                raw,
-                held,
-                enclosing_growth::TreeGrowthMode::Applied,
-            )
+            enclosing_growth::at_applied_in_tree(self, geom, li, si, Some(motion), v, raw, held)
         } else {
             v.at(raw, held)
         }
@@ -304,13 +294,12 @@ impl RuntimeCore {
                     if horizontal {
                         (s.x.offset, false)
                     } else {
-                        let proj = enclosing_growth::project_in_tree(
-                            &self.tree.nodes,
+                        let proj = enclosing_growth::project_applied_in_tree(
+                            &self.tree,
                             self.tree.geom(&self.commit.layout),
                             i,
                             si,
                             &self.motion,
-                            enclosing_growth::TreeGrowthMode::Applied,
                         );
                         if proj.unsettled {
                             let top = v_ref.top;

@@ -46,23 +46,23 @@ fn has_geom(stamp: u32, base: u32) -> bool {
 #[allow(clippy::too_many_arguments)]
 #[inline]
 fn find_old(
-    old_nodes: &[Node], skip: &[memo_reuse::CleanApplySpan], idx: usize, id: NodeId,
+    old: &types::TreeState, skip: &[memo_reuse::CleanApplySpan], idx: usize, id: NodeId,
     hint: Option<usize>, last: &mut paint_tracks::Finder, restore_next: Option<usize>,
 ) -> Option<usize> {
-    if let Some(h) = hint && old_nodes.get(h).is_some_and(|n| n.id == id) { return Some(h); }
-    if old_nodes.get(idx).is_some_and(|n| n.id == id) { return Some(idx); }
+    if let Some(h) = hint && old.get_node(h).is_some_and(|n| n.id == id) { return Some(h); }
+    if old.get_node(idx).is_some_and(|n| n.id == id) { return Some(idx); }
     if !skip.is_empty() {
         let pos = skip.partition_point(|sp| sp.new_start <= idx);
         if pos > 0 {
             let sp = &skip[pos - 1];
             if idx < sp.new_start + sp.len {
                 let o = sp.old_start + (idx - sp.new_start);
-                if old_nodes.get(o).is_some_and(|n| n.id == id) { return Some(o); }
+                if old.get_node(o).is_some_and(|n| n.id == id) { return Some(o); }
             }
         }
     }
     // Reuse `apply`'s partial `Finder::map` when `skip` is non-empty so skipped spans are never indexed.
-    let found = if skip.is_empty() { last.find(old_nodes, id) } else { last.find_skipping(old_nodes, id, skip) };
+    let found = if skip.is_empty() { last.find_in_tree(old, id) } else { last.find_skipping_in_tree(old, id, skip) };
     if let Some(next) = restore_next { last.advance(next); }
     found
 }
@@ -301,7 +301,7 @@ impl UnseenState {
                 cur = nodes[a].parent().filter(|&p| p != a);
             }
             while let Some(a) = lazy.scratch.visited.pop() {
-                let old_a = find_old(&core.tree.nodes, skip, a, nodes[a].id, None, last, restore_next);
+                let old_a = find_old(&core.tree, skip, a, nodes[a].id, None, last, restore_next);
                 let (sa, al, inn) = eval_at(
                     core, nodes, a, old_a, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
                 );
@@ -360,7 +360,7 @@ impl UnseenState {
                 continue;
             }
             let hint_j = old_i.and_then(|oi| oi.checked_add(j - i));
-            let old_j = find_old(&core.tree.nodes, skip, j, nodes[j].id, hint_j, last, restore_next);
+            let old_j = find_old(&core.tree, skip, j, nodes[j].id, hint_j, last, restore_next);
             let (sa, al, inn) = eval_at(
                 core, nodes, j, old_j, old_geom, new_geom, skip, &lazy.flags, lazy.window, &mut lazy.scratch,
             );
