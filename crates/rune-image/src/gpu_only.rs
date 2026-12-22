@@ -275,8 +275,8 @@ impl GpuOnlyImage {
     }
 
     #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png", feature = "gif"))]
-    pub(crate) fn is_extra_states_locked(&self) -> bool {
-        matches!(self.extra_states.try_lock(), Err(std::sync::TryLockError::WouldBlock))
+    pub(crate) fn try_extra_states_len(&self) -> Option<usize> {
+        self.extra_states.try_lock().ok().map(|extras| extras.len())
     }
 
     /// Returns a snapshot of the currently resident CPU pixels, or `None` once released.

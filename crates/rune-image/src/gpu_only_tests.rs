@@ -606,11 +606,19 @@ struct PauseOutcome {
     second: std::thread::Result<()>,
 }
 
-fn wait_for_current_held(handle: &crate::GpuOnlyImage) -> bool {
+struct SetOnDrop(Arc<TestSignal>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.set();
+    }
+}
+
+fn wait_for_current_held(handle: &crate::GpuOnlyImage, expected_extras: usize) -> bool {
     let gate = Mutex::new(());
     let cv = Condvar::new();
     for _ in 0..5_000 {
-        if handle.is_current_locked() && !handle.is_extra_states_locked() {
+        if handle.is_current_locked() && handle.try_extra_states_len() == Some(expected_extras) {
             return true;
         }
         let guard = gate.lock().unwrap_or_else(|e| e.into_inner());
@@ -618,34 +626,47 @@ fn wait_for_current_held(handle: &crate::GpuOnlyImage) -> bool {
             cv.wait_timeout(guard, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
         drop(guard);
     }
-    handle.is_current_locked() && !handle.is_extra_states_locked()
+    handle.is_current_locked() && handle.try_extra_states_len() == Some(expected_extras)
 }
 
 fn run_while_frame_paused(
+    label: &str,
     handle: &crate::GpuOnlyImage,
+    expected_extras: usize,
     paused_pixels: &Pixels,
     first: impl FnOnce() + Send + 'static,
     second: impl FnOnce() + Send + 'static,
 ) -> PauseOutcome {
     let frame_guard = paused_pixels.hold_frame();
-    let first_thread = std::thread::spawn(first);
-    let held = wait_for_current_held(handle);
+    let first_done_sig = Arc::new(TestSignal::new());
+    let first_done_bg = Arc::clone(&first_done_sig);
+    let first_thread = std::thread::spawn(move || {
+        let _done = SetOnDrop(first_done_bg);
+        first();
+    });
+    let held = wait_for_current_held(handle, expected_extras);
     let (started, early, second) = if held {
         let started_sig = Arc::new(TestSignal::new());
         let done_sig = Arc::new(TestSignal::new());
         let started_bg = Arc::clone(&started_sig);
         let done_bg = Arc::clone(&done_sig);
         let second_thread = std::thread::spawn(move || {
+            let _done = SetOnDrop(done_bg);
             started_bg.set();
             second();
-            done_bg.set();
         });
         let started_ok = started_sig.wait_for(Duration::from_secs(5));
         let early_ok = done_sig.wait_for(Duration::from_millis(20));
         drop(frame_guard);
+        let first_done = first_done_sig.wait_for(Duration::from_secs(5));
+        assert!(first_done, "{label}: first worker timed out after releasing frame lock");
+        let second_done = done_sig.wait_for(Duration::from_secs(5));
+        assert!(second_done, "{label}: second worker timed out after releasing frame lock");
         (started_ok, early_ok, second_thread.join())
     } else {
         drop(frame_guard);
+        let first_done = first_done_sig.wait_for(Duration::from_secs(5));
+        assert!(first_done, "{label}: first worker timed out after releasing frame lock");
         (false, false, Ok(()))
     };
     let first = first_thread.join();
@@ -689,7 +710,9 @@ fn follower_attach_syncs_atomically_with_finish_reload_and_release_cpu() {
     let (f1_bg, c1_bg, h1_bg, r1_bg) =
         (follower1.clone(), Arc::clone(&canonical), Arc::clone(&handle), Arc::clone(&reloaded));
     let out1 = run_while_frame_paused(
+        "attach-vs-reload",
         &handle,
+        1,
         follower1.pixels(),
         move || f1_bg.finish_from_canonical(&c1_bg, None),
         move || h1_bg.finish_reload(r1_bg),
@@ -711,7 +734,9 @@ fn follower_attach_syncs_atomically_with_finish_reload_and_release_cpu() {
     let (f2_bg, c2_bg, h2_bg, r2_bg) =
         (follower2.clone(), Arc::clone(&canonical), Arc::clone(&handle), Arc::clone(&reloaded));
     let out2 = run_while_frame_paused(
+        "attach-vs-release",
         &handle,
+        2,
         follower2.pixels(),
         move || f2_bg.finish_from_canonical(&c2_bg, None),
         move || h2_bg.release_cpu(&r2_bg),
@@ -736,7 +761,9 @@ fn follower_attach_syncs_atomically_with_finish_reload_and_release_cpu() {
     let (h3_bg, r3_bg, f3_bg, c3_bg) =
         (Arc::clone(&handle), Arc::clone(&reloaded2), follower3.clone(), Arc::clone(&canonical));
     let out3 = run_while_frame_paused(
+        "reload-vs-attach",
         &handle,
+        2,
         img.pixels(),
         move || h3_bg.finish_reload(r3_bg),
         move || f3_bg.finish_from_canonical(&c3_bg, None),
@@ -750,4 +777,5 @@ fn follower_attach_syncs_atomically_with_finish_reload_and_release_cpu() {
     assert_eq!(follower3.pixels().to_rgba(), Some(expected_rgba2));
     assert_eq!(follower3.decoded_bytes(), expected_bytes);
     assert!(handle.snapshot().as_ref().is_some_and(|d| Arc::ptr_eq(d, &reloaded2)));
+    assert_eq!(handle.try_extra_states_len(), Some(3));
 }
