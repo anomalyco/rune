@@ -306,12 +306,11 @@ impl Renderer {
     }
 
     /// Dedicated per-image multi-mip `Rgba8UnormSrgb` texture for WebGPU
-    /// `copyExternalImageToTexture` uploads (and GPU mip generation when `mip_level_count > 1`).
+    /// `copyExternalImageToTexture` uploads and on-demand GPU mipmap expansion on downscale.
     ///
     /// Always includes `RENDER_ATTACHMENT` — even when `mip_level_count == 1` — as required by
-    /// WebGPU §16.2, keeping native [`Self::standalone_image_texture`] free of `RENDER_ATTACHMENT`
-    /// so Apple Silicon Metal stays in `MTLStorageMode::Shared`.
-    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown")))]
+    /// WebGPU §16.2 and [`rune_gpu::MipmapGenerator`], keeping [`Self::standalone_image_texture`]
+    /// free of `RENDER_ATTACHMENT` so Apple Silicon Metal stays in `MTLStorageMode::Shared`.
     pub(crate) fn external_standalone_image_texture(
         device: &rune_gpu::Device,
         width: u32,

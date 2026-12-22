@@ -608,37 +608,28 @@ fn extract_tail_plan(
             return None;
         }
         let (page_w, page_h) = checked_tail_page_dims(TailPageMeta::Rgba8, max_texture_dim)?;
-        let (tail_lv, tw, th, bytes_len) = match requested_level {
-            Some(lv) => {
-                let lv_u32 = u32::try_from(lv).ok()?;
-                if lv >= mip_count {
-                    return None;
-                }
-                let (w, h, bytes) = payload.rgba_mip(lv)?;
-                if (w, h) != expected_tail_mip_dims(base, lv_u32) {
-                    return None;
-                }
-                (lv, w, h, bytes.len())
+        let (tail_lv, exp_w, exp_h) = match requested_level {
+            Some(lv) if lv < mip_count => {
+                let (w, h) = expected_tail_mip_dims(base, u32::try_from(lv).ok()?);
+                (lv, w, h)
             }
-            None => {
-                let (lv, exp_w, exp_h) = first_tail_level(base, mip_count)?;
-                let (w, h, bytes) = payload.rgba_mip(lv)?;
-                if (w, h) != (exp_w, exp_h) {
-                    return None;
-                }
-                (lv, w, h, bytes.len())
-            }
+            Some(_) => return None,
+            None => first_tail_level(base, mip_count)?,
         };
-        validate_tail_write_layout(
-            TailPageMeta::Rgba8,
-            false,
-            tw,
-            th,
-            page_w,
-            page_h,
-            max_texture_dim,
-            bytes_len,
-        )?;
+        let is_gpu_only = rune_image::place::is_gpu_only_payload(payload.source_id, payload.generation);
+        let (tw, th, owned_rgba) = if tail_lv >= 1 && !is_gpu_only {
+            let exp_len = usize::try_from(exp_w).ok()?.checked_mul(usize::try_from(exp_h).ok()?)?.checked_mul(4)?;
+            validate_tail_write_layout(TailPageMeta::Rgba8, false, exp_w, exp_h, page_w, page_h, max_texture_dim, exp_len)?;
+            let (bw, bh, mip0) = payload.rgba_mip(0)?;
+            if [bw, bh] != base { return None; }
+            checked_rgba_write_layout(bw, bh, u32::MAX, mip0.len())?;
+            (exp_w, exp_h, Some(downsample_premul_srgb_area(bw, bh, mip0, exp_w, exp_h)?))
+        } else {
+            let (w, h, bytes) = payload.rgba_mip(tail_lv)?;
+            if (w, h) != (exp_w, exp_h) { return None; }
+            validate_tail_write_layout(TailPageMeta::Rgba8, false, w, h, page_w, page_h, max_texture_dim, bytes.len())?;
+            (w, h, None)
+        };
         Some((
             tail_lv,
             tw,
@@ -646,9 +637,71 @@ fn extract_tail_plan(
             TailPageMeta::Rgba8,
             false,
             rune_gpu::TextureFormat::Rgba8UnormSrgb,
-            None,
+            owned_rgba,
         ))
     }
+}
+
+static SRGB_DECODE_LUT: std::sync::LazyLock<[f64; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| f64::from(rune_core::color::srgb_decode(i as f32 / 255.0)))
+});
+
+/// Directly area-downsamples linear-premultiplied sRGB `mip 0` (`sw × sh`) to `dw × dh` (`<= 16 KiB`
+/// tail) without invoking `payload.rgba_mip(tail_lv)` or triggering lazy CPU `build_sub_mips`.
+fn downsample_premul_srgb_area(sw: u32, sh: u32, src: &[u8], dw: u32, dh: u32) -> Option<Vec<u8>> {
+    let (swu, shu, dwu, dhu) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    if swu == 0 || shu == 0 || dwu == 0 || dhu == 0 || dw > sw || dh > sh { return None; }
+    if src.len() < swu.checked_mul(shu)?.checked_mul(4)? { return None; }
+    let mut out = Vec::new();
+    out.try_reserve_exact(dwu.checked_mul(dhu)?.checked_mul(4)?).ok()?;
+    let mut row = Vec::new();
+    row.try_reserve_exact(dwu).ok()?;
+    row.resize(dwu, [0.0f64; 4]);
+    let dec = &*SRGB_DECODE_LUT;
+    let (sx_scale, sy_scale) = (f64::from(sw) / f64::from(dw), f64::from(sh) / f64::from(dh));
+    for dy in 0..dhu {
+        let y0 = dy as f64 * sy_scale;
+        let y1 = if dy + 1 == dhu { f64::from(sh) } else { (dy + 1) as f64 * sy_scale };
+        let sy0 = (y0.floor() as usize).min(shu - 1);
+        let sy1 = (y1.ceil() as usize).min(shu).max(sy0 + 1);
+        row.fill([0.0; 4]);
+        let mut wy_sum = 0.0f64;
+        for sy in sy0..sy1 {
+            let wy = (y1.min((sy + 1) as f64) - y0.max(sy as f64)).max(0.0);
+            if wy == 0.0 { continue; }
+            wy_sum += wy;
+            let line = &src[sy * swu * 4..(sy + 1) * swu * 4];
+            for (dx, acc) in row.iter_mut().enumerate() {
+                let x0 = dx as f64 * sx_scale;
+                let x1 = if dx + 1 == dwu { f64::from(sw) } else { (dx + 1) as f64 * sx_scale };
+                let sx0 = (x0.floor() as usize).min(swu - 1);
+                let sx1 = (x1.ceil() as usize).min(swu).max(sx0 + 1);
+                let (mut sr, mut sg, mut sb, mut sa) = (0.0, 0.0, 0.0, 0.0);
+                for sx in sx0..sx1 {
+                    let wx = (x1.min((sx + 1) as f64) - x0.max(sx as f64)).max(0.0);
+                    let o = sx * 4;
+                    sr += dec[line[o] as usize] * wx;
+                    sg += dec[line[o + 1] as usize] * wx;
+                    sb += dec[line[o + 2] as usize] * wx;
+                    sa += f64::from(line[o + 3]) * wx;
+                }
+                let inv_x = wy / (x1 - x0);
+                acc[0] += sr * inv_x; acc[1] += sg * inv_x; acc[2] += sb * inv_x; acc[3] += sa * inv_x;
+            }
+        }
+        let inv_y = if wy_sum > 0.0 { 1.0 / wy_sum } else { 0.0 };
+        for acc in &row {
+            let a = (acc[3] * inv_y).clamp(0.0, 255.0).round() as u8;
+            if a == 0 { out.extend_from_slice(&[0, 0, 0, 0]); continue; }
+            let max_lin = f32::from(a) / 255.0;
+            let enc = |c: f64| {
+                let v = ((c * inv_y) as f32).clamp(0.0, max_lin);
+                (rune_core::color::srgb_encode(v).clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            out.extend_from_slice(&[enc(acc[0]), enc(acc[1]), enc(acc[2]), a]);
+        }
+    }
+    Some(out)
 }
 
 fn create_tail_texture(

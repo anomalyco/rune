@@ -157,14 +157,19 @@ fn warm_and_is_resident_lifecycle_pending_resident_evict_and_device_loss() {
 #[test]
 fn large_decoded_image_builds_sub_mips_off_ui_thread() {
     let cache = ImageCache::new(Arc::new(|| {}));
-    // 1280x720 photo (> STANDALONE_IMAGE_THRESHOLD): sub-mips must build on the decode worker.
-    let rgba = vec![120u8; 1280 * 720 * 4];
+    // Opaque 1280x720 photo (> STANDALONE_IMAGE_THRESHOLD): sub-mips stay lazy on decode so
+    // images drawn >= 0.5x avoid allocating ~33% extra CPU mip bytes while preserving mip_count().
+    let rgba = [120u8, 120, 120, 255].repeat(1280 * 720);
+    let mip0_bytes = 1280 * 720 * 4;
     let img = cache.rgba(1280, 720, rgba);
     assert_eq!(img.wait(), Ok([1280, 720]));
+    let decoded = img.decoded().unwrap().unwrap();
     assert!(
-        img.decoded().unwrap().unwrap().mips.has_sub_mips(),
-        "1280x720 decoded image must build sub-mips off-thread on the decode worker"
+        !decoded.mips.has_sub_mips(),
+        "1280x720 opaque decoded image must keep sub-mips lazy until requested"
     );
+    assert_eq!(img.decoded_bytes(), mip0_bytes);
+    assert_eq!(decoded.mips.len(), crate::mips::mip_count_for(1280, 720));
 
     let _reset = take_sub_mip_builds_on_current_thread();
     let mut atlas = ImageAtlas::default();
@@ -176,8 +181,14 @@ fn large_decoded_image_builds_sub_mips_off_ui_thread() {
         0,
         "placing 1280x720 downscaled at 454x256 must perform 0 UI-thread sub-mip builds"
     );
+    assert_eq!(img.decoded_bytes(), mip0_bytes);
     assert_eq!(placed.rect, [0, 0, 640, 360]);
     assert!(atlas.pages[placed.page].standalone_meta().is_some());
+
+    let png = crate::test_fixtures::encode_png_solid(1280, 720, [120, 120, 120, 255]);
+    let no_mips = cache.load_with_limits(png, ImageLimits::new().with_mips(false));
+    assert_eq!(no_mips.wait(), Ok([1280, 720]));
+    assert_eq!(no_mips.mip_count(), 1);
 }
 
 #[test]
@@ -253,7 +264,11 @@ fn gpu_backed_atlas_defers_non_resident_standalone_image_until_worker_publishes(
 
     let payloads = uploader.take_payloads();
     assert_eq!(payloads.len(), 1);
+    let (gpu_only_sid, gpu_only_gen) = (payloads[0].source_id, payloads[0].generation);
+    assert!(crate::place::is_gpu_only_payload(gpu_only_sid, gpu_only_gen));
     let _slot = payloads[0].publish(DEV_KEY, Arc::downgrade(&uploader.alive), Arc::new(7u32));
+    drop(payloads);
+    assert!(!crate::place::is_gpu_only_payload(gpu_only_sid, gpu_only_gen));
     assert!(img.is_resident_on(DEV_KEY));
     assert_eq!(
         img.decoded_bytes(),
@@ -437,4 +452,20 @@ fn device_key_zero_and_u64_max_report_residency_handle_and_pending_reload() {
         slot.note_pending_reload(None);
         assert_eq!(slot.take_pending_reload_device(), Some(None));
     }
+}
+
+#[test]
+fn gpu_only_payload_registry_tracks_refcount_and_clears_on_final_release() {
+    let key = (0xBEEF_0001u64, 7u64);
+    assert!(!crate::place::is_gpu_only_payload(key.0, key.1));
+    crate::place::retain_gpu_only_payload(key.0, key.1);
+    crate::place::retain_gpu_only_payload(key.0, key.1);
+    assert!(crate::place::is_gpu_only_payload(key.0, key.1));
+    crate::place::release_gpu_only_payload(key.0, key.1);
+    assert!(crate::place::is_gpu_only_payload(key.0, key.1));
+    crate::place::release_gpu_only_payload(key.0, key.1);
+    assert!(!crate::place::is_gpu_only_payload(key.0, key.1));
+    // Extra release on an absent entry is a safe no-op.
+    crate::place::release_gpu_only_payload(key.0, key.1);
+    assert!(!crate::place::is_gpu_only_payload(key.0, key.1));
 }

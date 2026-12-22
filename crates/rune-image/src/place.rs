@@ -600,6 +600,55 @@ pub fn image_rect(node: [f32; 4], source: [u32; 2], fit: SurfaceFit, place: Surf
     if (scale - 1.0).abs() < 1e-6 { [x.round(), y.round(), w, h] } else { [x, y, w, h] }
 }
 
+static GPU_ONLY_PAYLOADS: std::sync::Mutex<Option<rune_core::FxHashMap<(u64, u64), usize>>> =
+    std::sync::Mutex::new(None);
+
+/// Increments the active `with_gpu_only(true)` payload count for `(source_id, generation)`.
+///
+/// Compiled in both `runtime` and `--no-default-features` builds so upload workers can query
+/// `gpu_only` status without altering `runtime_stub::gpu::GpuUploadPayload`.
+#[doc(hidden)]
+pub fn retain_gpu_only_payload(source_id: u64, generation: u64) {
+    let mut guard = GPU_ONLY_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.get_or_insert_with(rune_core::FxHashMap::default);
+    let count = map.entry((source_id, generation)).or_insert(0);
+    *count = count.saturating_add(1);
+}
+
+/// Decrements the active `with_gpu_only(true)` payload count for `(source_id, generation)`,
+/// dropping the entry (and empty backing map outside the lock) once the last payload drops.
+#[doc(hidden)]
+pub fn release_gpu_only_payload(source_id: u64, generation: u64) {
+    let retired = {
+        let mut guard = GPU_ONLY_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(map) = guard.as_mut() else {
+            return;
+        };
+        if let std::collections::hash_map::Entry::Occupied(mut entry) =
+            map.entry((source_id, generation))
+        {
+            if *entry.get() <= 1 {
+                entry.remove();
+            } else {
+                *entry.get_mut() -= 1;
+            }
+        }
+        let empty = map.is_empty();
+        if empty { guard.take() } else { None }
+    };
+    drop(retired);
+}
+
+/// Returns whether at least one live `with_gpu_only(true)` `GpuUploadPayload` exists for
+/// `(source_id, generation)`.
+#[doc(hidden)]
+pub fn is_gpu_only_payload(source_id: u64, generation: u64) -> bool {
+    let guard = GPU_ONLY_PAYLOADS.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .as_ref()
+        .is_some_and(|map| map.contains_key(&(source_id, generation)))
+}
+
 mod surface;
 
 #[doc(hidden)]

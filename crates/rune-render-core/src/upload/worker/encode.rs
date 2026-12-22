@@ -14,6 +14,10 @@ use crate::upload::head_control::{
 };
 use crate::upload::tail_pool::validate_block_fallback_source;
 
+mod mip_cap;
+
+pub(super) use mip_cap::{RgbaHeadRange, rgba_head_range};
+
 /// Validates a head-upload plan before invoking `ensure_tail` for a budgeted upload so an invalid
 /// head never allocates or publishes an orphaned shared tail.
 #[inline]
@@ -293,49 +297,18 @@ pub(super) fn upload_payload(
         upload_block_payload(worker, device, queue, payload, budgeted);
         return;
     }
-    let total_mips = payload.mip_count();
-    let base_size = payload.size();
-    if total_mips == 0
-        || base_size[0] == 0
-        || base_size[1] == 0
-        || total_mips > max_mip_level_count(base_size[0], base_size[1]) as usize
-    {
-        payload.cancel(device_key);
-        return;
-    }
-    let effective_mips = if budgeted {
-        rune_image::head_mip_count(base_size, total_mips)
-    } else {
-        total_mips
-    };
-    if effective_mips == 0 {
-        finish_tail_only_payload(worker, device, queue, device_key, payload, budgeted);
-        return;
-    }
     let max_dim = worker.max_texture_dim();
-    let mut base_mip = 0usize;
-    let mut base_dims = (0u32, 0u32);
-    while base_mip < effective_mips {
-        if let Some((w, h, _)) = payload.rgba_mip(base_mip)
-            && w > 0
-            && h > 0
-            && w.max(h) <= max_dim
-        {
-            base_dims = (w, h);
-            break;
-        }
-        base_mip += 1;
-    }
-    if base_dims.0 == 0 || base_dims.1 == 0 {
-        payload.cancel(device_key);
-        return;
-    }
-    let (Some(gpu_mips), Some(base_mip_u32)) =
-        (u32::try_from(effective_mips - base_mip).ok(), u32::try_from(base_mip).ok())
-    else {
-        payload.cancel(device_key);
-        return;
-    };
+    let (base_mip, base_mip_u32, base_dims, gpu_mips) =
+        match rgba_head_range(payload, budgeted, max_dim) {
+            RgbaHeadRange::Invalid => { payload.cancel(device_key); return; }
+            RgbaHeadRange::TailOnly => {
+                finish_tail_only_payload(worker, device, queue, device_key, payload, budgeted);
+                return;
+            }
+            RgbaHeadRange::Ready { base_mip, base_mip_u32, base_dims, gpu_mips } => {
+                (base_mip, base_mip_u32, base_dims, gpu_mips)
+            }
+        };
     let Some(levels) = run_validated_head_before_tail(
         budgeted && !payload.has_live_tail(device_key),
         || {
