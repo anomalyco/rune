@@ -567,7 +567,7 @@ impl RuntimeCore {
             }
             true
         };
-        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.live(p));
+        let trap_modal = ctx.trap_modal_path.as_deref().and_then(|p| self.trap_modal_node(p));
         let layer_scope = ctx.layer_scope_path.as_deref().and_then(|p| self.live(p));
         let clamp_scope = ctx.clamp_scope_path.as_deref().map(|p| self.clamp_scope_node(p));
         let group_member_in_view = |g: usize| {
