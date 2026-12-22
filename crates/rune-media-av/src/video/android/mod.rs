@@ -18,8 +18,9 @@ pub(crate) mod yuv;
 use self::bridge::{AndroidOpenSpec, AndroidPlayerSession, AndroidSourceSpec};
 #[cfg(target_os = "android")]
 use self::state::{
-    AndroidMediaHost, clamp_pts, decode_frame_to_byte_frame, meta_from_status, next_due,
-    resolve_source_for_open, run_android_turn, secs_to_us, us_to_secs, validate_source_syntax,
+    AndroidMediaHost, clamp_pts, decode_frame_to_byte_frame, decode_frame_to_pooled_frame,
+    meta_from_status, next_due, resolve_source_for_open, run_android_turn, secs_to_us, us_to_secs,
+    validate_source_syntax,
 };
 #[cfg(target_os = "android")]
 use super::phases::Item;
@@ -29,9 +30,11 @@ use super::{
     playback_enabled,
 };
 #[cfg(target_os = "android")]
+use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
+#[cfg(target_os = "android")]
 use crate::lock::lock;
 #[cfg(target_os = "android")]
-use crate::native_surface::{ByteFrame, NativeSurface, Orient};
+use crate::native_surface::{NativeSurface, Orient};
 #[cfg(target_os = "android")]
 use rune_core::time::Instant;
 #[cfg(target_os = "android")]
@@ -45,6 +48,7 @@ use std::sync::{Arc, Weak};
 #[derive(Default)]
 pub(crate) struct Native {
     pub(super) session: Option<Box<dyn AndroidPlayerSession>>,
+    pub(super) plane_pool: Option<PlaneBufferPool>,
 }
 
 #[cfg(target_os = "android")]
@@ -52,6 +56,9 @@ impl Drop for Native {
     fn drop(&mut self) {
         if let Some(session) = self.session.take() {
             session.close();
+        }
+        if let Some(pool) = self.plane_pool.take() {
+            pool.close();
         }
     }
 }
@@ -62,11 +69,13 @@ struct LiveAndroidHost<'a> {
     native: &'a mut Native,
     kind: Kind,
     /// Deferred frame upload executed after releasing `shared.native` and `shared.ctl` locks.
-    pending_push: Option<(ByteFrame, Orient, u64)>,
+    pending_push: Option<(PooledByteFrame, Orient, u64)>,
 }
 
 #[cfg(target_os = "android")]
 impl AndroidMediaHost for LiveAndroidHost<'_> {
+    type Frame = PooledByteFrame;
+
     fn has_session(&self) -> bool {
         self.native.session.is_some()
     }
@@ -98,6 +107,9 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
             volume,
             wake,
         })?;
+        if let Some(pool) = self.native.plane_pool.take() {
+            pool.close();
+        }
         self.native.session = Some(session);
         Ok(())
     }
@@ -105,6 +117,9 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
     fn stop_session(&mut self) {
         if let Some(session) = self.native.session.take() {
             session.close();
+        }
+        if let Some(pool) = self.native.plane_pool.take() {
+            pool.close();
         }
     }
 
@@ -175,12 +190,18 @@ impl AndroidMediaHost for LiveAndroidHost<'_> {
         self.native.session.as_ref().is_some_and(|s| s.status().ended)
     }
 
-    fn take_frame(&mut self) -> Option<Result<(ByteFrame, Orient, f64), String>> {
+    fn take_frame(&mut self) -> Option<Result<(PooledByteFrame, Orient, f64), String>> {
         let frame = self.native.session.as_ref()?.take_frame()?;
-        Some(decode_frame_to_byte_frame(frame))
+        let pool = self.native.plane_pool.get_or_insert_with(PlaneBufferPool::new);
+        Some(decode_frame_to_pooled_frame(frame, pool))
     }
 
-    fn push_frame(&mut self, frame: ByteFrame, orient: Orient, frame_id: u64) -> Result<(), String> {
+    fn push_frame(
+        &mut self,
+        frame: PooledByteFrame,
+        orient: Orient,
+        frame_id: u64,
+    ) -> Result<(), String> {
         self.pending_push = Some((frame, orient, frame_id));
         Ok(())
     }
@@ -340,13 +361,19 @@ pub(super) fn pull(shared: &Arc<Shared>, surface: &NativeSurface, _target: Insta
         (active, host.pending_push)
     };
     if let Some((frame, orient, frame_id)) = pending_push
-        && let Err(err) = surface.push_bytes_oriented(frame, frame_id, orient)
+        && let Err(err) = frame.push_oriented_to(surface, frame_id, orient)
     {
-        let mut native = lock(&shared.native);
-        let mut ctl = lock(&shared.ctl);
-        ctl.fail(err);
-        if let Some(session) = native.session.take() {
+        let (session, pool) = {
+            let mut native = lock(&shared.native);
+            let mut ctl = lock(&shared.ctl);
+            ctl.fail(err);
+            (native.session.take(), native.plane_pool.take())
+        };
+        if let Some(session) = session {
             session.close();
+        }
+        if let Some(pool) = pool {
+            pool.close();
         }
         return false;
     }

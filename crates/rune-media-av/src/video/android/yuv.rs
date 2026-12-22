@@ -4,7 +4,11 @@
 //! Enforces strict frame-dimension and buffer-bounds limits before allocating output pixels so
 //! corrupt or malicious media headers cannot trigger OOM allocations or out-of-bounds reads.
 
-use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, Transfer};
+use crate::frame::plane_pool::{FramePoolKey, PlaneBufferPool, PooledByteFrame};
+use crate::native_surface::{
+    ByteFrame, ColorGamut, ColorInfo, Format, Matrix, PlaneRecycler, Transfer,
+};
+use std::sync::Arc;
 
 /// Maximum accepted frame width or height in pixels, matching `native_surface` GPU limits.
 pub(crate) const MAX_VIDEO_DIM: u32 = 16_384;
@@ -116,48 +120,106 @@ pub fn color_info_from_media_format(
     (full_range, ColorInfo { matrix, transfer, gamut })
 }
 
+/// Precomputed signed Q16.16 fixed-point Y'CbCr-to-RGB matrix coefficients.
+///
+/// Peak intermediate magnitude across all 6 `(Matrix, full_range)` entries is
+/// `239 * 76_309 + 127 * 140_363 + 32_768 = 36_096_720`, well below `i32::MAX`.
 #[derive(Clone, Copy)]
 struct YuvCoeffs {
-    r_v: f32,
-    g_u: f32,
-    g_v: f32,
-    b_u: f32,
+    y_offset: i32,
+    y_scale: i32,
+    r_cr: i32,
+    g_cb: i32,
+    g_cr: i32,
+    b_cb: i32,
 }
 
 impl YuvCoeffs {
-    fn for_matrix(matrix: Matrix) -> Self {
-        let (kr, kb) = match matrix {
-            Matrix::Bt601 => (0.299_f32, 0.114_f32),
-            Matrix::Bt709 => (0.2126_f32, 0.0722_f32),
-            Matrix::Bt2020 => (0.2627_f32, 0.0593_f32),
-        };
-        let kg = 1.0 - kr - kb;
-        Self {
-            r_v: 2.0 * (1.0 - kr),
-            b_u: 2.0 * (1.0 - kb),
-            g_u: -2.0 * kb * (1.0 - kb) / kg,
-            g_v: -2.0 * kr * (1.0 - kr) / kg,
+    const fn new(matrix: Matrix, full_range: bool) -> Self {
+        match (matrix, full_range) {
+            (Matrix::Bt601, false) => Self {
+                y_offset: 16,
+                y_scale: 76_309,
+                r_cr: 104_597,
+                g_cb: -25_675,
+                g_cr: -53_279,
+                b_cb: 132_201,
+            },
+            (Matrix::Bt601, true) => Self {
+                y_offset: 0,
+                y_scale: 65_536,
+                r_cr: 91_881,
+                g_cb: -22_553,
+                g_cr: -46_802,
+                b_cb: 116_130,
+            },
+            (Matrix::Bt709, false) => Self {
+                y_offset: 16,
+                y_scale: 76_309,
+                r_cr: 117_489,
+                g_cb: -13_975,
+                g_cr: -34_925,
+                b_cb: 138_438,
+            },
+            (Matrix::Bt709, true) => Self {
+                y_offset: 0,
+                y_scale: 65_536,
+                r_cr: 103_206,
+                g_cb: -12_276,
+                g_cr: -30_679,
+                b_cb: 121_609,
+            },
+            (Matrix::Bt2020, false) => Self {
+                y_offset: 16,
+                y_scale: 76_309,
+                r_cr: 110_014,
+                g_cb: -12_277,
+                g_cr: -42_626,
+                b_cb: 140_363,
+            },
+            (Matrix::Bt2020, true) => Self {
+                y_offset: 0,
+                y_scale: 65_536,
+                r_cr: 96_639,
+                g_cb: -10_784,
+                g_cr: -37_444,
+                b_cb: 123_299,
+            },
         }
     }
 
     #[inline]
-    fn to_rgb_u8(self, y_raw: u8, u_raw: u8, v_raw: u8, full_range: bool) -> [u8; 3] {
-        let yf = f32::from(y_raw);
-        let uf = f32::from(u_raw) - 128.0;
-        let vf = f32::from(v_raw) - 128.0;
-        let (y, cb, cr) = if full_range {
-            (yf / 255.0, uf / 255.0, vf / 255.0)
-        } else {
-            ((yf - 16.0) / 219.0, uf / 224.0, vf / 224.0)
-        };
-        let r = (y + self.r_v * cr).clamp(0.0, 1.0);
-        let g = (y + self.g_u * cb + self.g_v * cr).clamp(0.0, 1.0);
-        let b = (y + self.b_u * cb).clamp(0.0, 1.0);
-        [
-            (r * 255.0).round() as u8,
-            (g * 255.0).round() as u8,
-            (b * 255.0).round() as u8,
-        ]
+    fn chroma_terms(self, u_raw: u8, v_raw: u8) -> (i32, i32, i32) {
+        let cb = i32::from(u_raw) - 128;
+        let cr = i32::from(v_raw) - 128;
+        (
+            self.r_cr * cr + 32_768,
+            self.g_cb * cb + self.g_cr * cr + 32_768,
+            self.b_cb * cb + 32_768,
+        )
+    }
+
+    #[inline]
+    fn pixel<const BGRA: bool>(self, y_raw: u8, r_c: i32, g_c: i32, b_c: i32) -> [u8; 4] {
+        let y = (i32::from(y_raw) - self.y_offset) * self.y_scale;
+        let r = ((y + r_c) >> 16).clamp(0, 255) as u8;
+        let g = ((y + g_c) >> 16).clamp(0, 255) as u8;
+        let b = ((y + b_c) >> 16).clamp(0, 255) as u8;
+        if BGRA { [b, g, r, 255] } else { [r, g, b, 255] }
+    }
+
+    #[inline]
+    fn write_pair<const BGRA: bool>(
+        self,
+        y0: u8,
+        y1: u8,
+        u_raw: u8,
+        v_raw: u8,
+        dst_pair: &mut [u8],
+    ) {
+        let (r_c, g_c, b_c) = self.chroma_terms(u_raw, v_raw);
+        dst_pair[..4].copy_from_slice(&self.pixel::<BGRA>(y0, r_c, g_c, b_c));
+        dst_pair[4..8].copy_from_slice(&self.pixel::<BGRA>(y1, r_c, g_c, b_c));
     }
 }
 
@@ -185,89 +247,143 @@ fn validate_yuv420_planes(planes: &Yuv420Planes<'_>) -> Result<(usize, usize), S
     Ok((w, h))
 }
 
-struct PixelBatch {
-    buf: [[u8; 4]; 64],
-    len: usize,
-}
-
-impl PixelBatch {
-    #[inline]
-    fn new() -> Self {
-        Self { buf: [[0; 4]; 64], len: 0 }
-    }
-
-    #[inline]
-    fn push(&mut self, out: &mut Vec<u8>, px: [u8; 4]) {
-        self.buf[self.len] = px;
-        self.len += 1;
-        if self.len == self.buf.len() {
-            out.extend_from_slice(self.buf.as_flattened());
-            self.len = 0;
-        }
-    }
-
-    #[inline]
-    fn flush(&mut self, out: &mut Vec<u8>) {
-        if self.len > 0 {
-            out.extend_from_slice(self.buf[..self.len].as_flattened());
-            self.len = 0;
-        }
-    }
-}
-
 fn alloc_frame_out(len: usize) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| "decoded video frame allocation failed".to_owned())?;
+    out.try_reserve_exact(len).map_err(|_| frame_alloc_error())?;
+    out.resize(len, 0);
     Ok(out)
 }
 
-fn convert_yuv420_888<const BGRA: bool>(planes: &Yuv420Planes<'_>) -> Result<Vec<u8>, String> {
-    let (w, h) = validate_yuv420_planes(planes)?;
-    let coeffs = YuvCoeffs::for_matrix(planes.matrix);
-    let full = planes.full_range;
-    let len = w * h * 4;
-    let mut out = alloc_frame_out(len)?;
-    let mut batch = PixelBatch::new();
+fn acquire_pooled_out(
+    width: u32,
+    height: u32,
+    len: usize,
+    pool: &PlaneBufferPool,
+) -> Result<([Vec<u8>; 2], Arc<dyn PlaneRecycler>), String> {
+    let key = FramePoolKey { width, height, format: Format::Bgra };
+    let (mut planes, recycler) =
+        pool.try_acquire(key, [len, 0]).map_err(|_| frame_alloc_error())?;
+    debug_assert!(planes[0].capacity() >= len);
+    // Recycled buffers retain their prior length, so `resize` is a no-op on steady-state reuse
+    // and initializes freshly allocated buffers once before the full-frame overwrite.
+    planes[0].resize(len, 0);
+    Ok((planes, recycler))
+}
+
+#[inline]
+fn yuv_bgra_byte_frame(
+    width: u32,
+    height: u32,
+    color: ColorInfo,
+    planes: [Vec<u8>; 2],
+) -> ByteFrame {
+    ByteFrame::new(
+        width,
+        height,
+        Format::Bgra,
+        ColorInfo { matrix: Matrix::Bt709, transfer: color.transfer, gamut: color.gamut },
+        planes,
+    )
+}
+
+fn write_yuv420_888_into<const BGRA: bool>(
+    planes: &Yuv420Planes<'_>,
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+) {
+    let coeffs = YuvCoeffs::new(planes.matrix, planes.full_range);
+    let row_bytes = w * 4;
+    debug_assert_eq!(out.len(), row_bytes * h);
+    let pairs = w / 2;
+    let odd = w & 1 == 1;
+    let uv_cols = pairs + usize::from(odd);
 
     if planes.u_pixel_stride == 1 && planes.v_pixel_stride == 1 {
-        // Planar I420 fast path: contiguous chroma samples per row.
-        let uv_cols = w.div_ceil(2);
-        for row in 0..h {
+        // Planar I420 fast path: contiguous chroma samples per row, shared across 2-pixel pairs.
+        for (row, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
             let y_base = row * planes.y_row_stride;
             let u_base = (row / 2) * planes.u_row_stride;
             let v_base = (row / 2) * planes.v_row_stride;
             let y_row = &planes.y[y_base..y_base + w];
             let u_row = &planes.u[u_base..u_base + uv_cols];
             let v_row = &planes.v[v_base..v_base + uv_cols];
-
-            for (col, &y_val) in y_row.iter().enumerate() {
-                let c = col / 2;
-                let [r, g, b] = coeffs.to_rgb_u8(y_val, u_row[c], v_row[c], full);
-                batch.push(&mut out, if BGRA { [b, g, r, 255] } else { [r, g, b, 255] });
+            let mut dst_pairs = dst_row.chunks_exact_mut(8);
+            for ((y_pair, dst_pair), (&u_val, &v_val)) in y_row
+                .chunks_exact(2)
+                .zip(&mut dst_pairs)
+                .zip(u_row[..pairs].iter().zip(&v_row[..pairs]))
+            {
+                coeffs.write_pair::<BGRA>(y_pair[0], y_pair[1], u_val, v_val, dst_pair);
+            }
+            if odd {
+                let (r_c, g_c, b_c) = coeffs.chroma_terms(u_row[pairs], v_row[pairs]);
+                dst_pairs
+                    .into_remainder()
+                    .copy_from_slice(&coeffs.pixel::<BGRA>(y_row[w - 1], r_c, g_c, b_c));
             }
         }
-    } else {
-        // Semi-planar NV12 / NV21 (`pixel_stride == 2`) and arbitrary strided vendor planes.
-        let u_ps = planes.u_pixel_stride;
-        let v_ps = planes.v_pixel_stride;
-        for row in 0..h {
+    } else if planes.u_pixel_stride == 2 && planes.v_pixel_stride == 2 {
+        // Semi-planar NV12 / NV21 fast path (`pixel_stride == 2`).
+        let uv_span = (uv_cols - 1) * 2 + 1;
+        for (row, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
             let y_base = row * planes.y_row_stride;
             let u_base = (row / 2) * planes.u_row_stride;
             let v_base = (row / 2) * planes.v_row_stride;
             let y_row = &planes.y[y_base..y_base + w];
-
-            for (col, &y_val) in y_row.iter().enumerate() {
-                let c = col / 2;
-                let u_val = planes.u[u_base + c * u_ps];
-                let v_val = planes.v[v_base + c * v_ps];
-                let [r, g, b] = coeffs.to_rgb_u8(y_val, u_val, v_val, full);
-                batch.push(&mut out, if BGRA { [b, g, r, 255] } else { [r, g, b, 255] });
+            let u_row = &planes.u[u_base..u_base + uv_span];
+            let v_row = &planes.v[v_base..v_base + uv_span];
+            let mut dst_pairs = dst_row.chunks_exact_mut(8);
+            for (c, (y_pair, dst_pair)) in y_row.chunks_exact(2).zip(&mut dst_pairs).enumerate() {
+                let off = c * 2;
+                coeffs.write_pair::<BGRA>(y_pair[0], y_pair[1], u_row[off], v_row[off], dst_pair);
+            }
+            if odd {
+                let off = pairs * 2;
+                let (r_c, g_c, b_c) = coeffs.chroma_terms(u_row[off], v_row[off]);
+                dst_pairs
+                    .into_remainder()
+                    .copy_from_slice(&coeffs.pixel::<BGRA>(y_row[w - 1], r_c, g_c, b_c));
+            }
+        }
+    } else {
+        // Arbitrary strided vendor planes.
+        let u_ps = planes.u_pixel_stride;
+        let v_ps = planes.v_pixel_stride;
+        let u_span = (uv_cols - 1) * u_ps + 1;
+        let v_span = (uv_cols - 1) * v_ps + 1;
+        for (row, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+            let y_base = row * planes.y_row_stride;
+            let u_base = (row / 2) * planes.u_row_stride;
+            let v_base = (row / 2) * planes.v_row_stride;
+            let y_row = &planes.y[y_base..y_base + w];
+            let u_row = &planes.u[u_base..u_base + u_span];
+            let v_row = &planes.v[v_base..v_base + v_span];
+            let mut dst_pairs = dst_row.chunks_exact_mut(8);
+            for (c, (y_pair, dst_pair)) in y_row.chunks_exact(2).zip(&mut dst_pairs).enumerate() {
+                coeffs.write_pair::<BGRA>(
+                    y_pair[0],
+                    y_pair[1],
+                    u_row[c * u_ps],
+                    v_row[c * v_ps],
+                    dst_pair,
+                );
+            }
+            if odd {
+                let (r_c, g_c, b_c) =
+                    coeffs.chroma_terms(u_row[pairs * u_ps], v_row[pairs * v_ps]);
+                dst_pairs
+                    .into_remainder()
+                    .copy_from_slice(&coeffs.pixel::<BGRA>(y_row[w - 1], r_c, g_c, b_c));
             }
         }
     }
+}
 
-    batch.flush(&mut out);
-    debug_assert_eq!(out.len(), len);
+fn convert_yuv420_888<const BGRA: bool>(planes: &Yuv420Planes<'_>) -> Result<Vec<u8>, String> {
+    let (w, h) = validate_yuv420_planes(planes)?;
+    let mut out = alloc_frame_out(w * h * 4)?;
+    write_yuv420_888_into::<BGRA>(planes, w, h, &mut out);
     Ok(out)
 }
 
@@ -285,13 +401,50 @@ pub(crate) fn yuv420_888_to_bgra_frame(
     color: ColorInfo,
 ) -> Result<ByteFrame, String> {
     let bgra = convert_yuv420_888::<true>(planes)?;
-    Ok(ByteFrame {
-        width: planes.width,
-        height: planes.height,
-        format: Format::Bgra,
-        color: ColorInfo { matrix: Matrix::Bt709, transfer: color.transfer, gamut: color.gamut },
-        planes: [bgra, Vec::new()],
-    })
+    Ok(yuv_bgra_byte_frame(planes.width, planes.height, color, [bgra, Vec::new()]))
+}
+
+/// Converts Android `ImageFormat.YUV_420_888` planes into a tightly packed pooled `Format::Bgra`
+/// frame backed by `pool`.
+pub(crate) fn yuv420_888_to_bgra_pooled(
+    planes: &Yuv420Planes<'_>,
+    color: ColorInfo,
+    pool: &PlaneBufferPool,
+) -> Result<PooledByteFrame, String> {
+    let (w, h) = validate_yuv420_planes(planes)?;
+    let (mut out, recycler) = acquire_pooled_out(planes.width, planes.height, w * h * 4, pool)?;
+    write_yuv420_888_into::<true>(planes, w, h, &mut out[0]);
+    Ok(PooledByteFrame::new(yuv_bgra_byte_frame(planes.width, planes.height, color, out), recycler))
+}
+
+fn validate_rgba8_plane(
+    width: u32,
+    height: u32,
+    rgba_len: usize,
+    row_stride: usize,
+) -> Result<(usize, usize), String> {
+    let (w, h) = validate_frame_dimensions(width, height)?;
+    let row_bytes = w.checked_mul(4).ok_or_else(|| "RGBA row stride overflow".to_owned())?;
+    if row_stride < row_bytes {
+        return Err(plane_row_stride_too_small("RGBA", row_stride, row_bytes));
+    }
+    let needed = (h - 1)
+        .checked_mul(row_stride)
+        .and_then(|s| s.checked_add(row_bytes))
+        .ok_or_else(|| "RGBA plane bounds overflow".to_owned())?;
+    if needed > rgba_len {
+        return Err(plane_buffer_too_small("RGBA", needed, rgba_len));
+    }
+    Ok((row_bytes, row_bytes * h))
+}
+
+fn swizzle_rgba8_to_bgra(rgba: &[u8], row_stride: usize, row_bytes: usize, out: &mut [u8]) {
+    for (row, dst_row) in out.chunks_exact_mut(row_bytes).enumerate() {
+        let src_row = &rgba[row * row_stride..row * row_stride + row_bytes];
+        for (s, d) in src_row.chunks_exact(4).zip(dst_row.chunks_exact_mut(4)) {
+            d.copy_from_slice(&[s[2], s[1], s[0], s[3]]);
+        }
+    }
 }
 
 /// Validates and swizzles a strided `RGBA8` buffer into a tightly packed `Format::Bgra`
@@ -303,38 +456,32 @@ pub(crate) fn rgba8_to_bgra_frame(
     row_stride: usize,
     color: ColorInfo,
 ) -> Result<ByteFrame, String> {
-    let (w, h) = validate_frame_dimensions(width, height)?;
-    let row_bytes = w.checked_mul(4).ok_or_else(|| "RGBA row stride overflow".to_owned())?;
-    if row_stride < row_bytes {
-        return Err(plane_row_stride_too_small("RGBA", row_stride, row_bytes));
-    }
-    let needed = (h - 1)
-        .checked_mul(row_stride)
-        .and_then(|s| s.checked_add(row_bytes))
-        .ok_or_else(|| "RGBA plane bounds overflow".to_owned())?;
-    if needed > rgba.len() {
-        return Err(plane_buffer_too_small("RGBA", needed, rgba.len()));
-    }
-
-    let len = row_bytes * h;
+    let (row_bytes, len) = validate_rgba8_plane(width, height, rgba.len(), row_stride)?;
     let mut out = alloc_frame_out(len)?;
-    let mut batch = PixelBatch::new();
-    for row in 0..h {
-        let src = &rgba[row * row_stride..row * row_stride + row_bytes];
-        for s in src.chunks_exact(4) {
-            batch.push(&mut out, [s[2], s[1], s[0], s[3]]);
-        }
-    }
-    batch.flush(&mut out);
-    debug_assert_eq!(out.len(), len);
+    swizzle_rgba8_to_bgra(rgba, row_stride, row_bytes, &mut out);
+    Ok(ByteFrame::new(width, height, Format::Bgra, color, [out, Vec::new()]))
+}
 
-    Ok(ByteFrame {
-        width,
-        height,
-        format: Format::Bgra,
-        color,
-        planes: [out, Vec::new()],
-    })
+/// Validates and swizzles a strided `RGBA8` buffer into a tightly packed pooled `Format::Bgra`
+/// frame backed by `pool`.
+pub(crate) fn rgba8_to_bgra_pooled(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    row_stride: usize,
+    color: ColorInfo,
+    pool: &PlaneBufferPool,
+) -> Result<PooledByteFrame, String> {
+    let (row_bytes, len) = validate_rgba8_plane(width, height, rgba.len(), row_stride)?;
+    let (mut out, recycler) = acquire_pooled_out(width, height, len, pool)?;
+    swizzle_rgba8_to_bgra(rgba, row_stride, row_bytes, &mut out[0]);
+    Ok(PooledByteFrame::new(ByteFrame::new(width, height, Format::Bgra, color, out), recycler))
+}
+
+#[cold]
+#[inline(never)]
+fn frame_alloc_error() -> String {
+    "decoded video frame allocation failed".to_owned()
 }
 
 #[cold]
@@ -366,3 +513,7 @@ fn plane_row_stride_too_small(plane: &'static str, stride: usize, need: usize) -
 fn plane_buffer_too_small(plane: &'static str, need: usize, actual: usize) -> String {
     format!("{plane} plane buffer too small: need {need} bytes, got {actual} bytes")
 }
+
+#[cfg(test)]
+#[path = "yuv_tests.rs"]
+mod yuv_tests;

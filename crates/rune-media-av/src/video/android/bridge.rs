@@ -186,9 +186,15 @@ pub fn pause_all_android_players() {
 #[cfg(target_os = "android")]
 pub fn release_all_android_players() {
     for shared in live_players() {
-        let session = lock(&shared.native).session.take();
+        let (session, pool) = {
+            let mut native = lock(&shared.native);
+            (native.session.take(), native.plane_pool.take())
+        };
         if let Some(session) = session {
             session.close();
+        }
+        if let Some(pool) = pool {
+            pool.close();
         }
         let mut ctl = lock(&shared.ctl);
         super::super::phases::step(&mut ctl, super::super::phases::Event::Release);

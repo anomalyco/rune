@@ -179,6 +179,47 @@ fn try_acquire_reuses_and_returns_err_on_overflow() {
     assert_eq!(pool.pooled_planes(), 0);
 }
 
+#[test]
+fn try_acquire_single_plane_bgra_reuses_buffer_and_len_via_push_oriented_to() {
+    let pool = PlaneBufferPool::new();
+    let surface = NativeSurface::new();
+    let key = FramePoolKey { width: 5, height: 3, format: Format::Bgra };
+    let len = 5 * 3 * 4;
+
+    let ([mut p0, empty0], recycler0) = pool.try_acquire(key, [len, 0]).unwrap();
+    assert_eq!(p0.len(), 0);
+    assert!(p0.capacity() >= len);
+    assert_eq!(empty0.capacity(), 0);
+    p0.resize(len, 0x3A);
+    let ptr0 = p0.as_ptr().addr();
+    let cap0 = p0.capacity();
+    PooledByteFrame::new(ByteFrame::new(5, 3, Format::Bgra, ColorInfo::default(), [p0, empty0]), recycler0)
+        .push_oriented_to(&surface, 1, Orient::ROTATE_90_CW)
+        .unwrap();
+    assert_eq!(surface.latest().unwrap().orient, Orient::ROTATE_90_CW);
+    surface.clear();
+    assert_eq!(pool.pooled_planes(), 1);
+    assert_eq!(pool.pooled_bytes(), cap0);
+
+    let ([mut p1, empty1], recycler1) = pool.try_acquire(key, [len, 0]).unwrap();
+    assert_eq!(p1.as_ptr().addr(), ptr0);
+    assert_eq!(p1.capacity(), cap0);
+    assert_eq!(p1.len(), len);
+    assert_eq!(empty1.capacity(), 0);
+    p1.fill(0xC5);
+    PooledByteFrame::new(ByteFrame::new(5, 3, Format::Bgra, ColorInfo::default(), [p1, empty1]), recycler1)
+        .push_oriented_to(&surface, 2, Orient::UP)
+        .unwrap();
+    assert_eq!(surface.latest().unwrap().orient, Orient::UP);
+    assert!(surface.latest_video_frame().unwrap().as_bytes().is_some());
+    surface.clear();
+    assert_eq!(pool.pooled_planes(), 1);
+
+    pool.close();
+    assert_eq!(pool.pooled_planes(), 0);
+    assert_eq!(pool.pooled_bytes(), 0);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn multi_thread_return_and_reuse() {
