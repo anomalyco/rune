@@ -1,6 +1,9 @@
 use std::path::Path;
 
-use super::{is_immutable_apple_font_path, is_immutable_system_font_path};
+use super::{
+    UnixFontPathKind, classify_unix_font_path, is_immutable_apple_font_path,
+    is_immutable_system_font_path, is_root_readonly_store_meta,
+};
 
 #[test]
 fn apple_immutable_paths_accept_system_fonts_and_mobileasset_font_payloads() {
@@ -172,4 +175,208 @@ fn unix_symlink_rejected_by_nofollow_and_temp_symlink_loads_owned() {
 
     drop(loaded);
     drop(std::fs::remove_dir_all(&dir));
+}
+
+#[test]
+fn unix_immutable_paths_accept_system_dirs_and_nix_guix_stores() {
+    for path in [
+        "/usr/share/fonts",
+        "/usr/share/fonts/",
+        "/usr/share/fonts/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+        "/usr/local/share/fonts",
+        "/usr/local/share/fonts/",
+        "/usr/local/share/fonts/Custom.otf",
+    ] {
+        assert_eq!(
+            classify_unix_font_path(Path::new(path)),
+            Some(UnixFontPathKind::SystemDir),
+            "expected Unix system font directory to be classified as SystemDir: {path}",
+        );
+    }
+
+    for path in [
+        "/nix/store/7vs8abc123-noto-fonts-cjk-sans-2.004/share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc",
+        "/nix/store/0123456789abcdef-single-font.ttf",
+        "/gnu/store/abcdef0123456789-font-google-noto-2024/share/fonts/truetype/NotoSans.ttf",
+        "/gnu/store/abcdef0123456789-single-font.otf",
+    ] {
+        assert_eq!(
+            classify_unix_font_path(Path::new(path)),
+            Some(UnixFontPathKind::PackageStore),
+            "expected Nix/Guix store path to be classified as PackageStore: {path}",
+        );
+    }
+}
+
+#[test]
+fn unix_immutable_paths_reject_store_metadata_traversal_and_mutable_dirs() {
+    let rejected = [
+        // Store roots without an entry, internal dot-dirs, and build metadata files.
+        "/nix/store",
+        "/nix/store/",
+        "/nix/store/.links/0123456789abcdef",
+        "/nix/store/.tmp-build/font.ttf",
+        "/nix/store/7vs8abc-noto.lock",
+        "/nix/store/7vs8abc-noto.drv",
+        "/gnu/store",
+        "/gnu/store/",
+        "/gnu/store/.links/0123456789abcdef",
+        "/gnu/store/abcdef-noto.lock",
+        "/gnu/store/abcdef-noto.drv",
+        // Sibling prefix collisions.
+        "/nix/store-evil/abc-pkg/share/fonts/Foo.ttf",
+        "/nix/var/nix/profiles/default/share/fonts/Foo.ttf",
+        "/gnu/store-evil/abc-pkg/share/fonts/Foo.ttf",
+        "/usr/share/fonts-evil/Foo.ttf",
+        "/usr/local/share/fonts-evil/Foo.ttf",
+        "/usr/share/icons/Foo.ttf",
+        // Parent-directory traversal.
+        "/usr/share/fonts/../fonts/Foo.ttf",
+        "/usr/share/fonts/../../../tmp/evil.ttf",
+        "/usr/local/share/fonts/../../../../tmp/evil.ttf",
+        "/nix/store/abc-pkg/../../../tmp/evil.ttf",
+        "/nix/store/../var/evil.ttf",
+        "/gnu/store/abc-pkg/../../../tmp/evil.ttf",
+        // Relative or Windows-prefixed paths.
+        "usr/share/fonts/Foo.ttf",
+        "nix/store/abc-pkg/share/fonts/Foo.ttf",
+        "gnu/store/abc-pkg/share/fonts/Foo.ttf",
+        r"C:\nix\store\abc-pkg\Foo.ttf",
+        // Mutable user / temp / cache directories.
+        "/home/demo/.local/share/fonts/Custom.ttf",
+        "/tmp/Custom.ttf",
+        "/var/cache/fontconfig/abc.cache-8",
+    ];
+    for path in rejected {
+        assert_eq!(
+            classify_unix_font_path(Path::new(path)),
+            None,
+            "expected Unix font path to be rejected: {path}",
+        );
+    }
+
+    // Missing store paths fail canonicalization on every platform.
+    assert!(!is_immutable_system_font_path(Path::new(
+        "/nix/store/00000000000000000000000000000000-missing/share/fonts/Nope.ttf",
+    )));
+}
+
+#[test]
+fn unix_package_store_meta_requires_root_and_no_write_bits() {
+    // Root-owned read-only regular files (`0444` / `0555`) are accepted.
+    assert!(is_root_readonly_store_meta(0, 0o100444));
+    assert!(is_root_readonly_store_meta(0, 0o100555));
+    assert!(is_root_readonly_store_meta(0, 0o100400));
+
+    // Any write bit (owner, group, or world) is rejected even when root-owned.
+    assert!(!is_root_readonly_store_meta(0, 0o100644));
+    assert!(!is_root_readonly_store_meta(0, 0o100464));
+    assert!(!is_root_readonly_store_meta(0, 0o100446));
+    assert!(!is_root_readonly_store_meta(0, 0o100666));
+
+    // Non-root owners (single-user Nix installs, build users) are rejected even when read-only.
+    assert!(!is_root_readonly_store_meta(1000, 0o100444));
+    assert!(!is_root_readonly_store_meta(30001, 0o100444));
+    assert!(!is_root_readonly_store_meta(65534, 0o100444));
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+#[test]
+fn unix_canonical_path_eligibility_includes_nix_and_guix_stores() {
+    use super::is_immutable_canonical_system_font_path;
+
+    assert!(is_immutable_canonical_system_font_path(Path::new(
+        "/usr/share/fonts/DejaVuSans.ttf",
+    )));
+    assert!(is_immutable_canonical_system_font_path(Path::new(
+        "/usr/local/share/fonts/Custom.otf",
+    )));
+    assert!(is_immutable_canonical_system_font_path(Path::new(
+        "/nix/store/7vs8abc-noto-fonts-cjk-sans-2.004/share/fonts/opentype/noto-cjk/NotoSansCJK-VF.otf.ttc",
+    )));
+    assert!(is_immutable_canonical_system_font_path(Path::new(
+        "/gnu/store/abcdef-font-google-noto/share/fonts/truetype/NotoSans.ttf",
+    )));
+    assert!(!is_immutable_canonical_system_font_path(Path::new(
+        "/nix/store/.links/abcdef",
+    )));
+    assert!(!is_immutable_canonical_system_font_path(Path::new(
+        "/usr/share/fonts/../../tmp/evil.ttf",
+    )));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn linux_system_font_maps_while_readonly_temp_file_loads_owned() {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::{MMAP_THRESHOLD, load_file};
+
+    // A read-only file outside immutable directories must still copy into owned memory, never mmap.
+    let dir = std::env::temp_dir().join(format!("rune-mmap-ro-temp-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let ro_file = dir.join("readonly.ttf");
+    let payload = vec![0x33u8; (MMAP_THRESHOLD as usize) + 4096];
+    std::fs::write(&ro_file, &payload).expect("write temp font");
+    std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o444))
+        .expect("chmod 0444");
+
+    assert!(!is_immutable_system_font_path(&ro_file));
+    let loaded = load_file(&ro_file).expect("readonly temp file loads");
+    assert_eq!(loaded.data(), payload.as_slice());
+    let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+    let canonical_temp = std::fs::canonicalize(&ro_file).expect("canonicalize temp font");
+    assert!(
+        !maps.contains(canonical_temp.to_str().expect("utf-8 temp path")),
+        "temp file must not be memory-mapped: {}",
+        canonical_temp.display(),
+    );
+    drop(loaded);
+    drop(std::fs::set_permissions(&ro_file, std::fs::Permissions::from_mode(0o644)));
+    drop(std::fs::remove_dir_all(&dir));
+
+    // When a real system font >= MMAP_THRESHOLD exists under `/usr/share/fonts`, verify it still
+    // passes `is_immutable_system_font_path` and maps into `/proc/self/maps`.
+    let mut stack = vec![std::path::PathBuf::from("/usr/share/fonts")];
+    while let Some(cur) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_file() {
+                continue;
+            }
+            let Ok(meta) = entry.metadata() else {
+                continue;
+            };
+            if meta.len() < MMAP_THRESHOLD {
+                continue;
+            }
+            assert!(
+                is_immutable_system_font_path(&path),
+                "expected /usr/share/fonts file to be immutable: {}",
+                path.display(),
+            );
+            let mapped = load_file(&path).expect("system font loads");
+            let maps = std::fs::read_to_string("/proc/self/maps").expect("read /proc/self/maps");
+            let canonical = std::fs::canonicalize(&path).expect("canonicalize system font");
+            assert!(
+                maps.contains(canonical.to_str().expect("utf-8 system font path")),
+                "expected /usr/share/fonts file to be memory-mapped: {}",
+                canonical.display(),
+            );
+            drop(mapped);
+            return;
+        }
+    }
 }
