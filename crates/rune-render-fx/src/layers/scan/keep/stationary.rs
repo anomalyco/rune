@@ -162,7 +162,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
                     && st.tmp.format() == layer_fmt
                     && st.tmp.width() > 0
                     && st.tmp.height() > 0 => {}
-            _ => return false,
+            _ => return None,
         }
     }
     let ef = renderer.effects.partition_point(|(at, _)| *at <= l.begin);
@@ -193,9 +193,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
         {
             return None;
         }
-        let Some(disp) = layers.planner.dispositions.get(child_idx).copied() else {
-            return None;
-        };
+        let disp = layers.planner.dispositions.get(child_idx).copied()?;
         match disp {
             Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) => {}
             Disposition::Render { cache: None, .. }
@@ -204,16 +202,14 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
                     .get(child_idx)
                     .and_then(Option::as_ref)
                     .is_some_and(|t| t.skip_render && t.encode_sync.is_confirmed()) => {}
-            _ => return false,
+            _ => return None,
         }
     }
     let hazards = &renderer.layers.hazards;
     if hazards.has_shader || hazards.non_finite || hazards.scopes.len() != hazards.entries.len() {
         return None;
     }
-    let Ok(h_idx) = hazards.scopes.binary_search_by_key(&l.begin, |&(b, _)| b) else {
-        return None;
-    };
+    let h_idx = hazards.scopes.binary_search_by_key(&l.begin, |&(b, _)| b).ok()?;
     if hazards.scopes[h_idx] != (l.begin, l.end) {
         return None;
     }

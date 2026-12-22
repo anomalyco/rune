@@ -12,6 +12,7 @@ use std::sync::Arc;
 use super::{LayersScanFxExt as _, LayersScanKeepFxExt as _, LayersScanKeepPrivFxExt as _};
 use crate::hash_bits::{LayerContentSig, hash_instances};
 use crate::layers::Disposition;
+use crate::layers::scroll_fade_blur::compute_strip_render_sig;
 use crate::{
     Blend, BlendMode, Instance, KIND_GLYPH, KIND_RECT, LAYER_SCROLL_FADE_BLUR_PARAM,
     LayerScrollFadeBlurDraw, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer,
@@ -732,27 +733,31 @@ fn stationary_scroll_fade_blur_reuses_plan_on_prefix_edit_and_fails_closed_on_ch
     // Fail-closed checks (inside strip, leaving strip, entering empty strip, marker, spatial_id).
     let mut top_edit = scene.clone();
     top_edit[4].fill = [0.5, 0.5, 0.0, 1.0];
-    assert!(!renderer.try_keep_touched_layers(&top_edit, vp, &staging, 1));
-    assert!(!renderer.try_keep_touched_layers(&top_edit, vp, &staging, 4));
-
+    assert!(!renderer.try_keep_touched_layers(&top_edit, vp, &staging, 1) && !renderer.try_keep_touched_layers(&top_edit, vp, &staging, 4));
     let mut leaving_top = scene.clone();
     leaving_top[4].rect[1] = 100.0;
-    assert!(!renderer.try_keep_touched_layers(&leaving_top, vp, &staging, 1));
-    assert!(!renderer.try_keep_touched_layers(&leaving_top, vp, &staging, 4));
-
+    assert!(!renderer.try_keep_touched_layers(&leaving_top, vp, &staging, 1) && !renderer.try_keep_touched_layers(&leaving_top, vp, &staging, 4));
     let mut into_empty_bottom = scene.clone();
     into_empty_bottom[6].rect[1] = 270.0;
-    assert!(!renderer.try_keep_touched_layers(&into_empty_bottom, vp, &staging, 1));
-    assert!(!renderer.try_keep_touched_layers(&into_empty_bottom, vp, &staging, 6));
-
+    assert!(!renderer.try_keep_touched_layers(&into_empty_bottom, vp, &staging, 1) && !renderer.try_keep_touched_layers(&into_empty_bottom, vp, &staging, 6));
     let mut marker_edit = scene.clone();
     marker_edit[3].fill[3] = 0.5;
     assert!(!renderer.try_keep_touched_layers(&marker_edit, vp, &staging, 1));
-
     let mut spatial_edit = scene.clone();
     spatial_edit[5] = spatial_edit[5].with_spatial_id(1);
-    assert!(!renderer.try_keep_touched_layers(&spatial_edit, vp, &staging, 0));
-    assert!(!renderer.try_keep_touched_layers(&spatial_edit, vp, &staging, 5));
+    assert!(!renderer.try_keep_touched_layers(&spatial_edit, vp, &staging, 0) && !renderer.try_keep_touched_layers(&spatial_edit, vp, &staging, 5));
+    // Strip sig returns None for spatial-tagged records (body/opening) and tracks enclosing blend.
+    let top_geom = renderer.layers_fx().scroll_fade_blur.get(1).expect("sfb").strips[1].as_ref().expect("top").geom;
+    let top_vb = top_geom.pass1_uniforms(draw.clip_rect).valid_bounds;
+    assert!(compute_strip_render_sig(&renderer, 1, &top_geom, top_vb, &[], &spatial_edit).is_none());
+    let mut spatial_open = scene.clone();
+    spatial_open[3] = spatial_open[3].with_spatial_id(1);
+    assert!(compute_strip_render_sig(&renderer, 1, &top_geom, top_vb, &[], &spatial_open).is_none());
+    let sig_over = compute_strip_render_sig(&renderer, 1, &top_geom, top_vb, &[], &scene).expect("over");
+    renderer.layers_fx_mut().plan[1].blend = Blend::PlusLighter;
+    let sig_add = compute_strip_render_sig(&renderer, 1, &top_geom, top_vb, &[], &scene).expect("add");
+    renderer.layers_fx_mut().plan[1].blend = Blend::SourceOver;
+    assert_ne!(sig_over, sig_add);
 
     // Failed checks leave renderer hazards intact; unchanged & combined prefix+interior edits reuse.
     assert_eq!(renderer.layers.hazards.entries, hazards_before);
@@ -954,7 +959,6 @@ fn scroll_fade_blur_interior_edit_defers_hazard_and_validates_nested_layers() {
     let staging = renderer.uploads.staging(&device, &queue);
     let prepares0 = renderer.layers_fx().prepares;
     let hazards0 = renderer.layers.hazards.entries.clone();
-
     // Reordering overlapping top-strip records, changing nested inline clip, or failing a later
     // layer must all reject without partially mutating `renderer.layers.hazards`.
     let mut reordered = scene.clone();
@@ -969,7 +973,6 @@ fn scroll_fade_blur_interior_edit_defers_hazard_and_validates_nested_layers() {
     bad_trailing[7].clip[1] = 10.0;
     assert!(!renderer.try_keep_touched_layers(&bad_trailing, vp, &staging, 4));
     assert_eq!(renderer.layers.hazards.entries, hazards0, "failed keep must not mutate hazards");
-
     // Valid interior edit inside a nested inline scope keeps the plan and matches full prepare.
     scene[4].fill = [0.2, 0.9, 0.6, 1.0];
     renderer.next_instances(3, None, &scene);
@@ -977,7 +980,6 @@ fn scroll_fade_blur_interior_edit_defers_hazard_and_validates_nested_layers() {
     reference.prepare_layers(&device, &queue, &scene, vp);
     assert_eq!(renderer.layers_fx().prepares, prepares0);
     assert_inline_plan_parity(&renderer, &reference, "nested inline interior edit matches full prepare");
-
     // Interior edit inside a nested isolated Render child must fail closed (not skipped by verified_end).
     scene[3] = Instance::begin_layer(
         [10.0, 100.0, 200.0, 80.0], [10.0, 100.0, 210.0, 180.0],

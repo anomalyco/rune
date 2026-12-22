@@ -21,6 +21,7 @@ pub(in crate::layers) struct StripRenderSig {
     pub curve: [u32; 2],
     pub format: rune_gpu::TextureFormat,
     pub srgb_blend: bool,
+    pub blend: Blend,
     pub fade_stops: [u32; 2],
     pub bindings: u64,
     pub atlas_gen: u64,
@@ -62,13 +63,11 @@ fn child_layer_affects_strip(child: &Layer, disp: Disposition, cap_rect: [f32; 4
 }
 
 /// Returns `true` when `inst` may contribute to `cap_rect` (with a `1.0 px` conservative pad),
-/// failing closed on spatial-tagged instances, scope/effect/unknown kinds, negative or non-finite
-/// softness/sigma, and non-finite or inverted bounds.
+/// failing closed on scope/effect/unknown kinds, negative or non-finite softness/sigma, and
+/// non-finite or inverted bounds. Callers must reject `spatial_id() != 0` records first because
+/// external spatial-node transforms and opacity are not tracked here.
 #[inline]
 fn instance_affects_strip(inst: &Instance, cap_rect: [f32; 4]) -> bool {
-    if inst.spatial_id() != 0 {
-        return true;
-    }
     let Some(kind) = inst.kind() else {
         return true;
     };
@@ -98,9 +97,11 @@ fn instance_affects_strip(inst: &Instance, cap_rect: [f32; 4]) -> bool {
 
 /// Computes a strip content signature scoped to `geom.cap_rect` (and its non-exempt records).
 ///
-/// Each included record is tagged with its relative inclusion order so reordering overlapping
-/// instances invalidates the strip, while edits that remain strictly outside `cap_rect` on both
-/// the prior and current frames keep the signature unchanged.
+/// Returns `None` when the opening marker or any non-exempt record (including inside forced
+/// subtrees) carries `spatial_id() != 0`, since external spatial-node transforms and opacity can
+/// change without altering instance bytes. Each included record is tagged with its relative
+/// inclusion order so reordering overlapping instances invalidates the strip, while edits that
+/// remain strictly outside `cap_rect` on both the prior and current frames keep it unchanged.
 pub(in crate::layers) fn compute_strip_render_sig(
     renderer: &Renderer,
     layer_index: usize,
@@ -116,7 +117,7 @@ pub(in crate::layers) fn compute_strip_render_sig(
     let l = fx.plan[layer_index];
     let start = (l.begin as usize).checked_add(1)?;
     let end = l.end as usize;
-    if start > end || end > instances.len() {
+    if start > end || end > instances.len() || instances[l.begin as usize].spatial_id() != 0 {
         return None;
     }
     let ef = renderer.effects.partition_point(|(at, _)| *at <= l.begin);
@@ -196,6 +197,9 @@ pub(in crate::layers) fn compute_strip_render_sig(
                 continue;
             }
         }
+        if inst.spatial_id() != 0 {
+            return None;
+        }
         if idx_u32 < force_end || instance_affects_strip(inst, geom.cap_rect) {
             if inst.kind() == Some(Kind::Image) {
                 has_images = true;
@@ -234,6 +238,7 @@ pub(in crate::layers) fn compute_strip_render_sig(
         curve: [f32_bits(geom.strip_width_px), f32_bits(geom.sigma_edge_px)],
         format: renderer.layer_format(),
         srgb_blend: renderer.srgb_blend,
+        blend: l.blend,
         fade_stops: [f32_bits(renderer.fade_stops[0]), f32_bits(renderer.fade_stops[1])],
         bindings: renderer.layers.bindings,
         atlas_gen: renderer.layers.atlas_content_gen,
