@@ -164,8 +164,8 @@ pub(super) fn build_lazy_init_preamble_cold(
         for task in tasks {
             if let Some(view) = task.view {
                 emit_clear_direct(list, task.texture, &view, task.mip, task.layer, task.dsv_flags, shadow);
-                scratch.retained.views.push(view);
-                scratch.retained.textures.push(task.texture.clone());
+                scratch.retained.retain_view_owned(view);
+                scratch.retained.retain_texture(task.texture);
                 commands = commands.saturating_add(1);
             } else {
                 commands = commands.saturating_add(emit_non_rtds_zero_subresource(
@@ -216,8 +216,8 @@ pub(super) fn finish_subresource_init_direct(
     let commands = if !skip_clear {
         if let Some(view) = texture.create_clear_view(mip, layer)? {
             emit_clear_direct(list, texture, &view, mip, layer, dsv_flags, shadow);
-            retained.views.push(view);
-            retained.textures.push(texture.clone());
+            retained.retain_view_owned(view);
+            retained.retain_texture(texture);
             1
         } else {
             emit_non_rtds_zero_subresource(device, ring, list, texture, mip, layer, dsv_flags, shadow, retained)?
@@ -240,8 +240,8 @@ impl EncoderRecorder<'_> {
             let sub = texture.calc_subresource(mip, layer);
             self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_RENDER_TARGET);
             let retained = self.retained_mut();
-            retained.views.push(view);
-            retained.textures.push(texture.clone());
+            retained.retain_view_owned(view);
+            retained.retain_texture(texture);
             self.flush_pending_barriers();
             let list = self.list.as_deref().expect("list opened before inline clear");
             // SAFETY: `rtv` is retained through fence completion and transitioned to `RENDER_TARGET`.
@@ -254,8 +254,8 @@ impl EncoderRecorder<'_> {
                 self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
             }
             let retained = self.retained_mut();
-            retained.views.push(view);
-            retained.textures.push(texture.clone());
+            retained.retain_view_owned(view);
+            retained.retain_texture(texture);
             self.flush_pending_barriers();
             let list = self.list.as_deref().expect("list opened before inline clear");
             // SAFETY: `dsv` is retained through fence completion with cleared plane(s) in `DEPTH_WRITE`.

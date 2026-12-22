@@ -697,8 +697,8 @@ impl Dx12CommandEncoder {
                 };
                 if let Some(rtv) = view.rtv() {
                     self.queue_texture_view(&view, D3D12_RESOURCE_STATE_RENDER_TARGET);
-                    self.retained_mut().views.push(view);
-                    self.retained_mut().textures.push(texture.clone());
+                    self.retained_mut().retain_view_owned(view);
+                    self.retained_mut().retain_texture(texture);
                     let list = self.ensure_list()?;
                     // SAFETY: valid RTV handle in `RENDER_TARGET` state.
                     unsafe { list.ClearRenderTargetView(rtv, &[0.0; 4], None) };
@@ -712,8 +712,8 @@ impl Dx12CommandEncoder {
                             let sub = texture.calc_subresource_plane(mip, layer, plane);
                             self.queue_texture_subresource(texture, sub, D3D12_RESOURCE_STATE_DEPTH_WRITE);
                         }
-                        self.retained_mut().views.push(view);
-                        self.retained_mut().textures.push(texture.clone());
+                        self.retained_mut().retain_view_owned(view);
+                        self.retained_mut().retain_texture(texture);
                         let list = self.ensure_list()?;
                         // SAFETY: valid DSV handle with cleared plane(s) in `DEPTH_WRITE` state.
                         unsafe { list.ClearDepthStencilView(dsv, flags, 0.0, 0, None) };

@@ -2,8 +2,8 @@ use rune_alloc::{SmallBuf, SmallVec};
 
 use super::super::init::{PendingLazyBuf, PreparedInlineClears, RecordedSlot, RecordedSlots};
 use super::{
-    BARRIER_RETAIN_FLOOR, Dx12EncoderScratch, PtrRing, SCRATCH_VEC_RETAIN_CAP,
-    is_read_only_binding_states, push_dedup,
+    BARRIER_RETAIN_FLOOR, Dx12EncoderScratch, PtrRing, RetainedResources, SCRATCH_VEC_RETAIN_CAP,
+    is_read_only_binding_states, push_dedup, push_dedup_owned,
 };
 use crate::win_com::d3d12::{
     D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_RESOURCE_BARRIER, D3D12_RESOURCE_STATE_COPY_DEST,
@@ -287,6 +287,9 @@ fn retained_dedup_ring_skips_clones_and_clears_with_scratch() {
     assert_eq!(clones.get(), 3);
 
     let mut scratch = Dx12EncoderScratch::default();
+    assert!(scratch.retained.recent_buffers.insert(0x10));
+    assert!(scratch.retained.recent_textures.insert(0x20));
+    assert!(scratch.retained.recent_views.insert(0x30));
     assert!(scratch.retained.recent_bind_groups.insert(0x100));
     assert!(scratch.retained.recent_render_pipelines.insert((0x200, 0x300)));
     assert!(scratch.retained.recent_compute_pipelines.insert((0x400, 0x500)));
@@ -298,10 +301,91 @@ fn retained_dedup_ring_skips_clones_and_clears_with_scratch() {
     assert!(scratch.retained.is_empty());
     assert!(scratch.is_empty());
     assert!(!scratch.pass_read_only_groups.contains(0x100));
+    assert!(scratch.retained.recent_buffers.insert(0x10));
+    assert!(scratch.retained.recent_textures.insert(0x20));
+    assert!(scratch.retained.recent_views.insert(0x30));
     assert!(scratch.retained.recent_bind_groups.insert(0x100));
     let taken = core::mem::take(&mut scratch.retained);
     assert!(scratch.retained.is_empty());
     assert!(!taken.is_empty());
+}
+
+#[test]
+fn ptr_ring_eight_slot_arc_dedup_and_owned_drop() {
+    use std::sync::Arc;
+
+    let mut ring: PtrRing<usize, 8> = PtrRing::default();
+    let mut kept: Vec<Arc<u32>> = Vec::new();
+    let arcs: [Arc<u32>; 9] = core::array::from_fn(|i| Arc::new(i as u32));
+
+    for arc in &arcs[..8] {
+        push_dedup(&mut ring, &mut kept, Arc::as_ptr(arc).addr(), arc);
+    }
+    assert_eq!(kept.len(), 8);
+    assert_eq!((ring.len, ring.cursor), (8, 0));
+    for arc in &arcs[..8] {
+        assert_eq!(Arc::strong_count(arc), 2);
+    }
+
+    // Re-inserting any resident Arc skips `Arc::clone` and leaves `cursor` unchanged.
+    for arc in &arcs[..8] {
+        push_dedup(&mut ring, &mut kept, Arc::as_ptr(arc).addr(), arc);
+        assert_eq!(Arc::strong_count(arc), 2);
+    }
+    assert_eq!(kept.len(), 8);
+    assert_eq!(ring.cursor, 0);
+
+    // A 9th distinct Arc evicts slot 0 (oldest), allowing re-insert while slot 1 stays resident.
+    push_dedup(&mut ring, &mut kept, Arc::as_ptr(&arcs[8]).addr(), &arcs[8]);
+    assert_eq!(kept.len(), 9);
+    assert_eq!(Arc::strong_count(&arcs[8]), 2);
+    assert!(!ring.contains(Arc::as_ptr(&arcs[0]).addr()));
+    assert!(ring.contains(Arc::as_ptr(&arcs[1]).addr()));
+
+    push_dedup(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), &arcs[0]);
+    assert_eq!(kept.len(), 10);
+    assert_eq!(Arc::strong_count(&arcs[0]), 3);
+    assert!(!ring.contains(Arc::as_ptr(&arcs[1]).addr()));
+
+    ring.clear();
+    kept.clear();
+    assert_eq!((ring.len, ring.cursor), (0, 0));
+    assert!(ring.insert(Arc::as_ptr(&arcs[8]).addr()));
+    ring.clear();
+    for arc in &arcs {
+        assert_eq!(Arc::strong_count(arc), 1);
+    }
+
+    // Owned dedup moves on miss and drops duplicate without pushing.
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), Arc::clone(&arcs[0]));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(Arc::strong_count(&arcs[0]), 2);
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), Arc::clone(&arcs[0]));
+    assert_eq!(kept.len(), 1);
+    assert_eq!(Arc::strong_count(&arcs[0]), 2);
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[1]).addr(), Arc::clone(&arcs[1]));
+    assert_eq!(kept.len(), 2);
+    assert_eq!(Arc::strong_count(&arcs[1]), 2);
+    ring.clear();
+    push_dedup_owned(&mut ring, &mut kept, Arc::as_ptr(&arcs[0]).addr(), Arc::clone(&arcs[0]));
+    assert_eq!(kept.len(), 3);
+    assert_eq!(Arc::strong_count(&arcs[0]), 3);
+
+    // `RetainedResources::default()` starts empty and `clear()` resets each resource ring.
+    let mut retained = RetainedResources::default();
+    assert!(retained.is_empty());
+    assert!(retained.recent_buffers.insert(0x1));
+    assert!(!retained.is_empty());
+    retained.clear();
+    assert!(retained.is_empty());
+    assert!(retained.recent_textures.insert(0x2));
+    assert!(!retained.is_empty());
+    retained.clear();
+    assert!(retained.is_empty());
+    assert!(retained.recent_views.insert(0x3));
+    assert!(!retained.is_empty());
+    retained.clear();
+    assert!(retained.is_empty());
 }
 
 #[test]

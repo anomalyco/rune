@@ -279,7 +279,7 @@ pub(crate) fn copy_zero_buffer_range(
     }
     let commands = copy_zero_range(list, &buffer.resource, offset, len, &zero);
     retain_zero_buffer(retained, zero);
-    retained.buffers.push(buffer.clone());
+    retained.retain_buffer(buffer);
     commands
 }
 
@@ -356,7 +356,7 @@ pub(crate) fn zero_buffers_direct<'a>(
                 list, &buf.resource, covered_end, suffix, src,
             ));
         }
-        retained.buffers.push(buf.clone());
+        retained.retain_buffer(buf);
     }
     if let Some(src) = zero {
         retain_zero_buffer(retained, src);
@@ -557,7 +557,7 @@ pub(crate) fn copy_prepared_zero_subresource(
         ZeroCopySource::Shared(res, _) => retain_zero_buffer(retained, res),
         ZeroCopySource::Upload(slice) => retained.upload_slices.push(slice),
     }
-    retained.textures.push(texture.clone());
+    retained.retain_texture(texture);
     emitted
 }
 

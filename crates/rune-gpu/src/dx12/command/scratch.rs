@@ -1,5 +1,7 @@
 //! Reusable per-encoder scratch storage and inline single-subresource barrier tracking for DX12.
 
+use std::sync::Arc;
+
 use rune_core::FxHashMap;
 
 use crate::dx12::pipeline::{Dx12BindGroup, Dx12ComputePipeline, Dx12RenderPipeline};
@@ -111,6 +113,18 @@ pub(super) fn push_dedup<K: Copy + Eq, T: Clone, const N: usize>(
 }
 
 #[inline]
+pub(super) fn push_dedup_owned<K: Copy + Eq, T, const N: usize>(
+    ring: &mut PtrRing<K, N>,
+    vec: &mut Vec<T>,
+    key: K,
+    value: T,
+) {
+    if ring.insert(key) {
+        vec.push(value);
+    }
+}
+
+#[inline]
 pub(super) fn is_read_only_binding_states(
     mut buffers: impl Iterator<Item = D3D12_RESOURCE_STATES>,
     mut views: impl Iterator<Item = D3D12_RESOURCE_STATES>,
@@ -136,12 +150,31 @@ pub(crate) struct RetainedResources {
     pub upload_slab_pins: Vec<UploadSlabPin>,
     // ABA-safe: every inserted identity stays strongly retained in the matching `Vec` above until
     // `clear()` (or replacement with `Default::default()`), which also clears these rings.
+    recent_buffers: PtrRing<usize, 8>,
+    recent_textures: PtrRing<usize, 8>,
+    recent_views: PtrRing<usize, 8>,
     recent_bind_groups: PtrRing<usize, 8>,
     recent_render_pipelines: PtrRing<(usize, usize), 4>,
     recent_compute_pipelines: PtrRing<(usize, usize), 4>,
 }
 
 impl RetainedResources {
+    #[inline]
+    pub(in crate::dx12) fn retain_buffer(&mut self, buffer: &Dx12Buffer) {
+        push_dedup(&mut self.recent_buffers, &mut self.buffers, buffer.identity(), buffer);
+    }
+
+    #[inline]
+    pub(in crate::dx12) fn retain_texture(&mut self, texture: &Dx12Texture) {
+        push_dedup(&mut self.recent_textures, &mut self.textures, texture.identity(), texture);
+    }
+
+    #[inline]
+    pub(in crate::dx12) fn retain_view_owned(&mut self, view: Dx12TextureView) {
+        let key = Arc::as_ptr(&view.inner).addr();
+        push_dedup_owned(&mut self.recent_views, &mut self.views, key, view);
+    }
+
     #[inline]
     pub(super) fn retain_bind_group(&mut self, group: &Dx12BindGroup) {
         push_dedup(&mut self.recent_bind_groups, &mut self.bind_groups, group.identity(), group);
@@ -180,6 +213,9 @@ impl RetainedResources {
             raw_resources,
             upload_slices,
             upload_slab_pins,
+            recent_buffers,
+            recent_textures,
+            recent_views,
             recent_bind_groups,
             recent_render_pipelines,
             recent_compute_pipelines,
@@ -195,6 +231,9 @@ impl RetainedResources {
         clear_and_cap_vec(raw_resources);
         clear_and_cap_vec(upload_slices);
         clear_and_cap_vec(upload_slab_pins);
+        recent_buffers.clear();
+        recent_textures.clear();
+        recent_views.clear();
         recent_bind_groups.clear();
         recent_render_pipelines.clear();
         recent_compute_pipelines.clear();
@@ -213,6 +252,9 @@ impl RetainedResources {
             && self.raw_resources.is_empty()
             && self.upload_slices.is_empty()
             && self.upload_slab_pins.is_empty()
+            && self.recent_buffers.len == 0
+            && self.recent_textures.len == 0
+            && self.recent_views.len == 0
             && self.recent_bind_groups.len == 0
             && self.recent_render_pipelines.len == 0
             && self.recent_compute_pipelines.len == 0
