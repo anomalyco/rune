@@ -16,8 +16,6 @@ impl Host {
     /// strikes, evicts `gpu_pool` when unshared or lost, invalidates text and image GPU residency
     /// for lazy re-upload on restore, and triggers `maybe_trim_heap()`.
     #[doc(hidden)] pub fn release_live_gpu(&mut self) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         self.assert_no_live_frame_texture();
         if let Some(w) = self.win.as_mut() {
             w.stop_pacing();
@@ -73,9 +71,7 @@ impl Host {
         let mut discarded_after_presented = Vec::new();
         self.after_presented.on_surface_replaced(&mut discarded_after_presented);
         #[cfg(target_os = "macos")]
-        if !self.app.rt().has_pending_present_confirmations()
-            && let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref())
-        {
+        if let Some(log) = self.win.as_ref().and_then(|w| w.native.present_log.as_ref()) {
             log.clear_callbacks();
         }
         if !discarded_after_presented.is_empty() {
@@ -140,8 +136,6 @@ impl Host {
 
     #[allow(unsafe_code)]
     #[doc(hidden)] pub fn reattach(&mut self, mode: crate::gpu::fallback::GpuMode) -> Result<(), ReattachError> {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         self.assert_no_live_frame_texture();
         if self.is_terminal_gpu_policy() {
             return Err(ReattachError::other("terminal GPU loss policy refuses device replacement"));

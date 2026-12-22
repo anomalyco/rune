@@ -461,8 +461,6 @@ impl Running {
         if all {
             self.raf_wake.unseen_rest_hook = web_math::raf_wake::UnseenRestHook::Rested;
             self.last_presented = None;
-            self.clear_retained_present_pending();
-            self.shutdown_retained_present();
             let had_images = !self.app.rt().images.pages.is_empty();
             self.app.rt_mut().drop_images();
             if had_images {

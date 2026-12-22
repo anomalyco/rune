@@ -640,11 +640,6 @@ impl RuntimeCore {
         };
         if !horizontal { self.cancel_glide_reveal_for(id); }
 
-        let before_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map(|s| (s.x.offset, s.offset));
         let effects = step(
             self.scroll.trackpad_mut(),
             Event::Delta { id, horizontal, delta, now },
@@ -655,21 +650,6 @@ impl RuntimeCore {
         } else {
             log_event!(self, "trackpad {dy:.1}");
             self.scroll.ran_wheel_vertical(id, now, x, y, dy, mods, true, true, held);
-        }
-        if let Some(st) = self.scroll.scrolls.get(&id) {
-            let (nx, ny, max_x, max_y) = (st.x.offset, st.offset, st.x.max, st.max);
-            let moved = before_offset.is_some_and(|(bx, by)| (nx - bx).abs() > 1e-6 || (ny - by).abs() > 1e-6);
-            let in_bounds = nx >= 0.0 && nx <= max_x && ny >= 0.0 && ny <= max_y;
-            if self.paint.has_active_retained_layers() {
-                if in_bounds {
-                    let residual = if horizontal { rune_motion::Vec2::new(-dx, 0.0) } else { rune_motion::Vec2::new(0.0, -dy) };
-                    let _ = self.route_wheel_to_retained_pose(id, rune_motion::Vec2::new(nx as f32, ny as f32), residual, moved);
-                } else {
-                    self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::OutsidePaintedCoverage);
-                }
-            } else if moved && in_bounds && self.paint.has_presenter() {
-                self.request_lazy_pose_arm_for_passthrough_wheel(id);
-            }
         }
     }
 

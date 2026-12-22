@@ -413,34 +413,17 @@ impl FrameHost for WindowFrame<'_> {
         if self.try_skip_idle_armed_pose_tick(loop_gate, urgent_admitted, compositor_draws_own, srgb_matches, virtual_clock) {
             return Gate::Skip;
         }
-        let resolved = super::quiet::resolve_pose_frame_decision(
-            self.host.app.as_mut(),
-            &self.host.app_woken,
+        self.state.frame_decision = crate::window::surface::decide_frame_path(
             loop_gate,
-            touch,
-            compositor_draws_own,
-            srgb_matches,
-            virtual_clock,
+            crate::window::surface::PoseGate {
+                touch,
+                has_active_retained: false,
+                has_busy_retained: false,
+                runtime_allows_pose: false,
+                compositor_draws_own,
+                srgb_matches,
+            },
         );
-        if resolved.pre_polled {
-            self.host.clipboard.flush_core(self.host.app.rt_mut());
-        }
-        let (window_frame_pending, frame_moving) = (self.host.frame_move_pending(), self.host.frame_move_moving());
-        let app_wake_pending = resolved.app_wake_pending;
-        self.state.frame_decision = resolved.decision;
-        if resolved.has_active_retained
-            && self.state.frame_decision != crate::window::surface::FrameDecision::PoseOnly
-        {
-            let wheel_only = resolved.pose_touch == crate::window::surface::TouchKind::WheelOnly;
-            let other_input = resolved.pose_touch == crate::window::surface::TouchKind::Other;
-            self.host.app.rt_mut().record_pose_gate_rejection(
-                wheel_only,
-                other_input,
-                resolved.runtime_pose,
-                loop_gate.live_resize || frame_moving,
-                compositor_draws_own || !srgb_matches,
-            );
-        }
         let external_wake = !untouched
             || app_wake_pending
             || self.resizing
@@ -653,22 +636,6 @@ impl FrameHost for WindowFrame<'_> {
         {
             self.state.profile.set_loop_why(why);
         }
-        let pose_stepped = if self.state.frame_decision
-            == crate::window::surface::FrameDecision::PoseOnly
-            && !self.state.hidden
-            && !virtual_clock
-        {
-            let _motion = StageGuard::enter(FrameStage::Motion);
-            match self.host.try_step_retained_pose_only() {
-                Ok(plan) => Some(plan),
-                Err(_) => {
-                    self.state.frame_decision = crate::window::surface::FrameDecision::Full;
-                    None
-                }
-            }
-        } else {
-            None
-        };
         let (animating, dt) = if self.state.hidden {
             recycle_loop_patched_scratch(loop_patched);
             self.host.clock.hold(frame_time);
@@ -680,12 +647,6 @@ impl FrameHost for WindowFrame<'_> {
                 self.host.app.frame(vdt) && self.host.has_pending_virtual_dt(),
                 vdt,
             )
-        } else if let Some(plan) = pose_stepped {
-            recycle_loop_patched_scratch(loop_patched);
-            self.host.clock.hold(frame_time);
-            self.state.pose_plan = Some(plan);
-            self.state.encoded_present_frame_id = Some(plan.encoded_frame_id);
-            (self.host.app.rt().retained_present_animating(), 0.0)
         } else if let Ok(dt) = stepped {
             self.state.ran_loop_step = true;
             if !loop_patched.is_empty() {

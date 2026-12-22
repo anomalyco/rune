@@ -54,12 +54,7 @@ impl RuntimeCore {
         let rect = match self.paint.drawn.get(i).copied() {
             Some(d) => self.offset_xywh_for_presented(i, d),
             None => {
-                let fb = self.target_rect_in_window(i);
-                if self.paint.has_active_retained_layers() {
-                    self.offset_xywh_for_presented(i, fb)
-                } else {
-                    fb
-                }
+                self.target_rect_in_window(i)
             }
         };
         TextHit {

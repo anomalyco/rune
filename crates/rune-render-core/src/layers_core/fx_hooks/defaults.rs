@@ -483,7 +483,6 @@ fn cache_budget(r: &Renderer) -> u64 {
 }
 
 fn invalidate_layer_format(r: &mut Renderer, old_layer_fmt: rune_gpu::TextureFormat) {
-    r.disarm_pose();
     r.layers.core_composites.clear();
     r.layers.scaled_pad = None;
     r.layers.element_shaders = None;
@@ -668,7 +667,6 @@ fn give_back(r: &mut Renderer, all: bool, _: &mut HashMap<u64, u64>, images: &Im
     if !all {
         r.uploads.trim_oversized();
     }
-    r.disarm_pose();
     r.trim_unused_surfaces();
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -706,7 +704,6 @@ fn trim_unused(r: &mut Renderer, _: &mut HashMap<u64, u64>, images: &ImageAtlas)
     r.trim_scaled_pad_scratch();
     r.backdrop_blur = None;
     r.shrink_idle_text_textures();
-    r.disarm_pose();
     r.uploads.trim_oversized();
     #[cfg(not(target_arch = "wasm32"))]
     let startup_settled = r.pinned.is_some() && !r.pinned_building.is_building();

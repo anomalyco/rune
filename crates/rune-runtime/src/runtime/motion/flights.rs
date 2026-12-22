@@ -587,11 +587,7 @@ impl RuntimeCore {
         } else {
             self.motion.flight_clips().drawn_px(n.id, s).unwrap_or_else(|| {
                 let c = self.screen_clip_of_parent(n.parent());
-                if self.paint.has_active_retained_layers() {
-                    self.presented_clip_for(i, c.map(|v| v / s), false).map(|v| v * s)
-                } else {
-                    crate::runtime::elements::spatial_clip_px_from(&self.paint, i, c)
-                }
+                crate::runtime::elements::spatial_clip_px_from(&self.paint, i, c)
             })
         }
     }

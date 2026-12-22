@@ -296,8 +296,7 @@ impl RuntimeCore {
             || !self.paint.materials().is_empty()
             || self.paint.videos_active()
             || self.paint.animated_icons()
-            || self.paint.shader_clocks_active()
-            || hooks::paint::has_active_retained_layers(&self.paint);
+            || self.paint.shader_clocks_active();
         let title = self.host.window_title.current();
         self.frame.idle_frame_ends(
             self.clock,

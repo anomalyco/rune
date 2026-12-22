@@ -667,56 +667,6 @@ fn compact_nonzero_style_block_patched_layer_and_pose_roundtrip_match_0_lsb() {
     let patched_w = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &layered, true);
     assert_eq!(patched_c, patched_w, "patched layer markers around compact run must repair wide slots 0-LSB");
 
-    // 3. `arm_pose_ui` / `disarm_pose` roundtrip: arming pose on compact gray glyphs repairs wide
-    //    `self.instances` cleanly, and disarming resumes compact draws identically.
-    let prefix = [rect_inst(0.0, 0.0, w as f32, 12.0, [0.1, 0.12, 0.16, 1.0])];
-    let retained: Vec<Instance> = (0..12)
-        .map(|i| gray_glyph(8.0 + i as f32 * 16.0, 20.0, 14.0, 14.0, u0 as f32, v0 as f32, [0.95, 0.9, 0.8, 1.0]))
-        .collect();
-    let suffix = [rect_inst(0.0, 100.0, w as f32, 12.0, [0.15, 0.2, 0.25, 1.0])];
-    let mut all = Vec::new();
-    all.extend_from_slice(&prefix);
-    all.extend_from_slice(&retained);
-    all.extend_from_slice(&suffix);
-    let _ = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &all, true);
-    let _ = compact_r.take_glyph_pack_stats();
-
-    let plan = rune_present::PosePlan {
-        encoded_frame_id: rune_present::FrameId(1),
-        layer_id: rune_present::RetainedLayerId(1),
-        content_key: rune_present::LayerContentKey(1),
-        prefix_end: prefix.len() as u32,
-        retained_start: prefix.len() as u32,
-        retained_end: (prefix.len() + retained.len()) as u32,
-        total_instances: all.len() as u32,
-        projection: [0.0, -4.0, 0.0, 0.0],
-        scissor_px: [0, 12, w, 88],
-        chrome_count: 0,
-        chrome: [rune_present::PoseChromeQuad::default(); rune_present::POSE_MAX_CHROME_QUADS],
-        stationary_span_count: 0,
-        stationary_spans: Default::default(),
-        fade_count: 0,
-        fade_quads: rune_present::PosePlan::ZERO_FADE_QUADS,
-        rows_scissor_top_px: 0,
-    };
-    assert!(compact_r.arm_pose_ui(device, queue, &mut text_c.atlas, &prefix, &retained, &suffix, (w, h), plan));
-    assert!(wide_r.arm_pose_ui(device, queue, &mut text_w.atlas, &prefix, &retained, &suffix, (w, h), plan));
-    let mut enc_c = device.create_command_encoder(&Default::default());
-    assert!(compact_r.draw_pose_only(device, queue, &mut enc_c, &target_c.view, [0.08, 0.10, 0.14, 1.0], plan));
-    target_c.copy(&mut enc_c);
-    compact_r.submit(queue, enc_c);
-    let mut enc_w = device.create_command_encoder(&Default::default());
-    assert!(wide_r.draw_pose_only(device, queue, &mut enc_w, &target_w.view, [0.08, 0.10, 0.14, 1.0], plan));
-    target_w.copy(&mut enc_w);
-    wide_r.submit(queue, enc_w);
-    assert_eq!(target_c.read(device), target_w.read(device), "armed pose draw after compact frame must match 0-LSB");
-
-    compact_r.disarm_pose();
-    let after_c = render_pixels(&gpu, &mut compact_r, &mut text_c.atlas, &target_c, &all, true);
-    let after_stats = compact_r.take_glyph_pack_stats();
-    assert_eq!(after_stats.compact_drawn_glyphs, 12, "compact stream must resume cleanly after disarm_pose");
-    let after_w = render_pixels(&gpu, &mut wide_r, &mut text_w.atlas, &target_w, &all, true);
-    assert_eq!(after_c, after_w);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

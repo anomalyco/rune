@@ -132,7 +132,6 @@ impl Browser {
         drop(side);
         r.mark_gpu_device_lost(Some(lost_epoch));
         r.sync_gpu_panic_state();
-        r.note_retained_present_device_lost();
         r.app.release_compositor_gpu();
         let tier = r.draw.cpu_render_tier();
         r.in_canvas.release_gpu(tier);
@@ -328,7 +327,6 @@ impl Browser {
                         side.gpu.device.destroy();
                         drop(side);
                         r.mark_gpu_device_lost(Some(lost_epoch));
-                        r.note_retained_present_device_lost();
                         r.app.release_compositor_gpu();
                         r.in_canvas.release_gpu(None);
                         let rt = r.app.rt_mut();
@@ -595,7 +593,6 @@ impl Browser {
             if let Some(r) = &mut *self.running.borrow_mut() {
                 r.last_presented = None;
                 if r.draw.release_gpu_on_exhausted_fatal() {
-                    r.note_retained_present_device_lost();
                     r.app.release_compositor_gpu();
                     r.in_canvas.release_gpu(None);
                     let rt = r.app.rt_mut();

@@ -141,5 +141,3 @@ pub use rune_present::summarize_arm;
 
 #[doc(hidden)]
 pub use scroll_chrome::ScrollChromeDriver;
-#[doc(hidden)]
-pub use scroll_chrome::VerticalNativeBarSnapshot;

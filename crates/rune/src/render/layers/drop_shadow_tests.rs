@@ -198,46 +198,6 @@ fn draw_record_reach_dedup_translate_and_visual_diff() {
     assert!(MAX_DROP_SHADOWS == 16);
 }
 
-#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
-fn retained_opacity_fallback_shifts_and_truncates_drop_shadow_indices() {
-    let mut rt = Runtime::new(
-        0.5f32,
-        |op: &f32, _: &mut Cx<f32>| {
-            let spec = RetainedLayerSpec::new(RetainedLayerId(77))
-                .with_opacity(*op)
-                .with_translation(Vec2::new(10.0, 6.0));
-            el().size(200.0, 200.0).child(
-                el().key("ret")
-                    .absolute(0.0, 0.0)
-                    .size(160.0, 160.0)
-                    .retained_layer(spec)
-                    .child(
-                        el().key("card")
-                            .absolute(20.0, 20.0)
-                            .size(80.0, 60.0)
-                            .fill(Color::BLACK)
-                            .drop_shadow(0.0, 6.0, 12.0, Color::BLACK.alpha(0.5)),
-                    ),
-            )
-        },
-        (200.0, 200.0),
-        Env::new(true, 1.0),
-    );
-    rt.frame(0.0);
-    assert_eq!(rt.core().layer_drop_shadows().len(), 1, "drop shadow survives retained opacity fallback");
-    let ds = &rt.core().layer_drop_shadows()[0];
-    let marker = rt.instances[ds.layer_instance as usize];
-    assert_eq!(marker.kind(), Some(Kind::Layer), "shifted layer_instance points to opening Kind::Layer");
-    assert_eq!(marker.params[3], LAYER_DROP_SHADOW_PARAM);
-    assert_eq!(marker.uv, pack_u64_f32(ds.state_hash));
-    assert!(approx(ds.box_rect[0], 30.0, 1e-3) && approx(ds.box_rect[1], 26.0, 1e-3));
-
-    // Zero opacity truncates drop shadows inside the retained fallback subtree.
-    rt.update(|op, _| *op = 0.0);
-    rt.frame(1.0 / 60.0);
-    assert!(rt.core().layer_drop_shadows().is_empty(), "opacity=0 retained fallback truncates drop shadows");
-}
-
 #[test]
 fn mixed_box_and_drop_shadow_list_springs_fades_and_slot_swap() {
     #[derive(Clone, Copy)]

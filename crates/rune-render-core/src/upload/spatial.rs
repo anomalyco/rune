@@ -386,9 +386,6 @@ impl Renderer {
         if nodes.len() <= 1 && self.uploads.spatial.is_none() {
             return;
         }
-        if nodes.len() > 1 {
-            self.disarm_pose();
-        }
         let allocated = self.uploads.spatial.is_none();
         let sp = self
             .uploads

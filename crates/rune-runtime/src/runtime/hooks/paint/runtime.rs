@@ -7,15 +7,12 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use rune_motion::{NodeId, Scene, Vec2};
+use rune_motion::{NodeId, Scene};
 
 use crate::app_drag::AppDragSourceSpec;
 use crate::color::Color;
 use crate::flight::TextFlight;
 use crate::native_view::NativeViewDraw;
-use crate::present::{
-    ArmedPoseLayer, FrameId, PosePlan, PoseRejectReason, PoseTelemetry, PresentBridge,
-};
 use crate::render::{Instance, SubtreeCapture, UploadPrefixProof};
 use crate::runtime::HashMap;
 use crate::runtime::input::action::Action;
@@ -71,30 +68,6 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn native_views(&self) -> &[NativeViewDraw] { &self.paint.native_views }
     #[inline(always)] #[doc(hidden)] pub fn web_images(&self) -> &[WebImageDraw] { &self.paint.web_images }
     #[inline(always)] #[doc(hidden)] pub fn check_resting_raster(&mut self) { super::check_resting_raster(self) }
-    #[inline(always)] #[doc(hidden)] pub fn sync_captured_drawn_rects_latest(&self) { super::sync_captured_drawn_rects_latest(self) }
-    #[inline(always)] #[doc(hidden)] pub fn can_pose_only_frame(&self) -> Result<(), PoseRejectReason> { super::can_pose_only_frame(self) }
-    #[inline(always)] #[doc(hidden)] pub fn finish_retained_pose_wheel_burst(&mut self) { super::finish_retained_pose_wheel_burst(self) }
-    #[inline(always)] #[doc(hidden)] pub fn note_wheel_rejected_for_pose(&mut self, reason: PoseRejectReason) { super::note_wheel_rejected_for_pose(self, reason) }
-    #[inline(always)] #[doc(hidden)] pub fn present_clock_s(&self) -> f64 { super::present_clock_s(self) }
-    #[inline(always)] #[doc(hidden)] pub fn present_event_time_s(&self) -> f64 { super::present_event_time_s(self) }
-    #[inline(always)] #[doc(hidden)] pub fn request_lazy_pose_arm_for_passthrough_wheel(&mut self, viewport_id: NodeId) { super::request_lazy_pose_arm_for_passthrough_wheel(self, viewport_id) }
-    #[inline(always)] #[doc(hidden)] pub fn request_lazy_pose_arm_for_touch_coast(&mut self, viewport_id: NodeId) { super::request_lazy_pose_arm_for_touch_coast(self, viewport_id) }
-    #[inline(always)] #[doc(hidden)] pub fn retained_scroll_observers_settled(&self) -> bool { super::retained_scroll_observers_settled(self) }
-    #[inline(always)] #[doc(hidden)] pub fn route_programmatic_scroll_to_retained_pose(&mut self, viewport_id: NodeId, new_offset: Vec2, moved: bool, no_structural_mutation: bool) -> bool { super::route_programmatic_scroll_to_retained_pose(self, viewport_id, new_offset, moved, no_structural_mutation) }
-    #[inline(always)] #[doc(hidden)] pub fn route_touch_scroll_to_retained_pose(&mut self, viewport_id: NodeId, before_offset: Option<(f64, f64)>) -> bool { super::route_touch_scroll_to_retained_pose(self, viewport_id, before_offset) }
-    #[inline(always)] #[doc(hidden)] pub fn route_wheel_notch_to_retained_pose(&mut self, viewport_id: NodeId, aim_y: f64, moved: bool) -> bool { super::route_wheel_notch_to_retained_pose(self, viewport_id, aim_y, moved) }
-    #[inline(always)] #[doc(hidden)] pub fn route_wheel_to_retained_pose(&mut self, viewport_id: NodeId, new_offset: Vec2, residual_delta: Vec2, moved: bool) -> bool { super::route_wheel_to_retained_pose(self, viewport_id, new_offset, residual_delta, moved) }
-    #[inline(always)] #[doc(hidden)] pub fn step_retained_pose_only(&mut self, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason> { super::step_retained_pose_only(self, target_size_px, atlas_epoch, binding_epoch) }
-    #[inline(always)] #[doc(hidden)] pub fn step_retained_present_after_motion(&mut self) -> bool { super::step_retained_present_after_motion(self) }
-    #[inline(always)] #[doc(hidden)] pub fn sync_presented_scroll_chrome_for_input(&mut self) { super::sync_presented_scroll_chrome_for_input(self) }
-    #[inline(always)] #[doc(hidden)] pub fn sync_retained_present_for_upload(&mut self) -> bool { super::sync_retained_present_for_upload(self) }
-    #[inline(always)] #[doc(hidden)] pub fn verify_armed_virtual_window_live_for_slide(&self, armed: &ArmedPoseLayer, candidate_scroll: Option<(f64, f64)>) -> Result<(), PoseRejectReason> { super::verify_armed_virtual_window_live_for_slide(self, armed, candidate_scroll) }
-    #[inline(always)] #[doc(hidden)] pub fn viewport_allows_pose_only_scroll(&self, viewport_id: NodeId) -> bool { super::viewport_allows_pose_only_scroll(self, viewport_id) }
-    #[inline(always)] #[doc(hidden)] pub fn ensure_present_bridge(&mut self, prefer_threaded: bool) -> &mut PresentBridge { super::ensure_present_bridge(self, prefer_threaded) }
-    #[inline(always)] #[doc(hidden)] pub fn lazy_pose_arm_viewport(&self) -> Option<NodeId> { super::lazy_pose_arm_viewport(self) }
-    #[inline(always)] #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool { super::has_active_retained_layers(&self.paint) }
-    #[inline(always)] #[doc(hidden)] pub fn invalidate_pose_for_programmatic_scroll(&mut self) { super::invalidate_pose_for_programmatic_scroll(self) }
-    #[inline(always)] #[doc(hidden)] pub fn present_pose_telemetry(&self) -> PoseTelemetry { super::present_pose_telemetry(self) }
     #[cfg(any(
         feature = "devtools",
         all(debug_assertions, feature = "json"),
@@ -121,28 +94,6 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn instances_digest_key(&self) -> (u64, u64, u64, usize) { super::instances_digest_key(self) }
     #[inline(always)] #[doc(hidden)] pub fn loop_step_into(&mut self, dt: f64, out: &mut Vec<u32>) -> Result<(), &'static str> { super::loop_step_into(self, dt, out) }
     #[inline(always)] #[doc(hidden)] pub fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> { super::needs_gpu_element_label(self, why, instance_index) }
-    #[inline(always)] #[doc(hidden)] pub fn wants_pending_pose_arm(&self) -> bool { super::wants_pending_pose_arm(self) }
-    #[inline(always)] #[doc(hidden)] pub fn armed_pose_idle_unchanged(&self) -> bool { super::armed_pose_idle_unchanged(self) }
-    #[inline(always)] #[doc(hidden)] pub fn can_pose_only_frame_ignoring_poll(&self) -> bool { super::can_pose_only_frame_ignoring_poll(self) }
-    #[inline(always)] #[doc(hidden)] pub fn can_pre_poll_for_pose(&self, app_wake_pending: bool) -> bool { super::can_pre_poll_for_pose(self, app_wake_pending) }
-    #[inline(always)] #[doc(hidden)] pub fn clear_retained_pose_chrome_watch(&mut self) { super::clear_retained_pose_chrome_watch(self) }
-    #[inline(always)] #[doc(hidden)] pub fn dirty_images_safe_for_pose_only(&self) -> bool { super::dirty_images_safe_for_pose_only(self) }
-    #[inline(always)] #[doc(hidden)] pub fn invalidate_armed_pose_from_host(&mut self, reason: PoseRejectReason) { super::invalidate_armed_pose_from_host(self, reason) }
-    #[inline(always)] #[doc(hidden)] pub fn pre_poll_for_pose(&mut self, app: &mut dyn AppDriver) -> bool { super::pre_poll_for_pose(self, app) }
-    #[inline(always)] #[doc(hidden)] pub fn reconcile_retired_pose_frame(&mut self) { super::reconcile_retired_pose_frame(self) }
-    #[inline(always)] #[doc(hidden)] pub fn record_pose_gate_rejection(&mut self, wheel_only: bool, other_input: bool, runtime_pose: Result<(), PoseRejectReason>, resize_or_moving: bool, comp_or_srgb: bool) { super::record_pose_gate_rejection(self, wheel_only, other_input, runtime_pose, resize_or_moving, comp_or_srgb) }
-    #[inline(always)] #[doc(hidden)] pub fn retire_and_reconcile_failed_pose(&mut self, encoded_frame_id: FrameId, reason: PoseRejectReason) { super::retire_and_reconcile_failed_pose(self, encoded_frame_id, reason) }
-    #[inline(always)] #[doc(hidden)] pub fn step_retained_pose_only_with_driver(&mut self, app: &mut dyn AppDriver, target_size_px: [u32; 2], atlas_epoch: u64, binding_epoch: u64) -> Result<PosePlan, PoseRejectReason> { super::step_retained_pose_only_with_driver(self, app, target_size_px, atlas_epoch, binding_epoch) }
-    #[inline(always)] #[doc(hidden)] pub fn has_busy_retained_layers(&self) -> bool { super::has_busy_retained_layers(self) }
-    #[inline(always)] #[doc(hidden)] pub fn has_pending_present_confirmations(&self) -> bool { super::has_pending_present_confirmations(self) }
-    #[inline(always)] #[doc(hidden)] pub fn has_uncomposited_retained_frame(&self) -> bool { super::has_uncomposited_retained_frame(self) }
-    #[inline(always)] #[doc(hidden)] pub fn last_composited_present_frame_id(&self) -> Option<FrameId> { super::last_composited_present_frame_id(self) }
-    #[inline(always)] #[doc(hidden)] pub fn retained_present_animating(&self) -> bool { super::retained_present_animating(self) }
-    #[inline(always)] #[doc(hidden)] pub fn retained_present_wake_deadline(&self) -> Option<crate::time::Instant> { super::retained_present_wake_deadline(self) }
-    #[cfg(any(any(test, feature = "test-helpers"), target_os = "windows", all(unix, not(target_os = "ios"), not(target_os = "android"))))]
-    #[inline(always)] #[doc(hidden)] pub fn wants_present_feedback(&self) -> bool { super::has_active_retained_layers(&self.paint) }
-    #[inline(always)] #[doc(hidden)] pub fn has_continuous_pose_blocker(&self) -> bool { super::has_continuous_pose_blocker(self) }
-    #[inline(always)] #[doc(hidden)] pub fn prepare_pose_arm_staging(&mut self) -> bool { super::prepare_pose_arm_staging(self) }
 }
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
@@ -193,8 +144,6 @@ impl PaintState {
     #[inline(always)] #[doc(hidden)] pub fn scratch_retained_bytes(&self) -> usize { super::scratch_retained_bytes(self) }
     #[inline(always)] #[doc(hidden)] pub fn release_hidden(&mut self) { super::release_hidden(self) }
     #[inline(always)] #[doc(hidden)] pub fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { super::draw_text_flights(self, flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport) }
-    #[inline(always)] #[doc(hidden)] pub fn has_presenter(&self) -> bool { super::has_presenter(self) }
-    #[inline(always)] #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool { super::has_active_retained_layers(self) }
     #[inline(always)] #[doc(hidden)] pub fn is_snapshot(&self) -> bool { super::is_snapshot(self) }
     #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready(&self) -> bool { super::idle_paint_state_ready(self) }
     #[inline(always)] #[doc(hidden)] pub fn idle_paint_state_ready_ignoring_moved(&self) -> bool { super::idle_paint_state_ready_ignoring_moved(self) }

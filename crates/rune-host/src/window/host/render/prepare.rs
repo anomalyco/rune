@@ -84,7 +84,6 @@ fn arm_window_part_damage(
     drawable: rune_gpu::SurfaceTexture,
     corners: f32,
     looped: Option<&Vec<u32>>,
-    pose_plan: Option<crate::present::PosePlan>,
     profile: &mut FrameProfile,
     info: &mut StepInfo,
 ) -> RenderPrep<PreparedWindowFrame> {
@@ -94,10 +93,6 @@ fn arm_window_part_damage(
         Some(l) => ((l.config.width, l.config.height), l.has_offscreen_pass()),
         None => unreachable!("window lives across frame"),
     };
-    let mut pose_plan = pose_plan;
-    host.flush_disjoint_images_for_pose(&mut pose_plan);
-    let (encoded_present_frame_id, pose_only) =
-        host.prepare_retained_pose_for_render(pose_plan, size, has_alpha);
     let (Some(l), Some((gpu, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
         unreachable!("window and gpu live across frame");
     };
@@ -127,27 +122,6 @@ fn arm_window_part_damage(
             corners,
         );
     }
-    if pose_only {
-        l.damage.reset();
-        profile.mark_uploaded();
-        let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
-        profile.set_whole_why("retained pose");
-        return RenderPrep::Ready(PreparedWindowFrame {
-            frame: drawable,
-            view,
-            encoder,
-            target_format,
-            size,
-            part: None,
-            whole_why: Some("retained pose"),
-            present_rect: None,
-            capture: None,
-            encoded_present_frame_id,
-            pose_only: true,
-            ui_prepared: false,
-            unchanged_present_blit: false,
-        });
-    }
     #[cfg(not(target_arch = "wasm32"))]
     if super::can_prepare_unchanged_present_blit(
         host.app.as_ref(), !host.after_presented.is_empty(), l, gpu, renderer, &drawable.texture, corners, has_alpha, looped, target_format, size,
@@ -165,8 +139,6 @@ fn arm_window_part_damage(
             whole_why: None,
             present_rect: None,
             capture: None,
-            encoded_present_frame_id,
-            pose_only: false,
             ui_prepared: false,
             unchanged_present_blit: true,
         });
@@ -216,18 +188,6 @@ fn arm_window_part_damage(
         upload_paint
     };
     let encoder = renderer.core.track_command_encoder(create_frame_encoder(gpu));
-    // Check retained pose arming BEFORE damage planning so an arming frame neither wastes
-    // partial-damage work nor leaves stale armed damage rects behind on the renderer.
-    // Re-check post-upload image state so freshly uploaded or disjoint offscreen shelf tiles do
-    // not block arming while bound-page or visible-slot retries still fail closed.
-    let blocking_dirty_images = !host.app.rt().dirty_images_safe_for_pose_only();
-    let pose_arming = host.app.rt().spatial_nodes().is_empty()
-        && host.maybe_stage_arm_retained_pose(
-        size,
-        has_alpha,
-        blocking_dirty_images,
-        looped.is_some(),
-    );
     let compositor_active = is_compositor_active(host.app.as_ref());
     #[cfg(any(feature = "partial-damage", test, feature = "test-hooks"))]
     let mut pending_spatial_arm: Option<PendingSpatialArm> = None;
@@ -238,33 +198,7 @@ fn arm_window_part_damage(
             .gpu
             .as_ref()
             .is_some_and(|(_, r)| r.core.retained_damage_policy().is_disabled());
-        if pose_arming {
-            if let Some(l) = host.win.as_mut() {
-                if damage_disabled {
-                    l.damage.reset();
-                    l.damage.seen = None;
-                } else {
-                    let rt = host.app.rt();
-                    let (clear, atlas, swap) = (
-                        rt.clear_color_for([size.0 as f32, size.1 as f32]),
-                        damage::GlyphAtlas::of(&rt.text.atlas),
-                        l.swap_generation(),
-                    );
-                    let _ = l.damage.plan(
-                        None,
-                        &rt.instances,
-                        size,
-                        clear,
-                        swap,
-                        atlas,
-                        rt.fade_stops(),
-                        false,
-                    );
-                }
-            }
-            profile.set_whole_why("retained pose arm");
-            (None, Some("retained pose arm"))
-        } else if damage_disabled {
+        if damage_disabled {
             let (Some(l), Some((_, renderer))) = (host.win.as_mut(), host.gpu.as_mut()) else {
                 unreachable!("window and gpu live across frame");
             };
@@ -597,7 +531,6 @@ fn arm_window_part_damage(
     // Run default-UI `prepare_ui` inside `FrameStage::Upload` so shadow diffing, compact glyph
     // repacking, and staging writes are not misattributed to `FrameStage::Encode`.
     let (ui_prepared, need_recovery_redraw) = if !compositor_active
-        && !pose_arming
         && !host.poll_gpu_loss()
         && let Some((gpu, renderer)) = host.gpu.as_mut()
     {
@@ -663,8 +596,6 @@ fn arm_window_part_damage(
         whole_why,
         present_rect: None,
         capture: None,
-        encoded_present_frame_id,
-        pose_only: false,
         ui_prepared,
         unchanged_present_blit: false,
     })

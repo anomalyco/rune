@@ -369,7 +369,6 @@ impl RuntimeCore {
                 }
             }
             self.materialize_eager_scroll_culls();
-            self.invalidate_pose_for_programmatic_scroll();
         }
     }
 

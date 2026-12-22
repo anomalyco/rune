@@ -53,11 +53,7 @@ impl RuntimeCore {
                         p.rect.w,
                         p.rect.h,
                     ];
-                    if self.paint.has_active_retained_layers() {
-                        self.offset_xywh_for_presented(i, fb)
-                    } else {
-                        fb
-                    }
+                    fb
                 }
             };
             let rect = flight.map_or(drawn, |fl| {

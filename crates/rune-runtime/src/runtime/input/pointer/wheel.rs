@@ -470,28 +470,11 @@ impl RuntimeCore {
             crate::runtime::hooks::paint::snap_rigid_y(&mut self.paint, id);
         }
         log_event!(self, "wheel {dy:.1}");
-        let new_offset = self
-            .scroll
-            .scrolls
-            .get(&id)
-            .map_or(rune_motion::Vec2::ZERO, |s| {
-                rune_motion::Vec2::new(s.x.offset as f32, s.offset as f32)
-            });
         if moved {
             self.scroll_cancels_press(id);
         }
         self.scroll
             .ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_wheel_to_retained_pose(
-                id,
-                new_offset,
-                rune_motion::Vec2::new(0.0, -dy),
-                moved,
-            );
-        } else if moved && self.paint.has_presenter() {
-            self.request_lazy_pose_arm_for_passthrough_wheel(id);
-        }
     }
 
     fn stick_bottom_rearm_target(
@@ -740,9 +723,6 @@ impl RuntimeCore {
         }
         self.scroll
             .ran_wheel_vertical(id, now, x, y, dy, mods, phased, moved, held);
-        if self.paint.has_active_retained_layers() || (moved && self.paint.has_presenter()) {
-            let _ = self.route_wheel_notch_to_retained_pose(id, to, moved);
-        }
     }
 
     /// Releases a scroll with `velocity` (points per second, positive moves content down);

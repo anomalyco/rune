@@ -486,36 +486,6 @@ impl Renderer {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare_inner_for_pose_arm(
-        &mut self,
-        device: &rune_gpu::Device,
-        queue: &rune_gpu::Queue,
-        atlas: &mut dyn GlyphAtlas,
-        instances: &[Instance],
-        viewport: (u32, u32),
-        byte_source: bool,
-    ) -> bool {
-        // FlatCore rejects pose arming so wide-only pose passes never bypass compact glyph filtering.
-        if matches!(self.uber, variant::Uber::FlatCore) {
-            self.disarm_pose();
-            return false;
-        }
-        self.prepare_inner_impl(
-            device,
-            queue,
-            atlas,
-            instances,
-            viewport,
-            byte_source,
-            false,
-            false,
-            true,
-            true,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     fn prepare_inner(
         &mut self,
         device: &rune_gpu::Device,

@@ -341,8 +341,6 @@ impl Running {
         // retained hit target or property splice can reference dropped atlas/image handles.
         self.frame_cap.reset_timing();
         let _ = crate::window::rest::step(&mut self.rest, crate::window::RestEvent::Unseen);
-        self.clear_retained_present_pending();
-        self.shutdown_retained_present();
         let caches_before = self.app.rt().text.atlas.resident_caches.len();
         let tiles_before = self.app.rt().text.atlas.resident_cache_tiles.len();
         {

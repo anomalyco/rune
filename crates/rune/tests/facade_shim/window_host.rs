@@ -486,28 +486,6 @@ pub mod opacity {
 }
 #[doc(hidden)]
 #[path = "../../src/window"]
-pub mod present {
-    #[allow(unused_imports, ambiguous_glob_reexports)]
-    pub use rune_host::window::host::present::*;
-    #[allow(unused_imports)]
-    use super::Host;
-    #[allow(unused_imports)]
-    use crate::window::driver_bridge::DriverBridge;
-    #[allow(unused_imports)]
-    use crate::PresentedOutcome;
-    #[allow(unused_imports)]
-    use crate::compose::precheck_pose_arm_stream;
-    #[allow(unused_imports)]
-    use crate::present::{FrameId, PosePlan, PoseRejectReason};
-    #[allow(unused_imports)]
-    use crate::render::pose::StagedPoseOp;
-    #[allow(unused_imports)]
-    use crate::time::Instant;
-    #[path = "host/present/lease_tests.rs"]
-    mod lease_tests;
-}
-#[doc(hidden)]
-#[path = "../../src/window"]
 pub mod render {
     #[allow(unused_imports, ambiguous_glob_reexports)]
     pub use rune_host::window::host::render::*;

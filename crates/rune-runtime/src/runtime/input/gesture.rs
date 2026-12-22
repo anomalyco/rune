@@ -153,9 +153,6 @@ impl RuntimeCore {
         }
         if ev.phase == GesturePhase::Ended {
             if ev.cancelled {
-                if self.paint.has_active_retained_layers() {
-                    self.note_wheel_rejected_for_pose(crate::present::PoseRejectReason::WheelHandlerOrModifier);
-                }
                 self.wheel_cancelled();
             } else {
                 self.wheel_ended();

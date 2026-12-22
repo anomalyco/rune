@@ -283,8 +283,6 @@ pub(crate) fn android_frame_is_unchanged(
         && !shader_statuses_changed
         && !rt.stale()
         && !rt.has_pull_video_surface()
-        && !rt.has_uncomposited_retained_frame()
-        && !rt.has_busy_retained_layers()
         && !rt.has_dirty_versioned_shape()
         && !rt.paint.has_compositor_markers()
         && presented.is_some_and(|p| p.unchanged_surface(rt, config, surface, step_animating, None))

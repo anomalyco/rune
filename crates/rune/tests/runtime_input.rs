@@ -353,8 +353,6 @@ pub mod runtime {
             mod large_content_tests;
             #[path = "input/hit/packed_tests.rs"]
             mod packed_tests;
-            #[path = "input/hit/presented_cursor_tests.rs"]
-            mod presented_cursor_tests;
             #[path = "input/hit/register_tests.rs"]
             mod register_tests;
             #[path = "input/spatial_hit_tests.rs"]

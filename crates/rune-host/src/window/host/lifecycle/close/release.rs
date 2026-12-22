@@ -18,8 +18,6 @@ impl Host {
     }
 
     fn release_inner(&mut self, allow_park: bool) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease();
         self.reset_minimized_gpu();
         self.idle_inhibit.release(); self.release_shortcuts_inhibit();
         self.reset_frame_hold();
@@ -47,7 +45,6 @@ impl Host {
             t.invalidate_gpu_meta();
         }
         self.reset_frame_presented();
-        self.shutdown_retained_present();
         #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
         {
             self.menus.detach_window();
@@ -148,8 +145,6 @@ impl Host {
         &mut self,
         on_shared: impl FnMut(std::sync::Arc<crate::render::Gpu>),
     ) {
-        #[cfg(target_os = "macos")]
-        self.revoke_metal_pose_lease_for_drop();
         if self.gpu_dropped {
             return;
         }

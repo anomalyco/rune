@@ -201,8 +201,7 @@ impl RuntimeCore {
                         let mut moving = flight.is_some() || animating(n.id) || self.motion.grows.get(&n.id).is_some_and(|g| g.moving());
                         let drawn = self.paint.drawn.get(i).copied().map_or_else(
                             || {
-                                let fb = [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h];
-                                if self.paint.has_active_retained_layers() { self.offset_xywh_for_presented(i, fb) } else { fb }
+                                [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h]
                             },
                             |d| self.offset_xywh_for_presented(i, d),
                         );

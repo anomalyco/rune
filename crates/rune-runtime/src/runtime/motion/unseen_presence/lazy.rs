@@ -263,7 +263,7 @@ impl UnseenState {
             if scratch.alpha.len() < n_len { scratch.alpha.resize(n_len, 1.0); }
             lazy.window = [0.0, 0.0, core.viewport.0, core.viewport.1];
             lazy.flags = EvalFlags {
-                has_retained: core.paint.has_active_retained_layers(),
+                has_retained: false,
                 has_presented_offset: core.paint.spatial.is_active()
                     || core.paint.present.as_deref().is_some_and(|b| b.has_active_layers()),
                 has_sticky: core.tree.has_sticky,

@@ -254,15 +254,7 @@ impl RuntimeCore {
     }
 
     fn apply_mouse_scroll_pan_move(&mut self, id: NodeId, along: f32) {
-        let before_offset = self
-            .paint
-            .has_active_retained_layers()
-            .then(|| self.scroll.scrolls.get(&id).map(|s| (s.x.offset, s.offset)))
-            .flatten();
         self.touch_scroll_move(id, along);
-        if self.paint.has_active_retained_layers() {
-            let _ = self.route_touch_scroll_to_retained_pose(id, before_offset);
-        }
     }
 
     fn begin_mouse_scroll_pan(

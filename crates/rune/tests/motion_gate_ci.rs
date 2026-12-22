@@ -393,10 +393,8 @@ fn live_runtime_native_clear_border_xy_thumbs_keeps_glides_flights_and_zero_drai
     use rune::motion_gate::{
         AlphaWitness, AnchorWitness, RasterSeamSpec, ViewportWitness, check_json,
     };
-    use rune::present::{
-        ScrollChromeDriver, VerticalNativeBarSnapshot, VerticalNativeChromeSpec,
-    };
-    use rune::{Direction, Live, ScrollPos, ScrollSpec, Spring, WheelEvent, el};
+    use rune::present::ScrollChromeDriver;
+    use rune::{Live, ScrollPos, ScrollSpec, Spring, WheelEvent, el};
 
     // 1. Native vertical scrollbar with `clear_border = 2.0` (matching `ScrollBarStyle::native()`)
     // plus a sibling `"scroll-bar-x"` containing a horizontal `"thumb"`, tested at 1x and 2x Retina,
@@ -431,46 +429,8 @@ fn live_runtime_native_clear_border_xy_thumbs_keeps_glides_flights_and_zero_drai
             self.0.thumb.snap([0.0, 0.0, 4.0, h]);
         }
 
-        fn snapshot_vertical_native(&self, _now: f64) -> Option<VerticalNativeBarSnapshot> {
-            let at = self.0.pos.get();
-            let len = at.viewport[1] - 8.0;
-            let shows = at.max[1] > 0.5 && len >= 32.0;
-            Some(VerticalNativeBarSnapshot {
-                spec: VerticalNativeChromeSpec {
-                    viewport_size: at.viewport,
-                    max_scroll: at.max,
-                    strip_width: 8.0,
-                    thumb_width: 4.0,
-                    widest_width: 4.0,
-                    edge_gap: 2.0,
-                    top_offset: 0.0,
-                    end_offset: 0.0,
-                    inset: 4.0,
-                    min_thumb: 32.0,
-                    clear_border: 2.0,
-                    device_pixels: 0.0,
-                    gutter: false,
-                    centered: false,
-                    thumb_only: false,
-                    rtl: at.direction == Direction::Rtl,
-                },
-                visible: shows,
-                overlay: false,
-            })
-        }
-
-        fn commit_pose_scroll(
-            &self,
-            mut at: ScrollPos,
-            slot_local_rect: [f32; 4],
-            thumb_local_rect: [f32; 4],
-            _overlay: bool,
-            _now: f64,
-        ) {
-            at.viewport = at.drawn;
-            self.0.pos.set(at);
-            self.0.slot.store_quiet(slot_local_rect);
-            self.0.thumb.store_quiet(thumb_local_rect);
+        fn vertical_thumb_metrics(&self, _now: f64) -> Option<(f32, f32, f32)> {
+            Some((32.0, 0.0, 2.0))
         }
     }
 

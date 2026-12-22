@@ -554,9 +554,8 @@ impl RuntimeCore {
         if anc_seen_before.len() < n_len { anc_seen_before.resize(n_len, false); }
         if unseen.len() < n_len { unseen.resize(n_len, false); }
         else if unseen.len() > n_len { unseen.truncate(n_len); }
-        let has_retained = self.paint.has_active_retained_layers();
         let eval_flags = EvalFlags {
-            has_retained,
+            has_retained: false,
             has_presented_offset: self.paint.spatial.is_active()
                 || self.paint.present.as_deref().is_some_and(|b| b.has_active_layers()),
             has_sticky: self.tree.has_sticky,

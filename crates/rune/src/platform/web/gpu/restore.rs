@@ -37,13 +37,11 @@ pub(in crate::platform::web) fn reblend(side: &mut GpuSide, rt: &mut RuntimeCore
         reconfigure = true;
     }
     if reconfigure {
-        side.renderer.disarm_pose();
         if !is_unconfigured(side) {
             configure_surface(side);
         }
     }
     if side.renderer.format() != chosen.render {
-        side.renderer.disarm_pose();
         crate::window::rebuild_renderer_core(
             &side.gpu.device,
             &mut side.renderer,
@@ -71,7 +69,6 @@ pub(in crate::platform::web) fn sync_under_alpha(
     };
     side.config.alpha_mode = target;
     side.damage.reset();
-    side.renderer.disarm_pose();
     if !is_unconfigured(side) {
         configure_surface(side);
     }
@@ -198,7 +195,6 @@ pub(in crate::platform::web) fn unconfigure_surface(side: &mut GpuSide) -> bool 
         .set(side.configure_gen.get().wrapping_add(1));
     side.retry_due.set(None);
     side.damage.reset();
-    side.renderer.disarm_pose();
     side.surface.unconfigure();
     true
 }

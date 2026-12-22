@@ -51,7 +51,7 @@ impl WindowFrame<'_> {
     if trace_frames { return true; }
     if idle { return false; }
     if rt.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL
-        && !external_moving && !rt.retained_present_animating() && !scroll_promotes_drawables(rt, false)
+        && !external_moving && !scroll_promotes_drawables(rt, false)
     { return !Presented::runtime_idle_with_opacity(rt, false, next_tick, false); }
     true
 }
@@ -127,7 +127,6 @@ impl Host {
     /// Applies `latency` (`1` = 2 drawables, `2` = 3 drawables): fast-path native Metal update
     /// (~2 µs, zero `Surface::configure` or swap-gen bump), falling back to `configure` on wgpu.
     fn try_apply_frame_latency(&mut self, latency: u32) -> bool {
-        self.revoke_metal_pose_lease();
         let latency = latency.clamp(1, 2);
         let Some(l) = self.win.as_mut() else { return true };
         if !l.surface_ok || l.config.width == 0 || l.config.height == 0 {
@@ -251,7 +250,6 @@ impl Host {
 
     /// Releases `CAMetalLayer` drawables when a shown macOS window is minimized or fully occluded.
     #[doc(hidden)] pub fn shrink_macos_unseen_drawable(&mut self) {
-        self.revoke_metal_pose_lease();
         if !self.life.shown() { return; }
         let (launcher, covered) = (self.launcher(), self.life.covered());
         let Some(l) = self.win.as_mut() else { return };

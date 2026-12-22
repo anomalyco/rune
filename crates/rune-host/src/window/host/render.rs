@@ -26,8 +26,6 @@ static FIRST_ENCODED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
     #[doc(hidden)] pub whole_why: Option<&'static str>,
     #[doc(hidden)] pub present_rect: Option<damage::RectList<[i32; 4]>>,
     #[doc(hidden)] pub capture: Option<crate::frame::capture::GpuCaptureBatch>,
-    #[doc(hidden)] pub encoded_present_frame_id: Option<crate::present::FrameId>,
-    #[doc(hidden)] pub pose_only: bool,
     #[doc(hidden)] pub ui_prepared: bool,
     #[doc(hidden)] pub unchanged_present_blit: bool,
 }
@@ -414,7 +412,7 @@ use self::quiet_blit::retained_ready_for_unchanged_blit;
         let fast_blitted = {
             let rt = host.app.rt();
             let gate = EmptyDamageBlitGate {
-                pose_only: prepared.pose_only,
+                pose_only: false,
                 ui_prepared: prepared.ui_prepared,
                 has_alpha: l.alpha.is_some() || hdr_view.is_some(),
                 synthetic_present: l.damage.synthetic_present,

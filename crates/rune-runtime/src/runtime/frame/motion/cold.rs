@@ -78,7 +78,6 @@ impl RuntimeCore {
         &mut self,
         mut animating: bool,
         hold_wake: Option<f64>,
-        chrome_hold_wake: Option<f64>,
     ) -> bool {
         self.motion.set_non_text_fill_animating(animating);
         if hooks::paint::step_retired_text(self, true) {
@@ -88,7 +87,7 @@ impl RuntimeCore {
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();
-        let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp);
@@ -191,10 +190,7 @@ impl RuntimeCore {
         waits: Option<f64>,
         animating: bool,
         reveals: bool,
-        told_scroll: bool,
-        chrome_projected: bool,
         hold_wake: Option<f64>,
-        chrome_hold_wake: Option<f64>,
         sources: &mut u16,
     ) {
         if let Some(at) = waits {
@@ -218,15 +214,10 @@ impl RuntimeCore {
         if let Some(at) = self.paint.icon_anim_wake() {
             self.wake_for_icon_anim(at);
         }
-        let chrome_hold_wake = if !told_scroll && !chrome_projected {
-            chrome_hold_wake
-        } else {
-            self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock))
-        };
         let phased_hold_wake = (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
             .then(|| self.scroll.wheel_phased_hover_hold_due(self.clock))
             .flatten();
-        let scroll_hold_wake = [hold_wake, phased_hold_wake, chrome_hold_wake]
+        let scroll_hold_wake = [hold_wake, phased_hold_wake]
             .into_iter()
             .flatten()
             .min_by(f64::total_cmp);

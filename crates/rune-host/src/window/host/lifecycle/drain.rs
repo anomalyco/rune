@@ -16,8 +16,6 @@ impl Host {
         crate::overlay::runtime_hooks::shell_presenters::drag_out_pump_x11();
         if self.poll_gpu_loss() { self.drain_terminal(event_loop, wake); return; }
         if wake && self.app.compositor_offscreen_pending() && self.app.rt().has_input_waiting() {
-            #[cfg(target_os = "macos")]
-            self.revoke_metal_pose_lease();
             self.run_immediate_dispatch(event_loop);
             if self.life.finished() || event_loop.exiting() || self.gpu_loss_failed() { return; }
         }
@@ -60,21 +58,6 @@ impl Host {
             && !self.app.rt().patch_pending()
             && (stale_before || !self.app.rt().needs_commit())
             && !self.app.compositor_animating();
-        // A pure worker-drain wake (e.g. from `ThreadedPresenter`'s observer while a Metal pose
-        // lease is active) carries no updates, no `AppHandle::wake()` (`only_updates()`), and no
-        // window requests; treat it as quiet so draining does not revoke the lease.
-        #[cfg(target_os = "macos")]
-        if self.has_active_metal_pose_lease()
-            && !changed
-            && !had_updates
-            && requests.only_updates()
-            && poll_only
-            && !self.app.rt().patch_pending()
-            && (stale_before || !self.app.rt().needs_commit())
-            && !self.app.compositor_animating()
-        {
-            quiet = true;
-        }
         self.clipboard.flush_core(self.app.rt_mut());
         // The next frame polls for the wake.
         if wake && !quiet { self.app.rt_mut().cancel_timer_frame(); }
@@ -87,17 +70,6 @@ impl Host {
         {
             quiet = !frame;
             self.clipboard.flush_core(self.app.rt_mut());
-        }
-        #[cfg(target_os = "macos")]
-        if !quiet
-            || changed
-            || !requests.only_updates()
-            || !poll_only
-            || self.app.rt().shell_request.is_some()
-            || self.app.rt().host.window_frame.is_some()
-            || self.app.rt().host.window_opacity.is_some()
-        {
-            self.revoke_metal_pose_lease();
         }
         if let Some(after) = requests.quit {
             self.quit_from(event_loop, after);
@@ -152,10 +124,6 @@ impl Host {
             },
             || self.win.as_ref().is_some_and(Win::minimized),
         );
-        #[cfg(target_os = "macos")]
-        if !matches!(work, WakeWork::Nothing) {
-            self.revoke_metal_pose_lease();
-        }
         let framed = match work {
             WakeWork::Nothing => false,
             WakeWork::HiddenFrame => {
@@ -202,9 +170,5 @@ impl Host {
         if !polled && !framed { self.app.rt_mut().schedule_pending_wakes(); }
         if !framed && !self.app.rt().needs_commit() { self.apply_post_frame_cold_trim(); }
         if offscreen.is_some() { self.app.compositor_offscreen_wake_finished(); }
-        #[cfg(target_os = "macos")]
-        if self.has_metal_pose_lease_or_undrained() && !self.life.finished() && self.win.is_some() {
-            self.drain_frame_presented();
-        }
     }
 }

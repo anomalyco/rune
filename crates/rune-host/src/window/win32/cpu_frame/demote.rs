@@ -17,7 +17,6 @@ impl Host {
     #[doc(hidden)] pub fn demote_to_cpu(&mut self) -> Result<(), String> {
         self.assert_no_live_frame_texture();
         self.release_live_gpu();
-        self.shutdown_retained_present();
         let (size, display, scale) = {
             let Some(w) = self.win.as_mut() else {
                 return Err("window already closed".into());

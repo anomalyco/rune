@@ -131,36 +131,6 @@ impl RuntimeCore {
         self.motion.arm_loop_wake(due, at);
     }
 
-    /// Earliest pending post-`PoseOnly` overlay scrollbar fade-out deadline (`hold_until > now`)
-    /// across all mounted `scroll_chrome` drivers (`None` when none are waiting).
-    #[doc(hidden)] pub fn earliest_chrome_hold_wake_at(&mut self, now: f64) -> Option<f64> {
-        let commit_gen = self.commit.commit_gen();
-        let kept = if self.tree.fresh_node_lists(commit_gen).is_none() {
-            Some(self.node_lists())
-        } else {
-            None
-        };
-        let lists = kept
-            .as_deref()
-            .or_else(|| self.tree.fresh_node_lists(commit_gen))?;
-        lists
-            .on_scroll_offset
-            .iter()
-            .filter_map(|&i| {
-                self.tree
-                    .nodes
-                    .get(i)?
-                    .cold
-                    .get()?
-                    .rare
-                    .get()?
-                    .scroll_chrome
-                    .as_ref()?
-                    .post_pose_hold_wake_at(now)
-            })
-            .min_by(f64::total_cmp)
-    }
-
     /// Arms or slides the dedicated scroll hover/nudge hold wake (`scroll_hold_wake`) without
     /// disturbing unrelated caret-blink, ambient-loop, or animated-image wakes.
     #[doc(hidden)] pub fn wake_for_scroll_hold(&mut self, due: Option<f64>) {
@@ -489,14 +459,13 @@ impl RuntimeCore {
             && !filled_text
             && !wrapped_text
             && shadow_landed.is_empty();
-        let chrome_hold_wake = self.earliest_chrome_hold_wake_at(self.now_clock().max(self.clock));
         if self.tree.has_cache && hooks::paint::has_node_caches(&self.paint) {
             self.invalidate_resident_cache_idle_cold();
         }
         if let idle_paint::IdleBuildSkip::Skipped { animating } =
             self.try_skip_idle_build(motion_clean_base && !out_animating, motion_clean_base && out_animating)
         {
-            return self.handle_idle_build_skip_wakes_cold(animating, hold_wake, chrome_hold_wake);
+            return self.handle_idle_build_skip_wakes_cold(animating, hold_wake);
         }
         let scroll_moved = scroll_anim || scroll_clamped || snap_moved || told_scroll || instant_scroll || observer_snaps || self.scroll.scrolls.values().any(|st| st.frame_scroll_motion);
         let pre_obs_dirty = scroll_moved
@@ -617,14 +586,10 @@ impl RuntimeCore {
             || (reveals && self.reveal_fps() > 0.0)
             || self.paint.icon_anim_wake().is_some()
             || hold_wake.is_some()
-            || chrome_hold_wake.is_some()
-            || told_scroll
-            || chrome_projected
             || (self.pointer.hover_held() && self.tracks_hand_scroll_hover())
         {
             self.finish_motion_wakes_cold(
-                waits, animating, reveals, told_scroll, chrome_projected,
-                hold_wake, chrome_hold_wake, &mut sources,
+                waits, animating, reveals, hold_wake, &mut sources,
             );
         }
         self.note_atlas_miss_recovery();
@@ -738,8 +703,7 @@ impl RuntimeCore {
         self.motion.set_live_latched(live_animating);
         let motion_anim = self.step_motion(app, 0.0, aspect_snaps, self.commit.commits == 0 || aspect_snaps);
         self.motion.set_live_latched(false);
-        let retained_anim = hooks::paint::has_presenter(&self.paint) && hooks::paint::step_retained_present_after_motion(self);
-        let extra = live_animating || live_size.layout_reads_moved || retained_anim;
+        let extra = live_animating || live_size.layout_reads_moved;
         self.motion
             .or_non_text_fill_animating(prev_non_text_fill || extra);
         if live_animating {

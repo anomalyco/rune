@@ -345,10 +345,7 @@ fn top_and_start_edge_scroll_bars_anchor_hit_test_and_skip_pose_chrome() {
     frames(&mut rt, 2);
     assert!(find_thumb(&rt, "scroll-bar").rect[0] > thumb.rect[0] + 10.0);
 
-    // Start-edge vertical bar anchors at x = 0 in LTR and opts out of PoseOnly vertical fast path.
-    let k = Kit::neutral(true);
-    let native_start = ScrollBarStyle::native(k.c.border_muted, k.c.border_strong).start_edge();
-    assert!(!native_start.is_certified_vertical_native());
+    // Start-edge vertical bar anchors at x = 0 in LTR.
 
     fn start_vert_view(_: &(), _: &mut rune::Cx<()>) -> El {
         let k = Kit::neutral(true);

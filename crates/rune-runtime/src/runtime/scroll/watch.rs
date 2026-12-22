@@ -129,25 +129,12 @@ impl RuntimeCore {
     /// extent moved, that is new, or whose handler/driver is; true when it called any.
     #[doc(hidden)] pub fn tell_scroll_offsets(&mut self, instant: bool) -> bool {
         let now = self.clock;
-        let mut expired_hold = false;
         let mut noted_tx = false;
         let mut calls: Vec<PendingTell> = Vec::new();
         let coast_id = match self.pointer.touch_scroll() {
             Some(super::touch::TouchScroll::Coasting { id, .. }) => Some(id),
             _ => None,
         };
-        let lazy_arm_vp = self.lazy_pose_arm_viewport();
-        let (wants_pose_arm, armed_root, captured_root) = self
-            .paint
-            .present
-            .as_deref()
-            .map_or((false, None, None), |b| {
-                (
-                    b.wants_lazy_pose_arm(),
-                    b.armed_pose_layer().map(|a| a.root_node),
-                    (b.contents.len() == 1).then(|| b.contents[0].root_node),
-                )
-            });
         let lists = self.node_lists();
         for &i in &lists.on_scroll_offset {
             let n = self.tree.node(i);
@@ -200,15 +187,10 @@ impl RuntimeCore {
                 }
             }
             if let Some(c) = chrome {
-                let pose_for_vp = armed_root == Some(n.id)
-                    || (wants_pose_arm
-                        && (lazy_arm_vp == Some(n.id) || captured_root == Some(n.id)));
                 let suppress_glide = by_hand
                     || wheel_active
                     || phased_for_vp
-                    || coast_id == Some(n.id)
-                    || pose_for_vp;
-                expired_hold |= c.poll_expired_pose_hold(now);
+                    || coast_id == Some(n.id);
                 for effect in step_chrome(&mut st.chrome_watch, at, c, by_hand) {
                     let Effect::Tell { at, scrolled } = effect;
                     // This driver follows the viewport directly, including when
@@ -251,7 +233,7 @@ impl RuntimeCore {
                 }
             }
         }
-        !calls.is_empty() || expired_hold
+        !calls.is_empty()
     }
 
     /// Invokes each viewport's `El::on_scroll_offset_state` / `El::on_scroll_offset_handler`

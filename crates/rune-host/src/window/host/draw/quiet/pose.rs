@@ -1,11 +1,9 @@
-//! Loop-only scratch recycling, `loop_step` entry points, and `PoseOnly` frame-path resolution
-//! shared by [`super`] (`Gate::QuietTimer`) and `WindowFrame`.
+//! Loop-only scratch recycling and `loop_step` entry points shared by [`super`]
+//! (`Gate::QuietTimer`) and `WindowFrame`.
 
 use crate::frame::clock::FrameClock;
 use crate::runtime::RuntimeCore;
 use crate::time::Instant;
-use crate::window::DriverBridge;
-use crate::window::host::WindowApp;
 
 thread_local! {
     static LOOP_PATCHED_SCRATCH: std::cell::RefCell<Vec<u32>> =
@@ -68,116 +66,4 @@ thread_local! {
     clock.frame_step(at, true);
     rt.frame.set_frame_target(at);
     Ok(dt)
-}
-
-/// Resolved frame-path decision produced by [`resolve_pose_frame_decision`] for
-/// `WindowFrame::gate`.
-#[doc(hidden)] pub struct ResolvedPoseDecision {
-    #[doc(hidden)] pub decision: crate::window::surface::FrameDecision,
-    #[doc(hidden)] pub app_wake_pending: bool,
-    #[doc(hidden)] pub pose_touch: crate::window::surface::TouchKind,
-    #[doc(hidden)] pub has_active_retained: bool,
-    #[doc(hidden)] pub runtime_pose: Result<(), crate::present::PoseRejectReason>,
-    #[doc(hidden)] pub pre_polled: bool,
-}
-
-/// Evaluates `FrameDecision` for a window frame, pre-polling a due non-mutating `poll` timer or
-/// pure `app_wake_pending` before disarming an armed `PoseOnly` retained layer while failing
-/// closed on `TouchKind::Other` and whenever `pre_poll_for_pose` reports `needs_full`.
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn resolve_pose_frame_decision(
-    app: &mut dyn WindowApp,
-    app_woken: &crate::window::WakeGate,
-    mut loop_gate: crate::window::surface::LoopGate,
-    touch: crate::window::surface::TouchKind,
-    compositor_draws_own: bool,
-    srgb_matches: bool,
-    virtual_clock: bool,
-) -> ResolvedPoseDecision {
-    let has_active_retained = app.rt().has_active_retained_layers();
-    if !has_active_retained {
-        let has_busy_retained = app.rt().has_busy_retained_layers();
-        let decision = crate::window::surface::decide_frame_path(
-            loop_gate,
-            crate::window::surface::PoseGate {
-                touch,
-                has_active_retained: false,
-                has_busy_retained,
-                runtime_allows_pose: false,
-                compositor_draws_own,
-                srgb_matches,
-            },
-        );
-        return ResolvedPoseDecision {
-            decision,
-            app_wake_pending: loop_gate.app_wake_pending,
-            pose_touch: touch,
-            has_active_retained: false,
-            runtime_pose: Err(crate::present::PoseRejectReason::NoArmedLayer),
-            pre_polled: false,
-        };
-    }
-    let host_clean_except_wake = !loop_gate.hidden
-        && !loop_gate.live_resize
-        && !loop_gate.tracing
-        && !loop_gate.window_frame_pending
-        && !loop_gate.frame_moving
-        && !loop_gate.compositor_animating
-        && !loop_gate.native_blocking
-        && !compositor_draws_own
-        && srgb_matches
-        && !virtual_clock;
-    let pose_touch = touch;
-    let touch_ok = matches!(
-        pose_touch,
-        crate::window::surface::TouchKind::Untouched | crate::window::surface::TouchKind::WheelOnly
-    );
-    let can_drain_app_wake = loop_gate.app_wake_pending && !app.has_updates();
-    let mut pre_polled = false;
-    let mut pre_poll_needs_full = false;
-    if host_clean_except_wake
-        && touch_ok
-        && (!loop_gate.app_wake_pending || can_drain_app_wake)
-        && app.rt().can_pre_poll_for_pose(can_drain_app_wake)
-    {
-        if can_drain_app_wake {
-            app_woken.clear();
-        }
-        let needs_full = app.driver(|rt, drv| rt.pre_poll_for_pose(drv));
-        pre_polled = true;
-        pre_poll_needs_full = needs_full;
-        if app.rt().host.window_frame.is_some() {
-            loop_gate.window_frame_pending = true;
-        }
-        if !needs_full && !app.has_updates() && !app_woken.is_pending() {
-            loop_gate.app_wake_pending = false;
-        } else if can_drain_app_wake {
-            loop_gate.app_wake_pending = true;
-        }
-    }
-    let has_busy_retained = app.rt().has_busy_retained_layers();
-    let runtime_pose = if pre_poll_needs_full {
-        Err(crate::present::PoseRejectReason::UnrelatedDirtyOrCommit)
-    } else {
-        app.rt().can_pose_only_frame()
-    };
-    let decision = crate::window::surface::decide_frame_path(
-        loop_gate,
-        crate::window::surface::PoseGate {
-            touch: pose_touch,
-            has_active_retained: true,
-            has_busy_retained,
-            runtime_allows_pose: runtime_pose.is_ok(),
-            compositor_draws_own,
-            srgb_matches,
-        },
-    );
-    ResolvedPoseDecision {
-        decision,
-        app_wake_pending: loop_gate.app_wake_pending,
-        pose_touch,
-        has_active_retained: true,
-        runtime_pose,
-        pre_polled,
-    }
 }

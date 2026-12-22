@@ -615,12 +615,8 @@ impl RuntimeCore {
         );
         self.motion.set_live_latched(live_animating);
         let mut animating = self.step_motion(app, dt, instant_scroll, commits0 == 0 || instant_scroll);
-        let mut extra_anim =
+        let extra_anim =
             live_animating || live_size.layout_reads_moved || self.host.keyboard_inset_animating();
-        if hooks::paint::has_presenter(&self.paint) {
-            let _motion = StageGuard::enter(FrameStage::Motion);
-            extra_anim |= hooks::paint::step_retained_present_after_motion(self);
-        }
         animating |= extra_anim;
         let prev_non_text_fill = self.motion.non_text_fill_animating() || extra_anim;
         self.frame.frame_direct_fill_candidate = false;

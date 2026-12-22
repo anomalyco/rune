@@ -398,7 +398,6 @@ impl Renderer {
             self.forget_instances();
             #[cfg(not(target_arch = "wasm32"))]
             self.clear_damage_loop_units();
-            self.disarm_pose();
         }
         wide_shrunk || compact_shrunk || flat_shadows_shrunk || fill_shrunk
     }

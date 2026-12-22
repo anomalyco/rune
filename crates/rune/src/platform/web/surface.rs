@@ -297,7 +297,6 @@ impl Running {
             self.last_presented = None;
             if let Some(side) = self.draw.gpu_mut() {
                 side.damage.reset();
-                side.renderer.disarm_pose();
                 let _ = gpu::unconfigure_surface(side);
             }
             self.reset_idle_surface();
@@ -342,8 +341,7 @@ impl Running {
                     side.config.width = kept.0;
                     side.config.height = kept.1;
                     side.damage.reset();
-                    side.renderer.disarm_pose();
-                    gpu::configure_surface(side);
+                        gpu::configure_surface(side);
                     self.last_presented = None;
                     reconfigured = true;
                 }
@@ -351,16 +349,14 @@ impl Running {
                     side.config.width = kept.0;
                     side.config.height = kept.1;
                     side.damage.reset();
-                    side.renderer.disarm_pose();
-                    gpu::on_covered_resized(side);
+                        gpu::on_covered_resized(side);
                     self.last_presented = None;
                     reconfigured = true;
                 }
                 web_math::WebResizeSurfaceAction::Keep => {
                     if scale_changed || current != prev_size {
                         side.damage.reset();
-                        side.renderer.disarm_pose();
-                        self.last_presented = None;
+                                self.last_presented = None;
                     }
                 }
             }
@@ -441,7 +437,6 @@ impl Running {
             && gpu::is_unconfigured(side)
         {
             side.damage.reset();
-            side.renderer.disarm_pose();
             gpu::configure_surface(side);
             self.frame_touch.mark_full();
             self.last_presented = None;
@@ -657,12 +652,10 @@ impl Running {
         }
         if let gpu::Draw::Gpu(side) = &mut self.draw {
             side.damage.reset();
-            side.renderer.disarm_pose();
             gpu::configure_surface(side);
         }
         self.frame_touch.mark_full();
         self.last_presented = None;
-        self.clear_retained_present_pending();
         (true, touch_was_untouched)
     }
 
@@ -698,7 +691,6 @@ impl Running {
             && !rt.text.families_behind()
             && !rt.text.full_faces_behind()
             && !rt.text.async_fallbacks_ready()
-            && !rt.has_busy_retained_layers()
             && !self.app.compositor_animating()
             && !self.in_canvas.wants_redraw()
             && !self.native_views.has_pending_focus_events()

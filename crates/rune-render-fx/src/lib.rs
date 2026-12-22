@@ -56,8 +56,6 @@ mod fx_trim_tests;
 mod fx_wgsl_gen_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod owned_residency_tests;
-#[cfg(test)]
-mod pose_tests;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod windfoil_warm_tests;
 
