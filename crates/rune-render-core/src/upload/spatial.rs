@@ -21,6 +21,12 @@ use crate::{
 /// permitted on a [`SpatialNode`] while keeping write-only `rect_opaque.wgsl` enabled.
 const MAX_OPAQUE_SPATIAL_COORD: f32 = 1_048_576.0;
 
+const _: () = {
+    assert!(MAX_SPATIAL_NODES == 256);
+};
+
+static EMPTY_SPATIAL_SLOT_GENS: [u32; MAX_SPATIAL_NODES] = [0; MAX_SPATIAL_NODES];
+
 const SPATIAL_FADE_PARENT_MASK: u32 = 0xFF00;
 
 /// [`SpatialNode::meta`] bits that disqualify write-only `rect_opaque.wgsl`.
@@ -65,9 +71,11 @@ fn slot_opaque_unsafe(node: &SpatialNode, meta: u32) -> bool {
 pub(crate) struct SpatialUploadState {
     nodes: [SpatialNode; MAX_SPATIAL_NODES],
     meta: [u32; MAX_SPATIAL_NODES],
+    slot_gen: [u32; MAX_SPATIAL_NODES],
     opaque_unsafe: [u64; 4],
     dirty: [u64; 4],
     active_len: usize,
+    spatial_gen: u64,
     all_meta_or: u32,
     any_opaque_unsafe: bool,
     any_non_identity: bool,
@@ -79,9 +87,11 @@ impl SpatialUploadState {
         Self {
             nodes: [SpatialNode::IDENTITY; MAX_SPATIAL_NODES],
             meta: [0; MAX_SPATIAL_NODES],
+            slot_gen: [1; MAX_SPATIAL_NODES],
             opaque_unsafe: [0; 4],
             dirty: [0; 4],
             active_len: 1,
+            spatial_gen: 0,
             all_meta_or: 0,
             any_opaque_unsafe: false,
             any_non_identity: false,
@@ -96,16 +106,22 @@ impl SpatialUploadState {
         let mut any_opaque_unsafe = false;
         let mut any_non_identity = false;
         let mut changed = false;
+        let mut gen_changed = false;
         for i in 1..span {
             let next = if i < new_len {
                 incoming[i]
             } else {
                 SpatialNode::IDENTITY
             };
-            if bytemuck::bytes_of(&self.nodes[i]) != bytemuck::bytes_of(&next) {
+            let bytes_changed = bytemuck::bytes_of(&self.nodes[i]) != bytemuck::bytes_of(&next);
+            if bytes_changed {
                 self.nodes[i] = next;
                 self.dirty[i >> 6] |= 1u64 << (i & 63);
                 changed = true;
+            }
+            if bytes_changed || i >= new_len {
+                self.slot_gen[i] = self.slot_gen[i].wrapping_add(1).max(1);
+                gen_changed = true;
             }
             let word = i >> 6;
             let bit = 1u64 << (i & 63);
@@ -124,6 +140,9 @@ impl SpatialUploadState {
                 self.meta[i] = 0;
                 self.opaque_unsafe[word] &= !bit;
             }
+        }
+        if gen_changed {
+            self.spatial_gen = self.spatial_gen.wrapping_add(1);
         }
         self.active_len = new_len;
         self.all_meta_or = all_meta_or;
@@ -210,12 +229,29 @@ impl Uploads {
 
     /// Returns the active prefix of the CPU [`SpatialNode`] shadow table (`nodes[0]` is always
     /// [`SpatialNode::IDENTITY`], and every slot `>= len()` is implicitly `IDENTITY`).
-    #[cfg_attr(not(any(feature = "uber-shaders", test)), allow(dead_code))]
     #[inline]
     pub(crate) fn active_spatial_nodes(&self) -> &[SpatialNode] {
         self.spatial
             .as_deref()
             .map_or(&[], |sp| &sp.nodes[..sp.active_len.min(MAX_SPATIAL_NODES)])
+    }
+
+    /// Returns monotonic per-slot generation counters (all `0` before the first spatial table
+    /// allocation; non-zero once allocated, bumped on raw-byte change or shrink truncation).
+    #[inline]
+    #[doc(hidden)]
+    pub fn spatial_slot_gens(&self) -> &[u32; MAX_SPATIAL_NODES] {
+        self.spatial
+            .as_deref()
+            .map_or(&EMPTY_SPATIAL_SLOT_GENS, |sp| &sp.slot_gen)
+    }
+
+    /// Returns the monotonic table generation bumped whenever at least one spatial slot's raw
+    /// bytes change or a previously live slot is truncated on shrink.
+    #[inline]
+    #[doc(hidden)]
+    pub fn spatial_gen(&self) -> u64 {
+        self.spatial.as_deref().map_or(0, |sp| sp.spatial_gen)
     }
 
     /// Returns `(opaque_unsafe, unfaded_unsafe, image_fast_unsafe)` summarizing whether any active
@@ -372,6 +408,28 @@ impl Renderer {
     #[doc(hidden)]
     pub fn has_non_identity_spatial_nodes(&self) -> bool {
         self.uploads.has_non_identity_spatial_nodes()
+    }
+
+    /// Returns the active prefix of the CPU [`SpatialNode`] shadow table (`nodes[0]` is always
+    /// [`SpatialNode::IDENTITY`], and every slot `>= len()` is implicitly `IDENTITY`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn active_spatial_nodes(&self) -> &[SpatialNode] {
+        self.uploads.active_spatial_nodes()
+    }
+
+    /// Returns monotonic per-slot generation counters for `Renderer::spatial_buf`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn spatial_slot_gens(&self) -> &[u32; MAX_SPATIAL_NODES] {
+        self.uploads.spatial_slot_gens()
+    }
+
+    /// Returns the monotonic table generation bumped whenever any spatial slot changes or shrinks.
+    #[inline]
+    #[doc(hidden)]
+    pub fn spatial_gen(&self) -> u64 {
+        self.uploads.spatial_gen()
     }
 
     /// Updates the per-frame `@group(0) @binding(7)` [`SpatialNode`] table (`256 × 48 B`).
@@ -683,5 +741,51 @@ mod tests {
         assert_eq!(collect(sp_mut), vec![(MAX_SPATIAL_NODES - 1)..MAX_SPATIAL_NODES]);
         assert!(!uploads.has_active_spatial_nodes());
         assert!(!uploads.has_non_identity_spatial_nodes());
+    }
+
+    #[test]
+    fn slot_gen_tracks_raw_bits_shrink_and_wrap_without_bumping_neighbors() {
+        let mut uploads = Uploads::default();
+        assert_eq!(uploads.spatial_gen(), 0);
+        assert_eq!(uploads.spatial_slot_gens(), &[0; MAX_SPATIAL_NODES]);
+
+        let mut sp = SpatialUploadState::new();
+        assert_eq!(sp.spatial_gen, 0);
+        assert_eq!(sp.slot_gen[1], 1);
+
+        let pos = SpatialNode { offset: [0.0, 0.0], ..SpatialNode::IDENTITY };
+        let neg = SpatialNode { offset: [-0.0, 0.0], ..SpatialNode::IDENTITY };
+        let nan_a = SpatialNode { offset: [f32::from_bits(0x7fc0_0001), 0.0], ..SpatialNode::IDENTITY };
+        let nan_b = SpatialNode { offset: [f32::from_bits(0x7fc0_0002), 0.0], ..SpatialNode::IDENTITY };
+
+        assert!(!sp.update(&[SpatialNode::IDENTITY, pos, SpatialNode::IDENTITY]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (1, 1, 0));
+
+        assert!(sp.update(&[SpatialNode::IDENTITY, neg, SpatialNode::IDENTITY]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (2, 1, 1));
+
+        assert!(sp.update(&[SpatialNode::IDENTITY, nan_a, SpatialNode::IDENTITY]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (3, 1, 2));
+        assert!(!sp.update(&[SpatialNode::IDENTITY, nan_a, SpatialNode::IDENTITY]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (3, 1, 2));
+        assert!(sp.update(&[SpatialNode::IDENTITY, nan_b, SpatialNode::IDENTITY]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (4, 1, 3));
+
+        // Shrinking past an already-IDENTITY slot still bumps its slot_gen without GPU dirty bytes.
+        let _ = collect(&mut sp);
+        assert!(!sp.update(&[SpatialNode::IDENTITY, nan_b]));
+        assert!(collect(&mut sp).is_empty());
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (4, 2, 4));
+
+        // Wraparound skips 0.
+        sp.slot_gen[1] = u32::MAX;
+        assert!(sp.update(&[]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (1, 2, 5));
+        assert!(!sp.update(&[]));
+        assert_eq!((sp.slot_gen[1], sp.slot_gen[2], sp.spatial_gen), (1, 2, 5));
+
+        uploads.spatial = Some(Box::new(sp));
+        assert_eq!(uploads.spatial_gen(), 5);
+        assert_eq!(uploads.spatial_slot_gens()[2], 2);
     }
 }

@@ -108,7 +108,7 @@ impl LayersPrepareFxExt for crate::Renderer {
             if self.surfaces.is_some() {
                 self.position_layer_surfaces(queue);
             }
-            self.sync_kept_layer_reuse(staging);
+            self.sync_kept_layer_reuse(instances, staging);
         }
         self.sync_resident_caches(atlas.resident_caches_mut());
         self.sync_resident_cache_tiles(atlas.resident_cache_tiles_mut());
