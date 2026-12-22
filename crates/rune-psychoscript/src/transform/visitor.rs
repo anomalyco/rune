@@ -18,8 +18,8 @@ use oxc_span::GetSpan;
 use oxc_syntax::scope::ScopeFlags;
 
 use super::text::{
-    collect_binding_names, export_name_str, js_string_literal, needs_asi_semicolon, prop_access,
-    str_lit,
+    collect_binding_names, export_name_str, needs_asi_semicolon, prop_access, str_lit,
+    write_js_string_literal,
 };
 use super::{Collector, esm_member, jsx};
 
@@ -62,7 +62,7 @@ impl<'a> Visit<'a> for Collector<'_> {
         if guard_asi {
             let end = it.span().end as usize;
             if needs_asi_semicolon(self.source, end) {
-                self.insert(end, ";".to_owned());
+                self.insert_semicolon(end);
             }
         }
     }
@@ -261,9 +261,13 @@ impl<'a> Visit<'a> for Collector<'_> {
         if it.import_kind == ImportOrExportKind::Type {
             return self.erase_stmt(it.span);
         }
-        let lit = js_string_literal(&str_lit(&it.source));
+        let src = str_lit(&it.source);
         let Some(specs) = it.specifiers.as_deref().filter(|s| !s.is_empty()) else {
-            return self.replace_span(it.span, ["require(", lit.as_str(), ");"].concat());
+            return self.replace_span_with(it.span, |out| {
+                out.push_str("require(");
+                write_js_string_literal(&src, out);
+                out.push_str(");");
+            });
         };
         let (mut def, mut ns, mut named) = (None, None, Vec::with_capacity(specs.len()));
         for s in specs {
@@ -285,27 +289,35 @@ impl<'a> Visit<'a> for Collector<'_> {
         if def.is_none() && ns.is_none() && named.is_empty() {
             return self.erase_stmt(it.span);
         }
-        let code = if def.is_none()
+        if def.is_none()
             && named.is_empty()
             && let Some(ns) = ns
         {
-            ["const ", ns, " = require(", lit.as_str(), ");"].concat()
+            self.replace_span_with(it.span, |out| {
+                out.push_str("const ");
+                out.push_str(ns);
+                out.push_str(" = require(");
+                write_js_string_literal(&src, out);
+                out.push_str(");");
+            });
         } else {
             let tmp = self.fresh_mod();
-            let mut out = format!("const {tmp} = require({lit})");
-            if let Some(d) = def {
-                write!(out, ", {d} = {}", esm_member(&tmp, "default")).ok();
-            }
-            if let Some(n) = ns {
-                write!(out, ", {n} = {tmp}").ok();
-            }
-            for (imp, loc) in named {
-                write!(out, ", {loc} = {}", esm_member(&tmp, &imp)).ok();
-            }
-            out.push(';');
-            out
-        };
-        self.replace_span(it.span, code);
+            self.replace_span_with(it.span, |out| {
+                write!(out, "const {tmp} = require(").ok();
+                write_js_string_literal(&src, out);
+                out.push(')');
+                if let Some(d) = def {
+                    write!(out, ", {d} = {}", esm_member(&tmp, "default")).ok();
+                }
+                if let Some(n) = ns {
+                    write!(out, ", {n} = {tmp}").ok();
+                }
+                for (imp, loc) in named {
+                    write!(out, ", {loc} = {}", esm_member(&tmp, &imp)).ok();
+                }
+                out.push(';');
+            });
+        }
     }
 
     fn visit_export_declaration(&mut self, it: &ExportDeclaration<'a>) {
@@ -322,11 +334,12 @@ impl<'a> Visit<'a> for Collector<'_> {
                     .iter()
                     .for_each(|d| collect_binding_names(&d.id, &mut names));
                 if !names.is_empty() {
-                    let mut suffix = String::from("; exports.__esModule = true;");
-                    for n in names {
-                        write!(suffix, " exports.{n} = {n};").ok();
-                    }
-                    self.insert(it.span.end as usize, suffix);
+                    self.insert_with(it.span.end as usize, |out| {
+                        out.push_str("; exports.__esModule = true;");
+                        for n in names {
+                            write!(out, " exports.{n} = {n};").ok();
+                        }
+                    });
                 }
             }
             Declaration::FunctionDeclaration(f) => {
@@ -388,18 +401,25 @@ impl<'a> Visit<'a> for Collector<'_> {
         if it.export_kind == ImportOrExportKind::Type {
             return self.erase_stmt(it.span);
         }
-        let lit = js_string_literal(&str_lit(&it.source));
+        let src = str_lit(&it.source);
         let t = self.fresh_mod();
-        let code = if let Some(exp) = &it.exported {
-            format!(
-                "const {t} = require({lit}); exports.__esModule = true; exports{} = {t};",
-                prop_access(&export_name_str(exp))
-            )
-        } else {
-            format!(
-                "const {t} = require({lit}); exports.__esModule = true; if ({t} && (typeof {t} === \"object\" || typeof {t} === \"function\")) {{ for (const __k of Object.keys({t})) {{ if (__k !== \"default\" && __k !== \"__esModule\") exports[__k] = {t}[__k]; }} }}"
-            )
-        };
-        self.replace_span(it.span, code);
+        self.replace_span_with(it.span, |out| {
+            write!(out, "const {t} = require(").ok();
+            write_js_string_literal(&src, out);
+            if let Some(exp) = &it.exported {
+                write!(
+                    out,
+                    "); exports.__esModule = true; exports{} = {t};",
+                    prop_access(&export_name_str(exp))
+                )
+                .ok();
+            } else {
+                write!(
+                    out,
+                    "); exports.__esModule = true; if ({t} && (typeof {t} === \"object\" || typeof {t} === \"function\")) {{ for (const __k of Object.keys({t})) {{ if (__k !== \"default\" && __k !== \"__esModule\") exports[__k] = {t}[__k]; }} }}"
+                )
+                .ok();
+            }
+        });
     }
 }
