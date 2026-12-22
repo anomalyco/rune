@@ -561,6 +561,7 @@ impl WindowedBlocks {
         r.next_task.set(blk.task_at);
         r.current_top_block.set(i);
         r.current_block_key.replace(Rc::clone(&blk.key));
+        r.block_tables.set(0);
         r.doc_id = self.doc_id;
         r.fence_doc = self.fence_doc;
         // Expose `verified_stream` only when this snapshot (its `map` and `sources`) came from the
@@ -629,6 +630,7 @@ impl WindowedBlocks {
                     r.next_source.set(blk.src_at);
                     r.next_diff.set(blk.diff_at);
                     r.next_task.set(blk.task_at);
+                    r.block_tables.set(0);
                     let mut sub_qpc = plain::QuotePlainCache::default();
                     let child_el = r.unmemoised_block(b, pb, map, &dirs, &mut sub_qpc, true);
                     finish_windowed_block_el(child_el, dir, prose_width, r.s.prose_center, top)

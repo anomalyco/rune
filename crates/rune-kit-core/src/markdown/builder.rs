@@ -77,6 +77,12 @@ impl Markdown {
             code_wrap: None,
             code_wrap_key: None,
             quote_frame: None,
+            table_frame: None,
+            table_header_cell: None,
+            table_frame_key: None,
+            table_collapsed: None,
+            table_column_hidden: None,
+            table_state_key: None,
             link_favicon: None,
             link_pill: None,
             emoji: None,
@@ -320,6 +326,23 @@ impl Markdown {
         /// `block_index` counts both code and Mermaid blocks, matching [`CodeFrame::index`]) and
         /// returns whether that block wraps long lines (overriding [`Self::wrap_code`]).
         [rc] code_wrap(f: impl Fn(usize, &str) -> bool + 'static) => code_wrap;
+        /// Draws `f(card, frame)` in place of each GFM table. When the table is collapsed via
+        /// [`Self::table_collapsed`], `card` is an empty full-width column placeholder. Under
+        /// [`MarkdownStyle::prose_center`], the returned element keeps the table's centred card
+        /// width (or [`MarkdownStyle::prose_width`] when collapsed).
+        [rc] table_frame(f: impl Fn(El, &TableFrame<'_>) -> El + 'static) => table_frame;
+        /// Wraps each rendered GFM table header cell with `f(cell, info)` so an app can attach
+        /// per-column controls (such as a hover hide button). Keyed by [`Self::table_frame_key`].
+        [rc] table_header_cell(f: impl Fn(El, &TableHeaderCell<'_>) -> El + 'static) => table_header_cell;
+        /// Cache key for [`Self::table_frame`] and [`Self::table_header_cell`].
+        [hash_key] table_frame_key(key: impl Hash) => table_frame_key;
+        /// Returns whether the table identified by `(block_key, sub_index)` is collapsed.
+        [rc] table_collapsed(f: impl Fn(&str, usize) -> bool + 'static) => table_collapsed;
+        /// Returns whether column `col` (original 0-based index) of `(block_key, sub_index)` is
+        /// hidden. If every column would be hidden, column `0` stays visible.
+        [rc] table_column_hidden(f: impl Fn(&str, usize, usize) -> bool + 'static) => table_column_hidden;
+        /// Cache key for [`Self::table_collapsed`] and [`Self::table_column_hidden`].
+        [hash_key] table_state_key(key: impl Hash) => table_state_key;
         /// Draws `f(quote, frame)` in place of each block quote, so an app can put its own controls
         /// on it (a button that copies the whole quote). Quotes inside a quote come here too.
         ///
@@ -434,6 +457,12 @@ impl Markdown {
             code_wrap,
             code_wrap_key,
             quote_frame,
+            table_frame,
+            table_header_cell,
+            table_frame_key,
+            table_collapsed,
+            table_column_hidden,
+            table_state_key,
             link_favicon,
             link_pill,
             emoji,
@@ -494,6 +523,12 @@ impl Markdown {
             code_wrap: code_wrap.clone(),
             code_wrap_key: *code_wrap_key,
             quote_frame: quote_frame.clone(),
+            table_frame: table_frame.clone(),
+            table_header_cell: table_header_cell.clone(),
+            table_frame_key: *table_frame_key,
+            table_collapsed: table_collapsed.clone(),
+            table_column_hidden: table_column_hidden.clone(),
+            table_state_key: *table_state_key,
             link_favicon: link_favicon.clone(),
             link_pill: link_pill.clone(),
             emoji: emoji.clone(),

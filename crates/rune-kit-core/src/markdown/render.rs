@@ -101,6 +101,12 @@ pub(super) struct Renderer<'a> {
     pub(super) verified_stream: Option<VerifiedStream>,
     /// `Markdown::code_frame`, `Markdown::code_wrap` and `Markdown::wrap_code`, resolved once.
     pub(super) code_frame: Option<CodeWire>,
+    /// Next table ordinal inside the current top-level block (reset on each top-level block).
+    pub(super) block_tables: Cell<usize>,
+    /// Optional table frame, header-cell, collapse, and column-hiding hooks resolved once.
+    pub(super) table_wire: Option<super::frames::TableWire>,
+    /// Metadata for the table currently being built when `table_wire` is active.
+    pub(super) active_table: RefCell<Option<Rc<table::ActiveTable>>>,
     /// `Markdown::trailing_on_last_line`, taken once when rendering the top-level document.
     pub(super) trailing_last_line: RefCell<Option<(f32, El)>>,
     /// Where the blocks being drawn sit: list depth and a quote's text colour.
@@ -424,6 +430,9 @@ pub(super) fn test_renderer<'a>(
         fence_doc: None,
         verified_stream: None,
         code_frame: None,
+        block_tables: Cell::new(0),
+        table_wire: None,
+        active_table: RefCell::new(None),
         trailing_last_line: RefCell::new(None),
         flow: Cell::default(),
         settled_greedy_tail: false,

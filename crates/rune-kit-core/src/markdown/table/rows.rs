@@ -30,10 +30,11 @@ impl Rows<'_> {
         renderer.memoized_table_row(
             true,
             || {
+                let wire_extra = renderer.table_header_digest_extra()?;
                 let extra = if card {
-                    hash_of((1u8, clip, radius.to_bits(), live))
+                    hash_of((1u8, clip, radius.to_bits(), live, wire_extra))
                 } else {
-                    hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live))
+                    hash_of((3u8, clip, radius.to_bits(), bottom.to_bits(), live, wire_extra))
                 };
                 renderer.settled_table_row_digest(
                     &t.head,

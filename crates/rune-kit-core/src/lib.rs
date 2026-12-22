@@ -215,7 +215,7 @@ pub use markdown::{
     Case, CodeFrame, DiagramFrame, DiagramPaint, DiffFrame, FenceContext, Highlight, ImageFrame,
     InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineMathContext,
     InlineTextCtx, InputEdit, InputTransform, Markdown, MarkdownRenderers, MarkdownStyle,
-    MissingImage, QuoteFrame, TableShrink, TaskActiveMark, TextLink,
+    MissingImage, QuoteFrame, TableFrame, TableHeaderCell, TableShrink, TaskActiveMark, TextLink,
 };
 #[cfg(feature = "media-viewer")]
 pub use media_viewer::{

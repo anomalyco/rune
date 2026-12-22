@@ -416,6 +416,12 @@ impl Renderer<'_> {
             summary.content_digest,
         )
             .hash(&mut h);
+        if summary.meta_flags & CHUNK_TABLE != 0
+            && let Some(w) = &self.table_wire
+        {
+            if w.any_unkeyed() { return None; }
+            w.keys().hash(&mut h);
+        }
         if self.block_reads_text_width(summary.flags, summary.meta_flags & CHUNK_TABLE != 0) {
             self.s.text_width.map(f32_bits).hash(&mut h);
         }

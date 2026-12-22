@@ -194,6 +194,10 @@ impl Renderer<'_> {
                 }
             }
         }
+        if has_table && let Some(w) = &self.table_wire {
+            if w.any_unkeyed() { return false; }
+            w.keys().hash(h);
+        }
         if self.block_reads_text_width(flags, has_table) {
             self.s.text_width.map(f32_bits).hash(h);
         }
@@ -276,6 +280,10 @@ impl Renderer<'_> {
                     }
                     (Block::Table(t), _) => {
                         if t.open && self.streaming { return false; }
+                        if let Some(w) = &self.table_wire {
+                            if w.any_unkeyed() { return false; }
+                            w.keys().hash(h);
+                        }
                         reads_text_width = true;
                         (10u8, t.open, t.align.len(), t.head.len(), t.rows.len()).hash(h);
                         for a in &t.align { hash_align(*a, h); }
@@ -315,6 +323,11 @@ impl Renderer<'_> {
         &self, item: &[Block], pre: Option<&PreItem>, imap: &[BlockMap],
         (src_at, src_n): (usize, usize), (task_at, task_n): (usize, usize),
     ) -> Option<(u64, u64)> {
+        if self.table_wire.is_some()
+            && pre.map_or_else(|| item.iter().any(super::has_table), PreItem::has_table)
+        {
+            return None;
+        }
         self.settled_common_digest(
             |h| (2u8, self.base_hash()).hash(h),
             |h| match pre.filter(|p| self.can_use_pre(p.flags, p.links())) {
