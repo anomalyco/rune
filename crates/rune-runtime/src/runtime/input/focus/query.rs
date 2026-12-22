@@ -9,8 +9,8 @@ use super::*;
 /// child of a non-dialog/non-listbox wrapper). Dialog (`"dialog"`, `"alertdialog"`) and select
 /// listbox (`"listbox"`) modals are never classified as menus even if they contain a `"menu"`
 /// child, and a separate nested modal child never reclassifies its enclosing modal.
-#[doc(hidden)] pub fn is_menu_modal_node(tree: &types::TreeState, i: usize) -> bool {
-    let Some(node) = tree.get_node(i) else { return false };
+#[doc(hidden)] pub fn is_menu_modal_node(nodes: &[Node], i: usize) -> bool {
+    let Some(node) = nodes.get(i) else { return false };
     let role = node.role();
     if role == "menu" {
         return true;
@@ -18,15 +18,24 @@ use super::*;
     if matches!(role, "dialog" | "alertdialog" | "listbox") {
         return false;
     }
-    (i.saturating_add(1)..tree.live_len())
-        .take_while(|&j| tree.contains_descendant(i, j))
+    (i.saturating_add(1)..nodes.len())
+        .take_while(|&j| node_in_subtree(nodes, j, i))
         .any(|j| {
-            tree.parent_of(j) == Some(i)
-                && tree.node(j).role() == "menu"
-                && !tree.node(j).handlers.get().is_some_and(|h| h.modal.is_some())
+            nodes[j].parent() == Some(i)
+                && nodes[j].role() == "menu"
+                && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some())
         })
 }
 
+fn is_menu_modal_node_in(nodes: &[Node], i: usize) -> bool {
+    let Some(node) = nodes.get(i) else { return false };
+    let role = node.role();
+    if role == "menu" { return true; }
+    if matches!(role, "dialog" | "alertdialog" | "listbox") { return false; }
+    (i.saturating_add(1)..nodes.len())
+        .take_while(|&j| nodes[j].parent().is_some_and(|p| p >= i))
+        .any(|j| nodes[j].parent() == Some(i) && nodes[j].role() == "menu" && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some()))
+}
 /// Per host container, the last (topmost) mounted modal wins; returns `(host, modal)` pairs
 /// ordered outermost-first (ascending DFS pre-order index) so enclosing whole-window or outer-host
 /// modals take precedence over nested or occluded hosts.
@@ -178,11 +187,11 @@ pub(crate) fn is_modal_exempt_surface(n: &Node) -> bool {
     is_exiting: &impl Fn(usize) -> bool,
     is_unmounted: &impl Fn(usize) -> bool,
 ) -> Option<Box<[bool]>> {
-    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_node(nodes, l.index)) {
+    if all.len() < 2 || !layers.iter().any(|l| is_menu_modal_node_in(nodes, l.index)) {
         return None;
     }
     let non_menu: Vec<(usize, Option<usize>)> =
-        all.iter().copied().filter(|&(m, _)| !is_menu_modal_node(nodes, m)).collect();
+        all.iter().copied().filter(|&(m, _)| !is_menu_modal_node_in(nodes, m)).collect();
     if non_menu.is_empty() {
         return None;
     }
