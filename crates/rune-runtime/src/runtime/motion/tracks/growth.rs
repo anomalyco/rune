@@ -507,8 +507,8 @@ impl RuntimeCore {
                     let (cur_d, nested_moving, nested_growing) = if has_other_stacks
                         && let Some(ri) = self.tree.slot_of_id(*id)
                     {
-                        crate::runtime::commit::apply::compute_nested_growth_deficit(
-                            &self.tree.nodes,
+                        crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+                            &self.tree,
                             self.commit.memo.present_len,
                             self.tree.geom(&self.commit.layout),
                             &self.commit.virtuals,

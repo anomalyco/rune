@@ -426,10 +426,10 @@ impl RuntimeCore {
                 self.schedule_wakes([after]);
             }
             self.motion.set_anim_sources(0);
-            self.motion.record_rewind_unchanged(
+            self.motion.record_rewind_unchanged_tree(
                 self.clock,
                 self.viewport,
-                &self.tree.nodes,
+                &self.tree,
                 &self.paint,
             );
             let mut next_stamp = cur;
@@ -450,10 +450,10 @@ impl RuntimeCore {
             }
             hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.live_len());
             self.motion.set_anim_sources(0);
-            self.motion.record_rewind_unchanged(
+            self.motion.record_rewind_unchanged_tree(
                 self.clock,
                 self.viewport,
-                &self.tree.nodes,
+                &self.tree,
                 &self.paint,
             );
             hooks::paint::record_pixels_build_skip(&mut self.paint);
@@ -473,10 +473,10 @@ impl RuntimeCore {
         }
         hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.live_len());
         self.motion.set_anim_sources(0);
-        self.motion.record_rewind_unchanged(
+        self.motion.record_rewind_unchanged_tree(
             self.clock,
             self.viewport,
-            &self.tree.nodes,
+            &self.tree,
             &self.paint,
         );
         hooks::paint::record_quiet_idle_skip(&mut self.paint);
@@ -510,10 +510,10 @@ impl RuntimeCore {
             self.schedule_wakes([after]);
         }
         self.motion.set_anim_sources(0);
-        self.motion.record_rewind_unchanged(
+        self.motion.record_rewind_unchanged_tree(
             self.clock,
             self.viewport,
-            &self.tree.nodes,
+            &self.tree,
             &self.paint,
         );
         let next_stamp = self.compute_idle_paint_stamp_with_scroll_mix(Some(cur.scroll_mix));
@@ -565,10 +565,10 @@ impl RuntimeCore {
         hooks::paint::bump_paint_and_invalidate_upload_prefix(&mut self.paint);
         hooks::paint::record_idle_skip_hits(&mut self.paint, self.tree.live_len());
         self.motion.set_anim_sources(0);
-        self.motion.record_rewind_unchanged(
+        self.motion.record_rewind_unchanged_tree(
             self.clock,
             self.viewport,
-            &self.tree.nodes,
+            &self.tree,
             &self.paint,
         );
         let next_eligible = !self.text.atlas.missed_this_frame()

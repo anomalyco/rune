@@ -4,7 +4,7 @@
 use crate::render::Kind;
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
-use crate::runtime::anchor::boundary_index_live;
+use crate::runtime::anchor::{anchor_index_live_in_tree, boundary_index_live_tree};
 use crate::runtime::key_index::KeyIndex;
 
 use super::*;
@@ -67,13 +67,13 @@ fn has_anchored_overlay_targeting(
     for (ov, m) in tree.walk_nodes() {
         let Some(cold) = m.cold.get() else { continue };
         if let Some(a) = cold.above.as_ref()
-            && anchor_index_live_in(&tree.nodes, key_index, ov, a, exiting)
+            && anchor_index_live_in_tree(tree, key_index, ov, a, exiting)
                 .is_some_and(|t| range.contains(&t))
         {
             return true;
         }
         if cold.above_boundary.is_some()
-            && boundary_index_live(&tree.nodes, key_index, ov, exiting)
+            && boundary_index_live_tree(tree, key_index, ov, exiting)
                 .is_some_and(|t| range.contains(&t))
         {
             return true;

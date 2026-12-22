@@ -111,7 +111,7 @@ impl<S: 'static> Runtime<S> {
     #[inline(always)]
     #[doc(hidden)] pub fn record_rewind(&mut self) {
         let c = self.core();
-        c.motion.record_rewind(c.clock, c.viewport, &c.tree.nodes, &c.paint);
+        c.motion.record_rewind_tree(c.clock, c.viewport, &c.tree, &c.paint);
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

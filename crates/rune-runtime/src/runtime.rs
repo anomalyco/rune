@@ -158,7 +158,7 @@ use virtual_list::items_stub as virtual_items;
 #[doc(hidden)] pub mod window_requests;
 #[doc(hidden)] pub mod zoom;
 
-#[doc(hidden)] pub use commit::inline::is_elided_inline_child;
+#[doc(hidden)] pub use commit::inline::{is_elided_inline_child, is_elided_inline_child_tree};
 #[doc(hidden)] pub use commit::memo_reuse;
 #[doc(hidden)] pub use commit::path as element_path;
 #[doc(hidden)] pub use commit::text_layout::{Elision, caret_index, text_width};

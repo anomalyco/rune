@@ -298,7 +298,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                     .get()
                     .and_then(|c| c.rare.get())
                     .is_some_and(|r| r.retired_size_frac != 0 || r.portal.is_some())
-                || crate::runtime::commit::inline::is_elided_inline_child(&tree.nodes, geom, j)
+                || crate::runtime::commit::inline::is_elided_inline_child_tree(tree, geom, j)
                 || n.text_spec().is_some_and(|sp| {
                     sp.paint_bleed_pt() != 0.0 || !sp.cold.line_layouts.is_empty()
                 })
@@ -504,7 +504,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             .iter()
             .find_map(|c| {
                 (c.list_idx() == parent)
-                    .then(|| c.unpinned_offscreen_run_at(&self.tree.nodes, i))
+                    .then(|| c.unpinned_offscreen_run_at_tree(&self.tree, i))
                     .flatten()
             })?;
         if run_start != i || run_end <= run_start + 1 || run_end > n_nodes {

@@ -118,10 +118,9 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
                     self.suppress_unresolved_anchor_cold(i, parent_cold, *pinh, *pcold_buf);
                     return false;
                 }
-            } else if let Some(j) = anchor_index_live_in(
-                &self.tree.nodes,
-                self.tree
-                    .key_index_for(&self.tree.nodes, self.commit.commit_gen()),
+            } else if let Some(j) = crate::runtime::anchor::anchor_index_live_in_tree(
+                &self.tree,
+                self.key_index(),
                 i,
                 a,
                 |idx| self.subtree_exiting(idx),
@@ -192,9 +191,9 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
     ) -> Option<pose::FlightDest> {
         let mut pc = pcold_buf.unwrap_or_else(|| *self.paint.inh_cold_of(pinh));
         let root_dy = self.root_y_offset();
-        let target_y = self.commit.flight_target_y(&self.tree.nodes, self.tree.geom(&self.commit.layout), i);
-        let dest = self.motion.flight_inh(
-            &self.tree.nodes,
+        let target_y = self.commit.flight_target_y_tree(&self.tree, self.tree.geom(&self.commit.layout), i);
+        let dest = self.motion.flight_inh_tree(
+            &self.tree,
             &mut self.paint,
             &self.scene,
             self.commit.commit_gen(),
@@ -470,7 +469,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             .has_above
             .then(|| {
                 self.tree
-                    .key_index_for(&self.tree.nodes, self.commit.commit_gen())
+                    .key_index_at(self.commit.commit_gen())
             })
             .flatten();
         self.paint.note_marquee(

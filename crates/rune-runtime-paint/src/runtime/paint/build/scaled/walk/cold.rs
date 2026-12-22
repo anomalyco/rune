@@ -270,8 +270,8 @@ pub(super) fn apply_isolated_anchored_overlay_cold(
         *pcold_buf = Some(pc);
         return true;
     }
-    let Some(j) = anchor_index_live_in(
-        &core.tree.nodes, core.tree.key_index_for(&core.tree.nodes, core.commit.commit_gen()),
+    let Some(j) = crate::runtime::anchor::anchor_index_live_in_tree(
+        &core.tree, core.key_index(),
         i, a, |idx| core.subtree_exiting(idx),
     ) else {
         return apply_exiting_anchor(core, (i, node_id, mode), p, pinh, pcold_buf)
@@ -336,10 +336,10 @@ pub(super) fn apply_isolated_flight_inh_cold(
     let mut pc = pcold_buf.unwrap_or_else(|| *core.paint.inh_cold_of(pinh));
     let (root_dy, target_y) = (
         core.root_y_offset(),
-        core.commit.flight_target_y(&core.tree.nodes, core.tree.geom(&core.commit.layout), ctx.i),
+        core.commit.flight_target_y_tree(&core.tree, core.tree.geom(&core.commit.layout), ctx.i),
     );
-    let dest = core.motion.flight_inh(
-        &core.tree.nodes, &mut core.paint, &core.scene, core.commit.commit_gen(), &core.scroll,
+    let dest = core.motion.flight_inh_tree(
+        &core.tree, &mut core.paint, &core.scene, core.commit.commit_gen(), &core.scroll,
         ctx.node_id, ctx.node_parent, ctx.lifted, ctx.presented_y, target_y, root_dy, ctx.s,
         ctx.target_scale, core.viewport, false, pinh, pinh_clips, &mut pc,
     );

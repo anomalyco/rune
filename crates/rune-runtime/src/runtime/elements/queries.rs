@@ -419,7 +419,7 @@ impl RuntimeCore {
     /// read, so nothing re-runs when the rect moves.
     #[doc(hidden)] pub fn window_layout_now(&self, key: &str) -> Option<[f32; 4]> {
         if key.is_empty() { return None; }
-        self.layout_of(&self.tree.nodes, None, &crate::runtime::layout_read::window_key(key))
+        self.layout_of_tree(None, &crate::runtime::layout_read::window_key(key))
     }
 
     fn live_virtual_with_scroll_offset(&self, key: &str) -> Option<(&crate::el::virtual_list::VirtualList, f64)> {

@@ -357,7 +357,7 @@ impl PaintIsolatedNodesWith for RuntimeCore {
             }
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if n.hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
+            if n.hidden() || pinh.anchor_hidden() || crate::runtime::commit::inline::is_elided_inline_child_tree(&self.tree, self.tree.geom(&self.commit.layout), i) {
                 pos = cold::skip_hidden_isolated_node_cold(self, pass, is_sub_root.then_some(subtree_key), (i, pos, has_children), pinh)?;
                 continue;
             }

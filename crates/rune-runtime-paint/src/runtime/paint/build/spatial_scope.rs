@@ -135,8 +135,8 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let has_band = crate::runtime::scroll::edge::sticky_band_for(&self.scroll.sticky_bands, pr).is_some();
         let is_virtual_sticky_section = !self.commit.virtuals.is_empty()
             && sticky_y.is_some_and(|(edge, ..)| {
-                crate::runtime::scroll::sticky::virtual_stack::virtual_sticky_section(
-                    &self.tree.nodes,
+                crate::runtime::scroll::sticky::virtual_stack::virtual_sticky_section_tree(
+                    &self.tree,
                     &self.commit.virtuals,
                     i,
                     pr,
@@ -741,17 +741,17 @@ fn try_commit_spatial_rigid_scroll(
 #[inline(never)]
 fn scrollport_blocked_by_above(rt: &RuntimeCore, vp_idx: usize) -> bool {
     let tree = &rt.tree;
-    let key_index = tree.key_index_for(&tree.nodes, rt.commit.commit_gen());
+    let key_index = tree.key_index_at(rt.commit.commit_gen());
     let exiting = |idx: usize| rt.subtree_exiting(idx);
     let hits = |dep: usize| dep != vp_idx && tree.contains_descendant(vp_idx, dep);
     let blocks = |ov: usize| {
         let Some(a) = tree.node(ov).above.as_ref() else { return false; };
         if hits(ov) { return true; }
-        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in(&tree.nodes, key_index, ov, a, &exiting).is_some_and(hits) {
+        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in_tree(tree, key_index, ov, a, &exiting).is_some_and(hits) {
             return true;
         }
         tree.node(ov).above_boundary.is_some()
-            && crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, ov, &exiting).is_some_and(hits)
+            && crate::runtime::anchor::boundary_index_live_tree(tree, key_index, ov, &exiting).is_some_and(hits)
     };
     if let Some(ix) = tree.fresh_input_indices() {
         if ix.above_overlays.iter().any(|&ov| blocks(ov)) { return true; }

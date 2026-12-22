@@ -664,8 +664,8 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
 
     fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {
         let hit = |k: usize| skip != Some(k) && self.node_mirror_id_key(k, self.tree.node(k)) == Some(key);
-        if let Some(ix) = self.key_index_for(&self.tree.nodes) {
-            ix.keyed(&self.tree.nodes, key).any(hit)
+        if let Some(ix) = self.key_index() {
+            ix.keyed_tree(&self.tree, key).any(hit)
         } else if self.tree.topo_is_synced() {
             self.tree.walk_present().chain(self.tree.exiting_slots()).any(hit)
         } else {

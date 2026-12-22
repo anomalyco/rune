@@ -21,7 +21,7 @@ mod target;
 #[doc(hidden)] pub use index::StickyIndex;
 #[doc(hidden)] pub use keeps::{Hold, Keep, Reveal, keep_y};
 #[doc(hidden)]
-pub use target::target_shift;
+pub use target::{target_shift, target_shift_tree};
 use target::{sticky_horizontal_axis_tree, sticky_vertical_axis_tree};
 use virtual_stack::{virtual_sticky_section_tree, virtual_sticky_stack_inset_tree};
 
@@ -173,6 +173,48 @@ fn resolve_horizontal_edge_of(n: &Node, parent: Option<&Node>, edge: StickyEdge)
     t[1] += dy;
     t[3] += dy;
     t
+}
+
+/// `TreeState` counterpart of [`anchored_target`].
+#[doc(hidden)] pub fn anchored_target_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, j: usize, viewport: (f32, f32), win: [f32; 4]) -> [f32; 4] {
+    anchored_target_inner_tree(tree, geom, scrolls, virtuals, j, viewport, win, 0)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn anchored_target_inner_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, j: usize, viewport: (f32, f32), win: [f32; 4], depth: usize) -> [f32; 4] {
+    let raw = geom.target_of(tree.node(j), geom.origin(j));
+    let [sx, sy] = crate::runtime::motion::tracks::scrolled_delta_f64_tree(tree, scrolls, virtuals, j);
+    let t = [(f64::from(raw[0]) + sx) as f32, (f64::from(raw[1]) + sy) as f32, (f64::from(raw[2]) + sx) as f32, (f64::from(raw[3]) + sy) as f32];
+    let [mut dx, mut dy] = target_shift_tree(tree, geom, scrolls, virtuals, j);
+    if depth < crate::runtime::anchor::MAX_ANCHOR_CHAIN
+        && let Some(anc) = std::iter::successors(Some(j), |&p| tree.parent_of(p)).find(|&p| tree.node(p).above.is_some())
+        && let Some(a) = &tree.node(anc).above
+    {
+        let target = if a.rect.is_some() {
+            a.explicit_target()
+        } else {
+            crate::runtime::anchor::anchor_index_tree(tree, anc, a).map(|k| anchored_target_inner_tree(tree, geom, scrolls, virtuals, k, viewport, win, depth + 1))
+        };
+        if let Some(at) = target {
+            let b = crate::runtime::anchor::boundary_index_tree(tree, anc);
+            let anc_win = if a.backdrop { crate::runtime::anchor::clean_viewport_bounds(viewport) } else { win };
+            let bounds = if a.rect.is_some() {
+                crate::runtime::anchor::anchor_bounds_zoomed_depth_tree(tree, geom, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+            } else {
+                crate::runtime::anchor::anchor_bounds_depth_tree(tree, geom, scrolls, virtuals, b, viewport, anc_win, depth + 1)
+            };
+            let ant = geom.target_of(tree.node(anc), geom.origin(anc));
+            let (w, h) = (ant[2] - ant[0], ant[3] - ant[1]);
+            if crate::runtime::anchor::rect_all_finite(at) && crate::runtime::anchor::rect_all_finite(bounds) && w.is_finite() && h.is_finite() {
+                let clean_a;
+                let a_base = if a.gap.is_finite() { a } else { clean_a = crate::runtime::anchor::zoomed_gap(a, 1.0); &clean_a };
+                let (ax, ay, _, _) = super::anchor_position(a_base, at, (w, h), bounds);
+                dx += ax - ant[0];
+                dy += ay - ant[1];
+            }
+        }
+    }
+    [t[0] + dx, t[1] + dy, t[2] + dx, t[3] + dy]
 }
 
 

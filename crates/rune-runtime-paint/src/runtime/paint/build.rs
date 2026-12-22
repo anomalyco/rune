@@ -110,7 +110,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let presented_y = p.rect.y;
             let parent_cold = pinh.cold;
             let parent_clip_id = pinh.clip_id;
-            if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child(&self.tree.nodes, self.tree.geom(&self.commit.layout), i) {
+            if pinh.anchor_hidden() || super::super::commit::inline::is_elided_inline_child_tree(&self.tree, self.tree.geom(&self.commit.layout), i) {
                 self.skip_hidden_paint_node(i, pinh);
                 continue;
             }
@@ -243,8 +243,8 @@ impl PaintBuildCoreExt for RuntimeCore {
             let other_scale_active = prop_scale_anim || own_scale_anim || scale_settling || has_live_scale
                 || (static_k - 1.0).abs() > 1e-5 || (press_k - 1.0).abs() > 1e-5 || press_xy.is_some() || loop_scale.is_some();
             let pcold_sc = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh));
-            let gpu_presence_k = gpu_presence_scale(
-                &self.tree.nodes, self.commit.memo.present_len, i, &p, &pinh, pcold_sc, is_cpu, is_snapshot,
+            let gpu_presence_k = crate::runtime::turn::gpu_presence_scale_tree(
+                &self.tree, i, &p, &pinh, pcold_sc, is_cpu, is_snapshot,
                 isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, own_has_3d,
             );
             let (own_sc_rest, own_sc, cpu_presence_scales, cpu_pres_scale) = if gpu_presence_k.is_some() {

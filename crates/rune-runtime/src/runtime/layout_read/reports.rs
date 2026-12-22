@@ -516,7 +516,7 @@ impl RuntimeCore {
         if self.subtree_exiting(i) {
             return None;
         }
-        let [x, y, w, h] = self.laid_out(&self.tree.nodes, i);
+        let [x, y, w, h] = self.laid_out_tree(i);
         let r = [x * k + ox, y * k + oy, w * k, h * k];
         let scale_changed = !screen && old.is_some_and(|(_, s)| s != scale);
         let rect_changed = if !screen && self.tree.node(i).handlers.on_layout_exact {

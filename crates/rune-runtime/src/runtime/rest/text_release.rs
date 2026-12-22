@@ -41,7 +41,7 @@ fn node_in_eager_cull(
         tree.slot_of_id(entry.list_id)
             .filter(|&li| tree.is_present(li))
             .is_some_and(|li| {
-                if entry.has_fresh_rows(&tree.nodes, present_len, li) {
+                if entry.has_fresh_rows_tree(tree, present_len, li) {
                     (li..entry.list_end()).contains(&i)
                 } else {
                     i < present_len && tree.contains_descendant(li, i)
@@ -172,7 +172,7 @@ impl RuntimeCore {
                 if !self.tree.is_present(li) {
                     continue;
                 }
-                let end = if entry.has_fresh_rows(&self.tree.nodes, present_len, li) {
+                let end = if entry.has_fresh_rows_tree(&self.tree, present_len, li) {
                     entry.list_end()
                 } else {
                     crate::runtime::scroll::anchor::present_subtree_end(&self.tree, li, present_len)

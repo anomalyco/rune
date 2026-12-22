@@ -406,7 +406,7 @@ impl RuntimeCore {
                             scrolling,
                             scrolled,
                             live_intent,
-                            caret: self.caret_rect(&self.tree.nodes, i),
+                            caret: self.caret_rect_in_tree(i),
                             edit_range: n.input.as_ref().filter(|inp| !secure && !inp.edit.is_secure() && (inp.edit.focused || (menu_held == Some(i) && inp.edit.anchor != inp.edit.focus))).map(|inp| [inp.edit.anchor, inp.edit.focus]),
                             preedit_range: n.input.as_ref().filter(|inp| !secure && inp.edit.focused && !inp.edit.is_secure()).and_then(|inp| {
                                 let (p, _) = inp.edit.preedit()?;

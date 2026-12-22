@@ -5,7 +5,7 @@ use rune_motion::snap::grid;
 
 use crate::el::virtual_list::VirtualList;
 use crate::runtime::HashMap;
-use crate::runtime::motion::growth_rows::virtual_growth_origin_in;
+use crate::runtime::motion::growth_rows::virtual_growth_origin_tree;
 use crate::runtime::motion::tracks::MotionState;
 use crate::runtime::paint::inh::{self, Inh, InhCold, InhMod, StickyFrameTable};
 use crate::runtime::paint::keep::shift::{
@@ -167,11 +167,11 @@ pub(super) fn apply_mut_cold(mut ctx: ColdMut<'_>, h: &mut Inh, (old_cid, old_co
 pub(super) fn child_key_no_err_slow(env: &ChildKeyEnv<'_>, idx: usize, pr: usize, inh_base: &mut u64, cache: &mut plain::ChildKeyCache) -> u64 {
     let mut cpinh = env.inh_scratch[pr];
     let row_dy = if env.row_dy_empty && env.no_virtual_growth {
-        debug_assert_eq!(virtual_growth_origin_in(&env.tree.nodes, env.motion, env.virtuals, idx), 0.0);
+        debug_assert_eq!(virtual_growth_origin_tree(env.tree, env.motion, env.virtuals, idx), 0.0);
         0.0
     } else {
         let rdy = if env.row_dy_empty { 0.0 } else { env.row_dy.get(idx).copied().unwrap_or(0.0) };
-        let vgo = if env.no_virtual_growth { 0.0 } else { virtual_growth_origin_in(&env.tree.nodes, env.motion, env.virtuals, idx) };
+        let vgo = if env.no_virtual_growth { 0.0 } else { virtual_growth_origin_tree(env.tree, env.motion, env.virtuals, idx) };
         (f64::from(rdy) + vgo) as f32
     };
     cpinh.dy += row_dy;

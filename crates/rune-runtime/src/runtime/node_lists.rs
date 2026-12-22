@@ -165,6 +165,29 @@ impl NodeLists {
             .as_slice()
     }
 
+    /// `TreeState` counterpart of [`Self::rewind_targets`].
+    #[inline]
+    #[doc(hidden)] pub fn rewind_targets_tree(&self, tree: &types::TreeState) -> &[usize] {
+        self.rewind_targets
+            .get_or_init(|| Self::collect_rewind_targets_tree(tree))
+            .as_slice()
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_rewind_targets_tree(tree: &types::TreeState) -> Vec<usize> {
+        tree.walk_nodes()
+            .filter_map(|(i, n)| {
+                let is_target = n.key.is_some()
+                    || n.cold
+                        .get()
+                        .and_then(|c| c.rare.get())
+                        .is_some_and(|r| r.trace_name.is_some());
+                is_target.then_some(i)
+            })
+            .collect()
+    }
+
     #[cold]
     #[inline(never)]
     fn collect_rewind_targets(nodes: &[Node]) -> Vec<usize> {
@@ -518,6 +541,20 @@ impl types::TreeState {
         (self.lists.made == Some(made))
             .then_some(self.lists.lists.as_deref())
             .flatten()
+    }
+
+    /// Returns the cached `NodeLists` and its `nodes_gen` in O(1) when they match the current tree.
+    #[inline]
+    #[doc(hidden)] pub fn fresh_node_lists_with_gen(&self) -> Option<(Rc<NodeLists>, u64)> {
+        if self.nodes.is_empty() {
+            return None;
+        }
+        let made = self.lists.made?;
+        (made.nodes_gen == self.nodes_gen()
+            && made.len == self.nodes.len()
+            && made.at == self.nodes.as_ptr())
+        .then(|| self.lists.lists.as_ref().map(|rc| (Rc::clone(rc), made.nodes_gen)))
+        .flatten()
     }
 
     /// The lists of `self.nodes` as of `commit`, made again when the nodes changed.

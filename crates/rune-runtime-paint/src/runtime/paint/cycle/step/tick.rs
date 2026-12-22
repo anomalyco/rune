@@ -302,7 +302,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
             return;
         }
         if !self.paint.keep.or_init().cycles.has_keyed_cycle {
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged_tree(self.clock, self.viewport, &self.tree, &self.paint);
             return;
         }
         let mut changed = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_changed);
@@ -313,7 +313,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         }
         rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
-        self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
+        self.motion.record_rewind_slot_deltas_tree(self.clock, self.viewport, &self.tree, &self.paint, &changed, &mut deltas);
         self.paint.keep.or_insert().cycles.rewind_changed = changed;
         self.paint.keep.or_insert().cycles.rewind_deltas = deltas;
     }
@@ -516,7 +516,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let any_scroll = scroll_steps.iter()
             .any(|st| st.moved_drawn() && c.scrolls[st.slot_idx()].has_rewind_target);
         if !c.has_keyed_cycle && !any_slide && !any_track && !any_offset && !any_scroll {
-            self.motion.record_rewind_unchanged(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            self.motion.record_rewind_unchanged_tree(self.clock, self.viewport, &self.tree, &self.paint);
             return;
         }
         let mut changed = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_changed);
@@ -549,7 +549,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         }
         rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
-        self.motion.record_rewind_slot_deltas(self.clock, self.viewport, &self.tree.nodes, &self.paint, &changed, &mut deltas);
+        self.motion.record_rewind_slot_deltas_tree(self.clock, self.viewport, &self.tree, &self.paint, &changed, &mut deltas);
         self.paint.keep.or_insert().cycles.rewind_changed = changed;
         self.paint.keep.or_insert().cycles.rewind_deltas = deltas;
     }

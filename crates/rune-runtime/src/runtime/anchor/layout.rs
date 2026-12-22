@@ -4,7 +4,7 @@
 #[doc(hidden)] pub use deferred::PlaceScratch;
 
 use super::{
-    Align, Anchor, CompactStyle, HashMap, HashSet, LayoutEngine, MRect, Measurement, Node, NodeId,
+    Align, Anchor, AnchorGeo, AnchorNodes, CompactStyle, HashMap, HashSet, LayoutEngine, MRect, Measurement, Node, NodeId,
     ScrollState, Side, Virtuals, anchor_bounds, anchor_bounds_zoomed, anchor_index, boundary_index,
     clean_viewport_bounds, inherited_zoom, rect_all_finite, sanitize_zoom, sticky,
     types, zoomed_gap, zoomed_rect,
@@ -281,58 +281,36 @@ pub(super) fn anchor_position_finite(
 /// explicit rect on `a`) and optional boundary `b`, accounting for inherited zoom and safe-area /
 /// keyboard window bounds `inset_win` when present.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn resolved_placement(
-    nodes: &[Node],
-    geom: types::NodeGeom<'_>,
-    scrolls: &HashMap<NodeId, ScrollState>,
-    virtuals: &Virtuals,
-    i: usize,
-    j: Option<usize>,
-    b: Option<usize>,
-    a: &Anchor,
-    size: (f32, f32),
-    vp: (f32, f32),
-    inset_win: [f32; 4],
-) -> Option<(Side, Align)> {
+#[doc(hidden)] pub fn resolved_placement(nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, i: usize, j: Option<usize>, b: Option<usize>, a: &Anchor, size: (f32, f32), vp: (f32, f32), inset_win: [f32; 4]) -> Option<(Side, Align)> {
+    resolved_placement_with(AnchorNodes::Slice(nodes), geom, scrolls, virtuals, i, j, b, a, size, vp, inset_win)
+}
+
+/// `TreeState` counterpart of [`resolved_placement`].
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn resolved_placement_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, i: usize, j: Option<usize>, b: Option<usize>, a: &Anchor, size: (f32, f32), vp: (f32, f32), inset_win: [f32; 4]) -> Option<(Side, Align)> {
+    resolved_placement_with(AnchorNodes::Tree(tree), geom, scrolls, virtuals, i, j, b, a, size, vp, inset_win)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolved_placement_with(nodes: AnchorNodes<'_>, geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, i: usize, j: Option<usize>, b: Option<usize>, a: &Anchor, size: (f32, f32), vp: (f32, f32), inset_win: [f32; 4]) -> Option<(Side, Align)> {
     let win = if a.backdrop { clean_viewport_bounds(vp) } else { inset_win };
-    let target = if a.rect.is_some() {
-        a.explicit_target()?
-    } else {
-        sticky::anchored_target(nodes, geom, scrolls, virtuals, j?, vp, inset_win)
-    };
-    if !rect_all_finite(target) || !size.0.is_finite() || !size.1.is_finite() {
-        return None;
-    }
-    let base_bounds = if a.rect.is_some() {
-        anchor_bounds_zoomed(nodes, geom, scrolls, virtuals, b, vp, win)
-    } else {
-        anchor_bounds(nodes, geom, scrolls, virtuals, b, vp, win)
-    };
-    if !rect_all_finite(base_bounds) {
-        return None;
-    }
+    let inset_geo = AnchorGeo { nodes, geom, scrolls, virtuals, vp, win: inset_win };
+    let win_geo = AnchorGeo { nodes, geom, scrolls, virtuals, vp, win };
+    let target = if a.rect.is_some() { a.explicit_target()? } else { inset_geo.anchored_target(j?, 0) };
+    if !rect_all_finite(target) || !size.0.is_finite() || !size.1.is_finite() { return None; }
+    let base_bounds = if a.rect.is_some() { win_geo.bounds_zoomed(b, 0) } else { win_geo.bounds(b, 0) };
+    if !rect_all_finite(base_bounds) { return None; }
     let clean_a;
     let a_base = if a.gap.is_finite() { a } else { clean_a = zoomed_gap(a, 1.0); &clean_a };
     let (_, _, side, align) = anchor_position_finite(a_base, target, size, base_bounds)?;
-    let k = if j.is_some() {
-        sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
-    } else {
-        1.0
-    };
-    let Some(j) = j.filter(|_| (k - 1.0).abs() > 1e-5) else {
-        return Some((side, align));
-    };
-    let target = zoomed_rect(nodes, geom, scrolls, virtuals, j, target, vp, inset_win);
-    let bounds = anchor_bounds_zoomed(nodes, geom, scrolls, virtuals, b, vp, win);
-    if !rect_all_finite(target) || !rect_all_finite(bounds) {
-        return None;
-    }
+    let k = if j.is_some() { sanitize_zoom(nodes.inherited_zoom(i, &|m: &Node| m.static_scale)) } else { 1.0 };
+    let Some(j) = j.filter(|_| (k - 1.0).abs() > 1e-5) else { return Some((side, align)); };
+    let target = inset_geo.zoomed_rect(j, target, 0);
+    let bounds = win_geo.bounds_zoomed(b, 0);
+    if !rect_all_finite(target) || !rect_all_finite(bounds) { return None; }
     let zoomed = zoomed_gap(a, k);
     let (zw, zh) = (size.0 * k, size.1 * k);
-    let scaled = (
-        if zw.is_finite() { zw.max(0.0) } else { 0.0 },
-        if zh.is_finite() { zh.max(0.0) } else { 0.0 },
-    );
+    let scaled = (if zw.is_finite() { zw.max(0.0) } else { 0.0 }, if zh.is_finite() { zh.max(0.0) } else { 0.0 });
     let (_, _, side, align) = anchor_position(&zoomed, target, scaled, bounds);
     Some((side, align))
 }

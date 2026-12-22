@@ -323,3 +323,56 @@ pub fn target_shift(
     }
     cur
 }
+
+/// `TreeState` counterpart of [`target_shift`].
+#[doc(hidden)]
+pub fn target_shift_tree(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    scrolls: &HashMap<NodeId, ScrollState>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    j: usize,
+) -> [f32; 2] {
+    let up = std::iter::successors(Some(j), |&p| {
+        let n = tree.node(p);
+        n.parent().filter(|_| n.above.is_none())
+    });
+    if !up.clone().any(|a| tree.node(a).sticky.is_some()) {
+        return [0.0; 2];
+    }
+    let mut chain: Vec<(usize, [f32; 2])> = up.map(|a| (a, [0.0; 2])).collect();
+    chain.reverse();
+    let mut cur = [0.0; 2];
+    for idx in 1..chain.len() {
+        let (a, p, p_shift) = (chain[idx].0, chain[idx - 1].0, cur);
+        if let Some(st) = tree.node(a).sticky.as_ref() {
+            if let Some((raw, inset)) = st.horizontal()
+                && let Some(si) = (0..idx).rev().find(|&k| {
+                    let u = tree.node(chain[k].0);
+                    u.scroll.is_some() && u.scroll_axes.x()
+                })
+            {
+                let edge = resolve_horizontal_edge_tree(tree, a, raw);
+                let anc_dx = p_shift[0] - chain[si].1[0];
+                cur[0] += sticky_horizontal_axis_tree(tree, geom, scrolls, (a, p, chain[si].0), (edge, inset), anc_dx).3;
+            }
+            if let Some((edge, inset, tail)) = st.vertical()
+                && let Some(si) = (0..idx).rev().find(|&k| {
+                    let u = tree.node(chain[k].0);
+                    u.scroll.is_some() && u.scroll_axes.y()
+                })
+            {
+                let s = chain[si].0;
+                let anc_dy = p_shift[1] - chain[si].1[1];
+                let p_origin = if p == s {
+                    0.0
+                } else {
+                    crate::runtime::motion::tracks::virtual_layout_origin_between_tree(tree, virtuals, p, Some(s))
+                };
+                cur[1] += sticky_vertical_axis_tree(tree, geom, scrolls, virtuals, (a, p, s), (edge, inset, tail), (false, anc_dy), p_origin).3;
+            }
+        }
+        chain[idx].1 = cur;
+    }
+    cur
+}

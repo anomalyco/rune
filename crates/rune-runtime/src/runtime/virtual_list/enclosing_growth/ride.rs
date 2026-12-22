@@ -6,7 +6,7 @@
 
 use super::*;
 use crate::el::RowBottom;
-use crate::runtime::commit::apply::growth::nested::compute_nested_growth_deficit_with;
+use crate::runtime::commit::apply::growth::nested::{compute_nested_growth_deficit_with, compute_nested_growth_deficit_with_tree};
 use crate::runtime::motion::growth_rows::ride_bottom_total_shift;
 
 /// One ancestor non-instant `.growth(...)` stack and direct in-flow row above a virtual list.
@@ -207,8 +207,25 @@ fn ride_nested_deficit_tree(
     motion: &tracks::MotionState,
     ride_idx: usize,
 ) -> f32 {
-    // TODO(EG2-PR8b): route directly once `compute_nested_growth_deficit_with` accepts `TreeState`.
-    ride_nested_deficit(&tree.nodes, geom, motion, ride_idx, None)
+    let len = tree.live_len();
+    if motion.stacks.len() <= 1 || ride_idx >= len {
+        return 0.0;
+    }
+    compute_nested_growth_deficit_with_tree(
+        tree,
+        len,
+        geom,
+        motion,
+        |n| n.virtual_list() && !motion.stacks.contains_key(&n.id),
+        |n| n.geom_flags.is_exiting(),
+        |idx, stack| {
+            let t = geom.target_of(tree.node(idx), geom.origin(idx));
+            f64::from((t[3] - t[1]).max(0.0))
+                - tracks::MotionState::stack_presented_h(stack, &stack.order, &motion.grows)
+        },
+        ride_idx,
+    )
+    .0 as f32
 }
 
 fn stack_unsettled_outside_row_tree(

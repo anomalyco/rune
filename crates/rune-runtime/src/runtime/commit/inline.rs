@@ -60,6 +60,19 @@ use crate::text::{INLINE_BOX, InlineBoxRun, TextFlow};
         })
 }
 
+/// `TreeState` counterpart of [`is_elided_inline_child`].
+#[inline]
+#[doc(hidden)] pub fn is_elided_inline_child_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, i: usize) -> bool {
+    let n = tree.node(i);
+    geom.target_of(n, geom.origin(i)) == [0.0; 4]
+        && n.parent().is_some_and(|p| {
+            tree.node(p)
+                .text()
+                .as_ref()
+                .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty())
+        })
+}
+
 /// Lays out and places every inline child and trailing-on-last-line child of text node
 /// `parent_idx` using its laid-out Parley coordinates, and zeroes any inline child whose box was
 /// elided by `truncate` or `max_lines`.
