@@ -62,7 +62,7 @@ impl<'a> XmlScanner<'a> {
         &mut self,
         raw_attrs: &mut Vec<RawAttr<'a>>,
     ) -> Result<Option<XmlToken<'a>>, SvgError> {
-        loop {
+        'tokens: loop {
             let Some((src, pos)) = self.frames.pop() else {
                 return Ok(None);
             };
@@ -132,16 +132,21 @@ impl<'a> XmlScanner<'a> {
             }
 
             // Text content (may contain `&entity;` that expands into markup if defined in DTD!).
+            // When DTD entities exist, stop at the first `<` or `&` so resuming after expansion
+            // stays strictly `O(N)` instead of re-scanning to `<` on each entity reference.
             let start = pos;
-            let (rel_end, saw_amp) = find_byte2(&bytes[start..], b'<', b'&');
-            let text_end = start + rel_end;
-            if saw_amp && !self.entities.is_empty() {
+            let (text_end, saw_amp) = if self.entities.is_empty() {
+                let (rel_end, saw_amp) = find_byte2(&bytes[start..], b'<', b'&');
+                (start + rel_end, saw_amp)
+            } else {
                 let mut scan = start;
-                let mut prior_amp = false;
-                let mut expanded = false;
-                while let Some(rel_amp) = find_byte(&bytes[scan..text_end], b'&') {
-                    let amp_pos = scan + rel_amp;
-                    if let Some((name, after)) = parse_markup_entity_ref(bytes, amp_pos)?
+                let mut saw_amp = false;
+                loop {
+                    let hit = scan + find_lt_or_amp(&bytes[scan..]);
+                    if hit >= bytes.len() || bytes[hit] == b'<' {
+                        break (hit, saw_amp);
+                    }
+                    if let Some((name, after)) = parse_markup_entity_ref(bytes, hit)?
                         && let Some(val) = self.entities.get(name)
                     {
                         if self.frames.len() >= MAX_ENTITY_DEPTH
@@ -160,10 +165,10 @@ impl<'a> XmlScanner<'a> {
                         self.entity_refs_at_site += 1;
                         self.frames.push((src, after));
                         self.frames.push((val, 0));
-                        if amp_pos > start {
+                        if hit > start {
                             let decoded = decode_text_cow(
-                                &src[start..amp_pos],
-                                prior_amp,
+                                &src[start..hit],
+                                saw_amp,
                                 &self.entities,
                                 self.max_bytes,
                                 &mut self.expanded_bytes,
@@ -171,16 +176,12 @@ impl<'a> XmlScanner<'a> {
                             return Ok(Some(XmlToken::Text(decoded)));
                         }
                         // Restart loop from expanded entity frame.
-                        expanded = true;
-                        break;
+                        continue 'tokens;
                     }
-                    prior_amp = true;
-                    scan = amp_pos + 1;
+                    saw_amp = true;
+                    scan = hit + 1;
                 }
-                if expanded {
-                    continue;
-                }
-            }
+            };
             self.frames.push((src, text_end));
             let decoded = decode_text_cow(
                 &src[start..text_end],
@@ -192,6 +193,34 @@ impl<'a> XmlScanner<'a> {
             return Ok(Some(XmlToken::Text(decoded)));
         }
     }
+}
+
+/// Returns the offset of the first `b'<'` or `b'&'` in `bytes` (or `bytes.len()` when absent),
+/// scanning 8 bytes per word iteration without scanning past either delimiter.
+#[inline]
+fn find_lt_or_amp(bytes: &[u8]) -> usize {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let xl = w ^ ((b'<' as u64) * LO);
+        let xa = w ^ ((b'&' as u64) * LO);
+        let ml = !((xl & LO7).wrapping_add(LO7) | xl);
+        let ma = !((xa & LO7).wrapping_add(LO7) | xa);
+        let mask = (ml | ma) & HI;
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if b == b'<' || b == b'&' {
+            return base + idx;
+        }
+    }
+    bytes.len()
 }
 
 #[inline]

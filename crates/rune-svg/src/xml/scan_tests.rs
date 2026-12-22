@@ -8,7 +8,7 @@ use crate::xml::entity::{
     EntityTable, MAX_ENTITY_DEPTH, decode_xml_text, find_byte, find_byte2, find_bytes,
 };
 
-use super::{RawAttr, XmlScanner, XmlToken};
+use super::{RawAttr, XmlScanner, XmlToken, find_lt_or_amp};
 
 #[derive(Debug, PartialEq, Eq)]
 enum Tok {
@@ -276,4 +276,80 @@ fn scanner_dtd_entity_expansion_depth_and_budget() {
     let mut budget = CompileBudget::default();
     let doc = XmlDoc::parse(&wide_deep, &mut budget).expect("wide and deep SVG");
     assert_eq!(doc.attr(doc.root, "a11"), Some("v11"));
+}
+
+#[test]
+fn scanner_repeated_dtd_entities_stay_forward_only() {
+    // `find_lt_or_amp` stops strictly at whichever of `<` or `&` occurs first (word 0, word 1, tail).
+    assert_eq!(find_lt_or_amp(b""), 0);
+    assert_eq!(find_lt_or_amp(b"0123456789abcdefg"), 17);
+    assert_eq!(find_lt_or_amp(b"\x00\x25\x27\x3b\x3d\x7f\x80\xa6\xbc\xff"), 10);
+    for word_base in [0usize, 8usize] {
+        for lt_pos in 0usize..8 {
+            for amp_pos in 0usize..8 {
+                if lt_pos == amp_pos {
+                    continue;
+                }
+                let mut buf = [b'x'; 20];
+                buf[word_base + lt_pos] = b'<';
+                buf[word_base + amp_pos] = b'&';
+                assert_eq!(find_lt_or_amp(&buf), word_base + lt_pos.min(amp_pos));
+            }
+        }
+    }
+    for pos in 0usize..=16 {
+        let mut amp = [b'x'; 17];
+        amp[pos] = b'&';
+        assert_eq!(find_lt_or_amp(&amp), pos);
+        let mut lt = [b'x'; 17];
+        lt[pos] = b'<';
+        assert_eq!(find_lt_or_amp(&lt), pos);
+    }
+
+    // Contrast: empty-entities fast path skips straight to `<`, while `find_lt_or_amp` stops at `&`.
+    let sample = b"ab&x;&x;<end>";
+    assert_eq!(find_lt_or_amp(sample), 2);
+    assert_eq!(find_byte2(sample, b'<', b'&'), (8, true));
+
+    // 2,000 consecutive DTD entity references in a single `<text>` node.
+    let repeated = format!(
+        "<!DOCTYPE svg [<!ENTITY x \"a\">]><svg><text>{}</text></svg>",
+        "&x;".repeat(2_000),
+    );
+    let rep_tokens = collect_tokens(&repeated, 16_384).expect("2,000 DTD entities");
+    let mut joined = String::new();
+    for tok in rep_tokens {
+        if let Tok::Text(text, borrowed) = tok {
+            assert!(borrowed);
+            joined.push_str(&text);
+        }
+    }
+    assert_eq!(joined, "a".repeat(2_000));
+
+    // Built-in `&amp;` interleaved with DTD `&x;` preserves token boundaries and decoded text.
+    let interleaved =
+        "<!DOCTYPE svg [<!ENTITY x \"ab\">]><svg><text>0&amp;1&x;2&amp;&x;&amp;3</text></svg>";
+    let mix_tokens = collect_tokens(interleaved, 4096).expect("interleaved entities");
+    let text_runs: Vec<(String, bool)> = mix_tokens
+        .into_iter()
+        .filter_map(|tok| match tok {
+            Tok::Text(text, borrowed) => Some((text, borrowed)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        text_runs,
+        vec![
+            (String::from("0&1"), false),
+            (String::from("ab"), true),
+            (String::from("2&"), false),
+            (String::from("ab"), true),
+            (String::from("&3"), false),
+        ],
+    );
+
+    // Without DTD declarations, `<text>` with `&amp;` stays one single text token.
+    let no_dtd = "<svg><text>0&amp;1&lt;2</text></svg>";
+    let no_dtd_tokens = collect_tokens(no_dtd, 1024).expect("built-in entities only");
+    assert_eq!(no_dtd_tokens[2], Tok::Text(String::from("0&1<2"), false));
 }
