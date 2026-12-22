@@ -383,6 +383,18 @@ impl Pixels {
         self.set_gamut(width, height, rgba, ColorGamut::Srgb);
     }
 
+    #[doc(hidden)]
+    #[inline]
+    pub fn restore_gpu_only_if_generation(
+        &self,
+        _expected_generation: u64,
+        _width: u32,
+        _height: u32,
+        _rgba: Vec<u8>,
+    ) -> bool {
+        false
+    }
+
     pub fn set_gpu_only_gamut(&self, width: u32, height: u32, rgba: Vec<u8>, gamut: ColorGamut) {
         self.set_gamut(width, height, rgba, gamut);
     }

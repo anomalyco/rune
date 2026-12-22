@@ -205,6 +205,55 @@ impl Pixels {
         }
     }
 
+    /// Like [`Pixels::restore_gpu_only`], but restores `rgba` only when the frame's current
+    /// `generation` still equals `expected_generation` (non-zero) and holds a released sRGB
+    /// `RgbaGpuOnly` frame with matching `(width, height)`.
+    ///
+    /// Returns `true` when the bytes were restored, or `false` as a no-op (dropping `rgba` outside
+    /// the frame lock without waking subscribers or clearing the reload latch) when `generation`
+    /// changed, `expected_generation` is `0`, `rgba` is empty or has a mismatched length, or the
+    /// frame is not a matching released `RgbaGpuOnly` frame.
+    #[doc(hidden)]
+    pub fn restore_gpu_only_if_generation(
+        &self,
+        expected_generation: u64,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    ) -> bool {
+        if expected_generation == 0
+            || rgba.is_empty()
+            || Some(rgba.len()) != rgba_byte_len(width, height)
+            || self.inner.generation.load(Ordering::Acquire) != expected_generation
+        {
+            return false;
+        }
+        let next = super::GpuOnlyRgbaBytes::from_vec(rgba, Arc::downgrade(&self.inner));
+        let unused = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            if frame.generation == expected_generation
+                && frame.width == width
+                && frame.height == height
+                && let FrameData::RgbaGpuOnly { bytes, gamut: ColorGamut::Srgb, .. } = &mut frame.data
+                && bytes.is_none()
+            {
+                *bytes = Some(next);
+                frame.clear_reload();
+                self.inner.gpu_only_released.store(false, Ordering::Release);
+                None
+            } else {
+                Some(next)
+            }
+        };
+        if unused.is_some() {
+            return false;
+        }
+        if !super::gpu_only_notify_suppressed() {
+            self.source.notify();
+        }
+        true
+    }
+
     /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
     /// bytes, rows top first) with zero CPU copy, releasing Rune's reference to `rgba` once
     /// uploaded to a GPU-backed atlas while retaining `(width, height, gamut, opaque)` metadata.
