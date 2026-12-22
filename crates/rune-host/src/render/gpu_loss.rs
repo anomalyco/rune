@@ -20,7 +20,7 @@ mod limits;
 #[cfg(not(target_arch = "wasm32"))]
 use report::{
     Printed, format_device_lost_message, install_uncaptured_terminal, log_uncaptured,
-    report_device_lost, should_log_uncaptured,
+    report_device_lost, restore_headless_uncaptured, should_log_uncaptured,
 };
 #[cfg(all(any(test, feature = "test-hooks"), not(target_arch = "wasm32")))]
 #[doc(hidden)] pub use report::DIAGNOSTIC_TEST_LOCK;
@@ -326,6 +326,21 @@ impl GpuCallbacks {
         }
         #[cfg(target_arch = "wasm32")]
         let _ = device;
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn install_headless_error_policy(
+        &self,
+        device: &rune_gpu::Device,
+        backend: rune_gpu::Backend,
+    ) {
+        let has_terminal = !self.terminal.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+        if has_terminal || !self.uncaptured_logged.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        if should_log_uncaptured() {
+            restore_headless_uncaptured(device, backend);
+        }
     }
 
     #[cfg(any(test, feature = "test-hooks"))]

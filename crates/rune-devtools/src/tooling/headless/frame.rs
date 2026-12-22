@@ -215,6 +215,7 @@ impl HeadlessGpu {
                             crate::render::discard_prewarm();
                             return None;
                         }
+                        gpu.install_headless_error_policy();
                         if renderer.try_set_format(&gpu.device, target_format).is_err() {
                             crate::render::discard_prewarm();
                             return None;
