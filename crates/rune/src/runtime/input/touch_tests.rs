@@ -206,7 +206,7 @@ fn a_long_press_on_a_window_drag_region_opens_the_window_menu_and_never_drags() 
     rt.core_mut().set_caption(Some(crate::titlebar::Caption::new(44.0)));
     rt.frame(0.0);
     rt.touch(1, TouchPhase::Started, 250.0, 20.0, 0.0);
-    let target = rt.core().primary_target(250.0, 20.0).map(|i| rt.tree.nodes[i].path.clone());
+    let target = rt.core().primary_target(250.0, 20.0).map(|i| rt.tree.node(i).path.clone());
     assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::WindowDragPending), "target={target:?}");
     assert_eq!(rt.pointer.touch.hold_deadline(), Some(LONG_PRESS));
     assert_eq!(rt.take_titlebar_action(), None);

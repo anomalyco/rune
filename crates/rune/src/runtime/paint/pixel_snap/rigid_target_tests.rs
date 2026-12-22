@@ -140,8 +140,8 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
     });
     rt.frame(1.0 / 60.0);
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let st = rt.core().scroll.scrolls.get(&scroll_id).unwrap();
     assert!(!st.pinned(), "scrolled-up viewport must be unpinned for give_way target-lock");
     assert_eq!(st.mode.hand().source, crate::ScrollSource::Direct, "observer-less viewport keeps latched hand.source");
@@ -168,8 +168,8 @@ fn observer_less_wheel_scroll_interrupts_hold_corr_and_clears_after_step() {
         tx.keep_on_screen("hdr");
     });
     rt_pin.frame(1.0 / 60.0);
-    let pin_idx = rt_pin.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let pin_id = rt_pin.tree.nodes[pin_idx].id;
+    let pin_idx = rt_pin.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let pin_id = rt_pin.tree.node(pin_idx).id;
     let st_pin = rt_pin.core().scroll.scrolls.get(&pin_id).unwrap();
     assert!(st_pin.pinned());
     let (py_driven, _, phold_corr_y, ptarget_y_end) = rt_pin.core().debug_scroll_rigid_motion_y(pin_idx, st_pin);
@@ -437,8 +437,8 @@ fn matching_phase_direct_wheel_during_held_collapse_stays_gliding() {
     rt.update(|s, _| s.open = false);
     rt.frame(1.0 / 60.0);
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     assert!(rt.core().paint.pixel_snap.or_init().has_active_rigid(scroll_id), "pinned collapse must activate held RigidGlide");
 
     // Interrupt with a non-notched direct wheel scroll of 160.0 pt (exact 200.0 px @ 1.25x,
@@ -515,8 +515,8 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
             rt.frame(1.0 / 60.0);
         }
 
-        let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-        let scroll_id = rt.tree.nodes[scroll_idx].id;
+        let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+        let scroll_id = rt.tree.node(scroll_idx).id;
         assert!(!rt.core().scroll.scrolls[&scroll_id].pinned());
         assert_eq!(rt.core().scroll.scrolls[&scroll_id].snap_phase.current_phase(), 0.0);
 
@@ -978,8 +978,8 @@ fn fractional_growth_row_in_animating_scroll_keeps_scaled_height() {
         let mut saw_moving_growth_row = false;
         for _ in 0..30 {
             rt.frame(1.0 / 60.0);
-            let row_idx = rt.tree.nodes.iter().position(|n| n.named("frac-row")).unwrap();
-            let row_id = rt.tree.nodes[row_idx].id;
+            let row_idx = rt.tree.find_slot(|n| n.named("frac-row")).unwrap();
+            let row_id = rt.tree.node(row_idx).id;
             if rt.core().paint.row_h_at(row_idx) >= 0.0 && rt.core().scene.rest(row_id).is_some() {
                 saw_moving_growth_row = true;
             }

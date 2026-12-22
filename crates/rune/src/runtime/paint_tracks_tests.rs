@@ -28,7 +28,7 @@ fn row(rt: &Runtime<State>) -> &Node {
 }
 
 fn label(rt: &Runtime<State>) -> &Node {
-    let row = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("row-3")).unwrap();
+    let row = rt.tree.find_slot(|n| n.key.as_deref() == Some("row-3")).unwrap();
     rt.tree.nodes.iter().find(|n| n.parent() == Some(row) && n.text().is_some()).unwrap()
 }
 
@@ -166,8 +166,8 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     let mut finder = Finder::default();
 
     // Commit 1: an out-of-step lookup builds the map once; rewinding reuses it without rebuilding.
-    let old1_first = rt.tree.nodes[1].id;
-    let old1_last = rt.tree.nodes[200].id;
+    let old1_first = rt.tree.node(1).id;
+    let old1_last = rt.tree.node(200).id;
     assert_eq!(finder.find(&rt.tree.nodes, old1_last), Some(200));
     assert_eq!(finder.map_builds(), 1);
     finder.rewind();
@@ -176,7 +176,7 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     assert_eq!(finder.find(&rt.tree.nodes, NodeId(u64::MAX)), None);
     assert_eq!(finder.map_builds(), 1, "rewind reuses the same map within one commit");
     let cap_large = finder.map_capacity();
-    assert!(cap_large >= rt.tree.nodes.len());
+    assert!(cap_large >= rt.tree.live_len());
 
     // Commit 2 (similar size, reversed order): `reset()` clears stale entries and reuses allocation.
     let removed_id = old1_first;
@@ -189,7 +189,7 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     assert_eq!(finder.find(&rt.tree.nodes, removed_id), None, "stale id from commit 1 is gone");
     assert_eq!(finder.map_builds(), 2);
     assert_eq!(finder.map_capacity(), cap_large, "bucket capacity reused across same-sized commits");
-    for (idx, n) in rt.tree.nodes.iter().enumerate() {
+    for (idx, n) in rt.tree.walk_nodes() {
         assert_eq!(finder.find(&rt.tree.nodes, n.id), Some(idx));
     }
 
@@ -201,7 +201,7 @@ fn finder_reuses_map_across_rewinds_and_resets_across_commits() {
     rt.frame(1.0 / 120.0);
     finder.reset();
     let tail = rt.tree.nodes.last().unwrap().id;
-    assert_eq!(finder.find(&rt.tree.nodes, tail), Some(rt.tree.nodes.len() - 1));
+    assert_eq!(finder.find(&rt.tree.nodes, tail), Some(rt.tree.live_len() - 1));
     assert!(finder.map_capacity() < cap_large, "sparse capacity shrank from {cap_large} to {}", finder.map_capacity());
 }
 
@@ -218,15 +218,15 @@ fn fold_limit_uses_old_nodes_index_when_node_index_shifted() {
     }
     let mut rt = Runtime::new(FoldState { prefix: 1 }, fold_view, (200.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let old_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).unwrap();
-    let target_id = rt.tree.nodes[old_idx].id;
+    let old_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("target")).unwrap();
+    let target_id = rt.tree.node(old_idx).id;
     let mut finder = Finder::default();
     let expected = rt.core().fold_limit(target_id, old_idx, false, &mut finder);
     assert!(expected.is_finite(), "drawn target has finite fold_limit: {expected}");
 
     // Simulate the mid-apply state where `node_index` points to a shifted index (> old_nodes.len())
     // while `tree.nodes` and `paint.drawn` still hold the previous commit.
-    let shifted_hint = rt.tree.nodes.len() + 5;
+    let shifted_hint = rt.tree.live_len() + 5;
     rt.tree.node_index.insert(target_id, shifted_hint);
     let mut finder2 = Finder::default();
     let actual = rt.core().fold_limit(target_id, shifted_hint, false, &mut finder2);

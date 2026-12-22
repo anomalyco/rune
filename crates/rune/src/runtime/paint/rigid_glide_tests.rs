@@ -371,8 +371,8 @@ fn wheel_scroll_stays_continuous_mid_curve_and_lands_snapped() {
 
     rt.wheel_event(WheelEvent::new(0.0, -40.0).at(100.0, 100.0).notch(true));
 
-    let scroll_idx = rt.tree.nodes.iter().position(|n| n.named("scroll")).unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_idx = rt.tree.find_slot(|n| n.named("scroll")).unwrap();
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let mut frac_offset_frames = 0usize;
     let mut frac_paint_frames = 0usize;
 

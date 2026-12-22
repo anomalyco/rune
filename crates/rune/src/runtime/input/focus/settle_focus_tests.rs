@@ -9,7 +9,7 @@ use crate::{Cx, El, Env, Spring, col, el};
 fn focused_key<S: 'static>(rt: &Runtime<S>) -> Option<String> {
     rt.core()
         .focused_index()
-        .and_then(|i| rt.core().tree.nodes[i].key.as_deref().map(str::to_owned))
+        .and_then(|i| rt.core().tree.node(i).key.as_deref().map(str::to_owned))
 }
 
 fn btn(key: &'static str) -> El {
@@ -365,9 +365,7 @@ fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
     assert!(
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .any(|n| n.key.as_deref() == Some("first")),
+            .find_slot(|n| n.key.as_deref() == Some("first")).is_some(),
         "unmounted button must remain in the exiting tail during its exit transition"
     );
     assert_eq!(

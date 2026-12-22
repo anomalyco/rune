@@ -27,14 +27,12 @@ fn linux_floating_caption() -> Caption {
 
 fn node_idx(rt: &Runtime<()>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
 }
 
 fn is_descendant(rt: &Runtime<()>, mut idx: usize, ancestor: usize) -> bool {
-    while let Some(parent) = rt.tree.nodes[idx].parent() {
+    while let Some(parent) = rt.tree.node(idx).parent() {
         if parent == ancestor {
             return true;
         }
@@ -46,9 +44,7 @@ fn is_descendant(rt: &Runtime<()>, mut idx: usize, ancestor: usize) -> bool {
 fn try_descendant_idx(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> Option<usize> {
     let ancestor = node_idx(rt, ancestor_key);
     rt.tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .find(|&(i, n)| is_descendant(rt, i, ancestor) && n.key.as_deref() == Some(key))
         .map(|(i, _)| i)
 }
@@ -62,7 +58,7 @@ fn descendant_opacity(rt: &Runtime<()>, ancestor_key: &str, key: &str) -> f32 {
     let Some(idx) = try_descendant_idx(rt, ancestor_key, key) else {
         return 0.0;
     };
-    let node = &rt.tree.nodes[idx];
+    let node = rt.tree.node(idx);
     if !rt.scene.contains(node.id) {
         return 0.0;
     }
@@ -195,7 +191,7 @@ fn windows_caption_hover_snaps_in_fades_out_150ms_and_drops_instantly_on_press()
         rt.set_caption(Some(win_caption));
         rt.frame(0.0);
         rt.frame(0.075);
-        let hover_wash_id = rt.tree.nodes[descendant_idx(&rt, "rune-caption-minimize", "hover-wash")].id;
+        let hover_wash_id = rt.tree.node(descendant_idx(&rt, "rune-caption-minimize", "hover-wash")).id;
         let mid_before_press = descendant_opacity(&rt, "rune-caption-minimize", "hover-wash");
         assert!(
             (mid_before_press - 0.5).abs() < 0.02,
@@ -289,7 +285,7 @@ fn linux_round_button_hover_and_press_ease_200ms_with_proportional_reversal() {
     rt.frame(0.0);
 
     let close_idx = node_idx(&rt, "rune-caption-close");
-    let close_id = rt.tree.nodes[close_idx].id;
+    let close_id = rt.tree.node(close_idx).id;
     let rect = rt.drawn_box(close_idx);
     let (cx, cy) = ((rect[0] + rect[2]) * 0.5, (rect[1] + rect[3]) * 0.5);
 

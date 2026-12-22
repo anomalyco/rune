@@ -168,7 +168,7 @@ fn offscreen_resolve_does_not_clear_window_dirty_flag_or_break_quiet_hold() {
     // Bump rev, then run an off-screen Peek resolve (as HTML export / drag preview / subtree capture do).
     rev.set(1);
     let idx = rt.core().tree.versioned_shape_nodes[0];
-    let exported = rt.core().tree.nodes[idx]
+    let exported = rt.core().tree.node(idx)
         .vis
         .resolve_shape([100.0, 20.0], 1.0, PassiveShapeMode::Peek)
         .unwrap();
@@ -239,7 +239,7 @@ fn paint_keep_reuses_siblings_and_invalidates_only_versioned_shape_leaf() {
     );
     rt.core_mut().paint.keep.or_insert().strict_check = true;
     rt.frame(0.0);
-    let total_nodes = rt.core().tree.nodes.len();
+    let total_nodes = rt.core().tree.live_len();
     assert_eq!(total_nodes, 7);
     assert_eq!(rt.core().tree.versioned_shape_nodes.len(), 1);
     assert_eq!(calls.get(), 1);
@@ -364,7 +364,7 @@ fn quiet_hold_keeps_idle_frame_unchanged_and_preserves_pending_rev_for_next_draw
     assert_eq!(calls.get(), 2, "Live repaint must build rev 1 exactly once");
     assert!(rect_widths(&rt).contains(&20.0));
     // Single-frame PaintKeep counts must not double-count both builds.
-    let total_nodes = rt.core().tree.nodes.len() as u32;
+    let total_nodes = rt.core().tree.live_len() as u32;
     let k = rt.core().paint.keep.or_init();
     assert_eq!(k.frame_hits + k.frame_misses, total_nodes);
 }
@@ -397,7 +397,7 @@ fn unmemoized_view_rebuild_carries_last_painted_rev_for_same_rc_cell() {
         r.frame(1.0 / 60.0);
     });
     let idx = rt.core().tree.versioned_shape_nodes[0];
-    let sb = rt.core().tree.nodes[idx].vis.cold.get().unwrap().shape_builder.as_ref().unwrap();
+    let sb = rt.core().tree.node(idx).vis.cold.get().unwrap().shape_builder.as_ref().unwrap();
     assert_eq!(sb.effective_rev(PassiveShapeMode::Hold), 0, "carried last_painted_rev must stay 0");
     assert!(rt.core().has_dirty_versioned_shape());
 }
@@ -519,11 +519,11 @@ fn enclosing_cache_layer_invalidates_for_single_and_shared_rev_sibling_charts() 
         .tree
         .versioned_shape_nodes
         .iter()
-        .map(|&i| rt.core().tree.nodes[i].id.0)
+        .map(|&i| rt.core().tree.node(i).id.0)
         .collect();
     assert_eq!(ids, vec![3, 4]);
 
-    let cache_id = rt.core().tree.nodes[0].id;
+    let cache_id = rt.core().tree.node(0).id;
     let sig0 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig0);
 

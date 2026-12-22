@@ -101,12 +101,12 @@ fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
             .tree
             .node_index
             .get(ida)
-            .map(|&i| a.tree.nodes[i].path.as_str());
+            .map(|&i| a.tree.node(i).path.as_str());
         let pb = b
             .tree
             .node_index
             .get(idb)
-            .map(|&i| b.tree.nodes[i].path.as_str());
+            .map(|&i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit[{idx}] path");
         assert_eq!(
             ra.map(f32::to_bits),
@@ -115,8 +115,8 @@ fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
         );
     }
     assert_eq!(
-        a.tree.nodes.len(),
-        b.tree.nodes.len(),
+        a.tree.live_len(),
+        b.tree.live_len(),
         "{label}: node count"
     );
     for (idx, (na, nb)) in a.tree.nodes.iter().zip(&b.tree.nodes).enumerate() {
@@ -553,12 +553,12 @@ fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted
             let k = rt.core().paint.keep.or_init();
             assert_eq!(
                 k.recs.len(),
-                rt.tree.nodes.len(),
+                rt.tree.live_len(),
                 "{mode}/{label}: recs len"
             );
             assert_eq!(
                 k.shift.len(),
-                rt.tree.nodes.len(),
+                rt.tree.live_len(),
                 "{mode}/{label}: shift len"
             );
             assert!(
@@ -622,7 +622,7 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
     assert!(rt.core().commit.prev_summary_matches(
         g1,
         rt.core().commit.memo.present_len,
-        rt.core().tree.nodes.len(),
+        rt.core().tree.live_len(),
         rt.core().tree.nodes.as_ptr() as usize,
     ));
 
@@ -704,16 +704,12 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
         let pill_idx = rt
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("pill-a"))
+            .find_slot(|n| n.key.as_deref() == Some("pill-a"))
             .expect("pill-a node");
         let nav_idx = rt
             .core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("nav"))
+            .find_slot(|n| n.key.as_deref() == Some("nav"))
             .expect("nav node");
         let nav_len = rt.core().paint.keep.or_init().recs[nav_idx].end as usize - nav_idx;
         assert!(nav_len >= 4, "{mode}: nav subtree must contain nav + tab-a + text + pill-a");
@@ -839,11 +835,11 @@ fn scan_clean_gates_on_prev_keep_without_poisoning_folded_layer_owner() {
     rt.frame(0.0);
 
     let key_idx = |rt: &Runtime<State>, key: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
     };
     let wrap_i = key_idx(&rt, "fold-wrap");
     let box_i = key_idx(&rt, "fold-box");
-    let box_epoch0 = rt.core().tree.nodes[box_i].epoch;
+    let box_epoch0 = rt.core().tree.node(box_i).epoch;
     assert!(rt.core().paint.keep.or_init().recs[wrap_i].keep(), "folding owner stays keepable");
     assert!(!rt.core().paint.keep.or_init().recs[box_i].keep(), "folded child loses keep");
 
@@ -887,7 +883,7 @@ fn scan_clean_gates_on_prev_keep_without_poisoning_folded_layer_owner() {
     });
     let wi = key_idx(&rt, "fold-wrap");
     let bi = key_idx(&rt, "fold-box");
-    assert_eq!(rt.core().tree.nodes[bi].epoch, box_epoch0, "memo child keeps epoch");
+    assert_eq!(rt.core().tree.node(bi).epoch, box_epoch0, "memo child keeps epoch");
     assert!(!rt.core().paint.keep.or_init().scan_flag(wi, SCAN_CLEAN));
     assert!(!rt.core().paint.keep.or_init().scan_flag(bi, SCAN_CLEAN));
     assert!(d_fold[PaintKeepMissReason::KeepDisabled as usize] >= 1, "d_fold={d_fold:?}");
@@ -998,7 +994,7 @@ fn subtree_unfit_skips_poisoned_ancestor_inh_keys_and_preserves_keepable() {
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
-    let idx = |rt: &Runtime<State>, k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let idx = |rt: &Runtime<State>, k: &str| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
     rt.update(|s, tx| { tx.instant(); s.tick = 1; s.dirty_leaf = true; });
     rt.frame(1.0 / 60.0);
     let mut fresh = Runtime::new(rt.state.clone(), view, (200.0, 160.0), env);
@@ -1054,7 +1050,7 @@ fn set_inst_end_relocation_clears_kept_copy_chain_and_blocks_zero_delta_copy() {
     rt.frame(0.0);
     rt.update(|s, tx| { tx.instant(); s.tick = 1; });
     rt.frame(1.0 / 60.0);
-    let idx = |k: &str| rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap();
+    let idx = |k: &str| rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap();
     let (ri, oi, wi, lai, lbi, si) = (idx("root"), idx("outer"), idx("wrap"), idx("leaf-a"), idx("leaf-b"), idx("sib"));
     let (o_end, w_end, s_end, wrap_base0) = {
         let k = rt.core().paint.keep.or_init();

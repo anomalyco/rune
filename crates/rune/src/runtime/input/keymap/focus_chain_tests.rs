@@ -67,7 +67,7 @@ fn closing_modal_overlay_that_shrinks_tree_does_not_panic_in_keymap_focus_chain(
         .bind_when("ctrl+w", "Drawer", "drawer.close");
     let mut rt = Runtime::new(S::default(), view, (300.0, 200.0), Env::new(true, 1.0)).with_keymap(km);
     rt.frame(0.0);
-    let base_len = rt.core().tree.nodes.len();
+    let base_len = rt.core().tree.live_len();
 
     rt.update(|s, _| s.drawer_open = true);
     rt.frame(0.0);
@@ -84,7 +84,7 @@ fn closing_modal_overlay_that_shrinks_tree_does_not_panic_in_keymap_focus_chain(
     assert!(!rt.state.drawer_open);
     assert_eq!(rt.state.fired, vec!["drawer.close"]);
     assert!(rt.core().active_modal().is_none());
-    assert!(rt.core().tree.nodes.len() <= modal_idx);
+    assert!(rt.core().tree.live_len() <= modal_idx);
 
     // Subsequent key dispatch runs cleanly against the shrunk workspace tree.
     rt.key(ctrl('p'));
@@ -198,9 +198,9 @@ fn keymap_focus_chain_handles_stale_oob_modal_and_layer_scope_after_tree_shrinks
     assert!(!rt.core().node_disabled(stale_modal));
 
     let chain = rt.core().keymap_focus_chain(None);
-    assert!(chain.iter().all(|&j| j < rt.core().tree.nodes.len()));
+    assert!(chain.iter().all(|&j| j < rt.core().tree.live_len()));
     let scoped = rt.core().keymap_focus_chain(Some(stale_modal));
-    assert!(scoped.iter().all(|&j| j < rt.core().tree.nodes.len()));
+    assert!(scoped.iter().all(|&j| j < rt.core().tree.live_len()));
     let scope = rt.core().current_keymap_scope(Some(stale_modal));
     assert_eq!(scope.layer_path, None);
 
@@ -239,12 +239,12 @@ fn keymap_focus_chain_stops_cleanly_on_oob_or_cyclic_parent_links() {
     rt.update(|_, tx| tx.focus("leaf", true));
     rt.frame(0.0);
 
-    let len = rt.core().tree.nodes.len();
+    let len = rt.core().tree.live_len();
     let leaf = rt.core().focused_index().expect("leaf should be focused");
-    let branch = rt.core().tree.nodes[leaf].parent().expect("leaf should have parent");
+    let branch = rt.core().tree.node(leaf).parent().expect("leaf should have parent");
 
     // 1. Out-of-bounds parent link must terminate without panicking.
-    rt.core_mut().tree.nodes[leaf].set_parent(Some(len + 10));
+    rt.core_mut().tree.node_mut(leaf).set_parent(Some(len + 10));
     let oob_chain = rt.core().keymap_focus_chain(None);
     assert_eq!(oob_chain, vec![leaf]);
     assert!(!rt.core().node_disabled(leaf));
@@ -252,8 +252,8 @@ fn keymap_focus_chain_stops_cleanly_on_oob_or_cyclic_parent_links() {
     assert!(!rt.is_action_available("root.cmd"));
 
     // 2. Cyclic parent links must terminate without looping or duplicating nodes.
-    rt.core_mut().tree.nodes[leaf].set_parent(Some(branch));
-    rt.core_mut().tree.nodes[branch].set_parent(Some(leaf));
+    rt.core_mut().tree.node_mut(leaf).set_parent(Some(branch));
+    rt.core_mut().tree.node_mut(branch).set_parent(Some(leaf));
     let cyclic_chain = rt.core().keymap_focus_chain(None);
     assert_eq!(cyclic_chain, vec![leaf, branch]);
     assert!(!rt.core().node_disabled(leaf));

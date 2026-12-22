@@ -358,8 +358,8 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let msg_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("msg")).unwrap();
-    let msg_id = rt.tree.nodes[msg_idx].id;
+    let msg_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("msg")).unwrap();
+    let msg_id = rt.tree.node(msg_idx).id;
 
     let next_dt = |rt: &Runtime<StreamRow>| -> f64 {
         if rt.animating {

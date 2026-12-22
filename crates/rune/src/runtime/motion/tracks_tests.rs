@@ -469,7 +469,7 @@ fn growth_settled_prefix_advances_clamps_and_matches_full_scan() {
     let mut rt = make();
     let mut full = make();
     let node_id = |r: &Runtime<State>, key: &str| r.tree.nodes.iter().find(|n| n.named(key)).expect(key).id;
-    let node_ix = |r: &Runtime<State>, key: &str| r.tree.nodes.iter().position(|n| n.named(key)).expect(key);
+    let node_ix = |r: &Runtime<State>, key: &str| r.tree.find_slot(|n| n.named(key)).expect(key);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let assert_eq_growth = |a: &Runtime<State>, b: &Runtime<State>, stack_id, label: &str| {
         let sa = &a.motion.stacks[&stack_id];
@@ -595,7 +595,7 @@ fn growth_place_prefix_invalidates_on_land_frame_instant_set_frame_and_live_rect
     }
 
     let node_id = |r: &Runtime<State>, key: &str| r.tree.nodes.iter().find(|n| n.named(key)).expect(key).id;
-    let node_ix = |r: &Runtime<State>, key: &str| r.tree.nodes.iter().position(|n| n.named(key)).expect(key);
+    let node_ix = |r: &Runtime<State>, key: &str| r.tree.find_slot(|n| n.named(key)).expect(key);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let step_pair = |a: &mut Runtime<State>, b: &mut Runtime<State>, dt: f64| {
         let will_step = b.motion.growth_active() || b.commit.dirty;

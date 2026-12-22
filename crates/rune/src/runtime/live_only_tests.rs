@@ -209,9 +209,9 @@ fn debug_check_does_not_blame_live_only_for_layout_feedback_before_a_key() {
     rt.frame(0.5);
     // A layout callback changed view state, then a checked event, then another key
     // forces the queue's mid-frame commit rather than the final commit.
-    rt.tree.nodes[0].handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
+    rt.tree.node_mut(0).handlers.on_layout = Some(Rc::new(|s, _, _| s.cast::<S>().unwrap().count += 1));
     rt.core_mut().nodes_replaced();
-    rt.frame.queue.push(Action::Layout(rt.tree.nodes[0].path.clone(), [0.0; 4]));
+    rt.frame.queue.push(Action::Layout(rt.tree.node(0).path.clone(), [0.0; 4]));
     rt.key_up(KeyEvent { key: Key::Right, mods: Mods::default() });
     rt.key(KeyEvent { key: Key::Left, mods: Mods::default() });
     rt.frame(0.0);
@@ -265,7 +265,7 @@ fn local_points_follow_scroll_offsets_in_windows_and_overlays() {
         rt.host.native_overlay = overlay;
         rt.frame(0.0);
         rt.update(|_, tx| tx.scroll_to_y("scroll", 100.0)); rt.frame(0.0);
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("target")).unwrap();
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("target")).unwrap();
         let r = rt.paint.drawn[i];
         let p = rt.pointer_event(i, r[0] + 15.0, r[1] + 30.0);
         assert_eq!((p.x, p.y), (10.0, 20.0));

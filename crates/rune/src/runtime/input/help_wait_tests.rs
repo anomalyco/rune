@@ -319,7 +319,7 @@ fn help_changes_and_over_ref_match_element_link_forced_and_suppressed_transition
     assert_eq!(rt.help_tooltip().map(|(t, _)| t), Some("Row B tip"));
 
     // Link targets on the same text node carry distinct link indices in OverRef / help_changes.
-    let links_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("links")).expect("links node");
+    let links_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("links")).expect("links node");
     let boxes = rt.link_boxes(links_i, rt.drawn_box(links_i));
     let box_for = |idx: usize| boxes.iter().find(|&&(k, _)| k == idx).expect("link box").1;
     let a = box_for(0);

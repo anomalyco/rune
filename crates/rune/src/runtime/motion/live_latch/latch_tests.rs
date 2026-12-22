@@ -67,23 +67,19 @@ fn clean_memo_reused_live_node_preserves_shared_cold_and_rare_cow() {
 
     let steady_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("steady-live"))
+        .find_slot(|n| n.key.as_deref() == Some("steady-live"))
         .unwrap();
     let tween_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("flat-tween"))
+        .find_slot(|n| n.key.as_deref() == Some("flat-tween"))
         .unwrap();
 
     // Hold shared clones of `NodeCold` and `NodeRare` (modeling shared memo/parked ownership) so
     // any unconditional `get_mut_if_some()` would trigger `Rc::make_mut` and drop strong_count to 1.
-    let steady_cold_shared = rt.tree.nodes[steady_idx].cold.extra().unwrap().cold.clone();
-    let steady_rare_shared = rt.tree.nodes[steady_idx].cold.get().unwrap().rare.clone();
-    let tween_cold_shared = rt.tree.nodes[tween_idx].cold.extra().unwrap().cold.clone();
-    let tween_rare_shared = rt.tree.nodes[tween_idx].cold.get().unwrap().rare.clone();
+    let steady_cold_shared = rt.tree.node(steady_idx).cold.extra().unwrap().cold.clone();
+    let steady_rare_shared = rt.tree.node(steady_idx).cold.get().unwrap().rare.clone();
+    let tween_cold_shared = rt.tree.node(tween_idx).cold.extra().unwrap().cold.clone();
+    let tween_rare_shared = rt.tree.node(tween_idx).cold.get().unwrap().rare.clone();
     assert_eq!(steady_cold_shared.strong_count(), 2);
     assert_eq!(steady_rare_shared.strong_count(), 2);
     assert_eq!(tween_cold_shared.strong_count(), 2);
@@ -95,8 +91,8 @@ fn clean_memo_reused_live_node_preserves_shared_cold_and_rare_cow() {
         rt.frame(1.0 / 60.0);
     }
 
-    let steady_node = &rt.tree.nodes[steady_idx];
-    let tween_node = &rt.tree.nodes[tween_idx];
+    let steady_node = rt.tree.node(steady_idx);
+    let tween_node = rt.tree.node(tween_idx);
     assert_eq!(
         steady_cold_shared.strong_count(),
         2,

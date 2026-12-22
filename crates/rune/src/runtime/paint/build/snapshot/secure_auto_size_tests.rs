@@ -47,7 +47,7 @@ fn node_local_size<S: 'static>(rt: &Runtime<S>, key: &str) -> (f32, f32) {
 }
 
 fn node_target_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node with key {key:?}"));
+    let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node with key {key:?}"));
     rt.core().node_target(i)
 }
 
@@ -495,9 +495,7 @@ fn growth_row_revealed_secure_field_masks_row_height_and_restores_live_paint_sta
     let node_idx = |rt: &Runtime<State>, key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node with key {key:?}"))
     };
 

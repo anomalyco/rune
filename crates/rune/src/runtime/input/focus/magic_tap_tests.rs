@@ -299,11 +299,9 @@ fn magic_tap_respects_disabled_inert_and_modal_boundaries() {
     let inert_idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("inert-child"))
+        .find_slot(|n| n.key.as_deref() == Some("inert-child"))
         .expect("inert-child node");
-    let inert_ak_id = crate::a11y::tree::element_id(rt.core().tree.nodes[inert_idx].id);
+    let inert_ak_id = crate::a11y::tree::element_id(rt.core().tree.node(inert_idx).id);
     assert!(!rt.perform_magic_tap_node(inert_ak_id));
     assert_eq!(rt.state.log, ["app"]);
 

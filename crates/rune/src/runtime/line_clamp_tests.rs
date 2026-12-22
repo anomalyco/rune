@@ -28,11 +28,11 @@ fn clamp(content: &'static str, lines: usize, marked: Option<(usize, usize)>, wi
 }
 
 fn node_idx<S>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
 fn node(rt: &Runtime<S>) -> &Node {
-    &rt.tree.nodes[node_idx(rt, "t")]
+    rt.tree.node(node_idx(rt, "t"))
 }
 
 /// The string node "t" draws, its cut, its line count and its height in points.
@@ -201,7 +201,7 @@ fn a_text_field_ignores_the_clamp_and_truncation() {
     rt.frame(0.0);
     for key in ["t", "u"] {
         let idx = node_idx(&rt, key);
-        let n = &rt.tree.nodes[idx];
+        let n = rt.tree.node(idx);
         let t = n.text().unwrap();
         assert!(n.elided.is_none() && t.max_lines == 0 && !t.truncate, "{key}");
         let r = rt.core().node_target(idx);

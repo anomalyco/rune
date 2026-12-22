@@ -76,7 +76,7 @@ fn fade_below_header_keeps_clipping_rows_during_push_off_without_clipping_incomi
             assert!((rb[1] - expected_bottom).abs() < 0.5, "scale {scale} y={scroll_y}: hdr-b rect {rb:?}");
 
             // Section A's inherited paint state must clip at hdr-a's bottom with no fade ramp.
-            let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
+            let sec_a_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sec-a")).unwrap();
             let sec_a_inh = rt.core().paint.inh_scratch[sec_a_idx];
             let sec_a_pclip = rt.core().paint.inh_paint_clip_of(&sec_a_inh);
             let sec_a_cold = rt.core().paint.inh_cold_of(&sec_a_inh);
@@ -126,8 +126,8 @@ fn fade_below_header_keeps_clipping_rows_during_push_off_without_clipping_incomi
         // section B takes over pinning at the top.
         rt.update(|_, tx| tx.scroll_to_instant("scroll", 0.0, 360.0));
         rt.frame(0.0);
-        let sec_a_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-a")).unwrap();
-        let sec_b_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sec-b")).unwrap();
+        let sec_a_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sec-a")).unwrap();
+        let sec_b_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sec-b")).unwrap();
         assert!(!rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_a_idx), "offscreen sec-a leaves sticky_bands");
         assert!(rt.core().scroll.sticky_bands.iter().any(|b| b.parent == sec_b_idx), "pinned sec-b enters sticky_bands");
         assert_eq!(el_rect(&rt, "hdr-b"), [0.0, 0.0, 200.0, 28.0]);

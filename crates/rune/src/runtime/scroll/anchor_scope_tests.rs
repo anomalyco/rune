@@ -130,7 +130,7 @@ fn capture_anchor_keeps_scopes_to_pending_retained_regions() {
     assert!(rt.core().scroll.scoped_anchors_skipped);
     for k in rt.core().scroll.requests.keeps() {
         let vi = rt.core().tree.index_of_path(k.viewport.as_str()).unwrap();
-        assert_eq!(k.viewport.ptr_addr(), rt.core().tree.nodes[vi].path.ptr_addr());
+        assert_eq!(k.viewport.ptr_addr(), rt.core().tree.node(vi).path.ptr_addr());
     }
 
     rt.core_mut().scroll.requests.step(Event::Cancel);

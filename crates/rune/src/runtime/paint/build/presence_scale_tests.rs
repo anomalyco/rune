@@ -422,7 +422,7 @@ fn exiting_screen_text_descendant_past_present_len_blocks_gpu_presence_scale() {
         panel.scale,
     );
     assert!(
-        rt.core().tree.nodes.len() > rt.core().commit.memo.present_len,
+        rt.core().tree.live_len() > rt.core().commit.memo.present_len,
         "exiting screen_text child must sit in nodes[present_len..]",
     );
     assert!(

@@ -69,7 +69,7 @@ fn live_text_copied_between_changes_and_repainted_on_update() {
     };
 
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
 
     let mut rt = make_rt("100.00 bar", "200.00 bar", "short", "ok", "one", "fit");
@@ -761,7 +761,7 @@ fn a_kept_child_paints_again_when_its_parent_starts_or_stops_dissolving() {
         fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
-        let child = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("child")).unwrap();
+        let child = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("child")).unwrap();
         assert_eq!(
             strict.core().paint.keep.or_init().scan_flag(child, SCAN_CLEAN),
             expect_clean,
@@ -821,13 +821,13 @@ fn kept_opaque_child_repaints_when_sibling_toggles_dissolve_parent() {
         fresh.core_mut().paint.keep.or_insert().off_once = true;
         fresh.frame(1.0 / 60.0);
 
-        let root = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("root")).unwrap();
+        let root = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("root")).unwrap();
         assert_eq!(
             strict.core().paint.dissolve_scratch()[root],
             expect_dissolve,
             "step {step} alpha={alpha}: root dissolve state mismatch"
         );
-        let kept = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("kept")).unwrap();
+        let kept = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("kept")).unwrap();
         assert_eq!(
             strict.core().paint.keep.or_init().scan_flag(kept, SCAN_CLEAN),
             expect_clean,
@@ -883,7 +883,7 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     }
 
     let idx_of = |rt: &Runtime<State>, k: &str| {
-        rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(k)).unwrap()
     };
     let live_i = idx_of(&strict, "live_cjk");
     let stat_i = idx_of(&strict, "static_cjk");
@@ -891,10 +891,10 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     assert!(strict.core().paint.keep.or_init().scan_flag(live_i, SCAN_CLEAN), "steady live CJK label is kept");
     assert!(strict.core().paint.keep.or_init().scan_flag(stat_i, SCAN_CLEAN), "steady static CJK label is kept");
 
-    let live_epoch0 = strict.core().tree.nodes[live_i].epoch;
-    let stat_epoch0 = strict.core().tree.nodes[stat_i].epoch;
-    let live_layout0 = strict.core().tree.nodes[live_i].text_layout().unwrap().clone();
-    let stat_layout0 = strict.core().tree.nodes[stat_i].text_layout().unwrap().clone();
+    let live_epoch0 = strict.core().tree.node(live_i).epoch;
+    let stat_epoch0 = strict.core().tree.node(stat_i).epoch;
+    let live_layout0 = strict.core().tree.node(live_i).text_layout().unwrap().clone();
+    let stat_layout0 = strict.core().tree.node(stat_i).text_layout().unwrap().clone();
 
     let (orig_sans, orig_mono) = {
         let (s, m) = strict.text.families();
@@ -916,10 +916,10 @@ fn paint_keep_repaints_relayout_cjk_text_after_text_epoch_change() {
     fresh.frame(dt);
 
     assert_eq!(strict.stats.relayouts, relayouts0 + 1, "font change must commit via Relayout");
-    assert_ne!(strict.core().tree.nodes[live_i].epoch, live_epoch0, "live CJK paint epoch must bump");
-    assert_ne!(strict.core().tree.nodes[stat_i].epoch, stat_epoch0, "static CJK paint epoch must bump");
-    assert_ne!(strict.core().tree.nodes[live_i].text_layout().unwrap().address(), live_layout0.address());
-    assert_ne!(strict.core().tree.nodes[stat_i].text_layout().unwrap().address(), stat_layout0.address());
+    assert_ne!(strict.core().tree.node(live_i).epoch, live_epoch0, "live CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.node(stat_i).epoch, stat_epoch0, "static CJK paint epoch must bump");
+    assert_ne!(strict.core().tree.node(live_i).text_layout().unwrap().address(), live_layout0.address());
+    assert_ne!(strict.core().tree.node(stat_i).text_layout().unwrap().address(), stat_layout0.address());
     #[cfg(debug_assertions)]
     assert_eq!(strict.core().paint.keep.or_init().check_mismatches, 0, "zero PaintKeep mismatches on relayout frame");
     assert_eq!(

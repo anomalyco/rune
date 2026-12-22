@@ -300,8 +300,8 @@ fn focus_within_ring_except_supports_multiple_keys_wrappers_siblings_outer_cards
     assert_eq!(count_ring(&rt, BTN_RING), 0, "descendant with same key is excluded");
 
     // Verify deduplication and zero cold allocation for empty key.
-    let ga_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("group-a")).unwrap();
-    assert_eq!(rt.core().tree.nodes[ga_idx].focus.ring_except.len(), 3, "duplicates & empty ignored");
+    let ga_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("group-a")).unwrap();
+    assert_eq!(rt.core().tree.node(ga_idx).focus.ring_except.len(), 3, "duplicates & empty ignored");
     let bare = el().focus_within_ring_except("");
     assert!(bare.cold.focus.is_empty(), "empty key must not allocate FocusSpec");
 }

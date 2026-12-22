@@ -946,7 +946,7 @@ fn paint_keep_scroll_and_resize_repaint_clip_culled_dashed_strokes() {
         Env::new(true, 1.0),
     );
     use crate::runtime::paint::keep::shift::{SHIFT_OFF, SHIFT_VIS};
-    let long_i = copy.tree.nodes.iter().position(|n| n.vis.has_shape()).unwrap();
+    let long_i = copy.tree.find_slot(|n| n.vis.has_shape()).unwrap();
     let lk = copy.paint.keep.or_init();
     assert_eq!(lk.shift[long_i].flags & (SHIFT_VIS | SHIFT_OFF), 0, "clip-culled dashed stroke must clear SHIFT_VIS/SHIFT_OFF");
     assert!(!lk.recs[long_i].layout_vis(), "clip-culled dashed stroke must clear layout_vis");
@@ -954,7 +954,7 @@ fn paint_keep_scroll_and_resize_repaint_clip_culled_dashed_strokes() {
     short_rt.set_system_reduced_motion(false);
     short_rt.paint.keep.or_insert().force_copy = true;
     short_rt.frame(0.0);
-    let short_i = short_rt.tree.nodes.iter().position(|n| n.vis.has_shape()).unwrap();
+    let short_i = short_rt.tree.find_slot(|n| n.vis.has_shape()).unwrap();
     let sk = short_rt.paint.keep.or_init();
     assert_eq!(sk.shift[short_i].flags & (SHIFT_VIS | SHIFT_OFF), SHIFT_VIS | SHIFT_OFF, "unclipped dashed stroke must keep SHIFT_VIS|SHIFT_OFF");
     assert!(sk.recs[short_i].layout_vis(), "unclipped dashed stroke must keep layout_vis");

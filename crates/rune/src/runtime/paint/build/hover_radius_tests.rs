@@ -74,9 +74,7 @@ fn find_snapshot_border_radii(snap: &FrameSnapshot, x: f32, y: f32, w: f32) -> [
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
@@ -223,7 +221,7 @@ fn hover_radius_switches_fill_border_shadows_and_snapshot_without_commit_layout_
 
     // Paint probe and FrameSnapshot both match the resolved 12.0 corner radius.
     let paints = rt.core().paints();
-    let a_path = rt.core().tree.nodes[idx_of(&rt, "row_a")].path.clone();
+    let a_path = rt.core().tree.node(idx_of(&rt, "row_a")).path.clone();
     assert!((paints[&(a_path.to_string(), false)].sizes[S_RADIUS] - 12.0).abs() < 1e-4);
     let snap = rt.frame_snapshot(0.0).snapshot;
     assert_eq!(find_snapshot_fill_radii(&snap, "row_a"), [12.0; 4]);

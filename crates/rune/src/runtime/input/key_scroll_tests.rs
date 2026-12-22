@@ -208,7 +208,7 @@ fn keyboard_scroll_on_virtual_rows_remounts_without_rebuilding_view() {
     let deep_offset = scroll_offset(&rt, "scroll");
     assert!(deep_offset > 15000.0, "End + PageUp must reach deep into virtual list, got {deep_offset}");
     assert!(
-        rt.tree.nodes.iter().any(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r4"))),
+        rt.tree.find_slot(|n| n.key.as_deref().is_some_and(|k| k.starts_with("r4"))).is_some(),
         "virtual rows near the bottom must mount on keyboard scroll"
     );
 
@@ -216,7 +216,7 @@ fn keyboard_scroll_on_virtual_rows_remounts_without_rebuilding_view() {
     rt.frame(0.016);
     assert_eq!(scroll_offset(&rt, "scroll"), 0.0, "Home must scroll back to top");
     assert!(
-        rt.tree.nodes.iter().any(|n| n.key.as_deref() == Some("r0")),
+        rt.tree.find_slot(|n| n.key.as_deref() == Some("r0")).is_some(),
         "top virtual row must remount after Home"
     );
     assert_eq!(
@@ -718,8 +718,8 @@ fn keyboard_page_to_sanitizes_non_finite_page_offset_bounds_and_target() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let idx = rt.tree.nodes.iter().position(|n| n.named("vp")).expect("vp");
-    let id = rt.tree.nodes[idx].id;
+    let idx = rt.tree.find_slot(|n| n.named("vp")).expect("vp");
+    let id = rt.tree.node(idx).id;
     let st = rt.scroll.scrolls.get_mut(&id).expect("state");
     st.offset = 50.0;
     st.x.offset = 40.0;

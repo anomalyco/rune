@@ -287,7 +287,7 @@ fn mirror_in_rtl_icon_rotation_matches_gpu_orientation_in_snapshot() {
     );
     assert!(approx(rot_mr, FRAC_PI_4, 1e-5), "expected +FRAC_PI_4 inside MirrorX, got {rot_mr}");
 
-    let gpu_turn = rt.core().tree.nodes[i_mr].vis.icon_turn;
+    let gpu_turn = rt.core().tree.node(i_mr).vis.icon_turn;
     assert!(approx(gpu_turn, -FRAC_PI_4, 1e-5), "GPU icon_turn should be negated: {gpu_turn}");
     // Compare transformed unit vector `(1, 0)` (tip of a right-pointing chevron) under both pipelines.
     let probe = [1.0, 0.0];

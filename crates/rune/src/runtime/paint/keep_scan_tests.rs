@@ -26,7 +26,7 @@ fn make(mark: bool) -> Runtime<State> {
     let mut rt = Runtime::new(State { mark: None }, view, (320.0, 320.0), Env::new(true, 2.0));
     rt.frame(0.0);
     if mark {
-        rt.state.mark = Some(rt.core().tree.nodes[idx(&rt, "t2")].path.to_string());
+        rt.state.mark = Some(rt.core().tree.node(idx(&rt, "t2")).path.to_string());
         rt.invalidate();
         rt.frame(1.0 / 60.0);
     }
@@ -34,7 +34,7 @@ fn make(mark: bool) -> Runtime<State> {
 }
 
 fn idx(rt: &Runtime<State>, key: &str) -> usize {
-    rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap()
+    rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap()
 }
 
 fn assert_same<S: 'static>(copy: &Runtime<S>, fresh: &Runtime<S>, label: &str) {
@@ -206,8 +206,8 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
         r.frame(0.0);
         r.frame(dt);
     }
-    let wrap_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("wrap")).unwrap();
-    let icon_idx = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
+    let wrap_idx = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("wrap")).unwrap();
+    let icon_idx = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("icon")).unwrap();
     assert!(strict.core().paint.keep.or_init().recs[wrap_idx].keep(), "folding owner itself remains keepable");
     assert!(!strict.core().paint.keep.or_init().recs[icon_idx].keep(), "folded descendant cannot be copied independently");
     copy.core_mut().paint.keep.or_insert().force_copy = true;
@@ -259,9 +259,9 @@ fn folded_layer_descendants_never_copy_independently_while_owner_stays_keepable(
             r.frame(dt);
         }
         // Verify nested folding keeps the outermost owner keepable while clearing inner and icon.
-        let outer_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("outer")).unwrap();
-        let inner_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("inner")).unwrap();
-        let icon_i = strict.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("icon")).unwrap();
+        let outer_i = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("outer")).unwrap();
+        let inner_i = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("inner")).unwrap();
+        let icon_i = strict.core().tree.find_slot(|n| n.key.as_deref() == Some("icon")).unwrap();
         assert!(strict.core().paint.keep.or_init().recs[outer_i].keep(), "outer folded owner stays keepable");
         assert!(!strict.core().paint.keep.or_init().recs[inner_i].keep(), "inner folded scope is not independently keepable");
         assert!(!strict.core().paint.keep.or_init().recs[icon_i].keep(), "leaf under nested fold is not independently keepable");
@@ -744,9 +744,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
     let find = |rt: &Runtime<()>, key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some(key))
+            .find_slot(|n| n.key.as_deref() == Some(key))
             .unwrap()
     };
     let (r0, r1, r2, r3, r4, r5, vp) = (
@@ -762,12 +760,12 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
     // 1. Direct exhaustive parity between O(K) `prepare_scan_ctx` + `own_and_dynamic` and
     //    ground-truth `dynamic_ok` across all 5 sparse exclusion sources simultaneously.
     for rt in [&mut copy, &mut fresh] {
-        let id0 = rt.core().tree.nodes[r0].id;
-        let id1 = rt.core().tree.nodes[r1].id;
-        let id2 = rt.core().tree.nodes[r2].id;
-        let p3 = rt.core().tree.nodes[r3].path.to_string();
-        let p4 = rt.core().tree.nodes[r4].path.clone();
-        let pvp = rt.core().tree.nodes[vp].path.clone();
+        let id0 = rt.core().tree.node(r0).id;
+        let id1 = rt.core().tree.node(r1).id;
+        let id2 = rt.core().tree.node(r2).id;
+        let p3 = rt.core().tree.node(r3).path.to_string();
+        let p4 = rt.core().tree.node(r4).path.clone();
+        let pvp = rt.core().tree.node(vp).path.clone();
 
         rt.core_mut().motion.set_reveal_for_test(
             id0,
@@ -839,7 +837,7 @@ fn scan_dynamic_excl_matches_dynamic_ok_and_sticky_ancestors_reuse_with_holds() 
         0,
         "unaffected sibling row-5 must stay clear of SCAN_DYNAMIC_EXCL"
     );
-    let n = copy.core().tree.nodes.len();
+    let n = copy.core().tree.live_len();
     for i in 0..n {
         let (_, fast_fit) = super::own_and_dynamic(copy.core(), &ctx, i);
         let flags = copy.core().paint.keep.or_init().scan_flags[i];

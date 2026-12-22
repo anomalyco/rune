@@ -65,9 +65,7 @@ fn assert_bit_identical<S: 'static>(actual: &Runtime<S>, expected: &Runtime<S>, 
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 
@@ -607,8 +605,8 @@ fn live_shape_cache_invalidation_reuse_resize_subscription_and_loop_step() {
     // Subscriptions installed for both LiveShape and LiveRev.
     let sub_ls = rt.core().frame.live_subscription(ls.source.id()).expect("LiveShape subscribed");
     let sub_lr = rt.core().frame.live_subscription(lr.source.id()).expect("LiveRev subscribed");
-    let epoch_ls0 = rt.core().tree.nodes[idx_of(&rt, "ls")].epoch;
-    let cache_id = rt.core().tree.nodes[idx_of(&rt, "cached")].id;
+    let epoch_ls0 = rt.core().tree.node(idx_of(&rt, "ls")).epoch;
+    let cache_id = rt.core().tree.node(idx_of(&rt, "cached")).id;
     let sig0 = rt.core().paint.node_caches.or_init()[&cache_id].signature;
     rt.core_mut().text.atlas.resident_caches.insert(cache_id.0, sig0);
 
@@ -618,7 +616,7 @@ fn live_shape_cache_invalidation_reuse_resize_subscription_and_loop_step() {
         st.tick = 1;
     });
     rt.frame(1.0 / 60.0);
-    assert_eq!(rt.core().tree.nodes[idx_of(&rt, "ls")].epoch, epoch_ls0, "LiveShape should preserve keep_epoch");
+    assert_eq!(rt.core().tree.node(idx_of(&rt, "ls")).epoch, epoch_ls0, "LiveShape should preserve keep_epoch");
     assert!(Arc::ptr_eq(&rt.core().frame.live_subscription(ls.source.id()).unwrap(), &sub_ls));
     assert!(Arc::ptr_eq(&rt.core().frame.live_subscription(lr.source.id()).unwrap(), &sub_lr));
 

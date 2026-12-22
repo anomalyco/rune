@@ -313,11 +313,11 @@ fn clean_apply_spans_emits_maximal_subruns_around_group_fade_matched_and_looping
     let fade = idx_of(&rt.core().tree.nodes, "fade");
     let matched = idx_of(&rt.core().tree.nodes, "match");
     let spin = idx_of(&rt.core().tree.nodes, "spin");
-    let span_len = rt.core().tree.nodes.len() - sb;
+    let span_len = rt.core().tree.live_len() - sb;
     assert_eq!(span_len, 10);
 
     // Ensure `old.group_fade` is active on `fade` regardless of hover state.
-    rt.core_mut().tree.nodes[fade].set_group_fade(true);
+    rt.core_mut().tree.node_mut(fade).set_group_fade(true);
     let nodes = rt.core().tree.nodes.clone();
     let reused = [ReusedSpan { new_start: sb, old_start: sb, len: span_len, same_path: true, moved: false }];
     let empty_live = HashMap::default();
@@ -383,8 +383,8 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
 
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let p = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("panel")).unwrap();
-    let len = rt.core().tree.nodes.len() - p;
+    let p = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("panel")).unwrap();
+    let len = rt.core().tree.live_len() - p;
     assert_eq!(len, 4);
     let reused = [ReusedSpan { new_start: p, old_start: p, len, same_path: true, moved: false }];
     let empty_live = HashMap::default();
@@ -392,7 +392,7 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
 
     // 1. Live row entry must stay unskipped so `apply` sets `live_row` for unclean descendants.
     let mut live_rows = HashMap::default();
-    live_rows.insert(rt.core().tree.nodes[p].id, row_reorder::LiveRow { ink: true, shift: Some(0.0), joins: false });
+    live_rows.insert(rt.core().tree.node(p).id, row_reorder::LiveRow { ink: true, shift: Some(0.0), joins: false });
     let nodes = rt.core().tree.nodes.clone();
     {
         let core = rt.core();
@@ -401,7 +401,7 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
     assert_eq!(out.iter().map(|s| (s.new_start, s.len)).collect::<Vec<_>>(), vec![(p + 1, 3)]);
 
     // 2. Resting first `RowLayout::Snaps` child with `group_fade` still allows skipping later siblings.
-    rt.core_mut().tree.nodes[p + 1].set_group_fade(true);
+    rt.core_mut().tree.node_mut(p + 1).set_group_fade(true);
     let mut snaps_nodes = rt.core().tree.nodes.clone();
     for k in 1..len {
         snaps_nodes[p + k].set_in_row(RowLayout::Snaps);
@@ -417,7 +417,7 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
 
     // 3. Un-resting first `RowLayout::Snaps` child stops skipping remaining siblings in the span
     //    so `top_moved[p]` -> `slide_with_row` runs on them.
-    rt.core_mut().tree.nodes[p + 1].set_group_fade(false);
+    rt.core_mut().tree.node_mut(p + 1).set_group_fade(false);
     let sn_r = rt.core().node_local(p + 1);
     let mut sn_ov = HashMap::default();
     types::set_local_override(&mut sn_ov, &mut snaps_nodes[p + 1], MRect::new(sn_r.x, sn_r.y + 12.0, sn_r.w, sn_r.h));
@@ -432,7 +432,7 @@ fn clean_apply_spans_respects_snaps_first_child_flights_and_live_rows() {
     );
 
     // 4. Active matched flight inside the span prevents skipping its ancestors (`slid` propagation).
-    let flying_id = rt.core().tree.nodes[p + 2].id;
+    let flying_id = rt.core().tree.node(p + 2).id;
     let flying_rect = rt.core().node_local(p + 2);
     rt.core_mut().motion.flying.push((flying_id, flying_rect));
     {
@@ -811,7 +811,7 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
 
     let mut rt = Runtime::new(State { tick: 0 }, view, (320.0, 240.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let bi0 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("badge")).unwrap();
+    let bi0 = rt.tree.find_slot(|n| n.key.as_deref() == Some("badge")).unwrap();
     let (local0, target0) = (rt.node_local(bi0), rt.node_target(bi0));
     assert!(local0.x > 0.0 && local0.w == 28.0 && local0.h == 14.0, "inline badge placed: {local0:?}");
 
@@ -822,7 +822,7 @@ fn place_with_reused_stops_before_detached_inline_box_children_in_unchanged_memo
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.commit.memo_builds(), builds0, "inline-card memo must be reused");
-    let bi1 = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("badge")).unwrap();
+    let bi1 = rt.tree.find_slot(|n| n.key.as_deref() == Some("badge")).unwrap();
     assert_eq!(rt.node_local(bi1), local0);
     assert_eq!(rt.node_target(bi1), target0);
 }

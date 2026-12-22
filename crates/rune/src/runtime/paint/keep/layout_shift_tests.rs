@@ -23,9 +23,7 @@ pub(super) fn rgb(r: f32, g: f32, b: f32) -> Color {
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -367,7 +365,7 @@ fn suite3_gliding_snap_parent_retention_past_keep_120_and_reverse_retarget() {
         r.update(|s, _| s.shift_x = 260.0);
     }
     let parent_idx = node_idx(&rts[1], "framed-parent");
-    let parent_id = rts[1].tree.nodes[parent_idx].id;
+    let parent_id = rts[1].tree.node(parent_idx).id;
 
     // Run 145 forward frames (>= 140, well past Glides::KEEP = 120).
     for step in 1..=145 {
@@ -827,7 +825,7 @@ fn suite4_non_pow2_hit_right_edge_bit_exact_1_5x() {
         "1.5x 140pt button integer-pixel move (181px -> 193px) must reuse via layout_shift"
     );
     let btn_idx = node_idx(&rts[1], "btn-140");
-    let btn_id = rts[1].tree.nodes[btn_idx].id;
+    let btn_id = rts[1].tree.node(btn_idx).id;
     let copied_rect = rts[1].hit.hits.iter().find(|&&(id, _)| id == btn_id).expect("copied hit").1;
     let fresh_rect = rts[2].hit.hits.iter().find(|&&(id, _)| id == btn_id).expect("fresh hit").1;
     assert_eq!(copied_rect[2].to_bits(), 0x4386_5556, "copied right edge must be exact 0x43865556");

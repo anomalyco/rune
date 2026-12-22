@@ -22,9 +22,7 @@ use crate::{
 
 fn key_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
@@ -628,7 +626,7 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
     let (root_id, off_id, grand_id) = (core.tree.node(root_i).id, core.tree.node(off_i).id, core.tree.node(grand_i).id);
     let p0 = core.scene.presented(off_id).expect("off presented");
     assert!(p0.rect.y >= 250.0);
-    let n_nodes = core.tree.nodes.len();
+    let n_nodes = core.tree.live_len();
     {
         let k = core.paint.keep.or_insert();
         (k.recording, k.on, k.in_lifted) = (true, true, false);

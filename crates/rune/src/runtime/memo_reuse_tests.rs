@@ -25,7 +25,7 @@ fn maybe_memo(use_memo: bool, id: impl Into<String>, ver: impl std::hash::Hash, 
 
 fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     let scale = fresh_rt.env().scale;
-    assert_eq!(memo_rt.tree.nodes.len(), fresh_rt.tree.nodes.len(), "{step}: node count");
+    assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
     for (idx, (a, b)) in memo_rt.tree.nodes.iter().zip(&fresh_rt.tree.nodes).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
@@ -730,7 +730,7 @@ fn move_path_preserves_allocations_and_matches_fresh_across_exits_focus_selectio
 
     // Non-committing `content_height()` must leave `rt_m.tree.nodes` intact AND recycle `spare_nodes`.
     assert_eq!(rt_m.content_height(), rt_f.content_height(), "content_height matches");
-    assert!(rt_m.tree.spare_nodes.capacity() >= rt_m.tree.nodes.len(), "content_height recycled spare_nodes");
+    assert!(rt_m.tree.spare_nodes.capacity() >= rt_m.tree.live_len(), "content_height recycled spare_nodes");
     let (buf_a, buf_b) = (rt_m.tree.nodes.as_ptr() as usize, rt_m.tree.spare_nodes.as_ptr() as usize);
 
     for k in 0..4 {

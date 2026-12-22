@@ -87,7 +87,7 @@ fn a_leave_and_an_enter_in_one_frame_blame_neither_when_the_enter_changes_state(
     // The other order: the changing enter first, then a checked live-only leave.
     rt.frame(0.3);
     let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
-        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.node(p).key.as_deref() == Some(row)))
         .unwrap().path.clone();
     let (enter, leave) = (code(&rt, "r4"), code(&rt, "r3"));
     rt.frame.queue.push(Action::HoverChange(enter, true));
@@ -123,7 +123,7 @@ fn dragging_a_text_selection_across_hover_rows_blames_no_hover_handler() {
     // 2. Co-queuing a live-only HoverChange alongside a view-mutating selection drag still runs
     //    the debug live_only check and blames no hover handler.
     let code = |rt: &Runtime<Rows>, row: &str| rt.tree.nodes.iter()
-        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.nodes[p].key.as_deref() == Some(row)))
+        .find(|n| n.key.as_deref() == Some("code") && n.parent().is_some_and(|p| rt.tree.node(p).key.as_deref() == Some(row)))
         .unwrap().path.clone();
     rt.pointer_move(60.0, row_y(0));
     rt.pointer_down(60.0, row_y(0));

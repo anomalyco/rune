@@ -580,7 +580,7 @@ fn loop_step_rigid_scroll_works_alongside_sibling_sticky_and_unrelated_above_ove
             ref_sticky.frame(DT);
             assert_instances_byte_eq(&sticky_rt, &ref_sticky, &format!("sticky sidebar lifted={lifted} step={step}"));
         }
-        let hdr_idx = sticky_rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+        let hdr_idx = sticky_rt.core().tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
         assert!(sticky_rt.paint.drawn[hdr_idx][1].abs() < 0.5, "lifted={lifted}: sticky header must stay pinned at top, got y={}", sticky_rt.paint.drawn[hdr_idx][1]);
     }
 }
@@ -612,7 +612,7 @@ fn loop_step_scroll_disqualifies_viewport_owning_external_above_anchor_or_bounda
         ref_rt.set_system_reduced_motion(false);
         rt.frame(0.0);
         ref_rt.frame(0.0);
-        let pop_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("pop")).unwrap();
+        let pop_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("pop")).unwrap();
         let pop_y_before = rt.paint.drawn[pop_idx][1];
         rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
         ref_rt.update(|_, tx| tx.scroll_to("vp", 0.0, 40.0));
@@ -919,7 +919,7 @@ fn loop_step_patches_cached_live_offset_strips_and_preserves_wakes() {
     arm_manual(&mut fast); ref_rt.set_system_reduced_motion(false);
     fast.frame(0.0); mark_caches_resident(&mut fast); fast.core_mut().frame.test_clock_mut().unwrap().step(); fast.frame(DT);
     ref_rt.frame(0.0); mark_caches_resident(&mut ref_rt); ref_rt.core_mut().set_loop_check_clock(fast.clock); ref_rt.frame(DT);
-    let n = fast.tree.nodes.len();
+    let n = fast.tree.live_len();
     let seen0: Vec<bool> = (0..n).map(|i| fast.paint.seen[i]).collect();
     let (mut fast_hits, mut max_patched, mut saw_seen_flip, mut fell_back) = (0, 0, false, false);
     for step in 0..30 {

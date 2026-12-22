@@ -32,7 +32,7 @@ fn frames(rt: &mut Runtime<S>, n: usize, dt: f64) {
 }
 
 fn keyed<T: 'static>(rt: &Runtime<T>, key: &str) -> Vec<usize> {
-    rt.tree.nodes.iter().enumerate().filter(|(_, n)| n.key.as_deref() == Some(key)).map(|(i, _)| i).collect()
+    rt.tree.walk_nodes().filter(|(_, n)| n.key.as_deref() == Some(key)).map(|(i, _)| i).collect()
 }
 
 /// The kept lists, checked against lists made from the nodes now and against where the keyed
@@ -85,7 +85,7 @@ fn the_lists_follow_the_nodes_through_commits_memo_reuse_remounts_and_exits() {
     let card = keyed(&rt, "card");
     assert_eq!(card.len(), 1, "exiting, still a node");
     in_step(&mut rt, true);
-    let path = rt.tree.nodes[card[0]].path.clone();
+    let path = rt.tree.node(card[0]).path.clone();
     assert_eq!(rt.core().live_index(&path), None, "on its way out");
     assert_eq!(rt.tree.find_path(&path, |_| true), Some(card[0]));
 
@@ -135,8 +135,8 @@ fn a_tree_with_no_observers_lists_none_and_reports_nothing() {
 fn a_path_finds_its_node_through_its_id_or_a_scan_when_the_index_is_stale() {
     let mut rt = Runtime::new(S { show: true, rows: 10, extra: 2 }, view, (300.0, 400.0), Env::default());
     frames(&mut rt, 3, 1.0 / 60.0);
-    for i in 0..rt.tree.nodes.len() {
-        let path = rt.tree.nodes[i].path.clone();
+    for i in 0..rt.tree.live_len() {
+        let path = rt.tree.node(i).path.clone();
         assert_eq!(rt.tree.find_path(&path, |_| true), Some(i), "{path}");
         assert_eq!(rt.tree.find_path(&path, |_| false), None, "{path}");
     }
@@ -144,7 +144,7 @@ fn a_path_finds_its_node_through_its_id_or_a_scan_when_the_index_is_stale() {
 
     // An index that names another node (as mid-commit, when it describes the next tree).
     let (a, b) = (keyed(&rt, "x0")[0], keyed(&rt, "x1")[0]);
-    let (path_a, id_a) = (rt.tree.nodes[a].path.clone(), rt.tree.nodes[a].id);
+    let (path_a, id_a) = (rt.tree.node(a).path.clone(), rt.tree.node(a).id);
     rt.tree.node_index.insert(id_a, b);
     assert_eq!(rt.tree.find_path(&path_a, |_| true), Some(a));
 }
@@ -195,9 +195,9 @@ fn live_sources_tracks_pixels_live_text_and_bindings_across_memo_reuse_and_wakes
     let check = |rt: &mut Runtime<LiveApp>| {
         let lists = rt.core_mut().node_lists();
         assert_eq!(*lists, NodeLists::of(&rt.tree.nodes));
-        let px_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("memo-px")).unwrap();
-        let txt_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("memo-live-txt")).unwrap();
-        let op_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("dyn-op")).unwrap();
+        let px_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("memo-px")).unwrap();
+        let txt_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("memo-live-txt")).unwrap();
+        let op_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("dyn-op")).unwrap();
         assert_eq!(lists.live_sources, vec![px_idx, txt_idx, op_idx]);
         assert_eq!(lists.live, vec![txt_idx, op_idx], "pixels-only node stays out of latch_live list");
     };
@@ -247,9 +247,7 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
 
     let expected: Vec<usize> = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .walk_nodes()
         .filter_map(|(i, n)| (n.key.is_some() || n.trace_name.is_some()).then_some(i))
         .collect();
     assert_eq!(expected.len(), 3);
@@ -285,11 +283,11 @@ fn rewind_targets_is_lazy_matches_predicate_invalidates_and_ignores_cache_in_eq(
 
     // `push_node` and `carry_range` also clear a populated cache.
     assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
-    scratch.push_node(0, &rt.tree.nodes[0]);
+    scratch.push_node(0, rt.tree.node(0));
     assert_eq!(scratch.estimated_bytes(), 0);
 
     assert_eq!(scratch.rewind_targets(&rt.tree.nodes), expected.as_slice());
-    scratch.carry_range(&unqueried, 0, rt.tree.nodes.len(), 0);
+    scratch.carry_range(&unqueried, 0, rt.tree.live_len(), 0);
     assert_eq!(scratch.estimated_bytes(), 0);
 
     // After invalidation, querying an unkeyed, unnamed tree returns empty with 0 B retained.

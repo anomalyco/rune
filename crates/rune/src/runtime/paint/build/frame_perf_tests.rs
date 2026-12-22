@@ -61,7 +61,7 @@ fn cross_runtime_scalar_measure_reuses_shared_cache_with_zero_shaping_allocs() {
         Env::new(true, 1.0),
     );
     rt_warm.frame(0.0);
-    assert!(rt_warm.core().tree.nodes.len() >= 1000);
+    assert!(rt_warm.core().tree.live_len() >= 1000);
 
     let mut rt_second = Runtime::new(
         State { style, measure_allocs: Cell::new(usize::MAX) },
@@ -258,7 +258,7 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
     rt.set_paint_keep_strict(true);
     rt.set_paint_keep_copies(true);
     rt.frame(0.0);
-    assert!(rt.core().tree.nodes.len() >= 980);
+    assert!(rt.core().tree.live_len() >= 980);
     assert!(
         rt.core().paint.cleared_snap_parent_cold.is_some(),
         "framed leaf children should populate cleared_snap_parent_cold",
@@ -287,8 +287,8 @@ fn multi_depth_thousand_node_resting_pose_and_inh_cold_fast_paths_match_fresh_pa
 
     let a_core = rt.core();
     let b_core = fresh.core();
-    assert_eq!(a_core.tree.nodes.len(), b_core.tree.nodes.len());
-    for i in 0..a_core.tree.nodes.len() {
+    assert_eq!(a_core.tree.live_len(), b_core.tree.live_len());
+    for i in 0..a_core.tree.live_len() {
         assert_eq!(
             a_core.paint.drawn[i].map(f32::to_bits),
             b_core.paint.drawn[i].map(f32::to_bits),

@@ -279,8 +279,8 @@ fn a_faded_text_that_runs_past_its_box_reads_as_cut() {
     let mut rt = Runtime::new(S { w: 60.0 }, view, (400.0, 100.0), Env::new(true, 2.0));
     rt.set_native_help(true);
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cell")).unwrap();
-    assert!(rt.tree.nodes[i].text_cut(rt.geom(), 2.0) && rt.tree.nodes[i].elided.is_none(), "a fade cuts nothing out of the layout");
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cell")).unwrap();
+    assert!(rt.tree.node(i).text_cut(rt.geom(), 2.0) && rt.tree.node(i).elided.is_none(), "a fade cuts nothing out of the layout");
     assert_eq!(rt.help_regions().len(), 1, "faded out, the cell offers its whole text");
     assert_eq!(rt.elements().into_iter().find(|e| e.key.as_deref() == Some("cell")).unwrap().help.as_deref(), Some("A rather long file name.rs"));
     rt.update(|s, _| s.w = 380.0);

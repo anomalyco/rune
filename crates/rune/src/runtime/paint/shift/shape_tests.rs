@@ -21,7 +21,7 @@ fn rgb(r: f32, g: f32, b: f32) -> Color { Color { r, g, b, a: 1.0 } }
 fn whole(v: f32) -> bool { (v - v.round()).abs() < 1e-4 }
 
 fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node key {key:?}"))
+    rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node key {key:?}"))
 }
 
 fn settle<S: 'static>(rt: &mut Runtime<S>) {
@@ -519,9 +519,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         fresh.frame(1.0 / 120.0);
         let vp_idx = strict
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("scroll"))
+            .find_slot(|n| n.key.as_deref() == Some("scroll"))
             .unwrap();
         assert_eq!(
             strict.paint.keep.or_init().recorded_unboxed_shape(vp_idx, strict.tree.nodes_gen()),
@@ -539,7 +537,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
         }
         #[cfg(debug_assertions)]
         {
-            let shifted_plan = strict.tree.nodes.iter().enumerate().find_map(|(idx, n)| {
+            let shifted_plan = strict.tree.walk_nodes().find_map(|(idx, n)| {
                 n.key
                     .as_deref()
                     .is_some_and(|k| k.starts_with("clean-body-"))
@@ -554,7 +552,7 @@ fn row_with_unboxed_shape_leaf_and_clean_siblings_shift_reuses_siblings_under_ha
                 plan.has_scroll_err && plan.recompute_drawn_y,
                 "step={step}: test must exercise compensated has_scroll_err && recompute_drawn_y path"
             );
-            let any_leaf_shifted = strict.tree.nodes.iter().enumerate().any(|(idx, n)| {
+            let any_leaf_shifted = strict.tree.walk_nodes().any(|(idx, n)| {
                 n.key.as_deref().is_some_and(|k| k.starts_with("unboxed-leaf-"))
                     && strict.paint.keep.or_init().verify_shift[idx]
                         .is_some_and(|p| p.mode == ShiftMode::Visible)
@@ -633,9 +631,7 @@ fn cold_generation_rebuild_introducing_unboxed_shape_blocks_auto_pose_immediatel
     rt.frame(1.0 / 120.0);
     let vp_idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("scroll"))
+        .find_slot(|n| n.key.as_deref() == Some("scroll"))
         .unwrap();
     assert!(
         !rt.tree.has_retained_layer,

@@ -5,7 +5,7 @@ use crate::el::{El, Side, el};
 use crate::{Cx, Env, HelpLook, Key, KeyEvent, Mods, Runtime};
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
-    rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing node {key:?}"))
+    rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing node {key:?}"))
 }
 
 #[test]

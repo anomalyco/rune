@@ -23,9 +23,7 @@ fn rest<S>(rt: &mut Runtime<S>, x: f32, y: f32) -> Option<(String, [f32; 4])> {
 
 fn node_by_key<S>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
@@ -449,7 +447,7 @@ fn remaps_through_text_case_bidi_isolates_and_elision() {
 
     // 1. text_case
     let ci = node_by_key(&rt, "cased");
-    let cspec = rt.tree.nodes[ci].text_spec().unwrap();
+    let cspec = rt.tree.node(ci).text_spec().unwrap();
     assert_eq!(cspec.content, "i\u{307} target");
     assert_eq!(cspec.cold.helps[0].range(), 4..10);
     let cb = rt.core().text_help_boxes(ci, rt.drawn_box(ci))[0].1;
@@ -457,7 +455,7 @@ fn remaps_through_text_case_bidi_isolates_and_elision() {
 
     // 2. bidi isolate
     let ii = node_by_key(&rt, "iso");
-    let ispec = rt.tree.nodes[ii].text_spec().unwrap();
+    let ispec = rt.tree.node(ii).text_spec().unwrap();
     assert_eq!(ispec.cold.helps[0].range(), 14..17);
     let ib = rt.core().text_help_boxes(ii, rt.drawn_box(ii))[0].1;
     assert_eq!(rest(&mut rt, (ib[0] + ib[2]) * 0.5, (ib[1] + ib[3]) * 0.5).map(|(t, _)| t).as_deref(), Some("After isolate"));
@@ -518,7 +516,7 @@ fn secure_text_clears_text_help_and_invalid_inputs_stay_cold() {
         assert!(!rt.tree.has_text_help, "revealed={rev}: secure text must clear text_help");
         assert!(rt.help_regions().is_empty(), "revealed={rev}: secure text emits no native help regions");
         let i = node_by_key(&rt, "sec");
-        assert!(rt.tree.nodes[i].text_spec().unwrap().cold.helps.is_empty());
+        assert!(rt.tree.node(i).text_spec().unwrap().cold.helps.is_empty());
     }
 }
 
@@ -758,7 +756,7 @@ fn scrolled_single_line_pill_inline_image_tooltip_tracks_scroll_and_clips() {
         rt.frame(1.0 / 60.0);
 
         let i = node_by_key(&rt, "field");
-        let path = rt.tree.nodes[i].path.clone();
+        let path = rt.tree.node(i).path.clone();
         let scroll_x = rt.core().edit.input_scroll.get(path.as_str()).copied().unwrap_or(0.0);
         assert!(scroll_x > 100.0, "scale {k}: expected horizontal scroll, got {scroll_x}");
 
@@ -877,9 +875,9 @@ fn multi_pill_and_elided_inline_icon_boxes_and_replaced_pill_at_parity() {
     rt.frame(0.0);
 
     let mi = node_by_key(&rt, "multi");
-    let Some(mspec) = rt.tree.nodes[mi].text_spec() else { panic!("missing multi text_spec") };
+    let Some(mspec) = rt.tree.node(mi).text_spec() else { panic!("missing multi text_spec") };
     assert_eq!(mspec.cold.pills.len(), 12);
-    let Some(mlaid) = rt.tree.nodes[mi].text_layout() else { panic!("missing multi text_layout") };
+    let Some(mlaid) = rt.tree.node(mi).text_layout() else { panic!("missing multi text_layout") };
     let piece_count = mlaid.view().pieces().count();
     let has_sliced = mlaid.view().pieces().any(|p| !p.is_whole());
     assert!(piece_count == 4 && has_sliced, "expected 4 sliced pieces, got {piece_count}");
@@ -895,8 +893,8 @@ fn multi_pill_and_elided_inline_icon_boxes_and_replaced_pill_at_parity() {
     assert_eq!(rt.core().replaced_pill_at(mi, me[2] - 2.0, me[3] - 2.0, 0.0), None);
 
     let ei = node_by_key(&rt, "elided");
-    let Some(elision) = rt.tree.nodes[ei].elided else { panic!("expected elided layout") };
-    let Some(espec) = rt.tree.nodes[ei].text_spec() else { panic!("missing elided text_spec") };
+    let Some(elision) = rt.tree.node(ei).elided else { panic!("expected elided layout") };
+    let Some(espec) = rt.tree.node(ei).text_spec() else { panic!("missing elided text_spec") };
     assert_eq!(espec.cold.pills.len(), 14);
     let want_ids: Vec<usize> = espec
         .cold

@@ -253,7 +253,7 @@ fn collect_keyed_descendants_reuses_rank_scratch_and_picks_topmost_painted() {
     rt.frame(0.0);
     assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("front"));
     let cap = rt.core().pointer.hover_cache.borrow().rank_scratch.capacity();
-    assert!(cap >= rt.core().tree.nodes.len(), "rank_scratch populated");
+    assert!(cap >= rt.core().tree.live_len(), "rank_scratch populated");
 
     for x in [25.0, 30.0, 35.0, 40.0] {
         rt.pointer_move(x, 20.0);
@@ -301,13 +301,13 @@ fn hover_snapshot_indexed_subtree_matches_reference_with_raise_portal_and_captur
 
     let mut rt = Runtime::new((), view, (240.0, 180.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(rt.core().tree.nodes.len() > 80, "exercises indexed hover subtree path");
+    assert!(rt.core().tree.live_len() > 80, "exercises indexed hover subtree path");
 
     rt.pointer_move(25.0, 25.0);
     rt.frame(0.0);
     assert_eq!(rt.core().hover_snapshot().as_deref().and_then(|s| s.key.as_deref()), Some("lifted"));
 
-    let host_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("host")).expect("host");
+    let host_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("host")).expect("host");
     let mut paths = Vec::new();
     rt.core().collect_keyed_descendants(host_idx, 25.0, 25.0, &mut paths);
     let expected: Vec<String> = ["lifted", "front", "back"]
@@ -365,17 +365,17 @@ fn collect_keyed_descendants_large_bfs_falls_back_cleanly() {
     }
     let mut rt = Runtime::new((), view, (120.0, 80.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert!(rt.core().tree.nodes.len() > 64);
-    let branch = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("branch")).unwrap();
-    let leaf = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("leaf")).unwrap();
-    let sibling = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sibling")).unwrap();
+    assert!(rt.core().tree.live_len() > 64);
+    let branch = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("branch")).unwrap();
+    let leaf = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("leaf")).unwrap();
+    let sibling = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sibling")).unwrap();
     assert_eq!((branch, leaf, sibling), (1, 2, 3));
-    let leaf_path = rt.core().tree.nodes[leaf].path.to_string();
+    let leaf_path = rt.core().tree.node(leaf).path.to_string();
     let core = rt.core_mut();
     core.tree.nodes.swap(leaf, sibling);
     core.tree.root_origins.swap(leaf, sibling);
-    core.tree.nodes[leaf].set_parent(Some(0));
-    core.tree.nodes[sibling].set_parent(Some(branch));
+    core.tree.node_mut(leaf).set_parent(Some(0));
+    core.tree.node_mut(sibling).set_parent(Some(branch));
     core.paint.drawn.swap(leaf, sibling);
     core.paint.inh_scratch.swap(leaf, sibling);
     if core.paint.drawn_scale.len() > sibling {

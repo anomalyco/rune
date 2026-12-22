@@ -28,9 +28,7 @@ fn find_rect<S: 'static>(rt: &Runtime<S>, x: f32, y: f32, w: f32) -> Option<Inst
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
 }
 
@@ -253,8 +251,8 @@ fn split_button_pattern_and_state_precedence() {
 
     // Paint probe agrees with painted instances even on hover_owner children.
     let paints = rt.core().paints();
-    let p_path = rt.core().tree.nodes[idx_of(&rt, "primary")].path.clone();
-    let d_path = rt.core().tree.nodes[idx_of(&rt, "divider")].path.clone();
+    let p_path = rt.core().tree.node(idx_of(&rt, "primary")).path.clone();
+    let d_path = rt.core().tree.node(idx_of(&rt, "divider")).path.clone();
     let pp = &paints[&(p_path.to_string(), false)];
     let dp = &paints[&(d_path.to_string(), false)];
     assert!(approx4(pp.colors[C_FILL].premul(1.0), grp_f.premul(1.0), 1e-4));
@@ -533,7 +531,7 @@ fn group_motion_midpoint_fade_gradients_and_cache_invalidation() {
         .collect();
     assert!(grad_rects.iter().any(|i| approx4(i.fill, solid_g.premul(1.0), 1e-4)), "replacement group_fill painted");
     assert!(grad_rects.iter().any(|i| approx4(i.border, solid_g.premul(1.0), 1e-4)), "replacement group_border painted");
-    let g_path = rt.core().tree.nodes[idx_of(&rt, "grad")].path.clone();
+    let g_path = rt.core().tree.node(idx_of(&rt, "grad")).path.clone();
     assert_eq!(rt.core().paints()[&(g_path.to_string(), false)].colors[C_GRADIENT].a, 0.0);
     assert_ne!(cache_sig(&rt), sig_rest, ".cache() invalidates on outer group hover / group_motion");
 
@@ -679,7 +677,7 @@ fn group_fill_border_memo_reuse_helpers_and_size_invariants() {
     // `own_paints` counts group_fill and group_border with non-zero alpha/width.
     let mut rt = Runtime::new((), view, (100.0, 40.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    assert_eq!(helpers::own_paints(&rt.core().tree.nodes[idx_of(&rt, "both")]), 2);
+    assert_eq!(helpers::own_paints(rt.core().tree.node(idx_of(&rt, "both"))), 2);
 
     // Hot type size invariants.
     assert_eq!(std::mem::size_of::<El>(), 160);

@@ -93,8 +93,8 @@ fn every_paint_cache_walk_matches_dev() {
     let mut rt = Runtime::new((), |_, _| crate::el().key("cache").size(32.0, 32.0).cache().fill(Color::WHITE),
         (64.0, 64.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-    let id = rt.tree.nodes[i].id;
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cache")).unwrap();
+    let id = rt.tree.node(i).id;
     rt.paint.node_caches.or_insert().clear();
     rt.paint.static_scales.or_insert().clear();
     #[allow(clippy::too_many_arguments)]
@@ -129,7 +129,7 @@ fn every_paint_cache_walk_matches_dev() {
                 if resident { rt.text.atlas.resident_caches.insert(id.0, entry.signature); }
             }
             if let Some(entry) = &mut old.entry { entry.glyphs = 17; }
-            rt.tree.nodes[i].cold_mut().static_scale = scale;
+            rt.tree.node_mut(i).cold_mut().static_scale = scale;
             rt.t = now;
             rt.settled = settled;
             rt.commit.set_commit_gen(generation);
@@ -160,10 +160,10 @@ fn a_scale_that_overflows_at_two_x_stops_asking_for_frames() {
     // so an unchanged paint compares `∞ - ∞`, which is NaN.
     let mut rt = Runtime::new((), view, (64.0, 64.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-    let id = rt.tree.nodes[i].id;
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cache")).unwrap();
+    let id = rt.tree.node(i).id;
     assert!(rt.paint.node_caches.or_init().contains_key(&id), "a cached raster to reuse");
-    rt.tree.nodes[i].cold_mut().static_scale = f32::MAX;
+    rt.tree.node_mut(i).cold_mut().static_scale = f32::MAX;
     let (mut now, mut generation, mut frames) = (1.0, rt.commit.commit_gen(), 0);
     // A drag commits every frame.
     while now < 1.5 {
@@ -331,8 +331,8 @@ fn a_material_under_a_cache_stays_listed_while_something_else_animates() {
     };
     // Control: with a plain fill the cache keeps a raster across the sibling's motion.
     run(false, &mut |rt: &Runtime<(f32, bool)>| {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cache")).unwrap();
-        assert!(rt.paint.node_caches.or_init().contains_key(&rt.tree.nodes[i].id), "the plain subtree is cached");
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some("cache")).unwrap();
+        assert!(rt.paint.node_caches.or_init().contains_key(&rt.tree.node(i).id), "the plain subtree is cached");
     });
     let mut first = None;
     run(true, &mut |rt: &Runtime<(f32, bool)>| {
@@ -588,7 +588,7 @@ fn scrolled_card_signatures(card: fn() -> El) -> (u64, u64) {
     let before = rt.paint.node_caches.or_init().get(&id).expect("card caches").signature;
     rt.update(|_, tx| { tx.scroll_to_y("list", 40.0); });
     for _ in 0..120 { rt.frame(1.0 / 60.0); }
-    let card_y = rt.paint.drawn[rt.tree.nodes.iter().position(|n| n.id == id).unwrap()][1];
+    let card_y = rt.paint.drawn[rt.tree.find_slot(|n| n.id == id).unwrap()][1];
     assert_eq!(card_y, 60.0, "the card scrolled up 40 points");
     (before, rt.paint.node_caches.or_init().get(&id).expect("card stays cached").signature)
 }
