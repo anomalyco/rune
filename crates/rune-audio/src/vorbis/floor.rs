@@ -337,24 +337,54 @@ fn render_line_with(
     out: &mut [f32],
     mut apply: impl FnMut(&mut f32, f32),
 ) {
-    if x1 <= x0 {
+    let limit = x1.min(out.len());
+    if x0 >= limit {
+        return;
+    }
+    if y0 == y1 {
+        let gain = FLOOR1_FROMDB_INVERSE_TABLE[y0.clamp(0, 255) as usize];
+        for slot in &mut out[x0..limit] {
+            apply(slot, gain);
+        }
+        return;
+    }
+    let dx = x1 - x0;
+    if dx <= i32::MAX as usize && i32::try_from(y0).is_ok() && i32::try_from(y1).is_ok() {
+        let dy = y1 - y0;
+        let adx = dx as i64;
+        let base = dy / adx;
+        let sy = if dy < 0 { base - 1 } else { base + 1 };
+        let ady = dy.abs() - base.abs() * adx;
+        let mut y = y0;
+        let mut err = 0i64;
+        apply(
+            &mut out[x0],
+            FLOOR1_FROMDB_INVERSE_TABLE[y.clamp(0, 255) as usize],
+        );
+        for slot in &mut out[(x0 + 1)..limit] {
+            err += ady;
+            if err >= adx {
+                err -= adx;
+                y += sy;
+            } else {
+                y += base;
+            }
+            apply(slot, FLOOR1_FROMDB_INVERSE_TABLE[y.clamp(0, 255) as usize]);
+        }
         return;
     }
     let dy = i128::from(y1) - i128::from(y0);
-    let adx = (x1 - x0) as i128;
+    let adx = dx as i128;
     let base = dy / adx;
     let sy = if dy < 0 { base - 1 } else { base + 1 };
     let ady = dy.abs() - base.abs() * adx;
     let mut y = i128::from(y0);
     let mut err = 0i128;
-    let limit = x1.min(out.len());
-    if x0 < limit {
-        apply(
-            &mut out[x0],
-            FLOOR1_FROMDB_INVERSE_TABLE[y.clamp(0, 255) as usize],
-        );
-    }
-    for slot in &mut out[x0.saturating_add(1).min(limit)..limit] {
+    apply(
+        &mut out[x0],
+        FLOOR1_FROMDB_INVERSE_TABLE[y.clamp(0, 255) as usize],
+    );
+    for slot in &mut out[(x0 + 1)..limit] {
         err += ady;
         if err >= adx {
             err -= adx;
@@ -365,3 +395,7 @@ fn render_line_with(
         apply(slot, FLOOR1_FROMDB_INVERSE_TABLE[y.clamp(0, 255) as usize]);
     }
 }
+
+#[cfg(test)]
+#[path = "fast_decode_tests.rs"]
+mod fast_decode_tests;

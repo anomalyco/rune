@@ -103,6 +103,7 @@ impl<'a> BitReader<'a> {
 
     /// Returns the next 8 bits (LSB-first) without consuming them, or `None` when fewer than
     /// 8 bits remain in the slice.
+    #[cfg(test)]
     #[inline]
     pub(super) fn peek_u8(&mut self) -> Option<u8> {
         if self.bits < 8 {
@@ -112,6 +113,55 @@ impl<'a> BitReader<'a> {
             }
         }
         Some((self.buf & 0xFF) as u8)
+    }
+
+    /// Returns the next 10 bits (LSB-first) without consuming them, or `None` when fewer than
+    /// 10 bits remain in the slice.
+    #[inline]
+    pub(super) fn peek_u10(&mut self) -> Option<u16> {
+        if self.bits < 10 {
+            self.refill();
+            if self.bits < 10 {
+                return None;
+            }
+        }
+        Some((self.buf & 0x03FF) as u16)
+    }
+
+    /// Walks a Huffman trie starting at `*cursor` using only bits currently cached in `self.buf`.
+    ///
+    /// Returns `Ok(Some(sym))` on a leaf, `Err(InvalidPacket)` on an unassigned slot (`0`), or
+    /// `Ok(None)` when the cached bits run out (leaving `*cursor` at the last internal node).
+    #[inline]
+    pub(super) fn walk_buffered(
+        &mut self,
+        nodes: &[[i32; 2]],
+        cursor: &mut usize,
+    ) -> Result<Option<u32>, VorbisError> {
+        let mut buf = self.buf;
+        let mut bits = self.bits;
+        let mut cur = *cursor;
+        while bits > 0 {
+            let bit = (buf & 1) as usize;
+            buf >>= 1;
+            bits -= 1;
+            let next = nodes[cur][bit];
+            if next < 0 {
+                self.buf = buf;
+                self.bits = bits;
+                return Ok(Some(!next as u32));
+            }
+            if next == 0 {
+                self.buf = buf;
+                self.bits = bits;
+                return Err(VorbisError::InvalidPacket);
+            }
+            cur = next as usize;
+        }
+        self.buf = 0;
+        self.bits = 0;
+        *cursor = cur;
+        Ok(None)
     }
 
     /// Consumes `count` already-buffered bits (`count <= 32`, `count <= self.bits`).
