@@ -1675,11 +1675,7 @@ function inspectCssSizing(canvas) {
     return { owned: false, typed, cs };
 }
 
-// Initial-mount-only attribute probe. Never call post-mount: mutating `width`/`height` attributes
-// clears the HTML5 2D canvas backing store even when restored to the original dimensions.
-function probeTracksIntrinsic(canvas, cs, rect) {
-    const before = rect.height;
-    const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
+function makeBoxHeightModel(canvas, cs) {
     const chromeX = horizontalChrome(cs);
     const chromeY = verticalChrome(cs);
     const borderBox = String(cs?.boxSizing ?? '').trim().toLowerCase() === 'border-box';
@@ -1687,9 +1683,9 @@ function probeTracksIntrinsic(canvas, cs, rect) {
     const maxH = resolveHeightBoundPx(canvas, cs?.maxHeight);
     const minVal = Number.isFinite(minH) ? minH : 0;
     const ownMinBox = borderBox ? Math.max(minVal, chromeY) : minVal + chromeY;
-    const expectedBoxHeight = (rectWidth, attrW, attrH) => {
-        if (!(Number.isFinite(rectWidth) && rectWidth > 0)) return NaN;
-        const intrinsicContentH = Math.max(0, rectWidth - chromeX) * (attrH / attrW);
+    const expectedBoxHeight = (rectWidth, ratioW, ratioH) => {
+        if (!(Number.isFinite(rectWidth) && rectWidth > 0 && ratioW > 0 && ratioH >= 0)) return NaN;
+        const intrinsicContentH = Math.max(0, rectWidth - chromeX) * (ratioH / ratioW);
         if (borderBox) {
             let total = intrinsicContentH + chromeY;
             if (Number.isFinite(maxH)) total = Math.min(total, maxH);
@@ -1701,14 +1697,41 @@ function probeTracksIntrinsic(canvas, cs, rect) {
         if (Number.isFinite(minH)) contentH = Math.max(contentH, minH);
         return contentH + chromeY;
     };
-    const matchesExpected = (afterRect, attrW, attrH, direction) => {
-        const after = Number.isFinite(afterRect?.height) ? afterRect.height : NaN;
-        if (!Number.isFinite(after)) return false;
-        if (!((direction < 0 ? before - after : after - before) > 0.5)) return false;
-        const expected = expectedBoxHeight(afterRect?.width, attrW, attrH);
-        if (!Number.isFinite(expected)) return true;
-        return Math.abs(after - expected) <= PROBE_HEIGHT_TOLERANCE_PX;
+    return { chromeX, ownMinBox, expectedBoxHeight };
+}
+
+function probeMatchesExpected(before, afterRect, ratioW, ratioH, direction, expectedBoxHeight) {
+    const after = Number.isFinite(afterRect?.height) ? afterRect.height : NaN;
+    if (!Number.isFinite(after)) return false;
+    if (!((direction < 0 ? before - after : after - before) > 0.5)) return false;
+    const expected = expectedBoxHeight(afterRect?.width, ratioW, ratioH);
+    if (!Number.isFinite(expected)) return true;
+    return Math.abs(after - expected) <= PROBE_HEIGHT_TOLERANCE_PX;
+}
+
+function readPositiveDim(raw) {
+    if (raw === null || raw === undefined || raw === '') return NaN;
+    const n = Number(raw);
+    return Number.isFinite(n) && n > 0 ? n : NaN;
+}
+
+function readIntrinsicSize(canvas) {
+    const attrW = typeof canvas.getAttribute === 'function' ? canvas.getAttribute('width') : null;
+    const attrH = typeof canvas.getAttribute === 'function' ? canvas.getAttribute('height') : null;
+    const w = readPositiveDim(attrW);
+    const h = readPositiveDim(attrH);
+    return {
+        w: Number.isFinite(w) ? w : (readPositiveDim(canvas.width) || 300),
+        h: Number.isFinite(h) ? h : (readPositiveDim(canvas.height) || 150),
     };
+}
+
+// Initial-mount-only attribute probe. Never call post-mount: mutating `width`/`height` attributes
+// clears the HTML5 2D canvas backing store even when restored to the original dimensions.
+function probeTracksIntrinsic(canvas, cs, rect) {
+    const before = rect.height;
+    const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
+    const { chromeX, ownMinBox, expectedBoxHeight } = makeBoxHeightModel(canvas, cs);
     const contentW = Math.max(0, beforeW - chromeX);
     const probeW = Math.max(1, Math.round(contentW > 0 ? contentW : (beforeW || 100)));
     const shrinkW = Math.max(100, Math.ceil(probeW));
@@ -1719,7 +1742,7 @@ function probeTracksIntrinsic(canvas, cs, rect) {
         canvas.setAttribute('width', String(shrinkW));
         canvas.setAttribute('height', '1');
         const shrinkRect = canvas.getBoundingClientRect();
-        if (matchesExpected(shrinkRect, shrinkW, 1, -1)) {
+        if (probeMatchesExpected(before, shrinkRect, shrinkW, 1, -1, expectedBoxHeight)) {
             tracksIntrinsic = true;
         } else {
             const shrinkExpected = expectedBoxHeight(shrinkRect?.width, shrinkW, 1);
@@ -1731,7 +1754,7 @@ function probeTracksIntrinsic(canvas, cs, rect) {
                 const growH = Math.ceil(before) + 16;
                 canvas.setAttribute('width', String(probeW));
                 canvas.setAttribute('height', String(growH));
-                if (matchesExpected(canvas.getBoundingClientRect(), probeW, growH, 1)) {
+                if (probeMatchesExpected(before, canvas.getBoundingClientRect(), probeW, growH, 1, expectedBoxHeight)) {
                     tracksIntrinsic = true;
                 }
             }
@@ -1743,6 +1766,50 @@ function probeTracksIntrinsic(canvas, cs, rect) {
         else canvas.setAttribute('height', origH);
     }
     return tracksIntrinsic;
+}
+
+// Non-destructive post-mount probe using inline CSS `aspect-ratio` (never mutates `width`/`height`
+// HTML attributes or clears the canvas backing store). Returns `true` when CSS `aspect-ratio` is
+// unavailable or when the box tracks the probed ratio; returns `false` when an explicit stylesheet
+// `height` coincidentally matched the current intrinsic height.
+function probeTracksIntrinsicViaAspectRatio(canvas, rect, chromeX, ownMinBox, expectedBoxHeight) {
+    const style = canvas.style;
+    const cssApi = canvas.ownerDocument?.defaultView ? canvas.ownerDocument.defaultView.CSS : globalThis.CSS;
+    if (typeof cssApi?.supports !== 'function' || typeof style?.setProperty !== 'function') {
+        return true;
+    }
+    try {
+        if (!cssApi.supports('aspect-ratio', '100 / 1')) return true;
+    } catch {
+        return true;
+    }
+    const before = rect.height;
+    const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
+    const contentW = Math.max(0, beforeW - chromeX);
+    const probeW = Math.max(1, Math.round(contentW > 0 ? contentW : (beforeW || 100)));
+    const shrinkW = Math.max(100, Math.ceil(probeW));
+    const prevVal = String(style.getPropertyValue?.('aspect-ratio') ?? '');
+    const prevPrio = String(style.getPropertyPriority?.('aspect-ratio') ?? '');
+    try {
+        style.setProperty('aspect-ratio', `${shrinkW} / 1`, 'important');
+        const shrinkRect = canvas.getBoundingClientRect();
+        if (probeMatchesExpected(before, shrinkRect, shrinkW, 1, -1, expectedBoxHeight)) return true;
+        const shrinkExpected = expectedBoxHeight(shrinkRect?.width, shrinkW, 1);
+        const alreadyAtFloor = Number.isFinite(shrinkExpected) && before <= shrinkExpected + 1;
+        if (alreadyAtFloor || ownMinBox >= before - 0.5) {
+            const growH = Math.ceil(before) + 16;
+            style.setProperty('aspect-ratio', `${probeW} / ${growH}`, 'important');
+            return probeMatchesExpected(before, canvas.getBoundingClientRect(), probeW, growH, 1, expectedBoxHeight);
+        }
+        return false;
+    } catch {
+        return true;
+    } finally {
+        try {
+            if (prevVal) style.setProperty('aspect-ratio', prevVal, prevPrio);
+            else style.removeProperty?.('aspect-ratio');
+        } catch {}
+    }
 }
 
 function classifyZeroHeight(canvas, typed, cs) {
@@ -1785,12 +1852,27 @@ function evaluateInlineRecovery(canvas) {
     const { typed, cs } = check;
     if (isStretchedByParent(canvas, cs)) return 'clear';
     const rect = typeof canvas.getBoundingClientRect === 'function' ? canvas.getBoundingClientRect() : null;
-    const h = Number.isFinite(rect?.height) ? rect.height : 0;
-    if (h <= 0.5) {
+    const before = Number.isFinite(rect?.height) ? rect.height : 0;
+    if (before <= 0.5) {
         const verdict = classifyZeroHeight(canvas, typed, cs);
         return verdict === 'apply' ? 'keep' : verdict;
     }
-    return 'apply';
+    // When `computedStyleMap()` already reported `height` (which passed `inspectCssSizing` as
+    // `auto` or another keyword in `AUTO_HEIGHT`), CSS did not declare an explicit `height`.
+    if (typed?.height) return 'apply';
+    // Without Typed OM (e.g. Firefox + strict CSP inline fallback), compare `before` against the
+    // expected box height for the canvas's current read-only backing dimensions; if it coincides,
+    // probe via inline CSS `aspect-ratio` when supported without touching `width`/`height` attrs.
+    const { chromeX, ownMinBox, expectedBoxHeight } = makeBoxHeightModel(canvas, cs);
+    const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
+    const { w: curW, h: curH } = readIntrinsicSize(canvas);
+    const expected = expectedBoxHeight(beforeW, curW, curH);
+    if (Number.isFinite(expected) && Math.abs(before - expected) > PROBE_HEIGHT_TOLERANCE_PX) {
+        return 'clear';
+    }
+    return probeTracksIntrinsicViaAspectRatio(canvas, rect, chromeX, ownMinBox, expectedBoxHeight)
+        ? 'apply'
+        : 'clear';
 }
 
 // Installs a shared zero-specificity fallback rule as early in cascade order as possible:

@@ -1089,13 +1089,19 @@ function makeInlineCanvas({
 } = {}) {
     const state = { stylesheetHeight, aspectRatio, flexHeight, hidden, computedMap, minHeightAutoMax };
     const props = new Map(Object.entries(inlineStyles));
+    const priorities = new Map();
     const attributes = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
     const probes = [];
     const canvas = {
         style: {
-            setProperty(name, value) { props.set(name, String(value)); },
+            setProperty(name, value, priority = '') {
+                props.set(name, String(value));
+                if (priority) priorities.set(name, String(priority));
+                else priorities.delete(name);
+            },
             getPropertyValue(name) { return props.get(name) ?? ''; },
-            removeProperty(name) { props.delete(name); },
+            getPropertyPriority(name) { return priorities.get(name) ?? ''; },
+            removeProperty(name) { props.delete(name); priorities.delete(name); },
             get height() { return props.get('height') ?? ''; },
         },
         getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
@@ -1150,6 +1156,10 @@ function makeInlineCanvas({
                     h = Math.min(state.minHeightAutoMax, intrinsicH);
                 }
                 h = Math.max(Math.min(h, maxHeight), minHeight);
+            } else if (props.get('aspect-ratio') && !props.get('aspect-ratio').toLowerCase().split(/\s+/).includes('auto')) {
+                const parts = props.get('aspect-ratio').split('/').map(s => Number.parseFloat(s.trim()));
+                const ratio = parts.length === 2 && parts[1] > 0 ? parts[0] / parts[1] : parts[0];
+                h = Number.isFinite(ratio) && ratio > 0 ? clampBox(contentW / ratio + chromeY) : clampBox(intrinsicH);
             } else if (state.aspectRatio !== null) {
                 h = clampBox(contentW / state.aspectRatio + chromeY);
             } else if (attributes.has('data-rune-fallback-height') && props.has('--rune-fallback-height')) {
@@ -1592,22 +1602,88 @@ test('styleInlineCanvas avoids min-height: auto blowout, preserves stylesheet/fl
             assert.equal(lateSheet.probes.length, 0, 'recovery must not mutate width/height attributes');
             assert.equal(link.listeners.get('load')?.length ?? 0, 0);
 
-            // Inline fallback mode also clears on late stylesheet load without touching attributes.
+            // Inline fallback mode WITHOUT computedStyleMap (e.g. Firefox + strict CSP): clears
+            // when a late stylesheet resolves height to 600px (vs 239px intrinsic), and keeps the
+            // 480px fallback when the loaded stylesheet leaves height unset — zero attr writes.
             Object.defineProperty(globalThis, 'CSSStyleSheet', { value: undefined, configurable: true });
             const link2 = Object.assign(new FakeEventTarget(), { sheet: null });
             doc.querySelectorAll = () => [link2];
-            const lateInline = makeInlineCanvas({
-                parentWidth: 478,
-                computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
-            });
+            const lateInline = makeInlineCanvas({ parentWidth: 478 });
             platform.styleInlineCanvas(lateInline.canvas, 480, false);
             assert.equal(lateInline.props.get('height'), '480px');
             lateInline.probes.length = 0;
-            lateInline.state.stylesheetHeight = 500;
-            lateInline.state.computedMap = { height: '500px', 'aspect-ratio': 'auto' };
+            lateInline.state.stylesheetHeight = 600;
             link2.dispatchEvent({ type: 'load' });
             assert.equal(lateInline.props.has('height'), false);
             assert.equal(lateInline.probes.length, 0);
+
+            const link2b = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link2b];
+            const lateInlineUnstyled = makeInlineCanvas({ parentWidth: 478 });
+            platform.styleInlineCanvas(lateInlineUnstyled.canvas, 480, false);
+            assert.equal(lateInlineUnstyled.props.get('height'), '480px');
+            lateInlineUnstyled.probes.length = 0;
+            link2b.dispatchEvent({ type: 'load' });
+            assert.equal(lateInlineUnstyled.props.get('height'), '480px');
+            assert.equal(lateInlineUnstyled.probes.length, 0);
+
+            // Inline fallback mode WITH computedStyleMap also clears on late stylesheet load.
+            const link2c = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link2c];
+            const lateInlineTyped = makeInlineCanvas({
+                parentWidth: 478,
+                computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+            });
+            platform.styleInlineCanvas(lateInlineTyped.canvas, 480, false);
+            lateInlineTyped.probes.length = 0;
+            lateInlineTyped.state.stylesheetHeight = 500;
+            lateInlineTyped.state.computedMap = { height: '500px', 'aspect-ratio': 'auto' };
+            link2c.dispatchEvent({ type: 'load' });
+            assert.equal(lateInlineTyped.props.has('height'), false);
+            assert.equal(lateInlineTyped.probes.length, 0);
+
+            // Coincident-height case without computedStyleMap (400x200 intrinsic AND stylesheet
+            // height: 200px): CSS `aspect-ratio` probe clears fallback without touching attrs,
+            // while a bare 400x200 canvas keeps fallback and restores prior inline `aspect-ratio`.
+            const origCss = globalThis.CSS;
+            Object.defineProperty(globalThis, 'CSS', {
+                value: { supports: (prop) => prop === 'aspect-ratio' },
+                configurable: true,
+            });
+            try {
+                const linkCoinc = Object.assign(new FakeEventTarget(), { sheet: null });
+                doc.querySelectorAll = () => [linkCoinc];
+                const coincStyled = makeInlineCanvas({
+                    parentWidth: 400,
+                    attrs: { width: '400', height: '200' },
+                });
+                platform.styleInlineCanvas(coincStyled.canvas, 480, false);
+                assert.equal(coincStyled.props.get('height'), '480px');
+                coincStyled.probes.length = 0;
+                coincStyled.state.stylesheetHeight = 200;
+                linkCoinc.dispatchEvent({ type: 'load' });
+                assert.equal(coincStyled.props.has('height'), false);
+                assert.equal(coincStyled.props.has('aspect-ratio'), false);
+                assert.equal(coincStyled.probes.length, 0);
+
+                const linkCoincBare = Object.assign(new FakeEventTarget(), { sheet: null });
+                doc.querySelectorAll = () => [linkCoincBare];
+                const coincBare = makeInlineCanvas({
+                    parentWidth: 400,
+                    attrs: { width: '400', height: '200' },
+                });
+                coincBare.canvas.style.setProperty('aspect-ratio', 'auto 2 / 1', 'important');
+                platform.styleInlineCanvas(coincBare.canvas, 480, false);
+                coincBare.probes.length = 0;
+                linkCoincBare.dispatchEvent({ type: 'load' });
+                assert.equal(coincBare.props.get('height'), '480px');
+                assert.equal(coincBare.canvas.style.getPropertyValue('aspect-ratio'), 'auto 2 / 1');
+                assert.equal(coincBare.canvas.style.getPropertyPriority('aspect-ratio'), 'important');
+                assert.equal(coincBare.probes.length, 0);
+            } finally {
+                if (origCss === undefined) delete globalThis.CSS;
+                else Object.defineProperty(globalThis, 'CSS', { value: origCss, configurable: true });
+            }
 
             // Author-overwritten inline height is never cleared when the stylesheet finishes.
             const link3 = Object.assign(new FakeEventTarget(), { sheet: null });
@@ -2131,6 +2207,24 @@ test('styleInlineCanvas handles auto aspect-ratio tokens, expected intrinsic pro
             assert.equal(collapsedSized.props.has('height'), false);
             assert.equal(collapsedSized.probes.length, 0);
             assert.equal(observers[beforeObs2].disconnected, true);
+
+            // Collapsed rendered `0px` (no computedStyleMap) expanding into a stylesheet-sized height
+            // in a block parent (360px vs 239px intrinsic) stays unpinned with zero attr writes.
+            const beforeObs2b = observers.length;
+            const collapsedSizedBlock = makeInlineCanvas({
+                parentWidth: 478,
+                hidden: true,
+                computedStyle: { display: 'block', height: '0px' },
+                parentComputedStyle: { display: 'block' },
+            });
+            platform.styleInlineCanvas(collapsedSizedBlock.canvas, 480, false);
+            collapsedSizedBlock.probes.length = 0;
+            collapsedSizedBlock.state.hidden = false;
+            collapsedSizedBlock.state.stylesheetHeight = 360;
+            observers[beforeObs2b].trigger();
+            assert.equal(collapsedSizedBlock.props.has('height'), false);
+            assert.equal(collapsedSizedBlock.probes.length, 0);
+            assert.equal(observers[beforeObs2b].disconnected, true);
 
             // Explicit `height: 0px` under `display: none` is honored without installing a watcher.
             const beforeObs3 = observers.length;
