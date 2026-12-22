@@ -411,6 +411,13 @@ fn real_world_icon_path_parses_completely_through_shared_sink() {
     assert!(!shape.is_empty());
 }
 
+fn blink_number(raw: &[u8]) -> f32 {
+    let mut lex = Lexer { s: raw, i: 0 };
+    let v = lex.scan_number().expect("valid number token");
+    assert_eq!(lex.i, raw.len(), "unconsumed bytes in {raw:?}");
+    v
+}
+
 #[test]
 fn blink_number_handles_extreme_exponents_overflow_and_tiny_mantissas() {
     // Trailing zeros once `mul` overflows to infinity must yield infinity, never `0 * inf = NaN`.
@@ -470,4 +477,162 @@ fn blink_number_handles_extreme_exponents_overflow_and_tiny_mantissas() {
     };
     assert!((*x - 1e-7).abs() < 1e-12, "expected ~1e-7, got {x}");
     assert_eq!(*y, 0.0);
+}
+
+fn reference_blink_number(raw: &[u8]) -> f32 {
+    let (sign, s) = match raw.first() {
+        Some(b'-') => (-1.0_f32, &raw[1..]),
+        Some(b'+') => (1.0_f32, &raw[1..]),
+        _ => (1.0_f32, raw),
+    };
+    let e = s.iter().position(|c| matches!(c, b'e' | b'E')).unwrap_or(s.len());
+    let (mantissa, exponent) = s.split_at(e);
+    let dot = mantissa.iter().position(|&c| c == b'.').unwrap_or(mantissa.len());
+    let int_digits = &mantissa[..dot];
+    let frac_digits = mantissa.get(dot + 1..).unwrap_or(&[]);
+    let first_nonzero = int_digits.iter().position(|&c| c != b'0').unwrap_or(int_digits.len());
+    let had_nonzero = first_nonzero < int_digits.len() || frac_digits.iter().any(|&c| c != b'0');
+    let integer = int_digits[first_nonzero..]
+        .iter()
+        .rev()
+        .fold((0.0_f32, 1.0_f32), |(sum, mul), &c| {
+            let sum = if c == b'0' { sum } else { sum + mul * f32::from(c - b'0') };
+            (sum, mul * 10.0_f32)
+        })
+        .0;
+    let decimal = frac_digits.iter().fold((0.0_f32, 1.0_f32), |(sum, frac), &c| {
+        let frac = frac * 0.1_f32;
+        (sum + f32::from(c - b'0') * frac, frac)
+    });
+    let number = (integer + decimal.0) * sign;
+    let parse_exact = || {
+        std::str::from_utf8(raw)
+            .ok()
+            .and_then(|text| text.parse::<f32>().ok())
+            .unwrap_or(f32::INFINITY * sign)
+    };
+    let Some(exp_bytes) = exponent.get(1..) else {
+        return if !integer.is_finite() || (!number.is_normal() && had_nonzero) {
+            parse_exact()
+        } else {
+            number
+        };
+    };
+    let Some(exp) = std::str::from_utf8(exp_bytes).ok().and_then(|t| t.parse::<i32>().ok()) else {
+        return if !had_nonzero || exp_bytes.first() == Some(&b'-') {
+            0.0_f32 * sign
+        } else {
+            f32::INFINITY * sign
+        };
+    };
+    if !had_nonzero {
+        return 0.0_f32 * sign;
+    }
+    if !integer.is_finite() || !number.is_normal() || !(-37..=38).contains(&exp) {
+        return parse_exact();
+    }
+    if exp == 0 { number } else { number * (10_f64.powi(exp) as f32) }
+}
+
+#[test]
+fn fused_scanner_matches_blink_bits_across_digits_zeros_exponents_and_subnormals() {
+    let cases = [
+        "0", "+0", "-0", "0.0", "-0.0", "-0e5", "-0e0", "-0e-5", "0.", "-0.", ".5", "+.5", "-.5",
+        "1", "12", "123", "1234", "12345", "123456", "1234567", "9999999",
+        "10000000", "12345678", "16777216", "16777217", "99999999",
+        "123456789", "1234567890", "12345678901", "123456789012", "999999999999",
+        "-1234567", "-12345678", "-123456789012",
+        "0000000", "-0000000", "+0000000", "00000000001234567", "000000000012345678",
+        "000000000000.5", "-0000.0000e+000000099", "1e+0000000000000000000005",
+        "11.7778", "0.01e2", "0.0000001", "1234567.89", "12345678.9",
+        "1.17549435e-38", "1.1754942e-38", "1e-45", "-1e-45", "1e-46",
+        "0.000000000000000000000000000000000000001",
+        "1e-37", "1e-38", "1e38", "1e39", "1e40", "-1e40",
+        "340282346638528859811704183484516925440", "3.4028236e38",
+        "1e2147483647", "1e2147483648", "-1e2147483648",
+        "1e-2147483648", "-1e-2147483648", "1e-2147483649", "-1e-2147483649",
+        "1e99999999999", "-1e99999999999", "1e-99999999999", "-1e-99999999999",
+    ];
+    for tok in cases {
+        let got = blink_number(tok.as_bytes());
+        let want = reference_blink_number(tok.as_bytes());
+        assert_eq!(got.to_bits(), want.to_bits(), "bit mismatch for {tok:?}");
+    }
+    // Pin key sign-bit and Blink ULP constants.
+    assert_eq!(blink_number(b"-0").to_bits(), 0x8000_0000_u32);
+    assert_eq!(blink_number(b"-0.0").to_bits(), 0x8000_0000_u32);
+    assert_eq!(blink_number(b"-0e5").to_bits(), 0x8000_0000_u32);
+    assert_eq!(blink_number(b"+0").to_bits(), 0x0000_0000_u32);
+    assert_eq!(blink_number(b"11.7778").to_bits(), 0x413c_71de_u32);
+    assert_eq!(blink_number(b"0.01e2").to_bits(), 0x3f80_0001_u32);
+}
+
+#[test]
+fn fused_scanner_handles_adjacent_dots_malformed_exponents_and_compact_arcs() {
+    let mut dots = Lexer { s: b"1.2.3", i: 0 };
+    assert_eq!(dots.number().unwrap().to_bits(), reference_blink_number(b"1.2").to_bits());
+    assert_eq!(dots.i, 3);
+    assert_eq!(dots.number().unwrap().to_bits(), reference_blink_number(b".3").to_bits());
+    assert_eq!(dots.i, 5);
+
+    for raw in ["10e", "10E", "10e+", "10e-", "10e+-5", "10ee2", "10e.5"] {
+        let mut lex = Lexer { s: raw.as_bytes(), i: 0 };
+        assert_eq!(lex.scan_number().unwrap().to_bits(), 10.0_f32.to_bits(), "{raw}");
+        assert_eq!(lex.i, 2, "must rewind exponent prefix for {raw}");
+    }
+    for bad in ["", "+", "-", ".", "+.", "-.", "x"] {
+        let mut lex = Lexer { s: bad.as_bytes(), i: 0 };
+        assert_eq!(lex.number(), None, "{bad:?}");
+        assert_eq!(lex.i, 0, "must leave cursor unchanged for {bad:?}");
+    }
+    let mut over = Lexer { s: b"1e99999999999 , 5", i: 0 };
+    assert_eq!(over.number(), None);
+    assert_eq!(over.i, 16);
+
+    let (res, cmds) = record("M0 0a1 1 0 011 1");
+    assert_eq!(res, Some(()));
+    assert_eq!(
+        cmds,
+        vec![Cmd::Move([0.0, 0.0]), Cmd::Arc([0.0, 0.0], 1.0, 1.0, 0.0, false, true, [1.0, 1.0])]
+    );
+}
+
+#[test]
+fn in_place_path_push_and_post_close_restarts_are_bit_identical() {
+    let svg = Path::from_svg("M 2 3 L 20 3 L 20 20 Z l 5 5 Z q 4 4 8 0 Z c 1 2 3 4 5 0");
+    let builder = Path::new()
+        .move_to([2.0, 3.0])
+        .line_to([20.0, 3.0])
+        .line_to([20.0, 20.0])
+        .close()
+        .move_to([2.0, 3.0])
+        .line_to([7.0, 8.0])
+        .close()
+        .move_to([2.0, 3.0])
+        .quad_to([6.0, 7.0], [10.0, 3.0])
+        .close()
+        .move_to([2.0, 3.0])
+        .cubic_to([3.0, 5.0], [5.0, 7.0], [7.0, 3.0]);
+    assert!(svg.eq_bits(&builder));
+    assert_eq!(svg.hash_bits(), builder.hash_bits());
+
+    let arc_implicit = Path::from_svg("M 2 3 L 20 3 Z a 10 10 0 0110 10");
+    let arc_explicit = Path::from_svg("M 2 3 L 20 3 Z M 2 3 a 10 10 0 0110 10");
+    assert!(arc_implicit.eq_bits(&arc_explicit));
+    assert_eq!(arc_implicit.hash_bits(), arc_explicit.hash_bits());
+
+    let mut pushed = Path::new();
+    pushed.push_move_to([0.0, 0.0]);
+    pushed.push_quad_to([500.0, 1000.0], [1000.0, 0.0]);
+    pushed.push_cubic_to([1200.0, -800.0], [1800.0, 800.0], [2000.0, 0.0]);
+    pushed.push_line_to([2000.0, 50.0]);
+    pushed.push_close();
+    let chained = Path::new()
+        .move_to([0.0, 0.0])
+        .quad_to([500.0, 1000.0], [1000.0, 0.0])
+        .cubic_to([1200.0, -800.0], [1800.0, 800.0], [2000.0, 0.0])
+        .line_to([2000.0, 50.0])
+        .close();
+    assert!(pushed.eq_bits(&chained));
+    assert_eq!(pushed.hash_bits(), chained.hash_bits());
 }
