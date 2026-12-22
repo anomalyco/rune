@@ -161,85 +161,124 @@ impl ArgsParseExt for Args {
         let mut a = Args::defaults();
         let mut extra = Vec::new();
         let mut i = 0;
-        let val = |i: &mut usize| -> Result<String, StartError> {
-            *i += 1;
-            argv.get(*i)
-                .cloned()
-                .ok_or_else(|| StartError::Headless(format!("{} needs a value", argv[*i - 1])))
-        };
         let num_val = |s: &str| -> Result<f64, StartError> {
             try_num(s).map_err(StartError::Headless)
         };
         use super::flags::{FlagId, lookup_flag};
         while i < argv.len() {
-            match lookup_flag(argv[i].as_str()) {
+            let (flag, inline) = split_flag(argv[i].as_str());
+            let val = |i: &mut usize| value_or_next(&argv, i, flag, inline);
+            match lookup_flag(flag) {
                 #[cfg(feature = "hot")]
-                Some(FlagId::Hot) => crate::hot::enable(),
+                Some(FlagId::Hot) => {
+                    reject_inline_value(flag, inline)?;
+                    crate::hot::enable();
+                }
                 #[cfg(feature = "hot")]
                 Some(FlagId::SnapOnPatch) => a.snap_on_patch = Some(val(&mut i)?.into()),
                 #[cfg(feature = "hot")]
                 Some(FlagId::HotControl) => a.hot_control = Some(val(&mut i)?.into()),
                 Some(FlagId::Snap) => a.snap = Some(val(&mut i)?.into()),
                 Some(FlagId::Plan) => a.plan = Some(val(&mut i)?.into()),
-                Some(FlagId::Scene) => a.scene = Some(val(&mut i)?),
-                Some(FlagId::Playground) => a.playground = Some(crate::playground::arg(&argv, &mut i)),
-                Some(FlagId::Variant) => a.variant = Some(val(&mut i)?),
-                Some(FlagId::WholeWindow) => a.whole_window = true,
-                Some(FlagId::Settle) => a.settle = true,
+                Some(FlagId::Scene) => a.scene = Some(val(&mut i)?.to_owned()),
+                Some(FlagId::Playground) => {
+                    let name = match inline {
+                        Some(v) => Some(v.to_owned()),
+                        None => crate::playground::arg(&argv, &mut i),
+                    };
+                    a.playground = Some(name);
+                }
+                Some(FlagId::Variant) => a.variant = Some(val(&mut i)?.to_owned()),
+                Some(FlagId::WholeWindow) => {
+                    reject_inline_value(flag, inline)?;
+                    a.whole_window = true;
+                }
+                Some(FlagId::Settle) => {
+                    reject_inline_value(flag, inline)?;
+                    a.settle = true;
+                }
                 Some(FlagId::At) => {
                     let v = val(&mut i)?;
-                    a.at_mark = mark_time(&v);
-                    a.at = if a.at_mark.is_none() { Some(num_val(&v)?) } else { None };
+                    a.at_mark = mark_time(v);
+                    a.at = if a.at_mark.is_none() { Some(num_val(v)?) } else { None };
                 }
-                Some(FlagId::Size) => a.size = Some(parse_size(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::Stage) => a.stage = Some(parse_stage(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::Scale) => a.scale = Some(parse_scale(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::Theme) => a.theme = Some(val(&mut i)?),
-                Some(FlagId::Prefer) => a.prefer = parse_prefer(&val(&mut i)?).map_err(StartError::Headless)?,
-                Some(FlagId::TextScale) => a.text_scale = Some(parse_text_scale(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Size) => a.size = Some(parse_size(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Stage) => a.stage = Some(parse_stage(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Scale) => a.scale = Some(parse_scale(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Theme) => a.theme = Some(val(&mut i)?.to_owned()),
+                Some(FlagId::Prefer) => a.prefer = parse_prefer(val(&mut i)?).map_err(StartError::Headless)?,
+                Some(FlagId::TextScale) => a.text_scale = Some(parse_text_scale(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::ScrollBars) => a.scroll_bars = Some(parse_scroll_bars(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::FontSmoothing) => a.font_smoothing = Some(parse_font_smoothing(val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Script) => a.script = Some(val(&mut i)?.into()),
-                Some(FlagId::Frames) => a.frames = Some(values::parse_usize_flag("--frames", &val(&mut i)?, 0).map_err(StartError::Headless)?),
+                Some(FlagId::Frames) => a.frames = Some(values::parse_usize_flag("--frames", val(&mut i)?, 0).map_err(StartError::Headless)?),
                 Some(FlagId::Start) => {
                     let v = val(&mut i)?;
-                    a.start_mark = mark_time(&v);
-                    if a.start_mark.is_none() { a.start = num_val(&v)?; }
+                    a.start_mark = mark_time(v);
+                    if a.start_mark.is_none() { a.start = num_val(v)?; }
                 }
-                Some(FlagId::Fps) => a.fps = num_val(&val(&mut i)?)?,
-                Some(FlagId::Shutter) => a.shutter = Some(Shutter::parse(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::VideoFps) => a.video_fps = Some(num_val(&val(&mut i)?)?),
-                Some(FlagId::Seekable) => a.seekable = true,
-                Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(&val(&mut i)?)?),
-                Some(FlagId::MaxDuration) => a.max_duration = Some(num_val(&val(&mut i)?)?),
+                Some(FlagId::Fps) => a.fps = num_val(val(&mut i)?)?,
+                Some(FlagId::Shutter) => a.shutter = Some(Shutter::parse(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::VideoFps) => a.video_fps = Some(num_val(val(&mut i)?)?),
+                Some(FlagId::Seekable) => {
+                    reject_inline_value(flag, inline)?;
+                    a.seekable = true;
+                }
+                Some(FlagId::UntilIdle) => a.until_idle = Some(num_val(val(&mut i)?)?),
+                Some(FlagId::MaxDuration) => a.max_duration = Some(num_val(val(&mut i)?)?),
                 Some(FlagId::ClipOut) => a.clip_out = Some(val(&mut i)?.into()),
-                Some(FlagId::StageOnly) => a.stage_only = true,
-                Some(FlagId::Json) => a.json = true,
-                Some(FlagId::ListStories) => a.list_stories = Some(crate::playground::arg(&argv, &mut i).map(Into::into)),
+                Some(FlagId::StageOnly) => {
+                    reject_inline_value(flag, inline)?;
+                    a.stage_only = true;
+                }
+                Some(FlagId::Json) => {
+                    reject_inline_value(flag, inline)?;
+                    a.json = true;
+                }
+                Some(FlagId::ListStories) => {
+                    let path = match inline {
+                        Some(v) => Some(PathBuf::from(v)),
+                        None => crate::playground::arg(&argv, &mut i).map(Into::into),
+                    };
+                    a.list_stories = Some(path);
+                }
                 Some(FlagId::Out) => a.out = Some(val(&mut i)?.into()),
                 Some(FlagId::Video) => a.video = Some(val(&mut i)?.into()),
-                Some(FlagId::Codec) => a.video_codec = Some(record::parse_video_codec(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::Prores) => a.prores = Some(record::parse_prores_profile(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::Crf) => a.crf = Some(record::parse_crf(&val(&mut i)?).map_err(StartError::Headless)?),
-                Some(FlagId::Bitrate) => a.bitrate = Some(record::parse_bitrate(&val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Codec) => a.video_codec = Some(record::parse_video_codec(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Prores) => a.prores = Some(record::parse_prores_profile(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Crf) => a.crf = Some(record::parse_crf(val(&mut i)?).map_err(StartError::Headless)?),
+                Some(FlagId::Bitrate) => a.bitrate = Some(record::parse_bitrate(val(&mut i)?).map_err(StartError::Headless)?),
                 Some(FlagId::Duration) => {
                     let v = val(&mut i)?;
-                    a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(&v)?) });
+                    a.duration = Some(if v == "auto" { Length::Auto } else { Length::Seconds(num_val(v)?) });
                 }
                 Some(FlagId::Keys) => {
-                    let corner = argv.get(i + 1).and_then(|v| crate::input::keycaps::Corner::parse(v));
-                    if corner.is_some() { i += 1; }
-                    a.keys = Some(corner.unwrap_or_default());
+                    let corner = match inline {
+                        Some(v) => crate::input::keycaps::Corner::parse(v).ok_or_else(|| {
+                            StartError::Headless(
+                                "--keys is bottom-left, bottom, bottom-right, top-left, top or top-right".into(),
+                            )
+                        })?,
+                        None => {
+                            let c = argv.get(i + 1).and_then(|v| crate::input::keycaps::Corner::parse(v));
+                            if c.is_some() { i += 1; }
+                            c.unwrap_or_default()
+                        }
+                    };
+                    a.keys = Some(corner);
                 }
                 Some(FlagId::KeysTheme) => {
                     let v = val(&mut i)?;
-                    a.keys_theme = crate::input::keycaps::parse_theme(&v)
+                    a.keys_theme = crate::input::keycaps::parse_theme(v)
                         .ok_or_else(|| StartError::Headless("--keys-theme is auto, light or dark".into()))?;
                 }
-                Some(FlagId::Pointer) => a.pointer = true,
+                Some(FlagId::Pointer) => {
+                    reject_inline_value(flag, inline)?;
+                    a.pointer = true;
+                }
                 Some(FlagId::Desktop) => a.desktop = Some(val(&mut i)?.into()),
                 Some(FlagId::Tree) => a.tree = Some(val(&mut i)?.into()),
-                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(&val(&mut i)?).map_err(StartError::Headless)?,
+                Some(FlagId::TreeAt) => a.tree_at = parse_tree_at(val(&mut i)?).map_err(StartError::Headless)?,
                 Some(FlagId::Html) => a.html = Some(val(&mut i)?.into()),
                 Some(FlagId::HtmlTemplate) => a.html_template = Some(val(&mut i)?.into()),
                 Some(FlagId::HtmlWidths) => {
@@ -249,34 +288,61 @@ impl ArgsParseExt for Args {
                         .collect::<Result<_, _>>()?;
                 }
                 Some(FlagId::Trace) => a.trace = Some(val(&mut i)?.into()),
-                Some(FlagId::Native) => a.native = true,
-                Some(FlagId::Realtime) => a.realtime = true,
+                Some(FlagId::Native) => {
+                    reject_inline_value(flag, inline)?;
+                    a.native = true;
+                }
+                Some(FlagId::Realtime) => {
+                    reject_inline_value(flag, inline)?;
+                    a.realtime = true;
+                }
                 Some(FlagId::WindowScript) => a.window_script = Some(val(&mut i)?.into()),
                 Some(FlagId::InspectSocket) => a.inspect_socket = Some(val(&mut i)?.into()),
-                Some(FlagId::InspectBackground) => a.inspect_background = true,
-                Some(FlagId::TraceAll) => a.trace_all = true,
+                Some(FlagId::InspectBackground) => {
+                    reject_inline_value(flag, inline)?;
+                    a.inspect_background = true;
+                }
+                Some(FlagId::TraceAll) => {
+                    reject_inline_value(flag, inline)?;
+                    a.trace_all = true;
+                }
                 Some(FlagId::Strip) => a.strip = Some(val(&mut i)?.into()),
                 Some(FlagId::Crop) => {
                     let v = val(&mut i)?;
                     match v.split(',').map(|s| s.trim().parse::<f32>()).collect::<Result<Vec<_>, _>>() {
                         Ok(r) if r.len() == 4 => a.crops.push([r[0], r[1], r[2], r[3]]),
                         _ if v.contains(',') => return Err(StartError::Headless("--crop is x,y,w,h in points, or an element's key or path".into())),
-                        _ => a.crop_key = Some(v),
+                        _ => a.crop_key = Some(v.to_owned()),
                     }
                 }
-                Some(FlagId::Cols) => a.cols = values::parse_usize_flag("--cols", &val(&mut i)?, 1).map_err(StartError::Headless)?,
-                Some(FlagId::Every) => a.every = values::parse_usize_flag("--every", &val(&mut i)?, 1).map_err(StartError::Headless)?,
-                Some(FlagId::ListScenes) => a.list_scenes = true,
-                Some(FlagId::FirstPixels) => a.first_pixels = true,
-                Some(FlagId::Window) => a.window = Some(val(&mut i)?),
-                Some(FlagId::ListWindows) => a.list_windows = true,
-                Some(FlagId::Chrome) => a.chrome_overlay = true,
+                Some(FlagId::Cols) => a.cols = values::parse_usize_flag("--cols", val(&mut i)?, 1).map_err(StartError::Headless)?,
+                Some(FlagId::Every) => a.every = values::parse_usize_flag("--every", val(&mut i)?, 1).map_err(StartError::Headless)?,
+                Some(FlagId::ListScenes) => {
+                    reject_inline_value(flag, inline)?;
+                    a.list_scenes = true;
+                }
+                Some(FlagId::FirstPixels) => {
+                    reject_inline_value(flag, inline)?;
+                    a.first_pixels = true;
+                }
+                Some(FlagId::Window) => a.window = Some(val(&mut i)?.to_owned()),
+                Some(FlagId::ListWindows) => {
+                    reject_inline_value(flag, inline)?;
+                    a.list_windows = true;
+                }
+                Some(FlagId::Chrome) => {
+                    reject_inline_value(flag, inline)?;
+                    a.chrome_overlay = true;
+                }
                 Some(FlagId::CpuBoot) => a.cpu_boot = Some(val(&mut i)?.into()),
-                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = values::parse_usize_flag("--cpu-boot-threads", &val(&mut i)?, 1).map_err(StartError::Headless)?,
-                Some(FlagId::Help) => return Err(StartError::Help),
+                Some(FlagId::CpuBootThreads) => a.cpu_boot_threads = values::parse_usize_flag("--cpu-boot-threads", val(&mut i)?, 1).map_err(StartError::Headless)?,
+                Some(FlagId::Help) => {
+                    reject_inline_value(flag, inline)?;
+                    return Err(StartError::Help);
+                }
                 None => {
                     #[cfg(not(feature = "hot"))]
-                    if matches!(argv[i].as_str(), "--hot" | "--snap-on-patch" | "--hot-control") {
+                    if matches!(flag, "--hot" | "--snap-on-patch" | "--hot-control") {
                         return Err(StartError::Headless("live editing requires the rune/hot feature; use scripts/rune-dev".into()));
                     }
                     extra.push(argv[i].clone());
@@ -292,6 +358,52 @@ impl ArgsParseExt for Args {
         }
         Ok((a, extra))
     }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+fn split_flag(arg: &str) -> (&str, Option<&str>) {
+    match arg.split_once('=') {
+        Some((k, v)) if k.starts_with("--") => (k, Some(v)),
+        _ => (arg, None),
+    }
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+fn value_or_next<'a>(
+    argv: &'a [String],
+    i: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str, StartError> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    *i += 1;
+    argv.get(*i)
+        .map(String::as_str)
+        .ok_or_else(|| missing_value_err(flag))
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+fn reject_inline_value(flag: &str, inline: Option<&str>) -> Result<(), StartError> {
+    if inline.is_some() {
+        return Err(no_value_err(flag));
+    }
+    Ok(())
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[cold]
+#[inline(never)]
+fn missing_value_err(flag: &str) -> StartError {
+    StartError::Headless(format!("{flag} needs a value"))
+}
+
+#[cfg(not(all(target_arch = "wasm32", not(feature = "tooling"))))]
+#[cold]
+#[inline(never)]
+fn no_value_err(flag: &str) -> StartError {
+    StartError::Headless(format!("{flag} does not take a value"))
 }
 
 #[cfg(any(test, feature = "test-hooks"))]
