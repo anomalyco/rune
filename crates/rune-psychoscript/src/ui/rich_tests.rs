@@ -637,6 +637,8 @@ fn ui_rich_rejects_invalid_text_and_rolls_back_content_on_error() {
             let f = ctx.new_local_fn("checkRollback", move |ctx, args| {
                 let mut content = String::from(prefix);
                 let mut spans = Vec::new();
+                let mut default_underline_mask = 0u64;
+                let mut extra_default_underlines = Vec::new();
                 let mut strikes = Vec::new();
                 let mut links = Vec::new();
                 let res = super::super::top(|frame| {
@@ -648,10 +650,14 @@ fn ui_rich_rejects_invalid_text_and_rolls_back_content_on_error() {
                         &frame.env,
                         &mut content,
                         &mut spans,
+                        &mut default_underline_mask,
+                        &mut extra_default_underlines,
                         &mut strikes,
                         &mut links,
                     )
                 });
+                assert_eq!(default_underline_mask, 0);
+                assert!(extra_default_underlines.is_empty());
                 sink.borrow_mut().push((
                     matches!(res, Some(Err(_))),
                     content,

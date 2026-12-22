@@ -65,7 +65,7 @@ pub(crate) fn build(
             Base::Text(s) => (None, Some(s), None),
             Base::Rich(items) => {
                 let (s, r) = rich::read_segments(ctx, items, env)?;
-                (None, Some(TextStr::from(s)), Some(r))
+                (None, Some(s), Some(r))
             }
         };
         let layered = layers.props.is_some() || is_rich;
