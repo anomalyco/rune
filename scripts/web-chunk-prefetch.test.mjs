@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import test from 'node:test';
+import v8 from 'node:v8';
+import vm from 'node:vm';
 
 import {
     BUILD_ID_GLOBAL,
@@ -1049,4 +1051,563 @@ test('destroy() aborts in-flight fetches and rejects stalled header/body loads p
         () => bodyPromise,
         (err) => err instanceof SplitLoadError && err.code === 'FETCH',
     );
+});
+
+let cachedGc = null;
+async function collectGarbage() {
+    if (!cachedGc) {
+        v8.setFlagsFromString('--expose_gc');
+        cachedGc = vm.runInNewContext('gc');
+    }
+    // ECMA-262 KeepDuringJob retains WeakRef targets until the current job ends.
+    for (let i = 0; i < 4; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 0));
+        cachedGc();
+    }
+}
+
+test('compileMain and load stream application/wasm responses without cloning, and fall back cleanly', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const chartsHash = sha256Hex(chartsWasm);
+    const makeStreamResponse = (bytes, contentType) => {
+        const headers = contentType ? { 'content-type': contentType } : {};
+        const res = new Response(bytes, { status: 200, headers });
+        res.clone = () => {
+            throw new Error('response.clone() must not be called on streaming Wasm compilation');
+        };
+        return res;
+    };
+
+    const origStream = WebAssembly.compileStreaming;
+    const origCompile = WebAssembly.compile;
+    let streamCalls = 0;
+    let compileCalls = 0;
+    WebAssembly.compileStreaming = async function (res) {
+        streamCalls += 1;
+        return origStream.call(this, res);
+    };
+    WebAssembly.compile = async function (bytes) {
+        compileCalls += 1;
+        return origCompile.call(this, bytes);
+    };
+
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [
+            { name: 'streamable', file: 'streamable.wasm', imports: ['main'], split_points: [] },
+            { name: 'param_mime', file: 'param_mime.wasm', imports: ['main'], split_points: [] },
+            { name: 'octet_mime', file: 'octet_mime.wasm', imports: ['main'], split_points: [] },
+            { name: 'plain_mock', file: 'plain_mock.wasm', imports: ['main'], split_points: [] },
+            { name: 'with_sha', file: 'with_sha.wasm', sha256: chartsHash, imports: ['main'], split_points: [] },
+            { name: 'with_size', file: 'with_size.wasm', raw_bytes: chartsWasm.length, imports: ['main'], split_points: [] },
+            { name: 'corrupt', file: 'corrupt.wasm', imports: ['main'], split_points: [] },
+        ],
+    };
+
+    const target = {};
+    const loader = createSplitLoader({
+        global: target,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => {
+            if (url.endsWith('/app_bg.wasm')) return makeStreamResponse(mainWasm, 'application/wasm');
+            if (url.endsWith('/streamable.wasm')) return makeStreamResponse(chartsWasm, 'application/wasm');
+            if (url.endsWith('/param_mime.wasm')) return makeStreamResponse(chartsWasm, 'APPLICATION/WASM; charset=utf-8');
+            if (url.endsWith('/octet_mime.wasm')) return makeStreamResponse(chartsWasm, 'application/octet-stream');
+            if (url.endsWith('/plain_mock.wasm')) {
+                return {
+                    ok: true,
+                    status: 200,
+                    headers: new Headers({ 'content-type': 'application/wasm' }),
+                    async arrayBuffer() {
+                        return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+                    },
+                };
+            }
+            if (url.endsWith('/with_sha.wasm') || url.endsWith('/with_size.wasm')) {
+                return makeStreamResponse(chartsWasm, 'application/wasm');
+            }
+            if (url.endsWith('/corrupt.wasm')) return makeStreamResponse(new Uint8Array([1, 2, 3, 4]), 'application/wasm');
+            return { ok: false, status: 404 };
+        },
+    });
+
+    try {
+        // 1. compileMain streams application/wasm without cloning and extracts rune_build_id.
+        const mainModule = await loader.compileMain('https://example.test/app/app_bg.wasm');
+        assert.equal(streamCalls, 1);
+        assert.equal(compileCalls, 0);
+        assert.equal(target[BUILD_ID_GLOBAL], MAIN_BUILD_ID);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        loader.bindMain(mainInst.exports, { mainModule });
+
+        // 2. Unverified chunks with application/wasm (including case/params) stream without buffered compile.
+        const s1 = await loader.load('streamable');
+        assert.equal(s1.exports.__rune_split_impl_charts_render(1), 8);
+        assert.deepEqual({ streamCalls, compileCalls }, { streamCalls: 2, compileCalls: 0 });
+
+        const s2 = await loader.load('param_mime');
+        assert.equal(s2.exports.__rune_split_impl_charts_render(2), 9);
+        assert.equal(streamCalls, 3, 'param/uppercase MIME essence must be routed to compileStreaming');
+        const afterParamCompileCalls = compileCalls;
+        assert.ok(afterParamCompileCalls === 0 || afterParamCompileCalls === 1);
+
+        // 3. Non-wasm MIME skips compileStreaming and compiles via arrayBuffer().
+        await loader.load('octet_mime');
+        assert.deepEqual({ streamCalls, compileCalls }, { streamCalls: 3, compileCalls: afterParamCompileCalls + 1 });
+
+        // 4. Plain non-Response mock with application/wasm falls back when compileStreaming rejects with TypeError (bodyUsed falsy).
+        await loader.load('plain_mock');
+        assert.deepEqual({ streamCalls, compileCalls }, { streamCalls: 4, compileCalls: afterParamCompileCalls + 2 });
+
+        // 5. Chunks requiring sha256 or raw_bytes verification skip compileStreaming.
+        await loader.load('with_sha');
+        assert.deepEqual({ streamCalls, compileCalls }, { streamCalls: 4, compileCalls: afterParamCompileCalls + 3 });
+        await loader.load('with_size');
+        assert.deepEqual({ streamCalls, compileCalls }, { streamCalls: 4, compileCalls: afterParamCompileCalls + 4 });
+
+        // 6. Corrupt Wasm in compileStreaming fails as COMPILE without retrying buffered compile.
+        await assert.rejects(
+            () => loader.load('corrupt'),
+            (err) => err instanceof SplitLoadError && err.code === 'COMPILE',
+        );
+        assert.deepEqual({ streamCalls, compileCalls }, { streamCalls: 5, compileCalls: afterParamCompileCalls + 4 });
+
+        // 7. Mid-stream TypeError with bodyUsed === true fails as FETCH without retrying arrayBuffer().
+        let bodyUsedArrayBufCalls = 0;
+        WebAssembly.compileStreaming = async (res) => {
+            streamCalls += 1;
+            res.bodyUsed = true;
+            throw new TypeError('terminated');
+        };
+        const dropLoader = createSplitLoader({
+            global: {},
+            manifest: {
+                build_id: MAIN_BUILD_ID,
+                main: { file: 'app_bg.wasm' },
+                shared: null,
+                chunks: [{ name: 'drop', file: 'drop.wasm', imports: ['main'], split_points: [] }],
+            },
+            baseUrl: 'https://example.test/app',
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                bodyUsed: false,
+                headers: new Headers({ 'content-type': 'application/wasm' }),
+                arrayBuffer() {
+                    bodyUsedArrayBufCalls += 1;
+                    return Promise.resolve(chartsWasm.buffer.slice(0));
+                },
+            }),
+        });
+        dropLoader.bindMain(mainInst.exports, { mainModule });
+        await assert.rejects(
+            () => dropLoader.load('drop'),
+            (err) => err instanceof SplitLoadError && err.code === 'FETCH',
+        );
+        assert.equal(bodyUsedArrayBufCalls, 0);
+        dropLoader.destroy();
+        WebAssembly.compileStreaming = async function (res) {
+            streamCalls += 1;
+            return origStream.call(this, res);
+        };
+
+        // 8. verifyChunk hook disables streaming even when sha256/raw_bytes are absent.
+        let verifyHookCalls = 0;
+        const hookLoader = createSplitLoader({
+            global: {},
+            manifest,
+            baseUrl: 'https://example.test/app',
+            verifyChunk: (_entry, bytes) => {
+                verifyHookCalls += 1;
+                assert.equal(bytes.byteLength, chartsWasm.length);
+            },
+            fetch: async () => makeStreamResponse(chartsWasm, 'application/wasm'),
+        });
+        hookLoader.bindMain(mainInst.exports, { mainModule });
+        const beforeHook = { streamCalls, compileCalls };
+        await hookLoader.load('streamable');
+        assert.equal(verifyHookCalls, 1);
+        assert.equal(streamCalls, beforeHook.streamCalls);
+        assert.equal(compileCalls, beforeHook.compileCalls + 1);
+        hookLoader.destroy();
+
+        // 9. compileMain falls back to buffered compile when WebAssembly.Module.customSections is unavailable.
+        const origCustomSections = WebAssembly.Module.customSections;
+        Object.defineProperty(WebAssembly.Module, 'customSections', {
+            value: undefined,
+            configurable: true,
+            writable: true,
+        });
+        const fallbackTarget = {};
+        const fallbackLoader = createSplitLoader({
+            global: fallbackTarget,
+            manifest,
+            baseUrl: 'https://example.test/app',
+            fetch: async () => makeStreamResponse(mainWasm, 'application/wasm'),
+        });
+        try {
+            const beforeFallback = { streamCalls, compileCalls };
+            await fallbackLoader.compileMain('https://example.test/app/app_bg.wasm');
+            assert.equal(streamCalls, beforeFallback.streamCalls);
+            assert.equal(compileCalls, beforeFallback.compileCalls + 1);
+            assert.equal(fallbackTarget[BUILD_ID_GLOBAL], MAIN_BUILD_ID);
+        } finally {
+            Object.defineProperty(WebAssembly.Module, 'customSections', {
+                value: origCustomSections,
+                configurable: true,
+                writable: true,
+            });
+            fallbackLoader.destroy();
+        }
+    } finally {
+        WebAssembly.compileStreaming = origStream;
+        WebAssembly.compile = origCompile;
+        loader.destroy();
+    }
+});
+
+test('mainBytesRef is released once build_id is extracted and destroy() clears mainModuleRef', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', imports: ['main'], split_points: [] }],
+    };
+
+    let mainFetches = 0;
+    let weakMainBuf = null;
+    const loader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => {
+            if (url.endsWith('/app_bg.wasm')) {
+                mainFetches += 1;
+                return {
+                    ok: true,
+                    status: 200,
+                    async arrayBuffer() {
+                        const buf = mainWasm.buffer.slice(mainWasm.byteOffset, mainWasm.byteOffset + mainWasm.byteLength);
+                        weakMainBuf = new WeakRef(buf);
+                        return buf;
+                    },
+                };
+            }
+            return {
+                ok: true,
+                status: 200,
+                async arrayBuffer() {
+                    return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+                },
+            };
+        },
+    });
+
+    const compileAndBindInFrame = async () => {
+        const mod = await loader.compileMain('https://example.test/app/app_bg.wasm');
+        // Bind a minimal exports object so V8 does not pin mod through a live WasmInstanceObject.
+        loader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        return new WeakRef(mod);
+    };
+    const origInstantiate = WebAssembly.instantiate;
+    try {
+        const weakMainMod = await compileAndBindInFrame();
+
+        await collectGarbage();
+        assert.equal(weakMainBuf.deref() === undefined, true, 'compileMain must release mainBytesRef once build_id is extracted');
+
+        // reset() + load() still validates the cached build_id without re-fetching app_bg.wasm.
+        loader.reset();
+        WebAssembly.instantiate = async () => ({ exports: { ok: () => 1 } });
+        const loaded = await loader.load('charts');
+        assert.equal(loaded.exports.ok(), 1);
+        assert.equal(mainFetches, 1);
+
+        // destroy() releases mainModuleRef even while the loader handle stays alive.
+        loader.destroy();
+        await collectGarbage();
+        assert.equal(weakMainMod.deref() === undefined, true, 'destroy() must release mainModuleRef');
+    } finally {
+        WebAssembly.instantiate = origInstantiate;
+        loader.destroy();
+    }
+
+    // bindMain({ mainBytes }) and options.mainBytes both release the buffer once build_id is read.
+    const bindLoader = createSplitLoader({ global: {}, manifest, fetch: async () => ({ ok: false, status: 404 }) });
+    const weakBindBuf = (() => {
+        const buf = mainWasm.buffer.slice(mainWasm.byteOffset, mainWasm.byteOffset + mainWasm.byteLength);
+        bindLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) }, { mainBytes: new Uint8Array(buf) });
+        return new WeakRef(buf);
+    })();
+    await collectGarbage();
+    assert.equal(weakBindBuf.deref() === undefined, true, 'bindMain({ mainBytes }) must release buffer immediately');
+    bindLoader.destroy();
+
+    const makeOptLoader = () => {
+        const buf = mainWasm.buffer.slice(mainWasm.byteOffset, mainWasm.byteOffset + mainWasm.byteLength);
+        const optLoader = createSplitLoader({
+            global: {},
+            manifest,
+            baseUrl: 'https://example.test/app',
+            mainBytes: new Uint8Array(buf),
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                async arrayBuffer() {
+                    return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+                },
+            }),
+        });
+        return { optLoader, weakOptBuf: new WeakRef(buf) };
+    };
+    const { optLoader, weakOptBuf } = makeOptLoader();
+    try {
+        optLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        await optLoader.load('charts');
+        await collectGarbage();
+        assert.equal(weakOptBuf.deref() === undefined, true, 'options.mainBytes must be released after resolveMainBuildId');
+    } finally {
+        optLoader.destroy();
+    }
+});
+
+test('compiled cache entry is retained across failed instantiate and evicted once loaded.set succeeds', async () => {
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', raw_bytes: chartsWasm.length, imports: ['main'], split_points: [] }],
+    };
+
+    const origCompile = WebAssembly.compile;
+    const origInstantiate = WebAssembly.instantiate;
+    const origCustomSections = WebAssembly.Module.customSections;
+    const origImports = WebAssembly.Module.imports;
+    let fetches = 0;
+    let compiles = 0;
+    let instantiates = 0;
+    let weakChunkMod = null;
+
+    WebAssembly.compile = async (bytes) => {
+        compiles += 1;
+        // Return a plain sentinel module object so instantiate() can decouple V8's instance->module edge.
+        const sentinel = { tag: 'chunk-mod', len: bytes.byteLength };
+        weakChunkMod = new WeakRef(sentinel);
+        return sentinel;
+    };
+    WebAssembly.Module.customSections = () => [];
+    WebAssembly.Module.imports = () => [];
+    WebAssembly.instantiate = async (mod) => {
+        instantiates += 1;
+        assert.equal(mod.tag, 'chunk-mod');
+        if (instantiates === 1) {
+            throw new Error('transient link failure');
+        }
+        return { exports: { answer: () => 99 } };
+    };
+
+    const loader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        mainBuildId: MAIN_BUILD_ID,
+        fetch: async () => {
+            fetches += 1;
+            return {
+                ok: true,
+                status: 200,
+                async arrayBuffer() {
+                    return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+                },
+            };
+        },
+    });
+    loader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+
+    try {
+        await assert.rejects(
+            () => loader.load('charts'),
+            (err) => err instanceof SplitLoadError && err.code === 'COMPILE',
+        );
+        await collectGarbage();
+        assert.notEqual(weakChunkMod.deref(), undefined, 'failed instantiate must retain compiled module for retry');
+
+        const first = await loader.load('charts');
+        assert.equal(first.exports.answer(), 99);
+        assert.equal(fetches, 1, 'retry must reuse compiled module without refetching');
+        assert.equal(compiles, 1, 'retry must reuse compiled module without recompiling');
+
+        await collectGarbage();
+        assert.equal(weakChunkMod.deref(), undefined, 'compiled module must be evicted once loaded.set succeeds');
+
+        const second = await loader.load('charts');
+        assert.strictEqual(second, first);
+        assert.equal(fetches, 1);
+    } finally {
+        WebAssembly.compile = origCompile;
+        WebAssembly.instantiate = origInstantiate;
+        WebAssembly.Module.customSections = origCustomSections;
+        WebAssembly.Module.imports = origImports;
+        loader.destroy();
+    }
+});
+
+test('load gates Module.imports behind !declaredShared and runs verifyMainBuildId once unless invalidated mid-flight', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const staleMainWasm = makeMainWasm('fedcba9876543210');
+    const sharedWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [1, ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('val'), 0x00, 0]),
+        ...encodeSec(10, [1, 4, 0, 0x41, 7, 0x0b]),
+    ]);
+    const usesSharedWasm = new Uint8Array([
+        0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0,
+        ...encodeSec(1, [1, 0x60, 0, 1, 0x7f]),
+        ...encodeSec(2, [
+            2,
+            ...encodeStr('m'), ...encodeStr('memory'), 0x02, 0x00, 1,
+            ...encodeStr('h'), ...encodeStr('val'), 0x00, 0,
+        ]),
+        ...encodeSec(3, [1, 0]),
+        ...encodeSec(7, [1, ...encodeStr('run'), 0x00, 1]),
+        ...encodeSec(10, [1, 7, 0, 0x10, 0, 0x41, 1, 0x6a, 0x0b]),
+    ]);
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: { name: 'shared', file: 'shared.wasm', imports: ['main'], split_points: [] },
+        chunks: [
+            { name: 'declared', file: 'declared.wasm', imports: ['main', 'shared'], split_points: [] },
+            { name: 'undeclared', file: 'undeclared.wasm', imports: ['main'], split_points: [] },
+        ],
+    };
+
+    const origImports = WebAssembly.Module.imports;
+    let importsInspectCalls = 0;
+    WebAssembly.Module.imports = function (mod) {
+        importsInspectCalls += 1;
+        return origImports.call(this, mod);
+    };
+
+    let buildIdValue;
+    let buildIdWrites = 0;
+    const target = {};
+    Object.defineProperty(target, BUILD_ID_GLOBAL, {
+        configurable: true,
+        enumerable: true,
+        get() { return buildIdValue; },
+        set(v) { buildIdWrites += 1; buildIdValue = v; },
+    });
+
+    const loader = createSplitLoader({
+        global: target,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => {
+            const bytes = url.endsWith('/shared.wasm') ? sharedWasm : usesSharedWasm;
+            return {
+                ok: true,
+                status: 200,
+                async arrayBuffer() {
+                    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+                },
+            };
+        },
+    });
+
+    try {
+        const mainModule = await WebAssembly.compile(mainWasm);
+        const mainInst = await WebAssembly.instantiate(mainModule);
+        loader.bindMain(mainInst.exports, { mainModule });
+        await loader.load('shared');
+        assert.equal(importsInspectCalls, 0, 'shared chunk itself must not call Module.imports');
+
+        buildIdWrites = 0;
+        const declRes = await loader.load('declared');
+        assert.equal(declRes.exports.run(), 8);
+        assert.equal(importsInspectCalls, 0, 'declaredShared chunk must skip Module.imports');
+        assert.equal(buildIdWrites, 1, 'verifyMainBuildId must run once per load when main stays verified');
+
+        const undeclRes = await loader.load('undeclared');
+        assert.equal(undeclRes.exports.run(), 8);
+        assert.equal(importsInspectCalls, 1, 'undeclared chunk must still inspect Module.imports');
+
+        // If bindMain swaps in a stale mainModule mid-flight after initial verification, fail closed with STALE.
+        let releaseFetch;
+        const swapLoader = createSplitLoader({
+            global: {},
+            manifest,
+            baseUrl: 'https://example.test/app',
+            mainBuildId: MAIN_BUILD_ID,
+            fetch: () => new Promise((resolve) => {
+                releaseFetch = () => resolve({
+                    ok: true,
+                    status: 200,
+                    async arrayBuffer() {
+                        return sharedWasm.buffer.slice(sharedWasm.byteOffset, sharedWasm.byteOffset + sharedWasm.byteLength);
+                    },
+                });
+            }),
+        });
+        const pending = swapLoader.load('shared');
+        while (!releaseFetch) await new Promise((r) => setTimeout(r, 0));
+        const staleMod = await WebAssembly.compile(staleMainWasm);
+        swapLoader.bindMain(mainInst.exports, { mainModule: staleMod });
+        releaseFetch();
+        await assert.rejects(
+            () => pending,
+            (err) => err instanceof SplitLoadError && err.code === 'STALE' && err.found === 'fedcba9876543210',
+        );
+        swapLoader.destroy();
+    } finally {
+        WebAssembly.Module.imports = origImports;
+        loader.destroy();
+    }
+});
+
+test('findChunkEntry Map index preserves name precedence over split_points, first-match order, shared, and reset invalidation', () => {
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: { name: 'shared', file: 'real_shared.wasm', split_points: [] },
+        chunks: [
+            { name: 'first', file: 'first.wasm', split_points: ['collide', 'dup_sp'] },
+            { name: 'collide', file: 'collide.wasm', split_points: ['dup_sp'] },
+            { name: 'shared', file: 'shadow_shared.wasm', split_points: [] },
+        ],
+    };
+    const loader = createSplitLoader({ global: {}, manifest, fetch: async () => ({ ok: false, status: 404 }) });
+    try {
+        // Exact chunk name wins over an earlier chunk's split_point with the same string.
+        assert.equal(loader.resolveChunkName('collide'), 'collide');
+        // Duplicate split_points preserve first-match order.
+        assert.equal(loader.resolveChunkName('dup_sp'), 'first');
+        // 'shared' always resolves to manifest.shared, not a chunk named 'shared'.
+        assert.equal(loader.resolveChunkName('shared'), 'shared');
+        assert.equal(loader.resolveChunkName('missing'), null);
+
+        // When manifest.shared is null, a chunk named 'shared' must NOT shadow it.
+        const noShared = { build_id: MAIN_BUILD_ID, main: { file: 'app_bg.wasm' }, shared: null, chunks: manifest.chunks };
+        const noSharedLoader = createSplitLoader({ global: {}, manifest: noShared, fetch: async () => ({ ok: false, status: 404 }) });
+        assert.equal(noSharedLoader.resolveChunkName('shared'), null);
+        noSharedLoader.destroy();
+
+        // Mutating manifest.chunks and calling reset() invalidates the cached Map index.
+        manifest.chunks.push({ name: 'added', file: 'added.wasm', split_points: ['open_added'] });
+        loader.reset();
+        assert.equal(loader.resolveChunkName('added'), 'added');
+        assert.equal(loader.resolveChunkName('open_added'), 'added');
+    } finally {
+        loader.destroy();
+    }
 });
