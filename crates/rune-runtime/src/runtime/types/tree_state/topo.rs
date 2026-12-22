@@ -715,7 +715,7 @@ impl TreeState {
         } else {
             Vec::new()
         };
-        let (mut new_live, mut new_present, mut new_parked) = (0usize, 0usize, 0usize);
+        let (mut new_live, mut new_present, mut new_parked, mut new_implicit) = (0usize, 0usize, 0usize, 0usize);
         for (old, mut node) in self.slots.drain(..).enumerate() {
             let was_alive = old_is_alive(old);
             let was_parked = old_is_parked(old);
@@ -733,6 +733,9 @@ impl TreeState {
                 new_live += 1;
                 if !node.geom_flags.is_exiting() {
                     new_present += 1;
+                    if node.flags.has(super::NodeFlags::IMPLICIT_STATIC) {
+                        new_implicit += 1;
+                    }
                 }
             }
             if was_parked {
@@ -840,6 +843,20 @@ impl TreeState {
 
         self.live_count = new_live;
         self.present_count = new_present;
+        self.implicit_static_count = new_implicit;
+        if !self.implicit_unpresented_slots.is_empty() {
+            self.implicit_unpresented_slots.retain_mut(|slot| {
+                if let Some(new_s) = remap_opt(*slot as usize)
+                    && alive_get(&self.alive, new_s)
+                    && self.slots[new_s].flags.has(super::NodeFlags::IMPLICIT_STATIC)
+                {
+                    *slot = new_s as u32;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
         if self.built_slot_cap > 0 {
             self.built_compacted = true;
             self.built_prev_ids.clear();
@@ -1021,6 +1038,48 @@ mod tests {
         assert_eq!(tree.live_len(), 0);
         assert_eq!(tree.present_count(), 0);
         assert!(!tree.has_exiting());
+    }
+
+    #[test]
+    fn remap_layer_paint_order_remaps_drops_dead_and_clears_identity() {
+        let mut tree = TreeState::new();
+        tree.push_node_for_test(bare_node(1, None));
+        tree.push_node_for_test(bare_node(2, Some(0)));
+        tree.push_node_for_test(bare_node(3, Some(0)));
+        tree.push_node_for_test(bare_node(4, Some(0)));
+        tree.set_slot_exiting_for_test(3, true);
+        tree.node_index.rebuild(4);
+        for (i, id) in [(0, 1), (1, 2), (2, 3), (3, 4)] {
+            tree.node_index.insert(NodeId(id), i);
+        }
+        tree.node_index.mark_synced(4);
+        tree.sync_topo();
+
+        let mut paint = crate::runtime::paint::state::PaintState::new();
+        let gen0 = paint.layer_order_gen();
+        // Empty stays a no-op without bumping layer_order_gen.
+        paint.remap_layer_paint_order(&[0, 1, 2, 3], 4, &tree);
+        assert_eq!(paint.layer_order_gen(), gen0);
+
+        // Non-identity order: exiting slot 3 drawn before present slot 2; slot 1 dies during compact.
+        paint.layer_paint_order = vec![0, 3, 1, 2, 99];
+        paint.lifted_anchors = vec![1, 2, 3];
+        let remap = [2u32, u32::MAX, 1, 0];
+        tree.apply_slot_remap_table(&remap, 3);
+        paint.remap_layer_paint_order(&remap, 3, &tree);
+        assert_ne!(paint.layer_order_gen(), gen0);
+        assert_eq!(paint.layer_paint_order(), &[2, 0, 1]);
+        assert_eq!(paint.lifted_anchors, vec![0, 1]);
+
+        // Matching `tree.walk_nodes()` clears both vectors.
+        let gen1 = paint.layer_order_gen();
+        let walk: Vec<u32> = tree.walk_nodes().map(|(i, _)| i as u32).collect();
+        paint.layer_paint_order = walk;
+        paint.lifted_anchors = vec![1];
+        paint.remap_layer_paint_order(&[0, 1, 2], 3, &tree);
+        assert_ne!(paint.layer_order_gen(), gen1);
+        assert!(paint.layer_paint_order().is_empty());
+        assert!(paint.lifted_anchors.is_empty());
     }
 
     #[test]

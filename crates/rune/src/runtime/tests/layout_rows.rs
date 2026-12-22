@@ -107,6 +107,7 @@ fn measurement_cannot_change_presented_geometry_or_motion_policy() {
     let mut rt = Runtime::new(false, view, (300.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
     let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+    rt.core_mut().ensure_scene_mounted_id(id);
     let before = rt.scene.presented(id).unwrap().rect;
     rt.state = true;
     let measured = rt.measure(&Tx::default());

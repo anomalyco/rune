@@ -118,8 +118,8 @@ fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
         "{label}: node count"
     );
     for (idx, ((_, na), (_, nb))) in a.tree.walk_nodes().zip(b.tree.walk_nodes()).enumerate() {
-        let pa = a.scene.presented(na.id).expect("rt presented");
-        let pb = b.scene.presented(nb.id).expect("fresh presented");
+        let pa = a.scene_presented(na.id).expect("rt presented");
+        let pb = b.scene_presented(nb.id).expect("fresh presented");
         assert_eq!(
             [pa.rect.x, pa.rect.y, pa.rect.w, pa.rect.h].map(f32::to_bits),
             [pb.rect.x, pb.rect.y, pb.rect.w, pb.rect.h].map(f32::to_bits),

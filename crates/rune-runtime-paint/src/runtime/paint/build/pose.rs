@@ -117,7 +117,7 @@ impl PresentedOriginStack {
     #[inline]
     pub fn get(
         &mut self,
-        scene: &Scene,
+        ctx: scene_access::SceneReadCtx<'_>,
         i: usize,
         node_id: NodeId,
         node_parent: Option<usize>,
@@ -125,7 +125,7 @@ impl PresentedOriginStack {
     ) -> Option<rune_motion::Presented> {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let (p, origin, child_intent) =
-            scene_access::presented_with_parent_origin(scene, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+            scene_access::presented_with_parent_origin(ctx, i, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
@@ -139,7 +139,7 @@ impl PresentedOriginStack {
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn get_offscreen(
         &mut self,
-        scene: &Scene,
+        ctx: scene_access::SceneReadCtx<'_>,
         i: usize,
         node_id: NodeId,
         node_parent: Option<usize>,
@@ -148,7 +148,7 @@ impl PresentedOriginStack {
     ) -> Option<[f32; 4]> {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, floor);
         let (edges, origin, child_intent) =
-            scene_access::offscreen_rect_with_parent_origin(scene, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
+            scene_access::offscreen_rect_with_parent_origin(ctx, i, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK)?;
         debug_assert!(child_intent <= Self::INTENT_MASK);
         if push_for_children && self.len < self.entries.len() {
             self.entries[self.len] = (i, node_id, origin, child_intent);
@@ -159,8 +159,8 @@ impl PresentedOriginStack {
 
     /// Resolves and pushes `node_id` via [`Self::get_offscreen`] without popping below `floor`.
     #[inline]
-    pub fn warm_offscreen(&mut self, scene: &Scene, i: usize, node_id: NodeId, node_parent: Option<usize>, floor: usize) {
-        let _e = self.get_offscreen(scene, i, node_id, node_parent, true, floor);
+    pub fn warm_offscreen(&mut self, ctx: scene_access::SceneReadCtx<'_>, i: usize, node_id: NodeId, node_parent: Option<usize>, floor: usize) {
+        let _e = self.get_offscreen(ctx, i, node_id, node_parent, true, floor);
     }
 
     /// Compact `RigidTranslate` pose lookup tracking nearest active ancestor motion so stationary
@@ -168,7 +168,7 @@ impl PresentedOriginStack {
     #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn get_rigid(
         &mut self,
-        scene: &Scene,
+        ctx: scene_access::SceneReadCtx<'_>,
         i: usize,
         node_id: NodeId,
         node_parent: Option<usize>,
@@ -177,7 +177,8 @@ impl PresentedOriginStack {
         let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, 0);
         let parent_anc_moving =
             (raw_intent & Self::RIGID_STATE_KNOWN) == 0 || (raw_intent & Self::RIGID_ANC_MOVING) != 0;
-        let (pose, origin, child_intent, anc_moving) = scene_access::rigid_child_pose_with_parent_origin(scene,
+        let (pose, origin, child_intent, anc_moving) = scene_access::rigid_child_pose_with_parent_origin(ctx,
+            i,
             node_id,
             parent_id,
             parent_origin,
@@ -197,8 +198,8 @@ impl PresentedOriginStack {
 
     /// Resolves and pushes `node_id` for subsequent child lookups without returning [`rune_motion::Presented`].
     #[inline]
-    pub fn warm(&mut self, scene: &Scene, i: usize, node_id: NodeId, node_parent: Option<usize>) {
-        let _p = self.get(scene, i, node_id, node_parent, true);
+    pub fn warm(&mut self, ctx: scene_access::SceneReadCtx<'_>, i: usize, node_id: NodeId, node_parent: Option<usize>) {
+        let _p = self.get(ctx, i, node_id, node_parent, true);
     }
 }
 
@@ -268,7 +269,7 @@ impl PresentedOriginStack {
     if let Some(rests) = rests
         && let Some(end) = scene.path_end(n.id)
     {
-        let own_off = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own_off = scene_access::get_offset_or_zero(scene, n.id);
         let mut e = end.translated(own_off).edges();
         if row_h >= 0.0 {
             e[3] = e[1] + row_h;
@@ -369,7 +370,7 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
         if !on {
             return (1.0, 1.0, false);
         }
-        let cur = scene_access::get(scene, n.id, prop).unwrap_or(1.0);
+        let cur = scene_access::get_custom(scene, n.id, prop).unwrap_or(1.0);
         let anim = store.is_animating(n.id, prop);
         let end = if anim { store.target(n.id, prop).unwrap_or(cur) } else { cur };
         (cur, end, anim)
@@ -480,9 +481,9 @@ fn loop_visible_inner(
 ) -> bool {
     let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
-            let mut o = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            let mut o = scene_access::get_offset_or_zero(scene, n.id);
             if let Some(pid) = counter_parent_id {
-                let po = scene_access::get(scene, pid, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                let po = scene_access::get_offset_or_zero(scene, pid);
                 o.x += po.x;
                 o.y += po.y;
             }

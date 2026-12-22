@@ -41,7 +41,7 @@ fn container_origin_animating(store: &rune_motion::AnimationStore, id: NodeId) -
 
 #[cold] #[inline(never)]
 fn retain_shut_exits(shut_exits: &mut Vec<NodeId>, scene: &Scene) {
-    shut_exits.retain(|id| matches!(scene_access::phase(scene, *id), Some(PresencePhase::Exiting { .. })));
+    shut_exits.retain(|id| scene_access::is_exiting_phase(scene, *id));
 }
 
 #[inline(never)]

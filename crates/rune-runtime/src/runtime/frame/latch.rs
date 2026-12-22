@@ -603,6 +603,9 @@ impl RuntimeCore {
 
     /// Attaches or replaces the scene's motion-lint trace writer.
     pub fn set_trace(&mut self, trace: Option<rune_motion::MotionTrace>) {
+        if trace.is_some() {
+            self.ensure_all_implicit_mounted();
+        }
         self.scene.set_trace(trace);
     }
 

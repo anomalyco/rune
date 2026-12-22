@@ -326,11 +326,11 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let (p_rect, snapped_edges) = if d == 0 {
                 if raw_blur != 0.0 || p0.opacity != 1.0 || !p0.mask.is_none() || p0.transform.rotate != 0.0 || p0.transform.scale.x != 1.0 || p0.phase != rune_motion::Phase::Present
                 { origins.truncate(saved_len); return None; }
-                if len > 1 && !origins.top_is(i) { origins.warm_offscreen(&self.scene, i, n.id, parent, saved_len); }
+                if len > 1 && !origins.top_is(i) { origins.warm_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), i, n.id, parent, saved_len); }
                 (p0.rect, [p0.rect.x, p0.rect.y, f32::NAN, f32::NAN])
             } else {
                 let push = d + 1 < len && slots[d + 1].parent() == Some(j);
-                let Some(e) = origins.get_offscreen(&self.scene, j, n.id, parent, push, saved_len) else { origins.truncate(saved_len); return None; };
+                let Some(e) = origins.get_offscreen(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), j, n.id, parent, push, saved_len) else { origins.truncate(saved_len); return None; };
                 (rune_motion::Rect::from_edges(e[0], e[1], e[2], e[3]), e)
             };
             if (row_h >= 0.0 && row_h.to_bits() != p_rect.h.to_bits())
@@ -346,7 +346,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let (rect_pt, sr) = offscreen_edges_rect_px_sized(p_rect, snapped_edges, sz, pinh.dx, pinh.dy, row_h, snap_scale, skip_grid);
             if !sr.iter().all(|v| v.is_finite())
                 || !(sr[2] < eff_clip[0] - 2.0 || sr[0] > eff_clip[2] + 2.0 || sr[3] < eff_clip[1] - 2.0 || sr[1] > eff_clip[3] + 2.0)
-                || (is_clip_only && !(p_rect.w >= 0.0 && p_rect.h >= 0.0 && match spatial_cull_cache.unwrap() { Some(c) => crate::runtime::paint::spatial::rect_disjoint_from_cull(sr, c, 2.0), None => { let cut = intersect(vis_clip, sr); !(cut[2] > cut[0] && cut[3] > cut[1]) } } && (!pcold.in_scroll || super::contain::scroll_clip_only_exact(&self.scene, n.id, sr, pinh, pcold, row_h, sz, s))))
+                || (is_clip_only && !(p_rect.w >= 0.0 && p_rect.h >= 0.0 && match spatial_cull_cache.unwrap() { Some(c) => crate::runtime::paint::spatial::rect_disjoint_from_cull(sr, c, 2.0), None => { let cut = intersect(vis_clip, sr); !(cut[2] > cut[0] && cut[3] > cut[1]) } } && (!pcold.in_scroll || super::contain::scroll_clip_only_exact(scene_access::SceneReadCtx::from_geom(tree, geom, &self.scene), n.id, sr, pinh, pcold, row_h, sz, s))))
             { origins.truncate(saved_len); return None; }
             if is_clip_only { clip_only_count += 1; }
             if d < INLINE_RECTS { cached[d] = [rect_pt, sr]; } else {
@@ -403,14 +403,14 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let flags = shift::SHIFT_OFF | if !waiting && !has_round { shift::SHIFT_VIS } else { 0 } | if has_round { shift::INNER_CLIP | shift::INNER_ROUND } else { 0 } | tflags;
             let lv = !waiting && !has_round && !help_open
                 && !(has_active && if d < u64::BITS as usize { (anim_mask & (1u64 << d)) != 0 } else { store.is_node_animating(n.id) })
-                && !(n.vis.press().a > 0.0 && scene_access::get(scene, n.id, P_PRESS).unwrap_or(0.0) != 0.0);
+                && !(n.vis.press().a > 0.0 && scene_access::get_custom(scene, n.id, P_PRESS).unwrap_or(0.0) != 0.0);
             recs_s[d] = PaintRec {
                 id: n.id, own: own_s[d], inh: enter_inh, epoch: n.epoch, parent_slot: parent.map_or(NONE, |pr| pr as u32),
                 subtree_len: sub_s[d], inst_start: inst_pos, extra_base_and_slot, inst_len: 0, range_mask: 0,
                 flags: REC_FLAG_FITS | REC_FLAG_KEEP | if lv { REC_FLAG_LAYOUT_VIS } else { 0 },
             };
             shift_s[d] = shift::ShiftRec { inh_base: inh_base_i, origin_id, bounds, cull, flags, contain: 0, extra_flags };
-            if has_virtual_origins && j < stamps.len() { stamps[j] = super::super::buffers::SceneStamp::capture(scene, n); }
+            if has_virtual_origins && j < stamps.len() { stamps[j] = super::super::buffers::SceneStamp::capture(scene_access::SceneReadCtx::from_geom(tree, geom, scene), n); }
         }
         for j in (i + 1..end).rev() {
             if let Some(p) = slots[j - i].parent() {
@@ -728,6 +728,176 @@ fn note_offscreen_subtree_skip_range(start: usize, end: usize) {
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn take_offscreen_subtree_skip_ranges() -> Vec<(usize, usize)> {
     OFFSCREEN_SUBTREE_SKIP_RANGES.with(std::cell::RefCell::take)
+}
+
+/// Patches cached `k.drawn[o][2]` (plus `k.prev_shift[o].cull[2]` / `bounds[2]`) in place for
+/// implicit-static deferred-offscreen row roots skipped by `is_deferred_offscreen_width_only_row`
+/// so `SCAN_CLEAN` stays intact while kept copies match a fresh repaint bit-for-bit. Any row that
+/// does not satisfy the plain snapped offscreen preconditions falls back to `SCAN_MOVED`.
+#[inline(never)]
+#[doc(hidden)]
+pub fn sync_deferred_width_rows_cold(rt: &mut RuntimeCore, n: usize, same_topo: bool) {
+    let s = rt.env.scale;
+    let scene_snap = rt.scene.presented_snap();
+    let snap_scale = SnapScale::new(s);
+    let inv_s = if snap_scale.scale().to_bits() == s.to_bits() { snap_scale.inv_scale_pow2() } else { 0.0 };
+    let global_ok = s.is_finite()
+        && s > 0.0
+        && !rt.paint.is_snapshot()
+        && rt.paint.self_origin_delta.is_empty()
+        && rt.paint.offset_snap_now.is_empty()
+        && rt.paint.row_h.is_empty()
+        && rt.paint.row_mask.is_empty()
+        && !rt.host.system_invert_colors;
+    let tree = &rt.tree;
+    let sctx = scene_access::SceneReadCtx::new(tree, &rt.commit.layout, &rt.scene);
+    let state::PaintState { deferred_width_rows, deferred_width_spans, keep, .. } = &mut rt.paint;
+    let k = keep.or_insert();
+    let prev_len = k.prev.len().min(k.drawn.len()).min(k.prev_shift.len()).min(k.inh.len());
+    let has_drawn_scale = !k.drawn_scale.is_empty();
+    let fast_same_topo = same_topo && global_ok && !has_drawn_scale && n <= prev_len && n <= k.scan_flags.len();
+    let mut start = 0usize;
+    let rows = deferred_width_rows.as_slice();
+    let (scan_flags, prev, drawn, prev_shift, inh, inh_cold, old, drawn_scale) = (
+        &mut k.scan_flags[..],
+        &k.prev[..],
+        &mut k.drawn[..],
+        &mut k.prev_shift[..],
+        &k.inh[..],
+        &k.inh_cold[..],
+        &k.old[..],
+        &k.drawn_scale[..],
+    );
+    for &(parent_u32, fx_bits, fw_bits, end_u32) in deferred_width_spans.iter() {
+        let end = (end_u32 as usize).min(rows.len());
+        let span = &rows[start..end];
+        start = end;
+        if span.is_empty() {
+            continue;
+        }
+        let parent = parent_u32 as usize;
+        let parent_ox64 = if global_ok && parent_u32 != u32::MAX && tree.is_present(parent) {
+            scene_access::exact_x_f64_at(sctx, parent, tree.node(parent).id).filter(|v| v.is_finite())
+        } else {
+            None
+        };
+        let Some(parent_ox64) = parent_ox64 else {
+            for &slot_u32 in span {
+                let s_idx = slot_u32 as usize;
+                if s_idx < n { scan_flags[s_idx] |= SCAN_MOVED; }
+            }
+            continue;
+        };
+        let (fx, fw) = (f32::from_bits(fx_bits), f32::from_bits(fw_bits));
+        let ox = (parent_ox64 + f64::from(fx)) as f32;
+        let p_rect = scene_snap.snap_rect(rune_motion::Rect::new(ox, 0.0, fw, 0.0));
+        let first_slot = span[0] as usize;
+        let first_o = if fast_same_topo {
+            first_slot
+        } else {
+            old.get(first_slot).copied().unwrap_or(NONE) as usize
+        };
+        let mut last_dx_bits = if first_o < prev_len { inh[first_o].dx.to_bits() } else { 0 };
+        let compute_metrics = |dx_bits: u32| -> Option<(u32, f32, f32, f32)> {
+            let dx = f32::from_bits(dx_bits);
+            let (rpt, sr) = offscreen_edges_rect_px_sized(p_rect, [f32::NAN; 4], (fw, 0.0), dx, 0.0, -1.0, snap_scale, false);
+            let dx_pt = if inv_s != 0.0 { sr[0] * inv_s } else { sr[0] / s };
+            let dw_pt = if inv_s != 0.0 { (sr[2] - sr[0]) * inv_s } else { (sr[2] - sr[0]) / s };
+            if !dx_pt.is_finite() || !dw_pt.is_finite() { return None; }
+            let cull_r = sr[2] + 2.0;
+            Some((dx_pt.to_bits(), dw_pt, cull_r, cull_r.max(rpt[2] * s)))
+        };
+        let Some((mut drawn_x, mut drawn_w, mut cull_r, mut bounds_r)) = compute_metrics(last_dx_bits) else {
+            for &slot_u32 in span {
+                let s_idx = slot_u32 as usize;
+                if s_idx < n { scan_flags[s_idx] |= SCAN_MOVED; }
+            }
+            continue;
+        };
+        let mut last_ok_cold = 0u32;
+        if fast_same_topo {
+            // `same_topo` guarantees `prev[s].id == tree.node(s).id` and `o == s`; per-node
+            // `plain_node` invariants were verified in `mark_dirty_ancestors` for this exact
+            // commit, so we stay out of `TreeState::slots`, `topo`, and `LayoutEngine`.
+            for &slot_u32 in span {
+                let s_idx = slot_u32 as usize;
+                if s_idx >= n || (scan_flags[s_idx] & SCAN_MOVED) != 0 {
+                    continue;
+                }
+                let ps = &mut prev_shift[s_idx];
+                let d = &mut drawn[s_idx];
+                let oh = inh[s_idx];
+                let dx_bits = oh.dx.to_bits();
+                if dx_bits != last_dx_bits {
+                    let Some(m) = compute_metrics(dx_bits) else {
+                        scan_flags[s_idx] |= SCAN_MOVED;
+                        continue;
+                    };
+                    last_dx_bits = dx_bits;
+                    (drawn_x, drawn_w, cull_r, bounds_r) = m;
+                }
+                if (ps.flags & shift::SHIFT_OFF) == 0
+                    || d[0].to_bits() != drawn_x
+                    || oh.flags != 0
+                    || oh.mod_id != 0
+                    || oh.scale_motion != ScaleMotion::Still
+                    || (oh.cold != last_ok_cold && oh.cold != 0 && {
+                        let pc = inh_cold.get(oh.cold as usize - 1).unwrap_or(&InhCold::DEFAULT);
+                        if inh_cold_allows_offscreen_skip(pc) { last_ok_cold = oh.cold; false } else { true }
+                    })
+                    || !prev[s_idx].inst_empty()
+                {
+                    scan_flags[s_idx] |= SCAN_MOVED;
+                    continue;
+                }
+                d[2] = drawn_w;
+                ps.cull[2] = cull_r;
+                ps.bounds[2] = bounds_r;
+            }
+        } else {
+            for &slot_u32 in span {
+                let s_idx = slot_u32 as usize;
+                if s_idx >= n || !tree.is_present(s_idx) || (scan_flags[s_idx] & SCAN_MOVED) != 0 {
+                    continue;
+                }
+                let o = if same_topo { s_idx } else { *old.get(s_idx).unwrap_or(&NONE) as usize };
+                if o >= prev_len || prev[o].id != tree.node(s_idx).id {
+                    continue;
+                }
+                let oh = inh[o];
+                let dx_bits = oh.dx.to_bits();
+                if dx_bits != last_dx_bits {
+                    let Some(m) = compute_metrics(dx_bits) else {
+                        scan_flags[s_idx] |= SCAN_MOVED;
+                        continue;
+                    };
+                    last_dx_bits = dx_bits;
+                    (drawn_x, drawn_w, cull_r, bounds_r) = m;
+                }
+                let pcold = match oh.cold.checked_sub(1).and_then(|idx| inh_cold.get(idx as usize)) {
+                    Some(c) => c,
+                    None => &InhCold::DEFAULT,
+                };
+                if (prev_shift[o].flags & shift::SHIFT_OFF) == 0
+                    || !prev[o].inst_empty()
+                    || drawn[o][0].to_bits() != drawn_x
+                    || oh.flags != 0
+                    || oh.mod_id != 0
+                    || oh.scale_motion != ScaleMotion::Still
+                    || !inh_cold_allows_offscreen_skip(pcold)
+                    || (has_drawn_scale && drawn_scale.get(o).copied().unwrap_or(1.0).to_bits() != 1.0_f32.to_bits())
+                {
+                    scan_flags[s_idx] |= SCAN_MOVED;
+                    continue;
+                }
+                drawn[o][2] = drawn_w;
+                prev_shift[o].cull[2] = cull_r;
+                prev_shift[o].bounds[2] = bounds_r;
+            }
+        }
+    }
+    deferred_width_rows.clear();
+    deferred_width_spans.clear();
 }
 
 #[cfg(test)]

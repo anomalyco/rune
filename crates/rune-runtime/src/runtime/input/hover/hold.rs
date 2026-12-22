@@ -307,7 +307,7 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
         (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_SCALE_Y, 1.0, ps_y), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
     ] {
         if scene.store().target(id, prop).unwrap_or(rest) != rest {
-            if cap || exiting { keep = true; } else { scene_access::set(scene, id, prop, rest); *changed = true; }
+            if cap || exiting { keep = true; } else { scene_access::set_mounted(scene, id, prop, rest); *changed = true; }
         }
     }
     keep

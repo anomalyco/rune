@@ -16,7 +16,7 @@ mod present;
 mod promote;
 mod query;
 
-pub use query::RigidChildPose;
+pub use query::{AncestorPose, RigidChildPose};
 
 use std::collections::VecDeque;
 
@@ -520,6 +520,41 @@ impl Scene {
         ride_trailing: bool,
         ride_vertical: f32,
     ) -> u32 {
+        self.insert_resting_inner(
+            id,
+            parent,
+            parent_slot,
+            frame,
+            opacity,
+            radius,
+            fill,
+            transition,
+            ride_trailing,
+            ride_vertical,
+            false,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn insert_resting_inner(
+        &mut self,
+        id: NodeId,
+        parent: Option<NodeId>,
+        parent_slot: Option<u32>,
+        frame: Rect,
+        opacity: f32,
+        radius: Corners,
+        fill: Color,
+        transition: Option<Transition>,
+        ride_trailing: bool,
+        ride_vertical: f32,
+        already_presented: bool,
+        bump_gens: bool,
+    ) -> u32 {
+        if !bump_gens && let Some(&existing) = self.index.get(&id.0) {
+            return existing;
+        }
         let rv = if ride_vertical.is_finite() { ride_vertical.clamp(0.0, 1.0) } else { 0.0 };
         if self.trace.is_some()
             || ride_trailing
@@ -564,64 +599,82 @@ impl Scene {
             None => false,
             Some(SlotRef::Active(ap)) => {
                 let an = &self.nodes[ap];
-                an.is_dirty() || an.cascades() || !an.last.is_presented()
+                an.is_dirty() || an.cascades() || (!already_presented && !an.last.is_presented())
             }
-            Some(SlotRef::Resting(pr)) => !self.resting.is_presented(&self.resting.nodes[pr]),
+            Some(SlotRef::Resting(pr)) => {
+                if already_presented {
+                    self.resting.nodes[pr].ancestor_presented()
+                } else {
+                    !self.resting.is_presented(&self.resting.nodes[pr])
+                }
+            }
         };
         let inserted = if self.index.contains_key(&id.0) {
             None
         } else {
+            if bump_gens {
                 self.mutation_gen = self.mutation_gen.wrapping_add(1);
                 self.presence_gen = self.presence_gen.wrapping_add(1);
-                let (transition_id, landed_identity) = match transition {
-                    None => (self.transitions.intern_default_fresh(id), false),
-                    Some(t) => {
-                        let tid = self.transitions.intern(id, t);
-                        let ins = t.insertion.kit_rules(false);
-                        let is_id = storage::fx_bits_eq(&phase::fx_of(&ins), &phase::FX_ID);
-                        (tid, is_id)
-                    }
-                };
-                let visual = self.visuals.intern_fresh(id, radius, fill);
-                let flags = REST_ALIVE
-                    | if landed_identity { REST_LANDED_IDENTITY } else { 0 }
-                    | if parent_cascades { REST_ANCESTOR_PRESENTED } else { 0 };
-                let rn = RestingNode {
-                    id,
-                    frame,
-                    parent: parent_handle,
-                    first_child: NONE,
-                    last_child: NONE,
-                    next_sibling: NONE,
-                    prev_sibling: NONE,
-                    opacity,
-                    transition: transition_id,
-                    visual,
-                    unpresented_epoch: self.resting.current_epoch,
-                    flags,
-                };
-                let birth = self.alloc_birth();
-                let r = match self.resting.free.pop() {
-                    Some(slot) => {
-                        self.resting.nodes[slot as usize] = rn;
-                        self.resting.births[slot as usize] = birth;
-                        slot
-                    }
-                    None => {
-                        let slot = self.resting.nodes.len() as u32;
-                        arena::reserve_quarter_octave(&mut self.resting.nodes, 1);
-                        arena::reserve_quarter_octave(&mut self.resting.births, 1);
-                        self.resting.nodes.push(rn);
-                        self.resting.births.push(birth);
-                        slot
-                    }
-                };
-                self.resting.live += 1;
+            }
+            let (transition_id, landed_identity) = match transition {
+                None => (self.transitions.intern_default_fresh(id), false),
+                Some(t) => {
+                    let tid = self.transitions.intern(id, t);
+                    let ins = t.insertion.kit_rules(false);
+                    let is_id = storage::fx_bits_eq(&phase::fx_of(&ins), &phase::FX_ID);
+                    (tid, is_id)
+                }
+            };
+            let visual = self.visuals.intern_fresh(id, radius, fill);
+            let edge_flag = if !bump_gens && !rect_edges_roundtrip_exact(frame) {
+                REST_EDGE_FRAME
+            } else {
+                0
+            };
+            let flags = REST_ALIVE
+                | edge_flag
+                | if landed_identity { REST_LANDED_IDENTITY } else { 0 }
+                | if parent_cascades { REST_ANCESTOR_PRESENTED } else { 0 };
+            debug_assert_ne!(self.resting.current_epoch, 0);
+            let unpresented_epoch = if already_presented { 0 } else { self.resting.current_epoch };
+            let rn = RestingNode {
+                id,
+                frame,
+                parent: parent_handle,
+                first_child: NONE,
+                last_child: NONE,
+                next_sibling: NONE,
+                prev_sibling: NONE,
+                opacity,
+                transition: transition_id,
+                visual,
+                unpresented_epoch,
+                flags,
+            };
+            let birth = self.alloc_birth();
+            let r = match self.resting.free.pop() {
+                Some(slot) => {
+                    self.resting.nodes[slot as usize] = rn;
+                    self.resting.births[slot as usize] = birth;
+                    slot
+                }
+                None => {
+                    let slot = self.resting.nodes.len() as u32;
+                    arena::reserve_quarter_octave(&mut self.resting.nodes, 1);
+                    arena::reserve_quarter_octave(&mut self.resting.births, 1);
+                    self.resting.nodes.push(rn);
+                    self.resting.births.push(birth);
+                    slot
+                }
+            };
+            self.resting.live += 1;
+            if !already_presented {
                 self.resting.has_unpresented = true;
-                let encoded = encode_resting(r as usize);
-                debug_assert_eq!(self.resting_ext.get(r as usize).copied().unwrap_or(SCENE_NONE), SCENE_NONE);
-                self.index.insert(id.0, encoded);
-                Some((r, encoded))
+            }
+            let encoded = encode_resting(r as usize);
+            debug_assert_eq!(self.resting_ext.get(r as usize).copied().unwrap_or(SCENE_NONE), SCENE_NONE);
+            self.index.insert(id.0, encoded);
+            Some((r, encoded))
         };
         let Some((r, encoded)) = inserted else {
             return self.insert_resting_child(

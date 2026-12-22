@@ -342,7 +342,7 @@ fn pick_grid_refreshes_when_live_hover_scale_changes_without_repaint() {
         .find(|n| n.key.as_deref() == Some("hs-0"))
         .unwrap()
         .id;
-    rt.core_mut().scene.set(id0, P_HOVER_SCALE, 1.5);
+    rt.core_mut().scene_set(id0, P_HOVER_SCALE, 1.5);
     let _ = rt.element_at(12.0, 12.0);
     assert_eq!(rt.core().hit.pick_grid_rebuilds(), 2);
 }

@@ -568,7 +568,7 @@ impl RuntimeCore {
         motion.wrap_glides.retain(|&id, glide| {
             let Some(i) = tree.slot_of_id(id).filter(|&i| tree.is_present(i)) else { return false };
             let moving = scene.store().is_animating(id, prop::FRAME);
-            if moving && let Some(f) = scene_access::get_at(scene, i, id, prop::FRAME) {
+            if moving && let Some(f) = scene.get(id, prop::FRAME) {
                 let pad = tree.parent_of(i).and_then(|p| tree.get_node(p))
                     .map_or([0.0; 4], |pn| tree.geom(&commit.layout).inset(pn));
                 glide.sample(f, pad);
@@ -583,7 +583,7 @@ impl RuntimeCore {
             let Some(i) = tree.slot_of_id(id).filter(|&i| tree.is_present(i)) else { return false };
             if !tree.node(i).text().is_some_and(|t| t.wrap) { return false; }
             let moving = scene.store().is_animating(id, prop::FRAME);
-            let frame = moving.then(|| scene_access::get_at(scene, i, id, prop::FRAME)).flatten();
+            let frame = moving.then(|| scene.get(id, prop::FRAME)).flatten();
             let cur_local = tree.geom(&commit.layout).local_tree(tree, i);
             let w = frame.map_or(cur_local.w, |f| f.w);
             if w != last.width || (!moving && last.live) {

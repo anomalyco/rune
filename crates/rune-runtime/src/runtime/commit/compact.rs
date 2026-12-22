@@ -29,6 +29,7 @@ pub enum CompactMode {
 #[inline(never)]
 fn apply_compaction_remap(
     tree: &mut types::TreeState,
+    scene: &mut rune_motion::Scene,
     commit: &mut CommitState,
     paint: &mut PaintState,
     table: &[u32],
@@ -42,11 +43,15 @@ fn apply_compaction_remap(
         return;
     }
     tree.apply_slot_remap_table(table, new_len);
+    scene.remap_external_slots(table, new_len);
+    paint.remap_layer_paint_order(table, new_len, tree);
     commit.memo_reuse.remap_all_slots(table);
     commit.eager_scroll_cull.remap_or_clear(table);
     commit.reuse.remap_above_fit_styles(table);
     commit.apply_scratch.prev_summary.invalidate();
     commit.a11y_reused.clear();
+    paint.deferred_width_rows.clear();
+    paint.deferred_width_spans.clear();
     crate::runtime::hooks::paint::invalidate_keep_and_idle(paint, true);
 }
 
@@ -55,12 +60,12 @@ impl RuntimeCore {
     /// dependent slot-indexed caches when compaction changes slot assignments or capacity.
     #[doc(hidden)]
     pub fn compact_layout_and_tree(&mut self, mode: CompactMode) {
-        let Self { tree, commit, paint, .. } = self;
+        let Self { tree, scene, commit, paint, .. } = self;
         match mode {
             CompactMode::IfSparseAtCommitEnd => {
                 let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
                 layout.compact_if_sparse_with_remap_table(None, true, |_| {}, |table, new_len| {
-                    apply_compaction_remap(tree, commit, paint, table, new_len);
+                    apply_compaction_remap(tree, scene, commit, paint, table, new_len);
                 });
                 commit.layout = layout;
             }
@@ -68,7 +73,7 @@ impl RuntimeCore {
                 if commit.layout.needs_compact() {
                     let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
                     layout.trim_with_remap_table(false, None, true, |_| {}, |table, new_len| {
-                        apply_compaction_remap(tree, commit, paint, table, new_len);
+                        apply_compaction_remap(tree, scene, commit, paint, table, new_len);
                     });
                     commit.layout = layout;
                 }
@@ -77,7 +82,7 @@ impl RuntimeCore {
                 if commit.layout.needs_compact_at_rest() {
                     let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
                     layout.trim_with_remap_table(true, None, true, |_| {}, |table, new_len| {
-                        apply_compaction_remap(tree, commit, paint, table, new_len);
+                        apply_compaction_remap(tree, scene, commit, paint, table, new_len);
                     });
                     commit.layout = layout;
                     commit.sync_layout_gauge();

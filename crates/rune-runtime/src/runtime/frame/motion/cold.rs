@@ -122,12 +122,14 @@ impl RuntimeCore {
             if self.materialize_eager_scroll_culls() {
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             }
             if self.project_kept_chrome(instant_scroll) {
                 *chrome_projected = true;
                 self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
                 self.paint
                     .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             }
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
@@ -143,6 +145,7 @@ impl RuntimeCore {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
                 hooks::paint::advance_keep_frame(&mut self.paint);
             }
@@ -172,6 +175,7 @@ impl RuntimeCore {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
             self.paint
                 .record_moved(self.scene.paint_changed().iter().copied());
+                hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         }
         if !forced_off && hooks::paint::can_reuse_keep_same_frame(&self.paint) {
             hooks::paint::advance_keep_frame(&mut self.paint);
@@ -338,6 +342,7 @@ impl RuntimeCore {
         self.commit.set_read_moved(true);
         self.commit.set_state_unchanged(state_unchanged);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::READ);
         self.apply_keeps(app);
         self.step_scroll(0.0);
@@ -347,6 +352,7 @@ impl RuntimeCore {
         }
         self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
         hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         self.commit.sync_scene_gauge(&self.scene);
         let pending = (clamped || self.scroll_offset_changed_for_reads())
             && self.layout_feedback_open()
@@ -430,6 +436,7 @@ impl RuntimeCore {
                 self.apply_keeps(app);
                 self.scene.present();
                 hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
                 self.commit.sync_scene_gauge(&self.scene);
                 let running = self.scene.store().running();
                 *waits = running.then(|| self.scene.store().waiting_until()).flatten();
@@ -448,6 +455,7 @@ impl RuntimeCore {
         if self.live_pending() {
             self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
             hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         }
         needs_followup
     }

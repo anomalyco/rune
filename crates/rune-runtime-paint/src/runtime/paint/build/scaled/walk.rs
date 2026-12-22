@@ -329,7 +329,7 @@ impl PaintIsolatedNodesWith for RuntimeCore {
             }
 
             let presented_opt = if use_origin_stack {
-                origin_stack.get(&self.scene, i, node_id, node_parent, has_children)
+                origin_stack.get(self.scene_ctx(), i, node_id, node_parent, has_children)
             } else {
                 self.scene_presented_at(i, node_id)
             };

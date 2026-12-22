@@ -208,7 +208,7 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
         let ent_gr = if node.d == 0 { env.sp.outer_group_rect } else { let pc = env.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { env.inh_cold[pc as usize - 1].group_rect } };
         cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
             let (w, h) = env.geom.size(n);
-            super::verify::shift_group_rect(scene_access::presented_at(env.scene, node.idx, n.id).unwrap().rect, node.old_off, [w, h], node.row_h, node.s, cold.group_hidden.then_some(ent_gr))
+            super::verify::shift_group_rect(scene_access::presented_at(scene_access::SceneReadCtx::from_geom(env.tree, env.geom, env.scene), node.idx, n.id).unwrap().rect, node.old_off, [w, h], node.row_h, node.s, cold.group_hidden.then_some(ent_gr))
         } else { ent_gr };
     }
     if env.sp.fade_origin_changed { (cold.fade_origin, cold.paint_fade_origin) = (env.sp.outer_fade_origin, env.sp.outer_paint_fade_origin); }

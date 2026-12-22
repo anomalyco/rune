@@ -346,7 +346,7 @@ impl timer_wake::FrameState {
             // An element removed outright leaves the scene now but `nodes` only at the next
             // prune. Exiting elements and their children are still drawn, so their text and
             // pixels keep waking until the exit ends (commit already dropped their bindings).
-            if !scene_access::contains(scene, node.id) { return; }
+            if !node.is_implicit_static() && !scene.contains(node.id) { return; }
             sampled |= text.is_some() || has_live;
             let pill_pixels = tc
                 .into_iter()

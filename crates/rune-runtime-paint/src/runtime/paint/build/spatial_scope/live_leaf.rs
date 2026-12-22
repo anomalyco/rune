@@ -644,7 +644,10 @@ pub(super) fn commit_absorbed_live_changes(
             }
         }
     }
-    if absorbed.any_changed && let Some(keep) = rt.paint.keep.get_mut() {
-        keep.moved.clear();
+    if absorbed.any_changed {
+        if let Some(keep) = rt.paint.keep.get_mut() {
+            keep.moved.clear();
+        }
+        rt.paint.origin_moved.clear();
     }
 }

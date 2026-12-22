@@ -33,6 +33,7 @@ enum PendingTell {
 
 #[inline]
 fn viewport_scroll_pos(
+    tree: &types::TreeState,
     n: &Node,
     geom: types::NodeGeom<'_>,
     scene: &Scene,
@@ -42,7 +43,7 @@ fn viewport_scroll_pos(
 ) -> crate::ScrollPos {
     let (vw, vh) = geom.size(n); let viewport = [vw, vh];
     // The presented rect is snapped to the pixel grid; only a spring moves it further.
-    let drawn = scene_access::presented(scene, n.id).map_or(viewport, |p| {
+    let drawn = scene_access::presented(scene_access::SceneReadCtx::from_geom(tree, geom, scene), n.id).map_or(viewport, |p| {
         let near = |drawn: f32, target: f32| {
             if (drawn - target).abs() > 0.05 {
                 drawn
@@ -70,7 +71,7 @@ impl RuntimeCore {
         max: [f32; 2],
         source: crate::ScrollSource,
     ) -> crate::ScrollPos {
-        viewport_scroll_pos(self.tree.node(i), self.geom(), &self.scene, offset, max, source)
+        viewport_scroll_pos(&self.tree, self.tree.node(i), self.geom(), &self.scene, offset, max, source)
     }
 
     /// A keep resolves against drawn geometry. Refresh just the thumb before the
@@ -87,7 +88,7 @@ impl RuntimeCore {
             let source = prev.map_or(crate::ScrollSource::None, |old| old.source);
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
             if prev.is_some_and(|old| same_geometry(old, at)) {
                 continue;
             }
@@ -170,7 +171,7 @@ impl RuntimeCore {
             }
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
             // Preserve canonical delivery order: user `on_scroll_offset` runs strictly before kit chrome.
             if let Some(f) = obs {
                 for effect in step(
@@ -326,7 +327,7 @@ impl RuntimeCore {
             };
             let offset = [st.x.offset as f32, st.offset as f32 + st.slack.height()];
             let max = [st.x.max as f32, st.max as f32];
-            let at = viewport_scroll_pos(n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
+            let at = viewport_scroll_pos(&self.tree, n, self.tree.geom(&self.commit.layout), &self.scene, offset, max, source);
             if let Some(at) = step_tx(&mut st.tx_watch, at, f) {
                 calls.push((f.clone(), at, node_local, node_id));
             }

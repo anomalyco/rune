@@ -271,11 +271,12 @@ impl NodeLoopSample {
 #[inline(never)]
 #[doc(hidden)] pub fn snap_moving_node(
     pixel_snap: &mut pixel_snap::Glides,
-    scene: &Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     n: &Node,
     p: &rune_motion::Presented,
     a: MovingSnapArgs<'_>,
 ) -> ([f32; 4], Option<pixel_snap::Parent>) {
+    let scene = sctx.scene;
     let snap_px = |v: f32| grid(v, a.s) * a.s;
     let growth_row = a.row_h >= 0.0;
     let mut frac_applied = false;
@@ -285,7 +286,7 @@ impl NodeLoopSample {
         && (!a.is_flight || (a.flight_dest_none && a.has_children && pixel_snap::frames(&n.vis)))
         && n.above.is_none()
         && let (Some(rest_key), Some((exact_rest, rest_y64))) =
-            (a.rest, scene_access::exact_rest_with_y_f64(scene, n.id))
+            (a.rest, scene_access::exact_rest_with_y_f64(sctx, n.id))
     {
         let rf = pose::rest_size_frac(scene, n, a.size_frac);
         let rsz = [
@@ -327,7 +328,7 @@ impl NodeLoopSample {
         if a.pcold.in_scroll
             && a.s > 0.0
             && a.s.is_finite()
-            && let Some((exact_now, now_y64, _)) = scene_access::exact_scroll_pose(scene, n.id)
+            && let Some((exact_now, now_y64, _)) = scene_access::exact_scroll_pose(sctx, n.id)
         {
             let h_now = if growth_row { f64::from(a.row_h) } else { f64::from(exact_now.h) };
             let h_rest = f64::from(exact_rest.h);
@@ -378,7 +379,7 @@ impl NodeLoopSample {
         && let Some(rest_key) = a.rest
     {
         let rf = pose::rest_size_frac(scene, n, a.size_frac);
-        let exact_rest = scene_access::exact_rest(scene, n.id).unwrap_or(rest_key);
+        let exact_rest = scene_access::exact_rest(sctx, n.id).unwrap_or(rest_key);
         let rsz = [
             exact_rest.w * rf[0].unwrap_or(1.0),
             exact_rest.h * rf[1].unwrap_or(1.0),
@@ -549,12 +550,12 @@ impl NodeLoopSample {
 /// displacement still quantizes to a non-zero `1/64 px` step.
 #[cold]
 #[inline(never)]
-#[doc(hidden)] pub fn in_scroll_rest_fallback(scene: &Scene, id: NodeId, s: f32) -> Option<MRect> {
+#[doc(hidden)] pub fn in_scroll_rest_fallback(sctx: scene_access::SceneReadCtx<'_>, id: NodeId, s: f32) -> Option<MRect> {
     if !s.is_finite() || s <= 0.0 {
         return None;
     }
-    let (exact_rest, rest_y64) = scene_access::exact_rest_with_y_f64(scene, id)?;
-    let now_y64 = scene_access::exact_y_f64(scene, id)?;
+    let (exact_rest, rest_y64) = scene_access::exact_rest_with_y_f64(sctx, id)?;
+    let now_y64 = scene_access::exact_y_f64(sctx, id)?;
     let dy_px = (now_y64 - rest_y64) * f64::from(s);
     (dy_px.is_finite() && quantize_px_f64(dy_px) != 0.0)
         .then(|| rune_motion::snap::snap_rect(exact_rest, s))

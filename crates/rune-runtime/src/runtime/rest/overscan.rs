@@ -21,6 +21,7 @@ impl RuntimeCore {
         let scrolls = &self.scroll.scrolls;
         let layout = &mut self.commit.layout;
         let mut any_changed = false;
+        let mut deferred_implicit: Vec<NodeId> = Vec::new();
         for entry in self.commit.eager_scroll_cull.viewports_mut() {
             let (Some(vp_idx), Some(list_idx)) = (
                 tree.slot_of_id(entry.vp_id),
@@ -84,6 +85,9 @@ impl RuntimeCore {
                             let n = tree.node_mut(d);
                             if !n.deferred_offscreen() {
                                 n.set_deferred_offscreen(true);
+                                if n.is_implicit_static() {
+                                    deferred_implicit.push(n.id);
+                                }
                                 any_changed = true;
                             }
                             if n.text_layout().is_some() {
@@ -110,6 +114,10 @@ impl RuntimeCore {
                 entry.viewport_h = vp_h;
                 entry.has_deferred = true;
             }
+        }
+        if !deferred_implicit.is_empty() {
+            crate::runtime::hooks::paint::record_moved_slice(&mut self.paint, &deferred_implicit);
+            crate::runtime::hooks::paint::record_origin_moved_slice(&mut self.paint, &deferred_implicit);
         }
         if any_changed {
             self.commit.eager_scroll_cull.release_gen =

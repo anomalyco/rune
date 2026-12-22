@@ -263,6 +263,7 @@ fn plan_hold_layout_collapses(
     tx: &Tx,
     instant: bool,
     drew_nothing: &[bool],
+    culled: &[bool],
     exit_parents: &HashSet<NodeId>,
     exits: &mut ExitsScratch,
 ) {
@@ -275,8 +276,9 @@ fn plan_hold_layout_collapses(
     }
     for &oi in candidates {
         let Some(old_n) = old.old_node(oi) else { continue };
+        let old_implicit = old_n.is_implicit_static() && !culled.get(oi).copied().unwrap_or(false);
         if !old_n.in_flow()
-            || !scene_access::contains(scene, old_n.id)
+            || (!old_implicit && !scene.contains(old_n.id))
             || tree.index_of_id(old_n.id).is_some_and(|i| tree.is_present(i))
         {
             continue;
@@ -293,7 +295,7 @@ fn plan_hold_layout_collapses(
         let kept_its_exit = old_n.animated_changes() && !old_n.instant_changes();
         let node_instant = instant || (parent_now_instant && !kept_its_exit);
         let rides_parent = exit_parents.contains(&old_parent_id);
-        let is_exiting = matches!(scene_access::phase(scene, old_n.id), Some(PresencePhase::Exiting { .. }));
+        let is_exiting = !old_implicit && scene_access::is_exiting_phase(scene, old_n.id);
         if ((node_instant || tx.unprompted) && !rides_parent && !is_exiting)
             || drew_nothing.get(oi).copied().unwrap_or(false)
         {
@@ -367,7 +369,7 @@ fn plan_hold_layout_collapses(
         if flex.virtual_before != 0.0 {
             scene_rect.y = (f64::from(scene_rect.y) - flex.virtual_before) as f32;
         }
-        let prev_target = scene.store().target(old_n.id, prop::FRAME).or_else(|| scene_access::get(scene, old_n.id, prop::FRAME));
+        let prev_target = scene.store().target(old_n.id, prop::FRAME).or_else(|| scene_access::get_old_node(old, old_geom, scene, old_n, prop::FRAME));
         let retarget = !is_exiting || prev_target != Some(scene_rect);
         let anim = if is_exiting && (node_instant || tx.relayout || tx.window_step) {
             LayoutAnim::INSTANT

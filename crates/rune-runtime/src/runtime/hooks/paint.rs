@@ -202,9 +202,9 @@ pub struct PaintHooks {
     #[doc(hidden)] pub set_paint_keep_copies: fn(&mut PaintState, bool),
     #[doc(hidden)] pub set_paint_keep_strict: fn(&mut PaintState, bool),
     #[doc(hidden)] pub scale_settling: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &Scene),
+    #[doc(hidden)] pub prune_static_scales: fn(&mut PaintState, &types::TreeState, &Scene),
     #[doc(hidden)] pub record_static_scale_target: fn(&mut PaintState, NodeId, f32),
-    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &Scene, &mut HashMap<u64, u64>),
+    #[doc(hidden)] pub prune_caches: fn(&mut PaintState, bool, &types::TreeState, &Scene, &mut HashMap<u64, u64>),
     #[doc(hidden)] pub begin_frame: fn(&mut PaintState),
     #[doc(hidden)] pub record_moved_one: fn(&mut PaintState, NodeId),
     #[doc(hidden)] pub record_moved_slice: fn(&mut PaintState, &[NodeId]),
@@ -307,13 +307,13 @@ pub const DEFAULT_PAINT_HOOKS: PaintHooks = PaintHooks {
     set_paint_keep_copies: |_, _| {},
     set_paint_keep_strict: |_, _| {},
     scale_settling: |_| false,
-    prune_static_scales: |_, _| {},
+    prune_static_scales: |_, _, _| {},
     record_static_scale_target: |_, _, _| {},
-    prune_caches: |_, has_cache, scene, resident_caches| {
+    prune_caches: |_, has_cache, tree, scene, resident_caches| {
         if !has_cache {
             resident_caches.clear();
         } else {
-            resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(scene, NodeId(*id)));
+            resident_caches.retain(|id, _| crate::runtime::motion::scene_access::contains(tree, scene, NodeId(*id)));
         }
     },
     begin_frame: |ps| {
@@ -474,12 +474,28 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
 #[inline] #[doc(hidden)] pub fn set_paint_keep_copies(ps: &mut PaintState, copies: bool) { (table().set_paint_keep_copies)(ps, copies) }
 #[inline] #[doc(hidden)] pub fn set_paint_keep_strict(ps: &mut PaintState, strict: bool) { (table().set_paint_keep_strict)(ps, strict) }
 #[inline] #[doc(hidden)] pub fn scale_settling(ps: &PaintState) -> bool { ps.scale_frame.is_some() || (ps.pixel_snap.as_slot().is_some() && (table().scale_settling)(ps)) }
-#[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, scene); } }
+#[inline] #[doc(hidden)] pub fn prune_static_scales(ps: &mut PaintState, tree: &types::TreeState, scene: &Scene) { if ps.static_scales.as_slot().is_some() { (table().prune_static_scales)(ps, tree, scene); } }
 #[inline] #[doc(hidden)] pub fn record_static_scale_target(ps: &mut PaintState, id: NodeId, target: f32) { (table().record_static_scale_target)(ps, id, target) }
-#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, scene, resident_caches) }
+#[inline] #[doc(hidden)] pub fn prune_caches(ps: &mut PaintState, has_cache: bool, tree: &types::TreeState, scene: &Scene, resident_caches: &mut HashMap<u64, u64>) { (table().prune_caches)(ps, has_cache, tree, scene, resident_caches) }
 #[inline] #[doc(hidden)] pub fn begin_frame(ps: &mut PaintState) { (table().begin_frame)(ps) }
 #[inline] #[doc(hidden)] pub fn record_moved_one(ps: &mut PaintState, id: NodeId) { if ps.keep.as_slot().is_some() { (table().record_moved_one)(ps, id); } }
 #[inline] #[doc(hidden)] pub fn record_moved_slice(ps: &mut PaintState, ids: &[NodeId]) { if !ids.is_empty() && ps.keep.as_slot().is_some() { (table().record_moved_slice)(ps, ids); } }
+#[inline] #[doc(hidden)] pub fn record_origin_moved_one(ps: &mut PaintState, id: NodeId) {
+    if ps.keep.as_slot().is_some() && (ps.origin_moved.len() > 8 || !ps.origin_moved.contains(&id)) {
+        ps.origin_moved.push(id);
+    }
+}
+#[inline] #[doc(hidden)] pub fn record_origin_moved_slice(ps: &mut PaintState, ids: &[NodeId]) {
+    if !ids.is_empty() && ps.keep.as_slot().is_some() {
+        if ps.origin_moved.len() + ids.len() <= 8 {
+            for &id in ids {
+                if !ps.origin_moved.contains(&id) { ps.origin_moved.push(id); }
+            }
+        } else {
+            ps.origin_moved.extend_from_slice(ids);
+        }
+    }
+}
 #[inline] #[doc(hidden)] pub fn note_cycle_other_deadline(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (table().note_cycle_other_deadline)(ps); } }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_clock(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_clock)(ps) }
 #[inline] #[doc(hidden)] pub fn take_cycle_check_t(ps: &mut PaintState) -> Option<f64> { if ps.keep.as_slot().is_none() { return None; } (table().take_cycle_check_t)(ps) }

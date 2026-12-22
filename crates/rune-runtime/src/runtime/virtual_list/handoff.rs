@@ -46,7 +46,7 @@ impl types::TreeState {
         let row = self.children(stack)
             .filter(|&c| self.is_present(c))
             .map(|c| self.node(c))
-            .find(|n| n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene_access::contains(scene, n.id))?;
+            .find(|n| n.key.as_deref() == Some(row) && !n.virtual_mount() && !n.is_implicit_static() && !scene.contains(n.id))?;
         let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| self.parent_of(j));
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
@@ -55,7 +55,7 @@ impl types::TreeState {
                 || (n.parent() == panel.parent() && old_slot(n.id).is_some_and(|oi| old_geom.target_old(old, oi) == geom.target_tree(self, k))))
             .filter_map(|(k, n)| {
                 if n.has_live_rect() { return None; }
-                let was = scene_access::get_at(scene, k, n.id, prop::FRAME)?;
+                let was = if n.is_implicit_static() { old_slot(n.id).map(|oi| old_geom.local_old(old, oi))? } else { scene.get(n.id, prop::FRAME)? };
                 let nl = geom.local_tree(self, k);
                 let (dy, dh) = (was.y - nl.y, was.h - nl.h);
                 (dy != 0.0 || dh != 0.0).then_some((n.id, nl, dy, dh))
@@ -92,7 +92,7 @@ impl Handoff {
         }
     }
 
-    #[doc(hidden)] pub fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, tree: &types::TreeState, geom: types::NodeGeom<'_>, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
+    #[doc(hidden)] pub fn place(&mut self, grows: &mut HashMap<NodeId, GrowTrack>, scene: &mut rune_motion::Scene, tree: &mut types::TreeState, layout: &rune_layout::LayoutEngine, scrolls: &mut HashMap<NodeId, ScrollState>) -> bool {
         let Self::Growing(g) = self else { return false };
         let GrowingHandoff { row, viewport, frames, rows } = g.as_ref();
         let (left, rate) = grows.get(row).filter(|g| g.target > 0.0).map_or((0.0, 0.0), |g| ((1.0 - g.h / g.target).clamp(0.0, 1.0), g.v / g.target));
@@ -103,11 +103,13 @@ impl Handoff {
         if let Some(s) = scrolls.get_mut(viewport) { s.slack.follow = true; }
         for &(id, target, dy, dh) in frames.iter() {
             let Some(k) = tree.slot_of_id(id) else { continue };
-            let n = tree.node(k);
-            // A later measurement (e.g. typing or a resize) owns its new geometry.
-            let nl = geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p)));
+            let nl = {
+                let geom = tree.geom(layout);
+                let n = tree.node(k);
+                geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p)))
+            };
             if nl.y != target.y || nl.h != target.h { continue; }
-            scene_access::set(scene, id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..nl });
+            scene_access::set(tree, layout, scene, id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..nl });
         }
         if left == 0.0 { *self = Self::Idle; }
         true

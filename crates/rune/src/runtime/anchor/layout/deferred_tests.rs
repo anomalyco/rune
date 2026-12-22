@@ -246,7 +246,7 @@ fn relayout_width_resize_skips_deferred_rows_and_scroll_materializes_exact_width
     let r80_id = culled.core().tree.node(r80_c).id;
     assert_eq!(culled.node_local(r80_c).w, 820.0);
     assert_eq!(
-        culled.core().scene.get(r80_id, rune_motion::prop::FRAME).map(|r| r.w),
+        culled.core().scene_get(r80_id, rune_motion::prop::FRAME).map(|r| r.w),
         Some(820.0),
         "materialized row Scene frame must reflect resized 820 px width"
     );
@@ -390,8 +390,7 @@ fn ancestor_memo_span_wakeup_lands_exact_scene_width_after_resize() {
     assert_eq!(rt.node_local(r80_now).w, 820.0);
     assert_eq!(
         rt.core()
-            .scene
-            .get(r80_id, rune_motion::prop::FRAME)
+            .scene_get(r80_id, rune_motion::prop::FRAME)
             .map(|r| r.w),
         Some(820.0),
         "waking row root inside ancestor memo span must land exact 820 px Scene frame"

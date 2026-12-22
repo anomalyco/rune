@@ -405,7 +405,7 @@ impl PaintBuildScrollPoseCoreExt for RuntimeCore {
             None
         };
         growth_row_snapped_bottom_with(
-            &self.scene, n.id, exact_override, rest, presented_y, r_paint_exact_bottom,
+            self.scene_ctx(), n.id, exact_override, rest, presented_y, r_paint_exact_bottom,
             row_h, rest_h, off_d_rest_y, pinh, pcold, rigid_px_y, after_phase, scale,
         )
     }
@@ -452,7 +452,7 @@ fn snap_if_grid_f64(v: f64) -> f64 {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn resolve_scroll_pose_y(
-    scene: &rune_motion::Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     id: rune_motion::NodeId,
     exact_override: Option<rune_motion::Rect>,
     r_exact: [f32; 4],
@@ -481,7 +481,7 @@ fn snap_if_grid_f64(v: f64) -> f64 {
         return scroll_pose_y_fallback(r_exact, raw_edges_px, off_d_rest, pcold, snap_disabled);
     }
     resolve_scroll_pose_y_active(
-        scene, id, exact_override, r_exact, raw_edges_px, dxy, row_h, origin, size_frac,
+        sctx, id, exact_override, r_exact, raw_edges_px, dxy, row_h, origin, size_frac,
         local_size, off_d_rest, pinh, pinh_scale, pcold, rigid_px_y, layer_rigid_y,
         own_sc, sc, unscaled, snap_disabled, want_scroll, scale,
     )
@@ -500,7 +500,7 @@ fn scroll_pose_y_fallback(r_exact: [f32; 4], raw_edges_px: [f32; 4], off_d_rest:
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn resolve_scroll_pose_y_active(
-    scene: &rune_motion::Scene, id: rune_motion::NodeId, exact_override: Option<rune_motion::Rect>,
+    sctx: scene_access::SceneReadCtx<'_>, id: rune_motion::NodeId, exact_override: Option<rune_motion::Rect>,
     r_exact: [f32; 4], raw_edges_px: [f32; 4], dxy: [f32; 2], row_h: f32, origin: Option<[f32; 2]>,
     size_frac: [Option<f32>; 2], local_size: [f32; 2], off_d_rest: [f32; 2], pinh: &Inh, pinh_scale: f32,
     pcold: &InhCold, rigid_px_y: f32, layer_rigid_y: Option<f32>, own_sc: f32, sc: f32,
@@ -510,7 +510,7 @@ fn resolve_scroll_pose_y_active(
     let (exact, y0_raw, scene_anchor_y) = match exact_override {
         Some(r) => (r, f64::from(r.y), None),
         None => {
-            let Some((exact, y0_raw, anchor_y)) = scene_access::exact_scroll_pose(scene, id) else {
+            let Some((exact, y0_raw, anchor_y)) = scene_access::exact_scroll_pose(sctx, id) else {
                 return fallback();
             };
             (exact, y0_raw, Some(anchor_y))
@@ -573,7 +573,7 @@ fn resolve_scroll_pose_y_active(
     };
     let unscaled_px = [raw_edges_px[0], unscaled_y[0], raw_edges_px[2], unscaled_y[1]];
     let oy = f64::from(origin.map_or_else(
-        || scene_anchor_y.unwrap_or_else(|| scene.anchor_frac(id).map_or(0.5, |a| a.y)),
+        || scene_anchor_y.unwrap_or_else(|| sctx.scene.anchor_frac(id).map_or(0.5, |a| a.y)),
         |o| o[1],
     ));
     let pivot_raw = y0_raw + oy * f64::from(exact.h);
@@ -678,7 +678,7 @@ fn resolve_scroll_pose_y_active(
 #[cfg(any(test, feature = "test-helpers"))]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn growth_row_snapped_bottom(
-    scene: &rune_motion::Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     id: rune_motion::NodeId,
     exact_override: Option<rune_motion::Rect>,
     rest: Option<rune_motion::Rect>,
@@ -693,14 +693,14 @@ fn resolve_scroll_pose_y_active(
     scale: f32,
 ) -> Option<f32> {
     growth_row_snapped_bottom_with(
-        scene, id, exact_override, rest, presented_y, r_paint_exact_bottom,
+        sctx, id, exact_override, rest, presented_y, r_paint_exact_bottom,
         row_h, rest_h, off_d_rest_y, pinh, pcold, rigid_px_y, None, scale,
     )
 }
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn growth_row_snapped_bottom_with(
-    scene: &rune_motion::Scene,
+    sctx: scene_access::SceneReadCtx<'_>,
     id: rune_motion::NodeId,
     exact_override: Option<rune_motion::Rect>,
     rest: Option<rune_motion::Rect>,
@@ -757,17 +757,17 @@ fn resolve_scroll_pose_y_active(
     let mut by_y = rest.map_or(0.0, |rr| (presented_y - rr.y) * scale);
     let u1_rest = if b_cold.in_scroll {
         let y0_rest = match rest {
-            Some(rr) => scene_access::exact_rest_with_y_f64(scene, id)
+            Some(rr) => scene_access::exact_rest_with_y_f64(sctx, id)
                 .map_or_else(|| f64::from(rr.y), |(_, y64)| y64),
             None => match exact_override {
                 Some(r) => f64::from(r.y),
-                None => scene_access::exact_y_f64(scene, id)?,
+                None => scene_access::exact_y_f64(sctx, id)?,
             },
         };
         let s64 = f64::from(scale);
         if rest.is_some()
             && exact_override.is_none()
-            && let Some(y0_now) = scene_access::exact_y_f64(scene, id)
+            && let Some(y0_now) = scene_access::exact_y_f64(sctx, id)
         {
             let dy_px = (y0_now - y0_rest) * s64;
             if dy_px.is_finite() { by_y = quantize_px_f64(dy_px); }

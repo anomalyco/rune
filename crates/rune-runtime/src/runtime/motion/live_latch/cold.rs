@@ -67,19 +67,19 @@ fn apply_op<T: rune_motion::Animatable + Copy>(
 ) {
     let lead = anim.delay_lead * f64::from(scene.store().node_time_scale(id));
     match op {
-        DecodedOp::Snap(v) => scene_access::snap(scene, id, p, v),
+        DecodedOp::Snap(v) => scene_access::snap_mounted(scene, id, p, v),
         DecodedOp::Set(v) => {
-            let chosen = if choose_leave(scene_access::get(scene, id, p), v) { anim.leave.or(anim.enter) } else { anim.enter };
-            match chosen { Some(a) => scene_access::animate(scene, id, p, v, anchor_delay(a, lead)), None => scene_access::set(scene, id, p, v) }
+            let chosen = if choose_leave(scene.get(id, p), v) { anim.leave.or(anim.enter) } else { anim.enter };
+            match chosen { Some(a) => scene_access::animate_mounted(scene, id, p, v, anchor_delay(a, lead)), None => scene_access::set_mounted(scene, id, p, v) }
         }
         DecodedOp::Moving { to, velocity } => {
             // The velocity's lanes as published, unclamped.
             let vel = T::read_lanes(&[0, 1, 2, 3].map(|l| f32::decode(velocity >> (32 * l))));
-            let chosen = if choose_leave(scene_access::get(scene, id, p), to) { anim.leave.or(anim.enter) } else { anim.enter };
-            match chosen { Some(a) => scene.animate_with_velocity(id, p, to, vel, anchor_delay(a, lead)), None => scene_access::set(scene, id, p, to) }
+            let chosen = if choose_leave(scene.get(id, p), to) { anim.leave.or(anim.enter) } else { anim.enter };
+            match chosen { Some(a) => scene.animate_with_velocity(id, p, to, vel, anchor_delay(a, lead)), None => scene_access::set_mounted(scene, id, p, to) }
         }
         DecodedOp::Pulse { active, rest, hold } => {
-            let Some(enter_s) = anim.enter else { scene_access::set(scene, id, p, rest); return; };
+            let Some(enter_s) = anim.enter else { scene_access::set_mounted(scene, id, p, rest); return; };
             let tail = rune_motion::Anim { delay: (hold as f32).max(1e-4), ..anim.leave.unwrap_or(enter_s) };
             scene.pulse(id, p, active, anchor_delay(enter_s, lead), rest, anchor_delay(tail, lead));
         }
@@ -102,8 +102,8 @@ pub(super) fn check_live_reflow(
     taffy: &LayoutEngine, nodes: &[Node], alive: &[u64], i: usize, scene: &Scene, exiting_any: bool,
 ) -> (bool, bool) {
     let id = nodes[i].id;
-    let can = scene_access::contains_at(scene, i, id)
-        && !(exiting_any && matches!(scene_access::phase_at(scene, i, id), Some(PresencePhase::Exiting { .. })))
+    let can = (nodes[i].is_implicit_static() || scene.contains(id))
+        && !(exiting_any && scene_access::is_exiting_phase_at(scene, i, id))
         && taffy.mounted_node_index(id.0) == Some(i);
     if !can { return (false, false); }
     let fixed = taffy.mounted_style(id.0, nodes[i].taffy).is_some_and(|st| {
@@ -165,7 +165,7 @@ pub(super) fn latch_retired_text(node: &mut Node, env: RetiredTextEnv<'_>, text:
     spec.apply_case();
     let in_place = if is_plain_single(spec) { layout_plain_single(tn, rare, text, env.scale); false } else { rare.tabular_layout = None; true };
     node.epoch = crate::runtime::paint::state::next_epoch();
-    let a11y_changed = !node.is_secure() && scene_access::contains(env.scene, node.id);
+    let a11y_changed = !node.is_secure() && (node.is_implicit_static() || env.scene.contains(node.id));
     if in_place { lay_out_text_in_place(text, node, env.tables, env.geom, env.scale); }
     (true, a11y_changed)
 }
@@ -211,7 +211,7 @@ impl timer_wake::FrameState {
                 {
                     let old_v = r.value;
                     r.value = v;
-                    let in_scene = scene_access::contains(scene, target.id);
+                    let in_scene = scene.contains(target.id);
                     *target.text_changed |= in_scene;
                     self.live.record_range_change(target.id, old_v, v, in_scene, target.a11y_active);
                 }
@@ -223,11 +223,11 @@ impl timer_wake::FrameState {
                 let frame_of = |b| { let [x, y, w, h] = <[f32; 4]>::decode(b); MRect::new(x, y, w.max(0.0), h.max(0.0)) };
                 match (op, anim.enter) {
                     (LatchOp::Snap(b) | LatchOp::Pulse { rest: b, .. }, _) | (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, None) => {
-                        scene_access::land_frame(scene, target.id, frame_of(b));
+                        scene.land_frame(target.id, frame_of(b));
                     }
                     (LatchOp::Set(b) | LatchOp::Moving { to: b, .. }, Some(spring)) => {
                         let lead = delay_lead * f64::from(scene.store().node_time_scale(target.id));
-                        scene_access::set_frame(scene, target.id, frame_of(b), LayoutAnim::new(anchor_delay(spring, lead)));
+                        scene.set_frame(target.id, frame_of(b), LayoutAnim::new(anchor_delay(spring, lead)));
                     }
                 }
             }

@@ -96,7 +96,7 @@ impl RuntimeCore {
                     continue;
                 }
                 let top = |row: usize, ink: usize, dy: &[f32]| {
-                    scene_access::presented_at(&self.scene, ink, self.tree.node(ink).id).map(|p| {
+                    scene_access::presented_at(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), ink, self.tree.node(ink).id).map(|p| {
                         p.rect.y
                             + std::iter::successors(
                                 self.tree.contains_descendant(row, ink).then_some(ink),

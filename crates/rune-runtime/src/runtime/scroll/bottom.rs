@@ -683,7 +683,7 @@ impl RuntimeCore {
             .as_deref()
             .copied()
             .and_then(|spec| Some((spec, self.motion.stacks.get_mut(&self.tree.node(c).id)?)));
-        let view = scene_access::presented_at(&self.scene, i, id).map(|p| p.rect.edges());
+        let view = scene_access::presented_at(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), i, id).map(|p| p.rect.edges());
         let (Some((spec, stack)), Some(view), false) = (stack, view, instant) else {
             if let Some(st) = self.scroll.scrolls.get_mut(&id) {
                 st.slack = Slack::landed(st.slack.window);

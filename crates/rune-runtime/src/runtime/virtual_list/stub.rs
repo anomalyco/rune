@@ -189,8 +189,8 @@ pub mod window {
                 &mut self,
                 _: &mut Grows,
                 _: &mut Scene,
-                _: &crate::runtime::types::TreeState,
-                _: crate::runtime::types::NodeGeom<'_>,
+                _: &mut crate::runtime::types::TreeState,
+                _: &rune_layout::LayoutEngine,
                 _: &mut Scrolls,
             ) -> bool {
                 false

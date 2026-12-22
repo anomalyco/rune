@@ -19,8 +19,9 @@ impl SceneStamp {
     };
 
     #[inline]
-    #[doc(hidden)] pub fn capture(scene: &rune_motion::Scene, n: &Node) -> Self {
-        let Some(p) = scene_access::presented(scene, n.id) else {
+    #[doc(hidden)] pub fn capture(ctx: scene_access::SceneReadCtx<'_>, n: &Node) -> Self {
+        let scene = ctx.scene;
+        let Some(p) = scene_access::presented(ctx, n.id) else {
             return Self::NONE;
         };
         if p.phase != rune_motion::Phase::Present || scene.store().is_node_animating(n.id) {
@@ -41,15 +42,15 @@ impl SceneStamp {
             &[p.opacity, p.blur, p.transform.scale.x, p.transform.scale.y, p.transform.rotate],
         );
         if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-            let hv = scene_access::get(scene, n.id, crate::runtime::motion::props::P_HOVER).unwrap_or(0.0);
+            let hv = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_HOVER).unwrap_or(0.0);
             h.write_u32(hv.to_bits());
         }
         if n.vis.tracks_press()
             || n.has_press_scale() || n.handlers.get().is_some_and(|hd| hd.press_offset.is_some())
         {
-            let pr = scene_access::get(scene, n.id, crate::runtime::motion::props::P_PRESS).unwrap_or(0.0);
-            let ox = scene_access::get(scene, n.id, crate::runtime::motion::props::P_PRESS_OX).unwrap_or(0.0);
-            let oy = scene_access::get(scene, n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0);
+            let pr = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_PRESS).unwrap_or(0.0);
+            let ox = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_PRESS_OX).unwrap_or(0.0);
+            let oy = scene_access::get_custom(scene, n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0);
             bits(&mut h, &[pr, ox, oy]);
         }
         h.finish()
@@ -535,7 +536,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
                 if !prev_s.rect[0].is_finite() {
                     continue;
                 }
-                let cur_s = SceneStamp::capture(&self.scene, node);
+                let cur_s = SceneStamp::capture(scene_access::SceneReadCtx::new(&self.tree, &self.commit.layout, &self.scene), node);
                 if !cur_s.rect[0].is_finite() || cur_s.state_hash != prev_s.state_hash {
                     continue;
                 }

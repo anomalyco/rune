@@ -81,6 +81,8 @@ fn invalidate_upload_prefix(ps: &mut PaintState) {
 }
 
 fn invalidate_keep_and_idle(ps: &mut PaintState, bump_paint: bool) {
+    ps.deferred_width_rows.clear();
+    ps.deferred_width_spans.clear();
     if let Some(keep) = ps.keep.get_mut() {
         if bump_paint {
             keep.cycles.bump_paint();

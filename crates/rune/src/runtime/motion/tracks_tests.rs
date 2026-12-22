@@ -651,6 +651,7 @@ fn growth_place_prefix_invalidates_on_land_frame_instant_set_frame_and_live_rect
 
         let g0 = rt.scene.frame_land_gen();
         for r in [&mut rt, &mut full] {
+            r.core_mut().ensure_scene_mounted_id(r2_id);
             r.scene.land_frame(r2_id, Rect::new(0.0, 64.0, 240.0, 50.0));
         }
         assert!(rt.scene.frame_land_gen() > g0, "scale={scale}: land_frame must bump frame_land_gen");
@@ -672,6 +673,7 @@ fn growth_place_prefix_invalidates_on_land_frame_instant_set_frame_and_live_rect
 
         let g2 = rt.scene.frame_land_gen();
         for r in [&mut rt, &mut full] {
+            r.core_mut().ensure_scene_mounted_id(r1_id);
             r.scene.set_frame(r1_id, Rect::new(0.0, 32.0, 240.0, 48.0), LayoutAnim::INSTANT);
         }
         assert!(rt.scene.frame_land_gen() > g2, "scale={scale}: instant set_frame bumps gen");

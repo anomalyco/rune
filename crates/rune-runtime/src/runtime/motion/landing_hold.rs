@@ -34,6 +34,7 @@ impl tracks::MotionState {
         tree: &types::TreeState,
         geom: types::NodeGeom<'_>,
         old: &types::OldTreeView<'_>,
+        old_geom: types::NodeGeom<'_>,
         seen: &crate::runtime::paint::state::BitVec,
         scene: &Scene,
         animated: bool,
@@ -48,10 +49,10 @@ impl tracks::MotionState {
         let cap = tree.slot_cap();
         let mut stack: Vec<usize> = Vec::new();
         for (i, n) in tree.walk_present_nodes() {
-            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene_access::contains_at(scene, i, n.id) {
+            if !n.vis.cold.get().is_some_and(|c| c.hold_landing) || n.has_live_rect() || !scene_access::contains_at(tree, scene, i, n.id) {
                 continue;
             }
-            let Some(drawn) = scene_access::get_at(scene, i, n.id, prop::FRAME) else { continue };
+            let Some(drawn) = scene_access::frame_or_old_at(tree, old, old_geom, scene, i, n.id) else { continue };
             let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
             if (was.w - geom.w(n)).abs() < 0.5 {
                 continue;
@@ -62,14 +63,14 @@ impl tracks::MotionState {
                     if !tree.is_present(c) { return false; }
                     let cn = tree.node(c);
                     !cn.has_live_rect()
-                        && scene_access::contains_at(scene, c, cn.id)
-                        && !matches!(scene_access::phase_at(scene, c, cn.id), Some(PresencePhase::Exiting { .. }))
+                        && scene_access::contains_at(tree, scene, c, cn.id)
+                        && !scene_access::is_exiting_phase_at(scene, c, cn.id)
                 })
                 .collect();
             let anchor = present.iter().copied()
                 .find(|&c| old.old_slot_by_id(tree.node(c).id, Some(c)).is_some_and(|o| Self::drew_old(old, seen, o, &mut stack)))
                 .or(present.first().copied());
-            let jump = anchor.and_then(|c| scene_access::get_at(scene, c, tree.node(c).id, prop::FRAME).map(|r| r.x - geom.local_tree(tree, c).x)).unwrap_or(0.0);
+            let jump = anchor.and_then(|c| scene_access::frame_or_old_at(tree, old, old_geom, scene, c, tree.node(c).id).map(|r| r.x - geom.local_tree(tree, c).x)).unwrap_or(0.0);
             held.resize(cap, false);
             for j in tree.walk_present_from(i) {
                 held[j] = true;

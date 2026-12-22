@@ -6,7 +6,7 @@ fn trace_annotations_from_hidden_poll_survive_idle_catch_up_once() {
     let (trace, buffer) = rune_motion::MotionTrace::in_memory(&rune_motion::TraceHeader {
         launch: "hidden".into(), width: 100.0, height: 100.0, hz: 60.0, scale: 1.0,
     });
-    rt.scene.set_trace(Some(trace));
+    rt.set_trace(Some(trace));
     rt.frame.enable_trace_channels(true);
     rt.poll = Some(|pending, _, tx| {
         if !std::mem::take(pending) { return false; }
@@ -40,7 +40,7 @@ fn trace_annotations_reach_both_writers_once() {
     let (trace, buffer) = rune_motion::MotionTrace::in_memory(&rune_motion::TraceHeader {
         launch: "pill".into(), width: 100.0, height: 100.0, hz: 60.0, scale: 1.0,
     });
-    rt.scene.set_trace(Some(trace));
+    rt.set_trace(Some(trace));
     rt.frame.enable_trace_channels(true);
     let path = std::env::temp_dir().join(format!("rune-annotations-{}.jsonl", std::process::id()));
     {

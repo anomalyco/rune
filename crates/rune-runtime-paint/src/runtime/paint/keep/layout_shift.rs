@@ -294,7 +294,7 @@ fn plan_layout_shift(
             if depth == 0 { return None; }
             let t = stack[depth - 1]; (t.1, t.2, t.3, t.4, t.5, t.6, t.7)
         };
-        let p = if d == 0 { p0 } else { origins.get(&rt.scene, j, n.id, n.parent(), crate::runtime::paint::helpers::tree_has_child(&rt.tree, j))? };
+        let p = if d == 0 { p0 } else { origins.get(rt.scene_ctx(), j, n.id, n.parent(), crate::runtime::paint::helpers::tree_has_child(&rt.tree, j))? };
         let row_h = rt.paint.row_h_at(j);
         if (row_h >= 0.0 && (row_h.to_bits() != p.rect.h.to_bits() || rt.paint.row_mask_at(j) >= 0.0 || (ddy != 0.0 && rt.paint.row_after_phase_pt_at(j) != 0.0)))
             || p.phase != rune_motion::Phase::Present || p.blur != 0.0 || p.transform.rotate != 0.0 || p.transform.scale.x != 1.0 || (ddy != 0.0 && p.transform.scale.y != 1.0) || !p.mask.is_none()

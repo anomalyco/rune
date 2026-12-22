@@ -430,6 +430,16 @@ impl SmallBuiltPrevIds {
     parked_bits: Vec<u64>,
     /// Count of parked nodes (popcount of `parked_bits`).
     parked_count: usize,
+    /// Count of live present nodes carrying `NodeFlags::IMPLICIT_STATIC` (0 B/node storage).
+    implicit_static_count: usize,
+    /// `Scene::present_gen()` for which `implicit_all_unpresented` / `implicit_unpresented_slots`
+    /// apply (`u64::MAX` = none active).
+    implicit_unpresented_gen: u64,
+    /// `true` when every current implicit-static node is awaiting its first `Scene::present`.
+    implicit_all_unpresented: bool,
+    /// Sparse list of implicit-static slots inserted at `implicit_unpresented_gen` when not all
+    /// implicit-static nodes are unpresented (`0 B` cap on initial mount and steady state).
+    implicit_unpresented_slots: Vec<u32>,
     /// Pre-retire `(Node, SlotTopo)` backup for slots simultaneously `PARKED` and `EXITING`
     /// (`0 B` on instant switches).
     parked_exiting_backup: HashMap<NodeSlot, (Node, SlotTopo)>,
@@ -647,6 +657,10 @@ impl TreeState {
             exiting_boxes: HashMap::default(),
             parked_bits: Vec::new(),
             parked_count: 0,
+            implicit_static_count: 0,
+            implicit_unpresented_gen: u64::MAX,
+            implicit_all_unpresented: false,
+            implicit_unpresented_slots: Vec::new(),
             parked_exiting_backup: HashMap::default(),
             hidden_boxes: Vec::new(),
             tables: NodeTables::default(),

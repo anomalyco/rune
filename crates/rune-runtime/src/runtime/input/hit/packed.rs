@@ -265,8 +265,8 @@ impl PickGrid {
         }
         self.scale_snapshot.iter().all(|&(idx, hb, gb)| {
             let Some(n) = tree.get_node(idx as usize) else { return false; };
-            scene_access::get_at(scene, idx as usize, n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
-                && scene_access::get_at(scene, idx as usize, n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
+            scene_access::get_custom(scene, n.id, P_HOVER_SCALE).unwrap_or(1.0).to_bits() == hb
+                && scene_access::get_custom(scene, n.id, P_GROUP_SCALE).unwrap_or(1.0).to_bits() == gb
         })
     }
 

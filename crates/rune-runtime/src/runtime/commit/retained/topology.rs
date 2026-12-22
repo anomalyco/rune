@@ -149,6 +149,7 @@ impl RuntimeCore {
                     && crate::runtime::commit::apply::scan::any_landing_hold_changing(
                         &self.tree,
                         self.tree.geom(&self.commit.layout),
+                        None,
                         &self.scene,
                         prev_summary,
                         true,

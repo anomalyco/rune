@@ -382,7 +382,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     ) -> [f32; 4] {
         if !Self::slide_glides(tree, motion, reduced_motion, i) || !Self::slide_pair(tree, motion, i) { return r; }
         let n = tree.node(i);
-        let ow = scene_access::get(scene, n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let ow = scene_access::get_offset_or_zero(scene, n.id);
         let ow = [ow.x, ow.y];
         let here = Anchor { node: n.id, rect, offset: ow, k, s, size: { let (w, h) = geom.size(n); [grid(w, s), grid(h, s)] }, y: [r[1], r[3]] };
         let c = &mut self.keep.or_insert().cycles;
@@ -417,21 +417,22 @@ impl PaintStateSlideExt for paint_state::PaintState {
     ) {
         if !Self::slide_glides(tree, motion, reduced_motion, i) { return; }
         let vp = self.spatial.active_cull_vp([0.0, 0.0, viewport.0 * s, viewport.1 * s]);
-        let (counter, end, f) = match self.slide_fits(tree, motion, scene, instances_len, root_inh, i, r, outer[0], vp) {
+        let (counter, end, f) = match self.slide_fits(tree, geom, motion, scene, instances_len, root_inh, i, r, outer[0], vp) {
             Ok(fits) => fits,
             Err(why) => { self.keep.or_insert().cycles.missed = Some(why); return; }
         };
         let n = tree.node(i);
-        let off = |j: usize| scene_access::get_at(scene, j, tree.node(j).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let off = |j: usize| scene_access::get_offset_or_zero(scene, tree.node(j).id);
         let (ow, oc) = (off(i), off(counter));
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
         let (parent_dx, anchor_x, anchor_to_x) = (parent.dx, pcold.anchor[0], pcold.anchor_to[0]);
         let unscaled_2d = (k - 1.0).abs() <= 1e-5 && pcold.anchor == pcold.anchor_to;
         let snap_disabled = parent.snap_off() || n.vis_flags.no_pixel_snap();
-        let exact_x64 = scene_access::exact_x_f64(scene, n.id);
-        let exact_r = scene_access::exact_rect(scene, n.id);
-        let presented_scale_ok = scene_access::presented_at(scene, i, n.id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() <= 1e-5);
+        let sctx = scene_access::SceneReadCtx::from_geom(tree, geom, scene);
+        let exact_x64 = scene_access::exact_x_f64(sctx, n.id);
+        let exact_r = scene_access::exact_rect(sctx, n.id);
+        let presented_scale_ok = scene_access::presented_at(sctx, i, n.id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() <= 1e-5);
         let screen_units_ok = !n.vis.resolve_screen_units(pcold.screen_units).screen_text && !n.vis.screen_box();
         let can_update_drawn = exact_x64.is_some()
             && exact_r.is_some()
@@ -492,9 +493,11 @@ impl PaintStateSlideExt for paint_state::PaintState {
     /// blurs, sticks or moves on its own, and it shows. Its child, one past its subtree, and its
     /// fade widths; or why not.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     fn slide_fits(
         &self,
         tree: &types::TreeState,
+        geom: types::NodeGeom<'_>,
         motion: &crate::runtime::tracks::MotionState,
         scene: &Scene,
         instances_len: usize,
@@ -535,7 +538,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
                     && t.cold.pills.is_empty() && t.cold.inline_boxes.is_empty() && t.cold.line_widgets.is_empty())
                 && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise();
             if !plain { return Err("a slide over input"); }
-            still &= scene_access::presented_at(scene, j, m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
+            still &= scene_access::presented_at(scene_access::SceneReadCtx::from_geom(tree, geom, scene), j, m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
                 && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
                 && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())));
         }
@@ -802,7 +805,7 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn slide_node_opens(&mut self, i: usize, instances_len: usize, scale: f32);
     fn slide_anchor(&mut self, tree: &types::TreeState, geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, s: f32, reduced_motion: bool, i: usize, rect: [f32; 4], exact: [f32; 4], r: [f32; 4], k: f32) -> [f32; 4];
     fn note_slide(&mut self, tree: &types::TreeState, geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, s: f32, viewport: (f32, f32), reduced_motion: bool, root_inh: Inh, i: usize, outer: [[f32; 4]; 3], rect: [f32; 4], r: [f32; 4], scales: (f32, f32));
-    fn slide_fits(&self, tree: &types::TreeState, motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, root_inh: Inh, i: usize, r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> Result<(usize, usize, [f32; 4]), &'static str>;
+    fn slide_fits(&self, tree: &types::TreeState, geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances_len: usize, root_inh: Inh, i: usize, r: [f32; 4], clip: [f32; 4], vp: [f32; 4]) -> Result<(usize, usize, [f32; 4]), &'static str>;
     fn close_slide(&mut self, len: usize, s: f32);
     fn counter_pose(sl: &Slide, shown: &[([f32; 4], bool)], glyphs: &[([f32; 4], bool)], glyph_outer: &[bool], ow: [f32; 2]) -> Option<([f32; 4], [u32; 4])>;
     fn slide_poses(&mut self, tree: &types::TreeState, geom: types::NodeGeom<'_>, motion: &crate::runtime::tracks::MotionState, scene: &Scene, instances: &[Instance], now_t: f64, reduced_motion: bool, rewind_active: bool, t: f64) -> Result<(), &'static str>;

@@ -525,8 +525,9 @@ impl RuntimeCore {
                     }
                     g.retarget(t);
                     if j_glide.is_some() || g.glide().is_some() || g.shutting_fold() || hidden.is_some() {
+                        let old_view_fold = self.tree.old_tree_view(old_scratch, undo);
                         let ctx = cold::FoldRetarget {
-                            tree: &self.tree, geom: new_geom, scene: &self.scene, id, j, sticky_viewport,
+                            tree: &self.tree, geom: new_geom, old: &old_view_fold, old_geom: self.tree.prev_geom(taffy), scene: &self.scene, id, j, sticky_viewport,
                             before, prev_remaining, cur_d, retarget, is_new, shutting, has_glide: j_glide.is_some(), hidden,
                         };
                         cold::finish_fold_retarget_cold(ctx, g, &mut self.scroll, &mut self.motion.fold_headers, &mut held_folds, &mut hidden_cut);
@@ -616,7 +617,7 @@ impl RuntimeCore {
         }
         if let Some(&last) = rows.last() {
             let Self { tree, scene, scroll, .. } = self;
-            if !scene_access::contains_at(scene, last, tree.node(last).id)
+            if !scene_access::contains_at(tree, scene, last, tree.node(last).id)
                 && let Some(s) = std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p))
                     .find(|&p| { let pn = tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() })
             {
