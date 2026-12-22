@@ -1,5 +1,6 @@
 use std::ops::Range;
 
+use super::KnownTag;
 use crate::html::{color::parse_font_color, extract_attr, is_safe_href, parse_style_marks};
 use crate::{Mark, MarkRange};
 
@@ -63,7 +64,7 @@ impl InlineMarks {
 
     pub(super) fn open(
         &mut self,
-        tag: &str,
+        tag: Option<KnownTag>,
         attrs: &str,
         pos: usize,
         in_pre: usize,
@@ -73,24 +74,24 @@ impl InlineMarks {
         self.to_suppress.clear();
         let has_attrs = !attrs.trim_ascii().is_empty();
         match tag {
-            "b" | "strong" => self.to_add.push(Mark::Bold),
-            "i" | "em" => self.to_add.push(Mark::Italic),
-            "u" | "ins" => self.to_add.push(Mark::Underline),
-            "s" | "del" | "strike" => self.to_add.push(Mark::Strike),
-            "code" if in_pre == 0 => self.to_add.push(Mark::Code),
-            "a" if has_attrs => {
+            Some(KnownTag::B | KnownTag::Strong) => self.to_add.push(Mark::Bold),
+            Some(KnownTag::I | KnownTag::Em) => self.to_add.push(Mark::Italic),
+            Some(KnownTag::U | KnownTag::Ins) => self.to_add.push(Mark::Underline),
+            Some(KnownTag::S | KnownTag::Del | KnownTag::Strike) => self.to_add.push(Mark::Strike),
+            Some(KnownTag::Code) if in_pre == 0 => self.to_add.push(Mark::Code),
+            Some(KnownTag::A) if has_attrs => {
                 if let Some(href) = extract_attr(attrs, "href")
                     && is_safe_href(&href)
                 {
                     self.to_add.push(Mark::Link(href.trim().to_owned()));
                 }
             }
-            "span" if has_attrs && keep_data_pills => {
+            Some(KnownTag::Span) if has_attrs && keep_data_pills => {
                 if let Some(id) = extract_attr(attrs, "data-pill") {
                     self.to_add.push(Mark::Pill(id.into_owned()));
                 }
             }
-            "font" if has_attrs => {
+            Some(KnownTag::Font) if has_attrs => {
                 if let Some(c) = extract_attr(attrs, "color").and_then(|v| parse_font_color(&v)) {
                     self.to_add.push(Mark::Color(c));
                 }

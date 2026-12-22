@@ -3,6 +3,7 @@
 mod marks;
 
 use std::borrow::Borrow;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 
 use super::{HtmlPill, ListKind, decode_entities_cow, extract_attr};
@@ -10,6 +11,61 @@ use crate::{Block, MAX_LIST_LEVEL, TextEdit};
 use marks::{InlineMarks, TagMarks};
 
 const MAX_DEPTH: usize = 512;
+const MAX_KNOWN_TAG_LEN: usize = 10;
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const _: () = assert!(MAX_DEPTH <= u16::MAX as usize);
+
+/// Recognized HTML tags indexed into stack `u16` counters (`H1`..=`H6` stay contiguous).
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[rustfmt::skip]
+pub(super) enum KnownTag {
+    P, Div, Span, Br, Img, Hr, Ul, Ol, Li, Blockquote, Pre, H1, H2, H3, H4, H5, H6,
+    B, Strong, I, Em, U, Ins, S, Del, Strike, A, Code, Font, Script, Style, Head,
+    Area, Base, Col, Embed, Input, Link, Meta, Source, Track, Wbr,
+}
+const KNOWN_TAG_COUNT: usize = KnownTag::Wbr as usize + 1;
+
+impl KnownTag {
+    #[rustfmt::skip]
+    fn from_ascii_ci(raw: &str) -> Option<Self> {
+        let table: &[(&str, Self)] = match raw.len() {
+            1 => &[("p", Self::P), ("a", Self::A), ("b", Self::B), ("i", Self::I), ("s", Self::S), ("u", Self::U)],
+            2 => &[("br", Self::Br), ("li", Self::Li), ("em", Self::Em), ("hr", Self::Hr), ("ul", Self::Ul), ("ol", Self::Ol),
+                   ("h1", Self::H1), ("h2", Self::H2), ("h3", Self::H3), ("h4", Self::H4), ("h5", Self::H5), ("h6", Self::H6)],
+            3 => &[("div", Self::Div), ("img", Self::Img), ("pre", Self::Pre), ("del", Self::Del), ("ins", Self::Ins), ("col", Self::Col), ("wbr", Self::Wbr)],
+            4 => &[("span", Self::Span), ("code", Self::Code), ("font", Self::Font), ("head", Self::Head), ("link", Self::Link), ("meta", Self::Meta), ("area", Self::Area), ("base", Self::Base)],
+            5 => &[("style", Self::Style), ("input", Self::Input), ("embed", Self::Embed), ("track", Self::Track)],
+            6 => &[("strong", Self::Strong), ("script", Self::Script), ("strike", Self::Strike), ("source", Self::Source)],
+            10 => &[("blockquote", Self::Blockquote)],
+            _ => return None,
+        };
+        table.iter().find_map(|&(name, tag)| raw.eq_ignore_ascii_case(name).then_some(tag))
+    }
+
+    #[rustfmt::skip]
+    fn is_void(self) -> bool {
+        matches!(self, Self::Area | Self::Base | Self::Col | Self::Embed | Self::Hr | Self::Img
+            | Self::Input | Self::Link | Self::Meta | Self::Source | Self::Track | Self::Wbr)
+    }
+
+    #[rustfmt::skip]
+    fn is_block_child(self) -> bool {
+        matches!(self, Self::P | Self::Div | Self::Ul | Self::Ol | Self::Li | Self::Blockquote
+            | Self::Pre | Self::H1 | Self::H2 | Self::H3 | Self::H4 | Self::H5 | Self::H6 | Self::Hr)
+    }
+
+    fn rawtext_end(self) -> Option<&'static [u8]> {
+        match self {
+            Self::Script => Some(&b"</script"[..]),
+            Self::Style => Some(&b"</style"[..]),
+            Self::Head => Some(&b"</head"[..]),
+            _ => None,
+        }
+    }
+}
 
 /// Lowercased HTML tag name with inline storage for ASCII names up to 16 bytes.
 ///
@@ -22,13 +78,13 @@ enum TagName {
 }
 
 impl TagName {
-    fn new(tag: &str) -> Self {
-        if tag.len() <= 16 && tag.is_ascii() {
+    fn new_lower(raw: &str) -> Self {
+        if raw.len() <= 16 && raw.is_ascii() {
             let mut buf = [0u8; 16];
-            buf[..tag.len()].copy_from_slice(tag.as_bytes());
-            Self::Inline(buf, tag.len() as u8)
+            for (dst, &src) in buf.iter_mut().zip(raw.as_bytes()) { *dst = src.to_ascii_lowercase(); }
+            Self::Inline(buf, raw.len() as u8)
         } else {
-            Self::Heap(tag.to_owned())
+            Self::Heap(raw.to_ascii_lowercase())
         }
     }
 
@@ -58,10 +114,58 @@ impl Borrow<str> for TagName {
     }
 }
 
+enum TagKey { Known(KnownTag), Custom(TagName) }
+
 struct TagFrame {
-    tag: TagName,
+    tag: TagKey,
     marks: TagMarks,
 }
+
+fn lower_ascii<'a>(raw: &'a str, buf: &'a mut [u8; 32], owned: &'a mut String) -> &'a str {
+    if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
+        raw
+    } else if raw.is_ascii() && raw.len() <= buf.len() {
+        for (dst, &src) in buf.iter_mut().zip(raw.as_bytes()) { *dst = src.to_ascii_lowercase(); }
+        std::str::from_utf8(&buf[..raw.len()]).unwrap_or(raw)
+    } else {
+        *owned = raw.to_ascii_lowercase();
+        owned.as_str()
+    }
+}
+
+#[inline]
+const fn swar_splat(b: u8) -> u64 { (b as u64) * SWAR_LO }
+
+/// Sets bit 7 of each lane iff that byte equals `b` (strictly carry-free).
+#[inline]
+const fn swar_eq(w: u64, b: u8) -> u64 {
+    let x = w ^ swar_splat(b);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each lane iff that byte is outside `0x21..=0x7E` (strictly carry-free).
+#[inline]
+const fn swar_non_print(w: u64) -> u64 {
+    let lo = w & SWAR_LO7;
+    let is_ascii = !w & SWAR_HI;
+    let ge_21 = lo.wrapping_add(swar_splat(0x5f)) & SWAR_HI;
+    let le_7e = !(lo.wrapping_add(SWAR_LO)) & SWAR_HI;
+    (!is_ascii | !ge_21 | !le_7e) & SWAR_HI
+}
+
+#[inline]
+fn find_swar(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 { return idx * 8 + (mask.trailing_zeros() >> 3) as usize; }
+    }
+    tail.iter().position(|&b| byte_hit(b)).map_or(bytes.len(), |off| chunks.len() * 8 + off)
+}
+
+/// Matches the ASCII subset of `char::is_whitespace` (`\t`, `\n`, `\x0B`, `\x0C`, `\r`, `' '`).
+#[inline]
+const fn is_ascii_flow_ws(b: u8) -> bool { b == b' ' || (b >= 0x09 && b <= 0x0d) }
 
 /// Finds the closing `>` of an HTML tag in `rest` (immediately after `<`), ignoring `>` inside
 /// quoted attribute values (`"..."` / `'...'`).
@@ -71,28 +175,28 @@ struct TagFrame {
 /// in the remainder of `rest`, this fallback can trigger at most twice per document (once per
 /// quote character), keeping parsing strictly `O(N)`.
 fn find_tag_end(rest: &str) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    let mut expect_val = false;
-    let mut fallback_gt: Option<usize> = None;
-    for (idx, &b) in rest.as_bytes().iter().enumerate() {
+    let bytes = rest.as_bytes();
+    let (mut quote, mut expect_val, mut fallback_gt, mut idx): (Option<u8>, bool, Option<usize>, usize) =
+        (None, false, None, 0);
+    while idx < bytes.len() {
         if let Some(q) = quote {
-            if b == q {
-                quote = None;
-                expect_val = false;
-                fallback_gt = None;
-            } else if b == b'>' && fallback_gt.is_none() {
-                fallback_gt = Some(idx);
+            idx += if fallback_gt.is_none() {
+                find_swar(&bytes[idx..], |w| swar_eq(w, q) | swar_eq(w, b'>'), |b| b == q || b == b'>')
+            } else {
+                find_swar(&bytes[idx..], |w| swar_eq(w, q), |b| b == q)
+            };
+            let Some(&b) = bytes.get(idx) else { break };
+            if b == q { (quote, expect_val, fallback_gt) = (None, false, None); } else { fallback_gt = Some(idx); }
+        } else {
+            match bytes[idx] {
+                b'>' => return Some(idx),
+                b'=' => expect_val = true,
+                b @ (b'"' | b'\'') if expect_val => { quote = Some(b); expect_val = false; }
+                b if !b.is_ascii_whitespace() => expect_val = false,
+                _ => {}
             }
-        } else if b == b'>' {
-            return Some(idx);
-        } else if b == b'=' {
-            expect_val = true;
-        } else if expect_val && (b == b'"' || b == b'\'') {
-            quote = Some(b);
-            expect_val = false;
-        } else if !b.is_ascii_whitespace() {
-            expect_val = false;
         }
+        idx += 1;
     }
     fallback_gt
 }
@@ -108,8 +212,9 @@ pub(crate) fn parse_html_with(
     let mut soft_breaks: Vec<u32> = Vec::new();
 
     let mut stack: Vec<TagFrame> = Vec::new();
-    // Open frames per tag name, so a stray closing tag never scans the whole stack.
-    let mut open_tags: std::collections::HashMap<TagName, usize> = std::collections::HashMap::new();
+    // Stack counters for known tags; lazy SipHash map for untrusted custom tag names.
+    let mut known_open = [0u16; KNOWN_TAG_COUNT];
+    let mut custom_open_tags: Option<HashMap<TagName, usize>> = None;
     let mut list_stack: Vec<ListKind> = Vec::new();
     let mut in_pre: usize = 0;
     let mut in_quote: usize = 0;
@@ -223,39 +328,13 @@ pub(crate) fn parse_html_with(
                 .find(|c: char| c.is_whitespace() || c == '/')
                 .unwrap_or(body.len());
             let raw_name = &body[..tag_end];
-            let mut tag_buf = [0u8; 32];
-            let tag_owned: String;
-            let tag: &str = if !raw_name.bytes().any(|b| b.is_ascii_uppercase()) {
-                raw_name
-            } else if raw_name.is_ascii() && raw_name.len() <= tag_buf.len() {
-                for (dst, &src) in tag_buf.iter_mut().zip(raw_name.as_bytes()) {
-                    *dst = src.to_ascii_lowercase();
-                }
-                std::str::from_utf8(&tag_buf[..raw_name.len()]).unwrap_or(raw_name)
-            } else {
-                tag_owned = raw_name.to_ascii_lowercase();
-                &tag_owned
-            };
-            let is_void = matches!(
-                tag,
-                "area" | "base" | "col" | "embed" | "hr" | "img" | "input" | "link" | "meta" | "source" | "track" | "wbr"
-            );
+            let known = KnownTag::from_ascii_ci(raw_name);
+            let is_void = known.is_some_and(KnownTag::is_void);
             let raw_attrs = &body[tag_end..];
-            let (attrs, has_trailing_slash) = if is_closing {
-                (raw_attrs, false)
-            } else {
-                split_trailing_slash(raw_attrs)
-            };
+            let (attrs, has_trailing_slash) = if is_closing { (raw_attrs, false) } else { split_trailing_slash(raw_attrs) };
             let self_closing = is_void || has_trailing_slash;
 
-            if !is_closing
-                && let Some(pat) = match tag {
-                    "script" => Some(&b"</script"[..]),
-                    "style" => Some(&b"</style"[..]),
-                    "head" => Some(&b"</head"[..]),
-                    _ => None,
-                }
-            {
+            if !is_closing && let Some(pat) = known.and_then(KnownTag::rawtext_end) {
                 if !self_closing {
                     // Skip until matching `</tag>` (case-insensitive) on raw bytes so multi-byte
                     // UTF-8 inside rawtext is never sliced mid-character, requiring a tag delimiter
@@ -278,7 +357,7 @@ pub(crate) fn parse_html_with(
                 continue;
             }
 
-            if !is_closing && tag == "br" {
+            if !is_closing && known == Some(KnownTag::Br) {
                 if deferred_br == Some((text.len(), blocks.len())) {
                     push_br(&mut text, &mut blocks, &mut soft_breaks, &mut marks, in_pre);
                     line_has_block = true;
@@ -299,7 +378,7 @@ pub(crate) fn parse_html_with(
                 continue;
             }
 
-            if !is_closing && tag == "img" {
+            if !is_closing && known == Some(KnownTag::Img) {
                 if in_pre == 0
                     && !marks.has_active_pill()
                     && let Some(cb) = import_image.as_deref_mut()
@@ -350,7 +429,7 @@ pub(crate) fn parse_html_with(
             // and `marks.open` (preserving `<hr>`/`<hr/>` outside `<pre>`; `<br>`, `<img>`,
             // `<script>`, `<style>`, and `<head>` already returned above).
             if !is_closing && self_closing {
-                if tag == "hr" && in_pre == 0 {
+                if known == Some(KnownTag::Hr) && in_pre == 0 {
                     deferred_br = None;
                     start_new_paragraph(
                         &mut text,
@@ -376,95 +455,71 @@ pub(crate) fn parse_html_with(
             }
 
             if !is_closing {
-                let block = match tag {
-                    "ul" | "ol" => {
-                        list_stack.push(if tag == "ul" {
-                            ListKind::Bullet
-                        } else {
-                            ListKind::Numbered
-                        });
-                        // The first item takes a line still waiting for content (`<li><ul>`), but
-                        // never a finished one, even if it was blank (`<p></p><ul>`).
-                        if line_has_content {
-                            line_open = false;
-                        }
+                let block = match known {
+                    Some(k @ (KnownTag::Ul | KnownTag::Ol)) => {
+                        list_stack.push(if k == KnownTag::Ul { ListKind::Bullet } else { ListKind::Numbered });
+                        // The first item takes a line still waiting for content (`<li><ul>`), not a finished one.
+                        if line_has_content { line_open = false; }
                         None
                     }
-                    "li" => {
-                        in_li += 1;
-                        Some(current_default_block(&list_stack, in_pre, in_quote, in_li))
-                    }
-                    "blockquote" => {
-                        in_quote += 1;
-                        Some(current_default_block(&list_stack, in_pre, in_quote, in_li))
-                    }
-                    "pre" => {
-                        in_pre += 1;
-                        Some(Block::Code)
-                    }
-                    "p" | "div" => Some(current_default_block(&list_stack, in_pre, in_quote, in_li)),
-                    "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                        let level = tag.as_bytes()[1] - b'0';
-                        Some(if in_pre > 0 { Block::Code } else { Block::Heading(level) })
+                    Some(KnownTag::Li) => { in_li += 1; Some(current_default_block(&list_stack, in_pre, in_quote, in_li)) }
+                    Some(KnownTag::Blockquote) => { in_quote += 1; Some(current_default_block(&list_stack, in_pre, in_quote, in_li)) }
+                    Some(KnownTag::Pre) => { in_pre += 1; Some(Block::Code) }
+                    Some(KnownTag::P | KnownTag::Div) => Some(current_default_block(&list_stack, in_pre, in_quote, in_li)),
+                    Some(k @ (KnownTag::H1 | KnownTag::H2 | KnownTag::H3 | KnownTag::H4 | KnownTag::H5 | KnownTag::H6)) => {
+                        Some(if in_pre > 0 { Block::Code } else { Block::Heading(k as u8 - KnownTag::H1 as u8 + 1) })
                     }
                     _ => None,
                 };
                 if let Some(block) = block {
-                    start_new_paragraph(
-                        &mut text,
-                        &mut blocks,
-                        &mut marks,
-                        &mut line_has_block,
-                        &mut line_open,
-                        &mut line_has_content,
-                        block,
-                        in_pre,
-                    );
+                    start_new_paragraph(&mut text, &mut blocks, &mut marks, &mut line_has_block, &mut line_open, &mut line_has_content, block, in_pre);
                 }
-
-                let tag_marks = marks.open(tag, attrs, text.len(), in_pre, keep_data_pills);
-                let tag_name = TagName::new(tag);
-                if let Some(count) = open_tags.get_mut(tag) {
-                    *count += 1;
-                } else {
-                    open_tags.insert(tag_name.clone(), 1);
-                }
-                stack.push(TagFrame {
-                    tag: tag_name,
-                    marks: tag_marks,
-                });
+                let tag_marks = marks.open(known, attrs, text.len(), in_pre, keep_data_pills);
+                let tag = match known {
+                    Some(k) => { known_open[k as usize] = known_open[k as usize].saturating_add(1); TagKey::Known(k) }
+                    None => {
+                        let tag_name = TagName::new_lower(raw_name);
+                        let custom = custom_open_tags.get_or_insert_default();
+                        if let Some(count) = custom.get_mut(&tag_name) { *count += 1; } else { custom.insert(tag_name.clone(), 1); }
+                        TagKey::Custom(tag_name)
+                    }
+                };
+                stack.push(TagFrame { tag, marks: tag_marks });
             } else {
                 // Closing tag
                 let pos = text.len();
-                let open = open_tags.get(tag).is_some_and(|&n| n > 0);
-                if let Some(frame_idx) = open.then(|| stack.iter().rposition(|f| f.tag.as_str() == tag)).flatten() {
+                let frame_idx = match known {
+                    Some(k) => (known_open[k as usize] > 0)
+                        .then(|| stack.iter().rposition(|f| matches!(f.tag, TagKey::Known(t) if t == k)))
+                        .flatten(),
+                    None => custom_open_tags.as_ref().and_then(|custom| {
+                        let (mut tag_buf, mut tag_owned) = ([0u8; 32], String::new());
+                        let tag = lower_ascii(raw_name, &mut tag_buf, &mut tag_owned);
+                        custom.get(tag).is_some_and(|&n| n > 0)
+                            .then(|| stack.iter().rposition(|f| matches!(&f.tag, TagKey::Custom(n) if n.as_str() == tag)))
+                            .flatten()
+                    }),
+                };
+                if let Some(frame_idx) = frame_idx {
                     while stack.len() > frame_idx {
-                        let frame = stack.pop().unwrap();
-                        if let Some(n) = open_tags.get_mut(&frame.tag) {
-                            *n -= 1;
+                        let Some(frame) = stack.pop() else { break };
+                        match &frame.tag {
+                            TagKey::Known(k) => known_open[*k as usize] = known_open[*k as usize].saturating_sub(1),
+                            TagKey::Custom(name) => if let Some(n) = custom_open_tags.as_mut().and_then(|m| m.get_mut(name)) {
+                                *n = n.saturating_sub(1);
+                            },
                         }
                         marks.close(frame.marks, pos, in_pre);
-                        match frame.tag.as_str() {
-                            "ul" | "ol" => {
-                                list_stack.pop();
-                                line_open = false;
+                        if let TagKey::Known(k) = frame.tag {
+                            match k {
+                                KnownTag::Ul | KnownTag::Ol => { list_stack.pop(); line_open = false; }
+                                KnownTag::Li => { in_li = in_li.saturating_sub(1); line_open = false; }
+                                KnownTag::Blockquote => { in_quote = in_quote.saturating_sub(1); line_open = false; }
+                                KnownTag::Pre => { in_pre = in_pre.saturating_sub(1); line_open = false; }
+                                KnownTag::P | KnownTag::Div | KnownTag::H1 | KnownTag::H2
+                                | KnownTag::H3 | KnownTag::H4 | KnownTag::H5 | KnownTag::H6 => line_open = false,
+                                _ => {}
                             }
-                            "li" => {
-                                in_li = in_li.saturating_sub(1);
-                                line_open = false;
-                            }
-                            "blockquote" => {
-                                in_quote = in_quote.saturating_sub(1);
-                                line_open = false;
-                            }
-                            "pre" => {
-                                in_pre = in_pre.saturating_sub(1);
-                                line_open = false;
-                            }
-                            "p" | "div" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
-                                line_open = false;
-                            }
-                            _ => {}
                         }
                     }
                 }
@@ -507,24 +562,21 @@ pub(crate) fn parse_html_with(
                     }
                 }
             } else {
-                // `decoded` does not change below: scan it for non-whitespace once, not up to four times.
-                let all_ws = decoded.chars().all(char::is_whitespace);
+                let dec_bytes = decoded.as_bytes();
+                let ws_end = dec_bytes.iter().take_while(|&&b| is_ascii_flow_ws(b)).count();
+                // Skip a full UTF-8 scan whenever the first non-whitespace byte is ASCII.
+                let all_ws = dec_bytes.get(ws_end)
+                    .is_none_or(|&b| b >= 0x80 && decoded[ws_end..].chars().all(char::is_whitespace));
                 // Outside `<pre>`: ignore pure inter-block whitespace if we're between closed blocks and a `<` follows
-                if !line_open && all_ws && (!line_has_block || line_has_content) {
-                    continue;
-                }
+                if !line_open && all_ws && (!line_has_block || line_has_content) { continue; }
                 if line_open && !line_has_content && all_ws && i < bytes.len() && html[i..].starts_with('<') {
-                    // Check if the next tag is a block child like `<p>` or `<li>` inside `<blockquote>` or `<ul>`
                     let rest_tag = html[i + 1..].trim_start();
-                    let next_is_block = ["p", "div", "ul", "ol", "li", "blockquote", "pre", "h1", "h2", "h3", "h4", "h5", "h6", "hr"]
-                        .iter()
-                        .any(|b| {
-                            rest_tag.len() >= b.len()
-                                && rest_tag.is_char_boundary(b.len())
-                                && rest_tag[..b.len()].eq_ignore_ascii_case(b)
-                                && rest_tag[b.len()..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
-                        });
-                    if next_is_block {
+                    let name_end = rest_tag.as_bytes().iter().take(MAX_KNOWN_TAG_LEN)
+                        .position(|&b| b >= 0x80 || b.is_ascii_whitespace() || b == b'>' || b == b'/')
+                        .unwrap_or(rest_tag.len().min(MAX_KNOWN_TAG_LEN));
+                    if rest_tag[name_end..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
+                        && KnownTag::from_ascii_ci(&rest_tag[..name_end]).is_some_and(KnownTag::is_block_child)
+                    {
                         continue;
                     }
                 }
@@ -561,29 +613,8 @@ pub(crate) fn parse_html_with(
                     }
                     deferred_br = None;
                 }
-                let mut prev_space = text.is_empty() || text.ends_with('\n') || text.ends_with(' ');
-                for ch in decoded.chars() {
-                    if ch == '\u{00a0}' {
-                        text.push('\u{00a0}');
-                        prev_space = false;
-                        line_has_block = true;
-                        line_open = true;
-                        line_has_content = true;
-                    } else if ch.is_whitespace() {
-                        if !prev_space {
-                            text.push(' ');
-                            prev_space = true;
-                            line_has_block = true;
-                            line_open = true;
-                            line_has_content = true;
-                        }
-                    } else if !ch.is_control() {
-                        text.push(ch);
-                        prev_space = false;
-                        line_has_block = true;
-                        line_open = true;
-                        line_has_content = true;
-                    }
+                if append_flow_text(&decoded, ws_end, &mut text) {
+                    (line_has_block, line_open, line_has_content) = (true, true, true);
                 }
             }
         }
@@ -602,6 +633,43 @@ pub(crate) fn parse_html_with(
     }
 
     TextEdit::from_parsed_html(text, marks, blocks, soft_breaks)
+}
+
+/// Bulk-appends printable non-space ASCII runs (`0x21..=0x7E`), collapses whitespace to `' '`,
+/// preserves NBSP (`U+00A0`), and drops other controls. Returns `true` iff any scalar was written.
+fn append_flow_text(decoded: &str, ws_end: usize, text: &mut String) -> bool {
+    let bytes = decoded.as_bytes();
+    let mut prev_space = text.is_empty() || text.ends_with('\n') || text.ends_with(' ');
+    let mut wrote = false;
+    if ws_end > 0 && !prev_space { text.push(' '); prev_space = true; wrote = true; }
+    let mut pos = ws_end;
+    while pos < bytes.len() {
+        let run_len = find_swar(&bytes[pos..], swar_non_print, |b| !b.is_ascii_graphic());
+        if run_len > 0 {
+            text.push_str(&decoded[pos..pos + run_len]);
+            (prev_space, wrote) = (false, true);
+            pos += run_len;
+            if pos >= bytes.len() { break; }
+        }
+        let b = bytes[pos];
+        if is_ascii_flow_ws(b) {
+            if !prev_space { text.push(' '); prev_space = true; wrote = true; }
+            while pos < bytes.len() && is_ascii_flow_ws(bytes[pos]) { pos += 1; }
+        } else if b < 0x80 {
+            pos += 1;
+        } else {
+            let Some(ch) = decoded[pos..].chars().next() else { break };
+            if ch == '\u{00a0}' || (!ch.is_whitespace() && !ch.is_control()) {
+                text.push(ch);
+                (prev_space, wrote) = (false, true);
+            } else if ch.is_whitespace() && !prev_space {
+                text.push(' ');
+                (prev_space, wrote) = (true, true);
+            }
+            pos += ch.len_utf8();
+        }
+    }
+    wrote
 }
 
 /// Splits a trailing self-closing `/` (outside quoted or unquoted attribute values) from `attrs`.
@@ -669,3 +737,6 @@ fn split_trailing_slash(attrs: &str) -> (&str, bool) {
         None => (attrs, false),
     }
 }
+
+#[cfg(test)]
+mod fast_tests;
