@@ -8,7 +8,7 @@ use super::{
     MAX_RETAINED_COMPLETED_CAP, StoredBatch,
 };
 use crate::window::host::draw::quiet::{
-    recycle_loop_patched_scratch, take_loop_patched_scratch,
+    LoopPatchedGuard, recycle_loop_patched_scratch, take_loop_patched_scratch,
     with_loop_patched_scratch_borrowed_for_test,
 };
 
@@ -528,6 +528,55 @@ fn loop_patched_scratch_poison_and_trim_are_order_independent() {
         let trimmed = take_loop_patched_scratch();
         assert!(trimmed.capacity() <= 64);
         recycle_loop_patched_scratch(trimmed);
+        run_thread_rest_hooks();
+    });
+}
+
+#[test]
+fn loop_patched_guard_balances_drop_into_vec_and_unwind() {
+    run_on_fresh_thread(|| {
+        // Normal drop recycles and decrements `IN_FLIGHT` back to 0.
+        let mut g = LoopPatchedGuard::take();
+        g.reserve_exact(64);
+        let ptr = g.as_ptr();
+        drop(g);
+        let reused = take_loop_patched_scratch();
+        assert_eq!(reused.as_ptr(), ptr);
+        recycle_loop_patched_scratch(reused);
+
+        // `into_vec` transfers ownership without decrementing `IN_FLIGHT` early (otherwise
+        // recycling `owned` would be treated as an unmatched stray and dropped instead of parked).
+        run_thread_rest_hooks();
+        let mut g2 = LoopPatchedGuard::take();
+        g2.reserve_exact(40);
+        let ptr2 = g2.as_ptr();
+        let owned = g2.into_vec();
+        recycle_loop_patched_scratch(owned);
+        let reused2 = take_loop_patched_scratch();
+        assert_eq!(reused2.as_ptr(), ptr2);
+        run_thread_rest_hooks();
+        recycle_loop_patched_scratch(reused2);
+        let after_rest = take_loop_patched_scratch();
+        assert_eq!(after_rest.capacity(), 0);
+        recycle_loop_patched_scratch(after_rest);
+
+        // Panic unwind drops the buffer without parking, and returns `IN_FLIGHT` to 0 so a
+        // subsequent `rest` does not poison future recycling.
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut g3 = LoopPatchedGuard::take();
+            g3.reserve_exact(96);
+            panic!("intentional unwind to verify LoopPatchedGuard balance");
+        }));
+        assert!(unwound.is_err());
+        run_thread_rest_hooks();
+        let mut clean = take_loop_patched_scratch();
+        assert_eq!(clean.capacity(), 0);
+        clean.reserve_exact(48);
+        let ptr3 = clean.as_ptr();
+        recycle_loop_patched_scratch(clean);
+        let reused3 = take_loop_patched_scratch();
+        assert_eq!(reused3.as_ptr(), ptr3);
+        recycle_loop_patched_scratch(reused3);
         run_thread_rest_hooks();
     });
 }

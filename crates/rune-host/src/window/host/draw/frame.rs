@@ -1,5 +1,5 @@
 use super::*;
-use super::quiet::{loop_step_with_timer_poll_into, recycle_loop_patched_scratch, take_loop_patched_scratch};
+use super::quiet::{LoopPatchedGuard, loop_step_with_timer_poll_into, recycle_loop_patched_scratch};
 
 /// Whether `WindowFrame::before_acquire` should hold `PresentFlag::live` on macOS.
 ///
@@ -617,7 +617,7 @@ impl FrameHost for WindowFrame<'_> {
             self.state.frame_decision = crate::window::surface::FrameDecision::Full;
         }
         let virtual_clock = self.host.virtual_clock_enabled();
-        let mut loop_patched = take_loop_patched_scratch();
+        let mut loop_patched = LoopPatchedGuard::take();
         let stepped = if self.state.frame_decision
             == crate::window::surface::FrameDecision::LoopOnly
             && !virtual_clock
@@ -637,11 +637,11 @@ impl FrameHost for WindowFrame<'_> {
             self.state.profile.set_loop_why(why);
         }
         let (animating, dt) = if self.state.hidden {
-            recycle_loop_patched_scratch(loop_patched);
+            drop(loop_patched);
             self.host.clock.hold(frame_time);
             (self.host.app.frame(0.0), 0.0)
         } else if let Some(vdt) = self.host.take_virtual_dt() {
-            recycle_loop_patched_scratch(loop_patched);
+            drop(loop_patched);
             self.host.clock.hold(frame_time);
             (
                 self.host.app.frame(vdt) && self.host.has_pending_virtual_dt(),
@@ -650,15 +650,15 @@ impl FrameHost for WindowFrame<'_> {
         } else if let Ok(dt) = stepped {
             self.state.ran_loop_step = true;
             if !loop_patched.is_empty() {
-                if let Some(prev) = self.state.looped.replace(loop_patched) {
+                if let Some(prev) = self.state.looped.replace(loop_patched.into_vec()) {
                     recycle_loop_patched_scratch(prev);
                 }
             } else {
-                recycle_loop_patched_scratch(loop_patched);
+                drop(loop_patched);
             }
             (self.host.app.rt().animating, dt)
         } else {
-            recycle_loop_patched_scratch(loop_patched);
+            drop(loop_patched);
             let compositing = self.host.app.compositor_animating();
             self.host
                 .app

@@ -182,6 +182,60 @@ fn ensure_hooks_registered() {
     }
 }
 
+/// RAII guard for a buffer checked out via [`take_loop_patched_scratch`], ensuring early returns
+/// and panic unwinds still call [`recycle_loop_patched_scratch`] so `IN_FLIGHT` stays balanced.
+#[doc(hidden)] pub struct LoopPatchedGuard {
+    buf: Vec<u32>,
+    active: bool,
+}
+
+impl LoopPatchedGuard {
+    #[inline]
+    #[doc(hidden)] pub fn take() -> Self {
+        Self {
+            buf: take_loop_patched_scratch(),
+            active: true,
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn into_vec(mut self) -> Vec<u32> {
+        self.active = false;
+        std::mem::take(&mut self.buf)
+    }
+}
+
+impl std::ops::Deref for LoopPatchedGuard {
+    type Target = Vec<u32>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.buf
+    }
+}
+
+impl std::ops::DerefMut for LoopPatchedGuard {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.buf
+    }
+}
+
+impl Drop for LoopPatchedGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.active {
+            self.active = false;
+            let buf = if std::thread::panicking() {
+                Vec::new()
+            } else {
+                std::mem::take(&mut self.buf)
+            };
+            recycle_loop_patched_scratch(buf);
+        }
+    }
+}
+
 #[cfg(test)]
 #[doc(hidden)] pub fn with_loop_patched_scratch_borrowed_for_test<R>(f: impl FnOnce() -> R) -> R {
     LOOP_PATCHED_SCRATCH.with(|cell| {
