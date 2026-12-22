@@ -108,7 +108,7 @@ impl StageBuf {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn item_at<'a>(&'a self, prev_items: &'a [CachedItem], idx: usize) -> &'a CachedItem {
+    fn item_seg(&self, idx: usize) -> (usize, usize) {
         let n = self.item_seg_ends.len();
         let seg_i = if n > 0
             && idx < self.item_seg_ends[n - 1] as usize
@@ -119,10 +119,35 @@ impl StageBuf {
             self.item_seg_ends.partition_point(|&e| e as usize <= idx)
         };
         let seg_start = if seg_i == 0 { 0 } else { self.item_seg_ends[seg_i - 1] as usize };
+        (seg_i, seg_start)
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn item_at<'a>(&'a self, prev_items: &'a [CachedItem], idx: usize) -> &'a CachedItem {
+        let (seg_i, seg_start) = self.item_seg(idx);
         let off = idx - seg_start;
         match self.item_segs[seg_i] {
             ItemSeg::Reused { old_start, .. } => &prev_items[old_start as usize + off],
             ItemSeg::Fresh { .. } => &self.staged_items[self.item_fresh_starts[seg_i] as usize + off],
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn parent_at(&self, prev_items: &[CachedItem], idx: usize) -> Option<usize> {
+        let (seg_i, seg_start) = self.item_seg(idx);
+        let off = idx - seg_start;
+        match self.item_segs[seg_i] {
+            ItemSeg::Reused { old_start, old_outer, new_outer, .. } => {
+                let old_idx = old_start as usize + off;
+                remap_parent(
+                    prev_items[old_idx].parent,
+                    u32_to_opt(old_outer),
+                    u32_to_opt(new_outer),
+                    old_start as usize,
+                    seg_start,
+                )
+            }
+            ItemSeg::Fresh { .. } => self.staged_items[self.item_fresh_starts[seg_i] as usize + off].parent,
         }
     }
 
@@ -727,6 +752,8 @@ impl MirrorSink for StagedSink<'_> {
     #[inline] fn last_flow(&self) -> Option<Flow> { self.stage.new_items_len.checked_sub(1).map(|i| self.stage.item_at(self.prev_items, i).flow) }
     #[inline] fn lang_at(&self, idx: usize) -> Option<Language> { self.stage.item_at(self.prev_items, idx).lang }
     #[inline] fn last_lang(&self) -> Option<Option<Language>> { self.stage.new_items_len.checked_sub(1).map(|i| self.stage.item_at(self.prev_items, i).lang) }
+    #[inline] fn role_at(&self, idx: usize) -> Option<&str> { self.stage.item_at(self.prev_items, idx).item.role }
+    #[inline] fn parent_at(&self, idx: usize) -> Option<usize> { self.stage.parent_at(self.prev_items, idx) }
     #[inline] fn last_item(&self) -> Option<&A11yItem> { self.stage.new_items_len.checked_sub(1).map(|i| self.stage.item_at(self.prev_items, i).item.as_ref()) }
     #[inline] fn note_container(&mut self, kind: u8) { self.own_kind = kind; }
     #[inline] fn note_merged(&mut self) { self.merged = true; }

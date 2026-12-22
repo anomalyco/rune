@@ -208,3 +208,44 @@ fn automation_mode_mirrors_inputs_as_form_controls_while_focused_and_keeps_passw
     assert_eq!(rt.state.readonly.text, "fixed");
     assert_eq!(rt.state.disabled.text, "locked");
 }
+
+#[test]
+fn automation_combobox_keeps_html_placeholder_without_aria_textbox_attributes() {
+    use crate::Color;
+
+    struct Scene {
+        search: TextEdit,
+        combo: TextEdit,
+    }
+
+    fn view(s: &Scene, _: &mut Cx<Scene>) -> El {
+        let ph = Color::WHITE;
+        col().size(360.0, 160.0)
+            .child(
+                text_input(&s.search, crate::tok::type_::BODY)
+                    .key("search").single_line().role("searchbox").label("Search")
+                    .placeholder("Find...", ph).on_edit(|s: &mut Scene| &mut s.search).size(240.0, 32.0),
+            )
+            .child(
+                text_input(&s.combo, crate::tok::type_::BODY)
+                    .key("combo").role("combobox").label("Country")
+                    .placeholder("Pick country", ph).on_edit(|s: &mut Scene| &mut s.combo).size(240.0, 48.0),
+            )
+    }
+
+    let mut rt = Runtime::new(
+        Scene { search: TextEdit::new(""), combo: TextEdit::new("NZ") },
+        view,
+        (360.0, 160.0),
+        Env::new(true, 1.0),
+    );
+    rt.core_mut().host.web_automation = true;
+    rt.frame(0.0);
+    let items = items_json(&rt);
+    let search = find_key(&items, "search");
+    let combo = find_key(&items, "combo");
+    assert_eq!((&search["g"], &search["o"], search.get("ph"), search.get("iph")),
+        (&json!("input"), &json!("searchbox"), Some(&json!("Find...")), None));
+    assert_eq!((&combo["g"], &combo["o"], combo.get("ml"), combo.get("ph"), combo.get("iph")),
+        (&json!("input"), &json!("combobox"), None, None, Some(&json!("Pick country"))));
+}
