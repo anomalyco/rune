@@ -83,6 +83,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || !k.same_layer_order
             || rt.paint.layer_paint_order.len() != rt.tree.live_len()
             || rt.paint.layer_paint_order.get(order_pos).copied() != Some(i as u32)))
+        || !k.both_dense_preorder()
         || plan.edge_clipped
         || plan.contain != 0
         || plan.contain_x_shifted
@@ -91,7 +92,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         || (plan.flags & HAS_OUTLINE_GLYPH) != 0
         || k.in_lifted
         || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0
-        || k.has_prev_dot_cycle_in(o, r0.end_from(o))
+        || k.has_prev_dot_cycle_in_subtree(o)
         || k.cycles.has_open_cycle()
         || k.cycles.open.is_some()
         || !rt.motion.flying.is_empty()
@@ -112,7 +113,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
     };
-    let n = rt.tree.live_len();
+    let n = rt.tree.slot_cap();
     if first_end >= n
         || rt.tree.node(first_end).parent() != Some(parent)
         || (tree_order
@@ -243,7 +244,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || next_len == 0
             || next_end > n
             || r_next.subtree_len as usize != next_len
-            || k.has_prev_dot_cycle_in(next_o, r_next.end_from(next_o))
+            || k.has_prev_dot_cycle_in_subtree(next_o)
             || r_next_inst[0] != inst_hi
             || (sr_next.inh_base ^ plan.growth_bottom_base_xor) != plan.inh_base
             || (plan.growth_bottom_changed && rt.paint.row_mask_at(next) >= 0.0)

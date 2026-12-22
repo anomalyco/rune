@@ -189,7 +189,7 @@ fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId
         let in_raw = |root_id: NodeId, s: usize, e: usize| root_id == id || idx.is_some_and(|i| (s..e).contains(&i));
         if !c.slides.is_empty() && mounted.map_or_else(
             || c.slides.iter().any(|sl| sl.owns_subtree_id(tree, id)),
-            |i| span_set_contains(&c.slides, i, mode, &mut slide_spans, |sl| (sl.window, sl.end), |sl| sl.end <= tree.live_len()),
+            |i| span_set_contains(&c.slides, i, mode, &mut slide_spans, |sl| (sl.window, sl.end), |sl| sl.end <= tree.slot_cap()),
         ) { return true; }
         if !has_tracks { return false; }
         if !c.fill_slots.is_empty()
@@ -431,7 +431,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if draws.is_empty() { return false; }
         let keep = self.paint.keep.or_init();
         let (recs, extras, tree) = (&keep.recs, &keep.rec_extras, &self.tree);
-        if !keep.is_recording() || recs.len() != tree.live_len() {
+        if !keep.is_recording() || recs.len() != tree.slot_cap() {
             return true;
         }
         // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached

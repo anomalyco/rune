@@ -20,7 +20,6 @@ const MAX_SPINE_SELF_LAYERS: usize = 16;
 #[derive(Clone, Copy)]
 struct OpenSelfLayer {
     node: usize,
-    node_end: usize,
     opened_layers: usize,
     now_end_inst: usize,
     was_end_inst: usize,
@@ -29,7 +28,6 @@ struct OpenSelfLayer {
 impl OpenSelfLayer {
     const EMPTY: Self = Self {
         node: 0,
-        node_end: 0,
         opened_layers: 0,
         now_end_inst: 0,
         was_end_inst: 0,
@@ -120,8 +118,7 @@ impl PaintBuildUploadPrefixSpineCoreExt for RuntimeCore {
                 }
                 verified_parent = Some(p);
             }
-            let (end, was_end) = (now.end_from(i), was.end_from(o));
-            if end <= i || end > n || was_end <= o || was_end > k.prev.len() {
+            if now.subtree_len == 0 || (now.subtree_len as usize) > n || was.subtree_len == 0 || (was.subtree_len as usize) > k.prev.len() {
                 break;
             }
 
@@ -134,14 +131,18 @@ impl PaintBuildUploadPrefixSpineCoreExt for RuntimeCore {
                     depth0_frontier = frontier;
                     depth0_has_layers |= pending_has_layers;
                 }
-                cur = if tree_order {
+                cur = {
                     let mut u = i;
                     loop {
-                        let sib = self.paint.order_next[u];
-                        if sib != NONE {
-                            break Some(sib as usize);
+                        let parent = if tree_order || self.tree.is_present(u) || self.tree.parent_of(u).is_some_and(|p| self.tree.is_exiting(p)) {
+                            self.tree.parent_of(u)
+                        } else {
+                            None
+                        };
+                        if let Some(sib) = self.next_paint_sibling(tree_order, u, parent, n) {
+                            break Some(sib);
                         }
-                        let Some(parent) = self.tree.node(u).parent() else {
+                        let Some(parent) = parent else {
                             break None;
                         };
                         if open_depth > 0 && open_layers[open_depth - 1].node == parent {
@@ -175,32 +176,6 @@ impl PaintBuildUploadPrefixSpineCoreExt for RuntimeCore {
                         }
                         u = parent;
                     }
-                } else {
-                    let next_cur = (end < n).then_some(end);
-                    let mut close_ok = true;
-                    while open_depth > 0
-                        && next_cur.is_none_or(|nc| nc >= open_layers[open_depth - 1].node_end)
-                    {
-                        let ol = open_layers[open_depth - 1];
-                        let Some((nf, cmp)) = try_close_open_self_layer(
-                            live,
-                            &k.instances,
-                            ol,
-                            frontier,
-                            walk_limit,
-                        ) else {
-                            close_ok = false;
-                            break;
-                        };
-                        frontier = nf;
-                        proof_compared += cmp;
-                        open_depth -= 1;
-                        if open_depth == 0 {
-                            depth0_frontier = frontier;
-                            depth0_has_layers |= pending_has_layers;
-                        }
-                    }
-                    close_ok.then_some(next_cur).flatten()
                 };
                 continue;
             }
@@ -250,7 +225,6 @@ impl PaintBuildUploadPrefixSpineCoreExt for RuntimeCore {
                 };
                 open_layers[open_depth] = OpenSelfLayer {
                     node: i,
-                    node_end: end,
                     opened_layers,
                     now_end_inst: now.inst_end(&k.rec_extras) as usize,
                     was_end_inst: was.inst_end(&k.prev_rec_extras) as usize,

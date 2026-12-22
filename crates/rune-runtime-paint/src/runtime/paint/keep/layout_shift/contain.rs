@@ -357,12 +357,13 @@ pub(super) fn exiting_disjoint_from_subtree(
     i: usize,
     end: usize,
 ) -> bool {
-    if end > present_len
+    if !tree.is_present(i)
+        || end > present_len
         || exiting.is_empty()
         || exiting.len() > MAX_OFFSCREEN_EXITING_ROOTS
         || !tree.topo_is_synced()
         || !tree.node_index.is_synced_len(n_nodes)
-        || tree.present_len.min(n_nodes) != present_len
+        || tree.present_count() != present_len
     {
         return false;
     }
@@ -370,8 +371,7 @@ pub(super) fn exiting_disjoint_from_subtree(
         let Some(ei) = tree.slot_of_id(eid) else {
             return false;
         };
-        if ei < present_len
-            || ei >= n_nodes
+        if !tree.is_exiting(ei)
             || tree.node(ei).id != eid
             || tree.parent_of(ei).is_some_and(|p| tree.contains_descendant(i, p))
         {

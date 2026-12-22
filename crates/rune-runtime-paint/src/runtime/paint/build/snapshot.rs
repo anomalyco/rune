@@ -44,9 +44,9 @@ pub use types::{
     #[doc(hidden)] pub node_open_bounds_px: [f32; 4],
     /// Whether `build()` is currently running the scratch masked-layout snapshot pass.
     #[doc(hidden)] pub masked_pass: bool,
-    /// Per-node masked layout poses computed by [`RuntimeCore::rebuild_masked_snapshot`] for
-    /// `0..present_len` (empty outside a masked snapshot rebuild).
-    #[doc(hidden)] pub masked_poses: Vec<masked_layout::MaskedNodePose>,
+    /// Per-slot masked layout poses computed by [`RuntimeCore::rebuild_masked_snapshot`] for
+    /// present nodes (empty outside a masked snapshot rebuild).
+    #[doc(hidden)] pub masked_poses: Vec<Option<masked_layout::MaskedNodePose>>,
 }
 
 #[derive(Clone, Copy)]
@@ -70,7 +70,7 @@ impl SnapshotRecorder {
 
     #[inline]
     #[doc(hidden)] pub fn masked_pose(&self, i: usize) -> Option<masked_layout::MaskedNodePose> {
-        self.masked_poses.get(i).copied()
+        self.masked_poses.get(i).copied().flatten()
     }
 
     #[inline]
@@ -357,7 +357,7 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         }
         // Remap tree-node slot indices to presented `Runtime::elements()` indices whenever a slot
         // is displaced from its traversal position or any tree node is unpresented.
-        let n_nodes = guard.core.tree.live_len();
+        let n_nodes = guard.core.tree.slot_cap();
         if crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree)
             .enumerate()
             .any(|(pos, i)| i != pos || guard.core.scene.presented(guard.core.tree.node(i).id).is_none())

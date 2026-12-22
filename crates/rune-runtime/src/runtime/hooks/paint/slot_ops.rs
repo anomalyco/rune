@@ -16,6 +16,7 @@ use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::memo_reuse::{CleanApplySpan, ReusedSpan};
 use crate::runtime::paint::state::PaintState;
+use crate::runtime::types::CommitDelta;
 
 use super::load_slot;
 
@@ -40,6 +41,7 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub set_keep_off_once: fn(&mut PaintState),
     #[doc(hidden)] pub on_identity_nodes_gen: fn(&mut PaintState, u64, u64),
     #[doc(hidden)] pub note_same_id_topo: fn(&mut PaintState, u64, u64, usize, bool, &[CleanApplySpan], &[ReusedSpan], &[usize], &[usize], u64),
+    #[doc(hidden)] pub note_commit_delta: fn(&mut PaintState, u64, u64, usize, &CommitDelta, u64),
     #[doc(hidden)] pub clear_same_id_topo: fn(&mut PaintState),
     #[doc(hidden)] pub carry_painted_rev_epoch: fn(&mut PaintState, NodeId, u32, u32) -> Option<u64>,
     #[doc(hidden)] pub image_resume_pending: fn(&PaintState) -> bool,
@@ -96,6 +98,7 @@ pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     set_keep_off_once: |_| {},
     on_identity_nodes_gen: |_, _, _| {},
     note_same_id_topo: |_, _, _, _, _, _, _, _, _, _| {},
+    note_commit_delta: |_, _, _, _, _, _| {},
     clear_same_id_topo: |_| {},
     carry_painted_rev_epoch: |_, _, _, _| None,
     image_resume_pending: |_| false,
@@ -178,6 +181,7 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn on_identity_nodes_gen(ps: &mut PaintState, before_gen: u64, after_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().on_identity_nodes_gen)(ps, before_gen, after_gen); } }
 #[allow(clippy::too_many_arguments)]
 #[inline] #[doc(hidden)] pub fn note_same_id_topo(ps: &mut PaintState, prev_gen: u64, cur_gen: u64, len: usize, base_clean_epochs: bool, skip_spans: &[CleanApplySpan], reused: &[ReusedSpan], virtual_lists: &[usize], live_nodes: &[usize], text_fill_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().note_same_id_topo)(ps, prev_gen, cur_gen, len, base_clean_epochs, skip_spans, reused, virtual_lists, live_nodes, text_fill_gen); } }
+#[inline] #[doc(hidden)] pub fn note_commit_delta(ps: &mut PaintState, prev_gen: u64, cur_gen: u64, slot_cap: usize, delta: &CommitDelta, text_fill_gen: u64) { if ps.keep.as_slot().is_some() { (slot_ops().note_commit_delta)(ps, prev_gen, cur_gen, slot_cap, delta, text_fill_gen); } }
 #[inline] #[doc(hidden)] pub fn clear_same_id_topo(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().clear_same_id_topo)(ps); } }
 #[inline] #[doc(hidden)] pub fn carry_painted_rev_epoch(ps: &mut PaintState, id: NodeId, old_epoch: u32, new_epoch: u32) -> Option<u64> { if ps.fast.as_slot().is_none() { return None; } (slot_ops().carry_painted_rev_epoch)(ps, id, old_epoch, new_epoch) }
 #[inline] #[doc(hidden)] pub fn image_resume_pending(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (slot_ops().image_resume_pending)(ps) }

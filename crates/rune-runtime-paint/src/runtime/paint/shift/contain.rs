@@ -91,7 +91,7 @@ fn match_eff_opacity_shift_base(
         && old_mod.mark == pmod.mark && old_mod.turn == pmod.turn
         && old_a > EFF_OPACITY_MIN && old_a <= 1.0 && new_a > EFF_OPACITY_MIN && new_a <= 1.0
         && old_ho > 0.001 && old_ho <= 1.0 && new_ho > 0.001 && new_ho <= 1.0
-        && !k.has_prev_dot_cycle_in(o, r_end)
+        && !(if k.prev.is_empty() { k.has_prev_dot_cycle_in(o, r_end) } else { k.has_prev_dot_cycle_in_subtree(o) })
 }
 
 /// Chooses the replay mode for a stationary opacity fade with zero geometric or clip changes.

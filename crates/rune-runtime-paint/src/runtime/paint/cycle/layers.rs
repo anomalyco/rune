@@ -124,7 +124,8 @@ impl PaintStateCycleLayersExt for paint_state::PaintState {
         }
         let mut has_rewind_target = tree.node(oc.node).key.is_some() || tree.node(oc.node).trace_name.is_some();
         let mut descendants = Vec::with_capacity(oc.end.saturating_sub(oc.node + 1));
-        for j in (oc.node + 1)..oc.end.min(tree.live_len()) { let m = tree.node(j);
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, oc.node);
+        while let Some(j) = sub.next(tree) { let m = tree.node(j);
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some()) {
                 self.keep.or_insert().cycles.note_missed("a cycle with a nested loop");
                 return;

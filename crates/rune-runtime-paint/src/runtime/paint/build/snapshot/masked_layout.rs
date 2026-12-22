@@ -58,37 +58,19 @@ fn taffy_ancestors(tree: &crate::runtime::types::TreeState, parent: Option<usize
 
 #[cold]
 #[inline(never)]
-fn apply_masked_span_y(tree: &mut crate::runtime::types::TreeState, layout: &LayoutEngine, present_len: usize, i: usize) {
+fn apply_masked_span_y(tree: &mut crate::runtime::types::TreeState, layout: &LayoutEngine, i: usize) {
     let Some(parent) = tree.parent_of(i) else { return };
     let Some(key) = tree.node(i).cold.get().and_then(|c| c.span_y_of.as_deref()) else { return };
     let mut found = None;
-    if tree.topo_is_synced() {
-        let parent_present = tree.is_present(parent);
-        let mut cur = tree.walk_preorder_skip(parent);
-        while let Some(j) = cur.next() {
-            if j == i || j >= present_len || (parent_present && tree.is_exiting(j)) {
-                cur.skip_subtree(j);
-                continue;
-            }
-            if j != parent && tree.node(j).key.as_deref() == Some(key) {
-                found = Some(j);
-                break;
-            }
-        }
-    } else {
-        let mut j = parent + 1;
-        while j < present_len && tree.contains_descendant(parent, j) {
-            if j != i && !tree.contains_descendant(i, j) && tree.node(j).key.as_deref() == Some(key) {
-                found = Some(j);
-                break;
-            }
-            j += 1;
-        }
+    let mut cur = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, parent);
+    while let Some(j) = cur.next(tree) {
+        if !tree.is_present(j) || j == i || tree.contains_descendant(i, j) { continue; }
+        if tree.node(j).key.as_deref() == Some(key) { found = Some(j); break; }
     }
     let Some(j) = found else { return };
     let (py, y0, h, dy, cur) = {
         let g = crate::runtime::types::NodeGeom::with_overrides(layout, &tree.local_overrides)
-            .with_origins(&tree.root_origins[..present_len]);
+            .with_origins(&tree.root_origins);
         let py = g.origin(parent)[1];
         let jt = g.target_of(tree.node(j), g.origin(j));
         let y0 = jt[1];
@@ -104,23 +86,10 @@ fn apply_masked_span_y(tree: &mut crate::runtime::types::TreeState, layout: &Lay
     tree.root_origins[i][1] = y0;
     if dy != 0.0 {
         let mut origins = std::mem::take(&mut tree.root_origins);
-        if tree.topo_is_synced() {
-            let root_present = tree.is_present(i);
-            let mut cur = tree.walk_preorder_skip(i);
-            while let Some(k) = cur.next() {
-                if k >= present_len || (root_present && tree.is_exiting(k)) {
-                    cur.skip_subtree(k);
-                    continue;
-                }
-                if k != i {
-                    origins[k][1] += dy;
-                }
-            }
-        } else {
-            let mut k = i + 1;
-            while k < present_len && tree.contains_descendant(i, k) {
+        let mut cur = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, i);
+        while let Some(k) = cur.next(tree) {
+            if tree.is_present(k) {
                 origins[k][1] += dy;
-                k += 1;
             }
         }
         tree.root_origins = origins;
@@ -137,7 +106,7 @@ struct SavedNodeText {
 
 struct MaskedSnapshotGuard<'a> {
     core: &'a mut RuntimeCore,
-    saved_geom: Vec<(crate::runtime::types::NodeGeomFlags, [f32; 2], MRect, [f32; 4])>,
+    saved_geom: Vec<Option<(crate::runtime::types::NodeGeomFlags, [f32; 2], MRect, [f32; 4])>>,
     saved_layout: LayoutEngine,
     saved_overrides: HashMap<NodeId, MRect>,
     saved_hidden: Vec<(NodeId, rune_layout::BoxLayout)>,
@@ -179,14 +148,12 @@ struct MaskedSnapshotGuard<'a> {
 impl<'a> MaskedSnapshotGuard<'a> {
     #[cold]
     #[inline(never)]
-    fn enter(rt: &'a mut RuntimeCore, present_len: usize, taffy: LayoutEngine) -> Self {
+    fn enter(rt: &'a mut RuntimeCore, taffy: LayoutEngine) -> Self {
         let cur_geom = rt.geom();
-        let saved_geom = (0..present_len)
-            .map(|i| {
-                let n = rt.tree.node(i);
-                (n.geom_flags, cur_geom.origin(i), cur_geom.local_with_parent(n, n.parent().and_then(|p| rt.tree.get_node(p))), cur_geom.inset(n))
-            })
-            .collect();
+        let mut saved_geom = vec![None; rt.tree.slot_cap()];
+        for (i, n) in rt.tree.walk_present_nodes() {
+            saved_geom[i] = Some((n.geom_flags, cur_geom.origin(i), cur_geom.local_with_parent(n, n.parent().and_then(|p| rt.tree.get_node(p))), cur_geom.inset(n)));
+        }
         let saved_layout = std::mem::replace(&mut rt.commit.layout, taffy);
         let saved_overrides = std::mem::take(&mut rt.tree.local_overrides);
         let saved_hidden = std::mem::take(&mut rt.tree.hidden_boxes);
@@ -241,24 +208,22 @@ impl<'a> MaskedSnapshotGuard<'a> {
 
 #[cold]
 #[inline(never)]
-fn prepare_masked_taffy_cold(rt: &RuntimeCore, taffy: &mut LayoutEngine, present_len: usize, drop_path: Option<&str>, menu_held: Option<usize>) -> bool {
+fn prepare_masked_taffy_cold(rt: &RuntimeCore, taffy: &mut LayoutEngine, drop_path: Option<&str>, menu_held: Option<usize>) -> bool {
     for &(i, ref orig) in &rt.commit.reuse.above_fit_styles {
-        if i < present_len && taffy.mounted_node_index(rt.tree.node(i).id.0) == Some(i) {
+        if rt.tree.is_present(i) && taffy.mounted_node_index(rt.tree.node(i).id.0) == Some(i) {
             let n = rt.tree.node(i);
             taffy.set_style_and_mark_ancestors(n.taffy, orig.clone(), taffy_ancestors(&rt.tree, n.parent()));
         }
     }
-    for i in 0..present_len {
-        let n = rt.tree.node(i);
+    for (i, n) in rt.tree.walk_present_nodes() {
         if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref()) && taffy.mounted_node_index(n.id.0) == Some(i) {
             let parent_row = n.parent().is_some_and(|p| matches!(taffy.style(rt.tree.node(p).taffy).flex_direction(), FlexDirection::Row | FlexDirection::RowReverse));
             taffy.set_style_and_mark_ancestors(n.taffy, fit_room(&fit.1, parent_row), taffy_ancestors(&rt.tree, n.parent()));
         }
     }
     let mut any_marked = false;
-    for i in 0..present_len {
-        if is_masked_snapshot_node(&rt.tree, i, drop_path, menu_held) && taffy.mounted_node_index(rt.tree.node(i).id.0) == Some(i) {
-            let n = rt.tree.node(i);
+    for (i, n) in rt.tree.walk_present_nodes() {
+        if is_masked_snapshot_node(&rt.tree, i, drop_path, menu_held) && taffy.mounted_node_index(n.id.0) == Some(i) {
             taffy.mark_dirty_and_ancestors(n.taffy, taffy_ancestors(&rt.tree, n.parent()));
             any_marked = true;
         }
@@ -269,7 +234,8 @@ fn prepare_masked_taffy_cold(rt: &RuntimeCore, taffy: &mut LayoutEngine, present
 #[cold]
 #[inline(never)]
 fn run_masked_compute_layout_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngine, present_len: usize, room: Size<AvailableSpace>, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
-    let root_id = rt.tree.node(0).taffy;
+    let Some(root_slot) = rt.tree.root_slot() else { return };
+    let root_id = rt.tree.node(root_slot).taffy;
     compute_layout_with_trailing_masked(taffy, root_id, room, &rt.tree.nodes[..present_len], &rt.tree.tables, &mut rt.text, scale, trailing_sizes);
 }
 
@@ -279,7 +245,8 @@ fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngi
     let content_sizing = rt.host.content_sizing;
     let zoom_k = rt.host.zoom.k;
     let max_limit = rt.host.content_limits.1.map(|(w, h)| (w / zoom_k, h / zoom_k));
-    let root_id = rt.tree.node(0).taffy;
+    let Some(root_slot) = rt.tree.root_slot() else { return };
+    let root_id = rt.tree.node(root_slot).taffy;
     if content_sizing.fits_width()
         && let Some((max_w, _)) = max_limit
         && max_w.is_finite()
@@ -293,8 +260,7 @@ fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngi
         run_masked_compute_layout_cold(rt, taffy, present_len, wrapped_room, scale, trailing_sizes);
     }
     let mut refit = false;
-    for i in 0..present_len {
-        let n = rt.tree.node(i);
+    for (i, n) in rt.tree.walk_present_nodes() {
         if let Some(fit) = n.cold.get().and_then(|c| c.aspect_fit.as_deref()) && taffy.mounted_node_index(n.id.0) == Some(i) {
             let style = fitted(fit.0, &fit.1, taffy.box_layout(n.taffy).size());
             taffy.set_style_and_mark_ancestors(n.taffy, style, taffy_ancestors(&rt.tree, n.parent()));
@@ -308,12 +274,14 @@ fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngi
 
 #[cold]
 #[inline(never)]
-fn apply_masked_geometry_cold(rt: &mut RuntimeCore, present_len: usize) {
+fn apply_masked_geometry_cold(rt: &mut RuntimeCore) {
     let mut span_y = Vec::new();
     let RuntimeCore { tree, commit, .. } = rt;
     let taffy = &commit.layout;
     let mut overrides = std::mem::take(&mut tree.local_overrides);
-    for i in 0..present_len {
+    let mut slots = crate::runtime::paint::helpers::AllSlots::new(tree);
+    while let Some(i) = slots.next(tree) {
+        if !tree.is_present(i) { continue; }
         let mut l = taffy.box_layout(tree.node(i).taffy);
         let rtl_parent = tree.node(i).parent().is_some_and(|p| tree.node(p).flow() == crate::el::Flow::Rtl && tree.node(i).pin() == crate::el::Pin::Flowing);
         if rtl_parent && let Some(p) = tree.node(i).parent() {
@@ -327,17 +295,18 @@ fn apply_masked_geometry_cold(rt: &mut RuntimeCore, present_len: usize) {
     }
     tree.local_overrides = overrides;
     for i in span_y {
-        apply_masked_span_y(tree, taffy, present_len, i);
+        apply_masked_span_y(tree, taffy, i);
     }
 }
 
 #[cold]
 #[inline(never)]
 fn relayout_shifted_text_cold(guard: &mut MaskedSnapshotGuard<'_>, present_len: usize, scale: f32, drop_path: Option<&str>, menu_held: Option<usize>) {
-    for i in 0..present_len {
-        if is_masked_snapshot_node(&guard.core.tree, i, drop_path, menu_held) { continue; }
+    let mut slots = crate::runtime::paint::helpers::AllSlots::new(&guard.core.tree);
+    while let Some(i) = slots.next(&guard.core.tree) {
+        if !guard.core.tree.is_present(i) || is_masked_snapshot_node(&guard.core.tree, i, drop_path, menu_held) { continue; }
         let Some((width_sensitive, has_inline)) = guard.core.tree.node(i).text_spec().map(|sp| (sp.wrap || sp.truncate || sp.max_lines > 0, needs_inline_placement(sp))) else { continue; };
-        let (_, _, old_local, old_ins) = guard.saved_geom[i];
+        let Some((_, _, old_local, old_ins)) = guard.saved_geom[i] else { continue };
         let new_geom = guard.core.geom();
         let new_ins = new_geom.inset(guard.core.tree.node(i));
         let old_w = (old_local.w - old_ins[0] - old_ins[2]).max(0.0);
@@ -358,10 +327,13 @@ fn relayout_shifted_text_cold(guard: &mut MaskedSnapshotGuard<'_>, present_len: 
 
 #[cold]
 #[inline(never)]
-fn build_masked_poses_cold(rt: &RuntimeCore, present_len: usize, scale: f32) -> Vec<MaskedNodePose> {
-    let mut acc_off: Vec<[f32; 2]> = Vec::with_capacity(present_len);
-    let mut masked_poses: Vec<MaskedNodePose> = Vec::with_capacity(present_len);
-    for i in 0..present_len {
+fn build_masked_poses_cold(rt: &RuntimeCore, scale: f32) -> Vec<Option<MaskedNodePose>> {
+    let cap = rt.tree.slot_cap();
+    let mut acc_off: Vec<[f32; 2]> = vec![[0.0; 2]; cap];
+    let mut masked_poses: Vec<Option<MaskedNodePose>> = vec![None; cap];
+    let mut slots = crate::runtime::paint::helpers::AllSlots::new(&rt.tree);
+    while let Some(i) = slots.next(&rt.tree) {
+        if !rt.tree.is_present(i) { continue; }
         let n = rt.tree.node(i);
         let parent_off = n.parent().and_then(|p| acc_off.get(p).copied()).unwrap_or([0.0, 0.0]);
         let own_off = rt.scene.get(n.id, prop::OFFSET).map_or([0.0, 0.0], |v| [v.x, v.y]);
@@ -371,14 +343,14 @@ fn build_masked_poses_cold(rt: &RuntimeCore, present_len: usize, scale: f32) -> 
             .filter(|v| v.uses_growth_rows())
             .map_or(0.0, |v| v.scene_before() as f32);
         let off = [parent_off[0] + own_off[0], parent_off[1] + own_off[1] - virtual_before];
-        acc_off.push(off);
+        acc_off[i] = off;
         let (nw, nh) = rt.node_size(n);
         let [ox, oy] = rt.node_origin(i);
         let exact = rune_motion::Rect::new(ox + off[0], oy + off[1], nw, nh);
         let snapped = rune_motion::snap::snap_rect(exact, scale);
         let af = rt.scene.anchor_frac(n.id).unwrap_or(rune_motion::Vec2::new(0.5, 0.5));
         let anchor = rune_motion::Vec2::new(exact.x + af.x * exact.w, exact.y + af.y * exact.h);
-        masked_poses.push(MaskedNodePose { exact, snapped, anchor });
+        masked_poses[i] = Some(MaskedNodePose { exact, snapped, anchor });
     }
     masked_poses
 }
@@ -395,7 +367,8 @@ impl Drop for MaskedSnapshotGuard<'_> {
         let tree = &mut self.core.tree;
         tree.local_overrides = std::mem::take(&mut self.saved_overrides);
         tree.hidden_boxes = std::mem::take(&mut self.saved_hidden);
-        for (i, (geom_flags, origin, _, _)) in self.saved_geom.drain(..).enumerate() {
+        for (i, entry) in self.saved_geom.drain(..).enumerate() {
+            let Some((geom_flags, origin, _, _)) = entry else { continue };
             if let Some(n) = tree.get_node_mut(i) {
                 n.geom_flags = geom_flags;
             }
@@ -453,14 +426,9 @@ impl Drop for MaskedSnapshotGuard<'_> {
 impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
     /// Whether the currently presented tree contains any non-empty unmasked `.secure()` text leaf.
     fn has_unmasked_secure_text(&self) -> bool {
-        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.as_str());
         let menu_held = self.menu_held_input();
-        if self.tree.topo_is_synced() {
-            self.tree.walk_present().any(|i| is_masked_snapshot_node(&self.tree, i, drop_path, menu_held))
-        } else {
-            (0..present_len).any(|i| is_masked_snapshot_node(&self.tree, i, drop_path, menu_held))
-        }
+        self.tree.walk_present_nodes().any(|(i, _)| is_masked_snapshot_node(&self.tree, i, drop_path, menu_held))
     }
 
     /// Recomputes layout on a cloned Taffy engine with every non-empty unmasked `.secure()` leaf
@@ -469,16 +437,17 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn rebuild_masked_snapshot(&mut self) {
-        let present_len = self.commit.memo.present_len.min(self.tree.live_len());
+        let present_len = self.tree.present_count();
+        let Some(root_slot) = self.tree.root_slot() else { return };
         if present_len == 0
-            || self.commit.layout.mounted_node_index(self.tree.node(0).id.0) != Some(0)
+            || self.commit.layout.mounted_node_index(self.tree.node(root_slot).id.0) != Some(root_slot)
         {
             return;
         }
         let mut taffy = self.commit.layout.clone();
         let drop_path = self.edit.text_drag.drop_caret().map(|c| c.path.clone());
         let menu_held = self.menu_held_input();
-        if !prepare_masked_taffy_cold(self, &mut taffy, present_len, drop_path.as_deref(), menu_held) {
+        if !prepare_masked_taffy_cold(self, &mut taffy, drop_path.as_deref(), menu_held) {
             return;
         }
         let scale = self.env.scale;
@@ -498,10 +467,10 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             .map(|rec| rec.diagnostics.iter().filter(|d| d.feature == "text_flight").cloned().collect())
             .unwrap_or_default();
 
-        let mut guard = MaskedSnapshotGuard::enter(self, present_len, taffy);
-        apply_masked_geometry_cold(guard.core, present_len);
+        let mut guard = MaskedSnapshotGuard::enter(self, taffy);
+        apply_masked_geometry_cold(guard.core);
         relayout_shifted_text_cold(&mut guard, present_len, scale, drop_path.as_deref(), menu_held);
-        let masked_poses = build_masked_poses_cold(guard.core, present_len, scale);
+        let masked_poses = build_masked_poses_cold(guard.core, scale);
 
         if let Some(rec) = guard.core.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
             rec.masked_pass = true;

@@ -18,14 +18,15 @@ use types::tree_state::{
 
 
 #[inline]
-fn mark_dirty_to_root(layout: &mut rune_layout::LayoutEngine, tree: &types::TreeState, present_len: usize, leaf: usize) {
+fn mark_dirty_to_root(layout: &mut rune_layout::LayoutEngine, tree: &types::TreeState, leaf: usize) {
     let mut cur = tree.parent_of(leaf);
+    let root = tree.root_slot();
     layout.mark_dirty_and_ancestors(
         tree.node(leaf).taffy,
         std::iter::from_fn(|| {
             let p = cur?;
-            cur = (p != 0).then(|| tree.parent_of(p)).flatten();
-            (p < present_len).then(|| tree.node(p).taffy)
+            cur = (Some(p) != root).then(|| tree.parent_of(p)).flatten();
+            tree.is_present(p).then(|| tree.node(p).taffy)
         }),
     );
 }
@@ -470,9 +471,8 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 let stale = p.waiting() && self.tree.node(i).text_epoch() != self.text.text_epoch();
                 self.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 if stale {
-                    let present_len = self.commit.memo.present_len.min(self.tree.live_len());
-                    if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
-                        mark_dirty_to_root(&mut self.commit.layout, &self.tree, present_len, i);
+                    if self.tree.is_present(i) && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                        mark_dirty_to_root(&mut self.commit.layout, &self.tree, i);
                     }
                     self.commit.relayout = true;
                 }
@@ -493,9 +493,8 @@ impl PaintTextFillCoreExt for RuntimeCore {
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             // Waiting heights are certified exact; if one still shifts on fill, invalidate and relayout.
             if moved {
-                let present_len = self.commit.memo.present_len.min(self.tree.live_len());
-                if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
-                    mark_dirty_to_root(&mut self.commit.layout, &self.tree, present_len, i);
+                if self.tree.is_present(i) && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
+                    mark_dirty_to_root(&mut self.commit.layout, &self.tree, i);
                 }
                 self.commit.relayout = true;
                 self.commit.dirty = true;

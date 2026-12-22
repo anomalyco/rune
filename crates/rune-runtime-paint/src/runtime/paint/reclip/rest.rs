@@ -187,6 +187,7 @@ impl PaintKeep {
         shrink_live_vec(&mut self.cur_topo, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_topo, recs_live, 0, idle_rest);
         self.prev_topo_gen = None;
+        self.prev_dense_preorder = false;
         self.prev_root_slot = None;
         shrink_twin_clear(&mut self.scan_flags, live_nodes, 64, idle_rest);
         for v in [&mut self.old, &mut self.subtree_len] {
@@ -221,7 +222,7 @@ impl PaintKeep {
         self.prev_nodes_gen = None;
         self.old_identity_len = None;
         self.end_nodes_gen = None;
-        self.end_present_len = 0;
+        self.end_present_count = 0;
         self.pending_direct_fill = None;
         if idle_rest {
             self.direct_fill_slots.clear();

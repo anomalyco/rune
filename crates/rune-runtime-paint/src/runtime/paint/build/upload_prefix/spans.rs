@@ -77,7 +77,7 @@ impl CertifiedUploadRanges {
 #[derive(Clone, Copy)]
 struct WalkFrame {
     node: usize,
-    parent_end: usize,
+    parent: Option<usize>,
     parent_old: u32,
     in_layer_depth: usize,
     layer_end_limit: usize,
@@ -442,14 +442,14 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
 
         let mut stack = [WalkFrame {
             node: 0,
-            parent_end: 0,
+            parent: None,
             parent_old: NONE,
             in_layer_depth: 0,
             layer_end_limit: 0,
         }; MAX_SPAN_WALK_DEPTH];
         stack[0] = WalkFrame {
             node: root_first,
-            parent_end: n,
+            parent: None,
             parent_old: NONE,
             in_layer_depth: 0,
             layer_end_limit: win_end,
@@ -466,14 +466,13 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
             let frame = stack[depth - 1];
             let i = frame.node;
             let now = k.recs[i];
-            let end = now.end_from(i);
-            if let Some(next_sib) = self.next_paint_sibling(tree_order, i, end, frame.parent_end) {
+            if let Some(next_sib) = self.next_paint_sibling(tree_order, i, frame.parent, n) {
                 stack[depth - 1].node = next_sib;
             } else {
                 depth -= 1;
             }
 
-            if end <= i || end > n {
+            if now.subtree_len == 0 || (now.subtree_len as usize) > n {
                 flush_open_span(&mut open, &mut best, &mut best_len);
                 continue;
             }
@@ -551,7 +550,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                             .min((was.inst_end(&k.prev_rec_extras) as usize).saturating_sub(opened_layers));
                         stack[depth] = WalkFrame {
                             node: first_child,
-                            parent_end: end,
+                            parent: Some(i),
                             parent_old: o_raw,
                             in_layer_depth: frame.in_layer_depth + opened_layers,
                             layer_end_limit: child_end_limit,
@@ -611,7 +610,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                     }
                     stack[depth] = WalkFrame {
                         node: first_child,
-                        parent_end: end,
+                        parent: Some(i),
                         parent_old: o_raw,
                         in_layer_depth: frame.in_layer_depth,
                         layer_end_limit: frame.layer_end_limit,

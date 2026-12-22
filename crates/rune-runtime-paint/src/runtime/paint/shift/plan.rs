@@ -4,7 +4,7 @@ use crate::runtime::paint::PaintSlotExt;
 
 use super::{
     HAS_ATLAS_GLYPH, HAS_CLIPPED_SHADOW, HAS_OUTLINE_GLYPH, HAS_SUB_HALF_PX, HAS_UNBOXED_SHAPE,
-    Inh, InhCold, PaintKeep, RuntimeCore, ShiftPlan, ShiftRec, contain, cycle, f32_same, f64_same,
+    Inh, InhCold, PaintKeep, RuntimeCore, ShiftPlan, ShiftRec, contain, f32_same, f64_same,
     grid, inh, is_pow2_scale, pixel_snap,
 };
 
@@ -47,8 +47,8 @@ pub(super) fn touches_scroll_hold(rt: &RuntimeCore, k: &PaintKeep, i: usize) -> 
 }
 
 #[inline(always)]
-pub(super) fn stepped_origin_delta(k: &PaintKeep, i: usize, old_cold: &InhCold, pcold: &InhCold, s: f32) -> Option<(f64, f32, i64)> {
-    match k.stepped_origin_for(i) {
+pub(super) fn stepped_origin_delta(k: &PaintKeep, tree: &crate::runtime::types::TreeState, i: usize, old_cold: &InhCold, pcold: &InhCold, s: f32) -> Option<(f64, f32, i64)> {
+    match k.stepped_origin_for(tree, i) {
         Some(delta) if delta.is_finite() => {
             let (rebase_y, delta_px) = (delta as f32, delta * f64::from(s));
             if f64::from(rebase_y) != delta
@@ -181,13 +181,6 @@ pub(super) fn visible_rigid_shift_ok(
 fn rigid_corr_quantized_pair(c: [f32; 2]) -> bool {
     c[0].is_finite() && c[1].is_finite() && c[0].abs() <= 1.0 && c[1].abs() <= 1.0
         && pixel_snap::quantize_px(c[0]) == c[0] && pixel_snap::quantize_px(c[1]) == c[1]
-}
-
-/// True when any previous-frame `DotCycle` lies inside `start..end` (linear scan preserves parity
-/// under `layer_paint_order` reordering).
-#[inline(always)]
-pub(super) fn prev_dot_cycles_in_range(dots: &[cycle::dot_cycle::KeptDotCycle], start: usize, end: usize) -> bool {
-    dots.iter().any(|kd| kd.node >= start && kd.node < end)
 }
 
 #[inline]

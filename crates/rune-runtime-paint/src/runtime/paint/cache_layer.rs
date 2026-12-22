@@ -204,7 +204,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
         default_ring: Option<usize>,
     ) -> u64 {
-        let (s, n_nodes) = (self.env.scale, self.tree.live_len());
+        let (s, n_nodes) = (self.env.scale, self.tree.slot_cap());
         let mut paint_state_hash = 0u64;
         if self.tree.has_cache {
             let mut h = rune_motion::Fx::default();

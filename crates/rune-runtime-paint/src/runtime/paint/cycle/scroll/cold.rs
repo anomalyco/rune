@@ -58,7 +58,7 @@ pub(super) fn capture_painted_base(
     b.v_inh = v_inh;
     b.drawn.clear(); b.drawn.extend(rt.paint.drawn[v + 1..end].iter().map(|d| [d[0], d[1]]));
     b.inh.clear(); b.inh.extend(rt.paint.inh_scratch[v + 1..end].iter().map(|h| [h.dx, h.dy, h.rigid[0], h.rigid[1]]));
-    if rt.tree.has_sticky && rt.scroll.sticky_frame.len() == rt.tree.live_len() {
+    if rt.tree.has_sticky && rt.scroll.sticky_frame.len() == rt.tree.slot_cap() {
         if b.sticky_frame.retained_bytes() == 0 { b.sticky_frame = rt.scroll.sticky_frame.slice_clone(v + 1..end); }
         else { b.sticky_frame.prepare_reusing_ancestors(end - (v + 1), None); b.sticky_frame.copy_range_from(0, v + 1, end - (v + 1), &rt.scroll.sticky_frame); }
     } else { b.sticky_frame.clear(); }
@@ -218,10 +218,10 @@ pub(super) fn apply_scroll_slow(rt: &mut RuntimeCore, sl: &SlowSlot<'_>, step: &
     if has_inner || has_layer { rt.paint.inh_clips.truncate(base_clips_len); }
     if has_round || has_hover { rt.paint.inh_cold.truncate(base_cold_len); }
     if sl.update_sticky_frame && sl.base.is_some() { rt.scroll.sticky_frame.truncate_frames(base_sticky_len); }
-    let mut layer_end = 0usize;
+    let mut layer_root: Option<usize> = None;
     for (d, j) in (sl.node + 1..sl.end).enumerate() {
-        if has_layer && (rt.paint.keep.or_init().shift[j].flags & SELF_LAYER) != 0 {
-            layer_end = layer_end.max(rt.paint.keep.or_init().recs[j].end_from(j));
+        if has_layer && (rt.paint.keep.or_init().shift[j].flags & SELF_LAYER) != 0 && layer_root.is_none_or(|lr| !rt.tree.contains_descendant(lr, j)) {
+            layer_root = Some(j);
         }
         let mut h = rt.paint.inh_scratch[j];
         let old_d = rt.paint.drawn[j];
@@ -241,7 +241,7 @@ pub(super) fn apply_scroll_slow(rt: &mut RuntimeCore, sl: &SlowSlot<'_>, step: &
             orig.clip_id = sl.base_clip_ids[d];
             let (mut c, mut pc) = rt.paint.inh_clips_of(&orig);
             shift::layers::shift_clip_against_outer(&mut c, sl.vp_clip, step.total_step_x, step.total_step_y);
-            if j < layer_end { shift::layers::shift_open_clip(&mut pc, step.total_step_x, step.total_step_y); }
+            if layer_root.is_some_and(|lr| rt.tree.contains_descendant(lr, j)) { shift::layers::shift_open_clip(&mut pc, step.total_step_x, step.total_step_y); }
             else { shift::layers::shift_clip_against_outer(&mut pc, sl.vp_pclip, step.total_step_x, step.total_step_y); }
             let parent_cid = rt.tree.node(j).parent().map_or(inh::CLIP_DEFAULT, |p| rt.paint.inh_scratch[p].clip_id);
             rt.paint.set_inh_clips(&mut h, parent_cid, c, pc);

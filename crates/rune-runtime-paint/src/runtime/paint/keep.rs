@@ -224,7 +224,9 @@ impl PaintRec {
     prev_topo_gen: Option<u64>,
     cur_root_slot: Option<u32>,
     prev_root_slot: Option<u32>,
-    end_present_len: usize,
+    pub(super) cur_dense_preorder: bool,
+    pub(super) prev_dense_preorder: bool,
+    end_present_count: usize,
     /// Bitpacked per-node scan flags (`SCAN_MOVED`, `SCAN_CLEAN`, `SCAN_FITS`, `SCAN_RANGED`,
     /// `SCAN_KEEP`, `SCAN_LIFTED_EXCL`) replacing 6 separate `Vec<bool>` buffers.
     #[doc(hidden)] pub scan_flags: Vec<u8>,
@@ -244,8 +246,8 @@ impl PaintRec {
     cur_virtual_origins: Vec<(NodeId, f64)>,
     prev_virtual_origins: Vec<(NodeId, f64)>,
     /// Virtual lists whose `scene_origin()` stepped by an exact nonzero multiple of `SCENE_ORIGIN_SPAN`:
-    /// `(list_idx, list_end, delta_origin)`.
-    stepped_virtual_origins: Vec<(u32, u32, f64)>,
+    /// `(list_idx, delta_origin)`.
+    stepped_virtual_origins: Vec<(u32, f64)>,
     /// Per-node `Scene` presented-rect & state stamps recorded only when growth-row virtual lists exist.
     cur_scene_stamps: Vec<buffers::SceneStamp>,
     prev_scene_stamps: Vec<buffers::SceneStamp>,
@@ -439,16 +441,16 @@ impl PaintKeepCoreExt for RuntimeCore {
         if was_off_once || key.is_none() || (prev_key.is_some() && prev_key != key) { k.bank.clear(); }
         k.on = key.is_some() && key == prev_key && !second && retry_stamp_ok && !was_off_once && prev_hits_ok;
         (k.key, k.vp) = (key, vp);
-        let n = self.tree.live_len();
+        let (n, live_n) = (self.tree.slot_cap(), self.tree.live_len());
         #[cfg(debug_assertions)] cold::reset_verify(k, n);
         if retry_pass && k.recording && k.on && k.scan_flags.len() == n && k.own_at.len() == n && k.subtree_len.len() == n && k.old.len() == n { self.keep_finish_retry_begin(evicted_pages); return; }
         if !k.recording {
-            cold::reset_unrecorded_begin(k, cold::UnrecordedCtx { n, has_flights: flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, was_off_once, cur_focus, cur_focus_flags, cur_default_ring, cur_links });
+            cold::reset_unrecorded_begin(k, cold::UnrecordedCtx { n: live_n, has_flights: flying || !self.motion.flights().is_empty(), prev_key, key, retry_stamp_ok, was_off_once, cur_focus, cur_focus_flags, cur_default_ring, cur_links });
             return;
         }
         #[cfg(any(test, feature = "test-helpers"))] debug_assert!(k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)), "paint keep: uninitialized PaintRec survived previous recorded paint");
         let layer_order_gen = self.paint.layer_order_gen;
-        if tree_order { cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, n); }
+        if tree_order { cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n); }
         else if k.deferred_recs_stamp.is_some() { cold::prepare_deferred_recs(k, None, 0, 0); }
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let (prev_paint_epoch, prev_layer_order_gen) = (k.prev_paint_epoch, k.cur_layer_order_gen);
@@ -497,7 +499,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         self.prepare_virtual_origins(n);
         if !self.paint.keep.or_init().on {
             let has_flights = flying || !self.motion.flights().is_empty();
-            cold::finish_begin_off(self, cold::BeginOffCtx { n, has_flights, prev_key, key, retry_stamp_ok, was_off_once, has_sticky, prev_has_sticky, has_lifted, layer_order_gen, cur_epoch, text_fill_gen, cur_focus_flags, cur_default_ring, cur_links });
+            cold::finish_begin_off(self, cold::BeginOffCtx { n, live_n, has_flights, prev_key, key, retry_stamp_ok, was_off_once, has_sticky, prev_has_sticky, has_lifted, layer_order_gen, cur_epoch, text_fill_gen, cur_focus_flags, cur_default_ring, cur_links });
             return;
         }
         let k = self.paint.keep.or_insert();
@@ -509,7 +511,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         k.cur_bank_stamps.clear();
         if k.swapped_from_bank {
             // `k.moved` tracks deltas against the outgoing frame, not the swapped-in banked frame.
-            cold::verify_bank_stamps(self, n);
+            cold::verify_bank_stamps(self, live_n);
         } else {
             for id in &k.moved {
                 if let Some(i) = self.tree.slot_of_id(*id) && i < n { k.scan_flags[i] |= SCAN_MOVED; }
@@ -517,9 +519,10 @@ impl PaintKeepCoreExt for RuntimeCore {
             self.reconcile_virtual_origin_steps(n, same_topo);
         }
         let k = self.paint.keep.or_insert();
-        let present_len = self.tree.present_count();
-        let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.subtree_len.len() == n && k.end_present_len == present_len;
-        if !reuse_end { topo::compute_subtree_lens(&self.tree, &mut k.subtree_len); k.end_present_len = present_len; }
+        let present_count = self.tree.present_count();
+        let reuse_end = same_topo && k.end_nodes_gen.is_some() && k.end_nodes_gen == k.prev_nodes_gen && k.subtree_len.len() == n && k.end_present_count == present_count;
+        if reuse_end { k.cur_dense_preorder = k.prev_dense_preorder; }
+        else { k.cur_dense_preorder = topo::compute_subtree_lens(&self.tree, &mut k.subtree_len); k.end_present_count = present_count; }
         buffers::resize_no_zerofill(&mut k.own_at, n, 0);
         let scan_ctx = scan::prepare_scan_ctx(self);
         let has_cache = self.tree.has_cache;
@@ -535,7 +538,8 @@ impl PaintKeepCoreExt for RuntimeCore {
         let exiting_limit = prev_exiting_start.min(scan_ctx.exiting_start);
         let fast_clean_own = (same_topo
             && reuse_end
-            && (clean_spans_ok || (non_commit_clean && n > 0))
+            && self.paint.keep.or_init().both_dense_preorder()
+            && (clean_spans_ok || (non_commit_clean && live_n > 0))
             && evicted_pages == 0
             && !logging()
             && !scan_ctx.any_per_node_dynamic

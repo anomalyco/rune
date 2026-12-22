@@ -129,15 +129,18 @@ fn decode_opacity_op(op: LatchOp) -> f32 {
 
 /// Invalidates `PaintKeep` reuse records for `node..end` and every ancestor of `node` so the next
 /// ordinary frame never copies instances mutated in place by `loop_step`.
+#[inline] fn invalidate_keep_ancestors(tree: &crate::runtime::types::TreeState, recs: &mut [PaintRec], node: usize) {
+    let mut cur = tree.parent_of(node); while let Some(p) = cur { if let Some(rec) = recs.get_mut(p) { rec.set_keep(false); } cur = tree.node(p).parent(); }
+}
+#[doc(hidden)] pub fn invalidate_keep_subtree(tree: &crate::runtime::types::TreeState, recs: &mut [PaintRec], node: usize) {
+    let mut sub = crate::runtime::paint::helpers::SameBandSubtree::new(tree, node);
+    while let Some(j) = sub.next(tree) { if let Some(rec) = recs.get_mut(j) { rec.set_keep(false); } }
+    invalidate_keep_ancestors(tree, recs, node);
+}
 #[doc(hidden)] pub fn invalidate_keep_chain(tree: &crate::runtime::types::TreeState, recs: &mut [PaintRec], node: usize, end: usize) {
-    if let Some(slice) = recs.get_mut(node..end) {
-        for rec in slice { rec.set_keep(false); }
-    }
-    let mut cur = tree.parent_of(node);
-    while let Some(p) = cur {
-        if let Some(rec) = recs.get_mut(p) { rec.set_keep(false); }
-        cur = tree.node(p).parent();
-    }
+    if tree.topo_is_synced() && end > node + 1 { invalidate_keep_subtree(tree, recs, node); return; }
+    if let Some(slice) = recs.get_mut(node..end) { for rec in slice { rec.set_keep(false); } }
+    invalidate_keep_ancestors(tree, recs, node);
 }
 
 impl OpacityTrackSlot {
@@ -281,7 +284,8 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
         if ot.disqualified || now_counts != ot.counts { return; }
         let mut has_rewind_target = tree.node(ot.node).key.is_some() || tree.node(ot.node).trace_name.is_some();
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
-        for j in (ot.node + 1)..ot.end.min(tree.live_len()) { let m = tree.node(j);
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, ot.node);
+        while let Some(j) = sub.next(tree) { let m = tree.node(j);
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
                 || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
                 || self.is_lifted_anchor(j) || node_blocks_cycle(m)

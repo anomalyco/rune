@@ -272,7 +272,7 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
 
 /// Folds closed child `r`'s shift metadata into its parent `p`.
 #[inline(always)]
-pub(in crate::runtime::paint) fn fold_into_parent_in(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
+#[doc(hidden)] pub fn fold_into_parent_in(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
     debug_assert_ne!(r, p);
     let parent_node = tree.node(p);
     let mut acc = shift[p];
@@ -368,12 +368,12 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     let s = rt.env.scale;
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, r.end_from(o), oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
+    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, o.saturating_add(r.subtree_len as usize), oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
     if rigid_glide_changed {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
         if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
             || (!is_offscreen
-                && (plan_helpers::prev_dot_cycles_in_range(&k.prev_dot_cycles, o, r.end_from(o))
+                && (k.has_prev_dot_cycle_in_subtree(o)
                     || !rigid_corr_transition_safe(pcold, old_cold, old_entering_cold)))
         {
             return None;
@@ -386,7 +386,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     {
         return None;
     }
-    let (delta_origin, origin_rebase_y, snap_shift_int_delta) = plan_helpers::stepped_origin_delta(k, i, old_cold, pcold, s)?;
+    let (delta_origin, origin_rebase_y, snap_shift_int_delta) = plan_helpers::stepped_origin_delta(k, &rt.tree, i, old_cold, pcold, s)?;
     let raw_scroll_err = pcold.scroll_dy_err != 0.0
         || pcold.scroll_rigid_err != 0.0
         || pcold.snap_phase_err != 0.0

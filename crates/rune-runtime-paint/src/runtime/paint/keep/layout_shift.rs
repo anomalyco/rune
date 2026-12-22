@@ -294,7 +294,7 @@ fn plan_layout_shift(
             if depth == 0 { return None; }
             let t = stack[depth - 1]; (t.1, t.2, t.3, t.4, t.5, t.6, t.7)
         };
-        let p = if d == 0 { p0 } else { origins.get(&rt.scene, j, n.id, n.parent(), j + 1 < end && rt.tree.node(j + 1).parent() == Some(j))? };
+        let p = if d == 0 { p0 } else { origins.get(&rt.scene, j, n.id, n.parent(), crate::runtime::paint::helpers::tree_has_child(&rt.tree, j))? };
         let row_h = rt.paint.row_h_at(j);
         if (row_h >= 0.0 && (row_h.to_bits() != p.rect.h.to_bits() || rt.paint.row_mask_at(j) >= 0.0 || (ddy != 0.0 && rt.paint.row_after_phase_pt_at(j) != 0.0)))
             || p.phase != rune_motion::Phase::Present || p.blur != 0.0 || p.transform.rotate != 0.0 || p.transform.scale.x != 1.0 || (ddy != 0.0 && p.transform.scale.y != 1.0) || !p.mask.is_none()
@@ -357,7 +357,7 @@ fn plan_layout_shift(
                     }
                 }
             } else if rt.paint.pixel_snap.or_init().node_gliding(n.id) || out_sp.is_some() { return None; }
-            if j + 1 < end && rt.tree.node(j + 1).parent() == Some(j) {
+            if crate::runtime::paint::helpers::tree_has_child(&rt.tree, j) {
                 if depth >= MAX_STACK_DEPTH { return None; }
                 let child_old_rx = pixel_snap::quantize_px(old_h.rigid[0] * s);
                 let child_cur_rx = if node_shift_contain_x { pixel_snap::quantize_px(shift::shift_offset(old_h.rigid[0], ddx, s, pow2) * s) } else { child_old_rx };
@@ -451,7 +451,7 @@ fn plan_layout_shift(
         return;
     }
     if !(rt.paint.keep.or_init().verify_span.0..rt.paint.keep.or_init().verify_span.1).contains(&i) {
-        let (n, k) = (rt.tree.live_len(), rt.paint.keep.or_insert());
+        let (n, k) = (rt.tree.slot_cap(), rt.paint.keep.or_insert());
         if k.verify_layout_shift.len() != n { k.verify_layout_shift.resize(n, None); }
         #[cfg(any(test, feature = "test-helpers"))] let had_slack = plan.slack_text.is_some();
         (k.verify[i], k.verify_layout_shift[i], k.verify_span) = (o as u32, Some(plan), (i, end));
@@ -468,7 +468,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
         pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize,
     ) -> Option<Option<usize>> {
-        let (o, end) = { let k = self.paint.keep.or_init(); (k.old[i] as usize, i + k.subtree_len[i] as usize) };
+        let (o, end) = { let k = self.paint.keep.or_init(); let len = k.subtree_len[i] as usize; if !k.subtrees_dense_preorder(len) { return None; } (k.old[i] as usize, i + len) };
         let plan = plan_layout_shift(self, i, o, end, pinh, pinh_clips, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)), inh, inh_base)?;
         let r_imgs = { let k = self.paint.keep.or_init(); k.prev[o].images(&k.prev_rec_extras) };
         let (needs_images, imgs) = (r_imgs[1] > r_imgs[0] && plan.sp.mode == shift::ShiftMode::Visible, r_imgs[0] as usize..r_imgs[1] as usize);
@@ -494,7 +494,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         self.paint.copy_kept_seen(i, o, len);
         self.paint.keep.or_insert().invalidate_scene_stamps(i, len);
         let (has_clip, has_layer, has_hover, has_sticky, has_self_contain) = ((sp.flags & shift::INNER_CLIP) != 0, (sp.flags & shift::HAS_LAYER) != 0, (sp.flags & shift::INNER_HOVER) != 0, self.tree.has_sticky, (sp.contain & shift::contain::CONTAIN_SELF) != 0);
-        let (shift_round, rigid_x, n_nodes) = ((sp.flags & shift::INNER_ROUND) != 0 && sp.mode == shift::ShiftMode::Visible, pixel_snap::quantize_px(plan.entering_rigid_x * s), self.tree.live_len());
+        let (shift_round, rigid_x, n_nodes) = ((sp.flags & shift::INNER_ROUND) != 0 && sp.mode == shift::ShiftMode::Visible, pixel_snap::quantize_px(plan.entering_rigid_x * s), self.tree.slot_cap());
         let root_self_origin = self.tree.node(i).parent().and_then(|pr| self.paint.self_origin_delta.get(pr).copied()).map_or([0.0; 2], |(r, _)| r);
         let k = self.paint.keep.or_init();
         let has_mods = !k.inh_mods.is_empty();
@@ -552,7 +552,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             }
             self.paint.inh_scratch[idx] = h;
             if has_sticky { self.scroll.sticky_frame.copy_shifted_one(idx, old_idx, &k.sticky_frame, sp.ddx, sp.ddy, &mut last_sticky); }
-            if idx + 1 < end && self.tree.node(idx + 1).parent() == Some(idx) { stack[depth] = (idx, new_sp, steps, cur_self_origin); depth += 1; }
+            if crate::runtime::paint::helpers::tree_has_child(&self.tree, idx) { stack[depth] = (idx, new_sp, steps, cur_self_origin); depth += 1; }
         }
         if sp.mode == shift::ShiftMode::Visible && !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0 { recompute_non_pow2_hits_cold(self, i, sp.outer_clip, bases, s); }
         let (root_parent, k) = (self.tree.parent_of(i).map_or(NONE, |pr| pr as u32), self.paint.keep.or_insert());

@@ -68,14 +68,14 @@ fn no_mounted_element(key: &str) -> String {
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
 fn mark_subtree(tree: &crate::runtime::types::TreeState, root_idx: usize) -> (Vec<u8>, usize) {
-    let n = tree.live_len();
+    let n = tree.slot_cap();
     // 0 = unknown, 1 = outside, 2 = inside
     let mut state = vec![0u8; n];
     state[root_idx] = 2;
     let mut inside_count = 1usize;
     let mut stack = Vec::new();
     for i in 0..n {
-        if state[i] != 0 {
+        if state[i] != 0 || !tree.is_alive(i) {
             continue;
         }
         stack.clear();
@@ -140,7 +140,7 @@ pub(super) fn collect_subtree_order_tree(
     layer_paint_order: &[u32],
     root_idx: usize,
 ) -> Vec<usize> {
-    if !tree.topo_is_synced() || root_idx >= tree.live_len() {
+    if !tree.topo_is_synced() || !tree.is_alive(root_idx) {
         return collect_subtree_order(tree, layer_paint_order, root_idx);
     }
     let mut order = if layer_paint_order.is_empty() {
@@ -164,7 +164,7 @@ pub(super) fn collect_subtree_order_tree(
             tree.walk_preorder(root_idx).collect()
         }
     } else {
-        let mut in_subtree = vec![false; tree.live_len()];
+        let mut in_subtree = vec![false; tree.slot_cap()];
         let mut inside_count = 0usize;
         for i in tree.walk_preorder(root_idx) {
             in_subtree[i] = true;

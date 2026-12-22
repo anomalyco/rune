@@ -168,7 +168,7 @@ impl SpatialEntry {
     #[doc(hidden)] pub base_exact_span_px: [f32; 2], #[doc(hidden)] pub delta_px: [f32; 2], #[doc(hidden)] pub cap_thin: bool,
     #[doc(hidden)] pub visual: PresentedVisualBits, #[doc(hidden)] pub transform: [u32; 5],
     #[doc(hidden)] pub tracks_fp: (u32, u64),
-    #[doc(hidden)] pub children_start: u32, #[doc(hidden)] pub children_len: u32, #[doc(hidden)] pub subtree_end: usize,
+    #[doc(hidden)] pub children_start: u32, #[doc(hidden)] pub children_len: u32,
 }
 
 /// Baseline geometry and visuals for one descendant inside a `SpatialKind::LiveRect` scope.
@@ -392,6 +392,12 @@ impl SpatialTree {
         if copy_len > 0 { self.cur_node_sid[i..i + copy_len].copy_from_slice(&self.prev_node_sid[o..o + copy_len]); }
         if copy_len < len { self.cur_node_sid[i + copy_len..end].fill(0); }
         if !self.prev_fade_iso_rects.is_empty() { let s = self.cur_sid(); fade::copy_kept_iso_rects(&self.prev_fade_iso_rects, &mut self.fade_iso_rects, i, o, len, s); }
+    }
+    #[inline] #[doc(hidden)] pub fn copy_kept_node_sid_one(&mut self, i: usize, o: usize, slot_cap: usize) {
+        if !self.prev_had_spatial && self.cur_node_sid.is_empty() { return; }
+        if self.cur_node_sid.len() < slot_cap { self.cur_node_sid.resize(slot_cap, 0); }
+        if let Some(slot) = self.cur_node_sid.get_mut(i) { *slot = self.prev_node_sid.get(o).copied().unwrap_or(0); }
+        if !self.prev_fade_iso_rects.is_empty() { let s = self.cur_sid(); fade::copy_kept_iso_rects(&self.prev_fade_iso_rects, &mut self.fade_iso_rects, i, o, 1, s); }
     }
 
     /// Whether `PaintKeep` may reuse old node `o` at `node_idx` under the current spatial scope

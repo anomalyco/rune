@@ -115,7 +115,11 @@ impl Slide {
     /// Whether `id` is any node in this slide's subtree (`window..end`).
     #[inline]
     #[doc(hidden)] pub fn owns_subtree_id(&self, tree: &types::TreeState, id: NodeId) -> bool {
-        self.end <= tree.live_len() && (self.window..self.end).any(|j| tree.node(j).id == id)
+        if tree.topo_is_synced() {
+            tree.slot_of_id(id).is_some_and(|j| tree.is_present(self.window) == tree.is_present(j) && tree.contains_descendant(self.window, j))
+        } else {
+            self.end <= tree.slot_cap() && (self.window..self.end).any(|j| tree.is_alive(j) && tree.node(j).id == id)
+        }
     }
 
     /// Stationary outer clip `[x0, y0, x1, y1]` when this slide is a `SlideKind::Counter`.
@@ -152,7 +156,8 @@ impl Slide {
                 }
             }
             SlideKind::Marquee { .. } => {
-                for j in self.window..self.end.min(tree.live_len()) {
+                let mut sub = helpers::SameBandSubtree::new(tree, self.window);
+                while let Some(j) = sub.next(tree) {
                     let n = tree.node(j);
                     if n.key.is_some() || n.trace_name.is_some() {
                         out.push(j);
@@ -331,7 +336,15 @@ impl PaintStateSlideExt for paint_state::PaintState {
     fn slide_counter_parent(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> Option<usize> {
         let p = nodes.get(i).and_then(Node::parent)?;
         if motion.loops_is_empty() || p + 1 != i || !sideways(nodes[i].looping.as_deref()) || !sideways(nodes[p].looping.as_deref()) || nodes[p].vis.clip.is_none() || !motion.has_loop(nodes[p].id) || !motion.has_loop(nodes[i].id) { return None; }
-        let end = |r: usize| (r + 1..nodes.len()).find(|&j| nodes[j].parent().is_none_or(|a| a < r)).unwrap_or(nodes.len());
+        let is_desc = |anc: usize, mut cur: usize| {
+            for _ in 0..nodes.len() {
+                let Some(pr) = nodes.get(cur).and_then(Node::parent) else { return false };
+                if pr == anc { return true; } else if pr == cur { return false; }
+                cur = pr;
+            }
+            false
+        };
+        let end = |r: usize| (r + 1..nodes.len()).find(|&j| !is_desc(r, j)).unwrap_or(nodes.len());
         (end(i) == end(p)).then_some(p)
     }
 
@@ -499,33 +512,33 @@ impl PaintStateSlideExt for paint_state::PaintState {
         if c.opened != (i, instances_len) { return Err("a slide that draws itself"); }
         let n = tree.node(i);
         if n.vis.cold.get().is_some_and(|vc| vc.clip_fade_while_moving) { return Err("a slide with motion-gated fade"); }
-        let end = subtree_end(tree, i);
         let Some(f) = n.vis.clip else { return Err("a slide that doesn't clip") };
         let Some(counter) = helpers::tree_sole_child(tree, i).filter(|&c| {
-            c < end && subtree_end(tree, c) == end && slides(tree.node(c).looping.as_deref()) && motion.has_loop(tree.node(c).id)
+            slides(tree.node(c).looping.as_deref()) && motion.has_loop(tree.node(c).id)
         }) else { return Err("a slide whose child doesn't slide back") };
         if !sideways(n.looping.as_deref()) || !sideways(tree.node(counter).looping.as_deref()) { return Err("a slide up or down"); }
         if n.scroll.is_some() || self.row_h_at(i) >= 0.0 || self.row_mask_at(i) >= 0.0 { return Err("a slide that scrolls or folds"); }
         let parent = n.parent().map_or(root_inh, |p| self.inh_scratch[p]);
         let pcold = self.inh_cold_of(&parent);
         if parent.in_cache() || parent.skip_paint() || self.inh_mod_of(&parent).turn != 0 || pcold.rounded.is_some() || pcold.blur != 0.0 { return Err("a slide in a layer"); }
-        let plain = (i..end).all(|j| {
+        let (mut end, mut sub) = (i, helpers::SameBandSubtree::new(tree, i));
+        let mut still = true;
+        while let Some(j) = sub.next(tree) {
+            if j != end { return Err("a slide on a non-contiguous subtree"); }
+            end = end.saturating_add(1);
             let m = tree.node(j);
-            m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()
+            let plain = m.handlers.get().is_none() && m.focus.get().is_none() && !m.vis_flags.hit() && m.input.is_none() && m.sticky.is_none()
                 && !m.collapsing() && m.elided.is_none()
                 && m.vis.effect.is_none() && m.material.is_none() && m.native_view.is_none() && m.help.is_none()
                 && m.text_spec().is_none_or(|t| !t.selectable && !t.truncate && !t.truncate_fade
                     && t.cold.helps.is_empty() && t.cold.live.is_none() && t.cold.middle_truncate.is_none() && t.cold.middle_truncate_options.is_none()
                     && t.cold.pills.is_empty() && t.cold.inline_boxes.is_empty() && t.cold.line_widgets.is_empty())
-                && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise()
-        });
-        if !plain { return Err("a slide over input"); }
-        let still = (i..end).all(|j| {
-            let m = tree.node(j);
-            scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
+                && m.above.is_none() && m.matched.is_none() && !m.vis_flags.raise();
+            if !plain { return Err("a slide over input"); }
+            still &= scene.presented(m.id).is_some_and(|p| p.blur == 0.0 && p.mask.is_none() && p.transform.rotate == 0.0) && !m.vis.has_affine() && !has_presented_3d(scene, m)
                 && m.vis.clip_radius.is_none() && m.vis.clip_corners.is_none()
-                && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())))
-        });
+                && (j == i || (m.vis.clip.is_none() && m.scroll.is_none() && (j == counter || m.looping.is_none())));
+        }
         if !still { return Err("a slide over clips or motion"); }
         if !shows([r[0], r[1], r[2].max(r[0]), r[3].max(r[1])], clip, vp) { return Err("a slide out of sight"); }
         Ok((counter, end, f))
@@ -700,8 +713,8 @@ impl PaintStateSlideExt for paint_state::PaintState {
         let drawn = &mut self.drawn;
         let inh_scratch = &self.inh_scratch;
         let seen = &self.seen;
-        let has_drawn = drawn.len() == tree.live_len();
-        let has_inh = inh_scratch.len() == tree.live_len();
+        let has_drawn = drawn.len() == tree.slot_cap();
+        let has_inh = inh_scratch.len() == tree.slot_cap();
         let mut drawn_changed = false;
         let c = &mut keep.cycles;
         for (sl, &pose) in c.slides.iter_mut().zip(&c.slide_poses) {

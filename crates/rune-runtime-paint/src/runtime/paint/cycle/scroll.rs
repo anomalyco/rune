@@ -101,7 +101,8 @@ impl ScrollSlot {
         if !self.has_rewind_target {
             return;
         }
-        for j in (self.node + 1)..self.end.min(tree.live_len()) {
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(tree, self.node);
+        while let Some(j) = sub.next(tree) {
             let n = tree.node(j);
             if n.key.is_some() || n.trace_name.is_some() {
                 out.push(j);
@@ -266,7 +267,8 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     /// Records rigid-scroll slots for active scroll viewports right after `keep_end`.
     fn record_scroll_slots(&mut self, vp: [f32; 4]) {
-        if !self.paint.keep.or_init().recording || self.reduced_motion
+        let k_ok = { let k = self.paint.keep.or_init(); k.recording && k.cur_dense_preorder };
+        if !k_ok || self.reduced_motion
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.scroll.scrolls.is_empty() || !self.scroll.requests.is_empty()
         {
@@ -305,8 +307,8 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let end = k.recs[v].end_from(v);
-            if end <= v + 1 || end > self.tree.live_len() { continue; }
+            let end = v.saturating_add(k.recs[v].subtree_len as usize);
+            if end <= v + 1 || end > self.tree.slot_cap() { continue; }
             if self.tree.has_above {
                 let deps = above_deps.get_or_insert_with(|| { let mut d = self.collect_above_dep_targets(); rune_core::sort::sort_usize(&mut d); d });
                 if sorted_has_in_range(deps, v, end) { continue; }
@@ -366,7 +368,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     break;
                 }
                 ie = cr_inst[1];
-                c = cr.end_from(c);
+                c = c.saturating_add(cr.subtree_len as usize);
             }
             if !contiguous || c != end { continue; }
             let vis_clip = vinh_paint_clip;
@@ -621,7 +623,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 }
             }
             if step.ddx != 0.0 || step.ddy != 0.0 {
-                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.live_len();
+                let update_sticky_frame = self.tree.has_sticky && self.scroll.sticky_frame.len() == self.tree.slot_cap();
                 if base.is_none() && (flags & (INNER_CLIP | HAS_LAYER | INNER_ROUND | INNER_HOVER)) == 0 && !update_sticky_frame {
                     let pow2 = is_pow2_scale(s);
                     shift_hit_rects(self, &ranges, step.ddx, step.ddy);

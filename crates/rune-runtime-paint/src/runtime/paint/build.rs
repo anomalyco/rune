@@ -61,13 +61,20 @@ impl PaintBuildCoreExt for RuntimeCore {
         let is_cpu = self.host.renderer_kind.is_cpu();
         let cohort_ok = !is_snapshot && !is_cpu && blur_allowed;
         let mut has_static_scales = self.paint.static_scales.get().is_some_and(|scales| !scales.is_empty());
-        let (mut skip_to, mut slide_outer) = (0, None::<(usize, [f32; 4], [f32; 4])>);
+        let mut slide_outer = None::<(usize, [f32; 4], [f32; 4])>;
         let mut origin_stack = pose::PresentedOriginStack::new();
-        let flying_set = if flying && n_nodes > 0 { super::cache_layer::FlyingSet::from_flying(&self.motion.flying) } else { super::cache_layer::FlyingSet::Empty };
-        for paint_index in 0..n_nodes {
-            if paint_index < skip_to { continue; }
-            let i = if tree_order { self.paint.layer_paint_order[paint_index] as usize } else { paint_index };
-            if self.paint.paint_rank.is_some() { self.record_paint_rank_cold(n_nodes, i, paint_index); }
+        let flying_set = if flying && !self.tree.is_empty() { super::cache_layer::FlyingSet::from_flying(&self.motion.flying) } else { super::cache_layer::FlyingSet::Empty };
+        let order_len = if tree_order { self.paint.layer_paint_order.len() } else { 0 };
+        let mut slots = (!tree_order).then(|| AllSlots::new(&self.tree));
+        let mut paint_index = 0usize;
+        while let Some(i) = if let Some(ref mut cur) = slots {
+            cur.next(&self.tree)
+        } else {
+            (paint_index < order_len).then(|| self.paint.layer_paint_order[paint_index] as usize)
+        } {
+            let cur_paint_index = paint_index;
+            paint_index += 1;
+            if self.paint.paint_rank.is_some() { self.record_paint_rank_cold(n_nodes, i, cur_paint_index); }
             let node_id = self.tree.node(i).id;
             let node_parent = self.tree.node(i).parent();
             // A lifted flight paints outside every ancestor's layer, above the whole window.
@@ -84,7 +91,17 @@ impl PaintBuildCoreExt for RuntimeCore {
             } else if self.paint.spatial.has_open() { self.close_spatial_scopes_for_node(node_parent, false); }
             if !tree_order && !self.paint.spatial.has_open() && !self.commit.eager_scroll_cull.is_empty() && !lift && !raised
                 && let Some(len) = self.try_skip_deferred_cull_run(i, node_parent, vp, tree_order)
-            { skip_to = paint_index + len; continue; }
+            {
+                if let Some(ref mut cur) = slots {
+                    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                    let lens = self.paint.keep.get().map_or(&[][..], |k| k.subtree_len.as_slice());
+                    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+                    let lens: &[u32] = &[];
+                    cur.skip_after_current(&self.tree, i, len, lens);
+                }
+                paint_index = cur_paint_index + len.max(1);
+                continue;
+            }
             self.keep_open(i, glyph_count);
             let mut pinh = node_parent.map_or_else(|| self.root_inh(), |pr| self.paint.inh_scratch[pr]);
             if self.tree.node(i).hidden() {
@@ -94,14 +111,12 @@ impl PaintBuildCoreExt for RuntimeCore {
             let n = self.tree.node(i);
             if n.material.is_some() { self.paint.has_materials = true; }
             if n.vis.has_surface() { self.paint.fast.or_insert().had_any_surface = true; }
-            let next_is_child = if tree_order {
-                self.paint
-                    .layer_paint_order
-                    .get(paint_index + 1)
-                    .is_some_and(|&j| self.tree.node(j as usize).parent() == Some(i))
+            let next = if let Some(ref cur) = slots {
+                cur.peek(&self.tree)
             } else {
-                i + 1 < n_nodes && self.tree.node(i + 1).parent() == Some(i)
+                self.paint.layer_paint_order.get(paint_index).map(|&idx| idx as usize)
             };
+            let next_is_child = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
             let presented_opt = origin_stack.get(&self.scene, i, node_id, node_parent, next_is_child);
             let Some(mut p) = presented_opt else { continue };
             let raw_blur = p.blur; if !blur_allowed { p.blur = 0.0; }
@@ -133,11 +148,18 @@ impl PaintBuildCoreExt for RuntimeCore {
             let kids_fade = if self.tree.has_sticky { self.apply_sticky_inh(i, node_parent, &p, &mut pinh, &mut pinh_clips, &mut pcold_buf, &layers) } else { 1.0 };
             let node_vp = self.paint.spatial.active_cull_vp(vp);
             #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
-            if tree_order { self.paint.keep.or_insert().cur_paint_index = paint_index; }
+            if tree_order { self.paint.keep.or_insert().cur_paint_index = cur_paint_index; }
             if let Some(len) = self.keep_or_paint(i, &pinh, pinh_clips, pcold_buf.as_ref(), &mut glyph_count, tree_order)
                 .or_else(|| (!self.paint.spatial.is_owner_of_top(i)).then(|| self.try_skip_offscreen_subtree(i, &p, raw_blur, &mut origin_stack, &pinh, pinh_clips, pcold_buf.as_ref(), parent_cold, parent_clip_id, node_vp, s, snap_scale, tree_order)).flatten())
             {
-                skip_to = paint_index + len;
+                if let Some(ref mut cur) = slots {
+                    #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+                    let lens = self.paint.keep.get().map_or(&[][..], |k| k.subtree_len.as_slice());
+                    #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
+                    let lens: &[u32] = &[];
+                    cur.skip_after_current(&self.tree, i, len, lens);
+                }
+                paint_index = cur_paint_index + len.max(1);
                 continue;
             }
             if raised {
@@ -194,7 +216,6 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let effective_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
             let hit_opacity = (hit_own * pmod.hit_opacity).clamp(0.0, 1.0);
-            let next = if tree_order { self.paint.layer_paint_order.get(paint_index + 1).map(|&idx| idx as usize) } else { (i + 1 < n_nodes).then_some(i + 1) };
             let dissolve = self.tree.has_dissolve && self.paint.dissolve_scratch[i];
             let additive_parent = self.tree.has_dissolve && n.parent().is_some_and(|p| self.paint.dissolve_scratch[p]);
             // `El::layer_opacity` fades paint only; hit testing and `ElementInfo::opacity` keep
@@ -327,7 +348,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             // `build()` runs after `Scene` presentation refreshes `Presented.phase` from
             // `presence_public(i)` (resting nodes report `Phase::Present` and `active_presence_blur == 0`).
             if cohort_ok && matches!(p.phase, rune_motion::Phase::Entering | rune_motion::Phase::Exiting { .. }) {
-                cold::record_presence_blur_cold(&mut self.paint, &self.tree, &self.scene, (i, self.commit.memo.present_len), (&pinh, pcold_buf.as_ref()), (raw_edges, clip, vp, s, p.blur));
+                cold::record_presence_blur_cold(&mut self.paint, &self.tree, &self.scene, i, (&pinh, pcold_buf.as_ref()), (raw_edges, clip, vp, s, p.blur));
             } else if cohort_ok {
                 debug_assert!({ let b = self.scene.active_presence_blur(node_id); !(b > 0.0 && b.is_finite()) }, "Presented.phase must stay synchronized with active_presence_blur during paint");
             }

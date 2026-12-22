@@ -30,7 +30,7 @@ const MAX_WAITING_NODES: usize = 64;
 pub(super) struct AbsorbedLiveChanges {
     pub(super) moved_live_mask: u32,
     pub(super) next_delta_px: [[f32; 2]; MAX_PROMOTED_LIVE_RECTS],
-    pub(super) hidden_ranges: [(usize, usize); MAX_HIDDEN_RANGES],
+    pub(super) hidden_roots: [usize; MAX_HIDDEN_RANGES],
     pub(super) hidden_len: usize,
     pub(super) any_changed: bool,
 }
@@ -39,19 +39,19 @@ impl AbsorbedLiveChanges {
     const EMPTY: Self = Self {
         moved_live_mask: 0,
         next_delta_px: [[0.0; 2]; MAX_PROMOTED_LIVE_RECTS],
-        hidden_ranges: [(0, 0); MAX_HIDDEN_RANGES],
+        hidden_roots: [0; MAX_HIDDEN_RANGES],
         hidden_len: 0,
         any_changed: false,
     };
 
-    fn push_hidden_range(&mut self, start: usize, end: usize) -> bool {
-        if end <= start || self.hidden_ranges[..self.hidden_len].iter().any(|&(s, e)| s <= start && end <= e) {
+    fn push_hidden_root(&mut self, tree: &rune_runtime::runtime::types::TreeState, root: usize) -> bool {
+        if !tree.is_alive(root) || self.hidden_roots[..self.hidden_len].iter().any(|&s| tree.contains_descendant(s, root)) {
             return true;
         }
         if self.hidden_len >= MAX_HIDDEN_RANGES {
             return false;
         }
-        self.hidden_ranges[self.hidden_len] = (start, end);
+        self.hidden_roots[self.hidden_len] = root;
         self.hidden_len += 1;
         true
     }
@@ -163,18 +163,6 @@ fn node_disallows_live_rect(rt: &RuntimeCore, i: usize) -> bool {
         || rt.scene.get(n.id, prop::OFFSET).is_some_and(|o| o.x != 0.0 || o.y != 0.0)
 }
 
-/// Exclusive end index of `i`'s pre-order subtree (`TreeState::subtree_end` is inclusive).
-#[inline(always)]
-pub(super) fn subtree_end_excl(rt: &RuntimeCore, i: usize) -> usize {
-    let n = rt.tree.live_len();
-    if rt.tree.fresh_input_indices().is_some_and(|idx| idx.preorder)
-        && let Some(end) = rt.paint.keep.get().and_then(|k| k.subtree_end_for_gen(i, n, rt.tree.nodes_gen()))
-    {
-        return end.min(n);
-    }
-    (rt.tree.subtree_end(i) + 1).min(n)
-}
-
 /// Clears dangling `spatial_id` tags and hit spatial runs when a frame emitted only `LiveRect`
 /// (and no `Scroll`) spatial scopes, then disables `PaintKeep` once and drops `SpatialTree`.
 #[cold]
@@ -268,14 +256,13 @@ pub(super) fn try_open_spatial_live_rect(
     };
     let Some(sid) = rt.paint.spatial.push_entry(entry, s) else { return false; };
     rt.paint.spatial.active_stack.push((i, sid));
-    let subtree_end = subtree_end_excl(rt, i);
     let tracks_fp = rt.scene.store().node_tracks_fingerprint_except(id, prop::FRAME.id);
     rt.paint.spatial.live_rects.push(SpatialLiveRect {
         sid, node_id: id, node_idx: i, base_pos_pt: [p.rect.x, p.rect.y],
         base_inh_d_pt, base_layout_sz_pt, base_rigid_px, base_parent_rest,
         base_lo_px, base_extent_px, base_exact_span_px: [r_exact[2] - r_exact[0], r_exact[3] - r_exact[1]],
         delta_px: [0.0; 2], cap_thin: true, visual: visual_bits(p), transform: transform_bits(p.transform),
-        tracks_fp, children_start: 0, children_len: 0, subtree_end,
+        tracks_fp, children_start: 0, children_len: 0,
     });
     true
 }
@@ -295,7 +282,7 @@ pub(super) fn waiting_opacity_deadline(rt: &RuntimeCore) -> Option<f64> {
 pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
     let live_len = rt.paint.spatial.live_rects.len();
     if live_len > 0 {
-        let n_nodes = rt.tree.live_len();
+        let n_nodes = rt.tree.slot_cap();
         if rt.paint.inh_scratch.len() != n_nodes || !(s.is_finite() && s > 0.0) {
             rt.paint.spatial.pure_scroll_stamp = None;
             return;
@@ -307,7 +294,8 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
                 return;
             }
             let start = rt.paint.spatial.live_children.len() as u32;
-            for c in (lr.node_idx + 1)..lr.subtree_end.min(n_nodes) {
+            let mut sub = crate::runtime::paint::helpers::SameBandSubtree::descendants(&rt.tree, lr.node_idx);
+            while let Some(c) = sub.next(&rt.tree) {
                 let cn = rt.tree.node(c);
                 if cn.hidden() || rt.paint.inh_scratch[c].anchor_hidden() { continue; }
                 let Some(cp) = rt.scene.presented(cn.id) else { continue; };
@@ -384,7 +372,7 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
 
 #[inline]
 fn is_hidden_in_both_frames(rt: &RuntimeCore, changed: &[Presented], idx: usize, p: &Presented) -> bool {
-    if rt.paint.inh_scratch.len() != rt.tree.live_len() { return false; }
+    if rt.paint.inh_scratch.len() != rt.tree.slot_cap() { return false; }
     let n = rt.tree.node(idx);
     if n.scroll.is_some() || n.scroll_axes.x() || n.sticky.is_some() || n.above.is_some()
         || n.input.is_some() || n.ime_cursor()
@@ -465,7 +453,7 @@ pub(super) fn absorb_spatial_live_changes(
     if changed.is_empty() { return AbsorbResult::Reject; }
     let (mut absorbed_ids, mut absorbed_len) = ([NodeId(0); MAX_ABSORBED_IDS], 0usize);
     let (mut unresolved, mut unresolved_len) = ([0usize; MAX_ABSORBED_IDS], 0usize);
-    let (mut cands, mut cand_len) = ([(NodeId(0), 0usize, 0usize); MAX_PROMOTED_LIVE_RECTS], 0usize);
+    let (mut cands, mut cand_len) = ([(NodeId(0), 0usize); MAX_PROMOTED_LIVE_RECTS], 0usize);
     let store = rt.scene.store();
     let pos_tol = 1.0 / (32.0 * f64::from(s));
 
@@ -515,7 +503,7 @@ pub(super) fn absorb_spatial_live_changes(
         let vb = visual_bits(p);
         if let Some((k, ch)) = (0..live_len).find_map(|k| {
             let lr = sp.live_rects[k];
-            if idx <= lr.node_idx || idx >= lr.subtree_end { return None; }
+            if idx == lr.node_idx || rt.tree.is_present(lr.node_idx) != rt.tree.is_present(idx) || !rt.tree.contains_descendant(lr.node_idx, idx) { return None; }
             let cs = lr.children_start as usize;
             sp.live_children.get(cs..cs + lr.children_len as usize)?.iter().find(|c| c.node_id == p.node).map(|c| (k, *c))
         }) {
@@ -568,8 +556,7 @@ pub(super) fn absorb_spatial_live_changes(
             continue;
         }
         if is_hidden_in_both_frames(rt, changed, idx, p) {
-            let end = subtree_end_excl(rt, idx);
-            if !out.push_hidden_range(idx, end) || !push_absorbed_id(&mut absorbed_ids, &mut absorbed_len, p.node) {
+            if !out.push_hidden_root(&rt.tree, idx) || !push_absorbed_id(&mut absorbed_ids, &mut absorbed_len, p.node) {
                 return AbsorbResult::Reject;
             }
             out.any_changed = true;
@@ -582,13 +569,12 @@ pub(super) fn absorb_spatial_live_changes(
         }
         if is_last
             && is_promotion_candidate(rt, idx, p, s)
-            && !(0..live_len).any(|k| { let lr = sp.live_rects[k]; lr.node_idx < idx && idx < lr.subtree_end })
+            && !(0..live_len).any(|k| { let r = sp.live_rects[k].node_idx; r != idx && rt.tree.contains_descendant(r, idx) })
         {
-            let end = subtree_end_excl(rt, idx);
-            let contains_active = (0..live_len).any(|k| idx < sp.live_rects[k].node_idx && sp.live_rects[k].node_idx < end);
-            if !contains_active && !cands[..cand_len].iter().any(|&(cid, _, _)| cid == p.node) {
+            let contains_active = (0..live_len).any(|k| { let r = sp.live_rects[k].node_idx; r != idx && rt.tree.contains_descendant(idx, r) });
+            if !contains_active && !cands[..cand_len].iter().any(|&(cid, _)| cid == p.node) {
                 if cand_len >= MAX_PROMOTED_LIVE_RECTS { return AbsorbResult::Reject; }
-                cands[cand_len] = (p.node, idx, end);
+                cands[cand_len] = (p.node, idx);
                 cand_len += 1;
             }
         }
@@ -599,14 +585,14 @@ pub(super) fn absorb_spatial_live_changes(
             let prev = cands;
             let mut write = 0usize;
             for (a, &cand) in prev.iter().enumerate().take(cand_len) {
-                if !prev.iter().enumerate().take(cand_len).any(|(b, &o)| b != a && o.1 <= cand.1 && cand.2 <= o.2) {
+                if !prev.iter().enumerate().take(cand_len).any(|(b, &o)| b != a && rt.tree.contains_descendant(o.1, cand.1)) {
                     cands[write] = cand;
                     write += 1;
                 }
             }
             cand_len = write;
         }
-        if unresolved[..unresolved_len].iter().any(|&uidx| !cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= uidx && uidx < ce)) {
+        if unresolved[..unresolved_len].iter().any(|&uidx| !cands[..cand_len].iter().any(|&(_, cs)| rt.tree.contains_descendant(cs, uidx))) {
             return AbsorbResult::Reject;
         }
     }
@@ -616,7 +602,7 @@ pub(super) fn absorb_spatial_live_changes(
         if !paint_changed.contains(&id) { return AbsorbResult::Reject; }
         if absorbed_ids[..absorbed_len].contains(&id) { continue; }
         if cand_len > 0 && let Some(idx) = rt.tree.slot_of_id(id)
-            && cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= idx && idx < ce)
+            && cands[..cand_len].iter().any(|&(_, cs)| rt.tree.contains_descendant(cs, idx))
         {
             continue;
         }
@@ -641,20 +627,20 @@ pub(super) fn commit_absorbed_live_changes(
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
     if absorbed.moved_live_mask != 0 || absorbed.hidden_len > 0 {
         let live_len = rt.paint.spatial.live_rects.len().min(MAX_PROMOTED_LIVE_RECTS);
-        let (mut ranges, mut rlen) = ([(0usize, 0usize); MAX_PROMOTED_LIVE_RECTS], 0usize);
+        let (mut roots, mut rlen) = ([0usize; MAX_PROMOTED_LIVE_RECTS], 0usize);
         for (k, lr) in rt.paint.spatial.live_rects.iter().enumerate().take(live_len) {
             if (absorbed.moved_live_mask >> k) & 1 != 0 {
-                ranges[rlen] = (lr.node_idx, lr.subtree_end);
+                roots[rlen] = lr.node_idx;
                 rlen += 1;
             }
         }
         if let Some(keep) = rt.paint.keep.get_mut() {
             let tree = &rt.tree;
-            for &(start, end) in &ranges[..rlen] {
-                crate::runtime::paint::keep::cycle::fast::invalidate_keep_chain(tree, &mut keep.recs, start, end);
+            for &root in &roots[..rlen] {
+                crate::runtime::paint::keep::cycle::fast::invalidate_keep_subtree(tree, &mut keep.recs, root);
             }
-            for &(start, end) in &absorbed.hidden_ranges[..absorbed.hidden_len] {
-                crate::runtime::paint::keep::cycle::fast::invalidate_keep_chain(tree, &mut keep.recs, start, end);
+            for &root in &absorbed.hidden_roots[..absorbed.hidden_len] {
+                crate::runtime::paint::keep::cycle::fast::invalidate_keep_subtree(tree, &mut keep.recs, root);
             }
         }
     }

@@ -139,11 +139,16 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         if tree_order {
             let fc = parent.map_or(self.paint.order_first[0], |p| self.paint.order_first[p + 1]);
             (fc != NONE).then_some(fc as usize)
+        } else if self.tree.topo_is_synced() {
+            match parent {
+                None => self.tree.root_slot().filter(|&r| self.tree.is_present(r)).or_else(|| self.tree.exiting_slots().next()),
+                Some(p) => crate::runtime::paint::helpers::first_same_band_child(&self.tree, p, self.tree.is_present(p)),
+            }
         } else {
             match parent {
                 None => (n > 0).then_some(0),
                 Some(p) => {
-                    let end = self.paint.keep.or_init().recs[p].end_from(p);
+                    let end = p.saturating_add(self.paint.keep.or_init().recs[p].subtree_len as usize);
                     (end > p + 1 && end <= n).then_some(p + 1)
                 }
             }
@@ -155,13 +160,28 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         &self,
         tree_order: bool,
         cur: usize,
-        end: usize,
-        parent_end: usize,
+        parent: Option<usize>,
+        n: usize,
     ) -> Option<usize> {
         if tree_order {
             let s = self.paint.order_next[cur];
             (s != NONE).then_some(s as usize)
+        } else if self.tree.topo_is_synced() {
+            match parent {
+                None => {
+                    if self.tree.is_present(cur) {
+                        self.tree.exiting_slots().next()
+                    } else {
+                        let mut it = self.tree.exiting_slots();
+                        it.any(|s| s == cur).then(|| it.find(|&s| !self.tree.contains_descendant(cur, s))).flatten()
+                    }
+                }
+                Some(_) => crate::runtime::paint::helpers::next_same_band_sibling(&self.tree, cur, self.tree.is_present(cur)),
+            }
         } else {
+            let k = self.paint.keep.or_init();
+            let end = cur.saturating_add(k.recs[cur].subtree_len as usize);
+            let parent_end = parent.map_or(n, |p| p.saturating_add(k.recs[p].subtree_len as usize));
             (end > cur && end < parent_end).then_some(end)
         }
     }
@@ -536,8 +556,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         }
         let prefix_has_layers = prefix_len > 0
             && (k.has_lifted
-                || k.shift
-                    .first()
+                || self.tree.root_slot().and_then(|rs| k.shift.get(rs))
                     .is_none_or(|sr| (sr.flags & shift::HAS_LAYER) != 0)
                 || self.tree.root_slot().and_then(|rs| k.recs.get(rs))
                     .is_none_or(|r| r.subtree_len as usize != self.tree.live_len()));
@@ -681,7 +700,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     }
 
     fn enclosing_layer_bounds_for_instance(&self, inst_idx: usize) -> Option<(usize, usize)> {
-        let n = self.tree.live_len();
+        let n = self.tree.slot_cap();
         let k = self.paint.keep.or_init();
         let tree_order = self.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order);
         if n == 0
@@ -699,7 +718,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             if (r_inst[0] as usize) <= inst_idx && inst_idx < (r_inst[1] as usize) {
                 break;
             }
-            cur = self.next_paint_sibling(tree_order, cur, rec.end_from(cur), n)?;
+            cur = self.next_paint_sibling(tree_order, cur, None, n)?;
         }
         for _ in 0..n {
             let rec = k.recs[cur];
@@ -707,7 +726,6 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 let r_inst = rec.inst(&k.rec_extras);
                 return Some((r_inst[0] as usize, r_inst[1] as usize));
             }
-            let parent_end = rec.end_from(cur);
             let mut child = self.first_paint_child(tree_order, Some(cur), n);
             let mut next_cur = None;
             while let Some(c) = child {
@@ -717,7 +735,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                     next_cur = Some(c);
                     break;
                 }
-                child = self.next_paint_sibling(tree_order, c, crec.end_from(c), parent_end);
+                child = self.next_paint_sibling(tree_order, c, Some(cur), n);
             }
             cur = next_cur?;
         }
@@ -733,7 +751,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     fn cert_frame_preconditions(&self) -> bool;
     fn upload_prefix_build_eligible(&self) -> bool;
     fn first_paint_child(&self, tree_order: bool, parent: Option<usize>, n: usize) -> Option<usize>;
-    fn next_paint_sibling(&self, tree_order: bool, cur: usize, end: usize, parent_end: usize) -> Option<usize>;
+    fn next_paint_sibling(&self, tree_order: bool, cur: usize, parent: Option<usize>, n: usize) -> Option<usize>;
     fn begin_upload_prefix_frame(&mut self);
     fn finish_upload_prefix_frame(&mut self);
     fn ensure_pending_upload_prefix_proof(&self);

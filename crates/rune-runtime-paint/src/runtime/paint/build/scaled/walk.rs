@@ -169,7 +169,7 @@ fn overlaps(rect: [f32; 4], clip: [f32; 4], margin: f32) -> bool {
     recs: &[paint_keep::PaintRec],
     root: usize,
 ) -> usize {
-    let n = tree.live_len();
+    let n = tree.slot_cap();
     if recs.len() == n
         && let Some(rec) = recs.get(root)
         && rec.id == tree.node(root).id
@@ -227,7 +227,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let pass = PaintPass {
             mode,
             scale: s,
-            n_nodes: self.tree.live_len(),
+            n_nodes: self.tree.slot_cap(),
             now: self.t,
             #[cfg(feature = "media")]
             video_clock: crate::native_surface::Clock::Virtual(self.clock),

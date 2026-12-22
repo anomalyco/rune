@@ -230,7 +230,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
         if unsupported || (clip_in_scroll && !super::cold::allow_clip_in_scroll_cold(self, i, cur_sid)) { self.spill_active_spatial(); return; }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
-        self.paint.spatial.record_node_sid(i, self.tree.live_len(), cur_sid);
+        self.paint.spatial.record_node_sid(i, self.tree.slot_cap(), cur_sid);
         let len = self.instances.len();
         if first_instance < len && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
         let ok = if let Some((sid, range)) = pre && sid == cur_sid && range.start >= first_instance && range.start < range.end && range.end <= len {
@@ -758,7 +758,7 @@ fn scrollport_blocked_by_above(rt: &RuntimeCore, vp_idx: usize) -> bool {
         if !ix.has_backdrop_boundary { return false; }
         tree.walk_nodes().any(|(ov, n)| n.above.as_ref().is_some_and(|a| a.backdrop) && blocks(ov))
     } else {
-        (0..tree.live_len()).any(blocks)
+        tree.walk_nodes().any(|(ov, _)| blocks(ov))
     }
 }
 

@@ -20,7 +20,7 @@ pub(super) struct UnrecordedCtx<'a> {
 }
 
 pub(super) struct BeginOffCtx {
-    pub(super) n: usize, pub(super) has_flights: bool,
+    pub(super) n: usize, pub(super) live_n: usize, pub(super) has_flights: bool,
     pub(super) prev_key: Option<u64>, pub(super) key: Option<u64>,
     pub(super) retry_stamp_ok: bool, pub(super) was_off_once: bool,
     pub(super) has_sticky: bool, pub(super) prev_has_sticky: bool,
@@ -144,7 +144,7 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
     (k.prev_frame_has_sticky, k.prev_has_sticky) = (ctx.prev_has_sticky, ctx.has_sticky);
     (k.prev_lifted_gen, k.prev_paint_epoch, k.cur_layer_order_gen, k.same_layer_order) = (ctx.has_lifted.then_some(ctx.layer_order_gen), Some(ctx.cur_epoch), Some(ctx.layer_order_gen), false);
     k.same_topo.text_fill_gen_at_paint = ctx.text_fill_gen;
-    if k.track_reasons { k.record_begin_off(ctx.n, ctx.has_flights, ctx.prev_key, ctx.key, ctx.retry_stamp_ok, ctx.was_off_once, true); }
+    if k.track_reasons { k.record_begin_off(ctx.live_n, ctx.has_flights, ctx.prev_key, ctx.key, ctx.retry_stamp_ok, ctx.was_off_once, true); }
     scan::sync_focus_stamp(k, rt.kbd.focus.path(), ctx.cur_focus_flags, ctx.cur_default_ring);
     k.prev_link_nodes = ctx.cur_links;
 }

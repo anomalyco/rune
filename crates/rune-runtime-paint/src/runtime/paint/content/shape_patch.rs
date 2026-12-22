@@ -534,7 +534,7 @@ impl PaintContentShapePatchCoreExt for RuntimeCore {
             && self.motion.flying.is_empty()
             && self.paint.paint_rank.is_none()
             && crate::app_drag::peek_global().is_none()
-            && self.paint.keep.or_init().recs_len() == self.tree.live_len()
+            && self.paint.keep.or_init().recs_len() == self.tree.slot_cap()
             && (!self.track_marks || self.marks.len() == self.instances.len())
     }
 
