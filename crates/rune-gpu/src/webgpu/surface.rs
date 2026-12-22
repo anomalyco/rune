@@ -11,7 +11,7 @@ use js_sys::Array;
 use wasm_bindgen::JsCast;
 
 use crate::types::{
-    CompositeAlphaMode, CreateSurfaceError, DisplayHdrInfo, Features, PresentMode,
+    CompositeAlphaMode, CreateSurfaceError, DeviceKey, DisplayHdrInfo, Features, PresentMode,
     SurfaceCapabilities, SurfaceColorSpaces, SurfaceConfiguration, SurfaceFormatCapabilities,
     SurfaceTarget, TextureFormat, TextureUsages,
 };
@@ -78,12 +78,35 @@ impl SurfaceCanvas {
     }
 }
 
+struct ActiveSurfaceConfig {
+    device: DeviceKey,
+    config: SurfaceConfiguration,
+}
+
+impl ActiveSurfaceConfig {
+    fn matches_non_size(&self, device: DeviceKey, config: &SurfaceConfiguration) -> bool {
+        let SurfaceConfiguration {
+            usage, format, color_space, width: _, height: _,
+            present_mode, desired_maximum_frame_latency, alpha_mode, view_formats,
+        } = config;
+        self.device == device
+            && self.config.usage == *usage
+            && self.config.format == *format
+            && self.config.color_space == *color_space
+            && self.config.present_mode == *present_mode
+            && self.config.desired_maximum_frame_latency == *desired_maximum_frame_latency
+            && self.config.alpha_mode == *alpha_mode
+            && self.config.view_formats == *view_formats
+    }
+}
+
 /// Concrete `GPUCanvasContext` surface bound to an `HtmlCanvasElement` or `OffscreenCanvas`.
 pub struct WebGpuSurface<'window> {
     gpu: Gpu,
     canvas: SurfaceCanvas,
     context: GpuCanvasContext,
     configured: Cell<Option<(TextureFormat, TextureUsages)>>,
+    active_config: Cell<Option<ActiveSurfaceConfig>>,
     // Single-threaded browser surface (!Send/!Sync via wasm_bindgen handles and Cell).
     last_configure_error: Cell<Option<String>>,
     _marker: PhantomData<&'window ()>,
@@ -157,6 +180,7 @@ impl<'window> WebGpuSurface<'window> {
             canvas,
             context,
             configured: Cell::new(None),
+            active_config: Cell::new(None),
             last_configure_error: Cell::new(None),
             _marker: PhantomData,
         }
@@ -231,6 +255,23 @@ impl<'window> WebGpuSurface<'window> {
     /// If `ctx.configure(...)` throws, marks the surface unconfigured and records the exception for `take_configure_error`.
     pub fn configure(&self, device: &WebGpuDevice, config: &SurfaceConfiguration) {
         self.last_configure_error.set(None);
+        let device_key = device.key();
+        let lost = device.is_lost();
+        if let Some(mut active) = self.active_config.take()
+            && !lost
+            && config.width > 0
+            && config.height > 0
+            && active.matches_non_size(device_key, config)
+        {
+            // Always reconcile against live canvas dimensions (skipping unchanged axes inside
+            // `set_size`) so external JS backing-store mutations are restored without calling
+            // `GPUCanvasContext.configure`.
+            self.canvas.set_size(config.width, config.height);
+            active.config.width = config.width;
+            active.config.height = config.height;
+            self.active_config.set(Some(active));
+            return;
+        }
         self.canvas.set_size(config.width, config.height);
 
         let js_cfg = js_obj();
@@ -259,9 +300,18 @@ impl<'window> WebGpuSurface<'window> {
         }
 
         match self.context.configure(&js_cfg) {
-            Ok(()) => self.configured.set(Some((config.format, config.usage))),
+            Ok(()) => {
+                self.configured.set(Some((config.format, config.usage)));
+                if !lost && !device.is_lost() && config.width > 0 && config.height > 0 {
+                    self.active_config.set(Some(ActiveSurfaceConfig {
+                        device: device_key,
+                        config: config.clone(),
+                    }));
+                }
+            }
             Err(err) => {
                 self.configured.set(None);
+                self.active_config.set(None);
                 self.last_configure_error.set(Some(js_error_message(&err)));
             }
         }
@@ -277,6 +327,7 @@ impl<'window> WebGpuSurface<'window> {
     pub fn unconfigure(&self) {
         let _unconfigured = self.context.unconfigure();
         self.configured.set(None);
+        self.active_config.set(None);
         self.last_configure_error.set(None);
     }
 
@@ -309,6 +360,7 @@ impl<'window> WebGpuSurface<'window> {
                 })
             }
             Err(err) => {
+                self.active_config.set(None);
                 let name = get_string(&err, Atom::Name);
                 let msg = get_string(&err, Atom::Message).unwrap_or_else(|| js_error_message(&err));
                 match classify_acquire_exception(name.as_deref(), Some(msg.as_str())) {

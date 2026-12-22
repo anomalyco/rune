@@ -22,7 +22,7 @@ pub use self::policy::{
     PresentRects, PresentRectsMode, clamp_present_rect, compute_swapchain_extent_for,
     select_pre_transform, select_present_mode,
 };
-pub(crate) use self::policy::{compute_swapchain_extent, resolve_swapchain_view_formats};
+pub(crate) use self::policy::{ActiveSwapchainConfig, acquire_requires_recreate, compute_swapchain_extent, present_requires_recreate, resolve_swapchain_view_formats};
 use self::policy::{
     acquired_image_layout, mark_presented_image, normalize_suboptimal, plan_swapchain_create,
     take_presented_image,

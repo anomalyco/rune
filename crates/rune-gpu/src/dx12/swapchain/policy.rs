@@ -59,6 +59,35 @@ impl SwapchainResizeKey {
     }
 }
 
+/// Full active DX12 swapchain identity and configuration key for skipping unchanged `configure`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActiveSwapchainKey {
+    device_key: types::DeviceKey,
+    config: types::SurfaceConfiguration,
+    resize_key: SwapchainResizeKey,
+}
+
+impl ActiveSwapchainKey {
+    #[inline]
+    pub(super) fn new(
+        device_key: types::DeviceKey,
+        config: &types::SurfaceConfiguration,
+        resize_key: SwapchainResizeKey,
+    ) -> Self {
+        Self { device_key, config: config.clone(), resize_key }
+    }
+
+    #[inline]
+    pub(super) fn matches(
+        &self,
+        device_key: types::DeviceKey,
+        config: &types::SurfaceConfiguration,
+        resize_key: SwapchainResizeKey,
+    ) -> bool {
+        self.device_key == device_key && self.resize_key == resize_key && self.config == *config
+    }
+}
+
 /// Selects `DXGI_SWAP_EFFECT_FLIP_DISCARD` when retained partial damage is disabled, or
 /// `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` when callers may pass `Present1` dirty rectangles.
 #[inline]
@@ -117,6 +146,14 @@ pub(super) fn classify_present_error(hr: HResult) -> Option<SurfaceError> {
 pub(super) struct PresentSyncState {
     completed_seq: u64,
     pending_error: Option<SurfaceError>,
+    /// Latched on any non-timeout present/wait error or invalid backbuffer index and cleared only
+    /// by `clear_error` (full reconfigure or `unconfigure`), so consuming `pending_error` in
+    /// `get_current_texture` never allows a recovery `configure` to skip recreation.
+    needs_reconfigure: bool,
+    /// Latched on a non-timeout `wait_for_frame_latency` failure (`SurfaceError::Lost`) so the
+    /// next `configure` replaces the swapchain via `CreateFresh` instead of preserving the broken
+    /// `FRAME_LATENCY_WAITABLE_OBJECT` across `ResizeBuffers`.
+    force_recreate: bool,
 }
 
 impl PresentSyncState {
@@ -133,6 +170,9 @@ impl PresentSyncState {
     /// Latches fatal present errors so the next `get_current_texture` surfaces them even when
     /// `Present1` ran off the UI thread. `Lost` takes precedence over `Outdated`/`OutOfMemory`.
     pub(super) fn record_error(&mut self, err: &SurfaceError) {
+        if !matches!(err, SurfaceError::Timeout) {
+            self.needs_reconfigure = true;
+        }
         match err {
             SurfaceError::Lost => self.pending_error = Some(SurfaceError::Lost),
             SurfaceError::Outdated | SurfaceError::OutOfMemory => {
@@ -150,8 +190,36 @@ impl PresentSyncState {
     }
 
     #[inline]
+    pub(super) fn mark_needs_reconfigure(&mut self) {
+        self.needs_reconfigure = true;
+    }
+
+    /// Latches both `needs_reconfigure` and `force_recreate` on a non-timeout frame-latency wait
+    /// failure so recovery builds a fresh swapchain and waitable handle instead of calling
+    /// `ResizeBuffers` on the broken handle.
+    #[inline]
+    pub(super) fn note_wait_failure(&mut self, err: &SurfaceError) {
+        if !matches!(err, SurfaceError::Timeout) {
+            self.needs_reconfigure = true;
+            self.force_recreate = true;
+        }
+    }
+
+    #[inline]
+    pub(super) const fn needs_reconfigure(&self) -> bool {
+        self.needs_reconfigure || self.force_recreate || self.pending_error.is_some()
+    }
+
+    #[inline]
+    pub(super) const fn force_recreate(&self) -> bool {
+        self.force_recreate
+    }
+
+    #[inline]
     pub(super) fn clear_error(&mut self) {
         self.pending_error = None;
+        self.needs_reconfigure = false;
+        self.force_recreate = false;
     }
 }
 
@@ -380,6 +448,11 @@ pub(crate) struct FramePermitState {
 }
 
 impl FramePermitState {
+    #[inline]
+    pub(super) const fn is_acquired(&self) -> bool {
+        self.acquired
+    }
+
     /// Reserves the active-frame slot and returns `Ok(true)` when the caller must wait on the
     /// frame-latency waitable handle outside the surface mutex before completing acquisition.
     /// Sets `wait_in_flight` when returning `Ok(true)`, or `acquired` immediately when returning
@@ -931,5 +1004,35 @@ mod tests {
         assert_send_sync::<super::super::Dx12SurfaceTexture>();
         assert_send_sync::<crate::dx12::exports::SurfaceTexture>();
         assert_send_sync::<crate::dx12::exports::Queue>();
+    }
+
+    #[test]
+    fn present_sync_latches_reconfigure_and_waitable_force_recreate() {
+        use super::PresentSync;
+
+        let sync = PresentSync::default();
+        let mut g = sync.lock();
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
+
+        g.note_wait_failure(&SurfaceError::Timeout);
+        g.record_error(&SurfaceError::Timeout);
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
+
+        g.record_error(&SurfaceError::Outdated);
+        assert_eq!(g.take_error(), Some(SurfaceError::Outdated));
+        assert!(g.needs_reconfigure() && !g.force_recreate());
+        g.clear_error();
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
+
+        g.mark_needs_reconfigure();
+        assert!(g.needs_reconfigure() && !g.force_recreate());
+        g.clear_error();
+
+        g.note_wait_failure(&SurfaceError::Lost);
+        assert!(g.needs_reconfigure() && g.force_recreate());
+        assert_eq!(g.take_error(), None);
+        assert!(g.needs_reconfigure() && g.force_recreate());
+        g.clear_error();
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
     }
 }
