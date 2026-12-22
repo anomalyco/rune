@@ -4,7 +4,7 @@
 #![allow(unsafe_code)]
 
 use std::mem;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use rune_objc::app_kit::{NSApplication, NSEvent, NSEventModifierFlags, NSEventType};
 #[cfg(not(feature = "apple-private-apis"))]
@@ -17,11 +17,59 @@ use rune_objc::{Imp, Sel, msg_send, sel};
 use super::app::RuneApplicationDelegate;
 use super::view::RuneView;
 use super::{MainThreadMarker, ffi};
-use crate::event::{DeviceEvent, ElementState};
+use crate::event::{DeviceEvent, DeviceEvents, ElementState};
 
 type SendEventFn = unsafe extern "C-unwind" fn(*mut NSApplication, Sel, *mut NSEvent);
 
 static ORIG_SEND_EVENT: AtomicUsize = AtomicUsize::new(0);
+
+const DEVICE_EVENTS_NEVER: u8 = 0;
+const DEVICE_EVENTS_WHEN_FOCUSED: u8 = 1;
+const DEVICE_EVENTS_ALWAYS: u8 = 2;
+const DEVICE_EVENTS_DEFAULT: u8 = DEVICE_EVENTS_WHEN_FOCUSED;
+
+/// Lock-free mirror of the active delegate's [`DeviceEvents`] policy. Initialized to
+/// `WhenFocused` (matching [`DeviceEvents::default`], fail-open) so `sendEvent:` skips
+/// `RuneApplicationDelegate::get` only while explicitly set to [`DeviceEvents::Never`].
+static DEVICE_EVENTS_MODE: AtomicU8 = AtomicU8::new(DEVICE_EVENTS_DEFAULT);
+
+#[inline]
+const fn encode_device_events(mode: DeviceEvents) -> u8 {
+    match mode {
+        DeviceEvents::Never => DEVICE_EVENTS_NEVER,
+        DeviceEvents::WhenFocused => DEVICE_EVENTS_WHEN_FOCUSED,
+        DeviceEvents::Always => DEVICE_EVENTS_ALWAYS,
+    }
+}
+
+#[inline]
+const fn decode_device_events(raw: u8) -> DeviceEvents {
+    match raw {
+        DEVICE_EVENTS_NEVER => DeviceEvents::Never,
+        DEVICE_EVENTS_ALWAYS => DeviceEvents::Always,
+        _ => DeviceEvents::WhenFocused,
+    }
+}
+
+#[inline]
+fn store_device_events_in(slot: &AtomicU8, mode: DeviceEvents) {
+    slot.store(encode_device_events(mode), Ordering::Release);
+}
+
+#[inline]
+fn load_device_events_in(slot: &AtomicU8) -> DeviceEvents {
+    decode_device_events(slot.load(Ordering::Acquire))
+}
+
+#[inline]
+pub(super) fn store_device_events_mode(mode: DeviceEvents) {
+    store_device_events_in(&DEVICE_EVENTS_MODE, mode);
+}
+
+#[inline]
+fn load_device_events_mode() -> DeviceEvents {
+    load_device_events_in(&DEVICE_EVENTS_MODE)
+}
 
 unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev_ptr: *mut NSEvent) {
     if !app_ptr.is_null()
@@ -30,10 +78,11 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
     {
         // SAFETY: Both `app_ptr` and `ev_ptr` are non-null live AppKit instances passed by `objc_msgSend`.
         let (app, event) = unsafe { (&*app_ptr, &*ev_ptr) };
+        let event_type = event.event_type();
 
         // Track Fn (Globe) key transitions at app dispatch so hosted native first responders
         // cannot swallow `flagsChanged:` before `RuneView` sees it.
-        if event.event_type() == NSEventType::FlagsChanged
+        if event_type == NSEventType::FlagsChanged
             && event.key_code() == 0x3f
             && let Some(target_window) = event.window().or_else(|| app.key_window())
             && let Some(content_view) = target_window.content_view()
@@ -43,12 +92,12 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
         }
 
         // Opt-in pre-menu Command-Q interception (runs before Cmd+keyUp forwarding and NSMenu).
-        if super::quit_key::handle_send_event(mtm, app, event) {
+        if super::quit_key::handle_send_event(mtm, app, event, event_type) {
             return;
         }
 
         // Hardware media keys (`NSEventType::SystemDefined`) route to the active RuneView when armed.
-        if event.event_type() == NSEventType::SystemDefined
+        if event_type == NSEventType::SystemDefined
             && let Some(key_window) = app.key_window()
             && let Some(content_view) = key_window.content_view()
             && let Some(rune_view) = RuneView::downcast_ref(content_view.as_any_object())
@@ -58,7 +107,7 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
         }
 
         // AppKit suppresses `keyUp:` while Cmd is held; forward directly to the key window.
-        if event.event_type() == NSEventType::KeyUp
+        if event_type == NSEventType::KeyUp
             && event.modifier_flags().contains(NSEventModifierFlags::Command)
         {
             if let Some(key_window) = app.key_window() {
@@ -70,8 +119,10 @@ unsafe extern "C-unwind" fn send_event(app_ptr: *mut NSApplication, sel: Sel, ev
             return;
         }
 
-        if let Some(delegate) = RuneApplicationDelegate::get(mtm) {
-            maybe_dispatch_device_event(&delegate, event);
+        if load_device_events_mode() != DeviceEvents::Never
+            && let Some(delegate) = RuneApplicationDelegate::get(mtm)
+        {
+            maybe_dispatch_device_event(&delegate, event, event_type);
         }
     }
 
@@ -226,11 +277,15 @@ pub(super) fn dispatch_ctrl_key_to_target(
     }
 }
 
-fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEvent) {
+fn maybe_dispatch_device_event(
+    delegate: &RuneApplicationDelegate,
+    event: &NSEvent,
+    event_type: NSEventType,
+) {
     if !delegate.allows_device_events() {
         return;
     }
-    match event.event_type() {
+    match event_type {
         NSEventType::MouseMoved
         | NSEventType::LeftMouseDragged
         | NSEventType::OtherMouseDragged
@@ -265,3 +320,7 @@ fn maybe_dispatch_device_event(delegate: &RuneApplicationDelegate, event: &NSEve
         _ => {}
     }
 }
+
+#[cfg(test)]
+#[path = "send_event_fast_tests.rs"]
+mod fast_tests;

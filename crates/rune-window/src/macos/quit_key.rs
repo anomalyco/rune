@@ -245,13 +245,14 @@ pub(crate) fn handle_send_event(
     mtm: MainThreadMarker,
     app: &NSApplication,
     event: &NSEvent,
+    event_type: NSEventType,
 ) -> bool {
     if !ARMED.get() {
         return false;
     }
     let mut tracker = TRACKER.get();
     let active = tracker.is_active();
-    let input = match event.event_type() {
+    let input = match event_type {
         NSEventType::KeyDown => {
             if is_command_only(event.modifier_flags().bits()) && is_quit_key_event(event) {
                 QuitKeyInput::QuitKeyDown {
