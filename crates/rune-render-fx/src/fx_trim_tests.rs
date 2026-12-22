@@ -896,3 +896,94 @@ fn visible_idle_give_back_keeps_plan_guard_and_baseline_warm_for_flat_and_cached
     assert_eq!(cached_r.layer_stats().extra_passes, 0);
     assert!(cached_r.can_keep_unchanged_layers(cached.len(), vp, &staging));
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn visible_idle_give_back_preserves_borrowed_over_budget_elided_cache() {
+    use bytemuck::Zeroable;
+
+    use crate::RendererFxAccessExt as _;
+    use crate::layers::Disposition;
+    use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Offscreen, Renderer};
+
+    crate::install_fx_bootstrap();
+    crate::layers::register_layer_effects();
+    let Some((device, queue)) = fx_test_device_and_queue() else { return };
+
+    let vp = (128u32, 128u32);
+    let out = Offscreen::with_format(&device, vp.0, vp.1, OFFSCREEN_FORMAT);
+    let readback = device.adapter_info().backend != rune_gpu::Backend::Noop;
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    renderer.set_host_hooks(Some(std::sync::Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let images = rune_image::pixels::ImageAtlas::default();
+
+    let mut begin = Instance::begin_layer([16.0, 16.0, 48.0, 48.0], NO_CLIP, LayerSpec::default());
+    begin.params[3] = 1.0;
+    begin.radii = crate::pack_u64_f32(55);
+    begin.uv = crate::pack_u64_f32(1);
+    let rect = Instance {
+        rect: [16.0, 16.0, 48.0, 48.0],
+        fill: [0.2, 0.8, 0.4, 1.0],
+        params: [0.0, KIND_RECT, 0.0, 1.0],
+        clip: NO_CLIP,
+        ..Instance::zeroed()
+    };
+    let seeded = [begin, rect, Instance::end_layer()];
+    let elided = [begin, Instance::end_layer()];
+    let draw_once = |r: &Renderer| {
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &out.view, [0.0, 0.0, 0.0, 1.0]);
+        if readback {
+            out.copy(&mut enc);
+        }
+        let _ = r.submit(&queue, enc);
+        if readback {
+            Some(out.read(&device))
+        } else {
+            rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+            None
+        }
+    };
+
+    // Frame 1 seeds the cache target under the default budget.
+    renderer.next_instances(1, None, &seeded);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &seeded, vp);
+    let _ = draw_once(&renderer);
+    let cached_id = renderer.layers_fx().targets[0].as_ref().expect("seeded cache").identity;
+    assert_eq!(atlas.resident_caches.get(&55), Some(&1));
+
+    // Frame 2 shrinks budget to 0 and submits an elided marker-only scope, borrowing the texture
+    // with `Disposition::Cached { cache: None }` (`t.cache == None`).
+    renderer.set_cache_budget(0);
+    renderer.next_instances(2, None, &elided);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &elided, vp);
+    let before_px = draw_once(&renderer);
+    {
+        let fx = renderer.layers_fx();
+        assert!(matches!(fx.planner.dispositions[0], Disposition::Cached { cache: None, .. }));
+        assert!(fx.targets[0].as_ref().is_some_and(|t| t.identity == cached_id && t.cache.is_none()));
+    }
+    if let Some(px) = &before_px {
+        let off = ((32 * vp.0 + 32) * 4) as usize;
+        assert!(px[off + 1] > 150 && px[off + 3] == 255, "borrowed cache must draw green pixels");
+    }
+
+    // Visible idle rest must keep the borrowed target alive and leave plan_guard/baseline intact.
+    let guard_before = renderer.layers_fx().plan_guard;
+    let (gen_before, seq_before) = (renderer.uploads.buffer_gen, renderer.prepare_seq());
+    renderer.give_back(false, &mut atlas.resident_caches, &images);
+    {
+        let fx = renderer.layers_fx();
+        assert!(fx.targets[0].as_ref().is_some_and(|t| t.identity == cached_id && t.cache.is_none()));
+        assert!(fx.plan_guard == guard_before);
+    }
+    assert_eq!((renderer.uploads.buffer_gen, renderer.prepare_seq()), (gen_before, seq_before));
+    assert_eq!((renderer.layer_stats().targets, renderer.layer_stats().extra_passes), (1, 0));
+
+    // Direct first-wake draw without re-preparing must reproduce the borrowed cache pixels.
+    let wake_px = draw_once(&renderer);
+    if readback {
+        assert_eq!(wake_px, before_px, "first-wake draw must match borrowed over-budget cache pixels");
+    }
+}

@@ -461,7 +461,14 @@ fn overlay_idle_rest_after_24_resizes_retires_metal_submissions_and_releases_spa
     draw_at(&mut overlay, 440, 208);
     gpu.device.poll(rune_gpu::PollType::wait_indefinitely()).expect("baseline poll");
     #[cfg(all(target_os = "macos", feature = "test-gpu-counters"))]
-    let base_textures = gpu.device.get_internal_counters().hal.textures.read();
+    let (base_textures, base_tracked, base_layers) = {
+        let r = overlay.core.renderer.as_ref().unwrap();
+        (
+            gpu.device.get_internal_counters().hal.textures.read(),
+            r.gpu_resource_usage().texture_totals().count as isize,
+            r.layer_stats().targets as isize,
+        )
+    };
 
     // 24 rapid resizes without intermediate polls, ending back at (440, 208).
     for i in 1..=23u32 {
@@ -492,10 +499,20 @@ fn overlay_idle_rest_after_24_resizes_retires_metal_submissions_and_releases_spa
     #[cfg(target_os = "macos")]
     assert!(retired.load(Ordering::Acquire), "macOS idle rest must poll and retire completed Metal command buffers");
     #[cfg(all(target_os = "macos", feature = "test-gpu-counters"))]
-    assert!(
-        gpu.device.get_internal_counters().hal.textures.read() <= base_textures,
-        "24 resizes followed by idle rest must leave no extra live HAL textures",
-    );
+    {
+        let r = overlay.core.renderer.as_ref().unwrap();
+        let after_tracked = r.gpu_resource_usage().texture_totals().count as isize;
+        assert_eq!(
+            (base_layers, r.layer_stats().targets),
+            (2, 1),
+            "idle rest must drop the 1 uncached opacity layer and keep the 1 El::cache target",
+        );
+        assert_eq!(
+            gpu.device.get_internal_counters().hal.textures.read(),
+            base_textures + (after_tracked - base_tracked),
+            "24 resizes followed by idle rest must match exact tracked texture delta",
+        );
+    }
 }
 #[test]
 fn should_poll_on_idle_rest_polls_on_macos_and_only_for_oversized_uploads_elsewhere() {

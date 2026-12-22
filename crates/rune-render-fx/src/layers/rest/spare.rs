@@ -41,7 +41,9 @@ pub(super) fn has_released_plan_target(fx: &Layers) -> bool {
     fx.plan_guard.is_none()
         && !fx.plan.is_empty()
         && fx.planner.dispositions.iter().take(fx.plan.len()).enumerate().any(|(i, d)| match d {
-            Disposition::Render { .. } => fx.targets.get(i).is_none_or(Option::is_none),
+            Disposition::Render { .. } | Disposition::Cached { .. } => {
+                fx.targets.get(i).is_none_or(Option::is_none)
+            }
             Disposition::BlurAtlas { .. } => !fx.blur_atlas.has_active(),
             Disposition::ScrollFadeBlur { .. } => !fx.scroll_fade_blur.has_targets(),
             _ => false,
@@ -49,22 +51,29 @@ pub(super) fn has_released_plan_target(fx: &Layers) -> bool {
 }
 
 /// Releases ephemeral uncached layer targets and effect scratch textures at visible idle rest
-/// while preserving active monolithic/tiled `El::cache` targets and skipping targets referenced by
-/// an unsubmitted command buffer. Returns `true` when any GPU target or blur-pool texture dropped.
+/// while preserving active monolithic/tiled `El::cache` targets, borrowed over-budget elided
+/// `Disposition::Cached { cache: None }` targets, and targets referenced by an unsubmitted
+/// command buffer. Returns `true` when any GPU target or blur-pool texture dropped.
 fn release_ephemeral_targets_at_rest(fx: &mut Layers) -> bool {
     let mut dropped = false;
     let mut any_busy_target = false;
+    let plan_len = fx.plan.len();
     for (index, slot) in fx.targets.iter_mut().enumerate() {
         let Some(t) = slot.as_ref() else { continue };
         if sync_busy(&t.encode_sync) {
             any_busy_target = true;
             continue;
         }
-        if t.cache.is_none() {
+        // `fx.planner.dispositions` is indexed 1:1 with `fx.plan` and `fx.targets` (only `Render`
+        // and `Cached` hold targets); `give_back_layers_post_impl` drops any leftover `t.blur` /
+        // `t.shader` scratch on `Disposition::Cached` without invalidating the plan.
+        let disp = fx.planner.dispositions.get(index).filter(|_| index < plan_len).copied();
+        let keep_cached = matches!(disp, Some(Disposition::Cached { .. } | Disposition::Tiled { .. }));
+        if t.cache.is_none() && !keep_cached {
             *slot = None;
             dropped = true;
         } else if t.blur.is_some()
-            && matches!(fx.planner.dispositions.get(index), Some(Disposition::Render { .. }))
+            && matches!(disp, Some(Disposition::Render { .. }))
             && let Some(t) = slot.as_mut()
         {
             t.blur = None;
