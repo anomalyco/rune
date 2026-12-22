@@ -14,7 +14,7 @@ use crate::runtime::rect::intersect;
 use super::fast::invalidate_keep_chain;
 use super::super::shift::{
     self, CLIP_HIT, HAS_ATLAS_GLYPH, HAS_LAYER, HAS_OUTLINE_GLYPH, HAS_TEXT_FADE,
-    HAS_UNBOXED_SHAPE, INNER_CLIP, INNER_HOVER, INNER_ROUND, SHIFT_OFF, SHIFT_VIS,
+    HAS_UNBOXED_SHAPE, INNER_CLIP, INNER_GROUP_HIDDEN, INNER_HOVER, INNER_ROUND, SHIFT_OFF, SHIFT_VIS,
     is_pow2_scale, shift_offset,
 };
 use super::*;
@@ -323,6 +323,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             let (vinh_clip, vinh_paint_clip) = self.paint.inh_clips_of(&vinh);
             let vcold = self.paint.inh_cold_of(&vinh);
             let vmod = self.paint.inh_mod_of(&vinh);
+            let bounded_outer_group = vcold.group_rect != inh::DEFAULT_GROUP_RECT;
             if vmod.scale != 1.0 || vmod.turn != 0 || vinh.in_cache() || vinh.skip_paint() || vinh.anchor_hidden()
                 || vcold.anchor != vcold.anchor_to || vcold.rounded.is_some() || vcold.blur != 0.0
                 || vcold.snap_layer != 0 || vcold.cover != [0.0; 2] || vcold.press_off_by != [0.0; 2]
@@ -330,6 +331,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                 || vcold.rigid_corr != [0.0; 2]
                 || vcold.snap_parent.is_some_and(|p| p.left_moving())
                 || vinh_paint_clip.iter().any(|e| e.abs() >= 1e6)
+                || (bounded_outer_group && vcold.group_hidden)
             {
                 continue;
             }
@@ -399,6 +401,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     || (axes_x && m.text_spec().is_some_and(|t| t.cold.has_nowrap_line_layout()))
                     || (has_active_tracks && store.is_animating(m.id, rune_motion::prop::OPACITY))
                     || self.paint.inh_scratch[j].snap_off() || !rec.keep() || sr.contain != 0 || (sr.extra_flags & (shift::HAS_CLIPPED_SHADOW | shift::HAS_SUB_HALF_PX)) != 0
+                    || (bounded_outer_group && (sr.flags & INNER_GROUP_HIDDEN) != 0)
                 {
                     ok = false; break;
                 }

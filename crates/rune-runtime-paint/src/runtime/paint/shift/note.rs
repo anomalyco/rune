@@ -107,11 +107,14 @@ fn bump_atlas_page(
         bounds[3] = bounds[3].max(reach_b);
         c.growth_bottom.is_some_and(|gb| !gb.is_finite() || gb <= reach_b)
     });
+    // Hidden hover owners (e.g. `hover_group_pointer` inside `.group_opacity(0.0, 1.0)`) stay
+    // eligible here: `build/finish` intersects `group_rect`/`hit_rect` only under `group_hidden`,
+    // and `shift::plan`, `siblings`, `plan_layout_shift`, and `cycle::scroll` all reject non-rigid
+    // outer `group_rect`s whenever `group_hidden` or `INNER_GROUP_HIDDEN` is set.
     let base_common_ok = n.vis.cutouts.is_empty()
         && info.unmasked
         && !n.collapsing()
         && n.vis.clip.is_none_or(|f| f == [0.0; 4])
-        && !(info.hover_owner && info.effective_opacity <= 0.001)
         && n.vis.cold.get().is_none_or(|c| c.mask.is_none() && c.motion_blur.is_none())
         && n.growth.is_none()
         && !(n.virtual_list()
