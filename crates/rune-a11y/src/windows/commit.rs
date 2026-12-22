@@ -104,6 +104,7 @@ impl CommitHandle {
                     context
                         .read_tree()
                         .focus()
+                        .filter(|node| !super::document::should_suppress_focus_event(None, node))
                         .and_then(|node| focus_event(context, node.id()))
                         .map(|ev| QueuedEvents::from_queue(vec![ev]))
                 })

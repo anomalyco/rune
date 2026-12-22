@@ -115,16 +115,15 @@ impl<'a> NodeRef<'a> {
     }
 
     pub fn supports_text_ranges(&self) -> bool {
-        self.role() == Role::Document
-            || ((self.is_text_input()
-                || matches!(self.role(), Role::Label | Role::RootWebArea | Role::Terminal))
+        matches!(self.role(), Role::Document | Role::RootWebArea)
+            || ((self.is_text_input() || matches!(self.role(), Role::Label | Role::Terminal))
                 && self.text_runs().next().is_some())
     }
 
     fn document_start_inner(&self) -> InnerPosition<'a> {
         match self.text_runs().next() {
             Some(node) => InnerPosition { node, character_index: 0 },
-            None if self.role() == Role::Document => {
+            None if matches!(self.role(), Role::Document | Role::RootWebArea) => {
                 InnerPosition { node: *self, character_index: 0 }
             }
             None => panic!("text_runs must be non-empty"),
@@ -144,7 +143,7 @@ impl<'a> NodeRef<'a> {
                 node,
                 character_index: node.data().character_lengths().len(),
             },
-            None if self.role() == Role::Document => {
+            None if matches!(self.role(), Role::Document | Role::RootWebArea) => {
                 InnerPosition { node: *self, character_index: 0 }
             }
             None => panic!("text_runs must be non-empty"),

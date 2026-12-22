@@ -718,6 +718,7 @@ fn is_allowed_focus_role(role: Role) -> bool {
             Role::Window
                 | Role::Application
                 | Role::Document
+                | Role::RootWebArea
                 | Role::ScrollView
                 | Role::Dialog
                 | Role::AlertDialog

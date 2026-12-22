@@ -107,7 +107,7 @@ pub(crate) fn ns_role(node: &NodeRef<'_>) -> *const AnyObject {
                 }
             }
             Role::DefaultButton => NSAccessibilityButtonRole,
-            Role::Pane => NSAccessibilityUnknownRole,
+            Role::Pane => NSAccessibilityGroupRole,
             Role::RowHeader => NSAccessibilityCellRole,
             Role::ColumnHeader => NSAccessibilityCellRole,
             Role::RowGroup => NSAccessibilityGroupRole,

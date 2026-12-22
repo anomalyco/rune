@@ -42,7 +42,9 @@ pub(super) fn is_text_run_in_root(node: &NodeRef<'_>, root_id: NodeId) -> bool {
 
 #[inline]
 fn is_empty_document_anchor(node: &NodeRef<'_>, root_id: NodeId) -> bool {
-    node.id() == root_id && node.role() == Role::Document && node.text_runs().next().is_none()
+    node.id() == root_id
+        && matches!(node.role(), Role::Document | Role::RootWebArea)
+        && node.text_runs().next().is_none()
 }
 
 #[inline]
@@ -293,7 +295,12 @@ impl<'a> TextPosition<'a> {
 
     #[inline]
     fn is_word_paragraph_start(&self) -> bool {
-        self.is_paragraph_start() && self.run_starts_with_word(&self.inner.node)
+        let starts_block = self.is_paragraph_start()
+            || (self.is_line_start()
+                && matches!(self.root_node.role(), Role::Document | Role::RootWebArea)
+                && self.inner.biased_to_end(&self.root_node).node.parent_id()
+                    != self.inner.node.parent_id());
+        starts_block && self.run_starts_with_word(&self.inner.node)
     }
 
     #[inline]

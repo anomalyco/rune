@@ -809,10 +809,10 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
     let r_b2 = rfc(2);
     let r_next = rfc(7);
 
-    for (r, aid) in [
-        (&r_link, "link-1"),
-        (&r_copy, "copy-1"),
-        (&r_fork, "fork-1"),
+    for (r, aid, next_expected) in [
+        (&r_link, "link-1", "￼"),
+        (&r_copy, "copy-1", "￼"),
+        (&r_fork, "fork-1", "Next line"),
     ] {
         // Non-collapsed 1-cell U+FFFC range so NVDA UIAWebTextInfo does not report "blank".
         // SAFETY: in-process COM provider calls in unit test.
@@ -884,7 +884,7 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
             test_client::range_expand_to_enclosing_unit(&cloned, TextUnit_Line).unwrap();
             assert_eq!(enclosing(&cloned), aid);
 
-            // Moving forward 1 line exits cleanly to the following text line.
+            // Moving forward 1 line visits each consecutive embedded control, then exits to text.
             let mut moved = 0i32;
             (cloned.vtbl().Move)(cloned.as_raw(), TextUnit_Line, 1, &mut moved)
                 .ok()
@@ -894,7 +894,7 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
                 test_client::range_get_text(&cloned, -1)
                     .unwrap()
                     .to_string_lossy(),
-                "Next line"
+                next_expected
             );
         }
     }
@@ -944,7 +944,8 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
         );
     }
 
-    // Removing the embedded child marks its range stale with UIA_E_ELEMENTNOTAVAILABLE.
+    // Removing the embedded child while the owning Document stays alive re-anchors the range
+    // (matching Chromium AXPosition::AsValidPosition; NVDA makeTextInfo only catches RuntimeError).
     let mut handler = AdapterChangeHandler::new(&ctx);
     let mut tree = ctx.write_tree();
     let mut updated_doc = box_node(Role::Document, vec![NodeId(2), NodeId(7)]);
@@ -962,7 +963,25 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
     drop(tree);
     let mut stale_enc = ptr::null_mut();
     // SAFETY: in-process COM provider call in unit test.
-    let hr = unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut stale_enc) };
-    assert_eq!(hr, element_not_available());
-    assert!(stale_enc.is_null());
+    assert_eq!(unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut stale_enc) }, HResult::S_OK);
+    // SAFETY: `GetEnclosingElement` returned an owned `IRawElementProviderSimple`.
+    let recovered = unsafe { ComPtr::<IRawElementProviderSimple>::from_raw(stale_enc) }.unwrap();
+    assert_eq!(prop_bstr(&recovered, UIA_AutomationIdPropertyId), "doc");
+
+    // Removing the Document itself still returns UIA_E_ELEMENTNOTAVAILABLE with a null out-pointer.
+    let mut rm_handler = AdapterChangeHandler::new(&ctx);
+    ctx.write_tree().apply_update(
+        TreeUpdate {
+            nodes: vec![(NodeId(0), box_node(Role::Window, vec![]))],
+            tree: None,
+            tree_id: TreeId::ROOT,
+            focus: NodeId(0),
+            kind: UpdateKind::Incremental,
+        },
+        &mut rm_handler,
+    );
+    let mut dead_enc = ptr::null_mut();
+    // SAFETY: in-process COM provider call in unit test.
+    assert_eq!(unsafe { (r_copy.vtbl().GetEnclosingElement)(r_copy.as_raw(), &mut dead_enc) }, element_not_available());
+    assert!(dead_enc.is_null());
 }

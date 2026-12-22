@@ -313,7 +313,10 @@ impl NodeWrapper<'_> {
     }
 
     pub(crate) fn is_enabled(&self) -> bool { !self.node.is_disabled() }
-    pub(crate) fn is_focusable(&self) -> bool { self.node.is_focusable(&filter) }
+    pub(crate) fn is_focusable(&self) -> bool {
+        self.node.is_focusable(&filter)
+            && super::document::primary_focusable_document_child(self.node).is_none()
+    }
     pub(crate) fn is_focused(&self) -> bool { self.node.is_focused() }
 
     pub(crate) fn live_setting(&self) -> LiveSetting {

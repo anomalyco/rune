@@ -103,7 +103,7 @@ impl RoleSpec {
     }
 }
 
-pub(super) const ROLES_LEN: usize = 88;
+pub(super) const ROLES_LEN: usize = 90;
 
 /// Compile-time source of [`ROLES`] for `const fn` table generation inside `roles.rs`.
 pub(super) const ROLES_DATA: [RoleSpec; ROLES_LEN] = [
@@ -200,6 +200,8 @@ pub(super) const ROLES_DATA: [RoleSpec; ROLES_LEN] = [
     RoleSpec::new("sidebar-grip", AkRole::Separator),
     RoleSpec::new("presentation", AkRole::Omit),
     RoleSpec::role("application", Role::Application).aria_container(),
+    RoleSpec::role("pane", Role::Pane),
+    RoleSpec::role("root_web_area", Role::RootWebArea),
 ];
 
 static ROLES_TABLE: [RoleSpec; ROLES_LEN] = ROLES_DATA;

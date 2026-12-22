@@ -296,7 +296,11 @@ impl PlatformRange {
             let context = self.upgrade_context()?;
             if context.is_placeholder.load(Ordering::SeqCst) { return Err(element_not_enabled()); }
             let tree = context.read_tree();
-            let range = self.upgrade_for_read(&tree)?;
+            let (range, healed) = {
+                let st = self.read_state();
+                super::text_move::upgrade_range_checked(runs(&st)?, &tree)?
+            };
+            if healed { *self.write_state() = State::Runs(range.downgrade()); }
             if range.node().is_disabled() { return Err(element_not_enabled()); }
             let request = f(range, &tree);
             context.submit_action(tree, request);

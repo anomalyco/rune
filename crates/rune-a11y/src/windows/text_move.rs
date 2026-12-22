@@ -160,8 +160,21 @@ fn long_special_step(
     (cur, if forward { moved } else { -moved })
 }
 
+pub(crate) fn upgrade_range_checked<'a>(
+    weak: &WeakRange,
+    tree: &'a A11yTree,
+) -> ComResult<(Range<'a>, bool)> {
+    match weak.upgrade(tree) {
+        Some(range) => Ok((range, false)),
+        None => weak
+            .reanchor_document(tree)
+            .map(|range| (range, true))
+            .ok_or_else(element_not_available),
+    }
+}
+
 pub(crate) fn upgrade_range<'a>(weak: &WeakRange, tree: &'a A11yTree) -> ComResult<Range<'a>> {
-    weak.upgrade(tree).ok_or_else(element_not_available)
+    upgrade_range_checked(weak, tree).map(|(range, _)| range)
 }
 
 pub(crate) fn upgrade_range_node<'a>(
@@ -268,7 +281,7 @@ pub(crate) fn back_to_unit_start(start: Position<'_>, unit: TextUnit) -> ComResu
     }
 }
 
-fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
+pub(super) fn move_forward_to_start(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.forward_to_character_start()),
         TextUnit_Format => Ok(pos.forward_to_format_start()),
@@ -294,7 +307,7 @@ pub(crate) fn move_forward_to_end(pos: Position<'_>, unit: TextUnit) -> ComResul
     }
 }
 
-fn move_backward(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
+pub(super) fn move_backward(pos: Position<'_>, unit: TextUnit) -> ComResult<Position<'_>> {
     match unit {
         TextUnit_Character => Ok(pos.backward_to_character_start()),
         TextUnit_Format => Ok(pos.backward_to_format_start()),
@@ -460,7 +473,7 @@ impl super::node::PlatformNode {
             return Ok(SupportedTextSelection_Single);
         }
         self.resolve_for_text_pattern(|node| {
-            if node.has_text_selection() || node.role() == Role::Document {
+            if node.has_text_selection() || matches!(node.role(), Role::Document | Role::RootWebArea) {
                 Ok(SupportedTextSelection_Single)
             } else {
                 Ok(SupportedTextSelection_None)
@@ -660,17 +673,26 @@ impl PlatformRange {
                 Ok(())
             });
         }
-        self.write(|range| {
+        self.with_tree(|tree| {
+            let mut state = self.write_state();
+            let (mut range, _) = upgrade_range_checked(runs(&state)?, tree)?;
             let start = range.start();
             if unit == TextUnit_Character && start.is_document_end() {
+                *state = State::Runs(range.downgrade());
                 return Ok(());
             }
-            let start = back_to_unit_start(start, unit)?;
-            range.set_start(start);
-            if !start.is_document_end() {
-                let end = move_forward_to_end(start, unit)?;
-                range.set_end(end);
+            if range.is_degenerate()
+                && start.is_document_end()
+                && let Some(st) = super::doc_unit::expand_runs_trailing_embedded(tree, *range.node(), start)?
+            {
+                *state = st;
+                return Ok(());
             }
+            let root = *range.node();
+            let (start, end) = super::doc_unit::expand_bounds_clamped(tree, &root, start, unit)?;
+            range.set_start(start);
+            if let Some(end) = end { range.set_end(end); }
+            *state = State::Runs(range.downgrade());
             Ok(())
         })
     }
@@ -718,9 +740,13 @@ impl PlatformRange {
         }
         self.with_tree(|tree| {
             let mut state = self.write_state();
-            let range = upgrade_range(runs(&state)?, tree)?;
+            let (range, healed) = upgrade_range_checked(runs(&state)?, tree)?;
             let (next, moved) = super::embedded_move::move_runs_unit(tree, range, unit, count)?;
-            if let Some(st) = next { *state = st; }
+            if let Some(st) = next {
+                *state = st;
+            } else if healed {
+                *state = State::Runs(range.downgrade());
+            }
             Ok(moved)
         })
     }
@@ -755,9 +781,13 @@ impl PlatformRange {
         }
         self.with_tree(|tree| {
             let mut state = self.write_state();
-            let range = upgrade_range(runs(&state)?, tree)?;
+            let (range, healed) = upgrade_range_checked(runs(&state)?, tree)?;
             let (next, moved) = super::embedded_move::move_runs_endpoint(tree, range, endpoint, unit, count)?;
-            if let Some(st) = next { *state = st; }
+            if let Some(st) = next {
+                *state = st;
+            } else if healed {
+                *state = State::Runs(range.downgrade());
+            }
             Ok(moved)
         })
     }

@@ -413,7 +413,7 @@ impl<'a> NodeRef<'a> {
     pub fn is_invocable(&self, filter: &impl Fn(&NodeRef<'_>) -> FilterResult) -> bool {
         self.is_clickable(filter)
             && !self.is_text_input()
-            && !matches!(self.role(), Role::Document | Role::Terminal)
+            && !matches!(self.role(), Role::Document | Role::RootWebArea | Role::Terminal)
             && !self.supports_toggle()
             && (!self.supports_expand_collapse()
                 || matches!(self.role(), Role::Button | Role::DefaultButton))

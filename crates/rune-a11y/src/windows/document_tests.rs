@@ -404,8 +404,34 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
         range_from_child_raw(&tp, simple_of(&other_ctx, NodeId(3)).as_raw()).map(|_| ()),
         Err(invalid_arg())
     );
-    // Self, ancestor, sibling outside doc, and descendants inside nested input/document.
-    for bad in [NodeId(1), NodeId(0), NodeId(20), NodeId(14), NodeId(15), NodeId(17), NodeId(18)] {
+    // Document self returns its full DocumentRange (matching Chromium / NVDA quick-nav).
+    let r_self = range_from_child_raw(&tp, simple_of(&ctx, NodeId(1)).as_raw()).unwrap();
+    // SAFETY: in-process COM calls in unit test.
+    unsafe {
+        let doc = test_client::document_range(&tp).unwrap();
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_self,
+                TextPatternRangeEndpoint_Start,
+                &doc,
+                TextPatternRangeEndpoint_Start,
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            test_client::range_compare_endpoints(
+                &r_self,
+                TextPatternRangeEndpoint_End,
+                &doc,
+                TextPatternRangeEndpoint_End,
+            )
+            .unwrap(),
+            0
+        );
+    }
+    // Ancestor, sibling outside doc, and descendants inside nested input/document.
+    for bad in [NodeId(0), NodeId(20), NodeId(14), NodeId(15), NodeId(17), NodeId(18)] {
         assert_eq!(
             range_from_child_raw(&tp, simple_of(&ctx, bad).as_raw()).map(|_| ()),
             Err(invalid_arg()),
@@ -772,7 +798,6 @@ fn text_changed_bubbles_through_hidden_intermediate_paragraph_and_stops_at_input
 #[test]
 fn empty_document_exposes_text_pattern_and_single_selection() {
     use super::com::ITextProvider2;
-    use super::util::element_not_available;
 
     let supported_sel = |tp: &ComPtr<ITextProvider>| -> SupportedTextSelection {
         let mut out = SupportedTextSelection_None;
@@ -844,8 +869,12 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
             kind: UpdateKind::Incremental,
         },
     );
-    // SAFETY: in-process COM provider call in unit test.
-    assert_eq!(unsafe { test_client::range_get_text(&r, -1) }.map(|_| ()), Err(element_not_available()));
+    // Owning Document is still alive: stale empty_runs ranges recover cleanly instead of returning
+    // UIA_E_ELEMENTNOTAVAILABLE (NVDA UIAWebTreeInterceptor.makeTextInfo only catches RuntimeError).
+    // `r` expanded onto `btn` above while `cloned` stayed on the full document span.
+    assert_eq!(range_text(&cloned), "hi");
+    assert_eq!(range_text(&r), "\u{FFFC}");
+    assert_eq!(enclosing_id(&r), "btn");
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
     assert_eq!(range_text(&r), "hi");
