@@ -5,6 +5,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use bytemuck::Zeroable;
 
@@ -83,6 +84,17 @@ fn new_renderer(device: &rune_gpu::Device) -> Renderer {
     let mut r = Renderer::new(device, OFFSCREEN_FORMAT);
     r.set_host_hooks(Some(Arc::new(LiveHostHooks)));
     r
+}
+
+fn assert_blur_atlas_active(r: &Renderer, context: &str) {
+    let ba = &r.layers_fx().blur_atlas;
+    assert!(
+        ba.has_active(),
+        "expected active blur atlas for {context} (working={}, pipelines={}, active_pages={})",
+        r.breakers.blur_atlas.working(),
+        ba.pipelines.is_some(),
+        ba.active_pages,
+    );
 }
 
 fn rect_inst(rect: [f32; 4], fill: [f32; 4]) -> Instance {
@@ -165,9 +177,7 @@ fn gate_a_skip_and_incremental_survive_trim_unused_and_give_back_across_tiers() 
 
         let s1 = build(false);
         let base_px = run_ui_frame(&ctx, &mut r, &mut atlas, &target, vp, clear, 1, &s1);
-        if !r.layers_fx().blur_atlas.has_active() {
-            return;
-        }
+        assert_blur_atlas_active(&r, "Small/Direct/Reduced baseline");
         {
             let ba = &r.layers_fx().blur_atlas;
             assert_eq!(ba.active_pages().len(), 1);
@@ -243,9 +253,7 @@ fn gate_a_skip_and_incremental_survive_trim_unused_and_give_back_across_tiers() 
         let mut s1 = Vec::new();
         push_blurred(&mut s1, [24.0, 24.0, 48.0, 48.0], 2.0, [1.0, 0.1, 0.1, 1.0]);
         let _f1 = run_ui_frame(&ctx, &mut r, &mut atlas, &target, vp, clear, 1, &s1);
-        if !r.layers_fx().blur_atlas.has_active() {
-            return;
-        }
+        assert_blur_atlas_active(&r, "Incremental tile 0 baseline");
         assert!(r.layers_fx().blur_atlas.active_pages()[0].capture_cmds_full);
 
         let mut s2 = s1.clone();
@@ -308,9 +316,7 @@ fn gate_b_disjoint_loop_replans_once_after_trim_and_recovers_pixels() {
     // Frame 1: Full capture without extra layer.
     let (s_init, _) = build(false);
     let _f1 = run_ui_frame(&ctx, &mut r, &mut atlas, &target, vp, clear, 10, &s_init);
-    if !r.layers_fx().blur_atlas.has_active() {
-        return;
-    }
+    assert_blur_atlas_active(&r, "Gate B initial frame");
 
     // Frame 2 + retained-damage priming with extra layer -> `Skip` with `capture_cmds_full == false`.
     let (mut scene, indicator_idx) = build(true);
@@ -353,6 +359,7 @@ fn gate_b_disjoint_loop_replans_once_after_trim_and_recovers_pixels() {
     // Trim invalidates projections; 5 consecutive disjoint `arm_loop` frames must re-plan once.
     r.trim_unused(&mut resident, &images);
     let prepares_before = r.layers_fx().prepares;
+    let captures_before = r.layers_fx().blur_atlas.capture_passes_encoded.load(Ordering::Relaxed);
     for k in 0..5u32 {
         scene[indicator_idx as usize].fill = [0.1 * (k as f32 + 1.0), 0.85, 0.2, 1.0];
         let armed = r.arm_loop(
@@ -379,16 +386,32 @@ fn gate_b_disjoint_loop_replans_once_after_trim_and_recovers_pixels() {
         );
         let _sub = r.submit(&ctx.queue, enc);
         rune_gpu::health::poll(&ctx.device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+        let fx = r.layers_fx();
         assert_eq!(
-            r.layers_fx().prepares,
+            fx.prepares,
             prepares_before + 1,
             "frame {k}: expected exactly one re-plan after trim_unused",
         );
-        assert!(r.layers_fx().blur_atlas.active_pages()[0].capture_cmds_full);
+        assert_eq!(
+            fx.blur_atlas.capture_passes_encoded.load(Ordering::Relaxed),
+            captures_before,
+            "frame {k}: disjoint loop frame must not encode a blur-atlas capture pass",
+        );
+        let page = &fx.blur_atlas.active_pages()[0];
+        assert!(page.capture_cmds_full, "frame {k}: expected complete capture_cmds");
+        assert!(
+            !page.encode_sync.is_confirmed(),
+            "frame {k}: encode_sync must remain unconfirmed across disjoint loop frames",
+        );
     }
 
     // Whole-frame draw replays the armed `Full` capture directly and keeps the blur intact.
     let recovered_px = draw_and_read(&ctx, &mut r, &target, clear);
+    assert_eq!(
+        r.layers_fx().blur_atlas.capture_passes_encoded.load(Ordering::Relaxed),
+        captures_before + 1,
+        "recovery draw must encode exactly one blur-atlas capture pass",
+    );
     if let (Some(base), Some(rec)) = (&base_px, &recovered_px) {
         assert_eq!(px_at(rec, vp.0, 48, 48), px_at(base, vp.0, 48, 48), "blur vanished on recovery");
     }
@@ -415,9 +438,7 @@ fn tile_slot_unconfirmed_rejects_can_keep_blur_atlas_layer() {
     let mut scene = Vec::new();
     push_blurred(&mut scene, [24.0, 24.0, 48.0, 48.0], 2.0, [0.9, 0.3, 0.2, 1.0]);
     let _f1 = run_ui_frame(&g, &mut r, &mut atlas, &target, vp, [0.0, 0.0, 0.0, 1.0], 1, &scene);
-    if !r.layers_fx().blur_atlas.has_active() {
-        return;
-    }
+    assert_blur_atlas_active(&r, "tile-slot confirmation baseline");
 
     // Attach a confirmed `TileCaptureSlot` to tile 0 alongside the confirmed page capture slot.
     let ts = r.make_tile_capture_slot(&g.device);
@@ -476,9 +497,7 @@ fn sync_kept_layer_reuse_leaves_unconfirmed_incomplete_page_skipped() {
     let mut s1 = Vec::new();
     push_blurred(&mut s1, [24.0, 24.0, 48.0, 48.0], 2.0, [0.95, 0.2, 0.2, 1.0]);
     let base_px = run_ui_frame(&g, &mut r, &mut atlas, &target, vp, clear, 1, &s1);
-    if !r.layers_fx().blur_atlas.has_active() {
-        return;
-    }
+    assert_blur_atlas_active(&r, "sync_kept_layer_reuse defense-in-depth baseline");
 
     let mut s2 = s1.clone();
     s2.push(Instance::begin_layer([180.0, 80.0, 16.0, 16.0], NO_CLIP, LayerSpec::default()));
