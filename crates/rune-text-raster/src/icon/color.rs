@@ -59,6 +59,9 @@ pub struct ColorIcons {
     #[cfg(feature = "svg")]
     doc_bytes: usize,
     pub bytes: usize,
+    has_used: bool,
+    #[cfg(feature = "svg")]
+    docs_has_used: bool,
     gauge: crate::atlas::cache_gauge::CacheLease,
 }
 
@@ -214,6 +217,16 @@ impl ColorIcons {
         self.dynamic_kinds.len()
     }
 
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn has_used(&self) -> bool {
+        self.has_used
+    }
+
+    #[cfg(all(any(test, feature = "test-hooks"), feature = "svg"))]
+    pub fn docs_has_used(&self) -> bool {
+        self.docs_has_used
+    }
+
     pub fn evict_dynamic(&mut self, id: u64) {
         let removed_kind = self.dynamic_kinds.remove(&id).is_some();
         let key = IconCacheKey::Dynamic(id);
@@ -229,6 +242,7 @@ impl ColorIcons {
                 true
             }
         });
+        self.has_used &= !self.images.is_empty() || !self.dynamic_kinds.is_empty();
         #[cfg(feature = "svg")]
         let removed_doc = {
             let mut removed = false;
@@ -241,6 +255,7 @@ impl ColorIcons {
                     true
                 }
             });
+            self.docs_has_used &= !self.docs.is_empty();
             removed
         };
         #[cfg(not(feature = "svg"))]
@@ -254,6 +269,7 @@ impl ColorIcons {
     fn prune_unused_docs(&mut self) {
         self.docs.retain(|_, e| e.used);
         self.doc_bytes = self.docs.values().map(|e| e.bytes).fold(0usize, usize::saturating_add);
+        self.docs_has_used = !self.docs.is_empty();
     }
 
     #[cfg(feature = "svg")]
@@ -265,7 +281,9 @@ impl ColorIcons {
     ) -> Option<(Arc<rune_svg::SvgDocument>, bool)> {
         if let Some(entry) = self.docs.get_mut(&key) {
             entry.used = true;
-            return Some((Arc::clone(&entry.doc), true));
+            let doc = Arc::clone(&entry.doc);
+            self.docs_has_used = true;
+            return Some((doc, true));
         }
         let doc = Arc::new(compile_doc(body, vb, key.1)?);
         let bytes = doc.estimated_bytes();
@@ -277,6 +295,7 @@ impl ColorIcons {
             if self.docs.len() < MAX_DOCS && self.doc_bytes.saturating_add(bytes) <= MAX_DOC_BYTES {
                 self.doc_bytes = self.doc_bytes.saturating_add(bytes);
                 self.docs.insert(key, DocEntry { doc: Arc::clone(&doc), bytes, used: true });
+                self.docs_has_used = true;
                 cached = true;
             }
         }
@@ -309,14 +328,16 @@ impl ColorIcons {
                 .map(bytes_of)
                 .fold(0usize, usize::saturating_add);
             self.dynamic_kinds.retain(|_, (_, used)| *used);
-            #[cfg(feature = "svg")]
-            self.prune_unused_docs();
+            self.has_used = !self.images.is_empty() || !self.dynamic_kinds.is_empty();
         }
         shrink_or_reset(&mut self.images);
         shrink_or_reset(&mut self.dynamic_kinds);
         shrink_or_reset(&mut self.kinds);
         #[cfg(feature = "svg")]
-        shrink_or_reset(&mut self.docs);
+        {
+            self.prune_unused_docs();
+            shrink_or_reset(&mut self.docs);
+        }
         self.sync_gauge();
     }
 
@@ -335,10 +356,12 @@ impl ColorIcons {
     pub fn release_images(&mut self) {
         self.images = FxMap::default();
         self.bytes = 0;
+        self.has_used &= !self.dynamic_kinds.is_empty();
         #[cfg(feature = "svg")]
         {
             self.docs = FxMap::default();
             self.doc_bytes = 0;
+            self.docs_has_used = false;
         }
         self.sync_gauge();
     }
@@ -350,13 +373,15 @@ impl ColorIcons {
             self.bytes = self.images.values().filter_map(|e| e.pixels.as_ref()).map(bytes_of).sum();
             dirty = true;
         }
-        self.images.values_mut().for_each(|e| e.used = false);
         if self.dynamic_kinds.len() > MAX_DYNAMIC_KINDS {
             self.dynamic_kinds.retain(|_, (_, used)| *used);
             dirty = true;
         }
-        for (_, used) in self.dynamic_kinds.values_mut() {
-            *used = false;
+        if std::mem::take(&mut self.has_used) {
+            self.images.values_mut().for_each(|e| e.used = false);
+            for (_, used) in self.dynamic_kinds.values_mut() {
+                *used = false;
+            }
         }
         #[cfg(feature = "svg")]
         {
@@ -364,8 +389,10 @@ impl ColorIcons {
                 self.prune_unused_docs();
                 dirty = true;
             }
-            for entry in self.docs.values_mut() {
-                entry.used = false;
+            if std::mem::take(&mut self.docs_has_used) {
+                for entry in self.docs.values_mut() {
+                    entry.used = false;
+                }
             }
         }
         if dirty {
@@ -401,10 +428,12 @@ impl RasterState {
                 let k = *kind;
                 if k != Kind::AnimatedMono || self.animated_icons.has_plan(key) {
                     *used = true;
+                    self.color_icons.has_used = true;
                     return (key, k);
                 }
                 let classified = classify(IconData::from_owned(icon), key, &mut self.animated_icons);
                 *occ.get_mut() = (classified, true);
+                self.color_icons.has_used = true;
                 self.color_icons.sync_gauge();
                 (key, classified)
             }
@@ -412,11 +441,13 @@ impl RasterState {
                 let classified = classify(IconData::from_owned(icon), key, &mut self.animated_icons);
                 if !at_cap {
                     vac.insert((classified, true));
+                    self.color_icons.has_used = true;
                     self.color_icons.sync_gauge();
                 } else {
                     self.color_icons.dynamic_kinds.retain(|_, (_, used)| *used);
                     if self.color_icons.dynamic_kinds.len() < MAX_DYNAMIC_KINDS {
                         self.color_icons.dynamic_kinds.insert(id, (classified, true));
+                        self.color_icons.has_used = true;
                         self.color_icons.sync_gauge();
                     }
                 }
@@ -535,15 +566,7 @@ impl RasterState {
         let cache_key = (key, px, paint, scale_q);
         if let Some(entry) = self.color_icons.images.get_mut(&cache_key) {
             entry.used = true;
-            #[cfg(feature = "svg")]
-            {
-                let docs = &mut self.color_icons.docs;
-                if let Some(doc) = docs.get_mut(&(key, None)) {
-                    doc.used = true;
-                } else if let Some(doc) = docs.get_mut(&(key, Some(paint.current_rgba()))) {
-                    doc.used = true;
-                }
-            }
+            self.color_icons.has_used = true;
         } else {
             let one_rgb = match paint {
                 Paint::One(rgb) => Some(rgb),
@@ -567,8 +590,12 @@ impl RasterState {
                 .bytes
                 .saturating_add(pixels.as_ref().map_or(0, bytes_of));
             self.color_icons.images.insert(cache_key, Entry { pixels, used: true });
+            self.color_icons.has_used = true;
             self.color_icons.sync_gauge();
         }
+        // Keep the trailing `.get(&cache_key)` because returning `entry.pixels.as_ref()` from
+        // `get_mut` triggers NLL against the miss branch, and `HashMap::entry` cannot call
+        // `sync_gauge()` (which reads `images.capacity()`) after `VacantEntry::insert`.
         self.color_icons.images.get(&cache_key)?.pixels.as_ref()
     }
 }
