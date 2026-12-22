@@ -43,12 +43,12 @@ impl WindowFrame<'_> {
 }
 
 /// True when a settled frame represents active motion for `DrawableCountPolicy`, excluding
-/// background-only `AnimSource::VIRTUAL_FILL` overscan hydration from promoting `TwoWarm -> Three`.
+/// background-only `AnimSource::VIRTUAL_FILL` overscan hydration and idle traced frames from
+/// promoting `TwoWarm -> Three`.
 #[inline]
 #[doc(hidden)] pub fn frame_promotes_drawables(
-    rt: &RuntimeCore, idle: bool, trace_frames: bool, external_moving: bool, next_tick: Option<Instant>,
+    rt: &RuntimeCore, idle: bool, _trace_frames: bool, external_moving: bool, next_tick: Option<Instant>,
 ) -> bool {
-    if trace_frames { return true; }
     if idle { return false; }
     if rt.anim_sources() == crate::runtime::AnimSource::VIRTUAL_FILL
         && !external_moving && !scroll_promotes_drawables(rt, false)

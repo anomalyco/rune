@@ -331,22 +331,27 @@ impl Host {
         };
         let transparent = self.options.transparent;
         let client_frame = self.client_frame(&window);
-        let setup = || -> Result<rune_gpu::SurfaceConfiguration, SurfaceSetupError> {
+        let setup = || -> Result<_, SurfaceSetupError> {
             let Some((gpu, _)) = self.gpu.as_ref() else {
                 return Err(SurfaceSetupError::unsupported("the GPU device is gone"));
             };
             let size = drawable_size(prev, (raw_size.width, raw_size.height), max_surface_dim(Some(gpu)));
-            let (config, ()) = configure_surface(
+            let (config, launch_drawables) = configure_surface(
                 gpu, &surface, size, &params, "the GPU adapter can't present to this window",
                 |config, translucent| {
+                    #[cfg(target_os = "macos")]
+                    let launch_drawables = crate::window::surface::LaunchDrawables::cap(config);
                     set_window_alpha(config, gpu, transparent, client_frame, translucent);
+                    #[cfg(target_os = "macos")]
+                    return Ok(launch_drawables);
+                    #[cfg(not(target_os = "macos"))]
                     Ok(())
                 },
                 || "the window's GPU surface refused its configuration".to_owned(),
             )?;
-            Ok(config)
+            Ok((config, launch_drawables))
         };
-        let config = match setup() {
+        let configured = match setup() {
             Ok(cfg) => {
                 self.meter.configured();
                 cfg
@@ -362,6 +367,10 @@ impl Host {
                 return false;
             }
         };
+        #[cfg(target_os = "macos")]
+        let (config, launch_drawables) = configured;
+        #[cfg(not(target_os = "macos"))]
+        let (config, ()) = configured;
         if self.poll_gpu_loss() {
             drop(surface);
             return false;
@@ -409,7 +418,7 @@ impl Host {
             w.native.mode.rebind();
         }
         #[cfg(target_os = "macos")]
-        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = crate::window::surface::LaunchDrawables::Steady; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
+        { w.native.present = present; w.native.prime.stop(); w.native.launch_drawables = launch_drawables; w.native.demote_expose.clear(); w.reset_launch_display(); w.reset_present_drain(); w.native.copy_src.reset(); w.native.metal_alpha.reset(); w.note_surface_configured(); }
         self.sync_window_backdrop(true);
         true
     }

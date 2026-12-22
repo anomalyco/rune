@@ -176,9 +176,12 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
     assert_eq!(warm.settle_frame(active, scroll), None);
     assert_eq!(warm, DrawableCountPolicy::Two);
 
-    // Tracing or external motion (window move / video / compositor) still promotes.
-    assert!(frame_promotes_drawables(rt.core(), false, true, false, None));
+    // Tracing alone does not promote an idle or VIRTUAL_FILL-only runtime; external motion
+    // (window move / video / compositor) still promotes, with or without tracing.
+    assert!(!frame_promotes_drawables(rt.core(), false, true, false, None));
+    assert!(!frame_promotes_drawables(rt.core(), true, true, false, None));
     assert!(frame_promotes_drawables(rt.core(), false, false, true, None));
+    assert!(frame_promotes_drawables(rt.core(), false, true, true, None));
 
     // Across all follow-up overscan hydration frames, Two stays at Two.
     let mut policy = DrawableCountPolicy::Two;
@@ -231,6 +234,7 @@ fn virtual_fill_only_frames_do_not_promote_drawables_while_scroll_and_motion_do(
     assert_ne!(motion_rt.core().anim_sources() & AnimSource::TRACKS, 0);
     let active1 = frame_promotes_drawables(motion_rt.core(), false, false, false, None);
     assert!(active1, "spring motion frame 1 must warm drawables");
+    assert!(frame_promotes_drawables(motion_rt.core(), false, true, false, None));
     assert_eq!(motion_policy.settle_frame(active1, false), None);
     assert_eq!(motion_policy, DrawableCountPolicy::TwoWarm);
 
@@ -284,4 +288,30 @@ fn active_on_drag_promotes_drawables_immediately_on_first_frame_and_plain_press_
     drag.frame(0.0);
     assert!(!drag.core().input_gesture_active());
     assert!(!scroll_promotes_drawables(drag.core(), drag.core().input_gesture_active()));
+}
+
+#[test]
+fn launch_drawables_cap_clamps_recreated_surface_latency_to_two_drawables() {
+    use crate::window::surface::LaunchDrawables;
+
+    let mut config = rune_gpu::SurfaceConfiguration {
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT,
+        format: rune_gpu::TextureFormat::Bgra8UnormSrgb,
+        width: 2560,
+        height: 1600,
+        present_mode: rune_gpu::PresentMode::AutoVsync,
+        desired_maximum_frame_latency: 2,
+        alpha_mode: rune_gpu::CompositeAlphaMode::Opaque,
+        view_formats: vec![],
+        color_space: Default::default(),
+    };
+    let mut policy = LaunchDrawables::cap(&mut config);
+    assert_eq!(config.desired_maximum_frame_latency, 1);
+    assert_eq!(policy, DrawableCountPolicy::Two);
+    assert_eq!(policy.settle_frame(false, false), None);
+    assert_eq!(policy, DrawableCountPolicy::Two);
+
+    config.desired_maximum_frame_latency = 1;
+    assert_eq!(LaunchDrawables::cap(&mut config), DrawableCountPolicy::FixedTwo);
+    assert_eq!(config.desired_maximum_frame_latency, 1);
 }
