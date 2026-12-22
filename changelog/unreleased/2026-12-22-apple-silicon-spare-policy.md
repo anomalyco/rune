@@ -1,0 +1,1 @@
+- Add `SparePolicy::APPLE_SILICON` (`4 MiB` SDR / `8 MiB` HDR, `16` targets, `16`-frame excess trim) for desktop Apple Silicon Metal GPUs and enforce `warm_spare_bytes` alongside `WARM_SPARE_TARGETS` during excess spare expiry.

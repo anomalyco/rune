@@ -12,6 +12,16 @@ fn cpu_gauges_are_heap_kind_and_per_owner_leases_sum_and_release_on_drop() {
     let mut b = Layers::default();
     assert_eq!(a.cpu_heap_bytes().saturating_add(core_a.core_cpu_heap_bytes()), 0);
     assert_eq!(a.expire_aged_spares(200, SPARE_TRIM_GRACE_FRAMES), 0);
+    assert_eq!(a.expire_excess_spares(200, APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES, WARM_SPARE_TARGETS), 0);
+    assert_eq!(
+        a.expire_excess_spares_within(
+            200,
+            APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES,
+            WARM_SPARE_TARGETS,
+            WARM_SPARE_BYTES,
+        ),
+        0,
+    );
 
     a.plan.reserve(32);
     core_a.top_scopes.reserve(64);
@@ -456,8 +466,32 @@ fn mobile_tbdr_policy_selects_mobile_hardware_gpus_and_preserves_desktop_igpu_ca
     for desktop_apple in [
         info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0x106B, "Apple M4"),
         info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple M1"),
     ] {
-        assert_eq!(SparePolicy::for_adapter_info_for_target(&desktop_apple, false), SparePolicy::STANDARD);
+        let p = SparePolicy::for_adapter_info_for_target(&desktop_apple, false);
+        assert_eq!(p, SparePolicy::APPLE_SILICON);
+        assert_eq!(p.max_targets, APPLE_SILICON_MAX_SPARE_TARGETS);
+        assert_eq!(p.max_bytes_for_bpp(4), 4 * 1024 * 1024);
+        assert_eq!(p.max_bytes_for_bpp(8), 8 * 1024 * 1024);
+        assert_eq!(p.trim_grace_frames, SPARE_TRIM_GRACE_FRAMES);
+        assert_eq!(p.excess_trim_grace_frames, Some(APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES));
+    }
+    for non_hw_apple in [
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0, "Apple Paravirtual device"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::DiscreteGpu, 0, "Apple Paravirtual device"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, 0x106B, "Apple Paravirtual device GPU"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::VirtualGpu, 0x106B, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::VirtualGpu, 0, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::Cpu, 0x106B, "Apple M4"),
+        info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::Cpu, 0, "Apple Software"),
+    ] {
+        assert_eq!(
+            SparePolicy::for_adapter_info_for_target(&non_hw_apple, false),
+            SparePolicy::STANDARD,
+            "virtual/CPU/paravirtual Apple Metal adapter must stay on STANDARD: {} ({:?})",
+            non_hw_apple.name,
+            non_hw_apple.device_type,
+        );
     }
     for intel_metal in [
         info(rune_gpu::Backend::Metal, rune_gpu::DeviceType::IntegratedGpu, rune_gpu::present_policy::INTEL_VENDOR_ID, "Intel(R) Iris(TM) Plus Graphics 655"),
@@ -582,4 +616,122 @@ fn mobile_tbdr_retains_fullscreen_sheet_spare_across_reopen_and_releases_on_give
         0,
         "desktop IntegratedGpu must keep its 2 MiB SDR cap and drop 1220x2712 targets",
     );
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn apple_silicon_policy_caps_burst_spares_and_trims_excess_bytes_after_grace() {
+    crate::install_fx_bootstrap();
+    use bytemuck::Zeroable;
+
+    use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP};
+
+    let Some((device, queue)) = test_device_and_queue() else {
+        return;
+    };
+    let mk_group = |x: f32, y: f32, w: f32, h: f32| -> [Instance; 3] {
+        let rect = Instance {
+            rect: [x, y, w, h],
+            fill: [0.2, 0.5, 0.8, 1.0],
+            params: [0.0, KIND_RECT, 0.0, 0.0],
+            clip: NO_CLIP,
+            ..Zeroable::zeroed()
+        };
+        [
+            Instance::begin_layer(
+                [x, y, w, h],
+                NO_CLIP,
+                LayerSpec {
+                    opacity: 0.5,
+                    ..Default::default()
+                },
+            ),
+            rect,
+            Instance::end_layer(),
+        ]
+    };
+
+    // 1. Burst target cap is 16 (20 tiny layers cap to 16 immediately) and trims to 4 at age 16.
+    let mut renderer = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
+    renderer.layers.spare_policy = SparePolicy::APPLE_SILICON;
+    let burst: Vec<Instance> = (0..20)
+        .flat_map(|i| mk_group((i as f32) * 28.0, 0.0, 24.0, 24.0))
+        .collect();
+    renderer.prepare_layers(&device, &queue, &burst, (600, 64));
+    renderer.prepare_layers(&device, &queue, &[], (600, 64));
+    assert_eq!(renderer.spare_layers(), APPLE_SILICON_MAX_SPARE_TARGETS);
+    let burst_stamp = renderer.layers_fx().spare[0].last_used;
+    while renderer.layers_fx().frame_stamp < burst_stamp + APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES - 1 {
+        renderer.prepare_layers(&device, &queue, &[], (600, 64));
+    }
+    assert_eq!(renderer.spare_layers(), APPLE_SILICON_MAX_SPARE_TARGETS);
+    renderer.prepare_layers(&device, &queue, &[], (600, 64));
+    assert_eq!(renderer.spare_layers(), WARM_SPARE_TARGETS);
+
+    // 2. Byte-aware excess trim with `spare.len() <= WARM_SPARE_TARGETS`: 3 x 500x240 SDR layers
+    //    (512x256 = 512 KiB each = 1.5 MiB > 1 MiB warm floor) stay parked for < 16 frames, trim
+    //    to 2 (1 MiB) on age 16, and keep those 2 warm through frame 119.
+    let mut warm = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
+    warm.layers.spare_policy = SparePolicy::APPLE_SILICON;
+    let trio: Vec<Instance> = (0..3)
+        .flat_map(|i| mk_group((i as f32) * 512.0 + 4.0, 4.0, 500.0, 240.0))
+        .collect();
+    warm.prepare_layers(&device, &queue, &trio, (2048, 512));
+    warm.prepare_layers(&device, &queue, &[], (2048, 512));
+    assert_eq!(warm.spare_layers(), 3);
+    assert_eq!(
+        <Renderer as crate::RendererFxAccessExt>::target_bytes(&warm.layers_fx().spare[0]),
+        512 * 256 * 4,
+    );
+    let trio_stamp = warm.layers_fx().spare[0].last_used;
+    while warm.layers_fx().frame_stamp < trio_stamp + APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES - 1 {
+        warm.prepare_layers(&device, &queue, &[], (2048, 512));
+    }
+    assert_eq!(warm.spare_layers(), 3);
+    warm.prepare_layers(&device, &queue, &[], (2048, 512));
+    assert_eq!(warm.spare_layers(), 2, "excess bytes above 1 MiB SDR warm floor must trim at age 16");
+    let kept_bytes: u64 = warm
+        .layers_fx()
+        .spare
+        .iter()
+        .map(<Renderer as crate::RendererFxAccessExt>::target_bytes)
+        .sum();
+    assert_eq!(kept_bytes, warm_spare_bytes(4));
+    while warm.layers_fx().frame_stamp < trio_stamp + SPARE_TRIM_GRACE_FRAMES - 1 {
+        warm.prepare_layers(&device, &queue, &[], (2048, 512));
+    }
+    assert_eq!(warm.spare_layers(), 2, "spares within warm floor stay warm through 119 frames");
+
+    // 3. Burst byte cap is 4 MiB SDR (3 x 1000x480 -> 1024x512 = 2 MiB each caps to 2 targets =
+    //    4 MiB), and kept-layer tick cadence trims both at age 16 because each exceeds 1 MiB.
+    let mut big = Renderer::new(&device, rune_gpu::TextureFormat::Rgba8Unorm);
+    if big.max_texture_dim < 2048 {
+        return;
+    }
+    big.layers.spare_policy = SparePolicy::APPLE_SILICON;
+    let large: Vec<Instance> = [(4.0, 4.0), (1028.0, 4.0), (4.0, 516.0)]
+        .into_iter()
+        .flat_map(|(x, y)| mk_group(x, y, 1000.0, 480.0))
+        .collect();
+    big.prepare_layers(&device, &queue, &large, (2048, 1024));
+    big.prepare_layers(&device, &queue, &[], (2048, 1024));
+    assert_eq!(big.spare_layers(), 2);
+    assert_eq!(
+        <Renderer as crate::RendererFxAccessExt>::target_bytes(&big.layers_fx().spare[0]),
+        1024 * 512 * 4,
+    );
+    let big_bytes: u64 = big
+        .layers_fx()
+        .spare
+        .iter()
+        .map(<Renderer as crate::RendererFxAccessExt>::target_bytes)
+        .sum();
+    assert_eq!(big_bytes, SparePolicy::APPLE_SILICON.max_bytes_for_bpp(4));
+    let big_stamp = big.layers_fx().spare[0].last_used;
+    while big.layers_fx().frame_stamp < big_stamp + APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES - 1 {
+        big.tick_retained_age_and_expire_spares(&device);
+    }
+    assert_eq!(big.spare_layers(), 2);
+    big.tick_retained_age_and_expire_spares(&device);
+    assert_eq!(big.spare_layers(), 0, "oversized spares above warm floor must trim after 16 ticks");
 }

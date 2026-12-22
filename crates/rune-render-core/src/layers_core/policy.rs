@@ -89,9 +89,24 @@ pub const fn default_cache_budget_for_bpp(bpp: u64) -> u64 {
 pub const IGPU_SPARE_BYTES: u64 = 4 * 1024 * 1024;
 /// Maximum spare layer targets kept on integrated GPUs (`DeviceType::IntegratedGpu`).
 pub const IGPU_MAX_SPARE_TARGETS: usize = 6;
-/// Drawn frames before excess spares above `WARM_SPARE_TARGETS` are trimmed on integrated GPUs
-/// (`16` frames instead of waiting `120` drawn frames).
+/// Drawn frames before excess spares above `WARM_SPARE_TARGETS` or `warm_spare_bytes` are trimmed
+/// on integrated GPUs (`16` frames instead of waiting `120` drawn frames).
 pub const IGPU_EXCESS_SPARE_GRACE_FRAMES: u64 = 16;
+
+/// Spare layer target pool ceiling at 8 B/px on desktop Apple Silicon Metal GPUs
+/// (`8 MiB` at 8 B/px HDR, `4 MiB` at 4 B/px SDR via [`SparePolicy::max_bytes_for_bpp`]).
+///
+/// Double [`IGPU_SPARE_BYTES`] so Apple Silicon unified-memory Macs keep burst reuse beyond
+/// Intel's `2 MiB` SDR cap (matching `APPLE_TBDR_RETAINED_MAX_BYTES = 8 MiB`), while halving
+/// [`SPARE_BYTES`] so rapid layer growth cannot keep `16 MiB` of outgrown HDR targets parked.
+pub const APPLE_SILICON_SPARE_BYTES: u64 = 8 * 1024 * 1024;
+/// Maximum spare layer targets kept on desktop Apple Silicon Metal GPUs
+/// ([`SparePolicy::APPLE_SILICON`]), matching `LayerSlabs::INITIAL_CAPACITY` (`16`).
+pub const APPLE_SILICON_MAX_SPARE_TARGETS: usize = 16;
+/// Drawn frames before excess spares above `WARM_SPARE_TARGETS` or `warm_spare_bytes` are trimmed
+/// on desktop Apple Silicon Metal GPUs (`16` frames instead of waiting `120` drawn frames,
+/// matching [`IGPU_EXCESS_SPARE_GRACE_FRAMES`] and `APPLE_TBDR_BEHIND_RELEASE_FRAMES`).
+pub const APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES: u64 = 16;
 
 /// Spare layer target pool ceiling at 8 B/px on mobile TBDR GPUs (Android / iOS hardware GPUs:
 /// `32 MiB` at 8 B/px HDR, `16 MiB` at 4 B/px SDR via [`SparePolicy::max_bytes_for_bpp`]).
@@ -113,8 +128,8 @@ pub const fn spare_bytes_for_bpp(bpp: u64) -> u64 {
     (SPARE_BYTES / BUDGET_REF_BPP).saturating_mul(bpp)
 }
 
-/// Device-tier spare layer pool retention policy (`DeviceType::IntegratedGpu` vs mobile TBDR vs
-/// discrete/other).
+/// Device-tier spare layer pool retention policy (`DeviceType::IntegratedGpu` vs desktop Apple
+/// Silicon vs mobile TBDR vs discrete/other).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SparePolicy {
     /// Maximum parked spare targets kept in [`Layers::spare`].
@@ -123,8 +138,8 @@ pub struct SparePolicy {
     pub max_bytes_at_ref_bpp: u64,
     /// Drawn frames an unused spare target stays warm before frame-cadence expiry evicts it.
     pub trim_grace_frames: u64,
-    /// Drawn frames before spares exceeding `WARM_SPARE_TARGETS` are trimmed on frame cadence
-    /// (`None` uses only [`Self::trim_grace_frames`] expiry).
+    /// Drawn frames before spares exceeding `WARM_SPARE_TARGETS` or `warm_spare_bytes` are trimmed
+    /// on frame cadence (`None` uses only [`Self::trim_grace_frames`] expiry).
     pub excess_trim_grace_frames: Option<u64>,
 }
 
@@ -138,13 +153,25 @@ impl SparePolicy {
     };
 
     /// Tighter retention policy for desktop integrated GPUs (`DeviceType::IntegratedGpu`): caps
-    /// spares to `6` targets / `2 MiB` (at 4 B/px SDR; `4 MiB` at 8 B/px HDR) and trims spares
-    /// above `WARM_SPARE_TARGETS` (`4`) after `16` drawn frames.
+    /// spares to `6` targets / `2 MiB` (at 4 B/px SDR; `4 MiB` at 8 B/px HDR) and trims aged
+    /// spares above `WARM_SPARE_TARGETS` (`4`) or `warm_spare_bytes` after `16` drawn frames.
     pub const INTEGRATED_GPU: Self = Self {
         max_targets: IGPU_MAX_SPARE_TARGETS,
         max_bytes_at_ref_bpp: IGPU_SPARE_BYTES,
         trim_grace_frames: super::SPARE_TRIM_GRACE_FRAMES,
         excess_trim_grace_frames: Some(IGPU_EXCESS_SPARE_GRACE_FRAMES),
+    };
+
+    /// Unified-memory retention policy for desktop Apple Silicon Metal GPUs: caps burst spares to
+    /// `16` targets / `4 MiB` at 4 B/px SDR (`8 MiB` at 8 B/px HDR), keeps hot spares within
+    /// `WARM_SPARE_TARGETS` (`4`) and `warm_spare_bytes` (`1 MiB` SDR / `2 MiB` HDR) for the full
+    /// `120`-frame grace window, and trims aged excess spares above that floor after `16` drawn
+    /// frames.
+    pub const APPLE_SILICON: Self = Self {
+        max_targets: APPLE_SILICON_MAX_SPARE_TARGETS,
+        max_bytes_at_ref_bpp: APPLE_SILICON_SPARE_BYTES,
+        trim_grace_frames: super::SPARE_TRIM_GRACE_FRAMES,
+        excess_trim_grace_frames: Some(APPLE_SILICON_EXCESS_SPARE_GRACE_FRAMES),
     };
 
     /// Mobile TBDR retention policy for Android and iOS hardware GPUs: keeps up to `3` spare
@@ -171,9 +198,10 @@ impl SparePolicy {
     ///
     /// Mobile hardware GPUs on Android and iOS select [`Self::MOBILE_TBDR`] even when the driver
     /// reports [`wgpu::DeviceType::IntegratedGpu`] (as Qualcomm Adreno, ARM Mali/Immortalis, and
-    /// Apple A-series GPUs do). Desktop Apple Silicon Metal GPUs and software/virtual adapters
-    /// stay on [`Self::STANDARD`], while other desktop integrated GPUs (including Intel integrated
-    /// Macs on Metal) keep [`Self::INTEGRATED_GPU`] (`2 MiB` SDR cap).
+    /// Apple A-series GPUs do). Desktop Apple Silicon Metal GPUs select [`Self::APPLE_SILICON`]
+    /// (`4 MiB` SDR / `8 MiB` HDR burst cap with `16`-frame excess trimming above the warm floor),
+    /// software/virtual adapters stay on [`Self::STANDARD`], and other desktop integrated GPUs
+    /// (including Intel integrated Macs on Metal) keep [`Self::INTEGRATED_GPU`] (`2 MiB` SDR cap).
     #[inline]
     pub fn for_adapter_info(info: &rune_gpu::AdapterInfo) -> Self {
         Self::for_adapter_info_for_target(info, cfg!(any(target_os = "android", target_os = "ios")))
@@ -205,14 +233,29 @@ impl SparePolicy {
                         .get(..5)
                         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"apple"))));
         if is_apple_metal {
-            return Self::STANDARD;
+            const PARAVIRTUAL: &[u8] = b"paravirtual";
+            let is_hardware = matches!(
+                info.device_type,
+                rune_gpu::DeviceType::IntegratedGpu | rune_gpu::DeviceType::DiscreteGpu
+            );
+            let is_paravirtual = info
+                .name
+                .as_bytes()
+                .windows(PARAVIRTUAL.len())
+                .any(|w| w.eq_ignore_ascii_case(PARAVIRTUAL));
+            return if is_hardware && !is_paravirtual {
+                Self::APPLE_SILICON
+            } else {
+                Self::STANDARD
+            };
         }
         Self::for_device_type(info.device_type)
     }
 
     /// Scales [`Self::max_bytes_at_ref_bpp`] proportionally to `bpp` (`2 MiB` at 4 B/px SDR and
-    /// `4 MiB` at 8 B/px HDR on desktop integrated GPUs; `16 MiB` / `32 MiB` on mobile TBDR
-    /// GPUs; `8 MiB` / `16 MiB` on discrete GPUs).
+    /// `4 MiB` at 8 B/px HDR on desktop integrated GPUs; `4 MiB` / `8 MiB` on desktop Apple
+    /// Silicon Metal GPUs; `16 MiB` / `32 MiB` on mobile TBDR GPUs; `8 MiB` / `16 MiB` on discrete
+    /// GPUs).
     #[inline]
     pub const fn max_bytes_for_bpp(self, bpp: u64) -> u64 {
         (self.max_bytes_at_ref_bpp / BUDGET_REF_BPP).saturating_mul(bpp)
