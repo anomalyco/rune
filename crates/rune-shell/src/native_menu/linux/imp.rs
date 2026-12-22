@@ -255,11 +255,12 @@ impl Native {
         physical: Option<PhysicalKeyCode>,
         logical: Option<&KeyEvent>,
         mods: Mods,
+        alt_graph: bool,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
         if !self.has_exported_menubar() {
             return None;
         }
-        let (id, keys_first) = find_accelerator(&self.accelerators, physical, logical, mods)?;
+        let (id, keys_first) = find_accelerator(&self.accelerators, physical, logical, mods, alt_graph)?;
         let sink = self.sink.clone()?;
         let id = id.to_owned();
         Some((Arc::new(move || { let _ = invoke_sink(&id, &sink); }), keys_first))

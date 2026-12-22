@@ -140,6 +140,7 @@
             _physical: Option<crate::PhysicalKeyCode>,
             _logical: Option<&crate::KeyEvent>,
             _mods: crate::Mods,
+            _alt_graph: bool,
         ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
             None
         }

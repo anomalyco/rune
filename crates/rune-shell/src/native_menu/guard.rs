@@ -408,8 +408,9 @@ impl MenuGuard {
         physical: Option<crate::PhysicalKeyCode>,
         logical: Option<&crate::KeyEvent>,
         mods: crate::Mods,
+        alt_graph: bool,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
-        hooks::match_accelerator(self, physical, logical, mods)
+        hooks::match_accelerator(self, physical, logical, mods, alt_graph)
     }
 
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
@@ -418,13 +419,14 @@ impl MenuGuard {
         physical: Option<crate::PhysicalKeyCode>,
         logical: Option<&crate::KeyEvent>,
         mods: crate::Mods,
+        alt_graph: bool,
     ) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> {
         #[cfg(target_os = "windows")]
         {
             self.win32
                 .as_ref()
                 .and_then(|native| native.downcast_ref::<win32::Native>())?
-                .match_accelerator(physical, logical, mods)
+                .match_accelerator(physical, logical, mods, alt_graph)
         }
         #[cfg(all(target_os = "linux", feature = "dbus"))]
         {
@@ -435,7 +437,7 @@ impl MenuGuard {
             if !native.has_exported_menubar() {
                 return None;
             }
-            native.match_accelerator(physical, logical, mods)
+            native.match_accelerator(physical, logical, mods, alt_graph)
         }
     }
 
