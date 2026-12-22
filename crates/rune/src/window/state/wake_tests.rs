@@ -290,7 +290,7 @@ fn app_wake_during_inferred_wayland_stall_polls_without_timer_or_callback() {
     assert_eq!(rest_state, Rest::Rested);
     let _ = rt.covered_wake();
     assert!(!rt.live_visible());
-    assert_eq!(rt.motion_wake_deadline(), None);
+    assert_eq!(rt.core().motion_wake_deadline(), None);
     assert_eq!(timer_deadline_core(rt.core()), None);
     assert_eq!(timer_frame.wait(None, t_stall), None);
 
@@ -318,7 +318,7 @@ fn app_wake_during_inferred_wayland_stall_polls_without_timer_or_callback() {
     assert!(rt.covered_wake(), "poll-driven notification delivered immediately");
     assert_eq!(rt.state.delivered, 1);
     assert!(!rt.live_visible(), "live_visible stays paused after covered wake");
-    assert_eq!(rt.motion_wake_deadline(), None);
+    assert_eq!(rt.core().motion_wake_deadline(), None);
     assert_eq!(timer_deadline_core(rt.core()), None);
     assert_eq!(timer_frame.wait(None, t_wake), None);
     assert_eq!(timer_frame.asked(), Some(t_stall), "TimerFrame ask stays latched");
