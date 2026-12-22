@@ -140,151 +140,137 @@ impl Highlighter {
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, theme_hash, offset, code));
         match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
-            Some((_, CachedThemedSpans::Full { spans, .. } | CachedThemedSpans::Both { full: spans, .. })) => {
-                if self.is_builtin() {
-                    clear_builtin_provisional();
-                }
-                return spans;
+            Some((_, CachedThemedSpans::Both { full, .. })) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return full;
             }
-            Some((src, CachedThemedSpans::Color(color))) => {
-                if self.is_builtin() {
-                    clear_builtin_provisional();
-                }
-                let full: Rc<[rune::Span]> = color.iter().copied().map(rune::ColorSpan::to_span).collect();
+            Some((_, CachedThemedSpans::Certified { spans, .. })) if !spans.is_color_shared() => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return spans.as_shared().map_or_else(|| Rc::from([]), Rc::clone);
+            }
+            Some((src, CachedThemedSpans::Certified { spans: color, .. })) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                let full: Rc<[rune::Span]> =
+                    color.as_color_spans().unwrap_or(&[]).iter().copied().map(rune::ColorSpan::to_span).collect();
                 insert_shared_spans(
                     key,
-                    ThemedSpanEntry {
-                        id: cache_id,
-                        lang: lang.map(Into::into),
-                        theme_hash,
-                        theme: *theme,
-                        offset,
-                        src,
-                        spans: CachedThemedSpans::Both { color, full: Rc::clone(&full) },
-                    },
+                    ThemedSpanEntry { id: cache_id, lang: lang.map(Into::into), theme_hash, theme: *theme, offset, src, spans: CachedThemedSpans::Both { color, full: Rc::clone(&full) } },
+                );
+                return full;
+            }
+            #[cfg(test)]
+            Some((_, CachedThemedSpans::Full { spans, .. })) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return spans;
+            }
+            #[cfg(test)]
+            Some((src, CachedThemedSpans::Color(color))) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                let full: Rc<[rune::Span]> = color.iter().copied().map(rune::ColorSpan::to_span).collect();
+                let color = rune::SharedSpans::from_color_shared(color);
+                insert_shared_spans(
+                    key,
+                    ThemedSpanEntry { id: cache_id, lang: lang.map(Into::into), theme_hash, theme: *theme, offset, src, spans: CachedThemedSpans::Both { color, full: Rc::clone(&full) } },
                 );
                 return full;
             }
             None => {}
         }
         let (src, highlights, provisional) = self.highlight_with_src_checked(lang, code);
-        let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
+        let shared = rune::SharedSpans::from_certified_shared(theme.certified_spans(&highlights, offset));
+        let spans: Rc<[rune::Span]> = shared.as_shared().map_or_else(|| Rc::from([]), Rc::clone);
         if provisional {
             return spans;
         }
         let weighted = theme.has_weights_in(&highlights);
         insert_shared_spans(
             key,
-            ThemedSpanEntry {
-                id: cache_id,
-                lang: lang.map(Into::into),
-                theme_hash,
-                theme: *theme,
-                offset,
-                src,
-                spans: CachedThemedSpans::Full { spans: Rc::clone(&spans), weighted },
-            },
+            ThemedSpanEntry { id: cache_id, lang: lang.map(Into::into), theme_hash, theme: *theme, offset, src, spans: CachedThemedSpans::Certified { spans: shared, weighted } },
         );
         spans
     }
 
-    /// Cached themed spans for `code`'s first 128 KiB in a single `SHARED_SPAN_CACHE` lookup,
-    /// returning compact `Color` spans when no emitted token configures a font weight in `theme`
-    /// and caching/returning `Full` spans otherwise so weighted snippets do not re-hash or
-    /// fall through to `highlight_with_src_checked` on subsequent lookups.
-    pub(crate) fn shared_themed_spans(
+    /// Cached certified [`rune::SharedSpans`] for `code`'s first 128 KiB in a single
+    /// `SHARED_SPAN_CACHE` lookup, storing compact `ColorShared` when unweighted and
+    /// `SharedCertified` otherwise so cache hits skip re-verification.
+    pub(crate) fn shared_certified_spans(
         &self,
         lang: Option<&str>,
         code: &str,
         theme: &SyntaxTheme,
         offset: usize,
-    ) -> ThemedSpans {
+    ) -> rune::SharedSpans {
         if self.is_builtin() && !lang.is_some_and(known) {
             clear_builtin_provisional();
-            return ThemedSpans::Color(Rc::from([]));
+            return rune::SharedSpans::EMPTY;
         }
         let code = coloured_prefix(code);
         if code.is_empty() {
-            if self.is_builtin() {
-                clear_builtin_provisional();
-            }
-            return ThemedSpans::Color(Rc::from([]));
+            if self.is_builtin() { clear_builtin_provisional(); }
+            return rune::SharedSpans::EMPTY;
         }
         let theme_hash = hash_of(*theme);
         let cache_id = cache_id_with_web_gen(self.id);
         let key = hash_of((cache_id, lang, theme_hash, offset, code));
         match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
-            Some((_, CachedThemedSpans::Color(spans) | CachedThemedSpans::Both { color: spans, .. })) => {
-                if self.is_builtin() {
-                    clear_builtin_provisional();
-                }
-                return ThemedSpans::Color(spans);
+            Some((_, CachedThemedSpans::Both { color: spans, .. })) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return spans;
             }
+            Some((_, CachedThemedSpans::Certified { spans, weighted }))
+                if weighted || spans.is_empty() || spans.is_color_shared() =>
+            {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return spans;
+            }
+            Some((src, CachedThemedSpans::Certified { spans, .. })) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                let full = spans.as_shared().map_or_else(|| Rc::from(spans.as_slice()), Rc::clone);
+                return promote_full_to_color(key, cache_id, lang, theme_hash, *theme, offset, src, full);
+            }
+            #[cfg(test)]
+            Some((_, CachedThemedSpans::Color(color))) => {
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return rune::SharedSpans::from_color_shared(color);
+            }
+            #[cfg(test)]
             Some((_, CachedThemedSpans::Full { spans, weighted: true })) => {
-                if self.is_builtin() {
-                    clear_builtin_provisional();
-                }
-                return ThemedSpans::Full(spans);
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return rune::SharedSpans::from_shared(spans);
             }
+            #[cfg(test)]
             Some((src, CachedThemedSpans::Full { spans: full, weighted: false })) => {
-                if self.is_builtin() {
-                    clear_builtin_provisional();
-                }
-                let color: Rc<[rune::ColorSpan]> = full
-                    .iter()
-                    .map(|s| rune::ColorSpan::new(s.start, s.end, s.color.unwrap_or(rune::Color::TRANSPARENT)))
-                    .collect();
-                insert_shared_spans(
-                    key,
-                    ThemedSpanEntry {
-                        id: cache_id,
-                        lang: lang.map(Into::into),
-                        theme_hash,
-                        theme: *theme,
-                        offset,
-                        src,
-                        spans: CachedThemedSpans::Both { color: Rc::clone(&color), full },
-                    },
-                );
-                return ThemedSpans::Color(color);
+                if self.is_builtin() { clear_builtin_provisional(); }
+                return promote_full_to_color(key, cache_id, lang, theme_hash, *theme, offset, src, full);
             }
             None => {}
         }
         let (src, highlights, provisional) = self.highlight_with_src_checked(lang, code);
-        if theme.has_weights_in(&highlights) {
-            let spans: Rc<[rune::Span]> = theme.spans(&highlights, offset).into();
-            if !provisional {
-                insert_shared_spans(
-                    key,
-                    ThemedSpanEntry {
-                        id: cache_id,
-                        lang: lang.map(Into::into),
-                        theme_hash,
-                        theme: *theme,
-                        offset,
-                        src,
-                        spans: CachedThemedSpans::Full { spans: Rc::clone(&spans), weighted: true },
-                    },
-                );
-            }
-            return ThemedSpans::Full(spans);
-        }
-        let spans: Rc<[rune::ColorSpan]> = theme.color_spans(&highlights, offset).into();
+        let weighted = theme.has_weights_in(&highlights);
+        let spans = if weighted {
+            rune::SharedSpans::from_certified_shared(theme.certified_spans(&highlights, offset))
+        } else {
+            rune::SharedSpans::from_color_shared(theme.color_spans(&highlights, offset).into())
+        };
         if !provisional {
             insert_shared_spans(
                 key,
-                ThemedSpanEntry {
-                    id: cache_id,
-                    lang: lang.map(Into::into),
-                    theme_hash,
-                    theme: *theme,
-                    offset,
-                    src,
-                    spans: CachedThemedSpans::Color(Rc::clone(&spans)),
-                },
+                ThemedSpanEntry { id: cache_id, lang: lang.map(Into::into), theme_hash, theme: *theme, offset, src, spans: CachedThemedSpans::Certified { spans: spans.clone(), weighted } },
             );
         }
-        ThemedSpans::Color(spans)
+        spans
+    }
+
+    /// Cached themed spans for `code`'s first 128 KiB backed by [`Self::shared_certified_spans`].
+    pub(crate) fn shared_themed_spans(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> ThemedSpans {
+        let spans = self.shared_certified_spans(lang, code, theme, offset);
+        if let Some(color) = spans.as_color_shared() {
+            ThemedSpans::Color(Rc::clone(color))
+        } else if let Some(full) = spans.as_shared() {
+            ThemedSpans::Full(Rc::clone(full))
+        } else {
+            ThemedSpans::Color(Rc::from([]))
+        }
     }
 
     /// Cached 24-byte `Rc<[rune::ColorSpan]>` for `code`'s first 128 KiB when none of its
@@ -325,10 +311,35 @@ impl Highlighter {
         theme.certified_spans(&highlights, offset)
     }
 
-    /// Themed [`ThemedSpans`] for a still-growing streaming code prefix in a single streaming
-    /// lookup, returning compact `Color` spans when unweighted and cached shared `Full` spans when
-    /// any emitted token sets a font weight in `theme`.
-    #[cfg(any(feature = "markdown", test))]
+    /// Certified [`rune::SharedSpans`] for a still-growing streaming code prefix in a single
+    /// lookup, reusing `ColorSharedVec` when unweighted and `SharedCertifiedVec` when weighted.
+    #[cfg(feature = "markdown")]
+    pub(crate) fn shared_spans_streaming(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize, verified: Option<VerifiedSyntaxStream>) -> rune::SharedSpans {
+        if self.f.is_some() {
+            return self.shared_certified_spans(lang, code, theme, offset);
+        }
+        let code = coloured_prefix(code);
+        if code.is_empty() {
+            clear_builtin_provisional();
+            return rune::SharedSpans::EMPTY;
+        }
+        #[cfg(feature = "syntax")]
+        {
+            let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+                clear_builtin_provisional();
+                return rune::SharedSpans::EMPTY;
+            };
+            LEXERS.with_borrow_mut(|l| l.shared_spans_streaming(lang, code, theme, offset, verified))
+        }
+        #[cfg(not(feature = "syntax"))]
+        {
+            let _ = (lang, theme, offset, verified);
+            clear_builtin_provisional();
+            rune::SharedSpans::EMPTY
+        }
+    }
+
+    #[cfg(all(test, feature = "syntax"))]
     pub(crate) fn themed_spans_streaming(
         &self,
         lang: Option<&str>,
@@ -434,10 +445,35 @@ fn lookup_shared_spans(
     })
 }
 
+fn promote_full_to_color(
+    key: u64,
+    cache_id: u64,
+    lang: Option<&str>,
+    theme_hash: u64,
+    theme: SyntaxTheme,
+    offset: usize,
+    src: Rc<SharedSource>,
+    full: Rc<[rune::Span]>,
+) -> rune::SharedSpans {
+    let color_rc: Rc<[rune::ColorSpan]> =
+        full.iter().map(|s| rune::ColorSpan::new(s.start, s.end, s.color.unwrap_or(rune::Color::TRANSPARENT))).collect();
+    let color = rune::SharedSpans::from_color_shared(color_rc);
+    insert_shared_spans(
+        key,
+        ThemedSpanEntry { id: cache_id, lang: lang.map(Into::into), theme_hash, theme, offset, src, spans: CachedThemedSpans::Both { color: color.clone(), full } },
+    );
+    color
+}
+
 fn insert_shared_spans(key: u64, entry: ThemedSpanEntry) {
     let span_bytes = match &entry.spans {
+        #[cfg(test)]
         CachedThemedSpans::Full { spans, .. } => spans.len() * size_of::<rune::Span>(),
+        #[cfg(test)]
         CachedThemedSpans::Color(spans) => spans.len() * size_of::<rune::ColorSpan>(),
+        CachedThemedSpans::Certified { spans, .. } => {
+            spans.len() * if spans.is_color_shared() { size_of::<rune::ColorSpan>() } else { size_of::<rune::Span>() }
+        }
         CachedThemedSpans::Both { color, full } => {
             color.len() * size_of::<rune::ColorSpan>() + full.len() * size_of::<rune::Span>()
         }
@@ -519,31 +555,17 @@ fn builtin_streaming_rc(lang: Option<&str>, code: &str) -> Rc<[Highlight]> {
     }
 }
 
-#[cfg(any(feature = "markdown", test))]
-fn builtin_streaming_themed_spans(
-    lang: Option<&str>,
-    code: &str,
-    theme: &SyntaxTheme,
-    offset: usize,
-    verified: Option<VerifiedSyntaxStream>,
-) -> ThemedSpans {
-    #[cfg(feature = "syntax")]
-    {
-        let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
-            clear_builtin_provisional();
-            return ThemedSpans::Color(Rc::from([]));
-        };
-        if code.is_empty() {
-            clear_builtin_provisional();
-            return ThemedSpans::Color(Rc::from([]));
-        }
-        LEXERS.with_borrow_mut(|l| l.themed_spans_streaming(lang, code, theme, offset, verified))
+#[cfg(all(test, feature = "syntax"))]
+fn builtin_streaming_themed_spans(lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize, verified: Option<VerifiedSyntaxStream>) -> ThemedSpans {
+    let Some(lang) = lang.map(Lang::from_name_or_auto).filter(|&l| l != Lang::PLAIN) else {
+        clear_builtin_provisional();
+        return ThemedSpans::Color(Rc::from([]));
+    };
+    if code.is_empty() {
+        clear_builtin_provisional();
+        return ThemedSpans::Color(Rc::from([]));
     }
-    #[cfg(not(feature = "syntax"))]
-    {
-        let _ = (lang, code, theme, offset, verified);
-        ThemedSpans::Color(Rc::from([]))
-    }
+    LEXERS.with_borrow_mut(|l| l.themed_spans_streaming(lang, code, theme, offset, verified))
 }
 
 fn builtin_streaming_certified_spans(

@@ -621,7 +621,7 @@ impl El {
 #[inline]
 fn spans_compatible(spans: &SharedSpans) -> bool {
     match spans {
-        SharedSpans::Empty | SharedSpans::ColorShared(_, _) => true,
+        SharedSpans::Empty | SharedSpans::ColorShared(_, _) | SharedSpans::ColorSharedVec(_, _) => true,
         SharedSpans::SharedCertified(_, p)
         | SharedSpans::OwnedCertified(_, p)
         | SharedSpans::SharedCertifiedVec(_, p) => p.is_direct_compatible(),

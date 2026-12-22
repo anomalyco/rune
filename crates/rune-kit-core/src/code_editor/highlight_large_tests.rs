@@ -102,7 +102,7 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
             last_line.clone().any(|b| settled.color_at(b).is_some()),
             "lines far beyond 128 KiB must be colored once settled"
         );
-        let settled_rc = Rc::clone(settled.as_color_shared().expect("ColorShared"));
+        let settled_rc = Rc::clone(settled.as_color_shared_vec().expect("ColorSharedVec"));
 
         // SelectAll -> Delete -> Undo -> Redo -> Undo preserves exact Rc<[ColorSpan]> in O(1).
         edit.set_selection(0, edit.text.len());
@@ -116,7 +116,7 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
         let (undone, undone_pending) = resolve_editor_spans(&edit, "tex", &theme, 0);
         assert!(undone_pending.is_none(), "Undo bulk restore must settle immediately");
         assert!(
-            Rc::ptr_eq(undone.as_color_shared().expect("ColorShared"), &settled_rc),
+            Rc::ptr_eq(undone.as_color_shared_vec().expect("ColorSharedVec"), &settled_rc),
             "Ctrl+A -> Delete -> Ctrl+Z must swap back cached ColorShared in O(1)"
         );
 
@@ -128,7 +128,7 @@ fn large_tex_full_range_coloring_and_bulk_delete_undo_redo_cycle() {
         let (undone2, undone2_pending) = resolve_editor_spans(&edit, "tex", &theme, 0);
         assert!(undone2_pending.is_none());
         assert!(
-            Rc::ptr_eq(undone2.as_color_shared().expect("ColorShared"), &settled_rc),
+            Rc::ptr_eq(undone2.as_color_shared_vec().expect("ColorSharedVec"), &settled_rc),
             "repeated Redo -> Undo must still reuse cached ColorShared zero-copy"
         );
 
@@ -518,13 +518,13 @@ fn crlf_widening_edits_and_pending_theme_switch_keep_exact_parity() {
         //    CoW-clone without mutating the retained snapshot.
         let mut ip_color = TextEdit::new("\\section{HelloWorld}\n\\textbf{Body}\n% trailing comment\n");
         let (c0, _) = resolve_until_settled(&ip_color, "tex", &dark, 0);
-        let c0_ptr = Rc::as_ptr(c0.as_color_shared().expect("ColorShared")) as *const ColorSpan as usize;
+        let c0_ptr = Rc::as_ptr(c0.as_color_shared_vec().expect("ColorSharedVec")) as usize;
         drop(c0);
         let pos_w = ip_color.text.find("World").unwrap();
         ip_color.set_caret(pos_w);
         ip_color.insert("X");
         let (c1, _) = resolve_until_settled(&ip_color, "tex", &dark, 0);
-        let c1_ptr = Rc::as_ptr(c1.as_color_shared().expect("ColorShared")) as *const ColorSpan as usize;
+        let c1_ptr = Rc::as_ptr(c1.as_color_shared_vec().expect("ColorSharedVec")) as usize;
         assert_eq!(c0_ptr, c1_ptr, "unshared equal-span-count ColorSpan edit must mutate in place with zero reallocation");
         assert_eq!(c1.as_color_spans().unwrap_or(&[]), cold_session_color_spans("tex", &ip_color.text, &dark).as_slice());
 

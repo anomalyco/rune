@@ -1,4 +1,7 @@
-use rune::ColorSpan;
+use std::rc::Rc;
+
+use rune::text::reset_span_proof_stats;
+use rune::{Color, ColorSpan, SharedSpans};
 
 use super::{
     MAX_LINE_HL_CAP, MAX_MID_COLOR_CAP, SpliceBuf, collect_range_spans, splice_session_lines,
@@ -160,4 +163,101 @@ fn splice_buf_reuses_and_caps_line_hl_for_weighted_theme() {
 
     buf.clear_and_shrink();
     assert_eq!(buf.capacity_bytes(), 0);
+}
+
+#[test]
+fn color_shared_vec_in_place_append_cow_and_proof_rejection() {
+    let c1 = Color::WHITE;
+    let c2 = Color::BLACK;
+    let base = vec![ColorSpan::new(0, 3, c1), ColorSpan::new(4, 7, c2)];
+    let as_slice_shared = SharedSpans::from_color_shared(Rc::from(base.as_slice()));
+    let mut spans = SharedSpans::from_color_vec(base);
+    assert!(spans.is_color_shared());
+    assert!(spans.as_color_shared().is_none());
+    assert!(spans.proof().is_paint_only_and_disjoint());
+    assert_eq!(spans, as_slice_shared);
+    assert_eq!(as_slice_shared, spans);
+    assert_eq!(spans.color_at(1), Some(c1));
+    assert_eq!(spans.color_at(3), None);
+    assert_eq!(spans.color_at(5), Some(c2));
+
+    let ptr = Rc::as_ptr(spans.as_color_shared_vec().expect("ColorSharedVec")) as usize;
+    reset_span_proof_stats();
+    assert!(spans.append_color_slice(&[ColorSpan::new(8, 12, c1)]));
+    assert_eq!(reset_span_proof_stats().classified, 1, "append must verify only delta");
+    assert_eq!(Rc::as_ptr(spans.as_color_shared_vec().unwrap()) as usize, ptr);
+    assert_eq!(spans.len(), 3);
+
+    // Reject empty, inverted, overlapping, unsorted, and boundary-overlapping deltas without mutating.
+    let before = spans.as_color_spans().unwrap().to_vec();
+    for bad in [
+        &[ColorSpan::new(15, 15, c1)][..],
+        &[ColorSpan::new(16, 15, c1)][..],
+        &[ColorSpan::new(13, 16, c1), ColorSpan::new(15, 18, c2)][..],
+        &[ColorSpan::new(20, 22, c1), ColorSpan::new(14, 16, c2)][..],
+        &[ColorSpan::new(11, 14, c1)][..],
+    ] {
+        assert!(!spans.append_color_slice(bad), "invalid delta must be rejected: {bad:?}");
+        assert_eq!(spans.as_color_spans().unwrap(), before.as_slice());
+        assert_eq!(Rc::as_ptr(spans.as_color_shared_vec().unwrap()) as usize, ptr);
+    }
+
+    assert!(spans.try_splice_color_in_place(0..10, &[], 0).is_err());
+    assert!(spans.try_splice_color_in_place(2..1, &[], 0).is_err());
+    assert!(spans.try_splice_color_in_place(1..2, &[ColorSpan::new(2, 6, c1)], 0).is_err());
+    assert!(spans.try_splice_color_in_place(0..1, &[ColorSpan::new(0, 5, c1)], 0).is_err());
+    assert!(spans.try_splice_color_in_place(1..2, &[], -6).is_err());
+    assert!(spans.try_splice_color_in_place(0..0, &[], -1).is_err());
+    assert_eq!(spans.as_color_spans().unwrap(), before.as_slice());
+
+    // Shared owner forces CoW on append and returns Ok(false) on in-place splice.
+    let held = spans.clone();
+    assert_eq!(spans.try_splice_color_in_place(0..1, &[], 0), Ok(false));
+    assert!(spans.append_color_slice(&[ColorSpan::new(13, 15, c2)]));
+    assert!(!spans.ptr_eq(&held));
+    assert_eq!(held.as_color_spans().unwrap(), before.as_slice());
+    assert_eq!(spans.len(), 4);
+
+    assert_eq!(spans.try_splice_color_in_place(0..4, &[], 0), Ok(true));
+    assert!(spans.is_empty());
+}
+
+#[test]
+fn splice_session_lines_grows_and_shrinks_color_shared_vec_in_place() {
+    let theme = SyntaxTheme::neutral(true);
+    let src = "let a = 1;\nlet b = 2;\n";
+    let mut session = SyntaxSession::new(Some("rust"), src);
+    session.flush();
+    let (mut spans, _) = collect_range_spans(&mut session, 0..2, 0, false, &theme);
+    let rc_ptr = Rc::as_ptr(spans.as_color_shared_vec().expect("ColorSharedVec")) as usize;
+    let orig_len = spans.len();
+    let mut buf = SpliceBuf::default();
+
+    let grown_line = "let a = foo(1, 2)";
+    session.apply_byte_edit(0..9, grown_line).unwrap();
+    session.flush();
+    let delta = grown_line.len() as isize - 9;
+    let out_grow = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, delta, src.len(), &theme);
+    assert!(out_grow.mutated_in_place);
+    assert!(!out_grow.keep_buf);
+    assert!(out_grow.spans.len() > orig_len);
+    assert_eq!(Rc::as_ptr(out_grow.spans.as_color_shared_vec().unwrap()) as usize, rc_ptr);
+    let grown_src = "let a = foo(1, 2);\nlet b = 2;\n";
+    let mut fresh_grow = SyntaxSession::new(Some("rust"), grown_src);
+    fresh_grow.flush();
+    let (want_grow, _) = collect_range_spans(&mut fresh_grow, 0..2, 0, false, &theme);
+    assert_eq!(out_grow.spans.as_color_spans().unwrap(), want_grow.as_color_spans().unwrap());
+
+    spans = out_grow.spans;
+    session.apply_byte_edit(0..grown_line.len(), "let a = 1").unwrap();
+    session.flush();
+    let out_shrink = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, -delta, grown_src.len(), &theme);
+    assert!(out_shrink.mutated_in_place);
+    assert!(!out_shrink.keep_buf);
+    assert_eq!(out_shrink.spans.len(), orig_len);
+    assert_eq!(Rc::as_ptr(out_shrink.spans.as_color_shared_vec().unwrap()) as usize, rc_ptr);
+    let mut fresh_orig = SyntaxSession::new(Some("rust"), src);
+    fresh_orig.flush();
+    let (want_orig, _) = collect_range_spans(&mut fresh_orig, 0..2, 0, false, &theme);
+    assert_eq!(out_shrink.spans.as_color_spans().unwrap(), want_orig.as_color_spans().unwrap());
 }

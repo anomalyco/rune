@@ -104,3 +104,94 @@ fn markdown_for_stream_skips_syntax_prefix_rehash_and_reuses_weighted_open_fence
 
     rest_syntax_cache();
 }
+
+#[test]
+fn shared_syntax_spans_reuses_certified_vec_in_place_and_skips_reverify_on_hits() {
+    rest_syntax_cache();
+    let plain_style = MarkdownStyle::neutral(true);
+    let weighted = SyntaxTheme::neutral(true).with_weight(Syntax::Keyword, 700.0);
+    let weighted_style = MarkdownStyle::neutral(true).syntax_theme(weighted);
+
+    // 1. Settled fence hits SHARED_SPAN_CACHE with 0 conversions and 0 verify_color_spans scans.
+    let closed = "```rust\nlet alpha = 1;\nlet beta = 2;\n```\n";
+    let (cb, cs, ct, _, _, _) = parse_doc(closed, true);
+    let cmd = Markdown::new(closed);
+    let cr = test_renderer(&cmd, &plain_style, Rc::new(cs.clone()), Rc::new(ct));
+    let Block::Code(ref ccode) = cb[0] else { panic!("expected code block") };
+    drop(cr.code(ccode, Some(&cs[0]), None, false));
+    let c_first = cr.shared_syntax_spans(ccode, Some(&cs[0]), None).expect("settled spans");
+    assert!(!c_first.is_empty() && c_first.is_color_shared());
+    assert!(c_first.proof().is_paint_only_and_disjoint());
+    reset_span_proof_stats();
+    drop(cr.code(ccode, Some(&cs[0]), None, false));
+    let c_hit = reset_span_proof_stats();
+    assert_eq!(c_hit.converted, 0, "settled code_card hit must convert 0 spans");
+    assert_eq!(c_hit.classified, 0, "settled code_card hit must classify 0 spans");
+    let c_second = cr.shared_syntax_spans(ccode, Some(&cs[0]), None).expect("settled spans");
+    assert!(c_first.ptr_eq(&c_second), "settled code_card hit must reuse certified SharedSpans");
+
+    // 2. Streaming unweighted fence appends into the same Rc<Vec<ColorSpan>> when uniquely owned
+    //    and CoW-clones without mutating held handles when shared.
+    let render_open = |doc: &str, style: &MarkdownStyle| {
+        let (blocks, sources, tasks, _, _, _) = parse_doc(doc, true);
+        let md = Markdown::new(doc).streaming(true);
+        let r = test_renderer(&md, style, Rc::new(sources.clone()), Rc::new(tasks));
+        let Block::Code(ref code) = blocks[0] else { panic!("expected open code block") };
+        drop(r.code(code, Some(&sources[0]), None, false));
+        r.shared_syntax_spans(code, Some(&sources[0]), None).expect("streaming spans")
+    };
+    let s1 = "```rust\nlet alpha = 1;\nlet beta = 2;\n";
+    let s2 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n";
+    let s3 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\n";
+    let sp1 = render_open(s1, &plain_style);
+    let s1_len = sp1.len();
+    assert!(s1_len > 0);
+    let s1_ptr = Rc::as_ptr(sp1.as_color_shared_vec().expect("ColorSharedVec")) as usize;
+    drop(sp1);
+
+    reset_span_proof_stats();
+    let sp1_again = render_open(s1, &plain_style);
+    let st_repeat = reset_span_proof_stats();
+    assert_eq!(st_repeat.converted, 0);
+    assert_eq!(st_repeat.classified, 0);
+    assert_eq!(Rc::as_ptr(sp1_again.as_color_shared_vec().expect("ColorSharedVec")) as usize, s1_ptr);
+    drop(sp1_again);
+
+    reset_span_proof_stats();
+    let sp2 = render_open(s2, &plain_style);
+    let st_grow = reset_span_proof_stats();
+    let added = sp2.len() - s1_len;
+    assert!(added > 0);
+    assert_eq!(st_grow.converted, added as u64);
+    assert_eq!(st_grow.classified, added as u64, "append must classify only newly added delta spans");
+    assert_eq!(
+        Rc::as_ptr(sp2.as_color_shared_vec().expect("ColorSharedVec")) as usize,
+        s1_ptr,
+        "unique-owner streaming append must reuse Rc<Vec<ColorSpan>> in place",
+    );
+
+    let snap2 = sp2.as_color_spans().expect("color spans").to_vec();
+    let sp3 = render_open(s3, &plain_style);
+    assert!(!sp3.ptr_eq(&sp2), "shared-owner streaming append must CoW-allocate");
+    assert_eq!(sp2.as_color_spans().expect("color spans"), snap2.as_slice(), "held snapshot must stay immutable");
+    assert!(sp3.len() > snap2.len());
+    drop((sp2, sp3));
+
+    // 3. Streaming weighted fence reuses SharedCertifiedVec when unique and CoW-clones when shared.
+    rest_syntax_cache();
+    let w1 = render_open(s1, &weighted_style);
+    let w1_ptr = Rc::as_ptr(w1.as_certified_rc().expect("SharedCertifiedVec")) as usize;
+    let w1_len = w1.len();
+    drop(w1);
+    reset_span_proof_stats();
+    let w2 = render_open(s2, &weighted_style);
+    assert!(w2.len() > w1_len);
+    assert_eq!(reset_span_proof_stats().converted, (w2.len() - w1_len) as u64);
+    assert_eq!(Rc::as_ptr(w2.as_certified_rc().expect("SharedCertifiedVec")) as usize, w1_ptr);
+    let w2_snap = w2.as_slice().to_vec();
+    let w3 = render_open(s3, &weighted_style);
+    assert!(!w3.ptr_eq(&w2));
+    assert_eq!(w2.as_slice(), w2_snap.as_slice());
+
+    rest_syntax_cache();
+}

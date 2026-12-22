@@ -176,14 +176,8 @@ impl Renderer<'_> {
         let needs_tab_pad = !matches!(s.code_block.family, Family::Mono | Family::SystemMono) && code.contains('\t');
         let body = if shell.is_some() {
             tabbed(code, rune::text::CertifiedSpans::new(), highlights, s.code_block)
-        } else if !needs_tab_pad && let Some(themed) = self.themed_syntax_spans(code, source, verified) {
-            match themed {
-                crate::syntax::ThemedSpans::Color(cspans) if cspans.is_empty() => rich(code, Vec::new()),
-                crate::syntax::ThemedSpans::Color(cspans) => rich(code, Vec::new()).color_spans_shared(cspans),
-                crate::syntax::ThemedSpans::Full(spans) if spans.is_empty() => rich(code, Vec::new()),
-                crate::syntax::ThemedSpans::Full(spans) => El::rich_shared(code, spans),
-            }
-            .text_highlights(highlights)
+        } else if !needs_tab_pad && let Some(spans) = self.shared_syntax_spans(code, source, verified) {
+            spans.apply_to_el(rich(code, Vec::new())).text_highlights(highlights)
         } else {
             let spans = self.certified_syntax_spans_with(code, source, verified);
             tabbed(code, spans, highlights, s.code_block)
@@ -295,34 +289,53 @@ impl Renderer<'_> {
         })
     }
 
-    /// Cached themed spans for `code` in a single `SHARED_SPAN_CACHE` lookup for settled fences,
-    /// or a single incremental streaming lookup returning compact [`ColorSpan`](rune::ColorSpan)s
-    /// when unweighted and cached shared full [`Span`](rune::Span)s when a weighted token appears.
-    fn themed_syntax_spans(
+    /// Certified themed [`rune::SharedSpans`] for `code` in a single `SHARED_SPAN_CACHE` lookup
+    /// for settled fences, or a single incremental streaming lookup returning certified
+    /// `ColorSharedVec` / `SharedCertifiedVec` so [`code_card`](Self::code_card) attaches via
+    /// [`rune::SharedSpans::apply_to_el`] with zero re-verification scans on hits.
+    fn shared_syntax_spans(
         &self,
         code: &str,
         source: Option<&Source>,
         verified: Option<crate::syntax::VerifiedSyntaxStream>,
-    ) -> Option<crate::syntax::ThemedSpans> {
+    ) -> Option<rune::SharedSpans> {
         let src = source.filter(|_| self.s.highlight)?;
         let lang = src.lang.as_deref();
         #[cfg(feature = "syntax")]
         if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
-            return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
+            return Some(rune::SharedSpans::EMPTY);
         }
         #[cfg(not(feature = "syntax"))]
         if self.highlighter.is_builtin() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        let prefix = code.get(..src.coloured)?;
+        if prefix.is_empty() {
+            return Some(rune::SharedSpans::EMPTY);
+        }
+        if self.streaming && src.open {
+            Some(self.highlighter.shared_spans_streaming(lang, prefix, &self.s.syntax, 0, verified))
+        } else {
+            Some(self.highlighter.shared_certified_spans(lang, prefix, &self.s.syntax, 0))
+        }
+    }
+
+    #[cfg(all(test, feature = "syntax"))]
+    fn themed_syntax_spans(&self, code: &str, source: Option<&Source>, verified: Option<crate::syntax::VerifiedSyntaxStream>) -> Option<crate::syntax::ThemedSpans> {
+        let src = source.filter(|_| self.s.highlight)?;
+        let lang = src.lang.as_deref();
+        if self.highlighter.is_builtin() && !lang.is_some_and(crate::syntax::known) {
             return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
         }
         let prefix = code.get(..src.coloured)?;
         if prefix.is_empty() {
             return Some(crate::syntax::ThemedSpans::Color(std::rc::Rc::from([])));
         }
-        if self.streaming && src.open {
-            Some(self.highlighter.themed_spans_streaming(lang, prefix, &self.s.syntax, 0, verified))
+        Some(if self.streaming && src.open {
+            self.highlighter.themed_spans_streaming(lang, prefix, &self.s.syntax, 0, verified)
         } else {
-            Some(self.highlighter.shared_themed_spans(lang, prefix, &self.s.syntax, 0))
-        }
+            self.highlighter.shared_themed_spans(lang, prefix, &self.s.syntax, 0)
+        })
     }
 
     /// Compact 24-byte paint-only [`ColorSpan`](rune::ColorSpan)s for `code` when none of its
