@@ -68,6 +68,7 @@ fn a_hidden_name_that_is_not_the_system_fonts_has_no_files() {
 /// `public_family` so `SFNS.ttf`'s descriptors are never read and discarded.
 #[test]
 fn system_font_chars_skip_public_family_scan() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let cyrillic: Vec<char> = "абвгдежзийклмноп".chars().collect();
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -83,6 +84,7 @@ fn system_font_chars_skip_public_family_scan() {
 /// `.Hiragino Kaku Gothic Interface`) resolve its public family at most once per call.
 #[test]
 fn hidden_fallback_family_deduplicates_public_family_scan() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let japanese: Vec<char> = "あいうえおかきくけこ".chars().collect();
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -145,6 +147,7 @@ fn public_family_cache_bounds_entries_and_bytes() {
 /// scanning its descriptors.
 #[test]
 fn uncovered_chars_skip_last_resort() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let uncovered = ['\u{0378}', '\u{FDD0}'];
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -160,6 +163,7 @@ fn uncovered_chars_skip_last_resort() {
 /// uncovered code point, without pulling LastResort along.
 #[test]
 fn symbol_resolves_without_last_resort_beside_uncovered_char() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let symbol = fresh_fallback(&['⏵'], None);
     assert!(!symbol.is_empty(), "symbol fallback should find a system font for ⏵");
     let mixed = fresh_fallback(&['\u{0378}', '\u{FDD0}', '⏵'], None);
@@ -190,6 +194,7 @@ fn system_chinese_pingfang_is_unsupported(locale: &str) -> Option<bool> {
 /// (`glyf`/`CFF `/`CFF2`/`hvgl`), it is loaded directly.
 #[test]
 fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
         let single = fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"));
         assert!(single.iter().any(|p| is_pingfang("", Some(p))), "expected PingFang: {single:?}");
@@ -212,6 +217,7 @@ fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
 /// What the first Chinese character found answers the later ones, through one kept state.
 #[test]
 fn later_chinese_characters_take_the_family_already_found() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let expected = if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
         let files = names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans")));
         assert!(!files.is_empty(), "expected readable PingFang fallback");
@@ -236,6 +242,7 @@ fn later_chinese_characters_take_the_family_already_found() {
 /// autorelease pool that drains on both normal return and unwind.
 #[test]
 fn core_text_queries_drain_autorelease_pool_on_plain_background_thread() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     std::thread::Builder::new()
         .name("core-text-pool-test".into())
         .spawn(|| {
@@ -567,6 +574,7 @@ fn nameless_font_family_name_and_stand_in_do_not_panic() {
 /// `resolve_public` or `matching("")` / `family_paths("")`.
 #[test]
 fn fallback_family_files_handles_process_registered_nameless_font() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let chars = find_uncovered_bmp_chars(2);
     if chars.len() < 2 {
         eprintln!("skipping: fewer than 2 uncovered BMP codepoints available");
@@ -725,6 +733,7 @@ fn pingfang_named_glyf_font_is_accepted_by_core_text_helpers() {
 
 #[test]
 fn rest_clears_chinese_and_public_family_caches_and_skips_when_locked() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     use std::sync::{Arc, mpsc};
 
     const REST_CANDIDATES: &[&str] = &["RuneCoreTextRestFixture"];

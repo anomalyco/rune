@@ -129,6 +129,13 @@ pub fn rest_platform() {
     core_text::rest();
 }
 
+#[cfg(test)]
+/// Serializes unit tests that invoke `rest_platform()` or assert against shared platform caches.
+pub(crate) fn lock_rest_tests() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 // Common-script symbols can inherit the script of adjacent letters. Put these families at
 // the end of the requested family list, rather than registering only a Zyyy fallback.
 // On Apple platforms the system font comes first (`.SF NS` on macOS, `.SF UI` on iOS): its

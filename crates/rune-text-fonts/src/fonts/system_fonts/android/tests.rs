@@ -411,6 +411,7 @@ fn malformed_xml_cycles_entities_and_non_familyset_documents() {
 
 #[test]
 fn load_from_paths_prefers_font_fallback_xml_and_rejects_parent_traversal() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let tmp = std::env::temp_dir().join(format!("rune-android-fonts-test-{}", std::process::id()));
     let fonts_dir = tmp.join("fonts");
     drop(std::fs::remove_dir_all(&tmp));

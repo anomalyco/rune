@@ -46,6 +46,7 @@ fn blob_cache_bounds_entries_and_bytes() {
 
 #[test]
 fn blob_cache_loads_bundled_font_and_hits_memory_cache() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let path = bundled_font("Inter-Regular.ttf");
     let first = load_blob(&path).expect("bundled Inter-Regular.ttf must map");
     assert!(!first.as_ref().is_empty());
@@ -70,6 +71,7 @@ fn blob_cache_loads_bundled_font_and_hits_memory_cache() {
 
 #[test]
 fn blob_cache_trim_idle_evicts_unreferenced_blobs_and_preserves_held() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let mut cache = BlobCache::new(16, 1024 * 1024);
 
     // Active blob held externally (strong_count == 2): must NOT be evicted even when over budget.
@@ -111,6 +113,7 @@ fn blob_cache_trim_idle_evicts_unreferenced_blobs_and_preserves_held() {
 
 #[test]
 fn blob_cache_idle_budget_evicts_unheld_to_4mib_and_8_entries_keeping_held() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     assert_eq!(IDLE_BLOB_ENTRIES, 8);
     assert_eq!(IDLE_BLOB_BYTES, 4 * 1024 * 1024);
 
@@ -209,6 +212,7 @@ fn blob_cache_insert_into_collects_evicted_and_overwrites_negative_with_positive
 
 #[test]
 fn blob_cache_rest_evicts_all_unheld_and_shrinks_tables_keeping_held() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let mut cache = BlobCache::new(64, 64 * 1024 * 1024);
     let mut evicted = Vec::new();
     let (empty_map, empty_order) = cache.rest_into(&mut evicted);

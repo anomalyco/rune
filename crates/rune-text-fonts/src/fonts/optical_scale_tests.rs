@@ -39,6 +39,7 @@ fn blob_cache_stats() -> (usize, usize) {
 
 #[test]
 fn rest_clears_blob_cache_and_preserves_family_scales() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let was_initialized = BLOB_SCALES.get().is_some();
     rest();
     if !was_initialized {
