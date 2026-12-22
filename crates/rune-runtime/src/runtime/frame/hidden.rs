@@ -52,10 +52,7 @@ impl RuntimeCore {
             || self.edit.selectable.edge.running()
             || self.scroll.drag_edge.active()
             || self.pointer.autoscroll_active()
-            // `PointerState::new()` starts with `hover_dirty = true` and `finish_paint_frame`
-            // skips `update_interaction` while no interaction is active; match
-            // `idle_paint_base_eligible`.
-            || (self.pointer.hover_dirty && self.has_active_interaction())
+            || self.has_pending_hover_interaction()
             || self.commit.virtual_fill.resuming(wall)
             || self.commit.virtual_items.fill_resuming(wall)
             || self.motion.scroll_hold_wake().is_some_and(|(d, _)| d <= wall)
@@ -130,7 +127,7 @@ impl RuntimeCore {
             && self.commit.commits == commits0
             && !self.stale()
             && !self.live_pending()
-            && (!self.pointer.hover_dirty || !self.has_active_interaction())
+            && !self.has_pending_hover_interaction()
             && self.images.all_shown_current()
             && !self.text_epoch_behind()
             && hooks::paint::has_dirty_versioned_shape(self) == dirty_shapes0
@@ -149,6 +146,29 @@ impl RuntimeCore {
         }
         self.resting_wake_frame(true);
         timer_only.then_some((prev_clock, polled_at))
+    }
+
+    /// Whether `PointerState::hover_dirty` can still make `update_interaction` perform observable
+    /// work, as opposed to the initial post-frame-0 flag left set by `PointerState::new()` when
+    /// `finish_paint_frame` skips `update_interaction` on an inactive tree. Fails closed whenever
+    /// any hover/press visual is mounted (including unhovered `hover_motion` completion tokens,
+    /// uniform velocity impulses, or decay curves), any pointer/keyboard/capture interaction or
+    /// active track exists, or `hover_hold` still carries pending flips, an `active_alone` owner,
+    /// an active hold, or carried pre-commit state.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    fn has_pending_hover_interaction(&self) -> bool {
+        self.pointer.hover_dirty
+            && (self.tree.has_hover_or_press_visuals
+                || self.pointer.pos.is_some()
+                || self.kbd.focus.keyboard()
+                || self.kbd.armed_space.is_held()
+                || !self.pointer.active_tracks_empty()
+                || self.pointer.captured()
+                || self.pointer.hover_hold.flips_ready
+                || self.pointer.hover_hold.active_alone.is_some()
+                || self.pointer.hover_hold.held()
+                || self.pointer.hover_hold.carried.ready)
     }
 
     /// A hidden or windowless host's due timer.

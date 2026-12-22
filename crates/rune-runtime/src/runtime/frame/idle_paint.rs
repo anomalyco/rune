@@ -115,17 +115,6 @@ impl RuntimeCore {
         hooks::paint::has_dynamic_or_unowned_element_shader(self)
     }
 
-    /// Whether pointer, keyboard-focus, armed-space, active hover/press-track, or capture state
-    /// can make `PointerState::hover_dirty` produce a visible interaction update.
-    #[inline]
-    pub(super) fn has_active_interaction(&self) -> bool {
-        self.pointer.pos.is_some()
-            || self.kbd.focus.keyboard()
-            || self.kbd.armed_space.is_held()
-            || !self.pointer.active_tracks_empty()
-            || self.pointer.captured()
-    }
-
     /// Universal preconditions shared by zero-patch idle skips, tooltip-fade overlay redraws, and
     /// quiet loop/icon/caret patching.
     fn idle_paint_base_eligible(
@@ -136,7 +125,11 @@ impl RuntimeCore {
         allow_tracks: bool,
         allow_hover_held: bool,
     ) -> bool {
-        let interaction_active = self.has_active_interaction();
+        let interaction_active = self.pointer.pos.is_some()
+            || self.kbd.focus.keyboard()
+            || self.kbd.armed_space.is_held()
+            || !self.pointer.active_tracks_empty()
+            || self.pointer.captured();
         let paint_ready = if allow_slide_moved {
             hooks::paint::idle_paint_state_ready_ignoring_moved(&self.paint)
         } else {

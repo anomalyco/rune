@@ -779,7 +779,8 @@ fn loop_step_with_timer_poll_keeps_noop_timers_in_place_and_falls_back_on_work()
         Err("timer due"),
     );
     assert_eq!(c.polls.get(), 1, "active hover_dirty must skip pre-poll");
-    let _ = app.clock_advance(&mut clock, at1, false);
+    let (animating, _) = app.clock_advance(&mut clock, at1, false);
+    assert!(animating);
     assert_eq!(c.polls.get(), 2);
     assert!(!app.rt().pointer.hover_dirty);
     app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.110);
@@ -787,4 +788,87 @@ fn loop_step_with_timer_poll_keeps_noop_timers_in_place_and_falls_back_on_work()
     super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched)
         .expect("clean active pointer resumes loop_step on next due no-op timer");
     assert_eq!(c.polls.get(), 3);
+
+    // (i) `hover_dirty` on a tree with hover/press visuals fails closed even with no active
+    // pointer or keyboard interaction so `frame_step` runs `update_interaction` and delivers
+    // unchanged-target `hover_motion` completion tokens (as well as velocity/decay impulses).
+    {
+        use crate::{Anim, AnimExt, MotionEvent};
+
+        fn hover_motion_view(_: &Counters, _: &mut Cx<Counters>) -> El {
+            col()
+                .size(200.0, 80.0)
+                .child(
+                    el().size(16.0, 16.0)
+                        .fill(Color::WHITE)
+                        .a11y_hidden()
+                        .cycle(Cycle {
+                            period: 1.0,
+                            phase: 0.0,
+                            stops: STOPS,
+                            still: 0.5,
+                            fps: Cycle::DISPLAY_RATE,
+                        }),
+                )
+                .child(
+                    el().key("tok")
+                        .size(16.0, 16.0)
+                        .fill(Color::BLACK)
+                        .hover(Color::WHITE)
+                        .hover_motion(Anim::INSTANT, Anim::INSTANT.completion(77)),
+                )
+        }
+
+        let start = crate::time::now();
+        let mut clock = FrameClock::new(start);
+        let c = Counters {
+            polls: Rc::new(Cell::new(0)),
+            views: Rc::new(Cell::new(0)),
+            value: Rc::new(Cell::new(0)),
+            mode: Rc::new(Cell::new(0)),
+            fps: Cycle::DISPLAY_RATE,
+        };
+        let mut rt = Runtime::new(c.clone(), hover_motion_view, (200.0, 80.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        rt.wall_start = Some(start);
+        rt.frame.set_test_clock(ManualClock::new(60.0));
+        rt.poll = Some(poll);
+        assert!(rt.frame(0.0));
+        let mut app = test_app(rt, None, None);
+        assert!(
+            app.rt().pointer.hover_dirty && app.rt().pointer.pos.is_none(),
+            "frame 0 without pointer leaves initial hover_dirty set",
+        );
+        assert!(app.rt().motion_events().is_empty());
+
+        let mut patched = Vec::new();
+        app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+        let at1 = start + Duration::from_millis(16);
+        assert_eq!(
+            super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+            Err("timer due"),
+            "unhovered hover_motion element with hover_dirty must fall back to frame_step",
+        );
+        assert_eq!(c.polls.get(), 1, "hover_motion hover_dirty must skip pre-poll");
+
+        let (animating, _) = app.clock_advance(&mut clock, at1, false);
+        assert!(animating);
+        assert_eq!(c.polls.get(), 2);
+        assert!(!app.rt().pointer.hover_dirty);
+        assert!(
+            app.rt().motion_events().iter().any(|e| matches!(
+                e,
+                MotionEvent::Completed { token: 77, finished: true, .. }
+            )),
+            "fallback frame_step must deliver completion token 77, got {:?}",
+            app.rt().motion_events(),
+        );
+
+        app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.110);
+        let at2 = at1 + Duration::from_millis(16);
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched)
+            .expect("clean unhovered hover_motion resumes loop_step on next due no-op timer");
+        assert_eq!(c.polls.get(), 3);
+    }
 }
