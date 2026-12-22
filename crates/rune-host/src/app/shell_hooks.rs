@@ -800,7 +800,7 @@ impl<S: 'static> MenusHub<S> {
     fn detach_destroyed(&mut self);
     fn has_native_menubar(&self) -> bool;
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
-    fn match_accelerator(&self, physical: Option<PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)>;
+    fn match_accelerator(&self, physical: Option<PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods, alt_graph: bool) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)>;
     fn sync_app_menu_title(&mut self, runtime_core: &mut RuntimeCore) -> bool;
     fn fire(&self, selector: &str) -> Result<(), MenuError>;
     #[cfg(not(target_arch = "wasm32"))]
@@ -837,7 +837,7 @@ impl MenuGuard {
     #[inline] #[doc(hidden)] pub fn detach_destroyed(&mut self) { if let Some(inner) = self.inner.as_deref_mut() { inner.detach_destroyed(); } }
     #[inline] #[doc(hidden)] pub fn has_native_menubar(&self) -> bool { self.inner.as_deref().is_some_and(|inner| inner.has_native_menubar()) }
     #[cfg(any(target_os = "windows", all(target_os = "linux", feature = "dbus")))]
-    #[inline] #[doc(hidden)] pub fn match_accelerator(&self, physical: Option<PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> { self.inner.as_deref().and_then(|inner| inner.match_accelerator(physical, logical, mods)) }
+    #[inline] #[doc(hidden)] pub fn match_accelerator(&self, physical: Option<PhysicalKeyCode>, logical: Option<&crate::KeyEvent>, mods: crate::Mods, alt_graph: bool) -> Option<(Arc<dyn Fn() + Send + Sync>, bool)> { self.inner.as_deref().and_then(|inner| inner.match_accelerator(physical, logical, mods, alt_graph)) }
     #[inline] #[doc(hidden)] pub fn sync_app_menu_title(&mut self, runtime_core: &mut RuntimeCore) -> bool { self.inner.as_deref_mut().is_some_and(|inner| inner.sync_app_menu_title(runtime_core)) }
     #[inline] #[doc(hidden)] pub fn fire(&self, selector: &str) -> Result<(), MenuError> { self.inner.as_deref().map_or(Err(MenuError::NotRunning), |inner| inner.fire(selector)) }
     #[cfg(not(target_arch = "wasm32"))]
