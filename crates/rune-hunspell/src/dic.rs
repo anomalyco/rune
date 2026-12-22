@@ -45,6 +45,9 @@ struct OnlyUpcaseEntry {
 pub(crate) struct WordList {
     arena: Box<str>,
     entries: Box<[StemEntry]>,
+    /// Start index in `entries` for each leading UTF-8 byte `b`; empty stems (if any) occupy
+    /// `0..first_byte_starts[0]` and byte `b` occupies `first_byte_starts[b]..first_byte_starts[b + 1]`.
+    first_byte_starts: [u32; 257],
     onlyupcase_arena: Box<str>,
     onlyupcase: Box<[OnlyUpcaseEntry]>,
     added_arena: String,
@@ -148,12 +151,14 @@ impl WordList {
             compact_sorted_arena(&raw_arena, &mut entries)
         };
 
+        let first_byte_starts = build_first_byte_starts(&arena, &entries)?;
         let (onlyupcase_arena, onlyupcase, has_flagged_allcap) =
             build_onlyupcase(&arena, &entries)?;
         flags.shrink_to_fit();
         Ok(Self {
             arena,
             entries: entries.into_boxed_slice(),
+            first_byte_starts,
             onlyupcase_arena,
             onlyupcase,
             added_arena: String::new(),
@@ -181,10 +186,28 @@ impl WordList {
     /// stopping early if `visit` returns `true`.
     #[inline]
     pub(crate) fn for_each_flags(&self, word: &str, mut visit: impl FnMut(&[Flag]) -> bool) {
-        if self.scan_slice(&self.arena, &self.entries, word, &mut visit) {
+        let bucket = self.base_bucket(word);
+        if !bucket.is_empty() && self.scan_slice(&self.arena, bucket, word, &mut visit) {
             return;
         }
         self.for_each_added_flags(word, visit);
+    }
+
+    /// Returns the contiguous slice of base `entries` sharing `word`'s leading UTF-8 byte (or
+    /// `0..first_byte_starts[0]` when `word` is empty) without reading `arena`.
+    #[inline]
+    pub(crate) fn base_bucket(&self, word: &str) -> &[StemEntry] {
+        let (start, end) = match word.as_bytes().first() {
+            Some(&first) => {
+                let b = usize::from(first);
+                (
+                    self.first_byte_starts[b] as usize,
+                    self.first_byte_starts[b + 1] as usize,
+                )
+            }
+            None => (0, self.first_byte_starts[0] as usize),
+        };
+        &self.entries[start..end]
     }
 
     /// Calls `visit` for every runtime-added homonym entry matching `word`, stopping early if
@@ -396,6 +419,9 @@ impl WordList {
         word: &str,
         visit: &mut impl FnMut(&[Flag]) -> bool,
     ) -> bool {
+        if entries.is_empty() {
+            return false;
+        }
         let start = entries.partition_point(|e| stem_of(arena, *e) < word);
         for &entry in &entries[start..] {
             if stem_of(arena, entry) != word {
@@ -407,6 +433,30 @@ impl WordList {
         }
         false
     }
+}
+
+/// Builds a 257-entry prefix table partitioning sorted `entries` by their first UTF-8 byte.
+///
+/// Any empty stems sit at `0..starts[0]`; stems starting with byte `b` sit at
+/// `starts[b]..starts[b + 1]`, with `starts[256] == entries.len()`.
+fn build_first_byte_starts(
+    arena: &str,
+    entries: &[StemEntry],
+) -> Result<[u32; 257], HunspellError> {
+    let total = u32::try_from(entries.len()).map_err(|_| HunspellError::LimitExceeded)?;
+    let mut starts = [total; 257];
+    let mut next_byte = 0usize;
+    for (idx, &entry) in entries.iter().enumerate() {
+        let Some(&first) = stem_of(arena, entry).as_bytes().first() else {
+            continue;
+        };
+        let b = usize::from(first);
+        if next_byte <= b {
+            starts[next_byte..=b].fill(idx as u32);
+            next_byte = b + 1;
+        }
+    }
+    Ok(starts)
 }
 
 /// Builds the sorted canonical-uppercase-key -> original-stem index for mixed-case and flagged
@@ -536,7 +586,7 @@ fn compact_sorted_arena(raw_arena: &str, entries: &mut [StemEntry]) -> Box<str> 
 ///
 /// Honors `\/` -> `/` and `\\` -> `\` escapes inside the stem and strips trailing `\t...` or
 /// space-delimited Hunspell morphological tags (e.g. ` po:noun`).
-fn parse_dic_line(
+pub(crate) fn parse_dic_line(
     line: &str,
     flag_mode: FlagMode,
     flag_aliases: &[u16],
@@ -548,38 +598,58 @@ fn parse_dic_line(
     stem_buf.clear();
     flag_buf.clear();
     let head = line.split_once('\t').map_or(line, |(h, _)| h);
-    let mut escaped = false;
+    let bytes = head.as_bytes();
     let mut slash_pos: Option<usize> = None;
-
-    for (idx, ch) in head.char_indices() {
-        if escaped {
-            if ch == '/' || ch == '\\' {
-                stem_buf.push(ch);
-            } else {
-                stem_buf.push('\\');
-                stem_buf.push(ch);
-            }
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' {
-            escaped = true;
-            continue;
-        }
-        if ch == '/' {
+    let mut clean_end = bytes.len();
+    let mut has_escape = false;
+    for (idx, &b) in bytes.iter().enumerate() {
+        if b == b'\\' {
+            has_escape = true;
+            break;
+        } else if b == b'/' {
             slash_pos = Some(idx);
+            clean_end = idx;
+            break;
+        } else if b == b' ' && starts_morph_tag(&head[idx + 1..]) {
+            clean_end = idx;
             break;
         }
-        if ch == ' ' && starts_morph_tag(&head[idx + 1..]) {
-            break;
+    }
+
+    if !has_escape {
+        stem_buf.push_str(head[..clean_end].trim_end_matches(' '));
+    } else {
+        let mut escaped = false;
+        for (idx, ch) in head.char_indices() {
+            if escaped {
+                if ch == '/' || ch == '\\' {
+                    stem_buf.push(ch);
+                } else {
+                    stem_buf.push('\\');
+                    stem_buf.push(ch);
+                }
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '/' {
+                slash_pos = Some(idx);
+                break;
+            }
+            if ch == ' ' && starts_morph_tag(&head[idx + 1..]) {
+                break;
+            }
+            stem_buf.push(ch);
         }
-        stem_buf.push(ch);
-    }
-    if escaped {
-        stem_buf.push('\\');
-    }
-    while stem_buf.ends_with(' ') {
-        stem_buf.pop();
+        if escaped {
+            stem_buf.push('\\');
+        }
+        while stem_buf.ends_with(' ') {
+            stem_buf.pop();
+        }
     }
     if !ignore_chars.is_empty() {
         stem_buf.retain(|ch| !ignore_chars.contains(&ch));
