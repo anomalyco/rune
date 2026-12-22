@@ -111,7 +111,7 @@ pub(crate) fn flatten_instance_spatial(inst: &mut Instance, nodes: &[SpatialNode
         return;
     };
     let [dx, dy] = sn0.offset;
-    if !(sn0.opacity > 0.0) || !dx.is_finite() || !dy.is_finite() {
+    if sn0.opacity.is_nan() || sn0.opacity <= 0.0 || !dx.is_finite() || !dy.is_finite() {
         inst.clip = [0.0; 4];
         inst.fade = [0; 4];
         return;

@@ -101,7 +101,7 @@ static EXTRA_LIBRARIES: RwLock<Vec<RegisteredDxbcLibrary>> = RwLock::new(Vec::ne
 static MISSES: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(any(target_os = "windows", test, feature = "test-shader-archives"))]
-std::thread_local! {
+rune_core::tls::thread_local! {
     static FORCE_ENABLED: Cell<Option<bool>> = const { Cell::new(None) };
 }
 
