@@ -177,7 +177,7 @@ impl WebInh {
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct CachedInline {
-    /// `NONE` -> `None`, `OUTER_NODE` -> `nodes[i].parent()`, else `Some(i + rel_parent)`.
+    /// `NONE` -> `None`, `OUTER_NODE` -> `tree.parent_of(i)`, else `Some(i + rel_parent)`.
     #[doc(hidden)] pub rel_parent: u32,
     #[doc(hidden)] pub rel_item: u32,
     #[doc(hidden)] pub right: f32,
@@ -193,9 +193,14 @@ impl WebInh {
 impl CachedInline {
     #[inline]
     #[doc(hidden)] pub fn from_inline(nodes: &[Node], node: usize, end: usize, items_start: usize, inl: Inline) -> Self {
+        Self::from_inline_with_parent(nodes.get(node).and_then(Node::parent), node, end, items_start, inl)
+    }
+
+    #[inline]
+    pub(super) fn from_inline_with_parent(node_parent: Option<usize>, node: usize, end: usize, items_start: usize, inl: Inline) -> Self {
         let rel_parent = match inl.parent {
             None => NONE,
-            Some(p) if Some(p) == nodes[node].parent() => OUTER_NODE,
+            Some(p) if Some(p) == node_parent => OUTER_NODE,
             Some(p) if p >= node && p < end => (p - node) as u32,
             _ => NONE,
         };

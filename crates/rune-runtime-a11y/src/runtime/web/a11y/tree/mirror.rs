@@ -90,7 +90,7 @@ fn parse_disambiguated_key(ks: &str) -> Option<(&str, NodeId)> {
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 #[inline]
 fn push_node_dirty(core: &RuntimeCore, id: NodeId, n_nodes: usize, spatial_dirty: &mut Vec<usize>) {
-    if let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes { spatial_dirty.push(idx); }
+    if let Some(idx) = core.tree.slot_of_id(id) && idx < n_nodes { spatial_dirty.push(idx); }
 }
 
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
@@ -100,7 +100,7 @@ fn dirty_disambiguated_target(
 ) {
     if let Some((base, id)) = parse_disambiguated_key(ks)
         && by_key.get(base).is_some_and(KeySlot::collides)
-        && let Some(&idx) = core.tree.node_index.get(&id) && idx < n_nodes
+        && let Some(idx) = core.tree.slot_of_id(id) && idx < n_nodes
         && core.tree.node(idx).key.as_deref() == Some(base)
     {
         spatial_dirty.push(idx);
@@ -130,7 +130,7 @@ fn walk_unpruned(
     mut on_pruned: impl FnMut(NodeId), mut on_live: impl FnMut(usize, &Node, &str),
     inline_flag: Option<&mut bool>,
 ) {
-    let (n_nodes, mut need_iw, mut found_iw) = (core.tree.nodes.len(), inline_flag.as_deref() == Some(&false), false);
+    let (n_nodes, mut need_iw, mut found_iw) = (core.tree.live_len(), inline_flag.as_deref() == Some(&false), false);
     let mut visit = |k: usize, anc_checked: bool| -> bool {
         let n = core.tree.node(k);
         if core.node_prunes_a11y_subtree(k, n) {
@@ -173,7 +173,7 @@ fn walk_unpruned(
 impl IdKeyCounts {
     #[doc(hidden)] pub fn from_core(core: &RuntimeCore) -> Self {
         let mut out = Self::default();
-        let n = core.tree.nodes.len();
+        let n = core.tree.live_len();
         let pre = core.commit.memo.present_len == n && core.scene.exiting().is_empty();
         walk_unpruned(core, 0, n, pre, !pre, |_| {}, |_, node, ks| insert_key_slot(&mut out.by_key, ks, node.id), None);
         out
@@ -216,7 +216,7 @@ impl IdKeyCounts {
         node_spans: &[A11yReusedSpan], spatial_dirty: &mut Vec<usize>,
     ) {
         self.suffix_dirty.clear();
-        let all_live = core.scene.exiting().is_empty() && core.scene.len() == core.tree.nodes.len();
+        let all_live = core.scene.exiting().is_empty() && core.scene.len() == core.tree.live_len();
         let new_stamp = (commits, nodes_gen, core.scene.mutation_gen(), all_live);
         let layout_ok = !self.has_inline_widgets || self.layout_gen == live_layout_gen;
         if self.stamp == Some(new_stamp) && layout_ok && (!can_use_prev || !tree_changed) { return; }
@@ -246,7 +246,7 @@ impl IdKeyCounts {
             HashMap::default()
         };
         self.by_node.clear(); self.pruned.clear(); self.touched.clear(); self.has_inline_widgets = false;
-        let n_nodes = core.tree.nodes.len();
+        let n_nodes = core.tree.live_len();
         let pre = core.commit.memo.present_len == n_nodes && core.scene.exiting().is_empty();
         let (by_key, by_node, pruned, suffix_dirty, has_iw) =
             (&mut self.by_key, &mut self.by_node, &mut self.pruned, &mut self.suffix_dirty, &mut self.has_inline_widgets);
@@ -290,7 +290,7 @@ impl IdKeyCounts {
         node_spans: &[A11yReusedSpan],
         spatial_dirty: &mut Vec<usize>,
     ) -> bool {
-        let n_nodes = core.tree.nodes.len();
+        let n_nodes = core.tree.live_len();
         self.old_spans.clear();
         let (mut new_cursor, mut kept) = (0usize, 0usize);
         for sp in node_spans {
@@ -641,13 +641,13 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
     fn node_prunes_a11y_own(&self, k: usize, n: &Node) -> bool {
         n.inert() || n.hidden() || n.vis.opacity <= 0.01 || n.a11y.hidden || n.role() == "list-marker"
             || (n.is_secure() && n.input.is_none())
-            || crate::runtime::commit::inline::is_elided_inline_child(&self.tree.nodes, self.geom(), k)
+            || super::super::helpers::core_is_elided_inline_child(self, k)
     }
 
     #[inline]
     fn has_pruned_a11y_ancestor(&self, n: &Node) -> bool {
         let mut cur = n.parent();
-        for _ in 0..self.tree.nodes.len() {
+        for _ in 0..self.tree.live_len() {
             let Some(p) = cur else { return false; };
             let Some(pn) = self.tree.get_node(p) else { return false; };
             if self.node_prunes_a11y_own(p, pn) || self.is_exiting(pn.id) { return true; }
@@ -669,7 +669,7 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
         } else if self.tree.topo_is_synced() {
             self.tree.walk_present().chain(self.tree.exiting_slots()).any(hit)
         } else {
-            (0..self.tree.nodes.len()).any(hit)
+            self.tree.walk_nodes().any(|(k, _)| hit(k))
         }
     }
 

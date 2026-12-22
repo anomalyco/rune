@@ -129,6 +129,20 @@ const FONT_FAMILY_SAFE_ASCII: [bool; 256] = {
         || roles::takes_pointer(n.role())
 }
 
+/// Whether slot `i` is an elided inline child of a text node (zeroed target box under a parent
+/// text node carrying inline boxes or line widgets), matching `commit::inline::is_elided_inline_child`.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn core_is_elided_inline_child(core: &RuntimeCore, i: usize) -> bool {
+    core.node_target(i) == [0.0; 4]
+        && core.tree.node(i).parent().is_some_and(|p| {
+            core.tree
+                .node(p)
+                .text()
+                .is_some_and(|t| !t.cold.inline_boxes.is_empty() || !t.cold.line_widgets.is_empty())
+        })
+}
+
 /// Whether slot `i` has at least one direct child inside the same presence domain (skipping
 /// retained exiting tail slots when `i` is present), falling back to an `i + 1` probe when
 /// `SlotTopo` is stale.
@@ -155,7 +169,7 @@ pub(crate) fn core_for_each_preorder_all(core: &RuntimeCore, mut visit: impl FnM
             visit(i);
         }
     } else {
-        for i in 0..core.tree.nodes.len() {
+        for i in 0..core.tree.live_len() {
             visit(i);
         }
     }
@@ -170,12 +184,12 @@ pub(crate) fn core_preorder_subtree_end(core: &RuntimeCore, root: usize) -> usiz
     if core.tree.topo_is_synced() && core.tree.is_present(root) {
         match core.tree.subtree_skip_next(root) {
             Some(next) if next > root && !core.tree.is_exiting(next) => return next,
-            None if core.tree.exiting_slots().is_empty() => return core.tree.nodes.len(),
+            None if core.tree.exiting_slots().is_empty() => return core.tree.live_len(),
             _ => {}
         }
     }
     let mut j = root + 1;
-    while j < core.tree.nodes.len() && core.tree.contains_descendant(root, j) {
+    while j < core.tree.live_len() && core.tree.contains_descendant(root, j) {
         j += 1;
     }
     j
@@ -225,7 +239,7 @@ pub trait WebA11yHelpersCoreExt {
 impl WebA11yHelpersCoreExt for RuntimeCore {
     fn subtree_end(&self, root: usize) -> usize {
         let mut j = root + 1;
-        while j < self.tree.nodes.len() && self.tree.contains_descendant(root, j) {
+        while j < self.tree.live_len() && self.tree.contains_descendant(root, j) {
             j += 1;
         }
         j
@@ -249,7 +263,7 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
         if self.host.page.is_none() {
             return;
         }
-        out.resize(self.tree.nodes.len(), false);
+        out.resize(self.tree.live_len(), false);
         core_for_each_preorder_all(self, |i| {
             let n = self.tree.node(i);
             let inherited = n.parent().is_none_or(|p| out[p]);
@@ -267,7 +281,7 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
         mask: Option<&crate::a11y::node::A11yModalMask>,
     ) -> String {
         let end = if self.tree.topo_is_synced() {
-            self.tree.nodes.len()
+            self.tree.live_len()
         } else {
             self.subtree_end(root)
         };

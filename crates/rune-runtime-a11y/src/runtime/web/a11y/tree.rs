@@ -160,7 +160,8 @@ impl WebA11yTreeCoreExt for RuntimeCore {
         let id_counts = IdKeyCounts::from_core(self);
         let is_page = self.host.page.is_some();
         let root_pose = self.root_mirror_pose(is_page);
-        let mut poses = vec![root_pose; self.tree.nodes.len()];
+        let n_nodes = self.tree.live_len();
+        let mut poses = vec![root_pose; n_nodes];
         // Open containers: (end of their node subtree, their item index).
         let mut open: Vec<(usize, usize)> = Vec::new();
         // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
@@ -182,7 +183,7 @@ impl WebA11yTreeCoreExt for RuntimeCore {
             zoom: self.zoom(),
         };
         let mut i = 0;
-        while i < self.tree.nodes.len() {
+        while i < n_nodes {
             while state.open.last().is_some_and(|&(end, _)| i >= end) { state.open.pop(); }
             while state.scrollers.last().is_some_and(|&(end, _)| i >= end) { state.scrollers.pop(); }
             let n = self.tree.node(i);
@@ -211,8 +212,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
     /// tree with `parent` pointing back into it, so they must not stretch a live ancestor's span
     /// past its later live siblings.
     fn fill_subtree_ends(&self, ends: &mut Vec<usize>, open: &mut Vec<usize>) {
+        let n_nodes = self.tree.live_len();
         ends.clear();
-        ends.extend(1..=self.tree.nodes.len());
+        ends.extend(1..=n_nodes);
         open.clear();
         super::helpers::core_for_each_preorder_all(self, |i| {
             let n = self.tree.node(i);
@@ -230,7 +232,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 open.push(i);
             }
         });
-        for done in open.drain(..) { ends[done] = self.tree.nodes.len(); }
+        for done in open.drain(..) { ends[done] = n_nodes; }
     }
 
     /// Maps `focus.selected` and `a11y.checked` onto role-permitted `selected`/`checked`/`pressed`

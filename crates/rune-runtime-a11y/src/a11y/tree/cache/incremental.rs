@@ -134,11 +134,17 @@ use crate::runtime::semantic::SemanticView;
         let n = view.node(i);
         let parent = n.parent();
         if !same_topology {
-            while let Some(&r) = cache.open.last()
-                && parent.is_none_or(|p| r > p)
-            {
-                cache.end[r] = i as u32;
-                cache.open.pop();
+            if let Some(pos) = parent.and_then(|p| cache.open.iter().rposition(|&r| r == p)) {
+                for r in cache.open.drain(pos + 1..) {
+                    cache.end[r] = i as u32;
+                }
+            } else {
+                while let Some(&r) = cache.open.last()
+                    && parent.is_none_or(|p| !view.contains_descendant(r, p))
+                {
+                    cache.end[r] = i as u32;
+                    cache.open.pop();
+                }
             }
             let contiguous =
                 parent.map_or_else(|| cache.open.is_empty(), |p| cache.open.last() == Some(&p));

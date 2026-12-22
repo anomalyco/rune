@@ -12,7 +12,7 @@ use crate::runtime::{AnimSource, Node};
 
 #[inline]
 pub(super) fn tree_cache_stamp(core: &RuntimeCore) -> (u64, u64, usize) {
-    (core.commit.commits, core.tree.nodes_gen(), core.tree.nodes.len())
+    (core.commit.commits, core.tree.nodes_gen(), core.tree.live_len())
 }
 
 /// Zero-allocation, order-independent digest of active `PresentBridge` retained-layer scroll
@@ -106,7 +106,7 @@ fn has_spatial_loop(core: &RuntimeCore, mirror: Option<&A11yMirror>) -> bool {
             .chain(core.tree.exiting_slots())
             .any(|i| node_has_spatial_loop(core, core.tree.node(i)))
     } else {
-        (0..core.tree.nodes.len()).any(|i| node_has_spatial_loop(core, core.tree.node(i)))
+        core.tree.walk_nodes().any(|(_, n)| node_has_spatial_loop(core, n))
     }
 }
 
@@ -215,7 +215,7 @@ fn fold_live_region(core: &RuntimeCore, idx: usize, h: &mut rune_core::fx::FxHas
             }
         }
     } else {
-        let n_nodes = core.tree.nodes.len();
+        let n_nodes = core.tree.live_len();
         let mut j = idx;
         let mut hidden_root: Option<usize> = None;
         while j < n_nodes {

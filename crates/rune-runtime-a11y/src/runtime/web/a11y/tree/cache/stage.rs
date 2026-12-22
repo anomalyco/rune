@@ -686,6 +686,13 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     nodes: &[Node], stage: &mut StageBuf, parent_rec: Option<&OpenRec>, r: OpenRec,
     inline: Option<Inline>, inline_gen: u64, flow_gen: u64,
 ) {
+    close_web_node_with_parent(nodes.get(r.node).and_then(Node::parent), stage, parent_rec, r, inline, inline_gen, flow_gen);
+}
+
+pub(super) fn close_web_node_with_parent(
+    node_parent: Option<usize>, stage: &mut StageBuf, parent_rec: Option<&OpenRec>, r: OpenRec,
+    inline: Option<Inline>, inline_gen: u64, flow_gen: u64,
+) {
     let rec = &mut stage.staged_nodes[r.staged_idx as usize];
     let (items_start, id) = (rec.items_start as usize, rec.id);
     rec.items_end = stage.new_items_len as u32;
@@ -694,7 +701,7 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     if inline_gen != r.entry_inline_gen {
         if let Some(inl) = inline && inl.item >= items_start {
             rec.flags |= F_END_INLINE_SOME;
-            stage.staged_inlines.push((id, CachedInline::from_inline(nodes, r.node, r.end, items_start, inl)));
+            stage.staged_inlines.push((id, CachedInline::from_inline_with_parent(node_parent, r.node, r.end, items_start, inl)));
         } else {
             rec.flags |= F_END_INLINE_NONE;
         }

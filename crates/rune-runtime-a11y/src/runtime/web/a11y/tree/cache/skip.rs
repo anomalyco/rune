@@ -24,7 +24,7 @@ const SMALL_COLLAPSED_LIMIT: usize = 16;
 #[inline]
 #[doc(hidden)] pub fn is_descendant_of(nodes: &[Node], mut k: usize, anc: usize) -> bool {
     for _ in 0..nodes.len() {
-        let Some(p) = nodes[k].parent().filter(|&p| p < nodes.len() && p != k) else { return false; };
+        let Some(p) = nodes.get(k).and_then(Node::parent).filter(|&p| p < nodes.len() && p != k) else { return false; };
         if p == anc { return true; }
         k = p;
     }
@@ -32,34 +32,39 @@ const SMALL_COLLAPSED_LIMIT: usize = 16;
 }
 
 /// SlotTopo-backed exclusive subtree end for strict preorder walks, falling back to
-/// find_preorder_end when SlotTopo is stale.
+/// `find_preorder_end_with` when SlotTopo is stale.
 #[inline]
 pub(super) fn find_preorder_end_tree(core: &RuntimeCore, i: usize, hint_len: Option<usize>) -> usize {
+    let n = core.tree.live_len();
     if core.tree.topo_is_synced() && core.tree.exiting_slots().is_empty() {
-        return core.tree.subtree_skip_next(i).unwrap_or(core.tree.nodes.len());
+        return core.tree.subtree_skip_next(i).unwrap_or(n);
     }
-    find_preorder_end(&core.tree.nodes, i, hint_len)
+    find_preorder_end_with(n, i, hint_len, |k, anc| core.tree.contains_descendant(anc, k))
 }
 
-/// Computes node `i`'s strict-preorder subtree end in `O(depth)` (with hint) or `O(depth log N)`.
 #[inline]
-#[doc(hidden)] pub fn find_preorder_end(nodes: &[Node], i: usize, hint_len: Option<usize>) -> usize {
-    let n = nodes.len();
+fn find_preorder_end_with(n: usize, i: usize, hint_len: Option<usize>, is_desc: impl Fn(usize, usize) -> bool) -> usize {
     let next = i + 1;
-    if next >= n || nodes[next].parent().is_none_or(|p| p < i) { return next; }
-    if is_descendant_of(nodes, n - 1, i) { return n; }
+    if next >= n || !is_desc(next, i) { return next; }
+    if is_desc(n - 1, i) { return n; }
     if let Some(hl) = hint_len && hl >= 2 {
         let cand = i.saturating_add(hl);
-        if cand < n && is_descendant_of(nodes, cand - 1, i) && !is_descendant_of(nodes, cand, i) {
+        if cand < n && is_desc(cand - 1, i) && !is_desc(cand, i) {
             return cand;
         }
     }
     let (mut lo, mut hi) = (next + 1, n - 1);
     while lo < hi {
         let mid = lo + (hi - lo) / 2;
-        if is_descendant_of(nodes, mid, i) { lo = mid + 1; } else { hi = mid; }
+        if is_desc(mid, i) { lo = mid + 1; } else { hi = mid; }
     }
     lo
+}
+
+/// Computes node `i`'s strict-preorder subtree end in `O(depth)` (with hint) or `O(depth log N)`.
+#[inline]
+#[doc(hidden)] pub fn find_preorder_end(nodes: &[Node], i: usize, hint_len: Option<usize>) -> usize {
+    find_preorder_end_with(nodes.len(), i, hint_len, |k, anc| is_descendant_of(nodes, k, anc))
 }
 
 #[inline]
@@ -245,7 +250,7 @@ fn would_join_inline(
 #[inline]
 #[doc(hidden)] pub fn try_skip_subtree(
     core: &RuntimeCore,
-    nodes: &[Node],
+    _nodes: &[Node],
     prev_nodes: &[CachedWebNode],
     prev_poses: &[MirrorPose],
     prev_root_pose: MirrorPose,
@@ -267,7 +272,7 @@ fn would_join_inline(
     let n = core.tree.node(i);
     let prev_r = prev_nodes[o];
     let len = (prev_r.end as usize).saturating_sub(o);
-    let n_nodes = nodes.len();
+    let n_nodes = core.tree.live_len();
     let end_escaped = if core.tree.topo_is_synced() && ctx.strict_preorder && core.tree.exiting_slots().is_empty() {
         core.tree.subtree_skip_next(i).unwrap_or(n_nodes) != i + len
     } else {
@@ -379,7 +384,7 @@ fn would_join_inline(
 #[inline]
 #[doc(hidden)] pub fn try_skip_sibling_run(
     core: &RuntimeCore,
-    nodes: &[Node],
+    _nodes: &[Node],
     prev_nodes: &[CachedWebNode],
     prev_poses: &[MirrorPose],
     prev_items_len: usize,
@@ -436,7 +441,7 @@ fn would_join_inline(
         run_end = run_end.min(i.saturating_add(clean_len));
     }
     let run_len = run_end.saturating_sub(i);
-    if run_len < 2 || run_end > nodes.len() {
+    if run_len < 2 || run_end > core.tree.live_len() {
         return None;
     }
     let old_end = o.checked_add(run_len)?;

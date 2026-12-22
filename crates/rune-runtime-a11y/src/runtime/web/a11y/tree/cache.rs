@@ -38,7 +38,7 @@ use skip::{
     try_skip_sibling_run, try_skip_subtree,
 };
 use stage::{
-    StagedSink, close_web_node, commit_skipped_sibling_run, commit_skipped_subtree, parents_match,
+    StagedSink, close_web_node_with_parent, commit_skipped_sibling_run, commit_skipped_subtree, parents_match,
 };
 
 #[allow(dead_code)]
@@ -58,8 +58,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
     /// Synchronizes `cache` in place via Stage 1 (scroll-only `O(1)`) or Stage 2 (single-pass
     /// `O(dirty)` top-down skip walk).
     fn sync_web_a11y_cache_with(&self, cache: &mut MirrorTreeCache, digests: Option<(u64, u64)>) {
-        let nodes = &self.tree.nodes;
-        let n_nodes = nodes.len();
+        let n_nodes = self.tree.live_len();
         let (zoom, root_flow, root_lang, is_page, has_portal) = (
             self.zoom(), self.web_a11y_root_flow(), self.web_a11y_root_lang(),
             self.host.page.is_some(), self.tree.has_portal,
@@ -176,13 +175,13 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         cache.spatial_dirty.clear();
         if can_use_prev && !deferred_overflow {
             for &(id, prop) in deferred_touches.0.iter().chain(deferred_touches.1) {
-                if is_spatial_prop(prop) && let Some(&idx) = self.tree.node_index.get(&id) && idx < n_nodes {
+                if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < n_nodes {
                     cache.spatial_dirty.push(idx);
                 }
             }
             if !self.scene.is_all_resting() {
                 for (id, prop) in store.active().chain(store.touched()) {
-                    if is_spatial_prop(prop) && let Some(&idx) = self.tree.node_index.get(&id) && idx < n_nodes {
+                    if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < n_nodes {
                         cache.spatial_dirty.push(idx);
                     }
                 }
@@ -274,7 +273,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             while scrollers.last().is_some_and(|&(se, _)| i >= se) { scrollers.pop(); }
             while rec_stack.last().is_some_and(|r| i >= r.end) {
                 let r = rec_stack.pop().unwrap();
-                close_web_node(nodes, stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
+                close_web_node_with_parent(self.tree.parent_of(r.node), stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
             }
             if i >= scroll_sub_end { scroll_sub_end = 0; }
 
@@ -318,7 +317,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 && let Some(p) = parent
                 && let Some(parent_rec) = rec_stack.last().filter(|r| r.node == p)
                 && let Some(run) = try_skip_sibling_run(
-                    self, nodes, prev_nodes, prev_poses, prev_items_len, spatial_dirty,
+                    self, &[], prev_nodes, prev_poses, prev_items_len, spatial_dirty,
                     &skip_ctx, parent_rec, i, o, sp, entering, up_pose, parent_is_vl,
                     parent_is_growth, inline,
                 )
@@ -336,7 +335,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
 
             let verdict = if skip_allowed && contiguous && let Some(o) = matched_o {
                 try_skip_subtree(
-                    self, nodes, prev_nodes, prev_poses, prev_root_pose, node_spans, spatial_dirty,
+                    self, &[], prev_nodes, prev_poses, prev_root_pose, node_spans, spatial_dirty,
                     ends, span_cursor, &skip_ctx, i, o, root_sp, entering, up_pose,
                     parent_is_vl, parent_is_growth, inline, stage.new_items_len,
                 )
@@ -448,7 +447,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                         child_inh[i] = self.step_web_child_inh(n, entering, prev_r.own_role, true, root_lang);
                         rec_stack.push(open_rec);
                     } else {
-                        close_web_node(nodes, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
+                        close_web_node_with_parent(parent, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
                     }
                     #[cfg(any(test, feature = "test-helpers"))] { stats.items_reused += own_len; }
                     i += 1;
@@ -506,11 +505,11 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             } else {
                 if next_i > i + 1 {
                     self.push_collapsed_placeholders(
-                        nodes, ends, strict_preorder, i + 1, next_i, ev.gone, modal_active,
+                        &[], ends, strict_preorder, i + 1, next_i, ev.gone, modal_active,
                         has_portal, id_counts, ev.child_pose, staged_idx, stage,
                     );
                 }
-                close_web_node(nodes, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
+                close_web_node_with_parent(parent, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
             }
             i = next_i;
         }
@@ -518,7 +517,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             stage.staged_skip_patches.push((host as u32, (stage.new_items_len - host) as u32));
         }
         while let Some(r) = rec_stack.pop() {
-            close_web_node(nodes, stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
+            close_web_node_with_parent(self.tree.parent_of(r.node), stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
         }
         scrollers.clear();
 

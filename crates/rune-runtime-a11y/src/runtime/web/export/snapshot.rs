@@ -142,7 +142,7 @@ impl WebExportSnapshotHelpers for RuntimeCore {
             }
         } else {
             let mut i = 0usize;
-            while i < self.tree.nodes.len() {
+            while i < self.tree.live_len() {
                 i = if step(i) { i + 1 } else { self.subtree_end(i) };
             }
         }
