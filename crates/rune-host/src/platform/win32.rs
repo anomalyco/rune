@@ -368,15 +368,31 @@ fn query_dwm_grid(now: std::time::Instant) -> Option<crate::window::poll_pace::V
 
 /// Raises this process's threads whose name passes `named` and whose priority is under `floor` to
 /// `floor` (a `THREAD_PRIORITY_*`); returns how many. Walks only this process's threads.
-#[allow(unsafe_code)]
 pub fn raise_threads(named: impl Fn(&str) -> bool, floor: i32) -> usize {
+    raise_threads_inner(Some(&named), floor)
+}
+
+/// Raises this process's threads whose priority is under `floor` (a `THREAD_PRIORITY_*`) to
+/// `floor` without querying thread descriptions (so unnamed or inaccessible-description threads
+/// are never skipped and no `GetThreadDescription` / UTF-16 allocation runs); returns how many.
+/// Walks only this process's threads.
+pub(crate) fn raise_all_threads(floor: i32) -> usize {
+    raise_threads_inner(None, floor)
+}
+
+#[allow(unsafe_code)]
+fn raise_threads_inner(named: Option<&dyn Fn(&str) -> bool>, floor: i32) -> usize {
     use rune_win32::Win32::System::Threading::{GetThreadPriority, SetThreadPriority};
+    // `THREAD_PRIORITY_ERROR_RETURN` (`MAXLONG` in `winbase.h`; not exported by `rune-win32`).
+    const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
     let mut raised = 0;
     for_each_own_thread(|thread| {
         // SAFETY: a thread handle `for_each_own_thread` opened for querying and setting.
         unsafe {
-            if GetThreadPriority(thread) < floor
-                && thread_name(thread).is_some_and(|n| named(&n))
+            let prio = GetThreadPriority(thread);
+            if prio != THREAD_PRIORITY_ERROR_RETURN
+                && prio < floor
+                && named.is_none_or(|pred| thread_name(thread).is_some_and(|n| pred(&n)))
                 && SetThreadPriority(thread, floor) != 0
             {
                 raised += 1;
