@@ -168,8 +168,28 @@ fn factory() -> Option<ComPtr<ISpellCheckerFactory>> {
     created
 }
 
+/// Drops this thread's cached `ISpellChecker` instances while the COM apartment thread remains
+/// alive, resetting the generation sentinel so the next check recreates them lazily.
+///
+/// Safe on any live thread (the `rune-spell` worker or a UI thread resting after `suggest` /
+/// `learn`)—never during thread-exit TLS teardown, where releasing the out-of-process
+/// spellcheck provider can deadlock.
+pub(super) fn clear_checkers_current_thread() {
+    let dropped = CHECKERS
+        .try_with(|checkers| {
+            checkers.try_borrow_mut().ok().map(|mut checkers| {
+                checkers.generation = u64::MAX;
+                std::mem::take(&mut checkers.list)
+            })
+        })
+        .ok()
+        .flatten();
+    drop(dropped);
+}
+
 /// Runs `f` over this thread's checkers for the chosen dictionaries.
 fn with_checkers<T>(f: impl FnOnce(&[ComPtr<ISpellChecker>]) -> T) -> T {
+    super::register_rest_hook_once();
     CHECKERS.with(|checkers| {
         let mut checkers = checkers.borrow_mut();
         let generation = super::generation();
