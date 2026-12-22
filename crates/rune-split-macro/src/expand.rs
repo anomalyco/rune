@@ -131,10 +131,16 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
     )];
 
     let mut arg_tuple_items = Vec::new();
+    let mut synth_tuple_items = Vec::new();
     let mut ty_tuple_items = Vec::new();
-    for (ident, ty) in arg_idents.iter().zip(arg_tys.iter()) {
+    for (idx, (ident, ty)) in arg_idents.iter().zip(arg_tys.iter()).enumerate() {
         arg_tuple_items.push(ident.clone());
         arg_tuple_items.push(Tok::Punct(',', false, SpanId::default()));
+        synth_tuple_items.push(Tok::Ident(
+            format!("__rune_split_arg_{idx}"),
+            SpanId::default(),
+        ));
+        synth_tuple_items.push(Tok::Punct(',', false, SpanId::default()));
         ty_tuple_items.extend_from_slice(ty);
         ty_tuple_items.push(Tok::Punct(',', false, SpanId::default()));
     }
@@ -144,14 +150,18 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
     let sync_abi =
         is_sync_macro_free_body(func.block) && !matches!(ret_ty, [Tok::Punct('!', _, _)]);
 
-    let (wasm_param, wasm_impl_body, wasm_call) = build_wasm_abi(
+    let (wasm_body_fn, wasm_param, wasm_impl_body, wasm_call) = build_wasm_abi(
         sync_abi,
         arg_idents.is_empty(),
+        func.ret_ty.is_some(),
+        &wrapper_params,
         &arg_tuple_items,
+        &synth_tuple_items,
         &ty_tuple_items,
         ret_ty,
         &async_body,
         &logical_tok,
+        &symbol_tok,
     );
 
     static SPLIT_TEMPLATE: CachedTemplate = CachedTemplate::new(
@@ -169,7 +179,7 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
                 #[unsafe(export_name = $guard_symbol_name)]
                 static __RUNE_SPLIT_UNIQUE_GUARD: u8 = 0;
             };
-
+            $wasm_body_fn
             #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
             #[doc(hidden)]
             #[allow(
@@ -178,7 +188,6 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
                 unsafe_code,
                 clippy::missing_safety_doc,
                 clippy::undocumented_unsafe_blocks,
-                clippy::redundant_closure_call,
                 clippy::let_unit_value,
                 clippy::unit_arg,
                 clippy::unused_unit
@@ -203,12 +212,6 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
             {
                 #[allow(unsafe_code, clippy::undocumented_unsafe_blocks)]
                 {
-                    unsafe extern "C" {
-                        #[link_name = $symbol_name]
-                        fn __rune_split_import(
-                            args: *mut ::core::ffi::c_void,
-                        ) -> *mut ::core::ffi::c_void;
-                    }
                     $wasm_call
                 }
             }
@@ -222,6 +225,7 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
         ("guard_symbol_name", &guard_symbol_tok),
         ("symbol_name", &symbol_tok),
         ("impl_ident", &impl_ident),
+        ("wasm_body_fn", &wasm_body_fn),
         ("wasm_param", wasm_param),
         ("wasm_impl_body", &wasm_impl_body),
         ("wasm_call", &wasm_call),
@@ -238,54 +242,100 @@ pub(crate) fn expand_split(attr: &[Tok], item: &[Tok]) -> Result<Vec<Tok>, Macro
 fn build_wasm_abi(
     sync_abi: bool,
     no_args: bool,
+    has_explicit_ret: bool,
+    wrapper_params: &[Tok],
     arg_tuple_items: &[Tok],
+    synth_tuple_items: &[Tok],
     ty_tuple_items: &[Tok],
     ret_ty: &[Tok],
     async_body: &[Tok],
     logical_tok: &[Tok],
-) -> (&'static [Tok], Vec<Tok>, Vec<Tok>) {
+    symbol_tok: &[Tok],
+) -> (Vec<Tok>, &'static [Tok], Vec<Tok>, Vec<Tok>) {
     static WASM_ARGS_PARAM: CachedTemplate =
         CachedTemplate::new("__rune_split_args: *mut ::core::ffi::c_void");
 
-    if sync_abi && no_args {
-        static SYNC_OUT_PARAM: CachedTemplate =
-            CachedTemplate::new("__rune_split_out: *mut ::core::ffi::c_void");
-        static SYNC_ZERO_IMPL: CachedTemplate = CachedTemplate::new(
-            r#"
-            let __rune_split_val: $ret_ty = (move || -> $ret_ty $async_body)();
-            unsafe {
-                __rune_split_out.cast::<$ret_ty>().write(__rune_split_val);
-            }
-            ::core::ptr::null_mut()
-            "#,
-        );
-        static SYNC_ZERO_CALL: CachedTemplate = CachedTemplate::new(
-            r#"
-            unsafe {
-                ::rune::split::loader::__call_sync_split::<$ret_ty>(
-                    $logical_name,
-                    __rune_split_import,
-                )
-            }
-            .await
-            "#,
-        );
-        return (
-            SYNC_OUT_PARAM.tokens(),
-            SYNC_ZERO_IMPL.expand(&[("ret_ty", ret_ty), ("async_body", async_body)]),
-            SYNC_ZERO_CALL.expand(&[("ret_ty", ret_ty), ("logical_name", logical_tok)]),
-        );
-    }
-
     if sync_abi {
+        // Emit the user body as a typed sibling `fn` outside `#[allow(unsafe_code)]` so Rust
+        // enforces the original parameter/return lifetimes and user parameter names cannot shadow
+        // the generated `extern "C"` frame/out pointers.
+        static SYNC_BODY_RET: CachedTemplate = CachedTemplate::new(
+            r#"
+            #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+            #[allow(clippy::too_many_arguments)]
+            #[inline(always)]
+            fn __rune_split_body($wrapper_params) -> $ret_ty $async_body
+            "#,
+        );
+        static SYNC_BODY_UNIT: CachedTemplate = CachedTemplate::new(
+            r#"
+            #[cfg(all(target_arch = "wasm32", rune_wasm_split))]
+            #[allow(clippy::too_many_arguments)]
+            #[inline(always)]
+            fn __rune_split_body($wrapper_params) $async_body
+            "#,
+        );
+        let wasm_body_fn = if has_explicit_ret {
+            SYNC_BODY_RET.expand(&[
+                ("wrapper_params", wrapper_params),
+                ("ret_ty", ret_ty),
+                ("async_body", async_body),
+            ])
+        } else {
+            SYNC_BODY_UNIT.expand(&[
+                ("wrapper_params", wrapper_params),
+                ("async_body", async_body),
+            ])
+        };
+
+        if no_args {
+            static SYNC_OUT_PARAM: CachedTemplate =
+                CachedTemplate::new("__rune_split_out: *mut ::core::ffi::c_void");
+            static SYNC_ZERO_IMPL: CachedTemplate = CachedTemplate::new(
+                r#"
+                let __rune_split_val: $ret_ty = __rune_split_body();
+                unsafe {
+                    __rune_split_out.cast::<$ret_ty>().write(__rune_split_val);
+                }
+                ::core::ptr::null_mut()
+                "#,
+            );
+            static SYNC_ZERO_CALL: CachedTemplate = CachedTemplate::new(
+                r#"
+                unsafe {
+                    ::rune::split::loader::__call_sync_split::<$ret_ty>($logical_name, {
+                        unsafe extern "C" {
+                            #[link_name = $symbol_name]
+                            fn __rune_split_import(
+                                args: *mut ::core::ffi::c_void,
+                            ) -> *mut ::core::ffi::c_void;
+                        }
+                        __rune_split_import
+                    })
+                }
+                .await
+                "#,
+            );
+            return (
+                wasm_body_fn,
+                SYNC_OUT_PARAM.tokens(),
+                SYNC_ZERO_IMPL.expand(&[("ret_ty", ret_ty)]),
+                SYNC_ZERO_CALL.expand(&[
+                    ("ret_ty", ret_ty),
+                    ("logical_name", logical_tok),
+                    ("symbol_name", symbol_tok),
+                ]),
+            );
+        }
+
         static SYNC_ARGS_IMPL: CachedTemplate = CachedTemplate::new(
             r#"
             let __rune_split_frame = __rune_split_args
                 .cast::<::rune::split::loader::__SyncSplitFrame<($tys), $ret_ty>>();
-            let ($args): ($tys) = unsafe {
+            let ($synth_args): ($tys) = unsafe {
                 (&raw const (*__rune_split_frame).args).read().assume_init()
             };
-            let __rune_split_val: $ret_ty = (move || -> $ret_ty $async_body)();
+            let __rune_split_val: $ret_ty = __rune_split_body($synth_args);
             unsafe {
                 (&raw mut (*__rune_split_frame).out)
                     .write(::core::mem::MaybeUninit::new(__rune_split_val));
@@ -299,25 +349,34 @@ fn build_wasm_abi(
                 ::rune::split::loader::__call_sync_split_args::<($tys), $ret_ty>(
                     $logical_name,
                     ($args),
-                    __rune_split_import,
+                    {
+                        unsafe extern "C" {
+                            #[link_name = $symbol_name]
+                            fn __rune_split_import(
+                                args: *mut ::core::ffi::c_void,
+                            ) -> *mut ::core::ffi::c_void;
+                        }
+                        __rune_split_import
+                    },
                 )
             }
             .await
             "#,
         );
         return (
+            wasm_body_fn,
             WASM_ARGS_PARAM.tokens(),
             SYNC_ARGS_IMPL.expand(&[
-                ("args", arg_tuple_items),
+                ("synth_args", synth_tuple_items),
                 ("tys", ty_tuple_items),
                 ("ret_ty", ret_ty),
-                ("async_body", async_body),
             ]),
             SYNC_ARGS_CALL.expand(&[
                 ("args", arg_tuple_items),
                 ("tys", ty_tuple_items),
                 ("ret_ty", ret_ty),
                 ("logical_name", logical_tok),
+                ("symbol_name", symbol_tok),
             ]),
         );
     }
@@ -342,6 +401,10 @@ fn build_wasm_abi(
     );
     static ASYNC_CALL: CachedTemplate = CachedTemplate::new(
         r#"
+        unsafe extern "C" {
+            #[link_name = $symbol_name]
+            fn __rune_split_import(args: *mut ::core::ffi::c_void) -> *mut ::core::ffi::c_void;
+        }
         ::rune::split::loader::ensure_loaded($logical_name).await?;
         let __rune_split_args = $wasm_pack;
         let __rune_split_entry: unsafe extern "C" fn(
@@ -373,6 +436,7 @@ fn build_wasm_abi(
         .as_deref()
         .unwrap_or_else(|| WASM_NULL_PACK.tokens());
     (
+        Vec::new(),
         wasm_param,
         ASYNC_IMPL.expand(&[
             ("wasm_unpack", &wasm_unpack),
@@ -380,6 +444,7 @@ fn build_wasm_abi(
             ("async_body", async_body),
         ]),
         ASYNC_CALL.expand(&[
+            ("symbol_name", symbol_tok),
             ("logical_name", logical_tok),
             ("wasm_pack", wasm_pack),
             ("ret_ty", ret_ty),

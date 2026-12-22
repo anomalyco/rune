@@ -1,5 +1,8 @@
+#[cfg(not(target_arch = "wasm32"))]
 use core::ffi::c_void;
+#[cfg(not(target_arch = "wasm32"))]
 use core::mem::MaybeUninit;
+#[cfg(not(target_arch = "wasm32"))]
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::cell::Cell;
 use std::future::Future;
@@ -12,10 +15,11 @@ use rune_core::machine::Attempt;
 
 use super::error::SplitError;
 use super::hook;
+#[cfg(not(target_arch = "wasm32"))]
+use super::loader::{__SyncSplitFrame, __call_sync_split, __call_sync_split_args};
 use super::loader::{
-    __SyncSplitFrame, __call_sync_split, __call_sync_split_args, BUILD_ID_LEN, CallerId,
-    ChunkState, DEFAULT_SPLIT_DEADLINE, STALE_TEST_LOCK, SplitEffect, SplitLoader, ensure_loaded,
-    is_valid_build_id, reset_stale_build, validate_chunk_build_id,
+    BUILD_ID_LEN, CallerId, ChunkState, DEFAULT_SPLIT_DEADLINE, STALE_TEST_LOCK, SplitEffect,
+    SplitLoader, ensure_loaded, is_valid_build_id, reset_stale_build, validate_chunk_build_id,
 };
 
 const MAIN_BUILD: &str = "0123456789abcdef";
@@ -639,6 +643,7 @@ fn loader_prefetch_without_waiters_caches_on_success_and_resets_cleanly_on_failu
     assert_eq!(loader.state("settings"), ChunkState::Unloaded);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[allow(unsafe_code)]
 fn sync_split_zero_arg_handles_values_unit_zst_drop_and_errors() {
@@ -714,6 +719,7 @@ fn sync_split_zero_arg_handles_values_unit_zst_drop_and_errors() {
     assert_eq!(OUT_DROPS.load(Ordering::SeqCst), 1);
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
 #[allow(unsafe_code)]
 fn sync_split_args_transfers_drop_types_and_drops_args_on_error_or_cancel() {

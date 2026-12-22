@@ -292,7 +292,7 @@ fn omits_redundant_async_braces_and_preserves_body_span_and_inner_attr_safety() 
     assert_eq!(simple.matches("async move { build_module () }").count(), 1);
     assert_eq!(
         simple
-            .matches("(move || -> PageModule { build_module () }) ()")
+            .matches("fn __rune_split_body () -> PageModule { build_module () }")
             .count(),
         1
     );
@@ -308,7 +308,7 @@ fn omits_redundant_async_braces_and_preserves_body_span_and_inner_attr_safety() 
     );
     assert_eq!(
         rebind
-            .matches("(move || -> i32 { let (a , b) = __rune_split_arg_0 ; a + b }) ()")
+            .matches("fn __rune_split_body (__rune_split_arg_0 : (i32 , i32)) -> i32 { let (a , b) = __rune_split_arg_0 ; a + b }")
             .count(),
         1
     );
@@ -348,7 +348,7 @@ fn omits_redundant_async_braces_and_preserves_body_span_and_inner_attr_safety() 
     );
     assert_eq!(
         item_rebind
-            .matches("(move || -> i32 { let mut x = x ; { fn x () -> i32 { 1 } x () } }) ()")
+            .matches("fn __rune_split_body (x : i32) -> i32 { let mut x = x ; { fn x () -> i32 { 1 } x () } }")
             .count(),
         1
     );
@@ -363,7 +363,7 @@ fn omits_redundant_async_braces_and_preserves_body_span_and_inner_attr_safety() 
     );
     assert_eq!(
         const_expr
-            .matches("(move || -> i32 { let mut x = x ; const { 1 } + x }) ()")
+            .matches("fn __rune_split_body (x : i32) -> i32 { let mut x = x ; const { 1 } + x }")
             .count(),
         1
     );
@@ -378,7 +378,7 @@ fn omits_redundant_async_braces_and_preserves_body_span_and_inner_attr_safety() 
     );
     assert_eq!(
         weak_kw
-            .matches("(move || -> u32 { let mut union = union ; union as u32 }) ()")
+            .matches("fn __rune_split_body (union : i32) -> u32 { let mut union = union ; union as u32 }")
             .count(),
         1
     );
@@ -497,7 +497,7 @@ fn preserves_inner_block_for_qualified_fn_and_macros_after_rebinds() {
     assert_eq!(
         sync_qualified
             .matches(
-                r#"(move || -> i32 { let mut x = x ; { const extern "C" fn x () -> i32 { 1 } x () } }) ()"#,
+                r#"fn __rune_split_body (x : i32) -> i32 { let mut x = x ; { const extern "C" fn x () -> i32 { 1 } x () } }"#,
             )
             .count(),
         1
@@ -520,11 +520,14 @@ fn sync_macro_free_bodies_use_direct_out_pointer_abi() {
     assert!(!zero.contains("__call_sync_split_args"));
     assert!(!zero.contains("Box :: pin"));
     assert!(!zero.contains("Box :: from_raw"));
+    assert!(zero.contains("__rune_split_body ()"));
+    assert!(!zero.contains("move || ->"));
     assert!(!zero.contains("dyn :: core :: future :: Future"));
 
     let unit = expand_str("\"init\"", "async fn init() { register(); }")
         .expect("unit sync expansion should succeed");
-    assert!(unit.contains("(move || -> () { register () ; }) ()"));
+    assert!(unit.contains("fn __rune_split_body () { register () ; }"));
+    assert!(!unit.contains("fn __rune_split_body () -> ()"));
     assert!(unit.contains(":: rune :: split :: loader :: __call_sync_split ::< () >"));
     assert!(!unit.contains("Box :: pin"));
 
@@ -540,6 +543,8 @@ fn sync_macro_free_bodies_use_direct_out_pointer_abi() {
         single.contains(":: rune :: split :: loader :: __call_sync_split_args ::< (i32 ,) , i32 >")
     );
     assert!(!single.contains("Box :: pin"));
+    assert!(single.contains("let (__rune_split_arg_0 ,) : (i32 ,) = unsafe"));
+    assert!(single.contains("__rune_split_body (__rune_split_arg_0 ,)"));
     assert!(!single.contains("Box :: new"));
 
     let multi = expand_str("\"math\"", "async fn add(a: i32, b: i32) -> i32 { a + b }")
@@ -574,5 +579,47 @@ fn await_bang_and_never_return_bodies_keep_boxed_future_abi() {
         let out = expand_str("\"c\"", item).expect("async fallback should succeed");
         assert!(out.contains("Box :: pin"), "expected boxed ABI for: {item}\n{out}");
         assert!(!out.contains("__call_sync_split"), "unexpected sync ABI for: {item}\n{out}");
+        assert!(!out.contains("fn __rune_split_body"), "unexpected helper fn for: {item}\n{out}");
     }
+}
+
+#[test]
+fn sync_split_isolates_param_names_unsafe_lint_and_lifetimes() {
+    let shadowed = expand_str(
+        "\"c\"",
+        "async fn f(__rune_split_frame: u32, __rune_split_out: u32, __rune_split_import: u32) -> u32 { __rune_split_frame }",
+    )
+    .expect("shadowed param names should expand cleanly");
+    let body_pos = shadowed
+        .find("fn __rune_split_body")
+        .expect("missing sibling body helper");
+    let extern_pos = shadowed
+        .find("pub unsafe extern \"C\" fn __rune_split_impl_")
+        .expect("missing exported shim");
+    assert!(body_pos < extern_pos, "body helper must be a sibling before the unsafe shim");
+    // Ensure the attribute block immediately ahead of `fn __rune_split_body` does not allow unsafe.
+    let guard_end = shadowed[..body_pos]
+        .rfind("static __RUNE_SPLIT_UNIQUE_GUARD")
+        .expect("missing unique guard");
+    assert!(!shadowed[guard_end..body_pos].contains("unsafe_code"));
+    // Unpacking inside the unsafe shim must use strictly positional synthetic bindings.
+    let shim = &shadowed[extern_pos..];
+    assert!(shim.contains("let (__rune_split_arg_0 , __rune_split_arg_1 , __rune_split_arg_2 ,)"));
+    assert!(shim.contains("__rune_split_body (__rune_split_arg_0 , __rune_split_arg_1 , __rune_split_arg_2 ,)"));
+    assert!(!shim.contains("let (__rune_split_frame"));
+    assert!(!shim.contains("let (__rune_split_out"));
+    // Import block in the wrapper stays scoped to the 3rd arg so `(__rune_split_import,)` binds param.
+    assert!(shadowed.contains("(__rune_split_frame , __rune_split_out , __rune_split_import ,) , { unsafe extern \"C\""));
+
+    let zero = expand_str("\"c\"", "async fn g() -> u32 { 7 }")
+        .expect("zero-arg isolation should succeed");
+    let z_body = zero.find("fn __rune_split_body () -> u32 { 7 }").expect("missing 0-arg helper");
+    let z_extern = zero.find("pub unsafe extern \"C\" fn").expect("missing 0-arg shim");
+    assert!(z_body < z_extern);
+    let z_guard = zero[..z_body].rfind("static __RUNE_SPLIT_UNIQUE_GUARD").unwrap();
+    assert!(!zero[z_guard..z_body].contains("unsafe_code"));
+
+    let borrowed = expand_str("\"c\"", "async fn borrow(x: &str) -> &str { x }")
+        .expect("elided lifetime signature should succeed");
+    assert!(borrowed.contains("fn __rune_split_body (x : & str) -> & str { x }"));
 }
