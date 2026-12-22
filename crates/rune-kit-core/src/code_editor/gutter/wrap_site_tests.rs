@@ -1,9 +1,11 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use rune::{Cx, El, Env, Runtime, TextEdit, col, row};
+use rune::{Cx, El, Env, Runtime, TextEdit, col, el, row};
 
+use super::GutterCaches;
 use crate::code_editor::{CodeLayoutHandle, PAD_Y};
+use crate::syntax::hash_of;
 use crate::{CodeEditor, CodeView, Kit};
 
 fn find_under<S: 'static>(rt: &Runtime<S>, ancestor: &str, key: &str) -> Option<rune::runtime::ElementInfo> {
@@ -661,6 +663,104 @@ fn single_site_model_switch_resize_restore_uses_newest_width_without_extra_commi
         assert_eq!(layout.snapshot().unwrap().wrap_width().map(f32::to_bits), Some(w_wide.to_bits()));
         let restored_gutter = find(&rt, "gutter-numbers").and_then(|e| e.text).expect("restored gutter");
         assert_eq!(restored_gutter, "1\n2\n3", "restored A at 600 pt must use fresh unwrapped wide layout");
+    })
+    .join()
+    .unwrap();
+}
+
+#[test]
+fn claim_site_key_inlines_single_slot_and_reuses_extra_across_commits() {
+    let mut caches = GutterCaches::new();
+    let base = 42u64;
+
+    // `commit_gen == 0` stays a no-op without inserting into `claimed_ordinals`.
+    let p0 = Rc::new(());
+    assert_eq!(caches.claim_site_key_at(base, &p0, 0), base);
+    assert_eq!(caches.claimed_ordinals_len(), 0);
+
+    // Single-instance claims across commits (and discarded same-commit retries) keep `extra` unallocated.
+    for commit_gen in 1..=4u64 {
+        let pass = Rc::new(());
+        assert_eq!(caches.claim_site_key_at(base, &pass, commit_gen), base);
+        assert_eq!(caches.claimed_extra_info(base).map(|(_, cap)| cap), Some(0));
+        drop(pass);
+        let retry = Rc::new(());
+        assert_eq!(caches.claim_site_key_at(base, &retry, commit_gen), base);
+        assert_eq!(caches.claimed_extra_info(base).map(|(_, cap)| cap), Some(0));
+    }
+
+    // Sibling claims preserve ordinals `0, 1, 2`, reuse dropped slots, and reuse `extra` across commits.
+    let (a, b, c) = (Rc::new(()), Rc::new(()), Rc::new(()));
+    let want1 = hash_of((base, 1u32));
+    let want2 = hash_of((base, 2u32));
+    assert_eq!(caches.claim_site_key_at(base, &a, 5), base);
+    assert_eq!(caches.claim_site_key_at(base, &b, 5), want1);
+    assert_eq!(caches.claim_site_key_at(base, &c, 5), want2);
+    drop(b);
+    let b_retry = Rc::new(());
+    assert_eq!(caches.claim_site_key_at(base, &b_retry, 5), want1);
+    let (extra_ptr, extra_cap) = caches.claimed_extra_info(base).expect("claimed site");
+    assert!(extra_cap >= 2);
+    drop((a, b_retry, c));
+
+    let (d, e, f) = (Rc::new(()), Rc::new(()), Rc::new(()));
+    assert_eq!(caches.claim_site_key_at(base, &d, 6), base);
+    assert_eq!(caches.claim_site_key_at(base, &e, 6), want1);
+    assert_eq!(caches.claim_site_key_at(base, &f, 6), want2);
+    assert_eq!(caches.claimed_extra_info(base), Some((extra_ptr, extra_cap)));
+}
+
+#[test]
+fn gutter_trim_unused_prunes_dead_weak_entries_above_threshold() {
+    std::thread::spawn(|| {
+        struct TrimApp {
+            ran: Cell<bool>,
+        }
+        fn view(s: &TrimApp, _: &mut Cx<TrimApp>) -> El {
+            if s.ran.replace(true) {
+                return el();
+            }
+            assert!(rune::runtime_commit_generation() > 0);
+            let mut caches = GutterCaches::new();
+            let live_site = 100u64;
+            let live_pass = Rc::new(());
+            assert_eq!(caches.claim_site_key(live_site, live_site, &live_pass), live_site);
+            let dropped_sibling = Rc::new(());
+            assert_eq!(caches.claim_site_key(live_site, live_site, &dropped_sibling), hash_of((live_site, 1u32)));
+            drop(dropped_sibling);
+            caches.bind_layout_site(live_site, live_site, None, &live_pass);
+            let live_pin = caches.pin_wrap_width_for_call_site(live_site, live_site, Rc::clone(&live_pass));
+
+            for site in 101..116u64 {
+                let dead = Rc::new(());
+                assert_eq!(caches.claim_site_key(site, site, &dead), site);
+                caches.bind_layout_site(site, site, None, &dead);
+                drop(caches.pin_wrap_width_for_call_site(site, site, dead));
+            }
+            assert_eq!((caches.wrap_widths_len(), caches.call_sites_len(), caches.claimed_ordinals_len()), (16, 16, 16));
+
+            // At `len() == 16` (not `> 16`), side maps stay untouched.
+            caches.trim_unused(10);
+            assert_eq!((caches.wrap_widths_len(), caches.call_sites_len(), caches.claimed_ordinals_len()), (16, 16, 16));
+
+            // Above `16` (`len() == 17`), dead entries drop while the live pinned site remains and
+            // its dead trailing `extra` claim buffer shrinks back to `0`.
+            let dead16 = Rc::new(());
+            assert_eq!(caches.claim_site_key(116, 116, &dead16), 116);
+            caches.bind_layout_site(116, 116, None, &dead16);
+            drop(caches.pin_wrap_width_for_call_site(116, 116, dead16));
+            assert_eq!((caches.wrap_widths_len(), caches.call_sites_len(), caches.claimed_ordinals_len()), (17, 17, 17));
+
+            caches.trim_unused(10);
+            assert_eq!((caches.wrap_widths_len(), caches.call_sites_len(), caches.claimed_ordinals_len()), (1, 1, 1));
+            assert_eq!(caches.claimed_extra_info(live_site).map(|(_, cap)| cap), Some(0));
+            drop((live_pin, live_pass));
+            el()
+        }
+
+        let mut rt = Runtime::new(TrimApp { ran: Cell::new(false) }, view, (64.0, 64.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        assert!(rt.state.ran.get());
     })
     .join()
     .unwrap();

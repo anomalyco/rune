@@ -745,7 +745,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
     }
     let k = rt.paint.keep.or_init();
     let len = k.subtree_len[i] as usize;
-    if len == 0 || o + len > k.drawn.len() || o + len > k.seen.len() {
+    if len == 0 || !k.subtrees_dense_preorder(i, o, len) || o + len > k.drawn.len() || o + len > k.seen.len() {
         return false;
     }
     let s = rt.env.scale;

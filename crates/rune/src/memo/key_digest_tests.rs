@@ -74,8 +74,7 @@ fn el_key_el_and_node_sizes_stay_pinned_and_flatten_shares_rc_key() {
     rt.frame(0.0);
     let node = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("shared-node-key"))
         .expect("flattened node");
     assert!(

@@ -261,8 +261,7 @@ fn custom_text_emits_runs_at_hidpi_with_alignment_max_lines_and_zero_diagnostics
     let clamped_node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("clamped"))
         .expect("clamped node");
     assert!(clamped_node.elided.is_some());
@@ -599,8 +598,7 @@ fn custom_text_splits_runs_for_selected_ink_and_highlight_fg_and_handles_truncat
     assert!(
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("trunc"))
             .expect("trunc node")
             .elided

@@ -313,12 +313,13 @@ impl SubtreeReadbackQueue {
             Ok(buf) => buf,
             Err(err) => return Some(err),
         };
+        let culler = req.capture.tile_culler();
         let mut tiles = Vec::with_capacity(planned.len());
         for tile in planned {
             if target.gpu.is_lost() {
                 return Some("GPU device lost".into());
             }
-            let tile_capture = req.capture.shifted_tile(tile.x, tile.y, tile.width, tile.height);
+            let tile_capture = culler.shifted_tile(tile.x, tile.y, tile.width, tile.height);
             let readback = target.renderer.render_subtree_to_readback(
                 &target.gpu.device,
                 &target.gpu.queue,

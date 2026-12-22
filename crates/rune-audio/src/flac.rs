@@ -7,6 +7,9 @@
 //! and `MID_SIDE` stereo decorrelation using overflow-safe 64-bit integer arithmetic.
 
 mod bits;
+#[cfg(test)]
+#[path = "flac/fast_decode_tests.rs"]
+mod fast_decode_tests;
 mod subframe;
 
 use alloc::vec::Vec;
@@ -412,15 +415,79 @@ fn decode_frame_body(
     }
     try_reserve_bounded(out, frame_samples, max_out)?;
 
-    let scale = 1.0f64 / ((1u64 << (header.bits_per_sample - 1)) as f64);
-    for i in 0..header.block_size {
-        for ch in 0..channels {
-            let sample = scratch[ch * header.block_size + i];
-            let norm = ((sample as f64) * scale) as f32;
-            out.push(norm.clamp(-1.0, 1.0));
+    interleave_samples(scratch, header.block_size, channels, header.bits_per_sample, out);
+    Ok(())
+}
+
+/// Interleaves planar `scratch` channels (`channels * block_size` validated samples in
+/// `sample_bounds(bps)`) into `out`, staging mono and stereo through a 128-sample stack buffer.
+///
+/// For `bps <= 24`, every validated sample satisfies `|sample| <= 2^23` (exact in `f32`'s 24-bit
+/// significand and lossless under `as i32`) and `2^-(bps - 1)` is an exact power of two, matching
+/// the `f64` conversion bit-for-bit.
+fn interleave_samples(
+    scratch: &[i64],
+    block_size: usize,
+    channels: usize,
+    bps: u16,
+    out: &mut Vec<f32>,
+) {
+    let scale64 = 1.0f64 / ((1u64 << (bps - 1)) as f64);
+    let mut buf = [0.0f32; 128];
+    match (channels, bps <= 24) {
+        (1, true) => {
+            let scale = scale64 as f32;
+            for chunk in scratch[..block_size].chunks(128) {
+                for (dst, &sample) in buf.iter_mut().zip(chunk) {
+                    debug_assert!(sample >= -8_388_608 && sample < 8_388_608);
+                    *dst = ((sample as i32 as f32) * scale).clamp(-1.0, 1.0);
+                }
+                out.extend_from_slice(&buf[..chunk.len()]);
+            }
+        }
+        (2, true) => {
+            let scale = scale64 as f32;
+            let (left, right) = scratch[..block_size * 2].split_at(block_size);
+            for (lc, rc) in left.chunks(64).zip(right.chunks(64)) {
+                for (pair, (&l, &r)) in buf.as_chunks_mut::<2>().0.iter_mut().zip(lc.iter().zip(rc))
+                {
+                    debug_assert!(l >= -8_388_608 && l < 8_388_608);
+                    debug_assert!(r >= -8_388_608 && r < 8_388_608);
+                    pair[0] = ((l as i32 as f32) * scale).clamp(-1.0, 1.0);
+                    pair[1] = ((r as i32 as f32) * scale).clamp(-1.0, 1.0);
+                }
+                out.extend_from_slice(&buf[..lc.len() * 2]);
+            }
+        }
+        (1, false) => {
+            for chunk in scratch[..block_size].chunks(128) {
+                for (dst, &sample) in buf.iter_mut().zip(chunk) {
+                    *dst = (((sample as f64) * scale64) as f32).clamp(-1.0, 1.0);
+                }
+                out.extend_from_slice(&buf[..chunk.len()]);
+            }
+        }
+        (2, false) => {
+            let (left, right) = scratch[..block_size * 2].split_at(block_size);
+            for (lc, rc) in left.chunks(64).zip(right.chunks(64)) {
+                for (pair, (&l, &r)) in buf.as_chunks_mut::<2>().0.iter_mut().zip(lc.iter().zip(rc))
+                {
+                    pair[0] = (((l as f64) * scale64) as f32).clamp(-1.0, 1.0);
+                    pair[1] = (((r as f64) * scale64) as f32).clamp(-1.0, 1.0);
+                }
+                out.extend_from_slice(&buf[..lc.len() * 2]);
+            }
+        }
+        _ => {
+            for i in 0..block_size {
+                for ch in 0..channels {
+                    let sample = scratch[ch * block_size + i];
+                    let norm = ((sample as f64) * scale64) as f32;
+                    out.push(norm.clamp(-1.0, 1.0));
+                }
+            }
         }
     }
-    Ok(())
 }
 
 /// Parses a 34-byte `STREAMINFO` metadata block payload.

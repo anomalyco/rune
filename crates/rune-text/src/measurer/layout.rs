@@ -305,11 +305,26 @@ impl CustomTextLayout {
     #[doc(hidden)]
     pub fn range_boxes_with_lines(&self, a: usize, b: usize) -> Vec<(BoundingBox, f32, usize)> {
         let mut out = Vec::new();
+        let mut intervals = Vec::new();
+        self.range_boxes_with_lines_into(a, b, &mut out, &mut intervals);
+        out
+    }
+
+    /// Like [`Self::range_boxes_with_lines`], writing into caller-owned `out` and reusing
+    /// `intervals` scratch (clearing both at entry to retain capacity).
+    pub(crate) fn range_boxes_with_lines_into(
+        &self,
+        a: usize,
+        b: usize,
+        out: &mut Vec<(BoundingBox, f32, usize)>,
+        intervals: &mut Vec<(f64, f64)>,
+    ) {
+        out.clear();
+        intervals.clear();
         if a >= b {
-            return out;
+            return;
         }
         let s = self.scale;
-        let mut intervals: Vec<(f64, f64)> = Vec::new();
         for (line_idx, line) in self.measured.lines.iter().enumerate() {
             let line_overlaps = line.bytes.start < b && a < line.bytes.end;
             let crosses_hard_break =
@@ -347,7 +362,7 @@ impl CustomTextLayout {
             if intervals.is_empty() {
                 continue;
             }
-            rune_core::sort::small_sort_unstable_by(&mut intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
+            rune_core::sort::small_sort_unstable_by(intervals, |p, q| p.0.total_cmp(&q.0).is_lt());
             intervals.dedup_by(|&mut (x0, x1), last| {
                 let touches = x0 <= last.1 + 1e-3
                     || (x0 <= last.1 + 0.5
@@ -360,7 +375,7 @@ impl CustomTextLayout {
             let top = finite_or_zero(line.top) * s;
             let bot = (finite_or_zero(line.top) + non_neg_finite(line.height)) * s;
             let base = finite_or_zero(line.baseline) * s;
-            for &(x0, x1) in &intervals {
+            for &(x0, x1) in intervals.iter() {
                 if x1 > x0 {
                     out.push((
                         BoundingBox::new(x0 as f32, top, x1 as f32, bot),
@@ -370,7 +385,6 @@ impl CustomTextLayout {
                 }
             }
         }
-        out
     }
 
     /// Inline bounding boxes covering byte range `a..b` in device px.

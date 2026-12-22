@@ -5,7 +5,8 @@
 use alloc::vec::Vec;
 
 use crate::color::{
-    OutputFormat, ROW_TILE_PIXELS, UpsampleFilter, append_row, convert_row, general_vertical_tap,
+    FUSED_TILE_PIXELS, FusedYCbCr, OutputFormat, ROW_TILE_PIXELS, UpsampleFilter, YCbCrH2Row,
+    append_row, append_ycbcr_h2_row, convert_row, convert_ycbcr_h2_row, general_vertical_tap,
     sample_general_row, upsample_row_integer, vertical_pair_integer,
 };
 use crate::error::{DecodeLimits, JpegError, try_alloc_vec, try_alloc_zeroed};
@@ -187,6 +188,11 @@ where
 {
     let w = frame.width as usize;
     let need_neighbor = filter == UpsampleFilter::Triangle && frame.max_v > 1;
+    let fused = if matches!(dst, RowSink::Callback(_)) {
+        None
+    } else {
+        fused_ycbcr_config(frame, color_space, format, filter)
+    };
     check_strip_pool_bytes(frame, filter, limits)?;
 
     let mut cur = StripBuffers::alloc(frame, limits.max_bytes)?;
@@ -202,7 +208,9 @@ where
             prev_last[i] = try_alloc_vec(cur.strides[i], limits.max_bytes)?;
         }
         let c = frame.components[i];
-        if usize::from(c.h_samp) < frame.max_h || usize::from(c.v_samp) < frame.max_v {
+        if fused.is_none()
+            && (usize::from(c.h_samp) < frame.max_h || usize::from(c.v_samp) < frame.max_v)
+        {
             scratch[i] = try_alloc_zeroed(w, limits.max_bytes)?;
         }
     }
@@ -222,6 +230,7 @@ where
             color_space,
             format,
             filter,
+            fused,
             my,
             if my > 0 && need_neighbor { Some(&prev_last) } else { None },
             &cur,
@@ -246,11 +255,93 @@ where
     Ok(())
 }
 
+enum FusedDst<'a> {
+    Slice(&'a mut [u8]),
+    Append(&'a mut Vec<u8>, &'a mut [u8; FUSED_TILE_PIXELS * 4]),
+}
+
+fn fused_ycbcr_config(
+    frame: &FrameHeader,
+    color_space: ColorSpace,
+    format: OutputFormat,
+    filter: UpsampleFilter,
+) -> Option<(FusedYCbCr, usize, bool)> {
+    if color_space != ColorSpace::YCbCr || frame.num_components != 3 {
+        return None;
+    }
+    let rgba = match format {
+        OutputFormat::Rgba8 => true,
+        OutputFormat::Rgb8 => false,
+        OutputFormat::Raw => return None,
+    };
+    let (y, cb, cr) = (frame.components[0], frame.components[1], frame.components[2]);
+    if usize::from(y.h_samp) != frame.max_h
+        || usize::from(y.v_samp) != frame.max_v
+        || cb.h_samp != cr.h_samp
+        || cb.v_samp != cr.v_samp
+        || usize::from(cb.h_samp) * 2 != frame.max_h
+    {
+        return None;
+    }
+    let ry = if usize::from(cb.v_samp) == frame.max_v {
+        1
+    } else if usize::from(cb.v_samp) * 2 == frame.max_v {
+        2
+    } else {
+        return None;
+    };
+    let mode = match (filter, ry) {
+        (UpsampleFilter::Nearest, _) => FusedYCbCr::H2Nearest,
+        (UpsampleFilter::Triangle, 1) => FusedYCbCr::H2V1Triangle,
+        (UpsampleFilter::Triangle, _) => FusedYCbCr::H2V2Triangle,
+    };
+    Some((mode, ry, rgba))
+}
+
+fn emit_mcu_row_fused(
+    frame: &FrameHeader,
+    (mode, ry, rgba): (FusedYCbCr, usize, bool),
+    my: usize,
+    (y0, y1, row_stride): (usize, usize, usize),
+    prev_last: Option<&[Vec<u8>; MAX_COMPONENTS]>,
+    cur: &StripBuffers,
+    next: Option<&StripBuffers>,
+    mut dst: FusedDst<'_>,
+) {
+    let (w, strip_h, (comp_w, comp_h)) = (frame.width as usize, cur.heights[1], frame.comp_size(1));
+    let base_cy = my * strip_h;
+    for y in y0..y1 {
+        let (cy, near_cy) = vertical_pair_integer(y, ry, comp_h);
+        let (cb_cur, cr_cur) = (cur.row(1, cy - base_cy), cur.row(2, cy - base_cy));
+        let (cb_near, cr_near) = if mode != FusedYCbCr::H2V2Triangle || near_cy == cy {
+            (cb_cur, cr_cur)
+        } else if near_cy < base_cy {
+            (prev_last.map_or(cb_cur, |p| p[1].as_slice()), prev_last.map_or(cr_cur, |p| p[2].as_slice()))
+        } else if near_cy >= base_cy + strip_h {
+            (next.map_or(cb_cur, |n| n.row(1, 0)), next.map_or(cr_cur, |n| n.row(2, 0)))
+        } else {
+            (cur.row(1, near_cy - base_cy), cur.row(2, near_cy - base_cy))
+        };
+        let row = YCbCrH2Row { y: cur.row(0, y - y0), cb_cur, cb_near, cr_cur, cr_near, comp_w };
+        match &mut dst {
+            FusedDst::Slice(slice) => {
+                let off = y * row_stride;
+                convert_ycbcr_h2_row(mode, rgba, row, w, &mut slice[off..off + row_stride]);
+            }
+            FusedDst::Append(out, tile) => {
+                debug_assert_eq!(out.len(), y * row_stride);
+                append_ycbcr_h2_row(mode, rgba, row, w, tile, out);
+            }
+        }
+    }
+}
+
 fn emit_mcu_row(
     frame: &FrameHeader,
     color_space: ColorSpace,
     format: OutputFormat,
     filter: UpsampleFilter,
+    fused: Option<(FusedYCbCr, usize, bool)>,
     my: usize,
     prev_last: Option<&[Vec<u8>; MAX_COMPONENTS]>,
     cur: &StripBuffers,
@@ -266,6 +357,18 @@ fn emit_mcu_row(
     let y1 = (y0 + mcu_h).min(h);
     let bpp = format.channels(color_space);
     let row_stride = w * bpp;
+    if let Some(cfg) = fused {
+        let span = (y0, y1, row_stride);
+        match dst {
+            RowSink::Slice(s) => emit_mcu_row_fused(frame, cfg, my, span, prev_last, cur, next, FusedDst::Slice(s)),
+            RowSink::Append(out) => {
+                let mut tile = [0u8; FUSED_TILE_PIXELS * 4];
+                emit_mcu_row_fused(frame, cfg, my, span, prev_last, cur, next, FusedDst::Append(out, &mut tile));
+            }
+            RowSink::Callback(_) => unreachable!("Callback disables fused YCbCr path"),
+        }
+        return Ok(());
+    }
 
     for y in y0..y1 {
         let mut use_scratch = [false; MAX_COMPONENTS];

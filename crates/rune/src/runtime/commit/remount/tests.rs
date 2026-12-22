@@ -24,8 +24,7 @@ fn shown_elements<S>(rt: &Runtime<S>) -> Vec<(String, [i32; 4], Option<String>)>
 fn scroll_x_of<S>(rt: &Runtime<S>, key: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .map(|n| n.id)
         .expect("scroll viewport node");

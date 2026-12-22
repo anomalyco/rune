@@ -1,10 +1,9 @@
 //! Total-fit justification ([`El::justify_total_fit`](../../rune/struct.El.html)): every line
 //! break of a paragraph chosen together by `rune-justify`, directly over [`ShapedParagraph`].
 
-use rune_core::fx::FxHashMap;
 use rune_core::tok::{Family, TextStyle};
 
-use crate::engine::breaker::align::{FitLine, TotalFitConfig, plan_total_fit};
+use crate::engine::breaker::align::{FitLine, TotalFitConfig, plan_total_fit_vec};
 use crate::engine::{Alignment, AlignmentOptions, BaseDirection, ShapedParagraph};
 
 /// How much narrower than its font's each space shapes in total-fit text, in ems: enough for
@@ -44,15 +43,16 @@ pub(crate) fn config<'a>(base: f32, no_wrap: &'a [(usize, usize)]) -> TotalFitCo
     TotalFitConfig::default_with(base, no_wrap)
 }
 
-/// Solves total-fit line breaks directly over [`ShapedParagraph`] with zero dummy pre-break pass.
+/// Solves total-fit line breaks directly over [`ShapedParagraph`] with zero dummy pre-break pass,
+/// returning entries in strictly ascending `(para_idx, line_in_para)` order with no duplicate keys.
 pub(crate) fn plan(
     shaped: &ShapedParagraph,
     text: &str,
     no_wrap: &[(usize, usize)],
     base: f32,
     room: impl Fn(usize, bool) -> Option<f32>,
-) -> FxHashMap<(usize, usize), FitLine> {
-    plan_total_fit(shaped, text, &config(base, no_wrap), room)
+) -> Vec<((usize, usize), FitLine)> {
+    plan_total_fit_vec(shaped, text, &config(base, no_wrap), room)
 }
 
 /// Alignment options for a total-fit layout: a last line justifies too, to the width `plan` gave

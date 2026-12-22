@@ -83,7 +83,8 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || !k.same_layer_order
             || rt.paint.layer_paint_order.len() != rt.tree.live_len()
             || rt.paint.layer_paint_order.get(order_pos).copied() != Some(i as u32)))
-        || !k.both_dense_preorder()
+        || !rt.tree.topo_is_synced()
+        || !k.subtrees_dense_preorder(i, o, first_end - i)
         || plan.edge_clipped
         || plan.contain != 0
         || plan.contain_x_shifted
@@ -114,11 +115,20 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         return first_end;
     };
     let n = rt.tree.slot_cap();
-    if first_end >= n
-        || rt.tree.node(first_end).parent() != Some(parent)
+    let first_present = rt.tree.is_present(i);
+    let allow_jump = !tree_order && first_present;
+    let Some(second) = rt.tree.next_sibling(i) else {
+        copy_shifted(rt, i, o, first_end, plan, glyph_count);
+        return first_end;
+    };
+    if second >= n
+        || (!allow_jump && second != first_end)
+        || !rt.tree.is_alive(second)
+        || rt.tree.is_present(second) != first_present
+        || rt.tree.node(second).parent() != Some(parent)
         || (tree_order
             && rt.paint.layer_paint_order.get(order_pos + (first_end - i)).copied()
-                != Some(first_end as u32))
+                != Some(second as u32))
     {
         copy_shifted(rt, i, o, first_end, plan, glyph_count);
         return first_end;
@@ -201,14 +211,32 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
     };
     let mut has_marker = r0.has_marker();
     let mut merged_flags = plan.flags;
-    let mut end = first_end;
-    let mut prev_end = o + (first_end - i);
+    let mut runs: rune_core::SmallVec<(usize, usize, usize), 8> = rune_core::SmallVec::new();
+    runs.push((i, o, first_end - i));
+    let mut total_len = first_end - i;
+    let mut last_sib = i;
     let mut sib_count = 1usize;
 
-    'scan: while end < n {
-        let next = end;
-        let next_o = prev_end;
+    'scan: while let Some(next) = rt.tree.next_sibling(last_sib) {
+        if total_len >= n
+            || next >= n
+            || !rt.tree.is_alive(next)
+            || rt.tree.is_present(next) != first_present
+        {
+            break;
+        }
         let k = rt.paint.keep.or_init();
+        let next_o_raw = k.old.get(next).copied().unwrap_or(super::super::NONE);
+        if next_o_raw == super::super::NONE {
+            break;
+        }
+        let next_o = next_o_raw as usize;
+        if !allow_jump {
+            let &(li, lo, ll) = runs.as_slice().last().unwrap();
+            if next != li + ll || next_o != lo + ll {
+                break;
+            }
+        }
         let node_next = rt.tree.node(next);
         if node_next.parent() != Some(parent)
             || node_next.hidden()
@@ -226,8 +254,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || crate::runtime::commit::inline::is_elided_inline_child_tree(&rt.tree, rt.tree.geom(&rt.commit.layout), next)
             || !f64_same(rt.virtual_child_sub_err(next), first_sub_err)
             || (k.scan_flags[next] & (SCAN_CLEAN | SCAN_KEEP | SCAN_LIFTED_EXCL)) != (SCAN_CLEAN | SCAN_KEEP)
-            || (tree_order && rt.paint.layer_paint_order.get(order_pos + (end - i)).copied() != Some(next as u32))
-            || k.old[next] as usize != next_o
+            || (tree_order && rt.paint.layer_paint_order.get(order_pos + total_len).copied() != Some(next as u32))
             || next_o >= k.prev.len() || !rt.paint.spatial.can_reuse_keep_node(next, next_o)
         {
             break;
@@ -243,6 +270,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
             || next_len == 0
             || next_end > n
+            || !k.subtrees_dense_preorder(next, next_o, next_len)
             || r_next.subtree_len as usize != next_len
             || k.has_prev_dot_cycle_in_subtree(next_o)
             || r_next_inst[0] != inst_hi
@@ -353,8 +381,16 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         has_marker |= r_next.has_marker();
         merged_flags |= sr_next.flags;
         let span_len = next_end - next;
-        end = next_end;
-        prev_end += span_len;
+        if let Some(last) = runs.last_mut()
+            && last.0 + last.2 == next
+            && last.1 + last.2 == next_o
+        {
+            last.2 += span_len;
+        } else {
+            runs.push((next, next_o, span_len));
+        }
+        total_len += span_len;
+        last_sib = next;
         sib_count += 1;
     }
 
@@ -363,7 +399,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         return first_end;
     }
 
-    let len = end - i;
+    let len = total_len;
     let mut merged_plan = plan;
     merged_plan.flags = merged_flags;
     let (_, bases) = rt.begin_kept_copy(o);
@@ -423,38 +459,45 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         *glyph_count += total_glyphs;
     }
 
-    rt.paint.copy_kept_drawn_scale(i, o, len);
-    rt.paint.copy_kept_seen(i, o, len);
     let root_starts = merged_ranges.map(|r| r[0]);
-    let deltas = reclip::RebaseDeltas::new(inst_lo, root_starts, bases, o, i);
-    replay::rebase_shifted_metadata(rt, i, o, len, Some(parent), &merged_plan, &deltas, true);
+    for &(ri, ro, rlen) in runs.as_slice() {
+        rt.paint.copy_kept_drawn_scale(ri, ro, rlen);
+        rt.paint.copy_kept_seen(ri, ro, rlen);
+        let deltas = reclip::RebaseDeltas::new(inst_lo, root_starts, bases, ro, ri);
+        replay::rebase_shifted_metadata(rt, ri, ro, rlen, Some(parent), &merged_plan, &deltas, true);
+    }
     if merged_plan.mode == ShiftMode::Visible && merged_plan.recompute_drawn_y {
         replay::recompute_shifted_hit_y(rt, i, Some(parent), bases, &merged_plan, s, true);
     }
 
     let k = rt.paint.keep.or_insert();
     let mut sib = i;
-    while sib < end {
+    for _ in 0..sib_count {
         let closed = k.recs[sib];
         if !closed.keep() { k.recs[parent].set_keep(false); }
         if !closed.layout_vis() { k.recs[parent].set_layout_vis(false); }
         if closed.has_marker() { k.recs[parent].set_has_marker(true); }
         fold_into_parent_in(&rt.tree, &mut k.shift, closed, sib, parent);
-        sib += k.subtree_len[sib] as usize;
+        let Some(next_s) = rt.tree.next_sibling(sib) else { break };
+        sib = next_s;
     }
-    if super::super::bank::ENABLED
+    for &(ri, _, rlen) in runs.as_slice() {
+        k.hi = k.hi.max(ri + rlen);
+    }
+    if runs.len() == 1
+        && super::super::bank::ENABLED
         && !k.swapped_from_bank
         && !k.has_lifted
         && k.bank.has_prev_guard()
-        && end > i
+        && len > 0
         && merged_plan.origin_rebase_y == 0.0
     {
-        k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree);
+        k.bank.record_kept_span(i as u32, (i + len) as u32, o as u32, &rt.tree);
     }
     k.kept += len;
     #[cfg(any(test, feature = "test-helpers"))]
     note_shifted_sibling_bulk_copy(sib_count);
-    end
+    i + len
 }
 
 #[cfg(any(test, feature = "test-helpers"))]

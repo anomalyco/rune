@@ -46,19 +46,23 @@ fn assert_nodes_bit_exact<S: 'static>(rt_cand: &Runtime<S>, rt_ref: &Runtime<S>,
     let cand_tree = &cand_core.tree;
     let ref_tree = &ref_core.tree;
     assert_eq!(cand_tree.live_len(), ref_tree.live_len(), "{label}: node count mismatch");
-    for (i, (a, b)) in cand_tree.iter_nodes().zip(ref_tree.iter_nodes()).enumerate() {
+    for (i, ((sa, a), (sb, b))) in cand_tree.walk_nodes().zip(ref_tree.walk_nodes()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at {i}");
         assert_eq!(a.key, b.key, "{label}: key mismatch at {i} ({p:?})");
-        assert_eq!(a.parent(), b.parent(), "{label}: parent mismatch at {i} ({p:?})");
         assert_eq!(
-            rect_bits(cand_core.node_local(i)),
-            rect_bits(ref_core.node_local(i)),
+            a.parent().and_then(|pp| cand_tree.get_node(pp)).map(|n| n.path.as_str()),
+            b.parent().and_then(|pp| ref_tree.get_node(pp)).map(|n| n.path.as_str()),
+            "{label}: parent mismatch at {i} ({p:?})"
+        );
+        assert_eq!(
+            rect_bits(cand_core.node_local(sa)),
+            rect_bits(ref_core.node_local(sb)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            cand_core.node_target(i).map(f32::to_bits),
-            ref_core.node_target(i).map(f32::to_bits),
+            cand_core.node_target(sa).map(f32::to_bits),
+            ref_core.node_target(sb).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         let ra = a.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.resolved_anchor);

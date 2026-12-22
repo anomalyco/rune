@@ -145,8 +145,9 @@ impl types::TreeState {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn trace_goals<'a>(&'a self, layout: &'a LayoutEngine) -> impl Iterator<Item = (&'a str, [f32; 7])> {
         let geom = self.geom(layout);
-        self.nodes.iter().enumerate().map(move |(i, n)| {
-            let l = geom.local(&self.nodes, i);
+        let slots = self.slots_slice();
+        self.walk_nodes().map(move |(i, n)| {
+            let l = geom.local(slots, i);
             (
                 n.path.as_str(),
                 [
@@ -167,16 +168,14 @@ impl types::TreeState {
     /// them come, go or move.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[doc(hidden)] pub fn blank_leaves(&self) -> HashSet<&str> {
-        let mut parents = vec![false; self.nodes.len()];
-        for n in &self.nodes {
+        let mut parents = vec![false; self.slot_cap()];
+        for n in self.iter_nodes() {
             if let Some(p) = n.parent() {
                 parents[p] = true;
             }
         }
-        self.nodes
-            .iter()
-            .enumerate()
-            .filter(|&(i, n)| {
+        self.iter_slot_nodes()
+            .filter(move |&(i, n)| {
                 let v = &n.vis;
                 !parents[i]
                     && n.text().is_none()
@@ -211,7 +210,7 @@ impl types::TreeState {
     /// Video elements' playback state by element path, for `--tree`.
     #[cfg(feature = "media")]
     #[doc(hidden)] pub fn videos(&self) -> HashMap<String, crate::native_surface::Snapshot> {
-        crate::runtime::hooks::inspect_videos(&self.nodes)
+        crate::runtime::hooks::inspect_videos(self.slots_slice())
     }
 
     /// Whether node `i` in `nodes` is secure itself or lies inside a secure ancestor (or a

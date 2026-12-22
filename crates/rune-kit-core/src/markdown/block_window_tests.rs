@@ -901,3 +901,49 @@ fn windowed_copy_parses_chunked_streaming_list_endpoints() {
     assert!(!partial.contains("Item 32"), "{partial}");
     assert!(!partial.contains("Tail 35"), "{partial}");
 }
+
+#[test]
+fn windowed_markdown_intra_list_selection_keeps_all_bullets_and_not_truncated() {
+    let mut doc = String::from("# Start\n\n- Alpha\n- Beta\n- Gamma\n- Delta\n\n");
+    for i in 2..40 {
+        writeln!(doc, "Paragraph {i:02}.\n").unwrap();
+    }
+    let style = MarkdownStyle::neutral(false).text_width(400.0);
+    let mut rt = Runtime::new(
+        (doc, style, None::<(String, usize, bool)>),
+        |(src, s, _): &(String, MarkdownStyle, Option<(String, usize, bool)>), _| {
+            col()
+                .key("vp")
+                .size(400.0, 260.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .on_selection_change(
+                    |st: &mut (String, MarkdownStyle, Option<(String, usize, bool)>), change, _| {
+                        if let Some(sel) = change.selection() {
+                            st.2 = Some((sel.text().to_owned(), sel.texts().len(), sel.truncated()));
+                        }
+                    },
+                )
+                .child(Markdown::new(src.as_str()).key("md").selectable(true).windowed(true).render(s))
+        },
+        (400.0, 260.0),
+        Env::new(false, 1.0),
+    );
+    settle(&mut rt);
+    let vblocks_path = rt
+        .elements()
+        .into_iter()
+        .find(|e| e.key.as_deref() == Some("vblocks"))
+        .expect("vblocks path")
+        .path;
+    let start = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i0/#1/b0", 0);
+    let end = VirtualSelectionEndpoint::new(&vblocks_path, "b1", "#0/i3/#1/b0", "Delta".len());
+    assert!(rt.set_virtual_selection(start, end));
+    settle(&mut rt);
+    let expected = "- Alpha\n- Beta\n- Gamma\n- Delta";
+    assert_eq!(rt.state.2, Some((expected.to_owned(), 4, false)));
+    rt.update(|st, tx| {
+        let sel = tx.text_selection().expect("tx selection");
+        st.2 = Some((sel.text().to_owned(), sel.texts().len(), sel.truncated()));
+    });
+    assert_eq!(rt.state.2, Some((expected.to_owned(), 4, false)));
+}

@@ -76,11 +76,11 @@ enum AfterLayout {
     let allow_eager_overscan_retry = matches!(pass, Pass::First | Pass::Retry { n: ..=6 });
     let allow_window_retry = allow_eager_overscan_retry && input.windowed_pass && !input.hold_windows;
     let (prev_geom, geom) = (input.prev_geom, input.geom);
-    let nodes = input.nodes;
+    let tree = input.tree;
     let list_idx = input.list_idx;
     let scroll_idx = input.scroll_idx;
-    let scroll_id = nodes[scroll_idx].id;
-    let overscroll = nodes[scroll_idx].scroll_edges.overscroll(v.horizontal);
+    let scroll_id = tree.node(scroll_idx).id;
+    let overscroll = tree.node(scroll_idx).scroll_edges.overscroll(v.horizontal);
     let (held, anchor_owned, fallback_offset) = (input.held, input.anchor_owned, input.fallback_offset);
     let mode = crate::runtime::virtual_list::enclosing_growth::TreeGrowthMode::PreApply {
         tx: input.tx,
@@ -107,8 +107,8 @@ enum AfterLayout {
             let off = scrolls.get(&scroll_id).map_or(fallback_offset, |st| {
                 if v.horizontal { st.x.offset } else { st.offset }
             });
-            let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, geom, list_idx, scroll_idx, motion, v, off, held, mode,
+            let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree_state(
+                tree, geom, list_idx, scroll_idx, motion, v, off, held, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (allow_eager_overscan_retry
@@ -119,8 +119,8 @@ enum AfterLayout {
         }
         AfterLayout::Applied => {
             let off = scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
-            let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree(
-                nodes, geom, list_idx, scroll_idx, motion, v, off, false, mode,
+            let (off, pinned) = crate::runtime::virtual_list::enclosing_growth::locate_in_tree_state(
+                tree, geom, list_idx, scroll_idx, motion, v, off, false, mode,
             );
             v.viewport_uncovered(off, pinned)
                 || (!forced && v.needs_window(off, pinned))
@@ -146,7 +146,7 @@ enum AfterLayout {
     pub owned: bool,
     pub tx: &'a Tx,
     pub touch_scroll: Option<scroll_touch::TouchScroll>,
-    pub nodes: &'a [Node],
+    pub tree: &'a super::types::TreeState,
 }
 
 /// Scrollport geometry captured before `measure_one_virtual` writes the pass's laid-out values.
@@ -208,7 +208,7 @@ fn needs_resized_window_retry(
 /// Read-only inputs to [`ResizeProportions::confirm`].
 #[doc(hidden)] pub struct ConfirmInput<'a> {
     pub committing: bool,
-    pub nodes: &'a [Node],
+    pub tree: &'a super::types::TreeState,
     pub geom: super::types::NodeGeom<'a>,
     pub list_idx: usize,
     pub scroll_idx: usize,
@@ -285,7 +285,7 @@ impl ResizeProportions {
             entry.phase = Phase::Yielded;
             return None;
         }
-        if tx_targets_list_or_descendant(input.tx, input.nodes, sc.path, input.list_path, v) {
+        if tx_targets_list_or_descendant(input.tx, input.tree, sc.path, input.list_path, v) {
             entry.phase = Phase::Yielded;
             return None;
         }
@@ -368,7 +368,7 @@ impl ResizeProportions {
         if self.entries.is_empty() || !input.committing {
             return AfterLayout::Inactive;
         }
-        let scroll = &input.nodes[input.scroll_idx];
+        let scroll = input.tree.node(input.scroll_idx);
         let Some(scroll_spec) = scroll.scroll else {
             return AfterLayout::Inactive;
         };
@@ -401,7 +401,7 @@ impl ResizeProportions {
             || scroll_touch::TouchScroll::hold_for(input.touch_scroll, scroll.id, false)
                 != scroll_touch::TouchHold::None
             || input.tx.is_some_and(|tx| {
-                tx_targets_list_or_descendant(tx, input.nodes, &scroll.path, input.list_path, v)
+                tx_targets_list_or_descendant(tx, input.tree, &scroll.path, input.list_path, v)
             });
         if yielded {
             if matches!(entry.phase, Phase::Predicted | Phase::Resized)
@@ -426,7 +426,7 @@ impl ResizeProportions {
             return AfterLayout::Inactive;
         }
         entry.phase = Phase::Resized;
-        let actual_max = measured_scroll_max(input.nodes, input.geom, input.scroll_idx, input.list_path, v.layout_extent_correction());
+        let actual_max = measured_scroll_max(input.tree, input.geom, input.scroll_idx, input.list_path, v.layout_extent_correction());
         entry.last_measured_max = Some(actual_max);
         let target = scaled_offset(entry.old_max, entry.proportion, actual_max);
         if let Some(st) = scrolls.get_mut(&scroll.id) {
@@ -436,14 +436,14 @@ impl ResizeProportions {
     }
 }
 
-/// Whether `nodes[idx]` or any ancestor within `nodes` is marked `hidden`.
+/// Whether `idx` or any live ancestor in `tree` is marked `hidden`.
 ///
-/// Bounded by `nodes.len()` so non-preorder parent indices (`p > idx`) are still visited while
-/// preventing infinite loops on cyclic parent links.
+/// Bounded by `tree.live_len()` so sparse non-preorder parent slots (`p > idx`) are still visited
+/// while preventing infinite loops on cyclic parent links.
 #[inline]
-fn is_hidden_in_tree(nodes: &[Node], mut idx: usize) -> bool {
-    for _ in 0..nodes.len() {
-        let Some(n) = nodes.get(idx) else {
+fn is_hidden_in_tree(tree: &types::TreeState, mut idx: usize) -> bool {
+    for _ in 0..tree.live_len() {
+        let Some(n) = tree.get_node(idx) else {
             return false;
         };
         if n.hidden() {
@@ -465,25 +465,24 @@ impl RuntimeCore {
     /// offset, max overflow, and `offset / max` proportion before `measure_commit` runs.
     ///
     /// Looks up live scrollports through `node_index` in `O(|scrolls|)` when indexed (falling back
-    /// to scanning `0..present_len` otherwise), and excludes hidden and exiting subtrees so
+    /// to scanning present slots otherwise), and excludes hidden and exiting subtrees so
     /// revealing a hidden tab does not treat `0x0 -> restored` as a resize and exiting scrollports
     /// do not populate stale entries.
     #[doc(hidden)] pub fn capture_resize_proportions(&mut self, tx: &Tx) {
         self.commit.resize_proportions.entries.clear();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
-        if !self.tree.built || present_len == 0 || self.scroll.scrolls.is_empty() {
+        let present_count = self.tree.present_count();
+        if !self.tree.built || present_count == 0 || self.scroll.scrolls.is_empty() {
             return;
         }
-        let present = &self.tree.nodes[..present_len];
-        let node_index = &self.tree.node_index;
+        let tree = &self.tree;
         let scrolls = &self.scroll.scrolls;
         let requests = &self.scroll.requests;
         let touch = self.pointer.touch_scroll();
-        let indexed = node_index.len() >= present_len;
+        let indexed = tree.node_index.len() >= present_count;
         let mut staged: Vec<(usize, Entry)> = Vec::new();
         {
             let mut consider = |idx: usize, st: &ScrollState| {
-                let n = &present[idx];
+                let n = tree.node(idx);
                 let Some(sp) = n.scroll else { return };
                 if sp.stick_bottom
                     || !n.scroll_axes.y()
@@ -492,7 +491,7 @@ impl RuntimeCore {
                 {
                     return;
                 }
-                if is_hidden_in_tree(present, idx) || self.subtree_exiting(idx) {
+                if is_hidden_in_tree(tree, idx) || self.subtree_exiting(idx) {
                     return;
                 }
                 if requests.owns(&n.path) {
@@ -534,13 +533,13 @@ impl RuntimeCore {
             };
             if indexed {
                 for (&id, st) in scrolls {
-                    let Some(&idx) = node_index.get(&id) else { continue };
-                    if idx < present_len && present[idx].id == id {
+                    let Some(&idx) = tree.node_index.get(&id) else { continue };
+                    if tree.is_present(idx) && tree.node(idx).id == id {
                         consider(idx, st);
                     }
                 }
             } else {
-                for (idx, n) in present.iter().enumerate() {
+                for (idx, n) in tree.iter_present_slot_nodes() {
                     let Some(st) = scrolls.get(&n.id) else { continue };
                     consider(idx, st);
                 }
@@ -550,7 +549,7 @@ impl RuntimeCore {
             return;
         }
         if indexed && staged.len() > 1 {
-            rune_core::sort::small_sort_unstable_by(&mut staged, |a, b| a.0 < b.0);
+            rune_core::sort::small_sort_unstable_by(&mut staged, |a, b| a.1.id.0 < b.1.id.0);
         }
         self.commit
             .resize_proportions
@@ -611,12 +610,13 @@ fn scaled_offset(old_max: f64, proportion: f64, new_max: f64) -> f64 {
     }
 }
 
-fn measured_scroll_max(nodes: &[Node], geom: super::types::NodeGeom<'_>, si: usize, list_path: &str, omitted: f64) -> f64 {
-    let view = geom.target(nodes, si);
-    let content_h = children(nodes, si)
+fn measured_scroll_max(tree: &types::TreeState, geom: super::types::NodeGeom<'_>, si: usize, list_path: &str, omitted: f64) -> f64 {
+    let view = geom.target_tree(tree, si);
+    let content_h = tree.children(si)
+        .filter(|&c| tree.is_present(c))
         .map(|c| {
-            let n = &nodes[c];
-            let nt = geom.target(nodes, c);
+            let n = tree.node(c);
+            let nt = geom.target_tree(tree, c);
             let extra = if omitted != 0.0
                 && (list_path == n.path
                     || (list_path.len() > n.path.len()
@@ -662,7 +662,7 @@ fn tx_targets_viewport_direct(tx: &Tx, scroll_path: &str) -> bool {
 /// or any node inside `scroll_path`.
 fn tx_targets_list_or_descendant(
     tx: &Tx,
-    nodes: &[Node],
+    tree: &types::TreeState,
     scroll_path: &str,
     list_path: &str,
     v: &VirtualList,
@@ -671,11 +671,11 @@ fn tx_targets_list_or_descendant(
         return false;
     };
     cold.scroll_to.iter().any(|r| {
-        target_in_viewport(nodes, scroll_path, list_path, v, r.scope.as_deref(), &r.key)
+        target_in_viewport(tree, scroll_path, list_path, v, r.scope.as_deref(), &r.key)
     }) || cold.scroll_offsets.iter().any(|r| {
         r.y.is_some()
             && r.anchor != ScrollKeyAnchor::None
-            && target_in_viewport(nodes, scroll_path, list_path, v, None, &r.key)
+            && target_in_viewport(tree, scroll_path, list_path, v, None, &r.key)
     })
 }
 
@@ -704,7 +704,7 @@ fn key_matches_virtual_list(list_path: &str, v: &VirtualList, key: &str) -> bool
 }
 
 fn target_in_viewport(
-    nodes: &[Node],
+    tree: &types::TreeState,
     scroll_path: &str,
     list_path: &str,
     v: &VirtualList,
@@ -717,7 +717,7 @@ fn target_in_viewport(
     if key_matches_virtual_list(list_path, v, key) {
         return true;
     }
-    nodes.iter().any(|n| {
+    tree.iter_present_nodes().any(|n| {
         let under = n.path == scroll_path
             || n.path
                 .strip_prefix(scroll_path)

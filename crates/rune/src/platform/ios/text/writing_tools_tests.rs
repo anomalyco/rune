@@ -406,8 +406,7 @@ fn el_writing_tools_setter_preserves_input_spec_and_clamps_secure() {
 
     let find_input = |key: &str| {
         rt.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap()
             .input

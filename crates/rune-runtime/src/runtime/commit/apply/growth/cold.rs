@@ -6,6 +6,8 @@
 //! out of line so steady-state streaming commits stay compact.
 
 use super::*;
+use crate::runtime::motion::fold_hold::fold_leading_top_header_tree;
+use crate::runtime::scroll::sticky;
 
 pub(super) struct ClosingFields<'a> {
     pub(super) nested_deficits: &'a mut HashMap<NodeId, f64>,
@@ -24,23 +26,115 @@ pub(super) struct RetireFields<'a> {
 }
 
 pub(super) struct FoldRetarget<'a> {
-    pub(super) nodes: &'a [Node], pub(super) geom: types::NodeGeom<'a>, pub(super) scene: &'a Scene,
+    pub(super) tree: &'a types::TreeState, pub(super) geom: types::NodeGeom<'a>, pub(super) scene: &'a Scene,
     pub(super) id: NodeId, pub(super) j: usize, pub(super) sticky_viewport: Option<NodeId>,
     pub(super) before: f32, pub(super) prev_remaining: f32, pub(super) cur_d: f64,
     pub(super) retarget: bool, pub(super) is_new: bool, pub(super) shutting: bool, pub(super) has_glide: bool,
     pub(super) hidden: Option<(f32, String)>,
 }
 
+#[inline]
+fn find_built_id(built_ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize> {
+    if built_ids.get(hint) == Some(&id) {
+        Some(hint)
+    } else {
+        built_ids.iter().position(|&built| built == id)
+    }
+}
+
+#[inline]
+fn find_present_by_path(tree: &types::TreeState, path: &str) -> Option<usize> {
+    if tree.node_index.len() == tree.live_len() {
+        tree.index_of_path(path).filter(|&i| tree.is_present(i))
+    } else {
+        tree.find_present_slot(|n| n.path == path)
+    }
+}
+
+#[inline]
+fn is_preorder_le(tree: &types::TreeState, a: usize, b: usize) -> bool {
+    if a == b { return true; }
+    if !tree.topo_is_synced() { return a <= b; }
+    let n = tree.live_len();
+    let depth = |mut s: usize| -> usize {
+        let mut d = 0usize;
+        while d < n && let Some(p) = tree.parent_of(s).filter(|&p| p != s) { d += 1; s = p; }
+        d
+    };
+    let (da0, db0) = (depth(a), depth(b));
+    let (mut da, mut db, mut ca, mut cb) = (da0, db0, a, b);
+    while da > db { let Some(p) = tree.parent_of(ca) else { return ca <= cb }; ca = p; da -= 1; }
+    while db > da { let Some(p) = tree.parent_of(cb) else { return ca <= cb }; cb = p; db -= 1; }
+    if ca == cb { return da0 <= db0; }
+    for _ in 0..da {
+        let (Some(pa), Some(pb)) = (tree.parent_of(ca), tree.parent_of(cb)) else { break };
+        if pa == pb {
+            let (mut fa, mut fb) = (tree.next_sibling(ca), tree.next_sibling(cb));
+            while let (Some(na), Some(nb)) = (fa, fb) {
+                if na == cb { return true; }
+                if nb == ca { return false; }
+                fa = tree.next_sibling(na);
+                fb = tree.next_sibling(nb);
+            }
+            return fa.is_some();
+        }
+        ca = pa; cb = pb;
+    }
+    ca <= cb
+}
+
 #[cold] #[inline(never)]
-pub(super) fn is_revealed_now_cold(nodes: &[Node], tx: &Tx, scroll_path: &str) -> bool {
+fn capture_fold_sections_tree(
+    scroll: &mut requests::ScrollTables,
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    row: usize,
+    prev_remaining: f32,
+    scene: &Scene,
+) {
+    let mut captured = HashSet::default();
+    let row_id = tree.node(row).id;
+    let mut iter = tree.walk_present_from(row);
+    iter.next();
+    for i in iter {
+        let n = tree.node(i);
+        if n.sticky.as_ref().is_none_or(|s| !s.is_top()) { continue; }
+        let Some(p) = n.parent() else { continue };
+        let pn = tree.node(p);
+        if !captured.insert(pn.id) { continue; }
+        let key = (row_id, pn.id);
+        let prev = if prev_remaining > 0.0 {
+            scroll.fold_sections.get(&key).copied().unwrap_or(0.0).min(prev_remaining)
+        } else { 0.0 };
+        let ph = geom.h(pn);
+        let old_h = scene.store().target(pn.id, prop::FRAME)
+            .or_else(|| scene.get(pn.id, prop::FRAME)).map_or(ph, |r| r.h);
+        let lost = (old_h + prev - ph).max(0.0);
+        if lost > 0.5 {
+            scroll.fold_sections.insert(key, lost);
+        } else {
+            scroll.fold_sections.remove(&key);
+        }
+    }
+}
+
+#[cold] #[inline(never)]
+pub(super) fn is_revealed_now_cold(tree: &types::TreeState, tx: &Tx, scroll_path: &str) -> bool {
     tx.reveals_asked().iter().any(|r| {
         in_scope(scroll_path, r.scope.as_deref())
-            && nodes.iter().enumerate()
-                .find(|(_, n)| n.named(&r.key) && n.parent().is_none_or(|p| in_scope(&nodes[p].path, r.scope.as_deref())))
+            && tree
+                .walk_present_nodes()
+                .find(|(_, n)| {
+                    n.named(&r.key)
+                        && n.parent().and_then(|p| tree.get_node(p)).is_none_or(|pn| in_scope(&pn.path, r.scope.as_deref()))
+                })
                 .is_some_and(|(i, _)| {
-                    std::iter::successors(nodes[i].parent(), |&p| nodes[p].parent())
-                        .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
-                        .is_some_and(|p| nodes[p].path.as_str() == scroll_path)
+                    std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p))
+                        .find(|&p| {
+                            let pn = tree.node(p);
+                            pn.scroll.is_some() && pn.scroll_axes.y()
+                        })
+                        .is_some_and(|p| tree.node(p).path.as_str() == scroll_path)
                 })
     })
 }
@@ -133,7 +227,7 @@ pub(super) fn finish_fold_retarget_cold(
     } else { None };
     g.was_moving |= g.moving();
     if g.shutting_fold() || (ctx.has_glide && ctx.cur_d < -0.5) {
-        scroll.capture_fold_sections(ctx.nodes, ctx.geom, ctx.j, ctx.prev_remaining, ctx.scene);
+        capture_fold_sections_tree(scroll, ctx.tree, ctx.geom, ctx.j, ctx.prev_remaining, ctx.scene);
     }
     if let Some(header) = fold_hdr { fold_headers.insert(ctx.id, header); }
 }
@@ -178,37 +272,334 @@ pub(super) fn measure_reorder_cold(stack: &mut Stack, order: &[NodeId], grows: &
     );
 }
 
+#[cold] #[inline(never)]
+fn cut_enclosing_shutting_folds_tree(
+    tree: &types::TreeState,
+    motion: &mut tracks::MotionState,
+    geom: types::NodeGeom<'_>,
+    c: usize,
+    cut: f32,
+) {
+    if cut <= 0.0 { return; }
+    let mut changed = false;
+    for anc in std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p)) {
+        let an = tree.node(anc);
+        if an.scroll.is_some() && an.scroll_axes.y() { break; }
+        if let Some(g_anc) = motion.grows.get_mut(&an.id) {
+            if g_anc.shutting_fold() {
+                g_anc.cut_nested_above(cut);
+                changed = true;
+            } else if an.parent().is_some_and(|p| tree.node(p).growth.is_some()) {
+                let at = geom.target_tree(tree, anc);
+                let new_h = (at[3] - at[1]).max(0.0);
+                let take = cut.min((g_anc.h - new_h).max(0.0));
+                if take > 0.0 {
+                    g_anc.set_exact_h((g_anc.exact_h() - f64::from(take)).max(0.0));
+                    g_anc.target = (f64::from(g_anc.target) - f64::from(take)).max(f64::from(new_h)) as f32;
+                    changed = true;
+                }
+            }
+        }
+    }
+    if changed { motion.mark_growth_active(); }
+}
+
+#[cold] #[inline(never)]
+fn scroll_by_cut_tree(tree: &types::TreeState, scroll: &mut requests::ScrollTables, c: usize, cut: f32) {
+    let Some(s) = std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p))
+        .find(|&p| { let pn = tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() }) else { return };
+    let Some(st) = scroll.scrolls.get_mut(&tree.node(s).id) else { return };
+    let cut = f64::from(cut);
+    let before = st.offset;
+    st.offset = (st.offset - cut).max(0.0);
+    let actual = st.offset - before;
+    if actual.abs() > 1e-6 {
+        st.note_anchor_shift(actual);
+        st.note_source(crate::ScrollSource::Programmatic);
+    }
+    st.max = (st.max - cut).max(0.0);
+    if let ScrollMode::Glide {
+        to: GlideTo::Offset(to) | GlideTo::OffsetDetached(to) | GlideTo::ShrunkEnd(to) | GlideTo::Snap(to),
+        ..
+    } = &mut st.mode {
+        *to = (*to - cut).max(0.0);
+    }
+}
+
+#[cold] #[inline(never)]
+fn give_way_tree(
+    tree: &types::TreeState,
+    scroll: &requests::ScrollTables,
+    motion: &mut tracks::MotionState,
+    c: usize,
+    held: &[(NodeId, f32)],
+) {
+    let Some(s) = std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p))
+        .find(|&p| { let pn = tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() }) else { return };
+    let Some(st) = scroll.scrolls.get(&tree.node(s).id) else { return };
+    let slack = (st.max - st.offset) as f32 - held.iter().map(|&(_, below)| below).sum::<f32>();
+    let travel: f32 = held.iter().filter_map(|(id, _)| motion.grows.get(id)).map(|g| g.h - g.target).sum();
+    if travel <= 1.0 || slack >= travel { return; }
+    let share = 1.0 - slack.max(0.0) / travel;
+    let mut changed = false;
+    for (id, _) in held {
+        if let Some(g) = motion.grows.get_mut(id) { g.give = Some(share); changed = true; }
+    }
+    if changed { motion.mark_growth_active(); }
+}
+
 impl RuntimeCore {
     #[cold] #[inline(never)]
-    pub(super) fn finish_fold_cuts_cold(&mut self, stack: (&Stack, &[NodeId]), nodes: &[Node], new_geom: types::NodeGeom<'_>, c: usize, cuts: (f32, &[(NodeId, f32)], &mut Vec<(usize, bool, bool)>), old_finder: &mut paint_tracks::Finder) {
+    pub(super) fn fold_hidden_above_tree(
+        &self,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        taffy: &LayoutEngine,
+        j: usize,
+        to: f32,
+    ) -> Option<(f32, String)> {
+        let old = self.tree.old_tree_view(old_scratch, undo);
+        let old_cap = old.saved_slot_len();
+        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == old_cap;
+        let stuck_matches_built = !self.tree.built
+            && !self.scroll.stuck.is_empty()
+            && self.tree.built_ids.len() == self.scroll.stuck.len();
+        if !self.scroll.requests.has_keeps() || (!stuck_matches_nodes && !stuck_matches_built) { return None; }
+        let row = &self.tree.node(j).path;
+        let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
+        let hold = self.scroll.requests.keeps().filter_map(|k| k.hold.as_ref()).find(|h| within(&h.path))?;
+        let mut iter = self.tree.walk_present_from(j);
+        iter.next();
+        let header = iter.find(|&i| self.tree.node(i).path == hold.path)?;
+        let geom = apply_geom(&self.tree, taffy);
+        let hdr_bot = geom.target_tree(&self.tree, header)[3];
+        if to > hdr_bot - geom.target_tree(&self.tree, j)[1] + 0.5 { return None; }
+        let inner_fold_owns_header = std::iter::successors(self.tree.parent_of(header), |&p| self.tree.parent_of(p))
+            .take_while(|&p| p != j)
+            .any(|anc| {
+                let an = self.tree.node(anc);
+                an.glide.is_some()
+                    && an.parent().is_some_and(|stack| {
+                        let sn = self.tree.node(stack);
+                        stack != j
+                            && sn.growth.is_some()
+                            && !sn.instant_changes()
+                            && self.commit.virtuals.get(sn.path.as_str()).is_none_or(|v| v.uses_growth_rows())
+                    })
+                    && {
+                        let at = geom.target_tree(&self.tree, anc);
+                        let anc_to = at[3] - at[1];
+                        anc_to <= hdr_bot - at[1] + 0.5
+                            && self.motion.grows.get(&an.id).is_some_and(|g| anc_to < g.target - 1e-4 && g.h > anc_to + 0.01)
+                    }
+            });
+        if inner_fold_owns_header { return None; }
+        let header_id = self.tree.node(header).id;
+        let was = if stuck_matches_nodes {
+            old.old_slot_by_id(header_id, Some(header)).or_else(|| {
+                (self.tree.built_ids.len() == self.scroll.stuck.len())
+                    .then(|| find_built_id(&self.tree.built_ids, header, header_id))
+                    .flatten()
+            })?
+        } else {
+            find_built_id(&self.tree.built_ids, header, header_id)?
+        };
+        let s = self.scroll.stuck[was][1];
+        (s > 0.5).then(|| (s, hold.path.as_str().to_owned()))
+    }
+
+    fn viewport_spare_tree(&self, geom: types::NodeGeom<'_>, c: usize, stack_h: f32) -> f32 {
+        let Some(s) = std::iter::successors(self.tree.parent_of(c), |&p| self.tree.parent_of(p))
+            .find(|&p| { let pn = self.tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() }) else { return 0.0 };
+        let content_bottom = self.tree
+            .children(s)
+            .filter(|&k| self.tree.is_present(k) && {
+                let kn = self.tree.node(k);
+                kn.in_flow() && !self.is_exiting(kn.id)
+            })
+            .map(|k| {
+                if k == c {
+                    geom.target_tree(&self.tree, c)[1] + stack_h
+                } else if let Some(ext) = self.motion.stack_extent_node(self.tree.node(k)) {
+                    geom.target_tree(&self.tree, k)[1] + ext as f32
+                } else {
+                    geom.target_tree(&self.tree, k)[3]
+                }
+            })
+            .reduce(f32::max)
+            .unwrap_or(geom.target_tree(&self.tree, c)[1] + stack_h);
+        (geom.target_tree(&self.tree, s)[3] - geom.inset(self.tree.node(s))[3].max(0.0) - content_bottom).max(0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ride_from_end_tree(
+        &mut self,
+        taffy: &LayoutEngine,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        c: usize,
+        j: usize,
+        ride: (bool, bool, f32),
+    ) -> f32 {
+        let (giving, lifted, spare) = ride;
+        let Some(s) = std::iter::successors(self.tree.parent_of(c), |&p| self.tree.parent_of(p))
+            .find(|&p| { let pn = self.tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() }) else { return 0.0 };
+        let s_id = self.tree.node(s).id;
+        let pinned = self.scroll.scrolls.get(&s_id).is_some_and(|st| st.pinned());
+        if !pinned && !giving { return 0.0; }
+        let last_in_j = types::topo::rightmost_present_pub(self.tree.slots_slice(), self.tree.topo(), j);
+        let held_above = !giving && !lifted && self.scroll.requests.keeps().any(|k| {
+            k.viewport == self.tree.node(s).path
+                && (find_present_by_path(&self.tree, &k.path).is_some_and(|i| is_preorder_le(&self.tree, i, last_in_j))
+                    || k.virtual_row.as_ref().is_some_and(|(vp, key, _)| {
+                        *vp == self.tree.node(c).path
+                            && self.commit.virtuals.get(vp.as_str()).is_some_and(|v| {
+                                match (v.index_of(key), self.tree.node(j).key.as_deref().and_then(|rk| v.index_of(rk))) {
+                                    (Some(ki), Some(ji)) => ki <= ji,
+                                    _ => false,
+                                }
+                            })
+                    }))
+        });
+        if held_above {
+            if let Some(st) = self.scroll.scrolls.get_mut(&s_id) { st.unpin(); }
+            return 0.0;
+        }
+        let (anchor_keep, raw_row_y) = {
+            let old = self.tree.old_tree_view(old_scratch, undo);
+            let drawn_matches = self.paint.drawn.len() == old.saved_slot_len();
+            let mut cached_view: Option<Option<usize>> = None;
+            let root = self.tree.root_slot().unwrap_or(0);
+            let below_slot = next_present_skip_subtree(&self.tree, root, j);
+            let anchor_keep = if !pinned && drawn_matches
+                && let Some(bs) = below_slot
+                && self.tree.node(bs).path.starts_with(self.tree.node(s).path.as_str())
+                && let Some(i) = old.old_slot_by_id(self.tree.node(bs).id, Some(bs))
+            {
+                let view = old.old_slot_by_id(s_id, Some(s));
+                cached_view = Some(view);
+                view.map(|v| sticky::Keep {
+                    path: self.tree.node(bs).path.clone(),
+                    viewport: self.tree.node(s).path.clone(),
+                    was: sticky::keeps::keep_y_at(&self.paint, self.env.scale, i, v),
+                    virtual_row: None, hold: None, fallbacks: Vec::new(), explicit: false,
+                })
+            } else { None };
+            let raw_row_y = drawn_matches.then(|| {
+                let row = old.old_slot_by_id(self.tree.node(j).id, Some(j))?;
+                let view = cached_view.unwrap_or_else(|| old.old_slot_by_id(s_id, Some(s)))?;
+                let scale = self.paint.drawn_scale_at(view);
+                if scale <= 1e-4 { return None; }
+                let dr = self.spatial_offset_xywh_old(&old, row, self.paint.drawn[row]);
+                let dv = self.spatial_offset_xywh_old(&old, view, self.paint.drawn[view]);
+                Some((dr[1] - dv[1]) / scale)
+            }).flatten();
+            (anchor_keep, raw_row_y)
+        };
+        let Self { tree, scroll, motion, .. } = self;
+        let tree: &types::TreeState = tree;
+        scroll.requests.step(requests::FoldOpens {
+            viewport: &tree.node(s).path,
+            end: 1,
+            index: |path: &str| find_present_by_path(tree, path).map(|i| usize::from(!is_preorder_le(tree, i, last_in_j))),
+        });
+        if let Some(keep) = anchor_keep {
+            scroll.requests.step(requests::Event::Arrive(requests::Request::FoldAnchor(keep)));
+        }
+        let geom = apply_geom(tree, taffy);
+        let shown = raw_row_y.unwrap_or(0.0).max(0.0);
+        let leading_hdr = fold_leading_top_header_tree(tree, geom, j);
+        let hdr_shown = match (raw_row_y, leading_hdr) {
+            (Some(ry), Some((h, inset))) => {
+                (ry + (geom.target_tree(tree, h)[1] - geom.target_tree(tree, j)[1]).max(0.0) - inset).max(shown)
+            }
+            _ => shown,
+        };
+        let j_id = tree.node(j).id;
+        let Some(g) = motion.grows.get_mut(&j_id) else { return 0.0 };
+        let below = (g.target - g.h - g.lift()).max(0.0);
+        let already_lifted = g.lift() > 1.0 / 64.0;
+        let mut desc = tree.walk_present_from(j);
+        desc.next();
+        let nested = desc.any(|k| tree.node(k).growth.is_some())
+            || std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p))
+                .take_while(|&p| p != s)
+                .any(|p| tree.node(p).growth.is_some());
+        let sweep = if already_lifted || nested {
+            f32::INFINITY
+        } else {
+            let st = geom.target_tree(tree, s);
+            hdr_shown.max(((st[3] - st[1]) * 0.55).min(320.0))
+        };
+        let consumed = if already_lifted { 0.0 } else { (g.target - g.h).max(0.0).min(spare) };
+        g.ride_up_within(hdr_shown + below, sweep, spare);
+        let lifts = g.has_lift();
+        motion.mark_growth_active();
+        if lifts && !motion.fold_headers.contains_key(&j_id) && let Some((h, _)) = leading_hdr {
+            motion.insert_fold_header(j_id, tree.node(h).path.to_string());
+        }
+        consumed
+    }
+
+    #[cold] #[inline(never)]
+    pub(super) fn finish_fold_cuts_cold(
+        &mut self,
+        stack: (&Stack, &[NodeId]),
+        taffy: &LayoutEngine,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        c: usize,
+        cuts: (f32, &[(NodeId, f32)], &mut Vec<(usize, bool, bool)>),
+    ) {
         let (stack, order) = stack;
         let (hidden_cut, held_folds, reopened) = cuts;
         let below: f32 = held_folds.iter().map(|&(_, cut)| cut).sum();
-        self.cut_enclosing_shutting_folds(nodes, new_geom, c, hidden_cut + below);
-        if hidden_cut > 0.0 { self.scroll_by_cut(nodes, c, hidden_cut); }
-        if !held_folds.is_empty() { self.give_way(nodes, c, held_folds); }
+        {
+            let Self { tree, motion, scroll, .. } = self;
+            let ng = apply_geom(tree, taffy);
+            cut_enclosing_shutting_folds_tree(tree, motion, ng, c, hidden_cut + below);
+            if hidden_cut > 0.0 { scroll_by_cut_tree(tree, scroll, c, hidden_cut); }
+            if !held_folds.is_empty() { give_way_tree(tree, scroll, motion, c, held_folds); }
+        }
         if !reopened.is_empty() {
             let stack_h = tracks::MotionState::stack_presented_h(stack, order, &self.motion.grows) as f32;
-            let mut remaining_spare = self.viewport_spare(nodes, new_geom, c, stack_h);
+            let mut remaining_spare = self.viewport_spare_tree(apply_geom(&self.tree, taffy), c, stack_h);
             for (j, giving, lifted) in reopened.drain(..) {
-                remaining_spare = (remaining_spare - self.ride_from_end(nodes, new_geom, c, j, (giving, lifted, remaining_spare), old_finder)).max(0.0);
+                remaining_spare = (remaining_spare
+                    - self.ride_from_end_tree(taffy, old_scratch, undo, c, j, (giving, lifted, remaining_spare)))
+                    .max(0.0);
             }
         }
     }
 
     #[cold] #[inline(never)]
-    pub(super) fn collect_live_rows_cold(&self, stack: &mut Stack, nodes: &[Node], rows: &[usize], v: &crate::el::virtual_list::VirtualList, args: (types::NodeGeom<'_>, std::ops::Range<usize>, bool), live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>) {
-        let (new_geom, range, ink) = args;
-        self.join_live_rows(stack, nodes, new_geom, rows, v, &range);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_live_rows_cold(
+        &self,
+        stack: &mut Stack,
+        taffy: &LayoutEngine,
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
+        rows: &[usize],
+        c: usize,
+        args: (std::ops::Range<usize>, bool),
+        live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
+    ) {
+        let Some(v) = self.commit.virtuals.get(self.tree.node(c).path.as_str()) else { return };
+        let (range, ink) = args;
+        let old = self.tree.old_tree_view(old_scratch, undo);
+        let new_geom = apply_geom(&self.tree, taffy);
+        self.join_live_rows(stack, &old, new_geom, rows, v, &range);
         live_by_id.extend(rows.iter().enumerate().filter_map(|(k, &j)| {
-            let id = nodes[j].id;
-            let moves = |&n: &usize| stack.reorder.jump(nodes[n].id) != 0.0;
+            let node = self.tree.node(j);
+            let id = node.id;
+            let moves = |&n: &usize| stack.reorder.jump(self.tree.node(n).id) != 0.0;
             let neighbor_changed = stack.order.iter().position(|&old_id| old_id == id).is_some_and(|ok| {
-                ok.checked_sub(1).and_then(|p| stack.order.get(p)).copied() != k.checked_sub(1).and_then(|p| rows.get(p)).map(|&n| nodes[n].id)
-                    || stack.order.get(ok + 1).copied() != rows.get(k + 1).map(|&n| nodes[n].id)
+                ok.checked_sub(1).and_then(|p| stack.order.get(p)).copied() != k.checked_sub(1).and_then(|p| rows.get(p)).map(|&n| self.tree.node(n).id)
+                    || stack.order.get(ok + 1).copied() != rows.get(k + 1).map(|&n| self.tree.node(n).id)
             });
-            let joins = ink && (rows.get(k.wrapping_sub(1)).is_some_and(moves) || rows.get(k + 1).is_some_and(moves) || neighbor_changed || nodes[j].vis.row_face.is_some());
-            self.live_row(&nodes[j], &stack.reorder, ink, joins, v, &range)
+            let joins = ink && (rows.get(k.wrapping_sub(1)).is_some_and(moves) || rows.get(k + 1).is_some_and(moves) || neighbor_changed || node.vis.row_face.is_some());
+            self.live_row(node, &stack.reorder, ink, joins, v, &range)
         }));
     }
 }

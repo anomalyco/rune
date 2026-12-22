@@ -43,19 +43,12 @@ fn sample_tree(edit: &TextEdit, px: &Pixels) -> El {
 pub(super) fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Vec<Node>, types::NodeTables, LayoutEngine) {
     let mut taffy = LayoutEngine::with_capacity(32);
     taffy.begin_commit();
-    let mut nodes = Vec::new();
-    let mut tables = types::NodeTables::default();
+    let mut tree = types::TreeState::new();
+    let mut delta = types::CommitDelta::default();
+    let mut undo = types::CommitUndo::default();
     let mut path_buf = String::new();
-    let mut old_nodes = Vec::new();
-    let old_index = NodeIndex::default();
     let committed = HashMap::default();
-    let mut path_ids = HashMap::default();
-    let mut next_id = 1u64;
     let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-        old_nodes: &mut old_nodes,
-        old_present_len: 0,
-        old_node_index: &old_index,
-        old_cursor: 0,
         committing: true,
         committed: &committed,
         committed_lists: &committed,
@@ -63,23 +56,34 @@ pub(super) fn run_flatten<E: FlattenEl>(el: E, foreground: Option<Color>) -> (Ve
         parked: None,
         retained: None,
         pending: Vec::new(),
-        reused: Vec::new(),
-        path_ids: &mut path_ids,
-        next_id: &mut next_id,
-        tables: &mut tables,
-        prev_overrides: None,
-        hidden_boxes: &[],
         foreground,
         live_clock: None,
         lands: false,
         missed_virtual_memo: false,
         frozen_texts: None,
         frozen_applied: 0,
+        reused_count: 0,
+        scope_parent: None,
     };
     let at = Place { parent: None, index: 0, motion: crate::tok::motion::DEFAULT, in_row: RowLayout::Free, parent_row: true, parent_sx: None };
-    let _ = flatten_node(el, at, &mut FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale: 2.0, memo_ctx: &mut memo_ctx });
+    let (root_id, _) = flatten_node(
+        el,
+        at,
+        &mut FlattenTarget {
+            path_buf: &mut path_buf,
+            taffy: &mut taffy,
+            tree: &mut tree,
+            delta: &mut delta,
+            undo: &mut undo,
+            scale: 2.0,
+            memo_ctx: &mut memo_ctx,
+        },
+    );
+    let root_slot = root_id.0 as usize;
+    tree.set_root_slot(tree.is_present(root_slot).then_some(root_slot));
     taffy.finish_flatten();
-    (nodes, tables, taffy)
+    let tables = std::mem::take(&mut tree.tables);
+    (tree.into_dense_nodes(), tables, taffy)
 }
 
 pub(super) fn assert_nodes_match(
@@ -856,10 +860,10 @@ fn plain_same_slot_reuse_matches_fresh_commit_and_rejects_mutations() {
     assert_instances_bit_identical(rt.instances(), fresh.instances(), "toggle-2-of-200");
     assert_eq!(rt.a11y_json(), fresh.a11y_json(), "toggle-2-of-200 a11y");
     assert_eq!(rt.tree.live_len(), fresh.tree.live_len());
-    for (i, (a, b)) in rt.tree.iter_nodes().zip(fresh.tree.iter_nodes()).enumerate() {
+    for ((ia, a), (ib, b)) in rt.tree.walk_nodes().zip(fresh.tree.walk_nodes()) {
         assert_eq!(a.path, b.path);
         assert_eq!(rt.node_local_of(a), fresh.node_local_of(b), "local rect mismatch at {}", a.path);
-        assert_eq!(rt.node_target(i).map(f32::to_bits), fresh.node_target(i).map(f32::to_bits), "target mismatch at {}", a.path);
+        assert_eq!(rt.node_target(ia).map(f32::to_bits), fresh.node_target(ib).map(f32::to_bits), "target mismatch at {}", a.path);
     }
 
     // Mutating text, padding, opacity, or key must NOT reuse the mutated cell and must match fresh.

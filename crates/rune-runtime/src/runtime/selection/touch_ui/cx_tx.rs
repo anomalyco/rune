@@ -355,6 +355,7 @@ impl RuntimeCore {
         v_end: Option<&VirtualEnd>,
     ) -> Option<(Option<usize>, TreeOrder)> {
         let find_path = |p: &str| nodes.map_or_else(|| self.find_path_in_tree(p), |ns| find_node_at_path(&self.tree, ns, p));
+        let rank_of = |s: usize| if nodes.is_some() { s } else { self.tree_order_rank(s) };
         let build_ord = |start: usize, a: OrderStep, b: Option<OrderStep>| match nodes {
             None => self.build_tree_order_in_tree(start, a, b),
             Some(ns) => self.build_tree_order_in(ns, start, a, b),
@@ -365,7 +366,7 @@ impl RuntimeCore {
             let row_idx = v.index_of(&end.row_key)?;
             let full = end.full_path();
             if let Some(i) = find_path(&full) {
-                return Some((Some(i), build_ord(i, OrderStep::node(i), None)));
+                return Some((Some(i), build_ord(i, OrderStep::node(rank_of(i)), None)));
             }
             let list_node = find_path(&end.list_path)?;
             let order_in_row = v
@@ -377,13 +378,13 @@ impl RuntimeCore {
                 .map_or(0, |t| t.order_in_row);
             let ord = build_ord(
                 list_node,
-                OrderStep::virtual_row(list_node, row_idx),
+                OrderStep::virtual_row(rank_of(list_node), row_idx),
                 Some(OrderStep::offscreen_leaf(order_in_row)),
             );
             return Some((None, ord));
         }
         if let Some(i) = find_path(path) {
-            return Some((Some(i), build_ord(i, OrderStep::node(i), None)));
+            return Some((Some(i), build_ord(i, OrderStep::node(rank_of(i)), None)));
         }
         for (list_path, v) in &self.commit.virtuals {
             if let Some(t) = v.selection.pins.texts().iter().find(|t| t.path == path) {
@@ -391,7 +392,7 @@ impl RuntimeCore {
                 let row_idx = v.index_of(&t.row_key).unwrap_or(t.row_index);
                 let ord = build_ord(
                     list_node,
-                    OrderStep::virtual_row(list_node, row_idx),
+                    OrderStep::virtual_row(rank_of(list_node), row_idx),
                     Some(OrderStep::offscreen_leaf(t.order_in_row)),
                 );
                 return Some((None, ord));

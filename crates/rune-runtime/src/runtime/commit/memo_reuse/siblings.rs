@@ -18,6 +18,16 @@ use super::*;
     Sibling(SiblingSpanKey),
 }
 
+/// Cached sparse-slot descriptor for one contiguous eligible sibling range inside a memo.
+#[doc(hidden)] pub struct FlattenedSiblingSpan {
+    #[doc(hidden)] pub roots: rune_core::SmallVec<types::NodeSlot, 4>,
+    #[doc(hidden)] pub node_count: usize,
+    #[doc(hidden)] pub root_ids: rune_core::SmallVec<u64, 4>,
+    #[doc(hidden)] pub inherited: InheritedFlatten,
+    #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
+    #[doc(hidden)] pub flags: u8,
+}
+
 /// Outcome of attempting to reuse or warm-splice a retained-sibling range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[doc(hidden)] pub enum SiblingReuse {
@@ -26,33 +36,36 @@ use super::*;
     Parked,
 }
 
-/// Attempts to reuse the committed flattened nodes for one contiguous same-path sibling range
-/// `children_slice` (`first_child_idx..first_child_idx + children_slice.len()`) under `parent`.
+/// Attempts to reuse the committed flattened nodes in place for one contiguous same-path sibling
+/// range `children_slice` (`first_child_idx..first_child_idx + children_slice.len()`) under
+/// `parent`.
 ///
-/// Validates bounds, node ids, inherited flatten state, Taffy slot reuse, pixel aspect ratios,
-/// exact preorder structure, and every direct child's key and path before mutating `nodes`,
-/// `taffy`, or `ctx`. Emits one single-root [`ReusedSpan`] per direct child so downstream `apply`,
-/// `scan_new_tree`, `clean_apply_spans`, and unkeyed-shift invariants stay identical to full memo
-/// reuse.
+/// Validates root liveness, node ids, inherited flatten state, Taffy slot reuse, pixel aspect
+/// ratios, shared prior parent, total node count, and every direct child's key and path before
+/// mutating `taffy`, `tree`, or `ctx`. Pushes each reused direct root onto `taffy`'s current
+/// child list; callers read the root slots from `ctx.committed_siblings` (on `Live`) or
+/// `ctx.parked` (on `Parked`) to pass to `TreeState::replace_children`.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn try_reuse_sibling_range(
     key: SiblingSpanKey,
     children_slice: &[El],
     first_child_idx: usize,
-    parent: usize,
+    parent: types::NodeSlot,
     parent_path: &str,
     inherited: InheritedFlatten,
     hover_within: Option<(Anim, Anim)>,
     allow_live: bool,
     taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
+    tree: &mut types::TreeState,
+    delta: &mut types::CommitDelta,
+    undo: &mut types::CommitUndo,
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> SiblingReuse {
-    if children_slice.is_empty() {
+    if children_slice.is_empty() || !ctx.committing {
         return SiblingReuse::Miss;
     }
     let committed_siblings = allow_live.then_some(ctx.committed_siblings).flatten();
-    let Some(flat) = committed_siblings.and_then(|m| m.get(&key)) else {
+    let Some(span) = committed_siblings.and_then(|m| m.get(&key)) else {
         return if super::parked::try_splice_parked_sibling_range(
             key,
             children_slice,
@@ -62,7 +75,9 @@ use super::*;
             inherited,
             hover_within,
             taffy,
-            nodes,
+            tree,
+            delta,
+            undo,
             ctx,
         ) {
             SiblingReuse::Parked
@@ -70,205 +85,105 @@ use super::*;
             SiblingReuse::Miss
         };
     };
-    let Some(end) = flat.start.checked_add(flat.len) else {
-        return SiblingReuse::Miss;
-    };
-    if flat.len == 0 || end > ctx.old_present_len || end > ctx.old_nodes.len() {
-        return SiblingReuse::Miss;
-    }
-    if flat.inherited != inherited || flat.hover_within != hover_within {
-        return SiblingReuse::Miss;
-    }
-    let old_slice = &ctx.old_nodes[flat.start..end];
-    if old_slice[0].is_moved_stub()
-        || old_slice[0].path.is_empty()
-        || old_slice[0].id != flat.root_id
-        || old_slice[flat.len - 1].id != flat.last_id
+    if span.node_count == 0
+        || span.roots.len() != children_slice.len()
+        || span.roots.len() != span.root_ids.len()
+        || span.inherited != inherited
+        || span.hover_within != hover_within
     {
         return SiblingReuse::Miss;
     }
-    let Some(old_parent) = old_slice[0].parent() else {
-        return SiblingReuse::Miss;
-    };
-    if old_parent >= flat.start {
-        return SiblingReuse::Miss;
-    }
-    let mut found_roots = 0usize;
-    for (k, old) in old_slice.iter().enumerate() {
-        if old.is_moved_stub()
-            || old.path.is_empty()
-            || old.is_secure()
-            || old.input.is_some()
-            || old.has_table_overflow()
-            || !taffy.can_reuse(old.id.0, old.taffy)
+
+    let mut old_parent: Option<types::NodeSlot> = None;
+    let mut visited = 0usize;
+    let mut to_mutate: rune_core::SmallVec<(types::NodeSlot, bool, bool), 4> =
+        rune_core::SmallVec::new();
+
+    for (ri, (&root, &root_id)) in span.roots.iter().zip(span.root_ids.iter()).enumerate() {
+        if ctx.scope_parent == Some(root)
+            || !tree.is_present(root)
+            || (ri > 0 && span.roots[..ri].contains(&root))
         {
             return SiblingReuse::Miss;
         }
-        if !old.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
-            old.vis
-                .pixels
-                .as_ref()
-                .is_some_and(|p| super::super::flatten::pixel_ratio(p) == r)
-        }) {
+        let rnode = tree.node(root);
+        let Some(rp) = rnode.parent() else {
+            return SiblingReuse::Miss;
+        };
+        if let Some(op) = old_parent {
+            if op != rp {
+                return SiblingReuse::Miss;
+            }
+        } else {
+            old_parent = Some(rp);
+        }
+        if rnode.id.0 != root_id {
             return SiblingReuse::Miss;
         }
-        match old.parent() {
-            Some(p) if p == old_parent => {
-                let Some(child_el) = children_slice.get(found_roots) else {
-                    return SiblingReuse::Miss;
-                };
-                if child_el.key.as_deref() != old.key.as_deref()
-                    || !super::path_matches(
-                        old.path.as_str(),
-                        parent_path,
-                        child_el.key.as_deref(),
-                        first_child_idx + found_roots,
-                    )
-                {
-                    return SiblingReuse::Miss;
-                }
-                found_roots += 1;
+        let child_el = &children_slice[ri];
+        if child_el.key.as_deref() != rnode.key.as_deref()
+            || !super::path_matches(
+                rnode.path.as_str(),
+                parent_path,
+                child_el.key.as_deref(),
+                first_child_idx + ri,
+            )
+        {
+            return SiblingReuse::Miss;
+        }
+        let root_vm = child_el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
+        for s in tree.walk_present_from(root) {
+            visited += 1;
+            if visited > span.node_count || !tree.is_present(s) {
+                return SiblingReuse::Miss;
             }
-            Some(p) if p >= flat.start && p < flat.start + k => {}
-            _ => return SiblingReuse::Miss,
+            let old = tree.node(s);
+            let sid = SlotId(s as u32);
+            if old.path.is_empty()
+                || old.taffy != sid
+                || old.is_secure()
+                || old.input.is_some()
+                || old.has_table_overflow()
+                || taffy.is_slot_exiting(sid)
+                || !taffy.can_reuse(old.id.0, sid)
+            {
+                return SiblingReuse::Miss;
+            }
+            if !old.cold.get().and_then(|c| c.pixel_aspect).is_none_or(|r| {
+                old.vis
+                    .pixels
+                    .as_ref()
+                    .is_some_and(|p| super::super::flatten::pixel_ratio(p) == r)
+            }) {
+                return SiblingReuse::Miss;
+            }
+            let want_vm = s == root && root_vm;
+            let state_changed = old.virtual_mount() != want_vm;
+            if state_changed || old.rebuilt() || old.repainted() {
+                to_mutate.push((s, want_vm, state_changed));
+            }
         }
     }
-    if found_roots != children_slice.len() {
+    if visited != span.node_count {
         return SiblingReuse::Miss;
     }
 
-    let new_start = nodes.len();
-    let can_move = ctx.committing;
-    let mut cur_child = 0usize;
-    let mut cur_span_new = new_start;
-    let mut cur_span_old = flat.start;
-    for k in 0..flat.len {
-        let new_idx = new_start + k;
-        let old_idx = flat.start + k;
-        let old_p = ctx.old_nodes[old_idx].parent();
-        let is_root = old_p == Some(old_parent);
-        if is_root && k > 0 {
-            ctx.reused.push(ReusedSpan {
-                new_start: cur_span_new,
-                old_start: cur_span_old,
-                len: new_idx - cur_span_new,
-                same_path: true,
-                moved: can_move,
-            });
-            cur_span_new = new_idx;
-            cur_span_old = old_idx;
+    for &root in &span.roots {
+        taffy.push_child(SlotId(root as u32));
+        for s in tree.walk_present_from(root) {
+            taffy.reuse_slot(SlotId(s as u32), s as u32);
         }
-        let child_el = if is_root {
-            let el = &children_slice[cur_child];
-            cur_child += 1;
-            el
-        } else {
-            &children_slice[cur_child - 1]
-        };
-        let slot_taffy = ctx.old_nodes[old_idx].taffy;
-        if is_root {
-            taffy.push_child(slot_taffy);
-        }
-        taffy.reuse_slot(slot_taffy, new_idx as u32);
-        let n = if can_move {
-            let mut n = Node::take_moved(&mut ctx.old_nodes[old_idx]);
-            n.set_scale_track(false);
-            n.set_group_fade(false);
-            n.set_virtual_mount(is_root && child_el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT));
-            n.set_parent(if is_root {
-                Some(parent)
-            } else {
-                old_p.map(|p| new_start + (p - flat.start))
-            });
-            n.geom_flags = types::NodeGeomFlags::ZERO;
-            n
-        } else {
-            let old = &ctx.old_nodes[old_idx];
-            super::clone_reused_node(
-                old,
-                usize::from(!is_root),
-                new_start,
-                flat.start,
-                Some(parent),
-                child_el,
-                old.id,
-                None,
-            )
-        };
-        nodes.push(n);
     }
-    ctx.reused.push(ReusedSpan {
-        new_start: cur_span_new,
-        old_start: cur_span_old,
-        len: (new_start + flat.len) - cur_span_new,
-        same_path: true,
-        moved: can_move,
-    });
-    ctx.old_cursor = end;
+    for (s, want_vm, push_delta) in to_mutate.iter().copied() {
+        tree.record_commit_flags(s, undo, push_delta.then_some(&mut *delta));
+        let n = tree.node_mut(s);
+        if push_delta {
+            n.set_virtual_mount(want_vm);
+        }
+        n.clear_commit_marks();
+    }
+    ctx.reused_count += span.node_count;
     SiblingReuse::Live
-}
-
-/// Rebases `flattened_siblings` across `reused` (sorted, non-zero, pairwise-disjoint by
-/// `old_start`). A sibling range may span multiple adjacent direct-child `ReusedSpan`s (after
-/// sibling reuse, isolated retained splicing, or virtual remount), so it survives whenever
-/// contiguous `same_path` spans cover the entire range with one uniform index delta.
-#[doc(hidden)] pub fn rebase_flattened_siblings(
-    map: &mut crate::runtime::HashMap<SiblingSpanKey, FlattenedMemo>,
-    reused: &[ReusedSpan],
-) {
-    if map.is_empty() {
-        return;
-    }
-    map.retain(|_, flat| {
-        let Some(flat_end) = flat.start.checked_add(flat.len) else {
-            return false;
-        };
-        let idx = reused.partition_point(|s| s.old_start <= flat.start);
-        if idx == 0 {
-            return false;
-        }
-        let first = &reused[idx - 1];
-        if !first.same_path || flat.start >= first.old_start + first.len {
-            return false;
-        }
-        let new_start = first.new_start + (flat.start - first.old_start);
-        let mut cur_old_end = first.old_start + first.len;
-        let mut cur_new_end = first.new_start + first.len;
-        let mut next_idx = idx;
-        while cur_old_end < flat_end {
-            let Some(next) = reused.get(next_idx) else {
-                return false;
-            };
-            if !next.same_path || next.old_start != cur_old_end || next.new_start != cur_new_end {
-                return false;
-            }
-            cur_old_end = next.old_start + next.len;
-            cur_new_end = next.new_start + next.len;
-            next_idx += 1;
-        }
-        flat.start = new_start;
-        true
-    });
-}
-
-/// Rebases `flattened_siblings` after `prune_exited` compacts `nodes`.
-#[doc(hidden)] pub fn on_prune_siblings(
-    map: &mut crate::runtime::HashMap<SiblingSpanKey, FlattenedMemo>,
-    remap: &[Option<usize>],
-) {
-    map.retain(|_, flat| {
-        let Some(new_start) = remap.get(flat.start).copied().flatten() else {
-            return false;
-        };
-        let Some(new_last) = remap.get(flat.start + flat.len - 1).copied().flatten() else {
-            return false;
-        };
-        if new_last + 1 != new_start + flat.len {
-            return false;
-        }
-        flat.start = new_start;
-        true
-    });
 }
 
 #[inline]

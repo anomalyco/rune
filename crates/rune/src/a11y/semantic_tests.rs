@@ -108,8 +108,7 @@ fn focus_no_commit<S: 'static>(rt: &mut Runtime<S>, key: &str, keyboard: bool) {
     let path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path

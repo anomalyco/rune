@@ -1,6 +1,6 @@
-//! Regression tests verifying that isolated `RetainedRegion` splices coalesce contiguous runs of
-//! plain, in-flow, keyed leaf siblings into a single `ReusedSpan` while preserving the 256-sibling
-//! bounds-check threshold, barrier boundaries, unsupported parents, and bit-exact parity.
+//! Regression tests verifying that unified in-place `RetainedRegion` splices preserve exterior
+//! sibling `SlotId`s, the 256-sibling bounds-check threshold, barrier boundaries, unsupported
+//! parents, and bit-exact parity.
 
 #![forbid(unsafe_code)]
 
@@ -85,19 +85,23 @@ fn assert_tree_parity<S: 'static>(
         b.tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (i, (na, nb)) in a.tree.iter_nodes().zip(b.tree.iter_nodes()).enumerate() {
+    for (i, ((sa, na), (sb, nb))) in a.tree.walk_nodes().zip(b.tree.walk_nodes()).enumerate() {
         assert_eq!(na.path.as_str(), nb.path.as_str(), "{label}: path at {i}");
         assert_eq!(na.key.as_deref(), nb.key.as_deref(), "{label}: key at {i}");
-        assert_eq!(na.parent(), nb.parent(), "{label}: parent at {i}");
         assert_eq!(
-            { let l = a.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
-            { let l = b.node_local(i); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            na.parent().and_then(|p| a.tree.get_node(p)).map(|n| n.path.as_str()),
+            nb.parent().and_then(|p| b.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{label}: parent at {i}",
+        );
+        assert_eq!(
+            { let l = a.node_local(sa); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
+            { let l = b.node_local(sb); [l.x.to_bits(), l.y.to_bits(), l.w.to_bits(), l.h.to_bits()] },
             "{label}: local rect mismatch at {i} ({:?})",
             na.path.as_str(),
         );
         assert_eq!(
-            a.node_target(i).map(f32::to_bits),
-            b.node_target(i).map(f32::to_bits),
+            a.node_target(sa).map(f32::to_bits),
+            b.node_target(sb).map(f32::to_bits),
             "{label}: target rect mismatch at {i} ({:?})",
             na.path.as_str(),
         );
@@ -155,6 +159,7 @@ fn retained_splice_coalesces_ten_thousand_keyed_siblings_to_constant_spans() {
         };
         let (mut rt_iso, views_iso) = make();
         let (mut rt_full, _) = make();
+        let ptr_before = rt_iso.core().tree.storage_ptr();
 
         for step in 1u64..=2 {
             rt_iso.update_retained(|s, tx| {
@@ -185,14 +190,11 @@ fn retained_splice_coalesces_ten_thousand_keyed_siblings_to_constant_spans() {
                 0,
                 "count={count} step={step}"
             );
-            // Same-size in-place retained splice emits `[0..start)` and `[end..old_len)`.
             assert_eq!(
-                rt_iso.core().commit.memo_reuse.last_reused_spans,
-                2,
-                "count={count} step={step}: expected 2 reused spans (O(1)), not O(count)"
+                rt_iso.core().tree.storage_ptr(),
+                ptr_before,
+                "count={count} step={step}: in-place splice must keep tree storage intact",
             );
-            // In-place retained splice keeps nodes in place without copying via `memo_reuse`.
-            assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 0, "count={count} step={step}");
             assert_eq!(
                 rt_iso.core().paint.keep.or_init().check_mismatches,
                 0,
@@ -258,6 +260,9 @@ fn retained_splice_coalesces_around_middle_region_and_shifted_indices() {
     };
     let mut rt_iso = make();
     let mut rt_full = make();
+    let pre0 = rt_iso.core().tree.find_slot(|n| n.key.as_deref() == Some("pre-0")).unwrap();
+    let post0 = rt_iso.core().tree.find_slot(|n| n.key.as_deref() == Some("post-0")).unwrap();
+    let post_last = rt_iso.core().tree.find_slot(|n| n.key.as_deref() == Some("post-299")).unwrap();
 
     for (step, expanded) in [(1u64, true), (2, false)] {
         rt_iso.update_retained(|s, tx| {
@@ -274,9 +279,9 @@ fn retained_splice_coalesces_around_middle_region_and_shifted_indices() {
 
         assert_eq!(rt_iso.retained_stats().splices, step);
         assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-        // Root (1) + pre run (1) + host (1) + post run (1).
-        assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_spans, 4);
-        assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 502);
+        assert_eq!(rt_iso.core().tree.find_slot(|n| n.key.as_deref() == Some("pre-0")), Some(pre0));
+        assert_eq!(rt_iso.core().tree.find_slot(|n| n.key.as_deref() == Some("post-0")), Some(post0));
+        assert_eq!(rt_iso.core().tree.find_slot(|n| n.key.as_deref() == Some("post-299")), Some(post_last));
         assert_eq!(rt_iso.core().paint.keep.or_init().check_mismatches, 0);
         assert_tree_parity(&rt_iso, &rt_full, true, &format!("expanded={expanded}"));
     }
@@ -347,14 +352,7 @@ fn retained_splice_preserves_256_sibling_bounds_threshold() {
                 0,
                 "{label}: unexpected fallback"
             );
-            // Same-size retained splices (both definite and optimistic auto-height, #10197/#10213)
-            // take the in-place path (2 spans around the spliced range).
-            assert_eq!(
-                rt.core().commit.memo_reuse.last_reused_spans,
-                2,
-                "{label}: expected 2 coalesced spans"
-            );
-            assert_eq!(rt.core().commit.memo_reuse.last_reused_nodes, 0, "{label}");
+            assert!(rt.core().tree.topo_is_synced(), "{label}: topo synced after splice");
         } else {
             assert_eq!(rt.retained_stats().splices, 0, "{label}: expected fallback");
             assert_eq!(
@@ -441,14 +439,14 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
             .children((1..4).map(|i| el().size(1.0, 1.0).key(format!("b-{i}"))))
     }
 
-    for (label, barrier, extra_nodes) in [
-        ("unkeyed", Barrier::Unkeyed, 1usize),
-        ("handler", Barrier::Handler, 1),
-        ("growth-leaf", Barrier::GrowthLeaf, 1),
-        ("nested", Barrier::Nested, 2),
-        ("absolute", Barrier::Absolute, 1),
-        ("text", Barrier::Text, 1),
-        ("cold-visual", Barrier::ColdVisual, 1),
+    for (label, barrier) in [
+        ("unkeyed", Barrier::Unkeyed),
+        ("handler", Barrier::Handler),
+        ("growth-leaf", Barrier::GrowthLeaf),
+        ("nested", Barrier::Nested),
+        ("absolute", Barrier::Absolute),
+        ("text", Barrier::Text),
+        ("cold-visual", Barrier::ColdVisual),
     ] {
         let make = || {
             let mut rt = Runtime::new(
@@ -496,17 +494,7 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
 
         assert_eq!(rt_iso.retained_stats().splices, 1, "{label}");
         assert_eq!(rt_iso.retained_stats().fallbacks, 0, "{label}");
-        // Root (1) + host (1) + prefix run (1) + barrier (1) + suffix run (1).
-        assert_eq!(
-            rt_iso.core().commit.memo_reuse.last_reused_spans,
-            5,
-            "{label}: barrier must split the coalesced sibling span"
-        );
-        assert_eq!(
-            rt_iso.core().commit.memo_reuse.last_reused_nodes,
-            10 + extra_nodes,
-            "{label}"
-        );
+        assert!(rt_iso.core().tree.topo_is_synced(), "{label}: topo synced after barrier splice");
         assert_eq!(rt_iso.state.clicks, 0, "{label}");
         assert_eq!(
             rt_iso.core().paint.keep.or_init().check_mismatches,
@@ -559,9 +547,9 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
                 .children(others),
         }
     }
-    for (label, mode, expected_spans) in [
-        ("growth-parent", ParentMode::Growth, 13usize),
-        ("rtl-parent", ParentMode::Rtl, 12),
+    for (label, mode) in [
+        ("growth-parent", ParentMode::Growth),
+        ("rtl-parent", ParentMode::Rtl),
     ] {
         let mut rt = Runtime::new(
             ParentState {
@@ -582,11 +570,7 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
         rt.frame(DT);
         assert_eq!(rt.retained_stats().splices, 1, "{label}");
         assert_eq!(rt.retained_stats().fallbacks, 0, "{label}");
-        assert_eq!(
-            rt.core().commit.memo_reuse.last_reused_spans,
-            expected_spans,
-            "{label}: unsupported parent must not coalesce keyed siblings"
-        );
+        assert!(rt.core().tree.topo_is_synced(), "{label}: topo synced after parent splice");
     }
 
     // Dirty spine ancestor between two runs splits coalescing cleanly.
@@ -653,9 +637,7 @@ fn retained_splice_coalescing_stops_at_barriers_and_unsupported_parents() {
     rt_full.frame(DT);
     assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    // Root (1) + host-a (1) + a run (1) + mid-spine (1) + host-b (1) + b run (1).
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_spans, 6);
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 12);
+    assert!(rt_iso.core().tree.topo_is_synced());
     assert_eq!(rt_iso.core().paint.keep.or_init().check_mismatches, 0);
     assert_tree_parity(&rt_iso, &rt_full, true, "dual-spine-barrier");
 }
@@ -729,9 +711,7 @@ fn retained_splice_coalesces_after_sibling_key_change_without_barrier() {
 
     assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    // Same-size in-place retained splice emits `[0..start)` and `[end..old_len)`.
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_spans, 2);
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_reused_nodes, 0);
+    assert!(rt_iso.core().tree.topo_is_synced());
     assert_eq!(rt_iso.core().paint.keep.or_init().check_mismatches, 0);
     assert_tree_parity(&rt_iso, &rt_full, true, "renamed-keyed-sibling");
 }

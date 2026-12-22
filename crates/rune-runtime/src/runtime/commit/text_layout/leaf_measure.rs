@@ -60,26 +60,31 @@ use super::*;
 }
 
 /// Like [`compute_layout_with_trailing_mut`], also storing freshly measured `Alignment::Start`
-/// single-line layouts onto newly flattened nodes outside `reused` spans so `solve_inner` skips
-/// redundant `TextSystem` lookups without clobbering reused nodes' prior `text_epoch` or elision,
-/// and recording `reused` leaves whose `ParagraphLayout` changed during measurement.
+/// single-line layouts onto slots marked in `delta` (`inserted ∪ updated ∪ unparked`) so
+/// `solve_inner` skips redundant `TextSystem` lookups without clobbering reused nodes' prior
+/// `text_epoch` or elision, and recording reused leaves whose `ParagraphLayout` changed during
+/// measurement. A slot is treated as reused iff it is not marked in `delta`.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], reused: &[memo_reuse::ReusedSpan], departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs, has_secure: bool) {
-    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(reused), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure, None, &mut scratch);
+#[doc(hidden)] pub fn compute_layout_with_trailing_for_solve(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, nodes: &mut [Node], tables: &types::NodeTables, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], delta: &types::CommitDelta, departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides, para_changed: &mut ChangedParagraphs, has_secure: bool) {
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, root, room, false, NodesRef::Mut(nodes, None, Some(delta), Some(departing_glides), Some(para_changed)), tables, text, scale, trailing_sizes, false, has_secure, None, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_mut`], recording each released leaf's prior layout identity
 /// and elision into `released` (only for stale or width-moved wrapped leaves) for in-place reflow.
+/// When `root_slot` is `Some(r)`, walking `topo` from `r` only visits live present nodes, so
+/// callers may pass `alive = &[]`.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
-    let mut scratch = scratch::take_measure_scratch(); compute_layout_with_trailing_live_scratch(taffy, root, room, subtree, nodes, tables, overrides, range, None, text, scale, trailing_sizes, released, &mut scratch);
+#[doc(hidden)] pub fn compute_layout_with_trailing_live(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, topo: &[types::SlotTopo], alive: &[u64], root_slot: Option<usize>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap) {
+    let mut scratch = scratch::take_measure_scratch(); compute_layout_with_trailing_live_scratch(taffy, root, room, subtree, nodes, tables, overrides, topo, alive, root_slot, None, text, scale, trailing_sizes, released, &mut scratch);
 }
 
 /// Like [`compute_layout_with_trailing_live`], reusing caller-pooled `scratch` and optionally
-/// iterating pre-indexed ascending `text_nodes` when capturing wrapped-text `prev_widths`.
+/// iterating pre-indexed `text_nodes` when capturing wrapped-text `prev_widths`. When `text_nodes`
+/// is `None` and `root_slot` is `Some(r)`, `topo` is walked stacklessly from `r` (so `alive` may
+/// be `&[]`); otherwise callers should pass a non-empty `alive` bitset.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn compute_layout_with_trailing_live_scratch(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, range: std::ops::Range<usize>, text_nodes: Option<&[usize]>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap, scratch: &mut MeasureScratch) {
-    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, range, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true, text_nodes, scratch);
+#[doc(hidden)] pub fn compute_layout_with_trailing_live_scratch(taffy: &mut LayoutEngine, root: SlotId, room: Size<AvailableSpace>, subtree: bool, nodes: &mut [Node], tables: &types::NodeTables, overrides: &HashMap<NodeId, MRect>, topo: &[types::SlotTopo], alive: &[u64], root_slot: Option<usize>, text_nodes: Option<&[usize]>, text: &mut TextSystem, scale: f32, trailing_sizes: &[(usize, [f32; 2])], released: &mut ReleasedTextMap, scratch: &mut MeasureScratch) {
+    compute_layout_inner(taffy, root, room, subtree, NodesRef::Mut(nodes, Some((released, topo, alive, root_slot, overrides)), None, None, None), tables, text, scale, trailing_sizes, false, true, text_nodes, scratch);
 }
 
 /// Like [`compute_layout_with_trailing`], rooted at an interior definite-sized ancestor
@@ -89,21 +94,14 @@ use super::*;
     let mut scratch = scratch::take_measure_scratch(); compute_layout_inner(taffy, subroot, room, true, NodesRef::Shared(nodes), tables, text, scale, trailing_sizes, false, true, None, &mut scratch);
 }
 
-#[inline]
-fn is_in_reused(reused: &[memo_reuse::ReusedSpan], i: usize) -> bool {
-    if reused.is_empty() {
-        return false;
-    }
-    let idx = reused.partition_point(|s| s.new_start + s.len <= i);
-    reused.get(idx).is_some_and(|s| i >= s.new_start && i < s.new_start + s.len)
-}
+type LivePrev<'a> = (&'a mut ReleasedTextMap, &'a [types::SlotTopo], &'a [u64], Option<usize>, &'a HashMap<NodeId, MRect>);
 
 enum NodesRef<'a> {
     Shared(&'a [Node]),
     Mut(
         &'a mut [Node],
-        Option<(&'a mut ReleasedTextMap, std::ops::Range<usize>, &'a HashMap<NodeId, MRect>)>,
-        Option<&'a [memo_reuse::ReusedSpan]>,
+        Option<LivePrev<'a>>,
+        Option<&'a types::CommitDelta>,
         Option<&'a mut crate::runtime::motion::tracks::DepartingGlides>,
         Option<&'a mut ChangedParagraphs>,
     ),
@@ -118,12 +116,12 @@ impl NodesRef<'_> {
         }
     }
 
-    /// Only newly flattened nodes outside `reused` spans may cache a fresh Taffy measurement onto
-    /// `nodes[i]`: reused/relayout nodes keep their original `text_epoch` and dropped-elision
-    /// state untouched so `solve_inner` always performs elision and paint-epoch invalidation.
+    /// Only dirty slots in `delta` (`inserted ∪ updated ∪ unparked`) may cache a fresh Taffy
+    /// measurement onto `nodes[i]`: reused/relayout nodes keep their original `text_epoch` and
+    /// dropped-elision state untouched so `solve_inner` always performs elision and paint-epoch invalidation.
     #[inline]
-    fn can_store_single_line(&self, i: usize) -> bool {
-        matches!(self, Self::Mut(_, None, Some(reused), _, _) if !is_in_reused(reused, i))
+    fn can_store_single_line(&self, i: usize, dirty_words: &[u64]) -> bool {
+        matches!(self, Self::Mut(_, None, Some(_), _, _)) && scratch::is_dirty_slot(dirty_words, i)
     }
 
     #[inline]
@@ -155,17 +153,18 @@ impl NodesRef<'_> {
     }
 
     #[inline]
-    fn restore_input_layout(&mut self, i: usize, layout: TextLayout, prev_para: Option<(std::num::NonZeroU64, bool)>) {
-        if let Self::Mut(nodes, released, reused, _, para_changed) = self {
+    fn restore_input_layout(&mut self, i: usize, layout: TextLayout, prev_para: Option<(std::num::NonZeroU64, bool)>, dirty_words: &[u64]) {
+        if let Self::Mut(nodes, released, delta, _, para_changed) = self {
             let changed = prev_para.is_some_and(|(old_id, _)| {
                 !matches!(&layout, TextLayout::Paragraphs(p) if p.id() == old_id)
             });
             if changed {
-                if let Some((released, _, _)) = released.as_mut() {
+                if let Some((released, ..)) = released.as_mut() {
                     released.entry(i).or_insert((None, None));
                 }
                 if let Some(para_changed) = para_changed.as_deref_mut()
-                    && reused.is_some_and(|r| is_in_reused(r, i))
+                    && delta.is_some()
+                    && !scratch::is_dirty_slot(dirty_words, i)
                 {
                     para_changed.push((i, prev_para.and_then(|(id, waiting)| (!waiting).then_some(id))));
                 }
@@ -202,7 +201,7 @@ impl NodesRef<'_> {
         {
             return false;
         }
-        if let Some((released, _, _)) = released.as_mut() {
+        if let Some((released, ..)) = released.as_mut() {
             let stale = n.text_epoch() != text.text_epoch();
             let prev_cw = prev_widths.binary_search_by_key(&i, |&(k, _)| k).map_or(0.0, |p| prev_widths[p].1);
             let width_moved = wrap && match avail_w {
@@ -244,11 +243,14 @@ fn compute_layout_inner(
 ) {
     text.forget_diff();
     scratch.clear();
-    if let NodesRef::Mut(ref ns, Some((_, ref range, overrides)), ..) = nodes {
-        scratch.fill_prev_widths(taffy, ns, overrides, range, text_nodes);
+    if let NodesRef::Mut(ref ns, Some((_, topo, alive, root_slot, overrides)), ..) = nodes {
+        scratch.fill_prev_widths(taffy, ns, topo, alive, root_slot, overrides, text_nodes);
     }
-    let MeasureScratch { min_content: min_content_cache, min_content_width: min_content_width_cache, wrapped_size, prev_widths, dropped_in_measure } = scratch;
-    let prev_widths = prev_widths.as_slice();
+    if let NodesRef::Mut(ref ns, None, Some(delta), ..) = nodes {
+        scratch.fill_dirty_slots(delta, ns.len());
+    }
+    let MeasureScratch { min_content: min_content_cache, min_content_width: min_content_width_cache, wrapped_size, prev_widths, dropped_in_measure, dirty_words, dirty_touched: _ } = scratch;
+    let (prev_widths, dirty_words) = (prev_widths.as_slice(), dirty_words.as_slice());
     let measure = |inputs: LayoutInput, ctx: Option<usize>, style: &CompactStyle| {
         let Some(i) = ctx else { return rune_layout::compute_leaf_layout(inputs, style, |_, _| Size::ZERO); };
         let want_baseline = inputs.run_mode == RunMode::PerformLayout;
@@ -268,7 +270,7 @@ fn compute_layout_inner(
             if nodes.drop_kept_for_measure(i, avail.width, prev_widths, text, scale, has_secure) {
                 dropped_in_measure.insert(i);
             }
-            let can_store = nodes.can_store_single_line(i) && (dropped_in_measure.is_empty() || !dropped_in_measure.contains(&i));
+            let can_store = nodes.can_store_single_line(i, dirty_words) && (dropped_in_measure.is_empty() || !dropped_in_measure.contains(&i));
             let mut taken_input_prev = (!mask_unmasked_secure).then(|| nodes.take_matching_paragraphs(i, avail.width, scale, has_secure)).flatten();
             let taken_input_id = match taken_input_prev.as_ref() {
                 Some(TextLayout::Paragraphs(p)) => Some((p.id(), p.waiting())),
@@ -610,7 +612,7 @@ fn compute_layout_inner(
             (Size { width: known.width.unwrap_or(lw), height: known.height.unwrap_or(lh) }, store_laid, restore_input)
             };
             if let Some(laid) = restore_input_laid {
-                nodes.restore_input_layout(i, laid, taken_input_id);
+                nodes.restore_input_layout(i, laid, taken_input_id, dirty_words);
             } else if let Some((laid, ep)) = store_laid {
                 nodes.store_single_line_layout(i, laid, ep);
             }
@@ -919,7 +921,7 @@ mod tests {
         assert_eq!(take_lay_out_text_calls(), 0, "matching wrapped PerformLayout Single must skip lay_out_text");
         assert_eq!(rt.core().text.cached_layout_count(), 1);
 
-        let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("wrap")).unwrap();
+        let node = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("wrap")).unwrap();
         let spec = node.text_spec().unwrap();
         assert!(can_keep_carried_single_line_layout(node, spec, 200.0, 1.0, false));
         assert!(!can_keep_carried_single_line_layout(node, spec, 240.0, 1.0, false), "stretched width must reject");
@@ -957,13 +959,13 @@ mod tests {
         ] {
             let mut rtd = Runtime::with_text(outer, dir_view, (200.0, 100.0), Env::new(true, 1.0), make_ts());
             rtd.frame(0.0);
-            let nodes = &rtd.core().tree.nodes;
+            let tree = &rtd.core().tree;
             assert_eq!(
-                nodes.iter().find(|n| n.key.as_deref() == Some("in_ltr")).unwrap().text_spec().unwrap().dir(),
+                tree.iter_nodes().find(|n| n.key.as_deref() == Some("in_ltr")).unwrap().text_spec().unwrap().dir(),
                 crate::el::TextDir::Fixed(crate::el::Flow::Ltr),
             );
             assert_eq!(
-                nodes.iter().find(|n| n.key.as_deref() == Some("in_auto")).unwrap().text_spec().unwrap().dir(),
+                tree.iter_nodes().find(|n| n.key.as_deref() == Some("in_auto")).unwrap().text_spec().unwrap().dir(),
                 expect_auto,
             );
         }

@@ -514,3 +514,141 @@ fn contains_esm_keyword_skips_comments_strings_keys_and_member_accesses() {
         );
     }
 }
+
+#[test]
+fn arena_handles_three_level_nested_jsx_and_nested_attr_elements() {
+    assert_eq!(std::mem::size_of::<text::Edit>(), 24);
+
+    let src = "export const view = <a>{<b>{<c pad={4} />}</b>}</a>;\nconst n: number = 1;\n";
+    let out = transform("init.tsx", src).expect("3-level nested jsx");
+    assert_eq!(out.lines().count(), src.lines().count(), "{out}");
+    assert!(out.contains("__rune_freeze({ pad: 4 })"), "{out}");
+    assert!(
+        out.contains(
+            "__rune_jsx(\"a\", null, __rune_jsx(\"b\", null, __rune_jsx_s(\"c\", __rune_t0, null)))"
+        ),
+        "{out}"
+    );
+    assert!(out.contains("exports.view = view;"), "{out}");
+
+    let nested_attr = "const el = <box pad={8} icon={<box w={4} a={y} />} tail={z} />;";
+    let nested_out = transform("attr.tsx", nested_attr).expect("nested attr jsx");
+    assert!(
+        nested_out.contains(
+            "const __rune_t0 = __rune_freeze({ pad: 8 }); const __rune_t1 = __rune_freeze({ w: 4 });"
+        ),
+        "{nested_out}"
+    );
+    assert!(
+        nested_out.contains(
+            "__rune_jsx_s(\"box\", __rune_t0, { icon: __rune_jsx_s(\"box\", __rune_t1, { a: y }), tail: z })"
+        ),
+        "{nested_out}"
+    );
+
+    let multi = "const x = <box>{f(<a>{1 as number}</a>, <b/>)}</box>;";
+    let multi_out = transform("multi.tsx", multi).expect("multi jsx in expr");
+    assert!(
+        multi_out.contains(
+            "__rune_jsx(\"box\", null, f(__rune_jsx(\"a\", null, 1          ), __rune_jsx(\"b\", null)))"
+        ),
+        "{multi_out}"
+    );
+}
+
+#[test]
+fn interns_duplicate_hoisted_templates_with_deterministic_ids() {
+    let plain = "const els = [<box w={1} />, <box w={1} />];";
+    let plain_out = transform("plain.tsx", plain).expect("plain dup");
+    assert!(
+        plain_out.starts_with("const __rune_t0 = __rune_freeze({ w: 1 }); "),
+        "{plain_out}"
+    );
+    assert_eq!(
+        plain_out
+            .matches("__rune_jsx_s(\"box\", __rune_t0, null)")
+            .count(),
+        2,
+        "{plain_out}"
+    );
+
+    let src = "const __rune_t = 0;\nconst els = [<box w={4} h={8} />, <box pad={2} />, <box h={8} w={4} />];\n";
+    let (out, freeze) = transform_module("dup.tsx", src).expect("dup templates");
+    assert_eq!(freeze.as_deref(), Some("__rune_freeze"));
+    assert!(
+        out.starts_with(
+            "const __rune_t0_0 = __rune_freeze({ h: 8, w: 4 }); const __rune_t0_1 = __rune_freeze({ pad: 2 }); "
+        ),
+        "{out}"
+    );
+    assert_eq!(out.matches("__rune_freeze(").count(), 2, "{out}");
+    assert!(
+        out.contains(
+            "[__rune_jsx_s(\"box\", __rune_t0_0, null), __rune_jsx_s(\"box\", __rune_t0_1, null), __rune_jsx_s(\"box\", __rune_t0_0, null)]"
+        ),
+        "{out}"
+    );
+}
+
+#[test]
+fn write_js_string_literal_matches_char_by_char_escaping() {
+    let cases = [
+        "",
+        "plain ascii 123",
+        "quote\"and'apostrophe",
+        "back\\slash",
+        "lines\n\r\ttabs",
+        "\u{2028}\u{2029}",
+        "a\"b\\c\nd\re\tf\u{2028}g\u{2029}h",
+        "café — €100 🚀",
+        "\\\"\\\n\r\t\u{2028}\u{2029}\"",
+    ];
+    let mut buf = String::from("prefix:");
+    for s in cases {
+        let mut expected = String::from("\"");
+        for ch in s.chars() {
+            match ch {
+                '\\' => expected.push_str("\\\\"),
+                '"' => expected.push_str("\\\""),
+                '\n' => expected.push_str("\\n"),
+                '\r' => expected.push_str("\\r"),
+                '\t' => expected.push_str("\\t"),
+                '\u{2028}' => expected.push_str("\\u2028"),
+                '\u{2029}' => expected.push_str("\\u2029"),
+                c => expected.push(c),
+            }
+        }
+        expected.push('"');
+        let start = buf.len();
+        text::write_js_string_literal(s, &mut buf);
+        assert_eq!(&buf[start..], expected, "input: {s:?}");
+    }
+    assert!(buf.starts_with("prefix:"));
+}
+
+#[test]
+fn arena_ts_erasure_asi_semicolons_and_duplicate_static_attrs() {
+    let ts = "const a: number = 1 as number\n(foo)()\ntype T = string\n(bar)()\nexport default 42\n";
+    let js = transform("asi.ts", ts).expect("asi ts");
+    assert_eq!(js.lines().count(), ts.lines().count(), "{js}");
+    assert!(
+        js.contains("const a         = 1          ;\n(foo)()\n;\n(bar)()\nexports.__esModule = true; exports.default = 42;\n"),
+        "{js}"
+    );
+
+    let dup = "const el = [<box w={10} w={20} />, <box w={10} pad={4} w={20} />];";
+    let dup_js = transform("dup_attr.tsx", dup).expect("dup static attrs");
+    assert!(
+        dup_js.contains("__rune_jsx(\"box\", { w: 10, w: 20 })"),
+        "{dup_js}"
+    );
+    assert!(
+        dup_js.contains("__rune_jsx_s(\"box\", __rune_t0, { w: 10, w: 20 })"),
+        "{dup_js}"
+    );
+    assert_eq!(
+        dup_js.matches("__rune_freeze({ pad: 4 })").count(),
+        1,
+        "{dup_js}"
+    );
+}

@@ -147,7 +147,7 @@ macro_rules! measurement {
     gauges: parked_virtuals::CommitGauges,
     #[doc(hidden)] pub memo: crate::memo::MemoCache,
     #[doc(hidden)] pub memo_reuse: memo_reuse::MemoReuseCache,
-    #[doc(hidden)] pub a11y_reused: memo_reuse::A11yReusedTracker,
+    #[doc(hidden)] pub a11y_reused: memo_reuse::A11yDeltaTracker,
     #[doc(hidden)] pub apply_scratch: apply_scratch::ApplyScratch,
     #[doc(hidden)] pub watch: crate::runtime::tooling_hooks::CommitWatch,
     /// Per-runtime sibling key diagnostics (duplicate keys, opt-in `--tree` warnings, strict mode).
@@ -651,7 +651,14 @@ impl RuntimeCore {
         }
         // Settle layout reads first so a field that mounts once a rect is known is in `nodes`.
         measured = self.settle_reads_and_focus(app, measured, tx);
-        let caret_changed = if measured.caret_read { let full = measured.in_place_retained.is_none(); if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } let r = self.caret_moved(full.then_some(measured.nodes.as_slice())); if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } r } else { false };
+        let caret_changed = if measured.caret_read {
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            let r = self.caret_moved_in_tree();
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            r
+        } else {
+            false
+        };
         if caret_changed {
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
             measured = self.measure(app, tx);
@@ -691,7 +698,7 @@ impl RuntimeCore {
         if self.commit.commits <= 1 || self.commit.commits.is_multiple_of(16) {
             self.sync_arena_gauges();
             self.commit.sync_scene_gauge(&self.scene);
-            if self.commit.commits > 1 { crate::el::pool::trim_pool_to_live_hint(self.tree.nodes.len()); }
+            if self.commit.commits > 1 { crate::el::pool::trim_pool_to_live_hint(self.tree.live_len()); }
         }
         #[cfg(debug_assertions)]
         if COMMITS.get() % 16 == 1 { self.a11y_warn_nameless(); }
@@ -706,21 +713,9 @@ impl RuntimeCore {
     /// or redirects focus.
     fn settle_reads_and_focus(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> Measured {
         let mut measured = self.settle_layout_reads(app, measured, tx);
-        if let Some(patch) = measured.in_place_retained.as_ref() {
-            // Lend `measured.layout` back so focus callbacks calling `invalidate_memos_by_prefix` free `PARKED` slots.
-            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
-            let changed = self.settle_in_place_retained_focus(app, patch);
-            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); } std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides);
-            if changed {
-                self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::FocusOrIme);
-                measured = self.measure(app, tx);
-                return self.settle_reads_and_focus(app, measured, tx);
-            }
-            return measured;
-        }
         for pass in 0..4 {
             if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
-            let changed = self.sync_requested_focus(app, &mut measured.nodes, &mut measured.local_overrides, &mut measured.root_origins, &measured.memo_reused, measured.defaults.no_focus_rescue, pass > 0);
+            let changed = self.sync_requested_focus(app, &measured.undo, &measured.delta, measured.defaults.no_focus_rescue, pass > 0);
             if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
             if !changed {
                 if self.kbd.focus_request.is_some() {
@@ -764,7 +759,7 @@ impl RuntimeCore {
 
     /// Bumps `tree.nodes_gen` for an in-place measurement or retry restore while keeping
     /// `a11y_reused`, `paint.keep`, and `prev_summary` chained across the logically unchanged
-    /// `tree.nodes` slice.
+    /// `tree` storage.
     #[inline]
     #[doc(hidden)] pub fn advance_measure_nodes_gen(&mut self) {
         let before_gen = self.tree.nodes_gen();
@@ -773,7 +768,7 @@ impl RuntimeCore {
         self.commit.a11y_reused.on_identity_gen(before_gen, after_gen);
         crate::runtime::hooks::paint::on_identity_nodes_gen(&mut self.paint, before_gen, after_gen);
         if self.commit.apply_scratch.prev_summary.matches(
-            before_gen, self.commit.memo.present_len, self.tree.nodes.len(), self.tree.nodes.as_ptr() as usize,
+            before_gen, self.tree.present_count(), self.tree.live_len(), self.tree.slot_cap(), self.tree.storage_ptr(),
         ) {
             self.commit.advance_summary_gen(after_gen, false);
         }

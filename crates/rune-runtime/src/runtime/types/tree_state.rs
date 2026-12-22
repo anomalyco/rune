@@ -1,10 +1,15 @@
 //! Retained node tree, id/key lookup tables, and per-commit node capability flags.
 
 #[doc(hidden)] pub mod gauges;
+mod mutate;
 mod slots;
 mod topo;
+mod undo;
 #[doc(hidden)] pub use gauges::sync_tracked_slab_gauge;
-#[doc(hidden)] pub use slots::{ExitingSlots, NodesIter, SlotNodesIter, TreeLayoutMut};
+#[doc(hidden)] pub use slots::{
+    ExitingSlots, NodesIter, SavedTreeStorage, SlotNodesIter, TreeLayoutMut,
+};
+#[doc(hidden)] pub use topo::{WalkNodes, WalkNodesRev, WalkPresentNodes};
 
 use super::*;
 
@@ -81,7 +86,7 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
 /// sit at offset 0 (landing inside `RuntimeCore`'s 128-byte `disp8` window).
 #[repr(C)]
 #[doc(hidden)] pub struct TreeState {
-    #[doc(hidden)] pub nodes: Vec<Node>,
+    slots: Vec<Node>,
     /// Some element is `El::sticky_top` or `El::sticky_bottom` (see `runtime/scroll/sticky.rs`).
     #[doc(hidden)] pub has_sticky: bool,
     #[doc(hidden)] pub has_dissolve: bool,
@@ -134,9 +139,6 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// equal, `built_ids` still names `nodes` without comparing them.
     nodes_gen: u64,
     built_nodes_gen: u64,
-    /// The last commit's node buffer, emptied, for the next flatten to fill: an app of a few
-    /// thousand elements otherwise maps and faults in megabytes every commit.
-    #[doc(hidden)] pub spare_nodes: Vec<Node>,
     #[doc(hidden)] pub next_id: u64,
     /// The node index the app's view returned when the playground is attached.
     app_root: usize,
@@ -184,12 +186,23 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     #[doc(hidden)] pub exit_slots: HashMap<NodeId, NodeId>,
     /// Dense root-space `[x0, y0]` origins parallel to `nodes` (`8 B/node`, not ping-ponged).
     #[doc(hidden)] pub root_origins: Vec<[f32; 2]>,
-    /// Intrusive first/last-child and sibling links parallel to `nodes` (`16 B/node`).
+    /// Intrusive first/last-child and sibling links parallel to `slots` (`16 B/slot`).
     #[doc(hidden)] pub topo: Vec<SlotTopo>,
     /// `nodes_gen` for which `topo` was last synchronized (`0` matches an empty initial tree).
     topo_gen: u64,
-    /// Present-node prefix length (`0..present_len` present, `present_len..nodes.len()` exiting).
-    #[doc(hidden)] pub present_len: usize,
+    /// Bitset parallel to `slots` (`len == slots.len().div_ceil(64)`): `1` = live, `0` = tombstone.
+    alive: Vec<u64>,
+    /// Live exiting slots in exit order (0-cap when nothing is exiting).
+    exiting_slots: Vec<NodeSlot>,
+    /// Primary present root slot, or `None` when the tree has no present root.
+    root_slot: Option<NodeSlot>,
+    /// Count of live nodes (`present_count + exiting_slots.len()`, popcount of `alive`).
+    live_count: usize,
+    /// Count of live present (non-exiting) nodes.
+    present_count: usize,
+    /// Set by test-only slot mutators so `sync_topo()` rebuilds synthetic dense test trees.
+    #[cfg(any(test, feature = "test-helpers"))]
+    topo_needs_rebuild: bool,
     /// Sparse parent-space `local` overrides (0 B when empty; gated by `HAS_LOCAL_OVERRIDE`).
     #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
     /// Resolved `BoxLayout` snapshots for exiting nodes (0 B when empty; gated by `EXITING`).
@@ -203,7 +216,7 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// grows), stored as owned `String`s (zero extra `Rc` strong refs) for O(pinned) re-checks.
     #[doc(hidden)] pub pinned_unmounted_paths: Vec<String>,
     /// Runtime-scoped path keys retired by `prune_exited`, drained on the next `path_ids` prune.
-    #[doc(hidden)] pub retired_paths: Vec<String>,
+    #[doc(hidden)] pub retired_paths: Vec<NodePath>,
     /// `true` while every `ParkedSubtrees::parked_ids` entry is guaranteed resident in `path_ids`;
     /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
     /// detached `Picked` paths.
@@ -281,13 +294,13 @@ impl InputIndices {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn mark_fresh(&mut self, nodes_gen: u64, nodes: &[Node]) {
-        self.stamp = Some((nodes_gen, nodes.len(), nodes.as_ptr()));
+    #[doc(hidden)] pub fn mark_fresh(&mut self, nodes_gen: u64, slot_cap: usize, ptr: *const Node) {
+        self.stamp = Some((nodes_gen, slot_cap, ptr));
     }
 
     #[inline]
-    #[doc(hidden)] pub fn is_fresh(&self, nodes_gen: u64, nodes: &[Node]) -> bool {
-        self.stamp == Some((nodes_gen, nodes.len(), nodes.as_ptr()))
+    #[doc(hidden)] pub fn is_fresh(&self, nodes_gen: u64, slot_cap: usize, ptr: *const Node) -> bool {
+        self.stamp == Some((nodes_gen, slot_cap, ptr))
     }
 
     #[inline]
@@ -334,7 +347,7 @@ impl TreeState {
     #[inline]
     #[doc(hidden)] pub fn new() -> Self {
         Self {
-            nodes: Vec::new(),
+            slots: Vec::new(),
             has_sticky: false,
             has_dissolve: false,
             has_ride_bottom: false,
@@ -373,7 +386,6 @@ impl TreeState {
             has_released_text_layouts: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
-            spare_nodes: Vec::new(),
             built_ids: Vec::new(),
             nodes_gen: 0,
             built_nodes_gen: u64::MAX,
@@ -398,7 +410,13 @@ impl TreeState {
             root_origins: Vec::new(),
             topo: Vec::new(),
             topo_gen: 0,
-            present_len: 0,
+            alive: Vec::new(),
+            exiting_slots: Vec::new(),
+            root_slot: None,
+            live_count: 0,
+            present_count: 0,
+            #[cfg(any(test, feature = "test-helpers"))]
+            topo_needs_rebuild: false,
             local_overrides: HashMap::default(),
             exiting_boxes: HashMap::default(),
             hidden_boxes: Vec::new(),
@@ -419,8 +437,8 @@ impl TreeState {
     /// responsive resize drags or dynamic inset/motion churn.
     #[inline]
     #[doc(hidden)] pub fn maybe_compact_tables(&mut self) {
-        if self.spare_nodes.is_empty() && self.tables.needs_compact() {
-            self.tables.compact(&mut self.nodes);
+        if self.tables.needs_compact() {
+            self.tables.compact_alive(&mut self.slots, &self.alive);
         }
     }
 
@@ -462,10 +480,18 @@ impl TreeState {
     /// Windows caption buttons over it (`titlebar::frame`).
     #[inline]
     fn view_root(&self) -> usize {
-        usize::from(
-            self.root_slot()
-                .is_some_and(|r| self.node(r).key.as_deref() == Some(crate::titlebar::FRAME_KEY)),
-        )
+        let Some(root) = self.root_slot else { return 0 };
+        if self.slots[root].key.as_deref() == Some(crate::titlebar::FRAME_KEY) {
+            if self.topo_is_synced() {
+                self.first_present_child(root).unwrap_or(root)
+            } else {
+                self.iter_present_slot_nodes()
+                    .find_map(|(s, n)| (n.parent() == Some(root)).then_some(s))
+                    .unwrap_or(root)
+            }
+        } else {
+            root
+        }
     }
 
     #[doc(hidden)] pub fn find_app_root(&mut self) {
@@ -479,7 +505,7 @@ impl TreeState {
         let wraps =
             |k: &str| k == "playground-closed" || margin(Some(k)) || crate::runtime::tooling_hooks::is_playground_stage(k);
         let app_root = self
-            .walk_nodes()
+            .walk_present_nodes()
             .find_map(|(i, n)| {
                 (!margin(n.key.as_deref())
                     && n.parent()
@@ -502,13 +528,24 @@ impl TreeState {
         self.key_index.get(nodes, commit)
     }
 
-    /// Prepares the key index for `self.nodes` as of `commit` when `lookups` warrants it.
+    /// Prepares the key index for this tree's live slots as of `commit` when `lookups` warrants it.
     #[inline]
     #[doc(hidden)] pub fn prepare_key_index(&mut self, commit: u64, lookups: usize) {
-        self.key_index.prepare(&self.nodes, commit, lookups);
+        let topo_synced = self.topo_is_synced();
+        self.key_index.prepare_slots(
+            &self.slots,
+            &self.alive,
+            &self.topo,
+            topo_synced,
+            self.root_slot,
+            &self.exiting_slots,
+            self.live_count,
+            commit,
+            lookups,
+        );
     }
 
-    /// `self.nodes` changed without a commit: kept per-node answers no longer hold.
+    /// `self.slots` changed without a commit: kept per-node answers no longer hold.
     #[inline]
     #[doc(hidden)] pub fn nodes_replaced(&mut self) {
         self.nodes_changed();
@@ -518,12 +555,12 @@ impl TreeState {
         self.input_indices.forget();
     }
 
-    /// Per-commit input routing index tables, when they match the current `nodes` buffer and
-    /// `nodes_gen`. Returns `None` during mid-commit swaps so callers fall back to a linear scan.
+    /// Per-commit input routing index tables, when they match the current `slots` buffer and
+    /// `nodes_gen`.
     #[inline]
     #[doc(hidden)] pub fn fresh_input_indices(&self) -> Option<&InputIndices> {
         self.input_indices
-            .is_fresh(self.nodes_gen, &self.nodes)
+            .is_fresh(self.nodes_gen, self.slots.len(), self.slots.as_ptr())
             .then_some(&self.input_indices)
     }
 
@@ -560,31 +597,31 @@ impl TreeState {
     /// Whether node `i` is `ancestor` or a descendant of `ancestor`.
     #[inline]
     #[doc(hidden)] pub fn is_descendant(&self, i: usize, ancestor: usize) -> bool {
-        std::iter::successors(Some(i), |&p| self.nodes[p].parent()).any(|p| p == ancestor)
+        self.is_alive(i)
+            && std::iter::successors(Some(i), |&p| self.parent_of(p)).any(|p| p == ancestor)
     }
 
     /// Whether node `i` or an ancestor has a key `is` takes.
     #[inline]
     #[doc(hidden)] pub fn under(&self, i: usize, is: impl Fn(&str) -> bool) -> bool {
-        std::iter::successors(Some(i), |&j| self.nodes[j].parent())
-            .any(|j| self.nodes[j].key.as_deref().is_some_and(&is))
+        self.is_alive(i)
+            && std::iter::successors(Some(i), |&j| self.parent_of(j))
+                .any(|j| self.get_node(j).and_then(|n| n.key.as_deref()).is_some_and(&is))
     }
 
     /// The path of the element keyed `key`.
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     #[inline]
     #[doc(hidden)] pub fn key_path(&self, key: &str) -> Option<String> {
-        self.nodes
-            .iter()
-            .find(|n| n.key.as_deref() == Some(key))
-            .map(|n| n.path.to_string())
+        self.walk_nodes()
+            .find(|(_, n)| n.key.as_deref() == Some(key))
+            .map(|(_, n)| n.path.to_string())
     }
 
     #[inline]
     #[doc(hidden)] pub fn selects_index(&self, selector: &str) -> Option<usize> {
-        self.nodes
-            .iter()
-            .position(|n| crate::flight::selects(selector, &n.path, n.key.as_deref()))
+        self.walk_nodes()
+            .find_map(|(i, n)| crate::flight::selects(selector, &n.path, n.key.as_deref()).then_some(i))
     }
 
     /// Drops entries for pruned exiting nodes and forwards any entry whose anchor was pruned
@@ -612,7 +649,9 @@ impl TreeState {
             }
             if target != id
                 && let Some(&ti) = self.node_index.get(&target)
-                && self.nodes[ti].parent() == self.nodes[ei].parent()
+                && self.is_alive(ti)
+                && self.is_alive(ei)
+                && self.slots[ti].parent() == self.slots[ei].parent()
             {
                 self.exit_slots.insert(id, target);
             }
@@ -620,27 +659,35 @@ impl TreeState {
     }
 
     /// Index of the last node inside `root`'s contiguous pre-order subtree (`root` if leaf).
+    /// Only exact when storage is dense pre-order; callers in sparse mode should walk `SlotTopo`.
     #[inline]
     #[doc(hidden)] pub fn subtree_end(&self, root: usize) -> usize {
-        let (n, mut j) = (self.nodes.len(), root.saturating_add(1));
-        if j < n && self.fresh_input_indices().is_some_and(|idx| idx.preorder) {
-            while j < n && self.nodes[j].parent().is_some_and(|p| p >= root) { j += 1; }
+        let (n, mut j) = (self.slots.len(), root.saturating_add(1));
+        if !self.is_alive(root) {
+            return root;
+        }
+        if j < n && self.fresh_input_indices().is_some_and(|idx| idx.preorder) && self.live_count == n {
+            while j < n && self.slots[j].parent().is_some_and(|p| p >= root) { j += 1; }
             return j - 1;
         }
-        (j..n).take_while(|&k| self.is_descendant(k, root)).last().unwrap_or(root)
+        (j..n).take_while(|&k| self.is_alive(k) && self.is_descendant(k, root)).last().unwrap_or(root)
     }
 
-    /// Direct child of `parent` before `end` whose path equals `path`.
+    /// Direct child of `parent` whose path equals `path`.
     #[inline]
     #[cfg_attr(not(any(feature = "text-selection", any(test, feature = "test-helpers"))), allow(dead_code))]
     #[doc(hidden)] pub fn direct_child_by_path(
         &self,
         parent: usize,
-        end: usize,
+        _end: usize,
         path: &str,
     ) -> Option<usize> {
-        (parent + 1..end)
-            .find(|&j| self.nodes[j].parent() == Some(parent) && self.nodes[j].path == path)
+        if self.topo_is_synced() {
+            self.children(parent).find(|&j| self.is_alive(j) && self.slots[j].path == path)
+        } else {
+            self.iter_slot_nodes()
+                .find_map(|(j, n)| (n.parent() == Some(parent) && n.path == path).then_some(j))
+        }
     }
 }
 /// Displayed byte threshold enabling automatic viewport-bounded fill and eviction on clipped inputs.

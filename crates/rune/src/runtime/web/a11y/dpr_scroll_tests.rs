@@ -185,9 +185,7 @@ fn find_item<'a>(items: &'a [A11yItem], suffix: &str) -> &'a A11yItem {
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
 }
 

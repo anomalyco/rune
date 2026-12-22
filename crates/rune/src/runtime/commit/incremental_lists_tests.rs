@@ -116,6 +116,7 @@ fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str
         rt.core().tree.nodes_gen(),
         present,
         rt.core().tree.live_len(),
+        rt.core().tree.slot_cap(),
         rt.core().tree.storage_ptr(),
     );
     if expect_summary_valid {
@@ -131,7 +132,7 @@ fn assert_incremental_matches_fresh<S: 'static>(rt: &mut Runtime<S>, label: &str
     drop((lists_a, lists_b));
 
     // Compare incremental `refresh_node_flags_from_summary` return (`any_loop`) vs full scan.
-    let inc_loop = rt.core_mut().refresh_node_flags_from_summary(present);
+    let inc_loop = rt.core_mut().refresh_node_flags_from_summary();
     let fresh_loop = rt.core_mut().refresh_node_flags();
     let fresh_flags = snapshot_flags(rt.core());
     assert_eq!(inc_flags, fresh_flags, "{label}: incremental TreeState flags / InputIndices diverged from full refresh_node_flags");
@@ -435,7 +436,7 @@ fn exiting_tail_nodes_and_prune_exited_and_rest_fallbacks_match_full_scan() {
     assert!(rt.core().tree.has_drawn_layout);
     assert_eq!(rt.core().tree.input_indices.escape_nodes.len(), 1);
 
-    // Animated removal leaves the node in the exiting tail (`present_len < nodes.len()`).
+    // Animated removal leaves the node in the exiting set (`present_count() < live_len()`).
     rt.update(|s, _| {
         s.show_exit = false;
         s.tick = 1;

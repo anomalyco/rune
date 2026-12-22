@@ -83,16 +83,14 @@ fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     );
     let a = rt.core();
     let b = fresh.core();
-    assert_eq!(
-        a.paint.drawn.len(),
-        b.paint.drawn.len(),
-        "{label}: drawn len"
-    );
-    for (idx, (da, db)) in a.paint.drawn.iter().zip(&b.paint.drawn).enumerate() {
+    assert_eq!(a.tree.live_len(), b.tree.live_len(), "{label}: live node count");
+    for (idx, ((sa, _), (sb, _))) in a.tree.walk_nodes().zip(b.tree.walk_nodes()).enumerate() {
+        let da = a.paint.drawn.get(sa).copied().unwrap_or([0.0; 4]);
+        let db = b.paint.drawn.get(sb).copied().unwrap_or([0.0; 4]);
         assert_eq!(
             da.map(f32::to_bits),
             db.map(f32::to_bits),
-            "{label}: drawn[{idx}] mismatch"
+            "{label}: drawn[{idx}] mismatch (slots {sa} vs {sb})"
         );
     }
     assert_eq!(a.hit.hits.len(), b.hit.hits.len(), "{label}: hits len");
@@ -119,7 +117,7 @@ fn assert_paint_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
         b.tree.live_len(),
         "{label}: node count"
     );
-    for (idx, (na, nb)) in a.tree.iter_nodes().zip(b.tree.iter_nodes()).enumerate() {
+    for (idx, ((_, na), (_, nb))) in a.tree.walk_nodes().zip(b.tree.walk_nodes()).enumerate() {
         let pa = a.scene.presented(na.id).expect("rt presented");
         let pb = b.scene.presented(nb.id).expect("fresh presented");
         assert_eq!(
@@ -553,12 +551,12 @@ fn keep_swap_no_zerofill_matches_fresh_across_bulk_hidden_shrink_grow_and_lifted
             let k = rt.core().paint.keep.or_init();
             assert_eq!(
                 k.recs.len(),
-                rt.tree.live_len(),
+                rt.tree.slot_cap(),
                 "{mode}/{label}: recs len"
             );
             assert_eq!(
                 k.shift.len(),
-                rt.tree.live_len(),
+                rt.tree.slot_cap(),
                 "{mode}/{label}: shift len"
             );
             assert!(
@@ -623,6 +621,7 @@ fn on_identity_nodes_gen_chains_paint_keep_and_prev_summary_across_measure_bumps
         g1,
         rt.core().tree.present_count(),
         rt.core().tree.live_len(),
+        rt.core().tree.slot_cap(),
         rt.core().tree.storage_ptr(),
     ));
 
@@ -966,7 +965,9 @@ fn zero_delta_keep_copy_matches_fresh_and_shifted_parity() {
                 let (no_ex, with_ex) = zero_delta_copy_stats();
                 assert!(no_ex >= 1 && with_ex >= 3, "step={step}: no_ex={no_ex} with_ex={with_ex}");
             } else if force_copy && expect == 2 {
-                assert_eq!(zero_delta_copy_stats(), (0, 0), "step={step}: o != i must fall back");
+                // Under stable SlotIds, inserting a sibling prefix keeps `o == i` on surviving nodes.
+                let (no_ex, with_ex) = zero_delta_copy_stats();
+                assert!(with_ex >= 1 || no_ex >= 1, "step={step}: stable SlotId preserves zero-delta copy");
             }
             let mut fresh = Runtime::new(rt.state.clone(), view, (240.0, 200.0), env);
             fresh.frame(0.0);

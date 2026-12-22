@@ -6,17 +6,35 @@
 //! cards point directly to the author's `.tsx` / `.jsx` line.
 
 use std::borrow::Cow;
+use std::fmt::Write as _;
 
 use oxc_ast::ast::{
-    Expression, JSXAttribute, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild,
-    JSXElement, JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
+    Expression, JSXAttributeItem, JSXAttributeName, JSXAttributeValue, JSXChild, JSXElement,
+    JSXElementName, JSXFragment, JSXMemberExpression, JSXMemberExpressionObject,
 };
 use oxc_ast_visit::Visit;
 use oxc_span::{GetSpan, Span};
 use oxc_syntax::operator::UnaryOperator;
 
 use super::Collector;
-use super::text::{apply_edits_into, is_ident_continue, is_ident_start, js_string_literal, str_lit};
+use super::text::{
+    apply_edits_into, is_ident_continue, is_ident_start, str_lit, write_js_string_literal,
+};
+
+#[derive(Default)]
+pub(super) struct JsxAttrScratch {
+    /// Pooled attribute keys and formatted static values for the active `split_static_attrs` call.
+    buf: String,
+    /// `(off, len)` spans in `buf` for each attribute key in the active element.
+    keys: Vec<(usize, usize)>,
+    /// `(key_idx, val_off, val_len)` spans in `buf` for hoisted static attributes.
+    entries: Vec<(usize, usize, usize)>,
+    /// Reused buffer holding the formatted `{ ... }` hoisted template object.
+    template: String,
+    /// LIFO stack of dynamic attribute indices so nested JSX inside attribute values cannot
+    /// clobber an enclosing element's pending indices.
+    dynamic: Vec<usize>,
+}
 
 impl Collector<'_> {
     /// Streams a single JS/TS/JSX expression into `out` while preserving its internal line breaks
@@ -26,21 +44,25 @@ impl Collector<'_> {
         let base = span.start as usize;
         let end = span.end as usize;
         let mark = self.edits.len();
-        // `Collector` only appends to `self.edits` during traversal, so nested JSX expressions
-        // strictly push, apply, and truncate above `mark` in LIFO order without touching `..mark`.
+        let arena_mark = self.arena.len();
+        // `Collector` only appends to `self.edits` and `self.arena` during traversal, while each
+        // `Emitter` writes into its own `String`. Nested JSX expressions therefore push, apply,
+        // and truncate above `(mark, arena_mark)` in strict LIFO order without touching outer data.
         self.visit_expression(expr);
         let slice = &self.source[base..end];
         if self.edits.len() == mark {
+            self.arena.truncate(arena_mark);
             out.push_str(slice);
             return;
         }
-        apply_edits_into(slice, base, &mut self.edits[mark..], out);
+        apply_edits_into(slice, base, &mut self.edits[mark..], &self.arena, out);
         self.edits.truncate(mark);
+        self.arena.truncate(arena_mark);
     }
 }
 
-fn replace_jsx(collector: &mut Collector<'_>, span: Span, lowered: String) {
-    collector.replace(span.start as usize, span.end as usize, lowered);
+fn replace_jsx(collector: &mut Collector<'_>, span: Span, lowered: &str) {
+    collector.push_str_edit(span.start as usize, span.end as usize, lowered);
 }
 
 /// Lowers a JSX element into `__rune_jsx(...)` while preserving 1:1 line numbers across its span.
@@ -49,7 +71,7 @@ pub(super) fn visit_element<'a>(collector: &mut Collector<'_>, el: &JSXElement<'
     e.emit_element(el);
     e.sync_line(el.span.end as usize);
     let out = e.out;
-    replace_jsx(collector, el.span, out);
+    replace_jsx(collector, el.span, &out);
 }
 
 /// Lowers a JSX fragment (`<>...</>`) into `__rune_jsx(__rune_frag, null, ...)` while preserving
@@ -59,7 +81,7 @@ pub(super) fn visit_fragment<'a>(collector: &mut Collector<'_>, frag: &JSXFragme
     e.emit_fragment(frag);
     e.sync_line(frag.span.end as usize);
     let out = e.out;
-    replace_jsx(collector, frag.span, out);
+    replace_jsx(collector, frag.span, &out);
 }
 
 struct Emitter<'c, 's> {
@@ -144,25 +166,31 @@ impl<'c, 's> Emitter<'c, 's> {
         self.sync_line(el.span.start as usize);
         let attrs = &el.opening_element.attributes;
         if is_hoistable_tag(&el.opening_element.name)
-            && let Some(split) = split_static_attrs(attrs)
+            && let Some(dyn_start) = split_static_attrs(attrs, &mut self.collector.attr_scratch)
         {
-            let tmpl = self.collector.intern_template(split.template);
+            let template = std::mem::take(&mut self.collector.attr_scratch.template);
+            let id = self.collector.intern_template(&template);
+            self.collector.attr_scratch.template = template;
             self.out.push_str("__rune_jsx_s(");
             emit_element_name(&el.opening_element.name, &mut self.out);
             self.out.push_str(", ");
-            self.out.push_str(&tmpl);
-            if split.dynamic.is_empty() {
+            let prefix = self.collector.template_prefix();
+            write!(self.out, "{prefix}{id}").ok();
+            let dyn_end = self.collector.attr_scratch.dynamic.len();
+            if dyn_start == dyn_end {
                 self.out.push_str(", null");
             } else {
                 self.out.push_str(", { ");
-                for (out_i, &attr_i) in split.dynamic.iter().enumerate() {
-                    if out_i > 0 {
+                for idx in dyn_start..dyn_end {
+                    if idx > dyn_start {
                         self.out.push_str(", ");
                     }
+                    let attr_i = self.collector.attr_scratch.dynamic[idx];
                     self.emit_attribute_item(&attrs[attr_i]);
                 }
                 self.out.push_str(" }");
             }
+            self.collector.attr_scratch.dynamic.truncate(dyn_start);
             self.emit_children(&el.children);
             self.sync_line(el.span.end as usize);
             self.out.push(')');
@@ -218,7 +246,7 @@ impl<'c, 's> Emitter<'c, 's> {
                     Some(JSXAttributeValue::StringLiteral(s)) => {
                         let lit = str_lit(s);
                         let decoded = decode_jsx_entities(&lit);
-                        self.out.push_str(&js_string_literal(&decoded));
+                        write_js_string_literal(&decoded, &mut self.out);
                     }
                     Some(JSXAttributeValue::ExpressionContainer(c)) => {
                         if let Some(expr) = c.expression.as_expression() {
@@ -246,7 +274,7 @@ impl<'c, 's> Emitter<'c, 's> {
                         self.out.push_str(", ");
                         let text_pos = first_non_ws_pos(self.collector.source, t.span);
                         self.sync_line(text_pos);
-                        self.out.push_str(&js_string_literal(&cleaned));
+                        write_js_string_literal(&cleaned, &mut self.out);
                     }
                 }
                 JSXChild::ExpressionContainer(c) => {
@@ -287,14 +315,14 @@ fn first_non_ws_pos(source: &str, span: Span) -> usize {
 fn emit_element_name(name: &JSXElementName<'_>, out: &mut String) {
     match name {
         JSXElementName::Identifier(id) => {
-            out.push_str(&js_string_literal(id.name.as_str()));
+            write_js_string_literal(id.name.as_str(), out);
         }
         JSXElementName::IdentifierReference(id) => {
             out.push_str(id.name.as_str());
         }
         JSXElementName::NamespacedName(ns) => {
             let full = [ns.namespace.name.as_str(), ":", ns.name.name.as_str()].concat();
-            out.push_str(&js_string_literal(&full));
+            write_js_string_literal(&full, out);
         }
         JSXElementName::MemberExpression(mem) => {
             emit_member_expr(mem, out);
@@ -330,53 +358,64 @@ fn is_hoistable_tag(name: &JSXElementName<'_>) -> bool {
     )
 }
 
-struct SplitAttrs {
-    template: String,
-    dynamic: Vec<usize>,
-}
-
-fn split_static_attrs(attrs: &[JSXAttributeItem<'_>]) -> Option<SplitAttrs> {
+fn split_static_attrs(
+    attrs: &[JSXAttributeItem<'_>],
+    scratch: &mut JsxAttrScratch,
+) -> Option<usize> {
     if attrs.is_empty() {
         return None;
     }
-    let mut parsed: Vec<(&JSXAttribute<'_>, Cow<'_, str>)> = Vec::with_capacity(attrs.len());
+    scratch.buf.clear();
+    scratch.keys.clear();
+    scratch.entries.clear();
+    let dyn_start = scratch.dynamic.len();
     for item in attrs {
         let JSXAttributeItem::Attribute(attr) = item else {
             return None;
         };
-        let key = attr_key_str(&attr.name);
-        if key == "__proto__" {
+        let off = scratch.buf.len();
+        push_attr_key(&attr.name, &mut scratch.buf);
+        let len = scratch.buf.len() - off;
+        if &scratch.buf[off..off + len] == "__proto__" {
             return None;
         }
-        parsed.push((attr, key));
+        scratch.keys.push((off, len));
     }
-    let mut static_entries: Vec<(&str, String)> = Vec::new();
-    let mut dynamic: Vec<usize> = Vec::new();
     let mut dynamic_aliases = 0u16;
-    for (i, (attr, key)) in parsed.iter().enumerate() {
-        let key = key.as_ref();
+    for (i, item) in attrs.iter().enumerate() {
+        let JSXAttributeItem::Attribute(attr) = item else {
+            scratch.dynamic.truncate(dyn_start);
+            return None;
+        };
+        let (k_off, k_len) = scratch.keys[i];
+        let key = &scratch.buf[k_off..k_off + k_len];
         let mask = alias_mask(key);
-        let duplicated = parsed
+        let duplicated = scratch
+            .keys
             .iter()
             .enumerate()
-            .any(|(j, (_, other))| j != i && other.as_ref() == key);
-        if !duplicated
-            && mask & dynamic_aliases == 0
-            && let Some(val) = static_attr_value(attr.value.as_ref())
-        {
-            static_entries.push((key, val));
-        } else {
-            dynamic.push(i);
-            dynamic_aliases |= mask;
+            .any(|(j, &(o, l))| j != i && &scratch.buf[o..o + l] == key);
+        if !duplicated && mask & dynamic_aliases == 0 {
+            let v_off = scratch.buf.len();
+            if write_static_attr_value(attr.value.as_ref(), &mut scratch.buf) {
+                let v_len = scratch.buf.len() - v_off;
+                scratch.entries.push((i, v_off, v_len));
+                continue;
+            }
+            scratch.buf.truncate(v_off);
         }
+        scratch.dynamic.push(i);
+        dynamic_aliases |= mask;
     }
-    if static_entries.is_empty() {
+    if scratch.entries.is_empty() {
+        scratch.dynamic.truncate(dyn_start);
         return None;
     }
     let mut seen_aliases = 0u16;
     let mut alias_overlap = false;
-    for &(key, _) in &static_entries {
-        let mask = alias_mask(key);
+    for &(k_idx, _, _) in &scratch.entries {
+        let (k_off, k_len) = scratch.keys[k_idx];
+        let mask = alias_mask(&scratch.buf[k_off..k_off + k_len]);
         if seen_aliases & mask != 0 {
             alias_overlap = true;
             break;
@@ -384,19 +423,40 @@ fn split_static_attrs(attrs: &[JSXAttributeItem<'_>]) -> Option<SplitAttrs> {
         seen_aliases |= mask;
     }
     if !alias_overlap {
-        static_entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+        let buf = scratch.buf.as_str();
+        let keys = scratch.keys.as_slice();
+        scratch.entries.sort_unstable_by(|a, b| {
+            let (ao, al) = keys[a.0];
+            let (bo, bl) = keys[b.0];
+            buf[ao..ao + al].cmp(&buf[bo..bo + bl])
+        });
     }
-    let mut template = String::from("{ ");
-    for (i, (key, val)) in static_entries.iter().enumerate() {
+    scratch.template.clear();
+    scratch.template.push_str("{ ");
+    for (i, &(k_idx, v_off, v_len)) in scratch.entries.iter().enumerate() {
         if i > 0 {
-            template.push_str(", ");
+            scratch.template.push_str(", ");
         }
-        emit_key_str(key, &mut template);
-        template.push_str(": ");
-        template.push_str(val);
+        let (k_off, k_len) = scratch.keys[k_idx];
+        emit_key_str(&scratch.buf[k_off..k_off + k_len], &mut scratch.template);
+        scratch.template.push_str(": ");
+        scratch
+            .template
+            .push_str(&scratch.buf[v_off..v_off + v_len]);
     }
-    template.push_str(" }");
-    Some(SplitAttrs { template, dynamic })
+    scratch.template.push_str(" }");
+    Some(dyn_start)
+}
+
+fn push_attr_key(name: &JSXAttributeName<'_>, out: &mut String) {
+    match name {
+        JSXAttributeName::Identifier(id) => out.push_str(id.name.as_str()),
+        JSXAttributeName::NamespacedName(ns) => {
+            out.push_str(ns.namespace.name.as_str());
+            out.push(':');
+            out.push_str(ns.name.name.as_str());
+        }
+    }
 }
 
 /// Bitmask of order-sensitive shorthand slots mutated eagerly by `ui::props::decode`.
@@ -429,31 +489,46 @@ fn alias_mask(key: &str) -> u16 {
     }
 }
 
-fn static_attr_value(value: Option<&JSXAttributeValue<'_>>) -> Option<String> {
+fn write_static_attr_value(value: Option<&JSXAttributeValue<'_>>, out: &mut String) -> bool {
     match value {
-        None => Some("true".to_owned()),
+        None => {
+            out.push_str("true");
+            true
+        }
         Some(JSXAttributeValue::StringLiteral(s)) => {
             let lit = str_lit(s);
             let decoded = decode_jsx_entities(&lit);
-            Some(js_string_literal(&decoded))
+            write_js_string_literal(&decoded, out);
+            true
         }
         Some(JSXAttributeValue::ExpressionContainer(c)) => {
-            let mut expr = c.expression.as_expression()?;
+            let Some(mut expr) = c.expression.as_expression() else {
+                return false;
+            };
             while let Expression::ParenthesizedExpression(p) = expr {
                 expr = &p.expression;
             }
-            static_expr_value(expr)
+            write_static_expr_value(expr, out)
         }
-        Some(JSXAttributeValue::Element(_) | JSXAttributeValue::Fragment(_)) => None,
+        Some(JSXAttributeValue::Element(_) | JSXAttributeValue::Fragment(_)) => false,
     }
 }
 
-fn static_expr_value(expr: &Expression<'_>) -> Option<String> {
+fn write_static_expr_value(expr: &Expression<'_>, out: &mut String) -> bool {
     match expr {
-        Expression::StringLiteral(s) => Some(js_string_literal(&str_lit(s))),
-        Expression::BooleanLiteral(b) => Some(if b.value { "true" } else { "false" }.to_owned()),
-        Expression::NullLiteral(_) => Some("null".to_owned()),
-        Expression::NumericLiteral(n) => format_js_number(n.value),
+        Expression::StringLiteral(s) => {
+            write_js_string_literal(&str_lit(s), out);
+            true
+        }
+        Expression::BooleanLiteral(b) => {
+            out.push_str(if b.value { "true" } else { "false" });
+            true
+        }
+        Expression::NullLiteral(_) => {
+            out.push_str("null");
+            true
+        }
+        Expression::NumericLiteral(n) => write_js_number(n.value, out),
         Expression::UnaryExpression(u)
             if matches!(
                 u.operator,
@@ -465,32 +540,34 @@ fn static_expr_value(expr: &Expression<'_>) -> Option<String> {
                 arg = &p.expression;
             }
             let Expression::NumericLiteral(n) = arg else {
-                return None;
+                return false;
             };
             let val = if u.operator == UnaryOperator::UnaryNegation {
                 -n.value
             } else {
                 n.value
             };
-            format_js_number(val)
+            write_js_number(val, out)
         }
-        _ => None,
+        _ => false,
     }
 }
 
-fn format_js_number(n: f64) -> Option<String> {
+fn write_js_number(n: f64, out: &mut String) -> bool {
     if !n.is_finite() {
-        return None;
+        return false;
     }
     if n == 0.0 {
-        return Some(if n.is_sign_negative() { "-0" } else { "0" }.to_owned());
+        out.push_str(if n.is_sign_negative() { "-0" } else { "0" });
+        return true;
     }
     let abs = n.abs();
     if (1e-6..1e21).contains(&abs) {
-        Some(n.to_string())
+        write!(out, "{n}").ok();
     } else {
-        Some(format!("{n:e}"))
+        write!(out, "{n:e}").ok();
     }
+    true
 }
 
 fn attr_key_str<'a>(name: &'a JSXAttributeName<'a>) -> Cow<'a, str> {
@@ -507,7 +584,7 @@ fn emit_key_str(s: &str, out: &mut String) {
     if !b.is_empty() && is_ident_start(b[0]) && b[1..].iter().all(|&c| is_ident_continue(c)) {
         out.push_str(s);
     } else {
-        out.push_str(&js_string_literal(s));
+        write_js_string_literal(s, out);
     }
 }
 

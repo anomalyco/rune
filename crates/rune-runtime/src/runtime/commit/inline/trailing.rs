@@ -248,45 +248,53 @@ fn custom_last_line_metrics(
     sizes.binary_search_by_key(&idx, |&(i, _)| i).ok().map(|k| sizes[k].1)
 }
 
-fn nth_direct_child(nodes: &[Node], parent_idx: usize, ord: usize) -> Option<(usize, usize)> {
+fn nth_direct_child(
+    nodes: &[Node],
+    topo: &[types::SlotTopo],
+    parent_idx: usize,
+    ord: usize,
+) -> Option<usize> {
     let mut cur = 0usize;
-    let mut scan = parent_idx + 1;
-    while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= parent_idx) {
-        if nodes[scan].parent() == Some(parent_idx) {
-            let start = scan;
-            scan += 1;
-            while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= start) {
-                scan += 1;
-            }
+    let mut c = topo.get(parent_idx)?.first_child;
+    while c != types::TOPO_NONE {
+        let ci = c as usize;
+        if !nodes[ci].geom_flags.is_exiting() {
             if cur == ord {
-                return Some((start, scan));
+                return Some(ci);
             }
             cur += 1;
-        } else {
-            scan += 1;
         }
+        c = topo[ci].next_sibling;
     }
     None
 }
 
-/// Collects every node index using `trailing_on_last_line` directly into the result buffer
-/// (zero-alloc when empty), avoiding a separate temporary parent-index `Vec`.
-fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
-    let mut sizes = Vec::new();
-    if nodes.is_empty() {
-        return sizes;
-    }
-    for (i, n) in nodes.iter().enumerate() {
-        if n.text_spec().is_some_and(|t| {
+/// Collects every present node slot using `trailing_on_last_line` in tree pre-order
+/// (zero-alloc when empty).
+fn collect_trailing_parents(
+    nodes: &[Node],
+    topo: &[types::SlotTopo],
+    root_slot: Option<usize>,
+) -> Vec<usize> {
+    let mut parents = Vec::new();
+    let Some(root) = root_slot.filter(|&r| {
+        r < nodes.len() && r < topo.len() && !nodes[r].geom_flags.is_exiting()
+    }) else {
+        return parents;
+    };
+    let mut cur = Some(root);
+    while let Some(i) = cur {
+        if nodes[i].text_spec().is_some_and(|t| {
             t.cold
                 .get()
                 .and_then(|c| c.rare.get())
                 .is_some_and(|r| r.trailing_last_line.is_some())
         }) {
-            sizes.push((i, [0.0, 0.0]));
+            parents.push(i);
         }
+        cur = super::next_present_in_subtree(nodes, topo, root, i, true);
     }
-    sizes
+    parents
 }
 
 /// Measures every [`El::trailing_on_last_line`](crate::El::trailing_on_last_line) child once at
@@ -296,20 +304,22 @@ fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
 #[doc(hidden)] pub fn measure_trailing_children(
     taffy: &mut LayoutEngine,
     nodes: &[Node],
+    topo: &[types::SlotTopo],
+    root_slot: Option<usize>,
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
 ) -> Vec<(usize, [f32; 2])> {
-    let mut sizes = collect_trailing_parents(nodes);
-    if sizes.is_empty() {
-        return sizes;
+    let parents = collect_trailing_parents(nodes, topo, root_slot);
+    if parents.is_empty() {
+        return Vec::new();
     }
-    // Measure post-order so nested trailing children are solved first; filling from the back keeps
-    // `&sizes[k + 1..]` strictly ascending by node index.
-    for k in (0..sizes.len()).rev() {
-        let parent_idx = sizes[k].0;
+    // Measure in reverse pre-order so nested trailing children are solved first, and insert each
+    // result in ascending slot order so `trailing_size` can binary-search sparse slot indices.
+    let mut sizes: Vec<(usize, [f32; 2])> = Vec::with_capacity(parents.len());
+    for &parent_idx in parents.iter().rev() {
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
-        let sz = if let Some((child_idx, _)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
+        let sz = if let Some(child_idx) = nth_direct_child(nodes, topo, parent_idx, trailing.child as usize) {
             let room = Size {
                 width: AvailableSpace::MaxContent,
                 height: AvailableSpace::MaxContent,
@@ -322,73 +332,84 @@ fn collect_trailing_parents(nodes: &[Node]) -> Vec<(usize, [f32; 2])> {
                 tables,
                 text,
                 scale,
-                &sizes[k + 1..],
+                &sizes,
             );
             let l = taffy.box_layout(nodes[child_idx].taffy);
             [l.w.max(0.0), l.h.max(0.0)]
         } else {
             [0.0, 0.0]
         };
-        sizes[k].1 = sz;
+        let pos = sizes.partition_point(|&(i, _)| i < parent_idx);
+        sizes.insert(pos, (parent_idx, sz));
     }
     sizes
 }
 
 /// Like [`measure_trailing_children`], releasing preserved text layouts on re-measured leaves.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn measure_trailing_children_mut(
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
+    topo: &[types::SlotTopo],
+    root_slot: Option<usize>,
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
     departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, None, departing_glides)
+    measure_trailing_children_mut_inner(taffy, nodes, topo, root_slot, tables, text, scale, None, departing_glides)
 }
 
 /// Like [`measure_trailing_children_mut`], recording released leaves for in-place `live_size`.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn measure_trailing_children_recording(
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
+    topo: &[types::SlotTopo],
+    root_slot: Option<usize>,
     tables: &types::NodeTables,
     overrides: &HashMap<NodeId, MRect>,
     text: &mut TextSystem,
     scale: f32,
     released: &mut text_layout::ReleasedTextMap,
 ) -> Vec<(usize, [f32; 2])> {
-    measure_trailing_children_mut_inner(taffy, nodes, tables, text, scale, Some((released, overrides)), None)
+    measure_trailing_children_mut_inner(taffy, nodes, topo, root_slot, tables, text, scale, Some((released, overrides)), None)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn measure_trailing_children_mut_inner(
     taffy: &mut LayoutEngine,
     nodes: &mut [Node],
+    topo: &[types::SlotTopo],
+    root_slot: Option<usize>,
     tables: &types::NodeTables,
     text: &mut TextSystem,
     scale: f32,
     mut released: Option<(&mut text_layout::ReleasedTextMap, &HashMap<NodeId, MRect>)>,
     mut departing_glides: Option<&mut crate::runtime::motion::tracks::DepartingGlides>,
 ) -> Vec<(usize, [f32; 2])> {
-    let mut sizes = collect_trailing_parents(nodes);
-    if sizes.is_empty() {
-        return sizes;
+    let parents = collect_trailing_parents(nodes, topo, root_slot);
+    if parents.is_empty() {
+        return Vec::new();
     }
-    for k in (0..sizes.len()).rev() {
-        let parent_idx = sizes[k].0;
+    let mut sizes: Vec<(usize, [f32; 2])> = Vec::with_capacity(parents.len());
+    for &parent_idx in parents.iter().rev() {
         let trailing = nodes[parent_idx].text_spec().unwrap().cold.trailing_last_line.unwrap();
-        let sz = if let Some((child_idx, sub_end)) = nth_direct_child(nodes, parent_idx, trailing.child as usize) {
+        let sz = if let Some(child_idx) = nth_direct_child(nodes, topo, parent_idx, trailing.child as usize) {
             let room = Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent };
             let child_taffy = nodes[child_idx].taffy;
             if let Some((released, overrides)) = released.as_mut() {
-                text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, overrides, child_idx..sub_end, text, scale, &sizes[k + 1..], released);
+                text_layout::compute_layout_with_trailing_live(taffy, child_taffy, room, false, nodes, tables, overrides, topo, &[], Some(child_idx), text, scale, &sizes, released);
             } else {
-                text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes[k + 1..], departing_glides.as_deref_mut());
+                text_layout::compute_layout_with_trailing_mut(taffy, child_taffy, room, nodes, tables, text, scale, &sizes, departing_glides.as_deref_mut());
             }
             let l = taffy.box_layout(child_taffy);
             [l.w.max(0.0), l.h.max(0.0)]
         } else {
             [0.0, 0.0]
         };
-        sizes[k].1 = sz;
+        let pos = sizes.partition_point(|&(i, _)| i < parent_idx);
+        sizes.insert(pos, (parent_idx, sz));
     }
     sizes
 }

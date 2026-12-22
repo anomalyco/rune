@@ -25,16 +25,20 @@ fn assert_same_state<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, st
         fb.tree.live_len(),
         "{step}: node count"
     );
-    for (idx, (a, b)) in ma.tree.iter_nodes().zip(fb.tree.iter_nodes()).enumerate() {
+    for (idx, ((sa, a), (sb, b))) in ma.tree.walk_nodes().zip(fb.tree.walk_nodes()).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] ({}) id", a.path);
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
         assert_eq!(a.key, b.key, "{step}: node[{idx}] key");
         assert_eq!(a.role(), b.role(), "{step}: node[{idx}] role");
         assert_eq!(a.label, b.label, "{step}: node[{idx}] label");
-        assert_eq!(a.parent(), b.parent(), "{step}: node[{idx}] parent");
-        assert_eq!(ma.node_local(idx), fb.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(
-            ma.node_target(idx), fb.node_target(idx),
+            a.parent().and_then(|p| ma.tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| fb.tree.get_node(p)).map(|n| n.path.as_str()),
+            "{step}: node[{idx}] parent",
+        );
+        assert_eq!(ma.node_local(sa), fb.node_local(sb), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(
+            ma.node_target(sa), fb.node_target(sb),
             "{step}: node[{idx}] target ({})",
             a.path
         );
@@ -143,7 +147,6 @@ fn test_inherited() -> InheritedFlatten {
 fn stub_node(id: u64) -> Node {
     let mut flags = types::NodeFlags::default();
     flags.set(types::NodeFlags::IN_FLOW, true);
-    flags.set(types::NodeFlags::MOVED_STUB, true);
     Node {
         id: NodeId(id),
         path: types::NodePath::empty(),
@@ -172,107 +175,88 @@ fn hot_struct_sizes_stay_locked() {
 }
 
 #[test]
-fn commit_flattened_rebases_multi_child_sibling_spans_and_rejects_gaps_or_rebased_paths() {
-    let old_nodes: Vec<Node> = (0..20).map(|i| stub_node(100 + i as u64)).collect();
-    let new_nodes: Vec<Node> = (0..24).map(|i| stub_node(200 + i as u64)).collect();
+fn commit_flattened_retains_sparse_sibling_spans_and_remaps_slots() {
+    let mut tree = types::TreeState::new();
+    for i in 0..24usize {
+        let mut n = stub_node(100 + i as u64);
+        n.taffy = SlotId(i as u32);
+        let parent = match i {
+            0 => None,
+            3 | 4 => Some(2),
+            6 | 7 => Some(5),
+            _ => Some(0),
+        };
+        n.set_parent(parent);
+        tree.push_node_for_test(n);
+    }
+    tree.sync_topo();
 
-    let flat_at = |start: usize, len: usize| FlattenedMemo {
-        start,
-        len,
-        root_id: old_nodes[start].id,
-        last_id: old_nodes[start + len - 1].id,
-        inherited: test_inherited(),
-        hover_within: None,
-        flags: FlattenedMemo::slice_flags(&old_nodes[start..start + len]),
+    let span_for = |tree: &types::TreeState, roots: &[usize], node_count: usize| {
+        let root_ids = roots.iter().map(|&r| tree.node(r).id.0).collect();
+        FlattenedSiblingSpan {
+            roots: rune_core::SmallVec::from(roots),
+            node_count,
+            root_ids,
+            inherited: test_inherited(),
+            hover_within: None,
+            flags: FlattenedMemo::roots_flags(tree, roots),
+        }
     };
 
     let mut cache = MemoReuseCache::default();
-    // Range 0 spans two adjacent direct children [2..5) + [5..8) shifted by +2 -> [4..10).
-    let k0 = SiblingSpanKey {
-        built_id: 10,
-        range_idx: 0,
-    };
-    cache.flattened_siblings.insert(k0, flat_at(2, 6));
-    // Range 1 spans [10..12) + gap [12..13) + [13..15) -> must drop.
-    let k1 = SiblingSpanKey {
-        built_id: 10,
-        range_idx: 1,
-    };
-    cache.flattened_siblings.insert(k1, flat_at(10, 5));
-    // Range 2 spans [15..18) with same_path = false -> must drop (same-path only).
-    let k2 = SiblingSpanKey {
-        built_id: 10,
-        range_idx: 2,
-    };
-    cache.flattened_siblings.insert(k2, flat_at(15, 3));
+    // Range 0 spans two present direct roots [2, 5] (6 nodes total) -> survives.
+    let k0 = SiblingSpanKey { built_id: 10, range_idx: 0 };
+    cache.flattened_siblings.insert(k0, span_for(&tree, &[2, 5], 6));
+    // Range 1 has a root marked exiting before commit -> must drop.
+    let k1 = SiblingSpanKey { built_id: 10, range_idx: 1 };
+    cache.flattened_siblings.insert(k1, span_for(&tree, &[10, 11], 2));
+    // Range 2 has a root whose NodeId changed -> must drop.
+    let k2 = SiblingSpanKey { built_id: 10, range_idx: 2 };
+    cache.flattened_siblings.insert(k2, span_for(&tree, &[15, 16], 2));
+    // Range 3 has a root marked REBUILT in `delta.updated` -> dropped by `evict_rebuilt_roots`.
+    let k3 = SiblingSpanKey { built_id: 10, range_idx: 3 };
+    cache.flattened_siblings.insert(k3, span_for(&tree, &[17, 18], 2));
 
-    let reused = vec![
-        ReusedSpan {
-            new_start: 4,
-            old_start: 2,
-            len: 3,
-            same_path: true,
-            moved: true,
-        },
-        ReusedSpan {
-            new_start: 7,
-            old_start: 5,
-            len: 3,
-            same_path: true,
-            moved: true,
-        },
-        ReusedSpan {
-            new_start: 11,
-            old_start: 10,
-            len: 2,
-            same_path: true,
-            moved: true,
-        },
-        ReusedSpan {
-            new_start: 14,
-            old_start: 13,
-            len: 2,
-            same_path: true,
-            moved: true,
-        },
-        ReusedSpan {
-            new_start: 16,
-            old_start: 15,
-            len: 3,
-            same_path: false,
-            moved: false,
-        },
-    ];
-    let k_new = SiblingSpanKey {
-        built_id: 20,
-        range_idx: 0,
-    };
+    tree.set_slot_exiting_for_test(11, true);
+    tree.sync_topo();
+    tree.node_mut(16).id = NodeId(999);
+    tree.node_mut(17).flags.set(types::NodeFlags::REBUILT, true);
+    let mut delta = types::CommitDelta::default();
+    delta.updated.push(17);
+
+    let k_new = SiblingSpanKey { built_id: 20, range_idx: 0 };
     let pending = vec![PendingFlat {
         target: FlatTarget::Sibling(k_new),
-        start: 19,
-        len: 3,
+        root_slot: 19,
+        sibling_roots: rune_core::SmallVec::from([19usize, 20, 21].as_slice()),
+        node_count: 3,
         inherited: test_inherited(),
         hover_within: None,
     }];
 
-    cache.commit_flattened(&new_nodes, new_nodes.len(), Some(pending), reused);
+    cache.evict_rebuilt_roots(&tree, &delta);
+    cache.commit_flattened(&tree, Some(pending));
 
-    assert_eq!(cache.flattened_siblings[&k0].start, 4);
-    assert_eq!(cache.flattened_siblings[&k0].len, 6);
-    assert_eq!(cache.flattened_siblings[&k0].root_id, NodeId(102));
+    assert_eq!(cache.flattened_siblings[&k0].roots.as_slice(), &[2, 5]);
+    assert_eq!(cache.flattened_siblings[&k0].node_count, 6);
+    assert_eq!(cache.flattened_siblings[&k0].root_ids.as_slice(), &[102, 105]);
     assert!(!cache.flattened_siblings.contains_key(&k1));
     assert!(!cache.flattened_siblings.contains_key(&k2));
-    assert_eq!(cache.flattened_siblings[&k_new].start, 19);
-    assert_eq!(cache.flattened_siblings[&k_new].len, 3);
+    assert!(!cache.flattened_siblings.contains_key(&k3));
+    assert_eq!(cache.flattened_siblings[&k_new].roots.as_slice(), &[19, 20, 21]);
+    assert_eq!(cache.flattened_siblings[&k_new].node_count, 3);
+    assert_eq!(cache.flattened_siblings[&k_new].root_ids.as_slice(), &[119, 120, 121]);
 
-    // `on_prune` compacts and drops non-contiguous entries cleanly.
-    let mut remap = vec![None; new_nodes.len()];
-    for (dst, slot) in remap.iter_mut().enumerate().take(22) {
-        *slot = Some(dst);
+    // `remap_all_slots` rewrites surviving roots and drops spans with any unmapped root.
+    let mut remap = vec![u32::MAX; tree.slot_cap()];
+    for (slot, dst) in remap.iter_mut().enumerate().take(21) {
+        *dst = slot as u32;
     }
-    cache.on_prune(&remap);
-    assert_eq!(cache.flattened_siblings[&k0].start, 4);
-    assert_eq!(cache.flattened_siblings[&k_new].start, 19);
+    remap[2] = 1;
+    remap[5] = 3;
+    cache.remap_all_slots(&remap);
+    assert_eq!(cache.flattened_siblings[&k0].roots.as_slice(), &[1, 3]);
+    assert!(!cache.flattened_siblings.contains_key(&k_new));
 }
 
 struct SiblingReuseState {

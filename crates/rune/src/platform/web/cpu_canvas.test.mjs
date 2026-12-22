@@ -220,9 +220,9 @@ test('putRgbaStrip uploads full and partial multi-strip (> 256 rows) frames with
     }
 });
 
-test('putRgbaStrip uploads a 2x-capped permanent 3x-phone buffer (880 x 1912) in 8 bounded 256-row strips', () => {
-    const w = 880;
-    const h = 1912;
+test('putRgbaStrip uploads a native permanent 3x-phone buffer (1320 x 2868) in 12 bounded 256-row strips', () => {
+    const w = 1320;
+    const h = 2868;
     const stripH = 256;
     const strip = makeImageData(w, stripH, 0);
     const ctx = makeCtx();
@@ -233,10 +233,10 @@ test('putRgbaStrip uploads a 2x-capped permanent 3x-phone buffer (880 x 1912) in
         if (y0 + chunkH === h) rgba.set([66, 55, 44, 255], (chunkH - 1) * w * 4);
         assert.equal(putRgbaStrip(ctx, strip, rgba, 0, y0, w, chunkH), true);
     }
-    assert.equal(ctx.calls.length, 8);
+    assert.equal(ctx.calls.length, 12);
     assert.deepEqual(ctx.calls[0], { imageData: strip, dx: 0, dy: 0, dirtyX: 0, dirtyY: 0, dirtyW: w, dirtyH: 256 });
-    assert.deepEqual(ctx.calls[7], { imageData: strip, dx: 0, dy: 7 * 256, dirtyX: 0, dirtyY: 0, dirtyW: w, dirtyH: 120 });
-    const lastInStrip = 119 * w * 4;
+    assert.deepEqual(ctx.calls[11], { imageData: strip, dx: 0, dy: 11 * 256, dirtyX: 0, dirtyY: 0, dirtyW: w, dirtyH: 52 });
+    const lastInStrip = 51 * w * 4;
     assert.deepEqual([...strip.data.slice(lastInStrip, lastInStrip + 4)], [66, 55, 44, 255]);
 });
 

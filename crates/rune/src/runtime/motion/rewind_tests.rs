@@ -73,7 +73,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
             "{public_key} must not have IN_SECURE"
         );
         assert!(!rt.tree.node_is_secure(idx));
-        assert!(!types::TreeState::node_is_secure_in(&rt.tree.nodes, idx));
+        assert!(!types::TreeState::node_is_secure_in(rt.tree.slots_slice(), idx));
     }
 
     for secure_key in [
@@ -92,7 +92,7 @@ fn flatten_propagates_in_secure_top_down_from_secure_redacted_and_input_ancestor
             "{secure_key} must propagate IN_SECURE"
         );
         assert!(rt.tree.node_is_secure(idx));
-        assert!(types::TreeState::node_is_secure_in(&rt.tree.nodes, idx));
+        assert!(types::TreeState::node_is_secure_in(rt.tree.slots_slice(), idx));
     }
 }
 
@@ -193,7 +193,7 @@ fn has_secure_nodes_and_record_rewind_redact_memo_and_exiting_children_under_tog
     for (i, _) in rt.tree.iter_slot_nodes() {
         assert_eq!(
             rt.tree.node_is_secure(i),
-            types::TreeState::node_is_secure_in(&rt.tree.nodes, i),
+            types::TreeState::node_is_secure_in(rt.tree.slots_slice(), i),
             "node_is_secure diverged at index {i}"
         );
     }
@@ -364,7 +364,8 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
     }
 
     let mut rt = Runtime::new(true, view, (200.0, 120.0), Env::new(true, 1.0));
-    let saved_nodes = std::mem::take(&mut rt.tree.nodes);
+    let mut empty_nodes = Vec::new();
+    let saved_tree = rt.tree.swap_in_dense_preview(&mut empty_nodes);
     let saved_origins = std::mem::take(&mut rt.tree.root_origins);
     {
         let _scope = obs.scope_stages(Some(1));
@@ -375,7 +376,7 @@ fn prune_exited_attributes_work_to_apply_frame_stage_only_when_nodes_exist() {
         "empty tree prune_exited must not emit Apply stage: {:?}",
         *events.borrow()
     );
-    rt.tree.nodes = saved_nodes;
+    rt.tree.restore_after_dense_preview(&mut empty_nodes, saved_tree);
     rt.tree.root_origins = saved_origins;
 
     rt.frame(0.0);
@@ -425,8 +426,8 @@ fn record_rewind_reference<S: 'static>(rt: &Runtime<S>, ref_r: &Rewind) {
     let c = rt.core();
     let mut tape = ref_r.lock();
     tape.begin(c.clock, c.viewport);
-    if c.paint.drawn.len() == c.tree.live_len()
-        && c.paint.inh_scratch.len() == c.tree.live_len()
+    if c.paint.drawn.len() == c.tree.slot_cap()
+        && c.paint.inh_scratch.len() == c.tree.slot_cap()
     {
         for (i, n) in c.tree.walk_nodes() {
             if (n.key.is_none() && n.trace_name.is_none()) || !c.paint.was_seen(i, true) {
@@ -802,6 +803,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
     };
     let (id_a, id_b, id_c) = (find_id(&rt, "a"), find_id(&rt, "b"), find_id(&rt, "c"));
     let slot_a0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_a).unwrap();
+    let dfs_a0 = rt.core().tree.walk_present().position(|s| s == slot_a0.0 as usize).unwrap();
     let slot_b0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_b).unwrap();
     let slot_c0 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_c).unwrap();
     assert!(rt.core().motion.rewind_cache.borrow().is_baseline_synced());
@@ -824,7 +826,8 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
     assert_eq!(rt.state.rewind.lock().serial(), serial0);
     assert_eq!((unch1, delta1), (unch0 + 1, delta0));
     let slot_a1 = rt.core().motion.rewind_cache.borrow().slot_for_node(id_a).unwrap();
-    assert_eq!(slot_a1.0, slot_a0.0 + 1);
+    assert_eq!(slot_a1.0, slot_a0.0, "stable SlotId keeps node a at its slot");
+    assert_eq!(rt.core().tree.walk_present().position(|s| s == slot_a1.0 as usize), Some(dfs_a0 + 1), "leading filler shifts node a by +1 in DFS order");
     assert_eq!((slot_a1.1, slot_a1.2, slot_a1.3, slot_a1.4, slot_a1.5), (slot_a0.1, slot_a0.2, slot_a0.3, slot_a0.4, true));
     assert!(rt.core().motion.rewind_cache.borrow().is_baseline_synced());
 
@@ -859,7 +862,11 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let c = rt.core().motion.rewind_cache.borrow();
         (c.slot_for_node(id_a).unwrap(), c.slot_for_node(id_b).unwrap(), c.slot_for_node(id_c).unwrap())
     };
-    assert!(sc2.0 < sa2.0 && sa2.0 < sb2.0);
+    assert_eq!((sa2.0, sb2.0, sc2.0), (slot_a0.0, slot_b0.0, slot_c0.0));
+    let pos_a = rt.core().tree.walk_present().position(|s| s == sa2.0 as usize).unwrap();
+    let pos_b = rt.core().tree.walk_present().position(|s| s == sb2.0 as usize).unwrap();
+    let pos_c = rt.core().tree.walk_present().position(|s| s == sc2.0 as usize).unwrap();
+    assert!(pos_c < pos_a && pos_a < pos_b, "reordered DFS order c < a < b: ({pos_c}, {pos_a}, {pos_b})");
     assert_eq!((sa2.2, sb2.2, sc2.2), (slot_a0.2, slot_b0.2, slot_c0.2));
     assert_clips_equal("reordered", &rt.state.rewind, &ref_r);
 
@@ -902,7 +909,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let targets = lists.rewind_targets_tree(&core.tree);
         let without_last = &targets[..targets.len() - 1];
         let mut c = core.motion.rewind_cache.borrow_mut();
-        assert!(!c.rebuild_for_test(tape_id, &core.tree.nodes, ng, epoch, serial, delta_epoch, true, false, without_last, |_| None));
+        assert!(!c.rebuild_for_test(tape_id, core.tree.slots_slice(), ng, epoch, serial, delta_epoch, true, false, without_last, |_| None));
         assert!(!c.is_baseline_synced());
     }
     for (tid_off, ep_off, ser_off, de_off, secure) in [
@@ -924,7 +931,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         assert!(c.is_baseline_synced());
         assert!(!c.rebuild_for_test(
             tid + tid_off,
-            &core.tree.nodes,
+            core.tree.slots_slice(),
             ng,
             ep + ep_off,
             ser + ser_off,
@@ -951,7 +958,7 @@ fn incremental_rewind_target_cache_carries_surviving_nodes_and_invalidates_on_br
         let lists = core.node_lists();
         let ng = core.tree.nodes_gen();
         let mut c = core.motion.rewind_cache.borrow_mut();
-        assert!(!c.rebuild_for_test(tid, &core.tree.nodes, ng, ep, ser, de, true, false, lists.rewind_targets_tree(&core.tree), |_| None));
+        assert!(!c.rebuild_for_test(tid, core.tree.slots_slice(), ng, ep, ser, de, true, false, lists.rewind_targets_tree(&core.tree), |_| None));
         assert!(!c.is_baseline_synced());
         core.tree.node_mut(e_idx).path = orig_path;
         core.tree.nodes_changed();

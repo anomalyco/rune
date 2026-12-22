@@ -290,8 +290,8 @@ fn hiding_preceding_sibling_portal_preserves_keyed_portal_identity_and_focus() {
     let paths: Vec<&str> = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .filter(|n| n.key.as_deref() == Some("menu"))
         .map(|n| n.path.as_str())
         .collect();

@@ -40,22 +40,83 @@ use super::*;
 #[doc(hidden)] pub const F_SETTLE_ANNOUNCE: u64 = 1 << 36;
 #[doc(hidden)] pub const F_RIDE_BOTTOM: u64 = 1 << 37;
 
-/// Sparse node-flag and input-routing summary for `0..present_len`, carried across `memo_reused`
-/// spans so `apply` populates `TreeState` flags and `InputIndices` without a full-tree scan.
-#[derive(Default)]
+const L_VERSIONED_SHAPES: u32 = 1 << 0;
+const L_RETURN_TO: u32 = 1 << 1;
+const L_KEY_LAYERS: u32 = 1 << 2;
+const L_ABOVE_OVERLAYS: u32 = 1 << 3;
+const L_ABOVE_BACKDROPS: u32 = 1 << 4;
+const L_SPAN_Y: u32 = 1 << 5;
+const L_INPUTS: u32 = 1 << 6;
+const L_DEFAULT_BUTTONS: u32 = 1 << 7;
+const L_ESCAPE: u32 = 1 << 8;
+const L_KEY_UP: u32 = 1 << 9;
+const L_ANY_PRESS: u32 = 1 << 10;
+const L_MODAL: u32 = 1 << 11;
+const L_PORTAL_ROOTS: u32 = 1 << 12;
+const L_MODAL_EXEMPT: u32 = 1 << 13;
+const L_EL_DATA: u32 = 1 << 14;
+const L_MOUNT: u32 = 1 << 15;
+const L_UNMOUNT: u32 = 1 << 16;
+
+#[inline]
+fn add_flag_bits(counts: &mut [u32; 64], flag_bits: &mut u64, mut bits: u64) {
+    while bits != 0 {
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        counts[bit] = counts[bit].saturating_add(1);
+        *flag_bits |= 1u64 << bit;
+    }
+}
+
+#[inline]
+fn sub_flag_bits(counts: &mut [u32; 64], flag_bits: &mut u64, mut bits: u64) {
+    while bits != 0 {
+        let bit = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let next = counts[bit].saturating_sub(1);
+        counts[bit] = next;
+        if next == 0 {
+            *flag_bits &= !(1u64 << bit);
+        }
+    }
+}
+
+#[inline]
+fn insert_sorted(v: &mut Vec<usize>, idx: usize) {
+    if v.last().is_none_or(|&last| last < idx) {
+        v.push(idx);
+    } else if let Err(pos) = v.binary_search(&idx) {
+        v.insert(pos, idx);
+    }
+}
+
+#[inline]
+fn remove_sorted(v: &mut Vec<usize>, idx: usize) {
+    if v.last() == Some(&idx) {
+        v.pop();
+    } else if let Ok(pos) = v.binary_search(&idx) {
+        v.remove(pos);
+    }
+}
+
+/// Sparse node-flag and input-routing summary for present slots, updated incrementally in place in
+/// `O(|delta|)` so `apply` and `prune_exited` populate `TreeState` flags and `InputIndices`
+/// without a full-tree scan.
 #[doc(hidden)] pub struct FlagSummary {
-    /// Sorted `(node_idx, bits)` entries for nodes in `0..present_len` with any non-zero flag bit.
+    /// Sorted `(node_idx, bits)` entries for present slots with any non-zero flag bit.
     #[doc(hidden)] pub flag_nodes: Vec<(usize, u64)>,
     /// Bitwise OR of every `bits` entry in `flag_nodes`.
     #[doc(hidden)] pub flag_bits: u64,
-    /// Sorted `(node_idx, packed_stops)` for nodes specifying explicit `ScrollFade::stops`.
+    /// Per-bit refcount backing `flag_bits` for O(1) incremental flag clears.
+    #[doc(hidden)] pub flag_counts: [u32; 64],
+    /// Sorted `(node_idx, packed_stops)` for present slots specifying explicit `ScrollFade::stops`.
     #[doc(hidden)] pub fade_stops: Vec<(usize, [f32; 2])>,
     #[doc(hidden)] pub versioned_shape_nodes: Vec<usize>,
-    /// Sorted indices in `0..present_len` with `focus.return_to.is_some()`.
+    /// Sorted present slots with `focus.return_to.is_some()`.
     #[doc(hidden)] pub return_to: Vec<usize>,
     #[doc(hidden)] pub key_layers: Vec<usize>,
     #[doc(hidden)] pub above_overlays: Vec<usize>,
-    /// Sorted indices in `0..present_len` carrying `El::anchored_backdrop` (`above.backdrop`).
+    /// Sorted present slots carrying `El::anchored_backdrop` (`above.backdrop`).
     #[doc(hidden)] pub above_backdrops: Vec<usize>,
     #[doc(hidden)] pub span_y_nodes: Vec<usize>,
     #[doc(hidden)] pub inputs: Vec<usize>,
@@ -65,18 +126,69 @@ use super::*;
     #[doc(hidden)] pub any_press_nodes: Vec<usize>,
     #[doc(hidden)] pub modal_nodes: Vec<usize>,
     #[doc(hidden)] pub portal_roots: Vec<usize>,
-    /// Sorted indices in `0..present_len` carrying `El::modal_exempt` or a built-in window
-    /// caption key (`BUTTONS_KEY`, `EDGES_KEY`, `HEADERBAR_KEY`).
+    /// Sorted present slots carrying `El::modal_exempt` or a built-in window caption key
+    /// (`BUTTONS_KEY`, `EDGES_KEY`, `HEADERBAR_KEY`).
     #[doc(hidden)] pub modal_exempt_nodes: Vec<usize>,
-    /// Sorted indices in `0..present_len` carrying one or more `El::data` attachments.
+    /// Sorted present slots carrying one or more `El::data` attachments.
     #[doc(hidden)] pub el_data_nodes: Vec<usize>,
-    /// Sorted indices in `0..present_len` carrying an `El::on_mount` handler.
+    /// Sorted present slots carrying an `El::on_mount` handler.
     #[doc(hidden)] pub mount_nodes: Vec<usize>,
-    /// Sorted indices in `0..present_len` carrying an `El::on_unmount` handler.
+    /// Sorted present slots carrying an `El::on_unmount` handler.
     #[doc(hidden)] pub unmount_nodes: Vec<usize>,
 }
 
+impl Default for FlagSummary {
+    fn default() -> Self {
+        Self {
+            flag_nodes: Vec::new(),
+            flag_bits: 0,
+            flag_counts: [0; 64],
+            fade_stops: Vec::new(),
+            versioned_shape_nodes: Vec::new(),
+            return_to: Vec::new(),
+            key_layers: Vec::new(),
+            above_overlays: Vec::new(),
+            above_backdrops: Vec::new(),
+            span_y_nodes: Vec::new(),
+            inputs: Vec::new(),
+            default_buttons: Vec::new(),
+            escape_nodes: Vec::new(),
+            key_up_nodes: Vec::new(),
+            any_press_nodes: Vec::new(),
+            modal_nodes: Vec::new(),
+            portal_roots: Vec::new(),
+            modal_exempt_nodes: Vec::new(),
+            el_data_nodes: Vec::new(),
+            mount_nodes: Vec::new(),
+            unmount_nodes: Vec::new(),
+        }
+    }
+}
+
 impl FlagSummary {
+    #[inline(always)]
+    fn sparse_lists_mut(&mut self) -> [&mut Vec<usize>; 17] {
+        [
+            &mut self.versioned_shape_nodes,
+            &mut self.return_to,
+            &mut self.key_layers,
+            &mut self.above_overlays,
+            &mut self.above_backdrops,
+            &mut self.span_y_nodes,
+            &mut self.inputs,
+            &mut self.default_buttons,
+            &mut self.escape_nodes,
+            &mut self.key_up_nodes,
+            &mut self.any_press_nodes,
+            &mut self.modal_nodes,
+            &mut self.portal_roots,
+            &mut self.modal_exempt_nodes,
+            &mut self.el_data_nodes,
+            &mut self.mount_nodes,
+            &mut self.unmount_nodes,
+        ]
+    }
+
     #[inline]
     #[doc(hidden)] pub fn has_sticky(&self) -> bool {
         (self.flag_bits & F_STICKY) != 0
@@ -90,148 +202,122 @@ impl FlagSummary {
     #[doc(hidden)] pub fn clear(&mut self) {
         self.flag_nodes.clear();
         self.flag_bits = 0;
+        self.flag_counts = [0; 64];
         self.fade_stops.clear();
-        self.versioned_shape_nodes.clear();
-        self.return_to.clear();
-        self.key_layers.clear();
-        self.above_overlays.clear();
-        self.above_backdrops.clear();
-        self.span_y_nodes.clear();
-        self.inputs.clear();
-        self.default_buttons.clear();
-        self.escape_nodes.clear();
-        self.key_up_nodes.clear();
-        self.any_press_nodes.clear();
-        self.modal_nodes.clear();
-        self.portal_roots.clear();
-        self.modal_exempt_nodes.clear();
-        self.el_data_nodes.clear();
-        self.mount_nodes.clear();
-        self.unmount_nodes.clear();
+        for v in self.sparse_lists_mut() {
+            v.clear();
+        }
     }
 
     #[inline]
     #[doc(hidden)] pub fn record_node(&mut self, node_idx: usize, n: &Node) {
-        let bits = classify_node_flags(
-            node_idx,
-            n,
-            &mut self.key_layers,
-            &mut self.above_overlays,
-            &mut self.span_y_nodes,
-            &mut self.inputs,
-            &mut self.default_buttons,
-            &mut self.escape_nodes,
-            &mut self.key_up_nodes,
-            &mut self.any_press_nodes,
-            &mut self.modal_nodes,
-            &mut self.portal_roots,
-            &mut self.versioned_shape_nodes,
-            |i| self.return_to.push(i),
-            |packed| self.fade_stops.push((node_idx, packed)),
-        );
-        if n.cold.get().is_some_and(|c| c.modal_exempt)
-            || matches!(
-                n.key.as_deref(),
-                Some(
-                    crate::titlebar::BUTTONS_KEY
-                        | crate::titlebar::EDGES_KEY
-                        | crate::titlebar::HEADERBAR_KEY
-                )
-            )
-        {
-            self.modal_exempt_nodes.push(node_idx);
+        let (bits, mut mask, fade) = inspect_node_flags(node_idx, n);
+        if mask != 0 {
+            let mut lists = self.sparse_lists_mut();
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                lists[k].push(node_idx);
+            }
         }
-        if n.cold.get().is_some_and(|c| !c.data.is_empty()) {
-            self.el_data_nodes.push(node_idx);
+        if let Some(packed) = fade {
+            self.fade_stops.push((node_idx, packed));
         }
         if bits != 0 {
-            if (bits & F_ABOVE) != 0 && self.above_overlays.last().copied() != Some(node_idx) {
-                self.above_backdrops.push(node_idx);
-            }
-            if (bits & F_MOUNT) != 0 {
-                self.mount_nodes.push(node_idx);
-            }
-            if (bits & F_UNMOUNT) != 0 {
-                self.unmount_nodes.push(node_idx);
-            }
             self.flag_nodes.push((node_idx, bits));
-            self.flag_bits |= bits;
+            add_flag_bits(&mut self.flag_counts, &mut self.flag_bits, bits);
         }
     }
 
-    /// Carries every sparse flag and input-routing entry in `old_start..old_end` from `prev` into
-    /// `self`, shifted to `new_start`, re-evaluating `F_NON_PREORDER` at the span root `new_start`.
+    /// Sorts `flag_nodes`, `fade_stops`, and every sparse slot list ascending by `NodeSlot` after
+    /// a full traversal in non-monotonic slot order (e.g. `TreeState::walk_present_nodes`).
+    #[doc(hidden)] pub fn sort_lists(&mut self) {
+        if self.flag_nodes.len() > 1 && !self.flag_nodes.windows(2).all(|w| w[0].0 < w[1].0) {
+            self.flag_nodes.sort_unstable_by_key(|&(i, _)| i);
+        }
+        if self.fade_stops.len() > 1 && !self.fade_stops.windows(2).all(|w| w[0].0 < w[1].0) {
+            self.fade_stops.sort_unstable_by_key(|&(i, _)| i);
+        }
+        for v in self.sparse_lists_mut() {
+            if v.len() > 1 && !v.windows(2).all(|w| w[0] < w[1]) {
+                v.sort_unstable();
+            }
+        }
+    }
+
+    /// Removes `node_idx` (whose prior payload was `n`) from every sparse list it belonged to and
+    /// decrements `flag_counts` using the stored `flag_nodes` mask (so later in-place `IN_SECURE`
+    /// propagation on `n` never drifts `flag_counts`).
     #[inline]
-    #[doc(hidden)] pub fn carry_range(
-        &mut self,
-        prev: &Self,
-        old_start: usize,
-        old_end: usize,
-        new_start: usize,
-        root_non_preorder: bool,
-    ) {
-        let lo = prev.flag_nodes.partition_point(|&(i, _)| i < old_start);
-        let mut rest = &prev.flag_nodes[lo..];
-        if let Some(&(oi, old_bits)) = rest.first()
-            && oi == old_start
+    #[doc(hidden)] pub fn remove_node(&mut self, node_idx: usize, n: &Node) {
+        let (bits, mut mask, fade) = inspect_node_flags(node_idx, n);
+        if bits != 0 && !self.flag_nodes.is_empty() {
+            if self.flag_nodes.last().is_some_and(|&(i, _)| i == node_idx) {
+                let (_, old_bits) = self.flag_nodes.pop().unwrap_or((0, 0));
+                sub_flag_bits(&mut self.flag_counts, &mut self.flag_bits, old_bits);
+            } else if let Ok(pos) = self.flag_nodes.binary_search_by_key(&node_idx, |&(i, _)| i) {
+                let (_, old_bits) = self.flag_nodes.remove(pos);
+                sub_flag_bits(&mut self.flag_counts, &mut self.flag_bits, old_bits);
+            }
+        }
+        if fade.is_some()
+            && !self.fade_stops.is_empty()
+            && let Ok(pos) = self.fade_stops.binary_search_by_key(&node_idx, |&(i, _)| i)
         {
-            let mut b = old_bits & !F_NON_PREORDER;
-            if root_non_preorder {
-                b |= F_NON_PREORDER;
-            }
-            if b != 0 {
-                self.flag_nodes.push((new_start, b));
-                self.flag_bits |= b;
-            }
-            rest = &rest[1..];
-        } else if root_non_preorder {
-            self.flag_nodes.push((new_start, F_NON_PREORDER));
-            self.flag_bits |= F_NON_PREORDER;
+            self.fade_stops.remove(pos);
         }
-        for &(oi, b) in rest {
-            if oi >= old_end {
-                break;
+        if mask != 0 {
+            let mut lists = self.sparse_lists_mut();
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                remove_sorted(lists[k], node_idx);
             }
-            self.flag_nodes.push((new_start + (oi - old_start), b));
-            self.flag_bits |= b;
         }
-        if !prev.fade_stops.is_empty() {
-            let lo = prev.fade_stops.partition_point(|&(i, _)| i < old_start);
-            for &(oi, stops) in &prev.fade_stops[lo..] {
-                if oi >= old_end {
-                    break;
+    }
+
+    /// Inserts `node_idx` (whose current payload is `n`) into every sparse list it belongs to,
+    /// keeping every list sorted ascending by `NodeSlot`, and updates `flag_counts` / `flag_bits`.
+    #[inline]
+    #[doc(hidden)] pub fn insert_node_sorted(&mut self, node_idx: usize, n: &Node) {
+        let (bits, mut mask, fade) = inspect_node_flags(node_idx, n);
+        if mask != 0 {
+            let mut lists = self.sparse_lists_mut();
+            while mask != 0 {
+                let k = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                insert_sorted(lists[k], node_idx);
+            }
+        }
+        if let Some(packed) = fade {
+            if self.fade_stops.last().is_none_or(|&(i, _)| i < node_idx) {
+                self.fade_stops.push((node_idx, packed));
+            } else {
+                match self.fade_stops.binary_search_by_key(&node_idx, |&(i, _)| i) {
+                    Ok(pos) => self.fade_stops[pos].1 = packed,
+                    Err(pos) => self.fade_stops.insert(pos, (node_idx, packed)),
                 }
-                self.fade_stops.push((new_start + (oi - old_start), stops));
             }
         }
-        for (src, dst) in [
-            (&prev.versioned_shape_nodes, &mut self.versioned_shape_nodes),
-            (&prev.return_to, &mut self.return_to),
-            (&prev.key_layers, &mut self.key_layers),
-            (&prev.above_overlays, &mut self.above_overlays),
-            (&prev.above_backdrops, &mut self.above_backdrops),
-            (&prev.span_y_nodes, &mut self.span_y_nodes),
-            (&prev.inputs, &mut self.inputs),
-            (&prev.default_buttons, &mut self.default_buttons),
-            (&prev.escape_nodes, &mut self.escape_nodes),
-            (&prev.key_up_nodes, &mut self.key_up_nodes),
-            (&prev.any_press_nodes, &mut self.any_press_nodes),
-            (&prev.modal_nodes, &mut self.modal_nodes),
-            (&prev.portal_roots, &mut self.portal_roots),
-            (&prev.modal_exempt_nodes, &mut self.modal_exempt_nodes),
-            (&prev.el_data_nodes, &mut self.el_data_nodes),
-            (&prev.mount_nodes, &mut self.mount_nodes),
-            (&prev.unmount_nodes, &mut self.unmount_nodes),
-        ] {
-            if src.is_empty() {
-                continue;
-            }
-            let lo = src.partition_point(|&i| i < old_start);
-            for &oi in &src[lo..] {
-                if oi >= old_end {
-                    break;
+        if bits != 0 {
+            if self.flag_nodes.last().is_none_or(|&(i, _)| i < node_idx) {
+                self.flag_nodes.push((node_idx, bits));
+                add_flag_bits(&mut self.flag_counts, &mut self.flag_bits, bits);
+            } else {
+                match self.flag_nodes.binary_search_by_key(&node_idx, |&(i, _)| i) {
+                    Ok(pos) => {
+                        let prev = self.flag_nodes[pos].1;
+                        if prev != bits {
+                            sub_flag_bits(&mut self.flag_counts, &mut self.flag_bits, prev);
+                            add_flag_bits(&mut self.flag_counts, &mut self.flag_bits, bits);
+                            self.flag_nodes[pos].1 = bits;
+                        }
+                    }
+                    Err(pos) => {
+                        self.flag_nodes.insert(pos, (node_idx, bits));
+                        add_flag_bits(&mut self.flag_counts, &mut self.flag_bits, bits);
+                    }
                 }
-                dst.push(new_start + (oi - old_start));
             }
         }
     }
@@ -240,25 +326,7 @@ impl FlagSummary {
         use crate::runtime::rest::shrink_vec;
         shrink_vec(&mut self.flag_nodes, 16);
         shrink_vec(&mut self.fade_stops, 16);
-        for v in [
-            &mut self.versioned_shape_nodes,
-            &mut self.return_to,
-            &mut self.key_layers,
-            &mut self.above_overlays,
-            &mut self.above_backdrops,
-            &mut self.span_y_nodes,
-            &mut self.inputs,
-            &mut self.default_buttons,
-            &mut self.escape_nodes,
-            &mut self.key_up_nodes,
-            &mut self.any_press_nodes,
-            &mut self.modal_nodes,
-            &mut self.portal_roots,
-            &mut self.modal_exempt_nodes,
-            &mut self.el_data_nodes,
-            &mut self.mount_nodes,
-            &mut self.unmount_nodes,
-        ] {
+        for v in self.sparse_lists_mut() {
             shrink_vec(v, 16);
         }
     }
@@ -266,27 +334,10 @@ impl FlagSummary {
     #[doc(hidden)] pub fn rest_clear(&mut self) {
         use crate::runtime::rest::shrink_clear;
         self.flag_bits = 0;
+        self.flag_counts = [0; 64];
         shrink_clear(&mut self.flag_nodes, 16);
         shrink_clear(&mut self.fade_stops, 16);
-        for v in [
-            &mut self.versioned_shape_nodes,
-            &mut self.return_to,
-            &mut self.key_layers,
-            &mut self.above_overlays,
-            &mut self.above_backdrops,
-            &mut self.span_y_nodes,
-            &mut self.inputs,
-            &mut self.default_buttons,
-            &mut self.escape_nodes,
-            &mut self.key_up_nodes,
-            &mut self.any_press_nodes,
-            &mut self.modal_nodes,
-            &mut self.portal_roots,
-            &mut self.modal_exempt_nodes,
-            &mut self.el_data_nodes,
-            &mut self.mount_nodes,
-            &mut self.unmount_nodes,
-        ] {
+        for v in self.sparse_lists_mut() {
             shrink_clear(v, 16);
         }
     }
@@ -319,26 +370,11 @@ impl FlagSummary {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[inline]
-#[doc(hidden)] pub fn classify_node_flags(
-    node_idx: usize,
-    n: &Node,
-    key_layers: &mut Vec<usize>,
-    above_overlays: &mut Vec<usize>,
-    span_y_nodes: &mut Vec<usize>,
-    inputs: &mut Vec<usize>,
-    default_buttons: &mut Vec<usize>,
-    escape_nodes: &mut Vec<usize>,
-    key_up_nodes: &mut Vec<usize>,
-    any_press_nodes: &mut Vec<usize>,
-    modal_nodes: &mut Vec<usize>,
-    portal_roots: &mut Vec<usize>,
-    versioned_shape_nodes: &mut Vec<usize>,
-    mut on_return_to: impl FnMut(usize),
-    mut on_fade_stops: impl FnMut([f32; 2]),
-) -> u64 {
+fn inspect_node_flags(node_idx: usize, n: &Node) -> (u64, u32, Option<[f32; 2]>) {
     let mut bits = 0u64;
+    let mut list_mask = 0u32;
+    let mut fade_stops = None;
     if n.parent().is_some_and(|p| p >= node_idx) {
         bits |= F_NON_PREORDER;
     }
@@ -364,24 +400,26 @@ impl FlagSummary {
         }
         if h.on_mount.is_some() {
             bits |= F_MOUNT;
+            list_mask |= L_MOUNT;
         }
         if h.on_unmount.is_some() {
             bits |= F_UNMOUNT;
+            list_mask |= L_UNMOUNT;
         }
         if h.key_layer_up.is_some() {
             bits |= F_KEY_UP;
         }
         if h.key_layer.is_some() || h.key_layer_up.is_some() {
-            key_layers.push(node_idx);
+            list_mask |= L_KEY_LAYERS;
         }
         if h.on_escape.is_some() {
-            escape_nodes.push(node_idx);
+            list_mask |= L_ESCAPE;
         }
         if h.on_any_press.is_some() {
-            any_press_nodes.push(node_idx);
+            list_mask |= L_ANY_PRESS;
         }
         if h.modal.is_some() {
-            modal_nodes.push(node_idx);
+            list_mask |= L_MODAL;
         }
         if h.on_pointer_move.is_some() {
             bits |= F_POINTER_MOVE;
@@ -399,6 +437,12 @@ impl FlagSummary {
         }
     }
     if let Some(c) = n.cold.get() {
+        if c.modal_exempt {
+            list_mask |= L_MODAL_EXEMPT;
+        }
+        if !c.data.is_empty() {
+            list_mask |= L_EL_DATA;
+        }
         if c.ride_bottom.is_some() {
             bits |= F_RIDE_BOTTOM;
         }
@@ -415,18 +459,18 @@ impl FlagSummary {
         if let Some(f) = c.focus.get() {
             if f.key_up.is_some() {
                 bits |= F_KEY_UP;
-                key_up_nodes.push(node_idx);
+                list_mask |= L_KEY_UP;
             }
             if f.default && has_on_press {
-                default_buttons.push(node_idx);
+                list_mask |= L_DEFAULT_BUTTONS;
             }
             if f.return_to.is_some() {
-                on_return_to(node_idx);
+                list_mask |= L_RETURN_TO;
             }
         }
         if let Some(r) = c.rare.get() {
             if r.input.is_some() {
-                inputs.push(node_idx);
+                list_mask |= L_INPUTS;
             }
             if r.pixel_aspect.is_some() {
                 bits |= F_PIXEL_ASPECT;
@@ -443,22 +487,25 @@ impl FlagSummary {
                     bits |= F_ASPECT_OR_ABOVE_FIT;
                 }
                 if !a.backdrop {
-                    above_overlays.push(node_idx);
-                } else if r.above_boundary.is_some() || a.fit {
-                    bits |= F_BACKDROP_BOUNDARY;
+                    list_mask |= L_ABOVE_OVERLAYS;
+                } else {
+                    list_mask |= L_ABOVE_BACKDROPS;
+                    if r.above_boundary.is_some() || a.fit {
+                        bits |= F_BACKDROP_BOUNDARY;
+                    }
                 }
             }
             if r.span_y_of.is_some() {
-                span_y_nodes.push(node_idx);
+                list_mask |= L_SPAN_Y;
             }
             if r.portal.as_deref().is_some_and(|p| p.meta.is_some()) {
-                portal_roots.push(node_idx);
+                list_mask |= L_PORTAL_ROOTS;
             }
             if r.looping.is_some() {
                 bits |= F_LOOP;
             }
             if let Some(packed) = r.scroll_edges.fade_style.packed_stops() {
-                on_fade_stops(packed);
+                fade_stops = Some(packed);
             }
         }
     }
@@ -499,7 +546,7 @@ impl FlagSummary {
             .as_ref()
             .is_some_and(|sb| sb.is_versioned())
         {
-            versioned_shape_nodes.push(node_idx);
+            list_mask |= L_VERSIONED_SHAPES;
         }
     }
     if n.press_visual_extra()
@@ -557,37 +604,87 @@ impl FlagSummary {
     if n.vis.paint_order != 0 {
         bits |= F_PAINT_ORDER;
     }
+    if matches!(
+        n.key.as_deref(),
+        Some(
+            crate::titlebar::BUTTONS_KEY
+                | crate::titlebar::EDGES_KEY
+                | crate::titlebar::HEADERBAR_KEY
+        )
+    ) {
+        list_mask |= L_MODAL_EXEMPT;
+    }
+    (bits, list_mask, fade_stops)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[doc(hidden)] pub fn classify_node_flags(
+    node_idx: usize,
+    n: &Node,
+    key_layers: &mut Vec<usize>,
+    above_overlays: &mut Vec<usize>,
+    span_y_nodes: &mut Vec<usize>,
+    inputs: &mut Vec<usize>,
+    default_buttons: &mut Vec<usize>,
+    escape_nodes: &mut Vec<usize>,
+    key_up_nodes: &mut Vec<usize>,
+    any_press_nodes: &mut Vec<usize>,
+    modal_nodes: &mut Vec<usize>,
+    portal_roots: &mut Vec<usize>,
+    versioned_shape_nodes: &mut Vec<usize>,
+    mut on_return_to: impl FnMut(usize),
+    mut on_fade_stops: impl FnMut([f32; 2]),
+) -> u64 {
+    let (bits, mask, fade) = inspect_node_flags(node_idx, n);
+    if mask != 0 {
+        if (mask & L_KEY_LAYERS) != 0 { key_layers.push(node_idx); }
+        if (mask & L_ABOVE_OVERLAYS) != 0 { above_overlays.push(node_idx); }
+        if (mask & L_SPAN_Y) != 0 { span_y_nodes.push(node_idx); }
+        if (mask & L_INPUTS) != 0 { inputs.push(node_idx); }
+        if (mask & L_DEFAULT_BUTTONS) != 0 { default_buttons.push(node_idx); }
+        if (mask & L_ESCAPE) != 0 { escape_nodes.push(node_idx); }
+        if (mask & L_KEY_UP) != 0 { key_up_nodes.push(node_idx); }
+        if (mask & L_ANY_PRESS) != 0 { any_press_nodes.push(node_idx); }
+        if (mask & L_MODAL) != 0 { modal_nodes.push(node_idx); }
+        if (mask & L_PORTAL_ROOTS) != 0 { portal_roots.push(node_idx); }
+        if (mask & L_VERSIONED_SHAPES) != 0 { versioned_shape_nodes.push(node_idx); }
+        if (mask & L_RETURN_TO) != 0 { on_return_to(node_idx); }
+    }
+    if let Some(packed) = fade {
+        on_fade_stops(packed);
+    }
     bits
 }
 
 impl RuntimeCore {
-    /// Returns `true` when the commit's sparse `FlagSummary` already proves no mounted node in
-    /// `0..present_len` carries `El::data`, letting [`RuntimeCore::picked`] skip its ancestor
-    /// walk in O(1) without touching `PickGrid` or walking `Node::cold`.
+    /// Returns `true` when the commit's sparse `FlagSummary` already proves no mounted present node
+    /// carries `El::data`, letting [`RuntimeCore::picked`] skip its ancestor walk in O(1) without
+    /// touching `PickGrid` or walking `Node::cold`.
     #[inline]
     #[doc(hidden)] pub fn knows_no_el_data(&self) -> bool {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let summary = &self.commit.apply_scratch.prev_summary;
         summary.matches(
             self.tree.nodes_gen(),
-            present_len,
-            self.tree.nodes.len(),
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.present_count(),
+            self.tree.live_len(),
+            self.tree.slot_cap(),
+            self.tree.storage_ptr(),
         ) && summary.flags.el_data_nodes.is_empty()
     }
 
-    /// Returns `(modal_exempt_nodes, above_backdrops)` for `0..present_len` when the commit's
-    /// sparse `FlagSummary` matches the current `TreeState::nodes`.
+    /// Returns `(modal_exempt_nodes, above_backdrops)` for present slots when the commit's
+    /// sparse `FlagSummary` matches the current `TreeState`.
     #[inline]
     pub(crate) fn fresh_modal_summary(&self) -> Option<(&[usize], &[usize])> {
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let summary = &self.commit.apply_scratch.prev_summary;
         summary
             .matches(
                 self.tree.nodes_gen(),
-                present_len,
-                self.tree.nodes.len(),
-                self.tree.nodes.as_ptr() as usize,
+                self.tree.present_count(),
+                self.tree.live_len(),
+                self.tree.slot_cap(),
+                self.tree.storage_ptr(),
             )
             .then_some((
                 summary.flags.modal_exempt_nodes.as_slice(),
@@ -596,21 +693,33 @@ impl RuntimeCore {
     }
 }
 
-#[doc(hidden)] pub fn propagate_secure_flags(nodes: &mut [Node], preorder: bool) {
-    if preorder {
-        for i in 0..nodes.len() {
+/// Propagates `NodeFlags::IN_SECURE` across every live (present and exiting) slot in `tree`.
+#[doc(hidden)] pub fn propagate_secure_flags(tree: &mut types::TreeState) {
+    let preorder = tree.fresh_input_indices().is_some_and(|ix| ix.preorder);
+    let types::TreeLayoutMut { nodes, alive, .. } = tree.split_layout_mut();
+    let len = nodes.len();
+    for (wi, &raw) in alive.iter().enumerate() {
+        let base = wi << 6;
+        if base >= len {
+            break;
+        }
+        let mut w = raw;
+        while w != 0 {
+            let i = base | (w.trailing_zeros() as usize);
+            w &= w - 1;
+            if i >= len {
+                break;
+            }
             if nodes[i].in_secure() {
                 continue;
             }
-            let secure =
-                nodes[i].is_secure() || nodes[i].parent().is_some_and(|p| nodes[p].in_secure());
+            let secure = if preorder {
+                nodes[i].is_secure()
+                    || nodes[i].parent().is_some_and(|p| nodes[p].in_secure())
+            } else {
+                types::TreeState::node_is_secure_in(nodes, i)
+            };
             if secure {
-                nodes[i].flags.set(types::NodeFlags::IN_SECURE, true);
-            }
-        }
-    } else {
-        for i in 0..nodes.len() {
-            if !nodes[i].in_secure() && types::TreeState::node_is_secure_in(nodes, i) {
                 nodes[i].flags.set(types::NodeFlags::IN_SECURE, true);
             }
         }
@@ -620,8 +729,7 @@ impl RuntimeCore {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::runtime::commit::apply::scan::{TreeScanSummary, scan_new_tree};
-    use crate::runtime::commit::memo_reuse::ReusedSpan;
+    use crate::runtime::commit::apply::scan::TreeScanSummary;
 
     fn bare_node(id: u64, parent: Option<usize>) -> Node {
         Node {
@@ -646,7 +754,7 @@ mod tests {
     }
 
     #[test]
-    fn flag_summary_preserves_retained_and_settle_bits_across_reused_spans() {
+    fn flag_summary_preserves_and_clears_retained_and_settle_bits_via_delta() {
         let root = bare_node(1, None);
         let mut aspect = bare_node(2, Some(0));
         aspect.cold.rare.aspect_fit = Some(Box::new((16.0 / 9.0, CompactStyle::default())));
@@ -664,7 +772,7 @@ mod tests {
         el.set_settle_announce(1, String::from("ready"), crate::el::LiveRegion::Polite);
         settle.cold.a11y = std::mem::take(&mut el.cold_mut().a11y);
 
-        let mut fit_anchor = bare_node(5, None);
+        let mut fit_anchor = bare_node(5, Some(0));
         fit_anchor.cold.rare.above = Some(crate::el::Anchor {
             key: String::new(),
             rect: None,
@@ -681,59 +789,70 @@ mod tests {
             shift: true,
         });
 
-        let mut non_fit_anchor = bare_node(6, None);
+        let mut non_fit_anchor = bare_node(6, Some(0));
         non_fit_anchor.cold.rare.above = fit_anchor.cold.rare.above.as_ref().map(|a| {
             let mut copy = a.clone();
             copy.fit = false;
             copy
         });
 
-        let scene = Scene::new();
-        let mut prev_nodes = vec![root, aspect, redacted, settle, fit_anchor, non_fit_anchor];
-        let mut prev = TreeScanSummary::default();
-        scan_new_tree(&mut prev_nodes, &scene, &[], None, false, &mut prev);
-        prev.mark_valid(1, prev_nodes.len(), prev_nodes.len(), prev_nodes.as_ptr() as usize);
+        let mut tree = types::TreeState::new();
+        for n in [root, aspect, redacted, settle, fit_anchor, non_fit_anchor] {
+            tree.push_node_for_test(n);
+        }
+        tree.sync_topo();
+
+        let mut old_scratch = types::OldTreeScratch::default();
+        let mut undo = types::CommitUndo::default();
+        let mut delta = types::CommitDelta::default();
+        let mut summary = TreeScanSummary::default();
+        old_scratch.populate(tree.slot_cap(), &undo, &delta.inserted);
+        {
+            let old = tree.old_tree_view(&old_scratch, &undo);
+            summary.apply_delta(&old, &tree, &delta, false);
+        }
+        old_scratch.reset(&undo);
+        summary.mark_valid(
+            tree.nodes_gen(),
+            tree.present_count(),
+            tree.live_len(),
+            tree.slot_cap(),
+            tree.storage_ptr(),
+        );
 
         let all_three = F_ASPECT_OR_ABOVE_FIT | F_REDACTED_TEXT | F_SETTLE_ANNOUNCE;
-        assert_eq!(prev.flags.flag_bits & all_three, all_three);
+        assert_eq!(summary.flags.flag_bits & all_three, all_three);
+        assert_eq!(summary.flags.above_backdrops, vec![4, 5]);
+        assert!(summary.flags.above_overlays.is_empty());
 
-        let mut plain_prefix = bare_node(10, None);
-        let mut shifted_nodes = vec![
-            plain_prefix.clone(),
-            bare_node(1, Some(0)),
-            bare_node(2, Some(1)),
-            bare_node(3, Some(1)),
-            bare_node(4, Some(1)),
-            prev_nodes[5].clone(),
-        ];
-        let reused = [ReusedSpan {
-            new_start: 1,
-            old_start: 0,
-            len: 4,
-            same_path: true,
-            moved: true,
-        }];
-        let mut next = TreeScanSummary::default();
-        scan_new_tree(&mut shifted_nodes, &scene, &reused, Some(&prev), false, &mut next);
-        assert_eq!(next.flags.flag_bits & all_three, all_three);
-        assert!(next.flags.flag_nodes.contains(&(2, F_ASPECT_OR_ABOVE_FIT)));
-        assert!(next.flags.flag_nodes.iter().any(|&(i, b)| i == 3 && (b & F_REDACTED_TEXT) != 0));
-        assert!(next.flags.flag_nodes.iter().any(|&(i, b)| i == 4 && (b & F_SETTLE_ANNOUNCE) != 0));
+        // Remove aspect, redacted, and settle incrementally; fit_anchor keeps F_ASPECT_OR_ABOVE_FIT.
+        undo.clear();
+        delta.clear();
+        tree.save_commit_scalars(&mut undo);
+        tree.remove_slot(1, &mut undo, &mut delta);
+        tree.remove_slot(2, &mut undo, &mut delta);
+        tree.remove_slot(3, &mut undo, &mut delta);
+        old_scratch.populate(tree.slot_cap(), &undo, &delta.inserted);
+        {
+            let old = tree.old_tree_view(&old_scratch, &undo);
+            summary.apply_delta(&old, &tree, &delta, true);
+        }
+        old_scratch.reset(&undo);
+        assert_eq!(summary.flags.flag_bits & all_three, F_ASPECT_OR_ABOVE_FIT);
+        assert_eq!(summary.flags.above_backdrops, vec![4, 5]);
 
-        // Dropping the flagged nodes outside the carried span clears the bits.
-        plain_prefix.id = NodeId(11);
-        let mut unflagged = vec![plain_prefix, prev_nodes[5].clone()];
-        let mut cleared = TreeScanSummary::default();
-        scan_new_tree(&mut unflagged, &scene, &[], Some(&prev), false, &mut cleared);
-        assert_eq!(cleared.flags.flag_bits & all_three, 0);
-
-        // A fitted backdrop anchor sets F_ASPECT_OR_ABOVE_FIT even without aspect_fit.
-        let mut fit_only = vec![prev_nodes[4].clone()];
-        let mut fit_summary = TreeScanSummary::default();
-        scan_new_tree(&mut fit_only, &scene, &[], None, false, &mut fit_summary);
-        assert_eq!(fit_summary.flags.flag_bits & all_three, F_ASPECT_OR_ABOVE_FIT);
-        assert_eq!(fit_summary.flags.above_backdrops, vec![0]);
-        assert!(fit_summary.flags.above_overlays.is_empty());
-        assert_eq!(prev.flags.above_backdrops, vec![4, 5]);
+        // Removing fit_anchor clears F_ASPECT_OR_ABOVE_FIT while non_fit_anchor stays in above_backdrops.
+        undo.clear();
+        delta.clear();
+        tree.save_commit_scalars(&mut undo);
+        tree.remove_slot(4, &mut undo, &mut delta);
+        old_scratch.populate(tree.slot_cap(), &undo, &delta.inserted);
+        {
+            let old = tree.old_tree_view(&old_scratch, &undo);
+            summary.apply_delta(&old, &tree, &delta, true);
+        }
+        old_scratch.reset(&undo);
+        assert_eq!(summary.flags.flag_bits & all_three, 0);
+        assert_eq!(summary.flags.above_backdrops, vec![5]);
     }
 }

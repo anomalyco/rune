@@ -8,8 +8,10 @@ use super::super::phases::{Effect, Event, Item, LOAD_PATIENCE, Stage, step};
 use super::super::{Control, Kind, MediaSource, Meta};
 use super::bridge::{AndroidDecodedFrame, AndroidFramePixels, AndroidSessionStatus, AndroidSourceSpec};
 use super::yuv::{
-    Yuv420Planes, rgba8_to_bgra_frame, validate_frame_dimensions, yuv420_888_to_bgra_frame,
+    Yuv420Planes, rgba8_to_bgra_frame, rgba8_to_bgra_pooled, validate_frame_dimensions,
+    yuv420_888_to_bgra_frame, yuv420_888_to_bgra_pooled,
 };
+use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 use crate::native_surface::{ByteFrame, Orient};
 use rune_core::time::Instant;
 use std::path::Path;
@@ -269,14 +271,13 @@ pub(crate) fn meta_from_status(
     Ok(Meta { duration, size, frame, sound: status.has_audio })
 }
 
-/// Converts an [`AndroidDecodedFrame`] delivered by JNI into a bounds-validated [`ByteFrame`],
-/// display [`Orient`], and presentation timestamp in seconds.
-pub(crate) fn decode_frame_to_byte_frame(
-    frame: AndroidDecodedFrame,
-) -> Result<(ByteFrame, Orient, f64), String> {
-    let orient = orient_from_rotation_degrees(frame.rotation_degrees);
-    let pts = us_to_secs(frame.pts_us).unwrap_or(0.0);
-    let byte_frame = match &frame.pixels {
+enum DecodedPixels<'a> {
+    Yuv(Yuv420Planes<'a>),
+    Rgba(&'a [u8], usize),
+}
+
+fn decoded_pixels(frame: &AndroidDecodedFrame) -> DecodedPixels<'_> {
+    match &frame.pixels {
         AndroidFramePixels::Yuv420 {
             y,
             y_row_stride,
@@ -286,28 +287,55 @@ pub(crate) fn decode_frame_to_byte_frame(
             v,
             v_row_stride,
             v_pixel_stride,
-        } => {
-            let planes = Yuv420Planes {
-                width: frame.width,
-                height: frame.height,
-                y,
-                y_row_stride: *y_row_stride,
-                u,
-                u_row_stride: *u_row_stride,
-                u_pixel_stride: *u_pixel_stride,
-                v,
-                v_row_stride: *v_row_stride,
-                v_pixel_stride: *v_pixel_stride,
-                full_range: frame.full_range,
-                matrix: frame.color.matrix,
-            };
-            yuv420_888_to_bgra_frame(&planes, frame.color)?
-        }
-        AndroidFramePixels::Rgba8 { data, row_stride } => {
-            rgba8_to_bgra_frame(frame.width, frame.height, data, *row_stride, frame.color)?
+        } => DecodedPixels::Yuv(Yuv420Planes {
+            width: frame.width,
+            height: frame.height,
+            y,
+            y_row_stride: *y_row_stride,
+            u,
+            u_row_stride: *u_row_stride,
+            u_pixel_stride: *u_pixel_stride,
+            v,
+            v_row_stride: *v_row_stride,
+            v_pixel_stride: *v_pixel_stride,
+            full_range: frame.full_range,
+            matrix: frame.color.matrix,
+        }),
+        AndroidFramePixels::Rgba8 { data, row_stride } => DecodedPixels::Rgba(data, *row_stride),
+    }
+}
+
+/// Converts an [`AndroidDecodedFrame`] delivered by JNI into a bounds-validated [`ByteFrame`],
+/// display [`Orient`], and presentation timestamp in seconds.
+pub(crate) fn decode_frame_to_byte_frame(
+    frame: AndroidDecodedFrame,
+) -> Result<(ByteFrame, Orient, f64), String> {
+    let orient = orient_from_rotation_degrees(frame.rotation_degrees);
+    let pts = us_to_secs(frame.pts_us).unwrap_or(0.0);
+    let byte_frame = match decoded_pixels(&frame) {
+        DecodedPixels::Yuv(planes) => yuv420_888_to_bgra_frame(&planes, frame.color)?,
+        DecodedPixels::Rgba(data, row_stride) => {
+            rgba8_to_bgra_frame(frame.width, frame.height, data, row_stride, frame.color)?
         }
     };
     Ok((byte_frame, orient, pts))
+}
+
+/// Converts an [`AndroidDecodedFrame`] delivered by JNI into a bounds-validated
+/// [`PooledByteFrame`] backed by `pool`, display [`Orient`], and presentation timestamp in seconds.
+pub(crate) fn decode_frame_to_pooled_frame(
+    frame: AndroidDecodedFrame,
+    pool: &PlaneBufferPool,
+) -> Result<(PooledByteFrame, Orient, f64), String> {
+    let orient = orient_from_rotation_degrees(frame.rotation_degrees);
+    let pts = us_to_secs(frame.pts_us).unwrap_or(0.0);
+    let pooled = match decoded_pixels(&frame) {
+        DecodedPixels::Yuv(planes) => yuv420_888_to_bgra_pooled(&planes, frame.color, pool)?,
+        DecodedPixels::Rgba(data, row_stride) => {
+            rgba8_to_bgra_pooled(frame.width, frame.height, data, row_stride, frame.color, pool)?
+        }
+    };
+    Ok((pooled, orient, pts))
 }
 
 /// Explicit JNI playback session lifecycle state machine.
@@ -471,6 +499,8 @@ pub(crate) fn step_jni_session(
 /// Abstract host for one Android playback session, implemented by the JNI session wrapper on
 /// Android and by a mock host in cross-platform unit tests.
 pub(crate) trait AndroidMediaHost {
+    type Frame;
+
     fn has_session(&self) -> bool;
     fn start_session(
         &mut self,
@@ -491,8 +521,8 @@ pub(crate) trait AndroidMediaHost {
     fn current_time(&self) -> f64;
     fn seeking(&self) -> bool;
     fn ended(&self) -> bool;
-    fn take_frame(&mut self) -> Option<Result<(ByteFrame, Orient, f64), String>>;
-    fn push_frame(&mut self, frame: ByteFrame, orient: Orient, frame_id: u64) -> Result<(), String>;
+    fn take_frame(&mut self) -> Option<Result<(Self::Frame, Orient, f64), String>>;
+    fn push_frame(&mut self, frame: Self::Frame, orient: Orient, frame_id: u64) -> Result<(), String>;
 }
 
 fn carry_effects(

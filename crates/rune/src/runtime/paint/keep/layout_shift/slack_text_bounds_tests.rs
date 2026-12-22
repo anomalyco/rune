@@ -94,16 +94,12 @@ fn slack_text_fractional_scale_and_offset_match_fresh_shift_rec_bits() {
             let c_idx = copied
                 .core()
                 .tree
-                .nodes
-                .iter()
-                .position(|n| n.key.as_deref() == Some("leaf"))
+                .find_slot(|n| n.key.as_deref() == Some("leaf"))
                 .expect("leaf node in copied");
             let f_idx = fresh
                 .core()
                 .tree
-                .nodes
-                .iter()
-                .position(|n| n.key.as_deref() == Some("leaf"))
+                .find_slot(|n| n.key.as_deref() == Some("leaf"))
                 .expect("leaf node in fresh");
             let csr = copied.core().paint.keep.or_init().shift[c_idx];
             let fsr = fresh.core().paint.keep.or_init().shift[f_idx];

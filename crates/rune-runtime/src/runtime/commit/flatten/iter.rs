@@ -14,8 +14,8 @@ use std::rc::Rc;
 
 use super::plain_reuse::{
     PlainContainerFrame, begin_plain_container_owned, begin_plain_container_ref,
-    is_plain_container, is_plain_virtual_container, try_reuse_plain_same_slot,
-    try_reuse_plain_same_slot_owned,
+    is_plain_container, is_plain_virtual_container, try_reuse_plain_same_slot_hint,
+    try_reuse_plain_same_slot_owned_hint,
 };
 
 const MAX_RETAINED_STACK_CAP: usize = 32;
@@ -27,6 +27,7 @@ struct SideStacks {
     memo_records: Vec<MemoRecord>,
     retained_siblings: Vec<RetainedSiblingsState>,
     plain_kids: Vec<SlotId>,
+    child_slots: Vec<types::NodeSlot>,
     borrowed_stack: Vec<FlattenFrame<'static>>,
     #[cfg(not(target_arch = "wasm32"))]
     saved_defer_patch: bool,
@@ -38,6 +39,7 @@ impl SideStacks {
             memo_records: Vec::new(),
             retained_siblings: Vec::new(),
             plain_kids: Vec::new(),
+            child_slots: Vec::new(),
             borrowed_stack: Vec::new(),
             #[cfg(not(target_arch = "wasm32"))]
             saved_defer_patch: false,
@@ -49,11 +51,10 @@ impl SideStacks {
         self.memo_records.clear();
         self.retained_siblings.clear();
         self.plain_kids.clear();
+        self.child_slots.clear();
         self.borrowed_stack.clear();
         #[cfg(not(target_arch = "wasm32"))]
-        {
-            self.saved_defer_patch = false;
-        }
+        { self.saved_defer_patch = false; }
     }
 
     fn trim(&mut self) {
@@ -61,6 +62,7 @@ impl SideStacks {
         if self.memo_records.capacity() > MAX_RETAINED_SIDE_CAP { self.memo_records.shrink_to(MAX_RETAINED_SIDE_CAP); }
         if self.retained_siblings.capacity() > MAX_RETAINED_SIDE_CAP { self.retained_siblings.shrink_to(MAX_RETAINED_SIDE_CAP); }
         if self.plain_kids.capacity() > MAX_RETAINED_PLAIN_KIDS_CAP { self.plain_kids.shrink_to(MAX_RETAINED_PLAIN_KIDS_CAP); }
+        if self.child_slots.capacity() > MAX_RETAINED_PLAIN_KIDS_CAP { self.child_slots.shrink_to(MAX_RETAINED_PLAIN_KIDS_CAP); }
         if self.borrowed_stack.capacity() > MAX_RETAINED_STACK_CAP { self.borrowed_stack.shrink_to(MAX_RETAINED_STACK_CAP); }
     }
 
@@ -69,6 +71,7 @@ impl SideStacks {
         self.memo_records.capacity().saturating_mul(std::mem::size_of::<MemoRecord>())
             .saturating_add(self.retained_siblings.capacity().saturating_mul(std::mem::size_of::<RetainedSiblingsState>()))
             .saturating_add(self.plain_kids.capacity().saturating_mul(std::mem::size_of::<SlotId>()))
+            .saturating_add(self.child_slots.capacity().saturating_mul(std::mem::size_of::<types::NodeSlot>()))
             .saturating_add(self.borrowed_stack.capacity().saturating_mul(std::mem::size_of::<FlattenFrame<'static>>()))
     }
 
@@ -77,6 +80,7 @@ impl SideStacks {
         self.memo_records.capacity() > 0
             || self.retained_siblings.capacity() > 0
             || self.plain_kids.capacity() > 0
+            || self.child_slots.capacity() > 0
             || self.borrowed_stack.capacity() > 0
     }
 }
@@ -192,6 +196,7 @@ impl Drop for FlattenScratchGuard {
                 if side.memo_records.capacity() > slot.side.memo_records.capacity() { slot.side.memo_records = side.memo_records; }
                 if side.retained_siblings.capacity() > slot.side.retained_siblings.capacity() { slot.side.retained_siblings = side.retained_siblings; }
                 if side.plain_kids.capacity() > slot.side.plain_kids.capacity() { slot.side.plain_kids = side.plain_kids; }
+                if side.child_slots.capacity() > slot.side.child_slots.capacity() { slot.side.child_slots = side.child_slots; }
                 if side.borrowed_stack.capacity() > slot.side.borrowed_stack.capacity() { slot.side.borrowed_stack = side.borrowed_stack; }
                 slot.sync_gauge();
             }
@@ -200,11 +205,8 @@ impl Drop for FlattenScratchGuard {
 }
 
 #[inline(always)]
-fn attach_memo_record(
-    mut exit: NodeExit,
-    memo_record: Option<MemoRecord>,
-    side: &mut SideStacks,
-) -> NodeExit {
+fn attach_memo_record(mut exit: NodeExit, memo_record: Option<MemoRecord>, side: &mut SideStacks) -> NodeExit {
+    exit.child_slots_mark = side.child_slots.len();
     if let Some(rec) = memo_record {
         #[cfg(not(target_arch = "wasm32"))]
         if side.memo_records.is_empty() {
@@ -215,7 +217,26 @@ fn attach_memo_record(
     }
     exit
 }
-use super::source::{RetainedSiblingsState, try_begin_retained_siblings};
+
+#[inline]
+pub(super) fn advance_old_child_cursor(
+    tree: &types::TreeState,
+    cursor: &mut Option<types::NodeSlot>,
+    parent: types::NodeSlot,
+    kid: types::NodeSlot,
+) {
+    if *cursor == Some(kid)
+        || (tree.parent_of(kid) == Some(parent)
+            && tree.topo().get(kid).is_some_and(|tp| {
+                tp.next_sibling != types::TOPO_NONE
+                    || tp.prev_sibling != types::TOPO_NONE
+                    || tree.topo().get(parent).is_some_and(|pt| pt.first_child == kid as u32)
+            }))
+    {
+        *cursor = node_prep::next_present_sibling(tree, kid);
+    }
+}
+use super::source::{ActiveSiblingMiss, DoneNode, RetainedSiblingsState, try_begin_retained_siblings};
 use super::*;
 
 /// Owned handle to a borrowed [`El`] inside an `Rc<Shared>` memo subtree.
@@ -292,32 +313,37 @@ enum FlattenFrame<'e> {
 
 impl FlattenFrame<'_> {
     #[inline]
-    fn finish(self, side: &mut SideStacks, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
+    fn finish(self, side: &mut SideStacks, t: &mut FlattenTarget<'_, '_>) -> DoneNode {
         match self {
             Self::Node { exit, children } => {
                 if matches!(children, PendingChildren::RetainedSiblings) {
                     side.retained_siblings.pop();
                 }
                 let memo_record = exit.has_memo_record.then(|| {
-                    let rec = side
-                        .memo_records
-                        .pop()
-                        .expect("memo_records stays in LIFO lockstep with NodeExit");
+                    let rec = side.memo_records.pop().expect("memo_records stays in LIFO lockstep with NodeExit");
                     #[cfg(not(target_arch = "wasm32"))]
                     if side.memo_records.is_empty() {
                         super::plain_reuse::DeferTextPatchGuard::resume(side.saved_defer_patch);
                     }
                     rec
                 });
-                finish_node(exit, memo_record, t)
+                let mark = exit.child_slots_mark;
+                let res = finish_node(exit, memo_record, &side.child_slots[mark..], t);
+                side.child_slots.truncate(mark);
+                res
             }
-            Self::PlainContainer(frame) => frame.finish(t, &mut side.plain_kids),
+            Self::PlainContainer(frame) => {
+                let mark = frame.child_slots_mark;
+                let res = frame.finish(t, &mut side.plain_kids, &side.child_slots[mark..]);
+                side.child_slots.truncate(mark);
+                res
+            }
         }
     }
 }
 
 enum EnterStep<'e> {
-    Done((SlotId, bool)),
+    Done(DoneNode),
     Push(FlattenFrame<'e>),
 }
 
@@ -333,7 +359,12 @@ fn recycle_frame_vec<'a, 'b>(mut v: Vec<FlattenFrame<'a>>) -> Vec<FlattenFrame<'
 #[inline]
 #[doc(hidden)] pub fn flatten_owned(el: El, at: Place, t: &mut FlattenTarget<'_, '_>) -> (SlotId, bool) {
     let mut guard = FlattenScratchGuard::take();
-    drive_with_stack(FlattenInput::Owned(el), at, true, &mut guard.stack, &mut guard.side, t, 0)
+    let hint = at.parent.is_none().then(|| t.tree.root_slot()).flatten();
+    let done = drive_with_stack(FlattenInput::Owned(el), at, true, hint, &mut guard.stack, &mut guard.side, t, 0);
+    if at.parent.is_none() {
+        t.tree.set_root_slot(Some(done.slot.0 as usize));
+    }
+    (done.slot, done.dirty)
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -345,16 +376,11 @@ fn recycle_frame_vec<'a, 'b>(mut v: Vec<FlattenFrame<'a>>) -> Vec<FlattenFrame<'
     t: &mut FlattenTarget<'_, '_>,
 ) -> (SlotId, bool) {
     let mut guard = FlattenScratchGuard::take();
-    let pending = owned_children_pending(
-        children,
-        exit.env,
-        t,
-        retained,
-        &mut guard.side.retained_siblings,
-    );
+    let pending = owned_children_pending(children, exit.env, t, retained, &mut guard.side.retained_siblings);
     let exit = attach_memo_record(exit, memo_record, &mut guard.side);
     guard.stack.push(FlattenFrame::Node { exit, children: pending });
-    run_loop(&mut guard.stack, &mut guard.side, t, 0)
+    let done = run_loop(&mut guard.stack, &mut guard.side, t, 0);
+    (done.slot, done.dirty)
 }
 
 #[cfg(any(test, feature = "test-helpers"))]
@@ -369,13 +395,10 @@ fn recycle_frame_vec<'a, 'b>(mut v: Vec<FlattenFrame<'a>>) -> Vec<FlattenFrame<'
     let memo: &[El] = child_el.memo_children().map_or(&[], |m| &m.children[..]);
     let own = child_el.children.as_slice();
     let mut stack = recycle_frame_vec(std::mem::take(&mut guard.stack));
-    stack.push(FlattenFrame::Node {
-        exit,
-        children: PendingChildren::Borrowed { memo, memo_idx: 0, own, own_idx: 0 },
-    });
-    let res = run_loop(&mut stack, &mut guard.side, t, 1);
+    stack.push(FlattenFrame::Node { exit, children: PendingChildren::Borrowed { memo, memo_idx: 0, own, own_idx: 0 } });
+    let done = run_loop(&mut stack, &mut guard.side, t, 1);
     guard.stack = recycle_frame_vec(stack);
-    res
+    (done.slot, done.dirty)
 }
 
 fn owned_children_pending(
@@ -412,44 +435,43 @@ fn owned_children_pending(
 fn drive_borrowed_slice(
     slice: &[El],
     env: ChildEnv,
+    next_old_child: &mut Option<types::NodeSlot>,
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
-) -> bool {
+) -> (bool, usize) {
     if slice.is_empty() {
-        return false;
+        return (false, 0);
     }
-    let mut dirty = false;
+    let (mut dirty, mut count) = (false, 0);
     let mut stack = recycle_frame_vec(std::mem::take(&mut side.borrowed_stack));
     for (i, child) in slice.iter().enumerate() {
-        let (kid, kid_dirty) = drive_with_stack(
-            FlattenInput::Borrowed(child),
-            env.place(i),
-            true,
-            &mut stack,
-            side,
-            t,
-            1,
-        );
+        let done = drive_with_stack(FlattenInput::Borrowed(child), env.place(i), true, *next_old_child, &mut stack, side, t, 1);
         if env.attach_taffy {
-            t.taffy.push_child(kid);
+            t.taffy.push_child(done.slot);
         }
-        dirty |= kid_dirty;
+        let kid_slot = done.slot.0 as usize;
+        side.child_slots.push(kid_slot);
+        advance_old_child_cursor(t.tree, next_old_child, env.me, kid_slot);
+        dirty |= done.dirty;
+        count += done.count;
     }
     side.borrowed_stack = recycle_frame_vec(stack);
-    dirty
+    (dirty, count)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_with_stack<'e>(
     root: FlattenInput<'e>,
     at: Place,
     try_plain: bool,
+    hint: Option<types::NodeSlot>,
     stack: &mut Vec<FlattenFrame<'e>>,
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
     memo_depth: u8,
-) -> (SlotId, bool) {
+) -> DoneNode {
     debug_assert!(stack.is_empty());
-    match enter_step(root, at, try_plain, side, t) {
+    match enter_step(root, at, try_plain, hint, side, t) {
         EnterStep::Done(res) => res,
         EnterStep::Push(frame) => {
             stack.push(frame);
@@ -463,8 +485,8 @@ fn run_loop(
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
     memo_depth: u8,
-) -> (SlotId, bool) {
-    let mut completed: Option<(SlotId, bool)> = None;
+) -> DoneNode {
+    let mut completed: Option<DoneNode> = None;
     loop {
         if let Some(res) = completed.take() {
             let Some(top) = stack.last_mut() else {
@@ -475,8 +497,8 @@ fn run_loop(
         let Some(top) = stack.last_mut() else {
             unreachable!("completed is populated whenever the final frame is popped");
         };
-        if let Some((input, place, plain)) = advance_frame(top, side, t, memo_depth) {
-            match enter_step(input, place, plain, side, t) {
+        if let Some((input, place, plain, hint)) = advance_frame(top, side, t, memo_depth) {
+            match enter_step(input, place, plain, hint, side, t) {
                 EnterStep::Done(res) => completed = Some(res),
                 EnterStep::Push(frame) => stack.push(frame),
             }
@@ -490,18 +512,22 @@ fn run_loop(
 #[inline]
 fn record_frame_child(
     frame: &mut FlattenFrame<'_>,
-    res: (SlotId, bool),
+    res: DoneNode,
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
 ) {
     match frame {
         FlattenFrame::Node { exit, .. } => {
             if exit.env.attach_taffy {
-                t.taffy.push_child(res.0);
+                t.taffy.push_child(res.slot);
             }
-            exit.children_dirty |= res.1;
+            let kid_slot = res.slot.0 as usize;
+            side.child_slots.push(kid_slot);
+            exit.node_count += res.count;
+            exit.children_dirty |= res.dirty;
+            advance_old_child_cursor(t.tree, &mut exit.next_old_child, exit.me, kid_slot);
         }
-        FlattenFrame::PlainContainer(plain) => plain.record_child(res, t, &mut side.plain_kids),
+        FlattenFrame::PlainContainer(plain) => plain.record_child(res, t, &mut side.plain_kids, &mut side.child_slots),
     }
 }
 
@@ -510,29 +536,22 @@ fn enter_step<'e>(
     input: FlattenInput<'e>,
     at: Place,
     try_plain: bool,
+    hint: Option<types::NodeSlot>,
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
 ) -> EnterStep<'e> {
     match input {
         FlattenInput::Owned(mut el) => {
-            let el = if try_plain
-                && at.parent.is_some()
-                && at.parent_sx.is_none()
-                && t.memo_ctx.committing
-                && !el.cold.has_memo()
-            {
+            let el = if try_plain && at.parent.is_some() && at.parent_sx.is_none() && t.memo_ctx.committing && !el.cold.has_memo() {
                 let is_plain = el.cold.plain_instant_motion().is_some();
                 let is_container = is_plain_container(&el);
                 let is_virtual = !is_plain && is_container && is_plain_virtual_container(&el);
                 if (is_plain || is_virtual) && is_container {
-                    match begin_plain_container_owned(el, at, is_virtual, side.plain_kids.len(), t)
-                    {
+                    match begin_plain_container_owned(el, at, is_virtual, side.plain_kids.len(), side.child_slots.len(), hint, t) {
                         Ok(frame) => return EnterStep::Push(FlattenFrame::PlainContainer(frame)),
                         Err(el) => el,
                     }
-                } else if is_plain
-                    && let Some(reused) = try_reuse_plain_same_slot_owned(&mut el, at, t)
-                {
+                } else if is_plain && let Some(reused) = try_reuse_plain_same_slot_owned_hint(&mut el, at, hint, t) {
                     return EnterStep::Done(reused);
                 } else {
                     el
@@ -540,48 +559,32 @@ fn enter_step<'e>(
             } else {
                 el
             };
-            match enter_node(el, at, t) {
+            match enter_node(el, at, hint, t) {
                 NodeOutcome::Done(res) => EnterStep::Done(res),
                 NodeOutcome::Continue(exit, memo_record, children, retained) => {
-                    let pending = owned_children_pending(
-                        children,
-                        exit.env,
-                        t,
-                        retained,
-                        &mut side.retained_siblings,
-                    );
+                    let pending = owned_children_pending(children, exit.env, t, retained, &mut side.retained_siblings);
                     let exit = attach_memo_record(exit, memo_record, side);
                     EnterStep::Push(FlattenFrame::Node { exit, children: pending })
                 }
             }
         }
         FlattenInput::Borrowed(el) => {
-            if try_plain
-                && at.parent.is_some()
-                && at.parent_sx.is_none()
-                && t.memo_ctx.committing
-                && el.cold.plain_instant_motion().is_some()
-                && !el.cold.has_memo()
-            {
+            if try_plain && at.parent.is_some() && at.parent_sx.is_none() && t.memo_ctx.committing && el.cold.plain_instant_motion().is_some() && !el.cold.has_memo() {
                 if is_plain_container(el) {
-                    if let Some(frame) = begin_plain_container_ref(el, at, side.plain_kids.len(), t)
-                    {
+                    if let Some(frame) = begin_plain_container_ref(el, at, side.plain_kids.len(), side.child_slots.len(), hint, t) {
                         return EnterStep::Push(FlattenFrame::PlainContainer(frame));
                     }
-                } else if let Some(reused) = try_reuse_plain_same_slot(el, at, t) {
+                } else if let Some(reused) = try_reuse_plain_same_slot_hint(el, at, hint, t) {
                     return EnterStep::Done(reused);
                 }
             }
-            match enter_node(el, at, t) {
+            match enter_node(el, at, hint, t) {
                 NodeOutcome::Done(res) => EnterStep::Done(res),
                 NodeOutcome::Continue(exit, memo_record, child_el, _) => {
                     let memo: &'e [El] = child_el.memo_children().map_or(&[], |m| &m.children[..]);
                     let own = child_el.children.as_slice();
                     let exit = attach_memo_record(exit, memo_record, side);
-                    EnterStep::Push(FlattenFrame::Node {
-                        exit,
-                        children: PendingChildren::Borrowed { memo, memo_idx: 0, own, own_idx: 0 },
-                    })
+                    EnterStep::Push(FlattenFrame::Node { exit, children: PendingChildren::Borrowed { memo, memo_idx: 0, own, own_idx: 0 } })
                 }
             }
         }
@@ -590,14 +593,14 @@ fn enter_step<'e>(
                 let el_ref = handle.get();
                 if el_ref.cold.plain_instant_motion().is_some()
                     && !el_ref.cold.has_memo()
-                    && let Some(reused) = try_reuse_plain_same_slot(el_ref, at, t)
+                    && let Some(reused) = try_reuse_plain_same_slot_hint(el_ref, at, hint, t)
                 {
                     return EnterStep::Done(reused);
                 }
             }
             let (exit, memo_record, own_memo, own_len) = {
                 let el_ref = handle.get();
-                match enter_node(el_ref, at, t) {
+                match enter_node(el_ref, at, hint, t) {
                     NodeOutcome::Done(res) => return EnterStep::Done(res),
                     NodeOutcome::Continue(exit, memo_record, child_el, _) => (
                         exit,
@@ -629,10 +632,10 @@ fn advance_frame<'e>(
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
     memo_depth: u8,
-) -> Option<(FlattenInput<'e>, Place, bool)> {
+) -> Option<(FlattenInput<'e>, Place, bool, Option<types::NodeSlot>)> {
     match frame {
         FlattenFrame::Node { exit, children } => advance_node(exit, children, side, t, memo_depth),
-        FlattenFrame::PlainContainer(plain) => plain.next_child(t, &mut side.plain_kids),
+        FlattenFrame::PlainContainer(plain) => plain.next_child(t, &mut side.plain_kids, &mut side.child_slots),
     }
 }
 
@@ -642,30 +645,27 @@ fn advance_node<'e>(
     side: &mut SideStacks,
     t: &mut FlattenTarget<'_, '_>,
     memo_depth: u8,
-) -> Option<(FlattenInput<'e>, Place, bool)> {
+) -> Option<(FlattenInput<'e>, Place, bool, Option<types::NodeSlot>)> {
     match children {
         PendingChildren::Owned { memo, memo_idx, children, next_idx } => {
             if memo_depth == 0 {
                 if let Some(built) = memo.take() {
-                    exit.children_dirty |=
-                        drive_borrowed_slice(&built.children.children, exit.env, side, t);
+                    let (dirty, count) = drive_borrowed_slice(&built.children.children, exit.env, &mut exit.next_old_child, side, t);
+                    exit.children_dirty |= dirty;
+                    exit.node_count += count;
                 }
             } else if let Some(built) = memo.as_ref() {
                 if *memo_idx < built.children.children.len() {
                     let i = *memo_idx;
                     *memo_idx += 1;
-                    return Some((
-                        FlattenInput::Shared(SharedEl::root(Rc::clone(&built.children), i)),
-                        exit.env.place(i),
-                        true,
-                    ));
+                    return Some((FlattenInput::Shared(SharedEl::root(Rc::clone(&built.children), i)), exit.env.place(i), true, exit.next_old_child));
                 }
                 *memo = None;
             }
             if let Some(c) = children.pop_front() {
                 let j = *next_idx;
                 *next_idx += 1;
-                return Some((FlattenInput::Owned(c), exit.env.place(j), true));
+                return Some((FlattenInput::Owned(c), exit.env.place(j), true, exit.next_old_child));
             }
             if children.capacity() > 0 {
                 children.clear();
@@ -675,7 +675,7 @@ fn advance_node<'e>(
         PendingChildren::RetainedSiblings => {
             if retained::retained_region_active()
                 && let Some(st) = side.retained_siblings.last_mut()
-                && let Some(next) = advance_retained_siblings(st, exit, t)
+                && let Some(next) = advance_retained_siblings(st, exit, &mut side.child_slots, t)
             {
                 return Some(next);
             }
@@ -685,17 +685,13 @@ fn advance_node<'e>(
             if *memo_idx < memo_slice.len() {
                 let i = *memo_idx;
                 *memo_idx += 1;
-                return Some((FlattenInput::Borrowed(&memo_slice[i]), exit.env.place(i), true));
+                return Some((FlattenInput::Borrowed(&memo_slice[i]), exit.env.place(i), true, exit.next_old_child));
             }
             let own_slice = *own;
             if *own_idx < own_slice.len() {
                 let j = *own_idx;
                 *own_idx += 1;
-                return Some((
-                    FlattenInput::Borrowed(&own_slice[j]),
-                    exit.env.place(memo_slice.len() + j),
-                    true,
-                ));
+                return Some((FlattenInput::Borrowed(&own_slice[j]), exit.env.place(memo_slice.len() + j), true, exit.next_old_child));
             }
         }
         PendingChildren::Shared { own_memo, memo_idx, memo_len, parent, own_len, own_idx } => {
@@ -703,29 +699,21 @@ fn advance_node<'e>(
                 if *memo_idx < *memo_len {
                     let i = *memo_idx;
                     *memo_idx += 1;
-                    return Some((
-                        FlattenInput::Shared(SharedEl::root(Rc::clone(shared), i)),
-                        exit.env.place(i),
-                        true,
-                    ));
+                    return Some((FlattenInput::Shared(SharedEl::root(Rc::clone(shared), i)), exit.env.place(i), true, exit.next_old_child));
                 }
                 *own_memo = None;
             }
             if *own_idx < *own_len {
                 let j = *own_idx;
                 *own_idx += 1;
-                return Some((
-                    FlattenInput::Shared(parent.child(j)),
-                    exit.env.place(*memo_len + j),
-                    true,
-                ));
+                return Some((FlattenInput::Shared(parent.child(j)), exit.env.place(*memo_len + j), true, exit.next_old_child));
             }
         }
     }
     if let Some(extra) = exit.extra_children.pop() {
         let idx = exit.child_count;
         exit.child_count += 1;
-        return Some((FlattenInput::Owned(extra), exit.env.place(idx), true));
+        return Some((FlattenInput::Owned(extra), exit.env.place(idx), true, exit.next_old_child));
     }
     None
 }
@@ -733,68 +721,77 @@ fn advance_node<'e>(
 fn advance_retained_siblings(
     st: &mut RetainedSiblingsState,
     exit: &mut NodeExit,
+    child_slots: &mut Vec<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
-) -> Option<(FlattenInput<'static>, Place, bool)> {
-    if let Some((key, end_idx, node_start, frozen_before)) = st.active_miss {
-        if st.idx < end_idx {
+) -> Option<(FlattenInput<'static>, Place, bool, Option<types::NodeSlot>)> {
+    if let Some(miss) = st.active_miss {
+        if st.idx < miss.end_idx {
             let i = st.idx;
             st.idx += 1;
             let c = st.children.pop_front().expect("retained sibling idx < total");
-            return Some((FlattenInput::Owned(c), exit.env.place(i), true));
+            return Some((FlattenInput::Owned(c), exit.env.place(i), true, exit.next_old_child));
         }
         st.active_miss = None;
-        if t.memo_ctx.frozen_applied == frozen_before
-            && t.nodes.len() > node_start
-            && memo_reuse::nodes_reusable(&t.nodes[node_start..])
-            && t.nodes[node_start..].iter().all(|n| n.input.is_none())
+        let roots = &child_slots[miss.child_slots_start..];
+        let span_count = exit.node_count - miss.node_count_start;
+        if t.memo_ctx.frozen_applied == miss.frozen_before
+            && !roots.is_empty()
+            && roots.iter().all(|&r| t.tree.walk_present_from(r).all(|s| { let n = t.tree.node(s); node_is_reusable(n) && n.input.is_none() }))
         {
+            let mut sibling_roots = rune_core::SmallVec::<types::NodeSlot, 4>::new();
+            sibling_roots.extend_from_slice(roots);
             t.memo_ctx.pending.push(memo_reuse::PendingFlat {
-                target: memo_reuse::FlatTarget::Sibling(key),
-                start: node_start,
-                len: t.nodes.len() - node_start,
+                target: memo_reuse::FlatTarget::Sibling(miss.key),
+                root_slot: roots[0],
+                sibling_roots,
+                node_count: span_count,
                 inherited: st.child_inherited,
                 hover_within: st.child_hover_within,
             });
         }
     }
     while st.idx < st.total {
-        let range_opt = st
-            .built
-            .retained_siblings
-            .as_deref()
-            .and_then(|p| p.ranges().get(st.next_range).copied());
-        if let Some(range) = range_opt
-            && st.idx == range.start as usize
-        {
+        let range_opt = st.built.retained_siblings.as_deref().and_then(|p| p.ranges().get(st.next_range).copied());
+        if let Some(range) = range_opt && st.idx == range.start as usize {
             let count = (range.end - range.start) as usize;
-            let key = memo_reuse::SiblingSpanKey {
-                built_id: st.built.id,
-                range_idx: st.next_range as u8,
-            };
+            let key = memo_reuse::SiblingSpanKey { built_id: st.built.id, range_idx: st.next_range as u8 };
             st.next_range += 1;
             let reuse = if st.can_reuse_live || st.can_reuse_parked {
                 let (front, back) = st.children.as_slices();
                 debug_assert!(back.is_empty());
                 let _ = back;
                 memo_reuse::try_reuse_sibling_range(
-                    key,
-                    &front[..count],
-                    st.idx,
-                    exit.env.me,
-                    t.path_buf,
-                    st.child_inherited,
-                    st.child_hover_within,
-                    st.can_reuse_live,
-                    t.taffy,
-                    t.nodes,
-                    t.memo_ctx,
+                    key, &front[..count], st.idx, exit.env.me, t.path_buf, st.child_inherited,
+                    st.child_hover_within, st.can_reuse_live, t.taffy, t.tree, t.delta, t.undo, t.memo_ctx,
                 )
             } else {
                 memo_reuse::SiblingReuse::Miss
             };
             if reuse != memo_reuse::SiblingReuse::Miss {
-                if reuse == memo_reuse::SiblingReuse::Parked {
+                let mut last = None;
+                if reuse == memo_reuse::SiblingReuse::Live {
+                    if let Some(flat) = t.memo_ctx.committed_siblings.and_then(|m| m.get(&key)) {
+                        child_slots.extend_from_slice(&flat.roots);
+                        exit.node_count += flat.node_count;
+                        last = flat.roots.last().copied();
+                    }
+                } else {
                     exit.children_dirty = true;
+                    if let Some((deck, _)) = t.memo_ctx.parked
+                        && let Some(parked) = deck.get(memo_reuse::ParkedKey::Sibling(key))
+                    {
+                        for (pnode, &slot) in parked.core.nodes.iter().zip(parked.slots.iter()) {
+                            if pnode.parent().is_none() {
+                                let s = slot.0 as usize;
+                                child_slots.push(s);
+                                last = Some(s);
+                            }
+                        }
+                        exit.node_count += parked.core.nodes.len();
+                    }
+                }
+                if let Some(s) = last {
+                    advance_old_child_cursor(t.tree, &mut exit.next_old_child, exit.me, s);
                 }
                 st.children.drain(..count);
                 st.idx += count;
@@ -803,16 +800,19 @@ fn advance_retained_siblings(
             if count == 0 {
                 continue;
             }
-            st.active_miss = Some((key, st.idx + count, t.nodes.len(), t.memo_ctx.frozen_applied));
+            st.active_miss = Some(ActiveSiblingMiss {
+                key, end_idx: st.idx + count, child_slots_start: child_slots.len(),
+                node_count_start: exit.node_count, frozen_before: t.memo_ctx.frozen_applied,
+            });
             let i = st.idx;
             st.idx += 1;
             let c = st.children.pop_front().expect("retained sibling idx < total");
-            return Some((FlattenInput::Owned(c), exit.env.place(i), true));
+            return Some((FlattenInput::Owned(c), exit.env.place(i), true, exit.next_old_child));
         }
         let i = st.idx;
         st.idx += 1;
         let c = st.children.pop_front().expect("retained sibling idx < total");
-        return Some((FlattenInput::Owned(c), exit.env.place(i), true));
+        return Some((FlattenInput::Owned(c), exit.env.place(i), true, exit.next_old_child));
     }
     if st.children.capacity() > 0 {
         st.children.clear();
@@ -843,19 +843,12 @@ mod tests {
     fn flatten_with<R>(f: impl FnOnce(&mut FlattenTarget<'_, '_>) -> R) -> Vec<(String, Option<usize>)> {
         let mut taffy = LayoutEngine::with_capacity(32);
         taffy.begin_commit();
-        let mut nodes = Vec::new();
-        let mut tables = types::NodeTables::default();
+        let mut tree = types::TreeState::new();
+        let mut delta = types::CommitDelta::default();
+        let mut undo = types::CommitUndo::default();
         let mut path_buf = String::new();
-        let mut old_nodes = Vec::new();
-        let old_index = NodeIndex::default();
         let committed = HashMap::default();
-        let mut path_ids = HashMap::default();
-        let mut next_id = 1u64;
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-            old_nodes: &mut old_nodes,
-            old_present_len: 0,
-            old_node_index: &old_index,
-            old_cursor: 0,
             committing: true,
             committed: &committed,
             committed_lists: &committed,
@@ -863,29 +856,27 @@ mod tests {
             parked: None,
             retained: None,
             pending: Vec::new(),
-            reused: Vec::new(),
-            path_ids: &mut path_ids,
-            next_id: &mut next_id,
-            tables: &mut tables,
-            prev_overrides: None,
-            hidden_boxes: &[],
             foreground: None,
             live_clock: None,
             lands: false,
             missed_virtual_memo: false,
             frozen_texts: None,
             frozen_applied: 0,
+            reused_count: 0,
+            scope_parent: None,
         };
         let mut target = FlattenTarget {
             path_buf: &mut path_buf,
             taffy: &mut taffy,
-            nodes: &mut nodes,
+            tree: &mut tree,
+            delta: &mut delta,
+            undo: &mut undo,
             scale: 1.0,
             memo_ctx: &mut memo_ctx,
         };
         let _ = f(&mut target);
         taffy.finish_flatten();
-        nodes.iter().map(|n| (n.path.as_str().to_owned(), n.parent())).collect()
+        tree.walk_present().map(|s| { let n = tree.node(s); (n.path.as_str().to_owned(), n.parent()) }).collect()
     }
 
     fn scratch_snapshot() -> (usize, usize, usize, usize, usize, bool) {

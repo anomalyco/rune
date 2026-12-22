@@ -81,7 +81,7 @@ fn lookup_prev_with_cursor(
 
 impl PrevBoxesCursor<'_> {
     /// Looks up `slot`'s pre-commit `BoxLayout`, matching [`LayoutStore::prev_box_layout`].
-    #[inline]
+    #[inline(always)]
     pub fn prev_box_layout(&mut self, slot: SlotId) -> BoxLayout {
         if !self.boxes_clean || !self.store.is_box_written(slot) {
             return self.store.try_box_layout(slot);
@@ -91,7 +91,7 @@ impl PrevBoxesCursor<'_> {
 
     /// Looks up `slot`'s pre-commit `BoxLayout` when the caller has already verified
     /// `boxes_clean_since_apply()` and `is_box_written(slot)`.
-    #[inline]
+    #[inline(always)]
     pub fn prev_box_layout_written(&mut self, slot: SlotId) -> BoxLayout {
         debug_assert!(self.boxes_clean && self.store.is_box_written(slot));
         lookup_prev_with_cursor(&self.prev, self.sorted_len, &mut self.cursor, slot.0)
@@ -271,7 +271,7 @@ impl LayoutStore {
         self.clear_box_written();
     }
 
-    #[inline]
+    #[inline(always)]
     pub fn prev_box_layout(&self, slot: SlotId) -> BoxLayout {
         let idx = slot.0 as usize;
         if !self.boxes_clean_since_apply || !self.is_box_written(slot) {

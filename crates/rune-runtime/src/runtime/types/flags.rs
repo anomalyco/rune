@@ -66,27 +66,6 @@ impl NodeFlags {
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
     #[doc(hidden)] pub const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT;
 
-    const MOVED_STUB_KEEP: u32 = Self::INSTANT_CHANGES
-        | Self::ANIMATED_CHANGES
-        | Self::INSTANT_ENTRANCES
-        | Self::DIRECTED
-        | Self::PIN_PHYSICAL
-        | Self::SCALE_TRACK
-        | Self::GROUP_FADE
-        | Self::HIDDEN
-        | Self::FLOW_RTL
-        | Self::DEFERRED_OFFSCREEN
-        | Self::IN_WHOLE_ROWS
-        | Self::SELECTION_OFF
-        | Self::IN_FLOW
-        | Self::FREEZE_WHILE_SELECTED
-        | Self::IN_SECURE;
-
-    #[inline(always)]
-    #[doc(hidden)] pub const fn moved_stub(old: Self) -> Self {
-        Self((old.0 & Self::MOVED_STUB_KEEP) | Self::MOVED_STUB)
-    }
-
     #[inline(always)]
     #[doc(hidden)] pub const fn has(self, bit: u32) -> bool {
         self.0 & bit != 0

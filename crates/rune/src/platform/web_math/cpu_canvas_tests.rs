@@ -269,7 +269,7 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
 
     assert_eq!(CPU_BOOT_MAX_DPR, 1.25);
     assert_eq!(CPU_BOOT_MAX_PIXELS, 2_000_000);
-    assert_eq!(CPU_PERMANENT_MAX_DPR, 2.0);
+    assert_eq!(CPU_PERMANENT_MAX_DPR, 4.0);
     assert_eq!(CPU_PERMANENT_SOFT_MAX_PIXELS, 8_300_000);
     assert_eq!(CPU_PERMANENT_HARD_MAX_PIXELS, 8_300_000);
 
@@ -293,7 +293,10 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     assert_eq!(cpu_backing_scale(3.0, CpuBackingCap::Boot), 1.25);
     assert_eq!(cpu_backing_scale(2.0, CpuBackingCap::Boot), 1.25);
     assert_eq!(cpu_backing_scale(1.0, CpuBackingCap::Boot), 1.0);
-    assert_eq!(cpu_backing_scale(3.0, CpuBackingCap::Permanent), 2.0);
+    assert_eq!(cpu_backing_scale(5.0, CpuBackingCap::Permanent), 4.0);
+    assert_eq!(cpu_backing_scale(4.0, CpuBackingCap::Permanent), 4.0);
+    assert_eq!(cpu_backing_scale(3.5, CpuBackingCap::Permanent), 3.5);
+    assert_eq!(cpu_backing_scale(3.0, CpuBackingCap::Permanent), 3.0);
     assert_eq!(cpu_backing_scale(2.0, CpuBackingCap::Permanent), 2.0);
     assert_eq!(cpu_backing_scale(1.5, CpuBackingCap::Permanent), 1.5);
     assert_eq!(cpu_backing_scale(1.0, CpuBackingCap::Permanent), 1.0);
@@ -301,21 +304,30 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     assert!(cpu_backing_scale(f32::NAN, CpuBackingCap::Boot).is_nan());
     assert_eq!(cpu_backing_scale(f32::INFINITY, CpuBackingCap::Permanent), f32::INFINITY);
 
-    // 3x iPhone Pro Max (1320 x 2868 @ 3x): Boot 1.25x (550x1195), Permanent 2.0x (880x1912), Native 3.0x.
+    // 3x iPhone Pro Max (440x956 @ 3x = 1320x2868, 3.79M): Boot 1.25x (550x1195), Permanent & Native 3.0x.
     let phone = (1320, 2868);
     let phone_boot_s = cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Boot);
     let phone_perm_s = cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Permanent);
     assert_eq!(phone_boot_s, 1.25);
-    assert_eq!(phone_perm_s, 2.0);
+    assert_eq!(phone_perm_s, 3.0);
     let phone_boot = cpu_backing_size(phone, 3.0, phone_boot_s);
     let phone_perm = cpu_backing_size(phone, 3.0, phone_perm_s);
     assert_eq!(phone_boot, (550, 1195));
-    assert_eq!(phone_perm, (880, 1912));
+    assert_eq!(phone_perm, phone);
     assert_eq!(cpu_backing_size(phone, 3.0, cpu_backing_scale_for_size(phone, 3.0, CpuBackingCap::Native)), phone);
+    let phone_5x = (2060, 4575); // 412x915 @ 5x -> 4.0x (1648x3660 = 6.03M)
+    assert_eq!(cpu_backing_scale_for_size(phone_5x, 5.0, CpuBackingCap::Permanent), 4.0);
+    let phone_5x_perm = cpu_backing_size(phone_5x, 5.0, 4.0);
+    assert_eq!(phone_5x_perm, (1648, 3660));
+    let wide_5x_s = cpu_backing_scale_for_size((2500, 5500), 5.0, CpuBackingCap::Permanent);
+    let wide_5x_sz = cpu_backing_size((2500, 5500), 5.0, wide_5x_s);
+    assert!(wide_5x_s < 4.0 && u64::from(wide_5x_sz.0) * u64::from(wide_5x_sz.1) <= CPU_PERMANENT_HARD_MAX_PIXELS);
 
-    // 14"/16" MBP and 4K (1x-2x, <= 8.3M) stay native 1:1 in Permanent (no paint_at_scale blur).
+    // High-DPR phones (3x-3.5x), 14"/16" MBP, and 4K (1x-2x) <= 8.3M stay native 1:1 in Permanent.
     for (sz, dpr) in [
-        ((3024, 1964), 2.0f32),
+        ((1236, 2745), 3.0f32),
+        ((1442, 3203), 3.5),
+        ((3024, 1964), 2.0),
         ((3456, 2234), 2.0),
         ((3840, 2010), 1.25),
         ((3840, 2160), 1.0),
@@ -326,10 +338,11 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
         assert_eq!(cpu_backing_scale_for_size(sz, dpr, CpuBackingCap::Permanent), dpr, "{sz:?}@{dpr}");
         assert_eq!(cpu_backing_size(sz, dpr, dpr), sz, "{sz:?}@{dpr}");
     }
-    // 5K @ 2x (14.75M) stays capped at <= 8.3M; 5K @ 3x caps to 2.0x DPR (3413x1920 = 6.55M).
+    // 5K @ 2x and 5K @ 3x (14.75M) stay clamped to <= 8.3M px in Permanent.
     assert!(cpu_backing_scale_for_size((5120, 2880), 2.0, CpuBackingCap::Permanent) < 2.0);
-    assert_eq!(cpu_backing_scale_for_size((5120, 2880), 3.0, CpuBackingCap::Permanent), 2.0);
-    assert_eq!(cpu_backing_size((5120, 2880), 3.0, 2.0), (3413, 1920));
+    let k5_3x_s = cpu_backing_scale_for_size((5120, 2880), 3.0, CpuBackingCap::Permanent);
+    let k5_3x_sz = cpu_backing_size((5120, 2880), 3.0, k5_3x_s);
+    assert!(k5_3x_s < 3.0 && u64::from(k5_3x_sz.0) * u64::from(k5_3x_sz.1) <= CPU_PERMANENT_SOFT_MAX_PIXELS);
 
     // Standard 1x desktop (1280 x 800): uncapped in both Boot and Permanent (no upgrade redraw).
     assert_eq!(cpu_backing_scale_for_size((1280, 800), 1.0, CpuBackingCap::Boot), 1.0);
@@ -338,6 +351,9 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
 
     // Full display matrix across Boot, Permanent, and Native.
     for (label, native_size, native_dpr, perm_ceiling) in [
+        ("412x915 3x", (1236, 2745), 3.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("412x915 3.5x", (1442, 3203), 3.5f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
+        ("412x915 5x", (2060, 4575), 5.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("1920x1200 1x", (1920, 1200), 1.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("3024x1964 2x", (3024, 1964), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
         ("16\" MBP 2x", (3456, 2234), 2.0f32, CPU_PERMANENT_SOFT_MAX_PIXELS),
@@ -386,13 +402,15 @@ fn two_tier_cpu_backing_cap_matrix_upgrade_redraw_and_drift_safety() {
     // Upgrade redraw transitions Boot -> Permanent, stays quiet at steady Permanent or hidden (0, 0).
     assert!(cpu_needs_backing_resize(phone_boot, phone, 3.0, CpuBackingCap::Permanent));
     assert!(!cpu_needs_backing_resize(phone_perm, phone, 3.0, CpuBackingCap::Permanent));
-    assert!(cpu_needs_backing_resize(phone_perm, phone, 3.0, CpuBackingCap::Native));
+    assert!(!cpu_needs_backing_resize(phone_perm, phone, 3.0, CpuBackingCap::Native));
+    assert!(cpu_needs_backing_resize(phone_5x_perm, phone_5x, 5.0, CpuBackingCap::Native));
     assert!(!cpu_needs_backing_resize((0, 0), phone, 3.0, CpuBackingCap::Permanent));
 
-    // Handover drift skips mismatched capped CPU vs full-DPR GPU buffer sizes.
+    // Handover drift counts 1:1 native Permanent and skips mismatched capped CPU vs full-DPR GPU sizes.
     assert!(should_count_handover_drift_for_size(true, false, phone, phone));
     assert!(!should_count_handover_drift_for_size(true, false, phone_boot, phone));
-    assert!(!should_count_handover_drift_for_size(true, false, phone_perm, phone));
+    assert!(should_count_handover_drift_for_size(true, false, phone_perm, phone));
+    assert!(!should_count_handover_drift_for_size(true, false, phone_5x_perm, phone_5x));
     assert!(!should_count_handover_drift_for_size(true, true, phone, phone));
     assert!(!should_count_handover_drift_for_size(false, false, phone, phone));
 }
@@ -921,8 +939,8 @@ fn scroll_frame_direct_rect_upload_matches_full_framebuffer_without_self_blit() 
 #[test]
 fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     // 1. Tall 440 x 5000 CSS island at DPR 3 whose host size was clamped to 4096 px tall:
-    // computing scale against clamped `(1320, 4096)` would pick 2.0x and let `paint_at_scale(2.0)`
-    // allocate `880 x 10000 = 8.8M` px (> 8.3M hard cap). Using `cpu_effective_native_size` keeps
+    // computing scale against clamped `(1320, 4096)` would keep `3.0x` and let the full `440 x 5000`
+    // viewport reach `1320 x 15000 = 19.8M` px (> 8.3M cap). Using `cpu_effective_native_size` keeps
     // the actual painted buffer strictly within the 8.3M soft and hard limits.
     let clamped_host = (1320u32, 4096u32);
     let tall_vp = (440.0f32, 5000.0f32);
@@ -947,25 +965,26 @@ fn tall_island_hard_cap_and_fractional_dpr_rounding_match_paint_at_scale() {
     assert!(u64::from(tall_scaled.size.0) * u64::from(tall_scaled.size.1) <= CPU_PERMANENT_HARD_MAX_PIXELS);
     assert!(!cpu_needs_backing_resize(tall_scaled.size, paint_native, 3.0, CpuBackingCap::Permanent));
 
-    // 2. Fractional DPR rounding parity: `(927, 1800)` at `native_scale = 2.4` -> Permanent `2.0x`
-    // must compute `(772, 1500)` identically in both `cpu_backing_size` and `paint_at_scale` so
-    // `cpu_needs_backing_resize` never triggers a spurious redraw.
+    // 2. Fractional DPR rounding parity: `(927, 1800)` stays native at `2.4x` in Permanent, while
+    // `native_scale = 4.8` -> Permanent `4.0x` must compute `(772, 1500)` identically in both
+    // `cpu_backing_size` and `paint_at_scale` so `cpu_needs_backing_resize` never redraws spuriously.
     let frac_native = (927u32, 1800u32);
-    let frac_scale = cpu_backing_scale_for_size(frac_native, 2.4, CpuBackingCap::Permanent);
-    assert_eq!(frac_scale, 2.0);
-    let frac_size = cpu_backing_size(frac_native, 2.4, frac_scale);
+    assert_eq!(cpu_backing_scale_for_size(frac_native, 2.4, CpuBackingCap::Permanent), 2.4);
+    let frac_scale = cpu_backing_scale_for_size(frac_native, 4.8, CpuBackingCap::Permanent);
+    assert_eq!(frac_scale, 4.0);
+    let frac_size = cpu_backing_size(frac_native, 4.8, frac_scale);
     assert_eq!(frac_size, (772, 1500));
 
-    const FRAC_VP: (f32, f32) = (927.0 / 2.4, 1800.0 / 2.4);
+    const FRAC_VP: (f32, f32) = (927.0 / 4.8, 1800.0 / 4.8);
     let mut frac_rt = Runtime::new(
         (),
         |_, _| el().size(FRAC_VP.0, FRAC_VP.1).fill(Color { r: 0.2, g: 0.3, b: 0.4, a: 1.0 }),
         FRAC_VP,
-        Env::new(true, 2.4),
+        Env::new(true, 4.8),
     );
     frac_rt.frame(0.0);
-    let frac_scaled = frac_rt.core_mut().paint_at_scale(frac_scale).expect("fractional 2.4->2.0 paint_at_scale");
+    let frac_scaled = frac_rt.core_mut().paint_at_scale(frac_scale).expect("fractional 4.8->4.0 paint_at_scale");
     assert_eq!(frac_scaled.size, (772, 1500));
     assert_eq!(frac_scaled.size, frac_size);
-    assert!(!cpu_needs_backing_resize(frac_scaled.size, frac_native, 2.4, CpuBackingCap::Permanent));
+    assert!(!cpu_needs_backing_resize(frac_scaled.size, frac_native, 4.8, CpuBackingCap::Permanent));
 }

@@ -76,9 +76,56 @@ impl ModalOwnRoots {
                 paths.push((r, path));
             }
         }
-        // `rebuild_topo` links every parent's children in ascending slot order, so lexicographical
-        // order of root-to-node slot paths matches exact `walk_present()` DFS pre-order.
-        paths.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+        if paths.len() > 1 {
+            // Recycled sparse `SlotId`s need not match sibling order; rank only children of
+            // branching parents along `SlotTopo` so path order matches exact `walk_present()` DFS.
+            let mut seen_parent: rune_core::fx::FxHashMap<usize, usize> = Default::default();
+            let mut any_branch = false;
+            for (_, path) in &paths {
+                for w in path.windows(2) {
+                    if let Some(first) = seen_parent.get_mut(&w[0]) {
+                        if *first != w[1] {
+                            *first = usize::MAX;
+                            any_branch = true;
+                        }
+                    } else {
+                        seen_parent.insert(w[0], w[1]);
+                    }
+                }
+            }
+            let mut sibling_rank: rune_core::fx::FxHashMap<usize, usize> = Default::default();
+            if any_branch {
+                let mut needed: rune_core::fx::FxHashMap<usize, usize> = Default::default();
+                for (_, path) in &paths {
+                    for w in path.windows(2) {
+                        if seen_parent.get(&w[0]) == Some(&usize::MAX)
+                            && sibling_rank.insert(w[1], usize::MAX).is_none()
+                        {
+                            *needed.entry(w[0]).or_insert(0) += 1;
+                        }
+                    }
+                }
+                for (p, mut rem) in needed {
+                    for (rank, c) in tree.children(p).enumerate() {
+                        if let Some(slot) = sibling_rank.get_mut(&c) && *slot == usize::MAX {
+                            *slot = rank;
+                            rem -= 1;
+                            if rem == 0 { break; }
+                        }
+                    }
+                }
+            }
+            paths.sort_unstable_by(|a, b| {
+                for (&ca, &cb) in a.1.iter().zip(b.1.iter()) {
+                    if ca != cb {
+                        let ra = sibling_rank.get(&ca).copied().unwrap_or(usize::MAX);
+                        let rb = sibling_rank.get(&cb).copied().unwrap_or(usize::MAX);
+                        return ra.cmp(&rb).then_with(|| ca.cmp(&cb));
+                    }
+                }
+                a.1.len().cmp(&b.1.len())
+            });
+        }
         let mut top_roots = Vec::with_capacity(paths.len());
         let mut descend = Vec::new();
         let mut last_top_path: Option<&[usize]> = None;
@@ -149,9 +196,10 @@ pub(crate) fn lookup_unique_path(tree: &types::TreeState, path: &str) -> Option<
     }
 }
 
-/// Returns the slot path `[0, ..., r]` when `r` and every ancestor are present (`< present_len`)
-/// and reach root slot `0` without cycles.
+/// Returns the slot path `[root, ..., r]` when `r` and every ancestor are present and reach
+/// `tree.root_slot()` without cycles.
 pub(crate) fn present_path_from_root(tree: &types::TreeState, r: usize) -> Option<Vec<usize>> {
+    let root = tree.root_slot()?;
     let mut rev = Vec::new();
     let mut cur = r;
     for _ in 0..tree.live_len() {
@@ -159,7 +207,7 @@ pub(crate) fn present_path_from_root(tree: &types::TreeState, r: usize) -> Optio
             return None;
         }
         rev.push(cur);
-        if cur == 0 {
+        if cur == root {
             rev.reverse();
             return Some(rev);
         }
@@ -168,14 +216,17 @@ pub(crate) fn present_path_from_root(tree: &types::TreeState, r: usize) -> Optio
     None
 }
 
-/// Returns `true` when `r` is present (`< present_len`) and reaches root slot `0` through present
-/// ancestors (matching `TreeState::walk_present()` reachability) without allocating.
+/// Returns `true` when `cur` is present and reaches `tree.root_slot()` through present ancestors
+/// (matching `TreeState::walk_present()` reachability) without allocating.
 pub(crate) fn is_present_from_root(tree: &types::TreeState, mut cur: usize) -> bool {
+    let Some(root) = tree.root_slot() else {
+        return false;
+    };
     for _ in 0..tree.live_len() {
         if !tree.is_present(cur) {
             return false;
         }
-        if cur == 0 {
+        if cur == root {
             return true;
         }
         let Some(p) = tree.parent_of(cur) else {
@@ -702,8 +753,8 @@ impl RuntimeCore {
         }
     }
 
-    /// Visits every present node in active modal `modal`'s `own` mask (reachable from root slot
-    /// `0`) in exact `walk_present()` pre-order, walking only the modal's indexed root spans when
+    /// Visits every present node in active modal `modal`'s `own` mask (reachable from
+    /// `tree.root_slot()`) in exact `walk_present()` pre-order, walking only the modal's indexed root spans when
     /// `ModalOwnRoots` matches the current `nodes_gen` and synced topology.
     pub(crate) fn for_each_modal_own_present<B>(
         &self,

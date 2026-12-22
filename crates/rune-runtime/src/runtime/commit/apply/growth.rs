@@ -9,15 +9,25 @@ mod cold;
 #[doc(hidden)] pub use helpers::{resolve_margin_len, resolve_stack_margins};
 use helpers::{apply_causal_pinned_deltas, merge_growth_order, rides_from_end};
 
+#[inline]
+fn slot_depth(tree: &types::TreeState, mut s: usize) -> usize {
+    let mut d = 0usize;
+    let limit = tree.live_len();
+    while d < limit && let Some(p) = tree.parent_of(s).filter(|&p| p != s) {
+        d += 1;
+        s = p;
+    }
+    d
+}
+
 impl RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn apply_growth_stacks(
         &mut self,
         growth_indices: &[usize],
-        nodes: &[Node],
         taffy: &LayoutEngine,
-        next_overrides: &HashMap<NodeId, MRect>,
-        next_origins: &[[f32; 2]],
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
@@ -31,12 +41,30 @@ impl RuntimeCore {
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
         exit_parents: &mut HashSet<NodeId>,
     ) {
-        // Process bottom-up so inner stacks publish their presented extents before enclosing rows
-        // compute `nested_deficits` and delegate nested motion to inner stacks.
-        for &c in growth_indices.iter().rev() {
-            if nodes[c].cold.get().is_none_or(|nd| nd.growth.is_none()) { continue }
+        // Process bottom-up (deepest first) so inner stacks publish their presented extents before
+        // enclosing rows compute `nested_deficits`, even when sparse `SlotId`s are not in preorder.
+        if growth_indices.len() <= 1 {
+            for &c in growth_indices {
+                if !self.tree.is_present(c) || self.tree.node(c).cold.get().is_none_or(|nd| nd.growth.is_none()) {
+                    continue;
+                }
+                self.apply_growth_stack(
+                    c, taffy, old_scratch, undo, tx, scratch, held, drew_nothing,
+                    first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
+                );
+            }
+            return;
+        }
+        let mut ordered: rune_core::SmallVec<(usize, usize), 8> = rune_core::SmallVec::with_capacity(growth_indices.len());
+        for &c in growth_indices {
+            if self.tree.is_present(c) && self.tree.node(c).cold.get().is_some_and(|nd| nd.growth.is_some()) {
+                ordered.push((slot_depth(&self.tree, c), c));
+            }
+        }
+        ordered.sort_unstable_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        for &(_, c) in ordered.as_slice() {
             self.apply_growth_stack(
-                c, nodes, taffy, next_overrides, next_origins, tx, scratch, held, drew_nothing,
+                c, taffy, old_scratch, undo, tx, scratch, held, drew_nothing,
                 first, concealing, instant, cut, now, scale, live_by_id, exit_parents,
             );
         }
@@ -46,10 +74,9 @@ impl RuntimeCore {
     fn apply_growth_stack(
         &mut self,
         c: usize,
-        nodes: &[Node],
         taffy: &LayoutEngine,
-        next_overrides: &HashMap<NodeId, MRect>,
-        next_origins: &[[f32; 2]],
+        old_scratch: &types::OldTreeScratch,
+        undo: &types::CommitUndo,
         tx: &Tx,
         scratch: &mut apply_scratch::ApplyScratch,
         held: &[bool],
@@ -63,15 +90,16 @@ impl RuntimeCore {
         live_by_id: &mut HashMap<NodeId, row_reorder::LiveRow>,
         exit_parents: &mut HashSet<NodeId>,
     ) {
-        let cid = nodes[c].id;
-        if self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| !v.uses_growth_rows()) {
+        let cid = self.tree.node(c).id;
+        if self.commit.virtuals.get(self.tree.node(c).path.as_str()).is_some_and(|v| !v.uses_growth_rows()) {
             if self.motion.stacks.remove(&cid).is_some() {
                 self.motion.mark_growth_active();
             }
             return;
         }
-        let instant = instant || nodes[c].instant_changes();
-        let cut = cut || nodes[c].instant_changes();
+        let c_instant = self.tree.node(c).instant_changes();
+        let instant = instant || c_instant;
+        let cut = cut || c_instant;
         // A reader away from the tail is anchored using measured row heights. Land those
         // heights with the anchor correction, unless `keep_on_screen` or `scroll_into_view`
         // is driving this viewport across the commit. A reveal left from an earlier commit
@@ -79,20 +107,21 @@ impl RuntimeCore {
         // whose size springs too, the two springs carry them past their slots.
         // So does a reveal in this commit for rows new to the stack: rows inserted above an
         // anchored first row and revealed at once land whole instead of growing from zero.
-        let revealing = self.commit.virtuals.get(nodes[c].path.as_str())
+        let revealing = self.commit.virtuals.get(self.tree.node(c).path.as_str())
             .is_some_and(|v| self.scroll.requests.reveals().any(|r| r.viewport == v.scroll_path));
         let revealed_now = !tx.reveals_asked().is_empty()
-            && self.commit.virtuals.get(nodes[c].path.as_str()).is_some_and(|v| cold::is_revealed_now_cold(nodes, tx, &v.scroll_path));
-        let (reader, viewport_pinned, returning) = self.commit.virtuals.get(nodes[c].path.as_str())
+            && self.commit.virtuals.get(self.tree.node(c).path.as_str())
+                .is_some_and(|v| cold::is_revealed_now_cold(&self.tree, tx, &v.scroll_path));
+        let (reader, viewport_pinned, returning) = self.commit.virtuals.get(self.tree.node(c).path.as_str())
             .filter(|v| !self.scroll.requests.keeps().any(|k| k.viewport == v.scroll_path))
             .and_then(|v| {
-                let scroll_idx = std::iter::successors(Some(c), |&p| nodes[p].parent())
-                    .find(|&p| nodes[p].path == v.scroll_path)?;
-                let s = self.scroll.scrolls.get(&nodes[scroll_idx].id)?;
+                let scroll_idx = std::iter::successors(Some(c), |&p| self.tree.parent_of(p))
+                    .find(|&p| self.tree.node(p).path == v.scroll_path)?;
+                let s = self.scroll.scrolls.get(&self.tree.node(scroll_idx).id)?;
                 let pinned = !v.horizontal && s.pinned();
-                let (_, list_pinned) = virtual_list::enclosing_growth::at_in_tree(
-                    nodes,
-                    types::NodeGeom::curr(taffy, next_overrides, &self.tree.exiting_boxes, &[], next_origins),
+                let (_, list_pinned) = virtual_list::enclosing_growth::at_in_tree_state(
+                    &self.tree,
+                    apply_geom(&self.tree, taffy),
                     c,
                     scroll_idx,
                     Some(&self.motion),
@@ -107,20 +136,21 @@ impl RuntimeCore {
                 let reader = !(list_pinned || (pinned && tail_mounted));
                 // Once a programmatic return reaches the last window, the
                 // stream is visible again, even before the spring pins.
-                let returning = !v.horizontal && nodes[scroll_idx].scroll.is_some_and(|sp| sp.stick_bottom)
+                let returning = !v.horizontal && self.tree.node(scroll_idx).scroll.is_some_and(|sp| sp.stick_bottom)
                     && tail_mounted && s.mode.returning_to_end(s.max);
                 Some((reader, pinned, returning))
             })
             .unwrap_or_default();
         let reading = reader && !revealed_now && !returning;
-        let list = self.commit.virtuals.get(nodes[c].path.as_str());
+        let list = self.commit.virtuals.get(self.tree.node(c).path.as_str());
         let is_virtual = list.is_some();
         let mut out_of_flow_single: Option<NodeId> = None;
-        let mut local_scratch = helpers::take_growth_local_scratch(); let helpers::GrowthLocalScratch { out_of_flow_extra, causal_deltas } = &mut *local_scratch;
+        let mut local_scratch = helpers::take_growth_local_scratch();
+        let helpers::GrowthLocalScratch { out_of_flow_extra, causal_deltas } = &mut *local_scratch;
         scratch.rows.clear();
-        for (j, node) in nodes.iter().enumerate().skip(c + 1) {
-            if node.parent().is_none_or(|p| p < c) { break; }
-            if node.parent() != Some(c) { continue; }
+        for j in self.tree.children(c) {
+            if !self.tree.is_present(j) { continue; }
+            let node = self.tree.node(j);
             if !node.in_flow() {
                 if out_of_flow_single.is_none() {
                     out_of_flow_single = Some(node.id);
@@ -141,10 +171,10 @@ impl RuntimeCore {
         if first || !existed || concealing || scale_changed {
             cold::reset_stack_state_cold(&mut stack, first || !existed || concealing, scale);
         }
-        let sticky_viewport = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
-            .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
-            .filter(|&p| nodes[p].scroll.is_some_and(|sp| sp.stick_bottom))
-            .map(|p| nodes[p].id);
+        let sticky_viewport = std::iter::successors(self.tree.parent_of(c), |&p| self.tree.parent_of(p))
+            .find(|&p| { let pn = self.tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() })
+            .filter(|&p| self.tree.node(p).scroll.is_some_and(|sp| sp.stick_bottom))
+            .map(|p| self.tree.node(p).id);
         let pinned_budget = sticky_viewport
             .and_then(|id| self.scroll.scrolls.get(&id))
             .filter(|st| st.pinned())
@@ -158,16 +188,16 @@ impl RuntimeCore {
         let prev_gap = stack.prev_gap;
         let mut live_slot_count = stack.layout_slots.len();
         scratch.new_ids.clear();
-        scratch.new_ids.extend(rows.iter().map(|&j| nodes[j].id));
+        scratch.new_ids.extend(rows.iter().map(|&j| self.tree.node(j).id));
         let new_ids = &scratch.new_ids;
         scratch.new_set.clear();
         scratch.new_set.extend(new_ids.iter().copied());
         let new_set = &scratch.new_set;
-        let new_geom = types::NodeGeom::with_overrides(taffy, next_overrides).with_origins(next_origins);
-        let ctop = new_geom.target(nodes, c)[1];
-        let width = new_geom.w(&nodes[c]);
+        let new_geom = apply_geom(&self.tree, taffy);
+        let ctop = new_geom.target_tree(&self.tree, c)[1];
+        let width = new_geom.w(self.tree.node(c));
         let revealing_moving = revealing && rows.iter().any(|&j| {
-            let id = nodes[j].id;
+            let id = self.tree.node(j).id;
             self.motion.grows.get(&id).is_some_and(|g| g.moving()) || stack.pending_heights.contains_key(&id)
         });
         // A person resizing the window holds the content: rewrapped rows land in the frame,
@@ -186,7 +216,8 @@ impl RuntimeCore {
         // its rows from those, so resetting them on a later commit would snap the rows.
         let running_handoff = stack.handoff.row();
         let live_rows = if existed && !first && !resized && !concealing && !self.reduced_motion && !tx.growth_asked().is_empty() && !stack.width_hold.defers(now) {
-            self.live_tail(nodes, new_geom, self.tree.prev_geom(taffy), c, tx, &mut stack)
+            let old = self.tree.old_tree_view(old_scratch, undo);
+            self.live_tail(&old, new_geom, self.tree.prev_geom(taffy), c, tx, &mut stack)
         } else { None };
         // Merge: keep leaving rows where they stood. In a virtual list, a row that drew
         // nothing, or any row when the change keeps none the reader could see (a filter),
@@ -196,7 +227,7 @@ impl RuntimeCore {
         // commit, as it grows the ones it gains: a Retry row clearing glides shut.
         let replaced = list.is_some_and(crate::el::virtual_list::VirtualList::replaced_view);
         let (mut opened, mut shut) = (apply_scratch::take_cleared(&mut scratch.opened), apply_scratch::take_cleared(&mut scratch.shut));
-        let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && nodes[c].named(k));
+        let ink = live_rows.is_some() && tx.growth_asked().iter().any(|(k, i)| *i && self.tree.node(c).named(k));
         let mut order = std::mem::take(&mut scratch.order);
         let mut order_seen = std::mem::take(&mut scratch.order_seen);
         merge_growth_order(&stack.order, new_ids, new_set, &mut order, &mut order_seen, |old, prev_surviving| {
@@ -222,10 +253,12 @@ impl RuntimeCore {
                 && !is_mounted_out_of_flow(old)
                 && !(is_virtual
                     && !drew_nothing.is_empty()
-                    && scratch
-                        .old_finder
-                        .find(&self.tree.nodes, old)
-                        .is_some_and(|oi| drew_nothing.get(oi).copied().unwrap_or(false)))
+                    && {
+                        let old_view = self.tree.old_tree_view(old_scratch, undo);
+                        old_view
+                            .old_slot_by_id(old, self.tree.slot_of_id(old))
+                            .is_some_and(|oi| drew_nothing.get(oi).copied().unwrap_or(false))
+                    })
             {
                 // A row fades in place before its space closes, except a fold, which shuts
                 // at once on its own spring under its feather, as it would fold shut in place.
@@ -253,12 +286,12 @@ impl RuntimeCore {
         stack.width = width;
         stack.pending_heights.retain(|id, _| new_set.contains(id));
         let (prev_stack_gap, prev_pad_top, prev_pad_bottom) = (stack.gap, stack.pad_top, stack.pad_bottom);
-        stack.gap = crate::el::virtual_list::gap_y(taffy.style(nodes[c].taffy));
+        stack.gap = crate::el::virtual_list::gap_y(taffy.style(self.tree.node(c).taffy));
         let mut resolved_margins = apply_scratch::take_cleared(&mut scratch.resolved_margins);
         let (pad_top, pad_bottom) = resolve_stack_margins(
             c,
             rows,
-            nodes,
+            self.tree.slots_slice(),
             taffy,
             new_geom,
             stack.gap,
@@ -271,13 +304,13 @@ impl RuntimeCore {
         let geom_changed = stack.gap != prev_stack_gap || pad_top != prev_pad_top || pad_bottom != prev_pad_bottom;
         let animates = existed && (!instant || live_rows.is_some()) && !tx.relayout && !self.reduced_motion;
         let prev_margins = if animates && stack.order != order && !stack.margins.is_empty() { cold::clone_margins_cold(&stack.margins) } else { HashMap::default() };
-        let in_active_fold = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
-            .take_while(|&p| nodes[p].scroll.is_none())
-            .any(|p| self.motion.grows.get(&nodes[p].id).is_some_and(|g| g.glide().is_some() && g.moving()));
+        let in_active_fold = std::iter::successors(self.tree.parent_of(c), |&p| self.tree.parent_of(p))
+            .take_while(|&p| self.tree.node(p).scroll.is_none())
+            .any(|p| self.motion.grows.get(&self.tree.node(p).id).is_some_and(|g| g.glide().is_some() && g.moving()));
         let explicit_instant = (tx.commit.snaps() && tx.commit != Commit::Unprompted)
             || first
             || concealing
-            || nodes[c].instant_changes();
+            || c_instant;
         let (mut hidden_cut, mut reopened, mut held_folds) = (0.0, apply_scratch::take_cleared(&mut scratch.reopened), apply_scratch::take_cleared(&mut scratch.held_folds));
         let reset_prefixes = !existed || first || tx.commit.lands() || concealing || resized
             || scale_changed || self.reduced_motion || reading || live_rows.is_some()
@@ -289,7 +322,7 @@ impl RuntimeCore {
             let common = order[..common_order]
                 .iter()
                 .zip(rows.iter())
-                .take_while(|(oid, rj)| **oid == nodes[**rj].id)
+                .take_while(|(oid, rj)| **oid == self.tree.node(**rj).id)
                 .count();
             let mut ft = stack.settled_prefix.min(common);
             let mut fpt = if geom_changed { 0 } else { stack.place_prefix.min(common) };
@@ -303,9 +336,10 @@ impl RuntimeCore {
             (ft, fpt)
         };
         let (mut any_nested_moving, mut any_nested_growing) = (false, false);
+        let present_count = self.tree.present_count();
         for (k, &j) in rows.iter().enumerate() {
-            let id = nodes[j].id;
-            let jt = new_geom.target(nodes, j);
+            let id = self.tree.node(j).id;
+            let jt = new_geom.target_tree(&self.tree, j);
             let layout_h = jt[3] - jt[1];
             let mut h = layout_h;
             let was_closing = stack.closing.remove(&id).is_some();
@@ -313,47 +347,64 @@ impl RuntimeCore {
             let prev_margin = if stack.margins.is_empty() { None } else { stack.margins.get(&id).copied() };
             let new_top = jt[1] - ctop;
             let prev_top = stack.tops.insert(id, new_top);
-            let streaming = nodes[j].streaming();
-            let whole = nodes[j].whole() && !streaming;
+            let streaming = self.tree.node(j).streaming();
+            let whole = self.tree.node(j).whole() && !streaming;
             let g_moving = self.motion.grows.get(&id).is_some_and(|g| g.moving()) || stack.pending_heights.contains_key(&id);
             let entering = revealed_now && reader && !self.motion.grows.contains_key(&id);
             let row_reading = (reading && !(revealing && g_moving)) || entering;
             let live = !row_reading && live_rows.as_ref().is_some_and(|range| {
-                nodes[j].key.as_deref().and_then(|key| list?.index_of(key)).is_some_and(|index| range.contains(&index))
+                self.tree.node(j).key.as_deref().and_then(|key| list?.index_of(key)).is_some_and(|index| range.contains(&index))
             });
-            let line_lag = nodes[c].growth.as_deref().is_none_or(|g| g.edge.line_lag);
+            let line_lag = self.tree.node(c).growth.as_deref().is_none_or(|g| g.edge.line_lag);
             if streaming && line_lag && existed && !tx.commit.lands() && !first && !self.reduced_motion && !row_reading {
                 // Measure the final wrapped text before mutating the growth track. Targets
                 // retain full layout height; only the presented stack extent lags the fill.
-                let mut end = j + 1;
-                while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= j) { end += 1; }
                 // The lag holds back the trailing line of the text that *ends* the row. An
                 // earlier paragraph's lag must not shorten a row that ends in an image, rule,
                 // diagram, table or code card: only the row's last visible layout element can
                 // lend its unfilled last line.
-                let last_visible = (j..end).rev().find(|&k| {
-                    let n = &nodes[k];
-                    n.in_flow() && !n.is_moved_stub() && { let t = new_geom.target(nodes, k); t[3] - t[1] > 0.25 }
-                });
-                if let Some(k) = last_visible
-                    && (jt[3] - new_geom.target(nodes, k)[3]).abs() <= 8.0
-                    && nodes[k].text().is_some_and(|t| t.wrap && !t.wrap_anywhere() && t.reveal >= 0.0)
+                let mut last_visible = None;
+                let mut cur = Some(types::topo::rightmost_present_pub(self.tree.slots_slice(), self.tree.topo(), j));
+                while let Some(vk) = cur {
+                    let n = self.tree.node(vk);
+                    if n.in_flow() {
+                        let t = new_geom.target_tree(&self.tree, vk);
+                        if t[3] - t[1] > 0.25 {
+                            last_visible = Some(vk);
+                            break;
+                        }
+                    }
+                    cur = types::topo::prev_present_within_pub(self.tree.slots_slice(), self.tree.topo(), j, vk);
+                }
+                if let Some(vk) = last_visible
+                    && (jt[3] - new_geom.target_tree(&self.tree, vk)[3]).abs() <= 8.0
+                    && self.tree.node(vk).text().is_some_and(|t| t.wrap && !t.wrap_anywhere() && t.reveal >= 0.0)
                     // A cell's last line doesn't represent the bottom of its card.
                     // Withholding it here also clamps the card's paint clip at rest.
-                    && !std::iter::successors(Some(k), |&i| nodes[i].parent())
-                        .take_while(|&i| i >= j).any(|i| nodes[i].vis.growth_card.is_some())
-                    && let Some(laid) = &nodes[k].text_layout()
+                    && !{
+                        let mut anc = Some(vk);
+                        let mut found = false;
+                        while let Some(a) = anc {
+                            if self.tree.node(a).vis.growth_card.is_some() { found = true; break; }
+                            if a == j { break; }
+                            anc = self.tree.parent_of(a);
+                        }
+                        found
+                    }
+                    && let Some(laid) = &self.tree.node(vk).text_layout()
                 {
-                    let n = &nodes[k];
+                    let n = self.tree.node(vk);
                     let ins = new_geom.inset(n);
-                    let kt = new_geom.target(nodes, k);
+                    let kt = new_geom.target_tree(&self.tree, vk);
                     let width = (kt[2] - kt[0] - ins[0] - ins[2]) * scale;
                     h = (h - laid.view().stream_height_lag(width, scale)).max(0.0);
                 }
             }
             let duration = tx.motion.map_or(0.0, |m| m.spring().duration * 1.15);
-            let hidden = nodes[j].glide.and_then(|_| self.fold_hidden_above(nodes, new_geom, j, h, &mut scratch.old_finder));
-            if existed && !cut && !nodes[j].virtual_mount() && nodes[j].glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
+            let j_glide = self.tree.node(j).glide;
+            let hidden = j_glide.and_then(|_| self.fold_hidden_above_tree(old_scratch, undo, taffy, j, h));
+            let j_virtual_mount = self.tree.node(j).virtual_mount();
+            if existed && !cut && !j_virtual_mount && j_glide.is_some() && !self.motion.grows.contains_key(&id) { opened.push(id); }
             let node_k = if self.motion.time_scaled() { f64::from(self.scene.store().node_time_scale(id).max(0.0)) } else { 1.0 };
             let eff_k = f64::from(self.time_scale.max(0.0)) * node_k;
             let loop_lead = self.motion.loop_lead();
@@ -362,14 +413,15 @@ impl RuntimeCore {
             } else {
                 stack.nested_deficits.get(&id).copied().unwrap_or(0.0)
             };
-            let glide = nodes[j].glide.map(|s| {
+            let glide = j_glide.map(|s| {
                 let held_deficit = hidden.as_ref().map(|_| prev_d);
-                (s, self.fold_limit_for(nodes, c, j, h, held_deficit, &mut scratch.old_finder))
+                let old = self.tree.old_tree_view(old_scratch, undo);
+                (s, self.fold_limit_for(old, c, j, h, held_deficit))
             });
             let (cur_d, nested_moving, nested_growing) = if !self.motion.stacks.is_empty() {
-                nested::compute_nested_growth_deficit(
-                    nodes,
-                    nodes.len(),
+                nested::compute_nested_growth_deficit_tree(
+                    &self.tree,
+                    present_count,
                     new_geom,
                     &self.commit.virtuals,
                     &self.motion,
@@ -398,7 +450,7 @@ impl RuntimeCore {
             let is_new = !self.motion.grows.contains_key(&id);
             let grow_new_in_fold = is_new && in_active_fold && !explicit_instant && !resized && !row_reading;
             let g = self.motion.grows.entry(id).or_insert_with(|| {
-                if existed && (!cut || live || grow_new_in_fold) && !nodes[j].virtual_mount() {
+                if existed && (!cut || live || grow_new_in_fold) && !j_virtual_mount {
                     GrowTrack::settled(0.0).with_duration(duration)
                 } else {
                     GrowTrack::settled(h)
@@ -464,18 +516,18 @@ impl RuntimeCore {
                         cold::advance_paced_rest_cold(g, self.clock - prev, node_k, eff_k, loop_lead);
                     }
                     if g.paced() {
-                        let clearance = nodes[j].vis.adaptive_stream.filter(|_| {
-                            !resized && !row_reading && nodes[c].growth.as_deref()
+                        let clearance = self.tree.node(j).vis.adaptive_stream.filter(|_| {
+                            !resized && !row_reading && self.tree.node(c).growth.as_deref()
                                 .is_some_and(|s| s.edge.clip && !s.edge.overflow && s.edge.mask_max > 0.0)
                         });
                         let clock = if node_k != 1.0 { self.scene.store().node_time(id) } else { now };
                         g.observe_text(clock, t, clearance);
                     }
                     g.retarget(t);
-                    if nodes[j].glide.is_some() || g.glide().is_some() || g.shutting_fold() || hidden.is_some() {
+                    if j_glide.is_some() || g.glide().is_some() || g.shutting_fold() || hidden.is_some() {
                         let ctx = cold::FoldRetarget {
-                            nodes, geom: new_geom, scene: &self.scene, id, j, sticky_viewport,
-                            before, prev_remaining, cur_d, retarget, is_new, shutting, has_glide: nodes[j].glide.is_some(), hidden,
+                            tree: &self.tree, geom: new_geom, scene: &self.scene, id, j, sticky_viewport,
+                            before, prev_remaining, cur_d, retarget, is_new, shutting, has_glide: j_glide.is_some(), hidden,
                         };
                         cold::finish_fold_retarget_cold(ctx, g, &mut self.scroll, &mut self.motion.fold_headers, &mut held_folds, &mut hidden_cut);
                     } else { g.was_moving |= g.moving(); }
@@ -495,7 +547,7 @@ impl RuntimeCore {
                 live_slot_count += 1;
             }
             if track_pinned_causal && !snapped {
-                let animated_new = is_new && !nodes[j].virtual_mount() && (!cut || live || grow_new_in_fold);
+                let animated_new = is_new && !j_virtual_mount && (!cut || live || grow_new_in_fold);
                 let dh = match prev_slot {
                     Some(ps) => new_slot - ps,
                     None if was_closing || animated_new => {
@@ -560,14 +612,16 @@ impl RuntimeCore {
         // change. Propagate both to containing folds before computing the end slack.
         let had_reopened = !reopened.is_empty();
         if hidden_cut > 0.0 || !held_folds.is_empty() || had_reopened {
-            self.finish_fold_cuts_cold((&stack, &order), nodes, new_geom, c, (hidden_cut, &held_folds, &mut reopened), &mut scratch.old_finder);
+            self.finish_fold_cuts_cold((&stack, &order), taffy, old_scratch, undo, c, (hidden_cut, &held_folds, &mut reopened));
         }
-        if let Some(&last) = rows.last()
-            && !self.scene.contains(nodes[last].id)
-            && let Some(s) = std::iter::successors(nodes[c].parent(), |&p| nodes[p].parent())
-                .find(|&p| nodes[p].scroll.is_some() && nodes[p].scroll_axes.y())
-        {
-            self.scroll.requests.step(requests::Event::NewTail { viewport: &nodes[s].path, key: &nodes[last].path });
+        if let Some(&last) = rows.last() {
+            let Self { tree, scene, scroll, .. } = self;
+            if !scene.contains(tree.node(last).id)
+                && let Some(s) = std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p))
+                    .find(|&p| { let pn = tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() })
+            {
+                scroll.requests.step(requests::Event::NewTail { viewport: &tree.node(s).path, key: &tree.node(last).path });
+            }
         }
         stack.growing = any_nested_growing
             || order.iter().any(|r| {
@@ -596,11 +650,14 @@ impl RuntimeCore {
         } else if !stack.reorder.jumps.is_empty() {
             stack.reorder.jumps.clear();
         }
-        if first || self.reduced_motion || concealing || resized || reader || nodes[c].instant_changes() || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
+        if first || self.reduced_motion || concealing || resized || reader || c_instant || tx.commit.lands() || (stack.order != order && live_rows.is_none()) { stack.seams.clear(); }
         // A row that only resizes in place keeps its siblings' order but still carries its
         // contents' exits and paint as it moves.
-        if let Some(range) = live_rows && let Some(v) = self.commit.virtuals.get(nodes[c].path.as_str()) && (stack.order != order || stack.moving || ink) {
-            self.collect_live_rows_cold(&mut stack, nodes, rows, v, (new_geom, range, ink), live_by_id);
+        if let Some(range) = live_rows
+            && self.commit.virtuals.contains_key(self.tree.node(c).path.as_str())
+            && (stack.order != order || stack.moving || ink)
+        {
+            self.collect_live_rows_cold(&mut stack, taffy, old_scratch, undo, rows, c, (range, ink), live_by_id);
         }
         if !stack.runs.is_empty()
             || !stack.nested_deficits.is_empty()

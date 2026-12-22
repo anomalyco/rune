@@ -15,12 +15,6 @@ use crate::runtime::types::TreeState;
 use crate::runtime::{AppDriver, RuntimeCore, Tx, focus_machine};
 
 #[inline]
-fn tab_sort_key_tree(tree: &TreeState, i: usize) -> (i32, usize) {
-    let n = tree.node(i).focus.order;
-    (if n > 0 { n } else { i32::MAX }, i)
-}
-
-#[inline]
 fn path_inside_tree(tree: &TreeState, j: usize, i: usize) -> bool {
     let (Some(nj), Some(ni)) = (tree.get_node(j), tree.get_node(i)) else { return false };
     let (p, root) = (nj.path.as_str(), ni.path.as_str());
@@ -292,11 +286,15 @@ impl RuntimeCore {
         let no_wrap = clamped || exit_at_boundary;
         let order = self.filtered_tab_order(ctx);
         let outside = |&j: &usize| !self.tree.contains_descendant(host, j);
-        let host_key = tab_sort_key_tree(&self.tree, host);
         let host_pos = order
             .iter()
             .position(|&j| j == host)
-            .unwrap_or_else(|| order.iter().position(|&j| tab_sort_key_tree(&self.tree, j) > host_key).unwrap_or(order.len()));
+            .unwrap_or_else(|| {
+                order
+                    .iter()
+                    .position(|&j| crate::runtime::input::focus::cmp_tab_order(&self.tree, j, host) == std::cmp::Ordering::Greater)
+                    .unwrap_or(order.len())
+            });
         let picked = if back {
             if no_wrap {
                 order[..host_pos].iter().rev().copied().find(outside)
@@ -381,18 +379,17 @@ impl RuntimeCore {
             Some(p) if back => p.checked_sub(1).map(|k| controls[k]),
             Some(p) => controls.get(p + 1).copied(),
             None => {
-                let key = tab_sort_key_tree(&self.tree, ctrl);
                 if back {
                     controls
                         .iter()
                         .rev()
                         .copied()
-                        .find(|&j| tab_sort_key_tree(&self.tree, j) < key)
+                        .find(|&j| crate::runtime::input::focus::cmp_tab_order(&self.tree, j, ctrl) == std::cmp::Ordering::Less)
                 } else {
                     controls
                         .iter()
                         .copied()
-                        .find(|&j| tab_sort_key_tree(&self.tree, j) > key)
+                        .find(|&j| crate::runtime::input::focus::cmp_tab_order(&self.tree, j, ctrl) == std::cmp::Ordering::Greater)
                 }
             }
         };

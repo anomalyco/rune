@@ -42,8 +42,8 @@ use super::*;
         && a.h.to_bits() == b.h.to_bits()
 }
 
-/// Returns `true` when `old_nodes[start]` is a direct row memo (or lives inside an unmounted row)
-/// whose enclosing `Node::virtual_list()` in `old_nodes` is **still mounted** this commit.
+/// Returns `true` when `root` is a direct row memo (or lives inside an unmounted row) whose
+/// enclosing `Node::virtual_list()` in `old` is **still mounted** this commit.
 ///
 /// Skipping these individual `ParkedKey::Memo` rows avoids a parking storm and cold-memory
 /// hoarding during virtual scrolling or dynamic list churn while keeping full warm
@@ -51,20 +51,60 @@ use super::*;
 /// `FlatTarget::List` lists.
 #[inline]
 #[doc(hidden)] pub fn under_mounted_virtual_list(
-    old_nodes: &[Node],
-    start: usize,
+    old: &types::OldTreeView<'_>,
+    root: types::NodeSlot,
     taffy: &LayoutEngine,
 ) -> bool {
-    let mut child = start;
-    while let Some(p) = old_nodes[child].parent() {
-        let pn = &old_nodes[p];
+    let mut child = root;
+    let mut steps = 0usize;
+    let limit = old.saved_slot_len();
+    while let Some(p) = old.old_parent_of(child) {
+        steps += 1;
+        if steps > limit {
+            break;
+        }
+        let Some(pn) = old.old_node(p) else {
+            break;
+        };
         if pn.virtual_list() {
+            let child_id = old.old_node(child).map(|n| n.id.0);
             return taffy.is_used_this_commit(pn.id.0)
-                && (child == start || !taffy.is_used_this_commit(old_nodes[child].id.0));
+                && (child == root || child_id.is_some_and(|id| !taffy.is_used_this_commit(id)));
         }
         child = p;
     }
     false
+}
+
+/// Collects pre-commit present (non-exiting) slots in DFS pre-order under `roots` into `out`,
+/// returning `false` if any root is absent/exiting or the walk exceeds `limit` nodes.
+pub(super) fn collect_old_present_preorder(
+    old: &types::OldTreeView<'_>,
+    roots: &[types::NodeSlot],
+    limit: usize,
+    stack: &mut Vec<types::NodeSlot>,
+    out: &mut Vec<types::NodeSlot>,
+) -> bool {
+    out.clear();
+    stack.clear();
+    for &root in roots.iter().rev() {
+        if !old.old_is_present(root) {
+            return false;
+        }
+        stack.push(root);
+    }
+    while let Some(cur) = stack.pop() {
+        if out.len() >= limit {
+            return false;
+        }
+        out.push(cur);
+        for child in old.old_children_rev(cur) {
+            if old.old_is_present(child) {
+                stack.push(child);
+            }
+        }
+    }
+    true
 }
 
 #[inline]
@@ -102,19 +142,20 @@ fn virtual_node_is_parkable(
 
 fn node_is_parkable(
     old: &Node,
+    sid: SlotId,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     outgoing_epoch: u64,
 ) -> bool {
     let is_vlist = old.virtual_list();
-    !old.is_moved_stub()
-        && !old.path.is_empty()
+    !old.path.is_empty()
         && !old.is_secure()
         && !old.in_secure()
         && (!is_vlist || virtual_node_is_parkable(old, virtuals))
         && !old.virtual_items()
         && (!old.has_text() || old.text_epoch() == outgoing_epoch)
-        && taffy.can_reuse(old.id.0, old.taffy)
+        && !taffy.is_slot_mounted(sid)
+        && taffy.can_reuse(old.id.0, sid)
         && old.handlers.get().is_none_or(|h| h.modal.is_none())
         && old
             .vis
@@ -142,50 +183,71 @@ fn node_is_parkable(
         })
 }
 
-#[doc(hidden)] pub fn validate_flat_slice(
+/// Validates a collected pre-order slot list `slots` for `key`, populating `slot_to_k` with each
+/// slot's dense `0..slots.len()` index on success.
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn validate_flat_slots(
     key: ParkedKey,
-    flat: &FlattenedMemo,
-    old_nodes: &[Node],
+    roots: &[types::NodeSlot],
+    root_ids: &[u64],
+    expected_len: usize,
+    slots: &[types::NodeSlot],
+    old: &types::OldTreeView<'_>,
     taffy: &LayoutEngine,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     outgoing_epoch: u64,
+    slot_to_k: &mut HashMap<types::NodeSlot, u32>,
 ) -> bool {
-    let Some(end) = flat.start.checked_add(flat.len) else {
-        return false;
-    };
-    if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&flat.len)
-        || flat.start == 0
-        || end > old_nodes.len()
+    let is_sibling = matches!(key, ParkedKey::Sibling(_));
+    if !(MIN_PARK_LEN..=MAX_PARKED_NODES).contains(&expected_len)
+        || slots.len() != expected_len
+        || roots.is_empty()
+        || roots.len() != root_ids.len()
+        || (!is_sibling && roots.len() != 1)
+        || slots[0] != roots[0]
     {
         return false;
     }
-    let slice = &old_nodes[flat.start..end];
-    if slice[0].id != flat.root_id || slice[flat.len - 1].id != flat.last_id {
+    if !roots
+        .iter()
+        .zip(root_ids.iter())
+        .all(|(&r, &rid)| old.old_node(r).is_some_and(|n| n.id.0 == rid))
+    {
         return false;
     }
-    let Some(old_parent) = slice[0].parent() else {
+    let Some(old_parent) = old.old_parent_of(roots[0]) else {
         return false;
     };
-    if old_parent >= flat.start {
-        return false;
-    }
-    let is_sibling = matches!(key, ParkedKey::Sibling(_));
-    for (k, old) in slice.iter().enumerate() {
-        if is_sibling && old.virtual_list() {
+    slot_to_k.clear();
+    let mut root_seen = 0usize;
+    for (k, &s) in slots.iter().enumerate() {
+        let Some(n) = old.old_node(s) else {
+            return false;
+        };
+        let sid = SlotId(s as u32);
+        if n.taffy != sid || (is_sibling && n.virtual_list()) {
             return false;
         }
-        if !node_is_parkable(old, taffy, virtuals, outgoing_epoch)
-            || taffy.measure_hash(old.id.0).is_none()
+        if !node_is_parkable(n, sid, taffy, virtuals, outgoing_epoch)
+            || taffy.measure_hash(n.id.0).is_none()
         {
             return false;
         }
-        match old.parent() {
-            Some(p) if p == old_parent && (k == 0 || is_sibling) => {}
-            Some(p) if p >= flat.start && p < flat.start + k => {}
+        match n.parent() {
+            Some(p) if p == old_parent && (k == 0 || is_sibling) => {
+                if roots.get(root_seen).copied() != Some(s) {
+                    return false;
+                }
+                root_seen += 1;
+            }
+            Some(p) if slot_to_k.get(&p).is_some_and(|&pk| (pk as usize) < k) => {}
             _ => return false,
         }
+        if slot_to_k.insert(s, k as u32).is_some() {
+            return false;
+        }
     }
-    true
+    root_seen == roots.len()
 }
 
 /// Runs a nested byte-accounting helper (`&mut HashSet<usize> -> usize`) against both immutable

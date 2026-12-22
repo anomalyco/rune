@@ -137,8 +137,11 @@ impl crate::runtime::RuntimeCore {
     /// Cached selection snapshot for a handler's `Tx` and `El::on_selection_change`.
     ///
     /// - When an `El::virtual_document_copy` provider covers the selection, leaves `selection` as
-    ///   `None` so handlers never build intermediate rows or materialize the full string unless
-    ///   they explicitly call `Tx::text_selection` / `SelectionChange::selection`.
+    ///   `None` and keeps invoking the copy provider lazy (cached in `OnceCell`) until a handler
+    ///   calls `Tx::text_selection` / `SelectionChange::selection`, never building intermediate
+    ///   rows. For fully mounted selections and selections within a single pinned offscreen row,
+    ///   the fallback pieces and joined string are materialized when the snapshot is built so a
+    ///   declining provider preserves complete text without retaining live tree borrows.
     /// - When the selection spans unmounted rows of a list with
     ///   `El::virtual_selection_skip_eager(true)`, skips building unmounted rows so
     ///   `Tx::text_selection` returns mounted/pinned pieces only (with `truncated()` set when

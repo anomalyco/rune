@@ -1,12 +1,11 @@
 //! Fits `El::anchored_fit` / `El::anchored_rect_fit` overlays inside their bounds and verifies
 //! exterior overlay invariance during `LayoutBoundary` remounts.
 
-use super::layout::anchor_position_finite;
+use super::layout::{anchor_position_finite, present_anchor_index, present_boundary_index};
 use super::{
-    Anchor, CompactStyle, LayoutEngine, Measurement, Node, Side, anchor_bounds,
-    anchor_bounds_zoomed, anchor_index, anchor_position, boundary_index, clean_viewport_bounds,
-    inherited_zoom, length, rect_all_finite, sanitize_gap, sanitize_zoom, sticky, zoomed_gap,
-    zoomed_rect,
+    Anchor, CompactStyle, LayoutEngine, Measurement, Node, Side, anchor_bounds_tree,
+    anchor_bounds_zoomed_tree, anchor_position, clean_viewport_bounds, inherited_zoom_tree, length,
+    rect_all_finite, sanitize_gap, sanitize_zoom, sticky, types, zoomed_gap, zoomed_rect_tree,
 };
 
 /// The longest an `anchored_fit` overlay `len` long may be next to `t` inside `bounds`, or `None`
@@ -102,14 +101,14 @@ fn is_suppressed_with(n: &Node, lx: f32, ly: f32, target: [f32; 4]) -> bool {
             .is_none_or(|r| r.resolved_anchor.is_none())
 }
 
-#[doc(hidden)] pub fn is_suppressed(i: usize, nodes: &[Node], geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+#[doc(hidden)] pub fn is_suppressed(i: usize, nodes: &[Node], geom: types::NodeGeom<'_>) -> bool {
     let n = &nodes[i];
     let l = geom.local_of(nodes, n);
     is_suppressed_with(n, l.x, l.y, geom.target(nodes, i))
 }
 
 /// `TreeState` counterpart of [`is_suppressed`].
-#[doc(hidden)] pub fn is_suppressed_tree(i: usize, tree: &crate::runtime::types::TreeState, geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+#[doc(hidden)] pub fn is_suppressed_tree(i: usize, tree: &types::TreeState, geom: types::NodeGeom<'_>) -> bool {
     let n = tree.node(i);
     let l = geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p)));
     is_suppressed_with(n, l.x, l.y, geom.target_of(n, geom.origin(i)))
@@ -118,12 +117,13 @@ fn is_suppressed_with(n: &Node, lx: f32, ly: f32, target: [f32; 4]) -> bool {
 impl Measurement<'_> {
     /// Bounds each placed `anchored_fit` / `anchored_rect_fit` overlay that overflows its bounds
     /// on the main axis (neither side of its anchor fits) or the cross axis (wider/taller than the
-    /// bounds minus margins), through its style. Records each clamped node's unclamped style in
-    /// `saved` so a later `Relayout` can restore it before re-fitting. True when any changed.
-    // EG2-PR7A: pre-finalize_apply (operates on uncommitted `nodes: &[Node]` during `commit/`).
-    #[doc(hidden)] pub fn fit_anchored(&self, taffy: &mut LayoutEngine, nodes: &[Node], saved: &mut Vec<(usize, CompactStyle)>) -> bool {
+    /// bounds minus margins), through its style. Records each clamped node's slot and unclamped
+    /// style in `saved` so a later `Relayout` can restore it before re-fitting. True when any
+    /// changed.
+    #[doc(hidden)] pub fn fit_anchored(&self, taffy: &mut LayoutEngine, saved: &mut Vec<(usize, CompactStyle)>) -> bool {
+        let tree: &types::TreeState = &self.tree;
         let mut changed = false;
-        for (i, n) in nodes.iter().enumerate() {
+        for (i, n) in tree.walk_present_nodes() {
             let Some(a) = n.above.as_ref().filter(|a| a.fit) else { continue };
             let inset_win = self.anchor_window_bounds(false);
             let win = if a.backdrop { clean_viewport_bounds(self.viewport) } else { inset_win };
@@ -131,21 +131,28 @@ impl Measurement<'_> {
                 let Some(t) = a.explicit_target() else { continue };
                 (t, 1.0)
             } else {
-                let Some(j) = anchor_index(nodes, i, a) else { continue };
-                let geom = self.curr_geom(taffy); let raw = sticky::anchored_target(nodes, geom, self.scrolls, self.virtuals, j, self.viewport, inset_win);
+                let Some(j) = present_anchor_index(tree, i, a) else { continue };
+                let geom = self.curr_geom(taffy);
+                let raw = sticky::anchored_target_tree(tree, geom, self.scrolls, self.virtuals, j, self.viewport, inset_win);
                 // It draws `k` times its layout size beside where the anchor draws.
-                let k = sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale));
-                let target = if k == 1.0 { raw } else { zoomed_rect(nodes, geom, self.scrolls, self.virtuals, j, raw, self.viewport, inset_win) };
+                let k = sanitize_zoom(inherited_zoom_tree(tree, i, &|m: &Node| m.static_scale));
+                let target = if k == 1.0 {
+                    raw
+                } else {
+                    zoomed_rect_tree(tree, geom, self.scrolls, self.virtuals, j, raw, self.viewport, inset_win)
+                };
                 (target, k)
             };
             if !rect_all_finite(target) { continue; }
-            let b = boundary_index(nodes, i);
-            let geom = self.curr_geom(taffy); let bounds = anchor_bounds_zoomed(nodes, geom, self.scrolls, self.virtuals, b, self.viewport, win);
+            let b = present_boundary_index(tree, i);
+            let geom = self.curr_geom(taffy);
+            let bounds = anchor_bounds_zoomed_tree(tree, geom, self.scrolls, self.virtuals, b, self.viewport, win);
             if !rect_all_finite(bounds) { continue; }
             let zoomed;
             let a = if k == 1.0 && a.gap.is_finite() { a } else { zoomed = zoomed_gap(a, k); &zoomed };
             let vertical = matches!(a.side, Side::Top | Side::Bottom);
-            let (nw, nh) = geom.size(n); let (main_len, cross_len) = if vertical { (nh, nw) } else { (nw, nh) };
+            let (nw, nh) = geom.size(n);
+            let (main_len, cross_len) = if vertical { (nh, nw) } else { (nw, nh) };
             if !main_len.is_finite() || !cross_len.is_finite() { continue; }
             let main_bound = fit_bound(a, target, main_len * k, bounds)
                 .and_then(|bound| unzoom_fit_bound(bound, k));
@@ -173,7 +180,11 @@ impl Measurement<'_> {
             taffy.set_style_and_mark_ancestors(
                 n.taffy,
                 style,
-                std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
+                std::iter::successors(
+                    n.parent().filter(|&p| tree.is_alive(p)),
+                    |&p| tree.parent_of(p).filter(|&pp| tree.is_alive(pp)),
+                )
+                .map(|p| tree.node(p).taffy),
             );
             changed = true;
         }
@@ -181,19 +192,19 @@ impl Measurement<'_> {
     }
 
     /// Whether anchored overlay `i`'s current `local` / `target` / `resolved_anchor` match what
-    /// `place` would compute from `nodes`, and (when `a.fit` is set) `fit_anchored` would not
+    /// `place` would compute from `self.tree`, and (when `a.fit` is set) `fit_anchored` would not
     /// clamp `i` further. Used by `LayoutBoundary` remounts to prove an exterior overlay is
     /// invariant without re-running full-root `place` / `fit_anchored`.
     #[doc(hidden)] pub fn above_placement_and_fit_unchanged(
         &self,
-        nodes: &[Node],
-        geom: crate::runtime::types::NodeGeom<'_>,
+        geom: types::NodeGeom<'_>,
         i: usize,
         a: &Anchor,
         j: Option<usize>,
         b: Option<usize>,
     ) -> bool {
-        let n = &nodes[i];
+        let tree: &types::TreeState = &self.tree;
+        let n = tree.node(i);
         let inset_win = self.anchor_window_bounds(false);
         let win = if a.backdrop {
             clean_viewport_bounds(self.viewport)
@@ -202,15 +213,15 @@ impl Measurement<'_> {
         };
         let (target, key_j) = if a.rect.is_some() {
             let Some(t) = a.explicit_target() else {
-                return is_suppressed(i, nodes, geom);
+                return is_suppressed_tree(i, tree, geom);
             };
             (t, None)
         } else {
             let Some(j) = j else {
-                return is_suppressed(i, nodes, geom);
+                return is_suppressed_tree(i, tree, geom);
             };
-            let t = sticky::anchored_target(
-                nodes,
+            let t = sticky::anchored_target_tree(
+                tree,
                 geom,
                 self.scrolls,
                 self.virtuals,
@@ -221,8 +232,8 @@ impl Measurement<'_> {
             (t, Some(j))
         };
         let bounds = if key_j.is_none() {
-            anchor_bounds_zoomed(
-                nodes,
+            anchor_bounds_zoomed_tree(
+                tree,
                 geom,
                 self.scrolls,
                 self.virtuals,
@@ -231,8 +242,8 @@ impl Measurement<'_> {
                 win,
             )
         } else {
-            anchor_bounds(
-                nodes,
+            anchor_bounds_tree(
+                tree,
                 geom,
                 self.scrolls,
                 self.virtuals,
@@ -241,9 +252,10 @@ impl Measurement<'_> {
                 win,
             )
         };
-        let nl = geom.local(nodes, i); let (w, h) = (nl.w, nl.h);
+        let nl = geom.local_tree(tree, i);
+        let (w, h) = (nl.w, nl.h);
         if !rect_all_finite(target) || !rect_all_finite(bounds) || !w.is_finite() || !h.is_finite() {
-            return is_suppressed(i, nodes, geom);
+            return is_suppressed_tree(i, tree, geom);
         }
         let clean_a;
         let a_base = if a.gap.is_finite() {
@@ -255,16 +267,16 @@ impl Measurement<'_> {
         let Some((ax, ay, mut side, mut align)) =
             anchor_position_finite(a_base, target, (w, h), bounds)
         else {
-            return is_suppressed(i, nodes, geom);
+            return is_suppressed_tree(i, tree, geom);
         };
         let k = if key_j.is_some() {
-            sanitize_zoom(inherited_zoom(nodes, i, &|m: &Node| m.static_scale))
+            sanitize_zoom(inherited_zoom_tree(tree, i, &|m: &Node| m.static_scale))
         } else {
             1.0
         };
         if let Some(j) = key_j && (k - 1.0).abs() > 1e-5 {
-            let zt = zoomed_rect(
-                nodes,
+            let zt = zoomed_rect_tree(
+                tree,
                 geom,
                 self.scrolls,
                 self.virtuals,
@@ -273,8 +285,8 @@ impl Measurement<'_> {
                 self.viewport,
                 inset_win,
             );
-            let zb = anchor_bounds_zoomed(
-                nodes,
+            let zb = anchor_bounds_zoomed_tree(
+                tree,
                 geom,
                 self.scrolls,
                 self.virtuals,
@@ -297,11 +309,11 @@ impl Measurement<'_> {
         let ly = ay - py;
         let expected_target = [ax, ay, ax + w, ay + h];
         if !lx.is_finite() || !ly.is_finite() || !rect_all_finite(expected_target) {
-            return is_suppressed(i, nodes, geom);
+            return is_suppressed_tree(i, tree, geom);
         }
         let resolved_ok = nl.x.to_bits() == lx.to_bits()
             && nl.y.to_bits() == ly.to_bits()
-            && geom.target(nodes, i).map(f32::to_bits) == expected_target.map(f32::to_bits)
+            && geom.target_tree(tree, i).map(f32::to_bits) == expected_target.map(f32::to_bits)
             && n.cold
                 .get()
                 .and_then(|c| c.rare.get())
@@ -312,8 +324,8 @@ impl Measurement<'_> {
         }
         if a.fit {
             let fit_target = match key_j {
-                Some(j) if k != 1.0 => zoomed_rect(
-                    nodes,
+                Some(j) if k != 1.0 => zoomed_rect_tree(
+                    tree,
                     geom,
                     self.scrolls,
                     self.virtuals,
@@ -324,8 +336,8 @@ impl Measurement<'_> {
                 ),
                 _ => target,
             };
-            let fit_bounds = anchor_bounds_zoomed(
-                nodes,
+            let fit_bounds = anchor_bounds_zoomed_tree(
+                tree,
                 geom,
                 self.scrolls,
                 self.virtuals,

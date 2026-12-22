@@ -462,8 +462,7 @@ fn mask_change_invalidates_keep_epoch_memo_reuse_and_disarms_active_holds_via_sy
     let epoch_of = |rt: &Runtime<S>, key: &str| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .map(|n| n.epoch)
             .unwrap_or_else(|| panic!("missing node '{key}'"))

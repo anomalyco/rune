@@ -160,7 +160,7 @@ pub fn brand(dark: bool) -> Color {
 
 /// One step of the ember scale for one appearance, the same colour as the token
 /// `ember-dark-<step>` or `ember-light-<step>`. `step` is 1 to 12; anything else panics.
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 pub fn ember(dark: bool, step: u8) -> Color {
     scale("ember", dark, step)
 }
@@ -169,7 +169,7 @@ pub fn ember(dark: bool, step: u8) -> Color {
 /// `"cobalt"`, `"coral"`, `"ember"`, `"gray"`, `"ink"`, `"lilac"`, `"mint"`, `"smoke"`,
 /// `"solaris"`, `"yuzu"`): the token `<name>-dark-<step>` or `<name>-light-<step>`. Panics if
 /// the theme has no such token.
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 pub fn scale(name: &str, dark: bool, step: u8) -> Color {
     assert!((1..=12).contains(&step), "colour scale steps run 1 to 12, got {step}");
     let mode = if dark { "dark" } else { "light" };

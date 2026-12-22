@@ -65,17 +65,17 @@ fn shift_drawn_slow(old: [f32; 4], h: &Inh, plan: &ShiftPlan, (s, pow2): (f32, b
 #[allow(clippy::too_many_arguments)]
 fn remap_kept_inh_cold_with_parent(
     parent_idx: Option<usize>,
+    old_parent_idx: Option<usize>,
     inh_scratch: &[Inh],
     inh_cold: &mut Vec<InhCold>,
     k_inh: &[Inh],
     k_inh_cold: &[InhCold],
-    (i, o): (usize, usize),
     old: u32,
     last: &mut (u32, u32),
 ) -> u32 {
     if old == last.0 {
         last.1
-    } else if let Some(p) = parent_idx && p >= i && k_inh[o + (p - i)].cold == old {
+    } else if let (Some(p), Some(op)) = (parent_idx, old_parent_idx) && k_inh[op].cold == old {
         inh_scratch[p].cold
     } else {
         let mapped = intern_inh_cold_with_parent(parent_idx, inh_scratch, inh_cold, &k_inh_cold[old as usize - 1], false);
@@ -94,7 +94,9 @@ fn remap_kept_inh_cold_with_parent(
     old: u32,
     last: &mut (u32, u32),
 ) -> u32 {
-    remap_kept_inh_cold_with_parent(tree.node(idx).parent(), inh_scratch, inh_cold, &k.inh, &k.inh_cold, (i, o), old, last)
+    let parent_idx = tree.node(idx).parent();
+    let old_parent_idx = parent_idx.filter(|&p| p >= i).map(|p| o + (p - i));
+    remap_kept_inh_cold_with_parent(parent_idx, old_parent_idx, inh_scratch, inh_cold, &k.inh, &k.inh_cold, old, last)
 }
 
 /// Remaps a non-zero prior-frame `InhCold` handle `old` after `PaintKeep::cold_remap` missed.
@@ -267,22 +269,49 @@ fn remap_kept_inh_cold_with_parent(
     let mut last_mut_cold = (u32::MAX, 0u32);
     let (mut last_no_spill_cold, mut last_plain_cold) = (0u32, 0u32);
     let (mut last_off_clip, mut last_vis_clip) = ((inh::CLIP_OVERFLOW, 0u16), (inh::CLIP_OVERFLOW, false, 0u16, 0u16));
-    let (mut layer_end, mut round_end, mut self_contain_end, mut next_sib) = (0usize, 0usize, 0usize, i);
+    let dense = multi_sib || k.subtrees_dense_preorder(i, o, len);
+    let same_topo = k.last_same_topo;
+    let mut sub = (!dense).then(|| crate::runtime::paint::helpers::SameBandSubtree::new(tree, i));
+    let (mut layer_end, mut round_end, mut self_contain_end, mut next_sib, mut cur_sib_root) = (0usize, 0usize, 0usize, i, i);
     let update_clips = (has_clip || has_layer || plan.clip_changed)
         && !(plan.mode == ShiftMode::Visible && !plan.clip_changed && plan.shift_x == 0.0 && plan.shift_y == 0.0);
-    let can_plain_subtree = len > 1 && !plan.has_scroll_err && !has_sticky && !prev_inh_mods_mutated
+    let can_plain_subtree = dense && len > 1 && !plan.has_scroll_err && !has_sticky && !prev_inh_mods_mutated
         && !has_self_contain && !plan.contain_x_shifted && !plan.recompute_drawn_y
         && plan.origin_rebase_y == 0.0 && row_dy_empty && no_virtual_growth
         && !plan.fade_origin_changed && !plan.growth_bottom_changed && !rigid_glide_changed;
 
     let mut d = 0usize;
     while d < len {
-        let (idx, old_idx) = (i + d, o + d);
+        let (idx, old_idx) = if dense {
+            (i + d, o + d)
+        } else {
+            let Some(c) = sub.as_mut().and_then(|it| it.next(tree)) else { break };
+            let oc = if same_topo { c } else { k.old[c] as usize };
+            debug_assert_ne!(oc, super::super::NONE as usize, "sparse shift replay unmatched slot {c}");
+            (c, oc)
+        };
         let (p, mut ps) = (k.prev[old_idx], k.prev_shift[old_idx]);
         let is_sib_root = if multi_sib {
-            if idx == next_sib { next_sib += k.subtree_len[idx] as usize; true } else { false }
+            if idx == next_sib {
+                cur_sib_root = idx;
+                next_sib += k.subtree_len[idx] as usize;
+                true
+            } else { false }
         } else { d == 0 };
-        let parent_idx = if is_sib_root { root_parent } else { Some(p.parent_slot.wrapping_add(deltas.node_delta()) as usize) };
+        let parent_idx = if is_sib_root {
+            root_parent
+        } else if dense {
+            Some(p.parent_slot.wrapping_add(deltas.node_delta()) as usize)
+        } else {
+            tree.parent_of(idx)
+        };
+        let old_parent_idx = if is_sib_root {
+            None
+        } else if dense {
+            parent_idx.map(|pr| o + (pr - i))
+        } else {
+            (p.parent_slot != super::super::NONE).then_some(p.parent_slot as usize)
+        };
         debug_assert_eq!(parent_idx, tree.node(idx).parent());
 
         if can_plain_subtree && !is_sib_root && d >= layer_end && !(shift_round && d < round_end)
@@ -367,11 +396,11 @@ fn remap_kept_inh_cold_with_parent(
                 && !shift_contain_x;
             let remap_cold = if hover_only {
                 let ctx = cold::ColdMut { tree, inh_scratch: &paint.inh_scratch, inh_cold: &mut paint.inh_cold, prev_inh: &k.inh, prev_cold: &k.inh_cold, plan };
-                cold::apply_hover_only(ctx, &mut h, (old_h.clip_id, old_cold, ps.flags), (i, o, idx), parent_idx, is_sib_root)
+                cold::apply_hover_only(ctx, &mut h, (old_h.clip_id, old_cold, ps.flags), idx, parent_idx, old_parent_idx, is_sib_root)
             } else if shift_node_round || plan.fade_origin_changed || plan.growth_bottom_changed || rigid_glide_changed || shift_contain_x || plan.has_scroll_err {
                 let ctx = cold::ColdMut { tree, inh_scratch: &paint.inh_scratch, inh_cold: &mut paint.inh_cold, prev_inh: &k.inh, prev_cold: &k.inh_cold, plan };
                 let mf = cold::MutColdFlags { is_sib_root, has_hover, shift_contain_x, shift_node_round, rigid_glide_changed, new_rigid: (new_rigid_gliding, new_rigid_corr), s, pow2 };
-                cold::apply_mut_cold(ctx, &mut h, (old_h.clip_id, old_cold, ps.flags), (i, o, idx), parent_idx, mf, &mut last_mut_cold);
+                cold::apply_mut_cold(ctx, &mut h, (old_h.clip_id, old_cold, ps.flags), idx, parent_idx, old_parent_idx, mf, &mut last_mut_cold);
                 false
             } else {
                 old_cold != 0
@@ -389,7 +418,7 @@ fn remap_kept_inh_cold_with_parent(
                         last_cold = (old_cold, mapped);
                         mapped
                     } else {
-                        remap_kept_inh_cold_with_parent(parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &k.inh, &k.inh_cold, (i, o), old_cold, &mut last_cold)
+                        remap_kept_inh_cold_with_parent(parent_idx, old_parent_idx, &paint.inh_scratch, &mut paint.inh_cold, &k.inh, &k.inh_cold, old_cold, &mut last_cold)
                     };
                     if let Some(enc) = m.checked_add(1) && let Some(slot) = k.cold_remap.get_mut(old_cold as usize - 1) { *slot = enc; }
                     m
@@ -477,7 +506,7 @@ fn remap_kept_inh_cold_with_parent(
         };
         ps.origin_id = new_origin_id;
         k.shift[idx] = ps;
-        sync_own_inh_handle_with_parent(tree, &paint.inh_scratch, &mut k.shift, idx, i, parent_idx, ps.extra_flags, h);
+        sync_own_inh_handle_to_root(tree, &paint.inh_scratch, &mut k.shift, idx, cur_sib_root, parent_idx, ps.extra_flags, h);
         let parent_slot = parent_idx.map_or(super::super::NONE, |pr| pr as u32);
         k.recs[idx] = p.rebase_with_deltas(deltas, &k.prev_rec_extras, &mut k.rec_extras, parent_slot, new_inh, false);
         d += 1;
@@ -487,32 +516,58 @@ fn remap_kept_inh_cold_with_parent(
 /// Executes a scroll-translated subtree copy from `o..o+len` into `i..end`.
 #[doc(hidden)] pub fn copy_shifted(rt: &mut RuntimeCore, i: usize, o: usize, end: usize, plan: ShiftPlan, glyph_count: &mut usize) {
     let (s, len) = (rt.env.scale, end - i);
+    let dense = rt.paint.keep.or_init().subtrees_dense_preorder(i, o, len);
     let (r, bases) = rt.begin_kept_copy(o);
+    let has_true_outline = (rt.paint.keep.or_init().prev_shift[o].extra_flags & HAS_TRUE_OUTLINE) != 0;
     if plan.mode == ShiftMode::Visible {
         copy_kept_visible(rt, r, bases, glyph_count, Some(&plan));
-        if (rt.paint.keep.or_init().prev_shift[o].extra_flags & HAS_TRUE_OUTLINE) != 0 {
+        if dense && has_true_outline {
             for j in i..end { let n = rt.tree.node(j); if n.text().is_some() { rt.text.keep_outline_moving(n.id.0); } }
             rt.paint.keep.or_insert().has_outlines = true;
         }
     }
-    rt.paint.copy_kept_drawn_scale(i, o, len);
-    rt.paint.copy_kept_seen(i, o, len);
+    let mut last_idx = end.saturating_sub(1);
+    if dense {
+        rt.paint.copy_kept_drawn_scale(i, o, len);
+        rt.paint.copy_kept_seen(i, o, len);
+        let k = rt.paint.keep.or_insert();
+        k.hi = k.hi.max(end);
+    } else {
+        let same_topo = rt.paint.keep.or_init().last_same_topo;
+        let mark_outlines = plan.mode == ShiftMode::Visible && has_true_outline;
+        let mut sub = crate::runtime::paint::helpers::SameBandSubtree::new(&rt.tree, i);
+        let mut max_hi = rt.paint.keep.or_init().hi;
+        while let Some(c) = sub.next(&rt.tree) {
+            let oc = if same_topo { c } else { rt.paint.keep.or_init().old[c] as usize };
+            if mark_outlines {
+                let n = rt.tree.node(c);
+                if n.text().is_some() { rt.text.keep_outline_moving(n.id.0); }
+            }
+            rt.paint.copy_kept_drawn_scale(c, oc, 1);
+            rt.paint.copy_kept_seen(c, oc, 1);
+            max_hi = max_hi.max(c + 1);
+            last_idx = c;
+        }
+        let k = rt.paint.keep.or_insert();
+        k.hi = max_hi;
+        if mark_outlines { k.has_outlines = true; }
+    }
     let root_parent = rt.tree.node(i).parent();
     let deltas = reclip::RebaseDeltas::new(r.inst_start, r.extra_starts(&rt.paint.keep.or_init().prev_rec_extras), bases, o, i);
     rebase_shifted_metadata(rt, i, o, len, root_parent, &plan, &deltas, false);
     if plan.mode == ShiftMode::Visible && plan.recompute_drawn_y {
         recompute_shifted_hit_y(rt, i, root_parent, bases, &plan, s, false);
     }
-    if super::super::bank::ENABLED && plan.origin_rebase_y == 0.0 && end > i {
+    if dense && super::super::bank::ENABLED && plan.origin_rebase_y == 0.0 && end > i {
         let k = rt.paint.keep.or_insert();
         if !k.swapped_from_bank && !k.has_lifted && k.bank.has_prev_guard() {
             k.bank.record_kept_span(i as u32, end as u32, o as u32, &rt.tree);
         }
     }
-    if end > i && rt.paint.keep.or_init().cycles.has_open_cycle() {
-        rt.paint.keep.or_insert().cycles.observe_node(end - 1, false);
+    if len > 0 && rt.paint.keep.or_init().cycles.has_open_cycle() {
+        rt.paint.keep.or_insert().cycles.observe_node(last_idx, false);
     }
-    rt.finish_kept_copy(i, o, len, r.inst_start, bases[0], (plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
+    rt.finish_kept_copy(i, o, len, r.inst_start, bases[0], (dense && plan.mode == ShiftMode::Visible).then_some([plan.ddx_px, plan.ddy_px]));
 }
 
 /// Recomputes vertical bounds of copied hit entries directly from `Scene` when

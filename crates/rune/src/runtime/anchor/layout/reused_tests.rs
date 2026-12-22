@@ -1,4 +1,4 @@
-use super::{NodeId, ReusedSpan, deferred, types};
+use super::{NodeId, deferred, types};
 use crate::el::{Align, Side};
 use crate::runtime::MRect;
 use crate::{Cx, El, Env, Runtime, ScrollSpec, col, el, memo, row, text};
@@ -25,7 +25,7 @@ fn place_with_reused_bulk_copy_restores_zero_flags_and_reuses_node_index() {
 
     let mut rt = Runtime::new((), view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let base = rt.core().tree.nodes.clone();
+    let base = rt.core().tree.slots_slice().to_vec();
     let orig0 = rt.core().tree.root_origins.clone();
     let rebuilds0 = rt.core().tree.node_index.rebuilds();
     assert_eq!(orig0.len(), base.len());
@@ -41,61 +41,65 @@ fn place_with_reused_bulk_copy_restores_zero_flags_and_reuses_node_index() {
 
     let bits = |v: &[[f32; 2]]| -> Vec<[u32; 2]> { v.iter().map(|p| p.map(f32::to_bits)).collect() };
     let orig0_bits = bits(&orig0);
-    let span = ReusedSpan {
-        new_start: card_i,
-        old_start: card_i,
-        len: card_end - card_i,
-        same_path: true,
-        moved: true,
-    };
 
     let (core, app) = rt.split_mut();
-    let (mut m, _text) = core.measurement(&app, false);
+    let (mut m, _text) = core.measurement(&app, true);
+    let text_epoch = m.text_epoch;
     let mut taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
     taffy.clear_box_written();
-    assert!(m.prev_overrides.is_empty());
+    assert!(m.tree.local_overrides.is_empty());
     assert!(taffy.boxes_clean_since_apply() && !taffy.has_any_box_written());
-    assert!(m.node_index.is_synced_len(base.len()));
+    assert!(m.tree.node_index.is_synced_len(base.len()));
 
-    // Clean moved span with preserved `geom_flags` and unmemoized `NodeId(0)` siblings:
-    // reuses `NodeIndex` via the path fast path and bulk-appends exact `next_origins`.
-    let mut bulk_nodes = base.clone();
-    for (i, n) in bulk_nodes.iter_mut().enumerate() {
+    // Preserved `card` subtree with unmemoized `NodeId(0)` siblings:
+    // reuses `NodeIndex` via `path_ids` without rebuilding and restores exact `root_origins`.
+    m.tree.set_dense_nodes_for_test(base.clone());
+    for (i, n) in m.tree.slots_slice_mut().iter_mut().enumerate() {
         if i < card_i || i >= card_end {
             n.id = NodeId(0);
         }
     }
-    m.next_origins = vec![[999.0, -999.0]; base.len() + 5];
-    let _ = m.place_with_reused_for_solve(&taffy, &mut bulk_nodes, &[span], 0, 1.0_f32.to_bits());
-    assert_eq!(m.node_index.rebuilds(), rebuilds0);
-    assert_eq!(bits(&m.next_origins), orig0_bits);
-    for (got, want) in bulk_nodes.iter().zip(&base) {
+    m.tree.root_origins = vec![[999.0, -999.0]; base.len()];
+    m.delta.clear();
+    m.undo.clear();
+    m.tree.sync_topo();
+    let _ = m.place_for_solve(&taffy, text_epoch, 1.0_f32.to_bits());
+    assert_eq!(m.tree.node_index.rebuilds(), rebuilds0);
+    assert_eq!(bits(&m.tree.root_origins), orig0_bits);
+    for (got, want) in m.tree.slots_slice().iter().zip(&base) {
         assert_eq!((got.id, got.geom_flags), (want.id, want.geom_flags));
     }
 
-    // Moved span whose interior `geom_flags` were cleared to `ZERO` (as in plain/sibling/remount
-    // reuse) must still restore `old.geom_flags` while taking the bulk-append path.
-    let mut zeroed_nodes = base.clone();
-    for n in &mut zeroed_nodes[(card_i + 1)..card_end] {
+    // Reused subtree whose interior `geom_flags` were cleared to `ZERO` must still restore
+    // `geom_flags` and exact `root_origins` even when `root_origins` starts truncated.
+    m.tree.set_dense_nodes_for_test(base.clone());
+    for n in &mut m.tree.slots_slice_mut()[(card_i + 1)..card_end] {
         n.geom_flags = types::NodeGeomFlags::ZERO;
     }
-    m.next_origins = vec![[-1.0, 2.0]; 1];
-    let _ = m.place_with_reused_for_solve(&taffy, &mut zeroed_nodes, &[span], 0, 1.0_f32.to_bits());
-    assert_eq!(m.node_index.rebuilds(), rebuilds0);
-    assert_eq!(bits(&m.next_origins), orig0_bits);
-    for (got, want) in zeroed_nodes.iter().zip(&base) {
+    m.tree.root_origins = vec![[-1.0, 2.0]; 1];
+    m.delta.clear();
+    m.delta.updated.push(0);
+    m.undo.clear();
+    m.tree.sync_topo();
+    let _ = m.place_for_solve(&taffy, text_epoch, 1.0_f32.to_bits());
+    assert_eq!(m.tree.node_index.rebuilds(), rebuilds0);
+    assert_eq!(bits(&m.tree.root_origins), orig0_bits);
+    for (got, want) in m.tree.slots_slice().iter().zip(&base) {
         assert_eq!((got.id, got.geom_flags), (want.id, want.geom_flags));
     }
 
-    // Full placement without reused spans matches bit-for-bit and never leaves stale entries.
-    let mut full_nodes = base.clone();
-    for n in &mut full_nodes {
+    // Full placement matches bit-for-bit and restores every `NodeId` and `geom_flags`.
+    m.tree.set_dense_nodes_for_test(base.clone());
+    for n in m.tree.slots_slice_mut() {
         n.id = NodeId(0);
     }
-    m.next_origins = vec![[42.0, 42.0]; base.len() + 3];
-    m.place(&taffy, &mut full_nodes);
-    assert_eq!(bits(&m.next_origins), orig0_bits);
-    for (got, want) in full_nodes.iter().zip(&base) {
+    m.tree.root_origins = vec![[42.0, 42.0]; base.len()];
+    m.delta.clear();
+    m.undo.clear();
+    m.tree.sync_topo();
+    m.place(&taffy);
+    assert_eq!(bits(&m.tree.root_origins), orig0_bits);
+    for (got, want) in m.tree.slots_slice().iter().zip(&base) {
         assert_eq!((got.id, got.geom_flags), (want.id, want.geom_flags));
     }
     *m.layout = taffy;
@@ -126,12 +130,12 @@ fn place_with_reused_keeps_anchored_overlay_and_origins_len_exact() {
     rt.frame(0.0);
     let pop0 = rt.tree.find_slot(|n| n.key.as_deref() == Some("pop")).expect("pop");
     let target0 = rt.node_target(pop0);
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
 
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
     let pop1 = rt.tree.find_slot(|n| n.key.as_deref() == Some("pop")).expect("pop");
-    assert_eq!(rt.tree.root_origins.len(), rt.tree.live_len());
+    assert_eq!(rt.tree.root_origins.len(), rt.tree.slot_cap());
     assert_eq!(rt.node_target(pop1), target0);
 }
 
@@ -166,18 +170,18 @@ fn deferred_coalesced_rows_overlay_span_y_and_zero_geom_parity() {
         let cn_all = &culled.core().tree;
         let un_all = &unculled.core().tree;
         assert_eq!(cn_all.live_len(), un_all.live_len());
-        for (i, (cn, un)) in cn_all.iter_nodes().zip(un_all.iter_nodes()).enumerate() {
+        for ((ci, cn), (ui, un)) in cn_all.walk_nodes().zip(un_all.walk_nodes()) {
             if cn.deferred_offscreen() {
                 assert_eq!(cn.geom_flags, types::NodeGeomFlags::ZERO);
                 assert_eq!(culled.node_local_of(cn), MRect::ZERO);
                 let p = cn.parent().unwrap();
                 assert_eq!(
-                    culled.core().tree.root_origins[i].map(f32::to_bits),
+                    culled.core().tree.root_origins[ci].map(f32::to_bits),
                     culled.core().tree.root_origins[p].map(f32::to_bits)
                 );
             } else {
                 assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un));
-                assert_eq!(culled.node_target(i).map(f32::to_bits), unculled.node_target(i).map(f32::to_bits));
+                assert_eq!(culled.node_target(ci).map(f32::to_bits), unculled.node_target(ui).map(f32::to_bits));
             }
         }
     };
@@ -211,9 +215,9 @@ fn deferred_coalesced_rows_overlay_span_y_and_zero_geom_parity() {
         if with_overlays {
             continue;
         }
-        // Direct check: `no_above_or_span_y = false` stops after one row (k = 3); `true` coalesces
-        // all consecutive offscreen rows in one call for both already-ZERO and dirty `geom_flags`.
-        let base = culled.core().tree.nodes.clone();
+        // Direct check: `place_for_solve` skips clean deferred offscreen rows in place and clears
+        // stale `local_overrides` / dirty `geom_flags` while preserving bit-exact origins.
+        let base = culled.core().tree.slots_slice().to_vec();
         let orig0 = culled.core().tree.root_origins.clone();
         let list_i = base.iter().position(|n| n.key.as_deref() == Some("list")).unwrap();
         let first_row = (list_i + 1..base.len())
@@ -224,54 +228,50 @@ fn deferred_coalesced_rows_overlay_span_y_and_zero_geom_parity() {
             })
             .expect("deferred row");
         let end_row = base.len();
-        let span = ReusedSpan {
-            new_start: first_row,
-            old_start: first_row,
-            len: end_row - first_row,
-            same_path: true,
-            moved: true,
-        };
-        assert!(span.len >= 30 && span.len % 3 == 0);
+        assert!(end_row - first_row >= 30 && (end_row - first_row) % 3 == 0);
+        let deferred_count = base[first_row..end_row].iter().filter(|n| n.deferred_offscreen()).count() as u64;
 
         let (core, app) = culled.split_mut();
-        let (mut m, _text) = core.measurement(&app, false);
-        let taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
+        let (mut m, _text) = core.measurement(&app, true);
+        let text_epoch = m.text_epoch;
+        let mut taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
+        taffy.clear_box_written();
 
-        let mut single_nodes = base.clone();
-        let mut clean = Vec::new();
-        m.no_above_or_span_y = false;
-        m.next_origins.clear();
-        m.next_origins.extend_from_slice(&orig0[..=first_row]);
-        assert_eq!(m.copy_deferred_span_children(&taffy, &mut single_nodes, span, first_row, true, true, &mut clean), 3);
-
-        let mut zero_nodes = base.clone();
-        clean.clear();
         m.no_above_or_span_y = true;
-        m.next_origins.clear();
-        m.next_origins.extend_from_slice(&orig0[..=first_row]);
+        m.tree.set_dense_nodes_for_test(base.clone());
+        m.tree.root_origins = orig0.clone();
+        m.tree.local_overrides.clear();
+        m.delta.clear();
+        m.undo.clear();
+        m.tree.sync_topo();
         deferred::reset_deferred_span_fast_copies();
-        assert_eq!(m.copy_deferred_span_children(&taffy, &mut zero_nodes, span, first_row, true, true, &mut clean), span.len);
-        assert_eq!(deferred::deferred_span_fast_copies(), ((span.len / 3) * 2) as u64);
-        assert_eq!(clean, vec![(first_row, end_row)]);
-        assert_eq!(bits(&m.next_origins[..end_row]), bits(&orig0[..end_row]));
+        let summary = m.place_for_solve(&taffy, text_epoch, 1.0_f32.to_bits());
+        assert_eq!(deferred::deferred_span_fast_copies(), deferred_count);
+        assert!(
+            (first_row..end_row).all(|i| summary.clean_text_spans.iter().any(|&(s, e)| s <= i && i < e)),
+            "deferred offscreen rows must be reported in clean_text_spans: {:?}",
+            summary.clean_text_spans,
+        );
+        assert_eq!(bits(&m.tree.root_origins[..end_row]), bits(&orig0[..end_row]));
 
-        let mut dirty_nodes = base.clone();
-        clean.clear();
-        m.next_overrides.clear();
-        let ov_id = dirty_nodes[first_row + 1].id;
-        m.next_overrides.insert(ov_id, MRect::new(1.0, 2.0, 3.0, 4.0));
-        dirty_nodes[first_row + 1].geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HAS_LOCAL_OVERRIDE);
-        dirty_nodes[first_row + 3].geom_flags = types::NodeGeomFlags::ZERO;
-        dirty_nodes[first_row + 4].geom_flags = types::NodeGeomFlags::EMPTY;
-        m.next_origins.clear();
-        m.next_origins.extend_from_slice(&orig0[..=first_row]);
-        assert_eq!(m.copy_deferred_span_children(&taffy, &mut dirty_nodes, span, first_row, true, true, &mut clean), span.len);
-        assert!(!m.next_overrides.contains_key(&ov_id));
-        for n in &dirty_nodes[first_row..end_row] {
+        m.tree.set_dense_nodes_for_test(base);
+        m.tree.root_origins = orig0.clone();
+        m.tree.local_overrides.clear();
+        let ov_id = m.tree.node(first_row + 1).id;
+        m.tree.local_overrides.insert(ov_id, MRect::new(1.0, 2.0, 3.0, 4.0));
+        m.tree.node_mut(first_row + 1).geom_flags = types::NodeGeomFlags(types::NodeGeomFlags::HAS_LOCAL_OVERRIDE);
+        m.tree.node_mut(first_row + 3).geom_flags = types::NodeGeomFlags::ZERO;
+        m.tree.node_mut(first_row + 4).geom_flags = types::NodeGeomFlags::EMPTY;
+        m.delta.clear();
+        m.undo.clear();
+        m.tree.sync_topo();
+        let _ = m.place_for_solve(&taffy, text_epoch, 1.0_f32.to_bits());
+        assert!(!m.tree.local_overrides.contains_key(&ov_id));
+        for n in &m.tree.slots_slice()[first_row..end_row] {
             let want = if n.deferred_offscreen() { types::NodeGeomFlags::ZERO } else { types::NodeGeomFlags::EMPTY };
             assert_eq!(n.geom_flags, want);
         }
-        assert_eq!(bits(&m.next_origins[..end_row]), bits(&orig0[..end_row]));
+        assert_eq!(bits(&m.tree.root_origins[..end_row]), bits(&orig0[..end_row]));
         *m.layout = taffy;
     }
 }
@@ -338,20 +338,20 @@ fn preceding_deferred_anchor_keeps_downstream_deferred_span_fast_copies_active()
         let cn_all = &culled.core().tree;
         let un_all = &unculled.core().tree;
         assert_eq!(cn_all.live_len(), un_all.live_len());
-        for (i, (cn, un)) in cn_all.iter_nodes().zip(un_all.iter_nodes()).enumerate() {
+        for ((ci, cn), (ui, un)) in cn_all.walk_nodes().zip(un_all.walk_nodes()) {
             if cn.deferred_offscreen() {
                 assert_eq!(cn.geom_flags, types::NodeGeomFlags::ZERO);
                 assert_eq!(culled.node_local_of(cn), MRect::ZERO);
-                let Some(p) = cn.parent() else { panic!("deferred node {i} missing parent") };
+                let Some(p) = cn.parent() else { panic!("deferred node {ci} missing parent") };
                 assert_eq!(
-                    culled.core().tree.root_origins[i].map(f32::to_bits),
+                    culled.core().tree.root_origins[ci].map(f32::to_bits),
                     culled.core().tree.root_origins[p].map(f32::to_bits),
                 );
             } else {
                 assert_eq!(culled.node_local_of(cn), unculled.node_local_of(un));
                 assert_eq!(
-                    culled.node_target(i).map(f32::to_bits),
-                    unculled.node_target(i).map(f32::to_bits),
+                    culled.node_target(ci).map(f32::to_bits),
+                    unculled.node_target(ui).map(f32::to_bits),
                 );
             }
         }
@@ -460,47 +460,41 @@ fn deferred_anchor_isolation_reused_span_chain_and_live_check_parity() {
         assert!(rt.live_only_warnings().is_empty(), "{:?}", rt.live_only_warnings());
     }
 
-    let base = rt.core().tree.nodes.clone();
+    let base = rt.core().tree.slots_slice().to_vec();
+    let base_ov = rt.core().tree.local_overrides.clone();
     let orig0 = rt.core().tree.root_origins.clone();
     let bits = |v: &[[f32; 2]]| -> Vec<[u32; 2]> { v.iter().map(|p| p.map(f32::to_bits)).collect() };
     let (core, app) = rt.split_mut();
-    let (mut m, _text) = core.measurement(&app, false);
+    let (mut m, _text) = core.measurement(&app, true);
+    let text_epoch = m.text_epoch;
     let mut taffy = std::mem::replace(m.layout, crate::runtime::LayoutEngine::with_capacity(0));
     taffy.clear_box_written();
 
-    let inner_span = ReusedSpan {
-        new_start: inner_i,
-        old_start: inner_i,
-        len: inner_end - inner_i,
-        same_path: true,
-        moved: true,
-    };
-    let card_span = ReusedSpan {
-        new_start: card_i,
-        old_start: card_i,
-        len: card_end - card_i,
-        same_path: true,
-        moved: true,
-    };
-    let mut reused_nodes = base.clone();
-    let summary = m.place_with_reused_for_solve(
-        &taffy,
-        &mut reused_nodes,
-        &[inner_span, card_span],
-        0,
-        1.0_f32.to_bits(),
-    );
-    assert_eq!(summary.clean_text_spans, vec![(card_i, card_end)]);
-    let reused_origins = bits(&m.next_origins);
-    let mut full_nodes = base.clone();
-    for n in &mut full_nodes {
+    let summary = m.place_for_solve(&taffy, text_epoch, 1.0_f32.to_bits());
+    let is_clean = |i: usize| summary.clean_text_spans.iter().any(|&(s, e)| s <= i && i < e);
+    for i in card_i..card_end {
+        assert!(is_clean(i), "card slot {i} must be in clean_text_spans: {:?}", summary.clean_text_spans);
+    }
+    for i in inner_i..inner_end {
+        assert!(!is_clean(i), "deferred-anchor descendant {i} must not be in clean_text_spans: {:?}", summary.clean_text_spans);
+    }
+    let reused_origins = bits(&m.tree.root_origins);
+    let reused_nodes: Vec<_> = m.tree.slots_slice().iter().map(|n| (n.id, n.geom_flags)).collect();
+
+    m.tree.set_dense_nodes_for_test(base);
+    m.tree.local_overrides = base_ov;
+    for n in m.tree.slots_slice_mut() {
         n.id = NodeId(0);
     }
-    m.place(&taffy, &mut full_nodes);
-    assert_eq!(reused_origins, bits(&m.next_origins));
+    m.tree.root_origins = vec![[42.0, 42.0]; orig0.len()];
+    m.delta.clear();
+    m.undo.clear();
+    m.tree.sync_topo();
+    m.place(&taffy);
+    assert_eq!(reused_origins, bits(&m.tree.root_origins));
     assert_eq!(reused_origins, bits(&orig0));
-    for (got, want) in reused_nodes.iter().zip(&full_nodes) {
-        assert_eq!((got.id, got.geom_flags), (want.id, want.geom_flags));
+    for (got, want) in reused_nodes.iter().zip(m.tree.slots_slice()) {
+        assert_eq!(*got, (want.id, want.geom_flags));
     }
     *m.layout = taffy;
 }

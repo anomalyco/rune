@@ -15,7 +15,7 @@ use super::rows::{MAX_SHAPED_LINE_BYTES, truncate_shaped_line};
 use super::spans::{LineSurface, layer, raw_byte_from_tabbed, tabbed};
 use super::{CODE_PAD, Cell, DiffHandlers, DiffView, Look, View};
 use crate::diff::edit::Keyed;
-use crate::diff::state::DiffState;
+use crate::diff::state::{CompactDiffKey, DiffState};
 use crate::diff::{DiffMode, LineKind, LineRef, Side};
 
 /// What happened to the file being edited in place (see [`DiffView::on_edit`]).
@@ -83,7 +83,7 @@ impl View {
         c: &Cell<'_>,
         copy: bool,
         side: Side,
-        row_key: &str,
+        row_key: CompactDiffKey,
         highlights: Vec<TextHighlight>,
         row_fill: Color,
     ) -> El {

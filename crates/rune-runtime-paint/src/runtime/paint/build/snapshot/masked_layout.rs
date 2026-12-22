@@ -233,15 +233,15 @@ fn prepare_masked_taffy_cold(rt: &RuntimeCore, taffy: &mut LayoutEngine, drop_pa
 
 #[cold]
 #[inline(never)]
-fn run_masked_compute_layout_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngine, present_len: usize, room: Size<AvailableSpace>, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
+fn run_masked_compute_layout_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngine, room: Size<AvailableSpace>, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
     let Some(root_slot) = rt.tree.root_slot() else { return };
     let root_id = rt.tree.node(root_slot).taffy;
-    compute_layout_with_trailing_masked(taffy, root_id, room, &rt.tree.nodes[..present_len], &rt.tree.tables, &mut rt.text, scale, trailing_sizes);
+    compute_layout_with_trailing_masked(taffy, root_id, room, rt.tree.slots_slice(), &rt.tree.tables, &mut rt.text, scale, trailing_sizes);
 }
 
 #[cold]
 #[inline(never)]
-fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngine, present_len: usize, room: Size<AvailableSpace>, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
+fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngine, room: Size<AvailableSpace>, scale: f32, trailing_sizes: &[(usize, [f32; 2])]) {
     let content_sizing = rt.host.content_sizing;
     let zoom_k = rt.host.zoom.k;
     let max_limit = rt.host.content_limits.1.map(|(w, h)| (w / zoom_k, h / zoom_k));
@@ -257,7 +257,7 @@ fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngi
         style.set_width(length(max_w));
         taffy.set_style_and_mark_ancestors(root_id, style, std::iter::empty());
         let wrapped_room = Size { width: AvailableSpace::Definite(max_w), ..room };
-        run_masked_compute_layout_cold(rt, taffy, present_len, wrapped_room, scale, trailing_sizes);
+        run_masked_compute_layout_cold(rt, taffy, wrapped_room, scale, trailing_sizes);
     }
     let mut refit = false;
     for (i, n) in rt.tree.walk_present_nodes() {
@@ -268,7 +268,7 @@ fn wrap_and_refit_masked_taffy_cold(rt: &mut RuntimeCore, taffy: &mut LayoutEngi
         }
     }
     if refit {
-        run_masked_compute_layout_cold(rt, taffy, present_len, room, scale, trailing_sizes);
+        run_masked_compute_layout_cold(rt, taffy, room, scale, trailing_sizes);
     }
 }
 
@@ -301,7 +301,7 @@ fn apply_masked_geometry_cold(rt: &mut RuntimeCore) {
 
 #[cold]
 #[inline(never)]
-fn relayout_shifted_text_cold(guard: &mut MaskedSnapshotGuard<'_>, present_len: usize, scale: f32, drop_path: Option<&str>, menu_held: Option<usize>) {
+fn relayout_shifted_text_cold(guard: &mut MaskedSnapshotGuard<'_>, scale: f32, drop_path: Option<&str>, menu_held: Option<usize>) {
     let mut slots = crate::runtime::paint::helpers::AllSlots::new(&guard.core.tree);
     while let Some(i) = slots.next(&guard.core.tree) {
         if !guard.core.tree.is_present(i) || is_masked_snapshot_node(&guard.core.tree, i, drop_path, menu_held) { continue; }
@@ -315,12 +315,14 @@ fn relayout_shifted_text_cold(guard: &mut MaskedSnapshotGuard<'_>, present_len: 
             let n = guard.core.tree.node(i);
             guard.saved_text.push(SavedNodeText { index: i, layout: n.text_layout().cloned(), layout_released: n.layout_released(), elided: n.elided, epoch: n.text_epoch() });
             let RuntimeCore { text, tree, commit, .. } = &mut *guard.core;
-            let g = crate::runtime::types::NodeGeom::curr(&commit.layout, &tree.local_overrides, &tree.exiting_boxes, &tree.hidden_boxes, &tree.root_origins);
-            crate::runtime::commit::relayout::lay_out_text(text, &mut tree.nodes[i], &tree.tables, g, new_w, scale);
+            let (node, tables, overrides, exiting_boxes, hidden_boxes, root_origins) = tree.split_node_mut(i);
+            let g = crate::runtime::types::NodeGeom::curr(&commit.layout, overrides, exiting_boxes, hidden_boxes, root_origins);
+            crate::runtime::commit::relayout::lay_out_text(text, node, tables, g, new_w, scale);
         }
         if has_inline {
             let RuntimeCore { text, tree, commit, .. } = &mut *guard.core;
-            crate::runtime::commit::inline::place_inline_children(&mut commit.layout, text, &mut tree.nodes[..present_len], &tree.tables, &mut tree.local_overrides, &mut tree.root_origins[..present_len], i, scale);
+            let l = tree.split_layout_mut();
+            crate::runtime::commit::inline::place_inline_children(&mut commit.layout, text, l.nodes, l.topo, l.tables, l.local_overrides, l.root_origins, i, scale);
         }
     }
 }
@@ -437,9 +439,8 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn rebuild_masked_snapshot(&mut self) {
-        let present_len = self.tree.present_count();
         let Some(root_slot) = self.tree.root_slot() else { return };
-        if present_len == 0
+        if self.tree.present_count() == 0
             || self.commit.layout.mounted_node_index(self.tree.node(root_slot).id.0) != Some(root_slot)
         {
             return;
@@ -457,10 +458,10 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
             height: if content_sizing.fits_height() { AvailableSpace::MaxContent } else { AvailableSpace::Definite(self.viewport.1) },
         };
         let trailing_sizes = crate::runtime::commit::inline::measure_trailing_children(
-            &mut taffy, &self.tree.nodes[..present_len], &self.tree.tables, &mut self.text, scale,
+            &mut taffy, self.tree.slots_slice(), self.tree.topo(), self.tree.root_slot(), &self.tree.tables, &mut self.text, scale,
         );
-        run_masked_compute_layout_cold(self, &mut taffy, present_len, room, scale, &trailing_sizes);
-        wrap_and_refit_masked_taffy_cold(self, &mut taffy, present_len, room, scale, &trailing_sizes);
+        run_masked_compute_layout_cold(self, &mut taffy, room, scale, &trailing_sizes);
+        wrap_and_refit_masked_taffy_cold(self, &mut taffy, room, scale, &trailing_sizes);
 
         let preserved_flights: Vec<UnsupportedPaint> = self.paint.fast.get()
             .and_then(|fast| fast.snapshot.as_deref())
@@ -469,7 +470,7 @@ impl PaintBuildSnapshotMaskedLayoutCoreExt for RuntimeCore {
 
         let mut guard = MaskedSnapshotGuard::enter(self, taffy);
         apply_masked_geometry_cold(guard.core);
-        relayout_shifted_text_cold(&mut guard, present_len, scale, drop_path.as_deref(), menu_held);
+        relayout_shifted_text_cold(&mut guard, scale, drop_path.as_deref(), menu_held);
         let masked_poses = build_masked_poses_cold(guard.core, scale);
 
         if let Some(rec) = guard.core.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {

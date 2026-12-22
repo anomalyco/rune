@@ -1,5 +1,7 @@
 //! Read dependencies that must be rechecked against the emitted or solved tree.
 
+use std::cmp::Ordering;
+
 use super::*;
 
 #[doc(hidden)] pub const LAYOUT_READ: RemountBoundaryBlocker =
@@ -8,7 +10,8 @@ use super::*;
     RemountBoundaryBlocker::CrossBoundary(CrossBoundarySubreason::ShadowCheck);
 
 /// Exterior `layout_read` whose pre-emit target was either absent (`None`) or strictly after
-/// `old_scroll_end`, so post-emit verification ensures no entering interior node shadows it.
+/// `scroll_idx`'s subtree in pre-order, so post-emit verification ensures no entering interior node
+/// shadows it.
 #[derive(Clone, Debug)]
 struct DeferredExteriorRead {
     scope: Option<String>,
@@ -47,13 +50,17 @@ fn node_matches_highlight(n: &Node, scope: Option<&str>, selector: &str) -> bool
 }
 
 /// Resolve a selector once per tree, even when several reads project different parts of its rect.
-fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -> Option<usize> {
+fn selector_lookup<'t, 'a>(
+    tree: &'t types::TreeState,
+) -> impl FnMut(Option<&'a str>, &'a str) -> Option<usize> + use<'t, 'a> {
     // The usual single selector (with any number of projections) needs no allocation.
     let mut first = None;
     let mut others = HashMap::default();
     move |scope, selector| {
         let key = (scope, selector);
-        let scan = || key_index::scan_first_in(nodes, scope, selector);
+        // `scan_first_in_tree` walks present nodes in pre-order before exiting nodes, so filtering
+        // `is_present` ignores exiting-only matches.
+        let scan = || key_index::scan_first_in_tree(tree, scope, selector).filter(|&i| tree.is_present(i));
         let (first_key, target) = *first.get_or_insert_with(|| (key, scan()));
         if key == first_key {
             target
@@ -64,11 +71,10 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
 }
 
 #[doc(hidden)] pub fn validate_layout_reads(
-    nodes: &[Node],
+    tree: &types::TreeState,
     reads: &layout_read::LayoutReads,
     seen: &layout_read::LayoutRects,
-    old_scroll_idx: usize,
-    old_scroll_end: usize,
+    scroll_idx: usize,
     projected_old_lists: &[usize],
 ) -> Result<BoundaryReads, RemountBoundaryBlocker> {
     if reads.is_empty() {
@@ -77,7 +83,7 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
     let window_prefix = layout_read::window_key("");
     let anchor_prefix = layout_read::anchor_key("");
     let mut deferred = BoundaryReads::default();
-    let mut lookup = selector_lookup(nodes);
+    let mut lookup = selector_lookup(tree);
     for (index, r) in reads.iter().enumerate() {
         let key = r.key.as_str();
         if key == layout_read::SELECTION
@@ -101,7 +107,7 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
                 && r.same.is_some()
                 && layout_read::seen_rect(seen, key).is_some()
             {
-                let list = &nodes[target_idx];
+                let list = tree.node(target_idx);
                 if let Some(entry) = deferred.lists.iter_mut().find(|e| e.slot_idx == slot_idx) {
                     entry.reads.push(index);
                 } else {
@@ -115,10 +121,12 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
                 }
                 continue;
             }
-            if (old_scroll_idx..old_scroll_end).contains(&target_idx) {
+            if tree.contains_descendant(scroll_idx, target_idx) {
                 return Err(LAYOUT_READ);
             }
-            if target_idx >= old_scroll_end {
+            if crate::runtime::commit::remount::cmp_preorder(tree, target_idx, scroll_idx)
+                == Ordering::Greater
+            {
                 deferred.exterior.push(DeferredExteriorRead {
                     scope: scope.map(str::to_owned),
                     selector: selector.to_owned(),
@@ -126,9 +134,9 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
                 });
             }
         } else {
-            if nodes[old_scroll_idx..old_scroll_end]
-                .iter()
-                .any(|n| node_matches_highlight(n, scope, selector))
+            if tree
+                .walk_present_from(scroll_idx)
+                .any(|s| node_matches_highlight(tree.node(s), scope, selector))
             {
                 return Err(LAYOUT_READ);
             }
@@ -145,24 +153,20 @@ fn selector_lookup<'a>(nodes: &[Node]) -> impl FnMut(Option<&'a str>, &'a str) -
 impl BoundaryReads {
     #[doc(hidden)] pub fn interior_shadows_deferred_reads(
         &self,
-        nodes: &[Node],
-        new_scroll_idx: usize,
-        new_scroll_end: usize,
+        tree: &types::TreeState,
+        scroll_idx: usize,
     ) -> bool {
         if self.exterior.is_empty() {
             return false;
         }
-        for (offset, n) in nodes[(new_scroll_idx + 1)..new_scroll_end]
-            .iter()
-            .enumerate()
-        {
-            let i = new_scroll_idx + 1 + offset;
+        for i in tree.walk_present_from(scroll_idx).skip(1) {
+            let n = tree.node(i);
             let has_key = n.key.is_some();
             for read in &self.exterior {
                 let scope = read.scope.as_deref();
                 if has_key
                     && crate::flight::selects(&read.selector, &n.path, n.key.as_deref())
-                    && key_index::node_in_scope(nodes, i, scope)
+                    && key_index::node_in_scope_tree(tree, i, scope)
                 {
                     return true;
                 }
@@ -176,7 +180,7 @@ impl BoundaryReads {
 
     #[doc(hidden)] pub fn check_list_projections(
         &self,
-        nodes: &[Node],
+        tree: &types::TreeState,
         geom: types::NodeGeom<'_>,
         projected_new_lists: &[usize],
         reads: &layout_read::LayoutReads,
@@ -185,19 +189,22 @@ impl BoundaryReads {
         if self.lists.is_empty() {
             return Ok(());
         }
-        let mut lookup = selector_lookup(nodes);
+        let mut lookup = selector_lookup(tree);
         for proof in &self.lists {
             let Some(&new_list_idx) = projected_new_lists.get(proof.slot_idx) else {
                 return Err(SHADOW_CHECK);
             };
-            let list = &nodes[new_list_idx];
+            if !tree.is_present(new_list_idx) {
+                return Err(SHADOW_CHECK);
+            }
+            let list = tree.node(new_list_idx);
             if list.id != proof.id || list.path != proof.path || list.taffy != proof.slot {
                 return Err(SHADOW_CHECK);
             }
             // RuntimeCore::placed(scrolled = false): no ancestor of this non-nested list
             // is anchored or contributes a virtual origin. Use local size, not rounded edge differences.
             let (lw, lh) = geom.size(list);
-            let lt = geom.target(nodes, new_list_idx);
+            let lt = geom.target_tree(tree, new_list_idx);
             let rect = [
                 lt[0] + 0.0,
                 lt[1] + 0.0,
@@ -205,10 +212,12 @@ impl BoundaryReads {
                 lh,
             ];
             // Inline text placement can still reposition descendants after this check.
-            if std::iter::successors(list.parent(), |&i| nodes[i].parent()).any(|i| {
-                nodes[i]
-                    .text_spec()
-                    .is_some_and(text_layout::needs_inline_placement)
+            if std::iter::successors(list.parent(), |&i| tree.parent_of(i)).any(|i| {
+                tree.is_present(i)
+                    && tree
+                        .node(i)
+                        .text_spec()
+                        .is_some_and(text_layout::needs_inline_placement)
             }) {
                 return Err(LAYOUT_READ);
             }

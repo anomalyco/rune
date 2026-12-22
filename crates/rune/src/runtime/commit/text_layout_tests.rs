@@ -722,8 +722,7 @@ mod placeholder {
             let core = rt.core();
             let node = core
                 .tree
-                .nodes
-                .iter()
+                .iter_nodes()
                 .find(|n| n.key.as_deref() == Some(key))
                 .unwrap_or_else(|| panic!("missing node {key:?}"));
             assert!(node.elided.is_some(), "expected {key:?} to elide");

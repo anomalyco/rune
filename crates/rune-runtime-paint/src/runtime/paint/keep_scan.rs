@@ -60,10 +60,6 @@ fn inh_xor_mix(p: &Inh, m: &inh::InhMod, c: &InhCold) -> u64 {
 /// Inherited state keys for node `i`, folding the enclosing scaled snap layer's `LayerSnap` and
 /// scroll viewport's sticky band so neither a changed layer nor a resized viewport reuses stale paint.
 #[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn inh_keys_for(nodes: &[Node], has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
-    inh_keys_for_parent(has_sticky.then(|| nodes[i].parent()).flatten(), has_sticky, sticky_frame, pixel_snap, p, m, clips, c, is_default_cold)
-}
-#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn inh_keys_for_in(tree: &crate::runtime::types::TreeState, has_sticky: bool, sticky_frame: &inh::StickyFrameTable, pixel_snap: &pixel_snap::Glides, i: usize, p: &Inh, m: &inh::InhMod, clips: ([f32; 4], [f32; 4]), c: &InhCold, is_default_cold: bool) -> (u64, u64) {
     inh_keys_for_parent(has_sticky.then(|| tree.node(i).parent()).flatten(), has_sticky, sticky_frame, pixel_snap, p, m, clips, c, is_default_cold)
 }
@@ -301,18 +297,31 @@ impl InhBaseKey {
         rt.begin_exit_mask();
         let tree = &rt.tree;
         let exiting = rt.scene.exiting();
-        if exiting.len() <= (n / 4).max(SPARSE_DYNAMIC_LIMIT) {
+        let limit = (n / 4).max(SPARSE_DYNAMIC_LIMIT);
+        if exiting.len() <= limit {
             let flags = &mut rt.paint.keep.or_insert().scan_flags;
             has_exits = false;
             exiting_start = n;
-            for &id in exiting {
+            let mut marked = 0usize;
+            'exits: for &id in exiting {
                 let Some(root) = tree.slot_of_id(id).filter(|&i| i < n) else {
                     has_exits = true;
                     exiting_start = 0;
                     break;
                 };
                 flags[root] |= SCAN_DYNAMIC_EXCL;
-                exiting_start = exiting_start.min(root);
+                for d in tree.walk_preorder(root) {
+                    if d >= n {
+                        continue;
+                    }
+                    marked += 1;
+                    if marked > limit {
+                        has_exits = true;
+                        exiting_start = 0;
+                        break 'exits;
+                    }
+                    exiting_start = exiting_start.min(d);
+                }
             }
         }
     }
@@ -416,8 +425,8 @@ fn default_plain_own_with(exiting: bool) -> u64 {
     #[doc(hidden)] pub len: usize,
     pub(super) valid: bool,
     clean_from_gen: u64,
-    epoch_after_apply: u32,
-    text_fill_gen_after_apply: u64,
+    pub(super) epoch_after_apply: u32,
+    pub(super) text_fill_gen_after_apply: u64,
     #[doc(hidden)] pub text_fill_gen_at_paint: u64,
     #[doc(hidden)] pub clean_spans: Vec<(u32, u32)>,
 }
@@ -468,7 +477,7 @@ impl PaintKeep {
     }
 
     #[inline]
-    #[doc(hidden)] pub fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); }
+    #[doc(hidden)] pub fn clear_same_id_topo(&mut self) { self.same_topo.valid = false; self.same_topo.clean_spans.clear(); self.pending_topo.clear(); }
 
     #[inline]
     #[doc(hidden)] pub fn on_identity_nodes_gen(&mut self, before_gen: u64, after_gen: u64) {
@@ -477,6 +486,7 @@ impl PaintKeep {
         if self.end_nodes_gen == Some(before_gen) { self.end_nodes_gen = Some(after_gen); }
         if self.cur_topo_gen == Some(before_gen) { self.cur_topo_gen = Some(after_gen); }
         if self.prev_topo_gen == Some(before_gen) { self.prev_topo_gen = Some(after_gen); }
+        self.pending_topo.on_identity_gen(before_gen, after_gen);
         if let Some((g, _, _)) = &mut self.fits_stamp && *g == before_gen { *g = after_gen; }
         if self.same_topo.valid {
             if self.same_topo.base_gen == before_gen { self.same_topo.base_gen = after_gen; }
@@ -498,38 +508,6 @@ impl PaintKeep {
         };
         rec.map(|sr| (sr.flags & shift::HAS_UNBOXED_SHAPE) != 0)
     }
-
-    #[allow(clippy::too_many_arguments)]
-    #[doc(hidden)] pub fn note_same_id_topo(
-        &mut self, prev_gen: u64, cur_gen: u64, len: usize, clean_epochs_proven: bool,
-        skip_spans: &[crate::runtime::memo_reuse::CleanApplySpan],
-        reused: &[crate::runtime::memo_reuse::ReusedSpan], virtual_lists: &[usize], live_nodes: &[usize], text_fill_gen: u64,
-    ) {
-        let prev_painted = self.cur_nodes_gen == Some(prev_gen);
-        let st = &mut self.same_topo;
-        if !prev_painted && st.valid && st.to_gen == prev_gen && st.len == len { st.to_gen = cur_gen; }
-        else { (st.base_gen, st.to_gen, st.len, st.valid) = (prev_gen, cur_gen, len, true); }
-        st.clean_spans.clear();
-        if !clean_epochs_proven || skip_spans.is_empty() || text_fill_gen != st.text_fill_gen_at_paint { return; }
-        if !records::reused_spans_ordered_disjoint(reused) { return; }
-        debug_assert!(live_nodes.windows(2).all(|w| w[0] < w[1]));
-        let mut ri = 0usize;
-        for cs in skip_spans {
-            let cs_start = cs.new_start;
-            let Some(cs_end) = cs_start.checked_add(cs.len) else { continue; };
-            if cs.len == 0 || cs_start != cs.old_start || cs_end > len { continue; }
-            if !records::covered_by_in_place_reused(reused, &mut ri, cs_start, cs_end) { continue; }
-            if !virtual_lists.is_empty() && { let lo = virtual_lists.partition_point(|&vi| vi < cs_start); lo < virtual_lists.len() && virtual_lists[lo] < cs_end } { continue; }
-            let (mut cur, mut li) = (cs_start, if live_nodes.is_empty() { 0 } else { live_nodes.partition_point(|&i| i < cs_start) });
-            while cur < cs_end {
-                let end = live_nodes.get(li).copied().filter(|&i| i < cs_end).map_or(cs_end, |i| { li += 1; i });
-                if cur < end && let Some(last) = st.clean_spans.last_mut() && last.1 as usize == cur { last.1 = end as u32; }
-                else if cur < end { st.clean_spans.push((cur as u32, end as u32)); }
-                cur = end.saturating_add(1);
-            }
-        }
-        if !st.clean_spans.is_empty() { (st.clean_from_gen, st.epoch_after_apply, st.text_fill_gen_after_apply) = (prev_gen, current_epoch(), text_fill_gen); }
-    }
 }
 
 use super::topo::FIT_MASK;
@@ -539,6 +517,7 @@ use super::topo::FIT_MASK;
 #[doc(hidden)] pub fn finish_clean_span_fast(rt: &mut RuntimeCore, ctx: &ScanCtx, s: usize, e: usize, default_own: u64) {
     #[cfg(debug_assertions)]
     for idx in s..e {
+        if !rt.tree.is_alive(idx) { continue; }
         let (dbg_own, dbg_fit) = own_and_dynamic(rt, ctx, idx);
         let k = rt.paint.keep.or_init();
         let flags = k.scan_flags[idx];
@@ -598,12 +577,16 @@ use super::topo::FIT_MASK;
 
 /// Fills `SCAN_FITS` (`static_ok` per node) in `k.scan_flags`, reusing cached bits across
 /// non-committing frames and across proven unchanged-epoch `same_topo.clean_spans`.
-#[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool) {
+#[doc(hidden)] pub fn fill_fits(rt: &mut RuntimeCore, reuse_clean_fits: bool, reuse_dirty_fits: bool) {
     invalidation::mark_row_pose_ancestors(rt);
     let n = rt.tree.slot_cap();
     let stamp = (rt.tree.nodes_gen(), current_epoch(), n);
     let k = rt.paint.keep.or_insert();
     if k.fits_stamp == Some(stamp) && k.scan_flags.len() == n { return; }
+    if reuse_dirty_fits && k.dirty_slots.all_zeros() {
+        k.fits_stamp = Some(stamp);
+        return;
+    }
     let tree = &rt.tree;
     let update_node = |k: &mut PaintKeep, i: usize| {
         let o = k.old[i];
@@ -616,8 +599,28 @@ use super::topo::FIT_MASK;
         if node.vis.screen_box() { k.prev_any_screen_box = true; }
         if node.virtual_list() { k.virtual_list_nodes.push(i as u32); }
     };
-    k.virtual_list_nodes.clear();
-    if reuse_clean_fits {
+    if reuse_dirty_fits {
+        let word_count = k.dirty_slots.words().len();
+        for wi in 0..word_count {
+            let mut word = k.dirty_slots.words()[wi];
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let i = (wi << 6) | bit;
+                if i < n && tree.is_alive(i) {
+                    let o = k.old[i];
+                    let node = tree.node(i);
+                    let fits = match k.prev.get(o as usize).filter(|r| o != NONE && r.epoch == node.epoch) {
+                        Some(r) => r.fits(),
+                        None => static_ok(node),
+                    };
+                    if fits { k.scan_flags[i] |= SCAN_FITS; } else { k.scan_flags[i] &= !SCAN_FITS; }
+                    if node.vis.screen_box() { k.prev_any_screen_box = true; }
+                }
+            }
+        }
+    } else if reuse_clean_fits {
+        k.virtual_list_nodes.clear();
         let (mut cur, mut si) = (0usize, 0usize);
         while si < k.same_topo.clean_spans.len() {
             let (cs, ce) = (k.same_topo.clean_spans[si].0 as usize, k.same_topo.clean_spans[si].1 as usize);
@@ -633,6 +636,7 @@ use super::topo::FIT_MASK;
         }
         for i in cur..n { update_node(k, i); }
     } else {
+        k.virtual_list_nodes.clear();
         k.prev_any_screen_box = false;
         for i in crate::runtime::paint::helpers::iter_all_slots(tree) { update_node(k, i); }
     }

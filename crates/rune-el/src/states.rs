@@ -96,7 +96,7 @@ impl<'a> StateAccess<'a> {
     /// Takes `self` by value so the returned borrow keeps the full `'a` lifetime. Call
     /// [`Self::reborrow`] first when accessing state more than once inside the same handler.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn downcast<S: 'static>(self) -> &'a mut S {
         downcast::<S>(self.inner)
     }
@@ -159,7 +159,7 @@ impl<'a> StateRef<'a> {
     /// Downcasts to `&'a S`, panicking with the standard handler-state mismatch message if no
     /// reachable state slot holds an `S`.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn downcast<S: 'static>(self) -> &'a S {
         downcast_ref::<S>(self.inner)
     }
@@ -175,13 +175,13 @@ const STATE_MISMATCH: &str = "handler registered for a different state type than
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn state_mismatch() -> ! {
     panic!("{STATE_MISMATCH}")
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[doc(hidden)] pub fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
     let Some(state) = s.cast::<S>() else {
         state_mismatch();
@@ -190,7 +190,7 @@ fn state_mismatch() -> ! {
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[doc(hidden)] pub fn downcast_ref<'a, S: 'static>(s: StatesRef<'a>) -> &'a S {
     let Some(state) = s.cast::<S>() else {
         state_mismatch();

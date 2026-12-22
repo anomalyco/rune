@@ -194,7 +194,7 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
 
     /// Inserts `element` at `index`, shifting elements after it to the right.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn insert(&mut self, index: usize, element: T) {
         match &mut self.0 {
             SmallVecRepr::Inline { buf, len } => {
@@ -208,7 +208,7 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
 
     /// Removes and returns the element at `index`, preserving order.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn remove(&mut self, index: usize) -> T {
         match &mut self.0 {
             SmallVecRepr::Inline { buf, len } => remove_inline(buf, len, index),
@@ -219,7 +219,7 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
     /// Removes and returns the element at `index`, swapping the last element
     /// into its slot in `O(1)` time.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn swap_remove(&mut self, index: usize) -> T {
         match &mut self.0 {
             SmallVecRepr::Inline { buf, len } => swap_remove_inline(buf, len, index),
@@ -245,7 +245,7 @@ impl<T: Default + Copy, const N: usize> SmallVec<T, N> {
 
     /// Reserves capacity for at least `additional` more elements.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
             alloc_failed(err);
@@ -459,28 +459,28 @@ impl<T: Default + Copy, const N: usize> FromIterator<T> for SmallVec<T, N> {
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn alloc_failed(err: TryReserveError) -> ! {
     panic!("SmallVec allocation failed: {err}");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn capacity_overflow_panic() -> ! {
     panic!("SmallVec capacity overflow");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn insert_index_out_of_bounds(index: usize, len: usize) -> ! {
     panic!("insertion index (is {index}) should be <= len (is {len})");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn index_out_of_bounds(kind: &str, index: usize, len: usize) -> ! {
     panic!("{kind} index (is {index}) should be < len (is {len})");
 }
@@ -496,7 +496,7 @@ fn spill_and_push_inline<T: Copy>(buf: &[T], len: usize, value: T) -> Vec<T> {
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn insert_inline<T: Copy>(
     buf: &mut [T],
     len: &mut usize,
@@ -522,7 +522,7 @@ fn insert_inline<T: Copy>(
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn remove_inline<T: Copy>(buf: &mut [T], len: &mut usize, index: usize) -> T {
     let cur_len = *len;
     if index >= cur_len {
@@ -535,7 +535,7 @@ fn remove_inline<T: Copy>(buf: &mut [T], len: &mut usize, index: usize) -> T {
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn swap_remove_inline<T: Copy>(buf: &mut [T], len: &mut usize, index: usize) -> T {
     let cur_len = *len;
     if index >= cur_len {

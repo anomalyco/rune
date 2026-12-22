@@ -56,7 +56,7 @@ fn hash_key(key: impl Hash) -> u64 {
 /// Non-generic so every `Selector<T>` shares one copy of the formatting.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn panic_clear_while_evaluating(id: u64, label: Option<&str>) -> ! {
     panic!("Selector {} cannot be cleared while evaluating", format_node(id, label));
 }
@@ -64,7 +64,7 @@ fn panic_clear_while_evaluating(id: u64, label: Option<&str>) -> ! {
 /// Non-generic so every `Selector<T>` shares one copy of the formatting.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn panic_not_computed(method: &str) -> ! {
     panic!("Selector::{method} requires Selector::computed*; use get / get_or_compute on Selector::new()");
 }
@@ -72,7 +72,7 @@ fn panic_not_computed(method: &str) -> ! {
 /// Non-generic so every ad-hoc `Selector<T>` shares one copy of the message.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn panic_not_adhoc() -> ! {
     panic!("Selector::get* requires Selector::new(); use read() on Selector::computed*");
 }

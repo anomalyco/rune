@@ -262,59 +262,51 @@ impl Lut3d {
     /// Evaluates the 3D LUT using trilinear interpolation across the 8 enclosing lattice corners.
     #[must_use]
     pub fn sample_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let (lo, hi, f) = self.cell_coords(rgb);
-        let c000 = self.at(lo[0], lo[1], lo[2]);
-        let c100 = self.at(hi[0], lo[1], lo[2]);
-        let c010 = self.at(lo[0], hi[1], lo[2]);
-        let c110 = self.at(hi[0], hi[1], lo[2]);
-        let c001 = self.at(lo[0], lo[1], hi[2]);
-        let c101 = self.at(hi[0], lo[1], hi[2]);
-        let c011 = self.at(lo[0], hi[1], hi[2]);
-        let c111 = self.at(hi[0], hi[1], hi[2]);
+        let cell = self.cell_coords(rgb);
+        let (base, dr, dg, db) = (cell.base, cell.dr, cell.dg, cell.db);
+        let data = &self.data[..=base + dr + dg + db];
+        let c000 = data[base];
+        let c100 = data[base + dr];
+        let c010 = data[base + dg];
+        let c110 = data[base + dr + dg];
+        let c001 = data[base + db];
+        let c101 = data[base + dr + db];
+        let c011 = data[base + dg + db];
+        let c111 = data[base + dr + dg + db];
 
-        let c00 = lerp3(c000, c100, f[0]);
-        let c10 = lerp3(c010, c110, f[0]);
-        let c01 = lerp3(c001, c101, f[0]);
-        let c11 = lerp3(c011, c111, f[0]);
-        let c0 = lerp3(c00, c10, f[1]);
-        let c1 = lerp3(c01, c11, f[1]);
-        lerp3(c0, c1, f[2])
+        let c00 = lerp3(c000, c100, cell.frac[0]);
+        let c10 = lerp3(c010, c110, cell.frac[0]);
+        let c01 = lerp3(c001, c101, cell.frac[0]);
+        let c11 = lerp3(c011, c111, cell.frac[0]);
+        let c0 = lerp3(c00, c10, cell.frac[1]);
+        let c1 = lerp3(c01, c11, cell.frac[1]);
+        lerp3(c0, c1, cell.frac[2])
     }
 
     /// Evaluates the 3D LUT using exact 6-simplex tetrahedral interpolation.
     #[must_use]
     pub fn sample_tetrahedral(&self, rgb: [f32; 3]) -> [f32; 3] {
-        let (lo, hi, f) = self.cell_coords(rgb);
-        let c000 = self.at(lo[0], lo[1], lo[2]);
-        let c111 = self.at(hi[0], hi[1], hi[2]);
-        let [fr, fg, fb] = f;
+        let cell = self.cell_coords(rgb);
+        let (base, dr, dg, db) = (cell.base, cell.dr, cell.dg, cell.db);
+        let data = &self.data[..=base + dr + dg + db];
+        let c000 = data[base];
+        let c111 = data[base + dr + dg + db];
+        let [fr, fg, fb] = cell.frac;
 
         if fr >= fg {
             if fg >= fb {
-                let c100 = self.at(hi[0], lo[1], lo[2]);
-                let c110 = self.at(hi[0], hi[1], lo[2]);
-                tetra_combine(c000, c100, c110, c111, fr, fg, fb)
+                tetra_combine(c000, data[base + dr], data[base + dr + dg], c111, fr, fg, fb)
             } else if fr >= fb {
-                let c100 = self.at(hi[0], lo[1], lo[2]);
-                let c101 = self.at(hi[0], lo[1], hi[2]);
-                tetra_combine(c000, c100, c101, c111, fr, fb, fg)
+                tetra_combine(c000, data[base + dr], data[base + dr + db], c111, fr, fb, fg)
             } else {
-                let c001 = self.at(lo[0], lo[1], hi[2]);
-                let c101 = self.at(hi[0], lo[1], hi[2]);
-                tetra_combine(c000, c001, c101, c111, fb, fr, fg)
+                tetra_combine(c000, data[base + db], data[base + dr + db], c111, fb, fr, fg)
             }
         } else if fb > fg {
-            let c001 = self.at(lo[0], lo[1], hi[2]);
-            let c011 = self.at(lo[0], hi[1], hi[2]);
-            tetra_combine(c000, c001, c011, c111, fb, fg, fr)
+            tetra_combine(c000, data[base + db], data[base + dg + db], c111, fb, fg, fr)
         } else if fb > fr {
-            let c010 = self.at(lo[0], hi[1], lo[2]);
-            let c011 = self.at(lo[0], hi[1], hi[2]);
-            tetra_combine(c000, c010, c011, c111, fg, fb, fr)
+            tetra_combine(c000, data[base + dg], data[base + dg + db], c111, fg, fb, fr)
         } else {
-            let c010 = self.at(lo[0], hi[1], lo[2]);
-            let c110 = self.at(hi[0], hi[1], lo[2]);
-            tetra_combine(c000, c010, c110, c111, fg, fr, fb)
+            tetra_combine(c000, data[base + dg], data[base + dr + dg], c111, fg, fr, fb)
         }
     }
 
@@ -351,26 +343,29 @@ impl Lut3d {
     }
 
     #[inline]
-    fn at(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
+    fn cell_coords(&self, rgb: [f32; 3]) -> CellCoords {
+        // Constructors enforce `MIN_LUT_SIZE <= size <= MAX_LUT_SIZE` (`2..=65`) and
+        // `data.len() == size^3` (`<= 274,625`), so `base + dr + dg + db <= data.len() - 1`
+        // without overflowing `usize` on 32-bit or 64-bit targets.
         let n = self.size as usize;
-        self.data[r + n * (g + n * b)]
-    }
-
-    #[inline]
-    fn cell_coords(&self, rgb: [f32; 3]) -> ([usize; 3], [usize; 3], [f32; 3]) {
-        let max_idx = (self.size - 1) as usize;
+        let max_idx = n - 1;
         let max_f = max_idx as f64;
         let mut lo = [0usize; 3];
-        let mut hi = [0usize; 3];
         let mut frac = [0.0f32; 3];
         for c in 0..3 {
-            let min = f64::from(self.domain_min[c]);
-            let max = f64::from(self.domain_max[c]);
-            let denom = max - min;
-            let raw = if denom == 0.0 {
-                0.0
+            // Skip subtracting `+0.0` and dividing by `1.0` for standard `[0.0, 1.0]` channels;
+            // checking `to_bits() == 0` keeps a `-0.0` minimum on the exact `(-0.0 - -0.0) == +0.0`
+            // path.
+            let raw = if self.domain_min[c].to_bits() == 0 && self.domain_max[c] == 1.0 {
+                f64::from(rgb[c])
             } else {
-                (f64::from(rgb[c]) - min) / denom
+                let min = f64::from(self.domain_min[c]);
+                let denom = f64::from(self.domain_max[c]) - min;
+                if denom == 0.0 {
+                    0.0
+                } else {
+                    (f64::from(rgb[c]) - min) / denom
+                }
             };
             let norm = if raw.is_finite() {
                 raw.clamp(0.0, 1.0)
@@ -382,11 +377,22 @@ impl Lut3d {
             let scaled = norm * max_f;
             let idx = (scaled.floor() as usize).min(max_idx);
             lo[c] = idx;
-            hi[c] = (idx + 1).min(max_idx);
             frac[c] = (scaled - idx as f64).clamp(0.0, 1.0) as f32;
         }
-        (lo, hi, frac)
+        let base = lo[0] + n * (lo[1] + n * lo[2]);
+        let dr = usize::from(lo[0] < max_idx);
+        let dg = if lo[1] < max_idx { n } else { 0 };
+        let db = if lo[2] < max_idx { n * n } else { 0 };
+        CellCoords { base, dr, dg, db, frac }
     }
+}
+
+struct CellCoords {
+    base: usize,
+    dr: usize,
+    dg: usize,
+    db: usize,
+    frac: [f32; 3],
 }
 
 #[inline]

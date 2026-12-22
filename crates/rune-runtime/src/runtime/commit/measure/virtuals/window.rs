@@ -38,20 +38,20 @@ fn force_all_window(v: &mut crate::el::virtual_list::VirtualList) {
 
 #[cold] #[inline(never)]
 fn skip_anchor_on_reorder(
-    nodes: &[Node], list: Option<usize>, tx: &Tx, reduced_motion: bool, anchor_offset: Option<f64>, same_len: bool,
+    tree: &types::TreeState, list: Option<usize>, tx: &Tx, reduced_motion: bool, anchor_offset: Option<f64>, same_len: bool,
 ) -> bool {
     let slides = !tx.commit.snaps() && !tx.commit.lands() && !tx.relayout && !reduced_motion;
     anchor_offset.is_some() && same_len
-        && (slides || list.is_some_and(|li| nodes.iter().any(|n| n.vis.offset != [0.0; 2] && n.parent() == Some(li))))
+        && (slides || list.is_some_and(|li| tree.children(li).any(|c| tree.is_present(c) && tree.node(c).vis.offset != [0.0; 2])))
 }
 
 impl Measurement<'_> {
     /// The last commit's node at `path`.
     #[doc(hidden)] pub fn committed_node(&self, path: &str) -> Option<usize> {
         // The index can describe a retried pass's nodes rather than the last commit's: check.
-        let id = *self.path_ids.get(path)?;
-        let at = self.node_index.get(&id).copied().filter(|&i| self.nodes.get(i).is_some_and(|n| n.id == id));
-        at.or_else(|| self.nodes.iter().position(|n| n.path == path))
+        let id = *self.tree.path_ids.get(path)?;
+        let at = self.tree.node_index.get(&id).copied().filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == id));
+        at.or_else(|| self.tree.find_slot(|n| n.path == path))
     }
 
     #[cold]
@@ -119,7 +119,7 @@ impl Measurement<'_> {
             return (None, None, 0);
         }
         let skip_anchor_on_reorder = skip_anchor_on_reorder(
-            self.nodes, input.list, input.tx, self.reduced_motion, input.anchor_offset,
+            &self.tree, input.list, input.tx, self.reduced_motion, input.anchor_offset,
             input.rows.count == v.keys.len(),
         );
         if let Some(undo) = self.splice_undo.as_mut() { undo.promote_full(path, v); }
@@ -151,7 +151,7 @@ impl Measurement<'_> {
         }
         let (has_scroll, scroll_ctx) = scroll.resolve_for_window(path, horizontal, self.viewport, &mut self.key_diagnostics.warnings);
         let ScrollCtx { path: scroll_path, sticky, bound_w: scroll_bound_w, bound: scroll_bound, nested, no_anchor: scroll_no_anchor, anchor_off_top: scroll_anchor_off_top, enclosing_growth, .. } = scroll_ctx;
-        let old_scroll = self.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
+        let old_scroll = self.tree.path_ids.get(scroll_path).and_then(|id| self.scrolls.get(id));
         let kept = self.scroll_requests.keeps().any(|k| k.viewport == scroll_path);
         let pinned = !horizontal
             && sticky && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())));
@@ -175,18 +175,18 @@ impl Measurement<'_> {
             self.viewport.1
         };
         let prev_scroll = has_scroll.then(|| self.committed_node(scroll_path)).flatten();
-        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.nodes[i].hidden());
+        let prev_scroll_hidden = prev_scroll.is_some_and(|i| self.tree.node(i).hidden());
         let extent = match prev_scroll {
-            Some(i) if !self.nodes[i].hidden() => {
+            Some(i) if !self.tree.node(i).hidden() => {
                 let g = self.prev_geom(self.layout);
                 let (old, root_old) = if horizontal {
-                    (g.w(&self.nodes[i]), g.w(&self.nodes[0]))
+                    (g.w(self.tree.node(i)), self.tree.root_slot().map(|r| g.w(self.tree.node(r))))
                 } else {
-                    (g.h(&self.nodes[i]), g.h(&self.nodes[0]))
+                    (g.h(self.tree.node(i)), self.tree.root_slot().map(|r| g.h(self.tree.node(r))))
                 };
                 // A viewport filling the old window follows its new bound on resize. Picking
                 // rows for the old extent first can require running the entire view twice.
-                if tx.relayout && old == root_old { first } else { old }
+                if tx.relayout && root_old == Some(old) { first } else { old }
             }
             _ => first,
         };
@@ -226,7 +226,7 @@ impl Measurement<'_> {
             v.scroll_path.clear();
             v.scroll_path.push_str(scroll_path);
         }
-        // A retry keeps the viewport the last pass measured; `self.nodes` is the last commit's.
+        // A retry keeps the viewport the last pass measured; `self.tree` is the last commit's.
         // While hidden, preserve the last measured non-zero viewport instead of clamping to `0`.
         if self.pass.trusts_estimates() && !(prev_scroll_hidden && v.viewport > 0.0) {
             v.viewport = restored_viewport.unwrap_or(extent);
@@ -289,7 +289,7 @@ impl Measurement<'_> {
         let prior_list_extent = v.extent();
         let (mut offset, mut pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals,
+            &self.tree, self.tree.prev_geom(self.layout), self.motion, self.virtuals,
             raw_scroll_offset, held, tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let top_known = list.is_some() || !self.pass.trusts_estimates();
@@ -464,8 +464,8 @@ impl Measurement<'_> {
         }
         v.set_estimate(estimate);
         let committed_cross = list.map(|li| {
-            let g = types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins);
-            if horizontal { g.h(&self.nodes[li]) } else { g.w(&self.nodes[li]) }
+            let g = self.tree.prev_geom(self.layout);
+            if horizontal { g.h(self.tree.node(li)) } else { g.w(self.tree.node(li)) }
         });
         let heights_key = keeps::known_heights_key(park_env, el.cold.virtual_row_heights_version, whole_rows, horizontal, el_bound_w, scroll_bound_w, scroll_bound, committed_cross);
         let allow_skip = !restored && (self.state_unchanged || !self.pass.trusts_estimates());
@@ -505,7 +505,7 @@ impl Measurement<'_> {
         };
         let (post_offset, post_pinned) = virtual_list::enclosing_growth::locate_prelayout(
             enclosing_growth, path, list, prev_scroll, prior_list_extent, self.pass.trusts_estimates(),
-            self.nodes, types::NodeGeom::prev(self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins), self.path_ids, self.node_index, self.motion, self.virtuals,
+            &self.tree, self.tree.prev_geom(self.layout), self.motion, self.virtuals,
             raw_scroll_offset, held, tx, self.commits == 0, self.reduced_motion, self.viewport,
         );
         let mut v = self.virtuals.get_mut(path).expect("inserted above");
@@ -531,7 +531,7 @@ impl Measurement<'_> {
         if !rescaled {
             let delta = if held || anchor_owned { 0.0 } else { v.anchor_delta() };
             offset = (offset + delta).max(0.0);
-            if !held && !anchor_owned && let Some(&scroll_id) = self.path_ids.get(scroll_path) {
+            if !held && !anchor_owned && let Some(&scroll_id) = self.tree.path_ids.get(scroll_path) {
                 let before = self.scrolls.get(&scroll_id).map_or(0.0, |st| st.offset);
                 scroll_offset::shift_scroll_anchor(self.scrolls, self.touch_scroll, scroll_id, horizontal, delta, scroll_ctx.overscroll(horizontal));
                 if !horizontal && let Some(st) = self.scrolls.get(&scroll_id) {
@@ -576,8 +576,8 @@ impl Measurement<'_> {
         } else {
             v.select_with(offset, pinned, budget, self.committing);
             if !force_all && !tx.commit.lands() && !self.reduced_motion {
-                virtual_list::window::extend_for_active_growth(
-                    v, list, self.nodes, self.node_index, self.motion, offset, pinned,
+                virtual_list::window::extend_for_active_growth_tree(
+                    v, list, &self.tree, &self.tree.node_index, self.motion, offset, pinned,
                 );
             }
         }

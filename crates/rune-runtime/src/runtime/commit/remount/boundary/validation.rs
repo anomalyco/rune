@@ -1,6 +1,5 @@
 //! Validate that the scrollport, its ancestor spine, and the remounted subtree can be solved in isolation.
 
-
 use crate::el::Pin;
 
 use super::*;
@@ -129,63 +128,52 @@ fn is_close_positive_length(d: Dimension, actual: f32) -> bool {
         && (raw.value() - actual).abs() <= 1e-3
 }
 
-/// Returns `true` if `parent_idx` has any visible in-flow direct child strictly before `child_idx`.
+/// Returns `true` if `parent_idx` has any visible in-flow direct present child strictly before
+/// `child_idx` in `SlotTopo` sibling order.
 #[doc(hidden)] pub fn has_preceding_in_flow_sibling(
     taffy: &LayoutEngine,
-    nodes: &[Node],
+    tree: &types::TreeState,
     parent_idx: usize,
     child_idx: usize,
 ) -> bool {
-    let mut c = parent_idx + 1;
-    while c < child_idx {
-        if nodes[c].parent() == Some(parent_idx) {
-            let st = taffy.style(nodes[c].taffy);
-            if !nodes[c].hidden()
-                && !st.position().is_out_of_flow()
-                && st.display() != Display::None
-            {
-                return true;
-            }
-            let mut next = c + 1;
-            while next < child_idx && nodes[next].parent().is_some_and(|p| p >= c) {
-                next += 1;
-            }
-            c = next;
-        } else {
-            c += 1;
+    for c in tree.children(parent_idx) {
+        if c == child_idx {
+            break;
+        }
+        if !tree.is_present(c) {
+            continue;
+        }
+        let n = tree.node(c);
+        let st = taffy.style(n.taffy);
+        if !n.hidden()
+            && !st.position().is_out_of_flow()
+            && st.display() != Display::None
+        {
+            return true;
         }
     }
     false
 }
 
-/// Returns `Ok(true)` if any direct child of `parent_idx` opts into `Baseline` self-alignment,
-/// or `Err(BoundaryStyle)` if a direct child's mounted style is unavailable.
+/// Returns `Ok(true)` if any direct present child of `parent_idx` opts into `Baseline`
+/// self-alignment, or `Err(BoundaryStyle)` if a direct child's mounted style is unavailable.
 fn has_baseline_child(
     taffy: &LayoutEngine,
-    nodes: &[Node],
+    tree: &types::TreeState,
     parent_idx: usize,
 ) -> Result<bool, RemountBoundaryBlocker> {
-    let mut c = parent_idx + 1;
-    while c < nodes.len() && nodes[c].parent().is_some_and(|p| p >= parent_idx) {
-        if nodes[c].parent() == Some(parent_idx) {
-            let Some(cst) = taffy.mounted_style(nodes[c].id.0, nodes[c].taffy) else {
-                return Err(RemountBoundaryBlocker::BoundaryStyle);
-            };
-            if cst
-                .align_self()
+    for c in tree.children(parent_idx).filter(|&c| tree.is_present(c)) {
+        let n = tree.node(c);
+        let Some(cst) = taffy.mounted_style(n.id.0, n.taffy) else {
+            return Err(RemountBoundaryBlocker::BoundaryStyle);
+        };
+        if cst
+            .align_self()
+            .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
+            || GridItemStyle::justify_self(cst)
                 .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-                || GridItemStyle::justify_self(cst)
-                    .is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
-            {
-                return Ok(true);
-            }
-            let mut next = c + 1;
-            while next < nodes.len() && nodes[next].parent().is_some_and(|p| p >= c) {
-                next += 1;
-            }
-            c = next;
-        } else {
-            c += 1;
+        {
+            return Ok(true);
         }
     }
     Ok(false)
@@ -319,10 +307,16 @@ fn child_definite_in_flex_parent(
 
 #[doc(hidden)] pub fn validate_boundary_style_and_spine(
     taffy: &LayoutEngine,
-    nodes: &[Node],
-    old_scroll_idx: usize,
+    tree: &types::TreeState,
+    scroll_idx: usize,
 ) -> Result<(), RemountBoundaryBlocker> {
-    let scroll_node = &nodes[old_scroll_idx];
+    let Some(root_slot) = tree.root_slot().filter(|&r| tree.is_present(r)) else {
+        return Err(RemountBoundaryBlocker::BoundaryStyle);
+    };
+    if !tree.is_present(scroll_idx) {
+        return Err(RemountBoundaryBlocker::BoundaryStyle);
+    }
+    let scroll_node = tree.node(scroll_idx);
     let Some(st) = taffy.mounted_style(scroll_node.id.0, scroll_node.taffy) else {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     };
@@ -371,22 +365,24 @@ fn child_definite_in_flex_parent(
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     }
 
-    let Some(parent_idx) = scroll_node.parent().filter(|&p| p < old_scroll_idx) else {
+    let Some(parent_idx) = scroll_node.parent().filter(|&p| p != scroll_idx && tree.is_present(p)) else {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     };
     let propagates_baseline = matches!(st.position(), Position::Relative | Position::Static)
         && !st.contain().contains(Contain::LAYOUT);
     let mut baseline_live = propagates_baseline;
 
-    let mut prev = old_scroll_idx;
+    let limit = tree.slot_cap();
+    let mut steps = 0usize;
+    let mut prev = scroll_idx;
     let mut cur = Some(parent_idx);
     while let Some(p) = cur {
-        if p >= prev {
+        steps += 1;
+        if steps > limit || p == prev || !tree.is_present(p) {
             return Err(RemountBoundaryBlocker::BoundaryStyle);
         }
-        let pn = &nodes[p];
-        if pn.is_moved_stub()
-            || pn.hidden()
+        let pn = tree.node(p);
+        if pn.hidden()
             || pn.inert()
             || pn.collapsing()
             || pn.virtual_list()
@@ -423,7 +419,7 @@ fn child_definite_in_flex_parent(
             pst.max_size().width,
             pst.max_size().height,
         ];
-        let bounds_ok = if p == 0 {
+        let bounds_ok = if p == root_slot {
             bounds.into_iter().all(is_auto_or_fixed_lpa)
         } else {
             bounds.into_iter().all(is_auto_or_definite_lpa)
@@ -446,13 +442,13 @@ fn child_definite_in_flex_parent(
                 pst.flex_direction(),
                 FlexDirection::Row | FlexDirection::RowReverse
             )
-            && has_baseline_child(taffy, nodes, p)?
+            && has_baseline_child(taffy, tree, p)?
         {
             return Err(RemountBoundaryBlocker::BoundaryStyle);
         }
         if baseline_live {
             if pst.contain().contains(Contain::LAYOUT)
-                || has_preceding_in_flow_sibling(taffy, nodes, p, prev)
+                || has_preceding_in_flow_sibling(taffy, tree, p, prev)
             {
                 baseline_live = false;
             } else if pst.flex_wrap() != FlexWrap::NoWrap
@@ -465,20 +461,21 @@ fn child_definite_in_flex_parent(
             }
         }
         let pbl = taffy.box_layout(pn.taffy);
-        if p == 0 {
+        if p == root_slot {
             if !is_close_positive_length(pst.size().width, pbl.w)
                 || !is_close_positive_length(pst.size().height, pbl.h)
             {
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             }
         } else {
-            let Some(gp_idx) = pn.parent().filter(|&gp| gp < p) else {
+            let Some(gp_idx) = pn.parent().filter(|&gp| gp != p && tree.is_present(gp)) else {
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             };
-            let Some(gp_st) = taffy.mounted_style(nodes[gp_idx].id.0, nodes[gp_idx].taffy) else {
+            let gp = tree.node(gp_idx);
+            let Some(gp_st) = taffy.mounted_style(gp.id.0, gp.taffy) else {
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             };
-            let gp_bl = taffy.box_layout(nodes[gp_idx].taffy);
+            let gp_bl = taffy.box_layout(gp.taffy);
             if !child_definite_in_flex_parent(pst, pbl, gp_st, gp_bl) {
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             }
@@ -486,14 +483,15 @@ fn child_definite_in_flex_parent(
         prev = p;
         cur = pn.parent();
     }
-    if prev != 0 {
+    if prev != root_slot {
         return Err(RemountBoundaryBlocker::BoundaryStyle);
     }
 
+    let parent_node = tree.node(parent_idx);
     let parent_st = taffy
-        .mounted_style(nodes[parent_idx].id.0, nodes[parent_idx].taffy)
+        .mounted_style(parent_node.id.0, parent_node.taffy)
         .ok_or(RemountBoundaryBlocker::BoundaryStyle)?;
-    let parent_bl = taffy.box_layout(nodes[parent_idx].taffy);
+    let parent_bl = taffy.box_layout(parent_node.taffy);
     let scroll_pct_basis = match st.position() {
         Position::Relative | Position::Static => inner_content_size(parent_bl),
         Position::Absolute => {
@@ -531,7 +529,7 @@ fn child_definite_in_flex_parent(
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             }
             if parent_st.flex_direction() == FlexDirection::Column
-                && has_baseline_child(taffy, nodes, parent_idx)?
+                && has_baseline_child(taffy, tree, parent_idx)?
             {
                 return Err(RemountBoundaryBlocker::BoundaryStyle);
             }
@@ -568,14 +566,15 @@ fn child_definite_in_flex_parent(
 /// border-box width across the remount).
 #[inline]
 #[doc(hidden)] pub fn grid_width_invariant_for_boundary(
-    nodes: &[Node],
+    tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     v: &crate::el::virtual_list::VirtualList,
     old_list_idx: usize,
 ) -> bool {
-    let Some(list_node) = nodes.get(old_list_idx) else {
+    if !tree.is_present(old_list_idx) {
         return false;
-    };
+    }
+    let list_node = tree.node(old_list_idx);
     let lw = geom.w(list_node);
     !list_node.hidden()
         && lw.is_finite()
@@ -590,8 +589,8 @@ fn child_definite_in_flex_parent(
 #[inline]
 #[doc(hidden)] pub fn validate_interior_node(
     taffy: &LayoutEngine,
-    nodes: &[Node],
-    new_scroll_idx: usize,
+    tree: &types::TreeState,
+    scroll_idx: usize,
     n: &Node,
 ) -> Result<(), RemountBoundaryBlocker> {
     if n.scroll.is_some()
@@ -632,24 +631,28 @@ fn child_definite_in_flex_parent(
             return Err(RemountBoundaryBlocker::InteriorHazard);
         }
         Position::Absolute => {
-            // `admit_pre_emit` already proves `nodes[new_scroll_idx].clips_both_axes()` and
+            // `admit_pre_emit` already proves `tree.node(scroll_idx).clips_both_axes()` and
             // `try_solve_remount_boundary` solves the full subtree under `scroll_taffy`, so any
-            // positioned containing block `p >= new_scroll_idx` stays contained inside the
-            // remounted boundary without requiring an inner wrapper to also clip both axes.
+            // positioned containing block on the ancestor chain up to and including `scroll_idx`
+            // stays contained inside the remounted boundary.
             let mut cur = n.parent();
             let mut contained = false;
+            let mut steps = 0usize;
+            let limit = tree.slot_cap();
             while let Some(p) = cur {
-                if p < new_scroll_idx {
+                steps += 1;
+                if steps > limit || !tree.is_present(p) {
                     break;
                 }
-                if taffy.style(nodes[p].taffy).position().is_positioned() {
+                let pn = tree.node(p);
+                if taffy.style(pn.taffy).position().is_positioned() {
                     contained = true;
                     break;
                 }
-                if p == new_scroll_idx {
+                if p == scroll_idx {
                     break;
                 }
-                cur = nodes[p].parent();
+                cur = pn.parent();
             }
             if !contained {
                 return Err(RemountBoundaryBlocker::InteriorHazard);
@@ -665,47 +668,41 @@ fn child_definite_in_flex_parent(
 
 #[doc(hidden)] pub fn validate_interior_subtree(
     taffy: &LayoutEngine,
-    nodes: &[Node],
-    new_scroll_idx: usize,
-    new_scroll_end: usize,
-    new_plan_indices: &[usize],
-    reused: &[memo_reuse::ReusedSpan],
-    clean_prev_range: Option<(usize, usize)>,
+    tree: &types::TreeState,
+    delta: &types::CommitDelta,
+    scroll_idx: usize,
+    plan_indices: &[usize],
+    clean_prev_scroll: bool,
 ) -> Result<usize, RemountBoundaryBlocker> {
-    if new_plan_indices.is_empty() {
+    if plan_indices.is_empty() {
         return Err(RemountBoundaryBlocker::MultiOrItems);
     }
-    for &idx in new_plan_indices {
-        if idx <= new_scroll_idx || idx >= new_scroll_end {
+    for &idx in plan_indices {
+        if idx == scroll_idx || !tree.contains_descendant(scroll_idx, idx) {
             return Err(RemountBoundaryBlocker::Scrollport);
         }
     }
     let mut visited = 0usize;
-    let mut span_idx = 0usize;
-    let mut idx = new_scroll_idx + 1;
-    while idx < new_scroll_end {
-        if let Some((prev_scroll_idx, prev_scroll_end)) = clean_prev_range {
-            while span_idx < reused.len()
-                && reused[span_idx].new_start + reused[span_idx].len <= idx
+    if clean_prev_scroll {
+        for &idx in delta
+            .inserted
+            .iter()
+            .chain(&delta.updated)
+            .chain(&delta.unparked)
+        {
+            if idx != scroll_idx
+                && tree.is_present(idx)
+                && tree.contains_descendant(scroll_idx, idx)
             {
-                span_idx += 1;
-            }
-            if let Some(span) = reused.get(span_idx)
-                && span.new_start == idx
-                && span.same_path
-                && span.len > 0
-                && span.new_start + span.len <= new_scroll_end
-                && span.old_start > prev_scroll_idx
-                && span.old_start + span.len <= prev_scroll_end
-            {
-                idx = span.new_start + span.len;
-                span_idx += 1;
-                continue;
+                visited += 1;
+                validate_interior_node(taffy, tree, scroll_idx, tree.node(idx))?;
             }
         }
+        return Ok(visited);
+    }
+    for idx in tree.walk_present_from(scroll_idx).skip(1) {
         visited += 1;
-        validate_interior_node(taffy, nodes, new_scroll_idx, &nodes[idx])?;
-        idx += 1;
+        validate_interior_node(taffy, tree, scroll_idx, tree.node(idx))?;
     }
     Ok(visited)
 }

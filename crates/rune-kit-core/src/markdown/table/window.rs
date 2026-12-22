@@ -475,7 +475,7 @@ impl WindowedTable {
         let block_idx = r.current_top_block.get();
         let slot_key = (rune::current_runtime_id() != 0).then(|| {
             let mut h = memo::PairHasher::new();
-            (r.doc_id.or(r.fence_doc), block_idx, top_level).hash(&mut h);
+            (r.doc_id.or(r.fence_doc), block_idx, top_level, r.active_table_filter_hash()).hash(&mut h);
             h.finish128()
         });
         let table = sync_mirrored_table(slot_key, t, pre_block, pre, row_maps, r.streaming);
@@ -711,7 +711,7 @@ impl Renderer<'_> {
         let table_block_idx = self.current_top_block.get();
         let (math_scope, math_ver) = WindowMathScope::capture(table_has_math(t, pre_block));
         let snap = Rc::new(WindowedTable::new(self, t, pre_block, pre, row_maps, geom, top_level, card, math_scope));
-        let prefix_ver = (self.doc_id, table_block_idx, card, snap.table.prefix_epoch, math_ver);
+        let prefix_ver = (self.doc_id, table_block_idx, card, self.active_table_filter_hash(), snap.table.prefix_epoch, math_ver);
         let geom_est_ver = snap.estimates_version();
         let build_snap = Rc::clone(&snap);
         let est_snap = Rc::clone(&snap);

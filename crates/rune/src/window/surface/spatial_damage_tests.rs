@@ -149,8 +149,7 @@ fn set_scroll_y<S: 'static>(rt: &mut Runtime<S>, key: &str, y: f64) {
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll node {key:?}"))
         .id;

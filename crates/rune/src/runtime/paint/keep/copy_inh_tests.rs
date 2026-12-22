@@ -312,7 +312,7 @@ fn fold_child_into_matches_fold_into_parent_bit_for_bit() {
     }
     let mut rt = Runtime::new((), view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let nodes = &rt.core().tree.nodes;
+    let nodes = rt.core().tree.slots_slice();
     let vp = nodes.iter().position(|n| n.key.as_deref() == Some("vp")).unwrap();
     let cs = [
         nodes.iter().position(|n| n.key.as_deref() == Some("c0")).unwrap(),

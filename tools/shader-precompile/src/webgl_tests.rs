@@ -197,7 +197,7 @@ fn fs() -> @location(0) vec4<f32> {
 fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
     let root = repo_root();
     let nested = "let/* outer /* inner */ outer */x: f32 = 1.0; // trailing\n\n   let   y = x;\n";
-    assert_eq!(minify_wgsl(nested), "let x: f32 = 1.0;\nlet y = x;");
+    assert_eq!(minify_wgsl(nested), "let x:f32=1.0;let y=x;");
 
     let clip_raw = read_lf(&root, "crates/rune-render-core/src/shaders/clip.wgsl");
     let shader_raw = read_lf(&root, "crates/rune-render-core/src/shaders/shader.wgsl");
@@ -236,9 +236,9 @@ fn minified_wgsl_preserves_anchors_shrinks_sources_and_validates_for_webgl2() {
     assert_eq!(shader.matches(&glyph_anchor).count(), 1);
     let classic = format!("{clip}\n{shader}");
     let windfoil = format!("{clip}\n{}\n{outline}", shader.replacen(&glyph_anchor, &outline_branch, 1));
-    assert_eq!(windfoil.matches("const PINNED_KIND: f32 = -1.0;").count(), 1);
-    assert_eq!(windfoil.matches("@fragment\nfn fs(i: Out) -> @location(0) vec4<f32> {").count(), 1);
-    assert_eq!(windfoil.matches("const OUTLINE_SUBPIXEL: bool = false;").count(), 1);
+    assert_eq!(windfoil.matches("const PINNED_KIND:f32=-1.0;").count(), 1);
+    assert_eq!(windfoil.matches("@fragment fn fs(i:Out)->@location(0)vec4<f32>{").count(), 1);
+    assert_eq!(windfoil.matches("const OUTLINE_SUBPIXEL:bool=false;").count(), 1);
 
     for (label, src, c) in [
         ("minified classic", classic, vec![]),

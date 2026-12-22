@@ -70,8 +70,7 @@ fn make_runtime() -> Runtime<State> {
 
 fn field_path(rt: &Runtime<State>) -> String {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("field"))
         .expect("field node")
         .path

@@ -168,22 +168,22 @@ impl View {
         if !st.wraps() {
             gutter = gutter.sticky_left(0.0);
         }
+        let mut inner = row()
+            .w_full()
+            .min_h(l.line_h())
+            .items_start()
+            .fill(fill)
+            .hover(l.hover)
+            .hover_group()
+            .role("listitem")
+            .focus_selected(selected);
+        if self.a11y_line_labels {
+            inner = inner.label(self.cell_label(&c));
+        }
         let mut line = l.apply_hover_motion(
-            row()
-                .w_full()
-                .min_h(l.line_h())
-                .items_start()
-                .fill(fill)
-                .hover(l.hover)
-                .hover_group()
-                .role("listitem")
-                .focus_selected(selected)
-                .label(self.cell_label(&c))
+            inner
                 .child(gutter)
-                .child(
-                    self.code_or_field(st, f, &c, copy, hover_side, st.keys[i].format_buf().as_str(), hl, fill)
-                        .key("code"),
-                ),
+                .child(self.code_or_field(st, f, &c, copy, hover_side, st.keys[i], hl, fill).key("code")),
         );
         if is_cursor {
             line = line.outline(1.0, -1.0, l.focus);
@@ -226,17 +226,17 @@ impl View {
                 cell.text = st.side_line(f, side, line).unwrap_or(c.text);
             }
             let copy = st.copy_side() == side;
-            let number = n.unwrap_or_else(|| cell.source().1);
             h = l.apply_hover_motion(h.fill(fill).hover(l.hover).hover_group())
                 .role("listitem")
-                .focus_selected(selected)
-                .label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }))
+                .focus_selected(selected);
+            if self.a11y_line_labels {
+                let number = n.unwrap_or_else(|| cell.source().1);
+                h = h.label(self.label(DiffLabel::Line { kind: cell.kind, number, text: cell.text }));
+            }
+            h = h
                 .child(self.bar(kind, side_marked))
                 .child(self.number(st, i, f, n, side, kind, lit, is_cursor, digits).key("n"))
-                .child(
-                    self.code_or_field(st, f, &cell, copy, side, st.keys[i].format_buf().as_str(), side_hl, fill)
-                        .key("code"),
-                );
+                .child(self.code_or_field(st, f, &cell, copy, side, st.keys[i], side_hl, fill).key("code"));
             if let Some(at) = n.map(|n| LineRef::new(side, n)).filter(|&at| self.bind.can_comment(f, at)) {
                 h = h.child(self.plus(f, at, is_cursor).absolute(BAR + l.number_w(digits) - 10.0, l.plus_y()));
             }
@@ -303,10 +303,10 @@ impl View {
             .radius(4.0)
             .fill(l.accent)
             .cursor(Cursor::Pointer)
-            .role("button")
-            .label(self.label(DiffLabel::CommentLine))
             .child(icon(&PLUS, l.glyph(12.0)).color(l.on_accent));
-        if !visible {
+        if visible {
+            button = button.role("button").label(self.label(DiffLabel::CommentLine));
+        } else {
             button = button.group_opacity(0.0, 1.0).a11y_hidden();
         }
         self.bind.bind_plus(button, f, at)
@@ -321,7 +321,7 @@ impl View {
         c: &Cell<'_>,
         copy: bool,
         side: Side,
-        row_key: &str,
+        row_key: CompactDiffKey,
         highlights: Vec<TextHighlight>,
         row_fill: Color,
     ) -> El {
@@ -332,7 +332,7 @@ impl View {
             _ => c.source(),
         };
         let (line_ink, shown, spans, highlights, pads) = code_spans(l, st, f, c, src, n, highlights, row_fill);
-        let first_a11y = (c.kind != LineKind::Context).then(|| {
+        let first_a11y = (self.a11y_line_labels && c.kind != LineKind::Context).then(|| {
             let start = (0..shown.len()).find(|&b| shown.is_char_boundary(b) && !pads.iter().any(|r| r.contains(&b)))?;
             let ch = shown[start..].chars().next()?;
             Some((start..start + ch.len_utf8(), ch))
@@ -362,11 +362,7 @@ impl View {
         if self.touch_select_code {
             box_el = self.bind.bind_code_tap(box_el, f, LineRef::new(src, n));
         }
-        let mut hover_key = String::with_capacity(row_key.len() + 2);
-        hover_key.push_str(row_key);
-        hover_key.push('.');
-        hover_key.push((b'0' + side as u8) as char);
-        let mut code = self.bind.bind_code_hover(box_el.child(t), side, hover_key);
+        let mut code = self.bind.bind_code_hover(box_el.child(t), side, row_key);
         if c.no_newline {
             let mut eof = text(self.label(DiffLabel::NoNewlineAtEndOfFile)).font(l.small).color(l.muted).opacity(0.6).key("eof").pb(2.0);
             if split_unwrapped {

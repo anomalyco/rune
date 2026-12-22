@@ -158,7 +158,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
     fn keep_replay_clean(&mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]), pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize, tree_order: bool) -> Option<usize> {
         let k = self.paint.keep.or_init();
         let (o, len) = (k.old[i] as usize, k.subtree_len[i] as usize);
-        let dense = k.subtrees_dense_preorder(len);
+        let dense = k.subtrees_dense_preorder(i, o, len);
         let end = i + len;
         let r = k.prev[o];
         if !r.keep() || r.subtree_len as usize != len || r.capture_slot() != 0 || (!dense && k.has_prev_dot_cycle_in_subtree(o)) || (k.swapped_from_bank && (self.paint.spatial.has_open() || self.paint.spatial.prev_had_spatial)) {
@@ -198,7 +198,6 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
             }
             None
         } else {
-            if !dense { return None; }
             match cold::plan_shifted_replay(self, (i, o), pinh, pinh_clips, pcold, (inh, inh_base)) {
                 Ok(p) => Some(p),
                 Err(r) => { if let Some(r) = r { self.paint.keep.or_insert().bump_pass_miss_reason(r); } return None; }
@@ -220,7 +219,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
                 shift::copy_shifted_or_siblings(self, i, o, end, plan, pinh, pcold_buf, glyph_count, tree_order)
             }
         };
-        if dense { let k = self.paint.keep.or_insert(); k.hi = k.hi.max(copied_end); }
+        if dense && plan.is_none() { let k = self.paint.keep.or_insert(); k.hi = k.hi.max(copied_end); }
         Some(copied_end - i)
     }
 
@@ -412,7 +411,7 @@ impl PaintKeepCopyCoreExt for RuntimeCore {
         let len = end - i;
         let (r, bases) = self.begin_kept_copy(o);
         shift::copy_kept_visible(self, r, bases, glyph_count, None);
-        let dense = self.paint.keep.or_init().subtrees_dense_preorder(len);
+        let dense = self.paint.keep.or_init().subtrees_dense_preorder(i, o, len);
         let k = if dense {
             {
                 let state::PaintState { drawn, drawn_scale, seen, spatial, keep, .. } = &mut self.paint;

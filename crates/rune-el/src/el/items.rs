@@ -106,7 +106,7 @@ impl El {
     ///     .live_offset(&cam)
     ///     .virtual_items(items);
     /// ```
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn virtual_items(mut self, source: Rc<dyn VirtualItems>) -> Self {
         crate::el::used::mark_virtual();
         assert!(

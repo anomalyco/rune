@@ -233,8 +233,7 @@ fn dot_cycle_geometry_quantization_scale_nonsquare_painter_order_culling_and_ele
         let gone_id = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("gone"))
             .expect("gone tree node")
             .id;

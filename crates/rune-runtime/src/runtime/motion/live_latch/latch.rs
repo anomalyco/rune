@@ -83,14 +83,18 @@ impl timer_wake::FrameState {
         let (mut active, mut mutated) = (false, false);
         let (mut only_direct_fills, mut only_quiet_tracks) = (true, true);
         let (mut text_changed, mut paint_text_changed, mut inline_placed) = (false, false, false);
-        let present_len = tree.present_count();
+        if !tree.topo_is_synced() {
+            tree.sync_topo();
+        }
         let types::TreeLayoutMut {
-            nodes, tables, local_overrides, root_origins, exiting_boxes, hidden_boxes, ..
+            nodes, topo, alive, tables, local_overrides, root_origins, exiting_boxes, hidden_boxes,
         } = tree.split_layout_mut();
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
-            if i >= nodes.len() { continue; }
-            let is_present = i < present_len;
+            if i >= nodes.len() || !alive.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0) {
+                continue;
+            }
+            let is_present = !nodes[i].geom_flags.is_exiting();
             let (live_dirty, wants_reflow) = {
                 let node = &nodes[i];
                 let seen = node.cold.get().and_then(|c| c.rare.get()).and_then(|r| r.live_text_seen);
@@ -114,7 +118,7 @@ impl timer_wake::FrameState {
                 }
             } else if live_dirty {
                 let (can_reflow, is_fixed_box) = if wants_reflow {
-                    cold::check_live_reflow(taffy, &nodes[..present_len], i, scene, exiting_any)
+                    cold::check_live_reflow(taffy, nodes, alive, i, scene, exiting_any)
                 } else {
                     (false, false)
                 };
@@ -188,9 +192,12 @@ impl timer_wake::FrameState {
                 if node_text_changed && has_inline_boxes && !deferred_reflow
                     && taffy.mounted_node_index(nodes[i].id.0) == Some(i)
                 {
+                    if root_origins.len() < nodes.len() {
+                        root_origins.resize(nodes.len(), [0.0; 2]);
+                    }
                     place_inline_children(
-                        taffy, text, &mut nodes[..present_len], tables, local_overrides,
-                        &mut root_origins[..present_len], (scene, i, scale),
+                        taffy, text, nodes, topo, tables, local_overrides,
+                        root_origins, (scene, i, scale),
                     );
                     inline_placed = true;
                 }
@@ -345,11 +352,12 @@ fn lay_out_text_in_place(text: &mut TextSystem, node: &mut Node, tables: &types:
 
 #[cold] #[inline(never)]
 fn place_inline_children(
-    taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], tables: &types::NodeTables,
-    overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]], ctx: (&mut Scene, usize, f32),
+    taffy: &mut LayoutEngine, text: &mut TextSystem, nodes: &mut [Node], topo: &[types::SlotTopo],
+    tables: &types::NodeTables, overrides: &mut HashMap<NodeId, MRect>, origins: &mut [[f32; 2]],
+    ctx: (&mut Scene, usize, f32),
 ) {
     crate::runtime::commit::inline::place_inline_children_live(
-        taffy, text, nodes, tables, overrides, origins, ctx.0, ctx.1, ctx.2,
+        taffy, text, nodes, topo, tables, overrides, origins, ctx.0, ctx.1, ctx.2,
     );
     taffy.clear_box_written();
 }

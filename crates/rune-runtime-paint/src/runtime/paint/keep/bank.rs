@@ -649,7 +649,7 @@ impl ParkedPaintFrame {
         swap(&mut self.prev_default_ring, &mut k.prev_default_ring);
         swap(&mut self.prev_link_nodes, &mut k.prev_link_nodes);
 
-        swap(&mut self.prev, &mut k.prev); swap(&mut self.prev_topo, &mut k.prev_topo); swap(&mut self.prev_root_slot, &mut k.prev_root_slot); swap(&mut self.prev_dense_preorder, &mut k.prev_dense_preorder);
+        swap(&mut self.prev, &mut k.prev); swap(&mut self.prev_topo, &mut k.prev_topo); swap(&mut self.prev_root_slot, &mut k.prev_root_slot); swap(&mut self.prev_dense_preorder, &mut k.prev_dense_preorder); k.prev_dense_sub.clear();
         swap(&mut self.prev_rec_extras, &mut k.prev_rec_extras);
         swap(&mut self.prev_shift, &mut k.prev_shift);
         swap(&mut self.prev_shift_origins, &mut k.prev_shift_origins);

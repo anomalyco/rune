@@ -50,8 +50,32 @@ const MIN_HOLE: f32 = 96.0;
 
 /// Pushes the border-only `inst` (its fill clear): nothing draws past its ring.
 #[doc(hidden)] pub fn push_ring(out: &mut Vec<Instance>, inst: Instance) {
-    let e = inst.radii.map(corner_extent).into_iter().fold(0.0, f32::max) + inst.params[0] + inst.params[2].max(0.5) + 1.0;
     let [_, _, w, h] = inst.rect;
+    if inst.fill != [0.0; 4]
+        || !inst.rect.into_iter().all(f32::is_finite)
+        || !inst.radii.into_iter().all(f32::is_finite)
+        || !inst.params[0].is_finite()
+        || !inst.params[2].is_finite()
+        || w <= 0.0
+        || h <= 0.0
+    {
+        out.push(inst);
+        return;
+    }
+    let max_r = (w.min(h) * 0.5).max(0.0);
+    let m = inst.params[0].max(0.0) + inst.params[2].max(0.5) + 1.0;
+    // Clamp radii to half the shorter side as `sd_rounded` does. Circular corners only need the
+    // hole's corner inside the inner arc of radius `r - m` (where `sd_rounded <= -m`), leaving a
+    // `sqrt(2)`-tighter inset; continuous corners keep their full `corner_extent` inset.
+    let e = inst.radii.into_iter().fold(m, |acc, r| {
+        let inset = if r < 0.0 {
+            corner_extent(-(-r).min(max_r)) + m
+        } else {
+            let r = r.min(max_r);
+            m + (r - m).max(0.0) * (1.0 - core::f32::consts::FRAC_1_SQRT_2)
+        };
+        acc.max(inset)
+    });
     push(out, inst, [e, e, w - e, h - e], 1.0 + inst.params[2] * 2.0);
 }
 

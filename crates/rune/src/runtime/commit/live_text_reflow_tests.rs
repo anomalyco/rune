@@ -543,17 +543,15 @@ fn live_text_reflow_supports_text_case_and_live_only_and_degrades_on_conflicts()
     );
 }
 
-pub(super) fn probe_reflow_subroot<S: 'static>(rt: &Runtime<S>, reflow_key: &str) -> Option<(usize, usize)> {
+pub(super) fn probe_reflow_subroot<S: 'static>(rt: &Runtime<S>, reflow_key: &str) -> Option<usize> {
     let core = rt.core();
-    let present = core.tree.present_count();
     let id = find_node(rt, reflow_key).id;
     let reflows = [super::LiveTextReflow { id, instant: true, snap_only: false }];
     super::reflow::find_reflow_subroot(
         &core.commit.layout,
-        &core.tree.nodes[..present],
-        &core.tree.node_index,
+        &core.tree,
         core.tree.fresh_input_indices(),
-        core.tree.key_index_for(&core.tree.nodes[..present], core.commit.commit_gen()),
+        core.tree.key_index_at(core.commit.commit_gen()),
         &core.scene,
         &reflows,
     )
@@ -619,7 +617,7 @@ fn unrelated_above_span_y_and_aspect_fit_outside_subroot_keep_subtree_reflow() {
     let slot_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("slot")).unwrap();
     if supports_subtree {
         let subroot = probe_reflow_subroot(&rt, "lbl");
-        assert_eq!(subroot.map(|(s, _)| s), Some(slot_idx), "unrelated external nodes must not abort subtree reflow");
+        assert_eq!(subroot, Some(slot_idx), "unrelated external nodes must not abort subtree reflow");
     }
 
     let commits0 = rt.stats.commits;

@@ -331,14 +331,8 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn a11y_reused_spans(
-        self,
-        prev_nodes_gen: u64,
-    ) -> &'a [crate::runtime::memo_reuse::A11yReusedSpan] {
-        self.core
-            .commit
-            .a11y_reused
-            .spans_for(prev_nodes_gen, self.core.tree.nodes_gen())
+    #[doc(hidden)] pub fn a11y_deltas(self) -> &'a crate::runtime::memo_reuse::A11yDeltaTracker {
+        &self.core.commit.a11y_reused
     }
 
     #[inline(always)]

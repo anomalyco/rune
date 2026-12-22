@@ -660,9 +660,15 @@ impl RuntimeCore {
     ) {
         if !self.tree.has_any_press { return; }
         let matched: rune_core::SmallVec<usize, 8> = match self.tree.fresh_input_indices() {
-            Some(indices) => indices.any_press_nodes.iter().rev().copied().filter(|&i| {
-                self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
-            }).collect(),
+            Some(indices) => {
+                let mut v: rune_core::SmallVec<usize, 8> = indices.any_press_nodes.iter().copied().filter(|&i| {
+                    self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)
+                }).collect();
+                if v.len() > 1 {
+                    v.sort_unstable_by(|&a, &b| crate::runtime::input::focus::cmp_preorder(&self.tree, b, a));
+                }
+                v
+            }
             None => self.tree.walk_nodes_rev().filter_map(|(i, n)| {
                 (n.handlers.get().is_some_and(|h| h.on_any_press.is_some())
                     && self.allowed(i) && !self.subtree_exiting(i) && !self.subtree_unmounted(i)).then_some(i)

@@ -7,7 +7,7 @@ use rune::runtime::ElementInfo;
 use rune::{Cx, El, Env, Key, KeyEvent, Mods, Runtime, col};
 use rune_kit::Kit;
 use rune_kit::diff::{
-    DiffLabel, DiffMode, DiffState, DiffView, FileDiff, FoldRow, LineRange, LineRef, Side, parse,
+    DiffLabel, DiffLine, DiffMode, DiffState, DiffView, FileDiff, FoldRow, LineRange, LineRef, Side, parse,
 };
 
 use crate::support::tick;
@@ -183,8 +183,10 @@ fn diff_labels_cover_every_variant_and_invalidate_memo_on_locale_switch() {
     // A Modified file with zero hunks exercises DiffLabel::NoChanges.
     files.push(FileDiff::from_texts("same.txt", "equal\n", "equal\n"));
 
+    let mut diff = DiffState::new(files);
+    diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
     let app = App {
-        diff: DiffState::new(files),
+        diff,
         fold_row: FoldRow::Summary,
         locale: Locale::French,
         has_comment: true,
@@ -272,8 +274,10 @@ fn diff_labels_cover_every_variant_and_invalidate_memo_on_locale_switch() {
 
 #[test]
 fn partial_and_blank_labels_fall_back_to_english_defaults() {
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.txt", "old\n", "new\n")]);
+    diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
     let app = App {
-        diff: DiffState::new(vec![FileDiff::from_texts("a.txt", "old\n", "new\n")]),
+        diff,
         fold_row: FoldRow::Summary,
         locale: Locale::BlankFallback,
         has_comment: true,

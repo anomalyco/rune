@@ -23,6 +23,7 @@ use crate::runtime::RuntimeCore;
 use crate::time::Instant;
 use crate::window::{Missed, Presented, PresentedSurface};
 
+use super::choreographer::choreographer_wake_after_secs;
 use super::telemetry::{
     AcquireSample, AndroidGpuTelemetry, ImageAcquireTimer, PresentWaitRecord, begin_observed_draw,
     can_record_android_presented, can_time_android_gpu, capture_worker_origin, clear_touch_latency,
@@ -95,6 +96,7 @@ impl AndroidSurface {
                 touch_latency,
                 frame_scope,
                 target,
+                refresh_hz,
                 t0: None,
                 acquire_dur: Duration::ZERO,
                 armed_present_id: None,
@@ -380,6 +382,7 @@ struct PageDraw<'a> {
     touch_latency: &'a mut Option<Box<crate::frame::stage::TouchLatencyTracker>>,
     frame_scope: FrameStageScope,
     target: ChoreographerTarget,
+    refresh_hz: Option<f64>,
     t0: Option<Instant>,
     acquire_dur: Duration,
     armed_present_id: Option<u32>,
@@ -483,7 +486,8 @@ impl FrameHost for PageDraw<'_> {
         let t0 = self.t0.unwrap_or_else(crate::time::now);
         let keep_ticking = self.keep_ticking(info.animating, self.compositor_animating());
         let rt = self.page.core();
-        self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
+        let wake_after_secs = choreographer_wake_after_secs(rt, self.target.frame_start, self.refresh_hz, crate::time::now());
+        self.summary = FrameSummary { drew: false, animating: keep_ticking, wake_after_secs, wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us: t0.elapsed().as_micros() as u64 };
         self.frame_scope.end();
         let can_harvest = self.surface.is_vulkan && !self.surface.gpu.is_lost();
         let surf_ref = self.surface.surface.as_ref().map(|a| &a.surface);
@@ -603,6 +607,12 @@ impl FrameHost for PageDraw<'_> {
             });
             summary
         };
+        self.summary.wake_after_secs = choreographer_wake_after_secs(
+            self.page.core(),
+            stepped.then_some(self.target.frame_start).flatten(),
+            self.refresh_hz,
+            crate::time::now(),
+        );
         self.renderer.abort_gpu_timer();
         self.frame_scope.end();
         let reason = crate::frame::encoded::skip_from_missed(missed);
@@ -782,6 +792,7 @@ impl FrameHost for PageDraw<'_> {
         let keep_ticking = self.keep_ticking(info.animating, false);
         let rt = self.page.core();
         let cpu_us = submitted.saturating_duration_since(t0).as_micros().saturating_sub(self.acquire_dur.as_micros()) as u64;
-        self.summary = FrameSummary { drew: true, animating: keep_ticking, wake_after_secs: embed_frame::wake_after_secs(rt), wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us };
+        let wake_after_secs = choreographer_wake_after_secs(rt, self.target.frame_start, self.refresh_hz, crate::time::now());
+        self.summary = FrameSummary { drew: true, animating: keep_ticking, wake_after_secs, wake_from_clock_secs: embed_frame::wake_from_clock_secs(rt), cpu_us };
     }
 }

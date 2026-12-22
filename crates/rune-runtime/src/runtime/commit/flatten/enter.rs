@@ -9,8 +9,8 @@
 
 use crate::el::ElFlags;
 
-use super::node_prep::{inherit_lang, resolve_path_and_id};
-use super::source::merge_path_handlers;
+use super::node_prep::{inherit_lang, mint_transient_id, resolve_path_and_id_hinted};
+use super::source::{DoneNode, merge_path_handlers};
 use super::*;
 
 pub(super) type FrozenLiveState = (Option<Box<types::LivePlaceholder>>, Option<u128>);
@@ -21,9 +21,10 @@ pub(super) struct NodeHeader {
     pub(super) prev_len: usize,
     pub(super) saved_path: Option<String>,
     pub(super) me: usize,
+    pub(super) slot: SlotId,
+    pub(super) had_old: bool,
     pub(super) path: types::NodePath,
     pub(super) id: NodeId,
-    pub(super) old_taffy: Option<SlotId>,
     pub(super) motion: Spring,
     pub(super) parent_is_stack: bool,
     pub(super) flags: ElFlags,
@@ -68,7 +69,7 @@ pub(super) struct NodeHeader {
 /// Output of [`enter_node_prefix`] when the node did not hit memo or virtual-list reuse.
 pub(super) struct PrefixState {
     pub(super) memo_record: Option<MemoRecord>,
-    pub(super) old_idx: Option<usize>,
+    pub(super) old_slot: Option<types::NodeSlot>,
     pub(super) lang: Option<crate::text::Language>,
     pub(super) header: NodeHeader,
 }
@@ -95,14 +96,38 @@ pub(super) struct PushNode {
     pub(super) child_sx: Option<ScrollXChild>,
 }
 
+#[inline]
+fn reused_subtree_count(
+    committed: &HashMap<u64, memo_reuse::FlattenedMemo>,
+    key_id: u64,
+    parked_key: memo_reuse::ParkedKey,
+    slot: SlotId,
+    dirty: bool,
+    t: &FlattenTarget<'_, '_>,
+) -> usize {
+    if !dirty
+        && let Some(flat) = committed.get(&key_id)
+    {
+        return flat.node_count;
+    }
+    if dirty
+        && let Some((deck, _)) = t.memo_ctx.parked
+        && let Some(parked) = deck.get(parked_key)
+    {
+        return parked.core.nodes.len();
+    }
+    t.tree.walk_present_from(slot.0 as usize).count()
+}
+
 /// Runs memo/virtual-list reuse, portal/path resolution, and inherited-flag derivation for
-/// [`super::enter_node`]. Returns `Err((slot, dirty))` when an existing span was reused.
+/// [`super::enter_node`]. Returns `Err(done)` when an existing or parked subtree was reused.
 #[inline(never)]
 pub(super) fn enter_node_prefix(
     el_ref: &El,
     at: Place,
+    hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
-) -> Result<PrefixState, (SlotId, bool)> {
+) -> Result<PrefixState, DoneNode> {
     let Place {
         parent,
         index,
@@ -124,8 +149,9 @@ pub(super) fn enter_node_prefix(
             memo_reuse::ScrollXRootExpect::from_style(&st)
         }
     });
-    if can_memo_sx
-        && let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
+    if can_memo_sx && let Some(built_id) = el_ref.memo_built().map(|b| b.id) {
+        let delta_before = (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len());
+        if let Some((slot, dirty)) = memo_reuse::try_reuse_memo(
             el_ref,
             parent,
             t.path_buf,
@@ -135,15 +161,29 @@ pub(super) fn enter_node_prefix(
             scale,
             sx_expect,
             t.taffy,
-            t.nodes,
+            t.tree,
+            t.delta,
+            t.undo,
             t.memo_ctx,
-        )
-    {
-        return Err((slot, dirty));
+        ) {
+            let count = reused_subtree_count(
+                t.memo_ctx.committed,
+                built_id,
+                memo_reuse::ParkedKey::Memo(built_id),
+                slot,
+                dirty,
+                t,
+            );
+            let reused = !dirty
+                && (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len())
+                    == delta_before;
+            return Err(DoneNode { slot, dirty, count, reused });
+        }
     }
     if let crate::el::VirtualFlat::Reuse(list_id) = el_ref.cold.virtual_flat {
-        if can_memo_sx
-            && let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
+        if can_memo_sx {
+            let delta_before = (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len());
+            if let Some((slot, dirty)) = memo_reuse::try_reuse_virtual_list(
                 el_ref,
                 list_id.get(),
                 parent,
@@ -154,11 +194,25 @@ pub(super) fn enter_node_prefix(
                 scale,
                 sx_expect,
                 t.taffy,
-                t.nodes,
+                t.tree,
+                t.delta,
+                t.undo,
                 t.memo_ctx,
-            )
-        {
-            return Err((slot, dirty));
+            ) {
+                let id_u64 = list_id.get();
+                let count = reused_subtree_count(
+                    t.memo_ctx.committed_lists,
+                    id_u64,
+                    memo_reuse::ParkedKey::List(id_u64),
+                    slot,
+                    dirty,
+                    t,
+                );
+                let reused = !dirty
+                    && (t.delta.inserted.len(), t.delta.updated.len(), t.delta.topo_changed.len())
+                        == delta_before;
+                return Err(DoneNode { slot, dirty, count, reused });
+            }
         }
         t.memo_ctx.missed_virtual_memo = true;
     }
@@ -185,8 +239,8 @@ pub(super) fn enter_node_prefix(
         (built_pair.is_some() || list_id.is_some()).then(|| {
             let (inherited, hover_within) = memo_reuse::inherited_for(
                 parent,
-                t.nodes,
-                t.memo_ctx.tables,
+                t.tree.slots_slice(),
+                &t.tree.tables,
                 motion,
                 in_row,
                 scale,
@@ -216,15 +270,33 @@ pub(super) fn enter_node_prefix(
         push_segment(t.path_buf, el_ref.key.as_deref(), index);
         None
     };
-    let me = t.nodes.len();
-    let (path, id, old_idx) = resolve_path_and_id(t.path_buf, t.memo_ctx);
-    let old_taffy = old_idx.map(|oi| t.memo_ctx.old_nodes[oi].taffy);
+    let (path, mut id, mut old_slot) = resolve_path_and_id_hinted(
+        t.path_buf,
+        hint_slot.filter(|_| portal_meta.is_none()),
+        t.tree,
+        t.taffy,
+        t.memo_ctx.committing,
+        t.memo_ctx.scope_parent,
+    );
+    if portal_meta.is_some()
+        && let Some(p) = parent
+        && let Some(s) = t.taffy.slot_of_key(id.0).map(|sl| sl.0 as usize)
+        && t.tree.contains_descendant(s, p)
+    {
+        id = mint_transient_id(t.tree);
+        old_slot = None;
+    }
+    let slot = t.taffy.alloc_slot_for_key(id.0);
+    let me = slot.0 as usize;
+    t.tree.ensure_slot_len(t.taffy.slot_len());
+    debug_assert!(old_slot.is_none_or(|os| os == me));
+    let had_old = old_slot.is_some();
     let motion = el_ref
         .cold
         .motion
         .or_else(|| portal_meta.and_then(|m| m.owner_motion))
         .unwrap_or(motion);
-    let parent_is_stack = parent.is_some_and(|p| t.nodes[p].growth.is_some());
+    let parent_is_stack = parent.is_some_and(|p| t.tree.node(p).growth.is_some());
     let flags = el_ref.flags;
     let animate_layout = flags.has(ElFlags::ANIMATE_LAYOUT);
     let in_row = if (el_ref.cold.above.is_some() || portal_meta.is_some())
@@ -240,11 +312,11 @@ pub(super) fn enter_node_prefix(
     let width_leads = el_ref.cold.width_leads;
     let instant_changes = flags.has(ElFlags::INSTANT_CHANGES)
         || ((portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_changes)
-            || parent.is_some_and(|p| t.nodes[p].instant_changes()))
+            || parent.is_some_and(|p| t.tree.node(p).instant_changes()))
             && !animated_changes);
     let instant_entrances = el_ref.cold.instant_entrances
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_instant_entrances)
-        || parent.is_some_and(|p| t.nodes[p].instant_entrances());
+        || parent.is_some_and(|p| t.tree.node(p).instant_entrances());
     let inline_cold_bits = el_ref.cold.rare_get().map_or(0, |r| {
         let mut flags = types::NodeLayoutFlags::default();
         if let Some(tr) = r.transition.as_deref() {
@@ -261,7 +333,7 @@ pub(super) fn enter_node_prefix(
         .cold
         .trace_namespace
         .or_else(|| portal_meta.and_then(|m| m.owner_trace_namespace.as_deref().copied()))
-        .or_else(|| parent.and_then(|p| t.nodes[p].trace_namespace));
+        .or_else(|| parent.and_then(|p| t.tree.node(p).trace_namespace));
     let memo = el_ref
         .cold
         .memo_ref()
@@ -276,24 +348,24 @@ pub(super) fn enter_node_prefix(
         });
     let parent_flow = match portal_meta {
         Some(m) if m.owner_directed() => m.owner_flow,
-        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.nodes[p].flow()),
+        _ => parent.map_or(crate::el::Flow::Ltr, |p| t.tree.node(p).flow()),
     };
     let (flow, dir_effect) =
         crate::el::step_direction(parent_flow, crate::el::DirEvent::of(el_ref));
     let directed = flags.dir().is_some()
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_directed)
-        || parent.is_some_and(|p| t.nodes[p].directed());
+        || parent.is_some_and(|p| t.tree.node(p).directed());
     let hidden = el_ref.style.is_hidden()
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_hidden)
-        || parent.is_some_and(|p| t.nodes[p].hidden());
+        || parent.is_some_and(|p| t.tree.node(p).hidden());
     let inert = hidden
         || flags.has(ElFlags::INERT)
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_inert)
-        || parent.is_some_and(|p| t.nodes[p].inert());
+        || parent.is_some_and(|p| t.tree.node(p).inert());
     let selection_off = crate::el::selection_off(
         el_ref.cold.selection_enabled,
         portal_meta.is_some_and(crate::el::PortalMeta::owner_selection_off)
-            || parent.is_some_and(|p| t.nodes[p].selection_off()),
+            || parent.is_some_and(|p| t.tree.node(p).selection_off()),
     );
     let el_is_secure =
         el_ref.cold.get().is_some_and(|c| {
@@ -301,23 +373,26 @@ pub(super) fn enter_node_prefix(
         }) || el_ref.text.as_deref().is_some_and(|t| t.redacted);
     let in_secure = el_is_secure
         || portal_meta.is_some_and(crate::el::PortalMeta::owner_in_secure)
-        || parent.is_some_and(|p| t.nodes[p].in_secure() || t.nodes[p].is_secure());
+        || parent.is_some_and(|p| {
+            let pn = t.tree.node(p);
+            pn.in_secure() || pn.is_secure()
+        });
     let (lang_idx, lang_overflow, lang) = if in_secure {
         (types::NodeTables::NO_LANG, None, None)
     } else {
-        inherit_lang(el_ref, portal_meta, parent, t.nodes, t.memo_ctx.tables)
+        inherit_lang(el_ref, portal_meta, parent, t.tree)
     };
     let freeze_while_selected = !in_secure
         && crate::el::freeze_selected(
             el_ref.cold.freeze_while_selected,
             portal_meta.is_some_and(crate::el::PortalMeta::owner_freeze_while_selected)
-                || parent.is_some_and(|p| t.nodes[p].freeze_while_selected()),
+                || parent.is_some_and(|p| t.tree.node(p).freeze_while_selected()),
         );
     let inherited_whole_rows = el_ref.cold.above.is_none()
         && portal_meta.is_none()
         && el_ref.cold.scroll.is_none()
         && !el_ref.style.no_whole_rows()
-        && parent.is_some_and(|p| t.nodes[p].in_whole_rows());
+        && parent.is_some_and(|p| t.tree.node(p).in_whole_rows());
     let mirror = dir_effect == crate::el::DirEffect::Mirror;
     let pin = crate::el::Pin::of(el_ref);
     let mirror_shadows = mirror && pin == crate::el::Pin::Flowing;
@@ -350,15 +425,16 @@ pub(super) fn enter_node_prefix(
     };
     Ok(PrefixState {
         memo_record,
-        old_idx,
+        old_slot,
         lang,
         header: NodeHeader {
             prev_len,
             saved_path,
             me,
+            slot,
+            had_old,
             path,
             id,
-            old_taffy,
             motion,
             parent_is_stack,
             flags,
@@ -436,9 +512,10 @@ pub(super) fn push_flattened_node(
         prev_len,
         saved_path,
         me,
+        slot,
+        had_old,
         path,
         id,
-        old_taffy,
         motion,
         parent_is_stack,
         flags,
@@ -494,7 +571,7 @@ pub(super) fn push_flattened_node(
     if extra_children.len() > 1 {
         extra_children.reverse();
     }
-    let (motion_idx, motion_overflow) = t.memo_ctx.tables.intern_motion(motion);
+    let (motion_idx, motion_overflow) = t.tree.tables.intern_motion(motion);
     let mut cold = if cold_is_empty
         && custom_role.is_none()
         && trace_namespace.is_none()
@@ -596,15 +673,14 @@ pub(super) fn push_flattened_node(
             || cold.get().and_then(|c| c.rare.get()).is_none_or(|r| r.opacity_motion.is_none()),
         "flattened Node must not store instant opacity_motion in both layout_flags and NodeRare",
     );
-    types::reserve_quarter_octave(t.nodes, 1);
-    t.nodes.push(Node {
+    let mut node = Node {
         id,
         path,
         key,
         handlers,
         cold: types::NodeColdSlot::from_parts(text.map(types::NodeText::new), cold),
         vis,
-        taffy: SlotId(0),
+        taffy: slot,
         epoch: crate::runtime::paint::state::next_epoch(),
         flags: node_flags,
         parent_idx: types::ParentIdx::from_option(parent),
@@ -615,25 +691,39 @@ pub(super) fn push_flattened_node(
         geom_flags: types::NodeGeomFlags::ZERO,
         layout_flags,
         lang_idx,
-    });
+    };
     if let Some((live_placeholder, live_text_seen)) = frozen_live_state
         && (live_placeholder.is_some() || live_text_seen.is_some())
     {
-        let rare = t.nodes[me].cold_mut().rare_mut();
+        let rare = node.cold_mut().rare_mut();
         rare.live_placeholder = live_placeholder;
         rare.live_text_seen = live_text_seen;
     }
-    if t.nodes[me].focus.caret_browsing
-        && !t.nodes[me].focus.opt_out
+    if node.focus.caret_browsing
+        && !node.focus.opt_out
         && !selection_off
-        && t.nodes[me].input.is_none()
-        && (t.nodes[me].selection_group()
-            || t.nodes[me]
-                .text()
-                .is_some_and(|t| t.selectable && !t.redacted))
+        && node.input.is_none()
+        && (node.selection_group() || node.text().is_some_and(|t| t.selectable && !t.redacted))
     {
-        t.nodes[me].cold_mut().focus.enabled = true;
+        node.cold_mut().focus.enabled = true;
     }
+    let attach_taffy = node.text().is_none_or(|t| {
+        t.cold.inline_boxes.is_empty()
+            && t.cold.trailing_last_line.is_none()
+            && t.cold.line_widgets.is_empty()
+    });
+    if t.tree.is_exiting(me) {
+        t.tree.revive_exiting_slot(me, t.undo);
+    }
+    if t.tree.is_alive(me) {
+        if t.tree.parent_of(me) != parent {
+            t.tree.detach_slot(me, t.undo, t.delta);
+        }
+        t.tree.update_slot(me, node, t.undo, t.delta);
+    } else {
+        t.tree.insert_slot(me, node, parent, t.undo, t.delta);
+    }
+    let next_old_child = had_old.then(|| t.tree.first_present_child(me)).flatten();
     let child_in_row = match in_row {
         RowLayout::Free if parent_is_stack => {
             if animate_layout {
@@ -648,11 +738,6 @@ pub(super) fn push_flattened_node(
         style.flex_direction(),
         FlexDirection::Row | FlexDirection::RowReverse
     );
-    let attach_taffy = t.nodes[me].text().is_none_or(|t| {
-        t.cold.inline_boxes.is_empty()
-            && t.cold.trailing_last_line.is_none()
-            && t.cold.line_widgets.is_empty()
-    });
     let child_mark = t.taffy.begin_children();
     let env = ChildEnv {
         me,
@@ -664,7 +749,7 @@ pub(super) fn push_flattened_node(
     };
     NodeExit {
         id,
-        old_taffy,
+        slot,
         me,
         style,
         measure,
@@ -672,6 +757,9 @@ pub(super) fn push_flattened_node(
         has_memo_record: false,
         children_dirty: false,
         child_mark,
+        child_slots_mark: 0,
+        node_count: 1,
+        next_old_child,
         saved_path,
         prev_len,
         frozen_before,

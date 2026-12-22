@@ -179,7 +179,7 @@ impl RngCore for Xoshiro256StarStar {
     }
 }
 
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[inline]
 fn resolve_u64_bounds(range: impl RangeBounds<u64>) -> (u64, u64) {
     let start = match range.start_bound() {
@@ -199,7 +199,7 @@ fn resolve_u64_bounds(range: impl RangeBounds<u64>) -> (u64, u64) {
     (start, end)
 }
 
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[inline]
 fn resolve_usize_bounds(range: impl RangeBounds<usize>) -> (usize, usize) {
     let start = match range.start_bound() {
@@ -219,7 +219,7 @@ fn resolve_usize_bounds(range: impl RangeBounds<usize>) -> (usize, usize) {
     (start, end)
 }
 
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[inline]
 fn unbiased_u64<R: RngCore + ?Sized>(rng: &mut R, bound: u64) -> u64 {
     assert!(bound > 0, "upper bound must be greater than zero");
@@ -320,7 +320,7 @@ macro_rules! impl_rng_helpers {
             /// # Panics
             ///
             /// Panics when `bound == 0`.
-            #[track_caller]
+            #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
             #[inline]
             pub fn gen_below_u64(&mut self, bound: u64) -> u64 {
                 unbiased_u64(self, bound)
@@ -331,7 +331,7 @@ macro_rules! impl_rng_helpers {
             /// # Panics
             ///
             /// Panics when `bound == 0`.
-            #[track_caller]
+            #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
             #[inline]
             pub fn gen_below_usize(&mut self, bound: usize) -> usize {
                 unbiased_u64(self, bound as u64) as usize
@@ -342,7 +342,7 @@ macro_rules! impl_rng_helpers {
             /// # Panics
             ///
             /// Panics when `range` is empty or its excluded start equals `u64::MAX`.
-            #[track_caller]
+            #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
             #[inline]
             pub fn gen_range_u64(&mut self, range: impl RangeBounds<u64>) -> u64 {
                 let (start, end) = resolve_u64_bounds(range);
@@ -354,7 +354,7 @@ macro_rules! impl_rng_helpers {
             /// # Panics
             ///
             /// Panics when `range` is empty or its excluded start equals `usize::MAX`.
-            #[track_caller]
+            #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
             #[inline]
             pub fn gen_range_usize(&mut self, range: impl RangeBounds<usize>) -> usize {
                 let (start, end) = resolve_usize_bounds(range);

@@ -5,6 +5,8 @@
 
 #![cfg_attr(not(feature = "text-edit"), allow(dead_code, unused_imports))]
 
+use std::cell::{Ref, RefCell};
+
 use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
@@ -124,6 +126,7 @@ pub use crate::runtime::semantic::hooks::A11yWalkStats;
     kid_prints: Vec<u64>,
     slot_is_new: Vec<bool>,
     dirty: A11yDirtyTracker,
+    stamp_dirty: RefCell<A11yDirtyTracker>,
     spoken: SpokenCache,
 }
 
@@ -328,29 +331,42 @@ impl WalkCache {
         view.get_node(i).is_some_and(|n| n.vis.grid.is_none())
     }
 
-    /// Reuses `CachedNode::own_content` from the last walk for non-input nodes inside a
-    /// `same_path` `A11yReusedSpan` whose `id` and `epoch` still match.
+    /// Populates the scratch dirty tracker for immutable `stamp` hashing and returns a shared
+    /// borrow when a contiguous delta chain from the previous walk to `view` exists.
+    #[inline]
+    pub(super) fn prepare_stamp_dirty(&self, view: SemanticView<'_>) -> Option<Ref<'_, A11yDirtyTracker>> {
+        if self.prev.nodes.is_empty() {
+            return None;
+        }
+        {
+            let mut dirty = self.stamp_dirty.borrow_mut();
+            dirty.populate_from_tracker(
+                view.a11y_deltas(),
+                self.prev_nodes_gen,
+                view.nodes_gen(),
+                self.prev.slot_to_dfs.len(),
+                view.slot_cap(),
+            );
+            if !dirty.is_valid() {
+                return None;
+            }
+        }
+        Some(self.stamp_dirty.borrow())
+    }
+
+    /// Reuses `CachedNode::own_content` from the last walk for non-input nodes that remain clean
+    /// in `dirty` and whose previous-walk `id` and `epoch` still match.
     #[inline]
     #[doc(hidden)] pub fn cached_own_content(
         &self,
         idx: usize,
         n: &Node,
-        reused: &[crate::runtime::memo_reuse::A11yReusedSpan],
-        span_cursor: &mut usize,
+        dirty: &A11yDirtyTracker,
     ) -> Option<u64> {
-        if n.input.is_some() || self.prev.nodes.is_empty() || reused.is_empty() {
+        if n.input.is_some() || self.prev.nodes.is_empty() {
             return None;
         }
-        while *span_cursor < reused.len()
-            && (reused[*span_cursor].new_start + reused[*span_cursor].len) as usize <= idx
-        {
-            *span_cursor += 1;
-        }
-        let sp = reused.get(*span_cursor)?;
-        if idx < sp.new_start as usize {
-            return None;
-        }
-        let oi = sp.old_start as usize + (idx - sp.new_start as usize);
+        let oi = dirty.prev_slot(idx)?;
         let od = self.prev.dfs_map().dfs_of(oi)?;
         let r = self.prev.nodes.get(od)?;
         (r.id == n.id && r.epoch == n.epoch()).then_some(r.own_content)
@@ -399,6 +415,7 @@ impl WalkCache {
             + vec_bytes(&self.prev_drawn_scale)
             + vec_bytes(&self.skipped_ranges_scratch)
             + self.dirty.heap_bytes()
+            + self.stamp_dirty.borrow().heap_bytes()
             + self.spoken.heap_bytes()
     }
 
@@ -470,6 +487,7 @@ impl WalkCache {
         clear_cap(&mut self.slot_is_new, max_s_cap);
         clear_cap(&mut self.skipped_ranges_scratch, 32);
         self.dirty.clear_and_cap(max_n_cap);
+        self.stamp_dirty.get_mut().clear_and_cap(max_n_cap);
         self.by_id.clear();
         if self.by_id.capacity() > crate::runtime::hash_usable_cap(max_n_cap) {
             self.by_id.shrink_to(max_n_cap);
@@ -500,6 +518,11 @@ impl WalkCache {
             || self.slot_is_new.capacity() > s_thresh
         {
             self.release_scan_scratch(n_cap, s_cap);
+        } else {
+            let dirty_thresh = n_thresh.div_ceil(64).saturating_mul(std::mem::size_of::<u64>() * 3);
+            if self.stamp_dirty.get_mut().heap_bytes() > dirty_thresh {
+                self.stamp_dirty.get_mut().clear_and_cap(n_cap);
+            }
         }
     }
 

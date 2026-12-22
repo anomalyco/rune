@@ -63,9 +63,8 @@ impl Pass {
 
 struct ViewMeasured {
     #[doc(hidden)] pub layout: LayoutEngine,
-    #[doc(hidden)] pub nodes: Vec<Node>,
     pending: Vec<memo_reuse::PendingFlat>,
-    reused: Vec<memo_reuse::ReusedSpan>,
+    memo_reused_count: usize,
     above_fit_styles: Vec<(usize, CompactStyle)>,
     root_authored_height: Option<Dimension>,
     carried_non_reused: bool,
@@ -102,9 +101,10 @@ impl RuntimeCore {
         let hold_windows = self.checking_live_only();
         let summary_ok = self.commit.apply_scratch.prev_summary.matches(
             self.tree.nodes_gen(),
-            self.commit.memo.present_len,
-            self.tree.nodes.len(),
-            self.tree.nodes.as_ptr() as usize,
+            self.tree.present_count(),
+            self.tree.live_len(),
+            self.tree.slot_cap(),
+            self.tree.storage_ptr(),
         );
         self.advance_measure_nodes_gen();
         if summary_ok {
@@ -141,7 +141,16 @@ impl RuntimeCore {
             ),
         };
         let selection_active = full && !matches!(self.edit.selectable.phase, selectable::phase::Phase::Empty);
-        let (next_origins, next_overrides, windowed, kept_lists) = if full { self.commit.memo_reuse.take_measure_scratch() } else { (Vec::new(), HashMap::default(), HashMap::default(), Vec::new()) };
+        let (windowed, kept_lists) = if full { self.commit.memo_reuse.take_measure_scratch() } else { (HashMap::default(), Vec::new()) };
+        let probe_tree = (!committing).then(|| {
+            let mut st = self.commit.spare_tree.take().unwrap_or_else(|| Box::new(types::TreeState::new()));
+            st.clear_keep_cap();
+            st
+        });
+        let mut delta = std::mem::take(&mut self.commit.delta_scratch);
+        delta.clear();
+        let mut undo = std::mem::take(&mut self.commit.undo_scratch);
+        undo.clear();
         let mut m = measurement!(self, {
             app, viewport: self.viewport, window_size, viewport_metrics, content_sizing, content_limits,
             selection_active, eager_scroll_cull_disabled: self.commit.eager_scroll_cull.disabled(),
@@ -152,11 +161,14 @@ impl RuntimeCore {
             edr_headroom_read: false, shader_status_reads: Vec::new(), shader_reads_epoch: std::cell::Cell::new(None), network_status_read: false, shortcuts_inhibit_status_read: false, blur_allowed_read: false, system_screen_reader_read: false, clock_generation_read: false, view_wall_wake: None, app_drag_pointer, app_drag_read: 0,
             layout_seen, layout_reads: Vec::new(), a11y_active,
             a11y_view: (full && committing).then_some(&mut self.commit.reuse.a11y_view), view_reads: (full && committing && self.commit.record_view_reads).then_some(&mut self.commit.view_reads),
-            nodes: &mut self.tree.nodes, present_len: self.commit.memo.present_len, committing, spare_nodes: &mut self.tree.spare_nodes,
-            layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout, node_index: &mut self.tree.node_index,
-            path_ids: &mut self.tree.path_ids, tables: &mut self.tree.tables, prev_origins: &mut self.tree.root_origins, next_origins, prev_overrides: &self.tree.local_overrides, exiting_boxes: &self.tree.exiting_boxes, hidden_boxes: &self.tree.hidden_boxes, next_overrides, memo: &mut self.commit.memo,
-            memo_reuse: &mut self.commit.memo_reuse,
-            next_id: &mut self.tree.next_id, scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
+            tree: match probe_tree {
+                Some(st) => measurement::MeasureTree::Owned(st),
+                None => measurement::MeasureTree::Borrowed(&mut self.tree),
+            },
+            delta, undo, committing,
+            layout: &mut self.commit.layout, spare_layout: &mut self.commit.spare_layout,
+            memo: &mut self.commit.memo, memo_reuse: &mut self.commit.memo_reuse,
+            scrolls: &mut self.scroll.scrolls, scroll_requests: &self.scroll.requests,
             resize_proportions: &mut self.commit.resize_proportions, touch_scroll: self.pointer.touch_scroll_mut(),
             virtuals: &mut self.commit.virtuals, recent_virtuals: &mut self.commit.recent_virtuals,
             virtual_items: &mut self.commit.virtual_items, retained: &mut self.commit.retained,
@@ -181,10 +193,10 @@ impl RuntimeCore {
 
 impl Measurement<'_> {
     #[doc(hidden)] pub fn node_id(&mut self, path: &str) -> NodeId {
-        if let Some(&id) = self.path_ids.get(path) { return id; }
-        let id = NodeId(*self.next_id);
-        *self.next_id += 1;
-        self.path_ids.insert(types::NodePath::from(path), id);
+        if let Some(&id) = self.tree.path_ids.get(path) { return id; }
+        let id = NodeId(self.tree.next_id);
+        self.tree.next_id += 1;
+        self.tree.path_ids.insert(types::NodePath::from(path), id);
         id
     }
 
@@ -406,13 +418,18 @@ impl Measurement<'_> {
         }
     }
 
-    fn recycle_pass(&mut self, mut taffy: LayoutEngine, mut nodes: Vec<Node>, pending: Vec<memo_reuse::PendingFlat>, mut reused: Vec<memo_reuse::ReusedSpan>) {
-        flatten::plain_reuse::restore_moved_and_undo(self.nodes, &mut nodes, self.prev_overrides, &self.next_overrides, self.exiting_boxes, self.hidden_boxes, &reused, self.departing_glides, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
-        nodes.clear(); self.next_origins.clear(); self.next_overrides.clear();
-        *self.spare_nodes = nodes;
-        reused.clear(); self.parked_scroll_seed = None; self.memo_reuse.parked.rollback_spliced(self.committing.then_some(&mut taffy));
+    fn recycle_pass(&mut self, mut taffy: LayoutEngine, mut pending: Vec<memo_reuse::PendingFlat>) {
+        taffy.abort_full_commit();
+        self.tree.rollback_undo(&mut self.undo);
+        self.delta.clear();
+        if self.committing {
+            flatten::plain_reuse::restore_deferred_text_undo(&mut *self.tree, &mut self.memo_reuse.defer_patch_undo, &mut taffy);
+            measurement::restore_departing_glides(&mut *self.tree, self.departing_glides);
+        }
+        self.parked_scroll_seed = None;
+        self.memo_reuse.parked.rollback_spliced(self.committing.then_some(&mut taffy));
+        pending.clear();
         self.memo_reuse.pending_scratch = pending;
-        self.memo_reuse.reused_scratch = reused;
         self.return_layout(taffy);
     }
 
@@ -486,7 +503,7 @@ impl Measurement<'_> {
 
     #[doc(hidden)] pub fn finish_from(mut self, text: &mut TextSystem, tx: &Tx, mut passes: usize) -> Measured {
         let had_memo_cull_overlap = flatten::plain_reuse::DeferTextPatchGuard::has_memo_cull_overlap(&self);
-        let ViewMeasured { layout, nodes, pending: memo_pending, reused: memo_reused, above_fit_styles, root_authored_height, carried_non_reused } = {
+        let ViewMeasured { layout, pending: memo_pending, memo_reused_count, above_fit_styles, root_authored_height, carried_non_reused } = {
             let mut guard = measurement::ProbeRollbackGuard::new(&mut self);
             let vm = loop {
                 passes += 1; guard.m.pass = Pass::of(passes); let forced = guard.m.pass.forced();
@@ -494,8 +511,8 @@ impl Measurement<'_> {
                 // Degenerate zero-height runs fall back to a full measurement instead of
                 // an unbounded retry loop. Normal transcripts need one pass.
                 let vm = guard.m.measure_view(text, tx, forced, had_memo_cull_overlap);
-                if !guard.m.measure_virtuals(&vm.nodes, &vm.layout, tx.commit.pins_bottom(), Some(tx)) || forced { break vm; }
-                guard.m.recycle_pass(vm.layout, vm.nodes, vm.pending, vm.reused);
+                if !guard.m.measure_virtuals(&vm.layout, tx.commit.pins_bottom(), Some(tx)) || forced { break vm; }
+                guard.m.recycle_pass(vm.layout, vm.pending);
             };
             guard.disarm(); vm
         };
@@ -509,7 +526,10 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Rebuild,
             layout,
             owns_layout: self.committing,
-            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
+            delta: self.delta, undo: self.undo,
+            commit_phase: measurement::LayoutCommitPhase::Full,
+            probe_tree: self.tree.into_owned(),
+            memo_reused_count,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -527,7 +547,6 @@ impl Measurement<'_> {
             app_drag_read: Some(commit::AppDragCommitRead { mask: self.app_drag_read, drag: crate::app_drag::global_id().map(|id| (id, self.app_drag_pointer)) }),
             layout_reads: self.layout_reads,
             memo_flattened: Some(memo_pending),
-            memo_reused,
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height,
@@ -535,7 +554,7 @@ impl Measurement<'_> {
             retained_rebuilt: 0,
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
-            virtual_splice_rollback: self.splice_undo.take().map(Box::new), in_place_retained: None,
+            virtual_splice_rollback: self.splice_undo.take().map(Box::new),
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         }
@@ -649,28 +668,24 @@ impl Measurement<'_> {
             for read in replayed.layout { layout_read::note_read_at(&mut self.layout_reads, &read.key, read.same, read.at); }
 
             let mut taffy = self.take_or_alloc_layout();
+            if !self.tree.topo_is_synced() {
+                self.tree.sync_topo();
+            }
+            self.tree.save_commit_scalars(&mut self.undo);
+            self.delta.clear();
             taffy.begin_commit();
-            let mut nodes = std::mem::take(self.spare_nodes);
-            nodes.clear();
-            types::reserve_quarter_octave(&mut nodes, self.nodes.len().max(32));
             // Root constraints are part of the retained style, not a dirty write after flattening.
             // A window that fits its content lays the root out at its natural height.
             let root_authored_height = Some(root.style.size().height);
             relayout::apply_root_sizing(&mut root.style, self.viewport, self.content_sizing, self.content_limits);
-            let (mut pending, reused, root_id, missed_virtual_memo) = {
+            let (pending, memo_reused_count, root_id, missed_virtual_memo) = {
                 let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
                 pending.clear();
-                let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
-                reused.clear();
                 let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
                 path_buf.clear();
                 self.memo_reuse.parked.begin_flatten();
                 let defer_patch = flatten::plain_reuse::DeferTextPatchGuard::for_measurement(self, had_memo_cull_overlap);
                 let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-                    old_nodes: &mut *self.nodes,
-                    old_present_len: self.memo.present_len,
-                    old_node_index: &*self.node_index,
-                    old_cursor: 0,
                     committing: self.committing,
                     committed: &self.memo_reuse.flattened,
                     committed_lists: &self.memo_reuse.flattened_lists,
@@ -678,64 +693,48 @@ impl Measurement<'_> {
                     parked: self.committing.then_some((&self.memo_reuse.parked, self.text_epoch)),
                     retained: Some(&*self.retained),
                     pending,
-                    reused,
-                    path_ids: &mut *self.path_ids,
-                    next_id: &mut *self.next_id,
-                    tables: &mut *self.tables, prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
                     foreground: self.defaults.foreground,
                     live_clock: Some((self.live_clock, self.clock)),
                     lands: tx.commit.lands(),
                     missed_virtual_memo: false,
                     frozen_texts: self.frozen_texts,
                     frozen_applied: 0,
+                    reused_count: 0,
+                    scope_parent: None,
                 };
                 let (root_id, _) = flatten::flatten_with_buf(
                     root,
                     flatten::Place::root(),
-                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, nodes: &mut nodes, scale, memo_ctx: &mut memo_ctx },
+                    &mut flatten::FlattenTarget { path_buf: &mut path_buf, taffy: &mut taffy, tree: &mut *self.tree, delta: &mut self.delta, undo: &mut self.undo, scale, memo_ctx: &mut memo_ctx },
                 );
-                let (pending, reused, missed) = (memo_ctx.pending, memo_ctx.reused, memo_ctx.missed_virtual_memo);
+                let (pending, memo_reused_count, missed) = (memo_ctx.pending, memo_ctx.reused_count, memo_ctx.missed_virtual_memo);
                 path_buf.clear();
                 self.memo_reuse.path_scratch = path_buf; defer_patch.finish(&mut self.memo_reuse.defer_patch_undo);
-                (pending, reused, root_id, missed)
+                (pending, memo_reused_count, root_id, missed)
             };
             if missed_virtual_memo && keep_windows {
                 // A memo placeholder that `keeps_windows` left unexpanded wasn't reused during
                 // flattening (e.g. inherited flatten state, pixel aspect or Taffy reuse changed),
-                // so its virtual lists stayed empty. Restore moved nodes and expand once.
-                taffy.finish_flatten();
-                pending.clear();
-                self.recycle_pass(taffy, nodes, pending, reused);
+                // so its virtual lists stayed empty. Roll back in-place edits and expand once.
+                self.recycle_pass(taffy, pending);
                 self.abandon_build_staging();
                 keep_windows = false;
                 continue;
             }
-            // Rows of a list kept with its memo came from the last commit's nodes: mark which mount
-            // quietly, as `populate_virtual_children` marks a list's rows.
-            for (path, quiet) in self.kept_lists.drain(..) {
-                let old_idx = self.path_ids.get(path.as_str()).and_then(|id| self.node_index.get(id)).copied();
-                let list = old_idx
-                    .filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
-                    .or_else(|| {
-                        let oi = old_idx?;
-                        reused.iter().find_map(|s| {
-                            (oi >= s.old_start && oi < s.old_start + s.len)
-                                .then(|| s.new_start + (oi - s.old_start))
-                        }).filter(|&i| nodes.get(i).is_some_and(|n| n.path == path))
-                    })
-                    .or_else(|| nodes.iter().position(|n| n.path == path));
-                let Some(list) = list else { continue };
-                for (n, quiet) in nodes[list + 1..].iter_mut().take_while(|n| n.parent() >= Some(list)).filter(|n| n.parent() == Some(list)).zip(quiet) {
-                    n.set_virtual_mount(quiet);
-                }
-            }
+            let root_slot = root_id.0 as usize;
+            let new_root = self.tree.is_present(root_slot).then_some(root_slot);
+            self.tree.set_root_slot(new_root);
+            taffy.stage_unvisited_retire();
             if self.committing {
-                memo_reuse::stage_unmounted_for_park(self.memo_reuse, self.memo, self.nodes, self.tables, &mut taffy, text, &pending, self.virtuals, self.text_epoch, self.commits);
-                release_kept_layouts(self.nodes, &mut nodes, &taffy, text, &reused, self.released_layouts);
+                memo_reuse::stage_unmounted_for_park(
+                    self.memo_reuse, self.memo, &*self.tree, &self.undo, &mut taffy, text,
+                    &pending, self.virtuals, self.text_epoch, self.commits, &mut self.delta,
+                );
+                text_layout::release_kept_layouts(&mut *self.tree, &mut self.undo, &self.delta, &taffy, text, self.released_layouts);
             }
-            taffy.finish_flatten();
-            let (taffy, nodes, above_fit_styles, carried_non_reused) = self.solve(text, taffy, root_id, nodes, &reused);
-            break ViewMeasured { layout: taffy, nodes, pending, reused, above_fit_styles, root_authored_height, carried_non_reused };
+            self.retire_unvisited_and_kept(&taffy);
+            let (taffy, above_fit_styles, carried_non_reused) = self.solve(text, taffy, root_id);
+            break ViewMeasured { layout: taffy, pending, memo_reused_count, above_fit_styles, root_authored_height, carried_non_reused };
         }
     }
 }
@@ -760,7 +759,11 @@ impl Measurement<'_> {
     #[doc(hidden)] pub layout: LayoutEngine,
     /// Whether `layout` was moved out of `CommitState::layout` and must be restored on discard.
     #[doc(hidden)] pub owns_layout: bool,
-    #[doc(hidden)] pub nodes: Vec<Node>, #[doc(hidden)] pub root_origins: Vec<[f32; 2]>, #[doc(hidden)] pub local_overrides: HashMap<NodeId, MRect>,
+    #[doc(hidden)] pub delta: types::CommitDelta,
+    #[doc(hidden)] pub undo: types::CommitUndo,
+    #[doc(hidden)] pub commit_phase: measurement::LayoutCommitPhase,
+    #[doc(hidden)] pub probe_tree: Option<Box<types::TreeState>>,
+    #[doc(hidden)] pub memo_reused_count: usize,
     #[doc(hidden)] pub reduced_motion: bool,
     #[doc(hidden)] pub time_scale: f32,
     #[doc(hidden)] pub zoom: f32,
@@ -776,9 +779,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub app_drag_read: Option<AppDragCommitRead>,
     #[doc(hidden)] pub layout_reads: layout_read::LayoutReads,
     #[doc(hidden)] pub memo_flattened: Option<Vec<memo_reuse::PendingFlat>>,
-    #[doc(hidden)] pub memo_reused: Vec<memo_reuse::ReusedSpan>,
-    /// The selection as the measure began, before reused `memo` subtrees left the last
-    /// commit's nodes.
+    /// The selection as the measure began, before in-place mutations updated `TreeState`.
     #[doc(hidden)] pub selection: Vec<layout_read::SelectedRange>,
     /// Authored styles of `anchored_fit` overlays whose max-size `fit_anchored` clamped in this
     /// pass, so a later `Relayout` restores them before re-fitting at the new viewport.
@@ -790,7 +791,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub retained_rebuilt: u64,
     #[doc(hidden)] pub retained_region_reads: Vec<(u64, crate::memo::RetainedRegionReads)>,
     #[doc(hidden)] pub eager_scroll_culls: Option<Vec<eager_scroll_cull::EagerCullViewport>>,
-    #[doc(hidden)] pub virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>, #[doc(hidden)] pub in_place_retained: Option<retained::InPlaceRetainedPatch>,
+    #[doc(hidden)] pub virtual_splice_rollback: Option<Box<retained::VirtualSpliceCheckpoint>>,
     #[cfg(debug_assertions)]
     #[doc(hidden)] pub retained_snapshots: Vec<(u64, Vec<String>)>,
 }

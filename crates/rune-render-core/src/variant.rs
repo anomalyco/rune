@@ -47,7 +47,7 @@ pub fn windfoil_wgsl() -> &'static str {
 }
 
 /// Windfoil's fragment entry, which the subpixel variant renames for its own entry to call.
-const FS_ENTRY: &str = shader_consts::FS_ENTRY_DECL;
+const FS_ENTRY: &str = super::uber_wgsl::FS_ENTRY;
 /// Mean subpixel coverage floor below which dual-source text emits zero (`DUAL_ENTRY`).
 pub use rune_paint::LCD_MEAN_EPSILON;
 pub const DUAL_ENTRY: &str = r#"
@@ -179,7 +179,7 @@ pub const fn should_build_vulkan_pinned(backend: rune_gpu::Backend, device_type:
 }
 
 /// shader.wgsl's marker for the kind a fragment draws: -1, every kind.
-const PINNED_OFF: &str = shader_consts::PINNED_KIND_OFF_DECL;
+const PINNED_OFF: &str = super::uber_wgsl::PINNED_OFF;
 
 /// Windfoil's WGSL pinned to `kind` (shader.wgsl `fragment_kind`), or its pre-hashed
 /// `"b3:<64-hex>"` sentinel on lean direct native builds. Vertex stage is unchanged.
@@ -214,7 +214,7 @@ pub fn pinned_spec_wgsl_blake3(spec: DxbcPinnedSpec) -> Option<String> {
 }
 
 /// outline.wgsl's switch for subpixel outline glyphs, off but in the subpixel variant.
-const SUBPIXEL_OFF: &str = shader_consts::OUTLINE_SUBPIXEL_OFF_DECL;
+const SUBPIXEL_OFF: &str = super::uber_wgsl::SUBPIXEL_OFF;
 
 /// The subpixel variant's WGSL: Windfoil's, with subpixel outline coverage and its fragment
 /// entry blending by a second output (or its pre-hashed `"b3:<64-hex>"` sentinel on lean direct

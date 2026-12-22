@@ -69,6 +69,23 @@ impl<'a> BitReader<'a> {
         (self.data.len().saturating_sub(self.pos) as u64) * 8 + (self.bits as u64)
     }
 
+    /// Returns the backing slice and raw `(pos, buf, bits)` cursor for batched decode loops.
+    #[inline]
+    pub(super) const fn as_raw_parts(&self) -> (&'a [u8], usize, u64, u32) {
+        (self.data, self.pos, self.buf, self.bits)
+    }
+
+    /// Restores `(pos, buf, bits)` after a batched decode loop.
+    ///
+    /// Callers must ensure `pos <= data.len()`, `bits <= 64`, and all bits at or above `bits` in
+    /// `buf` are zero.
+    #[inline]
+    pub(super) fn set_raw_parts(&mut self, pos: usize, buf: u64, bits: u32) {
+        self.pos = pos;
+        self.buf = buf;
+        self.bits = bits;
+    }
+
     /// Consumes `n` bits after the caller has verified `n <= self.available()`.
     #[inline]
     pub(crate) fn consume(&mut self, n: u32) {

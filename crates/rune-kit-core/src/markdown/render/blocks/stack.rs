@@ -402,8 +402,9 @@ impl Renderer<'_> {
                         };
                         let mut key_buf = [0u8; 24];
                         let key = key_slot.as_str(&mut key_buf);
-                        if *top_level && self.on_task.is_some() && !self.tasks_read_only {
+                        if *top_level && ((self.on_task.is_some() && !self.tasks_read_only) || self.table_wire.is_some()) {
                             self.current_block_key.replace(Rc::from(key));
+                            self.block_tables.set(0);
                         }
                         if abs_i > 0 { self.flow.set(Flow { lead: None, ..self.flow.get() }); }
                         let map = maps_slice.get(i).unwrap_or(EMPTY);
@@ -437,6 +438,7 @@ impl Renderer<'_> {
                                     self.next_source.set(src_at);
                                     self.next_diff.set(diff_at);
                                     self.next_task.set(task_at);
+                                    self.block_tables.set(0);
                                     let mut sub_qpc = plain::QuotePlainCache::default();
                                     let child_el = self.unmemoised_block(b, pb, map, dirs, &mut sub_qpc, *top_level);
                                     debug_assert_eq!(self.next_source.get(), src_at + src_n);

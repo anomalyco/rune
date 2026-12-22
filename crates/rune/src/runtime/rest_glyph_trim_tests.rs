@@ -58,9 +58,7 @@ fn runtime_trim_unused_preserves_visible_inline_masks_after_180_paint_keep_frame
     let before_inst: Vec<u8> = bytemuck::cast_slice(&rt.instances).to_vec();
     let visible_layout = rt
         .tree
-        .nodes
-        .iter()
-        .enumerate()
+        .iter_slot_nodes()
         .find_map(|(i, n)| {
             rt.paint
                 .was_seen(i, false)

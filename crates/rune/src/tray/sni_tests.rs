@@ -499,7 +499,14 @@ fn native_setters_enqueue_commands_only_on_changes() {
         host: HostState::Unknown,
     }));
     let (tx, rx) = wake_channel().unwrap();
-    let native = Native { id: 0, model: model.clone(), commands: Some(tx), stop: None, done: None, worker: None };
+    let native = Native {
+        id: 0,
+        model: model.clone(),
+        commands: Some(tx),
+        stop: None,
+        done: std::sync::Mutex::new(None),
+        worker: None,
+    };
 
     // Initial no-op updates enqueue nothing and leave revision at 1.
     native.set_menu(menu());

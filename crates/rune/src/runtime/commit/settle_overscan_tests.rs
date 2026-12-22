@@ -15,10 +15,10 @@ use crate::{Color, Cx, El, Env, GrowthSpec, Runtime, ScrollSpec, col, el, memo, 
 fn assert_bit_exact<S: 'static>(memo_rt: &Runtime<S>, fresh_rt: &Runtime<S>, step: &str) {
     assert_eq!(memo_rt.animating, fresh_rt.animating, "{step}: animating mismatch");
     assert_eq!(memo_rt.tree.live_len(), fresh_rt.tree.live_len(), "{step}: node count");
-    for (idx, (a, b)) in memo_rt.tree.iter_nodes().zip(fresh_rt.tree.iter_nodes()).enumerate() {
+    for (idx, ((sa, a), (sb, b))) in memo_rt.tree.walk_nodes().zip(fresh_rt.tree.walk_nodes()).enumerate() {
         assert_eq!(a.id, b.id, "{step}: node[{idx}] id");
         assert_eq!(a.path, b.path, "{step}: node[{idx}] path");
-        assert_eq!(memo_rt.node_local(idx), fresh_rt.node_local(idx), "{step}: node[{idx}] local ({})", a.path);
+        assert_eq!(memo_rt.node_local(sa), fresh_rt.node_local(sb), "{step}: node[{idx}] local ({})", a.path);
         assert_eq!(a.scale_track(), b.scale_track(), "{step}: node[{idx}] scale_track ({})", a.path);
         assert_eq!(a.group_fade(), b.group_fade(), "{step}: node[{idx}] group_fade ({})", a.path);
     }
@@ -142,44 +142,35 @@ fn settle_skips_clean_resting_memo_spans_and_snaps_animating_and_entering_spans(
     assert_ne!(memo_rt.scene.phase(toast_id), Some(PresencePhase::Present), "toast must still be Entering before settle");
     assert!(memo_rt.motion.reveal_fading(reveal_id), "reveal text must still be fading before settle");
 
-    // Verify directly that `clean_apply_spans` includes the resting `sidebar` span while excluding
-    // the animating `banner`, entering `toast`, and fading `reveal-line` nodes.
-    {
-        let core = memo_rt.core();
-        let nodes = &core.tree.nodes;
-        let reused = [memo_reuse::ReusedSpan {
-            new_start: sidebar_start,
-            old_start: sidebar_start,
-            len: 4,
-            same_path: true,
-            moved: false,
-        }];
-        let mut spans = Vec::new();
-        core.commit.clean_apply_spans(
-            &core.tree,
-            &core.scene,
-            &core.motion,
-            &HashMap::default(),
-            nodes,
-            core.geom(),
-            &reused,
-            true,
-            |_| 0.0,
-            &mut spans,
-        );
-        assert_eq!(spans.len(), 1, "resting sidebar memo span must be skipped");
-        assert_eq!((spans[0].new_start, spans[0].len), (sidebar_start, 4));
-    }
+    let sidebar_slots: Vec<usize> = memo_rt.core().tree.walk_present_from(sidebar_start).collect();
+    assert_eq!(sidebar_slots.len(), 4, "resting sidebar memo subtree has 4 nodes");
 
     // Switch tab with `tx.settle()` while `banner`, `toast`, and `stream` are all mid-motion.
-    // Unchanged resting `sidebar` is skipped, while `banner`, `toast`, and `stream` MUST snap.
-    for rt in [&mut memo_rt, &mut fresh_rt] {
-        rt.update(|s, tx| {
-            s.tab = 1;
-            tx.settle();
-        });
-        rt.frame(1.0 / 60.0);
+    // Unchanged resting `sidebar` stays untouched in `CommitDelta`, while `banner`, `toast`, and
+    // `stream` MUST snap.
+    memo_rt.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    let mut settle_tx = memo_rt.transaction();
+    settle_tx.settle();
+    let measured = memo_rt.measure(&settle_tx);
+    for &s in &sidebar_slots {
+        assert!(
+            !measured.delta.inserted.contains(&s)
+                && !measured.delta.removed.contains(&s)
+                && !measured.delta.updated.contains(&s),
+            "resting sidebar slot {s} must stay untouched in CommitDelta on tx.settle()",
+        );
     }
+    memo_rt.core_mut().discard_measured(measured);
+    memo_rt.frame(1.0 / 60.0);
+
+    fresh_rt.update(|s, tx| {
+        s.tab = 1;
+        tx.settle();
+    });
+    fresh_rt.frame(1.0 / 60.0);
 
     assert!(!memo_rt.scene.store().is_node_animating(banner_id), "tx.settle must snap animating banner");
     assert_eq!(memo_rt.scene.get(banner_id, P_SCALE), Some(1.2), "banner static scale snapped to target");

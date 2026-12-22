@@ -72,8 +72,7 @@ fn tall_fold_flipping_streaming_mid_open_at_pinned_end_never_blanks_viewport() {
         let thought_id = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("thought"))
             .unwrap()
             .id;
@@ -194,8 +193,7 @@ fn streaming_fold_collapse_settles_on_fold_spring_promptly() {
     let thought_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("thought"))
         .unwrap()
         .id;
@@ -346,12 +344,11 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
     let hdr_idx0 = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("hdr"))
+        .find_slot(|n| n.key.as_deref() == Some("hdr"))
         .unwrap();
 
-    // Splice `sidebar` before `scroll` so `scroll` shifts by +2 indices and `tree.built` clears.
+    // Splice `sidebar` before `scroll` so `tree.built` clears; under stable `SlotId`s `hdr`
+    // retains its slot (`hdr_idx0`) instead of shifting by +2.
     rt.update_retained(|s, _| {
         s.extra_nodes = true;
         s.badge.invalidate();
@@ -366,11 +363,9 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
     assert_eq!(
         rt.core()
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("hdr"))
+            .find_slot(|n| n.key.as_deref() == Some("hdr"))
             .unwrap(),
-        hdr_idx0 + 2,
+        hdr_idx0,
     );
 
     // Capturing explicit `keep_on_screen` and collapsing `turn` before the next paint must preserve
@@ -402,8 +397,7 @@ fn sticky_fold_collapse_after_retained_splice_preserves_keep_on_screen() {
     let turn_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("turn"))
         .unwrap()
         .id;

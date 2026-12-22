@@ -131,11 +131,135 @@ const _: () = assert!(is_sorted_roles(&LANDMARK_ROLES) && is_sorted_roles(&PRESS
     #[doc(hidden)] pub nodes_gen: u64,
 }
 
-/// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
-/// document-order (`tab_index <= 0`) nodes, tie-broken by tree index.
-#[inline] #[doc(hidden)] pub fn tab_sort_key(tree: &types::TreeState, i: usize) -> (i32, usize) {
+/// Sequential Tab-order priority rank for node `i`: positive `tab_index` values ascending before
+/// document-order (`tab_index <= 0`) nodes (`i32::MAX`).
+#[inline]
+pub(crate) fn tab_order_rank(tree: &types::TreeState, i: usize) -> i32 {
     let n = tree.node(i).focus.order;
-    (if n > 0 { n } else { i32::MAX }, i)
+    if n > 0 { n } else { i32::MAX }
+}
+
+/// Compares two live slots `a` and `b` in exact `SlotTopo` DFS pre-order, falling back to
+/// `a.cmp(&b)` when topology is unsynced or either slot does not reach `tree.root_slot()`.
+#[inline]
+pub(crate) fn cmp_preorder(tree: &types::TreeState, a: usize, b: usize) -> std::cmp::Ordering {
+    if a == b {
+        return std::cmp::Ordering::Equal;
+    }
+    if !tree.topo_is_synced() || !tree.is_alive(a) || !tree.is_alive(b) {
+        return a.cmp(&b);
+    }
+    let Some(root) = tree.root_slot() else {
+        return a.cmp(&b);
+    };
+    let mut pa = [0usize; 64];
+    let mut pb = [0usize; 64];
+    let collect = |mut cur: usize, buf: &mut [usize; 64]| -> Option<usize> {
+        let mut len = 0usize;
+        loop {
+            if len >= buf.len() {
+                return None;
+            }
+            buf[len] = cur;
+            len += 1;
+            if cur == root {
+                buf[..len].reverse();
+                return Some(len);
+            }
+            cur = tree.parent_of(cur)?;
+        }
+    };
+    let (Some(la), Some(lb)) = (collect(a, &mut pa), collect(b, &mut pb)) else {
+        return cmp_preorder_deep(tree, root, a, b);
+    };
+    cmp_preorder_paths(tree, &pa[..la], &pb[..lb], a, b)
+}
+
+#[cold]
+#[inline(never)]
+fn cmp_preorder_deep(tree: &types::TreeState, root: usize, a: usize, b: usize) -> std::cmp::Ordering {
+    let limit = tree.live_len();
+    let collect = |mut cur: usize| -> Option<Vec<usize>> {
+        let mut rev = Vec::new();
+        for _ in 0..limit {
+            rev.push(cur);
+            if cur == root {
+                rev.reverse();
+                return Some(rev);
+            }
+            cur = tree.parent_of(cur)?;
+        }
+        None
+    };
+    let (Some(pa), Some(pb)) = (collect(a), collect(b)) else {
+        return a.cmp(&b);
+    };
+    cmp_preorder_paths(tree, &pa, &pb, a, b)
+}
+
+#[inline]
+fn cmp_preorder_paths(
+    tree: &types::TreeState,
+    pa: &[usize],
+    pb: &[usize],
+    a: usize,
+    b: usize,
+) -> std::cmp::Ordering {
+    let limit = tree.live_len();
+    for (&ca, &cb) in pa.iter().zip(pb.iter()) {
+        if ca != cb {
+            let mut cur = tree.next_sibling(ca);
+            for _ in 0..limit {
+                let Some(s) = cur else { break };
+                if s == cb {
+                    return std::cmp::Ordering::Less;
+                }
+                cur = tree.next_sibling(s);
+            }
+            return std::cmp::Ordering::Greater;
+        }
+    }
+    pa.len().cmp(&pb.len()).then_with(|| a.cmp(&b))
+}
+
+/// Compares two live slots `a` and `b` in sequential Tab order (positive `tab_index` ascending,
+/// then document-order nodes, tie-broken by `SlotTopo` DFS pre-order).
+#[inline]
+pub(crate) fn cmp_tab_order(tree: &types::TreeState, a: usize, b: usize) -> std::cmp::Ordering {
+    tab_order_rank(tree, a)
+        .cmp(&tab_order_rank(tree, b))
+        .then_with(|| cmp_preorder(tree, a, b))
+}
+
+/// Tab-order placement anchor for an unmounted virtual-list row relative to `SlotTopo`.
+#[derive(Clone, Copy)]
+pub(crate) struct VirtualTabKey {
+    pub(crate) order_rank: i32,
+    pub(crate) after_subtree: usize,
+    pub(crate) include_descendants: bool,
+}
+
+impl VirtualTabKey {
+    #[inline]
+    pub(crate) fn follows(self, tree: &types::TreeState, j: usize) -> bool {
+        let rj = tab_order_rank(tree, j);
+        if rj != self.order_rank {
+            return rj < self.order_rank;
+        }
+        if j == self.after_subtree {
+            return true;
+        }
+        if self.include_descendants && tree.contains_descendant(self.after_subtree, j) {
+            return true;
+        }
+        cmp_preorder(tree, j, self.after_subtree) == std::cmp::Ordering::Less
+    }
+}
+
+/// Sequential Tab-order sort key for node `i`: positive `tab_index` values ascending before
+/// document-order (`tab_index <= 0`) nodes, tie-broken by tree slot index.
+#[inline] #[doc(hidden)] pub fn tab_sort_key(tree: &types::TreeState, i: usize) -> (i32, usize) {
+    (tab_order_rank(tree, i), i)
 }
 
 /// Bounds- and cycle-safe ancestor iterator over `tree`, starting at `start` (inclusive) and

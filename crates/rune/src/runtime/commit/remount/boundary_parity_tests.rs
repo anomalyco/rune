@@ -63,13 +63,13 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
         "{label}: node count mismatch"
     );
 
-    for (i, (a, b)) in cand_tree.iter_nodes().zip(ref_tree.iter_nodes()).enumerate() {
+    for (i, ((sa, a), (sb, b))) in cand_tree.walk_nodes().zip(ref_tree.walk_nodes()).enumerate() {
         let p = a.path.as_str();
         assert_eq!(p, b.path.as_str(), "{label}: path mismatch at node {i}");
         assert_eq!(a.key, b.key, "{label}: key mismatch at node {i} ({p:?})");
         assert_eq!(
-            a.parent(),
-            b.parent(),
+            a.parent().and_then(|pp| cand_tree.get_node(pp)).map(|n| n.path.as_str()),
+            b.parent().and_then(|pp| ref_tree.get_node(pp)).map(|n| n.path.as_str()),
             "{label}: parent mismatch at node {i} ({p:?})"
         );
         assert_eq!(
@@ -78,13 +78,13 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             "{label}: flags mismatch at node {i} ({p:?})"
         );
         assert_eq!(
-            rect_bits(cand_core.node_local(i)),
-            rect_bits(ref_core.node_local(i)),
+            rect_bits(cand_core.node_local(sa)),
+            rect_bits(ref_core.node_local(sb)),
             "{label}: local mismatch at {i} ({p:?})"
         );
         assert_eq!(
-            cand_core.node_target(i).map(f32::to_bits),
-            ref_core.node_target(i).map(f32::to_bits),
+            cand_core.node_target(sa).map(f32::to_bits),
+            ref_core.node_target(sb).map(f32::to_bits),
             "{label}: target mismatch at {i} ({p:?})"
         );
         assert_eq!(
@@ -115,7 +115,7 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             b.text_layout().is_some(),
             "{label}: text_layout presence at {i}"
         );
-        if let (Some(la), Some(lb), Some(sa), Some(sb)) = (
+        if let (Some(la), Some(lb), Some(tsa), Some(tsb)) = (
             a.text_layout(),
             b.text_layout(),
             a.text_spec(),
@@ -150,16 +150,16 @@ pub(super) fn assert_bit_exact_parity<S: 'static>(
             );
             let (ea, oa) = text_layout::text_extent(
                 cand_core.node_inset(a),
-                sa,
+                tsa,
                 va,
-                { let (w, h) = cand_core.node_size(a); let [x, y] = cand_core.node_origin(i); [x, y, w, h] },
+                { let (w, h) = cand_core.node_size(a); let [x, y] = cand_core.node_origin(sa); [x, y, w, h] },
                 scale,
             );
             let (eb, ob) = text_layout::text_extent(
                 ref_core.node_inset(b),
-                sb,
+                tsb,
                 vb,
-                { let (w, h) = ref_core.node_size(b); let [x, y] = ref_core.node_origin(i); [x, y, w, h] },
+                { let (w, h) = ref_core.node_size(b); let [x, y] = ref_core.node_origin(sb); [x, y, w, h] },
                 scale,
             );
             assert_eq!(

@@ -11,16 +11,11 @@ use super::*;
 #[doc(hidden)] pub struct Finder {
     next: usize,
     built: bool,
-    partial: bool,
     #[doc(hidden)] pub map: HashMap<NodeId, usize>,
     #[cfg(debug_assertions)]
     old_ptr: usize,
     #[cfg(debug_assertions)]
     old_len: usize,
-    #[cfg(debug_assertions)]
-    skip_ptr: usize,
-    #[cfg(debug_assertions)]
-    skip_len: usize,
     #[cfg(any(test, feature = "test-helpers"))]
     builds: usize,
     #[cfg(any(test, feature = "test-helpers"))]
@@ -41,7 +36,6 @@ impl Finder {
         if self.built {
             self.map.clear();
             self.built = false;
-            self.partial = false;
         }
     }
 
@@ -56,12 +50,12 @@ impl Finder {
         self.find_inner(
             old.len(),
             #[cfg(debug_assertions)]
+            old.len(),
+            #[cfg(debug_assertions)]
             old.first().map_or(0, |n| std::ptr::from_ref(n) as usize),
             |i| old.get(i).map(|n| n.id),
             |f| for (i, n) in old.iter().enumerate() { f(i, n.id); },
             id,
-            &[],
-            false,
         )
     }
 
@@ -71,157 +65,63 @@ impl Finder {
         self.find_inner(
             old.live_len(),
             #[cfg(debug_assertions)]
-            old.get_node(0).map_or(0, |n| std::ptr::from_ref(n) as usize),
+            old.slot_cap(),
+            #[cfg(debug_assertions)]
+            old.storage_ptr(),
             |i| old.get_node(i).map(|n| n.id),
             |f| for (i, n) in old.walk_nodes() { f(i, n.id); },
             id,
-            &[],
-            false,
         )
     }
 
-    /// Like [`Self::find`], skipping matched `CleanApplySpan` old intervals when lazily populating
-    /// `map` so newly mounted nodes outside resting spans never trigger an `O(N)` full-tree index.
+    /// Resolves `id` in a pre-commit [`types::OldTreeView`] without building a map.
     #[inline]
-    #[doc(hidden)] pub fn find_skipping(
+    #[doc(hidden)] pub fn find_old(
         &mut self,
-        old: &[Node],
+        old: &types::OldTreeView<'_>,
+        hint: Option<usize>,
         id: NodeId,
-        skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
     ) -> Option<usize> {
-        self.find_inner(
-            old.len(),
-            #[cfg(debug_assertions)]
-            old.first().map_or(0, |n| std::ptr::from_ref(n) as usize),
-            |i| old.get(i).map(|n| n.id),
-            |f| for (i, n) in old.iter().enumerate() { f(i, n.id); },
-            id,
-            skip,
-            !skip.is_empty(),
-        )
+        old.old_slot_by_id(id, hint)
     }
 
-    /// [`Self::find_skipping`] backed by `TreeState` slot helpers.
-    #[inline]
-    #[doc(hidden)] pub fn find_skipping_in_tree(
-        &mut self,
-        old: &types::TreeState,
-        id: NodeId,
-        skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
-    ) -> Option<usize> {
-        self.find_inner(
-            old.live_len(),
-            #[cfg(debug_assertions)]
-            old.get_node(0).map_or(0, |n| std::ptr::from_ref(n) as usize),
-            |i| old.get_node(i).map(|n| n.id),
-            |f| for (i, n) in old.walk_nodes() { f(i, n.id); },
-            id,
-            skip,
-            !skip.is_empty(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
     #[inline]
     fn find_inner(
         &mut self,
-        n_old: usize,
+        reserve_len: usize,
+        #[cfg(debug_assertions)] old_len: usize,
         #[cfg(debug_assertions)] old_ptr: usize,
         id_at: impl Fn(usize) -> Option<NodeId>,
         for_all: impl FnOnce(&mut dyn FnMut(usize, NodeId)),
         id: NodeId,
-        skip: &[crate::runtime::commit::memo_reuse::CleanApplySpan],
-        allow_partial: bool,
     ) -> Option<usize> {
         #[cfg(debug_assertions)]
         if self.built {
             debug_assert!(
-                n_old == self.old_len && (n_old == 0 || old_ptr == self.old_ptr),
+                old_len == self.old_len && (old_len == 0 || old_ptr == self.old_ptr),
                 "Finder reused across distinct old_nodes slices without reset()",
             );
-            if self.partial && allow_partial {
-                debug_assert!(
-                    skip.len() == self.skip_len && (skip.is_empty() || skip.as_ptr() as usize == self.skip_ptr),
-                    "Finder partial map reused across distinct CleanApplySpan slices",
-                );
-            }
         }
         let at = match id_at(self.next) {
             Some(nid) if nid == id => self.next,
             _ => {
-                if !self.built || (self.partial && !allow_partial) {
+                if !self.built {
                     self.map.clear();
-                    if allow_partial && !skip.is_empty() {
-                        let ordered = skip.windows(2).all(|w| w[0].old_start + w[0].len <= w[1].old_start);
-                        if ordered {
-                            let mut cur = 0usize;
-                            for sp in skip {
-                                if sp.len == 0 { continue; }
-                                let s = sp.old_start.min(n_old);
-                                let e = sp.old_start.saturating_add(sp.len).min(n_old);
-                                for idx in cur..s {
-                                    if let Some(nid) = id_at(idx) {
-                                        self.map.insert(nid, idx);
-                                        #[cfg(any(test, feature = "test-helpers"))]
-                                        { self.indexed += 1; }
-                                    }
-                                }
-                                cur = cur.max(e);
-                            }
-                            for idx in cur..n_old {
-                                if let Some(nid) = id_at(idx) {
-                                    self.map.insert(nid, idx);
-                                    #[cfg(any(test, feature = "test-helpers"))]
-                                    { self.indexed += 1; }
-                                }
-                            }
-                        } else {
-                            let mut ranges: Vec<(usize, usize)> = skip
-                                .iter()
-                                .filter(|sp| sp.len > 0)
-                                .map(|sp| (sp.old_start.min(n_old), sp.old_start.saturating_add(sp.len).min(n_old)))
-                                .collect();
-                            rune_core::sort::small_sort_unstable_by(&mut ranges, |a, b| a.0 < b.0);
-                            let mut cur = 0usize;
-                            for (s, e) in ranges {
-                                for idx in cur..s {
-                                    if let Some(nid) = id_at(idx) {
-                                        self.map.insert(nid, idx);
-                                        #[cfg(any(test, feature = "test-helpers"))]
-                                        { self.indexed += 1; }
-                                    }
-                                }
-                                cur = cur.max(e);
-                            }
-                            for idx in cur..n_old {
-                                if let Some(nid) = id_at(idx) {
-                                    self.map.insert(nid, idx);
-                                    #[cfg(any(test, feature = "test-helpers"))]
-                                    { self.indexed += 1; }
-                                }
-                            }
-                        }
-                        self.partial = true;
-                    } else {
-                        let sparse = n_old.saturating_mul(4).max(128);
-                        if self.map.capacity() > sparse {
-                            self.map.shrink_to(n_old.max(64));
-                        }
-                        self.map.reserve(n_old);
-                        for_all(&mut |i, nid| {
-                            self.map.insert(nid, i);
-                            #[cfg(any(test, feature = "test-helpers"))]
-                            { self.indexed += 1; }
-                        });
-                        self.partial = false;
+                    let sparse = reserve_len.saturating_mul(4).max(128);
+                    if self.map.capacity() > sparse {
+                        self.map.shrink_to(reserve_len.max(64));
                     }
+                    self.map.reserve(reserve_len);
+                    for_all(&mut |i, nid| {
+                        self.map.insert(nid, i);
+                        #[cfg(any(test, feature = "test-helpers"))]
+                        { self.indexed += 1; }
+                    });
                     self.built = true;
                     #[cfg(debug_assertions)]
                     {
                         self.old_ptr = old_ptr;
-                        self.old_len = n_old;
-                        self.skip_ptr = skip.as_ptr() as usize;
-                        self.skip_len = skip.len();
+                        self.old_len = old_len;
                     }
                     #[cfg(any(test, feature = "test-helpers"))]
                     { self.builds += 1; }
@@ -439,6 +339,25 @@ impl LiveColors {
     }
 }
 
+/// [`commit_cold_paint`] variant reading the pre-commit [`Visual`] from [`types::OldTreeView`].
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn commit_cold_paint_old(
+    scene: &mut Scene,
+    retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
+    old: &types::OldTreeView<'_>,
+    id: NodeId,
+    vis: &Visual,
+    old_slot: Option<usize>,
+    live: LiveColors,
+    spring_c: Spring,
+    spring_l: Spring,
+    instant: bool,
+    reduced_motion: bool,
+) -> bool {
+    let prev = old_slot.and_then(|o| old.old_node(o)).map(|n| &n.vis);
+    commit_cold_paint_with_prev(scene, retreating_shadows, prev, id, vis, live, spring_c, spring_l, instant, reduced_motion)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn commit_cold_paint(
     scene: &mut Scene,
@@ -453,12 +372,24 @@ impl LiveColors {
     instant: bool,
     reduced_motion: bool,
 ) -> bool {
+    let prev = old.map(|o| &old_nodes[o].vis);
+    commit_cold_paint_with_prev(scene, retreating_shadows, prev, id, vis, live, spring_c, spring_l, instant, reduced_motion)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_cold_paint_with_prev(
+    scene: &mut Scene,
+    retreating_shadows: &mut HashMap<NodeId, Vec<crate::runtime::motion::tracks::RetreatingShadow>>,
+    prev: Option<&Visual>,
+    id: NodeId,
+    vis: &Visual,
+    live: LiveColors,
+    spring_c: Spring,
+    spring_l: Spring,
+    instant: bool,
+    reduced_motion: bool,
+) -> bool {
     use crate::runtime::motion::tracks::RetreatingShadow;
-    fn prev_vis<'a>(old_nodes: &'a [Node], vis: &'a Visual, old: Option<usize>) -> Option<&'a Visual> {
-        let o = old?;
-        Some(if old_nodes[o].is_moved_stub() { vis } else { &old_nodes[o].vis })
-    }
-    let prev = prev_vis(old_nodes, vis, old);
     let fade_instant = instant || reduced_motion || spring_c == Spring::NONE;
     let prev_retreating = if retreating_shadows.is_empty() { None } else { retreating_shadows.remove(&id) };
     let mut next_retreating: Vec<RetreatingShadow> = Vec::new();
@@ -566,7 +497,7 @@ impl LiveColors {
         retreating_shadows.insert(id, next_retreating);
     }
     if let Some(&g) = vis.gradient.as_deref() {
-        let was = prev_vis(old_nodes, vis, old).and_then(|o| o.gradient.as_deref().copied());
+        let was = prev.and_then(|o| o.gradient.as_deref().copied());
         for k in 0..2 {
             if !live.gradient[k] {
                 commit_paint(scene, id, P_GRADIENT[k], was.map(|w| w[k]), g[k], spring_c, instant);
@@ -575,15 +506,15 @@ impl LiveColors {
     }
     if let Some(rg) = &vis.radial {
         for (k, &(_, c)) in rg.stops.iter().take(P_RADIAL.len()).enumerate() {
-            let was = prev_vis(old_nodes, vis, old).and_then(|o| o.radial.as_ref()?.stops.get(k).map(|s| s.1));
+            let was = prev.and_then(|o| o.radial.as_ref()?.stops.get(k).map(|s| s.1));
             commit_paint(scene, id, P_RADIAL[k], was, c, spring_c, instant);
         }
     }
     if let Some(ol) = vis.outline {
-        let was = prev_vis(old_nodes, vis, old).and_then(|o| o.outline.map(|w| w.color));
+        let was = prev.and_then(|o| o.outline.map(|w| w.color));
         commit_paint(scene, id, P_OUTLINE, was, ol.color, spring_c, instant);
     }
-    let was_b = prev_vis(old_nodes, vis, old).map(|o| o.brightness);
+    let was_b = prev.map(|o| o.brightness);
     let to_b = vis.brightness;
     if was_b != Some(to_b) || (instant && scene.store().has(id, P_BRIGHTNESS)) {
         let anim = vis.brightness_motion.as_deref().copied().unwrap_or(spring_c.into());
@@ -603,28 +534,25 @@ impl LiveColors {
     dropped_retreating
 }
 
-/// True when `nodes[i]` has the same parent, frame, visual, text colour, transition and
-/// resting scene state as `old_nodes[old]`, so `apply`'s per-node diff has nothing to move.
+/// True when `tree.node(i)` has the same parent, frame, visual, text colour, transition and
+/// resting scene state as `old.old_node(old_slot)`, so `apply`'s per-node diff has nothing to move.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn unchanged_node_resting(
     tree: &types::TreeState,
+    old: &types::OldTreeView<'_>,
     scene: &Scene,
     motion: &crate::runtime::tracks::MotionState,
-    nodes: &[Node],
     new_geom: types::NodeGeom<'_>,
     old_geom: types::NodeGeom<'_>,
     i: usize,
-    old: Option<usize>,
+    old_slot: Option<usize>,
     scene_rect: MRect,
     parent_virtual: Option<&crate::el::virtual_list::VirtualList>,
     reorder_jump: impl FnOnce() -> f32,
 ) -> bool {
-    let Some(o_idx) = old else { return false };
-    let o = tree.node(o_idx);
-    if o.is_moved_stub() {
-        return false;
-    }
-    let n = &nodes[i];
+    let Some(o_idx) = old_slot else { return false };
+    let Some(o) = old.old_node(o_idx) else { return false };
+    let n = tree.node(i);
     if o.deferred_offscreen() != n.deferred_offscreen() {
         return false;
     }
@@ -646,14 +574,14 @@ impl LiveColors {
                 })
             })
     };
-    new_geom.local(nodes, i) == old_geom.local_with_parent(o, o.parent().and_then(|p| tree.get_node(p)))
+    new_geom.local_tree(tree, i) == old_geom.local_old(old, o_idx)
         && n.hidden() == o.hidden()
         && !n.vis_flags.ride_trailing()
         && !o.vis_flags.ride_trailing()
         && !o.scale_track()
         && n.static_scale == 1.0
         && !o.group_fade()
-        && n.parent().map(|p| nodes[p].id) == o.parent().map(|p| tree.node(p).id)
+        && n.parent().map(|p| tree.node(p).id) == o.parent().and_then(|p| old.old_node(p).map(|pn| pn.id))
         && plain_cold(n)
         && plain_cold(o)
         && (motion.flying.is_empty() || !motion.flying.iter().any(|f| f.0 == n.id))
@@ -667,6 +595,6 @@ impl LiveColors {
         })
         && scene.is_resting_at(n.id, scene_rect)
         && (motion.stacks.is_empty()
-            || n.parent().is_none_or(|p| nodes[p].growth.is_none())
+            || n.parent().is_none_or(|p| tree.node(p).growth.is_none())
             || reorder_jump() == 0.0)
 }

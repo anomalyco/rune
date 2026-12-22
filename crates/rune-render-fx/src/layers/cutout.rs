@@ -212,26 +212,41 @@ pub fn detect_inline_cutouts(
 impl LayersCutoutFxExt for crate::Renderer {
     /// Marks eligible leaf cutout layers in `self.layers.plan` before isolation feature checks.
     fn detect_inline_cutouts(&mut self, instances: &[Instance]) {
-        #[cfg(feature = "media")]
-        let surface_positions: Vec<u32> = match &self.surfaces {
-            Some(s) if !s.is_empty() => {
-                let mut pos: Vec<u32> = (0..s.len()).map(|idx| s.before_instance(idx)).collect();
-                rune_core::sort::sort_u32(&mut pos);
-                pos
-            }
-            _ => Vec::new(),
-        };
-        #[cfg(not(feature = "media"))]
-        let surface_positions: [u32; 0] = [];
         let Some(fx) = self.layers.fx.layers_mut() else {
             return;
         };
-        detect_inline_cutouts(
-            &mut fx.plan,
-            instances,
-            &surface_positions,
-            &mut fx.inline_cutouts,
-        );
+        let has_candidate = fx.plan.iter().any(|l| {
+            l.inline_cutout == InlineCutout::None
+                && layer_is_plain_cutout(l)
+                && l.end > l.begin.saturating_add(1)
+        });
+        if !has_candidate {
+            fx.inline_cutouts.clear();
+            #[cfg(feature = "media")]
+            if self.surfaces.as_ref().is_none_or(|s| s.is_empty())
+                && let Some(c) = fx.cutout.as_mut()
+            {
+                drop_shadow::clear_media_before(&mut c.media_before);
+            }
+            return;
+        }
+        #[cfg(feature = "media")]
+        {
+            let mut fallback = Vec::new();
+            let buf = match fx.cutout.as_mut() {
+                Some(c) => &mut c.media_before,
+                None => &mut fallback,
+            };
+            match &self.surfaces {
+                Some(s) if !s.is_empty() => {
+                    drop_shadow::collect_sorted_surface_befores(s.len(), |i| s.before_instance(i), buf);
+                }
+                _ => drop_shadow::clear_media_before(buf),
+            }
+            detect_inline_cutouts(&mut fx.plan, instances, buf.as_slice(), &mut fx.inline_cutouts);
+        }
+        #[cfg(not(feature = "media"))]
+        detect_inline_cutouts(&mut fx.plan, instances, &[], &mut fx.inline_cutouts);
     }
 
     /// Ensures the lazy inline cutout pipeline exists for every active target format when this
@@ -264,17 +279,20 @@ impl LayersCutoutFxExt for crate::Renderer {
     /// Uploads uniform blocks for this frame's inline leaf cutouts.
     fn upload_inline_cutouts(&mut self, device: &rune_gpu::Device, staging: &rune_staging::Staging) {
         if self.layers.fx.layers_ref().is_some_and(|fx| fx.cutout.is_some() && !fx.inline_cutouts.is_empty()) {
+            let in_flight = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+                || self.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0;
             let ctx = self.descriptor_ctx(staging);
             let core = &mut self.layers;
             if let Some(layers) = core.fx.layers_mut()
                 && let Some(cache) = layers.cutout.as_mut()
             {
-                cache.upload(
+                cache.upload_with_shrink(
                     device,
                     staging,
                     &layers.inline_cutouts,
                     ctx,
                     &mut core.descriptor_commit,
+                    !in_flight,
                 );
             }
         }

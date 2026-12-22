@@ -428,15 +428,16 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
 
     let present = rt.tree.present_count();
     assert_eq!(present, 1, "only root must remain mounted after removing fading screen");
-    if rt.core().commit.layout.supports_subtree_layout() {
-        assert!(
-            rt.core().commit.layout.storage_stats().slot_capacity < 400,
-            "LayoutStore must compact below retired nodes' old SlotIds"
-        );
-    }
     let vp_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("vp")).unwrap();
     let wrapper_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("wrapper")).unwrap();
-    assert!(rt.tree.is_exiting(vp_idx) && rt.tree.is_exiting(wrapper_idx), "exiting scroll subtree must sit in retired tail");
+    assert!(rt.tree.is_exiting(vp_idx) && rt.tree.is_exiting(wrapper_idx), "exiting scroll subtree must remain in exiting_slots");
+    if rt.core().commit.layout.supports_subtree_layout() {
+        // Under stable SlotIds, exiting slots stay pinned until `release_exiting_slots` on prune.
+        assert!(
+            rt.core().commit.layout.storage_stats().slot_capacity > wrapper_idx.max(vp_idx),
+            "exiting slots must remain pinned while fading"
+        );
+    }
     let wrapper_node = rt.tree.node(wrapper_idx);
     assert!(
         rt.core().commit.layout.mounted_style(wrapper_node.id.0, wrapper_node.taffy).is_none(),
@@ -461,6 +462,19 @@ fn exiting_scroll_subtree_with_active_nested_growth_survives_layout_compaction_t
         "scroll_overflow must preserve nested deficit without panicking: layout_ov={layout_ov}, ov={ov}, deficit={deficit_after}"
     );
     rt.frame(1.0 / 60.0);
+    // Once exits finish and prune, `LayoutStore` compacts cleanly below 400.
+    for _ in 0..360 {
+        rt.frame(1.0 / 60.0);
+        if !rt.tree.has_exiting() { break; }
+    }
+    assert!(!rt.tree.has_exiting());
+    rt.rest();
+    if rt.core().commit.layout.supports_subtree_layout() {
+        assert!(
+            rt.core().commit.layout.storage_stats().slot_capacity < 400,
+            "LayoutStore must compact once exiting nodes finish and prune"
+        );
+    }
 }
 
 #[test]
@@ -560,13 +574,14 @@ fn panel_switch_nested_outer_and_inner_growth_survives_slot_recycling_and_preser
     let h_node = rt.tree.node(h_idx);
     assert!(rt.core().commit.layout.mounted_style(v_node.id.0, v_node.taffy).is_none());
     assert!(rt.core().commit.layout.mounted_style(h_node.id.0, h_node.taffy).is_none());
-    let recycled_row = rt.tree
-        .iter_present_nodes()
-        .find(|n| n.taffy == v_node.taffy && n.id != v_node.id)
-        .expect("a live horizontal row() must recycle retired v-wrap's SlotId");
+    // Under stable SlotIds, no live present node may reuse `v-wrap`'s pinned SlotId while exiting.
     assert!(
-        !nested::node_stacks_vertically(&rt.commit.layout, recycled_row),
-        "recycled SlotId owner must be a live horizontal row()"
+        rt.tree.iter_present_nodes().all(|n| n.taffy != v_node.taffy),
+        "live nodes must not steal an actively exiting node's pinned SlotId"
+    );
+    assert!(
+        rt.tree.iter_present_nodes().all(|n| n.taffy != h_node.taffy),
+        "live nodes must not steal an actively exiting h-wrap's pinned SlotId"
     );
     assert!(nested::node_stacks_vertically(&rt.commit.layout, v_node), "retired col() must preserve vertical axis despite row() slot recycling");
     assert!(nested::node_stacks_forward_vertically(&rt.commit.layout, v_node), "retired col() must preserve forward-vertical axis");

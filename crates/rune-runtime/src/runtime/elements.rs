@@ -193,6 +193,7 @@ impl RuntimeCore {
         let menu_held = self.menu_held_input();
         let sem_view = self.semantic_view();
         let flying_idx = commit::apply::flying::FlyingIndex::new(&self.motion.flying);
+        let mut slot_to_out = vec![u32::MAX; self.tree.slot_cap()];
         let mut elements: Vec<ElementInfo> =
             crate::runtime::semantic::hooks::with_accessible_name_lookup(sem_view, |accessible_name| {
                 let build = |i: usize| {
@@ -433,12 +434,29 @@ impl RuntimeCore {
                                 && n.vis.border_width() == 0.0 && n.vis.shadows.is_empty() && n.text().is_none() && n.vis.icon.is_none(),
                         })
                 };
+                let mut out = Vec::with_capacity(self.tree.live_len());
                 if self.tree.topo_is_synced() {
-                    self.tree.walk_present().chain(self.tree.exiting_slots()).filter_map(build).collect()
+                    for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
+                        if let Some(el) = build(i) {
+                            slot_to_out[i] = out.len() as u32;
+                            out.push(el);
+                        }
+                    }
                 } else {
-                    self.tree.walk_nodes().filter_map(|(i, _)| build(i)).collect()
+                    for (i, _) in self.tree.walk_nodes() {
+                        if let Some(el) = build(i) {
+                            slot_to_out[i] = out.len() as u32;
+                            out.push(el);
+                        }
+                    }
                 }
+                out
             });
+        for el in &mut elements {
+            el.parent = el.parent.and_then(|ps| {
+                slot_to_out.get(ps).copied().filter(|&idx| idx != u32::MAX).map(|idx| idx as usize)
+            });
+        }
         for f in self.motion.flights() {
             let r = if self.reduced_motion { f.source } else { f.presented };
             let c = if self.reduced_motion { f.source_clip } else { f.clip };

@@ -706,8 +706,7 @@ fn help_target_ref_shares_node_path_and_native_regions_reuse_capacity() {
     rt.frame(0.0);
     let row_ptr = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("wide-row"))
         .expect("wide-row node")
         .path

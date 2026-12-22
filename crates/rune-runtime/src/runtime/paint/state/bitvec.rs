@@ -87,7 +87,7 @@ impl BitVec {
     }
 
     #[inline(always)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn set(&mut self, idx: usize, val: bool) {
         assert!(idx < self.len, "BitVec index {idx} out of bounds for len {}", self.len);
         let mask = 1u64 << (idx & 63);
@@ -100,7 +100,7 @@ impl BitVec {
     }
 
     #[inline(always)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn or_assign(&mut self, idx: usize, val: bool) {
         assert!(idx < self.len, "BitVec index {idx} out of bounds for len {}", self.len);
         self.words[idx >> 6] |= u64::from(val) << (idx & 63);
@@ -124,6 +124,12 @@ impl BitVec {
     #[inline]
     #[doc(hidden)] pub fn all_zeros(&self) -> bool {
         self.words.iter().all(|&w| w == 0)
+    }
+
+    /// Raw packed 64-bit word slice backing `0..self.len`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn words(&self) -> &[u64] {
+        &self.words
     }
 
     /// True when any bit in `start..end` is `1` (word-at-a-time scan).
@@ -208,7 +214,7 @@ impl BitVec {
     }
 
     /// Copies `len` bits from `src[src_start..src_start + len]` into `self[dst..dst + len]`.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn copy_range_from(
         &mut self,
         dst: usize,
@@ -316,7 +322,7 @@ impl Index<usize> for BitVec {
     type Output = bool;
 
     #[inline(always)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn index(&self, idx: usize) -> &bool {
         assert!(idx < self.len, "BitVec index {idx} out of bounds for len {}", self.len);
         if (self.words[idx >> 6] & (1u64 << (idx & 63))) != 0 { &TRUE } else { &FALSE }

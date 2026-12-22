@@ -66,20 +66,18 @@ fn a_resize_alone_lays_the_tree_out_again_without_the_view_as_a_full_commit_woul
     }
 }
 
-/// A resize lays out into the node buffer the last commit let go of, as a flatten does.
+/// A resize lays out into the node slot buffer in place without swapping or reallocating.
 #[test]
 fn a_resize_reuses_the_last_commits_node_buffer() {
     let mut rt = Runtime::new(0, paragraphs, (700.0, 600.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    // The first commit let go of an empty buffer.
     rt.invalidate();
     rt.frame(1.0 / 120.0);
+    let ptr = rt.tree.storage_ptr();
     for w in [600.0, 420.0, 300.0] {
-        let (spare, last) = (rt.tree.spare_nodes.as_ptr().addr(), rt.tree.storage_ptr());
-        assert!(rt.tree.spare_nodes.capacity() >= rt.tree.live_len());
+        assert!(rt.tree.slots_capacity_for_test() >= rt.tree.live_len());
         assert_eq!(resize(&mut rt, w, 2.0), 0, "at {w}");
-        assert_eq!(rt.tree.storage_ptr(), spare, "at {w}");
-        assert_eq!(rt.tree.spare_nodes.as_ptr().addr(), last, "at {w}");
+        assert_eq!(rt.tree.storage_ptr(), ptr, "at {w}");
     }
 }
 

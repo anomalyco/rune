@@ -6,6 +6,8 @@
 //! both one-shot [`crate::Highlighter`] and incremental [`crate::HighlightSession`] (including
 //! sub-line byte budgets and early state convergence) produce bit-exact Zed capture tokens.
 
+#[cfg(test)]
+mod fast_scan_tests;
 mod quotes;
 #[cfg(test)]
 mod quotes_tests;
@@ -24,9 +26,10 @@ use quotes::{
     scan_single_quote, scan_single_quote_or_lifetime, try_prefixed_literal,
 };
 use scan::{
-    classify_ident, floor_or_ceil_char_boundary, is_ascii_ident_start, is_call_suffix,
-    is_value_end_byte, push_run, scan_ascii_or_unicode_ident, scan_block_comment, scan_ident_from,
-    scan_number, scan_strict_ident, try_hash_attribute, try_hash_directive, try_hex_color,
+    classify_ident, find_either_byte, floor_or_ceil_char_boundary, is_ascii_ident_start,
+    is_call_suffix, is_value_end_byte, push_run, scan_ascii_or_unicode_ident, scan_block_comment,
+    scan_ident_from, scan_number, scan_strict_ident, try_hash_attribute, try_hash_directive,
+    try_hex_color,
 };
 
 pub(super) const TOK_ATTRIBUTE: Token = Token(1);
@@ -217,21 +220,21 @@ pub(crate) fn is_plain_tag(name: &str) -> bool {
 /// Splits the next line from `bytes[from..]`, returning `(line_end_byte, next_line_start_byte, ending)`.
 #[inline]
 pub(crate) fn next_line_span(bytes: &[u8], from: usize) -> (usize, usize, LineEnding) {
-    let mut i = from;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => return (i, i + 1, LineEnding::Lf),
-            b'\r' => {
-                return if bytes.get(i + 1) == Some(&b'\n') {
-                    (i, i + 2, LineEnding::Crlf)
-                } else {
-                    (i, i + 1, LineEnding::Cr)
-                };
-            }
-            _ => i += 1,
-        }
+    let len = bytes.len();
+    if from >= len {
+        return (len, len, LineEnding::None);
     }
-    (bytes.len(), bytes.len(), LineEnding::None)
+    let i = from + find_either_byte(&bytes[from..], b'\n', b'\r');
+    if i >= len {
+        return (len, len, LineEnding::None);
+    }
+    if bytes[i] == b'\n' {
+        (i, i + 1, LineEnding::Lf)
+    } else if bytes.get(i + 1) == Some(&b'\n') {
+        (i, i + 2, LineEnding::Crlf)
+    } else {
+        (i, i + 1, LineEnding::Cr)
+    }
 }
 
 /// Stateless one-shot [`Lang::AUTO`](crate::Lang::AUTO) highlighting over `src`, appending token
@@ -674,8 +677,8 @@ pub(crate) fn lex_line_slice(
 /// Sorted sub-range of packed keyword entries inside `KW_POOL` / `KW_OFFS`.
 #[derive(Clone, Copy)]
 pub(super) struct KwSet {
-    start: usize,
-    end: usize,
+    pub(super) start: usize,
+    pub(super) end: usize,
 }
 
 impl KwSet {
@@ -710,7 +713,7 @@ impl KwSet {
 }
 
 #[inline]
-fn kw_at(idx: usize) -> &'static str {
+pub(super) fn kw_at(idx: usize) -> &'static str {
     let start = usize::from(KW_OFFS[idx]);
     let end = usize::from(KW_OFFS[idx + 1]);
     &KW_POOL[start..end]
@@ -728,7 +731,7 @@ const _: () = {
     assert!(KW_POOL.len() <= u16::MAX as usize);
 };
 
-const KW_POOL: &str = concat!(
+pub(super) const KW_POOL: &str = concat!(
     "adocansiasciiasciidocimbalogsmarkomathno-highlightnohighlightnoneoffoutputplainplaintextr",
     "awrestructuredtextrststderrstdoutterminaltexttxtawaitbreakcasecatchcontinuedefaultdeferdo",
     "elifelseerrdeferexceptfallthroughfinallyforgotohandleifloopmatchperformraiseresumereturns",
@@ -750,7 +753,7 @@ const KW_POOL: &str = concat!(
     "alpragmaraw_unionshared_nilsimdsoatypeundefversionwarning",
 );
 
-static KW_OFFS: [u16; KW_COUNT + 1] = [
+pub(super) const KW_OFFS_DATA: [u16; KW_COUNT + 1] = [
     0, 4, 8, 13, 21, 25, 29, 34, 38, 50, 61, 65, 68, 74, 79, 88, 91, 107, 110, 116, 122, 130, 134,
     137, 142, 147, 151, 156, 164, 171, 176, 178, 182, 186, 194, 200, 211, 218, 221, 225, 231, 233,
     237, 242, 249, 254, 260, 266, 272, 278, 282, 287, 290, 296, 301, 305, 310, 315, 318, 323, 327,
@@ -771,62 +774,6 @@ static KW_OFFS: [u16; KW_COUNT + 1] = [
     1604, 1610, 1619, 1629, 1633, 1636, 1640, 1645, 1652, 1659,
 ];
 
-#[cfg(test)]
-mod kw_table_tests {
-    use super::{
-        BUILTIN_CONSTANTS, BUILTIN_TYPES, CONTROL_KEYWORDS, KEYWORDS, KW_COUNT, KW_OFFS, KW_POOL,
-        PLAIN_TAGS, PREPROC_DIRECTIVES, is_plain_tag, kw_at,
-    };
-
-    #[test]
-    fn packed_keyword_sets_are_valid_sorted_and_complete() {
-        assert_eq!(KW_OFFS.len(), KW_COUNT + 1);
-        assert!(KW_POOL.is_ascii());
-        assert_eq!(KW_OFFS[0], 0);
-        assert_eq!(usize::from(KW_OFFS[KW_COUNT]), KW_POOL.len());
-        for (i, pair) in KW_OFFS.windows(2).enumerate() {
-            let a = usize::from(pair[0]);
-            let b = usize::from(pair[1]);
-            assert!(a < b, "KW_OFFS non-increasing at {i}: {a} >= {b}");
-            assert!(KW_POOL.is_char_boundary(a));
-            assert!(KW_POOL.is_char_boundary(b));
-        }
-
-        let sets = [
-            ("PLAIN_TAGS", PLAIN_TAGS, 23usize),
-            ("CONTROL_KEYWORDS", CONTROL_KEYWORDS, 34),
-            ("BUILTIN_CONSTANTS", BUILTIN_CONSTANTS, 13),
-            ("KEYWORDS", KEYWORDS, 144),
-            ("BUILTIN_TYPES", BUILTIN_TYPES, 58),
-            ("PREPROC_DIRECTIVES", PREPROC_DIRECTIVES, 34),
-        ];
-        let mut cursor = 0usize;
-        for (label, set, expected_len) in sets {
-            assert_eq!(set.start, cursor, "{label} start mismatch");
-            assert_eq!(set.end - set.start, expected_len, "{label} len mismatch");
-            cursor = set.end;
-            let items: Vec<&str> = set.iter().collect();
-            assert_eq!(items.len(), expected_len);
-            for (i, &w) in items.iter().enumerate() {
-                assert_eq!(w, kw_at(set.start + i));
-                if i > 0 {
-                    assert!(
-                        items[i - 1] < w,
-                        "{label} out of order: {:?} >= {w:?}",
-                        items[i - 1]
-                    );
-                }
-                assert!(set.contains(w), "{label} missing {w:?}");
-            }
-            assert!(!set.contains(""), "{label} matched empty");
-            assert!(!set.contains("zzzz_not_a_keyword"), "{label} matched sentinel");
-        }
-        assert_eq!(cursor, KW_COUNT);
-
-        for tag in PLAIN_TAGS.iter() {
-            assert!(is_plain_tag(tag), "missing plain tag {tag:?}");
-            assert!(is_plain_tag(&tag.to_ascii_uppercase()), "missing upper plain tag {tag:?}");
-        }
-        assert!(!is_plain_tag("rust"));
-    }
-}
+// Keep `KW_OFFS_DATA` as `const` for compile-time `KW_HASH` construction and emit a single
+// `static` copy so runtime lookups share one `.rodata` table (matching `langs.rs`).
+static KW_OFFS: [u16; KW_COUNT + 1] = KW_OFFS_DATA;

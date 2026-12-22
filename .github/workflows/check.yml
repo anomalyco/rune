@@ -41,15 +41,15 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check-linux
+          shared-key: check-linux-dev-cold
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check workspace (lib, bins, tests, unified feature set)
         run: >-
-          cargo check --workspace --lib --bins --tests
+          cargo check --profile dev-cold --workspace --lib --bins --tests
           --features rune/speech,rune/hot,rune/test-support,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
       - name: Check isolated flat-core hello-400k
-        run: cargo check --locked -p hello-400k --bins
+        run: cargo check --locked --profile dev-cold -p hello-400k --bins
 
   wasm-check:
     runs-on: ubuntu-latest
@@ -60,15 +60,15 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check-wasm
+          shared-key: check-wasm-dev-cold
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check Web/Wasm core and guest targets
         run: |
-          cargo check-wasm
+          cargo check-wasm --profile dev-cold
           # dev full-runtime,webgl is already checked by clippy-wasm in clippy.yml.
           cargo check-webgl --release
-          cargo check --locked -p rune-spell -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
+          cargo check --locked --profile dev-cold -p rune-spell -p rune-image -p rune-text --no-default-features --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/mermaid-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
           cargo check --locked --manifest-path tools/spell-wasm/Cargo.toml --target wasm32-unknown-unknown --lib
 
@@ -81,13 +81,13 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: check-wasm-companions
+          shared-key: check-wasm-companions-dev-cold
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check Web/Wasm companion crates
         run: |
-          cargo check --locked -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
-          cargo check --locked -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update --target wasm32-unknown-unknown --lib
+          cargo check --locked --profile dev-cold -p rune-perf-monitor --features ui --target wasm32-unknown-unknown --lib
+          cargo check --locked --profile dev-cold -p rune-highlights -p rune-mermaid -p rune-spell -p rune-speech -p rune-update --target wasm32-unknown-unknown --lib
 
   windows-check:
     runs-on: windows-latest
@@ -98,14 +98,14 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: windows-check
+          shared-key: windows-check-dev-cold
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Check core Windows crates (lib, bins, tests, unified feature set)
         run: >-
-          cargo check
+          cargo check --profile dev-cold
           -p rune -p rune-headless -p rune-kit -p rune-kit-core -p rune-notify -p rune-speech -p rune-perf-monitor -p rune-update -p rune-win32
           --lib --bins --tests
           --features rune/speech,rune-kit/markdown,rune-kit/mermaid,rune-perf-monitor/ui,rune-update/packaging
       - name: Check isolated flat-core hello-400k
-        run: cargo check --locked -p hello-400k --bins
+        run: cargo check --locked --profile dev-cold -p hello-400k --bins

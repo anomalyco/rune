@@ -9,13 +9,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::pipelines::{DropShadowPipelines, make_accum_texture, make_r8_texture};
 use super::{
-    BLUR_CACHE_GRACE_FRAMES, ChildScopeBounds, DropShadowScratch, LAYER_DROP_SHADOW_PARAM,
+    BLUR_CACHE_GRACE_FRAMES, CacheKeyIndex, ChildScopeBounds, DropShadowScratch, LAYER_DROP_SHADOW_PARAM,
     LayerDropShadowDraw, MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, MAX_SPARE_R8,
     MAX_SPARE_R8_BYTES, R8SparePool, SPARE_R8_IDLE_FRAMES, StagedActive, StagedBlurPass,
     blur_dimensions, build_composite_plan, canon_bits, checked_accum_extent, checked_bucket_r8,
     checked_viewport, compute_content_bounds, push_blur_pass_uniforms, r8_dims_fit,
     should_retain_work_r8, take_pooled_blur_jobs,
 };
+#[cfg(feature = "media")]
+use super::{clear_media_before, collect_sorted_surface_befores, has_surface_in_span};
 use crate::layers::encode::TargetEncodeSync;
 use crate::layers::{Disposition, LayersFxSlotExt as _, Planned};
 use crate::{Blend, BlendMode, Instance, Kind, Renderer};
@@ -50,8 +52,8 @@ pub(super) fn can_park_sync(sync: &TargetEncodeSync, borrowed_read: bool, allow_
 
 /// Content-based key for a cached `R8Unorm` blurred-alpha texture. Translation-invariant whenever
 /// the sharp element is unclipped by the viewport so panning reuses cached blurs with 0 passes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct DropShadowBlurKey {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct DropShadowBlurKey {
     content_hash: u64,
     content_size: [u32; 2],
     sigma_bits: u32,
@@ -80,8 +82,20 @@ pub(super) struct CachedAlphaBlur {
     pub(super) borrowed_read: AtomicBool,
 }
 
+#[cfg(test)]
+impl DropShadowBlurKey {
+    pub(super) fn test_key(content_hash: u64, sigma_bits: u32) -> Self {
+        Self {
+            content_hash, content_size: [32, 32], sigma_bits, atlas_gen: 1, image_gen: 2,
+            bindings: 3, fade_stops: [0, 0], srgb_blend: false, additive: false,
+        }
+    }
+}
+
 impl CachedAlphaBlur {
     pub(super) fn bytes(&self) -> u64 { crate::residency::texture_logical_bytes(&self.texture) }
+    #[inline]
+    fn cache_key(&self) -> Option<DropShadowBlurKey> { self.key }
 }
 
 pub(super) struct WorkR8 {
@@ -144,6 +158,7 @@ pub struct ActiveDropShadow {
 pub struct DropShadowState {
     pub pipelines: Option<DropShadowPipelines>,
     pub(super) cache: Vec<CachedAlphaBlur>,
+    pub(super) key_index: CacheKeyIndex<DropShadowBlurKey>,
     pub(super) spare_r8: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     pub(super) spare_accum: R8SparePool<(rune_staging::OwnedTexture, rune_gpu::TextureView)>,
     pub(super) work_r8: Option<WorkR8>,
@@ -189,6 +204,7 @@ impl DropShadowState {
         }
         self.active = Vec::new();
         self.cache.clear();
+        self.key_index.clear_and_shrink();
         self.spare_r8.clear_and_shrink();
         self.spare_accum.clear_and_shrink();
         self.work_r8 = None;
@@ -220,6 +236,13 @@ impl DropShadowState {
         let _ = self.spare_accum.park(dims, bytes, stamp, MAX_SPARE_ACCUM, MAX_SPARE_ACCUM_BYTES, (tex, view));
     }
 
+    #[inline]
+    fn swap_remove_cache(&mut self, i: usize) -> CachedAlphaBlur {
+        let old = self.cache.swap_remove(i);
+        self.key_index.on_swap_remove(&self.cache, i, old.key, CachedAlphaBlur::cache_key);
+        old
+    }
+
     fn trim_cache(&mut self, current_stamp: u64, allow_park: bool) {
         let mut i = 0;
         while i < self.cache.len() {
@@ -228,7 +251,7 @@ impl DropShadowState {
             let expired = e.last_used < current_stamp
                 && (dead_unconfirmed || current_stamp.saturating_sub(e.last_used) > BLUR_CACHE_GRACE_FRAMES);
             if expired {
-                let old = self.cache.swap_remove(i);
+                let old = self.swap_remove_cache(i);
                 if can_park_sync(&old.encode_sync, old.borrowed_read.load(Ordering::Acquire), allow_park) {
                     self.park_r8(old.texture, old.view, current_stamp);
                 }
@@ -242,12 +265,13 @@ impl DropShadowState {
                 .filter(|(_, e)| e.last_used < current_stamp)
                 .min_by_key(|(_, e)| e.last_used)
             else { break; };
-            let old = self.cache.swap_remove(victim);
+            let old = self.swap_remove_cache(victim);
             total_bytes = total_bytes.saturating_sub(old.bytes());
             if can_park_sync(&old.encode_sync, old.borrowed_read.load(Ordering::Acquire), allow_park) {
                 self.park_r8(old.texture, old.view, current_stamp);
             }
         }
+        self.key_index.trim(self.cache.len());
     }
 
     fn trim_idle_work(&mut self, stamp: u64, rotate_in_flight: bool) {
@@ -273,6 +297,7 @@ impl DropShadowState {
 fn analyze_drop_shadow_content(
     renderer: &Renderer, layer_index: usize, layer_rect: [f32; 4],
     draw: &LayerDropShadowDraw, instances: &[Instance], bounds_stack: &mut Vec<ChildScopeBounds>,
+    #[cfg(feature = "media")] media_before: &[u32],
 ) -> ([f32; 2], [u32; 2], Option<u64>, u64) {
     let fx = renderer.layers.fx.layers_ref().expect("active layers FX state");
     let l = fx.plan[layer_index];
@@ -307,12 +332,7 @@ fn analyze_drop_shadow_content(
         return (content_origin, content_size, None, 0);
     }
     #[cfg(feature = "media")]
-    if let Some(s) = &renderer.surfaces
-        && (0..s.len()).any(|k| {
-            let before = s.before_instance(k);
-            before > l.begin && before <= l.end
-        })
-    {
+    if has_surface_in_span(media_before, l.begin, l.end) {
         return (content_origin, content_size, None, 0);
     }
 
@@ -462,6 +482,11 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
         scratch.begin_frame();
         let mut max_work: Option<[u32; 2]> = None;
         let plan_len = fx.plan.len();
+        #[cfg(feature = "media")]
+        match &self.surfaces {
+            Some(s) if !s.is_empty() => collect_sorted_surface_befores(s.len(), |i| s.before_instance(i), &mut scratch.media_before),
+            _ => clear_media_before(&mut scratch.media_before),
+        }
 
         for layer_index in 0..plan_len {
             let (l, rect) = {
@@ -475,8 +500,10 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             let Some(ds_idx) = l.drop_shadow else { continue };
             let Some(draw) = self.layers.pending_drop_shadows.get(ds_idx).cloned() else { continue };
             if !draw.reach_px.iter().all(|v| v.is_finite()) { continue; }
-            let (content_origin, content_size, content_hash_opt, image_mask) =
-                analyze_drop_shadow_content(self, layer_index, rect, &draw, instances, &mut scratch.bounds_stack);
+            let (content_origin, content_size, content_hash_opt, image_mask) = analyze_drop_shadow_content(
+                self, layer_index, rect, &draw, instances, &mut scratch.bounds_stack,
+                #[cfg(feature = "media")] &scratch.media_before,
+            );
             let fx = self.layers.fx.layers_mut().unwrap();
             if !content_origin.iter().all(|v| v.is_finite()) || content_size[0] == 0 || content_size[1] == 0 { continue; }
             let image_gen = self.layers.page_bindings.image_content_hash(image_mask, image_content_gen);
@@ -515,8 +542,8 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                     atlas_gen, image_gen, bindings, fade_stops, srgb_blend, additive,
                 });
                 let ds = &mut fx.drop_shadow;
-                if let Some(cache_idx) = key.and_then(|k| ds.cache.iter().position(|e| {
-                    e.key == Some(k) && can_hit_cached_blur(&e.encode_sync, e.lost_gen, e.error_gen, lost_gen, error_gen, device_lost)
+                if let Some(cache_idx) = key.and_then(|k| ds.key_index.lookup(&ds.cache, k, CachedAlphaBlur::cache_key, |e| {
+                    can_hit_cached_blur(&e.encode_sync, e.lost_gen, e.error_gen, lost_gen, error_gen, device_lost)
                 })) {
                     ds.cache[cache_idx].last_used = stamp;
                     all_cache_indices[slot] = Some(cache_idx);
@@ -531,6 +558,7 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
                     last_used: stamp, lost_gen, error_gen, out_bind: None, single_composite_bind: None,
                     borrowed_read: AtomicBool::new(false),
                 });
+                ds.key_index.on_push(key, cache_idx);
                 all_cache_indices[slot] = Some(cache_idx);
                 layer_work = merge_work(layer_work, vs.want);
                 let src_info = [content_origin[0] - rect[0], content_origin[1] - rect[1], rect[2], rect[3]];
@@ -546,7 +574,8 @@ impl LayersDropShadowGpuFxExt for crate::Renderer {
             ) else {
                 scratch.blur_passes.truncate(pass_start);
                 scratch.blur_uniforms.truncate(blur_u_start);
-                fx.drop_shadow.cache.truncate(cache_start);
+                let ds = &mut fx.drop_shadow;
+                ds.key_index.truncate(&mut ds.cache, cache_start, CachedAlphaBlur::cache_key);
                 continue;
             };
             if let Some(w) = layer_work { max_work = merge_work(max_work, w); }

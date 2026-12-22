@@ -10,8 +10,8 @@ use super::slot::{
     ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId,
 };
 use super::{
-    CommitPhase, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED,
-    UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
+    CommitPhase, LayoutStore, PARKED, PARKED_EXITING, PARKED_STAGED, PARKED_STAGED_EXITING,
+    ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
 };
 
 impl LayoutStore {
@@ -42,13 +42,17 @@ impl LayoutStore {
 
     #[inline]
     pub fn is_slot_parked(&self, key: u64, slot: SlotId) -> bool {
-        self.slot_owns_key(key, slot) && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED)
+        self.slot_owns_key(key, slot)
+            && matches!(self.node_idx.get(slot.0 as usize).copied(), Some(PARKED | PARKED_EXITING))
     }
 
     #[inline]
     pub fn is_slot_staged_parked(&self, key: u64, slot: SlotId) -> bool {
         self.slot_owns_key(key, slot)
-            && self.node_idx.get(slot.0 as usize).copied() == Some(PARKED_STAGED)
+            && matches!(
+                self.node_idx.get(slot.0 as usize).copied(),
+                Some(PARKED_STAGED | PARKED_STAGED_EXITING)
+            )
     }
 
     /// Returns and clears whether any `PARKED` slot was adopted or displaced by a normal
@@ -297,6 +301,8 @@ impl LayoutStore {
         let idx = slot.0 as usize;
         if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
             self.record_partial_slot_undo(slot.0);
+        } else if self.phase == CommitPhase::Flattening && idx < self.full_undo.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_full_slot_undo(slot.0);
         }
         self.leaf_hashes.get_mut(idx).map_or(0, |h| core::mem::replace(h, 0))
     }
@@ -306,6 +312,8 @@ impl LayoutStore {
         let idx = slot.0 as usize;
         if self.phase == CommitPhase::PartialFlattening && idx < self.partial.saved_meta_len && self.born_commit[idx] != self.commit_gen {
             self.record_partial_slot_undo(slot.0);
+        } else if self.phase == CommitPhase::Flattening && idx < self.full_undo.saved_meta_len && self.born_commit[idx] != self.commit_gen {
+            self.record_full_slot_undo(slot.0);
         }
         if let Some(h) = self.leaf_hashes.get_mut(idx) { *h = hash; }
     }
@@ -323,14 +331,28 @@ impl LayoutStore {
             self.mutated_slots.push(id.0);
         }
         let is_oof = style.position().is_out_of_flow();
-        self.styles[idx] = style;
+        let is_pre_full = self.phase == CommitPhase::Flattening
+            && idx < self.full_undo.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen;
+        if is_pre_full {
+            let prev = core::mem::replace(&mut self.styles[idx], style);
+            self.full_undo.style_undo.push((id.0, prev));
+        } else {
+            self.styles[idx] = style;
+        }
         self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
-        if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
-            self.grid_infos.remove(&(id.0 as u64));
+        if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid
+            && let Some(prev) = self.grid_infos.remove(&(id.0 as u64))
+            && is_pre_full
+        {
+            self.full_undo.grid_info_undo.push((id.0 as u64, prev));
         }
-        if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(id.0 as u64));
+        if !self.uniform_grids.is_empty()
+            && let Some(prev) = self.uniform_grids.remove(&(id.0 as u64))
+            && is_pre_full
+        {
+            self.full_undo.uniform_grid_undo.push((id.0 as u64, prev));
         }
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         let mut had_ancestors = false;
@@ -356,7 +378,15 @@ impl LayoutStore {
     #[inline]
     pub fn restore_style_after_subtree(&mut self, id: SlotId, style: LayoutStyle) {
         let idx = id.0 as usize;
-        self.styles[idx] = style;
+        if self.phase == CommitPhase::Flattening
+            && idx < self.full_undo.saved_meta_len
+            && self.born_commit[idx] != self.commit_gen
+        {
+            let prev = core::mem::replace(&mut self.styles[idx], style);
+            self.full_undo.style_undo.push((id.0, prev));
+        } else {
+            self.styles[idx] = style;
+        }
         self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {

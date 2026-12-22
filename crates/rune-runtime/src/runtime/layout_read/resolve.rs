@@ -89,18 +89,18 @@ impl Measurement<'_> {
         with_fallback_build(&seen, || f(self))
     }
 
-    // EG2-PR7A: pre-finalize_apply (runs during `commit/` measurement over `&[Node]`).
     #[doc(hidden)] pub fn with_committed_layout_fallback<R>(&self, f: impl FnOnce() -> R) -> R {
         let index = std::cell::OnceCell::new();
         with_committed_fallback(&self.layout_seen, |cfg, misses, key| {
             let (scope, key, scrolled) = parse_layout_key(key)?;
-            let present = &self.nodes[..cfg.present_len.min(self.nodes.len())];
+            let tree = &*self.tree;
             let first = if misses >= key_index::SCAN_READS {
-                index.get_or_init(|| KeyIndex::of(present)).first_in(present, scope, key)
+                index.get_or_init(|| KeyIndex::of_tree(tree)).first_in_tree(tree, scope, key)
             } else {
-                key_index::scan_first_in(present, scope, key)
-            };
-            Some(first.map(|i| placed_in(present, self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, &|| self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
+                key_index::scan_first_in_tree(tree, scope, key)
+            }
+            .filter(|&i| tree.is_present(i));
+            Some(first.map(|i| placed_in_with(ResolveNodes::Tree(tree), self.prev_geom(self.layout), self.scrolls, self.virtuals, self.viewport, &|| self.anchor_window_bounds(false), cfg.has_sticky, i, scrolled)))
         }, f)
     }
 }
@@ -113,7 +113,7 @@ impl RuntimeCore {
         let env = ColdLayoutEnv { viewport: self.viewport, scale: self.env.scale };
         let cfg = (committing && passes == 0 && self.commit.commits > 0 && self.tree.built
             && present_count > 0 && self.commit.layout_seen.settled_env == Some(env))
-            .then_some(FallbackConfig { present_len: present_count, has_sticky: self.tree.has_sticky });
+            .then_some(FallbackConfig { has_sticky: self.tree.has_sticky });
         let (out, seeded) = with_fallback_session(cfg, || f(self));
         if !seeded.is_empty() {
             let rects = &mut *self.commit.layout_seen.rects;
@@ -139,10 +139,16 @@ impl RuntimeCore {
         placed_in_with(ResolveNodes::Tree(&self.tree), self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, &|| self.anchor_window_bounds(false), self.tree.has_sticky, i, scrolled)
     }
 
-    #[doc(hidden)] pub fn layout_of_tree(&self, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> { self.layout_of_opt(None, index, key) }
-    fn layout_of_opt(&self, nodes: Option<&[Node]>, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
+    #[doc(hidden)] pub fn layout_of_tree(&self, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> { self.layout_of_opt(None, index, key, false) }
+    fn layout_of_opt(&self, nodes: Option<&[Node]>, index: Option<&KeyIndex>, key: &str, present_only: bool) -> Option<[f32; 4]> {
         let (scope, key, scrolled) = parse_layout_key(key)?;
-        let first = match (nodes, index) { (Some(ns), Some(ix)) => ix.first_in(ns, scope, key), (Some(ns), None) => key_index::scan_first_in(ns, scope, key), (None, Some(ix)) => ix.first_in_tree(&self.tree, scope, key), (None, None) => key_index::scan_first_in_tree(&self.tree, scope, key) };
+        let first = match (nodes, index) {
+            (Some(ns), Some(ix)) => ix.first_in(ns, scope, key),
+            (Some(ns), None) => key_index::scan_first_in(ns, scope, key),
+            (None, Some(ix)) => ix.first_in_tree(&self.tree, scope, key).filter(|&i| !present_only || self.tree.is_present(i)),
+            (None, None) if present_only => key_index::scan_first_present_in_tree(&self.tree, scope, key),
+            (None, None) => key_index::scan_first_in_tree(&self.tree, scope, key),
+        };
         if let Some(i) = first { return Some(nodes.map_or_else(|| self.placed_tree(i, scrolled), |ns| self.placed(ns, i, scrolled))); }
         let (i, [x0, y0, x1, y1]) = match nodes { Some(ns) => self.highlight_target_with(ns, index, scope, key)?, None => self.highlight_target_with_tree(index, scope, key)? };
         let (node_rect, t) = match nodes { Some(ns) => (self.placed(ns, i, scrolled), self.geom().target(ns, i)), None => (self.placed_tree(i, scrolled), self.node_target(i)) };
@@ -175,31 +181,33 @@ impl RuntimeCore {
     /// `None`), by what each read depends on. When one moved, or when `force`, the next view
     /// gets the current rects; otherwise it keeps what the reads last saw, so drift below a
     /// read's threshold adds up. Returns whether one moved.
-    #[doc(hidden)] pub fn layout_moved(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool) -> bool { self.layout_moved_inner(reads, pass, force, true) }
-    pub(super) fn layout_moved_inner(&mut self, reads: Option<LayoutReads>, pass: Option<(&[Node], &[SelectedRange])>, force: bool, commit: bool) -> bool {
+    #[doc(hidden)] pub fn layout_moved(&mut self, reads: Option<LayoutReads>, pass: Option<&[SelectedRange]>, force: bool) -> bool { self.layout_moved_inner(reads, pass, force, true) }
+    pub(super) fn layout_moved_inner(&mut self, reads: Option<LayoutReads>, pass: Option<&[SelectedRange]>, force: bool, commit: bool) -> bool {
         let reads = reads.unwrap_or_else(|| std::mem::take(&mut self.commit.layout_seen.reads));
         #[cfg(debug_assertions)]
         let nodes_given = pass.is_some();
-        // A pass's own nodes are seen once; the current nodes are seen again every frame.
+        // A tentative commit pass mutates `self.tree` in place; index it locally without stamping `key_index`.
         let own;
-        let (nodes, index) = match pass {
-            Some((ns, _)) => { own = (reads.len() > key_index::SCAN_READS).then(|| KeyIndex::of(ns)); (Some(ns), own.as_ref()) }
-            None => { self.tree.prepare_key_index(self.commit.commit_gen(), reads.len()); (None, self.tree.key_index_at(self.commit.commit_gen())) }
+        let nodes: Option<&[Node]> = None;
+        let index = match pass {
+            Some(_) => { own = (reads.len() > key_index::SCAN_READS).then(|| KeyIndex::of_tree(&self.tree)); own.as_ref() }
+            None => { self.tree.prepare_key_index(self.commit.commit_gen(), reads.len()); self.tree.key_index_at(self.commit.commit_gen()) }
         };
-        let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of_opt(nodes, index, &r.key)).collect();
+        let present_only = pass.is_some();
+        let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of_opt(nodes, index, &r.key, present_only)).collect();
         let now_placements = reads.iter().any(|r| r.key.starts_with(ANCHOR)).then(|| {
             reads.iter().map(|r| r.key.strip_prefix(ANCHOR).and_then(|k| self.anchor_placement_of_opt(nodes, index, k, pass.is_none()))).collect::<Vec<_>>()
         });
         let boxes = reads.iter().any(|r| r.key == SELECTION).then(|| match pass {
-            Some((ns, ranges)) => self.selection_boxes_in(ns, ranges),
+            Some(ranges) => self.selection_boxes_in_tree(ranges),
             None => self.selection_boxes(),
         });
         let field_boxes = reads.iter().any(|r| field_selection_read_key(&r.key).is_some())
-            .then(|| nodes.map_or_else(|| self.field_selection_boxes_in_tree(), |ns| self.field_selection_boxes_in(ns)));
+            .then(|| self.field_selection_boxes_in_tree());
         let field_bounds = reads.iter().any(|r| field_selection_bounds_read_key(&r.key).is_some())
-            .then(|| nodes.map_or_else(|| self.field_selection_bounds_in_tree(), |ns| self.field_selection_bounds_in(ns)));
+            .then(|| self.field_selection_bounds_in_tree());
         let touch_selection = reads.iter().any(|r| r.key == TOUCH_SELECTION).then(|| {
-            match pass { Some((ns, ranges)) => self.touch_selection_snapshot_in(ns, Some(ranges)), None => self.touch_selection_snapshot_in_tree(None) }.map(Rc::new)
+            self.touch_selection_snapshot_in_tree(pass).map(Rc::new)
         });
         // The first commit's layout, checking rects the last launch read (`layout_seed`).
         let seed = self.seed_unchecked();
@@ -386,15 +394,18 @@ impl RuntimeCore {
         }
         let mut settled = false;
         for _ in 0..PASSES {
-            let full = measured.in_place_retained.is_none();
-            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); }
-            let moved = self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), false);
-            std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); }
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            let moved = self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some(&measured.selection), false);
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
             if !moved { settled = true; break; }
             self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::LayoutBoundsChanged);
             measured = without_layout_fallback(|| self.measure(app, tx));
         }
-        if !settled { let full = measured.in_place_retained.is_none(); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some((&measured.nodes, &measured.selection)), true); std::mem::swap(&mut self.commit.layout, &mut measured.layout); std::mem::swap(&mut self.tree.local_overrides, &mut measured.local_overrides); if full { std::mem::swap(&mut self.tree.root_origins, &mut measured.root_origins); } }
+        if !settled {
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+            self.layout_moved(Some(std::mem::take(&mut measured.layout_reads)), Some(&measured.selection), true);
+            if measured.owns_layout { std::mem::swap(&mut self.commit.layout, &mut measured.layout); }
+        }
         self.record_scroll_offsets();
         self.commit
             .layout_seen

@@ -258,8 +258,7 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
     let node_0 = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("p-0"))
         .unwrap();
     assert_eq!(p.path().as_ptr(), node_0.path.as_str().as_ptr());
@@ -269,8 +268,7 @@ fn pick_grid_matches_brute_force_and_picked_shares_node_rc_without_allocating() 
     let node_1 = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("p-01-shared-rc-key-cell"))
         .unwrap();
     assert!(node_1.key.shared_heap_info().is_some(), "long key must use shared Rc<str>");
@@ -340,8 +338,7 @@ fn pick_grid_refreshes_when_live_hover_scale_changes_without_repaint() {
     let id0 = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("hs-0"))
         .unwrap()
         .id;

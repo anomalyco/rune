@@ -454,8 +454,7 @@ fn snapshot_alignment_preserves_grab_offset_on_handoff() {
 
 fn node_path_ptr<S>(rt: &Runtime<S>, key: &str) -> *const u8 {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node with key")
         .path

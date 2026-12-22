@@ -26,6 +26,8 @@ mod check;
 mod condition;
 mod dic;
 mod error;
+#[cfg(test)]
+mod fast_check_tests;
 mod flags;
 mod suggest;
 
@@ -43,6 +45,28 @@ use aff::parse_aff;
 use dic::WordList;
 use flags::Flag;
 use flags::FlagSetPool;
+
+/// Reusable scratch buffers for [`Dictionary::check_with_scratch`].
+///
+/// Keeping one instance across repeated word checks avoids allocating temporary case-folding,
+/// `IGNORE`-stripping, and affix-stripping `String` buffers on every word.
+#[derive(Debug, Default)]
+pub struct CheckScratch(check::CheckScratch);
+
+impl CheckScratch {
+    /// Creates an empty scratch buffer set without allocating.
+    #[inline]
+    pub const fn new() -> Self {
+        Self(check::CheckScratch::new())
+    }
+
+    /// Clears every retained buffer and shrinks any capacity above `max_cap` back down to
+    /// `max_cap` so an oversized word does not linger in memory.
+    #[inline]
+    pub fn clear_and_shrink(&mut self, max_cap: usize) {
+        self.0.clear_and_shrink(max_cap);
+    }
+}
 
 /// Compiled Hunspell dictionary parsed from a UTF-8 `.aff` / `.dic` pair.
 #[derive(Clone, Debug)]
@@ -77,7 +101,14 @@ impl Dictionary {
     /// Returns `true` if `word` is accepted by the dictionary.
     #[inline]
     pub fn check(&self, word: &str) -> bool {
-        self.check_word(word)
+        self.check_with_scratch(word, &mut CheckScratch::default())
+    }
+
+    /// Returns `true` if `word` is accepted by the dictionary, reusing caller-owned `scratch`
+    /// buffers across calls to avoid per-word heap allocations.
+    #[inline]
+    pub fn check_with_scratch(&self, word: &str, scratch: &mut CheckScratch) -> bool {
+        self.check_word_with_scratch(word, &mut scratch.0)
     }
 
     /// Clears `out` and writes up to [`MAX_SUGGESTIONS`] deduplicated suggestions for `word`.

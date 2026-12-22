@@ -236,51 +236,9 @@ fn node_blocks_gpu_presence_scale(m: &Node) -> bool {
         })
 }
 
-#[inline]
-fn is_descendant_of(nodes: &[Node], mut idx: usize, root: usize) -> bool {
-    while let Some(p) = nodes[idx].parent() {
-        if p == root {
-            return true;
-        }
-        if p < root || p >= idx {
-            return false;
-        }
-        idx = p;
-    }
-    false
-}
-
-/// True if `root` or any descendant (live in `0..present_len` or retained exiting in
-/// `nodes[present_len..]`) uses screen-unit sizing (`screen_text` / `non_scaling_strokes`), an
-/// OS-hosted view/material (`NativeView`, `SystemMaterial`), a `NativeSurface`, or a
-/// backdrop/shader effect that cannot be hoisted unchanged into a GPU-scaled offscreen layer.
-// EG2-PR7A: kept on `&[Node]` because `gpu_presence_scale` is called cross-crate by `rune-runtime-paint`.
-fn subtree_blocks_gpu_presence_scale(nodes: &[Node], present_len: usize, root: usize) -> bool {
-    let live_end = present_len.min(nodes.len());
-    if node_blocks_gpu_presence_scale(&nodes[root]) {
-        return true;
-    }
-    if root < live_end {
-        let mut j = root + 1;
-        while j < live_end && nodes[j].parent().is_some_and(|p| p >= root) {
-            if node_blocks_gpu_presence_scale(&nodes[j]) {
-                return true;
-            }
-            j += 1;
-        }
-    }
-    if live_end == nodes.len() {
-        return false;
-    }
-    let tail_start = live_end.max(root + 1);
-    for (offset, m) in nodes[tail_start..].iter().enumerate() {
-        if node_blocks_gpu_presence_scale(m) && is_descendant_of(nodes, tail_start + offset, root) {
-            return true;
-        }
-    }
-    false
-}
-
+/// True if `root` or any live descendant uses screen-unit sizing, an OS-hosted view/material,
+/// a `NativeSurface`, or a backdrop/shader effect that cannot be hoisted unchanged into a
+/// GPU-scaled offscreen layer.
 fn subtree_blocks_gpu_presence_scale_tree(tree: &types::TreeState, root: usize) -> bool {
     if node_blocks_gpu_presence_scale(tree.node(root)) {
         return true;
@@ -290,12 +248,8 @@ fn subtree_blocks_gpu_presence_scale_tree(tree: &types::TreeState, root: usize) 
             if tree.walk_preorder(root).skip(1).any(|j| tree.is_present(j) && node_blocks_gpu_presence_scale(tree.node(j))) {
                 return true;
             }
-        } else {
-            let live_end = tree.present_count();
-            for j in (root + 1)..live_end {
-                if !tree.contains_descendant(root, j) { break; }
-                if node_blocks_gpu_presence_scale(tree.node(j)) { return true; }
-            }
+        } else if tree.iter_present_slot_nodes().any(|(j, n)| j != root && tree.contains_descendant(root, j) && node_blocks_gpu_presence_scale(n)) {
+            return true;
         }
     }
     tree.exiting_slots().any(|j| j != root && node_blocks_gpu_presence_scale(tree.node(j)) && tree.contains_descendant(root, j))
@@ -324,7 +278,10 @@ fn node_gpu_presence_scale(
     Some(k)
 }
 
-/// `TreeState` counterpart of [`gpu_presence_scale`], using `SlotTopo` when synced.
+/// Returns the transient presence uniform scale to hoist onto a GPU `LayerTransform::Affine`
+/// composite when a multi-node isolating GPU subtree is animating `Transition::scale` without
+/// other transforms/filters. Inner instances then stay invariant at resting `1.0` (keeping crisp
+/// atlas text without `Emit::Outline`) so `LayerRenderSig` reuses the encoded offscreen texture.
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn gpu_presence_scale_tree(
@@ -335,22 +292,6 @@ fn node_gpu_presence_scale(
 ) -> Option<f32> {
     let k = node_gpu_presence_scale(tree.node(i), p, pinh, pcold, is_cpu, is_snapshot, isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, has_3d_turn)?;
     (!subtree_blocks_gpu_presence_scale_tree(tree, i)).then_some(k)
-}
-
-/// Returns the transient presence uniform scale to hoist onto a GPU `LayerTransform::Affine`
-/// composite when a multi-node isolating GPU subtree is animating `Transition::scale` without
-/// other transforms/filters. Inner instances then stay invariant at resting `1.0` (keeping crisp
-/// atlas text without `Emit::Outline`) so `LayerRenderSig` reuses the encoded offscreen texture.
-#[inline]
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn gpu_presence_scale(
-    nodes: &[Node], present_len: usize, i: usize, p: &rune_motion::Presented, pinh: &Inh, pcold: &InhCold,
-    is_cpu: bool, is_snapshot: bool, isolate: bool, has_children: bool,
-    presence_scales: bool, other_scale_active: bool, dissolve: bool,
-    additive_parent: bool, is_flight: bool, has_3d_turn: bool,
-) -> Option<f32> {
-    let k = node_gpu_presence_scale(&nodes[i], p, pinh, pcold, is_cpu, is_snapshot, isolate, has_children, presence_scales, other_scale_active, dissolve, additive_parent, is_flight, has_3d_turn)?;
-    (!subtree_blocks_gpu_presence_scale(nodes, present_len, i)).then_some(k)
 }
 
 /// Builds a pure uniform-scale `LayerTransform::Affine` about device-pixel `pivot`.

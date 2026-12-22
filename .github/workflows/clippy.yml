@@ -40,11 +40,11 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: clippy-linux
+          shared-key: clippy-linux-dev-cold
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       - name: Clippy workspace (all targets, no-deps)
-        run: cargo clippy --workspace --all-targets --no-deps
+        run: cargo clippy --profile dev-cold --workspace --all-targets --no-deps
 
   clippy-wasm:
     runs-on: ubuntu-latest
@@ -55,7 +55,7 @@ jobs:
         run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: clippy-wasm
+          shared-key: clippy-wasm-dev-cold
           save-if: ${{ github.ref == 'refs/heads/dev' }}
           cache-on-failure: true
       # Enforce only wasm32/WebGL2 disallowed_methods and disallowed_types here; native
@@ -63,5 +63,5 @@ jobs:
       # pre-existing `platform/web/*` `let_underscore_must_use` cleanup is tracked separately.
       - name: Clippy wasm32 and WebGL2 disallowed APIs
         run: |
-          cargo clippy -p rune --no-default-features --features full-runtime --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
-          cargo clippy -p rune --no-default-features --features full-runtime,webgl --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
+          cargo clippy --profile dev-cold -p rune --no-default-features --features full-runtime --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types
+          cargo clippy --profile dev-cold -p rune --no-default-features --features full-runtime,webgl --target wasm32-unknown-unknown --no-deps -- -A clippy::all -A warnings -A clippy::let_underscore_must_use -D clippy::disallowed_methods -D clippy::disallowed_types

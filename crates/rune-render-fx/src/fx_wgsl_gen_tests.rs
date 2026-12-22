@@ -691,23 +691,31 @@ fn inline_fx_wgsl_matches_minified_wasm_entries() {
 fn wgsl_minifier_preserves_comments_operators_and_token_boundaries() {
     assert_eq!(
         wgsl_minify::minify("let/* outer /* inner */ still */x: f32 = 1.0;"),
-        "let x: f32 = 1.0;"
+        "let x:f32=1.0;"
     );
     assert_eq!(
         wgsl_minify::minify("/* line 1\n// not line\n/* nested */\nline 2 */\n\nfn foo() {}\n"),
-        "fn foo() {}"
+        "fn foo(){}"
     );
     assert_eq!(
         wgsl_minify::minify("fn/* c */main() { // trailing /* not a block\n    let a = 1; // keep next\n}"),
-        "fn main() {\nlet a = 1;\n}"
+        "fn main(){let a=1;}"
     );
     assert_eq!(
         wgsl_minify::minify("    let y = a + +b;\n    @group(0) @binding(0) var<uniform> u: Globals;\n    let z = (a << 1u) | (b >> 2u);\n"),
-        "let y = a + +b;\n@group(0) @binding(0) var<uniform> u: Globals;\nlet z = (a << 1u) | (b >> 2u);"
+        "let y=a+ +b;@group(0)@binding(0)var<uniform>u:Globals;let z=(a<<1u)|(b>>2u);"
     );
     assert_eq!(
         wgsl_minify::minify("    fn   fs_main(\tx: f32)  ->  f32  {  return/*gap*/x;  }"),
-        "fn fs_main( x: f32) -> f32 { return x; }"
+        "fn fs_main(x:f32)->f32{return x;}"
+    );
+    assert_eq!(
+        wgsl_minify::minify("let d = a - -b;\nlet q = a / *p;\nlet m = a & &p;\nlet g = a > > b; // eof"),
+        "let d=a- -b;let q=a/ *p;let m=a& &p;let g=a> >b;"
+    );
+    assert_eq!(
+        wgsl_minify::minify("let n = 1 . 5;\nlet f = 1. f;\nlet c = 1/*x*/- -2;"),
+        "let n=1 . 5;let f=1. f;let c=1- -2;"
     );
 }
 

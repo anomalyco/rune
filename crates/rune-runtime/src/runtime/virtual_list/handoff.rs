@@ -26,7 +26,7 @@ impl types::TreeState {
         &self,
         scene: &Scene,
         grows: &HashMap<NodeId, GrowTrack>,
-        nodes: &[Node],
+        old: &types::OldTreeView<'_>,
         geom: types::NodeGeom<'_>,
         old_geom: types::NodeGeom<'_>,
         stack: usize,
@@ -34,34 +34,43 @@ impl types::TreeState {
         row: &str,
         room: &str,
     ) -> Option<Handoff> {
-        let (r, panel) = nodes.iter().enumerate().find(|(_, n)| n.named(room))?;
-        let view = &nodes[viewport];
-        let old = |id| self.find_slot(|n| n.id == id);
-        let (oi_v, oi_p) = (old(view.id)?, old(panel.id)?);
-        let (a, b) = (old_geom.target_of(self.node(oi_v), old_geom.origin(oi_v)), old_geom.target_of(self.node(oi_p), old_geom.origin(oi_p)));
-        let (vt, pt) = (geom.target(nodes, viewport), geom.target(nodes, r));
+        let (r, panel) = self.walk_present_nodes().find(|(_, n)| n.named(room))?;
+        let view = self.node(viewport);
+        let old_slot = |id| old.old_slot_by_id(id, self.slot_of_id(id));
+        let (oi_v, oi_p) = (old_slot(view.id)?, old_slot(panel.id)?);
+        let (a, b) = (old_geom.target_old(old, oi_v), old_geom.target_old(old, oi_p));
+        let (vt, pt) = (geom.target_tree(self, viewport), geom.target_tree(self, r));
         let close = |x: f32, y: f32| (x - y).abs() < 1.0 / 64.0;
         if pt[1] <= b[1] || !close(a[3], b[1]) || !close(vt[3], pt[1])
             || !close(pt[3], b[3]) || a[..3] != vt[..3] { return None; }
-        let row = nodes.iter().find(|n| n.parent() == Some(stack) && n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
-        let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| nodes[j].parent());
+        let row = self.children(stack)
+            .filter(|&c| self.is_present(c))
+            .map(|c| self.node(c))
+            .find(|n| n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
+        let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| self.parent_of(j));
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
-        let end = r + 1 + nodes[r+1..].iter().take_while(|n| n.parent() >= Some(r)).count();
-        let frames: Box<[_]> = nodes.iter().enumerate().filter(|(k,n)| chain.contains(k) || (r..end).contains(k)
-            || (n.parent() == panel.parent() && old(n.id).is_some_and(|oi| old_geom.target_of(self.node(oi), old_geom.origin(oi)) == geom.target(nodes, *k))))
-            .filter_map(|(_,n)| {
+        let frames: Box<[_]> = self.walk_present_nodes()
+            .filter(|&(k, n)| chain.contains(&k) || self.contains_descendant(r, k)
+                || (n.parent() == panel.parent() && old_slot(n.id).is_some_and(|oi| old_geom.target_old(old, oi) == geom.target_tree(self, k))))
+            .filter_map(|(k, n)| {
                 if n.has_live_rect() { return None; }
                 let was = scene.get(n.id, prop::FRAME)?;
-                let nl = geom.local_of(nodes, n);
+                let nl = geom.local_tree(self, k);
                 let (dy, dh) = (was.y - nl.y, was.h - nl.h);
                 (dy != 0.0 || dh != 0.0).then_some((n.id, nl, dy, dh))
             }).collect();
         // A kept row can lose its footer to the arriving row. Tie that height to the same
         // progress too: independent whole-row and fold springs land at different tolerances.
-        let rows: Box<[_]> = nodes.iter().filter(|n| n.parent() == Some(stack) && (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
-            .filter_map(|n| { let from = grows.get(&n.id)?.h;
-                let nh = geom.h(n); (from != nh).then_some((n.id, from, nh)) }).collect();
+        let rows: Box<[_]> = self.children(stack)
+            .filter(|&c| self.is_present(c))
+            .map(|c| self.node(c))
+            .filter(|n| (n.whole() || n.glide.is_some()) && !n.streaming() && n.id != row.id)
+            .filter_map(|n| {
+                let from = grows.get(&n.id)?.h;
+                let nh = geom.h(n);
+                (from != nh).then_some((n.id, from, nh))
+            }).collect();
         Some(Handoff::Growing(Box::new(GrowingHandoff { row: row.id, viewport: view.id, frames, rows })))
     }
 }

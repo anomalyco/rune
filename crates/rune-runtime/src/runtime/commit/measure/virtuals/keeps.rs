@@ -342,7 +342,7 @@ fn rollback_parked_probes(m: &mut super::Measurement<'_>, probes: Vec<ParkedProb
 fn anchored_parked_scroll(
     v: &crate::el::virtual_list::VirtualList,
     meta: &crate::runtime::memo_reuse::ParkedVirtualMeta,
-    tx: &super::Tx, live_nodes: &[super::Node], scale: f32,
+    tx: &super::Tx, tree: &crate::runtime::types::TreeState, scale: f32,
 ) -> Option<f64> {
     use crate::runtime::ScrollKeyAnchor;
     if v.horizontal || v.grid_cols != 0 || v.nested || tx.commit.pins_bottom()
@@ -371,7 +371,7 @@ fn anchored_parked_scroll(
         }
     }
     let (key, idx, at_bits, anchor) = target?;
-    if live_nodes.iter().any(|n| n.key.as_deref() == Some(key)) { return None; }
+    if tree.iter_present_nodes().any(|n| n.key.as_deref() == Some(key)) { return None; }
     let at = f64::from_bits(at_bits);
     let mid = if anchor == ScrollKeyAnchor::CenterSnapped { v.item_extent_f64(idx) * 0.5 } else { 0.0 };
     let raw = meta.top + v.pad_start_f64() + v.prefix(v.row_of_item(idx)) + mid - at;
@@ -492,7 +492,7 @@ fn probe_parked_list(
     {
         return Err(Some(w));
     }
-    let old_scroll = m.path_ids.get(v.scroll_path.as_str()).and_then(|id| m.scrolls.get(id));
+    let old_scroll = m.tree.path_ids.get(v.scroll_path.as_str()).and_then(|id| m.scrolls.get(id));
     let kept = m.scroll_requests.keeps().any(|k| k.viewport == v.scroll_path);
     let pinned = !v.horizontal && scroll.y.is_some_and(|s| s.sticky)
         && (tx.commit.pins_bottom() || (!kept && old_scroll.is_none_or(|s| s.pinned())));
@@ -501,8 +501,7 @@ fn probe_parked_list(
     let enclosing = scroll.y.map_or(eg::EnclosingGrowth::Empty, |s| s.enclosing_growth);
     let seed_scroll = if has_anchored {
         if old_scroll.is_some() || prev_scroll.is_some() || !enclosing.is_empty() { return Err(Some(w)); }
-        let live_nodes = &m.nodes[..m.memo.present_len.min(m.nodes.len())];
-        let Some(seeded) = anchored_parked_scroll(v, meta, tx, live_nodes, m.env.scale) else {
+        let Some(seeded) = anchored_parked_scroll(v, meta, tx, &m.tree, m.env.scale) else {
             return Err(Some(w));
         };
         Some(seeded)
@@ -517,7 +516,7 @@ fn probe_parked_list(
         let prior_list_extent = v.extent();
         eg::locate_prelayout(
             enclosing, list_path, None, prev_scroll, prior_list_extent, m.pass.trusts_estimates(),
-            m.nodes, crate::runtime::types::NodeGeom::prev(m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins), m.path_ids, m.node_index, m.motion, m.virtuals, raw_offset, pinned,
+            &m.tree, m.tree.prev_geom(m.layout), m.motion, m.virtuals, raw_offset, pinned,
             tx, m.commits == 0, m.reduced_motion, m.viewport,
         )
     };

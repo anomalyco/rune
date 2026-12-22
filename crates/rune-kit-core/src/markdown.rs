@@ -99,7 +99,7 @@ mod transform;
 pub use bidi::{block_dir, inline_dir, prose_dir, table_dir};
 pub use dialect::Dialect;
 pub use find::{Case, Rendered, find, find_with, find_with_transform};
-pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame};
+pub use frames::{CodeFrame, DiagramFrame, DiffFrame, QuoteFrame, TableFrame, TableHeaderCell};
 pub use image::{ImageFrame, MissingImage};
 pub use inline_text::{InlineBlockKind, InlineBoxItem, InlineBoxPlacement, InlineDecorations, InlineTextCtx};
 pub use renderers::{
@@ -140,7 +140,7 @@ use cache::{
 };
 pub(super) use frames::CodeWire;
 use frames::FrameWire;
-use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TaskWire};
+use frames::{CodeFrameFn, CodeWrapFn, DiffFrameFn, QuoteWire, TableCollapsedFn, TableColumnHiddenFn, TableFrameFn, TableHeaderCellFn, TaskWire};
 #[cfg(test)]
 use parser::parse_doc;
 #[cfg(test)]
@@ -269,6 +269,12 @@ pub struct Markdown {
     code_wrap: Option<CodeWrapFn>,
     code_wrap_key: Option<u64>,
     quote_frame: Option<QuoteWire>,
+    table_frame: Option<TableFrameFn>,
+    table_header_cell: Option<TableHeaderCellFn>,
+    table_frame_key: Option<u64>,
+    table_collapsed: Option<TableCollapsedFn>,
+    table_column_hidden: Option<TableColumnHiddenFn>,
+    table_state_key: Option<u64>,
     link_favicon: Option<link_icon::FaviconWire>,
     link_pill: Option<links::LinkPillWire>,
     emoji: Option<emoji::EmojiWire>,
@@ -332,6 +338,8 @@ impl Markdown {
             && self.diff_frame.is_none()
             && (self.code_wrap.is_none() || self.code_wrap_key.is_some())
             && self.quote_frame.is_none()
+            && ((self.table_frame.is_none() && self.table_header_cell.is_none()) || self.table_frame_key.is_some())
+            && ((self.table_collapsed.is_none() && self.table_column_hidden.is_none()) || self.table_state_key.is_some())
             && (self.link_favicon.is_none() || self.link_keys.link_favicon.is_some())
             && self.link_pill.is_none()
             && self.emoji.is_none()
@@ -416,6 +424,10 @@ impl Markdown {
             || self.code_frame.is_some()
             || self.diagram_frame.is_some()
             || self.code_wrap.is_some()
+            || self.table_frame.is_some()
+            || self.table_header_cell.is_some()
+            || self.table_collapsed.is_some()
+            || self.table_column_hidden.is_some()
             || self.on_link.is_some()
             || self.on_link_secondary.is_some()
             || self.on_link_hover.is_some()
@@ -481,10 +493,14 @@ impl Markdown {
             self.highlights.hash(&mut h);
             opt_doc_id.hash(&mut h);
             opt_reveal_lines.hash(&mut h);
+            let has_table_frame = self.table_frame.is_some() || self.table_header_cell.is_some();
+            let has_table_state = self.table_collapsed.is_some() || self.table_column_hidden.is_some();
             let frame_keys = (
                 self.code_frame.as_ref().and(self.code_frame_key),
                 self.diagram_frame.as_ref().and(self.diagram_frame_key),
                 self.code_wrap.as_ref().and(self.code_wrap_key),
+                has_table_frame.then_some(self.table_frame_key).flatten(),
+                has_table_state.then_some(self.table_state_key).flatten(),
             );
             let link_ident = (
                 self.on_link.as_ref().map(|w| (w.type_id, self.link_keys.on_link)),

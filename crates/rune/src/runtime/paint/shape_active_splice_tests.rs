@@ -60,7 +60,14 @@ fn assert_bit_identical<S: 'static>(actual: &Runtime<S>, expected: &Runtime<S>, 
     assert_eq!(actual.core().marks, expected.core().marks, "{label}: marks differ");
     assert_eq!(actual.core().surfaces.len(), expected.core().surfaces.len(), "{label}: surface count differs");
     assert_eq!(actual.core().hit.hits, expected.core().hit.hits, "{label}: hits differ");
-    assert_eq!(actual.core().paint.drawn, expected.core().paint.drawn, "{label}: drawn rects differ");
+    assert_eq!(actual.core().tree.live_len(), expected.core().tree.live_len(), "{label}: live node count differs");
+    for (idx, ((sa, _), (sb, _))) in actual.core().tree.walk_nodes().zip(expected.core().tree.walk_nodes()).enumerate() {
+        assert_eq!(
+            actual.core().paint.drawn[sa],
+            expected.core().paint.drawn[sb],
+            "{label}: drawn rect[{idx}] differs (slots {sa} vs {sb})",
+        );
+    }
 }
 
 #[test]

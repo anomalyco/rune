@@ -8,7 +8,8 @@ use super::row::{
     DEFAULT_PAD_X, DEFAULT_PAD_Y, LogScrollBar, RowLook, build_static_gutter, build_styled_text, compute_gutter_width,
     finish_root, resolve_bar_style, wrap_static_scroll,
 };
-use super::{AnsiLog, find_in_line, format_row_key};
+use super::virtual_view::format_row_key_stack;
+use super::{AnsiLog, find_in_line};
 use crate::search::Fold;
 use crate::{FindHighlightColors, Kit, ScrollBar, ScrollBarStyle};
 
@@ -440,10 +441,10 @@ impl<'a> AnsiLogView<'a> {
                 .py(self.opts.pad_y)
                 .selection_group(self.opts.selectable);
             let mut remaining = self.opts.span_budget;
+            let mut key_buf = [0u8; 22];
             for (i, line) in self.log.lines().enumerate() {
-                stack = stack.child(
-                    look.build_row_with_budget(line, i, Vec::new(), &mut remaining).key(format_row_key(line.seq())),
-                );
+                let row_key = format_row_key_stack(line.seq(), &mut key_buf);
+                stack = stack.child(look.build_row_with_budget(line, i, Vec::new(), &mut remaining).key(row_key));
             }
             stack
         } else {

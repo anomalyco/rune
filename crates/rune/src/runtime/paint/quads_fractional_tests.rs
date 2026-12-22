@@ -431,8 +431,7 @@ fn valid_axis_delta_and_boundary_guards_fail_closed() {
     probe.frame(0.0);
     let baseline = probe
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("bg"))
         .unwrap()
         .text_layout()

@@ -175,7 +175,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             k.cur_nodes_gen = None;
             k.cur_topo.clear();
             k.cur_topo_gen = None;
+            k.pending_topo.clear();
             k.cur_dense_preorder = false;
+            k.cur_dense_sub.clear();
             k.cur_root_slot = None;
             return;
         }
@@ -285,8 +287,9 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         // Subtree lengths: reuse `k.subtree_len` from `keep_begin` when `k.on`, else derive once.
         let present_count = self.tree.present_count();
         if !k.on || k.subtree_len.len() != cap || k.end_present_count != present_count {
-            k.cur_dense_preorder = topo::compute_subtree_lens(&self.tree, &mut k.subtree_len);
+            k.cur_dense_preorder = topo::compute_subtree_lens(&self.tree, &mut k.subtree_len, &mut k.cur_dense_sub);
             k.end_present_count = present_count;
+            k.end_nodes_gen = Some(nodes_gen);
         }
         for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
             k.recs[i].subtree_len = k.subtree_len[i];

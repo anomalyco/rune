@@ -18,7 +18,6 @@ use super::HookSlot;
 use crate::el::{El, ElFlags, Tx};
 use crate::runtime::commit::Measurement;
 use crate::runtime::commit::measure::virtuals::ScrollCtx;
-use crate::runtime::types::Node;
 use crate::runtime::{AppDriver, HashMap, RuntimeCore};
 
 /// Dispatch table for virtual list and virtual item windowing, measurement, and frame stepping.
@@ -64,7 +63,7 @@ use crate::runtime::{AppDriver, HashMap, RuntimeCore};
         crate::el::Flow,
     ),
     #[doc(hidden)] pub measure_virtuals:
-        fn(&mut Measurement<'_>, &[Node], &crate::runtime::LayoutEngine, bool, Option<&Tx>) -> bool,
+        fn(&mut Measurement<'_>, &crate::runtime::LayoutEngine, bool, Option<&Tx>) -> bool,
     #[doc(hidden)] pub frame_begins:
         fn(&mut HashMap<String, crate::el::virtual_list::VirtualList>),
     #[doc(hidden)] pub report_visible_rows: fn(&mut RuntimeCore) -> bool,
@@ -166,12 +165,11 @@ fn window_tree_inner_fn(
 #[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
 fn measure_virtuals_fn(
     m: &mut Measurement<'_>,
-    nodes: &[Node],
     taffy: &crate::runtime::LayoutEngine,
     pin_bottom: bool,
     tx: Option<&Tx>,
 ) -> bool {
-    m.measure_virtuals_impl(nodes, taffy, pin_bottom, tx)
+    m.measure_virtuals_impl(taffy, pin_bottom, tx)
 }
 
 #[cfg(any(feature = "virtual-list", any(test, feature = "test-helpers")))]
@@ -349,7 +347,6 @@ impl Measurement<'_> {
     #[inline]
     #[doc(hidden)] pub fn measure_virtuals(
         &mut self,
-        nodes: &[Node],
         taffy: &crate::runtime::LayoutEngine,
         pin_bottom: bool,
         tx: Option<&Tx>,
@@ -362,7 +359,7 @@ impl Measurement<'_> {
             );
             return false;
         };
-        (h.measure_virtuals)(self, nodes, taffy, pin_bottom, tx)
+        (h.measure_virtuals)(self, taffy, pin_bottom, tx)
     }
 }
 

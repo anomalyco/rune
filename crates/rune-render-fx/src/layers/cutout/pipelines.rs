@@ -120,6 +120,8 @@ pub struct InlineCutoutPipelines {
     pub bind_group: rune_gpu::BindGroup,
     upload_meta: crate::layers::descriptor::SlotMeta,
     shrink_pending: bool,
+    #[cfg(feature = "media")]
+    pub(super) media_before: Vec<u32>,
 }
 
 impl InlineCutoutPipelines {
@@ -167,6 +169,8 @@ impl InlineCutoutPipelines {
             bind_group,
             upload_meta: crate::layers::descriptor::SlotMeta::new(),
             shrink_pending: false,
+            #[cfg(feature = "media")]
+            media_before: Vec::new(),
         }
     }
 
@@ -300,12 +304,27 @@ impl InlineCutoutPipelines {
         ctx: crate::layers::descriptor::DescriptorCtx,
         commit: &mut crate::layers::descriptor::DescriptorCommit,
     ) {
+        self.upload_with_shrink(device, staging, draws, ctx, commit, true);
+    }
+
+    pub(crate) fn upload_with_shrink(
+        &mut self,
+        device: &rune_gpu::Device,
+        staging: &rune_staging::Staging,
+        draws: &[InlineCutoutDraw],
+        ctx: crate::layers::descriptor::DescriptorCtx,
+        commit: &mut crate::layers::descriptor::DescriptorCommit,
+        allow_shrink: bool,
+    ) {
         if draws.is_empty() {
             return;
         }
         let target = if draws.len() > self.capacity {
             draws.len().next_power_of_two().max(INITIAL_CAPACITY)
-        } else if ctx.device_lost {
+        } else if !allow_shrink || ctx.device_lost {
+            if !allow_shrink {
+                self.mark_shrink_pending();
+            }
             self.capacity
         } else if self.shrink_pending {
             crate::backdrop_blur::plan::pending_uniform_slab_capacity(
@@ -320,9 +339,13 @@ impl InlineCutoutPipelines {
                 INITIAL_CAPACITY,
             )
         };
+        let keep_pending = self.shrink_pending && !allow_shrink && target > self.capacity;
         if target != self.capacity {
             self.replace_slab(device, target);
-        } else if !ctx.device_lost {
+            if keep_pending {
+                self.shrink_pending = true;
+            }
+        } else if allow_shrink && !ctx.device_lost {
             self.shrink_pending = false;
         }
         for (idx, draw) in draws.iter().enumerate() {
@@ -370,6 +393,8 @@ impl InlineCutoutPipelines {
     }
 
     pub(crate) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        #[cfg(feature = "media")]
+        crate::layers::drop_shadow::clear_media_before(&mut self.media_before);
         if self.capacity <= INITIAL_CAPACITY {
             self.shrink_pending = false;
             return;
@@ -381,4 +406,11 @@ impl InlineCutoutPipelines {
     pub fn dynamic_offset(&self, idx: usize) -> u32 {
         (idx as u32) * self.stride
     }
+
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn capacity(&self) -> usize { self.capacity }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn shrink_pending(&self) -> bool { self.shrink_pending }
+    #[cfg(all(test, not(target_arch = "wasm32")))]
+    pub(crate) fn uniform_handle(&self) -> rune_gpu::Buffer { self.uniforms.clone_handle() }
 }

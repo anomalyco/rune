@@ -1,6 +1,7 @@
-//! Regression tests verifying `WrapGlide`-eligible memo subtrees stay `ReusedSpan::moved == true`,
-//! skip text layout via `clean_text_spans`, preserve `160 -> 560 pt` width-promotion parity via
-//! lazy `departing_glides`, and roll back cleanly in `restore_moved_nodes` (`anomalyco/rune#8061`).
+//! Regression tests verifying `WrapGlide`-eligible memo subtrees stay reused in place across
+//! sibling commits, skip text layout via `clean_text_spans`, preserve `160 -> 560 pt`
+//! width-promotion parity via lazy `departing_glides`, and roll back cleanly via
+//! `discard_measured` / `rollback_undo` (`anomalyco/rune#8061`).
 
 use super::*;
 use crate::{Cx, El, Env, Runtime, Spring, col, memo, text};
@@ -79,16 +80,25 @@ fn wrap_glide_memo_keeps_moved_spans_clean_fast_path_and_width_promotion_parity(
     rt.frame(0.0);
     ref_rt.frame(0.0);
 
-    // 1. Steady sibling commit keeps `ReusedSpan::moved == true` on the `WrapGlide` memo and skips
-    //    its text leaf in `solve_inner` via `clean_text_spans`.
+    // 1. Steady sibling commit reuses the `WrapGlide` memo in place without touching `CommitDelta`
+    //    and skips its text leaf in `solve_inner` via `clean_text_spans`.
+    let cell_wrap_slot = rt.tree.find_slot(|n| n.key.as_deref() == Some("glide-cell")).unwrap();
+    let cell_txt_slot = rt.tree.find_slot(|n| n.key.as_deref() == Some("cell-txt")).unwrap();
+    let cell_txt_ptr = rt.tree.node(cell_txt_slot).path.as_ptr() as usize;
+    let builds0 = rt.commit.memo_builds();
     rt.state.tick = 1;
     let tx = rt.transaction();
     let measured = rt.measure(&tx);
-    assert!(
-        measured.memo_reused.iter().any(|s| s.moved && s.len >= 2),
-        "WrapGlide memo must reuse with ReusedSpan::moved == true: {:?}",
-        measured.memo_reused.iter().map(|s| (s.len, s.moved)).collect::<Vec<_>>()
-    );
+    assert_eq!(rt.commit.memo_builds(), builds0, "WrapGlide memo must reuse without rebuilding");
+    for s in [cell_wrap_slot, cell_txt_slot] {
+        assert!(
+            !measured.delta.inserted.contains(&s)
+                && !measured.delta.removed.contains(&s)
+                && !measured.delta.updated.contains(&s),
+            "WrapGlide memo slot {s} must stay reused in place without entering CommitDelta",
+        );
+    }
+    assert_eq!(rt.tree.node(cell_txt_slot).path.as_ptr() as usize, cell_txt_ptr);
     rt.apply(measured, &tx);
     rt.frame(dt);
     rt.update(|s, _| s.tick = 2);
@@ -129,19 +139,29 @@ fn wrap_glide_memo_keeps_moved_spans_clean_fast_path_and_width_promotion_parity(
         }
     }
 
-    // 3. Multi-pass rollback (`restore_moved_nodes`) restores a recorded `departing_glides` layout
-    //    back onto `old_nodes` and clears the scratch map.
-    let mut old_nodes = rt.tree.nodes.clone();
-    let idx = old_nodes.iter().position(|n| n.key.as_deref() == Some("cell-txt")).unwrap();
-    let orig_layout = old_nodes[idx].glide_layout().expect("settled cell has glide_layout").clone();
-    let mut moved_node = Node::take_moved(&mut old_nodes[idx]);
-    let mut departing = crate::runtime::motion::tracks::DepartingGlides::default();
-    crate::runtime::motion::tracks::record_departing_glide(&mut departing, &moved_node);
-    moved_node.set_text_layout(None);
-    let mut new_nodes = vec![moved_node];
-    let spans = [ReusedSpan { new_start: 0, old_start: idx, len: 1, same_path: true, moved: true }];
-    restore_moved_nodes(&mut old_nodes, &mut new_nodes, rt.geom(), rt.geom(), &spans, &mut departing);
-    assert!(departing.is_empty(), "restore_moved_nodes must clear departing_glides");
-    let restored = old_nodes[idx].glide_layout().expect("restored node keeps original glide_layout");
+    // 3. Multi-pass rollback (`discard_measured` -> `rollback_undo`) restores a recorded
+    //    `glide_layout` back onto the slot and clears `apply_scratch.departing_glides`.
+    let idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("cell-txt")).unwrap();
+    let orig_layout = rt.tree.node(idx).glide_layout().expect("settled cell has glide_layout").clone();
+    rt.state.tick = 3;
+    let tx = rt.transaction();
+    let mut measured = rt.measure(&tx);
+    {
+        let core = rt.core_mut();
+        crate::runtime::motion::tracks::record_departing_glide(
+            &mut core.commit.apply_scratch.departing_glides,
+            core.tree.node(idx),
+        );
+        core.tree.record_node_mutation(idx, &mut measured.undo, None);
+        core.tree.node_mut(idx).set_text_layout(None);
+    }
+    assert!(!rt.core().commit.apply_scratch.departing_glides.is_empty());
+    assert!(rt.tree.node(idx).glide_layout().is_none());
+    rt.core_mut().discard_measured(measured);
+    assert!(
+        rt.core().commit.apply_scratch.departing_glides.is_empty(),
+        "discard_measured must clear departing_glides",
+    );
+    let restored = rt.tree.node(idx).glide_layout().expect("discard_measured keeps original glide_layout");
     assert!(std::rc::Rc::ptr_eq(restored, &orig_layout));
 }

@@ -5,8 +5,11 @@
 use crate::cache::{CompactCache, NO_OVERFLOW};
 use crate::style::LayoutStyle;
 
-use super::slot::{BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave};
-use super::{CommitPhase, EXITING, LayoutStore, PARKED, PARKED_STAGED, UNMOUNTED, is_mounted};
+use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, MUTATED_BIT, SlotId, SlotMeta, reserve_quarter_octave};
+use super::{
+    CommitPhase, EXITING, LayoutStore, PARKED, PARKED_EXITING, PARKED_STAGED,
+    PARKED_STAGED_EXITING, UNMOUNTED, is_mounted,
+};
 
 impl LayoutStore {
     /// Total length of the parallel SoA slot arrays (including live, detached, and free slots).
@@ -122,7 +125,7 @@ impl LayoutStore {
             return;
         }
         let prev = self.node_idx[idx];
-        if prev == EXITING {
+        if matches!(prev, EXITING | PARKED_EXITING | PARKED_STAGED_EXITING) {
             return;
         }
         let key = self.slot_keys[idx];
@@ -132,6 +135,15 @@ impl LayoutStore {
         let is_preexisting_partial = self.phase == CommitPhase::PartialFlattening
             && idx < self.partial.saved_meta_len
             && self.born_commit[idx] != self.commit_gen;
+        if matches!(prev, PARKED | PARKED_STAGED) {
+            if is_preexisting_partial {
+                self.record_partial_slot_undo(s);
+            } else if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {
+                self.full_undo.state_undo.push((s, prev));
+            }
+            self.node_idx[idx] = if prev == PARKED { PARKED_EXITING } else { PARKED_STAGED_EXITING };
+            return;
+        }
         if is_preexisting_partial {
             self.record_partial_slot_undo(s);
             self.partial_clear_cache(idx);
@@ -161,11 +173,6 @@ impl LayoutStore {
             self.full_undo.state_undo.push((s, prev));
         }
         self.invalidate_cull_column_slot(s);
-        if prev == PARKED {
-            self.parked_count -= 1;
-        } else if prev == PARKED_STAGED {
-            self.staged_parked_count -= 1;
-        }
         self.exiting_count += 1;
         self.node_idx[idx] = EXITING;
     }
@@ -174,7 +181,41 @@ impl LayoutStore {
     #[inline]
     #[doc(hidden)]
     pub fn is_slot_exiting(&self, slot: SlotId) -> bool {
-        self.node_idx.get(slot.0 as usize).copied() == Some(EXITING)
+        matches!(
+            self.node_idx.get(slot.0 as usize).copied(),
+            Some(EXITING | PARKED_EXITING | PARKED_STAGED_EXITING)
+        )
+    }
+
+    /// Returns `true` when `slot` is in bounds and currently mounted in the active commit.
+    #[inline]
+    #[doc(hidden)]
+    pub fn is_slot_mounted(&self, slot: SlotId) -> bool {
+        self.node_idx.get(slot.0 as usize).copied().is_some_and(is_mounted)
+    }
+
+    /// Deterministically shuffles the free-slot list using a seeded SplitMix64 PRNG so tests can
+    /// verify that layout, paint, hit-testing, focus, and a11y outputs are independent of `SlotId`
+    /// allocation order.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[doc(hidden)]
+    pub fn shuffle_free_slots_for_test(&mut self, seed: u64) {
+        let len = self.free.len();
+        if len <= 1 {
+            return;
+        }
+        let mut state = seed;
+        let mut next_u64 = || {
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        for i in (1..len).rev() {
+            let j = (next_u64() as usize) % (i + 1);
+            self.free.swap(i, j);
+        }
     }
 
     /// Compacts all resident slots (mounted, `PARKED`, `PARKED_STAGED`, and `EXITING`) into a
@@ -337,10 +378,38 @@ impl LayoutStore {
     }
 
     /// Restores every slot overwritten since the last [`Self::clear_box_written`] back to its
-    /// saved pre-commit `BoxLayout` and clears the dirty-box bitset.
-    #[inline]
+    /// saved pre-commit `BoxLayout`, invalidates affected layout/ancestor caches and cull column
+    /// caches so a subsequent retry cannot cache-hit with restored boxes, and clears the dirty-box
+    /// bitset.
+    #[cold]
+    #[inline(never)]
     #[doc(hidden)]
     pub fn restore_and_clear_prev_boxes(&mut self) {
+        let meta_len = self.meta.len();
+        let prev_len = self.prev_boxes.get_mut().len();
+        for i in 0..prev_len {
+            let mut cur = self.prev_boxes.get_mut()[i].0 as usize;
+            if cur >= meta_len {
+                continue;
+            }
+            self.caches[cur].clear(&mut self.cache_overflow[cur], &mut self.cache_overflows);
+            let mut p = self.parents[cur];
+            for _ in 0..meta_len {
+                if p == UNMOUNTED || (p as usize) >= meta_len {
+                    break;
+                }
+                let pi = p as usize;
+                if matches!(
+                    self.caches[pi].clear(&mut self.cache_overflow[pi], &mut self.cache_overflows),
+                    crate::types::ClearState::AlreadyEmpty
+                ) {
+                    break;
+                }
+                cur = pi;
+                p = self.parents[cur];
+            }
+        }
+        self.clear_cull_column_caches();
         self.restore_prev_boxes();
     }
 
@@ -356,6 +425,11 @@ impl LayoutStore {
     #[doc(hidden)]
     pub fn commit_staged_retire(&mut self) {
         self.phase = CommitPhase::BetweenCommits;
+        for (start, len) in self.full_undo.deferred_child_frees.drain(..) {
+            if let Some(cls) = super::child_size_class(len) {
+                self.child_free[cls].push(start);
+            }
+        }
         self.full_undo.clear();
         for i in 0..self.staged_retire.len() {
             let s = self.staged_retire[i].0;
@@ -377,6 +451,17 @@ impl LayoutStore {
             self.free.push(s);
         }
         self.staged_retire.clear();
+        self.sort_uncommitted_free_desc();
+    }
+
+    /// Sorts uncommitted entries in `self.free[self.committed_free_len..]` descending in place so
+    /// `pop()` returns recycled slots in ascending pre-order without perturbing committed entries.
+    #[inline]
+    pub(super) fn sort_uncommitted_free_desc(&mut self) {
+        let start = self.committed_free_len.min(self.free.len());
+        if self.free.len() - start > 1 {
+            self.free[start..].sort_unstable_by(|a, b| b.cmp(a));
+        }
     }
 
     /// Aborts an in-flight full commit (before [`Self::commit_staged_retire`]): discards staged
@@ -412,19 +497,17 @@ impl LayoutStore {
             if cur == prev_state {
                 continue;
             }
-            if cur == PARKED {
-                self.parked_count -= 1;
-            } else if cur == PARKED_STAGED {
-                self.staged_parked_count -= 1;
-            } else if cur == EXITING {
-                self.exiting_count -= 1;
+            match cur {
+                PARKED | PARKED_EXITING => self.parked_count -= 1,
+                PARKED_STAGED | PARKED_STAGED_EXITING => self.staged_parked_count -= 1,
+                EXITING => self.exiting_count -= 1,
+                _ => {}
             }
-            if prev_state == PARKED {
-                self.parked_count += 1;
-            } else if prev_state == PARKED_STAGED {
-                self.staged_parked_count += 1;
-            } else if prev_state == EXITING {
-                self.exiting_count += 1;
+            match prev_state {
+                PARKED | PARKED_EXITING => self.parked_count += 1,
+                PARKED_STAGED | PARKED_STAGED_EXITING => self.staged_parked_count += 1,
+                EXITING => self.exiting_count += 1,
+                _ => {}
             }
             self.node_idx[idx] = prev_state;
         }
@@ -440,12 +523,11 @@ impl LayoutStore {
                 continue;
             }
             let cur = self.node_idx[idx];
-            if cur == PARKED {
-                self.parked_count -= 1;
-            } else if cur == PARKED_STAGED {
-                self.staged_parked_count -= 1;
-            } else if cur == EXITING {
-                self.exiting_count -= 1;
+            match cur {
+                PARKED | PARKED_EXITING => self.parked_count -= 1,
+                PARKED_STAGED | PARKED_STAGED_EXITING => self.staged_parked_count -= 1,
+                EXITING => self.exiting_count -= 1,
+                _ => {}
             }
             self.key_remove(key);
             self.clear_slot(s);
@@ -478,11 +560,81 @@ impl LayoutStore {
             self.committed_free_len = self.committed_free_len.min(self.free.len());
             self.mutated_slots.retain(|&s| (s as usize) < saved_meta_len);
         }
-        for &(s, _) in self.prev_boxes.get_mut().iter() {
+        self.curr_children
+            .truncate(self.full_undo.saved_curr_children_len);
+        for (pos, val) in self.full_undo.child_undo.drain(..).rev() {
+            self.curr_children[pos as usize] = val;
+        }
+        for (cls, start) in self.full_undo.popped_child_frees.drain(..).rev() {
+            self.child_free[cls as usize].push(start);
+        }
+        self.dead_children = self.full_undo.saved_dead_children;
+        for (key, info) in self.full_undo.grid_info_undo.drain(..).rev() {
+            self.grid_infos.insert(key, info);
+        }
+        for (key, ug) in self.full_undo.uniform_grid_undo.drain(..).rev() {
+            self.uniform_grids.insert(key, ug);
+        }
+        let mut dirty_slots: Vec<u32> = Vec::new();
+        for (s, style) in self.full_undo.style_undo.drain(..).rev() {
             let idx = s as usize;
-            if idx < saved_meta_len && !self.meta[idx].has_mutated() {
-                self.meta[idx].len_and_flags |= MUTATED_BIT;
-                self.mutated_slots.push(s);
+            if idx < saved_meta_len {
+                self.styles[idx] = style;
+                dirty_slots.push(s);
+            }
+        }
+        let saved_mut_len = self.full_undo.saved_mutated_slots_len.min(self.mutated_slots.len());
+        for &s in &self.mutated_slots[saved_mut_len..] {
+            let idx = s as usize;
+            if idx < saved_meta_len {
+                self.meta[idx].len_and_flags &= !(MUTATED_BIT | ANCESTORS_STALE_BIT);
+            }
+        }
+        self.mutated_slots.truncate(saved_mut_len);
+        for u in self.full_undo.slot_undo.drain(..).rev() {
+            let idx = u.slot as usize;
+            if idx < saved_meta_len {
+                self.meta[idx] = u.meta;
+                self.leaf_hashes[idx] = u.leaf_hash;
+                self.born_commit[idx] = u.born_commit;
+                dirty_slots.push(u.slot);
+            }
+        }
+        for m in &mut self.meta {
+            m.clear_hidden_cleared();
+        }
+        self.hidden_cleared_count = 0;
+        for (child, prev_parent) in self.full_undo.parent_undo.drain(..).rev() {
+            if (child as usize) < saved_meta_len {
+                self.parents[child as usize] = prev_parent;
+            }
+        }
+        for &(s, _) in self.prev_boxes.get_mut().iter() {
+            if (s as usize) < saved_meta_len {
+                dirty_slots.push(s);
+            }
+        }
+        for s in dirty_slots {
+            let mut cur = s as usize;
+            if cur >= saved_meta_len {
+                continue;
+            }
+            self.caches[cur].clear(&mut self.cache_overflow[cur], &mut self.cache_overflows);
+            let mut p = self.parents[cur];
+            for _ in 0..saved_meta_len {
+                if p == UNMOUNTED || (p as usize) >= saved_meta_len {
+                    break;
+                }
+                let pi = p as usize;
+                let was_empty = matches!(
+                    self.caches[pi].clear(&mut self.cache_overflow[pi], &mut self.cache_overflows),
+                    crate::types::ClearState::AlreadyEmpty
+                );
+                if was_empty {
+                    break;
+                }
+                cur = pi;
+                p = self.parents[cur];
             }
         }
         self.restore_prev_boxes();
@@ -492,7 +644,10 @@ impl LayoutStore {
         for &s in &self.curr_live_slots {
             let idx = s as usize;
             if idx >= self.meta.len()
-                || matches!(self.node_idx[idx], PARKED | PARKED_STAGED | EXITING)
+                || matches!(
+                    self.node_idx[idx],
+                    PARKED | PARKED_EXITING | PARKED_STAGED | PARKED_STAGED_EXITING | EXITING
+                )
             {
                 continue;
             }

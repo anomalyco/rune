@@ -838,7 +838,7 @@ fn nested_move_riders_on_growth_row_stop_apply_both_shifts() {
     let eff_top = project_prelayout(PrelayoutInput {
         enclosing: EnclosingGrowth::Linked(&child_link), list_path: diff_path, list_committed: Some(list_idx),
         prev_scroll: Some(scroll_idx), prior_list_extent: diff_ref.extent(), trusts_estimates: false,
-        nodes: &rt.tree.nodes, geom, path_ids: &rt.tree.path_ids, node_index: &rt.tree.node_index,
+        tree: &rt.tree, geom,
         motion: Some(&rt.motion), virtuals: &rt.commit.virtuals, v: diff_ref, raw_scroll: 0.0,
         held: true, tx: &tx, first: false, reduced_motion: false, viewport: (600.0, 400.0),
     })

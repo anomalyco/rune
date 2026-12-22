@@ -269,8 +269,7 @@ fn set_scroll_offset_rejects_non_finite_and_clamps_negative_offsets() {
         let (core, mut app) = rt.split_mut();
         let path = core
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("board"))
             .expect("board node")
             .path

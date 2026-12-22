@@ -388,17 +388,18 @@ fn copy_bgra_bytes(buf: &CVPixelBuffer) -> Result<SharedBytes, String> {
         return Err("decoded an empty or invalid CVPixelBuffer".into());
     }
     let total = row_bytes.checked_mul(h).ok_or("BGRA buffer size overflow")?;
-    let mut out = vec![0u8; total];
+    let mut out = Vec::new();
+    out.try_reserve_exact(total).map_err(|_| "BGRA buffer allocation failed".to_owned())?;
     // SAFETY: `buf` is locked read-only for `h` rows of `stride >= row_bytes` bytes starting at `base`.
     let src = unsafe { std::slice::from_raw_parts(base.cast::<u8>(), stride * h) };
     if stride == row_bytes {
-        out.copy_from_slice(&src[..total]);
+        out.extend_from_slice(&src[..total]);
     } else {
         for y in 0..h {
-            out[y * row_bytes..(y + 1) * row_bytes]
-                .copy_from_slice(&src[y * stride..y * stride + row_bytes]);
+            out.extend_from_slice(&src[y * stride..y * stride + row_bytes]);
         }
     }
+    debug_assert_eq!(out.len(), total);
     drop(lock);
     if let Some(src_space) = buffer_color_space(buf)
         && !is_srgb_space(&src_space)

@@ -77,8 +77,7 @@ fn apply_hints(retained: &mut [u8], fresh: &[u8], w: u32, hints: &FrameDamageHin
 fn node_id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> rune_motion::NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("node")
         .id

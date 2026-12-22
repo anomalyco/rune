@@ -4,7 +4,7 @@ use std::sync::Mutex;
 
 use rune_layout::prelude::*;
 
-use super::Node;
+use super::types;
 
 /// A scroll viewport that resolved to 0 pt inside a `.grow()` container while its content has
 /// height: `.grow()` sets flex-basis 0, so with no bounded ancestor there is nothing to grow
@@ -24,17 +24,18 @@ fn mark_warned(key: String) -> bool {
     crate::sync::lock_unpoisoned(&WARNED).insert(key)
 }
 
-#[doc(hidden)] pub fn collapsed_scrolls(taffy: &LayoutEngine, nodes: &[Node]) {
-    let height = |i: usize| taffy.box_layout(nodes[i].taffy).h;
+#[doc(hidden)] pub fn collapsed_scrolls(taffy: &LayoutEngine, tree: &types::TreeState) {
+    let height = |i: usize| taffy.box_layout(tree.node(i).taffy).h;
     let bottom = |i: usize| {
-        let l = taffy.box_layout(nodes[i].taffy);
+        let l = taffy.box_layout(tree.node(i).taffy);
         l.y + l.h
     };
     let grown = |i: usize| {
-        let s = taffy.style(nodes[i].taffy);
+        let s = taffy.style(tree.node(i).taffy);
         s.flex_grow() > 0.0 && s.flex_basis() == length(0.0)
     };
-    for (i, n) in nodes.iter().enumerate() {
+    for i in tree.walk_present() {
+        let n = tree.node(i);
         let s = taffy.style(n.taffy);
         if s.whole_rows() && !s.whole_rows_column() && mark_warned(format!("whole-rows-dir:{}", n.path)) {
             eprintln!(
@@ -44,7 +45,7 @@ fn mark_warned(key: String) -> bool {
             );
         }
         if n.scroll.is_none() { continue; }
-        let direct = || (i + 1..nodes.len()).take_while(|&j| nodes[j].parent() >= Some(i)).filter(|&j| nodes[j].parent() == Some(i));
+        let direct = || tree.children(i).filter(|&j| tree.is_present(j));
         if n.growth.is_some() {
             let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
             if mark_warned(format!("growth:{site}")) {
@@ -57,7 +58,7 @@ fn mark_warned(key: String) -> bool {
             }
         }
         let mut kids = direct();
-        if let Some(g) = kids.find(|&j| nodes[j].growth.is_some())
+        if let Some(g) = kids.find(|&j| tree.node(j).growth.is_some())
             && kids.next().is_some()
         {
             let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());
@@ -66,7 +67,7 @@ fn mark_warned(key: String) -> bool {
                     "rune: growth stack {:?} inside scroll viewport {:?} (.scroll at {site}) \
                      has sibling elements after it; a growth stack must be the last (or only) \
                      child of its scroll viewport so nothing below it overlaps its growing rows. (debug builds only)",
-                    nodes[g].path, n.path,
+                    tree.node(g).path, n.path,
                 );
             }
         }
@@ -77,7 +78,7 @@ fn mark_warned(key: String) -> bool {
         let mut collapsed = false;
         while let Some(j) = up {
             if grown(j) && height(j) < 0.5 { collapsed = true; break; }
-            up = nodes[j].parent();
+            up = tree.parent_of(j);
         }
         if !collapsed { continue; }
         let site = n.scroll_source.map_or_else(|| n.path.to_string(), |s| s.to_string());

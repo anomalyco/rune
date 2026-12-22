@@ -50,6 +50,18 @@ impl HuffTable {
         self.entries.capacity()
     }
 
+    #[cfg(test)]
+    pub(crate) fn build_codes(&self) -> [(u16, u8); 256] {
+        let mut codes = [(0u16, 0u8); 256];
+        let mb = self.max_bits;
+        for (idx, &entry) in self.entries.iter().enumerate() {
+            let sym = (entry >> 8) as usize;
+            let nb = entry as u8;
+            codes[sym] = ((idx as u16) >> (mb - nb), nb);
+        }
+        codes
+    }
+
     /// Rebuilds this Huffman lookup table in place from `1..=255` explicit symbol weights, deducing
     /// the final non-zero weight that completes the sum to a power of two `<= 2^11`. Leaves `self`
     /// unchanged on error and reuses existing capacity whenever large enough.
@@ -218,6 +230,13 @@ impl HuffTable {
         Ok(1 + comp_len)
     }
 
+    #[inline(always)]
+    fn decode_buffered_sym(entries: &[u16], mb: u8, br: &mut RevBitReader<'_>) -> u8 {
+        let entry = entries[br.peek_buffered(mb) as usize];
+        br.consume_buffered(entry as u8);
+        (entry >> 8) as u8
+    }
+
     fn decode_into_slice(
         &self,
         br: &mut RevBitReader<'_>,
@@ -227,13 +246,22 @@ impl HuffTable {
         if mb == 0 {
             return Err(ZstdError::MissingHuffmanTable);
         }
+        debug_assert!(mb <= MAX_HUFF_BITS);
         let entries = self.entries.as_slice();
         let mut decoded = 0usize;
+        while decoded + 4 <= dst.len() && br.can_fast_refill() {
+            // `refill_56` guarantees >= 57 buffered bits; 4 * MAX_HUFF_BITS = 44 <= 57.
+            br.refill_56();
+            let out = &mut dst[decoded..decoded + 4];
+            out[0] = Self::decode_buffered_sym(entries, mb, br);
+            out[1] = Self::decode_buffered_sym(entries, mb, br);
+            out[2] = Self::decode_buffered_sym(entries, mb, br);
+            out[3] = Self::decode_buffered_sym(entries, mb, br);
+            decoded += 4;
+        }
         while decoded < dst.len() && br.can_fast_refill() {
             br.refill_fast();
-            let entry = entries[br.peek_buffered(mb) as usize];
-            br.consume_buffered(entry as u8);
-            dst[decoded] = (entry >> 8) as u8;
+            dst[decoded] = Self::decode_buffered_sym(entries, mb, br);
             decoded += 1;
         }
         while !br.is_empty() {
@@ -319,8 +347,42 @@ impl HuffTable {
         let (out1, rest) = rest.split_at_mut(chunk);
         let (out2, out3) = rest.split_at_mut(chunk);
 
+        debug_assert!(mb <= MAX_HUFF_BITS);
         let entries = self.entries.as_slice();
         let mut i = 0usize;
+        while i + 4 <= last
+            && r0.can_fast_refill()
+            && r1.can_fast_refill()
+            && r2.can_fast_refill()
+            && r3.can_fast_refill()
+        {
+            // Each `refill_56` guarantees >= 57 buffered bits; 4 * MAX_HUFF_BITS = 44 <= 57.
+            r0.refill_56();
+            r1.refill_56();
+            r2.refill_56();
+            r3.refill_56();
+            let d0 = &mut out0[i..i + 4];
+            let d1 = &mut out1[i..i + 4];
+            let d2 = &mut out2[i..i + 4];
+            let d3 = &mut out3[i..i + 4];
+            d0[0] = Self::decode_buffered_sym(entries, mb, &mut r0);
+            d1[0] = Self::decode_buffered_sym(entries, mb, &mut r1);
+            d2[0] = Self::decode_buffered_sym(entries, mb, &mut r2);
+            d3[0] = Self::decode_buffered_sym(entries, mb, &mut r3);
+            d0[1] = Self::decode_buffered_sym(entries, mb, &mut r0);
+            d1[1] = Self::decode_buffered_sym(entries, mb, &mut r1);
+            d2[1] = Self::decode_buffered_sym(entries, mb, &mut r2);
+            d3[1] = Self::decode_buffered_sym(entries, mb, &mut r3);
+            d0[2] = Self::decode_buffered_sym(entries, mb, &mut r0);
+            d1[2] = Self::decode_buffered_sym(entries, mb, &mut r1);
+            d2[2] = Self::decode_buffered_sym(entries, mb, &mut r2);
+            d3[2] = Self::decode_buffered_sym(entries, mb, &mut r3);
+            d0[3] = Self::decode_buffered_sym(entries, mb, &mut r0);
+            d1[3] = Self::decode_buffered_sym(entries, mb, &mut r1);
+            d2[3] = Self::decode_buffered_sym(entries, mb, &mut r2);
+            d3[3] = Self::decode_buffered_sym(entries, mb, &mut r3);
+            i += 4;
+        }
         while i < last
             && r0.can_fast_refill()
             && r1.can_fast_refill()
@@ -331,18 +393,10 @@ impl HuffTable {
             r1.refill_fast();
             r2.refill_fast();
             r3.refill_fast();
-            let e0 = entries[r0.peek_buffered(mb) as usize];
-            let e1 = entries[r1.peek_buffered(mb) as usize];
-            let e2 = entries[r2.peek_buffered(mb) as usize];
-            let e3 = entries[r3.peek_buffered(mb) as usize];
-            r0.consume_buffered(e0 as u8);
-            r1.consume_buffered(e1 as u8);
-            r2.consume_buffered(e2 as u8);
-            r3.consume_buffered(e3 as u8);
-            out0[i] = (e0 >> 8) as u8;
-            out1[i] = (e1 >> 8) as u8;
-            out2[i] = (e2 >> 8) as u8;
-            out3[i] = (e3 >> 8) as u8;
+            out0[i] = Self::decode_buffered_sym(entries, mb, &mut r0);
+            out1[i] = Self::decode_buffered_sym(entries, mb, &mut r1);
+            out2[i] = Self::decode_buffered_sym(entries, mb, &mut r2);
+            out3[i] = Self::decode_buffered_sym(entries, mb, &mut r3);
             i += 1;
         }
 
@@ -359,14 +413,7 @@ mod tests {
     use crate::fse::RevBitWriter;
 
     fn build_codes(table: &HuffTable) -> [(u16, u8); 256] {
-        let mut codes = [(0u16, 0u8); 256];
-        let mb = table.max_bits;
-        for (idx, &entry) in table.entries.iter().enumerate() {
-            let sym = (entry >> 8) as usize;
-            let nb = entry as u8;
-            codes[sym] = ((idx as u16) >> (mb - nb), nb);
-        }
-        codes
+        table.build_codes()
     }
 
     fn encode_stream(codes: &[(u16, u8); 256], syms: &[u8]) -> Vec<u8> {

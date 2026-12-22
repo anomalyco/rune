@@ -10,19 +10,21 @@ use super::encode::{
 use super::gpu::LayersDropShadowGpuFxExt as _;
 use bytemuck::Zeroable;
 
-use super::gpu::{PendingBlurJob, can_hit_cached_blur, can_park_sync};
+use super::gpu::{DropShadowBlurKey, PendingBlurJob, can_hit_cached_blur, can_park_sync};
 use super::pipelines::{
     INITIAL_BLUR_CAPACITY, INITIAL_COMP_CAPACITY, checked_slab_offset, next_slab_gen,
 };
 use super::{
-    BLUR_BUCKET, DropShadowBlurUniforms, DropShadowCompositeUniforms, DropShadowEntry,
+    BLUR_BUCKET, CacheKeyIndex, DropShadowBlurUniforms, DropShadowCompositeUniforms, DropShadowEntry,
     DropShadowScratch, LayerDropShadowDraw, MAX_BLUR_JOBS_POOL,
     MAX_DROP_SHADOW_BLUR_SLOTS, MAX_DROP_SHADOWS, MAX_SPARE_R8, MAX_SPARE_R8_BYTES,
     MAX_WORK_R8_RETAIN_BYTES, R8SparePool, SPARE_R8_IDLE_FRAMES, StagedAccumBatch, StagedActive,
-    StagedBlurPass, WORK_R8_IDLE_FRAMES, build_composite_plan, checked_bucket_r8,
+    StagedBlurPass, WORK_R8_IDLE_FRAMES, build_composite_plan, canon_bits, checked_bucket_r8,
     checked_viewport, compute_content_bounds, push_blur_pass_uniforms, r8_dims_fit,
     should_retain_work_r8, take_pooled_blur_jobs,
 };
+#[cfg(feature = "media")]
+use super::{clear_media_before, collect_sorted_surface_befores, has_surface_in_span};
 use crate::layers::cutout::InlineCutout;
 use crate::layers::encode::TargetEncodeSync;
 use crate::layers::{Layer, Planned};
@@ -742,7 +744,7 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         let ds = &renderer.layers_fx().drop_shadow;
         assert_eq!(ds.cache_misses, misses_before);
         assert_eq!(ds.spare_r8.len(), 1);
-        assert!(ds.cache.is_empty() && ds.work_r8.is_none() && ds.active.is_empty());
+        assert!(ds.cache.is_empty() && ds.key_index.len() == 0 && ds.work_r8.is_none() && ds.active.is_empty());
     }
     renderer.layers_fx_mut().drop_shadow.release_targets();
     renderer.set_layer_drop_shadows(&[sample_draw(&[8.0])]);
@@ -795,4 +797,157 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         assert!(!p.shrink_pending && !p.rotate_pending);
     }
     drop((ub1, wt1, ub2, wt2, ub3, wt3, ub4, wt4));
+}
+
+#[test]
+fn blur_cache_key_index_matches_linear_scan_across_mutations() {
+    crate::install_fx_bootstrap();
+    use std::hash::BuildHasher as _;
+    type Entry = (Option<DropShadowBlurKey>, bool);
+    fn entry_key(e: &Entry) -> Option<DropShadowBlurKey> { e.0 }
+    fn entry_ready(e: &Entry) -> bool { e.1 }
+
+    let (k0, k_neg0) = (DropShadowBlurKey::test_key(7, canon_bits(0.0)), DropShadowBlurKey::test_key(7, canon_bits(-0.0)));
+    assert_eq!(k0, k_neg0);
+    assert_eq!(rune_core::FxBuildHasher.hash_one(k0), rune_core::FxBuildHasher.hash_one(k_neg0));
+
+    let pool: [DropShadowBlurKey; 8] = std::array::from_fn(|i| DropShadowBlurKey::test_key(i as u64, (i as u32 + 1) * 100));
+    let (mut items, mut idx, mut seed): (Vec<Entry>, CacheKeyIndex<DropShadowBlurKey>, u64) =
+        (Vec::new(), CacheKeyIndex::default(), 0x9e37_79b9_7f4a_7c15);
+    let mut next_u64 = || { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17; seed };
+    for _ in 0..400 {
+        match next_u64() % 10 {
+            0..=4 => {
+                let key = pool.get((next_u64() % 10) as usize).copied();
+                let slot = items.len();
+                items.push((key, (next_u64() & 1) == 0));
+                idx.on_push(key, slot);
+            }
+            5 if !items.is_empty() => { let i = (next_u64() as usize) % items.len(); items[i].1 = !items[i].1; }
+            6..=7 if !items.is_empty() => {
+                let i = (next_u64() as usize) % items.len();
+                let removed = items.swap_remove(i).0;
+                idx.on_swap_remove(&items, i, removed, entry_key);
+            }
+            8 => { let new_len = (next_u64() as usize) % (items.len() + 3); idx.truncate(&mut items, new_len, entry_key); }
+            _ if (next_u64() & 3) == 0 => { items.clear(); idx.clear_and_shrink(); assert_eq!(idx.capacity(), 0); }
+            _ => idx.trim(items.len()),
+        }
+        let mut distinct = 0usize;
+        for &k in &pool {
+            assert_eq!(idx.lookup(&items, k, entry_key, entry_ready), items.iter().position(|e| e.0 == Some(k) && e.1));
+            let count = items.iter().filter(|e| e.0 == Some(k)).count();
+            if count == 0 {
+                assert_eq!(idx.get(&k), None);
+            } else {
+                distinct += 1;
+                let (slot, got) = idx.get(&k).expect("indexed key");
+                assert!(got == count && items[slot].0 == Some(k));
+            }
+        }
+        assert_eq!(idx.len(), distinct);
+    }
+
+    let (mut big, mut big_idx): (Vec<Entry>, CacheKeyIndex<DropShadowBlurKey>) = (Vec::new(), CacheKeyIndex::default());
+    for i in 0..128u64 {
+        let k = DropShadowBlurKey::test_key(i, 1);
+        big_idx.on_push(Some(k), big.len());
+        big.push((Some(k), true));
+    }
+    let peak = big_idx.capacity();
+    assert!(peak >= 128);
+    big_idx.truncate(&mut big, 4, entry_key);
+    big_idx.trim(big.len());
+    assert!(big_idx.capacity() < peak && big_idx.len() == 4);
+    for i in 0..128u64 {
+        assert_eq!(big_idx.lookup(&big, DropShadowBlurKey::test_key(i, 1), entry_key, entry_ready), (i < 4).then_some(i as usize));
+    }
+    big.clear();
+    big_idx.trim(0);
+    assert_eq!((big_idx.len(), big_idx.capacity()), (0, 0));
+}
+
+#[cfg(feature = "media")]
+#[test]
+fn media_before_collect_sort_reuse_and_span_bounds() {
+    crate::install_fx_bootstrap();
+    let mut buf = Vec::new();
+    collect_sorted_surface_befores(0, |_| unreachable!(), &mut buf);
+    assert!(buf.is_empty() && buf.capacity() == 0);
+    for sample in [&[1u32, 3, 5, 5, 9][..], &[9, 5, 1, 5, 3], &[4, 4, 4], &[2, 8]] {
+        collect_sorted_surface_befores(sample.len(), |i| sample[i], &mut buf);
+        let mut expected = sample.to_vec();
+        expected.sort_unstable();
+        assert_eq!(buf, expected);
+        for begin in 0..=10u32 {
+            for end in 0..=10u32 {
+                assert_eq!(has_surface_in_span(&buf, begin, end), sample.iter().any(|&b| b > begin && b <= end));
+            }
+        }
+    }
+    assert!(!has_surface_in_span(&[], 0, u32::MAX));
+    assert!(has_surface_in_span(&[u32::MAX], u32::MAX - 1, u32::MAX));
+    assert!(!has_surface_in_span(&[u32::MAX], u32::MAX, u32::MAX));
+
+    collect_sorted_surface_befores(16, |i| i as u32, &mut buf);
+    let (cap, ptr) = (buf.capacity(), buf.as_ptr());
+    assert!(cap <= 64);
+    for _ in 0..4 {
+        collect_sorted_surface_befores(8, |i| (7 - i) as u32, &mut buf);
+        assert_eq!((buf.capacity(), buf.as_ptr()), (cap, ptr));
+    }
+    clear_media_before(&mut buf);
+    assert!(buf.is_empty() && buf.capacity() == cap);
+    buf.reserve(128);
+    clear_media_before(&mut buf);
+    assert!(buf.is_empty() && buf.capacity() == 0);
+
+    let mut scratch = DropShadowScratch::default();
+    collect_sorted_surface_befores(4, |i| i as u32, &mut scratch.media_before);
+    assert!(scratch.heap_bytes() >= 16);
+    scratch.begin_frame();
+    assert!(scratch.media_before.is_empty() && scratch.heap_bytes() >= 16);
+    scratch.clear_and_shrink();
+    assert_eq!(scratch.heap_bytes(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn inline_cutout_upload_defers_shrink_while_in_flight() {
+    crate::install_fx_bootstrap();
+    use crate::layers::cutout::{InlineCutoutDraw, InlineCutoutPipelines};
+    use crate::layers::descriptor::{DescriptorCommit, DescriptorCtx};
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
+    let staging = renderer.uploads.staging(&device, &queue);
+    let mut pipes = InlineCutoutPipelines::new(&device, &renderer.bind_layout);
+    let ctx = DescriptorCtx { lost_gen: 0, error_gen: 0, device_lost: false };
+    let lost = DescriptorCtx { device_lost: true, ..ctx };
+    let mut commit = DescriptorCommit::default();
+    let draw = InlineCutoutDraw {
+        layer_instance: 0, leaf_instance: 1, leaf_is_image: false, image_page: 0,
+        layer_clip: NO_CLIP, layer_fade: [0; 4], hole_count: 1, holes: [[0.0; 4]; 4],
+    };
+    let big = vec![draw; 200];
+    pipes.upload(&device, &staging, &big[..128], ctx, &mut commit);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (128, false));
+    let h128 = pipes.uniform_handle();
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, false);
+    assert!(pipes.capacity() == 128 && pipes.shrink_pending() && pipes.uniform_handle() == h128);
+    pipes.upload_with_shrink(&device, &staging, &[draw], lost, &mut commit, true);
+    assert!(pipes.capacity() == 128 && pipes.shrink_pending() && pipes.uniform_handle() == h128);
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, true);
+    assert!(pipes.capacity() == 32 && !pipes.shrink_pending() && pipes.uniform_handle() != h128);
+    pipes.upload_with_shrink(&device, &staging, &big[..128], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, false);
+    assert!(pipes.shrink_pending());
+    pipes.upload_with_shrink(&device, &staging, &big, ctx, &mut commit, false);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (256, true));
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, true);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (32, false));
+    pipes.upload_with_shrink(&device, &staging, &big[..128], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &big[..64], ctx, &mut commit, true);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (128, false));
+    pipes.upload_with_shrink(&device, &staging, &big[..16], ctx, &mut commit, true);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (32, false));
 }

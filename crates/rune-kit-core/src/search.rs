@@ -70,8 +70,7 @@ impl Fold {
             return false;
         }
         if text.is_ascii() && query.is_ascii() && !self.turkic {
-            let needle = query.as_bytes();
-            return text.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle));
+            return scan_ascii(text.as_bytes(), query.as_bytes(), |_| true);
         }
         let mut scratch = FoldScratch::default();
         FoldSearcher::new(self, query).contains(text, &mut scratch)
@@ -200,19 +199,106 @@ impl FoldSearcher {
     }
 }
 
+/// Low bit of every byte lane in a little-endian `u64` word.
+const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
+
+/// High bit of every byte lane in a little-endian `u64` word.
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+
+/// Low seven bits of every byte lane, keeping additions free of cross-lane carry.
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7fu64;
+
+/// ASCII case bit (`0x20`) replicated across every byte lane.
+const SWAR_CASE: u64 = 0x2020_2020_2020_2020u64;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (no cross-lane carry).
+#[inline]
+pub(crate) const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Reads the first eight bytes of `bytes` as a little-endian `u64`.
+#[inline]
+pub(crate) fn read_u64_le(bytes: &[u8]) -> u64 {
+    let b = &bytes[..8];
+    u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}
+
+/// Sets bit 7 of each byte lane iff that lane matches `target` under ASCII case folding.
+///
+/// Only ASCII alphabetic targets apply `SWAR_CASE` (`0x20`), so non-letters such as `[` (`0x5b`)
+/// and `{` (`0x7b`) or `@` (`0x40`) and `` ` `` (`0x60`) never collide.
+#[inline]
+const fn match_lane(w: u64, target: u8) -> u64 {
+    if target.is_ascii_alphabetic() { eq_byte(w | SWAR_CASE, target | 0x20) } else { eq_byte(w, target) }
+}
+
 /// Scans non-overlapping ASCII case-insensitive matches of non-empty `needle` in `hay`. Stops
 /// early and returns `true` as soon as `visit` returns `true`.
 fn scan_ascii(hay: &[u8], needle: &[u8], mut visit: impl FnMut(Range<usize>) -> bool) -> bool {
-    let Some(end) = hay.len().checked_sub(needle.len()) else {
+    let Some(&n_first) = needle.first() else {
         return false;
     };
-    let mut i = 0;
-    while i <= end {
-        if hay[i..i + needle.len()].eq_ignore_ascii_case(needle) {
-            if visit(i..i + needle.len()) {
+    let m = needle.len();
+    let Some(end) = hay.len().checked_sub(m) else {
+        return false;
+    };
+    if m == 1 {
+        let (chunks, tail) = hay.as_chunks::<8>();
+        for (chunk_idx, chunk) in chunks.iter().enumerate() {
+            let mut mask = match_lane(u64::from_le_bytes(*chunk), n_first);
+            let base = chunk_idx * 8;
+            while mask != 0 {
+                let pos = base + (mask.trailing_zeros() >> 3) as usize;
+                if visit(pos..pos + 1) {
+                    return true;
+                }
+                mask &= mask - 1;
+            }
+        }
+        let base = chunks.len() * 8;
+        for (offset, &b) in tail.iter().enumerate() {
+            if b.eq_ignore_ascii_case(&n_first) && visit(base + offset..base + offset + 1) {
                 return true;
             }
-            i += needle.len();
+        }
+        return false;
+    }
+    let n_last = needle[m - 1];
+    let n_mid = &needle[1..m - 1];
+    let mut i = 0;
+    if let Some(swar_end) = end.checked_sub(7) {
+        while i <= swar_end {
+            let w_first = read_u64_le(&hay[i..i + 8]);
+            let w_last = read_u64_le(&hay[i + m - 1..i + m + 7]);
+            let mut mask = match_lane(w_first, n_first) & match_lane(w_last, n_last);
+            let mut min_pos = i;
+            while mask != 0 {
+                let pos = i + (mask.trailing_zeros() >> 3) as usize;
+                mask &= mask - 1;
+                if pos < min_pos {
+                    continue;
+                }
+                if hay[pos + 1..pos + m - 1].eq_ignore_ascii_case(n_mid) {
+                    if visit(pos..pos + m) {
+                        return true;
+                    }
+                    min_pos = pos + m;
+                    if min_pos >= i + 8 {
+                        break;
+                    }
+                }
+            }
+            i = min_pos.max(i + 8);
+        }
+    }
+    while i <= end {
+        if hay[i..i + m].eq_ignore_ascii_case(needle) {
+            if visit(i..i + m) {
+                return true;
+            }
+            i += m;
         } else {
             i += 1;
         }
@@ -319,6 +405,14 @@ fn can_fast_forward(bytes: &[u8], i: usize, turkic: bool) -> bool {
 #[inline]
 fn fast_ascii_run_end(bytes: &[u8], start: usize, turkic: bool) -> usize {
     let mut end = start;
+    let (chunks, _) = bytes[start..].as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        if (w & SWAR_HI) != 0 || eq_byte(w, b'\r') != 0 || (turkic && eq_byte(w, b'I') != 0) {
+            break;
+        }
+        end += 8;
+    }
     while end < bytes.len() && is_fast_ascii(bytes[end], turkic) {
         end += 1;
     }
@@ -632,3 +726,6 @@ fn voice(before: Option<char>, mark: char) -> Option<char> {
 #[cfg(test)]
 #[path = "search_tests.rs"]
 mod tests;
+#[cfg(test)]
+#[path = "search_fast_tests.rs"]
+mod fast_tests;

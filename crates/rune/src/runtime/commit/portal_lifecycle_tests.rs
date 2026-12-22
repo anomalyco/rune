@@ -457,8 +457,7 @@ fn sibling_portals_keep_distinct_identities_and_focus_return_stays_on_owner() {
     let menu_ids: HashSet<_> = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.key.as_deref() == Some("menu"))
         .map(|n| n.id)
         .collect();

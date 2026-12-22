@@ -10,8 +10,7 @@ const DT: f64 = 1.0 / 60.0;
 fn offset_y<S>(rt: &Runtime<S>, path: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path == path)
         .unwrap_or_else(|| panic!("missing scroll node {path}"))
         .id;
@@ -21,8 +20,7 @@ fn offset_y<S>(rt: &Runtime<S>, path: &str) -> f64 {
 fn offset_x<S>(rt: &Runtime<S>, path: &str) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path == path)
         .unwrap_or_else(|| panic!("missing scroll node {path}"))
         .id;

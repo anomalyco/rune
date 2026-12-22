@@ -2,7 +2,7 @@
 //! `8192` px/side, linear-premultiplied sRGB accuracy, 1:1 exact bit-identity, and upfront input
 //! validation without external codec dependencies.
 
-use crate::mips::validate_downsample_rgba;
+use crate::mips::{emit_rgba_row, srgb_encode_u16, validate_downsample_rgba};
 use crate::{MAX_PIXELS, MAX_SIDE, downsample_rgba};
 
 fn fill_solid(width: u32, height: u32, px: [u8; 4]) -> Vec<u8> {
@@ -238,4 +238,134 @@ fn validate_downsample_rgba_enforces_filter_table_budget_after_length_check() {
     let err_h = validate_downsample_rgba(1, over_side, over_bytes, 1, 1)
         .expect_err("vertical filter-table budget must reject src + 2*dst > MAX_PIXELS");
     assert!(err_h.0.contains("filter table budget"), "unexpected error: {}", err_h);
+}
+
+#[test]
+fn emit_rgba_row_full_alpha_matches_u128_reference_and_boundaries() {
+    const FULL_VA: u64 = 255u64 << 48;
+    const FULL_BIAS: u64 = 255u64 << 30;
+    const FULL_MAX_RGB: u64 = (65535u64 * 255) << 31;
+    const STEP: u64 = 255u64 << 31;
+    let ref_emit = |v: [u64; 4]| -> [u8; 4] {
+        let va = v[3];
+        let a = ((va + (1u64 << 47)) >> 48).min(255) as u8;
+        if a == 0 || va == 0 {
+            return [0, 0, 0, 0];
+        }
+        let va128 = u128::from(va);
+        let half = va128 >> 1;
+        let ch = |c: u64| {
+            srgb_encode_u16((((u128::from(c) << 17) + half) / va128).min(65535) as u16, 255)
+        };
+        [ch(v[0]), ch(v[1]), ch(v[2]), a]
+    };
+    let edges = [
+        0,
+        1,
+        FULL_BIAS - 1,
+        FULL_BIAS,
+        FULL_BIAS + 1,
+        STEP - 1,
+        STEP,
+        STEP + 1,
+        FULL_MAX_RGB - FULL_BIAS - 1,
+        FULL_MAX_RGB - FULL_BIAS,
+        FULL_MAX_RGB - 1,
+        FULL_MAX_RGB,
+        FULL_MAX_RGB + 1,
+        FULL_VA,
+        u64::MAX - FULL_BIAS,
+        u64::MAX,
+    ];
+    let mut vert = Vec::new();
+    for &c in &edges {
+        vert.push([c, c.saturating_sub(1), c.saturating_add(1), FULL_VA]);
+    }
+    // Alpha values just below FULL_VA that still round to 255 must keep exact u128 division.
+    let near_full = (254u64 << 48) + (1u64 << 47);
+    let near_rgb = [10_110 * STEP, 14_014 * STEP, 19_822 * STEP];
+    vert.push([near_rgb[0], near_rgb[1], near_rgb[2], near_full]);
+    vert.push([FULL_MAX_RGB, near_rgb[1], FULL_BIAS, FULL_VA - 1]);
+    vert.push([FULL_MAX_RGB, FULL_MAX_RGB, FULL_MAX_RGB, 0]);
+    vert.push([FULL_MAX_RGB, FULL_MAX_RGB, FULL_MAX_RGB, (1u64 << 47) - 1]);
+
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next_u64 = || {
+        state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    };
+    for i in 0..4_096u32 {
+        let r = if i % 16 == 0 { next_u64() } else { next_u64() % (FULL_MAX_RGB + 1) };
+        let g = next_u64() % (FULL_MAX_RGB + 1);
+        let b = next_u64() % (FULL_MAX_RGB + 1);
+        vert.push([r, g, b, FULL_VA]);
+    }
+
+    let mut got = Vec::new();
+    emit_rgba_row(&vert, &mut got);
+    let mut want = Vec::with_capacity(vert.len() * 4);
+    for &v in &vert {
+        want.extend_from_slice(&ref_emit(v));
+    }
+    assert_eq!(got, want);
+
+    let mut at_full = Vec::new();
+    let mut at_near = Vec::new();
+    emit_rgba_row(&[[near_rgb[0], near_rgb[1], near_rgb[2], FULL_VA]], &mut at_full);
+    emit_rgba_row(&[[near_rgb[0], near_rgb[1], near_rgb[2], near_full]], &mut at_near);
+    assert_eq!(at_near[3], 255);
+    assert_eq!(at_near.as_slice(), &ref_emit([near_rgb[0], near_rgb[1], near_rgb[2], near_full]));
+    assert_ne!(at_near, at_full);
+}
+
+#[test]
+fn downsample_rgba_translucent_corner_and_opaque_scan_lengths() {
+    // 18x18 -> 6x6 (non-dyadic 3x3 blocks): one translucent corner forces emit_rgba_row across
+    // all 36 output blocks while the 35 opaque blocks hit the va == FULL_VA fast path.
+    let (w, h, nw, nh) = (18u32, 18u32, 6u32, 6u32);
+    let mut opaque_src = Vec::with_capacity((w * h * 4) as usize);
+    for y in 0..h {
+        for x in 0..w {
+            opaque_src.extend_from_slice(&[
+                ((x * 17 + y * 9) % 256) as u8,
+                ((x * 5 + y * 23 + 40) % 256) as u8,
+                ((x * 13 + y * 11 + 80) % 256) as u8,
+                255,
+            ]);
+        }
+    }
+    let mut corner_src = opaque_src.clone();
+    corner_src[3] = 128;
+    let got = downsample_rgba(w, h, &corner_src, nw, nh).expect("corner downsample");
+    let ref_op = downsample_rgba(w, h, &opaque_src, nw, nh).expect("opaque downsample");
+    assert!(got[3] < 255, "translucent corner must stay translucent: {:?}", &got[..4]);
+    for idx in 1..(nw * nh) as usize {
+        let g = &got[idx * 4..idx * 4 + 4];
+        let r = &ref_op[idx * 4..idx * 4 + 4];
+        assert_eq!(g[3], 255, "opaque block {idx} must stay opaque");
+        for c in 0..3 {
+            assert!(g[c].abs_diff(r[c]) <= 1, "block {idx} ch {c}: got {} ref {}", g[c], r[c]);
+        }
+    }
+
+    // Exercise 4-wide quad + tail opaque pre-scan for lengths 2..=15 plus a 1-pixel tail past the
+    // 64-row chunk boundary in scan_opaque_alive.
+    for len in 2..=15u32 {
+        let solid = fill_solid(len, 1, [255, 0, 0, 255]);
+        assert_eq!(downsample_rgba(len, 1, &solid, 1, 1).expect("solid").as_slice(), &[255, 0, 0, 255]);
+        for pos in 0..len as usize {
+            let mut row = solid.clone();
+            row[pos * 4..pos * 4 + 4].copy_from_slice(&[0, 255, 0, 0]);
+            let out = downsample_rgba(len, 1, &row, 1, 1).expect("one transparent pixel");
+            assert!(out[3] < 255, "len={len} pos={pos} missed alpha: {out:?}");
+            assert_eq!(out[1], 0, "len={len} pos={pos} bled green: {out:?}");
+        }
+    }
+    let mut tall = fill_solid(1, 65, [255, 0, 0, 255]);
+    tall[64 * 4..65 * 4].copy_from_slice(&[0, 255, 0, 0]);
+    let out_tall = downsample_rgba(1, 65, &tall, 1, 1).expect("65-row chunk tail");
+    assert!(out_tall[3] < 255 && out_tall[1] == 0, "missed chunk tail alpha: {out_tall:?}");
 }

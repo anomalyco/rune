@@ -540,6 +540,8 @@ struct MockAndroidHost {
 }
 
 impl AndroidMediaHost for MockAndroidHost {
+    type Frame = ByteFrame;
+
     fn has_session(&self) -> bool {
         self.running
     }

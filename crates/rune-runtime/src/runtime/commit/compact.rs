@@ -2,13 +2,15 @@
 //! Unified layout-and-tree compaction entrypoint shared by commit end, post-commit trim, and
 //! idle rest.
 //!
-//! While `TreeState::nodes: Vec<Node>` stays densely backed (`SlotId != NodeSlot`), compaction
-//! delegates to the existing `compact_if_sparse_with_parked` / `trim_with_parked` helpers that
-//! rewrite `Node::taffy` and parked slot tables in place without changing behavior. Once
-//! `TreeState` flips to sparse `SlotId == NodeSlot` storage, this helper becomes the single site
-//! dispatching `TreeState::apply_slot_remap_table` and dependent slot-table remaps.
+//! Because `TreeState` is indexed directly by `SlotId` (`NodeSlot == SlotId.0`), compaction
+//! dispatches `compact_if_sparse_with_remap_table` / `trim_with_remap_table` with
+//! `remap_mounted_node_idx = true` and forwards the remap table once to
+//! `TreeState::apply_slot_remap_table` and every dependent slot-indexed cache.
 
-use super::RuntimeCore;
+use rune_layout::LayoutEngine;
+
+use super::{CommitState, RuntimeCore, types};
+use crate::runtime::paint::state::PaintState;
 
 /// Compaction trigger passed to [`RuntimeCore::compact_layout_and_tree`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,50 +25,62 @@ pub enum CompactMode {
     TrimAtRest,
 }
 
+#[cold]
+#[inline(never)]
+fn apply_compaction_remap(
+    tree: &mut types::TreeState,
+    commit: &mut CommitState,
+    paint: &mut PaintState,
+    table: &[u32],
+    new_len: usize,
+) {
+    if new_len == tree.slot_cap()
+        && (table.is_empty()
+            || (table.len() == new_len
+                && table.iter().enumerate().all(|(i, &r)| u32::try_from(i).is_ok_and(|u| r == u))))
+    {
+        return;
+    }
+    tree.apply_slot_remap_table(table, new_len);
+    commit.memo_reuse.remap_all_slots(table);
+    commit.eager_scroll_cull.remap_or_clear(table);
+    commit.reuse.remap_above_fit_styles(table);
+    commit.apply_scratch.prev_summary.invalidate();
+    commit.a11y_reused.clear();
+    crate::runtime::hooks::paint::invalidate_keep_and_idle(paint, true);
+}
+
 impl RuntimeCore {
-    /// Compacts `self.commit.layout` according to `mode` and updates `Node::taffy` plus parked
-    /// memo slot references.
+    /// Compacts `self.commit.layout` according to `mode` and remaps `self.tree` plus all
+    /// dependent slot-indexed caches when compaction changes slot assignments or capacity.
     #[doc(hidden)]
     pub fn compact_layout_and_tree(&mut self, mode: CompactMode) {
+        let Self { tree, commit, paint, .. } = self;
         match mode {
             CompactMode::IfSparseAtCommitEnd => {
-                let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
-                self.commit.layout.compact_if_sparse_with_parked(
-                    |me, slot| nodes[me as usize].taffy = slot,
-                    |table| memo_reuse.remap_parked_slots(table),
-                );
+                let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
+                layout.compact_if_sparse_with_remap_table(None, true, |_| {}, |table, new_len| {
+                    apply_compaction_remap(tree, commit, paint, table, new_len);
+                });
+                commit.layout = layout;
             }
             CompactMode::TrimAfterCommit => {
-                if self.commit.layout.needs_compact() {
-                    let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
-                    self.commit.layout.trim_with_parked(
-                        false,
-                        None,
-                        |me, slot| {
-                            debug_assert!((me as usize) < nodes.len());
-                            if let Some(n) = nodes.get_mut(me as usize) {
-                                n.taffy = slot;
-                            }
-                        },
-                        |table| memo_reuse.remap_parked_slots(table),
-                    );
+                if commit.layout.needs_compact() {
+                    let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
+                    layout.trim_with_remap_table(false, None, true, |_| {}, |table, new_len| {
+                        apply_compaction_remap(tree, commit, paint, table, new_len);
+                    });
+                    commit.layout = layout;
                 }
             }
             CompactMode::TrimAtRest => {
-                if self.commit.layout.needs_compact_at_rest() {
-                    let (nodes, memo_reuse) = (&mut self.tree.nodes, &mut self.commit.memo_reuse);
-                    self.commit.layout.trim_with_parked(
-                        true,
-                        None,
-                        |me, slot| {
-                            debug_assert!((me as usize) < nodes.len());
-                            if let Some(n) = nodes.get_mut(me as usize) {
-                                n.taffy = slot;
-                            }
-                        },
-                        |table| memo_reuse.remap_parked_slots(table),
-                    );
-                    self.commit.sync_layout_gauge();
+                if commit.layout.needs_compact_at_rest() {
+                    let mut layout = std::mem::replace(&mut commit.layout, LayoutEngine::with_capacity(0));
+                    layout.trim_with_remap_table(true, None, true, |_| {}, |table, new_len| {
+                        apply_compaction_remap(tree, commit, paint, table, new_len);
+                    });
+                    commit.layout = layout;
+                    commit.sync_layout_gauge();
                 }
             }
         }

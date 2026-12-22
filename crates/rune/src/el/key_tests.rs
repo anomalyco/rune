@@ -198,8 +198,7 @@ fn el_key_and_node_key_inline_boundaries_utf8_and_rc_sharing() {
     for key in ["row-49999", UTF8_14, S15, S23] {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("flattened keyed node");
         assert_eq!(node.key.is_inline(), key.len() <= NodeKey::INLINE_CAP);

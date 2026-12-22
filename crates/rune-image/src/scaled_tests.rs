@@ -611,3 +611,104 @@ fn streamed_jpeg_downscale_dyadic_and_extreme_ratio_parity() {
     assert_eq!(wide_got.rgba, wide_row);
     assert!(wide_got.rgba.iter().zip(&wide_f64).all(|(a, b)| a.abs_diff(*b) <= 1));
 }
+
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn row_downsampler_push_rgb_into_rgba_matches_expanded_rgba() {
+    for (w, h, nw, nh) in [(37u32, 23u32, 11u32, 7u32), (15, 9, 4, 3), (8, 8, 2, 2), (1, 1, 1, 1)] {
+        let mut ds_rgb = scaled::RowDownsampler::new(w, h, nw, nh, false).expect("rgba ds");
+        let mut ds_ref = scaled::RowDownsampler::new(w, h, nw, nh, false).expect("ref ds");
+        let mut ds_mix = scaled::RowDownsampler::new(w, h, nw, nh, false).expect("mix ds");
+        let mut ds_mix_ref = scaled::RowDownsampler::new(w, h, nw, nh, false).expect("mix ref");
+        for y in 0..h {
+            let mut rgb = Vec::with_capacity(w as usize * 3);
+            let mut rgba_op = Vec::with_capacity(w as usize * 4);
+            let mut rgba_tr = Vec::with_capacity(w as usize * 4);
+            for x in 0..w {
+                let r = ((x * 7 + y * 13) % 256) as u8;
+                let g = ((x * 11 + y * 5 + 31) % 256) as u8;
+                let b = ((x * 19 + y * 3 + 97) % 256) as u8;
+                let a = if (x + y) % 3 == 0 { 0 } else { ((x * 29 + y * 17) % 256) as u8 };
+                rgb.extend_from_slice(&[r, g, b]);
+                rgba_op.extend_from_slice(&[r, g, b, 255]);
+                rgba_tr.extend_from_slice(&[r, g, b, a]);
+            }
+            ds_rgb.push_rgb_row(&rgb).expect("push rgb into rgba");
+            ds_ref.push_rgba_row(&rgba_op).expect("push expanded rgba");
+            if y % 2 == 0 {
+                ds_mix.push_rgb_row(&rgb).expect("mix rgb");
+                ds_mix_ref.push_rgba_row(&rgba_op).expect("mix ref op");
+            } else {
+                ds_mix.push_rgba_row(&rgba_tr).expect("mix rgba");
+                ds_mix_ref.push_rgba_row(&rgba_tr).expect("mix ref tr");
+            }
+        }
+        assert_eq!(ds_rgb.finish().expect("rgb"), ds_ref.finish().expect("ref"));
+        assert_eq!(ds_mix.finish().expect("mix"), ds_mix_ref.finish().expect("mix ref"));
+    }
+}
+
+#[cfg(any(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+#[test]
+fn row_downsampler_skips_zero_weight_rows_and_preserves_flushing() {
+    const S: u32 = 1 << 24;
+    const H: u32 = S / 2;
+    // 8 source rows -> 3 output rows covering leading (0), middle (2), trailing-flush (4),
+    // unreferenced gap (5), shared active (6), and final-flush (7) zero-weight scanlines.
+    let y_rows: &[(u32, &[u32])] = &[(0, &[0, H, 0, H, 0]), (6, &[S]), (6, &[S, 0])];
+    let rgb_rows: [[u8; 3]; 8] = [
+        [255, 0, 255],
+        [240, 20, 40],
+        [0, 255, 255],
+        [20, 200, 120],
+        [255, 255, 0],
+        [128, 0, 255],
+        [40, 80, 220],
+        [255, 128, 0],
+    ];
+    let alphas: [u8; 8] = [0, 255, 128, 120, 64, 192, 200, 32];
+    let make_rgb = |c: [u8; 3]| c.repeat(6);
+    let make_rgba = |c: [u8; 3], a: u8| [c[0], c[1], c[2], a].repeat(6);
+
+    let mut pair_op = make_rgba(rgb_rows[1], 255);
+    pair_op.extend_from_slice(&make_rgba(rgb_rows[3], 255));
+    let ref_row0_op = mips::downsample_rgba_to(6, 2, pair_op, 2, 1).expect("ref op 0").2;
+    let ref_row1_op =
+        mips::downsample_rgba_to(6, 1, make_rgba(rgb_rows[6], 255), 2, 1).expect("ref op 1").2;
+    let mut pair_tr = make_rgba(rgb_rows[1], alphas[1]);
+    pair_tr.extend_from_slice(&make_rgba(rgb_rows[3], alphas[3]));
+    let ref_row0_tr = mips::downsample_rgba_to(6, 2, pair_tr, 2, 1).expect("ref tr 0").2;
+    let ref_row1_tr =
+        mips::downsample_rgba_to(6, 1, make_rgba(rgb_rows[6], alphas[6]), 2, 1).expect("ref tr 1").2;
+
+    for opaque in [true, false] {
+        let mut ds_rgb = scaled::RowDownsampler::new(6, 8, 2, 3, opaque).expect("ds rgb");
+        ds_rgb.set_y_weights_for_test(mips::AxisWeights::from_rows_for_test(y_rows));
+        let mut ds_rgba = scaled::RowDownsampler::new(6, 8, 2, 3, opaque).expect("ds rgba");
+        ds_rgba.set_y_weights_for_test(mips::AxisWeights::from_rows_for_test(y_rows));
+        for y in 0..8usize {
+            let r = make_rgb(rgb_rows[y]);
+            let ra = make_rgba(rgb_rows[y], alphas[y]);
+            if y == 0 || y == 4 || y == 5 || y == 7 {
+                assert!(ds_rgb.push_rgb_row(&r[..17]).is_err());
+                assert!(ds_rgba.push_rgba_row(&ra[..23]).is_err());
+            }
+            ds_rgb.push_rgb_row(&r).expect("push rgb");
+            ds_rgba.push_rgba_row(&ra).expect("push rgba");
+        }
+        assert!(ds_rgb.push_rgb_row(&make_rgb([0, 0, 0])).is_err());
+        assert!(ds_rgba.push_rgba_row(&make_rgba([0, 0, 0], 255)).is_err());
+        let (w1, h1, out_rgb) = ds_rgb.finish().expect("finish rgb");
+        let (w2, h2, out_rgba) = ds_rgba.finish().expect("finish rgba");
+        assert_eq!((w1, h1), (2, 3));
+        assert_eq!((w2, h2), (2, 3));
+        assert_eq!(&out_rgb[..8], ref_row0_op.as_slice());
+        assert_eq!(&out_rgb[8..16], ref_row1_op.as_slice());
+        assert_eq!(&out_rgb[16..24], ref_row1_op.as_slice());
+        let (want0, want1) =
+            if opaque { (&ref_row0_op, &ref_row1_op) } else { (&ref_row0_tr, &ref_row1_tr) };
+        assert_eq!(&out_rgba[..8], want0.as_slice());
+        assert_eq!(&out_rgba[8..16], want1.as_slice());
+        assert_eq!(&out_rgba[16..24], want1.as_slice());
+    }
+}

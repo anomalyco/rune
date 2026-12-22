@@ -705,8 +705,7 @@ fn tab_between_shared_and_local_only_inputs_commits_focus_ui_and_shared_blur() {
     fn has_outline(host: &HostRuntime<State>, key: &str) -> bool {
         host.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .is_some_and(|n| n.vis.outline.is_some())
     }

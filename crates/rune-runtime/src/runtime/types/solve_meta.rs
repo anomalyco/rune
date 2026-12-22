@@ -90,7 +90,7 @@ impl ScanFlags {
 pub struct SolveMeta {
     /// Taffy node visits recorded by the latest `solve_inner` (`None` before solve or after clear).
     last_taffy_visits: Option<usize>,
-    /// Whether the latest `solve_inner` bumped `epoch` on any node inside a `ReusedSpan`.
+    /// Whether the latest `solve_inner` bumped `epoch` on any untouched reused slot.
     last_bumped_reused_epoch: bool,
     /// Single virtual grid container whose window stayed `w.same` with non-empty keys and `shown`
     /// on this pass (cleared on multiple grids so multi-grid trees fall back conservatively).

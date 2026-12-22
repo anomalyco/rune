@@ -29,8 +29,7 @@ fn new_board_rt() -> Runtime<()> {
 fn scroll_y(rt: &Runtime<()>) -> f64 {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("board"))
         .expect("board scroll viewport")
         .id;
@@ -264,8 +263,7 @@ fn settle_frames(rt: &mut Runtime<()>, max_frames: usize) -> bool {
 fn scroll_xy(rt: &Runtime<()>, key: &str) -> (f64, f64) {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("snap scroll viewport")
         .id;

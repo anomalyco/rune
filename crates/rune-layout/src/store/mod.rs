@@ -81,12 +81,14 @@ pub(crate) const UNMOUNTED: u32 = u32::MAX;
 pub(crate) const PARKED: u32 = u32::MAX - 1;
 pub(crate) const PARKED_STAGED: u32 = u32::MAX - 2;
 pub(crate) const EXITING: u32 = u32::MAX - 3;
+pub(crate) const PARKED_EXITING: u32 = u32::MAX - 4;
+pub(crate) const PARKED_STAGED_EXITING: u32 = u32::MAX - 5;
 
 pub(super) const CHILD_FREE_CLASSES: usize = 5;
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 pub(super) const fn is_mounted(n: u32) -> bool {
-    n < EXITING
+    n < PARKED_STAGED_EXITING
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -428,6 +430,9 @@ impl LayoutStore {
             && let Some(cls) = child_size_class(len_u32)
             && let Some(start) = self.child_free[cls].pop()
         {
+            if self.phase == CommitPhase::Flattening {
+                self.full_undo.popped_child_frees.push((cls as u8, start));
+            }
             let si = start as usize;
             self.curr_children[si..si + len].copy_from_slice(&self.child_scratch[child_mark..]);
             if cap > len {
@@ -454,6 +459,10 @@ impl LayoutStore {
         self.dead_children = self.dead_children.saturating_add(cap);
         if self.phase == CommitPhase::PartialFlattening {
             self.partial.deferred_child_frees.push((start, len));
+            return;
+        }
+        if self.phase == CommitPhase::Flattening {
+            self.full_undo.deferred_child_frees.push((start, len));
             return;
         }
         if let Some(cls) = child_size_class(len) {

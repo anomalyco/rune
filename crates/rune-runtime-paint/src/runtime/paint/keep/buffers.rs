@@ -347,6 +347,8 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut k.shift, &mut k.prev_shift);
         swap(&mut k.cur_topo, &mut k.prev_topo);
         swap(&mut k.cur_topo_gen, &mut k.prev_topo_gen);
+        swap(&mut k.cur_dense_sub, &mut k.prev_dense_sub);
+        k.cur_dense_sub.clear();
         k.prev_dense_preorder = k.cur_dense_preorder;
         k.cur_dense_preorder = false;
         // Reserve twin headroom across swap buffers (never copying stale peak capacity).
@@ -383,11 +385,16 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         {
             let poison_rec = PaintRec { id: NodeId(u64::MAX - 1), ..PaintRec::default() };
-            k.recs[..kept_recs].fill(poison_rec);
-            k.shift[..kept_shift].fill(shift::ShiftRec {
+            let poison_shift = shift::ShiftRec {
                 inh_base: u64::MAX,
                 ..shift::ShiftRec::default()
-            });
+            };
+            for s in 0..kept_recs {
+                k.recs[s] = if self.tree.is_alive(s) { poison_rec } else { PaintRec::default() };
+            }
+            for s in 0..kept_shift {
+                k.shift[s] = if self.tree.is_alive(s) { poison_shift } else { shift::ShiftRec::default() };
+            }
         }
         k.open.clear();
         k.open_starts.clear();
@@ -408,7 +415,6 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.prev_vp = k.vp;
         k.prev_nodes_gen = k.cur_nodes_gen.take();
         k.prev_root_slot = k.cur_root_slot.take();
-        k.clear_dirty_slots();
         k.prev_max_id = k.cur_max_id;
         k.cur_max_id = 0;
         k.hi = 0;
