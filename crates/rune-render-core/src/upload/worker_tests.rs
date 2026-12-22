@@ -705,3 +705,212 @@ fn touch_active_and_evict_stale_retain_active_and_drop_expired_with_empty_keep_s
     assert!(st.lru.is_empty());
     assert_eq!(st.resident_bytes, 0);
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct StagingDropRecord {
+    id: u32,
+    pool_unlocked: bool,
+    reg_unlocked: bool,
+}
+
+struct StagingTestBuf {
+    id: u32,
+    pool: std::sync::Weak<super::staging_pool::BatchStagingPool<StagingTestBuf>>,
+    reg: Option<std::sync::Weak<super::staging_pool::PoolRegistry<StagingTestBuf>>>,
+    drops: std::sync::Arc<std::sync::Mutex<Vec<StagingDropRecord>>>,
+}
+
+impl Drop for StagingTestBuf {
+    fn drop(&mut self) {
+        let pool_unlocked = self.pool.upgrade().is_none_or(|p| p.is_lock_free());
+        let reg_unlocked = self
+            .reg
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_none_or(|r| r.is_lock_free());
+        self.drops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(StagingDropRecord { id: self.id, pool_unlocked, reg_unlocked });
+    }
+}
+
+fn make_staging_test_buf(
+    id: u32,
+    pool: &std::sync::Arc<super::staging_pool::BatchStagingPool<StagingTestBuf>>,
+    reg: Option<&std::sync::Arc<super::staging_pool::PoolRegistry<StagingTestBuf>>>,
+    drops: &std::sync::Arc<std::sync::Mutex<Vec<StagingDropRecord>>>,
+) -> StagingTestBuf {
+    StagingTestBuf {
+        id,
+        pool: std::sync::Arc::downgrade(pool),
+        reg: reg.map(std::sync::Arc::downgrade),
+        drops: std::sync::Arc::clone(drops),
+    }
+}
+
+fn take_staging_drops(
+    drops: &std::sync::Arc<std::sync::Mutex<Vec<StagingDropRecord>>>,
+) -> Vec<StagingDropRecord> {
+    std::mem::take(&mut *drops.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[test]
+fn batch_staging_pool_bucket_size_and_fit_rules() {
+    use super::batch::MAX_BATCH_STAGING_BYTES;
+    use super::staging_pool::{BatchStagingPool, MIN_BATCH_STAGING_BYTES, bucket_size};
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    assert_eq!(MIN_BATCH_STAGING_BYTES, 256 * KIB);
+    assert_eq!(MAX_BATCH_STAGING_BYTES, 8 * MIB);
+
+    assert_eq!(bucket_size(0), None);
+    assert_eq!(bucket_size(1), Some(256 * KIB));
+    assert_eq!(bucket_size(100 * KIB), Some(256 * KIB));
+    assert_eq!(bucket_size(256 * KIB), Some(256 * KIB));
+    assert_eq!(bucket_size(256 * KIB + 1), Some(512 * KIB));
+    assert_eq!(bucket_size(300 * KIB), Some(512 * KIB));
+    assert_eq!(bucket_size(8 * MIB), Some(8 * MIB));
+    assert_eq!(bucket_size(8 * MIB + 1), None);
+
+    let pool: BatchStagingPool<u32> = BatchStagingPool::new();
+    let (hit, trim_gen) = pool.pop_or_gen(300 * KIB);
+    assert_eq!(hit, None);
+    pool.recycle(4 * MIB, 4, trim_gen);
+    pool.recycle(512 * KIB, 512, trim_gen);
+
+    // 300 KiB hits 512 KiB (not 4 MiB); 4 MiB exceeds 2x 300 KiB and stays pooled for 2 MiB.
+    assert_eq!(pool.pop_or_gen(300 * KIB).0, Some((512 * KIB, 512)));
+    assert_eq!(pool.pop_or_gen(300 * KIB).0, None);
+    assert_eq!(pool.len(), 1);
+    assert_eq!(pool.pop_or_gen(2 * MIB).0, Some((4 * MIB, 4)));
+
+    // Smallest fitting buffer wins when both 256 KiB and 512 KiB qualify.
+    pool.recycle(512 * KIB, 512, trim_gen);
+    pool.recycle(256 * KIB, 256, trim_gen);
+    assert_eq!(pool.pop_or_gen(256 * KIB).0, Some((256 * KIB, 256)));
+    // Sub-128 KiB and 200 KiB batches reject a 512 KiB buffer (> 2x and > 256 KiB floor).
+    assert_eq!(pool.pop_or_gen(100 * KIB).0, None);
+    assert_eq!(pool.pop_or_gen(200 * KIB).0, None);
+    assert_eq!(pool.pop_or_gen(256 * KIB).0, Some((512 * KIB, 512)));
+
+    // Sub-128 KiB batches reuse the 256 KiB floor buffer; 0 and > 8 MiB never pop.
+    pool.recycle(256 * KIB, 256, trim_gen);
+    assert_eq!(pool.pop_or_gen(0).0, None);
+    assert_eq!(pool.pop_or_gen(8 * MIB + 4).0, None);
+    assert_eq!(pool.pop_or_gen(100 * KIB).0, Some((256 * KIB, 256)));
+    assert_eq!(pool.len(), 0);
+}
+
+#[test]
+fn batch_staging_pool_caps_capacity_and_drops_outside_lock() {
+    use std::sync::{Arc, Mutex};
+    use super::staging_pool::{BatchStagingPool, MAX_POOLED_BUFFERS, MIN_BATCH_STAGING_BYTES};
+
+    assert_eq!(MAX_POOLED_BUFFERS, 2);
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let pool = Arc::new(BatchStagingPool::new());
+    let (_, trim_gen) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+
+    pool.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(1, &pool, None, &drops), trim_gen);
+    pool.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(2, &pool, None, &drops), trim_gen);
+    pool.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(3, &pool, None, &drops), trim_gen);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 3, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    pool.drain();
+    assert_eq!(pool.len(), 0);
+    let drained = take_staging_drops(&drops);
+    assert_eq!(drained.len(), 2);
+    assert!(drained.iter().all(|r| r.pool_unlocked));
+    assert_eq!(drained.iter().map(|r| r.id).collect::<Vec<_>>(), vec![1, 2]);
+}
+
+#[test]
+fn batch_staging_pool_drain_bumps_trim_gen_and_rejects_stale_returns() {
+    use std::sync::{Arc, Mutex};
+    use super::staging_pool::{BatchStagingPool, MIN_BATCH_STAGING_BYTES};
+
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let pool = Arc::new(BatchStagingPool::new());
+    let (_, gen0) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    pool.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(10, &pool, None, &drops), gen0);
+    assert_eq!(pool.len(), 1);
+
+    pool.drain();
+    assert_eq!(pool.len(), 0);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 10, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    let (_, gen1) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    assert_eq!(gen1, gen0 + 1);
+    pool.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(11, &pool, None, &drops), gen0);
+    assert_eq!(pool.len(), 0);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 11, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    pool.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(12, &pool, None, &drops), gen1);
+    assert_eq!(pool.len(), 1);
+    assert!(take_staging_drops(&drops).is_empty());
+}
+
+#[test]
+fn batch_staging_pool_registry_isolates_devices_and_drops_outside_locks() {
+    use std::sync::{Arc, Mutex};
+    use super::staging_pool::{MIN_BATCH_STAGING_BYTES, PoolRegistry, remove_and_drain};
+
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let reg = Arc::new(PoolRegistry::new());
+    let p1 = reg.get_or_insert((1, 0x100));
+    assert!(Arc::ptr_eq(&p1, &reg.get_or_insert((1, 0x100))));
+    let p2 = reg.get_or_insert((2, 0x200));
+    let p1_sibling = reg.get_or_insert((1, 0x300));
+    assert!(!Arc::ptr_eq(&p1, &p2));
+    assert!(!Arc::ptr_eq(&p1, &p1_sibling));
+    assert_eq!(reg.len(), 3);
+
+    let (_, g1) = p1.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    let (_, g2) = p2.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    p1.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(1, &p1, Some(&reg), &drops), g1);
+    p2.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(2, &p2, Some(&reg), &drops), g2);
+    assert!(p1_sibling.pop_or_gen(MIN_BATCH_STAGING_BYTES).0.is_none());
+
+    let p1_weak = Arc::downgrade(&p1);
+    drop(p1);
+    reg.remove_and_drain((1, 0x100));
+    assert!(p1_weak.upgrade().is_none());
+    assert_eq!(reg.len(), 2);
+    assert_eq!(p2.len(), 1);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 1, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    // Draining while a caller still holds an `Arc` empties it and rejects stale-gen returns.
+    reg.remove_and_drain((2, 0x200));
+    assert_eq!(p2.len(), 0);
+    assert_eq!(reg.len(), 1);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 2, pool_unlocked: true, reg_unlocked: true }]
+    );
+    p2.recycle(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(3, &p2, Some(&reg), &drops), g2);
+    assert_eq!(p2.len(), 0);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 3, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    reg.remove_and_drain((1, 0x300));
+    assert_eq!(reg.len(), 0);
+    // Removing an absent global pool key is a harmless no-op.
+    remove_and_drain((0xDEAD_BEEF_CAFE_0001, 0x100));
+}

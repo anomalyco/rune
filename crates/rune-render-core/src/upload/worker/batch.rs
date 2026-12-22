@@ -20,7 +20,7 @@ use crate::upload::tail_pool::validate_block_fallback_source;
 
 /// Maximum staging bytes packed into a single batched `CommandEncoder` submission on non-Shared
 /// backends.
-const MAX_BATCH_STAGING_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_BATCH_STAGING_BYTES: usize = 8 * 1024 * 1024;
 /// Sub-allocation offset alignment inside a shared staging buffer (multiple of 256, 16, 8, and 4).
 const STAGING_SLICE_ALIGN: usize = 512;
 
@@ -330,14 +330,10 @@ fn flush_staged_batch(
         cancel_pending_publishes(device_key, publishes);
         return;
     };
-    let buffer = device.create_buffer(&rune_gpu::BufferDescriptor {
-        label: Some("rune image batch staging"),
-        size: buf_len as u64,
-        usage: rune_gpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: true,
-    });
-    let staged_ok = buffer
-        .slice(..)
+    let lease = super::staging_pool::acquire(worker.staging_pool_key(), device, buf_len);
+    let staged_ok = lease
+        .buffer
+        .slice(..buf_len as u64)
         .get_mapped_range_mut()
         .is_ok_and(|mut view| write_staged_batch(&mut view, copies, buf_len));
     if !staged_ok || !worker.is_live() {
@@ -345,7 +341,7 @@ fn flush_staged_batch(
         cancel_pending_publishes(device_key, publishes);
         return;
     }
-    buffer.unmap();
+    lease.buffer.unmap();
 
     let mut encoder = device.create_command_encoder(&rune_gpu::CommandEncoderDescriptor {
         label: Some("rune image batch upload"),
@@ -355,7 +351,7 @@ fn flush_staged_batch(
         super::note_texture_write();
         encoder.copy_buffer_to_texture(
             rune_gpu::TexelCopyBufferInfo {
-                buffer: &buffer,
+                buffer: &lease.buffer,
                 layout: rune_gpu::TexelCopyBufferLayout {
                     offset: copy.layout.offset,
                     bytes_per_row: Some(copy.layout.bytes_per_row),
@@ -371,6 +367,7 @@ fn flush_staged_batch(
             copy.extent,
         );
     }
+    lease.recycle_on_submit(&mut encoder);
     queue.submit([encoder.finish()]);
     #[cfg(any(test, feature = "test-hooks"))]
     super::note_upload_encoder_submitted();
