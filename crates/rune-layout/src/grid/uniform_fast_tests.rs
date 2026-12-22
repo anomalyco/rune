@@ -495,6 +495,15 @@ fn parity_oof_eviction_baseline_bailout_and_tail_scan() {
     assert!(!fast.uniform_grids.contains_key(&key));
 }
 
+fn const_leaf_measure(inp: LayoutInput, _ctx: Option<usize>, st: &LayoutStyle) -> LayoutOutput {
+    let out = compute_leaf_layout(inp, st, |_, _| Size::new(16.0, 12.0));
+    LayoutOutput::from_sizes_and_baselines(
+        out.size,
+        out.scrollable_overflow_rect,
+        Baselines::from_first(Some(6.0)),
+    )
+}
+
 fn sync_partial_cell1_and_root(
     st: &mut LayoutStore,
     root: SlotId,
@@ -567,8 +576,8 @@ fn rollback_removes_newly_created_uniform_entries_on_full_and_partial_abort() {
             let key = gf.0 as u64;
 
             let a200 = Size::new(AvailableSpace::Definite(200.0), AvailableSpace::MaxContent);
-            fast.compute_layout(rf, a200, leaf_measure);
-            reference.compute_layout(rr, a200, leaf_measure);
+            fast.compute_layout(rf, a200, const_leaf_measure);
+            reference.compute_layout(rr, a200, const_leaf_measure);
             fast.clear_box_written();
             reference.clear_box_written();
             assert!(!fast.uniform_grids.contains_key(&key), "{tag}: initial abs must not cache");
@@ -594,7 +603,7 @@ fn rollback_removes_newly_created_uniform_entries_on_full_and_partial_abort() {
                 assert!(fast.uniform_grids.get(&key).unwrap().dirty.is_prevalidated(), "{tag}");
             } else {
                 let a280 = Size::new(AvailableSpace::Definite(280.0), AvailableSpace::MaxContent);
-                fast.compute_layout(rf, a280, leaf_measure);
+                fast.compute_layout(rf, a280, const_leaf_measure);
                 assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean, "{tag}");
             }
 
@@ -606,7 +615,7 @@ fn rollback_removes_newly_created_uniform_entries_on_full_and_partial_abort() {
             assert!(!fast.uniform_grids.contains_key(&key), "{tag}: abort must remove new cache entry");
 
             // Re-solve at original width and at a new width (different `sig`, bypassing CompactCache).
-            fast.compute_layout(rf, a200, leaf_measure);
+            fast.compute_layout(rf, a200, const_leaf_measure);
             assert!(!fast.uniform_grids.contains_key(&key), "{tag}: restored abs must not re-enter");
             assert!(fast.detailed_grid_info(gf).is_some(), "{tag}: restored abs keeps detail");
             assert_parity(&fast, &reference, &all, &format!("{tag}-restored-200"));
@@ -614,8 +623,8 @@ fn rollback_removes_newly_created_uniform_entries_on_full_and_partial_abort() {
             sync_wrapped_grid(&mut fast, 4, Some(320.0), AlignItems::STRETCH, make_gs(), abs_cell);
             sync_wrapped_grid(&mut reference, 4, Some(320.0), AlignItems::STRETCH, make_gs(), abs_cell);
             let a320 = Size::new(AvailableSpace::Definite(320.0), AvailableSpace::MaxContent);
-            fast.compute_layout(rf, a320, leaf_measure);
-            reference.compute_layout(rr, a320, leaf_measure);
+            fast.compute_layout(rf, a320, const_leaf_measure);
+            reference.compute_layout(rr, a320, const_leaf_measure);
             assert!(!fast.uniform_grids.contains_key(&key), "{tag}: resized abs must not re-enter");
             assert!(fast.detailed_grid_info(gf).is_some(), "{tag}: resized abs keeps detail");
             assert_parity(&fast, &reference, &all, &format!("{tag}-resized-320"));
@@ -643,8 +652,8 @@ fn rollback_restores_preexisting_dirty_overflow_and_clean_entries() {
     all.extend_from_slice(&kf);
     let key = gf.0 as u64;
     let a200 = Size::new(AvailableSpace::Definite(200.0), AvailableSpace::MaxContent);
-    fast.compute_layout(rf, a200, leaf_measure);
-    reference.compute_layout(rr, a200, leaf_measure);
+    fast.compute_layout(rf, a200, const_leaf_measure);
+    reference.compute_layout(rr, a200, const_leaf_measure);
     fast.clear_box_written();
     reference.clear_box_written();
     assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean);
@@ -674,7 +683,7 @@ fn rollback_restores_preexisting_dirty_overflow_and_clean_entries() {
     fast.clear_box_written();
     sync_wrapped_grid_open(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |_, _| Some(1));
     fast.stage_unvisited_retire();
-    fast.compute_layout(rf, a200, leaf_measure);
+    fast.compute_layout(rf, a200, const_leaf_measure);
     assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty, UniformDirtyState::Clean);
     fast.abort_full_commit();
     assert_eq!(fast.uniform_grids.get(&key).unwrap().dirty.dirty_slice(), Some(&[1][..]));
@@ -695,14 +704,14 @@ fn rollback_restores_preexisting_dirty_overflow_and_clean_entries() {
     assert!(!fast.uniform_grids.get(&key).unwrap().dirty.all_children_validated());
 
     // Solving now must see the restored Baseline cell 1 and match reference.
-    fast.compute_layout(rf, a200, leaf_measure);
-    reference.compute_layout(rr, a200, leaf_measure);
+    fast.compute_layout(rf, a200, const_leaf_measure);
+    reference.compute_layout(rr, a200, const_leaf_measure);
     assert!(!fast.uniform_grids.contains_key(&key));
     assert_parity(&fast, &reference, &all, "dirty-baseline-restored");
 
     // (c) Empty-scope partial abort restores Dirty { validated: false } and full abort restores Overflow.
     sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |_, _| Some(1));
-    fast.compute_layout(rf, a200, leaf_measure);
+    fast.compute_layout(rf, a200, const_leaf_measure);
     sync_wrapped_grid(&mut fast, 4, Some(200.0), AlignItems::STRETCH, make_gs(), |i, _| {
         Some(if i == 1 { 2 } else { 1 })
     });
@@ -772,8 +781,8 @@ fn rollback_partial_unjournaled_set_style_does_not_restore_stale_cache() {
         let mut all = vec![rf, gf, sf];
         all.extend_from_slice(&kf);
         let key = gf.0 as u64;
-        fast.compute_layout(rf, a200, leaf_measure);
-        reference.compute_layout(rr, a200, leaf_measure);
+        fast.compute_layout(rf, a200, const_leaf_measure);
+        reference.compute_layout(rr, a200, const_leaf_measure);
         if case == 3 {
             // Dirty child 1 so `enter_compute_size` logs `(key, Some(Dirty { validated: false }))`.
             sync_wrapped_grid(
@@ -808,7 +817,7 @@ fn rollback_partial_unjournaled_set_style_does_not_restore_stale_cache() {
                 fast.push_child(sf);
                 fast.sync_node(1, 0, make_root(280.0), None, false, rm, true);
                 if case == 1 {
-                    fast.compute_layout(rf, a280, leaf_measure);
+                    fast.compute_layout(rf, a280, const_leaf_measure);
                 } else {
                     assert!(fast.uniform_grids.is_empty());
                 }
@@ -834,8 +843,8 @@ fn rollback_partial_unjournaled_set_style_does_not_restore_stale_cache() {
         reference.set_style_and_mark_ancestors(kr[1], abs_s.clone(), [gr, rr]);
         fast.set_style_and_mark_ancestors(rf, make_root(320.0), []);
         reference.set_style_and_mark_ancestors(rr, make_root(320.0), []);
-        fast.compute_layout(rf, a320, leaf_measure);
-        reference.compute_layout(rr, a320, leaf_measure);
+        fast.compute_layout(rf, a320, const_leaf_measure);
+        reference.compute_layout(rr, a320, const_leaf_measure);
         assert!(!fast.uniform_grids.contains_key(&key), "case {case}: must stay evicted");
         assert!(fast.detailed_grid_info(gf).is_some(), "case {case}: OOF must retain detail");
         assert_parity(&fast, &reference, &all, &format!("partial-unjournaled-{case}"));
@@ -847,7 +856,7 @@ fn rollback_partial_unjournaled_set_style_does_not_restore_stale_cache() {
     let (r, g, _, _) = sync_wrapped_grid(
         &mut st, 4, Some(200.0), AlignItems::STRETCH, make_gs(JustifyContent::CENTER), |_, _| Some(1),
     );
-    st.compute_layout(r, a200, leaf_measure);
+    st.compute_layout(r, a200, const_leaf_measure);
     st.clear_box_written();
     assert!(st.uniform_grids.contains_key(&(g.0 as u64)));
     st.begin_commit();
