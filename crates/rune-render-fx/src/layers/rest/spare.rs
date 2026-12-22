@@ -140,8 +140,34 @@ impl Layers {
         grace_frames: u64,
         keep_targets: usize,
     ) -> usize {
+        self.expire_excess_spares_within(stamp, grace_frames, keep_targets, u64::MAX)
+    }
+
+    /// Evicts aged spare layer targets (`stamp.saturating_sub(t.last_used) >= grace_frames`)
+    /// least-recently-used first (breaking ties by highest slab slot so surviving warm spares stay
+    /// packed near slot 0) until both `spare.len() <= keep_targets` and total spare bytes
+    /// `<= keep_bytes` (or no remaining spare has reached `grace_frames`). Returns the number
+    /// evicted.
+    pub(crate) fn expire_excess_spares_within(
+        &mut self,
+        stamp: u64,
+        grace_frames: u64,
+        keep_targets: usize,
+        keep_bytes: u64,
+    ) -> usize {
+        if self.spare.is_empty() {
+            return 0;
+        }
+        let mut bytes = if keep_bytes == u64::MAX {
+            0
+        } else {
+            self.spare
+                .iter()
+                .map(<Renderer as crate::layers::LayersFxExt>::target_bytes)
+                .fold(0u64, u64::saturating_add)
+        };
         let mut evicted = 0;
-        while self.spare.len() > keep_targets {
+        while self.spare.len() > keep_targets || bytes > keep_bytes {
             let Some((oldest, _)) = self
                 .spare
                 .iter()
@@ -151,7 +177,11 @@ impl Layers {
             else {
                 break;
             };
-            self.spare.swap_remove(oldest);
+            let removed = self.spare.swap_remove(oldest);
+            if keep_bytes != u64::MAX {
+                bytes = bytes
+                    .saturating_sub(<Renderer as crate::layers::LayersFxExt>::target_bytes(&removed));
+            }
             evicted += 1;
         }
         evicted
@@ -292,12 +322,13 @@ impl Layers {
 }
 
 impl LayersRestSpareFxExt for crate::Renderer {
-    /// Sweeps aged spares (`>= SPARE_TRIM_GRACE_FRAMES`) on `(stamp & 15) == 0` cadence, trims
-    /// integrated-GPU spares exceeding `WARM_SPARE_TARGETS` once they pass
+    /// Sweeps aged spares (`>= trim_grace_frames`) on `(stamp & 15) == 0` cadence, trims aged
+    /// spares exceeding `WARM_SPARE_TARGETS` or `warm_spare_bytes` once they pass
     /// `excess_trim_grace_frames`, compacts any surviving high-slot spares, and clears empty
     /// `LayerSlabs`. Returns `true` when at least one spare was evicted.
     fn maybe_expire_aged_spares(&mut self, device: &rune_gpu::Device) -> bool {
         let policy = self.layers.spare_policy;
+        let format = self.layer_format();
         let Some(fx) = self.layers.fx.layers_mut() else {
             return false;
         };
@@ -311,10 +342,14 @@ impl LayersRestSpareFxExt for crate::Renderer {
         } else {
             0
         };
-        if let Some(excess_grace) = policy.excess_trim_grace_frames
-            && fx.spare.len() > WARM_SPARE_TARGETS
-        {
-            evicted += fx.expire_excess_spares(stamp, excess_grace, WARM_SPARE_TARGETS);
+        if let Some(excess_grace) = policy.excess_trim_grace_frames {
+            let bpp = format.block_copy_size(None).map_or(4, u64::from);
+            evicted += fx.expire_excess_spares_within(
+                stamp,
+                excess_grace,
+                WARM_SPARE_TARGETS,
+                warm_spare_bytes(bpp),
+            );
         }
         if (sweep_due || evicted > 0) && fx.compact_spare_slots() {
             self.rebind_stale_slab_targets(device);
