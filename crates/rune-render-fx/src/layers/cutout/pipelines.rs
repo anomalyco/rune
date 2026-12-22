@@ -303,6 +303,17 @@ impl InlineCutoutPipelines {
         draws: &[InlineCutoutDraw],
         ctx: crate::layers::descriptor::DescriptorCtx,
         commit: &mut crate::layers::descriptor::DescriptorCommit,
+    ) {
+        self.upload_with_shrink(device, staging, draws, ctx, commit, true);
+    }
+
+    pub(crate) fn upload_with_shrink(
+        &mut self,
+        device: &rune_gpu::Device,
+        staging: &rune_staging::Staging,
+        draws: &[InlineCutoutDraw],
+        ctx: crate::layers::descriptor::DescriptorCtx,
+        commit: &mut crate::layers::descriptor::DescriptorCommit,
         allow_shrink: bool,
     ) {
         if draws.is_empty() {
@@ -328,8 +339,12 @@ impl InlineCutoutPipelines {
                 INITIAL_CAPACITY,
             )
         };
+        let keep_pending = self.shrink_pending && !allow_shrink && target > self.capacity;
         if target != self.capacity {
             self.replace_slab(device, target);
+            if keep_pending {
+                self.shrink_pending = true;
+            }
         } else if allow_shrink && !ctx.device_lost {
             self.shrink_pending = false;
         }

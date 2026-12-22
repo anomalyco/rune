@@ -829,7 +829,7 @@ fn blur_cache_key_index_matches_linear_scan_across_mutations() {
                 let removed = items.swap_remove(i).0;
                 idx.on_swap_remove(&items, i, removed, entry_key);
             }
-            8 => idx.truncate(&mut items, (next_u64() as usize) % (items.len() + 3), entry_key),
+            8 => { let new_len = (next_u64() as usize) % (items.len() + 3); idx.truncate(&mut items, new_len, entry_key); }
             _ if (next_u64() & 3) == 0 => { items.clear(); idx.clear_and_shrink(); assert_eq!(idx.capacity(), 0); }
             _ => idx.trim(items.len()),
         }
@@ -928,19 +928,26 @@ fn inline_cutout_upload_defers_shrink_while_in_flight() {
         layer_instance: 0, leaf_instance: 1, leaf_is_image: false, image_page: 0,
         layer_clip: NO_CLIP, layer_fade: [0; 4], hole_count: 1, holes: [[0.0; 4]; 4],
     };
-    let big = vec![draw; 128];
-    pipes.upload(&device, &staging, &big, ctx, &mut commit, true);
+    let big = vec![draw; 200];
+    pipes.upload(&device, &staging, &big[..128], ctx, &mut commit);
     assert_eq!((pipes.capacity(), pipes.shrink_pending()), (128, false));
     let h128 = pipes.uniform_handle();
-    pipes.upload(&device, &staging, &[draw], ctx, &mut commit, false);
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, false);
     assert!(pipes.capacity() == 128 && pipes.shrink_pending() && pipes.uniform_handle() == h128);
-    pipes.upload(&device, &staging, &[draw], lost, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &[draw], lost, &mut commit, true);
     assert!(pipes.capacity() == 128 && pipes.shrink_pending() && pipes.uniform_handle() == h128);
-    pipes.upload(&device, &staging, &[draw], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, true);
     assert!(pipes.capacity() == 32 && !pipes.shrink_pending() && pipes.uniform_handle() != h128);
-    pipes.upload(&device, &staging, &big, ctx, &mut commit, true);
-    pipes.upload(&device, &staging, &big[..64], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &big[..128], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, false);
+    assert!(pipes.shrink_pending());
+    pipes.upload_with_shrink(&device, &staging, &big, ctx, &mut commit, false);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (256, true));
+    pipes.upload_with_shrink(&device, &staging, &[draw], ctx, &mut commit, true);
+    assert_eq!((pipes.capacity(), pipes.shrink_pending()), (32, false));
+    pipes.upload_with_shrink(&device, &staging, &big[..128], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &big[..64], ctx, &mut commit, true);
     assert_eq!((pipes.capacity(), pipes.shrink_pending()), (128, false));
-    pipes.upload(&device, &staging, &big[..16], ctx, &mut commit, true);
+    pipes.upload_with_shrink(&device, &staging, &big[..16], ctx, &mut commit, true);
     assert_eq!((pipes.capacity(), pipes.shrink_pending()), (32, false));
 }

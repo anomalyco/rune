@@ -286,7 +286,7 @@ impl LayersCutoutFxExt for crate::Renderer {
             if let Some(layers) = core.fx.layers_mut()
                 && let Some(cache) = layers.cutout.as_mut()
             {
-                cache.upload(
+                cache.upload_with_shrink(
                     device,
                     staging,
                     &layers.inline_cutouts,
