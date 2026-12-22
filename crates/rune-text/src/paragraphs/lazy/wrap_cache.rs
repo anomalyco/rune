@@ -600,10 +600,9 @@ impl FixedWrapCache {
         }
     }
 
-    pub(super) fn trim_idle(&mut self, _unpinned: bool) -> bool {
+    pub(super) fn trim_idle(&mut self, clear: bool) -> bool {
         let before = self.heap_bytes();
-        #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-        if _unpinned {
+        if clear {
             self.clear_all();
             return self.heap_bytes() != before;
         }
@@ -778,11 +777,11 @@ impl ParagraphLayout {
         Lazy::trim_idle_wrap_cache(&self.lazy, unpinned)
     }
 
-    /// Trims `wrap_cache` after the caller has proven all owners of its `Rc` are cache-only.
+    /// Trims `wrap_cache` in place via `try_borrow_mut`, skipping entries with an active borrow.
     #[inline]
-    pub(crate) fn trim_idle_wrap_cache_unchecked(&self, unpinned: bool) -> bool {
+    pub(crate) fn trim_idle_wrap_cache_unchecked(&self, clear: bool) -> bool {
         self.lazy.as_deref().and_then(|lz| lz.wrap_cache.as_ref())
-            .is_some_and(|wc| wc.try_borrow_mut().is_ok_and(|mut c| c.trim_idle(unpinned)))
+            .is_some_and(|wc| wc.try_borrow_mut().is_ok_and(|mut c| c.trim_idle(clear)))
     }
 
     /// Releases `Lazy::wrap_cache` to `None` when empty and this layout exclusively owns `Lazy`.
@@ -796,4 +795,5 @@ impl ParagraphLayout {
         }
         false
     }
+    #[cfg(test)] pub(crate) fn wrap_cache_metrics(&self) -> Option<[usize; 5]> { self.lazy.as_deref()?.wrap_cache.as_ref()?.try_borrow().ok().map(|c| [rc_box_bytes(), c.heap_bytes(), c.gauge_bytes(), c.row_capacity() + c.run_capacity() + c.shift_capacity(), c.row_count() + c.run_count() + c.shift_count()]) }
 }

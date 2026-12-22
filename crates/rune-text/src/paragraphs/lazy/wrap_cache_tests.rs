@@ -523,8 +523,7 @@ fn heap_bytes_cap_gauge_dedup_and_idle_rest_trim() {
     let _ = ts2.rest();
     let after_rest = ts2.paragraphs.wrap_cache_heap_bytes();
     assert!(after_rest <= before_rest);
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    assert_eq!(after_rest, 0, "web/mobile IdleRest must clear unpinned wrap_cache");
+    assert_eq!(after_rest, 0, "IdleRest must clear unpinned wrap_cache on all targets");
 }
 
 #[test]
@@ -733,14 +732,7 @@ fn shared_cache_only_wrap_cache_trims_and_empty_rc_box_is_accounted() {
     ts.paragraphs.trim_idle_unpinned();
     let after = ts.paragraphs.wrap_cache_heap_bytes();
     assert!(after < inflated, "shared cache-only wrap_cache must trim (before={inflated}, after={after})");
-    #[cfg(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))]
-    assert_eq!(after, 0, "web/mobile unpinned trim must drop shared empty wrap_cache Rc to None");
-    #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))]
-    {
-        let e = ts.paragraphs.get(&0xfeed_face_0001).expect("cached entry");
-        let wc = e.value.lazy.as_deref().and_then(|l| l.wrap_cache.as_ref()).expect("wc");
-        assert_eq!(wc.borrow().gauge_bytes(), after);
-    }
+    assert_eq!(after, 0, "unpinned trim must drop shared empty wrap_cache Rc to None on all targets");
 
     // 2. Two cached ParagraphLayouts sharing the exact same outer Rc<Lazy> (inner wc strong_count == 1).
     let mut ts_lz = local_text_system();
