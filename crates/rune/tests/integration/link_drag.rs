@@ -9,7 +9,7 @@ use rune::{
     PillStyle, PointerButton, Runtime, ScrollSpec, TextEdit, TextStyle, TouchPhase, col, text,
     text_input,
 };
-use crate::support::{centre, click, find, tick, wait};
+use crate::support::{centre, click, command, find, tick, wait};
 
 const BODY: &str = "see open the full report now";
 const RANGE: std::ops::Range<usize> = 4..24;
@@ -25,6 +25,7 @@ fn painted(rt: &Runtime<S>, c: Color) -> bool {
 struct S {
     selectable: bool,
     with_pill: bool,
+    preserve_focus: bool,
     edit: TextEdit,
     clicks: Vec<(String, PointerButton)>,
     ancestor_presses: usize,
@@ -34,7 +35,7 @@ impl S {
     fn new(selectable: bool, with_pill: bool) -> Self {
         let link = MarkRange::new(RANGE.clone(), Mark::Link("field-target".into()));
         let edit = TextEdit::from_parts(BODY, vec![link], vec![]);
-        Self { selectable, with_pill, edit, clicks: Vec::new(), ancestor_presses: 0 }
+        Self { selectable, with_pill, preserve_focus: false, edit, clicks: Vec::new(), ancestor_presses: 0 }
     }
 }
 
@@ -53,13 +54,14 @@ fn view(s: &S, _: &mut Cx<S>) -> El {
     if s.with_pill {
         t = t.pill(RANGE.clone(), PillStyle::new().bg(pill_bg()));
     }
+    let link_node = if s.preserve_focus { col().preserve_focus_on_press(true).child(t) } else { t };
     col()
         .w_full()
         .h_full()
         .padding(10.0)
         .gap(12.0)
         .on_press(|s: &mut S| s.ancestor_presses += 1)
-        .child(t)
+        .child(link_node)
         .child(
             text_input(&s.edit, style)
                 .key("field")
@@ -442,4 +444,97 @@ fn threshold_boundaries_touch_out_and_back_and_text_input_touch_tap() {
     rt.touch(4, TouchPhase::Ended, fx + 6.0, fy, 40.04);
     tick(&mut rt);
     assert_eq!(rt.state.clicks, [("field-target".into(), PointerButton::Primary)], "6 pt touch tap on text_input link must open it");
+}
+
+fn focus_field(rt: &mut Runtime<S>) {
+    let field = find(rt, "field");
+    click(rt, (field.rect[0] + 4.0, centre(&field).1));
+    assert!(rt.state.edit.focused && find(rt, "field").focused, "field must be focused");
+    assert_eq!(rt.state.edit.anchor, rt.state.edit.focus, "field caret must start collapsed");
+    assert!(rt.state.clicks.is_empty(), "focusing field must not open its inline link");
+}
+
+#[test]
+fn link_selection_drag_blurs_field_and_enables_copy() {
+    let mut rt = rig(true, false);
+    let clipboard = rune::clipboard::memory();
+    rt.use_clipboard(&clipboard);
+    let link = find(&rt, "https://example.com/report");
+    let y = centre(&link).1;
+    let p20 = (link.rect[0] + link.rect[2] * 0.2, y);
+    let p70 = (link.rect[0] + link.rect[2] * 0.7, y);
+
+    // 1a. Drag from a selectable link blurs the focused field without firing on_link, so Copy copies the selection.
+    focus_field(&mut rt);
+    drag_steps(&mut rt, p20, p70);
+    assert!(!rt.state.edit.focused && !find(&rt, "field").focused, "link selection drag must blur focused field");
+    assert!(rt.state.clicks.is_empty(), "link selection drag must not fire on_link");
+    let selected = rt.selected_text().expect("link selection drag must select text");
+    assert!(!selected.is_empty(), "link selection must be non-empty");
+    command(&mut rt, 'c');
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(selected.as_str()));
+
+    // 1b. Same-frame drag + Cmd/Ctrl+C (no intermediate tick before key) also blurs first and copies.
+    wait(&mut rt);
+    focus_field(&mut rt);
+    clipboard.set_text("stale");
+    rt.pointer_move(p20.0, p20.1);
+    rt.pointer_down(p20.0, p20.1);
+    rt.pointer_move(p70.0, p70.1);
+    rt.pointer_up(p70.0, p70.1);
+    command(&mut rt, 'c');
+    assert!(!rt.state.edit.focused && !find(&rt, "field").focused, "same-frame link drag must blur focused field");
+    assert!(rt.state.clicks.is_empty(), "same-frame link drag must not fire on_link");
+    let selected = rt.selected_text().expect("same-frame link drag must select text");
+    assert!(!selected.is_empty());
+    assert_eq!(clipboard.text().as_deref().map(String::as_str), Some(selected.as_str()));
+
+    // 2. Plain click and sub-slop click (<= CLICK_SLOP) fire on_link, select nothing, and keep the field focused.
+    wait(&mut rt);
+    focus_field(&mut rt);
+    click(&mut rt, p20);
+    assert_eq!(rt.state.clicks.len(), 1, "plain link click must fire on_link");
+    assert_eq!(rt.selected_text(), None, "plain link click must not select text");
+    assert!(rt.state.edit.focused && find(&rt, "field").focused, "plain link click must keep field focused");
+
+    wait(&mut rt);
+    rt.state.clicks.clear();
+    rt.pointer_move(p20.0, p20.1);
+    rt.pointer_down(p20.0, p20.1);
+    rt.pointer_move(p20.0 + 3.0, p20.1);
+    rt.pointer_up(p20.0 + 3.0, p20.1);
+    tick(&mut rt);
+    assert_eq!(rt.state.clicks.len(), 1, "sub-slop link click must fire on_link");
+    assert_eq!(rt.selected_text(), None, "sub-slop link click must not select text");
+    assert!(rt.state.edit.focused && find(&rt, "field").focused, "sub-slop link click must keep field focused");
+}
+
+#[test]
+fn link_drag_preserves_field_focus_when_opted_in_or_not_selectable() {
+    // 3. Drag from a link inside preserve_focus_on_press(true) keeps the field focused without firing on_link.
+    let mut s = S::new(true, false);
+    s.preserve_focus = true;
+    let mut rt = Runtime::new(s, view, (340.0, 200.0), Env::new(true, 2.0));
+    rt.set_srgb_blend(false);
+    rt.frame(0.0);
+    let link = find(&rt, "https://example.com/report");
+    let y = centre(&link).1;
+    let p20 = (link.rect[0] + link.rect[2] * 0.2, y);
+    let p70 = (link.rect[0] + link.rect[2] * 0.7, y);
+    focus_field(&mut rt);
+    drag_steps(&mut rt, p20, p70);
+    assert!(rt.state.edit.focused && find(&rt, "field").focused, "preserve_focus_on_press(true) must keep field focused");
+    assert!(rt.state.clicks.is_empty(), "link drag inside preserve_focus_on_press must not fire on_link");
+
+    // 4. Non-selectable link drag keeps the field focused, selects nothing, and does not fire on_link.
+    let mut rt = rig(false, false);
+    let link = find(&rt, "https://example.com/report");
+    let y = centre(&link).1;
+    let p20 = (link.rect[0] + link.rect[2] * 0.2, y);
+    let p70 = (link.rect[0] + link.rect[2] * 0.7, y);
+    focus_field(&mut rt);
+    drag_steps(&mut rt, p20, p70);
+    assert!(rt.state.edit.focused && find(&rt, "field").focused, "non-selectable link drag must keep field focused");
+    assert_eq!(rt.selected_text(), None, "non-selectable link drag must not select text");
+    assert!(rt.state.clicks.is_empty(), "non-selectable link drag must not fire on_link");
 }

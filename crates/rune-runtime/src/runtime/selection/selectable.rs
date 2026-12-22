@@ -592,10 +592,24 @@ impl RuntimeCore {
             let n = self.tree.node(j);
             phase::Reach::Far { path: &n.path, content: n.text().map_or("", |t| t.content_str()) }
         };
+        let deferred_link_focus = (armed == Some(phase::Arm::HeldSlop))
+            .then(|| {
+                self.pointer
+                    .press_held()
+                    .filter(|p| !p.touch && p.link.is_some())
+                    .and_then(|p| self.live_index(&p.path).map(|ti| (ti, p.at)))
+            })
+            .flatten();
         let effects = phase::step(&mut self.edit.selectable.phase, phase::Event::Drag { anchor, focus, reach });
         if !effects.is_empty() { self.edit.selectable.bump_revision(); }
         self.carry_select(effects);
         self.sync_frozen_selection();
+        // A link press skips focus/blur on down; replay it once dragging starts.
+        if self.edit.selectable.phase.dragging()
+            && let Some((ti, at)) = deferred_link_focus
+        {
+            self.apply_press_focus(ti, at.0, at.1, false);
+        }
     }
 
     /// Cmd+C (Ctrl+C elsewhere) copies a non-empty selection and Cmd+A selects all of the text
