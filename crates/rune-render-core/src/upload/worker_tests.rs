@@ -705,3 +705,277 @@ fn touch_active_and_evict_stale_retain_active_and_drop_expired_with_empty_keep_s
     assert!(st.lru.is_empty());
     assert_eq!(st.resident_bytes, 0);
 }
+
+#[derive(Debug, PartialEq, Eq)]
+struct StagingDropRecord {
+    id: u32,
+    pool_unlocked: bool,
+    reg_unlocked: bool,
+}
+
+struct StagingTestBuf {
+    id: u32,
+    pool: std::sync::Weak<super::staging_pool::BatchStagingPool<StagingTestBuf>>,
+    reg: Option<std::sync::Weak<super::staging_pool::PoolRegistry<StagingTestBuf>>>,
+    drops: std::sync::Arc<std::sync::Mutex<Vec<StagingDropRecord>>>,
+}
+
+impl Drop for StagingTestBuf {
+    fn drop(&mut self) {
+        let pool_unlocked = self.pool.upgrade().is_none_or(|p| p.is_lock_free());
+        let reg_unlocked =
+            self.reg.as_ref().and_then(std::sync::Weak::upgrade).is_none_or(|r| r.is_lock_free());
+        self.drops
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(StagingDropRecord { id: self.id, pool_unlocked, reg_unlocked });
+    }
+}
+
+fn make_staging_test_buf(
+    id: u32,
+    pool: &std::sync::Arc<super::staging_pool::BatchStagingPool<StagingTestBuf>>,
+    reg: Option<&std::sync::Arc<super::staging_pool::PoolRegistry<StagingTestBuf>>>,
+    drops: &std::sync::Arc<std::sync::Mutex<Vec<StagingDropRecord>>>,
+) -> StagingTestBuf {
+    StagingTestBuf {
+        id,
+        pool: std::sync::Arc::downgrade(pool),
+        reg: reg.map(std::sync::Arc::downgrade),
+        drops: std::sync::Arc::clone(drops),
+    }
+}
+
+fn submit_and_complete<B>(
+    pool: &super::staging_pool::BatchStagingPool<B>,
+    size: usize,
+    buf: B,
+    trim_gen: u64,
+) {
+    if let Some(slot_id) = pool.register_in_flight(size, buf, trim_gen) {
+        pool.complete_in_flight(slot_id, trim_gen, true);
+    }
+}
+
+fn take_staging_drops(
+    drops: &std::sync::Arc<std::sync::Mutex<Vec<StagingDropRecord>>>,
+) -> Vec<StagingDropRecord> {
+    std::mem::take(&mut *drops.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[test]
+fn batch_staging_pool_bucket_size_and_fit_rules() {
+    use super::batch::MAX_BATCH_STAGING_BYTES;
+    use super::staging_pool::{BatchStagingPool, MIN_BATCH_STAGING_BYTES, bucket_size};
+
+    const KIB: usize = 1024;
+    const MIB: usize = 1024 * 1024;
+    assert_eq!((MIN_BATCH_STAGING_BYTES, MAX_BATCH_STAGING_BYTES), (256 * KIB, 8 * MIB));
+    assert_eq!(bucket_size(0), None);
+    assert_eq!(bucket_size(1), Some(256 * KIB));
+    assert_eq!(bucket_size(100 * KIB), Some(256 * KIB));
+    assert_eq!(bucket_size(256 * KIB), Some(256 * KIB));
+    assert_eq!(bucket_size(256 * KIB + 1), Some(512 * KIB));
+    assert_eq!(bucket_size(300 * KIB), Some(512 * KIB));
+    assert_eq!(bucket_size(8 * MIB), Some(8 * MIB));
+    assert_eq!(bucket_size(8 * MIB + 1), None);
+
+    let pool: BatchStagingPool<u32> = BatchStagingPool::new();
+    let (hit, trim_gen) = pool.pop_or_gen(300 * KIB);
+    assert_eq!(hit, None);
+    submit_and_complete(&pool, 4 * MIB, 4, trim_gen);
+    submit_and_complete(&pool, 512 * KIB, 512, trim_gen);
+
+    // 300 KiB hits 512 KiB (not 4 MiB); 4 MiB exceeds 2x 300 KiB and stays pooled for 2 MiB.
+    assert_eq!(pool.pop_or_gen(300 * KIB).0, Some((512 * KIB, 512)));
+    assert_eq!((pool.pop_or_gen(300 * KIB).0, pool.len()), (None, 1));
+    assert_eq!(pool.pop_or_gen(2 * MIB).0, Some((4 * MIB, 4)));
+
+    // Smallest fitting buffer wins; sub-128 KiB reuses the 256 KiB floor; 0 and > 8 MiB miss.
+    submit_and_complete(&pool, 512 * KIB, 512, trim_gen);
+    submit_and_complete(&pool, 256 * KIB, 256, trim_gen);
+    assert_eq!(pool.pop_or_gen(256 * KIB).0, Some((256 * KIB, 256)));
+    assert_eq!((pool.pop_or_gen(100 * KIB).0, pool.pop_or_gen(200 * KIB).0), (None, None));
+    assert_eq!(pool.pop_or_gen(256 * KIB).0, Some((512 * KIB, 512)));
+    submit_and_complete(&pool, 256 * KIB, 256, trim_gen);
+    assert_eq!((pool.pop_or_gen(0).0, pool.pop_or_gen(8 * MIB + 4).0), (None, None));
+    assert_eq!((pool.pop_or_gen(100 * KIB).0, pool.len()), (Some((256 * KIB, 256)), 0));
+}
+
+#[test]
+fn batch_staging_pool_evicts_oldest_idle_and_caps_in_flight_outside_lock() {
+    use std::sync::{Arc, Mutex};
+    use super::staging_pool::{
+        BatchStagingPool, MAX_IN_FLIGHT_BUFFERS, MAX_POOLED_BUFFERS, MIN_BATCH_STAGING_BYTES,
+    };
+
+    const MIB: usize = 1024 * 1024;
+    assert_eq!((MAX_POOLED_BUFFERS, MAX_IN_FLIGHT_BUFFERS), (2, 4));
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let pool = Arc::new(BatchStagingPool::new());
+    let (_, g0) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+
+    // 3rd idle completion evicts the oldest idle buffer (id=1) outside the lock so 4 MiB fits.
+    submit_and_complete(&pool, MIN_BATCH_STAGING_BYTES, make_staging_test_buf(1, &pool, None, &drops), g0);
+    submit_and_complete(&pool, MIN_BATCH_STAGING_BYTES, make_staging_test_buf(2, &pool, None, &drops), g0);
+    submit_and_complete(&pool, 4 * MIB, make_staging_test_buf(3, &pool, None, &drops), g0);
+    assert_eq!(pool.len(), 2);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 1, pool_unlocked: true, reg_unlocked: true }]
+    );
+    let popped = pool.pop_or_gen(4 * MIB).0.expect("newest 4 MiB retained");
+    assert_eq!((popped.0, popped.1.id), (4 * MIB, 3));
+    drop(popped);
+    take_staging_drops(&drops);
+
+    // In-flight cap drops the 5th registration immediately outside the lock; failed maps drop too.
+    let s10 = pool.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(10, &pool, None, &drops), g0).unwrap();
+    for id in 11..=13 {
+        assert!(pool.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(id, &pool, None, &drops), g0).is_some());
+    }
+    assert!(pool.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(14, &pool, None, &drops), g0).is_none());
+    assert_eq!(pool.in_flight_len(), 4);
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 14, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    pool.complete_in_flight(s10, g0, false);
+    assert_eq!((pool.in_flight_len(), pool.len()), (3, 1));
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 10, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    assert!(pool.drain());
+    assert_eq!((pool.len(), pool.in_flight_len()), (0, 0));
+    let drained = take_staging_drops(&drops);
+    let mut ids: Vec<_> = drained.iter().map(|r| r.id).collect();
+    ids.sort_unstable();
+    assert_eq!(ids, vec![2, 11, 12, 13]);
+    assert!(drained.iter().all(|r| r.pool_unlocked));
+}
+
+#[test]
+fn batch_staging_pool_drain_bumps_trim_gen_and_rejects_stale_returns() {
+    use std::sync::{Arc, Mutex};
+    use super::staging_pool::{BatchStagingPool, MIN_BATCH_STAGING_BYTES};
+
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let pool = Arc::new(BatchStagingPool::new());
+    let (_, g0) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    assert!(!pool.drain());
+
+    let (_, g1) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    assert_eq!(g1, g0 + 1);
+    assert!(pool.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(10, &pool, None, &drops), g0).is_none());
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![StagingDropRecord { id: 10, pool_unlocked: true, reg_unlocked: true }]
+    );
+
+    submit_and_complete(&pool, MIN_BATCH_STAGING_BYTES, make_staging_test_buf(11, &pool, None, &drops), g1);
+    let slot = pool.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(12, &pool, None, &drops), g1).unwrap();
+    assert!(pool.drain());
+    assert_eq!(
+        take_staging_drops(&drops).iter().map(|r| (r.id, r.pool_unlocked)).collect::<Vec<_>>(),
+        vec![(11, true), (12, true)]
+    );
+    pool.complete_in_flight(slot, g1, true);
+    assert_eq!((pool.len(), pool.in_flight_len()), (0, 0));
+
+    let (_, g2) = pool.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    assert_eq!(g2, g1 + 1);
+    submit_and_complete(&pool, MIN_BATCH_STAGING_BYTES, make_staging_test_buf(13, &pool, None, &drops), g2);
+    assert_eq!(pool.len(), 1);
+}
+
+#[test]
+fn batch_staging_pool_registry_isolates_devices_and_breaks_device_cycle() {
+    use std::sync::{Arc, Mutex};
+    use super::staging_pool::{MIN_BATCH_STAGING_BYTES, PoolRegistry, finish_shutdown};
+
+    #[derive(Default)]
+    struct DeviceProbe {
+        pending: Mutex<Vec<Box<dyn FnOnce(Result<(), ()>) + Send + 'static>>>,
+    }
+    struct ProbeBuf(Arc<DeviceProbe>);
+
+    // Per-device and per-worker isolation plus drop-outside-both-locks & pending_poll tracking.
+    let drops = Arc::new(Mutex::new(Vec::new()));
+    let reg = Arc::new(PoolRegistry::new());
+    let p1 = reg.get_or_insert((1, 0x100));
+    assert!(Arc::ptr_eq(&p1, &reg.get_or_insert((1, 0x100))));
+    let p2 = reg.get_or_insert((2, 0x200));
+    let p1_sib = reg.get_or_insert((1, 0x300));
+    assert!(!Arc::ptr_eq(&p1, &p2) && !Arc::ptr_eq(&p1, &p1_sib));
+    let (_, g1) = p1.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    let (_, g2) = p2.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    submit_and_complete(&p1, MIN_BATCH_STAGING_BYTES, make_staging_test_buf(1, &p1, Some(&reg), &drops), g1);
+    assert!(p1.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(2, &p1, Some(&reg), &drops), g1).is_some());
+    submit_and_complete(&p2, MIN_BATCH_STAGING_BYTES, make_staging_test_buf(3, &p2, Some(&reg), &drops), g2);
+    assert!(p1_sib.pop_or_gen(MIN_BATCH_STAGING_BYTES).0.is_none());
+
+    let p1_weak = Arc::downgrade(&p1);
+    drop(p1);
+    reg.remove_and_drain((1, 0x100));
+    assert!(p1_weak.upgrade().is_none());
+    assert_eq!((reg.len(), reg.pending_poll_len(), p2.len()), (2, 1, 1));
+    assert_eq!(
+        take_staging_drops(&drops),
+        vec![
+            StagingDropRecord { id: 1, pool_unlocked: true, reg_unlocked: true },
+            StagingDropRecord { id: 2, pool_unlocked: true, reg_unlocked: true },
+        ]
+    );
+    assert!(reg.finish_shutdown((1, 0x100)));
+    assert!(!reg.finish_shutdown((2, 0x200)));
+    take_staging_drops(&drops);
+    // Detached pool is permanently closed and rejects registration even with its bumped trim_gen.
+    let (detached_hit, g2_new) = p2.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    assert!(detached_hit.is_none() && g2_new == g2 + 1);
+    assert!(p2.register_in_flight(MIN_BATCH_STAGING_BYTES, make_staging_test_buf(4, &p2, Some(&reg), &drops), g2_new).is_none());
+    assert_eq!(p2.in_flight_len(), 0);
+    assert_eq!(take_staging_drops(&drops), vec![StagingDropRecord { id: 4, pool_unlocked: true, reg_unlocked: true }]);
+    assert!(!reg.finish_shutdown((1, 0x300)));
+    assert_eq!((reg.len(), reg.pending_poll_len()), (0, 0));
+    assert!(!finish_shutdown((0xDEAD_BEEF_CAFE_0001, 0x100)));
+
+    // 1. Weak-only callback (Metal/DX12): pending callback never keeps DeviceProbe alive without poll.
+    let probe_reg = PoolRegistry::<ProbeBuf>::new();
+    let dev_a = Arc::new(DeviceProbe::default());
+    let weak_a = Arc::downgrade(&dev_a);
+    let pa = probe_reg.get_or_insert((10, 0x10));
+    let (_, ga) = pa.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    let sa = pa.register_in_flight(MIN_BATCH_STAGING_BYTES, ProbeBuf(Arc::clone(&dev_a)), ga).unwrap();
+    let pa_weak = Arc::downgrade(&pa);
+    dev_a.pending.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(move |res| {
+        if let Some(p) = pa_weak.upgrade() { p.complete_in_flight(sa, ga, res.is_ok()); }
+    }));
+    drop(pa);
+    assert!(probe_reg.finish_shutdown((10, 0x10)));
+    drop(dev_a);
+    assert!(weak_a.upgrade().is_none());
+
+    // 2. Backend-retained buffer (Vulkan/Noop): remove_and_drain preserves pending_poll until shutdown polls.
+    let dev_b = Arc::new(DeviceProbe::default());
+    let weak_b = Arc::downgrade(&dev_b);
+    let pb = probe_reg.get_or_insert((20, 0x20));
+    let (_, gb) = pb.pop_or_gen(MIN_BATCH_STAGING_BYTES);
+    let sb = pb.register_in_flight(MIN_BATCH_STAGING_BYTES, ProbeBuf(Arc::clone(&dev_b)), gb).unwrap();
+    let pb_weak = Arc::downgrade(&pb);
+    let backend_hold = ProbeBuf(Arc::clone(&dev_b));
+    dev_b.pending.lock().unwrap_or_else(|e| e.into_inner()).push(Box::new(move |res| {
+        let _keep = &backend_hold.0;
+        if let Some(p) = pb_weak.upgrade() { p.complete_in_flight(sb, gb, res.is_ok()); }
+    }));
+    drop(pb);
+    probe_reg.remove_and_drain((20, 0x20));
+    assert!(probe_reg.finish_shutdown((20, 0x20)));
+    for cb in std::mem::take(&mut *dev_b.pending.lock().unwrap_or_else(|e| e.into_inner())) {
+        cb(Ok(()));
+    }
+    drop(dev_b);
+    assert!(weak_b.upgrade().is_none());
+}

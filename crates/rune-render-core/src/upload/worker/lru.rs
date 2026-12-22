@@ -216,6 +216,7 @@ pub(super) fn evict_stale_for_device_cold(
         .iter()
         .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
     let Some(worker) = worker else { return false };
+    worker.drain_staging_pool();
     let candidates: Vec<(ResidentRecord, Arc<GpuResidentSlot>)> = {
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();

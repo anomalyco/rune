@@ -14,6 +14,8 @@ mod encode;
 mod guard;
 #[cfg(not(target_arch = "wasm32"))]
 mod lru;
+#[cfg(not(target_arch = "wasm32"))]
+mod staging_pool;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::VecDeque;
@@ -334,6 +336,15 @@ impl ImageUploadWorker {
         Arc::downgrade(&self.alive)
     }
 
+    #[inline]
+    fn staging_pool_key(&self) -> staging_pool::PoolKey {
+        (self.device_key, Arc::as_ptr(&self.tail_pool) as usize)
+    }
+
+    fn drain_staging_pool(&self) {
+        staging_pool::remove_and_drain(self.staging_pool_key());
+    }
+
     pub(super) fn ensure_tail(
         &self,
         device: &rune_gpu::Device,
@@ -365,6 +376,7 @@ impl ImageUploadWorker {
         self.alive.store(false, Ordering::Release);
         rune_image::unregister_gpu_uploader(self.device_key);
         self.tail_pool.clear();
+        self.drain_staging_pool();
         rune_image::evict_budget_device(self.device_key);
         let (pending, slots) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -419,6 +431,22 @@ impl ImageUploadWorker {
             }
             st.gpu.take()
         };
+        if staging_pool::finish_shutdown(self.staging_pool_key())
+            && let Some((device, _)) = &dropped_gpu
+            && rune_gpu::health::poll(
+                device,
+                rune_gpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: Some(std::time::Duration::from_secs(5)),
+                },
+            )
+            .is_err()
+        {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                device.poll(rune_gpu::PollType::Poll).ok();
+            }))
+            .ok();
+        }
         drop(dropped_gpu);
     }
 }
@@ -427,6 +455,7 @@ impl ImageUploadWorker {
 impl Drop for ImageUploadWorker {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        staging_pool::finish_shutdown(self.staging_pool_key());
         #[cfg(any(test, feature = "test-hooks"))] set_disabled_compression_features(self.device_key, rune_gpu::Features::empty());
     }
 }
