@@ -15,7 +15,7 @@ use rune_motion::NodeId;
 use crate::frame::stage::{FrameExecPath, PaintKeepFastPathSnapshot};
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::paint::state::PaintState;
-use crate::runtime::types::CommitDelta;
+use crate::runtime::types::{CommitDelta, TreeState};
 
 use super::load_slot;
 
@@ -47,6 +47,8 @@ pub struct PaintSlotHooks {
     #[doc(hidden)] pub invalidate_idle: fn(&mut PaintState),
     #[doc(hidden)] pub invalidate_upload_prefix: fn(&mut PaintState),
     #[doc(hidden)] pub invalidate_keep_and_idle: fn(&mut PaintState, bool),
+    #[doc(hidden)] pub invalidate_cycles: fn(&mut PaintState),
+    #[doc(hidden)] pub remap_pixel_probes: fn(&mut PaintState, &TreeState, &[u32], usize),
     #[doc(hidden)] pub clear_text_and_gradient_quads: fn(&mut PaintState),
     #[doc(hidden)] pub paint_keep_stats: fn(&PaintState) -> PaintKeepFastPathSnapshot,
     #[doc(hidden)] pub last_frame_exec_path: fn(&PaintState) -> FrameExecPath,
@@ -103,6 +105,8 @@ pub const DEFAULT_PAINT_SLOT_HOOKS: PaintSlotHooks = PaintSlotHooks {
     invalidate_idle: |_| {},
     invalidate_upload_prefix: |_| {},
     invalidate_keep_and_idle: |_, _| {},
+    invalidate_cycles: |_| {},
+    remap_pixel_probes: |_, _, _, _| {},
     clear_text_and_gradient_quads: |_| {},
     paint_keep_stats: |_| PaintKeepFastPathSnapshot::default(),
     last_frame_exec_path: |_| FrameExecPath::default(),
@@ -184,6 +188,13 @@ fn slot_ops() -> &'static PaintSlotHooks {
 #[inline] #[doc(hidden)] pub fn invalidate_idle(ps: &mut PaintState) { if ps.fast.as_slot().is_some() { (slot_ops().invalidate_idle)(ps); } }
 #[inline] #[doc(hidden)] pub fn invalidate_upload_prefix(ps: &mut PaintState) { if ps.fast.as_slot().is_some() { (slot_ops().invalidate_upload_prefix)(ps); } }
 #[inline] #[doc(hidden)] pub fn invalidate_keep_and_idle(ps: &mut PaintState, bump_paint: bool) { if ps.keep.as_slot().is_some() || ps.fast.as_slot().is_some() { (slot_ops().invalidate_keep_and_idle)(ps, bump_paint); } }
+#[inline] #[doc(hidden)] pub fn invalidate_cycles(ps: &mut PaintState) { if ps.keep.as_slot().is_some() { (slot_ops().invalidate_cycles)(ps); } }
+#[inline] #[doc(hidden)] pub fn remap_pixel_probes(ps: &mut PaintState, tree: &TreeState, table: &[u32], new_len: usize) {
+    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    if ps.pixel_probes.is_some() { (slot_ops().remap_pixel_probes)(ps, tree, table, new_len); }
+    #[cfg(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))))]
+    let _ = (ps, tree, table, new_len);
+}
 #[inline] #[doc(hidden)] pub fn clear_text_and_gradient_quads(ps: &mut PaintState) { if ps.text_quads.as_slot().is_some() || ps.gradient_glyphs.as_slot().is_some() { (slot_ops().clear_text_and_gradient_quads)(ps); } }
 #[inline] #[doc(hidden)] pub fn paint_keep_stats(ps: &PaintState) -> PaintKeepFastPathSnapshot { if ps.keep.as_slot().is_none() { return PaintKeepFastPathSnapshot::default(); } (slot_ops().paint_keep_stats)(ps) }
 #[inline] #[doc(hidden)] pub fn last_frame_exec_path(ps: &PaintState) -> FrameExecPath { if ps.keep.as_slot().is_none() { return FrameExecPath::default(); } (slot_ops().last_frame_exec_path)(ps) }

@@ -362,7 +362,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let (origin_id, has_virtual_origins, cur_sid) = (shift::intern_shift_origin(&mut k.shift_origins, origin), !k.cur_virtual_origins.is_empty(), spatial.cur_sid());
         if !drawn_scale.is_empty() { drawn_scale[i..end].fill(1.0); }
         if cur_sid != 0 || !spatial.cur_node_sid.is_empty() {
-            if spatial.cur_node_sid.len() < n_nodes { spatial.cur_node_sid.resize(n_nodes, 0); }
+            if spatial.cur_node_sid.len() < cap { spatial.cur_node_sid.resize(cap, 0); }
             let hi = end.min(spatial.cur_node_sid.len());
             if i < hi { spatial.cur_node_sid[i..hi].fill(cur_sid); }
         }

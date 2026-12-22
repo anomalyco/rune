@@ -552,10 +552,20 @@ fn paint_window_region_at_scale_inner(
     ratio: f32,
     out: Option<&mut ScaledPaint>,
 ) -> Result<Option<ScaledPaint>, String> {
+    let slots: Vec<usize>;
     let order = if !core.paint.layer_paint_order.is_empty() {
         WalkOrder::Indexed(core.paint.layer_paint_order.len())
     } else {
-        WalkOrder::Sequential(core.tree.live_len())
+        let live_len = core.tree.live_len();
+        if !core.tree.has_exiting()
+            && core.tree.slot_cap() == live_len
+            && crate::runtime::paint::helpers::iter_all_slots(&core.tree).eq(0..live_len)
+        {
+            WalkOrder::Sequential(live_len)
+        } else {
+            slots = crate::runtime::paint::helpers::iter_all_slots(&core.tree).collect();
+            WalkOrder::Subtree(&slots)
+        }
     };
     if order.is_empty() {
         let empty = core.empty_scaled_paint_parts(size, scale);

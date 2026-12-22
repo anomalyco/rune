@@ -325,3 +325,406 @@ fn exit_order_preserves_struct_size_budgets() {
     }
     assert!(std::mem::size_of::<crate::Tx>() <= 400);
 }
+
+#[test]
+fn compact_trim_after_commit_refreshes_layer_order_during_exit_transition() {
+    #[derive(Clone, Copy)]
+    struct State {
+        bulk: usize,
+        survivors: usize,
+        show_exit: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(200.0, 200.0);
+        for i in 0..s.bulk {
+            root = root.child(
+                el().key(format!("bulk-{i}"))
+                    .absolute(0.0, 500.0)
+                    .size(2.0, 2.0)
+                    .transition(Transition::none()),
+            );
+        }
+        if s.show_exit {
+            root = root.child(box_el("panel", 50.0));
+        }
+        for i in 0..s.survivors {
+            let node = if i == 0 {
+                el().key("keep-0")
+                    .absolute(60.0, 0.0)
+                    .size(10.0, 10.0)
+                    .fill(Color::WHITE)
+                    .transition(Transition::none())
+            } else {
+                el().key(format!("keep-{i}"))
+                    .absolute(0.0, 500.0)
+                    .size(2.0, 2.0)
+                    .transition(Transition::none())
+            };
+            root = root.child(node);
+        }
+        root
+    }
+
+    let mut rt = Runtime::new(
+        State { bulk: 240, survivors: 180, show_exit: true },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.frame(0.1);
+
+    let cap = rt.core().commit.layout.storage_stats().slot_capacity;
+    let target_resident = (cap * 7) / 24;
+    assert!(
+        cap > target_resident * 3 && cap < target_resident * 4,
+        "expected {cap} inside (3*{target_resident}, 4*{target_resident})"
+    );
+    let target_survivors = target_resident - 2; // root + exiting panel
+    assert!(target_survivors <= 180 && target_survivors >= 1);
+
+    let keep0_before = rt
+        .core()
+        .tree
+        .find_slot(|n| n.key.as_deref() == Some("keep-0"))
+        .expect("keep-0 slot");
+    let keep0_id = rt.core().tree.node(keep0_before).id;
+    let slot_cap_before = rt.core().tree.slot_cap();
+
+    rt.update(|s, _| {
+        s.bulk = 0;
+        s.survivors = target_survivors;
+        s.show_exit = false;
+    });
+    rt.frame(0.0);
+
+    let core = rt.core();
+    assert_eq!(core.tree.live_len(), target_resident);
+    assert_eq!(core.tree.exiting_count(), 1, "only panel exit transition should be running");
+    assert!(core.tree.slot_cap() < slot_cap_before, "TrimAfterCommit should shrink slot_cap");
+    let keep0_after = core.tree.slot_of_id(keep0_id).expect("keep-0 slot after compact");
+    assert!(keep0_after < keep0_before, "TrimAfterCommit should relocate surviving slot down");
+    assert!(
+        core.paint.layer_paint_order().iter().all(|&s| core.tree.is_alive(s as usize)),
+        "layer_paint_order must contain only live slots after TrimAfterCommit"
+    );
+    assert!(!core.instances.is_empty());
+
+    for f in 0..45 {
+        rt.frame(1.0 / 60.0);
+        let core = rt.core();
+        assert!(
+            core.paint.layer_paint_order().iter().all(|&s| core.tree.is_alive(s as usize)),
+            "frame {f}: stale slot in layer_paint_order"
+        );
+        assert!(!core.instances.is_empty(), "frame {f}: expected painted instances");
+    }
+    assert_eq!(rt.core().tree.exiting_count(), 0);
+}
+
+#[test]
+fn compact_trim_at_rest_remaps_built_buffers_layer_order_and_sticky() {
+    use crate::ScrollSpec;
+    use crate::runtime::commit::compact::CompactMode;
+
+    #[derive(Clone, Copy)]
+    struct State {
+        bulk: usize,
+        rows: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(200.0, 200.0);
+        for i in 0..s.bulk {
+            root = root.child(el().key(format!("bulk-{i}")).size(1.0, 1.0));
+        }
+        let mut list = col()
+            .w_full()
+            .child(el().key("hdr").w_full().h(30.0).fill(Color::WHITE).sticky_top(0.0));
+        for i in 0..s.rows {
+            list = list.child(el().key(format!("row-{i}")).w_full().h(40.0).fill(Color::WHITE));
+        }
+        list = list.child(el().key("footer").w_full().h(20.0).sticky_bottom(0.0));
+        root.child(
+            col()
+                .key("vp")
+                .size(200.0, 120.0)
+                .scroll(ScrollSpec { stick_bottom: false })
+                .child(list),
+        )
+        .child(el().key("raised").size(20.0, 20.0).fill(Color::WHITE).raise())
+    }
+
+    let mut rt = Runtime::new(
+        State { bulk: 180, rows: 220 },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 120.0));
+    rt.frame(1.0 / 60.0);
+
+    let cap = rt.core().commit.layout.storage_stats().slot_capacity;
+    let target_resident = (cap * 5) / 12;
+    assert!(
+        cap > target_resident * 2 && cap < target_resident * 3,
+        "expected {cap} inside (2*{target_resident}, 3*{target_resident})"
+    );
+    let target_rows = target_resident - 6; // root, vp, list, hdr, footer, raised
+    assert!(target_rows <= 220 && target_rows >= 10);
+
+    rt.update(|s, tx| {
+        s.bulk = 0;
+        s.rows = target_rows;
+        tx.instant();
+    });
+    rt.frame(1.0 / 60.0);
+
+    let (
+        vp_path,
+        hdr_id,
+        slot_cap_before,
+        hdr_before,
+        hdr_drawn,
+        hdr_seen,
+        hdr_stuck,
+        hdr_inh_xy,
+        hdr_sid,
+        cover_before,
+    ) = {
+        let core = rt.core();
+        let vp_slot = core.tree.find_slot(|n| n.key.as_deref() == Some("vp")).expect("vp slot");
+        let vp_path = core.tree.node(vp_slot).path.as_str().to_owned();
+        let hdr_before = core.tree.find_slot(|n| n.key.as_deref() == Some("hdr")).expect("hdr slot");
+        let hdr_id = core.tree.node(hdr_before).id;
+        assert!(core.tree.built);
+        assert!(!core.commit.layout.needs_compact());
+        assert!(core.commit.layout.needs_compact_at_rest());
+        assert!(!core.paint.layer_paint_order().is_empty());
+        assert!(core.scroll.stuck[hdr_before][1] > 0.0, "hdr must be stuck before TrimAtRest");
+        let inh = core.paint.inh_scratch[hdr_before];
+        (
+            vp_path.clone(),
+            hdr_id,
+            core.tree.slot_cap(),
+            hdr_before,
+            core.paint.drawn[hdr_before],
+            core.paint.seen().get(hdr_before).copied(),
+            core.scroll.stuck[hdr_before],
+            (inh.dx, inh.dy, inh.clip_id),
+            core.paint.spatial.cur_node_sid.get(hdr_before).copied(),
+            core.stuck_cover(&vp_path, None, "row-1"),
+        )
+    };
+
+    rt.core_mut().compact_layout_and_tree(CompactMode::TrimAtRest);
+
+    {
+        let core = rt.core();
+        let new_cap = core.tree.slot_cap();
+        assert!(new_cap < slot_cap_before, "TrimAtRest should shrink slot_cap");
+        assert!(core.tree.built);
+        assert_eq!(core.tree.built_slot_cap(), new_cap);
+        assert!(!core.tree.built_compacted());
+        assert_eq!(core.paint.drawn.len(), new_cap);
+        assert_eq!(core.paint.inh_scratch.len(), new_cap);
+        assert_eq!(core.paint.seen().len(), new_cap);
+        assert_eq!(core.scroll.stuck.len(), new_cap);
+        assert!(
+            core.paint.layer_paint_order().iter().all(|&s| core.tree.is_alive(s as usize)),
+            "layer_paint_order must contain only live slots after TrimAtRest"
+        );
+        assert!(
+            core.paint.lifted_anchors.iter().all(|&s| core.tree.is_alive(s as usize)),
+            "lifted_anchors must contain only live slots after TrimAtRest"
+        );
+        assert!(
+            (0..new_cap).filter(|&s| !core.tree.is_alive(s)).all(|s| core.scroll.stuck[s] == [0.0; 2]),
+            "dead slots in scroll.stuck must be cleared"
+        );
+        let hdr_after = core.tree.slot_of_id(hdr_id).expect("hdr slot after TrimAtRest");
+        assert!(hdr_after < hdr_before, "hdr slot should relocate down");
+        assert_eq!(core.paint.drawn[hdr_after], hdr_drawn);
+        assert_eq!(core.paint.seen().get(hdr_after).copied(), hdr_seen);
+        assert_eq!(core.scroll.stuck[hdr_after], hdr_stuck);
+        let inh_after = core.paint.inh_scratch[hdr_after];
+        assert_eq!((inh_after.dx, inh_after.dy, inh_after.clip_id), hdr_inh_xy);
+        if !core.paint.spatial.cur_node_sid.is_empty() {
+            assert_eq!(core.paint.spatial.cur_node_sid.len(), new_cap);
+            assert_eq!(core.paint.spatial.cur_node_sid[hdr_after], hdr_sid.unwrap_or(0));
+        }
+        assert_eq!(core.stuck_cover(&vp_path, None, "row-1"), cover_before);
+    }
+
+    let scaled = rt.paint_at_scale(2.0).expect("paint_at_scale after TrimAtRest");
+    assert!(!scaled.instances.is_empty());
+    rt.frame(1.0 / 60.0);
+    assert!(!rt.core().instances.is_empty());
+}
+
+#[test]
+fn paint_at_scale_handles_sparse_slots_after_prune_exited() {
+    #[derive(Clone, Copy)]
+    struct State {
+        show_first: bool,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(120.0, 120.0);
+        if s.show_first {
+            root = root.child(box_el("gone", 40.0));
+        }
+        root.child(
+            el().key("stay")
+                .absolute(50.0, 0.0)
+                .size(40.0, 40.0)
+                .fill(Color::WHITE),
+        )
+    }
+
+    let mut rt = Runtime::new(State { show_first: true }, view, (120.0, 120.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    rt.update(|s, _| s.show_first = false);
+    rt.frame(0.0);
+    for _ in 0..45 {
+        rt.frame(1.0 / 60.0);
+    }
+
+    let core = rt.core();
+    assert_eq!(core.tree.exiting_count(), 0);
+    assert!(core.tree.built);
+    assert!(core.paint.layer_paint_order().is_empty());
+    assert!(
+        core.tree.slot_cap() > core.tree.live_len(),
+        "expected sparse dead slot hole after prune_exited"
+    );
+    let live_instances = core.instances.len();
+    assert!(live_instances > 0);
+
+    let scaled = rt.paint_at_scale(2.0).expect("paint_at_scale across sparse hole");
+    assert_eq!(scaled.instances.len(), live_instances);
+}
+
+#[test]
+fn compact_trim_at_rest_invalidates_active_opacity_cycle_and_remaps_pixel_probes() {
+    use crate::runtime::commit::compact::CompactMode;
+    use rune_runtime_paint::runtime::paint_probe::PaintProbeCoreExt as _;
+
+    #[derive(Clone, Copy)]
+    struct State {
+        bulk: usize,
+        keep: usize,
+    }
+
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let mut root = col().size(200.0, 200.0);
+        for i in 0..s.bulk {
+            root = root.child(
+                el().key(format!("bulk-{i}"))
+                    .absolute(0.0, 500.0)
+                    .size(1.0, 1.0)
+                    .transition(Transition::none()),
+            );
+        }
+        for i in 0..s.keep {
+            root = root.child(
+                el().key(format!("keep-{i}"))
+                    .absolute(0.0, 500.0)
+                    .size(1.0, 1.0)
+                    .transition(Transition::none()),
+            );
+        }
+        root.child(
+            el().key("dot")
+                .absolute(10.0, 10.0)
+                .size(10.0, 10.0)
+                .fill(Color::WHITE)
+                .a11y_hidden()
+                .transition(Transition::none())
+                .cycle(crate::Cycle {
+                    period: 1.0,
+                    phase: 0.0,
+                    stops: &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)],
+                    still: 0.5,
+                    fps: crate::Cycle::DISPLAY_RATE,
+                }),
+        )
+    }
+
+    let mut rt = Runtime::new(
+        State { bulk: 180, keep: 220 },
+        view,
+        (200.0, 200.0),
+        Env::new(true, 1.0),
+    );
+    rt.wall_start = Some(crate::time::now());
+    rt.core_mut().enable_paint_rank();
+    assert!(rt.frame(0.0));
+    rt.core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("cycle should step before trim: {why}"));
+
+    let cap = rt.core().commit.layout.storage_stats().slot_capacity;
+    let target_resident = (cap * 5) / 12;
+    assert!(
+        cap > target_resident * 2 && cap < target_resident * 3,
+        "expected {cap} inside (2*{target_resident}, 3*{target_resident})"
+    );
+    let target_keep = target_resident - 2; // root + dot
+    assert!(target_keep <= 220 && target_keep >= 1);
+
+    rt.update(|s, tx| {
+        s.bulk = 0;
+        s.keep = target_keep;
+        tx.instant();
+    });
+    assert!(rt.frame(1.0 / 60.0));
+
+    let dot_before = rt
+        .core()
+        .tree
+        .find_slot(|n| n.key.as_deref() == Some("dot"))
+        .expect("dot slot");
+    let dot_id = rt.core().tree.node(dot_before).id;
+    let dot_path = rt.core().tree.node(dot_before).path.as_str().to_owned();
+    assert!(rt.core().commit.layout.needs_compact_at_rest());
+    assert!(!rt.core().commit.layout.needs_compact());
+    rt.core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("cycle should step right before TrimAtRest: {why}"));
+    let probe_before = rt
+        .core()
+        .paints()
+        .get(&(dot_path.clone(), false))
+        .and_then(|p| p.exact_px);
+    assert!(probe_before.is_some(), "expected pixel probe recorded for dot before TrimAtRest");
+
+    rt.core_mut().compact_layout_and_tree(CompactMode::TrimAtRest);
+
+    let new_cap = rt.core().tree.slot_cap();
+    let dot_after = rt.core().tree.slot_of_id(dot_id).expect("dot slot after TrimAtRest");
+    assert!(
+        dot_after < dot_before && dot_before >= new_cap,
+        "old dot slot {dot_before} must be OOB after compacting to {new_cap} (new={dot_after})"
+    );
+    let probe_after = rt
+        .core()
+        .paints()
+        .get(&(dot_path, false))
+        .and_then(|p| p.exact_px);
+    assert_eq!(probe_after, probe_before, "pixel probe must follow compacted dot slot");
+
+    assert!(
+        rt.core_mut().loop_step(1.0 / 60.0).is_err(),
+        "loop_step must refuse after TrimAtRest invalidates cycle slots"
+    );
+
+    assert!(rt.frame(1.0 / 60.0));
+    rt.core_mut()
+        .loop_step(1.0 / 60.0)
+        .unwrap_or_else(|why| panic!("cycle should resume after rebuild: {why}"));
+    assert!(!rt.core().instances.is_empty());
+}

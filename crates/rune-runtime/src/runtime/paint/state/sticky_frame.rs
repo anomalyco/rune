@@ -514,6 +514,75 @@ impl StickyFrameTable {
         self.sticky_y_ancestors.shrink_tight(sticky_y_floor);
     }
 
+    /// Remaps slot-indexed sticky frame bands and ancestor bitmaps using `table`
+    /// (`table[old_slot] = new_slot`, `u32::MAX` = removed/dead) and clears `ancestors_gen`.
+    #[doc(hidden)] pub fn remap_slots(
+        &mut self,
+        table: &[u32],
+        new_len: usize,
+        is_alive: impl Fn(usize) -> bool,
+    ) {
+        self.ancestors_gen = None;
+        if self.idx.is_empty() && self.ancestors.len() == 0 {
+            return;
+        }
+        if new_len == 0 {
+            self.clear();
+            return;
+        }
+        let map = |old: usize| -> Option<usize> {
+            let raw = *table.get(old)?;
+            let new_s = raw as usize;
+            (raw != u32::MAX && new_s < new_len && is_alive(new_s)).then_some(new_s)
+        };
+        if !self.idx.is_empty() {
+            let mut next_idx = vec![0u16; new_len];
+            for (old, &id) in self.idx.iter().enumerate() {
+                if id != 0
+                    && let Some(new_s) = map(old)
+                {
+                    next_idx[new_s] = id;
+                }
+            }
+            self.idx = next_idx;
+        }
+        if !self.overflow.is_empty() {
+            self.overflow.retain_mut(|(k, _)| {
+                if let Some(new_s) = map(*k as usize)
+                    && let Ok(nk) = u32::try_from(new_s)
+                {
+                    *k = nk;
+                    true
+                } else {
+                    false
+                }
+            });
+            self.overflow.sort_unstable_by_key(|&(k, _)| k);
+        }
+        if self.ancestors.len() > 0 {
+            let mut next = BitVec::new();
+            next.clear_and_resize(new_len);
+            for old in self.ancestors.iter_ones() {
+                if let Some(new_s) = map(old) {
+                    next.set(new_s, true);
+                }
+            }
+            self.ancestors = next;
+        }
+        for bits in [&mut self.sticky_x_ancestors, &mut self.sticky_y_ancestors] {
+            if bits.len() > 0 {
+                let mut next = BitVec::new();
+                next.clear_and_resize(new_len * 2);
+                for bit in bits.iter_ones() {
+                    if let Some(new_s) = map(bit >> 1) {
+                        next.set((new_s << 1) | (bit & 1), true);
+                    }
+                }
+                *bits = next;
+            }
+        }
+    }
+
     /// Clears all entries and shrinks capacities down to `node_floor` / `frames_floor`.
     #[doc(hidden)] pub fn shrink_clear(&mut self, node_floor: usize, frames_floor: usize) {
         shrink_tight_clear(&mut self.frames, frames_floor);
