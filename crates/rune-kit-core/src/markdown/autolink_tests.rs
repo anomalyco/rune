@@ -720,3 +720,217 @@ fn autolink_code_streaming_char_by_char_parity_and_dialect_cache_isolation() {
     assert_eq!(off_p.links.len(), 1, "only explicit outer link when autolink_code is false");
     assert_eq!(on_p.links.len(), 3, "both inline-code URLs plus outer link when autolink_code is true");
 }
+
+fn run_inline(
+    text: &str,
+    spans: Vec<(u32, u32, Style)>,
+    images: &[(usize, usize)],
+    prose: bool,
+    code: bool,
+) -> Vec<(String, String)> {
+    let mut inl = Inline { text: text.to_owned(), spans, links: Vec::new() };
+    super::autolink_inline(&mut inl, images, prose, code);
+    inl.links.iter().map(|(a, b, u)| (inl.text[*a..*b].to_owned(), u.clone())).collect()
+}
+
+#[test]
+fn swar_anchor_alignment_utf8_and_case_sensitivity() {
+    for (url, dest) in [
+        ("https://ex.com", "https://ex.com"),
+        ("hTtPs://ex.com/a", "hTtPs://ex.com/a"),
+        ("HTTP://ex.com", "HTTP://ex.com"),
+        ("www.ex.com", "http://www.ex.com"),
+    ] {
+        assert_eq!(para_links(url), vec![(url.to_owned(), dest.to_owned())], "offset 0: {url}");
+        for pad in 0..=16 {
+            let src = format!("{} {url}", "x".repeat(pad));
+            assert_eq!(para_links(&src), vec![(url.to_owned(), dest.to_owned())], "pad={pad} url={url}");
+        }
+    }
+    let code_on = Dialect::new().autolink_code(true);
+    for pad in 0..=16 {
+        let src = format!("`{} http://[2001:db8::1]:8080/ok`", "x".repeat(pad));
+        let want = "http://[2001:db8::1]:8080/ok".to_owned();
+        assert_eq!(para_links_with(&src, code_on), vec![(want.clone(), want)], "code ipv6 pad={pad}");
+    }
+    for glyph in ["é", "中", "🦀"] {
+        for count in 1..=5 {
+            let prefix = glyph.repeat(count);
+            for (url, dest) in [("hTtPs://ex.com", "hTtPs://ex.com"), ("www.ex.com", "http://www.ex.com")] {
+                let src = format!("{prefix}{url}");
+                assert_eq!(para_links(&src), vec![(url.to_owned(), dest.to_owned())], "utf8 {src:?}");
+            }
+        }
+    }
+    for upper in ["WWW.example.com", "Www.example.com", "wWw.example.com"] {
+        assert!(para_links(upper).is_empty(), "www. must remain lowercase: {upper}");
+    }
+}
+
+#[test]
+fn swar_false_anchors_overlaps_brackets_and_excluded_ranges() {
+    for plain in [
+        ":::",
+        "...",
+        "://://example.com",
+        "http:example.com",
+        "https:/example.com",
+        "www:example.com",
+        "ww.example.com",
+        "ftp://example.com",
+        "std::fmt::Display",
+    ] {
+        assert!(para_links(plain).is_empty(), "false anchor stayed plain: {plain:?}");
+    }
+    assert_eq!(
+        para_links("http://http://example.com"),
+        vec![("http://example.com".into(), "http://example.com".into())]
+    );
+    assert_eq!(
+        para_links("https://https://example.com"),
+        vec![("https://example.com".into(), "https://example.com".into())]
+    );
+    assert_eq!(
+        para_links("http://www.example.com"),
+        vec![("http://www.example.com".into(), "http://www.example.com".into())]
+    );
+    assert_eq!(
+        para_links("https://a.example/www."),
+        vec![("https://a.example/www".into(), "https://a.example/www".into())]
+    );
+    let code_on = Dialect::new().autolink_code(true);
+    assert!(para_links_with("`http://http://example.com`", code_on).is_empty());
+
+    // Fused bracket counting matches balanced pairs and trims excess closers.
+    for (src, want) in [
+        ("(https://ex.com/a(b)))", "https://ex.com/a(b)"),
+        ("[https://ex.com/a[1]]]", "https://ex.com/a[1]"),
+        ("{https://ex.com/a{0}}}", "https://ex.com/a{0}"),
+        ("{{{https://ex.com/a}}}", "https://ex.com/a"),
+    ] {
+        assert_eq!(run_inline(src, Vec::new(), &[], true, false), vec![(want.into(), want.into())]);
+    }
+    for (src, want) in [
+        ("(https://ex.com/a(b)))", vec![("https://ex.com/a(b)".into(), "https://ex.com/a(b)".into())]),
+        ("[https://ex.com/a[1]]]", vec![("https://ex.com/a[1]".into(), "https://ex.com/a[1]".into())]),
+        ("{{{https://ex.com/a}}}", vec![("https://ex.com/a".into(), "https://ex.com/a".into())]),
+        ("{https://ex.com/a{0}}}", Vec::new()),
+    ] {
+        let len = src.len() as u32;
+        assert_eq!(run_inline(src, vec![(0, len, Style::Code)], &[], false, true), want);
+    }
+
+    // Anchors split across excluded ranges must never match backward into excluded text.
+    assert!(run_inline("http://example.com", vec![(0, 4, Style::Code)], &[], true, false).is_empty());
+    assert!(run_inline("https://example.com", vec![(0, 5, Style::Math)], &[], true, true).is_empty());
+    assert!(run_inline("www.example.com", vec![], &[(0, 3)], true, false).is_empty());
+    assert_eq!(
+        run_inline(
+            "http://[::1]:8080/a http://[::1]:9090/b",
+            vec![(0, 19, Style::Code), (0, 19, Style::Math), (20, 39, Style::Code)],
+            &[],
+            false,
+            true,
+        ),
+        vec![("http://[::1]:9090/b".into(), "http://[::1]:9090/b".into())]
+    );
+    for b in 0u8..=127 {
+        let c = b as char;
+        assert_eq!(
+            super::is_url_terminator(c),
+            c.is_whitespace() || c.is_control() || matches!(b, b'<' | b'>' | b'"'),
+            "ascii terminator mismatch for 0x{b:02X}"
+        );
+    }
+}
+
+#[test]
+fn autolink_scratch_pool_skips_zero_url_and_honors_reentrancy_and_hooks() {
+    use rune_core::rest_hooks::{run_thread_rest_hooks, run_thread_trim_hooks};
+
+    run_thread_rest_hooks();
+    assert!(super::autolink_scratch_stats().is_none());
+
+    // Blocks without HTTP(S) or lowercase `www.` anchors skip TLS completely.
+    assert!(run_inline("Plain: text... WWW.EX.COM ftp://ex.com", vec![(0, 5, Style::Code)], &[], true, true).is_empty());
+    assert!(super::autolink_scratch_stats().is_none());
+    assert!(run_inline("https://ex.com", Vec::new(), &[], false, false).is_empty());
+    assert!(super::autolink_scratch_stats().is_none());
+
+    // Real `autolink_inline` call warms the pool and drains `found` (no owned `String`s pinned).
+    assert_eq!(
+        run_inline(
+            "https://a.ex https://b.ex",
+            vec![(13, 25, Style::Code)],
+            &[],
+            true,
+            true,
+        ),
+        vec![
+            ("https://a.ex".into(), "https://a.ex".into()),
+            ("https://b.ex".into(), "https://b.ex".into()),
+        ]
+    );
+    let primed = super::autolink_scratch_stats().expect("pool primed after URL scan");
+    assert_eq!(primed.map(|(len, _)| len), [0, 0, 0]);
+    assert!(primed[2].1 > 0 && primed[2].1 <= super::MAX_RETAINED_CAP);
+
+    // Re-entrant entry uses a fresh fallback while the slot is taken; `found` clears on return.
+    super::with_autolink_scratch(|outer| {
+        assert!(super::autolink_scratch_stats().is_none());
+        outer.excluded.push((0, 2));
+        outer.found.push((0, 5, "outer".into()));
+        super::with_autolink_scratch(|inner| {
+            assert!(inner.excluded.is_empty() && inner.merged_ex.is_empty() && inner.found.is_empty());
+            inner.found.push((0, 5, "inner".into()));
+        });
+        assert_eq!(outer.found.len(), 1);
+        let after_inner = super::autolink_scratch_stats().expect("inner parked scratch");
+        assert_eq!(after_inner[2].0, 0, "inner found cleared before parking");
+    });
+
+    // Borrow contention falls back cleanly without panicking.
+    super::AUTOLINK_SCRATCH
+        .try_with(|cell| {
+            let _held = cell.borrow_mut();
+            super::with_autolink_scratch(|s| {
+                s.excluded.reserve(8);
+                s.found.push((0, 1, "busy".into()));
+            });
+        })
+        .expect("TLS available");
+
+    // Steady-state cap, active trim hook, and rest hook eviction.
+    run_thread_rest_hooks();
+    super::with_autolink_scratch(|s| {
+        s.excluded.reserve(super::MAX_RETAINED_CAP + 64);
+        s.merged_ex.reserve(super::MAX_RETAINED_CAP + 64);
+        s.found.reserve(super::MAX_RETAINED_CAP + 64);
+        s.found.push((0, 3, "pin".into()));
+    });
+    let warm = super::autolink_scratch_stats().expect("warm scratch parked");
+    for (len, cap) in warm {
+        assert_eq!(len, 0);
+        assert!(cap > super::ACTIVE_TRIM_CAP && cap <= super::MAX_RETAINED_CAP, "warm cap={cap}");
+    }
+    let epoch = super::autolink_scratch_rest_epoch();
+    run_thread_trim_hooks();
+    assert_eq!(super::autolink_scratch_rest_epoch(), epoch.wrapping_add(1));
+    let trimmed = super::autolink_scratch_stats().expect("trimmed scratch remains parked");
+    for (len, cap) in trimmed {
+        assert_eq!(len, 0);
+        assert!(cap > 0 && cap <= super::ACTIVE_TRIM_CAP, "trimmed cap={cap}");
+    }
+    run_thread_rest_hooks();
+    assert!(super::autolink_scratch_stats().is_none());
+
+    // In-flight trim/rest bumps the epoch so the returning guard drops instead of parking stale scratch.
+    for hook in [run_thread_trim_hooks as fn(), run_thread_rest_hooks as fn()] {
+        super::with_autolink_scratch(|s| {
+            s.excluded.reserve(16);
+            hook();
+        });
+        assert!(super::autolink_scratch_stats().is_none());
+    }
+    run_thread_rest_hooks();
+}
