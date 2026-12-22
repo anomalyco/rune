@@ -58,12 +58,12 @@ impl<'a> Parser<'a> {
 
     fn parse_prec(&mut self, min_prec: u8) -> Result<(Expr, u32), WgslError> {
         let (mut lhs, mut lhs_h) = self.parse_unary()?;
-        while let Some((op, prec)) = bin_op_prec(self.cur().kind, self.pending_gt) {
+        while let Some((op, prec)) = bin_op_prec(self.cur_raw().kind, self.pending_gt) {
             if prec < min_prec {
                 break;
             }
             self.check_expr_height(lhs_h.saturating_add(1))?;
-            self.bump();
+            self.bump_raw();
             let (rhs, rhs_h) = self.parse_prec(prec + 1)?;
             lhs_h = lhs_h.max(rhs_h).saturating_add(1);
             self.check_expr_height(lhs_h)?;
@@ -73,7 +73,7 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_unary(&mut self) -> Result<(Expr, u32), WgslError> {
-        let op = match self.cur().kind {
+        let op = match self.cur_raw().kind {
             TokenKind::Minus => Some(UnOp::Neg),
             TokenKind::Bang => Some(UnOp::Not),
             TokenKind::Tilde => Some(UnOp::BitNot),
@@ -83,7 +83,7 @@ impl<'a> Parser<'a> {
         };
         if let Some(op) = op {
             self.enter_depth()?;
-            self.bump();
+            self.bump_raw();
             let res = self.parse_unary();
             self.exit_depth();
             let (expr, height) = res?;
@@ -201,29 +201,29 @@ impl<'a> Parser<'a> {
         let tok = self.cur();
         match tok.kind {
             TokenKind::IntLit => {
-                self.bump();
+                self.bump_raw();
                 Ok((Expr::Lit(parse_int_lit(tok.text, tok.span)?), 1))
             }
             TokenKind::FloatLit => {
-                self.bump();
+                self.bump_raw();
                 Ok((Expr::Lit(parse_float_lit(tok.text, tok.span)?), 1))
             }
             TokenKind::Ident => {
                 if tok.text == "true" {
-                    self.bump();
+                    self.bump_raw();
                     return Ok((Expr::Lit(Literal::Bool(true)), 1));
                 }
                 if tok.text == "false" {
-                    self.bump();
+                    self.bump_raw();
                     return Ok((Expr::Lit(Literal::Bool(false)), 1));
                 }
-                self.bump();
+                self.bump_raw();
                 let name = tok.text.to_owned();
                 let (template_args, tpl_h) =
                     if is_templated_expr_ident(&name) && self.looks_like_template_call() {
                         self.enter_depth()?;
                         let tpl_res = (|| {
-                            self.bump(); // '<'
+                            self.bump_raw(); // '<'
                             let args = self.parse_template_args_h(&name)?;
                             self.expect_gt()?;
                             Ok(args)
@@ -263,6 +263,24 @@ impl<'a> Parser<'a> {
     }
 }
 
+/// Parses a 1–19 byte ASCII decimal string without overflow (`10^19 - 1 < u64::MAX`).
+#[inline]
+pub(crate) fn parse_decimal_u64_fast(digits: &str) -> Option<u64> {
+    let bytes = digits.as_bytes();
+    if bytes.is_empty() || bytes.len() > 19 {
+        return None;
+    }
+    let mut acc = 0u64;
+    for &b in bytes {
+        let d = b.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        acc = acc * 10 + u64::from(d);
+    }
+    Some(acc)
+}
+
 fn parse_int_lit(text: &str, span: Span) -> Result<Literal, WgslError> {
     let (digits, suffix) = if let Some(s) = text.strip_suffix('u') {
         (s, Some('u'))
@@ -277,6 +295,8 @@ fn parse_int_lit(text: &str, span: Span) -> Result<Literal, WgslError> {
         }
         u64::from_str_radix(hex, 16)
             .map_err(|e| WgslError::at(span, format!("invalid hex literal {text:?}: {e}")))?
+    } else if let Some(val) = parse_decimal_u64_fast(digits) {
+        val
     } else {
         digits
             .parse::<u64>()
