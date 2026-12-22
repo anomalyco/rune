@@ -134,6 +134,46 @@ fn new_scroll_to_top_delegate(slot: Arc<WakeSlot>) -> Option<Retained<AnyObject>
     unsafe { alloc_init_with_ivars(scroll_to_top_delegate_class(), ScrollToTopIvars { slot }) }
 }
 
+/// Hides a single iOS 26+ `UIScrollEdgeEffect` when non-null and supporting `setHidden:`.
+unsafe fn hide_edge_effect(effect: *mut AnyObject) {
+    if effect.is_null() {
+        return;
+    }
+    // SAFETY: `effect` is non-null and the caller guarantees a live `UIScrollEdgeEffect` on UIKit's main thread.
+    if unsafe { responds_to(effect, sel!(setHidden:)) } {
+        // SAFETY: `effect` is a live `UIScrollEdgeEffect` on UIKit's main thread.
+        unsafe {
+            let _: () = msg_send![effect, setHidden: YES];
+        }
+    }
+}
+
+/// Hides all four iOS 26+ `UIScrollView` scroll edge effects (`topEdgeEffect`,
+/// `bottomEdgeEffect`, `leftEdgeEffect`, `rightEdgeEffect`) so the invisible 1 pt sentinel
+/// never renders UIKit's blur/tint strip along the top edge of `RuneView`.
+unsafe fn hide_scroll_edge_effects(scroll_view: &AnyObject) {
+    let sv_ptr = ptr::from_ref(scroll_view);
+    // SAFETY: each edge-effect getter is guarded by `respondsToSelector:` so iOS < 26 skips it.
+    unsafe {
+        if responds_to(sv_ptr, sel!(topEdgeEffect)) {
+            let effect: *mut AnyObject = msg_send![scroll_view, topEdgeEffect];
+            hide_edge_effect(effect);
+        }
+        if responds_to(sv_ptr, sel!(bottomEdgeEffect)) {
+            let effect: *mut AnyObject = msg_send![scroll_view, bottomEdgeEffect];
+            hide_edge_effect(effect);
+        }
+        if responds_to(sv_ptr, sel!(leftEdgeEffect)) {
+            let effect: *mut AnyObject = msg_send![scroll_view, leftEdgeEffect];
+            hide_edge_effect(effect);
+        }
+        if responds_to(sv_ptr, sel!(rightEdgeEffect)) {
+            let effect: *mut AnyObject = msg_send![scroll_view, rightEdgeEffect];
+            hide_edge_effect(effect);
+        }
+    }
+}
+
 /// Owns the transparent sentinel `RuneIosScrollToTopView` and its `UIScrollViewDelegate` attached
 /// to a `RuneView`.
 #[derive(Default)]
@@ -190,6 +230,7 @@ impl ScrollToTopSentinel {
                     setContentInsetAdjustmentBehavior: CONTENT_INSET_ADJUSTMENT_NEVER
                 ];
             }
+            hide_scroll_edge_effects(&*scroll_view);
             let _: () = msg_send![
                 &*scroll_view,
                 setContentSize: CGSize { width: w, height: 2.0 }
@@ -523,6 +564,21 @@ mod tests {
         }
     }
 
+    unsafe fn assert_edge_effect_hidden(name: &str, effect: *mut AnyObject) {
+        if effect.is_null() {
+            return;
+        }
+        // SAFETY: `effect` is non-null and the caller guarantees a live `UIScrollEdgeEffect` on UIKit's main thread.
+        if unsafe { responds_to(effect, sel!(isHidden)) } {
+            // SAFETY: `effect` is a live `UIScrollEdgeEffect` on UIKit's main thread.
+            let hidden: BOOL = unsafe { msg_send![effect, isHidden] };
+            assert!(
+                rune_objc::from_objc_bool(hidden),
+                "sentinel {name} must have isHidden = YES so iOS 26+ does not tint the top edge"
+            );
+        }
+    }
+
     #[test]
     #[ignore = "run on the UIKit main thread (e.g. XCTest host or main-thread test runner)"]
     fn sentinel_accepts_status_bar_taps_without_stealing_hit_testing() {
@@ -636,6 +692,23 @@ mod tests {
                 );
 
                 let sv_ptr = sv.as_ptr();
+                if responds_to(sv_ptr, sel!(topEdgeEffect)) {
+                    let effect: *mut AnyObject = msg_send![&*sv, topEdgeEffect];
+                    assert_edge_effect_hidden("topEdgeEffect", effect);
+                }
+                if responds_to(sv_ptr, sel!(bottomEdgeEffect)) {
+                    let effect: *mut AnyObject = msg_send![&*sv, bottomEdgeEffect];
+                    assert_edge_effect_hidden("bottomEdgeEffect", effect);
+                }
+                if responds_to(sv_ptr, sel!(leftEdgeEffect)) {
+                    let effect: *mut AnyObject = msg_send![&*sv, leftEdgeEffect];
+                    assert_edge_effect_hidden("leftEdgeEffect", effect);
+                }
+                if responds_to(sv_ptr, sel!(rightEdgeEffect)) {
+                    let effect: *mut AnyObject = msg_send![&*sv, rightEdgeEffect];
+                    assert_edge_effect_hidden("rightEdgeEffect", effect);
+                }
+
                 for tap in 1..=2 {
                     let should: BOOL = msg_send![&*delegate, scrollViewShouldScrollToTop: sv_ptr];
                     assert!(
