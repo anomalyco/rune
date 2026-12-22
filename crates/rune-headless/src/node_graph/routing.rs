@@ -282,7 +282,7 @@ impl RouteSink for BoundsSink {
 }
 
 /// Computes the deterministic [`EdgeSlot`] for `target` without heap allocation, matching
-/// [`compute_edge_slots`] for every edge present in `edges`.
+/// [`compute_edge_slots_into`] for every edge whose endpoints exist in the node index.
 pub(crate) fn slot_for_edge(edges: &[GraphEdge], target: &GraphEdge) -> EdgeSlot {
     if target.from.node == target.to.node {
         let mut index = 0usize;

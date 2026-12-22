@@ -12,8 +12,8 @@ use super::groups::compute_effective_rects_into;
 use super::look::{EdgeStroke, NodeGraphLook, PortStyle};
 use super::machine::NodeGraphPhase;
 use super::markers::{
-    EdgeMarkers, MarkerPlan, paint_marker_core, paint_marker_halo, resolve_edge_markers,
-    trim_open_polyline,
+    EdgeMarkers, MAX_MARKER_OVERHANG_FACTOR, MarkerPlan, paint_marker_core, paint_marker_halo,
+    resolve_edge_markers, trim_open_polyline,
 };
 use super::ports::resolve_port_radius;
 use super::routing::{
@@ -216,6 +216,9 @@ fn resolve_edge_paint(
 
 fn path_intersects_vis(path: &Path, edge_pad: f32, vis: [f32; 4]) -> bool {
     let Some(raw) = path.bounds() else { return false };
+    if edge_pad.is_infinite() && edge_pad.is_sign_positive() && vis.into_iter().all(f32::is_finite) {
+        return true;
+    }
     rects_intersect(
         [raw[0] - edge_pad, raw[1] - edge_pad, raw[2] + edge_pad * 2.0, raw[3] + edge_pad * 2.0],
         vis,
@@ -576,11 +579,11 @@ impl NodeGraphState {
 
     #[allow(clippy::too_many_arguments)]
     fn resolve_visible_edge_path(
-        &self, edge: &GraphEdge, slot: Option<EdgeSlot>, from_w: [f32; 2], from_side: PortSide,
-        from_rect: [f32; 4], to_w: [f32; 2], to_side: PortSide, to_rect: [f32; 4],
-        edge_pad: f32, vis: [f32; 4],
+        &self, edge: &GraphEdge, custom: Option<Path>, slot: Option<EdgeSlot>, from_w: [f32; 2],
+        from_side: PortSide, from_rect: [f32; 4], to_w: [f32; 2], to_side: PortSide,
+        to_rect: [f32; 4], edge_pad: f32, vis: [f32; 4],
     ) -> Option<Option<Path>> {
-        if let Some(custom) = self.custom_edge_path(edge, from_w, from_side, to_w, to_side) {
+        if let Some(custom) = custom {
             return path_intersects_vis(&custom, edge_pad, vis).then_some(Some(custom));
         }
         if let Some(slot) = slot {
@@ -600,8 +603,9 @@ impl NodeGraphState {
                 MultigraphBounds::Standard => {}
             }
         }
+        let inf_pad = edge_pad.is_infinite() && edge_pad.is_sign_positive() && vis.into_iter().all(f32::is_finite);
         let bounds = edge_bounds(edge.style, from_w, from_side, to_w, to_side, edge_pad);
-        rects_intersect(bounds, vis).then_some(None)
+        (inf_pad || rects_intersect(bounds, vis)).then_some(None)
     }
 
     fn sync_edges_shape_with_scratch(&self, scratch: &mut NodeGraphScratch) {
@@ -636,22 +640,26 @@ impl NodeGraphState {
             };
             let Some((from_world, from_side)) = self.port_world_pos_at_idx(rects, from_idx, &edge.from.port) else { continue };
             let Some((to_world, to_side)) = self.port_world_pos_at_idx(rects, to_idx, &edge.to.port) else { continue };
-            let selected = !self.selected_edges.is_empty() && self.selected_edges.contains(&edge.id);
-            let hovered = self.hovered_edge.as_ref() == Some(&edge.id);
-            let stroke = self.edge_strokes.get(&edge.id);
-            let (width, stroke_color, halo_color) = resolve_edge_paint(edge, stroke, look, scale, selected, hovered);
+            // Evaluate user callbacks in edge order before culling so `edge_router` and
+            // `port_style_for` (which may hold interior-mutable state) match unculled invocation.
+            let custom = self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
             let markers = self.resolved_edge_markers(&edge.id);
-            let max_stroke_px = if selected { width + 3.0 } else { width };
-            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale) + markers.max_size();
-            let Some(custom_path) = self.resolve_visible_edge_path(
-                edge, slot, from_world, from_side, rects[from_idx], to_world, to_side, rects[to_idx], edge_pad, vis,
-            ) else { continue };
             let from_port_radius = if markers.start().is_some_and(|m| m.inset().is_none()) {
                 resolved_marker_port_radius(self, from_idx, &edge.from, port_style_for, look)
             } else { look.port_radius };
             let to_port_radius = if markers.end().is_some_and(|m| m.inset().is_none()) {
                 resolved_marker_port_radius(self, to_idx, &edge.to, port_style_for, look)
             } else { look.port_radius };
+            let selected = !self.selected_edges.is_empty() && self.selected_edges.contains(&edge.id);
+            let hovered = self.hovered_edge.as_ref() == Some(&edge.id);
+            let stroke = self.edge_strokes.get(&edge.id);
+            let (width, stroke_color, halo_color) = resolve_edge_paint(edge, stroke, look, scale, selected, hovered);
+            let max_stroke_px = if selected { width + 3.0 } else { width };
+            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale)
+                + markers.max_size() * MAX_MARKER_OVERHANG_FACTOR;
+            let Some(custom_path) = self.resolve_visible_edge_path(
+                edge, custom, slot, from_world, from_side, rects[from_idx], to_world, to_side, rects[to_idx], edge_pad, vis,
+            ) else { continue };
             let bucket = if selected { 2 } else if hovered { 1 } else { 0 };
             bucket_counts[usize::from(bucket)] += 1;
             edge_scratch.visible_edges.push(VisibleEdge {

@@ -15,6 +15,15 @@ const MIN_SCALED_MARKER_SIZE: f32 = 0.25;
 /// Half-width of a marker's wings as a fraction of its length from base to apex.
 const MARKER_HALF_WIDTH_RATIO: f32 = 0.42;
 
+/// Conservative multiplier mapping a marker's configured `size` to its maximum axis-aligned
+/// distance from the underlying path. `Chevron` reaches the worst case on tight bends where
+/// `base_center = tip - dir * size` leaves the path, placing wings at
+/// `sqrt(1 + MARKER_HALF_WIDTH_RATIO^2) ≈ 1.08462` times `size` from `tip` (`FilledTriangle`
+/// anchors `base` on the path, keeping wings within `0.42 * (257 / 256) ≈ 0.422` times `size`).
+/// Rounding up to `1.125` (`9 / 8`, exact in binary floating point) absorbs `f32` rounding in
+/// `sample_at`, `normalize2`, and `make_marker`.
+pub(super) const MAX_MARKER_OVERHANG_FACTOR: f32 = 1.125;
+
 /// Geometric shape drawn for a directional edge endpoint marker.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]

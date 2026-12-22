@@ -452,6 +452,7 @@ pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (px - proj_x).hypot(py - proj_y) as f32
 }
 
+#[cfg(test)]
 /// Extracts flattened `(points, closed)` subpaths from a [`Path`].
 pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
     path.subpaths

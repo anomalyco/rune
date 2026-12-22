@@ -1,14 +1,14 @@
 //! Bit-exact parity, culling, and TLS scratch-lifecycle tests for `node_graph` sync.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 
 use rune::shape::{Op, Subpath};
-use rune::{Color, LineCap, LineJoin, Path, Shape, StrokeStyle};
+use rune::{Color, LineCap, LineJoin, Path, Shape, StrokeStyle, Tx};
 
 use super::geometry::{edge_bounds, edge_path, extract_path_subpaths, projected_edge_path, rects_intersect};
-use super::markers::{paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline};
+use super::markers::{MAX_MARKER_OVERHANG_FACTOR, paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline};
 use super::ports::resolve_port_radius;
 use super::routing::{
     EdgeSlot, MultigraphBounds, compute_edge_slots_into, multigraph_bounds_outside_vis,
@@ -114,7 +114,7 @@ fn ref_build_edges_shape(g: &NodeGraphState) -> Shape {
                 (st.is_dashed() && per.is_finite() && per >= 1.0).then_some(st)
             });
             let markers = g.resolved_edge_markers(&edge.id);
-            let pad = 24.0_f32.max((if sel { width + 3.0 } else { width }) * 0.5 / safe_scale) + markers.max_size();
+            let pad = 24.0_f32.max((if sel { width + 3.0 } else { width }) * 0.5 / safe_scale) + markers.max_size() * MAX_MARKER_OVERHANG_FACTOR;
             let custom = g.routed_edge_path_with_slot(edge, fw, fs, rects[fi], tw, ts, rects[ti], slots.as_ref().map(|s| s[i]));
             let paint_world = |mut b: Shape, wp: &Path| {
                 let pr = |idx: usize, ep: &PortEndpoint| resolve_port_radius(g.port_style(ep), || Some(psf.as_ref()?(&g.nodes[idx], g.nodes[idx].find_port(&ep.port)?)), look);
@@ -317,6 +317,58 @@ fn sync_parity_borders_multigraph_nonfinite_and_random() {
             }
         }
     });
+}
+
+#[test]
+fn chevron_overhang_not_culled_and_port_style_for_order_preserved() {
+    // Same-port right-facing step self-loop at (0, 0), radius 10, spacing 600, start chevron
+    // size 614.2, inset 0, scale 1: wing lands near (666.1735, 0.0007) inside [650, -5, 20, 10].
+    let routing = EdgeRouting::multigraph().with_self_loop_radius(10.0).with_parallel_spacing(600.0);
+    let mut cg = NodeGraphState::new().with_edge_routing(routing).with_allow_self_loops(true);
+    cg.add_node(GraphNode::new("a", "A", [-100.0, -50.0]).size(100.0, 100.0).port(PortSpec::output("p", "P").side(PortSide::Right).offset(0.5)));
+    let edge = GraphEdge::new("loop", PortEndpoint::new("a", "p"), PortEndpoint::new("a", "p")).style(EdgeStyle::Step);
+    cg.add_edge_with_markers(edge.clone(), EdgeMarkers::none().with_start(EdgeMarker::chevron().with_size(614.2).with_inset(0.0)));
+    let mut tx = Tx::default();
+    cg.measure_viewport([20.0, 10.0], 0.0, 0.25, 8.0);
+    cg.camera_mut().fit_rect([650.0, -5.0, 20.0, 10.0], &mut tx);
+    cg.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
+    let shape = cg.edges_shape().get();
+    assert!(!shape.is_empty(), "chevron wing inside [650, -5, 20, 10] must not be culled");
+    let has_visible_wing = shape.ops.iter().any(|op| match op {
+        Op::Stroke { points, .. } => points.iter().any(|p| p[0] >= 15.0 && p[0] <= 17.0 && p[1] >= 4.0 && p[1] <= 6.0),
+        _ => false,
+    });
+    assert!(has_visible_wing, "expected projected chevron wing near (16.1735, 5.0007)");
+    let vis = cg.visible_world_rect([20.0, 10.0], 0.0);
+    let MultigraphBounds::Conservative(raw) = routed_multigraph_bounds(routing, &edge, EdgeSlot::SelfLoop { index: 0 }, [0.0, 0.0], PortSide::Right, [-100.0, -50.0, 100.0, 100.0], [0.0, 0.0], PortSide::Right, [-100.0, -50.0, 100.0, 100.0]) else { panic!("expected conservative bounds") };
+    assert!(MAX_MARKER_OVERHANG_FACTOR > 1.0_f32.hypot(0.42));
+    assert!(multigraph_bounds_outside_vis(raw, 24.0 + 614.2, vis));
+    assert!(!multigraph_bounds_outside_vis(raw, 24.0 + 614.2 * MAX_MARKER_OVERHANG_FACTOR, vis));
+
+    // `port_style_for` (and its `Cell` counter) runs in edge order even when earlier edges are culled.
+    let mut pg = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph()).with_default_edge_markers(EdgeMarkers::directed());
+    pg.add_node(make_node("oa", [10_000.0, 0.0], [40.0, 40.0])); pg.add_node(make_node("ob", [10_200.0, 0.0], [40.0, 40.0]));
+    pg.add_node(make_node("va", [0.0, 0.0], [40.0, 40.0])); pg.add_node(make_node("vb", [200.0, 0.0], [40.0, 40.0]));
+    pg.add_edge(GraphEdge::new("off0", PortEndpoint::new("oa", "r"), PortEndpoint::new("ob", "l")));
+    pg.add_edge(GraphEdge::new("off1", PortEndpoint::new("oa", "r"), PortEndpoint::new("ob", "l")));
+    pg.add_edge(GraphEdge::new("vis", PortEndpoint::new("va", "r"), PortEndpoint::new("vb", "l")).style(EdgeStyle::Straight));
+    let calls = Rc::new(Cell::new(0usize));
+    let log = Rc::new(RefCell::new(Vec::<String>::new()));
+    let (c2, l2) = (Rc::clone(&calls), Rc::clone(&log));
+    pg.set_cached_port_style_for(Some(Rc::new(move |n, p| {
+        let next = c2.get() + 1; c2.set(next);
+        l2.borrow_mut().push(format!("{}:{}", n.id.as_str(), p.id.as_str()));
+        PortStyle::new().with_radius(2.0 + next as f32 * 3.0)
+    })));
+    pg.measure_viewport([400.0, 200.0], 0.0, 0.25, 8.0);
+    pg.camera_mut().fit_rect([-50.0, -50.0, 400.0, 200.0], &mut tx);
+    pg.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
+    assert_eq!(calls.get(), 3);
+    assert_eq!(log.borrow().as_slice(), ["ob:l", "ob:l", "vb:l"]);
+    let tip_world_x = pg.edges_shape().get().ops.iter().find_map(|op| match op {
+        Op::Fill { points, .. } => Some(pg.screen_to_world(points[1])[0]), _ => None,
+    }).expect("visible marker fill");
+    assert!((tip_world_x - (200.0 - 11.0)).abs() < 1e-2, "tip_world_x={tip_world_x}");
 }
 
 #[test]
