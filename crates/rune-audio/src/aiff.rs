@@ -13,6 +13,9 @@ use alloc::vec::Vec;
 
 use crate::error::{AudioError, DecodeLimits, try_reserve_exact};
 use crate::probe::AudioFormat;
+use crate::wav::{
+    decode_flat_tiled, decode_flat_u8, sample_i16_le, sample_i24_le, sample_i32_le, sanitize_f32,
+};
 use crate::{AudioInfo, DecodedAudio};
 
 const COMM_MIN_LEN: usize = 18;
@@ -152,58 +155,45 @@ pub fn decode_aiff_into(
 
     match (info.encoding, info.bits_per_sample) {
         (AiffEncoding::PcmBe | AiffEncoding::PcmLe, 8) => {
-            for &b in parsed.data {
-                out.push(f32::from(b as i8) * (1.0 / 128.0));
-            }
+            decode_flat_u8(parsed.data, out, sample_i8_pcm);
         }
-        (AiffEncoding::PcmBe, 16) => {
-            for s in parsed.data.chunks_exact(2) {
-                out.push(f32::from(i16::from_be_bytes([s[0], s[1]])) * (1.0 / 32_768.0));
-            }
-        }
-        (AiffEncoding::PcmLe, 16) => {
-            for s in parsed.data.chunks_exact(2) {
-                out.push(f32::from(i16::from_le_bytes([s[0], s[1]])) * (1.0 / 32_768.0));
-            }
-        }
-        (AiffEncoding::PcmBe, 24) => {
-            for s in parsed.data.chunks_exact(3) {
-                let raw = i32::from_be_bytes([s[0], s[1], s[2], 0]) >> 8;
-                out.push((raw as f32) * (1.0 / 8_388_608.0));
-            }
-        }
-        (AiffEncoding::PcmLe, 24) => {
-            for s in parsed.data.chunks_exact(3) {
-                let raw = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
-                out.push((raw as f32) * (1.0 / 8_388_608.0));
-            }
-        }
-        (AiffEncoding::PcmBe, 32) => {
-            for s in parsed.data.chunks_exact(4) {
-                let v = i32::from_be_bytes([s[0], s[1], s[2], s[3]]);
-                out.push((f64::from(v) * (1.0 / 2_147_483_648.0)) as f32);
-            }
-        }
-        (AiffEncoding::PcmLe, 32) => {
-            for s in parsed.data.chunks_exact(4) {
-                let v = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                out.push((f64::from(v) * (1.0 / 2_147_483_648.0)) as f32);
-            }
-        }
-        (AiffEncoding::IeeeFloatBe, 32) => {
-            for s in parsed.data.chunks_exact(4) {
-                let v = f32::from_be_bytes([s[0], s[1], s[2], s[3]]);
-                out.push(if v.is_finite() {
-                    v.clamp(-1.0, 1.0)
-                } else {
-                    0.0
-                });
-            }
-        }
+        (AiffEncoding::PcmBe, 16) => decode_flat_tiled(parsed.data, out, sample_i16_be),
+        (AiffEncoding::PcmLe, 16) => decode_flat_tiled(parsed.data, out, sample_i16_le),
+        (AiffEncoding::PcmBe, 24) => decode_flat_tiled(parsed.data, out, sample_i24_be),
+        (AiffEncoding::PcmLe, 24) => decode_flat_tiled(parsed.data, out, sample_i24_le),
+        (AiffEncoding::PcmBe, 32) => decode_flat_tiled(parsed.data, out, sample_i32_be),
+        (AiffEncoding::PcmLe, 32) => decode_flat_tiled(parsed.data, out, sample_i32_le),
+        (AiffEncoding::IeeeFloatBe, 32) => decode_flat_tiled(parsed.data, out, sample_f32_be),
         _ => return Err(AudioError::UnsupportedFormat),
     }
 
     Ok(info)
+}
+
+#[inline]
+fn sample_i8_pcm(b: u8) -> f32 {
+    f32::from(b as i8) * (1.0 / 128.0)
+}
+
+#[inline]
+fn sample_i16_be(s: [u8; 2]) -> f32 {
+    f32::from(i16::from_be_bytes(s)) * (1.0 / 32_768.0)
+}
+
+#[inline]
+fn sample_i24_be(s: [u8; 3]) -> f32 {
+    let raw = i32::from_be_bytes([s[0], s[1], s[2], 0]) >> 8;
+    (raw as f32) * (1.0 / 8_388_608.0)
+}
+
+#[inline]
+fn sample_i32_be(s: [u8; 4]) -> f32 {
+    (f64::from(i32::from_be_bytes(s)) * (1.0 / 2_147_483_648.0)) as f32
+}
+
+#[inline]
+fn sample_f32_be(s: [u8; 4]) -> f32 {
+    sanitize_f32(f32::from_be_bytes(s))
 }
 
 fn parse_container(bytes: &[u8]) -> Result<ParsedAiff<'_>, AudioError> {
