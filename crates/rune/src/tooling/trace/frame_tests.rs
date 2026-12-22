@@ -217,3 +217,101 @@ fn trace_omits_non_finite_target_ms_and_guards_crop_scale() {
         assert_eq!(lines[4]["target_ms"].as_f64(), Some(16.5));
     }
 }
+
+#[test]
+fn trace_reuses_effect_channel_names_and_cleans_up_on_rename_and_unmount() {
+    let view = |state: &(Option<&'static str>, f32), _: &mut Cx<(Option<&'static str>, f32)>| {
+        let mut root = crate::col().size(160.0, 90.0);
+        if let Some(name) = state.0 {
+            root = root.child(
+                crate::el()
+                    .key("card")
+                    .trace_name(name)
+                    .size(40.0, 40.0)
+                    .scale(state.1),
+            );
+        }
+        root
+    };
+    let mut rt = Runtime::new(
+        (Some("alpha"), 1.0_f32),
+        view,
+        (160.0, 90.0),
+        Env { scale: 1.0, system_dark: true },
+    );
+    let tmp = TempFile(std::env::temp_dir().join(format!(
+        "rune-trace-effects-cache-{}.jsonl",
+        std::process::id()
+    )));
+    let card_id = {
+        let mut trace = Trace::open(&tmp.0, rt.viewport, 60.0, 1.0);
+
+        rt.frame(0.0);
+        trace.frame(&mut rt, 0.0, 1.0);
+        assert_eq!(trace.effects.len(), 1);
+        let card_id = *trace.effects.keys().next().unwrap();
+        let (scale_ptr, blur_ptr) = {
+            let entry = trace.effects.get(&card_id).unwrap();
+            assert_eq!(entry.names[0], "alpha.scale");
+            assert_eq!(entry.names[1], "alpha.blur");
+            assert_eq!(entry.owned_mask, 0b11);
+            (entry.names[0].as_ptr().addr(), entry.names[1].as_ptr().addr())
+        };
+        let epoch0 = trace.effects_epoch;
+
+        // Steady frame (value changes, name holds): cached channel-name buffers stay in place.
+        rt.update(|s, tx| {
+            s.1 = 1.25;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        trace.frame(&mut rt, 16.667, 1.0);
+        let entry = trace.effects.get(&card_id).unwrap();
+        assert_eq!(entry.names[0].as_ptr().addr(), scale_ptr);
+        assert_eq!(entry.names[1].as_ptr().addr(), blur_ptr);
+        assert_eq!(entry.owned_mask, 0b11);
+        assert_eq!(trace.effects_epoch, epoch0);
+
+        // Rename on the same key: old channels retire, new names register, epoch advances.
+        rt.update(|s, tx| {
+            s.0 = Some("beta");
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        trace.frame(&mut rt, 33.333, 1.0);
+        let entry = trace.effects.get(&card_id).unwrap();
+        assert_eq!(entry.names[0], "beta.scale");
+        assert_eq!(entry.names[1], "beta.blur");
+        assert_eq!(entry.owned_mask, 0b11);
+        assert_eq!(trace.effects_epoch, epoch0.wrapping_add(1));
+
+        // Unmount: cached effect entry is pruned alongside `states` and epoch advances again.
+        rt.update(|s, tx| {
+            s.0 = None;
+            tx.instant();
+        });
+        rt.frame(1.0 / 60.0);
+        trace.frame(&mut rt, 50.0, 1.0);
+        assert!(trace.effects.is_empty());
+        assert!(trace.states.is_empty());
+        assert_eq!(trace.effects_epoch, epoch0.wrapping_add(2));
+        card_id
+    };
+
+    let text = std::fs::read_to_string(&tmp.0).unwrap();
+    let frames: Vec<Value> = text
+        .lines()
+        .skip(1)
+        .map(|line| rune_json::parse_owned(line).unwrap())
+        .collect();
+    assert_eq!(frames.len(), 4);
+    let cm0 = frames[0]["cm"].as_array().unwrap();
+    assert_eq!(cm0.len(), 2);
+    assert!(cm0.iter().all(|c| c["owner"].as_u64() == Some(u64::from(card_id))));
+    assert!(frames[1].get("cm").is_none(), "steady frame must not re-describe channels");
+    let cm2 = frames[2]["cm"].as_array().unwrap();
+    assert!(cm2.iter().any(|c| c["name"].as_str() == Some("beta.scale")));
+    assert!(cm2.iter().any(|c| c["name"].as_str() == Some("beta.blur")));
+    assert_eq!(frames[2]["cg"].as_array().unwrap().len(), 2);
+    assert_eq!(frames[3]["cg"].as_array().unwrap().len(), 2);
+}

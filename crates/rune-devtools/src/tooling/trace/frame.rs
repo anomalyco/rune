@@ -9,7 +9,7 @@ use rune_json::{Value, json};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use crate::runtime::Runtime;
 
-use super::{FrameTiming, Trace, r2, r2_f64};
+use super::{CachedEffects, FrameTiming, Trace, r2, r2_f64};
 
 impl Trace {
     #[doc(hidden)] pub fn id(&mut self, key: &str) -> u32 {
@@ -42,6 +42,8 @@ impl Trace {
         let mut changed = Vec::new();
         let mut scrolled = Vec::new();
         let mut seen = FxHashSet::default();
+        let effects_epoch = self.effects_epoch;
+        let mut effects_removed = false;
         // A virtual list's invisible estimated extent changes when rows are measured or the
         // window rebases. Record the actual row surfaces, not that bookkeeping rectangle.
         let all = self.all;
@@ -53,7 +55,14 @@ impl Trace {
             let name = e.trace_name.unwrap_or(&e.path);
             let (class, host) = e.trace_namespace.unwrap_or(("rune", "rune"));
             seen.insert(id);
-            if self.described.get(&id).is_none_or(|old| old.0 != name || old.1 != class || old.2 != host) {
+            let (described_stale, name_changed) = match self.described.get(&id) {
+                Some(old) => {
+                    let renamed = old.0 != name;
+                    (renamed || old.1 != class || old.2 != host, renamed)
+                }
+                None => (true, true),
+            };
+            if described_stale {
                 self.described.insert(id, (name.to_owned(), class, host));
                 let mut meta = json!({ "id": id, "cls": class, "nm": name, "host": host, "role": e.role });
                 if let Some(p) = e.parent.and_then(|p| els.get(p)).filter(|p| traced(p)) {
@@ -61,23 +70,37 @@ impl Trace {
                 }
                 metas.push(meta);
             }
-            let effects = [format!("{name}.scale"), format!("{name}.blur")];
-            for (name, value, unit) in [(&effects[0], e.scale, "ratio"), (&effects[1], e.blur, "pt")] {
-                self.channels.sample(name, "position", value);
-                self.channels.owner(name, id, unit);
-            }
-            // Replace in place without cloning both names: an unchanged pair (every frame of an
-            // element whose name holds) drops the new one.
-            match self.effects.get_mut(&id) {
-                Some(old) if *old != effects => {
-                    for name in old.iter().filter(|n| !effects.contains(n)) {
-                        self.channels.remove(name);
-                    }
-                    *old = effects;
+            // Reuse formatted effect-channel names while the element's trace name holds so steady
+            // frames allocate nothing and only call `channels.owner` on first finite registration,
+            // rename, or after another element's effect channel is removed.
+            let mut inserted = false;
+            let entry = self.effects.entry(id).or_insert_with(|| {
+                inserted = true;
+                CachedEffects {
+                    names: [format!("{name}.scale"), format!("{name}.blur")],
+                    owned_mask: 0,
+                    epoch: effects_epoch,
                 }
-                Some(_) => {}
-                None => {
-                    self.effects.insert(id, effects);
+            });
+            if !inserted && name_changed && entry.names[0].strip_suffix(".scale") != Some(name) {
+                let next = [format!("{name}.scale"), format!("{name}.blur")];
+                for old in entry.names.iter().filter(|n| !next.contains(n)) {
+                    self.channels.remove(old);
+                    effects_removed = true;
+                }
+                entry.names = next;
+                entry.owned_mask = 0;
+                entry.epoch = effects_epoch;
+            } else if entry.epoch != effects_epoch {
+                entry.owned_mask = 0;
+                entry.epoch = effects_epoch;
+            }
+            for (bit, idx, value, unit) in [(1u8, 0usize, e.scale, "ratio"), (2u8, 1usize, e.blur, "pt")] {
+                let channel = entry.names[idx].as_str();
+                self.channels.sample(channel, "position", value);
+                if value.is_finite() && (entry.owned_mask & bit) == 0 {
+                    self.channels.owner(channel, id, unit);
+                    entry.owned_mask |= bit;
                 }
             }
             let [x, y, w, h] = e.rect;
@@ -153,8 +176,9 @@ impl Trace {
         for id in &gone {
             self.described.remove(id);
             self.scrolled.remove(id);
-            if let Some(names) = self.effects.remove(id) {
-                for name in names { self.channels.remove(&name); }
+            if let Some(effects) = self.effects.remove(id) {
+                for name in effects.names { self.channels.remove(&name); }
+                effects_removed = true;
             }
             let cut_bits = if settled {
                 Some(rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY)
@@ -181,6 +205,9 @@ impl Trace {
                 "from_rect": h.from_rect.map(r2),
                 "to_rect": h.to_rect.map(r2),
             }));
+        }
+        if effects_removed {
+            self.effects_epoch = self.effects_epoch.wrapping_add(1);
         }
         if !gone.is_empty() {
             self.ids.retain(|_, id| seen.contains(id));

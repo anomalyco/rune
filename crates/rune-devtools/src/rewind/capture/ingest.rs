@@ -26,8 +26,9 @@ use super::{
 ) -> (SemanticSnapshot, Vec<(u32, NodeId)>, u64, u64) {
     let mut path_to_node: HashMap<&str, (usize, NodeId)> = HashMap::default();
     path_to_node.reserve(rt.tree.live_len());
+    let mut has_dup_paths = false;
     for (idx, node) in rt.tree.walk_nodes() {
-        path_to_node.insert(node.path.as_str(), (idx, node.id));
+        has_dup_paths |= path_to_node.insert(node.path.as_str(), (idx, node.id)).is_some();
     }
 
     let elements = rt.elements();
@@ -51,10 +52,17 @@ use super::{
     let mut unmarked_keys = 0u64;
     let mut secure_nodes = 0u64;
     for (idx, e) in elements.iter().enumerate() {
-        let secure = path_to_node
-            .get(e.path.as_str())
-            .is_some_and(|&(ni, _)| rt.tree.node_is_secure(ni))
-            || rt.tree.element_is_secure(&e.path);
+        // When live node paths are unique, `find_path` inside `element_is_secure` resolves to the
+        // same slot `ni`. Only consult `element_is_secure` when the path is absent (synthetic
+        // entries such as `#link-` / `#mark-`) or when duplicate paths exist (where `path_to_node`
+        // keeps the last slot while `find_path` returns the first).
+        let secure = match path_to_node.get(e.path.as_str()) {
+            Some(&(ni, _)) => {
+                rt.tree.node_is_secure(ni)
+                    || (has_dup_paths && rt.tree.element_is_secure(&e.path))
+            }
+            None => rt.tree.element_is_secure(&e.path),
+        };
         if secure {
             secure_nodes = secure_nodes.saturating_add(1);
         }
