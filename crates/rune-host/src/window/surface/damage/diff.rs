@@ -23,7 +23,10 @@ use super::{
 #[doc(hidden)] pub mod primitive_clusters;
 
 use fast::{FastDiffOutcome, try_same_len_fast_diff};
-use flat_rect::{SymPair, finalize_with_holes_inline, middle_layers_safe, push_sym_diff_strips};
+use flat_rect::{
+    SymPair, emit_unpaired_middle_bounds, finalize_with_holes_inline, middle_layers_safe,
+    push_sym_diff_strips,
+};
 use layers::{
     expand_changed_layers, middle_union_with_occlude, prefix_has_open_spatial_layer,
     step_layer_stack,
@@ -596,37 +599,7 @@ fn changed_inner_inline(
         );
     }
     // In reading order, so neighbours gather before rectangles run out.
-    if s.sym_pairs.is_empty() {
-        s.each.extend(counts.values().filter(|e| e.net != 0).filter_map(|e| {
-            let inst = if e.at < old.len() { &old[e.at] } else { &new[e.at - old.len()] };
-            if inst.kind() == Some(Kind::Layer) { return None; }
-            bounds(inst, size)
-        }));
-    } else {
-        // Suppress only exact paired occurrence indices (never globally by hash) so hash
-        // collisions or unmatched excess occurrences still emit full bounds.
-        let paired = &s.sym_pairs;
-        for (i, &h) in s.old.iter().enumerate() {
-            if counts[&h].net <= 0 || paired.iter().any(|p| p.old_idx == i) {
-                continue;
-            }
-            if old[i].kind() != Some(Kind::Layer)
-                && let Some(r) = bounds(&old[i], size)
-            {
-                s.each.push(r);
-            }
-        }
-        for (j, &h) in s.new.iter().enumerate() {
-            if counts[&h].net >= 0 || paired.iter().any(|p| p.new_idx == j) {
-                continue;
-            }
-            if new[j].kind() != Some(Kind::Layer)
-                && let Some(r) = bounds(&new[j], size)
-            {
-                s.each.push(r);
-            }
-        }
-    }
+    emit_unpaired_middle_bounds(old, new, &s.old, &s.new, counts, &s.sym_pairs, size, &mut s.each);
     // A changed group marker composites its entire scope (including shadows, overflowing children,
     // and nested groups), which may extend past the trimmed middle slice into the common suffix.
     if (has_layer || prefix_has_open_spatial_layer(&old_full[..start]))
