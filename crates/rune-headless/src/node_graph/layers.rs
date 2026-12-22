@@ -1,24 +1,32 @@
 //! Live vector [`Shape`] builders and state sync for grid, edge, and overlay layers.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 use rune::{Color, LineCap, LineJoin, Live, LiveShape, Path, Shape, StrokeStyle};
 
 use super::geometry::{
-    edge_bounds, edge_path, extract_path_subpaths, normalize_rect, opposite_side,
-    projected_edge_path, rects_intersect,
+    build_projected_edge_points, edge_extents, fill_standard_edge_path, normalize_rect,
+    opposite_side, path_extents, projected_edge_path,
 };
-use super::groups::compute_effective_rects_with_index;
+use super::groups::compute_effective_rects_into;
 use super::look::{EdgeStroke, NodeGraphLook, PortStyle};
 use super::machine::NodeGraphPhase;
 use super::markers::{
-    EdgeMarkers, paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline,
+    EdgeMarkers, MAX_MARKER_OVERHANG_FACTOR, MarkerPlan, paint_marker_core, paint_marker_halo,
+    resolve_edge_markers, trim_open_polyline,
 };
 use super::ports::resolve_port_radius;
-use super::routing::compute_edge_slots;
+use super::routing::{
+    EdgeSlot, MultigraphBounds, compute_edge_slots_into, multigraph_bounds_outside_vis,
+    routed_multigraph_bounds, routed_multigraph_path,
+};
+use super::scratch::{
+    EMPTY_SLOT, EdgeScratch, NodeGraphScratch, NodeIndex, VisibleEdge,
+    resolve_edge_endpoints_into, with_node_graph_scratch,
+};
 use super::state::NodeGraphState;
 use super::types::{
-    EdgeStyle, GraphEdge, GraphNode, GraphNodeId, GridStyle, PortEndpoint, PortSide, PortSpec,
+    EdgeStyle, GraphEdge, GraphEdgeId, GraphNode, GridStyle, PortEndpoint, PortSide, PortSpec,
 };
 use super::view::PortStyleFn;
 
@@ -172,239 +180,209 @@ fn adaptive_grid_step(spacing: f32, scale: f32, min_screen_px: f32) -> f32 {
     if step.is_finite() && step > 0.0 { step } else { 0.0 }
 }
 
-/// Resolved endpoint anchors (and optional routed world-space path) for rendering an edge.
-pub(crate) struct ResolvedEdge<'a> {
-    pub edge: &'a GraphEdge,
-    pub stroke: Option<&'a EdgeStroke>,
-    pub markers: EdgeMarkers,
-    pub from_port_radius: f32,
-    pub to_port_radius: f32,
-    pub from_world: [f32; 2],
-    pub from_side: PortSide,
-    pub to_world: [f32; 2],
-    pub to_side: PortSide,
-    pub custom_path: Option<Path>,
-    pub selected: bool,
-    pub hovered: bool,
-}
-
-fn resolved_dash_style(stroke: Option<&EdgeStroke>, scale: f32) -> Option<StrokeStyle> {
+fn resolved_dash_style(stroke: Option<&EdgeStroke>, scale: f32, scaled: &mut Vec<f32>) -> Option<StrokeStyle> {
     let dash = stroke?.dash();
-    if dash.is_empty() || !scale.is_finite() || scale <= 0.0 {
-        return None;
-    }
-    let mut scaled = Vec::with_capacity(dash.len());
+    if dash.is_empty() || !scale.is_finite() || scale <= 0.0 { return None; }
+    scaled.clear();
     for &len in dash {
         let v = len * scale;
-        if !v.is_finite() || v <= 0.0 {
-            return None;
-        }
+        if !v.is_finite() || v <= 0.0 { return None; }
         scaled.push(v);
     }
-    let style = StrokeStyle::new()
-        .with_cap(LineCap::Round)
-        .with_join(LineJoin::Round)
-        .with_dash_array(&scaled);
-    if !style.is_dashed() {
-        return None;
-    }
+    let style = StrokeStyle::new().with_cap(LineCap::Round).with_join(LineJoin::Round).with_dash_array(scaled.as_slice());
+    if !style.is_dashed() { return None; }
     let period: f32 = style.dash_array().iter().copied().sum();
     (period.is_finite() && period >= 1.0).then_some(style)
 }
 
-#[inline(never)]
+fn resolve_edge_paint(
+    edge: &GraphEdge, stroke: Option<&EdgeStroke>, look: NodeGraphLook, scale: f32,
+    selected: bool, hovered: bool,
+) -> (f32, Color, Color) {
+    let edge_w = stroke.and_then(EdgeStroke::width).unwrap_or(look.edge_width);
+    let base_w = (edge_w * scale).clamp(1.25_f32.min(edge_w), 4.0_f32.max(edge_w * 2.0));
+    let (color, width) = if selected {
+        (look.edge_selected, base_w + look.edge_selected_extra)
+    } else if hovered {
+        (look.edge_hover, base_w + look.edge_hover_extra)
+    } else {
+        (edge.color.unwrap_or_else(|| look.edge_tone(edge.tone)), base_w)
+    };
+    let opacity = stroke.map_or(1.0, EdgeStroke::opacity);
+    let stroke_color = color.alpha((color.a * opacity).clamp(0.0, 1.0));
+    let halo_color = color.alpha((color.a * 0.22 * opacity).clamp(0.0, 1.0));
+    (width, stroke_color, halo_color)
+}
+
+pub(super) fn compute_edge_pad(max_stroke_px: f32, safe_scale: f32, markers: EdgeMarkers) -> f64 {
+    let marker_max = f64::from(markers.max_size());
+    if !max_stroke_px.is_finite()
+        || !safe_scale.is_finite()
+        || safe_scale <= 0.0
+        || !marker_max.is_finite()
+        || marker_max < 0.0
+    {
+        return f64::INFINITY;
+    }
+    let stroke_pad = (f64::from(max_stroke_px) * 0.5 / f64::from(safe_scale)).max(24.0);
+    stroke_pad + marker_max * f64::from(MAX_MARKER_OVERHANG_FACTOR)
+}
+
+fn padded_box_intersects_vis(
+    min_x: f64, min_y: f64, max_x: f64, max_y: f64, edge_pad: f64, vis: [f32; 4],
+) -> bool {
+    if !edge_pad.is_finite()
+        || edge_pad < 0.0
+        || !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        || !vis.into_iter().all(f32::is_finite)
+    {
+        return true;
+    }
+    let (vx0, vy0) = (f64::from(vis[0]), f64::from(vis[1]));
+    let (vx1, vy1) = (vx0 + f64::from(vis[2]), vy0 + f64::from(vis[3]));
+    min_x - edge_pad <= vx1 && max_x + edge_pad >= vx0
+        && min_y - edge_pad <= vy1 && max_y + edge_pad >= vy0
+}
+
+pub(super) fn path_intersects_vis(
+    path: &Path, has_markers: bool, edge_pad: f64, vis: [f32; 4],
+) -> bool {
+    let Some([x0, y0, x1, y1]) = path_extents(path) else { return false };
+    // Disconnected multi-subpath paths let `find_triangle_base` jump across subpath gaps, so
+    // marker wing span is not bounded by `MAX_MARKER_OVERHANG_FACTOR * size`; keep conservatively.
+    if has_markers && path.subpaths.len() > 1 { return true; }
+    padded_box_intersects_vis(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1), edge_pad, vis)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn paint_world_edge(
-    mut buf: Shape,
-    world_path: &Path,
-    item: &ResolvedEdge<'_>,
-    width: f32,
-    stroke_color: Color,
-    halo_color: Color,
-    dash_style: Option<&StrokeStyle>,
+fn emit_stroke(
+    buf: Shape, pts: Vec<[f32; 2]>, closed: bool, width: f32, cap: LineCap, color: Color,
+    style: Option<StrokeStyle>,
+) -> Shape {
+    match style {
+        Some(style) => buf.stroke_styled(pts, closed, width, style, color),
+        None => buf.stroke_with(pts, closed, width, cap, color),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_single_stroke(
+    mut buf: Shape, pts: Vec<[f32; 2]>, closed: bool, selected: bool, width: f32, cap: LineCap,
+    halo_color: Color, stroke_color: Color, style: Option<StrokeStyle>,
+) -> Shape {
+    if pts.len() < 2 { return buf; }
+    if selected { buf = emit_stroke(buf, pts.clone(), closed, width + 3.0, cap, halo_color, style.clone()); }
+    emit_stroke(buf, pts, closed, width, cap, stroke_color, style)
+}
+
+fn paint_markers(
+    mut buf: Shape, plan: Option<MarkerPlan>, halo: bool, width: f32, color: Color,
     world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
 ) -> Shape {
-    let plan = resolve_edge_markers(
-        world_path,
-        item.markers,
-        item.from_port_radius,
-        item.to_port_radius,
-    );
-    let mut subpaths = extract_path_subpaths(world_path);
-    if let Some(plan) = &plan
-        && subpaths.len() == 1
-        && !subpaths[0].1
-    {
-        subpaths[0].0 = trim_open_polyline(&subpaths[0].0, plan.trim_start, plan.trim_end);
-    }
-    let stroke_cap = if plan.is_some_and(|p| p.has_filled_triangle()) {
-        LineCap::Butt
-    } else {
-        LineCap::Round
-    };
-    let effective_dash = dash_style.map(|s| {
-        if stroke_cap == LineCap::Round { s.clone() } else { s.clone().with_cap(stroke_cap) }
-    });
-    let projected: Vec<(Vec<[f32; 2]>, bool)> = subpaths
-        .into_iter()
-        .filter(|(pts, _)| pts.len() >= 2)
-        .map(|(pts, closed)| (pts.into_iter().map(world_to_screen).collect(), closed))
-        .collect();
-    if item.selected {
-        for (pts, closed) in &projected {
-            buf = if let Some(style) = &effective_dash {
-                buf.stroke_styled(pts.clone(), *closed, width + 3.0, style.clone(), halo_color)
-            } else {
-                buf.stroke_with(pts.clone(), *closed, width + 3.0, stroke_cap, halo_color)
-            };
-        }
-        if let Some(plan) = plan {
-            for marker in [plan.start, plan.end].into_iter().flatten() {
-                buf = paint_marker_halo(buf, marker, width, halo_color, &world_to_screen);
-            }
-        }
-    }
-    for (pts, closed) in projected {
-        buf = if let Some(style) = &effective_dash {
-            buf.stroke_styled(pts, closed, width, style.clone(), stroke_color)
-        } else {
-            buf.stroke_with(pts, closed, width, stroke_cap, stroke_color)
-        };
-    }
     if let Some(plan) = plan {
         for marker in [plan.start, plan.end].into_iter().flatten() {
-            buf = paint_marker_core(buf, marker, width, stroke_color, &world_to_screen);
+            buf = if halo {
+                paint_marker_halo(buf, marker, width, color, &world_to_screen)
+            } else {
+                paint_marker_core(buf, marker, width, color, &world_to_screen)
+            };
         }
     }
     buf
 }
 
-/// Builds all visible committed edges in viewport space into `buf`.
-#[inline]
-pub(crate) fn build_edges_shape<'a>(
-    buf: Shape,
-    edges: &[ResolvedEdge<'a>],
-    visible_world: [f32; 4],
-    scale: f32,
-    world_to_screen: impl Fn([f32; 2]) -> [f32; 2],
-    look: NodeGraphLook,
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn paint_world_edge(
+    mut buf: Shape, world_path: &mut Path, markers: EdgeMarkers, from_port_radius: f32,
+    to_port_radius: f32, selected: bool, width: f32, stroke_color: Color, halo_color: Color,
+    dash_style: Option<StrokeStyle>, world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
+    trim_pts: &mut Vec<[f32; 2]>, projected: &mut Vec<(Vec<[f32; 2]>, bool)>,
 ) -> Shape {
-    build_edges_shape_inner(buf, edges, visible_world, scale, &world_to_screen, look)
+    let plan = resolve_edge_markers(world_path, markers, from_port_radius, to_port_radius);
+    let (mut valid_count, mut single_idx) = (0usize, 0usize);
+    for (idx, sub) in world_path.subpaths.iter().enumerate() {
+        if sub.points.len() >= 2 {
+            valid_count += 1;
+            single_idx = idx;
+        }
+    }
+    let cap = if plan.is_some_and(|p| p.has_filled_triangle()) { LineCap::Butt } else { LineCap::Round };
+    let dash = dash_style.map(|s| if cap == LineCap::Round { s } else { s.with_cap(cap) });
+    if valid_count == 1 {
+        let mut sub = std::mem::take(&mut world_path.subpaths[single_idx]);
+        let trim = !sub.closed && plan.is_some_and(|p| {
+            (p.trim_start.is_finite() && p.trim_start > 0.0)
+                || (p.trim_end.is_finite() && p.trim_end > 0.0)
+        });
+        if trim && let Some(plan) = plan {
+            trim_open_polyline(&sub.points, plan.trim_start, plan.trim_end, trim_pts);
+            sub.points.clear();
+            sub.points.extend(trim_pts.iter().copied().map(world_to_screen));
+        } else {
+            for p in &mut sub.points { *p = world_to_screen(*p); }
+        }
+        if selected {
+            if sub.points.len() >= 2 {
+                buf = emit_stroke(buf, sub.points.clone(), sub.closed, width + 3.0, cap, halo_color, dash.clone());
+            }
+            buf = paint_markers(buf, plan, true, width, halo_color, world_to_screen);
+        }
+        if sub.points.len() >= 2 {
+            buf = emit_stroke(buf, sub.points, sub.closed, width, cap, stroke_color, dash);
+        }
+    } else if valid_count > 1 {
+        projected.clear();
+        for mut sub in world_path.subpaths.drain(..) {
+            if sub.points.len() >= 2 {
+                for p in &mut sub.points { *p = world_to_screen(*p); }
+                projected.push((sub.points, sub.closed));
+            }
+        }
+        if selected {
+            for (pts, closed) in projected.iter() {
+                buf = emit_stroke(buf, pts.clone(), *closed, width + 3.0, cap, halo_color, dash.clone());
+            }
+            buf = paint_markers(buf, plan, true, width, halo_color, world_to_screen);
+        }
+        let last = projected.len().saturating_sub(1);
+        let mut rem_dash = dash;
+        for (i, (pts, closed)) in projected.drain(..).enumerate() {
+            let style = if i == last { rem_dash.take() } else { rem_dash.clone() };
+            buf = emit_stroke(buf, pts, closed, width, cap, stroke_color, style);
+        }
+    } else if selected {
+        buf = paint_markers(buf, plan, true, width, halo_color, world_to_screen);
+    }
+    world_path.subpaths.clear();
+    paint_markers(buf, plan, false, width, stroke_color, world_to_screen)
 }
 
+/// Builds all visible committed edges in viewport space into `buf`.
 #[inline(never)]
-fn build_edges_shape_inner(
-    mut buf: Shape,
-    edges: &[ResolvedEdge<'_>],
-    visible_world: [f32; 4],
-    scale: f32,
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_edges_shape(
+    mut buf: Shape, edges: &[GraphEdge], edge_strokes: &BTreeMap<GraphEdgeId, EdgeStroke>,
+    scratch: &mut EdgeScratch, bucket_counts: [usize; 3], safe_scale: f32,
     world_to_screen: &dyn Fn([f32; 2]) -> [f32; 2],
-    look: NodeGraphLook,
 ) -> Shape {
-    let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
     // Paint resting edges first, then hovered, then selected so highlights read cleanly.
-    for pass in 0..3u8 {
-        for item in edges {
-            let bucket = if item.selected {
-                2
-            } else if item.hovered {
-                1
+    for (pass_idx, &count) in bucket_counts.iter().enumerate() {
+        if count == 0 { continue; }
+        let pass = pass_idx as u8;
+        let selected = pass == 2;
+        for item in &mut scratch.visible_edges {
+            if item.bucket != pass { continue; }
+            let stroke = if item.has_stroke { edge_strokes.get(&edges[item.edge_idx].id) } else { None };
+            let dash = resolved_dash_style(stroke, safe_scale, &mut scratch.dash_scaled);
+            if let Some(mut custom) = item.custom_path.take() {
+                buf = paint_world_edge(buf, &mut custom, item.markers, item.from_port_radius, item.to_port_radius, selected, item.width, item.stroke_color, item.halo_color, dash, world_to_screen, &mut scratch.trim_pts, &mut scratch.projected);
+            } else if !item.markers.is_empty() {
+                fill_standard_edge_path(&mut scratch.path, item.style, item.from_world, item.from_side, item.to_world, item.to_side, |p: [f32; 2]| p);
+                buf = paint_world_edge(buf, &mut scratch.path, item.markers, item.from_port_radius, item.to_port_radius, selected, item.width, item.stroke_color, item.halo_color, dash, world_to_screen, &mut scratch.trim_pts, &mut scratch.projected);
             } else {
-                0
-            };
-            if bucket != pass {
-                continue;
-            }
-            let edge_w = item.stroke.and_then(EdgeStroke::width).unwrap_or(look.edge_width);
-            let base_w = (edge_w * scale).clamp(1.25_f32.min(edge_w), 4.0_f32.max(edge_w * 2.0));
-            let (color, width) = if item.selected {
-                (look.edge_selected, base_w + look.edge_selected_extra)
-            } else if item.hovered {
-                (look.edge_hover, base_w + look.edge_hover_extra)
-            } else {
-                let c = item.edge.color.unwrap_or_else(|| look.edge_tone(item.edge.tone));
-                (c, base_w)
-            };
-            let opacity = item.stroke.map_or(1.0, EdgeStroke::opacity);
-            let stroke_color = color.alpha((color.a * opacity).clamp(0.0, 1.0));
-            let halo_color = color.alpha((color.a * 0.22 * opacity).clamp(0.0, 1.0));
-            let dash_style = resolved_dash_style(item.stroke, safe_scale);
-            let max_stroke_px = if item.selected { width + 3.0 } else { width };
-            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale) + item.markers.max_size();
-            if let Some(custom) = &item.custom_path {
-                let Some(raw) = custom.bounds() else {
-                    continue;
-                };
-                let bounds = [
-                    raw[0] - edge_pad,
-                    raw[1] - edge_pad,
-                    raw[2] + edge_pad * 2.0,
-                    raw[3] + edge_pad * 2.0,
-                ];
-                if !rects_intersect(bounds, visible_world) {
-                    continue;
-                }
-                buf = paint_world_edge(
-                    buf,
-                    custom,
-                    item,
-                    width,
-                    stroke_color,
-                    halo_color,
-                    dash_style.as_ref(),
-                    world_to_screen,
-                );
-            } else {
-                let bounds = edge_bounds(
-                    item.edge.style,
-                    item.from_world,
-                    item.from_side,
-                    item.to_world,
-                    item.to_side,
-                    edge_pad,
-                );
-                if !rects_intersect(bounds, visible_world) {
-                    continue;
-                }
-                if !item.markers.is_empty() {
-                    let world_path = edge_path(
-                        item.edge.style,
-                        item.from_world,
-                        item.from_side,
-                        item.to_world,
-                        item.to_side,
-                    );
-                    buf = paint_world_edge(
-                        buf,
-                        &world_path,
-                        item,
-                        width,
-                        stroke_color,
-                        halo_color,
-                        dash_style.as_ref(),
-                        world_to_screen,
-                    );
-                } else {
-                    let path = projected_edge_path(
-                        item.edge.style,
-                        item.from_world,
-                        item.from_side,
-                        item.to_world,
-                        item.to_side,
-                        world_to_screen,
-                    );
-                    if let Some(style) = &dash_style {
-                        if item.selected {
-                            buf = buf.stroke_path_styled(&path, width + 3.0, style, halo_color);
-                        }
-                        buf = buf.stroke_path_styled(&path, width, style, stroke_color);
-                    } else {
-                        if item.selected {
-                            buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, halo_color);
-                        }
-                        buf = buf.stroke_path(&path, width, LineCap::Round, stroke_color);
-                    }
-                }
+                let pts = build_projected_edge_points(&mut scratch.path, item.style, item.from_world, item.from_side, item.to_world, item.to_side, world_to_screen);
+                buf = emit_single_stroke(buf, pts, false, selected, item.width, LineCap::Round, item.halo_color, item.stroke_color, dash);
             }
         }
     }
@@ -469,17 +447,11 @@ fn build_overlay_shape_inner(
             let draft_w = look.edge_width + 0.25;
             let width =
                 (draft_w * scale).clamp(1.5_f32.min(draft_w), 4.0_f32.max(draft_w * 2.0));
-            let path = projected_edge_path(
-                EdgeStyle::Bezier,
-                from_world,
-                from_side,
-                to_world,
-                to_side,
-                world_to_screen,
-            );
+            let mut path = projected_edge_path(EdgeStyle::Bezier, from_world, from_side, to_world, to_side, world_to_screen);
             let to_s = world_to_screen(to_world);
-            buf = buf.stroke_path(&path, width + 3.0, LineCap::Round, color.alpha(0.22));
-            buf = buf.stroke_path(&path, width, LineCap::Round, color);
+            if let Some(sub) = path.subpaths.pop() {
+                buf = emit_single_stroke(buf, sub.points, sub.closed, true, width, LineCap::Round, color.alpha(0.22), color, None);
+            }
             let pr = look.port_radius;
             let r = ((pr + if snapped { 3.5 } else { 1.0 }) * scale)
                 .clamp(4.0_f32.min(pr), 12.0_f32.max(pr * 2.4));
@@ -596,13 +568,20 @@ impl NodeGraphState {
     /// Rebuilds the cached live vector layers (`grid`, `edges`, `overlay`) from the current state.
     pub fn sync_live_shapes(&self) {
         self.sync_grid_shape();
-        let needs_layout = !self.edges.is_empty() || overlay_needs_rects(&self.phase);
-        let shared = needs_layout.then(|| {
-            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase)
+        if self.edges.is_empty() && !overlay_needs_rects(&self.phase) {
+            self.edges_shape.update(|buf| buf);
+            self.sync_overlay_shape_with_layout(None);
+            return;
+        }
+        with_node_graph_scratch(|scratch| {
+            compute_effective_rects_into(&self.nodes, &self.group_layouts, &self.phase, scratch);
+            if self.edges.is_empty() {
+                self.edges_shape.update(|buf| buf);
+            } else {
+                self.sync_edges_shape_with_scratch(scratch);
+            }
+            self.sync_overlay_shape_with_layout(Some((&scratch.layout.rects, &scratch.index)));
         });
-        let layout = shared.as_ref().map(|(rects, index)| (rects.as_slice(), index));
-        self.sync_edges_shape_with_layout(layout);
-        self.sync_overlay_shape_with_layout(layout);
     }
 
     pub(super) fn sync_grid_shape(&self) {
@@ -617,110 +596,132 @@ impl NodeGraphState {
     }
 
     pub(super) fn sync_edges_shape(&self) {
-        let shared = (!self.edges.is_empty()).then(|| {
-            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase)
+        if self.edges.is_empty() {
+            self.edges_shape.update(|buf| buf);
+            return;
+        }
+        with_node_graph_scratch(|scratch| {
+            compute_effective_rects_into(&self.nodes, &self.group_layouts, &self.phase, scratch);
+            self.sync_edges_shape_with_scratch(scratch);
         });
-        self.sync_edges_shape_with_layout(
-            shared.as_ref().map(|(rects, index)| (rects.as_slice(), index)),
-        );
     }
 
-    fn sync_edges_shape_with_layout(
-        &self,
-        layout: Option<(&[[f32; 4]], &HashMap<&GraphNodeId, usize>)>,
-    ) {
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_visible_edge_path(
+        &self, edge: &GraphEdge, custom: Option<Path>, slot: Option<EdgeSlot>, from_w: [f32; 2],
+        from_side: PortSide, from_rect: [f32; 4], to_w: [f32; 2], to_side: PortSide,
+        to_rect: [f32; 4], has_markers: bool, edge_pad: f64, vis: [f32; 4],
+    ) -> Option<Option<Path>> {
+        if let Some(custom) = custom {
+            return path_intersects_vis(&custom, has_markers, edge_pad, vis).then_some(Some(custom));
+        }
+        if let Some(slot) = slot {
+            match routed_multigraph_bounds(
+                self.edge_routing, edge, slot, from_w, from_side, from_rect, to_w, to_side, to_rect,
+            ) {
+                MultigraphBounds::Conservative(raw)
+                    if multigraph_bounds_outside_vis(raw, edge_pad, vis) => return None,
+                MultigraphBounds::Conservative(_) | MultigraphBounds::Unknown => {
+                    if let Some(routed) = routed_multigraph_path(
+                        self.edge_routing, edge, slot, from_w, from_side, from_rect,
+                        to_w, to_side, to_rect,
+                    ) {
+                        return path_intersects_vis(&routed, has_markers, edge_pad, vis)
+                            .then_some(Some(routed));
+                    }
+                }
+                MultigraphBounds::Standard => {}
+            }
+        }
+        let [min_x, min_y, max_x, max_y] = edge_extents(edge.style, from_w, from_side, to_w, to_side);
+        padded_box_intersects_vis(
+            f64::from(min_x), f64::from(min_y), f64::from(max_x), f64::from(max_y), edge_pad, vis,
+        )
+        .then_some(None)
+    }
+
+    fn sync_edges_shape_with_scratch(&self, scratch: &mut NodeGraphScratch) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
+        let safe_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
         let vis = self.visible_world_rect(geom.viewport, self.cached_overscan.get());
         let look = self.cached_look.get();
-        let resolved: Vec<ResolvedEdge<'_>> = if let Some((rects, index)) = layout
-            && !self.edges.is_empty()
-        {
-            let slots = self.edge_routing.is_multigraph().then(|| compute_edge_slots(&self.edges));
-            let port_style_for = self.cached_port_style_for.borrow().clone();
-            let port_style_for = port_style_for.as_deref();
-            self.edges
-                .iter()
-                .enumerate()
-                .filter_map(|(i, edge)| {
-                    let &from_idx = index.get(&edge.from.node)?;
-                    let &to_idx = index.get(&edge.to.node)?;
-                    let (from_world, from_side) =
-                        self.port_world_pos_with_rects(index, rects, &edge.from)?;
-                    let (to_world, to_side) =
-                        self.port_world_pos_with_rects(index, rects, &edge.to)?;
-                    let slot = slots.as_ref().map(|s| s[i]);
-                    let custom_path = self.routed_edge_path_with_slot(
-                        edge,
-                        from_world,
-                        from_side,
-                        rects[from_idx],
-                        to_world,
-                        to_side,
-                        rects[to_idx],
-                        slot,
-                    );
-                    let markers = self.resolved_edge_markers(&edge.id);
-                    let from_port_radius = if markers.start().is_some_and(|m| m.inset().is_none()) {
-                        resolved_marker_port_radius(
-                            self,
-                            from_idx,
-                            &edge.from,
-                            port_style_for,
-                            look,
-                        )
-                    } else {
-                        look.port_radius
-                    };
-                    let to_port_radius = if markers.end().is_some_and(|m| m.inset().is_none()) {
-                        resolved_marker_port_radius(self, to_idx, &edge.to, port_style_for, look)
-                    } else {
-                        look.port_radius
-                    };
-                    Some(ResolvedEdge {
-                        edge,
-                        stroke: self.edge_strokes.get(&edge.id),
-                        markers,
-                        from_port_radius,
-                        to_port_radius,
-                        from_world,
-                        from_side,
-                        to_world,
-                        to_side,
-                        custom_path,
-                        selected: self.selected_edges.contains(&edge.id),
-                        hovered: self.hovered_edge.as_ref() == Some(&edge.id),
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let rects = scratch.layout.rects.as_slice();
+        let index = &scratch.index;
+        let edge_scratch = &mut scratch.edge;
+        let is_multigraph = self.edge_routing.is_multigraph();
+        if is_multigraph {
+            resolve_edge_endpoints_into(&self.edges, &self.nodes, index, &mut edge_scratch.endpoints);
+            compute_edge_slots_into(
+                &edge_scratch.endpoints, &mut edge_scratch.slot_keys, &mut edge_scratch.slots,
+            );
+        }
+        edge_scratch.visible_edges.clear();
+        let mut bucket_counts = [0usize; 3];
+        let port_style_for = self.cached_port_style_for.borrow().clone();
+        let port_style_for = port_style_for.as_deref();
+        for (i, edge) in self.edges.iter().enumerate() {
+            let (from_idx, to_idx, slot) = if is_multigraph {
+                let (u, v) = edge_scratch.endpoints[i];
+                if u == EMPTY_SLOT || v == EMPTY_SLOT { continue; }
+                (u, v, Some(edge_scratch.slots[i]))
+            } else {
+                let Some(u) = index.get(&self.nodes, &edge.from.node) else { continue };
+                let Some(v) = index.get(&self.nodes, &edge.to.node) else { continue };
+                (u, v, None)
+            };
+            let Some((from_world, from_side)) = self.port_world_pos_at_idx(rects, from_idx, &edge.from.port) else { continue };
+            let Some((to_world, to_side)) = self.port_world_pos_at_idx(rects, to_idx, &edge.to.port) else { continue };
+            // Evaluate user callbacks in edge order before culling so `edge_router` and
+            // `port_style_for` (which may hold interior-mutable state) match unculled invocation.
+            let custom = self.custom_edge_path(edge, from_world, from_side, to_world, to_side);
+            let markers = self.resolved_edge_markers(&edge.id);
+            let from_port_radius = if markers.start().is_some_and(|m| m.inset().is_none()) {
+                resolved_marker_port_radius(self, from_idx, &edge.from, port_style_for, look)
+            } else { look.port_radius };
+            let to_port_radius = if markers.end().is_some_and(|m| m.inset().is_none()) {
+                resolved_marker_port_radius(self, to_idx, &edge.to, port_style_for, look)
+            } else { look.port_radius };
+            let selected = !self.selected_edges.is_empty() && self.selected_edges.contains(&edge.id);
+            let hovered = self.hovered_edge.as_ref() == Some(&edge.id);
+            let stroke = self.edge_strokes.get(&edge.id);
+            let (width, stroke_color, halo_color) = resolve_edge_paint(edge, stroke, look, scale, selected, hovered);
+            let max_stroke_px = if selected { width + 3.0 } else { width };
+            let edge_pad = compute_edge_pad(max_stroke_px, safe_scale, markers);
+            let Some(custom_path) = self.resolve_visible_edge_path(
+                edge, custom, slot, from_world, from_side, rects[from_idx], to_world, to_side,
+                rects[to_idx], !markers.is_empty(), edge_pad, vis,
+            ) else { continue };
+            let bucket = if selected { 2 } else if hovered { 1 } else { 0 };
+            bucket_counts[usize::from(bucket)] += 1;
+            edge_scratch.visible_edges.push(VisibleEdge {
+                edge_idx: i, style: edge.style, has_stroke: stroke.is_some(), markers,
+                from_port_radius, to_port_radius, from_world, from_side, to_world, to_side,
+                custom_path, width, stroke_color, halo_color, bucket,
+            });
+        }
+        let world_to_screen = |p: [f32; 2]| geom.world_to_screen(scale, pan, p);
         self.edges_shape.update(|buf| {
             build_edges_shape(
-                buf,
-                &resolved,
-                vis,
-                scale,
-                |p| geom.world_to_screen(scale, pan, p),
-                look,
+                buf, &self.edges, &self.edge_strokes, edge_scratch, bucket_counts, safe_scale,
+                &world_to_screen,
             )
         });
+        edge_scratch.visible_edges.clear();
     }
 
     pub(super) fn sync_overlay_shape(&self) {
-        let shared = overlay_needs_rects(&self.phase).then(|| {
-            compute_effective_rects_with_index(&self.nodes, &self.group_layouts, &self.phase)
+        if !overlay_needs_rects(&self.phase) {
+            self.sync_overlay_shape_with_layout(None);
+            return;
+        }
+        with_node_graph_scratch(|scratch| {
+            compute_effective_rects_into(&self.nodes, &self.group_layouts, &self.phase, scratch);
+            self.sync_overlay_shape_with_layout(Some((&scratch.layout.rects, &scratch.index)));
         });
-        self.sync_overlay_shape_with_layout(
-            shared.as_ref().map(|(rects, index)| (rects.as_slice(), index)),
-        );
     }
 
-    fn sync_overlay_shape_with_layout(
-        &self,
-        layout: Option<(&[[f32; 4]], &HashMap<&GraphNodeId, usize>)>,
-    ) {
+    fn sync_overlay_shape_with_layout(&self, layout: Option<(&[[f32; 4]], &NodeIndex)>) {
         let geom = self.camera.geom();
         let (scale, pan) = self.camera.resolved();
         let look = self.cached_look.get();
@@ -730,11 +731,11 @@ impl NodeGraphState {
                 Some((rects, index)),
             ) => {
                 if let Some((from_world, from_side)) =
-                    self.port_world_pos_with_rects(index, rects, from)
+                    self.port_world_pos_with_index(index, rects, from)
                 {
                     if let Some(target_ep) = target
                         && let Some((to_world, to_side)) =
-                            self.port_world_pos_with_rects(index, rects, target_ep)
+                            self.port_world_pos_with_index(index, rects, target_ep)
                     {
                         OverlayPreview::DraftWire {
                             from_world,
@@ -767,7 +768,7 @@ impl NodeGraphState {
                 NodeGraphPhase::DraggingNodes { moved: true, drop_target: Some(gid), .. },
                 Some((rects, index)),
             ) => {
-                if let Some(world_rect) = index.get(gid).and_then(|&idx| rects.get(idx).copied()) {
+                if let Some(world_rect) = index.get(&self.nodes, gid).and_then(|idx| rects.get(idx).copied()) {
                     OverlayPreview::DropTarget { world_rect }
                 } else {
                     OverlayPreview::None

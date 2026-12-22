@@ -112,26 +112,39 @@ fn port_anchor_from_slot(
     }
 }
 
-/// Like [`port_local_anchor`], using an explicit `size` (such as a group's live refitted size).
-pub(crate) fn port_local_anchor_for_size(
+/// Like [`port_local_anchor_for_size`], also returning the port's [`PortSide`] from the single
+/// [`GraphNode::find_port`] lookup.
+pub(crate) fn port_local_anchor_with_side(
     node: &GraphNode,
     size: [f32; 2],
     port_id: &GraphPortId,
-) -> Option<[f32; 2]> {
+) -> Option<([f32; 2], PortSide)> {
     let spec = node.find_port(port_id)?;
     let mut same_side_count = 0usize;
     let mut index_on_side = 0usize;
     if spec.offset.is_none_or(|v| !v.is_finite()) {
         for p in &node.ports {
             if p.side == spec.side && p.offset.is_none_or(|v| !v.is_finite()) {
-                if &p.id == port_id {
+                if p.id == *port_id {
                     index_on_side = same_side_count;
                 }
                 same_side_count += 1;
             }
         }
     }
-    Some(port_anchor_from_slot(spec.side, spec.offset, index_on_side, same_side_count, size))
+    Some((
+        port_anchor_from_slot(spec.side, spec.offset, index_on_side, same_side_count, size),
+        spec.side,
+    ))
+}
+
+/// Like [`port_local_anchor`], using an explicit `size` (such as a group's live refitted size).
+pub(crate) fn port_local_anchor_for_size(
+    node: &GraphNode,
+    size: [f32; 2],
+    port_id: &GraphPortId,
+) -> Option<[f32; 2]> {
+    port_local_anchor_with_side(node, size, port_id).map(|(anchor, _)| anchor)
 }
 
 /// Visits every port in `ports` with its local anchor `[x, y]` for `size`, matching
@@ -296,6 +309,63 @@ pub fn edge_path(
     projected_edge_path(style, from, from_side, to, to_side, |p| p)
 }
 
+/// Replaces `path_buf`'s subpaths with a projected built-in edge curve while preserving its outer
+/// `Vec<Subpath>` capacity across calls.
+pub(super) fn fill_standard_edge_path(
+    path_buf: &mut Path,
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+    project: impl Fn([f32; 2]) -> [f32; 2],
+) {
+    let mut path = std::mem::take(path_buf);
+    path.subpaths.clear();
+    path = match style {
+        EdgeStyle::Bezier => {
+            let (c1, c2) = cubic_bezier_controls(from, from_side, to, to_side);
+            path.move_to(project(from)).cubic_to(project(c1), project(c2), project(to))
+        }
+        EdgeStyle::Straight => path.move_to(project(from)).line_to(project(to)),
+        EdgeStyle::Step => {
+            let (pts, len) = step_edge_points_inline(from, from_side, to, to_side);
+            if let Some((&first, rest)) = pts[..len].split_first() {
+                path = path.move_to(project(first));
+                for &pt in rest {
+                    path = path.line_to(project(pt));
+                }
+            }
+            path
+        }
+    };
+    *path_buf = path;
+}
+
+/// Builds a single owned polyline for a projected built-in edge without cloning points or
+/// allocating a fresh outer `Path.subpaths` vector (reusing `path_buf` for cubic Béziers).
+pub(super) fn build_projected_edge_points(
+    path_buf: &mut Path,
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+    project: impl Fn([f32; 2]) -> [f32; 2],
+) -> Vec<[f32; 2]> {
+    match style {
+        EdgeStyle::Straight => vec![project(from), project(to)],
+        EdgeStyle::Step => {
+            let (raw, len) = step_edge_points_inline(from, from_side, to, to_side);
+            raw[..len].iter().copied().map(project).collect()
+        }
+        EdgeStyle::Bezier => {
+            fill_standard_edge_path(path_buf, style, from, from_side, to, to_side, project);
+            path_buf.subpaths.pop().map_or_else(Vec::new, |sub| sub.points)
+        }
+    }
+}
+
 /// Builds a vector [`Path`] whose control points / vertices are computed in world space and then
 /// mapped through `project` so painted curves match [`distance_to_edge`] at every zoom scale.
 pub(crate) fn projected_edge_path(
@@ -306,26 +376,9 @@ pub(crate) fn projected_edge_path(
     to_side: PortSide,
     project: impl Fn([f32; 2]) -> [f32; 2],
 ) -> Path {
-    match style {
-        EdgeStyle::Bezier => {
-            let (c1, c2) = cubic_bezier_controls(from_world, from_side, to_world, to_side);
-            Path::new()
-                .move_to(project(from_world))
-                .cubic_to(project(c1), project(c2), project(to_world))
-        }
-        EdgeStyle::Straight => Path::new().move_to(project(from_world)).line_to(project(to_world)),
-        EdgeStyle::Step => {
-            let (pts, len) = step_edge_points_inline(from_world, from_side, to_world, to_side);
-            let mut path = Path::new();
-            if let Some((&first, rest)) = pts[..len].split_first() {
-                path = path.move_to(project(first));
-                for &pt in rest {
-                    path = path.line_to(project(pt));
-                }
-            }
-            path
-        }
-    }
+    let mut path = Path::new();
+    fill_standard_edge_path(&mut path, style, from_world, from_side, to_world, to_side, project);
+    path
 }
 
 /// Computes the visual midpoint of an edge in world coordinates (for placing label badges).
@@ -399,6 +452,7 @@ pub fn distance_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
     (px - proj_x).hypot(py - proj_y) as f32
 }
 
+#[cfg(test)]
 /// Extracts flattened `(points, closed)` subpaths from a [`Path`].
 pub(crate) fn extract_path_subpaths(path: &Path) -> Vec<(Vec<[f32; 2]>, bool)> {
     path.subpaths
@@ -483,14 +537,37 @@ pub fn distance_to_edge(
     }
 }
 
-/// Computes a conservative world-space bounding box `[x, y, w, h]` containing an edge curve.
-pub(crate) fn edge_bounds(
+/// Returns exact unpadded `[min_x, min_y, max_x, max_y]` extents across all flattened vertices in
+/// `path` (avoiding `f32` `max - min` rounding in [`Path::bounds`]). Returns `None` when `path`
+/// has zero vertices, and `Some([f32::NAN; 4])` if any vertex coordinate is non-finite so callers
+/// retain the path conservatively.
+pub(super) fn path_extents(path: &Path) -> Option<[f32; 4]> {
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut any = false;
+    for sub in &path.subpaths {
+        for &p in &sub.points {
+            if !p[0].is_finite() || !p[1].is_finite() {
+                return Some([f32::NAN; 4]);
+            }
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+            any = true;
+        }
+    }
+    any.then_some([min_x, min_y, max_x, max_y])
+}
+
+/// Computes unpadded conservative world-space extents `[min_x, min_y, max_x, max_y]` for an edge
+/// curve without subtracting `max - min` (avoiding `f32` overflow on extreme endpoints).
+pub(super) fn edge_extents(
     style: EdgeStyle,
     from: [f32; 2],
     from_side: PortSide,
     to: [f32; 2],
     to_side: PortSide,
-    pad: f32,
 ) -> [f32; 4] {
     let mut min_x = from[0].min(to[0]);
     let mut min_y = from[1].min(to[1]);
@@ -517,6 +594,19 @@ pub(crate) fn edge_bounds(
         }
         EdgeStyle::Straight => {}
     }
+    [min_x, min_y, max_x, max_y]
+}
+
+/// Computes a conservative world-space bounding box `[x, y, w, h]` containing an edge curve.
+pub(crate) fn edge_bounds(
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+    pad: f32,
+) -> [f32; 4] {
+    let [min_x, min_y, max_x, max_y] = edge_extents(style, from, from_side, to, to_side);
     [
         min_x - pad,
         min_y - pad,

@@ -19,6 +19,7 @@ mod markers;
 mod navigation;
 mod ports;
 mod routing;
+mod scratch;
 mod state;
 mod types;
 mod validation;
@@ -126,5 +127,7 @@ mod look_tests;
 mod multigraph_tests;
 #[cfg(test)]
 mod style_tests;
+#[cfg(test)]
+mod sync_fast_tests;
 #[cfg(test)]
 mod tests;
