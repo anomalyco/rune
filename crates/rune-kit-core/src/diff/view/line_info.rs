@@ -58,6 +58,7 @@ impl View {
         let content = || row().key("content").h(l.gap_h()).px(l.adv).items_center();
         let faint = |e: El| e.font(l.separator_text).color(l.faint);
         let count_text = faint(text(count.clone()).key("count"));
+        let mut single_expand = false;
         if hidden > 0 && (st.can_expand(f) || self.bind.has_fetch_text()) {
             let n = hidden.min(EXPAND_STEP);
             let step = |how: Expand, glyph: &'static Icon, label| (how, glyph, self.label(label));
@@ -72,6 +73,7 @@ impl View {
                     step(Expand::Up, &LINE_INFO_DOWN, DiffLabel::ShowMoreLinesAbove(n)),
                 ],
             };
+            single_expand = steps.len() == 1;
             let w = self.gutter_w(st, f) - LINE_INFO_GAP;
             let h = if steps.len() == 2 { (l.gap_h() - LINE_INFO_GAP) / 2.0 } else { l.gap_h() };
             let buttons = steps.into_iter().map(|(how, glyph, label)| {
@@ -93,6 +95,7 @@ impl View {
                 .child(count_text.group_opacity(1.0, 0.0))
                 .child(faint(underlined.key("underlined")).group_opacity(0.0, 1.0).absolute(0.0, 0.0));
             let hover = Anim::INSTANT;
+            let words = if single_expand { words.a11y_hidden() } else { words };
             let words = content().hover_group().hover_motion(hover, hover).cursor(Cursor::Pointer).child(words);
             inner = inner.child(words);
         } else {
@@ -102,6 +105,7 @@ impl View {
         if let Some(w) = self.view_w(st, false) {
             inner = inner.max_w(w).sticky_left(0.0);
         }
-        row().w_full().h(l.gap_h()).fill(l.separator).role("group").label(count).child(inner)
+        let outer = row().w_full().h(l.gap_h()).fill(l.separator).child(inner);
+        if single_expand { outer } else { outer.role("group").label(count) }
     }
 }
