@@ -222,7 +222,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             && active_cache.is_none()
             && !(rounded.is_some() && !visible && self.paint.spatial.has_open())
             && n.vis.cold.get().is_none_or(|vc| {
-                !vc.has_surface() && vc.clip_corners.is_none() && vc.clip_radius.is_none()
+                vc.clip_radius.is_none() && !vc.has_surface() && vc.rare.get().and_then(|r| r.extra.get()).is_none_or(|e| e.clip_corners.is_none())
             })
         {
             let o = (paint_own * self.paint.inh_mod_of(pinh).paint_opacity).clamp(0.0, 1.0);
@@ -269,7 +269,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         if let Some(ac) = active_cache.as_mut() {
             ac.has_screen_units |= has_screen_units;
         }
-        let has_own_shader = n.vis.cold.get().is_some_and(|vc| vc.shader.is_some());
+        let has_own_shader = n.vis.cold.rare_extra_get().is_some_and(|e| e.shader.is_some());
         if wants_cache && self.paint.spatial.has_open() {
             self.spill_active_spatial();
         }
@@ -286,8 +286,10 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         // A negative clip radius rounds with continuous corners (`render::corner_extent`).
         let mask_r = self.clamp_to_scroll_viewport(i, r, pinh.snap_off() || n.vis_flags.no_pixel_snap(), s);
         let (mw, mh) = ((mask_r[2] - mask_r[0]).max(0.0), (mask_r[3] - mask_r[1]).max(0.0));
-        let mut own_round = n.vis.clip_corners.or_else(|| {
-            n.vis.clip_radius.map(|radius| {
+        let vc = n.vis.cold.get();
+        let vre = vc.and_then(|c| c.rare.get()).and_then(|r| r.extra.get());
+        let mut own_round = vre.and_then(|e| e.clip_corners).or_else(|| {
+            vc.and_then(|c| c.clip_radius).map(|radius| {
                 if n.vis.radii() != [0.0; 4] {
                     p.radius.0
                 } else {
@@ -317,11 +319,15 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         // element opens (a fade still blurs the window) and of its shadows, which skip it.
         // Under Reduce Transparency, skip the blur record so the element draws only its fill.
         let pmod = *self.paint.inh_mod_of(pinh);
-        let mut blur_hole = (n.vis.backdrop_blur > 0.0 && self.host.backdrop_blur_allowed()
-            && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
-            && effective_opacity > 0.001 && paint_own * pmod.paint_opacity * n.vis.paint_alpha > 0.001)
-            .then(|| paint_slots::push_backdrop_blur(&mut self.instances, &mut self.paint.backdrop_filters, n.vis.backdrop_blur, n.vis.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
-                (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pmod.paint_opacity * n.vis.paint_alpha).clamp(0.0, 1.0)));
+        let mut blur_hole = vre.filter(|e| {
+            e.backdrop_blur > 0.0 && self.host.backdrop_blur_allowed()
+                && !skip_paint && visible && clip[2] > clip[0] && clip[3] > clip[1]
+                && effective_opacity > 0.001 && paint_own * pmod.paint_opacity * e.paint_alpha > 0.001
+        }).map(|e| paint_slots::push_backdrop_blur(
+            &mut self.instances, &mut self.paint.backdrop_filters, e.backdrop_blur,
+            e.backdrop_color_matrix.as_deref().copied(), ([r[0], r[1], w, h], radii, n.vis_flags.continuous_corners()),
+            (*clip, *fade, *fade_origin), *rounded, sc * s, (paint_own * pmod.paint_opacity * e.paint_alpha).clamp(0.0, 1.0),
+        ));
         let paint_visible_alpha = (paint_own * pmod.paint_opacity) > 0.001;
         if mixed_mask_fade.is_some() || is_flight {
             let frame_stops = if is_flight { self.fade_stops() } else { [0.0; 2] };
@@ -342,11 +348,14 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
                 && let Some(cull) = self.paint.spatial.active_cull_local_rect()
             {
                 let n = self.tree.node(i);
-                if n.above.is_none() && !n.vis_flags.raise() && !n.vis.has_surface()
+                if n.above.is_none() && !n.vis_flags.raise()
                     && n.vis.cold.get().is_none_or(|vc| {
-                        vc.backdrop_blur <= 0.0 && vc.effect.is_none() && vc.alpha_cast == 0
-                            && !vc.clip_in_scroll && vc.cutouts.is_empty()
-                            && vc.mask.is_none() && vc.motion_blur.is_none()
+                        !vc.clip_in_scroll && !vc.has_surface() && vc.rare.get().is_none_or(|vr| {
+                            vr.alpha_cast == 0 && vr.extra.get().is_none_or(|ve| {
+                                ve.backdrop_blur <= 0.0 && ve.effect.is_none() && ve.cutouts.is_empty()
+                                    && ve.mask.is_none() && ve.motion_blur.is_none()
+                            })
+                        })
                     })
                     && !self.motion.has_retreating_shadows(n.id)
                 {
@@ -374,17 +383,17 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         if let Some((mask, _)) = *rounded { *clip = intersect(*clip, mask); }
         let clip_non_empty = clip[2] > clip[0] && clip[3] > clip[1];
         let mut layer_round = None;
-        if !skip_paint && paint_visible_alpha && clip_non_empty && !n.vis.cutouts.is_empty() {
+        if !skip_paint && paint_visible_alpha && clip_non_empty && n.vis.cold.rare_extra_get().is_some_and(|e| !e.cutouts.is_empty()) {
             self.open_cutout_layers_cold(i, r, w, h, sc * s, clip, fade, fade_origin, rounded, &mut layer_round, layers);
         }
         if !skip_paint && paint_visible_alpha && clip_non_empty && w > 0.0 && h > 0.0
-            && self.tree.node(i).vis.cold.get().is_some_and(|vc| vc.mask.is_some())
+            && self.tree.node(i).vis.cold.rare_extra_get().is_some_and(|e| e.mask.is_some())
         {
             self.open_linear_mask_layer_cold(i, [r[0], r[1], w, h], clip, fade, fade_origin, rounded, &mut layer_round, layers);
         }
         if !skip_paint && paint_visible_alpha && clip_non_empty && w > 0.0 && h > 0.0
             && !self.reduced_motion
-            && (self.tree.node(i).vis.cold.get().is_some_and(|vc| vc.motion_blur.is_some())
+            && (self.tree.node(i).vis.cold.rare_extra_get().is_some_and(|e| e.motion_blur.is_some())
                 || self.tree.node(i).cold.get().is_some_and(|c| !c.live.is_empty()))
         {
             self.open_motion_blur_layer_cold(i, [r[0], r[1], w, h], sc * s, clip, fade, fade_origin, rounded, &mut layer_round, layers);
@@ -395,11 +404,10 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
             (false, false)
         };
         let n = self.tree.node(i);
-        let own_blend_mode = n.vis.blend_mode();
-        let (iso_layer_filter, iso_layer_mips) = if turned_layer_idx.is_none() {
-            (n.vis.layer_filter(), n.vis.layer_mips())
-        } else {
-            (crate::render::LayerFilter::Linear, false)
+        let (own_blend_mode, iso_layer_filter, iso_layer_mips) = match n.vis.cold.rare_extra_get() {
+            Some(e) if turned_layer_idx.is_none() => (e.blend_mode, e.layer_filter, e.layer_mips),
+            Some(e) => (e.blend_mode, crate::render::LayerFilter::Linear, false),
+            None => (crate::render::BlendMode::Normal, crate::render::LayerFilter::Linear, false),
         };
         let outer_node_layer = (!skip_paint && paint_visible_alpha && !own_blend_mode.is_normal())
             .then(|| layers.iter().find(|&&(ni, _, _)| ni == i).map(|&(_, idx, _)| idx))
@@ -438,12 +446,13 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let mut effect_emitted = false;
         let n = self.tree.node(i);
         if !own_layer_is_non_opacity
-            && let Some(effect) = n.vis.effect
+            && let Some(ve) = n.vis.cold.rare_extra_get()
+            && let Some(effect) = ve.effect
             && effect.backdrop
             && effect.applies_opacity
         {
             effect_emitted = true;
-            let slot_o = (paint_own * pmod.paint_opacity * n.vis.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
+            let slot_o = (paint_own * pmod.paint_opacity * ve.paint_alpha * hairline_alpha).clamp(0.0, 1.0);
             if !skip_paint && visible && clip_non_empty && effective_opacity > 0.001 && slot_o > 0.001 {
                 self.emit_backdrop_effect_cold(i, effect, mark, [r[0], r[1], w, h], radii, *clip, *fade, *fade_origin, *rounded, s, sc, slot_o, &mut blur_hole);
             }
@@ -486,7 +495,7 @@ impl PaintBuildLayersCoreExt for RuntimeCore {
         let primitive_start = self.instances.len();
         let surface_start = self.surfaces.len();
         // Include native surface geometry, which lives beside the primitive stream.
-        if !skip_paint && self.tree.node(i).vis.has_surface() {
+        if !skip_paint && self.tree.node(i).vis.cold.get().is_some_and(|c| c.has_surface()) {
             if let Some(&(_, at, _)) = layers.first() && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(at); }
             for &(_, at, _) in layers.iter() {
                 let b = &mut self.instances[at].rect;

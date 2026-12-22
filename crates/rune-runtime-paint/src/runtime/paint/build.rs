@@ -87,7 +87,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             // A lifted flight paints outside every ancestor's layer, above the whole window.
             // `El::matched_in_place` keeps the flight in its destination's paint order and layers.
             let is_flight = flying_set.contains(node_id);
-            let flight_in_place = is_flight && self.tree.node(i).vis.flight_in_place && !self.motion.launches().launched(node_id);
+            let flight_in_place = is_flight && self.tree.node(i).vis.cold.rare_extra_get().is_some_and(|e| e.flight_in_place) && !self.motion.launches().launched(node_id);
             let lift = is_flight && !flight_in_place;
             let raised = (self.tree.node(i).vis_flags.raise() || (tree_order && self.paint.is_lifted_anchor(i))) && !lift;
             if lift || raised { cold::close_all_for_lifted_cold(self, &mut layers, &mut active_cache, &mut glyph_count); }
@@ -117,15 +117,14 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             let n = self.tree.node(i);
             if n.material.is_some() { self.paint.has_materials = true; }
-            if n.vis.has_surface() { self.paint.fast.or_insert().had_any_surface = true; }
+            if n.vis.cold.get().is_some_and(|c| c.has_surface()) { self.paint.fast.or_insert().had_any_surface = true; }
             let next = if let Some(ref cur) = slots {
                 cur.peek(&self.tree)
             } else {
                 self.paint.layer_paint_order.get(paint_index).map(|&idx| idx as usize)
             };
             let next_is_child = next.is_some_and(|j| self.tree.node(j).parent() == Some(i));
-            let presented_opt = origin_stack.get(self.scene_ctx(), i, node_id, node_parent, next_is_child);
-            let Some(mut p) = presented_opt else { continue };
+            let Some((mut p, implicit_pose)) = origin_stack.get_for_build(self.scene_ctx(), i, node_id, node_parent, next_is_child) else { continue };
             let raw_blur = p.blur; if !blur_allowed { p.blur = 0.0; }
             let snap_disabled = pinh.snap_off() || n.vis_flags.no_pixel_snap();
             let masked_exact = if has_snapshot || snap_disabled { cold::apply_masked_or_exact_pose_cold(self, i, node_id, (has_snapshot, snap_disabled), &mut p) } else { None };
@@ -181,7 +180,10 @@ impl PaintBuildCoreExt for RuntimeCore {
             };
             let pmod = *self.paint.inh_mod_of(&pinh);
             let n = self.tree.node(i);
-            let mark = if n.vis.mark != 0 { n.vis.mark } else { pmod.mark };
+            let vc = n.vis.cold.get();
+            let vr = vc.and_then(|c| c.rare.get());
+            let vre = vr.and_then(|r| r.extra.get());
+            let mark = match vre.map_or(0, |e| e.mark) { 0 => pmod.mark, m => m };
             let mut own = p.opacity;
             // An actively running presence entrance (not delayed or frozen) takes hits at its
             // pre-entrance opacity from frame 0, while visual paint still fades from 0.
@@ -199,7 +201,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             } else {
                 pmod.group
             };
-            let (pressed, press_to) = match n.vis.cold.get().and_then(|c| c.press_color) {
+            let (pressed, press_to) = match vre.and_then(|e| e.press_color) {
                 Some(c) => (self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
                 None => (pcold_in.pressed, pcold_in.press_to),
             };
@@ -229,7 +231,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let additive_parent = self.tree.has_dissolve && n.parent().is_some_and(|p| self.paint.dissolve_scratch[p]);
             // `El::layer_opacity` fades paint only; hit testing and `ElementInfo::opacity` keep
             // `own` (`ElementInfo::layer_opacity` reports the composed static fade separately).
-            let paint_own = own * n.vis.layer_opacity;
+            let paint_own = own * vr.map_or(1.0, |r| r.layer_opacity);
             let size_frac = pose::size_frac(&self.scene, n);
             let row_h = self.paint.row_h_at(i);
             let shape_size = [
@@ -320,7 +322,8 @@ impl PaintBuildCoreExt for RuntimeCore {
             if press_target != [0.0; 2] {
                 pinh.set_snap_shifted(true);
             }
-            let pivot = match n.vis.origin {
+            let vis_origin = vr.and_then(|r| r.origin);
+            let pivot = match vis_origin {
                 Some([ox, oy]) => [p.rect.x + ox * p.rect.w, p.rect.y + oy * p.rect.h],
                 None => [p.anchor.x, p.anchor.y],
             };
@@ -333,13 +336,13 @@ impl PaintBuildCoreExt for RuntimeCore {
             let blur = in_blur + p.blur * sc;
             // An effect slot's, text stroke/shadow/line-fill's or outer box-shadow's bleed can reach into view.
             let text_bleed = n.text_spec().map_or(0.0, TextSpec::paint_bleed_pt);
-            let shadow_margin = self.shadow_bleed_px(n.id, &n.vis.shadows, 1.5, false, sc * s);
-            let mb_margin = if !self.reduced_motion && (n.vis.cold.get().is_some() || n.cold.get().is_some()) {
+            let shadow_margin = self.shadow_bleed_px(n.id, vr.map_or(&[][..], |r| &r.shadows[..]), 1.5, false, sc * s);
+            let mb_margin = if !self.reduced_motion && (vc.is_some() || n.cold.get().is_some()) {
                 motion_cold::motion_blur_margin_cold(n, sc, s)
             } else {
                 0.0
             };
-            let filter_margin = blur * s * 3.0 + shadow_margin + mb_margin + (n.vis.effect.map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
+            let filter_margin = blur * s * 3.0 + shadow_margin + mb_margin + (vre.and_then(|e| e.effect).map_or(0.0, |e| e.bleed) + text_bleed) * sc * s;
 
             let mut raw_edges = p.rect.edges();
             raw_edges[0] += pinh.dx;
@@ -353,7 +356,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 pose::update_sticky_frame(&mut self.scroll.sticky_frame, i, n, self.tree.geom(&self.commit.layout).inset(n), raw_edges);
             }
             let base_edges = raw_edges;
-            raw_edges = pose::apply_size_frac(raw_edges, n.vis.origin, size_frac);
+            raw_edges = pose::apply_size_frac(raw_edges, vis_origin, size_frac);
             // `build()` runs after `Scene` presentation refreshes `Presented.phase` from
             // `presence_public(i)` (resting nodes report `Phase::Present` and `active_presence_blur == 0`).
             if cohort_ok && matches!(p.phase, rune_motion::Phase::Entering | rune_motion::Phase::Exiting { .. }) {
@@ -399,10 +402,21 @@ impl PaintBuildCoreExt for RuntimeCore {
                     && r_exact[3].max(r_exact[1]) >= clip[1].max(snap_vp[1]) - m && r_exact[1] <= clip[3].min(snap_vp[3]) + m
             });
             let unscaled = (sc - 1.0).abs() <= 1e-5 && anchor == anchor_to;
-            let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
+            let animating = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0
+                && implicit_pose.is_none_or(|ip| ip.anc_moving);
             let opens_snap_layer = !screen_cancel && ((own_sc - 1.0).abs() > 1e-5 || (n.above.is_some() && !unscaled));
-            let steps = pinh.snap_steps() || n.vis.cold.get().is_some_and(|c| c.motion_snaps);
-            let rest = if snaps && animating && !steps { cold::resolve_animating_rest_cold(self, n.id, s, &pinh, pcold_buf.as_ref()) } else { None };
+            let steps = pinh.snap_steps() || vre.is_some_and(|e| e.motion_snaps);
+            let rest = if snaps && animating && !steps {
+                match implicit_pose {
+                    Some(ip) => {
+                        let in_scroll = pcold_buf.as_ref().unwrap_or_else(|| self.paint.inh_cold_of(&pinh)).in_scroll;
+                        pose::implicit_animating_rest_cold(ip, self.scene.presented_snap(), in_scroll, s)
+                    }
+                    None => cold::resolve_animating_rest_cold(self, n.id, s, &pinh, pcold_buf.as_ref()),
+                }
+            } else {
+                None
+            };
             let press_gliding = snaps && !steps && press_off_by != [0.0; 2];
             let frac_rest_edges = if snaps && !steps { pose::frac_rest_edges(&self.scene, n, base_edges, raw_edges, size_frac) } else { None };
             let pos_gliding = snaps && (rest.is_some() || press_gliding || frac_rest_edges.is_some());
@@ -432,14 +446,14 @@ impl PaintBuildCoreExt for RuntimeCore {
             let mut own_offset_snapped = false;
             let mut self_contained = false;
             if can_snap && !is_flight
-                && n.vis.cold.get().and_then(|c| c.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
+                && vre.and_then(|e| e.paint_contain) == Some(crate::el::PaintContain::SelfOrigin)
                 && cold::try_self_origin_contain_cold(self, i, (s, animating, steps, pc_snap_layer, pc_anchor_eq), (rest, raw_edges, press_off_by), &mut pinh, &mut pcold_buf, &mut self_origin_state)
             {
                 (off_d_rest, off_d_now, off_travel, parent_off_shift, parent_off_travel) = ([0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2], [0.0; 2]);
                 (own_offset_snapped, self_contained) = (true, true);
             }
             let cur_pinh_scale = self.paint.inh_mod_of(&pinh).scale;
-            let no_off_snap = n.vis.cold.get().is_some_and(|c| c.no_offset_snap)
+            let no_off_snap = vr.is_some_and(|r| r.no_offset_snap)
                 && can_snap && !is_flight && unscaled && pc_snap_layer == 0 && (cur_pinh_scale - 1.0).abs() <= 1e-5 && pc_anchor_eq;
             let marquee_snap = n.looping.is_some() && paint_state::PaintState::marquee_snaps(&self.tree, &self.motion, self.reduced_motion, i);
             if !self_contained && !no_off_snap && can_snap && !is_flight
@@ -466,9 +480,14 @@ impl PaintBuildCoreExt for RuntimeCore {
             let eff_shift = pixel_snap::rigid_shift_px(rigid, pcold_snap.rigid_corr, pcold_snap.rigid_gliding);
             let exact_snap = !snap_disabled && (off_d_rest != [0.0; 2] || pcold_snap.in_scroll);
             let sz = { let (nw, nh) = self.tree.geom(&self.commit.layout).size(n); [nw * size_frac[0].unwrap_or(1.0), nh * size_frac[1].unwrap_or(1.0)] };
-            let sp = scroll_pose::resolve_scroll_pose_y(
-                self.scene_ctx(), n.id, masked_exact, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
-                n.vis.origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
+            let exact_hint = match (masked_exact, implicit_pose) {
+                (Some(r), _) => Some((r, f64::from(r.y), None)),
+                (None, Some(ip)) => Some((MRect::new(ip.origin[0] as f32, ip.origin[1] as f32, ip.size[0], ip.size[1]), ip.origin[1], Some(0.5))),
+                (None, None) => None,
+            };
+            let sp = scroll_pose::resolve_scroll_pose_y_hint(
+                self.scene_ctx(), n.id, exact_hint, r_exact, raw_edges.map(snap_px), [pinh.dx, pinh.dy], row_h,
+                vis_origin, size_frac, sz, off_d_rest, &pinh, cur_pinh_scale, pcold_snap, rigid[1],
                 self.paint.pixel_snap.or_init().layer_rigid_y(pcold_snap.snap_layer), if screen_box { sc } else { own_sc }, sc, unscaled, snap_disabled, is_flight, s,
             );
             let mut r_paint_exact = sp.r_paint_exact;
@@ -496,12 +515,8 @@ impl PaintBuildCoreExt for RuntimeCore {
                     && n.input.is_none()
                     && n.scroll.is_none()
                     && !n.scroll_axes.x()
-                    && n.vis.cold.get().is_none_or(|c| {
-                        c.clip.is_none()
-                            && c.clip_radius.is_none()
-                            && c.clip_corners.is_none()
-                            && c.growth_card.is_none()
-                    })
+                    && vc.is_none_or(|c| c.clip.is_none() && c.clip_radius.is_none())
+                    && vre.is_none_or(|e| e.clip_corners.is_none() && e.growth_card.is_none())
                     && self.paint.row_mask_at(i) < 0.0
                     && !(pixel_snap::frames(&n.vis)
                         && tree_has_any_child(&self.tree, &self.scene, i, None))
@@ -533,7 +548,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             {
                 r[3] = b;
             }
-            let (hairline_alpha, covers_growth_edge, unclamped_r3) = if n.vis.cold.get().is_some() {
+            let (hairline_alpha, covers_growth_edge, unclamped_r3) = if vc.is_some() {
                 motion_cold::apply_hairline_and_growth_card_cold(n, r_paint_exact, pc_growth_bottom, sc, s, &mut r, &mut r_exact)
             } else {
                 (1.0, false, r[3])
@@ -631,10 +646,10 @@ impl PaintBuildCoreExt for RuntimeCore {
             debug_assert!(!pinh.anchor_hidden(), "anchored overlay {:?} reached paint without a resolved anchor", n.path);
             // Unpulled out of sight, a video still counts, so a scroll across a clip edge doesn't commit.
             #[cfg(feature = "media")]
-            if !painted && let Some((surface, _)) = &n.vis.surface { video_signature = cold::fold_unpulled_video_cold(video_signature, surface); }
+            if !painted && let Some((surface, _)) = n.vis.cold.rare_extra_get().and_then(|e| e.surface.as_ref()) { video_signature = cold::fold_unpulled_video_cold(video_signature, surface); }
             self.paint.node_animated_icon = false;
             self.paint.node_image = paint_keep::NodeImage::None;
-            let un_snapped_offset = n.vis.offset != [0.0; 2] && !own_offset_snapped && !no_off_snap;
+            let un_snapped_offset = n.vis.cold.rare_get().is_some_and(|r| r.offset != [0.0; 2]) && !own_offset_snapped && !no_off_snap;
             let shape_origin = if off_d_rest == [0.0; 2] {
                 [rect_pt[0], rect_pt[1]]
             } else {
