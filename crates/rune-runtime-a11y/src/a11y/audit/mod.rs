@@ -546,12 +546,13 @@ fn visible_runtime_text(view: SemanticView<'_>, i: usize) -> Option<String> {
             }
         }
     } else {
-        let n_nodes = view.nodes().len();
+        let slot_cap = view.slot_cap();
         let mut j = i + 1;
         let mut inside = vec![i];
         let mut skip: Option<usize> = None;
-        while j < n_nodes {
-            let Some(p) = view.node(j).parent() else { break };
+        while j < slot_cap {
+            let Some(nj) = view.get_node(j) else { j += 1; continue; };
+            let Some(p) = nj.parent() else { break };
             while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
             if inside.is_empty() { break; }
             inside.push(j);

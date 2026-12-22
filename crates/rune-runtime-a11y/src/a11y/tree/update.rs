@@ -187,11 +187,10 @@ pub fn prepare_batch_with_bufs(
     let paced_geom = {
         let view = host.view();
         let paced = view.a11y().and_then(|t| t.pending_paced_geom.take());
-        let nodes = view.nodes();
         if view.a11y().is_none()
             || view_changed(view)
-            || view.drawn().len() != nodes.len()
-            || nodes.is_empty()
+            || view.drawn().len() != view.slot_cap()
+            || view.is_empty()
         {
             return None;
         }

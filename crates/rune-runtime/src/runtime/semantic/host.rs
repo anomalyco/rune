@@ -4,7 +4,7 @@ use super::{A11yAct, A11yTreeSlot, QueuedActionFence, SemanticHost, SemanticRevi
 use crate::a11y::Announcement;
 use crate::edit::{EditOutcome, TextEdit};
 use crate::el::{PointerEvent, Tx};
-use crate::runtime::{AppDriver, Node};
+use crate::runtime::AppDriver;
 
 impl<'a> SemanticHost<'a> {
     #[inline(always)]
@@ -44,31 +44,6 @@ impl<'a> SemanticHost<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn next_semantic_revision(&mut self) -> SemanticRevision {
         self.core.host.next_a11y_revision()
-    }
-
-    /// Split-borrows immutable node/paint/reuse slices alongside `&mut dyn A11yTreeSlot` for stamp
-    /// computation without `mem::take` or allocation.
-    #[inline]
-    #[doc(hidden)] pub fn with_stamp_slot_slices<R>(
-        &mut self,
-        f: impl FnOnce(
-            &[Node],
-            &[[f32; 4]],
-            &[f32],
-            &crate::runtime::memo_reuse::A11yReusedTracker,
-            u64,
-            &mut dyn A11yTreeSlot,
-        ) -> R,
-    ) -> Option<R> {
-        let tree = self.core.host.a11y_slot_mut()?;
-        Some(f(
-            &self.core.tree.nodes,
-            &self.core.paint.drawn,
-            &self.core.paint.drawn_scale,
-            &self.core.commit.a11y_reused,
-            self.core.tree.nodes_gen(),
-            tree,
-        ))
     }
 
     #[inline(always)]

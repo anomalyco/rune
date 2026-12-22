@@ -32,7 +32,9 @@ fn find_in_scope(view: SemanticView<'_>, scope: usize, mut pred: impl FnMut(usiz
         }
         None
     } else {
-        (scope + 1..view.nodes().len())
+        view.walk_nodes()
+            .map(|(j, _)| j)
+            .skip_while(|&j| j <= scope)
             .take_while(|&j| view.contains_descendant(scope, j))
             .find(|&j| pred(j))
     }
@@ -41,7 +43,10 @@ fn find_in_scope(view: SemanticView<'_>, scope: usize, mut pred: impl FnMut(usiz
 /// Whether node `j` or any of its ancestors is absent from the live scene (for example after a
 /// direct `Scene::unmount` before `prune_exited` compacts `nodes`).
 fn subtree_unmounted(view: SemanticView<'_>, mut j: usize) -> bool {
-    for _ in 0..view.nodes().len() {
+    let limit = view.live_len();
+    let mut steps = 0usize;
+    while steps < limit {
+        steps += 1;
         let Some(node) = view.get_node(j) else { return false };
         if !view.scene_contains(node.id) { return true; }
         let Some(parent) = node.parent() else { return false };
@@ -101,12 +106,15 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 #[doc(hidden)] pub fn modal_mask(view: SemanticView<'_>) -> Option<A11yModalMask> {
     let mut queue = view.active_modals();
     if queue.is_empty() { return None; }
-    let n_nodes = view.nodes().len();
-    let mut included = (0..n_nodes).map(|i| view.modal_member(i)).collect::<Vec<_>>();
-    let mut outer_modal = vec![false; n_nodes];
+    let slot_cap = view.slot_cap();
+    let mut included = vec![false; slot_cap];
+    for (i, _) in view.walk_nodes() {
+        included[i] = view.modal_member(i);
+    }
+    let mut outer_modal = vec![false; slot_cap];
     queue.retain(|&i| is_anchored_popup_modal(view, i));
     if !queue.is_empty() {
-        let mut followed = vec![false; n_nodes];
+        let mut followed = vec![false; slot_cap];
         let mut steps = 0usize;
         while let Some(overlay) = queue.pop() {
             if followed[overlay] || steps >= crate::runtime::anchor::MAX_ANCHOR_CHAIN { continue; }
@@ -123,9 +131,15 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
                     }
                     included[j] = true;
                 }
-            } else {
-                let end = view.subtree_end(anchor);
-                included[anchor..end].fill(true);
+            } else if anchor < slot_cap {
+                included[anchor] = true;
+                let mut j = anchor + 1;
+                while j < slot_cap {
+                    if !view.is_alive(j) { j += 1; continue; }
+                    if !view.contains_descendant(anchor, j) { break; }
+                    included[j] = true;
+                    j += 1;
+                }
             }
             let mut p = view.node(anchor).parent();
             while let Some(a) = p {
@@ -142,7 +156,7 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
             }
         }
     }
-    let mut ancestor = vec![false; n_nodes];
+    let mut ancestor = vec![false; slot_cap];
     for (i, &inc) in included.iter().enumerate() {
         if !inc { continue; }
         let mut p = view.node(i).parent();
@@ -300,12 +314,13 @@ fn repeats_name(name: Option<&str>, text: &str) -> bool {
             if out.len() >= NAME_MAX { break; }
         }
     } else {
-        let n_nodes = view.nodes().len();
+        let slot_cap = view.slot_cap();
         let mut j = i + 1;
         let mut skip: Option<usize> = None;
         let mut inside = vec![i];
-        while j < n_nodes {
-            let Some(p) = view.node(j).parent() else { break };
+        while j < slot_cap {
+            let Some(nj) = view.get_node(j) else { j += 1; continue; };
+            let Some(p) = nj.parent() else { break };
             while inside.last().is_some_and(|&a| a != p) { inside.pop(); }
             if inside.is_empty() { break; }
             inside.push(j);

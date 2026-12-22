@@ -423,7 +423,7 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
         view.allowed(i),
         modal_mask.is_some() && view.is_scoped_modal(i),
         n.text_cut(view.geom(), view.scale()),
-        view.geom().target(view.nodes(), i) == [0.0; 4],
+        { let g = view.geom(); g.target_of(n, g.origin(i)) == [0.0; 4] },
         n.hidden(),
         is_tf,
     ])

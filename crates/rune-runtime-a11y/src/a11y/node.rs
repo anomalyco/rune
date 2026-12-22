@@ -478,7 +478,7 @@ fn role_with_text(
 /// own text or label, and its descendants', folded bottom-up. Zero for nodes whose role
 /// doesn't read it.
 #[doc(hidden)] pub fn content_prints(view: SemanticView<'_>) -> Vec<u64> {
-    let mut sub = vec![0u64; view.nodes().len()];
+    let mut sub = vec![0u64; view.slot_cap()];
     super::for_each_rev_preorder_all(view, |j| {
         let n = view.node(j);
         sub[j] = mix(sub[j], tree::own_content_print(n));

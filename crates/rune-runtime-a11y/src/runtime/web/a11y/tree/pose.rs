@@ -101,7 +101,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     fn root_mirror_pose(&self, is_page: bool) -> MirrorPose {
         let extra = [0.0, if is_page { 0.0 } else { f64::from(self.fit_anchor_offset()) }];
         let force_drawn = !self.tree.built
-            || self.paint.drawn.len() != self.tree.live_len()
+            || self.paint.drawn.len() != self.tree.slot_cap()
             || !self.paint.turn_scratch.is_empty()
             || !self.motion.flying.is_empty()
             || !self.paint.self_origin_delta.is_empty();
@@ -167,7 +167,7 @@ impl WebA11yTreePoseCoreExt for RuntimeCore {
     /// and suppressed unresolved-anchor `[0.0; 4]` boxes and avoiding an `f32` `[x + w, y + h]`
     /// edge round-trip) plus any active retained-layer presentation offset.
     fn mirror_rect_drawn(&self, i: usize, shift: [f64; 2], zoom: f32) -> [f32; 4] {
-        let r = if self.tree.built && self.paint.drawn.len() == self.tree.live_len() {
+        let r = if self.tree.built && self.paint.drawn.len() == self.tree.slot_cap() {
             self.offset_xywh_for_presented(i, self.paint.drawn[i])
         } else {
             self.target_rect_in_window(i)

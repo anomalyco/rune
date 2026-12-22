@@ -9,8 +9,8 @@ use rune_a11y::NodeId as AkId;
 use rune_motion::NodeId;
 
 use super::super::key_index::NodeIx;
-use super::walk::own_content_print;
 use super::{Walk, WalkView, mix};
+use crate::dirty::A11yDirtyTracker;
 use crate::runtime::semantic::SemanticView;
 use crate::runtime::{HashMap, Node};
 
@@ -123,6 +123,7 @@ pub use crate::runtime::semantic::hooks::A11yWalkStats;
     child_inh: Vec<InhState>,
     kid_prints: Vec<u64>,
     slot_is_new: Vec<bool>,
+    dirty: A11yDirtyTracker,
     spoken: SpokenCache,
 }
 
@@ -160,7 +161,7 @@ impl WalkCache {
         stamp: &super::Stamp,
     ) -> bool {
         !self.prev.nodes.is_empty()
-            && self.prev.nodes.len() == view.nodes().len()
+            && self.prev.nodes.len() == view.live_len()
             && self.prev_commits == stamp.commits
             && self.prev_nodes_gen == stamp.nodes_gen
             && self.prev_presence_gen == stamp.presence_gen
@@ -184,7 +185,8 @@ impl WalkCache {
         i: usize,
         id: NodeId,
     ) -> Option<(usize, super::Slot, rune_a11y::Role, u64)> {
-        let rec = *self.prev.nodes.get(i)?;
+        let d = self.prev.dfs_map().dfs_of(i)?;
+        let rec = *self.prev.nodes.get(d)?;
         const BLOCK: u16 = F_HAS_RELATION
             | F_HAD_TAIL_CHILD
             | F_VIRTUAL_LIST
@@ -194,7 +196,7 @@ impl WalkCache {
         if rec.id != id
             || (rec.flags & F_EMITTED) == 0
             || (rec.flags & BLOCK) != 0
-            || rec.end as usize != i + 1
+            || rec.end as usize != d + 1
             || rec.slots.1 != rec.slots.0.checked_add(1)?
         {
             return None;
@@ -290,16 +292,19 @@ impl WalkCache {
         i: usize,
         outcome: &A11yWalkOutcome,
     ) -> bool {
-        let Some(&o) = self.old.get(i).filter(|&&o| o != NONE) else {
+        let Some(d) = self.prev.dfs_map().dfs_of(i) else {
+            return false;
+        };
+        let Some(&o) = self.old.get(d).filter(|&&o| o != NONE) else {
             return false;
         };
         if outcome.modal_changed
-            || !self.own_clean.get(i).copied().unwrap_or(false)
-            || !self.content_clean.get(i).copied().unwrap_or(false)
+            || !self.own_clean.get(d).copied().unwrap_or(false)
+            || !self.content_clean.get(d).copied().unwrap_or(false)
         {
             return false;
         }
-        let Some(cur_r) = self.prev.nodes.get(i) else {
+        let Some(cur_r) = self.prev.nodes.get(d) else {
             return false;
         };
         let Some(prev_r) = self.next.nodes.get(o as usize) else {
@@ -346,7 +351,8 @@ impl WalkCache {
             return None;
         }
         let oi = sp.old_start as usize + (idx - sp.new_start as usize);
-        let r = self.prev.nodes.get(oi)?;
+        let od = self.prev.dfs_map().dfs_of(oi)?;
+        let r = self.prev.nodes.get(od)?;
         (r.id == n.id && r.epoch == n.epoch()).then_some(r.own_content)
     }
 
@@ -392,6 +398,7 @@ impl WalkCache {
             + vec_bytes(&self.prev_drawn)
             + vec_bytes(&self.prev_drawn_scale)
             + vec_bytes(&self.skipped_ranges_scratch)
+            + self.dirty.heap_bytes()
             + self.spoken.heap_bytes()
     }
 
@@ -462,6 +469,7 @@ impl WalkCache {
         clear_cap(&mut self.kid_prints, max_s_cap);
         clear_cap(&mut self.slot_is_new, max_s_cap);
         clear_cap(&mut self.skipped_ranges_scratch, 32);
+        self.dirty.clear_and_cap(max_n_cap);
         self.by_id.clear();
         if self.by_id.capacity() > crate::runtime::hash_usable_cap(max_n_cap) {
             self.by_id.shrink_to(max_n_cap);
@@ -573,7 +581,11 @@ impl WalkCache {
             self.next.sticky.len() as u32,
             self.next.modal_live.len() as u32,
         );
-        let same_elem = i == o;
+        let same_dfs = i == o;
+        let (prev_s2d, next_d2s) = (&self.prev.slot_to_dfs, &self.next.dfs_to_slot);
+        let same_elem = (same_dfs && self.prev.identity_dfs && self.next.identity_dfs)
+            || (next_d2s[i..i + len] == self.prev.dfs_to_slot[o..o + len]);
+        let remap_elem = |oe: usize| next_d2s[i + (prev_s2d[oe] as usize - o)] as usize;
         let same_slots = old_ss == new_ss && outer == cur_slot;
         let slot_slice = &self.prev.slots[r.slots.range()];
         if same_elem && same_slots && zero_shift {
@@ -583,7 +595,7 @@ impl WalkCache {
         } else {
             for s in slot_slice {
                 let mut copied = *s;
-                copied.element = copied.element.map(|oe| i + (oe - o));
+                copied.element = copied.element.map(remap_elem);
                 copied.walk.slot = remap_slot(copied.walk.slot, outer, old_ss, new_ss, cur_slot);
                 copied.walk.shift = [
                     copied.walk.shift[0] + shift_delta[0],
@@ -642,7 +654,7 @@ impl WalkCache {
                     clip.x1 -= shift_delta[0];
                     clip.y1 -= shift_delta[1];
                 }
-                self.next.scrollers.push((i + (old_elem - o), copied_w));
+                self.next.scrollers.push((remap_elem(old_elem), copied_w));
             }
         }
         let sticky_slice = &self.prev.sticky[r.sticky.range()];
@@ -650,14 +662,14 @@ impl WalkCache {
             self.next.sticky.extend_from_slice(sticky_slice);
         } else {
             for &(old_elem, origin) in sticky_slice {
-                self.next.sticky.push((i + (old_elem - o), origin));
+                self.next.sticky.push((remap_elem(old_elem), origin));
             }
         }
         self.next
             .modal_live
             .extend_from_slice(&self.prev.modal_live[r.modal_live.range()]);
         let new_ss_u32 = new_ss as u32;
-        if same_elem
+        if same_dfs
             && same_slots
             && zero_shift
             && r.kids.0 == new_ks
@@ -690,105 +702,4 @@ impl WalkCache {
         r
     }
 
-    fn compute_content_prints(
-        &mut self,
-        view: SemanticView<'_>,
-        has_non_contiguous: bool,
-        #[cfg(any(test, feature = "test-helpers"))] stats: &mut A11yWalkStats,
-    ) {
-        let n = view.nodes().len();
-        self.content.resize(n, 0);
-        self.own_content.resize(n, 0);
-        let (own_clean, old, prev_nodes) = (&self.own_clean, &self.old, &self.prev.nodes);
-        if has_non_contiguous {
-            // Non-contiguous exiting tail nodes fold into earlier present parents: run the exact
-            // reverse walk while still reusing cached `own_content` for every clean node.
-            let (content, own_content) = (&mut self.content, &mut self.own_content);
-            content.fill(0);
-            crate::a11y::for_each_rev_preorder_all(view, |j| {
-                let own = resolve_own_content(view, own_clean, old, prev_nodes, j, #[cfg(any(test, feature = "test-helpers"))] stats);
-                own_content[j] = own;
-                content[j] = mix(content[j], own);
-                if let Some(p) = view.node(j).parent() { content[p] = mix(content[p], content[j]); }
-            });
-            return;
-        }
-        self.content_stack.clear();
-        if view.topo_is_synced() {
-            let primary = view.root_slot();
-            let roots = primary.into_iter().chain(
-                view.exiting_slots().filter(|&e| primary != Some(e) && view.node(e).parent().is_none()),
-            );
-            for root in roots {
-                if self.content_clean[root] { continue; }
-                self.content_stack.push((root, false));
-                while let Some((u, ready)) = self.content_stack.pop() {
-                    if !ready {
-                        self.content_stack.push((u, true));
-                        for c in view.children(u) {
-                            if !self.content_clean[c] { self.content_stack.push((c, false)); }
-                        }
-                        continue;
-                    }
-                    let mut acc = 0u64;
-                    for c in view.children_rev(u) {
-                        let sub = if self.content_clean[c] { prev_nodes[old[c] as usize].sub_content } else { self.content[c] };
-                        acc = mix(acc, sub);
-                    }
-                    let own = resolve_own_content(view, own_clean, old, prev_nodes, u, #[cfg(any(test, feature = "test-helpers"))] stats);
-                    self.own_content[u] = own;
-                    self.content[u] = mix(acc, own);
-                }
-            }
-            return;
-        }
-        let mut root = 0usize;
-        while root < n {
-            if !self.content_clean[root] {
-                self.content_stack.push((root, false));
-                while let Some((u, ready)) = self.content_stack.pop() {
-                    let u_end = self.end[u] as usize;
-                    if !ready {
-                        self.content_stack.push((u, true));
-                        let mut c = u + 1;
-                        while c < u_end {
-                            if !self.content_clean[c] { self.content_stack.push((c, false)); }
-                            c = self.end[c] as usize;
-                        }
-                        continue;
-                    }
-                    self.kids_tmp.clear();
-                    let mut c = u + 1;
-                    while c < u_end { self.kids_tmp.push(c); c = self.end[c] as usize; }
-                    let mut acc = 0u64;
-                    for &c in self.kids_tmp.iter().rev() {
-                        let sub = if self.content_clean[c] { prev_nodes[old[c] as usize].sub_content } else { self.content[c] };
-                        acc = mix(acc, sub);
-                    }
-                    let own = resolve_own_content(view, own_clean, old, prev_nodes, u, #[cfg(any(test, feature = "test-helpers"))] stats);
-                    self.own_content[u] = own;
-                    self.content[u] = mix(acc, own);
-                }
-            }
-            root = self.end[root] as usize;
-        }
-    }
-}
-
-#[inline]
-fn resolve_own_content(
-    view: SemanticView<'_>,
-    own_clean: &[bool],
-    old: &[u32],
-    prev_nodes: &[CachedNode],
-    idx: usize,
-    #[cfg(any(test, feature = "test-helpers"))] stats: &mut A11yWalkStats,
-) -> u64 {
-    if own_clean[idx] {
-        prev_nodes[old[idx] as usize].own_content
-    } else {
-        #[cfg(any(test, feature = "test-helpers"))]
-        { stats.content_hashed += 1; }
-        own_content_print(view.node(idx))
-    }
 }

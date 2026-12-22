@@ -150,9 +150,9 @@ rune_core::tls::thread_local! {
 /// active motion or background poll bursts.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn urgent_a11y_props_hash(view: SemanticView<'_>) -> u64 {
-    let (present_len, mut h, mut range_h) = (view.present_len(), 0u64, 0u64);
+    let (mut h, mut range_h) = (0u64, 0u64);
     crate::a11y::for_each_preorder_all(view, |idx| {
-        fold_urgent_a11y_prop(view, present_len, idx, view.node(idx), &mut h, &mut range_h, &mut |j| {
+        fold_urgent_a11y_prop(view, idx, view.node(idx), &mut h, &mut range_h, &mut |j| {
             super::own_content_print(view.node(j))
         });
     });
@@ -177,13 +177,13 @@ rune_core::tls::thread_local! {
 /// `dirty_state_for_turn` and `stamp::compute` never scan or hash the tree twice on the same turn.
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub fn urgent_and_semantic_hashes(view: SemanticView<'_>) -> (u64, u64) {
-    let (nodes, range_delta) = (view.nodes(), view.live_range_hash_delta());
+    let range_delta = view.live_range_hash_delta();
     let key = UrgentPropsKey {
         commits: view.commits(),
         nodes_gen: view.nodes_gen(),
         live_paint_texts: view.live_paint_text_gen(),
-        len: nodes.len(),
-        at: nodes.as_ptr() as usize,
+        len: view.live_len(),
+        at: view.storage_ptr(),
     };
     if let Some(tree) = view.a11y() {
         if let Some((cached_key, u, r, rd, s)) = tree.urgent_cache.get()
@@ -197,14 +197,14 @@ rune_core::tls::thread_local! {
             tree.urgent_cache.set(Some((key, sk.urgent_props, sk.urgent_range, sk.urgent_range_delta, sk.semantic_content)));
             return (resolve_urgent(sk.urgent_props, sk.urgent_range, sk.urgent_range_delta, range_delta), sk.semantic_content);
         }
-        let (reused, present_len) = (view.a11y_reused_spans(tree.prev_walk_nodes_gen()), view.present_len());
+        let reused = view.a11y_reused_spans(tree.prev_walk_nodes_gen());
         let (mut span_idx, mut urgent_h, mut range_h, mut semantic_h) = (0usize, 0u64, 0u64, 0u64);
         crate::a11y::for_each_preorder_all(view, |idx| {
             let n = view.node(idx);
             let own = tree.cache.cached_own_content(idx, n, reused, &mut span_idx)
                 .unwrap_or_else(|| super::own_content_print(n));
             let mut live_span = span_idx;
-            fold_urgent_a11y_prop(view, present_len, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
+            fold_urgent_a11y_prop(view, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
                 if j == idx { own } else {
                     let nj = view.node(j);
                     tree.cache.cached_own_content(j, nj, reused, &mut live_span)
@@ -216,11 +216,11 @@ rune_core::tls::thread_local! {
         tree.urgent_cache.set(Some((key, urgent_h, range_h, range_delta, semantic_h)));
         return (mix(urgent_h, range_h), semantic_h);
     }
-    let (present_len, mut urgent_h, mut range_h, mut semantic_h) = (view.present_len(), 0u64, 0u64, 0u64);
+    let (mut urgent_h, mut range_h, mut semantic_h) = (0u64, 0u64, 0u64);
     crate::a11y::for_each_preorder_all(view, |idx| {
         let n = view.node(idx);
         let own = super::own_content_print(n);
-        fold_urgent_a11y_prop(view, present_len, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
+        fold_urgent_a11y_prop(view, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
             if j == idx { own } else { super::own_content_print(view.node(j)) }
         });
         fold_semantic_content(n, own, &mut semantic_h);
@@ -241,7 +241,6 @@ fn fold_semantic_content(n: &Node, own: u64, h: &mut u64) {
 #[inline(never)]
 fn fold_urgent_a11y_prop(
     view: SemanticView<'_>,
-    present_len: usize,
     idx: usize,
     n: &Node,
     h: &mut u64,
@@ -371,10 +370,11 @@ fn fold_urgent_a11y_prop(
                     if own != 0 { *h = mix(*h, own); }
                 }
             } else {
-                let n_nodes = view.nodes().len();
+                let (slot_cap, rp) = (view.slot_cap(), view.is_present(idx));
                 let mut j = idx;
-                while j < n_nodes {
-                    if j > idx && ((idx < present_len && j >= present_len) || !view.contains_descendant(idx, j)) {
+                while j < slot_cap {
+                    if !view.is_alive(j) { j += 1; continue; }
+                    if j > idx && ((rp && !view.is_present(j)) || !view.contains_descendant(idx, j)) {
                         break;
                     }
                     let own = own_at(j);
@@ -474,6 +474,7 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
             }
         } else {
             for i in root..range.end {
+                if !view.is_alive(i) { continue; }
                 #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
                 fold_clip_node(view, drawn_scale, root, i, &mut geom);
             }
@@ -488,13 +489,11 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
 /// cached `El::a11y_clip` range scan.
 #[cfg(any(test, feature = "test-helpers"))]
 #[doc(hidden)] pub fn clip_geometry_full(view: SemanticView<'_>) -> Option<u64> {
-    let (drawn_scale, present_len, synced) = (view.drawn_scale(), view.present_len(), view.topo_is_synced());
-    let (mut clip_root, mut geom) = (None, None);
+    let (drawn_scale, mut clip_root, mut geom) = (view.drawn_scale(), None, None);
     crate::a11y::for_each_preorder_all(view, |i| {
         let n = view.node(i);
         if clip_root.is_some_and(|root| {
-            let crossed = if synced { view.is_present(root) && view.is_slot_exiting(i) } else { root < present_len && i >= present_len };
-            crossed || !view.contains_descendant(root, i)
+            (view.is_present(root) && view.is_slot_exiting(i)) || !view.contains_descendant(root, i)
         }) {
             clip_root = None;
         }
@@ -512,7 +511,7 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
 /// cached top-level `El::a11y_clip` subtree ranges across steady-state turns (zero heap
 /// allocations when `stamp_key` holds).
 #[doc(hidden)] pub fn compute(host: &mut SemanticHost<'_>) -> Stamp {
-    let (scrolls, key_id, range_delta, present_len) = {
+    let (scrolls, key_id, range_delta) = {
         let view = host.view();
         let mut scrolls = 0u64;
         for (id, s) in view.scrolls() {
@@ -522,16 +521,15 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                     ^ s.drawn.y().to_bits(),
             );
         }
-        let nodes = view.nodes();
         let key_id = StampKeyId {
             commits: view.commits(),
             nodes_gen: view.nodes_gen(),
             live_paint_texts: view.live_paint_text_gen(),
             live_layout: view.live_layout_gen(),
-            len: nodes.len(),
-            at: nodes.as_ptr() as usize,
+            len: view.live_len(),
+            at: view.storage_ptr(),
         };
-        (scrolls, key_id, view.live_range_hash_delta(), view.present_len())
+        (scrolls, key_id, view.live_range_hash_delta())
     };
     #[cfg(any(test, feature = "test-helpers"))]
     let mut stats = StampStats::default();
@@ -555,10 +553,10 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                 let (res, cached) = {
                     let view = host.view();
                     let tree = view.a11y().expect("A11yTree slot just borrowed");
-                    let (drawn, drawn_scale, n_nodes, synced) = (view.drawn(), view.drawn_scale(), key_id.len, view.topo_is_synced());
+                    let (drawn, drawn_scale) = (view.drawn(), view.drawn_scale());
                     let reused = view.a11y_reused_spans(tree.prev_walk_nodes_gen());
                     #[cfg(any(test, feature = "test-helpers"))]
-                    { stats.stamp_scan_nodes = n_nodes; }
+                    { stats.stamp_scan_nodes = key_id.len; }
                     stamp_nodes.clear();
                     let urgent_key = UrgentPropsKey {
                         commits: key_id.commits, nodes_gen: key_id.nodes_gen,
@@ -580,7 +578,7 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                     crate::a11y::for_each_preorder_all(view, |idx| {
                         let n = view.node(idx);
                         if let Some(root) = clip_root {
-                            let crossed = if synced { view.is_present(root) && view.is_slot_exiting(idx) } else { root < present_len && idx >= present_len };
+                            let crossed = view.is_present(root) && view.is_slot_exiting(idx);
                             if crossed || !view.contains_descendant(root, idx) {
                                 cached.clip_ranges.push(root..idx.max(root + 1));
                                 clip_root = None;
@@ -597,7 +595,7 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                             let own = tree.cache.cached_own_content(idx, n, reused, &mut span_idx)
                                 .unwrap_or_else(|| super::own_content_print(n));
                             let mut live_span = span_idx;
-                            fold_urgent_a11y_prop(view, present_len, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
+                            fold_urgent_a11y_prop(view, idx, n, &mut urgent_h, &mut range_h, &mut |j| {
                                 if j == idx { own } else {
                                     let nj = view.node(j);
                                     tree.cache.cached_own_content(j, nj, reused, &mut live_span)
@@ -607,7 +605,7 @@ fn fold_clip_node(view: SemanticView<'_>, drawn_scale: &[f32], root: usize, i: u
                             fold_semantic_content(n, own, &mut semantic_h);
                         }
                     });
-                    if let Some(root) = clip_root { cached.clip_ranges.push(root..n_nodes.max(root + 1)); }
+                    if let Some(root) = clip_root { cached.clip_ranges.push(root..view.slot_cap().max(root + 1)); }
                     let cap = (cached.clip_ranges.len().saturating_mul(2)).max(16);
                     if cached.clip_ranges.capacity() > cap { cached.clip_ranges.shrink_to(cap); }
                     let (urgent_props, semantic_content) = if let Some((_, u, r, rd, s)) = cached_turn {

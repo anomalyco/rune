@@ -29,7 +29,8 @@ struct KeyIndexStamp {
     nodes_gen: u64,
     presence_gen: u64,
     nodes_len: usize,
-    present_len: usize,
+    slot_cap: usize,
+    present_count: usize,
     exiting_len: usize,
     nodes_ptr: usize,
 }
@@ -37,15 +38,15 @@ struct KeyIndexStamp {
 impl KeyIndexStamp {
     #[inline]
     fn of(view: SemanticView<'_>) -> Self {
-        let nodes = view.nodes();
         Self {
             commits: view.commits(),
             nodes_gen: view.nodes_gen(),
             presence_gen: view.presence_gen(),
-            nodes_len: nodes.len(),
-            present_len: view.present_len(),
+            nodes_len: view.live_len(),
+            slot_cap: view.slot_cap(),
+            present_count: view.present_count(),
             exiting_len: view.exiting_len(),
-            nodes_ptr: nodes.as_ptr() as usize,
+            nodes_ptr: view.storage_ptr(),
         }
     }
 }
@@ -64,6 +65,10 @@ impl KeyIndexStamp {
     /// branch), relying on trailing non-contiguous nodes being exiting or unmounted and therefore
     /// excluded from `by_key` and `by_path`.
     pub(super) ends: Vec<u32>,
+    /// Allocated only when DFS order diverges from slot indices (sparse/non-identity).
+    slot_to_dfs: Vec<u32>,
+    /// Allocated only when DFS order diverges from slot indices (sparse/non-identity).
+    dfs_to_slot: Vec<u32>,
     /// True when node `i` or any of its ancestors is absent from the live scene.
     unmounted: Vec<bool>,
     /// Populated when `view.has_exiting()` is true: true when `i` or any ancestor is exiting.
@@ -97,8 +102,38 @@ impl KeyIndexCache {
         self.paths_built = false;
     }
 
+    #[inline(always)]
+    pub(super) fn dfs_of(&self, slot: usize) -> Option<usize> {
+        if self.slot_to_dfs.is_empty() {
+            (slot < self.ends.len()).then_some(slot)
+        } else {
+            let raw = *self.slot_to_dfs.get(slot)?;
+            (raw != crate::dirty::UNMAPPED).then_some(raw as usize)
+        }
+    }
+
+    #[inline(always)]
+    fn slot_of(&self, dfs: usize) -> usize {
+        if self.dfs_to_slot.is_empty() {
+            dfs
+        } else {
+            self.dfs_to_slot[dfs] as usize
+        }
+    }
+
+    #[inline(always)]
+    fn dfs_len(&self) -> usize {
+        if self.dfs_to_slot.is_empty() {
+            self.stamp.map_or(0, |s| s.nodes_len)
+        } else {
+            self.dfs_to_slot.len()
+        }
+    }
+
     #[doc(hidden)] pub fn heap_bytes(&self) -> usize {
         vec_bytes(&self.ends)
+            + vec_bytes(&self.slot_to_dfs)
+            + vec_bytes(&self.dfs_to_slot)
             + vec_bytes(&self.unmounted)
             + vec_bytes(&self.exiting)
             + vec_bytes(&self.open)
@@ -125,6 +160,8 @@ impl KeyIndexCache {
         let n_thresh = live_nodes.saturating_mul(2).max(OVERSIZED_FLOOR);
         let sl_live = if self.is_stale(live_nodes, live_nodes_gen) { 0 } else { self.slash_live.len() };
         self.ends.capacity() > n_thresh
+            || self.slot_to_dfs.capacity() > n_thresh
+            || self.dfs_to_slot.capacity() > n_thresh
             || self.unmounted.capacity() > n_thresh
             || self.exiting.capacity() > n_thresh
             || self.open.capacity() > n_thresh
@@ -141,6 +178,8 @@ impl KeyIndexCache {
         if self.is_stale(live_nodes, live_nodes_gen) {
             self.invalidate();
             clear_cap(&mut self.ends, n_cap);
+            clear_cap(&mut self.slot_to_dfs, n_cap);
+            clear_cap(&mut self.dfs_to_slot, n_cap);
             clear_cap(&mut self.unmounted, n_cap);
             clear_cap(&mut self.exiting, n_cap);
             clear_cap(&mut self.entries, n_cap);
@@ -151,6 +190,8 @@ impl KeyIndexCache {
             self.slash_live_bytes = 0;
         } else {
             cap_vec(&mut self.ends, n_cap);
+            cap_vec(&mut self.slot_to_dfs, n_cap);
+            cap_vec(&mut self.dfs_to_slot, n_cap);
             cap_vec(&mut self.unmounted, n_cap);
             cap_vec(&mut self.exiting, n_cap);
             cap_vec(&mut self.entries, n_cap);
@@ -174,6 +215,8 @@ impl KeyIndexCache {
     #[doc(hidden)] pub fn rest(&mut self) {
         self.invalidate();
         clear_cap(&mut self.ends, 0);
+        clear_cap(&mut self.slot_to_dfs, 0);
+        clear_cap(&mut self.dfs_to_slot, 0);
         clear_cap(&mut self.unmounted, 0);
         clear_cap(&mut self.exiting, 0);
         clear_cap(&mut self.open, 0);
@@ -241,21 +284,44 @@ impl KeyIndexCache {
     }
 
     fn rebuild(&mut self, view: SemanticView<'_>, stamp: KeyIndexStamp) {
-        let n_nodes = view.nodes().len();
-        let n_u32 = u32::try_from(n_nodes).expect("a11y tree exceeds u32::MAX nodes");
+        let slot_cap = view.slot_cap();
+        let n_nodes = view.live_len();
+        let cap_u32 = u32::try_from(slot_cap).expect("a11y tree exceeds u32::MAX nodes");
         self.ends.clear();
-        self.ends.reserve(n_nodes);
-        self.ends.extend(1..=n_u32);
+        self.ends.reserve(slot_cap);
+        self.ends.extend(1..=cap_u32);
+        self.slot_to_dfs.clear();
+        self.dfs_to_slot.clear();
+        let mut identity = slot_cap == n_nodes;
+        if !identity && slot_cap > 0 {
+            self.slot_to_dfs.resize(slot_cap, crate::dirty::UNMAPPED);
+            self.dfs_to_slot.reserve(n_nodes);
+        }
+        let mut dfs = 0u32;
         self.open.clear();
         let has_exiting = view.has_exiting();
         self.exiting.clear();
         if has_exiting {
-            self.exiting.resize(n_nodes, false);
+            self.exiting.resize(slot_cap, false);
         }
         self.unmounted.clear();
-        self.unmounted.resize(n_nodes, false);
+        self.unmounted.resize(slot_cap, false);
         self.pairs_scratch.clear();
         crate::a11y::for_each_preorder_all(view, |i| {
+            if identity && i as u32 != dfs {
+                identity = false;
+                self.slot_to_dfs.resize(slot_cap, crate::dirty::UNMAPPED);
+                self.dfs_to_slot.reserve(n_nodes);
+                for k in 0..dfs {
+                    self.slot_to_dfs[k as usize] = k;
+                    self.dfs_to_slot.push(k);
+                }
+            }
+            if !identity {
+                self.slot_to_dfs[i] = dfs;
+                self.dfs_to_slot.push(i as u32);
+                self.ends[i] = dfs + 1;
+            }
             let n = view.node(i);
             let parent = n.parent();
             let is_exit =
@@ -271,12 +337,12 @@ impl KeyIndexCache {
             let parent_u32 = parent.map(|p| p as u32);
             while self.open.last().is_some_and(|&a| Some(a) != parent_u32) {
                 if let Some(done) = self.open.pop() {
-                    self.ends[done as usize] = i as u32;
+                    self.ends[done as usize] = dfs;
                 }
             }
-            // Trailing nodes whose `parent` was already closed (exiting subtrees appended after
-            // `present_len`) drain `open` above so `ends[]` stops at the tail boundary; leaving
-            // them unopened prevents stretching live sibling spans.
+            // Trailing nodes whose `parent` was already closed (exiting subtrees after present
+            // nodes) drain `open` above so `ends[]` stops at the tail boundary; leaving them
+            // unopened prevents stretching live sibling spans.
             if parent_u32.is_none() || self.open.last() == parent_u32.as_ref() {
                 self.open.push(i as u32);
             }
@@ -284,11 +350,12 @@ impl KeyIndexCache {
                 && !is_unmounted
                 && let Some(key) = n.key.as_deref()
             {
-                self.pairs_scratch.push((hash_str(key), i as u32));
+                self.pairs_scratch.push((hash_str(key), dfs));
             }
+            dfs += 1;
         });
         for done in self.open.drain(..) {
-            self.ends[done as usize] = n_u32;
+            self.ends[done as usize] = dfs;
         }
         build_csr(&mut self.pairs_scratch, &mut self.entries, &mut self.by_key);
         self.pairs_scratch.clear();
@@ -314,17 +381,18 @@ impl KeyIndexCache {
     }
 
     fn build_paths(&mut self, view: SemanticView<'_>) {
-        let n_nodes = view.nodes().len();
         let has_exiting = view.has_exiting();
-        debug_assert!(!has_exiting || self.exiting.len() == n_nodes);
+        debug_assert!(!has_exiting || self.exiting.len() == view.slot_cap());
         self.pairs_scratch.clear();
-        self.pairs_scratch.reserve(n_nodes);
+        self.pairs_scratch.reserve(view.live_len());
         crate::a11y::for_each_preorder_all(view, |i| {
             if (has_exiting && self.exiting[i]) || self.unmounted[i] {
                 return;
             }
-            self.pairs_scratch
-                .push((hash_str(&view.node(i).path), i as u32));
+            if let Some(d) = self.dfs_of(i) {
+                self.pairs_scratch
+                    .push((hash_str(&view.node(i).path), d as u32));
+            }
         });
         build_csr(
             &mut self.pairs_scratch,
@@ -356,9 +424,11 @@ impl KeyIndexCache {
         if !selector.is_empty() && !selector.contains('/') && !selector.starts_with('#') {
             let &(off, len) = self.by_key.get(&hash_str(selector))?;
             let slice = &self.entries[off as usize..(off + len) as usize];
-            return first_in_slice(slice, start, end, skip, |j| {
+            return first_in_slice(slice, start, end, skip, |d| {
+                let j = self.slot_of(d);
                 view.node(j).named(selector) && pred(j)
-            });
+            })
+            .map(|d| self.slot_of(d));
         }
         let mut best: Option<usize> = None;
         for tail in tails(selector) {
@@ -367,22 +437,24 @@ impl KeyIndexCache {
             };
             let slice = &self.entries[off as usize..(off + len) as usize];
             let limit = best.unwrap_or(end);
-            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
+            if let Some(d) = first_in_slice(slice, start, limit, skip, |d| {
+                let j = self.slot_of(d);
                 view.node(j).named(selector) && pred(j)
             }) {
-                best = Some(j);
+                best = Some(d);
             }
         }
         if let Some(&(off, len)) = self.by_path.get(&hash_str(selector)) {
             let slice = &self.path_entries[off as usize..(off + len) as usize];
             let limit = best.unwrap_or(end);
-            if let Some(j) = first_in_slice(slice, start, limit, skip, |j| {
+            if let Some(d) = first_in_slice(slice, start, limit, skip, |d| {
+                let j = self.slot_of(d);
                 view.node(j).named(selector) && pred(j)
             }) {
-                best = Some(j);
+                best = Some(d);
             }
         }
-        best
+        best.map(|d| self.slot_of(d))
     }
 
     /// Indexed equivalent of `view.live_named(key)`.
@@ -407,12 +479,12 @@ impl KeyIndexCache {
                 .insert(owned, found.and_then(NodeIx::from_usize));
             return found;
         }
-        let n_nodes = view.nodes().len();
-        if n_nodes == 0 {
+        let dfs_len = self.dfs_len();
+        if dfs_len == 0 {
             return None;
         }
         self.prepare_selector(view, key);
-        self.first_named_in(view, key, 0, n_nodes, None, |j| !self.unmounted[j])
+        self.first_named_in(view, key, 0, dfs_len, None, |j| !self.unmounted[j])
     }
 }
 

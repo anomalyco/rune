@@ -634,8 +634,7 @@ fn urgent_non_commit(view: SemanticView<'_>, last: &Stamp) -> bool {
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 #[doc(hidden)] pub fn dirty_state_for_turn(view: SemanticView<'_>, dragging: bool) -> DirtyState {
     let Some(tree) = view.a11y() else { return DirtyState::default() };
-    let nodes = view.nodes();
-    if view.drawn().len() != nodes.len() || nodes.is_empty() {
+    if view.drawn().len() != view.slot_cap() || view.is_empty() {
         return DirtyState::default();
     }
     if tree.full || tree.held {

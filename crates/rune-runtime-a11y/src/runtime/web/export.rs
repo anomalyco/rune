@@ -102,8 +102,11 @@ impl WebExportCoreExt for RuntimeCore {
                 }
             }
         } else {
-            let mut i = 0usize;
-            while i < self.tree.live_len() { i = if step(i) { i + 1 } else { self.subtree_end(i) }; }
+            let (cap, mut i) = (self.tree.slot_cap(), 0usize);
+            while i < cap {
+                if !self.tree.is_alive(i) { i += 1; continue; }
+                i = if step(i) { i + 1 } else { super::a11y::helpers::core_skip_subtree_unsynced(self, i, cap) };
+            }
         }
         (inputs, secure)
     }
@@ -224,11 +227,12 @@ impl WebExportHelpers for RuntimeCore {
                 if !is_layout_only_node(m) { return false; }
             }
         } else {
-            let (end, mut j) = (self.subtree_end(i), i);
+            let (end, mut j) = (super::a11y::helpers::core_skip_subtree_unsynced(self, i, self.tree.slot_cap()), i);
             while j < end {
+                if !self.tree.is_alive(j) { j += 1; continue; }
                 let m = self.tree.node(j);
                 if j != i && (m.hidden() || self.subtree_exiting(j) || m.vis.opacity <= 0.01) {
-                    j = self.subtree_end(j); continue;
+                    j = super::a11y::helpers::core_skip_subtree_unsynced(self, j, end); continue;
                 }
                 if !is_layout_only_node(m) { return false; }
                 j += 1;
@@ -361,9 +365,13 @@ impl WebExportHelpers for RuntimeCore {
                 if (rp && self.tree.is_exiting(i)) || !step(i)? { cur.skip_subtree(i); }
             }
         } else {
-            let limit = if self.tree.root_slot() == Some(root) { self.tree.live_len() } else { self.subtree_end(root) };
+            let cap = self.tree.slot_cap();
+            let limit = if self.tree.root_slot() == Some(root) { cap } else { super::a11y::helpers::core_skip_subtree_unsynced(self, root, cap) };
             let mut i = root;
-            while i < limit { i = if step(i)? { i + 1 } else { self.subtree_end(i) }; }
+            while i < limit {
+                if !self.tree.is_alive(i) { i += 1; continue; }
+                i = if step(i)? { i + 1 } else { super::a11y::helpers::core_skip_subtree_unsynced(self, i, limit) };
+            }
         }
         Ok((out, redacted_secure))
     }

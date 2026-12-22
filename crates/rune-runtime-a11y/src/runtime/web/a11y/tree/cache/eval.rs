@@ -80,7 +80,7 @@ pub trait WebA11yTreeCacheEvalCoreExt {
     ) -> NodeEval;
     fn push_collapsed_placeholders(
         &self,
-        nodes: &[Node],
+        dfs: crate::dirty::DfsMap<'_>,
         ends: &[usize],
         strict_preorder: bool,
         start: usize,
@@ -260,7 +260,7 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
     #[allow(clippy::too_many_arguments)]
     fn push_collapsed_placeholders(
         &self,
-        _nodes: &[Node],
+        dfs: crate::dirty::DfsMap<'_>,
         ends: &[usize],
         strict_preorder: bool,
         start: usize,
@@ -275,10 +275,11 @@ impl WebA11yTreeCacheEvalCoreExt for RuntimeCore {
     ) {
         let fold_desc = !gone && !modal_active;
         let mut extra_desc = 0u32;
-        for j in start..next_i {
+        for jd in start..next_i {
+            let j = dfs.slot(jd);
             let nj = self.tree.node(j);
-            let j_up = nj.parent().map_or(0, |p| j.saturating_sub(p) as u32);
-            let j_end = if !strict_preorder { ends[j] as u32 } else { (j + 1) as u32 };
+            let j_up = dfs.parent_dfs(nj.parent()).map_or(0, |p| jd.saturating_sub(p) as u32);
+            let j_end = if !strict_preorder { ends[jd] as u32 } else { (jd + 1) as u32 };
             let mut j_flags = if gone { F_SUBTREE_GONE } else { 0 };
             if fold_desc {
                 let ts = nj.text_spec();

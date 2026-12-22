@@ -327,7 +327,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
     fn refresh_mirror_caches(&self, mirror: &mut A11yMirror) {
         let stamp = self.tree_cache_stamp();
         if mirror.positioned_nodes_stamp != Some(stamp) {
-            let n_nodes = self.tree.live_len();
+            let slot_cap = self.tree.slot_cap();
             let has_loops = !self.motion.loops_is_empty();
             let prev_gen = mirror.positioned_nodes_stamp.map(|(_, g, _)| g);
             let spans = mirror.tree_cache.scratch_node_spans_mut();
@@ -362,20 +362,24 @@ impl WebA11ySyncHelpers for RuntimeCore {
                 for sp in spans.iter() {
                     if !sp.box_clean || sp.len == 0 { continue; }
                     let (ns, os, len) = (sp.new_start as usize, sp.old_start as usize, sp.len as usize);
-                    if ns < cur || ns + len > n_nodes { continue; }
+                    if ns < cur || ns + len > slot_cap { continue; }
                     for i in cur..ns {
+                        if !self.tree.is_alive(i) { continue; }
                         scan_one(i, &mut new_pos, &mut new_loop, &mut new_live, &mut new_lr);
                         #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
                     }
-                    copy_reused_indices(&old_pos, os, os + len, ns, &mut new_pos, |_| true);
+                    copy_reused_indices(&old_pos, os, os + len, ns, &mut new_pos, |ni| self.tree.is_alive(ni));
                     if has_loops {
-                        copy_reused_indices(&old_loop, os, os + len, ns, &mut new_loop, |ni| self.motion.has_loop(self.tree.node(ni).id));
+                        copy_reused_indices(&old_loop, os, os + len, ns, &mut new_loop, |ni| {
+                            self.tree.get_node(ni).is_some_and(|n| self.motion.has_loop(n.id))
+                        });
                     }
-                    copy_reused_indices(&old_live, os, os + len, ns, &mut new_live, |_| true);
-                    copy_reused_indices(&old_lr, os, os + len, ns, &mut new_lr, |_| true);
+                    copy_reused_indices(&old_live, os, os + len, ns, &mut new_live, |ni| self.tree.is_alive(ni));
+                    copy_reused_indices(&old_lr, os, os + len, ns, &mut new_lr, |ni| self.tree.is_alive(ni));
                     cur = ns + len;
                 }
-                for i in cur..n_nodes {
+                for i in cur..slot_cap {
+                    if !self.tree.is_alive(i) { continue; }
                     scan_one(i, &mut new_pos, &mut new_loop, &mut new_live, &mut new_lr);
                     #[cfg(any(test, feature = "test-helpers"))] { scanned += 1; }
                 }
@@ -403,7 +407,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
                         mirror.live_region_nodes.push(i);
                     }
                 });
-                #[cfg(any(test, feature = "test-helpers"))] { scanned = n_nodes; }
+                #[cfg(any(test, feature = "test-helpers"))] { scanned = self.tree.live_len(); }
             }
             mirror.positioned_nodes_stamp = Some(stamp);
             #[cfg(any(test, feature = "test-helpers"))] { mirror.last_refresh_scanned = scanned; }
@@ -637,7 +641,7 @@ fn collect_modal_masked_paths<'a>(
     core: &'a RuntimeCore,
     mask: &crate::runtime::semantic::hooks::A11yModalMask,
 ) -> crate::runtime::HashSet<&'a str> {
-    let n_len = core.tree.live_len();
+    let (n_len, n_live) = (core.tree.slot_cap(), core.tree.live_len());
     let mut status = vec![0u8; n_len];
     let mut chain = Vec::new();
     let mut out = crate::runtime::HashSet::default();
@@ -658,7 +662,7 @@ fn collect_modal_masked_paths<'a>(
             }
             chain.push(cur);
             match n.parent() {
-                Some(p) if p < n_len && p != cur && chain.len() <= n_len => cur = p,
+                Some(p) if p < n_len && p != cur && chain.len() <= n_live => cur = p,
                 _ => break 1,
             }
         };

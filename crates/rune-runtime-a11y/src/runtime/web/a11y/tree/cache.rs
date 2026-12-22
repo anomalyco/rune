@@ -9,7 +9,7 @@
 
 use super::super::sync::is_spatial_prop;
 use super::{OWN_APP_SCROLL, OWN_NONE, OWN_PRES_TEST_ID, OWN_SCROLL_X, WalkState};
-use crate::runtime::memo_reuse::A11yReusedSpan;
+use crate::dirty::{DfsMap, DfsMapBuilder};
 use super::WebA11yTreeHelpers;
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
@@ -33,7 +33,7 @@ use buf::{
 use eval::{EvalEnv, stamp_buf_meta};
 use scroll::try_sync_scroll_only;
 use skip::{
-    SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end_tree, match_old_index,
+    SkipCtx, SkipVerdict, UNCLAIMED_SCAN_LIMIT, find_preorder_end_dfs, match_old_index,
     try_skip_sibling_run, try_skip_subtree,
 };
 use stage::{
@@ -57,7 +57,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
     /// Synchronizes `cache` in place via Stage 1 (scroll-only `O(1)`) or Stage 2 (single-pass
     /// `O(dirty)` top-down skip walk).
     fn sync_web_a11y_cache_with(&self, cache: &mut MirrorTreeCache, digests: Option<(u64, u64)>) {
-        let n_nodes = self.tree.live_len();
+        let (n_nodes, slot_cap) = (self.tree.live_len(), self.tree.slot_cap());
         let (zoom, root_flow, root_lang, is_page, has_portal) = (
             self.zoom(), self.web_a11y_root_flow(), self.web_a11y_root_lang(),
             self.host.page.is_some(), self.tree.has_portal,
@@ -85,9 +85,10 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let layout_changed = !can_use_prev || live_layout_gen != cache.cur.live_layout_gen;
         let text_fill_changed = !can_use_prev || text_fill_gen != cache.cur.text_fill_gen;
         let focus_changed = !can_use_prev || focused_idx != cache.cur.focused_idx;
-        let is_preorder = self.commit.memo.present_len == n_nodes;
+        let is_preorder = self.tree.present_count() == n_nodes;
         let same_topology = can_use_prev && !tree_changed && !has_exiting && !cache.cur.has_exiting
-            && !cache.cur.has_non_contig && is_preorder && cache.cur.nodes.len() == n_nodes;
+            && !cache.cur.has_non_contig && is_preorder && cache.cur.nodes.len() == n_nodes
+            && cache.cur.slot_to_dfs.len() == slot_cap;
         let root_pose = self.root_mirror_pose(is_page);
         let has_growth = !self.paint.row_dy.is_empty() || !self.paint.row_dy_exact.is_empty()
             || !self.paint.row_h.is_empty()
@@ -167,57 +168,99 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             cache.node_spans.clear();
             false
         };
-        let unclaimed_small = can_use_prev && !same_topology && can_scan_unclaimed_gaps(&cache.node_spans, cache.cur.nodes.len());
+        if !same_topology {
+            let mut b = DfsMapBuilder::start(
+                &mut cache.next_dfs_to_slot, &mut cache.next_slot_to_dfs, slot_cap, n_nodes,
+            );
+            super::super::helpers::core_for_each_preorder_all(self, |slot| b.push(slot));
+            cache.next_identity_dfs = b.finish();
+        }
+        if !can_use_prev {
+            cache.dirty.invalidate();
+        } else if same_topology {
+            cache.dirty.populate_identity(slot_cap, !layout_changed && !text_fill_changed, !layout_changed);
+        } else if has_spans {
+            cache.dirty.populate_from_reused_spans(slot_cap, &cache.node_spans);
+        } else {
+            cache.dirty.invalidate();
+        }
+        let prev_slot_cap = cache.cur.slot_to_dfs.len();
+        let unclaimed_small = can_use_prev && !same_topology
+            && cache.dirty.can_scan_unclaimed_gaps(prev_slot_cap, UNCLAIMED_SCAN_LIMIT);
         let strict_preorder = is_preorder && !has_exiting
             && (!can_use_prev || (!cache.cur.has_exiting && !cache.cur.has_non_contig))
             && self.scene.len() == n_nodes;
         cache.spatial_dirty.clear();
         if can_use_prev && !deferred_overflow {
             for &(id, prop) in deferred_touches.0.iter().chain(deferred_touches.1) {
-                if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < n_nodes {
+                if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < slot_cap {
                     cache.spatial_dirty.push(idx);
                 }
             }
             if !self.scene.is_all_resting() {
                 for (id, prop) in store.active().chain(store.touched()) {
-                    if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < n_nodes {
+                    if is_spatial_prop(prop) && let Some(idx) = self.tree.slot_of_id(id) && idx < slot_cap {
                         cache.spatial_dirty.push(idx);
                     }
                 }
             }
         }
-        let (prev_nodes_len, prev_commits, prev_nodes_gen) = (cache.cur.nodes.len(), cache.cur.commits, cache.cur.nodes_gen);
+        let cur_identity_dfs = if same_topology { cache.cur.identity_dfs } else { cache.next_identity_dfs };
+        let (prev_commits, prev_nodes_gen) = (cache.cur.commits, cache.cur.nodes_gen);
         {
-            let (id_counts, prev_nodes_ref, node_spans_ref, spatial_dirty_mut) = (
-                &mut cache.id_counts, &cache.cur.nodes, &cache.node_spans, &mut cache.spatial_dirty,
+            let (id_counts, prev_nodes_ref, prev_s2d, prev_d2s, node_spans_ref, spatial_dirty_mut) = (
+                &mut cache.id_counts, &cache.cur.nodes, &cache.cur.slot_to_dfs,
+                &cache.cur.dfs_to_slot, &cache.node_spans, &mut cache.spatial_dirty,
             );
+            let can_apply_gaps = strict_preorder && cache.cur.identity_dfs && cur_identity_dfs;
             id_counts.sync_for_cache(
                 self, commits, nodes_gen, live_layout_gen, can_use_prev, tree_changed, prev_commits,
-                prev_nodes_gen, strict_preorder, has_spans, prev_nodes_len,
-                |oi| {
-                    let r = &prev_nodes_ref[oi];
-                    (r.id, match r.up as usize { 0 => None, u => oi.checked_sub(u) })
+                prev_nodes_gen, can_apply_gaps, has_spans, prev_slot_cap,
+                |old_slot| {
+                    let Some(&raw) = prev_s2d.get(old_slot).filter(|&&d| d != NONE) else {
+                        return (rune_motion::NodeId(u64::MAX), None);
+                    };
+                    let od = raw as usize;
+                    let r = &prev_nodes_ref[od];
+                    let ps = match r.up as usize {
+                        0 => None,
+                        u => od.checked_sub(u).map(|pd| prev_d2s[pd] as usize),
+                    };
+                    (r.id, ps)
                 },
                 node_spans_ref, spatial_dirty_mut,
             );
+        }
+        {
+            let cur_s2d = if same_topology { &cache.cur.slot_to_dfs } else { &cache.next_slot_to_dfs };
+            cache.spatial_dirty.retain_mut(|slot| {
+                if let Some(&raw) = cur_s2d.get(*slot).filter(|&&d| d != NONE) {
+                    *slot = raw as usize;
+                    true
+                } else {
+                    false
+                }
+            });
         }
         if cache.spatial_dirty.len() > 1 {
             rune_core::sort::sort_usize(&mut cache.spatial_dirty);
             cache.spatial_dirty.dedup();
         }
+        let dfs_len = if same_topology { cache.cur.dfs_to_slot.len() } else { cache.next_dfs_to_slot.len() };
         if !strict_preorder {
-            self.fill_subtree_ends(&mut cache.ends, &mut cache.open_tmp);
-        } else if cache.ends.len() < n_nodes {
-            cache.ends.resize(n_nodes, 0);
+            let d2s = if same_topology { &cache.cur.dfs_to_slot } else { &cache.next_dfs_to_slot };
+            self.fill_dfs_ends(d2s, &mut cache.ends, &mut cache.open_tmp);
+        } else if cache.ends.len() < dfs_len {
+            cache.ends.resize(dfs_len, 0);
         }
         if !is_page {
             cache.selects.clear();
-        } else if cache.selects.len() < n_nodes {
-            cache.selects.resize(n_nodes, false);
+        } else if cache.selects.len() < slot_cap {
+            cache.selects.resize(slot_cap, false);
         }
-        if cache.child_inh.len() < n_nodes { cache.child_inh.resize(n_nodes, WebInh::default()); }
-        if cache.walk_poses.len() < n_nodes { cache.walk_poses.resize(n_nodes, root_pose); }
-        if cache.walk_flags.len() < n_nodes { cache.walk_flags.resize(n_nodes, 0); }
+        if cache.child_inh.len() < dfs_len { cache.child_inh.resize(dfs_len, WebInh::default()); }
+        if cache.walk_poses.len() < dfs_len { cache.walk_poses.resize(dfs_len, root_pose); }
+        if cache.walk_flags.len() < dfs_len { cache.walk_flags.resize(dfs_len, 0); }
 
         let rels_dirty = tree_changed || text_changed || (can_use_prev && cache.cur.has_exiting);
         let caret_dirty = tree_changed || text_changed || caret_changed;
@@ -246,8 +289,14 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let (prev_nodes, prev_poses, prev_items, prev_inlines, prev_root_pose) = (
             &cache.cur.nodes, &cache.cur.poses, &cache.cur.items, &cache.cur.inlines, cache.cur.root_pose,
         );
-        let (stage, reused_spans, node_spans, spatial_dirty) = (
-            &mut cache.stage, &mut cache.reused_spans, &cache.node_spans, &cache.spatial_dirty,
+        let prev_map = DfsMap::new(&cache.cur.dfs_to_slot, &cache.cur.slot_to_dfs, cache.cur.identity_dfs);
+        let cur_map = if same_topology {
+            prev_map
+        } else {
+            DfsMap::new(&cache.next_dfs_to_slot, &cache.next_slot_to_dfs, cache.next_identity_dfs)
+        };
+        let (stage, reused_spans, dirty, spatial_dirty) = (
+            &mut cache.stage, &mut cache.reused_spans, &cache.dirty, &cache.spatial_dirty,
         );
         let (ends, selects, child_inh, walk_poses, walk_flags) = (
             &mut cache.ends, &mut cache.selects, &mut cache.child_inh, &mut cache.walk_poses, &mut cache.walk_flags,
@@ -259,9 +308,9 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
 
         let (mut control_end, mut scroll_sub_end, mut has_non_contig) = (0usize, 0usize, false);
         let (mut last_flow_parent, mut inline, mut flow_gen, mut inline_gen) = (None, None, 0u64, 0u64);
-        let (mut span_cursor, mut old_cursor, mut by_id_built) = (0usize, 0usize, false);
+        let (mut old_cursor, mut by_id_built) = (0usize, false);
         let mut i = 0usize;
-        while i < n_nodes {
+        while i < dfs_len {
             #[cfg(any(test, feature = "test-helpers"))] { stats.probe_steps += 1; }
             while open_stack.last().is_some_and(|&(oe, _)| i >= oe) {
                 let (_, host) = open_stack.pop().unwrap();
@@ -270,57 +319,56 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             while scrollers.last().is_some_and(|&(se, _)| i >= se) { scrollers.pop(); }
             while rec_stack.last().is_some_and(|r| i >= r.end) {
                 let r = rec_stack.pop().unwrap();
-                close_web_node_with_parent(self.tree.parent_of(r.node), stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
+                close_web_node_with_parent(self.tree.parent_of(cur_map.slot(r.node)), cur_map.slot_to_dfs, stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
             }
             if i >= scroll_sub_end { scroll_sub_end = 0; }
 
-            let n = self.tree.node(i);
+            let slot = cur_map.slot(i);
+            let n = self.tree.node(slot);
             let parent = n.parent();
-            let contiguous = if strict_preorder { true } else { parent.is_none_or(|p| i < ends[p]) };
-            if !contiguous && let Some(p) = parent {
+            let parent_dfs = cur_map.parent_dfs(parent).filter(|&p| p < i);
+            let contiguous = if strict_preorder { true } else { parent.is_none_or(|_| parent_dfs.is_some_and(|p| i < ends[p])) };
+            if !contiguous {
                 has_non_contig = true;
-                let mut anc = Some(p);
+                let mut anc = cur_map.parent_dfs(parent);
                 while let Some(a) = anc && a < i {
                     if (walk_flags[a] & F_NON_CONTIG) != 0 { break; }
                     walk_flags[a] |= F_NON_CONTIG;
                     stage.staged_node_flags_or.push((a as u32, F_NON_CONTIG));
-                    anc = self.tree.node(a).parent();
+                    anc = cur_map.parent_dfs(self.tree.node(cur_map.slot(a)).parent());
                 }
             }
             let cur_in_control = i < control_end;
             let outer_parent = open_stack.last().map(|&(_, item)| item);
-            let mut entering = parent.map_or(root_inh, |p| child_inh[p]);
+            let mut entering = parent_dfs.map_or(root_inh, |p| child_inh[p]);
             entering.set(INH_IN_CONTROL, cur_in_control);
-            let up_pose = if contiguous { parent.map_or(root_pose, |p| walk_poses[p]) } else { root_pose };
-            let parent_is_vl = has_virtuals && parent.is_some_and(|p| contiguous && (walk_flags[p] & F_VIRTUAL_LIST) != 0);
+            let up_pose = if contiguous { parent_dfs.map_or(root_pose, |p| walk_poses[p]) } else { root_pose };
+            let parent_is_vl = has_virtuals && parent_dfs.is_some_and(|p| contiguous && (walk_flags[p] & F_VIRTUAL_LIST) != 0);
             let parent_is_growth = parent.is_some_and(|p| contiguous && self.tree.node(p).growth.is_some());
 
-            let (matched_o, root_sp) = if !can_use_prev || !contiguous || n.is_moved_stub() {
-                (None, None)
+            let matched_o = if !can_use_prev || !contiguous || n.is_moved_stub() {
+                None
             } else if same_topology {
-                (Some(i), Some(A11yReusedSpan {
-                    new_start: 0, old_start: 0, len: n_nodes as u32,
-                    box_clean: !layout_changed && !text_fill_changed, local_xy_clean: !layout_changed,
-                }))
+                Some(i)
             } else {
-                match_old_index(prev_nodes, node_spans, unclaimed_small, &mut span_cursor, &mut old_cursor, &mut by_id_built, by_id, i, n.id)
+                match_old_index(prev_nodes, prev_map, dirty, unclaimed_small, &mut old_cursor, &mut by_id_built, by_id, slot, n.id)
             };
 
             if skip_allowed
                 && contiguous
                 && !cur_in_control
                 && let Some(o) = matched_o
-                && let Some(sp) = root_sp
-                && let Some(p) = parent
-                && let Some(parent_rec) = rec_stack.last().filter(|r| r.node == p)
+                && let Some(pd) = parent_dfs
+                && let Some(parent_rec) = rec_stack.last().filter(|r| r.node == pd)
                 && let Some(run) = try_skip_sibling_run(
-                    self, &[], prev_nodes, prev_poses, prev_items_len, spatial_dirty,
-                    &skip_ctx, parent_rec, i, o, sp, entering, up_pose, parent_is_vl,
+                    self, prev_nodes, prev_poses, prev_items_len, dirty, cur_map, prev_map,
+                    spatial_dirty, &skip_ctx, parent_rec, i, o, entering, up_pose, parent_is_vl,
                     parent_is_growth, inline,
                 )
             {
                 commit_skipped_sibling_run(
                     prev_items, prev_inlines, i, o, run.run_len, run.old_p, run.p,
+                    cur_map.slot(run.p), cur_map.dfs_to_slot,
                     run.old_is, run.old_ie, run.old_outer_u32, outer_parent, run.last_sib,
                     run.last_r, run.child_desc, run.clears_flow, stage, reused_spans, parent_rec,
                     &mut last_flow_parent, &mut flow_gen, &mut inline, &mut inline_gen,
@@ -332,8 +380,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
 
             let verdict = if skip_allowed && contiguous && let Some(o) = matched_o {
                 try_skip_subtree(
-                    self, &[], prev_nodes, prev_poses, prev_root_pose, node_spans, spatial_dirty,
-                    ends, span_cursor, &skip_ctx, i, o, root_sp, entering, up_pose,
+                    self, prev_nodes, prev_poses, prev_root_pose, dirty, cur_map, prev_map,
+                    spatial_dirty, ends, &skip_ctx, i, o, entering, up_pose,
                     parent_is_vl, parent_is_growth, inline, stage.new_items_len,
                 )
             } else {
@@ -342,7 +390,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
 
             if let SkipVerdict::SkipFast(len) = verdict && let Some(o) = matched_o {
                 commit_skipped_subtree(
-                    prev_items, prev_inlines, prev_nodes[o], i, o, len, n.parent(), outer_parent, 0,
+                    prev_items, prev_inlines, prev_nodes[o], i, o, len, parent, parent_dfs,
+                    cur_map.dfs_to_slot, outer_parent, 0,
                     stage, reused_spans, rec_stack.last(), &mut last_flow_parent, &mut flow_gen,
                     &mut inline, &mut inline_gen, #[cfg(any(test, feature = "test-helpers"))] &mut stats,
                 );
@@ -353,7 +402,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             let cur_shift = sum_shifts(scrollers);
             let prev_r_opt = matched_o.map(|o| prev_nodes[o]);
             let ev = self.eval_web_node(
-                i, contiguous, cur_in_control, entering, up_pose, cur_shift, parent_is_vl, prev_r_opt, &eval_env,
+                slot, contiguous, cur_in_control, entering, up_pose, cur_shift, parent_is_vl, prev_r_opt, &eval_env,
                 #[cfg(any(test, feature = "test-helpers"))] &mut stats,
             );
             if let SkipVerdict::CheckRoot(len) = verdict && let Some(o) = matched_o {
@@ -369,7 +418,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     && (len == 1 || ev.child_pose == prev_poses[o])
                 {
                     commit_skipped_subtree(
-                        prev_items, prev_inlines, prev_r, i, o, len, n.parent(), outer_parent, ev.own_desc_flags,
+                        prev_items, prev_inlines, prev_r, i, o, len, parent, parent_dfs,
+                        cur_map.dfs_to_slot, outer_parent, ev.own_desc_flags,
                         stage, reused_spans, rec_stack.last(), &mut last_flow_parent, &mut flow_gen,
                         &mut inline, &mut inline_gen, #[cfg(any(test, feature = "test-helpers"))] &mut stats,
                     );
@@ -380,7 +430,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
 
             let end = if strict_preorder {
                 let e = if same_topology { prev_nodes[i].end as usize }
-                    else { find_preorder_end_tree(self, i, matched_o.map(|o| (prev_nodes[o].end as usize).saturating_sub(o))) };
+                    else { find_preorder_end_dfs(self, cur_map, i, matched_o.map(|o| (prev_nodes[o].end as usize).saturating_sub(o))) };
                 ends[i] = e;
                 e
             } else {
@@ -388,8 +438,8 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             };
             walk_poses[i] = ev.child_pose;
             walk_flags[i] = ev.own_flags;
-            if is_page { selects[i] = ev.page_select; }
-            let up_delta = parent.map_or(0, |p| i.saturating_sub(p) as u32);
+            if is_page { selects[slot] = ev.page_select; }
+            let up_delta = parent_dfs.map_or(0, |p| i.saturating_sub(p) as u32);
             let mut base_rec = CachedWebNode::new_p1(
                 n.id, n.epoch(), up_delta, end as u32, ev.own_flags | ev.own_desc_flags,
                 ev.rect_bits, ev.scroll_bits, ev.geom_hash,
@@ -402,7 +452,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 if prev_r.id == n.id && prev_r.epoch == n.epoch() && (pp1 & F_NON_CONTIG) == 0
                     && !ev.gone && (pp1 & F_SUBTREE_GONE) == 0
                     && ((ev.own_flags ^ pp1) & !F_FLOW_WORD) == 0
-                    && !id_counts.is_suffix_dirty(i)
+                    && !id_counts.is_suffix_dirty(slot)
                     && (ev.own_flags & F_DYNAMIC) == 0
                     && !(rels_dirty && ((ev.own_flags | pp1) & F_HAS_RELATION) != 0)
                     && !(tree_changed && ((ev.own_flags | pp1) & F_VIRTUAL) != 0)
@@ -423,10 +473,10 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     }
                     open_stack.push((end, new_is));
                     if prev_r.own_kind == OWN_SCROLL_X {
-                        scrollers.push((end, self.node_scroll_shift(i, true)));
+                        scrollers.push((end, self.node_scroll_shift(slot, true)));
                         stage.next_scroller_nodes.push(i as u32);
                     } else if prev_r.own_kind == OWN_APP_SCROLL {
-                        scrollers.push((end, self.node_scroll_shift(i, false)));
+                        scrollers.push((end, self.node_scroll_shift(slot, false)));
                         stage.next_scroller_nodes.push(i as u32);
                     }
                     if ev.is_scroll_sub && i >= scroll_sub_end {
@@ -444,7 +494,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                         child_inh[i] = self.step_web_child_inh(n, entering, prev_r.own_role, true, root_lang);
                         rec_stack.push(open_rec);
                     } else {
-                        close_web_node_with_parent(parent, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
+                        close_web_node_with_parent(parent, cur_map.slot_to_dfs, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
                     }
                     #[cfg(any(test, feature = "test-helpers"))] { stats.items_reused += own_len; }
                     i += 1;
@@ -458,7 +508,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             let open_rec = OpenRec { end, node: i, old_node: opt_to_u32(matched_o), staged_idx, entry_inline_gen: inline_gen, entry_flow_gen: flow_gen };
             let (next_i, own_kind, merged, inline_candidate) = {
                 let mut state = WalkState {
-                    ends: &*ends, selects: &*selects, modal_mask: modal_mask.as_ref(),
+                    ends: &*ends, dfs: cur_map, selects: &*selects, modal_mask: modal_mask.as_ref(),
                     id_counts: Some(id_counts),
                     open: &mut *open_stack, scrollers: &mut *scrollers, control_end, last_flow_parent, inline,
                     root_flow, root_lang, zoom,
@@ -472,7 +522,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                     #[cfg(any(test, feature = "test-helpers"))] items_reused: &mut stats.items_reused,
                     #[cfg(any(test, feature = "test-helpers"))] items_cloned: &mut stats.items_cloned,
                 };
-                let next_i = self.emit_web_a11y_node(i, ev.rect, &mut state, &mut sink);
+                let next_i = self.emit_web_a11y_node(slot, i, ev.rect, &mut state, &mut sink);
                 (control_end, last_flow_parent, inline) = (state.control_end, state.last_flow_parent, state.inline);
                 (next_i, sink.own_kind, sink.merged, sink.inline_candidate)
             };
@@ -491,22 +541,22 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
                 (items_start as u32, stage.new_items_len as u32, opt_to_u32(outer_parent), entering, own_kind);
             if merged { rec.flags |= F_MERGED_INTO_PREV; }
             if inline_candidate { rec.flags |= F_INLINE_CANDIDATE; }
-            if (ev.own_flags & F_FLOW_WORD) != 0 && let Some(p) = parent && contiguous && self.tree.node(p).key.is_none() {
-                stage.staged_node_flags_or.push((p as u32, F_FLOW_WORD));
+            if (ev.own_flags & F_FLOW_WORD) != 0 && let Some(p) = parent && let Some(pd) = parent_dfs && contiguous && self.tree.node(p).key.is_none() {
+                stage.staged_node_flags_or.push((pd as u32, F_FLOW_WORD));
             }
             if next_i < end {
-                let own_role = self.a11y_role(i);
+                let own_role = self.a11y_role(slot);
                 stage.staged_nodes[staged_idx as usize].own_role = own_role;
                 child_inh[i] = self.step_web_child_inh(n, entering, own_role, pushed_container, root_lang);
                 rec_stack.push(open_rec);
             } else {
                 if next_i > i + 1 {
                     self.push_collapsed_placeholders(
-                        &[], ends, strict_preorder, i + 1, next_i, ev.gone, modal_active,
+                        cur_map, ends, strict_preorder, i + 1, next_i, ev.gone, modal_active,
                         has_portal, id_counts, ev.child_pose, staged_idx, stage,
                     );
                 }
-                close_web_node_with_parent(parent, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
+                close_web_node_with_parent(parent, cur_map.slot_to_dfs, stage, rec_stack.last(), open_rec, inline, inline_gen, flow_gen);
             }
             i = next_i;
         }
@@ -514,7 +564,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             stage.staged_skip_patches.push((host as u32, (stage.new_items_len - host) as u32));
         }
         while let Some(r) = rec_stack.pop() {
-            close_web_node_with_parent(self.tree.parent_of(r.node), stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
+            close_web_node_with_parent(self.tree.parent_of(cur_map.slot(r.node)), cur_map.slot_to_dfs, stage, rec_stack.last(), r, inline, inline_gen, flow_gen);
         }
         scrollers.clear();
 
@@ -524,6 +574,15 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             can_use_prev, prev_build_id, prev_has_dup_keys, unchanged,
             #[cfg(any(test, feature = "test-helpers"))] &mut stats.items_cloned,
         );
+        if !same_topology {
+            std::mem::swap(&mut cache.cur.dfs_to_slot, &mut cache.next_dfs_to_slot);
+            std::mem::swap(&mut cache.cur.slot_to_dfs, &mut cache.next_slot_to_dfs);
+            cache.cur.identity_dfs = cache.next_identity_dfs;
+            cache.cur.topo.clear();
+            if self.tree.topo_is_synced() {
+                cache.cur.topo.extend_from_slice(self.tree.topo());
+            }
+        }
         stamp_buf_meta(
             &mut cache.cur, next_build_id, global, commits, nodes_gen, live_text_gen,
             live_layout_gen, text_fill_gen, caret_sel_rev, retained_count, modal_active,

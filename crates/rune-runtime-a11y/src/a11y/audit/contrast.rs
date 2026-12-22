@@ -14,13 +14,13 @@ use super::{A11yAuditRule, AuditCx};
 impl AuditCx<'_> {
     #[doc(hidden)] pub fn audit_text_contrast(&mut self) {
         let view = self.view;
-        let n_nodes = view.nodes().len();
-        if n_nodes == 0 {
+        if view.is_empty() {
             return;
         }
+        let slot_cap = view.slot_cap();
         // Per-node inherited paint state: `(bg, unresolvable, effective_opacity, hidden)`.
         let mut states: Vec<(Option<Color>, bool, f32, bool)> =
-            vec![(None, false, 1.0, false); n_nodes];
+            vec![(None, false, 1.0, false); slot_cap];
         crate::a11y::for_each_preorder_all(view, |i| {
             let n = view.node(i);
             let (parent_bg, parent_unres, parent_op, parent_hidden) = match n.parent() {
