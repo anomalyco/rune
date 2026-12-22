@@ -221,19 +221,19 @@ impl FontState {
 
     fn resolve_three_tier_with_unresolved<A, T>(
         &mut self,
-        slot: Option<FallbackSlot>,
-        arg: A,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] slot: Option<FallbackSlot>,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] arg: A,
         cached: Option<T>,
-        unresolved: bool,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] unresolved: bool,
         #[cfg(not(target_arch = "wasm32"))] make_job: impl FnOnce(&mut Self, A) -> FallbackJob,
-        sync_load: impl FnOnce(A) -> T,
+        #[cfg_attr(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))), allow(unused_variables))] sync_load: impl FnOnce(A) -> T,
         apply: impl FnOnce(&mut Self, T) -> bool,
     ) -> bool {
         if let Some(data) = cached {
             self.with_shape_invalidation(|ts| apply(ts, data));
             return true;
         }
-        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { let _ = (slot, arg, unresolved, sync_load); false }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))] { false }
         #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))] {
             #[cfg(not(target_arch = "wasm32"))]
             if let Some(should_enqueue) = self.begin_async(slot) {
@@ -253,7 +253,8 @@ impl FontState {
                 }
                 return false;
             }
-            #[cfg(target_arch = "wasm32")] let _ = (slot, unresolved);
+            #[cfg(target_arch = "wasm32")]
+            let _ = (slot, unresolved);
             self.with_shape_invalidation(|ts| { let data = sync_load(arg); apply(ts, data) });
             true
         }
