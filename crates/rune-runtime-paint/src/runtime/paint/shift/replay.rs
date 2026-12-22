@@ -280,17 +280,17 @@ fn remap_kept_inh_cold_with_parent(
         let (idx, old_idx) = (i + d, o + d);
         let (p, mut ps) = (k.prev[old_idx], k.prev_shift[old_idx]);
         let is_sib_root = if multi_sib {
-            if idx == next_sib { next_sib = k.end[idx] as usize; true } else { false }
+            if idx == next_sib { next_sib += k.subtree_len[idx] as usize; true } else { false }
         } else { d == 0 };
-        let parent_idx = if is_sib_root { root_parent } else { Some(idx - (p.up as usize)) };
+        let parent_idx = if is_sib_root { root_parent } else { Some(p.parent_slot.wrapping_add(deltas.node_delta()) as usize) };
         debug_assert_eq!(parent_idx, tree.node(idx).parent());
 
         if can_plain_subtree && !is_sib_root && d >= layer_end && !(shift_round && d < round_end)
             && (ps.extra_flags & HAS_OWN_INH_HANDLE) == 0
             && (ps.flags & (INNER_CLIP | INNER_HOVER | HAS_LAYER | INNER_ROUND)) == 0
-            && (p.end as usize) > old_idx + 1
+            && p.has_children()
         {
-            let sub_end = (p.end as usize) - o;
+            let sub_end = d + p.subtree_len as usize;
             let pr = parent_idx.unwrap();
             let (parent_h, old_parent_h) = (paint.inh_scratch[pr], k.inh[o + (pr - i)]);
             if old_parent_h.clip_id != inh::CLIP_OVERFLOW && parent_h.clip_id != inh::CLIP_OVERFLOW
@@ -310,10 +310,10 @@ fn remap_kept_inh_cold_with_parent(
             }
         }
 
-        if has_layer && (ps.flags & SELF_LAYER) != 0 { layer_end = layer_end.max((p.end as usize).saturating_sub(o)); }
-        if shift_round && plain::has_rounded_clip(tree, idx, ps.flags) { round_end = round_end.max((p.end as usize).saturating_sub(o)); }
+        if has_layer && (ps.flags & SELF_LAYER) != 0 { layer_end = layer_end.max(d + p.subtree_len as usize); }
+        if shift_round && plain::has_rounded_clip(tree, idx, ps.flags) { round_end = round_end.max(d + p.subtree_len as usize); }
         if has_self_contain && tree.node(idx).vis.cold.get().and_then(|vc| vc.paint_contain) == Some(crate::el::PaintContain::SelfOrigin) {
-            self_contain_end = self_contain_end.max((p.end as usize).saturating_sub(o));
+            self_contain_end = self_contain_end.max(d + p.subtree_len as usize);
         }
 
         let old_h = k.inh[old_idx];
@@ -478,8 +478,8 @@ fn remap_kept_inh_cold_with_parent(
         ps.origin_id = new_origin_id;
         k.shift[idx] = ps;
         sync_own_inh_handle_with_parent(tree, &paint.inh_scratch, &mut k.shift, idx, i, parent_idx, ps.extra_flags, h);
-        let up = if is_sib_root { root_parent.map_or(0, |pr| (idx - pr) as u32) } else { p.up };
-        k.recs[idx] = p.rebase_with_deltas(deltas, &k.prev_rec_extras, &mut k.rec_extras, up, new_inh, false);
+        let parent_slot = parent_idx.map_or(super::super::NONE, |pr| pr as u32);
+        k.recs[idx] = p.rebase_with_deltas(deltas, &k.prev_rec_extras, &mut k.rec_extras, parent_slot, new_inh, false);
         d += 1;
     }
 }

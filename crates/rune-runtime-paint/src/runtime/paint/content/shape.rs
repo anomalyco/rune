@@ -326,7 +326,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             if self.shape_painted_rev(n.id, n.epoch) == Some(snapped_rev) {
                 continue;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
+            let Some((rec_id, rec_len, rec_inst, rec_inh, rec_keep)) = self.paint.keep.or_init().leaf_splice_info(i) else {
                 ok = false; break;
             };
             let Some(&slot) = self.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id)) else { ok = false; break };
@@ -334,7 +334,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             let in_cached_subtree = self.tree.has_cache
                 && self.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
             if rec_id != n.id
-                || rec_end as usize != i + 1
+                || rec_len != 1
                 || slot.epoch != n.epoch
                 || slot.inh != rec_inh
                 || slot.scale_bits != scale_bits

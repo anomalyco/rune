@@ -711,7 +711,7 @@ fn passive_matched_hits_paint_keep_layout_shift_and_subsequent_flight_takeoff() 
             .tree
             .find_slot(|n| n.key.as_deref() == Some("nav"))
             .expect("nav node");
-        let nav_len = rt.core().paint.keep.or_init().recs[nav_idx].end as usize - nav_idx;
+        let nav_len = rt.core().paint.keep.or_init().recs[nav_idx].subtree_len as usize;
         assert!(nav_len >= 4, "{mode}: nav subtree must contain nav + tab-a + text + pill-a");
 
         // 1. Both hdr and spacer mutate; ONLY the passive El::matched `nav` subtree is clean.
@@ -1022,7 +1022,7 @@ fn subtree_unfit_skips_poisoned_ancestor_inh_keys_and_preserves_keepable() {
 #[test]
 fn set_inst_end_relocation_clears_kept_copy_chain_and_blocks_zero_delta_copy() {
     let mut extras = Vec::new();
-    let mut r = PaintRec { id: NodeId(1), inst_start: 10, end: 1, ..PaintRec::default() };
+    let mut r = PaintRec { id: NodeId(1), inst_start: 10, subtree_len: 1, ..PaintRec::default() };
     r.store_ranges(&mut extras, [[0, 1], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0], [0, 0]], 0, 12);
     assert!(!r.set_inst_end(&mut extras, 20));
     assert!(r.set_inst_end(&mut extras, 10 + u32::from(INST_LEN_OVERFLOW)));
@@ -1058,7 +1058,7 @@ fn set_inst_end_relocation_clears_kept_copy_chain_and_blocks_zero_delta_copy() {
         assert_eq!(k.recs[lai].range_mask & RANGE_GLYPHS, 0);
         assert_ne!(k.recs[wi].range_mask & RANGE_GLYPHS, 0);
         assert_ne!(k.recs[oi].range_mask & RANGE_GLYPHS, 0);
-        (k.recs[oi].end as usize, k.recs[wi].end as usize, k.recs[si].end as usize, k.recs[wi].extra_base())
+        (k.recs[oi].end_from(oi), k.recs[wi].end_from(wi), k.recs[si].end_from(si), k.recs[wi].extra_base())
     };
     rt.core_mut().apply_keep_leaf_splice(lai, 2, &[], 1, Default::default());
     assert!(rt.core().paint.keep.or_init().recs[oi].kept_copy() && rt.core().paint.keep.or_init().recs[wi].kept_copy());
@@ -1079,7 +1079,7 @@ fn set_inst_end_relocation_clears_kept_copy_chain_and_blocks_zero_delta_copy() {
     let bases: KeepBases = [r_out.inst_start as usize, starts[0] as usize, starts[1] as usize, starts[2] as usize, starts[3] as usize, starts[4] as usize, starts[5] as usize, starts[6] as usize];
     let deltas = reclip::RebaseDeltas::new(r_out.inst_start, starts, bases, oi, oi);
     let (mut comp_recs, mut comp_ex) = (vec![PaintRec::default(); o_end - oi], Vec::new());
-    for (dst, &p) in comp_recs.iter_mut().zip(&k.recs[oi..o_end]) { *dst = p.rebase_with_deltas(&deltas, &k.rec_extras, &mut comp_ex, p.up, p.inh, true); }
+    for (dst, &p) in comp_recs.iter_mut().zip(&k.recs[oi..o_end]) { *dst = p.rebase_with_deltas(&deltas, &k.rec_extras, &mut comp_ex, p.parent_slot, p.inh, true); }
     let (mut bulk_recs, mut bulk_ex) = (vec![PaintRec::default(); o_end - oi], Vec::new());
     assert!(check_copy_zero_delta_recs(&comp_recs, &mut bulk_recs, &comp_ex, &mut bulk_ex, comp_recs[0].range_mask, true));
     for (a, b) in bulk_recs.iter().zip(&comp_recs) { assert_eq!((a.inst(&bulk_ex), a.hits(&bulk_ex), a.glyphs(&bulk_ex)), (b.inst(&comp_ex), b.hits(&comp_ex), b.glyphs(&comp_ex))); }

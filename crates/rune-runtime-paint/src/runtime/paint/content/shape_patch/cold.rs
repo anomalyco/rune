@@ -152,7 +152,7 @@ pub(super) fn take_plan_buffers(paint: &mut PaintState) -> PlanBufs {
 pub(super) fn plan_dirty_shape_node(
     rt: &RuntimeCore, i: usize, n: &Node, sb: &crate::el::ShapeBuilder, ctx: &PlanCtx, bufs: &mut PlanBufs,
 ) -> Option<LoopShapePatch> {
-    let (rec_id, rec_end, rec_inst, rec_inh, rec_keep) = rt.paint.keep.or_init().leaf_splice_info(i)?;
+    let (rec_id, rec_len, rec_inst, rec_inh, rec_keep) = rt.paint.keep.or_init().leaf_splice_info(i)?;
     let &slot = rt.paint.fast.get().and_then(|fast| fast.shape_slots.get(&n.id))?;
     let inh = rt.paint.inh_scratch.get(i).copied()?;
     let in_cached_subtree = rt.tree.has_cache && rt.paint.cache_inside_scratch.get(i).copied().unwrap_or(true);
@@ -162,7 +162,7 @@ pub(super) fn plan_dirty_shape_node(
     // replay exact post-layer clip/fade/rounded/`layer_round`, and `arm_loop_inline` /
     // `prepare_ui` re-render plain touched layer scopes (or fall back to `Damage::plan`
     // for shader/mask/motion-blur/scroll-fade-blur scopes).
-    if rec_id != n.id || rec_end as usize != i + 1 || !slot.painted || !rec_keep
+    if rec_id != n.id || rec_len != 1 || !slot.painted || !rec_keep
         || slot.epoch != n.epoch || slot.inh != rec_inh || slot.scale_bits != ctx.scale_bits
         || slot.srgb != ctx.srgb || slot.in_open_cycle
         || slot.in_retained_capture || slot.isolate_sensitive

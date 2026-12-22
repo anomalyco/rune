@@ -442,11 +442,11 @@ pub(super) fn copy_and_remap_siblings_inh(
     while sib < own_inh_hi {
         let is_own = (k.prev_shift[sib].extra_flags & shift::HAS_OWN_INH_HANDLE) != 0;
         let run_start = sib;
-        sib = k.end[sib] as usize;
+        sib += k.subtree_len[sib] as usize;
         while sib < own_inh_hi
             && ((k.prev_shift[sib].extra_flags & shift::HAS_OWN_INH_HANDLE) != 0) == is_own
         {
-            sib = k.end[sib] as usize;
+            sib += k.subtree_len[sib] as usize;
         }
         if is_own {
             clip_overflow |= copy_and_remap_inh_dispatch(

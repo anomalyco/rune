@@ -174,7 +174,7 @@ fn overlaps(rect: [f32; 4], clip: [f32; 4], margin: f32) -> bool {
         && let Some(rec) = recs.get(root)
         && rec.id == tree.node(root).id
     {
-        let end = rec.end as usize;
+        let end = rec.end_from(root);
         if end > root && end <= n {
             return end;
         }

@@ -194,9 +194,9 @@ fn paint_keep_copies_rebuilt_unchanged_nodes_without_memo() {
     assert!(!strict.core().paint.keep.or_init().scan_flag(idx_of(&strict, "body"), SCAN_CLEAN), "parent of changed node must repaint");
 
     let toolbar_i = idx_of(&strict, "toolbar");
-    let toolbar_len = strict.core().paint.keep.or_init().end[toolbar_i] as usize - toolbar_i;
+    let toolbar_len = strict.core().paint.keep.or_init().subtree_len[toolbar_i] as usize;
     let status_i = idx_of(&strict, "status");
-    let status_len = strict.core().paint.keep.or_init().end[status_i] as usize - status_i;
+    let status_len = strict.core().paint.keep.or_init().subtree_len[status_i] as usize;
     assert_eq!(
         copy.core().paint.keep.or_init().last_kept,
         toolbar_len + status_len,

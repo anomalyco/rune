@@ -600,7 +600,7 @@ pub(super) fn rebase_plain_subtree(
         let (idx, old_idx) = (i + d2, o + d2);
         let p = k.prev[old_idx];
         let mut ps = k.prev_shift[old_idx];
-        let pr = idx - (p.up as usize);
+        let pr = p.parent_slot.wrapping_add(deltas.node_delta()) as usize;
         let old_h = k.inh[old_idx];
         #[cfg(debug_assertions)]
         {
@@ -782,7 +782,7 @@ pub(super) fn rebase_plain_subtree(
             deltas,
             &k.prev_rec_extras,
             &mut k.rec_extras,
-            p.up,
+            pr as u32,
             new_inh,
             false,
         );

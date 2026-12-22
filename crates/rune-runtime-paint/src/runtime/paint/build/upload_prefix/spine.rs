@@ -120,7 +120,7 @@ impl PaintBuildUploadPrefixSpineCoreExt for RuntimeCore {
                 }
                 verified_parent = Some(p);
             }
-            let (end, was_end) = (now.end as usize, was.end as usize);
+            let (end, was_end) = (now.end_from(i), was.end_from(o));
             if end <= i || end > n || was_end <= o || was_end > k.prev.len() {
                 break;
             }
@@ -219,10 +219,8 @@ impl PaintBuildUploadPrefixSpineCoreExt for RuntimeCore {
             let Some(&was_child) = k.prev.get(co) else {
                 break;
             };
-            if was_child.up == 0
-                || co < was_child.up as usize
-                || co - was_child.up as usize != o
-                || k.recs[fc].end as usize <= fc
+            if was_child.parent_slot != o as u32
+                || k.recs[fc].subtree_len == 0
                 || k.recs[fc].capture_slot() != 0
                 || was_child.capture_slot() != 0
                 || !certify::exported_inh_exact_eq(self, i, o)

@@ -305,7 +305,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let end = k.recs[v].end as usize;
+            let end = k.recs[v].end_from(v);
             if end <= v + 1 || end > self.tree.live_len() { continue; }
             if self.tree.has_above {
                 let deps = above_deps.get_or_insert_with(|| { let mut d = self.collect_above_dep_targets(); rune_core::sort::sort_usize(&mut d); d });
@@ -355,7 +355,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
             while c < end {
                 let cr = k.recs[c];
                 let cr_inst = cr.inst(&k.rec_extras);
-                if !cr.keep() || cr.capture_slot() != 0 || cr_inst[0] != ie || cr.end as usize <= c
+                if !cr.keep() || cr.capture_slot() != 0 || cr_inst[0] != ie || cr.subtree_len == 0
                     || !extend_span(&mut hs, cr.hits(&k.rec_extras))
                     || !extend_span(&mut ws, cr.wheel(&k.rec_extras))
                     || !extend_span(&mut os, cr.overlay(&k.rec_extras))
@@ -366,7 +366,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     break;
                 }
                 ie = cr_inst[1];
-                c = cr.end as usize;
+                c = cr.end_from(c);
             }
             if !contiguous || c != end { continue; }
             let vis_clip = vinh_paint_clip;
@@ -414,7 +414,7 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
                     else { ok = false; break; }
                 } else {
                     if (sr.flags & SHIFT_VIS) == 0 { ok = false; break; }
-                    let has_kids = j + 1 < rec.end as usize;
+                    let has_kids = rec.has_children();
                     let own_inst = if has_kids { rec.inst_start != k.recs[j + 1].inst_start } else { rec.inst_end(&k.rec_extras) > rec.inst_start };
                     let own_hit = rec.own_hit();
                     let transparent = !own_inst && !own_hit && m.text().is_none()

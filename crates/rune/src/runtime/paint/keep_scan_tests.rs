@@ -536,7 +536,7 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
     let mut rec_empty = PaintRec {
         id: NodeId(10),
         inst_start: 12,
-        end: 4,
+        subtree_len: 4,
         ..PaintRec::default()
     };
     rec_empty.store_ranges(&mut prev_extras, [[0, 0]; 7], 0, 16);
@@ -545,7 +545,7 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
     let mut rec_full = PaintRec {
         id: NodeId(11),
         inst_start: 12,
-        end: 6,
+        subtree_len: 6,
         ..PaintRec::default()
     };
     rec_full.set_capture_slot(3);
@@ -571,8 +571,8 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
             assert_eq!(ex_fast, ex_ref, "{label}: extras mismatch");
             assert_eq!(r_fast.inst(&ex_fast), r_ref.inst(&ex_ref), "{label}: inst mismatch");
             assert_eq!(r_fast.glyphs(&ex_fast), r_ref.glyphs(&ex_ref), "{label}: glyphs mismatch");
-            assert_eq!(r_fast.end, r_ref.end, "{label}: end mismatch");
-            assert_eq!(r_fast.up, r_ref.up, "{label}: up mismatch");
+            assert_eq!(r_fast.subtree_len, r_ref.subtree_len, "{label}: subtree_len mismatch");
+            assert_eq!(r_fast.parent_slot, r_ref.parent_slot, "{label}: parent_slot mismatch");
             assert_eq!(r_fast.inh, r_ref.inh, "{label}: inh mismatch");
             assert_eq!(r_fast.extra_base(), r_ref.extra_base(), "{label}: extra_base mismatch");
             assert_eq!(r_fast.range_mask, r_ref.range_mask, "{label}: range_mask mismatch");
@@ -991,7 +991,7 @@ fn same_topo_structural_detection_and_end_reuse_across_commits() {
             let k = copy.core().paint.keep.or_init();
             assert!(k.on, "{label}: PaintKeep must be active");
             assert_eq!(k.last_same_topo, expect_same_topo, "{label}: last_same_topo mismatch");
-            assert_eq!(k.end, oracle_ends(&copy.core().tree.nodes), "{label}: k.end diverged from stack oracle");
+            assert_eq!(k.subtree_len, oracle_ends(&copy.core().tree.nodes).into_iter().enumerate().map(|(i, e)| e - i as u32).collect::<Vec<_>>(), "{label}: k.subtree_len diverged from stack oracle");
             assert_eq!(k.end_nodes_gen, Some(copy.core().tree.nodes_gen()), "{label}: end_nodes_gen not synced");
         }
         assert_eq!(copy.paint_keep_mismatches(), 0, "{label}: strict mismatch");

@@ -103,7 +103,7 @@ fn snap_offscreen_edge_pow2(v: f32, snapped: f32, s: f32, q: f32, inv_q: f32, ca
     if y_out && !(y_toward && !x_out) {
         return true;
     }
-    !shift::has_x_expanding_text(&rt.tree, i..rt.paint.keep.or_init().end[i] as usize)
+    !shift::has_x_expanding_text(&rt.tree, i..i + rt.paint.keep.or_init().subtree_len[i] as usize)
 }
 
 #[inline(always)]
@@ -258,7 +258,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         {
             return None;
         }
-        let end = k.end.get(i).copied().unwrap_or(0) as usize;
+        let end = i + k.subtree_len.get(i).copied().unwrap_or(0) as usize;
         if end <= i || end > n_nodes || (tree_order && k.cur_paint_index.saturating_add(end - i) > n_nodes) {
             return None;
         }
@@ -405,8 +405,8 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 own: k.own_at[j],
                 inh: enter_inh,
                 epoch: n.epoch,
-                up: n.parent().map_or(0, |pr| (j - pr) as u32),
-                end: k.end[j],
+                parent_slot: n.parent().map_or(NONE, |pr| pr as u32),
+                subtree_len: k.subtree_len[j],
                 inst_start: inst_pos,
                 extra_base_and_slot: PaintRec::pack_extra_base_and_slot(EXTRA_NONE, capture_slot),
                 inst_len: 0,

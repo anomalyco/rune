@@ -20,7 +20,7 @@ use rune_paint::Instance;
 
 use crate::runtime::paint::inh::{Inh, InhCold, InhMod};
 use crate::runtime::paint::state::{BitVec, StickyFrameTable};
-use crate::runtime::types::{Node, NodeGeom, TreeState};
+use crate::runtime::types::{Node, NodeGeom, SlotTopo, TreeState};
 use crate::text::{MAX_OVERFLOW_PAGES, TextLayout, TextSystem};
 
 use super::buffers::SceneStamp;
@@ -287,7 +287,7 @@ pub(super) fn capture_incremental(
                 None => {
                     origin_stack.clear();
                     moved_stack.clear();
-                    prev_recs[ou].up == 0
+                    prev_recs[ou].parent_slot == NONE
                 }
                 Some(pr) => {
                     while let Some(&top) = moved_stack.last() {
@@ -313,9 +313,7 @@ pub(super) fn capture_incremental(
                             pr_o != NONE && {
                                 let pr_ou = pr_o as usize;
                                 let r = prev_recs[ou];
-                                r.up > 0
-                                    && (ou as u32) >= r.up
-                                    && (ou as u32) - r.up == pr_o
+                                r.parent_slot == pr_o
                                     && prev_recs.get(pr_ou).is_some_and(|rp| rp.id == pr_id)
                                     && prev_stamps.get(pr_ou).is_some_and(|ps| {
                                         ps.rect[0] != NAN_BITS
@@ -488,7 +486,7 @@ struct ParkedPaintFrame {
     prev_default_ring: Option<NodeId>,
     prev_link_nodes: [Option<NodeId>; 2],
 
-    prev: Vec<PaintRec>,
+    prev: Vec<PaintRec>, prev_topo: Vec<SlotTopo>, prev_root_slot: Option<u32>,
     prev_rec_extras: Vec<[u32; 2]>,
     prev_shift: Vec<ShiftRec>,
     prev_shift_origins: Vec<[f32; 4]>,
@@ -532,7 +530,7 @@ impl ParkedPaintFrame {
     /// cloning any `Vec` out of `k`.
     fn estimated_bytes(k: &PaintKeep) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(vl(&k.prev))
+            .saturating_add(vl(&k.prev)).saturating_add(vl(&k.prev_topo))
             .saturating_add(vl(&k.prev_rec_extras))
             .saturating_add(vl(&k.prev_shift))
             .saturating_add(vl(&k.prev_shift_origins))
@@ -562,7 +560,7 @@ impl ParkedPaintFrame {
 
     fn compute_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
-            .saturating_add(vb(&self.prev))
+            .saturating_add(vb(&self.prev)).saturating_add(vb(&self.prev_topo))
             .saturating_add(vb(&self.prev_rec_extras))
             .saturating_add(vb(&self.prev_shift))
             .saturating_add(vb(&self.prev_shift_origins))
@@ -609,7 +607,7 @@ impl ParkedPaintFrame {
             prev_focus_flags: k.prev_focus_flags,
             prev_default_ring: k.prev_default_ring,
             prev_link_nodes: k.prev_link_nodes,
-            prev: k.prev.clone(),
+            prev: k.prev.clone(), prev_topo: k.prev_topo.clone(), prev_root_slot: k.prev_root_slot,
             prev_rec_extras: k.prev_rec_extras.clone(),
             prev_shift: k.prev_shift.clone(),
             prev_shift_origins: k.prev_shift_origins.clone(),
@@ -656,7 +654,7 @@ impl ParkedPaintFrame {
         swap(&mut self.prev_default_ring, &mut k.prev_default_ring);
         swap(&mut self.prev_link_nodes, &mut k.prev_link_nodes);
 
-        swap(&mut self.prev, &mut k.prev);
+        swap(&mut self.prev, &mut k.prev); swap(&mut self.prev_topo, &mut k.prev_topo); swap(&mut self.prev_root_slot, &mut k.prev_root_slot);
         swap(&mut self.prev_rec_extras, &mut k.prev_rec_extras);
         swap(&mut self.prev_shift, &mut k.prev_shift);
         swap(&mut self.prev_shift_origins, &mut k.prev_shift_origins);
@@ -702,6 +700,7 @@ impl ParkedPaintFrame {
         k.fits_stamp = None;
         k.old_identity_len = None;
         k.end_nodes_gen = None;
+        k.end_present_len = 0; k.prev_topo_gen = None;
         k.base_cache = None;
         k.prev_lifted_gen = None;
         k.prev_paint_epoch = None;

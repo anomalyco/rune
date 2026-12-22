@@ -353,7 +353,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
     while j < ctx.end {
         check_node_pose(rt, ctx, j, snap_boxes)?;
         let (m, mrec) = (rt.tree.node(j), k.recs[j]);
-        let mend = mrec.end as usize;
+        let mend = mrec.end_from(j);
         if mrec.id != m.id || mrec.capture_slot() != 0 || mend <= j || mend > ctx.end
             || !rt.paint.seen.get(j).copied().unwrap_or(false) { return None; }
         let d = rt.paint.drawn[j];
@@ -467,7 +467,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
         has_text |= m.text().is_some() || (sr.flags & HAS_ATLAS_GLYPH) != 0;
         has_pi |= node_pointer_interactive(m);
         let d = rt.paint.drawn[j];
-        let b = if j + 1 < rec.end as usize && m.text().is_none() {
+        let b = if rec.has_children() && m.text().is_none() {
             [d[0] * ctx.s - 2.0, d[1] * ctx.s - 2.0, (d[0] + d[2]) * ctx.s + 2.0, (d[1] + d[3]) * ctx.s + 2.0]
         } else { sr.bounds };
         vis_bounds = shift::union_bounds(vis_bounds, b);
@@ -560,7 +560,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             let Some(parent) = vn.parent() else { continue };
             let Some(source) = offset_slot_source(self, v, parent) else { continue };
             let vrec = k.recs[v];
-            let end = vrec.end as usize;
+            let end = vrec.end_from(v);
             if vrec.id != vn.id || vrec.capture_slot() != 0 || end <= v || end > self.tree.live_len()
                 || end != subtree_end(&self.tree, v) || !self.paint.seen.get(v).copied().unwrap_or(false) { continue; }
             let [is, ie] = vrec.inst(&k.rec_extras);

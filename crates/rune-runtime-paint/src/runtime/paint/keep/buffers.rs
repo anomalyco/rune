@@ -337,6 +337,8 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap(&mut self.scroll.sticky_frame, &mut k.sticky_frame);
         swap(&mut k.recs, &mut k.prev);
         swap(&mut k.shift, &mut k.prev_shift);
+        swap(&mut k.cur_topo, &mut k.prev_topo);
+        swap(&mut k.cur_topo_gen, &mut k.prev_topo_gen);
         // Reserve twin headroom across swap buffers (never copying stale peak capacity).
         swap_twin(&mut k.rec_extras, &mut k.prev_rec_extras, true, 64);
         swap_twin(&mut self.hit.hits, &mut k.hits, false, 64);
@@ -395,6 +397,8 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.sticky_remap.resize(k.sticky_frame.frames_len(), 0);
         k.prev_vp = k.vp;
         k.prev_nodes_gen = k.cur_nodes_gen.take();
+        k.prev_root_slot = k.cur_root_slot.take();
+        k.clear_dirty_slots();
         k.prev_max_id = k.cur_max_id;
         k.cur_max_id = 0;
         k.hi = 0;
@@ -537,7 +541,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
 }
 
 #[inline]
-fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
+pub(super) fn resize_no_zerofill<T: Clone>(v: &mut Vec<T>, n: usize, default: T) {
     reserve_twin_headroom(v, n, 64);
     if v.len() > n { v.truncate(n); } else if v.len() < n { v.resize(n, default); }
 }

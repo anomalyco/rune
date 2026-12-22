@@ -61,7 +61,7 @@ pub(super) struct MutColdNode {
     (clip_or_fade && reclip::blocked_by_sticky(rt, i))
         || (rt.tree.has_sticky && rt.scroll.holding() && rt.scroll.requests.keeps().any(|kp| {
             kp.hold.as_ref().is_some_and(|h| rt.tree.index_of_path(&h.path).is_none_or(|hi| {
-                let he = k.end.get(hi).copied().unwrap_or(hi as u32 + 1) as usize;
+                let he = hi + k.subtree_len.get(hi).copied().unwrap_or(1) as usize;
                 (i <= hi && hi < end) || (hi <= i && i < he)
             }))
         }))

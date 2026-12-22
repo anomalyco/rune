@@ -221,7 +221,7 @@ pub(super) fn apply_scroll_slow(rt: &mut RuntimeCore, sl: &SlowSlot<'_>, step: &
     let mut layer_end = 0usize;
     for (d, j) in (sl.node + 1..sl.end).enumerate() {
         if has_layer && (rt.paint.keep.or_init().shift[j].flags & SELF_LAYER) != 0 {
-            layer_end = layer_end.max(rt.paint.keep.or_init().recs[j].end as usize);
+            layer_end = layer_end.max(rt.paint.keep.or_init().recs[j].end_from(j));
         }
         let mut h = rt.paint.inh_scratch[j];
         let old_d = rt.paint.drawn[j];

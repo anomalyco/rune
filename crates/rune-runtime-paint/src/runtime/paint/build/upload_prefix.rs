@@ -148,7 +148,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             match parent {
                 None => (n > 0).then_some(0),
                 Some(p) => {
-                    let end = self.paint.keep.or_init().recs[p].end as usize;
+                    let end = self.paint.keep.or_init().recs[p].end_from(p);
                     (end > p + 1 && end <= n).then_some(p + 1)
                 }
             }
@@ -544,9 +544,8 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 || k.shift
                     .first()
                     .is_none_or(|sr| (sr.flags & shift::HAS_LAYER) != 0)
-                || k.recs
-                    .first()
-                    .is_none_or(|r| r.end as usize != self.tree.live_len()));
+                || self.tree.root_slot().and_then(|rs| k.recs.get(rs))
+                    .is_none_or(|r| r.subtree_len as usize != self.tree.live_len()));
         (prefix_len, suffix_len, prefix_has_layers)
     }
 
@@ -705,7 +704,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             if (r_inst[0] as usize) <= inst_idx && inst_idx < (r_inst[1] as usize) {
                 break;
             }
-            cur = self.next_paint_sibling(tree_order, cur, rec.end as usize, n)?;
+            cur = self.next_paint_sibling(tree_order, cur, rec.end_from(cur), n)?;
         }
         for _ in 0..n {
             let rec = k.recs[cur];
@@ -713,7 +712,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 let r_inst = rec.inst(&k.rec_extras);
                 return Some((r_inst[0] as usize, r_inst[1] as usize));
             }
-            let parent_end = rec.end as usize;
+            let parent_end = rec.end_from(cur);
             let mut child = self.first_paint_child(tree_order, Some(cur), n);
             let mut next_cur = None;
             while let Some(c) = child {
@@ -723,7 +722,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                     next_cur = Some(c);
                     break;
                 }
-                child = self.next_paint_sibling(tree_order, c, crec.end as usize, parent_end);
+                child = self.next_paint_sibling(tree_order, c, crec.end_from(c), parent_end);
             }
             cur = next_cur?;
         }

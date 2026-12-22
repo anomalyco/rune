@@ -629,7 +629,7 @@ fn origin_stack_truncate_on_offscreen_bailout_and_fast_rect_parity() {
         let k = core.paint.keep.or_insert();
         (k.recording, k.on, k.in_lifted) = (true, true, false);
         k.recs[off_i].set_keep(true);
-        let end = k.end[off_i] as usize;
+        let end = off_i + k.subtree_len[off_i] as usize;
         assert_eq!(end, off_i + 4);
         if k.scan_flags.len() < n_nodes { k.scan_flags.resize(n_nodes, SCAN_KEEP); }
         for f in &mut k.scan_flags[off_i..end] { *f |= SCAN_KEEP; }

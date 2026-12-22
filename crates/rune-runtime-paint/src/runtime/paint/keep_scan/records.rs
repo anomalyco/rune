@@ -70,11 +70,12 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
 /// Any descendant whose recorded range contains that folded primitive now points at an instance
 /// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
 /// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
-#[doc(hidden)] pub fn unmark_after(k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
+#[doc(hidden)] pub fn unmark_after(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
     let hi = k.hi.max(owner + 1);
     let has_direct_fills = !k.direct_fill_slots.is_empty();
-    for rec in &mut k.recs[owner + 1..hi] {
-        if rec.capture_slot() != owner_slot { continue; }
+    let mut visit = |j: usize| {
+        let Some(rec) = k.recs.get_mut(j) else { return };
+        if rec.capture_slot() != owner_slot { return; }
         rec.unmark_inst_after(&mut k.rec_extras, start);
         if has_direct_fills && !rec.keep() {
             let inst = rec.inst(&k.rec_extras);
@@ -82,12 +83,23 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
                 k.direct_fill_slots.remove(&rec.id);
             }
         }
+    };
+    if tree.topo_is_synced() {
+        for j in tree.walk_preorder(owner).skip(1) { visit(j); }
+    } else {
+        for j in owner + 1..hi { visit(j); }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(any(test, feature = "test-helpers"))]
     { k.unmarked += 1; }
+    // Only check slots at/past `hi` (unopened this paint): an earlier resident `.cache()`
+    // truncation in `close_cached_layer` may leave its already-closed descendants below `hi`
+    // with stale pre-truncation `inst` indices above a later sibling layer's `start`.
     #[cfg(any(test, feature = "test-helpers"))]
-    assert!(k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)), "paint keep: a record past {hi} follows layer {owner}'s marker");
+    assert!(
+        k.recs[hi..].iter().all(|r| r.inst(&k.rec_extras).iter().all(|&v| v as usize <= start)),
+        "paint keep: a record past {hi} follows layer {owner}'s marker"
+    );
 }
 
 /// Returns `true` when every non-empty `ReusedSpan` has a non-overflowing
@@ -213,7 +225,7 @@ impl PaintKeep {
     #[inline]
     #[doc(hidden)] pub fn leaf_splice_info(&self, i: usize) -> Option<(NodeId, u32, [u32; 2], u64, bool)> {
         let r = self.recs.get(i)?;
-        Some((r.id, r.end, r.inst(&self.rec_extras), r.inh, r.keep()))
+        Some((r.id, r.subtree_len, r.inst(&self.rec_extras), r.inh, r.keep()))
     }
 
     /// Maps an emitted `instance_index` back to the deepest recorded node whose subtree span
@@ -259,23 +271,21 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         if delta != 0 {
             let mut deepest_relocated = None;
-            for (r_idx, rec) in k.recs.iter_mut().enumerate() {
-                if rec.capture_slot() != 0 { continue; }
-                if r_idx < i {
-                    if rec.end as usize > i {
-                        let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
-                        if rec.set_inst_end(&mut k.rec_extras, new_end) {
-                            rec.set_kept_copy(false);
-                            deepest_relocated = Some(r_idx);
-                        }
-                    }
-                } else if r_idx == i {
+            let mut cur = Some(i);
+            while let Some(idx) = cur {
+                if let Some(rec) = k.recs.get_mut(idx) && rec.capture_slot() == 0 {
                     let new_end = (rec.inst_end(&k.rec_extras) as isize + delta) as u32;
                     if rec.set_inst_end(&mut k.rec_extras, new_end) {
                         rec.set_kept_copy(false);
-                        deepest_relocated = Some(r_idx);
+                        deepest_relocated.get_or_insert(idx);
                     }
-                } else {
+                }
+                cur = self.tree.parent_of(idx);
+            }
+            let mut seen_i = false;
+            for j in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
+                if j == i { seen_i = true; continue; }
+                if seen_i && let Some(rec) = k.recs.get_mut(j) && rec.capture_slot() == 0 {
                     rec.shift_inst(&mut k.rec_extras, delta);
                 }
             }
@@ -367,9 +377,9 @@ impl PaintKeepScanRecordsDebugCoreExt for RuntimeCore {
         let prev = prev_paint_slices(&self.paint, was);
         let range = |a: [u32; 2]| a[0] as usize..a[1] as usize;
         let mut differ = Vec::new();
-        if !self.keep_check_instances_match(o, k.end[r] as usize - r, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
+        let len = k.subtree_len[r] as usize;
+        if !self.keep_check_instances_match(o, len, was.inst_start, &self.instances[range(now.inst(&k.rec_extras))], prev.instances) { differ.push("instances"); }
         self.check_kept_hits(now, was, &mut differ, |a, b| a == b);
-        let len = k.end[r] as usize - r;
         if self.paint.drawn[r..r + len] != k.drawn[o..o + len] || !self.paint.kept_drawn_scale_eq(r, o, len) || !self.paint.kept_seen_eq(r, o, len) { differ.push("drawn rects"); }
         if (0..len).any(|d| inh_key(&self.paint.inh_scratch[r + d], &self.paint.inh_mods, &self.paint.inh_clips, &self.paint.inh_cold) != inh_key(&k.inh[o + d], &k.inh_mods, &k.inh_clips, &k.inh_cold)) { differ.push("inherited state"); }
         if self.tree.has_sticky && (0..len).any(|d| self.scroll.sticky_frame[r + d] != k.sticky_frame[o + d]) { differ.push("sticky frames"); }

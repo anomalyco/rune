@@ -21,7 +21,7 @@ fn node_idx_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
 
 fn subtree_range<S: 'static>(rt: &Runtime<S>, key: &str) -> (usize, usize) {
     let idx = node_idx_by_key(rt, key);
-    let end = rt.paint.keep.or_init().recs[idx].end as usize;
+    let end = rt.paint.keep.or_init().recs[idx].end_from(idx);
     assert!(end > idx + 1, "expected {key:?} to have descendants (idx={idx}, end={end})");
     (idx, end)
 }

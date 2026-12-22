@@ -47,27 +47,26 @@ impl PaintRec {
 /// Propagates missing `SCAN_CLEAN` and `SCAN_LAYOUT_CAND` bottom-up across `0..n`, then strips
 /// both when `!prev[o].keep()` *after* notifying `parent` so folded-layer descendants cleared by
 /// `unmark_after` do not poison their keepable owner (`keep_close` already propagated real `!keep()`).
-#[doc(hidden)] pub fn propagate_scan_flags(same_topo_and_end: bool, tree: &crate::runtime::types::TreeState, prev: &[PaintRec], old: &[u32], end: &[u32], flags: &mut [u8]) {
+#[doc(hidden)] pub fn propagate_scan_flags(same_topo_and_end: bool, tree: &crate::runtime::types::TreeState, prev: &[PaintRec], old: &[u32], subtree_len: &[u32], prev_topo: &[crate::runtime::types::SlotTopo], flags: &mut [u8]) {
     const PAIR: u8 = SCAN_CLEAN | SCAN_LAYOUT_CAND;
-    let n = tree.live_len();
+    let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(tree);
     if same_topo_and_end {
-        for i in (0..n).rev() {
+        while let Some(i) = rev.next(tree) {
             #[cfg(debug_assertions)]
-            debug_assert_eq!(prev[i].end, end[i]);
+            debug_assert_eq!(prev[i].subtree_len, subtree_len[i]);
             let f = flags[i];
             let clear = !f & PAIR;
-            if clear != 0 && let Some(p) = tree.node(i).parent() { flags[p] &= !clear; }
+            if clear != 0 && let Some(p) = tree.parent_of(i) { flags[p] &= !clear; }
             if (f & PAIR) != 0 && !prev[i].keep() { flags[i] = f & !PAIR; }
         }
         return;
     }
-    for i in (0..n).rev() {
+    while let Some(i) = rev.next(tree) {
         let o = old[i];
         let mut f = flags[i];
-        if (f & PAIR) != 0 && prev[o as usize].end - o != end[i] - i as u32 { f &= !PAIR; flags[i] = f; }
-        if let Some(p) = tree.node(i).parent() {
-            let up = (i - p) as u32;
-            let same_slot = o != NONE && prev[o as usize].up == up && old[p] != NONE && o >= up && o - up == old[p];
+        if (f & PAIR) != 0 && prev[o as usize].subtree_len != subtree_len[i] { f &= !PAIR; flags[i] = f; }
+        if let Some(p) = tree.parent_of(i) {
+            let same_slot = o != NONE && old[p] != NONE && prev[o as usize].parent_slot == old[p] && topo::same_prev_sibling(tree, prev_topo, old, i, o as usize);
             let clear = if same_slot { !f & PAIR } else { PAIR };
             if clear != 0 { flags[p] &= !clear; }
         }
@@ -197,7 +196,7 @@ fn plan_layout_shift(
     let k = rt.paint.keep.or_init();
     let (len, r, sr) = (end - i, k.prev[o], k.prev_shift[o]);
     let (pmod, sr_origin) = (rt.paint.inh_mod_of(pinh), k.prev_origin_of(sr));
-    if !r.keep() || r.capture_slot() != 0 || r.end as usize - o != len
+    if !r.keep() || r.capture_slot() != 0 || r.subtree_len as usize != len
         || (!rt.tree.has_sticky && o < k.sticky_frame.len() && k.sticky_frame.raw_idx(o) != 0)
         || rt.paint.is_snapshot()
         || pmod.scale != 1.0 || pinh.scale_motion != ScaleMotion::Still || pmod.turn != 0
@@ -309,7 +308,7 @@ fn plan_layout_shift(
         if let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain)
             && let Some((orx, crx)) = cold::check_paint_contain(rt, pc, (n, &p, &old_h, old_c), (sr.contain, contain_x_shifted, has_self_contain, in_self_before, pcold.in_scroll), (steps, pow2), (ddx, ddx_px, s))?
         {
-            self_contain_end = self_contain_end.max((k.prev[old_j].end as usize).saturating_sub(o));
+            self_contain_end = self_contain_end.max(d + k.prev[old_j].subtree_len as usize);
             (node_in_self, root_is_self_contain, ent_sp, node_old_rx, node_cur_rx) = (true, root_is_self_contain || d == 0, None, orx, crx);
         }
         let node_shift_contain_x = contain_x_shifted || node_in_self;
@@ -469,7 +468,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
         pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize,
     ) -> Option<Option<usize>> {
-        let (o, end) = { let k = self.paint.keep.or_init(); (k.old[i] as usize, k.end[i] as usize) };
+        let (o, end) = { let k = self.paint.keep.or_init(); (k.old[i] as usize, i + k.subtree_len[i] as usize) };
         let plan = plan_layout_shift(self, i, o, end, pinh, pinh_clips, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)), inh, inh_base)?;
         let r_imgs = { let k = self.paint.keep.or_init(); k.prev[o].images(&k.prev_rec_extras) };
         let (needs_images, imgs) = (r_imgs[1] > r_imgs[0] && plan.sp.mode == shift::ShiftMode::Visible, r_imgs[0] as usize..r_imgs[1] as usize);
@@ -503,10 +502,10 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         let (mut layer_end, mut round_end, mut self_contain_end, mut depth, mut stack) = (0usize, 0usize, 0usize, 0usize, [(0usize, None::<pixel_snap::Parent>, false, [0.0f32; 2]); MAX_STACK_DEPTH]);
         for d in 0..len {
             let (idx, old_idx) = (i + d, o + d);
-            if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
-            if shift_round && (self.tree.node(idx).vis.clip_radius.is_some() || self.tree.node(idx).vis.clip_corners.is_some()) { round_end = round_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
+            if has_layer && (k.prev_shift[old_idx].flags & shift::SELF_LAYER) != 0 { layer_end = layer_end.max(d + k.prev[old_idx].subtree_len as usize); }
+            if shift_round && (self.tree.node(idx).vis.clip_radius.is_some() || self.tree.node(idx).vis.clip_corners.is_some()) { round_end = round_end.max(d + k.prev[old_idx].subtree_len as usize); }
             let is_self_origin = has_self_contain && self.tree.node(idx).vis.cold.get().and_then(|vc| vc.paint_contain) == Some(crate::el::PaintContain::SelfOrigin);
-            if is_self_origin { self_contain_end = self_contain_end.max((k.prev[old_idx].end as usize).saturating_sub(o)); }
+            if is_self_origin { self_contain_end = self_contain_end.max(d + k.prev[old_idx].subtree_len as usize); }
             let shift_contain_x = sp.ddx != 0.0 && (sp.contain_x_shifted || d < self_contain_end);
             let (ent_sp, ent_steps, ent_self_origin) = if d == 0 { (plan.entering_snap_parent, plan.entering_steps, root_self_origin) } else {
                 let pr = self.tree.node(idx).parent().unwrap();
@@ -556,7 +555,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             if idx + 1 < end && self.tree.node(idx + 1).parent() == Some(idx) { stack[depth] = (idx, new_sp, steps, cur_self_origin); depth += 1; }
         }
         if sp.mode == shift::ShiftMode::Visible && !pow2 && (r.range_mask & RANGE_HIT_ANY) != 0 { recompute_non_pow2_hits_cold(self, i, sp.outer_clip, bases, s); }
-        let (root_up, k) = (self.tree.node(i).parent().map_or(0, |pr| (i - pr) as u32), self.paint.keep.or_insert());
+        let (root_parent, k) = (self.tree.parent_of(i).map_or(NONE, |pr| pr as u32), self.paint.keep.or_insert());
         let deltas = reclip::RebaseDeltas::new(r.inst_start, r.extra_starts(&k.prev_rec_extras), bases, o, i);
         for d in 0..len {
             let (idx, p, mut ps) = (i + d, k.prev[o + d], k.prev_shift[o + d]);
@@ -576,7 +575,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
             };
             k.shift[idx] = ps;
             shift::sync_own_inh_handle(&self.tree, &self.paint.inh_scratch, &mut k.shift, idx, i);
-            k.recs[idx] = p.rebase_with_deltas(&deltas, &k.prev_rec_extras, &mut k.rec_extras, if d == 0 { root_up } else { p.up }, new_inh, false);
+            k.recs[idx] = p.rebase_with_deltas(&deltas, &k.prev_rec_extras, &mut k.rec_extras, if d == 0 { root_parent } else { p.parent_slot.wrapping_add(deltas.node_delta()) }, new_inh, false);
         }
         self.finish_kept_copy(i, o, len, r.inst_start, bases[0], (sp.mode == shift::ShiftMode::Visible).then_some([sp.shift_x, sp.shift_y]));
     }

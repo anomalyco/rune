@@ -146,7 +146,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 ok = false;
                 break;
             }
-            let Some((rec_id, rec_end, rec_inst, rec_inh, rec_keep)) =
+            let Some((rec_id, rec_len, rec_inst, rec_inh, rec_keep)) =
                 self.paint.keep.or_init().leaf_splice_info(i)
             else {
                 ok = false;
@@ -157,7 +157,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 break;
             };
             if rec_id != n.id
-                || rec_end as usize != i + 1
+                || rec_len != 1
                 || slot.epoch != n.epoch
                 || slot.inh != rec_inh
                 || slot.scale_bits != scale_bits

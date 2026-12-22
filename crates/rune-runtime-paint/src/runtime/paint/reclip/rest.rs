@@ -182,8 +182,14 @@ impl PaintKeep {
         self.sticky_frame.shrink_clear(sticky_node_floor, sticky_frames_floor);
         self.seen.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
         self.subtree_unfit.shrink_tight_clear(if idle_rest { 64 } else { headroom_1_125(live_nodes, 64) });
+        self.dirty_slots.shrink_tight_clear(0);
+        self.dirty_slots_valid = false;
+        shrink_live_vec(&mut self.cur_topo, 64, idle_rest);
+        shrink_twin_clear(&mut self.prev_topo, recs_live, 0, idle_rest);
+        self.prev_topo_gen = None;
+        self.prev_root_slot = None;
         shrink_twin_clear(&mut self.scan_flags, live_nodes, 64, idle_rest);
-        for v in [&mut self.old, &mut self.end] {
+        for v in [&mut self.old, &mut self.subtree_len] {
             shrink_twin_clear(v, live_nodes, 64, idle_rest);
         }
         shrink_twin_clear(&mut self.own_at, live_nodes, 64, idle_rest);
@@ -215,6 +221,7 @@ impl PaintKeep {
         self.prev_nodes_gen = None;
         self.old_identity_len = None;
         self.end_nodes_gen = None;
+        self.end_present_len = 0;
         self.pending_direct_fill = None;
         if idle_rest {
             self.direct_fill_slots.clear();
@@ -252,7 +259,7 @@ impl PaintKeep {
             + vb(&self.shift) + vb(&self.prev_shift)
             + vb(&self.shift_origins) + vb(&self.prev_shift_origins) + vb(&self.origin_remap)
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
-            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + self.subtree_unfit.heap_bytes()
+            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + self.subtree_unfit.heap_bytes() + self.dirty_slots.heap_bytes()
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
             + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.shifted_cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
             + vb(&self.cur_virtual_origins) + vb(&self.prev_virtual_origins) + vb(&self.stepped_virtual_origins)
@@ -261,7 +268,7 @@ impl PaintKeep {
             + vb(&self.pages) + vb(&self.prev_pages) + vb(&self.images) + vb(&self.prev_images)
             + vb(&self.dot_cycles) + vb(&self.prev_dot_cycles)
             + vb(&self.moved) + self.prev_focus.as_ref().map_or(0, String::capacity)
-            + vb(&self.old) + vb(&self.end) + vb(&self.scan_flags) + vb(&self.own_at)
+            + vb(&self.old) + vb(&self.subtree_len) + vb(&self.cur_topo) + vb(&self.prev_topo) + vb(&self.scan_flags) + vb(&self.own_at)
             + vb(&self.open) + vb(&self.open_starts)
             + self.direct_fill_slots.capacity().saturating_mul(
                 std::mem::size_of::<(

@@ -91,7 +91,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         || (plan.flags & HAS_OUTLINE_GLYPH) != 0
         || k.in_lifted
         || (k.scan_flags[i] & SCAN_LIFTED_EXCL) != 0
-        || k.has_prev_dot_cycle_in(o, r0.end as usize)
+        || k.has_prev_dot_cycle_in(o, r0.end_from(o))
         || k.cycles.has_open_cycle()
         || k.cycles.open.is_some()
         || !rt.motion.flying.is_empty()
@@ -232,17 +232,18 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             break;
         }
         let (r_next, sr_next) = (k.prev[next_o], k.prev_shift[next_o]);
-        let next_end = k.end[next] as usize;
+        let next_len = k.subtree_len[next] as usize;
+        let next_end = next + next_len;
         let r_next_inst = r_next.inst(&k.prev_rec_extras);
         if !r_next.keep()
             || r_next.capture_slot() != slot
             || (has_sticky && k.sticky_frame.raw_idx(next_o) != first_sticky)
             || r_next.inh == plan.inh_full
             || (r_next.range_mask & (RANGE_HELP | RANGE_DROP | RANGE_IMAGES)) != 0
-            || next_end <= next
+            || next_len == 0
             || next_end > n
-            || (r_next.end as usize - next_o) != (next_end - next)
-            || k.has_prev_dot_cycle_in(next_o, r_next.end as usize)
+            || r_next.subtree_len as usize != next_len
+            || k.has_prev_dot_cycle_in(next_o, r_next.end_from(next_o))
             || r_next_inst[0] != inst_hi
             || (sr_next.inh_base ^ plan.growth_bottom_base_xor) != plan.inh_base
             || (plan.growth_bottom_changed && rt.paint.row_mask_at(next) >= 0.0)
@@ -438,7 +439,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
         if !closed.layout_vis() { k.recs[parent].set_layout_vis(false); }
         if closed.has_marker() { k.recs[parent].set_has_marker(true); }
         fold_into_parent_in(&rt.tree, &mut k.shift, closed, sib, parent);
-        sib = k.end[sib] as usize;
+        sib += k.subtree_len[sib] as usize;
     }
     if super::super::bank::ENABLED
         && !k.swapped_from_bank

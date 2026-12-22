@@ -9,7 +9,7 @@
 use rune_motion::NodeId;
 use crate::runtime::{RuntimeCore, paint::{PaintSlotExt, state::{BitVec, PaintState}}, types::{Node, TreeState}};
 use crate::text::TextSystem;
-use super::{MAX_CACHE_SPANS, NONE, PaintKeep, PaintRec, SCAN_CLEAN, SCAN_FITS, SCAN_KEEP, SCAN_LAYOUT_CAND, SCAN_MOVED, SCAN_RANGED, bank, layout_shift, log_level, logging, pages, reserve_twin_headroom, scan, shift};
+use super::{MAX_CACHE_SPANS, NONE, PaintKeep, PaintRec, SCAN_CLEAN, SCAN_FITS, SCAN_KEEP, SCAN_LAYOUT_CAND, SCAN_MOVED, SCAN_RANGED, bank, layout_shift, log_level, logging, pages, reserve_twin_headroom, scan, shift, topo};
 
 pub(super) struct UnrecordedCtx<'a> {
     pub(super) n: usize, pub(super) has_flights: bool,
@@ -92,10 +92,11 @@ pub(super) fn reset_verify(k: &mut PaintKeep, n: usize) {
 #[cfg(debug_assertions)] #[cold] #[inline(never)]
 pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_order: bool) {
     let mut expected = vec![false; n];
-    for j in 0..n {
-        if rt.tree.node(j).vis_flags.raise() || (tree_order && rt.paint.is_lifted_anchor(j)) || rt.tree.node(j).parent().is_some_and(|p| expected[p]) { expected[j] = true; }
+    for j in crate::runtime::paint::helpers::iter_all_slots(&rt.tree) {
+        if rt.tree.node(j).vis_flags.raise() || (tree_order && rt.paint.is_lifted_anchor(j)) || rt.tree.parent_of(j).is_some_and(|p| expected[p]) { expected[j] = true; }
     }
-    for j in (0..n).rev() { if expected[j] && let Some(p) = rt.tree.node(j).parent() { expected[p] = true; } }
+    let mut rev = crate::runtime::paint::helpers::RevAllSlots::new(&rt.tree);
+    while let Some(j) = rev.next(&rt.tree) { if expected[j] && let Some(p) = rt.tree.parent_of(j) { expected[p] = true; } }
     let flags = &rt.paint.keep.or_init().scan_flags;
     debug_assert!(
         expected.iter().enumerate().all(|(j, &e)| ((flags[j] & super::SCAN_LIFTED_EXCL) != 0) == e),
@@ -103,15 +104,17 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
     );
 }
 
-#[cold] #[inline(never)] pub(super) fn match_prev_topo_cold(k: &mut PaintKeep, tree: &TreeState, n: usize, same_topo_known: bool) -> bool {
+#[cold] #[inline(never)] pub(super) fn match_prev_topo_cold(k: &mut PaintKeep, tree: &TreeState, n: usize, same_topo_known: bool, prev_gen: Option<u64>, nodes_gen: u64) -> bool {
     if same_topo_known {
         k.old.clear(); reserve_twin_headroom(&mut k.old, n, 64); k.old.extend(0..n as u32);
         k.old_identity_len = Some(n);
+        if k.cur_topo_gen == prev_gen && k.cur_topo.len() == n { k.cur_topo_gen = Some(nodes_gen); }
+        if k.prev_topo_gen == prev_gen && k.prev_topo.len() == n { k.prev_topo_gen = Some(nodes_gen); }
         k.cur_max_id = k.prev_max_id;
         return true;
     }
     k.old_identity_len = None;
-    let (cur_max, struct_same) = scan::match_prev_ids(tree, &k.prev, k.prev_max_id, &mut k.old, &mut k.by_id);
+    let (cur_max, struct_same) = scan::match_prev_ids(tree, &k.prev, &k.prev_topo, k.prev_max_id, &mut k.old, &mut k.by_id);
     k.cur_max_id = cur_max;
     if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
     struct_same
@@ -206,19 +209,12 @@ pub(super) fn clamp_clean_chunk_end(rt: &RuntimeCore, scan_ctx: &scan::ScanCtx, 
     chunk_end
 }
 
-#[inline(always)] fn scan_one_node(rt: &mut RuntimeCore, scan_ctx: &scan::ScanCtx, i: usize, same_topo: bool, reuse_end: bool, evicted_pages: u32) {
-    let parent = rt.tree.node(i).parent();
+#[inline(always)] fn scan_one_node(rt: &mut RuntimeCore, scan_ctx: &scan::ScanCtx, i: usize, same_topo: bool, evicted_pages: u32) {
+    let parent = rt.tree.parent_of(i);
     let (own, fit) = scan::own_and_dynamic(rt, scan_ctx, i);
     let k = rt.paint.keep.or_insert();
-    k.own_at.push(own);
+    k.own_at[i] = own;
     if fit { k.scan_flags[i] |= SCAN_KEEP; }
-    if !reuse_end {
-        while let Some(&r) = k.open.last() && parent.is_none_or(|p| r > p) {
-            k.end[r] = i as u32;
-            k.open.pop();
-        }
-        k.open.push(i);
-    }
     let o = if same_topo { i as u32 } else { k.old[i] };
     let focus_or_link = (k.scan_flags[i] & SCAN_LAYOUT_CAND) != 0;
     k.scan_flags[i] &= !SCAN_LAYOUT_CAND;
@@ -232,22 +228,23 @@ pub(super) fn clamp_clean_chunk_end(rt: &RuntimeCore, scan_ctx: &scan::ScanCtx, 
     }
     if fit && o != NONE && !focus_or_link {
         let r = &k.prev[o as usize];
-        let up = parent.map_or(0, |p| (i - p) as u32);
+        let parent_slot = parent.map_or(NONE, |p| p as u32);
         if r.epoch == rt.tree.node(i).epoch && r.own == own
             && !pages::rec_touches_mask(r, &k.prev_rec_extras, &k.prev_pages, evicted_pages)
         {
             if same_topo {
-                if r.up == up {
+                if topo::prev_same_parent(*r, parent_slot) {
                     k.scan_flags[i] |= SCAN_LAYOUT_CAND;
                     if !moved { k.scan_flags[i] |= SCAN_CLEAN; }
                 }
             } else if let Some(p) = parent {
                 let po = k.old[p];
-                if po != NONE && r.up > 0 && o >= r.up && o - r.up == po {
-                    if r.up == up { k.scan_flags[i] |= SCAN_LAYOUT_CAND; }
-                    if !moved && (r.up == up || rt.tree.node(p).looping.is_none()) { k.scan_flags[i] |= SCAN_CLEAN; }
+                if po != NONE && topo::prev_same_parent(*r, po) {
+                    let same_pos = topo::same_prev_sibling(&rt.tree, &k.prev_topo, &k.old, i, o as usize);
+                    if same_pos { k.scan_flags[i] |= SCAN_LAYOUT_CAND; }
+                    if !moved && (same_pos || rt.tree.node(p).looping.is_none()) { k.scan_flags[i] |= SCAN_CLEAN; }
                 }
-            } else if r.up == 0 {
+            } else if topo::prev_same_parent(*r, NONE) {
                 k.scan_flags[i] |= SCAN_LAYOUT_CAND;
                 if !moved { k.scan_flags[i] |= SCAN_CLEAN; }
             }
@@ -255,11 +252,12 @@ pub(super) fn clamp_clean_chunk_end(rt: &RuntimeCore, scan_ctx: &scan::ScanCtx, 
     }
 }
 
-#[cold] #[inline(never)] pub(super) fn scan_slow_node(rt: &mut RuntimeCore, scan_ctx: &scan::ScanCtx, i: usize, same_topo: bool, reuse_end: bool, evicted_pages: u32) {
-    scan_one_node(rt, scan_ctx, i, same_topo, reuse_end, evicted_pages);
+#[cold] #[inline(never)] pub(super) fn scan_slow_node(rt: &mut RuntimeCore, scan_ctx: &scan::ScanCtx, i: usize, same_topo: bool, evicted_pages: u32) {
+    scan_one_node(rt, scan_ctx, i, same_topo, evicted_pages);
 }
-#[cold] #[inline(never)] pub(super) fn scan_all_nodes_slow(rt: &mut RuntimeCore, scan_ctx: &scan::ScanCtx, n: usize, same_topo: bool, reuse_end: bool, evicted_pages: u32) {
-    for i in 0..n { scan_one_node(rt, scan_ctx, i, same_topo, reuse_end, evicted_pages); }
+#[cold] #[inline(never)] pub(super) fn scan_all_nodes_slow(rt: &mut RuntimeCore, scan_ctx: &scan::ScanCtx, same_topo: bool, evicted_pages: u32) {
+    let mut slots = topo::AllSlots::new(&rt.tree);
+    while let Some(i) = slots.next(&rt.tree) { scan_one_node(rt, scan_ctx, i, same_topo, evicted_pages); }
 }
 
 #[cold] #[inline(never)] pub(super) fn sync_post_scan_growth_and_cache(paint: &mut PaintState, has_plain_own: bool, has_sparse: bool, has_cache: bool, (swap, overflow): (bool, bool)) {
