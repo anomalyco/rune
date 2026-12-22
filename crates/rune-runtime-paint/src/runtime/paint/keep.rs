@@ -461,7 +461,7 @@ impl PaintKeepCoreExt for RuntimeCore {
             if !cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n, n) {
                 (tree_order, has_lifted, layer_order_gen) = cold::recover_stale_layer_order(self, flying, live_n, n);
             }
-        } else if k.deferred_recs_stamp.is_some() { let _ = cold::prepare_deferred_recs(k, None, 0, 0, 0); }
+        } else if k.deferred_recs_stamp.is_some() { k.clear_deferred_recs(); }
         let k = self.paint.keep.or_insert();
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let (prev_paint_epoch, prev_layer_order_gen) = (k.prev_paint_epoch, k.cur_layer_order_gen);
