@@ -277,25 +277,59 @@ fn lite_line_view_extra_matches_linear_scan_across_layouts_and_hints() {
     assert_eq!(sparse.line(63).unwrap().break_reason(), BreakReason::Regular);
     assert_matches_linear(&sparse, "sparse-hinted");
 
-    // Stale, out-of-bounds, and sentinel hints fall back to ascending `partition_point`.
+    // Stale, out-of-bounds, and sentinel hints fall back to exact linear scan.
     sparse.lines[3].flags = HAS_EXTRA | (5u16 << EXTRA_SHIFT);
     sparse.lines[16].flags = HAS_EXTRA | (99u16 << EXTRA_SHIFT);
     sparse.lines[31].flags = HAS_EXTRA | (EXTRA_SENTINEL << EXTRA_SHIFT);
     sparse.lines[10].flags = HAS_EXTRA | (2u16 << EXTRA_SHIFT);
     assert_matches_linear(&sparse, "sparse-stale-and-sentinel");
 
-    // Duplicate `line_index` entries preserve first-match semantics even when hinted at the second.
+    // Unsorted manually populated `line_extras` (including `[1, 0]` and swapped hinted entries)
+    // remain exact without assuming ascending order.
+    let mut unsorted = BrokenParagraph::empty();
+    unsorted.lines = make_lines(8);
+    unsorted.line_extras = vec![make_extra(1, 12.0), make_extra(0, 7.0)];
+    assert_eq!(unsorted.line(0).unwrap().extra().unwrap().offset, 7.0);
+    assert_eq!(unsorted.line(1).unwrap().extra().unwrap().offset, 12.0);
+    assert_matches_linear(&unsorted, "unsorted-pair");
+
+    let mut swapped = BrokenParagraph::empty();
+    swapped.lines = make_lines(10);
+    swapped.line_extras = vec![make_extra(5, 50.0), make_extra(2, 20.0), make_extra(7, 70.0), make_extra(0, 5.0)];
+    swapped.lines[0].flags = HAS_EXTRA | (0u16 << EXTRA_SHIFT);
+    swapped.lines[5].flags = HAS_EXTRA | (3u16 << EXTRA_SHIFT);
+    assert_matches_linear(&swapped, "unsorted-swapped-hint");
+
+    // Duplicate `line_index` entries preserve first-match semantics for both unflagged unsorted
+    // lists and adjacent duplicates hinted at the second slot.
     let mut dups = BrokenParagraph::empty();
     dups.lines = make_lines(8);
     dups.line_extras = vec![
+        make_extra(4, 41.0),
         make_extra(1, 11.0),
         make_extra(1, 19.0),
-        make_extra(4, 41.0),
         make_extra(4, 49.0),
     ];
-    dups.lines[1].flags = HAS_EXTRA | (1u16 << EXTRA_SHIFT);
-    dups.lines[4].flags = HAS_EXTRA | (3u16 << EXTRA_SHIFT);
+    dups.lines[1].flags = HAS_EXTRA | (2u16 << EXTRA_SHIFT);
     assert_eq!(dups.line(1).unwrap().extra().unwrap().offset, 11.0);
     assert_eq!(dups.line(4).unwrap().extra().unwrap().offset, 41.0);
     assert_matches_linear(&dups, "duplicates");
+
+    #[cfg(feature = "text-system-core")]
+    {
+        let mut ts = TextSystem::with_config(FontConfig::new().families("Inter", "ui-monospace"));
+        let style = TextStyle::new(14.0, 400.0);
+        let spec = TextInput::plain("Hi", &[], style);
+        let layout = ts.layout_text(&spec, false, 1.0, Some(400.0), Alignment::Center, None);
+        if let Some(bp) = layout.single() {
+            for (slot, ex) in bp.line_extras.iter().enumerate() {
+                let li = ex.line_index as usize;
+                assert!(bp.lines[li].has_extra(), "shaped aligned line {li} must set has_extra()");
+                let expected_hint = slot.min(EXTRA_SENTINEL as usize) as u16;
+                assert_eq!(bp.lines[li].flags >> EXTRA_SHIFT, expected_hint);
+                assert_eq!(bp.line(li).unwrap().extra(), Some(*ex));
+            }
+            assert_matches_linear(bp, "shaped-centered");
+        }
+    }
 }

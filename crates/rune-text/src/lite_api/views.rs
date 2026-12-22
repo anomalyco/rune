@@ -182,9 +182,10 @@ impl<'a> LineView<'a> {
     #[inline] pub fn record(self) -> LineRecord { self.broken.lines[self.line_index] }
     #[inline] pub fn extra(self) -> Option<LineExtra> {
         // Matches `engine::breaker::LineRecord` hint layout (`LF_EXTRA_SHIFT = 3`, sentinel
-        // `0x1FFF`), while falling back to direct-slot and `partition_point` lookup because
-        // `lite_api::engine::LineRecord` does not expose `extra_pos` and `lite_api::shaping`
-        // appends ascending `line_extras` without setting `has_extra()`.
+        // `0x1FFF`) populated by `lite_api::shaping`. Because `line_extras` is a public `Vec` and
+        // callers may populate unsorted or duplicate entries without setting `has_extra()`, any
+        // unhinted, stale, out-of-bounds, sentinel, or adjacent-duplicate lookup falls back to the
+        // exact linear scan.
         const EXTRA_SHIFT: u32 = 3;
         const EXTRA_SENTINEL: usize = 0x1FFF;
         let extras = &self.broken.line_extras;
@@ -198,19 +199,12 @@ impl<'a> LineView<'a> {
             if hint < EXTRA_SENTINEL
                 && let Some(&ex) = extras.get(hint)
                 && ex.line_index == target
-                && (hint == 0 || extras[hint - 1].line_index < target)
+                && (hint == 0 || extras[hint - 1].line_index != target)
             {
                 return Some(ex);
             }
         }
-        if let Some(&ex) = extras.get(self.line_index)
-            && ex.line_index == target
-            && (self.line_index == 0 || extras[self.line_index - 1].line_index < target)
-        {
-            return Some(ex);
-        }
-        let pos = extras.partition_point(|e| e.line_index < target);
-        extras.get(pos).filter(|e| e.line_index == target).copied()
+        extras.iter().find(|e| e.line_index == target).copied()
     }
     #[inline] pub fn top(self) -> f32 { self.record().top }
     #[inline] pub fn baseline(self) -> f32 { self.record().baseline }

@@ -7,21 +7,10 @@ use rune_core::tok::TextStyle;
 use crate::{BlockLine, Hit, LineHeightMode};
 
 use super::hit::{
-    LINEAR_THRESHOLD, caret_x_on_sorted_line, has_unselected_cluster_between, hit_line,
-    line_hard_break_span_pt, line_x_span_pt,
+    caret_x_on_line, has_unselected_cluster_between, hit_line, line_hard_break_span_pt,
+    line_x_span_pt,
 };
 use super::{CaretSide, LineEnd, MeasuredLine, MeasuredText, finite_or_zero, non_neg_finite, sanitize_scale};
-
-/// Construction-time monotonicity invariants enabling fail-closed binary-search queries.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LineOrder {
-    /// Non-overlapping ascending `line.bytes` and sorted `line.carets` within each line's range.
-    bytes: bool,
-    /// Non-overlapping ascending `cluster.bytes` within every line.
-    clusters: bool,
-    /// Finite non-overlapping ascending `[top, top + height)` intervals (with finite `top + height`).
-    y: bool,
-}
 
 /// Internal wrapper storing a provider-produced [`MeasuredText`] alongside its display `scale`,
 /// cached device-pixel bounds, and a `LAYOUTS_GAUGE` heap lease so [`crate::TextFlow::Custom`]
@@ -34,22 +23,13 @@ pub struct CustomTextLayout {
     pub full_width: f32,
     pub height: f32,
     lease: procwatch::Lease,
-    order: LineOrder,
 }
 
 impl Clone for CustomTextLayout {
     fn clone(&self) -> Self {
         let measured = self.measured.clone();
         let lease = crate::layout::cache::LAYOUTS_GAUGE.track(measured_heap_bytes(&measured));
-        Self {
-            measured,
-            scale: self.scale,
-            width: self.width,
-            full_width: self.full_width,
-            height: self.height,
-            lease,
-            order: self.order,
-        }
+        Self { measured, scale: self.scale, width: self.width, full_width: self.full_width, height: self.height, lease }
     }
 }
 
@@ -81,7 +61,12 @@ pub(crate) fn measured_heap_bytes(measured: &MeasuredText) -> usize {
 impl CustomTextLayout {
     /// Wraps `measured` (logical points) for device-pixel queries at `scale`.
     pub fn new(measured: MeasuredText, scale: f32) -> Self {
-        Self::with_gauge(measured, scale, &crate::layout::cache::LAYOUTS_GAUGE)
+        let s = sanitize_scale(scale);
+        let width = measured.width() * s;
+        let full_width = measured.full_width() * s;
+        let height = measured.height() * s;
+        let lease = crate::layout::cache::LAYOUTS_GAUGE.track(measured_heap_bytes(&measured));
+        Self { measured, scale: s, width, full_width, height, lease }
     }
 
     #[cfg(test)]
@@ -90,31 +75,12 @@ impl CustomTextLayout {
         scale: f32,
         gauge: &'static procwatch::Gauge,
     ) -> Self {
-        Self::with_gauge(measured, scale, gauge)
-    }
-
-    fn with_gauge(measured: MeasuredText, scale: f32, gauge: &'static procwatch::Gauge) -> Self {
         let s = sanitize_scale(scale);
         let width = measured.width() * s;
         let full_width = measured.full_width() * s;
         let height = measured.height() * s;
-        let order = compute_line_order(&measured.lines);
         let lease = gauge.track(measured_heap_bytes(&measured));
-        Self { measured, scale: s, width, full_width, height, lease, order }
-    }
-
-    #[inline]
-    fn caret_x(&self, line: &MeasuredLine, at: usize, side: Affinity) -> f32 {
-        caret_x_on_sorted_line(line, at, side, self.order.bytes, self.order.clusters)
-    }
-
-    #[inline]
-    fn line_has_caret(&self, line: &MeasuredLine, at: usize, side: CaretSide) -> bool {
-        if self.order.bytes {
-            has_caret_sorted(&line.carets, at, side)
-        } else {
-            line.carets.iter().any(|c| c.byte == at && c.side == side)
-        }
+        Self { measured, scale: s, width, full_width, height, lease }
     }
 
     /// Real Rust-heap bytes accounted to `rune.text.layouts` for this custom layout.
@@ -167,7 +133,7 @@ impl CustomTextLayout {
             return BoundingBox::new(0.0, 0.0, size, 0.0);
         };
         let line = &self.measured.lines[li];
-        let x_px = f64::from(self.caret_x(line, at, side) * s);
+        let x_px = f64::from(caret_x_on_line(line, at, side) * s);
         let y0 = f64::from(finite_or_zero(line.top) * s);
         let y1 = f64::from((finite_or_zero(line.top) + non_neg_finite(line.height)) * s);
         BoundingBox::new(x_px as f32, y0 as f32, x_px as f32 + size, y1 as f32)
@@ -301,7 +267,7 @@ impl CustomTextLayout {
             return (!down && !strict).then_some((0, Affinity::Downstream, goal.unwrap_or(0.0)));
         }
         let li = self.line_index_for_cursor(at, side)?;
-        let gx_px = goal.unwrap_or_else(|| self.caret_x(&self.measured.lines[li], at, side) * self.scale);
+        let gx_px = goal.unwrap_or_else(|| caret_x_on_line(&self.measured.lines[li], at, side) * self.scale);
         let next = if down {
             if li + 1 >= n {
                 return None;
@@ -342,18 +308,9 @@ impl CustomTextLayout {
         if a >= b {
             return out;
         }
-        let lines = &self.measured.lines;
-        let (first, last) = if self.order.bytes && lines.len() > LINEAR_THRESHOLD {
-            let lo = lines.partition_point(|l| l.bytes.end < a);
-            let hi = lo + lines[lo..].partition_point(|l| l.bytes.start < b);
-            (lo, hi)
-        } else {
-            (0, lines.len())
-        };
         let s = self.scale;
         let mut intervals: Vec<(f64, f64)> = Vec::new();
-        for (offset, line) in lines[first..last].iter().enumerate() {
-            let line_idx = first + offset;
+        for (line_idx, line) in self.measured.lines.iter().enumerate() {
             let line_overlaps = line.bytes.start < b && a < line.bytes.end;
             let crosses_hard_break =
                 line.end == LineEnd::HardBreak && a <= line.bytes.end && line.bytes.end < b;
@@ -362,14 +319,7 @@ impl CustomTextLayout {
             }
             intervals.clear();
             let mut matched_cluster = false;
-            let clusters = if self.order.clusters && line.clusters.len() > LINEAR_THRESHOLD {
-                let clo = line.clusters.partition_point(|c| c.bytes.end <= a);
-                let chi = clo + line.clusters[clo..].partition_point(|c| c.bytes.start < b);
-                &line.clusters[clo..chi]
-            } else {
-                line.clusters.as_slice()
-            };
-            for cl in clusters {
+            for cl in &line.clusters {
                 if cl.bytes.start < b && a < cl.bytes.end {
                     matched_cluster = true;
                     let cs = finite_or_zero(cl.x.start);
@@ -381,8 +331,8 @@ impl CustomTextLayout {
                 }
             }
             if !matched_cluster && line_overlaps {
-                let ca = self.caret_x(line, a.max(line.bytes.start), Affinity::Downstream);
-                let cb = self.caret_x(line, b.min(line.bytes.end), Affinity::Upstream);
+                let ca = caret_x_on_line(line, a.max(line.bytes.start), Affinity::Downstream);
+                let cb = caret_x_on_line(line, b.min(line.bytes.end), Affinity::Upstream);
                 let (lo, hi) = (ca.min(cb), ca.max(cb));
                 if hi > lo {
                     intervals.push((f64::from(lo * s), f64::from(hi * s)));
@@ -442,17 +392,9 @@ impl CustomTextLayout {
         if start >= end {
             return None;
         }
-        let lines = &self.measured.lines;
-        let slice = if self.order.bytes && lines.len() > LINEAR_THRESHOLD {
-            let lo = lines.partition_point(|l| l.bytes.end <= start);
-            let hi = lo + lines[lo..].partition_point(|l| l.bytes.start < end);
-            &lines[lo..hi]
-        } else {
-            lines.as_slice()
-        };
         let s = self.scale;
         let mut span: Option<(f32, f32)> = None;
-        for line in slice {
+        for line in &self.measured.lines {
             if line.bytes.start < end && start < line.bytes.end {
                 let t = finite_or_zero(line.top) * s;
                 let h = non_neg_finite(line.height) * s;
@@ -488,31 +430,9 @@ impl CustomTextLayout {
 
     /// Content byte window covered by visual lines overlapping device rows `top..bottom`.
     pub fn visible_byte_range(&self, top: f32, bottom: f32) -> Option<(usize, usize)> {
-        let lines = &self.measured.lines;
         let s = self.scale;
-        let slice = if self.order.y && lines.len() > LINEAR_THRESHOLD {
-            let first = if top.is_nan() {
-                0
-            } else {
-                lines.partition_point(|l| (l.top + l.height) * s < top)
-            };
-            let last = if bottom.is_nan() {
-                lines.len()
-            } else {
-                first + lines[first..].partition_point(|l| l.top * s <= bottom)
-            };
-            if first == last {
-                return None;
-            }
-            if self.order.bytes {
-                return Some((lines[first].bytes.start, lines[last - 1].bytes.end.saturating_add(1)));
-            }
-            &lines[first..last]
-        } else {
-            lines.as_slice()
-        };
         let mut range: Option<(usize, usize)> = None;
-        for line in slice {
+        for line in &self.measured.lines {
             let ly0 = finite_or_zero(line.top) * s;
             let ly1 = (finite_or_zero(line.top) + non_neg_finite(line.height)) * s;
             if ly1 < top || ly0 > bottom {
@@ -553,46 +473,51 @@ impl CustomTextLayout {
         Some(end + br)
     }
 
+    // `self.measured` and `self.scale` are `pub` fields without a mutation boundary, so keep
+    // sound linear semantics without caching monotonicity flags across them; fuse the priority
+    // passes into one scan while keeping immediate return on the first exact caret match.
     fn line_index_for_cursor(&self, at: usize, side: Affinity) -> Option<usize> {
         let lines = &self.measured.lines;
         if lines.is_empty() {
             return None;
         }
         let target_side = CaretSide::from_affinity(side);
-        if self.order.bytes && lines.len() > LINEAR_THRESHOLD {
-            return Some(line_index_for_cursor_monotonic(lines, at, side, target_side));
-        }
-        if let Some(i) = lines.iter().position(|l| self.line_has_caret(l, at, target_side)) {
-            return Some(i);
-        }
-        if side == Affinity::Upstream
-            && let Some(i) = lines
-                .iter()
-                .position(|l| l.end == LineEnd::SoftWrap && l.bytes.end == at)
-        {
-            return Some(i);
-        }
-        if side == Affinity::Downstream
-            && let Some(i) = lines.iter().position(|l| l.bytes.start == at)
-        {
-            return Some(i);
-        }
-        if let Some(i) = lines.iter().position(|l| l.bytes.start <= at && at < l.bytes.end) {
-            return Some(i);
-        }
-        if let Some(i) = lines.iter().position(|l| l.bytes.start <= at && at == l.bytes.end) {
-            return Some(i);
-        }
-        if at < lines[0].bytes.start {
-            return Some(0);
-        }
-        let mut best = lines.len() - 1;
+        let mut soft_end = None;
+        let mut line_start = None;
+        let mut inside = None;
+        let mut at_end = None;
+        let mut last_le = None;
         for (i, l) in lines.iter().enumerate() {
+            if l.carets.iter().any(|c| c.byte == at && c.side == target_side) {
+                return Some(i);
+            }
+            if soft_end.is_none()
+                && side == Affinity::Upstream
+                && l.end == LineEnd::SoftWrap
+                && l.bytes.end == at
+            {
+                soft_end = Some(i);
+            }
+            if line_start.is_none() && side == Affinity::Downstream && l.bytes.start == at {
+                line_start = Some(i);
+            }
+            if inside.is_none() && l.bytes.start <= at && at < l.bytes.end {
+                inside = Some(i);
+            }
+            if at_end.is_none() && l.bytes.start <= at && at == l.bytes.end {
+                at_end = Some(i);
+            }
             if l.bytes.start <= at {
-                best = i;
+                last_le = Some(i);
             }
         }
-        Some(best)
+        soft_end.or(line_start).or(inside).or(at_end).or_else(|| {
+            if at < lines[0].bytes.start {
+                Some(0)
+            } else {
+                Some(last_le.unwrap_or(lines.len() - 1))
+            }
+        })
     }
 
     fn line_index_for_y(&self, y_pt: f32) -> Option<usize> {
@@ -601,164 +526,25 @@ impl CustomTextLayout {
             return None;
         }
         let y_pt = finite_or_zero(y_pt);
-        if self.order.y && lines.len() > LINEAR_THRESHOLD {
-            return Some(line_index_for_y_monotonic(lines, y_pt));
-        }
+        let mut best = lines.len() - 1;
+        let mut best_dist = f32::INFINITY;
         for (i, l) in lines.iter().enumerate() {
             let t = finite_or_zero(l.top);
             let b = t + non_neg_finite(l.height);
             if y_pt >= t && y_pt < b {
                 return Some(i);
             }
-        }
-        if y_pt < finite_or_zero(lines[0].top) {
-            return Some(0);
-        }
-        let mut best = lines.len() - 1;
-        let mut best_dist = f32::INFINITY;
-        for (i, l) in lines.iter().enumerate() {
-            let t = finite_or_zero(l.top);
-            let b = t + non_neg_finite(l.height);
             let dist = if y_pt < t { t - y_pt } else if y_pt > b { y_pt - b } else { 0.0 };
             if dist < best_dist {
                 best_dist = dist;
                 best = i;
             }
         }
+        if y_pt < finite_or_zero(lines[0].top) {
+            return Some(0);
+        }
         Some(best)
     }
-}
-
-fn compute_line_order(lines: &[MeasuredLine]) -> LineOrder {
-    let mut bytes = true;
-    let mut clusters = true;
-    let mut y = true;
-    let mut prev_byte_end = 0usize;
-    let mut prev_y_bottom = f32::NEG_INFINITY;
-    for (idx, line) in lines.iter().enumerate() {
-        if bytes {
-            if line.bytes.start <= line.bytes.end && (idx == 0 || prev_byte_end <= line.bytes.start)
-            {
-                let mut prev_caret = line.bytes.start;
-                for caret in &line.carets {
-                    if !(prev_caret..=line.bytes.end).contains(&caret.byte) {
-                        bytes = false;
-                        break;
-                    }
-                    prev_caret = caret.byte;
-                }
-                prev_byte_end = line.bytes.end;
-            } else {
-                bytes = false;
-            }
-        }
-        if clusters {
-            let mut prev_cluster_end = 0usize;
-            for (ci, cluster) in line.clusters.iter().enumerate() {
-                if cluster.bytes.start > cluster.bytes.end
-                    || (ci > 0 && prev_cluster_end > cluster.bytes.start)
-                {
-                    clusters = false;
-                    break;
-                }
-                prev_cluster_end = cluster.bytes.end;
-            }
-        }
-        if y {
-            let bottom = line.top + line.height;
-            if line.top.is_finite()
-                && line.height.is_finite()
-                && line.height >= 0.0
-                && bottom.is_finite()
-                && prev_y_bottom <= line.top
-            {
-                prev_y_bottom = bottom;
-            } else {
-                y = false;
-            }
-        }
-        if !bytes && !clusters && !y {
-            break;
-        }
-    }
-    LineOrder { bytes, clusters, y }
-}
-
-fn has_caret_sorted(carets: &[super::CaretStop], at: usize, side: CaretSide) -> bool {
-    let slice = if carets.len() > LINEAR_THRESHOLD {
-        let start = carets.partition_point(|c| c.byte < at);
-        &carets[start..]
-    } else {
-        carets
-    };
-    for caret in slice {
-        if caret.byte == at && caret.side == side {
-            return true;
-        }
-        if caret.byte > at {
-            break;
-        }
-    }
-    false
-}
-
-fn line_index_for_cursor_monotonic(
-    lines: &[MeasuredLine],
-    at: usize,
-    side: Affinity,
-    target_side: CaretSide,
-) -> usize {
-    let lo = lines.partition_point(|l| l.bytes.end < at);
-    let hi = lo + lines[lo..].partition_point(|l| l.bytes.start <= at);
-    if lo < hi {
-        let window = &lines[lo..hi];
-        if let Some(off) = window.iter().position(|l| has_caret_sorted(&l.carets, at, target_side))
-        {
-            return lo + off;
-        }
-        if side == Affinity::Upstream {
-            let end_hi = if window[window.len() - 1].bytes.end == at {
-                window.len()
-            } else {
-                window.len() - 1
-            };
-            if let Some(off) = window[..end_hi].iter().position(|l| l.end == LineEnd::SoftWrap) {
-                return lo + off;
-            }
-        } else {
-            let start_off = usize::from(window[0].bytes.start < at);
-            if start_off < window.len() {
-                return lo + start_off;
-            }
-        }
-        if at < window[window.len() - 1].bytes.end {
-            return hi - 1;
-        }
-        return lo;
-    }
-    hi.saturating_sub(1)
-}
-
-fn line_index_for_y_monotonic(lines: &[MeasuredLine], y_pt: f32) -> usize {
-    let idx = lines.partition_point(|l| l.top + l.height <= y_pt);
-    if let Some(line) = lines.get(idx)
-        && y_pt >= line.top
-    {
-        return idx;
-    }
-    if idx == 0 {
-        return 0;
-    }
-    let prev_bottom = lines[idx - 1].top + lines[idx - 1].height;
-    let prev_dist = if y_pt > prev_bottom { y_pt - prev_bottom } else { 0.0 };
-    let next_dist = lines.get(idx).map_or(f32::INFINITY, |l| l.top - y_pt);
-    if prev_dist <= next_dist {
-        if !prev_dist.is_finite() {
-            return lines.len() - 1;
-        }
-        return lines[..idx].partition_point(|l| y_pt - (l.top + l.height) > prev_dist);
-    }
-    idx
 }
 
 #[cfg(test)]
