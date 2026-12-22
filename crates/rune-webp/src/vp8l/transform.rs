@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use crate::error::WebpError;
 
 const OPAQUE_BLACK: [u8; 4] = [0, 0, 0, 255];
+const OPAQUE_BLACK2: [[u8; 4]; 2] = [OPAQUE_BLACK; 2];
 
 /// One decoded VP8L transform stored in bitstream order; inverted in reverse order.
 ///
@@ -52,10 +53,75 @@ pub(crate) const fn add_pixels(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
 }
 
 #[inline]
+const fn pack_pixels2_ne(p: [[u8; 4]; 2]) -> u64 {
+    let [a, b] = p;
+    u64::from_ne_bytes([a[0], a[1], a[2], a[3], b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+const fn unpack_pixels2_ne(w: u64) -> [[u8; 4]; 2] {
+    let b = w.to_ne_bytes();
+    [[b[0], b[1], b[2], b[3]], [b[4], b[5], b[6], b[7]]]
+}
+
+/// Per-channel wrapping byte addition on two packed 4-byte pixels (no cross-channel carry).
+#[inline]
+const fn add_pixels2(a: [[u8; 4]; 2], b: [[u8; 4]; 2]) -> [[u8; 4]; 2] {
+    let aw = pack_pixels2_ne(a);
+    let bw = pack_pixels2_ne(b);
+    let hi = (aw & 0xff00_ff00_ff00_ff00).wrapping_add(bw & 0xff00_ff00_ff00_ff00);
+    let lo = (aw & 0x00ff_00ff_00ff_00ff).wrapping_add(bw & 0x00ff_00ff_00ff_00ff);
+    unpack_pixels2_ne((hi & 0xff00_ff00_ff00_ff00) | (lo & 0x00ff_00ff_00ff_00ff))
+}
+
+#[inline]
 const fn average2(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
     let aw = u32::from_ne_bytes(a);
     let bw = u32::from_ne_bytes(b);
     ((((aw ^ bw) & 0xfefe_fefe) >> 1) + (aw & bw)).to_ne_bytes()
+}
+
+/// Per-channel floor average `floor((a + b) / 2)` on two packed 4-byte pixels.
+#[inline]
+const fn average2_2(a: [[u8; 4]; 2], b: [[u8; 4]; 2]) -> [[u8; 4]; 2] {
+    let aw = pack_pixels2_ne(a);
+    let bw = pack_pixels2_ne(b);
+    unpack_pixels2_ne((((aw ^ bw) & 0xfefe_fefe_fefe_fefe) >> 1) + (aw & bw))
+}
+
+#[inline]
+const fn add_green_to_rb2(p0: [u8; 4], p1: [u8; 4]) -> [[u8; 4]; 2] {
+    let w = u64::from_le_bytes([p0[0], p0[1], p0[2], p0[3], p1[0], p1[1], p1[2], p1[3]]);
+    let g = (w >> 8) & 0x0000_00ff_0000_00ff;
+    let add = g | (g << 16);
+    let rb = (w & 0x00ff_00ff_00ff_00ff).wrapping_add(add) & 0x00ff_00ff_00ff_00ff;
+    let b = ((w & 0xff00_ff00_ff00_ff00) | rb).to_le_bytes();
+    [[b[0], b[1], b[2], b[3]], [b[4], b[5], b[6], b[7]]]
+}
+
+#[inline]
+fn add_slice_pixels(dst: &mut [[u8; 4]], src: &[[u8; 4]]) {
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<2>();
+    let (src_chunks, src_rem) = src.as_chunks::<2>();
+    for (d, &s) in dst_chunks.iter_mut().zip(src_chunks) {
+        *d = add_pixels2(*d, s);
+    }
+    if let ([d], [s]) = (dst_rem, src_rem) {
+        *d = add_pixels(*d, *s);
+    }
+}
+
+#[inline]
+fn add_avg_slice_pixels(dst: &mut [[u8; 4]], a: &[[u8; 4]], b: &[[u8; 4]]) {
+    let (dst_chunks, dst_rem) = dst.as_chunks_mut::<2>();
+    let (a_chunks, a_rem) = a.as_chunks::<2>();
+    let (b_chunks, b_rem) = b.as_chunks::<2>();
+    for ((d, &ac), &bc) in dst_chunks.iter_mut().zip(a_chunks).zip(b_chunks) {
+        *d = add_pixels2(*d, average2_2(ac, bc));
+    }
+    if let ([d], [ar], [br]) = (dst_rem, a_rem, b_rem) {
+        *d = add_pixels(*d, average2(*ar, *br));
+    }
 }
 
 #[inline]
@@ -101,6 +167,24 @@ fn clamp_add_subtract_half(a: [u8; 4], b: [u8; 4]) -> [u8; 4] {
 #[inline]
 fn color_transform_delta(t: i8, c: i8) -> u8 {
     ((i32::from(t) * i32::from(c)) >> 5) as u8
+}
+
+#[inline]
+fn cross_color_px_no_rb(px: &mut [u8; 4], g_to_r: i8, g_to_b: i8) {
+    let gs = px[1] as i8;
+    px[0] = px[0].wrapping_add(color_transform_delta(g_to_r, gs));
+    px[2] = px[2].wrapping_add(color_transform_delta(g_to_b, gs));
+}
+
+#[inline]
+fn cross_color_px(px: &mut [u8; 4], g_to_r: i8, g_to_b: i8, r_to_b: i8) {
+    let gs = px[1] as i8;
+    let r = px[0].wrapping_add(color_transform_delta(g_to_r, gs));
+    // RFC 9649 Section 3.3.2: red-to-blue uses the already-updated red value.
+    px[0] = r;
+    px[2] = px[2]
+        .wrapping_add(color_transform_delta(g_to_b, gs))
+        .wrapping_add(color_transform_delta(r_to_b, r as i8));
 }
 
 impl Transform {
@@ -182,7 +266,11 @@ fn inverse_predictor(
             let x1 = tile_end(bx, size_bits, width);
             match data[mode_row + bx][1] {
                 0 => {
-                    for px in &mut cur_row[x0..x1] {
+                    let (chunks, rem) = cur_row[x0..x1].as_chunks_mut::<2>();
+                    for chunk in chunks {
+                        *chunk = add_pixels2(*chunk, OPAQUE_BLACK2);
+                    }
+                    if let [px] = rem {
                         *px = add_pixels(*px, OPAQUE_BLACK);
                     }
                 }
@@ -193,28 +281,15 @@ fn inverse_predictor(
                         *px = left;
                     }
                 }
-                2 => {
-                    for (px, &top) in cur_row[x0..x1].iter_mut().zip(&top_row[x0..x1]) {
-                        *px = add_pixels(*px, top);
-                    }
-                }
+                2 => add_slice_pixels(&mut cur_row[x0..x1], &top_row[x0..x1]),
                 3 => {
                     let body_end = x1.min(last);
-                    for (px, &top_right) in
-                        cur_row[x0..body_end].iter_mut().zip(&top_row[x0 + 1..body_end + 1])
-                    {
-                        *px = add_pixels(*px, top_right);
-                    }
+                    add_slice_pixels(&mut cur_row[x0..body_end], &top_row[x0 + 1..body_end + 1]);
                     if x1 == width {
                         cur_row[last] = add_pixels(cur_row[last], wrap_tr);
                     }
                 }
-                4 => {
-                    for (px, &top_left) in cur_row[x0..x1].iter_mut().zip(&top_row[x0 - 1..x1 - 1])
-                    {
-                        *px = add_pixels(*px, top_left);
-                    }
-                }
+                4 => add_slice_pixels(&mut cur_row[x0..x1], &top_row[x0 - 1..x1 - 1]),
                 5 => {
                     let body_end = x1.min(last);
                     let mut left = cur_row[x0 - 1];
@@ -248,24 +323,18 @@ fn inverse_predictor(
                         *px = left;
                     }
                 }
-                8 => {
-                    for ((px, &top_left), &top) in cur_row[x0..x1]
-                        .iter_mut()
-                        .zip(&top_row[x0 - 1..x1 - 1])
-                        .zip(&top_row[x0..x1])
-                    {
-                        *px = add_pixels(*px, average2(top_left, top));
-                    }
-                }
+                8 => add_avg_slice_pixels(
+                    &mut cur_row[x0..x1],
+                    &top_row[x0 - 1..x1 - 1],
+                    &top_row[x0..x1],
+                ),
                 9 => {
                     let body_end = x1.min(last);
-                    for ((px, &top), &top_right) in cur_row[x0..body_end]
-                        .iter_mut()
-                        .zip(&top_row[x0..body_end])
-                        .zip(&top_row[x0 + 1..body_end + 1])
-                    {
-                        *px = add_pixels(*px, average2(top, top_right));
-                    }
+                    add_avg_slice_pixels(
+                        &mut cur_row[x0..body_end],
+                        &top_row[x0..body_end],
+                        &top_row[x0 + 1..body_end + 1],
+                    );
                     if x1 == width {
                         cur_row[last] = add_pixels(cur_row[last], average2(top_row[last], wrap_tr));
                     }
@@ -359,15 +428,27 @@ fn inverse_cross_color(
             let g_to_r = cte[2] as i8;
             let g_to_b = cte[1] as i8;
             let r_to_b = cte[0] as i8;
-            for px in &mut row_slice[x0..x1] {
-                let gs = px[1] as i8;
-                let r = px[0].wrapping_add(color_transform_delta(g_to_r, gs));
-                // RFC 9649 Section 3.3.2: red-to-blue uses the already-updated red value.
-                let b = px[2]
-                    .wrapping_add(color_transform_delta(g_to_b, gs))
-                    .wrapping_add(color_transform_delta(r_to_b, r as i8));
-                px[0] = r;
-                px[2] = b;
+            let (chunks, rem) = row_slice[x0..x1].as_chunks_mut::<4>();
+            if r_to_b == 0 {
+                for chunk in chunks {
+                    cross_color_px_no_rb(&mut chunk[0], g_to_r, g_to_b);
+                    cross_color_px_no_rb(&mut chunk[1], g_to_r, g_to_b);
+                    cross_color_px_no_rb(&mut chunk[2], g_to_r, g_to_b);
+                    cross_color_px_no_rb(&mut chunk[3], g_to_r, g_to_b);
+                }
+                for px in rem {
+                    cross_color_px_no_rb(px, g_to_r, g_to_b);
+                }
+            } else {
+                for chunk in chunks {
+                    cross_color_px(&mut chunk[0], g_to_r, g_to_b, r_to_b);
+                    cross_color_px(&mut chunk[1], g_to_r, g_to_b, r_to_b);
+                    cross_color_px(&mut chunk[2], g_to_r, g_to_b, r_to_b);
+                    cross_color_px(&mut chunk[3], g_to_r, g_to_b, r_to_b);
+                }
+                for px in rem {
+                    cross_color_px(px, g_to_r, g_to_b, r_to_b);
+                }
             }
             x0 = x1;
         }
@@ -375,7 +456,13 @@ fn inverse_cross_color(
 }
 
 fn inverse_subtract_green(pixels: &mut [[u8; 4]]) {
-    for px in pixels.iter_mut() {
+    let (chunks, rem) = pixels.as_chunks_mut::<4>();
+    for chunk in chunks {
+        let [p0, p1] = add_green_to_rb2(chunk[0], chunk[1]);
+        let [p2, p3] = add_green_to_rb2(chunk[2], chunk[3]);
+        *chunk = [p0, p1, p2, p3];
+    }
+    for px in rem {
         let g = px[1];
         px[0] = px[0].wrapping_add(g);
         px[2] = px[2].wrapping_add(g);
@@ -390,27 +477,115 @@ fn inverse_color_indexing(
     width_bits: u32,
     palette: &[[u8; 4]],
 ) {
-    if width_bits == 0 {
-        for px in &mut pixels[..unpacked_width * height] {
-            let idx = usize::from(px[1]);
-            *px = palette.get(idx).copied().unwrap_or([0; 4]);
-        }
+    if unpacked_width == 0 || height == 0 {
         return;
     }
-    let bpp = 8u32 >> width_bits;
-    let mask = (1u8 << bpp) - 1;
-    let sub_mask = (1usize << width_bits) - 1;
-    let wb = width_bits as usize;
-    // Reverse order guarantees `y * unpacked_width + x >= y * packed_width + (x >> wb)` never
-    // overwrites an unread packed pixel.
-    for y in (0..height).rev() {
-        let dst_row = y * unpacked_width;
-        let src_row = y * packed_width;
-        for x in (0..unpacked_width).rev() {
-            let packed = pixels[src_row + (x >> wb)][1];
-            let shift = ((x & sub_mask) as u32) * bpp;
-            let idx = usize::from((packed >> shift) & mask);
-            pixels[dst_row + x] = palette.get(idx).copied().unwrap_or([0; 4]);
+    let mut lut = [[0u8; 4]; 256];
+    let pal_len = palette.len().min(256);
+    lut[..pal_len].copy_from_slice(&palette[..pal_len]);
+
+    match width_bits {
+        0 => {
+            let (chunks, rem) = pixels[..unpacked_width * height].as_chunks_mut::<4>();
+            for chunk in chunks {
+                let p0 = lut[usize::from(chunk[0][1])];
+                let p1 = lut[usize::from(chunk[1][1])];
+                let p2 = lut[usize::from(chunk[2][1])];
+                let p3 = lut[usize::from(chunk[3][1])];
+                *chunk = [p0, p1, p2, p3];
+            }
+            for px in rem {
+                *px = lut[usize::from(px[1])];
+            }
+        }
+        1 => {
+            let full = unpacked_width >> 1;
+            let has_tail = (unpacked_width & 1) != 0;
+            // Reverse row/byte order reads each packed byte before overwriting its unpacked span
+            // since `y * unpacked_width + (bx << wb) >= y * packed_width + bx`.
+            for y in (0..height).rev() {
+                let dst_row = y * unpacked_width;
+                let src_row = y * packed_width;
+                if has_tail {
+                    let b = pixels[src_row + full][1];
+                    pixels[dst_row + (full << 1)] = lut[usize::from(b & 0x0f)];
+                }
+                for bx in (0..full).rev() {
+                    let b = pixels[src_row + bx][1];
+                    let base = dst_row + (bx << 1);
+                    pixels[base..base + 2]
+                        .copy_from_slice(&[lut[usize::from(b & 0x0f)], lut[usize::from(b >> 4)]]);
+                }
+            }
+        }
+        2 => {
+            let full = unpacked_width >> 2;
+            let rem = unpacked_width & 3;
+            for y in (0..height).rev() {
+                let dst_row = y * unpacked_width;
+                let src_row = y * packed_width;
+                if rem != 0 {
+                    let b = pixels[src_row + full][1];
+                    let base = dst_row + (full << 2);
+                    for (sub, px) in pixels[base..base + rem].iter_mut().enumerate() {
+                        *px = lut[usize::from((b >> ((sub as u32) * 2)) & 0x03)];
+                    }
+                }
+                for bx in (0..full).rev() {
+                    let b = pixels[src_row + bx][1];
+                    let base = dst_row + (bx << 2);
+                    pixels[base..base + 4].copy_from_slice(&[
+                        lut[usize::from(b & 0x03)],
+                        lut[usize::from((b >> 2) & 0x03)],
+                        lut[usize::from((b >> 4) & 0x03)],
+                        lut[usize::from(b >> 6)],
+                    ]);
+                }
+            }
+        }
+        3 => {
+            let full = unpacked_width >> 3;
+            let rem = unpacked_width & 7;
+            for y in (0..height).rev() {
+                let dst_row = y * unpacked_width;
+                let src_row = y * packed_width;
+                if rem != 0 {
+                    let b = pixels[src_row + full][1];
+                    let base = dst_row + (full << 3);
+                    for (sub, px) in pixels[base..base + rem].iter_mut().enumerate() {
+                        *px = lut[usize::from((b >> (sub as u32)) & 0x01)];
+                    }
+                }
+                for bx in (0..full).rev() {
+                    let b = pixels[src_row + bx][1];
+                    let base = dst_row + (bx << 3);
+                    pixels[base..base + 8].copy_from_slice(&[
+                        lut[usize::from(b & 0x01)],
+                        lut[usize::from((b >> 1) & 0x01)],
+                        lut[usize::from((b >> 2) & 0x01)],
+                        lut[usize::from((b >> 3) & 0x01)],
+                        lut[usize::from((b >> 4) & 0x01)],
+                        lut[usize::from((b >> 5) & 0x01)],
+                        lut[usize::from((b >> 6) & 0x01)],
+                        lut[usize::from(b >> 7)],
+                    ]);
+                }
+            }
+        }
+        _ => {
+            let bpp = 8u32 >> width_bits;
+            let mask = (1u8 << bpp) - 1;
+            let sub_mask = (1usize << width_bits) - 1;
+            let wb = width_bits as usize;
+            for y in (0..height).rev() {
+                let dst_row = y * unpacked_width;
+                let src_row = y * packed_width;
+                for x in (0..unpacked_width).rev() {
+                    let packed = pixels[src_row + (x >> wb)][1];
+                    let shift = ((x & sub_mask) as u32) * bpp;
+                    pixels[dst_row + x] = lut[usize::from((packed >> shift) & mask)];
+                }
+            }
         }
     }
 }
@@ -418,3 +593,6 @@ fn inverse_color_indexing(
 #[cfg(test)]
 #[path = "transform_tests.rs"]
 mod transform_tests;
+#[cfg(test)]
+#[path = "transform_fast_tests.rs"]
+mod transform_fast_tests;
