@@ -8,8 +8,8 @@ use crate::riff::{
     Bitstream, ChunkIter, ParsedPayload, WebpInfo, parse_container, validate_anmf_bounds,
 };
 use crate::{
-    AlphaMode, decode_bitstream_rgba8, decode_bitstream_rgba8_alloc, premultiply_channel,
-    premultiply_rgba8, vp8, vp8l,
+    ALPHA_MASK_U64, AlphaMode, decode_bitstream_rgba8, decode_bitstream_rgba8_alloc,
+    load_u64_pair_le, premultiply_rgba8, premultiply_rgba8_into, vp8, vp8l,
 };
 
 /// Stack tile size (256 RGBA8 pixels = 1 KiB) for single-pass fill and premultiply emission.
@@ -290,9 +290,9 @@ impl<'a> AnimDecoder<'a> {
     }
 
     fn copy_canvas_to(&self, dst: &mut [u8], alpha_mode: AlphaMode) {
-        dst.copy_from_slice(&self.canvas);
-        if alpha_mode == AlphaMode::Premultiplied {
-            premultiply_rgba8(dst);
+        match alpha_mode {
+            AlphaMode::Straight => dst.copy_from_slice(&self.canvas),
+            AlphaMode::Premultiplied => premultiply_rgba8_into(&self.canvas, dst),
         }
     }
 
@@ -580,22 +580,7 @@ fn push_premultiplied_rgba8(src: &[u8], dst: &mut Vec<u8>) {
     let mut tile = [0u8; RGBA_TILE_BYTES];
     for chunk in src.chunks(RGBA_TILE_BYTES) {
         let len = chunk.len() & !3;
-        for (out, px) in tile[..len].chunks_exact_mut(4).zip(chunk.chunks_exact(4)) {
-            let a = px[3];
-            if a == 255 {
-                out.copy_from_slice(px);
-            } else if a == 0 {
-                out[0] = 0;
-                out[1] = 0;
-                out[2] = 0;
-                out[3] = 0;
-            } else {
-                out[0] = premultiply_channel(px[0], a);
-                out[1] = premultiply_channel(px[1], a);
-                out[2] = premultiply_channel(px[2], a);
-                out[3] = a;
-            }
-        }
+        premultiply_rgba8_into(&chunk[..len], &mut tile[..len]);
         dst.extend_from_slice(&tile[..len]);
     }
 }
@@ -622,23 +607,43 @@ fn fill_rect(canvas: &mut [u8], canvas_w: u32, rect: FrameRect, color: [u8; 4]) 
     }
 }
 
-fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8]) {
+pub(crate) fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8]) {
     let cw = canvas_w as usize;
     let fx = info.x as usize;
     let fy = info.y as usize;
     let fw = info.width as usize;
     let fh = info.height as usize;
+    let row_bytes = fw * 4;
 
     for row in 0..fh {
         let dst_start = ((fy + row) * cw + fx) * 4;
-        let src_start = row * fw * 4;
-        let dst_row = &mut canvas[dst_start..dst_start + fw * 4];
-        let src_row = &src[src_start..src_start + fw * 4];
+        let src_start = row * row_bytes;
+        let dst_row = &mut canvas[dst_start..dst_start + row_bytes];
+        let src_row = &src[src_start..src_start + row_bytes];
         match info.blend {
             BlendOp::None => dst_row.copy_from_slice(src_row),
             BlendOp::Alpha => {
-                for (d, s) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
-                    blend_over(d, s);
+                let (d_blocks, d_tail) = dst_row.as_chunks_mut::<16>();
+                let (s_blocks, s_tail) = src_row.as_chunks::<16>();
+                for (dc, sc) in d_blocks.iter_mut().zip(s_blocks) {
+                    let (w0, w1) = load_u64_pair_le(sc);
+                    if ((w0 | w1) & ALPHA_MASK_U64) == 0 {
+                        continue;
+                    }
+                    if (w0 & w1 & ALPHA_MASK_U64) == ALPHA_MASK_U64 {
+                        dc.copy_from_slice(sc);
+                        continue;
+                    }
+                    for (dp, sp) in
+                        dc.as_chunks_mut::<4>().0.iter_mut().zip(sc.as_chunks::<4>().0)
+                    {
+                        blend_over(dp, sp);
+                    }
+                }
+                for (dp, sp) in
+                    d_tail.as_chunks_mut::<4>().0.iter_mut().zip(s_tail.as_chunks::<4>().0)
+                {
+                    blend_over(dp, sp);
                 }
             }
         }
@@ -647,25 +652,34 @@ fn composite_rect(canvas: &mut [u8], canvas_w: u32, info: FrameInfo, src: &[u8])
 
 /// Non-premultiplied Porter-Duff source-over blending (RFC 9649 Section 2.7.1.2).
 #[inline]
-fn blend_over(dst: &mut [u8], src: &[u8]) {
+pub(crate) fn blend_over(dst: &mut [u8; 4], src: &[u8; 4]) {
     let sa = u32::from(src[3]);
     if sa == 0 {
         return;
     }
     if sa == 255 {
-        dst.copy_from_slice(src);
+        *dst = *src;
         return;
     }
     let da = u32::from(dst[3]);
     if da == 0 {
-        dst.copy_from_slice(src);
+        *dst = *src;
         return;
     }
-    let da_eff = da * (255 - sa);
-    let out_a_255 = sa * 255 + da_eff;
+    let sa_255 = sa * 255;
+    let inv_sa = 255 - sa;
+    if da == 255 {
+        let da_eff = 255 * inv_sa;
+        dst[0] = ((u32::from(src[0]) * sa_255 + u32::from(dst[0]) * da_eff + 32_512) / 65_025) as u8;
+        dst[1] = ((u32::from(src[1]) * sa_255 + u32::from(dst[1]) * da_eff + 32_512) / 65_025) as u8;
+        dst[2] = ((u32::from(src[2]) * sa_255 + u32::from(dst[2]) * da_eff + 32_512) / 65_025) as u8;
+        dst[3] = 255;
+        return;
+    }
+    let da_eff = da * inv_sa;
+    let out_a_255 = sa_255 + da_eff;
     let out_a = (out_a_255 + 127) / 255;
     let half = out_a_255 / 2;
-    let sa_255 = sa * 255;
     dst[0] = ((u32::from(src[0]) * sa_255 + u32::from(dst[0]) * da_eff + half) / out_a_255) as u8;
     dst[1] = ((u32::from(src[1]) * sa_255 + u32::from(dst[1]) * da_eff + half) / out_a_255) as u8;
     dst[2] = ((u32::from(src[2]) * sa_255 + u32::from(dst[2]) * da_eff + half) / out_a_255) as u8;
