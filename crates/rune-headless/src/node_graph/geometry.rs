@@ -537,14 +537,14 @@ pub fn distance_to_edge(
     }
 }
 
-/// Computes a conservative world-space bounding box `[x, y, w, h]` containing an edge curve.
-pub(crate) fn edge_bounds(
+/// Computes unpadded conservative world-space extents `[min_x, min_y, max_x, max_y]` for an edge
+/// curve without subtracting `max - min` (avoiding `f32` overflow on extreme endpoints).
+pub(super) fn edge_extents(
     style: EdgeStyle,
     from: [f32; 2],
     from_side: PortSide,
     to: [f32; 2],
     to_side: PortSide,
-    pad: f32,
 ) -> [f32; 4] {
     let mut min_x = from[0].min(to[0]);
     let mut min_y = from[1].min(to[1]);
@@ -571,6 +571,19 @@ pub(crate) fn edge_bounds(
         }
         EdgeStyle::Straight => {}
     }
+    [min_x, min_y, max_x, max_y]
+}
+
+/// Computes a conservative world-space bounding box `[x, y, w, h]` containing an edge curve.
+pub(crate) fn edge_bounds(
+    style: EdgeStyle,
+    from: [f32; 2],
+    from_side: PortSide,
+    to: [f32; 2],
+    to_side: PortSide,
+    pad: f32,
+) -> [f32; 4] {
+    let [min_x, min_y, max_x, max_y] = edge_extents(style, from, from_side, to, to_side);
     [
         min_x - pad,
         min_y - pad,

@@ -313,10 +313,10 @@ pub(crate) fn slot_for_edge(edges: &[GraphEdge], target: &GraphEdge) -> EdgeSlot
     }
 }
 
-/// Returns `true` only when `raw` (inflated by `edge_pad` plus `f32` rounding slack) is provably
-/// disjoint from `vis`. Any non-finite value, negative extent, or extreme coordinate returns
-/// `false` so callers run exact path construction and intersection checks.
-pub(super) fn multigraph_bounds_outside_vis(raw: [f32; 4], edge_pad: f32, vis: [f32; 4]) -> bool {
+/// Returns `true` only when `raw` (inflated by `edge_pad` plus `f32` rounding slack in `f64`) is
+/// provably disjoint from `vis`. Any non-finite value, negative extent, or extreme coordinate
+/// returns `false` so callers run exact path construction and `f64` intersection checks.
+pub(super) fn multigraph_bounds_outside_vis(raw: [f32; 4], edge_pad: f64, vis: [f32; 4]) -> bool {
     if !edge_pad.is_finite()
         || edge_pad < 0.0
         || raw[2] < 0.0
@@ -328,20 +328,13 @@ pub(super) fn multigraph_bounds_outside_vis(raw: [f32; 4], edge_pad: f32, vis: [
     {
         return false;
     }
-    let (rx0, ry0, rw, rh) = (raw[0] - edge_pad, raw[1] - edge_pad, raw[2] + edge_pad * 2.0, raw[3] + edge_pad * 2.0);
-    if !(rx0.is_finite() && ry0.is_finite() && rw.is_finite() && rh.is_finite()
-        && (rx0 + rw).is_finite() && (ry0 + rh).is_finite()
-        && (vis[0] + vis[2]).is_finite() && (vis[1] + vis[3]).is_finite())
-    {
-        return false;
-    }
     let (x0, y0, w, h) = (f64::from(raw[0]), f64::from(raw[1]), f64::from(raw[2]), f64::from(raw[3]));
-    let max_coord = x0.abs().max(y0.abs()).max((x0 + w).abs()).max((y0 + h).abs()).max(f64::from(edge_pad));
+    let max_coord = x0.abs().max(y0.abs()).max((x0 + w).abs()).max((y0 + h).abs()).max(edge_pad);
     if max_coord > 1e30 {
         return false;
     }
-    // ~84 f32 ULPs + 1e-3 floor absorbs curve-flattening and f32 bounds-inflation rounding.
-    let pad = f64::from(edge_pad) + max_coord * 1e-5 + 1e-3;
+    // ~84 f32 ULPs + 1e-3 floor absorbs curve-flattening rounding.
+    let pad = edge_pad + max_coord * 1e-5 + 1e-3;
     let (bx0, by0) = (f64::from(vis[0]), f64::from(vis[1]));
     x0 + w + pad < bx0 || x0 - pad > bx0 + f64::from(vis[2])
         || y0 + h + pad < by0 || y0 - pad > by0 + f64::from(vis[3])

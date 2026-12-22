@@ -7,7 +7,8 @@ use std::rc::Rc;
 use rune::shape::{Op, Subpath};
 use rune::{Color, LineCap, LineJoin, Path, Shape, StrokeStyle, Tx};
 
-use super::geometry::{edge_bounds, edge_path, extract_path_subpaths, projected_edge_path, rects_intersect};
+use super::geometry::{edge_extents, edge_path, extract_path_subpaths, projected_edge_path, rects_intersect};
+use super::layers::{compute_edge_pad, path_intersects_vis};
 use super::markers::{MAX_MARKER_OVERHANG_FACTOR, paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline};
 use super::ports::resolve_port_radius;
 use super::routing::{
@@ -114,7 +115,12 @@ fn ref_build_edges_shape(g: &NodeGraphState) -> Shape {
                 (st.is_dashed() && per.is_finite() && per >= 1.0).then_some(st)
             });
             let markers = g.resolved_edge_markers(&edge.id);
-            let pad = 24.0_f32.max((if sel { width + 3.0 } else { width }) * 0.5 / safe_scale) + markers.max_size() * MAX_MARKER_OVERHANG_FACTOR;
+            let pad = 24.0_f64.max(f64::from(if sel { width + 3.0 } else { width }) * 0.5 / f64::from(safe_scale)) + f64::from(markers.max_size()) * f64::from(MAX_MARKER_OVERHANG_FACTOR);
+            let box_hits = |x0: f64, y0: f64, x1: f64, y1: f64| !pad.is_finite() || pad < 0.0
+                || !(x0.is_finite() && y0.is_finite() && x1.is_finite() && y1.is_finite())
+                || !vis.into_iter().all(f32::is_finite)
+                || (x0 - pad <= f64::from(vis[0]) + f64::from(vis[2]) && x1 + pad >= f64::from(vis[0])
+                    && y0 - pad <= f64::from(vis[1]) + f64::from(vis[3]) && y1 + pad >= f64::from(vis[1]));
             let custom = g.routed_edge_path_with_slot(edge, fw, fs, rects[fi], tw, ts, rects[ti], slots.as_ref().map(|s| s[i]));
             let paint_world = |mut b: Shape, wp: &Path| {
                 let pr = |idx: usize, ep: &PortEndpoint| resolve_port_radius(g.port_style(ep), || Some(psf.as_ref()?(&g.nodes[idx], g.nodes[idx].find_port(&ep.port)?)), look);
@@ -136,9 +142,10 @@ fn ref_build_edges_shape(g: &NodeGraphState) -> Shape {
                 if let Some(p) = plan { for m in [p.start, p.end].into_iter().flatten() { b = paint_marker_core(b, m, width, sc, &w2s); } }
                 b
             };
+            let [ex0, ey0, ex1, ey1] = edge_extents(edge.style, fw, fs, tw, ts);
             if let Some(cp) = custom {
-                if let Some(raw) = cp.bounds() && rects_intersect([raw[0] - pad, raw[1] - pad, raw[2] + pad * 2.0, raw[3] + pad * 2.0], vis) { buf = paint_world(buf, &cp); }
-            } else if rects_intersect(edge_bounds(edge.style, fw, fs, tw, ts, pad), vis) {
+                if let Some(raw) = cp.bounds() && ((!markers.is_empty() && cp.subpaths.len() > 1) || box_hits(f64::from(raw[0]), f64::from(raw[1]), f64::from(raw[0]) + f64::from(raw[2]), f64::from(raw[1]) + f64::from(raw[3]))) { buf = paint_world(buf, &cp); }
+            } else if box_hits(f64::from(ex0), f64::from(ey0), f64::from(ex1), f64::from(ey1)) {
                 if !markers.is_empty() {
                     buf = paint_world(buf, &edge_path(edge.style, fw, fs, tw, ts));
                 } else {
@@ -273,7 +280,7 @@ fn sync_parity_borders_multigraph_nonfinite_and_random() {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(routed_multigraph_bounds(EdgeRouting::multigraph(), &dummy, EdgeSlot::SelfLoop { index: 0 }, [bad, 0.0], PortSide::Right, r_ok, [0.0, 0.0], PortSide::Left, r_ok), MultigraphBounds::Unknown);
             assert!(!multigraph_bounds_outside_vis([bad, 0.0, 10.0, 10.0], 24.0, vis));
-            assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 10.0, 10.0], bad, vis));
+            assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 10.0, 10.0], f64::from(bad), vis));
             assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 10.0, 10.0], 24.0, [bad, 0.0, 10.0, 10.0]));
         }
         assert!(!multigraph_bounds_outside_vis([f32::MAX, 0.0, 10.0, 10.0], 24.0, vis));
@@ -343,7 +350,7 @@ fn chevron_overhang_not_culled_and_port_style_for_order_preserved() {
     let MultigraphBounds::Conservative(raw) = routed_multigraph_bounds(routing, &edge, EdgeSlot::SelfLoop { index: 0 }, [0.0, 0.0], PortSide::Right, [-100.0, -50.0, 100.0, 100.0], [0.0, 0.0], PortSide::Right, [-100.0, -50.0, 100.0, 100.0]) else { panic!("expected conservative bounds") };
     assert!(MAX_MARKER_OVERHANG_FACTOR > 1.0_f32.hypot(0.42));
     assert!(multigraph_bounds_outside_vis(raw, 24.0 + 614.2, vis));
-    assert!(!multigraph_bounds_outside_vis(raw, 24.0 + 614.2 * MAX_MARKER_OVERHANG_FACTOR, vis));
+    assert!(!multigraph_bounds_outside_vis(raw, 24.0 + 614.2 * f64::from(MAX_MARKER_OVERHANG_FACTOR), vis));
 
     // `port_style_for` (and its `Cell` counter) runs in edge order even when earlier edges are culled.
     let mut pg = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph()).with_default_edge_markers(EdgeMarkers::directed());
@@ -369,6 +376,27 @@ fn chevron_overhang_not_culled_and_port_style_for_order_preserved() {
         Op::Fill { points, .. } => Some(pg.screen_to_world(points[1])[0]), _ => None,
     }).expect("visible marker fill");
     assert!((tip_world_x - (200.0 - 11.0)).abs() < 1e-2, "tip_world_x={tip_world_x}");
+
+    // Disconnected multi-subpath custom path with marker bypasses cull (triangle chord crosses gap).
+    let mut dg = NodeGraphState::new();
+    dg.add_node(make_node("a", [0.0, 0.0], [40.0, 40.0])); dg.add_node(make_node("b", [100.0, 0.0], [40.0, 40.0]));
+    dg.add_edge_with_markers(GraphEdge::new("disc", PortEndpoint::new("a", "r"), PortEndpoint::new("b", "l")), EdgeMarkers::none().with_start(EdgeMarker::filled_triangle().with_size(10.0).with_inset(0.0)));
+    dg.set_edge_router(|_, _, _, _, _| Some(Path::new().move_to([0.0, 0.0]).line_to([1.0, 0.0]).move_to([1000.0, 0.0]).line_to([1010.0, 0.0])));
+    dg.measure_viewport([20.0, 20.0], 0.0, 0.25, 8.0);
+    dg.camera_mut().fit_rect([900.0, 90.0, 20.0, 20.0], &mut tx);
+    dg.prepare_build(NodeGraphLook::dark(), GridStyle::None, 0.0);
+    assert!(!dg.edges_shape().get().ops.is_empty(), "disconnected marked path must not be culled");
+
+    // Finite f32 padding overflow (min_x - pad < -f32::MAX / pad * 2 > f32::MAX) evaluated in f64.
+    let extreme = Path::new().move_to([-1.7e38, 0.0]).line_to([-1.7e38, 10.0]);
+    let pad = compute_edge_pad(1.75, 1.0, EdgeMarkers::none().with_start(EdgeMarker::chevron().with_size(1.6e38)));
+    assert!(pad.is_finite() && pad > 1.79e38);
+    assert!(path_intersects_vis(&extreme, true, pad, [0.0, -10.0, 100.0, 100.0]));
+    assert!(!path_intersects_vis(&extreme, false, pad, [2.0e37, 0.0, 10.0, 10.0]));
+    assert!(path_intersects_vis(&extreme, false, pad, [f32::NAN, 0.0, 10.0, 10.0]));
+    assert!(path_intersects_vis(&extreme, false, f64::INFINITY, [0.0, 0.0, 10.0, 10.0]));
+    let wide = Path::new().move_to([-2.0e38, 0.0]).line_to([2.0e38, 0.0]);
+    assert!(path_intersects_vis(&wide, false, 24.0, [0.0, 0.0, 10.0, 10.0]));
 }
 
 #[test]

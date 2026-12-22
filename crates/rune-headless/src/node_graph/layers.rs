@@ -5,8 +5,8 @@ use std::collections::BTreeMap;
 use rune::{Color, LineCap, LineJoin, Live, LiveShape, Path, Shape, StrokeStyle};
 
 use super::geometry::{
-    build_projected_edge_points, edge_bounds, fill_standard_edge_path, normalize_rect,
-    opposite_side, projected_edge_path, rects_intersect,
+    build_projected_edge_points, edge_extents, fill_standard_edge_path, normalize_rect,
+    opposite_side, projected_edge_path,
 };
 use super::groups::compute_effective_rects_into;
 use super::look::{EdgeStroke, NodeGraphLook, PortStyle};
@@ -214,15 +214,47 @@ fn resolve_edge_paint(
     (width, stroke_color, halo_color)
 }
 
-fn path_intersects_vis(path: &Path, edge_pad: f32, vis: [f32; 4]) -> bool {
-    let Some(raw) = path.bounds() else { return false };
-    if edge_pad.is_infinite() && edge_pad.is_sign_positive() && vis.into_iter().all(f32::is_finite) {
+pub(super) fn compute_edge_pad(max_stroke_px: f32, safe_scale: f32, markers: EdgeMarkers) -> f64 {
+    let marker_max = f64::from(markers.max_size());
+    if !max_stroke_px.is_finite()
+        || !safe_scale.is_finite()
+        || safe_scale <= 0.0
+        || !marker_max.is_finite()
+        || marker_max < 0.0
+    {
+        return f64::INFINITY;
+    }
+    let stroke_pad = (f64::from(max_stroke_px) * 0.5 / f64::from(safe_scale)).max(24.0);
+    stroke_pad + marker_max * f64::from(MAX_MARKER_OVERHANG_FACTOR)
+}
+
+fn padded_box_intersects_vis(
+    min_x: f64, min_y: f64, max_x: f64, max_y: f64, edge_pad: f64, vis: [f32; 4],
+) -> bool {
+    if !edge_pad.is_finite()
+        || edge_pad < 0.0
+        || !(min_x.is_finite() && min_y.is_finite() && max_x.is_finite() && max_y.is_finite())
+        || !vis.into_iter().all(f32::is_finite)
+    {
         return true;
     }
-    rects_intersect(
-        [raw[0] - edge_pad, raw[1] - edge_pad, raw[2] + edge_pad * 2.0, raw[3] + edge_pad * 2.0],
-        vis,
-    )
+    let (vx0, vy0) = (f64::from(vis[0]), f64::from(vis[1]));
+    let (vx1, vy1) = (vx0 + f64::from(vis[2]), vy0 + f64::from(vis[3]));
+    min_x - edge_pad <= vx1 && max_x + edge_pad >= vx0
+        && min_y - edge_pad <= vy1 && max_y + edge_pad >= vy0
+}
+
+pub(super) fn path_intersects_vis(
+    path: &Path, has_markers: bool, edge_pad: f64, vis: [f32; 4],
+) -> bool {
+    let Some(raw) = path.bounds() else { return false };
+    // Disconnected multi-subpath paths let `find_triangle_base` jump across subpath gaps, so
+    // marker wing span is not bounded by `MAX_MARKER_OVERHANG_FACTOR * size`; keep conservatively.
+    if has_markers && path.subpaths.len() > 1 {
+        return true;
+    }
+    let (x0, y0) = (f64::from(raw[0]), f64::from(raw[1]));
+    padded_box_intersects_vis(x0, y0, x0 + f64::from(raw[2]), y0 + f64::from(raw[3]), edge_pad, vis)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -581,10 +613,10 @@ impl NodeGraphState {
     fn resolve_visible_edge_path(
         &self, edge: &GraphEdge, custom: Option<Path>, slot: Option<EdgeSlot>, from_w: [f32; 2],
         from_side: PortSide, from_rect: [f32; 4], to_w: [f32; 2], to_side: PortSide,
-        to_rect: [f32; 4], edge_pad: f32, vis: [f32; 4],
+        to_rect: [f32; 4], has_markers: bool, edge_pad: f64, vis: [f32; 4],
     ) -> Option<Option<Path>> {
         if let Some(custom) = custom {
-            return path_intersects_vis(&custom, edge_pad, vis).then_some(Some(custom));
+            return path_intersects_vis(&custom, has_markers, edge_pad, vis).then_some(Some(custom));
         }
         if let Some(slot) = slot {
             match routed_multigraph_bounds(
@@ -597,15 +629,18 @@ impl NodeGraphState {
                         self.edge_routing, edge, slot, from_w, from_side, from_rect,
                         to_w, to_side, to_rect,
                     ) {
-                        return path_intersects_vis(&routed, edge_pad, vis).then_some(Some(routed));
+                        return path_intersects_vis(&routed, has_markers, edge_pad, vis)
+                            .then_some(Some(routed));
                     }
                 }
                 MultigraphBounds::Standard => {}
             }
         }
-        let inf_pad = edge_pad.is_infinite() && edge_pad.is_sign_positive() && vis.into_iter().all(f32::is_finite);
-        let bounds = edge_bounds(edge.style, from_w, from_side, to_w, to_side, edge_pad);
-        (inf_pad || rects_intersect(bounds, vis)).then_some(None)
+        let [min_x, min_y, max_x, max_y] = edge_extents(edge.style, from_w, from_side, to_w, to_side);
+        padded_box_intersects_vis(
+            f64::from(min_x), f64::from(min_y), f64::from(max_x), f64::from(max_y), edge_pad, vis,
+        )
+        .then_some(None)
     }
 
     fn sync_edges_shape_with_scratch(&self, scratch: &mut NodeGraphScratch) {
@@ -655,10 +690,10 @@ impl NodeGraphState {
             let stroke = self.edge_strokes.get(&edge.id);
             let (width, stroke_color, halo_color) = resolve_edge_paint(edge, stroke, look, scale, selected, hovered);
             let max_stroke_px = if selected { width + 3.0 } else { width };
-            let edge_pad = 24.0_f32.max(max_stroke_px * 0.5 / safe_scale)
-                + markers.max_size() * MAX_MARKER_OVERHANG_FACTOR;
+            let edge_pad = compute_edge_pad(max_stroke_px, safe_scale, markers);
             let Some(custom_path) = self.resolve_visible_edge_path(
-                edge, custom, slot, from_world, from_side, rects[from_idx], to_world, to_side, rects[to_idx], edge_pad, vis,
+                edge, custom, slot, from_world, from_side, rects[from_idx], to_world, to_side,
+                rects[to_idx], !markers.is_empty(), edge_pad, vis,
             ) else { continue };
             let bucket = if selected { 2 } else if hovered { 1 } else { 0 };
             bucket_counts[usize::from(bucket)] += 1;
