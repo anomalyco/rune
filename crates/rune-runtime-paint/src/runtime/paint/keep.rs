@@ -280,7 +280,7 @@ impl PaintRec {
     prev_growth_dirty_overflow: bool,
     deferred_recs: Vec<u32>,
     deferred_recs_all: bool,
-    deferred_recs_stamp: Option<(u64, usize)>,
+    deferred_recs_stamp: Option<(u64, usize, usize)>,
     #[doc(hidden)] pub cur_paint_index: usize,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
@@ -382,7 +382,7 @@ fn logging() -> bool { log_level() != 0 }
 impl PaintKeepCoreExt for RuntimeCore {
     /// Whether this paint copies what it can, from the window's shared state, and if so which
     /// of its subtrees are as last paint left them.
-    fn keep_begin(&mut self, tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
+    fn keep_begin(&mut self, mut tree_order: bool, vp: [f32; 4], default_ring: Option<usize>, sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {
         let k = self.paint.keep.or_insert();
         k.pending_direct_fill = None; k.clean_inst_spans.clear();
         let retry_pass = std::mem::take(&mut k.in_retry);
@@ -395,7 +395,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         // Flying flights still paint out of order dynamically; `.raise()` and lifted anchors are
         // excluded per-node (lifted subtrees + ancestors) so Pass-0 sibling subtrees keep cleanly.
         let flying = !self.motion.flying.is_empty();
-        let has_lifted = !flying && (self.tree.has_raise || self.paint.has_lifted_anchors());
+        let mut has_lifted = !flying && (self.tree.has_raise || self.paint.has_lifted_anchors());
         let shareable = !flying && self.motion.flights().is_empty() && self.paint.paint_rank.is_none()
             && !self.commit.defaults.force_focus_rings && !disabled() && !self.paint.is_snapshot();
         let cur_focus = self.kbd.focus.path();
@@ -456,9 +456,13 @@ impl PaintKeepCoreExt for RuntimeCore {
             return;
         }
         #[cfg(any(test, feature = "test-helpers"))] debug_assert!(k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)), "paint keep: uninitialized PaintRec survived previous recorded paint");
-        let layer_order_gen = self.paint.layer_order_gen;
-        if tree_order { cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n); }
-        else if k.deferred_recs_stamp.is_some() { cold::prepare_deferred_recs(k, None, 0, 0); }
+        let mut layer_order_gen = self.paint.layer_order_gen;
+        if tree_order {
+            if !cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n, n) {
+                (tree_order, has_lifted, layer_order_gen) = cold::recover_stale_layer_order(self, flying, live_n, n);
+            }
+        } else if k.deferred_recs_stamp.is_some() { k.clear_deferred_recs(); }
+        let k = self.paint.keep.or_insert();
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let (prev_paint_epoch, prev_layer_order_gen) = (k.prev_paint_epoch, k.cur_layer_order_gen);
         let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);

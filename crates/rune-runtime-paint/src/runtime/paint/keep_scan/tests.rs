@@ -208,3 +208,199 @@ fn sync_cur_topo_patches_across_two_frame_swap_and_falls_back() {
     assert!(keep.cur_topo.is_empty());
     assert_eq!(keep.cur_topo_gen, None);
 }
+fn test_node(id: u64, parent: Option<usize>, raised: bool) -> Node {
+    let mut node = Node::tombstone();
+    node.id = NodeId(id);
+    node.set_parent(parent);
+    node.vis_flags.set(crate::el::VisualFlags::RAISE, raised);
+    node
+}
+
+#[test]
+fn prepare_deferred_recs_handles_sparse_slots_stamp_cap_change_and_oob() {
+    let sentinel_rec = |id: u64| PaintRec { id: NodeId(id), ..PaintRec::default() };
+    let sentinel_shift = |base: u64| shift::ShiftRec { inh_base: base, ..shift::ShiftRec::default() };
+    let mut k = PaintKeep::default();
+
+    // Sparse slots: live_n (4) < slot (12, 5, 14) < slot_cap (16).
+    k.recs = vec![sentinel_rec(77); 16];
+    k.shift = vec![sentinel_shift(55); 16];
+    assert!(super::super::cold::prepare_deferred_recs(&mut k, Some(&[0, 12, 5, 14]), 10, 4, 16));
+    assert_eq!(k.deferred_recs_stamp, Some((10, 4, 16)));
+    assert_eq!(k.deferred_recs, vec![5]);
+    assert!(!k.deferred_recs_all);
+    assert_eq!(k.recs[5].id, NodeId(u64::MAX));
+    for s in [0, 12, 14, 15] {
+        assert_eq!(k.recs[s].id, NodeId(77), "non-deferred slot {s} must stay untouched");
+    }
+    assert_eq!(k.shift[5].inh_base, 55);
+
+    // Cached-stamp hit clears only cached deferred slot.
+    k.recs[5] = sentinel_rec(88);
+    k.recs[12] = sentinel_rec(99);
+    assert!(super::super::cold::prepare_deferred_recs(&mut k, Some(&[0, 12, 5, 14]), 10, 4, 16));
+    assert_eq!(k.recs[5].id, NodeId(u64::MAX));
+    assert_eq!(k.recs[12].id, NodeId(99));
+
+    // Changing slot_cap with identical (layer_order_gen, live_n) invalidates the cached stamp.
+    k.recs = vec![sentinel_rec(66); 20];
+    k.shift = vec![sentinel_shift(55); 20];
+    assert!(super::super::cold::prepare_deferred_recs(&mut k, Some(&[0, 18, 17, 19]), 10, 4, 20));
+    assert_eq!(k.deferred_recs_stamp, Some((10, 4, 20)));
+    assert_eq!(k.deferred_recs, vec![17]);
+    assert_eq!(k.recs[17].id, NodeId(u64::MAX));
+    assert_eq!(k.recs[5].id, NodeId(66));
+
+    // Out-of-bounds slot 268 with recs.len() == 192 fails closed (both before and after deferred_recs_all).
+    for bad_order in [
+        [0u32, 10, 268].as_slice(),
+        [100u32, 90, 80, 70, 60, 50, 40, 30, 20, 268].as_slice(),
+    ] {
+        k.recs = vec![sentinel_rec(42); 192];
+        k.shift = vec![sentinel_shift(99); 192];
+        k.deferred_recs = vec![3];
+        k.deferred_recs_all = false;
+        k.deferred_recs_stamp = Some((10, 4, 20));
+        assert!(!super::super::cold::prepare_deferred_recs(&mut k, Some(bad_order), 11, bad_order.len(), 192));
+        assert!(k.recs.iter().all(|r| r.id == NodeId(u64::MAX)));
+        assert!(k.shift.iter().all(|s| s.inh_base == 0));
+        assert!(k.deferred_recs.is_empty());
+        assert!(!k.deferred_recs_all);
+        assert_eq!(k.deferred_recs_stamp, None);
+    }
+
+    // Mismatched recs.len() != slot_cap and order.len() != live_n fail closed.
+    k.recs = vec![sentinel_rec(11); 10];
+    k.shift = vec![sentinel_shift(22); 10];
+    assert!(!super::super::cold::prepare_deferred_recs(&mut k, Some(&[0, 12, 5, 14]), 12, 4, 16));
+    assert!(k.recs.iter().all(|r| r.id == NodeId(u64::MAX)));
+    assert!(k.shift.iter().all(|s| s.inh_base == 0));
+    assert_eq!(k.deferred_recs_stamp, None);
+
+    k.recs = vec![sentinel_rec(11); 16];
+    k.shift = vec![sentinel_shift(22); 16];
+    assert!(!super::super::cold::prepare_deferred_recs(&mut k, Some(&[0, 12, 5, 14]), 13, 5, 16));
+    assert!(k.recs.iter().all(|r| r.id == NodeId(u64::MAX)));
+    assert!(k.shift.iter().all(|s| s.inh_base == 0));
+    assert_eq!(k.deferred_recs_stamp, None);
+
+    // None clears cached deferred state without touching recs.
+    k.recs = vec![sentinel_rec(33); 4];
+    assert!(super::super::cold::prepare_deferred_recs(&mut k, Some(&[0, 3, 2, 1]), 14, 4, 4));
+    assert_eq!(k.deferred_recs_stamp, Some((14, 4, 4)));
+    assert!(super::super::cold::prepare_deferred_recs(&mut k, None, 0, 0, 0));
+    assert!(k.deferred_recs.is_empty());
+    assert!(!k.deferred_recs_all);
+    assert_eq!(k.deferred_recs_stamp, None);
+}
+
+#[test]
+fn unmark_after_skips_lifted_and_unopened_stale_recs_but_updates_painted_sparse_descendants() {
+    let mut tree = TreeState::new();
+    let _root = tree.push_node_for_test(test_node(1, None, false)); // 0
+    let _low_painted = tree.push_node_for_test(test_node(2, Some(4), false)); // 1 (recycled < owner)
+    let _low_anchor = tree.push_node_for_test(test_node(3, Some(4), false)); // 2 (lifted anchor < owner)
+    let _lifted_child = tree.push_node_for_test(test_node(4, Some(6), false)); // 3 (inside raised 6, < owner)
+    let owner = tree.push_node_for_test(test_node(5, Some(0), false)); // 4
+    let _high_anchor = tree.push_node_for_test(test_node(6, Some(4), false)); // 5 (lifted anchor > owner)
+    let _raised_lo = tree.push_node_for_test(test_node(7, Some(4), true)); // 6 (raised, < hi)
+    let _unrelated = tree.push_node_for_test(test_node(8, Some(0), false)); // 7 (sibling of owner, > owner)
+    let hole = tree.push_node_for_test(test_node(9, Some(0), false)); // 8 (freed hole)
+    let _high_painted = tree.push_node_for_test(test_node(10, Some(4), false)); // 9 (sparse high, < hi)
+    let _raised_hi = tree.push_node_for_test(test_node(11, Some(4), true)); // 10 (raised, >= hi)
+    let _unopened_hi = tree.push_node_for_test(test_node(12, Some(4), false)); // 11 (unopened, >= hi)
+    tree.sync_topo();
+    let _ = tree.free_slot(hole);
+    tree.sync_topo();
+    assert!(tree.topo_is_synced());
+    assert_eq!((tree.live_len(), tree.slot_cap()), (11, 12));
+
+    let seed_keep = || {
+        let mut k = PaintKeep::default();
+        k.recs = vec![PaintRec::default(); 12];
+        k.hi = 10;
+        k.has_lifted = true;
+        k.rec_extras = vec![[11, 777], [9, 5], [13, 888], [17, 555]];
+        k.recs[1] = PaintRec { id: NodeId(2), inst_start: 4, inst_len: 1, ..PaintRec::default() };
+        k.recs[1].set_keep(true);
+        // Stale Frame T-2 RANGE_GLYPHS records on unopened/lifted slots pointing at earlier rec_extras.
+        for s in [2, 5] {
+            k.recs[s] = PaintRec {
+                id: NodeId(s as u64 + 1), inst_start: 0, inst_len: INST_LEN_OVERFLOW, range_mask: RANGE_GLYPHS,
+                extra_base_and_slot: PaintRec::pack_extra_base_and_slot(999, 0), ..PaintRec::default()
+            };
+        }
+        k.recs[3] = PaintRec {
+            id: NodeId(4), inst_start: 20, inst_len: 4, range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(0, 0), ..PaintRec::default()
+        };
+        k.recs[6] = PaintRec {
+            id: NodeId(7), inst_start: 15, inst_len: 3, range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(0, 0), ..PaintRec::default()
+        };
+        k.recs[7] = PaintRec {
+            id: NodeId(8), inst_start: 4, inst_len: 1, range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(3, 0), ..PaintRec::default()
+        };
+        k.recs[7].set_keep(true);
+        k.recs[9] = PaintRec {
+            id: NodeId(10), inst_start: 3, inst_len: 2, range_mask: RANGE_GLYPHS,
+            extra_base_and_slot: PaintRec::pack_extra_base_and_slot(1, 0), ..PaintRec::default()
+        };
+        k.recs[9].set_keep(true);
+        // inst_end <= start (1 <= 2) keeps the post-hi test assert valid while still corrupting rec_extras[2] if visited.
+        for s in [10, 11] {
+            k.recs[s] = PaintRec {
+                id: NodeId(s as u64 + 1), inst_start: 0, inst_len: 1, range_mask: RANGE_GLYPHS,
+                extra_base_and_slot: PaintRec::pack_extra_base_and_slot(2, 0), ..PaintRec::default()
+            };
+        }
+        k
+    };
+    let check = |k: &PaintKeep, label: &str| {
+        assert_eq!(k.rec_extras[0], [11, 777], "{label}: lifted subtree touched earlier rec_extras");
+        assert_eq!(k.rec_extras[2], [13, 888], "{label}: slots at/past hi touched earlier rec_extras");
+        assert_eq!(k.rec_extras[3], [17, 555], "{label}: unrelated sibling rec_extras mutated");
+        assert_eq!((k.recs[2].inst_len, k.recs[5].inst_len), (INST_LEN_OVERFLOW, INST_LEN_OVERFLOW), "{label}: lifted anchors");
+        assert_eq!((k.recs[3].inst_start, k.recs[6].inst_start), (20, 15), "{label}: raised subtree");
+        assert_eq!((k.recs[7].inst_start, k.recs[7].inst_len, k.recs[7].keep()), (4, 1, true), "{label}: unrelated sibling");
+        assert_eq!((k.recs[1].inst_start, k.recs[1].inst_len, k.recs[1].keep()), (3, 1, false), "{label}: low painted");
+        assert_eq!((k.recs[9].inst_start, k.recs[9].inst_len, k.recs[9].keep()), (2, 2, false), "{label}: high painted");
+        assert_eq!(k.rec_extras[1], [9, 4], "{label}: high painted rec_extras");
+    };
+
+    let mut synced = seed_keep();
+    unmark_after(&tree, &mut synced, owner, 2, 0, 1.0, &[2, 5]);
+    check(&synced, "synced");
+
+    tree.nodes_changed();
+    assert!(!tree.topo_is_synced());
+    let mut unsynced = seed_keep();
+    unmark_after(&tree, &mut unsynced, owner, 2, 0, 1.0, &[2, 5]);
+    check(&unsynced, "unsynced");
+}
+
+#[test]
+fn invalidate_and_rest_clear_deferred_recs_and_lifted_stamp() {
+    let seed = |k: &mut PaintKeep| {
+        k.deferred_recs = vec![2, 4];
+        k.deferred_recs_all = true;
+        k.deferred_recs_stamp = Some((9, 5, 12));
+        k.lifted_stamp = Some((9, 12, true));
+    };
+    let assert_cleared = |k: &PaintKeep, label: &str| {
+        assert!(k.deferred_recs.is_empty(), "{label}: deferred_recs");
+        assert!(!k.deferred_recs_all, "{label}: deferred_recs_all");
+        assert_eq!(k.deferred_recs_stamp, None, "{label}: deferred_recs_stamp");
+        assert_eq!(k.lifted_stamp, None, "{label}: lifted_stamp");
+    };
+    let mut k = PaintKeep::default();
+    seed(&mut k);
+    k.invalidate();
+    assert_cleared(&k, "invalidate");
+    for idle in [false, true] {
+        seed(&mut k);
+        k.rest_with_side_tables(0, 0, [0; 5], 0, (0, 0, 0, 0), idle);
+        assert_cleared(&k, if idle { "rest(idle)" } else { "rest(active)" });
+    }
+}

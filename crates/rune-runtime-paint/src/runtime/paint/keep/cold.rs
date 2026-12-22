@@ -53,36 +53,70 @@ pub(super) fn reset_verify(k: &mut PaintKeep, n: usize) {
     k.prev_has_sticky = false; k.prev_frame_has_sticky = false;
     k.prev_lifted_gen = None; k.prev_paint_epoch = None;
     k.cur_layer_order_gen = None; k.same_layer_order = false; k.lifted_stamp = None;
-    k.deferred_recs.clear(); k.deferred_recs_all = false; k.deferred_recs_stamp = None;
+    k.clear_deferred_recs();
     k.clear_same_id_topo();
     if k.track_reasons { k.record_begin_off(ctx.n, ctx.has_flights, ctx.prev_key, ctx.key, ctx.retry_stamp_ok, ctx.was_off_once, false); }
     scan::sync_focus_stamp(k, ctx.cur_focus, ctx.cur_focus_flags, ctx.cur_default_ring);
     k.prev_link_nodes = ctx.cur_links;
 }
 
-#[cold] #[inline(never)] pub(super) fn prepare_deferred_recs(k: &mut PaintKeep, order: Option<&[u32]>, layer_order_gen: u64, n: usize) {
-    let Some(order) = order else { k.deferred_recs.clear(); k.deferred_recs_all = false; k.deferred_recs_stamp = None; return; };
-    if order.len() != n { k.recs.fill(PaintRec::default()); k.shift.fill(shift::ShiftRec::default()); k.deferred_recs_stamp = None; return; }
+#[must_use]
+#[cold] #[inline(never)] pub(super) fn prepare_deferred_recs(k: &mut PaintKeep, order: Option<&[u32]>, layer_order_gen: u64, live_n: usize, slot_cap: usize) -> bool {
+    let Some(order) = order else { k.clear_deferred_recs(); return true; };
+    let fail_closed = |k: &mut PaintKeep| {
+        k.recs.fill(PaintRec::default());
+        k.shift.fill(shift::ShiftRec::default());
+        k.clear_deferred_recs();
+    };
+    if order.len() != live_n || live_n > slot_cap || k.recs.len() != slot_cap { fail_closed(k); return false; }
     // Only nodes deferred behind a higher-indexed node in `layer_paint_order` can sit
     // inside `..k.hi` before `keep_open` / copy writes them (scanned by `unmark_after`
     // and retained capture closing). `k.shift` is never read before a node is opened.
-    let stamp = (layer_order_gen, n);
+    let stamp = (layer_order_gen, live_n, slot_cap);
     if k.deferred_recs_stamp != Some(stamp) {
-        k.deferred_recs.clear();
-        k.deferred_recs_all = false;
-        let limit = n / 2;
+        k.clear_deferred_recs();
+        let limit = live_n / 2;
         let mut max_seen = 0usize;
         for &idx in order {
             let j = idx as usize;
-            if j < max_seen {
-                if k.deferred_recs.len() >= limit { k.deferred_recs.clear(); k.deferred_recs_all = true; break; }
-                k.deferred_recs.push(idx);
-            } else { max_seen = j; }
+            if j >= slot_cap { fail_closed(k); return false; }
+            if !k.deferred_recs_all {
+                if j < max_seen {
+                    if k.deferred_recs.len() >= limit { k.deferred_recs.clear(); k.deferred_recs_all = true; }
+                    else { k.deferred_recs.push(idx); }
+                } else { max_seen = j; }
+            }
         }
         k.deferred_recs_stamp = Some(stamp);
     }
     if k.deferred_recs_all { k.recs.fill(PaintRec::default()); }
-    else { for &j in &k.deferred_recs { k.recs[j as usize] = PaintRec::default(); } }
+    else { for &j in &k.deferred_recs { if let Some(slot) = k.recs.get_mut(j as usize) { *slot = PaintRec::default(); } } }
+    true
+}
+
+/// Rebuilds a stale `layer_paint_order` at most once after `prepare_deferred_recs` fails closed,
+/// returning the refreshed `(tree_order, has_lifted, layer_order_gen)` so `build` cannot walk stale slots.
+#[cold] #[inline(never)]
+pub(super) fn recover_stale_layer_order(rt: &mut RuntimeCore, flying: bool, live_n: usize, slot_cap: usize) -> (bool, bool, u64) {
+    if !rt.paint.layer_paint_order.is_empty() { rt.sync_layer_paint_order(false, false); }
+    let mut tree_order = !rt.paint.layer_paint_order.is_empty();
+    let mut layer_order_gen = rt.paint.layer_order_gen;
+    let k = rt.paint.keep.or_insert();
+    (k.lifted_stamp, k.on) = (None, false);
+    if k.swapped_from_bank { k.bank.clear(); k.swapped_from_bank = false; }
+    if tree_order {
+        let ok = prepare_deferred_recs(k, Some(&rt.paint.layer_paint_order), layer_order_gen, live_n, slot_cap);
+        if !ok && k.recs.len() == slot_cap {
+            rt.paint.clear_layer_paint_order();
+            rt.commit.apply_scratch.layer_order_guard = Default::default();
+            (tree_order, layer_order_gen) = (false, rt.paint.layer_order_gen);
+        }
+    } else {
+        k.clear_deferred_recs();
+    }
+    let has_lifted = !flying && (rt.tree.has_raise || (tree_order && rt.paint.has_lifted_anchors()));
+    rt.paint.keep.or_insert().has_lifted = has_lifted;
+    (tree_order, has_lifted, layer_order_gen)
 }
 
 #[cold] #[inline(never)] pub(super) fn mark_ranged_flags(flags: &mut [u8], sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {

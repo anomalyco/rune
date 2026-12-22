@@ -148,10 +148,15 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         };
 
         let flying = !self.motion.flying.is_empty();
-        let tree_order = self.paint.needs_tree_order();
+        let mut tree_order = self.paint.needs_tree_order();
         if !masked_pass {
             self.paint.fast.or_insert().begin_build(tree_order);
             self.keep_begin(tree_order, vp, default_ring, &sel_ranges, &mark_ranges);
+            let refreshed = self.paint.needs_tree_order();
+            if refreshed != tree_order {
+                tree_order = refreshed;
+                self.paint.fast.or_insert().last_build_tree_order = tree_order;
+            }
         }
         let active_cache: Option<ActiveCache> = None;
         let pixel_snap = self.paint.pixel_snap.or_insert();

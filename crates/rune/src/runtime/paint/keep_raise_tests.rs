@@ -705,3 +705,180 @@ fn mounting_and_unmounting_sticky_keeps_unbounded_background_and_reorders_modal(
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "sticky-unmount-steady");
 }
+
+#[test]
+fn sparse_slot_churn_with_raised_overlay_and_folded_layer_matches_fresh() {
+    struct State {
+        extra_a: bool,
+        extra_b: bool,
+        epoch: u32,
+        show_overlay: bool,
+        show_popover: bool,
+        fold_opacity: bool,
+    }
+
+    let view = |s: &State, _: &mut Cx<State>| {
+        let mut root = col().key("root").w_full().h_full().gap(2.0).padding(4.0);
+        if s.show_popover {
+            root = root.child(
+                el().key(format!("pop-{}", s.epoch))
+                    .size(72.0, 20.0)
+                    .fill(rgb(0.2, 0.5, 0.9))
+                    .anchored("anchor-btn", Side::Bottom, Align::Start, 2.0)
+                    .child(el().key("pop-dot").size(6.0, 6.0).fill(Color::WHITE)),
+            );
+        }
+        let mut folded = col()
+            .key("folded-wrap")
+            .size(120.0, 24.0)
+            .child(el().key("folded-leaf").size(80.0, 16.0).fill(rgb(0.7, 0.3, 0.2)));
+        if s.show_overlay {
+            folded = folded.child(
+                el().key(format!("ov-{}", s.epoch))
+                    .absolute(40.0, 12.0)
+                    .size(64.0, 24.0)
+                    .fill(rgb(0.15, 0.7, 0.4))
+                    .raise()
+                    .child(el().key("ov-inner").size(10.0, 10.0).fill(Color::WHITE)),
+            );
+        }
+        if s.fold_opacity {
+            folded = folded.opacity(0.6);
+        }
+        root = root.child(folded);
+        if s.extra_a {
+            root = root.children((0..24).map(|i| {
+                el().key(format!("acc-a-{}-{i}", s.epoch)).size(100.0, 8.0).fill(rgb(0.2, 0.2, 0.24))
+            }));
+        }
+        root = root.children((0..32).map(|i| {
+            el().key(format!("base-{i}")).size(100.0, 8.0).fill(rgb(0.14, 0.16, 0.2))
+        }));
+        if s.extra_b {
+            root = root.children((0..16).map(|i| {
+                el().key(format!("acc-b-{}-{i}", s.epoch)).size(100.0, 8.0).fill(rgb(0.24, 0.2, 0.2))
+            }));
+        }
+        root.child(el().key("anchor-btn").size(60.0, 20.0).fill(rgb(0.3, 0.3, 0.35)))
+    };
+
+    let dt = 1.0 / 60.0;
+    let init = || State {
+        extra_a: true, extra_b: true, epoch: 0, show_overlay: true, show_popover: true, fold_opacity: true,
+    };
+    let mut strict = Runtime::new(init(), view, (240.0, 600.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new(init(), view, (240.0, 600.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(init(), view, (240.0, 600.0), Env::new(true, 1.0));
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+    }
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
+
+    let steps = [
+        (false, true, 0, true, true, true, "drop-a"),
+        (true, false, 1, false, true, true, "recycle-a-drop-b"),
+        (false, false, 1, true, false, true, "sparse-overlay"),
+        (true, true, 2, true, true, false, "refill-no-opacity"),
+        (false, true, 2, true, true, true, "sparse-folded-both"),
+    ];
+    let (mut saw_sparse, mut saw_tree_order) = (false, false);
+    for (extra_a, extra_b, epoch, show_overlay, show_popover, fold_opacity, label) in steps {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                *s = State { extra_a, extra_b, epoch, show_overlay, show_popover, fold_opacity };
+                tx.instant();
+            });
+        }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, label);
+        let core = copy.core();
+        assert_eq!(core.paint.keep.or_init().recs_len(), core.tree.slot_cap(), "{label}: recs_len vs slot_cap");
+        saw_sparse |= core.tree.live_len() < core.tree.slot_cap();
+        saw_tree_order |= core.paint.needs_tree_order();
+    }
+    assert!(saw_sparse, "expected at least one sparse live_len < slot_cap frame");
+    assert!(saw_tree_order, "expected layer_paint_order to engage for raised/anchored nodes");
+}
+
+#[test]
+fn stale_oob_layer_paint_order_recovers_in_keep_begin_without_panicking() {
+    let dt = 1.0 / 60.0;
+
+    // Case A: stale out-of-bounds slots with active raised/anchored nodes rebuild to a valid non-empty order.
+    let lifted_view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(
+                el().key("pop")
+                    .size(60.0, 20.0)
+                    .fill(rgb(0.2, 0.5, 0.9))
+                    .anchored("btn", Side::Bottom, Align::Start, 2.0),
+            )
+            .child(
+                col().key("wrap").size(100.0, 24.0).opacity(0.6).child(
+                    el().key("leaf").size(80.0, 16.0).fill(rgb(0.7, 0.3, 0.2)),
+                ).child(
+                    el().key("ov").absolute(10.0, 10.0).size(40.0, 20.0).fill(rgb(0.1, 0.7, 0.3)).raise(),
+                ),
+            )
+            .child(el().key("btn").size(60.0, 20.0).fill(rgb(0.3, 0.3, 0.35)))
+    };
+    let mut rt = Runtime::new((), lifted_view, (200.0, 200.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new((), lifted_view, (200.0, 200.0), Env::new(true, 1.0));
+    for r in [&mut rt, &mut fresh] { r.frame(0.0); r.frame(dt); }
+    let live = rt.core().tree.live_len();
+    assert!(rt.core().tree.slot_cap() < 268 && rt.core().paint.needs_tree_order());
+    let before = rt.core().paint.keep.or_init().keep_begin_count;
+    rt.core_mut().paint.layer_paint_order = vec![268; live];
+    rt.core_mut().paint.keep.or_insert().invalidate();
+    rt.core_mut().clear_idle_stamp_for_test();
+    rt.frame(dt);
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+    fresh.core_mut().clear_idle_stamp_for_test();
+    fresh.frame(dt);
+    assert!(rt.core().paint.keep.or_init().keep_begin_count > before);
+    assert!(rt.core().paint.needs_tree_order());
+    assert!(rt.core().paint.layer_paint_order.iter().all(|&s| (s as usize) < rt.core().tree.slot_cap()));
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+    );
+    assert_eq!(rt.core().hit.hits, fresh.core().hit.hits);
+
+    // Case B: stale out-of-bounds slots on a plain tree rebuild to an empty order (tree_order flips true -> false)
+    // and still paint all nodes rather than producing a blank frame.
+    let plain_view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(el().key("a").size(80.0, 24.0).fill(rgb(0.4, 0.2, 0.6)))
+            .child(el().key("b").size(80.0, 24.0).fill(rgb(0.2, 0.6, 0.4)))
+    };
+    let mut rt_p = Runtime::new((), plain_view, (200.0, 200.0), Env::new(true, 1.0));
+    let mut fresh_p = Runtime::new((), plain_view, (200.0, 200.0), Env::new(true, 1.0));
+    for r in [&mut rt_p, &mut fresh_p] { r.frame(0.0); r.frame(dt); }
+    assert!(!rt_p.core().paint.needs_tree_order());
+    let live_p = rt_p.core().tree.live_len();
+    let before_p = rt_p.core().paint.keep.or_init().keep_begin_count;
+    rt_p.core_mut().paint.layer_paint_order = vec![268; live_p];
+    rt_p.core_mut().clear_idle_stamp_for_test();
+    rt_p.frame(dt);
+    fresh_p.core_mut().paint.keep.or_insert().off_once = true;
+    fresh_p.core_mut().clear_idle_stamp_for_test();
+    fresh_p.frame(dt);
+    assert!(rt_p.core().paint.keep.or_init().keep_begin_count > before_p);
+    assert!(!rt_p.core().paint.needs_tree_order());
+    assert!(rt_p.core().paint.fast.get().is_some_and(|f| !f.last_build_tree_order));
+    assert!(!rt_p.core().instances.is_empty(), "cleared stale order must fall back to tree walk");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&rt_p.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh_p.core().instances),
+    );
+}
