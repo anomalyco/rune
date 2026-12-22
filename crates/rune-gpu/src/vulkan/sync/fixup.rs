@@ -17,6 +17,8 @@ use rune_core::FxHashMap;
 use super::pending_init::SkippedPendingInits;
 use super::submit::INLINE_SUBMIT_SCRATCH;
 use crate::types::TextureAspect;
+use crate::vulkan::buffer::pre_transfer_vk_flags;
+use crate::vulkan::buffer_hazard::{PreTransferCheck, plan_batch_pre_transfer};
 use crate::vulkan::command::{SubresourceTransition, VulkanCommandBuffer, VulkanCommandEncoder};
 use crate::vulkan::device::{ImageAccessState, VulkanDeviceShared};
 use crate::vulkan::texture::validate_transient_attachment_load;
@@ -354,53 +356,86 @@ pub(crate) fn build_interleaved_layout_fixups(
 ) -> Result<(), VulkanError> {
     debug_assert!(preambles.is_empty());
     let total = usize::from(prefix.is_some()) + cbs.len();
-    if prefix.into_iter().chain(cbs.iter()).all(|cb| cb.uses.image_transitions.is_empty()) {
+    let has_images = prefix.into_iter().chain(cbs.iter()).any(|cb| !cb.uses.image_transitions.is_empty());
+    let has_buf_writes = prefix.into_iter().chain(cbs.iter()).any(|cb| cb.uses.has_transfer_writes);
+    let (buf_barriers, any_buf) = if has_buf_writes {
+        let completed = shared.sync.last_completed_serial();
+        plan_batch_pre_transfer(
+            prefix,
+            cbs,
+            |cb| cb.uses.has_transfer_writes,
+            |cb| {
+                cb.uses.buffer_access.iter().filter_map(move |(&key, entry)| {
+                    let (covered_reads, covered_writes) = entry.first_write_coverage()?;
+                    let submitted_bits = entry.owner().access.submitted_bits_after(completed) as u8;
+                    Some(PreTransferCheck { key, covered_reads, covered_writes, submitted_bits })
+                })
+            },
+            |cb| cb.uses.buffer_access.iter().map(|(&key, entry)| (key, entry.bits())),
+        )
+    } else {
+        (SmallBuf::new(), false)
+    };
+    if !has_images && !any_buf {
         preambles.extend(core::iter::repeat_with(|| None).take(total));
         return Ok(());
     }
 
-    let plans = plan_batch_layout_fixups_checked(
-        prefix
-            .into_iter()
-            .chain(cbs.iter())
-            .map(|cb| cb.uses.image_transitions.iter().map(subresource_to_fixup)),
-        |cb_idx, tr_idx, tr| {
-            if !skipped_inits.is_empty() && skipped_inits.contains(tr.tex_key) {
-                return (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty());
-            }
-            let cb = match prefix {
-                Some(first) if cb_idx == 0 => first,
-                Some(_) => &cbs[cb_idx - 1],
-                None => &cbs[cb_idx],
-            };
-            let inner = &cb.uses.image_transitions[tr_idx].texture.inner;
-            (
-                inner.snapshot_subresource(tr.mip, tr.layer),
-                inner.snapshot_transient_valid_aspects(tr.mip, tr.layer),
-            )
-        },
-    )?;
+    let plans = if has_images {
+        plan_batch_layout_fixups_checked(
+            prefix
+                .into_iter()
+                .chain(cbs.iter())
+                .map(|cb| cb.uses.image_transitions.iter().map(subresource_to_fixup)),
+            |cb_idx, tr_idx, tr| {
+                if !skipped_inits.is_empty() && skipped_inits.contains(tr.tex_key) {
+                    return (ImageAccessState::UNDEFINED, vk::ImageAspectFlags::empty());
+                }
+                let cb = match prefix {
+                    Some(first) if cb_idx == 0 => first,
+                    Some(_) => &cbs[cb_idx - 1],
+                    None => &cbs[cb_idx],
+                };
+                let inner = &cb.uses.image_transitions[tr_idx].texture.inner;
+                (
+                    inner.snapshot_subresource(tr.mip, tr.layer),
+                    inner.snapshot_transient_valid_aspects(tr.mip, tr.layer),
+                )
+            },
+        )?
+    } else {
+        SmallBuf::new()
+    };
 
-    preambles.reserve(plans.len());
-    for plan in plans {
-        if plan.is_empty() {
+    let mut plan_iter = plans.into_iter();
+    preambles.reserve(total);
+    for idx in 0..total {
+        let plan = plan_iter.next();
+        let buf_barrier = if any_buf { buf_barriers.get(idx).copied().flatten() } else { None };
+        if plan.as_ref().is_none_or(CbFixupPlan::is_empty) && buf_barrier.is_none() {
             preambles.push(None);
             continue;
         }
         let enc_idx = deferred_encoders.len();
         deferred_encoders.push(VulkanCommandEncoder::new(shared)?);
         let enc = &mut deferred_encoders[enc_idx];
-        for mb in plan.memory_barriers {
-            // SAFETY: global memory barrier synchronizing prior GPU accesses before `cb_i`.
-            unsafe {
-                enc.pipeline_barrier_raw(mb.src_stage, mb.dst_stage, &[mb.barrier], &[], &[]);
+        if let Some(plan) = plan {
+            for mb in plan.memory_barriers {
+                // SAFETY: global memory barrier synchronizing prior GPU accesses before `cb_i`.
+                unsafe {
+                    enc.pipeline_barrier_raw(mb.src_stage, mb.dst_stage, &[mb.barrier], &[], &[]);
+                }
+            }
+            for ib in plan.image_barriers {
+                // SAFETY: `ib.barrier.image` belongs to `cb_i` in the same `vkQueueSubmit` batch.
+                unsafe {
+                    enc.pipeline_barrier_raw(ib.src_stage, ib.dst_stage, &[], &[], &[ib.barrier]);
+                }
             }
         }
-        for ib in plan.image_barriers {
-            // SAFETY: `ib.barrier.image` belongs to `cb_i` in the same `vkQueueSubmit` batch.
-            unsafe {
-                enc.pipeline_barrier_raw(ib.src_stage, ib.dst_stage, &[], &[], &[ib.barrier]);
-            }
+        if let Some(bt) = buf_barrier {
+            let (stages, access) = pre_transfer_vk_flags(bt);
+            enc.emit_pre_transfer_barrier(stages, access);
         }
         preambles.push(Some(enc.finish_in_place()?));
     }

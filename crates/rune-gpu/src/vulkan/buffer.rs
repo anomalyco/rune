@@ -7,6 +7,14 @@ use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use super::allocator::{AllocationKind, MemoryClass, VulkanAllocation};
+use super::buffer_hazard::{
+    ACCESS_COMPUTE_SHADER, ACCESS_DRAW_INDIRECT, ACCESS_FRAGMENT_SHADER, ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER, ACCESS_TRANSFER_WRITE, ACCESS_VERTEX_INPUT, ACCESS_VERTEX_SHADER,
+    AccessGuard, BufferAccessState, PreTransferBarrier, filter_shader_access,
+};
+use super::command::VulkanCommandEncoder;
+use super::copy_check::BufferSpan;
+use super::descriptors::VulkanBindGroup;
 use super::device::VulkanDeviceShared;
 use super::readback::BufferMapState;
 use super::sync::RetainedObject;
@@ -30,8 +38,20 @@ pub(crate) struct VulkanBufferInner {
     pub(crate) mapped_or_pending: AtomicBool,
     pub(crate) destroyed: AtomicBool,
     pub(crate) last_used_serial: AtomicU64,
+    pub(crate) access: BufferAccessState,
     _live: super::query::VkLive,
 }
+
+impl AsRef<BufferAccessState> for VulkanBufferInner {
+    #[inline]
+    fn as_ref(&self) -> &BufferAccessState {
+        &self.access
+    }
+}
+
+/// Per-encoder RAII guard holding one buffer's unsubmitted access bit counts until committed on
+/// successful submission or canceled on drop/discard (never drops `Arc` during `commit`).
+pub(crate) type RecordedBufferAccess = AccessGuard<VulkanBufferInner>;
 
 #[inline]
 pub(crate) fn sync_map_flag(flag: &AtomicBool, state: &BufferMapState) {
@@ -173,6 +193,7 @@ impl VulkanBuffer {
                 mapped_or_pending,
                 destroyed: AtomicBool::new(false),
                 last_used_serial: AtomicU64::new(0),
+                access: BufferAccessState::default(),
                 _live: super::query::VkLive::new(&shared.counters.buffers),
             }),
         })
@@ -206,5 +227,146 @@ impl VulkanBuffer {
         let mut state = lock_unpoison(&self.inner.map_state);
         state.unmap().ok();
         self.inner.sync_mapped_or_pending(&state);
+    }
+}
+
+#[inline]
+pub(crate) fn pre_transfer_vk_flags(
+    barrier: PreTransferBarrier,
+) -> (vk::PipelineStageFlags, vk::AccessFlags) {
+    let mut stages = vk::PipelineStageFlags::empty();
+    if (barrier.src_stages & ACCESS_DRAW_INDIRECT) != 0 {
+        stages |= vk::PipelineStageFlags::DRAW_INDIRECT;
+    }
+    if (barrier.src_stages & ACCESS_VERTEX_INPUT) != 0 {
+        stages |= vk::PipelineStageFlags::VERTEX_INPUT;
+    }
+    if (barrier.src_stages & ACCESS_VERTEX_SHADER) != 0 {
+        stages |= vk::PipelineStageFlags::VERTEX_SHADER;
+    }
+    if (barrier.src_stages & ACCESS_FRAGMENT_SHADER) != 0 {
+        stages |= vk::PipelineStageFlags::FRAGMENT_SHADER;
+    }
+    if (barrier.src_stages & ACCESS_COMPUTE_SHADER) != 0 {
+        stages |= vk::PipelineStageFlags::COMPUTE_SHADER;
+    }
+    if (barrier.src_stages & ACCESS_TRANSFER) != 0 {
+        stages |= vk::PipelineStageFlags::TRANSFER;
+    }
+    let mut access = vk::AccessFlags::empty();
+    if (barrier.src_writes & ACCESS_SHADER_WRITE) != 0 {
+        access |= vk::AccessFlags::SHADER_WRITE;
+    }
+    if (barrier.src_writes & ACCESS_TRANSFER_WRITE) != 0 {
+        access |= vk::AccessFlags::TRANSFER_WRITE;
+    }
+    (stages, access)
+}
+
+impl VulkanCommandEncoder {
+    #[inline]
+    pub(crate) fn flush_pending_transfer_barrier(&mut self) {
+        if self.pending_transfer.clear() {
+            self.emit_transfer_write_barrier();
+            self.record_cmd(1);
+        }
+    }
+
+    pub(crate) fn note_buffer_access(&mut self, buffer: &VulkanBuffer, bits: u32, in_batch: bool) {
+        let bits = bits as u8;
+        if bits == 0 {
+            return;
+        }
+        let key = Arc::as_ptr(&buffer.inner).addr();
+        let batch_gen = self.pre_transfer.batch_gen();
+        match self.uses.buffer_access.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().record(bits, in_batch, batch_gen);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(RecordedBufferAccess::new(
+                    Arc::clone(&buffer.inner),
+                    bits,
+                    in_batch,
+                    batch_gen,
+                ));
+            }
+        }
+    }
+
+    pub(crate) fn note_bind_group_buffers(&mut self, group: &VulkanBindGroup, is_compute: bool) {
+        for (buf, &raw) in group.inner.bound_buffers.iter().zip(&group.inner.bound_buffer_access) {
+            let bits = filter_shader_access(raw, is_compute);
+            if bits != 0 {
+                self.note_buffer_access(buf, bits, false);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_transfer_read(&mut self, buffer: &VulkanBuffer) {
+        self.note_buffer_access(buffer, ACCESS_TRANSFER, false);
+        self.pre_transfer.on_transfer_read();
+    }
+
+    pub(crate) fn ensure_pre_transfer_buffer_barrier(&mut self, dst: &VulkanBuffer) {
+        let key = Arc::as_ptr(&dst.inner).addr();
+        let batch_gen = self.pre_transfer.batch_gen();
+        let self_skip = self
+            .uses
+            .buffer_access
+            .get(&key)
+            .map_or(0, |e| e.self_skip(batch_gen));
+        let completed = self.shared.sync.last_completed_serial();
+        let needed = dst.inner.access.active_bits(completed, self_skip);
+        if let Some(barrier) = self.pre_transfer.plan_barrier(needed) {
+            let (stages, access) = pre_transfer_vk_flags(barrier);
+            self.emit_pre_transfer_barrier(stages, access);
+        }
+        let cov = self.pre_transfer.entry_coverage();
+        match self.uses.buffer_access.entry(key) {
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                e.get_mut().record_first_write_coverage(cov);
+            }
+            std::collections::hash_map::Entry::Vacant(e) => {
+                let mut guard = RecordedBufferAccess::new(Arc::clone(&dst.inner), 0, false, batch_gen);
+                guard.record_first_write_coverage(cov);
+                e.insert(guard);
+            }
+        }
+        self.uses.has_transfer_writes = true;
+    }
+
+    #[inline]
+    pub(crate) fn prepare_buffer_transfer(
+        &mut self,
+        src: BufferSpan,
+        dst: BufferSpan,
+        dst_buf: &VulkanBuffer,
+    ) {
+        if self.pending_transfer.needs_flush_before(src, dst) {
+            self.flush_pending_transfer_barrier();
+        }
+        self.ensure_pre_transfer_buffer_barrier(dst_buf);
+    }
+
+    pub(crate) fn finish_buffer_copy(
+        &mut self,
+        src: Option<&VulkanBuffer>,
+        src_span: BufferSpan,
+        dst: &VulkanBuffer,
+        dst_span: BufferSpan,
+    ) {
+        let immediate = dst.usage().contains(BufferUsages::MAP_READ);
+        if let Some(s) = src {
+            self.note_buffer_access(s, ACCESS_TRANSFER, !immediate);
+        }
+        self.note_buffer_access(dst, ACCESS_TRANSFER | ACCESS_TRANSFER_WRITE, !immediate);
+        if immediate {
+            self.emit_transfer_write_barrier();
+            self.record_cmd(1);
+        } else {
+            self.pending_transfer.record(src_span, dst_span);
+        }
     }
 }

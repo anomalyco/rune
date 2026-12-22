@@ -94,6 +94,9 @@ mod noop_interop;
 pub mod types;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub mod vulkan;
+#[cfg(all(test, not(any(target_os = "linux", target_os = "android"))))]
+#[path = "vulkan/buffer_hazard.rs"]
+mod vulkan_buffer_hazard;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[doc(hidden)]
 pub use crate::vulkan::vk_ffi as vk;

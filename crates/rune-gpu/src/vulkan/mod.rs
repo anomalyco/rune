@@ -11,6 +11,7 @@
 
 pub mod allocator;
 pub mod buffer;
+pub(crate) mod buffer_hazard;
 pub mod command;
 pub(crate) mod copy_check;
 pub mod descriptors;

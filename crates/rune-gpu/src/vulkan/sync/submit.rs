@@ -282,7 +282,8 @@ pub(super) fn submit_shared(
         if needs_init_cb {
             init_cb = Some(build_pending_texture_init_cb(shared, &pending_inits, &skipped_inits, &mut init_encoder)?);
         }
-        if has_image_transitions {
+        let has_buffer_checks = pending_cb.iter().chain(command_buffers.iter()).any(|cb| cb.uses.has_transfer_writes);
+        if has_image_transitions || has_buffer_checks {
             fixup::build_interleaved_layout_fixups(
                 shared, pending_cb.as_ref(), command_buffers, &skipped_inits, &mut preambles, &mut deferred_encoders,
             )?;
@@ -397,7 +398,7 @@ pub(super) fn submit_shared(
     match submit_res {
         Ok(()) => {
             // Commit per-subresource global layouts and stamp `last_used_serial` ONLY on success!
-            if let Some(ref icb) = init_cb {
+            if let Some(ref mut icb) = init_cb {
                 icb.uses.mark_all_used(serial);
             }
             if let Some(ref mut pcb) = pending_cb {

@@ -507,9 +507,11 @@ fn android_choreographer_pacing_prefers_mailbox_without_tearing_fallback() {
 
 #[test]
 fn android_present_offload_policy_guards_vulkan_plain_healthy_frames() {
-    use super::{can_offload_present, can_offload_surface_present};
+    use super::{can_offload_present, can_offload_present_with, can_offload_surface_present};
 
     assert!(can_offload_present(rune_gpu::Backend::Vulkan, true, false));
+    assert!(can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, false));
+    assert!(!can_offload_present_with(rune_gpu::Backend::Vulkan, true, false, true), "RUNE_SYNC_PRESENT forces inline submit/present on Android");
     assert!(!can_offload_present(rune_gpu::Backend::Gl, true, false), "GLES stays inline to avoid EGL thread-context contention");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, false, false), "non-plain submits with pending video waits stay inline");
     assert!(!can_offload_present(rune_gpu::Backend::Vulkan, true, true), "lost GPU devices stay inline");
