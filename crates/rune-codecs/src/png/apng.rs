@@ -7,9 +7,10 @@ use rune_deflate::InflateScratch;
 use crate::{AlphaMode, CodecError, DecodeLimits};
 
 use super::chunks::{ChunkIter, ChunkRun, ChunkSpan, ParseMode, is_critical, parse_exif, parse_fctl, parse_png};
-use super::decode::decode_frame_rgba8;
+use super::decode::{FrameDecode, decode_frame_rgba8_into};
 use super::pixel::PaletteLut;
-use super::{AnimationControl, ApngFrame, PngInfo};
+use super::stream::RowPumpScratch;
+use super::{AnimationControl, ApngFrame, FrameControl, PngInfo};
 
 /// Lazy frame-by-frame APNG decoder borrowing the encoded PNG bytes.
 ///
@@ -63,6 +64,20 @@ impl<'a> ApngDecoder<'a> {
     /// and the trailing `IEND` chunk have been validated.
     pub fn next_frame(&mut self, alpha: AlphaMode) -> Result<Option<ApngFrame>, CodecError> {
         self.inner.next_frame(alpha)
+    }
+
+    /// Decodes the next animation frame's RGBA8 pixels into `out` (reusing its capacity),
+    /// returning its [`FrameControl`] or `Ok(None)` once all `num_frames` frames and the trailing
+    /// `IEND` chunk have been validated.
+    ///
+    /// Enforces [`DecodeLimits::max_bytes`] even when `out` already has sufficient capacity, and
+    /// clears `out` if decoding fails.
+    pub fn next_frame_into(
+        &mut self,
+        alpha: AlphaMode,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<FrameControl>, CodecError> {
+        self.inner.next_frame_into(alpha, out)
     }
 }
 
@@ -121,6 +136,20 @@ impl<B: AsRef<[u8]>> OwnedApngDecoder<B> {
     pub fn next_frame(&mut self, alpha: AlphaMode) -> Result<Option<ApngFrame>, CodecError> {
         self.core.next_frame(self.bytes.as_ref(), alpha)
     }
+
+    /// Decodes the next animation frame's RGBA8 pixels into `out` (reusing its capacity),
+    /// returning its [`FrameControl`] or `Ok(None)` once all `num_frames` frames and the trailing
+    /// `IEND` chunk have been validated.
+    ///
+    /// Enforces [`DecodeLimits::max_bytes`] even when `out` already has sufficient capacity, and
+    /// clears `out` if decoding fails.
+    pub fn next_frame_into(
+        &mut self,
+        alpha: AlphaMode,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<FrameControl>, CodecError> {
+        self.core.next_frame_into(self.bytes.as_ref(), alpha, out)
+    }
 }
 
 #[derive(Debug)]
@@ -135,6 +164,7 @@ struct ApngCore {
     palette_straight: Option<PaletteLut>,
     palette_premul: Option<PaletteLut>,
     scratch: InflateScratch,
+    pump_scratch: RowPumpScratch,
     decoded_frames: u32,
     expected_seq: u32,
     default_is_frame_zero: bool,
@@ -165,6 +195,7 @@ impl ApngCore {
             palette_straight,
             palette_premul,
             scratch,
+            pump_scratch: RowPumpScratch::default(),
             decoded_frames: 0,
             expected_seq,
             default_is_frame_zero,
@@ -173,40 +204,70 @@ impl ApngCore {
         })
     }
 
-    fn read_default_image(&mut self, bytes: &[u8], alpha: AlphaMode) -> Result<Vec<u8>, CodecError> {
-        let lut = match alpha {
+    fn decode_frame_into(
+        &mut self,
+        bytes: &[u8],
+        run: ChunkRun,
+        dims: (u32, u32),
+        alpha: AlphaMode,
+        out: &mut Vec<u8>,
+    ) -> Result<(), CodecError> {
+        let palette = match alpha {
             AlphaMode::Straight => self.palette_straight.as_ref(),
             AlphaMode::Premultiplied => self.palette_premul.as_ref(),
         };
-        decode_frame_rgba8(
+        let frame = FrameDecode {
             bytes,
-            self.idat_run,
-            &self.info,
-            lut,
-            self.info.width,
-            self.info.height,
-            self.limits,
+            run,
+            info: &self.info,
+            palette,
+            width: dims.0,
+            height: dims.1,
+            limits: self.limits,
             alpha,
-            &mut self.scratch,
-        )
+        };
+        decode_frame_rgba8_into(frame, &mut self.scratch, &mut self.pump_scratch, out)
+    }
+
+    fn read_default_image(&mut self, bytes: &[u8], alpha: AlphaMode) -> Result<Vec<u8>, CodecError> {
+        let mut pixels = Vec::new();
+        let (run, dims) = (self.idat_run, (self.info.width, self.info.height));
+        self.decode_frame_into(bytes, run, dims, alpha, &mut pixels)?;
+        Ok(pixels)
     }
 
     fn next_frame(&mut self, bytes: &[u8], alpha: AlphaMode) -> Result<Option<ApngFrame>, CodecError> {
+        let mut pixels = Vec::new();
+        let Some(control) = self.next_frame_into(bytes, alpha, &mut pixels)? else {
+            return Ok(None);
+        };
+        Ok(Some(ApngFrame { control, pixels }))
+    }
+
+    fn next_frame_into(
+        &mut self,
+        bytes: &[u8],
+        alpha: AlphaMode,
+        out: &mut Vec<u8>,
+    ) -> Result<Option<FrameControl>, CodecError> {
         if let Some(err) = self.failed {
+            out.clear();
             return Err(err);
         }
-        let res = self.next_frame_inner(bytes, alpha);
+        let res = self.next_frame_into_inner(bytes, alpha, out);
         if let Err(err) = &res {
+            out.clear();
             self.failed = Some(*err);
         }
         res
     }
 
-    fn next_frame_inner(
+    fn next_frame_into_inner(
         &mut self,
         bytes: &[u8],
         alpha: AlphaMode,
-    ) -> Result<Option<ApngFrame>, CodecError> {
+        out: &mut Vec<u8>,
+    ) -> Result<Option<FrameControl>, CodecError> {
         if self.finished {
             return Ok(None);
         }
@@ -218,23 +279,10 @@ impl ApngCore {
 
         if self.decoded_frames == 0 && self.default_is_frame_zero {
             let control = self.info.default_frame_control.ok_or(CodecError::InvalidAnimation)?;
-            let lut = match alpha {
-                AlphaMode::Straight => self.palette_straight.as_ref(),
-                AlphaMode::Premultiplied => self.palette_premul.as_ref(),
-            };
-            let pixels = decode_frame_rgba8(
-                bytes,
-                self.idat_run,
-                &self.info,
-                lut,
-                control.width,
-                control.height,
-                self.limits,
-                alpha,
-                &mut self.scratch,
-            )?;
+            let run = self.idat_run;
+            self.decode_frame_into(bytes, run, (control.width, control.height), alpha, out)?;
             self.decoded_frames = 1;
-            return Ok(Some(ApngFrame { control, pixels }));
+            return Ok(Some(control));
         }
 
         // Locate the next `fcTL` chunk.
@@ -298,23 +346,9 @@ impl ApngCore {
             return Err(CodecError::InvalidAnimation);
         }
 
-        let lut = match alpha {
-            AlphaMode::Straight => self.palette_straight.as_ref(),
-            AlphaMode::Premultiplied => self.palette_premul.as_ref(),
-        };
-        let pixels = decode_frame_rgba8(
-            bytes,
-            frame_run,
-            &self.info,
-            lut,
-            control.width,
-            control.height,
-            self.limits,
-            alpha,
-            &mut self.scratch,
-        )?;
+        self.decode_frame_into(bytes, frame_run, (control.width, control.height), alpha, out)?;
         self.decoded_frames += 1;
-        Ok(Some(ApngFrame { control, pixels }))
+        Ok(Some(control))
     }
 
     fn take_chunk(&mut self, bytes: &[u8]) -> Result<Option<ChunkSpan>, CodecError> {

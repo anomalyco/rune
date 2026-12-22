@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use rune_deflate::{DeflateError, InflateScratch, ZlibInflater, decompress_zlib_with_scratch};
 
-use crate::error::{map_deflate_err, try_alloc_vec, try_alloc_zeroed};
+use crate::error::{map_deflate_err, try_alloc_zeroed};
 use crate::{AlphaMode, CodecError, DecodeLimits};
 
 use super::adam7::{pass_dimensions, scatter_row_bytes, scatter_row_native};
@@ -12,8 +12,8 @@ use super::chunks::{
     ChunkCursor, ChunkIter, ChunkRun, ParseMode, inflate_run, parse_ihdr, parse_png,
 };
 use super::filter::{unfilter_row, unfilter_row_shifted};
-use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8};
-use super::stream::ZlibRowPump;
+use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8, premultiply_rgba8_in_place};
+use super::stream::{RowPumpScratch, RowPumpSpec, ZlibRowPump, reuse_vec, reuse_zeroed};
 use super::{
     BitDepth, ColorType, DecodedPng, DecodedPngRaw, InterlaceMethod, PngHeader, PngInfo,
 };
@@ -68,17 +68,14 @@ pub fn decode_with_scratch(
 ) -> Result<DecodedPng, CodecError> {
     let parsed = parse_png(bytes, limits, scratch, ParseMode::Full)?;
     let palette = PaletteLut::from_info(&parsed.info, alpha)?;
-    let pixels = decode_frame_rgba8(
-        bytes,
-        parsed.idat_run,
-        &parsed.info,
-        palette.as_ref(),
-        parsed.info.width,
-        parsed.info.height,
-        limits,
-        alpha,
-        scratch,
-    )?;
+    let frame = FrameDecode {
+        bytes, run: parsed.idat_run, info: &parsed.info, palette: palette.as_ref(),
+        width: parsed.info.width, height: parsed.info.height, limits, alpha,
+    };
+    let mut pixels = Vec::new();
+    decode_frame_rgba8_into(frame, scratch, &mut RowPumpScratch::default(), &mut pixels)?;
+    let out_len = pixels.len();
+    trim_in_place_buffer(&mut pixels, out_len);
     Ok(DecodedPng { info: parsed.info, pixels })
 }
 
@@ -107,54 +104,41 @@ pub fn decode_rgb8(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPng, Cod
     let palette = PaletteLut::from_info(&parsed.info, AlphaMode::Straight)?;
     let bpp = header.filter_bpp();
     let dst_row_bytes = (w as usize) * 3;
+    let spec = row_pump_spec(parsed.idat_run, row_bytes, bpp, expected_raw);
+    let mut ps = RowPumpScratch::default();
+    let mut out = Vec::new();
     let pixels = if matches!(header.interlace, InterlaceMethod::Adam7) {
-        let pump = RowStream::new(
-            bytes, parsed.idat_run, &header, row_bytes, expected_raw, limits, &mut scratch,
-        )?;
-        let mut row_rgb = try_alloc_zeroed(dst_row_bytes, limits.max_bytes)?;
-        stream_adam7_rows(pump, &header, w, h, out_len, limits.max_bytes, |pass, py, pw, row, out| {
-            let row_out_len = (pw as usize) * 3;
-            expand_row_rgb8(
-                header.color_type, header.bit_depth, palette.as_ref(), pw as usize, row,
-                &mut row_rgb[..row_out_len],
-            )?;
-            scatter_row_bytes(pass, py, pw, w, 3, &row_rgb[..row_out_len], out);
+        let mut pump = RowStream::new(bytes, spec, limits, &mut scratch, &mut ps)?;
+        reuse_zeroed(&mut out, out_len, limits.max_bytes)?;
+        reuse_zeroed(&mut ps.row_out, dst_row_bytes, limits.max_bytes)?;
+        stream_adam7_rows(&mut pump, &header, w, h, &mut out, |pass, py, pw, row, dst| {
+            let n = (pw as usize) * 3;
+            expand_row_rgb8(header.color_type, header.bit_depth, palette.as_ref(), pw as usize, row, &mut ps.row_out[..n])?;
+            scatter_row_bytes(pass, py, pw, w, 3, &ps.row_out[..n], dst);
             Ok(())
-        })?
+        })?;
+        out
     } else if let Some(tail_start) =
         tail_offset(row_bytes, dst_row_bytes, h, out_len, expected_raw)
     {
-        let mut inflated = inflate_run_into_tail(
-            bytes, parsed.idat_run, tail_start, out_len, limits, &mut scratch,
-        )?;
-        expand_tail_rows(
-            &mut inflated,
-            &header,
-            h,
-            row_bytes,
-            dst_row_bytes,
-            tail_start,
-            |row, dst| {
-                expand_row_rgb8(
-                    header.color_type, header.bit_depth, palette.as_ref(), w as usize, row, dst,
-                )
-            },
-        )?;
-        inflated
+        inflate_run_into_tail(bytes, parsed.idat_run, tail_start, out_len, limits, &mut scratch, &mut out)?;
+        expand_tail_rows(&mut out, bpp, h, row_bytes, dst_row_bytes, &mut ps, |row, dst| {
+            expand_row_rgb8(header.color_type, header.bit_depth, palette.as_ref(), w as usize, row, dst)
+        })?;
+        out
     } else if (header.color_type, header.bit_depth) == (ColorType::Rgb, BitDepth::Eight) {
         let mut inflated = inflate_run(bytes, parsed.idat_run, expected_raw, limits, &mut scratch)?;
         unfilter_in_place_rows(&mut inflated, h as usize, row_bytes, bpp)?;
         trim_in_place_buffer(&mut inflated, out_len);
         inflated
     } else {
-        let pump = RowStream::new(
-            bytes, parsed.idat_run, &header, row_bytes, expected_raw, limits, &mut scratch,
-        )?;
-        stream_wide_rows(pump, h, row_bytes, dst_row_bytes, out_len, limits.max_bytes, |row, dst| {
-            expand_row_rgb8(
-                header.color_type, header.bit_depth, palette.as_ref(), w as usize, row, dst,
-            )
-        })?
+        let mut pump = RowStream::new(bytes, spec, limits, &mut scratch, &mut ps)?;
+        reuse_vec(&mut out, out_len, limits.max_bytes)?;
+        reuse_zeroed(&mut ps.row_out, dst_row_bytes, limits.max_bytes)?;
+        stream_wide_rows(&mut pump, h, row_bytes, &mut ps.row_out, &mut out, |row, dst| {
+            expand_row_rgb8(header.color_type, header.bit_depth, palette.as_ref(), w as usize, row, dst)
+        })?;
+        out
     };
     Ok(DecodedPng { info: parsed.info, pixels })
 }
@@ -192,122 +176,101 @@ pub fn decode_raw(bytes: &[u8], limits: DecodeLimits) -> Result<DecodedPngRaw, C
             inflated
         }
         InterlaceMethod::Adam7 => {
-            let pump = RowStream::new(
-                bytes, parsed.idat_run, &header, row_bytes, expected_raw, limits, &mut scratch,
-            )?;
-            stream_adam7_rows(
-                pump, &header, w, h, out_len, limits.max_bytes, |pass, py, pw, row, out| {
-                    scatter_row_native(
-                        pass, py, pw, w, row_bytes, header.color_type, header.bit_depth, row, out,
-                    );
-                    Ok(())
-                },
-            )?
+            let spec = row_pump_spec(parsed.idat_run, row_bytes, bpp, expected_raw);
+            let mut pump = RowStream::new(bytes, spec, limits, &mut scratch, &mut RowPumpScratch::default())?;
+            let mut out = Vec::new();
+            reuse_zeroed(&mut out, out_len, limits.max_bytes)?;
+            stream_adam7_rows(&mut pump, &header, w, h, &mut out, |pass, py, pw, row, dst| {
+                scatter_row_native(pass, py, pw, w, row_bytes, header.color_type, header.bit_depth, row, dst);
+                Ok(())
+            })?;
+            out
         }
     };
     Ok(DecodedPngRaw { info: parsed.info, pixels })
 }
 
-/// Shared frame decoder used by still PNG decode and [`super::ApngDecoder`].
-pub(crate) fn decode_frame_rgba8(
-    bytes: &[u8],
-    run: ChunkRun,
-    info: &PngInfo,
-    palette: Option<&PaletteLut>,
-    w: u32,
-    h: u32,
-    limits: DecodeLimits,
-    alpha: AlphaMode,
+/// Borrowed inputs for decoding one still PNG or APNG frame via [`decode_frame_rgba8_into`].
+pub(crate) struct FrameDecode<'a> {
+    pub(crate) bytes: &'a [u8],
+    pub(crate) run: ChunkRun,
+    pub(crate) info: &'a PngInfo,
+    pub(crate) palette: Option<&'a PaletteLut>,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) limits: DecodeLimits,
+    pub(crate) alpha: AlphaMode,
+}
+
+#[inline]
+const fn row_pump_spec(run: ChunkRun, max_row_bytes: usize, bpp: usize, expected_raw: usize) -> RowPumpSpec {
+    RowPumpSpec { run, verify_crc: false, max_row_bytes, bpp, expected_raw: expected_raw as u64, max_bytes: expected_raw }
+}
+
+/// Shared frame decoder writing RGBA8 pixels into `out` (reusing its capacity) and `ps`.
+///
+/// Enforces `frame.limits` even when `out` already has sufficient capacity, and leaves `out`'s
+/// capacity unshrunk for reuse across frames.
+pub(crate) fn decode_frame_rgba8_into(
+    frame: FrameDecode<'_>,
     scratch: &mut InflateScratch,
-) -> Result<Vec<u8>, CodecError> {
+    ps: &mut RowPumpScratch,
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
+    let (info, palette, w, h, limits, alpha) =
+        (frame.info, frame.palette, frame.width, frame.height, frame.limits, frame.alpha);
     let header = info.header();
     let out_len = limits.check_image_bytes(w, h, 4)?;
-    let expected_raw_u64 = header.filtered_bytes(w, h).ok_or(CodecError::MemoryLimitExceeded {
-        needed: None,
-        max: limits.max_bytes,
-    })?;
-    let expected_raw = limits.check_bytes(expected_raw_u64)?;
-    let row_bytes = limits.check_bytes(
-        header
-            .row_bytes(w)
-            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes })?,
-    )?;
+    let oom = || CodecError::MemoryLimitExceeded { needed: None, max: limits.max_bytes };
+    let expected_raw = limits.check_bytes(header.filtered_bytes(w, h).ok_or_else(oom)?)?;
+    let row_bytes = limits.check_bytes(header.row_bytes(w).ok_or_else(oom)?)?;
     let bpp = header.filter_bpp();
     let dst_row_bytes = (w as usize) * 4;
+    let trns = info.trns.as_ref();
 
     if matches!(header.interlace, InterlaceMethod::Adam7) {
-        let pump = RowStream::new(bytes, run, &header, row_bytes, expected_raw, limits, scratch)?;
-        let mut row_rgba = try_alloc_zeroed(dst_row_bytes, limits.max_bytes)?;
-        return stream_adam7_rows(
-            pump,
-            &header,
-            w,
-            h,
-            out_len,
-            limits.max_bytes,
-            |pass, py, pw, row, out| {
-                let row_out_len = (pw as usize) * 4;
-                expand_row_rgba8(
-                    info.color_type,
-                    info.bit_depth,
-                    info.trns.as_ref(),
-                    palette,
-                    pw as usize,
-                    alpha,
-                    row,
-                    &mut row_rgba[..row_out_len],
-                )?;
-                scatter_row_bytes(pass, py, pw, w, 4, &row_rgba[..row_out_len], out);
-                Ok(())
-            },
-        );
+        let spec = row_pump_spec(frame.run, row_bytes, bpp, expected_raw);
+        let mut pump = RowStream::new(frame.bytes, spec, limits, scratch, ps)?;
+        let res = reuse_zeroed(out, out_len, limits.max_bytes)
+            .and_then(|()| reuse_zeroed(&mut ps.row_out, dst_row_bytes, limits.max_bytes))
+            .and_then(|()| {
+                stream_adam7_rows(&mut pump, &header, w, h, out, |pass, py, pw, row, dst| {
+                    let n = (pw as usize) * 4;
+                    expand_row_rgba8(info.color_type, info.bit_depth, trns, palette, pw as usize, alpha, row, &mut ps.row_out[..n])?;
+                    scatter_row_bytes(pass, py, pw, w, 4, &ps.row_out[..n], dst);
+                    Ok(())
+                })
+            });
+        pump.return_scratch(ps);
+        return res;
     }
     if let Some(tail_start) = tail_offset(row_bytes, dst_row_bytes, h, out_len, expected_raw) {
-        let mut inflated = inflate_run_into_tail(bytes, run, tail_start, out_len, limits, scratch)?;
-        expand_tail_rows(
-            &mut inflated,
-            &header,
-            h,
-            row_bytes,
-            dst_row_bytes,
-            tail_start,
-            |row, dst| {
-                expand_row_rgba8(
-                    info.color_type,
-                    info.bit_depth,
-                    info.trns.as_ref(),
-                    palette,
-                    w as usize,
-                    alpha,
-                    row,
-                    dst,
-                )
-            },
-        )?;
-        return Ok(inflated);
+        inflate_run_into_tail(frame.bytes, frame.run, tail_start, out_len, limits, scratch, out)?;
+        return expand_tail_rows(out, bpp, h, row_bytes, dst_row_bytes, ps, |row, dst| {
+            expand_row_rgba8(info.color_type, info.bit_depth, trns, palette, w as usize, alpha, row, dst)
+        });
     }
-    if (info.color_type, info.bit_depth, alpha)
-        == (ColorType::Rgba, BitDepth::Eight, AlphaMode::Straight)
-    {
-        debug_assert!(info.trns.is_none());
-        let mut inflated = inflate_run(bytes, run, expected_raw, limits, scratch)?;
-        unfilter_in_place_rows(&mut inflated, h as usize, row_bytes, bpp)?;
-        trim_in_place_buffer(&mut inflated, out_len);
-        return Ok(inflated);
+    if (info.color_type, info.bit_depth) == (ColorType::Rgba, BitDepth::Eight) {
+        debug_assert!(trns.is_none());
+        inflate_run_into_tail(frame.bytes, frame.run, 0, expected_raw, limits, scratch, out)?;
+        unfilter_in_place_rows(out, h as usize, row_bytes, bpp)?;
+        if matches!(alpha, AlphaMode::Premultiplied) {
+            premultiply_rgba8_in_place(&mut out[..out_len]);
+        }
+        out.truncate(out_len);
+        return Ok(());
     }
-    let pump = RowStream::new(bytes, run, &header, row_bytes, expected_raw, limits, scratch)?;
-    stream_wide_rows(pump, h, row_bytes, dst_row_bytes, out_len, limits.max_bytes, |row, dst| {
-        expand_row_rgba8(
-            info.color_type,
-            info.bit_depth,
-            info.trns.as_ref(),
-            palette,
-            w as usize,
-            alpha,
-            row,
-            dst,
-        )
-    })
+    let spec = row_pump_spec(frame.run, row_bytes, bpp, expected_raw);
+    let mut pump = RowStream::new(frame.bytes, spec, limits, scratch, ps)?;
+    let res = reuse_vec(out, out_len, limits.max_bytes)
+        .and_then(|()| reuse_zeroed(&mut ps.row_out, dst_row_bytes, limits.max_bytes))
+        .and_then(|()| {
+            stream_wide_rows(&mut pump, h, row_bytes, &mut ps.row_out, out, |row, dst| {
+                expand_row_rgba8(info.color_type, info.bit_depth, trns, palette, w as usize, alpha, row, dst)
+            })
+        });
+    pump.return_scratch(ps);
+    res
 }
 
 /// Maximum RFC 1950 DEFLATE sliding window allocated lazily by [`ZlibInflater`].
@@ -327,19 +290,21 @@ enum RowStream<'a> {
 
 impl<'a> RowStream<'a> {
     fn new(
-        bytes: &'a [u8], run: ChunkRun, header: &PngHeader, row_bytes: usize, expected_raw: usize,
-        limits: DecodeLimits, scratch: &mut InflateScratch,
+        bytes: &'a [u8], spec: RowPumpSpec, limits: DecodeLimits,
+        scratch: &mut InflateScratch, ps: &mut RowPumpScratch,
     ) -> Result<Self, CodecError> {
-        let bpp = header.filter_bpp();
+        let expected_raw = spec.expected_raw as usize;
         if use_streaming_inflate(expected_raw, limits.max_bytes) {
-            return Ok(Self::Pump(ZlibRowPump::new(
-                bytes, run, false, row_bytes, bpp, expected_raw as u64, expected_raw,
-            )?));
+            return Ok(Self::Pump(ZlibRowPump::with_scratch(bytes, spec, ps)?));
         }
-        let data = inflate_run(bytes, run, expected_raw, limits, scratch)?;
-        let prev = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
-        let cur = try_alloc_zeroed(row_bytes, limits.max_bytes)?;
-        Ok(Self::Buffered { data, pos: 0, prev, cur, bpp, has_prev: false })
+        inflate_run_into_tail(bytes, spec.run, 0, expected_raw, limits, scratch, &mut ps.data)?;
+        reuse_zeroed(&mut ps.prev_row, spec.max_row_bytes, limits.max_bytes)?;
+        reuse_zeroed(&mut ps.cur_row, spec.max_row_bytes, limits.max_bytes)?;
+        Ok(Self::Buffered {
+            data: core::mem::take(&mut ps.data), pos: 0,
+            prev: core::mem::take(&mut ps.prev_row), cur: core::mem::take(&mut ps.cur_row),
+            bpp: spec.bpp, has_prev: false,
+        })
     }
 
     #[inline]
@@ -368,47 +333,47 @@ impl<'a> RowStream<'a> {
     }
 
     #[inline]
-    fn finish(self) -> Result<(), CodecError> {
-        match self { Self::Pump(pump) => pump.finish(), Self::Buffered { .. } => Ok(()) }
+    fn verify_end(&mut self) -> Result<(), CodecError> {
+        match self { Self::Pump(pump) => pump.verify_zlib_end(), Self::Buffered { .. } => Ok(()) }
+    }
+
+    #[inline]
+    fn return_scratch(self, ps: &mut RowPumpScratch) {
+        match self {
+            Self::Pump(pump) => pump.return_scratch(ps),
+            Self::Buffered { data, prev, cur, .. } => {
+                ps.data = data;
+                ps.prev_row = prev;
+                ps.cur_row = cur;
+            }
+        }
     }
 }
 
-/// Decodes a wide non-interlaced frame (`src_stride > dst_row_bytes`) row by row into one
-/// exact-capacity unzeroed output allocation without holding a full-frame `inflated` buffer
-/// once above [`ZLIB_WINDOW_BYTES`].
+/// Decodes a wide non-interlaced frame (`src_stride > dst_row_bytes`) row by row into `out`
+/// (cleared and reserved by the caller) via `row_out`, without holding a full-frame `inflated`
+/// buffer once above [`ZLIB_WINDOW_BYTES`].
 fn stream_wide_rows(
-    mut pump: RowStream<'_>,
-    height: u32,
-    row_bytes: usize,
-    dst_row_bytes: usize,
-    out_len: usize,
-    max_bytes: usize,
+    pump: &mut RowStream<'_>, height: u32, row_bytes: usize,
+    row_out: &mut [u8], out: &mut Vec<u8>,
     mut expand: impl FnMut(&[u8], &mut [u8]) -> Result<(), CodecError>,
-) -> Result<Vec<u8>, CodecError> {
-    let mut out = try_alloc_vec(out_len, max_bytes)?;
-    let mut row_out = try_alloc_zeroed(dst_row_bytes, max_bytes)?;
+) -> Result<(), CodecError> {
     for _ in 0..height {
         let row = pump.read_unfiltered(row_bytes)?;
-        expand(row, &mut row_out)?;
-        out.extend_from_slice(&row_out);
+        expand(row, row_out)?;
+        out.extend_from_slice(row_out);
     }
-    pump.finish()?;
-    debug_assert_eq!(out.len(), out_len);
-    Ok(out)
+    pump.verify_end()?;
+    debug_assert_eq!(out.len(), (height as usize) * row_out.len());
+    Ok(())
 }
 
-/// Streams the 7 Adam7 interlace passes directly into one zero-initialized output buffer without
-/// holding a full-frame `inflated` buffer, skipping empty passes and resetting `prev_row` per pass.
+/// Streams the 7 Adam7 interlace passes directly into caller-zeroed `out` without holding a
+/// full-frame `inflated` buffer, skipping empty passes and resetting `prev_row` per pass.
 fn stream_adam7_rows(
-    mut pump: RowStream<'_>,
-    header: &PngHeader,
-    w: u32,
-    h: u32,
-    out_len: usize,
-    max_bytes: usize,
+    pump: &mut RowStream<'_>, header: &PngHeader, w: u32, h: u32, out: &mut [u8],
     mut on_row: impl FnMut(usize, u32, u32, &[u8], &mut [u8]) -> Result<(), CodecError>,
-) -> Result<Vec<u8>, CodecError> {
-    let mut out = try_alloc_zeroed(out_len, max_bytes)?;
+) -> Result<(), CodecError> {
     for pass in 0..7 {
         let (pw, ph) = pass_dimensions(pass, w, h);
         if pw == 0 || ph == 0 {
@@ -418,11 +383,10 @@ fn stream_adam7_rows(
         pump.reset_pass();
         for py in 0..ph {
             let row = pump.read_unfiltered(prb)?;
-            on_row(pass, py, pw, row, &mut out)?;
+            on_row(pass, py, pw, row, out)?;
         }
     }
-    pump.finish()?;
-    Ok(out)
+    pump.verify_end()
 }
 
 /// Expands a tail-inflated non-interlaced frame (`src_stride <= dst_row_bytes`) forward in place.
@@ -431,26 +395,22 @@ fn stream_adam7_rows(
 /// dst_row_bytes == (h - 1 - y) * (dst_row_bytes - src_stride) >= 0`, so row `y` (unfiltered into
 /// `cur_row` while keeping the prior row in `prev_row`) never overwrites unread rows `y + 1..h - 1`.
 fn expand_tail_rows(
-    inflated: &mut [u8],
-    header: &PngHeader,
-    h: u32,
-    row_bytes: usize,
-    dst_row_bytes: usize,
-    tail_start: usize,
-    mut expand: impl FnMut(&[u8], &mut [u8]) -> Result<(), CodecError>,
+    inflated: &mut [u8], bpp: usize, h: u32, row_bytes: usize, dst_row_bytes: usize,
+    ps: &mut RowPumpScratch, mut expand: impl FnMut(&[u8], &mut [u8]) -> Result<(), CodecError>,
 ) -> Result<(), CodecError> {
-    let bpp = header.filter_bpp();
     let src_stride = row_bytes + 1;
-    let mut prev_row = try_alloc_zeroed(row_bytes, inflated.len())?;
-    let mut cur_row = try_alloc_zeroed(row_bytes, inflated.len())?;
+    let max_bytes = inflated.len();
+    let tail_start = max_bytes - (h as usize) * src_stride;
+    reuse_zeroed(&mut ps.prev_row, row_bytes, max_bytes)?;
+    reuse_zeroed(&mut ps.cur_row, row_bytes, max_bytes)?;
     for y in 0..(h as usize) {
         let s = tail_start + y * src_stride;
         let filter = inflated[s];
-        let prev = if y == 0 { &[][..] } else { prev_row.as_slice() };
-        unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut cur_row)?;
+        let prev = if y == 0 { &[][..] } else { ps.prev_row.as_slice() };
+        unfilter_row(filter, bpp, prev, &inflated[s + 1..s + src_stride], &mut ps.cur_row)?;
         let d = y * dst_row_bytes;
-        expand(&cur_row, &mut inflated[d..d + dst_row_bytes])?;
-        core::mem::swap(&mut prev_row, &mut cur_row);
+        expand(&ps.cur_row, &mut inflated[d..d + dst_row_bytes])?;
+        core::mem::swap(&mut ps.prev_row, &mut ps.cur_row);
     }
     Ok(())
 }
@@ -483,7 +443,7 @@ fn tail_offset(
     out_len.checked_sub(expected_raw)
 }
 
-/// Inflates `run` directly into `out[tail_start..out_len]` of one `out_len`-byte allocation,
+/// Inflates `run` directly into `out[tail_start..out_len]` (reusing `out`'s capacity),
 /// matching `inflate_run` errors (checksum, trailing bytes, output limit). `rune_deflate` anchors
 /// LZ77 back-references and Adler-32 at `out_base = tail_start` for single-chunk streams, and
 /// `ZlibInflater` writes strictly into `&mut out[dst_start..init_end]` with its own window.
@@ -494,19 +454,20 @@ fn inflate_run_into_tail(
     out_len: usize,
     limits: DecodeLimits,
     scratch: &mut InflateScratch,
-) -> Result<Vec<u8>, CodecError> {
+    out: &mut Vec<u8>,
+) -> Result<(), CodecError> {
     if run.is_empty() {
         return Err(CodecError::UnexpectedEof);
     }
     let expected_len = out_len.checked_sub(tail_start).ok_or(CodecError::InvalidDimensions)?;
     let cap_limit = expected_len.min(limits.max_bytes);
-    let mut out = try_alloc_vec(out_len, limits.max_bytes)?;
+    reuse_vec(out, out_len, limits.max_bytes)?;
     out.resize(tail_start, 0);
 
     if run.non_empty_count == 1 {
         let (s, e) = run.first_payload;
         let compressed = &bytes[s..e];
-        let consumed = decompress_zlib_with_scratch(compressed, &mut out, out_len, scratch)
+        let consumed = decompress_zlib_with_scratch(compressed, out, out_len, scratch)
             .map_err(|err| match err {
                 DeflateError::OutputLimitExceeded { needed } => CodecError::MemoryLimitExceeded {
                     needed: needed.map(|n| n.saturating_sub(tail_start)),
@@ -517,7 +478,7 @@ fn inflate_run_into_tail(
         if consumed != compressed.len() {
             return Err(CodecError::TrailingData);
         }
-        return if out.len() == out_len { Ok(out) } else { Err(CodecError::UnexpectedEof) };
+        return if out.len() == out_len { Ok(()) } else { Err(CodecError::UnexpectedEof) };
     }
 
     let mut inflater = ZlibInflater::new_with_limit(expected_len as u64);
@@ -555,10 +516,10 @@ fn inflate_run_into_tail(
         if inflater.is_done() {
             return Err(CodecError::TrailingData);
         }
-        pump(&mut inflater, &mut out, &mut written, &mut init_end, &bytes[s..e])?;
+        pump(&mut inflater, out, &mut written, &mut init_end, &bytes[s..e])?;
     }
     if !inflater.is_done() {
-        pump(&mut inflater, &mut out, &mut written, &mut init_end, &[])?;
+        pump(&mut inflater, out, &mut written, &mut init_end, &[])?;
     }
     if !inflater.is_done() {
         return Err(CodecError::UnexpectedEof);
@@ -570,7 +531,7 @@ fn inflate_run_into_tail(
         return Err(CodecError::UnexpectedEof);
     }
     debug_assert_eq!(out.len(), out_len);
-    Ok(out)
+    Ok(())
 }
 
 /// Reverses PNG scanline filters across all `height` contiguous non-interlaced rows in place,
