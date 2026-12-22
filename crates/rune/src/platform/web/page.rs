@@ -422,6 +422,7 @@ impl Borrowed {
     /// fallback styles are never clobbered when the event loop exits.
     pub(super) fn give_back_styles(&mut self) {
         if let Some((canvas, css)) = self.canvas_style.take() {
+            super::platform::clear_inline_canvas_style(&canvas);
             canvas.style().set_css_text(&css);
         }
         let Some(document) = web_sys::window().and_then(|w| w.document()) else { return };
@@ -443,6 +444,9 @@ impl Borrowed {
     }
 
     pub(super) fn give_back(mut self) {
+        if let Some((canvas, _)) = &self.canvas_attrs {
+            super::platform::clear_inline_canvas_style(canvas);
+        }
         self.give_back_styles();
         if let Some((canvas, attributes)) = self.canvas_attrs.take() {
             for (name, value) in CANVAS_ATTRIBUTES.into_iter().zip(attributes) {

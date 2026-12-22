@@ -1108,31 +1108,50 @@ function makeInlineCanvas({
         removeAttribute(name) { attributes.delete(name); },
         getBoundingClientRect() {
             if (state.hidden) return { width: 0, height: 0 };
+            const px = v => {
+                const s = String(v ?? '').trim().toLowerCase();
+                if (!s.endsWith('px')) return 0;
+                const n = Number.parseFloat(s);
+                return Number.isFinite(n) && n > 0 ? n : 0;
+            };
+            const cs = inlineComputedStyles.get(canvas);
+            const chromeX = cs ? px(cs.paddingLeft) + px(cs.paddingRight) + px(cs.borderLeftWidth) + px(cs.borderRightWidth) : 0;
+            const chromeY = cs ? px(cs.paddingTop) + px(cs.paddingBottom) + px(cs.borderTopWidth) + px(cs.borderBottomWidth) : 0;
+            const borderBox = String(cs?.boxSizing ?? '').trim().toLowerCase() === 'border-box';
+            const contentW = Math.max(0, parentWidth - chromeX);
             const inlineH = props.get('height');
             const iw = Number(attributes.get('width') ?? 300);
             const ih = Number(attributes.get('height') ?? 150);
-            const intrinsicH = parentWidth * (ih / iw);
+            const intrinsicContentH = contentW * (ih / iw);
+            const intrinsicH = intrinsicContentH + chromeY;
+            const clampBox = rawH => {
+                if (borderBox) return Math.max(Math.min(rawH, maxHeight), minHeight, chromeY);
+                const cH = Math.max(Math.min(rawH - chromeY, maxHeight), minHeight);
+                return cH + chromeY;
+            };
             let h;
             if (inlineH && inlineH !== 'auto') {
                 h = parseFloat(inlineH);
+                h = Math.max(Math.min(h, maxHeight), minHeight);
             } else if (state.stylesheetHeight !== null) {
                 h = state.stylesheetHeight;
                 if (state.minHeightAutoMax !== null && intrinsicH > h) {
                     h = Math.min(state.minHeightAutoMax, intrinsicH);
                 }
+                h = Math.max(Math.min(h, maxHeight), minHeight);
             } else if (state.flexHeight !== null) {
                 h = state.flexHeight;
                 if (state.minHeightAutoMax !== null && intrinsicH > h) {
                     h = Math.min(state.minHeightAutoMax, intrinsicH);
                 }
+                h = Math.max(Math.min(h, maxHeight), minHeight);
             } else if (state.aspectRatio !== null) {
-                h = parentWidth / state.aspectRatio;
+                h = clampBox(contentW / state.aspectRatio + chromeY);
             } else if (attributes.has('data-rune-fallback-height') && props.has('--rune-fallback-height')) {
-                h = parseFloat(props.get('--rune-fallback-height'));
+                h = Math.max(Math.min(parseFloat(props.get('--rune-fallback-height')), maxHeight), minHeight);
             } else {
-                h = intrinsicH;
+                h = clampBox(intrinsicH);
             }
-            h = Math.min(Math.max(h, minHeight), maxHeight);
             return { width: parentWidth, height: h };
         },
     };
@@ -1150,10 +1169,11 @@ function makeInlineCanvas({
     if (computedMap !== null) {
         canvas.computedStyleMap = () => ({ get: name => state.computedMap?.[name] });
     }
-    if (computedStyle || minHeight > 0) {
+    if (computedStyle || minHeight > 0 || Number.isFinite(maxHeight)) {
         inlineComputedStyles.set(canvas, {
             paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0',
             ...(minHeight > 0 ? { minHeight: `${minHeight}px` } : {}),
+            ...(Number.isFinite(maxHeight) ? { maxHeight: `${maxHeight}px` } : {}),
             ...(computedStyle ?? {}),
         });
     }
@@ -1460,7 +1480,7 @@ test('styleInlineCanvas avoids min-height: auto blowout, preserves stylesheet/fl
             assert.equal(doc.adoptedStyleSheets.length, 1);
             assert.equal(
                 doc.adoptedStyleSheets[0].cssText,
-                ':where([data-rune-fallback-height]){height:var(--rune-fallback-height)}',
+                '@layer rune-fallback{:where([data-rune-fallback-height]){height:var(--rune-fallback-height)}}',
             );
 
             const host = new FakeElement('div');
@@ -1639,6 +1659,456 @@ test('styleInlineCanvas avoids min-height: auto blowout, preserves stylesheet/fl
         else Object.defineProperty(globalThis, 'CSSStyleSheet', { value: origSheet, configurable: true });
         if (origShadow === undefined) delete globalThis.ShadowRoot;
         else Object.defineProperty(globalThis, 'ShadowRoot', { value: origShadow, configurable: true });
+    }
+});
+
+test('styleInlineCanvas handles auto aspect-ratio tokens, expected intrinsic probe bounds, cleanup, layered recovery, and hidden grid/0px cases', () => {
+    const origSheet = globalThis.CSSStyleSheet;
+    const origShadow = globalThis.ShadowRoot;
+    const origMutation = globalThis.MutationObserver;
+    const origWeakRef = globalThis.WeakRef;
+    class FakeCSSStyleSheet {
+        constructor({ rejectLayer = false } = {}) {
+            this.cssText = '';
+            this.rejectLayer = rejectLayer;
+            this.cssRules = [];
+        }
+        replaceSync(text) {
+            this.cssText = text;
+            this.cssRules = this.rejectLayer && text.startsWith('@layer') ? [] : [{ cssText: text }];
+        }
+    }
+    const mutationObservers = [];
+    class FakeMutationObserver {
+        constructor(cb) {
+            this.cb = cb;
+            this.observed = [];
+            this.disconnected = false;
+            mutationObservers.push(this);
+        }
+        observe(target, options) { this.observed.push({ target, options }); }
+        disconnect() { this.disconnected = true; }
+        trigger(records) { if (!this.disconnected) this.cb(records); }
+    }
+    try {
+        // 1. HTML-derived `auto 300 / 150` (and `auto 16 / 9`) aspect-ratio does NOT skip fallback,
+        //    and later recovery (e.g. after Rune writes backing width/height) does NOT discard it.
+        {
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            const link = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link];
+
+            const htmlRatio = makeInlineCanvas({
+                parentWidth: 478,
+                attrs: { width: '300', height: '150' },
+                computedMap: { height: 'auto', 'aspect-ratio': 'auto 300 / 150' },
+                computedStyle: { aspectRatio: 'auto 300 / 150' },
+                rootNode: doc,
+                ownerDocument: doc,
+            });
+            platform.styleInlineCanvas(htmlRatio.canvas, 480, false);
+            assert.equal(htmlRatio.attributes.get('data-rune-fallback-height'), '');
+            assert.equal(htmlRatio.props.get('--rune-fallback-height'), '480px');
+
+            // Simulate Rune writing new backing attributes before a stylesheet finishes loading.
+            htmlRatio.state.computedMap = { height: 'auto', 'aspect-ratio': 'auto 956 / 960' };
+            inlineComputedStyles.set(htmlRatio.canvas, { aspectRatio: 'auto 956 / 960' });
+            link.sheet = {};
+            link.dispatchEvent({ type: 'load' });
+            assert.equal(htmlRatio.attributes.get('data-rune-fallback-height'), '');
+            assert.equal(htmlRatio.props.get('--rune-fallback-height'), '480px');
+
+            // Without computedStyleMap, `auto 300 / 150` in getComputedStyle also gets fallback.
+            const htmlRatioNoOm = makeInlineCanvas({
+                parentWidth: 478,
+                computedStyle: { aspectRatio: 'auto 300 / 150' },
+            });
+            platform.styleInlineCanvas(htmlRatioNoOm.canvas, 480, false);
+            assert.equal(htmlRatioNoOm.props.get('height'), '480px');
+
+            // Inline `aspect-ratio: auto 16 / 9` also uses intrinsic ratio on replaced `<canvas>`.
+            const inlineAutoRatio = makeInlineCanvas({
+                parentWidth: 478,
+                inlineStyles: { 'aspect-ratio': 'auto 16 / 9' },
+            });
+            platform.styleInlineCanvas(inlineAutoRatio.canvas, 480, false);
+            assert.equal(inlineAutoRatio.props.get('height'), '480px');
+        }
+
+        // 2. Explicit authored `aspect-ratio: 16 / 9` (no `auto` token) skips probing and fallback.
+        {
+            installDom();
+            const explicit = makeInlineCanvas({
+                parentWidth: 478,
+                computedMap: { height: 'auto', 'aspect-ratio': '16 / 9' },
+            });
+            platform.styleInlineCanvas(explicit.canvas, 480, false);
+            assert.equal(explicit.props.has('height'), false);
+            assert.equal(explicit.probes.length, 0);
+        }
+
+        // 3. Wide short grid (1200 px wide) recovering 400 -> 348 px during shrink probe does NOT
+        //    falsely trigger fallback (expected intrinsic shrink height is ~1 px, not 348 px).
+        {
+            installDom();
+            const props = new Map();
+            const attrs = new Map();
+            const wideShort = {
+                style: {
+                    setProperty(n, v) { props.set(n, String(v)); },
+                    getPropertyValue(n) { return props.get(n) ?? ''; },
+                    removeProperty(n) { props.delete(n); },
+                    get height() { return props.get('height') ?? ''; },
+                },
+                getAttribute: n => (attrs.has(n) ? attrs.get(n) : null),
+                setAttribute: (n, v) => attrs.set(n, String(v)),
+                removeAttribute: n => attrs.delete(n),
+                getBoundingClientRect() {
+                    const iw = Number(attrs.get('width') ?? 300);
+                    const ih = Number(attrs.get('height') ?? 150);
+                    return { width: 1200, height: ih / iw <= 0.02 ? 348 : 400 };
+                },
+            };
+            inlineComputedStyles.set(wideShort, { minHeight: 'auto', maxHeight: 'none', aspectRatio: 'auto' });
+            platform.styleInlineCanvas(wideShort, 480, false);
+            assert.equal(props.has('height'), false);
+            assert.equal(attrs.has('width'), false);
+            assert.equal(attrs.has('height'), false);
+
+            // Clamped grow probe that only nudges 984 -> 990 (not expected ~1000) is also rejected.
+            const growProps = new Map();
+            const growAttrs = new Map();
+            const partialGrow = {
+                style: {
+                    setProperty(n, v) { growProps.set(n, String(v)); },
+                    getPropertyValue(n) { return growProps.get(n) ?? ''; },
+                    removeProperty(n) { growProps.delete(n); },
+                    get height() { return growProps.get('height') ?? ''; },
+                },
+                getAttribute: n => (growAttrs.has(n) ? growAttrs.get(n) : null),
+                setAttribute: (n, v) => growAttrs.set(n, String(v)),
+                removeAttribute: n => growAttrs.delete(n),
+                getBoundingClientRect() {
+                    const iw = Number(growAttrs.get('width') ?? 300);
+                    const ih = Number(growAttrs.get('height') ?? 150);
+                    return { width: 1200, height: 1200 * (ih / iw) > 984 ? 990 : 984 };
+                },
+            };
+            inlineComputedStyles.set(partialGrow, { minHeight: '984px', maxHeight: 'none', aspectRatio: 'auto' });
+            platform.styleInlineCanvas(partialGrow, 480, false);
+            assert.equal(growProps.has('height'), false);
+
+            // Border-box padding/border matches expected intrinsic height accurately.
+            const padded = makeInlineCanvas({
+                parentWidth: 500,
+                computedStyle: {
+                    boxSizing: 'border-box',
+                    minHeight: '0px',
+                    paddingTop: '10px',
+                    paddingRight: '10px',
+                    paddingBottom: '10px',
+                    paddingLeft: '10px',
+                    borderTopWidth: '2px',
+                    borderRightWidth: '2px',
+                    borderBottomWidth: '2px',
+                    borderLeftWidth: '2px',
+                },
+            });
+            platform.styleInlineCanvas(padded.canvas, 560, false);
+            assert.equal(padded.props.get('height'), '560px');
+
+            // Pre-existing 478x1 tiny canvas already at shrink floor gets modest upward probe.
+            const tiny = makeInlineCanvas({
+                parentWidth: 478,
+                attrs: { width: '478', height: '1' },
+                computedStyle: { minHeight: '0px' },
+            });
+            platform.styleInlineCanvas(tiny.canvas, 560, false);
+            assert.equal(tiny.props.get('height'), '560px');
+            assert.equal(tiny.attributes.get('width'), '478');
+            assert.equal(tiny.attributes.get('height'), '1');
+
+            // min-height clamped with max-height ceiling above it (300 -> 305 <= 316) still tracks intrinsic.
+            const bounded = makeInlineCanvas({
+                parentWidth: 478,
+                minHeight: 300,
+                maxHeight: 305,
+                computedStyle: { minHeight: '300px', maxHeight: '305px' },
+            });
+            platform.styleInlineCanvas(bounded.canvas, 560, false);
+            assert.equal(bounded.props.get('height'), '560px');
+        }
+
+        // 4. Early unmount via clearInlineCanvasStyle (before viewport()) removes all link listeners
+        //    and disconnects observers; closures deref WeakRef and self-detach when collected.
+        {
+            mutationObservers.length = 0;
+            const { doc, observers } = installDom();
+            doc.adoptedStyleSheets = [];
+            doc.head = new FakeElement('head');
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            Object.defineProperty(globalThis, 'MutationObserver', { value: FakeMutationObserver, configurable: true });
+            const link = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link];
+
+            const early = makeInlineCanvas({
+                parentWidth: 478,
+                hidden: true,
+                computedStyle: { height: 'auto' },
+                parentComputedStyle: { display: 'none' },
+                rootNode: doc,
+                ownerDocument: doc,
+            });
+            platform.styleInlineCanvas(early.canvas, 480, false);
+            assert.equal(link.listeners.get('load')?.length, 1);
+            assert.equal(link.listeners.get('error')?.length, 1);
+            assert.equal(observers.length, 1);
+            assert.equal(mutationObservers.length, 1);
+
+            platform.clearInlineCanvasStyle(early.canvas);
+            platform.clearInlineCanvasStyle(early.canvas); // idempotent
+            assert.equal(link.listeners.get('load')?.length, 0);
+            assert.equal(link.listeners.get('error')?.length, 0);
+            assert.equal(observers[0].disconnected, true);
+            assert.equal(mutationObservers[0].disconnected, true);
+            assert.equal(early.attributes.has('data-rune-fallback-height'), false);
+            assert.equal(early.props.has('--rune-fallback-height'), false);
+
+            // WeakRef collection triggers immediate self-detachment across link + observers.
+            const refs = [];
+            class ControllableWeakRef {
+                constructor(target) { this._target = target; refs.push(this); }
+                deref() { return this._target; }
+                clear() { this._target = undefined; }
+            }
+            Object.defineProperty(globalThis, 'WeakRef', { value: ControllableWeakRef, configurable: true });
+            try {
+                mutationObservers.length = 0;
+                const env = installDom();
+                env.doc.adoptedStyleSheets = [];
+                env.doc.head = new FakeElement('head');
+                const gcLink = Object.assign(new FakeEventTarget(), { sheet: null });
+                env.doc.querySelectorAll = () => [gcLink];
+                const gcCanvas = makeInlineCanvas({
+                    parentWidth: 478,
+                    hidden: true,
+                    computedStyle: { height: 'auto' },
+                    rootNode: env.doc,
+                    ownerDocument: env.doc,
+                });
+                platform.styleInlineCanvas(gcCanvas.canvas, 480, false);
+                for (const r of refs) r.clear();
+                mutationObservers[0].trigger([{ addedNodes: [] }]);
+                assert.equal(mutationObservers[0].disconnected, true);
+                assert.equal(env.observers[0].disconnected, true);
+                assert.equal(gcLink.listeners.get('load')?.length, 0);
+                assert.equal(gcLink.listeners.get('error')?.length, 0);
+            } finally {
+                Object.defineProperty(globalThis, 'WeakRef', { value: origWeakRef, configurable: true });
+            }
+        }
+
+        // 5. Repeat styleInlineCanvas clears previous fallback & watchers before re-probing, and
+        //    preserves any author-set inline height added in between.
+        {
+            const { doc } = installDom();
+            const link = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: undefined, configurable: true });
+
+            const repeat = makeInlineCanvas({ parentWidth: 478 });
+            platform.styleInlineCanvas(repeat.canvas, 480, false);
+            assert.equal(repeat.props.get('height'), '480px');
+            assert.equal(link.listeners.get('load')?.length, 1);
+
+            // Second call with new specHeight clears old watcher and updates fallback.
+            platform.styleInlineCanvas(repeat.canvas, 320, false);
+            assert.equal(repeat.props.get('height'), '320px');
+            assert.equal(link.listeners.get('load')?.length, 1);
+
+            // Second call after stylesheet sizes canvas drops old Rune fallback.
+            repeat.state.stylesheetHeight = 600;
+            platform.styleInlineCanvas(repeat.canvas, 320, false);
+            assert.equal(repeat.props.has('height'), false);
+            assert.equal(link.listeners.get('load')?.length, 0);
+
+            // Author-set inline height between calls is preserved.
+            const authorBetween = makeInlineCanvas({ parentWidth: 478 });
+            platform.styleInlineCanvas(authorBetween.canvas, 480, false);
+            authorBetween.canvas.style.setProperty('height', '275px');
+            platform.styleInlineCanvas(authorBetween.canvas, 320, false);
+            assert.equal(authorBetween.props.get('height'), '275px');
+        }
+
+        // 6. Late-inserted <style> / <link rel="stylesheet"> turning parent into stretching flex
+        //    clears the fallback, and ignores Rune's own fallback <style>.
+        {
+            mutationObservers.length = 0;
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            doc.head = new FakeElement('head');
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            Object.defineProperty(globalThis, 'MutationObserver', { value: FakeMutationObserver, configurable: true });
+
+            const lateStyle = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(lateStyle.canvas, 480, false);
+            assert.equal(lateStyle.attributes.has('data-rune-fallback-height'), true);
+            assert.equal(mutationObservers.length, 1);
+            assert.deepEqual(mutationObservers[0].observed[0], { target: doc.head, options: { childList: true } });
+
+            // Newly inserted <link rel="stylesheet"> without `.sheet` is tracked until `load`.
+            const newLink = Object.assign(new FakeEventTarget(), {
+                tagName: 'LINK',
+                sheet: null,
+                getAttribute: n => (n === 'rel' ? 'stylesheet' : null),
+            });
+            mutationObservers[0].trigger([{ addedNodes: [newLink] }]);
+            assert.equal(lateStyle.attributes.has('data-rune-fallback-height'), true);
+            assert.equal(newLink.listeners.get('load')?.length, 1);
+
+            lateStyle.state.flexHeight = 640;
+            newLink.sheet = {};
+            newLink.dispatchEvent({ type: 'load' });
+            assert.equal(lateStyle.attributes.has('data-rune-fallback-height'), false);
+            assert.equal(mutationObservers[0].disconnected, true);
+
+            // Newly inserted inline <style> triggers immediate re-check.
+            mutationObservers.length = 0;
+            const lateTag = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(lateTag.canvas, 480, false);
+            lateTag.state.flexHeight = 500;
+            const styleNode = new FakeElement('style');
+            mutationObservers[0].trigger([{ addedNodes: [styleNode] }]);
+            assert.equal(lateTag.attributes.has('data-rune-fallback-height'), false);
+            assert.equal(mutationObservers[0].disconnected, true);
+        }
+
+        // 7. Layered CSS: constructed sheet is prepended before existing author adoptedStyleSheets,
+        //    <style> fallback is prepended before existing head children, and engines rejecting
+        //    `@layer` (cssRules.length === 0) fall back to unlayered `:where(...)`.
+        {
+            const { doc } = installDom();
+            const authorSheet = new FakeCSSStyleSheet();
+            authorSheet.replaceSync('@layer utilities{.h-full{height:100%}}');
+            doc.adoptedStyleSheets = [authorSheet];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+
+            const layered = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(layered.canvas, 480, false);
+            assert.equal(doc.adoptedStyleSheets.length, 2);
+            assert.equal(
+                doc.adoptedStyleSheets[0].cssText,
+                '@layer rune-fallback{:where([data-rune-fallback-height]){height:var(--rune-fallback-height)}}',
+            );
+            assert.equal(doc.adoptedStyleSheets[1], authorSheet);
+
+            // Rejecting `@layer` falls back to unlayered `:where(...)`.
+            const env2 = installDom();
+            env2.doc.adoptedStyleSheets = [];
+            class LegacySheet extends FakeCSSStyleSheet {
+                constructor() { super({ rejectLayer: true }); }
+            }
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: LegacySheet, configurable: true });
+            const legacy = makeInlineCanvas({ parentWidth: 478, rootNode: env2.doc, ownerDocument: env2.doc });
+            platform.styleInlineCanvas(legacy.canvas, 480, false);
+            assert.equal(
+                env2.doc.adoptedStyleSheets[0].cssText,
+                ':where([data-rune-fallback-height]){height:var(--rune-fallback-height)}',
+            );
+
+            // `<style>` fallback prepends before existing author `<style>`.
+            const env3 = installDom();
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: undefined, configurable: true });
+            const head = new FakeElement('head');
+            Object.defineProperty(head, 'firstChild', { get: () => head.children[0] ?? null });
+            const existingAuthor = new FakeElement('style');
+            head.append(existingAuthor);
+            env3.doc.head = head;
+            env3.doc.createElement = tag => {
+                const el = new FakeElement(tag);
+                if (tag === 'style') el.sheet = { cssRules: [{}] };
+                return el;
+            };
+            const prepended = makeInlineCanvas({ parentWidth: 478, rootNode: env3.doc, ownerDocument: env3.doc });
+            platform.styleInlineCanvas(prepended.canvas, 480, false);
+            assert.equal(head.children[0].hasAttribute('data-rune-fallback-height-style'), true);
+            assert.equal(head.children[1], existingAuthor);
+        }
+
+        // 8. Grid `align-items: normal` does NOT count as stretch for `<canvas>`, while
+        //    `align-items: stretch` DOES; collapsed rendered `0px` without computedStyleMap waits
+        //    for reveal instead of treating `0px` as explicit authored height.
+        {
+            const { observers } = installDom();
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: undefined, configurable: true });
+
+            const gridNormal = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { height: 'auto', alignSelf: 'auto' },
+                parentComputedStyle: { display: 'grid', alignItems: 'normal' },
+            });
+            platform.styleInlineCanvas(gridNormal.canvas, 480, false);
+            assert.equal(gridNormal.props.get('height'), '480px');
+
+            const gridStretch = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { height: 'auto', alignSelf: 'auto' },
+                parentComputedStyle: { display: 'grid', alignItems: 'stretch' },
+            });
+            platform.styleInlineCanvas(gridStretch.canvas, 480, false);
+            assert.equal(gridStretch.props.has('height'), false);
+
+            // Collapsed rendered `0px` (display !== 'none') without computedStyleMap: stays
+            // unpinned while 0px, watches for expansion, then applies fallback once bare.
+            const beforeObs = observers.length;
+            const collapsedBare = makeInlineCanvas({
+                parentWidth: 478,
+                hidden: true,
+                computedStyle: { display: 'block', height: '0px' },
+                parentComputedStyle: { display: 'block' },
+            });
+            platform.styleInlineCanvas(collapsedBare.canvas, 480, false);
+            assert.equal(collapsedBare.props.has('height'), false);
+            assert.equal(observers.length, beforeObs + 1);
+            collapsedBare.state.hidden = false;
+            observers[beforeObs].trigger();
+            assert.equal(collapsedBare.props.get('height'), '480px');
+
+            // Collapsed rendered `0px` that expands into a stylesheet-sized height stays unpinned.
+            const beforeObs2 = observers.length;
+            const collapsedSized = makeInlineCanvas({
+                parentWidth: 478,
+                hidden: true,
+                computedStyle: { display: 'block', height: '0px' },
+                parentComputedStyle: { display: 'block' },
+            });
+            platform.styleInlineCanvas(collapsedSized.canvas, 480, false);
+            collapsedSized.state.hidden = false;
+            collapsedSized.state.stylesheetHeight = 360;
+            observers[beforeObs2].trigger();
+            assert.equal(collapsedSized.props.has('height'), false);
+            assert.equal(observers[beforeObs2].disconnected, true);
+
+            // Explicit `height: 0px` under `display: none` is honored without installing a watcher.
+            const beforeObs3 = observers.length;
+            const hiddenExplicitZero = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { display: 'none', height: '0px' },
+            });
+            platform.styleInlineCanvas(hiddenExplicitZero.canvas, 480, false);
+            assert.equal(hiddenExplicitZero.props.has('height'), false);
+            assert.equal(observers.length, beforeObs3);
+        }
+    } finally {
+        if (origSheet === undefined) delete globalThis.CSSStyleSheet;
+        else Object.defineProperty(globalThis, 'CSSStyleSheet', { value: origSheet, configurable: true });
+        if (origShadow === undefined) delete globalThis.ShadowRoot;
+        else Object.defineProperty(globalThis, 'ShadowRoot', { value: origShadow, configurable: true });
+        if (origMutation === undefined) delete globalThis.MutationObserver;
+        else Object.defineProperty(globalThis, 'MutationObserver', { value: origMutation, configurable: true });
+        Object.defineProperty(globalThis, 'WeakRef', { value: origWeakRef, configurable: true });
     }
 });
 
