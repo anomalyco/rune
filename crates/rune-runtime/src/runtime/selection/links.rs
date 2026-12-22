@@ -3,7 +3,7 @@
 //! `LinkState::focus` says which one; links are reported to tools as their own elements.
 mod elements;
 #[cfg(test)]
-pub(crate) use elements::{ElementPathIndex, fold_link_boxes_into};
+pub(crate) use elements::{ElementPathIndex, PathMatch, fold_link_boxes_into};
 
 use super::*;
 use crate::text::LinkPaint;

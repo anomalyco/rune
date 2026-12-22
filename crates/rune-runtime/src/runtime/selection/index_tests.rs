@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::{range_in, range_in_sorted};
-use crate::runtime::selection::links::{ElementPathIndex, fold_link_boxes_into};
+use crate::runtime::selection::links::{ElementPathIndex, PathMatch, fold_link_boxes_into};
 use crate::runtime::{ElementInfo, SelectionCopyBudget, SelectionCopyStep};
 use crate::{
     Cx, El, Env, GrowthSpec, Link, Runtime, ScrollSpec, TextStyle, VirtualFill,
@@ -83,6 +83,12 @@ fn range_in_sorted_handles_empty_single_duplicates_and_bounds() {
         assert_eq!(range_in_sorted(&dup, q), want);
         assert_eq!(range_in(&dup, q), want);
     }
+
+    // `pub fn range_in` remains linear so external callers passing unsorted slices stay safe.
+    assert_eq!(range_in(&[(2, 0, 1), (1, 0, 1)], 2), Some((0, 1)));
+    assert_eq!(range_in(&[(2, 0, 1), (1, 0, 1)], 1), Some((0, 1)));
+    assert_eq!(range_in(&[(5, 2, 9), (1, 0, 1), (5, 1, 4)], 5), Some((2, 9)));
+    assert_eq!(range_in(&[(2, 0, 1), (1, 0, 1)], 3), None);
 }
 
 #[test]
@@ -127,6 +133,7 @@ fn host_ranges_preserve_reading_order_while_painted_and_elements_sort_by_node() 
     assert_eq!(painted[0], (slots[0], 0, 5));
     assert_eq!(painted[7], (slots[7], 4, 7));
     for &(slot, a, b) in &painted {
+        assert_eq!(range_in_sorted(&painted, slot), Some((a, b)));
         assert_eq!(range_in(&painted, slot), Some((a, b)));
     }
 
@@ -216,30 +223,93 @@ fn fold_link_boxes_and_element_path_index_preserve_first_match() {
     );
     assert_eq!(out, vec![Some([0.0, 2.0, 30.0, 20.0]), None, Some([5.0, 5.0, 15.0, 15.0])]);
 
-    // Small slice stays linear.
+    // Small slice stays linear and also resolves appended paths (with `base` taking precedence).
     let small: Vec<ElementInfo> = (0..4).map(|i| ElementInfo::stub(format!("p{i}"))).collect();
+    let small_app = vec![ElementInfo::stub("p1"), ElementInfo::stub("p0#link-0")];
     let mut s_idx = ElementPathIndex::new(&small);
-    assert_eq!(s_idx.find_mut("p2").map(|(at, _)| at), Some(2));
-    assert!(!s_idx.is_indexed());
+    assert!(matches!(s_idx.find_mut(&small_app, "p1"), Some(PathMatch::Base(1, _))));
+    assert_eq!(s_idx.find_mut(&small_app, "p0#link-0"), Some(PathMatch::Appended(1)));
+    assert!(!s_idx.is_indexed() && !s_idx.is_appended_indexed());
 
     // Larger slice defers map build until second probe (even when first probe misses) and preserves
     // first-match index + accumulated flag clears on duplicate paths.
     let mut big: Vec<ElementInfo> = (0..20).map(|i| ElementInfo::stub(format!("p{i:02}"))).collect();
     big[15].path = "p02".to_owned();
     let mut b_idx = ElementPathIndex::new(&big);
-    assert!(b_idx.find_mut("missing-1").is_none());
+    assert!(b_idx.find_mut(&[], "missing-1").is_none());
     assert!(!b_idx.is_indexed());
-    let (at1, f1) = b_idx.find_mut("p02").expect("first p02");
+    let Some(PathMatch::Base(at1, f1)) = b_idx.find_mut(&[], "p02") else { panic!("first p02") };
     assert_eq!(at1, 2);
     *f1 |= 1;
     assert!(b_idx.is_indexed());
-    let (at2, f2) = b_idx.find_mut("p02").expect("duplicate p02");
+    let Some(PathMatch::Base(at2, f2)) = b_idx.find_mut(&[], "p02") else { panic!("dup p02") };
     assert_eq!(at2, 2);
     assert_eq!(*f2, 1);
     *f2 |= 2;
-    assert!(b_idx.find_mut("missing-2").is_none());
+    assert!(b_idx.find_mut(&[], "missing-2").is_none());
+    assert!(!b_idx.is_appended_indexed());
+
+    // Appended lookup escalates lazily past 16 appended entries on the second `base` miss, keeps
+    // first-match on duplicate appended paths, and indexes newly appended entries incrementally.
+    let mut big_app: Vec<ElementInfo> =
+        (0..18).map(|i| ElementInfo::stub(format!("p{i:02}#link-0"))).collect();
+    big_app[12].path = "p00#link-0".to_owned();
+    assert_eq!(b_idx.find_mut(&big_app, "p00#link-0"), Some(PathMatch::Appended(0)));
+    assert!(!b_idx.is_appended_indexed());
+    assert_eq!(b_idx.find_mut(&big_app, "p05#link-0"), Some(PathMatch::Appended(5)));
+    assert!(b_idx.is_appended_indexed());
+    assert_eq!(b_idx.find_mut(&big_app, "p00#link-0"), Some(PathMatch::Appended(0)));
+    big_app.push(ElementInfo::stub("late#link-0"));
+    assert_eq!(b_idx.find_mut(&big_app, "late#link-0"), Some(PathMatch::Appended(18)));
+    assert!(b_idx.find_mut(&big_app, "absent#link-0").is_none());
+
     let clears: Vec<(usize, u8)> = b_idx.into_clears().into_iter().collect();
     assert_eq!(clears, vec![(2, 3)]);
+}
+
+#[test]
+fn link_elements_matches_colliding_appended_link_path_on_partial_input() {
+    fn view(extra: &usize, _: &mut Cx<usize>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col()
+            .key("root")
+            .size(320.0, 800.0)
+            .child(text("alpha").key("t00").font(style).size(120.0, 20.0).link(Link::new(0..5, "l0")));
+        for i in 0..*extra {
+            root = root.child(
+                text("pad")
+                    .key(format!("p{i:02}"))
+                    .font(style)
+                    .size(120.0, 20.0)
+                    .link(Link::new(0..3, format!("lp{i:02}"))),
+            );
+        }
+        root.child(text("miss").key("miss0").font(style).size(120.0, 20.0).link(Link::new(0..4, "lm")))
+            .child(text("beta").key("t00#link-0").font(style).size(120.0, 20.0).link(Link::new(0..4, "l1")))
+    }
+    // Exercise both linear (`extra = 0`) and indexed (`extra = 18`, > 16 appended links + prior miss).
+    for extra in [0usize, 18] {
+        let mut rt = Runtime::new(extra, view, (320.0, 800.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        let mut partial: Vec<ElementInfo> = rt
+            .elements()
+            .into_iter()
+            .filter(|e| e.key.as_deref().is_some_and(|k| k == "t00" || k.starts_with('p')))
+            .collect();
+        for e in &mut partial {
+            e.focusable = true;
+            e.focused = false;
+            e.focus_visible = false;
+        }
+        rt.core().link_elements(&mut partial);
+
+        let first = partial.iter().find(|e| e.path == "root/t00#link-0").expect("emitted t00#link-0");
+        assert!(!first.focusable, "colliding node must clear focusable on appended #link-0 (extra={extra})");
+        assert!(
+            partial.iter().any(|e| e.path == "root/t00#link-0#link-0" && e.key.as_deref() == Some("l1") && e.focusable),
+            "colliding node must emit nested link from appended #link-0 (extra={extra})",
+        );
+    }
 }
 
 #[test]

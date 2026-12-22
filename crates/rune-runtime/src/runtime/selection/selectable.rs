@@ -149,15 +149,14 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
     Some((out, cut))
 }
 
-/// Node `i`'s first selected byte range in `ranges`, which must be sorted by node index (`r.0`).
-#[inline]
+/// Node `i`'s selected bytes among `ranges` (from `selection_ranges`).
 #[doc(hidden)] pub fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
-    range_in_sorted(ranges, i)
+    ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2))
 }
 
 /// Node `i`'s first selected byte range in `ranges`, sorted by node index (`r.0`).
 #[inline]
-pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
+#[doc(hidden)] pub fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
     debug_assert!(ranges.is_sorted_by_key(|r| r.0));
     let at = ranges.partition_point(|r| r.0 < i);
     ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))

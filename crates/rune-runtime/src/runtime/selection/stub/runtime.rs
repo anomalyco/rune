@@ -691,8 +691,11 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub use crate::runtime::selection::geom::{group_bands, pick_band_text};
 
+    stub_fns! {
+        #[doc(hidden)] pub fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> = ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2));
+    }
     #[inline]
-    #[doc(hidden)] pub fn range_in(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
+    #[doc(hidden)] pub fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
         debug_assert!(ranges.is_sorted_by_key(|r| r.0));
         let at = ranges.partition_point(|r| r.0 < i);
         ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))

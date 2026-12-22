@@ -24,16 +24,87 @@ enum PathLookup<'a> {
     },
 }
 
-/// Transient first-match path index over `elements[..base_len]`.
+impl<'a> PathLookup<'a> {
+    fn find_mut(&mut self, base: &'a [ElementInfo], path: &str) -> Option<(usize, &mut u8)> {
+        if let PathLookup::Pending { probed: true, first } = &*self {
+            let mut by_path = HashMap::with_capacity(base.len());
+            for (idx, el) in base.iter().enumerate() {
+                by_path.entry(el.path.as_str()).or_insert((idx, 0));
+            }
+            if let Some((at, mask)) = *first
+                && let Some(entry) = by_path.get_mut(base[at].path.as_str())
+            {
+                entry.1 |= mask;
+            }
+            *self = PathLookup::Indexed { by_path };
+        }
+        match self {
+            PathLookup::Linear { flags } => {
+                let at = base.iter().position(|e| e.path.as_str() == path)?;
+                Some((at, &mut flags[at]))
+            }
+            PathLookup::Pending { probed, first } => {
+                *probed = true;
+                let at = base.iter().position(|e| e.path.as_str() == path)?;
+                let slot = first.insert((at, 0));
+                Some((at, &mut slot.1))
+            }
+            PathLookup::Indexed { by_path } => {
+                let (at, flags) = by_path.get_mut(path)?;
+                Some((*at, flags))
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct AppendedLookup {
+    probed: bool,
+    indexed: usize,
+    /// SipHash map over `appended[..indexed]` paths, built lazily after a first miss past
+    /// `PATH_LINEAR_MAX` so `base`-only calls allocate nothing and clone zero paths.
+    by_path: Option<HashMap<String, usize>>,
+}
+
+impl AppendedLookup {
+    fn find(&mut self, appended: &[ElementInfo], path: &str) -> Option<usize> {
+        if appended.is_empty() {
+            return None;
+        }
+        if self.by_path.is_none() && (appended.len() <= PATH_LINEAR_MAX || !self.probed) {
+            if appended.len() > PATH_LINEAR_MAX {
+                self.probed = true;
+            }
+            return appended.iter().position(|e| e.path.as_str() == path);
+        }
+        let by_path = self.by_path.get_or_insert_with(|| HashMap::with_capacity(appended.len()));
+        for (offset, el) in appended[self.indexed..].iter().enumerate() {
+            by_path.entry(el.path.clone()).or_insert(self.indexed + offset);
+        }
+        self.indexed = appended.len();
+        by_path.get(path).copied()
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PathMatch<'a> {
+    Base(usize, &'a mut u8),
+    Appended(usize),
+}
+
+/// Transient first-match path index over `elements[..base_len]` followed by append-only
+/// newly emitted link entries.
 ///
 /// Serves small slices (`<= PATH_LINEAR_MAX`) and single-probe scans linearly with zero heap
 /// allocation, then builds a single borrowed SipHash `HashMap<&str, (usize, u8)>` on the second
-/// probe (hit or miss) without cloning `ElementInfo::path`. Preserves `Iterator::position`
-/// first-match semantics (including duplicate paths, where a pure monotonic cursor could advance
-/// past an earlier match) and tracks focus-flag clears so repeated matches observe earlier clears.
+/// probe (hit or miss) without cloning `ElementInfo::path`. On a `base` miss, searches `appended`
+/// (with an incremental SipHash index past `PATH_LINEAR_MAX` after the first miss) so partial
+/// `elements` callers where a later node's key collides with an earlier emitted `#link-N` match
+/// `elements.iter().position(...)` first-match semantics.
 pub(crate) struct ElementPathIndex<'a> {
     base: &'a [ElementInfo],
     lookup: PathLookup<'a>,
+    appended: AppendedLookup,
 }
 
 impl<'a> ElementPathIndex<'a> {
@@ -44,38 +115,14 @@ impl<'a> ElementPathIndex<'a> {
         } else {
             PathLookup::Pending { probed: false, first: None }
         };
-        Self { base, lookup }
+        Self { base, lookup, appended: AppendedLookup::default() }
     }
 
-    pub(crate) fn find_mut(&mut self, path: &str) -> Option<(usize, &mut u8)> {
-        if let PathLookup::Pending { probed: true, first } = &self.lookup {
-            let mut by_path = HashMap::with_capacity(self.base.len());
-            for (idx, el) in self.base.iter().enumerate() {
-                by_path.entry(el.path.as_str()).or_insert((idx, 0));
-            }
-            if let Some((at, mask)) = *first
-                && let Some(entry) = by_path.get_mut(self.base[at].path.as_str())
-            {
-                entry.1 |= mask;
-            }
-            self.lookup = PathLookup::Indexed { by_path };
+    pub(crate) fn find_mut(&mut self, appended: &[ElementInfo], path: &str) -> Option<PathMatch<'_>> {
+        if let Some((at, flags)) = self.lookup.find_mut(self.base, path) {
+            return Some(PathMatch::Base(at, flags));
         }
-        match &mut self.lookup {
-            PathLookup::Linear { flags } => {
-                let at = self.base.iter().position(|e| e.path.as_str() == path)?;
-                Some((at, &mut flags[at]))
-            }
-            PathLookup::Pending { probed, first } => {
-                *probed = true;
-                let at = self.base.iter().position(|e| e.path.as_str() == path)?;
-                let slot = first.insert((at, 0));
-                Some((at, &mut slot.1))
-            }
-            PathLookup::Indexed { by_path } => {
-                let (at, flags) = by_path.get_mut(path)?;
-                Some((*at, flags))
-            }
-        }
+        self.appended.find(appended, path).map(PathMatch::Appended)
     }
 
     pub(crate) fn into_clears(self) -> rune_core::SmallVec<(usize, u8), PATH_LINEAR_MAX> {
@@ -109,6 +156,11 @@ impl<'a> ElementPathIndex<'a> {
     #[cfg(test)]
     pub(crate) fn is_indexed(&self) -> bool {
         matches!(self.lookup, PathLookup::Indexed { .. })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_appended_indexed(&self) -> bool {
+        self.appended.by_path.is_some()
     }
 }
 
@@ -150,13 +202,19 @@ impl RuntimeCore {
                 if self.tree.node_is_secure(i) { continue; }
                 let n = self.tree.node(i);
                 let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
-                let Some((at, flags)) = index.find_mut(n.path.as_str()) else { continue };
-                let mut text = base[at].clone();
-                if *flags & FLAG_FOCUSABLE != 0 { text.focusable = false; }
-                if *flags & FLAG_FOCUSED != 0 {
-                    text.focused = false;
-                    text.focus_visible = false;
-                }
+                let Some(found) = index.find_mut(&appended, n.path.as_str()) else { continue };
+                let text = match &found {
+                    PathMatch::Base(at, flags) => {
+                        let mut text = base[*at].clone();
+                        if **flags & FLAG_FOCUSABLE != 0 { text.focusable = false; }
+                        if **flags & FLAG_FOCUSED != 0 {
+                            text.focused = false;
+                            text.focus_visible = false;
+                        }
+                        text
+                    }
+                    PathMatch::Appended(ai) => appended[*ai].clone(),
+                };
                 let (hovered, pressed, _) = self.link_states(i);
                 let focused = self.edit.link_focus().filter(|_| self.kbd.focus.path() == Some(&n.path));
                 let boxes = self.link_boxes(i, self.drawn_box(i));
@@ -165,8 +223,19 @@ impl RuntimeCore {
                 fold_link_boxes_into(spec.cold.links.len(), &targets, &mut target_unions);
                 let link_holds_focus = focused
                     .is_some_and(|k| box_unions.get(k).is_some_and(Option::is_some));
-                if n.input.is_none() { *flags |= FLAG_FOCUSABLE; }
-                if n.input.is_none() || link_holds_focus { *flags |= FLAG_FOCUSED; }
+                match found {
+                    PathMatch::Base(_, flags) => {
+                        if n.input.is_none() { *flags |= FLAG_FOCUSABLE; }
+                        if n.input.is_none() || link_holds_focus { *flags |= FLAG_FOCUSED; }
+                    }
+                    PathMatch::Appended(ai) => {
+                        if n.input.is_none() { appended[ai].focusable = false; }
+                        if n.input.is_none() || link_holds_focus {
+                            appended[ai].focused = false;
+                            appended[ai].focus_visible = false;
+                        }
+                    }
+                }
                 for (k, l) in spec.cold.links.iter().enumerate() {
                     let Some(r) = box_unions[k] else { continue };
                     let t = target_unions[k].unwrap_or(r);

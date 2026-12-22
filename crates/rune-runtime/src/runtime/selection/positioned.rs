@@ -218,7 +218,7 @@ impl RuntimeCore {
             }
         }
 
-        if let Some((a, end)) = selectable::range_in(sel_ranges, i) {
+        if let Some((a, end)) = selectable::range_in_sorted(sel_ranges, i) {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;
