@@ -1,5 +1,5 @@
 use super::*;
-use super::quiet::{loop_step_into, recycle_loop_patched_scratch, take_loop_patched_scratch};
+use super::quiet::{loop_step_with_timer_poll_into, recycle_loop_patched_scratch, take_loop_patched_scratch};
 
 /// Whether `WindowFrame::before_acquire` should hold `PresentFlag::live` on macOS.
 ///
@@ -622,9 +622,9 @@ impl FrameHost for WindowFrame<'_> {
             == crate::window::surface::FrameDecision::LoopOnly
             && !virtual_clock
         {
-            loop_step_into(
+            loop_step_with_timer_poll_into(
                 &mut self.host.clock,
-                self.host.app.rt_mut(),
+                &mut *self.host.app,
                 frame_time,
                 &mut loop_patched,
             )

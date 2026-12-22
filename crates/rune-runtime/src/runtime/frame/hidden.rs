@@ -17,6 +17,137 @@ impl RuntimeCore {
         Some(frame)
     }
 
+    /// Polls a sole due app timer into a staged, un-latched [`Tx`] when `loop_step` just refused
+    /// with `"timer due"`, leaving `TimerWake::Asked` armed whenever the poll runs so the
+    /// immediately following fallback `frame_step` skips its initial poll unless another armed
+    /// deadline comes due first.
+    ///
+    /// Returns `Some((prev_clock, polled_at))` only when `poll` returned `false` with a strictly
+    /// timer-only `Tx` (`Tx::is_timer_only`, default `Commit::Animate`, no `request_poll`, no
+    /// end-of-frame/host/effect requests, no immediate or already-due wakes at `now`), `frame.pending`
+    /// is also timer-only, and no external runtime/visual state became dirty. On that fast path,
+    /// only the `Tx`'s wake entries move into `frame.pending` without calling `latch_after_picks`
+    /// or altering `frame.pending.commit`.
+    ///
+    /// Otherwise merges the raw un-latched `Tx` into `frame.pending` so the immediately following
+    /// `frame_step` preserves `Tx::request_poll` for same-frame follow-up polling, defers
+    /// `EndOfFrameRequests` until after input, and consumes `Tx::instant` / `Tx::settle` on that
+    /// fallback frame alone. Callers must immediately run `frame_step` on `None` or retry failure;
+    /// on `Ok`, callers call [`Self::cancel_timer_frame`] so pending future wakes schedule from
+    /// `polled_at`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn try_poll_due_loop_timer(
+        &mut self,
+        app: &mut dyn AppDriver,
+    ) -> Option<(f64, f64)> {
+        let wall = self.wall_clock()?;
+        if self.is_panicked()
+            || !self.rests_but_motion()
+            || self.has_immediate_wake_pending()
+            || self.internal_poll_wake_deadline().is_some_and(|d| d <= wall)
+            || self.pointer.help_wait_due(wall)
+            || self.edit.spell_watch.is_some()
+            || self.edit.selectable.edge.running()
+            || self.scroll.drag_edge.active()
+            || self.pointer.autoscroll_active()
+            || self.pointer.hover_dirty
+            || self.commit.virtual_fill.resuming(wall)
+            || self.commit.virtual_items.fill_resuming(wall)
+            || self.motion.scroll_hold_wake().is_some_and(|(d, _)| d <= wall)
+            || !self.frame.next_wake_deadline(self.clock).is_some_and(|d| d <= wall)
+            || app.playground().is_some_and(|p| p.polls())
+            || !self.frame.pending.is_timer_only()
+        {
+            return None;
+        }
+        let prev_clock = self.clock;
+        let commits0 = self.commit.commits;
+        let dirty_shapes0 = hooks::paint::has_dirty_versioned_shape(self);
+        self.frame.begin_poll_alone();
+        self.clock = wall;
+        // Apply any pending wake-only edits (such as a keyed-wake cancel from a no-op update)
+        // before draining so cancelled wakes cannot fire and due ones are consumed once.
+        self.frame.schedule_pending_wakes_from(wall);
+        let view_wall_due = self.frame.drain_due_wakes_at(wall);
+        if view_wall_due {
+            self.commit.dirty = true;
+        }
+        let mask_wake = self.text.mask_cache_frame(false);
+        let mut one = if app.has_poll() {
+            let mut tx = self.transaction(app);
+            let res = {
+                let _poll =
+                    crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::Poll);
+                self.run_poll_step(app, wall, &mut tx, false)
+            };
+            match res {
+                Some(changed) => {
+                    if changed {
+                        self.commit.dirty = true;
+                        self.frame.pending.polled_change = true;
+                        self.commit.watch.meter.poll();
+                        if !tx.stays_local() {
+                            app.notify_state_changed();
+                        }
+                    }
+                    Some((changed, tx))
+                }
+                None => {
+                    drop(tx);
+                    if let Some(after) = mask_wake {
+                        self.frame.pending.wakes.push(after);
+                    }
+                    self.commit.dirty = true;
+                    app.notify_state_changed();
+                    self.resting_wake_frame(true);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let polled_at = self.clock;
+        let now = self.now_clock().max(polled_at);
+        let wall_now_ns = self.frame.wall_now_ns(now);
+        let mask_due = mask_wake.is_some_and(|d| {
+            let due = polled_at + d.as_secs_f64();
+            d.is_zero() || !polled_at.is_finite() || !now.is_finite() || !due.is_finite() || due <= now
+        });
+        let timer_only = !view_wall_due
+            && !mask_due
+            && one.as_mut().is_none_or(|(changed, tx)| {
+                !*changed
+                    && tx.is_timer_only()
+                    && !tx.has_due_wake_at(polled_at, now, wall_now_ns)
+            })
+            && self.frame.pending.is_timer_only()
+            && !self.frame.pending.has_due_wake_at(polled_at, now, wall_now_ns)
+            && self.commit.commits == commits0
+            && !self.stale()
+            && !self.live_pending()
+            && !self.pointer.hover_dirty
+            && self.images.all_shown_current()
+            && !self.text_epoch_behind()
+            && hooks::paint::has_dirty_versioned_shape(self) == dirty_shapes0
+            && !self.commit.virtual_fill.resuming(now)
+            && !self.commit.virtual_items.fill_resuming(now)
+            && !self.poll_wake_deadline().is_some_and(|d| d <= now);
+        if let Some((_, mut tx)) = one {
+            if timer_only {
+                tx.move_wakes_into(&mut self.frame.pending);
+            } else {
+                merge(&mut self.frame.pending, tx);
+            }
+        }
+        if let Some(after) = mask_wake {
+            self.frame.pending.wakes.push(after);
+        }
+        self.resting_wake_frame(true);
+        timer_only.then_some((prev_clock, polled_at))
+    }
+
     /// A hidden or windowless host's due timer.
     #[doc(hidden)] pub fn hidden_timer_frame(&mut self, app: &mut dyn AppDriver) {
         self.frame(app, 0.0);

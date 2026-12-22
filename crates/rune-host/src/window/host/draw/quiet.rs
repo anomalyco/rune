@@ -335,10 +335,10 @@ impl WindowFrame<'_> {
                             h,
                             |h| h.host.app.rt_mut(),
                             crate::el::PassiveShapeMode::Live,
-                            |h| loop_step_into(&mut h.host.clock, h.host.app.rt_mut(), at, &mut patched),
+                            |h| loop_step_with_timer_poll_into(&mut h.host.clock, &mut *h.host.app, at, &mut patched),
                         )
                     } else {
-                        loop_step_into(&mut h.host.clock, h.host.app.rt_mut(), at, &mut patched)
+                        loop_step_with_timer_poll_into(&mut h.host.clock, &mut *h.host.app, at, &mut patched)
                     }
                 } else {
                     Err("")

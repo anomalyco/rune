@@ -447,3 +447,319 @@ fn quiet_tick_wake_admitted_and_idle_tick_skip_fail_closed_for_opacity() {
     assert!(!quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, false, srgb));
     assert!(quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb));
 }
+
+#[test]
+fn loop_step_with_timer_poll_keeps_noop_timers_in_place_and_falls_back_on_work() {
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use crate::frame::clock::FrameClock;
+    use crate::window::DriverBridge;
+    use crate::window::host::app::{WindowApp, test_app};
+    use crate::{Color, Cx, Cycle, El, Env, ManualClock, Runtime, Tx, WakeKey, col, el};
+
+    const STOPS: &[(f32, f32)] = &[(0.0, 0.2), (0.5, 1.0), (1.0, 0.2)];
+
+    #[derive(Clone)]
+    struct Counters {
+        polls: Rc<Cell<u32>>,
+        views: Rc<Cell<u32>>,
+        value: Rc<Cell<u32>>,
+        // 0: re-arm 50 ms no-op, 1: mutate + return true, 2: queue key (false),
+        // 3: immediate wake_after(ZERO) (false), 4: one-shot no-op (no wake),
+        // 5: re-arm 20 ms no-op (stepped cycle), 6: toggle animated_images_paused (false),
+        // 7: request_poll once then switch to 0 (false), 8: instant + 50 ms (false),
+        // 9: settle + 50 ms (false), 10: open_url_then (false).
+        mode: Rc<Cell<u8>>,
+        fps: f32,
+    }
+
+    fn view(s: &Counters, _: &mut Cx<Counters>) -> El {
+        s.views.set(s.views.get() + 1);
+        col()
+            .size(200.0, 80.0)
+            .child(
+                el().size(16.0 + s.value.get() as f32, 16.0)
+                    .fill(Color::WHITE)
+                    .a11y_hidden()
+                    .cycle(Cycle {
+                        period: 1.0,
+                        phase: 0.0,
+                        stops: STOPS,
+                        still: 0.5,
+                        fps: s.fps,
+                    }),
+            )
+    }
+
+    fn poll(s: &mut Counters, _: f64, tx: &mut Tx) -> bool {
+        s.polls.set(s.polls.get() + 1);
+        match s.mode.get() {
+            1 => {
+                s.value.set(s.value.get() + 1);
+                tx.wake_after(Duration::from_millis(50));
+                true
+            }
+            2 => {
+                tx.send_key(crate::KeyEvent { key: crate::Key::Tab, mods: crate::Mods::default() });
+                false
+            }
+            3 => {
+                tx.wake_after(Duration::ZERO);
+                false
+            }
+            4 => false,
+            5 => {
+                tx.wake_after(Duration::from_millis(20));
+                false
+            }
+            6 => {
+                tx.set_animated_images_paused(true);
+                tx.wake_after(Duration::from_millis(50));
+                false
+            }
+            7 => {
+                s.mode.set(0);
+                tx.request_poll();
+                false
+            }
+            8 => {
+                tx.instant();
+                tx.wake_after(Duration::from_millis(50));
+                false
+            }
+            9 => {
+                tx.settle();
+                tx.wake_after(Duration::from_millis(50));
+                false
+            }
+            10 => {
+                tx.open_url_then("https://example.com/docs", |_: &mut Counters, _, _| {})
+                    .expect("valid https url");
+                false
+            }
+            _ => {
+                tx.wake_after(Duration::from_millis(50));
+                false
+            }
+        }
+    }
+
+    let make = |fps: f32, initial_mode: u8| -> (crate::time::Instant, FrameClock, Box<dyn WindowApp>, Counters) {
+        let start = crate::time::now();
+        let clock = FrameClock::new(start);
+        let state = Counters {
+            polls: Rc::new(Cell::new(0)),
+            views: Rc::new(Cell::new(0)),
+            value: Rc::new(Cell::new(0)),
+            mode: Rc::new(Cell::new(initial_mode)),
+            fps,
+        };
+        let mut rt = Runtime::new(state.clone(), view, (200.0, 80.0), Env::new(true, 1.0));
+        rt.set_system_reduced_motion(false);
+        rt.set_live_visible(true);
+        rt.wall_start = Some(start);
+        rt.frame.set_test_clock(ManualClock::new(60.0));
+        rt.poll = Some(poll);
+        assert_eq!(rt.frame(0.0), fps == Cycle::DISPLAY_RATE);
+        (start, clock, test_app(rt, None, None), state)
+    };
+
+    // (a) Repeating and one-shot non-committing app timers keep `loop_step` in place.
+    let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+    assert_eq!(c.polls.get(), 1);
+    assert_eq!(app.rt().internal_poll_wake_deadline(), None);
+    let before = (c.views.get(), app.rt().stats.commits, app.rt().paint_count());
+    let mut patched = Vec::new();
+
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+    let at1 = start + Duration::from_millis(16);
+    super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched)
+        .expect("no-op due timer must stay on loop_step");
+    assert!(!patched.is_empty(), "continuous cycle slot must be patched");
+    assert_eq!(c.polls.get(), 2, "due timer polls exactly once");
+    assert_eq!((c.views.get(), app.rt().stats.commits, app.rt().paint_count()), before);
+    let next_due = app.rt().poll_wake_deadline().expect("repeating timer re-armed");
+    assert!((next_due - 0.105).abs() < 1e-9, "unexpected next_due={next_due}");
+
+    // Frame before the next deadline does not re-poll.
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.070);
+    let at2 = at1 + Duration::from_millis(16);
+    super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched)
+        .expect("frame before next timer stays on loop_step");
+    assert_eq!(c.polls.get(), 2, "must not re-poll before next deadline");
+
+    // One-shot no-op timer drains its deadline and cannot busy-loop.
+    c.mode.set(4);
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.110);
+    let at3 = at2 + Duration::from_millis(16);
+    super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at3, &mut patched)
+        .expect("one-shot no-op timer stays on loop_step");
+    assert_eq!(c.polls.get(), 3);
+    assert_eq!(app.rt().poll_wake_deadline(), None, "consumed one-shot timer must clear deadline");
+    assert_eq!((c.views.get(), app.rt().stats.commits, app.rt().paint_count()), before);
+
+    // (b) Mutating, input-queuing, immediate-wake, and visual-flag polls fall back without double-polling.
+    for mode in [1u8, 2, 3, 6] {
+        let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+        c.mode.set(mode);
+        let before = (c.views.get(), app.rt().stats.commits, app.rt().paint_count());
+        let mut patched = Vec::new();
+        app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+        let at1 = start + Duration::from_millis(16);
+        assert_eq!(
+            super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+            Err("timer due"),
+            "mode {mode} must fall back to an ordinary frame"
+        );
+        assert_eq!(clock.last(), start, "mode {mode} must not advance FrameClock on fallback");
+        assert_eq!(c.polls.get(), 2, "mode {mode} polls once during refusal");
+        assert_eq!(app.rt().paint_count(), before.2);
+
+        let _ = app.clock_advance(&mut clock, at1, false);
+        assert_eq!(c.polls.get(), 2, "mode {mode} fallback frame must not double-poll");
+        if mode == 1 {
+            assert_eq!(c.value.get(), 1);
+            assert_eq!(app.rt().stats.commits, before.1 + 1);
+            assert_eq!(c.views.get(), before.0 + 1);
+            assert_eq!(app.rt().paint_count(), before.2 + 1);
+        } else if mode == 2 {
+            assert!(!app.rt().has_pending_input(), "queued key must be drained by fallback frame");
+        } else if mode == 3 {
+            // Subsequent frame while `wake_after(ZERO)` (`steps_frames`) is armed must not pre-poll.
+            app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.071);
+            let at2 = at1 + Duration::from_millis(16);
+            assert_eq!(
+                super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched),
+                Err("timer due"),
+            );
+            assert_eq!(c.polls.get(), 2, "steps_frames poll must run in frame_step, not pre-poll");
+            let _ = app.clock_advance(&mut clock, at2, false);
+            assert_eq!(c.polls.get(), 3);
+        } else if mode == 6 {
+            assert!(app.rt().images.animated_images_paused());
+        }
+    }
+
+    // (c) Stepped cycle: no-op timer before `loop_wake` returns `"no loop due"` without double-poll,
+    // and once both are due takes `loop_step` in place.
+    let (start, mut clock, mut app, c) = make(15.0, 5);
+    let mut patched = Vec::new();
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.025);
+    let at1 = start + Duration::from_millis(25);
+    assert_eq!(
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+        Err("no loop due"),
+    );
+    assert_eq!(c.polls.get(), 2);
+    let _ = app.clock_advance(&mut clock, at1, false);
+    assert_eq!(c.polls.get(), 2, "stepped-cycle fallback must not double-poll");
+
+    let paints1 = app.rt().paint_count();
+    let loop_due = app.rt().motion_wake_deadline().expect("stepped cycle wake armed");
+    let target = loop_due + 0.005;
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(target);
+    let at2 = at1 + Duration::from_secs_f64((target - 0.025).max(0.001));
+    super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched)
+        .expect("due stepped cycle with due no-op timer must take loop_step");
+    assert_eq!(c.polls.get(), 3);
+    assert_eq!(app.rt().paint_count(), paints1, "stepped cycle + no-op timer skips full paint");
+    // (d) `Tx::request_poll()` stays un-converted so the fallback `frame_step` runs the same-frame
+    // follow-up poll (`drain.rs`) rather than deferring it as `wake_after(ZERO)`.
+    let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+    c.mode.set(7);
+    let mut patched = Vec::new();
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+    let at1 = start + Duration::from_millis(16);
+    assert_eq!(
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+        Err("timer due"),
+    );
+    assert_eq!(c.polls.get(), 2, "initial due poll ran once");
+    assert!(app.rt().frame.pending.request_poll, "request_poll must stay raw in frame.pending");
+    assert!(app.rt().frame.pending.wakes.is_empty(), "request_poll must not turn into wake_after(ZERO)");
+    let _ = app.clock_advance(&mut clock, at1, false);
+    assert_eq!(c.polls.get(), 3, "same-frame follow-up poll must execute inside fallback frame_step");
+    assert!(!app.rt().frame.pending.request_poll);
+    let next_due = app.rt().poll_wake_deadline().expect("follow-up poll re-armed 50 ms");
+    assert!((next_due - 0.105).abs() < 1e-9, "unexpected next_due={next_due}");
+
+    // (e) `EndOfFrameRequests` (such as `Tx::open_url_then`) are NOT latched during the pre-poll;
+    // they stay staged in `frame.pending` until ordinary `frame_step` end-of-frame delivery.
+    let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+    c.mode.set(10);
+    let mut patched = Vec::new();
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+    let at1 = start + Duration::from_millis(16);
+    assert_eq!(
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+        Err("timer due"),
+    );
+    assert_eq!(c.polls.get(), 2);
+    assert_eq!(app.rt().frame.pending.cold().map_or(0, |cold| cold.open_urls.len()), 1);
+    assert!(app.rt_mut().host.take_url_requests().is_empty(), "open_url_then must not fire during pre-poll");
+    assert!(app.rt().frame.queue.is_empty(), "url_opened callback must not queue before frame_step");
+    let _ = app.clock_advance(&mut clock, at1, false);
+    assert_eq!(c.polls.get(), 2, "fallback frame_step must not double-poll");
+    assert_eq!(app.rt().frame.pending.cold().map_or(0, |cold| cold.open_urls.len()), 0);
+    assert_eq!(app.rt_mut().host.take_url_requests(), vec!["https://example.com/docs".to_string()]);
+
+    // (f) `Tx::instant()` and `Tx::settle()` on a `false`-returning poll fail closed to fallback
+    // and never leak into an unrelated subsequent frame's commit mode.
+    let animate = Tx::default().commit;
+    let instant = { let mut t = Tx::default(); t.instant(); t.commit };
+    let settle = { let mut t = Tx::default(); t.settle(); t.commit };
+    for (mode, expected) in [(8u8, instant), (9u8, settle)] {
+        let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+        c.mode.set(mode);
+        let mut patched = Vec::new();
+        app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+        let at1 = start + Duration::from_millis(16);
+        assert_eq!(
+            super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+            Err("timer due"),
+        );
+        assert_eq!(c.polls.get(), 2);
+        assert_eq!(app.rt().frame.pending.commit, expected);
+        let _ = app.clock_advance(&mut clock, at1, false);
+        assert_eq!(c.polls.get(), 2, "mode {mode} must not double-poll");
+        assert_eq!(app.rt().frame.pending.commit, animate, "mode {mode} must not leak past fallback frame");
+
+        // Subsequent unrelated no-op timer stays on `loop_step` with default commit mode.
+        c.mode.set(0);
+        app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.110);
+        let at2 = at1 + Duration::from_millis(16);
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched)
+            .expect("subsequent unrelated no-op timer stays on loop_step");
+        assert_eq!(app.rt().frame.pending.commit, animate);
+    }
+
+    // Pre-existing non-default commit mode on `frame.pending` also refuses pre-polling without calling `poll`.
+    let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+    app.rt_mut().frame.pending.instant();
+    let mut patched = Vec::new();
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+    let at1 = start + Duration::from_millis(16);
+    assert_eq!(
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+        Err("timer due"),
+    );
+    assert_eq!(c.polls.get(), 1, "dirty frame.pending commit mode must skip pre-poll");
+    let _ = app.clock_advance(&mut clock, at1, false);
+    assert_eq!(c.polls.get(), 2);
+    assert_eq!(app.rt().frame.pending.commit, animate);
+
+    // (g) Positive relative wake delays that expired during polling count as due (`has_due_wake_at`).
+    const K: WakeKey = WakeKey::new(7);
+    let mut tx = Tx::default();
+    tx.wake_after(Duration::from_millis(5));
+    assert!(tx.has_due_wake_at(1.0, 1.010, 0), "expired positive relative wake must be due");
+    assert!(!tx.has_due_wake_at(1.0, 1.002, 0), "future positive relative wake is not due");
+    let mut ktx = Tx::default();
+    ktx.wake_after_key(K, Duration::from_millis(5));
+    assert!(ktx.has_due_wake_at(1.0, 1.005, 0), "keyed positive relative wake at boundary is due");
+    ktx.cancel_wake(K);
+    assert!(!ktx.has_due_wake_at(1.0, 1.005, 0), "cancelled keyed wake is not due");
+    assert!(ktx.is_timer_only(), "cancelled keyed wake alone remains timer-only");
+}
