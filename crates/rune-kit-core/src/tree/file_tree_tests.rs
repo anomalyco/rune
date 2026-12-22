@@ -441,3 +441,36 @@ fn indexed_file_tree_build_preserves_nesting_empty_dirs_dups_order_and_is_branch
     assert_eq!(mixed.parent("d1/d2/f.rs"), Some("d1/d2"));
     assert_eq!(mixed.get("d1/d2/f.rs").unwrap().data, Some(1));
 }
+
+#[test]
+fn deeply_compacted_path_and_huge_payload_duplicates_bound_preallocation() {
+    let segments = 20_000usize;
+    let mut deep = String::with_capacity(segments * 2);
+    for i in 0..segments {
+        if i > 0 {
+            deep.push('/');
+        }
+        deep.push('d');
+    }
+    let dir_only = FileTree::new().build_entries([(deep.as_str(), None::<[u8; 4096]>)]);
+    assert_eq!(dir_only.len(), 1);
+    assert_eq!(dir_only.visible_len(), 1);
+    assert_eq!(dir_only.get(&deep).map(|n| (n.dir, n.name.as_str())), Some((true, deep.as_str())));
+    assert!(dir_only.data.capacity() <= 8, "unexpected capacity {}", dir_only.data.capacity());
+
+    let deep_file = format!("{deep}/f.rs");
+    let with_leaf = FileTree::new().build([(deep_file.as_str(), [7u8; 4096])]);
+    assert_eq!(with_leaf.len(), 2);
+    assert_eq!(with_leaf.parent(&deep_file), Some(deep.as_str()));
+    assert!(with_leaf.data.capacity() <= 8, "unexpected capacity {}", with_leaf.data.capacity());
+
+    // Duplicate files are deduplicated during emission, so byte-bounded `speculative_reserve` caps `nodes`.
+    let dup_count = 2_048usize;
+    let max_huge = speculative_cap(524_288, std::mem::size_of::<FileNode<[u8; 4096]>>());
+    assert!(max_huge < dup_count);
+    let dups = FileTree::new().build_entries((0..dup_count).map(|_| ("dup.rs", Some([0u8; 4096]))));
+    assert_eq!(dups.len(), 1);
+    assert!(dups.data.capacity() < dup_count, "capacity {} was not bounded below {dup_count}", dups.data.capacity());
+    assert_eq!(speculative_cap(524_288, TREE_STATE_NODE_BYTES), MAX_PREALLOC_BYTES / TREE_STATE_NODE_BYTES);
+    assert!(speculative_cap(50_000, std::mem::size_of::<FileNode<bool>>()) >= 50_000);
+}

@@ -15,6 +15,8 @@ const MAX_PREALLOC: usize = 1 << 20;
 /// Upper bound on upfront bytes reserved for speculative arena buffers (keeps huge `D` payloads
 /// safely below `isize::MAX` on `wasm32` and bounds peak memory).
 const MAX_PREALLOC_BYTES: usize = 4 * 1024 * 1024;
+/// Conservative per-node byte budget for `TreeState` (`NodeMeta` + `HashMap` bucket and slack).
+const TREE_STATE_NODE_BYTES: usize = 128;
 
 /// A node of a file tree: a folder (`dir`) or a file carrying the app's data.
 #[derive(Clone, Debug, PartialEq)]
@@ -165,7 +167,7 @@ impl FileTree {
                 }
             }
         }
-        let mut sink = ModelSink { file_data, nodes: Vec::with_capacity(trie.node_cap()) };
+        let mut sink = ModelSink { file_data, nodes: Vec::new() };
         let meta = trie.finish(self.compact, self.dirs_first, self.key, &mut sink);
         TreeModel { meta, data: sink.nodes }
     }
@@ -232,6 +234,7 @@ struct FileMeta {
 
 trait TrieSink {
     fn prune(&mut self, file_idx: usize);
+    fn reserve(&mut self, hint: usize);
     fn emit(&mut self, meta: &mut TreeState, parent: Option<usize>, name: String, path: String, file_idx: Option<usize>, child_cap: usize) -> Option<usize>;
 }
 
@@ -245,6 +248,10 @@ struct ModelSink<D> {
 impl<D> TrieSink for ModelSink<D> {
     fn prune(&mut self, file_idx: usize) {
         self.file_data[file_idx] = None;
+    }
+
+    fn reserve(&mut self, hint: usize) {
+        speculative_reserve(&mut self.nodes, hint);
     }
 
     fn emit(&mut self, meta: &mut TreeState, parent: Option<usize>, name: String, path: String, file_idx: Option<usize>, child_cap: usize) -> Option<usize> {
@@ -348,9 +355,13 @@ impl DirArena {
 }
 
 #[inline]
+fn speculative_cap(hint: usize, elem: usize) -> usize {
+    hint.min(MAX_PREALLOC).min(MAX_PREALLOC_BYTES / elem.max(1))
+}
+
+#[inline]
 fn speculative_reserve<T>(buf: &mut Vec<T>, hint: usize) {
-    let elem = std::mem::size_of::<T>().max(1);
-    let cap = hint.min(MAX_PREALLOC).min(MAX_PREALLOC_BYTES / elem);
+    let cap = speculative_cap(hint, std::mem::size_of::<T>());
     if cap > 0 {
         buf.try_reserve(cap).ok();
     }
@@ -409,8 +420,6 @@ impl FileTrie {
         Some(hint)
     }
 
-    fn node_cap(&self) -> usize { self.dirs.nodes.len().saturating_sub(1) + self.files.len() }
-
     #[inline(never)]
     fn finish(
         mut self,
@@ -419,18 +428,22 @@ impl FileTrie {
         key: Option<String>,
         sink: &mut dyn TrieSink,
     ) -> TreeState {
-        let mut meta = TreeState::with_capacity(self.node_cap());
-        meta.set_key(key.unwrap_or_else(|| "files".to_owned()));
         if self.dirs.nodes[0].dir_count == 0 && self.dirs.nodes[0].file_count == 0 {
+            let mut meta = TreeState::new();
+            meta.set_key(key.unwrap_or_else(|| "files".to_owned()));
             return meta;
         }
         self.dirs.last_dir_raw = String::new();
         // Drop any file colliding with a sibling directory name before compacting merges
         // single-child folders into `a/b`, reusing any existing SipHash `dir_index` and moving
         // indexed child names back onto `DirNode::name` (parent indices are always `< child`).
+        let mut node_hint = 0usize;
         for dir_idx in 0..self.dirs.nodes.len() {
             prune_dir_files(&mut self.dirs.nodes, &self.dirs.indices, &mut self.files, dir_idx, sink);
-            let slot = self.dirs.nodes[dir_idx].index_slot;
+            let d = &self.dirs.nodes[dir_idx];
+            let compacted = compact && d.file_count == 0 && d.dir_count == 1 && d.first_dir != NONE;
+            node_hint = node_hint.saturating_add(d.file_count + usize::from(dir_idx != 0 && !compacted));
+            let slot = d.index_slot;
             if slot != NONE {
                 for (name, child_idx) in std::mem::take(&mut self.dirs.indices[slot]) {
                     self.dirs.nodes[child_idx].name = name;
@@ -439,6 +452,10 @@ impl FileTrie {
             }
         }
         self.dirs.indices = Vec::new();
+
+        let mut meta = TreeState::with_capacity(speculative_cap(node_hint, TREE_STATE_NODE_BYTES));
+        meta.set_key(key.unwrap_or_else(|| "files".to_owned()));
+        sink.reserve(node_hint);
 
         let mut scratch = EmitScratch {
             compact,
@@ -460,11 +477,12 @@ impl FileTrie {
                 EmitWork::Dir(dir_idx) => {
                     let (prefix_len, prev_parent) = (scratch.path_buf.len(), scratch.parent_idx);
                     let name = std::mem::take(&mut self.dirs.nodes[dir_idx].name);
-                    let child_cap = self.dirs.nodes[dir_idx].dir_count + self.dirs.nodes[dir_idx].file_count;
-                    if child_cap == 0 {
+                    let child_count = self.dirs.nodes[dir_idx].dir_count + self.dirs.nodes[dir_idx].file_count;
+                    if child_count == 0 {
                         emit_entry(name, None, prev_parent, &mut meta, &mut scratch.path_buf, sink);
                         continue;
                     }
+                    let child_cap = speculative_cap(child_count, std::mem::size_of::<usize>());
                     let idx = if prefix_len == 0 {
                         scratch.path_buf.push_str(&name);
                         let path = name.clone();
