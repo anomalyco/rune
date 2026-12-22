@@ -9,17 +9,22 @@
 
 #![forbid(unsafe_code)]
 
-use std::ops::Range;
-
 use crate::instance::{
     Instance, KIND_RECT, Kind, NO_CLIP, STOP_FADE_BIAS, pack_clip_radii, pack_fade, shader_consts,
     unpack_clip_radii, unpack_fade,
 };
 
-use super::image_fast::SpanImageScan;
+mod sync;
+
+pub(super) use sync::{
+    patched_has_layer_marker, resolve_flatten_active, sync_flattened_uploads_incremental,
+};
+#[cfg(test)]
+use sync::{reconcile_dirty_spans, sync_flattened_uploads};
 
 const FADE_MAX_PX: f32 = 65_504.0;
 const FADE_STOPS_BIT: u32 = 0x80;
+const INLINE_SCOPE_STACK: usize = 8;
 
 /// Zero-area, fully clipped-out `Kind::Rect` (`RunKind::RectFast`) replacing `Kind::Layer` and
 /// `Kind::LayerEnd` markers so neither `shader.wgsl` (`kind == 8.0` image-atlas read) nor
@@ -35,7 +40,7 @@ const INERT_RECT: Instance = Instance {
     fade: [0; 4],
 };
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct FlatLayerScope {
     begin: u32,
     clip: [f32; 4],
@@ -60,17 +65,29 @@ pub(crate) enum FlatDirtyEffect {
     Expanded(usize),
 }
 
-/// Returns `true` when `instances` contains any `Kind::Layer` or `Kind::LayerEnd` marker and
-/// offscreen layer-effect hooks are unavailable (or the renderer runs on `Uber::FlatCore`).
-///
-/// Short-circuits in O(1) without scanning `instances` when concrete FX hooks are registered on a
-/// non-`FlatCore` renderer.
+/// Returns `true` when offscreen layer-effect hooks are unavailable or the renderer runs on
+/// `Uber::FlatCore` (`O(1)`).
+#[inline]
+pub(crate) fn can_flatten_layers(is_flat_core: bool) -> bool {
+    is_flat_core || !crate::layers_core::fx_hooks::has_fx_renderer_hooks()
+}
+
+/// Returns `true` when `inst` is a `Kind::Layer` or `Kind::LayerEnd` marker.
+#[inline]
+pub(crate) const fn is_layer_marker(inst: &Instance) -> bool {
+    matches!(inst.kind(), Some(Kind::Layer | Kind::LayerEnd))
+}
+
+/// Returns `true` when `instances` contains any `Kind::Layer` or `Kind::LayerEnd` marker.
+#[inline]
+pub(crate) fn has_layer_marker(instances: &[Instance]) -> bool {
+    instances.iter().any(is_layer_marker)
+}
+
+#[cfg(test)]
 #[inline]
 pub(crate) fn should_flatten_layers(is_flat_core: bool, instances: &[Instance]) -> bool {
-    (is_flat_core || !crate::layers_core::fx_hooks::has_fx_renderer_hooks())
-        && instances
-            .iter()
-            .any(|i| matches!(i.kind(), Some(Kind::Layer | Kind::LayerEnd)))
+    can_flatten_layers(is_flat_core) && has_layer_marker(instances)
 }
 
 #[inline]
@@ -532,11 +549,16 @@ pub(crate) fn flatten_layers_into(
         return;
     }
     out.reserve(instances.len());
-    let mut stack: Vec<FlatLayerScope> = Vec::with_capacity(8);
+    let mut stack: rune_core::SmallVec<FlatLayerScope, INLINE_SCOPE_STACK> =
+        rune_core::SmallVec::new();
+    let mut top_run_start: Option<usize> = None;
     for (idx, inst) in instances.iter().enumerate() {
         let idx_u32 = idx as u32;
         match inst.kind() {
             Some(Kind::Layer) => {
+                if let Some(start) = top_run_start.take() {
+                    out.extend_from_slice(&instances[start..idx]);
+                }
                 let raw_opacity = sanitize_opacity(inst.fill[3]);
                 let raw_sid = inst.spatial_id();
                 let raw_fade = if inst
@@ -574,6 +596,9 @@ pub(crate) fn flatten_layers_into(
                 out.push(INERT_RECT);
             }
             Some(Kind::LayerEnd) => {
+                if let Some(start) = top_run_start.take() {
+                    out.extend_from_slice(&instances[start..idx]);
+                }
                 if let Some(scope) = stack.pop() {
                     scopes.push((scope.begin, idx_u32));
                 }
@@ -599,176 +624,20 @@ pub(crate) fn flatten_layers_into(
                         child.fade = fade;
                     }
                     out.push(child);
-                } else {
-                    out.push(*inst);
+                } else if top_run_start.is_none() {
+                    top_run_start = Some(idx);
                 }
             }
         }
+    }
+    if let Some(start) = top_run_start {
+        out.extend_from_slice(&instances[start..]);
     }
     let last_idx = (instances.len() - 1) as u32;
     while let Some(scope) = stack.pop() {
         scopes.push((scope.begin, last_idx));
     }
     scopes.sort_unstable_by_key(|&(begin, _)| begin);
-}
-
-/// Reconciles raw-instance `dirty_spans` against flattening transitions and active `scopes`,
-/// keeping `dirty_spans` sorted and disjoint before compact-aware flushing.
-pub(crate) fn reconcile_dirty_spans(
-    dirty_spans: &mut Vec<(Range<usize>, SpanImageScan)>,
-    scopes: &[(u32, u32)],
-    prev_scopes: &[(u32, u32)],
-    was_flat: bool,
-    flatten_active: bool,
-    len: usize,
-) -> FlatDirtyEffect {
-    if flatten_active != was_flat || scopes != prev_scopes {
-        dirty_spans.clear();
-        if len > 0 {
-            dirty_spans.push((0..len, SpanImageScan::Unknown));
-        }
-        return FlatDirtyEffect::Full;
-    }
-    if !flatten_active || dirty_spans.is_empty() || scopes.is_empty() || len == 0 {
-        return FlatDirtyEffect::None;
-    }
-    // Invalidate raw `SpanImageScan` metadata on spans touching any flattened scope because
-    // inherited `spatial_id` updates `params[1]` and can invalidate `KIND_IMAGE` tag scans.
-    // Built locally (instead of `damaged::hazards::ScopeMaxEnd`) for `!partial-damage` builds.
-    let mut touched_scope = false;
-    let max_end: Option<rune_core::SmallVec<u32, 64>> =
-        (dirty_spans.len() > 1 && scopes.len() > 8 && scopes.is_sorted_by_key(|&(b, _)| b))
-            .then(|| {
-                let (mut out, mut run) = (rune_core::SmallVec::with_capacity(scopes.len()), 0u32);
-                for &(_, e) in scopes { run = run.max(e); out.push(run); }
-                out
-            });
-    for (span, scan) in dirty_spans.iter_mut() {
-        let overlaps = span.start < len && span.end > 0 && match max_end.as_deref() {
-            Some(me) => { let p = scopes.partition_point(|&(b, _)| (b as usize) < span.end); p > 0 && (me[p - 1] as usize) >= span.start }
-            None => scopes.iter().any(|&(b, e)| (b as usize) < span.end && (e as usize) >= span.start),
-        };
-        if overlaps {
-            touched_scope = true;
-            *scan = SpanImageScan::Unknown;
-        }
-    }
-    let orig_len = dirty_spans.len();
-    let spans_sorted = orig_len > 8 && scopes.len() > 1
-        && dirty_spans.windows(2).all(|w| w[0].0.start <= w[1].0.start && w[0].0.end <= w[1].0.end);
-    let mut earliest_header: Option<usize> = None;
-    for &(b, e) in scopes {
-        let begin = b as usize;
-        if begin >= len {
-            continue;
-        }
-        let orig = &dirty_spans[..orig_len];
-        let hit = if spans_sorted {
-            let p = orig.partition_point(|(r, _)| r.end <= begin); p < orig.len() && orig[p].0.start <= begin
-        } else {
-            orig.iter().any(|(r, _)| r.start <= begin && begin < r.end)
-        };
-        if hit {
-            let end = (e as usize).saturating_add(1).min(len);
-            if end > begin {
-                dirty_spans.push((begin..end, SpanImageScan::Unknown));
-                earliest_header = Some(earliest_header.map_or(begin, |prev| prev.min(begin)));
-            }
-        }
-    }
-    let Some(earliest) = earliest_header else {
-        return if touched_scope { FlatDirtyEffect::InteriorTouched } else { FlatDirtyEffect::None };
-    };
-    dirty_spans.sort_unstable_by_key(|(r, _)| (r.start, r.end));
-    let mut write = 0usize;
-    for read in 0..dirty_spans.len() {
-        let (span, scan) = dirty_spans[read].clone();
-        if span.is_empty() {
-            continue;
-        }
-        if write > 0 && span.start <= dirty_spans[write - 1].0.end {
-            if span.end > dirty_spans[write - 1].0.end {
-                dirty_spans[write - 1].0.end = span.end;
-            }
-            dirty_spans[write - 1].1 = SpanImageScan::Unknown;
-        } else {
-            dirty_spans[write] = (span, scan);
-            write += 1;
-        }
-    }
-    dirty_spans.truncate(write);
-    FlatDirtyEffect::Expanded(earliest)
-}
-
-/// Updates `uploads`'s flattened instance cache and reconciles `dirty_spans`, compact-sync flags,
-/// `diff`, and `shadow_prev_len` for `write_instances`.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn sync_flattened_uploads(
-    uploads: &mut super::Uploads,
-    instances: &[Instance],
-    frame_fade_stops: [f32; 2],
-    was_flat: bool,
-    flatten_active: bool,
-    has_prev_compact: bool,
-    compact_synced: bool,
-    dirty_spans: &mut Vec<(Range<usize>, SpanImageScan)>,
-    needs_compact_sync: &mut bool,
-    compact_first_dirty: &mut usize,
-    diff: &mut super::DiffOutcome,
-    shadow_prev_len: &mut Option<usize>,
-) {
-    let fade_stops_changed = was_flat
-        && flatten_active
-        && uploads
-            .srgb
-            .is_none_or(|(_, _, prev)| prev != frame_fade_stops.map(f32::to_bits));
-    let prev_scopes = std::mem::take(&mut uploads.flat_layer_scopes);
-    if flatten_active {
-        flatten_layers_into(
-            instances,
-            frame_fade_stops,
-            &mut uploads.flat_layers,
-            &mut uploads.flat_layer_scopes,
-        );
-    } else {
-        uploads.flat_layers.clear();
-    }
-    uploads.flat_layers_active = flatten_active;
-    match reconcile_dirty_spans(
-        dirty_spans,
-        &uploads.flat_layer_scopes,
-        &prev_scopes,
-        was_flat && !fade_stops_changed,
-        flatten_active,
-        instances.len(),
-    ) {
-        FlatDirtyEffect::None => {}
-        FlatDirtyEffect::Full => {
-            *needs_compact_sync = !instances.is_empty() || has_prev_compact || !compact_synced;
-            *compact_first_dirty = 0;
-            diff.rebatch = true;
-            diff.invalidate_occlusion = true;
-            diff.first_changed = None;
-            diff.uploaded_spans = u64::from(!instances.is_empty());
-            diff.uploaded_instances = instances.len() as u64;
-            *shadow_prev_len = None;
-        }
-        FlatDirtyEffect::InteriorTouched => {
-            diff.rebatch = true;
-            diff.invalidate_occlusion = true;
-            *shadow_prev_len = None;
-        }
-        FlatDirtyEffect::Expanded(earliest) => {
-            *needs_compact_sync = true;
-            *compact_first_dirty = (*compact_first_dirty).min(earliest);
-            diff.rebatch = true;
-            diff.invalidate_occlusion = true;
-            diff.first_changed = diff.first_changed.map(|fc| fc.min(earliest));
-            diff.uploaded_spans = dirty_spans.len() as u64;
-            diff.uploaded_instances = dirty_spans.iter().map(|(r, _)| r.len() as u64).sum();
-            *shadow_prev_len = None;
-        }
-    }
 }
 
 #[cfg(test)]
