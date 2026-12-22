@@ -136,7 +136,11 @@ fn new_scroll_to_top_delegate(slot: Arc<WakeSlot>) -> Option<Retained<AnyObject>
 
 /// Hides a single iOS 26+ `UIScrollEdgeEffect` when non-null and supporting `setHidden:`.
 unsafe fn hide_edge_effect(effect: *mut AnyObject) {
-    if !effect.is_null() && unsafe { responds_to(effect, sel!(setHidden:)) } {
+    if effect.is_null() {
+        return;
+    }
+    // SAFETY: `effect` is non-null and the caller guarantees a live `UIScrollEdgeEffect` on UIKit's main thread.
+    if unsafe { responds_to(effect, sel!(setHidden:)) } {
         // SAFETY: `effect` is a live `UIScrollEdgeEffect` on UIKit's main thread.
         unsafe {
             let _: () = msg_send![effect, setHidden: YES];
@@ -561,7 +565,11 @@ mod tests {
     }
 
     unsafe fn assert_edge_effect_hidden(name: &str, effect: *mut AnyObject) {
-        if !effect.is_null() && unsafe { responds_to(effect, sel!(isHidden)) } {
+        if effect.is_null() {
+            return;
+        }
+        // SAFETY: `effect` is non-null and the caller guarantees a live `UIScrollEdgeEffect` on UIKit's main thread.
+        if unsafe { responds_to(effect, sel!(isHidden)) } {
             // SAFETY: `effect` is a live `UIScrollEdgeEffect` on UIKit's main thread.
             let hidden: BOOL = unsafe { msg_send![effect, isHidden] };
             assert!(
