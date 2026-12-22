@@ -84,6 +84,38 @@ fn replace_non_lbox_subs(
     }
 }
 
+/// Threshold on `old_kids.len() * new_subs.len()` above which long-field sub-node pruning
+/// indexes `built[1..]` into the pooled `FxHashSet<u64>` instead of scanning linearly.
+pub(super) const LONG_FIELD_HASH_THRESHOLD: usize = 64;
+
+pub(super) fn prune_stale_long_field_kids(
+    sent_prints: &mut FxHashMap<AkId, u64>,
+    sent_sub_children: &mut FxHashMap<u64, Vec<AkId>>,
+    live_slots: &mut FxHashSet<u64>,
+    remove_stack: &mut Vec<AkId>,
+    old_kids: Vec<AkId>,
+    built: &[(AkId, AkNode)],
+) {
+    let new_subs = built.get(1..).unwrap_or_default();
+    if old_kids.len().saturating_mul(new_subs.len()) > LONG_FIELD_HASH_THRESHOLD {
+        live_slots.clear();
+        live_slots.reserve(new_subs.len());
+        live_slots.extend(new_subs.iter().map(|(id, _)| id.0));
+        for old_k in old_kids {
+            if !live_slots.contains(&old_k.0) {
+                remove_sent_subtree(sent_prints, sent_sub_children, remove_stack, old_k);
+            }
+        }
+        live_slots.clear();
+    } else {
+        for old_k in old_kids {
+            if !new_subs.iter().any(|(id, _)| *id == old_k) {
+                remove_sent_subtree(sent_prints, sent_sub_children, remove_stack, old_k);
+            }
+        }
+    }
+}
+
 /// Extracts a `Send`able [`PreparedBatch`] for a turn that only scrolled or filled waiting
 /// paragraphs, without walking regular scrolling rows or locking [`rune_a11y::SharedA11yTree`].
 pub(super) fn prepare_scroll_batch(
@@ -100,6 +132,8 @@ pub(super) fn prepare_scroll_batch(
         mut sent_sub_children,
         mut sticky_geom,
         mut sub_prints,
+        mut live_slots,
+        mut remove_stack,
         shared,
         tree_pass,
     ) = {
@@ -113,10 +147,14 @@ pub(super) fn prepare_scroll_batch(
             std::mem::take(&mut tree.sent_sub_children),
             std::mem::take(&mut tree.sticky_geom),
             std::mem::take(&mut tree.sub_prints),
+            std::mem::take(&mut tree.build_scratch.live_slots),
+            std::mem::take(&mut tree.build_scratch.remove_stack),
             tree.shared.clone(),
             tree.pass,
         )
     };
+    let prev_live_cap = live_slots.capacity();
+    let prev_remove_cap = remove_stack.capacity();
     let rels = Relations::precomputed(&scroll_rels);
     let mut batch_scrollers = Vec::new();
     let mut batch_sticky = Vec::new();
@@ -296,11 +334,14 @@ pub(super) fn prepare_scroll_batch(
                     sent_sub_children.insert(bid.0, new_kids)
                 };
                 if let Some(old_kids) = prev {
-                    for old_k in old_kids {
-                        if !built.iter().skip(1).any(|(id, _)| *id == old_k) {
-                            remove_sent_subtree(&mut sent_prints, &mut sent_sub_children, old_k);
-                        }
-                    }
+                    prune_stale_long_field_kids(
+                        &mut sent_prints,
+                        &mut sent_sub_children,
+                        &mut live_slots,
+                        &mut remove_stack,
+                        old_kids,
+                        &built,
+                    );
                 }
             }
             for (id, _) in &built {
@@ -333,6 +374,10 @@ pub(super) fn prepare_scroll_batch(
             tree.sent_slot_meta.remove(&st.id.0);
         }
         tree.sub_prints = sub_prints;
+        let scratch_grew = live_slots.capacity() > prev_live_cap
+            || remove_stack.capacity() > prev_remove_cap;
+        tree.build_scratch.live_slots = live_slots;
+        tree.build_scratch.remove_stack = remove_stack;
         #[cfg(any(test, feature = "test-helpers"))]
         {
             tree.last_scroll_built_key_index = built_key_index;
@@ -340,6 +385,9 @@ pub(super) fn prepare_scroll_batch(
         tree.cache.note_scrolled();
         tree.stamp = Some(stamp);
         tree.revision = revision;
+        if scratch_grew {
+            tree.sync_gauge();
+        }
     }
     let (focus, drawn_gen) = {
         let view = host.view();

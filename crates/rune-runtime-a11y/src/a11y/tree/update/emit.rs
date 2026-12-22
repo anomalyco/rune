@@ -250,6 +250,7 @@ pub(super) fn build_delta_batch(
     kept_boxes: &[AkId],
     sub_stack: &mut Vec<u64>,
     live_slots: &mut FxHashSet<u64>,
+    remove_stack: &mut Vec<AkId>,
     pass: u32,
     heap_bytes: Option<Arc<AtomicUsize>>,
     deferred_reconcile: Option<Arc<DeferredReconcile>>,
@@ -258,20 +259,22 @@ pub(super) fn build_delta_batch(
     let prev_sent_len = m.sent_prints.len();
     let mut prev_top_count = m.top_count;
     let mut kept_top = 0usize;
-    for s in found.slots {
-        if m.sent_top_ids.contains(&s.id.0) {
-            kept_top += 1;
-            if let Some(sig) = s.live_sig {
-                m.live_sigs.insert(s.id.0, sig);
-            } else {
-                m.live_sigs.remove(&s.id.0);
+    if !m.sent_top_ids.is_empty() {
+        for s in found.slots {
+            if m.sent_top_ids.contains(&s.id.0) {
+                kept_top += 1;
+                if let Some(sig) = s.live_sig {
+                    m.live_sigs.insert(s.id.0, sig);
+                } else {
+                    m.live_sigs.remove(&s.id.0);
+                }
             }
         }
-    }
-    if !root_changed {
-        for top_id in [ANNOUNCER, TOOLTIP] {
-            if m.sent_top_ids.contains(&top_id.0) {
-                kept_top += 1;
+        if !root_changed {
+            for top_id in [ANNOUNCER, TOOLTIP] {
+                if m.sent_top_ids.contains(&top_id.0) {
+                    kept_top += 1;
+                }
             }
         }
     }
@@ -429,7 +432,7 @@ pub(super) fn build_delta_batch(
                 m.sticky_geom.remove(&ps.id.0);
                 m.sent_slot_meta.remove(&ps.id.0);
                 m.sent_text_hashes.remove(&ps.id.0);
-                remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, ps.id);
+                remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, remove_stack, ps.id);
                 removed_top_ids.push(ps.id);
                 remaining -= 1;
                 if remaining == 0 {
@@ -453,7 +456,7 @@ pub(super) fn build_delta_batch(
                     m.sticky_geom.remove(&id);
                     m.sent_slot_meta.remove(&id);
                     m.sent_text_hashes.remove(&id);
-                    remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, AkId(id));
+                    remove_sent_subtree(&mut m.sent_prints, &mut m.sent_sub_children, remove_stack, AkId(id));
                     removed_top_ids.push(AkId(id));
                 }
             }
