@@ -275,7 +275,7 @@ fn randomized_differential_parity_matches_nested_scan() {
         let node_count = (next_u64(&mut rng) % 48) as usize;
         let synced = case % 3 == 0 && node_count > 0;
         let mut exiting_ids = Vec::new();
-        let mut present_slots = Vec::new();
+        let mut present_slots: Vec<usize> = Vec::new();
         let mut paths: Vec<String> = Vec::with_capacity(node_count);
 
         for i in 0..node_count {
@@ -312,7 +312,7 @@ fn randomized_differential_parity_matches_nested_scan() {
             0 => 0, 1 => 1, 2 => 2, 3 => 16, 4 => 17, 5 => 33,
             _ => (next_u64(&mut rng) % 50) as usize,
         };
-        let mut flights = Vec::with_capacity(flight_count);
+        let mut flights: Vec<TextFlight> = Vec::with_capacity(flight_count);
         for _ in 0..flight_count {
             let sel = match next_u64(&mut rng) % 5 {
                 0 if !flights.is_empty() => flights[(next_u64(&mut rng) as usize) % flights.len()].target_key.clone(),
