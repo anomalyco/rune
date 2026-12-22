@@ -511,3 +511,136 @@ fn virtualized_long_text_page_navigation_crosses_undrawn_gap_without_stalling() 
         assert_eq!((moved, (s, e)), (want_moved, want_range), "count={count}");
     }
 }
+
+fn scalar_checkpoints(s: &str) -> (Vec<(usize, usize, usize, usize)>, usize) {
+    let mut marks = vec![(0, 0, 0, 0)];
+    let mut usv = 0usize;
+    let mut utf16 = 0usize;
+    let mut newlines = 0usize;
+    let mut next_at = super::CHECKPOINT_STRIDE;
+    for (k, ch) in s.char_indices() {
+        if k >= next_at {
+            marks.push((k, utf16, usv, newlines));
+            next_at = k + super::CHECKPOINT_STRIDE;
+        }
+        usv += 1;
+        utf16 += ch.len_utf16();
+        if ch == '\n' {
+            newlines += 1;
+        }
+    }
+    (marks, usv)
+}
+
+#[test]
+fn checkpoints_match_scalar_reference_for_ascii_unicode_and_straddling_chars() {
+    use super::{CHECKPOINT_STRIDE, count_newlines_between, with_checkpoints_total};
+
+    // Exactly at the stride threshold stays unindexed (single origin mark, `None` total).
+    let at_stride = "a".repeat(CHECKPOINT_STRIDE);
+    with_checkpoints_total(&at_stride, 0x10_0001, |marks, total| {
+        assert_eq!(marks.len(), 1);
+        assert_eq!((marks[0].byte, marks[0].utf16, marks[0].usv, marks[0].newlines), (0, 0, 0, 0));
+        assert_eq!(total, None);
+    });
+
+    let mut cases: Vec<(&str, String)> = vec![
+        ("ascii_stride_plus_1", "a".repeat(CHECKPOINT_STRIDE + 1)),
+        ("ascii_exact_2x", "a".repeat(2 * CHECKPOINT_STRIDE)),
+        ("ascii_newlines_multi_chunk", ("a".repeat(63) + "\n").repeat(3_100)),
+        ("ascii_nl_around_boundary", {
+            let mut s = "x".repeat(CHECKPOINT_STRIDE - 1);
+            s.push_str("\n\n\n");
+            s.push_str(&"y".repeat(CHECKPOINT_STRIDE + 17));
+            s
+        }),
+        ("mixed_ascii_unicode_ascii", {
+            let mut s = ("p".repeat(127) + "\n").repeat(512);
+            s.push_str(&"café 中 😀\n".repeat(6_000));
+            s.push_str(&"q".repeat(CHECKPOINT_STRIDE + 25));
+            s
+        }),
+    ];
+
+    // 2-byte ('é'), 3-byte ('中'), and 4-byte surrogate-pair ('😀', 2 UTF-16 code units)
+    // characters straddling 64 KiB at every possible lead-byte offset, both at EOF and
+    // followed by a second boundary straddle.
+    for (label, ch) in [("2b", 'é'), ("3b", '中'), ("4b_surrogate", '😀')] {
+        let len = ch.len_utf8();
+        for lead in (CHECKPOINT_STRIDE - len + 1)..CHECKPOINT_STRIDE {
+            let mut at_eof = "a".repeat(lead);
+            at_eof.push(ch);
+            cases.push((label, at_eof));
+
+            let mut two_straddles = "a".repeat(lead);
+            two_straddles.push(ch);
+            two_straddles.push('\n');
+            two_straddles.push_str(&"b".repeat(CHECKPOINT_STRIDE - 2));
+            two_straddles.push(ch);
+            two_straddles.push_str("tail\n");
+            cases.push((label, two_straddles));
+        }
+    }
+
+    for (idx, (label, s)) in cases.iter().enumerate() {
+        let key = 0x10_1000 + idx as u64;
+        let (want_marks, want_usv) = scalar_checkpoints(s);
+        let (got_marks, got_total) = with_checkpoints_total(s, key, |marks, total| {
+            let vec: Vec<_> =
+                marks.iter().map(|m| (m.byte, m.utf16, m.usv, m.newlines)).collect();
+            (vec, total)
+        });
+        assert_eq!(got_marks, want_marks, "case {idx} ({label}), len={}", s.len());
+        assert_eq!(got_total, Some(want_usv), "case {idx} ({label}), total usv");
+
+        let text = Text(s);
+        let total_nl = s.bytes().filter(|&b| b == b'\n').count();
+        with_checkpoints_total(s, key, |marks, _| {
+            assert_eq!(count_newlines_between(s, 0, s.len(), marks), total_nl);
+        });
+        for probe in [CHECKPOINT_STRIDE - 1, CHECKPOINT_STRIDE, CHECKPOINT_STRIDE + 4, s.len()] {
+            let b = text.clamp(probe);
+            let u16_off = text.utf16_with(b, key);
+            let usv_off = text.usv_with(b, key);
+            assert_eq!(text.from_utf16_with(u16_off, key), b, "case {idx} ({label}) probe={probe}");
+            assert_eq!(text.checked_from_usv_with(usv_off, key), Some(b));
+        }
+        assert_eq!(text.checked_from_usv_with(want_usv + 1, key), None);
+    }
+
+    rune_core::rest_hooks::run_thread_rest_hooks();
+}
+
+#[test]
+fn checkpoints_rest_hook_clears_slots_and_skips_active_borrow() {
+    use super::{CHECKPOINT_SLOTS, CHECKPOINT_STRIDE, CHECKPOINTS, with_checkpoints_total};
+
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    let occupied = || CHECKPOINTS.with(|c| c.borrow().slots.iter().flatten().count());
+    assert_eq!(occupied(), 0);
+
+    let payload = "a".repeat(CHECKPOINT_STRIDE + 16);
+    for i in 0..CHECKPOINT_SLOTS {
+        with_checkpoints_total(&payload, 0x20_0001 + i as u64, |marks, _| {
+            assert_eq!(marks.len(), 2);
+        });
+    }
+    assert_eq!(occupied(), CHECKPOINT_SLOTS);
+
+    // An overlapping mutable borrow must skip cleanly instead of panicking.
+    CHECKPOINTS.with(|cell| {
+        let _guard = cell.borrow_mut();
+        rune_core::rest_hooks::run_thread_rest_hooks();
+    });
+    assert_eq!(occupied(), CHECKPOINT_SLOTS);
+
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    assert_eq!(occupied(), 0);
+    assert_eq!(CHECKPOINTS.with(|c| c.borrow().next), 0);
+
+    // The one-shot registration survives rest reset and clears subsequent inserts.
+    with_checkpoints_total(&payload, 0x20_0099, |marks, _| assert_eq!(marks.len(), 2));
+    assert_eq!(occupied(), 1);
+    rune_core::rest_hooks::run_thread_rest_hooks();
+    assert_eq!(occupied(), 0);
+}

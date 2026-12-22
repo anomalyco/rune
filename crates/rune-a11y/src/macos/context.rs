@@ -125,11 +125,26 @@ impl Context {
     }
 
     pub(crate) fn remove_platform_node(&self, id: NodeId) -> Option<Retained<PlatformNode>> {
-        self.platform_nodes.borrow_mut().remove(&id)
+        const SHRINK_MIN_CAP: usize = 64;
+        let mut platform_nodes = self.platform_nodes.borrow_mut();
+        let removed = platform_nodes.remove(&id);
+        if removed.is_some() {
+            let target = platform_nodes.len().saturating_mul(2).max(SHRINK_MIN_CAP);
+            if platform_nodes.capacity() > rune_core::hash_usable_cap(target) {
+                platform_nodes.shrink_to(target);
+            }
+        }
+        drop(platform_nodes);
+        removed
     }
 
     pub(crate) fn do_action(&self, request: ActionRequest) {
         self.action_handler.do_action(request);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn platform_nodes_capacity(&self) -> usize {
+        self.platform_nodes.borrow().capacity()
     }
 }
 
