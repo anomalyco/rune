@@ -1,5 +1,7 @@
 //! W3C UI Events DOM `KeyboardEvent.{code, key, location}` mapping into `rune-window` keyboard types.
 
+use core::cmp::Ordering;
+
 use web_sys::KeyboardEvent;
 
 use crate::event::ElementState;
@@ -10,21 +12,124 @@ use crate::keyboard::{
 /// Maps a DOM `KeyboardEvent.code` string to a [`PhysicalKey`].
 pub(crate) fn physical_key(code: &str) -> PhysicalKey {
     let bytes = code.as_bytes();
+    if let Some(key) = fast_physical_key(bytes) {
+        return PhysicalKey::Code(key);
+    }
     if bytes.len() < MIN_CODE_LEN || bytes.len() > MAX_CODE_LEN {
         return PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
     }
-    let (mut lo, mut hi) = (0usize, CODE_COUNT);
+    let (mut lo, mut hi) = (0usize, CODE_BLOCK_COUNT);
     while lo < hi {
         let mid = usize::midpoint(lo, hi);
-        let start = usize::from(CODE_OFFSETS[mid]);
-        let end = usize::from(CODE_OFFSETS[mid + 1]);
-        match CODE_POOL[start..end].cmp(bytes) {
-            core::cmp::Ordering::Less => lo = mid + 1,
-            core::cmp::Ordering::Greater => hi = mid,
-            core::cmp::Ordering::Equal => return PhysicalKey::Code(CODE_KEYS[mid]),
+        match block_first_code(mid).cmp(bytes) {
+            Ordering::Less => lo = mid + 1,
+            Ordering::Greater => hi = mid,
+            Ordering::Equal => return PhysicalKey::Code(CODE_KEYS[mid * CODE_BLOCK_SIZE]),
+        }
+    }
+    if lo == 0 {
+        return PhysicalKey::Unidentified(NativeKeyCode::Unidentified);
+    }
+    let block = lo - 1;
+    let start_idx = block * CODE_BLOCK_SIZE;
+    let end_idx = (start_idx + CODE_BLOCK_SIZE).min(CODE_COUNT);
+    let mut pos = usize::from(CODE_BLOCK_OFFS[block]);
+    let mut buf = [0u8; MAX_CODE_LEN];
+    let (_, first_len, first_start) = decode_suffix_span(start_idx, pos);
+    let first_end = first_start + first_len;
+    buf[..first_len].copy_from_slice(&CODE_SUFFIXES[first_start..first_end]);
+    pos = first_end;
+    for idx in start_idx + 1..end_idx {
+        let (shared, suffix_len, suffix_start) = decode_suffix_span(idx, pos);
+        let suffix_end = suffix_start + suffix_len;
+        let len = shared + suffix_len;
+        buf[shared..len].copy_from_slice(&CODE_SUFFIXES[suffix_start..suffix_end]);
+        pos = suffix_end;
+        match buf[..len].cmp(bytes) {
+            Ordering::Less => {}
+            Ordering::Greater => break,
+            Ordering::Equal => return PhysicalKey::Code(CODE_KEYS[idx]),
         }
     }
     PhysicalKey::Unidentified(NativeKeyCode::Unidentified)
+}
+
+#[inline]
+fn decode_suffix_span(idx: usize, pos: usize) -> (usize, usize, usize) {
+    let hdr = usize::from(CODE_HEADERS[idx]);
+    let shared = hdr >> 4;
+    let low = hdr & CODE_SUFFIX_ESCAPE;
+    if low == CODE_SUFFIX_ESCAPE {
+        (shared, usize::from(CODE_SUFFIXES[pos]), pos + 1)
+    } else {
+        (shared, low + 1, pos)
+    }
+}
+
+#[inline]
+fn block_first_code(block: usize) -> &'static [u8] {
+    let (_, len, start) =
+        decode_suffix_span(block * CODE_BLOCK_SIZE, usize::from(CODE_BLOCK_OFFS[block]));
+    &CODE_SUFFIXES[start..start + len]
+}
+
+/// Fast path for regular `Key[A-Z]`, `Digit[0-9]`, `Numpad[0-9]`, `Lang[1-5]`, and `F[1-35]` codes.
+#[rustfmt::skip]
+fn fast_physical_key(bytes: &[u8]) -> Option<KeyCode> {
+    Some(match bytes {
+        [b'K', b'e', b'y', c] => match *c {
+            b'A' => KeyCode::KeyA, b'B' => KeyCode::KeyB, b'C' => KeyCode::KeyC,
+            b'D' => KeyCode::KeyD, b'E' => KeyCode::KeyE, b'F' => KeyCode::KeyF,
+            b'G' => KeyCode::KeyG, b'H' => KeyCode::KeyH, b'I' => KeyCode::KeyI,
+            b'J' => KeyCode::KeyJ, b'K' => KeyCode::KeyK, b'L' => KeyCode::KeyL,
+            b'M' => KeyCode::KeyM, b'N' => KeyCode::KeyN, b'O' => KeyCode::KeyO,
+            b'P' => KeyCode::KeyP, b'Q' => KeyCode::KeyQ, b'R' => KeyCode::KeyR,
+            b'S' => KeyCode::KeyS, b'T' => KeyCode::KeyT, b'U' => KeyCode::KeyU,
+            b'V' => KeyCode::KeyV, b'W' => KeyCode::KeyW, b'X' => KeyCode::KeyX,
+            b'Y' => KeyCode::KeyY, b'Z' => KeyCode::KeyZ,
+            _ => return None,
+        },
+        [b'D', b'i', b'g', b'i', b't', d] => match *d {
+            b'0' => KeyCode::Digit0, b'1' => KeyCode::Digit1, b'2' => KeyCode::Digit2,
+            b'3' => KeyCode::Digit3, b'4' => KeyCode::Digit4, b'5' => KeyCode::Digit5,
+            b'6' => KeyCode::Digit6, b'7' => KeyCode::Digit7, b'8' => KeyCode::Digit8,
+            b'9' => KeyCode::Digit9,
+            _ => return None,
+        },
+        [b'N', b'u', b'm', b'p', b'a', b'd', d] => match *d {
+            b'0' => KeyCode::Numpad0, b'1' => KeyCode::Numpad1, b'2' => KeyCode::Numpad2,
+            b'3' => KeyCode::Numpad3, b'4' => KeyCode::Numpad4, b'5' => KeyCode::Numpad5,
+            b'6' => KeyCode::Numpad6, b'7' => KeyCode::Numpad7, b'8' => KeyCode::Numpad8,
+            b'9' => KeyCode::Numpad9,
+            _ => return None,
+        },
+        [b'L', b'a', b'n', b'g', d] => match *d {
+            b'1' => KeyCode::Lang1, b'2' => KeyCode::Lang2, b'3' => KeyCode::Lang3,
+            b'4' => KeyCode::Lang4, b'5' => KeyCode::Lang5,
+            _ => return None,
+        },
+        [b'F', d] if *d >= b'1' && *d <= b'9' => f_key(*d - b'0')?,
+        [b'F', t, d] if *t >= b'1' && *t <= b'3' && *d >= b'0' && *d <= b'9' => {
+            f_key((*t - b'0') * 10 + (*d - b'0'))?
+        }
+        _ => return None,
+    })
+}
+
+#[rustfmt::skip]
+fn f_key(n: u8) -> Option<KeyCode> {
+    Some(match n {
+        1 => KeyCode::F1, 2 => KeyCode::F2, 3 => KeyCode::F3, 4 => KeyCode::F4, 5 => KeyCode::F5,
+        6 => KeyCode::F6, 7 => KeyCode::F7, 8 => KeyCode::F8, 9 => KeyCode::F9, 10 => KeyCode::F10,
+        11 => KeyCode::F11, 12 => KeyCode::F12, 13 => KeyCode::F13, 14 => KeyCode::F14,
+        15 => KeyCode::F15, 16 => KeyCode::F16, 17 => KeyCode::F17, 18 => KeyCode::F18,
+        19 => KeyCode::F19, 20 => KeyCode::F20, 21 => KeyCode::F21, 22 => KeyCode::F22,
+        23 => KeyCode::F23, 24 => KeyCode::F24, 25 => KeyCode::F25, 26 => KeyCode::F26,
+        27 => KeyCode::F27, 28 => KeyCode::F28, 29 => KeyCode::F29, 30 => KeyCode::F30,
+        31 => KeyCode::F31, 32 => KeyCode::F32, 33 => KeyCode::F33, 34 => KeyCode::F34,
+        35 => KeyCode::F35,
+        _ => return None,
+    })
 }
 
 /// Maps a DOM `KeyboardEvent.key` string to a logical [`Key`].
@@ -81,10 +186,14 @@ pub(crate) fn build_key_event(event: &KeyboardEvent, state: ElementState) -> Key
     }
 }
 
-const CODE_COUNT: usize = 201;
+const CODE_COUNT: usize = 115;
+const CODE_BLOCK_SIZE: usize = 8;
+const CODE_BLOCK_COUNT: usize = CODE_COUNT.div_ceil(CODE_BLOCK_SIZE);
+const CODE_SUFFIX_ESCAPE: usize = 0x0F;
 
-/// DOM `KeyboardEvent.code` entries (including legacy aliases) sorted by ascending ASCII bytes.
-/// Compile-time source only; packed into `CODE_*` statics with zero runtime relocations.
+/// Remaining DOM `KeyboardEvent.code` entries (including legacy aliases) outside
+/// `fast_physical_key`, sorted by ascending ASCII bytes. Compile-time source only; packed into
+/// front-coded `CODE_*` statics with zero runtime relocations.
 #[rustfmt::skip]
 const RAW_CODES: [(&str, KeyCode); CODE_COUNT] = [
     ("Abort", KeyCode::Abort), ("Again", KeyCode::Again), ("AltLeft", KeyCode::AltLeft),
@@ -100,52 +209,27 @@ const RAW_CODES: [(&str, KeyCode); CODE_COUNT] = [
     ("BrowserSearch", KeyCode::BrowserSearch), ("BrowserStop", KeyCode::BrowserStop),
     ("CapsLock", KeyCode::CapsLock), ("Comma", KeyCode::Comma),
     ("ContextMenu", KeyCode::ContextMenu), ("ControlLeft", KeyCode::ControlLeft),
-    ("ControlRight", KeyCode::ControlRight), ("Convert", KeyCode::Convert), ("Copy", KeyCode::Copy),
-    ("Cut", KeyCode::Cut), ("Delete", KeyCode::Delete), ("Digit0", KeyCode::Digit0),
-    ("Digit1", KeyCode::Digit1), ("Digit2", KeyCode::Digit2), ("Digit3", KeyCode::Digit3),
-    ("Digit4", KeyCode::Digit4), ("Digit5", KeyCode::Digit5), ("Digit6", KeyCode::Digit6),
-    ("Digit7", KeyCode::Digit7), ("Digit8", KeyCode::Digit8), ("Digit9", KeyCode::Digit9),
+    ("ControlRight", KeyCode::ControlRight), ("Convert", KeyCode::Convert),
+    ("Copy", KeyCode::Copy), ("Cut", KeyCode::Cut), ("Delete", KeyCode::Delete),
     ("Eject", KeyCode::Eject), ("End", KeyCode::End), ("Enter", KeyCode::Enter),
-    ("Equal", KeyCode::Equal), ("Escape", KeyCode::Escape), ("F1", KeyCode::F1),
-    ("F10", KeyCode::F10), ("F11", KeyCode::F11), ("F12", KeyCode::F12), ("F13", KeyCode::F13),
-    ("F14", KeyCode::F14), ("F15", KeyCode::F15), ("F16", KeyCode::F16), ("F17", KeyCode::F17),
-    ("F18", KeyCode::F18), ("F19", KeyCode::F19), ("F2", KeyCode::F2), ("F20", KeyCode::F20),
-    ("F21", KeyCode::F21), ("F22", KeyCode::F22), ("F23", KeyCode::F23), ("F24", KeyCode::F24),
-    ("F25", KeyCode::F25), ("F26", KeyCode::F26), ("F27", KeyCode::F27), ("F28", KeyCode::F28),
-    ("F29", KeyCode::F29), ("F3", KeyCode::F3), ("F30", KeyCode::F30), ("F31", KeyCode::F31),
-    ("F32", KeyCode::F32), ("F33", KeyCode::F33), ("F34", KeyCode::F34), ("F35", KeyCode::F35),
-    ("F4", KeyCode::F4), ("F5", KeyCode::F5), ("F6", KeyCode::F6), ("F7", KeyCode::F7),
-    ("F8", KeyCode::F8), ("F9", KeyCode::F9), ("Find", KeyCode::Find), ("Fn", KeyCode::Fn),
-    ("FnLock", KeyCode::FnLock), ("Help", KeyCode::Help), ("Hiragana", KeyCode::Hiragana),
-    ("Home", KeyCode::Home), ("Hyper", KeyCode::Hyper), ("Insert", KeyCode::Insert),
-    ("IntlBackslash", KeyCode::IntlBackslash), ("IntlRo", KeyCode::IntlRo),
-    ("IntlYen", KeyCode::IntlYen), ("KanaMode", KeyCode::KanaMode), ("Katakana", KeyCode::Katakana),
-    ("KeyA", KeyCode::KeyA), ("KeyB", KeyCode::KeyB), ("KeyC", KeyCode::KeyC),
-    ("KeyD", KeyCode::KeyD), ("KeyE", KeyCode::KeyE), ("KeyF", KeyCode::KeyF),
-    ("KeyG", KeyCode::KeyG), ("KeyH", KeyCode::KeyH), ("KeyI", KeyCode::KeyI),
-    ("KeyJ", KeyCode::KeyJ), ("KeyK", KeyCode::KeyK), ("KeyL", KeyCode::KeyL),
-    ("KeyM", KeyCode::KeyM), ("KeyN", KeyCode::KeyN), ("KeyO", KeyCode::KeyO),
-    ("KeyP", KeyCode::KeyP), ("KeyQ", KeyCode::KeyQ), ("KeyR", KeyCode::KeyR),
-    ("KeyS", KeyCode::KeyS), ("KeyT", KeyCode::KeyT), ("KeyU", KeyCode::KeyU),
-    ("KeyV", KeyCode::KeyV), ("KeyW", KeyCode::KeyW), ("KeyX", KeyCode::KeyX),
-    ("KeyY", KeyCode::KeyY), ("KeyZ", KeyCode::KeyZ), ("Lang1", KeyCode::Lang1),
-    ("Lang2", KeyCode::Lang2), ("Lang3", KeyCode::Lang3), ("Lang4", KeyCode::Lang4),
-    ("Lang5", KeyCode::Lang5), ("LaunchApp1", KeyCode::LaunchApp1),
+    ("Equal", KeyCode::Equal), ("Escape", KeyCode::Escape), ("Find", KeyCode::Find),
+    ("Fn", KeyCode::Fn), ("FnLock", KeyCode::FnLock), ("Help", KeyCode::Help),
+    ("Hiragana", KeyCode::Hiragana), ("Home", KeyCode::Home), ("Hyper", KeyCode::Hyper),
+    ("Insert", KeyCode::Insert), ("IntlBackslash", KeyCode::IntlBackslash),
+    ("IntlRo", KeyCode::IntlRo), ("IntlYen", KeyCode::IntlYen), ("KanaMode", KeyCode::KanaMode),
+    ("Katakana", KeyCode::Katakana), ("LaunchApp1", KeyCode::LaunchApp1),
     ("LaunchApp2", KeyCode::LaunchApp2), ("LaunchMail", KeyCode::LaunchMail),
     ("MediaPlayPause", KeyCode::MediaPlayPause), ("MediaSelect", KeyCode::MediaSelect),
     ("MediaStop", KeyCode::MediaStop), ("MediaTrackNext", KeyCode::MediaTrackNext),
     ("MediaTrackPrevious", KeyCode::MediaTrackPrevious), ("Meta", KeyCode::Meta),
-    ("MetaLeft", KeyCode::SuperLeft), ("MetaRight", KeyCode::SuperRight), ("Minus", KeyCode::Minus),
-    ("NonConvert", KeyCode::NonConvert), ("NumLock", KeyCode::NumLock),
-    ("Numpad0", KeyCode::Numpad0), ("Numpad1", KeyCode::Numpad1), ("Numpad2", KeyCode::Numpad2),
-    ("Numpad3", KeyCode::Numpad3), ("Numpad4", KeyCode::Numpad4), ("Numpad5", KeyCode::Numpad5),
-    ("Numpad6", KeyCode::Numpad6), ("Numpad7", KeyCode::Numpad7), ("Numpad8", KeyCode::Numpad8),
-    ("Numpad9", KeyCode::Numpad9), ("NumpadAdd", KeyCode::NumpadAdd),
-    ("NumpadBackspace", KeyCode::NumpadBackspace), ("NumpadClear", KeyCode::NumpadClear),
-    ("NumpadClearEntry", KeyCode::NumpadClearEntry), ("NumpadComma", KeyCode::NumpadComma),
-    ("NumpadDecimal", KeyCode::NumpadDecimal), ("NumpadDivide", KeyCode::NumpadDivide),
-    ("NumpadEnter", KeyCode::NumpadEnter), ("NumpadEqual", KeyCode::NumpadEqual),
-    ("NumpadHash", KeyCode::NumpadHash), ("NumpadMemoryAdd", KeyCode::NumpadMemoryAdd),
+    ("MetaLeft", KeyCode::SuperLeft), ("MetaRight", KeyCode::SuperRight),
+    ("Minus", KeyCode::Minus), ("NonConvert", KeyCode::NonConvert), ("NumLock", KeyCode::NumLock),
+    ("NumpadAdd", KeyCode::NumpadAdd), ("NumpadBackspace", KeyCode::NumpadBackspace),
+    ("NumpadClear", KeyCode::NumpadClear), ("NumpadClearEntry", KeyCode::NumpadClearEntry),
+    ("NumpadComma", KeyCode::NumpadComma), ("NumpadDecimal", KeyCode::NumpadDecimal),
+    ("NumpadDivide", KeyCode::NumpadDivide), ("NumpadEnter", KeyCode::NumpadEnter),
+    ("NumpadEqual", KeyCode::NumpadEqual), ("NumpadHash", KeyCode::NumpadHash),
+    ("NumpadMemoryAdd", KeyCode::NumpadMemoryAdd),
     ("NumpadMemoryClear", KeyCode::NumpadMemoryClear),
     ("NumpadMemoryRecall", KeyCode::NumpadMemoryRecall),
     ("NumpadMemoryStore", KeyCode::NumpadMemoryStore),
@@ -166,15 +250,6 @@ const RAW_CODES: [(&str, KeyCode); CODE_COUNT] = [
     ("VolumeMute", KeyCode::AudioVolumeMute), ("VolumeUp", KeyCode::AudioVolumeUp),
     ("WakeUp", KeyCode::WakeUp),
 ];
-
-const fn total_code_len(items: &[(&str, KeyCode)]) -> usize {
-    let (mut sum, mut i) = (0, 0);
-    while i < items.len() {
-        sum += items[i].0.len();
-        i += 1;
-    }
-    sum
-}
 
 const fn code_len_bounds(items: &[(&str, KeyCode)]) -> (usize, usize) {
     assert!(!items.is_empty(), "web key code table must be non-empty");
@@ -203,25 +278,45 @@ const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
     a.len() < b.len()
 }
 
-const fn pack_code_pool<const B: usize>(items: &[(&str, KeyCode)]) -> [u8; B] {
-    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
-    while i < items.len() {
-        let (bytes, mut j) = (items[i].0.as_bytes(), 0);
-        while j < bytes.len() {
-            out[pos] = bytes[j];
-            pos += 1;
-            j += 1;
-        }
-        i += 1;
+const fn shared_prefix_len(a: &[u8], b: &[u8]) -> usize {
+    let mut shared = 0;
+    while shared < a.len() && shared < b.len() && a[shared] == b[shared] {
+        shared += 1;
     }
-    assert!(pos == B, "web key code pool length mismatch");
-    out
+    if shared > 15 {
+        shared = 15;
+    }
+    shared
 }
 
-const fn pack_code_offsets<const N: usize>(items: &[(&str, KeyCode)]) -> [u16; N] {
-    assert!(items.len() + 1 == N, "web key code offset count mismatch");
-    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
+const fn packed_suffix_len(items: &[(&str, KeyCode)]) -> usize {
+    let (mut sum, mut i) = (0, 0);
     while i < items.len() {
+        let shared = if i % CODE_BLOCK_SIZE == 0 {
+            0
+        } else {
+            shared_prefix_len(items[i - 1].0.as_bytes(), items[i].0.as_bytes())
+        };
+        let suffix_len = items[i].0.len() - shared;
+        if suffix_len >= 16 {
+            sum += 1;
+        }
+        sum += suffix_len;
+        i += 1;
+    }
+    sum
+}
+
+const fn pack_code_blocks<const N: usize, const M: usize, const B: usize>(
+    items: &[(&str, KeyCode)],
+) -> ([u16; M], [u8; N], [u8; B]) {
+    assert!(items.len() == N, "web key code count mismatch");
+    assert!(N.div_ceil(CODE_BLOCK_SIZE) == M, "web key code block count mismatch");
+    let mut block_offs = [0u16; M];
+    let mut headers = [0u8; N];
+    let mut suffixes = [0u8; B];
+    let (mut pos, mut i) = (0, 0);
+    while i < N {
         let cur = items[i].0.as_bytes();
         assert!(!cur.is_empty(), "web key code must be non-empty");
         let mut j = 0;
@@ -232,14 +327,37 @@ const fn pack_code_offsets<const N: usize>(items: &[(&str, KeyCode)]) -> [u16; N
         if i > 0 {
             assert!(bytes_lt(items[i - 1].0.as_bytes(), cur), "web key codes must be strictly sorted");
         }
-        assert!(pos <= u16::MAX as usize, "web key code pool exceeds u16::MAX");
-        out[i] = pos as u16;
-        pos += cur.len();
+        let shared = if i % CODE_BLOCK_SIZE == 0 {
+            assert!(pos <= u16::MAX as usize, "web key code block offset exceeds u16::MAX");
+            block_offs[i / CODE_BLOCK_SIZE] = pos as u16;
+            0
+        } else {
+            shared_prefix_len(items[i - 1].0.as_bytes(), cur)
+        };
+        let suffix_len = cur.len() - shared;
+        assert!(
+            suffix_len >= 1 && suffix_len <= u8::MAX as usize,
+            "web key code suffix length out of range",
+        );
+        let low = if suffix_len >= 16 {
+            suffixes[pos] = suffix_len as u8;
+            pos += 1;
+            CODE_SUFFIX_ESCAPE
+        } else {
+            suffix_len - 1
+        };
+        headers[i] = ((shared as u8) << 4) | (low as u8);
+        let mut k = shared;
+        while k < cur.len() {
+            suffixes[pos] = cur[k];
+            pos += 1;
+            k += 1;
+        }
         i += 1;
     }
-    assert!(pos <= u16::MAX as usize, "web key code pool exceeds u16::MAX");
-    out[i] = pos as u16;
-    out
+    assert!(pos == B, "web key code suffix pool length mismatch");
+    assert!(pos <= u16::MAX as usize, "web key code suffix pool exceeds u16::MAX");
+    (block_offs, headers, suffixes)
 }
 
 const fn pack_codes<const N: usize>(items: &[(&str, KeyCode)]) -> [KeyCode; N] {
@@ -254,7 +372,10 @@ const fn pack_codes<const N: usize>(items: &[(&str, KeyCode)]) -> [KeyCode; N] {
 
 const MIN_CODE_LEN: usize = code_len_bounds(&RAW_CODES).0;
 const MAX_CODE_LEN: usize = code_len_bounds(&RAW_CODES).1;
-const CODE_POOL_LEN: usize = total_code_len(&RAW_CODES);
-static CODE_POOL: [u8; CODE_POOL_LEN] = pack_code_pool(&RAW_CODES);
-static CODE_OFFSETS: [u16; CODE_COUNT + 1] = pack_code_offsets(&RAW_CODES);
+const CODE_SUFFIX_LEN: usize = packed_suffix_len(&RAW_CODES);
+const PACKED_CODES: ([u16; CODE_BLOCK_COUNT], [u8; CODE_COUNT], [u8; CODE_SUFFIX_LEN]) =
+    pack_code_blocks(&RAW_CODES);
+static CODE_BLOCK_OFFS: [u16; CODE_BLOCK_COUNT] = PACKED_CODES.0;
+static CODE_HEADERS: [u8; CODE_COUNT] = PACKED_CODES.1;
+static CODE_SUFFIXES: [u8; CODE_SUFFIX_LEN] = PACKED_CODES.2;
 static CODE_KEYS: [KeyCode; CODE_COUNT] = pack_codes(&RAW_CODES);
