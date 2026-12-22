@@ -48,6 +48,13 @@ impl LayoutStore {
     #[inline]
     pub fn begin_commit(&mut self) {
         self.clear_commit_dirty_slots();
+        debug_assert!(
+            self.staged_retire.is_empty(),
+            "begin_commit called with uncommitted staged_retire",
+        );
+        if !self.staged_retire.is_empty() {
+            self.commit_staged_retire();
+        }
         if self.dead_children > self.curr_children.len() / 2 {
             self.compact_children_arena();
         }
@@ -58,6 +65,7 @@ impl LayoutStore {
             self.born_commit.fill(0);
         }
         self.partial.clear();
+        self.full_undo.begin(self.meta.len(), self.adopted_parked);
         core::mem::swap(&mut self.prev_live_slots, &mut self.curr_live_slots);
         self.curr_live_slots.clear();
         self.child_scratch.clear();
@@ -274,6 +282,10 @@ impl LayoutStore {
         } else if was_parked || was_staged || was_exiting {
             if is_preexisting_partial {
                 self.record_partial_slot_undo(s);
+            } else if self.phase == CommitPhase::Flattening
+                && self.born_commit[idx] != self.commit_gen
+            {
+                self.full_undo.state_undo.push((s, prev_node_idx));
             }
             if was_parked {
                 self.parked_count -= 1;
@@ -749,30 +761,8 @@ impl LayoutStore {
 
 
     pub fn finish_flatten(&mut self) {
-        self.clear_commit_dirty_slots();
-        self.phase = CommitPhase::BetweenCommits;
-        if self.visited_existing == self.prev_live {
-            return;
-        }
-        for i in 0..self.prev_live_slots.len() {
-            let s = self.prev_live_slots[i];
-            let idx = s as usize;
-            if self.node_idx[idx] != UNMOUNTED {
-                continue;
-            }
-            let key = self.slot_keys[idx];
-            if key == 0 && self.zero_key_slot != Some(s) {
-                continue;
-            }
-            self.record_retired_slot(key, s);
-            self.key_remove(key);
-            self.clear_slot(s);
-            self.slot_keys[idx] = 0;
-            if key == 0 {
-                self.zero_key_slot = None;
-            }
-            self.free.push(s);
-        }
+        self.stage_unvisited_retire();
+        self.commit_staged_retire();
     }
 
     #[inline]

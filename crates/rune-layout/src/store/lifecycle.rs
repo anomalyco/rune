@@ -94,9 +94,11 @@ impl LayoutStore {
                 self.partial.reused_free_slots.push(s);
             }
             self.partial.born_slots.push(s);
+            self.partial.deferred_live_slots.push(s);
+        } else {
+            reserve_quarter_octave(&mut self.curr_live_slots, 1);
+            self.curr_live_slots.push(s);
         }
-        reserve_quarter_octave(&mut self.curr_live_slots, 1);
-        self.curr_live_slots.push(s);
         self.mutated_slots.push(s);
         self.key_insert(key, s);
         if key == 0 {
@@ -155,6 +157,9 @@ impl LayoutStore {
                 self.uniform_grids.remove(&(s as u64));
             }
         }
+        if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {
+            self.full_undo.state_undo.push((s, prev));
+        }
         self.invalidate_cull_column_slot(s);
         if prev == PARKED {
             self.parked_count -= 1;
@@ -190,9 +195,302 @@ impl LayoutStore {
             false,
             resident,
             None,
+            false,
             &mut |_, _| {},
             &mut |_: &[u32]| {},
             &mut on_move,
+            None,
         );
+    }
+
+    /// Unconditionally compacts all resident slots (mounted, `PARKED`, `PARKED_STAGED`, and
+    /// `EXITING`) into `0..resident_count()`, calling `remap_parked` when any parked slots are
+    /// resident and `on_remap(&remap_table, new_slot_len)` unconditionally whenever compaction
+    /// runs (even when `parked_count + staged_parked_count == 0`).
+    ///
+    /// `remap_table[old_slot]` holds the destination `u32` slot index or `u32::MAX` (`UNMOUNTED`)
+    /// for dead/free slots. When `remap_mounted_node_idx` is `true`, mounted slots have their
+    /// stored `node_idx` updated to `new_slot` while `PARKED`, `PARKED_STAGED`, and `EXITING`
+    /// sentinels remain unchanged.
+    #[inline]
+    #[doc(hidden)]
+    pub fn compact_with_remap_table<F: FnMut(&[u32], usize)>(
+        &mut self,
+        root: Option<&mut SlotId>,
+        remap_mounted_node_idx: bool,
+        remap_parked: impl FnOnce(&[u32]),
+        mut on_remap: F,
+    ) {
+        debug_assert_eq!(self.phase, CommitPhase::BetweenCommits);
+        if self.phase != CommitPhase::BetweenCommits {
+            return;
+        }
+        let resident = self.resident_count();
+        if resident == 0 && self.meta.is_empty() {
+            return;
+        }
+        let mut remap_parked = Some(remap_parked);
+        self.compact_slots_inner(
+            false,
+            resident,
+            root,
+            remap_mounted_node_idx,
+            &mut |_, _| {},
+            &mut |table: &[u32]| {
+                if let Some(f) = remap_parked.take() {
+                    f(table);
+                }
+            },
+            &mut |_, _| {},
+            Some(&mut on_remap),
+        );
+    }
+
+    /// Compacts slots when sparse (matching [`Self::compact_if_sparse_with_parked`]), invoking
+    /// `on_remap(&remap_table, new_slot_len)` unconditionally whenever compaction runs and
+    /// `remap_parked` when any parked slots are resident.
+    #[inline]
+    #[doc(hidden)]
+    pub fn compact_if_sparse_with_remap_table<F: FnMut(&[u32], usize)>(
+        &mut self,
+        root: Option<&mut SlotId>,
+        remap_mounted_node_idx: bool,
+        remap_parked: impl FnOnce(&[u32]),
+        mut on_remap: F,
+    ) {
+        debug_assert_eq!(self.phase, CommitPhase::BetweenCommits);
+        if self.phase != CommitPhase::BetweenCommits {
+            return;
+        }
+        let mut remap_parked = Some(remap_parked);
+        self.compact_with_root_and_parked_ext(
+            root,
+            remap_mounted_node_idx,
+            &mut |_, _| {},
+            &mut |table: &[u32]| {
+                if let Some(f) = remap_parked.take() {
+                    f(table);
+                }
+            },
+            Some(&mut on_remap),
+        );
+    }
+
+    /// Trims and optionally compacts slots (matching [`Self::trim_with_parked`]), invoking
+    /// `on_remap(&remap_table, new_slot_len)` unconditionally whenever compaction runs (or when
+    /// clearing a non-empty all-dead store to `0`) and `remap_parked` when any parked slots are
+    /// resident.
+    #[inline]
+    #[doc(hidden)]
+    pub fn trim_with_remap_table<F: FnMut(&[u32], usize)>(
+        &mut self,
+        idle_rest: bool,
+        root: Option<&mut SlotId>,
+        remap_mounted_node_idx: bool,
+        remap_parked: impl FnOnce(&[u32]),
+        mut on_remap: F,
+    ) {
+        let mut remap_parked = Some(remap_parked);
+        self.trim_with_parked_ext(
+            idle_rest,
+            root,
+            remap_mounted_node_idx,
+            &mut |_, _| {},
+            &mut |table: &[u32]| {
+                if let Some(f) = remap_parked.take() {
+                    f(table);
+                }
+            },
+            Some(&mut on_remap),
+        );
+    }
+
+    /// Collects unvisited `prev_live_slots` (still `UNMOUNTED` with a live owning key) into
+    /// `staged_retire` without freeing them yet, keeping `phase` in `Flattening` until either
+    /// [`Self::commit_staged_retire`] frees them or [`Self::abort_full_commit`] restores them.
+    #[doc(hidden)]
+    pub fn stage_unvisited_retire(&mut self) {
+        self.clear_commit_dirty_slots();
+        self.staged_retire.clear();
+        if self.visited_existing == self.prev_live {
+            return;
+        }
+        for i in 0..self.prev_live_slots.len() {
+            let s = self.prev_live_slots[i];
+            let idx = s as usize;
+            if self.node_idx.get(idx).copied() != Some(UNMOUNTED) {
+                continue;
+            }
+            let key = self.slot_keys[idx];
+            if key == 0 && self.zero_key_slot != Some(s) {
+                continue;
+            }
+            self.staged_retire.push(SlotId(s));
+        }
+    }
+
+    /// Frees every slot queued by [`Self::stage_unvisited_retire`] and returns `phase` to
+    /// `BetweenCommits`, matching [`Self::finish_flatten`].
+    #[doc(hidden)]
+    pub fn commit_staged_retire(&mut self) {
+        self.phase = CommitPhase::BetweenCommits;
+        self.full_undo.clear();
+        for i in 0..self.staged_retire.len() {
+            let s = self.staged_retire[i].0;
+            let idx = s as usize;
+            if self.node_idx.get(idx).copied() != Some(UNMOUNTED) {
+                continue;
+            }
+            let key = self.slot_keys[idx];
+            if key == 0 && self.zero_key_slot != Some(s) {
+                continue;
+            }
+            self.record_retired_slot(key, s);
+            self.key_remove(key);
+            self.clear_slot(s);
+            self.slot_keys[idx] = 0;
+            if key == 0 {
+                self.zero_key_slot = None;
+            }
+            self.free.push(s);
+        }
+        self.staged_retire.clear();
+    }
+
+    /// Aborts an in-flight full commit (before [`Self::commit_staged_retire`]): discards staged
+    /// retirements, restores detached-slot transitions (`PARKED`, `PARKED_STAGED`, `EXITING`),
+    /// frees slots newly allocated in this commit, truncates newly appended SoA tail slots back
+    /// to their pre-commit length, and restores surviving `prev_live_slots` with `node_idx[s] = s`.
+    #[doc(hidden)]
+    pub fn abort_full_commit(&mut self) {
+        debug_assert_eq!(self.phase, CommitPhase::Flattening);
+        if self.phase != CommitPhase::Flattening {
+            return;
+        }
+        self.clear_commit_dirty_slots();
+        self.staged_retire.clear();
+        let commit_gen = self.commit_gen;
+        let saved_meta_len = self.full_undo.saved_meta_len;
+        let saved_adopted_parked = self.full_undo.saved_adopted_parked;
+        for (s, prev_state) in self.full_undo.state_undo.drain(..).rev() {
+            let idx = s as usize;
+            if idx >= self.meta.len() {
+                continue;
+            }
+            let cur = self.node_idx[idx];
+            let key = self.slot_keys[idx];
+            if cur == UNMOUNTED && key == 0 && self.zero_key_slot != Some(s) {
+                continue;
+            }
+            // Clear `born_commit` before the `cur == prev_state` check so a resurrected detached
+            // slot that later returned to `prev_state` is not misclassified as newly born below.
+            if self.born_commit[idx] == commit_gen {
+                self.born_commit[idx] = 0;
+            }
+            if cur == prev_state {
+                continue;
+            }
+            if cur == PARKED {
+                self.parked_count -= 1;
+            } else if cur == PARKED_STAGED {
+                self.staged_parked_count -= 1;
+            } else if cur == EXITING {
+                self.exiting_count -= 1;
+            }
+            if prev_state == PARKED {
+                self.parked_count += 1;
+            } else if prev_state == PARKED_STAGED {
+                self.staged_parked_count += 1;
+            } else if prev_state == EXITING {
+                self.exiting_count += 1;
+            }
+            self.node_idx[idx] = prev_state;
+        }
+
+        let mut curr = core::mem::take(&mut self.curr_live_slots);
+        for s in curr.drain(..).rev() {
+            let idx = s as usize;
+            if idx >= self.meta.len() || self.born_commit[idx] != commit_gen {
+                continue;
+            }
+            let key = self.slot_keys[idx];
+            if key == 0 && self.zero_key_slot != Some(s) {
+                continue;
+            }
+            let cur = self.node_idx[idx];
+            if cur == PARKED {
+                self.parked_count -= 1;
+            } else if cur == PARKED_STAGED {
+                self.staged_parked_count -= 1;
+            } else if cur == EXITING {
+                self.exiting_count -= 1;
+            }
+            self.key_remove(key);
+            self.clear_slot(s);
+            self.node_idx[idx] = UNMOUNTED;
+            self.slot_keys[idx] = 0;
+            if key == 0 {
+                self.zero_key_slot = None;
+            }
+            if idx < saved_meta_len {
+                self.free.push(s);
+            }
+        }
+        if self.meta.len() > saved_meta_len {
+            self.meta.truncate(saved_meta_len);
+            self.styles.truncate(saved_meta_len);
+            self.caches.truncate(saved_meta_len);
+            self.boxes.truncate(saved_meta_len);
+            self.leaf_hashes.truncate(saved_meta_len);
+            self.cache_overflow.truncate(saved_meta_len);
+            self.born_commit.truncate(saved_meta_len);
+            self.node_idx.truncate(saved_meta_len);
+            self.slot_keys.truncate(saved_meta_len);
+            self.parents.truncate(saved_meta_len);
+            let prev = self.prev_boxes.get_mut();
+            if !prev.is_empty() {
+                let sorted_len = self.prev_boxes_sorted_len.get_mut();
+                let was_sorted = *sorted_len == prev.len();
+                prev.retain(|&(slot, _)| (slot as usize) < saved_meta_len);
+                *sorted_len = if was_sorted || prev.len() <= 1 { prev.len() } else { 0 };
+            }
+            let keep_words = saved_meta_len.div_ceil(64);
+            if self.box_written_slots.len() > keep_words {
+                self.box_written_slots.truncate(keep_words);
+            }
+            if let Some(last) = self.box_written_slots.get_mut(saved_meta_len >> 6) {
+                let rem = saved_meta_len & 63;
+                if rem != 0 {
+                    *last &= (1u64 << rem) - 1;
+                }
+            }
+            self.scratch.height_mono.truncate(saved_meta_len);
+            self.free.retain(|&s| (s as usize) < saved_meta_len);
+            self.committed_free_len = self.committed_free_len.min(self.free.len());
+            self.mutated_slots.retain(|&s| (s as usize) < saved_meta_len);
+        }
+
+        core::mem::swap(&mut self.prev_live_slots, &mut curr);
+        self.curr_live_slots = curr;
+        for &s in &self.curr_live_slots {
+            let idx = s as usize;
+            if idx >= self.meta.len()
+                || matches!(self.node_idx[idx], PARKED | PARKED_STAGED | EXITING)
+            {
+                continue;
+            }
+            let key = self.slot_keys[idx];
+            if key != 0 || self.zero_key_slot == Some(s) {
+                self.node_idx[idx] = s;
+            }
+        }
+        self.adopted_parked = saved_adopted_parked;
+        self.full_undo.clear();
+        self.clear_cull_column_caches();
+        self.child_scratch.clear();
+        self.prev_live = 0;
+        self.visited_existing = 0;
+        self.phase = CommitPhase::BetweenCommits;
+        self.debug_assert_soa_len();
     }
 }

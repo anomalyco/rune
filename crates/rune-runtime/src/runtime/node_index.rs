@@ -2,7 +2,7 @@
 //! table from the tree being placed, not the largest id ever issued: a virtual list can mint
 //! millions of ids with only a few dozen mounted. Old live ids sharing a slot go in `overflow`.
 use super::memo_reuse::ReusedSpan;
-use super::{HashMap, HashSet, Node, NodeId};
+use super::{HashMap, Node, NodeId};
 
 #[doc(hidden)]
 pub use crate::runtime::types::solve_meta::{
@@ -194,11 +194,12 @@ impl NodeIndex {
         self.solve.is_same_grid(id)
     }
 
-    /// Remaps stored slot indices simultaneously according to `(old_slot, new_slot)` pairs.
+    /// Remaps stored slot indices simultaneously using a dense lookup table
+    /// (`remap[old_slot] = new_slot`, with `u32::MAX` marking dead/removed slots).
     ///
-    /// Entries pointing at overwritten destination slots (present as a `new_slot` but not an
-    /// `old_slot`) are evicted, and `synced_len` is cleared when `remap` is non-empty.
-    #[doc(hidden)] pub fn remap_slots(&mut self, remap: &[(usize, usize)]) {
+    /// Entries mapping to `u32::MAX` or falling past `remap.len()` are evicted, and `synced_len`
+    /// is cleared when `remap` is non-empty. Performs zero heap allocations.
+    #[doc(hidden)] pub fn remap_slots_table(&mut self, remap: &[u32]) {
         if remap.is_empty() {
             return;
         }
@@ -206,38 +207,15 @@ impl NodeIndex {
         if self.len == 0 {
             return;
         }
-        let (src_map, dst_set) = if remap.len() > 16 {
-            let mut map: HashMap<usize, usize> = HashMap::default();
-            let mut dsts: HashSet<usize> = HashSet::default();
-            map.reserve(remap.len());
-            dsts.reserve(remap.len());
-            for &(old, new) in remap {
-                map.insert(old, new);
-                dsts.insert(new);
-            }
-            (Some(map), Some(dsts))
-        } else {
-            (None, None)
-        };
-        let lookup_src = |slot: usize| -> Option<usize> {
-            match &src_map {
-                Some(m) => m.get(&slot).copied(),
-                None => remap.iter().find_map(|&(o, n)| (o == slot).then_some(n)),
-            }
-        };
-        let is_dst = |slot: usize| -> bool {
-            match &dst_set {
-                Some(s) => s.contains(&slot),
-                None => remap.iter().any(|&(_, n)| n == slot),
-            }
-        };
         for entry in &mut self.slots {
             if entry.1 == usize::MAX {
                 continue;
             }
-            if let Some(new) = lookup_src(entry.1) {
-                entry.1 = new;
-            } else if is_dst(entry.1) {
+            if let Some(&new_s) = remap.get(entry.1)
+                && new_s != u32::MAX
+            {
+                entry.1 = new_s as usize;
+            } else {
                 *entry = (NodeId(0), usize::MAX);
                 self.len -= 1;
             }
@@ -245,14 +223,14 @@ impl NodeIndex {
         if !self.overflow.is_empty() {
             let mut removed = 0usize;
             self.overflow.retain(|_, idx| {
-                if let Some(new) = lookup_src(*idx) {
-                    *idx = new;
+                if let Some(&new_s) = remap.get(*idx)
+                    && new_s != u32::MAX
+                {
+                    *idx = new_s as usize;
                     true
-                } else if is_dst(*idx) {
+                } else {
                     removed += 1;
                     false
-                } else {
-                    true
                 }
             });
             self.len -= removed;
@@ -580,5 +558,32 @@ mod tests {
         ];
         assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_root, &spans, lookup));
         assert!(!idx.reuse_if_same_ids(&old_base, &mut diff_root, &[], lookup));
+    }
+
+    #[test]
+    fn remap_slots_table_updates_direct_and_overflow_and_evicts_dead() {
+        let mut idx = NodeIndex::default();
+        idx.rebuild(4);
+        // Ids 1, 5, 9 share bucket 1 (1 direct, 2 overflow); id 2 sits in bucket 2.
+        idx.insert(NodeId(1), 0);
+        idx.insert(NodeId(5), 1);
+        idx.insert(NodeId(9), 2);
+        idx.insert(NodeId(2), 5);
+        idx.mark_synced(4);
+        assert_eq!(idx.overflow.len(), 2);
+
+        // Empty table is a no-op and preserves `synced_len`.
+        idx.remap_slots_table(&[]);
+        assert!(idx.is_synced_len(4));
+        assert_eq!(idx.len(), 4);
+
+        // Swap 0 <-> 2, evict 1 via `u32::MAX`, and evict 5 via out-of-bounds.
+        idx.remap_slots_table(&[2, u32::MAX, 0]);
+        assert!(!idx.is_synced_len(4));
+        assert_eq!(idx.len(), 2);
+        assert_eq!(idx.get(&NodeId(1)), Some(&2));
+        assert_eq!(idx.get(&NodeId(5)), None);
+        assert_eq!(idx.get(&NodeId(9)), Some(&0));
+        assert_eq!(idx.get(&NodeId(2)), None);
     }
 }

@@ -12,7 +12,7 @@ use crate::cache::{CompactCache, NO_OVERFLOW, OverflowSnapshot};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
-use super::slot::{BoxLayout, SlotId, SlotMeta};
+use super::slot::{BoxLayout, SlotId, SlotMeta, reserve_quarter_octave};
 use super::tables::detailed_grid_info_bytes;
 use super::trim::shrink_vec;
 use super::uniform::UniformGridCache;
@@ -34,6 +34,42 @@ pub(super) struct PartialCacheUndo {
     pub(super) overflow: u32,
     pub(super) overflow_entry: Option<OverflowSnapshot>,
     pub(super) box_layout: BoxLayout,
+}
+
+/// Minimal rollback state for a full [`CommitPhase::Flattening`] pass aborted via
+/// [`LayoutStore::abort_full_commit`]. Allocates zero heap bytes when no detached slots change
+/// state.
+#[derive(Debug, Clone, Default)]
+pub(super) struct FullCommitUndo {
+    pub(super) saved_meta_len: usize,
+    pub(super) saved_adopted_parked: bool,
+    pub(super) state_undo: Vec<(u32, u32)>,
+}
+
+impl FullCommitUndo {
+    #[inline]
+    pub(super) fn begin(&mut self, meta_len: usize, adopted_parked: bool) {
+        self.saved_meta_len = meta_len;
+        self.saved_adopted_parked = adopted_parked;
+        self.state_undo.clear();
+    }
+
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        self.saved_meta_len = 0;
+        self.saved_adopted_parked = false;
+        self.state_undo.clear();
+    }
+
+    #[inline]
+    pub(super) fn trim(&mut self, idle_rest: bool) {
+        shrink_vec(&mut self.state_undo, idle_rest, 32);
+    }
+
+    #[inline]
+    pub(super) fn heap_bytes(&self) -> usize {
+        self.state_undo.capacity() * size_of::<(u32, u32)>()
+    }
 }
 
 /// Reusable undo journal and scope list for [`CommitPhase::PartialFlattening`].
@@ -76,6 +112,7 @@ pub(super) struct PartialCommitLog {
     pub(super) deferred_overflow_releases: Vec<u32>,
     pub(super) deferred_child_frees: Vec<(u32, u32)>,
     pub(super) born_slots: Vec<u32>,
+    pub(super) deferred_live_slots: Vec<u32>,
     pub(super) reused_free_slots: Vec<u32>,
 }
 
@@ -117,6 +154,7 @@ impl PartialCommitLog {
         self.deferred_overflow_releases.clear();
         self.deferred_child_frees.clear();
         self.born_slots.clear();
+        self.deferred_live_slots.clear();
         self.reused_free_slots.clear();
     }
 
@@ -133,6 +171,7 @@ impl PartialCommitLog {
         shrink_vec(&mut self.deferred_overflow_releases, idle_rest, 16);
         shrink_vec(&mut self.deferred_child_frees, idle_rest, 32);
         shrink_vec(&mut self.born_slots, idle_rest, 32);
+        shrink_vec(&mut self.deferred_live_slots, idle_rest, 32);
         shrink_vec(&mut self.reused_free_slots, idle_rest, 16);
     }
 
@@ -142,6 +181,7 @@ impl PartialCommitLog {
             + (self.scope.capacity()
                 + self.deferred_overflow_releases.capacity()
                 + self.born_slots.capacity()
+                + self.deferred_live_slots.capacity()
                 + self.reused_free_slots.capacity())
                 * size_of::<u32>()
             + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
@@ -284,6 +324,7 @@ impl LayoutStore {
     /// a full [`Self::begin_commit`].
     pub fn begin_partial_commit(&mut self, dirty_slots: impl IntoIterator<Item = SlotId>) {
         debug_assert_eq!(self.phase, CommitPhase::BetweenCommits);
+        debug_assert!(self.staged_retire.is_empty());
         self.clear_commit_dirty_slots();
         self.partial.clear();
         self.partial.saved_commit_gen = self.commit_gen;
@@ -368,6 +409,17 @@ impl LayoutStore {
                 self.zero_key_slot = None;
             }
             self.free.push(s);
+        }
+        if !self.partial.deferred_live_slots.is_empty() {
+            reserve_quarter_octave(
+                &mut self.curr_live_slots,
+                self.partial.deferred_live_slots.len(),
+            );
+            for s in self.partial.deferred_live_slots.drain(..) {
+                if self.node_idx.get(s as usize).copied().is_some_and(is_mounted) {
+                    self.curr_live_slots.push(s);
+                }
+            }
         }
         self.partial.clear();
         self.child_scratch.clear();

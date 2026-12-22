@@ -49,7 +49,7 @@ use crate::solver::MeasureFn;
 use crate::style::LayoutStyle;
 use crate::types::{DetailedLayoutInfo, LayoutInput, LayoutOutput};
 
-use partial::PartialCommitLog;
+use partial::{FullCommitUndo, PartialCommitLog};
 use slot::reserve_quarter_octave;
 use tables::{KeyMap, PtrSet};
 
@@ -160,6 +160,8 @@ pub struct LayoutStore {
     pub(super) mutated_slots: Vec<u32>,
     pub(super) curr_live_slots: Vec<u32>,
     pub(super) prev_live_slots: Vec<u32>,
+    pub(super) staged_retire: Vec<SlotId>,
+    pub(super) full_undo: FullCommitUndo,
     pub(crate) box_written_slots: Vec<u64>,
     pub(crate) boxes_clean_since_apply: bool,
     pub(crate) prev_boxes: RefCell<Vec<(u32, BoxLayout)>>,
@@ -228,6 +230,8 @@ impl LayoutStore {
             mutated_slots: Vec::new(),
             curr_live_slots: Vec::with_capacity(capacity),
             prev_live_slots: Vec::with_capacity(capacity),
+            staged_retire: Vec::new(),
+            full_undo: FullCommitUndo::default(),
             box_written_slots: Vec::new(),
             boxes_clean_since_apply: false,
             prev_boxes: RefCell::new(Vec::new()),
@@ -289,6 +293,8 @@ impl LayoutStore {
         self.mutated_slots.clear();
         self.curr_live_slots.clear();
         self.prev_live_slots.clear();
+        self.staged_retire.clear();
+        self.full_undo.clear();
         self.box_written_slots.clear();
         self.boxes_clean_since_apply = false;
         self.prev_boxes.get_mut().clear();

@@ -214,3 +214,336 @@ fn compact_slots_with_remap_reports_exact_moves_and_empty_noop() {
     st.compact_slots_with_remap(|o, n| moves.push((o, n)));
     assert!(moves.is_empty());
 }
+
+#[test]
+fn release_exiting_slots_frees_exiting_and_ignores_non_exiting_or_empty() {
+    let mut st = LayoutStore::new();
+    // Empty iterator on empty store is a no-op.
+    st.release_exiting_slots(core::iter::empty());
+    assert_eq!(st.exiting_count(), 0);
+    assert_eq!(st.resident_count(), 0);
+
+    st.begin_commit();
+    let m0 = st.begin_children();
+    let (s0, _) = st.sync_node(0, 0, fixed_leaf(10.0, 10.0), None, false, m0, false);
+    let m1 = st.begin_children();
+    let (s1, _) = st.sync_node(1, 1, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (s2, _) = st.sync_node(2, 2, fixed_leaf(10.0, 10.0), None, false, m2, false);
+    let m3 = st.begin_children();
+    let (s3, _) = st.sync_node(3, 3, fixed_leaf(10.0, 10.0), None, false, m3, false);
+    st.finish_flatten();
+
+    st.mark_slot_exiting(s0);
+    st.mark_slot_exiting(s2);
+    assert_eq!(st.exiting_count(), 2);
+    assert_eq!(st.live_count(), 2);
+    assert_eq!(st.resident_count(), 4);
+
+    // Empty iterator when exiting slots exist leaves everything untouched.
+    st.release_exiting_slots([]);
+    assert_eq!(st.exiting_count(), 2);
+
+    // Live slot, mismatched key, out-of-bounds slot, and duplicates are safely ignored.
+    st.release_exiting_slots([
+        (1, s1),
+        (999, s2),
+        (2, SlotId(999)),
+        (0, s0),
+        (2, s2),
+        (2, s2),
+        (0, s0),
+    ]);
+    assert_eq!(st.exiting_count(), 0);
+    assert_eq!(st.live_count(), 2);
+    assert_eq!(st.resident_count(), 2);
+    assert_eq!(st.slot_of_key(0), None);
+    assert_eq!(st.slot_of_key(2), None);
+    assert_eq!(st.slot_of_key(1), Some(s1));
+    assert_eq!(st.slot_of_key(3), Some(s3));
+    assert!(!st.is_slot_exiting(s0));
+    assert!(!st.is_slot_exiting(s2));
+
+    // Re-allocating new keys recycles the released slots without growing `slot_len`.
+    let r1 = st.alloc_slot_for_key(10);
+    let r2 = st.alloc_slot_for_key(11);
+    assert_eq!(st.slot_len(), 4);
+    assert_ne!(r1, r2);
+    assert!(r1 == s0 || r1 == s2);
+    assert!(r2 == s0 || r2 == s2);
+    assert_eq!(st.live_count(), 4);
+}
+
+#[test]
+fn alloc_slot_for_key_under_partial_flattening_abort_and_commit() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (s1, _) = st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (s2, _) = st.sync_node(2, 1, fixed_leaf(10.0, 10.0), None, false, m2, false);
+    let m3 = st.begin_children();
+    let (s3, _) = st.sync_node(3, 2, fixed_leaf(10.0, 10.0), None, false, m3, false);
+    st.finish_flatten();
+
+    // Free s2 so the partial commit exercises both recycled and newly appended slots.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m3 = st.begin_children();
+    st.sync_node(3, 2, fixed_leaf(10.0, 10.0), None, false, m3, false);
+    st.finish_flatten();
+    assert_eq!(st.slot_of_key(2), None);
+    assert_eq!(st.live_count(), 2);
+
+    // Abort rolls back both recycled and fresh allocations.
+    st.begin_partial_commit([s1]);
+    let a20 = st.alloc_slot_for_key(20);
+    let a21 = st.alloc_slot_for_key(21);
+    assert_eq!(a20, s2);
+    assert_eq!(a21, SlotId(3));
+    assert_eq!(st.mounted_node_index(20), Some(a20.0 as usize));
+    assert_eq!(st.mounted_node_index(21), Some(a21.0 as usize));
+    st.abort_partial_commit();
+    assert_eq!(st.slot_of_key(20), None);
+    assert_eq!(st.slot_of_key(21), None);
+    assert_eq!(st.slot_len(), 3);
+    assert_eq!(st.live_count(), 2);
+    assert_eq!(st.slot_of_key(1), Some(s1));
+    assert_eq!(st.slot_of_key(3), Some(s3));
+
+    // Commit flushes deferred live slots so the next full commit sweeps them without asserting.
+    st.begin_partial_commit([s1]);
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let c30 = st.alloc_slot_for_key(30);
+    let c31 = st.alloc_slot_for_key(31);
+    let c32 = st.alloc_slot_for_key(32);
+    assert_eq!(c30, s2);
+    st.mark_slot_exiting(c32);
+    st.finish_partial_commit();
+    assert_eq!(st.live_count(), 4);
+    assert_eq!(st.exiting_count(), 1);
+    assert_eq!(st.slot_of_key(30), Some(c30));
+    assert_eq!(st.slot_of_key(31), Some(c31));
+
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    st.finish_flatten();
+    assert_eq!(st.slot_of_key(1), Some(s1));
+    assert_eq!(st.slot_of_key(30), None);
+    assert_eq!(st.slot_of_key(31), None);
+    assert!(st.is_slot_exiting(c32));
+    assert_eq!(st.live_count(), 1);
+    assert_eq!(st.exiting_count(), 1);
+}
+
+#[test]
+fn compact_and_trim_with_remap_table_fire_without_parked_and_preserve_exiting() {
+    let mut st = LayoutStore::new();
+    let mut calls = 0usize;
+    st.compact_with_remap_table(None, true, |_| panic!("unexpected parked remap"), |_, _| {
+        calls += 1;
+    });
+    assert_eq!(calls, 0);
+
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (s1, _) = st.sync_node(1, 10, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (s2, _) = st.sync_node(2, 11, fixed_leaf(10.0, 10.0), None, false, m2, false);
+    let m3 = st.begin_children();
+    let (s3, _) = st.sync_node(3, 12, fixed_leaf(33.0, 14.0), None, false, m3, false);
+    let m4 = st.begin_children();
+    let (s4, _) = st.sync_node(4, 13, fixed_leaf(10.0, 10.0), None, false, m4, false);
+    st.finish_flatten();
+    st.mark_slot_exiting(s3);
+
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 10, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m4 = st.begin_children();
+    st.sync_node(4, 13, fixed_leaf(10.0, 10.0), None, false, m4, false);
+    st.finish_flatten();
+    assert_eq!(st.parked_count(), 0);
+    assert_eq!(st.staged_parked_count(), 0);
+    assert_eq!(st.slot_of_key(2), None);
+
+    // Compact with `remap_mounted_node_idx = true` and zero parked slots.
+    let mut root = s4;
+    let mut seen_table = Vec::new();
+    let mut seen_len = usize::MAX;
+    st.compact_with_remap_table(
+        Some(&mut root),
+        true,
+        |_| panic!("unexpected parked remap"),
+        |table, new_len| {
+            calls += 1;
+            seen_table = table.to_vec();
+            seen_len = new_len;
+        },
+    );
+    assert_eq!(calls, 1);
+    assert_eq!(seen_len, 3);
+    assert_eq!(seen_table.len(), 4);
+    assert_eq!(seen_table[s1.0 as usize], 0);
+    assert_eq!(seen_table[s2.0 as usize], u32::MAX);
+    assert_eq!(seen_table[s3.0 as usize], 1);
+    assert_eq!(seen_table[s4.0 as usize], 2);
+    assert_eq!(root, SlotId(2));
+    assert!(st.is_slot_exiting(SlotId(1)));
+    assert_eq!(st.exiting_count(), 1);
+    assert_eq!(st.mounted_node_index(1), Some(0));
+    assert_eq!(st.mounted_node_index(4), Some(2));
+    assert_eq!(st.mounted_node_index(3), None);
+
+    // Compact with `remap_mounted_node_idx = false` keeps legacy `node_idx`.
+    st.set_node_idx(SlotId(0), 42);
+    st.compact_with_remap_table(None, false, |_| panic!("unexpected parked remap"), |_, _| {});
+    assert_eq!(st.mounted_node_index(1), Some(42));
+
+    // Inflate then drop to trigger `trim_with_remap_table` compaction with 0 parked slots.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    for k in 100..300u64 {
+        let m = st.begin_children();
+        st.sync_node(k, k as u32, fixed_leaf(5.0, 5.0), None, false, m, false);
+    }
+    st.finish_flatten();
+
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 77, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    st.finish_flatten();
+
+    let mut trim_calls = 0usize;
+    let mut trim_len = usize::MAX;
+    st.trim_with_remap_table(
+        true,
+        None,
+        true,
+        |_| panic!("unexpected parked remap"),
+        |table, new_len| {
+            trim_calls += 1;
+            trim_len = new_len;
+            assert!(table.contains(&u32::MAX));
+        },
+    );
+    assert_eq!(trim_calls, 1);
+    assert_eq!(trim_len, 2);
+    assert_eq!(st.slot_len(), 2);
+    assert_eq!(st.mounted_node_index(1), Some(0));
+    assert!(st.is_slot_exiting(SlotId(1)));
+
+    // Dropping all remaining slots and calling `trim_with_remap_table` notifies truncation to 0.
+    st.begin_commit();
+    st.finish_flatten();
+    st.release_exiting_slots([(3, SlotId(1))]);
+    assert_eq!(st.resident_count(), 0);
+    let old_len = st.slot_len();
+    assert!(old_len > 0);
+    trim_calls = 0;
+    st.trim_with_remap_table(
+        true,
+        None,
+        true,
+        |_| panic!("unexpected parked remap"),
+        |table, new_len| {
+            trim_calls += 1;
+            assert_eq!(table.len(), old_len);
+            assert!(table.iter().all(|&v| v == u32::MAX));
+            assert_eq!(new_len, 0);
+        },
+    );
+    assert_eq!(trim_calls, 1);
+    assert_eq!(st.slot_len(), 0);
+}
+
+#[test]
+fn stage_unvisited_retire_abort_and_commit_semantics() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (s1, _) = st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (s2, _) = st.sync_node(2, 1, fixed_leaf(20.0, 20.0), None, false, m2, false);
+    let m3 = st.begin_children();
+    let (s3, _) = st.sync_node(3, 2, fixed_leaf(30.0, 30.0), None, false, m3, false);
+    let m4 = st.begin_children();
+    let (s4, _) = st.sync_node(4, 3, fixed_leaf(40.0, 40.0), None, false, m4, false);
+    st.finish_flatten();
+
+    // Free s3 and mark s4 exiting.
+    st.mark_slot_exiting(s4);
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    st.sync_node(2, 1, fixed_leaf(20.0, 20.0), None, false, m2, false);
+    st.finish_flatten();
+    assert_eq!(st.slot_of_key(3), None);
+    assert_eq!(st.slot_len(), 4);
+    assert_eq!(st.exiting_count(), 1);
+    assert_eq!(st.live_count(), 2);
+
+    // Start full commit: keep s1, omit s2, recycle s3 for key 5, append key 6, resurrect s4,
+    // and mark s1 exiting — then stage and abort.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let s5 = st.alloc_slot_for_key(5);
+    let s6 = st.alloc_slot_for_key(6);
+    assert_eq!(s5, s3);
+    assert_eq!(s6, SlotId(4));
+    let m4 = st.begin_children();
+    st.sync_node(4, 3, fixed_leaf(40.0, 40.0), None, false, m4, false);
+    assert_eq!(st.exiting_count(), 0);
+    st.mark_slot_exiting(s1);
+    assert_eq!(st.exiting_count(), 1);
+
+    st.stage_unvisited_retire();
+    // Staged retirement has not freed s2 yet.
+    assert_eq!(st.slot_of_key(2), Some(s2));
+
+    st.abort_full_commit();
+    assert_eq!(st.slot_of_key(5), None);
+    assert_eq!(st.slot_of_key(6), None);
+    assert_eq!(st.slot_len(), 4);
+    assert_eq!(st.mounted_node_index(1), Some(s1.0 as usize));
+    assert_eq!(st.mounted_node_index(2), Some(s2.0 as usize));
+    assert!(st.is_slot_exiting(s4));
+    assert_eq!(st.exiting_count(), 1);
+    assert_eq!(st.live_count(), 2);
+    assert_eq!(st.resident_count(), 3);
+
+    // Resurrecting an exiting slot and re-marking it exiting before abort must not free it.
+    st.begin_commit();
+    let m4 = st.begin_children();
+    st.sync_node(4, 3, fixed_leaf(40.0, 40.0), None, false, m4, false);
+    st.mark_slot_exiting(s4);
+    st.abort_full_commit();
+    assert!(st.is_slot_exiting(s4));
+    assert_eq!(st.slot_of_key(4), Some(s4));
+    assert_eq!(st.exiting_count(), 1);
+    assert_eq!(st.live_count(), 2);
+
+    // Now stage and commit retirement of s2; matches `finish_flatten` semantics.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    st.stage_unvisited_retire();
+    assert_eq!(st.slot_of_key(2), Some(s2));
+    st.commit_staged_retire();
+    assert_eq!(st.slot_of_key(1), Some(s1));
+    assert_eq!(st.slot_of_key(2), None);
+    assert!(st.is_slot_exiting(s4));
+    assert_eq!(st.live_count(), 1);
+    assert_eq!(st.resident_count(), 2);
+
+    // Duplicate `finish_flatten` remains an idempotent no-op.
+    st.finish_flatten();
+    assert_eq!(st.live_count(), 1);
+    assert_eq!(st.resident_count(), 2);
+}

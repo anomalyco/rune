@@ -9,7 +9,7 @@ use super::{
     ChildrenIter, ChildrenRevIter, Node, NodeId, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
     TOPO_NONE, TreeState, rebuild_topo, reserve_quarter_octave,
 };
-use crate::runtime::{HashMap, HashSet};
+use rune_layout::SlotId;
 
 impl TreeState {
     /// `nodes` may be replaced or their ids renumbered.
@@ -418,83 +418,173 @@ impl TreeState {
         self.nodes[..self.present_count()].iter().position(|n| pred(n))
     }
 
-    /// Remaps `node_index` and `topo` according to simultaneous `(old_slot, new_slot)` moves.
+    /// Remaps persisted slot-indexed arrays and slot handles using a dense lookup table
+    /// (`remap[old_slot] = new_slot`, with `u32::MAX` marking dead/removed slots) and truncates
+    /// them to `new_slot_len`.
     ///
-    /// Empty slices return immediately in `O(1)` without touching `nodes_gen`. Non-empty slices
-    /// call [`Self::nodes_replaced`] (which bumps `nodes_gen` via [`Self::nodes_changed`]) so
-    /// [`Self::topo_is_synced`] accurately reports stale until [`Self::sync_topo`] runs.
-    /// While `TreeState::nodes` remains densely backed (prior to `EG2-PR8b`), `nodes` itself is
-    /// left untouched.
+    /// Moves `nodes` (updating each node's `parent_idx` and `taffy`), `root_origins`, and `topo`
+    /// without allocating hash maps or calling `rebuild_topo`, remaps `node_index`, `app_root`,
+    /// `versioned_shape_nodes`, and `present_len`, calls [`Self::nodes_replaced`] to invalidate
+    /// cached per-tree tables, and keeps `topo_gen == nodes_gen` when `topo` was synced before the
+    /// remap (preserving sparse sibling order).
+    ///
+    /// Empty tables with matching `new_slot_len` and exact identity tables return without bumping
+    /// `nodes_gen`.
     #[inline]
     #[doc(hidden)]
-    pub fn apply_slot_remap(&mut self, remap: &[(NodeSlot, NodeSlot)]) {
-        if remap.is_empty() {
+    pub fn apply_slot_remap_table(&mut self, remap: &[u32], new_slot_len: usize) {
+        let old_nodes_len = self.nodes.len();
+        if remap.is_empty() && new_slot_len == old_nodes_len {
             return;
         }
-        self.node_index.remap_slots(remap);
+        let is_identity = remap.len() == old_nodes_len
+            && new_slot_len == old_nodes_len
+            && (self.root_origins.is_empty() || self.root_origins.len() == old_nodes_len)
+            && (self.topo.is_empty() || self.topo.len() == old_nodes_len)
+            && remap
+                .iter()
+                .enumerate()
+                .all(|(i, &r)| u32::try_from(i).is_ok_and(|u| r == u));
+        if is_identity {
+            return;
+        }
+        let was_topo_synced =
+            self.topo_gen == self.nodes_gen && self.topo.len() == old_nodes_len;
+
+        if remap.is_empty() && new_slot_len == 0 {
+            self.node_index.rebuild(0);
+        } else {
+            self.node_index.remap_slots_table(remap);
+        }
+
+        if old_nodes_len > 0 {
+            let mut staged: Vec<Option<Node>> = Vec::with_capacity(new_slot_len);
+            staged.resize_with(new_slot_len, || None);
+            for (old, mut node) in self.nodes.drain(..).enumerate() {
+                if let Some(&new_raw) = remap.get(old)
+                    && new_raw != u32::MAX
+                {
+                    let new_s = new_raw as usize;
+                    if new_s < new_slot_len {
+                        if let Some(p) = node.parent() {
+                            let next_p = remap
+                                .get(p)
+                                .copied()
+                                .filter(|&r| r != u32::MAX && (r as usize) < new_slot_len)
+                                .map(|r| r as usize);
+                            node.set_parent(next_p);
+                        }
+                        if let Some(&new_taffy) = remap.get(node.taffy.0 as usize)
+                            && new_taffy != u32::MAX
+                        {
+                            node.taffy = SlotId(new_taffy);
+                        }
+                        debug_assert!(
+                            staged[new_s].is_none(),
+                            "duplicate destination slot {new_s} in remap table",
+                        );
+                        staged[new_s] = Some(node);
+                    }
+                }
+            }
+            debug_assert!(
+                staged.iter().all(Option::is_some),
+                "apply_slot_remap_table requires a dense bijection into 0..new_slot_len while nodes is Vec<Node>",
+            );
+            self.nodes.extend(staged.into_iter().flatten());
+        }
+
+        if !self.root_origins.is_empty() {
+            let mut next_origins = vec![[0.0, 0.0]; new_slot_len];
+            for (old, &origin) in self.root_origins.iter().enumerate() {
+                if let Some(&new_raw) = remap.get(old)
+                    && new_raw != u32::MAX
+                {
+                    let new_s = new_raw as usize;
+                    if new_s < new_slot_len {
+                        next_origins[new_s] = origin;
+                    }
+                }
+            }
+            self.root_origins = next_origins;
+        }
+
         if !self.topo.is_empty() {
-            let (src_map, dst_set) = if remap.len() > 16 {
-                let mut map: HashMap<NodeSlot, NodeSlot> = HashMap::default();
-                let mut dsts: HashSet<NodeSlot> = HashSet::default();
-                map.reserve(remap.len());
-                dsts.reserve(remap.len());
-                for &(old, new) in remap {
-                    map.insert(old, new);
-                    dsts.insert(new);
-                }
-                (Some(map), Some(dsts))
-            } else {
-                (None, None)
-            };
-            let lookup_src = |slot: NodeSlot| -> Option<NodeSlot> {
-                match &src_map {
-                    Some(m) => m.get(&slot).copied(),
-                    None => remap.iter().find_map(|&(o, n)| (o == slot).then_some(n)),
-                }
-            };
-            let is_dst = |slot: NodeSlot| -> bool {
-                match &dst_set {
-                    Some(s) => s.contains(&slot),
-                    None => remap.iter().any(|&(_, n)| n == slot),
-                }
-            };
             let remap_link = |raw: u32| -> u32 {
                 if raw == TOPO_NONE {
                     return TOPO_NONE;
                 }
-                let slot = raw as NodeSlot;
-                if let Some(mapped) = lookup_src(slot) {
-                    u32::try_from(mapped).unwrap_or(TOPO_NONE)
-                } else if is_dst(slot) {
-                    TOPO_NONE
-                } else {
-                    raw
+                match remap.get(raw as usize).copied() {
+                    Some(new_raw) if new_raw != u32::MAX && (new_raw as usize) < new_slot_len => {
+                        new_raw
+                    }
+                    _ => TOPO_NONE,
                 }
             };
-            let remap_node = |link: SlotTopo| SlotTopo {
-                first_child: remap_link(link.first_child),
-                last_child: remap_link(link.last_child),
-                prev_sibling: remap_link(link.prev_sibling),
-                next_sibling: remap_link(link.next_sibling),
-            };
-            let max_new = remap.iter().map(|&(_, n)| n).max().unwrap_or(0);
-            let target_len = self.topo.len().max(max_new.saturating_add(1));
-            let mut next_topo = vec![SlotTopo::EMPTY; target_len];
-            for (old, link) in self.topo.iter().copied().enumerate() {
-                if link != SlotTopo::EMPTY && lookup_src(old).is_none() && !is_dst(old) {
-                    next_topo[old] = remap_node(link);
-                }
-            }
-            for &(old, new) in remap {
-                if let Some(&link) = self.topo.get(old)
-                    && link != SlotTopo::EMPTY
+            let mut next_topo = vec![SlotTopo::EMPTY; new_slot_len];
+            for (old, &link) in self.topo.iter().enumerate() {
+                if let Some(&new_raw) = remap.get(old)
+                    && new_raw != u32::MAX
                 {
-                    next_topo[new] = remap_node(link);
+                    let new_s = new_raw as usize;
+                    if new_s < new_slot_len {
+                        next_topo[new_s] = SlotTopo {
+                            first_child: remap_link(link.first_child),
+                            last_child: remap_link(link.last_child),
+                            prev_sibling: remap_link(link.prev_sibling),
+                            next_sibling: remap_link(link.next_sibling),
+                        };
+                    }
                 }
             }
             self.topo = next_topo;
         }
+
+        if let Some(&new_root) = remap.get(self.app_root)
+            && new_root != u32::MAX
+            && (new_root as usize) < new_slot_len
+        {
+            self.app_root = new_root as usize;
+        } else if self.app_root >= new_slot_len
+            || remap.get(self.app_root).copied() == Some(u32::MAX)
+        {
+            self.app_root = 0;
+        }
+
+        if !self.versioned_shape_nodes.is_empty() {
+            self.versioned_shape_nodes.retain_mut(|slot| {
+                if let Some(&new_s) = remap.get(*slot)
+                    && new_s != u32::MAX
+                    && (new_s as usize) < new_slot_len
+                {
+                    *slot = new_s as usize;
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+
+        if !self.nodes.is_empty() {
+            let old_present = self.present_len.min(old_nodes_len);
+            let mut survived_present = 0usize;
+            for old in 0..old_present {
+                if let Some(&new_s) = remap.get(old)
+                    && new_s != u32::MAX
+                    && (new_s as usize) < self.nodes.len()
+                {
+                    survived_present += 1;
+                }
+            }
+            self.present_len = survived_present;
+        } else {
+            self.present_len = 0;
+        }
+
         self.nodes_replaced();
+        if was_topo_synced && self.topo.len() == self.nodes.len() {
+            self.topo_gen = self.nodes_gen;
+        }
     }
 
     /// Raw address of the backing node storage, used as an identity stamp for per-tree caches.
@@ -532,8 +622,6 @@ mod tests {
         NodeColdSlot, NodeFlags, NodeGeomFlags, NodeKey, NodeLayoutFlags, NodePath, NodeTables,
         ParentIdx,
     };
-    use rune_layout::SlotId;
-
     fn bare_node(id: u64, parent: Option<usize>) -> Node {
         Node {
             id: NodeId(id),
@@ -557,11 +645,11 @@ mod tests {
     }
 
     #[test]
-    fn apply_slot_remap_empty_is_noop() {
+    fn apply_slot_remap_table_empty_and_identity_are_noop() {
         let mut tree = TreeState::new();
         assert!(tree.topo_is_synced());
         let gen0 = tree.nodes_gen();
-        tree.apply_slot_remap(&[]);
+        tree.apply_slot_remap_table(&[], 0);
         assert_eq!(tree.nodes_gen(), gen0);
         assert!(tree.topo_is_synced());
 
@@ -574,7 +662,13 @@ mod tests {
         let gen1 = tree.nodes_gen();
         assert!(tree.topo_is_synced());
 
-        tree.apply_slot_remap(&[]);
+        tree.apply_slot_remap_table(&[], 1);
+        assert_eq!(tree.nodes_gen(), gen1);
+        assert!(tree.topo_is_synced());
+        assert!(tree.node_index.is_synced_len(1));
+        assert_eq!(tree.slot_of_id(NodeId(1)), Some(0));
+
+        tree.apply_slot_remap_table(&[0], 1);
         assert_eq!(tree.nodes_gen(), gen1);
         assert!(tree.topo_is_synced());
         assert!(tree.node_index.is_synced_len(1));
@@ -582,13 +676,20 @@ mod tests {
     }
 
     #[test]
-    fn apply_slot_remap_updates_index_topo_and_marks_stale() {
+    fn apply_slot_remap_table_moves_arrays_and_keeps_topo_synced() {
         let mut tree = TreeState::new();
-        tree.nodes = vec![
-            bare_node(10, None),
-            bare_node(20, Some(0)),
-            bare_node(30, Some(0)),
-        ];
+        let mut n0 = bare_node(10, None);
+        n0.taffy = SlotId(0);
+        let mut n1 = bare_node(20, Some(0));
+        n1.taffy = SlotId(1);
+        let mut n2 = bare_node(30, Some(0));
+        n2.taffy = SlotId(2);
+        tree.nodes = vec![n0, n1, n2];
+        tree.root_origins = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
+        tree.present_len = 2;
+        tree.attach_playground();
+        tree.app_root = 2;
+        tree.versioned_shape_nodes = vec![1, 2];
         tree.node_index.rebuild(3);
         tree.node_index.insert(NodeId(10), 0);
         tree.node_index.insert(NodeId(20), 1);
@@ -599,31 +700,115 @@ mod tests {
         let gen_before = tree.nodes_gen();
         assert!(tree.topo_is_synced());
 
-        // Compact slot 2 into vacated slot 1 (evicting overwritten slot 1).
-        tree.apply_slot_remap(&[(2, 1)]);
+        // Compact slot 2 into vacated slot 1 (evicting dead slot 1).
+        tree.apply_slot_remap_table(&[0, u32::MAX, 1], 2);
         assert_eq!(tree.nodes_gen(), gen_before.wrapping_add(1));
-        assert!(!tree.topo_is_synced());
+        assert!(tree.topo_is_synced());
+        assert_eq!(tree.slot_cap(), 2);
+        assert_eq!(tree.live_len(), 2);
+        assert_eq!(tree.present_count(), 1);
+        assert_eq!(tree.exiting_count(), 1);
+        assert!(tree.has_exiting());
+        assert_eq!(tree.node(0).id, NodeId(10));
+        assert_eq!(tree.node(0).parent(), None);
+        assert_eq!(tree.node(0).taffy, SlotId(0));
+        assert_eq!(tree.node(1).id, NodeId(30));
+        assert_eq!(tree.node(1).parent(), Some(0));
+        assert_eq!(tree.node(1).taffy, SlotId(1));
+        assert_eq!(tree.root_origins, vec![[1.0, 2.0], [5.0, 6.0]]);
         assert_eq!(tree.slot_of_id(NodeId(10)), Some(0));
         assert_eq!(tree.slot_of_id(NodeId(20)), None);
         assert_eq!(tree.slot_of_id(NodeId(30)), Some(1));
         assert_eq!(tree.node_index.len(), 2);
+        assert_eq!(tree.app_root(), 1);
+        assert_eq!(tree.versioned_shape_nodes, vec![1]);
+        assert_eq!(tree.topo.len(), 2);
         assert_eq!(tree.topo[0].first_child, TOPO_NONE);
         assert_eq!(tree.topo[0].last_child, 1);
-        assert_eq!(tree.topo[2], SlotTopo::EMPTY);
+        assert_eq!(tree.topo[1].prev_sibling, TOPO_NONE);
 
-        // Simultaneous swap via overflow/direct slots without aliasing.
-        tree.sync_topo();
+        // Simultaneous swap preserves non-rebuilt `topo` links and stays synced.
+        tree.topo[0].first_child = 1;
+        tree.topo[0].last_child = 1;
+        tree.apply_slot_remap_table(&[1, 0], 2);
         assert!(tree.topo_is_synced());
-        tree.node_index.rebuild(2);
-        tree.node_index.insert(NodeId(1), 0);
-        tree.node_index.insert(NodeId(3), 1);
-        tree.apply_slot_remap(&[(0, 1), (1, 0)]);
-        assert!(!tree.topo_is_synced());
-        assert_eq!(tree.slot_of_id(NodeId(1)), Some(1));
-        assert_eq!(tree.slot_of_id(NodeId(3)), Some(0));
+        assert_eq!(tree.node(0).id, NodeId(30));
+        assert_eq!(tree.node(0).parent(), Some(1));
+        assert_eq!(tree.node(0).taffy, SlotId(0));
+        assert_eq!(tree.node(1).id, NodeId(10));
+        assert_eq!(tree.node(1).parent(), None);
+        assert_eq!(tree.node(1).taffy, SlotId(1));
+        assert_eq!(tree.root_origins, vec![[5.0, 6.0], [1.0, 2.0]]);
+        assert_eq!(tree.slot_of_id(NodeId(10)), Some(1));
+        assert_eq!(tree.slot_of_id(NodeId(30)), Some(0));
+        assert_eq!(tree.app_root(), 0);
+        assert_eq!(tree.versioned_shape_nodes, vec![0]);
         assert_eq!(tree.topo[1].first_child, 0);
-        assert_eq!(tree.topo[1].last_child, 2);
-        assert_eq!(tree.topo[0].next_sibling, 2);
-        assert_eq!(tree.topo[2].prev_sibling, 0);
+        assert_eq!(tree.topo[1].last_child, 0);
+        assert_eq!(tree.topo[0], SlotTopo::EMPTY);
+
+        // Evicting all remaining slots clears arrays and keeps `topo` synced.
+        tree.apply_slot_remap_table(&[u32::MAX, u32::MAX], 0);
+        assert!(tree.topo_is_synced());
+        assert_eq!(tree.slot_cap(), 0);
+        assert!(tree.root_origins.is_empty());
+        assert!(tree.topo.is_empty());
+        assert_eq!(tree.present_count(), 0);
+        assert!(!tree.has_exiting());
+        assert_eq!(tree.app_root(), 0);
+        assert!(tree.versioned_shape_nodes.is_empty());
+        assert_eq!(tree.node_index.len(), 0);
+    }
+
+    #[test]
+    fn sparse_slot_contract_helpers_and_test_mutators() {
+        let mut tree = TreeState::new();
+        assert_eq!(tree.slot_cap(), 0);
+        assert!(!tree.is_alive(0));
+        assert!(!tree.has_exiting());
+        assert_eq!(tree.iter_nodes().count(), 0);
+        assert_eq!(tree.iter_present_nodes().count(), 0);
+        assert_eq!(tree.iter_slot_nodes().count(), 0);
+
+        let s0 = tree.push_node_for_test(bare_node(1, None));
+        let s1 = tree.push_node_for_test(bare_node(2, Some(0)));
+        let s2 = tree.push_node_for_test(bare_node(3, Some(0)));
+        assert_eq!((s0, s1, s2), (0, 1, 2));
+        tree.present_len = 2;
+        assert_eq!(tree.slot_cap(), 3);
+        assert!(tree.is_alive(2));
+        assert!(!tree.is_alive(3));
+        assert!(tree.has_exiting());
+
+        let all_ids: Vec<NodeId> = tree.iter_nodes().map(|n| n.id).collect();
+        let present_ids: Vec<NodeId> = tree.iter_present_nodes().map(|n| n.id).collect();
+        let slot_ids: Vec<(NodeSlot, NodeId)> =
+            tree.iter_slot_nodes().map(|(s, n)| (s, n.id)).collect();
+        assert_eq!(all_ids, vec![NodeId(1), NodeId(2), NodeId(3)]);
+        assert_eq!(present_ids, vec![NodeId(1), NodeId(2)]);
+        assert_eq!(slot_ids, vec![(0, NodeId(1)), (1, NodeId(2)), (2, NodeId(3))]);
+
+        // Cloned opaque iterator yields the same remaining sequence.
+        let mut it = tree.iter_nodes();
+        assert_eq!(it.next().unwrap().id, NodeId(1));
+        let rest: Vec<NodeId> = it.clone().map(|n| n.id).collect();
+        assert_eq!(rest, vec![NodeId(2), NodeId(3)]);
+
+        tree.root_origins = vec![[1.0, 0.0], [2.0, 0.0], [3.0, 0.0]];
+        tree.swap_slots_for_test(1, 2);
+        assert_eq!(tree.node(1).id, NodeId(3));
+        assert_eq!(tree.node(2).id, NodeId(2));
+        assert_eq!(tree.root_origins[1], [3.0, 0.0]);
+        assert_eq!(tree.root_origins[2], [2.0, 0.0]);
+
+        tree.truncate_slots_for_test(1);
+        assert_eq!(tree.slot_cap(), 1);
+        assert_eq!(tree.present_count(), 1);
+        assert_eq!(tree.root_origins.len(), 1);
+
+        tree.clear_slots_for_test();
+        assert_eq!(tree.slot_cap(), 0);
+        assert_eq!(tree.present_count(), 0);
+        assert!(tree.root_origins.is_empty());
     }
 }
