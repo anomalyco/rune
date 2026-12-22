@@ -573,6 +573,41 @@ fn unsubmitted_blur_encoder_rotates_pyramid_and_uniform_buffers() {
             * std::mem::size_of::<(rune_gpu::TextureFormat, super::super::filter::FilterPipelines)>(),
     );
     drop((enc1, enc2, enc3, b1, f1, b2, f2, b3, f3, b4, f4, b5, f5));
+    // Forced rotation with `shrink_pending` settles in one allocation; consecutive stable frame reuses it.
+    assert!(renderer.backdrop_blur_fx().is_some());
+    if let Some(blur) = renderer.backdrop_blur_fx_mut() {
+        assert_eq!(blur.ensure_capacity(&device, 512, &[]), 512);
+        blur.drop_pyramid();
+        assert!(blur.shrink_pending);
+        assert_eq!(super::super::draw::recreate_uniforms_cold(blur, &device, 64, &[]), 64);
+        assert!(!blur.shrink_pending);
+        let settled = blur.uniforms.clone_handle();
+        assert_eq!(blur.ensure_capacity(&device, 64, &[]), 64);
+        assert!(blur.uniforms.clone_handle() == settled);
+
+        // Active pyramid rebuild invalidates filter result without bypassing 4× hysteresis; idle `drop_pyramid` latches it.
+        assert!(blur.filter.is_some());
+        if let Some(f) = blur.filter.as_mut() {
+            assert_eq!(f.ensure_capacity(&device, 16), 16);
+            assert!(!f.shrink_pending);
+        }
+        blur.ensure_pyramid(&device, [STEP * 2, STEP * 2], [STEP * 4, STEP * 4]);
+        if let Some(f) = blur.filter.as_mut() {
+            assert!(!f.shrink_pending);
+            assert_eq!(f.ensure_capacity(&device, 8), 16);
+            assert_eq!(f.ensure_capacity(&device, 9), 16);
+            assert_eq!(f.ensure_capacity(&device, 4), 8);
+        }
+        blur.drop_pyramid();
+        assert!(blur.filter.as_ref().is_some_and(|f| f.shrink_pending));
+
+        // `give_back` drops `filter` (pipelines stay in `DevicePipelineCache`) and latches `shrink_pending`.
+        blur.give_back();
+        assert!(blur.filter.is_none() && blur.shrink_pending && blur.is_idle());
+        blur.shrink_to_initial(&device);
+        assert_eq!(blur.capacity, super::super::MAX_BACKDROP_BLURS);
+        assert!(!blur.shrink_pending);
+    }
 }
 
 #[test]

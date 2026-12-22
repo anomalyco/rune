@@ -1,16 +1,180 @@
 //! Alpha-blur pass encoding and drop-shadow layer compositing.
 
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rune_alloc::SmallBuf;
 
-use super::gpu::{ActiveDropShadow, CompositeBindRef, sync_busy};
-use super::{MAX_DROP_SHADOWS, checked_viewport};
+use super::gpu::{ActiveDropShadow, CompositeBindRef, DropShadowState, sync_busy};
+use super::{
+    DropShadowBlurUniforms, DropShadowCompositeUniforms, MAX_DROP_SHADOWS, checked_viewport,
+};
 use crate::layers::{LayersFxSlotExt as _, Target};
 use crate::layers::encode::TargetEncodeSync;
 use crate::pass::ActivePass;
 use crate::BlendMode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SlabAction { Reuse, DeferRotate, Allocate(usize, usize), FailClosed }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct SlabRegion {
+    pub(super) current: usize,
+    pub(super) needed: usize,
+    pub(super) stride: u32,
+    pub(super) initial: usize,
+}
+
+#[inline]
+pub(super) const fn packed_drop_shadow_strides(min_uniform_align: u32) -> (u32, u32) {
+    let clamped = if min_uniform_align > (1u32 << 30) { 1u32 << 30 } else { min_uniform_align };
+    (
+        crate::layer_blur::packed_uniform_stride(size_of::<DropShadowBlurUniforms>() as u64, clamped) as u32,
+        crate::layer_blur::packed_uniform_stride(size_of::<DropShadowCompositeUniforms>() as u64, clamped) as u32,
+    )
+}
+
+#[inline]
+pub(super) const fn packed_uniform_layout(
+    blur_cap: usize, comp_cap: usize, blur_stride: u32, comp_stride: u32,
+) -> Option<(u64, u64)> {
+    let blur_bytes = match (blur_cap as u64).checked_mul(blur_stride as u64) { Some(b) => b, None => return None };
+    let comp_bytes = match (comp_cap as u64).checked_mul(comp_stride as u64) { Some(b) => b, None => return None };
+    match blur_bytes.checked_add(comp_bytes) { Some(total) => Some((blur_bytes, total)), None => None }
+}
+
+fn desired_region_cap(r: SlabRegion, shrink_pending: bool) -> usize {
+    if r.needed > r.current {
+        return r.needed.checked_next_power_of_two().unwrap_or(usize::MAX).max(r.initial);
+    }
+    if shrink_pending {
+        return crate::backdrop_blur::plan::pending_uniform_slab_capacity(r.needed, r.current, r.initial);
+    }
+    crate::backdrop_blur::plan::shrink_uniform_slab_capacity(r.needed, r.current, r.initial)
+}
+
+pub(super) fn plan_combined_slab(
+    blur: SlabRegion, comp: SlabRegion, max_buffer_size: u64, force_recreate: bool, rotate_pending: bool, shrink_pending: bool,
+) -> SlabAction {
+    if blur.needed == 0 && comp.needed == 0 {
+        return if force_recreate { SlabAction::DeferRotate } else { SlabAction::Reuse };
+    }
+    let min_bytes = u64::from(blur.stride).saturating_add(u64::from(comp.stride));
+    if blur.stride == 0 || comp.stride == 0 || max_buffer_size < min_bytes {
+        return SlabAction::FailClosed;
+    }
+    let max_blur = (max_buffer_size.min(u32::MAX as u64) / u64::from(blur.stride)) as usize;
+    let max_comp = (max_buffer_size.min(u32::MAX as u64) / u64::from(comp.stride)) as usize;
+    let recreate = force_recreate || rotate_pending;
+    let mut b = desired_region_cap(blur, shrink_pending).clamp(1, max_blur);
+    let mut c = desired_region_cap(comp, shrink_pending).clamp(1, max_comp);
+    if packed_uniform_layout(b, c, blur.stride, comp.stride).is_none_or(|(_, t)| t > max_buffer_size) {
+        (b, c) = (b.min(blur.needed.max(1)), c.min(comp.needed.max(1)));
+        if packed_uniform_layout(b, c, blur.stride, comp.stride).is_none_or(|(_, t)| t > max_buffer_size) {
+            let b_avail = ((max_buffer_size - u64::from(comp.stride)).min(u32::MAX as u64) / u64::from(blur.stride)) as usize;
+            b = b.min(b_avail).max(1);
+            let b_bytes = u64::from(blur.stride).saturating_mul(b as u64);
+            let c_avail = ((max_buffer_size - b_bytes).min(u32::MAX as u64) / u64::from(comp.stride)) as usize;
+            c = c.min(c_avail).max(1);
+        }
+    }
+    if !recreate && b == blur.current && c == comp.current { SlabAction::Reuse } else { SlabAction::Allocate(b, c) }
+}
+
+impl DropShadowState {
+    #[inline]
+    pub fn has_targets(&self) -> bool {
+        !self.cache.is_empty() || !self.spare_r8.is_empty() || !self.spare_accum.is_empty()
+            || self.work_r8.is_some() || self.active.iter().any(|a| a.accum.is_some())
+    }
+
+    #[inline]
+    pub(crate) fn has_oversized_uniforms(&self) -> bool {
+        self.pipelines.as_ref().is_some_and(super::pipelines::DropShadowPipelines::is_oversized)
+    }
+
+    pub(crate) fn shrink_uniforms_to_initial(&mut self, device: &rune_gpu::Device) {
+        if self.has_unsubmitted_work() || self.borrowed_read_pending.load(Ordering::Acquire) {
+            if let Some(p) = self.pipelines.as_mut() { p.mark_rotate_pending(); p.mark_shrink_pending(); }
+            return;
+        }
+        let Some(p) = self.pipelines.as_mut() else { return };
+        if !p.shrink_to_initial(device) { return; }
+        let slab_gen = p.slab_gen;
+        self.last_slab_gen = slab_gen;
+        self.drop_stale_binds(slab_gen);
+    }
+
+    pub(crate) fn release_targets_and_shrink(&mut self, device: Option<&rune_gpu::Device>, in_flight: bool) {
+        let busy = in_flight || self.has_unsubmitted_work() || self.borrowed_read_pending.load(Ordering::Acquire);
+        self.release_targets();
+        if busy {
+            if let Some(p) = self.pipelines.as_mut() { p.mark_rotate_pending(); p.mark_shrink_pending(); }
+        } else if let Some(dev) = device {
+            self.shrink_uniforms_to_initial(dev);
+        }
+    }
+
+    pub fn invalidate_render_reuse(&mut self) {
+        for entry in &self.cache { entry.encode_sync.invalidate(); }
+    }
+
+    pub fn get(&self, layer_index: usize) -> Option<&ActiveDropShadow> {
+        self.active.iter().find(|a| a.layer_index == layer_index)
+    }
+
+    pub fn collect_residency(&self, blur_out: &mut crate::residency::OwnerResidency) {
+        for entry in &self.cache {
+            let b = entry.bytes();
+            if entry.encode_sync.is_confirmed() { blur_out.add_evictable(b, b, 1); } else { blur_out.add_pinned(b, b, 1); }
+        }
+        for e in self.spare_r8.iter().chain(self.spare_accum.iter()) {
+            blur_out.add_evictable(e.bytes, 0, 1);
+        }
+        for a in &self.active {
+            if let Some(acc) = &a.accum {
+                let b = crate::residency::texture_logical_bytes(&acc.texture);
+                blur_out.add_pinned(b, b, 1);
+            }
+        }
+        if let Some(w) = &self.work_r8 { let b = w.bytes(); blur_out.add_evictable(b, b, 1); }
+        if let Some(p) = &self.pipelines {
+            let b = crate::residency::texture_logical_bytes(&p.dummy_r8);
+            blur_out.add_pinned(b, b, 1);
+        }
+    }
+
+    pub fn collect_gpu_resources(&self, out: &mut crate::residency::GpuResourceUsage) {
+        use crate::residency::{GpuResourceKind as K, texture_logical_bytes};
+        for entry in &self.cache { out.kind_mut(K::LayerBlurScratch).add(entry.bytes(), 1); }
+        for e in self.spare_r8.iter().chain(self.spare_accum.iter()) {
+            out.kind_mut(K::LayerBlurScratch).add(e.bytes, 1);
+        }
+        for a in &self.active {
+            if let Some(acc) = &a.accum {
+                out.kind_mut(K::LayerBlurScratch).add(texture_logical_bytes(&acc.texture), 1);
+            }
+        }
+        if let Some(w) = &self.work_r8 { out.kind_mut(K::LayerBlurScratch).add(w.bytes(), 1); }
+        if let Some(p) = &self.pipelines {
+            out.kind_mut(K::LayerBlurScratch).add(texture_logical_bytes(&p.dummy_r8), 1);
+            out.kind_mut(K::UniformBuffers).add(p.uniform_bytes(), 1);
+        }
+    }
+
+    pub fn add_layer_stats(&self, stats: &mut crate::LayerStats) {
+        for entry in &self.cache { stats.bytes += entry.bytes(); }
+        if let Some(w) = &self.work_r8 { stats.bytes += w.bytes(); }
+        for a in &self.active {
+            if let Some(acc) = &a.accum {
+                stats.bytes += crate::residency::texture_logical_bytes(&acc.texture);
+                stats.extra_passes += acc.batches.len();
+            }
+            for job in &a.blur_jobs { stats.extra_passes += if job.direct { 2 } else { 3 }; }
+        }
+    }
+}
 
 impl LayersDropShadowEncodeFxExt for crate::Renderer {
 
@@ -72,7 +236,7 @@ impl LayersDropShadowEncodeLayerFxExt for crate::Renderer {
         let Some(pipes) = fx.drop_shadow.pipelines.as_ref() else {
             return;
         };
-        let blur_gen = pipes.blur_slab_gen;
+        let blur_gen = pipes.slab_gen;
         let mut written_cache = [0usize; MAX_DROP_SHADOWS];
         let mut written_len = 0usize;
         if !active.blur_jobs.is_empty()
@@ -321,7 +485,7 @@ impl LayersDropShadowEncodePrivFxExt for crate::Renderer {
         let Some(comp_off) = pipes.comp_offset_checked(active.comp_uniform_idx) else {
             return false;
         };
-        let comp_gen = pipes.comp_slab_gen;
+        let comp_gen = pipes.slab_gen;
         let comp_bind = match &active.comp_bind {
             CompositeBindRef::Zero => {
                 let Some((_, b)) = pipes.zero_blur_composite_bind.as_ref().filter(|(g, _)| *g == comp_gen) else {

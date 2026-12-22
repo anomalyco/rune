@@ -2,15 +2,17 @@
 
 #[allow(unused_imports)]
 use crate::RendererFxAccessExt as _;
-use super::encode::LayersDropShadowEncodeLayerFxExt as _;
+use super::encode::{
+    LayersDropShadowEncodeLayerFxExt as _, SlabAction, SlabRegion, packed_drop_shadow_strides,
+    packed_uniform_layout, plan_combined_slab,
+};
 #[cfg(not(target_arch = "wasm32"))]
 use super::gpu::LayersDropShadowGpuFxExt as _;
 use bytemuck::Zeroable;
 
 use super::gpu::{PendingBlurJob, can_hit_cached_blur, can_park_sync};
 use super::pipelines::{
-    INITIAL_BLUR_CAPACITY, INITIAL_COMP_CAPACITY, SlabAction, checked_slab_offset, next_slab_gen,
-    plan_uniform_slab, uniform_slab_capacity,
+    INITIAL_BLUR_CAPACITY, INITIAL_COMP_CAPACITY, checked_slab_offset, next_slab_gen,
 };
 use super::{
     BLUR_BUCKET, DropShadowBlurUniforms, DropShadowCompositeUniforms, DropShadowEntry,
@@ -83,31 +85,59 @@ fn sample_draw(sigmas: &[f32]) -> LayerDropShadowDraw {
 #[test]
 fn uniform_slab_planner_rotates_in_flight_defers_empty_and_caps_buffer_size() {
     crate::install_fx_bootstrap();
-    let stride = 2304u32;
+    let (bs, cs) = (2304u32, 768u32);
     let max_buf = 256 * 1024 * 1024u64;
+    let br = |current, needed| SlabRegion { current, needed, stride: bs, initial: INITIAL_BLUR_CAPACITY };
+    let cr = |current, needed| SlabRegion { current, needed, stride: cs, initial: INITIAL_COMP_CAPACITY };
+
+    // Packed stride and composite base offset alignment across 256 B and 512 B limits.
+    for (align, want_b, want_c) in [(0u32, 2304u32, 768u32), (16, 2304, 768), (256, 2304, 768), (512, 2560, 1024)] {
+        let (b_str, c_str) = packed_drop_shadow_strides(align);
+        assert_eq!((b_str, c_str), (want_b, want_c));
+        let eff = u64::from(align.max(256));
+        let layout = packed_uniform_layout(INITIAL_BLUR_CAPACITY, INITIAL_COMP_CAPACITY, b_str, c_str);
+        assert!(layout.is_some());
+        if let Some((comp_base, total)) = layout {
+            assert_eq!(comp_base, INITIAL_BLUR_CAPACITY as u64 * u64::from(b_str));
+            assert_eq!(comp_base % eff, 0);
+            assert_eq!(total, comp_base + INITIAL_COMP_CAPACITY as u64 * u64::from(c_str));
+            assert!(total <= 64 * 1024);
+        }
+    }
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(packed_uniform_layout(usize::MAX, 1, 2304, 768), None);
 
     // Steady state reuses existing slab; growth rounds to next power of two.
-    assert_eq!(plan_uniform_slab(16, 4, stride, INITIAL_BLUR_CAPACITY, max_buf, false, false), SlabAction::Reuse);
-    assert_eq!(plan_uniform_slab(16, 17, stride, INITIAL_BLUR_CAPACITY, max_buf, false, false), SlabAction::Allocate(32));
+    assert_eq!(plan_combined_slab(br(16, 4), cr(8, 2), max_buf, false, false, false), SlabAction::Reuse);
+    assert_eq!(plan_combined_slab(br(16, 17), cr(8, 2), max_buf, false, false, false), SlabAction::Allocate(32, 8));
+
+    // 4× hysteresis shrink, cache-hit zero-blur retention, and deferred `shrink_pending` latch.
+    assert_eq!(plan_combined_slab(br(512, 129), cr(512, 129), max_buf, false, false, false), SlabAction::Reuse);
+    assert_eq!(plan_combined_slab(br(512, 128), cr(512, 128), max_buf, false, false, false), SlabAction::Allocate(256, 256));
+    assert_eq!(plan_combined_slab(br(512, 64), cr(512, 64), max_buf, false, false, false), SlabAction::Allocate(128, 128));
+    assert_eq!(plan_combined_slab(br(512, 1), cr(512, 1), max_buf, false, false, false), SlabAction::Allocate(16, 8));
+    assert_eq!(plan_combined_slab(br(512, 0), cr(512, 512), max_buf, false, false, false), SlabAction::Reuse);
+    assert_eq!(plan_combined_slab(br(512, 0), cr(512, 1), max_buf, false, false, true), SlabAction::Allocate(16, 8));
+    assert_eq!(plan_combined_slab(br(512, 200), cr(512, 1), max_buf, false, false, true), SlabAction::Allocate(256, 8));
 
     // In-flight rotation allocates a fresh slab even when current capacity already fits.
-    assert_eq!(plan_uniform_slab(16, 4, stride, INITIAL_BLUR_CAPACITY, max_buf, true, false), SlabAction::Allocate(16));
-    assert_eq!(plan_uniform_slab(16, 17, stride, INITIAL_BLUR_CAPACITY, max_buf, true, false), SlabAction::Allocate(32));
+    assert_eq!(plan_combined_slab(br(16, 4), cr(8, 2), max_buf, true, false, false), SlabAction::Allocate(16, 8));
+    assert_eq!(plan_combined_slab(br(16, 17), cr(8, 2), max_buf, true, false, false), SlabAction::Allocate(32, 8));
 
     // In-flight rotation on an empty frame defers allocation until the next non-empty write.
-    assert_eq!(plan_uniform_slab(16, 0, stride, INITIAL_BLUR_CAPACITY, max_buf, true, false), SlabAction::DeferRotate);
-    assert_eq!(plan_uniform_slab(16, 0, stride, INITIAL_BLUR_CAPACITY, max_buf, false, true), SlabAction::Reuse);
-    assert_eq!(plan_uniform_slab(16, 2, stride, INITIAL_BLUR_CAPACITY, max_buf, false, true), SlabAction::Allocate(16));
+    assert_eq!(plan_combined_slab(br(16, 0), cr(8, 0), max_buf, true, false, false), SlabAction::DeferRotate);
+    assert_eq!(plan_combined_slab(br(16, 0), cr(8, 0), max_buf, false, true, false), SlabAction::Reuse);
+    assert_eq!(plan_combined_slab(br(16, 2), cr(8, 0), max_buf, false, true, false), SlabAction::Allocate(16, 8));
 
-    // Capacity is capped to `max_buffer_size.min(u32::MAX) / stride` and fails closed at 0.
-    let small_max = u64::from(stride) * 16;
-    assert_eq!(uniform_slab_capacity(16, 64, stride, INITIAL_BLUR_CAPACITY, small_max), 16);
-    assert_eq!(plan_uniform_slab(16, 64, stride, INITIAL_BLUR_CAPACITY, small_max, false, false), SlabAction::Reuse);
-    assert_eq!(plan_uniform_slab(16, 64, stride, INITIAL_BLUR_CAPACITY, small_max, true, false), SlabAction::Allocate(16));
-    assert_eq!(plan_uniform_slab(0, 1, stride, INITIAL_COMP_CAPACITY, 0, false, false), SlabAction::FailClosed);
-    assert_eq!(plan_uniform_slab(16, 1, stride, INITIAL_COMP_CAPACITY, u64::from(stride) - 1, true, false), SlabAction::FailClosed);
-    assert_eq!(uniform_slab_capacity(0, 1, 0, 8, max_buf), 0);
-    assert_eq!(uniform_slab_capacity(0, usize::MAX, 256, 8, u64::MAX), (u32::MAX as u64 / 256) as usize);
+    // Combined capacity is capped to `max_buffer_size` / `u32::MAX` and fails closed when too small.
+    let small_max = u64::from(bs) * 16 + u64::from(cs) * 8;
+    let capped = plan_combined_slab(br(16, 64), cr(8, 8), small_max, false, false, false);
+    assert!(matches!(capped, SlabAction::Allocate(b, c) if packed_uniform_layout(b, c, bs, cs).is_some_and(|(_, t)| t <= small_max) && b >= 1 && c >= 1));
+    assert_eq!(plan_combined_slab(br(0, 1), cr(0, 1), 0, false, false, false), SlabAction::FailClosed);
+    assert_eq!(plan_combined_slab(br(16, 1), cr(8, 1), u64::from(bs) + u64::from(cs) - 1, true, false, false), SlabAction::FailClosed);
+    assert_eq!(plan_combined_slab(SlabRegion { stride: 0, ..br(0, 1) }, cr(8, 1), max_buf, false, false, false), SlabAction::FailClosed);
+    let huge = plan_combined_slab(br(0, usize::MAX), cr(0, usize::MAX), u64::MAX, false, false, false);
+    assert_eq!(huge, SlabAction::Allocate((u32::MAX as u64 / u64::from(bs)) as usize, (u32::MAX as u64 / u64::from(cs)) as usize));
 
     // Checked dynamic offsets are distinct, stride-aligned, and guard against OOB / overflow.
     let offsets: Vec<u32> = (0..6).map(|i| checked_slab_offset(i, 6, 768).unwrap()).collect();
@@ -514,41 +544,41 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
         let ds = &r.layers_fx().drop_shadow;
         let p = ds.pipelines.as_ref().expect("drop shadow pipelines");
         let w = ds.work_r8.as_ref().expect("drop shadow work_r8");
-        (p.blur_slab_gen, p.comp_slab_gen, p.blur_uniforms.clone_handle(), p.comp_uniforms.clone_handle(), w.texture.clone_handle())
+        (p.slab_gen, p.uniforms.clone_handle(), w.texture.clone_handle())
     };
 
     // Frame 1 -> 2 with no held encoder keeps GPU handles identical and retains scratch capacity.
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg1, cg1, bb1, cb1, wt1) = snap(&renderer);
+    let (sg1, ub1, wt1) = snap(&renderer);
     let scratch_bytes = renderer.layers_fx().drop_shadow.scratch.heap_bytes();
     assert!(scratch_bytes > 0);
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg2, cg2, bb2, cb2, wt2) = snap(&renderer);
-    assert!(bg2 == bg1 && cg2 == cg1 && bb2 == bb1 && cb2 == cb1 && wt2 == wt1);
+    let (sg2, ub2, wt2) = snap(&renderer);
+    assert!(sg2 == sg1 && ub2 == ub1 && wt2 == wt1);
     assert!(renderer.layers_fx().drop_shadow.scratch.heap_bytes() >= scratch_bytes);
 
     // Held unsubmitted encoders force fresh uniform slabs and `work_r8` without parking old scratch.
     let mut enc1 = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc1, &view, [0.0, 0.0, 0.0, 1.0]);
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg3, cg3, bb3, cb3, wt3) = snap(&renderer);
-    assert!(bg3 != bg1 && cg3 != cg1 && bb3 != bb1 && cb3 != cb1 && wt3 != wt1);
+    let (sg3, ub3, wt3) = snap(&renderer);
+    assert!(sg3 != sg1 && ub3 != ub1 && wt3 != wt1);
     assert!(renderer.layers_fx().drop_shadow.spare_r8.is_empty());
 
     let mut enc2 = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc2, &view, [0.0, 0.0, 0.0, 1.0]);
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg4, cg4, bb4, cb4, wt4) = snap(&renderer);
-    assert!(bg4 != bg3 && cg4 != cg3 && bb4 != bb3 && cb4 != cb3 && wt4 != wt3);
+    let (sg4, ub4, wt4) = snap(&renderer);
+    assert!(sg4 != sg3 && ub4 != ub3 && wt4 != wt3);
     assert!(renderer.layers_fx().drop_shadow.spare_r8.is_empty());
     drop((enc1, enc2));
 
     // Submit one normal non-backdrop `Renderer::draw` -> `submit` frame: must confirm the blur
-    // entry AND reuse the exact same uniform buffers on the next frame (no spurious rotation).
+    // entry AND reuse the exact same packed uniform buffer on the next frame (no spurious rotation).
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg_s, cg_s, bb_s, cb_s) = {
+    let (sg_s, ub_s) = {
         let p = renderer.layers_fx().drop_shadow.pipelines.as_ref().unwrap();
-        (p.blur_slab_gen, p.comp_slab_gen, p.blur_uniforms.clone_handle(), p.comp_uniforms.clone_handle())
+        (p.slab_gen, p.uniforms.clone_handle())
     };
     let mut enc_sub = device.create_command_encoder(&Default::default());
     renderer.draw(&mut enc_sub, &view, [0.0, 0.0, 0.0, 1.0]);
@@ -560,11 +590,11 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     assert!(!renderer.layers_fx().drop_shadow.cache[ci].borrowed_read.load(Ordering::Acquire));
     {
         let p = renderer.layers_fx().drop_shadow.pipelines.as_ref().unwrap();
-        assert!(p.blur_slab_gen == bg_s && p.comp_slab_gen == cg_s);
-        assert!(p.blur_uniforms.clone_handle() == bb_s && p.comp_uniforms.clone_handle() == cb_s);
-        assert!(!p.blur_rotate_pending && !p.comp_rotate_pending);
+        assert_eq!(p.slab_gen, sg_s);
+        assert!(p.uniforms.clone_handle() == ub_s);
+        assert!(!p.rotate_pending);
     }
-    drop((bb_s, cb_s));
+    drop(ub_s);
     assert!(renderer.layers_fx().drop_shadow.active[0].blur_jobs.is_empty(), "expected cache hit");
     assert_eq!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire), 0);
     assert!(!renderer.uploads.unsubmitted_flush.load(Ordering::Acquire));
@@ -572,11 +602,11 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     // entries from frames 2..=4 and popped 1 for the submitted frame, leaving 2 warm spares
     // within `SPARE_R8_IDLE_FRAMES`. The in-flight reader pass below must drop `work_r8` without
     // parking it or popping those pre-existing idle spares.
-    let (cg_hit, cb_hit, spares_before, spare_bytes_before) = {
+    let (sg_hit, ub_hit, spares_before, spare_bytes_before) = {
         let ds = &renderer.layers_fx().drop_shadow;
         let p = ds.pipelines.as_ref().unwrap();
         assert!(ds.work_r8.is_some());
-        (p.comp_slab_gen, p.comp_uniforms.clone_handle(), ds.spare_r8.len(), ds.spare_r8.total_bytes())
+        (p.slab_gen, p.uniforms.clone_handle(), ds.spare_r8.len(), ds.spare_r8.total_bytes())
     };
     assert_eq!(spares_before, 2);
     let mut enc3 = device.create_command_encoder(&Default::default());
@@ -589,19 +619,19 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     {
         let ds = &renderer.layers_fx().drop_shadow;
         let p = ds.pipelines.as_ref().unwrap();
-        assert!(p.comp_slab_gen != cg_hit && p.comp_uniforms.clone_handle() != cb_hit);
-        assert!(p.blur_rotate_pending);
+        assert!(p.slab_gen != sg_hit && p.uniforms.clone_handle() != ub_hit);
+        assert!(!p.rotate_pending);
         assert!(ds.work_r8.is_none());
         assert_eq!(ds.spare_r8.len(), spares_before);
         assert_eq!(ds.spare_r8.total_bytes(), spare_bytes_before);
     }
-    drop((enc3, cb_hit));
+    drop((enc3, ub_hit));
     assert!(!renderer.layers_fx().drop_shadow.cache[ci].encode_sync.has_unsubmitted_readers());
 
     // Separate borrowed-pass encoder (`draw_range`) also rotates uniforms and blocks parking.
-    let (cg_b, cb_b) = {
+    let (sg_b, ub_b) = {
         let p = renderer.layers_fx().drop_shadow.pipelines.as_ref().unwrap();
-        (p.comp_slab_gen, p.comp_uniforms.clone_handle())
+        (p.slab_gen, p.uniforms.clone_handle())
     };
     let mut enc4 = device.create_command_encoder(&Default::default());
     {
@@ -622,10 +652,10 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     {
         let ds = &renderer.layers_fx().drop_shadow;
         let p = ds.pipelines.as_ref().unwrap();
-        assert!(p.comp_slab_gen != cg_b && p.comp_uniforms.clone_handle() != cb_b);
+        assert!(p.slab_gen != sg_b && p.uniforms.clone_handle() != ub_b);
         assert!(!ds.borrowed_read_pending.load(Ordering::Acquire));
     }
-    drop((enc4, cb_b, bg4, cg4));
+    drop((enc4, ub_b, sg4));
 
     // Tracked encoder A held + external borrowed encoder B drawn -> A submits -> next prepare
     // still rotates away from B's uniforms (does not rely on global `outstanding_encoders`).
@@ -633,9 +663,9 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     renderer.draw(&mut enc_a, &view, [0.0, 0.0, 0.0, 1.0]);
     assert!(renderer.uploads.outstanding_encoders.load(Ordering::Acquire) > 0);
     assert!(!renderer.layers_fx().drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
-    let (cg_ab, cb_ab) = {
+    let (sg_ab, ub_ab) = {
         let p = renderer.layers_fx().drop_shadow.pipelines.as_ref().unwrap();
-        (p.comp_slab_gen, p.comp_uniforms.clone_handle())
+        (p.slab_gen, p.uniforms.clone_handle())
     };
     let mut enc_b = device.create_command_encoder(&Default::default());
     {
@@ -656,32 +686,33 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
     {
         let p = renderer.layers_fx().drop_shadow.pipelines.as_ref().unwrap();
-        assert!(p.comp_slab_gen != cg_ab && p.comp_uniforms.clone_handle() != cb_ab);
+        assert!(p.slab_gen != sg_ab && p.uniforms.clone_handle() != ub_ab);
         assert!(!renderer.layers_fx().drop_shadow.borrowed_read_pending.load(Ordering::Acquire));
     }
-    drop((enc_b, cb_ab));
+    drop((enc_b, ub_ab));
 
-    // Deferred rotation on empty blur frames rotates on the next non-empty write.
-    {
-        let p = renderer.layers_fx_mut().drop_shadow.pipelines.as_mut().unwrap();
-        let prev_buf = p.blur_uniforms.clone_handle();
-        let (_, replaced_empty) = p.ensure_blur_capacity_or_recreate(&device, 0, true);
-        assert!(!replaced_empty && p.blur_rotate_pending);
-        let (_, replaced_next) = p.ensure_blur_capacity_or_recreate(&device, 2, false);
-        assert!(replaced_next && !p.blur_rotate_pending && p.blur_uniforms.clone_handle() != prev_buf);
+    // Deferred rotation on empty frames rotates on the next non-empty write, and residency reports 1 buffer.
+    assert!(renderer.layers_fx().drop_shadow.pipelines.is_some());
+    if let Some(p) = renderer.layers_fx_mut().drop_shadow.pipelines.as_mut() {
+        let prev_buf = p.uniforms.clone_handle();
+        let (_, _, replaced_empty) = p.ensure_uniform_capacity_or_recreate(&device, 0, 0, true);
+        assert!(!replaced_empty && p.rotate_pending);
+        let (_, _, replaced_next) = p.ensure_uniform_capacity_or_recreate(&device, 2, 0, false);
+        assert!(replaced_next && !p.rotate_pending && p.uniforms.clone_handle() != prev_buf);
+        assert_eq!(Some(p.uniforms.size()), packed_uniform_layout(p.blur_capacity, p.comp_capacity, p.blur_stride, p.comp_stride).map(|(_, t)| t));
     }
+    let mut usage = crate::residency::GpuResourceUsage::default();
+    renderer.layers_fx().drop_shadow.collect_gpu_resources(&mut usage);
+    assert_eq!(usage.count(crate::residency::GpuResourceKind::UniformBuffers), 1);
 
-    // External pipeline drop + rebuild advances generations past prior values (never aliases `1`)
-    // and rebuilds cached single-blur composite bind groups against the new composite slab generation.
-    let prev_max_gen = renderer.layers_fx().drop_shadow.pipelines.as_ref().map_or(0, |p| p.blur_slab_gen.max(p.comp_slab_gen));
+    // External pipeline drop + rebuild advances generation past prior values (never aliases `1`)
+    // and rebuilds cached single-blur composite bind groups against the new slab generation.
+    let prev_gen = renderer.layers_fx().drop_shadow.pipelines.as_ref().map_or(0, |p| p.slab_gen);
     renderer.layers_fx_mut().drop_shadow.pipelines = None;
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    let (bg_re, cg_re) = {
-        let p = renderer.layers_fx().drop_shadow.pipelines.as_ref().expect("rebuilt pipelines");
-        (p.blur_slab_gen, p.comp_slab_gen)
-    };
-    assert!(bg_re > prev_max_gen && cg_re > prev_max_gen);
-    assert_eq!(renderer.layers_fx().drop_shadow.cache[ci].single_composite_bind.as_ref().map(|(g, _)| *g), Some(cg_re));
+    let sg_re = renderer.layers_fx().drop_shadow.pipelines.as_ref().map_or(0, |p| p.slab_gen);
+    assert!(sg_re > prev_gen);
+    assert_eq!(renderer.layers_fx().drop_shadow.cache[ci].single_composite_bind.as_ref().map(|(g, _)| *g), Some(sg_re));
 
     // Zero and oversized dimensions fail closed in preflight before allocating or popping `spare_r8`.
     let orig_dim = renderer.max_texture_dim;
@@ -746,8 +777,22 @@ fn unsubmitted_drop_shadow_encoder_rotates_uniforms_and_work_r8_and_reclaims_idl
     assert_eq!(renderer.layers_fx().prepares, prepares_after_b);
     assert_eq!(renderer.layers_fx().frame_stamp, stamp_after_b);
 
-    // `release_targets` shrinks scratch capacity back to 0 bytes.
+    // `release_targets` shrinks scratch to 0 bytes and latches `shrink_pending` when oversized;
+    // `shrink_uniforms_to_initial` defers while `rotate_pending` is set and completes once cleared.
+    assert!(renderer.layers_fx().drop_shadow.pipelines.is_some());
+    if let Some(p) = renderer.layers_fx_mut().drop_shadow.pipelines.as_mut() {
+        let (bc, cc, grew) = p.ensure_uniform_capacity_or_recreate(&device, 512, 512, false);
+        assert!(grew && bc == 512 && cc == 512 && !p.shrink_pending);
+        p.mark_rotate_pending();
+    }
     renderer.layers_fx_mut().drop_shadow.release_targets();
     assert_eq!(renderer.layers_fx().drop_shadow.scratch.heap_bytes(), 0);
-    drop((bb1, cb1, wt1, bb2, cb2, wt2, bb3, cb3, wt3, bb4, cb4, wt4));
+    renderer.layers_fx_mut().drop_shadow.shrink_uniforms_to_initial(&device);
+    if let Some(p) = renderer.layers_fx_mut().drop_shadow.pipelines.as_mut() {
+        assert!(p.shrink_pending && p.rotate_pending && p.blur_capacity == 512 && p.comp_capacity == 512);
+        let (bc, cc, shrunk) = p.ensure_uniform_capacity_or_recreate(&device, 0, 1, false);
+        assert!(shrunk && bc == INITIAL_BLUR_CAPACITY && cc == INITIAL_COMP_CAPACITY);
+        assert!(!p.shrink_pending && !p.rotate_pending);
+    }
+    drop((ub1, wt1, ub2, wt2, ub3, wt3, ub4, wt4));
 }

@@ -26,10 +26,57 @@ pub const MAX_BATCH_MEMBERS: usize = 32;
 /// spilling to the heap.
 pub const INLINE_BATCH_CAP: usize = 8;
 
+/// Returns the shrunk power-of-two uniform-slab slot capacity under 4× hysteresis, or `capacity`
+/// when `needed` is zero, above `capacity / 4`, or `capacity` is already at or below `initial_cap`.
+#[inline]
+pub(crate) const fn shrink_uniform_slab_capacity(
+    needed: usize,
+    capacity: usize,
+    initial_cap: usize,
+) -> usize {
+    if needed > 0 && needed <= capacity / 4 && capacity > initial_cap {
+        let doubled = match needed.checked_mul(2) {
+            Some(v) => v,
+            None => return capacity,
+        };
+        let pow2 = match doubled.checked_next_power_of_two() {
+            Some(v) => v,
+            None => return capacity,
+        };
+        let target = if pow2 > initial_cap { pow2 } else { initial_cap };
+        if target < capacity { target } else { capacity }
+    } else {
+        capacity
+    }
+}
+
+/// Computes the shrunk slot capacity when `needed <= capacity` and a deferred idle shrink is
+/// pending: resets to `initial_cap` when `needed == 0`, otherwise rounds `needed` up to a power
+/// of two at least `initial_cap`, never exceeding `capacity`.
+#[inline]
+pub(crate) const fn pending_uniform_slab_capacity(
+    needed: usize,
+    capacity: usize,
+    initial_cap: usize,
+) -> usize {
+    let raw = if needed == 0 {
+        initial_cap
+    } else {
+        match needed.checked_next_power_of_two() {
+            Some(pow2) => if pow2 > initial_cap { pow2 } else { initial_cap },
+            None => capacity,
+        }
+    };
+    if raw < capacity { raw } else { capacity }
+}
+
 /// Computes the next uniform-slot capacity for `count` blur records without exceeding
-/// `max_buffer_size` or the `u32` dynamic-offset range.
+/// `max_buffer_size` or the `u32` dynamic-offset range, shrinking under 4× hysteresis once a
+/// transient burst recedes.
 pub fn target_capacity(current: usize, count: usize, max_buffer_size: u64) -> usize {
-    if count <= current { return current; }
+    if count <= current {
+        return shrink_uniform_slab_capacity(count, current, MAX_BACKDROP_BLURS);
+    }
     let stride = SLOTS as u64 * SLOT;
     let max_cap = (max_buffer_size.min(u32::MAX as u64) / stride) as usize;
     count
@@ -431,6 +478,74 @@ pub struct CachedRecord {
 #[cfg(any(test, feature = "test-hooks"))]
 pub fn batch_pyramid_passes(max_levels: usize) -> usize {
     max_levels * 2 + 1
+}
+
+impl super::BackdropBlur {
+    /// Estimated retained Rust-heap capacity of CPU-side vectors on this `BackdropBlur`.
+    pub fn cpu_heap_bytes(&self) -> usize {
+        let filter_bytes = self.filter.as_ref().map_or(0, super::filter::BackdropFilterGpu::cpu_heap_bytes);
+        self.warmed.composites.capacity()
+            * std::mem::size_of::<(rune_gpu::TextureFormat, crate::pipelines::cache::BackdropCompositePipelines)>()
+            + self.first.capacity() * std::mem::size_of::<(rune_gpu::TextureFormat, rune_gpu::BindGroup)>()
+            + self.records.capacity() * std::mem::size_of::<super::Record>()
+            + self.batches.capacity() * std::mem::size_of::<super::Batch>()
+            + self.batch_members.capacity() * std::mem::size_of::<u32>()
+            + self.batch_regions.capacity() * std::mem::size_of::<[f32; 4]>()
+            + self.inputs.capacity() * std::mem::size_of::<PreparedInput>()
+            + self.surface_positions.capacity() * std::mem::size_of::<u32>()
+            + self.levels.capacity()
+            + filter_bytes
+    }
+
+    /// Syncs the `rune.render.backdrop_blur_cpu` heap lease when `procwatch::gauges_enabled()`.
+    pub fn sync_cpu_gauge(&mut self) {
+        if procwatch::gauges_enabled() {
+            let bytes = self.cpu_heap_bytes();
+            self.cpu_gauge.set(bytes);
+        }
+    }
+
+    /// Returns `(pyramid_bytes, pyramid_allocs, persistent_bytes, persistent_used_bytes, persistent_allocs)`.
+    pub fn residency_bytes(&self) -> (u64, u32, u64, u64, u32) {
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
+        let filter_used = (self.records.iter().filter(|r| r.filter_slot.is_some()).count() as u64).saturating_mul(SLOT);
+        let uniforms_used = ((self.records.len().saturating_mul(SLOTS)) as u64).saturating_mul(SLOT).saturating_add(filter_used).min(uniforms);
+        (pyr_bytes, pyr_allocs, uniforms.saturating_add(stand_ins), uniforms_used.saturating_add(stand_ins), 3 + filter_allocs)
+    }
+
+    /// Returns `(texture_bytes, texture_count, uniform_buffer_bytes, uniform_buffer_count)`.
+    pub fn gpu_resource_bytes(&self) -> (u64, u32, u64, u32) {
+        let (pyr_bytes, pyr_allocs, stand_ins, uniforms, filter_allocs) = self.gpu_parts();
+        (pyr_bytes.saturating_add(stand_ins), pyr_allocs.saturating_add(2), uniforms, 1 + filter_allocs)
+    }
+
+    fn gpu_parts(&self) -> (u64, u32, u64, u64, u32) {
+        let bpp = u64::from(self.warmed.format.block_copy_size(None).unwrap_or(4));
+        let (pyr_bytes, pyr_allocs) = self.pyramid.as_ref().map_or((0, 0), |p| {
+            let down = crate::residency::mip_chain_bytes(p.size[0], p.size[1], p.down.len() as u32, 1, bpp);
+            let up = crate::residency::mip_chain_bytes(p.size[0], p.size[1], p.up.len() as u32, 1, bpp);
+            (down.saturating_add(up), 2)
+        });
+        let (filter_bytes, filter_allocs) = self.filter.as_ref().map_or((0, 0), |f| (f.uniforms.size(), 1));
+        (pyr_bytes, pyr_allocs, crate::residency::texture_logical_bytes(&self.white).saturating_add(bpp), self.uniforms.size().saturating_add(filter_bytes), filter_allocs)
+    }
+}
+
+#[cold]
+#[inline(never)]
+pub(super) fn log_encode_batch_fallback(
+    reason: &'static str,
+    format: rune_gpu::TextureFormat,
+    in_layer: bool,
+    first: &[(rune_gpu::TextureFormat, rune_gpu::BindGroup)],
+    members: usize,
+) {
+    crate::gpu_log_fallback_once(("backdrop_blur::encode_batch", reason, format, in_layer), || {
+        let bound: Vec<rune_gpu::TextureFormat> = first.iter().map(|(f, _)| *f).collect();
+        format!(
+            "rune: backdrop_blur encode_batch skipped ({reason}: format={format:?}, in_layer={in_layer}, members={members}, bound_formats={bound:?})"
+        )
+    });
 }
 
 #[cfg(test)]

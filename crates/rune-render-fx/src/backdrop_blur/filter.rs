@@ -298,6 +298,7 @@ pub struct BackdropFilterGpu {
     pub scratch: Vec<u8>,
     pub(super) pending_records: Vec<(usize, BackdropCompositeUniform)>,
     pub(super) rotate_pending: bool,
+    pub(super) shrink_pending: bool,
 }
 
 impl BackdropFilterGpu {
@@ -402,6 +403,7 @@ impl BackdropFilterGpu {
             scratch: Vec::new(),
             pending_records: Vec::new(),
             rotate_pending: false,
+            shrink_pending: false,
         }
     }
 
@@ -555,29 +557,19 @@ impl BackdropFilterGpu {
         self.ensure_capacity_or_recreate(device, count, false)
     }
 
-    pub(super) fn ensure_capacity_or_recreate(
-        &mut self,
-        device: &rune_gpu::Device,
-        count: usize,
-        force_recreate: bool,
-    ) -> usize {
-        if !force_recreate && count <= self.capacity {
-            return self.capacity;
+    #[inline]
+    pub(super) fn is_oversized(&self) -> bool {
+        self.capacity > MAX_BACKDROP_BLURS
+    }
+
+    #[inline]
+    pub(super) fn mark_shrink_pending(&mut self) {
+        if self.capacity > MAX_BACKDROP_BLURS {
+            self.shrink_pending = true;
         }
-        let target = if count <= self.capacity {
-            self.capacity
-        } else {
-            let max_cap = (device.limits().max_buffer_size.min(u32::MAX as u64) / SLOT) as usize;
-            count
-                .checked_next_power_of_two()
-                .unwrap_or(usize::MAX)
-                .max(MAX_BACKDROP_BLURS)
-                .min(max_cap)
-                .max(self.capacity)
-        };
-        if (!force_recreate && target <= self.capacity) || target == 0 {
-            return self.capacity;
-        }
+    }
+
+    fn replace_uniforms(&mut self, device: &rune_gpu::Device, target: usize) {
         self.uniforms = device.create_buffer(&rune_gpu::BufferDescriptor {
             label: Some("backdrop blur filter uniforms"),
             size: target as u64 * SLOT,
@@ -588,6 +580,47 @@ impl BackdropFilterGpu {
         self.result = None;
         self.result_pyramid_gen = 0;
         self.rotate_pending = false;
+        self.shrink_pending = false;
+    }
+
+    pub(super) fn shrink_to_initial(&mut self, device: &rune_gpu::Device) {
+        if self.capacity <= MAX_BACKDROP_BLURS {
+            self.shrink_pending = false;
+            return;
+        }
+        if self.rotate_pending {
+            self.shrink_pending = true;
+            return;
+        }
+        self.replace_uniforms(device, MAX_BACKDROP_BLURS);
+    }
+
+    pub(super) fn ensure_capacity_or_recreate(
+        &mut self,
+        device: &rune_gpu::Device,
+        count: usize,
+        force_recreate: bool,
+    ) -> usize {
+        let target = if count > self.capacity {
+            let max_cap = (device.limits().max_buffer_size.min(u32::MAX as u64) / SLOT) as usize;
+            count
+                .checked_next_power_of_two()
+                .unwrap_or(usize::MAX)
+                .max(MAX_BACKDROP_BLURS)
+                .min(max_cap)
+                .max(self.capacity)
+        } else if self.shrink_pending {
+            super::plan::pending_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS)
+        } else {
+            super::plan::shrink_uniform_slab_capacity(count, self.capacity, MAX_BACKDROP_BLURS)
+        };
+        if target == 0 || (!force_recreate && target == self.capacity) {
+            if target == self.capacity {
+                self.shrink_pending = false;
+            }
+            return self.capacity;
+        }
+        self.replace_uniforms(device, target);
         self.capacity
     }
 

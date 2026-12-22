@@ -8,12 +8,46 @@ use super::super::*;
 pub(super) fn release_empty_plan_targets(renderer: &mut crate::Renderer, cache_budget: u64) {
     // No layers to plan: what closed at the last frame's end is all this frame keeps or
     // drops, exactly as dev trimmed the pool. Nothing here reads a target's size.
+    use crate::backdrop_blur::BackdropBlurFxExt as _;
+    let any_oversized = renderer.layers.fx.layers_ref().is_some_and(|fx| {
+        fx.drop_shadow.has_oversized_uniforms()
+            || fx.mask.as_ref().is_some_and(mask::MaskPipelines::is_oversized)
+            || fx.cutout.as_ref().is_some_and(cutout::InlineCutoutPipelines::is_oversized)
+            || fx.motion_blur.as_ref().is_some_and(motion_blur::MotionBlurPipelines::is_oversized)
+    }) || renderer.backdrop_blur.blur_ref().is_some_and(|b| b.is_idle() && b.has_oversized_uniforms());
+    if any_oversized {
+        renderer.layers.encode_tracker.prune_finished();
+    }
+    let in_flight = any_oversized
+        && (renderer.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+            || renderer.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0);
+    let device = if any_oversized && !in_flight { renderer.live_device_for_trim() } else { None };
     let fx = renderer.layers.fx.layers_mut().unwrap();
     fx.scroll_fade_blur.release_targets();
-    fx.drop_shadow.release_targets();
+    if any_oversized {
+        fx.drop_shadow.release_targets_and_shrink(device.as_ref(), in_flight);
+        if let Some(m) = fx.mask.as_mut() {
+            match device.as_ref() { Some(dev) => m.shrink_to_initial(dev), None => m.mark_shrink_pending() }
+        }
+        if fx.inline_cutouts.is_empty() && let Some(c) = fx.cutout.as_mut() {
+            match device.as_ref() { Some(dev) => c.shrink_to_initial(dev), None => c.mark_shrink_pending() }
+        }
+        if let Some(mb) = fx.motion_blur.as_mut() && let Some(dev) = device.as_ref() {
+            mb.shrink_to_initial(dev);
+        }
+    } else {
+        fx.drop_shadow.release_targets();
+    }
     fx.blur_atlas.release_targets();
     fx.release_blur_pool();
     fx.trim_retained(0, cache_budget);
+    if let Some(dev) = device.as_ref()
+        && let Some(blur) = renderer.backdrop_blur.blur_mut()
+        && blur.is_idle()
+        && !blur.prev_unsubmitted_flush
+    {
+        blur.shrink_to_initial(dev);
+    }
 }
 
 #[inline(never)]
@@ -85,6 +119,17 @@ pub(super) fn finish_tiled_and_trim(
         if renderer.layers.spare_policy != SparePolicy::STANDARD {
             fx.trim_spare(spare_cap, max_targets);
             let _compacted = fx.compact_spare_slots();
+        }
+    }
+    if renderer.layers.fx.layers_ref().is_some_and(|fx| {
+        fx.inline_cutouts.is_empty()
+            && fx.cutout.as_ref().is_some_and(cutout::InlineCutoutPipelines::is_oversized)
+    }) {
+        let can_shrink = renderer.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) == 0
+            && !renderer.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+            && !renderer.host_hooks.as_ref().is_some_and(|h| h.is_lost());
+        if let Some(fx) = renderer.layers.fx.layers_mut() && let Some(c) = fx.cutout.as_mut() {
+            if can_shrink { c.shrink_to_initial(device); } else { c.mark_shrink_pending(); }
         }
     }
 }
