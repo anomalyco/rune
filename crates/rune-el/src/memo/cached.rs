@@ -662,6 +662,7 @@ fn report_miss(key: &str, same_version: bool, same_provided: bool, reads: &Reads
             Read::SystemChrome(..) => "system_chrome".into(),
             Read::ShortcutsInhibitStatus(..) => "shortcuts_inhibit_status".into(),
             Read::BlurAllowed(..) => "blur_allowed".into(),
+            Read::CurrentUrl(..) => "current_url".into(),
         };
         return eprintln!("rune-miss {key} {why}");
     }

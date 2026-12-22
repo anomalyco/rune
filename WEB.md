@@ -821,7 +821,7 @@ the page's origin and returns true when it handled it; otherwise, and for other 
 browser loads the link with `location.assign`.
 
 For full browser history routing without app-side JavaScript:
-- **`Cx::current_url()`** (and **`rune::web::current_url()`** outside a view, such as inside `App::init`) reads `window.location.href` at startup for deep links and stays synchronized across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`. Views and memos rebuild automatically when it changes.
+- **`Cx::current_url()`** (and **`rune::web::current_url()`** outside a view, such as inside `App::init`) reads `window.location.href` at startup for deep links and stays synchronized across `popstate`, `hashchange`, `Tx::push_url`, and `Tx::replace_url`. Views and memos that read it rebuild automatically when it changes.
 - **`App::on_url_change`** runs when the user navigates with Back or Forward (`popstate`) or changes the URL fragment (`hashchange`), deduplicating `popstate` + `hashchange` double-fires for the same URL and removing both listeners on teardown.
 - **`Tx::push_url`** and **`Tx::replace_url`** (or `rune::web::push_url` / `rune::web::replace_url`) call `history.pushState` / `history.replaceState` safely (rejecting non-HTTP schemes and catching cross-origin `SecurityError` cleanly) and update `Cx::current_url()` without re-firing `App::on_url_change`. On live native windows they are safe no-ops; headless `Runtime` tests can inspect them with `Runtime::current_url`, `Runtime::set_current_url`, `Runtime::notify_url_change`, and `Runtime::take_history_requests`.
 

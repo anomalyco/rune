@@ -71,6 +71,12 @@ impl CxCore {
     }
 
     #[inline]
+    #[doc(hidden)] pub fn current_url(&self) -> Option<&str> {
+        crate::memo::read_current_url(&self.current_url_gen, self.current_url_gen.get());
+        self.current_url.as_deref()
+    }
+
+    #[inline]
     #[doc(hidden)] pub fn blur_allowed(&self) -> bool {
         let value = self.blur_allowed.get();
         self.blur_allowed_read.set(true);
@@ -115,7 +121,8 @@ impl<S> Cx<S> {
     /// [`Runtime::set_current_url`](crate::Runtime::set_current_url),
     /// [`Runtime::notify_url_change`](crate::Runtime::notify_url_change), or
     /// [`Tx::push_url`](crate::Tx::push_url) / [`Tx::replace_url`](crate::Tx::replace_url).
-    /// Views and memos rebuild automatically whenever the current URL changes.
+    /// Views and memos that read this rebuild automatically whenever the current URL changes,
+    /// while memos that do not stay cached.
     ///
     /// ```
     /// # use rune::{Cx, El, Env, Runtime, el};

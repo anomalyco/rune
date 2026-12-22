@@ -348,7 +348,7 @@ impl window_requests::HostState {
         let clean = url.filter(|u| !u.is_empty());
         if self.current_url.as_deref() == clean { return false; }
         self.current_url = clean.map(Rc::from);
-        self.languages_gen = self.languages_gen.wrapping_add(1);
+        self.current_url_gen.set(self.current_url_gen.get().wrapping_add(1));
         true
     }
 
@@ -356,7 +356,7 @@ impl window_requests::HostState {
         let clean = url.filter(|u| !u.is_empty());
         if self.current_url.as_deref() == clean.as_deref() { return false; }
         self.current_url = clean;
-        self.languages_gen = self.languages_gen.wrapping_add(1);
+        self.current_url_gen.set(self.current_url_gen.get().wrapping_add(1));
         true
     }
 }
@@ -422,7 +422,7 @@ impl RuntimeCore {
         /// and its memos.
         pub fn set_window_key(key: Option<&str>);
         /// Sets what [`Cx::current_url`] and [`Self::current_url`] report; a change re-runs the
-        /// view and its memos. Empty strings normalize to `None`.
+        /// view and any memos that read it. Empty strings normalize to `None`.
         pub fn set_current_url(url: Option<&str>);
         /// What [`Cx::titlebar_inset`] reports. Native macOS windows set it from AppKit's buttons on
         /// every resize, full screen included; a change re-runs the view.

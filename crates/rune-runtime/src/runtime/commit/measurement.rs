@@ -63,6 +63,7 @@ use super::*;
     #[doc(hidden)] pub window_key: Option<Rc<str>>,
     #[doc(hidden)] pub window_title: Option<&'a str>,
     #[doc(hidden)] pub current_url: Option<Rc<str>>,
+    #[doc(hidden)] pub current_url_gen: Rc<std::cell::Cell<u64>>,
     #[doc(hidden)] pub viewport: (f32, f32),
     #[doc(hidden)] pub window_size: (f32, f32),
     #[doc(hidden)] pub viewport_metrics: cx::viewport::ViewportMetrics,

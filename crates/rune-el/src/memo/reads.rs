@@ -15,7 +15,7 @@ mod api;
 mod dep_scratch;
 
 #[doc(hidden)] pub use api::{
-    read_a11y_active, read_anchor_placement, read_blur_allowed, read_caret, read_clock_generation, read_edr_headroom,
+    read_a11y_active, read_anchor_placement, read_blur_allowed, read_caret, read_clock_generation, read_current_url, read_edr_headroom,
     read_external_generation,
     read_field_selection, read_keyboard_inset, read_keyboard_resizes_viewport, record_keyboard_shift, read_layout, read_layout_with,
     read_network_status, read_popup_open, read_selection, read_shader_status,
@@ -87,8 +87,8 @@ pub use api::{
     WallWake(Rc<Cell<i128>>, i128),
     /// A `Cx::system_chrome` read: its live shared cell and the preferences it returned.
     SystemChrome(Rc<Cell<crate::SystemChrome>>, crate::SystemChrome),
-    /// A `Cx::shortcuts_inhibit_status` read: its live shared cell and the status it returned.
-    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus), BlurAllowed(Rc<Cell<bool>>, bool),
+    /// A `Cx::shortcuts_inhibit_status`, `Cx::blur_allowed`, or `Cx::current_url` read: its live shared cell and value/generation.
+    ShortcutsInhibitStatus(Rc<Cell<crate::ShortcutsInhibitStatus>>, crate::ShortcutsInhibitStatus), BlurAllowed(Rc<Cell<bool>>, bool), CurrentUrl(Rc<Cell<u64>>, u64),
 }
 
 impl PartialEq for Read {
@@ -119,7 +119,7 @@ impl PartialEq for Read {
             (Read::ExternalGeneration(a, x), Read::ExternalGeneration(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::WallWake(a, x), Read::WallWake(b, y)) => Rc::ptr_eq(a, b) && x == y,
             (Read::SystemChrome(a, x), Read::SystemChrome(b, y)) => Rc::ptr_eq(a, b) && x == y,
-            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y, (Read::BlurAllowed(a, x), Read::BlurAllowed(b, y)) => Rc::ptr_eq(a, b) && x == y,
+            (Read::ShortcutsInhibitStatus(a, x), Read::ShortcutsInhibitStatus(b, y)) => Rc::ptr_eq(a, b) && x == y, (Read::BlurAllowed(a, x), Read::BlurAllowed(b, y)) => Rc::ptr_eq(a, b) && x == y, (Read::CurrentUrl(a, x), Read::CurrentUrl(b, y)) => Rc::ptr_eq(a, b) && x == y,
             _ => false,
         }
     }
@@ -164,7 +164,7 @@ impl Seen {
             Read::ExternalGeneration(cell, generation) => cell.get() == *generation,
             Read::WallWake(cell, deadline_ns) => cell.get() < *deadline_ns,
             Read::SystemChrome(cell, value) => cell.get() == *value,
-            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value, Read::BlurAllowed(cell, value) => cell.get() == *value,
+            Read::ShortcutsInhibitStatus(cell, value) => cell.get() == *value, Read::BlurAllowed(cell, value) => cell.get() == *value, Read::CurrentUrl(cell, generation) => cell.get() == *generation,
         }
     }
 }
@@ -212,7 +212,7 @@ impl Seen {
                     None => *deadline_ns,
                 });
             }
-            Read::SystemChrome(..) => {}
+            Read::SystemChrome(..) | Read::CurrentUrl(..) => {}
             Read::ShortcutsInhibitStatus(..) => replayed.shortcuts_inhibit_status = true, Read::BlurAllowed(..) => replayed.blur_allowed = true,
         }
     }

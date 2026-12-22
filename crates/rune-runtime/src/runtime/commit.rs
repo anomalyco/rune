@@ -10,6 +10,7 @@ macro_rules! measurement {
             window_key: $core.host.window_key.clone(),
             window_title: $core.host.window_title.current(),
             current_url: $core.host.current_url.clone(),
+            current_url_gen: $core.host.current_url_gen.clone(),
             system_reduced_motion: $core.host.system_reduced_motion,
             double_click_interval: $core.double_click_interval,
             pointer_locked: $core.pointer_locked(),
