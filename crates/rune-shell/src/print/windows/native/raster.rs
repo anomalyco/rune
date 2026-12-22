@@ -12,7 +12,9 @@ use rune_win32::Win32::Graphics::Gdi::{
 use rune_win32::Win32::System::Memory::{GlobalLock, GlobalUnlock};
 use rune_win32::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 
-use super::super::{GdiPageCaps, compute_gdi_dest_rect, encode_wide, rgba_to_top_down_bgrx_on_white};
+use super::super::{
+    GdiPageCaps, compute_gdi_dest_rect, encode_wide, rgba_to_top_down_bgrx_on_white_into,
+};
 use super::{DocInfoW, PrintDlgWStruct, resolve_comdlg, resolve_gdi_print};
 use crate::print::{PageOrientation, PrintError, PrintOptions, PrintOutcome, PrintPage, PrintResult};
 
@@ -161,6 +163,9 @@ fn apply_devmode_options(h_dev_mode: HGLOBAL, options: &PrintOptions) {
         SetStretchBltMode(hdc.0, HALFTONE as i32);
     }
 
+    // Reused across pages and dropped when the job finishes or aborts (zero retained RSS).
+    let mut bgrx = Vec::new();
+
     for (index, page) in pages.iter().enumerate() {
         // SAFETY: `hdc.0` has an active print document from `StartDocW`.
         if unsafe { (gdi.start_page)(hdc.0) } <= 0 {
@@ -175,7 +180,7 @@ fn apply_devmode_options(h_dev_mode: HGLOBAL, options: &PrintOptions) {
         }
 
         let dest = compute_gdi_dest_rect(caps, page.width(), page.height(), options.page_margins());
-        let bgrx = rgba_to_top_down_bgrx_on_white(page.rgba());
+        rgba_to_top_down_bgrx_on_white_into(page.rgba(), &mut bgrx);
         let bmi = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
@@ -193,8 +198,9 @@ fn apply_devmode_options(h_dev_mode: HGLOBAL, options: &PrintOptions) {
             bmiColors: [RGBQUAD { rgbBlue: 0, rgbGreen: 0, rgbRed: 0, rgbReserved: 0 }],
         };
 
-        // SAFETY: `bgrx` holds `width * height * 4` bytes matching `bmi`; `hdc.0` has an
-        // active page from `StartPage`.
+        // SAFETY: `bgrx` was just filled with `width * height * 4` bytes matching `bmi`, stays
+        // unmodified across the synchronous `StretchDIBits` call, and `hdc.0` has an active page
+        // from `StartPage`.
         let lines = unsafe {
             StretchDIBits(
                 hdc.0,
