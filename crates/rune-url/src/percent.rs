@@ -54,10 +54,11 @@ const fn splat(byte: u8) -> u64 {
     u64::from_ne_bytes([byte; 8])
 }
 
-/// Sets bit 7 of the lowest zero byte lane in `x` (Mycroft's test).
+/// Sets bit 7 of the lowest zero byte lane in `x` (Mycroft's test; first-match-exact via
+/// `trailing_zeros()`).
 ///
-/// Higher lanes may carry false positives when a lower lane is `0x00` and the adjacent lane is
-/// `0x01`, so callers must read only the lowest set bit via `trailing_zeros`.
+/// Higher lanes can contain false-positive `0x80` bits when a lower lane is `0x00` and the next
+/// lane is `0x01` (producing `0x8080`), so callers must inspect only the lowest set bit.
 #[inline]
 const fn has_zero_byte(x: u64) -> u64 {
     x.wrapping_sub(SWAR_LO) & !x & SWAR_HI

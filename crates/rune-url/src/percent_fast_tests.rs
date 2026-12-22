@@ -294,8 +294,8 @@ fn percent_decode_invalid_escapes_utf8_and_borrow_identity() {
             str::from_utf8(&expected).map(ToOwned::to_owned)
         );
         assert_eq!(
-            percent_decode(input).decode_utf8_lossy().as_ref(),
-            String::from_utf8_lossy(&expected).as_ref()
+            percent_decode(input).decode_utf8_lossy(),
+            String::from_utf8_lossy(&expected)
         );
     }
     let clean_bytes = b"no_percent_across_many_swar_words_123456";
@@ -351,7 +351,7 @@ fn form_decode_parse_and_serialize_edge_cases() {
         ));
     }
     ser.append_key_only("bare key!");
-    ser.extend_keys_only(["clean_k", "x+y"]);
+    ser.extend_keys_only::<_, &str>(["clean_k", "x+y"]);
     let done = ser.finish();
     expected_parts.extend(["bare+key%21".to_owned(), "clean_k".to_owned(), "x%2By".to_owned()]);
     assert_eq!(done.as_str(), format!("https://example.com/search?{}", expected_parts.join("&")));
@@ -388,8 +388,8 @@ fn deterministic_fuzz_parity_percent_and_form() {
             ref_decode_strict(&buf).as_deref()
         );
         assert_eq!(
-            percent_decode(&buf).decode_utf8_lossy().as_ref(),
-            String::from_utf8_lossy(&expected_dec).as_ref()
+            percent_decode(&buf).decode_utf8_lossy(),
+            String::from_utf8_lossy(&expected_dec)
         );
         let set = ALL_SETS[(next() as usize) % ALL_SETS.len()];
         let enc_cow: Cow<'_, str> = percent_encode(&buf, set).into();
