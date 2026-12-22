@@ -820,11 +820,11 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     assert_eq!(rt.tree.present_count(), present);
     for (i, &(id, taffy, parent)) in prefix_before.iter().enumerate() {
         assert_eq!((rt.tree.node(i).id, rt.tree.node(i).taffy, rt.tree.node(i).parent()), (id, taffy, parent));
-        assert_eq!(rt.tree.node_index.get(&id), Some(&i));
+        assert_eq!(rt.tree.node_index.get(&id), Some(i));
     }
-    let slow_idx = *rt.tree.node_index.get(&slow_id).expect("slow exit must still be alive");
+    let slow_idx = rt.tree.node_index.get(&slow_id).expect("slow exit must still be alive");
     assert!(rt.tree.is_exiting(slow_idx) && rt.tree.node(slow_idx).id == slow_id);
-    if let Some(&child_idx) = rt.tree.node_index.get(&slow_child_id) {
+    if let Some(child_idx) = rt.tree.node_index.get(&slow_child_id) {
         assert_eq!(rt.tree.node(child_idx).parent(), Some(slow_idx));
     }
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
@@ -939,7 +939,7 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     rt.frame(1.0 / 60.0);
     assert!(rt.tree.has_portal);
     assert!(rt.tree.node_index.contains_key(&host_id), "host must remain while exiting");
-    let pop_idx = *rt.tree.node_index.get(&pop_id).expect("relocated portal must remain mounted");
+    let pop_idx = rt.tree.node_index.get(&pop_id).expect("relocated portal must remain mounted");
     assert!(rt.tree.is_present(pop_idx));
     assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
 

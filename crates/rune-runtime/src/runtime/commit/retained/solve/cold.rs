@@ -236,7 +236,7 @@ impl Measurement<'_> {
             for (&id, r) in rw {
                 let target_slot = {
                     let tree: &types::TreeState = &self.tree;
-                    tree.node_index.get(&id).copied().filter(|&i| {
+                    tree.node_index.get(&id).filter(|&i| {
                         tree.is_present(i)
                             && (r.live || r.width != self.curr_geom(&*taffy).w(tree.node(i)))
                             && !plans.iter().any(|p| {

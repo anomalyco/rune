@@ -290,7 +290,7 @@ pub(super) fn ensure_node_index_for_solve(tree: &mut types::TreeState, preserve_
         #[cfg(debug_assertions)]
         for (j, n) in tree.iter_present_slot_nodes() {
             debug_assert!(
-                n.id != NodeId(0) && tree.node_index.get(&n.id).copied() == Some(j),
+                n.id != NodeId(0) && tree.node_index.get(&n.id) == Some(j),
                 "place_in_place node_index mismatch at node {j}"
             );
         }

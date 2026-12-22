@@ -450,7 +450,7 @@ impl RuntimeCore {
             let Self { scroll, scene, tree, .. } = self;
             scroll.scrolls.retain(|id, _| {
                 scene.contains(*id)
-                    && tree.node_index.get(id).and_then(|&i| tree.get_node(i)).is_some_and(|n| n.scroll.is_some())
+                    && tree.node_index.get(id).and_then(|i| tree.get_node(i)).is_some_and(|n| n.scroll.is_some())
             });
             let scrolls = &scroll.scrolls;
             scroll.requests.prune_missing_viewport(|id| scrolls.contains_key(&id));
@@ -463,7 +463,7 @@ impl RuntimeCore {
                     .path_ids
                     .get(path.as_str())
                     .and_then(|id| self.tree.node_index.get(id))
-                    .and_then(|&i| self.tree.get_node(i));
+                    .and_then(|i| self.tree.get_node(i));
                 if !node.is_some_and(|n| n.virtual_list()) {
                     detached.push((path.clone(), node.is_some()));
                 }
@@ -482,7 +482,7 @@ impl RuntimeCore {
                 tree.path_ids
                     .get(path)
                     .and_then(|id| tree.node_index.get(id))
-                    .and_then(|&i| tree.get_node(i))
+                    .and_then(|i| tree.get_node(i))
                     .is_some_and(|n| !n.virtual_list())
             });
         }
@@ -492,7 +492,7 @@ impl RuntimeCore {
                 tree.path_ids
                     .get(path)
                     .and_then(|id| tree.node_index.get(id))
-                    .and_then(|&i| tree.get_node(i))
+                    .and_then(|i| tree.get_node(i))
                     .is_some_and(|n| n.virtual_items())
             });
         }

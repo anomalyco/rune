@@ -354,7 +354,7 @@ impl Measurement<'_> {
         let Some(&node_id) = tree.path_ids.get(entry.path.as_str()) else {
             return Err(RetainedFallbackReason::ParentMissing);
         };
-        let Some(&container_slot) = tree.node_index.get(&node_id) else {
+        let Some(container_slot) = tree.node_index.get(&node_id) else {
             return Err(RetainedFallbackReason::ParentMissing);
         };
         if container_slot == root_slot || !tree.is_present(container_slot) {

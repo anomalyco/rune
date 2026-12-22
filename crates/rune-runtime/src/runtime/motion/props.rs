@@ -224,7 +224,7 @@ use super::*;
 fn land_group_fades_cold(scene: &mut Scene, nodes: &mut [Node], node_index: &NodeIndex) {
     let landed: Vec<usize> = scene.store().events().iter()
         .filter_map(|e| match *e {
-            rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node).copied(),
+            rune_motion::MotionEvent::Settled { node, prop, .. } if prop == P_GROUP_REST.id => node_index.get(&node),
             _ => None,
         })
         .filter(|&i| nodes[i].group_fade() && !scene.store().is_animating(nodes[i].id, P_GROUP_REST))

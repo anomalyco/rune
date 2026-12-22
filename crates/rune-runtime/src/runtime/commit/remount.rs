@@ -384,7 +384,7 @@ impl Measurement<'_> {
             if eligibility::virtual_list_blocker(
                 &*self.tree, self.virtual_items, self.retained, path, v,
             ).is_none() {
-                let idx = self.tree.node_index[&self.tree.path_ids[path.as_str()]];
+                let idx = self.tree.node_index.get(&self.tree.path_ids[path.as_str()]).expect("node not indexed");
                 push_ordered_path(&mut plan_scratch.ordered_virtuals, &mut ordered_count, idx, path);
             } else {
                 self.record_skipped_list(path.as_str(), &mut skipped);
@@ -404,7 +404,7 @@ impl Measurement<'_> {
             let (old_list_idx, path) = (*old_list_idx, path.as_str());
             let Some(v) = self.virtuals.get_mut(path) else { continue };
             let scroll_id = self.tree.path_ids[v.scroll_path.as_str()];
-            let scroll_idx = self.tree.node_index[&scroll_id];
+            let scroll_idx = self.tree.node_index.get(&scroll_id).expect("node not indexed");
 
             let horizontal = v.horizontal;
             let scroll_node = self.tree.node(scroll_idx);

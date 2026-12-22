@@ -703,7 +703,7 @@ fn collect_offscreen_pin(
 /// and `node_index` when they name a present node at `path`.
 fn node_at(tree: &types::TreeState, path: &str, keep: impl Fn(&Node) -> bool) -> Option<usize> {
     let scan = || tree.find_present_slot(|n| n.path == path && keep(n));
-    let found = tree.path_ids.get(path).and_then(|id| tree.node_index.get(id)).copied()
+    let found = tree.path_ids.get(path).and_then(|id| tree.node_index.get(id))
         .filter(|&i| tree.is_present(i) && { let n = tree.node(i); n.path == path && keep(n) })
         .or_else(scan);
     #[cfg(any(test, feature = "test-helpers"))]

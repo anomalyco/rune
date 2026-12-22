@@ -102,7 +102,6 @@ impl RuntimeCore {
             commit.virtuals.retain(|path, _| {
                 !tree.path_ids.get(path.as_str())
                     .and_then(|id| tree.node_index.get(id))
-                    .copied()
                     .filter(|&i| tree.is_present(i))
                     .is_some_and(|i| !tree.node(i).virtual_list())
             });

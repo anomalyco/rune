@@ -453,7 +453,7 @@ pub(super) fn match_plain_root(
                 let cand = tree
                     .path_ids
                     .get(path_buf.as_str())
-                    .and_then(|id| tree.node_index.get(id).copied())
+                    .and_then(|id| tree.node_index.get(id))
                     .filter(|&s| matches_key(s, k));
                 path_buf.truncate(prev_len);
                 cand?

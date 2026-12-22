@@ -83,7 +83,6 @@ fn resolve_path_and_id_miss_cold(
         let live_slot = tree
             .node_index
             .get(&id)
-            .copied()
             .filter(|&s| tree.is_alive(s) && tree.node(s).id == id);
         if taffy.is_used_this_commit(id.0)
             || live_slot.is_some_and(|s| !in_commit_scope(tree, scope_parent, s))

@@ -77,7 +77,7 @@ fn growth_run_keeps_feather_mask_on_zero_dt_mount_and_across_row_seams() {
         for k in 0..3 {
             if prev_h[k] <= 1e-4 && hs[k] > 1e-4 && hs[k] < 29.9 {
                 seam_crossed[k] = true;
-                let idx = run.rt.tree.node_index[&ids[k]];
+                let idx = run.rt.tree.node_index.get(&ids[k]).expect("node not indexed");
                 let feather = run.rt.core().growth_feather(idx);
                 assert!(
                     masks[k] > 0.5 && feather > 1.0,
@@ -380,7 +380,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         let dt = next_dt(&rt);
         rt.frame(dt);
         frames += 1;
-        let idx = rt.tree.node_index[&msg_id];
+        let idx = rt.tree.node_index.get(&msg_id).expect("node not indexed");
         let withheld = rt.node_local(idx).h - rt.motion.grows[&msg_id].target;
         assert!(withheld > 1.0, "expected stream_height_lag withheld > 1 pt, got {withheld}");
     }
@@ -388,7 +388,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         !rt.animating && rt.wake_deadline().is_none(),
         "streaming row settled to 0 Hz with no pending wake during pause"
     );
-    let settled_idx = rt.tree.node_index[&msg_id];
+    let settled_idx = rt.tree.node_index.get(&msg_id).expect("node not indexed");
     let settled_withheld = rt.node_local(settled_idx).h - rt.motion.grows[&msg_id].target;
     assert!(settled_withheld > 5.0, "partial trailing line still withholds {settled_withheld} pt");
     assert_eq!(
@@ -415,7 +415,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         let dt = next_dt(&rt);
         rt.frame(dt);
         guard += 1;
-        let idx = rt.tree.node_index[&msg_id];
+        let idx = rt.tree.node_index.get(&msg_id).expect("node not indexed");
         let g = &rt.motion.grows[&msg_id];
         let withheld = rt.node_local(idx).h - g.target;
         assert!(withheld > 1.0, "expected trailing line to stay partially withheld, got {withheld}");
@@ -442,7 +442,7 @@ fn streaming_withheld_line_uses_soft_feather_while_moving_and_clears_at_0hz_rest
         saw_withheld_only_feather,
         "expected withheld_floor feather boost while word reveal is still fading after GrowTrack settles"
     );
-    let end_idx = rt.tree.node_index[&msg_id];
+    let end_idx = rt.tree.node_index.get(&msg_id).expect("node not indexed");
     assert_eq!(
         rt.paint.row_mask[end_idx],
         GrowthSpec::default().edge.floor,

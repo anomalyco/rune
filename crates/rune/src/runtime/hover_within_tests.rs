@@ -104,7 +104,7 @@ fn within_next_oracle(core: &RuntimeCore, top: Option<usize>) -> (Vec<usize>, Ve
     let has = |list: &[usize], path: &str| list.iter().any(|&j| core.tree.node(j).path == path);
     if let Some(top) = top {
         core.for_each_live_hit_id_oracle(|id| {
-            if let Some((i, n)) = core.tree.node_index.get(&id).map(|&i| (i, core.tree.node(i)))
+            if let Some((i, n)) = core.tree.node_index.get(&id).map(|i| (i, core.tree.node(i)))
                 && core.allowed(i)
                 && n.handlers.get().is_some_and(|h| h.on_hover_change.is_some())
                 && core.node_holds(i, top)

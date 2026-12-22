@@ -18,9 +18,9 @@ fn scan_present_nodes_at_path<'p>(tree: &types::TreeState, path: &str, pred: &mu
 #[inline(never)]
 fn any_present_node_at_path_dyn(tree: &types::TreeState, path: &str, pred: &mut dyn FnMut(usize, &Node) -> bool) -> bool {
     let unique_index = tree.node_index.len() == tree.live_len();
-    let index_matches = tree.root_slot().is_none_or(|r| tree.get_node(r).is_some_and(|n0| tree.node_index.get(&n0.id) == Some(&r)));
+    let index_matches = tree.root_slot().is_none_or(|r| tree.get_node(r).is_some_and(|n0| tree.node_index.get(&n0.id) == Some(r)));
     let found = if let Some(id) = tree.path_ids.get(path)
-        && let Some(&j) = tree.node_index.get(id)
+        && let Some(j) = tree.node_index.get(id)
         && tree.is_present(j)
         && tree.node(j).path == path
     {

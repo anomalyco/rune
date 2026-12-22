@@ -27,7 +27,7 @@ fn brute_top_hit_where(core: &RuntimeCore, x: f32, y: f32, accept: impl Fn(usize
         if !core.hit_contains(id, r, x, y) {
             return None;
         }
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i) && accept(i)).then_some(i)
     })
 }
@@ -159,7 +159,7 @@ fn brute_chain_start(core: &RuntimeCore, x: f32, y: f32, skip_wheel_below: bool)
         if !core.hit_contains(id, r, x, y) {
             return None;
         }
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         let ok = !skip_wheel_below || !core.tree.node(i).handlers.wheel_passes_below;
         (!core.subtree_exiting(i) && core.allowed(i) && ok).then_some(i)
     })
@@ -175,7 +175,7 @@ fn brute_collect_hits(
     let mut out = Vec::new();
     let mut seen = HashSet::default();
     let resolve = |id: NodeId| {
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i)).then_some(i)
     };
     let mut push = |id: NodeId, r: [f32; 4]| {
@@ -250,7 +250,7 @@ fn assert_point_parity(core: &RuntimeCore, x: f32, y: f32, label: &str) {
     assert_eq!(got_help, want_help, "{label}: top_help_at({x}, {y})");
 
     let resolve = |id: NodeId| {
-        let i = *core.tree.node_index.get(&id)?;
+        let i = core.tree.node_index.get(&id)?;
         (!core.subtree_exiting(i) && core.allowed(i)).then_some(i)
     };
     let want_drop_or_hit = core.hit.top_drop_or_hit(|id, r| core.hit_contains(id, r, x, y), resolve);

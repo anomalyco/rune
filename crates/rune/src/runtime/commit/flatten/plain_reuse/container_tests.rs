@@ -245,8 +245,8 @@ fn assert_plain_parity<S: 'static>(rt: &Runtime<S>, fresh: &Runtime<S>, label: &
     }
     assert_eq!(a.hit.hits.len(), b.hit.hits.len(), "{label}: hit len mismatch");
     for (idx, ((ida, ra), (idb, rb))) in a.hit.hits.iter().zip(&b.hit.hits).enumerate() {
-        let pa = a.tree.node_index.get(ida).map(|&i| a.tree.node(i).path.as_str());
-        let pb = b.tree.node_index.get(idb).map(|&i| b.tree.node(i).path.as_str());
+        let pa = a.tree.node_index.get(ida).map(|i| a.tree.node(i).path.as_str());
+        let pb = b.tree.node_index.get(idb).map(|i| b.tree.node(i).path.as_str());
         assert_eq!(pa, pb, "{label}: hit path at {idx}");
         assert_eq!(ra.map(f32::to_bits), rb.map(f32::to_bits), "{label}: hit rect at {idx}");
     }

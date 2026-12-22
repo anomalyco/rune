@@ -531,7 +531,6 @@ impl TreeState {
         exiting_boxes.retain(|id, _| {
             node_index
                 .get(id)
-                .copied()
                 .filter(|&i| i < slots.len() && alive.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0))
                 .is_some_and(|i| slots[i].geom_flags.is_exiting())
         });

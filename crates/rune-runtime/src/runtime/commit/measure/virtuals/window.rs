@@ -50,7 +50,7 @@ impl Measurement<'_> {
     #[doc(hidden)] pub fn committed_node(&self, path: &str) -> Option<usize> {
         // The index can describe a retried pass's nodes rather than the last commit's: check.
         let id = *self.tree.path_ids.get(path)?;
-        let at = self.tree.node_index.get(&id).copied().filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == id));
+        let at = self.tree.node_index.get(&id).filter(|&i| self.tree.get_node(i).is_some_and(|n| n.id == id));
         at.or_else(|| self.tree.find_slot(|n| n.path == path))
     }
 

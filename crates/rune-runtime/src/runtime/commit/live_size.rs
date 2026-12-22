@@ -555,7 +555,7 @@ impl RuntimeCore {
 
     #[inline]
     fn mounted_live_node(&self, id: NodeId) -> Option<usize> {
-        let &idx = self.tree.node_index.get(&id)?;
+        let idx = self.tree.node_index.get(&id)?;
         (self.tree.is_present(idx)
             && self.tree.node(idx).id == id
             && self.scene.contains(id)

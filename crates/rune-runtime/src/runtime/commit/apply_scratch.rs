@@ -493,7 +493,7 @@ impl RuntimeCore {
             let Some(&list_id) = tree.path_ids.get(list_path.as_str()) else {
                 continue;
             };
-            let Some(&li) = tree.node_index.get(&list_id) else {
+            let Some(li) = tree.node_index.get(&list_id) else {
                 continue;
             };
             if !tree.is_present(li) {
@@ -548,7 +548,7 @@ impl RuntimeCore {
             }
         }
         for item_path in commit.virtual_items.keys() {
-            let Some(&ii) = tree
+            let Some(ii) = tree
                 .path_ids
                 .get(item_path.as_str())
                 .and_then(|id| tree.node_index.get(id))

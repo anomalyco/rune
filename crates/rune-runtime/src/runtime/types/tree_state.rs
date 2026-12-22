@@ -566,11 +566,11 @@ impl TreeState {
 
     #[inline]
     #[doc(hidden)] pub fn index_of_id(&self, id: NodeId) -> Option<usize> {
-        self.node_index.get(&id).copied()
+        self.node_index.get(&id)
     }
     #[inline]
     #[doc(hidden)] pub fn node_by_id(&self, id: NodeId) -> Option<&Node> {
-        self.get_node(*self.node_index.get(&id)?)
+        self.get_node(self.node_index.get(&id)?)
     }
     #[inline]
     #[doc(hidden)] pub fn id_of_path(&self, path: &str) -> Option<NodeId> {
@@ -583,7 +583,6 @@ impl TreeState {
         self.path_ids
             .get(path)
             .and_then(|id| self.node_index.get(id))
-            .copied()
             .filter(|&i| self.get_node(i).is_some_and(|n| n.path == path))
     }
 
@@ -633,7 +632,7 @@ impl TreeState {
         let old = std::mem::take(&mut self.exit_slots);
         let limit = old.len();
         for (&id, &first) in &old {
-            let Some(&ei) = self.node_index.get(&id) else {
+            let Some(ei) = self.node_index.get(&id) else {
                 continue;
             };
             let mut target = first;
@@ -648,7 +647,7 @@ impl TreeState {
                 target = next;
             }
             if target != id
-                && let Some(&ti) = self.node_index.get(&target)
+                && let Some(ti) = self.node_index.get(&target)
                 && self.is_alive(ti)
                 && self.is_alive(ei)
                 && self.slots[ti].parent() == self.slots[ei].parent()

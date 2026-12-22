@@ -15,7 +15,7 @@ fn assert_node_index_exact<S: 'static>(rt: &Runtime<S>, label: &str) {
     assert_eq!(index.len(), tree.live_len(), "{label}: node_index len mismatch");
     for (i, n) in tree.iter_slot_nodes() {
         assert_eq!(
-            index.get(&n.id).copied(),
+            index.get(&n.id),
             Some(i),
             "{label}: node_index mismatch at node {i} ({:?})",
             n.path.as_str(),
