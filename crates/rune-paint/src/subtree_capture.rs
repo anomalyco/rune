@@ -15,6 +15,8 @@ use crate::{
     ShaderPending, ShaderSpec, shader_consts,
 };
 
+mod cull;
+
 /// Sentinel placed in `Instance::params[3]` on a `Kind::Layer` marker carrying a custom element
 /// shader (distinct from `0.0` plain layers and `1.0` `El::cache` layers).
 pub const LAYER_SHADER_PARAM: f32 = 2.0;
@@ -182,38 +184,12 @@ pub struct CaptureTile {
 
 impl<S: Clone> SubtreeCapture<S> {
     /// Returns a cloned capture shifted so device-pixel sub-rectangle `(x, y, width, height)`
-    /// maps to `(0, 0, width, height)`, translating attached layer-effect draws and refreshing
+    /// maps to `(0, 0, width, height)`, culling off-tile instances and disjoint or empty layer
+    /// scopes, translating and remapping attached layer-effect and backdrop draws, and refreshing
     /// their packed opening-layer `state_hash` markers.
     #[doc(hidden)]
     pub fn shifted_tile(&self, x: u32, y: u32, width: u32, height: u32) -> Self {
-        let mut out = self.clone();
-        out.size = (width, height);
-        if x == 0 && y == 0 {
-            return out;
-        }
-        let (dx, dy) = (-(x as f32), -(y as f32));
-        for inst in &mut out.instances {
-            inst.translate(dx, dy);
-        }
-        macro_rules! shift_draws {
-            ($draws:expr) => {
-                for d in &mut $draws {
-                    d.translate(dx, dy);
-                    if let Some(inst) = out.instances.get_mut(d.layer_instance as usize) {
-                        inst.uv = crate::pack_u64_f32(d.state_hash);
-                    }
-                }
-            };
-        }
-        shift_draws!(out.element_shaders);
-        shift_draws!(out.layer_masks);
-        shift_draws!(out.layer_motion_blurs);
-        shift_draws!(out.layer_scroll_fade_blurs);
-        shift_draws!(out.layer_drop_shadows);
-        for d in &mut out.effect_backdrops {
-            d.translate(dx, dy);
-        }
-        out
+        cull::shifted_tile(self, x, y, width, height)
     }
 }
 
