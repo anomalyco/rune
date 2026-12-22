@@ -446,6 +446,7 @@ fn wrapper_bounds_and_run_role_change_emit_on_untouched_document() {
         let mut doc = Node::new(Role::Document);
         doc.set_children(vec![wrap_id]);
         let mut wrap = Node::new(Role::GenericContainer);
+        wrap.set_bounds(Rect::new(0.0, 0.0, 100.0, 20.0));
         wrap.set_children(vec![run_id]);
         let mut adapter = active_adapter(full_update(
             root_id,
@@ -459,7 +460,7 @@ fn wrapper_bounds_and_run_role_change_emit_on_untouched_document() {
         ));
         let doc_vvid = adapter.register_virtual_view_for_test(doc_id);
         let mut wrap_moved = wrap;
-        wrap_moved.set_bounds(Rect::new(0.0, 4.0, 50.0, 20.0));
+        wrap_moved.set_bounds(Rect::new(0.0, 10.0, 100.0, 30.0));
         let mut run_as_label = Node::new(Role::Label);
         run_as_label.set_value("A");
         let updates = if wrapper_first {
