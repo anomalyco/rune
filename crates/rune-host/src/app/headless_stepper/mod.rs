@@ -8,14 +8,43 @@
 #[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
 use std::sync::Arc;
 
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+// Route browser `wasm32-unknown-unknown` builds that only enable default `devtools` to the
+// uninhabited `stepper/stub` (matching `rune-devtools::tooling::headless`), keeping native,
+// WASI, `tooling`, `hot`, `test`, and `test-hooks` builds on the full stepper modules.
+// `HdrEncoder`, `HeadlessWake`, and `clamped_dims_px` stay on the wider `devtools` gate for
+// `ToolingHooks` and `rune-devtools` re-exports.
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(feature = "devtools", not(all(target_arch = "wasm32", target_os = "unknown"))),
+    test,
+    feature = "test-hooks",
+))]
 #[doc(hidden)] pub mod gpu_sink;
 #[doc(hidden)] pub mod rgba;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(feature = "devtools", not(all(target_arch = "wasm32", target_os = "unknown"))),
+    test,
+    feature = "test-hooks",
+))]
 #[doc(hidden)] pub mod shutter;
-#[cfg(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks"))]
+#[cfg(any(
+    feature = "tooling",
+    feature = "hot",
+    all(feature = "devtools", not(all(target_arch = "wasm32", target_os = "unknown"))),
+    test,
+    feature = "test-hooks",
+))]
 #[doc(hidden)] pub mod stepper;
-#[cfg(not(any(feature = "tooling", feature = "devtools", test, feature = "test-hooks")))]
+#[cfg(not(any(
+    feature = "tooling",
+    feature = "hot",
+    all(feature = "devtools", not(all(target_arch = "wasm32", target_os = "unknown"))),
+    test,
+    feature = "test-hooks",
+)))]
 #[doc(hidden)] pub mod stepper {
     mod stub;
     pub use stub::HeadlessStepper;
