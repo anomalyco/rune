@@ -16,45 +16,154 @@
 //! Every change is at the end of the source, so source offsets (block starts, highlights, task
 //! markers) mean the same in the parse. A finished document never comes here.
 
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+
 use super::*;
 use super::parser::{ParsedDoc, Scope, Tail, parse_doc_with_refs, probe_doc_tail};
+use crate::search::{eq_byte, read_u64_le};
 
-/// Capacity cap for the reusable thread-local scratch buffer used to assemble patched streaming
-/// views (`kept + closers`, `cut + "|"`) without per-token heap allocations.
+/// Steady-state and active-trim capacity caps for pooled streaming scratch buffers.
 const STREAM_SCRATCH_CAP: usize = 64 * 1024;
+const ACTIVE_TRIM_VIEW_CAP: usize = 4 * 1024;
+const MAX_RETAINED_CLOSERS_CAP: usize = 1024;
+const ACTIVE_TRIM_CLOSERS_CAP: usize = 256;
+const MAX_RETAINED_VEC_CAP: usize = 128;
+const ACTIVE_TRIM_VEC_CAP: usize = 32;
 
-rune_core::tls::thread_local! {
-    static STREAM_SCRATCH: RefCell<String> = const { RefCell::new(String::new()) };
+#[derive(Default)]
+struct StreamScratch {
+    view: String,
+    open_stack: Vec<Open>,
+    closers: String,
+    markers: Vec<Range<usize>>,
 }
 
-/// Runs `f` on the concatenation of `a` and `b`, reusing a thread-local buffer capped at
-/// [`STREAM_SCRATCH_CAP`] (falling back to a local `String` when larger or re-entrant).
-fn with_stream_scratch<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
-    let need = a.len() + b.len();
-    if need <= STREAM_SCRATCH_CAP {
-        let mut f = Some(f);
-        let hit = STREAM_SCRATCH.with(|cell| {
-            let Ok(mut buf) = cell.try_borrow_mut() else {
-                return None;
-            };
-            buf.clear();
-            buf.reserve(need);
-            buf.push_str(a);
-            buf.push_str(b);
-            let res = f.take().unwrap()(&buf);
-            buf.clear();
-            if buf.capacity() > STREAM_SCRATCH_CAP {
-                buf.shrink_to(STREAM_SCRATCH_CAP);
+rune_core::tls::thread_local! {
+    static STREAM_SCRATCH: RefCell<Option<StreamScratch>> = const { RefCell::new(None) };
+    static STREAM_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static STREAM_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Clears `buf` and shrinks it to `max_cap`, dropping it if the allocator stays above `max_cap`.
+#[inline]
+pub(super) fn clear_and_cap_vec<T>(buf: &mut Vec<T>, max_cap: usize) -> bool {
+    buf.clear();
+    if buf.capacity() > max_cap {
+        buf.shrink_to(max_cap);
+        if buf.capacity() > max_cap { *buf = Vec::new(); }
+    }
+    buf.capacity() > 0
+}
+
+#[inline]
+fn clear_and_cap_string(buf: &mut String, max_cap: usize) -> bool {
+    buf.clear();
+    if buf.capacity() > max_cap {
+        buf.shrink_to(max_cap);
+        if buf.capacity() > max_cap { *buf = String::new(); }
+    }
+    buf.capacity() > 0
+}
+
+#[inline]
+fn clear_and_cap_scratch(s: &mut StreamScratch, view: usize, closers: usize, vecs: usize) -> bool {
+    let kv = clear_and_cap_string(&mut s.view, view);
+    let ks = clear_and_cap_vec(&mut s.open_stack, vecs);
+    let kc = clear_and_cap_string(&mut s.closers, closers);
+    let km = clear_and_cap_vec(&mut s.markers, vecs);
+    kv || ks || kc || km
+}
+
+#[inline]
+fn take_scratch() -> Option<StreamScratch> {
+    STREAM_SCRATCH.try_with(|c| c.try_borrow_mut().ok().and_then(|mut s| s.take())).ok().flatten()
+}
+
+#[inline]
+fn bump_rest_epoch() -> Option<u64> {
+    STREAM_REST_EPOCH.try_with(|e| { let n = e.get().wrapping_add(1); e.set(n); n }).ok()
+}
+
+fn park_scratch(scratch: StreamScratch, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    STREAM_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_none()
+                && STREAM_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) == expected_epoch
+            {
+                *slot = incoming.take();
             }
-            Some(res)
-        });
-        if let Some(res) = hit {
-            return res;
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn trim_stream_scratch() {
+    let epoch = bump_rest_epoch();
+    let Some(mut scratch) = take_scratch() else { return };
+    let Some(epoch) = epoch else { drop(scratch); return };
+    if clear_and_cap_scratch(&mut scratch, ACTIVE_TRIM_VIEW_CAP, ACTIVE_TRIM_CLOSERS_CAP, ACTIVE_TRIM_VEC_CAP) {
+        park_scratch(scratch, epoch);
+    }
+}
+
+fn release_stream_scratch() {
+    bump_rest_epoch();
+    let evicted = take_scratch();
+    drop(evicted);
+}
+
+#[cold]
+#[inline(never)]
+fn register_hooks() {
+    register_thread_trim_hook(trim_stream_scratch);
+    register_thread_rest_hook(release_stream_scratch);
+}
+
+struct StreamScratchGuard { scratch: StreamScratch, rest_epoch: u64 }
+
+impl Drop for StreamScratchGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() { return; }
+        let stale = self.rest_epoch.wrapping_add(1);
+        if STREAM_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch { return; }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if clear_and_cap_scratch(&mut scratch, STREAM_SCRATCH_CAP, MAX_RETAINED_CLOSERS_CAP, MAX_RETAINED_VEC_CAP) {
+            park_scratch(scratch, self.rest_epoch);
         }
-        let mut local = String::with_capacity(need);
-        local.push_str(a);
-        local.push_str(b);
-        return f.take().unwrap()(&local);
+    }
+}
+
+/// Runs `f` with a cleared [`StreamScratch`] taken from TLS, or a fresh fallback on re-entry,
+/// borrow contention, or TLS teardown.
+fn with_stream_scratch<R>(f: impl FnOnce(&mut StreamScratch) -> R) -> R {
+    if !STREAM_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+        register_hooks();
+    }
+    let rest_epoch = STREAM_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+    let mut scratch = take_scratch().unwrap_or_default();
+    scratch.view.clear();
+    scratch.open_stack.clear();
+    scratch.closers.clear();
+    scratch.markers.clear();
+    let mut guard = StreamScratchGuard { scratch, rest_epoch };
+    let out = f(&mut guard.scratch);
+    drop(guard);
+    out
+}
+
+fn with_concat<R>(buf: &mut String, a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
+    let need = a.len().saturating_add(b.len());
+    if need <= STREAM_SCRATCH_CAP {
+        buf.clear();
+        buf.reserve(need);
+        buf.push_str(a);
+        buf.push_str(b);
+        let out = f(buf);
+        buf.clear();
+        return out;
     }
     let mut local = String::with_capacity(need);
     local.push_str(a);
@@ -62,17 +171,75 @@ fn with_stream_scratch<R>(a: &str, b: &str, f: impl FnOnce(&str) -> R) -> R {
     f(&local)
 }
 
-/// Whether `src` contains any byte that can trigger [`held_table`] or [`close_tail`]. When
-/// `false`, streaming parsing is guaranteed to equal an unpatched [`parse_doc_with_refs`].
+#[inline]
+fn rfind_nl(bytes: &[u8]) -> Option<usize> {
+    let mut i = bytes.len();
+    while i >= 8 {
+        i -= 8;
+        let mask = eq_byte(read_u64_le(&bytes[i..]), b'\n');
+        if mask != 0 {
+            return Some(i + (7 - (mask.leading_zeros() >> 3) as usize));
+        }
+    }
+    bytes[..i].iter().rposition(|&b| b == b'\n')
+}
+
+/// Byte offset after the last `'\n'`-terminated CommonMark-blank line (`' '`, `'\t'`, `'\r'`),
+/// never treating the trailing slice after the final `'\n'` as blank, or `0` if none.
+#[inline]
+fn last_cm_blank_end(bytes: &[u8]) -> usize {
+    let mut next = rfind_nl(bytes);
+    while let Some(nl) = next {
+        let prev = rfind_nl(&bytes[..nl]);
+        if bytes[prev.map_or(0, |i| i + 1)..nl].iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r')) {
+            return nl + 1;
+        }
+        next = prev;
+    }
+    0
+}
+
+#[inline]
+fn is_blank_or_quote(bytes: &[u8]) -> bool {
+    bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
+}
+
+#[inline]
+fn has_marker<const ALL: bool>(bytes: &[u8]) -> bool {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for chunk in chunks {
+        let w = u64::from_le_bytes(*chunk);
+        let mut mask = eq_byte(w, b'`') | eq_byte(w, b'[');
+        if ALL {
+            mask |= eq_byte(w, b'!') | eq_byte(w, b'*') | eq_byte(w, b'_') | eq_byte(w, b'~');
+        }
+        if mask != 0 { return true; }
+    }
+    tail.iter().any(|&b| matches!(b, b'`' | b'[') || (ALL && matches!(b, b'!' | b'*' | b'_' | b'~')))
+}
+
+/// Whether `src` can trigger [`held_table`] or [`close_tail_into`]. When `false`, streaming
+/// parsing is guaranteed to equal an unpatched [`parse_doc_with_refs`].
 fn may_need_stream_patch(src: &str) -> bool {
     let body = src.strip_suffix('\n').unwrap_or(src);
-    let last_line_start = body.rfind('\n').map_or(0, |i| i + 1);
-    if body[last_line_start..].trim_start().starts_with('|') {
-        return true;
+    let last_line_start = rfind_nl(body.as_bytes()).map_or(0, |i| i + 1);
+    if body[last_line_start..].trim_start().starts_with('|') { return true; }
+    let bytes = src.as_bytes();
+    let after_blank = last_cm_blank_end(bytes);
+    if after_blank == 0 { return has_marker::<true>(bytes); }
+    if !is_blank_or_quote(&bytes[after_blank..]) { return has_marker::<true>(&bytes[after_blank..]); }
+    // Trailing blank lines or empty `>` quotes leave `Tail` on the preceding block. `Scope::Para`
+    // returns `None` across a blank line, while `Scope::Line`/`Scope::Cell` clear at `'\n'` unless
+    // an unclosed code span (`` ` ``) or link destination (`[...](...`) broke before it.
+    let mut prev_nl = rfind_nl(&bytes[..after_blank - 1]);
+    while let Some(nl) = prev_nl {
+        let earlier = rfind_nl(&bytes[..nl]);
+        if !is_blank_or_quote(&bytes[earlier.map_or(0, |i| i + 1)..nl]) {
+            return has_marker::<false>(&bytes[last_cm_blank_end(&bytes[..nl])..nl]);
+        }
+        prev_nl = earlier;
     }
-    src.as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b'`' | b'!' | b'[' | b'*' | b'_' | b'~'))
+    false
 }
 
 /// [`parse_doc`] of `src` as a stream's current text.
@@ -87,62 +254,65 @@ pub(super) fn parse_streaming_with(src: &str, dialect: Dialect) -> ParsedDoc {
     parse_streaming_with_refs(src, dialect).0
 }
 
+fn finish_unpatched(
+    src: &str, end: usize, dialect: Dialect, raw_has_ref_def: bool, raw_doc: Option<ParsedDoc>,
+) -> (ParsedDoc, bool, Option<usize>) {
+    if end == src.len() && let Some(raw) = raw_doc {
+        return (raw, raw_has_ref_def, None);
+    }
+    let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
+    (doc, raw_has_ref_def || has_ref, None)
+}
+
 /// [`parse_doc_with`] of `src` as a stream's current text, plus whether `pulldown-cmark`
 /// registered any link reference definition and the starting byte offset in `src` when
-/// [`close_tail`] produced a streaming tail patch.
+/// [`close_tail_into`] produced a streaming tail patch.
 pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
     if super::cache::is_unclosed_top_level_fence(src) || !may_need_stream_patch(src) {
         return parse_doc_with_refs(src, dialect);
     }
     let (tail, raw_has_ref_def, raw_table_cols, raw_doc) = probe_doc_tail(src, dialect);
     let end = held_table(src, tail, raw_table_cols > 0).unwrap_or(src.len());
-    let (patch, patch_start) = match tail {
-        Tail::Inline(start, scope) if start < end => {
-            let p = close_tail(&src[start..end], start, scope);
-            let at = p.is_some().then_some(start);
-            (p, at)
-        }
-        _ => (None, None),
+    let Tail::Inline(start, scope) = tail else {
+        return finish_unpatched(src, end, dialect, raw_has_ref_def, raw_doc);
     };
-    let Some(Patch { cut, closers, markers, code }) = patch else {
-        if end == src.len()
-            && let Some(raw) = raw_doc
-        {
-            return (raw, raw_has_ref_def, None);
-        }
-        let (doc, has_ref, _) = parse_doc_with_refs(&src[..end], dialect);
-        return (doc, raw_has_ref_def || has_ref, None);
-    };
-    if !closers.is_empty() {
-        let kept = src[..cut].trim_end();
-        let added = kept.len()..kept.len() + closers.len();
-        let (mut doc, has_ref, _) = with_stream_scratch(kept, closers.as_str(), |view| {
-            parse_doc_with_refs(view, dialect)
-        });
-        if !markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
-            if code {
-                drop_closing_pad(&mut doc);
+    if start >= end {
+        return finish_unpatched(src, end, dialect, raw_has_ref_def, raw_doc);
+    }
+    let run = &src[start..end];
+    if scope == Scope::Para && run.split('\n').rev().skip(1).any(|l| l.trim().is_empty()) {
+        return finish_unpatched(src, end, dialect, raw_has_ref_def, raw_doc);
+    }
+    with_stream_scratch(|s| {
+        let Some((cut, code)) = close_tail_into(run, start, scope, &mut s.open_stack, &mut s.closers, &mut s.markers) else {
+            return finish_unpatched(src, end, dialect, raw_has_ref_def, raw_doc);
+        };
+        let patch_start = Some(start);
+        if !s.closers.is_empty() {
+            let kept = src[..cut].trim_end();
+            let added = kept.len()..kept.len() + s.closers.len();
+            let (mut doc, has_ref, _) = with_concat(&mut s.view, kept, s.closers.as_str(), |v| parse_doc_with_refs(v, dialect));
+            if !s.markers.iter().chain([&added]).any(|r| doc.5.iter().any(|m| shows(m, r))) {
+                if code { drop_closing_pad(&mut doc); }
+                return (doc, raw_has_ref_def || has_ref, patch_start);
             }
+        }
+        let (doc, has_ref, _) = parse_doc_with_refs(&src[..cut], dialect);
+        if columns(&doc) >= raw_table_cols {
             return (doc, raw_has_ref_def || has_ref, patch_start);
         }
-    }
-    let (doc, has_ref, _) = parse_doc_with_refs(&src[..cut], dialect);
-    if columns(&doc) >= raw_table_cols {
-        return (doc, raw_has_ref_def || has_ref, patch_start);
-    }
-    // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
-    // empty, so the table keeps its columns.
-    let (doc, pipe_has_ref, _) = with_stream_scratch(&src[..cut], "|", |with_pipe| {
-        parse_doc_with_refs(with_pipe, dialect)
-    });
-    if columns(&doc) >= raw_table_cols {
-        (doc, raw_has_ref_def || pipe_has_ref, patch_start)
-    } else if let Some(raw) = raw_doc {
-        (raw, raw_has_ref_def, patch_start)
-    } else {
-        let (raw, has_ref, _) = parse_doc_with_refs(src, dialect);
-        (raw, raw_has_ref_def || has_ref, patch_start)
-    }
+        // Leaving markers out of a header's last cell (`| a | *`) left that cell out too: keep it,
+        // empty, so the table keeps its columns.
+        let (doc, pipe_has_ref, _) = with_concat(&mut s.view, &src[..cut], "|", |v| parse_doc_with_refs(v, dialect));
+        if columns(&doc) >= raw_table_cols {
+            (doc, raw_has_ref_def || pipe_has_ref, patch_start)
+        } else if let Some(raw) = raw_doc {
+            (raw, raw_has_ref_def, patch_start)
+        } else {
+            let (raw, has_ref, _) = parse_doc_with_refs(src, dialect);
+            (raw, raw_has_ref_def || has_ref, patch_start)
+        }
+    })
 }
 
 /// How many columns the last block has, if it's a table.
@@ -220,6 +390,7 @@ fn held_table(src: &str, tail: Tail, last_is_table: bool) -> Option<usize> {
 }
 
 /// How to end a stream's last inline run for its parse.
+#[cfg(test)]
 #[derive(Debug, PartialEq)]
 struct Patch {
     /// Source bytes kept.
@@ -241,15 +412,19 @@ struct Open {
     n: usize,
 }
 
-/// What ends `run`, the source from byte `base` of the inline text the stream ends in: nothing
-/// when it ends on nothing open.
-fn close_tail(run: &str, base: usize, scope: Scope) -> Option<Patch> {
+/// Computes what ends `run` (starting at byte `base`) into caller scratch buffers, returning
+/// `(cut, closes_code_span)` when a patch applies or `None` when nothing is open.
+fn close_tail_into(
+    run: &str, base: usize, scope: Scope, stack: &mut Vec<Open>, closers: &mut String, markers: &mut Vec<Range<usize>>,
+) -> Option<(usize, bool)> {
+    stack.clear();
+    closers.clear();
+    markers.clear();
     // A blank line ended the paragraph: what's open in it stays as written.
     if scope == Scope::Para && run.split('\n').rev().skip(1).any(|l| l.trim().is_empty()) {
         return None;
     }
     let b = run.as_bytes();
-    let mut stack: Vec<Open> = Vec::new();
     let mut code = None;
     let mut cut = run.len();
     let mut i = 0;
@@ -372,13 +547,11 @@ fn close_tail(run: &str, base: usize, scope: Scope) -> Option<Patch> {
             stack.pop();
         }
     }
-    let mut closers = String::new();
-    let mut markers = Vec::with_capacity(stack.len() + usize::from(code.is_some()));
+    if cut == run.len() && code.is_none() && stack.is_empty() { return None; }
+    markers.reserve(stack.len() + usize::from(code.is_some()));
     if let Some((at, n)) = code {
         // A span's content loses one space at each end only when it has both.
-        if run[at + n..cut].starts_with(' ') {
-            closers.push(' ');
-        }
+        if run[at + n..cut].starts_with(' ') { closers.push(' '); }
         closers.extend(std::iter::repeat_n('`', n));
         markers.push(base + at..base + at + n);
     }
@@ -391,7 +564,15 @@ fn close_tail(run: &str, base: usize, scope: Scope) -> Option<Patch> {
         }
         markers.push(base + o.at..base + o.at + o.n);
     }
-    (cut < run.len() || !closers.is_empty()).then_some(Patch { cut: base + cut, closers, markers, code: code.is_some() })
+    stack.clear();
+    (cut < run.len() || !closers.is_empty()).then_some((base + cut, code.is_some()))
+}
+
+#[cfg(test)]
+fn close_tail(run: &str, base: usize, scope: Scope) -> Option<Patch> {
+    let (mut stack, mut closers, mut markers) = (Vec::new(), String::new(), Vec::new());
+    let (cut, code) = close_tail_into(run, base, scope, &mut stack, &mut closers, &mut markers)?;
+    Some(Patch { cut, closers, markers, code })
 }
 
 fn run_len(b: &[u8], i: usize) -> usize {
@@ -557,5 +738,26 @@ impl super::Markdown {
 }
 
 #[cfg(test)]
+fn stream_scratch_stats() -> Option<[(usize, usize); 4]> {
+    STREAM_SCRATCH
+        .try_with(|c| {
+            let slot = c.try_borrow().ok()?;
+            let s = slot.as_ref()?;
+            Some([(s.view.len(), s.view.capacity()), (s.open_stack.len(), s.open_stack.capacity()), (s.closers.len(), s.closers.capacity()), (s.markers.len(), s.markers.capacity())])
+        })
+        .ok()
+        .flatten()
+}
+
+#[cfg(test)]
+fn stream_scratch_rest_epoch() -> u64 {
+    STREAM_REST_EPOCH.try_with(Cell::get).unwrap_or(0)
+}
+
+#[cfg(test)]
 #[path = "stream_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "stream_fast_tests.rs"]
+mod fast_tests;
