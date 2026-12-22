@@ -1,4 +1,19 @@
-use std::borrow::Cow;
+use crate::search::{eq_byte, read_u64_le};
+
+/// Maximum UTF-8 byte length of a candidate shortcut span.
+pub(super) const MAX_RAW_BYTES: usize = 48;
+/// Maximum strokes in a multi-stroke chord sequence (for example `Ctrl+K Ctrl+C`).
+pub(super) const MAX_STROKES: usize = 3;
+/// Maximum keycaps in one chord: all 8 distinct [`ModKind`] modifiers plus 1 final key.
+pub(super) const MAX_CHORD_CAPS: usize = 9;
+/// Maximum keycaps across every stroke of a parsed shortcut (`MAX_STROKES * MAX_CHORD_CAPS`).
+pub(super) const MAX_TOTAL_CAPS: usize = MAX_STROKES * MAX_CHORD_CAPS;
+
+/// High bit of every byte lane in a `u64` word.
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+
+const PRINTABLE_ASCII: &str =
+    " !\"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\\]^_`abcdefghijklmnopqrstuvwxyz{|}~";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -13,6 +28,208 @@ enum ModKind {
     Hyper = 7,
 }
 
+/// Zero-allocation normalized keycap label (either a static literal or one UTF-8-encoded `char`).
+#[derive(Clone, Copy, Debug)]
+pub(super) enum CapLabel {
+    Static(&'static str),
+    Inline { buf: [u8; 4], len: u8 },
+}
+
+impl CapLabel {
+    const EMPTY: Self = Self::Static("");
+
+    #[inline]
+    pub(super) fn from_ascii(byte: u8) -> Self {
+        if (0x20..=0x7E).contains(&byte) {
+            let i = usize::from(byte - 0x20);
+            Self::Static(&PRINTABLE_ASCII[i..i + 1])
+        } else {
+            Self::from_char(byte as char)
+        }
+    }
+
+    #[inline]
+    fn from_char(ch: char) -> Self {
+        let mut buf = [0u8; 4];
+        let len = ch.encode_utf8(&mut buf).len() as u8;
+        Self::Inline { buf, len }
+    }
+
+    #[inline]
+    pub(super) fn as_str(&self) -> &str {
+        match self {
+            Self::Static(s) => s,
+            Self::Inline { buf, len } => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
+        }
+    }
+}
+
+struct ParsedChord {
+    caps: [CapLabel; MAX_CHORD_CAPS],
+    len: u8,
+}
+
+impl ParsedChord {
+    #[inline]
+    const fn empty() -> Self {
+        Self { caps: [CapLabel::EMPTY; MAX_CHORD_CAPS], len: 0 }
+    }
+
+    #[inline]
+    const fn single(cap: CapLabel) -> Self {
+        let mut caps = [CapLabel::EMPTY; MAX_CHORD_CAPS];
+        caps[0] = cap;
+        Self { caps, len: 1 }
+    }
+
+    #[inline]
+    const fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[CapLabel] {
+        &self.caps[..self.len()]
+    }
+
+    #[inline]
+    fn push(&mut self, cap: CapLabel) -> bool {
+        let i = self.len();
+        if i >= MAX_CHORD_CAPS {
+            return false;
+        }
+        self.caps[i] = cap;
+        self.len += 1;
+        true
+    }
+}
+
+/// Inline, allocation-free representation of up to [`MAX_STROKES`] parsed chord strokes.
+pub(super) struct ParsedStrokes {
+    caps: [CapLabel; MAX_TOTAL_CAPS],
+    ends: [u8; MAX_STROKES],
+    count: u8,
+}
+
+impl ParsedStrokes {
+    #[inline]
+    const fn empty() -> Self {
+        Self { caps: [CapLabel::EMPTY; MAX_TOTAL_CAPS], ends: [0; MAX_STROKES], count: 0 }
+    }
+
+    #[inline]
+    fn single(chord: &ParsedChord) -> Self {
+        let mut out = Self::empty();
+        let n = chord.len();
+        out.caps[..n].copy_from_slice(chord.as_slice());
+        out.ends[0] = n as u8;
+        out.count = 1;
+        out
+    }
+
+    #[inline]
+    fn single_cap(cap: CapLabel) -> Self {
+        let mut out = Self::empty();
+        out.caps[0] = cap;
+        out.ends[0] = 1;
+        out.count = 1;
+        out
+    }
+
+    #[inline]
+    pub(super) const fn stroke_count(&self) -> usize {
+        self.count as usize
+    }
+
+    #[inline]
+    pub(super) fn stroke(&self, index: usize) -> &[CapLabel] {
+        let start = if index == 0 { 0 } else { usize::from(self.ends[index - 1]) };
+        let end = usize::from(self.ends[index]);
+        &self.caps[start..end]
+    }
+
+    #[inline]
+    pub(super) fn iter(&self) -> impl Iterator<Item = &[CapLabel]> {
+        (0..self.stroke_count()).map(move |i| self.stroke(i))
+    }
+
+    #[inline]
+    fn push_chord(&mut self, chord: &ParsedChord) -> bool {
+        let si = usize::from(self.count);
+        let start = if si == 0 { 0 } else { usize::from(self.ends[si - 1]) };
+        let end = start + chord.len();
+        if si >= MAX_STROKES || end > MAX_TOTAL_CAPS {
+            return false;
+        }
+        self.caps[start..end].copy_from_slice(chord.as_slice());
+        self.ends[si] = end as u8;
+        self.count += 1;
+        true
+    }
+}
+
+/// Byte-class flags returned by [`scan_raw_bytes`] when no `\n`, `\r`, or `\t` is present.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RawScan {
+    pub(super) has_non_ascii: bool,
+    pub(super) has_ascii_ws: bool,
+    pub(super) has_sep: bool,
+}
+
+/// `O(1)` leading-byte prefilter. Rejects ASCII bytes that cannot begin any valid shortcut while
+/// letting every non-ASCII byte (`>= 0x80`) pass through so modifier glyphs and any future
+/// `rune::text::is_keyboard_symbol` characters have zero false negatives.
+#[inline]
+pub(super) const fn may_lead_shortcut(first: u8) -> bool {
+    matches!(first, b'A' | b'B' | b'C' | b'E' | b'H' | b'M' | b'O' | b'P' | b'S' | b'W') || first >= 0x80
+}
+
+/// Single-pass 8-byte SWAR scan over `bytes`. Returns `None` if `\n`, `\r`, or `\t` appears;
+/// otherwise flags non-ASCII bytes, remaining ASCII `char::is_whitespace` bytes (`' '`, `0x0b`,
+/// `0x0c`), and chord delimiters (`'+'`, `'-'`).
+#[inline]
+pub(super) fn scan_raw_bytes(bytes: &[u8]) -> Option<RawScan> {
+    let mut non_ascii = 0u64;
+    let mut ascii_ws = 0u64;
+    let mut sep = 0u64;
+    let chunks = bytes.chunks_exact(8);
+    let rem = chunks.remainder();
+    for chunk in chunks {
+        let w = read_u64_le(chunk);
+        if (eq_byte(w, b'\n') | eq_byte(w, b'\r') | eq_byte(w, b'\t')) != 0 {
+            return None;
+        }
+        non_ascii |= w & SWAR_HI;
+        ascii_ws |= eq_byte(w, b' ') | eq_byte(w, 0x0b) | eq_byte(w, 0x0c);
+        sep |= eq_byte(w, b'+') | eq_byte(w, b'-');
+    }
+    for &b in rem {
+        match b {
+            b'\n' | b'\r' | b'\t' => return None,
+            b' ' | 0x0b | 0x0c => ascii_ws |= 1,
+            b'+' | b'-' => sep |= 1,
+            _ => non_ascii |= u64::from(b & 0x80),
+        }
+    }
+    Some(RawScan { has_non_ascii: non_ascii != 0, has_ascii_ws: ascii_ws != 0, has_sep: sep != 0 })
+}
+
+/// Returns the byte offset of the first `'+'` or `'-'` in `bytes` using 8-byte SWAR chunks.
+#[inline]
+pub(super) fn find_sep_byte(bytes: &[u8]) -> Option<usize> {
+    let mut chunks = bytes.chunks_exact(8);
+    let mut offset = 0usize;
+    for chunk in chunks.by_ref() {
+        let w = read_u64_le(chunk);
+        let hit = eq_byte(w, b'+') | eq_byte(w, b'-');
+        if hit != 0 {
+            return Some(offset + (hit.trailing_zeros() as usize) / 8);
+        }
+        offset += 8;
+    }
+    chunks.remainder().iter().position(|&b| b == b'+' || b == b'-').map(|i| offset + i)
+}
+
 fn push_mod(seen: &mut u8, kind: ModKind) -> bool {
     let bit = 1u8 << (kind as u8);
     if *seen & bit != 0 {
@@ -22,18 +239,18 @@ fn push_mod(seen: &mut u8, kind: ModKind) -> bool {
     true
 }
 
-fn mod_glyph_kind(ch: char) -> Option<ModKind> {
+fn mod_glyph_info(ch: char) -> Option<(ModKind, &'static str)> {
     match ch {
-        '⌃' => Some(ModKind::Ctrl),
-        '⌥' => Some(ModKind::Alt),
-        '⇧' => Some(ModKind::Shift),
-        '⌘' => Some(ModKind::Cmd),
+        '⌃' => Some((ModKind::Ctrl, "⌃")),
+        '⌥' => Some((ModKind::Alt, "⌥")),
+        '⇧' => Some((ModKind::Shift, "⇧")),
+        '⌘' => Some((ModKind::Cmd, "⌘")),
         _ => None,
     }
 }
 
 fn is_mod_glyph(ch: char) -> bool {
-    mod_glyph_kind(ch).is_some()
+    mod_glyph_info(ch).is_some()
 }
 
 fn is_arrow_glyph(ch: char) -> bool {
@@ -61,7 +278,7 @@ fn parse_f_key(s: &str, allow_lower: bool) -> Option<&'static str> {
     let digits = s
         .strip_prefix('F')
         .or_else(|| allow_lower.then(|| s.strip_prefix('f')).flatten())?;
-    if digits.is_empty() || digits.starts_with(['0', '+']) {
+    if digits.is_empty() || digits.len() > 2 || digits.starts_with(['0', '+']) {
         return None;
     }
     let n: u8 = digits.parse().ok()?;
@@ -97,26 +314,28 @@ fn parse_mod_word(s: &str) -> Option<(ModKind, &'static str)> {
 /// `TAB`, `SPACE`, `ENTER`, `DEL`, `ESCAPE`), lowercase identifiers (`esc`, `tab`, `space`),
 /// ambiguous TitleCase nouns (`Tab`, `Enter`, `Return`, `Delete`, `Del`, `Space`, `Escape`),
 /// `F1`..`F24`, bare arrows/space markers (`→`, `␣`), and repeated glyph runs (`⌘⌘⌘`, `→→→`).
-fn parse_standalone_key(s: &str) -> Option<Vec<String>> {
-    if s.is_empty() {
-        return None;
-    }
-    if s.chars().all(is_mod_glyph) {
-        let mut seen = 0u8;
-        let mut caps = Vec::new();
-        for ch in s.chars() {
-            if !push_mod(&mut seen, mod_glyph_kind(ch)?) {
-                return None;
+/// Returns `(chord, has_modifier)`.
+fn parse_standalone_key(s: &str) -> Option<(ParsedChord, bool)> {
+    let &first = s.as_bytes().first()?;
+    if first >= 0x80 {
+        if s.chars().all(is_mod_glyph) {
+            let mut seen = 0u8;
+            let mut chord = ParsedChord::empty();
+            for ch in s.chars() {
+                let (kind, glyph) = mod_glyph_info(ch)?;
+                if !push_mod(&mut seen, kind) || !chord.push(CapLabel::Static(glyph)) {
+                    return None;
+                }
             }
-            caps.push(ch.to_string());
+            return Some((chord, true));
         }
-        return Some(caps);
-    }
-    let mut chars = s.chars();
-    if let (Some(ch), None) = (chars.next(), chars.next())
-        && rune::text::is_keyboard_symbol(ch)
-    {
-        return Some(vec![s.to_owned()]);
+        let mut chars = s.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && rune::text::is_keyboard_symbol(ch)
+        {
+            return Some((ParsedChord::single(CapLabel::from_char(ch)), false));
+        }
+        return None;
     }
     let cap = match s {
         "Esc" => "ESC",
@@ -128,11 +347,11 @@ fn parse_standalone_key(s: &str) -> Option<Vec<String>> {
         "Caps Lock" => "CAPS LOCK",
         _ => return None,
     };
-    Some(vec![cap.to_owned()])
+    Some((ParsedChord::single(CapLabel::Static(cap)), false))
 }
 
 /// Key token allowed as the final key of a modifier chord (`⌘K`, `Ctrl+C`, `⌥F12`, `⌘Space`).
-fn parse_chord_key(s: &str) -> Option<String> {
+fn parse_chord_key(s: &str) -> Option<CapLabel> {
     if s.is_empty() {
         return None;
     }
@@ -141,13 +360,16 @@ fn parse_chord_key(s: &str) -> Option<String> {
         if ch.is_control() || ch.is_whitespace() || is_mod_glyph(ch) {
             return None;
         }
-        if ch.is_ascii_alphanumeric() || is_chord_punct_key(ch) || is_key_symbol(ch) {
-            return Some(ch.to_ascii_uppercase().to_string());
+        if ch.is_ascii_alphanumeric() || is_chord_punct_key(ch) {
+            return Some(CapLabel::from_ascii(ch.to_ascii_uppercase() as u8));
+        }
+        if is_key_symbol(ch) {
+            return Some(CapLabel::from_char(ch));
         }
         return None;
     }
     if let Some(fk) = parse_f_key(s, true) {
-        return Some(fk.to_owned());
+        return Some(CapLabel::Static(fk));
     }
     if !s.is_ascii() || s.len() > 16 {
         return None;
@@ -199,31 +421,38 @@ fn parse_chord_key(s: &str) -> Option<String> {
         "backquote" | "backtick" => "`",
         _ => return None,
     };
-    Some(cap.to_owned())
+    Some(CapLabel::Static(cap))
 }
 
-/// Splits `s` on `sep` (`'+'` or `'-'`), allowing the *opposite* sign as a final key (`"Ctrl+-"`,
-/// `"Ctrl-+"`) while rejecting trailing `++` and `--` increment/decrement forms.
-fn split_chord_sep(s: &str, sep: char) -> Option<Vec<&str>> {
-    let mut out = Vec::new();
+/// Splits `s` on `sep` (`'+'` or `'-'`) into a stack slice of at most [`MAX_CHORD_CAPS`] parts,
+/// allowing the *opposite* sign as a final key (`"Ctrl+-"`, `"Ctrl-+"`) while rejecting trailing
+/// `++` and `--` increment/decrement forms and chords with more than 8 modifiers.
+fn split_chord_sep<'a>(s: &'a str, sep: char, out: &mut [&'a str; MAX_CHORD_CAPS]) -> Option<usize> {
+    let mut len = 0usize;
     let mut rest = s;
     let other = if sep == '+' { "-" } else { "+" };
     while let Some((head, tail)) = rest.split_once(sep) {
-        if head.is_empty() || tail.is_empty() {
+        if head.is_empty() || tail.is_empty() || len >= MAX_CHORD_CAPS {
             return None;
         }
-        out.push(head);
+        out[len] = head;
+        len += 1;
         if tail == other {
-            out.push(tail);
-            return Some(out);
+            if len >= MAX_CHORD_CAPS {
+                return None;
+            }
+            out[len] = tail;
+            len += 1;
+            return Some(len);
         }
         rest = tail;
     }
-    if rest.is_empty() {
+    if rest.is_empty() || len >= MAX_CHORD_CAPS {
         return None;
     }
-    out.push(rest);
-    (out.len() >= 2).then_some(out)
+    out[len] = rest;
+    len += 1;
+    (len >= 2).then_some(len)
 }
 
 fn is_ambiguous_option_chord(mods: &[&str], last: &str) -> bool {
@@ -234,28 +463,31 @@ fn is_ambiguous_option_chord(mods: &[&str], last: &str) -> bool {
 }
 
 /// Parses one chord token (no spaces, except normalized `"Page Up"` / `"Page Down"` / `"Caps Lock"`).
-/// Returns `(caps, has_modifier)`.
-fn parse_single_chord(part: &str) -> Option<(Vec<String>, bool)> {
+/// Returns `(chord, has_modifier)`.
+fn parse_single_chord(part: &str, may_have_sep: bool) -> Option<(ParsedChord, bool)> {
     if let Some(standalone) = parse_standalone_key(part) {
-        let has_mod = part.chars().any(is_mod_glyph);
-        return Some((standalone, has_mod));
+        return Some(standalone);
     }
 
+    let &first_byte = part.as_bytes().first()?;
     // Peel leading Apple modifier glyphs (`⌘⇧K`, `⌥⌘K`, `⌘⏎`, `⌘+⇧+K`, `⌘-K`, `⌘+`, `⌘-`).
-    if part.chars().next().is_some_and(is_mod_glyph) {
+    if first_byte >= 0x80 && part.chars().next().is_some_and(is_mod_glyph) {
         let mut seen = 0u8;
-        let mut caps = Vec::new();
+        let mut chord = ParsedChord::empty();
         let mut rest = part;
-        while let Some(ch) = rest.chars().next().filter(|&c| is_mod_glyph(c)) {
-            if !push_mod(&mut seen, mod_glyph_kind(ch)?) {
+        while let Some((kind, glyph, ch_len)) = rest
+            .chars()
+            .next()
+            .and_then(|c| mod_glyph_info(c).map(|(k, g)| (k, g, c.len_utf8())))
+        {
+            if !push_mod(&mut seen, kind) || !chord.push(CapLabel::Static(glyph)) {
                 return None;
             }
-            caps.push(ch.to_string());
-            rest = &rest[ch.len_utf8()..];
-            if let Some(sep) = rest.chars().next().filter(|&c| c == '+' || c == '-') {
+            rest = &rest[ch_len..];
+            if let Some(sep) = rest.as_bytes().first().copied().filter(|&b| b == b'+' || b == b'-') {
                 let after = &rest[1..];
                 if !after.is_empty() {
-                    if after.len() == 1 && after.starts_with(sep) {
+                    if after.len() == 1 && after.as_bytes()[0] == sep {
                         return None;
                     }
                     rest = after;
@@ -263,33 +495,34 @@ fn parse_single_chord(part: &str) -> Option<(Vec<String>, bool)> {
             }
         }
         if rest.is_empty() {
-            return Some((caps, true));
+            return Some((chord, true));
         }
         let key = parse_chord_key(rest)?;
-        caps.push(key);
-        return Some((caps, true));
+        return chord.push(key).then_some((chord, true));
     }
 
+    if !may_have_sep {
+        return None;
+    }
     // Use the first `'+'` or `'-'` as the chord delimiter so `Ctrl-+` splits on `'-'`.
-    let sep = part.bytes().find(|&b| b == b'+' || b == b'-')? as char;
-    let first = part.split_once(sep)?.0;
-    parse_mod_word(first)?;
-    let pieces = split_chord_sep(part, sep)?;
-    let (last, mods) = pieces.split_last()?;
+    let sep_idx = find_sep_byte(part.as_bytes())?;
+    let sep = part.as_bytes()[sep_idx] as char;
+    parse_mod_word(&part[..sep_idx])?;
+    let mut pieces = [""; MAX_CHORD_CAPS];
+    let count = split_chord_sep(part, sep, &mut pieces)?;
+    let (last, mods) = pieces[..count].split_last()?;
     if is_ambiguous_option_chord(mods, last) {
         return None;
     }
     let mut seen = 0u8;
-    let mut caps = Vec::with_capacity(pieces.len());
+    let mut chord = ParsedChord::empty();
     for &m in mods {
         let (kind, label) = parse_mod_word(m)?;
-        if !push_mod(&mut seen, kind) {
+        if !push_mod(&mut seen, kind) || !chord.push(CapLabel::Static(label)) {
             return None;
         }
-        caps.push(label.to_owned());
     }
-    caps.push(parse_chord_key(last)?);
-    Some((caps, true))
+    chord.push(parse_chord_key(last)?).then_some((chord, true))
 }
 
 fn ends_with_sep_word(w: &str, word: &str) -> bool {
@@ -303,85 +536,155 @@ fn ends_with_sep_word(w: &str, word: &str) -> bool {
         || prefix.chars().next_back().is_some_and(is_mod_glyph)
 }
 
-/// Splits whitespace-separated tokens while keeping `"Page Up"`, `"Page Down"`, and `"Caps Lock"`
-/// intact (standalone or at the tail of `Ctrl+Page Up`, `Ctrl-Page Up`, `⌘Page Up`).
-fn split_shortcut_parts(raw: &str) -> Vec<Cow<'_, str>> {
+#[derive(Clone, Copy)]
+enum Part<'a> {
+    Borrowed(&'a str),
+    Joined { start: u8, end: u8 },
+}
+
+impl<'a> Part<'a> {
+    #[inline]
+    fn as_str<'b>(self, join_buf: &'b [u8; MAX_RAW_BYTES]) -> &'b str
+    where
+        'a: 'b,
+    {
+        match self {
+            Self::Borrowed(s) => s,
+            Self::Joined { start, end } => {
+                std::str::from_utf8(&join_buf[usize::from(start)..usize::from(end)]).unwrap_or("")
+            }
+        }
+    }
+}
+
+/// Splits whitespace-separated tokens onto the stack while keeping `"Page Up"`, `"Page Down"`, and
+/// `"Caps Lock"` intact (standalone or at the tail of `Ctrl+Page Up`, `Ctrl-Page Up`, `⌘Page Up`).
+/// Returns `None` once more than [`MAX_CHORD_CAPS`] merged parts appear, since neither a spaced
+/// single chord (at most 8 unique modifiers + 1 key) nor a 3-stroke sequence can accept them.
+fn split_shortcut_parts<'a>(
+    raw: &'a str,
+    join_buf: &mut [u8; MAX_RAW_BYTES],
+    parts: &mut [Part<'a>; MAX_CHORD_CAPS],
+) -> Option<usize> {
     let mut words = raw.split_whitespace().peekable();
-    let mut parts = Vec::with_capacity(4);
+    let mut parts_len = 0usize;
+    let mut join_len = 0usize;
     while let Some(w) = words.next() {
+        if parts_len >= MAX_CHORD_CAPS {
+            return None;
+        }
         if let Some(&next) = words.peek() {
             let tail_page = ends_with_sep_word(w, "page");
             let tail_caps = ends_with_sep_word(w, "caps");
             if (tail_page && (next.eq_ignore_ascii_case("up") || next.eq_ignore_ascii_case("down")))
                 || (tail_caps && next.eq_ignore_ascii_case("lock"))
             {
-                let mut joined = String::with_capacity(w.len() + 1 + next.len());
-                joined.push_str(w);
-                joined.push(' ');
-                joined.push_str(next);
-                parts.push(Cow::Owned(joined));
+                let start = join_len;
+                let mid = start + w.len();
+                let end = mid + 1 + next.len();
+                if end > MAX_RAW_BYTES {
+                    return None;
+                }
+                join_buf[start..mid].copy_from_slice(w.as_bytes());
+                join_buf[mid] = b' ';
+                join_buf[mid + 1..end].copy_from_slice(next.as_bytes());
+                join_len = end;
+                parts[parts_len] = Part::Joined { start: start as u8, end: end as u8 };
+                parts_len += 1;
                 words.next();
                 continue;
             }
         }
-        parts.push(Cow::Borrowed(w));
+        parts[parts_len] = Part::Borrowed(w);
+        parts_len += 1;
     }
-    parts
+    Some(parts_len)
 }
 
-/// Parses `raw` into per-stroke keycap labels when `raw` is *exclusively* a keyboard shortcut
-/// (returning `None` for mixed spans like `"⌘⇧K › Composer chrome"`, identifiers, numbers, CLI
-/// flags, keywords, arithmetic like `shift++`/`mod+1`, or prose labels like `"Option A"`).
-pub(in crate::markdown) fn parse_shortcut_strokes(raw: &str) -> Option<Vec<Vec<String>>> {
-    if raw.is_empty()
-        || raw.len() > 48
-        || raw.trim() != raw
-        || raw.bytes().any(|b| matches!(b, b'\n' | b'\r' | b'\t'))
-    {
+/// Parses `raw` into inline per-stroke keycap labels with zero heap allocations when `raw` is
+/// *exclusively* a keyboard shortcut.
+pub(super) fn parse_shortcut_inline(raw: &str) -> Option<ParsedStrokes> {
+    let bytes = raw.as_bytes();
+    let &first = bytes.first()?;
+    if bytes.len() > MAX_RAW_BYTES || !may_lead_shortcut(first) {
         return None;
     }
-
-    if !raw.chars().any(char::is_whitespace) {
-        return parse_single_chord(raw).map(|(caps, _)| vec![caps]);
-    }
-
-    let parts = split_shortcut_parts(raw);
-    if parts.is_empty() {
+    if matches!(bytes[bytes.len() - 1], b'\t'..=b'\r' | b' ') {
         return None;
     }
-    if parts.len() == 1 {
-        return parse_single_chord(&parts[0]).map(|(caps, _)| vec![caps]);
+    if first == b'E' {
+        return (raw == "Esc").then(|| ParsedStrokes::single_cap(CapLabel::Static("ESC")));
+    }
+    if first == b'B' {
+        return (raw == "Backspace").then(|| ParsedStrokes::single_cap(CapLabel::Static("BACKSPACE")));
+    }
+    let scan = scan_raw_bytes(bytes)?;
+    if !scan.has_sep && matches!(first, b'A' | b'H' | b'M' | b'O' | b'S' | b'W') {
+        return None;
+    }
+    let has_ws = if scan.has_non_ascii {
+        if raw.trim() != raw {
+            return None;
+        }
+        scan.has_ascii_ws || raw.chars().any(char::is_whitespace)
+    } else {
+        scan.has_ascii_ws
+    };
+
+    if !has_ws {
+        if !scan.has_sep && first < 0x80 {
+            return match raw {
+                "PgUp" => Some(ParsedStrokes::single_cap(CapLabel::Static("PGUP"))),
+                "PgDn" => Some(ParsedStrokes::single_cap(CapLabel::Static("PGDN"))),
+                _ => None,
+            };
+        }
+        return parse_single_chord(raw, scan.has_sep).map(|(chord, _)| ParsedStrokes::single(&chord));
+    }
+
+    let mut join_buf = [0u8; MAX_RAW_BYTES];
+    let mut parts = [Part::Borrowed(""); MAX_CHORD_CAPS];
+    let count = split_shortcut_parts(raw, &mut join_buf, &mut parts)?;
+    if count == 0 {
+        return None;
+    }
+    let parts = &parts[..count];
+    if count == 1 {
+        return parse_single_chord(parts[0].as_str(&join_buf), scan.has_sep)
+            .map(|(chord, _)| ParsedStrokes::single(&chord));
     }
 
     // Spaced single chord (`⌘ K`, `⌥ ⌘ K`, `⌥ ↑`, `Ctrl Shift B`, `Cmd Shift P`).
     // Word-modifier spaced chords must lead with a modifier glyph or `Ctrl`/`Cmd` so prose labels
     // like `Option A` stay inline code.
-    let first = parts[0].as_ref();
-    let spaced_lead_ok = first.chars().all(is_mod_glyph)
-        || matches!(first, "Ctrl" | "CTRL" | "Control" | "CONTROL" | "Cmd" | "CMD" | "Command" | "COMMAND");
+    let first_part = parts[0].as_str(&join_buf);
+    let spaced_lead_ok = first_part.chars().all(is_mod_glyph)
+        || matches!(first_part, "Ctrl" | "CTRL" | "Control" | "CONTROL" | "Cmd" | "CMD" | "Command" | "COMMAND");
     if spaced_lead_ok
         && let Some((last, mods)) = parts.split_last()
-        && let Some(key) = parse_chord_key(last)
+        && let Some(key) = parse_chord_key(last.as_str(&join_buf))
     {
         let mut seen = 0u8;
-        let mut caps = Vec::with_capacity(parts.len());
+        let mut chord = ParsedChord::empty();
         let mut all_mods = true;
-        for m in mods {
-            if m.chars().all(is_mod_glyph) {
+        for m_part in mods {
+            let m = m_part.as_str(&join_buf);
+            if m.as_bytes().first().is_some_and(|&b| b >= 0x80) && m.chars().all(is_mod_glyph) {
                 for ch in m.chars() {
-                    if let Some(kind) = mod_glyph_kind(ch)
+                    if let Some((kind, glyph)) = mod_glyph_info(ch)
                         && push_mod(&mut seen, kind)
+                        && chord.push(CapLabel::Static(glyph))
                     {
-                        caps.push(ch.to_string());
-                    } else {
-                        all_mods = false;
-                        break;
+                        continue;
                     }
+                    all_mods = false;
+                    break;
                 }
             } else if let Some((kind, word)) = parse_mod_word(m)
                 && push_mod(&mut seen, kind)
+                && chord.push(CapLabel::Static(word))
             {
-                caps.push(word.to_owned());
+                continue;
             } else {
                 all_mods = false;
             }
@@ -389,26 +692,40 @@ pub(in crate::markdown) fn parse_shortcut_strokes(raw: &str) -> Option<Vec<Vec<S
                 break;
             }
         }
-        if all_mods && !caps.is_empty() {
-            caps.push(key);
-            return Some(vec![caps]);
+        if all_mods && chord.len() > 0 && chord.push(key) {
+            return Some(ParsedStrokes::single(&chord));
         }
     }
 
     // Multi-stroke chord sequence (`⌘K ⌘S`, `Ctrl+K Ctrl+C`), up to 3 strokes, each requiring a modifier.
-    if parts.len() <= 3 {
-        let mut out = Vec::with_capacity(parts.len());
-        for p in &parts {
-            let (caps, has_mod) = parse_single_chord(p)?;
-            if !has_mod || caps.len() < 2 {
+    if count <= MAX_STROKES {
+        let mut out = ParsedStrokes::empty();
+        for p in parts {
+            let (chord, has_mod) = parse_single_chord(p.as_str(&join_buf), scan.has_sep)?;
+            if !has_mod || chord.len() < 2 || !out.push_chord(&chord) {
                 return None;
             }
-            out.push(caps);
         }
-        if !out.is_empty() {
+        if out.stroke_count() > 0 {
             return Some(out);
         }
     }
 
     None
+}
+
+/// Parses `raw` into per-stroke keycap labels when `raw` is *exclusively* a keyboard shortcut
+/// (returning `None` for mixed spans like `"⌘⇧K › Composer chrome"`, identifiers, numbers, CLI
+/// flags, keywords, arithmetic like `shift++`/`mod+1`, or prose labels like `"Option A"`).
+pub(in crate::markdown) fn parse_shortcut_strokes(raw: &str) -> Option<Vec<Vec<String>>> {
+    let parsed = parse_shortcut_inline(raw)?;
+    let mut out = Vec::with_capacity(parsed.stroke_count());
+    for stroke in parsed.iter() {
+        let mut caps = Vec::with_capacity(stroke.len());
+        for cap in stroke {
+            caps.push(cap.as_str().to_owned());
+        }
+        out.push(caps);
+    }
+    Some(out)
 }
