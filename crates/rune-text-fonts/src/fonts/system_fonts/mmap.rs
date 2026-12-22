@@ -102,8 +102,125 @@ fn is_immutable_apple_font_path(path: &Path) -> bool {
     }
 }
 
+/// Classification of a normalized non-Apple, non-Android Unix font path.
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32"))
+))]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum UnixFontPathKind {
+    /// `/usr/share/fonts` or `/usr/local/share/fonts` (OS package-managed directories).
+    SystemDir,
+    /// `/nix/store/<entry>` or `/gnu/store/<entry>` (and descendants): immutable package-manager
+    /// stores managed by `nix-daemon` / `guix-daemon` (and mounted read-only on NixOS / Guix
+    /// System). Callers additionally check live metadata via [`is_root_readonly_store_meta`] to
+    /// exclude user-owned single-user stores and writable files.
+    PackageStore,
+}
+
+/// Classifies a normalized non-Apple, non-Android Unix font path (callers must resolve symlinks
+/// and `..` via `std::fs::canonicalize` or the live descriptor first):
+///
+/// - `/usr/share/fonts` and `/usr/local/share/fonts` (and descendants) -> [`UnixFontPathKind::SystemDir`].
+/// - `/nix/store/<entry>` and `/gnu/store/<entry>` (and descendants) -> [`UnixFontPathKind::PackageStore`],
+///   excluding the store root itself, dot-prefixed internal directories (such as `.links`), and
+///   `.lock` / `.drv` store metadata files.
+///
+/// Any `..` (`ParentDir`) or non-root/prefix component is rejected even if passed directly.
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32"))
+))]
+fn classify_unix_font_path(path: &Path) -> Option<UnixFontPathKind> {
+    use std::path::Component;
+
+    fn next_normal(c: Option<Component<'_>>) -> Option<&str> {
+        match c {
+            Some(Component::Normal(s)) => s.to_str(),
+            _ => None,
+        }
+    }
+
+    let mut components = path.components();
+    if components.next() != Some(Component::RootDir) {
+        return None;
+    }
+    match next_normal(components.next()) {
+        Some("usr") => match next_normal(components.next()) {
+            Some("share") => {
+                if next_normal(components.next()) == Some("fonts")
+                    && components.all(|c| matches!(c, Component::Normal(_)))
+                {
+                    Some(UnixFontPathKind::SystemDir)
+                } else {
+                    None
+                }
+            }
+            Some("local") => {
+                if next_normal(components.next()) == Some("share")
+                    && next_normal(components.next()) == Some("fonts")
+                    && components.all(|c| matches!(c, Component::Normal(_)))
+                {
+                    Some(UnixFontPathKind::SystemDir)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        },
+        Some("nix" | "gnu") => {
+            if next_normal(components.next()) != Some("store") {
+                return None;
+            }
+            let entry = next_normal(components.next())?;
+            if entry.is_empty()
+                || entry.starts_with('.')
+                || entry.ends_with(".lock")
+                || entry.ends_with(".drv")
+            {
+                return None;
+            }
+            if components.all(|c| matches!(c, Component::Normal(_))) {
+                Some(UnixFontPathKind::PackageStore)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Returns whether Unix file ownership (`uid`) and permission bits (`mode`) satisfy the
+/// immutability invariant required for `/nix/store` and `/gnu/store` mappings: root-owned (`uid == 0`)
+/// with no write bits (`mode & 0o222 == 0`), matching `nix-daemon` / `guix-daemon` finalized store
+/// entries while excluding single-user mutable stores and writable/in-progress build files.
+#[cfg(any(
+    all(unix, not(target_vendor = "apple"), not(target_os = "android")),
+    all(test, not(target_arch = "wasm32"))
+))]
+fn is_root_readonly_store_meta(uid: u32, mode: u32) -> bool {
+    uid == 0 && (mode & 0o222) == 0
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+fn is_root_readonly_store_metadata(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_root_readonly_store_meta(meta.uid(), meta.mode())
+}
+
+#[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+fn is_immutable_unix_font(canonical: &Path, meta: &std::fs::Metadata) -> bool {
+    match classify_unix_font_path(canonical) {
+        Some(UnixFontPathKind::SystemDir) => true,
+        Some(UnixFontPathKind::PackageStore) => is_root_readonly_store_metadata(meta),
+        None => false,
+    }
+}
+
 /// Returns whether an already-canonicalized `canonical` path (no symlinks or `..`) lies inside an
-/// OS-managed system font directory suitable for read-only mapping.
+/// OS-managed system font directory eligible for read-only mapping (path-only check; Unix package
+/// stores additionally verify root ownership and read-only permissions on live file metadata via
+/// [`is_immutable_canonical_system_font`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn is_immutable_canonical_system_font_path(canonical: &Path) -> bool {
     #[cfg(target_vendor = "apple")]
@@ -116,7 +233,7 @@ fn is_immutable_canonical_system_font_path(canonical: &Path) -> bool {
     }
     #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
     {
-        canonical.starts_with("/usr/share/fonts") || canonical.starts_with("/usr/local/share/fonts")
+        classify_unix_font_path(canonical).is_some()
     }
     #[cfg(windows)]
     {
@@ -147,16 +264,45 @@ fn is_immutable_canonical_system_font_path(canonical: &Path) -> bool {
     }
 }
 
+/// Returns whether an already-canonicalized `canonical` path and its live `meta` satisfy the
+/// immutability requirements for read-only mapping.
+#[cfg(not(target_arch = "wasm32"))]
+fn is_immutable_canonical_system_font(canonical: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    {
+        is_immutable_unix_font(canonical, meta)
+    }
+    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    {
+        let _ = meta;
+        is_immutable_canonical_system_font_path(canonical)
+    }
+}
+
 /// Returns whether `path` resolves (after canonicalizing symlinks and `..`) inside an OS-managed
 /// system font directory where files are root/system-owned and expected not to be modified or
-/// truncated in place out from under a read-only mapping (for example, sealed system volumes or
-/// atomically replaced Apple MobileAsset font payloads).
+/// truncated in place out from under a read-only mapping (for example, sealed system volumes,
+/// atomically replaced Apple MobileAsset font payloads, or root-owned read-only `/nix/store` and
+/// `/gnu/store` package stores).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn is_immutable_system_font_path(path: &Path) -> bool {
     let Ok(canonical) = std::fs::canonicalize(path) else {
         return false;
     };
-    is_immutable_canonical_system_font_path(&canonical)
+    #[cfg(all(unix, not(target_vendor = "apple"), not(target_os = "android")))]
+    {
+        match classify_unix_font_path(&canonical) {
+            Some(UnixFontPathKind::SystemDir) => true,
+            Some(UnixFontPathKind::PackageStore) => std::fs::symlink_metadata(&canonical)
+                .ok()
+                .is_some_and(|meta| is_root_readonly_store_metadata(&meta)),
+            None => false,
+        }
+    }
+    #[cfg(not(all(unix, not(target_vendor = "apple"), not(target_os = "android"))))]
+    {
+        is_immutable_canonical_system_font_path(&canonical)
+    }
 }
 
 /// Reads an already-opened file into an owned [`FontBlob`] with a strict [`MAX_FONT_FILE_BYTES`]
@@ -365,7 +511,7 @@ fn load_opened_regular(file: &std::fs::File, path: &Path, meta: &std::fs::Metada
     let allow_mmap = meta.len() >= MMAP_THRESHOLD
         && canonical_path_of_file(file, path, meta)
             .as_deref()
-            .is_some_and(is_immutable_canonical_system_font_path);
+            .is_some_and(|canonical| is_immutable_canonical_system_font(canonical, meta));
     map_or_read_bounded(file, len, allow_mmap)
 }
 
@@ -379,7 +525,9 @@ fn load_via_canonical_fallback(path: &Path) -> Option<FontBlob> {
                 let meta = file.metadata().ok()?;
                 if is_regular_non_reparse(&meta) {
                     let len = checked_font_file_len(meta.len())?;
-                    return map_or_read_bounded(&file, len, meta.len() >= MMAP_THRESHOLD);
+                    let allow_mmap = meta.len() >= MMAP_THRESHOLD
+                        && is_immutable_canonical_system_font(&canonical, &meta);
+                    return map_or_read_bounded(&file, len, allow_mmap);
                 }
             }
         }
@@ -435,13 +583,14 @@ fn map_readonly(file: &std::fs::File, len: usize) -> Option<FontBlob> {
 
     // SAFETY: `load_file` only calls `map_readonly` on a descriptor opened with
     // `O_NOFOLLOW | O_NONBLOCK`, confirmed regular via `fstat` (`file.metadata()`), whose canonical
-    // path—resolved from the live descriptor (or pre-open on the symlink fallback)—passed
-    // `is_immutable_canonical_system_font_path`,
+    // path—resolved from the live descriptor (or pre-open on the symlink fallback)—and live
+    // metadata passed `is_immutable_canonical_system_font`,
     // preventing a mutable symlink swap at the caller's path from redirecting `mmap` to a
     // user-writable file. Because the canonical directory tree is OS-owned (a read-only system
-    // volume, SIP-protected tree, or root-owned atomically replaced directory such as Apple
-    // MobileAsset font payloads), the read-only (`PROT_READ`, `MAP_PRIVATE`) mapping stays valid
-    // while OS protections hold and outlives every borrowed slice via `Arc`.
+    // volume, SIP-protected tree, root-owned read-only `/nix/store` or `/gnu/store` package store,
+    // or root-owned atomically replaced directory such as Apple MobileAsset font payloads), the
+    // read-only (`PROT_READ`, `MAP_PRIVATE`) mapping stays valid while OS protections hold and
+    // outlives every borrowed slice via `Arc`.
     unsafe impl Send for UnixMmap {}
     // SAFETY: The mapping is read-only and immutable across all threads while OS protections hold.
     unsafe impl Sync for UnixMmap {}
