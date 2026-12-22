@@ -351,14 +351,9 @@ impl PlatformRange {
             return Ok(ptr::null_mut());
         }
         if let Some(res) = self.read_mixed(|tree, root, start, end, empty_runs, _| {
-            if let Some((cid, s, e)) = super::embedded::single_embedded(start, end) {
+            if let Some((cid, _, _)) = super::embedded::single_embedded(start, end) {
                 super::embedded::resolve_child(tree, root.id(), cid)?;
-                let out = if s < e && needle == super::embedded::OBJ_REPLACEMENT_STR {
-                    self.clone().into_com().into_raw()
-                } else {
-                    ptr::null_mut()
-                };
-                return Ok(Ok(out));
+                return Ok(Ok(ptr::null_mut()));
             }
             if empty_runs {
                 return Ok(Ok(ptr::null_mut()));

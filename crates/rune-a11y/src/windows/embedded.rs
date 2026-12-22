@@ -27,7 +27,7 @@ use crate::{A11yTree, FilterResult, NodeId, NodeRef, Rect, Role, common_filter a
 use super::com::IRawElementProviderSimple;
 use super::context::Context;
 use super::document::{
-    child_text_run_span, get_children_for_keys, insertion_range,
+    child_text_run_span, get_children_for_keys, included_ancestors_to_root, insertion_range,
     is_strict_descendant_in_text_scope, is_text_boundary, mixed_enclosing_id,
 };
 use super::document_search::style_id_for_node;
@@ -35,14 +35,12 @@ use super::text::{PlatformRange, attribute_value_for_range, write_range_text};
 use super::text_move::{
     State, position_from_endpoint, uia_catch, upgrade_range, validate_live_range,
 };
+use super::table_scroll::providers_safe_array;
 use super::util::{
     AnnotationTypes, StringBuffer, Variant, WideString, element_not_available, invalid_arg,
     locale_lcid_variant, reserved_not_supported_value, safe_array_from_com_slice,
     safe_array_from_f64_slice,
 };
-
-const OBJ_REPLACEMENT: u16 = 0xFFFC;
-pub(super) const OBJ_REPLACEMENT_STR: &str = "\u{FFFC}";
 
 /// Range endpoint inside a document preserving embedded-control identity and strict bounds.
 #[derive(Clone, PartialEq)]
@@ -673,9 +671,11 @@ impl PlatformRange {
 
     pub(super) fn mixed_enclosing(&self) -> Option<ComResult<ComPtr<IRawElementProviderSimple>>> {
         self.read_mixed(|tree, root, start, end, _, context| {
-            let id = if let Some((child, _, _)) = single_embedded(start, end) {
-                resolve_child(tree, root.id(), child)?;
-                child
+            let id = if let Some((child, s, e)) = single_embedded(start, end) {
+                let node = resolve_child(tree, root.id(), child)?;
+                if s < e && super::doc_unit::is_value_embedded(&node) {
+                    included_ancestors_to_root(&node, root.id()).first().copied().unwrap_or(root.id())
+                } else { child }
             } else {
                 let (rs, re) = (resolve_ep(tree, root, start)?, resolve_ep(tree, root, end)?);
                 let (sk, ek) = (ep_key(tree, &root, &rs), ep_key(tree, &root, &re));
@@ -687,9 +687,11 @@ impl PlatformRange {
 
     pub(super) fn mixed_children(&self) -> Option<ComResult<*mut SAFEARRAY>> {
         self.read_mixed(|tree, root, start, end, _, context| {
-            if let Some((child, _, _)) = single_embedded(start, end) {
-                resolve_child(tree, root.id(), child)?;
-                return safe_array_from_com_slice(&[]);
+            if let Some((child, s, e)) = single_embedded(start, end) {
+                let node = resolve_child(tree, root.id(), child)?;
+                return if s < e && super::doc_unit::is_value_embedded(&node) {
+                    providers_safe_array(context, vec![child])
+                } else { safe_array_from_com_slice(&[]) };
             }
             let (rs, re) = (resolve_ep(tree, root, start)?, resolve_ep(tree, root, end)?);
             let (sk, ek) = (ep_key(tree, &root, &rs), ep_key(tree, &root, &re));
@@ -701,13 +703,12 @@ impl PlatformRange {
 
     pub(super) fn mixed_get_text(&self, max_length: i32) -> Option<ComResult<BStr>> {
         self.read_mixed(|tree, root, start, end, empty_runs, _| {
-            if let Some((child, s, e)) = single_embedded(start, end) {
-                resolve_child(tree, root.id(), child)?;
-                return if s < e && max_length != 0 {
-                    BStr::from_wide(&[OBJ_REPLACEMENT])
-                } else {
-                    BStr::from_wide(&[])
-                };
+            if let Some((child, _, _)) = single_embedded(start, end) {
+                let _ = (max_length, resolve_child(tree, root.id(), child)?);
+                // Return empty text (while keeping `offset 0 < 1` non-collapsed) so NVDA's Elements
+                // List and browse-mode `UIAWebTextInfo` fall back to `obj.name` / `obj.value`
+                // instead of displaying literal `U+FFFC`.
+                return BStr::from_wide(&[]);
             }
             if empty_runs {
                 return BStr::from_wide(&[]);

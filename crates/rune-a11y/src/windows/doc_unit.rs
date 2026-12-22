@@ -18,7 +18,7 @@ use crate::{A11yTree, NodeId, NodeRef, Role};
 
 use super::embedded::{
     DocEndpoint, child_embedded_span, first_leading_embedded, has_trailing_embedded,
-    is_textless_embedded, next_preorder, normalize_state, prev_preorder,
+    is_textless_embedded, last_preorder, next_preorder, normalize_state, prev_preorder,
 };
 use super::embedded_move::{Atom, as_text_ep, finish_run_move, make_pos, next_atom, prev_atom, signed_moved};
 use super::text_move::{State, back_to_unit_start, move_backward, move_forward_to_end, move_forward_to_start};
@@ -43,6 +43,24 @@ fn same_pos(a: TextPosition<'_>, b: TextPosition<'_>) -> bool {
 /// Extends a container's `RangeFromChild` span to cover leading/trailing or embedded-only textless
 /// controls inside a `Document` / `RootWebArea` so landmarks like a textless `Form` composer are
 /// non-collapsed and enclose their real children.
+/// Value-bearing embedded controls whose UIA control type is NOT in NVDA's
+/// `UIAControlTypesWhereNameIsContent`. Exposing them as `[child]` in `GetChildren` (with their
+/// parent as `GetEnclosingElement`) when non-collapsed matches Edge/Chromium so NVDA sets
+/// `isEmbedded = True` and reads `obj.value` in browse mode.
+#[inline]
+pub(super) fn is_value_embedded(node: &NodeRef<'_>) -> bool {
+    node.is_text_input()
+        || matches!(
+            node.role(),
+            Role::CheckBox
+                | Role::Switch
+                | Role::RadioButton
+                | Role::Slider
+                | Role::SpinButton
+                | Role::ComboBox
+        )
+}
+
 pub(super) fn container_range_state(
     tree: &A11yTree,
     root: NodeRef<'_>,
@@ -52,11 +70,11 @@ pub(super) fn container_range_state(
     if !is_document(&root) {
         return Ok(None);
     }
-    let Some((fe, le)) = child_embedded_span(tree, &root, child) else {
-        return Ok(None);
-    };
     let root_id = root.id();
     let Some((first, last)) = text_span else {
+        let Some((fe, le)) = child_embedded_span(tree, &root, child) else {
+            return Ok(None);
+        };
         return Ok(Some(State::Mixed {
             root: root_id,
             start: DocEndpoint::Embedded { child: fe.id(), offset: 0 },
@@ -64,21 +82,42 @@ pub(super) fn container_range_state(
             empty_runs: root.text_runs().next().is_none(),
         }));
     };
-    let lead = fe.relative_index_path(root_id) < first.relative_index_path(root_id);
-    let trail = le.relative_index_path(root_id) > last.relative_index_path(root_id);
-    if !lead && !trail {
+    let cid = child.id();
+    let mut lead = None;
+    let mut cur = next_preorder(tree, cid, *child, true);
+    while let Some(node) = cur {
+        if node.id() == first.id() {
+            break;
+        }
+        if is_textless_embedded(&root, &node) {
+            lead = Some(node.id());
+            break;
+        }
+        cur = next_preorder(tree, cid, node, true);
+    }
+    let mut trail = None;
+    let mut cur = last_preorder(&root, *child);
+    while let Some(node) = cur {
+        if node.id() == last.id() {
+            break;
+        }
+        if is_textless_embedded(&root, &node) {
+            trail = Some(node.id());
+            break;
+        }
+        cur = prev_preorder(tree, &root, cid, node);
+    }
+    if lead.is_none() && trail.is_none() {
         return Ok(None);
     }
-    let start = if lead {
-        DocEndpoint::Embedded { child: fe.id(), offset: 0 }
-    } else {
-        as_text_ep(make_pos(root, first, 0))
-    };
-    let end = if trail {
-        DocEndpoint::Embedded { child: le.id(), offset: 1 }
-    } else {
-        as_text_ep(make_pos(root, last, last.data().character_lengths().len()))
-    };
+    let start = lead.map_or_else(
+        || as_text_ep(make_pos(root, first, 0)),
+        |id| DocEndpoint::Embedded { child: id, offset: 0 },
+    );
+    let end = trail.map_or_else(
+        || as_text_ep(make_pos(root, last, last.data().character_lengths().len())),
+        |id| DocEndpoint::Embedded { child: id, offset: 1 },
+    );
     Ok(Some(normalize_state(tree, root_id, start, end, false)?))
 }
 
