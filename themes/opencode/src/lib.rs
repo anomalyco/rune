@@ -33,6 +33,7 @@ pub(crate) use kit_tokens::{
 
 #[cfg(test)]
 use std::borrow::Cow;
+use std::fmt::Write;
 use std::sync::OnceLock;
 
 use rune::{Color, TextStyle, Theme};
@@ -75,8 +76,9 @@ static_bytes!(IBM_PLEX_MONO_MEDIUM_FONT, include_bytes!("../assets/fonts/IBMPlex
 pub const THEME: &str = include_str!("../assets/theme.json");
 
 // Safe Rust (`#![forbid(unsafe_code)]`) cannot back `pub const THEME: &str` with a `static` (`str`
-// is `!Sized` and `str::from_utf8` reads the static at CTFE), so internal callers read one
-// canonical `static` while the public `const` signature stays unchanged.
+// is `!Sized` and `str::from_utf8` reads the static at CTFE). `theme()` reads the packed
+// `kit_tokens` tables instead, so this canonical static is kept for tests only.
+#[cfg(test)]
 static THEME_STATIC: &str = THEME;
 
 /// Inter (variable) and IBM Plex Mono, for `AppSpec::fonts`.
@@ -90,8 +92,63 @@ pub const FAMILIES: (&str, &str) = ("Inter", "IBM Plex Mono");
 pub fn theme(dark: bool) -> &'static Theme {
     static DARK: OnceLock<Theme> = OnceLock::new();
     static LIGHT: OnceLock<Theme> = OnceLock::new();
-    let load = || Theme::from_json(THEME_STATIC, dark).unwrap_or_else(|e| panic!("{e}"));
+    let load = || Theme::from_json(&synthesize_theme_json(dark), dark).unwrap_or_else(|e| panic!("{e}"));
     if dark { DARK.get_or_init(load) } else { LIGHT.get_or_init(load) }
+}
+
+fn for_each_packed_key(table: &[u8], count: usize, mut visit: impl FnMut(usize, &str)) {
+    let mut key = Vec::with_capacity(48);
+    let mut at = 0;
+    for i in 0..count {
+        let prefix = usize::from(table[at]);
+        let len = usize::from(table[at + 1]);
+        at += 2;
+        key.truncate(prefix);
+        key.extend_from_slice(&table[at..at + len]);
+        at += len;
+        visit(i, std::str::from_utf8(&key).expect("packed theme key"));
+    }
+    debug_assert_eq!(at, table.len());
+}
+
+fn synthesize_theme_json(dark: bool) -> String {
+    static HEX: [u8; 16] = *b"0123456789abcdef";
+    let indices = if dark { &kit_tokens::THEME_DARK_IDX } else { &kit_tokens::THEME_LIGHT_IDX };
+    let mut json = String::with_capacity(40 * 1024);
+    json.push_str("{\"name\":\"OpenCode\",\"blend\":{\"mode\":\"srgb\",\"over\":\"v2-background-bg-base\"},");
+    json.push_str(if dark { "\"dark\":{" } else { "\"light\":{" });
+    let mut first = true;
+    for_each_packed_key(&kit_tokens::THEME_KEYS, indices.len(), |i, key| {
+        let idx = indices[i];
+        if idx == u16::MAX {
+            return;
+        }
+        if !first {
+            json.push(',');
+        }
+        first = false;
+        json.push('"');
+        json.push_str(key);
+        json.push_str("\":\"#");
+        for byte in kit_tokens::THEME_PALETTE[usize::from(idx)] {
+            json.push(char::from(HEX[usize::from(byte >> 4)]));
+            json.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        json.push('"');
+    });
+    json.push_str("},\"numbers\":{");
+    for_each_packed_key(&kit_tokens::THEME_NUM_KEYS, kit_tokens::THEME_NUM_VALS.len(), |i, key| {
+        if i > 0 {
+            json.push(',');
+        }
+        json.push('"');
+        json.push_str(key);
+        json.push_str("\":");
+        let val = kit_tokens::THEME_NUM_VALS[i];
+        write!(json, "{val:?}").expect("write to String");
+    });
+    json.push_str("}}");
+    json
 }
 
 #[cfg(test)]
@@ -242,7 +299,7 @@ pub const GLYPHS: Glyphs = Glyphs {
 };
 
 /// Resolves one prebaked `kit_tokens::KIT_COLORS` entry for `dark` and the active blend mode,
-/// matching `theme(dark).color(...)` without referencing `THEME_STATIC` or `Theme::from_json`.
+/// matching `theme(dark).color(...)` without touching the packed theme tables or `Theme::from_json`.
 pub(crate) fn kit_color(dark: bool, idx: usize) -> Color {
     let colors = &kit_tokens::KIT_COLORS[usize::from(dark)];
     rune::theme::for_blend(Color::srgba(colors[idx]), Color::srgba(colors[kit_tokens::V2_BACKGROUND_BG_BASE]))
@@ -734,6 +791,70 @@ mod tests {
                     assert_eq!(c.contrast_hover, super::authored(dark, "v2-overlay-simple-overlay-contrast-hover"));
                     assert_eq!(c.depth_top, super::authored(dark, "v2-overlay-gradient-depth-overlay-depth-top"));
                     assert_eq!(c.depth_bottom, super::authored(dark, "v2-overlay-gradient-depth-overlay-depth-bot"));
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn packed_theme_matches_theme_json_bit_for_bit() {
+        use std::collections::HashSet;
+        let doc = rune_json::parse(super::THEME_STATIC).expect("theme.json");
+        let root = doc.root();
+        let bits = |c: super::Color| [c.r, c.g, c.b, c.a].map(f32::to_bits);
+        let mut color_keys = HashSet::new();
+        for section in ["light", "dark"] {
+            let mut section_keys = HashSet::new();
+            let entries = root.get(section).and_then(rune_json::Node::iter_object).expect("mode object");
+            for (key, val) in entries {
+                if val.is_str() {
+                    section_keys.insert(key);
+                } else {
+                    section_keys.remove(key);
+                }
+            }
+            color_keys.extend(section_keys);
+        }
+        assert_eq!(color_keys.len(), super::kit_tokens::THEME_LIGHT_IDX.len());
+        let mut num_keys = HashSet::new();
+        if let Some(entries) = root.get("numbers").and_then(rune_json::Node::iter_object) {
+            for (key, val) in entries {
+                if val.is_number() {
+                    num_keys.insert(key);
+                } else {
+                    num_keys.remove(key);
+                }
+            }
+        }
+        assert_eq!(num_keys.len(), super::kit_tokens::THEME_NUM_VALS.len());
+        for dark in [false, true] {
+            let mode = if dark { "dark" } else { "light" };
+            let want = super::Theme::from_json(super::THEME_STATIC, dark).expect("reference theme");
+            let got = super::theme(dark);
+            assert_eq!(got.name, want.name);
+            assert_eq!(got.dark, want.dark);
+            for &key in &color_keys {
+                assert_eq!(got.authored(key).map(bits), want.authored(key).map(bits), "{mode}.{key} authored");
+                for srgb in [true, false] {
+                    rune::theme::with_blend(srgb, || {
+                        assert_eq!(
+                            got.try_color(key).map(bits),
+                            want.try_color(key).map(bits),
+                            "{mode}.{key} srgb={srgb}",
+                        );
+                    });
+                }
+            }
+            for &key in &num_keys {
+                assert_eq!(got.num(key).to_bits(), want.num(key).to_bits(), "{mode}.numbers.{key}");
+            }
+            for srgb in [true, false] {
+                rune::theme::with_blend(srgb, || {
+                    assert_eq!(
+                        bits(got.alpha(super::Color::WHITE, 0.5)),
+                        bits(want.alpha(super::Color::WHITE, 0.5)),
+                        "{mode} alpha srgb={srgb}",
+                    );
                 });
             }
         }

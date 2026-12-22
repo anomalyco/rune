@@ -1,8 +1,9 @@
-//! Extracts the color and shadow tokens used by `rune_theme_opencode::kit` from `assets/theme.json`
-//! into compact tables so callers that never read `THEME` or `theme()` can dead-strip the full JSON.
+//! Extracts the `kit()` color/shadow tokens and packed `theme()` tables from `assets/theme.json`
+//! so callers that never read `THEME` can dead-strip the full JSON.
 
 #![forbid(unsafe_code)]
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 use std::fs;
 use std::path::PathBuf;
@@ -45,20 +46,25 @@ fn main() {
     let src = fs::read_to_string("assets/theme.json").expect("read assets/theme.json");
     let p = parse_theme(&src).unwrap_or_else(|e| panic!("assets/theme.json: {e}"));
     assert!(!p.has_palette, "assets/theme.json defines a \"palette\" section; update build.rs");
+    assert_eq!(p.name.as_deref(), Some("OpenCode"), "assets/theme.json name must be \"OpenCode\"");
     assert_eq!(p.blend[0].as_deref(), Some("srgb"), "assets/theme.json blend.mode must be \"srgb\"");
     assert_eq!(p.blend[1].as_deref(), Some("v2-background-bg-base"), "blend.over must be \"v2-background-bg-base\"");
     assert_eq!(p.saw_mode, [true, true], "assets/theme.json must define \"light\" and \"dark\" objects");
 
+    let decoded: [BTreeMap<&str, u32>; 2] = std::array::from_fn(|m| {
+        p.colors[m].iter().map(|(k, v)| (k.as_str(), decode_hex(MODES[m], k, v))).collect()
+    });
     let colors = std::array::from_fn(|m| std::array::from_fn(|i| {
-        decode_hex(MODES[m], COLOR_KEYS[i], require(&p.colors[m][i], MODES[m], "token", COLOR_KEYS[i]))
+        *decoded[m].get(COLOR_KEYS[i]).unwrap_or_else(|| {
+            panic!("assets/theme.json has no {} token {:?}", MODES[m], COLOR_KEYS[i])
+        })
     }));
-    let opt = std::array::from_fn(|m| std::array::from_fn(|i| {
-        p.opt[m][i].as_deref().map(|r| decode_hex(MODES[m], OPT_COLOR_KEYS[i], r))
-    }));
+    let opt = std::array::from_fn(|m| std::array::from_fn(|i| decoded[m].get(OPT_COLOR_KEYS[i]).copied()));
     let shadows = std::array::from_fn(|m| std::array::from_fn(|i| {
         require(&p.shadows[m][i], MODES[m], "shadow", SHADOW_KEYS[i])
     }));
-    let code = emit_code(&colors, &opt, &shadows);
+    let packed = pack_theme(&decoded, &p.numbers);
+    let code = emit_code(&colors, &opt, &shadows, &packed);
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("OUT_DIR must be set")).join("kit_tokens.rs");
     if fs::read(&out).ok().as_deref() != Some(code.as_bytes()) {
         fs::write(out, code).expect("write kit_tokens.rs");
@@ -70,37 +76,50 @@ fn require<'a>(slot: &'a Option<String>, mode: &str, kind: &str, key: &str) -> &
 }
 
 struct Parsed {
+    name: Option<String>,
     has_palette: bool,
     blend: [Option<String>; 2],
     saw_mode: [bool; 2],
-    colors: [[Option<String>; COLOR_KEYS.len()]; 2],
-    opt: [[Option<String>; OPT_COLOR_KEYS.len()]; 2],
+    colors: [BTreeMap<String, String>; 2],
     shadows: [[Option<String>; SHADOW_KEYS.len()]; 2],
+    numbers: BTreeMap<String, f64>,
 }
 
 fn parse_theme(src: &str) -> Res<Parsed> {
     let mut p = Parsed {
+        name: None,
         has_palette: false,
         blend: [None, None],
         saw_mode: [false; 2],
-        colors: [const { [const { None }; COLOR_KEYS.len()] }; 2],
-        opt: [const { [const { None }; OPT_COLOR_KEYS.len()] }; 2],
+        colors: [BTreeMap::new(), BTreeMap::new()],
         shadows: [const { [const { None }; SHADOW_KEYS.len()] }; 2],
+        numbers: BTreeMap::new(),
     };
     let mut scanner = Scanner { src, bytes: src.as_bytes(), pos: 0 };
     scanner.parse_object(|s, key| match key {
+        "name" => read_opt_str(s, &mut p.name),
         "palette" => { p.has_palette = s.peek() == Some(b'{'); s.skip_value(0) }
         "blend" => read_fields(s, &["mode", "over"], &mut p.blend),
         "light" | "dark" => {
             let m = usize::from(key == "dark");
-            p.colors[m].fill(None);
-            p.opt[m].fill(None);
+            p.colors[m].clear();
             p.saw_mode[m] = s.read_obj(|s, name| {
-                if let Some(i) = COLOR_KEYS.iter().position(|&k| k == name) {
-                    read_opt_str(s, &mut p.colors[m][i])
-                } else if let Some(i) = OPT_COLOR_KEYS.iter().position(|&k| k == name) {
-                    read_opt_str(s, &mut p.opt[m][i])
+                let mut val = None;
+                read_opt_str(s, &mut val)?;
+                if let Some(v) = val { p.colors[m].insert(name.to_owned(), v); } else { p.colors[m].remove(name); }
+                Ok(())
+            })?;
+            Ok(())
+        }
+        "numbers" => {
+            p.numbers.clear();
+            s.read_obj(|s, name| {
+                if matches!(s.peek(), Some(b'-' | b'0'..=b'9')) {
+                    let val = s.scan_number()?;
+                    p.numbers.insert(name.to_owned(), val);
+                    Ok(())
                 } else {
+                    p.numbers.remove(name);
                     s.skip_value(0)
                 }
             })?;
@@ -148,10 +167,103 @@ fn decode_hex(mode: &str, key: &str, raw: &str) -> u32 {
     packed.unwrap_or_else(|| panic!("assets/theme.json {mode} token {key:?} has unsupported color {raw:?}"))
 }
 
+struct PackedTheme {
+    palette: Vec<[u8; 4]>,
+    light_idx: Vec<u16>,
+    dark_idx: Vec<u16>,
+    keys: Vec<u8>,
+    num_keys: Vec<u8>,
+    num_vals: Vec<f32>,
+}
+
+fn pack_theme(decoded: &[BTreeMap<&str, u32>; 2], numbers: &BTreeMap<String, f64>) -> PackedTheme {
+    let color_keys: Vec<&str> =
+        decoded[0].keys().chain(decoded[1].keys()).copied().collect::<BTreeSet<_>>().into_iter().collect();
+    let palette: Vec<[u8; 4]> = decoded[0]
+        .values()
+        .chain(decoded[1].values())
+        .map(|&v| v.to_be_bytes())
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    assert!(
+        palette.len() < usize::from(u16::MAX),
+        "assets/theme.json has {} unique colors, exceeding u16::MAX - 1",
+        palette.len(),
+    );
+    let index_mode = |m: usize| -> Vec<u16> {
+        color_keys
+            .iter()
+            .map(|k| {
+                decoded[m].get(k).map_or(u16::MAX, |&v| {
+                    u16::try_from(palette.binary_search(&v.to_be_bytes()).unwrap()).unwrap()
+                })
+            })
+            .collect()
+    };
+    let light_idx = index_mode(0);
+    let dark_idx = index_mode(1);
+    let num_names: Vec<&str> = numbers.keys().map(String::as_str).collect();
+    let num_vals: Vec<f32> = numbers
+        .iter()
+        .map(|(k, &v)| {
+            let f = v as f32;
+            assert!(f.is_finite(), "assets/theme.json number {k:?} is not finite as f32");
+            f
+        })
+        .collect();
+    PackedTheme {
+        palette,
+        light_idx,
+        dark_idx,
+        keys: front_code(&color_keys, "color"),
+        num_keys: front_code(&num_names, "number"),
+        num_vals,
+    }
+}
+
+fn front_code(keys: &[&str], kind: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut prev: &[u8] = &[];
+    for &key in keys {
+        let bytes = key.as_bytes();
+        assert!(
+            bytes.iter().all(|&b| b >= 0x20 && b != b'"' && b != b'\\'),
+            "assets/theme.json {kind} key {key:?} needs JSON escaping; update build.rs",
+        );
+        let prefix = prev.iter().zip(bytes).take_while(|pair| pair.0 == pair.1).count();
+        let suffix = &bytes[prefix..];
+        let plen = u8::try_from(prefix)
+            .unwrap_or_else(|_| panic!("assets/theme.json {kind} key {key:?} prefix {prefix} > 255"));
+        let slen = u8::try_from(suffix.len())
+            .unwrap_or_else(|_| panic!("assets/theme.json {kind} key {key:?} suffix {} > 255", suffix.len()));
+        out.push(plen);
+        out.push(slen);
+        out.extend_from_slice(suffix);
+        prev = bytes;
+    }
+    out
+}
+
+fn emit_array<T>(out: &mut String, decl: &str, items: &[T], per_line: usize, mut fmt: impl FnMut(&mut String, &T)) {
+    writeln!(out, "pub static {decl} = [").unwrap();
+    for chunk in items.chunks(per_line) {
+        out.push_str("    ");
+        for (i, item) in chunk.iter().enumerate() {
+            if i > 0 { out.push(' '); }
+            fmt(out, item);
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("];\n");
+}
+
 fn emit_code(
     colors: &[[u32; COLOR_KEYS.len()]; 2],
     opt: &[[Option<u32>; OPT_COLOR_KEYS.len()]; 2],
     shadows: &[[&str; SHADOW_KEYS.len()]; 2],
+    packed: &PackedTheme,
 ) -> String {
     let mut out = String::from("// Generated by build.rs from assets/theme.json. Do not edit.\n");
     for (prefix, keys) in [("", COLOR_KEYS), ("OPT_", OPT_COLOR_KEYS)] {
@@ -177,6 +289,24 @@ fn emit_code(
         writeln!(out, "    [\n{}\n    ],", body.join("\n")).unwrap();
     }
     out.push_str("];\n");
+    let pal_decl = format!("THEME_PALETTE: [[u8; 4]; {}]", packed.palette.len());
+    emit_array(&mut out, &pal_decl, &packed.palette, 4, |s, &[r, g, b, a]| {
+        write!(s, "[0x{r:02x}, 0x{g:02x}, 0x{b:02x}, 0x{a:02x}]").unwrap();
+    });
+    for (name, idxs) in [("THEME_LIGHT_IDX", &packed.light_idx), ("THEME_DARK_IDX", &packed.dark_idx)] {
+        emit_array(&mut out, &format!("{name}: [u16; {}]", idxs.len()), idxs, 16, |s, v| {
+            write!(s, "{v}").unwrap();
+        });
+    }
+    for (name, bytes) in [("THEME_KEYS", &packed.keys), ("THEME_NUM_KEYS", &packed.num_keys)] {
+        emit_array(&mut out, &format!("{name}: [u8; {}]", bytes.len()), bytes, 16, |s, b| {
+            write!(s, "0x{b:02x}").unwrap();
+        });
+    }
+    let val_decl = format!("THEME_NUM_VALS: [f32; {}]", packed.num_vals.len());
+    emit_array(&mut out, &val_decl, &packed.num_vals, 8, |s, v| {
+        write!(s, "{v:?}").unwrap();
+    });
     out
 }
 
@@ -263,21 +393,23 @@ impl Scanner<'_> {
         while matches!(self.bytes.get(self.pos), Some(b'0'..=b'9')) { self.pos += 1; }
         self.pos - start
     }
+    fn scan_number(&mut self) -> Res<f64> {
+        let start = self.pos;
+        self.eat(b'-');
+        if !self.eat(b'0') && self.skip_digits() == 0 { return Err(self.err("expected number")); }
+        if self.eat(b'.') && self.skip_digits() == 0 { return Err(self.err("expected fraction digit")); }
+        if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) { self.pos += 1; }
+            if self.skip_digits() == 0 { return Err(self.err("expected exponent digit")); }
+        }
+        self.src[start..self.pos].parse::<f64>().map_err(|_| self.err("invalid number"))
+    }
     fn skip_value(&mut self, depth: usize) -> Res {
         if depth >= MAX_JSON_DEPTH { return Err(self.err("nesting too deep")); }
         match self.peek() {
             Some(b'"') => { self.parse_string()?; Ok(()) }
-            Some(b'-' | b'0'..=b'9') => {
-                self.eat(b'-');
-                if !self.eat(b'0') && self.skip_digits() == 0 { return Err(self.err("expected number")); }
-                if self.eat(b'.') && self.skip_digits() == 0 { return Err(self.err("expected fraction digit")); }
-                if matches!(self.bytes.get(self.pos), Some(b'e' | b'E')) {
-                    self.pos += 1;
-                    if matches!(self.bytes.get(self.pos), Some(b'+' | b'-')) { self.pos += 1; }
-                    if self.skip_digits() == 0 { return Err(self.err("expected exponent digit")); }
-                }
-                Ok(())
-            }
+            Some(b'-' | b'0'..=b'9') => { self.scan_number()?; Ok(()) }
             Some(b't' | b'f' | b'n') => {
                 let lit: &[u8] = match self.bytes[self.pos] { b't' => b"true", b'f' => b"false", _ => b"null" };
                 if self.bytes[self.pos..].starts_with(lit) { self.pos += lit.len(); Ok(()) }
