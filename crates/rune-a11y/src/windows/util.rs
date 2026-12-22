@@ -2,7 +2,7 @@
 //! and queued UIA event payloads.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     fmt::{self, Write},
     ops::{Deref, DerefMut},
     ptr,
@@ -12,6 +12,8 @@ use std::{
 use rune_core::com::{
     BStr, ComPtr, ComResult, HResult, IUnknown, SafeArray, Variant as ComVariant,
 };
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+use rune_core::tls::thread_local;
 use rune_win32::Win32::{
     Foundation::POINT,
     Globalization::{LOCALE_ALLOW_NEUTRAL_NAMES, LocaleNameToLCID},
@@ -39,47 +41,189 @@ use super::context::WindowHandle;
 use super::node::RUNTIME_ID_SIZE;
 
 thread_local! {
-    static STRING_SCRATCH: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
+    pub(super) static STRING_SCRATCH: RefCell<Vec<Vec<u16>>> = const { RefCell::new(Vec::new()) };
+    pub(super) static STRING_SCRATCH_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    pub(super) static STRING_SCRATCH_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(crate) const MAX_RETAINED_SCRATCH_CAPACITY: usize = 4096;
+pub(super) const ACTIVE_TRIM_SCRATCH_CAPACITY: usize = 64;
 pub(crate) const MAX_POOLED_BUFFERS: usize = 2;
 
+/// Clears `vec` and caps retained capacity at `cap`, replacing with `Vec::new()` if `shrink_to`
+/// does not reduce capacity to at most `cap`.
+#[inline]
+pub(super) fn clear_and_cap_vec<T>(vec: &mut Vec<T>, cap: usize) -> usize {
+    vec.clear();
+    if vec.capacity() > cap {
+        vec.shrink_to(cap);
+        if vec.capacity() > cap {
+            *vec = Vec::new();
+        }
+    }
+    vec.capacity()
+}
+
+fn take_parked_string_scratch() -> Vec<Vec<u16>> {
+    STRING_SCRATCH
+        .try_with(|cell| {
+            cell.try_borrow_mut()
+                .map(|mut pool| std::mem::take(&mut *pool))
+                .unwrap_or_default()
+        })
+        .unwrap_or_default()
+}
+
+fn park_string_buffer(buf: Vec<u16>, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(buf);
+    STRING_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut pool) = cell.try_borrow_mut()
+                && pool.len() < MAX_POOLED_BUFFERS
+                && STRING_SCRATCH_REST_EPOCH
+                    .try_with(Cell::get)
+                    .unwrap_or(stale)
+                    == expected_epoch
+                && let Some(buf) = incoming.take()
+            {
+                if pool.capacity() == 0 {
+                    pool.reserve_exact(MAX_POOLED_BUFFERS);
+                }
+                pool.push(buf);
+            }
+        })
+        .ok();
+    drop(incoming);
+}
+
+fn park_string_scratch_pool(mut pool: Vec<Vec<u16>>, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    STRING_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && slot.is_empty()
+                && STRING_SCRATCH_REST_EPOCH
+                    .try_with(Cell::get)
+                    .unwrap_or(stale)
+                    == expected_epoch
+            {
+                std::mem::swap(&mut *slot, &mut pool);
+            }
+        })
+        .ok();
+    drop(pool);
+}
+
+fn trim_string_scratch() {
+    let epoch = STRING_SCRATCH_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok();
+    let mut pool = take_parked_string_scratch();
+    if pool.is_empty() {
+        drop(pool);
+        return;
+    }
+    pool.truncate(MAX_POOLED_BUFFERS);
+    pool.retain_mut(|buf| clear_and_cap_vec(buf, ACTIVE_TRIM_SCRATCH_CAPACITY) > 0);
+    if pool.is_empty() {
+        drop(pool);
+        return;
+    }
+    if pool.capacity() > MAX_POOLED_BUFFERS {
+        pool.shrink_to(MAX_POOLED_BUFFERS);
+        if pool.capacity() > MAX_POOLED_BUFFERS {
+            pool = Vec::new();
+        }
+    }
+    if let Some(epoch) = epoch
+        && !pool.is_empty()
+    {
+        park_string_scratch_pool(pool, epoch);
+    }
+}
+
+fn release_string_scratch() {
+    STRING_SCRATCH_REST_EPOCH
+        .try_with(|epoch| epoch.set(epoch.get().wrapping_add(1)))
+        .ok();
+    drop(take_parked_string_scratch());
+}
+
+#[cold]
+#[inline(never)]
+fn register_string_scratch_hooks() {
+    register_thread_trim_hook(trim_string_scratch);
+    register_thread_rest_hook(release_string_scratch);
+}
+
 /// A scratch buffer for wide-string conversion, leased from a thread-local pool.
-pub(crate) struct StringBuffer(Vec<u16>);
+pub(crate) struct StringBuffer {
+    buf: Vec<u16>,
+    /// `Some(epoch)` when checked out without TLS contention; `None` discards on drop.
+    epoch: Option<u64>,
+}
 
 impl StringBuffer {
     pub(crate) fn acquire() -> Self {
-        Self(STRING_SCRATCH.with(|c| c.borrow_mut().pop().unwrap_or_default()))
+        if !STRING_SCRATCH_HOOKS_REGISTERED
+            .try_with(|flag| flag.replace(true))
+            .unwrap_or(true)
+        {
+            register_string_scratch_hooks();
+        }
+        let (mut buf, epoch) = STRING_SCRATCH
+            .try_with(|cell| {
+                let Ok(mut pool) = cell.try_borrow_mut() else {
+                    return (Vec::new(), None);
+                };
+                let buf = pool.pop().unwrap_or_default();
+                let epoch = STRING_SCRATCH_REST_EPOCH.try_with(Cell::get).ok();
+                (buf, epoch)
+            })
+            .unwrap_or_else(|_| (Vec::new(), None));
+        buf.clear();
+        Self { buf, epoch }
     }
 }
 
 impl Drop for StringBuffer {
     fn drop(&mut self) {
-        let mut buf = std::mem::take(&mut self.0);
-        if buf.capacity() > MAX_RETAINED_SCRATCH_CAPACITY {
-            buf.clear();
-            buf.shrink_to(MAX_RETAINED_SCRATCH_CAPACITY);
+        let Some(expected_epoch) = self.epoch.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
         }
-        STRING_SCRATCH.with(|c| {
-            let mut pool = c.borrow_mut();
-            if pool.len() < MAX_POOLED_BUFFERS {
-                pool.push(buf);
-            }
-        });
+        let stale = expected_epoch.wrapping_add(1);
+        if STRING_SCRATCH_REST_EPOCH
+            .try_with(Cell::get)
+            .unwrap_or(stale)
+            != expected_epoch
+        {
+            return;
+        }
+        let mut buf = std::mem::take(&mut self.buf);
+        if clear_and_cap_vec(&mut buf, MAX_RETAINED_SCRATCH_CAPACITY) > 0 {
+            park_string_buffer(buf, expected_epoch);
+        }
     }
 }
 
 impl Deref for StringBuffer {
     type Target = Vec<u16>;
     fn deref(&self) -> &Vec<u16> {
-        &self.0
+        &self.buf
     }
 }
 
 impl DerefMut for StringBuffer {
     fn deref_mut(&mut self) -> &mut Vec<u16> {
-        &mut self.0
+        &mut self.buf
     }
 }
 
