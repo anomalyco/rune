@@ -427,10 +427,11 @@ fn radial_fast_paths_match_quadratic_reference_and_regression_cases() {
 
     // Regression #2: centered radial LUT boundary (index 804 vs 803 across all spread modes).
     // Hard stop at 0.7854 splits bucket 803 (803/1023 = 0.78495) from bucket 804 (804/1023 = 0.78592).
+    const HARD_STOP: f32 = 7854.0_f32 / 10000.0;
     let hard: Arc<[GradientStop]> = Arc::from([
         st(0.0, [10, 20, 30, 255]),
-        st(0.7854, [10, 20, 30, 255]),
-        st(0.7854, [240, 200, 10, 255]),
+        st(HARD_STOP, [10, 20, 30, 255]),
+        st(HARD_STOP, [240, 200, 10, 255]),
         st(1.0, [240, 200, 10, 255]),
     ]);
     let (hard_lut, hard_last) = ref_build_lut(&hard, 1.0);
