@@ -184,7 +184,17 @@ impl PaintState {
             }
         }
         if !tree.exit_slots.is_empty() {
-            place_exit_slots(&mut self.order_first, &mut self.order_next, tree, n, &rank);
+            place_exit_slots(
+                &mut self.order_first,
+                &mut self.order_next,
+                tree,
+                n,
+                &rank,
+                &mut self.order_lifted,
+                &mut self.order_lifted_pos,
+                &mut self.order_base_rank,
+                &mut self.order_above,
+            );
         }
         self.order_lifted.clear();
         self.order_lifted.extend(
@@ -394,14 +404,208 @@ fn move_before(first: &mut [u32], next: &mut [u32], parent: usize, e: u32, s: u3
     }
 }
 
+const EXIT_CYCLE: u32 = u32::MAX;
+const EXIT_UNVISITED: u32 = u32::MAX - 1;
+const EXIT_VISITING: u32 = u32::MAX - 2;
+
+/// Sorts `chunks` (`[exit_slot, before_slot]`) by `(ex_rank(e), e, s)` (first index in `ex`,
+/// `u32::MAX` if absent) and writes the exact anchor-first emission permutation into `order`.
+///
+/// An empty `order` means the identity sequence `0..chunks.len()` already matches the
+/// pass-round schedule (all items resolve in round 0 or all belong to/depend on cycles).
+///
+/// Preconditions: `chunks.len() > 1`, every `[e, s]` satisfies `e < n` and `s < n`.
+/// Postcondition: `table` has length `n` and every entry equals `NONE`.
+fn order_exit_pairs(
+    chunks: &mut [[u32; 2]],
+    ex: &[usize],
+    n: usize,
+    round: &mut Vec<u32>,
+    table: &mut Vec<u32>,
+    order: &mut Vec<u32>,
+) {
+    let m = chunks.len();
+    debug_assert!(m > 1);
+    assert!(m <= EXIT_VISITING as usize, "exit slot count exceeds u32::MAX - 2 ({m})");
+    table.clear();
+    table.resize(n, NONE);
+    // Preserve first occurrence in `ex`, matching `ex.iter().position(|&s| s == e)`.
+    for (pos, &slot) in ex.iter().take(NONE as usize).enumerate() {
+        if slot < n && table[slot] == NONE {
+            table[slot] = pos as u32;
+        }
+    }
+    rune_core::sort::small_sort_unstable_by(chunks, |a, b| {
+        (table[a[0] as usize], a[0], a[1]) < (table[b[0] as usize], b[0], b[1])
+    });
+    for &slot in ex.iter().take(NONE as usize) {
+        if slot < n {
+            table[slot] = NONE;
+        }
+    }
+
+    // Order chained anchors (`b -> c`, `c -> d`) anchor-first (`c -> d` before `b -> c`)
+    // while keeping independent same-anchor pairs (`b -> d`, `c -> d`) in `exiting_slots` order.
+    let mut has_dup_e = false;
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let eu = chunk[0] as usize;
+        debug_assert!(eu < n && (chunk[1] as usize) < n);
+        if table[eu] == NONE {
+            table[eu] = idx as u32;
+        } else {
+            has_dup_e = true;
+        }
+    }
+    if has_dup_e {
+        for chunk in chunks.iter() {
+            table[chunk[0] as usize] = NONE;
+        }
+        order_exit_pairs_with_dups(chunks, round, order);
+        return;
+    }
+
+    // With distinct `e`, each item `u` has at most one blocker `v = table[s_u]`. In the
+    // left-to-right fixed-point scan, `u` emits on pass `round[v] + u32::from(v > u)` (or `0`
+    // when unblocked, and `EXIT_CYCLE` for cycles and nodes blocked by a cycle).
+    round.clear();
+    round.resize(m, EXIT_UNVISITED);
+    order.clear();
+    order.reserve(m);
+    let mut max_round = 0u32;
+    let mut has_acyclic = false;
+    let mut has_cycle = false;
+    for start in 0..m {
+        if round[start] != EXIT_UNVISITED {
+            continue;
+        }
+        let mut child = start as u32;
+        let mut child_round = loop {
+            let cu = child as usize;
+            let state = round[cu];
+            if state == EXIT_VISITING {
+                break EXIT_CYCLE;
+            }
+            if state != EXIT_UNVISITED {
+                break state;
+            }
+            let dep = table[chunks[cu][1] as usize];
+            if dep == NONE {
+                round[cu] = 0;
+                has_acyclic = true;
+                break 0;
+            }
+            round[cu] = EXIT_VISITING;
+            order.push(child);
+            child = dep;
+        };
+        if child_round == EXIT_CYCLE {
+            has_cycle = true;
+            while let Some(u) = order.pop() {
+                round[u as usize] = EXIT_CYCLE;
+            }
+        } else {
+            while let Some(u) = order.pop() {
+                child_round += u32::from(child > u);
+                round[u as usize] = child_round;
+                max_round = max_round.max(child_round);
+                child = u;
+            }
+        }
+    }
+    for chunk in chunks.iter() {
+        table[chunk[0] as usize] = NONE;
+    }
+    if !has_acyclic || (max_round == 0 && !has_cycle) {
+        debug_assert!(order.is_empty());
+        return;
+    }
+
+    // Stable counting sort of `0..m` by `(round[u], u)`, placing `EXIT_CYCLE` items last in
+    // ascending index order. Distinct `e < n` implies `max_round + 1 <= m <= n == table.len()`.
+    let num_buckets = (max_round as usize) + 1;
+    table[..num_buckets].fill(0);
+    for &r in round.iter() {
+        if r != EXIT_CYCLE {
+            table[r as usize] += 1;
+        }
+    }
+    let mut offset = 0u32;
+    for slot in &mut table[..num_buckets] {
+        let count = *slot;
+        *slot = offset;
+        offset += count;
+    }
+    order.resize(m, 0);
+    let mut cycle_pos = offset as usize;
+    for (idx, &r) in round.iter().enumerate() {
+        let dst = if r == EXIT_CYCLE {
+            let pos = cycle_pos;
+            cycle_pos += 1;
+            pos
+        } else {
+            let bucket = r as usize;
+            let pos = table[bucket] as usize;
+            table[bucket] = (pos + 1) as u32;
+            pos
+        };
+        order[dst] = idx as u32;
+    }
+    debug_assert_eq!(cycle_pos, m);
+    table[..num_buckets].fill(NONE);
+}
+
+#[cold]
+#[inline(never)]
+fn order_exit_pairs_with_dups(chunks: &[[u32; 2]], done: &mut Vec<u32>, order: &mut Vec<u32>) {
+    let m = chunks.len();
+    done.clear();
+    done.resize(m, 0);
+    order.clear();
+    order.reserve(m);
+    for _ in 0..m {
+        let mut progressed = false;
+        for idx in 0..m {
+            if done[idx] != 0 {
+                continue;
+            }
+            let s = chunks[idx][1];
+            let blocked = chunks
+                .iter()
+                .zip(done.iter())
+                .any(|(item, d)| *d == 0 && item[0] == s);
+            if !blocked {
+                done[idx] = 1;
+                order.push(idx as u32);
+                progressed = true;
+            }
+        }
+        if !progressed {
+            break;
+        }
+    }
+    for (idx, &d) in done.iter().enumerate() {
+        if d == 0 {
+            order.push(idx as u32);
+        }
+    }
+}
+
 fn place_exit_slots(
     first: &mut [u32],
     next: &mut [u32],
     tree: &types::TreeState,
     n: usize,
     rank: &impl Fn(usize) -> (i32, u16),
+    pairs: &mut Vec<u32>,
+    round: &mut Vec<u32>,
+    table: &mut Vec<u32>,
+    order: &mut Vec<u32>,
 ) {
-    let mut placed: Vec<(u32, u32)> = Vec::with_capacity(tree.exit_slots.len());
+    pairs.clear();
+    round.clear();
+    table.clear();
+    order.clear();
+    pairs.reserve(tree.exit_slots.len().saturating_mul(2));
     for (&exit_id, &before_id) in &tree.exit_slots {
         let Some(e) = tree.slot_of_id(exit_id) else { continue };
         let Some(s) = tree.slot_of_id(before_id) else { continue };
@@ -411,72 +615,75 @@ fn place_exit_slots(
         if (tree.has_sticky || tree.has_paint_order) && rank(e) != rank(s) {
             continue;
         }
-        placed.push((e as u32, s as u32));
+        pairs.push(e as u32);
+        pairs.push(s as u32);
     }
-    if placed.is_empty() {
+    let m = pairs.len() / 2;
+    if m == 0 {
         return;
     }
-    if placed.len() > 1 {
-        let ex = tree.exiting_slots_slice();
-        let ex_pos = |e: u32| ex.iter().position(|&s| s == e as usize).unwrap_or(usize::MAX);
-        rune_core::sort::small_sort_unstable_by(&mut placed, |&(ea, sa), &(eb, sb)| {
-            (ex_pos(ea), ea, sa) < (ex_pos(eb), eb, sb)
-        });
-        // Order chained anchors (`b -> c`, `c -> d`) anchor-first (`c -> d` before `b -> c`)
-        // while keeping independent same-anchor pairs (`b -> d`, `c -> d`) in `exiting_slots` order.
-        let mut ordered: Vec<(u32, u32)> = Vec::with_capacity(placed.len());
-        let mut done = vec![false; placed.len()];
-        for _ in 0..placed.len() {
-            let mut progressed = false;
-            for idx in 0..placed.len() {
-                if done[idx] { continue; }
-                let s = placed[idx].1;
-                let blocked = placed.iter().enumerate().any(|(j, &(ej, _))| !done[j] && ej == s);
-                if !blocked {
-                    done[idx] = true;
-                    ordered.push(placed[idx]);
-                    progressed = true;
+    if m > 1 {
+        let chunks = pairs.as_chunks_mut::<2>().0;
+        order_exit_pairs(chunks, tree.exiting_slots_slice(), n, round, table, order);
+    }
+    let chunks = pairs.as_chunks::<2>().0;
+    if m <= 8 {
+        if order.is_empty() {
+            for item in chunks {
+                let parent = tree.parent_of(item[0] as usize).map_or(0, |p| p + 1);
+                move_before(first, next, parent, item[0], item[1]);
+            }
+        } else {
+            for &idx in order.iter() {
+                let item = chunks[idx as usize];
+                let parent = tree.parent_of(item[0] as usize).map_or(0, |p| p + 1);
+                move_before(first, next, parent, item[0], item[1]);
+            }
+        }
+    } else {
+        for &head in first.iter().take(n + 1) {
+            let mut cur = head;
+            while cur != NONE {
+                let nxt = next[cur as usize];
+                if nxt != NONE {
+                    table[nxt as usize] = cur;
                 }
+                cur = nxt;
             }
-            if !progressed { break; }
         }
-        for (idx, item) in placed.iter().copied().enumerate() {
-            if !done[idx] { ordered.push(item); }
-        }
-        placed = ordered;
-    }
-    if placed.len() <= 8 {
-        for (e, s) in placed {
-            let parent = tree.parent_of(e as usize).map_or(0, |p| p + 1);
-            move_before(first, next, parent, e, s);
-        }
-        return;
-    }
-    let mut prev = vec![NONE; n];
-    for &head in first.iter().take(n + 1) {
-        let mut cur = head;
-        while cur != NONE {
-            let nxt = next[cur as usize];
-            if nxt != NONE {
-                prev[nxt as usize] = cur;
+        let mut splice_before = |e: u32, s: u32| {
+            let (eu, su) = (e as usize, s as usize);
+            if next[eu] == s {
+                return;
             }
-            cur = nxt;
+            let parent = tree.parent_of(eu).map_or(0, |p| p + 1);
+            let pe = table[eu];
+            let ae = next[eu];
+            if pe != NONE { next[pe as usize] = ae; } else { first[parent] = ae; }
+            if ae != NONE { table[ae as usize] = pe; }
+            let ps = table[su];
+            next[eu] = s;
+            table[eu] = ps;
+            table[su] = e;
+            if ps != NONE { next[ps as usize] = e; } else { first[parent] = e; }
+        };
+        if order.is_empty() {
+            for item in chunks {
+                splice_before(item[0], item[1]);
+            }
+        } else {
+            for &idx in order.iter() {
+                let item = chunks[idx as usize];
+                splice_before(item[0], item[1]);
+            }
         }
     }
-    for (e, s) in placed {
-        let (eu, su) = (e as usize, s as usize);
-        if next[eu] == s {
-            continue;
-        }
-        let parent = tree.parent_of(eu).map_or(0, |p| p + 1);
-        let pe = prev[eu];
-        let ae = next[eu];
-        if pe != NONE { next[pe as usize] = ae; } else { first[parent] = ae; }
-        if ae != NONE { prev[ae as usize] = pe; }
-        let ps = prev[su];
-        next[eu] = s;
-        prev[eu] = ps;
-        prev[su] = e;
-        if ps != NONE { next[ps as usize] = e; } else { first[parent] = e; }
-    }
+    pairs.clear();
+    round.clear();
+    table.clear();
+    order.clear();
 }
+
+#[cfg(test)]
+#[path = "layer_order_fast_tests.rs"]
+mod layer_order_fast_tests;
