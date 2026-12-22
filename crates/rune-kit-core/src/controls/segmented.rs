@@ -557,8 +557,8 @@ impl SegmentedControl {
         self.look = Some(look);
         self
     }
-    /// Flat presentation: omits the track and indicator ring shadows (and zeroes both border
-    /// widths) without mutating `Kit::metrics`.
+    /// Flat presentation: omits the track and indicator ring shadows and indicator elevation (and
+    /// zeroes both border widths) without mutating `Kit::metrics`.
     pub fn flat(mut self) -> Self {
         self.flat = true;
         self
@@ -728,6 +728,7 @@ impl SegmentedControl {
             look.flat = true;
             look.track_border_width = 0.0;
             look.indicator_border_width = 0.0;
+            look.indicator_elevated = false;
         }
         look
     }

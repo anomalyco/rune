@@ -234,7 +234,7 @@ impl SegmentedMetrics {
 /// ```
 /// # use rune_kit_core::{Kit, SegmentedControl, SegmentedLook};
 /// let mut k = Kit::neutral(true);
-/// k.metrics.segmented_look = Some(SegmentedLook::flat(&k));
+/// k.metrics.segmented_look = Some(SegmentedLook::recessed(&k));
 /// let _ = SegmentedControl::new(&["List", "Grid"], Some(0)).build(&k);
 /// ```
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -252,12 +252,19 @@ pub struct SegmentedLook {
     pub indicator_border_width: f32,
     /// Colour of the active indicator outline (`k.c.border_strong` by default).
     pub indicator_border_color: Color,
+    /// Whether the active indicator lifts with `k.elevation.elements` (`false` by default), on top
+    /// of its fill and any indicator outline.
+    pub indicator_elevated: bool,
+    /// Fill painted under an unselected hovered segment (`k.c.hover` by default). Also the live
+    /// hover overlay on interactive segments.
+    pub hover_fill: Color,
     /// Text and icon ink colour for selected (and hovered) segments (`k.c.text_base` by default).
     pub active_ink: Color,
     /// Text and icon ink colour for unselected segments (`k.c.text_muted` by default).
     pub inactive_ink: Color,
     /// Flat presentation: paints crisp hairline borders instead of raised spread box shadows
-    /// ([`SegmentedLook::flat`] also zeroes both border widths unless overridden).
+    /// ([`SegmentedLook::flat`] also zeroes both border widths and drops indicator elevation unless
+    /// overridden).
     pub flat: bool,
 }
 
@@ -273,19 +280,44 @@ impl SegmentedLook {
             indicator_fill: k.c.bg_base,
             indicator_border_width: 0.5,
             indicator_border_color: k.c.border_strong,
+            indicator_elevated: false,
+            hover_fill: k.c.hover,
             active_ink: k.c.text_base,
             inactive_ink: k.c.text_muted,
             flat: false,
         }
     }
 
-    /// Plain flat look: `flat: true` with zero track and indicator border widths, keeping the
-    /// kit's track, indicator, and ink fills.
+    /// Plain flat look: `flat: true` with zero track and indicator border widths and no indicator
+    /// elevation, keeping the kit's track, indicator, and ink fills.
     pub fn flat(k: &Kit) -> SegmentedLook {
         SegmentedLook {
             track_border_width: 0.0,
             indicator_border_width: 0.0,
+            indicator_elevated: false,
             flat: true,
+            ..SegmentedLook::kit(k)
+        }
+    }
+
+    /// Recessed track with a lifted active indicator: the groove takes a `0.5`-point
+    /// `k.c.border_muted` outline and the indicator drops its own outline, lifting instead with
+    /// `k.elevation.elements` (`indicator_elevated: true`, `indicator_border_width: 0.0`).
+    ///
+    /// Dark kits paint the groove `k.c.bg_deep` under a `k.c.layer_02` indicator; light kits paint
+    /// it `k.c.layer_02` under a `k.c.bg_base` indicator. Inks and [`Self::hover_fill`] keep
+    /// [`Self::kit`]'s defaults.
+    pub fn recessed(k: &Kit) -> SegmentedLook {
+        let (track_fill, indicator_fill) =
+            if k.dark { (k.c.bg_deep, k.c.layer_02) } else { (k.c.layer_02, k.c.bg_base) };
+        SegmentedLook {
+            track_fill,
+            track_border_width: 0.5,
+            track_border_color: k.c.border_muted,
+            indicator_fill,
+            indicator_border_width: 0.0,
+            indicator_border_color: k.c.border_strong,
+            indicator_elevated: true,
             ..SegmentedLook::kit(k)
         }
     }
