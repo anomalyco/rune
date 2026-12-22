@@ -2,7 +2,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::{range_in, range_in_sorted};
+use super::{SortedSelectionRanges, range_in, range_in_sorted};
 use crate::runtime::selection::links::{ElementPathIndex, PathMatch, fold_link_boxes_into};
 use crate::runtime::{ElementInfo, SelectionCopyBudget, SelectionCopyStep};
 use crate::{
@@ -412,4 +412,130 @@ fn copy_content_and_immediate_copy_use_sorted_ranges_with_provider() {
         panic!("expected immediate completion");
     };
     assert_eq!(res.text(), "first|second|third");
+}
+
+#[test]
+fn sorted_selection_ranges_rejects_unsorted_and_matches_painted_into() {
+    let empty = SortedSelectionRanges::EMPTY;
+    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
+    assert!(empty.as_slice().is_empty());
+    assert_eq!(empty.range_in(0), None);
+    assert_eq!(SortedSelectionRanges::default(), empty);
+    assert_eq!(SortedSelectionRanges::from_slice(&[]), Some(empty));
+
+    let unsorted = [(2, 0, 1), (1, 0, 1)];
+    assert_eq!(SortedSelectionRanges::from_slice(&unsorted), None);
+    assert_eq!(SortedSelectionRanges::from_slice(&[(1, 0, 1), (3, 0, 1), (2, 0, 1)]), None);
+    assert_eq!(range_in(&unsorted, 2), Some((0, 1)));
+    assert_eq!(range_in(&unsorted, 1), Some((0, 1)));
+
+    let dup = [(2, 0, 5), (5, 1, 4), (5, 2, 9), (5, 0, 1), (10, 3, 7)];
+    let sorted = SortedSelectionRanges::from_slice(&dup).expect("sorted duplicate slice");
+    assert!(!sorted.is_empty());
+    assert_eq!(sorted.len(), dup.len());
+    assert_eq!(sorted.as_slice(), dup.as_slice());
+    assert_eq!(sorted.range_in(5), Some((1, 4)));
+    for q in 0..=11 {
+        assert_eq!(sorted.range_in(q), range_in(&dup, q));
+    }
+
+    let rows: Vec<String> = (0..8).map(|i| format!("Row {i:03}")).collect();
+    let mut rt = virtual_list_runtime(rows);
+    let slots: Vec<usize> = (0..8).map(|i| slot_by_key(&rt, &format!("msg-{i:03}"))).collect();
+
+    let mut buf = Vec::with_capacity(16);
+    let ptr = buf.as_ptr();
+    let initial = rt.core().painted_selection_ranges_sorted_into(&mut buf);
+    assert!(initial.is_empty());
+    assert_eq!(initial.len(), 0);
+    assert!(initial.as_slice().is_empty());
+    assert_eq!(buf.as_ptr(), ptr);
+
+    let rev_keys: Vec<String> = (0..8).rev().map(|i| format!("msg-{i:03}")).collect();
+    {
+        let v = rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list");
+        v.set_keys(rev_keys, 2, None);
+        v.range = 0..8;
+    }
+    let start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 4);
+    let end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 5);
+    assert!(rt.set_virtual_selection(start, end));
+
+    let painted = rt.core().painted_selection_ranges_sorted_into(&mut buf);
+    assert!(!painted.is_empty());
+    assert_eq!(painted.len(), 8);
+    assert!(painted.as_slice().is_sorted_by_key(|r| r.0));
+    assert_eq!(painted.as_slice()[0], (slots[0], 0, 5));
+    assert_eq!(painted.as_slice()[7], (slots[7], 4, 7));
+    for &(slot, a, b) in painted.as_slice() {
+        assert_eq!(painted.range_in(slot), Some((a, b)));
+    }
+    assert_eq!(painted.range_in(usize::MAX), None);
+    assert_eq!(buf.as_ptr(), ptr);
+
+    {
+        let v = rt.core_mut().commit.virtuals.get_mut(LIST_PATH).expect("virtual list");
+        v.keys[2] = v.keys[1].clone();
+    }
+    let dup_start = VirtualSelectionEndpoint::new(LIST_PATH, "msg-007", "", 4);
+    let dup_end = VirtualSelectionEndpoint::new(LIST_PATH, "msg-000", "", 5);
+    assert!(rt.set_virtual_selection(dup_start, dup_end));
+    let dup_painted = rt.core().painted_selection_ranges_sorted_into(&mut buf);
+    assert!(dup_painted.as_slice().is_sorted_by_key(|r| r.0));
+    assert_eq!(dup_painted.as_slice().iter().filter(|r| r.0 == slots[6]).count(), 2);
+    assert_eq!(dup_painted.range_in(slots[6]), Some((0, 7)));
+    assert_eq!(dup_painted.range_in(slots[6]), range_in(dup_painted.as_slice(), slots[6]));
+}
+
+#[test]
+fn paint_selectable_text_sorted_hook_matches_paired_raw_and_falls_back() {
+    use crate::runtime::RuntimeCore;
+    use crate::runtime::hooks::selection::{
+        RawSelectablePaintFn, SortedSelectablePaintFn, resolve_sorted_selectable_paint,
+    };
+    use crate::runtime::paint::inh::ScaleMotion;
+    use crate::runtime::paint::state::TextLeaf;
+
+    fn raw_a(_: &mut RuntimeCore, leaf: &mut TextLeaf, _: &[(usize, usize, usize)], _: &[(usize, usize, usize)]) {
+        leaf.text_start = 1;
+    }
+    fn raw_b(_: &mut RuntimeCore, leaf: &mut TextLeaf, _: &[(usize, usize, usize)], _: &[(usize, usize, usize)]) {
+        leaf.text_start = 2;
+    }
+    fn sorted_a(_: &mut RuntimeCore, leaf: &mut TextLeaf, _: SortedSelectionRanges<'_>, _: &[(usize, usize, usize)]) {
+        leaf.text_start = 3;
+    }
+
+    assert!(resolve_sorted_selectable_paint(raw_a as RawSelectablePaintFn, None).is_none());
+    assert!(
+        resolve_sorted_selectable_paint(
+            raw_b as RawSelectablePaintFn,
+            Some((raw_a as RawSelectablePaintFn, sorted_a as SortedSelectablePaintFn)),
+        )
+        .is_none()
+    );
+    let matched = resolve_sorted_selectable_paint(
+        raw_a as RawSelectablePaintFn,
+        Some((raw_a as RawSelectablePaintFn, sorted_a as SortedSelectablePaintFn)),
+    )
+    .expect("matching raw hook must resolve its paired sorted hook");
+    assert!(std::ptr::fn_addr_eq(matched, sorted_a as SortedSelectablePaintFn));
+
+    crate::runtime::hooks::register_selection();
+    let mut rt = virtual_list_runtime(vec!["Row 000".to_owned()]);
+    let mut leaf = TextLeaf {
+        i: 0, text_start: 0, s: 1.0, srgb: false, now: 0.0, r: [0.0; 4], o: 1.0,
+        color: crate::color::Color::TRANSPARENT, tk: 1.0, raster: 1.0,
+        scale_motion: ScaleMotion::Still, gliding: false, resting_image: false,
+        place_masks: false, direct: false, ins: [0.0; 4], x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0,
+        origin: [0.0; 2], rest_origin: [0.0; 2], still_origin: None, glide: [0.0; 2],
+        off: [0.0; 2], clip: [0.0; 4], fade: [0.0; 4], shown: [0.0; 2], shown_x: [0.0; 2],
+        text_fades: false, loop_vis: false, input_caret: None, caret: None, selected_ink: None,
+        rows: 0.0..0.0, inline_image_wake: None, ca_caret_eligible: false, caret_mark: 0,
+    };
+    let ranges = [(0, 0, 1)];
+    let sorted = SortedSelectionRanges::from_slice(&ranges).expect("sorted single range");
+    rt.core_mut().paint_selectable_text_sorted(&mut leaf, sorted, &[]);
+    assert_eq!(leaf.text_start, 0);
 }

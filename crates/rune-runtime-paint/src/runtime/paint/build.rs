@@ -29,6 +29,7 @@ use super::*;
     };
     #[doc(hidden)] pub use stub::SnapshotRecorder;
     #[doc(hidden)] pub use stub::open_turned_or_snapshot;
+    pub(crate) use stub::paint_or_snapshot_node_box_with;
 }
 #[doc(hidden)] pub mod spatial_scope;
 #[doc(hidden)] pub mod subtree;
@@ -50,6 +51,9 @@ impl PaintBuildCoreExt for RuntimeCore {
             now, vp, mut glyph_count, mut ambient, mut layers,
             paint_state_hash, flying, tree_order, default_ring, build_guard: _build_guard, mut active_cache,
         } = self.begin_paint_frame(s, retry);
+        let sel_sorted = crate::runtime::selectable::SortedSelectionRanges::from_slice(&sel_ranges);
+        debug_assert!(sel_sorted.is_some());
+        let sel_lookup = sel_sorted.map_or(paint_content::SelRanges::Unsorted(&sel_ranges), paint_content::SelRanges::Sorted);
         // One past the subtree the last one copied from the last paint.
         let (has_loops, blur_allowed) = (!self.motion.loops_is_empty(), self.host.blur_allowed());
         let is_snapshot = self.paint.is_snapshot();
@@ -580,7 +584,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             }
             let (faded_slot, text_start, border_inset) = if painted {
                 let leaf_vp = node_vp;
-                self.paint_or_snapshot_node_box(primitives::NodePaint {
+                snapshot::paint_or_snapshot_node_box_with(self, primitives::NodePaint {
                     i, s, now, pinh: &pinh, pinh_clip: pinh_clips.0, pcold_buf: pcold_buf.as_ref(), r, r_exact: r_paint_exact, raw_edges,
                     shape: (snaps, shape_origin, shape_size),
                     radii, w, h, sc, scale_ratio: 1.0, baked_stroke_scale: 1.0,
@@ -596,7 +600,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                     // caret, as a native field and a browser's: keys go to another window.
                     caret: input_caret.map(|(caret, _)| caret).filter(|_| self.caret_window_focused()),
                     video_clock, sel_ranges: &sel_ranges, mark_ranges: &mark_ranges, video_signature: &mut video_signature, glyph_count: &mut glyph_count,
-                })
+                }, sel_lookup)
             } else {
                 (None, None, [0.0; 4])
             };

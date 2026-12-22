@@ -103,6 +103,58 @@ use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, paint, selectable, type
 static SELECTION_HOOK: HookSlot<SelectionHooks> = HookSlot::new();
 
 #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+pub(crate) type RawSelectablePaintFn = fn(
+    &mut RuntimeCore,
+    &mut paint::state::TextLeaf,
+    &[(usize, usize, usize)],
+    &[(usize, usize, usize)],
+);
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+pub(crate) type SortedSelectablePaintFn = fn(
+    &mut RuntimeCore,
+    &mut paint::state::TextLeaf,
+    selectable::SortedSelectionRanges<'_>,
+    &[(usize, usize, usize)],
+);
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+static SELECTION_PAINT_SORTED_HOOK: HookSlot<(RawSelectablePaintFn, SortedSelectablePaintFn)> =
+    HookSlot::new();
+
+/// Registers a sorted-range counterpart paired with `raw` so
+/// [`RuntimeCore::paint_selectable_text_sorted`] uses `O(log S)` lookups whenever `raw` is the
+/// active `SelectionPaintHooks::paint_selectable_text` callback, without changing `SelectionHooks`
+/// or `SelectionPaintHooks`.
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+#[doc(hidden)] pub fn register_selection_paint_sorted_hook(
+    raw: fn(
+        &mut RuntimeCore,
+        &mut paint::state::TextLeaf,
+        &[(usize, usize, usize)],
+        &[(usize, usize, usize)],
+    ),
+    sorted: fn(
+        &mut RuntimeCore,
+        &mut paint::state::TextLeaf,
+        selectable::SortedSelectionRanges<'_>,
+        &[(usize, usize, usize)],
+    ),
+) {
+    SELECTION_PAINT_SORTED_HOOK.register((raw, sorted));
+}
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+#[inline]
+pub(crate) fn resolve_sorted_selectable_paint(
+    active_raw: RawSelectablePaintFn,
+    pair: Option<(RawSelectablePaintFn, SortedSelectablePaintFn)>,
+) -> Option<SortedSelectablePaintFn> {
+    let (expected_raw, sorted) = pair?;
+    std::ptr::fn_addr_eq(active_raw, expected_raw).then_some(sorted)
+}
+
+#[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
 #[cfg(any(target_os = "ios", target_os = "windows", any(test, feature = "test-helpers")))]
 fn can_perform_selection_edit_action_impl(
     rt: &RuntimeCore,
@@ -513,6 +565,35 @@ impl RuntimeCore {
     ) {
         if let Some(h) = selection() {
             (h.paint_selectable_text)(self, leaf, sel_ranges, mark_ranges);
+        }
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn paint_selectable_text_sorted(
+        &mut self,
+        leaf: &mut paint::state::TextLeaf,
+        sel_ranges: selectable::SortedSelectionRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        if let Some(h) = selection() {
+            #[cfg(any(feature = "text-selection", any(test, feature = "test-helpers")))]
+            if std::ptr::fn_addr_eq(
+                h.paint_selectable_text,
+                paint_selectable_text_dispatch as RawSelectablePaintFn,
+            ) {
+                // Load `selection_paint()` before reading the paired slot so its bootstrap
+                // publishes `SELECTION_PAINT_SORTED_HOOK` first (Acquire/Release ordering).
+                let active = super::paint::selection_paint().paint_selectable_text;
+                if let Some(sorted) =
+                    resolve_sorted_selectable_paint(active, SELECTION_PAINT_SORTED_HOOK.get().copied())
+                {
+                    sorted(self, leaf, sel_ranges, mark_ranges);
+                    return;
+                }
+                active(self, leaf, sel_ranges.as_slice(), mark_ranges);
+                return;
+            }
+            (h.paint_selectable_text)(self, leaf, sel_ranges.as_slice(), mark_ranges);
         }
     }
 

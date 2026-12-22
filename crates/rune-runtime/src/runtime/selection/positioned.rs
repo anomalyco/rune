@@ -85,6 +85,7 @@ impl RuntimeCore {
     /// `El::highlight_texts`, active link paints (`LinkPaint`), `Cx::mark_texts`, active selection
     /// highlights (merged per line without `extend_run` column bridging), and collapsed
     /// `caret_browsing` carets.
+    #[inline]
     #[doc(hidden)] pub fn paint_positioned_text(
         &mut self,
         i: usize,
@@ -93,6 +94,33 @@ impl RuntimeCore {
         link_fx: Option<&links::LinkFx>,
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
+    ) {
+        self.paint_positioned_text_with(i, b, text_color, link_fx, sel_ranges, mark_ranges, selectable::range_in);
+    }
+
+    /// Like [`Self::paint_positioned_text`], using `O(log S)` lookup on a type-checked sorted slice.
+    #[inline]
+    #[doc(hidden)] pub fn paint_positioned_text_sorted(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
+        sel_ranges: selectable::SortedSelectionRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
+        self.paint_positioned_text_with(i, b, text_color, link_fx, sel_ranges.as_slice(), mark_ranges, selectable::range_in_sorted);
+    }
+
+    fn paint_positioned_text_with(
+        &mut self,
+        i: usize,
+        b: &LeafBox,
+        text_color: Option<Color>,
+        link_fx: Option<&links::LinkFx>,
+        sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        range_in: fn(&[(usize, usize, usize)], usize) -> Option<(usize, usize)>,
     ) {
         let collapsed = sel_ranges.is_empty().then(|| self.caret_browse_collapsed_on(i)).flatten();
         let focused = self.caret_window_focused();
@@ -218,7 +246,7 @@ impl RuntimeCore {
             }
         }
 
-        if let Some((a, end)) = selectable::range_in(sel_ranges, i) {
+        if let Some((a, end)) = range_in(sel_ranges, i) {
             let (highlight, _) = spec.cold.selection_style.map_or((spec.cold.selection, None), |st| st.pick(focused));
             let fill = premul(highlight, b.o, srgb);
             let radius = 2.0 * s * tk;

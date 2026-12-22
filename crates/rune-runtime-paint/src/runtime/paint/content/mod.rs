@@ -18,6 +18,33 @@ use crate::runtime::paint::paint_ext::*;
 
 use super::*;
 
+/// Crate-internal selection lookup view: proven-sorted slices take `O(log S)` `partition_point`,
+/// while raw slices arriving through preserved `pub` entry points stay on linear `range_in`.
+#[derive(Clone, Copy)]
+pub(crate) enum SelRanges<'a> {
+    Unsorted(&'a [(usize, usize, usize)]),
+    Sorted(crate::runtime::selectable::SortedSelectionRanges<'a>),
+}
+
+impl<'a> SelRanges<'a> {
+    #[inline]
+    pub(crate) fn is_empty(self) -> bool {
+        match self { Self::Unsorted(r) => r.is_empty(), Self::Sorted(r) => r.is_empty() }
+    }
+
+    #[inline]
+    pub(crate) fn range_in(self, i: usize) -> Option<(usize, usize)> {
+        match self { Self::Unsorted(r) => selectable::range_in(r, i), Self::Sorted(r) => r.range_in(i) }
+    }
+
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
+    #[inline]
+    pub(crate) fn same_slice(self, raw: &[(usize, usize, usize)]) -> bool {
+        let s = match self { Self::Unsorted(r) => r, Self::Sorted(r) => r.as_slice() };
+        s.len() == raw.len() && (s.is_empty() || std::ptr::eq(s.as_ptr(), raw.as_ptr()))
+    }
+}
+
 
 /// `v` (device px) on the device grid against rigid translation `c` (paint containment, scroll,
 /// sticky and growth offsets): the rigid origin and the offset from it each round half up,
@@ -40,6 +67,40 @@ impl PaintContentCoreExt for RuntimeCore {
         i: usize,
         b: LeafBox,
         sel_ranges: &[(usize, usize, usize)],
+        mark_ranges: &[(usize, usize, usize)],
+        glyph_count: &mut usize,
+    ) -> Option<usize> {
+        self.paint_content_inner(i, b, SelRanges::Unsorted(sel_ranges), mark_ranges, glyph_count)
+    }
+
+    fn push_icon(&mut self, inst: Instance) {
+        if self.paint.paint_rank.is_some() && inst.uv[2] > 0.0 { self.paint.icon_aprons.push(apron_key(&inst)); }
+        self.instances.push(inst);
+    }
+}
+
+#[inline]
+pub(crate) fn paint_content_with(
+    core: &mut RuntimeCore,
+    i: usize,
+    b: LeafBox,
+    sel_ranges: SelRanges<'_>,
+    mark_ranges: &[(usize, usize, usize)],
+    glyph_count: &mut usize,
+) -> Option<usize> {
+    core.paint_content_inner(i, b, sel_ranges, mark_ranges, glyph_count)
+}
+
+trait PaintContentInner {
+    fn paint_content_inner(&mut self, i: usize, b: LeafBox, sel_ranges: SelRanges<'_>, mark_ranges: &[(usize, usize, usize)], glyph_count: &mut usize) -> Option<usize>;
+}
+
+impl PaintContentInner for RuntimeCore {
+    fn paint_content_inner(
+        &mut self,
+        i: usize,
+        b: LeafBox,
+        sel_ranges: SelRanges<'_>,
         mark_ranges: &[(usize, usize, usize)],
         glyph_count: &mut usize,
     ) -> Option<usize> {
@@ -77,19 +138,17 @@ impl PaintContentCoreExt for RuntimeCore {
             None
         } else if self.tree.node(i).text_spec().is_some_and(|t| t.positioned().is_some()) {
             let text_start = self.instances.len();
-            self.paint_positioned_text(i, &b, text_color, link_fx.as_ref(), sel_ranges, mark_ranges);
+            match sel_ranges {
+                SelRanges::Unsorted(r) => self.paint_positioned_text(i, &b, text_color, link_fx.as_ref(), r, mark_ranges),
+                SelRanges::Sorted(r) => self.paint_positioned_text_sorted(i, &b, text_color, link_fx.as_ref(), r, mark_ranges),
+            }
             Some(text_start)
         } else if self.tree.node(i).text().is_some() && self.tree.node(i).text_layout().is_some() {
             let (Some(tc), Some(lfx)) = (text_color, link_fx) else { return None };
-            self.paint_leaf_text(i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
+            text::paint_leaf_text_with(self, i, &b, group, tc, lfx, sel_ranges, mark_ranges, glyph_count)
         } else {
             None
         }
-    }
-
-    fn push_icon(&mut self, inst: Instance) {
-        if self.paint.paint_rank.is_some() && inst.uv[2] > 0.0 { self.paint.icon_aprons.push(apron_key(&inst)); }
-        self.instances.push(inst);
     }
 }
 

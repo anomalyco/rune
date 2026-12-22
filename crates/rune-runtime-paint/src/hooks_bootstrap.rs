@@ -375,6 +375,12 @@ fn install_grid_paint_hooks() {
 #[cold]
 #[inline(never)]
 fn install_selection_paint_hooks() {
+    // Publish the paired sorted callback before `SELECTION_PAINT_HOOK` so readers observing the
+    // in-crate hook immediately see it via `OnceLock` Acquire/Release ordering.
+    rune_runtime::runtime::hooks::selection::register_selection_paint_sorted_hook(
+        IN_CRATE_SELECTION_PAINT_HOOKS.paint_selectable_text,
+        paint_mod::content::text::field::paint_selectable_text_sorted_impl,
+    );
     hp::register_selection_paint(IN_CRATE_SELECTION_PAINT_HOOKS);
 }
 

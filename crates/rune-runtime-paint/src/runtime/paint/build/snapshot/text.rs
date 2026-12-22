@@ -368,6 +368,35 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
         sel_ranges: &[(usize, usize, usize)],
         mark_ranges: &[(usize, usize, usize)],
     ) {
+        self.snapshot_leaf_text_inner(args, link_fx, crate::runtime::paint::content::SelRanges::Unsorted(sel_ranges), mark_ranges);
+    }
+}
+
+#[inline]
+pub(crate) fn snapshot_leaf_text_with(
+    core: &mut RuntimeCore,
+    args: SnapshotTextArgs,
+    link_fx: &selection::links::LinkFx,
+    sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+    mark_ranges: &[(usize, usize, usize)],
+) {
+    core.snapshot_leaf_text_inner(args, link_fx, sel_ranges, mark_ranges);
+}
+
+trait SnapshotLeafTextInner {
+    fn snapshot_leaf_text_inner(&mut self, args: SnapshotTextArgs, link_fx: &selection::links::LinkFx, sel_ranges: crate::runtime::paint::content::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)]);
+}
+
+impl SnapshotLeafTextInner for RuntimeCore {
+    #[cold]
+    #[inline(never)]
+    fn snapshot_leaf_text_inner(
+        &mut self,
+        args: SnapshotTextArgs,
+        link_fx: &selection::links::LinkFx,
+        sel_ranges: crate::runtime::paint::content::SelRanges<'_>,
+        mark_ranges: &[(usize, usize, usize)],
+    ) {
         let SnapshotTextArgs {
             i, key, r, r_exact, exact_off, sc, o, clip: outer_clip, group, text_color,
             pressed, press_to, cover, scale_motion, rest, moving_to_one, gliding,
@@ -536,8 +565,8 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                 i, &key, s, inv_s, o, color, tk, rest_origin, glide, clip, shown, shown_x, &rows, link_fx,
             );
             // Selectable read-only marks, selection, and browse caret.
-            self.snapshot_selectable_text(
-                i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
+            field::snapshot_selectable_text_with(
+                self, i, &key, r, s, inv_s, o, tk, gliding, origin, clip, window_focused,
                 sel_ranges, mark_ranges, &mut carets, &mut selected_ink,
             );
         }

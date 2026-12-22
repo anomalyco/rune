@@ -683,6 +683,24 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
         carets: &mut SnapshotCarets,
         selected_ink: &mut Option<(usize, usize, Color)>,
     ) {
+        self.snapshot_selectable_text_inner(
+            i, key, r, s, inv_s, o, tk, gliding, base_origin, clip, window_focused,
+            crate::runtime::paint::content::SelRanges::Unsorted(sel_ranges), mark_ranges, carets, selected_ink,
+        );
+    }
+}
+
+#[inline]
+pub(crate) fn snapshot_selectable_text_with(core: &mut RuntimeCore, i: usize, key: &Option<Arc<str>>, r: [f32; 4], s: f32, inv_s: f32, o: f32, tk: f32, gliding: bool, base_origin: [f32; 2], clip: [f32; 4], window_focused: bool, sel_ranges: crate::runtime::paint::content::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)], carets: &mut SnapshotCarets, selected_ink: &mut Option<(usize, usize, Color)>) {
+    core.snapshot_selectable_text_inner(i, key, r, s, inv_s, o, tk, gliding, base_origin, clip, window_focused, sel_ranges, mark_ranges, carets, selected_ink);
+}
+
+trait SnapshotSelectableTextInner {
+    fn snapshot_selectable_text_inner(&mut self, i: usize, key: &Option<Arc<str>>, r: [f32; 4], s: f32, inv_s: f32, o: f32, tk: f32, gliding: bool, base_origin: [f32; 2], clip: [f32; 4], window_focused: bool, sel_ranges: crate::runtime::paint::content::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)], carets: &mut SnapshotCarets, selected_ink: &mut Option<(usize, usize, Color)>);
+}
+
+impl SnapshotSelectableTextInner for RuntimeCore {
+    fn snapshot_selectable_text_inner(&mut self, i: usize, key: &Option<Arc<str>>, r: [f32; 4], s: f32, inv_s: f32, o: f32, tk: f32, gliding: bool, base_origin: [f32; 2], clip: [f32; 4], window_focused: bool, sel_ranges: crate::runtime::paint::content::SelRanges<'_>, mark_ranges: &[(usize, usize, usize)], carets: &mut SnapshotCarets, selected_ink: &mut Option<(usize, usize, Color)>) {
         let browse = if sel_ranges.is_empty() { self.caret_browse_collapsed_on(i) } else { None };
         let n = self.tree.node(i);
         let (Some(spec), Some(laid)) = (&n.text(), &n.text_layout()) else { return };
@@ -711,7 +729,7 @@ impl PaintBuildSnapshotTextFieldCoreExt for RuntimeCore {
                 }
             }
         }
-        if let Some((a, b)) = selection::selectable::range_in(sel_ranges, i) {
+        if let Some((a, b)) = sel_ranges.range_in(i) {
             let (a, b) = n.elided.map_or((a, b), |e| e.range(a, b));
             let (highlight, ink) = spec
                 .cold
