@@ -1,18 +1,112 @@
 #![forbid(unsafe_code)]
 
-use std::collections::VecDeque;
-
 use crate::filter::FilterResult;
 use crate::model::NodeId;
 
 use super::NodeRef;
 use super::TreeView;
 
+/// Small LIFO stack storing up to two traversal frames inline before spilling to a `Vec`.
+///
+/// Invariant: `spill` is non-empty only when `inline_len == 2`, and the logical sequence from
+/// bottom to top is `slots[..inline_len]` followed by `spill[..]`.
+struct InlineFrames<T> {
+    slots: [Option<T>; 2],
+    inline_len: u8,
+    spill: Vec<T>,
+}
+
+impl<T> InlineFrames<T> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            slots: [None, None],
+            inline_len: 0,
+            spill: Vec::new(),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.spill.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, val: T) {
+        if self.inline_len < 2 && self.spill.is_empty() {
+            self.slots[usize::from(self.inline_len)] = Some(val);
+            self.inline_len += 1;
+        } else {
+            self.spill.push(val);
+        }
+    }
+
+    #[inline]
+    fn pop(&mut self) -> Option<T> {
+        if let Some(val) = self.spill.pop() {
+            return Some(val);
+        }
+        if self.inline_len == 0 {
+            return None;
+        }
+        self.inline_len -= 1;
+        self.slots[usize::from(self.inline_len)].take()
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut T> {
+        if let Some(val) = self.spill.last_mut() {
+            return Some(val);
+        }
+        if self.inline_len == 0 {
+            return None;
+        }
+        self.slots[usize::from(self.inline_len - 1)].as_mut()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn clear(&mut self) {
+        self.spill.clear();
+        self.slots[0] = None;
+        self.slots[1] = None;
+        self.inline_len = 0;
+    }
+
+    #[inline]
+    fn reverse(&mut self) {
+        match self.spill.as_mut_slice() {
+            [] => {
+                if self.inline_len == 2 {
+                    self.slots.swap(0, 1);
+                }
+            }
+            [only] => {
+                if let Some(first) = self.slots[0].as_mut() {
+                    core::mem::swap(first, only);
+                }
+            }
+            spill => {
+                spill.reverse();
+                if let Some(first) = self.slots[0].as_mut() {
+                    core::mem::swap(first, &mut spill[0]);
+                }
+                if let Some(second) = self.slots[1].as_mut() {
+                    core::mem::swap(second, &mut spill[1]);
+                }
+                spill.swap(0, 1);
+                spill.rotate_left(2);
+            }
+        }
+    }
+}
+
 // Lazy double-ended filtered child and sibling iterators backed by non-generic traversal cores.
 struct FilteredChildrenCore<'a> {
     tree: TreeView<'a>,
-    front_stack: Vec<(NodeId, &'a [NodeId], usize)>,
-    back_stack: Vec<(NodeId, &'a [NodeId], usize)>,
+    front_stack: InlineFrames<(NodeId, &'a [NodeId], usize)>,
+    back_stack: InlineFrames<(NodeId, &'a [NodeId], usize)>,
     done: bool,
     front_anchor: Option<(NodeId, usize)>,
     back_anchor: Option<(NodeId, usize)>,
@@ -22,11 +116,18 @@ impl<'a> FilteredChildrenCore<'a> {
     #[inline(never)]
     fn new(parent: NodeRef<'a>) -> Self {
         let kids = parent.node.children();
+        let done = kids.is_empty();
+        let mut front_stack = InlineFrames::new();
+        let mut back_stack = InlineFrames::new();
+        if !done {
+            front_stack.push((parent.id, kids, 0));
+            back_stack.push((parent.id, kids, kids.len()));
+        }
         Self {
             tree: parent.tree,
-            front_stack: vec![(parent.id, kids, 0)],
-            back_stack: vec![(parent.id, kids, kids.len())],
-            done: kids.is_empty(),
+            front_stack,
+            back_stack,
+            done,
             front_anchor: None,
             back_anchor: None,
         }
@@ -153,9 +254,8 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredCh
 struct FilteredSiblingsCore<'a> {
     tree: TreeView<'a>,
     forward: bool,
-    stack: Vec<(NodeId, &'a [NodeId], usize, usize)>,
-    ancestors: Vec<NodeRef<'a>>,
-    collected_back: Option<VecDeque<NodeRef<'a>>>,
+    stack: InlineFrames<(NodeId, &'a [NodeId], usize, usize)>,
+    collected_back: Option<(Vec<NodeRef<'a>>, usize)>,
 }
 
 impl<'a> FilteredSiblingsCore<'a> {
@@ -168,8 +268,7 @@ impl<'a> FilteredSiblingsCore<'a> {
         let mut this = Self {
             tree: start.tree,
             forward,
-            stack: Vec::new(),
-            ancestors: Vec::new(),
+            stack: InlineFrames::new(),
             collected_back: None,
         };
         this.push_parent_slices(start, filter);
@@ -190,13 +289,11 @@ impl<'a> FilteredSiblingsCore<'a> {
             if self.forward {
                 let tail = &kids[idx + 1..];
                 if !tail.is_empty() {
-                    self.ancestors.push(parent);
                     self.stack.push((parent.id, tail, idx + 1, 0));
                 }
             } else {
                 let head = &kids[..idx];
                 if !head.is_empty() {
-                    self.ancestors.push(parent);
                     self.stack.push((parent.id, head, 0, head.len()));
                 }
             }
@@ -252,8 +349,10 @@ impl<'a> FilteredSiblingsCore<'a> {
 
     #[inline(never)]
     fn next_front(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
-        if let Some(buf) = self.collected_back.as_mut() {
-            return buf.pop_front();
+        if let Some((items, head)) = self.collected_back.as_mut() {
+            let item = items.get(*head).copied()?;
+            *head += 1;
+            return Some(item);
         }
         self.step(filter)
     }
@@ -261,13 +360,17 @@ impl<'a> FilteredSiblingsCore<'a> {
     #[inline(never)]
     fn next_back(&mut self, filter: &dyn Fn(&NodeRef<'_>) -> FilterResult) -> Option<NodeRef<'a>> {
         if self.collected_back.is_none() {
-            let mut rest = VecDeque::new();
+            let mut rest = Vec::new();
             while let Some(item) = self.step(filter) {
-                rest.push_back(item);
+                rest.push(item);
             }
-            self.collected_back = Some(rest);
+            self.collected_back = Some((rest, 0));
         }
-        self.collected_back.as_mut()?.pop_back()
+        let (items, head) = self.collected_back.as_mut()?;
+        if items.len() <= *head {
+            return None;
+        }
+        items.pop()
     }
 }
 
@@ -309,3 +412,7 @@ impl<'a, F: Fn(&NodeRef<'_>) -> FilterResult> DoubleEndedIterator for FilteredSi
 #[cfg(test)]
 #[path = "iter_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "iter_fast_tests.rs"]
+mod fast_tests;
