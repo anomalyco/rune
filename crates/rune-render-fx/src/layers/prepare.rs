@@ -179,7 +179,8 @@ impl LayersPrepareFxExt for crate::Renderer {
         let before = fx.plan.len();
         super::filter::retain_cached_targets(fx);
         self.layers.frame_seq = fx.tiled.park_active_to_retained_at(self.layers.frame_seq);
-        let use_scoped = had_top_scopes && !fx.resolve_invalidated_image_caches(instances);
+        let had_stale_img = fx.resolve_invalidated_image_caches(instances);
+        let use_scoped = had_top_scopes && !had_stale_img;
         fx.plan.clear();
         fx.stack.clear();
         self.layers.plan.clear();
