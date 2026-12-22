@@ -1,8 +1,11 @@
 //! Fused per-commit node summary updated incrementally in place in `O(|delta|)`, plus fast-path
 //! helpers for `RuntimeCore::apply` over sparse-slot `TreeState` storage.
+use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 
+use super::unkeyed::{PooledScratch, PooledScratchPool};
 use super::*;
+use crate::runtime::rest::shrink_clear;
 
 mod cold;
 
@@ -50,15 +53,70 @@ mod cold;
     #[doc(hidden)] pub node_lists: crate::runtime::node_lists::NodeLists,
 }
 
+pub(super) const TAG_OLD: u64 = 0b01;
+pub(super) const TAG_NEW: u64 = 0b10;
+pub(super) const TAG_BOTH: u64 = 0b11;
+pub(super) const SCAN_TRIM_CAP: usize = 64;
+pub(super) const SCAN_MAX_CAP: usize = 512;
+
 #[derive(Default)]
-struct ScanDeltaScratch {
-    remove: Vec<usize>,
-    insert: Vec<usize>,
+pub(super) struct ScanDeltaScratch { pub(super) entries: Vec<u64> }
+
+impl ScanDeltaScratch {
+    #[inline(always)]
+    pub(super) fn push_tagged(&mut self, slot: usize, tag: u64) {
+        debug_assert!((slot as u64) <= (u64::MAX >> 2));
+        self.entries.push(((slot as u64) << 2) | tag);
+    }
+    #[inline]
+    pub(super) fn for_each_coalesced(&mut self, mut visit: impl FnMut(usize, u64)) {
+        if self.entries.len() > 1 { self.entries.sort_unstable(); }
+        let mut i = 0usize;
+        while i < self.entries.len() {
+            let (slot, mut tag) = ((self.entries[i] >> 2) as usize, self.entries[i] & 0b11);
+            i += 1;
+            while i < self.entries.len() && (self.entries[i] >> 2) as usize == slot {
+                tag |= self.entries[i] & 0b11;
+                i += 1;
+            }
+            visit(slot, tag);
+        }
+    }
+    fn shrink_to_cap(&mut self, max_cap: usize) -> bool {
+        shrink_clear(&mut self.entries, max_cap);
+        if self.entries.capacity() > max_cap { self.entries = Vec::new(); }
+        self.entries.capacity() > 0
+    }
+}
+
+impl PooledScratch for ScanDeltaScratch {
+    #[inline] fn clear(&mut self) { self.entries.clear(); }
+    #[inline] fn has_capacity(&self) -> bool { self.entries.capacity() > 0 }
+    fn cap(&mut self) -> bool { self.shrink_to_cap(SCAN_MAX_CAP) }
+    fn trim(&mut self) -> bool { self.shrink_to_cap(SCAN_TRIM_CAP) }
 }
 
 rune_core::tls::thread_local! {
-    static SCAN_DELTA_SCRATCH: std::cell::RefCell<ScanDeltaScratch> =
-        const { std::cell::RefCell::new(ScanDeltaScratch { remove: Vec::new(), insert: Vec::new() }) };
+    pub(super) static SCAN_DELTA_SCRATCH: RefCell<Option<ScanDeltaScratch>> = const { RefCell::new(None) };
+    pub(super) static SCAN_DELTA_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static SCAN_DELTA_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn trim_scan_scratch() { scan_pool().trim(); }
+fn release_scan_scratch() { scan_pool().release(); }
+#[inline(always)]
+pub(super) fn scan_pool() -> PooledScratchPool<ScanDeltaScratch> {
+    PooledScratchPool {
+        slot: &SCAN_DELTA_SCRATCH, epoch: &SCAN_DELTA_REST_EPOCH, registered: &SCAN_DELTA_HOOKS_REGISTERED,
+        on_trim: trim_scan_scratch, on_rest: release_scan_scratch,
+    }
+}
+#[inline]
+pub(super) fn with_scan_delta_scratch<R>(f: impl FnOnce(&mut ScanDeltaScratch) -> R) -> R {
+    let mut guard = scan_pool().checkout();
+    let out = f(&mut guard);
+    drop(guard);
+    out
 }
 
 #[inline]
@@ -274,49 +332,24 @@ impl TreeScanSummary {
         let reordered = !delta.topo_changed.is_empty() && cold::topo_may_have_reordered(old, tree, delta);
         let rebuild_nl = reordered && self.node_lists.lists().iter().any(|l| l.len() > 64);
 
-        SCAN_DELTA_SCRATCH.with(|cell| {
-            let mut sc = cell.borrow_mut();
-            let ScanDeltaScratch { remove, insert } = &mut *sc;
-            remove.clear();
-            insert.clear();
-            remove.extend_from_slice(&delta.removed);
-            remove.extend_from_slice(&delta.parked);
-            remove.extend_from_slice(&delta.updated);
-            remove.extend(undo.updated_nodes.iter().map(|(s, _)| *s));
-            remove.extend(undo.exiting_changed.iter().map(|&(s, _)| s));
-            if remove.len() > 1 {
-                remove.sort_unstable();
-                remove.dedup();
+        let nl_adds = with_scan_delta_scratch(|sc| {
+            sc.entries.reserve(delta.removed.len() + delta.parked.len() + delta.inserted.len()
+                + delta.unparked.len() + delta.updated.len() + undo.updated_nodes.len() + undo.exiting_changed.len());
+            for &s in delta.removed.iter().chain(&delta.parked) { sc.push_tagged(s, TAG_OLD); }
+            for &s in delta.inserted.iter().chain(&delta.unparked) { sc.push_tagged(s, TAG_NEW); }
+            for s in delta.updated.iter().copied()
+                .chain(undo.updated_nodes.iter().map(|(s, _)| *s))
+                .chain(undo.exiting_changed.iter().map(|&(s, _)| s))
+            {
+                sc.push_tagged(s, TAG_BOTH);
             }
-            insert.extend_from_slice(&delta.inserted);
-            insert.extend_from_slice(&delta.unparked);
-            insert.extend_from_slice(&delta.updated);
-            insert.extend(undo.updated_nodes.iter().map(|(s, _)| *s));
-            insert.extend(undo.exiting_changed.iter().map(|&(s, _)| s));
-            if insert.len() > 1 {
-                insert.sort_unstable();
-                insert.dedup();
-            }
-
             let mut nl_adds: rune_core::SmallVec<(usize, u16), 16> = rune_core::SmallVec::new();
-            let (mut ir, mut ii) = (0usize, 0usize);
-            while ir < remove.len() || ii < insert.len() {
-                let (r_opt, i_opt) = match (remove.get(ir).copied(), insert.get(ii).copied()) {
-                    (Some(r), Some(i)) if r < i => { ir += 1; (Some(r), None) }
-                    (Some(r), Some(i)) if i < r => { ii += 1; (None, Some(i)) }
-                    (Some(r), Some(i)) => { ir += 1; ii += 1; (Some(r), Some(i)) }
-                    (Some(r), None) => { ir += 1; (Some(r), None) }
-                    (None, Some(i)) => { ii += 1; (None, Some(i)) }
-                    (None, None) => break,
-                };
-                let old_n = r_opt.filter(|&r| old.old_is_present(r)).and_then(|r| old.old_node(r));
-                let new_n = i_opt.filter(|&i| tree.is_present(i)).map(|i| tree.node(i));
+            sc.for_each_coalesced(|s, tag| {
+                let old_n = ((tag & TAG_OLD) != 0 && old.old_is_present(s)).then(|| old.old_node(s)).flatten();
+                let new_n = ((tag & TAG_NEW) != 0 && tree.is_present(s)).then(|| tree.node(s));
                 match (old_n, new_n) {
                     (Some(on), Some(nn)) => {
-                        let s = i_opt.unwrap_or(0);
-                        if std::ptr::eq(on, nn) {
-                            continue;
-                        }
+                        if std::ptr::eq(on, nn) { return; }
                         let om = sparse_list_mask(on);
                         let nm = sparse_list_mask(nn);
                         if om != nm {
@@ -345,7 +378,6 @@ impl TreeScanSummary {
                         }
                     }
                     (Some(on), None) => {
-                        let s = r_opt.unwrap_or(0);
                         self.apply_sparse_mask(s, sparse_list_mask(on), 0);
                         if on.scale_track() && !self.scale_track.is_empty() {
                             remove_sorted(&mut self.scale_track, s);
@@ -361,7 +393,6 @@ impl TreeScanSummary {
                         }
                     }
                     (None, Some(nn)) => {
-                        let s = i_opt.unwrap_or(0);
                         self.apply_sparse_mask(s, 0, sparse_list_mask(nn));
                         if nn.scale_track() {
                             insert_sorted(&mut self.scale_track, s);
@@ -376,18 +407,10 @@ impl TreeScanSummary {
                     }
                     (None, None) => {}
                 }
-            }
-            remove.clear();
-            insert.clear();
-            if remove.capacity() > 512 {
-                remove.shrink_to(256);
-            }
-            if insert.capacity() > 512 {
-                insert.shrink_to(256);
-            }
-
-            cold::finish_node_lists_delta(&mut self.node_lists, tree, nl_adds.as_slice(), rebuild_nl, reordered);
+            });
+            nl_adds
         });
+        cold::finish_node_lists_delta(&mut self.node_lists, tree, nl_adds.as_slice(), rebuild_nl, reordered);
     }
 }
 
