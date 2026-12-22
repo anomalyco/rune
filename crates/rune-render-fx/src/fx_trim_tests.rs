@@ -357,7 +357,8 @@ fn page_vertex_slab_slices_and_skip_capture_reallocation() {
     assert!(slab.capture_slice(0..0).is_none());
     assert!(slab.capture_slice(4..4).is_none());
     #[allow(clippy::reversed_empty_ranges)]
-    assert!(slab.capture_slice(5..4).is_none());
+    let inverted = 5..4;
+    assert!(slab.capture_slice(inverted).is_none());
     assert!(slab.capture_slice(0..65).is_none());
     assert!(slab.capture_slice(0..=u32::MAX).is_none());
     assert!(slab.nested_slice(0).is_none());
