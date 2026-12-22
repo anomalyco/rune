@@ -106,27 +106,40 @@ impl<'a> Writer<'a> {
 
     /// Encodes and appends one [`Control`] record using fallible reservation.
     pub fn write(&mut self, control: &Control<'_>) -> Result<(), PatchError> {
-        let mut add_hdr = [0u8; MAX_VARINT_LEN];
-        let add_hdr_len = encode_u64(control.add.len() as u64, &mut add_hdr);
-        let mut copy_hdr = [0u8; MAX_VARINT_LEN];
-        let copy_hdr_len = encode_u64(control.copy.len() as u64, &mut copy_hdr);
-        let mut seek_hdr = [0u8; MAX_VARINT_LEN];
-        let seek_hdr_len = encode_i64(control.seek, &mut seek_hdr);
+        self.write_payload(AddPayload::Slice(control.add), control.copy, control.seek)
+    }
 
+    fn write_payload(&mut self, add: AddPayload<'_>, copy: &[u8], seek: i64) -> Result<(), PatchError> {
+        let add_len = add.len();
+        let (mut add_hdr, mut copy_hdr, mut seek_hdr) =
+            ([0u8; MAX_VARINT_LEN], [0u8; MAX_VARINT_LEN], [0u8; MAX_VARINT_LEN]);
+        let add_hdr_len = encode_u64(add_len as u64, &mut add_hdr);
+        let copy_hdr_len = encode_u64(copy.len() as u64, &mut copy_hdr);
+        let seek_hdr_len = encode_i64(seek, &mut seek_hdr);
         let total = add_hdr_len
-            .checked_add(control.add.len())
+            .checked_add(add_len)
             .and_then(|n| n.checked_add(copy_hdr_len))
-            .and_then(|n| n.checked_add(control.copy.len()))
+            .and_then(|n| n.checked_add(copy.len()))
             .and_then(|n| n.checked_add(seek_hdr_len))
             .ok_or(PatchError::OutOfMemory)?;
-        self.out
-            .try_reserve(total)
-            .map_err(|_| PatchError::OutOfMemory)?;
+        self.out.try_reserve(total).map_err(|_| PatchError::OutOfMemory)?;
 
         self.out.extend_from_slice(&add_hdr[..add_hdr_len]);
-        self.out.extend_from_slice(control.add);
+        match add {
+            AddPayload::Slice(bytes) => self.out.extend_from_slice(bytes),
+            AddPayload::Diff { old, new } if add_len > 0 => {
+                let start = self.out.len();
+                self.out.resize(start + add_len, 0);
+                sub_bytes_into(&mut self.out[start..start + add_len], new, old);
+            }
+            AddPayload::Diff { .. } => {}
+            AddPayload::Zeros(n) => {
+                let end = self.out.len() + n;
+                self.out.resize(end, 0);
+            }
+        }
         self.out.extend_from_slice(&copy_hdr[..copy_hdr_len]);
-        self.out.extend_from_slice(control.copy);
+        self.out.extend_from_slice(copy);
         self.out.extend_from_slice(&seek_hdr[..seek_hdr_len]);
         Ok(())
     }
@@ -135,6 +148,26 @@ impl<'a> Writer<'a> {
     #[inline]
     pub fn into_inner(self) -> &'a mut Vec<u8> {
         self.out
+    }
+}
+
+enum AddPayload<'a> {
+    Slice(&'a [u8]),
+    Diff { old: &'a [u8], new: &'a [u8] },
+    Zeros(usize),
+}
+
+impl AddPayload<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        match *self {
+            Self::Slice(b) => b.len(),
+            Self::Diff { old, new } => {
+                debug_assert_eq!(old.len(), new.len());
+                new.len()
+            }
+            Self::Zeros(n) => n,
+        }
     }
 }
 
@@ -185,20 +218,11 @@ where
         validate_match(&m, self.old.len(), self.new.len())?;
         match self.state {
             TranslatorState::Initial => {
-                self.buf.clear();
-                if self.buf.capacity() < m.add_length {
-                    self.buf
-                        .try_reserve(m.add_length)
-                        .map_err(|_| PatchError::OutOfMemory)?;
-                }
+                ensure_buf_capacity(&mut self.buf, m.add_length)?;
                 if m.add_old_start > 0 {
                     let seek = checked_seek(0, m.add_old_start)?;
                     self.state = TranslatorState::Empty;
-                    (self.on_control)(&Control {
-                        add: &[],
-                        copy: &[],
-                        seek,
-                    })?;
+                    (self.on_control)(&Control { add: &[], copy: &[], seek })?;
                 }
             }
             TranslatorState::Pending(pm) => {
@@ -207,18 +231,16 @@ where
             }
             TranslatorState::Empty => {}
         }
-
-        self.buf.clear();
-        if self.buf.capacity() < m.add_length {
-            self.buf
-                .try_reserve(m.add_length)
-                .map_err(|_| PatchError::OutOfMemory)?;
-        }
-        self.buf.resize(m.add_length, 0);
-        let old_slice = &self.old[m.add_old_start..m.add_old_start + m.add_length];
-        let new_slice = &self.new[m.add_new_start..m.add_new_start + m.add_length];
-        for ((dst, &nb), &ob) in self.buf.iter_mut().zip(new_slice).zip(old_slice) {
-            *dst = nb.wrapping_sub(ob);
+        if m.add_length > 0 {
+            // Retain high-water length so previously initialized bytes are not re-zeroed;
+            // `sub_bytes_into` overwrites `0..m.add_length` unconditionally.
+            if m.add_length > self.buf.len() {
+                ensure_buf_capacity(&mut self.buf, m.add_length)?;
+                self.buf.resize(m.add_length, 0);
+            }
+            let old_slice = &self.old[m.add_old_start..m.add_old_start + m.add_length];
+            let new_slice = &self.new[m.add_new_start..m.add_new_start + m.add_length];
+            sub_bytes_into(&mut self.buf[..m.add_length], new_slice, old_slice);
         }
         self.state = TranslatorState::Pending(m);
         Ok(())
@@ -236,16 +258,81 @@ where
     }
 
     fn emit_control(&mut self, pm: Match, next: Option<&Match>) -> Result<(), E> {
-        let seek = match next {
-            Some(nm) => checked_seek(pm.add_old_start + pm.add_length, nm.add_old_start)?,
-            None => 0,
-        };
-        let control = Control {
+        let seek = match_seek(pm, next)?;
+        (self.on_control)(&Control {
             add: &self.buf[..pm.add_length],
             copy: &self.new[pm.copy_start()..pm.copy_end],
             seek,
-        };
-        (self.on_control)(&control)
+        })
+    }
+}
+
+#[inline]
+fn ensure_buf_capacity(buf: &mut Vec<u8>, needed: usize) -> Result<(), PatchError> {
+    if let Some(extra) = needed.checked_sub(buf.len()) {
+        if extra > 0 {
+            buf.try_reserve(extra).map_err(|_| PatchError::OutOfMemory)?;
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn match_seek(pm: Match, next: Option<&Match>) -> Result<i64, PatchError> {
+    match next {
+        Some(nm) => checked_seek(pm.add_old_start + pm.add_length, nm.add_old_start),
+        None => Ok(0),
+    }
+}
+
+/// Streams [`Match`] spans straight into a [`Writer`], computing diff bytes in place in `out`
+/// without allocating `Translator.buf`.
+struct DirectTranslator<'a, 'b> {
+    old: &'a [u8],
+    new: &'a [u8],
+    state: TranslatorState,
+    writer: Writer<'b>,
+}
+
+impl<'a, 'b> DirectTranslator<'a, 'b> {
+    fn new(old: &'a [u8], new: &'a [u8], writer: Writer<'b>) -> Self {
+        Self { old, new, state: TranslatorState::Initial, writer }
+    }
+
+    fn translate(&mut self, m: Match) -> Result<(), PatchError> {
+        validate_match(&m, self.old.len(), self.new.len())?;
+        match self.state {
+            TranslatorState::Initial if m.add_old_start > 0 => {
+                let seek = checked_seek(0, m.add_old_start)?;
+                self.state = TranslatorState::Empty;
+                self.writer.write_payload(AddPayload::Slice(&[]), &[], seek)?;
+            }
+            TranslatorState::Pending(pm) => {
+                self.state = TranslatorState::Empty;
+                self.emit_control(pm, Some(&m))?;
+            }
+            TranslatorState::Initial | TranslatorState::Empty => {}
+        }
+        self.state = TranslatorState::Pending(m);
+        Ok(())
+    }
+
+    fn close(mut self) -> Result<(), PatchError> {
+        if let TranslatorState::Pending(pm) = self.state {
+            return self.emit_control(pm, None);
+        }
+        Ok(())
+    }
+
+    fn emit_control(&mut self, pm: Match, next: Option<&Match>) -> Result<(), PatchError> {
+        let seek = match_seek(pm, next)?;
+        let old = &self.old[pm.add_old_start..pm.add_old_start + pm.add_length];
+        let new = &self.new[pm.add_new_start..pm.add_new_start + pm.add_length];
+        self.writer.write_payload(
+            AddPayload::Diff { old, new },
+            &self.new[pm.copy_start()..pm.copy_end],
+            seek,
+        )
     }
 }
 
@@ -317,8 +404,17 @@ fn diff_into_inner(
     out: &mut Vec<u8>,
 ) -> Result<(), PatchError> {
     let mut writer = Writer::new(out)?;
-    let mut translator = Translator::new(old, new, |control| writer.write(control));
-    diff_matches(old, new, params, |m| translator.translate(m))?;
+    if new.is_empty() {
+        return Ok(());
+    }
+    if old.is_empty() {
+        return writer.write_payload(AddPayload::Slice(&[]), new, 0);
+    }
+    if old == new {
+        return writer.write_payload(AddPayload::Zeros(new.len()), &[], 0);
+    }
+    let mut translator = DirectTranslator::new(old, new, writer);
+    diff_matches_inner(old, new, params, |m| translator.translate(m))?;
     translator.close()
 }
 
@@ -352,7 +448,14 @@ where
             copy_end: new.len(),
         });
     }
+    diff_matches_inner(old, new, params, on_match)
+}
 
+fn diff_matches_inner<F, E>(old: &[u8], new: &[u8], params: &DiffParams, mut on_match: F) -> Result<(), E>
+where
+    F: FnMut(Match) -> Result<(), E>,
+    E: From<PatchError>,
+{
     let sa = SuffixArray::new(old)?;
     if let Some(chunk_size) = params.scan_chunk_size {
         let mut offset = 0usize;
@@ -436,11 +539,10 @@ impl Iterator for BsdiffIterator<'_> {
                     };
                 }
 
-                while scsc < self.scan + self.length {
-                    if self.matches_at_offset(scsc) {
-                        oldscore += 1;
-                    }
-                    scsc += 1;
+                let match_end = self.scan + self.length;
+                if scsc < match_end {
+                    oldscore += count_matches_at_offset(self.old, self.new, scsc, match_end, self.lastoffset);
+                    scsc = match_end;
                 }
 
                 let same_length = self.length == oldscore && self.length != 0;
@@ -461,61 +563,31 @@ impl Iterator for BsdiffIterator<'_> {
 
             let done_scanning = self.scan == new_len;
             if self.length != oldscore || done_scanning {
-                let mut lenf = {
-                    let (mut score, mut best, mut best_len) = (0isize, 0isize, 0usize);
-                    let max_fwd = (self.scan - self.lastscan).min(old_len - self.lastpos);
-                    for i in 0..max_fwd {
-                        if self.old[self.lastpos + i] == self.new[self.lastscan + i] {
-                            score += 1;
-                        } else {
-                            score -= 1;
-                        }
-                        if score > best {
-                            best = score;
-                            best_len = i + 1;
-                        }
-                    }
-                    best_len
-                };
-
+                let max_fwd = (self.scan - self.lastscan).min(old_len - self.lastpos);
+                let mut lenf = best_extension(
+                    &self.old[self.lastpos..self.lastpos + max_fwd],
+                    &self.new[self.lastscan..self.lastscan + max_fwd],
+                    false,
+                );
                 let mut lenb = if done_scanning {
                     0
                 } else {
-                    let (mut score, mut best, mut best_len) = (0isize, 0isize, 0usize);
                     let max_bwd = (self.scan - self.lastscan).min(self.pos);
-                    for i in 1..=max_bwd {
-                        if self.old[self.pos - i] == self.new[self.scan - i] {
-                            score += 1;
-                        } else {
-                            score -= 1;
-                        }
-                        if score > best {
-                            best = score;
-                            best_len = i;
-                        }
-                    }
-                    best_len
+                    best_extension(
+                        &self.old[self.pos - max_bwd..self.pos],
+                        &self.new[self.scan - max_bwd..self.scan],
+                        true,
+                    )
                 };
-
                 if self.lastscan + lenf > self.scan - lenb {
                     let overlap = (self.lastscan + lenf) - (self.scan - lenb);
-                    let fwd_new = self.lastscan + (lenf - overlap);
-                    let fwd_old = self.lastpos + (lenf - overlap);
-                    let bwd_new = self.scan - lenb;
-                    let bwd_old = self.pos - lenb;
-                    let (mut score, mut best, mut lens) = (0isize, 0isize, 0usize);
-                    for i in 0..overlap {
-                        if self.new[fwd_new + i] == self.old[fwd_old + i] {
-                            score += 1;
-                        }
-                        if self.new[bwd_new + i] == self.old[bwd_old + i] {
-                            score -= 1;
-                        }
-                        if score > best {
-                            best = score;
-                            lens = i + 1;
-                        }
-                    }
+                    let (bwd_new, fwd_old, bwd_old) =
+                        (self.scan - lenb, self.lastpos + (lenf - overlap), self.pos - lenb);
+                    let lens = best_overlap_split(
+                        &self.new[bwd_new..bwd_new + overlap],
+                        &self.old[fwd_old..fwd_old + overlap],
+                        &self.old[bwd_old..bwd_old + overlap],
+                    );
                     lenf = lenf - overlap + lens;
                     lenb -= lens;
                 }
@@ -536,3 +608,176 @@ impl Iterator for BsdiffIterator<'_> {
         None
     }
 }
+
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI1: u64 = 0x8080_8080_8080_8080;
+
+/// Subtracts eight packed `u8` lanes modulo 256 (`a - b`) without cross-lane borrow.
+#[inline]
+const fn swar_wrapping_sub_bytes(a: u64, b: u64) -> u64 {
+    let lo = (a & SWAR_LO7).wrapping_add(SWAR_HI1).wrapping_sub(b & SWAR_LO7);
+    lo ^ ((a ^ !b) & SWAR_HI1)
+}
+
+/// Sets bit 7 (`0x80`) in each byte lane where `a` and `b` match and clears all other bits.
+#[inline]
+const fn swar_equal_mask(a: u64, b: u64) -> u64 {
+    let diff = a ^ b;
+    !((diff & SWAR_LO7).wrapping_add(SWAR_LO7) | diff | SWAR_LO7)
+}
+
+/// Counts equal byte lanes across two packed 8-byte words (`0..=8`).
+#[inline]
+const fn swar_count_equal_bytes(a: u64, b: u64) -> u32 {
+    swar_equal_mask(a, b).count_ones()
+}
+
+/// Writes `new[i].wrapping_sub(old[i])` into `dst[i]` across 8-byte SWAR lanes plus scalar tail,
+/// unconditionally overwriting every byte of `dst`.
+fn sub_bytes_into(dst: &mut [u8], new: &[u8], old: &[u8]) {
+    debug_assert!(dst.len() == new.len() && new.len() == old.len());
+    let (dst_chunks, dst_tail) = dst.as_chunks_mut::<8>();
+    let (new_chunks, new_tail) = new.as_chunks::<8>();
+    let (old_chunks, old_tail) = old.as_chunks::<8>();
+    for ((dc, nc), oc) in dst_chunks.iter_mut().zip(new_chunks.iter()).zip(old_chunks.iter()) {
+        *dc = swar_wrapping_sub_bytes(u64::from_ne_bytes(*nc), u64::from_ne_bytes(*oc)).to_ne_bytes();
+    }
+    for ((db, &nb), &ob) in dst_tail.iter_mut().zip(new_tail.iter()).zip(old_tail.iter()) {
+        *db = nb.wrapping_sub(ob);
+    }
+}
+
+/// Counts matching bytes for `new_idx in start..end` where `old[new_idx + offset]` is in bounds.
+fn count_matches_at_offset(old: &[u8], new: &[u8], start: usize, end: usize, offset: isize) -> usize {
+    let (new_start, old_start) = if offset >= 0 {
+        let Some(oi) = start.checked_add(offset as usize) else {
+            return 0;
+        };
+        (start, oi)
+    } else {
+        let neg = offset.unsigned_abs();
+        let ns = start.max(neg);
+        (ns, ns - neg)
+    };
+    if new_start >= end || old_start >= old.len() {
+        return 0;
+    }
+    let overlap = (end - new_start).min(old.len() - old_start);
+    let (old_chunks, old_tail) = old[old_start..old_start + overlap].as_chunks::<8>();
+    let (new_chunks, new_tail) = new[new_start..new_start + overlap].as_chunks::<8>();
+    let mut count = 0usize;
+    for (oc, nc) in old_chunks.iter().zip(new_chunks.iter()) {
+        let (ow, nw) = (u64::from_ne_bytes(*oc), u64::from_ne_bytes(*nc));
+        count += if ow == nw { 8 } else { swar_count_equal_bytes(ow, nw) as usize };
+    }
+    for (&ob, &nb) in old_tail.iter().zip(new_tail.iter()) {
+        count += usize::from(ob == nb);
+    }
+    count
+}
+
+#[derive(Default)]
+struct ExtScore {
+    score: isize,
+    best: isize,
+    best_len: usize,
+}
+
+impl ExtScore {
+    #[inline]
+    fn step(&mut self, delta: isize, len: usize) {
+        self.score += delta;
+        if self.score > self.best {
+            self.best = self.score;
+            self.best_len = len;
+        }
+    }
+
+    #[inline]
+    fn chunk(&mut self, base: usize, oc: &[u8; 8], nc: &[u8; 8], rev: bool) {
+        let (ow, nw) = (u64::from_ne_bytes(*oc), u64::from_ne_bytes(*nc));
+        if ow == nw {
+            self.step(8, base + 8);
+            return;
+        }
+        let eq = swar_count_equal_bytes(ow, nw) as isize;
+        // Any intermediate peak inside 8 bytes is at most `score + eq` (all matches first).
+        if self.score + eq <= self.best {
+            self.score += 2 * eq - 8;
+            return;
+        }
+        if rev {
+            for (k, (&ob, &nb)) in oc.iter().rev().zip(nc.iter().rev()).enumerate() {
+                self.step(if ob == nb { 1 } else { -1 }, base + k + 1);
+            }
+        } else {
+            for (k, (&ob, &nb)) in oc.iter().zip(nc.iter()).enumerate() {
+                self.step(if ob == nb { 1 } else { -1 }, base + k + 1);
+            }
+        }
+    }
+}
+
+/// Returns the smallest prefix (or suffix when `rev`) length maximizing `(#equal - #diff)`.
+fn best_extension(old: &[u8], new: &[u8], rev: bool) -> usize {
+    debug_assert_eq!(old.len(), new.len());
+    let mut st = ExtScore::default();
+    if rev {
+        let (old_head, old_chunks) = old.as_rchunks::<8>();
+        let (new_head, new_chunks) = new.as_rchunks::<8>();
+        for (i, (oc, nc)) in old_chunks.iter().rev().zip(new_chunks.iter().rev()).enumerate() {
+            st.chunk(i * 8, oc, nc, true);
+        }
+        let base = old_chunks.len() * 8;
+        for (k, (&ob, &nb)) in old_head.iter().rev().zip(new_head.iter().rev()).enumerate() {
+            st.step(if ob == nb { 1 } else { -1 }, base + k + 1);
+        }
+    } else {
+        let (old_chunks, old_tail) = old.as_chunks::<8>();
+        let (new_chunks, new_tail) = new.as_chunks::<8>();
+        for (i, (oc, nc)) in old_chunks.iter().zip(new_chunks.iter()).enumerate() {
+            st.chunk(i * 8, oc, nc, false);
+        }
+        let base = old_chunks.len() * 8;
+        for (k, (&ob, &nb)) in old_tail.iter().zip(new_tail.iter()).enumerate() {
+            st.step(if ob == nb { 1 } else { -1 }, base + k + 1);
+        }
+    }
+    st.best_len
+}
+
+/// Returns the smallest split index maximizing `#(new == fwd_old) - #(new == bwd_old)`.
+fn best_overlap_split(new: &[u8], fwd_old: &[u8], bwd_old: &[u8]) -> usize {
+    debug_assert!(new.len() == fwd_old.len() && new.len() == bwd_old.len());
+    let (new_chunks, new_tail) = new.as_chunks::<8>();
+    let (fwd_chunks, fwd_tail) = fwd_old.as_chunks::<8>();
+    let (bwd_chunks, bwd_tail) = bwd_old.as_chunks::<8>();
+    let mut st = ExtScore::default();
+    for (i, ((nc, fc), bc)) in new_chunks.iter().zip(fwd_chunks.iter()).zip(bwd_chunks.iter()).enumerate() {
+        let (fw, bw) = (u64::from_ne_bytes(*fc), u64::from_ne_bytes(*bc));
+        if fw == bw {
+            continue;
+        }
+        let nw = u64::from_ne_bytes(*nc);
+        let (fwd_eq, bwd_eq) = (swar_equal_mask(nw, fw), swar_equal_mask(nw, bw));
+        let plus = (fwd_eq & !bwd_eq).count_ones() as isize;
+        let minus = (bwd_eq & !fwd_eq).count_ones() as isize;
+        if st.score + plus <= st.best {
+            st.score += plus - minus;
+            continue;
+        }
+        let base = i * 8;
+        for (k, ((&nb, &fb), &bb)) in nc.iter().zip(fc.iter()).zip(bc.iter()).enumerate() {
+            st.step(isize::from(nb == fb) - isize::from(nb == bb), base + k + 1);
+        }
+    }
+    let base = new_chunks.len() * 8;
+    for (k, ((&nb, &fb), &bb)) in new_tail.iter().zip(fwd_tail.iter()).zip(bwd_tail.iter()).enumerate() {
+        st.step(isize::from(nb == fb) - isize::from(nb == bb), base + k + 1);
+    }
+    st.best_len
+}
+
+#[cfg(test)]
+#[path = "diff_fast_tests.rs"]
+mod diff_fast_tests;

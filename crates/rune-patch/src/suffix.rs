@@ -345,16 +345,22 @@ fn try_alloc_u32(len: usize) -> Result<Vec<u32>, PatchError> {
 }
 
 #[inline]
-fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn common_prefix_len(a: &[u8], b: &[u8]) -> usize {
     let len = a.len().min(b.len());
+    let (a_chunks, a_tail) = a[..len].as_chunks::<8>();
+    let (b_chunks, b_tail) = b[..len].as_chunks::<8>();
     let mut i = 0usize;
-    for (ac, bc) in a[..len].chunks_exact(8).zip(b[..len].chunks_exact(8)) {
-        if ac != bc {
-            break;
+    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+        let diff = u64::from_le_bytes(*ac) ^ u64::from_le_bytes(*bc);
+        if diff != 0 {
+            return i + (diff.trailing_zeros() / 8) as usize;
         }
         i += 8;
     }
-    while i < len && a[i] == b[i] {
+    for (&ab, &bb) in a_tail.iter().zip(b_tail.iter()) {
+        if ab != bb {
+            break;
+        }
         i += 1;
     }
     i
