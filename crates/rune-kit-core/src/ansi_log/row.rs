@@ -1,8 +1,10 @@
 //! Shared row-look, styling, gutter, scroll-wrapper, and frame helpers for
 //! [`AnsiLogView`](super::AnsiLogView) and [`LogView`](super::LogView).
 
+use std::cell::RefCell;
 use std::fmt::Write as _;
 use std::hash::Hasher as _;
+use std::ops::Range;
 
 use rune::{
     Align, Color, El, ScrollSpec, SelectionStyle, TextHighlight, TextStyle, col, rich, row, text,
@@ -19,6 +21,11 @@ pub(super) const DEFAULT_PAD_X: f32 = 10.0;
 /// Default vertical padding inside the log pane (in points).
 pub(super) const DEFAULT_PAD_Y: f32 = 8.0;
 
+/// Largest folded line length (in UTF-8 bytes) whose `FoldScratch` buffers stay retained on
+/// `RowLook` across rows; oversized folded lines drop their scratch allocation immediately after
+/// scanning so a single huge line cannot pin multi-megabyte buffers.
+const MAX_RETAINED_FOLD_SCRATCH_BYTES: usize = 64 * 1024;
+
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Copy)]
 pub(super) enum LogScrollBar {
@@ -28,7 +35,6 @@ pub(super) enum LogScrollBar {
 }
 
 /// Resolved visual tokens shared across mounted virtual rows and static line builders.
-#[derive(Clone)]
 pub(super) struct RowLook {
     pub(super) style: TextStyle,
     pub(super) line_px: f32,
@@ -50,9 +56,41 @@ pub(super) struct RowLook {
     pub(super) search_query: Option<String>,
     pub(super) search_case_sensitive: bool,
     searcher: Option<FoldSearcher>,
+    pub(super) fold_scratch: RefCell<FoldScratch>,
     pub(super) active_match_at: Option<(usize, usize)>,
     pub(super) highlight_colors: FindHighlightColors,
     pub(super) hash: u64,
+}
+
+impl Clone for RowLook {
+    fn clone(&self) -> Self {
+        Self {
+            style: self.style,
+            line_px: self.line_px,
+            bold_weight: self.bold_weight,
+            span_budget: self.span_budget,
+            palette: self.palette,
+            wrap: self.wrap,
+            wrap_anywhere: self.wrap_anywhere,
+            selectable: self.selectable,
+            selection_color: self.selection_color,
+            selection_style: self.selection_style,
+            line_numbers: self.line_numbers,
+            first_line: self.first_line,
+            gutter_width: self.gutter_width,
+            gutter_bg: self.gutter_bg,
+            gutter_border: self.gutter_border,
+            gutter_fg: self.gutter_fg,
+            pad_x: self.pad_x,
+            search_query: self.search_query.clone(),
+            search_case_sensitive: self.search_case_sensitive,
+            searcher: self.searcher.clone(),
+            fold_scratch: RefCell::new(FoldScratch::new()),
+            active_match_at: self.active_match_at,
+            highlight_colors: self.highlight_colors,
+            hash: self.hash,
+        }
+    }
 }
 
 impl RowLook {
@@ -132,6 +170,7 @@ impl RowLook {
             search_query,
             search_case_sensitive,
             searcher,
+            fold_scratch: RefCell::new(FoldScratch::new()),
             active_match_at,
             highlight_colors,
             hash,
@@ -164,11 +203,22 @@ impl RowLook {
                         out.push(self.highlight_colors.highlight(at..at + m.len(), is_active));
                     }
                 } else if let Some(searcher) = &self.searcher {
-                    let mut scratch = FoldScratch::new();
-                    searcher.for_each_match(text, &mut scratch, |range| {
+                    let visit = |range: Range<usize>| {
                         let is_active = self.active_match_at == Some((index, range.start));
                         out.push(self.highlight_colors.highlight(range, is_active));
-                    });
+                    };
+                    match self.fold_scratch.try_borrow_mut() {
+                        Ok(mut guard) => {
+                            searcher.for_each_match(text, &mut guard, visit);
+                            if text.len() > MAX_RETAINED_FOLD_SCRATCH_BYTES && (!text.is_ascii() || !query.is_ascii()) {
+                                *guard = FoldScratch::new();
+                            }
+                        }
+                        Err(_) => {
+                            let mut scratch = FoldScratch::new();
+                            searcher.for_each_match(text, &mut scratch, visit);
+                        }
+                    }
                 }
             }
             if out.is_empty() {

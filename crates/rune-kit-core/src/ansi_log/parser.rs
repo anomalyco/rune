@@ -27,6 +27,51 @@ const CAN: u8 = 0x18;
 const SUB: u8 = 0x1A;
 const DEL: u8 = 0x7F;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7fu64;
+const SWAR_LT20_BIAS: u64 = 0x6060_6060_6060_6060u64;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (no cross-lane carry).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane is strictly less than `0x20` (no cross-lane carry).
+#[inline]
+const fn lt_0x20(w: u64) -> u64 {
+    !w & !(w & SWAR_LO7).wrapping_add(SWAR_LT20_BIAS) & SWAR_HI
+}
+
+/// Returns `true` when `b` ends a plain `EscapeState::Ground` text run.
+#[inline]
+const fn is_ground_special(b: u8) -> bool {
+    (b < 0x20 && b != b'\t') || b == DEL
+}
+
+/// Returns the offset of the first non-tab C0 control (`< 0x20`, `!= '\t'`) or `DEL` (`0x7F`) in
+/// `bytes`, or `bytes.len()` when absent.
+#[inline]
+fn find_ground_special(bytes: &[u8]) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = (lt_0x20(w) & !eq_byte(w, b'\t')) | eq_byte(w, DEL);
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if is_ground_special(b) {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
 /// Explicit streaming state machine for ECMA-48 / xterm escape sequences.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum EscapeState {
@@ -117,13 +162,7 @@ impl StreamParser {
             match self.state {
                 EscapeState::Ground => {
                     let start = pos;
-                    while pos < bytes.len() {
-                        let b = bytes[pos];
-                        if (b < 0x20 && b != b'\t') || b == DEL {
-                            break;
-                        }
-                        pos += 1;
-                    }
+                    pos += find_ground_special(&bytes[pos..]);
                     if pos > start {
                         self.emit_text(&chunk[start..pos], buf);
                     }
@@ -425,3 +464,7 @@ impl StreamParser {
         }
     }
 }
+
+#[cfg(test)]
+#[path = "swar_scratch_tests.rs"]
+mod swar_scratch_tests;
