@@ -9,7 +9,7 @@ use rune_json::{Value, json};
 #[cfg(any(test, feature = "test-hooks"))]
 #[allow(unused_imports)] use crate::runtime::Runtime;
 
-use super::{CachedEffects, FrameTiming, Trace, r2, r2_f64};
+use super::{FrameTiming, Trace, r2, r2_f64};
 
 impl Trace {
     #[doc(hidden)] pub fn id(&mut self, key: &str) -> u32 {
@@ -42,8 +42,6 @@ impl Trace {
         let mut changed = Vec::new();
         let mut scrolled = Vec::new();
         let mut seen = FxHashSet::default();
-        let effects_epoch = self.effects_epoch;
-        let mut effects_removed = false;
         // A virtual list's invisible estimated extent changes when rows are measured or the
         // window rebases. Record the actual row surfaces, not that bookkeeping rectangle.
         let all = self.all;
@@ -71,37 +69,27 @@ impl Trace {
                 metas.push(meta);
             }
             // Reuse formatted effect-channel names while the element's trace name holds so steady
-            // frames allocate nothing and only call `channels.owner` on first finite registration,
-            // rename, or after another element's effect channel is removed.
+            // frames allocate nothing. `TraceChannels::owner` takes `&str` with zero allocation
+            // and only clears `described` when ownership changes, preserving exact last-writer-wins
+            // semantics across duplicate-name inserts, reorders, and renames.
             let mut inserted = false;
-            let entry = self.effects.entry(id).or_insert_with(|| {
+            let effects = self.effects.entry(id).or_insert_with(|| {
                 inserted = true;
-                CachedEffects {
-                    names: [format!("{name}.scale"), format!("{name}.blur")],
-                    owned_mask: 0,
-                    epoch: effects_epoch,
-                }
+                [format!("{name}.scale"), format!("{name}.blur")]
             });
-            if !inserted && name_changed && entry.names[0].strip_suffix(".scale") != Some(name) {
+            if !inserted && name_changed && effects[0].strip_suffix(".scale") != Some(name) {
                 let next = [format!("{name}.scale"), format!("{name}.blur")];
-                for old in entry.names.iter().filter(|n| !next.contains(n)) {
+                for old in effects.iter().filter(|n| !next.contains(n)) {
                     self.channels.remove(old);
-                    effects_removed = true;
                 }
-                entry.names = next;
-                entry.owned_mask = 0;
-                entry.epoch = effects_epoch;
-            } else if entry.epoch != effects_epoch {
-                entry.owned_mask = 0;
-                entry.epoch = effects_epoch;
+                *effects = next;
             }
-            for (bit, idx, value, unit) in [(1u8, 0usize, e.scale, "ratio"), (2u8, 1usize, e.blur, "pt")] {
-                let channel = entry.names[idx].as_str();
+            for (channel, value, unit) in [
+                (effects[0].as_str(), e.scale, "ratio"),
+                (effects[1].as_str(), e.blur, "pt"),
+            ] {
                 self.channels.sample(channel, "position", value);
-                if value.is_finite() && (entry.owned_mask & bit) == 0 {
-                    self.channels.owner(channel, id, unit);
-                    entry.owned_mask |= bit;
-                }
+                self.channels.owner(channel, id, unit);
             }
             let [x, y, w, h] = e.rect;
             // A settle commit is a deliberate cut (everything lands at once); a growth row reveals
@@ -176,9 +164,8 @@ impl Trace {
         for id in &gone {
             self.described.remove(id);
             self.scrolled.remove(id);
-            if let Some(effects) = self.effects.remove(id) {
-                for name in effects.names { self.channels.remove(&name); }
-                effects_removed = true;
+            if let Some(names) = self.effects.remove(id) {
+                for name in names { self.channels.remove(&name); }
             }
             let cut_bits = if settled {
                 Some(rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY)
@@ -205,9 +192,6 @@ impl Trace {
                 "from_rect": h.from_rect.map(r2),
                 "to_rect": h.to_rect.map(r2),
             }));
-        }
-        if effects_removed {
-            self.effects_epoch = self.effects_epoch.wrapping_add(1);
         }
         if !gone.is_empty() {
             self.ids.retain(|_, id| seen.contains(id));

@@ -26,11 +26,7 @@ use super::*;
     #[doc(hidden)] pub states: FxHashMap<u32, ([i64; 6], u32, [i64; 4])>,
     /// Each element's `ElementInfo::scrolled` last written, in hundredths of a point (none: 0).
     #[doc(hidden)] pub scrolled: FxHashMap<u32, [i64; 2]>,
-    /// Cached `<name>.scale` / `<name>.blur` channel names and ownership sync state per element.
-    #[doc(hidden)] pub effects: FxHashMap<u32, CachedEffects>,
-    /// Incremented after a frame removes an effect channel (rename or unmount) so surviving
-    /// elements that share a channel name re-assert ownership in loop order on the next frame.
-    #[doc(hidden)] pub effects_epoch: u64,
+    #[doc(hidden)] pub effects: FxHashMap<u32, [String; 2]>,
     #[doc(hidden)] pub goals: FxHashMap<u32, [i64; 7]>,
     #[doc(hidden)] pub channels: rune_motion::TraceChannels,
     #[doc(hidden)] pub path: PathBuf,
@@ -43,19 +39,6 @@ use super::*;
     #[doc(hidden)] pub surface: Option<(std::sync::Arc<std::sync::Mutex<crate::SurfaceStats>>, Option<fn() -> String>)>,
     /// Last refresh rate written to the header or a frame line, rounded to 0.01 Hz.
     #[doc(hidden)] pub hz: f64,
-}
-
-/// Cached `<name>.scale` and `<name>.blur` channel names for a traced element.
-///
-/// Tracks which finite channels have registered ownership (`1 << 0` scale, `1 << 1` blur) at
-/// `epoch` (`Trace::effects_epoch`), avoiding per-frame `format!` allocations and redundant
-/// `TraceChannels::owner` lookups while still syncing if a channel turns finite later or a
-/// colliding element renames or unmounts.
-#[derive(Debug)]
-#[doc(hidden)] pub struct CachedEffects {
-    #[doc(hidden)] pub names: [String; 2],
-    #[doc(hidden)] pub owned_mask: u8,
-    #[doc(hidden)] pub epoch: u64,
 }
 
 /// A native frame's timing beyond its submission time.
@@ -203,7 +186,7 @@ impl Trace {
         });
         if clock == "wall" { header["timestamp"] = "cpu-submit".into(); }
         Ok(Trace { out, header: Some(header), next_id: 1, ids: FxHashMap::default(), described: FxHashMap::default(), states: FxHashMap::default(), scrolled: FxHashMap::default(),
-            effects: FxHashMap::default(), effects_epoch: 0, goals: FxHashMap::default(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) })
+            effects: FxHashMap::default(), goals: FxHashMap::default(), channels: Default::default(), path: path.clone(), all: false, presents: None, surface: None, hz: r2_f64(fps) })
     }
 
     #[doc(hidden)] pub fn crop(&mut self, rect: Option<[u32; 4]>, scale: f32) {
