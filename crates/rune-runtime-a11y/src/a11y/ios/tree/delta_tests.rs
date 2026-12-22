@@ -5,7 +5,9 @@ use rune_a11y::{
     TreeId, TreeInfo, TreeUpdate, UpdateKind,
 };
 
-use super::{IosNotification, IosTreeState};
+use rune_core::fx::FxHashMap;
+
+use super::{IosNotification, IosTreeState, IosWalker};
 use crate::a11y::tree::ANNOUNCER;
 
 fn full_tree(root: NodeId, focus: NodeId, nodes: Vec<(NodeId, Node)>) -> TreeUpdate {
@@ -441,4 +443,158 @@ fn empty_live_status_hidden_text_run_scrolled_only_live_and_deterministic_order(
     assert_eq!(o4, r4);
     assert_eq!(inc.element_by_node(desc_btn).unwrap().hint.as_deref(), Some("New hint"));
     assert_eq!(inc.elements(), ref_state.elements());
+}
+
+fn box_node(role: Role, label: Option<&str>, children: Vec<NodeId>, click: bool) -> Node {
+    let mut n = Node::new(role);
+    n.set_bounds(Rect::new(0.0, 0.0, 100.0, 24.0));
+    if let Some(l) = label {
+        n.set_label(l);
+    }
+    if !children.is_empty() {
+        n.set_children(children);
+    }
+    if click {
+        n.add_action(Action::Click);
+    }
+    n
+}
+
+#[test]
+fn deep_linear_trees_and_cycles_walk_iteratively_without_overflow() {
+    const DEPTH: u64 = 4_000;
+    const BASE: u64 = 100;
+    let root = NodeId(BASE);
+    let top_id = NodeId(BASE + 1);
+    let second_id = NodeId(BASE + 2);
+    let leaf_id = NodeId(BASE + DEPTH + 1);
+
+    let build_chain = |top: Node, mid_role: Role, mid_click: bool, leaf: Node| {
+        let mut nodes = Vec::with_capacity(DEPTH as usize + 2);
+        nodes.push((leaf_id, leaf));
+        for d in (BASE + 2..=BASE + DEPTH).rev() {
+            let child = if d == BASE + DEPTH { leaf_id } else { NodeId(d + 1) };
+            nodes.push((NodeId(d), box_node(mid_role, None, vec![child], mid_click)));
+        }
+        nodes.push((top_id, top));
+        nodes.push((root, box_node(Role::Window, None, vec![top_id], false)));
+        nodes
+    };
+
+    // Empty window produces no elements.
+    let mut state = IosTreeState::default();
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        vec![(root, box_node(Role::Window, None, vec![], false))],
+    ));
+    assert!(state.elements().is_empty());
+
+    // 1. Deep non-interactive subtree under an actionable ListItem folds to one leaf and memoizes all nodes.
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        build_chain(
+            box_node(Role::ListItem, Some("Row"), vec![second_id], true),
+            Role::GenericContainer,
+            false,
+            box_node(Role::Label, Some("Leaf"), vec![], false),
+        ),
+    ));
+    assert_eq!(state.elements().len(), 1);
+    assert_eq!(state.elements()[0].node_id, top_id);
+    {
+        let shared = state.shared.as_ref().unwrap().read();
+        let walker = IosWalker(&shared);
+        let mut cache = FxHashMap::default();
+        assert!(!walker.has_interactive_descendant_cached(top_id.0, &shared.entry(top_id).unwrap().node, &mut cache));
+        assert_eq!(cache.len(), DEPTH as usize + 1);
+        assert!(cache.values().all(|&v| v == Some(false)));
+        let mut leaf_cache = FxHashMap::default();
+        assert!(!walker.has_interactive_descendant_cached(leaf_id.0, &shared.entry(leaf_id).unwrap().node, &mut leaf_cache));
+        assert_eq!(leaf_cache.get(&leaf_id.0), Some(&Some(false)));
+    }
+
+    // 2. Deep interactive ListItem chain walks iteratively down to the leaf Button.
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        build_chain(
+            box_node(Role::ListItem, None, vec![second_id], true),
+            Role::ListItem,
+            true,
+            box_node(Role::Button, Some("Deep"), vec![], true),
+        ),
+    ));
+    assert_eq!(state.elements().len(), 1);
+    assert_eq!(state.elements()[0].node_id, leaf_id);
+
+    // 3. Unlabeled actionable ListItem collects descendant text iteratively across the full chain.
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        build_chain(
+            box_node(Role::ListItem, None, vec![second_id], true),
+            Role::GenericContainer,
+            false,
+            box_node(Role::Label, Some("Deep caption"), vec![], false),
+        ),
+    ));
+    assert_eq!(state.elements().len(), 1);
+    assert_eq!(state.elements()[0].node_id, top_id);
+    assert_eq!(state.elements()[0].label.as_deref(), Some("Deep caption"));
+
+    // 4. Deep inline-child chain under Heading walks interactive-only descendants iteratively.
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        build_chain(
+            box_node(Role::Heading, Some("Title"), vec![second_id], false),
+            Role::GenericContainer,
+            false,
+            box_node(Role::Link, Some("Go"), vec![], true),
+        ),
+    ));
+    assert_eq!(state.elements().len(), 2);
+    assert_eq!(state.elements()[0].node_id, top_id);
+    assert_eq!(state.elements()[1].node_id, leaf_id);
+
+    // 5. Cycle-dependent descendants are not poisoned with `Some(false)` when a sibling branch is interactive,
+    //    and pure non-interactive cycles leave no cached `Some(false)` entries.
+    let (a, b, btn) = (NodeId(201), NodeId(202), NodeId(203));
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        vec![
+            (root, box_node(Role::Window, None, vec![a], false)),
+            (a, box_node(Role::GenericContainer, None, vec![b, btn], false)),
+            (b, box_node(Role::GenericContainer, None, vec![a], false)),
+            (btn, box_node(Role::Button, Some("Ok"), vec![], true)),
+        ],
+    ));
+    {
+        let shared = state.shared.as_ref().unwrap().read();
+        let walker = IosWalker(&shared);
+        let mut cache = FxHashMap::default();
+        assert!(walker.has_interactive_descendant_cached(a.0, &shared.entry(a).unwrap().node, &mut cache));
+        assert_eq!(cache.get(&a.0), Some(&Some(true)));
+        assert_eq!(cache.get(&b.0), None);
+        assert!(walker.has_interactive_descendant_cached(b.0, &shared.entry(b).unwrap().node, &mut cache));
+        assert_eq!(cache.get(&b.0), Some(&Some(true)));
+    }
+    let _ = state.apply_update(&full_tree(
+        root,
+        root,
+        vec![
+            (root, box_node(Role::Window, None, vec![a], false)),
+            (a, box_node(Role::GenericContainer, None, vec![b], false)),
+            (b, box_node(Role::GenericContainer, None, vec![a], false)),
+        ],
+    ));
+    {
+        let shared = state.shared.as_ref().unwrap().read();
+        let mut cache = FxHashMap::default();
+        assert!(!IosWalker(&shared).has_interactive_descendant_cached(a.0, &shared.entry(a).unwrap().node, &mut cache));
+        assert!(cache.is_empty());
+    }
 }

@@ -249,7 +249,8 @@ impl<'a> IosWalker<'a> {
         out: &mut String,
         seen: &mut rune_core::fx::FxHashSet<u64>,
     ) {
-        for &cid in node.children() {
+        let mut stack: Vec<NodeId> = node.children().iter().copied().rev().collect();
+        while let Some(cid) = stack.pop() {
             if !seen.insert(cid.0) {
                 continue;
             }
@@ -270,7 +271,7 @@ impl<'a> IosWalker<'a> {
                     }
                     out.push_str(t.trim());
                 } else {
-                    self.collect_descendant_text_inner(child, out, seen);
+                    stack.extend(child.children().iter().copied().rev());
                 }
             } else if let Some(l) = child.label().filter(|s| non_blank(s)) {
                 if !out.is_empty() {
@@ -278,7 +279,7 @@ impl<'a> IosWalker<'a> {
                 }
                 out.push_str(l.trim());
             } else {
-                self.collect_descendant_text_inner(child, out, seen);
+                stack.extend(child.children().iter().copied().rev());
             }
         }
     }
