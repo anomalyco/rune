@@ -294,6 +294,7 @@ pub struct AtlasPage {
     pub capture_mode: PageCaptureMode,
     pub skip_blur: bool,
     pub capture_valid: bool,
+    pub capture_cmds_full: bool,
     pub occupied_tiles: Vec<CapturedTileRecord>,
     pub cohort_layout: Vec<CohortSlotPlacement>,
     pub direct_extent: [u32; 2],
@@ -361,6 +362,7 @@ impl AtlasPage {
     #[inline]
     pub fn invalidate_render_reuse(&mut self) {
         self.capture_valid = false;
+        self.capture_cmds_full = false;
         self.capture_mode = PageCaptureMode::Full;
         self.skip_blur = false;
         self.occupied_tiles.clear();
@@ -768,3 +770,7 @@ impl BlurAtlasState {
 #[cfg(test)]
 #[path = "blur_atlas_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "blur_atlas_trim_tests.rs"]
+mod trim_tests;

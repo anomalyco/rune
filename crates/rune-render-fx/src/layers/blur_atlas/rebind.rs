@@ -733,6 +733,7 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             capture_mode: PageCaptureMode::Full,
             skip_blur: false,
             capture_valid: false,
+            capture_cmds_full: false,
             occupied_tiles: Vec::new(),
             cohort_layout: Vec::new(),
             direct_extent: [0, 0],

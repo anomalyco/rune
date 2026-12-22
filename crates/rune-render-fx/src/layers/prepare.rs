@@ -73,7 +73,9 @@ impl LayersPrepareFxExt for crate::Renderer {
         bindings_before: u64,
     ) {
         let has_layers = self.uploads.has_layers;
-        let layers_kept = (self.uploads.patched && self.cycle_leaves_layers())
+        let layers_kept = (self.uploads.patched
+            && self.cycle_leaves_layers()
+            && self.can_keep_blur_atlas_pages_on_loop(staging))
             || (has_layers
                 && if !layers_touched {
                     self.can_keep_unchanged_layers(instances.len(), viewport, staging)
