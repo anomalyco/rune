@@ -386,8 +386,8 @@ fn insert_cold(slot: &'static LocalKey<RefCell<ZstCache>>, key: TypeId, val: Cac
 
 #[cold]
 #[inline(never)]
-fn insert_typed<V: CacheSlotValue>(key: TypeId, val: V) {
-    insert_cold(V::slot(), key, val.into_cached());
+fn insert_typed<V: CacheSlotValue>(key: TypeId, val: &V) {
+    insert_cold(V::slot(), key, val.clone().into_cached());
 }
 
 #[cold]
@@ -411,6 +411,14 @@ fn clear_slot(slot: &'static LocalKey<RefCell<ZstCache>>) {
     drop(drained);
 }
 
+#[cold]
+#[inline(never)]
+fn miss_zst<F, V: CacheSlotValue>(key: TypeId, f: F, init: impl FnOnce(F) -> V) -> V {
+    let val = init(f);
+    insert_typed(key, &val);
+    val
+}
+
 #[inline]
 fn cached_in<Tag: 'static, S: 'static, F: 'static, V: CacheSlotValue>(
     f: F,
@@ -421,9 +429,7 @@ fn cached_in<Tag: 'static, S: 'static, F: 'static, V: CacheSlotValue>(
         if let Some(hit) = get_typed::<V>(key) {
             return hit;
         }
-        let val = init(f);
-        insert_typed(key, val.clone());
-        val
+        miss_zst(key, f, init)
     } else {
         init(f)
     }
