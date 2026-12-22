@@ -93,6 +93,7 @@ impl MirrorSink for VecSink {
 
 struct WalkState<'a> {
     ends: &'a [usize],
+    dfs: crate::dirty::DfsMap<'a>,
     selects: &'a [bool],
     modal_mask: Option<&'a crate::a11y::node::A11yModalMask>,
     id_counts: Option<&'a IdKeyCounts>,
@@ -152,17 +153,24 @@ impl WebA11yTreeCoreExt for RuntimeCore {
     }
 
     fn web_a11y_items(&self) -> Vec<A11yItem> {
+        let (mut dfs_to_slot, mut slot_to_dfs) = (Vec::new(), Vec::new());
+        let mut b = crate::dirty::DfsMapBuilder::start(
+            &mut dfs_to_slot, &mut slot_to_dfs, self.tree.slot_cap(), self.tree.live_len(),
+        );
+        super::helpers::core_for_each_preorder_all(self, |slot| b.push(slot));
+        let identity = b.finish();
+        let map = crate::dirty::DfsMap::new(&dfs_to_slot, &slot_to_dfs, identity);
         let mut ends = Vec::new();
         let mut open_tmp = Vec::new();
-        self.fill_subtree_ends(&mut ends, &mut open_tmp);
+        self.fill_dfs_ends(&dfs_to_slot, &mut ends, &mut open_tmp);
         let selects = self.page_text_selects();
         let modal_mask = self.a11y_modal_mask();
         let id_counts = IdKeyCounts::from_core(self);
         let is_page = self.host.page.is_some();
         let root_pose = self.root_mirror_pose(is_page);
-        let n_nodes = self.tree.live_len();
-        let mut poses = vec![root_pose; n_nodes];
-        // Open containers: (end of their node subtree, their item index).
+        let dfs_len = map.len();
+        let mut poses = vec![root_pose; dfs_len];
+        // Open containers: (exclusive DFS end of their subtree, their item index).
         let mut open: Vec<(usize, usize)> = Vec::new();
         // Open scrollers and their drawn scroll shift [sx, sy] in view points: kept for the
         // `mirror_rect_drawn` fallback on rotated, flying, anchored, and non-contiguous subtrees.
@@ -170,6 +178,7 @@ impl WebA11yTreeCoreExt for RuntimeCore {
         let mut sink = VecSink { out: Vec::new(), flows: Vec::new(), langs: Vec::new() };
         let mut state = WalkState {
             ends: &ends,
+            dfs: map,
             selects: &selects,
             modal_mask: modal_mask.as_ref(),
             id_counts: Some(&id_counts),
@@ -182,57 +191,61 @@ impl WebA11yTreeCoreExt for RuntimeCore {
             root_lang: self.web_a11y_root_lang(),
             zoom: self.zoom(),
         };
-        let mut i = 0;
-        while i < n_nodes {
-            while state.open.last().is_some_and(|&(end, _)| i >= end) { state.open.pop(); }
-            while state.scrollers.last().is_some_and(|&(end, _)| i >= end) { state.scrollers.pop(); }
+        let mut d = 0;
+        while d < dfs_len {
+            while state.open.last().is_some_and(|&(end, _)| d >= end) { state.open.pop(); }
+            while state.scrollers.last().is_some_and(|&(end, _)| d >= end) { state.scrollers.pop(); }
+            let i = map.slot(d);
             let n = self.tree.node(i);
             let parent = n.parent();
-            let contiguous = parent.is_none_or(|p| i < ends[p]);
-            let up = if contiguous { parent.map_or(root_pose, |p| poses[p]) } else { root_pose };
+            let parent_dfs = map.parent_dfs(parent).filter(|&p| p < d);
+            let contiguous = parent.is_none_or(|_| parent_dfs.is_some_and(|p| d < ends[p]));
+            let up = if contiguous { parent_dfs.map_or(root_pose, |p| poses[p]) } else { root_pose };
             let shift = state.scrollers.iter().fold([0.0f64; 2], |acc, &(_, off)| [acc[0] + off[0], acc[1] + off[1]]);
             let is_scroll_x = is_page && n.scroll_axes == ScrollAxes::X;
-            let pushed = self.is_mirrored_scroller(i, is_page, i < state.control_end, state.modal_mask);
+            let pushed = self.is_mirrored_scroller(i, is_page, d < state.control_end, state.modal_mask);
             let (rect, child_pose) = self.step_mirror_pose(i, up, contiguous, shift, pushed, state.zoom, is_scroll_x);
-            poses[i] = child_pose;
-            i = self.emit_web_a11y_node(i, rect, &mut state, &mut sink);
+            poses[d] = child_pose;
+            d = self.emit_web_a11y_node(i, d, rect, &mut state, &mut sink);
         }
         sink.out
     }
 }
 
 trait WebA11yTreeHelpers {
-    fn fill_subtree_ends(&self, ends: &mut Vec<usize>, open: &mut Vec<usize>);
+    fn fill_dfs_ends(&self, dfs_to_slot: &[u32], ends: &mut Vec<usize>, open: &mut Vec<usize>);
     fn stamp_mirror_state(&self, i: usize, item: &mut A11yItem, default_pressed: bool);
-    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize;
+    fn emit_web_a11y_node(&self, i: usize, dfs: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize;
 }
 
 impl WebA11yTreeHelpers for RuntimeCore {
-    /// Every live node's contiguous subtree end, in one pass. Exiting nodes sit after the live
-    /// tree with `parent` pointing back into it, so they must not stretch a live ancestor's span
-    /// past its later live siblings.
-    fn fill_subtree_ends(&self, ends: &mut Vec<usize>, open: &mut Vec<usize>) {
-        let n_nodes = self.tree.live_len();
+    /// Every live node's contiguous exclusive DFS end, in one pass over `dfs_to_slot`. Exiting
+    /// nodes sit after the present tree with `parent` pointing back into it, so they must not
+    /// stretch a live ancestor's span past its later live siblings.
+    fn fill_dfs_ends(&self, dfs_to_slot: &[u32], ends: &mut Vec<usize>, open: &mut Vec<usize>) {
+        let dfs_len = dfs_to_slot.len();
         ends.clear();
-        ends.extend(1..=n_nodes);
+        ends.extend(1..=dfs_len);
         open.clear();
-        super::helpers::core_for_each_preorder_all(self, |i| {
+        for (d, &slot_u32) in dfs_to_slot.iter().enumerate() {
+            let i = slot_u32 as usize;
             let n = self.tree.node(i);
             if self.is_exiting(n.id) || !self.scene.contains(n.id) {
-                for done in open.drain(..) { ends[done] = i; }
-                return;
+                for done in open.drain(..) { ends[done] = d; }
+                continue;
             }
-            while open.last().is_some_and(|&a| Some(a) != n.parent()) {
+            let parent = n.parent();
+            while open.last().is_some_and(|&ad| Some(dfs_to_slot[ad] as usize) != parent) {
                 let done = open.pop().unwrap();
-                ends[done] = i;
+                ends[done] = d;
             }
             // A descendant of an exiting or unmounted node has no live parent on `open`; leave it
             // unopened so it cannot pull later nodes into a span.
-            if n.parent().is_none() || open.last() == n.parent().as_ref() {
-                open.push(i);
+            if parent.is_none() || open.last().is_some_and(|&ad| Some(dfs_to_slot[ad] as usize) == parent) {
+                open.push(d);
             }
-        });
-        for done in open.drain(..) { ends[done] = n_nodes; }
+        }
+        for done in open.drain(..) { ends[done] = dfs_len; }
     }
 
     /// Maps `focus.selected` and `a11y.checked` onto role-permitted `selected`/`checked`/`pressed`
@@ -266,11 +279,11 @@ impl WebA11yTreeHelpers for RuntimeCore {
     /// Emits mirror item(s) for node `i` into `sink` and returns the next node index to visit.
     /// Callers must pop closed scopes from `state.open` and `state.scrollers` before calling.
     #[inline(never)]
-    fn emit_web_a11y_node(&self, i: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize {
+    fn emit_web_a11y_node(&self, i: usize, dfs: usize, rect: [f32; 4], state: &mut WalkState<'_>, sink: &mut dyn MirrorSink) -> usize {
         let zoom = state.zoom;
         let parent = state.open.last().map(|&(_, item)| item);
         let n = self.tree.node(i);
-        let end = state.ends[i];
+        let end = state.ends[dfs];
         if let Some(mask) = state.modal_mask
             && !mask.included[i]
             && !mask.outer_modal[i]
@@ -280,7 +293,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
             state.last_flow_parent = None;
             sink.note_flow_write();
             return if !n.inert() && !n.hidden() && !self.subtree_exiting(i) && n.vis.opacity > 0.01 && !n.a11y.hidden && mask.ancestor[i] {
-                i + 1
+                dfs + 1
             } else {
                 end
             };
@@ -316,9 +329,9 @@ impl WebA11yTreeHelpers for RuntimeCore {
             state.scrollers.push((end, shift));
             state.last_flow_parent = None;
             sink.note_flow_write();
-            return i + 1;
+            return dfs + 1;
         }
-        let in_control = i < state.control_end;
+        let in_control = dfs < state.control_end;
         if let Some(inp) = n.input.as_deref() {
             let secure = n.is_secure();
             let automation = self.host.web_automation;
@@ -356,17 +369,17 @@ impl WebA11yTreeHelpers for RuntimeCore {
             }
             state.last_flow_parent = None;
             sink.note_flow_write();
-            return if n.text_spec().is_some_and(|t| !t.cold.line_widgets.is_empty()) { i + 1 } else { end };
+            return if n.text_spec().is_some_and(|t| !t.cold.line_widgets.is_empty()) { dfs + 1 } else { end };
         }
         let presentational = matches!(n.role(), "none" | "presentation");
         let live = effective_live(n);
         let live_role = roles::default_live(n.role()).and_then(|_| roles::container_aria(n.role()));
         let text_aria = (n.text().is_some()
-            && (end <= i.saturating_add(1)
+            && (end <= dfs.saturating_add(1)
                 || (self.tree.topo_is_synced() && {
                     let rp = self.tree.is_present(i);
                     !self.tree.children(i).any(|c| {
-                        !(rp && self.tree.is_exiting(c)) && c < end && {
+                        !(rp && self.tree.is_exiting(c)) && state.dfs.dfs_of(c).is_some_and(|cd| cd < end) && {
                             let cid = self.tree.node(c).id;
                             !self.is_exiting(cid) && self.scene.contains(cid)
                         }
@@ -405,7 +418,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
             }
             state.last_flow_parent = None;
             sink.note_flow_write();
-            return i + 1;
+            return dfs + 1;
         }
         let labelled_group = (n.role() == "group" && (self.mirror_name(i).is_some() || explicit_group_rd || has_custom))
             || keep_pres_group;
@@ -446,17 +459,17 @@ impl WebA11yTreeHelpers for RuntimeCore {
             self.push_web_custom_actions(i, rect, Some(host), None, None, |act| sink.push(act, node_flow, eff_lang));
             state.last_flow_parent = None;
             sink.note_flow_write();
-            return i + 1;
+            return dfs + 1;
         }
         if !presentational && let Some(href) = raw_href.and_then(|u| crate::open_url::check_href(u).ok()) {
-            let desc = self.descendant_label_with_mask(i, end, state.modal_mask);
+            let desc = super::helpers::descendant_label_dfs(self, i, end, state.dfs, state.modal_mask);
             let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
             if (named.is_some() || test_id.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
                 let mut item = A11yItem::new("link", &n.path, rect);
                 item.href = Some(href);
                 item.id = self.mirror_node_id_with(i, state.id_counts);
                 self.stamp_mirror_item(&mut item, i, named.unwrap_or_default(), help_as_name, n.a11y.disabled, busy, test_id, None, state.id_counts);
-                populate_control_text(self, i, end, state.modal_mask, false, &mut item, zoom);
+                populate_control_text(self, i, dfs, end, state.dfs, state.modal_mask, false, &mut item, zoom);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
             }
             state.last_flow_parent = None;
@@ -509,7 +522,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     && (nj.handlers.on_press.is_some() || nj.role() == "button" || roles::web_control_role(nj.role()).is_some())
             };
             if self.tree.topo_is_synced() {
-                if end <= i.saturating_add(1) {
+                if end <= dfs.saturating_add(1) {
                     false
                 } else {
                     let rp = self.tree.is_present(i);
@@ -518,7 +531,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     let mut found = false;
                     while let Some(j) = cur.next() {
                         if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
-                        if j >= end { break; }
+                        if state.dfs.dfs_of(j).is_none_or(|jd| jd >= end) { break; }
                         let jid = self.tree.node(j).id;
                         if self.is_exiting(jid) || !self.scene.contains(jid) { cur.skip_subtree(j); continue; }
                         if is_ctrl(j) { found = true; break; }
@@ -526,11 +539,11 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     found
                 }
             } else {
-                (i + 1..end).any(is_ctrl)
+                (dfs + 1..end).any(|jd| is_ctrl(state.dfs.slot(jd)))
             }
         };
         if !presentational && button_like && (!nested_press || control_role.is_some()) && rect[2] > 0.0 && rect[3] > 0.0 {
-            let desc = self.descendant_label_with_mask(i, end, state.modal_mask);
+            let desc = super::helpers::descendant_label_dfs(self, i, end, state.dfs, state.modal_mask);
             let (named, help_as_name) = self.mirror_name_with_help(i, (!desc.is_empty()).then_some(desc));
             let label = named.unwrap_or_default();
             let value = self.mirror_value(i).unwrap_or_default().to_owned();
@@ -547,13 +560,13 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     item.role = Some(role);
                     item.set = self.mirror_set_pos(i);
                 }
-                if !is_range { populate_control_text(self, i, end, state.modal_mask, control_role == Some("combobox"), &mut item, zoom); }
+                if !is_range { populate_control_text(self, i, dfs, end, state.dfs, state.modal_mask, control_role == Some("combobox"), &mut item, zoom); }
                 self.stamp_mirror_state(i, &mut item, true);
                 sink.emit(item, parent, item_dir, node_flow, item_lang, eff_lang);
                 self.push_web_custom_actions(i, rect, parent, item_dir, item_lang, |act| sink.push(act, node_flow, eff_lang));
                 state.last_flow_parent = None;
                 sink.note_flow_write();
-                return if nested_press { state.control_end = state.control_end.max(end); i + 1 } else { end };
+                return if nested_press { state.control_end = state.control_end.max(end); dfs + 1 } else { end };
             }
         }
         let is_live_text = live_role.is_some() || live.is_some();
@@ -598,7 +611,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                         merge_flow(prev, rect, runs);
                     }
                     sink.note_merged();
-                    return i + 1;
+                    return dfs + 1;
                 }
                 if positioned.is_none() && spec.cold.align_y != Align::Start && let Some(laid) = n.text_layout() {
                     let th = text_height(spec, laid.view(), self.env.scale) * zoom / self.env.scale;
@@ -618,7 +631,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     state.inline = Some(Inline { right: self.node_target(i)[2], ..prev });
                     sink.note_inline_write();
                     sink.note_merged();
-                    return i + 1;
+                    return dfs + 1;
                 }
                 let shaped_width = positioned.is_none()
                     .then(|| apply_shaped_text_metrics(self, i, spec, &mut text_rect, &mut runs, node_flow, flow_group.is_some(), zoom))
@@ -661,7 +674,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                 }});
                 sink.note_inline_write();
                 if inline_candidate { sink.note_inline_candidate(); }
-                return i + 1;
+                return dfs + 1;
             }
         } else if !in_control && n.role() == "heading" && let (Some(lbl), _) = self.mirror_name_with_help(i, None) {
             let mut item = A11yItem::new("heading", &n.path, rect);
@@ -678,7 +691,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
             sink.note_flow_write();
             state.inline = None;
             sink.note_inline_write();
-            return i + 1;
+            return dfs + 1;
         }
         // Plain unmirrored container (or zero-size leaf) carrying `El::test_id`: emit a
         // role-less `<div>` holding its mirrored children so `getByTestId` resolves it
@@ -692,6 +705,6 @@ impl WebA11yTreeHelpers for RuntimeCore {
             state.inline = None;
             sink.note_inline_write();
         }
-        i + 1
+        dfs + 1
     }
 }

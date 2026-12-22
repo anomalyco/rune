@@ -16,7 +16,6 @@ pub mod a11y {
     pub trait WebA11yCoreExt {
         #[cfg(feature = "json")]
         fn a11y_json(&self) -> String;
-        fn subtree_end(&self, root: usize) -> usize;
     }
 
     impl WebA11yCoreExt for RuntimeCore {
@@ -25,12 +24,6 @@ pub mod a11y {
         #[inline]
         fn a11y_json(&self) -> String {
             String::from("[]")
-        }
-
-        /// One-past-the-end index of `root`'s contiguous pre-order subtree.
-        #[inline]
-        fn subtree_end(&self, root: usize) -> usize {
-            self.tree.subtree_end(root) + 1
         }
     }
 }

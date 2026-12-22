@@ -141,9 +141,17 @@ impl WebExportSnapshotHelpers for RuntimeCore {
                 }
             }
         } else {
-            let mut i = 0usize;
-            while i < self.tree.live_len() {
-                i = if step(i) { i + 1 } else { self.subtree_end(i) };
+            let (cap, mut i) = (self.tree.slot_cap(), 0usize);
+            while i < cap {
+                if !self.tree.is_alive(i) {
+                    i += 1;
+                    continue;
+                }
+                i = if step(i) {
+                    i + 1
+                } else {
+                    super::super::a11y::helpers::core_skip_subtree_unsynced(self, i, cap)
+                };
             }
         }
         out

@@ -289,16 +289,28 @@ impl<'a> Relations<'a> {
                     }
                 }
             } else {
-                let end = view.tree_subtree_end(root);
+                let slot_cap = view.slot_cap();
+                let skip_unsynced = |from: usize| {
+                    let mut k = from.saturating_add(1);
+                    while k < slot_cap && (!view.is_alive(k) || view.contains_descendant(from, k)) {
+                        k += 1;
+                    }
+                    k
+                };
+                let end = skip_unsynced(root);
                 let mut j = root + 1;
-                while j <= end {
+                while j < end {
+                    if !view.is_alive(j) {
+                        j += 1;
+                        continue;
+                    }
                     if !node::in_tree_visible(view, j) {
-                        j = view.tree_subtree_end(j) + 1;
+                        j = skip_unsynced(j);
                         continue;
                     }
                     if node::role(view, j).is_some() {
                         push_if_valid(j);
-                        j = view.tree_subtree_end(j) + 1;
+                        j = skip_unsynced(j);
                         continue;
                     }
                     j += 1;
@@ -337,14 +349,17 @@ impl<'a> Relations<'a> {
         let mut scope = view.node(i).parent();
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
-            let end = index.ends[s] as usize;
-            if s + 1 < end {
-                index.prepare_selector(view, key);
-                if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| j != i) {
-                    return Some(j);
+            if let Some(sd) = index.dfs_of(s) {
+                let start = sd + 1;
+                let end = index.ends[s] as usize;
+                if start < end {
+                    index.prepare_selector(view, key);
+                    if let Some(j) = index.first_named_in(view, key, start, end, skip, |j| j != i) {
+                        return Some(j);
+                    }
                 }
+                skip = Some((start, end));
             }
-            skip = Some((s + 1, end));
             scope = view.node(s).parent();
         }
         None
@@ -368,11 +383,14 @@ impl<'a> Relations<'a> {
                 .map(NodeIx::get);
         }
         let mut index = self.get_index(view);
-        let end = index.ends[i] as usize;
-        if i + 1 < end {
-            index.prepare_selector(view, key);
-            if let Some(j) = index.first_named_in(view, key, i + 1, end, None, |_| true) {
-                return Some(j);
+        if let Some(id) = index.dfs_of(i) {
+            let start = id + 1;
+            let end = index.ends[i] as usize;
+            if start < end {
+                index.prepare_selector(view, key);
+                if let Some(j) = index.first_named_in(view, key, start, end, None, |_| true) {
+                    return Some(j);
+                }
             }
         }
         index.live_named(view, key)
@@ -405,16 +423,19 @@ impl<'a> Relations<'a> {
         let mut scope = Some(i);
         let mut skip: Option<(usize, usize)> = None;
         while let Some(s) = scope {
-            let end = index.ends[s] as usize;
-            if s + 1 < end {
-                index.prepare_selector(view, key);
-                if let Some(j) = index.first_named_in(view, key, s + 1, end, skip, |j| {
-                    j != i && self.in_tree(view, j)
-                }) {
-                    return Some(j);
+            if let Some(sd) = index.dfs_of(s) {
+                let start = sd + 1;
+                let end = index.ends[s] as usize;
+                if start < end {
+                    index.prepare_selector(view, key);
+                    if let Some(j) = index.first_named_in(view, key, start, end, skip, |j| {
+                        j != i && self.in_tree(view, j)
+                    }) {
+                        return Some(j);
+                    }
                 }
+                skip = Some((start, end));
             }
-            skip = Some((s + 1, end));
             scope = view.node(s).parent();
         }
         index

@@ -502,8 +502,9 @@ fn push_leaf_control_runs(
 /// Populates a `button` or `link` item's primary font, positioned visible text runs, and
 /// `label_only` flag. Allows `.a11y_hidden()` visual label leaves (such as a combobox trigger's
 /// displayed value) while skipping nested interactive controls and secure/redacted nodes.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn populate_control_text(
-    core: &RuntimeCore, root_idx: usize, end_idx: usize,
+    core: &RuntimeCore, root_idx: usize, dfs: usize, end_dfs: usize, map: crate::dirty::DfsMap<'_>,
     mask: Option<&crate::a11y::node::A11yModalMask>, is_combobox: bool, item: &mut A11yItem, zoom: f32,
 ) {
     let root_scale = zoom * core.paint.drawn_scale.get(root_idx).copied().unwrap_or(1.0).max(1e-4);
@@ -540,19 +541,27 @@ fn push_leaf_control_runs(
         true
     };
     if core.tree.topo_is_synced() {
-        if root_idx < end_idx && core.tree.get_node(root_idx).is_some() {
+        if dfs < end_dfs && core.tree.get_node(root_idx).is_some() {
             let rp = core.tree.is_present(root_idx);
             let mut cur = core.tree.walk_preorder_skip(root_idx);
             while let Some(j) = cur.next() {
-                if j >= end_idx { break; }
+                if map.dfs_of(j).is_none_or(|jd| jd >= end_dfs) { break; }
                 let skip = (rp && core.tree.is_exiting(j))
                     || (j != root_idx && { let id = core.tree.node(j).id; core.is_exiting(id) || !core.scene.contains(id) });
                 if skip || !visit(j) { cur.skip_subtree(j); }
             }
         }
     } else {
-        let mut j = root_idx;
-        while j < end_idx { j = if visit(j) { j + 1 } else { core.subtree_end(j).min(end_idx) }; }
+        let mut jd = dfs;
+        while jd < end_dfs {
+            let j = map.slot(jd);
+            if visit(j) {
+                jd += 1;
+            } else {
+                jd += 1;
+                while jd < end_dfs && core.tree.contains_descendant(j, map.slot(jd)) { jd += 1; }
+            }
+        }
     }
     if let Some((fs, font)) = primary {
         item.font_size = fs;

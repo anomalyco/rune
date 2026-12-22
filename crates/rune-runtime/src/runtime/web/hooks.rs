@@ -492,34 +492,6 @@ impl RuntimeCore {
         (get().a11y_json)(self)
     }
 
-    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
-    #[doc(hidden)]
-    pub fn subtree_end(&self, root: usize) -> usize {
-        #[cfg(any(
-            target_arch = "wasm32",
-            feature = "headless",
-            feature = "static-html-snapshot",
-            any(test, feature = "test-helpers")
-        ))]
-        {
-            // Exclusive end index retained for cross-crate `rune-runtime-a11y` callers.
-            let mut j = root + 1;
-            while j < self.tree.live_len() && self.tree.contains_descendant(root, j) {
-                j += 1;
-            }
-            j
-        }
-        #[cfg(not(any(
-            target_arch = "wasm32",
-            feature = "headless",
-            feature = "static-html-snapshot",
-            any(test, feature = "test-helpers")
-        )))]
-        {
-            self.tree.subtree_end(root) + 1
-        }
-    }
-
     #[cfg(any(
         target_arch = "wasm32",
         feature = "headless",

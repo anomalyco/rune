@@ -229,7 +229,7 @@ fn control_words(
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))
             || !view.scene_contains(n.id)
-            || crate::runtime::is_elided_inline_child(view.nodes(), view.geom(), i))
+            || crate::runtime::is_elided_inline_child_tree(view.tree(), view.geom(), i))
     {
         w.flags.set(WalkFlags::GONE);
     }
@@ -391,7 +391,7 @@ fn control_words(
     modal_mask: Option<&A11yModalMask>,
     rels: &Relations<'_>,
 ) -> Found {
-    let n_nodes = view.nodes().len();
+    let (n_nodes, slot_cap) = (view.live_len(), view.slot_cap());
     let mut slots = Vec::with_capacity(n_nodes / 2 + 2);
     let root_walk = Walk {
         clip_y: [0.0, view.viewport().1],
@@ -408,7 +408,7 @@ fn control_words(
         set_size: None,
     });
     let mut kids = Vec::with_capacity(n_nodes / 2 + 2);
-    let mut walk_buf = vec![root_walk; n_nodes];
+    let mut walk_buf = vec![root_walk; slot_cap];
     let mut scrollers = Vec::new();
     let mut sticky_nodes = Vec::new();
     let mut long_fields = Vec::new();

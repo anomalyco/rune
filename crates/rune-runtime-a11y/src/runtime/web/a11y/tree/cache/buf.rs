@@ -14,8 +14,10 @@ use super::stage::StageBuf;
 use crate::TextCase;
 use crate::a11y::Role;
 use crate::el::Flow;
+use crate::dirty::{A11yDirtyTracker, DfsMap};
 use crate::runtime::memo_reuse::A11yReusedSpan;
-use crate::runtime::{HashMap, HashSet, Node};
+use crate::runtime::types::SlotTopo;
+use crate::runtime::{HashMap, HashSet};
 use crate::text::Language;
 use crate::tok::TextStyle;
 
@@ -177,7 +179,7 @@ impl WebInh {
 
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct CachedInline {
-    /// `NONE` -> `None`, `OUTER_NODE` -> `tree.parent_of(i)`, else `Some(i + rel_parent)`.
+    /// `NONE` -> `None`, `OUTER_NODE` -> `tree.parent_of(slot)`, else `Some(dfs_to_slot[dfs + rel_parent])`.
     #[doc(hidden)] pub rel_parent: u32,
     #[doc(hidden)] pub rel_item: u32,
     #[doc(hidden)] pub right: f32,
@@ -192,17 +194,18 @@ impl WebInh {
 
 impl CachedInline {
     #[inline]
-    #[doc(hidden)] pub fn from_inline(nodes: &[Node], node: usize, end: usize, items_start: usize, inl: Inline) -> Self {
-        Self::from_inline_with_parent(nodes.get(node).and_then(Node::parent), node, end, items_start, inl)
-    }
-
-    #[inline]
-    pub(super) fn from_inline_with_parent(node_parent: Option<usize>, node: usize, end: usize, items_start: usize, inl: Inline) -> Self {
+    pub(super) fn from_inline_with_parent(
+        node_parent: Option<usize>, node_dfs: usize, end_dfs: usize, slot_to_dfs: &[u32], items_start: usize, inl: Inline,
+    ) -> Self {
         let rel_parent = match inl.parent {
             None => NONE,
             Some(p) if Some(p) == node_parent => OUTER_NODE,
-            Some(p) if p >= node && p < end => (p - node) as u32,
-            _ => NONE,
+            Some(p) => match slot_to_dfs.get(p).copied() {
+                Some(raw) if raw != NONE && (raw as usize) >= node_dfs && (raw as usize) < end_dfs => {
+                    (raw as usize - node_dfs) as u32
+                }
+                _ => NONE,
+            },
         };
         Self {
             rel_parent, rel_item: (inl.item - items_start) as u32,
@@ -305,6 +308,17 @@ impl CachedWebNode {
     #[doc(hidden)] pub inlines: HashMap<NodeId, CachedInline>,
     #[doc(hidden)] pub scroller_nodes: Vec<u32>,
     #[doc(hidden)] pub scroll_subtrees: Vec<u32>,
+    #[doc(hidden)] pub dfs_to_slot: Vec<u32>,
+    #[doc(hidden)] pub slot_to_dfs: Vec<u32>,
+    #[doc(hidden)] pub topo: Vec<SlotTopo>,
+    #[doc(hidden)] pub identity_dfs: bool,
+}
+
+impl CachedBuf {
+    #[inline(always)]
+    pub(crate) fn dfs_map(&self) -> DfsMap<'_> {
+        DfsMap::new(&self.dfs_to_slot, &self.slot_to_dfs, self.identity_dfs)
+    }
 }
 
 /// In-place persistent web mirror walk cache owned by [`super::super::super::A11yMirror`].
@@ -322,6 +336,10 @@ impl CachedWebNode {
     #[doc(hidden)] pub unchanged: bool,
     #[doc(hidden)] pub stage: StageBuf,
     #[doc(hidden)] pub node_spans: Vec<A11yReusedSpan>,
+    #[doc(hidden)] pub dirty: A11yDirtyTracker,
+    #[doc(hidden)] pub next_dfs_to_slot: Vec<u32>,
+    #[doc(hidden)] pub next_slot_to_dfs: Vec<u32>,
+    #[doc(hidden)] pub next_identity_dfs: bool,
     #[doc(hidden)] pub spatial_dirty: Vec<usize>,
     #[doc(hidden)] pub last_touch_seq: u64,
     #[doc(hidden)] pub prev_has_growth: bool,
@@ -389,10 +407,17 @@ impl MirrorTreeCache {
 
     #[doc(hidden)] pub fn release_oversized_scratch(&mut self) {
         let n_cap = self.cur.nodes.len().saturating_mul(2).max(OVERSIZED_FLOOR);
+        let s_cap = self.cur.slot_to_dfs.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         let i_cap = self.cur.items.len().saturating_mul(2).max(OVERSIZED_FLOOR);
         self.stage.trim(n_cap, i_cap);
         self.id_counts.trim(n_cap);
+        self.dirty.clear_and_cap(s_cap);
         clear_if_over(&mut self.node_spans, n_cap);
+        clear_if_over(&mut self.next_dfs_to_slot, n_cap);
+        clear_if_over(&mut self.next_slot_to_dfs, s_cap);
+        trim_keep(&mut self.cur.dfs_to_slot);
+        trim_keep(&mut self.cur.slot_to_dfs);
+        trim_keep(&mut self.cur.topo);
         clear_if_over(&mut self.spatial_dirty, n_cap);
         clear_if_over(&mut self.open_tmp, n_cap);
         clear_if_over(&mut self.open_stack, n_cap);
@@ -523,9 +548,11 @@ impl MirrorTreeCache {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn restore_inline(
     prev_flags: u32, prev_id: NodeId, inlines: &HashMap<NodeId, CachedInline>,
-    i: usize, node_parent: Option<usize>, new_is: usize, inline: &mut Option<Inline>, inline_gen: &mut u64,
+    i: usize, node_parent: Option<usize>, dfs_to_slot: &[u32], new_is: usize,
+    inline: &mut Option<Inline>, inline_gen: &mut u64,
 ) {
     if (prev_flags & F_END_INLINE_NONE) != 0 {
         *inline = None;
@@ -533,7 +560,7 @@ impl MirrorTreeCache {
     } else if (prev_flags & F_END_INLINE_SOME) != 0 && let Some(&ci) = inlines.get(&prev_id) {
         let parent = if ci.rel_parent == NONE { None }
             else if ci.rel_parent == OUTER_NODE { node_parent }
-            else { Some(i + ci.rel_parent as usize) };
+            else { dfs_to_slot.get(i + ci.rel_parent as usize).map(|&s| s as usize) };
         *inline = Some(Inline {
             parent, item: new_is + ci.rel_item as usize,
             right: ci.right, top: ci.top, bottom: ci.bottom,

@@ -169,30 +169,38 @@ pub(crate) fn core_for_each_preorder_all(core: &RuntimeCore, mut visit: impl FnM
             visit(i);
         }
     } else {
-        for i in 0..core.tree.live_len() {
+        for (i, _) in core.tree.walk_nodes() {
             visit(i);
         }
     }
 }
 
-/// Exclusive pre-order subtree end for `root`, using `SlotTopo::subtree_skip_next` when synced
-/// and falling back to an ancestor-bounded contiguous scan when exiting slots or stale topology
-/// intervene.
+/// Advances past `root` and its contiguous descendants (capped at `limit`) when `SlotTopo` is stale.
 #[inline]
 #[allow(dead_code)]
-pub(crate) fn core_preorder_subtree_end(core: &RuntimeCore, root: usize) -> usize {
-    if core.tree.topo_is_synced() && core.tree.is_present(root) {
-        match core.tree.subtree_skip_next(root) {
-            Some(next) if next > root && !core.tree.is_exiting(next) => return next,
-            None if core.tree.exiting_slots().is_empty() => return core.tree.live_len(),
-            _ => {}
-        }
-    }
-    let mut j = root + 1;
-    while j < core.tree.live_len() && core.tree.contains_descendant(root, j) {
+pub(crate) fn core_skip_subtree_unsynced(core: &RuntimeCore, root: usize, limit: usize) -> usize {
+    let mut j = root.saturating_add(1);
+    let cap = limit.min(core.tree.slot_cap());
+    while j < cap && (!core.tree.is_alive(j) || core.tree.contains_descendant(root, j)) {
         j += 1;
     }
     j
+}
+
+/// Next slot after skipping `root`'s subtree within `root..limit`, using
+/// `SlotTopo::subtree_skip_next` when synced and falling back to an ancestor-bounded scan when
+/// exiting slots or stale topology intervene.
+#[inline]
+#[allow(dead_code)]
+pub(crate) fn core_preorder_skip_next(core: &RuntimeCore, root: usize, limit: usize) -> usize {
+    if core.tree.topo_is_synced() && core.tree.is_present(root) {
+        match core.tree.subtree_skip_next(root) {
+            Some(next) if next > root && !core.tree.is_exiting(next) => return next.min(limit),
+            None if core.tree.exiting_slots().is_empty() => return limit.min(core.tree.slot_cap()),
+            _ => {}
+        }
+    }
+    core_skip_subtree_unsynced(core, root, limit)
 }
 
 /// Stackless pre-order walk across the primary root and any detached exiting root (when
@@ -219,16 +227,8 @@ pub(crate) fn core_walk_forest_skip(core: &RuntimeCore, mut visit: impl FnMut(us
 #[allow(dead_code)]
 #[doc(hidden)]
 pub trait WebA11yHelpersCoreExt {
-    fn subtree_end(&self, root: usize) -> usize;
     fn page_text_selects(&self) -> Vec<bool>;
     fn fill_page_text_selects(&self, out: &mut Vec<bool>);
-    fn descendant_label(&self, root: usize, end: usize) -> String;
-    fn descendant_label_with_mask(
-        &self,
-        root: usize,
-        end: usize,
-        mask: Option<&crate::a11y::node::A11yModalMask>,
-    ) -> String;
     fn descendant_label_subtree(
         &self,
         root: usize,
@@ -237,14 +237,6 @@ pub trait WebA11yHelpersCoreExt {
 }
 
 impl WebA11yHelpersCoreExt for RuntimeCore {
-    fn subtree_end(&self, root: usize) -> usize {
-        let mut j = root + 1;
-        while j < self.tree.live_len() && self.tree.contains_descendant(root, j) {
-            j += 1;
-        }
-        j
-    }
-
     /// In a page, which nodes' text the browser selects without `El::selectable`, as a web page's
     /// text selects: all of it but text inside something that takes the pointer (mirrored text
     /// takes the pointer from the canvas, so it would swallow that control's press) or inside
@@ -263,7 +255,7 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
         if self.host.page.is_none() {
             return;
         }
-        out.resize(self.tree.live_len(), false);
+        out.resize(self.tree.slot_cap(), false);
         core_for_each_preorder_all(self, |i| {
             let n = self.tree.node(i);
             let inherited = n.parent().is_none_or(|p| out[p]);
@@ -271,106 +263,130 @@ impl WebA11yHelpersCoreExt for RuntimeCore {
         });
     }
 
-    fn descendant_label(&self, root: usize, end: usize) -> String {
-        self.descendant_label_with_mask(root, end, None)
-    }
-
     fn descendant_label_subtree(
         &self,
         root: usize,
         mask: Option<&crate::a11y::node::A11yModalMask>,
     ) -> String {
-        let end = if self.tree.topo_is_synced() {
-            self.tree.live_len()
-        } else {
-            self.subtree_end(root)
-        };
-        self.descendant_label_with_mask(root, end, mask)
+        descendant_label_inner(self, root, None, mask)
     }
+}
 
-    fn descendant_label_with_mask(
-        &self,
-        root: usize,
-        end: usize,
-        mask: Option<&crate::a11y::node::A11yModalMask>,
-    ) -> String {
-        let mut out = String::new();
-        // Returns true to descend into children, false to skip subtree.
-        let visit = |j: usize, out: &mut String| -> bool {
-            let n = self.tree.node(j);
-            if n.is_secure() {
-                return false;
+/// Collects visible descendant label text for `root`, bounded by dense DFS end `end_dfs`.
+#[allow(dead_code)]
+pub(crate) fn descendant_label_dfs(
+    core: &RuntimeCore,
+    root: usize,
+    end_dfs: usize,
+    map: crate::dirty::DfsMap<'_>,
+    mask: Option<&crate::a11y::node::A11yModalMask>,
+) -> String {
+    descendant_label_inner(core, root, Some((map, end_dfs)), mask)
+}
+
+fn descendant_label_inner(
+    core: &RuntimeCore,
+    root: usize,
+    dfs_bound: Option<(crate::dirty::DfsMap<'_>, usize)>,
+    mask: Option<&crate::a11y::node::A11yModalMask>,
+) -> String {
+    let mut out = String::new();
+    let visit = |j: usize, out: &mut String| -> bool {
+        let n = core.tree.node(j);
+        if n.is_secure() {
+            return false;
+        }
+        let modal_ok = match mask {
+            Some(m) => !n.inert() && m.visible(j),
+            None => core.allowed(j),
+        };
+        if !modal_ok
+            || n.hidden()
+            || core.subtree_exiting(j)
+            || n.vis.opacity <= 0.01
+            || (j != root
+                && (n.a11y.hidden
+                    || n.handlers.on_press.is_some()
+                    || n.role() == "button"
+                    || roles::web_control_role(n.role()).is_some()))
+        {
+            return j == root;
+        }
+        if let Some(lbl) = n.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            if !out.is_empty() {
+                out.push(' ');
             }
-            let modal_ok = match mask {
-                Some(m) => !n.inert() && m.visible(j),
-                None => self.allowed(j),
-            };
-            if !modal_ok
-                || n.hidden()
-                || self.subtree_exiting(j)
-                || n.vis.opacity <= 0.01
-                || (j != root
-                    && (n.a11y.hidden
-                        || n.handlers.on_press.is_some()
-                        || n.role() == "button"
-                        || roles::web_control_role(n.role()).is_some()))
-            {
-                return j == root;
-            }
-            if let Some(lbl) = n.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(lbl);
+            return true;
+        }
+        if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
+            let s = clean_slice(spec, 0, spec.content_str().len());
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
                 if !out.is_empty() {
                     out.push(' ');
                 }
-                out.push_str(lbl);
-                return true;
+                out.push_str(trimmed);
             }
-            if let Some(spec) = n.text_spec().filter(|t| !t.redacted && n.input.is_none()) {
-                let s = clean_slice(spec, 0, spec.content_str().len());
-                let trimmed = s.trim();
-                if !trimmed.is_empty() {
-                    if !out.is_empty() {
-                        out.push(' ');
-                    }
-                    out.push_str(trimmed);
-                }
+        }
+        true
+    };
+    if core.tree.topo_is_synced() {
+        if core.tree.get_node(root).is_none()
+            || dfs_bound.is_some_and(|(m, end_dfs)| m.dfs_of(root).is_none_or(|d| d >= end_dfs))
+        {
+            return out;
+        }
+        let rp = core.tree.is_present(root);
+        let mut cur = core.tree.walk_preorder_skip(root);
+        while let Some(j) = cur.next() {
+            if rp && core.tree.is_exiting(j) {
+                cur.skip_subtree(j);
+                continue;
             }
-            true
-        };
-        if self.tree.topo_is_synced() {
-            if root >= end || self.tree.get_node(root).is_none() {
-                return out;
+            if let Some((m, end_dfs)) = dfs_bound
+                && m.dfs_of(j).is_none_or(|d| d >= end_dfs)
+            {
+                break;
             }
-            let rp = self.tree.is_present(root);
-            let mut cur = self.tree.walk_preorder_skip(root);
-            while let Some(j) = cur.next() {
-                if rp && self.tree.is_exiting(j) {
+            if j != root {
+                let id = core.tree.node(j).id;
+                if core.is_exiting(id) || !core.scene.contains(id) {
                     cur.skip_subtree(j);
                     continue;
                 }
-                if j >= end {
-                    break;
-                }
-                if j != root {
-                    let id = self.tree.node(j).id;
-                    if self.is_exiting(id) || !self.scene.contains(id) {
-                        cur.skip_subtree(j);
-                        continue;
-                    }
-                }
-                if !visit(j, &mut out) {
-                    cur.skip_subtree(j);
-                }
             }
-        } else {
-            let mut j = root;
-            while j < end {
-                j = if visit(j, &mut out) {
-                    j + 1
-                } else {
-                    self.subtree_end(j).min(end)
-                };
+            if !visit(j, &mut out) {
+                cur.skip_subtree(j);
             }
         }
-        out
+    } else if let Some((m, end_dfs)) = dfs_bound {
+        let mut jd = m.dfs_of(root).unwrap_or(end_dfs);
+        while jd < end_dfs {
+            let j = m.slot(jd);
+            if visit(j, &mut out) {
+                jd += 1;
+            } else {
+                jd += 1;
+                while jd < end_dfs && core.tree.contains_descendant(j, m.slot(jd)) {
+                    jd += 1;
+                }
+            }
+        }
+    } else {
+        let end = core_skip_subtree_unsynced(core, root, core.tree.slot_cap());
+        let mut j = root;
+        while j < end {
+            if !core.tree.is_alive(j) {
+                j += 1;
+                continue;
+            }
+            j = if visit(j, &mut out) {
+                j + 1
+            } else {
+                core_skip_subtree_unsynced(core, j, end)
+            };
+        }
     }
+    out
 }

@@ -17,6 +17,9 @@ pub mod a11y;
 #[cfg(not(any(feature = "a11y-tree", test)))]
 #[path = "a11y_stub.rs"]
 pub mod a11y;
+#[doc(hidden)]
+#[allow(dead_code)]
+pub mod dirty;
 pub mod runtime;
 
 #[doc(hidden)]
@@ -28,9 +31,8 @@ pub use a11y::{A11yAuditOptions, A11yAuditRule, A11yIssue, AccessibilityLink};
 /// inherent `impl` blocks on foreign types.
 #[doc(hidden)]
 pub mod a11y_ext {
-    use rune_runtime::runtime::memo_reuse::A11yReusedSpan;
     use rune_runtime::runtime::semantic::{A11yTreeSlot, SemanticHost, SemanticView};
-    use rune_runtime::runtime::{HostState, Node};
+    use rune_runtime::runtime::HostState;
 
     use crate::a11y::tree::A11yTree;
 
@@ -74,11 +76,6 @@ pub mod a11y_ext {
         fn a11y_mut(&mut self) -> Option<&mut A11yTree>;
         #[doc(hidden)]
         fn a11y_or_insert(&mut self) -> &mut A11yTree;
-        #[doc(hidden)]
-        fn with_stamp_slices<R>(
-            &mut self,
-            f: impl FnOnce(&[Node], &[[f32; 4]], &[f32], &[A11yReusedSpan], &mut A11yTree) -> R,
-        ) -> Option<R>;
     }
 
     impl SemanticHostA11yExt for SemanticHost<'_> {
@@ -100,23 +97,6 @@ pub mod a11y_ext {
                 .as_any_mut()
                 .downcast_mut::<A11yTree>()
                 .expect("HostState::a11y slot must hold A11yTree")
-        }
-
-        #[inline(always)]
-        fn with_stamp_slices<R>(
-            &mut self,
-            f: impl FnOnce(&[Node], &[[f32; 4]], &[f32], &[A11yReusedSpan], &mut A11yTree) -> R,
-        ) -> Option<R> {
-            self.with_stamp_slot_slices(
-                |nodes, drawn, drawn_scale, a11y_reused, nodes_gen, slot| {
-                    let tree = slot
-                        .as_any_mut()
-                        .downcast_mut::<A11yTree>()
-                        .expect("HostState::a11y slot must hold A11yTree");
-                    let reused = a11y_reused.spans_for(tree.prev_walk_nodes_gen(), nodes_gen);
-                    f(nodes, drawn, drawn_scale, reused, tree)
-                },
-            )
         }
     }
 

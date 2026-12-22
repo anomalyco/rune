@@ -130,7 +130,7 @@ fn walk_unpruned(
     mut on_pruned: impl FnMut(NodeId), mut on_live: impl FnMut(usize, &Node, &str),
     inline_flag: Option<&mut bool>,
 ) {
-    let (n_nodes, mut need_iw, mut found_iw) = (core.tree.live_len(), inline_flag.as_deref() == Some(&false), false);
+    let (slot_cap, mut need_iw, mut found_iw) = (core.tree.slot_cap(), inline_flag.as_deref() == Some(&false), false);
     let mut visit = |k: usize, anc_checked: bool| -> bool {
         let n = core.tree.node(k);
         if core.node_prunes_a11y_subtree(k, n) {
@@ -145,11 +145,13 @@ fn walk_unpruned(
         }
         true
     };
-    if from == 0 && to == n_nodes && core.tree.topo_is_synced() {
+    if from == 0 && to == slot_cap && core.tree.topo_is_synced() {
         super::super::helpers::core_walk_forest_skip(core, |k| visit(k, false));
     } else {
         let mut k = from;
-        while k < to { k = if !visit(k, check_anc) && is_preorder { super::super::helpers::core_preorder_subtree_end(core, k) } else { k + 1 }; }
+        while k < to {
+            k = if !core.tree.is_alive(k) || visit(k, check_anc) || !is_preorder { k + 1 } else { super::super::helpers::core_preorder_skip_next(core, k, to) };
+        }
     }
     if found_iw && let Some(flag) = inline_flag { *flag = true; }
 }
@@ -173,9 +175,9 @@ fn walk_unpruned(
 impl IdKeyCounts {
     #[doc(hidden)] pub fn from_core(core: &RuntimeCore) -> Self {
         let mut out = Self::default();
-        let n = core.tree.live_len();
-        let pre = core.commit.memo.present_len == n && core.scene.exiting().is_empty();
-        walk_unpruned(core, 0, n, pre, !pre, |_| {}, |_, node, ks| insert_key_slot(&mut out.by_key, ks, node.id), None);
+        let (n, slot_cap) = (core.tree.live_len(), core.tree.slot_cap());
+        let pre = core.tree.present_count() == n && core.scene.exiting().is_empty();
+        walk_unpruned(core, 0, slot_cap, pre, !pre, |_| {}, |_, node, ks| insert_key_slot(&mut out.by_key, ks, node.id), None);
         out
     }
 
@@ -246,12 +248,12 @@ impl IdKeyCounts {
             HashMap::default()
         };
         self.by_node.clear(); self.pruned.clear(); self.touched.clear(); self.has_inline_widgets = false;
-        let n_nodes = core.tree.live_len();
-        let pre = core.commit.memo.present_len == n_nodes && core.scene.exiting().is_empty();
+        let (n_nodes, slot_cap) = (core.tree.live_len(), core.tree.slot_cap());
+        let pre = core.tree.present_count() == n_nodes && core.scene.exiting().is_empty();
         let (by_key, by_node, pruned, suffix_dirty, has_iw) =
             (&mut self.by_key, &mut self.by_node, &mut self.pruned, &mut self.suffix_dirty, &mut self.has_inline_widgets);
         walk_unpruned(
-            core, 0, n_nodes, pre, !pre,
+            core, 0, slot_cap, pre, !pre,
             |id| { pruned.insert(id); },
             |k, n, ks| {
                 insert_key_slot(by_key, ks, n.id);
@@ -265,16 +267,16 @@ impl IdKeyCounts {
                 let ks: &str = rc_key;
                 let was = old_by_key.get(ks).is_some_and(KeySlot::collides);
                 if slot.collides() != was {
-                    slot.for_each(|id| push_node_dirty(core, id, n_nodes, spatial_dirty));
+                    slot.for_each(|id| push_node_dirty(core, id, slot_cap, spatial_dirty));
                 }
                 if !old_by_key.contains_key(ks) {
-                    dirty_disambiguated_target(ks, &self.by_key, core, n_nodes, spatial_dirty, &mut self.suffix_dirty);
+                    dirty_disambiguated_target(ks, &self.by_key, core, slot_cap, spatial_dirty, &mut self.suffix_dirty);
                 }
             }
             for rc_key in old_by_key.keys() {
                 let ks: &str = rc_key;
                 if !self.by_key.contains_key(ks) {
-                    dirty_disambiguated_target(ks, &self.by_key, core, n_nodes, spatial_dirty, &mut self.suffix_dirty);
+                    dirty_disambiguated_target(ks, &self.by_key, core, slot_cap, spatial_dirty, &mut self.suffix_dirty);
                 }
             }
         }
@@ -290,7 +292,7 @@ impl IdKeyCounts {
         node_spans: &[A11yReusedSpan],
         spatial_dirty: &mut Vec<usize>,
     ) -> bool {
-        let n_nodes = core.tree.live_len();
+        let slot_cap = core.tree.slot_cap();
         self.old_spans.clear();
         let (mut new_cursor, mut kept) = (0usize, 0usize);
         for sp in node_spans {
@@ -298,7 +300,7 @@ impl IdKeyCounts {
             let (ns, os, len) = (sp.new_start as usize, sp.old_start as usize, sp.len as usize);
             let Some(ne) = ns.checked_add(len) else { return false; };
             let Some(oe) = os.checked_add(len) else { return false; };
-            if ns < new_cursor || ne > n_nodes || oe > prev_len { return false; }
+            if ns < new_cursor || ne > slot_cap || oe > prev_len { return false; }
             new_cursor = ne;
             kept += len;
             self.old_spans.push((os, oe));
@@ -327,12 +329,10 @@ impl IdKeyCounts {
             let (ns, len) = (sp.new_start as usize, sp.len as usize);
             let mut ni = cur;
             while ni < ns {
-                if core.node_prunes_a11y_subtree(ni, core.tree.node(ni)) {
+                if core.tree.get_node(ni).is_some_and(|n| core.node_prunes_a11y_subtree(ni, n)) {
                     if core.tree.contains_descendant(ni, ns) { return false; }
-                    ni = super::super::helpers::core_preorder_subtree_end(core, ni);
-                } else {
-                    ni += 1;
-                }
+                    ni = super::super::helpers::core_preorder_skip_next(core, ni, ns);
+                } else { ni += 1; }
             }
             cur = ns + len;
         }
@@ -351,7 +351,7 @@ impl IdKeyCounts {
             self.insert_new_gap_range(core, cur, ns);
             cur = ns + len;
         }
-        self.insert_new_gap_range(core, cur, n_nodes);
+        self.insert_new_gap_range(core, cur, slot_cap);
         for (key, prev) in self.touched.drain() {
             let Some(ks) = key.as_deref() else { continue; };
             let was_present = (prev & 1) != 0;
@@ -359,10 +359,10 @@ impl IdKeyCounts {
             let slot = self.by_key.get(ks);
             let now_present = slot.is_some();
             if let Some(slot) = slot && slot.collides() != was_colliding {
-                slot.for_each(|id| push_node_dirty(core, id, n_nodes, spatial_dirty));
+                slot.for_each(|id| push_node_dirty(core, id, slot_cap, spatial_dirty));
             }
             if now_present != was_present {
-                dirty_disambiguated_target(ks, &self.by_key, core, n_nodes, spatial_dirty, &mut self.suffix_dirty);
+                dirty_disambiguated_target(ks, &self.by_key, core, slot_cap, spatial_dirty, &mut self.suffix_dirty);
             }
         }
         true
@@ -646,9 +646,9 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
 
     #[inline]
     fn has_pruned_a11y_ancestor(&self, n: &Node) -> bool {
-        let mut cur = n.parent();
-        for _ in 0..self.tree.live_len() {
-            let Some(p) = cur else { return false; };
+        let (limit, mut cur, mut steps) = (self.tree.live_len(), n.parent(), 0usize);
+        while let Some(p) = cur && steps < limit {
+            steps += 1;
             let Some(pn) = self.tree.get_node(p) else { return false; };
             if self.node_prunes_a11y_own(p, pn) || self.is_exiting(pn.id) { return true; }
             cur = pn.parent();

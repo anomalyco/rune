@@ -1,5 +1,5 @@
-//! Span-assisted `old[i]` matching and clean-subtree interior skipping for Step 1 & Step 2 of
-//! [`super::incremental::walk_cached`].
+//! Dirty-tracker-assisted `old[i]` matching and clean-subtree interior skipping for Step 1 &
+//! Step 2 of [`super::incremental::walk_cached`].
 
 use rune_motion::NodeId;
 
@@ -8,49 +8,55 @@ use super::{
     F_EMITTED, F_HAD_TAIL_CHILD, F_SUB_CARET, F_SUB_INNER_TF, F_SUB_MASK, F_SUB_REL,
     F_SUB_SCROLLER, F_SUB_STICKY_OR_CLIP, F_SUB_VIRTUAL, F_SUB_WATCH_OR_DYN, WalkCache,
 };
-use crate::runtime::memo_reuse::A11yReusedSpan;
+use crate::dirty::{A11yDirtyTracker, DfsMap, UNMAPPED};
+use crate::runtime::HashMap;
 use crate::runtime::semantic::SemanticView;
-use crate::runtime::{HashMap, Node};
 
-/// Maximum number of `prev.nodes` indices outside `A11yReusedSpan`s scanned linearly before
-/// lazily materializing `WalkCache::by_id`.
-const UNCLAIMED_SCAN_LIMIT: usize = 64;
+/// Maximum number of previous slots outside clean mappings scanned linearly before lazily
+/// materializing `WalkCache::by_id`.
+pub(super) const UNCLAIMED_SCAN_LIMIT: usize = 64;
 
 /// Summary flags that unconditionally prevent skipping a subtree's Step 1 interior scan.
 const SKIP_BLOCK_FLAGS: u16 =
     F_HAD_TAIL_CHILD | F_SUB_WATCH_OR_DYN | F_SUB_SCROLLER | F_SUB_STICKY_OR_CLIP;
 
-/// Pre-marks `tail_anc` for every exiting node and every non-preorder tail node (`present_len..`)
-/// along with their ancestor chains so Step 1 knows before entering any subtree whether it owns
-/// exiting or tail descendants.
+/// Pre-marks `tail_anc` (indexed by dense DFS position) for every exiting node and every
+/// non-present tail node along with their ancestor chains so Step 1 knows before entering any
+/// subtree whether it owns exiting or tail descendants.
 #[doc(hidden)] pub fn premark_tail_anc(
     view: SemanticView<'_>,
-    _nodes: &[Node],
+    slot_to_dfs: &[u32],
     has_exiting: bool,
     tail_anc: &mut [bool],
 ) {
-    let mark = |mut idx: usize, tail_anc: &mut [bool]| {
-        while !tail_anc[idx] {
-            tail_anc[idx] = true;
-            let Some(p) = view.node(idx).parent() else {
+    let mark = |mut slot: usize, tail_anc: &mut [bool]| {
+        while let Some(&raw) = slot_to_dfs.get(slot).filter(|&&d| d != UNMAPPED) {
+            let d = raw as usize;
+            if tail_anc[d] {
+                break;
+            }
+            tail_anc[d] = true;
+            let Some(p) = view.node(slot).parent() else {
                 break;
             };
-            idx = p;
+            slot = p;
         }
     };
     if view.topo_is_synced() {
         for j in view.exiting_slots() {
             mark(j, tail_anc);
         }
-    } else if !view.is_preorder() {
-        for j in view.present_len()..view.nodes().len() {
-            mark(j, tail_anc);
+    } else if view.present_count() < view.live_len() {
+        for (j, _) in view.walk_nodes() {
+            if !view.is_present(j) {
+                mark(j, tail_anc);
+            }
         }
     }
     if has_exiting {
         for &id in view.exiting_ids() {
             if let Some(j) = view.index_of_id(id)
-                && j < tail_anc.len()
+                && j < slot_to_dfs.len()
             {
                 mark(j, tail_anc);
             }
@@ -58,85 +64,27 @@ const SKIP_BLOCK_FLAGS: u16 =
     }
 }
 
-/// Returns whether `spans` are strictly ordered and disjoint in `old_start` with at most
-/// [`UNCLAIMED_SCAN_LIMIT`] indices of `prev_len` left uncovered, enabling zero-allocation gap
-/// scanning instead of building `WalkCache::by_id`.
-#[inline]
-#[doc(hidden)] pub fn can_scan_unclaimed_gaps(spans: &[A11yReusedSpan], prev_len: usize) -> bool {
-    if spans.is_empty() {
-        return false;
-    }
-    let mut covered = 0usize;
-    let mut prev_end = 0u32;
-    for s in spans {
-        if s.old_start < prev_end {
-            return false;
-        }
-        let Some(end) = s.old_start.checked_add(s.len) else {
-            return false;
-        };
-        if end as usize > prev_len {
-            return false;
-        }
-        prev_end = end;
-        covered += s.len as usize;
-    }
-    prev_len.saturating_sub(covered) <= UNCLAIMED_SCAN_LIMIT
-}
-
-#[inline]
-fn find_in_unclaimed_gaps(
-    prev_nodes: &[CachedNode],
-    spans: &[A11yReusedSpan],
-    target: NodeId,
-) -> Option<usize> {
-    let mut pos = 0usize;
-    for s in spans {
-        let os = s.old_start as usize;
-        for (off, r) in prev_nodes[pos..os].iter().enumerate() {
-            if r.id == target {
-                return Some(pos + off);
-            }
-        }
-        pos = os + s.len as usize;
-    }
-    for (off, r) in prev_nodes[pos..].iter().enumerate() {
-        if r.id == target {
-            return Some(pos + off);
-        }
-    }
-    None
-}
-
-/// Matches current node `i` (`id`) to its index in `prev_nodes`, checking active
-/// [`A11yReusedSpan`]s, the monotonic `cursor`, and (when few old slots sit outside reused spans)
-/// unclaimed old gaps before lazily building `by_id`.
+/// Matches current slot `cur_slot` (`id`) to its dense DFS index in `prev_nodes`, checking
+/// `dirty`, the monotonic `cursor`, and (when few old slots sit outside clean mappings) unclaimed
+/// old gaps before lazily building `by_id`.
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub fn match_old_index(
     prev_nodes: &[CachedNode],
-    reused_spans: &[A11yReusedSpan],
+    prev_map: DfsMap<'_>,
+    dirty: &A11yDirtyTracker,
     unclaimed_small: bool,
-    span_cursor: &mut usize,
     cursor: &mut usize,
     by_id: &mut HashMap<NodeId, u32>,
-    i: usize,
+    cur_slot: usize,
     id: NodeId,
 ) -> Option<usize> {
-    while *span_cursor < reused_spans.len()
-        && (reused_spans[*span_cursor].new_start + reused_spans[*span_cursor].len) as usize <= i
+    if let Some(old_slot) = dirty.prev_slot(cur_slot)
+        && let Some(o) = prev_map.dfs_of(old_slot)
+        && prev_nodes.get(o).is_some_and(|r| r.id == id)
     {
-        *span_cursor += 1;
-    }
-    if *span_cursor < reused_spans.len() {
-        let sp = reused_spans[*span_cursor];
-        if i >= sp.new_start as usize {
-            let o = sp.old_start as usize + (i - sp.new_start as usize);
-            if prev_nodes.get(o).is_some_and(|r| r.id == id) {
-                *cursor = o + 1;
-                return Some(o);
-            }
-        }
+        *cursor = o + 1;
+        return Some(o);
     }
     if prev_nodes.get(*cursor).is_some_and(|r| r.id == id) {
         let o = *cursor;
@@ -144,7 +92,10 @@ fn find_in_unclaimed_gaps(
         return Some(o);
     }
     if unclaimed_small {
-        let found = find_in_unclaimed_gaps(prev_nodes, reused_spans, id);
+        let found = dirty.find_unclaimed_old(prev_map.slot_cap(), |old_slot| {
+            let o = prev_map.dfs_of(old_slot)?;
+            (prev_nodes.get(o)?.id == id).then_some(o)
+        });
         if let Some(o) = found {
             *cursor = o + 1;
         }
@@ -166,7 +117,7 @@ fn find_in_unclaimed_gaps(
 }
 
 #[doc(hidden)] pub struct SkipCtx {
-    #[doc(hidden)] pub present_len: usize,
+    #[doc(hidden)] pub present_count: usize,
     #[doc(hidden)] pub same_topology: bool,
     #[doc(hidden)] pub modal_clean: bool,
     #[doc(hidden)] pub relations_dirty: bool,
@@ -177,11 +128,6 @@ fn find_in_unclaimed_gaps(
     #[doc(hidden)] pub drawn_scale_empty: bool,
 }
 
-/// Attempts to skip Step 1 (and later Step 2) over the interior `(i + 1)..(i + len)` of a clean
-/// reused subtree rooted at `i` (matched to `o` inside `span`). Returns `Some(len)` on success
-/// after bulk-filling `cache`'s Step 1 arrays and pushing `(i, i + len)` onto
-/// `cache.skipped_ranges_scratch`.
-#[allow(clippy::too_many_arguments)]
 #[inline]
 fn next_present_after_subtree(view: SemanticView<'_>, mut cur: usize) -> Option<usize> {
     loop {
@@ -196,20 +142,23 @@ fn next_present_after_subtree(view: SemanticView<'_>, mut cur: usize) -> Option<
     }
 }
 
+/// Attempts to skip Step 1 (and later Step 2) over the interior `(i + 1)..(i + len)` (in dense
+/// DFS order) of a clean reused subtree rooted at DFS `i` (matched to old DFS `o`). Returns
+/// `Some(len)` on success after bulk-filling `cache`'s Step 1 arrays and pushing `(i, i + len)`
+/// onto `cache.skipped_ranges_scratch`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
 #[doc(hidden)] pub fn try_skip_interior(
     view: SemanticView<'_>,
-    _nodes: &[Node],
     cache: &mut WalkCache,
     ctx: &SkipCtx,
-    reused_spans: &[A11yReusedSpan],
-    span_cursor: usize,
     i: usize,
     o: usize,
     child_s1: u8,
     child_shift: [f64; 2],
     has_non_contiguous: bool,
 ) -> Option<usize> {
-    if reused_spans.is_empty()
+    if !cache.dirty.is_valid()
         || !ctx.modal_clean
         || !ctx.gens_clean
         || !ctx.drawn_scale_empty
@@ -218,40 +167,53 @@ fn next_present_after_subtree(view: SemanticView<'_>, mut cur: usize) -> Option<
     {
         return None;
     }
+    let cur_map = cache.next.dfs_map();
+    let prev_map = cache.prev.dfs_map();
+    let slot = cur_map.slot(i);
     let r = cache.prev.nodes[o];
     let len = (r.end as usize).saturating_sub(o);
-    if len <= 1 || i + len > ctx.present_len {
+    let present_limit = ctx.present_count.min(cur_map.len());
+    if len <= 1 || i + len > present_limit {
         return None;
     }
-    let boundary_ok = if view.topo_is_synced() && view.is_present(i) {
-        next_present_after_subtree(view, i).unwrap_or(ctx.present_len) == i + len
+    let boundary_slot = (i + len < present_limit).then(|| cur_map.slot(i + len));
+    let boundary_ok = if view.topo_is_synced() && view.is_present(slot) {
+        next_present_after_subtree(view, slot) == boundary_slot
     } else {
-        i + len >= ctx.present_len || !view.contains_descendant(i, i + len)
+        boundary_slot.is_none_or(|bs| !view.contains_descendant(slot, bs))
     };
     if !boundary_ok {
         return None;
     }
     if (cache.node_flags[i] & (super::F_SUBTREE_GONE | super::F_VIRTUAL_LIST))
         != (r.flags & (super::F_SUBTREE_GONE | super::F_VIRTUAL_LIST))
-        || (!cache.walk_clean[i] && view.node(i).elided.is_some())
+        || (!cache.walk_clean[i] && view.node(slot).elided.is_some())
     {
         return None;
     }
-    // Verify that the interior `(i + 1)..(i + len)` lies inside a `box_clean` reused span
-    // mapped contiguously to `(o + 1)..(o + len)` (even when root `i` itself shifted).
-    let mut k = span_cursor;
-    while k < reused_spans.len()
-        && (reused_spans[k].new_start + reused_spans[k].len) as usize <= i + 1
-    {
-        k += 1;
-    }
-    let sp = *reused_spans.get(k)?;
-    if !sp.box_clean
-        || (sp.new_start as usize) > i + 1
-        || ((sp.new_start + sp.len) as usize) < i + len
-        || sp.old_start as usize + ((i + 1) - sp.new_start as usize) != o + 1
-    {
-        return None;
+    // Verify that the interior `(i + 1)..(i + len)` is `box_clean` and maps contiguously to
+    // `(o + 1)..(o + len)` (even when root `i` itself shifted).
+    if cur_map.identity && prev_map.identity {
+        if !cache.dirty.range_maps_contiguously(i + 1, o + 1, len - 1, true, false) {
+            return None;
+        }
+    } else {
+        for k in 1..len {
+            let ns = cur_map.slot(i + k);
+            let os = prev_map.slot(o + k);
+            if !cache.dirty.is_box_clean(ns) || cache.dirty.prev_slot(ns) != Some(os) {
+                return None;
+            }
+            let n = view.node(ns);
+            let pr = &cache.prev.nodes[o + k];
+            if n.id != pr.id || n.epoch() != pr.epoch {
+                return None;
+            }
+            let pd = cur_map.parent_dfs(n.parent())?;
+            if pd < i || (i + k - pd) as u32 != pr.up {
+                return None;
+            }
+        }
     }
     if child_s1 != r.child_s1
         || (r.flags & SKIP_BLOCK_FLAGS) != 0
@@ -268,38 +230,40 @@ fn next_present_after_subtree(view: SemanticView<'_>, mut cur: usize) -> Option<
         return None;
     }
     let prev_nodes = &cache.prev.nodes;
-    if ctx.drawn_gen_same && same_shift && o == i {
+    let same_slot_span = (i == o && cur_map.identity && prev_map.identity)
+        || (cur_map.dfs_to_slot[i..i + len] == prev_map.dfs_to_slot[o..o + len]);
+    if ctx.drawn_gen_same && same_shift && same_slot_span {
         if ctx.same_topology {
             for k in 1..len {
-                if view.node(i + k).epoch() != prev_nodes[o + k].epoch {
+                if view.node(cur_map.slot(i + k)).epoch() != prev_nodes[o + k].epoch {
                     return None;
                 }
             }
         } else {
             debug_assert!(
-                (1..len).all(|k| view.node(i + k).epoch() == prev_nodes[o + k].epoch),
+                (1..len).all(|k| view.node(cur_map.slot(i + k)).epoch() == prev_nodes[o + k].epoch),
                 "box_clean reused span interior epoch diverged"
             );
         }
     } else {
         let drawn = view.drawn();
         let prev_drawn = &cache.prev_drawn;
-        if prev_drawn.len() != prev_nodes.len() || drawn.len() < i + len {
+        if prev_drawn.len() != prev_map.slot_cap() || drawn.len() != cur_map.slot_cap() {
             return None;
         }
         if same_shift {
             for k in 1..len {
-                let nj = i + k;
-                let oj = o + k;
-                let pr = &prev_nodes[oj];
-                if view.node(nj).epoch() != pr.epoch {
+                let ns = cur_map.slot(i + k);
+                let os = prev_map.slot(o + k);
+                let pr = &prev_nodes[o + k];
+                if view.node(ns).epoch() != pr.epoch {
                     return None;
                 }
                 if (pr.flags & super::F_SUBTREE_GONE) != 0 {
                     continue;
                 }
-                let dn = view.drawn_at(nj);
-                let dp = prev_drawn[oj];
+                let dn = view.drawn_at(ns);
+                let dp = prev_drawn[os];
                 if dn[0].to_bits() != dp[0].to_bits()
                     || dn[1].to_bits() != dp[1].to_bits()
                     || dn[2].to_bits() != dp[2].to_bits()
@@ -310,17 +274,17 @@ fn next_present_after_subtree(view: SemanticView<'_>, mut cur: usize) -> Option<
             }
         } else {
             for k in 1..len {
-                let nj = i + k;
-                let oj = o + k;
-                let pr = &prev_nodes[oj];
-                if view.node(nj).epoch() != pr.epoch {
+                let ns = cur_map.slot(i + k);
+                let os = prev_map.slot(o + k);
+                let pr = &prev_nodes[o + k];
+                if view.node(ns).epoch() != pr.epoch {
                     return None;
                 }
                 if (pr.flags & super::F_SUBTREE_GONE) != 0 {
                     continue;
                 }
-                let dn = view.drawn_at(nj);
-                let dp = prev_drawn[oj];
+                let dn = view.drawn_at(ns);
+                let dp = prev_drawn[os];
                 if dn[2].to_bits() != dp[2].to_bits()
                     || dn[3].to_bits() != dp[3].to_bits()
                     || (f64::from(dn[0]) + child_shift[0]).to_bits()

@@ -636,12 +636,13 @@ impl WebA11yFocusHelpers for RuntimeCore {
                 }
             }
         } else {
-            let end = self.subtree_end(scope_root);
+            let end = super::helpers::core_skip_subtree_unsynced(self, scope_root, self.tree.slot_cap());
             let mut j = scope_root + 1;
             while j < end {
+                if !self.tree.is_alive(j) { j += 1; continue; }
                 match visit(j) {
                     std::ops::ControlFlow::Continue(true) => j += 1,
-                    std::ops::ControlFlow::Continue(false) => j = self.subtree_end(j).min(end),
+                    std::ops::ControlFlow::Continue(false) => j = super::helpers::core_skip_subtree_unsynced(self, j, end),
                     std::ops::ControlFlow::Break(()) => break,
                 }
             }

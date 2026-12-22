@@ -27,8 +27,43 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
+    #[doc(hidden)] pub fn tree(self) -> &'a crate::runtime::types::TreeState {
+        &self.core.tree
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn live_len(self) -> usize {
+        self.core.tree.live_len()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_empty(self) -> bool {
+        self.core.tree.is_empty()
+    }
+
+    #[inline(always)]
     #[doc(hidden)] pub fn slot_cap(self) -> usize {
         self.core.tree.slot_cap()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn present_count(self) -> usize {
+        self.core.tree.present_count()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn exiting_count(self) -> usize {
+        self.core.tree.exiting_count()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn is_alive(self, i: usize) -> bool {
+        self.core.tree.is_alive(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn storage_ptr(self) -> usize {
+        self.core.tree.storage_ptr()
     }
 
     #[inline(always)]
@@ -98,6 +133,46 @@ impl<'a> SemanticView<'a> {
         root: usize,
     ) -> crate::runtime::types::PreorderCursor<'a> {
         self.core.tree.walk_preorder_skip(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn first_child(self, i: usize) -> Option<usize> {
+        self.core.tree.first_child(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn last_child(self, i: usize) -> Option<usize> {
+        self.core.tree.last_child(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn parent_of(self, i: usize) -> Option<usize> {
+        self.core.tree.parent_of(i)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn subtree_skip_next(self, root: usize) -> Option<usize> {
+        self.core.tree.subtree_skip_next(root)
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn topo(self) -> &'a [crate::runtime::types::SlotTopo] {
+        self.core.tree.topo()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_nodes(self) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+        self.core.tree.walk_nodes()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn walk_nodes_rev(self) -> impl Iterator<Item = (usize, &'a Node)> + 'a {
+        self.core.tree.walk_nodes_rev()
+    }
+
+    #[inline(always)]
+    #[doc(hidden)] pub fn iter_slot_nodes(self) -> crate::runtime::types::SlotNodesIter<'a> {
+        self.core.tree.iter_slot_nodes()
     }
 
     #[inline(always)]
@@ -261,11 +336,6 @@ impl<'a> SemanticView<'a> {
     }
 
     #[inline(always)]
-    #[doc(hidden)] pub fn present_len(self) -> usize {
-        self.core.tree.present_count()
-    }
-
-    #[inline(always)]
     #[doc(hidden)] pub fn is_preorder(self) -> bool {
         self.core.tree.present_count() == self.core.tree.live_len()
     }
@@ -304,16 +374,6 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn is_descendant(self, i: usize, ancestor: usize) -> bool {
         self.core.tree.is_descendant(i, ancestor)
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn tree_subtree_end(self, root: usize) -> usize {
-        self.core.tree.subtree_end(root)
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn subtree_end(self, root: usize) -> usize {
-        self.core.subtree_end(root)
     }
 
     #[inline(always)]

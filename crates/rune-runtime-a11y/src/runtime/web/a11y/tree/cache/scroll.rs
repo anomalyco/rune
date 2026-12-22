@@ -75,14 +75,17 @@ impl MirrorSink for SubSink<'_> {
 }
 
 fn collect_ancestor_scrollers(
-    core: &RuntimeCore, cached_nodes: &[CachedWebNode], idx: usize, out: &mut Vec<(usize, [f64; 2])>,
+    core: &RuntimeCore, cached_nodes: &[CachedWebNode], slot_to_dfs: &[u32], idx: usize, out: &mut Vec<(usize, [f64; 2])>,
 ) {
     out.clear();
     let mut cur = core.tree.node(idx).parent();
     while let Some(a) = cur {
-        let ok = cached_nodes[a].own_kind;
-        if ok == OWN_SCROLL_X || ok == OWN_APP_SCROLL {
-            out.push((cached_nodes[a].end as usize, core.node_scroll_shift(a, ok == OWN_SCROLL_X)));
+        if let Some(&raw) = slot_to_dfs.get(a).filter(|&&d| d != NONE) {
+            let ad = raw as usize;
+            let ok = cached_nodes[ad].own_kind;
+            if ok == OWN_SCROLL_X || ok == OWN_APP_SCROLL {
+                out.push((cached_nodes[ad].end as usize, core.node_scroll_shift(a, ok == OWN_SCROLL_X)));
+            }
         }
         cur = core.tree.node(a).parent();
     }
@@ -104,30 +107,36 @@ fn collect_ancestor_scrollers(
     root_pose: MirrorPose,
     #[cfg(any(test, feature = "test-helpers"))] stats: &mut MirrorWalkStats,
 ) -> bool {
-    let n_nodes = core.tree.live_len();
+    let slot_cap = core.tree.slot_cap();
     let cur = &cache.cur;
+    let cur_map = cur.dfs_map();
+    let dfs_len = cur.nodes.len();
+    if cur_map.len() != dfs_len || cur_map.slot_cap() != slot_cap {
+        return false;
+    }
     let mut next_rev = cache.next_rev;
     let mut dirty_items: Vec<(usize, CachedItem)> = Vec::new();
     let mut dirty_scroll_bits: Vec<(usize, [u32; 2])> = Vec::new();
     let mut dirty_nodes: Vec<(usize, [u32; 4], MirrorPose)> = Vec::new();
     let mut anc_scrollers: Vec<(usize, [f64; 2])> = Vec::new();
 
-    for &si_u32 in &cur.scroller_nodes {
+    for &sd_u32 in &cur.scroller_nodes {
         #[cfg(any(test, feature = "test-helpers"))] { stats.probe_steps += 1; }
-        let si = si_u32 as usize;
-        let (n, prev_r) = (core.tree.node(si), cur.nodes[si]);
+        let sd = sd_u32 as usize;
+        let si = cur_map.slot(sd);
+        let (n, prev_r) = (core.tree.node(si), cur.nodes[sd]);
         let is_sx = prev_r.own_kind == OWN_SCROLL_X;
-        let up_pose = n.parent().map_or(root_pose, |p| cur.poses[p]);
-        collect_ancestor_scrollers(core, &cur.nodes, si, &mut anc_scrollers);
+        let up_pose = cur_map.parent_dfs(n.parent()).map_or(root_pose, |p| cur.poses[p]);
+        collect_ancestor_scrollers(core, &cur.nodes, cur_map.slot_to_dfs, si, &mut anc_scrollers);
         let entering = sum_shifts(&anc_scrollers);
         let (rect, next_pose) = core.step_mirror_pose(si, up_pose, true, entering, true, zoom, is_sx);
         #[cfg(any(test, feature = "test-helpers"))] { stats.pose_steps += 1; }
-        if rect.map(f32::to_bits) != prev_r.rect_bits || next_pose != cur.poses[si] || next_pose.force_drawn {
+        if rect.map(f32::to_bits) != prev_r.rect_bits || next_pose != cur.poses[sd] || next_pose.force_drawn {
             return false;
         }
         let (new_scroll_bits, _) = core.scroll_step(si, n, is_page, zoom, entering, true);
         if new_scroll_bits != prev_r.scroll_bits {
-            dirty_scroll_bits.push((si, new_scroll_bits));
+            dirty_scroll_bits.push((sd, new_scroll_bits));
             if !is_sx {
                 let item_idx = prev_r.items_start as usize;
                 let sh = core.node_scroll_shift(si, false);
@@ -150,6 +159,7 @@ fn collect_ancestor_scrollers(
     for &sub_u32 in &cur.scroll_subtrees {
         #[cfg(any(test, feature = "test-helpers"))] { stats.probe_steps += 1; }
         let sub = sub_u32 as usize;
+        let sub_slot = cur_map.slot(sub);
         let prev_r = cur.nodes[sub];
         if (prev_r.flags & (F_DESC_SCROLLER | F_NO_REUSE_MASK)) != 0 || prev_r.items_start == NONE {
             return false;
@@ -157,10 +167,10 @@ fn collect_ancestor_scrollers(
         let end = prev_r.end as usize;
         let (old_is, old_ie) = (prev_r.items_start as usize, prev_r.items_end as usize);
         let expected_count = old_ie - old_is;
-        collect_ancestor_scrollers(core, &cur.nodes, sub, &mut anc_scrollers);
+        collect_ancestor_scrollers(core, &cur.nodes, cur_map.slot_to_dfs, sub_slot, &mut anc_scrollers);
         let entering = sum_shifts(&anc_scrollers);
-        let up_pose = core.tree.node(sub).parent().map_or(root_pose, |p| cur.poses[p]);
-        let (r0, p0) = core.step_mirror_pose(sub, up_pose, true, entering, false, zoom, false);
+        let up_pose = cur_map.parent_dfs(core.tree.node(sub_slot).parent()).map_or(root_pose, |p| cur.poses[p]);
+        let (r0, p0) = core.step_mirror_pose(sub_slot, up_pose, true, entering, false, zoom, false);
         #[cfg(any(test, feature = "test-helpers"))] { stats.pose_steps += 1; }
         if r0.map(f32::to_bits) == prev_r.rect_bits
             && p0 == cur.poses[sub]
@@ -170,15 +180,16 @@ fn collect_ancestor_scrollers(
             continue;
         }
         if p0.force_drawn != cur.poses[sub].force_drawn { return false; }
-        if cache.ends.len() < end { cache.ends.resize(n_nodes, 0); }
+        if cache.ends.len() < end { cache.ends.resize(dfs_len, 0); }
         for k in sub..end { cache.ends[k] = cur.nodes[k].end as usize; }
         if is_page {
-            if cache.selects.len() < end { cache.selects.resize(n_nodes, false); }
+            if cache.selects.len() < slot_cap { cache.selects.resize(slot_cap, false); }
             for k in sub..end {
-                let nk = core.tree.node(k);
+                let ks = cur_map.slot(k);
+                let nk = core.tree.node(ks);
                 let inh = if k == sub { (prev_r.inh.bits & INH_PAGE_SELECT) != 0 }
                     else { nk.parent().is_none_or(|p| cache.selects[p]) };
-                cache.selects[k] = inh && !nk.a11y.unselectable && !nk.selection_off() && !takes_pointer(nk);
+                cache.selects[ks] = inh && !nk.a11y.unselectable && !nk.selection_off() && !takes_pointer(nk);
             }
         }
         sub_items.clear();
@@ -196,13 +207,14 @@ fn collect_ancestor_scrollers(
                 if host >= old_is { sub_items[host - old_is].skip_len = (old_is + sub_items.len() - host) as u32; }
             }
             while anc_scrollers.last().is_some_and(|&(se, _)| j >= se) { anc_scrollers.pop(); }
+            let js = cur_map.slot(j);
             let (rect, cp) = if j == sub {
                 (r0, p0)
             } else {
-                let nj = core.tree.node(j);
-                let up = nj.parent().map_or(root_pose, |p| sub_poses[p - sub]);
+                let nj = core.tree.node(js);
+                let up = cur_map.parent_dfs(nj.parent()).filter(|&p| p >= sub).map_or(root_pose, |p| sub_poses[p - sub]);
                 let sh = sum_shifts(&anc_scrollers);
-                let res = core.step_mirror_pose(j, up, true, sh, false, zoom, is_page && nj.scroll_axes == ScrollAxes::X);
+                let res = core.step_mirror_pose(js, up, true, sh, false, zoom, is_page && nj.scroll_axes == ScrollAxes::X);
                 #[cfg(any(test, feature = "test-helpers"))] { stats.pose_steps += 1; }
                 res
             };
@@ -211,7 +223,7 @@ fn collect_ancestor_scrollers(
             sub_nodes.push((j, rect.map(f32::to_bits), cp));
             let (next_j, aborted) = {
                 let mut state = WalkState {
-                    ends: &cache.ends, selects: &cache.selects, modal_mask: None,
+                    ends: &cache.ends, dfs: cur_map, selects: &cache.selects, modal_mask: None,
                     id_counts: Some(&cache.id_counts),
                     open: &mut open_stack, scrollers: &mut anc_scrollers,
                     control_end, last_flow_parent, inline, root_flow, root_lang, zoom,
@@ -221,7 +233,7 @@ fn collect_ancestor_scrollers(
                     next_rev: &mut next_rev, key_buf: &mut cache.key_buf, node_idx: j,
                     inline_gen: &mut inline_gen, flow_gen: &mut flow_gen, aborted: false,
                 };
-                let nj = core.emit_web_a11y_node(j, rect, &mut state, &mut sink);
+                let nj = core.emit_web_a11y_node(js, j, rect, &mut state, &mut sink);
                 (control_end, last_flow_parent, inline) = (state.control_end, state.last_flow_parent, state.inline);
                 (nj, sink.aborted)
             };
@@ -239,7 +251,7 @@ fn collect_ancestor_scrollers(
         if inline_gen == 0 {
             if prev_inl_bits != 0 { return false; }
         } else if let Some(inl) = inline && inl.item >= old_is {
-            let next_ci = CachedInline::from_inline_with_parent(core.tree.parent_of(sub), sub, end, old_is, inl);
+            let next_ci = CachedInline::from_inline_with_parent(core.tree.parent_of(sub_slot), sub, end, cur_map.slot_to_dfs, old_is, inl);
             if prev_inl_bits != F_END_INLINE_SOME
                 || !cur.inlines.get(&prev_r.id).is_some_and(|old_ci| old_ci.same_as(&next_ci))
             {

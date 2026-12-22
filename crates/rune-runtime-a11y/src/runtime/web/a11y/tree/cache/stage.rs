@@ -612,22 +612,12 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
 #[allow(clippy::too_many_arguments)]
 #[inline]
 #[doc(hidden)] pub fn commit_skipped_subtree(
-    prev_items: &[CachedItem],
-    prev_inlines: &HashMap<NodeId, CachedInline>,
-    prev_r: CachedWebNode,
-    i: usize,
-    o: usize,
-    len: usize,
-    node_parent: Option<usize>,
-    outer_parent: Option<usize>,
-    extra_desc: u32,
-    stage: &mut StageBuf,
-    reused_spans: &mut Vec<ReusedItemSpan>,
-    parent_rec: Option<&OpenRec>,
-    last_flow_parent: &mut Option<usize>,
-    flow_gen: &mut u64,
-    inline: &mut Option<Inline>,
-    inline_gen: &mut u64,
+    prev_items: &[CachedItem], prev_inlines: &HashMap<NodeId, CachedInline>, prev_r: CachedWebNode,
+    i: usize, o: usize, len: usize, node_parent: Option<usize>, node_parent_dfs: Option<usize>,
+    dfs_to_slot: &[u32], outer_parent: Option<usize>, extra_desc: u32,
+    stage: &mut StageBuf, reused_spans: &mut Vec<ReusedItemSpan>, parent_rec: Option<&OpenRec>,
+    last_flow_parent: &mut Option<usize>, flow_gen: &mut u64,
+    inline: &mut Option<Inline>, inline_gen: &mut u64,
     #[cfg(any(test, feature = "test-helpers"))] stats: &mut MirrorWalkStats,
 ) {
     let (old_is, old_ie) = (prev_r.items_start as usize, prev_r.items_end as usize);
@@ -636,11 +626,11 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     let parent_same = parents_match(prev_items, stage, old_outer, outer_parent);
     let old_parent = if prev_r.up != 0 { o.checked_sub(prev_r.up as usize).map_or(NONE, |p| p as u32) } else { NONE };
     stage.push_reused_items(old_is as u32, item_len as u32, prev_r.outer_parent, opt_to_u32(outer_parent), i as i32 - o as i32);
-    stage.push_reused_nodes(o as u32, len as u32, new_is as i32 - old_is as i32, prev_r.outer_parent, opt_to_u32(outer_parent), old_parent, opt_to_u32(node_parent));
+    stage.push_reused_nodes(o as u32, len as u32, new_is as i32 - old_is as i32, prev_r.outer_parent, opt_to_u32(outer_parent), old_parent, opt_to_u32(node_parent_dfs));
     push_reused_span(reused_spans, old_is, new_is, item_len, old_outer, outer_parent, parent_same);
     fold_desc_flags(stage, parent_rec, i, (prev_r.flags | extra_desc) & F_DESC_MASK);
     if (prev_r.flags & F_CLEARS_FLOW) != 0 { *last_flow_parent = None; *flow_gen = flow_gen.wrapping_add(1); }
-    restore_inline(prev_r.flags, prev_r.id, prev_inlines, i, node_parent, new_is, inline, inline_gen);
+    restore_inline(prev_r.flags, prev_r.id, prev_inlines, i, node_parent, dfs_to_slot, new_is, inline, inline_gen);
     #[cfg(any(test, feature = "test-helpers"))] { stats.subtrees_reused += 1; stats.items_reused += item_len; }
 }
 
@@ -648,7 +638,7 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
 #[inline]
 #[doc(hidden)] pub fn commit_skipped_sibling_run(
     prev_items: &[CachedItem], prev_inlines: &HashMap<NodeId, CachedInline>,
-    i: usize, o: usize, run_len: usize, old_p: usize, p: usize,
+    i: usize, o: usize, run_len: usize, old_p: usize, p: usize, p_slot: usize, dfs_to_slot: &[u32],
     old_is: usize, old_ie: usize, old_outer_u32: u32, outer_parent: Option<usize>,
     last_sib: usize, last_r: CachedWebNode, child_desc: u32, clears_flow: bool,
     stage: &mut StageBuf, reused_spans: &mut Vec<ReusedItemSpan>, parent_rec: &OpenRec,
@@ -665,7 +655,7 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     fold_desc_flags(stage, Some(parent_rec), i, child_desc & F_DESC_MASK);
     if clears_flow { *last_flow_parent = None; *flow_gen = flow_gen.wrapping_add(1); }
     let new_last_is = new_is + (last_r.items_start as usize - old_is);
-    restore_inline(last_r.flags, last_r.id, prev_inlines, i + (last_sib - o), Some(p), new_last_is, inline, inline_gen);
+    restore_inline(last_r.flags, last_r.id, prev_inlines, i + (last_sib - o), Some(p_slot), dfs_to_slot, new_last_is, inline, inline_gen);
     #[cfg(any(test, feature = "test-helpers"))] { stats.subtrees_reused += 1; stats.items_reused += item_len; }
 }
 
@@ -686,11 +676,11 @@ fn apply_node_segs(cur_nodes: &mut Vec<CachedWebNode>, cur_poses: &mut Vec<Mirro
     nodes: &[Node], stage: &mut StageBuf, parent_rec: Option<&OpenRec>, r: OpenRec,
     inline: Option<Inline>, inline_gen: u64, flow_gen: u64,
 ) {
-    close_web_node_with_parent(nodes.get(r.node).and_then(Node::parent), stage, parent_rec, r, inline, inline_gen, flow_gen);
+    close_web_node_with_parent(nodes.get(r.node).and_then(Node::parent), &[], stage, parent_rec, r, inline, inline_gen, flow_gen);
 }
 
 pub(super) fn close_web_node_with_parent(
-    node_parent: Option<usize>, stage: &mut StageBuf, parent_rec: Option<&OpenRec>, r: OpenRec,
+    node_parent: Option<usize>, slot_to_dfs: &[u32], stage: &mut StageBuf, parent_rec: Option<&OpenRec>, r: OpenRec,
     inline: Option<Inline>, inline_gen: u64, flow_gen: u64,
 ) {
     let rec = &mut stage.staged_nodes[r.staged_idx as usize];
@@ -701,7 +691,7 @@ pub(super) fn close_web_node_with_parent(
     if inline_gen != r.entry_inline_gen {
         if let Some(inl) = inline && inl.item >= items_start {
             rec.flags |= F_END_INLINE_SOME;
-            stage.staged_inlines.push((id, CachedInline::from_inline_with_parent(node_parent, r.node, r.end, items_start, inl)));
+            stage.staged_inlines.push((id, CachedInline::from_inline_with_parent(node_parent, r.node, r.end, slot_to_dfs, items_start, inl)));
         } else {
             rec.flags |= F_END_INLINE_NONE;
         }

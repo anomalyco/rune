@@ -381,7 +381,6 @@ pub(super) fn try_prepare_range_value_only(
         if dirty.is_empty() || view.has_dirty_range_overflow() {
             return RangeOutcome::Fallback;
         }
-        let nodes = view.nodes();
         let rels = Relations::lazy();
         let mut updates = Vec::with_capacity(dirty.len());
         for &node_id in dirty {
@@ -398,7 +397,7 @@ pub(super) fn try_prepare_range_value_only(
                 || n.hidden()
                 || n.vis.opacity <= 0.01
                 || view.is_exiting(node_id)
-                || crate::runtime::is_elided_inline_child(nodes, view.geom(), i)
+                || crate::runtime::is_elided_inline_child_tree(view.tree(), view.geom(), i)
                 || n.is_secure()
                 || view.node_is_secure(i)
                 || n.inert()

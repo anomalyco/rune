@@ -185,10 +185,11 @@ fn fold_live_region(core: &RuntimeCore, idx: usize, h: &mut rune_core::fx::FxHas
             }
         }
     } else {
-        let n_nodes = core.tree.live_len();
+        let slot_cap = core.tree.slot_cap();
         let mut j = idx;
         let mut hidden_root: Option<usize> = None;
-        while j < n_nodes {
+        while j < slot_cap {
+            if !core.tree.is_alive(j) { j += 1; continue; }
             if j > idx && !core.tree.contains_descendant(idx, j) {
                 break;
             }
