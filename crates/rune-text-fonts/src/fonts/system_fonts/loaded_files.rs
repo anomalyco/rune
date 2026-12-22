@@ -2,6 +2,7 @@
 //! and registered at most once — either per-`TextSystem` (`new`) or across all multi-window
 //! `TextSystem`s sharing the default font collection (`new_shared`).
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -9,7 +10,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::fonts::blob::FontBlob;
 use crate::fonts::collection::{FamilyId, FontCollection as Collection};
-use rune_core::fx::FxHashMap;
 
 use super::{blobs, register_blob, system_fonts_enabled};
 use crate::fonts::aliases::FamilyAliases;
@@ -42,7 +42,7 @@ fn extend_cached_ids(cached: &mut Arc<[FamilyId]>, added: &[FamilyId]) {
 }
 
 struct SharedLoadedTable {
-    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    files: HashMap<PathBuf, Vec<FamilyId>>,
     /// Sorted, deduplicated union of `files.values()`, refreshed on every insert adding a new ID.
     cached_ids: Arc<[FamilyId]>,
     gauge: procwatch::Lease,
@@ -60,13 +60,13 @@ impl SharedLoadedTable {
 
 #[derive(Clone)]
 struct PrivateLoadedFiles {
-    files: FxHashMap<PathBuf, Vec<FamilyId>>,
+    files: HashMap<PathBuf, Vec<FamilyId>>,
     /// Sorted, deduplicated union of `files.values()`, refreshed on every insert adding a new ID.
     cached_ids: Arc<[FamilyId]>,
     registered_count: usize,
 }
 
-fn loaded_map_heap_bytes(map: &FxHashMap<PathBuf, Vec<FamilyId>>) -> usize {
+fn loaded_map_heap_bytes(map: &HashMap<PathBuf, Vec<FamilyId>>) -> usize {
     let buckets = map.capacity() * (std::mem::size_of::<(PathBuf, Vec<FamilyId>)>() + 1);
     let inner: usize = map
         .iter()
@@ -110,7 +110,7 @@ impl LoadedFiles {
     pub fn new() -> Self {
         Self {
             inner: LoadedFilesInner::Private(PrivateLoadedFiles {
-                files: FxHashMap::default(),
+                files: HashMap::new(),
                 cached_ids: empty_family_ids(),
                 registered_count: 0,
             }),
@@ -126,7 +126,7 @@ impl LoadedFiles {
                 count: AtomicUsize::new(0),
                 registered_count: AtomicUsize::new(0),
                 table: Mutex::new(SharedLoadedTable {
-                    files: FxHashMap::default(),
+                    files: HashMap::new(),
                     cached_ids: empty_family_ids(),
                     gauge: procwatch::Lease::empty(&crate::fonts::FONTS_GAUGE),
                 }),

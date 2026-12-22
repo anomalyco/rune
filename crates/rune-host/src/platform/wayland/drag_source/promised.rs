@@ -9,13 +9,13 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::HashMap;
 use std::collections::hash_map::RandomState;
 use std::hash::BuildHasher;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rune_core::fx::FxHashMap;
 use rune_transfer::clipboard::uri_list;
 use rune_transfer::drag_out::{DragItem, promise::unique_promise_names};
 
@@ -26,10 +26,10 @@ use super::mime::{MIME_URI_LIST, encode_uri_list};
 pub const PROMISED_HOVER_MIME_PREFIX: &str = "application/x-rune-promised-";
 
 static NEXT_SEQ: AtomicU64 = AtomicU64::new(1);
-static ACTIVE_PROMISED_DRAGS: OnceLock<Mutex<FxHashMap<String, Arc<[PathBuf]>>>> = OnceLock::new();
+static ACTIVE_PROMISED_DRAGS: OnceLock<Mutex<HashMap<String, Arc<[PathBuf]>>>> = OnceLock::new();
 
-fn active_drags() -> &'static Mutex<FxHashMap<String, Arc<[PathBuf]>>> {
-    ACTIVE_PROMISED_DRAGS.get_or_init(|| Mutex::new(FxHashMap::default()))
+fn active_drags() -> &'static Mutex<HashMap<String, Arc<[PathBuf]>>> {
+    ACTIVE_PROMISED_DRAGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Builds the in-process hover preview path list for a `within_app()` promised-file drag without

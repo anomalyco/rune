@@ -4,14 +4,11 @@
 //! UI-thread file I/O.
 
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Mutex, OnceLock};
-
-#[cfg(not(target_arch = "wasm32"))]
-use rune_core::fx::FxHashMap;
 
 use crate::fonts::blob::FontBlob;
 
@@ -26,7 +23,7 @@ const IDLE_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct BlobCache {
-    map: FxHashMap<PathBuf, Option<FontBlob>>,
+    map: HashMap<PathBuf, Option<FontBlob>>,
     order: VecDeque<PathBuf>,
     bytes: usize,
     /// Sum of mapped font file lengths across resident `Some(FontBlob)` entries (total cached file
@@ -41,7 +38,7 @@ struct BlobCache {
 impl BlobCache {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: FxHashMap::default(),
+            map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             mapped_bytes: 0,
@@ -307,7 +304,9 @@ pub fn path_for_blob(blob_id: u64) -> Option<PathBuf> {
     cache
         .map
         .iter()
-        .find_map(|(path, entry)| (entry.as_ref()?.id() == blob_id).then(|| path.clone()))
+        .filter_map(|(path, entry)| (entry.as_ref()?.id() == blob_id).then_some(path))
+        .min()
+        .cloned()
 }
 
 #[cfg(target_arch = "wasm32")]
