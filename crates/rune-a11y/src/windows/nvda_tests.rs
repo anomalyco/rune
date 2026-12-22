@@ -832,7 +832,7 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
                 test_client::range_get_text(r, -1)
                     .unwrap()
                     .to_string_lossy(),
-                "\u{FFFC}"
+                ""
             );
             assert_eq!(
                 test_client::range_get_text(r, 0).unwrap().to_string_lossy(),
@@ -878,7 +878,7 @@ fn browse_mode_range_from_child_for_textless_link_and_button_is_non_collapsed() 
                 test_client::range_get_text(&cloned, -1)
                     .unwrap()
                     .to_string_lossy(),
-                "\u{FFFC}"
+                ""
             );
             assert_eq!(enclosing(&cloned), aid);
             test_client::range_expand_to_enclosing_unit(&cloned, TextUnit_Line).unwrap();

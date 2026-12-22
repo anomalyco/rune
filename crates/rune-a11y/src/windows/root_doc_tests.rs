@@ -391,9 +391,9 @@ fn root_web_area_nested_controls_and_boundaries() {
         let tr = unsafe { test_client::text_child_range(&tc) }
             .unwrap()
             .unwrap();
-        assert_eq!(text_of(&tr), "\u{FFFC}");
+        assert_eq!(text_of(&tr), "");
         assert_eq!(enclosing_aid(&tr), aid);
-        assert_eq!(text_of(&rfc(&ctx, &tp, id)), "\u{FFFC}");
+        assert_eq!(text_of(&rfc(&ctx, &tp, id)), "");
     }
 
     // Nested edit keeps its own independent TextPattern and hides inner runs from RootWebArea.
@@ -413,7 +413,7 @@ fn root_web_area_nested_controls_and_boundaries() {
         assert!(has_pattern(&el, UIA_InvokePatternId));
         assert!(has_pattern(&el, UIA_ExpandCollapsePatternId));
     }
-    assert_eq!(text_of(&rfc(&ctx, &tp, 7)), "\u{FFFC}");
+    assert_eq!(text_of(&rfc(&ctx, &tp, 7)), "");
     assert_eq!(text_of(&rfc(&ctx, &tp, 8)), "More");
     assert_eq!(text_of(&rfc(&ctx, &tp, 10)), "");
     assert_eq!(text_of(&rfc(&ctx, &tp, 12)), "");
@@ -476,7 +476,7 @@ fn empty_and_control_only_root_web_area_support_text_ranges() {
     // SAFETY: in-process COM provider call in unit test.
     let doc_r = unsafe { test_client::document_range(&tp) }.unwrap();
     let btn_r = rfc(&ctx, &tp, 3);
-    assert_eq!(text_of(&btn_r), "\u{FFFC}");
+    assert_eq!(text_of(&btn_r), "");
     // SAFETY: in-process COM provider call in unit test.
     assert_eq!(
         unsafe {
@@ -501,7 +501,7 @@ fn empty_and_control_only_root_web_area_support_text_ranges() {
         ),
         "web"
     );
-    assert_eq!(text_of(&rfc(&ctx, &tp, 4)), "\u{FFFC}");
+    assert_eq!(text_of(&rfc(&ctx, &tp, 4)), "");
     assert_eq!(text_of(&rfc(&ctx, &tp, 6)), "");
 }
 

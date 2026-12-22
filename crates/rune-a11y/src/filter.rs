@@ -3,6 +3,8 @@
 #![forbid(unsafe_code)]
 
 use crate::geometry::Rect;
+#[cfg(feature = "windows")]
+use crate::model::NodeFlags;
 use crate::roles::Role;
 use crate::tree::NodeRef;
 
@@ -164,7 +166,75 @@ pub fn common_filter(node: &NodeRef<'_>) -> FilterResult {
         }
     }
 
+    #[cfg(feature = "windows")]
+    if is_bare_group(node) && has_root_web_area_ancestor(node) {
+        return FilterResult::ExcludeNode;
+    }
+
     FilterResult::Include
+}
+
+#[cfg(feature = "windows")]
+fn is_bare_group(node: &NodeRef<'_>) -> bool {
+    if node.role() != Role::Group || node.is_root() {
+        return false;
+    }
+    let d = node.data();
+    const IGNORED_FLAGS: u32 = NodeFlags::HAS_BOUNDS | NodeFlags::CLIPS_CHILDREN;
+    if d.action_mask().0 != 0
+        || (d.flags().0 & !IGNORED_FLAGS) != 0
+        || d.label().is_some_and(|s| !s.is_empty())
+        || d.value().is_some_and(|s| !s.is_empty())
+        || d.is_expanded().is_some()
+        || d.is_selected().is_some()
+    {
+        return false;
+    }
+    d.more_ref().is_none_or(|m| {
+        m.controls.is_empty()
+            && m.labelled_by.is_empty()
+            && m.owns.is_empty()
+            && m.active_descendant.is_none()
+            && m.description.is_none()
+            && m.placeholder.is_none()
+            && m.url.is_none()
+            && m.rare_strings.is_none()
+            && m.scroll_x.is_none()
+            && m.scroll_y.is_none()
+            && m.numeric_value.is_none()
+            && m.row_count.is_none()
+            && m.column_count.is_none()
+            && m.row_index.is_none()
+            && m.column_index.is_none()
+            && m.level.is_none()
+            && m.size_of_set.is_none()
+            && m.position_in_set.is_none()
+            && m.invalid.is_none()
+            && m.toggled.is_none()
+            && m.live.is_none()
+            && m.orientation.is_none()
+            && m.sort_direction.is_none()
+            && m.aria_current.is_none()
+            && m.auto_complete.is_none()
+            && m.has_popup.is_none()
+            && m.list_style.is_none()
+            && m.custom_actions.is_empty()
+    })
+}
+
+#[cfg(feature = "windows")]
+fn has_root_web_area_ancestor(node: &NodeRef<'_>) -> bool {
+    let mut cur = node.parent();
+    for _ in 0..MAX_ANCESTOR_DEPTH {
+        let Some(ancestor) = cur else {
+            return false;
+        };
+        if ancestor.role() == Role::RootWebArea {
+            return true;
+        }
+        cur = ancestor.parent();
+    }
+    false
 }
 
 /// Same as [`common_filter`], always keeping the tree root included.

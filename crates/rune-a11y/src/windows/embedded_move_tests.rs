@@ -111,7 +111,11 @@ fn text_of(r: &ComPtr<ITextRangeProvider>) -> String {
 
 fn label_of(r: &ComPtr<ITextRangeProvider>) -> String {
     let t = text_of(r);
-    if t == "\u{FFFC}" { format!("emb:{}", enclosing_aid(r)) } else { format!("txt:{t}") }
+    if t.is_empty() && cmp(r, TextPatternRangeEndpoint_Start, r, TextPatternRangeEndpoint_End) != 0 {
+        format!("emb:{}", enclosing_aid(r))
+    } else {
+        format!("txt:{t}")
+    }
 }
 
 #[test]

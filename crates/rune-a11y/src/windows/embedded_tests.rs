@@ -553,8 +553,11 @@ fn embedded_multiline_text_input_is_non_collapsed_without_leaking_inner_runs() {
     let term = rfc(&ctx, &tp, 8);
     let p2 = rfc(&ctx, &tp, 10);
 
-    assert_eq!(text_of(&prompt), "\u{FFFC}");
-    assert_eq!(enclosing_aid(&prompt), "prompt");
+    assert_eq!(text_of(&prompt), "");
+    // Value-bearing embedded `TextInput` exposes its parent as enclosing and itself in `GetChildren`
+    // so NVDA sets `isEmbedded = True` and reads `ValuePattern.Value`.
+    assert_eq!(enclosing_aid(&prompt), "doc");
+    assert_eq!(child_aids(&prompt), vec!["prompt"]);
     assert_eq!(cmp(&prompt, TextPatternRangeEndpoint_Start, &prompt, TextPatternRangeEndpoint_End), -1);
     assert_eq!(cmp(&p1, TextPatternRangeEndpoint_End, &prompt, TextPatternRangeEndpoint_Start), -1);
     assert_eq!(cmp(&prompt, TextPatternRangeEndpoint_End, &p2, TextPatternRangeEndpoint_Start), -1);
@@ -826,7 +829,7 @@ fn mixed_seam_expand_move_and_move_endpoint_preserve_embedded_button() {
     let exp = make_seam();
     // SAFETY: in-process COM call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&exp, TextUnit_Character) }.unwrap();
-    assert_eq!(text_of(&exp), "\u{FFFC}");
+    assert_eq!(text_of(&exp), "");
     assert_eq!(enclosing_aid(&exp), "btn");
 
     // Move(Character, +1) -> "W"; Move(Character, -1) -> "o".

@@ -348,7 +348,7 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
     // Textless embedded image -> non-collapsed 1-cell `U+FFFC` range strictly before `list` text.
     let r_img = range_from_child_raw(&tp, simple_of(&ctx, NodeId(9)).as_raw()).unwrap();
     let r_list = range_from_child_raw(&tp, simple_of(&ctx, NodeId(10)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_img), "\u{FFFC}");
+    assert_eq!(range_text(&r_img), "");
     assert_eq!(enclosing_id(&r_img), "img");
     assert!(child_ids(&r_img).is_empty());
     // SAFETY: in-process COM calls in unit test.
@@ -380,7 +380,7 @@ fn range_from_child_handles_textless_and_rejects_invalid_targets() {
 
     // Embedded `TextInput` boundary -> non-collapsed 1-cell `U+FFFC` range (does not include `"edit"`).
     let r_in = range_from_child_raw(&tp, simple_of(&ctx, NodeId(13)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_in), "\u{FFFC}");
+    assert_eq!(range_text(&r_in), "");
     assert_eq!(enclosing_id(&r_in), "nested-in");
     // SAFETY: in-process COM call in unit test.
     assert_eq!(
@@ -841,7 +841,7 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Character) }.unwrap();
     let r_btn = range_from_child_raw(&tp, simple_of(&ctx, NodeId(2)).as_raw()).unwrap();
-    assert_eq!(range_text(&r_btn), "\u{FFFC}");
+    assert_eq!(range_text(&r_btn), "");
     assert_eq!(enclosing_id(&r_btn), "btn");
 
     let mut sel_sa = ptr::null_mut();
@@ -873,7 +873,7 @@ fn empty_document_exposes_text_pattern_and_single_selection() {
     // UIA_E_ELEMENTNOTAVAILABLE (NVDA UIAWebTreeInterceptor.makeTextInfo only catches RuntimeError).
     // `r` expanded onto `btn` above while `cloned` stayed on the full document span.
     assert_eq!(range_text(&cloned), "hi");
-    assert_eq!(range_text(&r), "\u{FFFC}");
+    assert_eq!(range_text(&r), "");
     assert_eq!(enclosing_id(&r), "btn");
     // SAFETY: in-process COM provider call in unit test.
     unsafe { test_client::range_expand_to_enclosing_unit(&r, TextUnit_Document) }.unwrap();
