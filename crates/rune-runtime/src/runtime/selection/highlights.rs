@@ -363,7 +363,10 @@ impl RuntimeCore {
     /// Reports each text highlight as its own `"mark"` element after its text.
     #[doc(hidden)] pub fn highlight_elements(&self, elements: &mut Vec<ElementInfo>) {
         if !self.tree.walk_nodes().any(|(_, n)| n.text().is_some_and(|t| !t.cold.highlights.is_empty())) { return; }
-        let text_elements: rune_core::fx::FxHashMap<_, _> = elements.iter().enumerate().map(|(i, e)| (e.path.clone(), i)).collect();
+        let mut text_elements = rune_core::fx::FxHashMap::with_capacity_and_hasher(elements.len(), Default::default());
+        for (at, e) in elements.iter().enumerate() {
+            text_elements.entry(e.path.clone()).or_insert(at);
+        }
         for (i, n) in self.tree.walk_nodes() {
             if self.tree.node_is_secure(i) { continue; }
             let Some(spec) = n.text().filter(|t| !t.cold.highlights.is_empty()) else { continue };
@@ -423,7 +426,7 @@ impl RuntimeCore {
                     focus_visible: false,
                     hover: 0.0,
                     press: 0.0,
-                    parent: Some(i),
+                    parent: Some(at),
                     caret: None,
                     preedit_range: None,
                     single_line_scroll: 0.0,

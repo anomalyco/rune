@@ -1,0 +1,1 @@
+- Fix `Runtime::elements()` reporting raw tree slot indices instead of output list indices for inline link (`#link-n`) and text highlight (`#mark-n`) `ElementInfo::parent` entries (#11780).
