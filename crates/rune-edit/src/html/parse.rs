@@ -1,14 +1,14 @@
 //! Safe HTML fragment parser into [`TextEdit`].
 
 mod marks;
+mod scratch;
 
-use std::borrow::Borrow;
 use std::collections::HashMap;
-use std::hash::{Hash, Hasher};
 
 use super::{HtmlPill, ListKind, decode_entities_cow, extract_attr};
-use crate::{Block, MAX_LIST_LEVEL, TextEdit};
+use crate::{Block, MAX_LIST_LEVEL, MarkRange, TextEdit};
 use marks::{InlineMarks, TagMarks};
+use scratch::{HtmlParseScratch, TagFrame, TagKey, TagName, with_html_parse_scratch};
 
 const MAX_DEPTH: usize = 512;
 const MAX_KNOWN_TAG_LEN: usize = 10;
@@ -67,60 +67,6 @@ impl KnownTag {
     }
 }
 
-/// Lowercased HTML tag name with inline storage for ASCII names up to 16 bytes.
-///
-/// `PartialEq` and `Hash` delegate to [`Self::as_str`] so `Borrow<str>` lookups on
-/// `HashMap<TagName, usize>` stay consistent with `str`.
-#[derive(Clone, Eq)]
-enum TagName {
-    Inline([u8; 16], u8),
-    Heap(String),
-}
-
-impl TagName {
-    fn new_lower(raw: &str) -> Self {
-        if raw.len() <= 16 && raw.is_ascii() {
-            let mut buf = [0u8; 16];
-            for (dst, &src) in buf.iter_mut().zip(raw.as_bytes()) { *dst = src.to_ascii_lowercase(); }
-            Self::Inline(buf, raw.len() as u8)
-        } else {
-            Self::Heap(raw.to_ascii_lowercase())
-        }
-    }
-
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Inline(buf, len) => std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or(""),
-            Self::Heap(s) => s.as_str(),
-        }
-    }
-}
-
-impl PartialEq for TagName {
-    fn eq(&self, other: &Self) -> bool {
-        self.as_str() == other.as_str()
-    }
-}
-
-impl Hash for TagName {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.as_str().hash(state);
-    }
-}
-
-impl Borrow<str> for TagName {
-    fn borrow(&self) -> &str {
-        self.as_str()
-    }
-}
-
-enum TagKey { Known(KnownTag), Custom(TagName) }
-
-struct TagFrame {
-    tag: TagKey,
-    marks: TagMarks,
-}
-
 fn lower_ascii<'a>(raw: &'a str, buf: &'a mut [u8; 32], owned: &'a mut String) -> &'a str {
     if !raw.bytes().any(|b| b.is_ascii_uppercase()) {
         raw
@@ -151,6 +97,14 @@ const fn swar_non_print(w: u64) -> u64 {
     let ge_21 = lo.wrapping_add(swar_splat(0x5f)) & SWAR_HI;
     let le_7e = !(lo.wrapping_add(SWAR_LO)) & SWAR_HI;
     (!is_ascii | !ge_21 | !le_7e) & SWAR_HI
+}
+
+/// Sets bit 7 of each lane iff that byte is outside `0x20..=0x7E` and not `b'\t'` (carry-free).
+#[inline]
+const fn swar_non_pre_bulk(w: u64) -> u64 {
+    let lo = w & SWAR_LO7;
+    let is_print = !w & lo.wrapping_add(swar_splat(0x60)) & !lo.wrapping_add(SWAR_LO);
+    !(is_print | swar_eq(w, b'\t')) & SWAR_HI
 }
 
 #[inline]
@@ -204,18 +158,29 @@ fn find_tag_end(rest: &str) -> Option<usize> {
 pub(crate) fn parse_html_with(
     html: &str,
     keep_data_pills: bool,
-    mut import_image: Option<&mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>>,
+    import_image: Option<&mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>>,
 ) -> TextEdit {
+    let (text, marks, blocks, soft_breaks) =
+        with_html_parse_scratch(|scratch| parse_into(html, keep_data_pills, import_image, scratch));
+    TextEdit::from_parsed_html(text, marks, blocks, soft_breaks)
+}
+
+fn parse_into(
+    html: &str,
+    keep_data_pills: bool,
+    mut import_image: Option<&mut dyn FnMut(&str, Option<&str>) -> Option<HtmlPill>>,
+    scratch: &mut HtmlParseScratch,
+) -> (String, Vec<MarkRange>, Vec<Block>, Vec<u32>) {
     let mut text = String::new();
-    let mut marks = InlineMarks::default();
+    let mut marks = InlineMarks::new(&mut scratch.added_arena, &mut scratch.suppressed_arena);
     let mut blocks: Vec<Block> = vec![Block::Paragraph];
     let mut soft_breaks: Vec<u32> = Vec::new();
 
-    let mut stack: Vec<TagFrame> = Vec::new();
+    let stack = &mut scratch.stack;
     // Stack counters for known tags; lazy SipHash map for untrusted custom tag names.
     let mut known_open = [0u16; KNOWN_TAG_COUNT];
     let mut custom_open_tags: Option<HashMap<TagName, usize>> = None;
-    let mut list_stack: Vec<ListKind> = Vec::new();
+    let list_stack = &mut scratch.list_stack;
     let mut in_pre: usize = 0;
     let mut in_quote: usize = 0;
     let mut in_li: usize = 0;
@@ -241,14 +206,11 @@ pub(crate) fn parse_html_with(
         }
     };
 
-    let start_new_paragraph = |text: &mut String,
-                               blocks: &mut Vec<Block>,
-                               marks: &mut InlineMarks,
-                               line_has_block: &mut bool,
-                               line_open: &mut bool,
-                               line_has_content: &mut bool,
-                               block: Block,
-                               in_pre: usize| {
+    fn start_new_paragraph(
+        text: &mut String, blocks: &mut Vec<Block>, marks: &mut InlineMarks<'_>,
+        line_has_block: &mut bool, line_open: &mut bool, line_has_content: &mut bool,
+        block: Block, in_pre: usize,
+    ) {
         if (!*line_has_block || *line_open) && !*line_has_content {
             if let Some(last) = blocks.last_mut() {
                 *last = block;
@@ -265,13 +227,12 @@ pub(crate) fn parse_html_with(
         *line_has_block = true;
         *line_open = true;
         *line_has_content = false;
-    };
+    }
 
-    let push_br = |text: &mut String,
-                   blocks: &mut Vec<Block>,
-                   soft_breaks: &mut Vec<u32>,
-                   marks: &mut InlineMarks,
-                   in_pre: usize| {
+    fn push_br(
+        text: &mut String, blocks: &mut Vec<Block>, soft_breaks: &mut Vec<u32>,
+        marks: &mut InlineMarks<'_>, in_pre: usize,
+    ) {
         marks.flush(text.len(), in_pre);
         let blk = blocks.last().copied().unwrap_or(Block::Paragraph);
         text.push('\n');
@@ -280,7 +241,7 @@ pub(crate) fn parse_html_with(
             soft_breaks.push((blocks.len() - 1) as u32);
         }
         marks.restart(text.len());
-    };
+    }
     // A `<br>` (text and block counts where it fell) waiting to see whether text follows it.
     let mut deferred_br: Option<(usize, usize)> = None;
 
@@ -339,15 +300,19 @@ pub(crate) fn parse_html_with(
                     // Skip until matching `</tag>` (case-insensitive) on raw bytes so multi-byte
                     // UTF-8 inside rawtext is never sliced mid-character, requiring a tag delimiter
                     // immediately after `pat` so `</scripture>` / `</stylex>` do not close early.
+                    let limit = bytes.len().saturating_sub(pat.len());
                     let mut search = i;
                     let mut found = None;
-                    while search + pat.len() < bytes.len() {
+                    while search < limit {
+                        search += find_swar(&bytes[search..limit], |w| swar_eq(w, b'<'), |b| b == b'<');
+                        if search >= limit { break; }
                         let after = search + pat.len();
                         if bytes[search..after].eq_ignore_ascii_case(pat)
                             && (matches!(bytes[after], b'>' | b'/') || bytes[after].is_ascii_whitespace())
                         {
                             // No `>` after this means none after any later match either.
-                            found = bytes[after..].iter().position(|&b| b == b'>').map(|gt| after + gt + 1);
+                            let gt = find_swar(&bytes[after..], |w| swar_eq(w, b'>'), |b| b == b'>');
+                            if after + gt < bytes.len() { found = Some(after + gt + 1); }
                             break;
                         }
                         search += 1;
@@ -390,7 +355,7 @@ pub(crate) fn parse_html_with(
                         if let Some(pill) = cb(src, alt.as_deref()) {
                             let (id, label) = pill.into_parts();
                             if !line_open {
-                                let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
+                                let blk = current_default_block(list_stack, in_pre, in_quote, in_li);
                                 if !line_has_block {
                                     if let Some(last) = blocks.last_mut() {
                                         *last = blk;
@@ -462,10 +427,10 @@ pub(crate) fn parse_html_with(
                         if line_has_content { line_open = false; }
                         None
                     }
-                    Some(KnownTag::Li) => { in_li += 1; Some(current_default_block(&list_stack, in_pre, in_quote, in_li)) }
-                    Some(KnownTag::Blockquote) => { in_quote += 1; Some(current_default_block(&list_stack, in_pre, in_quote, in_li)) }
+                    Some(KnownTag::Li) => { in_li += 1; Some(current_default_block(list_stack, in_pre, in_quote, in_li)) }
+                    Some(KnownTag::Blockquote) => { in_quote += 1; Some(current_default_block(list_stack, in_pre, in_quote, in_li)) }
                     Some(KnownTag::Pre) => { in_pre += 1; Some(Block::Code) }
-                    Some(KnownTag::P | KnownTag::Div) => Some(current_default_block(&list_stack, in_pre, in_quote, in_li)),
+                    Some(KnownTag::P | KnownTag::Div) => Some(current_default_block(list_stack, in_pre, in_quote, in_li)),
                     Some(k @ (KnownTag::H1 | KnownTag::H2 | KnownTag::H3 | KnownTag::H4 | KnownTag::H5 | KnownTag::H6)) => {
                         Some(if in_pre > 0 { Block::Code } else { Block::Heading(k as u8 - KnownTag::H1 as u8 + 1) })
                     }
@@ -474,7 +439,11 @@ pub(crate) fn parse_html_with(
                 if let Some(block) = block {
                     start_new_paragraph(&mut text, &mut blocks, &mut marks, &mut line_has_block, &mut line_open, &mut line_has_content, block, in_pre);
                 }
-                let tag_marks = marks.open(known, attrs, text.len(), in_pre, keep_data_pills);
+                let tag_marks = if in_pre > 0 {
+                    TagMarks::EMPTY
+                } else {
+                    marks.open(known, attrs, text.len(), keep_data_pills)
+                };
                 let tag = match known {
                     Some(k) => { known_open[k as usize] = known_open[k as usize].saturating_add(1); TagKey::Known(k) }
                     None => {
@@ -509,13 +478,20 @@ pub(crate) fn parse_html_with(
                                 *n = n.saturating_sub(1);
                             },
                         }
-                        marks.close(frame.marks, pos, in_pre);
+                        if !frame.marks.is_empty() {
+                            debug_assert_eq!(in_pre, 0);
+                            marks.close(frame.marks, pos, in_pre);
+                        }
                         if let TagKey::Known(k) = frame.tag {
                             match k {
                                 KnownTag::Ul | KnownTag::Ol => { list_stack.pop(); line_open = false; }
                                 KnownTag::Li => { in_li = in_li.saturating_sub(1); line_open = false; }
                                 KnownTag::Blockquote => { in_quote = in_quote.saturating_sub(1); line_open = false; }
-                                KnownTag::Pre => { in_pre = in_pre.saturating_sub(1); line_open = false; }
+                                KnownTag::Pre => {
+                                    in_pre = in_pre.saturating_sub(1);
+                                    if in_pre == 0 { marks.restart(pos); }
+                                    line_open = false;
+                                }
                                 KnownTag::P | KnownTag::Div | KnownTag::H1 | KnownTag::H2
                                 | KnownTag::H3 | KnownTag::H4 | KnownTag::H5 | KnownTag::H6 => line_open = false,
                                 _ => {}
@@ -531,36 +507,7 @@ pub(crate) fn parse_html_with(
             i = next_lt;
             let decoded = decode_entities_cow(raw_slice);
             if in_pre > 0 {
-                // Inside `<pre>`, preserve whitespace and split newlines into `Block::Code` paragraphs.
-                let mut chars = decoded.chars().peekable();
-                while let Some(c) = chars.next() {
-                    if c == '\r' {
-                        if chars.peek() == Some(&'\n') {
-                            continue;
-                        }
-                        text.push('\n');
-                        blocks.push(Block::Code);
-                        line_has_block = true;
-                        line_open = false;
-                        line_has_content = false;
-                    } else if c == '\n' {
-                        // Ignore a single leading newline immediately after `<pre>`
-                        if line_open && !line_has_content {
-                            line_open = false;
-                            continue;
-                        }
-                        text.push('\n');
-                        blocks.push(Block::Code);
-                        line_has_block = true;
-                        line_open = false;
-                        line_has_content = false;
-                    } else if c == '\t' || !c.is_control() {
-                        text.push(c);
-                        line_has_block = true;
-                        line_open = false;
-                        line_has_content = true;
-                    }
-                }
+                append_pre_text(&decoded, &mut text, &mut blocks, &mut line_has_block, &mut line_open, &mut line_has_content);
             } else {
                 let dec_bytes = decoded.as_bytes();
                 let ws_end = dec_bytes.iter().take_while(|&&b| is_ascii_flow_ws(b)).count();
@@ -581,7 +528,7 @@ pub(crate) fn parse_html_with(
                     }
                 }
                 if !line_open && !decoded.is_empty() && (!line_has_block || line_has_content) {
-                    let blk = current_default_block(&list_stack, in_pre, in_quote, in_li);
+                    let blk = current_default_block(list_stack, in_pre, in_quote, in_li);
                     if !line_has_block {
                         if let Some(last) = blocks.last_mut() {
                             *last = blk;
@@ -632,7 +579,51 @@ pub(crate) fn parse_html_with(
         blocks.pop();
     }
 
-    TextEdit::from_parsed_html(text, marks, blocks, soft_breaks)
+    (text, marks, blocks, soft_breaks)
+}
+
+/// Bulk-appends printable ASCII (`0x20..=0x7E`) and tab runs inside `<pre>`, splitting `\r`/`\n`
+/// into `Block::Code` lines while ignoring a single leading `\n` (or `\r\n`) after `<pre>`.
+fn append_pre_text(
+    decoded: &str, text: &mut String, blocks: &mut Vec<Block>,
+    line_has_block: &mut bool, line_open: &mut bool, line_has_content: &mut bool,
+) {
+    let bytes = decoded.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let run_len = find_swar(&bytes[pos..], swar_non_pre_bulk, |b| !matches!(b, 0x20..=0x7e | b'\t'));
+        if run_len > 0 {
+            text.push_str(&decoded[pos..pos + run_len]);
+            (*line_has_block, *line_open, *line_has_content) = (true, false, true);
+            pos += run_len;
+            if pos >= bytes.len() { break; }
+        }
+        let b = bytes[pos];
+        if b == b'\r' {
+            if bytes.get(pos + 1) != Some(&b'\n') {
+                text.push('\n');
+                blocks.push(Block::Code);
+                (*line_has_block, *line_open, *line_has_content) = (true, false, false);
+            }
+            pos += 1;
+        } else if b == b'\n' {
+            if *line_open && !*line_has_content { *line_open = false; } else {
+                text.push('\n');
+                blocks.push(Block::Code);
+                (*line_has_block, *line_open, *line_has_content) = (true, false, false);
+            }
+            pos += 1;
+        } else if b < 0x80 {
+            pos += 1;
+        } else {
+            let Some(ch) = decoded[pos..].chars().next() else { break };
+            if !ch.is_control() {
+                text.push(ch);
+                (*line_has_block, *line_open, *line_has_content) = (true, false, true);
+            }
+            pos += ch.len_utf8();
+        }
+    }
 }
 
 /// Bulk-appends printable non-space ASCII runs (`0x21..=0x7E`), collapses whitespace to `' '`,
@@ -740,3 +731,5 @@ fn split_trailing_slash(attrs: &str) -> (&str, bool) {
 
 #[cfg(test)]
 mod fast_tests;
+#[cfg(test)]
+mod paste_fast_tests;

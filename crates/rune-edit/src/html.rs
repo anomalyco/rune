@@ -300,8 +300,10 @@ fn extract_attr<'a>(attrs: &'a str, name: &str) -> Option<Cow<'a, str>> {
     None
 }
 
+const MARK_KIND_COUNT: usize = 8;
+
 /// Parses inline CSS `style="..."` for `font-weight`, `font-style`, `text-decoration`, and `color`.
-fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
+fn parse_style_marks(style: &str, add: &mut [Option<Mark>; MARK_KIND_COUNT], remove: &mut u8) {
     for decl in style.split(';') {
         let Some((prop, val)) = decl.split_once(':') else { continue };
         let prop = prop.trim();
@@ -314,37 +316,38 @@ fn parse_style_marks(style: &str, add: &mut Vec<Mark>, remove: &mut Vec<Mark>) {
                 || v.eq_ignore_ascii_case("bolder")
                 || weight.is_some_and(|w| w >= 600.0)
             {
-                add.push(Mark::Bold);
+                add[Mark::Bold.kind_order() as usize] = Some(Mark::Bold);
             } else if v.eq_ignore_ascii_case("normal")
                 || v.eq_ignore_ascii_case("lighter")
                 || weight.is_some_and(|w| w < 600.0)
             {
-                remove.push(Mark::Bold);
+                *remove |= 1u8 << Mark::Bold.kind_order();
             }
         } else if prop.eq_ignore_ascii_case("font-style") {
             let v = val.split_whitespace().next().unwrap_or("");
             if v.eq_ignore_ascii_case("italic") || v.eq_ignore_ascii_case("oblique") {
-                add.push(Mark::Italic);
+                add[Mark::Italic.kind_order() as usize] = Some(Mark::Italic);
             } else if v.eq_ignore_ascii_case("normal") {
-                remove.push(Mark::Italic);
+                *remove |= 1u8 << Mark::Italic.kind_order();
             }
         } else if prop.eq_ignore_ascii_case("text-decoration")
             || prop.eq_ignore_ascii_case("text-decoration-line")
         {
             for tok in val.split_whitespace() {
                 if tok.eq_ignore_ascii_case("underline") {
-                    add.push(Mark::Underline);
+                    add[Mark::Underline.kind_order() as usize] = Some(Mark::Underline);
                 } else if tok.eq_ignore_ascii_case("line-through") {
-                    add.push(Mark::Strike);
+                    add[Mark::Strike.kind_order() as usize] = Some(Mark::Strike);
                 } else if tok.eq_ignore_ascii_case("none") {
-                    remove.push(Mark::Underline);
-                    remove.push(Mark::Strike);
+                    *remove |= (1u8 << Mark::Underline.kind_order()) | (1u8 << Mark::Strike.kind_order());
                 }
             }
         } else if prop.eq_ignore_ascii_case("color")
             && let Some(hex) = color::parse_css_color(val)
         {
-            add.push(Mark::Color(hex));
+            let mark = Mark::Color(hex);
+            let slot = mark.kind_order() as usize;
+            add[slot] = Some(mark);
         }
     }
 }
