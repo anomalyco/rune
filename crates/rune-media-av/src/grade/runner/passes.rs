@@ -1,6 +1,6 @@
 //! Encode one scheduled render pass and manage the shared stride-aligned uniform slab.
 
-use super::binds::{LutBind, UniformBinding, uniform_entry};
+use super::binds::{BindRef, LutBind, UniformBinding, uniform_entry};
 use super::{GradeError, GradeInput, GradeRunner, ScheduledStep};
 use crate::grade::lut::LutInterpolation;
 use crate::grade::params::{GradeStage, GradingSpace};
@@ -9,17 +9,32 @@ use crate::grade::uniforms::{
     blur_uniforms, cdl_uniforms, grain_uniforms, ingest_uniforms, lut_uniforms, primary_uniforms,
     wipe_uniforms,
 };
-use std::num::NonZeroU64;
 
 /// Minimum slot capacity allocated for the shared per-runner uniform slab.
 pub(crate) const MIN_UNIFORM_SLOTS: usize = 4;
 
 const UNIFORM_SIZE_USIZE: usize = UNIFORM_SIZE_BYTES as usize;
 
-/// Destination attachment and uniform slot index for one encoded fullscreen pass.
+/// Destination attachment selector for a prepared fullscreen pass recorded after uniform upload.
 #[derive(Clone, Copy)]
-pub(super) struct PassTarget<'a> {
-    pub(super) view: &'a rune_gpu::TextureView,
+pub(super) enum PassDst {
+    Output,
+    Secondary,
+    PingPong(usize),
+}
+
+/// Fully resolved render pass queued before flushing the uniform slab and opening render passes.
+pub(super) struct PreparedPass {
+    pub(super) label: &'static str,
+    pub(super) dst: PassDst,
+    pub(super) pipeline: rune_gpu::RenderPipeline,
+    pub(super) bind: rune_gpu::BindGroup,
+}
+
+/// Destination attachment selector and uniform slot index for one prepared fullscreen pass.
+#[derive(Clone, Copy)]
+pub(super) struct PassTarget {
+    pub(super) dst: PassDst,
     pub(super) format: rune_gpu::TextureFormat,
     pub(super) uniform_idx: usize,
 }
@@ -34,7 +49,7 @@ pub(super) struct PassInputs<'a> {
 
 struct SinglePassSpec<'a> {
     pass: BuiltInPass,
-    label: &'a str,
+    label: &'static str,
     uniforms: &'a PassUniforms,
 }
 
@@ -200,7 +215,11 @@ impl UniformSlab {
         Ok(UniformBinding { slot, buffer, offset: offset_u64 })
     }
 
-    /// Uploads slots `0..pass_count` to the GPU slab in a single `Queue::write_buffer_with` call.
+    /// Uploads slots `0..pass_count` to the GPU slab in a single `Queue::write_buffer` call.
+    ///
+    /// Must run before recording the first render pass referencing the slab so Metal can take its
+    /// direct idle-write or spare-storage-swap path instead of allocating a per-frame staging
+    /// buffer and blit once a recorded pass retains the slab.
     pub(super) fn flush(&self, queue: &rune_gpu::Queue, pass_count: usize) {
         if pass_count == 0 {
             return;
@@ -208,10 +227,7 @@ impl UniformSlab {
         let Some(buffer) = self.buffer.as_deref() else { return };
         let used_bytes = pass_count * (self.stride as usize);
         let Some(src) = self.staging.get(..used_bytes) else { return };
-        let Some(size) = NonZeroU64::new(used_bytes as u64) else { return };
-        if let Some(mut view) = queue.write_buffer_with(buffer, 0, size) {
-            view.copy_from_slice(src);
-        }
+        queue.write_buffer(buffer, 0, src);
     }
 
     #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -227,20 +243,18 @@ impl UniformSlab {
 }
 
 impl GradeRunner {
-    pub(super) fn encode_input_pass(
+    pub(super) fn prepare_input_pass(
         &mut self,
         device: &rune_gpu::Device,
-        encoder: &mut rune_gpu::CommandEncoder,
         input: &GradeInput<'_>,
         space: GradingSpace,
-        target: PassTarget<'_>,
-    ) -> Result<(), GradeError> {
+        target: PassTarget,
+    ) -> Result<PreparedPass, GradeError> {
         match input {
             GradeInput::Texture2d { view, size } => {
                 let uniforms = PassUniforms::default();
-                self.encode_single_pass(
+                self.prepare_single_pass(
                     device,
-                    encoder,
                     SinglePassSpec { pass: BuiltInPass::Blit, label: "grade blit", uniforms: &uniforms },
                     view,
                     *size,
@@ -252,38 +266,35 @@ impl GradeRunner {
                     self.uniforms.write_slot(target.uniform_idx, &ingest_uniforms(imported, space))?;
                 let pipeline =
                     self.pipelines.get_builtin(device, BuiltInPass::Ingest, target.format)?;
-                let bind = self.bind_cache.ingest_bind_group(
+                let bind = match self.bind_cache.ingest_bind_group(
                     device,
                     &self.pipelines.dual_bgl,
                     &self.sampler_linear,
                     uniform,
                     imported,
-                );
-                record_fullscreen_pass(encoder, "grade ingest", target.view, &pipeline, &bind);
-                Ok(())
+                ) {
+                    BindRef::Cached(bg) => bg.clone(),
+                    BindRef::Owned(bg) => bg,
+                };
+                Ok(PreparedPass { label: "grade ingest", dst: target.dst, pipeline, bind })
             }
-            GradeInput::External(ext) => self.encode_external_resource(
+            GradeInput::External(ext) => {
+                self.prepare_external_resource(device, ext.binding_resource(), target)
+            }
+            GradeInput::RawExternal { texture, .. } => self.prepare_external_resource(
                 device,
-                encoder,
-                ext.binding_resource(),
-                target,
-            ),
-            GradeInput::RawExternal { texture, .. } => self.encode_external_resource(
-                device,
-                encoder,
                 rune_gpu::BindingResource::ExternalTexture(texture),
                 target,
             ),
         }
     }
 
-    fn encode_external_resource(
+    fn prepare_external_resource(
         &mut self,
         device: &rune_gpu::Device,
-        encoder: &mut rune_gpu::CommandEncoder,
         resource: rune_gpu::BindingResource<'_>,
-        target: PassTarget<'_>,
-    ) -> Result<(), GradeError> {
+        target: PassTarget,
+    ) -> Result<PreparedPass, GradeError> {
         let (bgl, pipeline) = self.pipelines.get_external(device, target.format)?;
         let uniform = self.uniforms.write_slot(target.uniform_idx, &PassUniforms::default())?;
         // WebGPU external textures are valid only for the synchronous frame turn; never cache.
@@ -299,68 +310,66 @@ impl GradeRunner {
                 },
             ],
         });
-        record_fullscreen_pass(encoder, "grade external", target.view, &pipeline, &bind);
-        Ok(())
+        Ok(PreparedPass { label: "grade external", dst: target.dst, pipeline, bind })
     }
 
-    fn encode_single_pass(
+    fn prepare_single_pass(
         &mut self,
         device: &rune_gpu::Device,
-        encoder: &mut rune_gpu::CommandEncoder,
         spec: SinglePassSpec<'_>,
         src_view: &rune_gpu::TextureView,
         size: [u32; 2],
-        target: PassTarget<'_>,
-    ) -> Result<(), GradeError> {
+        target: PassTarget,
+    ) -> Result<PreparedPass, GradeError> {
         let uniform = self.uniforms.write_slot(target.uniform_idx, spec.uniforms)?;
-        let pipe = self.pipelines.get_builtin(device, spec.pass, target.format)?;
-        let bind = self.bind_cache.single_bind_group(
-            device,
-            &self.pipelines.single_bgl,
-            &self.sampler_linear,
-            uniform,
-            src_view,
-            size,
-        );
-        record_fullscreen_pass(encoder, spec.label, target.view, &pipe, bind);
-        Ok(())
+        let pipeline = self.pipelines.get_builtin(device, spec.pass, target.format)?;
+        let bind = self
+            .bind_cache
+            .single_bind_group(
+                device,
+                &self.pipelines.single_bgl,
+                &self.sampler_linear,
+                uniform,
+                src_view,
+                size,
+            )
+            .clone();
+        Ok(PreparedPass { label: spec.label, dst: target.dst, pipeline, bind })
     }
 
-    pub(super) fn encode_stage_step(
+    pub(super) fn prepare_stage_step(
         &mut self,
         gpu: (&rune_gpu::Device, &rune_gpu::Queue),
-        encoder: &mut rune_gpu::CommandEncoder,
         step: ScheduledStep,
         stages: &[GradeStage],
         inputs: PassInputs<'_>,
-        target: PassTarget<'_>,
-    ) -> Result<(), GradeError> {
+        target: PassTarget,
+    ) -> Result<Option<PreparedPass>, GradeError> {
         let (device, queue) = gpu;
         let (src_view, secondary_view, size) = (inputs.src_view, inputs.secondary_view, inputs.size);
         match step {
-            ScheduledStep::IngestPrimary => Ok(()),
+            ScheduledStep::IngestPrimary => Ok(None),
             ScheduledStep::BlurH(idx) | ScheduledStep::BlurV(idx) => {
-                let Some(GradeStage::Blur(b)) = stages.get(idx) else { return Ok(()) };
+                let Some(GradeStage::Blur(b)) = stages.get(idx) else { return Ok(None) };
                 let horizontal = matches!(step, ScheduledStep::BlurH(_));
                 let uniforms = blur_uniforms(b, size, horizontal);
                 let label = if horizontal { "grade blur H" } else { "grade blur V" };
-                self.encode_single_pass(
+                self.prepare_single_pass(
                     device,
-                    encoder,
                     SinglePassSpec { pass: BuiltInPass::Blur, label, uniforms: &uniforms },
                     src_view,
                     size,
                     target,
                 )
+                .map(Some)
             }
             ScheduledStep::Stage(idx) => {
-                let Some(stage) = stages.get(idx) else { return Ok(()) };
+                let Some(stage) = stages.get(idx) else { return Ok(None) };
                 match stage {
                     GradeStage::Primary(p) => {
                         let uniforms = primary_uniforms(p);
-                        self.encode_single_pass(
+                        self.prepare_single_pass(
                             device,
-                            encoder,
                             SinglePassSpec {
                                 pass: BuiltInPass::Primary,
                                 label: "grade primary",
@@ -370,12 +379,12 @@ impl GradeRunner {
                             size,
                             target,
                         )
+                        .map(Some)
                     }
                     GradeStage::Cdl(c) => {
                         let uniforms = cdl_uniforms(c);
-                        self.encode_single_pass(
+                        self.prepare_single_pass(
                             device,
-                            encoder,
                             SinglePassSpec {
                                 pass: BuiltInPass::Cdl,
                                 label: "grade cdl",
@@ -385,12 +394,12 @@ impl GradeRunner {
                             size,
                             target,
                         )
+                        .map(Some)
                     }
                     GradeStage::Grain(g) => {
                         let uniforms = grain_uniforms(g, size);
-                        self.encode_single_pass(
+                        self.prepare_single_pass(
                             device,
-                            encoder,
                             SinglePassSpec {
                                 pass: BuiltInPass::Grain,
                                 label: "grade grain",
@@ -400,8 +409,9 @@ impl GradeRunner {
                             size,
                             target,
                         )
+                        .map(Some)
                     }
-                    GradeStage::Blur(_) => Ok(()),
+                    GradeStage::Blur(_) => Ok(None),
                     GradeStage::Lut3d(stage) => {
                         let uniform =
                             self.uniforms.write_slot(target.uniform_idx, &lut_uniforms(stage))?;
@@ -419,40 +429,44 @@ impl GradeRunner {
                             LutInterpolation::Trilinear => BuiltInPass::LutTrilinear,
                             LutInterpolation::Tetrahedral => BuiltInPass::LutTetrahedral,
                         };
-                        let pipe = self.pipelines.get_builtin(device, pass, target.format)?;
-                        let bind = self.bind_cache.lut_bind_group(
-                            device,
-                            &self.pipelines.lut_bgl,
-                            uniform,
-                            LutBind {
-                                sampler_linear: &self.sampler_linear,
-                                sampler_lut: &self.sampler_lut,
-                                src_view,
-                                lut_view: &lut_view,
-                                lut_hash: stage.lut.content_hash(),
-                                lut_format: self.config.lut_format,
-                                size,
-                            },
-                        );
-                        record_fullscreen_pass(encoder, "grade lut3d", target.view, &pipe, bind);
-                        Ok(())
+                        let pipeline = self.pipelines.get_builtin(device, pass, target.format)?;
+                        let bind = self
+                            .bind_cache
+                            .lut_bind_group(
+                                device,
+                                &self.pipelines.lut_bgl,
+                                uniform,
+                                LutBind {
+                                    sampler_linear: &self.sampler_linear,
+                                    sampler_lut: &self.sampler_lut,
+                                    src_view,
+                                    lut_view: &lut_view,
+                                    lut_hash: stage.lut.content_hash(),
+                                    lut_format: self.config.lut_format,
+                                    size,
+                                },
+                            )
+                            .clone();
+                        Ok(Some(PreparedPass { label: "grade lut3d", dst: target.dst, pipeline, bind }))
                     }
                     GradeStage::Wipe(w) => {
                         let sec = secondary_view.ok_or(GradeError::MissingSecondaryInput)?;
                         let uniform =
                             self.uniforms.write_slot(target.uniform_idx, &wipe_uniforms(w))?;
-                        let pipe =
+                        let pipeline =
                             self.pipelines.get_builtin(device, BuiltInPass::Wipe, target.format)?;
-                        let bind = self.bind_cache.dual_bind_group(
-                            device,
-                            &self.pipelines.dual_bgl,
-                            &self.sampler_linear,
-                            uniform,
-                            [src_view, sec],
-                            size,
-                        );
-                        record_fullscreen_pass(encoder, "grade wipe", target.view, &pipe, bind);
-                        Ok(())
+                        let bind = self
+                            .bind_cache
+                            .dual_bind_group(
+                                device,
+                                &self.pipelines.dual_bgl,
+                                &self.sampler_linear,
+                                uniform,
+                                [src_view, sec],
+                                size,
+                            )
+                            .clone();
+                        Ok(Some(PreparedPass { label: "grade wipe", dst: target.dst, pipeline, bind }))
                     }
                     GradeStage::Custom(custom) => {
                         let sec = secondary_view.unwrap_or(src_view);
@@ -465,18 +479,20 @@ impl GradeRunner {
                         };
                         let uniform = self.uniforms.write_slot(target.uniform_idx, &u)?;
                         // `GradeRunner::encode_inner` validates every active custom stage once up front.
-                        let pipe =
+                        let pipeline =
                             self.pipelines.get_custom(device, custom, target.format, true)?;
-                        let bind = self.bind_cache.dual_bind_group(
-                            device,
-                            &self.pipelines.dual_bgl,
-                            &self.sampler_linear,
-                            uniform,
-                            [src_view, sec],
-                            size,
-                        );
-                        record_fullscreen_pass(encoder, "grade custom", target.view, &pipe, bind);
-                        Ok(())
+                        let bind = self
+                            .bind_cache
+                            .dual_bind_group(
+                                device,
+                                &self.pipelines.dual_bgl,
+                                &self.sampler_linear,
+                                uniform,
+                                [src_view, sec],
+                                size,
+                            )
+                            .clone();
+                        Ok(Some(PreparedPass { label: "grade custom", dst: target.dst, pipeline, bind }))
                     }
                 }
             }
@@ -484,7 +500,7 @@ impl GradeRunner {
     }
 }
 
-fn record_fullscreen_pass(
+pub(super) fn record_fullscreen_pass(
     encoder: &mut rune_gpu::CommandEncoder,
     label: &str,
     dst_view: &rune_gpu::TextureView,

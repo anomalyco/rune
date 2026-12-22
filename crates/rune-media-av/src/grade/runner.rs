@@ -7,7 +7,7 @@ mod passes;
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) use passes::{MIN_UNIFORM_SLOTS, align_uniform_stride, plan_uniform_slab_slots};
-use passes::{PassInputs, PassTarget, UniformSlab};
+use passes::{PassDst, PassInputs, PassTarget, PreparedPass, UniformSlab, record_fullscreen_pass};
 
 use super::config::{GradeConfig, GradeError};
 use super::params::{GradeChain, GradeStage};
@@ -84,6 +84,7 @@ pub struct GradeRunner {
     sampler_lut: rune_gpu::Sampler,
     uniforms: UniformSlab,
     scheduled_steps: Vec<ScheduledStep>,
+    prepared_passes: Vec<PreparedPass>,
     lut_cache: LutTextureCache,
     bind_cache: binds::BindCache,
 }
@@ -123,6 +124,7 @@ impl GradeRunner {
             sampler_lut: make_sampler("grade 3d lut sampler"),
             uniforms: UniformSlab::new(device),
             scheduled_steps: Vec::new(),
+            prepared_passes: Vec::new(),
             lut_cache: LutTextureCache::new(config.max_cached_luts),
             bind_cache: binds::BindCache::new(),
             config,
@@ -166,6 +168,7 @@ impl GradeRunner {
         self.pool.clear();
         self.uniforms.clear();
         self.scheduled_steps = Vec::new();
+        self.prepared_passes = Vec::new();
         self.bind_cache.clear();
         self.bind_cache.sync_pool_evictions(self.pool.stats().evictions);
     }
@@ -196,13 +199,6 @@ impl GradeRunner {
         Ok(())
     }
 
-    fn shrink_steps_scratch(&mut self) {
-        let floor = self.scheduled_steps.len().max(MIN_STEP_SCRATCH_CAP);
-        if floor.checked_mul(4).is_some_and(|lim| self.scheduled_steps.capacity() >= lim) {
-            self.scheduled_steps.shrink_to(floor);
-        }
-    }
-
     /// Encodes the ordered grading and compositing chain into `encoder` without CPU readback.
     ///
     /// When `chain.is_identity()` is `true`, intermediate targets are completely bypassed and a
@@ -221,6 +217,8 @@ impl GradeRunner {
         rune_staging::track_encoder(encoder);
         self.bind_cache.begin_frame(self.pool.stats().evictions);
         let res = self.encode_inner(device, queue, encoder, (primary, secondary), chain, output);
+        self.prepared_passes.clear();
+        shrink_scratch(&mut self.prepared_passes, res.as_ref().map_or(0, |(n, _)| *n));
         self.pool.release_all();
         self.bind_cache.end_frame(self.pool.stats().evictions);
         res.map(|(passes_executed, bypassed)| GradePassReport {
@@ -351,27 +349,27 @@ impl GradeRunner {
         }
         if needs_secondary && secondary.is_none() {
             self.scheduled_steps.clear();
-            self.shrink_steps_scratch();
+            shrink_scratch(&mut self.scheduled_steps, 0);
             return Err(GradeError::MissingSecondaryInput);
         }
         if let Some(err) = first_invalid {
             self.scheduled_steps.clear();
-            self.shrink_steps_scratch();
+            shrink_scratch(&mut self.scheduled_steps, 0);
             return Err(err);
         }
 
         let total_steps = self.scheduled_steps.len();
-        self.shrink_steps_scratch();
+        shrink_scratch(&mut self.scheduled_steps, total_steps);
         if total_steps <= usize::from(!primary_is_plain) {
             self.prepare_uniform_slab(device, 1)?;
-            self.encode_input_pass(
+            let pass = self.prepare_input_pass(
                 device,
-                encoder,
                 &primary,
                 chain.space,
-                PassTarget { view: output.view, format: output.format, uniform_idx: 0 },
+                PassTarget { dst: PassDst::Output, format: output.format, uniform_idx: 0 },
             )?;
             self.uniforms.flush(queue, 1);
+            record_fullscreen_pass(encoder, pass.label, output.view, &pass.pipeline, &pass.bind);
             return Ok((1, true));
         }
 
@@ -409,15 +407,18 @@ impl GradeRunner {
             .map(|slot| self.pool.view(slot).cloned().ok_or(GradeError::ZeroDimensions))
             .transpose()?;
 
+        self.prepared_passes.clear();
         let mut uniform_idx = 0usize;
-        if let (Some(sec), Some(dst_view)) = (secondary.as_ref(), sec_view_owned.as_ref()) {
-            self.encode_input_pass(
+        if let Some(sec) = secondary.as_ref()
+            && sec_view_owned.is_some()
+        {
+            let pass = self.prepare_input_pass(
                 device,
-                encoder,
                 sec,
                 chain.space,
-                PassTarget { view: dst_view, format: inter_fmt, uniform_idx },
+                PassTarget { dst: PassDst::Secondary, format: inter_fmt, uniform_idx },
             )?;
+            self.prepared_passes.push(pass);
             uniform_idx += 1;
         }
 
@@ -438,16 +439,19 @@ impl GradeRunner {
             let is_last = step_idx + 1 == total_steps;
             let dst_format = if is_last { output.format } else { inter_fmt };
             let write_ping = next_write_ping;
-            let dst_view: &rune_gpu::TextureView = if is_last {
-                output.view
+            let dst = if is_last {
+                PassDst::Output
             } else {
-                slot_views[write_ping].as_ref().ok_or(GradeError::ZeroDimensions)?
+                if slot_views[write_ping].is_none() {
+                    return Err(GradeError::ZeroDimensions);
+                }
+                PassDst::PingPong(write_ping)
             };
-            let target = PassTarget { view: dst_view, format: dst_format, uniform_idx };
+            let target = PassTarget { dst, format: dst_format, uniform_idx };
 
-            match step {
+            let prepared = match step {
                 ScheduledStep::IngestPrimary => {
-                    self.encode_input_pass(device, encoder, &primary, chain.space, target)?;
+                    Some(self.prepare_input_pass(device, &primary, chain.space, target)?)
                 }
                 _ => {
                     let src_view: &rune_gpu::TextureView = match read_ping {
@@ -457,18 +461,20 @@ impl GradeRunner {
                             _ => return Err(GradeError::ZeroDimensions),
                         },
                     };
-                    self.encode_stage_step(
+                    self.prepare_stage_step(
                         (device, queue),
-                        encoder,
                         step,
                         &chain.stages,
                         PassInputs { src_view, secondary_view: secondary_view_ref, size: output.size },
                         target,
-                    )?;
+                    )?
                 }
-            }
+            };
 
-            uniform_idx += 1;
+            if let Some(pass) = prepared {
+                self.prepared_passes.push(pass);
+                uniform_idx += 1;
+            }
             if !is_last {
                 read_ping = Some(write_ping);
                 if ping_pong[1].is_some() {
@@ -478,7 +484,31 @@ impl GradeRunner {
         }
 
         debug_assert_eq!(uniform_idx, total_passes);
+        debug_assert_eq!(self.prepared_passes.len(), uniform_idx);
+        // Upload once after all fallible pass preparation succeeds and before recording the first
+        // render pass so Metal keeps its direct idle-write / spare-storage-swap path.
         self.uniforms.flush(queue, uniform_idx);
+        for pass in self.prepared_passes.drain(..) {
+            let dst_view = match pass.dst {
+                PassDst::Output => output.view,
+                PassDst::Secondary => {
+                    let Some(v) = sec_view_owned.as_ref() else { continue };
+                    v
+                }
+                PassDst::PingPong(idx) => {
+                    let Some(v) = slot_views.get(idx).and_then(Option::as_ref) else { continue };
+                    v
+                }
+            };
+            record_fullscreen_pass(encoder, pass.label, dst_view, &pass.pipeline, &pass.bind);
+        }
         Ok((uniform_idx, false))
+    }
+}
+
+fn shrink_scratch<T>(buf: &mut Vec<T>, used: usize) {
+    let floor = used.max(MIN_STEP_SCRATCH_CAP);
+    if floor.checked_mul(4).is_some_and(|lim| buf.capacity() >= lim) {
+        buf.shrink_to(floor);
     }
 }
