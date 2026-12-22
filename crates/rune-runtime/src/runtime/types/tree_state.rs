@@ -478,7 +478,7 @@ impl TreeState {
         let margin = |k: Option<&str>| k == Some("playground-margin");
         let wraps =
             |k: &str| k == "playground-closed" || margin(Some(k)) || crate::runtime::tooling_hooks::is_playground_stage(k);
-        self.app_root = self
+        let app_root = self
             .walk_nodes()
             .find_map(|(i, n)| {
                 (!margin(n.key.as_deref())
@@ -489,6 +489,7 @@ impl TreeState {
                 .then_some(i)
             })
             .unwrap_or(view_root);
+        self.app_root = app_root;
     }
 
     /// The kept key index, when `nodes` are the current nodes as of `commit`.
