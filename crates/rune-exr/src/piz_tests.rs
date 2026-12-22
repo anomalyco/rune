@@ -7,6 +7,7 @@ use crate::error::ExrError;
 use crate::piz::{
     HUF_DECBITS, HUF_DECSIZE, HufBitReader, LongCode, huf_build_dec_table,
     huf_canonical_code_table, huf_decode, reverse_lut_from_bitmap,
+    reverse_lut_from_bitmap_window, wav2_decode,
 };
 
 fn lcg(state: &mut u64) -> u64 {
@@ -230,4 +231,286 @@ fn huf_decode_max_len_58_across_alignments_and_errors() {
     assert_eq!(huf_decode(&[], 0, 3, &inc_hdec, &[], &mut []), Ok(()));
     assert_eq!(huf_decode(&[0x00], 0, 3, &inc_hdec, &[], &mut []), Err(ExrError::TrailingData));
     assert_eq!(huf_decode(&[], 1, 3, &inc_hdec, &[], &mut []), Err(ExrError::UnexpectedEof));
+}
+
+fn build_table_from_lengths(lengths: &[u64]) -> (Vec<u64>, Vec<u64>, Vec<LongCode>) {
+    let mut hcode = Vec::from(lengths);
+    let i_m = lengths.len() - 1;
+    huf_canonical_code_table(&mut hcode, 0, i_m).expect("canonical table");
+    let mut hdec = vec![0u64; HUF_DECSIZE];
+    let mut long_counts = vec![0u32; HUF_DECSIZE];
+    let mut long_syms = Vec::new();
+    huf_build_dec_table(&hcode, (0, i_m), &mut hdec, &mut long_counts, &mut long_syms, 0, usize::MAX)
+        .expect("build decode table");
+    (hcode, hdec, long_syms)
+}
+
+fn emit_canonical(bits: &mut Vec<u8>, hcode: &[u64], sym: usize) {
+    let entry = hcode[sym];
+    push_code(bits, entry >> 6, (entry & 63) as u32);
+}
+
+#[test]
+fn huf_decode_fast_loop_transitions_rlc_long_and_14bit() {
+    // 4-symbol 2-bit table: symbols 0..=2 are literals, symbol 3 is RLC (SPECIAL_BIT set).
+    let (hc4, hd4, ls4) = build_table_from_lengths(&[2, 2, 2, 2]);
+    let q = 1usize << (HUF_DECBITS - 2);
+    assert_eq!(hd4[0] & (1u64 << 62), 0);
+    assert_ne!(hd4[3 * q] & (1u64 << 62), 0);
+    for prefix_len in 1..=7usize {
+        let mut bits = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..prefix_len {
+            let s = i % 3;
+            emit_canonical(&mut bits, &hc4, s);
+            want.push(s as u16);
+        }
+        emit_canonical(&mut bits, &hc4, 3);
+        push_code(&mut bits, 5, 8);
+        let prev = *want.last().expect("non-empty prefix");
+        want.resize(want.len() + 5, prev);
+        for i in 0..36usize {
+            let s = (i + 1) % 3;
+            emit_canonical(&mut bits, &hc4, s);
+            want.push(s as u16);
+        }
+        let (data, n_bits) = pack_bits(&bits, 0xFF);
+        let mut out = vec![0xBEEFu16; want.len()];
+        huf_decode(&data, n_bits, 3, &hd4, &ls4, &mut out).expect("decode fast+rlc+fast");
+        assert_eq!(out, want, "rlc transition at prefix_len={prefix_len}");
+    }
+
+    // Transition from the 4-symbol fast loop into >14-bit LONG_BIT codes at each quad lane.
+    let (hc58, hd58, ls58) = build_max_len_58_table();
+    for lane in 0..4usize {
+        for long_sym in [14usize, 28, 57] {
+            let mut bits = Vec::new();
+            let mut want = Vec::new();
+            for i in 0..(4 + lane) {
+                let s = i % 3;
+                emit_canonical(&mut bits, &hc58, s);
+                want.push(s as u16);
+            }
+            emit_canonical(&mut bits, &hc58, long_sym);
+            want.push(long_sym as u16);
+            for i in 0..24usize {
+                let s = (i + 1) % 4;
+                emit_canonical(&mut bits, &hc58, s);
+                want.push(s as u16);
+            }
+            let (data, n_bits) = pack_bits(&bits, 0xFF);
+            let mut out = vec![0xBEEFu16; want.len()];
+            huf_decode(&data, n_bits, 58, &hd58, &ls58, &mut out).expect("decode fast+long+fast");
+            assert_eq!(out, want, "long_sym={long_sym} lane={lane}");
+        }
+    }
+
+    // Kraft-sum-1 table with four 14-bit codes (three literals 12..=14 and RLC 15) plus 1..=7-bit tails.
+    let lengths14 = [1u64, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 14, 14, 14, 14];
+    let (hc14, hd14, ls14) = build_table_from_lengths(&lengths14);
+    for tail_sym in 0..7usize {
+        let mut bits = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..16usize {
+            let s = 12 + (i % 3);
+            emit_canonical(&mut bits, &hc14, s);
+            want.push(s as u16);
+        }
+        emit_canonical(&mut bits, &hc14, tail_sym);
+        want.push(tail_sym as u16);
+        let (data, n_bits) = pack_bits(&bits, 0xFF);
+        assert_eq!(n_bits & 7, tail_sym + 1);
+        let mut out = vec![0u16; want.len()];
+        huf_decode(&data, n_bits, 15, &hd14, &ls14, &mut out).expect("decode 14-bit quads");
+        assert_eq!(out, want, "tail_sym={tail_sym}");
+        assert_eq!(
+            huf_decode(&data, n_bits + 1, 15, &hd14, &ls14, &mut out),
+            Err(ExrError::TrailingData)
+        );
+    }
+}
+
+#[test]
+fn huf_decode_synthetic_hdec_corrupt_mid_quad_and_table_collisions() {
+    let q = 1usize << (HUF_DECBITS - 2);
+    let mut syn = vec![0u64; HUF_DECSIZE];
+    syn[..q].fill((2u64 << 32) | 10);
+    syn[q..2 * q].fill((2u64 << 32) | 20);
+    syn[2 * q..3 * q].fill((2u64 << 32) | 3); // RLC = 3 without SPECIAL_BIT
+
+    for prefix_len in 0..8usize {
+        if prefix_len > 0 {
+            let mut bits = Vec::new();
+            let mut want = Vec::new();
+            for i in 0..prefix_len {
+                push_code(&mut bits, (i & 1) as u64, 2);
+                want.push(if (i & 1) == 0 { 10 } else { 20 });
+            }
+            push_code(&mut bits, 2, 2); // synthetic RLC
+            push_code(&mut bits, 3, 8);
+            let prev = *want.last().expect("prefix");
+            want.resize(want.len() + 3, prev);
+            for _ in 0..32usize {
+                push_code(&mut bits, 0, 2);
+                want.push(10);
+            }
+            let (data, n_bits) = pack_bits(&bits, 0xFF);
+            let mut out = vec![0u16; want.len()];
+            huf_decode(&data, n_bits, 3, &syn, &[], &mut out).expect("synthetic rlc without flag");
+            assert_eq!(out, want);
+        }
+
+        // Corrupt 0 slot mid-quad preserves exact partial output before the failing lane.
+        let mut bad_bits = Vec::new();
+        let mut prefix = Vec::new();
+        for i in 0..prefix_len {
+            push_code(&mut bad_bits, (i & 1) as u64, 2);
+            prefix.push(if (i & 1) == 0 { 10u16 } else { 20u16 });
+        }
+        push_code(&mut bad_bits, 3, 2);
+        for _ in 0..40usize {
+            push_code(&mut bad_bits, 0, 2);
+        }
+        let (bad_data, bad_n_bits) = pack_bits(&bad_bits, 0);
+        let mut partial = vec![0xBEEFu16; 16];
+        assert_eq!(
+            huf_decode(&bad_data, bad_n_bits, 3, &syn, &[], &mut partial),
+            Err(ExrError::InvalidData)
+        );
+        assert_eq!(&partial[..prefix_len], prefix.as_slice(), "corrupt prefix_len={prefix_len}");
+        assert!(partial[prefix_len..].iter().all(|&v| v == 0xBEEF));
+    }
+
+    // Synthetic symbol exceeding u16::MAX without SPECIAL_BIT returns InvalidData mid-quad.
+    syn[3 * q..].fill((2u64 << 32) | (u64::from(u16::MAX) + 1));
+    let mut bits = Vec::new();
+    for _ in 0..5usize {
+        push_code(&mut bits, 0, 2);
+    }
+    push_code(&mut bits, 3, 2);
+    for _ in 0..40usize {
+        push_code(&mut bits, 0, 2);
+    }
+    let (data, n_bits) = pack_bits(&bits, 0);
+    let mut out = vec![0xBEEFu16; 16];
+    assert_eq!(huf_decode(&data, n_bits, 3, &syn, &[], &mut out), Err(ExrError::InvalidData));
+    assert_eq!(&out[..5], &[10, 10, 10, 10, 10]);
+    assert!(out[5..].iter().all(|&v| v == 0xBEEF));
+
+    // Shorter code spanning an occupied slot at start + 1 (short or long) must fail.
+    let mut hdec = vec![0u64; HUF_DECSIZE];
+    let mut lc = vec![0u32; HUF_DECSIZE];
+    let mut ls = Vec::new();
+    let short_collide = [14u64 | (1u64 << 6), 13u64];
+    assert_eq!(
+        huf_build_dec_table(&short_collide, (0, 1), &mut hdec, &mut lc, &mut ls, 0, usize::MAX),
+        Err(ExrError::InvalidData)
+    );
+    let long_collide = [15u64 | (3u64 << 6), 13u64];
+    assert_eq!(
+        huf_build_dec_table(&long_collide, (0, 1), &mut hdec, &mut lc, &mut ls, 0, usize::MAX),
+        Err(ExrError::InvalidData)
+    );
+}
+
+#[test]
+fn huf_decode_short_buffers_and_small_outputs() {
+    let (hc, hd, ls) = build_table_from_lengths(&[1, 2, 2]);
+    // full_bytes < 8 and >= 8 with 1..=7-bit remainders and short output lengths 1..=3.
+    for count in 1..=48usize {
+        let mut bits = Vec::new();
+        let mut want = Vec::new();
+        for i in 0..count {
+            let s = usize::from((i % 3) != 0);
+            emit_canonical(&mut bits, &hc, s);
+            want.push(s as u16);
+        }
+        let (data, n_bits) = pack_bits(&bits, 0xFF);
+        let mut out = vec![0u16; count];
+        huf_decode(&data, n_bits, 2, &hd, &ls, &mut out).expect("short decode");
+        assert_eq!(out, want);
+    }
+    let long_data = [0xFFu8; 10];
+    for out_len in 1..=3usize {
+        let mut out = vec![0u16; out_len];
+        assert_eq!(
+            huf_decode(&long_data, 80, 2, &hd, &ls, &mut out),
+            Err(ExrError::TrailingData)
+        );
+    }
+}
+
+#[test]
+fn reverse_lut_from_bitmap_window_matches_full_scan() {
+    let check = |min_nz: usize, slice: &[u8]| {
+        let mut full = [0u8; 8192];
+        full[min_nz..min_nz + slice.len()].copy_from_slice(slice);
+        let expected = ref_reverse_lut(&full);
+        let mut lut = vec![0xBEEFu16; 1 << 16];
+        let max_val = reverse_lut_from_bitmap_window(min_nz, slice, &mut lut);
+        assert_eq!(usize::from(max_val) + 1, expected.len(), "min_nz={min_nz} len={}", slice.len());
+        assert_eq!(&lut[..expected.len()], expected.as_slice());
+        if expected.len() < lut.len() {
+            assert_eq!(lut[expected.len()], 0xBEEF);
+        }
+    };
+    check(0, &[]);
+    check(0, &[0x00]);
+    check(0, &[0x01]);
+    check(0, &[0x03]);
+    check(0, &[0x00, 0x80]);
+    check(0, &[0xFF; 7]);
+    check(0, &[0xFF; 8]);
+    check(0, &[0xFE; 9]);
+    check(5, &[]);
+    check(1, &[0x01]);
+    check(7, &[0x81, 0x42, 0x24]);
+    check(8183, &[0xFF; 9]);
+    check(8184, &[0xFF; 8]);
+    check(8191, &[0x80]);
+    check(4095, &[0x00; 17]);
+
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for _ in 0..64usize {
+        let a = (lcg(&mut seed) >> 51) as usize; // 0..8192
+        let b = (lcg(&mut seed) >> 51) as usize;
+        let (min_nz, max_nz) = if a <= b { (a, b) } else { (b, a) };
+        let len = (max_nz - min_nz + 1).min(33);
+        let mut slice = vec![0u8; len];
+        for byte in &mut slice {
+            *byte = (lcg(&mut seed) >> 56) as u8;
+        }
+        check(min_nz, &slice);
+    }
+}
+
+#[test]
+fn wav2_decode_ox1_matches_ox2_even_and_odd() {
+    let mut seed = 0xCAFE_F00D_1234_5678u64;
+    let dims = [1usize, 2, 3, 4, 5, 7, 8, 9, 16, 17, 33];
+    for &nx in &dims {
+        for &ny in &dims {
+            let src: Vec<u16> = (0..nx * ny).map(|_| (lcg(&mut seed) >> 48) as u16).collect();
+            for max_val in [16_383u16, 16_384] {
+                let mut plain = src.clone();
+                wav2_decode(&mut plain, 0, nx, 1, ny, nx, max_val);
+
+                let mut inter = vec![0xA55Au16; nx * ny * 2];
+                for (i, &v) in src.iter().enumerate() {
+                    inter[i * 2] = v;
+                }
+                wav2_decode(&mut inter, 0, nx, 2, ny, nx * 2, max_val);
+                for i in 0..nx * ny {
+                    assert_eq!(plain[i], inter[i * 2], "nx={nx} ny={ny} max={max_val} i={i}");
+                    assert_eq!(inter[i * 2 + 1], 0xA55A);
+                }
+
+                let mut padded = vec![0x5AA5u16; nx * ny + 10];
+                padded[5..5 + nx * ny].copy_from_slice(&src);
+                wav2_decode(&mut padded, 5, nx, 1, ny, nx, max_val);
+                assert_eq!(&padded[5..5 + nx * ny], plain.as_slice());
+                assert!(padded[..5].iter().chain(&padded[5 + nx * ny..]).all(|&v| v == 0x5AA5));
+            }
+        }
+    }
 }
