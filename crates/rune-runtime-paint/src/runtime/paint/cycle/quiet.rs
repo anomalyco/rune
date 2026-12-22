@@ -156,10 +156,10 @@ fn find_monotone_owner<T>(
 #[inline]
 fn find_owner_checked<T>(
     items: &[T], mono: bool, starts_le: impl Fn(&T) -> bool, contains: impl Fn(&T) -> bool,
-    parent_of: impl Fn(usize) -> Option<usize>,
+    parent_of: impl Fn(usize) -> Option<usize>, mut rev_slots: impl Iterator<Item = usize>,
 ) -> Option<usize> {
     if mono { return find_monotone_owner(items, starts_le, contains, parent_of); }
-    items.iter().enumerate().rev().find_map(|(i, item)| if contains(item) { Some(i) } else { None })
+    rev_slots.find(|&i| items.get(i).is_some_and(&contains))
 }
 
 fn all_quiet_owned(rt: &RuntimeCore, keep: &PaintKeep, a: &[NodeId], b: &[NodeId]) -> bool {
@@ -431,14 +431,16 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if draws.is_empty() { return false; }
         let keep = self.paint.keep.or_init();
         let (recs, extras, tree) = (&keep.recs, &keep.rec_extras, &self.tree);
-        if !keep.is_recording() || recs.len() != tree.slot_cap() {
+        if !keep.is_recording() || recs.len() != tree.slot_cap() || !tree.topo_is_synced() {
             return true;
         }
-        // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached
-        // shrinking, and `recs` is verified non-decreasing by `inst_start` (empty
-        // scroll-fade-blur layers closed before a sticky child skip `unmark_after`, leaving e.g.
-        // `[0, 0, 1, 0]`).
+        // Only use `partition_point` when `draws.len() > 2`, slots are dense live DFS pre-order,
+        // structural guards exclude lifted/cached shrinking, and `recs` is verified non-decreasing
+        // by `inst_start` (empty scroll-fade-blur layers closed before a sticky child skip
+        // `unmark_after`, leaving e.g. `[0, 0, 1, 0]`).
         let mono_recs = draws.len() > 2
+            && keep.cur_dense_preorder
+            && tree.live_len() == recs.len()
             && keep.cur_nodes_gen == Some(self.tree.nodes_gen())
             && self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order)
             && !keep.has_lifted && !self.tree.has_raise && !self.paint.has_lifted_anchors()
@@ -462,9 +464,10 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             let Some(owner) = find_owner_checked(
                 recs, mono_recs, |r| r.inst_start <= layer_idx,
                 |r| r.capture_slot() == 0 && (r.inst_start..r.inst_end(extras)).contains(&layer_idx),
-                |i| tree.node(i).parent(),
+                |i| tree.parent_of(i),
+                tree.walk_nodes_rev().map(|(i, _)| i),
             ) else { return true; };
-            let node = self.tree.node(owner);
+            let Some(node) = self.tree.get_node(owner) else { return true; };
             if recs[owner].id != node.id || node.hidden() { return true; }
             let Some(shader) = node.vis.cold.get().and_then(|vc| vc.shader.as_ref()) else { return true; };
             if shader.has_live() || shader.has_textures() || shader.uses_clock()
@@ -851,10 +854,39 @@ mod tests {
                 find_owner_checked(
                     recs, sorted, |r| r.2 <= layer,
                     |r| r.1 == 0 && (r.2..r.3).contains(&layer), |i| recs[i].0,
+                    (0..recs.len()).rev(),
                 ),
                 want,
                 "layer={layer}",
             );
         }
+    }
+
+    #[test]
+    fn find_owner_checked_skips_dead_slots_and_prefers_recycled_lower_descendant() {
+        // Slot 0: root (0..4), slot 1: recycled child of slot 2 (1..3), slot 2: parent (0..4),
+        // slot 3: dead slot holding a stale matching span (0..4).
+        let recs: &[(Option<usize>, u8, u32, u32)] = &[
+            (None, 0, 0, 4),
+            (Some(2), 0, 1, 3),
+            (Some(0), 0, 0, 4),
+            (None, 0, 0, 4),
+        ];
+        // Reverse live DFS pre-order: child 1 -> parent 2 -> root 0 (dead slot 3 omitted).
+        let rev_live = [1usize, 2, 0];
+        assert_eq!(
+            find_owner_checked(
+                recs, false, |r| r.2 <= 1, |r| r.1 == 0 && (r.2..r.3).contains(&1),
+                |i| recs[i].0, rev_live.iter().copied(),
+            ),
+            Some(1),
+        );
+        assert_eq!(
+            find_owner_checked(
+                recs, false, |r| r.2 == 0, |r| r.1 == 0 && (r.2..r.3).contains(&0),
+                |i| recs[i].0, rev_live.iter().copied(),
+            ),
+            Some(2),
+        );
     }
 }

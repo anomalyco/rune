@@ -1,0 +1,1 @@
+- Runtime / paint: walk live tree slots in reverse DFS pre-order (`TreeState::walk_nodes_rev`) and gate monotone `partition_point` lookup on `cur_dense_preorder && live_len == recs.len()` in `has_dynamic_or_unowned_element_shader`, preventing debug panics on stale dead-slot `PaintKeep::recs` entries and resolving recycled lower-slot shader children correctly (#11803).
