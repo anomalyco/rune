@@ -418,6 +418,59 @@ impl ChunkArena {
         true
     }
 
+    /// Returns packed `(glyph_cap, style_blocks)` across all retained compacted chunk slots,
+    /// excluding evicted holes inside the compact range pools. Used strictly for `4×` shrink
+    /// sizing, never to overwrite `CompactGlyphGpu`'s active-frame residency counters.
+    #[inline]
+    pub(crate) fn packed_compact_usage(&self) -> (u64, u32) {
+        if self.compact.is_none() {
+            return (0, 0);
+        }
+        let mut packed_glyphs = 0u64;
+        let mut styles = 0u32;
+        for s in self.slots.values() {
+            if let Some(cs) = s.compact.as_deref() {
+                packed_glyphs = packed_glyphs.saturating_add(u64::from(cs.glyph_cap));
+                styles = styles.saturating_add(cs.style_blocks);
+            }
+        }
+        (packed_glyphs, styles)
+    }
+
+    /// Drops `self.buffer` during idle trim when no surviving slot holds wide capacity or when the
+    /// allocation is at least `4×` the packed wide capacity (floored at `INITIAL_CHUNK_CAP × 128 B`).
+    ///
+    /// Resets slots and deactivates the arena instead of allocating a replacement buffer while
+    /// idle; callers must invalidate upload baselines and sync the upload heap gauge when this
+    /// returns `true`.
+    pub(crate) fn shrink_oversized_gpu_buffer(&mut self) -> bool {
+        let Some(buf) = self.buffer.as_ref() else {
+            return false;
+        };
+        let packed_wide = self
+            .slots
+            .values()
+            .fold(0u64, |acc, s| acc.saturating_add(u64::from(s.cap)));
+        let min_bytes = (INITIAL_CHUNK_CAP as u64).saturating_mul(size_of::<Instance>() as u64);
+        let used_bytes = packed_wide.saturating_mul(size_of::<Instance>() as u64);
+        let cur_bytes = buf.buffer().size();
+        let drop_oversized = cur_bytes > min_bytes
+            && used_bytes
+                .max(min_bytes)
+                .checked_mul(4)
+                .is_some_and(|threshold| cur_bytes >= threshold);
+        if packed_wide != 0 && !drop_oversized {
+            return false;
+        }
+        self.buffer = None;
+        self.reset_slots();
+        self.deactivate();
+        self.wide.free.shrink_to_fit();
+        self.active_chunks.shrink_to_fit();
+        self.slots.shrink_to_fit();
+        true
+    }
+
     pub(super) fn repack_compact_and_ensure(
         &mut self,
         device: &rune_gpu::Device,

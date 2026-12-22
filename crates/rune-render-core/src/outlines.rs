@@ -3,6 +3,7 @@
 //! replaces it and every bind group is made again.
 
 use std::sync::OnceLock;
+use std::sync::atomic::Ordering;
 
 use rune_paint::atlas::{OUTLINE_MIN_ROWS, OUTLINE_WIDTH, OutlineBacking, OutlineSupport, is_fill_bench_recording};
 use rune_staging::Staging;
@@ -133,6 +134,15 @@ fn clear_last_fill_instances_impl(renderer: &mut Renderer) {
     }
 }
 
+
+#[inline]
+fn is_oversized_4x(cur_bytes: u64, used_bytes: u64, min_bytes: u64) -> bool {
+    cur_bytes > min_bytes
+        && used_bytes
+            .max(min_bytes)
+            .checked_mul(4)
+            .is_some_and(|threshold| cur_bytes >= threshold)
+}
 
 /// Rows the texture starts with (64 KiB), matching [`OUTLINE_MIN_ROWS`].
 pub const MIN_ROWS: u32 = OUTLINE_MIN_ROWS;
@@ -392,14 +402,141 @@ impl Renderer {
         self.uploads.outline_used_rows = rows;
     }
 
-    /// Shrinks oversized glyph atlas pages and idle Windfoil outline textures during `trim_unused`
-    /// and `give_back`, refreshing live layer bindings and releasing stale spare views.
+    /// Shrinks oversized glyph atlas pages, idle Windfoil outline textures, and 4×-oversized GPU
+    /// instance, chunk, compact-glyph, and Windfoil fill buffers during `trim_unused` and
+    /// `give_back`, refreshing live layer bindings and releasing stale spare views.
     #[doc(hidden)]
     pub fn shrink_idle_text_textures(&mut self) {
         self.shrink_oversized_glyph_atlas();
         self.shrink_idle_outlines();
         #[cfg(not(target_arch = "wasm32"))]
         self.trim_damage_unused();
+        self.shrink_idle_gpu_buffers();
+    }
+
+    /// Shrinks 4×-oversized Windfoil fill, wide instance, chunk-arena, and compact-glyph GPU
+    /// buffers at rest once no flushed encoder is outstanding.
+    ///
+    /// Guards each `GrowBuffer::shrink_if_oversized` call behind an explicit `>= 4×` check so
+    /// running after `prune_images` inside `trim_unused` / `give_back` never double-ticks
+    /// `GrowBuffer`'s 2× cooldown hysteresis.
+    fn shrink_idle_gpu_buffers(&mut self) {
+        if self.uploads.unsubmitted_flush.load(Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(Ordering::Acquire) > 0
+        {
+            return;
+        }
+        let Some(device) = self.live_device_for_trim() else {
+            return;
+        };
+        let fill_oversized = matches!(
+            &self.uber,
+            variant::Uber::Windfoil { fill, .. }
+                if is_oversized_4x(fill.buffer_breakdown().2, 0, fill::FILL_INSTANCE_MIN_BYTES)
+        );
+        if fill_oversized {
+            let _ = shrink_fill_if_oversized(self, &device);
+        }
+
+        let was_chunk_active = self.uploads.is_chunk_mode_active();
+        let wide_min = (upload::chunks::INITIAL_CHUNK_CAP as u64)
+            * std::mem::size_of::<Instance>() as u64;
+        let wide_used = if was_chunk_active {
+            0
+        } else {
+            u64::from(self.count).saturating_mul(std::mem::size_of::<Instance>() as u64)
+        };
+        let wide_shrunk = is_oversized_4x(self.instances.buffer().size(), wide_used, wide_min)
+            && self.instances.shrink_if_oversized(&device, wide_used, wide_min);
+
+        let packed_chunk = if was_chunk_active {
+            self.uploads
+                .chunks
+                .as_deref()
+                .map_or((0, 0), upload::chunks::ChunkArena::packed_compact_usage)
+        } else {
+            (0, 0)
+        };
+        let chunk_shrunk = self
+            .uploads
+            .chunks
+            .as_deref_mut()
+            .is_some_and(upload::chunks::ChunkArena::shrink_oversized_gpu_buffer);
+
+        let compact_shrunk =
+            self.shrink_idle_compact_glyphs(&device, was_chunk_active, packed_chunk);
+        if compact_shrunk && let Some(arena) = self.uploads.chunks.as_deref_mut() {
+            arena.invalidate_compact_slots(0);
+            arena.deactivate();
+        }
+        if wide_shrunk || compact_shrunk || (chunk_shrunk && was_chunk_active) {
+            if was_chunk_active && !self.uploads.is_chunk_mode_active() {
+                self.count = 0;
+            }
+            self.forget_instances();
+            #[cfg(not(target_arch = "wasm32"))]
+            self.clear_damage_loop_units();
+        }
+        if compact_shrunk || chunk_shrunk {
+            self.uploads.sync_gauge();
+        }
+    }
+
+    fn shrink_idle_compact_glyphs(
+        &mut self,
+        device: &rune_gpu::Device,
+        was_chunk_active: bool,
+        packed_chunk: (u64, u32),
+    ) -> bool {
+        let (packed_glyphs, packed_styles) = packed_chunk;
+        let chunk_active = self.uploads.is_chunk_mode_active();
+        let count = self.count;
+        let Some(cg) = self.compact_glyphs.active_mut() else {
+            return false;
+        };
+        let (used_glyphs, used_blocks) = if was_chunk_active {
+            if !chunk_active || packed_glyphs == 0 {
+                cg.clear_chunk_usage();
+            }
+            (packed_glyphs, packed_styles)
+        } else if cg.has_chunk_usage() {
+            // `Uploads::shrink_idle` dropped the emptied `ChunkArena` without calling
+            // `forget_compact_glyphs`; release its stale chunk-usage residency counters.
+            cg.clear_chunk_usage();
+            (0, 0)
+        } else if cg.sync.is_synced() {
+            (cg.plan.uploaded_glyph_count() as u64, cg.plan.style_blocks)
+        } else if count == 0 {
+            (0, 0)
+        } else {
+            // `cg.plan` was cleared (e.g. by `prune_images` calling `forget_instances` after
+            // already shrinking against the live plan) while `count > 0` instances remain live.
+            // Keep the current allocation instead of collapsing live demand to `0`.
+            return false;
+        };
+        let vb_over = is_oversized_4x(
+            cg.vertex_buffer.buffer().size(),
+            used_glyphs.saturating_mul(COMPACT_GLYPH_BYTES),
+            draw::compact_glyph::COMPACT_GLYPH_BUFFER_MIN_BYTES,
+        );
+        let sb_over = cg.style_capacity_blocks() > 1
+            && used_blocks
+                .max(1)
+                .checked_mul(4)
+                .is_some_and(|threshold| cg.style_capacity_blocks() >= threshold);
+        if !vb_over && !sb_over {
+            return false;
+        }
+        // Pass `u64::MAX` (`ShrinkPlan::None`) on a style-only shrink so `vertex_buffer` never
+        // shrinks or advances its `2×` cooldown streak; guard `style_buffer` the same way on a
+        // vertex-only shrink.
+        let shrink_glyphs = if vb_over { used_glyphs } else { u64::MAX };
+        let shrink_blocks = if sb_over { used_blocks } else { cg.style_capacity_blocks() };
+        let shrunk = cg.shrink_chunk_buffers_if_oversized(device, shrink_glyphs, shrink_blocks);
+        if shrunk {
+            cg.clear_chunk_usage();
+        }
+        shrunk
     }
 
     /// Transitions `OutlineStore` to `OutlineBacking::Gpu` after `fill_atlas` has
