@@ -183,28 +183,47 @@ fn count_dx12_bindings(
 struct TempCpuHandles<'a> {
     heaps: &'a DescriptorHeaps,
     handles: SmallBuf<CpuHandle, INLINE_BIND_GROUP_SCRATCH>,
+    cursor: usize,
 }
 
 impl<'a> TempCpuHandles<'a> {
     fn with_capacity(heaps: &'a DescriptorHeaps, capacity: usize) -> Self {
-        Self { heaps, handles: SmallBuf::with_capacity(capacity) }
+        Self { heaps, handles: SmallBuf::with_capacity(capacity), cursor: 0 }
+    }
+
+    fn prealloc(
+        heaps: &'a DescriptorHeaps,
+        device: &ID3D12Device,
+        count: usize,
+    ) -> Result<Self, Dx12Error> {
+        let mut this = Self::with_capacity(heaps, count);
+        heaps.cbv_cpu.alloc_batch(device, count, &mut this.handles)?;
+        Ok(this)
     }
 
     fn alloc(&mut self, device: &ID3D12Device) -> Result<D3D12_CPU_DESCRIPTOR_HANDLE, Dx12Error> {
-        let h = self.heaps.cbv_cpu.alloc(device)?;
-        let raw = h.raw;
-        self.handles.push(h);
+        if let Some(h) = self.handles.get(self.cursor) {
+            let raw = h.raw;
+            self.cursor += 1;
+            return Ok(raw);
+        }
+        self.heaps.cbv_cpu.alloc_batch(device, 1, &mut self.handles)?;
+        let raw = self.handles[self.cursor].raw;
+        self.cursor += 1;
         Ok(raw)
     }
 }
 
 impl Drop for TempCpuHandles<'_> {
     fn drop(&mut self) {
-        for h in core::mem::take(&mut self.handles) {
-            // SAFETY: each handle was freshly allocated in `TempCpuHandles::alloc`, is freed once,
-            // and is only copied synchronously via `CopyDescriptors` before drop.
-            unsafe { self.heaps.cbv_cpu.free(h) };
+        if self.handles.is_empty() {
+            return;
         }
+        core::mem::take(&mut self.handles).with_slice(|slice| {
+            // SAFETY: each handle was freshly allocated from `self.heaps.cbv_cpu`, is freed once,
+            // and is only copied synchronously via `CopyDescriptors` before drop.
+            unsafe { self.heaps.cbv_cpu.free_batch(slice) };
+        });
     }
 }
 
@@ -493,7 +512,7 @@ impl Dx12BindGroup {
         let counts = count_dx12_bindings(&desc.layout.entries, desc.entries);
         let mut cpu_handles: SmallVec<D3D12_CPU_DESCRIPTOR_HANDLE, INLINE_BIND_GROUP_SCRATCH> =
             SmallVec::with_capacity(counts.cpu_handles);
-        let mut temp = TempCpuHandles::with_capacity(heaps, counts.temp_cpu_handles);
+        let mut temp = TempCpuHandles::prealloc(heaps, device, counts.temp_cpu_handles)?;
         let mut sampler_indices: SmallVec<u32, INLINE_BIND_GROUP_SCRATCH> =
             SmallVec::with_capacity(counts.samplers);
         let mut dynamic_buffers: SmallVec<DynamicBufferEntry, INLINE_BIND_GROUP_DYNAMIC_BUFFERS> =
