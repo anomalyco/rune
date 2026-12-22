@@ -537,6 +537,29 @@ pub fn distance_to_edge(
     }
 }
 
+/// Returns exact unpadded `[min_x, min_y, max_x, max_y]` extents across all flattened vertices in
+/// `path` (avoiding `f32` `max - min` rounding in [`Path::bounds`]). Returns `None` when `path`
+/// has zero vertices, and `Some([f32::NAN; 4])` if any vertex coordinate is non-finite so callers
+/// retain the path conservatively.
+pub(super) fn path_extents(path: &Path) -> Option<[f32; 4]> {
+    let (mut min_x, mut min_y) = (f32::INFINITY, f32::INFINITY);
+    let (mut max_x, mut max_y) = (f32::NEG_INFINITY, f32::NEG_INFINITY);
+    let mut any = false;
+    for sub in &path.subpaths {
+        for &p in &sub.points {
+            if !p[0].is_finite() || !p[1].is_finite() {
+                return Some([f32::NAN; 4]);
+            }
+            min_x = min_x.min(p[0]);
+            min_y = min_y.min(p[1]);
+            max_x = max_x.max(p[0]);
+            max_y = max_y.max(p[1]);
+            any = true;
+        }
+    }
+    any.then_some([min_x, min_y, max_x, max_y])
+}
+
 /// Computes unpadded conservative world-space extents `[min_x, min_y, max_x, max_y]` for an edge
 /// curve without subtracting `max - min` (avoiding `f32` overflow on extreme endpoints).
 pub(super) fn edge_extents(

@@ -189,7 +189,7 @@ pub(super) fn compute_edge_slots_into(
 pub(super) enum MultigraphBounds {
     /// Policy falls back to the standard [`edge_path`](super::geometry::edge_path).
     Standard,
-    /// Finite AABB `[min_x, min_y, width, height]` covering every route control point and vertex.
+    /// Finite extents `[min_x, min_y, max_x, max_y]` covering every route control point and vertex.
     Conservative([f32; 4]),
     /// Non-finite or overflowing coordinate encountered; caller must not cull early.
     Unknown,
@@ -260,13 +260,7 @@ impl BoundsSink {
         if self.non_finite || !self.any {
             return MultigraphBounds::Unknown;
         }
-        let w = self.max_x - self.min_x;
-        let h = self.max_y - self.min_y;
-        if w.is_finite() && h.is_finite() && (self.min_x + w).is_finite() && (self.min_y + h).is_finite() {
-            MultigraphBounds::Conservative([self.min_x, self.min_y, w, h])
-        } else {
-            MultigraphBounds::Unknown
-        }
+        MultigraphBounds::Conservative([self.min_x, self.min_y, self.max_x, self.max_y])
     }
 }
 
@@ -313,31 +307,33 @@ pub(crate) fn slot_for_edge(edges: &[GraphEdge], target: &GraphEdge) -> EdgeSlot
     }
 }
 
-/// Returns `true` only when `raw` (inflated by `edge_pad` plus `f32` rounding slack in `f64`) is
-/// provably disjoint from `vis`. Any non-finite value, negative extent, or extreme coordinate
-/// returns `false` so callers run exact path construction and `f64` intersection checks.
-pub(super) fn multigraph_bounds_outside_vis(raw: [f32; 4], edge_pad: f64, vis: [f32; 4]) -> bool {
+/// Returns `true` only when `extents` (`[min_x, min_y, max_x, max_y]`, inflated by `edge_pad`
+/// plus `f32` rounding slack in `f64`) is provably disjoint from `vis`. Any non-finite value,
+/// inverted/negative extent, or extreme coordinate returns `false` so callers run exact path
+/// construction and `f64` intersection checks.
+pub(super) fn multigraph_bounds_outside_vis(extents: [f32; 4], edge_pad: f64, vis: [f32; 4]) -> bool {
+    let [x0, y0, x1, y1] = extents;
     if !edge_pad.is_finite()
         || edge_pad < 0.0
-        || raw[2] < 0.0
-        || raw[3] < 0.0
+        || !extents.into_iter().all(f32::is_finite)
+        || !vis.into_iter().all(f32::is_finite)
+        || x1 < x0
+        || y1 < y0
         || vis[2] < 0.0
         || vis[3] < 0.0
-        || !raw.into_iter().all(f32::is_finite)
-        || !vis.into_iter().all(f32::is_finite)
     {
         return false;
     }
-    let (x0, y0, w, h) = (f64::from(raw[0]), f64::from(raw[1]), f64::from(raw[2]), f64::from(raw[3]));
-    let max_coord = x0.abs().max(y0.abs()).max((x0 + w).abs()).max((y0 + h).abs()).max(edge_pad);
+    let (x0, y0, x1, y1) = (f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1));
+    let max_coord = x0.abs().max(y0.abs()).max(x1.abs()).max(y1.abs()).max(edge_pad);
     if max_coord > 1e30 {
         return false;
     }
     // ~84 f32 ULPs + 1e-3 floor absorbs curve-flattening rounding.
     let pad = edge_pad + max_coord * 1e-5 + 1e-3;
     let (bx0, by0) = (f64::from(vis[0]), f64::from(vis[1]));
-    x0 + w + pad < bx0 || x0 - pad > bx0 + f64::from(vis[2])
-        || y0 + h + pad < by0 || y0 - pad > by0 + f64::from(vis[3])
+    x1 + pad < bx0 || x0 - pad > bx0 + f64::from(vis[2])
+        || y1 + pad < by0 || y0 - pad > by0 + f64::from(vis[3])
 }
 
 /// Computes a conservative world-space AABB for a built-in multigraph route without allocating a

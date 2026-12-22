@@ -6,7 +6,7 @@ use rune::{Color, LineCap, LineJoin, Live, LiveShape, Path, Shape, StrokeStyle};
 
 use super::geometry::{
     build_projected_edge_points, edge_extents, fill_standard_edge_path, normalize_rect,
-    opposite_side, projected_edge_path,
+    opposite_side, path_extents, projected_edge_path,
 };
 use super::groups::compute_effective_rects_into;
 use super::look::{EdgeStroke, NodeGraphLook, PortStyle};
@@ -247,14 +247,11 @@ fn padded_box_intersects_vis(
 pub(super) fn path_intersects_vis(
     path: &Path, has_markers: bool, edge_pad: f64, vis: [f32; 4],
 ) -> bool {
-    let Some(raw) = path.bounds() else { return false };
+    let Some([x0, y0, x1, y1]) = path_extents(path) else { return false };
     // Disconnected multi-subpath paths let `find_triangle_base` jump across subpath gaps, so
     // marker wing span is not bounded by `MAX_MARKER_OVERHANG_FACTOR * size`; keep conservatively.
-    if has_markers && path.subpaths.len() > 1 {
-        return true;
-    }
-    let (x0, y0) = (f64::from(raw[0]), f64::from(raw[1]));
-    padded_box_intersects_vis(x0, y0, x0 + f64::from(raw[2]), y0 + f64::from(raw[3]), edge_pad, vis)
+    if has_markers && path.subpaths.len() > 1 { return true; }
+    padded_box_intersects_vis(f64::from(x0), f64::from(y0), f64::from(x1), f64::from(y1), edge_pad, vis)
 }
 
 #[allow(clippy::too_many_arguments)]

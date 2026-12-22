@@ -7,7 +7,7 @@ use std::rc::Rc;
 use rune::shape::{Op, Subpath};
 use rune::{Color, LineCap, LineJoin, Path, Shape, StrokeStyle, Tx};
 
-use super::geometry::{edge_extents, edge_path, extract_path_subpaths, projected_edge_path, rects_intersect};
+use super::geometry::{edge_extents, edge_path, extract_path_subpaths, path_extents, projected_edge_path, rects_intersect};
 use super::layers::{compute_edge_pad, path_intersects_vis};
 use super::markers::{MAX_MARKER_OVERHANG_FACTOR, paint_marker_core, paint_marker_halo, resolve_edge_markers, trim_open_polyline};
 use super::ports::resolve_port_radius;
@@ -144,7 +144,7 @@ fn ref_build_edges_shape(g: &NodeGraphState) -> Shape {
             };
             let [ex0, ey0, ex1, ey1] = edge_extents(edge.style, fw, fs, tw, ts);
             if let Some(cp) = custom {
-                if let Some(raw) = cp.bounds() && ((!markers.is_empty() && cp.subpaths.len() > 1) || box_hits(f64::from(raw[0]), f64::from(raw[1]), f64::from(raw[0]) + f64::from(raw[2]), f64::from(raw[1]) + f64::from(raw[3]))) { buf = paint_world(buf, &cp); }
+                if let Some([cx0, cy0, cx1, cy1]) = path_extents(&cp) && ((!markers.is_empty() && cp.subpaths.len() > 1) || box_hits(f64::from(cx0), f64::from(cy0), f64::from(cx1), f64::from(cy1))) { buf = paint_world(buf, &cp); }
             } else if box_hits(f64::from(ex0), f64::from(ey0), f64::from(ex1), f64::from(ey1)) {
                 if !markers.is_empty() {
                     buf = paint_world(buf, &edge_path(edge.style, fw, fs, tw, ts));
@@ -280,11 +280,11 @@ fn sync_parity_borders_multigraph_nonfinite_and_random() {
         for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
             assert_eq!(routed_multigraph_bounds(EdgeRouting::multigraph(), &dummy, EdgeSlot::SelfLoop { index: 0 }, [bad, 0.0], PortSide::Right, r_ok, [0.0, 0.0], PortSide::Left, r_ok), MultigraphBounds::Unknown);
             assert!(!multigraph_bounds_outside_vis([bad, 0.0, 10.0, 10.0], 24.0, vis));
-            assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 10.0, 10.0], f64::from(bad), vis));
-            assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 10.0, 10.0], 24.0, [bad, 0.0, 10.0, 10.0]));
+            assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 5010.0, 10.0], f64::from(bad), vis));
+            assert!(!multigraph_bounds_outside_vis([5000.0, 0.0, 5010.0, 10.0], 24.0, [bad, 0.0, 10.0, 10.0]));
         }
-        assert!(!multigraph_bounds_outside_vis([f32::MAX, 0.0, 10.0, 10.0], 24.0, vis));
-        for (raw, want) in [([-124.0, 0.0, 0.0, 10.0], false), ([-125.0, 0.0, 0.0, 10.0], true), ([124.0, 0.0, 0.0, 10.0], false), ([125.0, 0.0, 0.0, 10.0], true), ([0.0, -124.0, 10.0, 0.0], false), ([0.0, -125.0, 10.0, 0.0], true), ([0.0, 124.0, 10.0, 0.0], false), ([0.0, 125.0, 10.0, 0.0], true)] {
+        assert!(!multigraph_bounds_outside_vis([f32::MAX, 0.0, f32::MAX, 10.0], 24.0, vis));
+        for (raw, want) in [([-124.0, 0.0, -124.0, 10.0], false), ([-125.0, 0.0, -125.0, 10.0], true), ([124.0, 0.0, 124.0, 10.0], false), ([125.0, 0.0, 125.0, 10.0], true), ([0.0, -124.0, 10.0, -124.0], false), ([0.0, -125.0, 10.0, -125.0], true), ([0.0, 124.0, 10.0, 124.0], false), ([0.0, 125.0, 10.0, 125.0], true)] {
             assert_eq!(multigraph_bounds_outside_vis(raw, 24.0, vis), want);
         }
         let mut ng = NodeGraphState::new().with_edge_routing(EdgeRouting::multigraph()); ng.add_node(make_node("a", [0.0, 0.0], [40.0, 40.0])); ng.add_node(make_node("b", [80.0, 0.0], [40.0, 40.0])); ng.add_edge(GraphEdge::new("e", PortEndpoint::new("a", "r"), PortEndpoint::new("b", "l")));
@@ -318,9 +318,9 @@ fn sync_parity_borders_multigraph_nonfinite_and_random() {
             if let MultigraphBounds::Conservative(raw) = routed_multigraph_bounds(EdgeRouting::multigraph(), &de, slot, [fr[0], fr[1]], fs, fr, [tr[0], tr[1]], ts, tr)
                 && multigraph_bounds_outside_vis(raw, 24.0, vis)
                 && let Some(path) = routed_multigraph_path(EdgeRouting::multigraph(), &de, slot, [fr[0], fr[1]], fs, fr, [tr[0], tr[1]], ts, tr)
-                && let Some(eb) = path.bounds()
+                && let Some(eb) = path_extents(&path)
             {
-                assert!(!rects_intersect([eb[0] - 24.0, eb[1] - 24.0, eb[2] + 48.0, eb[3] + 48.0], vis), "false cull");
+                assert!(!rects_intersect([eb[0] - 24.0, eb[1] - 24.0, (eb[2] - eb[0]) + 48.0, (eb[3] - eb[1]) + 48.0], vis), "false cull");
             }
         }
     });
@@ -397,6 +397,16 @@ fn chevron_overhang_not_culled_and_port_style_for_order_preserved() {
     assert!(path_intersects_vis(&extreme, false, f64::INFINITY, [0.0, 0.0, 10.0, 10.0]));
     let wide = Path::new().move_to([-2.0e38, 0.0]).line_to([2.0e38, 0.0]);
     assert!(path_intersects_vis(&wide, false, 24.0, [0.0, 0.0, 10.0, 10.0]));
+
+    // f32 `max - min` rounding (`[-536_870_912.0, 30.0]` -> width 536_870_912.0) must not lose right edge 54.0.
+    let long_p = Path::new().move_to([-536_870_912.0, 0.0]).line_to([30.0, 0.0]);
+    assert!(path_intersects_vis(&long_p, false, 24.0, [26.0, -5.0, 10.0, 10.0]));
+    assert!(!path_intersects_vis(&long_p, false, 24.0, [55.0, -5.0, 10.0, 10.0]));
+    assert!(!multigraph_bounds_outside_vis([-536_870_912.0, 0.0, 30.0, 0.0], 24.0, [26.0, -5.0, 10.0, 10.0]));
+    let nan_p = Path::new().move_to([f32::NAN, 0.0]).line_to([1000.0, 0.0]);
+    assert!(path_intersects_vis(&nan_p, false, 24.0, [0.0, 0.0, 10.0, 10.0]));
+    assert_eq!(path_extents(&Path::new()), None);
+    assert!(!path_intersects_vis(&Path::new(), false, 24.0, [0.0, 0.0, 10.0, 10.0]));
 }
 
 #[test]
