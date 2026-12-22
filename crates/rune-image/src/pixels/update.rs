@@ -155,6 +155,56 @@ impl Pixels {
         self.publish_gpu_only_rgba(width, height, data);
     }
 
+    /// Restores identical straight-alpha sRGB RGBA8 bytes (`width * height * 4`, rows top first)
+    /// into a released GPU-only frame without incrementing `generation`, so other atlases holding a
+    /// matching-generation GPU slot do not re-upload or ping-pong reloads.
+    ///
+    /// Clears the reload latch, tracks `rgba` against `rune.image.caches` until released after GPU
+    /// upload, and notifies subscribed windows (unless notifications are suppressed). Falls back to
+    /// [`Pixels::set_gpu_only`] if the frame is not a released sRGB `RgbaGpuOnly` frame with
+    /// matching `(width, height)` or if `rgba` is empty; a mismatched buffer length is ignored.
+    /// Callers performing synchronous same-frame reload inside [`Pixels::on_reload`] should keep
+    /// using [`Pixels::set_gpu_only`] when they require an immediate `generation` bump.
+    pub fn restore_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        if Some(rgba.len()) != rgba_byte_len(width, height) {
+            return;
+        }
+        if rgba.is_empty() {
+            self.set_gpu_only(width, height, rgba);
+            return;
+        }
+        let next = super::GpuOnlyRgbaBytes::from_vec(rgba, Arc::downgrade(&self.inner));
+        let replaced = {
+            let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+            if frame.width == width
+                && frame.height == height
+                && frame.generation != 0
+                && let FrameData::RgbaGpuOnly { bytes, gamut: ColorGamut::Srgb, .. } = &mut frame.data
+                && bytes.is_none()
+            {
+                frame.clear_reload();
+                self.inner.gpu_only_released.store(false, Ordering::Release);
+                *bytes = Some(next);
+                FrameData::Empty
+            } else {
+                self.advance_ticket();
+                frame.clear_reload();
+                self.inner.gpu_only_released.store(false, Ordering::Release);
+                frame.width = width;
+                frame.height = height;
+                frame.bump_full(&self.inner.generation);
+                std::mem::replace(
+                    &mut frame.data,
+                    FrameData::RgbaGpuOnly { bytes: Some(next), gamut: ColorGamut::Srgb, opaque: false },
+                )
+            }
+        };
+        drop(replaced);
+        if !super::gpu_only_notify_suppressed() {
+            self.source.notify();
+        }
+    }
+
     /// Replaces the image with a shared straight-alpha sRGB RGBA8 buffer (`width * height * 4`
     /// bytes, rows top first) with zero CPU copy, releasing Rune's reference to `rgba` once
     /// uploaded to a GPU-backed atlas while retaining `(width, height, gamut, opaque)` metadata.
@@ -451,7 +501,7 @@ impl Pixels {
 
     /// Installs re-decoded `with_gpu_only(true)` CPU pixels without bumping `frame.generation`
     /// when dimensions are unchanged so other atlases with valid GPU slots never re-upload.
-    pub(crate) fn restore_gpu_only(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
+    pub(crate) fn restore_gpu_only_decoded(&self, handle: Arc<crate::GpuOnlyImage>, decoded: Arc<crate::Decoded>) {
         let [width, height] = decoded.size().unwrap_or([0, 0]);
         let replaced = {
             let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());

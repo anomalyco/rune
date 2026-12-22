@@ -505,6 +505,16 @@ impl Pixels {
         std::mem::replace(&mut frame.reload_requested, false)
     }
 
+    /// Clears the one-shot reload latch while CPU pixels remain released so a future atlas
+    /// placement or lifecycle pass can invoke [`Pixels::on_reload`] again, without changing
+    /// `generation` or notifying subscribers.
+    pub fn rearm_gpu_only_reload(&self) {
+        let mut frame = self.inner.frame.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(frame.data, FrameData::RgbaGpuOnly { bytes: None, .. }) {
+            frame.clear_reload();
+        }
+    }
+
     pub(crate) fn from_url(url: Option<Arc<str>>, srcset: Option<Arc<str>>) -> Pixels {
         Pixels { url, srcset, ..Pixels::new() }
     }

@@ -87,7 +87,7 @@ struct Job {
     em_pt: f32,
     ink: Color,
     scale: f32,
-    reload: Option<Pixels>,
+    reload: Option<(Pixels, u8)>,
 }
 
 /// A started worker and the handlers it calls.
@@ -743,23 +743,20 @@ pub(super) fn set_base_url(base_url: &str) -> SetBaseUrlOutcome {
 }
 
 fn finish(job: Job, bytes: Option<&[u8]>) {
-    let dl = bytes.and_then(wire::decode);
-    let Some(target) = job.reload else {
-        let rendered = dl.as_ref().and_then(|d| raster::rasterize_with_reload(d, job.em_pt, job.ink, job.scale, &job.key));
-        finish_job(job.key, rendered);
+    if let Some((target, retries)) = job.reload {
+        if !cache::reload_needed(&target) { cache::finish_reload(job.key, target, None, retries); return; }
+        let Some((key, target)) = cache::defer_reload_if_resting(job.key, target, retries) else { return };
+        let rendered = bytes.and_then(wire::decode).and_then(|d| raster::rasterize_bytes_for_key(&d, &key));
+        cache::finish_reload(key, target, rendered, retries);
         return;
-    };
-    let rendered = dl.as_ref().and_then(|d| raster::rasterize_bytes_for_key(d, &job.key));
-    cache::finish_reload(job.key, target, rendered);
+    }
+    let key = if bytes.is_some() { let Some(k) = cache::discard_if_resting(job.key) else { return }; k } else { job.key };
+    let rendered = bytes.and_then(wire::decode).and_then(|d| raster::rasterize_with_reload(&d, job.em_pt, job.ink, job.scale, &key));
+    finish_job(key, rendered);
 }
 
-pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
-    enqueue_job(Job { key, em_pt, ink, scale, reload: None })
-}
-
-pub(super) fn enqueue_reload(key: MathKey, target: Pixels) -> bool {
-    enqueue_job(Job { key, em_pt: 0.0, ink: Color::BLACK, scale: 1.0, reload: Some(target) })
-}
+pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool { enqueue_job(Job { key, em_pt, ink, scale, reload: None }) }
+pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool { enqueue_job(Job { key, em_pt: 0.0, ink: Color::BLACK, scale: 1.0, reload: Some((target, retries)) }) }
 
 fn enqueue_job(job: Job) -> bool {
     SANDBOX.with(|cell| {

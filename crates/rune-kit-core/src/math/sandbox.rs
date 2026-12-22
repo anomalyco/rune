@@ -59,6 +59,7 @@ struct Job {
 struct ReloadJob {
     key: MathKey,
     target: Pixels,
+    retries: u8,
 }
 
 pub(super) struct Sandbox {
@@ -501,12 +502,12 @@ fn run_reload(
     sandbox: &mut Option<Sandbox>,
     job: ReloadJob,
 ) {
-    let ReloadJob { key, target } = job;
+    let ReloadJob { key, target, retries } = job;
     if !cache::reload_needed(&target) {
         cache::drain_waiting_reloads_native();
         return;
     }
-    let Some((key, target)) = cache::defer_reload_if_resting(key, target) else {
+    let Some((key, target)) = cache::defer_reload_if_resting(key, target, retries) else {
         return;
     };
     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -524,7 +525,7 @@ fn run_reload(
     record_sandbox_bytes(slot, worker_id, sandbox.as_ref().map_or(0, Sandbox::live_bytes));
     #[cfg(not(test))]
     let _ = (slot, worker_id);
-    cache::finish_reload(key, target, res);
+    cache::finish_reload(key, target, res, retries);
 }
 
 fn worker_loop(
@@ -660,8 +661,8 @@ pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool 
     enqueue_with(&WORKER, Job { key, em_pt, ink, scale })
 }
 
-pub(super) fn enqueue_reload(key: MathKey, target: Pixels) -> bool {
-    enqueue_msg(&WORKER, WorkerMsg::Reload(ReloadJob { key, target }))
+pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool {
+    enqueue_msg(&WORKER, WorkerMsg::Reload(ReloadJob { key, target, retries }))
 }
 
 pub(super) fn request_rest() {
