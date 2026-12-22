@@ -255,7 +255,12 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 #[doc(hidden)] pub fn help_description<'a>(view: SemanticView<'a>, i: usize, name: Option<&str>) -> Option<Cow<'a, str>> {
     let w_help = crate::el::help_words(view.node_help_text(i)?);
     let trimmed = w_help.trim();
-    if trimmed.is_empty() || name.is_some_and(|name| trimmed.starts_with(name.trim())) { return None; }
+    let redundant = name.is_some_and(|name| {
+        let name = name.trim();
+        trimmed.starts_with(name)
+            || name.strip_prefix(trimmed).is_some_and(|rest| rest.chars().next().is_none_or(|c| !c.is_alphanumeric()))
+    });
+    if trimmed.is_empty() || redundant { return None; }
     Some(w_help)
 }
 

@@ -307,7 +307,7 @@ impl View {
             .label(self.label(DiffLabel::CommentLine))
             .child(icon(&PLUS, l.glyph(12.0)).color(l.on_accent));
         if !visible {
-            button = button.group_opacity(0.0, 1.0);
+            button = button.group_opacity(0.0, 1.0).a11y_hidden();
         }
         self.bind.bind_plus(button, f, at)
     }
@@ -332,8 +332,18 @@ impl View {
             _ => c.source(),
         };
         let (line_ink, shown, spans, highlights, pads) = code_spans(l, st, f, c, src, n, highlights, row_fill);
+        let first_a11y = (c.kind != LineKind::Context).then(|| {
+            let start = (0..shown.len()).find(|&b| shown.is_char_boundary(b) && !pads.iter().any(|r| r.contains(&b)))?;
+            let ch = shown[start..].chars().next()?;
+            Some((start..start + ch.len_utf8(), ch))
+        }).flatten();
         let split_unwrapped = !st.wraps() && st.mode() == DiffMode::Split;
         let mut t = rich(shown, spans).font(l.font).color(line_ink).key("text");
+        if let Some((range, ch)) = first_a11y {
+            let mut prefix = self.label(DiffLabel::Line { kind: c.kind, number: n, text: "" });
+            prefix.push(ch);
+            t = t.a11y_replace(range, prefix);
+        }
         if !highlights.is_empty() {
             t = t.text_highlights(highlights);
         }

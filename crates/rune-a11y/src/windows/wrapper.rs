@@ -361,7 +361,10 @@ impl NodeWrapper<'_> {
         }
     }
 
-    pub(crate) fn is_invoke_pattern_supported(&self) -> bool { self.node.is_invocable(&filter) }
+    pub(crate) fn is_invoke_pattern_supported(&self) -> bool {
+        if !self.node.is_focusable(&filter) && matches!(self.node.role(), Role::GenericContainer | Role::Group | Role::Main | Role::Region | Role::Form | Role::Complementary | Role::Navigation | Role::Banner | Role::ContentInfo | Role::Search | Role::Menu | Role::ListBox | Role::List) { return false; }
+        self.node.is_invocable(&filter)
+    }
     pub(crate) fn is_range_value_pattern_supported(&self) -> bool {
         self.node.numeric_value().is_some_and(f64::is_finite)
     }
