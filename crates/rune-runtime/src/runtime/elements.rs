@@ -188,7 +188,8 @@ impl RuntimeCore {
             || store.is_animating(id, prop::PRESENCE) || store.is_animating(id, prop::PRESENCE_OPACITY) || store.is_animating(id, prop::OFFSET) || store.is_animating(id, prop::SCALE) || store.is_animating(id, P_PRESS_SCALE) || store.is_animating(id, P_PRESS_SCALE_Y) || store.is_animating(id, P_HOVER_SCALE) || store.is_animating(id, P_GROUP_SCALE) || store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY)
             || store.is_animating(id, P_SCALE) || store.is_animating(id, P_W_FRAC) || store.is_animating(id, P_H_FRAC) || store.is_animating(id, P_LIVE_W) || store.is_animating(id, P_LIVE_H) || store.is_animating(id, prop::ROTATION) || store.is_animating(id, P_ROTATE_Y) || store.is_animating(id, P_ROTATE_X) || paint_pose_springing(store, id)
             || self.motion.loop_runs(id, store.node_time(id), self.reduced_motion);
-        let sel_ranges = self.selection_ranges();
+        let mut sel_ranges = self.selection_ranges();
+        if !sel_ranges.is_sorted_by_key(|r| r.0) { sel_ranges.sort_by_key(|r| r.0); }
         let menu_held = self.menu_held_input();
         let sem_view = self.semantic_view();
         let mut elements: Vec<ElementInfo> =
@@ -417,7 +418,7 @@ impl RuntimeCore {
                             help: (!secure).then(|| self.node_help_text(i).map(|h| crate::el::help_words(h).into_owned())).flatten(),
                             description: (!secure).then(|| n.a11y.more.as_deref().and_then(|m| m.description.as_deref()).filter(|d| !d.is_empty()).map(str::to_owned)).flatten(),
                             selected: n.text().filter(|t| t.selectable && !secure).and_then(|t| {
-                                let (a, b) = selectable::range_in(&sel_ranges, i)?;
+                                let (a, b) = selectable::range_in_sorted(&sel_ranges, i)?;
                                 t.copy_slice(a as u32, b as u32)
                             }),
                             level: n.a11y.level,

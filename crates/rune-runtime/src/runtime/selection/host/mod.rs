@@ -421,12 +421,14 @@ impl RuntimeCore {
             return;
         }
 
+        let mut mounted_rows = virtual_selection::collect::pinned::MountedRowIndex::for_span(
+            r1.saturating_sub(r0).saturating_add(1), v, r0, r1.saturating_add(1),
+        );
         for r in v.mounted_indices() {
             if r < r0 || r > r1 {
                 continue;
             }
-            let row_path = crate::runtime::flatten::node_path(list_path, Some(&v.keys[r]), 0);
-            let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c)) else { continue };
+            let Some(row_node) = mounted_rows.find(self, list_node, list_path, v.keys[r].as_str()) else { continue };
             let mut started = r != r0 || start_node.is_none();
             for j in self.tree.walk_preorder(row_node).filter(|&j| self.member(j, g)) {
                 if !started {
@@ -642,8 +644,8 @@ impl RuntimeCore {
         out
     }
 
-    /// Writes active selection highlight ranges into `out` (clearing it first and preserving its
-    /// capacity across frames).
+    /// Writes active selection highlight ranges into `out` sorted by node index (clearing it first
+    /// and preserving its capacity across frames).
     #[doc(hidden)] pub fn painted_selection_ranges_into(
         &self,
         out: &mut Vec<(usize, usize, usize)>,
@@ -658,6 +660,7 @@ impl RuntimeCore {
         }
         if sel.host_owned {
             self.host_selection_ranges_into(out);
+            if !out.is_sorted_by_key(|r| r.0) { out.sort_by_key(|r| r.0); }
             return;
         }
         let Some(h) = self.selection_holder_end() else {
@@ -698,6 +701,7 @@ impl RuntimeCore {
                     out.push((j, s, e));
                 }
             }
+            if !out.is_sorted_by_key(|r| r.0) { out.sort_by_key(|r| r.0); }
             return;
         }
         let (first_ord, last_ord) = (self.tree_order(first), self.tree_order(last));
@@ -716,6 +720,7 @@ impl RuntimeCore {
                 out.push((j, s, e));
             }
         }
+        if !out.is_sorted_by_key(|r| r.0) { out.sort_by_key(|r| r.0); }
     }
 
     /// Updates the host handle drag point (in window points, after zoom) for `group`, driving

@@ -154,6 +154,14 @@ fn uncopied_char_span(text: &str, (raw_s, raw_e): (u32, u32)) -> Option<(usize, 
     ranges.iter().find(|r| r.0 == i).map(|r| (r.1, r.2))
 }
 
+/// Node `i`'s first selected byte range in `ranges`, sorted by node index (`r.0`).
+#[inline]
+pub(crate) fn range_in_sorted(ranges: &[(usize, usize, usize)], i: usize) -> Option<(usize, usize)> {
+    debug_assert!(ranges.is_sorted_by_key(|r| r.0));
+    let at = ranges.partition_point(|r| r.0 < i);
+    ranges.get(at).filter(|r| r.0 == i).map(|r| (r.1, r.2))
+}
+
 /// Whether `a` and `b` have the same keyed segments and the same unkeyed tail after their last
 /// key, so a keyed text keeps its selection when a sibling shifts an unkeyed ancestor's index.
 #[doc(hidden)] pub fn same_keyed_path(a: &str, b: &str) -> bool {
@@ -376,15 +384,16 @@ impl RuntimeCore {
         if self.selection_spans_unmounted() {
             return self.copy_virtual_content(app);
         }
-        let ranges = self.selection_ranges();
+        let mut ranges = self.selection_ranges();
         let (&(first, ..), &(last, ..)) = (ranges.first()?, ranges.last()?);
         let drawn = self.joined(&ranges);
         if let Some(p) = self.tree.selection_copy_provider(first, last) {
+            if !ranges.is_sorted_by_key(|r| r.0) { ranges.sort_by_key(|r| r.0); }
             let g = self.group_of(first);
             let texts = self.tree.walk_preorder(p)
                 .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first })
-                .map(|j| self.selected_piece(j, range_in(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
+                .map(|j| self.selected_piece(j, range_in_sorted(&ranges, j).map_or(0..0, |(a, b)| a..b), Some(p)))
                 .collect();
             let sel = TextSelection { texts, text: drawn.clone(), backward: self.selection_backward(), truncated: false };
             if let Some(res) = self.run_selection_copy_hooks(p, &sel) {
@@ -659,7 +668,7 @@ impl RuntimeCore {
         self.ensure_text_layout(i);
         if (SECONDARY_SELECTS_WORD || self.host.text_menus || from_touch)
             && let Some(at) = self.text_index_at(i, x, y)
-            && range_in(&self.selection_ranges(), i).is_none_or(|(a, b)| at < a || at >= b)
+            && self.selection_ranges().iter().find(|r| r.0 == i).is_none_or(|r| at < r.1 || at >= r.2)
         {
             let content = self.content_of(i).to_owned();
             let (a, b) = self.unit_in(i, at, Unit::Word);
@@ -761,3 +770,7 @@ impl RuntimeCore {
 
 #[path = "../virtual_list/selection.rs"]
 #[doc(hidden)] pub mod virtual_selection;
+
+#[cfg(test)]
+#[path = "index_tests.rs"]
+mod index_tests;

@@ -663,16 +663,17 @@ impl RuntimeCore {
             (text, capped)
         };
         if drawn.is_empty() && !byte_limit_reached { return None; }
-        if let Some(ranges) = mounted_provider_ranges
+        if let Some(mut ranges) = mounted_provider_ranges
             && let (Some(&(first_i, ..)), Some(&(last_i, ..))) = (ranges.first(), ranges.last())
             && let Some(p) = self.tree.selection_copy_provider(first_i, last_i)
         {
+            if !ranges.is_sorted_by_key(|r| r.0) { ranges.sort_by_key(|r| r.0); }
             let g = self.group_of(first_i);
             texts = self.tree.walk_preorder(p)
                 .filter(|&j| self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j))
                 .filter(|&j| match g { Some(g) => self.group_of(j) == Some(g), None => j == first_i })
                 .map(|j| {
-                    let r = ranges.iter().find(|&&(k, _, _)| k == j).map_or(0..0, |&(_, a, b)| a..b);
+                    let r = crate::runtime::selectable::range_in_sorted(&ranges, j).map_or(0..0, |(a, b)| a..b);
                     self.selected_piece(j, r, None)
                 })
                 .collect();
