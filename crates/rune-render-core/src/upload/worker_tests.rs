@@ -630,17 +630,12 @@ fn touch_active_and_evict_stale_retain_active_and_drop_expired_with_empty_keep_s
             queue: UploadJobQueue::default(),
             gpu: None,
             lru: VecDeque::from([
-                super::ResidentRecord {
-                    slot: Arc::downgrade(&slot_a),
-                    bytes: 1024,
-                    last_used: t0,
-                },
-                super::ResidentRecord {
-                    slot: Arc::downgrade(&slot_b),
-                    bytes: 1024,
-                    last_used: t0,
-                },
+                super::ResidentRecord::new(Arc::downgrade(&slot_a), 1024, t0),
+                super::ResidentRecord::new(Arc::downgrade(&slot_b), 1024, t0),
             ]),
+            touched_scratch: Vec::new(),
+            lru_sorted: true,
+            lru_front_gen: 0,
             resident_bytes: 2048,
             max_entries: super::DEFAULT_MAX_RESIDENT_ENTRIES,
             max_bytes: super::DEFAULT_MAX_RESIDENT_BYTES,

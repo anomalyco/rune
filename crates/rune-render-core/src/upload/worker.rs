@@ -199,6 +199,9 @@ struct WorkerState {
     queue: UploadJobQueue<GpuUploadPayload>,
     gpu: Option<(rune_gpu::Device, rune_gpu::Queue)>,
     lru: VecDeque<ResidentRecord>,
+    touched_scratch: Vec<ResidentRecord>,
+    lru_sorted: bool,
+    lru_front_gen: u64,
     resident_bytes: u64,
     max_entries: usize,
     max_bytes: u64,
@@ -314,6 +317,9 @@ pub fn evict_all_resident(device_key: u64) {
     let evicted: Vec<Arc<GpuResidentSlot>> = {
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         st.resident_bytes = 0;
+        st.lru_sorted = true;
+        st.lru_front_gen = st.lru_front_gen.wrapping_add(1);
+        st.touched_scratch.shrink_to(0);
         st.lru.drain(..).filter_map(|r| r.slot.upgrade()).collect()
     };
     lru::evict_slots_unconditional(device_key, evicted);
@@ -382,6 +388,9 @@ impl ImageUploadWorker {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.closed = true;
             st.resident_bytes = 0;
+            st.lru_sorted = true;
+            st.lru_front_gen = st.lru_front_gen.wrapping_add(1);
+            st.touched_scratch.shrink_to(0);
             (
                 st.queue.take_all(),
                 st.lru.drain(..).map(|r| r.slot).collect::<Vec<_>>(),
@@ -662,6 +671,9 @@ pub(super) fn create_worker_locked(
             queue: UploadJobQueue::default(),
             gpu: Some((device.clone(), queue.clone())),
             lru: VecDeque::new(),
+            touched_scratch: Vec::new(),
+            lru_sorted: true,
+            lru_front_gen: 0,
             resident_bytes: 0,
             max_entries: DEFAULT_MAX_RESIDENT_ENTRIES,
             max_bytes: DEFAULT_MAX_RESIDENT_BYTES,
