@@ -331,13 +331,10 @@ impl UploadRing {
                 unsafe { raw.destroy_buffer(buffer) };
                 return Err(VulkanError::OutOfMemory);
             };
+            // Keep `reqs.size` verbatim for `VkMemoryDedicatedAllocateInfo` exact-size parity;
+            // only align pooled placement (`slab_size` is already a multiple of `step`, so flushes
+            // stay within `[0..slab_size)` or clamp to `VK_WHOLE_SIZE` on dedicated memory).
             reqs.alignment = reqs.alignment.max(step);
-            let Some(padded) = align_up(reqs.size, step) else {
-                // SAFETY: destroy unbound buffer on size overflow.
-                unsafe { raw.destroy_buffer(buffer) };
-                return Err(VulkanError::OutOfMemory);
-            };
-            reqs.size = padded;
         }
         // SAFETY: `raw` owns `allocator` and `buffer`.
         let allocation = match unsafe {
