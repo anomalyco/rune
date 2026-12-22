@@ -292,11 +292,11 @@ impl Glides {
         self.easing = false;
     }
 
-    #[doc(hidden)] pub fn rest(&mut self, node_index: &crate::runtime::NodeIndex) {
-        self.glides.retain(|id, _| node_index.contains_key(id));
+    #[doc(hidden)] pub fn rest(&mut self, tree: &crate::runtime::types::TreeState) {
+        self.glides.retain(|&id, _| tree.slot_of_id(id).is_some());
         self.gliding = self.glides.keys().fold(0, |bits, &id| bits | glide_bit(id));
-        self.layers.retain(|id, _| node_index.contains_key(id));
-        self.rigid_tracks.retain(|id, _| node_index.contains_key(id));
+        self.layers.retain(|&id, _| tree.slot_of_id(id).is_some());
+        self.rigid_tracks.retain(|&id, _| tree.slot_of_id(id).is_some());
         crate::runtime::rest::shrink_map(&mut self.glides, 16);
         crate::runtime::rest::shrink_map(&mut self.layers, 16);
         crate::runtime::rest::shrink_map(&mut self.rigid_tracks, 16);

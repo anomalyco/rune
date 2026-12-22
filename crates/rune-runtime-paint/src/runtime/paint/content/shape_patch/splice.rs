@@ -585,7 +585,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
             pass == SplicePass::PromoteHeldPaint,
         );
         if pass == SplicePass::PassiveFrame {
-            let total = self.tree.nodes.len();
+            let total = self.tree.live_len();
             let misses = patches.len().min(total);
             self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
             self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;

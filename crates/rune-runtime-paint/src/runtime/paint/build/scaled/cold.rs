@@ -99,12 +99,12 @@ pub(super) fn backdrop_blur_crop_pad_cold(
     scale: f32,
     avail: [u32; 4],
 ) -> [u32; 4] {
-    let key = (core.tree.build_gen, core.tree.nodes_gen(), core.tree.nodes.len());
+    let key = (core.tree.build_gen, core.tree.nodes_gen(), core.tree.live_len());
     let max_sigma_pt = match core.paint.isolated_backdrop_blur {
         Some((bg, ng, len, sigma)) if (bg, ng, len) == key => sigma,
         _ => {
             let mut sigma = 0.0_f32;
-            for n in &core.tree.nodes {
+            for (_, n) in core.tree.walk_nodes() {
                 if !n.hidden() && n.vis.backdrop_blur > 0.0 {
                     sigma = sigma.max(n.vis.backdrop_blur);
                 }

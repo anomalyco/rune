@@ -103,7 +103,7 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
     );
 }
 
-#[cold] #[inline(never)] pub(super) fn match_prev_topo_cold(k: &mut PaintKeep, nodes: &[Node], n: usize, same_topo_known: bool) -> bool {
+#[cold] #[inline(never)] pub(super) fn match_prev_topo_cold(k: &mut PaintKeep, tree: &TreeState, n: usize, same_topo_known: bool) -> bool {
     if same_topo_known {
         k.old.clear(); reserve_twin_headroom(&mut k.old, n, 64); k.old.extend(0..n as u32);
         k.old_identity_len = Some(n);
@@ -111,7 +111,7 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
         return true;
     }
     k.old_identity_len = None;
-    let (cur_max, struct_same) = scan::match_prev_ids(nodes, &k.prev, k.prev_max_id, &mut k.old, &mut k.by_id);
+    let (cur_max, struct_same) = scan::match_prev_ids(tree, &k.prev, k.prev_max_id, &mut k.old, &mut k.by_id);
     k.cur_max_id = cur_max;
     if struct_same { k.old_identity_len = Some(n); } else { k.end_nodes_gen = None; }
     struct_same
@@ -151,7 +151,7 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
         k.sticky_frame.prepare_reusing_ancestors(k.prev.len(), None);
     }
     // `update_layer_paint_order` gives modal/portal nodes rank 257 only while `has_sticky`.
-    for (i, node) in tree.nodes.iter().enumerate() {
+    for (i, node) in tree.walk_nodes() {
         if node.handlers.get().is_some_and(|h| h.modal.is_some())
             || (tree.has_portal && node.portal_meta().is_some())
         {
@@ -163,10 +163,10 @@ pub(super) fn debug_verify_preserved_lifted(rt: &RuntimeCore, n: usize, tree_ord
 #[cold] #[inline(never)] pub(super) fn verify_bank_stamps(rt: &mut RuntimeCore, n: usize) {
     let capture = bank::ENABLED && n >= bank::MIN_BANK_NODES && !rt.paint.spatial.is_active_entries();
     let geom = rt.tree.geom(&rt.commit.layout);
-    let (scene, nodes, text, trg) = (&rt.scene, &rt.tree.nodes, &rt.text, rt.tree.text_release_gen);
+    let (scene, tree, text, trg) = (&rt.scene, &rt.tree, &rt.text, rt.tree.text_release_gen);
     let k = rt.paint.keep.or_insert();
     k.bank_text_release_gen = trg;
-    bank::mark_mismatched_stamps(k, scene, nodes, geom, text, capture);
+    bank::mark_mismatched_stamps(k, scene, tree, geom, text, capture);
 }
 
 #[cold] #[inline(never)] pub(super) fn check_cache_spans(cache_inside_scratch: &BitVec, k: &mut PaintKeep, n: usize, non_commit_clean: bool) -> (bool, bool, bool) {

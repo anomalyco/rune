@@ -168,11 +168,10 @@ impl PaintStateCachesExt for PaintState {
             if let Some(isolated) = self.isolated_text_quads.get_mut() {
                 let seen = &self.seen;
                 isolated.trim_unused(
-                    |id| tree.node_index.contains_key(&id),
+                    |id| tree.slot_of_id(id).is_some(),
                     |id| {
-                        tree.node_index
-                            .get(&id)
-                            .is_some_and(|&i| seen.get(i).copied().unwrap_or(false))
+                        tree.slot_of_id(id)
+                            .is_some_and(|i| seen.get(i).copied().unwrap_or(false))
                     },
                 );
             }

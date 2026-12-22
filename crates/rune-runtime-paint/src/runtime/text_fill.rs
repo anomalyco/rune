@@ -17,6 +17,19 @@ use types::tree_state::{
 #[doc(hidden)] pub use crate::runtime::paint::state::{REST_EVICT_VIEWPORTS, TRIM_EVICT_VIEWPORTS, TextFillScope};
 
 
+#[inline]
+fn mark_dirty_to_root(layout: &mut rune_layout::LayoutEngine, tree: &types::TreeState, present_len: usize, leaf: usize) {
+    let mut cur = tree.parent_of(leaf);
+    layout.mark_dirty_and_ancestors(
+        tree.node(leaf).taffy,
+        std::iter::from_fn(|| {
+            let p = cur?;
+            cur = (p != 0).then(|| tree.parent_of(p)).flatten();
+            (p < present_len).then(|| tree.node(p).taffy)
+        }),
+    );
+}
+
 /// Visible vertical row range (in unscaled layout device pixels) drawn by `paint_content` and `fill_visible_by_line`.
 #[doc(hidden)] pub fn visible_text_rows(
     spec: &crate::el::TextSpec,
@@ -226,7 +239,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                         || n.vis.has_layer_affine()
                         || n.vis.slant != 0.0
                         || has_presented_3d(&self.scene, n)
-                        || presented_press_scale_xy(&self.scene, n, self.tree.geom(&self.commit.layout).target(&self.tree.nodes, i)).is_some()
+                        || presented_press_scale_xy(&self.scene, n, self.node_target(i)).is_some()
                         || self.scene.presented(node_id).is_some_and(|pr| {
                             pr.transform.rotate.is_finite() && pr.transform.rotate.abs() > 1e-6
                         })
@@ -412,7 +425,7 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 }
             }
         } else {
-            for (i, n) in self.tree.nodes.iter().enumerate() {
+            for (i, n) in self.tree.walk_nodes() {
                 if n.input.is_none()
                     || self.paint.text_rows.contains_key(&n.id)
                     || !scope.contains(&self.tree, i)
@@ -498,9 +511,9 @@ impl PaintTextFillCoreExt for RuntimeCore {
                 let stale = p.waiting() && self.tree.node(i).text_epoch() != self.text.text_epoch();
                 self.tree.node_mut(i).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
                 if stale {
-                    let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+                    let present_len = self.commit.memo.present_len.min(self.tree.live_len());
                     if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
-                        commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                        mark_dirty_to_root(&mut self.commit.layout, &self.tree, present_len, i);
                     }
                     self.commit.relayout = true;
                 }
@@ -521,9 +534,9 @@ impl PaintTextFillCoreExt for RuntimeCore {
             self.tree.text_fill_gen = self.tree.text_fill_gen.wrapping_add(1);
             // Waiting heights are certified exact; if one still shifts on fill, invalidate and relayout.
             if moved {
-                let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
+                let present_len = self.commit.memo.present_len.min(self.tree.live_len());
                 if i < present_len && self.commit.layout.mounted_node_index(node_id.0) == Some(i) {
-                    commit::live_size::reflow::mark_dirty_up_to(&mut self.commit.layout, &self.tree.nodes[..present_len], i, 0);
+                    mark_dirty_to_root(&mut self.commit.layout, &self.tree, present_len, i);
                 }
                 self.commit.relayout = true;
                 self.commit.dirty = true;

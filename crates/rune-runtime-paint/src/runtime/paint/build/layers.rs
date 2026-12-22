@@ -9,7 +9,6 @@ use super::*;
 #[doc(hidden)] pub mod motion_blur;
 #[doc(hidden)] pub mod presence_blur;
 #[doc(hidden)] pub mod scroll_fade_blur;
-#[doc(hidden)] pub use presence_blur::record_presence_blur_cohort_node;
 pub(super) use presence_blur::record_presence_blur_cohort_tree;
 #[doc(hidden)] pub use scroll_fade_blur::maybe_isolate_flight_fade_stops;
 
@@ -34,7 +33,7 @@ pub(super) use presence_blur::record_presence_blur_cohort_tree;
 /// What closing a paint layer writes: the frame's instance, surface and mark streams, the text
 /// system a cached layer rasterizes with, and the build loop's open layers and cache.
 #[doc(hidden)] pub struct LayerSink<'a> {
-    #[doc(hidden)] pub nodes: &'a [Node],
+    #[doc(hidden)] pub tree: &'a crate::runtime::types::TreeState,
     #[doc(hidden)] pub instances: &'a mut Vec<Instance>,
     #[doc(hidden)] pub surfaces: &'a mut [crate::render::PaintSurfaceDraw],
     #[doc(hidden)] pub marks: &'a mut Vec<u32>,
@@ -130,9 +129,7 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
     #[inline(always)]
     fn close_layers_to_parent(&mut self, sink: &mut LayerSink<'_>, node_parent: Option<usize>) {
         while let Some(&(ancestor, start, surface_start)) = sink.layers.last() {
-            let mut parent = node_parent;
-            while parent.is_some_and(|p| p != ancestor) { parent = sink.nodes[parent.unwrap()].parent(); }
-            if parent == Some(ancestor) { break; }
+            if node_parent.is_some_and(|p| sink.tree.contains_descendant(ancestor, p)) { break; }
             self.close_one_layer(sink, start, surface_start);
             sink.layers.pop();
         }
@@ -146,13 +143,13 @@ impl PaintStateBuildLayersExt for paint_state::PaintState {
             let before = sink.instances.len();
             let ac = sink.active_cache.take().unwrap();
             self.close_cached_layer(
-                sink.nodes, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
+                sink.tree, sink.instances, sink.surfaces, sink.marks, sink.track_marks, sink.text,
                 sink.commit_gen, ac, start, surface_start, sink.glyph_count,
             );
             if sink.instances.len() != before + 1 {
                 if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
             }
-        } else if self.end_paint_layer(sink.nodes, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
+        } else if self.end_paint_layer(sink.tree, sink.instances, sink.surfaces, sink.marks, start, surface_start) {
             if let Some(k) = self.keep.get_mut() { k.invalidate_clean_inst_spans_from(start); }
         }
     }

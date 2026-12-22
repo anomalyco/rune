@@ -292,7 +292,7 @@ impl ContainPlan {
 
 /// Classifies node `i`'s own `paint_contain` configuration during `note_painted`.
 #[doc(hidden)] pub fn classify_node(rt: &RuntimeCore, i: usize, info: ShiftNode, c: &InhCold) -> u8 {
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain) else {
         return 0;
     };
@@ -760,7 +760,7 @@ fn rigid_quant_x_shift_ok(old_x: f32, new_x: f32, ddx_px: f32, s: f32) -> bool {
         if !k.seen.get(old_idx).copied().unwrap_or(false) {
             return false;
         }
-        let n = &rt.tree.nodes[idx];
+        let n = rt.tree.node(idx);
         // Outer shadow bands (`bands::push_shadow_rel`) clamp their skipped hole against
         // `inst.clip`, so shadow-bearing subtrees must repaint when straddling a clip edge.
         if n.text().is_some()

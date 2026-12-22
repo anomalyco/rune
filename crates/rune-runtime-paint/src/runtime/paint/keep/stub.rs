@@ -33,7 +33,7 @@ use super::*;
 
 
 #[inline(always)]
-#[doc(hidden)] pub fn clear_kept_copy_chain(_nodes: &[Node], _recs: &mut [PaintRec], _start: usize) {}
+#[doc(hidden)] pub fn clear_kept_copy_chain(_tree: &crate::runtime::types::TreeState, _recs: &mut [PaintRec], _start: usize) {}
 
 #[doc(hidden)] pub use crate::runtime::paint::state::NodeImage;
 
@@ -343,7 +343,7 @@ impl PaintKeep {
     #[inline(always)]
     #[doc(hidden)] pub fn node_for_instance(
         &self,
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _instance_index: usize,
     ) -> Option<usize> {
         None

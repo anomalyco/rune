@@ -204,7 +204,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
         mark_ranges: &[(usize, usize, usize)],
         default_ring: Option<usize>,
     ) -> u64 {
-        let (s, n_nodes) = (self.env.scale, self.tree.nodes.len());
+        let (s, n_nodes) = (self.env.scale, self.tree.live_len());
         let mut paint_state_hash = 0u64;
         if self.tree.has_cache {
             let mut h = rune_motion::Fx::default();
@@ -399,7 +399,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             }
         }
         for (&id, st) in &self.scroll.scrolls {
-            let Some(&idx) = self.tree.node_index.get(&id) else { continue };
+            let Some(idx) = self.tree.slot_of_id(id) else { continue };
             if !self.paint.cache_inside_scratch.get(idx).copied().unwrap_or(false)
                 || self.tree.get_node(idx).is_none_or(|n| n.id != id)
             {

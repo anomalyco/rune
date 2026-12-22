@@ -129,28 +129,8 @@ fn geometry_caret(
 }
 
 /// Whether rotated node `i` is a pure vector-shape leaf or a plain box leaf whose geometry can
-/// rotate directly about its pivot without allocating an offscreen turned `Kind::Layer` pass.
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn can_direct_rotate_leaf(
-    nodes: &[Node],
-    i: usize,
-    next: Option<usize>,
-    p: &rune_motion::Presented,
-    rounded: Option<([f32; 4], [f32; 4])>,
-    row_mask: f32,
-    hairline_alpha: f32,
-    scene: &Scene,
-    node_index: &node_index::NodeIndex,
-    has_focus_ring: bool,
-) -> Option<DirectTurn> {
-    let has_child = next.is_some_and(|j| nodes[j].parent() == Some(i))
-        || nodes.get(i + 1).is_some_and(|c| c.parent() == Some(i))
-        || scene.exiting().iter().any(|&eid| node_index.get(&eid).is_some_and(|&ci| nodes[ci].parent() == Some(i)));
-    can_direct_rotate_leaf_inner(&nodes[i], has_child, p, rounded, row_mask, hairline_alpha, scene, has_focus_ring)
-}
-
-/// [`crate::runtime::types::TreeState`]-backed variant of [`can_direct_rotate_leaf`] using
-/// `SlotTopo` when synchronized.
+/// rotate directly about its pivot without allocating an offscreen turned `Kind::Layer` pass,
+/// using `SlotTopo` when synchronized.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn can_direct_rotate_leaf_in(
     tree: &crate::runtime::types::TreeState,
@@ -465,7 +445,7 @@ pub(crate) fn dot_cycle_wake_rate(spec: &crate::DotCycle, cpu: bool) -> Option<(
 }
 
 /// Yields every slot in `tree` in `walk_present().chain(exiting_slots())` order when `SlotTopo`
-/// is synchronized, falling back to `0..tree.nodes.len()` when `topo` is stale.
+/// is synchronized, falling back to `0..tree.live_len()` when `topo` is stale.
 #[inline]
 pub(crate) fn iter_all_slots(
     tree: &crate::runtime::types::TreeState,
@@ -473,7 +453,7 @@ pub(crate) fn iter_all_slots(
     let topo = tree
         .topo_is_synced()
         .then(|| tree.walk_present().chain(tree.exiting_slots()));
-    let linear = topo.is_none().then_some(0..tree.nodes.len());
+    let linear = topo.is_none().then_some(0..tree.live_len());
     topo.into_iter().flatten().chain(linear.into_iter().flatten())
 }
 
@@ -492,9 +472,8 @@ pub(crate) fn tree_has_any_child(
     next.is_some_and(|j| tree.node(j).parent() == Some(i))
         || tree.get_node(i + 1).is_some_and(|c| c.parent() == Some(i))
         || scene.exiting().iter().any(|&eid| {
-            tree.node_index
-                .get(&eid)
-                .is_some_and(|&ci| tree.node(ci).parent() == Some(i))
+            tree.slot_of_id(eid)
+                .is_some_and(|ci| tree.node(ci).parent() == Some(i))
         })
 }
 
@@ -509,6 +488,96 @@ pub(crate) fn tree_has_child(tree: &crate::runtime::types::TreeState, i: usize) 
     } else {
         tree.get_node(i + 1).is_some_and(|c| c.parent() == Some(i))
     }
+}
+
+/// Exclusive end index one past `i`'s contiguous pre-order subtree (`tree.live_len()` if OOB).
+#[inline]
+pub(crate) fn tree_subtree_end_excl(tree: &crate::runtime::types::TreeState, i: usize) -> usize {
+    let n = tree.live_len();
+    if i >= n { n } else { (tree.subtree_end(i) + 1).min(n) }
+}
+
+/// Returns `i`'s sole direct child in the same presence band (excluding retained exiting tail
+/// children when `i` is present), or `None` when `i` has zero or multiple children.
+#[inline]
+pub(crate) fn tree_sole_child(tree: &crate::runtime::types::TreeState, i: usize) -> Option<usize> {
+    if tree.topo_is_synced() {
+        let present = tree.is_present(i);
+        let mut it = tree.children(i).filter(|&c| !(present && tree.is_exiting(c)));
+        let first = it.next()?;
+        it.next().is_none().then_some(first)
+    } else {
+        let c = i.checked_add(1)?;
+        (c < tree.live_len()
+            && tree.parent_of(c) == Some(i)
+            && tree.subtree_end(c) == tree.subtree_end(i))
+        .then_some(c)
+    }
+}
+
+/// Whether `i` has any direct child (present or retained exiting), using `SlotTopo` in `O(1)`
+/// when synchronized and `i + 1` otherwise.
+#[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
+#[inline]
+pub(crate) fn tree_has_child_any_band(tree: &crate::runtime::types::TreeState, i: usize) -> bool {
+    if tree.topo_is_synced() {
+        tree.first_child(i).is_some()
+    } else {
+        tree.parent_of(i + 1) == Some(i)
+    }
+}
+
+/// A slide loop that moves only sideways (`y == 0`).
+#[inline]
+pub(crate) fn sideways_slide(spec: Option<&rune_motion::LoopSpec>) -> bool {
+    matches!(
+        spec.map(|l| l.kind),
+        Some(
+            rune_motion::LoopKind::Slide { from, to }
+                | rune_motion::LoopKind::SlideEased { from, to, .. }
+                | rune_motion::LoopKind::SlidePaced { from, to, .. }
+        ) if from[1] == 0.0 && to[1] == 0.0
+    )
+}
+
+/// Whether `i` is a clipping sideways-sliding window whose sole same-band child also slides
+/// sideways with an active loop track.
+#[inline]
+pub(crate) fn is_slide_pair(
+    tree: &crate::runtime::types::TreeState,
+    motion: &crate::runtime::tracks::MotionState,
+    i: usize,
+) -> bool {
+    if motion.loops_is_empty() {
+        return false;
+    }
+    let n = tree.node(i);
+    if n.vis.clip.is_none() || !sideways_slide(n.looping.as_deref()) || !motion.has_loop(n.id) {
+        return false;
+    }
+    tree_sole_child(tree, i).is_some_and(|counter| {
+        let c = tree.node(counter);
+        sideways_slide(c.looping.as_deref()) && motion.has_loop(c.id)
+    })
+}
+
+/// Whether `cur` or an ancestor clips along X before encountering any looping node.
+#[inline]
+pub(crate) fn has_stationary_clip_ancestor(
+    tree: &crate::runtime::types::TreeState,
+    mut cur: Option<usize>,
+) -> bool {
+    while let Some(p) = cur {
+        let pn = tree.node(p);
+        if pn.looping.is_some() {
+            return false;
+        }
+        if pn.vis.clip.is_some() && pn.vis.clip_axes.x() {
+            return true;
+        }
+        cur = pn.parent();
+    }
+    false
 }
 
 /// Whether `child` is the first child of `parent` (excluding retained exiting tail children when
@@ -575,7 +644,7 @@ impl RevAllSlots {
             };
             Self::Topo { exit_next: ex.end, exit_start: ex.start, root, cur }
         } else {
-            Self::Linear(tree.nodes.len())
+            Self::Linear(tree.live_len())
         }
     }
 

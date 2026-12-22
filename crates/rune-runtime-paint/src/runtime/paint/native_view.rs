@@ -425,9 +425,7 @@ impl PaintNativeViewCoreExt for RuntimeCore {
             let draw = &self.paint.native_views()[idx];
             let occs = self
                 .tree
-                .node_index
-                .get(&draw.id)
-                .copied()
+                .slot_of_id(draw.id)
                 .map(|node_idx| {
                     let vis = draw.clip.unwrap_or(draw.rect);
                     let target_vis = [

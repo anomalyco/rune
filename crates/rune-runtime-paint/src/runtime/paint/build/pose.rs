@@ -465,25 +465,35 @@ impl PaintBuildPoseCoreExt for RuntimeCore {
 #[inline]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn loop_visible(
-    nodes: &[Node],
-    scene: &Scene,
-    i: usize,
-    counter_parent: Option<usize>,
-    r: [f32; 4],
-    clip: [f32; 4],
-    pinh_clip: [f32; 4],
-    vp: [f32; 4],
-    filter_margin: f32,
-    s: f32,
-    node_turn: Option<Turn>,
-    direct_shape_turn: bool,
+    nodes: &[Node], scene: &Scene, i: usize, counter_parent: Option<usize>,
+    r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
+    filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,
 ) -> bool {
-    let n = &nodes[i];
+    loop_visible_inner(&nodes[i], counter_parent.map(|p| nodes[p].id), scene, r, clip, pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime::paint) fn loop_visible_in(
+    tree: &crate::runtime::types::TreeState, scene: &Scene, i: usize, counter_parent: Option<usize>,
+    r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
+    filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,
+) -> bool {
+    loop_visible_inner(tree.node(i), counter_parent.map(|p| tree.node(p).id), scene, r, clip, pinh_clip, vp, filter_margin, s, node_turn, direct_shape_turn)
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn loop_visible_inner(
+    n: &Node, counter_parent_id: Option<NodeId>, scene: &Scene,
+    r: [f32; 4], clip: [f32; 4], pinh_clip: [f32; 4], vp: [f32; 4],
+    filter_margin: f32, s: f32, node_turn: Option<Turn>, direct_shape_turn: bool,
+) -> bool {
     let (home, swept) = match n.looping.as_ref().map(|l| l.kind) {
         Some(rune_motion::LoopKind::Slide { .. } | rune_motion::LoopKind::SlideEased { .. } | rune_motion::LoopKind::SlidePaced { .. }) => {
             let mut o = scene.get(n.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-            if let Some(p) = counter_parent {
-                let po = scene.get(nodes[p].id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            if let Some(pid) = counter_parent_id {
+                let po = scene.get(pid, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                 o.x += po.x;
                 o.y += po.y;
             }

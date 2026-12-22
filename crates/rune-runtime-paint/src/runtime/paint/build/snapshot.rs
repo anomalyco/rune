@@ -357,7 +357,7 @@ impl PaintBuildSnapshotCoreExt for RuntimeCore {
         }
         // Remap tree-node slot indices to presented `Runtime::elements()` indices whenever a slot
         // is displaced from its traversal position or any tree node is unpresented.
-        let n_nodes = guard.core.tree.nodes.len();
+        let n_nodes = guard.core.tree.live_len();
         if crate::runtime::paint::helpers::iter_all_slots(&guard.core.tree)
             .enumerate()
             .any(|(pos, i)| i != pos || guard.core.scene.presented(guard.core.tree.node(i).id).is_none())

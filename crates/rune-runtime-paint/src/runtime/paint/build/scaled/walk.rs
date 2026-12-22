@@ -166,24 +166,21 @@ fn overlaps(rect: [f32; 4], clip: [f32; 4], margin: f32) -> bool {
 /// `PaintKeep::recs` holds matching records, otherwise via a single `parent() >= root` scan.
 #[inline]
 #[doc(hidden)] pub fn subtree_end_fast(
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     recs: &[paint_keep::PaintRec],
     root: usize,
 ) -> usize {
-    if recs.len() == nodes.len()
+    let n = tree.live_len();
+    if recs.len() == n
         && let Some(rec) = recs.get(root)
-        && rec.id == nodes[root].id
+        && rec.id == tree.node(root).id
     {
         let end = rec.end as usize;
-        if end > root && end <= nodes.len() {
+        if end > root && end <= n {
             return end;
         }
     }
-    let mut end = root + 1;
-    while end < nodes.len() && nodes[end].parent().is_some_and(|p| p >= root) {
-        end += 1;
-    }
-    end
+    crate::runtime::paint::helpers::tree_subtree_end_excl(tree, root)
 }
 
 /// A presented node with its parent, sticky, anchor and flight transforms applied.
@@ -231,7 +228,7 @@ impl PaintBuildScaledWalkCoreExt for RuntimeCore {
         let pass = PaintPass {
             mode,
             scale: s,
-            n_nodes: self.tree.nodes.len(),
+            n_nodes: self.tree.live_len(),
             now: self.t,
             #[cfg(feature = "media")]
             video_clock: crate::native_surface::Clock::Virtual(self.clock),

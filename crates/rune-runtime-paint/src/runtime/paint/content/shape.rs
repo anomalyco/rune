@@ -482,7 +482,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         self.clear_versioned_shape_frame_revs();
         self.paint.keep.or_insert().cycles.begin(self.commit.commits);
         self.finish_upload_prefix_splice((pre_paint, pre_len), (dirty_min, dirty_max_end), false, false, false);
-        let total = self.tree.nodes.len();
+        let total = self.tree.live_len();
         let misses = patches.len().min(total);
         self.paint.keep.or_insert().frame_hits = (total - misses).min(u32::MAX as usize) as u32;
         self.paint.keep.or_insert().frame_misses = misses.min(u32::MAX as usize) as u32;

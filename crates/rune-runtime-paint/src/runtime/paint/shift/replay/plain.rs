@@ -5,7 +5,7 @@ use rune_motion::{Scene, snap::grid};
 
 use crate::el::ClipAxes;
 use crate::runtime::paint::inh::{self, Inh, InhCold, InhMod, StickyFrameTable};
-use crate::runtime::paint::keep::scan::inh_keys_for;
+use crate::runtime::paint::keep::scan::inh_keys_for_in;
 #[cfg(debug_assertions)]
 use crate::runtime::paint::keep::shift::{HAS_LAYER, HAS_OWN_INH_HANDLE, SELF_LAYER};
 use crate::runtime::paint::keep::shift::{
@@ -15,7 +15,7 @@ use crate::runtime::paint::keep::shift::{
 use crate::runtime::paint::keep::{PaintKeep, reclip};
 use crate::runtime::paint::pixel_snap;
 use crate::runtime::rect::intersect;
-use crate::runtime::types::{Node, NodeGeom};
+use crate::runtime::types::{NodeGeom, TreeState};
 
 use super::{intern_inh_cold_with_parent, shift_drawn};
 
@@ -154,13 +154,13 @@ impl ChildKeyCache {
 }
 
 #[inline(always)]
-pub(super) fn has_rounded_clip(nodes: &[Node], idx: usize, flags: u16) -> bool {
+pub(super) fn has_rounded_clip(tree: &TreeState, idx: usize, flags: u16) -> bool {
     if (flags & INNER_ROUND) != 0 {
-        let n = &nodes[idx];
+        let n = tree.node(idx);
         n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some()
     } else {
         debug_assert!(
-            nodes[idx].vis.clip_radius.is_none() && nodes[idx].vis.clip_corners.is_none(),
+            tree.node(idx).vis.clip_radius.is_none() && tree.node(idx).vis.clip_corners.is_none(),
             "paint shift: node {idx} has rounded clip without INNER_ROUND",
         );
         false
@@ -168,13 +168,13 @@ pub(super) fn has_rounded_clip(nodes: &[Node], idx: usize, flags: u16) -> bool {
 }
 
 #[inline(always)]
-pub(super) fn is_hover_owner(nodes: &[Node], idx: usize, flags: u16) -> bool {
+pub(super) fn is_hover_owner(tree: &TreeState, idx: usize, flags: u16) -> bool {
     if (flags & INNER_HOVER) != 0 {
-        let n = &nodes[idx];
+        let n = tree.node(idx);
         n.vis.tracks_hover_paint() || n.vis_flags.hover_group()
     } else {
         debug_assert!(
-            !nodes[idx].vis.tracks_hover_paint() && !nodes[idx].vis_flags.hover_group(),
+            !tree.node(idx).vis.tracks_hover_paint() && !tree.node(idx).vis_flags.hover_group(),
             "paint shift: node {idx} is hover owner without INNER_HOVER",
         );
         false
@@ -182,9 +182,9 @@ pub(super) fn is_hover_owner(nodes: &[Node], idx: usize, flags: u16) -> bool {
 }
 
 #[inline(always)]
-fn offscreen_clip_axes(nodes: &[Node], idx: usize, flags: u16) -> Option<ClipAxes> {
+fn offscreen_clip_axes(tree: &TreeState, idx: usize, flags: u16) -> Option<ClipAxes> {
     if (flags & (INNER_CLIP | INNER_ROUND)) != 0 {
-        let n = &nodes[idx];
+        let n = tree.node(idx);
         if n.vis.clip_radius.is_some() || n.vis.clip_corners.is_some() {
             Some(ClipAxes::Both)
         } else {
@@ -192,9 +192,9 @@ fn offscreen_clip_axes(nodes: &[Node], idx: usize, flags: u16) -> Option<ClipAxe
         }
     } else {
         debug_assert!(
-            nodes[idx].vis.clip_radius.is_none()
-                && nodes[idx].vis.clip_corners.is_none()
-                && nodes[idx].clip_axes().is_none(),
+            tree.node(idx).vis.clip_radius.is_none()
+                && tree.node(idx).vis.clip_corners.is_none()
+                && tree.node(idx).clip_axes().is_none(),
             "paint shift: node {idx} clips without INNER_CLIP | INNER_ROUND",
         );
         None
@@ -263,7 +263,7 @@ pub(super) fn offscreen_clip_is_identity(
 
 #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn shifted_child_inh_keys(
-    nodes: &[Node],
+    tree: &TreeState,
     has_sticky: bool,
     sticky_frame: &StickyFrameTable,
     pixel_snap: &pixel_snap::Glides,
@@ -297,8 +297,8 @@ pub(super) fn shifted_child_inh_keys(
             cold.first_fade = 1.0;
             debug_assert_eq!(
                 (full, recorded_base),
-                inh_keys_for(
-                    nodes,
+                inh_keys_for_in(
+                    tree,
                     has_sticky,
                     sticky_frame,
                     pixel_snap,
@@ -317,8 +317,8 @@ pub(super) fn shifted_child_inh_keys(
         let cp_mod = inh::resolve_inh_mod(cpinh, inh_mods);
         let is_default = cpinh.cold == 0;
         debug_assert!(!is_default || *cp_cold == InhCold::DEFAULT);
-        inh_keys_for(
-            nodes,
+        inh_keys_for_in(
+            tree,
             has_sticky,
             sticky_frame,
             pixel_snap,
@@ -333,8 +333,8 @@ pub(super) fn shifted_child_inh_keys(
         let cp_mod = inh::resolve_inh_mod(cpinh, inh_mods);
         let mut cold = *cp_cold;
         cold.first_fade = 1.0;
-        inh_keys_for(
-            nodes,
+        inh_keys_for_in(
+            tree,
             has_sticky,
             sticky_frame,
             pixel_snap,
@@ -385,7 +385,7 @@ pub(super) fn update_shifted_clips(
     ps_flags: u16,
     idx: usize,
     plan: &ShiftPlan,
-    nodes: &[Node],
+    tree: &TreeState,
     inh_scratch: &[Inh],
     inh_clips: &mut Vec<([f32; 4], [f32; 4])>,
     inh_cold: &mut Vec<InhCold>,
@@ -417,7 +417,7 @@ pub(super) fn update_shifted_clips(
         layers::patch_visible_inh_clips(&mut c, &mut pc, plan, has_clip, in_layer);
         (c, pc, cache_ok)
     } else {
-        let axes = offscreen_clip_axes(nodes, idx, ps_flags);
+        let axes = offscreen_clip_axes(tree, idx, ps_flags);
         let cache_ok =
             !has_spill && !is_sib_root && axes.is_none() && parent_cid != inh::CLIP_OVERFLOW;
         if cache_ok && last_off_clip.0 == parent_cid {
@@ -508,7 +508,7 @@ fn debug_assert_clip_eq(
 pub(super) fn debug_assert_child_key_eq(
     full: u64,
     base: u64,
-    nodes: &[Node],
+    tree: &TreeState,
     has_sticky: bool,
     sticky_frame: &StickyFrameTable,
     pixel_snap: &pixel_snap::Glides,
@@ -526,7 +526,7 @@ pub(super) fn debug_assert_child_key_eq(
     debug_assert_eq!(
         (full, base),
         shifted_child_inh_keys(
-            nodes,
+            tree,
             has_sticky,
             sticky_frame,
             pixel_snap,
@@ -566,7 +566,7 @@ pub(super) fn rebase_plain_subtree(
     parent_h: Inh,
     plan: &ShiftPlan,
     deltas: &reclip::RebaseDeltas,
-    nodes: &[Node],
+    tree: &TreeState,
     geom: NodeGeom<'_>,
     scene: &Scene,
     inh_scratch: &mut [Inh],
@@ -604,7 +604,7 @@ pub(super) fn rebase_plain_subtree(
         let old_h = k.inh[old_idx];
         #[cfg(debug_assertions)]
         {
-            debug_assert_eq!(Some(pr), nodes[idx].parent());
+            debug_assert_eq!(Some(pr), tree.node(idx).parent());
             debug_assert_eq!(ps.extra_flags & HAS_OWN_INH_HANDLE, 0);
             debug_assert_eq!(
                 ps.flags & (INNER_CLIP | INNER_HOVER | HAS_LAYER | SELF_LAYER | INNER_ROUND),
@@ -663,7 +663,7 @@ pub(super) fn rebase_plain_subtree(
                 plan,
                 s,
                 pow2,
-                (scene, &nodes[idx], geom.h(&nodes[idx]), rh),
+                (scene, tree.node(idx), geom.h(tree.node(idx)), rh),
             )
         };
 
@@ -756,7 +756,7 @@ pub(super) fn rebase_plain_subtree(
             debug_assert_child_key_eq(
                 new_inh,
                 ps.inh_base,
-                nodes,
+                tree,
                 false,
                 dbg.sticky_frame,
                 dbg.pixel_snap,

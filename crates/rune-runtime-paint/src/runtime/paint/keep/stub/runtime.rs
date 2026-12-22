@@ -6,57 +6,6 @@ use crate::runtime::key_index::KeyIndex;
 
 use super::*;
 
-#[inline]
-fn subtree_end(nodes: &[Node], i: usize) -> usize {
-    (i + 1..nodes.len())
-        .find(|&j| nodes[j].parent().is_none_or(|p| p < i))
-        .unwrap_or(nodes.len())
-}
-
-fn sideways_slide(spec: Option<&rune_motion::LoopSpec>) -> bool {
-    matches!(
-        spec.map(|l| l.kind),
-        Some(
-            rune_motion::LoopKind::Slide { from, to }
-                | rune_motion::LoopKind::SlideEased { from, to, .. }
-                | rune_motion::LoopKind::SlidePaced { from, to, .. }
-        ) if from[1] == 0.0 && to[1] == 0.0
-    )
-}
-
-fn is_slide_pair(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, i: usize) -> bool {
-    if motion.loops_is_empty() {
-        return false;
-    }
-    let n = &nodes[i];
-    let counter = i + 1;
-    if n.vis.clip.is_none()
-        || !sideways_slide(n.looping.as_deref())
-        || counter >= nodes.len()
-        || !nodes[counter].parent().is_some_and(|p| p >= i)
-        || !sideways_slide(nodes[counter].looping.as_deref())
-        || !motion.has_loop(n.id)
-        || !motion.has_loop(nodes[counter].id)
-    {
-        return false;
-    }
-    subtree_end(nodes, counter) == subtree_end(nodes, i)
-}
-
-fn has_stationary_clip_ancestor(nodes: &[Node], mut cur: Option<usize>) -> bool {
-    while let Some(p) = cur {
-        let pn = &nodes[p];
-        if pn.looping.is_some() {
-            return false;
-        }
-        if pn.vis.clip.is_some() && pn.vis.clip_axes.x() {
-            return true;
-        }
-        cur = pn.parent();
-    }
-    false
-}
-
 impl PaintStateKeepStubRuntimeExt for state::PaintState {
     #[inline]
     fn idle_paint_state_ready(&self) -> bool {
@@ -156,7 +105,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     /// `end_layer` removed the layer marker (`instances.len() < before`).
     fn end_paint_layer(
         &mut self,
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         instances: &mut Vec<Instance>,
         surfaces: &mut [crate::render::PaintSurfaceDraw],
         marks: &mut Vec<u32>,
@@ -239,7 +188,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
 
     #[inline(always)]
     fn slide_glides(
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _motion: &crate::runtime::tracks::MotionState,
         _reduced_motion: bool,
         _i: usize,
@@ -248,11 +197,19 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     }
     #[inline(always)]
     fn slide_pair(
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _motion: &crate::runtime::tracks::MotionState,
         _i: usize,
     ) -> bool {
         false
+    }
+    #[inline(always)]
+    fn slide_counter_parent_in(
+        _tree: &crate::runtime::types::TreeState,
+        _motion: &crate::runtime::tracks::MotionState,
+        _i: usize,
+    ) -> Option<usize> {
+        None
     }
     #[inline(always)]
     fn slide_counter_parent(
@@ -265,7 +222,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     #[inline(always)]
     fn slide_anchor(
         &mut self,
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _geom: crate::runtime::types::NodeGeom<'_>,
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
@@ -282,7 +239,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     #[inline(always)]
     fn note_slide(
         &mut self,
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _geom: crate::runtime::types::NodeGeom<'_>,
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
@@ -300,7 +257,7 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     }
     #[inline]
     fn marquee_snaps(
-        nodes: &[Node],
+        tree: &crate::runtime::types::TreeState,
         motion: &crate::runtime::tracks::MotionState,
         reduced_motion: bool,
         i: usize,
@@ -308,25 +265,27 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
         if cfg!(target_arch = "wasm32") {
             return false;
         }
-        let n = &nodes[i];
-        if !sideways_slide(n.looping.as_deref())
+        let n = tree.node(i);
+        if !crate::runtime::paint::helpers::sideways_slide(n.looping.as_deref())
             || !motion.has_loop(n.id)
             || motion.loop_held(n.id, reduced_motion)
         {
             return false;
         }
-        if is_slide_pair(nodes, motion, i)
-            || n.parent()
-                .is_some_and(|p| p + 1 == i && is_slide_pair(nodes, motion, p))
+        if crate::runtime::paint::helpers::is_slide_pair(tree, motion, i)
+            || n.parent().is_some_and(|p| {
+                crate::runtime::paint::helpers::is_first_child(tree, p, i)
+                    && crate::runtime::paint::helpers::is_slide_pair(tree, motion, p)
+            })
         {
             return false;
         }
-        has_stationary_clip_ancestor(nodes, n.parent())
+        crate::runtime::paint::helpers::has_stationary_clip_ancestor(tree, n.parent())
     }
     #[inline(always)]
     fn note_marquee(
         &mut self,
-        _nodes: &[Node],
+        _tree: &crate::runtime::types::TreeState,
         _anchors: (bool, Option<&KeyIndex>),
         _motion: &crate::runtime::tracks::MotionState,
         _scene: &Scene,
@@ -358,14 +317,15 @@ impl PaintStateKeepStubRuntimeExt for state::PaintState {
     fn native_views(&self) -> &[crate::native_view::NativeViewDraw];
     fn native_views_mut(&mut self) -> &mut [crate::native_view::NativeViewDraw];
     fn note_unresolved_anchor(&mut self, path: &str, key: &str) -> bool;
-    fn end_paint_layer(&mut self, _nodes: &[Node], instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
-    fn slide_glides(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _reduced_motion: bool, _i: usize) -> bool;
-    fn slide_pair(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> bool;
+    fn end_paint_layer(&mut self, _tree: &crate::runtime::types::TreeState, instances: &mut Vec<Instance>, surfaces: &mut [crate::render::PaintSurfaceDraw], marks: &mut Vec<u32>, start: usize, surface_start: usize) -> bool;
+    fn slide_glides(_tree: &crate::runtime::types::TreeState, _motion: &crate::runtime::tracks::MotionState, _reduced_motion: bool, _i: usize) -> bool;
+    fn slide_pair(_tree: &crate::runtime::types::TreeState, _motion: &crate::runtime::tracks::MotionState, _i: usize) -> bool;
+    fn slide_counter_parent_in(_tree: &crate::runtime::types::TreeState, _motion: &crate::runtime::tracks::MotionState, _i: usize) -> Option<usize>;
     fn slide_counter_parent(_nodes: &[Node], _motion: &crate::runtime::tracks::MotionState, _i: usize) -> Option<usize>;
-    fn slide_anchor(&mut self, _nodes: &[Node], _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
-    fn note_slide(&mut self, _nodes: &[Node], _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
-    fn marquee_snaps(nodes: &[Node], motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
-    fn note_marquee(&mut self, _nodes: &[Node], _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
+    fn slide_anchor(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _s: f32, _reduced_motion: bool, _i: usize, _rect: [f32; 4], _exact: [f32; 4], r: [f32; 4], _k: f32) -> [f32; 4];
+    fn note_slide(&mut self, _tree: &crate::runtime::types::TreeState, _geom: crate::runtime::types::NodeGeom<'_>, _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _reduced_motion: bool, _root_inh: Inh, _i: usize, _outer: [[f32; 4]; 3], _rect: [f32; 4], _r: [f32; 4], _scales: (f32, f32));
+    fn marquee_snaps(tree: &crate::runtime::types::TreeState, motion: &crate::runtime::tracks::MotionState, reduced_motion: bool, i: usize) -> bool;
+    fn note_marquee(&mut self, _tree: &crate::runtime::types::TreeState, _anchors: (bool, Option<&KeyIndex>), _motion: &crate::runtime::tracks::MotionState, _scene: &Scene, _instances_len: usize, _s: f32, _viewport: (f32, f32), _pinh: &Inh, _pcold: &InhCold, _i: usize, _pose_ok: bool, _outer: [[f32; 4]; 3]);
 }
 
 impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
@@ -433,7 +393,7 @@ impl PaintKeepStubRuntimeCoreExt for RuntimeCore {
 
     #[inline]
     fn keep_end(&mut self) {
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let k = self.paint.keep.or_insert();
         k.moved.clear();
         k.frame_misses = k

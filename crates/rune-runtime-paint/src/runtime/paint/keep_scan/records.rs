@@ -224,13 +224,14 @@ impl PaintKeep {
         not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", any(test, feature = "test-helpers"))),
         allow(dead_code)
     )]
-    #[doc(hidden)] pub fn node_for_instance(&self, nodes: &[Node], instance_index: usize) -> Option<usize> {
-        if !self.recording || self.recs.len() != nodes.len() {
+    #[doc(hidden)] pub fn node_for_instance(&self, tree: &crate::runtime::types::TreeState, instance_index: usize) -> Option<usize> {
+        if !self.recording || self.recs.len() != tree.live_len() {
             return None;
         }
         let target = u32::try_from(instance_index).ok()?;
         let mut best: Option<(usize, u32)> = None;
-        for (i, (rec, node)) in self.recs.iter().zip(nodes.iter()).enumerate() {
+        for (i, node) in tree.walk_nodes() {
+            let rec = &self.recs[i];
             if rec.id != node.id || rec.capture_slot() != 0 { continue; }
             let [start, end] = rec.inst(&self.rec_extras);
             if start <= target && target < end {
@@ -280,7 +281,7 @@ impl PaintKeepScanRecordsCoreExt for RuntimeCore {
                 }
             }
             if let Some(deepest) = deepest_relocated {
-                super::super::clear_kept_copy_chain(&self.tree.nodes, &mut k.recs, deepest);
+                super::super::clear_kept_copy_chain(&self.tree, &mut k.recs, deepest);
             }
         }
         k.recs[i].own = new_own;
@@ -334,7 +335,7 @@ impl PaintKeepScanRecords2CoreExt for RuntimeCore {
     #[cfg_attr(not(any(target_os = "windows", target_os = "linux", target_os = "macos", target_arch = "wasm32", any(test, feature = "test-helpers"))), allow(dead_code))]
     fn needs_gpu_element_label(&self, why: crate::render::cpu_boot::NeedsGpu, instance_index: Option<usize>) -> Option<String> {
         let node_idx = if let Some(idx) = instance_index {
-            self.paint.keep.or_init().node_for_instance(&self.tree.nodes, idx)?
+            self.paint.keep.or_init().node_for_instance(&self.tree, idx)?
         } else if why == crate::render::cpu_boot::NeedsGpu::NativeSurface && !self.surfaces.is_empty() {
             crate::runtime::paint::helpers::iter_all_slots(&self.tree).find(|&i| self.tree.node(i).vis.has_surface() && self.paint.seen.get(i).copied().unwrap_or(false))?
         } else { return None; };

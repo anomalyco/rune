@@ -67,8 +67,8 @@ fn no_mounted_element(key: &str) -> String {
 
 /// Marks every node in `nodes` belonging to the subtree rooted at `root_idx` (including `root_idx`
 /// itself) in O(N) time, regardless of whether exiting children sit after their parent.
-fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
-    let n = nodes.len();
+fn mark_subtree(tree: &crate::runtime::types::TreeState, root_idx: usize) -> (Vec<u8>, usize) {
+    let n = tree.live_len();
     // 0 = unknown, 1 = outside, 2 = inside
     let mut state = vec![0u8; n];
     state[root_idx] = 2;
@@ -85,7 +85,7 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
                 break state[cur];
             }
             stack.push(cur);
-            match nodes[cur].parent() {
+            match tree.node(cur).parent() {
                 Some(p) => cur = p,
                 None => break 1,
             }
@@ -103,11 +103,11 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
 /// Collects indices of nodes inside `root_idx`'s subtree in paint order, guaranteeing `root_idx`
 /// appears first when present.
 #[doc(hidden)] pub fn collect_subtree_order(
-    nodes: &[Node],
+    tree: &crate::runtime::types::TreeState,
     layer_paint_order: &[u32],
     root_idx: usize,
 ) -> Vec<usize> {
-    let (in_subtree, inside_count) = mark_subtree(nodes, root_idx);
+    let (in_subtree, inside_count) = mark_subtree(tree, root_idx);
     let mut order = Vec::with_capacity(inside_count);
     if !layer_paint_order.is_empty() {
         for &i_u32 in layer_paint_order {
@@ -136,12 +136,12 @@ fn mark_subtree(nodes: &[Node], root_idx: usize) -> (Vec<u8>, usize) {
 /// (preserving present pre-order followed by retained exiting tail slots when `layer_paint_order`
 /// is empty, and falling back to [`collect_subtree_order`] when `topo` is stale).
 pub(super) fn collect_subtree_order_tree(
-    tree: &types::TreeState,
+    tree: &crate::runtime::types::TreeState,
     layer_paint_order: &[u32],
     root_idx: usize,
 ) -> Vec<usize> {
-    if !tree.topo_is_synced() || root_idx >= tree.nodes.len() {
-        return collect_subtree_order(&tree.nodes, layer_paint_order, root_idx);
+    if !tree.topo_is_synced() || root_idx >= tree.live_len() {
+        return collect_subtree_order(tree, layer_paint_order, root_idx);
     }
     let mut order = if layer_paint_order.is_empty() {
         if tree.is_present(root_idx) {
@@ -164,7 +164,7 @@ pub(super) fn collect_subtree_order_tree(
             tree.walk_preorder(root_idx).collect()
         }
     } else {
-        let mut in_subtree = vec![false; tree.nodes.len()];
+        let mut in_subtree = vec![false; tree.live_len()];
         let mut inside_count = 0usize;
         for i in tree.walk_preorder(root_idx) {
             in_subtree[i] = true;

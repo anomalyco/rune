@@ -29,7 +29,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
     }
 
     fn hover_nodes_geom_changed(&self, prev: &paint_keep::PrevHitGeom<'_>, any_turned: bool) -> bool {
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let check_interaction = self.tree.has_hover_or_press_visuals || self.tree.has_hover_alone;
         for i in iter_all_slots(&self.tree) {
             let node = self.tree.node(i);
@@ -99,13 +99,13 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let help_same = help_hits_equal(&self.hit.help_hits, prev.help);
         let help_has_turn = |list: &[(NodeId, [f32; 4], usize, Option<usize>)]| {
             list.iter().any(|&(id, _, _, _)| {
-                let Some(&i) = self.tree.node_index.get(&id) else { return true };
+                let Some(i) = self.tree.slot_of_id(id) else { return true };
                 self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
             })
         };
         if hits_same && help_same {
             let slant_moved = self.hit.hits.iter().any(|&(id, _)| {
-                let Some(&i) = self.tree.node_index.get(&id) else { return true };
+                let Some(i) = self.tree.slot_of_id(id) else { return true };
                 self.tree.node(i).vis.cold.get().is_some_and(|c| c.slant != 0.0)
                     && !same_f32_4(self.paint.drawn[i], prev.drawn[i])
             });
@@ -114,7 +114,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut has_drag = false;
         for &(id, r) in self.hit.hits.iter().chain(prev.hits.iter()) {
-            let Some(&i) = self.tree.node_index.get(&id) else { return true };
+            let Some(i) = self.tree.slot_of_id(id) else { return true };
             if any_turned && (self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0) {
                 return true;
             }
@@ -180,7 +180,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut has_drag = false;
         for &(id, r) in &self.hit.hits {
-            let Some(&i) = self.tree.node_index.get(&id) else { return true };
+            let Some(i) = self.tree.slot_of_id(id) else { return true };
             if any_turned && self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 {
                 return true;
             }
@@ -195,7 +195,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             }
         }
         for &(id, r) in prev.hits {
-            let Some(&i) = self.tree.node_index.get(&id) else { return true };
+            let Some(i) = self.tree.slot_of_id(id) else { return true };
             if any_turned && prev.inh_turn_at(i) != 0 {
                 return true;
             }
@@ -229,12 +229,12 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
             }
         }
         if any_turned
-            || self.hit.help_hits.iter().chain(prev.help.iter()).any(|h| !self.tree.node_index.contains_key(&h.0))
+            || self.hit.help_hits.iter().chain(prev.help.iter()).any(|h| self.tree.slot_of_id(h.0).is_none())
         {
             return true;
         }
-        let cur_is_base = |id: NodeId| self.tree.node_index.get(&id).is_some_and(|&i| sp.cur_sid_of(i) == 0);
-        let prev_is_base = |id: NodeId| self.tree.node_index.get(&id).is_some_and(|&i| sp.prev_sid_of(i) == 0);
+        let cur_is_base = |id: NodeId| self.tree.slot_of_id(id).is_some_and(|i| sp.cur_sid_of(i) == 0);
+        let prev_is_base = |id: NodeId| self.tree.slot_of_id(id).is_some_and(|i| sp.prev_sid_of(i) == 0);
         let mut cur_help = self.hit.help_hits.iter().filter(|h| cur_is_base(h.0) && rects_overlap(h.1, bounds));
         let mut prev_help = prev.help.iter().filter(|h| prev_is_base(h.0) && rects_overlap(h.1, bounds));
         let mut any_help = false;
@@ -258,7 +258,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
                     if ida != idb || !same_f32_4(ra, rb) || (any_help && ia != ib) {
                         return true;
                     }
-                    if let Some(&i) = self.tree.node_index.get(&ida)
+                    if let Some(i) = self.tree.slot_of_id(ida)
                         && self.tree.node(i).vis.cold.get().is_some_and(|c| c.slant != 0.0)
                         && !same_f32_4(self.paint.drawn[i], prev.drawn[i])
                     {
@@ -293,7 +293,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let mut bounds = [f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY];
         let mut has_drag = false;
         for &(id, r) in &self.hit.hits {
-            let Some(&i) = self.tree.node_index.get(&id) else { return true };
+            let Some(i) = self.tree.slot_of_id(id) else { return true };
             if !self.tree.node(i).window_drag().is_drag() {
                 continue;
             }
@@ -346,7 +346,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
         let text_rows_changed = prev_meta.text_rows_stamp != cur_meta.text_rows_stamp
             || prev_meta.text_fill_gen != cur_meta.text_fill_gen;
         let any_turned = (both_flags & META_TURNED) != 0;
-        let n = self.tree.nodes.len();
+        let n = self.tree.live_len();
         let hover_cached = self.pointer.pos.is_some()
             && self.pointer.hover_cache.borrow().basis.is_some();
 
@@ -379,7 +379,7 @@ impl PaintBuildHitGeomCoreExt for RuntimeCore {
                 let hits_same = hits_equal(&self.hit.hits, prev.hits);
                 let carry_ptr = (hits_same && !any_turned && !spatial_active).then(|| prev.hits.as_ptr().cast());
                 let hit_has_turn = any_turned && hits_same && self.hit.hits.iter().any(|&(id, _)| {
-                    let Some(&i) = self.tree.node_index.get(&id) else { return true };
+                    let Some(i) = self.tree.slot_of_id(id) else { return true };
                     self.paint.inh_mod_of(&self.paint.inh_scratch[i]).turn != 0 || prev.inh_turn_at(i) != 0
                 });
                 let hit_changed = !hover_cached

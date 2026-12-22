@@ -258,7 +258,7 @@ pub(super) fn resting_parent_x_matches(
     s: f32,
     for_hit: bool,
 ) -> Option<[f32; 4]> {
-    let &idx = tree.node_index.get(&id)?;
+    let idx = tree.slot_of_id(id)?;
     let (n, h, p) = (tree.node(idx), paint.inh_scratch[idx], scene.presented(id)?);
     let (mut rect_pt, _) = offscreen_node_rect_px(&p, n, geom, h.dx, h.dy, paint.row_h_at(idx), s);
     if h.opacity <= 0.001 && paint.inh_cold_of(&h).group_hidden {
@@ -367,13 +367,13 @@ pub(super) fn exiting_disjoint_from_subtree(
         return false;
     }
     for &eid in exiting {
-        let Some(&ei) = tree.node_index.get(&eid) else {
+        let Some(ei) = tree.slot_of_id(eid) else {
             return false;
         };
         if ei < present_len
             || ei >= n_nodes
-            || tree.nodes[ei].id != eid
-            || tree.nodes[ei].parent().is_some_and(|p| p >= i && p < end)
+            || tree.node(ei).id != eid
+            || tree.parent_of(ei).is_some_and(|p| tree.contains_descendant(i, p))
         {
             return false;
         }

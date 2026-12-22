@@ -291,7 +291,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         // `rearm_loop_wake` arms `self.edit.caret_blink.due()` immediately after `apply_caret_pulse`.
         let _ = effects;
         if need_inval {
-            fast::invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, node + 1);
+            fast::invalidate_keep_chain(&self.tree, &mut self.paint.keep.or_insert().recs, node, node + 1);
         }
     }
 
@@ -309,7 +309,7 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         let mut deltas = std::mem::take(&mut self.paint.keep.or_insert().cycles.rewind_deltas);
         changed.clear();
         for s in &self.paint.keep.or_init().cycles.slots {
-            s.push_rewind_nodes(&self.tree.nodes, &mut changed);
+            s.push_rewind_nodes(&self.tree, &mut changed);
         }
         rune_core::sort::sort_usize(&mut changed);
         changed.dedup();
@@ -524,26 +524,26 @@ impl PaintCycleStepTickCoreExt for RuntimeCore {
         changed.clear();
         let c = &self.paint.keep.or_init().cycles;
         if c.has_keyed_cycle {
-            for s in &c.slots { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
-            for s in &c.sequences { s.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+            for s in &c.slots { s.push_rewind_nodes(&self.tree, &mut changed); }
+            for s in &c.sequences { s.push_rewind_nodes(&self.tree, &mut changed); }
         }
         if any_slide {
-            for sl in &c.slides { sl.push_rewind_nodes(&self.tree.nodes, &mut changed); }
+            for sl in &c.slides { sl.push_rewind_nodes(&self.tree, &mut changed); }
         }
         if any_track {
             for &(idx, _) in opacity_plan.track_updates.iter().chain(&opacity_plan.live_updates) {
-                c.track_slots[idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                c.track_slots[idx].push_rewind_nodes(&self.tree, &mut changed);
             }
         }
         if any_offset {
             for step in offset_plan.track_updates.iter().chain(&offset_plan.live_updates) {
-                c.offsets[step.slot_idx].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                c.offsets[step.slot_idx].push_rewind_nodes(&self.tree, &mut changed);
             }
         }
         if any_scroll {
             for st in scroll_steps {
                 if st.moved_drawn() {
-                    c.scrolls[st.slot_idx()].push_rewind_nodes(&self.tree.nodes, &mut changed);
+                    c.scrolls[st.slot_idx()].push_rewind_nodes(&self.tree, &mut changed);
                 }
             }
         }

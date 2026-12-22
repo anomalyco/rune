@@ -129,14 +129,14 @@ fn decode_opacity_op(op: LatchOp) -> f32 {
 
 /// Invalidates `PaintKeep` reuse records for `node..end` and every ancestor of `node` so the next
 /// ordinary frame never copies instances mutated in place by `loop_step`.
-#[doc(hidden)] pub fn invalidate_keep_chain(nodes: &[Node], recs: &mut [PaintRec], node: usize, end: usize) {
+#[doc(hidden)] pub fn invalidate_keep_chain(tree: &crate::runtime::types::TreeState, recs: &mut [PaintRec], node: usize, end: usize) {
     if let Some(slice) = recs.get_mut(node..end) {
         for rec in slice { rec.set_keep(false); }
     }
-    let mut cur = nodes.get(node).and_then(|n| n.parent());
+    let mut cur = tree.parent_of(node);
     while let Some(p) = cur {
         if let Some(rec) = recs.get_mut(p) { rec.set_keep(false); }
-        cur = nodes[p].parent();
+        cur = tree.node(p).parent();
     }
 }
 
@@ -242,16 +242,16 @@ impl OpacityTrackSlot {
     }
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    #[doc(hidden)] pub fn push_rewind_nodes(&self, tree: &crate::runtime::types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target {
             return;
         }
-        let n = &nodes[self.node];
+        let n = tree.node(self.node);
         if n.key.is_some() || n.trace_name.is_some() {
             out.push(self.node);
         }
         for &(child, _, _, _) in &self.descendants {
-            let m = &nodes[child];
+            let m = tree.node(child);
             if m.key.is_some() || m.trace_name.is_some() {
                 out.push(child);
             }
@@ -263,7 +263,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
     #[allow(clippy::too_many_arguments)]
     fn finish_track_layer(
         &mut self,
-        nodes: &[Node],
+        tree: &crate::runtime::types::TreeState,
         instances: &[Instance],
         surfaces_len: usize,
         start: usize,
@@ -279,9 +279,9 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
             c.track_slots.len(), surfaces_len, self.materials.len(), self.element_shaders.len(), self.layer_masks.len(), self.layer_motion_blurs.len(), self.layer_scroll_fade_blurs.len(), self.layer_drop_shadows.len(), self.backdrop_filters.len(), self.effect_backdrops.len(),
         ];
         if ot.disqualified || now_counts != ot.counts { return; }
-        let mut has_rewind_target = nodes[ot.node].key.is_some() || nodes[ot.node].trace_name.is_some();
+        let mut has_rewind_target = tree.node(ot.node).key.is_some() || tree.node(ot.node).trace_name.is_some();
         let mut descendants = Vec::with_capacity(ot.end.saturating_sub(ot.node + 1));
-        for (j, m) in nodes.iter().enumerate().take(ot.end).skip(ot.node + 1) {
+        for j in (ot.node + 1)..ot.end.min(tree.live_len()) { let m = tree.node(j);
             if m.looping.is_some() || m.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
                 || m.vis_flags.raise() || m.above.is_some() || m.matched.is_some()
                 || self.is_lifted_anchor(j) || node_blocks_cycle(m)
@@ -333,7 +333,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
         let rewind_exact = !has_rewind_target
             || (ot.pinh_opacity == 1.0
                 && descendants.iter().all(|&(j, op_scale, _, _)| {
-                    !(nodes[j].key.is_some() || nodes[j].trace_name.is_some()) || op_scale == 1.0
+                    !(tree.node(j).key.is_some() || tree.node(j).trace_name.is_some()) || op_scale == 1.0
                 }));
         self.keep.or_insert().cycles.track_slots.push(OpacityTrackSlot {
             node: ot.node, node_id: ot.node_id, end: ot.end, source: ot.source,
@@ -348,7 +348,7 @@ impl PaintStateCycleFastExt for paint_state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateCycleFastExt {
-    fn finish_track_layer(&mut self, nodes: &[Node], instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
+    fn finish_track_layer(&mut self, tree: &crate::runtime::types::TreeState, instances: &[Instance], surfaces_len: usize, start: usize, before: usize, primitives: usize, folded: bool, unscaled: Option<([Instance; 8], usize)>);
 }
 
 impl PaintCycleFastCoreExt for RuntimeCore {
@@ -395,7 +395,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if self.instances.get(info.layer_start).is_none_or(|q| q.fill[3].to_bits() != expected_fill.to_bits()) {
             return;
         }
-        let end = super::super::slide::subtree_end(&self.tree.nodes, info.node);
+        let end = super::super::slide::subtree_end(&self.tree, info.node);
         let c = &self.paint.keep.or_init().cycles;
         let counts = [
             c.icons.len(), c.slots.len() + c.sequences.len(), c.rotations.len(), c.slides.len(),
@@ -426,7 +426,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         if !info.eligible || self.reduced_motion || self.paint.keep.or_init().cycles.open.is_some()
             || !self.motion.flying.is_empty() || !self.scene.exiting().is_empty()
             || self.paint.node_animated_icon || self.paint.keep.or_init().cycles.icons.len() != info.icon_start
-            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_press_scale_xy(&self.scene, n, self.tree.geom(&self.commit.layout).target(&self.tree.nodes, info.node)).is_some() || has_presented_3d(&self.scene, n)
+            || n.vis.layer_opacity != 1.0 || n.vis.paint_alpha != 1.0 || n.vis.slant != 0.0 || n.vis.has_layer_affine() || presented_press_scale_xy(&self.scene, n, self.node_target(info.node)).is_some() || has_presented_3d(&self.scene, n)
             || !n.vis.shadows.is_empty() || self.motion.has_retreating_shadows(n.id) || n.vis.outline.is_some() || n.vis.has_shape()
             || n.vis.grid.is_some() || n.input.is_some() || node_blocks_cycle(n)
             || n.text_spec().is_some_and(|t| t.positioned().is_some())
@@ -777,7 +777,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             self.paint.inh_scratch[child].opacity = (v * op_scale).clamp(0.0, 1.0);
             self.paint.update_inh_mod_at_anim(child, |m| m.hit_opacity = (v * hit_scale).clamp(0.0, 1.0));
         }
-        if need_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, end); }
+        if need_inval { invalidate_keep_chain(&self.tree, &mut self.paint.keep.or_insert().recs, node, end); }
     }
 }
 

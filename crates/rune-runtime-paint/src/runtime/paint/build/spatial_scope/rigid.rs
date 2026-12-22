@@ -68,8 +68,8 @@ pub(super) fn sync_rigid_frame(rt: &mut RuntimeCore) {
     let live_resize_x = sp.live_resize_x;
     sp.rigid.sync_motion(live_resize_x, rt.frame.live_size_springs, rt.frame.live_layout_gen);
     if !sp.rigid.promoted.is_empty() {
-        let node_index = &rt.tree.node_index;
-        sp.rigid.promoted.retain(|p| node_index.contains_key(&p.id));
+        let tree = &rt.tree;
+        sp.rigid.promoted.retain(|p| tree.slot_of_id(p.id).is_some());
     }
 }
 
@@ -350,7 +350,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     let s = rt.env.scale;
     if !same_topo || !(s.is_finite() && s > 0.0) || n == 0 { return; }
     let (paint_changed, store) = (rt.scene.paint_changed(), rt.scene.store());
-    let (geom, node_index, nodes) = (rt.tree.geom(&rt.commit.layout), &rt.tree.node_index, &rt.tree.nodes);
+    let (geom, tree) = (rt.tree.geom(&rt.commit.layout), &rt.tree);
     let SpatialTree { rigid, prev_node_sid, spilled_nodes, .. } = &mut rt.paint.spatial;
     let SpatialRigidState { prev_scopes, prev_children, promoted, from_scene_scratch, .. } = rigid;
     if prev_scopes.is_empty() { return; }
@@ -359,7 +359,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
     let (scan_flags, prev_seen, prev_inh) = (&mut k.scan_flags, &k.seen, &k.inh);
     from_scene_scratch.clear();
     for id in paint_changed {
-        if let Some(&idx) = node_index.get(id) && idx < n {
+        if let Some(idx) = tree.slot_of_id(*id) && idx < n {
             debug_assert!(u32::try_from(idx).is_ok());
             scan_flags[idx] |= FROM_SCENE;
             from_scene_scratch.push(idx as u32);
@@ -373,12 +373,12 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         let cs = rs.children_start as usize;
         if end > n || want == 0 || rs.children_len as usize != want || cs.saturating_add(want) > prev_children.len() { continue; }
         for ch in &mut prev_children[cs..cs + want] { ch.reconciled = false; }
-        if rs.scale.to_bits() != s.to_bits() || nodes[rs.node_idx].id != rs.node_id
+        if rs.scale.to_bits() != s.to_bits() || tree.node(rs.node_idx).id != rs.node_id
             || !promoted.iter().any(|p| p.id == rs.node_id && p.ttl > 0)
             || spilled_nodes.iter().any(|sp| sp.id == rs.node_id && sp.ttl > 0)
         { continue; }
         let Some(op) = origins.get_rigid(&rt.scene, rs.node_idx, rs.node_id, None, true) else { continue; };
-        let (onw, onh) = geom.size(&nodes[rs.node_idx]);
+        let (onw, onh) = geom.size(tree.node(rs.node_idx));
         if !(((onw - rs.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((onh - rs.base_layout_sz_pt[1]) * s).abs() < 1e-3
             && ((op.rect.w - rs.base_rect[2]) * s).abs() <= WOBBLE_PX && ((op.rect.h - rs.base_rect[3]) * s).abs() <= WOBBLE_PX)
         { continue; }
@@ -386,13 +386,13 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
         if !d[0].is_finite() || !d[1].is_finite() { continue; }
         for rel in 0..want {
             let (c, ch) = (first + rel, &mut prev_children[cs + rel]);
-            let cn = &nodes[c];
+            let cn = tree.node(c);
             let flags = scan_flags[c];
             if !ch.valid || ch.node_id != cn.id || cn.hidden() || cn.vis_flags.no_pixel_snap() || prev_inh.get(c).is_some_and(|h| h.snap_off())
                 || (flags & SCAN_LAYOUT_CAND) != 0 || ((flags & SCAN_MOVED) != 0 && (flags & FROM_SCENE) == 0)
                 || !prev_seen.get(c).copied().unwrap_or(false) || prev_node_sid.get(c).copied().unwrap_or(0) == 0
             { continue; }
-            let Some(rp) = origins.get_rigid(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c)) else { continue; };
+            let Some(rp) = origins.get_rigid(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && tree.node(c + 1).parent() == Some(c)) else { continue; };
             if rp.has_rest { continue; }
             let (cnw, cnh) = geom.size(cn);
             if !(((cnw - ch.base_layout_sz_pt[0]) * s).abs() < 1e-3 && ((cnh - ch.base_layout_sz_pt[1]) * s).abs() < 1e-3) { continue; }
@@ -426,7 +426,7 @@ pub(crate) fn reconcile_rigid_scopes(rt: &mut RuntimeCore, n: usize, same_topo: 
 pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
     let scope_len = rt.paint.spatial.rigid.scopes.len();
     if scope_len == 0 { return; }
-    let (n_nodes, nodes, geom, store) = (rt.tree.nodes.len(), &rt.tree.nodes, rt.tree.geom(&rt.commit.layout), rt.scene.store());
+    let (n_nodes, tree, geom, store) = (rt.tree.live_len(), &rt.tree, rt.tree.geom(&rt.commit.layout), rt.scene.store());
     let (valid_scale, seen, inh_scratch, sp) = (s.is_finite() && s > 0.0, &rt.paint.seen, &rt.paint.inh_scratch, &mut rt.paint.spatial);
     let cur_node_sid = &sp.cur_node_sid;
     let SpatialRigidState { scopes, prev_scopes, children, prev_children, .. } = &mut sp.rigid;
@@ -448,7 +448,7 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
         let mut seeded = false;
         for rel in 0..want {
             let c = first + rel;
-            let cn = &nodes[c];
+            let cn = tree.node(c);
             if inh_scratch.get(c).is_some_and(|h| h.snap_off()) { children.push(SpatialRigidChild::INVALID); continue; }
             if let Some(prev) = prev_slice && prev[rel].reconciled && prev[rel].valid && prev[rel].node_id == cn.id {
                 children.push(SpatialRigidChild { reconciled: false, ..prev[rel] });
@@ -456,11 +456,11 @@ pub(super) fn snapshot_rigid_scopes(rt: &mut RuntimeCore, s: f32) {
             }
             let was_seen = seen.get(c).copied().unwrap_or(false) && cur_node_sid.get(c).copied().unwrap_or(0) != 0;
             let Some(cp) = (was_seen && !cn.hidden() && !cn.vis_flags.no_pixel_snap()).then(|| {
-                if !seeded && nodes.get(rs.node_idx).is_some_and(|rn| rn.id == rs.node_id) {
+                if !seeded && tree.get_node(rs.node_idx).is_some_and(|rn| rn.id == rs.node_id) {
                     seeded = true;
                     origins.warm(&rt.scene, rs.node_idx, rs.node_id, None);
                 }
-                origins.get(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && nodes[c + 1].parent() == Some(c))
+                origins.get(&rt.scene, c, cn.id, cn.parent(), c + 1 < end && tree.node(c + 1).parent() == Some(c))
             }).flatten() else {
                 children.push(SpatialRigidChild::INVALID);
                 continue;

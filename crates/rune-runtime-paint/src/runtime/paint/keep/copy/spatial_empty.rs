@@ -2,7 +2,8 @@
 //! `SpatialTree` `cull_local_rect` shifts (such as fast wheel steps or jump-to-end past overscan).
 
 use crate::runtime::paint::spatial::rect_disjoint_from_cull;
-use super::super::{Node, PaintRec, shift};
+use super::super::{PaintRec, shift};
+use crate::runtime::types::TreeState;
 
 /// Extra device-pixel guard matching `shift::offscreen_still_hidden`.
 const CULL_SHIFT_PAD_PX: f32 = 3.0;
@@ -26,7 +27,7 @@ const BLOCKED_EXTRA: u8 = shift::HAS_CLIPPED_SHADOW | shift::HAS_TRUE_OUTLINE;
 /// and `cur_cull` by `> 3.0 px` (guarding horizontal-only culling against `line_layouts` overflow).
 #[inline(always)]
 pub(super) fn offscreen_empty_across_cull_shift(
-    nodes: &[Node],
+    tree: &TreeState,
     i: usize,
     end: usize,
     r: PaintRec,
@@ -52,5 +53,5 @@ pub(super) fn offscreen_empty_across_cull_shift(
     }
     let y_out_cur =
         b[3] < cur_cull[1] - CULL_SHIFT_PAD_PX || b[1] > cur_cull[3] + CULL_SHIFT_PAD_PX;
-    y_out_cur || !shift::has_x_expanding_text(&nodes[i..end])
+    y_out_cur || !shift::has_x_expanding_text(tree, i..end)
 }

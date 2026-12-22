@@ -73,7 +73,7 @@ fn bump_atlas_page(
     capture_slot: u8,
 ) -> NotePainted {
     let s = rt.env.scale;
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let cull = [
         info.screen_r[0] - info.m,
         info.screen_r[1] - info.m,
@@ -122,7 +122,7 @@ fn bump_atlas_page(
         && !growth_card_reached;
     let common_ok = base_common_ok
         && !(rt.paint.row_phase_pt_at(i) != 0.0
-            && n.parent().is_none_or(|p| rt.tree.nodes[p].growth.is_none()));
+            && n.parent().is_none_or(|p| rt.tree.node(p).growth.is_none()));
 
     let snapped_grid = (info.r[2] - info.r[0]).fract() == 0.0
         && (info.r[3] - info.r[1]).fract() == 0.0
@@ -368,7 +368,7 @@ fn bump_atlas_page(
         layout_vis = false;
     }
 
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let has_text_fade = n.text().is_some_and(|t| t.truncate_fade || t.cold.live.is_some());
     let inner_clip = n.vis.clip.is_some()
         || n.scroll.is_some()

@@ -319,7 +319,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         // churn, and swaps never copy stale peak capacity.
         self.instances.clear();
         let prev_inst = k.instances.len();
-        reserve_twin_headroom(&mut self.instances, prev_inst.max(usize::from(!self.tree.nodes.is_empty())), 64);
+        reserve_twin_headroom(&mut self.instances, prev_inst.max(usize::from(!self.tree.is_empty())), 64);
         reserve_twin_headroom(&mut k.instances, prev_inst, 64);
         use std::mem::swap;
         if self.track_marks {
@@ -347,7 +347,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         swap_twin(&mut self.paint.inh_clips, &mut k.inh_clips, true, 32);
         swap_twin(&mut self.paint.inh_cold, &mut k.inh_cold, true, 32);
         swap(&mut self.paint.inh_mods, &mut k.inh_mods); self.paint.inh_mods.clear();
-        let mod_need = k.inh_mods.len().max(usize::from(!self.tree.nodes.is_empty()));
+        let mod_need = k.inh_mods.len().max(usize::from(!self.tree.is_empty()));
         reserve_twin_headroom(&mut self.paint.inh_mods, mod_need, 32);
         k.prev_inh_mods_mutated = self.paint.inh_mods_anim_base.is_some();
         self.paint.inh_mods_anim_base = None;
@@ -363,7 +363,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.cur_bank_stamps.clear();
         k.swapped_from_bank = false;
         k.bank.on_swap();
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.live_len();
         #[cfg(any(test, feature = "test-helpers"))]
         let (kept_recs, kept_shift) = (k.recs.len().min(n_nodes), k.shift.len().min(n_nodes));
         resize_no_zerofill(&mut k.recs, n_nodes, PaintRec::default());
@@ -415,7 +415,7 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
         k.stepped_virtual_origins.clear();
         if !self.commit.virtuals.is_empty() && !self.motion.stacks.is_empty() {
             for &cid in self.motion.stacks.keys() {
-                let Some(&ci) = self.tree.node_index.get(&cid) else { continue };
+                let Some(ci) = self.tree.slot_of_id(cid) else { continue };
                 if ci >= n { continue; }
                 let cn = self.tree.node(ci);
                 if cn.virtual_list()
@@ -460,12 +460,9 @@ impl PaintKeepBuffersCoreExt for RuntimeCore {
             {
                 continue;
             }
-            let Some(&list_idx) = self.tree.node_index.get(&cid) else { continue };
+            let Some(list_idx) = self.tree.slot_of_id(cid) else { continue };
             if list_idx >= n { continue; }
-            let mut list_end = list_idx + 1;
-            while list_end < n && self.tree.node(list_end).parent().is_some_and(|p| p >= list_idx) {
-                list_end += 1;
-            }
+            let list_end = (self.tree.subtree_end(list_idx) + 1).min(n);
             k.stepped_virtual_origins.push((list_idx as u32, list_end as u32, delta_origin));
         }
         if k.stepped_virtual_origins.is_empty() {

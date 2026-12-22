@@ -230,7 +230,7 @@ impl PaintBuildSpatialScopeCoreExt for RuntimeCore {
         let unsupported = blocked || n.above.is_some() || n.vis.has_surface() || n.vis.backdrop_blur > 0.0 || n.vis.effect.is_some() || bad_contain;
         if unsupported { self.spill_active_spatial(); return; }
         if rigid::node_spills_active_rigid(self, i) { self.paint.spatial.mark_active_rigid_spilled(); self.disable_keep_for_spatial_retry(); return; }
-        self.paint.spatial.record_node_sid(i, self.tree.nodes.len(), cur_sid);
+        self.paint.spatial.record_node_sid(i, self.tree.live_len(), cur_sid);
         let len = self.instances.len();
         if first_instance < len && let Some(k) = self.paint.keep.get_mut() { k.invalidate_clean_inst_spans_from(first_instance); }
         let ok = if let Some((sid, range)) = pre && sid == cur_sid && range.start >= first_instance && range.start < range.end && range.end <= len {
@@ -741,25 +741,25 @@ fn try_commit_spatial_rigid_scroll(
 #[cold]
 #[inline(never)]
 fn scrollport_blocked_by_above(rt: &RuntimeCore, vp_idx: usize) -> bool {
-    let nodes = &rt.tree.nodes;
-    let key_index = rt.tree.key_index_for(nodes, rt.commit.commit_gen());
+    let tree = &rt.tree;
+    let key_index = tree.key_index_for(&tree.nodes, rt.commit.commit_gen());
     let exiting = |idx: usize| rt.subtree_exiting(idx);
-    let hits = |dep: usize| dep != vp_idx && rt.tree.contains_descendant(vp_idx, dep);
+    let hits = |dep: usize| dep != vp_idx && tree.contains_descendant(vp_idx, dep);
     let blocks = |ov: usize| {
-        let Some(a) = nodes[ov].above.as_ref() else { return false; };
+        let Some(a) = tree.node(ov).above.as_ref() else { return false; };
         if hits(ov) { return true; }
-        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in(nodes, key_index, ov, a, &exiting).is_some_and(hits) {
+        if !a.backdrop && crate::runtime::anchor::anchor_index_live_in(&tree.nodes, key_index, ov, a, &exiting).is_some_and(hits) {
             return true;
         }
-        nodes[ov].above_boundary.is_some()
-            && crate::runtime::anchor::boundary_index_live(nodes, key_index, ov, &exiting).is_some_and(hits)
+        tree.node(ov).above_boundary.is_some()
+            && crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, ov, &exiting).is_some_and(hits)
     };
-    if let Some(ix) = rt.tree.fresh_input_indices() {
+    if let Some(ix) = tree.fresh_input_indices() {
         if ix.above_overlays.iter().any(|&ov| blocks(ov)) { return true; }
         if !ix.has_backdrop_boundary { return false; }
-        (0..nodes.len()).any(|ov| nodes[ov].above.as_ref().is_some_and(|a| a.backdrop) && blocks(ov))
+        tree.walk_nodes().any(|(ov, n)| n.above.as_ref().is_some_and(|a| a.backdrop) && blocks(ov))
     } else {
-        (0..nodes.len()).any(blocks)
+        (0..tree.live_len()).any(blocks)
     }
 }
 

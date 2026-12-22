@@ -260,7 +260,7 @@ rune_core::tls::thread_local! {
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn visible_rounded_differ(
-    nodes: &[crate::runtime::types::Node],
+    tree: &crate::runtime::types::TreeState,
     r: usize,
     now_inh: &[Inh],
     now_cold: &[InhCold],
@@ -276,7 +276,7 @@ rune_core::tls::thread_local! {
     };
     let mut round_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
-        let nv = &nodes[r + d].vis;
+        let nv = &tree.node(r + d).vis;
         if nv.clip_radius.is_some() || nv.clip_corners.is_some() {
             round_end = round_end.max((prev_recs[d].end as usize).saturating_sub(o));
         }
@@ -305,7 +305,7 @@ rune_core::tls::thread_local! {
 #[cfg(debug_assertions)]
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn shifted_inh_cold_differ(
-    nodes: &[crate::runtime::types::Node],
+    tree: &crate::runtime::types::TreeState,
     r: usize,
     (now_inh, now_cold): (&[Inh], &[InhCold]),
     (prev_inh, prev_cold): (&[Inh], &[InhCold]),
@@ -325,7 +325,7 @@ rune_core::tls::thread_local! {
     let mut self_contain_end = 0usize;
     for (d, (cur, was)) in now_inh.iter().zip(prev_inh).enumerate() {
         if has_self_contain
-            && nodes[r + d].vis.cold.get().and_then(|vc| vc.paint_contain)
+            && tree.node(r + d).vis.cold.get().and_then(|vc| vc.paint_contain)
                 == Some(crate::el::PaintContain::SelfOrigin)
         {
             self_contain_end = self_contain_end.max((prev_recs[d].end as usize).saturating_sub(o));
@@ -361,7 +361,7 @@ rune_core::tls::thread_local! {
             return true;
         }
         if check_group {
-            let n = &nodes[r + d];
+            let n = tree.node(r + d);
             let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
             let exp_gr = if hover_owner {
                 shift_hit(wc.group_rect, plan)

@@ -502,7 +502,7 @@ impl PaintBuildColdCoreExt for RuntimeCore {
             self.close_sfb_exempt_to_parent(to_parent);
         }
         let mut sink = layers::LayerSink {
-            nodes: &self.tree.nodes,
+            tree: &self.tree,
             instances: &mut self.instances,
             surfaces: &mut self.surfaces,
             marks: &mut self.marks,
@@ -621,9 +621,9 @@ pub(super) fn record_presence_blur_cold(paint: &mut paint_state::PaintState, tre
 }
 
 #[cold] #[inline(never)]
-pub(super) fn resolve_slide_snap_cold(nodes: &[Node], motion: &crate::runtime::motion::tracks::MotionState, reduced_motion: bool, i: usize, base_can_snap: bool) -> (Option<usize>, bool) {
-    let counter = paint_state::PaintState::slide_counter_parent(nodes, motion, i);
-    let can_snap = base_can_snap && !(counter.is_some() && paint_state::PaintState::slide_glides(nodes, motion, reduced_motion, i) && !paint_state::PaintState::slide_pair(nodes, motion, i));
+pub(super) fn resolve_slide_snap_cold(tree: &crate::runtime::types::TreeState, motion: &crate::runtime::motion::tracks::MotionState, reduced_motion: bool, i: usize, base_can_snap: bool) -> (Option<usize>, bool) {
+    let counter = paint_state::PaintState::slide_counter_parent_in(tree, motion, i);
+    let can_snap = base_can_snap && !(counter.is_some() && paint_state::PaintState::slide_glides(tree, motion, reduced_motion, i) && !paint_state::PaintState::slide_pair(tree, motion, i));
     (counter, can_snap)
 }
 
@@ -665,12 +665,12 @@ pub(super) fn apply_node_turn_wrapper_cold(rt: &mut RuntimeCore, a: TurnNodeArgs
 
 #[cold] #[inline(never)]
 pub(super) fn eval_loop_visibility_and_wake_cold(rt: &mut RuntimeCore, a: &LoopWakeArgs, slide_outer: &mut Option<(usize, [f32; 4], [f32; 4])>, ambient: &mut Option<f64>) -> bool {
-    if a.flags[0] && paint_state::PaintState::slide_pair(&rt.tree.nodes, &rt.motion, a.i) { *slide_outer = Some((a.i, a.clip, a.pinh_clip)); }
+    if a.flags[0] && paint_state::PaintState::slide_pair(&rt.tree, &rt.motion, a.i) { *slide_outer = Some((a.i, a.clip, a.pinh_clip)); }
     let (lc, lp) = match (a.counter_slide_parent, *slide_outer) {
         (Some(pr), Some((sp, oc, op))) if sp == pr => (oc, op),
         _ => (a.clip, a.pinh_clip),
     };
-    let loop_vis = pose::loop_visible(&rt.tree.nodes, &rt.scene, a.i, a.counter_slide_parent, a.r, lc, lp, a.node_vp, a.filter_margin, a.s, a.node_turn, a.flags[3]);
+    let loop_vis = pose::loop_visible_in(&rt.tree, &rt.scene, a.i, a.counter_slide_parent, a.r, lc, lp, a.node_vp, a.filter_margin, a.s, a.node_turn, a.flags[3]);
     if a.flags[1] && rt.frame.live.visible() && a.base_opacity >= 1.0 / 255.0 && !a.flags[2] && loop_vis {
         rt.motion.schedule_loop_wake(&mut rt.paint, &rt.scene, rt.clock, rt.time_scale, a.node_id, a.lnow, a.now, ambient);
     }

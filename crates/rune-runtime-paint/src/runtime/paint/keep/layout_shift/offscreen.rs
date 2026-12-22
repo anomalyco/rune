@@ -103,14 +103,7 @@ fn snap_offscreen_edge_pow2(v: f32, snapped: f32, s: f32, q: f32, inv_q: f32, ca
     if y_out && !(y_toward && !x_out) {
         return true;
     }
-    !rt.tree.nodes[i..rt.paint.keep.or_init().end[i] as usize]
-        .iter()
-        .any(|n| {
-            n.text_spec().is_some_and(|sp| {
-                !sp.cold.line_layouts.is_empty()
-                    && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
-            })
-        })
+    !shift::has_x_expanding_text(&rt.tree, i..rt.paint.keep.or_init().end[i] as usize)
 }
 
 #[inline(always)]
@@ -226,7 +219,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
     ) -> Option<usize> {
         let (k, n_nodes, pcold) = (
             self.paint.keep.or_init(),
-            self.tree.nodes.len(),
+            self.tree.live_len(),
             self.paint.inh_cold_of(pinh),
         );
         let has_sticky = self.tree.has_sticky;
@@ -251,7 +244,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             || parent_clip_id == inh::CLIP_OVERFLOW
             || pinh.flags != 0
             || pinh.scale_motion != ScaleMotion::Still
-            || !super::contain::inh_allows_offscreen_opacity(pinh, &self.paint.inh_mods, self.tree.nodes.get(i).is_some_and(|n| n.parent().is_some()))
+            || !super::contain::inh_allows_offscreen_opacity(pinh, &self.paint.inh_mods, self.tree.parent_of(i).is_some())
             || pinh.cold != parent_cold
             || pinh.clip_id != parent_clip_id
             || pinh_clips.0.map(f32::to_bits) != pinh_clips.1.map(f32::to_bits)
@@ -272,14 +265,14 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let (exiting, present_len, order_pos) = (self.scene.exiting(), self.commit.memo.present_len.min(n_nodes), k.cur_paint_index);
         if (!exiting.is_empty() || present_len < n_nodes) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, present_len, n_nodes, i, end) { return None; }
         let (vis_clip, active_vp) = (pinh_clips.1, vp);
-        let (store, nodes, scan_flags, len, geom) = (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i, self.tree.geom(&self.commit.layout));
+        let (store, tree, scan_flags, len, geom) = (self.scene.store(), &self.tree, &k.scan_flags, end - i, self.tree.geom(&self.commit.layout));
         let (has_row_dy_exact, has_row_phase_pt) = (!self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty());
         let has_row_or_virtual = has_row_dy || has_row_dy_exact || has_row_phase_pt || has_row_mask || has_virtuals;
         let eff_clip = [vis_clip[0].max(active_vp[0]), vis_clip[1].max(active_vp[1]), vis_clip[2].min(active_vp[2]), vis_clip[3].min(active_vp[3])];
         let (has_active, mut cached, mut anim_mask, mut clip_only_count, mut spatial_cull_cache) = (store.active_len() > 0, [[[0.0f32; 4]; 2]; 16], 0u64, 0usize, None::<Option<[f32; 4]>>);
         let (skip_grid, saved_len, in_scroll_clip_ok) = (self.scene.presented_snap().scale().to_bits() == s.to_bits(), origins.len(), !pcold.in_scroll || super::contain::is_zero_phase_scroll(pinh, pcold));
         for d in 0..len {
-            let (j, n, mut is_clip_only) = (i + d, &nodes[i + d], false);
+            let (j, n, mut is_clip_only) = (i + d, tree.node(i + d), false);
             let row_h = if has_row_h { self.paint.row_h_at(j) } else { -1.0 };
             if (scan_flags[j] & SCAN_KEEP) == 0
                 || (tree_order && self.paint.layer_paint_order[order_pos + d] != j as u32)
@@ -305,7 +298,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                     .get()
                     .and_then(|c| c.rare.get())
                     .is_some_and(|r| r.retired_size_frac != 0 || r.portal.is_some())
-                || crate::runtime::commit::inline::is_elided_inline_child(nodes, geom, j)
+                || crate::runtime::commit::inline::is_elided_inline_child(&tree.nodes, geom, j)
                 || n.text_spec().is_some_and(|sp| {
                     sp.paint_bleed_pt() != 0.0 || !sp.cold.line_layouts.is_empty()
                 })
@@ -323,7 +316,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 if len > 1 && !origins.top_is(i) { origins.warm_offscreen(&self.scene, i, n.id, n.parent(), saved_len); }
                 (p0.rect, [p0.rect.x, p0.rect.y, f32::NAN, f32::NAN])
             } else {
-                let push = j + 1 < end && nodes[j + 1].parent() == Some(j);
+                let push = j + 1 < end && tree.node(j + 1).parent() == Some(j);
                 let Some(e) = origins.get_offscreen(&self.scene, j, n.id, n.parent(), push, saved_len) else {
                     origins.truncate(saved_len); return None;
                 };
@@ -436,11 +429,11 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         for j in (i + 1..end).rev() {
             if let Some(p) = self.tree.node(j).parent() {
-                fold_child_rec(&self.tree.nodes, k, j, p);
+                fold_child_rec(&self.tree, k, j, p);
             }
         }
         if let Some(p) = self.tree.node(i).parent() {
-            fold_child_rec(&self.tree.nodes, k, i, p);
+            fold_child_rec(&self.tree, k, i, p);
         }
         k.hi = k.hi.max(end);
         #[cfg(any(test, feature = "test-helpers"))]
@@ -466,7 +459,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<usize> {
         let parent = node_parent?;
-        let n_nodes = self.tree.nodes.len();
+        let n_nodes = self.tree.live_len();
         let k = self.paint.keep.or_init();
         if tree_order || self.paint.spatial.active_rigid_sid().is_some()
             || !k.recording
@@ -552,7 +545,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 &self.paint.inh_mods,
                 &self.paint.inh_cold,
                 self.paint.pixel_snap.or_init(),
-                &self.tree.nodes,
+                &self.tree,
                 has_sticky,
                 &self.scroll.sticky_frame,
                 i,
@@ -582,19 +575,19 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             | shift::HAS_LAYER
             | shift::INNER_HOVER
             | shift::INNER_GROUP_HIDDEN;
-        let nodes = &self.tree.nodes;
+        let tree = &self.tree;
         let mut last_origin_id = u32::MAX;
         let mut valid_end = run_start;
         let mut failed = false;
         for j in run_start..run_end {
-            let is_row_root = nodes[j].parent() == Some(parent);
+            let is_row_root = tree.node(j).parent() == Some(parent);
             if j > run_start && is_row_root {
                 valid_end = j;
             }
             if (k.scan_flags[j] & (SCAN_CLEAN | SCAN_KEEP)) != (SCAN_CLEAN | SCAN_KEEP)
                 || (self.paint.spatial.prev_had_spatial && self.paint.spatial.prev_sid_of(j) != 0)
                 || (has_sticky
-                    && (nodes[j].sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
+                    && (tree.node(j).sticky.is_some() || self.scroll.sticky_frame.is_ancestor(j)))
             {
                 failed = true;
                 break;
@@ -677,7 +670,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         let k = keep.or_insert();
         k.copy_scene_stamps(run_start, run_start, len);
         let origin_id = shift::intern_shift_origin(&mut k.shift_origins, origin);
-        let nodes = &self.tree.nodes;
+        let tree = &self.tree;
         for j in run_start..valid_end {
             let mut r = k.prev[j];
             r.inst_start = inst_pos;
@@ -692,15 +685,15 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             if r.has_marker() {
                 k.recs[parent].set_has_marker(true);
             }
-            if !need_sync_own_inh && nodes[j].parent() == Some(parent) {
-                fold_child_rec(nodes, k, j, parent);
+            if !need_sync_own_inh && tree.node(j).parent() == Some(parent) {
+                fold_child_rec(tree, k, j, parent);
             }
         }
         if need_sync_own_inh {
-            copy::sync_own_inh_range(nodes, inh_scratch, &mut k.shift, run_start, valid_end);
+            copy::sync_own_inh_range(tree, inh_scratch, &mut k.shift, run_start, valid_end);
             for j in run_start..valid_end {
-                if nodes[j].parent() == Some(parent) {
-                    fold_child_rec(nodes, k, j, parent);
+                if tree.node(j).parent() == Some(parent) {
+                    fold_child_rec(tree, k, j, parent);
                 }
             }
         }

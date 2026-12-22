@@ -130,10 +130,10 @@ impl OffsetTrackSlot {
     }
 
     #[cfg_attr(not(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers"))), allow(dead_code))]
-    #[doc(hidden)] pub fn push_rewind_nodes(&self, nodes: &[Node], out: &mut Vec<usize>) {
+    #[doc(hidden)] pub fn push_rewind_nodes(&self, tree: &types::TreeState, out: &mut Vec<usize>) {
         if !self.has_rewind_target { return; }
-        for (j, n) in nodes.iter().enumerate().take(self.end).skip(self.node) {
-            if n.key.is_some() || n.trace_name.is_some() { out.push(j); }
+        for j in self.node..self.end.min(tree.live_len()) {
+            let n = tree.node(j); if n.key.is_some() || n.trace_name.is_some() { out.push(j); }
         }
     }
 }
@@ -319,7 +319,7 @@ fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut
     if p.phase != rune_motion::Phase::Present || p.blur != 0.0 || !p.mask.is_none()
         || p.transform.rotate != 0.0 || (p.transform.scale.x - 1.0).abs() > 1e-5
         || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.opacity < 1.0
-        || has_presented_3d(&rt.scene, m) || presented_press_scale_xy(&rt.scene, m, rt.tree.geom(&rt.commit.layout).target(&rt.tree.nodes, j)).is_some()
+        || has_presented_3d(&rt.scene, m) || presented_press_scale_xy(&rt.scene, m, rt.node_target(j)).is_some()
         || pose::size_frac(&rt.scene, m) != [None, None] { return None; }
     let h = rt.paint.inh_scratch[j];
     if h.snap_off() || h.dx != ctx.pinh.dx || h.dy != ctx.pinh.dy || h.rigid != ctx.pinh.rigid { return None; }
@@ -416,7 +416,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                 if cp.phase != rune_motion::Phase::Present || cp.blur != 0.0 || !cp.mask.is_none()
                     || cp.transform.rotate != 0.0 || (cp.transform.scale.x - 1.0).abs() > 1e-5
                     || (cp.transform.scale.y - 1.0).abs() > 1e-5
-                    || has_presented_3d(&rt.scene, cm) || presented_press_scale_xy(&rt.scene, cm, rt.tree.geom(&rt.commit.layout).target(&rt.tree.nodes, c_idx)).is_some()
+                    || has_presented_3d(&rt.scene, cm) || presented_press_scale_xy(&rt.scene, cm, rt.node_target(c_idx)).is_some()
                     || pose::size_frac(&rt.scene, cm) != [None, None] { return None; }
                 let (pc0, pc1) = rt.paint.inh_clips_of(&rt.paint.inh_scratch[cm.parent()?]);
                 if intersect(pc0, pc1).map(f32::to_bits) != ctx.cache_vis_clip.map(f32::to_bits) { return None; }
@@ -511,7 +511,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
         let [h, w, o, dr] = &ranges;
         if overlay_nodes.len() != o.len() { return None; }
         let check = |id: NodeId, rect: [f32; 4], for_hit: bool| {
-            rt.tree.node_index.get(&id).is_some_and(|&idx| idx >= ctx.v && idx < ctx.end)
+            rt.tree.slot_of_id(id).is_some_and(|idx| idx >= ctx.v && idx < ctx.end)
                 && node_hit_xy_bounds(&rt.tree, rt.geom(), &rt.paint, &rt.scene, id, ctx.v, ctx.pinh_clip, ctx.s, for_hit)
                     .is_some_and(|b| b.map(f32::to_bits) == rect.map(f32::to_bits))
         };
@@ -544,7 +544,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         if has_active_tracks {
             let live_len = candidates.len();
             for (nid, pid) in self.scene.store().active() {
-                if pid == rune_motion::prop::OFFSET.id && let Some(&i) = self.tree.node_index.get(&nid) { candidates.push(i); }
+                if pid == rune_motion::prop::OFFSET.id && let Some(i) = self.tree.slot_of_id(nid) { candidates.push(i); }
             }
             if candidates.len() > live_len && candidates.len() > 1 { rune_core::sort::sort_usize(&mut candidates); candidates.dedup(); }
         }
@@ -555,14 +555,14 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
         let max_mag = if pow2 { 65_536.0 } else { 8_192.0 };
         let mut above_deps: Option<Vec<usize>> = None;
         for v in candidates {
-            if v >= k.recs.len() || v >= self.tree.nodes.len() { continue; }
+            if v >= k.recs.len() || v >= self.tree.live_len() { continue; }
             let vn = self.tree.node(v);
             let Some(parent) = vn.parent() else { continue };
             let Some(source) = offset_slot_source(self, v, parent) else { continue };
             let vrec = k.recs[v];
             let end = vrec.end as usize;
-            if vrec.id != vn.id || vrec.capture_slot() != 0 || end <= v || end > self.tree.nodes.len()
-                || end != subtree_end(&self.tree.nodes, v) || !self.paint.seen.get(v).copied().unwrap_or(false) { continue; }
+            if vrec.id != vn.id || vrec.capture_slot() != 0 || end <= v || end > self.tree.live_len()
+                || end != subtree_end(&self.tree, v) || !self.paint.seen.get(v).copied().unwrap_or(false) { continue; }
             let [is, ie] = vrec.inst(&k.rec_extras);
             let inst = is as usize..ie as usize;
             // Skip spatial-tagged subtrees: `vis_vp` and `seen` checks below use window space.
@@ -612,17 +612,17 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             let parent_snap_rest = pcold.snap_parent.map(|p| p.rest);
             let ctx = RecordCtx { v, end, source, pinh, pinh_clip, pinh_paint_clip, cache_vis_clip, vis_vp, painted_off, off_d_painted, rigid_px, parent_snap_rest, max_mag, s };
             let mut snap_boxes = Vec::new();
-            let has_cache = self.tree.nodes[v..end].iter().any(|m| m.vis_flags.cache());
+            let has_cache = (v..end).any(|j| self.tree.node(j).vis_flags.cache());
             let Some(kind) = (if has_cache { classify_cached(self, &ctx, &inst, &mut snap_boxes) }
                 else { classify_rigid(self, &ctx, &inst, &mut snap_boxes) }) else { continue };
             let check_inst = self.instances[inst.clone()].iter().enumerate()
                 .find(|(_, q)| q.kind() != Some(Kind::LayerEnd)).map(|(off, q)| (inst.start + off, q.params[1], q.rect));
-            let has_rewind_target = self.tree.nodes[v..end].iter().any(|m| m.key.is_some() || m.trace_name.is_some());
+            let has_rewind_target = (v..end).any(|j| { let m = self.tree.node(j); m.key.is_some() || m.trace_name.is_some() });
             // `Cached` can toggle `paint.seen` on `desc_ranges`, which slot-delta recording cannot emit.
             let rewind_exact = !has_rewind_target || match &kind {
                 OffsetKind::Rigid { .. } => true,
                 OffsetKind::Cached { desc_ranges, .. } => desc_ranges.iter().all(|r| {
-                    self.tree.nodes[r.clone()].iter().all(|m| m.key.is_none() && m.trace_name.is_none())
+                    r.clone().all(|j| { let m = self.tree.node(j); m.key.is_none() && m.trace_name.is_none() })
                 }),
             };
             recorded.push(OffsetTrackSlot {
@@ -750,7 +750,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 mutated = true;
             }
         }
-        if self.paint.drawn.len() == self.tree.nodes.len() {
+        if self.paint.drawn.len() == self.tree.live_len() {
             let mut drawn_changed = false;
             for j in node..end {
                 let m = self.tree.node(j);
@@ -777,7 +777,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             }
             if mutated && !already_inval { sl.invalidated_keep = true; }
         }
-        if mutated && !already_inval { invalidate_keep_chain(&self.tree.nodes, &mut self.paint.keep.or_insert().recs, node, end); }
+        if mutated && !already_inval { invalidate_keep_chain(&self.tree, &mut self.paint.keep.or_insert().recs, node, end); }
     }
 }
 

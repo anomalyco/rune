@@ -166,7 +166,7 @@ fn node_disallows_live_rect(rt: &RuntimeCore, i: usize) -> bool {
 /// Exclusive end index of `i`'s pre-order subtree (`TreeState::subtree_end` is inclusive).
 #[inline(always)]
 pub(super) fn subtree_end_excl(rt: &RuntimeCore, i: usize) -> usize {
-    let n = rt.tree.nodes.len();
+    let n = rt.tree.live_len();
     if rt.tree.fresh_input_indices().is_some_and(|idx| idx.preorder)
         && let Some(end) = rt.paint.keep.get().and_then(|k| k.subtree_end_for_gen(i, n, rt.tree.nodes_gen()))
     {
@@ -295,7 +295,7 @@ pub(super) fn waiting_opacity_deadline(rt: &RuntimeCore) -> Option<f64> {
 pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
     let live_len = rt.paint.spatial.live_rects.len();
     if live_len > 0 {
-        let n_nodes = rt.tree.nodes.len();
+        let n_nodes = rt.tree.live_len();
         if rt.paint.inh_scratch.len() != n_nodes || !(s.is_finite() && s > 0.0) {
             rt.paint.spatial.pure_scroll_stamp = None;
             return;
@@ -384,7 +384,7 @@ pub(super) fn snapshot_spatial_live_and_waiting(rt: &mut RuntimeCore, s: f32) {
 
 #[inline]
 fn is_hidden_in_both_frames(rt: &RuntimeCore, changed: &[Presented], idx: usize, p: &Presented) -> bool {
-    if rt.paint.inh_scratch.len() != rt.tree.nodes.len() { return false; }
+    if rt.paint.inh_scratch.len() != rt.tree.live_len() { return false; }
     let n = rt.tree.node(idx);
     if n.scroll.is_some() || n.scroll_axes.x() || n.sticky.is_some() || n.above.is_some()
         || n.input.is_some() || n.ime_cursor()
@@ -471,7 +471,7 @@ pub(super) fn absorb_spatial_live_changes(
 
     // Pass 1: strictly active `LiveRect` owners so child deltas in Pass 2 see final offsets.
     for p in changed {
-        let Some(&idx) = rt.tree.node_index.get(&p.node) else { return AbsorbResult::Reject; };
+        let Some(idx) = rt.tree.slot_of_id(p.node) else { return AbsorbResult::Reject; };
         let Some(k) = (0..live_len).find(|&k| sp.live_rects[k].node_id == p.node) else { continue; };
         let lr = sp.live_rects[k];
         let sid = usize::from(lr.sid);
@@ -510,7 +510,7 @@ pub(super) fn absorb_spatial_live_changes(
     // `ScrollBar` `track` never get promoted above `thumb-slot`).
     for (pos, p) in changed.iter().enumerate() {
         if (0..live_len).any(|k| sp.live_rects[k].node_id == p.node) { continue; }
-        let Some(&idx) = rt.tree.node_index.get(&p.node) else { return AbsorbResult::Reject; };
+        let Some(idx) = rt.tree.slot_of_id(p.node) else { return AbsorbResult::Reject; };
         let is_last = !changed[pos + 1..].iter().any(|q| q.node == p.node);
         let vb = visual_bits(p);
         if let Some((k, ch)) = (0..live_len).find_map(|k| {
@@ -615,7 +615,7 @@ pub(super) fn absorb_spatial_live_changes(
     for &id in moved_slice {
         if !paint_changed.contains(&id) { return AbsorbResult::Reject; }
         if absorbed_ids[..absorbed_len].contains(&id) { continue; }
-        if cand_len > 0 && let Some(&idx) = rt.tree.node_index.get(&id)
+        if cand_len > 0 && let Some(idx) = rt.tree.slot_of_id(id)
             && cands[..cand_len].iter().any(|&(_, cs, ce)| cs <= idx && idx < ce)
         {
             continue;
@@ -649,12 +649,12 @@ pub(super) fn commit_absorbed_live_changes(
             }
         }
         if let Some(keep) = rt.paint.keep.get_mut() {
-            let nodes = &rt.tree.nodes;
+            let tree = &rt.tree;
             for &(start, end) in &ranges[..rlen] {
-                crate::runtime::paint::keep::cycle::fast::invalidate_keep_chain(nodes, &mut keep.recs, start, end);
+                crate::runtime::paint::keep::cycle::fast::invalidate_keep_chain(tree, &mut keep.recs, start, end);
             }
             for &(start, end) in &absorbed.hidden_ranges[..absorbed.hidden_len] {
-                crate::runtime::paint::keep::cycle::fast::invalidate_keep_chain(nodes, &mut keep.recs, start, end);
+                crate::runtime::paint::keep::cycle::fast::invalidate_keep_chain(tree, &mut keep.recs, start, end);
             }
         }
     }
