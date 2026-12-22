@@ -15,7 +15,7 @@ use crate::{Lang, Token, Wasm};
 use super::edit::{
     ResolvedEdit, checked_byte_to_utf16, checked_utf16_to_byte, sort_and_check_overlaps,
 };
-use super::query::decode_line_tokens;
+use super::query::for_each_line_token;
 use super::types::{EditRange, FLAG_WIDE32, line_ending_from_flags};
 use super::{
     EditError, Engine, LineEnding, SessionEdit, init_engine, read_pending, record_settled_floor,
@@ -76,10 +76,15 @@ impl CompactDoc {
         if line_count == 0 || line_count > i32::MAX as usize || u32::try_from(byte_len).is_err() {
             return None;
         }
+        let mut est_tokens = 0usize;
         for line in 0..line_count {
-            let line_byte_len = wasm.live_line_byte_len(line as i32) as u32 as usize;
+            let li = line as i32;
+            let line_byte_len = wasm.live_line_byte_len(li) as u32 as usize;
             if line_byte_len > MAX_PACKED_OFFSET {
                 return None;
+            }
+            if line_byte_len > 0 {
+                est_tokens = est_tokens.saturating_add(wasm.live_line_tok_count(li) as u32 as usize);
             }
         }
 
@@ -87,8 +92,8 @@ impl CompactDoc {
         let mut line_starts = Vec::with_capacity(line_count);
         let mut line_tok_starts = Vec::with_capacity(line_count + 1);
         let mut line_flags = Vec::with_capacity(line_count);
-        let mut tokens: Vec<u32> = Vec::new();
-        let mut line_scratch: Vec<(Range<usize>, Token)> = Vec::new();
+        let max_est = wasm.memory_bytes() / size_of::<u32>();
+        let mut tokens: Vec<u32> = Vec::with_capacity(est_tokens.min(max_est));
 
         for line in 0..line_count {
             let li = line as i32;
@@ -121,25 +126,8 @@ impl CompactDoc {
                 let line_text = std::str::from_utf8(text_bytes).ok()?;
                 text.push_str(line_text);
                 text.push_str(ending.as_str());
-                line_scratch.clear();
-                decode_line_tokens(&mut line_scratch, line_text, utf16_len, tok_bytes, wide);
-                let mut cursor = 0usize;
-                for (range, tok) in &line_scratch {
-                    if range.start < cursor
-                        || range.start >= range.end
-                        || range.end > line_byte_len
-                    {
-                        return None;
-                    }
-                    if range.start > cursor {
-                        tokens.push(range.start as u32);
-                    }
-                    let ty = tok.index();
-                    if ty == 0 || ty >= Token::COUNT {
-                        return None;
-                    }
-                    tokens.push(((ty as u32) << 24) | (range.end as u32));
-                    cursor = range.end;
+                if !pack_line_tokens(&mut tokens, line_text, utf16_len, tok_bytes, wide) {
+                    return None;
                 }
             } else {
                 let text_bytes = wasm.read_line_bytes(text_ptr, line_byte_len)?;
@@ -235,23 +223,65 @@ impl CompactDoc {
 
     /// Decodes `line`'s packed token runs directly into `out` in `O(tokens_on_line)`.
     pub(super) fn decode_line_into(&self, line: usize, out: &mut Vec<(Range<usize>, Token)>) {
-        let tok_start = self.line_tok_starts[line] as usize;
-        let tok_end = self.line_tok_starts[line + 1] as usize;
-        let slice = &self.tokens[tok_start..tok_end];
-        if slice.is_empty() {
-            return;
+        let count = (self.line_tok_starts[line + 1] as usize)
+            .saturating_sub(self.line_tok_starts[line] as usize);
+        if count > 0 {
+            out.reserve(count);
+            self.decode_line_offset_into(line, 0, out);
         }
-        out.reserve(slice.len());
+    }
+
+    /// Appends document-relative token runs for `start..end` directly into `out`, skipping lines
+    /// wider than `max_bytes`. Caller ensures `start <= end <= self.line_count()`.
+    pub(super) fn append_doc_tokens(
+        &self,
+        start: usize,
+        end: usize,
+        max_bytes: Option<usize>,
+        out: &mut Vec<(Range<usize>, Token)>,
+    ) {
+        let est = (self.line_tok_starts[end] as usize)
+            .saturating_sub(self.line_tok_starts[start] as usize);
+        out.reserve(est);
+        for line in start..end {
+            let Some(range) = self.line_range(line) else { continue };
+            if max_bytes.is_none_or(|limit| range.end - range.start <= limit) {
+                self.decode_line_offset_into(line, range.start, out);
+            }
+        }
+    }
+
+    fn decode_line_offset_into(
+        &self,
+        line: usize,
+        offset: usize,
+        out: &mut Vec<(Range<usize>, Token)>,
+    ) {
         let mut start = 0usize;
-        for &word in slice {
+        for &word in &self.tokens[self.line_tok_starts[line] as usize..self.line_tok_starts[line + 1] as usize] {
             let end = (word & 0x00ff_ffff) as usize;
             let ty = (word >> 24) as u8;
             if ty != 0 {
-                out.push((start..end, Token(ty)));
+                out.push((offset + start..offset + end, Token(ty)));
             }
             start = end;
         }
     }
+}
+
+/// Stream-packs raw live token records into `tokens` without an intermediate scratch `Vec`,
+/// coalescing contiguous untokenized gaps and omitting trailing `Token::NONE` / out-of-range runs.
+fn pack_line_tokens(tokens: &mut Vec<u32>, line_text: &str, utf16_len: usize, tok_bytes: &[u8], wide: bool) -> bool {
+    if line_text.len() > MAX_PACKED_OFFSET { return false; }
+    let mut cursor = 0usize;
+    for_each_line_token(line_text, utf16_len, tok_bytes, wide, |start, end, ty| {
+        if start > cursor {
+            tokens.push(start as u32);
+        }
+        tokens.push((u32::from(ty) << 24) | (end as u32));
+        cursor = end;
+    });
+    true
 }
 
 /// Validates `edits` directly against `doc` (bounds, char/surrogate boundaries, inverted ranges,
@@ -393,3 +423,7 @@ pub(super) fn rehydrate_compact_settled(lang: Lang, doc: &CompactDoc) -> Engine 
     }
     engine
 }
+
+#[cfg(test)]
+#[path = "compact_fast_tests.rs"]
+mod compact_fast_tests;
