@@ -184,6 +184,74 @@ impl Tx {
             })
     }
 
+    /// Whether this transaction requests any wake (including a positive relative delay anchored at
+    /// `polled_at`) that is already due at `(now, wall_now_ns)`.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn has_due_wake_at(
+        &self,
+        polled_at: f64,
+        now: f64,
+        wall_now_ns: i128,
+    ) -> bool {
+        let rel_due = |d: &std::time::Duration| {
+            d.is_zero() || !(polled_at + d.as_secs_f64() > now)
+        };
+        self.wakes.iter().any(rel_due)
+            || self.cold().is_some_and(|cold| {
+                cold.wall_wakes.iter().any(|&due_ns| due_ns <= wall_now_ns)
+                    || cold.keyed_wakes.iter().any(|w| match w.op {
+                        KeyedWakeOp::After(d) => rel_due(&d),
+                        KeyedWakeOp::At(due) => !(due > now),
+                        KeyedWakeOp::AtWall(due_ns) => due_ns <= wall_now_ns,
+                        KeyedWakeOp::Cancel => false,
+                    })
+            })
+    }
+
+    /// Whether `self` carries only optional wake scheduling entries (`wakes`, `wall_wakes`,
+    /// `keyed_wakes`) with default [`super::Commit::Animate`] and zero other queued requests or
+    /// local outputs. Reuses [`Self::is_clean_for_text_coalesce`] so exhaustive destructuring
+    /// covers every `Tx` and `TxCold` field.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn is_timer_only(&mut self) -> bool {
+        if self.commit != super::Commit::Animate || self.raw_pointer.is_some() {
+            return false;
+        }
+        let wakes = std::mem::take(&mut self.wakes);
+        let (wall, keyed) = match self.cold.as_deref_mut() {
+            Some(cold) => (
+                std::mem::take(&mut cold.wall_wakes),
+                std::mem::take(&mut cold.keyed_wakes),
+            ),
+            None => (Vec::new(), Vec::new()),
+        };
+        let clean = self.is_clean_for_text_coalesce()
+            && self.cold().is_none_or(|c| c.trace.is_none());
+        self.wakes = wakes;
+        if let Some(cold) = self.cold.as_deref_mut() {
+            cold.wall_wakes = wall;
+            cold.keyed_wakes = keyed;
+        }
+        clean
+    }
+
+    /// Moves only wake scheduling entries (`wakes`, `wall_wakes`, `keyed_wakes`) out of `self`
+    /// into `dst`, leaving `dst.commit` and all non-wake fields untouched and avoiding allocating
+    /// `dst.cold` when no wall or keyed wakes are present.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[doc(hidden)] pub fn move_wakes_into(&mut self, dst: &mut Tx) {
+        dst.wakes.extend(self.wakes.drain(..));
+        if let Some(cold) = self.cold.as_deref_mut()
+            && (!cold.wall_wakes.is_empty() || !cold.keyed_wakes.is_empty())
+        {
+            let dst_cold = dst.cold_mut();
+            dst_cold.wall_wakes.extend(cold.wall_wakes.drain(..));
+            for wake in cold.keyed_wakes.drain(..) {
+                dst_cold.set_keyed_wake(wake.key, wake.op);
+            }
+        }
+    }
+
     /// Whether this transaction carries at least one wake request that arms (rather than only
     /// cancels) a timer.
     #[doc(hidden)] pub fn has_arming_wakes(&self) -> bool {

@@ -72,7 +72,8 @@ thread_local! {
 
 /// Variant of [`loop_step_into`] that runs a sole due non-committing app timer once outside
 /// `Phase::Paint` when `loop_step` refuses with `"timer due"`, then retries the in-place patch.
-/// Any fallback leaves `TimerWake::Asked` armed so `clock_advance` does not poll a second time.
+/// Any fallback leaves `TimerWake::Asked` armed so the immediately following `clock_advance`
+/// skips its initial poll unless another armed deadline comes due first.
 #[doc(hidden)] pub fn loop_step_with_timer_poll_into(
     clock: &mut FrameClock,
     app: &mut dyn WindowApp,

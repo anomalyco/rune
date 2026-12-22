@@ -301,6 +301,14 @@ impl FrameState {
         (polled, due)
     }
 
+    /// Transitions `timer_wake` to `Idle` for a standalone poll so [`Self::polled_at`] tracks the
+    /// poll's new clock rather than an earlier `Taken` frame.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    #[doc(hidden)] pub fn begin_poll_alone(&mut self) {
+        self.timer_wake = self.timer_wake.step(TimerWakeEvent::PollAlone).0;
+    }
+
     #[inline]
     #[doc(hidden)] pub fn set_follow_up_poll(&mut self, at: f64) {
         self.timer_wake = self.timer_wake.step(TimerWakeEvent::FollowUp { at }).0;

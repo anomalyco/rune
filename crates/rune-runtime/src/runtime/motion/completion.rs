@@ -77,6 +77,7 @@ impl CompletionState {
         crate::runtime::rest::shrink_vec(&mut self.events, 16);
     }
 
+    #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)] pub fn pending_callback_count(&self) -> usize {
         self.callbacks.len()
