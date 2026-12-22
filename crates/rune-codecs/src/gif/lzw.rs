@@ -57,6 +57,16 @@ impl LzwState {
             return Err(CodecError::InvalidLzwCode);
         }
         if len > batch.remaining {
+            // Interlaced sinks write accepted prefix pixels up to the frame boundary before
+            // failing, whereas linear sinks reject the overflowing slice atomically.
+            if batch.remaining > 0 && sink.is_interlaced() {
+                batch.flush(sink)?;
+                let sp = MAX_CODES - len;
+                expand_chain(&self.prefix, &self.suffix, code, &mut self.stack[sp..])?;
+                let res = sink.push_slice(&self.stack[sp..]);
+                batch.remaining = sink.remaining_pixels();
+                return res;
+            }
             return Err(CodecError::TrailingData);
         }
         if len <= PIXEL_BATCH_CAP {
@@ -122,6 +132,27 @@ impl LzwState {
         if !(2..=8).contains(&min_code_size) {
             return Err(CodecError::InvalidLzwCode);
         }
+        let mut reader = BitReader::new(bytes, start_pos);
+        let mut batch = PixelBatch::new(sink.remaining_pixels());
+        let loop_res = self.decode_loop(&mut reader, min_code_size, &mut batch, sink);
+        // Always flush accepted pixels before propagating an error so `sink` matches the exact
+        // partial-output bytes and remaining capacity of unbatched decoding.
+        let flush_res = batch.flush(sink);
+        loop_res?;
+        flush_res?;
+        if sink.remaining_pixels() != 0 {
+            return Err(CodecError::UnexpectedEof);
+        }
+        reader.drain()
+    }
+
+    fn decode_loop(
+        &mut self,
+        reader: &mut BitReader<'_>,
+        min_code_size: u8,
+        batch: &mut PixelBatch,
+        sink: &mut FramePixelSink<'_>,
+    ) -> Result<(), CodecError> {
         let clear_code = 1u16 << min_code_size;
         let eoi_code = clear_code + 1;
         let init_code_size = min_code_size + 1;
@@ -130,8 +161,6 @@ impl LzwState {
         let mut code_size = init_code_size;
         let mut next_code = eoi_code + 1;
         let mut prev_code: Option<u16> = None;
-        let mut reader = BitReader::new(bytes, start_pos);
-        let mut batch = PixelBatch::new(sink.remaining_pixels());
 
         loop {
             let Some(code) = reader.read_bits(code_size)? else {
@@ -156,7 +185,7 @@ impl LzwState {
                 if code < clear_code {
                     batch.push(first, sink)?;
                 } else {
-                    self.push_code(code, &mut batch, sink)?;
+                    self.push_code(code, batch, sink)?;
                 }
                 if let Some(prev) = prev_code {
                     if usize::from(next_code) < MAX_CODES {
@@ -173,7 +202,7 @@ impl LzwState {
                 if prev < clear_code {
                     batch.push(first, sink)?;
                 } else {
-                    self.push_code(prev, &mut batch, sink)?;
+                    self.push_code(prev, batch, sink)?;
                 }
                 batch.push(first, sink)?;
                 self.insert(prev, first, &mut next_code, &mut code_size)?;
@@ -182,13 +211,7 @@ impl LzwState {
                 return Err(CodecError::InvalidLzwCode);
             }
         }
-
-        if batch.remaining != 0 {
-            return Err(CodecError::UnexpectedEof);
-        }
-        batch.flush(sink)?;
-        debug_assert_eq!(sink.remaining_pixels(), 0);
-        reader.drain()
+        Ok(())
     }
 }
 
@@ -317,6 +340,11 @@ impl<'a> FramePixelSink<'a> {
     }
 
     #[inline]
+    fn is_interlaced(&self) -> bool {
+        matches!(self.mode, SinkMode::Interlaced(_))
+    }
+
+    #[inline]
     pub(crate) fn remaining_pixels(&self) -> usize {
         match &self.mode {
             SinkMode::Linear { out, rgba_len } => (*rgba_len - out.len()) >> 2,
@@ -366,24 +394,27 @@ fn push_linear(
 
 impl InterlacedSink<'_> {
     #[inline]
-    fn push_slice(&mut self, lut: &[[u8; 4]; 256], mut rem: &[u8]) -> Result<(), CodecError> {
-        if rem.len() > self.remaining {
-            return Err(CodecError::TrailingData);
-        }
-        self.remaining -= rem.len();
-        while !rem.is_empty() {
-            let take = (self.width - self.x).min(rem.len());
+    fn push_slice(&mut self, lut: &[[u8; 4]; 256], rem: &[u8]) -> Result<(), CodecError> {
+        let count = rem.len().min(self.remaining);
+        let overflow = count < rem.len();
+        self.remaining -= count;
+        let mut slice = &rem[..count];
+        while !slice.is_empty() {
+            let take = (self.width - self.x).min(slice.len());
             let start = (self.y * self.width + self.x) * 4;
             let dst = &mut self.out[start..start + take * 4];
-            for (px, &idx) in dst.chunks_exact_mut(4).zip(&rem[..take]) {
+            for (px, &idx) in dst.chunks_exact_mut(4).zip(&slice[..take]) {
                 px.copy_from_slice(&lut[usize::from(idx)]);
             }
             self.x += take;
-            rem = &rem[take..];
+            slice = &slice[take..];
             if self.x == self.width {
                 self.x = 0;
                 self.advance_row();
             }
+        }
+        if overflow {
+            return Err(CodecError::TrailingData);
         }
         Ok(())
     }

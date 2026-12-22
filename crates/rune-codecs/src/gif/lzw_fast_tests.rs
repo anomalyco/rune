@@ -491,20 +491,26 @@ fn overflow_and_error_precedence() {
         );
     }
 
-    // Overflow while the 256-byte batch is still partially full, followed by an invalid code and a
+    // Overflow while the 256-byte batch is still partially full, followed by a genuinely invalid
+    // code (mcs=3: clear=8, next_code=10; after 0 and 1, next_code=11, so 12 > next_code) and a
     // truncated sub-block, must still report TrailingData immediately (not defer until flush).
     let mut bw = LsbWriter::new();
-    bw.write(4, 3); // clear (mcs=2)
-    bw.write(0, 3); // px 1
-    bw.write(1, 3); // px 2 (overflows 1-pixel sink)
-    bw.write(7, 3); // invalid code (> next_code)
+    bw.write(8, 4); // clear (mcs=3, next_code=10)
+    bw.write(0, 4); // px 1
+    bw.write(1, 4); // px 2 (overflows 1-pixel sink; next_code=11 if accepted)
+    bw.write(12, 4); // invalid code (12 > next_code=11)
     let raw = bw.finish();
     let mut stream = vec![raw.len() as u8];
     stream.extend_from_slice(&raw);
     stream.extend_from_slice(&[20, 1, 2]); // truncated second sub-block
     assert_eq!(
-        decode_linear_with(&mut state, &stream, 0, 2, 1, &lut).unwrap_err(),
+        decode_linear_with(&mut state, &stream, 0, 3, 1, &lut).unwrap_err(),
         CodecError::TrailingData
+    );
+    // Confirm the same stream indeed hits InvalidLzwCode when pixel 2 does not overflow.
+    assert_eq!(
+        decode_linear_with(&mut state, &stream, 0, 3, 4, &lut).unwrap_err(),
+        CodecError::InvalidLzwCode
     );
 
     // KwKwK immediately after a mid-stream clear resets `prev_code` and fails with InvalidLzwCode.
@@ -593,13 +599,244 @@ fn interlaced_geometry_and_direct_sink_contracts() {
     assert_eq!(empty_sink.push_slice(&[]), Ok(()));
     assert_eq!(empty_sink.push_slice(&[1]), Err(CodecError::TrailingData));
 
-    // Direct interlaced sink rejects overflow without corrupting `remaining_pixels`.
-    let mut ibuf = [0u8; 7 * 9 * 4];
+    // Direct linear sink rejects a straddling slice atomically without partial writes.
+    let mut lpart = Vec::with_capacity(63 * 4);
+    let mut lsink = FramePixelSink::new_linear(&mut lpart, 63 * 4, &lut);
+    lsink.push_slice(&src[..60]).unwrap();
+    assert_eq!(lsink.remaining_pixels(), 3);
+    assert_eq!(lsink.push_slice(&src[60..64]), Err(CodecError::TrailingData));
+    assert_eq!(lsink.remaining_pixels(), 3);
+    assert_eq!(lpart, indices_to_rgba(&src[..60], &lut));
+
+    // Direct interlaced sink writes the accepted prefix up to the frame boundary before failing.
+    let mut ibuf = [0xEEu8; 7 * 9 * 4];
     let mut isink = FramePixelSink::new_interlaced(&mut ibuf, &lut, 7, 9);
     isink.push_slice(&src[..60]).unwrap();
     assert_eq!(isink.remaining_pixels(), 3);
     assert_eq!(isink.push_slice(&src[60..64]), Err(CodecError::TrailingData));
-    assert_eq!(isink.remaining_pixels(), 3);
-    isink.push_slice(&src[60..63]).unwrap();
     assert_eq!(isink.remaining_pixels(), 0);
+    assert_eq!(isink.push_slice(&[99]), Err(CodecError::TrailingData));
+    assert_eq!(isink.push_slice(&[]), Ok(()));
+    assert_eq!(
+        ibuf.as_slice(),
+        scatter_interlaced_partial(7, 9, &src[..63], &lut, 0xEE).as_slice()
+    );
+}
+
+fn scatter_interlaced_partial(
+    width: usize,
+    height: usize,
+    indices: &[u8],
+    lut: &[[u8; 4]; 256],
+    fill: u8,
+) -> Vec<u8> {
+    let mut out = vec![fill; width * height * 4];
+    let mut pos = 0usize;
+    for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
+        let mut y = start;
+        while y < height && pos < indices.len() {
+            let take = width.min(indices.len() - pos);
+            for x in 0..take {
+                let d = (y * width + x) * 4;
+                out[d..d + 4].copy_from_slice(&lut[usize::from(indices[pos + x])]);
+            }
+            pos += take;
+            y += step;
+        }
+    }
+    out
+}
+
+fn decode_linear_err(
+    state: &mut LzwState,
+    stream: &[u8],
+    min_code_size: u8,
+    pixel_count: usize,
+    lut: &[[u8; 4]; 256],
+) -> (CodecError, usize, Vec<u8>) {
+    let rgba_len = pixel_count * 4;
+    let mut out = Vec::with_capacity(rgba_len);
+    let mut sink = FramePixelSink::new_linear(&mut out, rgba_len, lut);
+    let err = state.decode_into(stream, 0, min_code_size, &mut sink).unwrap_err();
+    let rem = sink.remaining_pixels();
+    (err, rem, out)
+}
+
+fn decode_interlaced_err(
+    state: &mut LzwState,
+    stream: &[u8],
+    min_code_size: u8,
+    width: usize,
+    height: usize,
+    lut: &[[u8; 4]; 256],
+) -> (CodecError, usize, Vec<u8>) {
+    let mut out = vec![0xEEu8; width * height * 4];
+    let mut sink = FramePixelSink::new_interlaced(&mut out, lut, width, height);
+    let err = state.decode_into(stream, 0, min_code_size, &mut sink).unwrap_err();
+    let rem = sink.remaining_pixels();
+    (err, rem, out)
+}
+
+#[test]
+fn partial_output_bytes_on_error_linear_and_interlaced() {
+    let lut = lut_256(Some(7));
+    let mut state = LzwState::new();
+
+    // 1. One-pixel overflow (mcs=3: clear=8, 0, 1, invalid 12) + 4-px sink -> InvalidLzwCode.
+    let mut bw = LsbWriter::new();
+    for code in [8u16, 0, 1, 12] {
+        bw.write(code, 4);
+    }
+    let raw = bw.finish();
+    let mut over_stream = vec![raw.len() as u8];
+    over_stream.extend_from_slice(&raw);
+    over_stream.extend_from_slice(&[20, 1, 2]);
+    let (le, lrem, lout) = decode_linear_err(&mut state, &over_stream, 3, 1, &lut);
+    assert_eq!((le, lrem), (CodecError::TrailingData, 0));
+    assert_eq!(lout, indices_to_rgba(&[0], &lut));
+    let (ie, irem, iout) = decode_interlaced_err(&mut state, &over_stream, 3, 1, 1, &lut);
+    assert_eq!((ie, irem), (CodecError::TrailingData, 0));
+    assert_eq!(iout, scatter_interlaced_partial(1, 1, &[0], &lut, 0xEE));
+
+    let (le4, lrem4, lout4) = decode_linear_err(&mut state, &over_stream, 3, 4, &lut);
+    assert_eq!((le4, lrem4), (CodecError::InvalidLzwCode, 2));
+    assert_eq!(lout4, indices_to_rgba(&[0, 1], &lut));
+    let (ie4, irem4, iout4) = decode_interlaced_err(&mut state, &over_stream, 3, 2, 2, &lut);
+    assert_eq!((ie4, irem4), (CodecError::InvalidLzwCode, 2));
+    assert_eq!(iout4, scatter_interlaced_partial(2, 2, &[0, 1], &lut, 0xEE));
+
+    // 2. Early EOI (sub-batch 3 pixels into 2x3 / 5x1, and cross-batch 300 pixels into 310x1).
+    let early = wrap_sub_blocks(&lzw_encode_gif(&[3, 7, 9], 8, true, false, None, true), &[8]);
+    let (el, er, eo) = decode_linear_err(&mut state, &early, 8, 5, &lut);
+    assert_eq!((el, er), (CodecError::UnexpectedEof, 2));
+    assert_eq!(eo, indices_to_rgba(&[3, 7, 9], &lut));
+    let (eli, eri, eoi) = decode_interlaced_err(&mut state, &early, 8, 2, 3, &lut);
+    assert_eq!((eli, eri), (CodecError::UnexpectedEof, 3));
+    assert_eq!(eoi, scatter_interlaced_partial(2, 3, &[3, 7, 9], &lut, 0xEE));
+
+    let px300 = prng_bytes(0xEA41_7300, 300);
+    let early300 = wrap_sub_blocks(&lzw_encode_gif(&px300, 8, true, false, None, true), &[255]);
+    let (e3, r3, o3) = decode_linear_err(&mut state, &early300, 8, 310, &lut);
+    assert_eq!((e3, r3), (CodecError::UnexpectedEof, 10));
+    assert_eq!(o3, indices_to_rgba(&px300, &lut));
+
+    // 3. Invalid code (KwKwK) immediately after mid-stream clear flushes the prior accepted pixel.
+    let mut bw_clr = LsbWriter::new();
+    for code in [4u16, 2, 4, 6] {
+        bw_clr.write(code, 3);
+    }
+    let clr_stream = wrap_sub_blocks(&bw_clr.finish(), &[8]);
+    let (cl, cr, co) = decode_linear_err(&mut state, &clr_stream, 2, 4, &lut);
+    assert_eq!((cl, cr), (CodecError::InvalidLzwCode, 3));
+    assert_eq!(co, indices_to_rgba(&[2], &lut));
+    let (cli, cri, coi) = decode_interlaced_err(&mut state, &clr_stream, 2, 2, 2, &lut);
+    assert_eq!((cli, cri), (CodecError::InvalidLzwCode, 3));
+    assert_eq!(coi, scatter_interlaced_partial(2, 2, &[2], &lut, 0xEE));
+
+    // 4. Truncated sub-block after emitting 3 pixels flushes those 3 pixels before UnexpectedEof.
+    // Use mcs=3 (4 codes * 4 bits = 16 bits) so no trailing zero padding bits decode a 4th pixel.
+    let mut bw_tr = LsbWriter::new();
+    for code in [8u16, 1, 2, 3] {
+        bw_tr.write(code, 4);
+    }
+    let tr_raw = bw_tr.finish();
+    let mut tr_stream = vec![tr_raw.len() as u8];
+    tr_stream.extend_from_slice(&tr_raw);
+    tr_stream.extend_from_slice(&[10, 0xAA]); // truncated second sub-block
+    let (tl, tr, to) = decode_linear_err(&mut state, &tr_stream, 3, 10, &lut);
+    assert_eq!((tl, tr), (CodecError::UnexpectedEof, 7));
+    assert_eq!(to, indices_to_rgba(&[1, 2, 3], &lut));
+    let (tli, tri, toi) = decode_interlaced_err(&mut state, &tr_stream, 3, 2, 5, &lut);
+    assert_eq!((tli, tri), (CodecError::UnexpectedEof, 7));
+    assert_eq!(toi, scatter_interlaced_partial(2, 5, &[1, 2, 3], &lut, 0xEE));
+
+    // 5. Missing 0x00 terminator after full frame + EOI still flushes all 10 accepted pixels.
+    let px10 = prng_bytes(0x0010_7E40, 10);
+    let mut no_term = wrap_sub_blocks(&lzw_encode_gif(&px10, 8, true, false, None, true), &[16]);
+    no_term.pop();
+    let (nl, nr, no) = decode_linear_err(&mut state, &no_term, 8, 10, &lut);
+    assert_eq!((nl, nr), (CodecError::UnexpectedEof, 0));
+    assert_eq!(no, indices_to_rgba(&px10, &lut));
+    let (nli, nri, noi) = decode_interlaced_err(&mut state, &no_term, 8, 2, 5, &lut);
+    assert_eq!((nli, nri), (CodecError::UnexpectedEof, 0));
+    assert_eq!(noi, scatter_interlaced_partial(2, 5, &px10, &lut, 0xEE));
+
+    // 6. KwKwK overflow at pixel 257 flushes all 256 accepted pixels (1,024 RGBA bytes).
+    let mut kw256 = vec![256u16];
+    let mut kw_exp = Vec::with_capacity(256);
+    for i in 0..255u16 {
+        kw256.push(i);
+        kw_exp.push(i as u8);
+    }
+    kw256.push(258 + 254); // [254, 254]: byte 0 fills pixel 256, byte 1 overflows pixel 257
+    kw256.push(257);
+    kw_exp.push(254);
+    let kw_stream = wrap_sub_blocks(&encode_raw_codes(8, &kw256), &[255]);
+    let (kl, kr, ko) = decode_linear_err(&mut state, &kw_stream, 8, 256, &lut);
+    assert_eq!((kl, kr), (CodecError::TrailingData, 0));
+    assert_eq!(ko.len(), 256 * 4);
+    assert_eq!(ko, indices_to_rgba(&kw_exp, &lut));
+    let (kli, kri, koi) = decode_interlaced_err(&mut state, &kw_stream, 8, 16, 16, &lut);
+    assert_eq!((kli, kri), (CodecError::TrailingData, 0));
+    assert_eq!(koi, scatter_interlaced_partial(16, 16, &kw_exp, &lut, 0xEE));
+
+    // 7. Straddling multi-pixel dictionary code (len 3 into remaining 2):
+    // clear(4), 1, 2 (6=[1,2]), 6 (7=[2,1], cs->4), 3 (8=[1,2,3]), 8 -> 5 + 3 = 8 > 7.
+    let mut bw_str = LsbWriter::new();
+    for (code, bits) in [(4u16, 3u8), (1, 3), (2, 3), (6, 3), (3, 4), (8, 4), (5, 4)] {
+        bw_str.write(code, bits);
+    }
+    let str_stream = wrap_sub_blocks(&bw_str.finish(), &[16]);
+    // Linear rejects the straddling 3-pixel code atomically, keeping only the 5 prior pixels.
+    let (sl, sr, so) = decode_linear_err(&mut state, &str_stream, 2, 7, &lut);
+    assert_eq!((sl, sr), (CodecError::TrailingData, 2));
+    assert_eq!(so, indices_to_rgba(&[1, 2, 1, 2, 3], &lut));
+    // Interlaced writes the 2 accepted prefix pixels [1, 2] of code 8 across passes before failing.
+    let (sli, sri, soi) = decode_interlaced_err(&mut state, &str_stream, 2, 1, 7, &lut);
+    assert_eq!((sli, sri), (CodecError::TrailingData, 0));
+    assert_eq!(soi, scatter_interlaced_partial(1, 7, &[1, 2, 1, 2, 3, 1, 2], &lut, 0xEE));
+
+    // 8. Long 4,096-byte chain overflowing remaining=4,095 on interlaced vs linear sinks.
+    state.prefix[0] = NO_PREFIX;
+    state.suffix[0] = 0;
+    state.first[0] = 0;
+    state.length[0] = 1;
+    let mut chain_exp = Vec::with_capacity(MAX_CODES + 3);
+    chain_exp.extend_from_slice(&[9, 10, 11, 0]);
+    for i in 1..MAX_CODES {
+        state.prefix[i] = (i - 1) as u16;
+        let b = (i as u8).wrapping_mul(37);
+        state.suffix[i] = b;
+        state.first[i] = 0;
+        state.length[i] = (i + 1) as u16;
+        chain_exp.push(b);
+    }
+    let frame_px = 3 + (MAX_CODES - 1); // 4,098 = 2 * 2,049
+    let mut lin_long = Vec::with_capacity(frame_px * 4);
+    let mut lin_sink = FramePixelSink::new_linear(&mut lin_long, frame_px * 4, &lut);
+    let mut lin_batch = PixelBatch::new(lin_sink.remaining_pixels());
+    for b in [9u8, 10, 11] {
+        lin_batch.push(b, &mut lin_sink).unwrap();
+    }
+    assert_eq!(
+        state.push_code((MAX_CODES - 1) as u16, &mut lin_batch, &mut lin_sink),
+        Err(CodecError::TrailingData)
+    );
+    lin_batch.flush(&mut lin_sink).unwrap();
+    assert_eq!(lin_sink.remaining_pixels(), MAX_CODES - 1);
+    assert_eq!(lin_long, indices_to_rgba(&[9, 10, 11], &lut));
+
+    let mut int_long = vec![0xEEu8; frame_px * 4];
+    let mut int_sink = FramePixelSink::new_interlaced(&mut int_long, &lut, 2, 2_049);
+    let mut int_batch = PixelBatch::new(int_sink.remaining_pixels());
+    for b in [9u8, 10, 11] {
+        int_batch.push(b, &mut int_sink).unwrap();
+    }
+    assert_eq!(
+        state.push_code((MAX_CODES - 1) as u16, &mut int_batch, &mut int_sink),
+        Err(CodecError::TrailingData)
+    );
+    int_batch.flush(&mut int_sink).unwrap();
+    assert_eq!(int_sink.remaining_pixels(), 0);
+    assert_eq!(int_long, scatter_interlaced_partial(2, 2_049, &chain_exp[..frame_px], &lut, 0xEE));
 }
