@@ -15,7 +15,7 @@ use crate::types::{
     TexelCopyTextureInfo,
 };
 
-use super::super::{Dx12CommandBuffer, Dx12Error};
+use super::super::{Dx12CommandBuffer, Dx12Error, UploadSlice};
 use super::super::device::Dx12Device;
 use super::super::swapchain::{Dx12Surface, Dx12SurfaceTexture, SurfaceError, TryPresentError};
 use super::super::sync::{Dx12Queue, Dx12SyncState};
@@ -65,11 +65,41 @@ impl Queue {
         offset: BufferAddress,
         size: BufferSize,
     ) -> Option<QueueWriteBufferView<'a>> {
-        let len = usize::try_from(size.get()).ok()?;
-        if offset.checked_add(size.get())? > buffer.size() {
+        let bytes = size.get();
+        if usize::try_from(bytes).ok().is_none_or(|n| n > isize::MAX as usize)
+            || offset.checked_add(bytes).is_none_or(|end| end > buffer.size())
+        {
             return None;
         }
-        Some(QueueWriteBufferView::new(self, buffer, offset, len))
+        let raw = buffer.raw_dx12()?;
+        if self.0.sync.removed.load(Ordering::Acquire)
+            || self.0.sync.error_hub.is_destroyed_or_lost()
+        {
+            return None;
+        }
+        match self.0.alloc_buffer_write(raw, offset, bytes) {
+            Ok(slice) => Some(QueueWriteBufferView::new(self, buffer, offset, slice)),
+            Err(err) => {
+                self.report_error("Queue::write_buffer_with", &err);
+                None
+            }
+        }
+    }
+
+    pub(super) fn commit_buffer_write(&self, buffer: &Buffer, offset: BufferAddress, slice: UploadSlice) {
+        let Some(raw) = buffer.raw_dx12() else {
+            self.0.sync.upload_ring.reclaim_unused_slice(slice);
+            return;
+        };
+        if self.0.sync.removed.load(Ordering::Acquire)
+            || self.0.sync.error_hub.is_destroyed_or_lost()
+        {
+            self.0.sync.upload_ring.reclaim_unused_slice(slice);
+            return;
+        }
+        if let Err(err) = self.0.commit_buffer_write(raw, offset, slice) {
+            self.report_error("Queue::write_buffer_with", &err);
+        }
     }
 
     pub fn write_texture(

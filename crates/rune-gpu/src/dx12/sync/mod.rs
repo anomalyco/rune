@@ -574,6 +574,36 @@ impl Dx12Queue {
             .stage_buffer_write(&self.sync.device, buffer, offset, data)
     }
 
+    pub(crate) fn alloc_buffer_write(
+        &self, buffer: &Dx12Buffer, offset: u64, size: u64,
+    ) -> Result<UploadSlice, Dx12Error> {
+        let wrong_dev = || Dx12Error::InvalidArgument("write_buffer buffer belongs to a different device".into());
+        let sync = buffer.upgrade_sync().map_err(|_| wrong_dev())?;
+        if !Arc::ptr_eq(&sync, &self.sync) { return Err(wrong_dev()); }
+        if !buffer.usage().contains(types::BufferUsages::COPY_DST) {
+            return Err(Dx12Error::InvalidArgument("write_buffer destination lacks COPY_DST".into()));
+        }
+        if !offset.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+            || !size.is_multiple_of(types::COPY_BUFFER_ALIGNMENT)
+        {
+            return Err(Dx12Error::InvalidArgument("write_buffer offset and size must be 4-byte aligned".into()));
+        }
+        let upcoming = self.sync.fence.last_submitted().saturating_add(1);
+        ensure_buffer_submittable(buffer, upcoming)?;
+        if buffer.heap_type == D3D12_HEAP_TYPE_UPLOAD
+            && !buffer.map_leases.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        {
+            return Err(Dx12Error::InvalidArgument("cannot write_buffer while mapped range views are active".into()));
+        }
+        self.sync.upload_ring.alloc_upload_slice(&self.sync.device, size, types::COPY_BUFFER_ALIGNMENT)
+    }
+
+    pub(crate) fn commit_buffer_write(
+        &self, buffer: &Dx12Buffer, offset: u64, slice: UploadSlice,
+    ) -> Result<(), Dx12Error> {
+        self.sync.upload_ring.commit_buffer_write_slice(&self.sync.device, &self.sync, buffer, offset, slice)
+    }
+
     pub fn write_texture(
         &self, dst: &Dx12Texture, mip_level: u32, origin: types::Origin3d,
         data: &[u8], layout: types::TexelCopyBufferLayout, size: types::Extent3d,

@@ -530,3 +530,194 @@ fn fs_b() -> @location(0) vec4<f32> { return u0.v + u1.v; }
     assert!(rune_core::task::block_on(mis_val.pop()).is_some());
     assert_eq!(cached(&shader), 4);
 }
+
+
+#[test]
+fn write_buffer_with_staging_bounds_ordering_and_multi_view() {
+    use core::sync::atomic::AtomicBool;
+    use crate::types::{BufferSize, CommandEncoderDescriptor, MapMode};
+
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<super::QueueWriteBufferView<'static>>();
+    let sz = |n: u64| match BufferSize::new(n) {
+        Some(v) => v,
+        None => panic!("expected non-zero BufferSize"),
+    };
+    let Some((device, queue)) = try_create_device() else { return };
+    let read_span = |src: &Buffer, off: u64, len: u64| -> Vec<u8> {
+        let rb = device.create_buffer(&BufferDescriptor {
+            label: Some("wbw_rb"),
+            size: len,
+            usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&CommandEncoderDescriptor::default());
+        enc.copy_buffer_to_buffer(src, off, &rb, 0, Some(len));
+        let ok = Arc::new(AtomicBool::new(false));
+        let ok2 = Arc::clone(&ok);
+        enc.map_buffer_on_submit(&rb, MapMode::Read, .., move |res| {
+            ok2.store(res.is_ok(), Ordering::Release);
+        });
+        assert_ne!(queue.submit([enc.finish()]).index, 0);
+        assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+        assert!(device.poll(PollType::Poll).is_ok());
+        assert!(ok.load(Ordering::Acquire));
+        let bytes = match rb.slice(..).get_mapped_range() {
+            Ok(view) => view.to_vec(),
+            Err(err) => panic!("readback map failed: {err:?}"),
+        };
+        rb.unmap();
+        bytes
+    };
+
+    let buf = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_buf"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let invalid = Buffer::invalid(Arc::clone(&device.0.shared.error_hub), 16, BufferUsages::COPY_DST);
+    let clean = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&invalid, 0, sz(4)).is_none());
+    assert!(queue.write_buffer_with(&buf, 12, sz(8)).is_none());
+    assert!(queue.write_buffer_with(&buf, u64::MAX - 3, sz(4)).is_none());
+    assert!(rune_core::task::block_on(clean.pop()).is_none());
+
+    let no_copy = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_no_copy"),
+        size: 16,
+        usage: BufferUsages::UNIFORM,
+        mapped_at_creation: false,
+    });
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&no_copy, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    for (off, len) in [(2, 4), (0, 2)] {
+        let s = device.push_error_scope(ErrorFilter::Validation);
+        assert!(queue.write_buffer_with(&buf, off, sz(len)).is_none());
+        assert!(rune_core::task::block_on(s.pop()).is_some());
+    }
+    let mapped = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_mapped"),
+        size: 16,
+        usage: BufferUsages::COPY_DST,
+        mapped_at_creation: true,
+    });
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    assert!(queue.write_buffer_with(&mapped, 0, sz(4)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    mapped.unmap();
+
+    // Two overlapping views lease disjoint staging slices and stay pinned across submit.
+    let Some(mut v1) = queue.write_buffer_with(&buf, 0, sz(16)) else { panic!("v1"); };
+    let Some(mut v2) = queue.write_buffer_with(&buf, 0, sz(16)) else { panic!("v2"); };
+    assert_ne!(v1.as_ptr(), v2.as_ptr());
+    v1.fill(0x11);
+    v2.fill(0x22);
+    drop(v2);
+    queue.write_buffer(&buf, 4, &[0x33; 4]);
+    assert_ne!(queue.submit(core::iter::empty()).index, 0);
+    assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+    assert!(device.0.shared.upload_ring.live_slab_count() >= 1);
+    drop(v1);
+    assert_eq!(read_span(&buf, 0, 16), [0x11; 16]);
+
+    // Partial write preserves surrounding bytes.
+    let Some(mut partial) = queue.write_buffer_with(&buf, 4, sz(8)) else { panic!("partial"); };
+    partial.fill(0x44);
+    drop(partial);
+    let got = read_span(&buf, 0, 16);
+    assert_eq!((&got[0..4], &got[4..12], &got[12..16]), (&[0x11; 4][..], &[0x44; 8][..], &[0x11; 4][..]));
+
+    // Oversized write (> 2 MiB slab) submits immediately after any buffered pending writes.
+    let big_len = 2 * 1024 * 1024 + 4;
+    let big = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_big"),
+        size: big_len,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    let Some(mut bv) = queue.write_buffer_with(&big, 0, sz(big_len)) else { panic!("big"); };
+    // Initialize every byte before drop; recycled slabs hold arbitrary initialized bytes.
+    bv.fill(0x5A);
+    bv[0..4].copy_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+    bv[big_len as usize - 4..].copy_from_slice(&[0xCA, 0xFE, 0xBA, 0xBE]);
+    queue.write_buffer(&big, 0, &[0x99; 4]);
+    drop(bv);
+    assert_eq!(read_span(&big, 0, 4), [0xDE, 0xAD, 0xBE, 0xEF]);
+    assert_eq!(read_span(&big, 1024 * 1024, 4), [0x5A; 4]);
+    assert_eq!(read_span(&big, big_len - 4, 4), [0xCA, 0xFE, 0xBA, 0xBE]);
+
+    // Destroyed buffer rejects new views with None and discards held-view commits.
+    let doomed = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_doomed"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::COPY_SRC,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&doomed, 0, &[0x22; 16]);
+    let Some(mut doomed_view) = queue.write_buffer_with(&doomed, 0, sz(16)) else { panic!("doomed"); };
+    doomed_view.fill(0x66);
+    doomed.destroy();
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    drop(doomed_view);
+    assert!(queue.write_buffer_with(&doomed, 0, sz(16)).is_none());
+    assert!(rune_core::task::block_on(s.pop()).is_none());
+    assert_eq!(read_span(&doomed, 0, 16), [0x22; 16]);
+
+    // Buffer from a dropped sibling device is rejected without marking this device lost.
+    if let Some((other_dev, other_q)) = try_create_device() {
+        let other_buf = other_dev.create_buffer(&BufferDescriptor {
+            label: Some("wbw_other"),
+            size: 16,
+            usage: BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        drop((other_dev, other_q));
+        let s = device.push_error_scope(ErrorFilter::Validation);
+        assert!(queue.write_buffer_with(&other_buf, 0, sz(4)).is_none());
+        assert!(rune_core::task::block_on(s.pop()).is_some());
+        assert!(!device.is_lost());
+    }
+
+    // Mapping the target buffer while a view is held rejects the commit on drop.
+    let rb = device.create_buffer(&BufferDescriptor {
+        label: Some("wbw_map_race"),
+        size: 16,
+        usage: BufferUsages::COPY_DST | BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+    let Some(mut held) = queue.write_buffer_with(&rb, 0, sz(16)) else { panic!("held"); };
+    held.fill(0x55);
+    rb.slice(..).map_async(MapMode::Read, |res| assert!(res.is_ok()));
+    let s = device.push_error_scope(ErrorFilter::Validation);
+    drop(held);
+    assert!(rune_core::task::block_on(s.pop()).is_some());
+    assert!(device.poll(PollType::wait_indefinitely()).is_ok());
+    assert!(device.poll(PollType::Poll).is_ok());
+    rb.unmap();
+
+    // Destroyed device returns None without prematurely flipping is_lost before poll.
+    device.destroy();
+    assert!(queue.write_buffer_with(&buf, 0, sz(4)).is_none());
+    assert!(!device.is_lost());
+}
+
+#[test]
+fn non_coherent_upload_reservation_isolates_sibling_flushes() {
+    use super::super::allocator::compute_non_coherent_range;
+    use super::super::buffer::upload_ring::aligned_upload_reservation;
+
+    assert_eq!(aligned_upload_reservation(16, 4, true, 64), Some((4, 16)));
+    assert_eq!(aligned_upload_reservation(16, 4, false, 1), Some((4, 16)));
+    assert_eq!(aligned_upload_reservation(16, 4, false, 64), Some((64, 64)));
+    assert_eq!(aligned_upload_reservation(16, 256, false, 64), Some((256, 64)));
+    assert_eq!(aligned_upload_reservation(64, 4, false, 64), Some((64, 64)));
+    assert_eq!(aligned_upload_reservation(68, 4, false, 64), Some((64, 128)));
+    assert_eq!(aligned_upload_reservation(u64::MAX, 4, false, 64), None);
+
+    let (off0, len0) = compute_non_coherent_range(64, 4096, 0, 16, 64);
+    let (off1, len1) = compute_non_coherent_range(64, 4096, 64, 16, 64);
+    assert_eq!((off0, len0, off1, len1), (64, 64, 128, 64));
+    assert_eq!(off0 + len0, off1);
+}

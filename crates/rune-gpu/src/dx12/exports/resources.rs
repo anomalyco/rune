@@ -23,7 +23,7 @@ use super::super::pipeline::{
 };
 use super::super::readback::{Dx12OwnedBufferView, Dx12OwnedBufferViewMut};
 use super::super::shader::{Dx12ShaderModule, Dx12ShaderRef};
-use super::super::upload::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView};
+use super::super::upload::{Dx12Buffer, Dx12Sampler, Dx12Texture, Dx12TextureView, UploadSlice};
 use super::command::{BindingResource, BufferBinding};
 
 pub(super) fn report_dx12_error(hub: &ErrorHub, err: &Dx12Error) {
@@ -271,26 +271,43 @@ pub struct QueueWriteBufferView<'a> {
     queue: &'a super::Queue,
     buffer: &'a Buffer,
     offset: BufferAddress,
-    bytes: Vec<u8>,
+    slice: Option<UploadSlice>,
 }
 
 impl<'a> QueueWriteBufferView<'a> {
-    pub(super) fn new(queue: &'a super::Queue, buffer: &'a Buffer, offset: BufferAddress, len: usize) -> Self {
-        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+    pub(super) fn new(
+        queue: &'a super::Queue,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        slice: UploadSlice,
+    ) -> Self {
+        Self { queue, buffer, offset, slice: Some(slice) }
     }
 }
 impl Deref for QueueWriteBufferView<'_> {
     type Target = [u8];
     #[inline]
-    fn deref(&self) -> &[u8] { &self.bytes }
+    fn deref(&self) -> &[u8] {
+        match &self.slice {
+            Some(slice) => slice,
+            None => &[],
+        }
+    }
 }
 impl DerefMut for QueueWriteBufferView<'_> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.slice {
+            Some(slice) => slice,
+            None => &mut [],
+        }
+    }
 }
 impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
-        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+        if let Some(slice) = self.slice.take() {
+            self.queue.commit_buffer_write(self.buffer, self.offset, slice);
+        }
     }
 }
 

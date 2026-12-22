@@ -55,6 +55,8 @@ fn ranges_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
 pub(crate) struct MetalMapTracker {
     map_gen: u64,
     pending_map: bool,
+    pub(super) destroyed: bool,
+    pub(super) pending_commits: u32,
     mapped: Option<(MapMode, Range<u64>)>,
     active_reads: Vec<(u64, u64)>,
     active_writes: Vec<(u64, u64)>,
@@ -62,7 +64,10 @@ pub(crate) struct MetalMapTracker {
 
 impl MetalMapTracker {
     pub(crate) fn is_mapped_or_pending(&self) -> bool {
-        self.mapped.is_some() || self.pending_map
+        self.mapped.is_some()
+            || self.pending_map
+            || !self.active_reads.is_empty()
+            || !self.active_writes.is_empty()
     }
 }
 
@@ -85,7 +90,7 @@ impl MetalMapState {
     }
 
     #[inline]
-    fn lock(&self) -> MutexGuard<'_, MetalMapTracker> {
+    pub(super) fn lock(&self) -> MutexGuard<'_, MetalMapTracker> {
         self.tracker.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -121,11 +126,9 @@ impl Buffer {
         .then(|| {
             let size = raw.store.size();
             let tracker = MetalMapTracker {
-                map_gen: 0,
-                pending_map: false,
+                map_gen: 0, pending_map: false, destroyed: false, pending_commits: 0,
                 mapped: mapped_at_creation.then_some((MapMode::Write, 0..size)),
-                active_reads: Vec::new(),
-                active_writes: Vec::new(),
+                active_reads: Vec::new(), active_writes: Vec::new(),
             };
             Arc::new(MetalMapState::new(tracker))
         });
@@ -206,9 +209,12 @@ impl Buffer {
 
     pub fn destroy(&self) {
         let Some(map_tracker) = &self.map_tracker else {
+            self.raw.store.mark_destroyed();
             return;
         };
         let mut tracker = map_tracker.lock();
+        tracker.destroyed = true;
+        self.raw.store.mark_destroyed();
         tracker.map_gen = tracker.map_gen.wrapping_add(1);
         tracker.pending_map = false;
         tracker.mapped = None;
@@ -225,8 +231,8 @@ fn finish_map_after_work(
     res: Result<(), BufferAsyncError>,
 ) -> Result<(), BufferAsyncError> {
     let mut guard = tracker.lock();
-    if guard.map_gen != my_gen {
-        // Cancelled by `unmap()` or `destroy()` while pending (P0-2).
+    if guard.destroyed || guard.map_gen != my_gen || guard.pending_commits > 0 {
+        // Cancelled by `unmap()` / `destroy()` or blocked by an active write commit (P0-2).
         return Err(BufferAsyncError);
     }
     guard.pending_map = false;
@@ -270,13 +276,13 @@ impl<'a> BufferSlice<'a> {
 
     #[inline(never)]
     fn prepare_map_async(&self) -> Option<(Arc<MetalMapState>, u64, Range<u64>)> {
-        if !self.buffer.raw.store.is_valid() {
+        if !self.buffer.raw.store.is_valid() || self.buffer.raw.store.is_destroyed() {
             return None;
         }
         let map_tracker = self.buffer.map_tracker.as_ref()?;
         let range = self.offset..self.offset.saturating_add(self.size);
         let mut guard = map_tracker.lock();
-        if guard.is_mapped_or_pending() {
+        if guard.destroyed || guard.is_mapped_or_pending() || guard.pending_commits > 0 {
             return None;
         }
         guard.map_gen = guard.map_gen.wrapping_add(1);
@@ -370,6 +376,7 @@ impl Drop for BufferView {
         let mut tracker = self.tracker.lock();
         if let Some(pos) = tracker.active_reads.iter().rposition(|&r| r == self.span) {
             tracker.active_reads.swap_remove(pos);
+            self.tracker.sync_mapped_or_pending(&tracker);
         }
     }
 }
@@ -413,6 +420,7 @@ impl Drop for BufferViewMut {
         let mut tracker = self.tracker.lock();
         if let Some(pos) = tracker.active_writes.iter().rposition(|&w| w == self.span) {
             tracker.active_writes.swap_remove(pos);
+            self.tracker.sync_mapped_or_pending(&tracker);
         }
     }
 }
@@ -451,24 +459,53 @@ pub struct QueueWriteBufferView<'a> {
     queue: &'a super::Queue,
     buffer: &'a Buffer,
     offset: BufferAddress,
-    bytes: Vec<u8>,
+    staging: Option<MappedRange>,
 }
 
 impl<'a> QueueWriteBufferView<'a> {
-    pub(super) fn new(queue: &'a super::Queue, buffer: &'a Buffer, offset: BufferAddress, len: usize) -> Self {
-        Self { queue, buffer, offset, bytes: vec![0u8; len] }
+    pub(super) fn new(
+        queue: &'a super::Queue,
+        buffer: &'a Buffer,
+        offset: BufferAddress,
+        staging: MappedRange,
+    ) -> Self {
+        Self { queue, buffer, offset, staging: Some(staging) }
     }
 }
 impl Deref for QueueWriteBufferView<'_> {
     type Target = [u8];
-    #[inline] fn deref(&self) -> &[u8] { &self.bytes }
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match &self.staging {
+            // SAFETY: `staging` holds the sole `Arc<BufferRaw>` until `Drop`, and `at..at + len`
+            // is an in-bounds range (`len <= isize::MAX`) of shared Metal buffer storage.
+            Some(MappedRange::Live { at, len, .. }) => unsafe {
+                core::slice::from_raw_parts(at.as_ptr(), *len)
+            },
+            Some(MappedRange::Invalid(bytes)) => bytes,
+            None => &[],
+        }
+    }
 }
 impl DerefMut for QueueWriteBufferView<'_> {
-    #[inline] fn deref_mut(&mut self) -> &mut [u8] { &mut self.bytes }
+    #[inline]
+    fn deref_mut(&mut self) -> &mut [u8] {
+        match &mut self.staging {
+            // SAFETY: `staging` holds the sole `Arc<BufferRaw>` until `Drop`, and `&mut self`
+            // grants exclusive access to the in-bounds shared Metal buffer range.
+            Some(MappedRange::Live { at, len, .. }) => unsafe {
+                core::slice::from_raw_parts_mut(at.as_ptr(), *len)
+            },
+            Some(MappedRange::Invalid(bytes)) => bytes,
+            None => &mut [],
+        }
+    }
 }
 impl Drop for QueueWriteBufferView<'_> {
     fn drop(&mut self) {
-        self.queue.write_buffer(self.buffer, self.offset, &self.bytes);
+        if let Some(staging) = self.staging.take() {
+            self.queue.commit_write_buffer_view(self.buffer, self.offset, staging);
+        }
     }
 }
 

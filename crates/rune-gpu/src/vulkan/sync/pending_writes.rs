@@ -30,7 +30,7 @@ use crate::vulkan::device::{TextureMemoryKind, VulkanDeviceShared, VulkanTexture
 use crate::vulkan::vk_ffi as vk;
 use crate::vulkan::{VulkanError, check_same_device, lock_unpoison, validate_buffer_span};
 
-use super::RetainedObject;
+use super::{RetainedObject, VulkanQueue};
 use super::submit::{DeferredCallbacks, VulkanQueueWait, run_callbacks, submit_shared};
 use super::write_plan::{
     OomRetryAction, PendingQueueCore, PendingSlotCore, SerialRemapTable, WaitTargetDecision,
@@ -661,31 +661,33 @@ fn record_pending_write(
     data: &[u8],
     align: u64,
     swapchain_image: Option<(vk::Image, Option<&AtomicBool>)>,
-    mut check_mapped_locked: impl FnMut() -> Option<VulkanError>,
-    mut record: impl FnMut(&mut VulkanCommandEncoder, &UploadRef) -> Result<(), VulkanError>,
+    check_mapped_locked: impl FnMut() -> Option<VulkanError>,
+    record: impl FnMut(&mut VulkanCommandEncoder, &UploadRef) -> Result<(), VulkanError>,
 ) -> Result<u64, VulkanError> {
     let size = data.len() as u64;
     let immediate_target = swapchain_image.is_some();
-    let pre_flushed = if shared.pending_writes.has_pending()
-        && pw.needs_pre_flush(size, immediate_target)
-    {
+    let pre_flushed = if shared.pending_writes.has_pending() && pw.needs_pre_flush(size, immediate_target) {
         flush_pending_writes(shared, pw)?
-    } else {
-        None
-    };
+    } else { None };
     let (uref, mut slice) = alloc_upload_with_flush(shared, pw, size, align, pre_flushed)?;
     slice.copy_from_slice(data);
     slice.flush()?;
-
-    // Oversized single writes and swapchain-targeted writes bypass staging so large transient slabs
-    // never sit buffered and swapchain writes consume the active frame's acquire semaphore directly.
+    commit_pending_upload(shared, pw, uref, swapchain_image, check_mapped_locked, record)
+}
+fn commit_pending_upload(
+    shared: &Arc<VulkanDeviceShared>, pw: &PendingWrites, uref: UploadRef,
+    swapchain_image: Option<(vk::Image, Option<&AtomicBool>)>,
+    mut check_mapped_locked: impl FnMut() -> Option<VulkanError>,
+    mut record: impl FnMut(&mut VulkanCommandEncoder, &UploadRef) -> Result<(), VulkanError>,
+) -> Result<u64, VulkanError> {
+    let (size, immediate_target) = (uref.size, swapchain_image.is_some());
+    // Oversized and swapchain-targeted writes bypass staging and submit directly.
     if plan_pending_write(0, 0, false, size, immediate_target).submit_immediately {
         let mut enc = VulkanCommandEncoder::new(shared)?;
         record(&mut enc, &uref)?;
         drop(uref);
         return submit_one_for_image(shared, pw, enc.finish()?, swapchain_image);
     }
-
     loop {
         let mut discarded = None;
         let mut discarded_done = Vec::new();
@@ -773,4 +775,19 @@ pub(super) fn write_texture(
     record_pending_write(shared, pw, data, 16, swapchain_image, || None, |enc, uref| {
         enc.copy_upload_to_texture(uref, bytes_per_row, rows_per_image, dst, mip_level, origin, extent)
     })
+}
+
+impl VulkanQueue {
+    pub(crate) fn alloc_buffer_write(&self, size: u64) -> Result<(UploadRef, UploadSliceGuard<'_>), VulkanError> {
+        let pw = self.shared.pending_writes.upgrade().ok_or(VulkanError::DeviceLost)?;
+        alloc_upload_with_flush(&self.shared, &pw, size, 4, None)
+    }
+    pub(crate) fn commit_buffer_write(
+        &self, buf: &VulkanBuffer, offset: u64, uref: UploadRef, slice: UploadSliceGuard<'_>,
+    ) -> Result<u64, VulkanError> {
+        let pw = self.shared.pending_writes.upgrade().ok_or(VulkanError::DeviceLost)?;
+        slice.flush()?;
+        let mapped = || if buf.inner.is_mapped_or_pending() { Some(VulkanError::BufferMapped) } else { None };
+        commit_pending_upload(&self.shared, &pw, uref, None, mapped, |enc, u| enc.copy_upload_to_buffer(u, buf, offset, u.size))
+    }
 }
