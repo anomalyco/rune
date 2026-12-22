@@ -15,7 +15,9 @@ use crate::json::{json, sorted_object};
 use crate::split::abi::{
     MAIN_MODULE_NAME, SHARED_CHUNK_NAME, is_valid_blake3_hex, is_valid_build_id,
 };
-use crate::split::emit::{append_build_id_validated_in_place, strip_build_id_section, validate_wasm};
+use crate::split::emit::{
+    append_build_id_validated_in_place, strip_build_id_section_in_place, validate_wasm,
+};
 
 /// Default manifest filename inside `--out-dir`.
 pub const DEFAULT_MANIFEST_FILE: &str = "split-manifest.json";
@@ -456,14 +458,10 @@ pub fn finalize_manifest_dir_with_tag(
     let tasks_ref = tasks.as_slice();
     let loaded = try_run_parallel_lpt(&weights, |idx| {
         let task = &tasks_ref[idx];
-        let raw = read_wasm_file(&task.0)?;
-        let bytes = if task.2 {
-            let canon = strip_build_id_section(&raw)?;
-            drop(raw);
-            canon
-        } else {
-            raw
-        };
+        let mut bytes = read_wasm_file(&task.0)?;
+        if task.2 {
+            strip_build_id_section_in_place(&mut bytes)?;
+        }
         validate_wasm(&bytes, task.1)?;
         let hash = chunk_hash_hex(task.1, &bytes);
         Ok((bytes, hash))
