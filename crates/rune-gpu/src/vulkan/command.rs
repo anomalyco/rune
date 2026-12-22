@@ -118,9 +118,7 @@ impl VulkanCommandPool {
 }
 
 #[derive(Default)]
-pub(crate) struct CommandPoolRecycler {
-    pools: Mutex<Vec<VulkanCommandPool>>,
-}
+pub(crate) struct CommandPoolRecycler { pools: Mutex<Vec<VulkanCommandPool>> }
 
 impl CommandPoolRecycler {
     pub(crate) fn acquire(&self, raw: &vk::Device, family: u32) -> Result<VulkanCommandPool, VulkanError> {
@@ -137,10 +135,14 @@ impl CommandPoolRecycler {
         if let Some(excess) = overflow { excess.destroy(raw); }
     }
 
-    pub(crate) fn destroy_all(&self, raw: &vk::Device) {
-        let pools = core::mem::take(&mut *lock_unpoison(&self.pools));
-        for pool in pools { pool.destroy(raw); }
+    pub(crate) fn take_excess(&self, keep: usize) -> Vec<VulkanCommandPool> {
+        let mut guard = lock_unpoison(&self.pools);
+        if guard.len() <= keep { Vec::new() } else if keep == 0 { core::mem::take(&mut *guard) } else { guard.split_off(keep) }
     }
+    pub(crate) fn trim_to(&self, raw: &vk::Device, keep: usize) { for pool in self.take_excess(keep) { pool.destroy(raw); } }
+    pub(crate) fn destroy_all(&self, raw: &vk::Device) { self.trim_to(raw, 0); }
+    #[cfg(test)] pub(crate) fn push_for_test(&self, pool: VulkanCommandPool) { lock_unpoison(&self.pools).push(pool); }
+    #[cfg(test)] pub(crate) fn len(&self) -> usize { lock_unpoison(&self.pools).len() }
 }
 
 pub struct ColorAttachment<'a> {
