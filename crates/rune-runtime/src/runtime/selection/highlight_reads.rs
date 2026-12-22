@@ -65,7 +65,7 @@ impl RuntimeCore {
             return None;
         }
         if let Some(ix) = index
-            && let Some(i) = ix.first_in(&self.tree.nodes, None, selector)
+            && let Some(i) = ix.first_in_tree(&self.tree, None, selector)
             && self.is_live_vertical_viewport(i)
         {
             return Some(i);
@@ -217,7 +217,7 @@ impl RuntimeCore {
             self.tree.prepare_key_index(self.commit.commit_gen(), anchor_lookups * 2);
         }
         let Some(cold) = tx.cold.as_deref_mut() else { return };
-        let index = self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen());
+        let index = self.key_index();
         for read in &mut cold.highlight_reads {
             if !matches!(read.anchor, AnchorState::Uncaptured) {
                 continue;
@@ -443,7 +443,7 @@ impl RuntimeCore {
             self.tree.prepare_key_index(self.commit.commit_gen(), lookups);
         }
         let resolved: Vec<(HighlightReadFn, HighlightLayoutBatch)> = {
-            let index = self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen());
+            let index = self.key_index();
             active
                 .into_iter()
                 .map(|(query, anchor, f)| {

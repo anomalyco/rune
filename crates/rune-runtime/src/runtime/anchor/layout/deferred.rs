@@ -97,6 +97,48 @@ pub(crate) fn has_deferred_dep(
         || b.is_some_and(|b| has_ancestor_in(nodes, roots, b, Some(i)))
 }
 
+/// `TreeState` counterpart of [`has_ancestor_in`].
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+#[inline]
+pub(crate) fn has_ancestor_in_tree(
+    tree: &types::TreeState,
+    roots: &HashSet<usize>,
+    mut cur: usize,
+    skip: Option<usize>,
+) -> bool {
+    let len = tree.live_len();
+    if roots.is_empty() || cur >= len {
+        return false;
+    }
+    for _ in 0..len {
+        if skip != Some(cur) && roots.contains(&cur) {
+            return true;
+        }
+        let Some(p) = tree.parent_of(cur).filter(|&p| p < len && p != cur) else {
+            return false;
+        };
+        cur = p;
+    }
+    false
+}
+
+/// `TreeState` counterpart of [`has_deferred_dep`].
+#[cfg_attr(not(debug_assertions), allow(dead_code))]
+#[inline]
+pub(crate) fn has_deferred_dep_tree(
+    tree: &types::TreeState,
+    roots: &HashSet<usize>,
+    i: usize,
+    j: Option<usize>,
+    b: Option<usize>,
+) -> bool {
+    if roots.is_empty() {
+        return false;
+    }
+    j.is_some_and(|j| has_ancestor_in_tree(tree, roots, j, Some(i)))
+        || b.is_some_and(|b| has_ancestor_in_tree(tree, roots, b, Some(i)))
+}
+
 #[cfg(any(test, feature = "test-helpers"))]
 rune_core::tls::thread_local! {
     static DEFERRED_SPAN_FAST_COPIES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };

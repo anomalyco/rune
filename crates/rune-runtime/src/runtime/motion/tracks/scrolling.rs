@@ -323,8 +323,8 @@ impl RuntimeCore {
                     let nested_deficit = if self.motion.stacks.is_empty() {
                         0.0
                     } else {
-                        crate::runtime::commit::apply::compute_nested_growth_deficit(
-                            &self.tree.nodes,
+                        crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+                            &self.tree,
                             self.commit.memo.present_len,
                             self.geom(),
                             &self.commit.virtuals,

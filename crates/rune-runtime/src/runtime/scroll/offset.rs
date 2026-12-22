@@ -324,7 +324,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn scroll_viewport_on(&self, key: &str, x: bool, y: bool) -> Option<usize> {
         let live = |i: usize| !self.subtree_exiting(i) && !self.subtree_unmounted(i);
         let i = self.find_named_node(key, live)
-            .or_else(|| self.highlight_target_in(&self.tree.nodes, None, key).map(|(i, _)| i).filter(|&i| live(i)))?;
+            .or_else(|| self.highlight_target_in_tree(None, key).map(|(i, _)| i).filter(|&i| live(i)))?;
         std::iter::successors(Some(i), |&p| self.tree.node(p).parent()).find(|&p| {
             let n = self.tree.node(p);
             n.scroll.is_some() && ((x && n.scroll_axes.x()) || (y && n.scroll_axes.y()))

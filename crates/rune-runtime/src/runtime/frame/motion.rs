@@ -293,9 +293,8 @@ impl RuntimeCore {
         if self.scene.tracing() {
             self.trace_scene_nodes_cold();
         }
-        self.motion.step_loops_into_scene(
-            &self.tree.nodes, self.tree.geom(&self.commit.layout),
-            &self.tree.node_index,
+        self.motion.step_loops_into_scene_tree(
+            &self.tree, self.tree.geom(&self.commit.layout),
             &mut self.scene,
             self.reduced_motion,
         );
@@ -340,7 +339,7 @@ impl RuntimeCore {
                 self.scene.present();
             }
         }
-        land_group_fades(&mut self.scene, &mut self.tree.nodes, &self.tree.node_index);
+        land_group_fades_tree(&mut self.scene, &mut self.tree);
         let shadow_landed = land_shadow_fades(
             &mut self.scene,
             &mut self.motion.retreating_shadows,
@@ -531,7 +530,7 @@ impl RuntimeCore {
             self.paint.note_cycle_other_deadline();
         }
         self.motion
-            .record_rewind(self.clock, self.viewport, &self.tree.nodes, &self.paint);
+            .record_rewind_tree(self.clock, self.viewport, &self.tree, &self.paint);
         let mut other_anim = animating || reveals;
         animating |= source(self.motion.loops_active(), AnimSource::LOOP);
         let scale_settling = source(self.paint.scale_settling(), AnimSource::SCALE_SETTLE);
@@ -548,7 +547,7 @@ impl RuntimeCore {
         let flights_active = hooks::paint::draw_text_flights(
             &mut self.paint,
             self.motion.flights_mut(),
-            &self.tree.nodes,
+            &self.tree,
             self.tree.geom(&self.commit.layout),
             &self.scene,
             &mut self.text,

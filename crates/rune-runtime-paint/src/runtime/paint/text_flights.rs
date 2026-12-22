@@ -11,7 +11,7 @@ impl PaintStateTextFlightsExt for state::PaintState {
     fn draw_text_flights(
         &mut self,
         flights: &mut Vec<TextFlight>,
-        nodes: &[Node],
+        tree: &types::TreeState,
         geom: types::NodeGeom<'_>,
         scene: &Scene,
         text: &mut TextSystem,
@@ -25,7 +25,7 @@ impl PaintStateTextFlightsExt for state::PaintState {
         if flights.is_empty() {
             return false;
         }
-        self.draw_text_flights_cold(flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport)
+        self.draw_text_flights_cold(flights, tree, geom, scene, text, images, instances, s, now, reduced, viewport)
     }
 
     #[cold]
@@ -34,7 +34,7 @@ impl PaintStateTextFlightsExt for state::PaintState {
     fn draw_text_flights_cold(
         &mut self,
         flights: &mut Vec<TextFlight>,
-        nodes: &[Node],
+        tree: &types::TreeState,
         geom: types::NodeGeom<'_>,
         scene: &Scene,
         text: &mut TextSystem,
@@ -49,10 +49,10 @@ impl PaintStateTextFlightsExt for state::PaintState {
         let viewport = [0.0, 0.0, viewport.0, viewport.1];
         let outlines_gen = text.atlas.outlines.generation();
         flights.retain(|f| f.outline_generation == outlines_gen
-            && nodes.iter().any(|n| f.lands(&n.path, n.key.as_deref())
+            && tree.walk_nodes().any(|(_, n)| f.lands(&n.path, n.key.as_deref())
                 && !matches!(scene.phase(n.id), Some(PresencePhase::Exiting { .. }))));
         flights.retain_mut(|f| {
-            let Some((i, n)) = nodes.iter().enumerate().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { return true };
+            let Some((i, n)) = tree.walk_nodes().find(|(_, n)| f.lands(&n.path, n.key.as_deref())) else { return true };
             let (Some(spec), Some(layout)) = (&n.text(), n.text_layout().and_then(TextLayout::single)) else { return false };
             // Both ends are measured by their laid-out text, so a destination box wider than its
             // text (a body stretched across a column) doesn't scale the flight.
@@ -120,6 +120,6 @@ impl PaintStateTextFlightsExt for state::PaintState {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 #[doc(hidden)] pub trait PaintStateTextFlightsExt {
-    fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool;
-    fn draw_text_flights_cold(&mut self, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool;
+    fn draw_text_flights(&mut self, flights: &mut Vec<TextFlight>, tree: &types::TreeState, geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool;
+    fn draw_text_flights_cold(&mut self, flights: &mut Vec<TextFlight>, tree: &types::TreeState, geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool;
 }

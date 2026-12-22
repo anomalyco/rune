@@ -90,12 +90,12 @@ impl RuntimeCore {
         let visit = |i: usize, out: &mut Vec<MotionElement>, down: &mut [(u32, u16, bool)]| {
             let node = self.tree.node(i);
             // `elements` steps up to an `El::above` target before the parent.
-            let up = step_up(&self.tree.nodes, i);
+            let up = anchor::step_up_tree(&self.tree, i);
             let mut flags = match up {
                 Some(u) if down[u].1 & VISITED != 0 => down[u].1 & !VISITED,
                 Some(u) => {
                     let mut f = 0u16;
-                    for a in anchor_ancestors(&self.tree.nodes, u) {
+                    for a in anchor::anchor_ancestors_tree(&self.tree, u) {
                         if down[a].1 & VISITED != 0 { f |= down[a].1 & !VISITED; break; }
                         let an = self.tree.node(a);
                         if intent(an) || self.motion.landing_holds.holds(an.id) { f |= MotionElement::LIVE; }

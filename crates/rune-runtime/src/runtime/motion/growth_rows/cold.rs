@@ -180,8 +180,8 @@ impl RuntimeCore {
                         self.paint.row_phase_pt[ch] += cum_phase;
                         self.paint.row_after_phase_pt[ch] += cum_phase;
                     }
-                    cum_dy -= crate::runtime::commit::apply::compute_nested_growth_deficit(
-                        &self.tree.nodes, self.commit.memo.present_len,
+                    cum_dy -= crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+                        &self.tree, self.commit.memo.present_len,
                         self.tree.geom(&self.commit.layout), &self.commit.virtuals,
                         &self.motion, |nid| self.is_exiting(nid), ch,
                     ).0;
@@ -312,8 +312,8 @@ impl RuntimeCore {
     /// Signed height deficit (`layout_h - presented_h`) of nested growth stacks (including
     /// vertical growth-row virtual lists) inside node `root`'s live in-flow subtree.
     fn nested_growth_height_delta(&self, root: usize) -> f32 {
-        crate::runtime::commit::apply::compute_nested_growth_deficit(
-            &self.tree.nodes, self.commit.memo.present_len, self.geom(),
+        crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
+            &self.tree, self.commit.memo.present_len, self.geom(),
             &self.commit.virtuals, &self.motion, |nid| self.is_exiting(nid), root,
         ).0 as f32
     }

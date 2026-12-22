@@ -299,7 +299,7 @@ impl RuntimeCore {
                 p = anc.parent();
             }
             if has_landed && n.above.is_some() {
-                let mut cur = step_up(&self.tree.nodes, i);
+                let mut cur = anchor::step_up_tree(&self.tree, i);
                 let mut asteps = 0usize;
                 while let Some(ai) = cur {
                     bits |= self.motion.landed.of(self.tree.node(ai).id) & Intent::POSITION;
@@ -307,7 +307,7 @@ impl RuntimeCore {
                     if asteps >= len {
                         break;
                     }
-                    cur = step_up(&self.tree.nodes, ai);
+                    cur = anchor::step_up_tree(&self.tree, ai);
                 }
             }
             if bits != 0 {

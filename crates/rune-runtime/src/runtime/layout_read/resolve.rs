@@ -7,7 +7,7 @@ impl types::TreeState {
     /// Node `i`'s unscrolled layout rect, under its own and its ancestors' static `El::scale`,
     /// `El::origin` and `El::rotate`.
     #[doc(hidden)] pub fn static_layout(&self, geom: types::NodeGeom<'_>, i: usize) -> [f32; 4] {
-        let t = geom.target(&self.nodes, i);
+        let t = geom.target_of(self.node(i), geom.origin(i));
         let (k, turn) = std::iter::successors(Some(i), |&p| self.node(p).parent())
             .fold((1.0_f32, 0.0_f32), |(k, a), p| {
                 let [ox, oy] = self.node(p).vis.origin.unwrap_or([0.5, 0.5]);
@@ -29,43 +29,57 @@ impl types::TreeState {
     }
 }
 
-#[inline(never)] fn placed_in(
-    nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>,
+#[derive(Clone, Copy)]
+enum ResolveNodes<'a> { Slice(&'a [Node]), Tree(&'a types::TreeState) }
+impl<'a> ResolveNodes<'a> {
+    #[inline] fn node(self, i: usize) -> &'a Node { match self { Self::Slice(ns) => &ns[i], Self::Tree(t) => t.node(i) } }
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline] fn placed_in(nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, viewport: (f32, f32), inset_win: &dyn Fn() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool) -> [f32; 4] {
+    placed_in_with(ResolveNodes::Slice(nodes), geom, scrolls, virtuals, viewport, inset_win, has_sticky, i, scrolled)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)] fn placed_in_with(
+    nodes: ResolveNodes<'_>, geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>, viewport: (f32, f32),
     inset_win: &dyn Fn() -> [f32; 4], has_sticky: bool, i: usize, scrolled: bool,
 ) -> [f32; 4] {
     let unscrolled;
     let scrolls = if scrolled { scrolls } else { unscrolled = HashMap::default(); &unscrolled };
-    let t = geom.target(nodes, i);
+    let t = geom.target_of(nodes.node(i), geom.origin(i));
     let [mut sx, mut sy] = if scrolled {
-        let [mut dx, mut dy] = scrolled_delta_f64(nodes, scrolls, virtuals, i);
+        let [mut dx, mut dy] = match nodes { ResolveNodes::Slice(ns) => scrolled_delta_f64(ns, scrolls, virtuals, i), ResolveNodes::Tree(tr) => tracks::scrolled_delta_f64_tree(tr, scrolls, virtuals, i) };
         if has_sticky {
-            let [st_dx, st_dy] = sticky::target_shift(nodes, geom, scrolls, virtuals, i);
-            dx += f64::from(st_dx);
-            dy += f64::from(st_dy);
+            let [st_dx, st_dy] = match nodes { ResolveNodes::Slice(ns) => sticky::target_shift(ns, geom, scrolls, virtuals, i), ResolveNodes::Tree(tr) => sticky::target_shift_tree(tr, geom, scrolls, virtuals, i) };
+            dx += f64::from(st_dx); dy += f64::from(st_dy);
         }
         [dx, dy]
     } else {
-        [0.0, virtual_layout_origin_between_in(nodes, virtuals, i, None)]
+        [0.0, match nodes { ResolveNodes::Slice(ns) => virtual_layout_origin_between_in(ns, virtuals, i, None), ResolveNodes::Tree(tr) => tracks::virtual_layout_origin_between_tree(tr, virtuals, i, None) }]
     };
-    if let Some(anc) = std::iter::successors(Some(i), |&p| nodes[p].parent()).find(|&p| nodes[p].above.is_some())
-        && let Some(a) = &nodes[anc].above
+    if let Some(anc) = std::iter::successors(Some(i), |&p| nodes.node(p).parent()).find(|&p| nodes.node(p).above.is_some())
+        && let Some(a) = &nodes.node(anc).above
     {
         let inset_win = inset_win();
-        let target = if a.rect.is_some() { a.explicit_target() } else { anchor_index(nodes, anc, a).map(|k| sticky::anchored_target(nodes, geom, scrolls, virtuals, k, viewport, inset_win)) };
+        let target = if a.rect.is_some() { a.explicit_target() } else { match nodes {
+            ResolveNodes::Slice(ns) => anchor_index(ns, anc, a).map(|k| sticky::anchored_target(ns, geom, scrolls, virtuals, k, viewport, inset_win)),
+            ResolveNodes::Tree(tr) => anchor::anchor_index_tree(tr, anc, a).map(|k| sticky::anchored_target_tree(tr, geom, scrolls, virtuals, k, viewport, inset_win)),
+        } };
         if let Some(at) = target {
-            let b = anchor::boundary_index(nodes, anc);
             let win = if a.backdrop { [0.0, 0.0, viewport.0, viewport.1] } else { inset_win };
-            let bounds = if a.rect.is_some() { anchor::anchor_bounds_zoomed(nodes, geom, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(nodes, geom, scrolls, virtuals, b, viewport, win) };
-            let ant = geom.target(nodes, anc);
-            let (w, h) = (ant[2] - ant[0], ant[3] - ant[1]);
-            let (ax, ay, _, _) = anchor_position(a, at, (w, h), bounds);
-            sx += f64::from(ax - ant[0]);
-            sy += f64::from(ay - ant[1]);
+            let bounds = match nodes {
+                ResolveNodes::Slice(ns) => { let b = anchor::boundary_index(ns, anc); if a.rect.is_some() { anchor::anchor_bounds_zoomed(ns, geom, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds(ns, geom, scrolls, virtuals, b, viewport, win) } }
+                ResolveNodes::Tree(tr) => { let b = anchor::boundary_index_tree(tr, anc); if a.rect.is_some() { anchor::anchor_bounds_zoomed_tree(tr, geom, scrolls, virtuals, b, viewport, win) } else { anchor::anchor_bounds_tree(tr, geom, scrolls, virtuals, b, viewport, win) } }
+            };
+            let ant = geom.target_of(nodes.node(anc), geom.origin(anc));
+            let (ax, ay, _, _) = anchor_position(a, at, (ant[2] - ant[0], ant[3] - ant[1]), bounds);
+            sx += f64::from(ax - ant[0]); sy += f64::from(ay - ant[1]);
         }
     }
     // Layout's own size, not the edges' difference, which rounds differently where it sits.
-    { let (w, h) = geom.size(&nodes[i]); [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h] }
+    { let (w, h) = geom.size(nodes.node(i)); [(f64::from(t[0]) + sx) as f32, (f64::from(t[1]) + sy) as f32, w, h] }
 }
 
 impl Measurement<'_> {
@@ -110,9 +124,9 @@ impl RuntimeCore {
 
     /// Node `i`'s laid-out rect `[x, y, w, h]` in window points, after its viewports' scrolling
     /// and any sticky shift on `i` or its ancestors.
-    #[doc(hidden)] pub fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] {
-        self.placed(nodes, i, true)
-    }
+    #[doc(hidden)] pub fn laid_out(&self, nodes: &[Node], i: usize) -> [f32; 4] { self.placed(nodes, i, true) }
+    /// [`Self::laid_out`] on the committed `TreeState`.
+    #[doc(hidden)] pub fn laid_out_tree(&self, i: usize) -> [f32; 4] { self.placed_tree(i, true) }
 
     /// [`Self::laid_out`], or when not `scrolled`, where it would be with every viewport
     /// scrolled to its origin and no sticky shift applied, which only a commit moves.
@@ -120,40 +134,42 @@ impl RuntimeCore {
         let has_sticky = self.tree.has_sticky || nodes.as_ptr().addr() != self.tree.storage_ptr() || nodes.len() != self.tree.live_len();
         placed_in(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, &|| self.anchor_window_bounds(false), has_sticky, i, scrolled)
     }
+    /// [`Self::placed`] on the committed `TreeState`.
+    #[inline] #[doc(hidden)] pub fn placed_tree(&self, i: usize, scrolled: bool) -> [f32; 4] {
+        placed_in_with(ResolveNodes::Tree(&self.tree), self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, &|| self.anchor_window_bounds(false), self.tree.has_sticky, i, scrolled)
+    }
 
-    #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
+    #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> { self.layout_of_opt(Some(nodes), index, key) }
+    #[doc(hidden)] pub fn layout_of_tree(&self, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> { self.layout_of_opt(None, index, key) }
+    fn layout_of_opt(&self, nodes: Option<&[Node]>, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
         let (scope, key, scrolled) = parse_layout_key(key)?;
-        let first = match index {
-            Some(index) => index.first_in(nodes, scope, key),
-            None => key_index::scan_first_in(nodes, scope, key),
-        };
-        if let Some(i) = first {
-            return Some(self.placed(nodes, i, scrolled));
-        }
-        let (i, [x0, y0, x1, y1]) = self.highlight_target_with(nodes, index, scope, key)?;
-        let node_rect = self.placed(nodes, i, scrolled);
-        let t = self.geom().target(nodes, i);
+        let first = match (nodes, index) { (Some(ns), Some(ix)) => ix.first_in(ns, scope, key), (Some(ns), None) => key_index::scan_first_in(ns, scope, key), (None, Some(ix)) => ix.first_in_tree(&self.tree, scope, key), (None, None) => key_index::scan_first_in_tree(&self.tree, scope, key) };
+        if let Some(i) = first { return Some(nodes.map_or_else(|| self.placed_tree(i, scrolled), |ns| self.placed(ns, i, scrolled))); }
+        let (i, [x0, y0, x1, y1]) = match nodes { Some(ns) => self.highlight_target_with(ns, index, scope, key)?, None => self.highlight_target_with_tree(index, scope, key)? };
+        let (node_rect, t) = match nodes { Some(ns) => (self.placed(ns, i, scrolled), self.geom().target(ns, i)), None => (self.placed_tree(i, scrolled), self.node_target(i)) };
         Some([node_rect[0] + (x0 - t[0]), node_rect[1] + (y0 - t[1]), x1 - x0, y1 - y0])
     }
 
     /// The resolved `(Side, Align)` of the anchored node named `key`; when `live_scroll` is true
     /// and a viewport is scrolled, re-evaluates against current scroll offsets so a scroll that
     /// flips the overlay wakes readers while a non-flipping scroll does not.
-    fn anchor_placement_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str, live_scroll: bool) -> Option<(crate::Side, crate::Align)> {
-        let i = match index {
-            Some(index) => index.first(nodes, key),
-            None => key_index::scan_first(nodes, key),
-        }?;
-        let n = &nodes[i];
+    fn anchor_placement_of_opt(&self, nodes: Option<&[Node]>, index: Option<&KeyIndex>, key: &str, live_scroll: bool) -> Option<(crate::Side, crate::Align)> {
+        let i = match (nodes, index) { (Some(ns), Some(ix)) => ix.first(ns, key), (Some(ns), None) => key_index::scan_first(ns, key), (None, Some(ix)) => ix.first_tree(&self.tree, key), (None, None) => key_index::scan_first_tree(&self.tree, key) }?;
+        let n = nodes.map_or_else(|| self.tree.node(i), |ns| &ns[i]);
         let placed = n.resolved_anchor?;
-        if !live_scroll || self.scroll.scrolls.is_empty() {
-            return Some(placed);
-        }
+        if !live_scroll || self.scroll.scrolls.is_empty() { return Some(placed); }
         let a = n.above.as_ref()?;
-        let j = if a.rect.is_some() { None } else { Some(anchor_index(nodes, i, a)?) };
-        let b = anchor::boundary_index(nodes, i);
         let inset_win = self.anchor_window_bounds(false);
-        anchor::resolved_placement(nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, j, b, a, self.node_size(n), self.viewport, inset_win)
+        match nodes {
+            Some(ns) => {
+                let j = if a.rect.is_some() { None } else { Some(anchor_index(ns, i, a)?) };
+                anchor::resolved_placement(ns, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, j, anchor::boundary_index(ns, i), a, self.node_size(n), self.viewport, inset_win)
+            }
+            None => {
+                let j = if a.rect.is_some() { None } else { Some(anchor::anchor_index_tree(&self.tree, i, a)?) };
+                anchor::resolved_placement_tree(&self.tree, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, j, anchor::boundary_index_tree(&self.tree, i), a, self.node_size(n), self.viewport, inset_win)
+            }
+        }
     }
 
     /// Checks `reads` (the last view's when `None`) against `nodes` (the current frame's when
@@ -168,33 +184,23 @@ impl RuntimeCore {
         // A pass's own nodes are seen once; the current nodes are seen again every frame.
         let own;
         let (nodes, index) = match pass {
-            Some((nodes, _)) => {
-                own = (reads.len() > key_index::SCAN_READS).then(|| KeyIndex::of(nodes));
-                (nodes, own.as_ref())
-            }
-            None => {
-                self.tree.prepare_key_index(self.commit.commit_gen(), reads.len());
-                (self.tree.nodes.as_slice(), self.tree.key_index_at(self.commit.commit_gen()))
-            }
+            Some((ns, _)) => { own = (reads.len() > key_index::SCAN_READS).then(|| KeyIndex::of(ns)); (Some(ns), own.as_ref()) }
+            None => { self.tree.prepare_key_index(self.commit.commit_gen(), reads.len()); (None, self.tree.key_index_at(self.commit.commit_gen())) }
         };
-        let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of(nodes, index, &r.key)).collect();
-        let has_anchor = reads.iter().any(|r| r.key.starts_with(ANCHOR));
-        let now_placements = has_anchor.then(|| {
-            reads.iter()
-                .map(|r| r.key.strip_prefix(ANCHOR).and_then(|k| self.anchor_placement_of(nodes, index, k, pass.is_none())))
-                .collect::<Vec<_>>()
+        let now: Vec<Option<[f32; 4]>> = reads.iter().map(|r| self.layout_of_opt(nodes, index, &r.key)).collect();
+        let now_placements = reads.iter().any(|r| r.key.starts_with(ANCHOR)).then(|| {
+            reads.iter().map(|r| r.key.strip_prefix(ANCHOR).and_then(|k| self.anchor_placement_of_opt(nodes, index, k, pass.is_none()))).collect::<Vec<_>>()
         });
         let boxes = reads.iter().any(|r| r.key == SELECTION).then(|| match pass {
-            Some((nodes, ranges)) => self.selection_boxes_in(nodes, ranges),
+            Some((ns, ranges)) => self.selection_boxes_in(ns, ranges),
             None => self.selection_boxes(),
         });
         let field_boxes = reads.iter().any(|r| field_selection_read_key(&r.key).is_some())
-            .then(|| self.field_selection_boxes_in(nodes));
+            .then(|| nodes.map_or_else(|| self.field_selection_boxes_in_tree(), |ns| self.field_selection_boxes_in(ns)));
         let field_bounds = reads.iter().any(|r| field_selection_bounds_read_key(&r.key).is_some())
-            .then(|| self.field_selection_bounds_in(nodes));
+            .then(|| nodes.map_or_else(|| self.field_selection_bounds_in_tree(), |ns| self.field_selection_bounds_in(ns)));
         let touch_selection = reads.iter().any(|r| r.key == TOUCH_SELECTION).then(|| {
-            let ranges = pass.map(|(_, ranges)| ranges);
-            self.touch_selection_snapshot_in(nodes, ranges).map(Rc::new)
+            match pass { Some((ns, ranges)) => self.touch_selection_snapshot_in(ns, Some(ranges)), None => self.touch_selection_snapshot_in_tree(None) }.map(Rc::new)
         });
         // The first commit's layout, checking rects the last launch read (`layout_seed`).
         let seed = self.seed_unchecked();
@@ -310,13 +316,8 @@ impl RuntimeCore {
             let index = self.tree.key_index_at(self.commit.commit_gen());
             let mut rect_updates: Vec<(String, Option<[f32; 4]>)> = Vec::new();
             for (k, seen) in self.commit.layout_seen.rects.iter() {
-                if k.as_str() == SELECTION
-                    || k.as_str() == TOUCH_SELECTION
-                    || field_selection_bounds_read_key(k).is_some()
-                {
-                    continue;
-                }
-                let now = self.layout_of(&self.tree.nodes, index, k);
+                if k.as_str() == SELECTION || k.as_str() == TOUCH_SELECTION || field_selection_bounds_read_key(k).is_some() { continue; }
+                let now = self.layout_of_tree(index, k);
                 let in_last_reads = self.commit.layout_seen.is_rect_in_last_reads(k);
                 if (now.is_some() || in_last_reads) && *seen != now {
                     rect_updates.push((k.clone(), now));
@@ -324,17 +325,13 @@ impl RuntimeCore {
             }
             if !rect_updates.is_empty() {
                 let rects = &mut *self.commit.layout_seen.rects;
-                for (k, rect) in rect_updates {
-                    if let Some(seen) = rects.get_mut(&k) {
-                        *seen = rect;
-                    }
-                }
+                for (k, rect) in rect_updates { if let Some(seen) = rects.get_mut(&k) { *seen = rect; } }
             }
             if !self.commit.layout_seen.rects.placements.is_empty() {
                 let mut placement_updates: Vec<(String, Option<(crate::Side, crate::Align)>)> =
                     Vec::new();
                 for (k, seen) in self.commit.layout_seen.rects.placements.iter() {
-                    let now = self.anchor_placement_of(&self.tree.nodes, index, k, true);
+                    let now = self.anchor_placement_of_opt(None, index, k, true);
                     let in_last_reads = self.commit.layout_seen.is_placement_in_last_reads(k);
                     if (now.is_some() || in_last_reads) && *seen != now {
                         placement_updates.push((k.clone(), now));
@@ -342,28 +339,24 @@ impl RuntimeCore {
                 }
                 if !placement_updates.is_empty() {
                     let placements = Rc::make_mut(&mut self.commit.layout_seen.rects.placements);
-                    for (k, p) in placement_updates {
-                        if let Some(seen) = placements.get_mut(&k) {
-                            *seen = p;
-                        }
-                    }
+                    for (k, p) in placement_updates { if let Some(seen) = placements.get_mut(&k) { *seen = p; } }
                 }
             }
             if self.commit.layout_seen.rects.contains_key(SELECTION) {
                 self.commit.layout_seen.rects.selection = self.selection_boxes().into();
             }
             if self.commit.layout_seen.rects.contains_key(TOUCH_SELECTION) {
-                let snap = self.touch_selection_snapshot_in(&self.tree.nodes, None).map(Rc::new);
+                let snap = self.touch_selection_snapshot_in_tree(None).map(Rc::new);
                 self.commit.layout_seen.rects.touch_selection = snap;
             }
         }
         if has_field_sel {
-            let fs = self.field_selection_boxes_in(&self.tree.nodes);
+            let fs = self.field_selection_boxes_in_tree();
             self.commit.layout_seen.rects.field_selection = fs;
             self.commit.layout_seen.note_field_selection_seen_updated();
         }
         if has_field_bounds {
-            let fb = self.field_selection_bounds_in(&self.tree.nodes);
+            let fb = self.field_selection_bounds_in_tree();
             set_field_selection_bounds(&mut self.commit.layout_seen.rects, fb);
         }
     }

@@ -30,7 +30,7 @@ use crate::runtime::input::help::draw::TipRow;
 use crate::runtime::paint::inh::InhCold;
 use crate::runtime::paint::state::{Caster, PaintState, PreparedDragPreview};
 use crate::runtime::paint::{FrameSnapshot, ScaledPaint, SnapshotFrame};
-use crate::runtime::{AppDriver, Node, RuntimeCore, ViewDriver, types};
+use crate::runtime::{AppDriver, RuntimeCore, ViewDriver, types};
 use crate::text::TextSystem;
 
 mod runtime;
@@ -221,7 +221,7 @@ pub struct PaintHooks {
     #[doc(hidden)] pub record_idle_skip_hits: fn(&mut PaintState, usize),
     #[doc(hidden)] pub note_unresolved_anchor: fn(&mut PaintState, &str, &str) -> bool,
     #[doc(hidden)] pub is_snapshot: fn(&PaintState) -> bool,
-    #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &[Node], types::NodeGeom<'_>, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
+    #[doc(hidden)] pub draw_text_flights: fn(&mut PaintState, &mut Vec<TextFlight>, &types::TreeState, types::NodeGeom<'_>, &Scene, &mut TextSystem, &mut crate::pixels::ImageAtlas, &mut Vec<Instance>, f32, f64, bool, (f32, f32)) -> bool,
     #[doc(hidden)] pub has_dirty_versioned_shape: fn(&RuntimeCore) -> bool,
     #[doc(hidden)] pub repaint_dirty_versioned_shapes: fn(&mut RuntimeCore) -> bool,
     #[doc(hidden)] pub note_upload_prefix_submitted: fn(&mut RuntimeCore, u64, Option<UploadPrefixProof>, usize),
@@ -500,7 +500,7 @@ fn scaled_paint_heap_bytes(sp: &ScaledPaint) -> usize {
 #[inline] #[doc(hidden)] pub fn note_unresolved_anchor(ps: &mut PaintState, path: &str, key: &str) -> bool { (table().note_unresolved_anchor)(ps, path, key) }
 #[inline] #[doc(hidden)] pub fn is_snapshot(ps: &PaintState) -> bool { ps.fast.as_slot().is_some() && (table().is_snapshot)(ps) }
 #[allow(clippy::too_many_arguments)]
-#[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, nodes: &[Node], geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, nodes, geom, scene, text, images, instances, s, now, reduced, viewport) }
+#[inline] #[doc(hidden)] pub fn draw_text_flights(ps: &mut PaintState, flights: &mut Vec<TextFlight>, tree: &types::TreeState, geom: types::NodeGeom<'_>, scene: &Scene, text: &mut TextSystem, images: &mut crate::pixels::ImageAtlas, instances: &mut Vec<Instance>, s: f32, now: f64, reduced: bool, viewport: (f32, f32)) -> bool { (table().draw_text_flights)(ps, flights, tree, geom, scene, text, images, instances, s, now, reduced, viewport) }
 #[inline] #[doc(hidden)] pub fn has_dirty_versioned_shape(rt: &RuntimeCore) -> bool { (table().has_dirty_versioned_shape)(rt) }
 #[inline] #[doc(hidden)] pub fn repaint_dirty_versioned_shapes(rt: &mut RuntimeCore) -> bool { (table().repaint_dirty_versioned_shapes)(rt) }
 #[inline] #[doc(hidden)] pub fn note_upload_prefix_submitted(rt: &mut RuntimeCore, paint: u64, proof: Option<UploadPrefixProof>, len: usize) { (table().note_upload_prefix_submitted)(rt, paint, proof, len) }

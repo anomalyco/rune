@@ -239,15 +239,15 @@ impl PaintCycleScrollCoreExt for RuntimeCore {
 
     /// Node indices whose drawn geometry an external `El::above` / `El::anchored` overlay depends on.
     fn collect_above_dep_targets(&self) -> Vec<usize> {
-        let (tree, key_index) = (&self.tree, self.tree.key_index_for(&self.tree.nodes, self.commit.commit_gen()));
+        let (tree, key_index) = (&self.tree, self.key_index());
         let exiting = |idx: usize| self.subtree_exiting(idx);
         let mut deps = Vec::new();
         let mut push_overlay = |ov: usize| {
             let Some(a) = tree.node(ov).above.as_ref() else { return };
-            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in(&tree.nodes, key_index, ov, a, &exiting) {
+            if !a.backdrop && let Some(j) = crate::runtime::anchor::anchor_index_live_in_tree(tree, key_index, ov, a, &exiting) {
                 deps.push(j);
             }
-            if tree.node(ov).above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, ov, &exiting) {
+            if tree.node(ov).above_boundary.is_some() && let Some(b) = crate::runtime::anchor::boundary_index_live_tree(tree, key_index, ov, &exiting) {
                 deps.push(b);
             }
         };

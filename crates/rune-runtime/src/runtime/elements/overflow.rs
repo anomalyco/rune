@@ -14,7 +14,7 @@ use rune_layout::prelude::{CompactLength, Display, FlexDirection as TaffyFlexDir
 
 use crate::text::TextFlow;
 
-use super::super::{Node, RuntimeCore, is_elided_inline_child};
+use super::super::{Node, RuntimeCore, is_elided_inline_child_tree};
 
 /// Minimum horizontal overflow (in logical view points) reported by
 /// [`Runtime::overflow_warnings`](crate::Runtime::overflow_warnings).
@@ -237,7 +237,7 @@ impl RuntimeCore {
                 || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
-                || is_elided_inline_child(&self.tree.nodes, self.geom(), i);
+                || is_elided_inline_child_tree(&self.tree, self.geom(), i);
             if skip_self {
                 flags[i] = SKIP_SUBTREE;
                 continue;
@@ -380,7 +380,7 @@ impl RuntimeCore {
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_overlay_or_portal(n)
-                || is_elided_inline_child(&self.tree.nodes, self.geom(), i)
+                || is_elided_inline_child_tree(&self.tree, self.geom(), i)
             {
                 skipped[i] = true;
                 continue;

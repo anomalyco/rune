@@ -411,9 +411,9 @@ impl RuntimeCore {
         let found = |scope: Option<&str>, k: &str| {
             self.live_named(scope, k).is_some()
                 || if center {
-                    self.highlight_inline_target_in(&self.tree.nodes, scope, k)
+                    self.highlight_inline_target_in_tree(scope, k)
                 } else {
-                    self.highlight_target_in(&self.tree.nodes, scope, k)
+                    self.highlight_target_in_tree(scope, k)
                 }
                 .is_some_and(|(i, _)| !self.subtree_exiting(i))
         };
@@ -433,9 +433,9 @@ impl RuntimeCore {
                 })
                 .or_else(|| {
                     let (i, [_, y0, _, y1]) = if center {
-                        self.highlight_inline_target_in(&self.tree.nodes, scope, key)?
+                        self.highlight_inline_target_in_tree(scope, key)?
                     } else {
-                        self.highlight_target_in(&self.tree.nodes, scope, key)?
+                        self.highlight_target_in_tree(scope, key)?
                     };
                     (!self.subtree_exiting(i)).then_some((i, true, if center { (y0 + y1) * 0.5 } else { y0 }))
                 })

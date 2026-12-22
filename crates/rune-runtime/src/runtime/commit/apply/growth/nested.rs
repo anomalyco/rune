@@ -178,6 +178,154 @@ where
     )
 }
 
+#[allow(clippy::too_many_arguments)]
+fn combine_children_tree<V, E, D>(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    motion: &tracks::MotionState,
+    non_growth_virtual: V,
+    is_exiting: E,
+    stack_deficit: D,
+    parent_idx: usize,
+    limit: usize,
+) -> (f64, bool, bool)
+where
+    V: Fn(&Node) -> bool + Copy,
+    E: Fn(&Node) -> bool + Copy,
+    D: Fn(usize, &Stack) -> f64 + Copy,
+{
+    let vertical = node_stacks_vertically(geom.layout, tree.node(parent_idx));
+    let mut sum = 0.0f64;
+    let mut max_layout_h = 0.0f64;
+    let mut max_presented_h = 0.0f64;
+    let mut any_moving = false;
+    let mut any_growing = false;
+    let mut step = |k: usize, child: &Node| {
+        if k >= limit {
+            return;
+        }
+        let in_flow_live = child.in_flow() && !is_exiting(child);
+        let child_layout_h = if !vertical && in_flow_live {
+            let t = geom.target_of(child, geom.origin(k));
+            f64::from((t[3] - t[1]).max(0.0))
+        } else {
+            0.0
+        };
+        let (u, mv, gr) =
+            visit_tree(tree, geom, motion, non_growth_virtual, is_exiting, stack_deficit, k, limit);
+        if vertical {
+            sum += u;
+        } else if in_flow_live {
+            let child_presented_h = (child_layout_h - u).max(0.0);
+            max_layout_h = max_layout_h.max(child_layout_h);
+            max_presented_h = max_presented_h.max(child_presented_h);
+        }
+        any_moving |= mv;
+        any_growing |= gr;
+    };
+    if tree.topo_is_synced() {
+        for k in tree.children(parent_idx) {
+            step(k, tree.node(k));
+        }
+    } else {
+        for (k, child) in tree.walk_nodes() {
+            if k != parent_idx && child.parent() == Some(parent_idx) {
+                step(k, child);
+            }
+        }
+    }
+    let combined = if vertical { sum } else { max_layout_h - max_presented_h };
+    let combined = if combined.abs() <= 1e-6 { 0.0 } else { combined };
+    (combined, any_moving, any_growing)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn visit_tree<V, E, D>(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    motion: &tracks::MotionState,
+    non_growth_virtual: V,
+    is_exiting: E,
+    stack_deficit: D,
+    idx: usize,
+    limit: usize,
+) -> (f64, bool, bool)
+where
+    V: Fn(&Node) -> bool + Copy,
+    E: Fn(&Node) -> bool + Copy,
+    D: Fn(usize, &Stack) -> f64 + Copy,
+{
+    let node = tree.node(idx);
+    if !node.in_flow() || node.scroll.is_some() || non_growth_virtual(node) || is_exiting(node) {
+        return (0.0, false, false);
+    }
+    if node.growth.is_some()
+        && let Some(stack) = motion.stacks.get(&node.id)
+    {
+        let raw = stack_deficit(idx, stack);
+        let deficit = if raw.abs() <= 1e-6 { 0.0 } else { raw };
+        return (deficit, stack.moving, stack.growing);
+    }
+    combine_children_tree(tree, geom, motion, non_growth_virtual, is_exiting, stack_deficit, idx, limit)
+}
+
+/// `TreeState` counterpart of [`compute_nested_growth_deficit_with`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compute_nested_growth_deficit_with_tree<V, E, D>(
+    tree: &types::TreeState,
+    present_len: usize,
+    geom: types::NodeGeom<'_>,
+    motion: &tracks::MotionState,
+    non_growth_virtual: V,
+    is_exiting: E,
+    stack_deficit: D,
+    root_idx: usize,
+) -> (f64, bool, bool)
+where
+    V: Fn(&Node) -> bool + Copy,
+    E: Fn(&Node) -> bool + Copy,
+    D: Fn(usize, &Stack) -> f64 + Copy,
+{
+    let len = tree.live_len();
+    if motion.stacks.is_empty() || root_idx >= len {
+        return (0.0, false, false);
+    }
+    let live_end = present_len.min(len);
+    let limit = if root_idx < live_end { live_end } else { len };
+    visit_tree(tree, geom, motion, non_growth_virtual, is_exiting, stack_deficit, root_idx, limit)
+}
+
+/// `TreeState` counterpart of [`compute_nested_growth_deficit`].
+#[doc(hidden)] pub fn compute_nested_growth_deficit_tree(
+    tree: &types::TreeState,
+    present_len: usize,
+    geom: types::NodeGeom<'_>,
+    virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    motion: &tracks::MotionState,
+    is_exiting: impl Fn(NodeId) -> bool + Copy,
+    root_idx: usize,
+) -> (f64, bool, bool) {
+    compute_nested_growth_deficit_with_tree(
+        tree,
+        present_len,
+        geom,
+        motion,
+        |node| {
+            node.virtual_list()
+                && !virtuals
+                    .get(node.path.as_str())
+                    .is_some_and(crate::el::virtual_list::VirtualList::uses_growth_rows)
+        },
+        |node| is_exiting(node.id),
+        |idx, stack| {
+            let t = geom.target_of(tree.node(idx), geom.origin(idx));
+            let layout_h = f64::from((t[3] - t[1]).max(0.0));
+            layout_h - tracks::MotionState::stack_presented_h(stack, &stack.order, &motion.grows)
+        },
+        root_idx,
+    )
+}
+
 /// Marks direct in-flow children of forward-vertical non-growth, non-scroll, non-virtual containers
 /// whose preceding in-flow sibling subtrees carry a non-zero cumulative nested growth deficit
 /// (`cum_deficit.abs() > 1e-6`), matching `place_growth_rows`'s `cum_dy = -deficit` shift so

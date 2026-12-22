@@ -417,7 +417,7 @@ impl RuntimeCore {
         let lx = if half > 0.0 { (f64::from(bb.x0) / s - f64::from(half)).max(0.0) } else { f64::from(bb.x0) / s };
         let sd = scrolled_delta_f64_tree(&self.tree, &self.scroll.scrolls, &self.commit.virtuals, i);
         let [st_dx, st_dy] = if self.tree.has_sticky {
-            sticky::target_shift(&self.tree.nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i)
+            sticky::target_shift_tree(&self.tree, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i)
         } else {
             [0.0, 0.0]
         };

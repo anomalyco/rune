@@ -213,7 +213,7 @@ impl PaintState {
             let key_index = match key_index {
                 Some(ix) => Some(ix),
                 None if self.order_above.len() > crate::runtime::key_index::SCAN_READS => {
-                    built_index = crate::runtime::key_index::KeyIndex::of(&tree.nodes);
+                    built_index = crate::runtime::key_index::KeyIndex::of_tree(tree);
                     Some(&built_index)
                 }
                 None => None,
@@ -223,10 +223,10 @@ impl PaintState {
                 for &i_u32 in &self.order_above {
                     let i = i_u32 as usize;
                     let anchor_dep = tree.node(i).above.as_ref().and_then(|a| {
-                        crate::runtime::anchor::scope_index_live_in(&tree.nodes, key_index, i, a, exiting)
+                        crate::runtime::anchor::scope_index_live_in_tree(tree, key_index, i, a, exiting)
                     });
                     let boundary_dep = tree.node(i).above.as_ref().filter(|a| a.rect.is_some()).and_then(|_| {
-                        crate::runtime::anchor::boundary_index_live(&tree.nodes, key_index, i, exiting)
+                        crate::runtime::anchor::boundary_index_live_tree(tree, key_index, i, exiting)
                     });
                     let owner_dep = tree.node(i).portal_owner_path().and_then(|owner| {
                         tree.index_of_path(owner).filter(|&j| j != i && !exiting(j) && !tree.is_descendant(j, i))

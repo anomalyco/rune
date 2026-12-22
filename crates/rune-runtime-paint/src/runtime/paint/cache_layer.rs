@@ -382,7 +382,7 @@ impl PaintCacheLayerCoreExt for RuntimeCore {
             .selection()
             .is_some_and(|sel| sel.far.is_none() && sel.anchor == sel.focus)
             && self.caret_browsing_focused_host().is_some_and(|h| self.caret_browse_caret_visible(h))
-            && let Some((fi, byte, aff)) = self.caret_browse_focus_in(&self.tree.nodes)
+            && let Some((fi, byte, aff)) = self.caret_browse_focus_in_tree()
             && self.paint.cache_inside_scratch.get(fi).copied().unwrap_or(false)
         {
             let blink_armed = self.caret_blink_eligible() && self.host.system_caret_blink.is_some();

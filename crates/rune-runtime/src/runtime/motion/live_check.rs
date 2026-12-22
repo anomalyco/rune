@@ -87,17 +87,17 @@ impl RuntimeCore {
             let target = if a.rect.is_some() {
                 a.explicit_target().map(|_| None)
             } else {
-                anchor::anchor_index(&self.tree.nodes, i, a).map(Some)
+                anchor::anchor_index_tree(&self.tree, i, a).map(Some)
             };
             let Some(j) = target else {
                 set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, [0.0; 4], TargetMode::Exact);
                 continue;
             };
-            let b = anchor::boundary_index(&self.tree.nodes, i);
+            let b = anchor::boundary_index_tree(&self.tree, i);
             let ready = j.is_none_or(|j| j < i)
                 && b.is_none_or(|b| b < i)
-                && !anchor::layout::deferred::has_ancestor_in(&self.tree.nodes, &deferred_roots, i, None)
-                && !anchor::layout::deferred::has_deferred_dep(&self.tree.nodes, &deferred_roots, i, j, b);
+                && !anchor::layout::deferred::has_ancestor_in_tree(&self.tree, &deferred_roots, i, None)
+                && !anchor::layout::deferred::has_deferred_dep_tree(&self.tree, &deferred_roots, i, j, b);
             if ready {
                 let (placed, mode) = self.place_live_check_anchor(&rects, &modes, i, a, j, b, inset_win);
                 set_live_check_anchor_target(&self.tree, self.geom(), &mut rects, &mut modes, i, placed, mode);
@@ -111,7 +111,7 @@ impl RuntimeCore {
             next.clear();
             let mut progressed = false;
             for &(i, j, b) in &remaining {
-                if anchor::layout::deferred::has_deferred_dep(&self.tree.nodes, &deferred_roots, i, j, b) {
+                if anchor::layout::deferred::has_deferred_dep_tree(&self.tree, &deferred_roots, i, j, b) {
                     next.push((i, j, b));
                     continue;
                 }
@@ -168,7 +168,7 @@ impl RuntimeCore {
             && self.commit.reuse.above_fit_styles.iter().any(|&(idx, _)| idx == i);
         if a.fit && !fit_clamped {
             let (fit_target, k) = if let Some(j) = j {
-                let k = anchor::inherited_zoom(&self.tree.nodes, i, &|m: &Node| m.static_scale).max(anchor::MIN_ZOOM);
+                let k = anchor::inherited_zoom_tree(&self.tree, i, &|m: &Node| m.static_scale).max(anchor::MIN_ZOOM);
                 let zt = if k == 1.0 { target } else { self.live_check_zoomed_rect(rects, j, target, inset_win) };
                 (zt, k)
             } else {
@@ -203,7 +203,7 @@ impl RuntimeCore {
         if let Some(t) = self.live_check_recomputed_target(rects, j) {
             return t;
         }
-        sticky::anchored_target(&self.tree.nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport, win)
+        sticky::anchored_target_tree(&self.tree, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, j, self.viewport, win)
     }
 
     /// Scroll-current rect for `idx` when `idx` sits inside an already-placed `above` subtree with
@@ -240,7 +240,7 @@ impl RuntimeCore {
         let mut at = self.tree.parent_of(idx);
         while let Some(p) = at {
             let n = self.tree.node(p);
-            let scale = n.static_scale * anchor::inherited_zoom(&self.tree.nodes, p, &|m: &Node| m.static_scale);
+            let scale = n.static_scale * anchor::inherited_zoom_tree(&self.tree, p, &|m: &Node| m.static_scale);
             if (scale - 1.0).abs() > 1e-5 {
                 has_scale = true;
                 break;
@@ -266,7 +266,7 @@ impl RuntimeCore {
         let (mut k, mut from, mut to) = (1.0f32, [0.0f32; 2], [0.0f32; 2]);
         for &p in chain.iter().rev() {
             let n = self.tree.node(p);
-            let scale = n.static_scale * anchor::inherited_zoom(&self.tree.nodes, p, &|m: &Node| m.static_scale);
+            let scale = n.static_scale * anchor::inherited_zoom_tree(&self.tree, p, &|m: &Node| m.static_scale);
             if (scale - 1.0).abs() <= 1e-5 {
                 continue;
             }

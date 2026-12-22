@@ -75,34 +75,37 @@ impl EagerCullViewport {
     #[inline]
     pub(crate) fn list_end(&self) -> usize { self.cache.list_end }
 
-    /// Whether `self.cache.rows` still matches `nodes[..present_len]` rooted at `list_idx`.
     #[inline]
-    #[doc(hidden)] pub fn has_fresh_rows(&self, nodes: &[Node], present_len: usize, list_idx: usize) -> bool {
-        self.cache.indices_fresh
-            && self.cache.nodes_len == present_len
-            && self.cache.list_idx == list_idx
+    fn has_fresh_rows_node(&self, node: Option<&Node>, present_len: usize, list_idx: usize) -> bool {
+        self.cache.indices_fresh && self.cache.nodes_len == present_len && self.cache.list_idx == list_idx
             && self.cache.list_end <= present_len
-            && nodes
-                .get(list_idx)
-                .is_some_and(|n| n.id == self.list_id && n.parent() == self.cache.list_parent)
+            && node.is_some_and(|n| n.id == self.list_id && n.parent() == self.cache.list_parent)
     }
+
+    /// Whether `self.cache.rows` still matches `nodes[..present_len]` rooted at `list_idx`.
+    #[inline] #[doc(hidden)] pub fn has_fresh_rows(&self, nodes: &[Node], present_len: usize, list_idx: usize) -> bool { self.has_fresh_rows_node(nodes.get(list_idx), present_len, list_idx) }
+
+    /// `TreeState` counterpart of [`Self::has_fresh_rows`].
+    #[inline] #[doc(hidden)] pub fn has_fresh_rows_tree(&self, tree: &types::TreeState, present_len: usize, list_idx: usize) -> bool { self.has_fresh_rows_node(tree.get_node(list_idx), present_len, list_idx) }
 
     /// Returns the contiguous unpinned offscreen deferred node range `(start, end)` starting at
     /// `node_idx` (which must be the root of an unpinned offscreen row), or `None` if `node_idx`
     /// is active, pinned, stale after a splice, or outside this viewport's rows.
+    #[inline] #[doc(hidden)] pub fn unpinned_offscreen_run_at(&self, nodes: &[Node], node_idx: usize) -> Option<(usize, usize)> {
+        (self.has_deferred && self.has_fresh_rows(nodes, nodes.len(), self.cache.list_idx))
+            .then(|| self.unpinned_offscreen_run_checked(nodes.get(node_idx), node_idx))?
+    }
+
+    /// `TreeState` counterpart of [`Self::unpinned_offscreen_run_at`].
+    #[inline] #[doc(hidden)] pub fn unpinned_offscreen_run_at_tree(&self, tree: &types::TreeState, node_idx: usize) -> Option<(usize, usize)> {
+        (self.has_deferred && self.has_fresh_rows_tree(tree, tree.live_len(), self.cache.list_idx))
+            .then(|| self.unpinned_offscreen_run_checked(tree.get_node(node_idx), node_idx))?
+    }
+
     #[inline]
-    #[doc(hidden)] pub fn unpinned_offscreen_run_at(
-        &self,
-        nodes: &[Node],
-        node_idx: usize,
-    ) -> Option<(usize, usize)> {
-        if !self.has_deferred
-            || !self.has_fresh_rows(nodes, nodes.len(), self.cache.list_idx)
-            || node_idx < self.cache.list_idx + 1
-            || node_idx >= self.cache.list_end
-            || !nodes
-                .get(node_idx)
-                .is_some_and(|n| n.parent() == Some(self.cache.list_idx))
+    fn unpinned_offscreen_run_checked(&self, node: Option<&Node>, node_idx: usize) -> Option<(usize, usize)> {
+        if node_idx < self.cache.list_idx + 1 || node_idx >= self.cache.list_end
+            || !node.is_some_and(|n| n.parent() == Some(self.cache.list_idx))
         {
             return None;
         }

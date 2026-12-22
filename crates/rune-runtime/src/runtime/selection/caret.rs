@@ -459,24 +459,17 @@ impl TextInputState {
 impl RuntimeCore {
     #[inline]
     pub(crate) fn normalize_slice_nodes<'a>(&self, nodes: &'a [Node]) -> Option<&'a [Node]> {
-        (!std::ptr::eq(nodes, self.tree.nodes.as_slice())).then_some(nodes)
+        (nodes.as_ptr().addr() != self.tree.storage_ptr() || nodes.len() != self.tree.live_len()).then_some(nodes)
     }
 
-    // TODO(EG2-PR7D-5a): forward directly once `sticky::anchored_target`, `RuntimeCore::placed`,
-    // and `RuntimeCore::key_index_for` expose `TreeState` variants.
     #[inline]
     pub(crate) fn anchored_target_tree(&self, i: usize, win: [f32; 4]) -> [f32; 4] {
-        sticky::anchored_target(&self.tree.nodes, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win)
-    }
-
-    #[inline]
-    pub(crate) fn placed_tree(&self, i: usize, scrolled: bool) -> [f32; 4] {
-        self.placed(&self.tree.nodes, i, scrolled)
+        sticky::anchored_target_tree(&self.tree, self.geom(), &self.scroll.scrolls, &self.commit.virtuals, i, self.viewport, win)
     }
 
     #[inline]
     pub(crate) fn key_index_tree(&self) -> Option<&crate::runtime::key_index::KeyIndex> {
-        self.key_index_for(&self.tree.nodes)
+        self.key_index()
     }
 
     #[inline]

@@ -9,8 +9,8 @@ mod cold;
 #[doc(hidden)] pub mod flying;
 #[doc(hidden)] pub mod growth;
 #[doc(hidden)] pub use growth::nested::{
-    compute_nested_growth_deficit, mark_growth_shifted_siblings, node_stacks_forward_vertically,
-    node_stacks_vertically,
+    compute_nested_growth_deficit, compute_nested_growth_deficit_tree, mark_growth_shifted_siblings,
+    node_stacks_forward_vertically, node_stacks_vertically,
 };
 #[doc(hidden)] pub use growth::{resolve_margin_len, resolve_stack_margins};
 #[doc(hidden)] pub mod keep_epoch;
