@@ -14,8 +14,9 @@
 //!   insert-and-copy, and distance block-type/block-length switching, 704-entry insert-and-copy
 //!   table, `NPOSTFIX`/`NDIRECT` distance parameterization, and 16 distance short codes backed by
 //!   the `[16, 15, 11, 4]` distance ring buffer.
-//! - **Static dictionary:** Exact 122,784-byte RFC 7932 Appendix A static dictionary (embedded via
-//!   `include_bytes!("dict.bin")`) and all 121 Appendix B word transforms (`Identity`,
+//! - **Static dictionary:** Exact 122,784-byte RFC 7932 Appendix A static dictionary (embedded
+//!   compressed via `include_bytes!("dict_nodict.br")` without static-dictionary references and
+//!   inflated lazily on first dictionary lookup) and all 121 Appendix B word transforms (`Identity`,
 //!   `FermentFirst`/`UppercaseFirst`, `FermentAll`/`UppercaseAll`, `OmitFirst1..=9`,
 //!   `OmitLast1..=9`, and prefix/suffix affixes).
 //! - **Bounded allocation:** [`decompress_limit`] and [`decompress_into`] enforce an explicit

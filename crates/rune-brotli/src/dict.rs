@@ -1,6 +1,7 @@
 //! RFC 7932 Appendix A static dictionary (122,784 bytes) and Appendix B transforms (121 entries).
 //!
-//! The embedded `dict.bin` payload and transform table follow RFC 7932 Appendices A and B,
+//! The embedded `dict_nodict.br` payload (53,239 bytes, pure RFC 7932 Brotli with zero
+//! static-dictionary references) and transform table follow RFC 7932 Appendices A and B,
 //! originally published in Google's Brotli reference implementation (MIT license; see
 //! `../LICENSE-MIT`) and extracted verbatim from `brotli-decompressor` 5.0.3 (dual-licensed
 //! BSD-3-Clause / MIT; its bundled BSD-3-Clause notice is preserved verbatim in
@@ -15,7 +16,11 @@
 //! - `11`: `FermentAll` (`UppercaseAll`)
 //! - `12..=20`: `OmitFirst1..=OmitFirst9` (`19` is reserved/unused in Appendix B)
 
-use crate::error::BrotliError;
+use alloc::boxed::Box;
+#[cfg(feature = "std")]
+use std::sync::OnceLock;
+
+use crate::error::{BrotliError, try_vec_with_capacity};
 
 pub(crate) const MIN_WORD_LEN: usize = 4;
 pub(crate) const MAX_WORD_LEN: usize = 24;
@@ -28,9 +33,104 @@ const KIND_FERMENT_FIRST: u8 = 10;
 const KIND_FERMENT_ALL: u8 = 11;
 const KIND_OMIT_FIRST_1: u8 = 12;
 
-/// Exact RFC 7932 Appendix A static dictionary
-/// (SHA-256 `20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70`).
-static DICTIONARY: &[u8; 122_784] = include_bytes!("dict.bin");
+const DICTIONARY_LEN: usize = 122_784;
+const COMPRESSED_DICTIONARY_LEN: usize = 53_239;
+
+/// Exact RFC 7932 Appendix A static dictionary (122,784 bytes), stored as a standard RFC 7932
+/// Brotli stream (`WBITS = 17`, single meta-block, uniform literal contexts) containing zero
+/// static-dictionary back-references so inflation cannot recurse into [`decode_word`].
+///
+/// Inflated SHA-256: `20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70`.
+static COMPRESSED_DICTIONARY: &[u8; COMPRESSED_DICTIONARY_LEN] = include_bytes!("dict_nodict.br");
+
+#[cfg(feature = "std")]
+static DICTIONARY: OnceLock<Box<[u8; DICTIONARY_LEN]>> = OnceLock::new();
+
+/// Lazy cache for the inflated RFC 7932 static dictionary.
+///
+/// With `feature = "std"`, this is zero-sized and backed by a process-wide [`OnceLock`].
+/// Under `no_std`, it holds an `Option` scoped to one [`crate::decompress_into`] call so streams
+/// without static-dictionary references allocate nothing, while streams that use it inflate at
+/// most once per call and release the buffer on return without locks or static `.bss` growth.
+#[cfg(feature = "std")]
+pub(crate) struct DictCache;
+
+#[cfg(feature = "std")]
+impl DictCache {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self
+    }
+
+    #[inline]
+    fn get(&mut self) -> Result<&'static [u8; DICTIONARY_LEN], BrotliError> {
+        dictionary()
+    }
+}
+
+#[cfg(not(feature = "std"))]
+pub(crate) struct DictCache {
+    inflated: Option<Box<[u8; DICTIONARY_LEN]>>,
+}
+
+#[cfg(not(feature = "std"))]
+impl DictCache {
+    #[inline]
+    pub(crate) fn new() -> Self {
+        Self { inflated: None }
+    }
+
+    #[inline]
+    fn get(&mut self) -> Result<&[u8; DICTIONARY_LEN], BrotliError> {
+        if self.inflated.is_none() {
+            self.inflated = Some(inflate_dictionary()?);
+        }
+        self.inflated.as_deref().ok_or(BrotliError::OutOfMemory)
+    }
+}
+
+#[cfg(feature = "std")]
+#[inline]
+fn dictionary() -> Result<&'static [u8; DICTIONARY_LEN], BrotliError> {
+    match DICTIONARY.get() {
+        Some(dict) => Ok(dict),
+        None => init_dictionary(),
+    }
+}
+
+#[cfg(feature = "std")]
+#[cold]
+#[inline(never)]
+fn init_dictionary() -> Result<&'static [u8; DICTIONARY_LEN], BrotliError> {
+    let inflated = inflate_dictionary()?;
+    if let Err(duplicate) = DICTIONARY.set(inflated) {
+        drop(duplicate);
+    }
+    match DICTIONARY.get() {
+        Some(dict) => Ok(dict),
+        None => Err(BrotliError::OutOfMemory),
+    }
+}
+
+/// Inflates [`COMPRESSED_DICTIONARY`] with static-dictionary lookups disabled so a malformed
+/// payload returns [`BrotliError::InvalidDistance`] instead of recursing.
+#[cold]
+#[inline(never)]
+fn inflate_dictionary() -> Result<Box<[u8; DICTIONARY_LEN]>, BrotliError> {
+    let mut out = try_vec_with_capacity(DICTIONARY_LEN)?;
+    let consumed = crate::decode::decompress_into_no_dict(
+        COMPRESSED_DICTIONARY,
+        &mut out,
+        DICTIONARY_LEN,
+    )?;
+    debug_assert_eq!(consumed, COMPRESSED_DICTIONARY.len());
+    debug_assert_eq!(out.len(), DICTIONARY_LEN);
+    if consumed != COMPRESSED_DICTIONARY.len() {
+        return Err(BrotliError::InvalidPadding);
+    }
+    let boxed: Result<Box<[u8; DICTIONARY_LEN]>, _> = out.into_boxed_slice().try_into();
+    boxed.map_err(|_| BrotliError::InvalidBlockLength)
+}
 
 static OFFSETS_BY_LEN: [usize; 25] = [
     0, 0, 0, 0, 0, 4_096, 9_216, 21_504, 35_840, 44_032, 53_248, 63_488, 74_752, 87_040, 93_696,
@@ -87,6 +187,7 @@ pub(crate) fn decode_word(
     word_len: usize,
     word_id: usize,
     dst: &mut [u8; MAX_TRANSFORMED_WORD_LEN],
+    cache: &mut DictCache,
 ) -> Result<usize, BrotliError> {
     let shift = usize::from(SIZE_BITS_BY_LEN[word_len]);
     let word_idx = word_id & ((1usize << shift) - 1);
@@ -95,7 +196,8 @@ pub(crate) fn decode_word(
         return Err(BrotliError::InvalidTransform);
     }
     let start = OFFSETS_BY_LEN[word_len] + word_idx * word_len;
-    let word = &DICTIONARY[start..start + word_len];
+    let dict = cache.get()?;
+    let word = &dict[start..start + word_len];
     if transform_id == 0 {
         dst[..word_len].copy_from_slice(word);
         return Ok(word_len);
@@ -166,3 +268,7 @@ fn apply_transform(
 
     copy_cstr(dst, idx, suffix_off)
 }
+
+#[cfg(test)]
+#[path = "dict_tests.rs"]
+mod dict_tests;

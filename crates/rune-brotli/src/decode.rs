@@ -6,7 +6,7 @@ use crate::bit::BitReader;
 use crate::context::{
     DISTANCE_CONTEXT_BITS, LITERAL_CONTEXT_BITS, context_lookup, decode_context_map,
 };
-use crate::dict::{MAX_TRANSFORMED_WORD_LEN, MAX_WORD_LEN, MIN_WORD_LEN, decode_word};
+use crate::dict::{DictCache, MAX_TRANSFORMED_WORD_LEN, MAX_WORD_LEN, MIN_WORD_LEN, decode_word};
 use crate::error::{BrotliError, try_vec_with_capacity};
 use crate::huffman::{HuffmanTable, HuffmanTreeGroup};
 use crate::tables::{
@@ -49,6 +49,29 @@ pub fn decompress_into(
     out: &mut Vec<u8>,
     max_output_bytes: usize,
 ) -> Result<usize, BrotliError> {
+    let mut dict = DictCache::new();
+    decompress_into_inner(input, out, max_output_bytes, Some(&mut dict))
+}
+
+/// Appends the decompressed bytes of an RFC 7932 Brotli stream into `out` while rejecting any
+/// static-dictionary reference with [`BrotliError::InvalidDistance`].
+///
+/// Used to inflate the embedded static dictionary itself so a payload containing a dictionary
+/// reference fails immediately instead of recursing into dictionary initialization.
+pub(crate) fn decompress_into_no_dict(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+) -> Result<usize, BrotliError> {
+    decompress_into_inner(input, out, max_output_bytes, None)
+}
+
+fn decompress_into_inner(
+    input: &[u8],
+    out: &mut Vec<u8>,
+    max_output_bytes: usize,
+    mut dict: Option<&mut DictCache>,
+) -> Result<usize, BrotliError> {
     if out.len() > max_output_bytes {
         return Err(BrotliError::OutputLimitExceeded {
             needed: Some(out.len()),
@@ -89,6 +112,7 @@ pub fn decompress_into(
                     len,
                     target_len,
                     &mut dist_ring,
+                    dict.as_deref_mut(),
                 )?;
             }
         }
@@ -391,6 +415,7 @@ fn decode_compressed_metablock(
     mlen: usize,
     target_len: usize,
     dist_ring: &mut DistRing,
+    mut dict: Option<&mut DictCache>,
 ) -> Result<(), BrotliError> {
     let mut lit_block = BlockStream::read(bits)?;
     let mut cmd_block = BlockStream::read(bits)?;
@@ -536,8 +561,11 @@ fn decode_compressed_metablock(
             if dist > MAX_ALLOWED_DISTANCE || !(MIN_WORD_LEN..=MAX_WORD_LEN).contains(&copy_len) {
                 return Err(BrotliError::InvalidDistance);
             }
+            let Some(dict_cache) = dict.as_deref_mut() else {
+                return Err(BrotliError::InvalidDistance);
+            };
             let word_id = (dist - (max_dist as u64) - 1) as usize;
-            let word_len = decode_word(copy_len, word_id, &mut word_buf)?;
+            let word_len = decode_word(copy_len, word_id, &mut word_buf, dict_cache)?;
             if word_len == 0 && insert_len == 0 && bits.bit_pos() == bit_start {
                 return Err(BrotliError::InvalidBlockLength);
             }
