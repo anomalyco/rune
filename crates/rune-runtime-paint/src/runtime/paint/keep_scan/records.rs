@@ -82,6 +82,7 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
     lifted_anchors: &[u32],
 ) {
     let hi = k.hi.max(owner + 1);
+    let recs_len = k.recs.len();
     let has_lifted = k.has_lifted;
     let has_direct_fills = !k.direct_fill_slots.is_empty();
     let is_lifted = |j: usize| {
@@ -113,19 +114,22 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
             visit(j);
         }
     } else {
-        for j in owner + 1..hi.min(tree.slot_cap()) {
-            if !tree.is_alive(j) { continue; }
-            if has_lifted {
-                let mut u = j;
-                let mut lifted = false;
-                while u != owner {
-                    if is_lifted(u) { lifted = true; break; }
-                    let Some(p) = tree.parent_of(u) else { break };
-                    u = p;
-                }
-                if lifted { continue; }
+        let cap = tree.slot_cap();
+        let max_steps = cap.max(1);
+        for j in 0..hi.min(recs_len).min(cap) {
+            if j == owner || !tree.is_alive(j) { continue; }
+            let mut cur = j;
+            let mut steps = 0usize;
+            let mut is_desc = false;
+            while steps < max_steps {
+                if is_lifted(cur) { break; }
+                let Some(p) = tree.parent_of(cur) else { break };
+                if p >= cap || !tree.is_alive(p) { break; }
+                if p == owner { is_desc = true; break; }
+                cur = p;
+                steps += 1;
             }
-            visit(j);
+            if is_desc { visit(j); }
         }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);

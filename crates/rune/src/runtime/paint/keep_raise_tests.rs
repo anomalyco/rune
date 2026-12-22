@@ -802,3 +802,83 @@ fn sparse_slot_churn_with_raised_overlay_and_folded_layer_matches_fresh() {
     assert!(saw_sparse, "expected at least one sparse live_len < slot_cap frame");
     assert!(saw_tree_order, "expected layer_paint_order to engage for raised/anchored nodes");
 }
+
+#[test]
+fn stale_oob_layer_paint_order_recovers_in_keep_begin_without_panicking() {
+    let dt = 1.0 / 60.0;
+
+    // Case A: stale out-of-bounds slots with active raised/anchored nodes rebuild to a valid non-empty order.
+    let lifted_view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .gap(4.0)
+            .child(
+                el().key("pop")
+                    .size(60.0, 20.0)
+                    .fill(rgb(0.2, 0.5, 0.9))
+                    .anchored("btn", Side::Bottom, Align::Start, 2.0),
+            )
+            .child(
+                col().key("wrap").size(100.0, 24.0).opacity(0.6).child(
+                    el().key("leaf").size(80.0, 16.0).fill(rgb(0.7, 0.3, 0.2)),
+                ).child(
+                    el().key("ov").absolute(10.0, 10.0).size(40.0, 20.0).fill(rgb(0.1, 0.7, 0.3)).raise(),
+                ),
+            )
+            .child(el().key("btn").size(60.0, 20.0).fill(rgb(0.3, 0.3, 0.35)))
+    };
+    let mut rt = Runtime::new((), lifted_view, (200.0, 200.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new((), lifted_view, (200.0, 200.0), Env::new(true, 1.0));
+    for r in [&mut rt, &mut fresh] { r.frame(0.0); r.frame(dt); }
+    let live = rt.core().tree.live_len();
+    assert!(rt.core().tree.slot_cap() < 268 && rt.core().paint.needs_tree_order());
+    let before = rt.core().paint.keep.or_init().keep_begin_count;
+    rt.core_mut().paint.layer_paint_order = vec![268; live];
+    rt.core_mut().paint.keep.or_insert().invalidate();
+    rt.core_mut().clear_idle_stamp_for_test();
+    rt.frame(dt);
+    fresh.core_mut().paint.keep.or_insert().off_once = true;
+    fresh.core_mut().clear_idle_stamp_for_test();
+    fresh.frame(dt);
+    assert!(rt.core().paint.keep.or_init().keep_begin_count > before);
+    assert!(rt.core().paint.needs_tree_order());
+    assert!(rt.core().paint.layer_paint_order.iter().all(|&s| (s as usize) < rt.core().tree.slot_cap()));
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&rt.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh.core().instances),
+    );
+    assert_eq!(rt.core().hit.hits, fresh.core().hit.hits);
+
+    // Case B: stale out-of-bounds slots on a plain tree rebuild to an empty order (tree_order flips true -> false)
+    // and still paint all nodes rather than producing a blank frame.
+    let plain_view = |_: &(), _: &mut Cx<()>| {
+        col()
+            .key("root")
+            .w_full()
+            .h_full()
+            .child(el().key("a").size(80.0, 24.0).fill(rgb(0.4, 0.2, 0.6)))
+            .child(el().key("b").size(80.0, 24.0).fill(rgb(0.2, 0.6, 0.4)))
+    };
+    let mut rt_p = Runtime::new((), plain_view, (200.0, 200.0), Env::new(true, 1.0));
+    let mut fresh_p = Runtime::new((), plain_view, (200.0, 200.0), Env::new(true, 1.0));
+    for r in [&mut rt_p, &mut fresh_p] { r.frame(0.0); r.frame(dt); }
+    assert!(!rt_p.core().paint.needs_tree_order());
+    let live_p = rt_p.core().tree.live_len();
+    let before_p = rt_p.core().paint.keep.or_init().keep_begin_count;
+    rt_p.core_mut().paint.layer_paint_order = vec![268; live_p];
+    rt_p.core_mut().clear_idle_stamp_for_test();
+    rt_p.frame(dt);
+    fresh_p.core_mut().paint.keep.or_insert().off_once = true;
+    fresh_p.core_mut().clear_idle_stamp_for_test();
+    fresh_p.frame(dt);
+    assert!(rt_p.core().paint.keep.or_init().keep_begin_count > before_p);
+    assert!(!rt_p.core().paint.needs_tree_order());
+    assert!(rt_p.core().paint.fast.get().is_some_and(|f| !f.last_build_tree_order));
+    assert!(!rt_p.core().instances.is_empty(), "cleared stale order must fall back to tree walk");
+    assert_eq!(
+        bytemuck::cast_slice::<Instance, u8>(&rt_p.core().instances),
+        bytemuck::cast_slice::<Instance, u8>(&fresh_p.core().instances),
+    );
+}
