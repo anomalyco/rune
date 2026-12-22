@@ -263,11 +263,12 @@ impl<'window> WebGpuSurface<'window> {
             && config.height > 0
             && active.matches_non_size(device_key, config)
         {
-            if active.config.width != config.width || active.config.height != config.height {
-                self.canvas.set_size(config.width, config.height);
-                active.config.width = config.width;
-                active.config.height = config.height;
-            }
+            // Always reconcile against live canvas dimensions (skipping unchanged axes inside
+            // `set_size`) so external JS backing-store mutations are restored without calling
+            // `GPUCanvasContext.configure`.
+            self.canvas.set_size(config.width, config.height);
+            active.config.width = config.width;
+            active.config.height = config.height;
             self.active_config.set(Some(active));
             return;
         }

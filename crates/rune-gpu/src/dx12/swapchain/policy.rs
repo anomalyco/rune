@@ -146,10 +146,14 @@ pub(super) fn classify_present_error(hr: HResult) -> Option<SurfaceError> {
 pub(super) struct PresentSyncState {
     completed_seq: u64,
     pending_error: Option<SurfaceError>,
-    /// Latched on any non-timeout present error or invalid backbuffer index and cleared only by
-    /// `clear_error` (full reconfigure or `unconfigure`), so consuming `pending_error` in
+    /// Latched on any non-timeout present/wait error or invalid backbuffer index and cleared only
+    /// by `clear_error` (full reconfigure or `unconfigure`), so consuming `pending_error` in
     /// `get_current_texture` never allows a recovery `configure` to skip recreation.
     needs_reconfigure: bool,
+    /// Latched on a non-timeout `wait_for_frame_latency` failure (`SurfaceError::Lost`) so the
+    /// next `configure` replaces the swapchain via `CreateFresh` instead of preserving the broken
+    /// `FRAME_LATENCY_WAITABLE_OBJECT` across `ResizeBuffers`.
+    force_recreate: bool,
 }
 
 impl PresentSyncState {
@@ -190,15 +194,32 @@ impl PresentSyncState {
         self.needs_reconfigure = true;
     }
 
+    /// Latches both `needs_reconfigure` and `force_recreate` on a non-timeout frame-latency wait
+    /// failure so recovery builds a fresh swapchain and waitable handle instead of calling
+    /// `ResizeBuffers` on the broken handle.
+    #[inline]
+    pub(super) fn note_wait_failure(&mut self, err: &SurfaceError) {
+        if !matches!(err, SurfaceError::Timeout) {
+            self.needs_reconfigure = true;
+            self.force_recreate = true;
+        }
+    }
+
     #[inline]
     pub(super) const fn needs_reconfigure(&self) -> bool {
-        self.needs_reconfigure || self.pending_error.is_some()
+        self.needs_reconfigure || self.force_recreate || self.pending_error.is_some()
+    }
+
+    #[inline]
+    pub(super) const fn force_recreate(&self) -> bool {
+        self.force_recreate
     }
 
     #[inline]
     pub(super) fn clear_error(&mut self) {
         self.pending_error = None;
         self.needs_reconfigure = false;
+        self.force_recreate = false;
     }
 }
 
@@ -983,5 +1004,35 @@ mod tests {
         assert_send_sync::<super::super::Dx12SurfaceTexture>();
         assert_send_sync::<crate::dx12::exports::SurfaceTexture>();
         assert_send_sync::<crate::dx12::exports::Queue>();
+    }
+
+    #[test]
+    fn present_sync_latches_reconfigure_and_waitable_force_recreate() {
+        use super::PresentSync;
+
+        let sync = PresentSync::default();
+        let mut g = sync.lock();
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
+
+        g.note_wait_failure(&SurfaceError::Timeout);
+        g.record_error(&SurfaceError::Timeout);
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
+
+        g.record_error(&SurfaceError::Outdated);
+        assert_eq!(g.take_error(), Some(SurfaceError::Outdated));
+        assert!(g.needs_reconfigure() && !g.force_recreate());
+        g.clear_error();
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
+
+        g.mark_needs_reconfigure();
+        assert!(g.needs_reconfigure() && !g.force_recreate());
+        g.clear_error();
+
+        g.note_wait_failure(&SurfaceError::Lost);
+        assert!(g.needs_reconfigure() && g.force_recreate());
+        assert_eq!(g.take_error(), None);
+        assert!(g.needs_reconfigure() && g.force_recreate());
+        g.clear_error();
+        assert!(!g.needs_reconfigure() && !g.force_recreate());
     }
 }

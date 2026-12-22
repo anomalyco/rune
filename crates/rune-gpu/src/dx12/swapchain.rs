@@ -371,6 +371,7 @@ impl Dx12Surface {
                 Ok(()) => sc.permit.on_wait_succeeded(sc.generation == generation)?,
                 Err(err) => {
                     sc.permit.on_wait_failed();
+                    present_guard.note_wait_failure(&err);
                     return Err(err);
                 }
             }

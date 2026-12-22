@@ -189,6 +189,7 @@ impl Dx12Surface {
                 ));
             }
         }
+        let force_recreate = present_guard.force_recreate();
         present_guard.clear_error();
         self.present_sync.clear_count_untracked();
         guard.dirty_rects.clear();
@@ -203,10 +204,12 @@ impl Dx12Surface {
         if (!is_composition || !same_device) && guard.dcomp.is_bound() {
             let _ = guard.dcomp.step(DCompEvent::Reset);
         }
-        // Never `ResizeExisting` across different devices; drop the old swapchain before `CreateFresh`.
+        // Never `ResizeExisting` across different devices or after a waitable-handle failure;
+        // drop the old swapchain before `CreateFresh`.
         let replace_existing = matches!(
             &guard.state,
-            SwapchainState::Configured(sc) if !same_device || !sc.resize_key().can_resize_to(resize_key)
+            SwapchainState::Configured(sc)
+                if force_recreate || !same_device || !sc.resize_key().can_resize_to(resize_key)
         );
         if replace_existing {
             if let SwapchainState::Configured(old) =
