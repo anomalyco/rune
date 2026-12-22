@@ -876,6 +876,7 @@ mod tests {
 
     #[test]
     fn load_installed_skips_deferred_lazy_pua_family_without_poisoning_or_skipping_others() {
+        let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
         if !crate::fonts::system_fonts::system_fonts_enabled() {
             return;
         }
@@ -935,6 +936,7 @@ mod tests {
 
     #[test]
     fn load_installed_falls_back_when_deferred_lazy_pua_fails_to_materialize() {
+        let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
         if !crate::fonts::system_fonts::system_fonts_enabled() {
             return;
         }

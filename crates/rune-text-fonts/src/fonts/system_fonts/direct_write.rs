@@ -6,6 +6,7 @@
 
 #![allow(unsafe_code)]
 
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -36,6 +37,32 @@ pub struct DirectWrite {
 
 thread_local! {
     pub static DW: Option<DirectWrite> = make();
+    // `None` = uninitialized or rested, `Some(None)` = unavailable, `Some(Some(dw))` = live.
+    static DW_SLOT: RefCell<Option<Option<DirectWrite>>> = const { RefCell::new(None) };
+}
+
+fn with_dw<R>(f: impl FnOnce(Option<&DirectWrite>) -> R) -> R {
+    DW_SLOT.with(|cell| {
+        if cell.borrow().is_none() {
+            let built = make();
+            *cell.borrow_mut() = Some(built);
+        }
+        let slot = cell.borrow();
+        f(slot.as_ref().and_then(Option::as_ref))
+    })
+}
+
+/// Releases this thread's cached DirectWrite collections and fallback table outside the borrow;
+/// the next lookup lazily recreates them.
+pub fn rest() {
+    let Ok(dropped) = DW_SLOT.try_with(|cell| {
+        cell.try_borrow_mut().ok().and_then(|mut slot| {
+            if matches!(*slot, Some(Some(_))) { slot.take().flatten() } else { None }
+        })
+    }) else {
+        return;
+    };
+    drop(dropped);
 }
 
 fn make() -> Option<DirectWrite> {
@@ -197,7 +224,7 @@ unsafe fn find_family(dw: &DirectWrite, name: &[u16]) -> Option<ComPtr<IDWriteFo
 /// The files of the installed families `names` (any of their names, case aside), in order, each
 /// file once. Nothing is opened: the paths come from the font cache.
 pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
-    DW.with(|dw| {
+    with_dw(|dw| {
         let Some(dw) = dw else { return Vec::new() };
         let mut out: Vec<PathBuf> = Vec::new();
         for name in names {
@@ -220,8 +247,8 @@ pub fn family_files(names: &[&str]) -> Vec<PathBuf> {
 }
 
 pub fn default_face_path_and_index(name: &str) -> Option<(PathBuf, u32)> {
-    DW.with(|dw| {
-        let dw = dw.as_ref()?;
+    with_dw(|dw| {
+        let dw = dw?;
         let query = to_wide(name);
         // SAFETY: `dw`'s collections are live thread-local `IDWriteFontCollection1`s; all calls
         // read immutable system font metadata without retaining raw pointers beyond the call.
@@ -294,7 +321,7 @@ unsafe fn pick_default_font(family: &ComPtr<IDWriteFontFamily1>) -> Option<ComPt
 /// Every installed font family in DirectWrite's system font collection, read from Windows' font
 /// cache without listing the Fonts folder or opening font files.
 pub fn installed_families() -> Vec<super::installed::RawFamily> {
-    DW.with(|dw| {
+    with_dw(|dw| {
         let Some(dw) = dw else { return Vec::new() };
         let collection = dw.typographic.as_ref().unwrap_or(&dw.wss);
         let mut out = Vec::new();
@@ -429,7 +456,7 @@ pub fn fallback_family_files(chars: &[char], locale: Option<&str>) -> Vec<PathBu
 }
 
 fn mapped_files(chars: &[char], locale: Option<&str>, whole_family: bool) -> Vec<PathBuf> {
-    DW.with(|dw| {
+    with_dw(|dw| {
         let Some(dw) = dw else { return Vec::new() };
         // Encode straight to UTF-16 without an intermediate `String`.
         let mut text: Vec<u16> = Vec::with_capacity(chars.len());
@@ -758,3 +785,7 @@ impl SourceCom {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "direct_write_tests.rs"]
+mod tests;

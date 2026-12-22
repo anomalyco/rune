@@ -374,6 +374,7 @@ fn collection_coverage_bundled_fonts_non_default_weight_and_partial_cmap() {
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn collection_path_coverage_reuses_shared_blob_cache_and_selects_ttc_regular() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let inter_path = bundled_font_path("Inter-Regular.ttf");
     let face = FamilyFace::from_path(inter_path.clone(), 0);
     assert_eq!(face.count_mapped(&ascii_letters()), Some(52));
@@ -473,6 +474,7 @@ fn default_face_cache_enforces_entry_and_byte_bounds_and_skips_memory_blobs() {
 
 #[test]
 fn public_family_coverage_and_maps_handle_missing_blank_and_installed_families() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     assert_eq!(family_coverage("", &['a']), None);
     assert_eq!(family_coverage("   ", &[]), None);
     assert_eq!(family_coverage("Nonexistent Font Family 4538", &['a', 'b']), None);

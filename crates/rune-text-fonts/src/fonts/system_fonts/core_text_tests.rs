@@ -68,6 +68,7 @@ fn a_hidden_name_that_is_not_the_system_fonts_has_no_files() {
 /// `public_family` so `SFNS.ttf`'s descriptors are never read and discarded.
 #[test]
 fn system_font_chars_skip_public_family_scan() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let cyrillic: Vec<char> = "абвгдежзийклмноп".chars().collect();
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -83,6 +84,7 @@ fn system_font_chars_skip_public_family_scan() {
 /// `.Hiragino Kaku Gothic Interface`) resolve its public family at most once per call.
 #[test]
 fn hidden_fallback_family_deduplicates_public_family_scan() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let japanese: Vec<char> = "あいうえおかきくけこ".chars().collect();
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -145,6 +147,7 @@ fn public_family_cache_bounds_entries_and_bytes() {
 /// scanning its descriptors.
 #[test]
 fn uncovered_chars_skip_last_resort() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let uncovered = ['\u{0378}', '\u{FDD0}'];
     let mut scans = 0usize;
     let mut chinese = Chinese::default();
@@ -160,6 +163,7 @@ fn uncovered_chars_skip_last_resort() {
 /// uncovered code point, without pulling LastResort along.
 #[test]
 fn symbol_resolves_without_last_resort_beside_uncovered_char() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let symbol = fresh_fallback(&['⏵'], None);
     assert!(!symbol.is_empty(), "symbol fallback should find a system font for ⏵");
     let mixed = fresh_fallback(&['\u{0378}', '\u{FDD0}', '⏵'], None);
@@ -190,6 +194,7 @@ fn system_chinese_pingfang_is_unsupported(locale: &str) -> Option<bool> {
 /// (`glyf`/`CFF `/`CFF2`/`hvgl`), it is loaded directly.
 #[test]
 fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
         let single = fresh_fallback(&['\u{4E2D}'], Some("zh-Hans"));
         assert!(single.iter().any(|p| is_pingfang("", Some(p))), "expected PingFang: {single:?}");
@@ -212,6 +217,7 @@ fn chinese_loads_supported_pingfang_or_non_pingfang_fallback() {
 /// What the first Chinese character found answers the later ones, through one kept state.
 #[test]
 fn later_chinese_characters_take_the_family_already_found() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let expected = if system_chinese_pingfang_is_unsupported("zh-Hans") == Some(false) {
         let files = names(&fresh_fallback(&['\u{4E2D}'], Some("zh-Hans")));
         assert!(!files.is_empty(), "expected readable PingFang fallback");
@@ -236,6 +242,7 @@ fn later_chinese_characters_take_the_family_already_found() {
 /// autorelease pool that drains on both normal return and unwind.
 #[test]
 fn core_text_queries_drain_autorelease_pool_on_plain_background_thread() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     std::thread::Builder::new()
         .name("core-text-pool-test".into())
         .spawn(|| {
@@ -567,6 +574,7 @@ fn nameless_font_family_name_and_stand_in_do_not_panic() {
 /// `resolve_public` or `matching("")` / `family_paths("")`.
 #[test]
 fn fallback_family_files_handles_process_registered_nameless_font() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     let chars = find_uncovered_bmp_chars(2);
     if chars.len() < 2 {
         eprintln!("skipping: fewer than 2 uncovered BMP codepoints available");
@@ -721,4 +729,106 @@ fn pingfang_named_glyf_font_is_accepted_by_core_text_helpers() {
         stand_in(&[CascadeFont { font, via: None }], ch, &text).is_some(),
         "stand_in must accept a PingFang-named font carrying glyf outlines"
     );
+}
+
+#[test]
+fn rest_clears_chinese_and_public_family_caches_and_skips_when_locked() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
+    use std::sync::{Arc, mpsc};
+
+    const REST_CANDIDATES: &[&str] = &["RuneCoreTextRestFixture"];
+    const REST_LOCALE: &str = "zh-x-runerest";
+    const REST_PATH: &str = "/System/Library/Fonts/RuneCoreTextRestFixture.ttc";
+
+    rest();
+
+    // Isolated helper check: exact capacity/byte reset and non-blocking skip while contended.
+    let local = Arc::new(Mutex::new(PublicFamilyCache::new()));
+    assert!(local.lock().unwrap().is_empty());
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    local.lock().unwrap().insert("/local/a.ttc".into(), Some("A".into()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let local_bg = Arc::clone(&local);
+    let handle = std::thread::spawn(move || {
+        let _guard = local_bg.lock().unwrap();
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    let taken = take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).expect("must take when unlocked");
+    assert_eq!(taken.entries.len(), 1);
+    assert!(local.lock().unwrap().is_empty());
+    assert_eq!(local.lock().unwrap().bytes, 0);
+    assert!(take_if_nonempty(local.as_ref(), PublicFamilyCache::is_empty).is_none());
+    drop(taken);
+
+    // Populate both global caches with unique fixture keys (and a retained CTFont cascade when available).
+    {
+        let mut chinese = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        chinese.store_family(REST_CANDIDATES, Some(vec![PathBuf::from("Fixture.ttc")]));
+        if let Some(font) = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None) {
+            drop(chinese.store_cascade(Some(REST_LOCALE), vec![CascadeFont { font, via: None }]));
+        }
+    }
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+
+    // Holding CHINESE on another thread skips it while still clearing PUBLIC_FAMILIES.
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    rest();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    assert!(CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(REST_CANDIDATES).is_some());
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_none());
+
+    // Holding PUBLIC_FAMILIES on another thread skips it while still clearing CHINESE.
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+    let (locked_tx, locked_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let _guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
+        locked_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+    });
+    locked_rx.recv().unwrap();
+    crate::fonts::system_fonts::rest_platform();
+    release_tx.send(()).unwrap();
+    handle.join().unwrap();
+    {
+        let chinese = CHINESE.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(chinese.cached_family(REST_CANDIDATES).is_none());
+        assert!(chinese.cached_cascade(Some(REST_LOCALE)).is_none());
+    }
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
+
+    // Uncontended rest_platform clears PUBLIC_FAMILIES; both caches repopulate cleanly afterward.
+    crate::fonts::system_fonts::rest_platform();
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_none());
+    CHINESE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .store_family(REST_CANDIDATES, Some(vec![PathBuf::from("Fixture.ttc")]));
+    PUBLIC_FAMILIES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(REST_PATH.into(), Some("Fixture".into()));
+    assert!(CHINESE.lock().unwrap_or_else(|e| e.into_inner()).cached_family(REST_CANDIDATES).is_some());
+    assert!(PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner()).get(REST_PATH).is_some());
+    rest();
 }

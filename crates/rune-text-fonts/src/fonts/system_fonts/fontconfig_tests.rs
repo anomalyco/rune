@@ -11,6 +11,7 @@ use super::{
 
 #[test]
 fn preload_common_fallbacks_warms_path_caches_without_mapping_blobs() {
+    let _rest_lock = crate::fonts::system_fonts::lock_rest_tests();
     if !super::super::system_fonts_enabled() {
         return;
     }

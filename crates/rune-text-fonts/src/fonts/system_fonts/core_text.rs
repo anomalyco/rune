@@ -9,7 +9,7 @@
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, TryLockError};
 
 use rune_objc::cf::{
     CFArrayGetTypeID, CFDictionaryGetTypeID, CFGetTypeID, CFNumberGetTypeID, CFStringGetTypeID,
@@ -200,6 +200,29 @@ pub fn installed_families() -> Vec<super::installed::RawFamily> {
 
 /// CoreText's font registry is process-wide and needs no eager collection build.
 pub fn prewarm() {}
+
+fn take_if_nonempty<T: Default>(
+    mutex: &Mutex<T>,
+    is_empty: impl FnOnce(&T) -> bool,
+) -> Option<T> {
+    let mut guard = match mutex.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => return None,
+    };
+    (!is_empty(&guard)).then(|| std::mem::take(&mut *guard))
+}
+
+/// Releases cached Chinese fallback cascades (including retained `CTFont` handles) and
+/// hidden-family public-name lookups on idle rest, dropping them outside their mutexes.
+pub fn rest() {
+    let chinese = take_if_nonempty(&CHINESE, ChineseFallbacks::is_empty);
+    let public_families = take_if_nonempty(&PUBLIC_FAMILIES, PublicFamilyCache::is_empty);
+    drop(public_families);
+    if let Some(chinese) = chinese {
+        with_autorelease_pool(|| drop(chinese));
+    }
+}
 
 /// Non-blocking cache-only lookup (CoreText resolves on demand).
 pub fn try_cached_family_files(names: &[&str]) -> Option<Vec<PathBuf>> {
@@ -674,6 +697,7 @@ const MAX_PUBLIC_FAMILY_BYTES: usize = 16 * 1024;
 
 /// Bounded cache mapping a hidden-family font file path to the first public family name in that
 /// file, so later fallback calls for the same hidden family avoid re-reading its descriptors.
+#[derive(Default)]
 struct PublicFamilyCache {
     entries: VecDeque<(Box<str>, Option<Box<str>>)>,
     bytes: usize,
@@ -682,6 +706,10 @@ struct PublicFamilyCache {
 impl PublicFamilyCache {
     const fn new() -> Self {
         Self { entries: VecDeque::new(), bytes: 0 }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.entries.capacity() == 0
     }
 
     fn entry_bytes(key: &str, value: Option<&str>) -> usize {
@@ -714,9 +742,10 @@ impl PublicFamilyCache {
     }
 }
 
+static PUBLIC_FAMILIES: Mutex<PublicFamilyCache> = Mutex::new(PublicFamilyCache::new());
+
 /// The family of the first face in `font`'s file whose family isn't hidden (`.`-prefixed).
 fn public_family(font: &CTFont) -> Option<String> {
-    static CACHE: Mutex<PublicFamilyCache> = Mutex::new(PublicFamilyCache::new());
     // SAFETY: `font` is a live `CTFont`, `kCTFontURLAttribute` is CoreText's constant URL
     // attribute key, and `CFURL::cf_type_id()` is the exact `CFTypeID` for `CFURL`.
     let url = unsafe {
@@ -729,14 +758,14 @@ fn public_family(font: &CTFont) -> Option<String> {
         return scan_public_family(&url);
     };
     let hit = {
-        let guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(&key)
     };
     if let Some(hit) = hit {
         return hit;
     }
     let found = scan_public_family(&url);
-    let mut guard = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = PUBLIC_FAMILIES.lock().unwrap_or_else(|e| e.into_inner());
     guard.insert(key, found.clone());
     found
 }

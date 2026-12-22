@@ -66,6 +66,29 @@ pub fn has_any() -> bool {
     }
 }
 
+/// Releases the memoized `(blob_id, face_index)` optical-scale lookup table on idle rest while
+/// keeping recorded per-family scale factors intact so already-registered fallback fonts retain
+/// their DirectWrite scale without re-running `MapCharacters`.
+pub fn rest() {
+    #[cfg(any(windows, any(test, feature = "test-hooks")))]
+    {
+        let Some(cache) = BLOB_SCALES.get() else {
+            return;
+        };
+        let mut guard = match cache.try_write() {
+            Ok(guard) => guard,
+            Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
+        if guard.is_empty() && guard.capacity() == 0 {
+            return;
+        }
+        let retired = std::mem::take(&mut *guard);
+        drop(guard);
+        drop(retired);
+    }
+}
+
 /// Validates and clamps a platform fallback `scale` out-parameter.
 ///
 /// Returns `None` for unity (`~1.0`), non-finite, or non-positive values so normal fallback fonts
@@ -416,3 +439,7 @@ impl super::FontState {
         false
     }
 }
+
+#[cfg(test)]
+#[path = "optical_scale_tests.rs"]
+mod tests;

@@ -30,6 +30,14 @@ impl<F> ChineseFallbacks<F> {
     pub const fn new() -> Self {
         ChineseFallbacks { families: Vec::new(), cascades: VecDeque::new() }
     }
+
+    /// Whether no candidate families, locale cascades, or backing allocations are retained.
+    pub fn is_empty(&self) -> bool {
+        self.families.is_empty()
+            && self.cascades.is_empty()
+            && self.families.capacity() == 0
+            && self.cascades.capacity() == 0
+    }
 }
 
 impl<F: Clone> ChineseFallbacks<F> {
