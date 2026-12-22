@@ -23,23 +23,37 @@ use super::scratch::{LoadFallbacksScratch, drain_uncovered, push_unique_char, wi
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", not(feature = "test-hooks"))))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) struct BrowserFallbackNeeds {
+    /// First unsettled `Arab`/`Hebr` `(SCRIPT_FONTS index, sample)` when `mono_scripts` is `None`.
+    pub(super) mono_script: Option<(usize, char)>,
     pub(super) symbols: bool,
     pub(super) emoji: bool,
     pub(super) math: bool,
 }
 
-/// Zero-allocation scan for browser `wasm32`: records only which of `symbols`, `emoji`, and `math`
-/// are still unset and requested by `text`/`routes`, skipping script, CJK, and missing-char lists.
+#[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", not(feature = "test-hooks"))))]
+#[inline]
+fn has_unloaded_mono_script(loaded_scripts: u64) -> bool {
+    fallback::SCRIPT_FONTS.iter().enumerate().any(|(i, sf)| {
+        matches!(sf.script, b"Arab" | b"Hebr") && (i >= 64 || (loaded_scripts & (1u64 << i)) == 0)
+    })
+}
+
+/// Zero-allocation scan for browser `wasm32`: records only unsettled `mono_script` (`Arab`/`Hebr`),
+/// `symbols`, `emoji`, and `math` requested by `text`/`routes`, skipping other scripts, CJK, and
+/// missing-char lists. Callers filter pure-ASCII `text` once up front so settled runs stay `O(1)`.
 #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", not(feature = "test-hooks"))))]
 pub(super) fn browser_fallback_needs(
     text: &str,
     routes: &[(std::ops::Range<usize>, fallback::Route)],
+    loaded_scripts: u64,
     need_symbols: bool,
     need_emoji: bool,
     need_math: bool,
+    need_mono_scripts: bool,
 ) -> BrowserFallbackNeeds {
     let mut out = BrowserFallbackNeeds::default();
-    if (!need_symbols && !need_emoji && !need_math) || text.is_ascii() { return out; }
+    let need_mono = need_mono_scripts && has_unloaded_mono_script(loaded_scripts);
+    if !need_symbols && !need_emoji && !need_math && !need_mono { return out; }
     let mut route_cursor = 0usize;
     for (idx, ch) in text.char_indices() {
         if ch.is_ascii() { continue; }
@@ -49,7 +63,18 @@ pub(super) fn browser_fallback_needs(
         if no_font && ch != '\u{FE0F}' && route != Some(fallback::Route::Math) && !matches!(ch as u32, 0xE0020..=0xE007F) {
             continue;
         }
-        if is_cjk(ch) || fallback::SCRIPT_FONTS.iter().any(|fonts| fonts.covers(ch)) { continue; }
+        if is_cjk(ch) { continue; }
+        if let Some(i) = fallback::SCRIPT_FONTS.iter().position(|fonts| fonts.covers(ch)) {
+            if need_mono
+                && out.mono_script.is_none()
+                && (i >= 64 || (loaded_scripts & (1u64 << i)) == 0)
+                && matches!(fallback::SCRIPT_FONTS[i].script, b"Arab" | b"Hebr")
+            {
+                out.mono_script = Some((i, ch));
+                if (!need_symbols || out.symbols) && (!need_emoji || out.emoji) && (!need_math || out.math) { break; }
+            }
+            continue;
+        }
         match route {
             Some(fallback::Route::Emoji) => {
                 if no_font { continue; }
@@ -70,7 +95,9 @@ pub(super) fn browser_fallback_needs(
                 out.math |= need_math && fallback::needs_symbols(ch);
             }
         }
-        if (!need_symbols || out.symbols) && (!need_emoji || out.emoji) && (!need_math || out.math) { break; }
+        if (!need_symbols || out.symbols) && (!need_emoji || out.emoji) && (!need_math || out.math) && (!need_mono || out.mono_script.is_some()) {
+            break;
+        }
     }
     out
 }
@@ -134,15 +161,19 @@ impl FontState {
         #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
         {
             // Browser `wasm32` has no OS font discovery; `load_emoji_maybe_async` shares
-            // `self.fallbacks.symbols`, so once `symbols` and `math` are settled nothing remains.
-            if text.is_ascii() || !self.allows_system_fonts() || (self.fallbacks.symbols && self.math.is_some()) { return; }
+            // `self.fallbacks.symbols`, and only `Arab`/`Hebr` probe `MONO_SCRIPT_FAMILIES`
+            // (settling `self.mono_scripts = Some(_)` on the first call).
             let need_symbols = !self.fallbacks.symbols;
+            let need_math = self.math.is_none();
+            let need_mono_scripts = self.mono_scripts.is_none() && has_unloaded_mono_script(self.scripts);
+            if (!need_symbols && !need_math && !need_mono_scripts) || !self.allows_system_fonts() || text.is_ascii() { return; }
             let need_emoji = need_symbols && self.emoji.is_none() && !self.fallbacks.asked.contains(&'\u{FE0F}');
-            let needs = browser_fallback_needs(text, routes, need_symbols, need_emoji, self.math.is_none());
-            if !needs.emoji && !needs.symbols && !needs.math { return; }
+            let needs = browser_fallback_needs(text, routes, self.scripts, need_symbols, need_emoji, need_math, need_mono_scripts);
+            if needs.mono_script.is_none() && !needs.emoji && !needs.symbols && !needs.math { return; }
             let snap_before = self.fallback_loaded_snapshot();
             rune_core::marks::mark("text.fallback.begin");
             let _fallback = rune_text_types::profile::TextStageScope::enter(rune_text_types::profile::TextStage::SystemFallback);
+            if let Some((index, ch)) = needs.mono_script { self.load_script_fallback_maybe_async(index, ch, None); }
             if needs.emoji { self.load_emoji_maybe_async(); }
             if needs.symbols && !self.fallbacks.symbols { self.load_symbol_families_maybe_async(false); }
             if needs.math { self.load_math_maybe_async(); }
@@ -529,7 +560,7 @@ impl FontState {
             }
         }
         if !scratch.cjk.is_empty() || !scratch.cjk_more.is_empty() {
-            let cjk = if scratch.cjk.is_empty() { std::mem::take(&mut scratch.cjk_more) } else { scratch.cjk.extend(scratch.cjk_more.drain(..)); std::mem::take(&mut scratch.cjk) };
+            let cjk = if scratch.cjk.is_empty() { std::mem::take(&mut scratch.cjk_more) } else { scratch.cjk.append(&mut scratch.cjk_more); std::mem::take(&mut scratch.cjk) };
             #[cfg(any(windows, all(any(test, feature = "test-hooks"), not(target_arch = "wasm32"))))]
             {
                 cjk_weights.insert(msyh_upgrade);

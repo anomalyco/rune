@@ -79,7 +79,7 @@ fn scratch_is_static_and_skips_parking_when_empty() {
     run_thread_rest_hooks();
     assert!(scratch_snapshot().is_none());
 
-    with_load_fallbacks_scratch(assert_all_empty);
+    with_load_fallbacks_scratch(|s| assert_all_empty(s));
     assert!(scratch_snapshot().is_none());
 
     let style = TextStyle::new(14.0, 400.0);
@@ -171,7 +171,7 @@ fn reentrant_and_borrow_contention_use_fresh_scratch_and_clear_on_checkout() {
     dirty.seen_missing.insert('a');
     dirty.script_covs.insert(*b"Latn", empty_cov());
     park_scratch(dirty, rest_epoch());
-    with_load_fallbacks_scratch(assert_all_empty);
+    with_load_fallbacks_scratch(|s| assert_all_empty(s));
 
     with_load_fallbacks_scratch(|outer| {
         assert!(scratch_snapshot().is_none());
@@ -304,47 +304,61 @@ fn trim_rest_hooks_and_stale_epoch_rejection() {
     assert_trim_rest_and_stale_epoch_lifecycle();
 }
 
-#[test]
-fn browser_fallback_needs_triggers_only_unset_symbol_emoji_math() {
-    let none = BrowserFallbackNeeds::default();
-    assert_eq!(browser_fallback_needs("", &[], true, true, true), none);
-    assert_eq!(browser_fallback_needs("hello", &[], true, true, true), none);
-    assert_eq!(browser_fallback_needs("\u{2192}\u{1F600}", &[], false, false, false), none);
-    assert_eq!(browser_fallback_needs("\u{200B}\u{2066}\u{FE0E}\u{E000}\u{FEFF}", &[], true, true, true), none);
-    assert_eq!(browser_fallback_needs("\u{6F22}\u{304B}\u{D55C}\u{FF1F}\u{05E9}\u{0645}\u{0928}\u{0E44}\u{09AC}\u{0BA4}", &[], true, true, true), none);
+fn needs(mono_script: Option<(usize, char)>, symbols: bool, emoji: bool, math: bool) -> BrowserFallbackNeeds {
+    BrowserFallbackNeeds { mono_script, symbols, emoji, math }
+}
 
-    let only_emoji = BrowserFallbackNeeds { symbols: false, emoji: true, math: false };
-    assert_eq!(browser_fallback_needs("\u{FE0F}", &[], true, true, true), only_emoji);
-    assert_eq!(browser_fallback_needs("\u{E0067}", &[], true, true, true), only_emoji);
-    assert_eq!(browser_fallback_needs("\u{FE0F}", &[], true, false, true), none);
-    assert_eq!(browser_fallback_needs("\u{FE0F}", &[], false, true, false), only_emoji);
+#[test]
+fn browser_fallback_needs_triggers_only_unset_mono_script_symbol_emoji_math() {
+    let none = BrowserFallbackNeeds::default();
+    let hebr = fallback::SCRIPT_FONTS.iter().position(|sf| sf.script == b"Hebr").expect("Hebr script");
+    let arab = fallback::SCRIPT_FONTS.iter().position(|sf| sf.script == b"Arab").expect("Arab script");
+
+    assert_eq!(browser_fallback_needs("", &[], 0, true, true, true, true), none);
+    assert_eq!(browser_fallback_needs("hello", &[], 0, true, true, true, true), none);
+    assert_eq!(browser_fallback_needs("\u{0645}\u{2192}\u{1F600}", &[], 0, false, false, false, false), none);
+    assert_eq!(browser_fallback_needs("\u{200B}\u{2066}\u{FE0E}\u{E000}\u{FEFF}", &[], 0, true, true, true, true), none);
+    // CJK and non-mono script blocks (Deva/Thai/Beng/Taml) are skipped on browser `wasm32`.
+    assert_eq!(browser_fallback_needs("\u{6F22}\u{304B}\u{D55C}\u{FF1F}\u{0928}\u{0E44}\u{09AC}\u{0BA4}", &[], 0, true, true, true, true), none);
+
+    // `Arab`/`Hebr` flag `mono_script` when unsettled (ahead of symbols) and skip when settled.
+    assert_eq!(browser_fallback_needs("\u{0645}\u{05E9}", &[], 0, true, true, true, true), needs(Some((arab, '\u{0645}')), false, false, false));
+    assert_eq!(browser_fallback_needs("\u{05E9}\u{0645}", &[], 0, true, true, true, true), needs(Some((hebr, '\u{05E9}')), false, false, false));
+    assert_eq!(browser_fallback_needs("\u{2192}\u{0645}", &[], 0, true, true, true, true), needs(Some((arab, '\u{0645}')), true, false, true));
+    assert_eq!(browser_fallback_needs("\u{2192}\u{0645}", &[], 0, false, false, false, true), needs(Some((arab, '\u{0645}')), false, false, false));
+    assert_eq!(browser_fallback_needs("\u{0645}\u{05E9}", &[], 0, true, true, true, false), none);
+    assert_eq!(browser_fallback_needs("\u{0645}\u{05E9}", &[], 1u64 << arab, true, true, true, true), needs(Some((hebr, '\u{05E9}')), false, false, false));
+    assert_eq!(browser_fallback_needs("\u{0645}\u{05E9}", &[], (1u64 << hebr) | (1u64 << arab), true, true, true, true), none);
+
+    let only_emoji = needs(None, false, true, false);
+    assert_eq!(browser_fallback_needs("\u{FE0F}", &[], 0, true, true, true, true), only_emoji);
+    assert_eq!(browser_fallback_needs("\u{E0067}", &[], 0, true, true, true, true), only_emoji);
+    assert_eq!(browser_fallback_needs("\u{FE0F}", &[], 0, true, false, true, true), none);
+    assert_eq!(browser_fallback_needs("\u{FE0F}", &[], 0, false, true, false, false), only_emoji);
 
     let zwsp = "\u{200B}";
-    let zwsp_math = [(0..zwsp.len(), fallback::Route::Math)];
-    assert_eq!(browser_fallback_needs(zwsp, &zwsp_math, true, true, true), BrowserFallbackNeeds { symbols: false, emoji: false, math: true });
-    assert_eq!(browser_fallback_needs(zwsp, &zwsp_math, true, true, false), none);
+    assert_eq!(browser_fallback_needs(zwsp, &[(0..zwsp.len(), fallback::Route::Math)], 0, true, true, true, true), needs(None, false, false, true));
+    assert_eq!(browser_fallback_needs(zwsp, &[(0..zwsp.len(), fallback::Route::Math)], 0, true, true, false, true), none);
+    let x_route = [(0.."\u{1D465}".len(), fallback::Route::Math)];
+    assert_eq!(browser_fallback_needs("\u{1D465}", &x_route, 0, true, true, true, true), needs(None, true, false, true));
+    assert_eq!(browser_fallback_needs("\u{1D465}", &x_route, 0, false, true, true, true), needs(None, false, false, true));
+    assert_eq!(browser_fallback_needs("\u{1D465}", &x_route, 0, true, true, false, true), needs(None, true, false, false));
 
-    let x_math = "\u{1D465}";
-    let x_route = [(0..x_math.len(), fallback::Route::Math)];
-    assert_eq!(browser_fallback_needs(x_math, &x_route, true, true, true), BrowserFallbackNeeds { symbols: true, emoji: false, math: true });
-    assert_eq!(browser_fallback_needs(x_math, &x_route, false, true, true), BrowserFallbackNeeds { symbols: false, emoji: false, math: true });
-    assert_eq!(browser_fallback_needs(x_math, &x_route, true, true, false), BrowserFallbackNeeds { symbols: true, emoji: false, math: false });
+    assert_eq!(browser_fallback_needs("\u{FE0F}", &[(0.."\u{FE0F}".len(), fallback::Route::Emoji)], 0, true, true, true, true), none);
+    assert_eq!(browser_fallback_needs("\u{1F600}", &[(0.."\u{1F600}".len(), fallback::Route::Emoji)], 0, true, true, true, true), needs(None, true, true, false));
+    assert_eq!(browser_fallback_needs("\u{26A1}", &[(0.."\u{26A1}".len(), fallback::Route::Emoji)], 0, true, true, true, true), needs(None, true, true, true));
 
-    assert_eq!(browser_fallback_needs("\u{FE0F}", &[(0.."\u{FE0F}".len(), fallback::Route::Emoji)], true, true, true), none);
-    assert_eq!(browser_fallback_needs("\u{1F600}", &[(0.."\u{1F600}".len(), fallback::Route::Emoji)], true, true, true), BrowserFallbackNeeds { symbols: true, emoji: true, math: false });
-    assert_eq!(browser_fallback_needs("\u{26A1}", &[(0.."\u{26A1}".len(), fallback::Route::Emoji)], true, true, true), BrowserFallbackNeeds { symbols: true, emoji: true, math: true });
+    assert_eq!(browser_fallback_needs("\u{2705}", &[], 0, true, true, true, true), needs(None, true, true, true));
+    assert_eq!(browser_fallback_needs("\u{2192}", &[], 0, true, true, true, true), needs(None, true, false, true));
+    assert_eq!(browser_fallback_needs("\u{00E9}\u{2014}", &[], 0, true, true, true, true), needs(None, true, false, false));
+    assert_eq!(browser_fallback_needs("\u{2318}", &[(0.."\u{2318}".len(), fallback::Route::Keyboard)], 0, true, true, true, true), needs(None, true, false, true));
 
-    assert_eq!(browser_fallback_needs("\u{2705}", &[], true, true, true), BrowserFallbackNeeds { symbols: true, emoji: true, math: true });
-    assert_eq!(browser_fallback_needs("\u{2192}", &[], true, true, true), BrowserFallbackNeeds { symbols: true, emoji: false, math: true });
-    assert_eq!(browser_fallback_needs("\u{00E9}\u{2014}", &[], true, true, true), BrowserFallbackNeeds { symbols: true, emoji: false, math: false });
-    assert_eq!(browser_fallback_needs("\u{2318}", &[(0.."\u{2318}".len(), fallback::Route::Keyboard)], true, true, true), BrowserFallbackNeeds { symbols: true, emoji: false, math: true });
-
-    let mixed = "a \u{1D465} b \u{1F600} c";
+    let mixed = "a \u{1D465} b \u{1F600} c \u{0645}";
     let m_pos = mixed.find('\u{1D465}').expect("math char");
     let e_pos = mixed.find('\u{1F600}').expect("emoji char");
     let routes = [
         (m_pos..m_pos + '\u{1D465}'.len_utf8(), fallback::Route::Math),
         (e_pos..e_pos + '\u{1F600}'.len_utf8(), fallback::Route::Emoji),
     ];
-    assert_eq!(browser_fallback_needs(mixed, &routes, true, true, true), BrowserFallbackNeeds { symbols: true, emoji: true, math: true });
+    assert_eq!(browser_fallback_needs(mixed, &routes, 0, true, true, true, true), needs(Some((arab, '\u{0645}')), true, true, true));
 }
