@@ -176,8 +176,8 @@ impl LayoutStore {
             if !self.grid_infos.is_empty() {
                 self.grid_infos.remove(&(s as u64));
             }
-            if !self.uniform_grids.is_empty() {
-                self.remove_uniform_grid(s as u64);
+            if self.has_uniform_grid_tracking() {
+                self.evict_uniform_grid_unjournaled(s as u64);
             }
         }
         if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {

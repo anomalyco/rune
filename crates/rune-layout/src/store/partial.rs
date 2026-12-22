@@ -381,6 +381,34 @@ impl LayoutStore {
         super::invalidate_uniform_grid_ancestor(&mut self.uniform_grids, slot, is_oof);
     }
 
+    /// Whether `uniform_grids` or the active commit's undo journal currently holds any entry.
+    #[inline]
+    pub(super) fn has_uniform_grid_tracking(&self) -> bool {
+        !self.uniform_grids.is_empty()
+            || match self.phase {
+                CommitPhase::BetweenCommits => false,
+                CommitPhase::Flattening => !self.full_undo.uniform_grid_undo.is_empty(),
+                CommitPhase::PartialFlattening => !self.partial.uniform_grid_undo.is_empty(),
+            }
+    }
+
+    /// Removes `key` from `uniform_grids` and purges pending undo snapshots for `key` in the
+    /// active commit journal so abort cannot restore a cache predating an unjournaled mutation.
+    #[inline]
+    pub(super) fn evict_uniform_grid_unjournaled(&mut self, key: u64) {
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&key);
+        }
+        let undo = match self.phase {
+            CommitPhase::BetweenCommits => return,
+            CommitPhase::Flattening => &mut self.full_undo.uniform_grid_undo,
+            CommitPhase::PartialFlattening => &mut self.partial.uniform_grid_undo,
+        };
+        if !undo.is_empty() {
+            undo.retain(|&(k, _)| k != key);
+        }
+    }
+
     #[inline]
     pub(super) fn record_partial_slot_undo(&mut self, s: u32) {
         let idx = s as usize;
