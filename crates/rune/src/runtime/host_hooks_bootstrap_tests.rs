@@ -406,9 +406,13 @@ fn lean_wasm_gates_native_a11y_hooks_while_keeping_a11y_tree_and_web_mirror_hook
     let first_native_idx = line_index(&tail_lines, "hooks.activate = crate::a11y::tree::activate;");
     let native_attrs = preceding_attrs_compact(&tail_lines, first_native_idx - 1);
     assert!(
-        native_attrs.contains("not(target_arch=\"wasm32\")")
-            && native_attrs.contains("feature=\"accessibility\""),
-        "native-only OS-adapter/sync hooks must stay gated on native a11y: {native_attrs}",
+        native_attrs.contains("not(all(target_arch=\"wasm32\",target_os=\"unknown\"))")
+            && native_attrs.contains("feature=\"test-helpers\"")
+            && !native_attrs.contains("feature=\"accessibility\"")
+            && !native_attrs.contains("feature=\"headless\"")
+            && !native_attrs.contains("feature=\"devtools\"")
+            && !native_attrs.contains("feature=\"tooling\""),
+        "native-only OS-adapter/sync hooks must stay gated off browser wasm32: {native_attrs}",
     );
 }
 
