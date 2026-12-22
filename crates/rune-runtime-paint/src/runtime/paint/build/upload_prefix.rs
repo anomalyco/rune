@@ -522,7 +522,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             && base_len >= MIN_UPLOAD_PREFIX_INSTANCES
             && self.cert_frame_preconditions()
         {
-            let pass0_end = k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize);
+            let pass0_end = self.tree.root_slot().and_then(|rs| k.recs.get(rs)).map_or(0, |r| r.inst_end(&k.rec_extras) as usize);
             let (mut custom_limit, mut custom_suffix_floor) =
                 self.custom_layer_draw_bounds(cur_len.min(base_len));
             let mut raw_prefix = dirty_min.min(p_cap);

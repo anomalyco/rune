@@ -64,16 +64,34 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
 }
 
 /// A layer opened by node `owner` at instance `start` folded into its one primitive and took its
-/// marker out: what its subtree recorded after the marker moves down one. Only nodes recorded
-/// after `owner` this paint can have, all below `hi`.
+/// marker out: what its subtree recorded after the marker moves down one. Only Pass-0 nodes
+/// recorded after `owner` this paint can have, all below `hi`; unopened slots (`>= hi`) and
+/// Pass-1 lifted subtrees (`raise()` or `lifted_anchors`) are skipped so release builds never
+/// touch stale Frame `T-2` `PaintRec`s left behind by `keep_swap`.
 ///
 /// Any descendant whose recorded range contains that folded primitive now points at an instance
 /// mutated by `owner`'s clip, fade or opacity, so it cannot be copied independently of `owner`
 /// on a later paint (including scroll-shifted reuse when `owner` itself cannot shift).
-#[doc(hidden)] pub fn unmark_after(tree: &crate::runtime::types::TreeState, k: &mut PaintKeep, owner: usize, start: usize, owner_slot: u8, layer_opacity: f32) {
+#[doc(hidden)] pub fn unmark_after(
+    tree: &crate::runtime::types::TreeState,
+    k: &mut PaintKeep,
+    owner: usize,
+    start: usize,
+    owner_slot: u8,
+    layer_opacity: f32,
+    lifted_anchors: &[u32],
+) {
     let hi = k.hi.max(owner + 1);
+    let has_lifted = k.has_lifted;
     let has_direct_fills = !k.direct_fill_slots.is_empty();
+    let is_lifted = |j: usize| {
+        has_lifted
+            && (tree.node(j).vis_flags.raise()
+                || (!lifted_anchors.is_empty()
+                    && u32::try_from(j).is_ok_and(|idx| lifted_anchors.binary_search(&idx).is_ok())))
+    };
     let mut visit = |j: usize| {
+        if j >= hi { return; }
         let Some(rec) = k.recs.get_mut(j) else { return };
         if rec.capture_slot() != owner_slot { return; }
         rec.unmark_inst_after(&mut k.rec_extras, start);
@@ -85,9 +103,30 @@ use crate::runtime::paint::keep::slices::prev_paint_slices;
         }
     };
     if tree.topo_is_synced() {
-        for j in tree.walk_preorder(owner).skip(1) { visit(j); }
+        let mut cur = tree.walk_preorder_skip(owner);
+        let _ = cur.next();
+        while let Some(j) = cur.next() {
+            if is_lifted(j) {
+                cur.skip_subtree(j);
+                continue;
+            }
+            visit(j);
+        }
     } else {
-        for j in owner + 1..hi.min(tree.slot_cap()) { if tree.is_alive(j) { visit(j); } }
+        for j in owner + 1..hi.min(tree.slot_cap()) {
+            if !tree.is_alive(j) { continue; }
+            if has_lifted {
+                let mut u = j;
+                let mut lifted = false;
+                while u != owner {
+                    if is_lifted(u) { lifted = true; break; }
+                    let Some(p) = tree.parent_of(u) else { break };
+                    u = p;
+                }
+                if lifted { continue; }
+            }
+            visit(j);
+        }
     }
     RuntimeCore::unmark_dot_cycles_after(k, start, owner_slot, layer_opacity);
     #[cfg(any(test, feature = "test-helpers"))]

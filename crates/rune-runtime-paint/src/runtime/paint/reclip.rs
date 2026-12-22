@@ -677,6 +677,14 @@ impl super::PaintKeep {
         }
     }
 
+    /// Clears cached deferred-record slot indices and their invalidation stamp.
+    #[inline(always)]
+    pub(super) fn clear_deferred_recs(&mut self) {
+        self.deferred_recs.clear();
+        self.deferred_recs_all = false;
+        self.deferred_recs_stamp = None;
+    }
+
     /// Invalidates cached keep records so the next paint repaints fresh rather than copying
     /// against discarded side buffers (such as cleared `marks`).
     #[inline]
@@ -684,6 +692,8 @@ impl super::PaintKeep {
         self.off_once = true;
         self.key = None;
         self.clear_clean_inst_spans();
+        self.clear_deferred_recs();
+        self.lifted_stamp = None;
     }
 
     #[cfg(any(test, feature = "test-helpers"))]

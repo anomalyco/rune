@@ -53,36 +53,43 @@ pub(super) fn reset_verify(k: &mut PaintKeep, n: usize) {
     k.prev_has_sticky = false; k.prev_frame_has_sticky = false;
     k.prev_lifted_gen = None; k.prev_paint_epoch = None;
     k.cur_layer_order_gen = None; k.same_layer_order = false; k.lifted_stamp = None;
-    k.deferred_recs.clear(); k.deferred_recs_all = false; k.deferred_recs_stamp = None;
+    k.clear_deferred_recs();
     k.clear_same_id_topo();
     if k.track_reasons { k.record_begin_off(ctx.n, ctx.has_flights, ctx.prev_key, ctx.key, ctx.retry_stamp_ok, ctx.was_off_once, false); }
     scan::sync_focus_stamp(k, ctx.cur_focus, ctx.cur_focus_flags, ctx.cur_default_ring);
     k.prev_link_nodes = ctx.cur_links;
 }
 
-#[cold] #[inline(never)] pub(super) fn prepare_deferred_recs(k: &mut PaintKeep, order: Option<&[u32]>, layer_order_gen: u64, n: usize) {
-    let Some(order) = order else { k.deferred_recs.clear(); k.deferred_recs_all = false; k.deferred_recs_stamp = None; return; };
-    if order.len() != n { k.recs.fill(PaintRec::default()); k.shift.fill(shift::ShiftRec::default()); k.deferred_recs_stamp = None; return; }
+#[cold] #[inline(never)] pub(super) fn prepare_deferred_recs(k: &mut PaintKeep, order: Option<&[u32]>, layer_order_gen: u64, live_n: usize, slot_cap: usize) {
+    let Some(order) = order else { k.clear_deferred_recs(); return; };
+    let fail_closed = |k: &mut PaintKeep| {
+        k.recs.fill(PaintRec::default());
+        k.shift.fill(shift::ShiftRec::default());
+        k.clear_deferred_recs();
+    };
+    if order.len() != live_n || live_n > slot_cap || k.recs.len() != slot_cap { fail_closed(k); return; }
     // Only nodes deferred behind a higher-indexed node in `layer_paint_order` can sit
     // inside `..k.hi` before `keep_open` / copy writes them (scanned by `unmark_after`
     // and retained capture closing). `k.shift` is never read before a node is opened.
-    let stamp = (layer_order_gen, n);
+    let stamp = (layer_order_gen, live_n, slot_cap);
     if k.deferred_recs_stamp != Some(stamp) {
-        k.deferred_recs.clear();
-        k.deferred_recs_all = false;
-        let limit = n / 2;
+        k.clear_deferred_recs();
+        let limit = live_n / 2;
         let mut max_seen = 0usize;
         for &idx in order {
             let j = idx as usize;
-            if j < max_seen {
-                if k.deferred_recs.len() >= limit { k.deferred_recs.clear(); k.deferred_recs_all = true; break; }
-                k.deferred_recs.push(idx);
-            } else { max_seen = j; }
+            if j >= slot_cap { fail_closed(k); return; }
+            if !k.deferred_recs_all {
+                if j < max_seen {
+                    if k.deferred_recs.len() >= limit { k.deferred_recs.clear(); k.deferred_recs_all = true; }
+                    else { k.deferred_recs.push(idx); }
+                } else { max_seen = j; }
+            }
         }
         k.deferred_recs_stamp = Some(stamp);
     }
     if k.deferred_recs_all { k.recs.fill(PaintRec::default()); }
-    else { for &j in &k.deferred_recs { k.recs[j as usize] = PaintRec::default(); } }
+    else { for &j in &k.deferred_recs { if let Some(slot) = k.recs.get_mut(j as usize) { *slot = PaintRec::default(); } } }
 }
 
 #[cold] #[inline(never)] pub(super) fn mark_ranged_flags(flags: &mut [u8], sel: &[(usize, usize, usize)], marks: &[(usize, usize, usize)]) {

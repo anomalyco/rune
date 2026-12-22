@@ -98,10 +98,12 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if folded {
-                    let k = self.paint.keep.or_insert();
+                    let state::PaintState { keep, layer_paint_order, lifted_anchors, .. } = &mut self.paint;
+                    let k = keep.or_insert();
                     let owner_slot = k.recs[owner].capture_slot();
+                    let lifted = if layer_paint_order.is_empty() { &[][..] } else { lifted_anchors.as_slice() };
                     k.invalidate_clean_inst_spans_from(start);
-                    scan::unmark_after(&self.tree, k, owner, start, owner_slot, layer_opacity);
+                    scan::unmark_after(&self.tree, k, owner, start, owner_slot, layer_opacity, lifted);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
                     let k = self.paint.keep.or_insert();

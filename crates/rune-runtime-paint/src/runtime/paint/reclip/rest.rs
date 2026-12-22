@@ -219,6 +219,8 @@ impl PaintKeep {
         shrink_twin_clear(&mut self.cur_scene_stamps, cur_stamps_live, 64, idle_rest);
         shrink_twin_clear(&mut self.prev_scene_stamps, prev_stamps_live, 64, idle_rest);
         self.fits_stamp = None;
+        self.lifted_stamp = None;
+        self.clear_deferred_recs();
         self.base_cache = None;
         self.cur_nodes_gen = None;
         self.prev_nodes_gen = None;

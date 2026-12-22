@@ -705,3 +705,100 @@ fn mounting_and_unmounting_sticky_keeps_unbounded_background_and_reorders_modal(
     }
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "sticky-unmount-steady");
 }
+
+#[test]
+fn sparse_slot_churn_with_raised_overlay_and_folded_layer_matches_fresh() {
+    struct State {
+        extra_a: bool,
+        extra_b: bool,
+        epoch: u32,
+        show_overlay: bool,
+        show_popover: bool,
+        fold_opacity: bool,
+    }
+
+    let view = |s: &State, _: &mut Cx<State>| {
+        let mut root = col().key("root").w_full().h_full().gap(2.0).padding(4.0);
+        if s.show_popover {
+            root = root.child(
+                el().key(format!("pop-{}", s.epoch))
+                    .size(72.0, 20.0)
+                    .fill(rgb(0.2, 0.5, 0.9))
+                    .anchored("anchor-btn", Side::Bottom, Align::Start, 2.0)
+                    .child(el().key("pop-dot").size(6.0, 6.0).fill(Color::WHITE)),
+            );
+        }
+        let mut folded = col()
+            .key("folded-wrap")
+            .size(120.0, 24.0)
+            .child(el().key("folded-leaf").size(80.0, 16.0).fill(rgb(0.7, 0.3, 0.2)));
+        if s.show_overlay {
+            folded = folded.child(
+                el().key(format!("ov-{}", s.epoch))
+                    .absolute(40.0, 12.0)
+                    .size(64.0, 24.0)
+                    .fill(rgb(0.15, 0.7, 0.4))
+                    .raise()
+                    .child(el().key("ov-inner").size(10.0, 10.0).fill(Color::WHITE)),
+            );
+        }
+        if s.fold_opacity {
+            folded = folded.opacity(0.6);
+        }
+        root = root.child(folded);
+        if s.extra_a {
+            root = root.children((0..24).map(|i| {
+                el().key(format!("acc-a-{}-{i}", s.epoch)).size(100.0, 8.0).fill(rgb(0.2, 0.2, 0.24))
+            }));
+        }
+        root = root.children((0..32).map(|i| {
+            el().key(format!("base-{i}")).size(100.0, 8.0).fill(rgb(0.14, 0.16, 0.2))
+        }));
+        if s.extra_b {
+            root = root.children((0..16).map(|i| {
+                el().key(format!("acc-b-{}-{i}", s.epoch)).size(100.0, 8.0).fill(rgb(0.24, 0.2, 0.2))
+            }));
+        }
+        root.child(el().key("anchor-btn").size(60.0, 20.0).fill(rgb(0.3, 0.3, 0.35)))
+    };
+
+    let dt = 1.0 / 60.0;
+    let init = || State {
+        extra_a: true, extra_b: true, epoch: 0, show_overlay: true, show_popover: true, fold_opacity: true,
+    };
+    let mut strict = Runtime::new(init(), view, (240.0, 600.0), Env::new(true, 1.0));
+    #[cfg(debug_assertions)]
+    strict.set_paint_keep_strict(true);
+    let mut copy = Runtime::new(init(), view, (240.0, 600.0), Env::new(true, 1.0));
+    let mut fresh = Runtime::new(init(), view, (240.0, 600.0), Env::new(true, 1.0));
+
+    for r in [&mut strict, &mut copy, &mut fresh] {
+        r.frame(0.0);
+        r.frame(dt);
+    }
+    copy.core_mut().paint.keep.or_insert().force_copy = true;
+
+    let steps = [
+        (false, true, 0, true, true, true, "drop-a"),
+        (true, false, 1, false, true, true, "recycle-a-drop-b"),
+        (false, false, 1, true, false, true, "sparse-overlay"),
+        (true, true, 2, true, true, false, "refill-no-opacity"),
+        (false, true, 2, true, true, true, "sparse-folded-both"),
+    ];
+    let (mut saw_sparse, mut saw_tree_order) = (false, false);
+    for (extra_a, extra_b, epoch, show_overlay, show_popover, fold_opacity, label) in steps {
+        for r in [&mut strict, &mut copy, &mut fresh] {
+            r.update(|s, tx| {
+                *s = State { extra_a, extra_b, epoch, show_overlay, show_popover, fold_opacity };
+                tx.instant();
+            });
+        }
+        assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, label);
+        let core = copy.core();
+        assert_eq!(core.paint.keep.or_init().recs_len(), core.tree.slot_cap(), "{label}: recs_len vs slot_cap");
+        saw_sparse |= core.tree.live_len() < core.tree.slot_cap();
+        saw_tree_order |= core.paint.needs_tree_order();
+    }
+    assert!(saw_sparse, "expected at least one sparse live_len < slot_cap frame");
+    assert!(saw_tree_order, "expected layer_paint_order to engage for raised/anchored nodes");
+}

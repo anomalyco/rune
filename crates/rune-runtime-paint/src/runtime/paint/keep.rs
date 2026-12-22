@@ -280,7 +280,7 @@ impl PaintRec {
     prev_growth_dirty_overflow: bool,
     deferred_recs: Vec<u32>,
     deferred_recs_all: bool,
-    deferred_recs_stamp: Option<(u64, usize)>,
+    deferred_recs_stamp: Option<(u64, usize, usize)>,
     #[doc(hidden)] pub cur_paint_index: usize,
     /// What `keep_begin` found for each node while copying is on: its own key, so `keep_open`
     /// doesn't ask again.
@@ -457,8 +457,8 @@ impl PaintKeepCoreExt for RuntimeCore {
         }
         #[cfg(any(test, feature = "test-helpers"))] debug_assert!(k.prev.iter().all(|r| r.id != NodeId(u64::MAX - 1)), "paint keep: uninitialized PaintRec survived previous recorded paint");
         let layer_order_gen = self.paint.layer_order_gen;
-        if tree_order { cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n); }
-        else if k.deferred_recs_stamp.is_some() { cold::prepare_deferred_recs(k, None, 0, 0); }
+        if tree_order { cold::prepare_deferred_recs(k, Some(&self.paint.layer_paint_order), layer_order_gen, live_n, n); }
+        else if k.deferred_recs_stamp.is_some() { cold::prepare_deferred_recs(k, None, 0, 0, 0); }
         let (nodes_gen, cur_epoch, text_fill_gen, prev_gen) = (self.tree.nodes_gen(), current_epoch(), self.tree.text_fill_gen, k.prev_nodes_gen);
         let (prev_paint_epoch, prev_layer_order_gen) = (k.prev_paint_epoch, k.cur_layer_order_gen);
         let same_topo_known = prev_gen.is_some_and(|pg| (pg == nodes_gen || k.same_topo.matches(pg, nodes_gen, n)) && k.prev.len() == n);
