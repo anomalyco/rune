@@ -436,7 +436,7 @@ impl LayoutSolver<'_, '_> {
         }
         if self.store.meta[idx].child_len() == 0 {
             self.computed_nodes += 1;
-            let ctx = self.store.meta[idx].has_context().then(|| self.store.node_idx[idx] as usize);
+            let ctx = self.store.meta[idx].has_context().then(|| self.store.resolved_node_idx(slot.0) as usize);
             let mut out = (self.measure)(input, ctx, &self.store.styles[idx]);
             out.baselines.first = out.baselines.first.filter(|b| !b.is_nan());
             self.cache_store(slot, &input, &out);

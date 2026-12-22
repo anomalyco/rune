@@ -30,7 +30,7 @@ pub struct WalkNodes<'a>(WalkNodesInner<'a>);
 impl<'a> Iterator for WalkNodes<'a> {
     type Item = (NodeSlot, &'a Node);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.0 {
             WalkNodesInner::Synced { slots, present, exiting } => {
@@ -66,7 +66,7 @@ pub struct WalkNodesRev<'a>(WalkNodesRevInner<'a>);
 impl<'a> Iterator for WalkNodesRev<'a> {
     type Item = (NodeSlot, &'a Node);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.0 {
             WalkNodesRevInner::Synced { slots, topo, root, exiting, cur_present } => {
@@ -98,7 +98,7 @@ pub struct WalkPresentNodes<'a>(WalkPresentNodesInner<'a>);
 impl<'a> Iterator for WalkPresentNodes<'a> {
     type Item = (NodeSlot, &'a Node);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         match &mut self.0 {
             WalkPresentNodesInner::Synced { slots, present } => {
@@ -386,7 +386,7 @@ impl TreeState {
     }
 
     /// Stackless pre-order DFS over `root`'s subtree (both present and exiting descendants).
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn walk_preorder(&self, root: NodeSlot) -> PreorderIter<'_> {
         self.debug_assert_topo_synced();
@@ -401,7 +401,7 @@ impl TreeState {
     }
 
     /// Stackless pre-order DFS cursor over `root`'s subtree (both present and exiting).
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn walk_preorder_skip(&self, root: NodeSlot) -> PreorderCursor<'_> {
         self.debug_assert_topo_synced();
@@ -417,7 +417,7 @@ impl TreeState {
     }
 
     /// Stackless pre-order DFS over the primary root's present (non-exiting) subtree.
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn walk_present(&self) -> PreorderIter<'_> {
         self.debug_assert_topo_synced();
@@ -427,12 +427,12 @@ impl TreeState {
             topo: &self.topo,
             root: next.unwrap_or(0),
             next,
-            present_only: true,
+            present_only: self.may_have_exiting(),
         }
     }
 
     /// Stackless pre-order DFS over `root`'s present (non-exiting) subtree.
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn walk_present_from(&self, root: NodeSlot) -> PreorderIter<'_> {
         self.debug_assert_topo_synced();
@@ -442,12 +442,12 @@ impl TreeState {
             topo: &self.topo,
             root,
             next,
-            present_only: true,
+            present_only: self.may_have_exiting(),
         }
     }
 
     /// Stackless pre-order DFS cursor over the primary root's present (non-exiting) subtree.
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn walk_present_skip(&self) -> PreorderCursor<'_> {
         self.debug_assert_topo_synced();
@@ -458,12 +458,12 @@ impl TreeState {
             root: next.unwrap_or(0),
             next,
             last: None,
-            present_only: true,
+            present_only: self.may_have_exiting(),
         }
     }
 
     /// Stackless pre-order DFS cursor over `root`'s present (non-exiting) subtree.
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn walk_present_from_skip(&self, root: NodeSlot) -> PreorderCursor<'_> {
         self.debug_assert_topo_synced();
@@ -474,7 +474,7 @@ impl TreeState {
             root,
             next,
             last: None,
-            present_only: true,
+            present_only: self.may_have_exiting(),
         }
     }
 

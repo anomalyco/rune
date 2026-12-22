@@ -528,7 +528,6 @@ impl WebA11yFocusHelpers for RuntimeCore {
             || self.subtree_exiting(j)
             || n.vis.opacity <= 0.01
             || n.a11y.hidden
-            || n.is_moved_stub()
             || !self.scene.contains(n.id)
             || (n.is_secure() && n.input.is_none())
     }

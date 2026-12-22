@@ -329,7 +329,7 @@ impl WebA11yTreeCacheEvalHelpers for RuntimeCore {
         if positioned.is_some() { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).to_bits().hash(&mut h); }
         let text_cut = n.help_cut && n.text_cut(self.geom(), self.env.scale);
         let bits = u8::from(is_page && selectable) | (u8::from(is_exiting) << 1) | (u8::from(in_scene) << 2)
-            | (u8::from(n.is_moved_stub()) << 3) | (u8::from(elided) << 4) | (u8::from(text_cut) << 5) | (u8::from(self.allowed(i)) << 6);
+            | (u8::from(elided) << 4) | (u8::from(text_cut) << 5) | (u8::from(self.allowed(i)) << 6);
         bits.hash(&mut h);
         h.finish()
     }

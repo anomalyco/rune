@@ -421,10 +421,11 @@ fn partial_commit_abort_restores_child_free_and_parked_counts() {
     assert_eq!(st.parked_count(), snap.parked_count());
     assert_eq!(st.staged_parked_count(), snap.staged_parked_count());
     assert!(!st.take_adopted_parked());
-    assert_eq!(st.node_idx, snap.node_idx);
+    assert_eq!(st.slot_state, snap.slot_state);
+    assert_eq!(st.custom_node_idx, snap.custom_node_idx);
     assert_eq!(st.meta, snap.meta);
     assert_eq!(st.free, snap.free);
-    assert_eq!(st.curr_live_slots, snap.curr_live_slots);
+    assert_eq!(st.mounted_bits, snap.mounted_bits);
     assert_eq!(st.live_count(), snap.live_count());
     assert!(st.is_slot_parked(4, p_park));
     assert!(st.is_slot_parked(110, leaves[10]));

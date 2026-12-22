@@ -53,7 +53,7 @@ impl NodeFlags {
 
     #[doc(hidden)] pub const IN_FLOW: u32 = 1 << 25;
     #[doc(hidden)] pub const COLLAPSING: u32 = 1 << 26;
-    #[doc(hidden)] pub const MOVED_STUB: u32 = 1 << 27;
+    // Bit 27 unused.
     /// Flattened by the last commit rather than reused from a memo/virtual-list cache.
     #[doc(hidden)] pub const REBUILT: u32 = 1 << 28;
     /// Subset of `REBUILT` whose paint epoch changed after `preserve_unchanged_epochs`.

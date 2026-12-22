@@ -127,7 +127,7 @@ impl fmt::Debug for NodesIter<'_> {
 impl<'a> Iterator for NodesIter<'a> {
     type Item = &'a Node;
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(s) = self.bits.next_slot() {
             let n = &self.slots[s];
@@ -166,7 +166,7 @@ impl fmt::Debug for SlotNodesIter<'_> {
 impl<'a> Iterator for SlotNodesIter<'a> {
     type Item = (NodeSlot, &'a Node);
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(s) = self.bits.next_slot() {
             let n = &self.slots[s];
@@ -215,7 +215,7 @@ impl<'a> AliveBitsRevIter<'a> {
 impl Iterator for AliveBitsRevIter<'_> {
     type Item = NodeSlot;
 
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<NodeSlot> {
         loop {
             if self.cur_word != 0 {
@@ -330,6 +330,13 @@ impl TreeState {
         !self.exiting_slots.is_empty()
     }
 
+    /// Returns `true` when any live slot may carry `NodeGeomFlags::EXITING` (including synthetic
+    /// dense drag-preview snapshots backed by `exiting_boxes`).
+    #[inline(always)]
+    pub(super) fn may_have_exiting(&self) -> bool {
+        !self.exiting_slots.is_empty() || !self.exiting_boxes.is_empty()
+    }
+
     /// Exiting slot indices in exit order.
     #[inline(always)]
     #[doc(hidden)]
@@ -379,7 +386,7 @@ impl TreeState {
             slots: &self.slots,
             bits: AliveBitsIter::new(&self.alive, self.slots.len()),
             remaining: self.present_count,
-            present_only: true,
+            present_only: self.may_have_exiting(),
         }
     }
 
@@ -403,7 +410,7 @@ impl TreeState {
             slots: &self.slots,
             bits: AliveBitsIter::new(&self.alive, self.slots.len()),
             remaining: self.present_count,
-            present_only: true,
+            present_only: self.may_have_exiting(),
         }
     }
 

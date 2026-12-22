@@ -656,7 +656,7 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
     #[inline]
     fn node_mirror_id_key_unpruned<'a>(&self, n: &'a Node) -> Option<&'a str> {
         let key = n.key.as_deref()?;
-        (!n.is_moved_stub() && is_anchor_id(key) && self.scene.contains(n.id)).then_some(key)
+        (is_anchor_id(key) && self.scene.contains(n.id)).then_some(key)
     }
 
     fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {

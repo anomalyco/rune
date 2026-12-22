@@ -92,7 +92,6 @@ fn layout_flags_inline_transition_preserves_axis_bits_and_size_locks() {
             };
             let _ = &node;
             let stub = super::super::Node::tombstone();
-            assert!(!stub.is_moved_stub());
             assert!(!stub.has_inline_transition());
             assert_eq!(stub.transition(), None);
 
@@ -200,7 +199,6 @@ fn layout_flags_inline_instant_motion_preserves_axis_and_transition_bits() {
                     assert_eq!(node.opacity_motion(), opacity.then_some(Anim::INSTANT));
                     let _ = (vert, fwd);
                     let stub = super::super::Node::tombstone();
-                    assert!(!stub.is_moved_stub());
                     assert!(!stub.has_inline_cold());
                     assert_eq!(stub.frame_motion(), None);
                     assert_eq!(stub.opacity_motion(), None);

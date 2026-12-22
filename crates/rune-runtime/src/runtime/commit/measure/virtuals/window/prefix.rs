@@ -45,8 +45,7 @@ fn is_live_mounted_node(m: &Measurement<'_>, limit: usize, mut slot: usize) -> b
             return false;
         }
         let node = m.tree.node(slot);
-        if node.is_moved_stub()
-            || node.hidden()
+        if node.hidden()
             || m.tree.exiting_boxes.contains_key(&node.id)
             || m.layout.mounted_node_index(node.id.0) != Some(slot)
         {
@@ -79,9 +78,6 @@ fn is_live_scoped_short_key_target(
     let mut scope_idx: Option<usize> = None;
     let mut target_idx: Option<usize> = None;
     for (idx, n) in m.tree.iter_present_slot_nodes() {
-        if n.is_moved_stub() {
-            return false;
-        }
         let node_key = n.key.as_deref();
         if node_key == Some(scope) && scope_idx.replace(idx).is_some() {
             return false;

@@ -28,7 +28,6 @@ impl AuditCx<'_> {
                 None => (None, false, 1.0, false),
             };
             let hidden = parent_hidden
-                || n.is_moved_stub()
                 || n.hidden()
                 || n.a11y.hidden
                 || n.vis.opacity <= 0.01

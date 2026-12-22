@@ -223,7 +223,6 @@ use crate::runtime::semantic::SemanticView;
         let in_scene = !subtree_gone && view.scene_contains(n.id);
         let anc_s1 = parent.map_or(0u8, |p| cache.step1_flags[p]);
         let gone = (anc_s1 & S1_GONE) != 0
-            || n.is_moved_stub()
             || subtree_gone
             || is_exiting
             || !in_scene

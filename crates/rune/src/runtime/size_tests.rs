@@ -147,7 +147,6 @@ fn packed_node_flags_and_moved_stub_preserve_hidden_inert_selection_off_and_flow
     let hidden = find(&rt, "hidden-child");
     assert!(hidden.hidden() && hidden.inert() && hidden.selection_off() && hidden.flow() == crate::el::Flow::Rtl);
     let stub = Node::tombstone();
-    assert!(!stub.is_moved_stub());
     assert!(stub.id.0 == 0 && stub.cold.is_empty() && stub.key.is_none());
 
     let inert = find(&rt, "inert-child");

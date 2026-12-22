@@ -171,7 +171,7 @@ fn is_anchored_popup_modal(view: SemanticView<'_>, i: usize) -> bool {
 /// Whether node `j` and its ancestors pass non-modal accessibility visibility checks.
 #[doc(hidden)] pub fn in_tree_visible(view: SemanticView<'_>, j: usize) -> bool {
     let hidden = |n: &Node| {
-        n.is_moved_stub() || n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01
+        n.a11y.hidden || n.hidden() || n.vis.opacity <= 0.01
             || view.is_exiting(n.id) || !view.scene_contains(n.id)
     };
     if hidden(view.node(j)) { return false; }
