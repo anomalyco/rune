@@ -7,7 +7,8 @@ use crate::types::Display;
 
 use super::slot::{
     ANCESTORS_STALE_BIT, BoxLayout, CHILD_LEN_MASK, COMMIT_DIRTY_BIT, HAS_CTX_BIT,
-    HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, reserve_quarter_octave,
+    HIDDEN_CLEARED_BIT, MUTATED_BIT, OOF_ONLY_DIRTY_BIT, SlotId, SlotMeta, encode_style_flags,
+    reserve_quarter_octave,
 };
 use super::{
     CommitPhase, LayoutStore, ParkedSlotLayout, STATE_EXITING, STATE_MOUNTED, STATE_PARKED,
@@ -494,21 +495,22 @@ impl LayoutStore {
 
         let old_pos = self.styles[idx].position();
         let style_changed = self.styles[idx] != style;
-        if style_changed {
+        let style_flags = if style_changed {
             if is_preexisting_partial {
                 let prev = core::mem::replace(&mut self.styles[idx], style);
                 self.partial.style_undo.push((s, prev));
             } else if is_preexisting_full {
-                if !full_slot_recorded {
-                    self.record_full_slot_undo(s);
-                    full_slot_recorded = true;
-                }
+                if !full_slot_recorded { self.record_full_slot_undo(s); full_slot_recorded = true; }
                 let prev = core::mem::replace(&mut self.styles[idx], style);
                 self.full_undo.style_undo.push((s, prev));
             } else {
                 self.styles[idx] = style;
             }
-        }
+            encode_style_flags(self.styles[idx].compute_style_flags())
+        } else {
+            debug_assert_eq!(self.meta[idx].style_flags(), encode_style_flags(self.styles[idx].compute_style_flags()));
+            self.meta[idx].style_flags()
+        };
         let new_pos = self.styles[idx].position();
         let slot_display = self.styles[idx].display();
         if !self.grid_infos.is_empty()
@@ -668,13 +670,10 @@ impl LayoutStore {
         }
         self.meta[idx] = SlotMeta {
             child_start,
-            len_and_flags: child_len
-                | if has_measure { HAS_CTX_BIT } else { 0 }
-                | if now_mutated { MUTATED_BIT } else { 0 }
-                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 }
-                | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 }
-                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 }
-                | if now_hidden_cleared { HIDDEN_CLEARED_BIT } else { 0 },
+            len_and_flags: child_len | style_flags
+                | if has_measure { HAS_CTX_BIT } else { 0 } | if now_mutated { MUTATED_BIT } else { 0 }
+                | if now_commit_dirty { COMMIT_DIRTY_BIT } else { 0 } | if now_ancestors_stale { ANCESTORS_STALE_BIT } else { 0 }
+                | if now_oof_only { OOF_ONLY_DIRTY_BIT } else { 0 } | if now_hidden_cleared { HIDDEN_CLEARED_BIT } else { 0 },
         };
         if now_mutated && !was_mutated {
             self.mutated_slots.push(s);
@@ -791,7 +790,7 @@ impl LayoutStore {
         };
         let meta = SlotMeta {
             child_start,
-            len_and_flags: child_len
+            len_and_flags: child_len | encode_style_flags(style.compute_style_flags())
                 | if measure.is_some() { HAS_CTX_BIT } else { 0 }
                 | if mutated { MUTATED_BIT } else { 0 }
                 | if track_grids { COMMIT_DIRTY_BIT } else { 0 },

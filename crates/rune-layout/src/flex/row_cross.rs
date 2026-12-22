@@ -11,47 +11,22 @@ use crate::types::{
     SizingMode,
 };
 
-use super::fast_row::{FastChild, FastRowResumeState, PendingFastChild, resolve_fast_child};
+use super::fast_row::{FastChild, FastRowResumeState, PendingFastChild};
 use super::setup::{
-    EXTREME_LAYOUT_COORD, FastContainerBox, cleanup_fast_slice, is_finite_non_neg_rect,
-    opt_is_finite,
+    EXTREME_LAYOUT_COORD, cleanup_fast_slice, is_finite_non_neg_rect, opt_is_finite,
 };
 
 /// Closed-form single-shrink for an overflowing 2-active-child `Row`, matching `flexible.rs`.
 pub(super) fn try_shrink_two_child_row(
     store: &mut LayoutStore,
-    bx: &FastContainerBox,
     pair_idx: [usize; 2],
     shrink_active: usize,
     total_gap: f32,
     iw: f32,
-    auto_cross_eligible: bool,
     fast_base: usize,
 ) -> Option<f32> {
     if !iw.is_finite() || iw < 0.0 || iw > EXTREME_LAYOUT_COORD {
         return None;
-    }
-    if !auto_cross_eligible {
-        let resolve = |ci: usize| {
-            resolve_fast_child(
-                &store.styles[ci],
-                store.meta[ci],
-                bx.inner_w,
-                bx.main_pct,
-                bx.inner_h,
-                bx.inner_h,
-                bx.align_items,
-                false,
-                false,
-                false,
-                false,
-                true,
-                false,
-            )
-        };
-        let (fc0, fc1) = (resolve(pair_idx[0])?, resolve(pair_idx[1])?);
-        store.scratch.fast_children.truncate(fast_base);
-        store.scratch.fast_children.extend_from_slice(&[fc0, fc1]);
     }
     debug_assert_eq!(store.scratch.fast_children.len(), fast_base + 2);
     let (s_pos, o_pos) = (shrink_active, 1 - shrink_active);
@@ -62,11 +37,7 @@ pub(super) fn try_shrink_two_child_row(
     let cs_s = &store.styles[pair_idx[s_pos]];
     let (fs_s, min_raw) = (cs_s.flex_shrink(), cs_s.min_size().width.into_raw());
     let min_w_s = min_raw.value();
-    let rects_ok = |f: &FastChild| {
-        is_finite_non_neg_rect(f.padding)
-            && is_finite_non_neg_rect(f.border)
-            && is_finite_non_neg_rect(f.margin)
-    };
+    let rects_ok = |f: &FastChild| f.non_neg_pb() && is_finite_non_neg_rect(f.margin);
     if !fs_s.is_finite()
         || fs_s < 1.0
         || cs_s.flex_grow() != 0.0
@@ -74,8 +45,8 @@ pub(super) fn try_shrink_two_child_row(
         || !min_raw.is_length()
         || !min_w_s.is_finite()
         || min_w_s < 0.0
-        || !fc_s.flex_shrink_pos
-        || fc_o.flex_shrink_pos
+        || !fc_s.flex_shrink_pos()
+        || fc_o.flex_shrink_pos()
         || !rects_ok(&fc_s)
         || !rects_ok(&fc_o)
     {
@@ -165,22 +136,27 @@ pub(super) fn step_fast_row_measure_cross(
     child_out: &mut Option<LayoutOutput>,
 ) -> Option<StepOutcome> {
     if s.single_pass_waiting {
-        let p = s.pending.take().expect("fast row single-pass pending");
+        let _p = s.pending.take().expect("fast row single-pass pending");
+        let fc = solver.store.scratch.fast_children[(s.fast_base + s.single_pass_active) as usize];
         let lo = child_out.take().expect("fast row single-pass output");
         s.single_pass_waiting = false;
-        return finish_single_pass_row_child(solver, s, p.fc, lo);
+        return finish_single_pass_row_child(solver, s, fc, lo);
     }
-    if let Some(p) = s.pending.take() {
+    if s.pending.take().is_some() {
+        let slot_idx = (s.fast_base + s.active_cursor) as usize;
+        let fc = solver.store.scratch.fast_children[slot_idx];
         let lo = child_out.take().expect("fast row cross output");
-        let hyp_h = lo.size.height.max(p.fc.cpb_cross);
-        solver.store.scratch.fast_children[(s.fast_base + s.active_cursor) as usize].cross = hyp_h;
-        s.max_h = s.max_h.max(hyp_h + p.fc.margin.vertical_axis_sum());
+        let hyp_h = lo.size.height.max(fc.cpb_cross);
+        solver.store.scratch.fast_children[slot_idx].cross = hyp_h;
+        s.max_h = s.max_h.max(hyp_h + fc.margin.vertical_axis_sum());
         s.dom_cursor += 1;
         s.active_cursor += 1;
     }
     while s.dom_cursor < s.count {
         let child = SlotId(solver.store.curr_children[(s.child_start + s.dom_cursor) as usize]);
-        if solver.store.styles[child.0 as usize].box_generation_mode() == BoxGenerationMode::None {
+        if s.active_count != s.count
+            && solver.store.styles[child.0 as usize].box_generation_mode() == BoxGenerationMode::None
+        {
             s.dom_cursor += 1;
             continue;
         }
@@ -190,7 +166,7 @@ pub(super) fn step_fast_row_measure_cross(
             continue;
         }
         let fc = solver.store.scratch.fast_children[(s.fast_base + s.active_cursor) as usize];
-        if fc.is_auto_cross || fc.unmeasured_auto_cross {
+        if fc.is_auto_cross() || fc.unmeasured_auto_cross() {
             let mh = fc.margin.horizontal_axis_sum();
             let mv = fc.margin.vertical_axis_sum();
             let inp = LayoutInput {
@@ -212,9 +188,8 @@ pub(super) fn step_fast_row_measure_cross(
                 },
                 vertical_margins_are_collapsible: Line::FALSE,
             };
-            let Some(lo) = solver.try_eval_immediate(child, inp, false) else {
+            let Some(lo) = solver.try_eval_immediate_visible(child, &inp, false) else {
                 s.pending = Some(PendingFastChild {
-                    fc,
                     off_m: 0.0,
                     cx: 0.0,
                     cy: 0.0,
@@ -251,11 +226,10 @@ pub(super) fn step_fast_row_measure_cross(
             },
             vertical_margins_are_collapsible: Line::FALSE,
         };
-        if let Some(lo) = solver.try_eval_immediate(s.single_pass_slot, inp, false) {
+        if let Some(lo) = solver.try_eval_immediate_visible(s.single_pass_slot, &inp, false) {
             return finish_single_pass_row_child(solver, s, fc, lo);
         }
         s.pending = Some(PendingFastChild {
-            fc,
             off_m: 0.0,
             cx: 0.0,
             cy: 0.0,

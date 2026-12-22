@@ -6,9 +6,7 @@ use crate::geom::Size;
 use crate::style::LayoutStyle;
 use crate::types::{ClearState, DetailedGridInfo, DetailedLayoutInfo, Display, Layout};
 
-use super::slot::{
-    ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId,
-};
+use super::slot::{ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId, encode_style_flags};
 use super::{
     CommitPhase, LayoutStore, ParkedSlotLayout, STATE_PARKED, STATE_PARKED_EXITING,
     STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, UNMOUNTED, UniformDirtyEvent,
@@ -341,9 +339,8 @@ impl LayoutStore {
         if is_pre_full {
             let prev = core::mem::replace(&mut self.styles[idx], style);
             self.full_undo.style_undo.push((id.0, prev));
-        } else {
-            self.styles[idx] = style;
-        }
+        } else { self.styles[idx] = style; }
+        self.meta[idx].set_style_flags(encode_style_flags(self.styles[idx].compute_style_flags()));
         self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid
@@ -394,9 +391,8 @@ impl LayoutStore {
         if is_pre_full {
             let prev = core::mem::replace(&mut self.styles[idx], style);
             self.full_undo.style_undo.push((id.0, prev));
-        } else {
-            self.styles[idx] = style;
-        }
+        } else { self.styles[idx] = style; }
+        self.meta[idx].set_style_flags(encode_style_flags(self.styles[idx].compute_style_flags()));
         self.invalidate_cull_column_slot(id.0);
         self.clear_hidden_cleared(idx);
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {

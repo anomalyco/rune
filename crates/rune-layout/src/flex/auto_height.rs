@@ -289,7 +289,7 @@ fn two_pass_kdef_invariant_row_slow(store: &mut LayoutStore, node: SlotId) -> bo
             && cs.direction() == Direction::Ltr
             && cs.box_sizing() == BoxSizing::BorderBox
             && cs.aspect_ratio().is_none()
-            && cs.ignores_parent_height()
+            && meta.ignores_parent_height()
             && !cs.gap().height.into_raw().is_percent()
             && !(cs.overflow().x == Overflow::Scroll && cs.scrollbar_width() != 0.0)
             && align_items.keyword != AlignItemsKeyword::Baseline;
@@ -451,10 +451,9 @@ pub(super) fn auto_height_child_safe(
         // `compute_leaf_layout` passes `known.width` on `ComputeSize` and `Size::NONE` plus
         // `avail.width = known.width - inset_sum.width` on `PerformLayout`. Require zero
         // horizontal inset so callbacks such as `picture_size` see the identical width.
-        return fc.padding.left == 0.0
-            && fc.padding.right == 0.0
-            && fc.border.left == 0.0
-            && fc.border.right == 0.0
+        return fc.non_neg_pb()
+            && fc.inset[0] == 0.0
+            && fc.inset[2] == 0.0
             && (fc.overflow.y != Overflow::Scroll || fc.scrollbar_width == 0.0);
     }
     if let Some(&b) = store.scratch.height_mono.get(child.0 as usize) {
