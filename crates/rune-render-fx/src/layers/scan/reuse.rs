@@ -558,33 +558,17 @@ impl LayersScanReuseFxExt for crate::Renderer {
             if confirmed {
                 page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
                 page.skip_blur = true;
-            } else if valid {
-                page.capture_mode = super::blur_atlas::PageCaptureMode::Full;
-                page.skip_blur = false;
-                page.encoded_lost_gen = ctx.lost_gen;
-                page.encoded_error_gen = ctx.error_gen;
-                page.encode_sync.invalidate();
-                fx.slabs.reupload_projection_if_unconfirmed(
-                    slot_idx,
-                    ctx,
-                    &mut core.descriptor_commit,
-                );
             } else {
-                page.invalidate_render_reuse();
-                fx.slabs.reupload_projection_if_unconfirmed(
-                    slot_idx,
-                    ctx,
-                    &mut core.descriptor_commit,
-                );
-            }
-            for ts in fx.blur_atlas.pages[page_idx].tile_slots.iter().flatten() {
-                if fx.blur_atlas.pages[page_idx].capture_mode != super::blur_atlas::PageCaptureMode::Skip {
-                    fx.slabs.reupload_projection_if_unconfirmed(
-                        ts.slab_slot.index(),
-                        ctx,
-                        &mut core.descriptor_commit,
-                    );
-                }
+                // Kept-layer reuse cannot rebuild `capture_cmds`, capture vertices, or image/glyph
+                // capture bindings (cleared on prior `Skip` frames). Never flip to `Full` here
+                // (which would clear `page.view` to transparent with empty commands); instead leave
+                // existing GPU textures untouched for this frame and force the next frame off the
+                // kept-layer path into `prepare_blur_atlas`.
+                page.capture_valid = false;
+                page.capture_mode = super::blur_atlas::PageCaptureMode::Skip;
+                page.skip_blur = true;
+                page.occupied_tiles.clear();
+                page.encode_sync.invalidate();
             }
         }
         fx.slabs.flush_cached(staging, ctx, &mut core.descriptor_commit);

@@ -504,9 +504,41 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
         BlurAtlasPlan { pages }
     }
 
-    /// Validates that `Disposition::BlurAtlas` layer `index` has valid, format/fade-matched atlas,
-    /// scratch-pool, composite, and pipeline state on the `can_keep_unchanged_layers` fast path.
-    fn can_keep_blur_atlas_layer(&self, index: usize) -> bool {
+    /// Returns `true` when either no `BlurAtlas` pages are active or every active page has
+    /// confirmed capture/blur outputs, submitted capture projection descriptors, and intact
+    /// pipelines/scratch so kept-layer fast paths (`can_keep_unchanged_layers` and
+    /// `cycle_leaves_layers`) can safely hold the atlas in `PageCaptureMode::Skip`.
+    fn blur_atlas_pages_kept_ready(&self, staging: &rune_staging::Staging) -> bool {
+        let Some(layers) = self.layers.fx.layers_ref() else {
+            return true;
+        };
+        if !layers.blur_atlas.has_active() {
+            return true;
+        }
+        let layer_fmt = self.layer_format();
+        if !self.breakers.blur_atlas.working()
+            || !layers.blur_atlas.has_pipelines_for(layer_fmt, self.format, &self.extra)
+        {
+            return false;
+        }
+        let ctx = self.descriptor_ctx(staging);
+        let unsubmitted_flush = self
+            .uploads
+            .unsubmitted_flush
+            .load(std::sync::atomic::Ordering::Acquire);
+        let fade_stops = [
+            crate::hash_bits::f32_bits(self.fade_stops[0]),
+            crate::hash_bits::f32_bits(self.fade_stops[1]),
+        ];
+        layers.blur_atlas.active_pages().iter().all(|page| {
+            self.can_keep_blur_atlas_page(layers, page, layer_fmt, fade_stops, ctx, unsubmitted_flush)
+        })
+    }
+
+    /// Validates that `Disposition::BlurAtlas` layer `index` has valid, confirmed,
+    /// format/fade-matched atlas, scratch-pool, composite, and pipeline state on the
+    /// `can_keep_unchanged_layers` fast path.
+    fn can_keep_blur_atlas_layer(&self, index: usize, staging: &rune_staging::Staging) -> bool {
         let Some(layers) = self.layers.fx.layers_ref() else { return false };
         let layer_fmt = self.layer_format();
         if !self.breakers.blur_atlas.working()
@@ -520,14 +552,49 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
         let Some(page) = layers.blur_atlas.active_pages().get(page_idx) else {
             return false;
         };
+        let ctx = self.descriptor_ctx(staging);
+        let unsubmitted_flush = self
+            .uploads
+            .unsubmitted_flush
+            .load(std::sync::atomic::Ordering::Acquire);
         let fade_stops = [
             crate::hash_bits::f32_bits(self.fade_stops[0]),
             crate::hash_bits::f32_bits(self.fade_stops[1]),
         ];
+        self.can_keep_blur_atlas_page(layers, page, layer_fmt, fade_stops, ctx, unsubmitted_flush)
+    }
+}
+
+#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) trait LayersBlurAtlasPlanFxExt {
+    fn plan_blur_atlas(&mut self, p0: bool) -> BlurAtlasPlan;
+    fn blur_atlas_pages_kept_ready(&self, p0: &rune_staging::Staging) -> bool;
+    fn can_keep_blur_atlas_layer(&self, p0: usize, p1: &rune_staging::Staging) -> bool;
+}
+
+impl LayersBlurAtlasPlanPrivFxExt for crate::Renderer {
+    fn can_keep_blur_atlas_page(
+        &self,
+        layers: &Layers,
+        page: &super::AtlasPage,
+        layer_fmt: rune_gpu::TextureFormat,
+        fade_stops: [u32; 2],
+        ctx: super::super::descriptor::DescriptorCtx,
+        unsubmitted_flush: bool,
+    ) -> bool {
         if page.format != layer_fmt
             || !page.capture_valid
             || page.rendered_fade_stops != fade_stops
             || page.composite_binding != self.layers.bindings
+            || page.composite_slab_gen != layers.slabs.generation()
+            || !page.encode_sync.is_confirmed()
+            || unsubmitted_flush
+            || ctx.device_lost
+            || page.encoded_lost_gen != ctx.lost_gen
+            || page.encoded_error_gen != ctx.error_gen
+            || !layers
+                .slabs
+                .projection_is_submitted(page.capture.slab_slot.index(), ctx)
         {
             return false;
         }
@@ -570,15 +637,7 @@ impl LayersBlurAtlasPlanFxExt for crate::Renderer {
         }
         true
     }
-}
 
-#[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
-pub(crate) trait LayersBlurAtlasPlanFxExt {
-    fn plan_blur_atlas(&mut self, p0: bool) -> BlurAtlasPlan;
-    fn can_keep_blur_atlas_layer(&self, p0: usize) -> bool;
-}
-
-impl LayersBlurAtlasPlanPrivFxExt for crate::Renderer {
     #[inline]
     fn effective_atlas_max_dim(&self) -> u32 {
         #[cfg(any(test, feature = "test-hooks"))]
@@ -591,5 +650,14 @@ impl LayersBlurAtlasPlanPrivFxExt for crate::Renderer {
 
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 trait LayersBlurAtlasPlanPrivFxExt {
+    fn can_keep_blur_atlas_page(
+        &self,
+        p0: &Layers,
+        p1: &super::AtlasPage,
+        p2: rune_gpu::TextureFormat,
+        p3: [u32; 2],
+        p4: super::super::descriptor::DescriptorCtx,
+        p5: bool,
+    ) -> bool;
     fn effective_atlas_max_dim(&self) -> u32;
 }

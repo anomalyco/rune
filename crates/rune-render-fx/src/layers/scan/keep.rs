@@ -517,6 +517,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                 .is_some_and(element_shader::Cache::checking)
             || layers.has_pending_cache_renders()
             || layers.tiled.has_deferred_resize()
+            || !self.blur_atlas_pages_kept_ready(staging)
             || !layers.plan_guard.is_some_and(|g| {
                 let expected =
                     self.layer_plan_guard_with_lost(instance_len, viewport, staging.lost());
@@ -573,7 +574,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                 Disposition::Render { cache: Some(_), .. }
                 | Disposition::Cached { cache: None, .. } => return false,
                 Disposition::BlurAtlas { .. } => {
-                    if l.fade_stops.is_some() || !self.can_keep_blur_atlas_layer(i) {
+                    if l.fade_stops.is_some() || !self.can_keep_blur_atlas_layer(i, staging) {
                         return false;
                     }
                     any_target = true;

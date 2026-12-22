@@ -791,3 +791,192 @@ fn cohort_presizing_allocates_once_on_frame_1_caps_slack_at_1_25x_and_releases_a
     assert!(renderer.layers_fx().blur_pool.is_empty());
     assert_eq!(renderer.layers_fx().blur_atlas.bytes(), 0);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blur_atlas_recaptures_instead_of_clearing_empty_after_trim_unused_and_rest() {
+    use rune_render_fx::layers::blur_atlas::PageCaptureMode;
+    let Some(gpu) = blur_atlas_gpu(Gpu::test_headless_or_noop()) else { return };
+    rune_render_fx::layers::register_layer_effects();
+    let viewport = (256u32, 160u32);
+    let target = Offscreen::new(&gpu.device, viewport.0, viewport.1);
+    let images = ImageAtlas::default();
+    let clear = [0.0; 4];
+
+    let submit_draw = |renderer: &mut Renderer| {
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &target.view, clear);
+        renderer.submit(&gpu.queue, enc);
+        let _ = gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
+    };
+
+    // 1. Across Small (1.0), Direct (2.0), and Reduced (8.0) blur tiers: after a prior `Skip`
+    //    frame clears `page.capture_cmds`, `trim_unused()` and `give_back(false)` must force the
+    //    next frame (even when only an outside animation changes) out of kept-layer reuse so
+    //    `prepare_blur_atlas` rebuilds `capture_cmds` instead of clearing `page.view` empty.
+    for sigma in [1.0f32, 2.0, 8.0] {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let mut atlas = crate::text::TextSystem::default().atlas;
+        let mut instances = vec![
+            // Layer 0: static blurred element (`BlurAtlas`).
+            Instance::begin_layer([8.0, 8.0, 80.0, 80.0], NO_CLIP, LayerSpec { blur: sigma, ..Default::default() }),
+            super::tests::rect([8.0, 8.0, 80.0, 80.0], [0.9, 0.3, 0.2, 1.0]),
+            Instance::end_layer(),
+            // Layer 1: unrelated isolated layer touched on Frame 2 to drive a `Skip` capture pass.
+            Instance::begin_layer([120.0, 8.0, 32.0, 32.0], NO_CLIP, LayerSpec { opacity: 0.7, ..Default::default() }),
+            super::tests::rect([120.0, 8.0, 32.0, 32.0], [0.2, 0.5, 0.9, 1.0]),
+            Instance::end_layer(),
+            // Outside pulsing status dot overlapping the blurred background.
+            super::tests::rect([24.0, 24.0, 12.0, 12.0], [0.1, 0.9, 0.3, 1.0]),
+        ];
+        let dot_idx = instances.len() - 1;
+        let staging_of = |r: &Renderer| r.uploads.staging.as_ref().expect("staging").clone();
+
+        // Frame 1: initial Full capture + submit confirms `page.encode_sync` and projection slab.
+        renderer.next_instances(1, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert!(renderer.layers_fx().blur_atlas.has_active(), "sigma={sigma} must use BlurAtlas");
+        assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Full);
+        assert!(!renderer.layers_fx().blur_atlas.active_pages()[0].capture_cmds.is_empty());
+        submit_draw(&mut renderer);
+
+        // Frame 2: touch unrelated Layer 1 so `prepare_blur_atlas` runs with `PageCaptureMode::Skip`,
+        // clearing `page.capture_cmds` while `page.texture` stays valid and confirmed.
+        instances[4].fill = [0.3, 0.6, 0.8, 1.0];
+        renderer.next_instances(2, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Skip);
+        assert!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_cmds.is_empty());
+        submit_draw(&mut renderer);
+
+        // Frame 3: steady animation (only outside dot changes) stays on the kept-layer fast path.
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), viewport, &staging_of(&renderer)));
+        let prepares_steady = renderer.layers_fx().prepares;
+        instances[dot_idx].fill = [0.2, 0.8, 0.4, 1.0];
+        renderer.next_instances(3, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert_eq!(renderer.layers_fx().prepares, prepares_steady, "sigma={sigma}: steady outside edit keeps plan");
+        assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Skip);
+        assert!(renderer.layers_fx().blur_atlas.active_pages()[0].skip_blur);
+        submit_draw(&mut renderer);
+
+        // Periodic `trim_unused()` (~30 s) invalidates descriptor slab confirmation -> must reject
+        // kept-layer reuse and rebuild full `capture_cmds` on the very next frame.
+        renderer.trim_unused(&mut atlas.resident_caches, &images);
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), viewport, &staging_of(&renderer)), "sigma={sigma}: trim_unused() must fail-close kept-layer reuse for BlurAtlas");
+        instances[dot_idx].fill = [0.3, 0.7, 0.5, 1.0];
+        renderer.next_instances(4, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert!(renderer.layers_fx().prepares > prepares_steady, "sigma={sigma}: must re-prepare after trim_unused");
+        let page = &renderer.layers_fx().blur_atlas.active_pages()[0];
+        assert_eq!(page.capture_mode, PageCaptureMode::Full);
+        assert!(!page.capture_cmds.is_empty(), "sigma={sigma}: recapture after trim_unused must rebuild capture_cmds");
+        if sigma > 1.33 { assert!(!page.skip_blur, "sigma={sigma}: must re-run blur passes after Full recapture"); }
+        submit_draw(&mut renderer);
+
+        // Next frame returns cleanly to the kept-layer Skip fast path.
+        assert!(renderer.can_keep_unchanged_layers(instances.len(), viewport, &staging_of(&renderer)));
+        let prepares_recovered = renderer.layers_fx().prepares;
+        instances[dot_idx].fill = [0.4, 0.6, 0.6, 1.0];
+        renderer.next_instances(5, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert_eq!(renderer.layers_fx().prepares, prepares_recovered);
+        assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Skip);
+        submit_draw(&mut renderer);
+
+        // Same invariant across `give_back(false)` (idle rest) after `capture_cmds` cleared.
+        instances[4].fill = [0.4, 0.5, 0.7, 1.0];
+        renderer.next_instances(6, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_cmds.is_empty());
+        submit_draw(&mut renderer);
+        renderer.give_back(false, &mut atlas.resident_caches, &images);
+        assert!(!renderer.can_keep_unchanged_layers(instances.len(), viewport, &staging_of(&renderer)));
+        instances[dot_idx].fill = [0.5, 0.5, 0.7, 1.0];
+        renderer.next_instances(7, None, &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Full);
+        assert!(!renderer.layers_fx().blur_atlas.active_pages()[0].capture_cmds.is_empty());
+        submit_draw(&mut renderer);
+
+        // Dropping `blur_pool` on Direct/Reduced tiers also fails closed and recreates it next frame.
+        if sigma > 1.33 {
+            renderer.layers_fx_mut().release_blur_pool();
+            assert!(!renderer.can_keep_unchanged_layers(instances.len(), viewport, &staging_of(&renderer)));
+            instances[dot_idx].fill = [0.6, 0.4, 0.8, 1.0];
+            renderer.next_instances(8, None, &instances);
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+            assert!(!renderer.layers_fx().blur_pool.is_empty(), "sigma={sigma}: dropped blur_pool must be recreated");
+            assert!(!renderer.layers_fx().blur_atlas.active_pages()[0].skip_blur);
+            submit_draw(&mut renderer);
+        }
+    }
+
+    // 2. Partial-damage `cycle_leaves_layers()` fast path (disjoint pulsing dot) right after
+    //    `trim_unused()` must also exit kept-layer reuse and rebuild `capture_cmds`.
+    {
+        let mut renderer = Renderer::new(&gpu.device, OFFSCREEN_FORMAT);
+        renderer.attach_gpu(&gpu);
+        let copy_target = gpu.device.create_texture(&rune_gpu::TextureDescriptor {
+            label: Some("blur-atlas-trim-partial-target"),
+            size: rune_gpu::Extent3d { width: viewport.0, height: viewport.1, depth_or_array_layers: 1 },
+            mip_level_count: 1, sample_count: 1, dimension: rune_gpu::TextureDimension::D2, format: OFFSCREEN_FORMAT,
+            usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST | rune_gpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let copy_view = copy_target.create_view(&Default::default());
+        let mut atlas = crate::text::TextSystem::default().atlas;
+        let mut instances = vec![
+            Instance::begin_layer([8.0, 8.0, 80.0, 80.0], NO_CLIP, LayerSpec { blur: 8.0, ..Default::default() }),
+            super::tests::rect([8.0, 8.0, 80.0, 80.0], [0.9, 0.3, 0.2, 1.0]),
+            Instance::end_layer(),
+            Instance::begin_layer([104.0, 8.0, 24.0, 24.0], NO_CLIP, LayerSpec { opacity: 0.7, ..Default::default() }),
+            super::tests::rect([104.0, 8.0, 24.0, 24.0], [0.2, 0.5, 0.9, 1.0]),
+            Instance::end_layer(),
+        ];
+        for _ in 0..18 { instances.push(super::tests::rect([8.0, 120.0, 4.0, 4.0], [0.3, 0.3, 0.3, 1.0])); }
+        let dot_idx = instances.len() as u32;
+        instances.push(super::tests::rect([210.0, 110.0, 16.0, 16.0], [0.1, 0.9, 0.3, 1.0]));
+
+        for step in 1..=3u64 {
+            if step == 2 { instances[4].fill = [0.3, 0.6, 0.8, 1.0]; }
+            renderer.next_instances(if step == 1 { 1 } else { 2 }, None, &instances);
+            if step >= 2 {
+                renderer.arm_damage_culled(&gpu.device, &gpu.queue, &instances, &[[208, 108, 20, 20]], clear, viewport, OFFSCREEN_FORMAT, true);
+            }
+            renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            renderer.draw(&mut enc, &copy_view, clear);
+            let drawn = renderer.damage_drawn();
+            renderer.submit(&gpu.queue, enc);
+            let _ = gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
+            if step >= 2 { assert!(drawn.is_ok(), "step {step} damage_drawn failed: {drawn:?}"); }
+        }
+        instances[dot_idx as usize].fill = [0.2, 0.8, 0.4, 1.0];
+        let warm = renderer.arm_loop(&gpu.device, &gpu.queue, 2, &instances, &[dot_idx], clear, viewport, OFFSCREEN_FORMAT, true);
+        assert!(warm.is_ok() && renderer.cycle_leaves_layers());
+        renderer.next_instances(2, Some(vec![dot_idx]), &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        renderer.draw(&mut enc, &copy_view, clear);
+        let _ = renderer.damage_drawn();
+        renderer.submit(&gpu.queue, enc);
+        let _ = gpu.device.poll(rune_gpu::PollType::wait_indefinitely());
+        assert_eq!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_mode, PageCaptureMode::Skip);
+        assert!(renderer.layers_fx().blur_atlas.active_pages()[0].capture_cmds.is_empty());
+
+        renderer.trim_unused(&mut atlas.resident_caches, &images);
+        let prepares_before = renderer.layers_fx().prepares;
+        instances[dot_idx as usize].fill = [0.9, 0.8, 0.1, 1.0];
+        let armed = renderer.arm_loop(&gpu.device, &gpu.queue, 2, &instances, &[dot_idx], clear, viewport, OFFSCREEN_FORMAT, true);
+        assert!(armed.is_ok() && renderer.cycle_leaves_layers());
+        renderer.next_instances(2, Some(vec![dot_idx]), &instances);
+        renderer.prepare_ui(&gpu.device, &gpu.queue, &mut atlas, &instances, viewport);
+        assert!(renderer.layers_fx().prepares > prepares_before, "cycle_leaves_layers must re-prepare after trim_unused");
+        let page = &renderer.layers_fx().blur_atlas.active_pages()[0];
+        assert_eq!(page.capture_mode, PageCaptureMode::Full);
+        assert!(!page.capture_cmds.is_empty(), "cycle_leaves_layers recapture must rebuild capture_cmds");
+        assert!(!page.skip_blur);
+    }
+}
