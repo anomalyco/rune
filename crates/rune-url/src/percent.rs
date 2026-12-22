@@ -285,45 +285,66 @@ impl<'a> PercentDecode<'a> {
     /// if decoding is a no-op.
     #[must_use]
     pub fn if_any(&self) -> Option<Vec<u8>> {
-        let mut i = 0;
-        while i + 2 < self.bytes.len() {
-            if self.bytes[i] == b'%'
-                && from_hex_digit(self.bytes[i + 1]).is_some()
-                && from_hex_digit(self.bytes[i + 2]).is_some()
-            {
-                let mut out = Vec::with_capacity(self.bytes.len() - 2);
-                out.extend_from_slice(&self.bytes[..i]);
-                let rest = Self {
-                    bytes: &self.bytes[i..],
-                };
-                out.extend(rest);
-                return Some(out);
+        let bytes = self.bytes;
+        let mut scan = 0;
+        let (first, first_byte) = loop {
+            let off = bytes[scan..].iter().position(|&b| b == b'%')?;
+            let pos = scan + off;
+            if pos + 2 >= bytes.len() {
+                return None;
             }
-            i += 1;
+            if let (Some(hi), Some(lo)) =
+                (from_hex_digit(bytes[pos + 1]), from_hex_digit(bytes[pos + 2]))
+            {
+                break (pos, (hi << 4) | lo);
+            }
+            scan = pos + 1;
+        };
+        let mut out = Vec::with_capacity(bytes.len() - 2);
+        out.extend_from_slice(&bytes[..first]);
+        out.push(first_byte);
+        let mut cursor = first + 3;
+        while let Some(off) = bytes[cursor..].iter().position(|&b| b == b'%') {
+            let pos = cursor + off;
+            out.extend_from_slice(&bytes[cursor..pos]);
+            if pos + 2 < bytes.len()
+                && let (Some(hi), Some(lo)) =
+                    (from_hex_digit(bytes[pos + 1]), from_hex_digit(bytes[pos + 2]))
+            {
+                out.push((hi << 4) | lo);
+                cursor = pos + 3;
+            } else {
+                out.push(b'%');
+                cursor = pos + 1;
+            }
         }
-        None
+        out.extend_from_slice(&bytes[cursor..]);
+        Some(out)
     }
 
     /// Decodes strictly, returning `None` if any `%` is not followed by two ASCII hex digits.
     #[cfg_attr(not(feature = "std"), allow(dead_code))]
     #[must_use]
     pub(crate) fn decode_strict(self) -> Option<Cow<'a, [u8]>> {
-        if !self.bytes.contains(&b'%') {
-            return Some(Cow::Borrowed(self.bytes));
+        let bytes = self.bytes;
+        let Some(first) = bytes.iter().position(|&b| b == b'%') else {
+            return Some(Cow::Borrowed(bytes));
+        };
+        let hi = from_hex_digit(*bytes.get(first + 1)?)?;
+        let lo = from_hex_digit(*bytes.get(first + 2)?)?;
+        let mut out = Vec::with_capacity(bytes.len() - 2);
+        out.extend_from_slice(&bytes[..first]);
+        out.push((hi << 4) | lo);
+        let mut cursor = first + 3;
+        while let Some(off) = bytes[cursor..].iter().position(|&b| b == b'%') {
+            let pos = cursor + off;
+            let hi = from_hex_digit(*bytes.get(pos + 1)?)?;
+            let lo = from_hex_digit(*bytes.get(pos + 2)?)?;
+            out.extend_from_slice(&bytes[cursor..pos]);
+            out.push((hi << 4) | lo);
+            cursor = pos + 3;
         }
-        let mut out = Vec::with_capacity(self.bytes.len());
-        let mut i = 0;
-        while i < self.bytes.len() {
-            if self.bytes[i] == b'%' {
-                let hi = from_hex_digit(*self.bytes.get(i + 1)?)?;
-                let lo = from_hex_digit(*self.bytes.get(i + 2)?)?;
-                out.push((hi << 4) | lo);
-                i += 3;
-            } else {
-                out.push(self.bytes[i]);
-                i += 1;
-            }
-        }
+        out.extend_from_slice(&bytes[cursor..]);
         Some(Cow::Owned(out))
     }
 

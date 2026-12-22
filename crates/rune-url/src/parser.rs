@@ -1,22 +1,26 @@
 //! Explicit WHATWG URL state machine parser (WHATWG URL Standard §4.3).
 
 pub(crate) mod builder;
+#[cfg(test)]
+mod fast_parse_tests;
 
 use alloc::borrow::ToOwned;
 use alloc::string::String;
-use alloc::vec::Vec;
 use core::mem;
 
 use crate::Url;
 use crate::error::ParseError;
 use crate::host::{Host, parse_host};
-use crate::percent::{CONTROLS, FRAGMENT, PATH, QUERY, SPECIAL_QUERY, USERINFO};
+use crate::percent::{AsciiSet, CONTROLS, FRAGMENT, PATH, QUERY, SPECIAL_QUERY, USERINFO};
 
 use builder::{
-    ParsedPath, UrlBuilder, default_port, encode_char, is_normalized_windows_drive_letter,
-    is_windows_drive_letter, path_from_url, preprocess_input, push_path_segment, shorten_path,
+    BuilderPath, FlatUrlBuilder, default_port, encode_char, is_normalized_windows_drive_letter,
+    is_windows_drive_letter, preprocess_input, push_flat_path_segment, shorten_flat_path,
     starts_with_windows_drive_letter,
 };
+
+const PATH_RUN: &AsciiSet = &PATH.add(b'/');
+const SPECIAL_PATH_RUN: &AsciiSet = &PATH_RUN.add(b'\\');
 
 /// Parses `input` as a WHATWG URL, optionally resolved against `base`.
 pub(crate) fn parse_url(input: &str, base: Option<&Url>) -> Result<Url, ParseError> {
@@ -26,7 +30,7 @@ pub(crate) fn parse_url(input: &str, base: Option<&Url>) -> Result<Url, ParseErr
         pointer: 0,
         state: State::SchemeStart,
         base,
-        url: UrlBuilder::new(),
+        url: FlatUrlBuilder::new(),
         buffer: String::new(),
         at_sign_seen: false,
         inside_brackets: false,
@@ -72,7 +76,7 @@ struct Parser<'a> {
     pointer: usize,
     state: State,
     base: Option<&'a Url>,
-    url: UrlBuilder,
+    url: FlatUrlBuilder,
     buffer: String,
     at_sign_seen: bool,
     inside_brackets: bool,
@@ -82,6 +86,9 @@ struct Parser<'a> {
 impl<'a> Parser<'a> {
     fn run(&mut self) -> Result<(), ParseError> {
         loop {
+            if self.fast_forward_ascii() {
+                continue;
+            }
             let c = self.input[self.pointer..].chars().next();
             match self.step(c)? {
                 Control::Continue => match c {
@@ -92,6 +99,45 @@ impl<'a> Parser<'a> {
                 Control::Done => return Ok(()),
             }
         }
+    }
+
+    /// Bulk-copies a contiguous run of unencoded, non-delimiter ASCII bytes in `Path`, `Query`,
+    /// or `Fragment` state, leaving leading `.` in `Path` for normal dot-segment handling.
+    fn fast_forward_ascii(&mut self) -> bool {
+        let bytes = self.input.as_bytes();
+        let start = self.pointer;
+        if start >= bytes.len() {
+            return false;
+        }
+        let set = match self.state {
+            State::Path if self.buffer.is_empty() && bytes[start] == b'.' => return false,
+            State::Path if self.url.is_special() => SPECIAL_PATH_RUN,
+            State::Path => PATH_RUN,
+            State::Query if self.url.is_special() => SPECIAL_QUERY,
+            State::Query => QUERY,
+            State::Fragment => FRAGMENT,
+            _ => return false,
+        };
+        let len = bytes[start..]
+            .iter()
+            .position(|&b| set.should_percent_encode(b))
+            .unwrap_or(bytes.len() - start);
+        if len == 0 {
+            return false;
+        }
+        let run = &self.input[start..start + len];
+        match self.state {
+            State::Path => self.buffer.push_str(run),
+            State::Query => self.url.query.get_or_insert_with(String::new).push_str(run),
+            State::Fragment => self
+                .url
+                .fragment
+                .get_or_insert_with(String::new)
+                .push_str(run),
+            _ => unreachable!("fast-forward handles only Path, Query, and Fragment"),
+        }
+        self.pointer = start + len;
+        true
     }
 
     #[inline]
@@ -138,7 +184,7 @@ impl<'a> Parser<'a> {
         if let Some(ch) = c
             && ch.is_ascii_alphabetic()
         {
-            self.buffer.push(ch.to_ascii_lowercase());
+            self.url.scheme.push_ascii(ch.to_ascii_lowercase() as u8);
             self.state = State::Scheme;
             Control::Continue
         } else {
@@ -150,15 +196,16 @@ impl<'a> Parser<'a> {
     fn step_scheme(&mut self, c: Option<char>) -> Control {
         match c {
             Some(ch) if ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '.') => {
-                self.buffer.push(ch.to_ascii_lowercase());
+                self.url.scheme.push_ascii(ch.to_ascii_lowercase() as u8);
                 Control::Continue
             }
             Some(':') => {
-                self.url.scheme = mem::take(&mut self.buffer);
-                if self.url.scheme == "file" {
+                if self.url.scheme.as_str() == "file" {
                     self.state = State::File;
                 } else if self.url.is_special()
-                    && self.base.is_some_and(|b| b.scheme() == self.url.scheme)
+                    && self
+                        .base
+                        .is_some_and(|b| b.scheme() == self.url.scheme.as_str())
                 {
                     self.state = State::SpecialRelativeOrAuthority;
                 } else if self.url.is_special() {
@@ -167,13 +214,13 @@ impl<'a> Parser<'a> {
                     self.state = State::PathOrAuthority;
                     self.pointer += 1;
                 } else {
-                    self.url.path = ParsedPath::Opaque(String::new());
+                    self.url.path = BuilderPath::Opaque(String::new());
                     self.state = State::OpaquePath;
                 }
                 Control::Continue
             }
             _ => {
-                self.buffer.clear();
+                self.url.scheme.clear();
                 self.state = State::NoScheme;
                 self.pointer = 0;
                 Control::Reconsume
@@ -189,8 +236,8 @@ impl<'a> Parser<'a> {
             if c != Some('#') {
                 return Err(ParseError::RelativeUrlWithCannotBeABaseBase);
             }
-            self.url.scheme = base.scheme().to_owned();
-            self.url.path = path_from_url(base);
+            self.url.scheme.set_str(base.scheme());
+            self.url.path = BuilderPath::from_url(base);
             self.url.query = base.query().map(ToOwned::to_owned);
             self.url.fragment = Some(String::new());
             self.state = State::Fragment;
@@ -227,13 +274,13 @@ impl<'a> Parser<'a> {
 
     fn step_relative(&mut self, c: Option<char>) -> Control {
         let base = self.base.expect("Relative state requires base URL");
-        self.url.scheme = base.scheme().to_owned();
+        self.url.scheme.set_str(base.scheme());
         if c == Some('/') || (self.url.is_special() && c == Some('\\')) {
             self.state = State::RelativeSlash;
             return Control::Continue;
         }
         self.url.copy_authority_from(base);
-        self.url.path = path_from_url(base);
+        self.url.path = BuilderPath::from_url(base);
         match c {
             Some('?') => self.enter_query(),
             Some('#') => {
@@ -241,10 +288,11 @@ impl<'a> Parser<'a> {
                 self.enter_fragment()
             }
             Some(_) => {
-                shorten_path(&self.url.scheme, match &mut self.url.path {
-                    ParsedPath::List(list) => list,
-                    ParsedPath::Opaque(_) => unreachable!("relative base has list path"),
-                });
+                let flat = match &mut self.url.path {
+                    BuilderPath::List(flat) => flat,
+                    BuilderPath::Opaque(_) => unreachable!("relative base has list path"),
+                };
+                shorten_flat_path(self.url.scheme.as_str(), flat);
                 self.state = State::Path;
                 Control::Reconsume
             }
@@ -266,7 +314,7 @@ impl<'a> Parser<'a> {
             return Control::Continue;
         }
         self.url.copy_authority_from(base);
-        self.url.path = ParsedPath::List(Vec::new());
+        self.url.path = BuilderPath::List(String::new());
         self.state = State::Path;
         Control::Reconsume
     }
@@ -371,7 +419,8 @@ impl<'a> Parser<'a> {
         if self.is_authority_end(c) {
             if !self.buffer.is_empty() {
                 let port = self.buffer.parse::<u16>().map_err(|_| ParseError::InvalidPort)?;
-                self.url.port = (default_port(&self.url.scheme) != Some(port)).then_some(port);
+                self.url.port =
+                    (default_port(self.url.scheme.as_str()) != Some(port)).then_some(port);
                 self.buffer.clear();
             }
             self.state = State::PathStart;
@@ -381,7 +430,7 @@ impl<'a> Parser<'a> {
     }
 
     fn step_file(&mut self, c: Option<char>) -> Control {
-        self.url.scheme = String::from("file");
+        self.url.scheme.set_str("file");
         self.url.clear_host(true);
         if matches!(c, Some('/' | '\\')) {
             self.state = State::FileSlash;
@@ -391,7 +440,7 @@ impl<'a> Parser<'a> {
             && base.scheme() == "file"
         {
             self.url.copy_host_from(base);
-            self.url.path = path_from_url(base);
+            self.url.path = BuilderPath::from_url(base);
             return match c {
                 Some('?') => self.enter_query(),
                 Some('#') => {
@@ -401,9 +450,9 @@ impl<'a> Parser<'a> {
                 Some(_) => {
                     self.url.query = None;
                     if starts_with_windows_drive_letter(self.remaining()) {
-                        self.url.path = ParsedPath::List(Vec::new());
+                        self.url.path = BuilderPath::List(String::new());
                     } else {
-                        shorten_path("file", self.url.path_list_mut());
+                        shorten_flat_path("file", self.url.path_list_mut());
                     }
                     self.state = State::Path;
                     Control::Reconsume
@@ -431,7 +480,9 @@ impl<'a> Parser<'a> {
                 && let Some(first) = base.first_path_segment()
                 && is_normalized_windows_drive_letter(first)
             {
-                self.url.path_list_mut().push(first.to_owned());
+                let flat = self.url.path_list_mut();
+                flat.push('/');
+                flat.push_str(first);
             }
         }
         self.state = State::Path;
@@ -491,12 +542,12 @@ impl<'a> Parser<'a> {
     fn step_path(&mut self, c: Option<char>) -> Control {
         let is_sep = c == Some('/') || (self.url.is_special() && c == Some('\\'));
         if c.is_none() || is_sep || matches!(c, Some('?' | '#')) {
-            let scheme = &self.url.scheme;
-            let segments = match &mut self.url.path {
-                ParsedPath::List(list) => list,
-                ParsedPath::Opaque(_) => unreachable!("path state uses list path"),
+            let scheme = self.url.scheme.as_str();
+            let flat = match &mut self.url.path {
+                BuilderPath::List(flat) => flat,
+                BuilderPath::Opaque(_) => unreachable!("path state uses list path"),
             };
-            push_path_segment(scheme, segments, &mut self.buffer, is_sep);
+            push_flat_path_segment(scheme, flat, &mut self.buffer, is_sep);
             return match c {
                 Some('?') => self.enter_query(),
                 Some('#') => self.enter_fragment(),
