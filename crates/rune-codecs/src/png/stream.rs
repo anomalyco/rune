@@ -9,13 +9,71 @@ use alloc::vec::Vec;
 
 use rune_deflate::{InflateScratch, ZlibInflater};
 
-use crate::error::{map_deflate_err, try_alloc_zeroed};
+use crate::error::map_deflate_err;
 use crate::{AlphaMode, CodecError, DecodeLimits};
 
 use super::PngInfo;
 use super::chunks::{ChunkCursor, ChunkRun, ParseMode, parse_png};
 use super::filter::unfilter_row;
 use super::pixel::{PaletteLut, expand_row_rgb8, expand_row_rgba8};
+
+/// Reusable per-scanline scratch buffers retained across sequential frames (such as APNG).
+///
+/// [`ZlibInflater`] does not currently expose a public reset API, so only these `Vec<u8>`
+/// capacities are retained here; callers clear and re-check limits before each frame.
+#[derive(Debug, Default)]
+pub(crate) struct RowPumpScratch {
+    pub(crate) raw_row: Vec<u8>,
+    pub(crate) prev_row: Vec<u8>,
+    pub(crate) cur_row: Vec<u8>,
+    pub(crate) row_out: Vec<u8>,
+    pub(crate) data: Vec<u8>,
+}
+
+/// Configuration for creating a [`ZlibRowPump`] over one PNG/APNG [`ChunkRun`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct RowPumpSpec {
+    pub(crate) run: ChunkRun,
+    pub(crate) verify_crc: bool,
+    pub(crate) max_row_bytes: usize,
+    pub(crate) bpp: usize,
+    pub(crate) expected_raw: u64,
+    pub(crate) max_bytes: usize,
+}
+
+/// Clears `buf` and reserves at least `cap` bytes without shrinking existing capacity, enforcing
+/// `max_bytes` even when `buf` already holds sufficient capacity.
+#[inline]
+pub(crate) fn reuse_vec(
+    buf: &mut Vec<u8>,
+    cap: usize,
+    max_bytes: usize,
+) -> Result<(), CodecError> {
+    buf.clear();
+    if cap > (isize::MAX as usize) {
+        return Err(CodecError::MemoryLimitExceeded { needed: None, max: max_bytes });
+    }
+    if cap > max_bytes {
+        return Err(CodecError::MemoryLimitExceeded { needed: Some(cap), max: max_bytes });
+    }
+    if buf.capacity() < cap {
+        buf.try_reserve_exact(cap).map_err(|_| CodecError::OutOfMemory)?;
+    }
+    Ok(())
+}
+
+/// Clears `buf` and fills it with `len` zero bytes without shrinking existing capacity, enforcing
+/// `max_bytes` even when `buf` already holds sufficient capacity.
+#[inline]
+pub(crate) fn reuse_zeroed(
+    buf: &mut Vec<u8>,
+    len: usize,
+    max_bytes: usize,
+) -> Result<(), CodecError> {
+    reuse_vec(buf, len, max_bytes)?;
+    buf.resize(len, 0);
+    Ok(())
+}
 
 /// Shared incremental zlib scanline pump reading one filtered PNG/APNG scanline at a time from a
 /// [`ChunkRun`] into bounded single-row scratch buffers.
@@ -53,29 +111,50 @@ impl<'a> ZlibRowPump<'a> {
         expected_raw: u64,
         max_bytes: usize,
     ) -> Result<Self, CodecError> {
-        if run.is_empty() {
+        let spec = RowPumpSpec { run, verify_crc, max_row_bytes, bpp, expected_raw, max_bytes };
+        Self::with_scratch(bytes, spec, &mut RowPumpScratch::default())
+    }
+
+    /// Like [`Self::new`], reusing and zeroing the scanline buffers held in `scratch`.
+    ///
+    /// Call [`Self::return_scratch`] when done to retain those capacities for a later frame.
+    pub(crate) fn with_scratch(
+        bytes: &'a [u8],
+        spec: RowPumpSpec,
+        scratch: &mut RowPumpScratch,
+    ) -> Result<Self, CodecError> {
+        if spec.run.is_empty() {
             return Err(CodecError::UnexpectedEof);
         }
-        let max_stride = max_row_bytes
+        let max_stride = spec
+            .max_row_bytes
             .checked_add(1)
-            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: max_bytes })?;
-        let raw_row = try_alloc_zeroed(max_stride, max_bytes)?;
-        let prev_row = try_alloc_zeroed(max_row_bytes, max_bytes)?;
-        let cur_row = try_alloc_zeroed(max_row_bytes, max_bytes)?;
+            .ok_or(CodecError::MemoryLimitExceeded { needed: None, max: spec.max_bytes })?;
+        reuse_zeroed(&mut scratch.raw_row, max_stride, spec.max_bytes)?;
+        reuse_zeroed(&mut scratch.prev_row, spec.max_row_bytes, spec.max_bytes)?;
+        reuse_zeroed(&mut scratch.cur_row, spec.max_row_bytes, spec.max_bytes)?;
         Ok(Self {
             bytes,
-            cursor: ChunkCursor::new(run, verify_crc),
+            cursor: ChunkCursor::new(spec.run, spec.verify_crc),
             cur_start: 0,
             cur_end: 0,
-            inflater: ZlibInflater::new_with_limit(expected_raw),
-            raw_row,
-            prev_row,
-            cur_row,
-            bpp,
-            max_bytes,
+            inflater: ZlibInflater::new_with_limit(spec.expected_raw),
+            raw_row: core::mem::take(&mut scratch.raw_row),
+            prev_row: core::mem::take(&mut scratch.prev_row),
+            cur_row: core::mem::take(&mut scratch.cur_row),
+            bpp: spec.bpp,
+            max_bytes: spec.max_bytes,
             has_prev: false,
             verified_end: false,
         })
+    }
+
+    /// Returns the scanline scratch allocations into `scratch` for reuse by a later frame.
+    #[inline]
+    pub(crate) fn return_scratch(self, scratch: &mut RowPumpScratch) {
+        scratch.raw_row = self.raw_row;
+        scratch.prev_row = self.prev_row;
+        scratch.cur_row = self.cur_row;
     }
 
     fn current_chunk(&mut self) -> Result<&'a [u8], CodecError> {
@@ -163,12 +242,6 @@ impl<'a> ZlibRowPump<'a> {
         }
         self.verified_end = true;
         Ok(())
-    }
-
-    /// Consumes the pump after all expected rows have been read and runs [`Self::verify_zlib_end`].
-    #[inline]
-    pub(crate) fn finish(mut self) -> Result<(), CodecError> {
-        self.verify_zlib_end()
     }
 }
 

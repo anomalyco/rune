@@ -66,6 +66,19 @@ const fn premul_px(r: u8, g: u8, b: u8, a: u8) -> [u8; 4] {
     }
 }
 
+/// Premultiplies packed RGBA8 pixels in place using [`premul_px`], matching [`expand_row_rgba8`].
+///
+/// Any trailing bytes past a multiple of 4 are ignored.
+#[inline]
+pub(crate) fn premultiply_rgba8_in_place(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        let a = px[3];
+        if a != 255 {
+            px.copy_from_slice(&premul_px(px[0], px[1], px[2], a));
+        }
+    }
+}
+
 /// Expands one unfiltered PNG scanline of `width` pixels directly into packed RGBA8 (`width * 4`
 /// bytes), fusing `tRNS`, 16-to-8-bit rounding, and optional alpha premultiplication.
 pub(crate) fn expand_row_rgba8(
