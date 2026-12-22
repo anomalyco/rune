@@ -6,7 +6,7 @@ fn focused() -> (Runtime<App>, NodeId) {
     rt.window_focus(true);
     send(&mut rt);
     let id = node(&rt, "docked-card/editor");
-    let path = rt.tree.nodes[rt.tree.node_index[&id]].path.to_string();
+    let path = rt.tree.node(rt.tree.slot_of_id(id).unwrap()).path.to_string();
     rt.set_focus(Some(path), true);
     rt.frame(0.0);
     assert_eq!(rt.motion.launches().placeholder_alpha(id, rt.t, false), 0.0);

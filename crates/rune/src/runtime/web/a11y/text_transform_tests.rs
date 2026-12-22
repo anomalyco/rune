@@ -216,8 +216,8 @@ fn caret_browse_utf16_offsets_align_with_cased_and_uncopied_authored_dom_text() 
     let dom_u16_len = cb.text.encode_utf16().count();
 
     // Empty slice inside expanded "SS" must still return "" (never widen to "ß").
-    let node_idx = rt.core().tree.nodes.iter().position(|n| n.path.ends_with("cb")).unwrap();
-    let spec = rt.core().tree.nodes[node_idx].text_spec().unwrap();
+    let node_idx = rt.core().tree.find_slot(|n| n.path.ends_with("cb")).unwrap();
+    let spec = rt.core().tree.node(node_idx).text_spec().unwrap();
     assert!(spec.content.contains("STRASSE"), "shown content is uppercased: {:?}", spec.content);
     let ss_mid = spec.content.find("SS").expect("expanded SS") + 1;
     assert_eq!(clean_slice(spec, ss_mid, ss_mid), "");

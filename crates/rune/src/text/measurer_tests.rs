@@ -121,7 +121,7 @@ impl TextMeasurer for MockGridMeasurer {
 }
 
 fn node_rect<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
-    let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key}"));
+    let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key}"));
     rt.node_target(i)
 }
 
@@ -369,11 +369,11 @@ fn custom_measurer_fallback_secure_masking_and_text_geometry_precedence() {
     assert_eq!(node_rect(&rt_c, "rich"), node_rect(&rt_n, "rich"));
     assert_eq!(node_rect(&rt_c, "bidi"), node_rect(&rt_n, "bidi"));
     assert!(matches!(
-        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout(),
+        rt_c.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("rich")).unwrap().text_layout(),
         Some(TextLayout::Single(_))
     ));
     assert!(matches!(
-        rt_c.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout(),
+        rt_c.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("bidi")).unwrap().text_layout(),
         Some(TextLayout::Single(_))
     ));
 
@@ -433,11 +433,9 @@ fn custom_text_inline_links_hit_test_hover_and_open_url() {
 
     let idx = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("lnk"))
+        .find_slot(|n| n.key.as_deref() == Some("lnk"))
         .expect("lnk node");
-    assert!(matches!(rt.tree.nodes[idx].text_layout(), Some(TextLayout::Custom(_))));
+    assert!(matches!(rt.tree.node(idx).text_layout(), Some(TextLayout::Custom(_))));
     assert_eq!(rt.core().text.shaped, 0);
 
     let r = node_rect(&rt, "lnk");
@@ -554,8 +552,8 @@ fn custom_text_truncate_and_max_lines_elision_emits_ellipsis() {
     ] {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap_or_else(|| panic!("missing node {key}"));
         assert!(matches!(node.text_layout(), Some(TextLayout::Custom(_))), "{key} must stay Custom");
@@ -617,7 +615,7 @@ fn custom_text_max_lines_preserves_hard_break_before_empty_line_and_falls_back_o
             (1, "a\n…".to_owned(), "…".to_owned()),
         ]
     );
-    let blank_node = rt_ok.tree.nodes.iter().find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
+    let blank_node = rt_ok.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
     assert!(matches!(blank_node.text_layout(), Some(TextLayout::Custom(_))));
     assert_eq!(blank_node.elided.expect("blank_nl elided").head, 2);
 
@@ -659,7 +657,7 @@ fn custom_text_max_lines_preserves_hard_break_before_empty_line_and_falls_back_o
         text_runs(&out_empty.snapshot, "clamp_one"),
         vec![(0, "ab".to_owned(), "ab".to_owned())]
     );
-    let empty_blank = rt_empty.tree.nodes.iter().find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
+    let empty_blank = rt_empty.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("blank_nl")).expect("blank_nl");
     assert_eq!(empty_blank.elided.expect("blank_nl elided").ellipsis_len, 0);
     assert_eq!(
         text_runs(&out_empty.snapshot, "blank_nl"),
@@ -766,7 +764,7 @@ fn custom_measurer_declines_fixed_rtl_so_nowrap_aligns_right() {
     let snap = rt.frame_snapshot(0.0).snapshot;
     let base_snap = base.frame_snapshot(0.0).snapshot;
 
-    let node_of = |key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    let node_of = |key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
     assert!(matches!(node_of("rtl_digits").text_layout(), Some(TextLayout::Single(_))));
     assert!(matches!(node_of("ltr_digits").text_layout(), Some(TextLayout::Custom(_))));
 

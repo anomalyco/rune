@@ -53,7 +53,7 @@ fn climb(at: &[f64], width: f32) -> (Vec<f32>, Vec<f32>) {
     rt.frame(0.0);
     for _ in 0..60 { rt.frame(1.0 / 120.0); }
     let top = |rt: &Runtime<Chat>| rt.elements().into_iter().find(|e| e.key.as_deref() == Some("r0")).unwrap().rect[1];
-    let reply = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reply")).unwrap().id;
+    let reply = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("reply")).unwrap().id;
     let (mut ys, mut lags, mut next, mut t) = (Vec::new(), Vec::new(), 0, 0.0);
     let end = at.last().copied().unwrap_or(0.0) + 1.5;
     while t < end {
@@ -94,8 +94,8 @@ fn only_a_row_ending_in_its_wrapped_text_holds_back_the_last_line() {
     rt.update(|s, _| s.text = "One two three four five six seven eight nine ten eleven twelve thirteen fourteen fifteen sixteen ends short.".to_owned());
     rt.frame(0.0);
     let target = |key: &str| {
-        let i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-        let n = &rt.tree.nodes[i];
+        let i = rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.tree.node(i);
         let nt = rt.node_target(i);
         (rt.motion.grows.get(&n.id).unwrap().target, nt[3] - nt[1])
     };

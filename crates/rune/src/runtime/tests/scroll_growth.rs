@@ -222,7 +222,7 @@ fn a_window_resize_lands_rewrapped_rows_under_a_pinned_tail() {
         end("viewport") - end("last")
     };
     let rest = gap(&rt);
-    let first = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("first")).unwrap().id;
+    let first = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("first")).unwrap().id;
     let before = rt.motion.grows[&first].h;
     // One step a frame, as a person drags the corner.
     for w in (420..600).rev().step_by(6) {
@@ -235,7 +235,7 @@ fn a_window_resize_lands_rewrapped_rows_under_a_pinned_tail() {
         assert!(a[1] + a[3] <= b[1] + 0.5, "at width {w} the first row runs into the last: {a:?} {b:?}");
     }
     assert!(rt.motion.grows[&first].h > before + 1.0, "the first row rewrapped taller");
-    let measured = rt.geom().h(rt.tree.nodes.iter().find(|n| n.id == first).unwrap());
+    let measured = rt.geom().h(rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.id == first).unwrap());
     assert_eq!(rt.motion.grows[&first].h, measured, "and its slot landed with it");
 }
 

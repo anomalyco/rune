@@ -437,8 +437,8 @@ fn find_virtual<'a, S: 'static>(
 
 fn node_of<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some(key) && !n.geom_flags.is_exiting())
         .unwrap_or_else(|| panic!("missing live node {key:?}"))
 }

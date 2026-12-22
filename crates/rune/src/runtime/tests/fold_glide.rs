@@ -205,7 +205,7 @@ fn a_fold_feathers_its_edge_shutting_too() {
     let mut rt = Runtime::new(true, folded, (400.0, 900.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt.update(|s, _| *s = false);
-    let group = |rt: &Runtime<bool>| rt.tree.nodes.iter().position(|n| n.named("group")).unwrap();
+    let group = |rt: &Runtime<bool>| rt.tree.find_slot(|n| n.named("group")).unwrap();
     let masks: Vec<f32> = (0..60).map(|_| {
         rt.frame(1.0 / 120.0);
         rt.paint.row_mask_at(group(&rt))
@@ -262,7 +262,7 @@ fn a_tall_fold_opening_at_a_pinned_end_sweeps_no_further_than_the_cap() {
             tx.keep_on_screen("turn");
         });
         rt.frame(0.0);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("turn")).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("turn")).unwrap().id;
         let g = rt.motion.grows.get(&id).expect("the fold grows");
         let apex = (200.0f32 * 0.55).min(320.0);
         let travel = g.stop_at().map_or(g.target - g.h, |at| at - g.h);

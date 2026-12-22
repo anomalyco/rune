@@ -34,8 +34,8 @@ fn doc_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::Paragra
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named(key))
         .expect("named text node");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
@@ -56,8 +56,8 @@ fn waiting_in_reach(rt: &Runtime<DocState>, key: &str) -> bool {
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named(key))
         .expect("named text node");
     let Some(rows) = rt.core().paint.text_rows.get(&node.id).copied() else {
@@ -130,8 +130,8 @@ fn setup_deferred_interior() -> Runtime<DocState> {
         let id = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.named(scroll_key))
             .unwrap()
             .id;
@@ -166,8 +166,8 @@ fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
     let btn_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named("sidebar-btn"))
         .unwrap()
         .path
@@ -196,8 +196,8 @@ fn fill_text_near_for_scopes_to_target_subtree_and_emits_text_stage() {
     let wrap_a_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named("wrap-a"))
         .unwrap()
         .path
@@ -249,8 +249,8 @@ fn frame_emits_input_motion_and_nested_text_stages_and_skips_idle_text_fill() {
     let btn_path = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named("sidebar-btn"))
         .unwrap()
         .path
@@ -707,8 +707,8 @@ fn separated_scroll_view(s: &SeparatedScrollState, _: &mut Cx<SeparatedScrollSta
 fn scroll_id<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named(key))
         .expect("named scroll node")
         .id
@@ -873,8 +873,8 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
     let scroll_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named("scroll-solo"))
         .unwrap()
         .id;
@@ -885,11 +885,9 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
     let doc_idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.named("doc-solo"))
+        .find_slot(|n| n.named("doc-solo"))
         .expect("doc-solo node");
-    let (ptr0, id0) = match rt.core().tree.nodes[doc_idx].text_layout() {
+    let (ptr0, id0) = match rt.core().tree.node(doc_idx).text_layout() {
         Some(crate::text::TextLayout::Paragraphs(p)) => (Rc::as_ptr(p), p.id()),
         _ => panic!("expected ParagraphLayout on doc-solo"),
     };
@@ -901,7 +899,7 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
         rt.core_mut()
             .fill_text_within(std::time::Duration::ZERO, Some(1.0), TextFillScope::All)
     );
-    let (ptr1, id1) = match rt.core().tree.nodes[doc_idx].text_layout() {
+    let (ptr1, id1) = match rt.core().tree.node(doc_idx).text_layout() {
         Some(crate::text::TextLayout::Paragraphs(p)) => (Rc::as_ptr(p), p.id()),
         _ => panic!("expected ParagraphLayout on doc-solo after in-place fill"),
     };
@@ -916,7 +914,7 @@ fn fill_text_mutates_sole_owner_in_place_and_restores_layout_on_stale_epoch() {
         .core_mut()
         .fill_text_within(std::time::Duration::MAX, Some(1.0), TextFillScope::All);
     assert!(
-        rt.core().tree.nodes[doc_idx].text_layout().is_some(),
+        rt.core().tree.node(doc_idx).text_layout().is_some(),
         "stale-epoch fill_text_within must restore taken TextLayout onto the node"
     );
     let _ = rt.core_mut().text.clear_family_features("Inter");

@@ -86,12 +86,10 @@ fn uses_vector_symbols_truth_table_and_vector_shape() {
         rt.frame(0.0);
         let vec_idx = rt
             .tree
-            .nodes
-            .iter()
-            .position(|n| n.key.as_deref() == Some("vec"))
+            .find_slot(|n| n.key.as_deref() == Some("vec"))
             .expect("missing vector symbol node");
         assert!(
-            rt.tree.nodes[vec_idx]
+            rt.tree.node(vec_idx)
                 .vis
                 .cold
                 .get()
@@ -193,17 +191,13 @@ fn flat_caption_symbols_match_vector_bounds_and_preserve_ink() {
 
                 let flat_idx = rt
                     .tree
-                    .nodes
-                    .iter()
-                    .position(|n| n.key.as_deref() == Some("flat"))
+                    .find_slot(|n| n.key.as_deref() == Some("flat"))
                     .expect("missing flat symbol node");
                 let vec_idx = rt
                     .tree
-                    .nodes
-                    .iter()
-                    .position(|n| n.key.as_deref() == Some("vec"))
+                    .find_slot(|n| n.key.as_deref() == Some("vec"))
                     .expect("missing vector symbol node");
-                assert!(rt.tree.nodes[flat_idx].a11y.hidden, "{button:?} max={maximized}: must be a11y_hidden");
+                assert!(rt.tree.node(flat_idx).a11y.hidden, "{button:?} max={maximized}: must be a11y_hidden");
 
                 let flat_box = rt.core().drawn_box(flat_idx);
                 let vec_box = rt.core().drawn_box(vec_idx);
@@ -215,11 +209,11 @@ fn flat_caption_symbols_match_vector_bounds_and_preserve_ink() {
                 }
 
                 let mut painted_leaves = 0usize;
-                for (i, n) in rt.tree.nodes.iter().enumerate() {
+                for (i, n) in rt.tree.walk_nodes() {
                     let mut cur = i;
                     let mut in_flat = cur == flat_idx;
                     while !in_flat {
-                        let Some(parent) = rt.tree.nodes[cur].parent() else { break };
+                        let Some(parent) = rt.tree.node(cur).parent() else { break };
                         cur = parent;
                         if cur == flat_idx {
                             in_flat = true;

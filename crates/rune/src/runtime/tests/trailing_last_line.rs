@@ -486,7 +486,7 @@ fn memo_reuse_replace_inline_composition_and_noop_guards() {
     rt.state.version = 55;
     rt.commit.dirty = true;
     rt.frame(1.0 / 60.0);
-    let ts_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("memo-ts")).unwrap();
+    let ts_node = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("memo-ts")).unwrap();
     assert_eq!(ts_node.text_spec().unwrap().content, "12:55");
 }
 
@@ -624,13 +624,13 @@ fn by_line_trailing_on_last_line_end_to_end_and_waiting_paragraph() {
     let layout_of = |key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(key))
             .and_then(|n| n.text_layout().cloned())
     };
     let target_of = |key: &str| {
-        let i = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key:?}"));
+        let i = rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing node {key:?}"));
         let t = rt.core().node_target(i);
         [t[0], t[1], t[2] - t[0], t[3] - t[1]]
     };

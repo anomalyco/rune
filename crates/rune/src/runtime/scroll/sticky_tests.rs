@@ -62,7 +62,7 @@ fn all_scroll_input_and_later_destinations_cancel_a_reveal() {
         assert!(rt.scroll.requests.reveals().next().is_some());
         match input {
             0 => rt.wheel_xy(100.0, 100.0, 0.0, 50.0),
-            1 => { let i = rt.tree.node_index[&rt.node("scroll").unwrap().id]; rt.page_to(i, |_, _, _| 0.0); }
+            1 => { let i = rt.tree.slot_of_id(rt.node("scroll").unwrap().id).unwrap(); rt.page_to(i, |_, _, _| 0.0); }
             2 => rt.wheel(100.0, 100.0, 50.0),
             3 => rt.fling(100.0, 100.0, 100.0),
             _ => rt.update(|_, tx| { tx.scroll_into_view("tail"); tx.scroll_to_y("scroll", 0.0); }),
@@ -235,9 +235,9 @@ fn cached_section_with_sticky_descendant_stays_live_on_scroll() {
     rt.frame(0.0);
     rt.wheel_xy(100.0, 100.0, -80.0, -100.0);
     rt.frame(0.0);
-    let cached = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("cached")).unwrap();
+    let cached = rt.tree.find_slot(|n| n.key.as_deref() == Some("cached")).unwrap();
     assert!(rt.paint.cache_live_scratch[cached], "sticky contents must not reuse a frozen raster");
-    assert!(!rt.paint.node_caches.or_init().contains_key(&rt.tree.nodes[cached].id));
+    assert!(!rt.paint.node_caches.or_init().contains_key(&rt.tree.node(cached).id));
     let h = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("header")).unwrap();
     assert_eq!(h.rect[1], 0.0);
     assert_eq!(h.stuck, 100.0);
@@ -271,7 +271,7 @@ fn scoped_reveal_stuck_cover_stays_within_its_scope() {
         tx.scroll_to_y("right", 60.0);
     });
     rt.frame(1.0 / 120.0);
-    let right_y = |rt: &Runtime<f32>| rt.scroll.scrolls[&rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("right")).unwrap().id].offset;
+    let right_y = |rt: &Runtime<f32>| rt.scroll.scrolls[&rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("right")).unwrap().id].offset;
     let right_row_rect = |rt: &Runtime<f32>| {
         rt.elements().into_iter().find(|e| e.path.contains("right") && e.key.as_deref() == Some("row")).unwrap().rect
     };
@@ -317,7 +317,7 @@ fn scoped_reveal_stuck_cover_stays_within_its_scope() {
     rt2.frame(1.0 / 120.0);
     rt2.update(|_, tx| tx.scroll_into_view_in("right", "hdr"));
     rt2.frame(1.0 / 120.0);
-    let offset = rt2.scroll.scrolls[&rt2.tree.nodes.iter().find(|n| n.key.as_deref() == Some("right")).unwrap().id].offset;
+    let offset = rt2.scroll.scrolls[&rt2.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("right")).unwrap().id].offset;
     assert!((offset - 100.0).abs() < 0.5, "right's stuck hdr is already in view; must stay at 100, got {offset}");
 }
 
@@ -569,7 +569,7 @@ fn two_axis_sticky_corners_paint_hit_test_shadow_and_anchor_on_both_axes() {
     // Small vertical scroll while already deeply stuck horizontally keeps stuck_shadow at full alpha.
     rt.update(|_, tx| tx.scroll_to_instant("scroll", 100.0, 2.0));
     rt.frame(0.0);
-    let tz_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("tl_zero")).unwrap();
+    let tz_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("tl_zero")).unwrap();
     assert_eq!(rt.core().stuck_shadow_alpha(tz_idx), 1.0);
     assert_eq!(find(&rt, "tl_zero").stuck, 2.0);
     assert_eq!(find(&rt, "tl_zero").stuck_xy, [100.0, 2.0]);

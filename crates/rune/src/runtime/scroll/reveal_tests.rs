@@ -123,14 +123,14 @@ mod stick_bottom_and_highlight {
     const DT: f64 = 1.0 / 60.0;
 
     fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-        let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
-        let id = rt.tree.nodes[i].id;
+        let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let id = rt.tree.node(i).id;
         rt.scroll.scrolls[&id].offset
     }
 
     fn scroll_max<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-        let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
-        let id = rt.tree.nodes[i].id;
+        let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let id = rt.tree.node(i).id;
         rt.scroll.scrolls[&id].max
     }
 
@@ -597,8 +597,8 @@ mod visual_viewport_and_keyboard_inset {
     const DT: f64 = 1.0 / 60.0;
 
     fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-        let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
-        let id = rt.tree.nodes[i].id;
+        let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+        let id = rt.tree.node(i).id;
         rt.scroll.scrolls[&id].offset
     }
 

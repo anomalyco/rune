@@ -179,7 +179,7 @@ fn drag_runtime(initial: &str, scale: f32) -> Runtime<TextEdit> {
 }
 
 fn point_in_cluster(rt: &Runtime<TextEdit>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap();
     let piece = n.text_layout().unwrap().view().piece_at(byte);
     let (l, shaped_byte) = (piece.layout, piece.shaped(byte));
     let s = rt.env.scale;

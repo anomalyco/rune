@@ -19,8 +19,8 @@ fn vertical_view(s: &VState, _: &mut Cx<VState>) -> El {
 }
 
 fn scroll_state<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a ScrollState {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
-    let id = rt.tree.nodes[i].id;
+    let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let id = rt.tree.node(i).id;
     rt.scroll.scrolls.get(&id).unwrap_or_else(|| panic!("no scroll state for {key}"))
 }
 
@@ -706,9 +706,9 @@ fn collapse_tail_end_preserves_hold_on_shrinking_pending_rewrap() {
     });
     rt.frame(0.0);
 
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
-    let scroll_idx = rt.tree.node_index[&scroll_id];
-    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    let scroll_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("scroll")).unwrap().id;
+    let scroll_idx = rt.tree.slot_of_id(scroll_id).unwrap();
+    let rows_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("rows")).unwrap().id;
     assert!(!rt.motion.stacks[&rows_id].pending_heights.is_empty());
     assert!(rt.motion.stacks[&rows_id].moving, "width hold must keep stack moving");
     assert!(

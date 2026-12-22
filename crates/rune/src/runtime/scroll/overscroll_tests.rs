@@ -8,8 +8,8 @@ const DT: f64 = 1.0 / 60.0;
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some(key))
         .expect("missing scroll node")
         .id;
@@ -606,7 +606,7 @@ fn anchor_shift_reflow_clamps_flush_under_overscroll_none_on_both_axes() {
     }
     let mut rt = Runtime::new((), xy_view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let vp = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
 
     // Vertical: drag at y = 20, shrink above by 60 pt (raw = -40) -> clamps flush to 0.0.
     rt.update(|_, tx| tx.scroll_to_instant("vp", 0.0, 20.0));
@@ -723,7 +723,7 @@ fn anchor_shift_reflow_clamps_flush_under_overscroll_none_on_both_axes() {
     let init = ListState { rows: (0..20).map(|i| (format!("r{i}"), 40.0)).collect(), version: 0 };
     let mut vrt = Runtime::new(init, vlist_view, (300.0, 300.0), Env::new(true, 1.0));
     vrt.frame(0.0);
-    let list = vrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = vrt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // Hold and drag down 30 pt (past TOUCH_SLOP), then remove top 2 rows (80 pt -> delta = -80).
     vrt.touch(1, TouchPhase::Started, 150.0, 200.0, 0.0);

@@ -542,7 +542,7 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
     //    it in hits), secondary_target resolves the descendant selectable text and touch hold selects.
     let row0_rect = rt.presented("vr0").unwrap().0;
     let txt0_rect = rt.presented("txt-0").unwrap().0;
-    let row0_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vr0")).unwrap().id;
+    let row0_id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("vr0")).unwrap().id;
     let (x0, y0) = (txt0_rect[0] + 10.0, txt0_rect[1] + txt0_rect[3] * 0.5);
     rt.core_mut().hit.push_hit(
         row0_id,
@@ -577,7 +577,7 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
 
     // 2. Opaque sibling overlay above row 1 must NOT steal hits to txt-1 beneath it.
     let txt1_rect = rt.presented("txt-1").unwrap().0;
-    let overlay_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("overlay")).unwrap().id;
+    let overlay_id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("overlay")).unwrap().id;
     let (x1, y1) = (txt1_rect[0] + 10.0, txt1_rect[1] + txt1_rect[3] * 0.5);
     assert_eq!(rt.core().top_hit_id_at(x1, y1), Some(overlay_id));
     assert_eq!(
@@ -590,7 +590,7 @@ fn secondary_target_inside_virtual_rows_resolves_descendant_selectable_text_with
     //     occludes txt-3 beneath it, so touch fallback must not pierce it.
     let row3_rect = rt.presented("vr3").unwrap().0;
     let txt3_rect = rt.presented("txt-3").unwrap().0;
-    let row3_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("vr3")).unwrap().id;
+    let row3_id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("vr3")).unwrap().id;
     let (x3, y3) = (txt3_rect[0] + 10.0, txt3_rect[1] + txt3_rect[3] * 0.5);
     rt.core_mut().hit.push_hit(
         row3_id,
@@ -790,8 +790,8 @@ fn touch_double_tap_selects_word_and_bumps_touch_selection_revision() {
 
 fn field_byte_pt<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
     let c = rt.core();
-    let i = c.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-    let n = &c.tree.nodes[i];
+    let i = c.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+    let n = c.tree.node(i);
     let (spec, flow, s) = (n.text().unwrap(), n.text_layout().unwrap().view(), c.env.scale);
     let [ox, oy] = crate::runtime::text_origin(c.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
     let bb = flow.caret(byte, crate::text::Affinity::Downstream, 1.5 * s);

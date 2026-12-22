@@ -188,7 +188,7 @@ fn replace_ranges_selection_styled_spans_and_copy_preserve_model_bytes() {
     rt.frame(0.016);
 
     // Styled span on model 1..5 must be mapped onto display 1..4 ("NUL").
-    let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let node = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap();
     let spec = node.text_spec().unwrap();
     assert_eq!(spec.content, "aNULb");
     assert!(
@@ -275,8 +275,8 @@ fn replace_text_byte_order_draws_rlo_and_mixed_bidi_strictly_ltr_with_caret_and_
     let snode = static_rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some("static_bo"))
         .unwrap();
     let slayout = snode.text_layout().expect("static layout");

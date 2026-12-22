@@ -24,8 +24,8 @@ fn rect_of<S: 'static>(rt: &Runtime<S>, key: &str) -> [f32; 4] {
 fn text_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.key.as_deref() == Some(key))
         .and_then(|n| n.text_spec())
         .map(|t| t.content_str().to_owned())
@@ -36,11 +36,9 @@ fn byte_x<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> f32 {
     let i = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
-    let n = &rt.core().tree.nodes[i];
+    let n = rt.core().tree.node(i);
     let left = rt.core().node_target(i)[0] + rt.core().node_inset(n)[0];
     if byte == 0 {
         return left + 0.5;

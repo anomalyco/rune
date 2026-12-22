@@ -253,7 +253,7 @@ fn press_point_reports_local_and_window_coords_across_press_handlers_and_none_fo
     assert_eq!(rt.state.events.pop(), Some(("default", None, false, crate::PointerButton::Primary)));
 
     // 9. Accessibility Invoke -> None.
-    let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
+    let btn_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
     rt.core_mut().queue_a11y_press(btn_path.to_string());
     rt.frame(0.0);
     assert_eq!(rt.state.events.pop(), Some(("press", None, false, crate::PointerButton::Primary)));
@@ -317,7 +317,7 @@ fn hover_tracks_bounds_follows_drag_outside_reenter_and_press_scale_geometry() {
 
     let mut rt = Runtime::new(State::default(), view, (240.0, 160.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let btn_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
+    let btn_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("btn")).unwrap().id;
     let targets = |rt: &Runtime<State>| {
         let store = rt.scene.store();
         (
@@ -402,7 +402,7 @@ fn hover_tracks_bounds_handles_coordinateless_pointer_leave_during_capture_witho
 
     let mut rt = Runtime::new(State::default(), view, (200.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let edge_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("edge-btn")).unwrap().id;
+    let edge_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("edge-btn")).unwrap().id;
     let hp = |rt: &Runtime<State>| {
         let store = rt.scene.store();
         (store.target(edge_id, P_HOVER).unwrap_or(0.0), store.target(edge_id, P_PRESS).unwrap_or(0.0))
@@ -755,7 +755,7 @@ fn on_link_and_on_link_secondary_distinguish_touch_tap_mouse_keyboard_and_a11y()
     rt.frame(0.0);
 
     let (lx, ly) = rt.core().find_link("guide").expect("guide link drawn");
-    let doc_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
+    let doc_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("doc")).unwrap().path.clone();
 
     // 1. Primary mouse click on link -> touch_tap == false, press_point == Some(!touch), Primary, clicks == 1.
     rt.frame.test_clock_mut().unwrap().seek(0.0);

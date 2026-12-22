@@ -58,7 +58,7 @@ fn nowrap_multiline_input_uses_paragraph_layout_reuses_paragraphs_and_supports_i
     );
     rt.frame(0.0);
 
-    let editor_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+    let editor_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("editor")).unwrap();
     let TextLayout::Paragraphs(pl0) = editor_node.text_layout().expect("editor layout") else {
         panic!("multi-line nowrap input must use ParagraphLayout");
     };
@@ -68,14 +68,14 @@ fn nowrap_multiline_input_uses_paragraph_layout_reuses_paragraphs_and_supports_i
     assert!((editor_el.rect[3] - 520.0 * 20.0).abs() <= 1.0, "exact 520-line height: {}", editor_el.rect[3]);
 
     // Single-line input must stay TextLayout::Single even with .by_line().dir_by_paragraph().
-    let single_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("single-guarded")).unwrap();
+    let single_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("single-guarded")).unwrap();
     assert!(matches!(single_node.text_layout(), Some(TextLayout::Single(_))), "single_line must remain Single");
 
     // Fill waiting paragraphs so interactive editing at line 260 tests warm reuse.
     let mut filled = false;
     for step in 1..1000 {
         rt.frame(step as f64 / 60.0);
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("editor")).unwrap();
         if matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if !p.waiting()) {
             filled = true;
             break;
@@ -98,7 +98,7 @@ fn nowrap_multiline_input_uses_paragraph_layout_reuses_paragraphs_and_supports_i
         assert!(!s.edit.ime(&Ime::Preedit("漢字".into(), Some((6, 6)), Vec::new())).submit);
     });
     rt.frame(1.1);
-    let preedit_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+    let preedit_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("editor")).unwrap();
     assert!(matches!(preedit_node.text_layout(), Some(TextLayout::Paragraphs(_))));
     rt.update(|s, _| {
         assert!(!s.edit.ime(&Ime::Commit("漢字".into())).submit);
@@ -134,7 +134,7 @@ fn nowrap_by_line_end_aligned_gutter_uses_paragraph_layout_and_reuses_prefix() {
     );
     rt.frame(0.0);
 
-    let nums_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("nums")).unwrap();
+    let nums_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("nums")).unwrap();
     let TextLayout::Paragraphs(pl0) = nums_node.text_layout().expect("nums layout") else {
         panic!("nowrap by_line text must use ParagraphLayout");
     };
@@ -144,7 +144,7 @@ fn nowrap_by_line_end_aligned_gutter_uses_paragraph_layout_and_reuses_prefix() {
     // Finish background lazy paragraph fill before measuring the incremental 1-line append.
     for step in 1..1000 {
         rt.frame(step as f64 / 60.0);
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("nums")).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("nums")).unwrap();
         if matches!(n.text_layout(), Some(TextLayout::Paragraphs(p)) if !p.waiting()) {
             break;
         }
@@ -156,7 +156,7 @@ fn nowrap_by_line_end_aligned_gutter_uses_paragraph_layout_and_reuses_prefix() {
     rt.frame(1.0 / 60.0);
     let delta = rt.text.shaped - shaped_before;
     assert!(delta <= 4, "appending 1 gutter line should reshape <= 4 paragraphs, got {delta}");
-    let nums_after = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("nums")).unwrap();
+    let nums_after = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("nums")).unwrap();
     let TextLayout::Paragraphs(pl1) = nums_after.text_layout().unwrap() else {
         panic!("still ParagraphLayout");
     };
@@ -207,7 +207,7 @@ fn nowrap_rtl_short_line_virtual_selection_line_x_bounds_aligns_with_caret() {
     rt.frame(0.0);
     rt.frame(0.016);
 
-    let row_node = rt.tree.nodes.iter().find(|n| n.path.as_str() == "root/scroll/list/row-0").expect("row-0 node");
+    let row_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.as_str() == "root/scroll/list/row-0").expect("row-0 node");
     let TextLayout::Paragraphs(pl) = row_node.text_layout().expect("row-0 layout") else {
         panic!("RTL nowrap by_line text must use ParagraphLayout");
     };

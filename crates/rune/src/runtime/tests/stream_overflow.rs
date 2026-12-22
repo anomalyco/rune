@@ -13,7 +13,7 @@ fn masks(edge: StreamEdge) -> (Vec<f32>, Vec<f32>) {
     let mut rt = Runtime::new((false, edge), view, (400.0, 1400.0), Env::new(true, 2.0));
     rt.frame(0.0);
     rt.update(|s, _| s.0 = true);
-    let at = |rt: &Runtime<(bool, StreamEdge)>, k: &str| rt.tree.nodes.iter().position(|n| n.named(k)).unwrap();
+    let at = |rt: &Runtime<(bool, StreamEdge)>, k: &str| rt.tree.find_slot(|n| n.named(k)).unwrap();
     (0..60).map(|_| {
         rt.frame(1.0 / 120.0);
         (rt.paint.row_mask_at(at(&rt, "reply")), rt.paint.row_mask_at(at(&rt, "fold")))
@@ -69,7 +69,7 @@ fn growth_card_only_snaps_vertical_reflow_inside_a_growth_stack() {
     in_stack.frame(0.0);
     in_stack.update(|tall, _| *tall = true);
     in_stack.frame(1.0 / 60.0);
-    let card_id = in_stack.tree.nodes.iter().find(|n| n.named("card")).expect("in-stack card").id;
+    let card_id = in_stack.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("card")).expect("in-stack card").id;
     let scene_h = in_stack.scene.presented(card_id).expect("card scene rect").rect.h;
     assert!((scene_h - 120.0).abs() < 0.05, "growth_card inside a growth stack should snap its scene height (scene_h={scene_h})");
 
@@ -86,7 +86,7 @@ fn growth_card_only_snaps_vertical_reflow_inside_a_growth_stack() {
     direct.frame(0.0);
     direct.update(|tall, _| *tall = true);
     direct.frame(1.0 / 60.0);
-    let direct_id = direct.tree.nodes.iter().find(|n| n.named("card")).expect("direct card").id;
+    let direct_id = direct.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("card")).expect("direct card").id;
     let direct_scene_h = direct.scene.presented(direct_id).expect("direct card scene rect").rect.h;
     assert!((direct_scene_h - 120.0).abs() < 0.05, "direct in-flow growth_card should snap its scene height (scene_h={direct_scene_h})");
 

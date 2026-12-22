@@ -727,7 +727,7 @@ fn regular_text_link_touch_pressed_without_hover_and_clears_on_leave_or_pan() {
 
     let mut rt = Runtime::new(State::default(), view, (280.0, 120.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let doc_i = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("doc")).unwrap();
+    let doc_i = rt.tree.find_slot(|n| n.key.as_deref() == Some("doc")).unwrap();
     let [x0, y0, x1, y1] = rt.core().link_boxes_for(doc_i, 0, rt.core().drawn_box(doc_i))[0].1;
     let (lx, ly) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5);
 

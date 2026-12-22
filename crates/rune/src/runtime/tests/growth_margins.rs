@@ -18,9 +18,7 @@ fn el_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn node_idx<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node `{key}`"))
 }
 
@@ -134,7 +132,7 @@ fn static_growth_child_margins_match_plain_column_across_dpi() {
             }
 
             let stack_idx = node_idx(&grown, "stack");
-            let stack_id = grown.tree.nodes[stack_idx].id;
+            let stack_id = grown.tree.node(stack_idx).id;
             let stack = &grown.motion.stacks[&stack_id];
             let presented_h = tracks::MotionState::stack_presented_h(stack, &stack.order, &grown.motion.grows);
             let st = grown.node_target(stack_idx);
@@ -172,8 +170,8 @@ fn zero_margin_growth_stack_allocates_no_margin_map_and_skips_out_of_flow() {
     );
     settle(&mut rt, 60);
 
-    let stack_id = rt.tree.nodes[node_idx(&rt, "stack")].id;
-    let badge_id = rt.tree.nodes[node_idx(&rt, "badge")].id;
+    let stack_id = rt.tree.node(node_idx(&rt, "stack")).id;
+    let badge_id = rt.tree.node(node_idx(&rt, "badge")).id;
     let stack = &rt.motion.stacks[&stack_id];
     assert!(stack.margins.is_empty(), "zero-margin stack must keep margins empty");
     assert_eq!(stack.margins.capacity(), 0, "zero-margin stack must allocate 0 capacity");
@@ -258,7 +256,7 @@ fn justify_end_between_and_auto_margins_reconcile_presented_positions() {
             );
         }
         let s_idx = node_idx(&grown, "stack");
-        let s_id = grown.tree.nodes[s_idx].id;
+        let s_id = grown.tree.node(s_idx).id;
         let stack = &grown.motion.stacks[&s_id];
         let presented_h = tracks::MotionState::stack_presented_h(stack, &stack.order, &grown.motion.grows);
         let st = grown.node_target(s_idx);
@@ -457,14 +455,14 @@ fn opening_resizing_closing_and_resurrecting_row_margin_lifecycle() {
         Env::new(true, 1.0),
     );
     settle(&mut rt, 60);
-    let stack_id = rt.tree.nodes[node_idx(&rt, "stack")].id;
+    let stack_id = rt.tree.node(node_idx(&rt, "stack")).id;
 
     // 1. Insert row "b" (h=32, mt=12, mb=8) between "a" and "c": opens smoothly from 0.
     rt.update(|rows, _| {
         rows.insert(1, RowSpec { key: "b", h: 32.0, mt: 12.0, mb: 8.0 });
     });
     rt.frame(0.0);
-    let b_id = rt.tree.nodes[node_idx(&rt, "b")].id;
+    let b_id = rt.tree.node(node_idx(&rt, "b")).id;
     {
         let stack = &rt.motion.stacks[&stack_id];
         let m = stack.margins[&b_id];
@@ -601,8 +599,8 @@ fn half_collapsed_resurrection_to_larger_target_never_jumps_margin_backward() {
         Env::new(true, 1.0),
     );
     settle(&mut rt, 60);
-    let stack_id = rt.tree.nodes[node_idx(&rt, "stack")].id;
-    let b_id = rt.tree.nodes[node_idx(&rt, "b")].id;
+    let stack_id = rt.tree.node(node_idx(&rt, "stack")).id;
+    let b_id = rt.tree.node(node_idx(&rt, "b")).id;
 
     // Remove "b" and step past the 0.15 s hold until it is roughly half-collapsed (~16 pt).
     rt.update(|rows, _| {
@@ -677,7 +675,7 @@ fn negative_margin_slack_and_out_of_flow_child_dy() {
         Env::new(true, 1.0),
     );
     settle(&mut rt, 60);
-    let stack_id = rt.tree.nodes[node_idx(&rt, "stack")].id;
+    let stack_id = rt.tree.node(node_idx(&rt, "stack")).id;
 
     rt.update(|show, _| *show = true);
     rt.frame(0.0);

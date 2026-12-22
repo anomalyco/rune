@@ -12,7 +12,7 @@ fn utf16_replacement_preserves_callbacks_and_rejects_stale_context() {
     }
     let mut rt = Runtime::new((crate::TextEdit::new("a🦀c"), 0), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
     let event = json!({"kind":"edit", "key":key.as_str(), "base":0, "expected":"a🦀c",
@@ -89,7 +89,7 @@ fn recomposition_replaces_its_range_without_changing_committed_text() {
     }
     let mut rt = Runtime::new(crate::TextEdit::new("🦀 hello "), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
     let mut event = json!({"kind":"preedit", "key":key.as_str(), "base":5, "expected":"hello ",
@@ -120,7 +120,7 @@ fn replacement_offsets_are_local_utf16_and_cannot_escape_the_snapshot() {
     }
     let mut rt = Runtime::new(crate::TextEdit::new("é🦀 tail"), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
     let mut event = json!({"kind":"edit", "key":key.as_str(), "base":2, "expected":"🦀 ",
@@ -221,7 +221,7 @@ fn web_key_delivers_unmodified_function_key_to_focused_input() {
     let mut rt = Runtime::new(S::default(), view, (300.0, 100.0), Env::default());
     rt.on_key = Some(|s, ev, _| { s.fallback.push(ev.key.clone()); true });
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     rt.frame(0.0);
 
@@ -330,7 +330,7 @@ fn clearing_text_in_on_input_change_resyncs_mirror_after_each_dom_edit() {
     }
     let mut rt = Runtime::new(S::default(), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     rt.frame(0.0);
 
@@ -397,8 +397,8 @@ fn web_secure_replace_replaces_typed_text_clears_and_leaks_nothing() {
         view, (300.0, 120.0), Env::default(),
     );
     rt.frame(0.0);
-    let pw_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).unwrap().path.clone();
-    let plain_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("plain")).unwrap().path.clone();
+    let pw_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("pw")).unwrap().path.clone();
+    let plain_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("plain")).unwrap().path.clone();
     rt.set_focus(Some(pw_path.to_string()), true);
     rt.frame(0.0);
 
@@ -494,8 +494,8 @@ fn web_field_blur_clears_matching_focused_input_fires_on_focus_change_and_ignore
         view, (300.0, 120.0), Env::default(),
     );
     rt.frame(0.0);
-    let a_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("a")).unwrap().path.clone();
-    let b_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b")).unwrap().path.clone();
+    let a_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("a")).unwrap().path.clone();
+    let b_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("b")).unwrap().path.clone();
 
     rt.set_focus(Some(a_path.to_string()), true);
     rt.frame(0.0);
@@ -571,7 +571,7 @@ fn input_mode_and_autofill_sync_to_web_mirror_with_unchanged_defaults() {
     );
     rt.frame(0.0);
     let path_of = |rt: &Runtime<Form>, k: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().path.clone()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap().path.clone()
     };
     let mut mirror = Mirror::default();
 
@@ -683,7 +683,7 @@ fn credential_peer_pairs_within_form_and_web_autofill_updates_unfocused_sibling(
     );
     rt.frame(0.0);
     let path_of = |rt: &Runtime<Login>, k: &str| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().path.clone()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap().path.clone()
     };
     let email_path = path_of(&rt, "email");
     let pw_path = path_of(&rt, "pw");
@@ -769,8 +769,8 @@ fn web_key_delivers_space_and_printable_keys_to_focused_controls_after_text_focu
         true
     });
     rt.frame(0.0);
-    let input_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
-    let btn_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
+    let input_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let btn_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("btn")).unwrap().path.clone();
 
     // While an editable text input has focus, plain printable web_key events stay ignored
     // (ordinary typing arrives via web_edit) and Enter does not force activate().
@@ -831,7 +831,7 @@ fn web_key_reports_consumed_for_editing_and_app_handled_chords_but_not_unhandled
         s.consume_find && ev.is_command('f')
     });
     rt.frame(0.0);
-    let input_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let input_path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(input_path.to_string()), true);
     rt.frame(0.0);
 
@@ -939,7 +939,7 @@ fn clamped_mirror_bounds_large_selection_and_preserves_edit_ime_copy_cut() {
     let body = "a🦀".repeat(5_000); // 15,000 UTF-16 units, 25,000 UTF-8 bytes
     let mut rt = Runtime::new(crate::TextEdit::new(body.clone()), view, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let key = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let key = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     rt.set_focus(Some(key.to_string()), true);
     let mut mirror = Mirror::default();
 

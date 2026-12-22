@@ -105,7 +105,7 @@ fn stream_view(s: &StreamState, cx: &mut Cx<StreamState>) -> El {
 }
 
 fn text_id(rt: &Runtime<StreamState>) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().id
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap().id
 }
 
 fn last_word_alpha(rt: &Runtime<StreamState>) -> f32 {

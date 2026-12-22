@@ -147,11 +147,9 @@ fn rect_of(rt: &Runtime<DragForm>, key: &str) -> [f32; 4] {
 fn point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32) -> (f32, f32) {
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap();
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let spec = n.text().unwrap();
     let inp = n.input.as_deref().unwrap();
     let disp = inp.edit.display_index(byte);
@@ -174,11 +172,9 @@ fn point_at<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize, frac: f32) -> (
 fn byte_edge<S: 'static>(rt: &Runtime<S>, key: &str, byte: usize) -> (f32, f32) {
     let i = rt
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap();
-    let n = &rt.tree.nodes[i];
+    let n = rt.tree.node(i);
     let spec = n.text().unwrap();
     let inp = n.input.as_deref().unwrap();
     let disp = inp.edit.display_index(byte);
@@ -268,7 +264,7 @@ fn drag_move_within_field_shows_live_drop_caret_moves_text_and_undoes_atomically
     let (dc_path, dc_byte) = rt.core().text_drag_drop_caret().expect("live drop caret");
     assert!(dc_path.ends_with("a"));
     assert_eq!(dc_byte, 0);
-    let a_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
+    let a_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("a")).unwrap();
     assert!(
         snap.snapshot.commands.iter().any(|c| matches!(
             c,

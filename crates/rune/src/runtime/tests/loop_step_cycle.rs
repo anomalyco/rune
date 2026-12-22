@@ -108,8 +108,8 @@ fn cycle_badge_with_text_child_steps_loop_only_and_matches_ordinary_frames() {
             assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Glyph)));
             assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::LayerEnd)));
 
-            let dot_node = stepped.tree.nodes.iter().position(|n| n.named("dot")).unwrap();
-            let glyph_node = stepped.tree.nodes.iter().position(|n| n.named("glyph")).unwrap();
+            let dot_node = stepped.tree.find_slot(|n| n.named("dot")).unwrap();
+            let glyph_node = stepped.tree.find_slot(|n| n.named("glyph")).unwrap();
 
             // Step across a full 1.0 s cycle (including past peak v == 1.0 at t = 0.5).
             let dt = 0.05;
@@ -218,8 +218,8 @@ fn cycle_container_with_single_child_primitive_folds_and_steps_under_faded_paren
         assert_eq!(stepped.instances[0].kind(), Some(crate::render::Kind::Glyph));
 
         let paint0 = stepped.core().paint_count();
-        let badge = stepped.tree.nodes.iter().position(|n| n.named("badge")).unwrap();
-        let glyph = stepped.tree.nodes.iter().position(|n| n.named("glyph")).unwrap();
+        let badge = stepped.tree.find_slot(|n| n.named("badge")).unwrap();
+        let glyph = stepped.tree.find_slot(|n| n.named("glyph")).unwrap();
         let dt = 0.05;
         for step in 1..=12 {
             let due = stepped.wake_deadline().expect("stepped wake armed");
@@ -359,7 +359,7 @@ fn cycle_unisolated_leaves_text_fill_text_icons_and_border_step_loop_only() {
             assert!(stepped.instances.iter().any(|q| q.kind() == Some(crate::render::Kind::Image)));
         }
         let paint0 = stepped.core().paint_count();
-        let leaf = stepped.tree.nodes.iter().position(|n| n.named("leaf")).unwrap();
+        let leaf = stepped.tree.find_slot(|n| n.named("leaf")).unwrap();
         let dt = 0.05;
         for step in 1..=12 {
             let due = stepped.wake_deadline().expect("stepped wake armed");
@@ -461,7 +461,7 @@ fn cycle_with_children_works_when_paint_keep_copies_descendant() {
     stepped.frame(0.0);
 
     let paint0 = stepped.core().paint_count();
-    let glyph = stepped.tree.nodes.iter().position(|n| n.named("glyph")).unwrap();
+    let glyph = stepped.tree.find_slot(|n| n.named("glyph")).unwrap();
     set_wall_clock(&mut stepped, 0.151);
     let patched = stepped.core_mut().loop_step(0.05).expect("cycle steps after PaintKeep copy");
     assert_eq!(patched.len(), 1);

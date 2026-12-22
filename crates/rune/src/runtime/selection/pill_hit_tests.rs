@@ -55,11 +55,11 @@ fn settle_pill_doc(rt: &mut Runtime<PillDoc>) {
 }
 
 fn field_node_index(rt: &Runtime<PillDoc>) -> usize {
-    rt.tree.nodes.iter().position(|n| n.input.is_some()).expect("input node")
+    rt.tree.find_slot(|n| n.input.is_some()).expect("input node")
 }
 
 fn reference_input_pill_at(core: &RuntimeCore, i: usize, x: f32, y: f32) -> Option<String> {
-    let n = &core.tree.nodes[i];
+    let n = core.tree.node(i);
     let input = n.input.as_deref()?;
     if input.edit.is_secure() || input.edit.preedit().is_some() { return None; }
     let pills = input.edit.display_pills();
@@ -74,7 +74,7 @@ fn reference_input_pill_at(core: &RuntimeCore, i: usize, x: f32, y: f32) -> Opti
 }
 
 fn all_pill_boxes(core: &RuntimeCore, i: usize) -> Vec<(usize, [f32; 4])> {
-    let n = &core.tree.nodes[i];
+    let n = core.tree.node(i);
     let input = n.input.as_deref().unwrap();
     let pills = input.edit.display_pills();
     let z = core.paint.drawn_scale.get(i).copied().unwrap_or(1.0);
@@ -172,7 +172,7 @@ fn input_pill_at_single_line_scrolled_matches_full_scan_with_bounded_queries() {
     settle_pill_doc(&mut rt);
 
     let i = field_node_index(&rt);
-    let path = rt.tree.nodes[i].path.clone();
+    let path = rt.tree.node(i).path.clone();
     let unscrolled = all_pill_boxes(rt.core(), i);
     // Scroll horizontally so pill 20 sits near the left edge of the 180pt field.
     let scroll_x = unscrolled.iter().find(|(k, _)| *k == 20).unwrap().1[0] - 12.0;
@@ -308,7 +308,7 @@ fn on_pill_press_consumes_primary_click_and_falls_through_when_false() {
     rt.frame(0.0);
 
     let node_of = |rt: &Runtime<PressDoc>, key: &str| {
-        rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).expect(key)
+        rt.tree.find_slot(|n| n.key.as_deref() == Some(key)).expect(key)
     };
     let mid = |r: [f32; 4]| ((r[0] + r[2]) * 0.5, (r[1] + r[3]) * 0.5);
 
@@ -498,8 +498,8 @@ fn on_pill_press_works_on_scrolled_single_line_and_empty_pills() {
     );
     rt.frame(0.0);
 
-    let si = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("scrolled")).unwrap();
-    let path = rt.tree.nodes[si].path.clone();
+    let si = rt.tree.find_slot(|n| n.key.as_deref() == Some("scrolled")).unwrap();
+    let path = rt.tree.node(si).path.clone();
     let unscrolled = all_pill_boxes(rt.core(), si);
     let scroll_x = unscrolled.iter().find(|(k, _)| *k == 20).unwrap().1[0] - 12.0;
     rt.edit.input_scroll.insert(path.to_string(), scroll_x);

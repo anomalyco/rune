@@ -259,7 +259,7 @@ fn line_widget_up_down_arrow_navigation_crosses_gap_cleanly() {
     send_key(&mut rt, Key::Down, Mods { shift: true, ..Mods::default() });
     assert_eq!(rt.state.edit.anchor, 3);
     assert_eq!(rt.state.edit.focus, on_l1);
-    let field_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let field_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap();
     let flow = field_node.text_layout().unwrap().view();
     let sel_boxes = flow.range_boxes(3, on_l1, false);
     assert_eq!(sel_boxes.len(), 2, "selection across gap spans 2 text lines");
@@ -660,7 +660,7 @@ fn line_widget_auto_caret_selection_hit_test_scroll_dynamic_content_and_guards()
     send_key(&mut rt, Key::Down, Mods { shift: true, ..Mods::default() });
     assert_eq!(rt.state.edit.anchor, 3);
     assert_eq!(rt.state.edit.focus, on_l1);
-    let field_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let field_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap();
     let flow = field_node.text_layout().unwrap().view();
     let sel_boxes = flow.range_boxes(3, on_l1, false);
     assert_eq!(sel_boxes.len(), 2);

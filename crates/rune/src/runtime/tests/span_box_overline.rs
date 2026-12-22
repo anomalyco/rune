@@ -424,7 +424,7 @@ fn text_input_overlines_persist_across_rebuilds_and_shift_across_ime_preedit() {
     rt.frame(0.0);
 
     let overlines_of = |rt: &Runtime<App>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap()
             .text().unwrap().cold.overlines.clone()
     };
     assert_eq!(overlines_of(&rt), vec![(2, 8, Some(OVER_C)), (8, 11, None)]);

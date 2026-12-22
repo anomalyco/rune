@@ -615,7 +615,7 @@ fn same_visual_memo_reuse_and_keep_epoch_respect_caret_style() {
     );
     rt.frame(0.0);
     let epoch_of = |rt: &Runtime<EpochState>| {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().epoch
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap().epoch
     };
     let e0 = epoch_of(&rt);
 
@@ -662,7 +662,7 @@ fn same_visual_memo_reuse_and_keep_epoch_respect_caret_style() {
         s.tick += 1;
     });
     mrt.frame(0.0);
-    let m_node = mrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
+    let m_node = mrt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("m")).unwrap();
     assert_eq!(m_node.text().unwrap().cold.caret_style, None);
 
     let custom = CaretStyle::new().width(3.5).radius(1.75);
@@ -671,7 +671,7 @@ fn same_visual_memo_reuse_and_keep_epoch_respect_caret_style() {
         s.tick += 1;
     });
     mrt.frame(0.0);
-    let m_node = mrt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
+    let m_node = mrt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("m")).unwrap();
     assert_eq!(m_node.text().unwrap().cold.caret_style, Some(custom));
 }
 

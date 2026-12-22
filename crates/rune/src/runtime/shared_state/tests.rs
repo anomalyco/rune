@@ -31,7 +31,7 @@ fn with_runtime_temporarily_keeps_state_and_restores_the_window() {
     rt.with_driver(&mut |core, app| {
         core.frame(app, 0.0);
     });
-    assert!(!rt.core().tree.nodes.is_empty(), "the window's tree survived the lend");
+    assert!(!rt.core().tree.is_empty(), "the window's tree survived the lend");
 }
 
 #[test]
@@ -50,7 +50,7 @@ fn with_runtime_temporarily_restores_state_and_tree_through_a_panic() {
     rt.with_driver(&mut |core, app| {
         core.frame(app, 0.0);
     });
-    assert!(!rt.core().tree.nodes.is_empty(), "the window's tree survived the panic");
+    assert!(!rt.core().tree.is_empty(), "the window's tree survived the panic");
 }
 
 /// A lend must not build a `RuntimeCore`, whose headless resets restart a recording's clock:
@@ -209,7 +209,7 @@ fn core_slot_and_split_runtime_preserve_core_and_drop_state_once() {
     split.with_scoped_driver(|core, app| {
         core.frame(app, 0.0);
     });
-    assert!(!split.core().tree.nodes.is_empty());
+    assert!(!split.core().tree.is_empty());
     assert_eq!(drops.get(), 0);
     drop(split);
     assert_eq!(drops.get(), 1);

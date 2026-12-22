@@ -579,7 +579,7 @@ fn on_scroll_offset_state_receives_exact_scroll_pos_mutates_state_and_commits() 
     struct State { seen: Vec<ScrollPos>, last_y: f32, unrelated: u32 }
 
     fn label_text(rt: &Runtime<State>) -> String {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("label"))
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("label"))
             .and_then(|n| n.text()).map(|t| t.content.clone().into_string()).unwrap()
     }
 
@@ -712,7 +712,7 @@ fn on_scroll_offset_handler_delivers_state_access_and_live_only_skips_commit() {
     assert_eq!(rt.state.calls, 3);
     assert_eq!(rt.state.last_pos.unwrap().offset, [0.0, 100.0]);
     assert_eq!(rt.stats.commits, commits0 + 1);
-    let label = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("label"))
+    let label = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("label"))
         .and_then(|n| n.text()).map(|t| t.content.clone().into_string()).unwrap();
     assert_eq!(label, "y=100");
 }

@@ -434,7 +434,7 @@ fn nowrap_multiline_text_input_keeps_lines_unwrapped_at_natural_width_and_edits(
     }, (240.0, 140.0), Env::new(true, 2.0));
     rt.frame(0.0);
 
-    let field_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("field")).unwrap();
+    let field_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("field")).unwrap();
     assert!(!field_node.input.as_ref().unwrap().single_line, "nowrap keeps multiline mode");
     assert!(!field_node.text().unwrap().wrap, "nowrap turns off wrapping");
     let Some(crate::text::TextLayout::Paragraphs(pl)) = field_node.text_layout() else {
@@ -482,7 +482,7 @@ fn nowrap_multiline_text_input_scrolls_horizontally_and_vertically_with_follow_c
     rt.frame(0.0);
 
     let scroll_state = |rt: &Runtime<TextEdit>| {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("viewport")).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("viewport")).unwrap().id;
         let st = &rt.scroll.scrolls[&id];
         (st.x.offset, st.x.max, st.offset, st.max)
     };
@@ -592,7 +592,7 @@ fn nowrap_multiline_text_input_edges_empty_disabled_inert_and_rtl() {
     let els = rt.elements();
     let empty_el = els.iter().find(|e| e.key.as_deref() == Some("empty")).unwrap();
     assert!((empty_el.rect[2] - 180.0).abs() < 1.0, "empty field fills viewport min-width: {:?}", empty_el.rect);
-    let rtl_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rtl")).unwrap();
+    let rtl_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("rtl")).unwrap();
     let Some(crate::text::TextLayout::Paragraphs(rtl_pl)) = rtl_node.text_layout() else {
         panic!("RTL multi-line nowrap input must use ParagraphLayout");
     };
@@ -667,8 +667,8 @@ fn single_line_caret_cache_reuses_across_follow_cx_caret_input_caret_and_paint()
     assert_eq!(up_bypasses, 0);
 
     // Bit-identical parity between cached single_line_caret_box and uncached TextFlow::caret.
-    let fi = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
-    let n = &rt.tree.nodes[fi];
+    let fi = rt.tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let n = rt.tree.node(fi);
     let (spec, laid, inp) = (n.text().unwrap(), n.text_layout().unwrap(), n.input.as_ref().unwrap());
     let byte = crate::runtime::caret_index(&inp.edit, spec.display_str(Some(inp)));
     let size = crate::CaretStyle::DEFAULT_WIDTH * rt.env.scale;
@@ -728,9 +728,9 @@ fn single_line_caret_cache_invalidation_and_bypass_matrix() {
     assert!(rt.edit.has_single_caret_cache());
 
     // Clone the current node's layout/input handles for direct unit checks.
-    let fi = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("field")).unwrap();
-    let laid = rt.tree.nodes[fi].text_layout().unwrap().clone();
-    let inp = rt.tree.nodes[fi].input.as_deref().cloned().unwrap();
+    let fi = rt.tree.find_slot(|n| n.key.as_deref() == Some("field")).unwrap();
+    let laid = rt.tree.node(fi).text_layout().unwrap().clone();
+    let inp = rt.tree.node(fi).input.as_deref().cloned().unwrap();
     let rc = laid.single().unwrap().clone();
     let size = 1.5 * rt.env.scale;
 

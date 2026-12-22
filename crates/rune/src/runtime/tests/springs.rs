@@ -309,7 +309,7 @@ fn a_duplicate_matched_id_matches_the_last_one_and_warns() {
     rt.frame(0.0);
     let warnings = rt.commit.key_warnings().unwrap();
     assert!(warnings.len() == 1 && warnings[0].contains("duplicate matched id \"tile\""), "{warnings:?}");
-    let b = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("b")).unwrap().id;
+    let b = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("b")).unwrap().id;
     assert_eq!(rt.motion.matched_ids(), [b]);
 }
 
@@ -483,7 +483,7 @@ fn an_exit_in_a_frozen_subtree_finishes_after_resuming() {
 #[test]
 fn a_node_unmounted_at_once_in_a_scaled_subtree_drops_its_clock() {
     let mut rt = Lab::at(1.0, 0.5).runtime();
-    let badge = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
+    let badge = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("badge")).unwrap().id;
     assert_eq!(rt.scene.store().node_time_scale(badge), 0.5);
     lab_set(&mut rt, |s| s.badge = false);
     rt.settle_all();

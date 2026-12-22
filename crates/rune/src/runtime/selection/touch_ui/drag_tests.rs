@@ -3,8 +3,8 @@ use crate::{Cx, El, Env, Runtime, TextEdit, TextGeometryLine, TextStyle, col, el
 
 fn display_cell_left<S: 'static>(rt: &Runtime<S>, key: &str, display_byte: usize) -> f32 {
     let c = rt.core();
-    let i = c.tree.nodes.iter().position(|n| n.key.as_deref() == Some(key)).unwrap();
-    let n = &c.tree.nodes[i];
+    let i = c.tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap();
+    let n = c.tree.node(i);
     let (spec, flow, s) = (n.text_spec().unwrap(), n.text_layout().unwrap().view(), c.env.scale);
     let [mut ox, _] = links::origin(c.node_inset(n), spec, flow, c.drawn_box(i), s, 1.0);
     if n.input.as_deref().is_some_and(|inp| inp.single_line) {
@@ -37,7 +37,7 @@ fn handle_drag_maps_concealed_and_replaced_ranges_to_model_bytes() {
     rt.frame(0.0);
 
     let i = rt.core().focused_index().unwrap();
-    let n = &rt.core().tree.nodes[i];
+    let n = rt.core().tree.node(i);
     assert_eq!(n.text_spec().unwrap().display_str(n.input.as_deref()), "hm X wail");
 
     let snap = rt.core().touch_selection_snapshot().expect("range snapshot");
@@ -99,7 +99,7 @@ fn text_geometry_snapshot_and_handle_drag_follow_custom_lines() {
 
     let i = rt.core().focused_index().unwrap();
     let rect = rt.core().drawn_box(i);
-    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().tree.node_mut(i).set_text_layout(None);
 
     let csnap = rt.core().touch_selection_snapshot().expect("geometry caret snapshot");
     assert_eq!(csnap.kind, TouchSelectionKind::FieldCaret);
@@ -111,7 +111,7 @@ fn text_geometry_snapshot_and_handle_drag_follow_custom_lines() {
     rt.update(|e, _| e.set_selection(2, 8));
     rt.frame(0.0);
     let i = rt.core().focused_index().unwrap();
-    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().tree.node_mut(i).set_text_layout(None);
     rt.core_mut().host.zoom.k = 1.5;
     let rsnap = rt.core().touch_selection_snapshot().expect("zoomed geometry range snapshot");
     rt.core_mut().host.zoom.k = 1.0;
@@ -126,7 +126,7 @@ fn text_geometry_snapshot_and_handle_drag_follow_custom_lines() {
     rt.update(|e, _| e.set_selection(0, 6));
     rt.frame(0.0);
     let i = rt.core().focused_index().unwrap();
-    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().tree.node_mut(i).set_text_layout(None);
     let wrap_snap = rt.core().touch_selection_snapshot().expect("soft-wrap range snapshot");
     let wrap_end = wrap_snap.end.expect("wrap end anchor");
     assert!((wrap_end.x - (rect[0] + 120.0)).abs() < 0.01);
@@ -270,9 +270,9 @@ fn caret_handle_drag_reports_change_on_soft_wrap_affinity_flip() {
     rt.frame(0.0);
 
     let i = rt.core().focused_index().unwrap();
-    let node_id = rt.core().tree.nodes[i].id;
+    let node_id = rt.core().tree.node(i).id;
     let rect = rt.core().drawn_box(i);
-    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().tree.node_mut(i).set_text_layout(None);
     assert!(rt.core_mut().touch_handle_grab(Handle::Caret, rect[0], rect[1] + 34.0));
 
     let arm_blink = |rt: &mut Runtime<TextEdit>| {
@@ -330,7 +330,7 @@ fn rotated_text_geometry_snapshot_matches_forward_transform() {
     let base = rt.core().paint.unturned_drawn.get(i).copied().expect("unturned box").0;
     let drawn = rt.core().drawn_box(i);
     assert!((base[0] - drawn[0]).abs() > 1.0, "rotation must shift drawn AABB from unturned box");
-    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().tree.node_mut(i).set_text_layout(None);
 
     let fwd_pt = |t: crate::runtime::turn::Turn, b0: [f32; 4], gx: f32, gy: f32| {
         let b = t.bbox([(b0[0] + gx) * s, (b0[1] + gy) * s, (b0[0] + gx) * s, (b0[1] + gy) * s]);
@@ -353,7 +353,7 @@ fn rotated_text_geometry_snapshot_matches_forward_transform() {
     let i = rt.core().focused_index().unwrap();
     let turn = rt.core().turn_of(i).expect("rotated field turn");
     let base = rt.core().paint.unturned_drawn.get(i).copied().expect("unturned box").0;
-    rt.core_mut().tree.nodes[i].set_text_layout(None);
+    rt.core_mut().tree.node_mut(i).set_text_layout(None);
     rt.core_mut().host.zoom.k = 1.5;
     let rsnap = rt.core().touch_selection_snapshot().expect("zoomed rotated range snapshot");
     rt.core_mut().host.zoom.k = 1.0;
@@ -514,7 +514,7 @@ fn touch_selection_handles_and_kind_match_full_snapshot() {
     rt.update(|s, _| { s.edit.focused = true; s.edit.set_selection(0, 10); });
     rt.frame(0.0);
     let fi = rt.core().focused_index().unwrap();
-    rt.core_mut().tree.nodes[fi].set_text_layout(None);
+    rt.core_mut().tree.node_mut(fi).set_text_layout(None);
     assert!(rt.core().touch_selection_snapshot().is_none());
     check(&rt, "missing-layout");
 
@@ -543,20 +543,20 @@ fn touch_selection_handles_and_kind_match_full_snapshot() {
     let mut grt = Runtime::new(G { edit: gedit, empty: false }, gview, (240.0, 120.0), Env::new(true, 1.0));
     grt.frame(0.0);
     let gi = grt.core().focused_index().unwrap();
-    grt.core_mut().tree.nodes[gi].set_text_layout(None);
+    grt.core_mut().tree.node_mut(gi).set_text_layout(None);
     check(&grt, "geometry-caret");
 
     grt.update(|g, _| g.edit.set_selection(2, 8));
     grt.frame(0.0);
     let gi = grt.core().focused_index().unwrap();
-    grt.core_mut().tree.nodes[gi].set_text_layout(None);
+    grt.core_mut().tree.node_mut(gi).set_text_layout(None);
     assert_eq!(grt.core().touch_selection_kind_and_rev().map(|(k, _)| k), Some(TouchSelectionKind::FieldRange));
     check(&grt, "geometry-range");
 
     grt.update(|g, _| g.empty = true);
     grt.frame(0.0);
     let gi = grt.core().focused_index().unwrap();
-    grt.core_mut().tree.nodes[gi].set_text_layout(None);
+    grt.core_mut().tree.node_mut(gi).set_text_layout(None);
     assert!(grt.core().touch_selection_snapshot().is_none());
     check(&grt, "geometry-empty");
 

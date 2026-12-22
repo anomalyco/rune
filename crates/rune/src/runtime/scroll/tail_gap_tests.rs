@@ -263,7 +263,7 @@ fn slack_held_arms_deadline_wake_with_zero_idle_frames_and_virtual_instant_prese
         tx.motion_curve(rune_motion::Curve::tween(0.025, rune_motion::Easing::EASE_OUT));
     });
     let scroll_idx = rt.core().scroll_viewport("scroll").unwrap();
-    let scroll_id = rt.tree.nodes[scroll_idx].id;
+    let scroll_id = rt.tree.node(scroll_idx).id;
     let mut animating_at_hold = true;
     for _ in 0..48 {
         animating_at_hold = rt.frame(1.0 / 120.0);
@@ -337,7 +337,7 @@ fn slack_held_arms_deadline_wake_with_zero_idle_frames_and_virtual_instant_prese
             sub_rt.core_mut().paint.passive_shape_mode = passive_mode;
             sub_rt.frame(0.0);
             sub_rt.frame(1.0 / 120.0);
-            let sid = sub_rt.tree.nodes[sub_rt.core().scroll_viewport("scroll").unwrap()].id;
+            let sid = sub_rt.tree.node(sub_rt.core().scroll_viewport("scroll").unwrap()).id;
             sub_rt.update(|s, tx| {
                 s.dock = 36.0;
                 s.rows = 31;
@@ -535,7 +535,7 @@ fn explicit_scroll_to_and_scroll_into_view_away_from_max_drop_pinned_slack() {
                 break;
             }
         }
-        let sid = rt.tree.nodes[rt.core().scroll_viewport("scroll").unwrap()].id;
+        let sid = rt.tree.node(rt.core().scroll_viewport("scroll").unwrap()).id;
         assert!(
             rt.scroll.scrolls[&sid].slack.height() > 20.0,
             "expected active positive slack, got {:?}",
@@ -658,7 +658,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
             break;
         }
     }
-    let w_sid = wrt.tree.nodes[wrt.core().scroll_viewport("scroll").unwrap()].id;
+    let w_sid = wrt.tree.node(wrt.core().scroll_viewport("scroll").unwrap()).id;
     assert!(wrt.wake_deadline().is_some());
     wrt.core_mut().frame.live.set_visible(false);
     wrt.core_mut().motion.clear_loop_wake();
@@ -695,7 +695,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
                 break;
             }
         }
-        let h_sid = hrt.tree.nodes[hrt.core().scroll_viewport("scroll").unwrap()].id;
+        let h_sid = hrt.tree.node(hrt.core().scroll_viewport("scroll").unwrap()).id;
         assert!(hrt.wake_deadline().is_some());
         hrt.update(|s, _| s.hide = true);
         if full_collapse_while_hidden {
@@ -743,7 +743,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
                 break;
             }
         }
-        let sid = due_rt.tree.nodes[due_rt.core().scroll_viewport("scroll").unwrap()].id;
+        let sid = due_rt.tree.node(due_rt.core().scroll_viewport("scroll").unwrap()).id;
         let due = due_rt.wake_deadline().expect("Held slack must arm wake_deadline");
         due_rt.core_mut().clock = due;
         assert!(
@@ -766,7 +766,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
                 break;
             }
         }
-        let sid = exact_rt.tree.nodes[exact_rt.core().scroll_viewport("scroll").unwrap()].id;
+        let sid = exact_rt.tree.node(exact_rt.core().scroll_viewport("scroll").unwrap()).id;
         let at = exact_rt.scroll.scrolls[&sid].slack.hold_wake_at().expect("expected Held wake instant");
         exact_rt.core_mut().motion.clear_loop_wake();
         exact_rt.core_mut().t = at;
@@ -803,7 +803,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
     let mut caught_landed_step = false;
     for _ in 0..48 {
         step_rt.frame(1.0 / 120.0);
-        let id = step_rt.tree.nodes[step_rt.core().scroll_viewport("scroll").unwrap()].id;
+        let id = step_rt.tree.node(step_rt.core().scroll_viewport("scroll").unwrap()).id;
         sid_opt = Some(id);
         let st = &step_rt.scroll.scrolls[&id];
         if !step_rt.core().scene.store().running()
@@ -854,7 +854,7 @@ fn slack_zero_dt_frames_unhide_due_boundary_growth_land_and_closing_never_strand
             break;
         }
     }
-    let c_sid = coast_rt.tree.nodes[coast_rt.core().scroll_viewport("scroll").unwrap()].id;
+    let c_sid = coast_rt.tree.node(coast_rt.core().scroll_viewport("scroll").unwrap()).id;
     let at = coast_rt.scroll.scrolls[&c_sid].slack.hold_wake_at().unwrap();
     *coast_rt.core_mut().pointer.touch_scroll_mut() = Some(
         crate::runtime::scroll_touch::TouchScroll::Coasting { id: c_sid, horizontal: false, touch_origin: true, curve: crate::runtime::scroll_touch::StretchCurve::Touch },

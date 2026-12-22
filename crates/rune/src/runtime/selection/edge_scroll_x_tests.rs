@@ -77,8 +77,8 @@ fn held_past_the_left_edge_it_scrolls_back() {
 }
 
 fn scroll_of<S: 'static>(rt: &Runtime<S>, key: &str) -> ((f64, f64), (f64, f64)) {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
-    let st = rt.scroll.scrolls.get(&rt.tree.nodes[i].id).unwrap_or_else(|| panic!("no scroll state for {key}"));
+    let i = rt.tree.find_slot(|n| n.named(key)).unwrap_or_else(|| panic!("missing {key}"));
+    let st = rt.scroll.scrolls.get(&rt.tree.node(i).id).unwrap_or_else(|| panic!("no scroll state for {key}"));
     ((st.x.offset, st.x.max), (st.offset, st.max))
 }
 

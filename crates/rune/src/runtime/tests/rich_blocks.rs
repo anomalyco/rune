@@ -34,7 +34,7 @@ fn rich_headings_scale_layout_and_rule_paints_divider_rect() {
     let mut rt = Runtime::new(RichApp { edit }, rich_view, (320.0, 240.0), Env::new(true, 1.0));
     rt.frame(0.0);
 
-    let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+    let node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("editor")).unwrap();
     let spec = node.text().unwrap();
     let layout = node.text_layout().unwrap().view();
 

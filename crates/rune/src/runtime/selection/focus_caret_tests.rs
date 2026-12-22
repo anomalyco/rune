@@ -56,12 +56,12 @@ fn focus_view(s: &FocusState, cx: &mut Cx<FocusState>) -> El {
 }
 
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect(key).id;
     rt.scroll.scrolls[&id].offset
 }
 
 fn scroll_x<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect(key).id;
     rt.scroll.scrolls[&id].x.offset
 }
 
@@ -90,7 +90,7 @@ fn assert_caret_in_y(rt: &Runtime<FocusState>, margin: f32, step: &str) {
     if margin > 0.0 {
         let y = scroll_y(rt, "viewport");
         let max = {
-            let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("viewport")).unwrap().id;
+            let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("viewport")).unwrap().id;
             rt.scroll.scrolls[&id].max
         };
         if y > 0.5 && y < max - 0.5 {

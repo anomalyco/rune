@@ -458,7 +458,7 @@ fn snap_fling_and_reveal_hit_handle_negative_epsilon_and_nan_bounds_without_pani
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     let id = vp_id(&rt);
-    let idx = rt.tree.node_index[&id];
+    let idx = rt.tree.slot_of_id(id).unwrap();
 
     for bad_max in [-1e-6_f64, -10.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         for start in [0.0, -0.5e-4] {
@@ -596,7 +596,7 @@ fn same_commit_expand_and_tx_fling_uses_fresh_max_on_snap_and_overscroll_none() 
     let mut rt_none = Runtime::new(ExpandState { rows: 1 }, expand_view, (200.0, 200.0), Env::new(true, 1.0));
     rt_none.frame(0.0);
     rt_none.frame(1.0 / 60.0);
-    let none_id = rt_none.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let none_id = rt_none.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     assert_eq!(rt_none.scroll.scrolls[&none_id].max, 0.0);
 
     rt_none.update(|s, tx| {
@@ -868,7 +868,7 @@ fn snap_targets_and_fling_projection_sanitize_non_finite_intended_and_direction(
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     let id = vp_id(&rt);
-    let idx = rt.tree.node_index[&id];
+    let idx = rt.tree.slot_of_id(id).unwrap();
 
     // Non-finite start/dir disables directional filtering so nearest snap (s1 @ 200) still wins.
     for strategy in [

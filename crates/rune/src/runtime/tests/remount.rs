@@ -649,7 +649,7 @@ fn two_scoped_virtual_lists() -> Runtime<ScopedListsState> {
 }
 
 fn scroll_offset_of(rt: &Runtime<ScopedListsState>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect(key).id;
     rt.scroll.scrolls[&id].offset
 }
 

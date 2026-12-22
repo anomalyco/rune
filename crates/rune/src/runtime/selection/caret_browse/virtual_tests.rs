@@ -72,12 +72,12 @@ fn find_elem<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<ElementInfo> {
 }
 
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     rt.core().scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 
 fn vrange<S: 'static>(rt: &Runtime<S>, list_key: &str) -> std::ops::Range<usize> {
-    let path = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(list_key)).unwrap().path.clone();
+    let path = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(list_key)).unwrap().path.clone();
     rt.core().commit.virtuals[path.as_str()].range.clone()
 }
 
@@ -439,7 +439,7 @@ fn rapid_repeat_keys_non_selectable_dividers_header_footer_shrink_and_truncation
 
 fn focus_of<S: 'static>(rt: &Runtime<S>) -> (String, usize) {
     let (node, byte, _) = rt.core().selectable_focus_mounted().expect("mounted caret");
-    (rt.core().tree.nodes[node].key.as_deref().unwrap().to_owned(), byte)
+    (rt.core().tree.node(node).key.as_deref().unwrap().to_owned(), byte)
 }
 
 #[test]
@@ -613,7 +613,7 @@ fn pill_ranges_and_paragraph_helpers_clamp_out_of_bounds_and_mid_utf8_chips() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("u")).unwrap();
+    let idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("u")).unwrap();
     assert_eq!(rt.core().step_line_edge(idx, 2, crate::text::Affinity::Downstream, false).0, 0);
     assert_eq!(rt.core().step_line_edge(idx, 2, crate::text::Affinity::Downstream, true).0, 3);
     assert_eq!(rt.core().step_line_edge(idx, 999, crate::text::Affinity::Downstream, false).0, 0);

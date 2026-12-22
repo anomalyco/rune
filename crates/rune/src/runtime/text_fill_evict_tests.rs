@@ -37,8 +37,8 @@ fn make_doc(lines: usize, pad: &str) -> (String, Vec<usize>) {
 fn editor_node<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .walk_nodes()
+        .map(|(_, n)| n)
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing node `{key}`"))
 }
@@ -186,13 +186,13 @@ fn scroll_traversal_eviction_coalescing_zero_churn_and_width_vs_scale_parity() {
     // Force full settle, then verify `evict_offscreen_text` re-attaches Lazy with ZERO churn.
     {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
-        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+        let idx = core.tree.find_slot(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.node_mut(idx).take_text_layout() else {
             panic!("missing layout");
         };
         let _ = core.text.fill_paragraphs_in_place(&mut p, Duration::MAX, (0.0, f32::INFINITY), f32::INFINITY);
         assert!(!p.waiting());
-        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        core.tree.node_mut(idx).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
     }
     let gen0 = rt.core().tree.text_fill_gen;
     let epoch0 = editor_node(&rt, "editor").epoch;
@@ -283,25 +283,25 @@ fn pinning_preserves_caret_extra_selections_highlights_and_ime_across_trim_and_r
     // Also prepare the primary/extra/highlight rows right before jumping far away.
     {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
-        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+        let idx = core.tree.find_slot(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.node_mut(idx).take_text_layout() else {
             panic!("missing layout");
         };
         for &b in &[line_primary, line_extra, line_unpinned, line_highlight] {
             core.text.prepare_byte(&mut p, b);
         }
-        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        core.tree.node_mut(idx).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
     }
     scroll_to(&mut rt, "scroll", 1_800.0 * 18.0);
     // Warm up a 3-viewport band around row 1,800 so `trim_unused()` (2 vp) vs `rest()` (1 vp) both tighten.
     {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
-        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+        let idx = core.tree.find_slot(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.node_mut(idx).take_text_layout() else {
             panic!("missing layout");
         };
         let _ = core.text.fill_paragraphs_in_place(&mut p, Duration::MAX, (1_800.0 * 18.0, 1_800.0 * 18.0 + 120.0), 3.0 * 120.0);
-        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        core.tree.node_mut(idx).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
     }
     let shaped_before_trim = shaped_count(&rt, "editor");
     rt.core_mut().trim_unused();
@@ -459,14 +459,14 @@ fn ime_preedit_with_extra_selection_pins_composition_shifted_secondary_row() {
     // Shape the composition-shifted extra selection and unpinned control row, then scroll far away.
     {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
-        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+        let idx = core.tree.find_slot(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.node_mut(idx).take_text_layout() else {
             panic!("missing layout");
         };
         for &b in &[pre_disp, extra_disp, unpinned_disp] {
             core.text.prepare_byte(&mut p, b);
         }
-        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        core.tree.node_mut(idx).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
     }
     scroll_to(&mut rt, "scroll", 1_800.0 * 18.0);
 
@@ -548,12 +548,12 @@ fn mixed_proportional_note_repeat_narrow_eviction_a11y_and_rest_lifecycle() {
     // Shape rows covering both clean wide (200..800) and dirty wide (1000..1200) while leaving tail waiting.
     {
         let core = rt.core_mut();
-        let idx = core.tree.nodes.iter().position(|n| n.named("editor")).unwrap();
-        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.nodes[idx].take_text_layout() else {
+        let idx = core.tree.find_slot(|n| n.named("editor")).unwrap();
+        let Some(crate::text::TextLayout::Paragraphs(mut p)) = core.tree.node_mut(idx).take_text_layout() else {
             panic!("missing layout");
         };
         let _ = core.text.fill_paragraphs_in_place(&mut p, Duration::MAX, (0.0, 24_200.0), 0.0);
-        core.tree.nodes[idx].set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
+        core.tree.node_mut(idx).set_text_layout(Some(crate::text::TextLayout::Paragraphs(p)));
     }
 
     // Narrow 720 -> 350, then widen back 350 -> 720 and run bounded background eviction to idle.

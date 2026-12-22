@@ -10,7 +10,7 @@ use crate::tooling::test_alloc::{ReleaseCheck, watch_release};
 use crate::{Direction, Env, InlineBox, Link, LiveText, PillStyle, Span, TextCase, TextEdit, TextHighlight, TextStyle};
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> &'a Node {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("node by key")
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect("node by key")
 }
 
 fn node_lines<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Vec<&'a str> {

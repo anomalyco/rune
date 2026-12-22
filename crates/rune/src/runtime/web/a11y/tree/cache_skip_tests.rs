@@ -566,7 +566,7 @@ fn f_id_collides_flips_clean_memo_descendant_in_o_dirty_and_skips_steady_duplica
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "dup-init").is_some());
 
     let node_id = |rt: &Runtime<State>, suffix: &str| {
-        rt.core().tree.nodes.iter().find(|n| n.path.ends_with(suffix)).unwrap().id.0
+        rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.ends_with(suffix)).unwrap().id.0
     };
     let clean_panel_nid = node_id(&rt, "target-wrap/panel");
     let clean_badge_nid = node_id(&rt, "target-wrap/badge");
@@ -791,7 +791,7 @@ fn settled_active_siblings_skip_on_tail_append_and_invalidate_on_new_motion() {
         .item
         .path
         .clone();
-    let id_50 = rt.core().tree.nodes.iter().find(|n| n.path.as_str() == path_50).expect("node 50").id;
+    let id_50 = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.as_str() == path_50).expect("node 50").id;
     assert!(!rt.core().scene.is_all_resting(), "promoted nodes stay in the active tier");
     assert!(!rt.core().scene.is_resting(id_50), "tier check stays false for settled active node");
     assert!(rt.core().scene.is_pose_settled(id_50), "settled active node must be pose-settled");
@@ -881,7 +881,7 @@ fn deferred_offset_settlement_between_flushes_and_before_scroll_updates_mirror()
     let (mut mirror, mut model) = (A11yMirror::default(), MirrorModel::default());
     assert!(sync_and_check(&rt, &mut mirror, &mut model, "def-base").is_some());
     let path_40 = mirror.tree_cache.items().iter().find(|ci| ci.item.text == "Item 40").unwrap().item.path.clone();
-    let id_40 = rt.core().tree.nodes.iter().find(|n| n.path.as_str() == path_40).expect("node 40").id;
+    let id_40 = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.path.as_str() == path_40).expect("node 40").id;
 
     // 1. Offset animation starts, settles, and clears `touched` entirely between mirror flushes.
     rt.update(|s, _| s.target_40 = Some((2, 24.0)));

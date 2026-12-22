@@ -149,7 +149,7 @@ fn relayout_resize_fast_path_and_memo_reuse_update_inline_children() {
     rt.state.version = 2;
     rt.commit.dirty = true;
     rt.frame(1.0 / 60.0);
-    let updated_text = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("m-text")).unwrap();
+    let updated_text = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("m-text")).unwrap();
     assert_eq!(updated_text.text_spec().unwrap().content, "v2");
 }
 
@@ -294,7 +294,7 @@ fn selection_copy_skips_box_and_link_rect_stays_accurate() {
     assert_eq!(rt.selected_text().as_deref(), Some("Open  and read docs"));
 
     // Click the "docs" link after the inline box: Tx::link_rect returns its exact rect past the box.
-    let node_idx = rt.core().tree.nodes.iter().position(|n| n.key.as_deref() == Some("sel-line")).unwrap();
+    let node_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("sel-line")).unwrap();
     let expected = rt.core().link_first_rect(node_idx, 0).expect("link rect exists");
     assert!(expected[0] > badge_r[0] + badge_r[2], "link sits past the inline box: {expected:?} vs {badge_r:?}");
     let (lx, ly) = (expected[0] + expected[2] * 0.5, expected[1] + expected[3] * 0.5);
@@ -578,8 +578,8 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
     let node_content = |rt: &Runtime<State>, k: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .text()
@@ -590,8 +590,8 @@ fn live_text_with_inline_box_preserves_room_and_places_child_across_tabular_and_
     let layout_full_width = |rt: &Runtime<State>, k: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .walk_nodes()
+            .map(|(_, n)| n)
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap()
             .text_layout()

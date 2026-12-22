@@ -22,7 +22,7 @@ fn duplicate_sibling_keys_tooling_reports_and_lays_out() {
     rt.commit.enable_key_warnings();
     rt.frame(0.0);
     assert_eq!(rt.commit.key_warnings().unwrap().len(), 1);
-    assert_eq!(rt.tree.nodes.len(), 3);
+    assert_eq!(rt.tree.live_len(), 3);
     assert_eq!(rt.node_local(0).w, 100.0);
 }
 
@@ -41,7 +41,7 @@ fn side_panel_wraps_once_and_releases_height_after_stable_width() {
     fn run(fps: usize, reduced: bool) -> Vec<f32> {
         let mut rt = Runtime::new((0.0, reduced), view, (480.0, 700.0), Env::new(true, 2.0));
         rt.frame(0.0);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("message")).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("message")).unwrap().id;
         let original = rt.motion.grows[&id].h;
         let mut trace = std::env::var_os("RUNE_WIDTH_TRACE").map(|dir| {
             let dir = std::path::PathBuf::from(dir).join(format!("width-{fps}-{}", if reduced { "reduced" } else { "normal" }));
@@ -53,7 +53,7 @@ fn side_panel_wraps_once_and_releases_height_after_stable_width() {
         rt.invalidate();
         rt.frame(0.0);
         let commits = rt.stats.commits;
-        let measured = rt.geom().h(rt.tree.nodes.iter().find(|n| n.id == id).unwrap());
+        let measured = rt.geom().h(rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.id == id).unwrap());
         assert!(measured > original);
         if reduced { assert_eq!(rt.motion.grows[&id].h, measured); }
         else { assert_eq!(rt.motion.grows[&id].target, original); }
@@ -106,7 +106,7 @@ fn measurement_cannot_change_presented_geometry_or_motion_policy() {
     }
     let mut rt = Runtime::new(false, view, (300.0, 300.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("row")).unwrap().id;
     let before = rt.scene.presented(id).unwrap().rect;
     rt.state = true;
     let measured = rt.measure(&Tx::default());
@@ -157,7 +157,7 @@ fn send_flight_follows_the_measured_bubble_while_earlier_rows_land() {
                 && q.rect[0].max(q.clip[0]) + 1.0 < (q.rect[0] + q.rect[2]).min(q.clip[2])
                 && q.rect[1].max(q.clip[1]) + 1.0 < (q.rect[1] + q.rect[3]).min(q.clip[3])),
                 "the source/destination handoff never loses every visible glyph");
-            let target = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("destination")).unwrap();
+            let target = rt.tree.find_slot(|n| n.key.as_deref() == Some("destination")).unwrap();
             assert!((f.destination.y - rt.paint.drawn[target][1]).abs() < 0.01, "destination is this frame's post-scroll geometry");
             if f.destination != previous_target { retargets += 1; }
             previous_target = f.destination;
@@ -186,7 +186,7 @@ fn virtual_rows_match_full_layout_while_paging_and_keep_a_keyed_anchor() {
     let mut window = Runtime::new(State { virtualized: true, keys: (0..600).collect() }, view, (240.0, 300.0), env);
     full.frame(0.0);
     window.frame(0.0);
-    assert!(window.tree.nodes.len() < 100, "offscreen rows aren't laid out or retained in the scene");
+    assert!(window.tree.live_len() < 100, "offscreen rows aren't laid out or retained in the scene");
     assert!(window.text.shaped < full.text.shaped / 5, "offscreen text isn't shaped");
     let visible = |r: &Runtime<State>| r.elements().into_iter()
         .filter(|e| e.key.as_ref().is_some_and(|k| k.starts_with('r') && k != "rows") && e.visible[3] > 0.0)
@@ -210,7 +210,7 @@ fn virtual_rows_match_full_layout_while_paging_and_keep_a_keyed_anchor() {
     window.invalidate();
     window.frame(1.0 / 120.0);
     assert_eq!(before, visible(&window), "prepending outside the window preserves its keyed anchor");
-    assert!(window.tree.nodes.len() < 150 && window.motion.grows.len() < 70, "paging releases old row state");
+    assert!(window.tree.live_len() < 150 && window.motion.grows.len() < 70, "paging releases old row state");
     let anchor = visible(&window)[0].clone();
     window.set_viewport((320.0, 300.0), 2.0);
     window.frame(0.0);
@@ -271,8 +271,8 @@ fn streaming_fill_and_width_rewrap_land_on_completion() {
     rt.state.0 = "one two three four five six seven eight nine ten eleven".into();
     rt.invalidate();
     rt.frame(1.0 / 120.0);
-    let row = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
-    let n = &rt.tree.nodes[rt.tree.node_index[&row]];
+    let row = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+    let n = rt.tree.node(rt.tree.slot_of_id(row).unwrap());
     let full = rt.geom().h(n);
     assert!(rt.motion.grows[&row].target < full, "new line is held back while filling");
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
@@ -300,7 +300,7 @@ fn streaming_fill_and_width_rewrap_land_on_completion() {
     rt.invalidate();
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
     assert!(!rt.animating);
-    assert_eq!(rt.motion.grows[&row].h, rt.node_local(rt.tree.node_index[&row]).h);
+    assert_eq!(rt.motion.grows[&row].h, rt.node_local(rt.tree.slot_of_id(row).unwrap()).h);
 }
 
 #[test]

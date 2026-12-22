@@ -59,7 +59,7 @@ fn moving_the_pointer_during_a_glide_hovers_again() {
 #[test]
 fn a_wheel_scroll_leaves_carried_row_and_holds_entry_until_settled() {
     let mut rt = hovering();
-    let r5 = rt.tree.nodes.iter().find(|n| n.named("r5")).unwrap().id;
+    let r5 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r5")).unwrap().id;
     let wheel_t = rt.clock;
     rt.wheel(100.0, 110.0, -40.0);
     rt.frame(1.0 / 120.0);
@@ -84,7 +84,7 @@ fn a_wheel_scroll_leaves_carried_row_and_holds_entry_until_settled() {
 #[test]
 fn a_hover_a_glide_carried_out_of_view_lets_go_at_once() {
     let mut rt = hovering();
-    let id = rt.tree.nodes.iter().find(|n| n.named("r5")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r5")).unwrap().id;
     rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 400.0));
     for f in 0..600 {
         rt.frame(1.0 / 120.0);
@@ -112,7 +112,7 @@ fn a_press_that_starts_a_glide_still_lets_go() {
     rt.frame(1.0 / 120.0);
     rt.pointer_down(100.0, 110.0);
     rt.frame(1.0 / 120.0);
-    let id = rt.tree.nodes.iter().find(|n| n.named("r5")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r5")).unwrap().id;
     assert_eq!(rt.scene.store().target(id, P_PRESS), Some(1.0));
     assert_eq!(rt.scene.store().target(id, P_PRESS_SCALE), Some(0.9));
     rt.pointer_up(100.0, 110.0);
@@ -200,7 +200,7 @@ fn a_row_leaving_the_tree_under_a_held_glide_hears_the_pointer_leave() {
     rt.update(|_, tx| tx.scroll_to("scroll", 0.0, 3000.0));
     rt.frame(1.0 / 120.0);
     assert!(rt.pointer.hover_hold().held());
-    assert!(!rt.tree.nodes.iter().any(|n| n.named("r5") && !rt.is_exiting(n.id)), "the glide's cut unmounts the row");
+    assert!(!rt.tree.find_slot(|n| n.named("r5") && !rt.is_exiting(n.id)).is_some(), "the glide's cut unmounts the row");
     for _ in 0..120 {
         rt.frame(1.0 / 120.0);
         if rt.state.contains(&(5, false)) { break; }
@@ -384,7 +384,7 @@ fn wheel_deltas_fire_hover_handlers_once_and_write_zero_intermediate_hover_scale
     assert_eq!(rt.state.changes, [(5, true), (5, false)], "only initial leave fires mid-scroll");
     assert_eq!(rt.state.enters, [5], "no passing row fires on_hover mid-scroll");
     for k in 6..=10 {
-        let id = rt.tree.nodes.iter().find(|n| n.named(&format!("r{k}"))).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(&format!("r{k}"))).unwrap().id;
         assert!(!rt.scene.store().has(id, P_HOVER_SCALE), "row {k} must not allocate hover_scale mid-scroll");
     }
 
@@ -394,10 +394,10 @@ fn wheel_deltas_fire_hover_handlers_once_and_write_zero_intermediate_hover_scale
     assert_eq!(rt.state.changes, [(5, true), (5, false), (10, true)]);
     assert_eq!(rt.state.enters, [5, 10]);
     for k in 6..10 {
-        let id = rt.tree.nodes.iter().find(|n| n.named(&format!("r{k}"))).unwrap().id;
+        let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(&format!("r{k}"))).unwrap().id;
         assert!(!rt.scene.store().has(id, P_HOVER_SCALE), "skipped row {k} never wrote hover_scale");
     }
-    let r10 = rt.tree.nodes.iter().find(|n| n.named("r10")).unwrap().id;
+    let r10 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r10")).unwrap().id;
     assert_eq!(rt.scene.store().target(r10, P_HOVER_SCALE), Some(1.02));
     for _ in 0..30 { rt.frame(1.0 / 60.0); }
     assert!(!rt.pointer.hover_hold().held());
@@ -485,7 +485,7 @@ fn fling_and_trackpad_pan_hold_entries_through_coast_until_hand_hold() {
 #[test]
 fn pointer_move_mid_hand_scroll_releases_hold_immediately() {
     let mut rt = hovering();
-    let r7 = rt.tree.nodes.iter().find(|n| n.named("r7")).unwrap().id;
+    let r7 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("r7")).unwrap().id;
     rt.wheel(100.0, 110.0, -40.0);
     rt.frame(1.0 / 120.0);
     assert!(rt.pointer.hover_hold().held());
@@ -523,7 +523,7 @@ fn pointer_move_mid_hand_scroll_releases_hold_immediately() {
 #[test]
 fn next_hand_scroll_step_rearms_hover_hold_after_mid_scroll_move() {
     let mut rt = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
-    let id = |rt: &Runtime<GridState>, key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+    let id = |rt: &Runtime<GridState>, key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(key)).unwrap().id;
     rt.frame(0.0);
     rt.pointer_move(100.0, 110.0);
     rt.frame(1.0 / 120.0);
@@ -649,7 +649,7 @@ fn click_immediately_after_hand_scroll_hits_visible_element_under_pointer() {
 #[test]
 fn mid_fling_pointer_move_rearms_hover_hold_on_next_coast_frame() {
     let mut rt = Runtime::new(GridState::default(), interactive_grid, (200.0, 200.0), Env::new(true, 1.0));
-    let id = |rt: &Runtime<GridState>, key: &str| rt.tree.nodes.iter().find(|n| n.named(key)).unwrap().id;
+    let id = |rt: &Runtime<GridState>, key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named(key)).unwrap().id;
     rt.frame(0.0);
     rt.pointer_move(100.0, 110.0);
     rt.frame(1.0 / 60.0);
@@ -738,8 +738,8 @@ fn background_latched_scroll_never_rearms_hold_over_overlapping_foreground_viewp
     rt.frame(0.0);
     rt.pointer_move(100.0, 110.0);
     rt.frame(1.0 / 120.0);
-    let bg_id = rt.tree.nodes.iter().find(|n| n.named("bg")).unwrap().id;
-    let fg_id = rt.tree.nodes.iter().find(|n| n.named("fg")).unwrap().id;
+    let bg_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("bg")).unwrap().id;
+    let fg_id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.named("fg")).unwrap().id;
     assert_eq!(rt.scroll_at(20.0, 110.0), Some(bg_id));
     assert_eq!(rt.scroll_at(100.0, 110.0), Some(fg_id));
 

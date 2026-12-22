@@ -36,7 +36,7 @@ fn stuck_cover_sees_painted_header_after_holds_drop_and_header_loses_sticky() {
 
     let vp_id = rt.node("vp").unwrap().id;
     let vp_path = rt.node("vp").unwrap().path.clone();
-    let hdr_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("hdr")).unwrap();
+    let hdr_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("hdr")).unwrap();
     assert!(rt.core().scroll.stuck[hdr_idx][1] > 0.0, "hdr must have positive painted stuck_y");
     let cover_before = rt.core().stuck_cover(&vp_path, None, "row-1").unwrap();
     assert!((cover_before - 36.0).abs() < 0.5, "expected 36pt stuck cover, got {cover_before}");

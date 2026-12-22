@@ -54,7 +54,7 @@ fn elem<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 }
 
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = rt.core().tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     rt.core().scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 

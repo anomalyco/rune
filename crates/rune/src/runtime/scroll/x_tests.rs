@@ -30,7 +30,7 @@ fn first_diagonal_packet_needs_horizontal_intent_and_directional_room() {
         ] {
             let mut rt = Runtime::new((width, if rtl { Direction::Rtl } else { Direction::Ltr }), wide_strip, (300.0, 300.0), Env::default());
             rt.frame(0.0);
-            let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+            let strip = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
             rt.scroll.scrolls.get_mut(&strip).unwrap().x.offset = offset;
             rt.core_mut().set_trackpad_momentum(synth);
             rt.wheel_event(WheelEvent::new(dx, dy).at(50.0, 50.0).precise(true).phase(GesturePhase::Began));
@@ -51,8 +51,8 @@ fn slow_diagonal_pan_accumulates_before_latching_either_axis() {
             let mut rt = Runtime::new((900.0, Direction::Ltr), wide_strip, (300.0, 300.0), Env::default());
             rt.frame(0.0);
             rt.core_mut().set_trackpad_momentum(synth);
-            let strip = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
-            let page = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("page")).unwrap().id;
+            let strip = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+            let page = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("page")).unwrap().id;
             let (dx, dy) = if horizontal { (-0.4, -0.1) } else { (-0.1, -0.4) };
             for phase in [GesturePhase::Began, GesturePhase::Moved] {
                 rt.wheel_event(WheelEvent::new(dx, dy).at(50.0, 50.0).precise(true).phase(phase));
@@ -105,7 +105,7 @@ fn horizontal_edge_chains_before_synthesized_rubber_band() {
     }
     let mut rt = Runtime::new((), nested, (300.0, 100.0), Env::default());
     rt.frame(0.0);
-    let id = |rt: &Runtime<()>, k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let id = |rt: &Runtime<()>, k: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap().id;
     let (outer, inner) = (id(&rt, "outer"), id(&rt, "inner"));
     rt.core_mut().set_trackpad_momentum(true);
 
@@ -200,7 +200,7 @@ fn the_wheel_over_a_viewport_with_nothing_to_scroll_scrolls_the_one_around_it() 
     let mut rt = Runtime::new((), view, (300.0, 300.0), Env::default());
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
-    let id = |rt: &Runtime<()>, key: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = |rt: &Runtime<()>, key: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     let (list, section) = (id(&rt, "list"), id(&rt, "section"));
     // The strip that fits sideways is no horizontal viewport for the wheel, and over it the list scrolls.
     assert_eq!(rt.scroll_at_axis(100.0, 20.0, true), None);
@@ -277,7 +277,7 @@ fn a_queued_cross_axis_delta_after_an_unphased_end_picks_its_axis() {
     rt.wheel_event(WheelEvent::new(0.0, -20.0).at(100.0, 100.0));
     rt.wheel_ended();
     rt.frame(1.0 / 60.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("xy")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("xy")).unwrap().id;
     assert_eq!((rt.scroll.scrolls[&id].x.offset, rt.scroll.scrolls[&id].offset), (10.0, 20.0), "each queued delta scrolls the axis it picks");
 }
 
@@ -300,7 +300,7 @@ fn a_delta_queued_before_a_phased_gesture_began_keeps_its_own_axis_policy() {
     rt.wheel_event(WheelEvent::new(0.0, -20.0).at(100.0, 100.0));
     rt.wheel_began();
     rt.frame(1.0 / 60.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("xy")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("xy")).unwrap().id;
     assert_eq!((rt.scroll.scrolls[&id].x.offset, rt.scroll.scrolls[&id].offset), (10.0, 20.0), "the queued cross-axis delta keeps its own policy");
 }
 
@@ -554,7 +554,7 @@ fn x_wheel_scene(s: &XWheelCfg, _: &mut Cx<XWheelCfg>) -> El {
 }
 
 fn node_id_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect(key).id
+    rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(key)).expect(key).id
 }
 
 #[test]

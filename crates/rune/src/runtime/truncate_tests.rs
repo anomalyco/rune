@@ -34,11 +34,11 @@ fn cut_at(content: &'static str, elide: Elide, marked: Option<(usize, usize)>, w
 }
 
 fn node_idx<S>(rt: &Runtime<S>) -> usize {
-    rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("t")).unwrap()
+    rt.tree.find_slot(|n| n.key.as_deref() == Some("t")).unwrap()
 }
 
 fn node(rt: &Runtime<S>) -> &Node {
-    &rt.tree.nodes[node_idx(rt)]
+    rt.tree.node(node_idx(rt))
 }
 
 /// The string node "t" draws, and its cut.
@@ -224,14 +224,14 @@ fn elision_cache_reuses_cut_evicts_superseded_and_bypasses_secure() {
     }
     let mut rt = Runtime::new(PATH.to_owned(), view, (140.0, 40.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let cut0 = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().elided;
+    let cut0 = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap().elided;
     assert!(cut0.is_some());
     assert_eq!(rt.text.cached_elision_count(), 1);
     let shaped_before = rt.text.shaped;
     rt.invalidate();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.text.shaped, shaped_before, "repeat commit reuses cached truncated cut");
-    assert_eq!(rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().elided, cut0);
+    assert_eq!(rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap().elided, cut0);
 
     // Editing the string supersedes the old shaping and drops its cached cut on end_commit.
     rt.update(|s, _| s.push_str("/extra_leaf_module.rs"));
@@ -245,7 +245,7 @@ fn elision_cache_reuses_cut_evicts_superseded_and_bypasses_secure() {
     }
     let mut sec = Runtime::new(PATH.to_owned(), secure_view, (140.0, 40.0), Env::new(true, 2.0));
     sec.frame(0.0);
-    assert!(sec.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap().elided.is_some());
+    assert!(sec.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap().elided.is_some());
     assert_eq!(sec.text.cached_elision_count(), 0, "redacted text bypasses elision cache");
 }
 
@@ -294,7 +294,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     // End truncation keeps the first grapheme clipped rather than replacing it with "…" (CSS Overflow 3 / Blink).
     let mut end_narrow = Runtime::new(("Hello world", Elide::End, 5.0, false), row_view, (200.0, 40.0), Env::new(true, scale));
     end_narrow.frame(0.0);
-    let n = end_narrow.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = end_narrow.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("overflowing multi-grapheme text is elided");
     assert_eq!(e.head, 1, "first grapheme 'H' is kept before the ellipsis");
     assert_eq!(e.tail, "Hello world".len());
@@ -302,7 +302,7 @@ fn narrow_truncated_text_clips_to_box_and_draws_nothing_at_zero_width() {
     // Single grapheme narrower than its own width stays un-ellipsized and clipped to the box.
     let mut single = Runtime::new(("W", Elide::End, 4.0, false), row_view, (200.0, 40.0), Env::new(true, scale));
     single.frame(0.0);
-    let n = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = single.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap();
     assert!(n.elided.is_none(), "single grapheme is clipped rather than replaced by an ellipsis");
     assert!(n.text_cut(single.geom(), scale), "clipped single grapheme still counts as truncated for tooltips");
     let nt = single.core().node_target(node_idx(&single));
@@ -606,7 +606,7 @@ fn truncate_middle_with_preserves_tail_graphemes_and_custom_ellipsis() {
     );
     rt.frame(0.0);
     fn find(rt: &Runtime<MiddleTruncate>) -> &Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap()
     }
 
     let n = find(&rt);
@@ -673,12 +673,12 @@ fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
             Env::new(true, 2.0),
         );
         rt.frame(0.0);
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap();
         assert!(n.elided.is_none(), "tail_g={tail_g}: should fit uncut");
 
         rt.set_viewport((full_w * 0.65, 40.0), 2.0);
         rt.frame(0.1);
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect("overflowing text must truncate");
         assert_eq!(e.tail, SHORT.len(), "tail_g={tail_g}: expected end-truncation fallback");
         assert_eq!(e.ellipsis_len, 3);
@@ -701,7 +701,7 @@ fn truncate_middle_with_tail_longer_than_string_and_zero_tail() {
         Env::new(true, 2.0),
     );
     single.frame(0.0);
-    let wn = single.tree.nodes.iter().find(|n| n.key.as_deref() == Some("w")).unwrap();
+    let wn = single.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("w")).unwrap();
     assert!(wn.elided.is_none());
     assert!(wn.text_cut(single.geom(), 2.0));
 }
@@ -733,7 +733,7 @@ fn truncate_middle_with_utf8_cjk_emoji_and_copy_across_custom_ellipsis() {
         Env::new(true, 2.0),
     );
     rt.frame(0.0);
-    let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+    let n = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap();
     let e = n.elided.expect("mixed string elides");
     assert_eq!(e.ellipsis_len, ELL.len());
     assert_eq!(&MIXED[e.tail..], "_第3版.pdf");
@@ -768,7 +768,7 @@ fn truncate_middle_with_utf8_cjk_emoji_and_copy_across_custom_ellipsis() {
     for w in (30..=(full_w as usize)).step_by(23) {
         empty_rt.set_viewport((w as f32, 40.0), 2.0);
         empty_rt.frame(1.0);
-        let en = empty_rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let en = empty_rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("t")).unwrap();
         if let Some(ee) = en.elided {
             assert_eq!(ee.ellipsis_len, 0);
             assert!(bounds.contains(&ee.head) && bounds.contains(&ee.tail), "w={w}: {ee:?}");
@@ -844,7 +844,7 @@ fn truncate_middle_with_cold_alloc_cache_isolation_links_and_max_lines() {
     );
     rt.frame(0.0);
     fn node_by<'a>(rt: &'a Runtime<MiddleTruncate>, k: &str) -> &'a Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     let ea0 = node_by(&rt, "a").elided.expect("a elides");
     let eb = node_by(&rt, "b").elided.expect("b elides");
@@ -925,7 +925,7 @@ fn truncate_middle_with_guards_path_and_element_details_displayed_text() {
 
     // min_graphemes(12) leaves 8-grapheme string unelided.
     assert_eq!(det("min_g").displayed_text(), Some("short.rs"));
-    let min_g_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("min_g")).unwrap();
+    let min_g_node = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("min_g")).unwrap();
     assert!(min_g_node.elided.is_none());
 
     // Path mode keeps trailing segment and snaps prefix to a separator.
@@ -950,7 +950,7 @@ fn clamped_middle_even_honors_min_head_guards() {
     }
     let mut rt = Runtime::new((), view, (400.0, 240.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let elided = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().elided.expect(k);
+    let elided = |k: &str| rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some(k)).unwrap().elided.expect(k);
     assert!(elided("even").tail < BODY.len(), "unguarded balanced clamp keeps a tail");
     assert_eq!(elided("min_g").tail, BODY.len(), "min_head_graphemes falls back to end clamp");
     assert_eq!(elided("min_w").tail, BODY.len(), "min_head_width falls back to end clamp");

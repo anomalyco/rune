@@ -16,7 +16,7 @@ fn rows_that_left_leave_no_ids_or_stack_tops_behind() {
         rt.update(|n, _| *n += 3);
         for _ in 0..90 { rt.frame(1.0 / 60.0); }
     }
-    let stack = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("stack")).unwrap().id;
+    let stack = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("stack")).unwrap().id;
     let tops = rt.motion.stacks[&stack].tops.len();
     assert!(tops <= 6, "{tops} row tops kept for 3 rows");
     assert!(rt.tree.path_ids.len() <= mounted + 6, "{} ids kept for {mounted} mounted paths", rt.tree.path_ids.len());
@@ -34,12 +34,12 @@ fn a_path_keeps_its_id_while_it_holds_state() {
     let mut rt = Runtime::new(true, view, (200.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
     for _ in 0..10 { rt.frame(1.0 / 60.0); }
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reveal-msg")).unwrap().id;
+    let id = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("reveal-msg")).unwrap().id;
     rt.update(|on, tx| { *on = false; tx.instant(); });
     rt.frame(1.0 / 60.0);
     rt.update(|on, tx| { *on = true; tx.instant(); });
     rt.frame(1.0 / 60.0);
-    let again = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("reveal-msg")).unwrap().id;
+    let again = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("reveal-msg")).unwrap().id;
     assert_eq!(id, again, "a revealed text coming back finds its reveal state");
 }
 
@@ -55,7 +55,7 @@ fn pruning_left_rows_reuses_the_node_buffers() {
         for _ in 0..90 { rt.frame(1.0 / 60.0); }
         if round >= 4 {
             buffers.insert(rt.tree.nodes.as_ptr() as usize);
-            assert!(rt.tree.spare_nodes.capacity() >= rt.tree.nodes.len(), "the spare holds a whole commit");
+            assert!(rt.tree.spare_nodes.capacity() >= rt.tree.live_len(), "the spare holds a whole commit");
         }
     }
     assert!(buffers.len() <= 2, "{} node buffers in 8 rounds", buffers.len());

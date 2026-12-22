@@ -121,7 +121,7 @@ fn deleting_a_focused_row_does_not_call_its_stale_edit_accessor() {
     edit.focused = true;
     let mut rt = Runtime::new(vec![edit], view, (100.0, 100.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("delete")).unwrap().path.clone();
+    let path = rt.tree.walk_nodes().map(|(_, n)| n).find(|n| n.key.as_deref() == Some("delete")).unwrap().path.clone();
     rt.frame.queue.push(Action::Press(path.to_string(), crate::PointerButton::Primary, false, None, 0));
     rt.frame(0.0);
     assert!(rt.state.is_empty());
@@ -792,7 +792,7 @@ fn observe_pointer_skips_unchanged_moves_and_repaints_hover_groups_links_live_an
     rt.frame(0.016);
 
     // 5. Links inside a single selectable text node repaint on link enter, switch, and leave.
-    let linked_idx = rt.tree.nodes.iter().position(|n| n.key.as_deref() == Some("linked")).unwrap();
+    let linked_idx = rt.tree.find_slot(|n| n.key.as_deref() == Some("linked")).unwrap();
     let linked_rect = rt.core().drawn_edges(linked_idx);
     let boxes = rt.core().link_boxes(linked_idx, linked_rect);
     let l0 = boxes.iter().find(|(k, _)| *k == 0).unwrap().1;

@@ -224,7 +224,7 @@ fn virtual_scroll_shift_keeps_staying_rows_unmutated_and_non_virtual_commits_sta
     // Verify staying row's effective screen-space top matches its drawn box.
     let bounds = model.screen_bounds();
     let row8_item = full_after.iter().find(|it| it.text == "Message 8").expect("Message 8 mounted");
-    let row8_node = rt.core().tree.nodes.iter().position(|n| n.path == row8_item.path).unwrap();
+    let row8_node = rt.core().tree.find_slot(|n| n.path == row8_item.path).unwrap();
     let drawn = rt.core().drawn_box(row8_node);
     let row8_screen = bounds[&item_key(row8_item)];
     assert!((row8_screen[1] - drawn[1]).abs() <= 0.2, "transformed top {} vs drawn {}", row8_screen[1], drawn[1]);

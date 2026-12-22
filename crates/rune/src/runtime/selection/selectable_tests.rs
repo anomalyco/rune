@@ -489,9 +489,9 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     rt.frame(0.0);
     let core = rt.core_mut();
     assert!(core.tree.built);
-    let g = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("grp")).unwrap();
-    let a = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("a")).unwrap();
-    let b = core.tree.nodes.iter().position(|n| n.key.as_deref() == Some("b")).unwrap();
+    let g = core.tree.find_slot(|n| n.key.as_deref() == Some("grp")).unwrap();
+    let a = core.tree.find_slot(|n| n.key.as_deref() == Some("a")).unwrap();
+    let b = core.tree.find_slot(|n| n.key.as_deref() == Some("b")).unwrap();
     let b_id = core.tree.node(b).id;
     let a_box = core.shown_box(a).expect("a visible");
     let b_box = core.shown_box(b).expect("b visible");
@@ -529,7 +529,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     assert_eq!(restored_cached.map(|(j, _)| j), Some(b));
 
     // Installing a `ModalScope` without bumping tree/commit gens must bypass the cache.
-    let mut members = vec![false; core.tree.nodes.len()].into_boxed_slice();
+    let mut members = vec![false; core.tree.live_len()].into_boxed_slice();
     members[a] = true;
     core.kbd.set_modal_scope(Some(crate::runtime::input::focus::ModalScope {
         layers: Vec::new(),

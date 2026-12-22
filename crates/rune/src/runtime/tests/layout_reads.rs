@@ -560,7 +560,7 @@ fn first_time_read_on_exiting_key_returns_none() {
         tx.animated();
     });
     rt.frame(0.0);
-    assert!(rt.tree.nodes.len() > rt.commit.memo.present_len, "ghost stays in exiting tail");
+    assert!(rt.tree.live_len() > rt.commit.memo.present_len, "ghost stays in exiting tail");
     assert!(rt.elements().into_iter().any(|e| e.key.as_deref() == Some("ghost") && e.exiting));
 
     let runs_before = rt.state.runs.get();

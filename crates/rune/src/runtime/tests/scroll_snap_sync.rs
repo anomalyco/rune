@@ -22,13 +22,13 @@ impl Drop for DragTestGuard {
 }
 
 fn off_y<S>(rt: &Runtime<S>, key: &str) -> f64 {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("scroll viewport");
-    rt.scroll.scrolls[&rt.tree.nodes[i].id].offset
+    let i = rt.tree.find_slot(|n| n.named(key)).expect("scroll viewport");
+    rt.scroll.scrolls[&rt.tree.node(i).id].offset
 }
 
 fn off_x<S>(rt: &Runtime<S>, key: &str) -> f64 {
-    let i = rt.tree.nodes.iter().position(|n| n.named(key)).expect("scroll viewport");
-    rt.scroll.scrolls[&rt.tree.nodes[i].id].x.offset
+    let i = rt.tree.find_slot(|n| n.named(key)).expect("scroll viewport");
+    rt.scroll.scrolls[&rt.tree.node(i).id].x.offset
 }
 
 fn run_frames<S: 'static>(rt: &mut Runtime<S>, n: usize) {
