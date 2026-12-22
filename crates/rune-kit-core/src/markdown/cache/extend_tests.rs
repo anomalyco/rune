@@ -1,10 +1,15 @@
 use std::rc::Rc;
 
-use super::super::{CACHE, PARSES, STREAMS, doc_cached_with_meta, stream_cached_with_meta};
+use super::super::source::AppendableSource;
+use super::super::verified::VerifiedSlotKey;
+use super::super::{
+    CACHE, PARSES, STREAMS, doc_cached_verified, doc_cached_with_meta, stream_cached_verified,
+    stream_cached_with_meta, stream_cached_with_transform,
+};
 use crate::markdown::memo::precompute_block;
 use crate::markdown::parser::{PARSED_BYTES, parse_doc_with};
 use crate::markdown::stream::parse_streaming_with;
-use crate::markdown::{Block, Dialect};
+use crate::markdown::{Block, Dialect, InputEdit, InputTransform};
 
 fn assert_list_prefix_matches_whole(prefix: &str, dialect: Dialect, streaming: bool) {
     let (got, meta) = if streaming {
@@ -181,5 +186,160 @@ fn tight_to_loose_and_loose_to_tight_tail_list_transitions_match_whole_parse() {
             items[2].iter().any(|b| matches!(b, Block::List { start: Some(2), .. })),
             "loose list tail item must preserve loose nested ordered list parsing (streaming={streaming})",
         );
+    }
+}
+fn assert_verified_code_prefix_matches(
+    got: &super::super::Doc,
+    meta: &super::super::Meta,
+    prefix: &str,
+    dialect: Dialect,
+    streaming: bool,
+    slot_key: VerifiedSlotKey,
+) {
+    let want = if streaming { parse_streaming_with(prefix, dialect) } else { parse_doc_with(prefix, dialect) };
+    assert_eq!(*got.0, want.0, "verified blocks mismatch (streaming={streaming}) at {prefix:?}");
+    assert_eq!(&*got.1, &want.1[..], "verified sources mismatch (streaming={streaming}) at {prefix:?}");
+    assert_eq!(&*got.2, &want.2[..], "verified tasks mismatch (streaming={streaming}) at {prefix:?}");
+    assert_eq!(&*got.3, &want.4[..], "verified starts mismatch (streaming={streaming}) at {prefix:?}");
+    assert_eq!(&*got.4, &want.5[..], "verified maps mismatch (streaming={streaming}) at {prefix:?}");
+    assert_eq!(meta.len(), want.0.len());
+    let mut fresh_meta_bytes = 0usize;
+    for (i, b) in want.0.iter().enumerate() {
+        let fresh = precompute_block(b, want.5.get(i));
+        assert_eq!(meta[i].digest, fresh.digest, "verified PreBlock digest mismatch at block {i}");
+        assert_eq!(meta[i].flags, fresh.flags, "verified PreBlock flags mismatch at block {i}");
+        assert_eq!(meta[i].dir, fresh.dir, "verified PreBlock dir mismatch at block {i}");
+        assert_eq!(meta[i].links(), fresh.links(), "verified PreBlock links mismatch at block {i}");
+        fresh_meta_bytes += fresh.heap_bytes();
+    }
+    let tls = if streaming { &STREAMS } else { &CACHE };
+    let (ast_bytes, meta_bytes) = tls.with_borrow(|c| {
+        let entry = c.verified.peek(&slot_key).expect("verified slot");
+        assert_eq!(&*entry.parsed.cuts, &want.3[..], "verified cuts mismatch at {prefix:?}");
+        (entry.parsed.ast_bytes, entry.parsed.meta_bytes)
+    });
+    assert_eq!(ast_bytes, super::super::bytes::doc_ast_bytes(&got.0, &got.4, &got.1), "verified ast_bytes mismatch");
+    assert_eq!(meta_bytes, fresh_meta_bytes, "verified meta_bytes mismatch");
+}
+
+#[test]
+fn open_code_tail_matches_whole_parse_byte_by_byte() {
+    let dialect = Dialect::default();
+    let docs = [
+        "```rs\nfn main() {\n    let s = \"hello `world` $x ~y\";\n}\n```\n",
+        "~~~ts\nconst a = `template ${x}`;\n~~~\n",
+        "~~~ts~info\nconst b = 1;\n~~~\n",
+        "```diff\n+added line\n-removed line\n context\n```\n",
+        "```patch\n+p\n-q\n```\n",
+        "```mermaid\ngraph TD\n  A-->B\n```\n",
+        "Intro.\n\n```rs\nlet a = 1;\n``\nlet b = 2;\n```x\n````\nAfter.\n",
+        "````md\n```rs\ninner\n```\n````\n",
+        "```rs\n    ```\nmore\n```\n",
+        "```rs\n> ```\nmore\n```\n",
+        "```rs\n\t```\nmore\n```\n",
+        "```rs\n\x0b```\nmore\n```\n",
+        "```rs\n\u{00a0}```\nmore\n```\n",
+        "```rs\n```\u{00a0}\nmore\n```\n",
+        "```rs\n\n\n\n```\n",
+        "```rs\n```\n",
+        "```rs\n\na\n\nb\n\n",
+        "```rs\r\nlet a = 1;\r\nlet b = 2;\r\n```\r\n",
+        "```rs\nlet a = 1;\r\nlet b = 2;\rlet c = 3;\n```\n",
+        "```rs\nlet z = \"a\0b\";\nnext\n```\n",
+        "```rs\n// 日本語 🚀 café\nlet x = \"αβγ\";\n```\n",
+        " ```rs\n a\n  b\n```\n",
+        "   ~~~py\n   x = 1\n   ~~~\n",
+        "```a`b\nhello\n```",
+        "See [r].\n\n```ts\n[r]: https://inside.example\n```\n\n[r]: https://outside.example\n",
+        "```sh\n| a | b |\n|---|---|\n$$x + y$$\n\\(z\\)\n```\n",
+    ];
+    for (idx, doc) in docs.iter().enumerate() {
+        for streaming in [false, true] {
+            let sid = 0xC0DE_7A11_0000 + (idx as u64) * 2 + u64::from(streaming);
+            let mut buf = AppendableSource::with_text(sid, "");
+            let sk = VerifiedSlotKey { source_id: sid, dialect, transform_id: None };
+            let mut prev = 0usize;
+            for end in (1..=doc.len()).filter(|&i| doc.is_char_boundary(i)) {
+                let prefix = &doc[..end];
+                assert_list_prefix_matches_whole(prefix, dialect, streaming);
+                buf.append(&doc[prev..end]);
+                prev = end;
+                let (vdoc, vmeta, _, _) = if streaming {
+                    stream_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, true)
+                } else {
+                    doc_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, true)
+                };
+                assert_verified_code_prefix_matches(&vdoc, &vmeta, prefix, dialect, streaming, sk);
+            }
+        }
+    }
+
+    // Holding the prior Meta alive exercises the shared Rc<PreBlock> allocation path without mutating old digests.
+    let s1 = "Intro.\n\n```rs\nlet a = 1;\n";
+    let s2 = "Intro.\n\n```rs\nlet a = 1;\nlet b = 2;";
+    let (d1, m1) = stream_cached_with_meta(s1, dialect);
+    let old_digest = m1[1].digest;
+    let (d2, m2) = stream_cached_with_meta(s2, dialect);
+    assert!(Rc::ptr_eq(&m1[0], &m2[0]), "settled intro block must stay shared");
+    assert_eq!(m1[1].digest, old_digest, "shared prior PreBlock must remain immutable");
+    assert_eq!(m1[1].digest, precompute_block(&d1.0[1], d1.4.get(1)).digest);
+    assert_eq!(m2[1].digest, precompute_block(&d2.0[1], d2.4.get(1)).digest);
+
+    // Non-identity InputTransform inside an open fence must not be bypassed by CodeTail.
+    let redact = InputTransform::new(|slice| {
+        slice.match_indices("SECRET").map(|(at, m)| InputEdit::new(at..at + m.len(), "X")).collect()
+    });
+    let _ = stream_cached_with_transform("```rs\nlet a = 1;\n", dialect, Some(&redact));
+    let (td, _, _) = stream_cached_with_transform("```rs\nlet a = 1;\nlet k = SECRET;", dialect, Some(&redact));
+    assert!(matches!(&td.0[0], Block::Code(c) if c.contains("let k = X;") && !c.contains("SECRET")));
+}
+
+#[test]
+fn open_code_tail_streams_in_zero_reparse_bytes_across_20kb_fences() {
+    let dialect = Dialect::default();
+    let line = "let value_x = compute_item(42, `ok`, $y, ~z);\n";
+    let multi_body = line.repeat(450);
+    let single_body = "x".repeat(20_480);
+    let cases = [
+        ("rs-standalone", "```rs\n", multi_body.as_str(), "```\n"),
+        ("rs-after-intro", "Intro paragraph.\n\n```rs\n", multi_body.as_str(), "```\n"),
+        ("diff-standalone", "```diff\n", multi_body.as_str(), "```\n"),
+        ("mermaid-standalone", "```mermaid\n", multi_body.as_str(), "```\n"),
+        ("single-line-20kb", "```js\n", single_body.as_str(), "\n```\n"),
+    ];
+    for (idx, (label, open, body, close)) in cases.iter().enumerate() {
+        let doc = format!("{open}{body}{close}");
+        let open_end = open.len();
+        let close_start = open_end + body.len();
+        let _ = stream_cached_with_meta(&doc[..open_end], dialect);
+        let b0 = PARSED_BYTES.with(std::cell::Cell::get);
+        let p0 = PARSES.with(std::cell::Cell::get);
+        let mut pos = open_end;
+        while pos < close_start {
+            pos = (pos + 32).min(close_start);
+            let _ = stream_cached_with_meta(&doc[..pos], dialect);
+        }
+        assert_eq!(PARSED_BYTES.with(std::cell::Cell::get) - b0, 0, "{label}: cached open fence must reparse 0 bytes");
+        assert_eq!(PARSES.with(std::cell::Cell::get).0 - p0.0, 0, "{label}: cached open fence must do 0 whole parses");
+        assert_list_prefix_matches_whole(&doc[..close_start], dialect, true);
+        let _ = stream_cached_with_meta(&doc, dialect);
+        assert_list_prefix_matches_whole(&doc, dialect, true);
+
+        let sid = 0xC0DE_20EB_0000 + idx as u64;
+        let mut buf = AppendableSource::with_text(sid, &doc[..open_end]);
+        let sk = VerifiedSlotKey { source_id: sid, dialect, transform_id: None };
+        let _ = stream_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+        let vb0 = PARSED_BYTES.with(std::cell::Cell::get);
+        let mut vpos = open_end;
+        while vpos < close_start {
+            let next = (vpos + 32).min(close_start);
+            buf.append(&doc[vpos..next]);
+            vpos = next;
+            let _ = stream_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+        }
+        assert_eq!(PARSED_BYTES.with(std::cell::Cell::get) - vb0, 0, "{label}: verified open fence must reparse 0 bytes");
+        buf.append(close);
+        let (vd, vm, _, _) = stream_cached_verified(buf.as_str(), buf.stream_key(), dialect, None, false);
+        assert_verified_code_prefix_matches(&vd, &vm, &doc, dialect, true, sk);
     }
 }

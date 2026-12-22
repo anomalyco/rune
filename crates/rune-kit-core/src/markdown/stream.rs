@@ -91,7 +91,7 @@ pub(super) fn parse_streaming_with(src: &str, dialect: Dialect) -> ParsedDoc {
 /// registered any link reference definition and the starting byte offset in `src` when
 /// [`close_tail`] produced a streaming tail patch.
 pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedDoc, bool, Option<usize>) {
-    if !may_need_stream_patch(src) {
+    if super::cache::is_unclosed_top_level_fence(src) || !may_need_stream_patch(src) {
         return parse_doc_with_refs(src, dialect);
     }
     let (tail, raw_has_ref_def, raw_table_cols, raw_doc) = probe_doc_tail(src, dialect);
