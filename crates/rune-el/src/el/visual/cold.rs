@@ -386,6 +386,23 @@ impl VisualCold {
             }
         }
     }
+
+    /// True when `icon` is populated (with optional `icon_inked` / `icon_one_color` and optional
+    /// layout-only `border_layout`, which paint ignores) and every other field across `VisualCold`,
+    /// `VisualRare`, and `VisualRareExtra` holds its default.
+    #[inline]
+    #[doc(hidden)] pub fn is_offscreen_plain_icon(&self) -> bool {
+        let Self {
+            rare, icon, clip, hover_fill, press_fill, group_opacity, clip_radius, clip_axes,
+            clip_in_scroll, clip_fade_while_moving, clip_to_content, icon_inked: _,
+            icon_one_color: _, hover_alone, mirror_rtl,
+        } = self;
+        icon.is_some() && clip.is_none() && hover_fill.is_none() && press_fill.is_none()
+            && group_opacity.is_none() && clip_radius.is_none() && *clip_axes == ClipAxes::Both
+            && !*clip_in_scroll && !*clip_fade_while_moving && !*clip_to_content && !*hover_alone
+            && !*mirror_rtl
+            && rare.get().is_none_or(|r| matches!(r.is_clip_only(), (true, false)))
+    }
 }
 
 impl VisualRare {
@@ -1077,5 +1094,47 @@ mod pool_tests {
         assert!(!crate::el::el().clip_rounded(6.0).mask_fade_x(0.1, 0.1).vis.cold.get().unwrap().is_clip_only());
         assert!(!crate::el::el().clip_rounded(6.0).outline(1.0, 2.0, Color::WHITE).vis.cold.get().unwrap().is_clip_only());
         assert!(!crate::el::el().clip_rounded(6.0).scale_xy(2.0, 1.0).vis.cold.get().unwrap().is_clip_only());
+    }
+
+    #[test]
+    fn visual_cold_is_offscreen_plain_icon_rejects_other_fields() {
+        static TEST_ICON: crate::text::Icon = crate::text::Icon {
+            name: "cold-plain-icon-test",
+            view: 16.0,
+            body: r#"<path d="M0 0h16v16H0z"/>"#,
+        };
+        assert!(!VisualCold::EMPTY.is_offscreen_plain_icon());
+        assert!(crate::el::icon(&TEST_ICON, 12.0).vis.cold.get().unwrap().is_offscreen_plain_icon());
+        assert!(crate::el::icon(&TEST_ICON, 12.0).color(Color::WHITE).vis.cold.get().unwrap().is_offscreen_plain_icon());
+        assert!(crate::el::icon(&TEST_ICON, 12.0).icon_one_color().vis.cold.get().unwrap().is_offscreen_plain_icon());
+        assert!(crate::el::icon(&TEST_ICON, 12.0).border(0.5, Color::WHITE).border_layout().vis.cold.get().unwrap().is_offscreen_plain_icon());
+        assert!(!crate::el::el().clip_rounded(6.0).vis.cold.get().unwrap().is_offscreen_plain_icon());
+        let reject = |label: &str, f: fn(&mut VisualCold)| {
+            let mut c = VisualCold::EMPTY.clone();
+            c.icon = Some((IconSource::Static(&TEST_ICON), Color::WHITE));
+            f(&mut c);
+            assert!(!c.is_offscreen_plain_icon(), "expected is_offscreen_plain_icon() == false for {label}");
+        };
+        reject("clip_radius", |c| c.clip_radius = Some(4.0));
+        reject("clip_corners", |c| c.clip_corners = Some([2.0; 4]));
+        reject("clip", |c| c.clip = Some([0.0; 4]));
+        reject("clip_axes", |c| c.clip_axes = ClipAxes::X);
+        reject("clip_in_scroll", |c| c.clip_in_scroll = true);
+        reject("clip_fade_while_moving", |c| c.clip_fade_while_moving = true);
+        reject("clip_to_content", |c| c.clip_to_content = true);
+        reject("hover_fill", |c| c.hover_fill = Some(Color::WHITE));
+        reject("press_fill", |c| c.press_fill = Some(Color::WHITE));
+        reject("group_opacity", |c| c.group_opacity = Some([0.5, 1.0]));
+        reject("hover_alone", |c| c.hover_alone = true);
+        reject("mirror_rtl", |c| c.mirror_rtl = true);
+        reject("icon_turn", |c| c.icon_turn = 0.25);
+        reject("icon_stroke_scale", |c| c.icon_stroke_scale = 2.0);
+        reject("layer_opacity", |c| c.layer_opacity = 0.5);
+        reject("paint_alpha", |c| c.paint_alpha = 0.5);
+        reject("blur", |c| c.blur = 2.0);
+        reject("backdrop_blur", |c| c.backdrop_blur = 4.0);
+        reject("shadows", |c| { *c = crate::el::icon(&TEST_ICON, 12.0).shadow(1.0, 2.0, Color::WHITE).vis.cold.get().unwrap().clone(); });
+        reject("mask", |c| { *c = crate::el::icon(&TEST_ICON, 12.0).mask_fade_x(0.1, 0.1).vis.cold.get().unwrap().clone(); });
+        reject("outline", |c| { *c = crate::el::icon(&TEST_ICON, 12.0).outline(1.0, 2.0, Color::WHITE).vis.cold.get().unwrap().clone(); });
     }
 }

@@ -22,6 +22,59 @@ use super::*;
     moving
 }
 
+/// Per-frame cursor recording the last descendant slot `slot` (`> 0`) where
+/// `try_skip_offscreen_subtree_active` bailed out inside a dense pre-order subtree, together with
+/// the inherited clip/origin/viewport/spatial context so nested subtrees containing `slot` under
+/// the exact same context skip re-scanning in `O(1)`.
+#[derive(Clone, Copy)]
+#[doc(hidden)]
+pub struct OffscreenFail {
+    #[doc(hidden)] pub slot: usize,
+    clip_id: u16,
+    spatial_sid: u16,
+    spatial_open: bool,
+    cold: u32,
+    vis_clip: [u32; 4],
+    vp: [u32; 4],
+    origin: [u32; 4],
+}
+
+impl OffscreenFail {
+    #[doc(hidden)] pub const NONE: Self = Self {
+        slot: 0, clip_id: 0, spatial_sid: 0, spatial_open: false, cold: 0,
+        vis_clip: [0; 4], vp: [0; 4], origin: [0; 4],
+    };
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn matches(
+        &self, clip_id: u16, cold: u32, vis_clip: [f32; 4], vp: [f32; 4],
+        origin: [f32; 4], spatial_sid: u16, spatial_open: bool,
+    ) -> bool {
+        self.clip_id == clip_id && self.cold == cold
+            && self.spatial_sid == spatial_sid && self.spatial_open == spatial_open
+            && self.vis_clip == vis_clip.map(f32::to_bits)
+            && self.vp == vp.map(f32::to_bits)
+            && self.origin == origin.map(f32::to_bits)
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    #[doc(hidden)] pub fn record(
+        &mut self, slot: usize, clip_id: u16, cold: u32, vis_clip: [f32; 4], vp: [f32; 4],
+        origin: [f32; 4], spatial_sid: u16, spatial_open: bool,
+    ) {
+        if slot > self.slot || !self.matches(clip_id, cold, vis_clip, vp, origin, spatial_sid, spatial_open) {
+            *self = Self {
+                slot, clip_id, spatial_sid, spatial_open, cold,
+                vis_clip: vis_clip.map(f32::to_bits),
+                vp: vp.map(f32::to_bits),
+                origin: origin.map(f32::to_bits),
+            };
+        }
+    }
+}
+
 /// Fixed-capacity, zero-allocation ancestor pose stack for `O(1)` top-down
 /// [`Scene::presented_with_parent_origin`] walks across active prefixes and resting subtrees.
 #[derive(Clone, Copy)]
@@ -192,6 +245,46 @@ impl PresentedOriginStack {
             self.len += 1;
         }
         Some(edges)
+    }
+
+    /// Unwinds down to `floor` looking for cached parent slot `pr`, returning its `(origin, intent)`
+    /// without reloading parent `Node` metadata (callers must guarantee `pr` is live in-frame).
+    #[inline(always)]
+    pub fn unwind_origin_if(&mut self, pr: usize, floor: usize) -> Option<([f64; 2], u32)> {
+        while self.len > floor && self.entries[self.len - 1].0 != pr {
+            self.len -= 1;
+        }
+        (self.len > 0 && self.entries[self.len - 1].0 == pr).then(|| {
+            let (_, _, origin, intent) = self.entries[self.len - 1];
+            (origin, intent & Self::INTENT_MASK)
+        })
+    }
+
+    /// Pushes a resolved ancestor entry when capacity remains.
+    #[inline(always)]
+    pub fn push_raw(&mut self, i: usize, node_id: NodeId, origin: [f64; 2], child_intent: u32) {
+        if self.len < self.entries.len() {
+            self.entries[self.len] = (i, node_id, origin, child_intent & Self::INTENT_MASK);
+            self.len += 1;
+        }
+    }
+
+    /// Leaf-only `ShiftPose` lookup bounded by `floor` (used for offscreen `opacity == 0.0` plain
+    /// icons whose pose is materialized or uses non-plain `NodeGeomFlags`).
+    #[inline]
+    pub fn get_offscreen_shift_pose(
+        &mut self,
+        ctx: scene_access::SceneReadCtx<'_>,
+        i: usize,
+        node_id: NodeId,
+        node_parent: Option<usize>,
+        floor: usize,
+    ) -> Option<scene_access::ShiftPose> {
+        let (parent_id, parent_origin, raw_intent) = self.unwind_parent(node_parent, floor);
+        scene_access::shift_pose_with_parent_origin(
+            ctx, i, node_id, parent_id, parent_origin, raw_intent & Self::INTENT_MASK, false,
+        )
+        .map(|(sp, _, _)| sp)
     }
 
     /// Resolves and pushes `node_id` via [`Self::get_offscreen`] without popping below `floor`.
