@@ -22,6 +22,8 @@ use super::*;
 use super::parser::{ParsedDoc, Scope, Tail, parse_doc_with_refs, probe_doc_tail};
 use crate::search::{eq_byte, read_u64_le};
 
+mod scan;
+
 /// Steady-state and active-trim capacity caps for pooled streaming scratch buffers.
 const STREAM_SCRATCH_CAP: usize = 64 * 1024;
 const ACTIVE_TRIM_VIEW_CAP: usize = 4 * 1024;
@@ -191,17 +193,12 @@ fn last_cm_blank_end(bytes: &[u8]) -> usize {
     let mut next = rfind_nl(bytes);
     while let Some(nl) = next {
         let prev = rfind_nl(&bytes[..nl]);
-        if bytes[prev.map_or(0, |i| i + 1)..nl].iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r')) {
+        if scan::is_cm_blank(&bytes[prev.map_or(0, |i| i + 1)..nl]) {
             return nl + 1;
         }
         next = prev;
     }
     0
-}
-
-#[inline]
-fn is_blank_or_quote(bytes: &[u8]) -> bool {
-    bytes.iter().all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'>'))
 }
 
 #[inline]
@@ -227,14 +224,14 @@ fn may_need_stream_patch(src: &str) -> bool {
     let bytes = src.as_bytes();
     let after_blank = last_cm_blank_end(bytes);
     if after_blank == 0 { return has_marker::<true>(bytes); }
-    if !is_blank_or_quote(&bytes[after_blank..]) { return has_marker::<true>(&bytes[after_blank..]); }
+    if !scan::is_blank_or_quote(&bytes[after_blank..]) { return has_marker::<true>(&bytes[after_blank..]); }
     // Trailing blank lines or empty `>` quotes leave `Tail` on the preceding block. `Scope::Para`
     // returns `None` across a blank line, while `Scope::Line`/`Scope::Cell` clear at `'\n'` unless
     // an unclosed code span (`` ` ``) or link destination (`[...](...`) broke before it.
     let mut prev_nl = rfind_nl(&bytes[..after_blank - 1]);
     while let Some(nl) = prev_nl {
         let earlier = rfind_nl(&bytes[..nl]);
-        if !is_blank_or_quote(&bytes[earlier.map_or(0, |i| i + 1)..nl]) {
+        if !scan::is_blank_or_quote(&bytes[earlier.map_or(0, |i| i + 1)..nl]) {
             return has_marker::<false>(&bytes[last_cm_blank_end(&bytes[..nl])..nl]);
         }
         prev_nl = earlier;
@@ -280,7 +277,7 @@ pub(super) fn parse_streaming_with_refs(src: &str, dialect: Dialect) -> (ParsedD
         return finish_unpatched(src, end, dialect, raw_has_ref_def, raw_doc);
     }
     let run = &src[start..end];
-    if scope == Scope::Para && run.split('\n').rev().skip(1).any(|l| l.trim().is_empty()) {
+    if scope == Scope::Para && scan::has_blank_line_before_last(run) {
         return finish_unpatched(src, end, dialect, raw_has_ref_def, raw_doc);
     }
     with_stream_scratch(|s| {
@@ -330,34 +327,11 @@ pub(super) fn pending_table_cols(src: &str) -> usize {
     let mut lines = src.trim_end().lines();
     let Some(head) = lines.next().map(str::trim) else { return 0 };
     let delim = lines.next().map(str::trim);
-    let bad_delim = delim.is_some_and(|d| {
-        !d.starts_with('|') || !d.bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' '))
-    });
+    let bad_delim = delim.is_some_and(|d| !d.starts_with('|') || !scan::is_table_delim(d.as_bytes()));
     if lines.next().is_some() || !head.starts_with('|') || bad_delim {
         return 0;
     }
-    let (inner, mut count, mut non_ws) = (&head[1..], 1usize, false);
-    let mut chars = inner.chars().peekable();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if chars.peek() == Some(&'|') => {
-                chars.next();
-                non_ws = true;
-            }
-            '|' if count > super::parser::MAX_TABLE_COLUMNS => break,
-            '|' => {
-                count += 1;
-                non_ws = false;
-            }
-            c if !c.is_whitespace() => non_ws = true,
-            _ => {}
-        }
-    }
-    if !non_ws && inner.trim_end().ends_with('|') {
-        count -= 1;
-    }
-    let cols = count.min(super::parser::MAX_TABLE_COLUMNS);
-    if cols < 2 { 0 } else { cols }
+    scan::count_pending_table_cols(&head[1..], super::parser::MAX_TABLE_COLUMNS)
 }
 
 /// Where the trailing `|` lines start, when they may still become a table's header or row and
@@ -369,9 +343,9 @@ fn held_table(src: &str, tail: Tail, last_is_table: bool) -> Option<usize> {
     }
     let body = src.strip_suffix('\n').unwrap_or(src);
     let open = body.len() == src.len();
-    let start = |end: usize| body[..end].rfind('\n').map_or(0, |i| i + 1);
+    let start = |end: usize| rfind_nl(&body.as_bytes()[..end]).map_or(0, |i| i + 1);
     let piped = |line: &str| line.trim_start().starts_with('|');
-    let delim = |line: &str| line.trim().bytes().all(|b| matches!(b, b'|' | b':' | b'-' | b' '));
+    let delim = |line: &str| scan::is_table_delim(line.trim().as_bytes());
     // The `|` line above `at`, when it starts a block of them, and so may be a header.
     let header = |at: usize| {
         let s = start(at.checked_sub(1)?);
@@ -414,21 +388,28 @@ struct Open {
 
 /// Computes what ends `run` (starting at byte `base`) into caller scratch buffers, returning
 /// `(cut, closes_code_span)` when a patch applies or `None` when nothing is open.
+///
+/// Callers must already have rejected `Scope::Para` runs containing a blank line before the final
+/// line via [`scan::has_blank_line_before_last`].
 fn close_tail_into(
     run: &str, base: usize, scope: Scope, stack: &mut Vec<Open>, closers: &mut String, markers: &mut Vec<Range<usize>>,
 ) -> Option<(usize, bool)> {
     stack.clear();
     closers.clear();
     markers.clear();
-    // A blank line ended the paragraph: what's open in it stays as written.
-    if scope == Scope::Para && run.split('\n').rev().skip(1).any(|l| l.trim().is_empty()) {
-        return None;
-    }
     let b = run.as_bytes();
     let mut code = None;
     let mut cut = run.len();
     let mut i = 0;
     while i < b.len() {
+        i = match scope {
+            Scope::Para => scan::next_inline_delim::<false, false>(b, i),
+            Scope::Line => scan::next_inline_delim::<true, false>(b, i),
+            Scope::Cell => scan::next_inline_delim::<true, true>(b, i),
+        };
+        if i >= b.len() {
+            break;
+        }
         match b[i] {
             b'\\' => i += 2,
             b'\n' if scope != Scope::Para => {
@@ -440,7 +421,7 @@ fn close_tail_into(
                 i += 1;
             }
             b'`' => {
-                let n = run_len(b, i);
+                let n = scan::run_len(b, i);
                 match closing_ticks(b, i + n, n) {
                     Some(j) => i = j + n,
                     None => {
@@ -477,7 +458,7 @@ fn close_tail_into(
                         }
                         None => {
                             stack.truncate(p + 1);
-                            let title = run[i + 2..].split_once(char::is_whitespace).map(|t| t.1.trim_start());
+                            let title = scan::find_whitespace(run, i + 2).map(|ws| run[ws..].trim_start());
                             stack[p].ch = match title.and_then(|t| t.bytes().next()) {
                                 Some(q @ (b'"' | b'\'')) if !title.is_some_and(|t| t.len() > 1 && t.ends_with(q as char)) => q,
                                 _ => b'(',
@@ -491,9 +472,9 @@ fn close_tail_into(
                     }
                 }
             }
-            b'h' | b'w' if url_at(run, i) => i += run[i..].find(char::is_whitespace).unwrap_or(run.len() - i),
+            b'h' | b'w' if url_at(run, i) => i = scan::find_whitespace(run, i).unwrap_or(run.len()),
             ch @ (b'*' | b'_' | b'~') => {
-                let n = run_len(b, i);
+                let n = scan::run_len(b, i);
                 let before = run[..i].chars().next_back();
                 let Some(after) = run[i + n..].chars().next() else {
                     // At the very end: hidden while it may still open or close a span.
@@ -570,27 +551,22 @@ fn close_tail_into(
 
 #[cfg(test)]
 fn close_tail(run: &str, base: usize, scope: Scope) -> Option<Patch> {
+    if scope == Scope::Para && scan::has_blank_line_before_last(run) {
+        return None;
+    }
     let (mut stack, mut closers, mut markers) = (Vec::new(), String::new(), Vec::new());
     let (cut, code) = close_tail_into(run, base, scope, &mut stack, &mut closers, &mut markers)?;
     Some(Patch { cut, closers, markers, code })
 }
 
-fn run_len(b: &[u8], i: usize) -> usize {
-    b[i..].iter().take_while(|&&c| c == b[i]).count()
-}
-
 /// The start of the first run of exactly `n` backticks from `from`.
 fn closing_ticks(b: &[u8], mut from: usize, n: usize) -> Option<usize> {
-    while from < b.len() {
-        if b[from] != b'`' {
-            from += 1;
-            continue;
-        }
-        let len = run_len(b, from);
+    while let Some(pos) = scan::find_byte(b, from, b'`') {
+        let len = scan::run_len(b, pos);
         if len == n {
-            return Some(from);
+            return Some(pos);
         }
-        from += len;
+        from = pos + len;
     }
     None
 }
