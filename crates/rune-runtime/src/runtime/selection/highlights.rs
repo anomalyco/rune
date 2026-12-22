@@ -423,7 +423,7 @@ impl RuntimeCore {
                     focus_visible: false,
                     hover: 0.0,
                     press: 0.0,
-                    parent: Some(i),
+                    parent: Some(at),
                     caret: None,
                     preedit_range: None,
                     single_line_scroll: 0.0,

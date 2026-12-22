@@ -202,7 +202,7 @@ impl RuntimeCore {
                 if self.tree.node_is_secure(i) { continue; }
                 let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) else { continue };
                 let Some(found) = index.find_mut(&appended, n.path.as_str()) else { continue };
-                let text = match &found {
+                let (parent, text) = match &found {
                     PathMatch::Base(at, flags) => {
                         let mut text = base[*at].clone();
                         if **flags & FLAG_FOCUSABLE != 0 { text.focusable = false; }
@@ -210,9 +210,9 @@ impl RuntimeCore {
                             text.focused = false;
                             text.focus_visible = false;
                         }
-                        text
+                        (*at, text)
                     }
-                    PathMatch::Appended(ai) => appended[*ai].clone(),
+                    PathMatch::Appended(ai) => (base_len + *ai, appended[*ai].clone()),
                 };
                 let (hovered, pressed, _) = self.link_states(i);
                 let focused = self.edit.link_focus().filter(|_| self.kbd.focus.path() == Some(&n.path));
@@ -272,7 +272,7 @@ impl RuntimeCore {
                         focus_visible: self.kbd.focus.keyboard() && focused == Some(k),
                         hover: if hovered == Some(k) { 1.0 } else { 0.0 },
                         press: if pressed == Some(k) { 1.0 } else { 0.0 },
-                        parent: Some(i),
+                        parent: Some(parent),
                         caret: None,
                         edit_range: None,
                         preedit_range: None,

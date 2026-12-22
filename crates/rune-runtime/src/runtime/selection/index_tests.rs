@@ -3,8 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::{SortedSelectionRanges, range_in, range_in_sorted};
+use crate::color::Color;
+use crate::runtime::commit::compact::CompactMode;
 use crate::runtime::selection::links::{ElementPathIndex, PathMatch, fold_link_boxes_into};
 use crate::runtime::{ElementInfo, SelectionCopyBudget, SelectionCopyStep};
+use crate::text::TextHighlight;
 use crate::{
     Cx, El, Env, GrowthSpec, Link, Runtime, ScrollSpec, TextStyle, VirtualFill,
     VirtualSelectionEndpoint, col, text,
@@ -299,13 +302,25 @@ fn link_elements_matches_colliding_appended_link_path_on_partial_input() {
             e.focused = false;
             e.focus_visible = false;
         }
+        let base_len = partial.len();
+        let t00_idx = partial.iter().position(|e| e.path == "root/t00").expect("t00");
         rt.core().link_elements(&mut partial);
 
-        let first = partial.iter().find(|e| e.path == "root/t00#link-0").expect("emitted t00#link-0");
+        let first_idx = partial.iter().position(|e| e.path == "root/t00#link-0").expect("emitted t00#link-0");
+        assert!(first_idx >= base_len);
+        let first = &partial[first_idx];
+        assert_eq!(first.parent, Some(t00_idx), "base-matched link parent must index base slice (extra={extra})");
         assert!(!first.focusable, "colliding node must clear focusable on appended #link-0 (extra={extra})");
-        assert!(
-            partial.iter().any(|e| e.path == "root/t00#link-0#link-0" && e.key.as_deref() == Some("l1") && e.focusable),
-            "colliding node must emit nested link from appended #link-0 (extra={extra})",
+        let nested = partial
+            .iter()
+            .find(|e| e.path == "root/t00#link-0#link-0")
+            .expect("colliding node must emit nested link from appended #link-0");
+        assert_eq!(nested.key.as_deref(), Some("l1"));
+        assert!(nested.focusable, "nested link inherits focusable from appended #link-0 (extra={extra})");
+        assert_eq!(
+            nested.parent,
+            Some(first_idx),
+            "appended-matched link parent must index base_len + appended offset (extra={extra})",
         );
     }
 }
@@ -364,6 +379,13 @@ fn link_elements_matches_in_order_reversed_duplicates_wrapped_and_empty() {
     let in_links = &in_order[base_len..];
     let rev_links = &reversed[base_len..];
     assert_eq!(summary(in_links), summary(rev_links));
+    for (label, slice) in [("in_order", &in_order), ("reversed", &reversed)] {
+        for link in &slice[base_len..] {
+            let want = link.path.split("#link-").next().expect("link host path");
+            let p = link.parent.expect("link parent index");
+            assert_eq!(slice[p].path, want, "{label}: {} parent mismatch", link.path);
+        }
+    }
     assert_eq!(in_links.len(), 20 * 2 + 1, "zero-length links must be skipped");
     assert!(in_links.iter().all(|e| !e.key.as_deref().is_some_and(|k| k.ends_with("_empty"))));
 
@@ -382,6 +404,139 @@ fn link_elements_matches_in_order_reversed_duplicates_wrapped_and_empty() {
     rt.core().link_elements(&mut dup);
     assert!(!dup[0].focusable && !dup[0].focused && !dup[0].focus_visible);
     assert!(dup[tail_idx].focusable && dup[tail_idx].focused && dup[tail_idx].focus_visible);
+    let dup_link = dup.iter().find(|e| e.path == "root/t00#link-0").expect("dup t00 link");
+    assert_eq!(dup_link.parent, Some(0), "duplicate-path link parent must reference first match");
+}
+
+#[test]
+fn elements_link_and_highlight_parents_track_output_index_across_slot_drift() {
+    struct State {
+        pads: usize,
+        banner: bool,
+        show_group: bool,
+    }
+    fn view(s: &State, _: &mut Cx<State>) -> El {
+        let style = TextStyle::new(14.0, 400.0).lh(20.0);
+        let mut root = col().key("root").size(320.0, 800.0);
+        for i in 0..s.pads {
+            root = root.child(text("p").key(format!("pad-{i:02}")).font(style).size(40.0, 8.0));
+        }
+        if s.banner {
+            root = root.child(text("New banner").key("banner").font(style).size(200.0, 20.0));
+        }
+        if s.show_group {
+            root = root.child(
+                col()
+                    .key("wrap")
+                    .size(280.0, 80.0)
+                    .child(
+                        text("Read the docs")
+                            .key("body")
+                            .font(style)
+                            .size(200.0, 20.0)
+                            .link(Link::new(9..13, "docs")),
+                    )
+                    .child(
+                        text("find me")
+                            .key("hit")
+                            .font(style)
+                            .size(200.0, 20.0)
+                            .text_highlight(TextHighlight::new(0..4, Color::WHITE).key("mk")),
+                    ),
+            );
+        }
+        root
+    }
+    let assert_parents = |rt: &Runtime<State>, stage: &str| {
+        let els = rt.elements();
+        for (child, want_parent) in [
+            ("root/wrap", "root"),
+            ("root/wrap/body", "root/wrap"),
+            ("root/wrap/hit", "root/wrap"),
+            ("root/wrap/body#link-0", "root/wrap/body"),
+            ("root/wrap/hit#mark-0", "root/wrap/hit"),
+        ] {
+            let el = els.iter().find(|e| e.path == child).unwrap_or_else(|| panic!("{stage}: missing {child}"));
+            let p = el.parent.unwrap_or_else(|| panic!("{stage}: {child} missing parent"));
+            assert!(p < els.len(), "{stage}: {child} parent index {p} out of bounds (len={})", els.len());
+            assert_eq!(els[p].path, want_parent, "{stage}: {child} parent mismatch");
+        }
+    };
+    let slot_of = |rt: &Runtime<State>, key: &str| {
+        rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).expect("slot")
+    };
+    let mut rt = Runtime::new(State { pads: 0, banner: false, show_group: true }, view, (320.0, 800.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    assert_parents(&rt, "initial");
+
+    // Inserting a sibling above shifts output indices away from stable tree slots.
+    rt.update(|s, _| s.banner = true);
+    rt.frame(0.1);
+    let els = rt.elements();
+    let body_out = els.iter().position(|e| e.path == "root/wrap/body").expect("body out");
+    let hit_out = els.iter().position(|e| e.path == "root/wrap/hit").expect("hit out");
+    assert_ne!(slot_of(&rt, "body"), body_out, "body slot must differ from output index");
+    assert_ne!(slot_of(&rt, "hit"), hit_out, "hit slot must differ from output index");
+    assert_parents(&rt, "after-banner-insert");
+
+    // Recycle freed slots (staying below compaction threshold) so parent `wrap` gets a strictly
+    // higher slot than both `body` and `hit`.
+    rt.update(|s, _| {
+        s.pads = 32;
+        s.banner = false;
+        s.show_group = false;
+    });
+    rt.frame(0.2);
+    let mut inverted = false;
+    for seed in 1u64..=32 {
+        rt.update(|s, _| {
+            s.pads = 0;
+            s.show_group = false;
+        });
+        rt.frame(0.2 + seed as f64 * 0.01);
+        rt.core_mut().commit.layout.shuffle_free_slots_for_test(seed);
+        rt.update(|s, _| s.show_group = true);
+        rt.frame(0.205 + seed as f64 * 0.01);
+        if slot_of(&rt, "wrap") > slot_of(&rt, "body") && slot_of(&rt, "wrap") > slot_of(&rt, "hit") {
+            inverted = true;
+            break;
+        }
+        rt.update(|s, _| s.pads = 32);
+        rt.frame(0.208 + seed as f64 * 0.01);
+    }
+    assert!(inverted, "expected shuffled slot reuse to place wrap above body and hit slots");
+    assert_parents(&rt, "inverted-parent-slot-before-compact");
+
+    // Grow and drop a large sibling run to trigger compaction (which may move `wrap` to a lower slot).
+    rt.update(|s, _| s.pads = 128);
+    rt.frame(0.9);
+    let cap_before = rt.core().tree.slot_cap();
+    assert_parents(&rt, "many-leading-pads-before-compact");
+    rt.update(|s, _| s.pads = 0);
+    rt.frame(0.95);
+    rt.core_mut().compact_layout_and_tree(CompactMode::TrimAtRest);
+    assert!(rt.core().tree.slot_cap() < cap_before, "expected compaction to shrink sparse slots");
+    assert_parents(&rt, "after-compact");
+
+    rt.update(|s, _| s.banner = true);
+    rt.frame(1.0);
+    let post_els = rt.elements();
+    let post_body_out = post_els.iter().position(|e| e.path == "root/wrap/body").expect("post body out");
+    let post_hit_out = post_els.iter().position(|e| e.path == "root/wrap/hit").expect("post hit out");
+    assert_ne!(slot_of(&rt, "body"), post_body_out, "post-compact body slot must differ from output index");
+    assert_ne!(slot_of(&rt, "hit"), post_hit_out, "post-compact hit slot must differ from output index");
+    assert_parents(&rt, "post-compact-banner-insert");
+
+    // Direct `highlight_elements` on a reversed partial slice where raw slot exceeds output index.
+    let mut partial: Vec<ElementInfo> = rt
+        .elements()
+        .into_iter()
+        .filter(|e| matches!(e.path.as_str(), "root/wrap/body" | "root/wrap/hit"))
+        .collect();
+    partial.reverse();
+    rt.core().highlight_elements(&mut partial);
+    let mark = partial.iter().find(|e| e.path == "root/wrap/hit#mark-0").expect("partial mark");
+    assert_eq!(mark.parent, Some(0), "highlight_elements parent must index reversed partial slice");
 }
 
 #[test]
