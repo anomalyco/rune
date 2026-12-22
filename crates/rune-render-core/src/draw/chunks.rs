@@ -424,7 +424,7 @@ pub(super) fn resolve_lcd<'a>(
     {
         atlas_pipe
     } else if avoid_dual_uber {
-        if slice.is_some_and(|ks| !ks.is_empty() && ks.iter().all(|k| k.is_glyph())) {
+        if slice.is_some_and(|ks| !ks.is_empty() && ks.iter().all(|k| matches!(k, RunKind::LcdGlyph | RunKind::LcdOutlineGlyph))) {
             pinned
                 .and_then(|p| p.get(variant::PINNED_SLOT_GLYPH))
                 .and_then(Option::as_ref)

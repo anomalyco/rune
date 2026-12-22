@@ -260,6 +260,10 @@ pub(crate) struct WarpSpatialState {
     /// Whether the currently uploaded flat instance buffer was CPU-flattened to `spatial_id = 0`
     /// so draw passes do not need to replace `&self.pipeline` or force-split.
     pub(crate) flattened_current_frame: bool,
+    /// Whether the currently prepared frame explicitly selected the cached Classic base pipeline
+    /// (prevents a cached Classic pipeline from leaking into later frames that do not need it and
+    /// may contain uncovered untagged Windfoil-only glyphs).
+    pub(crate) use_classic_current_frame: bool,
     /// Unflattened source instances retained for spatial WARP frames so `set_spatial_nodes()`
     /// and post-`prepare` `add_format()` / `set_format()` can re-flatten without another `prepare`.
     raw_instances: Vec<Instance>,
@@ -290,6 +294,13 @@ impl WarpSpatialState {
     pub(crate) fn return_flat_scratch(&mut self, mut buf: Vec<Instance>) {
         buf.clear();
         self.flat_scratch = buf;
+    }
+
+    #[inline]
+    pub(crate) fn begin_prepare(&mut self) {
+        self.flattened_current_frame = false;
+        self.has_nonzero_spatial_ids = false;
+        self.use_classic_current_frame = false;
     }
 
     #[inline]
@@ -373,9 +384,8 @@ impl crate::Renderer {
         device: &rune_gpu::Device,
         instances: &[Instance],
     ) -> Option<Vec<Instance>> {
-        self.pinned_building.warp.flattened_current_frame = false;
+        self.pinned_building.warp.begin_prepare();
         if !self.avoid_warp_uber_for_spatial() {
-            self.pinned_building.warp.has_nonzero_spatial_ids = false;
             self.pinned_building.warp.clear_raw();
             return None;
         }
@@ -399,6 +409,7 @@ impl crate::Renderer {
             return None;
         }
         if !force_flatten && self.ensure_warp_classic_general(device) {
+            self.pinned_building.warp.use_classic_current_frame = true;
             return None;
         }
         if !has_nz {
@@ -413,6 +424,7 @@ impl crate::Renderer {
         }
         self.pinned_building.warp.has_nonzero_spatial_ids = false;
         self.pinned_building.warp.flattened_current_frame = true;
+        self.pinned_building.warp.use_classic_current_frame = false;
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.pinned_building.warp.flatten_count =
@@ -432,9 +444,8 @@ impl crate::Renderer {
         device: &rune_gpu::Device,
         chunks: &[crate::DrawChunkRef<'_>],
     ) -> bool {
-        self.pinned_building.warp.flattened_current_frame = false;
+        self.pinned_building.warp.begin_prepare();
         if !self.avoid_warp_uber_for_spatial() {
-            self.pinned_building.warp.has_nonzero_spatial_ids = false;
             self.pinned_building.warp.clear_raw();
             return false;
         }
@@ -460,10 +471,10 @@ impl crate::Renderer {
         }
         let (force_flatten, needs_general) =
             combined.resolve(!self.extra.is_empty(), self.layer_format() != self.format);
-        let stay_chunked = !needs_general
-            || (!force_flatten && self.ensure_warp_classic_general(device))
-            || !has_nz;
+        let used_classic = needs_general && !force_flatten && self.ensure_warp_classic_general(device);
+        let stay_chunked = !needs_general || used_classic || !has_nz;
         if stay_chunked {
+            self.pinned_building.warp.use_classic_current_frame = used_classic;
             if has_nz {
                 self.pinned_building.warp.raw_instances.clear();
                 for c in chunks {
@@ -473,6 +484,41 @@ impl crate::Renderer {
             return false;
         }
         true
+    }
+
+    /// Handles a `set_spatial_nodes()` update without an intervening `prepare`: re-flattens an
+    /// already-flattened frame, or re-checks unflattened pinned coverage against the updated
+    /// `spatial_fast_path_blocks` and enables Classic (when already cached and compatible) or
+    /// flattens immediately if coverage was invalidated.
+    pub(crate) fn on_warp_spatial_nodes_changed(&mut self) {
+        if self.pinned_building.warp.flattened_current_frame {
+            self.reflatten_warp_spatial_now(None);
+            return;
+        }
+        if !self.avoid_warp_uber_for_spatial()
+            || !self.pinned_building.warp.has_nonzero_spatial_ids
+            || self.pinned_building.warp.raw_instances.is_empty()
+        {
+            return;
+        }
+        let (ready, has_lcd_atlas) = self.warp_ready_and_atlas();
+        let summary = scan_instances_requirements(
+            &self.pinned_building.warp.raw_instances,
+            ready,
+            has_lcd_atlas,
+            self.lcd_frame,
+        );
+        let (force_flatten, needs_general) =
+            summary.resolve(!self.extra.is_empty(), self.layer_format() != self.format);
+        if !needs_general {
+            return;
+        }
+        if !force_flatten && self.pinned_building.warp.classic_for(self.format).is_some() {
+            self.pinned_building.warp.use_classic_current_frame = true;
+            return;
+        }
+        self.pinned_building.warp.use_classic_current_frame = false;
+        self.reflatten_warp_spatial_now(None);
     }
 
     /// Whether a post-`prepare` `add_format`, `add_layer_target_format`, or `set_format` must
@@ -526,7 +572,8 @@ impl crate::Renderer {
             self.uploads.flat_layer_scopes = scopes;
         }
         self.uploads.deactivate_chunks();
-        let unsubmitted = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire);
+        let unsubmitted = self.uploads.unsubmitted_flush.load(std::sync::atomic::Ordering::Acquire)
+            || self.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0;
         if let Some(dev) = dev.as_ref() {
             let _ = self.instances.ensure_or_recreate(dev, scratch.len(), unsubmitted);
         }
@@ -546,6 +593,7 @@ impl crate::Renderer {
             crate::draw::ground::ground_of(scratch.first(), (vp[0], vp[1]), self.srgb_blend);
         self.pinned_building.warp.has_nonzero_spatial_ids = false;
         self.pinned_building.warp.flattened_current_frame = true;
+        self.pinned_building.warp.use_classic_current_frame = false;
         #[cfg(any(test, feature = "test-hooks"))]
         {
             self.pinned_building.warp.flatten_count =
@@ -574,6 +622,13 @@ impl crate::Renderer {
     #[doc(hidden)]
     pub fn has_warp_classic_general(&self) -> bool {
         self.pinned_building.warp.classic_for(self.format).is_some()
+    }
+
+    /// Test-only: whether the currently prepared frame selected the cached Classic base pipeline.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn uses_warp_classic_current_frame(&self) -> bool {
+        self.pinned_building.warp.use_classic_current_frame
     }
 }
 

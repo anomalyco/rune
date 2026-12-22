@@ -567,7 +567,7 @@ impl Renderer {
         );
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
         #[cfg(target_os = "windows")]
-        { self.pinned_building.warp.flattened_current_frame = false; }
+        self.pinned_building.warp.begin_prepare();
         self.set_spatial_nodes(spatial_nodes);
         self.flush_spatial_if_needed(&staging);
         #[cfg(target_os = "windows")]
@@ -628,7 +628,7 @@ impl Renderer {
     ) {
         self.uploads.deactivate_chunks();
         #[cfg(target_os = "windows")]
-        { self.pinned_building.warp.flattened_current_frame = false; }
+        self.pinned_building.warp.begin_prepare();
         self.set_spatial_nodes(spatial_nodes);
         let mut all = std::mem::take(&mut self.uploads.lists);
         all.clear();

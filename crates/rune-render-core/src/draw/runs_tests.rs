@@ -418,4 +418,29 @@ fn force_split_lcd_pass_isolates_lcd_glyphs_without_pinned_and_from_outline_or_u
         collect(&oob_kinds, 0..4, None, true, true),
         (true, vec![(0..2, RunPipeline::Lcd), (2..4, RunPipeline::Lcd)]),
     );
+
+    // Adjacent LcdOutlineGlyph and Unknown/OOB stay separated so LcdOutlineGlyph keeps PINNED_SLOT_GLYPH.
+    let adj = [
+        RunKind::LcdOutlineGlyph,
+        RunKind::LcdOutlineGlyph,
+        RunKind::Unknown,
+        RunKind::LcdOutlineGlyph,
+        RunKind::LcdGlyph,
+    ];
+    assert_eq!(
+        collect(&adj, 0..5, None, true, true),
+        (
+            true,
+            vec![
+                (0..2, RunPipeline::Lcd),
+                (2..3, RunPipeline::Lcd),
+                (3..4, RunPipeline::Lcd),
+                (4..5, RunPipeline::Lcd),
+            ],
+        ),
+    );
+    assert_eq!(
+        collect(&[RunKind::LcdOutlineGlyph], 0..2, None, true, true),
+        (true, vec![(0..1, RunPipeline::Lcd), (1..2, RunPipeline::Lcd)]),
+    );
 }

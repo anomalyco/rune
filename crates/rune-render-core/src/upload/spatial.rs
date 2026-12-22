@@ -463,8 +463,8 @@ impl Renderer {
             self.uploads.sync_gauge();
         }
         #[cfg(target_os = "windows")]
-        if changed && self.pinned_building.warp.flattened_current_frame {
-            self.reflatten_warp_spatial_now(None);
+        if changed {
+            self.on_warp_spatial_nodes_changed();
         }
     }
 

@@ -571,6 +571,120 @@ fn warp_spatial_lcd_mixed_rows_paint_non_blank() {
     let px_add = draw_once(&gpu, &r_add, &target);
     assert_eq!(pixel(&px_add, 18, 50), &[255, 0, 255, 255], "additive layer blank");
 
+    // 7c. Cached Classic must not leak into a later frame that does not need it (Frame 1 compiles
+    //     Classic via tagged Gradient; Frame 2 draws pinned tagged Rect + uncovered untagged
+    //     LcdOutlineGlyph without PINNED_SLOT_GLYPH -> outline glyph pixels stay intact).
+    let mut r_leak = make_windfoil(&gpu.device);
+    let mut text_leak = seed_text_with_outline(false).0;
+    r_leak.prepare_chunks(&gpu.device, &gpu.queue, &mut text_leak.atlas, &nodes_off, &refs_other, size);
+    assert!(r_leak.has_warp_classic_general());
+    assert!(r_leak.uses_warp_classic_current_frame());
+    if let Some(p) = &mut r_leak.pinned {
+        p[variant::PINNED_SLOT_GLYPH] = None;
+    }
+    let leak_hdr = vec![rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, CLEAR), outline_inst];
+    let leak_refs = [
+        DrawChunkRef { chunk_id: 10, revision: 1, spatial_id: 0, instances: &leak_hdr },
+        DrawChunkRef { chunk_id: 11, revision: 1, spatial_id: 1, instances: &rect_chunk },
+    ];
+    let flat_before_leak = r_leak.warp_spatial_flatten_count();
+    r_leak.prepare_chunks(&gpu.device, &gpu.queue, &mut text_leak.atlas, &nodes_off, &leak_refs, size);
+    assert!(r_leak.has_warp_classic_general(), "Classic stays cached");
+    assert!(!r_leak.uses_warp_classic_current_frame(), "Classic must not be active on frame 2");
+    assert_eq!(r_leak.warp_spatial_flatten_count(), flat_before_leak, "frame 2 needs no flatten");
+    let px_leak = draw_once(&gpu, &r_leak, &target);
+    assert_eq!(pixel(&px_leak, 28, 56), &[255, 0, 255, 255], "frame 2 tagged rect blank");
+    assert!(outline_dark_count(&px_leak, outline_rect) >= 10, "cached Classic dropped untagged outline");
+
+    // 7d. Delayed submission: holding a flat-frame TrackedEncoder unsubmitted while calling
+    //     prepare_chunks (which clears unsubmitted_flush) + add_format must rotate self.instances
+    //     using outstanding_encoders so frame 1 is not overwritten by frame 2's re-flatten.
+    let mut r_enc = make_windfoil(&gpu.device);
+    let mut text_enc = seed_text_with_outline(false).0;
+    let target_enc1 = Offscreen::with_format(&gpu.device, WIDTH, HEIGHT, format);
+    let target_enc2 = Offscreen::with_format(&gpu.device, WIDTH, HEIGHT, extra_fmt);
+    let green_flat = vec![
+        rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, CLEAR),
+        rect(12.0, 44.0, 14.0, 14.0, [0.0, 1.0, 0.0, 1.0]),
+    ];
+    r_enc.set_spatial_nodes(&[]);
+    r_enc.prepare_ui(&gpu.device, &gpu.queue, &mut text_enc.atlas, &green_flat, size);
+    let mut enc1 = r_enc.create_command_encoder(&gpu.device, &Default::default());
+    r_enc.flush_uploads(enc1.encoder_mut());
+    r_enc.draw(enc1.encoder_mut(), &target_enc1.view, CLEAR);
+    target_enc1.copy(enc1.encoder_mut());
+    let buf_addr_f1 = std::ptr::from_ref(r_enc.instances.buffer()).addr();
+    assert!(
+        r_enc.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0,
+        "held TrackedEncoder must keep outstanding_encoders > 0",
+    );
+    r_enc.prepare_chunks(&gpu.device, &gpu.queue, &mut text_enc.atlas, &nodes_off, &rect_refs, size);
+    r_enc.add_format(&gpu.device, extra_fmt);
+    assert_ne!(
+        std::ptr::from_ref(r_enc.instances.buffer()).addr(),
+        buf_addr_f1,
+        "reflatten with outstanding_encoders > 0 must rotate self.instances",
+    );
+    let mut enc2 = r_enc.create_command_encoder(&gpu.device, &Default::default());
+    r_enc.encode_layers(enc2.encoder_mut());
+    {
+        let mut pass = enc2.encoder_mut().begin_render_pass(&rune_gpu::RenderPassDescriptor {
+            label: None,
+            color_attachments: &[Some(rune_gpu::RenderPassColorAttachment {
+                view: &target_enc2.view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: rune_gpu::Operations {
+                    load: rune_gpu::LoadOp::Clear(rune_gpu::Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }),
+                    store: rune_gpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        r_enc.draw_range(&mut pass, extra_fmt, 0..(header.len() + rect_chunk.len()) as u32);
+    }
+    target_enc2.copy(enc2.encoder_mut());
+    r_enc.submit_tracked(&gpu.queue, enc1);
+    r_enc.submit_tracked(&gpu.queue, enc2);
+    let px_e1 = target_enc1.read(&gpu.device);
+    let px_e2 = target_enc2.read(&gpu.device);
+    assert_eq!(pixel(&px_e1, 18, 50), &[0, 255, 0, 255], "held frame 1 overwritten by reflatten");
+    assert_eq!(pixel(&px_e2, 28, 56), &[255, 0, 255, 255], "frame 2 post-add_format blank");
+
+    // 7e. set_spatial_nodes() adding opacity < 1.0 invalidates PINNED_SLOT_RECT_FAST coverage on
+    //     an unflattened frame when PINNED_SLOT_RECT and Classic are unavailable -> re-flattens.
+    let mut r_inv = make_windfoil(&gpu.device);
+    r_inv.set_warp_force_no_wgsl_compiler(true);
+    let mut text_inv = seed_text_with_outline(false).0;
+    let rounded = vec![
+        rect(0.0, 0.0, WIDTH as f32, HEIGHT as f32, CLEAR),
+        Instance { radii: [2.0; 4], ..rect(12.0, 44.0, 14.0, 14.0, [1.0, 0.0, 1.0, 1.0]) }
+            .with_spatial_id(1),
+    ];
+    r_inv.set_spatial_nodes(&nodes);
+    r_inv.prepare_ui(&gpu.device, &gpu.queue, &mut text_inv.atlas, &rounded, size);
+    if let Some(p) = &mut r_inv.pinned {
+        p[variant::PINNED_SLOT_RECT] = None;
+        p[variant::PINNED_SLOT_RECT_OPAQUE] = None;
+    }
+    r_inv.set_spatial_nodes(&nodes);
+    r_inv.prepare_ui(&gpu.device, &gpu.queue, &mut text_inv.atlas, &rounded, size);
+    assert_eq!(r_inv.warp_spatial_flatten_count(), 0, "RECT_FAST covers opaque rounded rect");
+    assert!(!r_inv.has_warp_classic_general());
+    let mut nodes_half = nodes;
+    nodes_half[1].opacity = 0.5;
+    r_inv.set_spatial_nodes(&nodes_half);
+    assert_eq!(r_inv.warp_spatial_flatten_count(), 1, "opacity < 1 must invalidate RECT_FAST and flatten");
+    let px_inv = draw_once(&gpu, &r_inv, &target);
+    let p_inv = pixel(&px_inv, 18, 50);
+    assert!(
+        p_inv[0] == 255 && (125..=131).contains(&p_inv[1]) && p_inv[2] == 255,
+        "invalidated RECT_FAST expected half-magenta over white, got {p_inv:?}",
+    );
+
     // 8. Genuine DXBC-disabled runtime WGSL bypassing `rune_gpu::builtin_dxbc` archive lookup.
     let gpu_wgsl = open_warp();
     let target_wgsl = Offscreen::with_format(&gpu_wgsl.device, WIDTH, HEIGHT, format);

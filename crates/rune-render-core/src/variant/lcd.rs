@@ -601,7 +601,11 @@ impl Renderer {
     ) -> Option<&rune_gpu::RenderPipeline> {
         #[cfg(target_os = "windows")]
         {
-            self.pinned_building.warp.classic_for(format)
+            self.pinned_building
+                .warp
+                .use_classic_current_frame
+                .then(|| self.pinned_building.warp.classic_for(format))
+                .flatten()
         }
         #[cfg(not(target_os = "windows"))]
         {
