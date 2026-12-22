@@ -20,6 +20,7 @@ use super::super::queue::MetalQueue;
 use super::super::resource::{BufferRaw, MappedRange};
 use super::super::submit::Callback;
 use super::super::surface::{MetalOutput, MetalSurface};
+use super::super::upload_ring::{RING_MAX_SLICE, ViewLease};
 use super::super::write_check::{BufferSide, check_write_buffer};
 use super::command::CommandBuffer;
 use super::resources::{Buffer, MetalMapState, QueueWriteBufferView, Texture};
@@ -143,7 +144,16 @@ impl Queue {
             );
             return None;
         }
-        let Some(raw) = BufferRaw::new(shared, bytes, Some("rune metal write_buffer_with")) else {
+        // Keep standalone allocations for full-buffer zero-copy swaps (`Store::try_replace_full`)
+        // and slices above `RING_MAX_SLICE`; suballocate partial/pinned writes from the ring.
+        let full_replaceable = offset == 0 && bytes == store.size() && !store.pinned();
+        let range = if !full_replaceable && bytes <= RING_MAX_SLICE {
+            shared.trim.upload_ring.lease_range(shared, bytes, crate::types::COPY_BUFFER_ALIGNMENT)
+        } else {
+            BufferRaw::new(shared, bytes, Some("rune metal write_buffer_with"))
+                .map(|raw| Arc::new(raw).range(0..bytes))
+        };
+        let Some(range) = range else {
             shared.report(
                 ErrorFilter::OutOfMemory,
                 format!(
@@ -152,7 +162,7 @@ impl Queue {
             );
             return None;
         };
-        Some(QueueWriteBufferView::new(self, buffer, offset, Arc::new(raw).range(0..bytes)))
+        Some(QueueWriteBufferView::new(self, buffer, offset, range))
     }
 
     pub(super) fn commit_write_buffer_view(
@@ -165,6 +175,7 @@ impl Queue {
             return;
         };
         let shared = &self.0.0;
+        let ring_lease = shared.trim.upload_ring.take_view_lease(&staging, at.as_ptr().addr(), len);
         if shared.is_lost() || shared.error_hub.is_destroyed_or_lost() {
             return;
         }
@@ -172,6 +183,7 @@ impl Queue {
             Ok(guard) => guard,
             Err(WriteCommitError::Destroyed) => return,
             Err(WriteCommitError::Mapped) => {
+                drop(ring_lease);
                 drop(staging);
                 shared.report(
                     ErrorFilter::Validation,
@@ -184,7 +196,11 @@ impl Queue {
         if !store.is_valid() || store.is_destroyed() {
             return;
         }
-        let staging = if offset == 0 && len as u64 == store.size() && !store.pinned() {
+        let staging = if ring_lease.is_none()
+            && offset == 0
+            && len as u64 == store.size()
+            && !store.pinned()
+        {
             match store.try_replace_full(shared, staging, || {
                 shared.recording.load(Ordering::Acquire) == 0
             }) {
@@ -198,8 +214,9 @@ impl Queue {
             return;
         }
         {
-            // SAFETY: `staging` is uniquely owned (not yet published) and `at..at + len` is an
-            // in-bounds range (`len <= isize::MAX`) of its shared Metal buffer storage.
+            // SAFETY: `at..at + len` (`len <= isize::MAX`) is an in-bounds, not-yet-submitted
+            // range of shared Metal buffer storage, exclusively owned either as a standalone
+            // `BufferRaw` or as the disjoint upload-ring slice pinned by `ring_lease`.
             let data = unsafe { core::slice::from_raw_parts(at.as_ptr(), len) };
             let wrote = if store.pinned() {
                 store.write_idle(shared, offset, data)
@@ -215,23 +232,34 @@ impl Queue {
         let Some(target) = store.gpu_write() else {
             return;
         };
+        let src_offset = ring_lease.as_ref().map_or(0, |lease| lease.offset() as usize);
+        let slab_id = ring_lease.as_ref().map(ViewLease::slab_id);
+        let mut encoded = false;
         shared.upload(
             "write_buffer",
             |blit| {
-                // SAFETY: both ranges are in bounds, checked by `check_write_buffer` on creation.
+                // SAFETY: both ranges are in bounds, checked by `check_write_buffer` on creation
+                // and `MetalUploadRing::lease_range` for suballocated slices.
                 unsafe {
                     blit.copy_from_buffer_to_buffer(
                         &staging.raw,
-                        0,
+                        src_offset,
                         &target.raw,
                         offset as usize,
                         len,
                     )
                 }
+                if let Some(id) = slab_id {
+                    shared.trim.upload_ring.mark_encoded(id);
+                }
+                encoded = true;
             },
             [staging.clone() as _, target.clone() as _],
             None,
         );
+        if encoded && let Some(mut lease) = ring_lease {
+            lease.mark_committed();
+        }
     }
 
     pub fn write_texture(

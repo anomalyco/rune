@@ -30,6 +30,9 @@ pub(crate) mod surface;
 mod trim;
 #[cfg(test)]
 mod trim_tests;
+mod upload_ring;
+#[cfg(test)]
+mod upload_ring_tests;
 mod write_check;
 
 use rune_objc::foundation::{NSError, NSProcessInfo};

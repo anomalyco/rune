@@ -518,6 +518,9 @@ impl Shared {
             }
         };
         drop(emptied);
+        if let Some((retired, _)) = result {
+            self.trim.upload_ring.retire_completed(retired, blocking);
+        }
         if let Some(guard) = reap_guard {
             self.finish_reap(guard);
         }
