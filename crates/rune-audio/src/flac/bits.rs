@@ -376,7 +376,7 @@ impl<'a> BitReader<'a> {
                     }
                     let max_q = q_cap.min(slack) as u32;
                     let zeros = buf.leading_zeros();
-                    if zeros < bits && param <= bits - zeros - 1 {
+                    if zeros < bits && param < bits - zeros {
                         if zeros > max_q {
                             (self.buf, self.bits, self.byte_pos) = (buf, bits, byte_pos);
                             return Err(AudioError::InvalidData);
