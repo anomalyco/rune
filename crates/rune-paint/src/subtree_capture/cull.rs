@@ -364,16 +364,10 @@ fn enter_layer<S>(
     let p3 = inst.params[3];
     let blend_mode = inst.layer_blend_mode();
     let blur_sigma = layer_blur_sigma(inst.params[2]);
-    // In `layers/scan.rs`, own filter support expands `raw_vis` before clamping to
-    // `[-support, viewport + support]`; inside a parent, a non-normal `BlendMode` child whose
-    // `raw_vis` stays non-empty forces parent isolation (`scopes_blend` in `plan/decide.rs`).
-    if has_parent
-        && !blend_mode.is_normal()
-        && (!inst.params[2].is_finite()
-            || blur_sigma > 0.0
-            || p3 == LAYER_MOTION_BLUR_PARAM
-            || p3 == LAYER_DROP_SHADOW_PARAM)
-    {
+    // Any nested non-normal `BlendMode` child can force parent offscreen isolation
+    // (`scopes_blend` in `plan/decide.rs`), including when `layers/scan.rs` widens `raw_vis` via
+    // filter support or inverse-transforms the viewport frame past the parent clip.
+    if has_parent && !blend_mode.is_normal() {
         return keep_all;
     }
     // `Instance::clip` applies after layer filtering and transforms, so a disjoint clip guarantees

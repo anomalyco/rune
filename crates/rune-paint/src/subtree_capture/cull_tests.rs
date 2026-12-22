@@ -723,7 +723,7 @@ fn non_normal_blend_child_preserved_for_parent_isolation() {
     let mut cap = empty_capture((400, 200));
     let blur = LayerSpec { blur: 10.0, ..LayerSpec::default() };
     cap.instances = vec![
-        // Parent { Empty Multiply, Multiply(off-tile child), disjoint Multiply, blurred Multiply, BackdropBlur }.
+        // Nested non-normal blend children stay intact (empty, off-tile, disjoint, blurred).
         plain_layer([0.0, 0.0, 100.0, 100.0], NO_CLIP),
         plain_layer([10.0, 10.0, 20.0, 20.0], NO_CLIP).with_blend_mode(BlendMode::Multiply),
         Instance::end_layer(),
@@ -732,22 +732,38 @@ fn non_normal_blend_child_preserved_for_parent_isolation() {
         Instance::end_layer(),
         plain_layer([300.0, 0.0, 40.0, 40.0], [300.0, 0.0, 340.0, 40.0])
             .with_blend_mode(BlendMode::Multiply),
-        rect_inst([310.0, 10.0, 10.0, 10.0], 99.0),
+        rect_inst([310.0, 10.0, 10.0, 10.0], 2.0),
         Instance::end_layer(),
         Instance::begin_layer([105.0, 0.0, 40.0, 40.0], [105.0, 0.0, 150.0, 40.0], blur)
             .with_blend_mode(BlendMode::Multiply),
-        rect_inst([110.0, 10.0, 10.0, 10.0], 2.0),
+        rect_inst([110.0, 10.0, 10.0, 10.0], 3.0),
         Instance::end_layer(),
-        kind_inst(KIND_BACKDROP_BLUR, [0.0, 0.0, 50.0, 50.0], 3.0),
+        kind_inst(KIND_BACKDROP_BLUR, [0.0, 0.0, 50.0, 50.0], 4.0),
+        Instance::end_layer(),
+        // Rotated Multiply child clipped to x=60..90 inside parent clipped to x=0..50 stays intact.
+        plain_layer([0.0, 0.0, 50.0, 100.0], [0.0, 0.0, 50.0, 100.0]),
+        plain_layer([60.0, 10.0, 30.0, 30.0], [60.0, 10.0, 90.0, 40.0])
+            .turned(FRAC_PI_4, [75.0, 25.0])
+            .with_blend_mode(BlendMode::Multiply),
+        rect_inst([65.0, 15.0, 10.0, 10.0], 5.0),
+        Instance::end_layer(),
+        kind_inst(KIND_BACKDROP_BLUR, [5.0, 5.0, 20.0, 20.0], 6.0),
+        Instance::end_layer(),
+        // Top-level disjoint Multiply has no parent to isolate and is still skipped.
+        plain_layer([300.0, 0.0, 40.0, 40.0], [300.0, 0.0, 340.0, 40.0])
+            .with_blend_mode(BlendMode::Multiply),
+        rect_inst([310.0, 10.0, 10.0, 10.0], 99.0),
         Instance::end_layer(),
     ];
     let out = cap.shifted_tile(0, 0, 100, 100);
     assert_layers_balanced(&out.instances);
-    assert_eq!(tags_of(&out.instances), vec![1.0, 2.0, 3.0]);
-    // 14 input instances minus the 3-instance unblurred disjoint Multiply child = 11.
-    assert_eq!(out.instances.len(), 11);
+    assert_eq!(tags_of(&out.instances), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    // 23 input instances minus the 3-instance top-level disjoint Multiply = 20.
+    assert_eq!(out.instances.len(), 20);
     assert_eq!(out.instances[1].layer_blend_mode(), BlendMode::Multiply);
     assert_eq!(out.instances[2].kind(), Some(Kind::LayerEnd));
+    assert_eq!(out.instances[15].layer_blend_mode(), BlendMode::Multiply);
+    assert!(out.instances[15].layer_transform().is_some());
 }
 
 #[test]
