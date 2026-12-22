@@ -2,6 +2,7 @@
 
 use super::scan::{
     floor_or_ceil_char_boundary, is_ascii_ident_continue, is_ascii_ident_start, push_run,
+    skip_ascii_except2_bounded,
 };
 use super::{
     AutoRun, CharTailMode, LexCtx, LineState, ScanState, SingleQuoteProbe, TOK_LABEL, TOK_STRING,
@@ -18,6 +19,12 @@ pub(super) fn scan_multiline_string(
 ) -> (usize, ScanState) {
     let bytes = line.as_bytes();
     let len = bytes.len();
+    let stop_quote = match delim {
+        LineState::TripleDoubleQuote => b'"',
+        LineState::TripleSingleQuote => b'\'',
+        LineState::BacktickString => b'`',
+        _ => b'\\',
+    };
     let mut seg_start = i;
     while i < len {
         if let Some(limit) = max_bytes
@@ -48,7 +55,7 @@ pub(super) fn scan_multiline_string(
             return (i, ScanState::Line(LineState::Normal));
         }
         if bytes[i] < 0x80 {
-            i += 1;
+            i = skip_ascii_except2_bounded(bytes, i, budget_origin, max_bytes, b'\\', stop_quote);
         } else {
             i += line[i..].chars().next().map_or(1, char::len_utf8);
         }
@@ -135,7 +142,9 @@ pub(super) fn scan_double_quote(
                 push_run(out, seg_start, i, TOK_STRING);
                 return (i, ScanState::Line(LineState::Normal));
             }
-            b if b < 0x80 => i += 1,
+            b if b < 0x80 => {
+                i = skip_ascii_except2_bounded(bytes, i, budget_origin, max_bytes, b'"', b'\\');
+            }
             _ => i += line[i..].chars().next().map_or(1, char::len_utf8),
         }
     }

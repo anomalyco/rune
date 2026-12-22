@@ -6,10 +6,99 @@ use crate::Token;
 
 use super::quotes::{char_literal_end_at, is_word_char_before};
 use super::{
-    AutoRun, BUILTIN_CONSTANTS, BUILTIN_TYPES, CONTROL_KEYWORDS, KEYWORDS, LexCtx, LineState,
-    PREPROC_DIRECTIVES, ScanState, TOK_COMMENT, TOK_COMMENT_DOC, TOK_CONSTANT,
-    TOK_CONSTANT_BUILTIN, TOK_FUNCTION, TOK_KEYWORD, TOK_KEYWORD_CONTROL, TOK_TYPE,
+    AutoRun, BUILTIN_CONSTANTS, BUILTIN_TYPES, CONTROL_KEYWORDS, KEYWORDS, KW_OFFS_DATA, KW_POOL,
+    LexCtx, LineState, PREPROC_DIRECTIVES, ScanState, TOK_COMMENT, TOK_COMMENT_DOC, TOK_CONSTANT,
+    TOK_CONSTANT_BUILTIN, TOK_FUNCTION, TOK_KEYWORD, TOK_KEYWORD_CONTROL, TOK_TYPE, kw_at,
 };
+
+const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7fu64;
+const SWAR_CASE: u64 = 0x2020_2020_2020_2020u64;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes so
+/// callers may negate the mask as well as scan with `trailing_zeros`).
+#[inline]
+pub(super) const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane lies within `lo..=hi` (`lo <= hi <= 0x7f`),
+/// with no cross-lane carry.
+#[inline]
+const fn in_ascii_range(w: u64, lo: u8, hi: u8) -> u64 {
+    let lo7 = w & SWAR_LO7;
+    let ge_lo = lo7.wrapping_add(((0x80 - lo) as u64) * SWAR_LO);
+    let le_hi = !lo7.wrapping_add(((0x7f - hi) as u64) * SWAR_LO);
+    !w & ge_lo & le_hi & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane is not an ASCII identifier continuation byte.
+#[inline]
+pub(super) const fn non_ascii_ident_mask(w: u64) -> u64 {
+    let is_alpha = in_ascii_range(w | SWAR_CASE, b'a', b'z');
+    let is_digit = in_ascii_range(w, b'0', b'9');
+    let is_under = eq_byte(w, b'_');
+    !(is_alpha | is_digit | is_under) & SWAR_HI
+}
+
+#[inline]
+fn find_stop(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_stop: impl Fn(u8) -> bool) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if byte_stop(b) {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
+
+/// Returns the offset of the first byte in `bytes` equal to `a` or `b`, or `bytes.len()`.
+#[inline]
+pub(super) fn find_either_byte(bytes: &[u8], a: u8, b: u8) -> usize {
+    find_stop(bytes, |w| eq_byte(w, a) | eq_byte(w, b), |x| x == a || x == b)
+}
+
+/// Returns the offset of the first byte in `bytes` that is non-ASCII (`>= 0x80`) or equal to
+/// `a` or `b`, or `bytes.len()`.
+#[inline]
+pub(super) fn skip_ascii_except2(bytes: &[u8], a: u8, b: u8) -> usize {
+    find_stop(
+        bytes,
+        |w| (w & SWAR_HI) | eq_byte(w, a) | eq_byte(w, b),
+        |x| x >= 0x80 || x == a || x == b,
+    )
+}
+
+/// Advances past `bytes[i]` (already checked `< 0x80`) and any following ASCII bytes other than
+/// `a` and `b`, clamped so `max_bytes` preemption against `budget_origin` remains exact.
+#[inline]
+pub(super) fn skip_ascii_except2_bounded(
+    bytes: &[u8],
+    i: usize,
+    budget_origin: usize,
+    max_bytes: Option<usize>,
+    a: u8,
+    b: u8,
+) -> usize {
+    let len = bytes.len();
+    let end = max_bytes.map_or(len, |lim| budget_origin.saturating_add(lim).max(i + 1).min(len));
+    i + 1 + skip_ascii_except2(&bytes[i + 1..end], a, b)
+}
+
+/// Returns the number of leading ASCII identifier continuation bytes (`[A-Za-z0-9_]`) in `bytes`.
+#[inline]
+pub(super) fn skip_ascii_ident_tail(bytes: &[u8]) -> usize {
+    find_stop(bytes, non_ascii_ident_mask, |x| !is_ascii_ident_continue(x))
+}
 
 #[inline]
 pub(super) fn push_run(
@@ -61,10 +150,7 @@ pub(super) fn floor_or_ceil_char_boundary(s: &str, mut idx: usize) -> usize {
 
 pub(super) fn scan_ascii_or_unicode_ident(line: &str, start: usize) -> usize {
     let bytes = line.as_bytes();
-    let mut i = start + 1;
-    while i < bytes.len() && is_ascii_ident_continue(bytes[i]) {
-        i += 1;
-    }
+    let i = start + 1 + skip_ascii_ident_tail(&bytes[start + 1..]);
     if i < bytes.len() && bytes[i] >= 0x80 {
         return scan_ident_from(line, i);
     }
@@ -77,7 +163,7 @@ pub(super) fn scan_ident_from(line: &str, start: usize) -> usize {
     while i < bytes.len() {
         let b = bytes[i];
         if is_ascii_ident_continue(b) {
-            i += 1;
+            i += 1 + skip_ascii_ident_tail(&bytes[i + 1..]);
         } else if b >= 0x80 {
             let ch = line[i..].chars().next().unwrap_or('\0');
             if rune_unicode::is_xid_continue(ch) {
@@ -146,7 +232,7 @@ pub(super) fn scan_block_comment(
             }
             depth = NonZeroU8::new(depth.get() - 1).unwrap_or(NonZeroU8::MIN);
         } else if bytes[i] < 0x80 {
-            i += 1;
+            i = skip_ascii_except2_bounded(bytes, i, budget_origin, max_bytes, b'/', b'*');
         } else {
             i += line[i..].chars().next().map_or(1, char::len_utf8);
         }
@@ -451,12 +537,194 @@ pub(super) fn is_call_suffix(bytes: &[u8], end: usize) -> bool {
     }
 }
 
+const KW_HASH_LEN: usize = 1024;
+const KW_HASH_MASK: usize = KW_HASH_LEN - 1;
+const KW_HASH_SHIFT: u32 = 64 - KW_HASH_LEN.trailing_zeros();
+const KW_MIN_LEN: usize = 2;
+const KW_MAX_LEN: usize = 11;
+const KW_MAX_PROBE_LIMIT: usize = 8;
+
+const KW_TAG_CONTROL: u16 = 1;
+const KW_TAG_CONST_BUILTIN: u16 = 2;
+const KW_TAG_KEYWORD: u16 = 3;
+const KW_TAG_KEYWORD_FN: u16 = 4;
+const KW_TAG_TYPE: u16 = 5;
+const KW_TAG_MASK: u16 = 0b111;
+const KW_IDX_SHIFT: u32 = 3;
+
+#[inline]
+const fn read_u16_le(bytes: &[u8], at: usize) -> u64 {
+    u16::from_le_bytes([bytes[at], bytes[at + 1]]) as u64
+}
+
+#[inline]
+const fn read_u32_le(bytes: &[u8], at: usize) -> u64 {
+    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as u64
+}
+
+#[inline]
+const fn read_u64_le(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes([
+        bytes[at],
+        bytes[at + 1],
+        bytes[at + 2],
+        bytes[at + 3],
+        bytes[at + 4],
+        bytes[at + 5],
+        bytes[at + 6],
+        bytes[at + 7],
+    ])
+}
+
+/// Fibonacci hash over the overlapping LE prefix and suffix of a `2..=11`-byte slice, returning a
+/// slot index in `0..KW_HASH_LEN`. Caller must ensure `len >= KW_MIN_LEN && start + len <= bytes.len()`.
+#[inline]
+const fn kw_hash_slot(bytes: &[u8], start: usize, len: usize) -> usize {
+    let (lo, hi) = if len >= 8 {
+        (read_u64_le(bytes, start), read_u64_le(bytes, start + len - 8))
+    } else if len >= 4 {
+        (read_u32_le(bytes, start), read_u32_le(bytes, start + len - 4))
+    } else {
+        (read_u16_le(bytes, start), read_u16_le(bytes, start + len - 2))
+    };
+    let mixed = lo ^ hi.rotate_left(31) ^ ((len as u64) << 56);
+    (mixed.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> KW_HASH_SHIFT) as usize
+}
+
+const fn pool_bytes_eq(pool: &[u8], a_start: usize, b_start: usize, len: usize) -> bool {
+    let mut k = 0;
+    while k < len {
+        if pool[a_start + k] != pool[b_start + k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+const fn pool_eq_lit(pool: &[u8], start: usize, len: usize, lit: &[u8]) -> bool {
+    if len != lit.len() {
+        return false;
+    }
+    let mut k = 0;
+    while k < len {
+        if pool[start + k] != lit[k] {
+            return false;
+        }
+        k += 1;
+    }
+    true
+}
+
+const fn kw_tag_for(pool: &[u8], idx: usize, start: usize, len: usize) -> u16 {
+    if idx < BUILTIN_CONSTANTS.start {
+        KW_TAG_CONTROL
+    } else if idx < KEYWORDS.start {
+        KW_TAG_CONST_BUILTIN
+    } else if idx < BUILTIN_TYPES.start {
+        let is_fn_def = pool_eq_lit(pool, start, len, b"def")
+            || pool_eq_lit(pool, start, len, b"fn")
+            || pool_eq_lit(pool, start, len, b"fun")
+            || pool_eq_lit(pool, start, len, b"func")
+            || pool_eq_lit(pool, start, len, b"function")
+            || pool_eq_lit(pool, start, len, b"macro")
+            || pool_eq_lit(pool, start, len, b"proc")
+            || pool_eq_lit(pool, start, len, b"sub");
+        if is_fn_def { KW_TAG_KEYWORD_FN } else { KW_TAG_KEYWORD }
+    } else {
+        KW_TAG_TYPE
+    }
+}
+
+const fn build_kw_hash() -> ([u16; KW_HASH_LEN], usize) {
+    assert!(KW_HASH_LEN.is_power_of_two());
+    assert!(CONTROL_KEYWORDS.end == BUILTIN_CONSTANTS.start);
+    assert!(BUILTIN_CONSTANTS.end == KEYWORDS.start);
+    assert!(KEYWORDS.end == BUILTIN_TYPES.start);
+    assert!(BUILTIN_TYPES.end < (1usize << (16 - KW_IDX_SHIFT)));
+    assert!(BUILTIN_TYPES.end - CONTROL_KEYWORDS.start < KW_HASH_LEN);
+
+    let pool = KW_POOL.as_bytes();
+    let mut table = [0u16; KW_HASH_LEN];
+    let mut max_probe = 0usize;
+    let mut idx = CONTROL_KEYWORDS.start;
+    while idx < BUILTIN_TYPES.end {
+        let start = KW_OFFS_DATA[idx] as usize;
+        let len = (KW_OFFS_DATA[idx + 1] as usize) - start;
+        assert!(len >= KW_MIN_LEN && len <= KW_MAX_LEN);
+        let packed = ((idx as u16) << KW_IDX_SHIFT) | kw_tag_for(pool, idx, start, len);
+        assert!(packed != 0);
+
+        let mut slot = kw_hash_slot(pool, start, len);
+        let mut probe = 1usize;
+        loop {
+            let existing = table[slot];
+            if existing == 0 {
+                table[slot] = packed;
+                break;
+            }
+            let prev_idx = (existing >> KW_IDX_SHIFT) as usize;
+            let prev_start = KW_OFFS_DATA[prev_idx] as usize;
+            let prev_len = (KW_OFFS_DATA[prev_idx + 1] as usize) - prev_start;
+            assert!(prev_len != len || !pool_bytes_eq(pool, prev_start, start, len));
+            slot = (slot + 1) & KW_HASH_MASK;
+            probe += 1;
+            assert!(probe <= KW_MAX_PROBE_LIMIT);
+        }
+        if probe > max_probe {
+            max_probe = probe;
+        }
+        idx += 1;
+    }
+    (table, max_probe)
+}
+
+const KW_HASH_BUILD: ([u16; KW_HASH_LEN], usize) = build_kw_hash();
+/// Compile-time open-addressed keyword table (`2 KiB`) over `KW_OFFS[23..272]`.
+/// Each non-zero slot packs `(kw_idx << 3) | tag`; `0` marks an empty slot.
+pub(super) const KW_HASH: [u16; 1024] = KW_HASH_BUILD.0;
+#[cfg(test)]
+pub(super) const KW_HASH_MAX_PROBE: usize = KW_HASH_BUILD.1;
+// Single `.rodata` copy for runtime lookups (matches `langs.rs`).
+static KW_HASH_TABLE: [u16; 1024] = KW_HASH;
+
+const _: () = {
+    assert!(KW_HASH_BUILD.1 >= 1 && KW_HASH_BUILD.1 <= KW_MAX_PROBE_LIMIT);
+};
+
+#[inline]
+pub(super) fn lookup_keyword(word: &[u8]) -> Option<(Token, bool)> {
+    let len = word.len();
+    if len < KW_MIN_LEN || len > KW_MAX_LEN {
+        return None;
+    }
+    let mut slot = kw_hash_slot(word, 0, len);
+    loop {
+        let entry = KW_HASH_TABLE[slot];
+        if entry == 0 {
+            return None;
+        }
+        let kw_idx = (entry >> KW_IDX_SHIFT) as usize;
+        if kw_at(kw_idx).as_bytes() == word {
+            return Some(match entry & KW_TAG_MASK {
+                KW_TAG_CONTROL => (TOK_KEYWORD_CONTROL, false),
+                KW_TAG_CONST_BUILTIN => (TOK_CONSTANT_BUILTIN, false),
+                KW_TAG_KEYWORD => (TOK_KEYWORD, false),
+                KW_TAG_KEYWORD_FN => (TOK_KEYWORD, true),
+                _ => (TOK_TYPE, false),
+            });
+        }
+        slot = (slot + 1) & KW_HASH_MASK;
+    }
+}
+
 pub(super) fn classify_ident(
     word: &str,
     line_bytes: &[u8],
     end: usize,
     ctx: LexCtx,
 ) -> (Token, bool) {
+    let wb = word.as_bytes();
     if ctx.after_dot {
         if word == "await" {
             return (TOK_KEYWORD_CONTROL, false);
@@ -464,34 +732,16 @@ pub(super) fn classify_ident(
         if is_call_suffix(line_bytes, end) {
             return (TOK_FUNCTION, false);
         }
-        if is_screaming_snake(word.as_bytes()) {
-            return (TOK_CONSTANT, false);
-        }
-        if is_pascal_case(word.as_bytes()) {
-            return (TOK_TYPE, false);
+        if let Some(tok) = classify_ident_case(wb) {
+            return (tok, false);
         }
         return (Token::NONE, false);
     }
-    if CONTROL_KEYWORDS.contains(word) {
-        return (TOK_KEYWORD_CONTROL, false);
+    if let Some(hit) = lookup_keyword(wb) {
+        return hit;
     }
-    if BUILTIN_CONSTANTS.contains(word) {
-        return (TOK_CONSTANT_BUILTIN, false);
-    }
-    if KEYWORDS.contains(word) {
-        let is_fn_def =
-            matches!(word, "def" | "fn" | "fun" | "func" | "function" | "macro" | "proc" | "sub");
-        return (TOK_KEYWORD, is_fn_def);
-    }
-    if BUILTIN_TYPES.contains(word) {
-        return (TOK_TYPE, false);
-    }
-    let wb = word.as_bytes();
-    if is_screaming_snake(wb) {
-        return (TOK_CONSTANT, false);
-    }
-    if is_pascal_case(wb) {
-        return (TOK_TYPE, false);
+    if let Some(tok) = classify_ident_case(wb) {
+        return (tok, false);
     }
     if ctx.after_fn_kw || is_call_suffix(line_bytes, end) {
         return (TOK_FUNCTION, false);
@@ -499,14 +749,35 @@ pub(super) fn classify_ident(
     (Token::NONE, false)
 }
 
+/// Classifies an ASCII-initial identifier (`wb[0]` is `[A-Za-z_]`) as a `SCREAMING_SNAKE`
+/// constant or `PascalCase` type in one byte pass.
 #[inline]
-fn is_pascal_case(wb: &[u8]) -> bool {
-    wb.len() >= 2 && wb[0].is_ascii_uppercase() && wb[1..].iter().any(u8::is_ascii_lowercase)
-}
-
-#[inline]
-fn is_screaming_snake(wb: &[u8]) -> bool {
-    wb.len() >= 2
-        && wb.iter().all(|&b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
-        && wb.iter().any(u8::is_ascii_uppercase)
+pub(super) fn classify_ident_case(wb: &[u8]) -> Option<Token> {
+    if wb.len() < 2 {
+        return None;
+    }
+    let first_upper = wb[0].is_ascii_uppercase();
+    if !first_upper && wb[0] != b'_' {
+        return None;
+    }
+    let mut has_upper = first_upper;
+    let mut has_lower = false;
+    let mut all_const_chars = true;
+    for &b in &wb[1..] {
+        if b.is_ascii_uppercase() {
+            has_upper = true;
+        } else if b.is_ascii_lowercase() {
+            has_lower = true;
+            all_const_chars = false;
+        } else if !b.is_ascii_digit() && b != b'_' {
+            all_const_chars = false;
+        }
+    }
+    if all_const_chars && has_upper {
+        Some(TOK_CONSTANT)
+    } else if first_upper && has_lower {
+        Some(TOK_TYPE)
+    } else {
+        None
+    }
 }
