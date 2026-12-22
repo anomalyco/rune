@@ -8,14 +8,9 @@ pub(super) fn downsample_mip_rows(w: u32, h: u32, src: &[u8], straight: bool, ra
         if straight { downsample_rows_2x2_straight_u16(w, src, range, out, srgb); }
         else { downsample_rows_2x2_premul_u16(w, src, range, out, srgb); }
     } else if straight {
-        downsample_rows_odd(w, h, src, range, out, srgb, |p| {
-            let a = p[3] as f32 / 255.0;
-            [srgb.decode[p[0] as usize] * a, srgb.decode[p[1] as usize] * a, srgb.decode[p[2] as usize] * a, a]
-        });
+        downsample_rows_odd::<true>(w, h, src, range, out, srgb);
     } else {
-        downsample_rows_odd(w, h, src, range, out, srgb, |p| {
-            [srgb.decode[p[0] as usize], srgb.decode[p[1] as usize], srgb.decode[p[2] as usize], p[3] as f32 / 255.0]
-        });
+        downsample_rows_odd::<false>(w, h, src, range, out, srgb);
     }
 }
 
@@ -102,34 +97,218 @@ fn downsample_rows_2x2_premul_u16(
     debug_assert_eq!(out.len(), start + row_count * nw * 4);
 }
 
-/// Rows `rows` of odd-sized `w`×`h` RGBA8 `src` halved by area, appended to `out`, summing `linear`
-/// (premultiplied linear RGBA) of each source pixel so the last odd row/column is included.
-fn downsample_rows_odd(
+const INV_255: f32 = 1.0 / 255.0;
+
+#[inline(always)]
+const fn axis_den(n: usize) -> usize {
+    if n == 1 {
+        1
+    } else if (n & 1) == 0 {
+        2
+    } else {
+        n
+    }
+}
+
+#[inline(always)]
+fn accum_px<const STRAIGHT: bool>(sum: &mut [f32; 4], p: [u8; 4], w: f32, dec: &[f32; 256]) {
+    let a_u8 = p[3];
+    if STRAIGHT {
+        if a_u8 == 0 {
+            return;
+        }
+        if a_u8 == 255 {
+            sum[0] += dec[p[0] as usize] * w;
+            sum[1] += dec[p[1] as usize] * w;
+            sum[2] += dec[p[2] as usize] * w;
+            sum[3] += w;
+        } else {
+            let wa = w * (a_u8 as f32 * INV_255);
+            sum[0] += dec[p[0] as usize] * wa;
+            sum[1] += dec[p[1] as usize] * wa;
+            sum[2] += dec[p[2] as usize] * wa;
+            sum[3] += wa;
+        }
+    } else {
+        if p == [0, 0, 0, 0] {
+            return;
+        }
+        sum[0] += dec[p[0] as usize] * w;
+        sum[1] += dec[p[1] as usize] * w;
+        sum[2] += dec[p[2] as usize] * w;
+        sum[3] += if a_u8 == 255 { w } else { (a_u8 as f32 * INV_255) * w };
+    }
+}
+
+#[inline(always)]
+fn sample_x<const STRAIGHT: bool, const X_TAPS: usize>(
+    row: &[[u8; 4]],
+    x: usize,
+    nw: usize,
+    dec: &[f32; 256],
+) -> ([f32; 4], bool) {
+    match X_TAPS {
+        1 => {
+            let p0 = row[0];
+            if p0[3] == 255 {
+                return ([dec[p0[0] as usize], dec[p0[1] as usize], dec[p0[2] as usize], 1.0], true);
+            }
+            let mut sum = [0.0f32; 4];
+            accum_px::<STRAIGHT>(&mut sum, p0, 1.0, dec);
+            (sum, false)
+        }
+        2 => {
+            let (p0, p1) = (row[2 * x], row[2 * x + 1]);
+            if (p0[3] & p1[3]) == 255 {
+                return (
+                    [
+                        dec[p0[0] as usize] + dec[p1[0] as usize],
+                        dec[p0[1] as usize] + dec[p1[1] as usize],
+                        dec[p0[2] as usize] + dec[p1[2] as usize],
+                        2.0,
+                    ],
+                    true,
+                );
+            }
+            let mut sum = [0.0f32; 4];
+            accum_px::<STRAIGHT>(&mut sum, p0, 1.0, dec);
+            accum_px::<STRAIGHT>(&mut sum, p1, 1.0, dec);
+            (sum, false)
+        }
+        _ => {
+            let (p0, p1, p2) = (row[2 * x], row[2 * x + 1], row[2 * x + 2]);
+            let (wx0, wx1, wx2) = ((nw - x) as f32, nw as f32, (x + 1) as f32);
+            if (p0[3] & p1[3] & p2[3]) == 255 {
+                return (
+                    [
+                        dec[p0[0] as usize] * wx0 + dec[p1[0] as usize] * wx1 + dec[p2[0] as usize] * wx2,
+                        dec[p0[1] as usize] * wx0 + dec[p1[1] as usize] * wx1 + dec[p2[1] as usize] * wx2,
+                        dec[p0[2] as usize] * wx0 + dec[p1[2] as usize] * wx1 + dec[p2[2] as usize] * wx2,
+                        wx0 + wx1 + wx2,
+                    ],
+                    true,
+                );
+            }
+            let mut sum = [0.0f32; 4];
+            accum_px::<STRAIGHT>(&mut sum, p0, wx0, dec);
+            accum_px::<STRAIGHT>(&mut sum, p1, wx1, dec);
+            accum_px::<STRAIGHT>(&mut sum, p2, wx2, dec);
+            (sum, false)
+        }
+    }
+}
+
+#[inline(always)]
+fn emit_odd_row<const STRAIGHT: bool, const X_TAPS: usize, const Y_TAPS: usize>(
+    layers: [(&[[u8; 4]], f32); Y_TAPS],
+    nw: usize,
+    out: &mut Vec<u8>,
+    srgb: &Srgb,
+) {
+    let dec = &srgb.decode;
+    for x in 0..nw {
+        let mut sum = [0.0f32; 4];
+        let mut opaque = true;
+        for &(row, wy) in &layers {
+            let (rs, row_opaque) = sample_x::<STRAIGHT, X_TAPS>(row, x, nw, dec);
+            opaque &= row_opaque;
+            sum[0] += rs[0] * wy;
+            sum[1] += rs[1] * wy;
+            sum[2] += rs[2] * wy;
+            sum[3] += rs[3] * wy;
+        }
+        if opaque {
+            out.extend_from_slice(&[
+                srgb.encode_opaque(sum[0]),
+                srgb.encode_opaque(sum[1]),
+                srgb.encode_opaque(sum[2]),
+                255,
+            ]);
+            continue;
+        }
+        let a = byte(sum[3]);
+        if a == 0 {
+            out.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            out.extend_from_slice(&[srgb.encode(sum[0], a), srgb.encode(sum[1], a), srgb.encode(sum[2], a), a]);
+        }
+    }
+}
+
+fn downsample_odd_strip<const STRAIGHT: bool, const X_TAPS: usize>(
+    w: usize,
+    h: usize,
+    nw: usize,
+    nh: usize,
+    src: &[[u8; 4]],
+    rows: std::ops::Range<usize>,
+    inv_area: f32,
+    out: &mut Vec<u8>,
+    srgb: &Srgb,
+) {
+    if h == 1 {
+        let r0 = &src[..w];
+        for _ in rows {
+            emit_odd_row::<STRAIGHT, X_TAPS, 1>([(r0, inv_area)], nw, out, srgb);
+        }
+    } else if h.is_multiple_of(2) {
+        for y in rows {
+            let r0 = &src[2 * y * w..(2 * y + 1) * w];
+            let r1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
+            emit_odd_row::<STRAIGHT, X_TAPS, 2>([(r0, inv_area), (r1, inv_area)], nw, out, srgb);
+        }
+    } else {
+        for y in rows {
+            let r0 = &src[2 * y * w..(2 * y + 1) * w];
+            let r1 = &src[(2 * y + 1) * w..(2 * y + 2) * w];
+            let r2 = &src[(2 * y + 2) * w..(2 * y + 3) * w];
+            emit_odd_row::<STRAIGHT, X_TAPS, 3>(
+                [
+                    (r0, (nh - y) as f32 * inv_area),
+                    (r1, nh as f32 * inv_area),
+                    (r2, (y + 1) as f32 * inv_area),
+                ],
+                nw,
+                out,
+                srgb,
+            );
+        }
+    }
+}
+
+/// Rows `rows` of odd-sized `w`×`h` RGBA8 `src` halved by exact separable area polyphase weights
+/// (`1`-tap for side `1`, equal `2`-tap for even sides, and `[nn - i, nn, i + 1]` over `2*nn + 1`
+/// for odd sides `>= 3`), hoisted per strip and row with a single reciprocal division and fast
+/// paths for all-opaque and zero-alpha cells.
+fn downsample_rows_odd<const STRAIGHT: bool>(
     w: u32,
     h: u32,
     src: &[u8],
     rows: std::ops::Range<u32>,
     out: &mut Vec<u8>,
     srgb: &Srgb,
-    linear: impl Fn(&[u8; 4]) -> [f32; 4],
 ) {
-    let src = src.as_chunks::<4>().0;
+    let row_count = rows.end.saturating_sub(rows.start) as usize;
+    if row_count == 0 {
+        return;
+    }
+    let (w, h) = (w as usize, h as usize);
     let (nw, nh) = ((w / 2).max(1), (h / 2).max(1));
-    for y in rows { for x in 0..nw {
-        let (x0, x1) = (x as f32 * w as f32 / nw as f32, (x + 1) as f32 * w as f32 / nw as f32);
-        let (y0, y1) = (y as f32 * h as f32 / nh as f32, (y + 1) as f32 * h as f32 / nh as f32);
-        let mut sum = [0.0; 4];
-        for sy in y0.floor() as u32..(y1.ceil() as u32).min(h) {
-            for sx in x0.floor() as u32..(x1.ceil() as u32).min(w) {
-                let weight = ((sx + 1) as f32).min(x1) - (sx as f32).max(x0);
-                let weight = weight * (((sy + 1) as f32).min(y1) - (sy as f32).max(y0));
-                let p = linear(&src[(sy * w + sx) as usize]);
-                for c in 0..4 { sum[c] += p[c] * weight; }
-            }
-        }
-        let area = (x1 - x0) * (y1 - y0);
-        let [r, g, b, a] = sum.map(|v| v / area);
-        let a = byte(a);
-        out.extend_from_slice(&[srgb.encode(r, a), srgb.encode(g, a), srgb.encode(b, a), a]);
-    }}
+    let start = out.len();
+    out.reserve(row_count * nw * 4);
+    let src = src.as_chunks::<4>().0;
+    let inv_area = (1.0f64 / (axis_den(w) as f64 * axis_den(h) as f64)) as f32;
+    let range = rows.start as usize..rows.end as usize;
+    if w == 1 {
+        downsample_odd_strip::<STRAIGHT, 1>(w, h, nw, nh, src, range, inv_area, out, srgb);
+    } else if w.is_multiple_of(2) {
+        downsample_odd_strip::<STRAIGHT, 2>(w, h, nw, nh, src, range, inv_area, out, srgb);
+    } else {
+        downsample_odd_strip::<STRAIGHT, 3>(w, h, nw, nh, src, range, inv_area, out, srgb);
+    }
+    debug_assert_eq!(out.len(), start + row_count * nw * 4);
 }
+
+#[cfg(test)]
+#[path = "halve_tests.rs"]
+mod tests;

@@ -135,3 +135,93 @@ fn hash_roundtrip_and_reset() {
     hasher.reset();
     assert_eq!(hasher.finalize(), hash(b""));
 }
+
+#[test]
+fn compress_4_chunks_matches_scalar_across_u32_counter_boundary() {
+    let mut batch = [0u8; super::BATCH_LEN];
+    for (i, byte) in batch.iter_mut().enumerate() {
+        *byte = ((i * 131 + 17) & 0xff) as u8;
+    }
+    let base = u64::from(u32::MAX) - 1;
+    let cvs = super::compress_4_chunks(&batch, base);
+    for (lane, cv) in cvs.iter().enumerate() {
+        let start = lane * super::CHUNK_LEN;
+        let expected = super::hash_chunk(&batch[start..start + super::CHUNK_LEN], base + lane as u64, false);
+        assert_eq!(*cv, expected, "lane {lane} mismatch across u32 counter wraparound");
+    }
+}
+
+#[test]
+fn multi_megabyte_oneshot_and_prefixed_match_streaming_and_vectors() {
+    let one_mib_plus = official_input(1_048_577);
+    let expected_1m = "2f053cd7472cf0cd2f9adaf45c1180255b91b9a865404a63671a0ee5f792ed33";
+    assert_eq!(hash(&one_mib_plus).to_hex().as_str(), expected_1m);
+
+    let payload = official_input(1_835_008);
+    let expected_payload = "8d77bd1a07c8be03823a468cc2c147604fcce46b660f2bd5950732999669e5ac";
+    let expected_prefixed = "9d6f51c2df502da33c08aebca908e57b8ae1ed79e64eda95bf9c1943164676c3";
+    assert_eq!(hash(&payload).to_hex().as_str(), expected_payload);
+
+    // Exact `ImageCache::load` layout: 13-byte domain prefix followed by 1.75 MiB payload
+    // (leaves `chunk_counter == 1` — odd, non-power-of-two aligned — when entering parallel batches).
+    let mut prefixed = Hasher::new();
+    prefixed.update(b"rune-encoded\0");
+    prefixed.update(&payload);
+    let digest = prefixed.finalize();
+    assert_eq!(digest.to_hex().as_str(), expected_prefixed);
+    assert_eq!(prefixed.finalize(), digest, "finalize stays non-destructive");
+
+    // Compare against 1024-byte streaming updates, which strictly bypass the parallel batch path.
+    let mut streamed = Hasher::new();
+    streamed.update(b"rune-encoded\0");
+    for piece in payload.chunks(super::CHUNK_LEN) {
+        streamed.update(piece);
+    }
+    assert_eq!(digest, streamed.finalize());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_stripe_merging_matches_serial_for_unaligned_bases_and_workers() {
+    let data = official_input(16 * super::CHUNK_LEN + 65 * super::BATCH_LEN + 4096);
+    for &prefix_chunks in &[0usize, 1, 2, 3, 7, 15] {
+        for &batches in &[2usize, 3, 4, 7, 17] {
+            for &tail_len in &[1usize, 1024, 3085] {
+                let prefix_len = prefix_chunks * super::CHUNK_LEN;
+                let batch_bytes = batches * super::BATCH_LEN;
+                let slice = &data[..prefix_len + batch_bytes + tail_len];
+                let expected = hash(slice);
+
+                let max_w = batches.min(super::parallel::MAX_PARALLEL_WORKERS);
+                for workers in 2..=max_w {
+                    let mut h = Hasher::new();
+                    h.update(&slice[..prefix_len]);
+                    if prefix_len > 0 {
+                        // Flush the final full prefix chunk as non-root since `tail_len >= 1`.
+                        let chunk_cv = h.chunk_state.output(false);
+                        let total = h.chunk_state.chunk_counter + 1;
+                        h.add_chunk_cv(chunk_cv, total);
+                        h.chunk_state = super::ChunkState::new(total);
+                    }
+                    assert_eq!(h.chunk_state.len(), 0);
+                    h.update_batches_parallel(&slice[prefix_len..prefix_len + batch_bytes], batches, workers);
+                    h.update(&slice[prefix_len + batch_bytes..]);
+                    assert_eq!(
+                        h.finalize(),
+                        expected,
+                        "mismatch prefix_chunks={prefix_chunks} batches={batches} tail={tail_len} workers={workers}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn parallel_workers_stays_serial_below_one_mib_threshold() {
+    assert_eq!(super::parallel::workers(0), 1);
+    assert_eq!(super::parallel::workers(1), 1);
+    assert_eq!(super::parallel::workers(super::parallel::PARALLEL_MIN_BYTES / super::BATCH_LEN - 1), 1);
+    assert!(super::parallel::workers(super::parallel::PARALLEL_MIN_BYTES / super::BATCH_LEN) <= super::parallel::MAX_PARALLEL_WORKERS);
+}
