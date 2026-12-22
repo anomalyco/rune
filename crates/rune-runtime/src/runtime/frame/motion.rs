@@ -642,7 +642,6 @@ impl RuntimeCore {
     }
 
     /// Whether a pending or scheduled poll wake is already due at the current clock.
-    #[cfg(not(target_arch = "wasm32"))]
     #[inline]
     #[doc(hidden)] pub fn has_immediate_wake_pending(&self) -> bool {
         self.frame

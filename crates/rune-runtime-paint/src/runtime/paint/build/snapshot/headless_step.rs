@@ -97,6 +97,9 @@ impl PaintBuildSnapshotHeadlessStepCoreExt for RuntimeCore {
         let (last_idle_quiet_skip, cur_stamp) = guard.core.paint.fast.get().map_or((false, None), |fast| (fast.last_idle_quiet_skip, fast.idle_stamp));
         let quiet_skip = last_idle_quiet_skip
             && !animating
+            && !guard.core.stale()
+            && !guard.core.has_immediate_wake_pending()
+            && !guard.core.wake_deadline().is_some_and(|due| due <= guard.core.clock)
             && was_built
             && guard.core.tree.build_gen == build_gen0
             && guard.core.commit.commits == commits0

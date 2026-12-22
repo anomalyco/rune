@@ -7,12 +7,14 @@
 use crate::runtime::paint::PaintSlotExt as _;
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use crate::render::Instance;
+use crate::time::{SystemTime, UNIX_EPOCH};
 use crate::{
     Color, Cx, El, Env, Icon, LiveShape, Pick, Pixels, Runtime, ScrollSpec, SecretInput,
-    SecretVisibility, Shape, TextEdit, TextStyle, Transition, canvas_live, col, el, icon, row,
-    secret_input, text, text_input,
+    SecretVisibility, Shape, TextEdit, TextStyle, Transition, Tx, WakeKey, canvas_live, col, el,
+    icon, row, secret_input, text, text_input,
 };
 
 const DT: f64 = 1.0 / 60.0;
@@ -546,4 +548,153 @@ fn group_hover_tinted_animated_svg_wakes_under_step_headless() {
     );
     assert_eq!(rt.core().text.atlas.rasterized(), 0);
     assert!(rt.core().instances.is_empty());
+}
+
+#[test]
+fn poll_zero_wake_keeps_step_headless_true_and_preserves_paint_keep() {
+    fn view(n: &u32, _: &mut Cx<u32>) -> El {
+        el().key("box").size(10.0 + *n as f32, 10.0).fill(Color::WHITE)
+    }
+
+    // Quiet poll (returns false) arming wake_after(ZERO) for 5 turns then stopping.
+    let mut rt = Runtime::new(0u32, view, (100.0, 100.0), Env::default());
+    rt.poll = Some(|n: &mut u32, _, tx: &mut Tx| {
+        if *n < 5 {
+            *n += 1;
+            tx.wake_after(Duration::ZERO);
+        }
+        false
+    });
+    assert!(!rt.frame(0.0), "Runtime::frame reports animating, not pending poll wakes");
+    assert_eq!(rt.state, 1);
+    assert_eq!(rt.next_wake(), Some(Duration::ZERO));
+    let bg0 = rt.core().tree.build_gen;
+    let skips0 = rt.core().idle_skip_counts().0;
+    let gpu_bytes0 = instance_bytes(&rt.core().instances);
+    assert!(!gpu_bytes0.is_empty());
+    assert!(!rt.core().paint.keep.or_init().off_once);
+
+    for step in 1..=4 {
+        let more = rt.step_headless(DT);
+        assert!(more, "step {step} with pending wake_after(ZERO) must return true");
+        assert_eq!(rt.next_wake(), Some(Duration::ZERO));
+        assert_eq!(rt.core().tree.build_gen, bg0, "quiet wake_after(ZERO) must skip build()");
+        assert_eq!(rt.core().idle_skip_counts().0, skips0 + step as u64);
+        assert!(
+            !rt.core().paint.keep.or_init().off_once,
+            "quiet wake_after(ZERO) must keep PaintKeep valid"
+        );
+        assert_eq!(instance_bytes(&rt.core().instances), gpu_bytes0);
+    }
+    assert_eq!(rt.state, 5);
+    assert!(!rt.step_headless(DT), "step_headless must return false once poll stops asking");
+    assert_eq!(rt.next_wake(), None);
+    assert!(!rt.step_headless(DT));
+    assert_eq!(rt.core().tree.build_gen, bg0);
+    assert!(!rt.core().paint.keep.or_init().off_once);
+
+    // Mutating poll (returns true) arming wake_after(ZERO) for 4 turns then stopping.
+    let mut dirty_rt = Runtime::new(0u32, view, (100.0, 100.0), Env::default());
+    dirty_rt.poll = Some(|n: &mut u32, _, tx: &mut Tx| {
+        if *n < 4 {
+            *n += 1;
+            tx.wake_after(Duration::ZERO);
+            true
+        } else {
+            false
+        }
+    });
+    assert!(!dirty_rt.frame(0.0));
+    assert_eq!(dirty_rt.next_wake(), Some(Duration::ZERO));
+    let mut prev_bg = dirty_rt.core().tree.build_gen;
+    for step in 1..=3 {
+        assert!(
+            dirty_rt.step_headless(DT),
+            "mutating step {step} with wake_after(ZERO) must return true"
+        );
+        assert_eq!(dirty_rt.next_wake(), Some(Duration::ZERO));
+        assert!(dirty_rt.core().tree.build_gen > prev_bg);
+        prev_bg = dirty_rt.core().tree.build_gen;
+    }
+    assert_eq!(dirty_rt.state, 4);
+    assert!(!dirty_rt.step_headless(DT), "mutating poll must settle once it stops asking");
+    assert_eq!(dirty_rt.next_wake(), None);
+}
+
+#[test]
+fn step_headless_reports_due_immediate_wakes_and_ignores_future_wakes() {
+    #[derive(Clone, Copy)]
+    enum Kind {
+        WakeAtNow,
+        WakeAtPast,
+        WakeAfterKeyZero,
+        WakeAtWallNow,
+        WakeAtWallPast,
+        FutureFiveSecs,
+    }
+    struct State {
+        kind: Kind,
+        armed: bool,
+        wall_base: SystemTime,
+    }
+
+    const KEY: WakeKey = WakeKey::new(7);
+    // Exact binary-and-nanosecond step (1/64 s = 15_625_000 ns) so wall_base + clock matches
+    // wall_now_ns without 1 ns floating-point rounding drift.
+    const EXACT_DT: f64 = 0.015625;
+    let wall_base = UNIX_EPOCH + Duration::from_secs(1_768_435_200);
+    let cases = [
+        (Kind::WakeAtNow, true, "wake_at(clock)"),
+        (Kind::WakeAtPast, true, "wake_at(< clock)"),
+        (Kind::WakeAfterKeyZero, true, "wake_after_key(key, ZERO)"),
+        (Kind::WakeAtWallNow, true, "wake_at_wall_time(wall_now)"),
+        (Kind::WakeAtWallPast, true, "wake_at_wall_time(< wall_now)"),
+        (Kind::FutureFiveSecs, false, "wake_after(5s)"),
+    ];
+
+    for (kind, expect_more, label) in cases {
+        let mut rt = Runtime::new(
+            State { kind, armed: false, wall_base },
+            |_, _| el().key("root").size(64.0, 64.0).fill(Color::BLACK),
+            (64.0, 64.0),
+            Env::default(),
+        );
+        rt.set_wall_time(wall_base);
+        assert!(!rt.frame(0.0));
+        assert!(!rt.step_headless(EXACT_DT), "{label}: runtime must rest before arming wake");
+        let bg0 = rt.core().tree.build_gen;
+
+        rt.poll = Some(|s: &mut State, clock: f64, tx: &mut Tx| {
+            if !s.armed {
+                s.armed = true;
+                match s.kind {
+                    Kind::WakeAtNow => tx.wake_at(clock),
+                    Kind::WakeAtPast => tx.wake_at((clock - 0.5).max(0.0)),
+                    Kind::WakeAfterKeyZero => tx.wake_after_key(KEY, Duration::ZERO),
+                    Kind::WakeAtWallNow => {
+                        tx.wake_at_wall_time(s.wall_base + Duration::from_secs_f64(clock));
+                    }
+                    Kind::WakeAtWallPast => {
+                        tx.wake_at_wall_time(s.wall_base - Duration::from_secs(1));
+                    }
+                    Kind::FutureFiveSecs => tx.wake_after(Duration::from_secs(5)),
+                }
+            }
+            false
+        });
+
+        let more = rt.step_headless(EXACT_DT);
+        assert_eq!(more, expect_more, "{label}: unexpected step_headless return");
+        assert_eq!(rt.core().tree.build_gen, bg0, "{label}: quiet poll wake must skip build()");
+        if expect_more {
+            assert_eq!(rt.next_wake(), Some(Duration::ZERO), "{label}: expected zero next_wake");
+            assert!(!rt.step_headless(EXACT_DT), "{label}: must rest after consuming one-shot wake");
+            assert_eq!(rt.next_wake(), None, "{label}: expected None after consuming wake");
+        } else {
+            assert!(
+                rt.next_wake().is_some_and(|d| d > Duration::ZERO),
+                "{label}: future wake must stay scheduled with duration > ZERO"
+            );
+        }
+    }
 }
