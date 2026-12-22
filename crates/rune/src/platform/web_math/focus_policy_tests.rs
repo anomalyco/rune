@@ -131,7 +131,7 @@ fn clicking_text_input_and_focusable_control_activates_under_preserve_host_focus
     assert!(should_activate_web_for_policy(WebActivate::IfFieldFocused, rt.core(), true));
 
     // Blur -> no longer activates.
-    let field_path = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
+    let field_path = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("input")).unwrap().path.clone();
     assert!(rt.core_mut().web_field_blur(&field_path));
     rt.frame(0.0);
     assert!(!rt.core().has_focus());

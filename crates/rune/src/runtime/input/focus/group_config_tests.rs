@@ -897,7 +897,7 @@ fn focus_group_memory_and_active_control_tab_entry_without_changing_aria() {
     tab(&mut rt, false);
     rt.update(|s, _| s.active = Some("c"));
     rt.frame(1.0 / 60.0);
-    let c_node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("c")).unwrap();
+    let c_node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("c")).unwrap();
     assert!(!c_node.focus.selected);
     tab(&mut rt, true);
     assert_eq!(focused_key(&rt).as_deref(), Some("c"));

@@ -281,7 +281,7 @@ fn raised_overlay_preserves_paint_keep_for_sibling_subtrees() {
     for r in [&mut strict, &mut copy, &mut fresh] {
         r.update(|s, _| s.layer_on_last = true);
     }
-    let panel_c_id = copy.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("panel-c")).unwrap().id;
+    let panel_c_id = copy.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("panel-c")).unwrap().id;
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 1");
     assert!(copy.core().scene.store().is_animating(panel_c_id, rune_motion::prop::OPACITY), "panel-c opacity should animate");
     assert_copy_matches_fresh(&mut strict, &mut copy, &mut fresh, dt, "raise layer on last frame 2");

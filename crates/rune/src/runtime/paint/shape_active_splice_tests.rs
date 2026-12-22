@@ -582,7 +582,7 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
         hrt.core_mut().track_marks = true;
         hrt.frame(0.0);
         let cache_sig0 = matches!(hazard, Hazard::Cached).then(|| {
-            let cid = hrt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
+            let cid = hrt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("cache")).unwrap().id;
             let sig = hrt.core().paint.node_caches.or_init()[&cid].signature;
             hrt.core_mut().text.atlas.resident_caches.insert(cid.0, sig);
             (cid, sig)

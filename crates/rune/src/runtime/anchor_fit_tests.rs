@@ -382,7 +382,7 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
         let mut rt = Runtime::new(SanS { margin: neg }, san_view, (300.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert_eq!(rt.presented("m").unwrap().0, [0.0, 2.0, 300.0, 40.0], "margin={neg}");
-        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
+        let node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("m")).unwrap();
         let stored = node.above.as_ref().unwrap().margin;
         assert_eq!(stored.to_bits(), 0.0f32.to_bits(), "margin={neg} normalizes to +0.0");
     }
@@ -392,7 +392,7 @@ fn anchored_margin_sanitizes_negative_non_finite_and_extreme_values() {
         let mut rt = Runtime::new(SanS { margin: bad }, san_view, (300.0, 200.0), Env::new(true, 1.0));
         rt.frame(0.0);
         assert_eq!(rt.presented("m").unwrap().0, [8.0, 8.0, 284.0, 40.0], "margin={bad}");
-        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("m")).unwrap();
+        let node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("m")).unwrap();
         assert_eq!(node.above.as_ref().unwrap().margin, 8.0, "margin={bad} stored as 8.0");
     }
 

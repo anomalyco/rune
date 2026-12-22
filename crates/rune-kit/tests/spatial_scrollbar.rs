@@ -33,7 +33,7 @@ fn render_cpu<S: 'static>(rt: &Runtime<S>, w: u32, h: u32) -> Vec<u8> {
 }
 
 fn spill_all_spatial<S: 'static>(rt: &mut Runtime<S>) {
-    let ids: Vec<_> = rt.core().tree.nodes.iter().map(|n| n.id).collect();
+    let ids: Vec<_> = rt.core().tree.iter_nodes().map(|n| n.id).collect();
     for id in ids {
         rt.core_mut().paint.spatial.record_spilled(id);
     }
@@ -58,7 +58,7 @@ fn find_thumb_rect<S: 'static>(rt: &Runtime<S>) -> [f32; 4] {
 }
 
 fn scroll_offset_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("vp").id;
+    let id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("vp").id;
     rt.core().scroll.scrolls.get(&id).expect("scroll state").offset
 }
 
@@ -200,7 +200,7 @@ fn scroll_view_hold_plateau_and_expiry() {
     for _ in 0..100 {
         rt.frame(1.0 / 60.0);
     }
-    let track_id = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroll-bar")).unwrap().id;
+    let track_id = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("scroll-bar")).unwrap().id;
     assert!(rt.core().tree.build_gen > gen0);
     assert!(rt.core().scene.presented(track_id).unwrap().opacity <= 0.001);
 }

@@ -18,7 +18,7 @@ fn rig() -> Runtime<S> {
 }
 
 fn offset(rt: &Runtime<S>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -91,7 +91,7 @@ fn a_second_finger_is_ignored_and_a_cancelled_touch_clicks_nothing() {
 #[test]
 fn a_finger_past_the_slop_picks_one_mode_with_only_its_own_data() {
     let mut rt = rig();
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.touch(1, TouchPhase::Started, 100.0, 200.0, 0.0);
     assert_eq!(rt.pointer.touch.single().map(|f| f.mode), Some(Mode::Pending { scroll: Some(list), edge: [None; 4], tap_focus: true }), "pending, it holds the viewport under it");
     rt.touch(1, TouchPhase::Moved, 100.0, 150.0, 0.01);
@@ -403,7 +403,7 @@ fn confirming_timer_drains_queued_release_or_move_after_700ms_stall_before_firin
     rt.touch(2, TouchPhase::Ended, 100.0, 140.0, 1.06);
     rt.frame(0.0);
     assert_eq!(rt.state.secondary, 0, "stalled swipe must not trigger secondary press");
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert!(rt.scroll.scrolls[&list].offset >= 50.0, "stalled swipe must scroll the list");
     assert_eq!(rt.wake_deadline(), None);
 }

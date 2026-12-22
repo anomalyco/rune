@@ -39,7 +39,7 @@ fn swipe(rt: &mut Runtime<S>, from: (f32, f32), to: (f32, f32)) {
 }
 
 fn strip_offset(rt: &Runtime<S>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
     rt.scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 
@@ -126,7 +126,7 @@ fn zone_rig() -> Runtime<Z> {
 }
 
 fn list_offset(rt: &Runtime<Z>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.scroll.scrolls.get(&id).map_or(0.0, |s| s.offset)
 }
 
@@ -496,7 +496,7 @@ fn multi_edge_corner_disambiguation_rtl_live_only_and_vertical_list_fallthrough(
     }
     let mut rt = Runtime::new(M::default(), v, (300.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // 1. Top-left corner (5, 5): swiping right claims Left, swiping down claims Top.
     let do_swipe = |rt: &mut Runtime<M>, from: (f32, f32), to: (f32, f32)| {
@@ -635,4 +635,3 @@ fn disabled_edge_drag_skips_to_enabled_outer_and_cancels_mid_gesture() {
         assert_eq!(rt.state.inner.len(), count_after_cancel, "cancelled edge drag must ignore trailing moves/up");
     }
 }
-

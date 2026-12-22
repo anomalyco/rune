@@ -227,7 +227,7 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
     );
 
     let cached_before = rt.core().text.cached_layout_count();
-    let held_before = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
+    let held_before = rt.core().tree.iter_nodes().filter(|n| n.text_layout().is_some()).count();
     assert!(held_before >= 8, "initial frame materializes visible + overscan rows: {held_before}");
 
     rt.rest();
@@ -237,7 +237,7 @@ fn idle_rest_defers_eager_scroll_overscan_text_layouts_and_rematerializes_on_scr
             && rt.core().tree.node(t6_idx).text_layout().is_none(),
         "idle rest must defer offscreen overscan row 6 and drop its TextLayout",
     );
-    let held_after = rt.core().tree.nodes.iter().filter(|n| n.text_layout().is_some()).count();
+    let held_after = rt.core().tree.iter_nodes().filter(|n| n.text_layout().is_some()).count();
     assert!(
         held_after < held_before,
         "idle rest must drop unseen overscan TextLayouts (before={held_before}, after={held_after})",

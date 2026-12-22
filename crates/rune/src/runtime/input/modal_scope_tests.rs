@@ -547,7 +547,7 @@ fn scoped_modal_wheel_isolates_host_and_keeps_outside_scrolling() {
     }
 
     let scroll_y = |rt: &Runtime<S>, key: &str| -> f64 {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
         rt.scroll.scrolls[&id].offset
     };
 

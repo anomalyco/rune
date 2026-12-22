@@ -10,7 +10,7 @@ thread_local! {
 }
 
 fn node_by_key<'a, S: 'static>(rt: &'a Runtime<S>, key: &str) -> Option<&'a crate::runtime::Node> {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
 }
 
 fn target_by_key<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<[f32; 4]> {

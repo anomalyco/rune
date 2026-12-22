@@ -129,7 +129,7 @@ fn inline_instant_motion_skips_node_cold_and_unblocks_plain_reuse() {
     rt.frame(0.0);
     let mut t = 0.0;
     fn item_of(rt: &crate::Runtime<S>) -> &Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("item")).unwrap()
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("item")).unwrap()
     }
     let mut step = |rt: &mut crate::Runtime<S>, next_mode: u8| -> (u64, u32) {
         plain_reuse::reset_plain_slot_reuse_hits();
@@ -202,7 +202,7 @@ fn memo_reuse_distinguishes_instant_and_negative_zero_delay() {
             col().key("root").size(200.0, 100.0).child(card)
         }
         fn card_of(rt: &crate::Runtime<S>) -> &Node {
-            rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap()
+            rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap()
         }
         let check = |rt: &crate::Runtime<S>, expect_inline: bool, label: &str| {
             let n = card_of(rt);

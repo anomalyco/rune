@@ -10,7 +10,7 @@ use super::*;
 use crate::{Cx, El, ElementInfo, Env, GridSection, GridSectionItem, Runtime, ScrollSpec, col, el, row, text};
 
 fn scroll_y_of<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).expect("scroll node");
     let st = rt.core().semantic_view().scroll_state(n.id).expect("scroll state");
     (st.offset, st.max)
 }

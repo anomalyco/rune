@@ -388,8 +388,7 @@ fn revealed_secure_text_inputs_never_leak_to_measurer_or_snapshot() {
         let node = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap();
         assert!(
@@ -609,8 +608,7 @@ fn inherited_secure_container_children_bypass_shared_text_cache() {
         let node = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .unwrap();
         assert!(
@@ -704,7 +702,7 @@ fn revealed_secure_snapshot_uses_constant_mask_and_geometry_with_zero_length_lea
     // Non-vacuous check: the real revealed plaintext Parley layouts truly have very different
     // advances and caret x positions across 3-char, 6-char wide, and 19-char secrets.
     let raw_caret_x = |rt: &Runtime<SingleState>, byte: usize| -> f32 {
-        let node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("pw")).unwrap();
+        let node = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("pw")).unwrap();
         node.text_layout().unwrap().view().caret(byte, crate::text::Affinity::Downstream, 1.5).x0
     };
     assert!(raw_caret_x(&rt_wide, 3) - raw_caret_x(&rt_short, 1) > 10.0);

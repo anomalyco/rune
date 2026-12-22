@@ -186,7 +186,7 @@ fn deltas_queued_before_a_new_gesture_began_finish_with_the_gesture_s_owner() {
     rt.wheel_began();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.heard, [10.0, 190.0], "both deltas in the handler's own points");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 0.0, "the whole gesture stays with the handler");
 }
 
@@ -202,7 +202,7 @@ fn a_queued_delta_picks_its_handler_before_a_newer_gesture_s_scroll() {
     rt.wheel_event(crate::WheelEvent::new(0.0, -10.0).at(290.0, 50.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.heard, [10.0], "the queued delta reaches the handler it was offered to");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 10.0, "only the newer gesture's own delta scrolled");
 }
 
@@ -224,7 +224,7 @@ fn a_queued_delta_keeps_its_owner_when_the_next_gesture_scrolls_first() {
     rt.wheel_event(crate::WheelEvent::new(0.0, -10.0).at(290.0, 50.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.heard, [10.0, 190.0], "the queued delta still reaches the gesture's owner");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 10.0, "only the newer gesture's own delta scrolled");
 }
 
@@ -260,7 +260,7 @@ fn a_drained_gesture_gives_its_owner_up_to_the_next_queued_one() {
     rt.wheel_began();
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.heard, ["a", "b", "b"], "the queued delta still reaches b");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 0.0, "every delta reached a handler");
 }
 
@@ -293,7 +293,7 @@ fn three_gestures_queued_before_one_frame_each_reach_their_own_handler() {
     rt.wheel_event(crate::WheelEvent::new(0.0, -10.0).at(30.0, 50.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.heard, ["a", "b", "a"], "each delta goes to the handler its own gesture found");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 0.0, "every delta reached a handler");
 }
 
@@ -311,7 +311,7 @@ fn a_third_gesture_scrolling_before_the_frame_keeps_both_queued_owners() {
     rt.wheel_event(crate::WheelEvent::new(0.0, -10.0).at(290.0, 50.0));
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.heard, ["a", "b"], "the first two gestures' deltas still reach their handlers");
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     assert_eq!(rt.scroll.scrolls[&id].offset, 10.0, "only the third gesture's own delta scrolled");
 }
 
@@ -331,7 +331,7 @@ fn wheel_routing_ancestor_on_wheel_hears_deltas_past_scroll_view_and_on_modifier
     }
     let mut rt = Runtime::new(S::default(), view, (400.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let vp = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
+    let vp = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vp")).unwrap().id;
     let ctrl_shift = Mods { ctrl: true, cmd: true, shift: true, ..Mods::default() };
 
     // Plain wheel bubbles to ancestor (returns false) and scrolls the viewport.
@@ -369,7 +369,7 @@ fn wheel_routing_declined_delta_from_owning_handler_bubbles_and_scrolls() {
     }
     let mut rt = Runtime::new(S { inner_takes: true, outer_takes: true, log: Vec::new() }, view, (300.0, 200.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // Tick 1: inner claims the gesture.
     rt.wheel_event(crate::WheelEvent::new(0.0, -20.0).at(50.0, 50.0));
@@ -408,7 +408,7 @@ fn wheel_routing_phased_vertical_gesture_latches_across_columns_and_momentum() {
     }
     let mut rt = Runtime::new((), strip, (800.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = |k: &str| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
+    let id = |k: &str| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
     let (c0, c1, strip_id) = (id("c0"), id("c1"), id("strip"));
 
     let phases = [crate::GesturePhase::Began, crate::GesturePhase::Moved, crate::GesturePhase::Moved, crate::GesturePhase::Ended];

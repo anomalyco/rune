@@ -737,7 +737,7 @@ fn active_long_press_drag_preserves_capture_hover_within_cursor_and_stamp() {
     }
 
     let bg_hover_target = |rt: &Runtime<S>| -> f32 {
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("bg")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("bg")).unwrap().id;
         rt.scene.store().target(id, P_HOVER).unwrap_or(0.0)
     };
 

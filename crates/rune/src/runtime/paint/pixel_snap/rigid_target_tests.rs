@@ -211,8 +211,8 @@ fn give_way_final_step_clears_just_finished_give_for_subsequent_stationary_ancho
     });
     rt.frame(1.0 / 60.0);
 
-    let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
-    let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
+    let fold_id = rt.tree.iter_nodes().find(|n| n.named("fold")).unwrap().id;
+    let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
     assert!(rt.core().motion.grows.get(&fold_id).is_some_and(|g| g.give.is_some()), "fold must start with give_way");
 
     // Simulate the final give_way step clearing `g.give` right before `lower_hold(..., finished = true)`.
@@ -529,7 +529,7 @@ fn bottom_clamped_shutting_fold_hold_skips_anchor_shift_and_target_locks_settle(
             tx.animated();
         });
 
-        let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
+        let fold_id = rt.tree.iter_nodes().find(|n| n.named("fold")).unwrap().id;
         let mut saw_clamped_move = false;
         let mut saw_target_lock = false;
         let mut settled = false;
@@ -661,8 +661,8 @@ fn bottom_clamped_fold_lifted_interior_and_following_glyphs_stay_bit_exact() {
                 rt.frame(dt);
             }
 
-            let scroll_id = rt.tree.nodes.iter().find(|n| n.named("scroll")).unwrap().id;
-            let fold_id = rt.tree.nodes.iter().find(|n| n.named("fold")).unwrap().id;
+            let scroll_id = rt.tree.iter_nodes().find(|n| n.named("scroll")).unwrap().id;
+            let fold_id = rt.tree.iter_nodes().find(|n| n.named("fold")).unwrap().id;
 
             rt.update(|s, tx| {
                 s.open = false;

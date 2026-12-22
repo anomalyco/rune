@@ -128,7 +128,7 @@ fn simulate_gpu_upload(core: &mut RuntimeCore) {
 }
 
 fn shaped_paragraph_count(rt: &Runtime<NoteState>) -> usize {
-    let node = rt.core().tree.nodes.iter().find(|n| n.named("note")).expect("note input mounted");
+    let node = rt.core().tree.iter_nodes().find(|n| n.named("note")).expect("note input mounted");
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {
         panic!("expected ParagraphLayout on multiline note");
     };

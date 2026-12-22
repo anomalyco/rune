@@ -505,7 +505,7 @@ fn web_key_printable_cancels_active_autoscroll_while_text_field_focused() {
     let mut rt = Runtime::new(Form { text: crate::TextEdit::new("hello") }, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.core_mut().set_autoscroll_enabled(true);
     rt.frame(0.0);
-    let path = rt.tree.nodes.iter().find(|n| n.named("msg")).unwrap().path.clone();
+    let path = rt.tree.iter_nodes().find(|n| n.named("msg")).unwrap().path.clone();
     rt.set_focus(Some(path.to_string()), true);
     rt.frame(0.0);
 
@@ -559,7 +559,7 @@ fn autoscroll_guards_non_finite_coords_dt_speed_and_bounds() {
     let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.core_mut().set_autoscroll_enabled(true);
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.named("vp")).expect("vp").id;
+    let id = rt.tree.iter_nodes().find(|n| n.named("vp")).expect("vp").id;
 
     assert!(!rt.core_mut().autoscroll_down(f32::NAN, 50.0));
     assert!(!rt.core_mut().autoscroll_down(50.0, f32::INFINITY));

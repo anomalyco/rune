@@ -6,7 +6,7 @@ use crate::{Env, ScrollSpec, col, el};
 
 /// The offset of the element at `path`.
 fn offset(rt: &Runtime<()>, path: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.path == path).unwrap_or_else(|| panic!("{path}")).id;
+    let id = rt.tree.iter_nodes().find(|n| n.path == path).unwrap_or_else(|| panic!("{path}")).id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -156,7 +156,7 @@ fn a_sideways_wheel_over_a_bar_scrolls_the_viewport_it_follows() {
     across.wheel_xy(293.0, 100.0, -40.0, 0.0);
     across.frame(0.0);
     {
-        let id = across.tree.nodes.iter().find(|n| n.path == "root/area/list").unwrap().id;
+        let id = across.tree.iter_nodes().find(|n| n.path == "root/area/list").unwrap().id;
         assert_eq!(across.scroll.scrolls[&id].x.offset, 40.0, "the sideways wheel over the pane's bar scrolled it across");
         assert_eq!(across.scroll.scrolls[&id].offset, 0.0, "and left it where it was down");
     }
@@ -167,7 +167,7 @@ fn a_sideways_wheel_over_a_bar_scrolls_the_viewport_it_follows() {
     along.wheel_xy(150.0, 106.0, -40.0, 0.0);
     along.frame(0.0);
     {
-        let id = along.tree.nodes.iter().find(|n| n.path == "root/area/table").unwrap().id;
+        let id = along.tree.iter_nodes().find(|n| n.path == "root/area/table").unwrap().id;
         assert_eq!(along.scroll.scrolls[&id].x.offset, 40.0, "the sideways wheel over the table's own bar scrolled the table");
     }
 }

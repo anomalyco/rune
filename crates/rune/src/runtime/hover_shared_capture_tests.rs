@@ -6,7 +6,7 @@ fn style() -> TextStyle {
 }
 
 fn id_of<S>(rt: &Runtime<S>, key: &str) -> NodeId {
-    rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id
+    rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id
 }
 
 fn hover_target<S>(rt: &Runtime<S>, key: &str) -> f32 {

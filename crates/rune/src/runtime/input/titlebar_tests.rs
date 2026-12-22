@@ -197,7 +197,7 @@ fn headless_chrome_clears_traffic_lights_for_borderless_windows() {
             assert_eq!(rt.chrome_insets(), ChromeInsets::default());
             assert_eq!(rt.state.inset.get(), 0.0);
             assert_eq!(rt.state.insets.get(), ChromeInsets::default());
-            assert!(rt.tree.nodes.iter().all(|n| n.key.as_deref() != Some(crate::titlebar::BUTTONS_KEY)));
+            assert!(rt.tree.iter_nodes().all(|n| n.key.as_deref() != Some(crate::titlebar::BUTTONS_KEY)));
         }
     }
 }
@@ -291,7 +291,7 @@ fn headless_chrome_controls_false_hides_system_controls_and_zeroes_edge_insets()
         assert_eq!(rt.state.inset.get(), 0.0);
         assert_eq!(rt.chrome_insets(), ChromeInsets::new(0.0, 0.0, expected_height), "rtl={rtl}");
         assert_eq!(rt.state.insets.get(), ChromeInsets::new(0.0, 0.0, expected_height), "rtl={rtl}");
-        assert!(rt.tree.nodes.iter().all(|n| n.key.as_deref() != Some(crate::titlebar::BUTTONS_KEY)), "controls(false) must draw no caption buttons");
+        assert!(rt.tree.iter_nodes().all(|n| n.key.as_deref() != Some(crate::titlebar::BUTTONS_KEY)), "controls(false) must draw no caption buttons");
         if cfg!(target_os = "windows") {
             assert!(rt.tree.find_slot(|n| n.key.as_deref() == Some(crate::titlebar::FRAME_KEY)).is_some(), "Windows keeps rune-frame so view paths stay stable");
         }
@@ -770,8 +770,7 @@ fn own_frame_caption_buttons_follow_resolved_color_scheme_and_override() {
     let min_parent = button_idx(&rt, "rune-caption-minimize");
     let min_hover_wash = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.parent() == Some(min_parent) && n.key.as_deref() == Some("hover-wash"))
         .expect("missing hover-wash child under rune-caption-minimize");
     assert_eq!(min_hover_wash.vis.fill, Color::BLACK.alpha(0x1A as f32 / 255.0));

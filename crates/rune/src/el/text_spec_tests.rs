@@ -351,7 +351,7 @@ fn plain_text_input_borrows_edit_text_without_second_copy() {
     );
     rt.frame(0.0);
     fn field_node(rt: &Runtime<App>) -> &crate::runtime::Node {
-        rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("f")).unwrap()
+        rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("f")).unwrap()
     }
     let n0 = field_node(&rt);
     assert!(n0.text_spec().unwrap().is_input_plain_content());
@@ -434,7 +434,7 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let node = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
+        let node = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("rich-field")).unwrap();
         assert!(node.text_spec().unwrap().is_input_plain_content());
         let elems = rt.elements();
         let link_el = elems.iter().find(|e| e.role == "link").expect("link element reported");
@@ -551,7 +551,7 @@ fn plain_text_input_handles_drag_preview_links_highlights_listitem_html_and_text
         rt.frame(1.0 / 60.0);
         rt.update(|s, _| s.editing = true);
         rt.frame(2.0 / 60.0);
-        let cell = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("cell")).unwrap();
+        let cell = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("cell")).unwrap();
         assert!(cell.text_spec().unwrap().is_input_plain_content());
     }
 }
@@ -649,8 +649,7 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
     fn ed_layout(rt: &Runtime<App>) -> Rc<ParagraphLayout> {
         let node = rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("ed"))
             .expect("ed node");
         let Some(TextLayout::Paragraphs(pl)) = node.text_layout() else {
@@ -793,8 +792,7 @@ fn settled_multiline_text_input_ime_lifecycle_retains_shaped_paragraphs_and_secu
     for k in ["inh-direct", "inh-pre"] {
         let node = inh_rt
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(k))
             .expect("inherited secure descendant node");
         let ts = node.text_spec().expect("descendant text spec");

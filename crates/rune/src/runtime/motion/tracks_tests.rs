@@ -358,7 +358,7 @@ fn settled_growth_stack_skips_cold_step_and_rearms_on_mutations() {
     }
 
     let node_id = |rt: &crate::Runtime<State>, key: &str| {
-        rt.tree.nodes.iter().find(|n| n.named(key)).expect(key).id
+        rt.tree.iter_nodes().find(|n| n.named(key)).expect(key).id
     };
     let settle = |rt: &mut crate::Runtime<State>| {
         for _ in 0..360 {
@@ -468,7 +468,7 @@ fn growth_settled_prefix_advances_clamps_and_matches_full_scan() {
     };
     let mut rt = make();
     let mut full = make();
-    let node_id = |r: &Runtime<State>, key: &str| r.tree.nodes.iter().find(|n| n.named(key)).expect(key).id;
+    let node_id = |r: &Runtime<State>, key: &str| r.tree.iter_nodes().find(|n| n.named(key)).expect(key).id;
     let node_ix = |r: &Runtime<State>, key: &str| r.tree.find_slot(|n| n.named(key)).expect(key);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let assert_eq_growth = |a: &Runtime<State>, b: &Runtime<State>, stack_id, label: &str| {
@@ -594,7 +594,7 @@ fn growth_place_prefix_invalidates_on_land_frame_instant_set_frame_and_live_rect
         el().size(320.0, 480.0).child(stack)
     }
 
-    let node_id = |r: &Runtime<State>, key: &str| r.tree.nodes.iter().find(|n| n.named(key)).expect(key).id;
+    let node_id = |r: &Runtime<State>, key: &str| r.tree.iter_nodes().find(|n| n.named(key)).expect(key).id;
     let node_ix = |r: &Runtime<State>, key: &str| r.tree.find_slot(|n| n.named(key)).expect(key);
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     let step_pair = |a: &mut Runtime<State>, b: &mut Runtime<State>, dt: f64| {
@@ -748,7 +748,7 @@ fn growth_settled_prefix_h_cache_matches_full_sum_and_invalidates() {
     );
     rt.set_system_reduced_motion(false);
     rt.frame(0.0);
-    let stack_id = rt.tree.nodes.iter().find(|n| n.named("stack")).unwrap().id;
+    let stack_id = rt.tree.iter_nodes().find(|n| n.named("stack")).unwrap().id;
 
     let assert_h_parity = |r: &Runtime<State>, label: &str| {
         let st = &r.motion.stacks[&stack_id];

@@ -171,7 +171,7 @@ fn pen_drag_in_scroll_view_does_not_pan_while_finger_touch_pans() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let list_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // Stylus drag via unified platform dispatcher does NOT pan scroll view or enable touch_controls.
     let pen_m = PointerMetrics::new().with_pressure(0.6).with_tilt(10.0, 5.0);

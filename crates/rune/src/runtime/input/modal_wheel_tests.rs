@@ -4,7 +4,7 @@ use std::rc::Rc;
 use crate::{Align, Cx, El, Env, GesturePhase, Key, KeyEvent, Mods, Runtime, ScrollSpec, Side, WheelEvent, col, el, row};
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key))
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key}")).id;
     let st = &rt.scroll.scrolls[&id];
     (st.offset, st.x.offset)

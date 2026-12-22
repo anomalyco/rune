@@ -125,7 +125,7 @@ fn board_rig(state: ListBoard) -> Runtime<ListBoard> {
 }
 
 fn scroll_y<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap().id;
     rt.scroll.scrolls[&id].offset
 }
 

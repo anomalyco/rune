@@ -38,7 +38,7 @@ fn an_unchanged_version_reuses_the_subtree_and_a_new_version_or_theme_builds() {
     let mut rt = Runtime::new(S { version: 0, ticks: 0, presses: 0 }, view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     assert_eq!(BUILDS.get(), 1);
-    let id = |rt: &Runtime<S>| rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("button")).unwrap().id;
+    let id = |rt: &Runtime<S>| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("button")).unwrap().id;
     let first = id(&rt);
     for _ in 0..3 {
         rt.state.ticks += 1;

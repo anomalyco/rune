@@ -55,7 +55,7 @@ fn growth_run_keeps_feather_mask_on_zero_dt_mount_and_across_row_seams() {
         run.step();
     }
 
-    let stack_id = run.rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    let stack_id = run.rt.tree.iter_nodes().find(|n| n.named("rows")).unwrap().id;
     assert!(
         !run.rt.motion.stacks[&stack_id].runs.is_empty(),
         "consecutive fold_glide rows must link into a GrowthRun"
@@ -63,7 +63,7 @@ fn growth_run_keeps_feather_mask_on_zero_dt_mount_and_across_row_seams() {
 
     let ids: [NodeId; 3] = std::array::from_fn(|k| {
         let name = format!("hunk-{k}");
-        run.rt.tree.nodes.iter().find(|n| n.named(&name)).unwrap().id
+        run.rt.tree.iter_nodes().find(|n| n.named(&name)).unwrap().id
     });
 
     let mut prev_h = [0.0_f32; 3];
@@ -155,8 +155,8 @@ fn successor_fold_row_waits_for_superseded_streaming_row_before_opening() {
         tx.grow_visible_tail("rows");
     });
     rt.frame(0.0);
-    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
-    let tool_id = rt.tree.nodes.iter().find(|n| n.named("tool")).unwrap().id;
+    let comm_id = rt.tree.iter_nodes().find(|n| n.named("commentary")).unwrap().id;
+    let tool_id = rt.tree.iter_nodes().find(|n| n.named("tool")).unwrap().id;
     assert!(rt.motion.grows[&comm_id].h < 36.0, "commentary must still be mid-climb");
     assert!(
         rt.motion.grows[&comm_id].superseded(),
@@ -215,7 +215,7 @@ fn last_streaming_row_lands_with_superseded_false_and_no_velocity_spike() {
 
     let mut rt = Runtime::new(State { h: 48.0, streaming: true }, view, (360.0, 320.0), Env::new(true, 2.0));
     rt.frame(0.0);
-    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
+    let comm_id = rt.tree.iter_nodes().find(|n| n.named("commentary")).unwrap().id;
 
     let mut prev_v = 0.0_f32;
     for wrap in 1..=6 {
@@ -465,7 +465,7 @@ fn runtime_zero_hz_pause_decays_streaming_grow_track_identically_to_stepped_fram
 
     let pump_stream = |rt: &mut Runtime<StreamBox>| -> rune_motion::NodeId {
         rt.frame(0.0);
-        let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+        let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
         for step_idx in 0..72 {
             if step_idx % 6 == 0 {
                 rt.update(|s, _| s.h += 18.0);
@@ -597,9 +597,9 @@ fn tail_shrink_holds_below_row_held_behind_superseded_streaming_row() {
         tx.grow_visible_tail("rows");
     });
     rt.frame(0.0);
-    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
-    let tool_id = rt.tree.nodes.iter().find(|n| n.named("tool")).unwrap().id;
-    let tail_id = rt.tree.nodes.iter().find(|n| n.named("tail")).unwrap().id;
+    let comm_id = rt.tree.iter_nodes().find(|n| n.named("commentary")).unwrap().id;
+    let tool_id = rt.tree.iter_nodes().find(|n| n.named("tool")).unwrap().id;
+    let tail_id = rt.tree.iter_nodes().find(|n| n.named("tail")).unwrap().id;
     assert!(rt.motion.grows[&comm_id].h < 36.0, "commentary must still be mid-climb");
     assert_eq!(rt.motion.grows[&tail_id].h, 45.0, "tail starts at 45 pt before shrink");
     assert_eq!(rt.motion.grows[&tail_id].target, 39.0, "tail retargeted to 39 pt");
@@ -722,10 +722,10 @@ fn deferred_tail_shrink_holds_below_row_held_behind_superseded_streaming_row() {
     });
     rt.frame(0.0);
 
-    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
-    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
-    let tool_id = rt.tree.nodes.iter().find(|n| n.named("tool")).unwrap().id;
-    let tail_id = rt.tree.nodes.iter().find(|n| n.named("tail")).unwrap().id;
+    let rows_id = rt.tree.iter_nodes().find(|n| n.named("rows")).unwrap().id;
+    let comm_id = rt.tree.iter_nodes().find(|n| n.named("commentary")).unwrap().id;
+    let tool_id = rt.tree.iter_nodes().find(|n| n.named("tool")).unwrap().id;
+    let tail_id = rt.tree.iter_nodes().find(|n| n.named("tail")).unwrap().id;
     assert_eq!(
         rt.motion.stacks[&rows_id].pending_heights.get(&tail_id).copied(),
         Some(39.0),
@@ -829,15 +829,15 @@ fn tail_shrink_holds_below_grouped_fold_held_behind_superseded_streaming_row() {
     });
     rt.frame(0.0);
 
-    let rows_id = rt.tree.nodes.iter().find(|n| n.named("rows")).unwrap().id;
+    let rows_id = rt.tree.iter_nodes().find(|n| n.named("rows")).unwrap().id;
     assert!(
         !rt.motion.stacks[&rows_id].runs.is_empty(),
         "consecutive fold_glide rows must link into a GrowthRun",
     );
-    let comm_id = rt.tree.nodes.iter().find(|n| n.named("commentary")).unwrap().id;
-    let hunk0_id = rt.tree.nodes.iter().find(|n| n.named("hunk-0")).unwrap().id;
-    let hunk1_id = rt.tree.nodes.iter().find(|n| n.named("hunk-1")).unwrap().id;
-    let tail_id = rt.tree.nodes.iter().find(|n| n.named("tail")).unwrap().id;
+    let comm_id = rt.tree.iter_nodes().find(|n| n.named("commentary")).unwrap().id;
+    let hunk0_id = rt.tree.iter_nodes().find(|n| n.named("hunk-0")).unwrap().id;
+    let hunk1_id = rt.tree.iter_nodes().find(|n| n.named("hunk-1")).unwrap().id;
+    let tail_id = rt.tree.iter_nodes().find(|n| n.named("tail")).unwrap().id;
     assert!(rt.motion.grows[&comm_id].h < 36.0, "commentary must still be mid-climb");
     assert_eq!(rt.motion.grows[&tail_id].h, 45.0, "tail starts at 45 pt before shrink");
     assert_eq!(rt.motion.grows[&tail_id].target, 39.0, "tail retargeted to 39 pt");

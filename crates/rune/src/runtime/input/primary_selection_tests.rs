@@ -109,7 +109,7 @@ fn middle_click_on_textbox_wrapper_padding_does_not_start_autoscroll() {
 
     let mut rt = Runtime::new(State { edit: TextEdit::new("notes") }, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let scroller_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("scroller")).unwrap().id;
+    let scroller_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("scroller")).unwrap().id;
     let box_r = rect_of(&rt, "box");
     let input_path = path_of(&rt, "input");
 

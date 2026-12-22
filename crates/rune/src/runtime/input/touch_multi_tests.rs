@@ -132,7 +132,7 @@ fn rig(s: CanvasState) -> Runtime<CanvasState> {
 }
 
 fn list_offset(rt: &Runtime<CanvasState>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.scroll.scrolls[&id].offset
 }
 
@@ -365,7 +365,7 @@ fn plain_scroll_area_without_canvas_handlers_ignores_second_finger_and_keeps_pan
     }
     let mut rt = Runtime::new(ListOnly::default(), list_view, (300.0, 300.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.touch(1, TouchPhase::Started, 100.0, 250.0, 0.0);
     for i in 1..=4 {
         rt.touch(1, TouchPhase::Moved, 100.0, 250.0 - 20.0 * i as f32, i as f64 * 0.01);
@@ -767,7 +767,7 @@ fn two_finger_swipe_scrolls_vertical_and_horizontal_lists_without_tap_selection_
     }
     let mut rt_v = Runtime::new(ListState::default(), list_view, (300.0, 300.0), Env::default());
     rt_v.frame(0.0);
-    let list_id = rt_v.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list_id = rt_v.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt_v.touch(1, TouchPhase::Started, 100.0, 220.0, 0.0);
     rt_v.frame(0.0);
     rt_v.touch(2, TouchPhase::Started, 180.0, 220.0, 0.01);
@@ -799,7 +799,7 @@ fn two_finger_swipe_scrolls_vertical_and_horizontal_lists_without_tap_selection_
     }
     let mut rt_h = Runtime::new(ListState::default(), strip_view, (240.0, 120.0), Env::default());
     rt_h.frame(0.0);
-    let strip_id = rt_h.tree.nodes.iter().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
+    let strip_id = rt_h.tree.iter_nodes().find(|n| n.key.as_deref() == Some("strip")).unwrap().id;
     rt_h.touch(1, TouchPhase::Started, 180.0, 60.0, 0.0);
     rt_h.touch(2, TouchPhase::Started, 180.0, 90.0, 0.01);
     assert_eq!(rt_h.pointer.touch.single().map(|f| f.mode), Some(Mode::MultiPending { scroll: None }));

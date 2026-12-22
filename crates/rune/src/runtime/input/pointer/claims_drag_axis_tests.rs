@@ -108,7 +108,7 @@ fn mouse_click_with_slip_still_clicks_and_wobble_then_drag_claims() {
     rt.pointer_down(30.0, 60.0);
     rt.frame(0.0);
     assert_eq!(rt.focused_key().as_deref(), Some("card"));
-    let card_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
+    let card_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("card")).unwrap().id;
     assert_eq!(rt.scene.store().target(card_id, crate::runtime::P_PRESS), Some(1.0));
 
     // Cross-axis wobble within threshold stays undecided.
@@ -617,7 +617,7 @@ fn touch_claims_along_axis_and_pans_perpendicular_scroll_view() {
     }
     let mut rt = Runtime::new(TouchPager::default(), view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let vlist = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
+    let vlist = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("vlist")).unwrap().id;
 
     // 1. Tap within TOUCH_SLOP clicks row and triggers no pager drag.
     rt.touch(1, TouchPhase::Started, 100.0, 60.0, 0.0);
@@ -697,8 +697,8 @@ fn touch_inner_same_axis_scroll_pans_first_while_outer_same_axis_scroll_yields_t
     }
     let mut rt = Runtime::new(SameAxis::default(), view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let inner_h = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("inner-hscroll")).unwrap().id;
-    let outer_h = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("outer-hscroll")).unwrap().id;
+    let inner_h = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("inner-hscroll")).unwrap().id;
+    let outer_h = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("outer-hscroll")).unwrap().id;
 
     // 1. Inner scroll_x inside outer-pager pans horizontally first.
     rt.touch(1, TouchPhase::Started, 150.0, 50.0, 0.0);
@@ -742,7 +742,7 @@ fn touch_vertical_sheet_yields_to_inner_vertical_scroll_but_claims_from_header_b
     }
     let mut rt = Runtime::new(Sheet::default(), view, (200.0, 200.0), Env::default());
     rt.frame(0.0);
-    let list = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let list = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
 
     // Vertical swipe on item inside inner vertical scroll pans the list first.
     rt.touch(1, TouchPhase::Started, 100.0, 150.0, 0.0);

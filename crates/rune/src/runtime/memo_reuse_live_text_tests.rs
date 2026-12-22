@@ -42,7 +42,7 @@ fn memo_holding_live_text_reuses_nodes_copies_static_siblings_and_avoids_double_
     rt.frame(dt);
 
     fn node_by_key<'a>(rt: &'a Runtime<State>, k: &str) -> &'a crate::runtime::types::Node {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     let tag_epochs: Vec<(crate::NodeId, u32)> = (0..N).map(|i| {
         let n = node_by_key(&rt, &format!("tag_{i}"));
@@ -165,7 +165,7 @@ fn memo_holding_wrapped_truncated_clamped_live_text_reuses_and_relayouts_on_widt
     rt.frame(0.0);
 
     fn find<'a>(rt: &'a Runtime<State>, k: &str) -> &'a crate::runtime::types::Node {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
     let lines_of = |rt: &Runtime<State>, k: &str| {
         find(rt, k).text_layout().and_then(crate::text::TextLayout::single).unwrap().len()
@@ -266,7 +266,7 @@ fn memo_live_text_keeps_reserved_width_across_window_resize_and_memo_reuse() {
         prefix: false,
     };
     fn find<'a>(rt: &'a Runtime<State>, k: &str) -> &'a crate::runtime::types::Node {
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(k)).unwrap()
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap()
     }
 
     let mut rt = Runtime::new(
@@ -382,7 +382,7 @@ fn memo_single_line_live_text_resize_keeps_reserved_width_with_zero_reshapes() {
             .child(memo("label", (), || text("x").self_start().live_text(value)))
     }
     let width = |rt: &Runtime<LiveText>| {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("label")).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("label")).unwrap();
         rt.geom().w(n)
     };
     let mut rt = Runtime::new(LiveText::new("x"), view, (600.0, 400.0), Env::new(true, 1.0));

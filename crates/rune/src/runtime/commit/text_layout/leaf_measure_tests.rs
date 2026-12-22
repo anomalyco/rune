@@ -26,8 +26,7 @@ fn min_content_probe_rebreaks_in_place_without_leaking_fit_slack_cache_entry() {
     let cell = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("cell"))
         .expect("cell node");
     let layout = cell
@@ -86,8 +85,7 @@ fn single_line_leaf_measure_reuses_kept_layout_and_stores_fresh_start_layout() {
     let static_ptr = std::rc::Rc::as_ptr(
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("static_lbl"))
             .unwrap()
             .text_layout()
@@ -106,8 +104,7 @@ fn single_line_leaf_measure_reuses_kept_layout_and_stores_fresh_start_layout() {
     let static_ptr_after = std::rc::Rc::as_ptr(
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("static_lbl"))
             .unwrap()
             .text_layout()
@@ -147,8 +144,7 @@ fn remeasured_narrow_memo_truncate_keeps_ellipsis_at_same_width() {
     let elided0 = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("narrow_trunc"))
         .unwrap()
         .elided;
@@ -162,8 +158,7 @@ fn remeasured_narrow_memo_truncate_keeps_ellipsis_at_same_width() {
     assert_eq!(
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("narrow_trunc"))
             .unwrap()
             .elided,
@@ -178,8 +173,7 @@ fn remeasured_narrow_memo_truncate_keeps_ellipsis_at_same_width() {
     let after = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("narrow_trunc"))
         .unwrap();
     assert_eq!(after.elided, elided0, "height-only Relayout must keep ellipsis");
@@ -189,8 +183,7 @@ fn remeasured_narrow_memo_truncate_keeps_ellipsis_at_same_width() {
     let fresh_node = fresh
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("narrow_trunc"))
         .unwrap();
     assert_eq!(after.elided, fresh_node.elided);
@@ -231,8 +224,7 @@ fn font_epoch_bump_on_remeasured_memo_single_line_bumps_paint_epoch() {
         let n = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("memo_head"))
             .unwrap();
         (n.text_layout().unwrap().clone(), n.epoch, n.text_epoch())
@@ -257,8 +249,7 @@ fn font_epoch_bump_on_remeasured_memo_single_line_bumps_paint_epoch() {
     let head1 = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("memo_head"))
         .unwrap();
     assert_eq!(head1.text_epoch(), epoch1);
@@ -355,7 +346,7 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
     rt.frame(0.0);
 
     let (row0_ptr, row1_ptr, lines_760) = {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("editor")).unwrap();
         let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
             panic!("expected ParagraphLayout");
         };
@@ -371,7 +362,7 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
         rt.set_viewport((w, 300.0), 1.0);
         rt.frame((step + 1) as f64 / 60.0);
         assert_eq!(rt.paint_keep_mismatches(), 0);
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("editor")).unwrap();
         let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
             panic!("expected ParagraphLayout");
         };
@@ -393,7 +384,7 @@ fn editor_width_sweep_reversal_and_insert_transfer_owned_paragraphs_in_place() {
     });
     rt.frame(5.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("editor")).unwrap();
+    let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("editor")).unwrap();
     let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
         panic!("expected ParagraphLayout");
     };
@@ -479,7 +470,7 @@ fn editor_inside_grid_and_flex_preserves_intrinsic_probes_and_align_center_upgra
     rt.frame(0.0);
 
     let (center_ptr0, small_id0) = {
-        let cn = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("center_ed")).unwrap();
+        let cn = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("center_ed")).unwrap();
         let crate::text::TextLayout::Paragraphs(cpl) = cn.text_layout().expect("center layout") else {
             panic!("expected ParagraphLayout");
         };
@@ -488,7 +479,7 @@ fn editor_inside_grid_and_flex_preserves_intrinsic_probes_and_align_center_upgra
             cpl.paragraphs[1].layout.get(0).unwrap().metrics().offset > 10.0,
             "Align::Center line must be horizontally centered"
         );
-        let sn = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("small_center")).unwrap();
+        let sn = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("small_center")).unwrap();
         let crate::text::TextLayout::Paragraphs(spl) = sn.text_layout().expect("small center layout") else {
             panic!("expected ParagraphLayout");
         };
@@ -501,13 +492,13 @@ fn editor_inside_grid_and_flex_preserves_intrinsic_probes_and_align_center_upgra
     assert_eq!(rt.paint_keep_mismatches(), 0);
 
     for key in ["grid_ed", "flex_ed", "center_ed", "small_center"] {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
             panic!("{key}: expected ParagraphLayout");
         };
         assert!(pl.paragraphs[0].layout.len() > 1, "{key} must wrap after narrowing to 440pt");
     }
-    let center_node = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("center_ed")).unwrap();
+    let center_node = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("center_ed")).unwrap();
     let crate::text::TextLayout::Paragraphs(center_pl) = center_node.text_layout().unwrap() else {
         panic!("expected ParagraphLayout");
     };
@@ -525,7 +516,7 @@ fn editor_inside_grid_and_flex_preserves_intrinsic_probes_and_align_center_upgra
     rt.set_viewport((640.0, 300.0), 1.0);
     rt.frame(2.0 / 60.0);
     assert_eq!(rt.paint_keep_mismatches(), 0);
-    let sn = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("small_center")).unwrap();
+    let sn = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("small_center")).unwrap();
     let crate::text::TextLayout::Paragraphs(spl) = sn.text_layout().unwrap() else {
         panic!("expected ParagraphLayout");
     };
@@ -565,7 +556,7 @@ fn content_height_and_frame_snapshot_leave_editor_paragraph_layout_immutable() {
     rt.frame(0.0);
 
     let capture = |rt: &Runtime<App>, key: &str| {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
             panic!("{key}: expected ParagraphLayout");
         };
@@ -672,7 +663,7 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
 
     let commits0 = rt.stats.commits;
     let width_of = |rt: &Runtime<App>, key: &str| {
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
         rt.geom().w(n)
     };
     assert_eq!(width_of(&rt, "live_center"), 320.0);
@@ -694,7 +685,7 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
             ("live_end", crate::text::Alignment::End),
             ("live_grid_center", crate::text::Alignment::Center),
         ] {
-            let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key)).unwrap();
+            let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key)).unwrap();
             assert_eq!(rt.geom().w(n), 320.0, "{key}: final width must stay 320pt at side_w={sw}");
             let crate::text::TextLayout::Paragraphs(pl) = n.text_layout().expect("editor layout") else {
                 panic!("{key}: expected ParagraphLayout");
@@ -709,8 +700,7 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
         let c_off = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("live_center"))
             .unwrap()
             .text_layout()
@@ -722,8 +712,7 @@ fn live_size_probe_at_unchanged_final_width_restores_exact_width_and_alignment()
         let e_off = rt
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some("live_end"))
             .unwrap()
             .text_layout()
@@ -810,8 +799,7 @@ fn flex_row_min_content_probe_typing_skips_rebreak_and_preserves_auto_min_size()
         let n = r
             .core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(k))
             .unwrap();
         r.node_size(n)

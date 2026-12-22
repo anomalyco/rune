@@ -288,7 +288,7 @@ fn glides_to_the_exact_bottom_of_a_virtual_list() {
         rt.wheel(100.0, 100.0, 2000.0);
         rt.frame(1.0 / 120.0);
     }
-    assert!(rt.tree.nodes.iter().all(|n| n.key.as_deref() != Some("r599")), "the tail is unmounted while reading the top");
+    assert!(rt.tree.iter_nodes().all(|n| n.key.as_deref() != Some("r599")), "the tail is unmounted while reading the top");
     press(&mut rt, "jump");
     for _ in 0..240 { rt.frame(1.0 / 120.0); }
     assert!(bottom_gap(&rt).abs() < 0.05, "{}", bottom_gap(&rt));
@@ -309,7 +309,7 @@ fn far_from_a_tall_tail(state: Chat) -> Runtime<Chat> {
         rt.frame(1.0 / 120.0);
     }
     for _ in 0..30 { rt.frame(1.0 / 120.0); }
-    assert!(rt.tree.nodes.iter().all(|n| n.key.as_deref() != Some("r599")), "the tail is unmounted");
+    assert!(rt.tree.iter_nodes().all(|n| n.key.as_deref() != Some("r599")), "the tail is unmounted");
     rt
 }
 
@@ -426,7 +426,7 @@ fn tx_scroll_page_pages_a_viewport_and_repins_its_end() {
 fn tx_scroll_page_finds_the_list_of_a_key_inside_a_virtual_row() {
     let mut rt = chat(Chat { rows: 600, virtualized: true, ..Default::default() });
     let (bottom, page) = (max(&rt), page_height(&rt, "scroll"));
-    assert!(rt.tree.nodes.iter().all(|n| n.key.as_deref() != Some("r0")), "the head is unmounted");
+    assert!(rt.tree.iter_nodes().all(|n| n.key.as_deref() != Some("r0")), "the head is unmounted");
     rt.update_if(|_, tx| { tx.scroll_page("r599", -3); false });
     rt.frame(1.0 / 120.0);
     // Rows mounting on the way measure against their estimate, which moves the extent a little.

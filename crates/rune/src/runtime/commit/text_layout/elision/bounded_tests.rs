@@ -125,7 +125,7 @@ fn fixed_tail_middle_elision_terminates_on_whitespace_after_max_lines_newline() 
         let mut rt = Runtime::new(content, view, (400.0, 400.0), Env::new(true, 2.0));
         rt.frame(0.0);
         let stats = clamp_probe_stats();
-        let n = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("t")).unwrap();
+        let n = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t")).unwrap();
         let e = n.elided.expect("fixed-tail middle elision");
         let spec = n.text().unwrap();
         let lines = n.text_layout().and_then(crate::text::TextLayout::single).unwrap().len();

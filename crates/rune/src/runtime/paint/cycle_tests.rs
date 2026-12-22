@@ -706,7 +706,7 @@ fn hover_let_go_by_paint_fades_out_while_spinner_turns() {
     rt.pointer_move(100.0, 30.0);
     rt.frame(DT);
     rt.frame(DT);
-    let row = rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    let row = rt.tree.iter_nodes().find(|n| n.named("row")).unwrap().id;
     assert_eq!(rt.scene.store().target(row, P_HOVER), Some(1.0), "row starts hovered");
 
     // Growing "top" slides "row" out from under the still pointer; the landing paint starts P_HOVER -> 0.
@@ -754,7 +754,7 @@ fn delayed_hover_let_go_by_paint_starts_and_fades_while_spinner_turns() {
     rt.pointer_move(100.0, 30.0);
     rt.frame(DT);
     rt.frame(DT);
-    let row = rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    let row = rt.tree.iter_nodes().find(|n| n.named("row")).unwrap().id;
     assert_eq!(rt.scene.store().target(row, P_HOVER), Some(1.0), "row starts hovered");
 
     rt.update(|open, _| *open = true);
@@ -798,7 +798,7 @@ fn instant_hover_let_go_by_paint_repaints_while_spinner_turns() {
     rt.pointer_move(100.0, 30.0);
     rt.frame(DT);
     rt.frame(DT);
-    let row = rt.tree.nodes.iter().find(|n| n.named("row")).unwrap().id;
+    let row = rt.tree.iter_nodes().find(|n| n.named("row")).unwrap().id;
     assert_eq!(rt.scene.store().target(row, P_HOVER), Some(1.0), "row starts hovered");
     let lit_instances = rt.instances.len();
 
@@ -843,7 +843,7 @@ fn paint_cycle_tick_refuses_while_store_track_running() {
     rt.set_system_reduced_motion(false);
     rt.wall_start = Some(crate::time::now());
     rt.frame(0.0);
-    let target_id = rt.tree.nodes.iter().find(|n| n.named("box")).unwrap().id;
+    let target_id = rt.tree.iter_nodes().find(|n| n.named("box")).unwrap().id;
     // Start a track directly in the store while the runtime otherwise rests on its stepped cycle.
     rt.scene.set(target_id, P_HOVER, 1.0);
     rt.scene.animate(target_id, P_HOVER, 0.0, rune_motion::Curve::tween(0.2, rune_motion::Easing::EASE_OUT));

@@ -265,8 +265,7 @@ fn fast_fallback_wheel_ease_snaps_to_pixels_for_paint_keep_while_slow_tail_glide
     rt_cont.frame(1.0 / 120.0);
     let scroll_id = rt_cont
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named("scroll"))
         .unwrap()
         .id;
@@ -496,7 +495,7 @@ fn fast_fallback_wheel_ease_snaps_only_active_axis_on_scroll_xy() {
     rt.pointer_move(110.0, 110.0);
     rt.frame(1.0 / 120.0);
 
-    let board_id = rt.tree.nodes.iter().find(|n| n.named("board")).unwrap().id;
+    let board_id = rt.tree.iter_nodes().find(|n| n.named("board")).unwrap().id;
     // Start a slow horizontal glide (< 320 px/s peak) while delivering a fast vertical WheelEase notch.
     rt.update(|_, tx| tx.scroll_to("board", 20.0, 0.0));
     rt.frame(1.0 / 120.0);

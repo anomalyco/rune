@@ -24,8 +24,7 @@ fn single_layout_id<S: 'static>(rt: &Runtime<S>, key: &str) -> Option<LayoutId> 
     let core = rt.core();
     let n = core
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
     match n.text_layout()? {
@@ -38,8 +37,7 @@ fn single_rc_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     let core = rt.core();
     let n = core
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
     match n.text_layout().expect("text_layout") {
@@ -52,8 +50,7 @@ fn is_paragraphs_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     let core = rt.core();
     let n = core
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
     matches!(n.text_layout(), Some(TextLayout::Paragraphs(_)))
@@ -63,8 +60,7 @@ fn laid_line_count<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     let core = rt.core();
     let n = core
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key:?}"));
     match n.text_layout().expect("text_layout") {
@@ -132,16 +128,14 @@ fn reflow_text_reaching_target_width_before_frame_settles_restores_canonical_lay
     let id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("lbl"))
         .unwrap()
         .id;
     let para_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("para"))
         .unwrap()
         .id;
@@ -535,8 +529,7 @@ fn inline_children_inside_reflow_motion_text_track_live_line_breaks_and_settle_c
     let line_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("line"))
         .unwrap()
         .id;
@@ -634,8 +627,7 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
             let n = rt
                 .core()
                 .tree
-                .nodes
-                .iter()
+                .iter_nodes()
                 .find(|n| n.key.as_deref() == Some(&format!("lbl-{i}")))
                 .unwrap();
             assert!(n.elided.is_none());
@@ -660,8 +652,7 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
             let n = rt
                 .core()
                 .tree
-                .nodes
-                .iter()
+                .iter_nodes()
                 .find(|n| n.key.as_deref() == Some(&format!("lbl-{i}")))
                 .unwrap();
             assert!(n.elided.is_none());
@@ -679,8 +670,8 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
     fresh_narrow.frame(0.0);
     for i in 0..8 {
         let key = format!("lbl-{i}");
-        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
-        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let a = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
         assert!(a.elided.is_some(), "{key} must be elided at 140pt");
         assert_eq!(a.elided, b.elided, "{key} elision must match fresh layout");
         assert_eq!(
@@ -695,8 +686,8 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
     assert_eq!(rt.paint_keep_mismatches(), 0);
     for i in 0..8 {
         let key = format!("lbl-{i}");
-        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
-        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let a = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
         assert_eq!(a.elided, b.elided, "{key} must keep ellipsis across same-width Relayout");
     }
 
@@ -710,8 +701,8 @@ fn single_line_truncate_resize_reuse_elision_and_alignment_parity() {
     fresh_wide.frame(0.0);
     for i in 0..8 {
         let key = format!("lbl-{i}");
-        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
-        let b = fresh_wide.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let a = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_wide.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
         assert!(a.elided.is_none(), "{key} must un-elide at 960pt");
         assert_eq!(
             a.text_layout().unwrap().view().full_width().to_bits(),
@@ -811,7 +802,7 @@ fn non_memo_rebuild_carries_unchanged_single_line_text_layout_with_exact_epochs(
     let before: Vec<(usize, Option<LayoutId>, u32, u64)> = (0..12)
         .map(|i| {
             let key = format!("cell-{i}");
-            let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+            let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
             (n.text_layout().unwrap().address(), single_layout_id(&rt, &key), n.epoch, n.text_epoch())
         })
         .collect();
@@ -819,8 +810,7 @@ fn non_memo_rebuild_carries_unchanged_single_line_text_layout_with_exact_epochs(
     let dup_keep_epoch0 = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("dup-keep"))
         .unwrap()
         .epoch;
@@ -838,7 +828,7 @@ fn non_memo_rebuild_carries_unchanged_single_line_text_layout_with_exact_epochs(
     assert_eq!(rt.paint_keep_mismatches(), 0);
     for (i, &(addr0, lid0, epoch0, te0)) in before.iter().enumerate() {
         let key = format!("cell-{i}");
-        let n = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let n = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
         assert_eq!(n.text_layout().unwrap().address(), addr0, "{key} must carry exact layout Rc");
         assert_eq!(single_layout_id(&rt, &key), lid0, "{key} must keep exact LayoutId");
         assert_eq!(n.epoch, epoch0, "{key} must keep exact PaintKeep epoch");
@@ -850,7 +840,7 @@ fn non_memo_rebuild_carries_unchanged_single_line_text_layout_with_exact_epochs(
         "carried layout must survive sibling supersede of identical text"
     );
     assert_eq!(
-        rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some("dup-keep")).unwrap().epoch,
+        rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("dup-keep")).unwrap().epoch,
         dup_keep_epoch0
     );
 
@@ -866,8 +856,8 @@ fn non_memo_rebuild_carries_unchanged_single_line_text_layout_with_exact_epochs(
     fresh_narrow.frame(0.0);
     for i in 0..12 {
         let key = format!("cell-{i}");
-        let a = rt.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
-        let b = fresh_narrow.core().tree.nodes.iter().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let a = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
+        let b = fresh_narrow.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some(key.as_str())).unwrap();
         assert!(a.elided.is_some(), "{key} must truncate when rebuilt narrower");
         assert_eq!(a.elided, b.elided);
     }
@@ -993,6 +983,6 @@ fn steady_state_virtual_relayout_reuses_anchor_buffer_and_marks_quiet_rows() {
     assert_eq!(rt.stats.rebuilds, rebuilds_before, "steady resize must stay on Relayout");
     assert_eq!(rt.stats.relayouts, relayouts_before + 3);
     let list_idx = rt.core().tree.find_slot(|n| n.key.as_deref() == Some("list")).unwrap();
-    let mounted_rows: Vec<_> = rt.core().tree.nodes.iter().filter(|n| n.parent() == Some(list_idx)).collect();
+    let mounted_rows: Vec<_> = rt.core().tree.iter_nodes().filter(|n| n.parent() == Some(list_idx)).collect();
     assert!(!mounted_rows.is_empty() && mounted_rows.iter().all(|n| n.virtual_mount()));
 }

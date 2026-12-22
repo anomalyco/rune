@@ -106,7 +106,7 @@ const ALIGNED_Y: f32 = BAND10_Y + 62.0 * LINE_H; // 32208.0 pt (b10-l62 flush at
 const ISSUE_Y: f32 = BAND10_Y + 1500.0; // 32220.0 pt (1500 pt into band 10)
 
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> f64 {
-    let id = rt.tree.nodes.iter()
+    let id = rt.tree.iter_nodes()
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key:?}"))
         .id;

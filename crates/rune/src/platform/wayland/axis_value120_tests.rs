@@ -35,7 +35,7 @@ fn scroll_rt() -> Runtime<()> {
 }
 
 fn scroll_y(rt: &Runtime<()>) -> f64 {
-    let id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
+    let id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("list")).unwrap().id;
     rt.core().semantic_view().scroll_state(id).unwrap().offset
 }
 

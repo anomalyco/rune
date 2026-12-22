@@ -54,7 +54,7 @@ fn mouse_orthogonal_claims_drag_axis_descendant_hands_off_and_preserves_same_axi
 
     let mut rt = Runtime::new(State::default(), view, (200.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let row_id = rt.tree.nodes.iter().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
+    let row_id = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("row")).unwrap().id;
 
     // 1. Vertical mouse drag on horizontal row background hands off cleanly to vertical list.
     rt.pointer_move(100.0, 40.0);
