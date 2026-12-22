@@ -250,6 +250,9 @@ impl Pixels {
     }
 
     #[inline]
+    pub fn rearm_gpu_only_reload(&self) {}
+
+    #[inline]
     pub fn with_animation_control(&self, _control: &AnimationControl) -> Pixels {
         self.clone()
     }
@@ -373,6 +376,10 @@ impl Pixels {
     }
 
     pub fn set_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
+        self.set_gamut(width, height, rgba, ColorGamut::Srgb);
+    }
+
+    pub fn restore_gpu_only(&self, width: u32, height: u32, rgba: Vec<u8>) {
         self.set_gamut(width, height, rgba, ColorGamut::Srgb);
     }
 

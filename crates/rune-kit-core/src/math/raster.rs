@@ -610,13 +610,38 @@ fn rasterize_native(
         stroked: PathBuf::new(),
     };
     walk_display_list(&mut backend, dl, faces, px_w, px_h, em_px, margin_px, default_rgba)?;
-    Some(backend.pixmap.to_straight_rgba())
+    Some(backend.pixmap.into_straight_rgba())
 }
 
-/// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`.
-/// Returns `None` if dimensions exceed host texture/pixel caps or a printable glyph is unsupported.
-pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
-    let (em_pt, default_rgba, scale) = resolve_params(body_pt, ink, scale)?;
+struct RenderedRgba {
+    px_w: u32,
+    px_h: u32,
+    rgba: Vec<u8>,
+    scale: f32,
+    baseline_pt: f32,
+}
+
+impl RenderedRgba {
+    fn into_rasterized(self, make_pixels: impl FnOnce(u32, u32, Vec<u8>) -> Pixels) -> Rasterized {
+        let byte_len = self.rgba.len();
+        // Exact `1 / scale` logical dimensions guarantee a 1:1 texel-to-device-pixel draw at 1x/1.5x/2x/3x.
+        Rasterized {
+            pixels: make_pixels(self.px_w, self.px_h, self.rgba),
+            width_pt: self.px_w as f32 / self.scale,
+            height_pt: self.px_h as f32 / self.scale,
+            baseline_pt: self.baseline_pt,
+            margin_pt: RASTER_MARGIN_PT,
+            byte_len,
+        }
+    }
+}
+
+fn rasterize_rgba_resolved(
+    dl: &DisplayList<'_>,
+    em_pt: f32,
+    default_rgba: [u8; 4],
+    scale: f32,
+) -> Option<RenderedRgba> {
     let logical_w = dl.width * em_pt + 2.0 * RASTER_MARGIN_PT;
     let logical_h = (dl.height + dl.depth) * em_pt + 2.0 * RASTER_MARGIN_PT;
     if !logical_w.is_finite()
@@ -645,20 +670,56 @@ pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f
     let margin_px = RASTER_MARGIN_PT * scale;
 
     #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-    let out = rasterize_native(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+    let rgba = rasterize_native(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
     #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-    let out = super::raster_web::rasterize_rgba(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
+    let rgba = super::raster_web::rasterize_rgba(dl, &faces, px_w, px_h, em_px, margin_px, default_rgba)?;
 
-    let byte_len = out.len();
-    let pixels = Pixels::new();
-    pixels.set(px_w, px_h, out);
-    // Exact `1 / scale` logical dimensions guarantee a 1:1 texel-to-device-pixel draw at 1x/1.5x/2x/3x.
-    Some(Rasterized {
-        pixels,
-        width_pt: px_w as f32 / scale,
-        height_pt: px_h as f32 / scale,
-        baseline_pt: RASTER_MARGIN_PT + dl.height * em_pt,
-        margin_pt: RASTER_MARGIN_PT,
-        byte_len,
-    })
+    Some(RenderedRgba { px_w, px_h, rgba, scale, baseline_pt: RASTER_MARGIN_PT + dl.height * em_pt })
+}
+
+/// Conservative CPU bytes retained by an `on_reload` closure capturing `key` (`Arc` refcounts +
+/// `MathKey` + UTF-8 TeX source), even after `key` is evicted from `MathCache`.
+#[inline]
+pub(super) fn reload_retained_bytes(key: &super::MathKey) -> usize {
+    std::mem::size_of::<super::MathKey>()
+        .saturating_add(2 * std::mem::size_of::<usize>())
+        .saturating_add(key.src.len())
+}
+
+/// Rasterises a validated `DisplayList` into straight-alpha RGBA `Pixels`, using GPU-only backing
+/// with a lazy off-thread `on_reload` callback whenever the retained key and TeX source are
+/// strictly smaller than the RGBA8 bitmap.
+pub(super) fn rasterize_with_reload(
+    dl: &DisplayList<'_>,
+    body_pt: f32,
+    ink: Color,
+    scale: f32,
+    key: &super::MathKey,
+) -> Option<Rasterized> {
+    let (em_pt, default_rgba, scale) = resolve_params(body_pt, ink, scale)?;
+    let rendered = rasterize_rgba_resolved(dl, em_pt, default_rgba, scale)?;
+    let use_gpu_only = reload_retained_bytes(key) < rendered.rgba.len();
+    Some(rendered.into_rasterized(|w, h, rgba| {
+        if !use_gpu_only {
+            return Pixels::from_rgba(w, h, rgba);
+        }
+        let pixels = Pixels::from_rgba_gpu_only(w, h, rgba);
+        let reload_key = key.clone();
+        pixels.on_reload(move |target| super::cache::request_reload(&reload_key, target));
+        pixels
+    }))
+}
+
+/// Re-rasterises `dl` into straight-alpha RGBA8 bytes using the exact clamped parameters stored in
+/// `key` (avoiding `1.21` round-trip drift during lazy GPU-only reload).
+pub(super) fn rasterize_bytes_for_key(dl: &DisplayList<'_>, key: &super::MathKey) -> Option<(u32, u32, Vec<u8>)> {
+    let rendered = rasterize_rgba_resolved(dl, f32::from_bits(key.em_bits), key.ink, f32::from_bits(key.scale_bits))?;
+    Some((rendered.px_w, rendered.px_h, rendered.rgba))
+}
+
+/// Rasterises a validated `DisplayList` into CPU-backed straight-alpha RGBA `Pixels` for tests.
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+pub(super) fn rasterize(dl: &DisplayList<'_>, body_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
+    let (em_pt, default_rgba, scale) = resolve_params(body_pt, ink, scale)?;
+    Some(rasterize_rgba_resolved(dl, em_pt, default_rgba, scale)?.into_rasterized(Pixels::from_rgba))
 }

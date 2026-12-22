@@ -345,7 +345,7 @@ impl GpuOnlyImage {
         };
         drop(replaced);
         for state in primary.into_iter().chain(extras) {
-            state.pixels.restore_gpu_only(Arc::clone(self), Arc::clone(&decoded));
+            state.pixels.restore_gpu_only_decoded(Arc::clone(self), Arc::clone(&decoded));
             state.pixels.notify_all();
             if let Some(target_device) = state.gpu.take_pending_reload_device() {
                 let _queued = crate::gpu_upload::dispatch_gpu_upload(&state, target_device);

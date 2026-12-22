@@ -15,11 +15,11 @@
 use std::sync::{Mutex, mpsc};
 use std::time::Duration;
 
-use rune::Color;
 use rune::machine::Effects;
+use rune::{Color, Pixels};
 use wasmi::{Config, Engine, Instance, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
-use super::cache::MATH_GAUGE;
+use super::cache::{self, MATH_GAUGE};
 use super::raster::{self, Rasterized};
 use super::wire::{self, MAX_WIRE_BYTES};
 use super::{MathKey, finish_job};
@@ -54,6 +54,12 @@ struct Job {
     em_pt: f32,
     ink: Color,
     scale: f32,
+}
+
+struct ReloadJob {
+    key: MathKey,
+    target: Pixels,
+    retries: u8,
 }
 
 pub(super) struct Sandbox {
@@ -197,7 +203,11 @@ impl Sandbox {
         Some(out)
     }
 
-    pub(super) fn render_one(&mut self, tex: &str, em_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
+    fn eval_and_decode<T>(
+        &mut self,
+        tex: &str,
+        rasterize: impl FnOnce(&wire::DisplayList<'_>) -> Option<T>,
+    ) -> Option<T> {
         let started = rune::time::now();
         let bytes = self.eval_wire(tex)?;
         if started.elapsed() > WALL_DEADLINE {
@@ -207,11 +217,19 @@ impl Sandbox {
         if started.elapsed() > WALL_DEADLINE {
             return None;
         }
-        let rast = raster::rasterize(&dl, em_pt, ink, scale)?;
+        let rast = rasterize(&dl)?;
         if started.elapsed() > WALL_DEADLINE {
             return None;
         }
         Some(rast)
+    }
+
+    pub(super) fn render_one(&mut self, key: &MathKey, em_pt: f32, ink: Color, scale: f32) -> Option<Rasterized> {
+        self.eval_and_decode(&key.ratex_tex(), |dl| raster::rasterize_with_reload(dl, em_pt, ink, scale, key))
+    }
+
+    fn render_reload(&mut self, key: &MathKey) -> Option<(u32, u32, Vec<u8>)> {
+        self.eval_and_decode(&key.ratex_tex(), |dl| raster::rasterize_bytes_for_key(dl, key))
     }
 }
 
@@ -308,7 +326,13 @@ pub(super) fn step_idle(
 
 enum WorkerMsg {
     Job(Job),
+    Reload(ReloadJob),
     Rest,
+}
+
+enum RacedWork {
+    Job(Job),
+    Reload(ReloadJob),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -352,9 +376,9 @@ impl WorkerSlot {
 
 static WORKER: Mutex<WorkerSlot> = Mutex::new(WorkerSlot::new(IdlePolicy::DEFAULT));
 
-fn spawn_and_send(guard: &mut WorkerSlot, slot: &'static Mutex<WorkerSlot>, job: Job) -> bool {
+fn spawn_and_send(guard: &mut WorkerSlot, slot: &'static Mutex<WorkerSlot>, msg: WorkerMsg) -> bool {
     let (tx, rx) = mpsc::sync_channel::<WorkerMsg>(MAX_QUEUED_JOBS);
-    if tx.try_send(WorkerMsg::Job(job)).is_err() {
+    if tx.try_send(msg).is_err() {
         return false;
     }
     guard.next_id = guard.next_id.wrapping_add(1);
@@ -378,23 +402,27 @@ fn spawn_and_send(guard: &mut WorkerSlot, slot: &'static Mutex<WorkerSlot>, job:
     true
 }
 
-fn enqueue_with(slot: &'static Mutex<WorkerSlot>, job: Job) -> bool {
+fn enqueue_msg(slot: &'static Mutex<WorkerSlot>, msg: WorkerMsg) -> bool {
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     match &mut guard.state {
-        WorkerState::Running { tx, rest, .. } => match tx.try_send(WorkerMsg::Job(job)) {
+        WorkerState::Running { tx, rest, .. } => match tx.try_send(msg) {
             Ok(()) => {
                 *rest = RestFlag::None;
                 true
             }
             Err(mpsc::TrySendError::Full(_)) => false,
-            Err(mpsc::TrySendError::Disconnected(WorkerMsg::Job(j))) => {
-                guard.state = WorkerState::Stopped;
-                spawn_and_send(&mut guard, slot, j)
-            }
             Err(mpsc::TrySendError::Disconnected(WorkerMsg::Rest)) => false,
+            Err(mpsc::TrySendError::Disconnected(pending)) => {
+                guard.state = WorkerState::Stopped;
+                spawn_and_send(&mut guard, slot, pending)
+            }
         },
-        WorkerState::Stopped => spawn_and_send(&mut guard, slot, job),
+        WorkerState::Stopped => spawn_and_send(&mut guard, slot, msg),
     }
+}
+
+fn enqueue_with(slot: &'static Mutex<WorkerSlot>, job: Job) -> bool {
+    enqueue_msg(slot, WorkerMsg::Job(job))
 }
 
 fn request_rest_with(slot: &'static Mutex<WorkerSlot>) {
@@ -451,7 +479,7 @@ fn run_job(
     let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         sandbox
             .as_mut()
-            .and_then(|sb| sb.render_one(&key.ratex_tex(), em_pt, ink, scale))
+            .and_then(|sb| sb.render_one(&key, em_pt, ink, scale))
     })) {
         Ok(r) => r,
         Err(_) => {
@@ -466,6 +494,38 @@ fn run_job(
     #[cfg(not(test))]
     let _ = (slot, worker_id);
     on_finish(key, res);
+}
+
+fn run_reload(
+    slot: &'static Mutex<WorkerSlot>,
+    worker_id: u64,
+    sandbox: &mut Option<Sandbox>,
+    job: ReloadJob,
+) {
+    let ReloadJob { key, target, retries } = job;
+    if !cache::reload_needed(&target) {
+        cache::drain_waiting_reloads_native();
+        return;
+    }
+    let Some((key, target)) = cache::defer_reload_if_resting(key, target, retries) else {
+        return;
+    };
+    let res = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        sandbox.as_mut().and_then(|sb| sb.render_reload(&key))
+    })) {
+        Ok(r) => r,
+        Err(_) => {
+            if let Some(sb) = sandbox.as_mut() {
+                sb.release_instance();
+            }
+            None
+        }
+    };
+    #[cfg(test)]
+    record_sandbox_bytes(slot, worker_id, sandbox.as_ref().map_or(0, Sandbox::live_bytes));
+    #[cfg(not(test))]
+    let _ = (slot, worker_id);
+    cache::finish_reload(key, target, res, retries);
 }
 
 fn worker_loop(
@@ -485,11 +545,11 @@ fn worker_loop(
         let event = match rx.recv_timeout(wait) {
             Ok(WorkerMsg::Job(job)) => {
                 run_job(slot, worker_id, &mut sandbox, job, on_finish);
-                if has_pending_rest(slot, worker_id) {
-                    IdleEvent::Rest
-                } else {
-                    IdleEvent::JobHandled
-                }
+                if has_pending_rest(slot, worker_id) { IdleEvent::Rest } else { IdleEvent::JobHandled }
+            }
+            Ok(WorkerMsg::Reload(job)) => {
+                run_reload(slot, worker_id, &mut sandbox, job);
+                if has_pending_rest(slot, worker_id) { IdleEvent::Rest } else { IdleEvent::JobHandled }
             }
             Ok(WorkerMsg::Rest) => IdleEvent::Rest,
             Err(mpsc::RecvTimeoutError::Timeout) => IdleEvent::Timeout,
@@ -523,7 +583,11 @@ fn worker_loop(
                             loop {
                                 match rx.try_recv() {
                                     Ok(WorkerMsg::Job(job)) => {
-                                        found = Some(job);
+                                        found = Some(RacedWork::Job(job));
+                                        break;
+                                    }
+                                    Ok(WorkerMsg::Reload(job)) => {
+                                        found = Some(RacedWork::Reload(job));
                                         break;
                                     }
                                     Ok(WorkerMsg::Rest) => continue,
@@ -550,8 +614,11 @@ fn worker_loop(
                         drop(dropped_sandbox);
                         drop(dropped_fonts);
                         match raced_job {
-                            Some(job) => {
-                                run_job(slot, worker_id, &mut sandbox, job, on_finish);
+                            Some(work) => {
+                                match work {
+                                    RacedWork::Job(job) => run_job(slot, worker_id, &mut sandbox, job, on_finish),
+                                    RacedWork::Reload(job) => run_reload(slot, worker_id, &mut sandbox, job),
+                                }
                                 pending = Some(if has_pending_rest(slot, worker_id) {
                                     IdleEvent::Rest
                                 } else {
@@ -592,6 +659,10 @@ fn worker_loop(
 
 pub(super) fn enqueue(key: MathKey, em_pt: f32, ink: Color, scale: f32) -> bool {
     enqueue_with(&WORKER, Job { key, em_pt, ink, scale })
+}
+
+pub(super) fn enqueue_reload(key: MathKey, target: Pixels, retries: u8) -> bool {
+    enqueue_msg(&WORKER, WorkerMsg::Reload(ReloadJob { key, target, retries }))
 }
 
 pub(super) fn request_rest() {
