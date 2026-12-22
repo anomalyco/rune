@@ -167,34 +167,52 @@ fn split_lines_by_ranges(
             continue;
         }
         segments.clear();
+        let n = line.lengths.len();
         let mut raw_at = line.range.start;
         let mut sp_at = 0usize;
-        for (c, &len) in line.lengths.iter().enumerate() {
-            let len_usize = usize::from(len);
-            let (b0, b1) = match &line.raw_offsets {
-                Some(raw) => (raw[c], raw[c + 1]),
+        let mut c = 0usize;
+        while c < n {
+            let (g_end, b0, b1, s0, s1) = match &line.raw_offsets {
+                Some(raw) => {
+                    // Replacement groups (`inline_image` / `a11y_replace`) repeat one starting raw
+                    // byte offset for every spoken character; resolve ownership once over the full
+                    // group span so leading characters are not treated as empty ranges.
+                    let b0 = raw[c];
+                    let mut g_end = c + 1;
+                    let mut sp_len = usize::from(line.lengths[c]);
+                    while g_end < n && raw[g_end] == b0 {
+                        sp_len += usize::from(line.lengths[g_end]);
+                        g_end += 1;
+                    }
+                    let b1 = raw[g_end];
+                    let s0 = sp_at;
+                    let s1 = sp_at + sp_len;
+                    sp_at = s1;
+                    (g_end, b0, b1, s0, s1)
+                }
                 None => {
+                    let len_usize = usize::from(line.lengths[c]);
                     let s = raw_at;
                     let e = raw_at + len_usize;
                     raw_at = e;
-                    (s, e)
+                    let s0 = sp_at;
+                    let s1 = sp_at + len_usize;
+                    sp_at = s1;
+                    (c + 1, s, e, s0, s1)
                 }
             };
-            let s0 = sp_at;
-            let s1 = sp_at + len_usize;
-            sp_at = s1;
             let range_idx = keys.index_for_span(b0, b1);
             if let Some(last) = segments.last_mut().filter(|seg| {
                 seg.range_idx == range_idx
                     || matches!((seg.range_idx, range_idx), (Some(a), Some(b)) if keys.same_key(a, b))
             }) {
-                last.c_end = c + 1;
+                last.c_end = g_end;
                 last.b_end = b1;
                 last.sp_end = s1;
             } else {
                 segments.push(RangeSeg {
                     c_start: c,
-                    c_end: c + 1,
+                    c_end: g_end,
                     b_start: b0,
                     b_end: b1,
                     sp_start: s0,
@@ -202,6 +220,7 @@ fn split_lines_by_ranges(
                     range_idx,
                 });
             }
+            c = g_end;
         }
         if segments.len() <= 1 {
             if let Some(seg) = segments.first() {

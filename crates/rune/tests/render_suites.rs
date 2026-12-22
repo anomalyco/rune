@@ -247,6 +247,8 @@ pub mod a11y {
         use std::borrow::Cow;
         #[path = "text/custom_tests.rs"]
         mod custom_tests;
+        #[path = "text/elided_runs_tests.rs"]
+        mod elided_runs_tests;
         #[path = "text/link_runs_tests.rs"]
         mod link_runs_tests;
         #[path = "text/long_field_tests.rs"]

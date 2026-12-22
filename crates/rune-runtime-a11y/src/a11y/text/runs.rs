@@ -2,6 +2,7 @@
 //! positions, widths and word starts from Parley layouts, and mapping between drawn byte offsets
 //! and `(line, character)` indices.
 
+mod elided;
 #[doc(hidden)] pub mod shaped;
 #[doc(hidden)] pub mod slice;
 #[doc(hidden)] pub mod waiting;
@@ -10,6 +11,7 @@ use crate::text::TextFlow;
 #[doc(hidden)] pub use shaped::{chunk_lines, push_chunked_line, strip_trailing_break};
 pub(crate) use shaped::{chunk_lines_with_pills, first_segment_is_word};
 use shaped::{A11Y_MAX_CHARS, finish_piece_newline};
+pub(super) use elided::elided_static_lines;
 pub(super) use waiting::push_waiting_ascii_line;
 #[doc(hidden)] pub use waiting::{WaitingShape, lines_with_waiting};
 
