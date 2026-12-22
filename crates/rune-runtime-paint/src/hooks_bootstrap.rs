@@ -52,29 +52,65 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     raster_check_on: paint_mod::raster_check::on,
     build: <RuntimeCore as paint_mod::build::PaintBuildCoreExt>::build,
     sticky_pinned_base_y: <RuntimeCore as paint_mod::build::cold::sticky::PaintBuildColdStickyCoreExt>::sticky_pinned_base_y,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     frame_snapshot: <RuntimeCore as paint_mod::build::snapshot::PaintBuildSnapshotCoreExt>::frame_snapshot,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     frame_snapshot: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::frame_snapshot,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     snapshot_tooltip: <RuntimeCore as paint_mod::build::snapshot::PaintBuildSnapshotCoreExt>::snapshot_tooltip,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     snapshot_tooltip: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::snapshot_tooltip,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     snapshot_tooltip_rows: <RuntimeCore as paint_mod::build::snapshot::text::deco::PaintBuildSnapshotTextDecoCoreExt>::snapshot_tooltip_rows,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     snapshot_tooltip_rows: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::snapshot_tooltip_rows,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     step_headless: <RuntimeCore as paint_mod::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt>::step_headless,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     step_headless: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::step_headless,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     headless_shown_pixels_current: <RuntimeCore as paint_mod::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt>::headless_shown_pixels_current,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     headless_shown_pixels_current: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::headless_shown_pixels_current,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     has_dirty_headless_shape: <RuntimeCore as paint_mod::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt>::has_dirty_headless_shape,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     has_dirty_headless_shape: <RuntimeCore as paint_mod::build::snapshot::stub::PaintBuildSnapshotStubCoreExt>::has_dirty_headless_shape,
     shape_painted_rev: <RuntimeCore as paint_mod::content::shape::PaintContentShapeCoreExt>::shape_painted_rev,
     has_dirty_active_shape: <RuntimeCore as paint_mod::content::shape::PaintContentShapeCoreExt>::has_dirty_active_shape,
@@ -175,9 +211,15 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     loop_checked: <RuntimeCore as paint_mod::keep::cycle::step::PaintCycleStepCoreExt>::loop_checked,
     #[cfg(not(any(feature = "retained-paint", test, feature = "test-helpers")))]
     loop_checked: <RuntimeCore as paint_mod::keep::runtime::PaintKeepStubRuntimeCoreExt>::loop_checked,
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     paints: <RuntimeCore as crate::runtime::paint_probe::PaintProbeCoreExt>::paints,
-    #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "devtools", all(debug_assertions, feature = "json"), test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     rich_scroll_samples: <RuntimeCore as crate::runtime::paint_probe::PaintProbeCoreExt>::rich_scroll_samples,
     #[cfg(any(feature = "app-drag", test, feature = "test-helpers"))]
     app_drag_window_pointer: <RuntimeCore as paint_mod::build::drag_preview::PaintBuildDragPreviewCoreExt>::app_drag_window_pointer,
@@ -252,9 +294,15 @@ static IN_CRATE_PAINT_HOOKS: PaintHooks = PaintHooks {
     note_unresolved_anchor: <PaintState as paint_mod::keep::scan::PaintStateKeepScanExt>::note_unresolved_anchor,
     #[cfg(not(any(feature = "retained-paint", any(test, feature = "test-helpers"))))]
     note_unresolved_anchor: <PaintState as paint_mod::keep::runtime::PaintStateKeepStubRuntimeExt>::note_unresolved_anchor,
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     is_snapshot: <PaintState as paint_mod::build::snapshot::PaintStateBuildSnapshotExt>::is_snapshot,
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     is_snapshot: <PaintState as paint_mod::build::snapshot::stub::PaintStateBuildSnapshotStubExt>::is_snapshot,
     draw_text_flights: <PaintState as paint_mod::text_flights::PaintStateTextFlightsExt>::draw_text_flights,
     has_dirty_versioned_shape: <RuntimeCore as paint_mod::content::shape::PaintContentShapeCoreExt>::has_dirty_versioned_shape,

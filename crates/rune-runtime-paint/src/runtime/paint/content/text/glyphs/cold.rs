@@ -229,8 +229,11 @@ impl<T: Copy + PartialEq> FlatByteMap<T> {
 
     /// Builds a first-wins interval map (matching `iter().find_map`), skipping `start >= end`.
     #[cfg_attr(
-        not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))),
-        allow(dead_code)
+        any(
+            not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+            all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+        ),
+        allow(dead_code),
     )]
     #[inline]
     pub(crate) fn from_first_wins(iter: impl IntoIterator<Item = (usize, usize, T)>) -> Self {

@@ -88,29 +88,65 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::paint::build::scroll_pose::rigid::PaintBuildScrollPoseRigidCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::slow_paths::PaintBuildSlowPathsCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::spatial_scope::PaintBuildSpatialScopeCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::PaintBuildSnapshotCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::grid::PaintBuildSnapshotGridCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::headless_step::PaintBuildSnapshotHeadlessStepCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::layers::PaintBuildSnapshotLayersCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::masked_layout::PaintBuildSnapshotMaskedLayoutCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::node::PaintBuildSnapshotNodeCoreExt;
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::stub::PaintBuildSnapshotStubCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::text::carets::PaintBuildSnapshotTextCaretsCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::text::PaintBuildSnapshotTextCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::text::deco::PaintBuildSnapshotTextDecoCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::text::field::PaintBuildSnapshotTextFieldCoreExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::text::redacted::PaintBuildSnapshotTextRedactedCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::subtree::PaintBuildSubtreeCoreExt;
     #[cfg(any(feature = "retained-paint", any(test, feature = "test-helpers")))]
@@ -183,11 +219,20 @@ pub mod paint_ext {
     #[doc(hidden)] pub use crate::runtime::text_fill::PaintTextFillCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::web_image::PaintWebImageCoreExt;
     #[doc(hidden)] pub use crate::runtime::paint::build::layers::PaintStateBuildLayersExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::PaintStateBuildSnapshotExt;
-    #[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+    #[cfg(all(
+        any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+        not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::layers::PaintStateBuildSnapshotLayersExt;
-    #[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+    #[cfg(any(
+        not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+        all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+    ))]
     #[doc(hidden)] pub use crate::runtime::paint::build::snapshot::stub::PaintStateBuildSnapshotStubExt;
     #[doc(hidden)] pub use crate::runtime::paint::cache_layer::close::PaintStateCacheLayerCloseExt;
     #[doc(hidden)] pub use crate::runtime::paint::caches::PaintStateCachesExt;

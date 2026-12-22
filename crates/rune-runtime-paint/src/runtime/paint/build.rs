@@ -15,9 +15,15 @@ use super::*;
 #[doc(hidden)] pub mod scaled;
 #[doc(hidden)] pub mod scroll_pose;
 #[doc(hidden)] pub mod slow_paths;
-#[cfg(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers")))]
+#[cfg(all(
+    any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers"),
+    not(all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers"))),
+))]
 #[doc(hidden)] pub mod snapshot;
-#[cfg(not(any(feature = "headless", feature = "devtools", feature = "tooling", any(test, feature = "test-helpers"))))]
+#[cfg(any(
+    not(any(feature = "headless", feature = "devtools", feature = "tooling", test, feature = "test-helpers")),
+    all(target_arch = "wasm32", target_os = "unknown", not(debug_assertions), not(test), not(feature = "test-helpers")),
+))]
 #[path = "build/snapshot"]
 #[doc(hidden)] pub mod snapshot {
     #[path = "stub.rs"]
