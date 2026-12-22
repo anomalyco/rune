@@ -67,6 +67,125 @@ fn canon_bits(v: f32) -> u32 {
     if v == 0.0 { 0.0f32.to_bits() } else { v.to_bits() }
 }
 
+/// Collects `before_instance` anchors into pooled `out`, sorting only when out of order.
+#[cfg(feature = "media")]
+pub(super) fn collect_sorted_surface_befores(count: usize, mut before_at: impl FnMut(usize) -> u32, out: &mut Vec<u32>) {
+    out.clear();
+    if count == 0 { return; }
+    out.reserve(count);
+    let (mut sorted, mut prev) = (true, 0u32);
+    for i in 0..count {
+        let b = before_at(i);
+        if i > 0 && b < prev { sorted = false; }
+        prev = b;
+        out.push(b);
+    }
+    if !sorted { rune_core::sort::sort_u32(out); }
+}
+
+#[cfg(feature = "media")]
+#[inline]
+pub(super) fn clear_media_before(out: &mut Vec<u32>) {
+    out.clear();
+    if out.capacity() > 64 { out.shrink_to(0); }
+}
+
+/// Returns whether any sorted `before_instance` anchor falls strictly inside `(begin, end]`.
+#[cfg(feature = "media")]
+#[inline]
+pub(super) fn has_surface_in_span(sorted_before: &[u32], begin: u32, end: u32) -> bool {
+    if sorted_before.is_empty() { return false; }
+    let pos = sorted_before.partition_point(|&b| b <= begin);
+    sorted_before.get(pos).is_some_and(|&b| b <= end)
+}
+
+/// Companion `O(1)` lookup index for a `Vec` whose entries carry an optional key `K`.
+///
+/// Tracks `(slot, count)` per distinct key: unique keys resolve in `O(1)`, while rare duplicate
+/// keys (e.g. an unconfirmed blur in flight alongside a new miss) scan `items` in order to match
+/// `iter().position(...)`.
+pub(super) struct CacheKeyIndex<K> {
+    map: rune_core::FxHashMap<K, (usize, usize)>,
+}
+
+impl<K> Default for CacheKeyIndex<K> {
+    fn default() -> Self { Self { map: rune_core::FxHashMap::default() } }
+}
+
+impl<K: Copy + Eq + std::hash::Hash> CacheKeyIndex<K> {
+    #[inline]
+    pub(super) fn lookup<T>(&self, items: &[T], key: K, key_of: fn(&T) -> Option<K>, pred: impl Fn(&T) -> bool) -> Option<usize> {
+        match self.map.get(&key).copied()? {
+            (idx, 1) => pred(&items[idx]).then_some(idx),
+            _ => items.iter().position(|e| key_of(e) == Some(key) && pred(e)),
+        }
+    }
+
+    #[inline]
+    pub(super) fn on_push(&mut self, key: Option<K>, idx: usize) {
+        if let Some(k) = key {
+            self.map.entry(k).and_modify(|e| e.1 += 1).or_insert((idx, 1));
+        }
+    }
+
+    /// Updates the index immediately after `items.swap_remove(idx)` returned `removed`.
+    pub(super) fn on_swap_remove<T>(&mut self, items: &[T], idx: usize, removed: Option<K>, key_of: fn(&T) -> Option<K>) {
+        if let Some(k) = removed
+            && let std::collections::hash_map::Entry::Occupied(mut e) = self.map.entry(k)
+        {
+            if e.get().1 <= 1 {
+                e.remove();
+            } else {
+                e.get_mut().1 -= 1;
+                if e.get().0 == idx {
+                    let pos = items.iter().position(|c| key_of(c) == Some(k));
+                    debug_assert!(pos.is_some());
+                    if let Some(pos) = pos { e.get_mut().0 = pos; } else { e.remove(); }
+                }
+            }
+        }
+        let last = items.len();
+        if let Some(mk) = items.get(idx).and_then(key_of)
+            && let Some(slot) = self.map.get_mut(&mk)
+            && slot.0 == last
+        {
+            slot.0 = idx;
+        }
+    }
+
+    pub(super) fn truncate<T>(&mut self, items: &mut Vec<T>, new_len: usize, key_of: fn(&T) -> Option<K>) {
+        while items.len() > new_len {
+            let idx = items.len() - 1;
+            let removed = key_of(&items.swap_remove(idx));
+            self.on_swap_remove(items, idx, removed, key_of);
+        }
+    }
+
+    #[inline]
+    pub(super) fn clear_and_shrink(&mut self) { self.map = rune_core::FxHashMap::default(); }
+
+    #[inline]
+    pub(super) fn trim(&mut self, items_len: usize) {
+        if items_len == 0 {
+            self.clear_and_shrink();
+        } else if self.map.capacity() > items_len.saturating_mul(2).max(16) {
+            self.map.shrink_to(items_len);
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn len(&self) -> usize { self.map.len() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn capacity(&self) -> usize { self.map.capacity() }
+
+    #[cfg(test)]
+    #[inline]
+    pub(super) fn get(&self, key: &K) -> Option<(usize, usize)> { self.map.get(key).copied() }
+}
+
 #[inline]
 pub(super) fn checked_bucket_r8(extent: [f32; 2], max_dim: u32) -> Option<[u32; 2]> {
     if max_dim == 0 { return None; }
@@ -323,6 +442,8 @@ struct DropShadowScratch {
     accum_batches: Vec<StagedAccumBatch>,
     bounds_stack: Vec<ChildScopeBounds>,
     blur_jobs_pool: Vec<Vec<gpu::PendingBlurJob>>,
+    #[cfg(feature = "media")]
+    media_before: Vec<u32>,
 }
 
 #[inline]
@@ -343,6 +464,8 @@ impl DropShadowScratch {
     fn begin_frame(&mut self) {
         self.comp_uniforms.clear(); self.blur_uniforms.clear(); self.staged.clear();
         self.blur_passes.clear(); self.accum_batches.clear(); self.bounds_stack.clear();
+        #[cfg(feature = "media")]
+        self.media_before.clear();
     }
 
     #[inline]
@@ -356,11 +479,15 @@ impl DropShadowScratch {
 
     #[cfg(test)]
     fn heap_bytes(&self) -> usize {
+        #[cfg(feature = "media")]
+        let media_before = vec_cap_bytes(&self.media_before);
+        #[cfg(not(feature = "media"))]
+        let media_before = 0;
         let jobs_inner: usize = self.blur_jobs_pool.iter().map(vec_cap_bytes).sum();
         vec_cap_bytes(&self.comp_uniforms) + vec_cap_bytes(&self.blur_uniforms)
             + vec_cap_bytes(&self.staged) + vec_cap_bytes(&self.blur_passes)
             + vec_cap_bytes(&self.accum_batches) + vec_cap_bytes(&self.bounds_stack)
-            + vec_cap_bytes(&self.blur_jobs_pool) + jobs_inner
+            + vec_cap_bytes(&self.blur_jobs_pool) + jobs_inner + media_before
     }
 }
 
