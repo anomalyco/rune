@@ -2,6 +2,10 @@
 //! Presentation, style, paint, path, transform, and numeric value validators for
 //! [`super::sanitize_svg`].
 
+use std::fmt::Write as _;
+
+use super::path::parse_fast_f32;
+use super::scratch::AttrBuf;
 use super::{PRESENTATION_ATTRS, SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 
 #[cold]
@@ -16,10 +20,10 @@ pub(super) fn limit_attr(tag: &str, attr: &str, msg: impl Into<String>) -> Box<S
     SvgDiagnostic::err_attr(SvgDiagnosticKind::LimitExceeded, tag, attr, msg)
 }
 
-fn enum_attr(tag: &str, attr: &str, val: &str, allowed: &[&str]) -> SanitizeResult<String> {
+fn enum_attr<'a>(tag: &str, attr: &str, val: &'a str, allowed: &[&str]) -> SanitizeResult<&'a str> {
     let t = val.trim();
     if allowed.contains(&t) {
-        Ok(t.to_owned())
+        Ok(t)
     } else {
         Err(bad_attr(
             tag,
@@ -104,53 +108,74 @@ fn op_affine(op: &str, nums: &[f32]) -> [f64; 6] {
     }
 }
 
-pub(super) enum Pres {
+pub(super) enum PresOutcome {
     Unknown,
     Drop,
-    Emit(&'static str, String),
+    Emitted,
 }
 
-/// Upserts `key` into `out` in place so canonical output never contains duplicate XML
-/// attributes and later/higher-precedence declarations overwrite earlier ones.
-pub(super) fn set_attr(out: &mut Vec<(&'static str, String)>, key: &'static str, val: String) {
-    if let Some((_, existing)) = out.iter_mut().find(|(k, _)| *k == key) {
-        *existing = val;
-    } else {
-        out.push((key, val));
-    }
-}
-
-pub(super) fn validate_presentation(
+pub(super) fn validate_presentation_into(
     tag: &str,
     name: &str,
     val: &str,
+    out: &mut AttrBuf,
+    nums: &mut Vec<f32>,
     limits: &SvgLimits,
-) -> SanitizeResult<Pres> {
+) -> SanitizeResult<PresOutcome> {
     let Some(&canon) = PRESENTATION_ATTRS.iter().find(|&&k| k == name) else {
-        return Ok(Pres::Unknown);
+        return Ok(PresOutcome::Unknown);
     };
-    let v = match canon {
-        "fill" | "stroke" | "color" => validate_paint(tag, canon, val)?,
-        "stroke-width" => fmt_num(parse_length(tag, canon, val, 0.0, limits.max_stroke_width)?),
-        "stroke-miterlimit" => fmt_num(parse_length(tag, canon, val, 1.0, 100.0)?),
-        "stroke-linecap" => enum_attr(tag, canon, val, &["butt", "round", "square"])?,
-        "stroke-linejoin" => enum_attr(tag, canon, val, &["miter", "round", "bevel"])?,
-        "stroke-dasharray" => validate_dasharray(tag, val, limits)?,
-        "stroke-dashoffset" => fmt_num(parse_length(tag, canon, val, -1024.0, 1024.0)?),
-        "fill-rule" | "clip-rule" => enum_attr(tag, canon, val, &["nonzero", "evenodd"])?,
-        "opacity" | "fill-opacity" | "stroke-opacity" => fmt_num(parse_opacity(tag, canon, val)?),
-        "paint-order" => validate_paint_order(tag, val)?,
-        "shape-rendering" => enum_attr(
-            tag,
+    match canon {
+        "fill" | "stroke" | "color" => {
+            out.try_set_with(canon, |buf| validate_paint_into(tag, canon, val, buf, nums))?;
+        }
+        "stroke-width" => {
+            let v = parse_length(tag, canon, val, 0.0, limits.max_stroke_width)?;
+            out.set_with(canon, |buf| push_fmt_num(buf, v));
+        }
+        "stroke-miterlimit" => {
+            let v = parse_length(tag, canon, val, 1.0, 100.0)?;
+            out.set_with(canon, |buf| push_fmt_num(buf, v));
+        }
+        "stroke-linecap" => out.set(canon, enum_attr(tag, canon, val, &["butt", "round", "square"])?),
+        "stroke-linejoin" => {
+            out.set(canon, enum_attr(tag, canon, val, &["miter", "round", "bevel"])?);
+        }
+        "stroke-dasharray" => {
+            out.try_set_with(canon, |buf| validate_dasharray_into(tag, val, limits, buf))?;
+        }
+        "stroke-dashoffset" => {
+            let v = parse_length(tag, canon, val, -1024.0, 1024.0)?;
+            out.set_with(canon, |buf| push_fmt_num(buf, v));
+        }
+        "fill-rule" | "clip-rule" => {
+            out.set(canon, enum_attr(tag, canon, val, &["nonzero", "evenodd"])?);
+        }
+        "opacity" | "fill-opacity" | "stroke-opacity" => {
+            let v = parse_opacity(tag, canon, val)?;
+            out.set_with(canon, |buf| push_fmt_num(buf, v));
+        }
+        "paint-order" => {
+            out.try_set_with(canon, |buf| validate_paint_order_into(tag, val, buf))?;
+        }
+        "shape-rendering" => out.set(
             canon,
-            val,
-            &["auto", "optimizeSpeed", "crispEdges", "geometricPrecision"],
-        )?,
-        "vector-effect" => enum_attr(tag, canon, val, &["none", "non-scaling-stroke"])?,
-        "visibility" => enum_attr(tag, canon, val, &["visible", "hidden", "collapse"])?,
+            enum_attr(
+                tag,
+                canon,
+                val,
+                &["auto", "optimizeSpeed", "crispEdges", "geometricPrecision"],
+            )?,
+        ),
+        "vector-effect" => {
+            out.set(canon, enum_attr(tag, canon, val, &["none", "non-scaling-stroke"])?);
+        }
+        "visibility" => {
+            out.set(canon, enum_attr(tag, canon, val, &["visible", "hidden", "collapse"])?);
+        }
         "display" => match val.trim() {
-            "none" => "none".to_owned(),
-            "inline" | "block" | "initial" => return Ok(Pres::Drop),
+            "none" => out.set(canon, "none"),
+            "inline" | "block" | "initial" => return Ok(PresOutcome::Drop),
             _ => {
                 return Err(bad_attr(
                     tag,
@@ -159,15 +184,16 @@ pub(super) fn validate_presentation(
                 ));
             }
         },
-        _ => return Ok(Pres::Unknown),
-    };
-    Ok(Pres::Emit(canon, v))
+        _ => return Ok(PresOutcome::Unknown),
+    }
+    Ok(PresOutcome::Emitted)
 }
 
 pub(super) fn validate_safe_style(
     tag: &str,
     style: &str,
-    out: &mut Vec<(&'static str, String)>,
+    out: &mut AttrBuf,
+    nums: &mut Vec<f32>,
     limits: &SvgLimits,
 ) -> SanitizeResult<()> {
     if style.contains('\\') || style.contains("/*") {
@@ -210,10 +236,10 @@ pub(super) fn validate_safe_style(
         {
             continue;
         }
-        match validate_presentation(tag, prop, val, limits)? {
-            Pres::Emit(k, v) => set_attr(out, k, v),
-            Pres::Drop => out.retain(|(existing, _)| *existing != prop),
-            Pres::Unknown => {
+        match validate_presentation_into(tag, prop, val, out, nums, limits)? {
+            PresOutcome::Emitted => {}
+            PresOutcome::Drop => out.remove(prop),
+            PresOutcome::Unknown => {
                 return Err(SvgDiagnostic::err_attr(
                     SvgDiagnosticKind::DisallowedCssProperty,
                     tag,
@@ -237,41 +263,57 @@ fn is_safe_css_var(val: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn validate_paint(tag: &str, attr: &str, raw: &str) -> SanitizeResult<String> {
+fn validate_paint_into(
+    tag: &str,
+    attr: &str,
+    raw: &str,
+    out: &mut String,
+    nums: &mut Vec<f32>,
+) -> SanitizeResult<()> {
     let t = raw.trim();
     match t {
-        "none" | "currentColor" | "inherit" => Ok(t.to_owned()),
-        "transparent" => Ok("none".to_owned()),
-        "black" => Ok("#000000".to_owned()),
-        "white" => Ok("#ffffff".to_owned()),
+        "none" | "currentColor" | "inherit" => out.push_str(t),
+        "transparent" => out.push_str("none"),
+        "black" => out.push_str("#000000"),
+        "white" => out.push_str("#ffffff"),
         _ if t.starts_with('#') => {
             let hex = &t[1..];
             if matches!(hex.len(), 3 | 4 | 6 | 8) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-                Ok(t.to_owned())
+                out.push_str(t);
             } else {
-                Err(bad_attr(
+                return Err(bad_attr(
                     tag,
                     attr,
                     format!("invalid hex color {t:?} in {attr} on <{tag}>"),
-                ))
+                ));
             }
         }
         _ if t.starts_with("rgb(") && t.ends_with(')') => {
-            parse_rgb_hex(tag, attr, &t[4..t.len() - 1], false)
+            parse_rgb_hex_into(tag, attr, &t[4..t.len() - 1], false, out, nums)?;
         }
         _ if t.starts_with("rgba(") && t.ends_with(')') => {
-            parse_rgb_hex(tag, attr, &t[5..t.len() - 1], true)
+            parse_rgb_hex_into(tag, attr, &t[5..t.len() - 1], true, out, nums)?;
         }
-        _ => Err(bad_attr(
-            tag,
-            attr,
-            format!("disallowed paint value {t:?} in {attr} on <{tag}>"),
-        )),
+        _ => {
+            return Err(bad_attr(
+                tag,
+                attr,
+                format!("disallowed paint value {t:?} in {attr} on <{tag}>"),
+            ));
+        }
     }
+    Ok(())
 }
 
-fn parse_rgb_hex(tag: &str, attr: &str, args: &str, with_alpha: bool) -> SanitizeResult<String> {
-    let nums = parse_numbers(tag, attr, args, 4)?;
+fn parse_rgb_hex_into(
+    tag: &str,
+    attr: &str,
+    args: &str,
+    with_alpha: bool,
+    out: &mut String,
+    nums: &mut Vec<f32>,
+) -> SanitizeResult<()> {
+    parse_numbers_into(tag, attr, args, 4, nums)?;
     let want = if with_alpha { 4 } else { 3 };
     if nums.len() != want {
         return Err(bad_attr(
@@ -300,20 +342,11 @@ fn parse_rgb_hex(tag: &str, attr: &str, args: &str, with_alpha: bool) -> Sanitiz
             ));
         }
         let a = (nums[3] * 255.0).round() as u8;
-        Ok(format!("#{r:02x}{g:02x}{b:02x}{a:02x}"))
+        write!(out, "#{r:02x}{g:02x}{b:02x}{a:02x}").ok();
     } else {
-        Ok(format!("#{r:02x}{g:02x}{b:02x}"))
+        write!(out, "#{r:02x}{g:02x}{b:02x}").ok();
     }
-}
-
-pub(super) fn validate_dasharray(
-    tag: &str,
-    raw: &str,
-    limits: &SvgLimits,
-) -> SanitizeResult<String> {
-    let mut out = String::with_capacity(raw.len());
-    validate_dasharray_into(tag, raw, limits, &mut out)?;
-    Ok(out)
+    Ok(())
 }
 
 pub(super) fn validate_dasharray_into(
@@ -361,10 +394,11 @@ pub(super) fn validate_dasharray_into(
     Ok(())
 }
 
-fn validate_paint_order(tag: &str, raw: &str) -> SanitizeResult<String> {
+fn validate_paint_order_into(tag: &str, raw: &str, out: &mut String) -> SanitizeResult<()> {
     let t = raw.trim();
     if t == "normal" {
-        return Ok("normal".to_owned());
+        out.push_str("normal");
+        return Ok(());
     }
     let mut kept = [""; 3];
     let mut len = 0usize;
@@ -386,7 +420,13 @@ fn validate_paint_order(tag: &str, raw: &str) -> SanitizeResult<String> {
             format!("empty paint-order on <{tag}>"),
         ));
     }
-    Ok(kept[..len].join(" "))
+    for (i, &tok) in kept[..len].iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(tok);
+    }
+    Ok(())
 }
 
 pub(super) fn validate_preserve_aspect_ratio(raw: &str) -> SanitizeResult<()> {
@@ -446,7 +486,13 @@ pub(super) fn parse_root_dim(
     parse_length("svg", attr, t, limits.min_view_dim, limits.max_view_dim).map(Some)
 }
 
-pub(super) fn validate_points(tag: &str, raw: &str, limits: &SvgLimits) -> SanitizeResult<String> {
+pub(super) fn validate_points_into(
+    tag: &str,
+    raw: &str,
+    limits: &SvgLimits,
+    out: &mut String,
+    nums: &mut Vec<f32>,
+) -> SanitizeResult<()> {
     if raw.len() > limits.max_path_bytes {
         return Err(limit_attr(
             tag,
@@ -454,7 +500,7 @@ pub(super) fn validate_points(tag: &str, raw: &str, limits: &SvgLimits) -> Sanit
             format!("<{tag}> points exceed {} byte limit", limits.max_path_bytes),
         ));
     }
-    let nums = parse_numbers(tag, "points", raw, limits.max_points_numbers)?;
+    parse_numbers_into(tag, "points", raw, limits.max_points_numbers, nums)?;
     if nums.len() < 4 || !nums.len().is_multiple_of(2) {
         return Err(bad_attr(
             tag,
@@ -472,17 +518,19 @@ pub(super) fn validate_points(tag: &str, raw: &str, limits: &SvgLimits) -> Sanit
             format!("points coordinate out of bounds on <{tag}>"),
         ));
     }
-    Ok(fmt_num_list(&nums))
+    push_fmt_num_list(out, nums);
+    Ok(())
 }
 
-pub(super) fn validate_transform(
+pub(super) fn validate_transform_into(
     tag: &str,
     raw: &str,
     parent_ctm: [f64; 6],
     limits: &SvgLimits,
-) -> SanitizeResult<(String, [f64; 6])> {
+    out: &mut String,
+    nums: &mut Vec<f32>,
+) -> SanitizeResult<[f64; 6]> {
     let mut ctm = parent_ctm;
-    let mut out = String::with_capacity(raw.len());
     let mut op_count = 0usize;
     let mut rest = raw.trim();
     while !rest.is_empty() {
@@ -508,7 +556,7 @@ pub(super) fn validate_transform(
             ));
         };
         let op = name.trim().trim_start_matches(',').trim();
-        let nums = parse_numbers(tag, "transform", args, 6)?;
+        parse_numbers_into(tag, "transform", args, 6, nums)?;
         let in_range = |xs: &[f32], bound: f32| xs.iter().all(|v| (-bound..=bound).contains(v));
         let valid_arity = match op {
             "matrix" => {
@@ -516,14 +564,14 @@ pub(super) fn validate_transform(
                     && in_range(&nums[..4], limits.max_scale)
                     && in_range(&nums[4..], limits.max_coord)
             }
-            "translate" => matches!(nums.len(), 1 | 2) && in_range(&nums, limits.max_coord),
-            "scale" => matches!(nums.len(), 1 | 2) && in_range(&nums, limits.max_scale),
+            "translate" => matches!(nums.len(), 1 | 2) && in_range(nums, limits.max_coord),
+            "scale" => matches!(nums.len(), 1 | 2) && in_range(nums, limits.max_scale),
             "rotate" => {
                 matches!(nums.len(), 1 | 3)
                     && nums[0].abs() <= 36_000.0
                     && in_range(&nums[1..], limits.max_coord)
             }
-            "skewX" | "skewY" => nums.len() == 1 && in_range(&nums, limits.max_skew_deg),
+            "skewX" | "skewY" => nums.len() == 1 && in_range(nums, limits.max_skew_deg),
             _ => {
                 return Err(bad_attr(
                     tag,
@@ -539,28 +587,29 @@ pub(super) fn validate_transform(
                 format!("invalid transform {op:?} arguments on <{tag}>"),
             ));
         }
-        ctm = mul_affine(ctm, op_affine(op, &nums));
+        ctm = mul_affine(ctm, op_affine(op, nums));
         check_ctm(tag, ctm, limits)?;
         if op_count > 0 {
             out.push(' ');
         }
         out.push_str(op);
         out.push('(');
-        push_fmt_num_list(&mut out, &nums);
+        push_fmt_num_list(out, nums);
         out.push(')');
         op_count += 1;
         rest = tail.trim().trim_start_matches(',').trim();
     }
-    Ok((out, ctm))
+    Ok(ctm)
 }
 
-pub(super) fn parse_numbers(
+pub(super) fn parse_numbers_into(
     tag: &str,
     attr: &str,
     s: &str,
     max: usize,
-) -> SanitizeResult<Vec<f32>> {
-    let mut out = Vec::new();
+    out: &mut Vec<f32>,
+) -> SanitizeResult<()> {
+    out.clear();
     let mut push_num = |slice: &str| -> SanitizeResult<()> {
         if out.len() >= max {
             return Err(limit_attr(
@@ -590,11 +639,15 @@ pub(super) fn parse_numbers(
     if let Some(st) = start {
         push_num(&s[st..])?;
     }
-    Ok(out)
+    Ok(())
 }
 
 pub(super) fn parse_finite(tag: &str, attr: &str, s: &str) -> SanitizeResult<f32> {
-    let v = s.trim().parse::<f32>().map_err(|_| {
+    let t = s.trim();
+    if let Some(v) = parse_fast_f32(t) {
+        return Ok(v);
+    }
+    let v = t.parse::<f32>().map_err(|_| {
         bad_attr(
             tag,
             attr,
@@ -689,7 +742,6 @@ pub(super) fn parse_clock(tag: &str, attr: &str, s: &str) -> SanitizeResult<f32>
 }
 
 pub(super) fn push_fmt_num(out: &mut String, v: f32) {
-    use std::fmt::Write as _;
     if v == 0.0 {
         out.push('0');
     } else if v.abs() < 1e-4 {
@@ -699,12 +751,6 @@ pub(super) fn push_fmt_num(out: &mut String, v: f32) {
     }
 }
 
-pub(super) fn fmt_num(v: f32) -> String {
-    let mut out = String::new();
-    push_fmt_num(&mut out, v);
-    out
-}
-
 pub(super) fn push_fmt_num_list(out: &mut String, nums: &[f32]) {
     for (i, &n) in nums.iter().enumerate() {
         if i > 0 {
@@ -712,10 +758,4 @@ pub(super) fn push_fmt_num_list(out: &mut String, nums: &[f32]) {
         }
         push_fmt_num(out, n);
     }
-}
-
-pub(super) fn fmt_num_list(nums: &[f32]) -> String {
-    let mut out = String::with_capacity(nums.len().saturating_mul(6));
-    push_fmt_num_list(&mut out, nums);
-    out
 }

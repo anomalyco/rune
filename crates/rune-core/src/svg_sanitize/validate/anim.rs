@@ -2,18 +2,17 @@
 //! `<animate>`, `<animateTransform>` and `<set>` attribute validators for
 //! [`super::super::sanitize_svg`].
 
-use std::borrow::Cow;
-
+use super::super::scratch::{AttrBuf, RawAttrBuf, WorkScratch};
 use super::super::values::{
-    bad_attr, fmt_num, fmt_num_list, limit_attr, parse_clock, parse_finite, parse_numbers,
-    push_fmt_num, push_fmt_num_list, validate_dasharray, validate_dasharray_into,
+    bad_attr, limit_attr, parse_clock, parse_finite, parse_numbers_into, push_fmt_num,
+    push_fmt_num_list, validate_dasharray_into,
 };
 use super::super::{AnimKind, SanitizeResult, SvgDiagnostic, SvgDiagnosticKind, SvgLimits};
 use super::check_forbidden_attr;
 
-fn exact_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> SanitizeResult<String> {
+fn exact_enum<'a>(tag: &str, attr: &str, val: &'a str, ok: &[&str]) -> SanitizeResult<&'a str> {
     if ok.contains(&val) {
-        Ok(val.to_owned())
+        Ok(val)
     } else {
         Err(bad_attr(
             tag,
@@ -23,13 +22,14 @@ fn exact_enum(tag: &str, attr: &str, val: &str, ok: &[&str]) -> SanitizeResult<S
     }
 }
 
-fn parse_clock_attr(
+fn push_clock_attr(
     tag: &str,
     attr: &str,
     val: &str,
     min: f32,
     max: f32,
-) -> SanitizeResult<String> {
+    out: &mut String,
+) -> SanitizeResult<()> {
     let secs = parse_clock(tag, attr, val)?;
     if !(min..=max).contains(&secs) {
         return Err(limit_attr(
@@ -38,20 +38,20 @@ fn parse_clock_attr(
             format!("{attr} {val:?} out of bounds on <{tag}>"),
         ));
     }
-    let mut s = fmt_num(secs);
-    s.push('s');
-    Ok(s)
+    push_fmt_num(out, secs);
+    out.push('s');
+    Ok(())
 }
 
-fn validate_keyframe_list(
+fn validate_keyframe_list_into(
     tag: &str,
     attr: &str,
     val: &str,
     limits: &SvgLimits,
     empty_err: Option<&str>,
+    clean: &mut String,
     mut push_item: impl FnMut(&str, &mut String) -> SanitizeResult<()>,
-) -> SanitizeResult<String> {
-    let mut clean = String::with_capacity(val.len());
+) -> SanitizeResult<()> {
     let mut count = 0usize;
     for (raw_count, p) in val.split(';').enumerate() {
         if raw_count > limits.max_keyframes {
@@ -75,7 +75,7 @@ fn validate_keyframe_list(
         if count > 0 {
             clean.push(';');
         }
-        push_item(p, &mut clean)?;
+        push_item(p, clean)?;
         count += 1;
     }
     if count == 0 {
@@ -85,29 +85,31 @@ fn validate_keyframe_list(
         );
         return Err(bad_attr(tag, attr, msg));
     }
-    Ok(clean)
+    Ok(())
 }
 
 pub(in super::super) fn validate_anim(
     kind: AnimKind,
-    attrs: &[(&str, Cow<'_, str>)],
+    src: &str,
+    attrs: &RawAttrBuf,
+    out: &mut AttrBuf,
+    work: &mut WorkScratch,
     limits: &SvgLimits,
-) -> SanitizeResult<Vec<(&'static str, String)>> {
+) -> SanitizeResult<()> {
+    out.clear();
     let tag = kind.tag();
     let is_dasharray = kind != AnimKind::AnimateTransform
         && attrs
-            .iter()
+            .iter(src)
             .find(|(k, _)| *k == "attributeName")
             .is_some_and(|(_, v)| v == "stroke-dasharray");
-    let mut out = Vec::new();
     let mut has_attr = false;
     let mut has_dur = false;
     let mut has_values_or_to = false;
 
-    for (name, val) in attrs {
-        let val: &str = val;
-        check_forbidden_attr(tag, name, val)?;
-        match *name {
+    for (name, val) in attrs.iter(src) {
+        check_forbidden_attr(tag, name, val, work)?;
+        match name {
             "attributeName" => {
                 let ok = match kind {
                     AnimKind::AnimateTransform => val == "transform",
@@ -142,7 +144,7 @@ pub(in super::super) fn validate_anim(
                     ));
                 }
                 has_attr = true;
-                out.push(("attributeName", val.to_owned()));
+                out.push("attributeName", val);
             }
             "type" if kind == AnimKind::AnimateTransform => {
                 if !matches!(
@@ -155,31 +157,34 @@ pub(in super::super) fn validate_anim(
                         format!("disallowed type {val:?} on <{tag}>"),
                     ));
                 }
-                out.push(("type", val.to_owned()));
+                out.push("type", val);
             }
             "dur" => {
-                let dur = if kind == AnimKind::Set && val.trim() == "indefinite" {
-                    "indefinite".to_owned()
+                if kind == AnimKind::Set && val.trim() == "indefinite" {
+                    out.push("dur", "indefinite");
                 } else {
-                    parse_clock_attr(tag, "dur", val, limits.min_dur_secs, limits.max_clock_secs)?
-                };
+                    out.try_push_with("dur", |buf| {
+                        push_clock_attr(tag, "dur", val, limits.min_dur_secs, limits.max_clock_secs, buf)
+                    })?;
+                }
                 has_dur = true;
-                out.push(("dur", dur));
             }
             "begin" => {
-                let begin = parse_clock_attr(
-                    tag,
-                    "begin",
-                    val,
-                    -limits.max_clock_secs,
-                    limits.max_clock_secs,
-                )?;
-                out.push(("begin", begin));
+                out.try_push_with("begin", |buf| {
+                    push_clock_attr(
+                        tag,
+                        "begin",
+                        val,
+                        -limits.max_clock_secs,
+                        limits.max_clock_secs,
+                        buf,
+                    )
+                })?;
             }
             "repeatCount" => {
                 let t = val.trim();
                 if t == "indefinite" {
-                    out.push(("repeatCount", "indefinite".to_owned()));
+                    out.push("repeatCount", "indefinite");
                 } else {
                     let n = parse_finite(tag, "repeatCount", t)?;
                     if !(0.001..=limits.max_repeat_count).contains(&n) {
@@ -189,10 +194,10 @@ pub(in super::super) fn validate_anim(
                             format!("invalid repeatCount {val:?} on <{tag}>"),
                         ));
                     }
-                    out.push(("repeatCount", fmt_num(n)));
+                    out.push_with("repeatCount", |buf| push_fmt_num(buf, n));
                 }
             }
-            "calcMode" => out.push((
+            "calcMode" => out.push(
                 "calcMode",
                 exact_enum(
                     tag,
@@ -200,41 +205,44 @@ pub(in super::super) fn validate_anim(
                     val,
                     &["linear", "discrete", "spline", "paced"],
                 )?,
-            )),
-            "fill" => out.push(("fill", exact_enum(tag, "fill", val, &["freeze", "remove"])?)),
-            "additive" => out.push((
+            ),
+            "fill" => out.push("fill", exact_enum(tag, "fill", val, &["freeze", "remove"])?),
+            "additive" => out.push(
                 "additive",
                 exact_enum(tag, "additive", val, &["replace", "sum"])?,
-            )),
+            ),
             "values" => {
-                let clean = validate_keyframe_list(
-                    tag,
-                    "values",
-                    val,
-                    limits,
-                    Some("empty values"),
-                    |p, clean| {
-                        if is_dasharray {
-                            validate_dasharray_into(tag, p, limits, clean)
-                        } else {
-                            let nums = parse_numbers(tag, "values", p, 3)?;
-                            if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
-                                return Err(bad_attr(
-                                    tag,
-                                    "values",
-                                    format!("invalid keyframe value {p:?} on <{tag}>"),
-                                ));
+                let nums = &mut work.nums;
+                out.try_push_with("values", |buf| {
+                    validate_keyframe_list_into(
+                        tag,
+                        "values",
+                        val,
+                        limits,
+                        Some("empty values"),
+                        buf,
+                        |p, clean| {
+                            if is_dasharray {
+                                validate_dasharray_into(tag, p, limits, clean)
+                            } else {
+                                parse_numbers_into(tag, "values", p, 3, nums)?;
+                                if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
+                                    return Err(bad_attr(
+                                        tag,
+                                        "values",
+                                        format!("invalid keyframe value {p:?} on <{tag}>"),
+                                    ));
+                                }
+                                push_fmt_num_list(clean, nums);
+                                Ok(())
                             }
-                            push_fmt_num_list(clean, &nums);
-                            Ok(())
-                        }
-                    },
-                )?;
+                        },
+                    )
+                })?;
                 has_values_or_to = true;
-                out.push(("values", clean));
             }
             "from" | "to" | "by" => {
-                let key = match *name {
+                let key = match name {
                     "from" => "from",
                     "to" => "to",
                     _ => "by",
@@ -247,29 +255,25 @@ pub(in super::super) fn validate_anim(
                             format!("'by' is not supported for stroke-dasharray on <{tag}>"),
                         ));
                     }
-                    let clean = validate_dasharray(tag, val, limits)?;
-                    if key != "from" {
-                        has_values_or_to = true;
-                    }
-                    out.push((key, clean));
+                    out.try_push_with(key, |buf| validate_dasharray_into(tag, val, limits, buf))?;
                 } else {
-                    let nums = parse_numbers(tag, key, val, 3)?;
-                    if nums.is_empty() || nums.iter().any(|&n| n.abs() > 36_000.0) {
+                    parse_numbers_into(tag, key, val, 3, &mut work.nums)?;
+                    if work.nums.is_empty() || work.nums.iter().any(|&n| n.abs() > 36_000.0) {
                         return Err(bad_attr(
                             tag,
                             key,
                             format!("invalid {name} {val:?} on <{tag}>"),
                         ));
                     }
-                    if key != "from" {
-                        has_values_or_to = true;
-                    }
-                    out.push((key, fmt_num_list(&nums)));
+                    out.push_with(key, |buf| push_fmt_num_list(buf, &work.nums));
+                }
+                if key != "from" {
+                    has_values_or_to = true;
                 }
             }
             "keyTimes" => {
-                let clean =
-                    validate_keyframe_list(tag, "keyTimes", val, limits, None, |p, clean| {
+                out.try_push_with("keyTimes", |buf| {
+                    validate_keyframe_list_into(tag, "keyTimes", val, limits, None, buf, |p, clean| {
                         let n = parse_finite(tag, "keyTimes", p)?;
                         if !(0.0..=1.0).contains(&n) {
                             return Err(bad_attr(
@@ -280,29 +284,38 @@ pub(in super::super) fn validate_anim(
                         }
                         push_fmt_num(clean, n);
                         Ok(())
-                    })?;
-                out.push(("keyTimes", clean));
+                    })
+                })?;
             }
             "keySplines" => {
-                let clean =
-                    validate_keyframe_list(tag, "keySplines", val, limits, None, |p, clean| {
-                        let nums = parse_numbers(tag, "keySplines", p, 4)?;
-                        if nums.len() != 4
-                            || !(0.0..=1.0).contains(&nums[0])
-                            || !(0.0..=1.0).contains(&nums[2])
-                            || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[1])
-                            || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[3])
-                        {
-                            return Err(bad_attr(
-                                tag,
-                                "keySplines",
-                                format!("invalid keySplines segment {p:?} on <{tag}>"),
-                            ));
-                        }
-                        push_fmt_num_list(clean, &nums);
-                        Ok(())
-                    })?;
-                out.push(("keySplines", clean));
+                let nums = &mut work.nums;
+                out.try_push_with("keySplines", |buf| {
+                    validate_keyframe_list_into(
+                        tag,
+                        "keySplines",
+                        val,
+                        limits,
+                        None,
+                        buf,
+                        |p, clean| {
+                            parse_numbers_into(tag, "keySplines", p, 4, nums)?;
+                            if nums.len() != 4
+                                || !(0.0..=1.0).contains(&nums[0])
+                                || !(0.0..=1.0).contains(&nums[2])
+                                || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[1])
+                                || !(limits.min_spline_y..=limits.max_spline_y).contains(&nums[3])
+                            {
+                                return Err(bad_attr(
+                                    tag,
+                                    "keySplines",
+                                    format!("invalid keySplines segment {p:?} on <{tag}>"),
+                                ));
+                            }
+                            push_fmt_num_list(clean, nums);
+                            Ok(())
+                        },
+                    )
+                })?;
             }
             "id" | "attributeType" => {}
             other => {
@@ -322,5 +335,5 @@ pub(in super::super) fn validate_anim(
             format!("incomplete <{tag}> element"),
         ));
     }
-    Ok(out)
+    Ok(())
 }
