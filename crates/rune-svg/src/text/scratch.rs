@@ -8,6 +8,8 @@ use rune_font::{
 
 use crate::path_stroke::PathBuilder;
 
+use super::layout::TextLayoutScratch;
+
 /// Maximum number of compiled [`ShapePlan`] entries retained for a single SVG compile pass.
 pub(crate) const SHAPE_PLAN_CACHE_CAP: usize = 16;
 
@@ -173,15 +175,16 @@ impl ShapePlanCache {
     }
 }
 
-/// Per-compile text shaping and glyph outlining scratch owned by `CompileEngine` and dropped when
-/// compilation finishes (zero retained RSS after compile; zero heap allocations for SVGs with no
-/// text elements).
+/// Per-compile text shaping, glyph outlining, and layout scratch owned by `CompileEngine` and
+/// dropped when compilation finishes (zero retained RSS after compile; zero heap allocations for
+/// SVGs with no text elements).
 #[derive(Debug, Default)]
 pub(crate) struct TextCompileScratch {
     pub(crate) plans: ShapePlanCache,
     pub(crate) shape: ShapeBuffer,
     pub(crate) glyph: GlyphScratch,
     pub(crate) coords_heap: Vec<F2Dot14>,
+    pub(crate) layout: TextLayoutScratch,
 }
 
 impl TextCompileScratch {
@@ -193,6 +196,7 @@ impl TextCompileScratch {
             shape: ShapeBuffer::new(),
             glyph: GlyphScratch::new(),
             coords_heap: Vec::new(),
+            layout: TextLayoutScratch::new(),
         }
     }
 }
