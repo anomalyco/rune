@@ -55,8 +55,82 @@ fn push_always_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &s
     writeln!(out, "pub(crate) const {name}: &str = {min:?};").unwrap();
 }
 
-fn push_full_only_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str) {
-    let min = wgsl_minify::minify(src);
+const SPATIAL_PREAMBLE_PREFIXES: [&str; 6] = [
+    "struct Globals{",
+    "@group(0)@binding(0)var<uniform>g:Globals;",
+    "struct SpatialNode{",
+    "struct SpatialTable{",
+    "@group(0)@binding(7)var<uniform>spatial:SpatialTable;",
+    "fn eval_spatial(",
+];
+
+fn extract_top_level_decl<'a>(src: &'a str, prefix: &str) -> &'a str {
+    let bytes = src.as_bytes();
+    let mut depth = 0usize;
+    let mut start = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if depth == 0 && bytes[i..].starts_with(prefix.as_bytes()) {
+            assert!(start.is_none(), "shader.wgsl contains duplicate `{prefix}`");
+            start = Some(i);
+        }
+        match b {
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let start = start.unwrap_or_else(|| panic!("shader.wgsl missing `{prefix}`"));
+    depth = 0;
+    for &b in prefix.as_bytes() {
+        match b {
+            b'{' | b'(' => depth += 1,
+            b'}' | b')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+    }
+    let mut j = start + prefix.len();
+    if prefix.ends_with(';') && depth == 0 {
+        return &src[start..j];
+    }
+    let mut in_brace = prefix.contains('{');
+    while j < bytes.len() {
+        match bytes[j] {
+            b'{' => {
+                in_brace = true;
+                depth += 1;
+            }
+            b'(' => depth += 1,
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                if in_brace && depth == 0 {
+                    let end = if bytes.get(j + 1) == Some(&b';') { j + 2 } else { j + 1 };
+                    return &src[start..end];
+                }
+            }
+            b')' => depth = depth.saturating_sub(1),
+            b';' if !in_brace && depth == 0 => return &src[start..=j],
+            _ => {}
+        }
+        j += 1;
+    }
+    panic!("shader.wgsl has unterminated declaration `{prefix}`");
+}
+
+fn strip_decls(name: &str, src: &str, decls: &[&str]) -> String {
+    let mut out = src.to_owned();
+    for &decl in decls {
+        assert_eq!(
+            out.matches(decl).count(),
+            1,
+            "{name} wasm32 WGSL must contain shared preamble declaration `{}` exactly once",
+            decl.chars().take(48).collect::<String>()
+        );
+        out = out.replacen(decl, "", 1);
+    }
+    out
+}
+
+fn push_full_only_wgsl_min(out: &mut String, doc: &str, name: &str, file: &str, min: &str) {
     writeln!(out, "/// {doc}").unwrap();
     writeln!(out, "#[cfg(all(not(target_arch = \"wasm32\"), not({LEAN_NATIVE_CFG})))]").unwrap();
     writeln!(out, "pub(crate) const {name}: &str = include_str!(\"shaders/{file}\");").unwrap();
@@ -64,10 +138,15 @@ fn push_full_only_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src:
     writeln!(out, "pub(crate) const {name}: &str = {min:?};").unwrap();
 }
 
-fn push_sentinel_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str, b3: &str) {
-    push_full_only_wgsl(out, doc, name, file, src);
+fn push_sentinel_wgsl_min(out: &mut String, doc: &str, name: &str, file: &str, min: &str, b3: &str) {
+    push_full_only_wgsl_min(out, doc, name, file, min);
     writeln!(out, "#[cfg({LEAN_NATIVE_CFG})]").unwrap();
     writeln!(out, "pub(crate) const {name}: &str = \"{b3}\";").unwrap();
+}
+
+fn push_sentinel_wgsl(out: &mut String, doc: &str, name: &str, file: &str, src: &str, b3: &str) {
+    let min = wgsl_minify::minify(src);
+    push_sentinel_wgsl_min(out, doc, name, file, &min, b3);
 }
 
 fn push_pinned_target_wgsl(
@@ -161,7 +240,17 @@ fn render_uber_wgsl_gen(root: &Path) -> String {
     let outline_branch_native = precompiled_check::OUTLINE_BRANCH;
     let glyph_branch_wasm = wgsl_minify::minify(glyph_branch_native);
     let outline_branch_wasm = wgsl_minify::minify(outline_branch_native);
-    let shader_wasm = wgsl_minify::minify(&wgsl.shader);
+    let shader_wasm_raw = wgsl_minify::minify(&wgsl.shader);
+    let spatial_decls = SPATIAL_PREAMBLE_PREFIXES.map(|p| extract_top_level_decl(&shader_wasm_raw, p));
+    let spatial_preamble = spatial_decls.concat();
+    let shader_wasm = strip_decls("SHADER", &shader_wasm_raw, &spatial_decls);
+    let outline_wasm = wgsl_minify::minify(&wgsl.outline);
+    let glyph_compact_wasm =
+        strip_decls("GLYPH_COMPACT", &wgsl_minify::minify(&wgsl.glyph_compact), &spatial_decls);
+    let glyph_compact_lcd_wasm =
+        strip_decls("GLYPH_COMPACT_LCD", &wgsl_minify::minify(&wgsl.glyph_compact_lcd), &spatial_decls);
+    let glyph_lcd_atlas_wasm =
+        strip_decls("GLYPH_LCD_ATLAS", &wgsl_minify::minify(&wgsl.glyph_lcd_atlas), &spatial_decls);
     assert_eq!(
         wgsl.shader.matches(glyph_branch_native).count(),
         1,
@@ -172,6 +261,21 @@ fn render_uber_wgsl_gen(root: &Path) -> String {
         1,
         "minified shader.wgsl must hold Windfoil's anchor `{glyph_branch_wasm}` exactly once"
     );
+    assert_eq!(
+        wgsl_minify::minify(crate::shader_consts::PINNED_KIND_OFF_DECL),
+        crate::uber_wgsl::PINNED_OFF_WASM
+    );
+    assert_eq!(
+        wgsl_minify::minify(crate::shader_consts::FS_ENTRY_DECL),
+        crate::uber_wgsl::FS_ENTRY_WASM
+    );
+    assert_eq!(
+        wgsl_minify::minify(crate::shader_consts::OUTLINE_SUBPIXEL_OFF_DECL),
+        crate::uber_wgsl::SUBPIXEL_OFF_WASM
+    );
+    assert_eq!(shader_wasm.matches(crate::uber_wgsl::PINNED_OFF_WASM).count(), 1);
+    assert_eq!(shader_wasm.matches(crate::uber_wgsl::FS_ENTRY_WASM).count(), 1);
+    assert_eq!(outline_wasm.matches(crate::uber_wgsl::SUBPIXEL_OFF_WASM).count(), 1);
 
     let classic_hash = &uber.classic_hash;
     let windfoil_hash = &uber.windfoil_hash;
@@ -205,17 +309,20 @@ fn render_uber_wgsl_gen(root: &Path) -> String {
     out.push_str(GENERATED_HEADER);
 
     push_always_wgsl(&mut out, "Shared clip helpers (`clip.wgsl`), embedded once.", "CLIP", "clip.wgsl", &wgsl.clip);
-    push_full_only_wgsl(&mut out, "Uber shader body (`shader.wgsl`), embedded once when runtime WGSL compilation is enabled.", "SHADER", "shader.wgsl", &wgsl.shader);
-    push_full_only_wgsl(&mut out, "Windfoil outline glyph shader (`outline.wgsl`), embedded once when runtime WGSL compilation is enabled.", "OUTLINE", "outline.wgsl", &wgsl.outline);
+    writeln!(out, "/// Shared `Globals`, `SpatialNode`, `SpatialTable`, and `eval_spatial` preamble, embedded once on `wasm32`.").unwrap();
+    writeln!(out, "#[cfg(target_arch = \"wasm32\")]").unwrap();
+    writeln!(out, "pub(crate) const SPATIAL_PREAMBLE: &str = {spatial_preamble:?};").unwrap();
+    push_full_only_wgsl_min(&mut out, "Uber shader body (`shader.wgsl`), embedded once when runtime WGSL compilation is enabled.", "SHADER", "shader.wgsl", &shader_wasm);
+    push_full_only_wgsl_min(&mut out, "Windfoil outline glyph shader (`outline.wgsl`), embedded once when runtime WGSL compilation is enabled.", "OUTLINE", "outline.wgsl", &outline_wasm);
     push_sentinel_wgsl(&mut out, "Surface alpha shader (`surface_alpha.wgsl`), embedded once (or pre-hashed sentinel on lean native).", "SURFACE_ALPHA", "surface_alpha.wgsl", &wgsl.surface_alpha, &b3(&wgsl.surface_alpha));
     push_pinned_target_wgsl(&mut out, "Specialized fast-path `Kind::Image` shader (`image_fast.wgsl`), embedded on pinned-pipeline and test targets (or sentinel on lean native).", "IMAGE_FAST", "image_fast.wgsl", &wgsl.image_fast, &b3(&wgsl.image_fast));
-    push_sentinel_wgsl(&mut out, "Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_COMPACT", "glyph_compact.wgsl", &wgsl.glyph_compact, &b3(&format!("{}\n{}", wgsl.clip, wgsl.glyph_compact)));
+    push_sentinel_wgsl_min(&mut out, "Specialized 24 B compact gray-glyph shader (`glyph_compact.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_COMPACT", "glyph_compact.wgsl", &glyph_compact_wasm, &b3(&format!("{}\n{}", wgsl.clip, wgsl.glyph_compact)));
     push_sentinel_wgsl(&mut out, "Standalone SIMD32 unfaded 24 B compact gray-glyph shader (`glyph_compact_unfaded.wgsl`).", "GLYPH_COMPACT_UNFADED", "glyph_compact_unfaded.wgsl", &wgsl.glyph_compact_unfaded, &b3(&wgsl.glyph_compact_unfaded));
     push_pinned_target_wgsl(&mut out, "Write-only flat opaque `Kind::Rect` shader (`rect_opaque.wgsl`), embedded on pinned-pipeline and test targets (or sentinel on lean native).", "RECT_OPAQUE", "rect_opaque.wgsl", &wgsl.rect_opaque, &b3(&wgsl.rect_opaque));
     push_sentinel_wgsl(&mut out, "Fast solid/circular-rounded `Kind::Rect` shader (`rect_fast.wgsl`, or pre-hashed sentinel on lean native).", "RECT_FAST", "rect_fast.wgsl", &wgsl.rect_fast, &b3(&wgsl.rect_fast));
-    push_sentinel_wgsl(&mut out, "Specialized 24 B compact LCD-glyph shader (`glyph_compact_lcd.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_COMPACT_LCD", "glyph_compact_lcd.wgsl", &wgsl.glyph_compact_lcd, &b3(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd)));
+    push_sentinel_wgsl_min(&mut out, "Specialized 24 B compact LCD-glyph shader (`glyph_compact_lcd.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_COMPACT_LCD", "glyph_compact_lcd.wgsl", &glyph_compact_lcd_wasm, &b3(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_compact_lcd)));
     push_sentinel_wgsl(&mut out, "Standalone SIMD32 unfaded 24 B compact LCD-glyph shader (`glyph_compact_lcd_unfaded.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_COMPACT_LCD_UNFADED", "glyph_compact_lcd_unfaded.wgsl", &wgsl.glyph_compact_lcd_unfaded, &b3(&format!("enable dual_source_blending;\n{}", wgsl.glyph_compact_lcd_unfaded)));
-    push_sentinel_wgsl(&mut out, "Specialized outline-free dual-source LCD atlas shader (`glyph_lcd_atlas.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_LCD_ATLAS", "glyph_lcd_atlas.wgsl", &wgsl.glyph_lcd_atlas, &b3(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas)));
+    push_sentinel_wgsl_min(&mut out, "Specialized outline-free dual-source LCD atlas shader (`glyph_lcd_atlas.wgsl`, or pre-hashed sentinel on lean native).", "GLYPH_LCD_ATLAS", "glyph_lcd_atlas.wgsl", &glyph_lcd_atlas_wasm, &b3(&format!("enable dual_source_blending;\n{}\n{}", wgsl.clip, wgsl.glyph_lcd_atlas)));
 
     write!(
         out,
