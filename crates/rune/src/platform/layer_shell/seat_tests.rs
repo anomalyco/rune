@@ -602,7 +602,7 @@ fn late_keyboard_overlay_receives_cached_keymap_modifiers_and_repeat_info() -> s
             ov2_in.len()
         );
     }
-    assert_eq!(counts.wait_for(|_| true).get_keyboard, 1);
+    assert_eq!(counts.wait_for(|c| c.get_keyboard >= 1).get_keyboard, 1);
 
     drop(ov2);
     drop(ov1);

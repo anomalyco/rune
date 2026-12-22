@@ -404,6 +404,8 @@ fn definite_height_wrapped_2k_list_parity_resize_scroll_and_deferred_text() {
 
 #[test]
 fn direct_scroll_children_definite_height_culls_and_matches_unculled() {
+    // Keep paint culling inside the 0.30 * vp_h mandatory band so a 2 ms outward-overscan yield cannot lag spatial `cull_local_rect` (0.50 * vp_h + 2 px).
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let state = ListState {
         count: 500,
         tick: 0,
@@ -904,6 +906,8 @@ fn offscreen_highlight_reveal_materializes_and_scrolls_into_view() {
         )
     }
 
+    // Keep paint culling inside the 0.30 * vp_h mandatory band so a 2 ms outward-overscan yield cannot lag spatial `cull_local_rect` (0.50 * vp_h + 2 px).
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     let mut culled = Runtime::new((), hl_view, (960.0, 600.0), Env::new(true, 2.0));
     let mut reference = Runtime::new((), hl_view, (960.0, 600.0), Env::new(true, 2.0));
     reference
