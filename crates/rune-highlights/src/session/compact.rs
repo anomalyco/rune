@@ -240,8 +240,18 @@ impl CompactDoc {
         max_bytes: Option<usize>,
         out: &mut Vec<(Range<usize>, Token)>,
     ) {
-        let est = (self.line_tok_starts[end] as usize)
-            .saturating_sub(self.line_tok_starts[start] as usize);
+        let est = match max_bytes {
+            Some(limit) if limit < MAX_PACKED_OFFSET => (start..end).fold(0usize, |acc, line| {
+                if self.line_range(line).is_some_and(|r| r.end - r.start <= limit) {
+                    acc.saturating_add(
+                        self.line_tok_starts[line + 1].saturating_sub(self.line_tok_starts[line]) as usize,
+                    )
+                } else {
+                    acc
+                }
+            }),
+            _ => self.line_tok_starts[end].saturating_sub(self.line_tok_starts[start]) as usize,
+        };
         out.reserve(est);
         for line in start..end {
             let Some(range) = self.line_range(line) else { continue };

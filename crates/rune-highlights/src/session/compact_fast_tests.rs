@@ -293,6 +293,7 @@ fn auto_doc_tokens_in_lines_matches_line_tokens_pending_and_ready() {
     let cfg = SessionConfig::new().with_max_line_bytes(Some(36));
     let mut session = HighlightSession::with_config(Lang::AUTO, src, cfg);
     let lc = session.line_count();
+    #[allow(clippy::reversed_empty_ranges)] // intentional inverted range
     let ranges = [0..0, 0..1, 1..3, 2..lc, 4..2, lc..lc + 2, 0..lc];
     assert_doc_tokens_parity(&mut session, &ranges);
     session.step(0..2, StepBudget::lines(2));
@@ -310,6 +311,7 @@ fn live_and_compact_doc_tokens_and_line_tokens_match_exactly() {
     let cfg = SessionConfig::new().with_max_line_bytes(Some(48));
     let mut live = HighlightSession::with_config(Lang::from_name("rust").unwrap(), src, cfg);
     let lc = live.line_count();
+    #[allow(clippy::reversed_empty_ranges)] // intentional inverted range
     let ranges = [0..0, 0..1, 0..2, 1..4, 2..lc, 5..2, lc..lc + 4, 0..lc];
     live.step(0..2, StepBudget::lines(2));
     assert_doc_tokens_parity(&mut live, &ranges);
@@ -327,6 +329,19 @@ fn live_and_compact_doc_tokens_and_line_tokens_match_exactly() {
     for (i, want) in live_lines.iter().enumerate() {
         assert_eq!(live.line_tokens(i), *want, "compact line {i}");
     }
+    // All-filtered ranges must stay empty with zero allocation (`reserve(0)` never allocates).
+    let skipped = live.doc_tokens_in_lines(3..4);
+    assert!(skipped.is_empty() && skipped.capacity() == 0);
+    live.set_config(SessionConfig::new().with_max_line_bytes(Some(0)));
+    let all_filtered = live.doc_tokens_in_lines(0..lc);
+    assert!(all_filtered.is_empty() && all_filtered.capacity() == 0);
+    live.set_config(SessionConfig::new().with_max_line_bytes(None));
+    let unfiltered = live.doc_tokens_in_lines(0..lc);
+    assert!(!unfiltered.is_empty() && !live.doc_tokens_in_lines(3..4).is_empty());
+    live.set_config(SessionConfig::new().with_max_line_bytes(Some(MAX_PACKED_OFFSET)));
+    assert_eq!(live.doc_tokens_in_lines(0..lc), unfiltered);
+    live.set_config(SessionConfig::new().with_max_line_bytes(Some(usize::MAX)));
+    assert_eq!(live.doc_tokens_in_lines(0..lc), unfiltered);
     let mut plain = HighlightSession::new(Lang::PLAIN, src);
     assert!(plain.doc_tokens_in_lines(0..plain.line_count()).is_empty());
 }
