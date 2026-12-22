@@ -42,14 +42,15 @@ pub struct FitLine {
     pub width: f32,
 }
 
-/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`.
-pub fn plan_total_fit(
+/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`,
+/// returning entries in strictly ascending `(para_idx, line_in_para)` order with no duplicate keys.
+pub(crate) fn plan_total_fit_vec(
     shaped: &ShapedParagraph,
     text: &str,
     cfg: &TotalFitConfig<'_>,
     room_for: impl Fn(usize, bool) -> Option<f32>,
-) -> FxHashMap<(usize, usize), FitLine> {
-    let mut out = FxHashMap::default();
+) -> Vec<((usize, usize), FitLine)> {
+    let mut out = Vec::new();
     let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
     let mut para_idx = 0_usize;
     let mut glue_next = false;
@@ -117,6 +118,16 @@ pub fn plan_total_fit(
     }
     para.finish(para_idx, &room_for, &mut out);
     out
+}
+
+/// Solves total-fit line breaks directly over [`ShapedParagraph`] using `rune_justify::solve`.
+pub fn plan_total_fit(
+    shaped: &ShapedParagraph,
+    text: &str,
+    cfg: &TotalFitConfig<'_>,
+    room_for: impl Fn(usize, bool) -> Option<f32>,
+) -> FxHashMap<(usize, usize), FitLine> {
+    plan_total_fit_vec(shaped, text, cfg, room_for).into_iter().collect()
 }
 
 enum NoWrapRanges<'a> {
@@ -230,7 +241,7 @@ impl FitBuilder {
     fn flush_gap(&mut self) {
         if self.gap.1 > 0 { self.p.push_gap(self.gap.0, self.gap.1); self.gap = (0.0, 0); }
     }
-    fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut FxHashMap<(usize, usize), FitLine>) {
+    fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut Vec<((usize, usize), FitLine)>) {
         // Only attach trailing spaces to a word if no words were pushed yet (all-space paragraph);
         // after a real word ("word " / "hello   "), trailing spaces hang and must NOT emit an
         // ungapped trailing word without a preceding `push_gap`.
@@ -250,7 +261,7 @@ impl FitBuilder {
         let base = f64::from(self.base);
         let mut push = |k: usize, start: usize, end: usize, spacing: f64| {
             let (nat, sp) = (self.p.natural(start, end), self.p.opportunities(start, end));
-            out.insert((para_idx, k), FitLine { cap: (nat + sp * base) as f32 + 0.5, width: (nat + sp * spacing) as f32 });
+            out.push(((para_idx, k), FitLine { cap: (nat + sp * base) as f32 + 0.5, width: (nat + sp * spacing) as f32 }));
         };
         let (Some(first), Some(rest)) = (room_for(para_idx, true), room_for(para_idx, false)) else {
             push(0, 0, self.p.len(), 0.0);
