@@ -349,6 +349,58 @@ struct PinnedCollectCtx<'a> {
 }
 
 impl RuntimeCore {
+    /// Collects all selected pieces and `CopyJoin` plain text between two pinned offscreen
+    /// endpoints inside the same row of virtual list `vi`. Returns `None` when the endpoints lie
+    /// in different rows or either pin slot is absent.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn collect_same_pinned_row(
+        &self,
+        vi: usize,
+        ti0: usize,
+        first_byte: usize,
+        ti1: usize,
+        last_byte: usize,
+        g_path: &str,
+        base_path: Option<&str>,
+    ) -> Option<(Vec<SelectedText>, String, bool)> {
+        let (_, v) = self.commit.virtuals.iter().nth(vi)?;
+        let kept = v.selection.pins.texts();
+        let row_key = &kept.get(ti0)?.row_key;
+        if &kept.get(ti1)?.row_key != row_key {
+            return None;
+        }
+        let (first_end, last_end) = (EndRef::Offscreen(vi, ti0), EndRef::Offscreen(vi, ti1));
+        let (first_ord, last_ord) = (self.tree_order(first_end), self.tree_order(last_end));
+        let (mut texts, mut out, mut byte_capped) = (Vec::new(), CopyJoin::default(), false);
+        for (ti, t) in kept.iter().enumerate() {
+            if &t.row_key != row_key || t.group_path.as_deref() != Some(g_path) {
+                continue;
+            }
+            let end_ref = EndRef::Offscreen(vi, ti);
+            let ord = self.tree_order(end_ref);
+            if ord < first_ord || ord > last_ord {
+                continue;
+            }
+            let len = t.spec.content_str().len();
+            let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
+            let b = if end_ref == last_end { last_byte.min(len) } else { len };
+            if a >= b {
+                if len == 0 {
+                    out.push_empty(&t.spec, t.tab_before);
+                }
+                continue;
+            }
+            let piece = offscreen_piece(t, a..b, base_path);
+            let capped = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
+            texts.push(piece);
+            if capped {
+                byte_capped = true;
+                break;
+            }
+        }
+        Some((texts, out.finish(), byte_capped))
+    }
+
     /// Collects only already-mounted and pinned offscreen pieces of the active virtual selection
     /// without building any unmounted rows (for `El::virtual_selection_skip_eager(true)`).
     ///
@@ -390,34 +442,15 @@ impl RuntimeCore {
 
         if let (EndRef::Offscreen(vi0, ti0), EndRef::Offscreen(vi1, ti1)) = (first_end, last_end)
             && vi0 == vi1
+            && let Some((texts, text, truncated)) =
+                self.collect_same_pinned_row(vi0, ti0, first_byte, ti1, last_byte, g_path, base_path)
         {
-            let (_, v) = self.commit.virtuals.iter().nth(vi0)?;
-            let kept = v.selection.pins.texts();
-            let row_key = &kept[ti0].row_key;
-            if self.offscreen_text(vi1, ti1).row_key == *row_key {
-                let (mut texts, mut out, mut byte_capped) = (Vec::new(), CopyJoin::default(), false);
-                for (ti, t) in kept.iter().enumerate() {
-                    if &t.row_key != row_key || t.group_path.as_deref() != Some(g_path) { continue; }
-                    let end_ref = EndRef::Offscreen(vi0, ti);
-                    let ord = self.tree_order(end_ref);
-                    if ord < first_ord || ord > last_ord { continue; }
-                    let len = t.spec.content_str().len();
-                    let a = if end_ref == first_end { first_byte.min(len) } else { 0 };
-                    let b = if end_ref == last_end { last_byte.min(len) } else { len };
-                    if a >= b {
-                        if len == 0 {
-                            out.push_empty(&t.spec, t.tab_before);
-                        }
-                        continue;
-                    }
-                    let piece = offscreen_piece(t, a..b, base_path);
-                    let capped = out.push(&t.spec, a..b, piece.text(), t.tab_before, MAX_VIRTUAL_COPY_BYTES);
-                    texts.push(piece);
-                    if capped { byte_capped = true; break; }
-                }
-                let text = out.finish();
-                return (!text.is_empty()).then_some(TextSelection { texts, text, backward: self.selection_backward(), truncated: byte_capped });
-            }
+            return (!text.is_empty()).then_some(TextSelection {
+                texts,
+                text,
+                backward: self.selection_backward(),
+                truncated,
+            });
         }
 
         let g = self.selection_live(g_path)?;

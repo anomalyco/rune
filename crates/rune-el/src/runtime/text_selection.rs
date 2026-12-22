@@ -176,16 +176,34 @@ impl VirtualDocumentCopyRange {
     pub fn list_path(&self) -> &str { &self.list_path }
 }
 
+/// Fallback payload carried by [`LazyVirtualSelection`] when an `El::virtual_document_copy`
+/// provider declines (`None`) during lazy materialization.
+enum LazyVirtualFallback {
+    /// Selection spans unmounted rows (or unpinned endpoints): only the 1–2 mounted or pinned
+    /// endpoint pieces were captured without building intermediate rows.
+    Endpoints {
+        endpoints: Box<[SelectedText]>,
+        has_middle: bool,
+    },
+    /// Every selected text was already mounted (or inside one pinned offscreen row), paired with
+    /// its exact `CopyJoin` plain text. `truncated` is `true` only when collection hit the 4 MiB
+    /// virtual-copy byte cap.
+    Collected {
+        texts: Box<[SelectedText]>,
+        text: Box<str>,
+        truncated: bool,
+    },
+}
+
 /// Cached logical endpoints for a virtual-list selection, plus an optional lazy materializer
 /// backed by [`El::virtual_document_copy`](crate::El::virtual_document_copy) so
 /// [`Tx::text_selection`](crate::Tx::text_selection) and
-/// [`SelectionChange::selection`](crate::SelectionChange::selection) never allocate full strings
-/// or build intermediate rows until a handler actually asks for them.
+/// [`SelectionChange::selection`](crate::SelectionChange::selection) never invoke the provider or
+/// build intermediate rows until a handler actually asks for them.
 #[doc(hidden)] pub struct LazyVirtualSelection {
     pub range: VirtualDocumentCopyRange,
     #[doc(hidden)] pub provider: Option<crate::el::VirtualDocumentCopy>,
-    #[doc(hidden)] pub endpoints: Box<[SelectedText]>,
-    #[doc(hidden)] pub has_middle: bool,
+    fallback: Option<Rc<LazyVirtualFallback>>,
     #[doc(hidden)] pub materialized: OnceCell<Option<Rc<TextSelection>>>,
 }
 
@@ -197,8 +215,7 @@ impl LazyVirtualSelection {
         Self {
             range,
             provider: None,
-            endpoints: Box::default(),
-            has_middle: false,
+            fallback: None,
             materialized: OnceCell::new(),
         }
     }
@@ -212,8 +229,29 @@ impl LazyVirtualSelection {
         Self {
             range,
             provider: Some(provider),
-            endpoints: endpoints.into_boxed_slice(),
-            has_middle,
+            fallback: Some(Rc::new(LazyVirtualFallback::Endpoints {
+                endpoints: endpoints.into_boxed_slice(),
+                has_middle,
+            })),
+            materialized: OnceCell::new(),
+        }
+    }
+
+    #[doc(hidden)] pub fn with_provider_collected(
+        range: VirtualDocumentCopyRange,
+        provider: crate::el::VirtualDocumentCopy,
+        texts: Vec<SelectedText>,
+        text: String,
+        truncated: bool,
+    ) -> Self {
+        Self {
+            range,
+            provider: Some(provider),
+            fallback: Some(Rc::new(LazyVirtualFallback::Collected {
+                texts: texts.into_boxed_slice(),
+                text: text.into_boxed_str(),
+                truncated,
+            })),
             materialized: OnceCell::new(),
         }
     }
@@ -223,6 +261,14 @@ impl LazyVirtualSelection {
         self.provider.is_some()
     }
 
+    fn texts_slice(&self) -> &[SelectedText] {
+        match self.fallback.as_deref() {
+            Some(LazyVirtualFallback::Endpoints { endpoints, .. }) => endpoints,
+            Some(LazyVirtualFallback::Collected { texts, .. }) => texts,
+            None => &[],
+        }
+    }
+
     /// Invokes the `virtual_document_copy` provider directly, returning `None` when absent or
     /// when the provider declines so callers holding `ViewDriver` can fall back to full
     /// collection.
@@ -230,7 +276,7 @@ impl LazyVirtualSelection {
         let provider = self.provider.as_ref()?;
         let text = (provider.call)(&self.range)?;
         Some(TextSelection {
-            texts: self.endpoints.to_vec(),
+            texts: self.texts_slice().to_vec(),
             text,
             backward: self.range.backward,
             truncated: false,
@@ -246,16 +292,10 @@ impl LazyVirtualSelection {
             .get_or_init(|| {
                 let (text, truncated) = match (provider.call)(&self.range) {
                     Some(text) => (text, false),
-                    None => {
-                        let fallback = self.fallback_text();
-                        if fallback.is_empty() {
-                            return None;
-                        }
-                        (fallback, self.has_middle)
-                    }
+                    None => self.fallback_text()?,
                 };
                 Some(Rc::new(TextSelection {
-                    texts: self.endpoints.to_vec(),
+                    texts: self.texts_slice().to_vec(),
                     text,
                     backward: self.range.backward,
                     truncated,
@@ -264,16 +304,24 @@ impl LazyVirtualSelection {
             .as_deref()
     }
 
-    fn fallback_text(&self) -> String {
-        match &*self.endpoints {
-            [] => String::new(),
-            [only] => only.text.clone(),
-            [first, last, ..] => match (first.text.is_empty(), last.text.is_empty()) {
-                (true, true) => String::new(),
-                (false, true) => first.text.clone(),
-                (true, false) => last.text.clone(),
-                (false, false) => format!("{}\n{}", first.text, last.text),
-            },
+    fn fallback_text(&self) -> Option<(String, bool)> {
+        match self.fallback.as_deref()? {
+            LazyVirtualFallback::Collected { text, truncated, .. } => {
+                (!text.is_empty() || *truncated).then(|| (text.to_string(), *truncated))
+            }
+            LazyVirtualFallback::Endpoints { endpoints, has_middle } => {
+                let text = match &**endpoints {
+                    [] => String::new(),
+                    [only] => only.text.clone(),
+                    [first, last, ..] => match (first.text.is_empty(), last.text.is_empty()) {
+                        (true, true) => String::new(),
+                        (false, true) => first.text.clone(),
+                        (true, false) => last.text.clone(),
+                        (false, false) => format!("{}\n{}", first.text, last.text),
+                    },
+                };
+                (!text.is_empty()).then_some((text, *has_middle))
+            }
         }
     }
 }
@@ -304,7 +352,10 @@ impl SelectionChange {
     }
     /// The whole selection while any of it is inside the element, `None` otherwise. When the
     /// selection is covered by [`El::virtual_document_copy`](crate::El::virtual_document_copy),
-    /// the string is materialized lazily on first read without building intermediate rows.
+    /// invoking the copy provider stays lazy (cached in `OnceCell`) on first read without
+    /// building intermediate rows, while mounted and single-pinned-row fallback pieces and strings
+    /// are materialized when the snapshot is built so a declining provider preserves complete text
+    /// without retaining live tree borrows.
     pub fn selection(&self) -> Option<&TextSelection> {
         self.selection
             .as_deref()

@@ -127,6 +127,62 @@ impl RuntimeCore {
         (provider.call)(&range)
     }
 
+    /// Collects the active `host_owned` selection across already-mounted virtual rows without a
+    /// `ViewDriver`, matching [`Self::collect_host_selection`] byte-for-byte (including the 4 MiB
+    /// [`MAX_VIRTUAL_COPY_BYTES`] cap, `truncated` flag, and per-item `prev` reset). Returns
+    /// `None` when any endpoint, row, or child is unmounted or missing.
+    pub(crate) fn collect_mounted_host_selection(&self) -> Option<(Vec<SelectedText>, String, bool)> {
+        let (anchor, focus) = self.active_host_endpoints()?;
+        let list_path = anchor.list_path();
+        let list_node = self.selection_live(list_path)?;
+        let v = self.commit.virtuals.get(list_path)?;
+        let ra = v.index_of(anchor.row_key())?;
+        let rb = v.index_of(focus.row_key())?;
+        let same_el = anchor.same_element(&focus);
+        let group_path = v.selection.scope.group_path.clone();
+        if !same_el && group_path.is_none() {
+            return None;
+        }
+        let (r0, r1) = (ra.min(rb), ra.max(rb));
+        if v.is_col_windowed() && r0 / v.grid_cols != r1 / v.grid_cols {
+            return None;
+        }
+        let mut backward = rb < ra;
+        let mut texts = Vec::new();
+        let mut out = CopyJoin::default();
+        let mut truncated = false;
+        for r in r0..=r1 {
+            if !v.is_mounted(r) {
+                return None;
+            }
+            let row_key = v.keys.get(r)?;
+            match self.append_mounted_host_row(
+                list_node,
+                list_path,
+                group_path.as_deref(),
+                row_key,
+                r,
+                r0,
+                r1,
+                &anchor,
+                &focus,
+                &mut backward,
+                MAX_VIRTUAL_COPY_BYTES,
+                None,
+                &mut out,
+                Some(&mut texts),
+            ) {
+                RowStepOutcome::Continue => {}
+                RowStepOutcome::ByteCapped => {
+                    truncated = true;
+                    break;
+                }
+                RowStepOutcome::MissingChild => return None,
+            }
+        }
+        Some((texts, out.finish(), truncated))
+    }
+
     /// Collects the full [`TextSelection`] for the active `host_owned` selection. Returns `None`
     /// when empty or when an endpoint's `child_path` is missing.
     #[doc(hidden)] pub fn collect_host_selection(
@@ -247,6 +303,119 @@ impl RuntimeCore {
         self.tree.selection_copy_provider(n0, n1)
     }
 
+    /// Appends already-mounted row `r`'s selected pieces into `out` / `texts`, resetting `prev`
+    /// per virtual item so adjacent horizontal virtual items separate with `\n` while cells inside
+    /// a single virtual item still separate with `\t`.
+    #[allow(clippy::too_many_arguments)]
+    fn append_mounted_host_row(
+        &self,
+        list_node: usize,
+        list_path: &str,
+        group_path: Option<&str>,
+        row_key: &str,
+        r: usize,
+        r0: usize,
+        r1: usize,
+        anchor: &VirtualSelectionEndpoint,
+        focus: &VirtualSelectionEndpoint,
+        backward: &mut bool,
+        max_bytes: usize,
+        base: Option<usize>,
+        out: &mut CopyJoin,
+        mut texts: Option<&mut Vec<SelectedText>>,
+    ) -> RowStepOutcome {
+        let same_row = r0 == r1;
+        let is_start_row = r == r0;
+        let is_end_row = r == r1;
+        let (start_ep, end_ep) = if *backward { (focus, anchor) } else { (anchor, focus) };
+        let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
+        let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c))
+        else {
+            return RowStepOutcome::MissingChild;
+        };
+        let g = group_path.and_then(|gp| self.selection_live(gp));
+        let row_nodes: Vec<usize> = self.tree
+            .walk_preorder(row_node)
+            .filter(|&j| match g {
+                Some(g) => self.member(j, g),
+                None => self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j),
+            })
+            .collect();
+        let find_node = |ep: &VirtualSelectionEndpoint| -> Option<usize> {
+            let full = ep.full_path();
+            row_nodes.iter().position(|&j| self.tree.node(j).path == full)
+        };
+        let (first_idx, first_byte, last_idx, last_byte) = if same_row {
+            let Some(ia) = find_node(anchor) else { return RowStepOutcome::MissingChild; };
+            let Some(ib) = find_node(focus) else { return RowStepOutcome::MissingChild; };
+            if ia == ib {
+                let c = self.content_of(row_nodes[ia]);
+                let ba = clamp_byte(c, anchor.byte_offset());
+                let bb = clamp_byte(c, focus.byte_offset());
+                *backward = bb < ba;
+                (ia, ba.min(bb), ia, ba.max(bb))
+            } else if ib < ia {
+                *backward = true;
+                (ib, clamp_byte(self.content_of(row_nodes[ib]), focus.byte_offset()),
+                 ia, clamp_byte(self.content_of(row_nodes[ia]), anchor.byte_offset()))
+            } else {
+                *backward = false;
+                (ia, clamp_byte(self.content_of(row_nodes[ia]), anchor.byte_offset()),
+                 ib, clamp_byte(self.content_of(row_nodes[ib]), focus.byte_offset()))
+            }
+        } else {
+            let (fi, fb) = if is_start_row {
+                let Some(k) = find_node(start_ep) else { return RowStepOutcome::MissingChild; };
+                (k, clamp_byte(self.content_of(row_nodes[k]), start_ep.byte_offset()))
+            } else {
+                (0, 0)
+            };
+            let (li, lb) = if is_end_row {
+                let Some(k) = find_node(end_ep) else { return RowStepOutcome::MissingChild; };
+                (k, clamp_byte(self.content_of(row_nodes[k]), end_ep.byte_offset()))
+            } else {
+                let Some(last) = row_nodes.len().checked_sub(1) else {
+                    return RowStepOutcome::Continue;
+                };
+                (last, self.content_of(row_nodes[last]).len())
+            };
+            (fi, fb, li, lb)
+        };
+        let mut prev: Option<usize> = None;
+        for (k, &j) in row_nodes.iter().enumerate() {
+            if k < first_idx || k > last_idx {
+                continue;
+            }
+            let len = self.content_of(j).len();
+            let a = if k == first_idx { first_byte.min(len) } else { 0 };
+            let b = if k == last_idx { last_byte.min(len) } else { len };
+            if a >= b {
+                if len == 0 && let Some(spec) = self.tree.node(j).text() {
+                    let beside = prev.is_some_and(|p| self.beside(p, j));
+                    out.push_empty(spec, beside);
+                    prev = Some(j);
+                }
+                continue;
+            }
+            let Some(spec) = self.tree.node(j).text() else { continue };
+            let beside = prev.is_some_and(|p| self.beside(p, j));
+            let capped = if let Some(dst) = texts.as_deref_mut() {
+                let piece = self.selected_piece(j, a..b, base);
+                let capped = out.push(spec, a..b, piece.text(), beside, max_bytes);
+                dst.push(piece);
+                capped
+            } else {
+                let slice = copy_slice_aligned(spec, a, b).unwrap_or_default();
+                out.push(spec, a..b, &slice, beside, max_bytes)
+            };
+            prev = Some(j);
+            if capped {
+                return RowStepOutcome::ByteCapped;
+            }
+        }
+        RowStepOutcome::Continue
+    }
+
     /// Appends row `r`'s selected pieces into `out` / `texts`. Returns `Err(())` when `max_unbuilt`
     /// prevents building an unmounted row.
     #[allow(clippy::too_many_arguments)]
@@ -273,100 +442,16 @@ impl RuntimeCore {
         let Some(v) = self.commit.virtuals.get(list_path) else {
             return Ok(RowStepOutcome::MissingChild);
         };
+        if v.is_mounted(r) {
+            return Ok(self.append_mounted_host_row(
+                list_node, list_path, group_path, &v.keys[r], r, r0, r1,
+                anchor, focus, backward, max_bytes, base, out, texts,
+            ));
+        }
         let same_row = r0 == r1;
         let is_start_row = r == r0;
         let is_end_row = r == r1;
         let (start_ep, end_ep) = if *backward { (focus, anchor) } else { (anchor, focus) };
-
-        if v.is_mounted(r) {
-            let row_key = &v.keys[r];
-            let row_path = crate::runtime::flatten::node_path(list_path, Some(row_key), 0);
-            let Some(row_node) = self.tree.children(list_node).find(|&c| self.tree.node(c).path == row_path && !self.subtree_exiting(c))
-            else {
-                return Ok(RowStepOutcome::MissingChild);
-            };
-            let g = group_path.and_then(|gp| self.selection_live(gp));
-            let row_nodes: Vec<usize> = self.tree
-                .walk_preorder(row_node)
-                .filter(|&j| match g {
-                    Some(g) => self.member(j, g),
-                    None => self.is_selectable(j) && !self.subtree_exiting(j) && self.selection_allowed(j),
-                })
-                .collect();
-            let find_node = |ep: &VirtualSelectionEndpoint| -> Option<usize> {
-                let full = ep.full_path();
-                row_nodes.iter().position(|&j| self.tree.node(j).path == full)
-            };
-            let (first_idx, first_byte, last_idx, last_byte) = if same_row {
-                let Some(ia) = find_node(anchor) else { return Ok(RowStepOutcome::MissingChild); };
-                let Some(ib) = find_node(focus) else { return Ok(RowStepOutcome::MissingChild); };
-                if ia == ib {
-                    let c = self.content_of(row_nodes[ia]);
-                    let ba = clamp_byte(c, anchor.byte_offset());
-                    let bb = clamp_byte(c, focus.byte_offset());
-                    *backward = bb < ba;
-                    (ia, ba.min(bb), ia, ba.max(bb))
-                } else if ib < ia {
-                    *backward = true;
-                    (ib, clamp_byte(self.content_of(row_nodes[ib]), focus.byte_offset()),
-                     ia, clamp_byte(self.content_of(row_nodes[ia]), anchor.byte_offset()))
-                } else {
-                    *backward = false;
-                    (ia, clamp_byte(self.content_of(row_nodes[ia]), anchor.byte_offset()),
-                     ib, clamp_byte(self.content_of(row_nodes[ib]), focus.byte_offset()))
-                }
-            } else {
-                let (fi, fb) = if is_start_row {
-                    let Some(k) = find_node(start_ep) else { return Ok(RowStepOutcome::MissingChild); };
-                    (k, clamp_byte(self.content_of(row_nodes[k]), start_ep.byte_offset()))
-                } else {
-                    (0, 0)
-                };
-                let (li, lb) = if is_end_row {
-                    let Some(k) = find_node(end_ep) else { return Ok(RowStepOutcome::MissingChild); };
-                    (k, clamp_byte(self.content_of(row_nodes[k]), end_ep.byte_offset()))
-                } else {
-                    let Some(last) = row_nodes.len().checked_sub(1) else {
-                        return Ok(RowStepOutcome::Continue);
-                    };
-                    (last, self.content_of(row_nodes[last]).len())
-                };
-                (fi, fb, li, lb)
-            };
-            let mut prev: Option<usize> = None;
-            for (k, &j) in row_nodes.iter().enumerate() {
-                if k < first_idx || k > last_idx {
-                    continue;
-                }
-                let len = self.content_of(j).len();
-                let a = if k == first_idx { first_byte.min(len) } else { 0 };
-                let b = if k == last_idx { last_byte.min(len) } else { len };
-                if a >= b {
-                    if len == 0 && let Some(spec) = self.tree.node(j).text() {
-                        let beside = prev.is_some_and(|p| self.beside(p, j));
-                        out.push_empty(spec, beside);
-                        prev = Some(j);
-                    }
-                    continue;
-                }
-                let Some(spec) = self.tree.node(j).text() else { continue };
-                let beside = prev.is_some_and(|p| self.beside(p, j));
-                let capped = if let Some(dst) = texts.as_deref_mut() {
-                    let piece = self.selected_piece(j, a..b, base);
-                    let capped = out.push(spec, a..b, piece.text(), beside, max_bytes);
-                    dst.push(piece);
-                    capped
-                } else {
-                    let slice = copy_slice_aligned(spec, a, b).unwrap_or_default();
-                    out.push(spec, a..b, &slice, beside, max_bytes)
-                };
-                prev = Some(j);
-                if capped {
-                    return Ok(RowStepOutcome::ByteCapped);
-                }
-            }
-            return Ok(RowStepOutcome::Continue);
-        }
 
         if *unbuilt_rows >= max_unbuilt {
             return Err(());
