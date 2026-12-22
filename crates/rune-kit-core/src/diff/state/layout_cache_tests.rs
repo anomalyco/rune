@@ -553,3 +553,39 @@ fn rebuild_file_and_move_edit_key_match_full_layout() {
     assert!(p.detach_file_text(1).is_some());
     assert_matches_full_layout(&p, "detach_file_text");
 }
+
+#[test]
+fn start_edit_switch_preserves_visible_rows_and_bumps_rev_once() {
+    let ten = numbered(10);
+    let mut s = DiffState::new(vec![
+        FileDiff::from_texts("a.rs", &ten, &ten),
+        FileDiff::from_texts("b.rs", &ten, &ten),
+    ]);
+    assert!(s.start_edit(0, 1, DiffOptions::new()));
+    assert_eq!(s.row_count(), 13);
+    s.set_visible_rows(0..10);
+    let (rev_before, krev_before) = (s.rev(), s.keys_rev());
+
+    // Switching from file 0 to file 1 must splice both files before remapping `visible_rows`,
+    // rather than clamping `0..10` to `0..4` on the intermediate 4-row layout.
+    assert!(s.start_edit(1, 1, DiffOptions::new()));
+    assert_eq!(s.row_count(), 13);
+    assert_eq!(s.visible_rows(), 0..10);
+    assert_eq!(s.rev(), rev_before + 1);
+    assert_ne!(s.keys_rev(), krev_before);
+    assert_matches_full_layout(&s, "switch edit from unchanged file 0 to file 1");
+
+    // Reverse switch (1 -> 0) preserves `0..10` as well, and `a == b` deduplicates cleanly.
+    let rev_rev = s.rev();
+    assert!(s.start_edit(0, 2, DiffOptions::new()));
+    assert_eq!(s.row_count(), 13);
+    assert_eq!(s.visible_rows(), 0..10);
+    assert_eq!(s.rev(), rev_rev + 1);
+    assert_matches_full_layout(&s, "switch edit from unchanged file 1 back to file 0");
+
+    let rev_dup = s.rev();
+    s.rebuild_two_files(0, 0);
+    assert_eq!(s.visible_rows(), 0..10);
+    assert_eq!(s.rev(), rev_dup + 1);
+    assert_matches_full_layout(&s, "rebuild_two_files deduplicates identical indices");
+}

@@ -39,10 +39,7 @@ impl DiffState {
         self.set_selection(None);
         self.cursor = None;
         self.cursor_before_drag = None;
-        if let Some(old_f) = switched_from {
-            self.rebuild_file(old_f);
-        }
-        self.apply_edit();
+        self.apply_edit_files(switched_from);
         true
     }
 
@@ -195,11 +192,18 @@ impl DiffState {
 
     /// Re-diff the file being edited and splice its rows into the virtual row layout.
     fn apply_edit(&mut self) {
+        self.apply_edit_files(None);
+    }
+
+    fn apply_edit_files(&mut self, prev: Option<usize>) {
         let Some(e) = &self.edit else { return };
         let f = e.file;
         let file = e.diff();
         self.replace_file_diff(f, file, true);
-        self.rebuild_file(f);
+        match prev.filter(|&old_f| old_f != f) {
+            Some(old_f) => self.rebuild_two_files(old_f, f),
+            None => self.rebuild_file(f),
+        }
     }
 
     fn replace_file_diff(&mut self, f: usize, file: FileDiff, keep_expanded: bool) {

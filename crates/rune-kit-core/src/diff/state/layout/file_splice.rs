@@ -1,5 +1,6 @@
-//! Per-file virtual-row layout emission, localized single-file splicing, and `O(log R_f)`
-//! in-place edit-key updates on caret movement.
+//! Per-file virtual-row layout emission, localized single-file splicing, and in-place edit-key
+//! updates on caret movement (`O(log R_f)` from a visible line; bounded `O(R_f)` scan within file
+//! `f` when moving from a hidden or collapsed line).
 
 use std::collections::HashMap;
 use std::hash::BuildHasherDefault;
@@ -147,17 +148,42 @@ impl DiffState {
     /// back to a full [`Self::rebuild`] when filtered via `show_only` or when layout indices do
     /// not cover every file.
     pub(in super::super) fn rebuild_file(&mut self, f: usize) {
+        self.rebuild_file_set(&[f]);
+    }
+
+    /// Rebuilds files `a` and `b` in one layout transaction: `alt_layout` and `nav` clear once,
+    /// `rev` bumps once, `keys_rev` bumps at most once, and `visible_rows` is anchored on the
+    /// pre-switch layout and remapped once after both files splice (preventing an intermediate
+    /// collapse from prematurely clamping `visible_rows`). Deduplicates `a == b` and falls back to
+    /// a single [`Self::rebuild`] when `show_only` is active or layout indices cannot splice both.
+    pub(in super::super) fn rebuild_two_files(&mut self, a: usize, b: usize) {
+        if a == b {
+            self.rebuild_file_set(&[a]);
+            return;
+        }
+        let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+        if let Some((_, r1_lo)) = self.file_range(lo)
+            && let Some((r0_hi, _)) = self.file_range(hi)
+            && r1_lo <= r0_hi
+        {
+            self.rebuild_file_set(&[lo, hi]);
+        } else {
+            self.rebuild();
+        }
+    }
+
+    fn file_range(&self, f: usize) -> Option<(usize, usize)> {
+        let r0 = *self.file_rows.get(f)? as usize;
+        let r1 = self.file_rows.get(f + 1).map_or(self.rows.len(), |&r| r as usize);
+        (r0 <= r1 && r1 <= self.rows.len()).then_some((r0, r1))
+    }
+
+    fn rebuild_file_set(&mut self, targets: &[usize]) {
         if self.only.is_some()
             || self.file_rows.len() != self.files.len()
             || self.rows.len() != self.keys.len()
-            || f >= self.files.len()
+            || targets.iter().any(|&f| f >= self.files.len() || self.file_range(f).is_none())
         {
-            self.rebuild();
-            return;
-        }
-        let r0 = self.file_rows[f] as usize;
-        let r1 = self.file_rows.get(f + 1).map_or(self.rows.len(), |&r| r as usize);
-        if r0 > r1 || r1 > self.rows.len() {
             self.rebuild();
             return;
         }
@@ -165,13 +191,32 @@ impl DiffState {
         self.rev += 1;
         self.nav = None;
         let top = self.visible_anchor_key();
+        let mut keys_changed = self.keys_rev == 0;
+        let mut seen: HashMap<(u8, u32), u32, BuildHasherDefault<rune_motion::Fx>> = HashMap::default();
+        for &f in targets {
+            let Some((r0, r1)) = self.file_range(f) else { continue };
+            keys_changed |= self.splice_file_in_place(f, r0, r1, &mut seen);
+        }
+        if keys_changed {
+            self.keys_rev = next_keys_rev();
+        }
+        self.remap_visible_rows(top);
+        self.prune_cursor();
+    }
+
+    fn splice_file_in_place(
+        &mut self,
+        f: usize,
+        r0: usize,
+        r1: usize,
+        seen: &mut HashMap<(u8, u32), u32, BuildHasherDefault<rune_motion::Fx>>,
+    ) -> bool {
         let editing_here = self.edit.as_ref().filter(|e| e.file == f).map(|e| (e.line, e.line_count()));
         let editing_total = editing_here.map(|(_, total)| total);
         let (est_rows, est_hunks) = estimate_file_rows(&self.files[f], &self.ui[f], &self.gaps[f], editing_total);
         let mut rows_f = Vec::with_capacity(est_rows);
         let mut keys_f = Vec::with_capacity(est_rows);
         let mut hunk_rows_f = Vec::with_capacity(est_hunks);
-        let mut seen: HashMap<(u8, u32), u32, BuildHasherDefault<rune_motion::Fx>> = HashMap::default();
         build_file_layout_into(
             &self.files,
             f,
@@ -183,7 +228,7 @@ impl DiffState {
             &mut rows_f,
             &mut keys_f,
             &mut hunk_rows_f,
-            &mut seen,
+            seen,
         );
         let delta = rows_f.len() as isize - (r1 - r0) as isize;
         if delta == 0 {
@@ -215,7 +260,7 @@ impl DiffState {
         {
             keys_f[r - r0] = CompactDiffKey::edit(f);
         }
-        let keys_changed = self.keys_rev == 0 || delta != 0 || &self.keys[r0..r1] != keys_f.as_slice();
+        let keys_changed = delta != 0 || &self.keys[r0..r1] != keys_f.as_slice();
         if delta == 0 {
             if keys_changed {
                 self.keys[r0..r1].copy_from_slice(&keys_f);
@@ -223,16 +268,14 @@ impl DiffState {
         } else {
             self.keys.splice(r0..r1, keys_f);
         }
-        if keys_changed {
-            self.keys_rev = next_keys_rev();
-        }
-        self.remap_visible_rows(top);
-        self.prune_cursor();
+        keys_changed
     }
 
     /// Moves `CompactDiffKey::edit(f)` in place from `old_line` to the active caret line in
-    /// `O(log R_f)` when file `f` has non-empty monotonic hunks and unchanged rows, leaving `rows`
-    /// untouched (and skipping `keys`/`keys_rev` updates when the caret stays on the same row).
+    /// `O(log R_f)` when file `f` has non-empty monotonic hunks and `old_line` is visible (or a
+    /// bounded `O(R_f)` scan of file `f`'s keys when moving from a hidden or collapsed line,
+    /// falling back to `rebuild_file` otherwise). Leaves `rows` untouched and skips `keys` and
+    /// `keys_rev` updates when the caret stays on the same row while still bumping `rev`.
     pub(in super::super) fn move_edit_key(&mut self, old_line: u32) {
         let Some((f, new_line)) = self.edit.as_ref().map(|e| (e.file, e.line)) else {
             self.rebuild();
@@ -248,12 +291,10 @@ impl DiffState {
             self.rebuild_file(f);
             return;
         }
-        let r0 = self.file_rows[f] as usize;
-        let r1 = self.file_rows.get(f + 1).map_or(self.rows.len(), |&r| r as usize);
-        if r0 > r1 || r1 > self.rows.len() {
+        let Some((r0, r1)) = self.file_range(f) else {
             self.rebuild();
             return;
-        }
+        };
         let edit_key = CompactDiffKey::edit(f);
         let old_row = self.row_of_line(f, Side::New, old_line);
         if let Some(old) = old_row
