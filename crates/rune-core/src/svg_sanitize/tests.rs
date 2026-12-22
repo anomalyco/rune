@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+use std::borrow::Cow;
+
+use super::scan::{Scanner, Token, emit_attrs, eq_byte};
 use super::{SvgDiagnosticKind, SvgLimits, admit_icon_svg, sanitize_svg};
 
 #[test]
@@ -656,4 +659,269 @@ fn rejects_chained_and_nested_transform_amplification_reflected_quad_and_bad_met
     )
     .expect_err("invalid xml:space on <title> rejected");
     assert_eq!(bad_space.kind, SvgDiagnosticKind::InvalidValue);
+}
+
+#[test]
+fn swar_eq_byte_is_strictly_carry_free_across_lanes() {
+    let probes = [
+        0x00u8, 0x01, 0x02, b'"', b'&', b'\'', b'<', b'>', 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff,
+    ];
+    for target in probes {
+        for fill in probes {
+            if fill == target {
+                continue;
+            }
+            for lane in 0..8usize {
+                let mut buf = [fill; 8];
+                buf[lane] = target;
+                let mask = eq_byte(u64::from_le_bytes(buf), target);
+                assert_eq!(
+                    mask,
+                    0x80u64 << (lane * 8),
+                    "target={target:#x} fill={fill:#x} lane={lane}"
+                );
+            }
+            assert_eq!(eq_byte(u64::from_le_bytes([fill; 8]), target), 0);
+        }
+        assert_eq!(
+            eq_byte(u64::from_le_bytes([target; 8]), target),
+            0x8080_8080_8080_8080
+        );
+    }
+}
+
+#[test]
+fn swar_attr_scan_boundary_sweeps_quotes_entities_and_error_precedence() {
+    for quote in ['"', '\''] {
+        for len in 0..=24usize {
+            let pad = "a".repeat(len);
+            let plain_doc = format!("<path d={quote}{pad}{quote}/>");
+            let mut attrs = Vec::new();
+            let mut scanner = Scanner::new(&plain_doc, 4);
+            match scanner.next_token(&mut attrs) {
+                Ok(Some(Token::Open {
+                    name: "path",
+                    self_closing: true,
+                })) => {}
+                other => panic!(
+                    "unexpected plain token for len={len}: is_err={}",
+                    other.is_err()
+                ),
+            }
+            assert_eq!(attrs.len(), 1);
+            assert_eq!(attrs[0].0, "d");
+            assert!(
+                matches!(attrs[0].1, Cow::Borrowed(_)),
+                "plain attr must borrow for len={len}"
+            );
+            assert_eq!(attrs[0].1.as_ref(), pad.as_str());
+
+            for suffix_len in [0usize, 1, 7, 8, 9] {
+                let suffix = "b".repeat(suffix_len);
+                let ent_doc = format!("<path d={quote}{pad}&amp;{suffix}{quote}/>");
+                let mut ent_attrs = Vec::new();
+                let mut ent_scanner = Scanner::new(&ent_doc, 4);
+                match ent_scanner.next_token(&mut ent_attrs) {
+                    Ok(Some(Token::Open {
+                        name: "path",
+                        self_closing: true,
+                    })) => {}
+                    other => panic!(
+                        "unexpected entity token for len={len}: is_err={}",
+                        other.is_err()
+                    ),
+                }
+                assert!(matches!(ent_attrs[0].1, Cow::Owned(_)));
+                let expected = format!("{pad}&{suffix}");
+                assert_eq!(ent_attrs[0].1.as_ref(), expected.as_str());
+            }
+
+            // Raw '<' beats '&amp;' and disallowed '&bogus;' regardless of order or termination.
+            for body in [
+                format!("{pad}<&amp;"),
+                format!("{pad}&amp;<"),
+                format!("{pad}&bogus;<"),
+                format!("{pad}<{pad}&amp;{quote}"),
+                format!("{pad}&amp;{pad}<{quote}"),
+            ] {
+                let raw_lt_doc = format!("<path d={quote}{body}");
+                let mut lt_attrs = Vec::new();
+                let mut lt_scanner = Scanner::new(&raw_lt_doc, 4);
+                let err = match lt_scanner.next_token(&mut lt_attrs) {
+                    Err(err) => err,
+                    Ok(_) => panic!("expected RawLt for quote={quote} body={body:?}"),
+                };
+                assert_eq!(err.kind, SvgDiagnosticKind::MalformedXml);
+                assert_eq!(err.element.as_deref(), Some("path"));
+                assert_eq!(err.attribute.as_deref(), Some("d"));
+                assert!(err.message.contains("unescaped '<'"), "got {}", err.message);
+            }
+
+            // Unterminated attribute with '&' reports unterminated before entity decode.
+            for tail in ["&", "&amp;", "&foo;"] {
+                let unterm_doc = format!("<path d={quote}{pad}{tail}");
+                let mut u_attrs = Vec::new();
+                let mut u_scanner = Scanner::new(&unterm_doc, 4);
+                let err = match u_scanner.next_token(&mut u_attrs) {
+                    Err(err) => err,
+                    Ok(_) => panic!("expected unterminated for {unterm_doc:?}"),
+                };
+                assert_eq!(err.kind, SvgDiagnosticKind::MalformedXml);
+                assert!(
+                    err.message.contains("unterminated attribute"),
+                    "got {}",
+                    err.message
+                );
+            }
+
+            // Disallowed entity fails once quote closes without '<'.
+            let bad_ent_doc = format!("<path d={quote}{pad}&foo;{quote}/>");
+            let mut e_attrs = Vec::new();
+            let mut e_scanner = Scanner::new(&bad_ent_doc, 4);
+            let err = match e_scanner.next_token(&mut e_attrs) {
+                Err(err) => err,
+                Ok(_) => panic!("expected disallowed entity for {bad_ent_doc:?}"),
+            };
+            assert_eq!(err.kind, SvgDiagnosticKind::DisallowedEntity);
+        }
+    }
+
+    // Duplicate and attribute-limit diagnostics still fire before entity decoding.
+    for (doc, max_attrs, kind, needle) in [
+        (
+            r#"<path d="x" d="&foo;"/>"#,
+            4,
+            SvgDiagnosticKind::MalformedXml,
+            "duplicate attribute",
+        ),
+        (
+            r#"<path d="&foo;"/>"#,
+            0,
+            SvgDiagnosticKind::LimitExceeded,
+            "too many attributes",
+        ),
+    ] {
+        let mut attrs = Vec::new();
+        let mut scanner = Scanner::new(doc, max_attrs);
+        let err = match scanner.next_token(&mut attrs) {
+            Err(err) => err,
+            Ok(_) => panic!("expected error for {doc}"),
+        };
+        assert_eq!(err.kind, kind);
+        assert!(err.message.contains(needle), "got {}", err.message);
+    }
+}
+
+#[test]
+fn xml_byte_lut_preserves_name_stops_error_precedence_and_non_ascii_handling() {
+    let mut attrs = Vec::new();
+    for (doc, kind, needle) in [
+        (
+            r#"<path a">b">"#,
+            SvgDiagnosticKind::MalformedXml,
+            "expected '='",
+        ),
+        (
+            r#"<path a@">b">"#,
+            SvgDiagnosticKind::MalformedXml,
+            r#"invalid attribute name "a@""#,
+        ),
+        (
+            r#"<path a?b="1"/>"#,
+            SvgDiagnosticKind::MalformedXml,
+            r#"invalid attribute name "a?b""#,
+        ),
+        (
+            r#"<path a/b="1"/>"#,
+            SvgDiagnosticKind::MalformedXml,
+            "expected '='",
+        ),
+        (
+            r#"<path "x"/>"#,
+            SvgDiagnosticKind::MalformedXml,
+            r#"invalid attribute name """#,
+        ),
+        (
+            "<café/>",
+            SvgDiagnosticKind::MalformedXml,
+            r#"invalid opening tag name "café""#,
+        ),
+        (
+            r#"<path café="1"/>"#,
+            SvgDiagnosticKind::MalformedXml,
+            r#"invalid attribute name "café""#,
+        ),
+        (
+            "</café>",
+            SvgDiagnosticKind::MalformedXml,
+            r#"invalid closing tag name "café""#,
+        ),
+        (
+            r#"<?xml version="1.0" a?="1"?><svg/>"#,
+            SvgDiagnosticKind::DisallowedProlog,
+            "malformed XML declaration",
+        ),
+    ] {
+        let mut scanner = Scanner::new(doc, 4);
+        let err = match scanner.next_token(&mut attrs) {
+            Err(err) => err,
+            Ok(_) => panic!("expected error for {doc:?}"),
+        };
+        assert_eq!(err.kind, kind, "doc={doc:?} err={err:?}");
+        assert!(
+            err.message.contains(needle),
+            "doc={doc:?} got {}",
+            err.message
+        );
+    }
+
+    // Form feed (0x0c) matches u8::is_ascii_whitespace in Scanner (rejected earlier by sanitize_svg).
+    let mut ff_scanner = Scanner::new("<path a\x0c=\x0c\"café日本語\" b='café&amp;日本語'/>", 4);
+    match ff_scanner.next_token(&mut attrs) {
+        Ok(Some(Token::Open {
+            name: "path",
+            self_closing: true,
+        })) => {}
+        other => panic!("unexpected form-feed/utf8 token: is_err={}", other.is_err()),
+    }
+    assert!(matches!(attrs[0].1, Cow::Borrowed(_)));
+    assert_eq!(attrs[0].1.as_ref(), "café日本語");
+    assert!(matches!(attrs[1].1, Cow::Owned(_)));
+    assert_eq!(attrs[1].1.as_ref(), "café&日本語");
+}
+
+#[test]
+fn swar_escape_xml_attr_covers_all_five_special_bytes_at_every_lane() {
+    let cases = [
+        ('&', "&amp;"),
+        ('<', "&lt;"),
+        ('>', "&gt;"),
+        ('"', "&quot;"),
+        ('\'', "&apos;"),
+    ];
+    for (ch, esc) in cases {
+        for base in [0usize, 8, 16] {
+            for lane in 0..8usize {
+                let prefix = "x".repeat(base + lane);
+                let suffix = "y".repeat(7 - lane);
+                let val = format!("{prefix}{ch}{suffix}");
+                let mut out = String::new();
+                emit_attrs(&mut out, &[("k", val)]);
+                assert_eq!(out, format!(r#" k="{prefix}{esc}{suffix}""#));
+            }
+        }
+    }
+    let mut out = String::new();
+    emit_attrs(
+        &mut out,
+        &[
+            ("empty", String::new()),
+            ("clean", "abcdefgh1234567890café".to_owned()),
+            ("all", "&<>\"'\t\n\r\0".to_owned()),
+        ],
+    );
+    assert_eq!(
+        out,
+        " empty=\"\" clean=\"abcdefgh1234567890café\" all=\"&amp;&lt;&gt;&quot;&apos;\t\n\r\0\""
+    );
 }
