@@ -18,7 +18,8 @@ use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::*;
 
-use atoms::{RunDeco, resolve_byte_deco};
+use crate::runtime::paint::content::text::field::{byte_in_selected_ink_indexed, index_secondary_selected_ink};
+use atoms::{ByteDecoIndex, FlatByteMap, LinkIndex, RunDeco, SpanAttrIndex, index_highlight_fg};
 
 #[doc(hidden)] pub struct SnapshotTextArgs {
     #[doc(hidden)] pub i: usize,
@@ -174,8 +175,7 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
     let piece_start = piece.map_or(0, |p| if p.is_whole() { 0 } else { p.start });
     let is_whole = piece.is_none_or(crate::text::Piece::is_whole);
     let layout_spans: Vec<_> = spans.iter().filter(|s| s.start < s.end && s.affects_shaping()).collect();
-    let has_color_spans = spans.iter().any(|s| s.start < s.end && s.color.is_some());
-    let has_underline_spans = spans.iter().any(|s| s.start < s.end && s.underline.is_some_and(|c| c.a > 0.0));
+    let span_attrs = SpanAttrIndex::new(spans);
     let in_clip = |x: f32, adv: f32| !(x + adv < clip[0] || x > clip[2]);
     let mut group_runs: Vec<crate::text::GlyphRunView<'_>> = Vec::new();
     let mut slice_clusters: Vec<(crate::text::ClusterView<'_>, f32, usize, bool)> = Vec::new();
@@ -319,14 +319,8 @@ fn run_style_for_span(base: crate::TextStyle, span: Option<&crate::text::Span>, 
                 }
                 let atom_byte = slice_clusters[atom_head].0.text_range().start;
                 let atom_ink = slice_clusters[atom_head].2;
-                let b = atom_byte as u32;
-                let span_underline = has_underline_spans
-                    && spans.iter().rev().find(|s| s.start <= b && b < s.end && s.affects_layout())
-                        .is_some_and(|s| s.underline.is_some_and(|c| c.a > 0.0));
+                let (span_c, span_underline) = span_attrs.color_and_underline(atom_byte as u32);
                 let cbyte = piece.map_or(atom_byte, |p| p.content(atom_byte));
-                let span_c = has_color_spans.then(|| {
-                    spans.iter().rev().find_map(|s| (s.start <= b && b < s.end).then_some(s.color).flatten())
-                }).flatten();
                 let resolved = color_at_byte(cbyte, span_c.or(Some(base_color))).map(|c| scale_color_alpha(c, o));
                 let Some(cl_color) = resolved else {
                     flush(rec, &mut cur_style, &mut cur_link, cur_x, &mut cur_start, &mut cur_end, &mut clusters);
@@ -604,7 +598,7 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                     None
                 };
                 let node_time = if reveal.is_some() { self.scene.store().node_time(node_id) } else { 0.0 };
-                let has_hl_fg = spec.cold.highlights.iter().any(|h| h.fg.is_some());
+                let hl_fg = index_highlight_fg(&spec.cold.highlights, n.elided);
                 let em = if spec.spans.proof().is_paint_only() {
                     spec.style.size.max(spec.style.line_px())
                 } else {
@@ -614,70 +608,31 @@ impl PaintBuildSnapshotTextCoreExt for RuntimeCore {
                         .fold(spec.style.size.max(spec.style.line_px()), f32::max)
                 };
                 let elided = n.elided;
+                let secondary_sel = if selected_ink.is_some() { index_secondary_selected_ink(n) } else { FlatByteMap::Empty };
                 let color_at = |cbyte: usize, default_c: Option<Color>| -> Option<Color> {
                     let mut c = default_c?;
                     if spec.spans.is_color_shared() {
                         let authored = elided.map_or(cbyte, |e| e.content(cbyte));
-                        if let Some(sc) = spec.spans.color_at(authored) {
-                            c = sc;
-                        }
+                        if let Some(sc) = spec.spans.color_at(authored) { c = sc; }
                     }
-                    if let Some((a, b, sel_c)) = selected_ink && Self::byte_in_selected_ink(n, (a, b), cbyte) {
+                    if let Some((a, b, sel_c)) = selected_ink && byte_in_selected_ink_indexed((a, b), &secondary_sel, cbyte) {
                         c = sel_c;
                     }
-                    if has_hl_fg
-                        && let Some(hc) = spec.cold.highlights.iter().rev().find_map(|h| {
-                            let (a, b) = elided.map_or(
-                                (h.start as usize, h.end as usize),
-                                |e| e.mark(h.start as usize, h.end as usize, false),
-                            );
-                            (a..b).contains(&cbyte).then_some(h.fg).flatten()
-                        })
-                    {
-                        c = hc;
-                    }
-                    if !link_fx.is_empty() && let Some(lc) = link_fx.glyph_color(cbyte as u32) {
-                        c = lc;
-                    }
+                    if let Some(hc) = hl_fg.get(cbyte) { c = hc; }
+                    if !link_fx.is_empty() && let Some(lc) = link_fx.glyph_color(cbyte as u32) { c = lc; }
                     if let Some(fade_rev) = reveal {
                         let a = fade_rev.alpha(cbyte as u32, node_time);
-                        if a <= 0.0 {
-                            return None;
-                        }
+                        if a <= 0.0 { return None; }
                         c = scale_color_alpha(c, a);
                     }
                     Some(c)
                 };
-                let has_range_decos = !spec.cold.double_underlines.is_empty()
-                    || !spec.cold.strikes.is_empty()
-                    || !spec.cold.double_strikes.is_empty()
-                    || !spec.cold.overlines.is_empty()
-                    || !spec.cold.text_decorations.is_empty();
+                let deco_idx = ByteDecoIndex::from_spec(spec, elided);
                 let deco_at = |cbyte: usize, span_underline: bool| {
-                    resolve_byte_deco(spec, elided, link_fx, has_range_decos, cbyte, span_underline)
+                    deco_idx.resolve(cbyte, span_underline || (!link_fx.is_empty() && link_fx.has_underline(cbyte as u32)))
                 };
-                let inline_links: Vec<(usize, usize, Arc<str>)> = if redacted || spec.cold.links.is_empty() {
-                    Vec::new()
-                } else {
-                    spec.cold
-                        .links
-                        .iter()
-                        .filter_map(|l| {
-                            let url = selection::link_menu::link_url(spec, l)?;
-                            let (a, b) = elided.map_or(
-                                (l.start as usize, l.end as usize),
-                                |e| e.mark(l.start as usize, l.end as usize, true),
-                            );
-                            (a < b).then(|| (a, b, Arc::<str>::from(url)))
-                        })
-                        .collect()
-                };
-                let link_at = |cbyte: usize| -> Option<Arc<str>> {
-                    inline_links
-                        .iter()
-                        .find_map(|(a, b, url)| (*a..*b).contains(&cbyte).then(|| url.clone()))
-                        .or_else(|| element_href.clone())
-                };
+                let inline_links = if redacted { LinkIndex::default() } else { LinkIndex::from_spec(spec, elided) };
+                let link_at = |cbyte: usize| inline_links.get(cbyte, element_href.as_ref());
                 if let Some(rec) = self.paint.fast.get_mut().and_then(|fast| fast.snapshot.as_deref_mut()) {
                     let flow = laid.view();
                     if let crate::text::TextFlow::Custom(custom) = flow {

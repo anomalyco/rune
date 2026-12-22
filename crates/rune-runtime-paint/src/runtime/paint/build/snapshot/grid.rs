@@ -13,7 +13,7 @@ use crate::runtime::paint::paint_ext::*;
 use rune_runtime::runtime::paint::build::snapshot::types::{PaintCaretFields, PaintFillFields};
 
 use super::super::*;
-use super::text::atoms::RunDeco;
+use super::text::atoms::{ByteDecoIndex, LinkIndex};
 use super::text::{clamp_utf8_range, emit_layout_runs};
 use super::*;
 
@@ -25,33 +25,6 @@ fn resolve_family(
     let fam = crate::text::resolved_family_of(&TextLayout::Single(layout.clone()))
         .or_else(|| text.resolved_family(family));
     Arc::from(fam.as_deref().unwrap_or(text.families().0))
-}
-
-fn resolve_grid_byte_deco(
-    decorations: &[crate::text::TextDecoration],
-    cbyte: usize,
-    span_underline: bool,
-) -> RunDeco {
-    let mut out = RunDeco::default();
-    if span_underline {
-        out.underline = Some(crate::DecorationStyle::Solid);
-    }
-    for td in decorations {
-        if td.decoration_color().is_none_or(|c| c.a > 0.0)
-            && (td.start as usize..td.end as usize).contains(&cbyte)
-        {
-            match td.decoration_line() {
-                crate::text::DecorationLine::Underline => {
-                    out.underline = Some(td.decoration_style())
-                }
-                crate::text::DecorationLine::Strikethrough => {
-                    out.strikethrough = Some(td.decoration_style())
-                }
-                crate::text::DecorationLine::Overline => out.overline = Some(td.decoration_style()),
-            }
-        }
-    }
-    out
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -250,29 +223,10 @@ impl PaintBuildSnapshotGridCoreExt for RuntimeCore {
                 &mut decos,
                 &mut deco_meta,
             );
-            let inline_links: Vec<(usize, usize, Arc<str>)> = if row.line.cold.links.is_empty() {
-                Vec::new()
-            } else {
-                row.line
-                    .cold
-                    .links
-                    .iter()
-                    .filter_map(|l| {
-                        let url = selection::link_menu::link_url(&row.line, l)?;
-                        let (a, b) = (l.start as usize, l.end as usize);
-                        (a < b).then(|| (a, b, Arc::<str>::from(url)))
-                    })
-                    .collect()
-            };
-            let link_at = |cbyte: usize| -> Option<Arc<str>> {
-                inline_links
-                    .iter()
-                    .find_map(|(a, b, url)| (*a..*b).contains(&cbyte).then(|| url.clone()))
-                    .or_else(|| element_href.clone())
-            };
-            let deco_at = |cbyte: usize, span_underline: bool| {
-                resolve_grid_byte_deco(&row.line.cold.text_decorations, cbyte, span_underline)
-            };
+            let inline_links = LinkIndex::from_spec(&row.line, None);
+            let link_at = |cbyte: usize| inline_links.get(cbyte, element_href.as_ref());
+            let row_deco = ByteDecoIndex::from_decorations(&row.line.cold.text_decorations);
+            let deco_at = |cbyte: usize, span_underline: bool| row_deco.resolve(cbyte, span_underline);
 
             if let Some(rec) = self
                 .paint
@@ -427,8 +381,9 @@ impl PaintBuildSnapshotGridCoreExt for RuntimeCore {
                     decos.clear();
                     deco_meta.clear();
                 }
+                let cell_deco = ByteDecoIndex::from_decorations(extra_decos);
                 let cell_deco_at = |cbyte: usize, span_underline: bool| {
-                    resolve_grid_byte_deco(extra_decos, cbyte, span_underline)
+                    cell_deco.resolve(cbyte, span_underline)
                 };
                 let cell_link_at = |_: usize| element_href.clone();
                 if let Some(rec) = self

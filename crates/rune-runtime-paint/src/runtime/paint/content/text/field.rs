@@ -5,7 +5,29 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 
+use super::glyphs::cold::FlatByteMap;
 use super::*;
+
+/// Pre-indexes non-empty secondary (multi-caret) selection display ranges of `n` once per node.
+#[inline]
+pub(crate) fn index_secondary_selected_ink(n: &Node) -> FlatByteMap<()> {
+    let Some(inp) = n.input.as_deref() else { return FlatByteMap::Empty };
+    let e = &inp.edit;
+    if !e.has_extra_carets() || e.preedit().is_some() {
+        return FlatByteMap::Empty;
+    }
+    FlatByteMap::from_last_wins(e.secondary_carets().filter_map(|(sa, sf, _)| {
+        if sa == sf { return None; }
+        let (da, db) = e.display_selection_range(sa.min(sf), sa.max(sf));
+        (da < db).then_some((da, db, ()))
+    }))
+}
+
+/// Whether `cbyte` falls in primary selection `(a, b)` or pre-indexed `secondary` selections.
+#[inline]
+pub(crate) fn byte_in_selected_ink_indexed((a, b): (usize, usize), secondary: &FlatByteMap<()>, cbyte: usize) -> bool {
+    (a..b).contains(&cbyte) || secondary.contains(cbyte)
+}
 
 impl PaintContentTextFieldCoreExt for RuntimeCore {
     fn field_shown_bytes(flow: crate::text::TextFlow<'_>, shown: [f32; 2], origin_y: f32, tk: f32) -> Option<(usize, usize)> {
