@@ -2,13 +2,15 @@
 
 #![allow(unsafe_code)]
 
+mod ext_cache;
+
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
-use core::sync::atomic::{AtomicU32, Ordering};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::sync::Mutex;
+
+use self::ext_cache::ExtensionCache;
 
 use super::errors::{
     ConnectError, ConnectionError, ErrorKind, ParseError, ReplyError, ReplyOrIdError, X11Error,
@@ -44,107 +46,6 @@ pub struct ExtensionSet {
     pub dri3: Option<ExtensionInformation>,
 }
 
-const KNOWN_EXT_COUNT: usize = 9;
-const EXT_UNQUERIED: u32 = 0;
-const EXT_ABSENT: u32 = 1;
-const EXT_PRESENT_TAG: u32 = 2;
-
-#[inline]
-const fn ext_slot_index(name: &str) -> Option<usize> {
-    match name.as_bytes() {
-        b"RANDR" => Some(0),
-        b"XInputExtension" => Some(1),
-        b"XFIXES" => Some(2),
-        b"SYNC" => Some(3),
-        b"SHAPE" => Some(4),
-        b"MIT-SHM" => Some(5),
-        b"RENDER" => Some(6),
-        b"XKEYBOARD" => Some(7),
-        b"DRI3" => Some(8),
-        _ => None,
-    }
-}
-
-#[inline]
-const fn pack_ext(info: Option<ExtensionInformation>) -> u32 {
-    match info {
-        None => EXT_ABSENT,
-        Some(i) => {
-            EXT_PRESENT_TAG
-                | ((i.major_opcode as u32) << 8)
-                | ((i.first_event as u32) << 16)
-                | ((i.first_error as u32) << 24)
-        }
-    }
-}
-
-#[inline]
-const fn unpack_ext(raw: u32) -> Option<Option<ExtensionInformation>> {
-    match raw {
-        EXT_UNQUERIED => None,
-        EXT_ABSENT => Some(None),
-        v => Some(Some(ExtensionInformation {
-            major_opcode: (v >> 8) as u8,
-            first_event: (v >> 16) as u8,
-            first_error: (v >> 24) as u8,
-        })),
-    }
-}
-
-struct ExtensionCache {
-    known: [AtomicU32; KNOWN_EXT_COUNT],
-    other: Mutex<Vec<(&'static str, Option<ExtensionInformation>)>>,
-}
-
-impl Default for ExtensionCache {
-    fn default() -> Self {
-        Self {
-            known: [const { AtomicU32::new(EXT_UNQUERIED) }; KNOWN_EXT_COUNT],
-            other: Mutex::new(Vec::new()),
-        }
-    }
-}
-
-impl ExtensionCache {
-    #[inline]
-    fn get(&self, name: &str) -> Option<Option<ExtensionInformation>> {
-        if let Some(idx) = ext_slot_index(name) {
-            return unpack_ext(self.known[idx].load(Ordering::Acquire));
-        }
-        let other = self.other.lock().unwrap_or_else(|e| e.into_inner());
-        other.iter().find(|&&(n, _)| n == name).map(|&(_, v)| v)
-    }
-
-    fn insert(&self, name: &'static str, info: Option<ExtensionInformation>) {
-        if let Some(idx) = ext_slot_index(name) {
-            self.known[idx].store(pack_ext(info), Ordering::Release);
-            return;
-        }
-        let mut other = self.other.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, slot)) = other.iter_mut().find(|(n, _)| *n == name) {
-            *slot = info;
-        } else {
-            other.push((name, info));
-        }
-    }
-
-    #[inline]
-    fn snapshot(&self) -> ExtensionSet {
-        let slot = |idx: usize| unpack_ext(self.known[idx].load(Ordering::Acquire)).flatten();
-        ExtensionSet {
-            randr: slot(0),
-            xinput: slot(1),
-            xfixes: slot(2),
-            sync: slot(3),
-            shape: slot(4),
-            shm: slot(5),
-            render: slot(6),
-            xkb: slot(7),
-            dri3: slot(8),
-        }
-    }
-}
-
 /// Unified X11 connection backed by a real `xcb_connection_t*` from `libxcb.so.1`.
 ///
 /// Supports both owned connections ([`XcbConn::connect`]) and non-owning borrows
@@ -160,7 +61,7 @@ pub struct XcbConn {
 }
 
 // SAFETY: `libxcb` internally synchronizes `xcb_connection_t` with pthread mutexes, and
-// `self.exts` synchronizes known slots via atomics and overflow entries via a `Mutex`.
+// `self.exts` synchronizes known slots via atomics/seqlock and overflow entries via a `Mutex`.
 unsafe impl Send for XcbConn {}
 // SAFETY: See above.
 unsafe impl Sync for XcbConn {}
@@ -368,9 +269,7 @@ impl XcbConn {
                 }
             }
         }
-        for (name, info) in resolved {
-            self.exts.insert(name, info);
-        }
+        self.exts.insert_batch(&resolved);
         if let Some(err) = first_err {
             return Err(err);
         }

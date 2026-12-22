@@ -1,9 +1,10 @@
 use crate::extensions::{dri3, randr, render, shape, shm, sync, xfixes, xinput, xkb};
 
-use super::{
-    EXT_ABSENT, EXT_PRESENT_TAG, EXT_UNQUERIED, ExtensionCache, ExtensionInformation, ExtensionSet,
-    KNOWN_EXT_COUNT, ext_slot_index, pack_ext, unpack_ext,
+use super::ext_cache::{
+    EXT_ABSENT, EXT_PRESENT_TAG, EXT_UNQUERIED, ExtensionCache, KNOWN_EXT_COUNT, ext_slot_index,
+    pack_ext, unpack_ext,
 };
+use super::{ExtensionInformation, ExtensionSet};
 
 const KNOWN_NAMES: [&str; KNOWN_EXT_COUNT] = [
     randr::X11_EXTENSION_NAME,
@@ -152,6 +153,21 @@ fn extension_cache_known_and_overflow_entries_and_snapshot() {
     cache.insert("GLX", None);
     assert_eq!(cache.get("GLX"), Some(None));
     assert_eq!(cache.snapshot(), expected_snap);
+
+    // Empty and mixed `insert_batch` calls update known and overflow entries together.
+    let batch_cache = ExtensionCache::default();
+    batch_cache.insert_batch(&[]);
+    assert_eq!(batch_cache.snapshot(), ExtensionSet::default());
+    batch_cache.insert_batch(&[
+        (randr::X11_EXTENSION_NAME, Some(zero_info)),
+        (dri3::X11_EXTENSION_NAME, None),
+        ("GLX", Some(glx_info)),
+    ]);
+    assert_eq!(batch_cache.get(randr::X11_EXTENSION_NAME), Some(Some(zero_info)));
+    assert_eq!(batch_cache.get(dri3::X11_EXTENSION_NAME), Some(None));
+    assert_eq!(batch_cache.get("GLX"), Some(Some(glx_info)));
+    assert_eq!(batch_cache.snapshot().randr, Some(zero_info));
+    assert_eq!(batch_cache.snapshot().dri3, None);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -226,4 +242,78 @@ fn extension_cache_concurrent_reads_and_writes_never_tear() {
     assert_eq!(snap.render, expected[6]);
     assert_eq!(snap.xkb, expected[7]);
     assert_eq!(snap.dri3, expected[8]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn extension_cache_snapshot_never_observes_partial_batch() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let make_batch = |base: u8| -> ([(&'static str, Option<ExtensionInformation>); 5], ExtensionSet) {
+        let info = |off: u8| ExtensionInformation {
+            major_opcode: base.wrapping_add(off),
+            first_event: base.wrapping_add(off.wrapping_mul(3)),
+            first_error: base.wrapping_add(off.wrapping_mul(7)),
+        };
+        let r = Some(info(1));
+        let xi = Some(info(2));
+        let xf = Some(info(3));
+        let sy = Some(info(4));
+        let sh = Some(info(5));
+        (
+            [
+                (randr::X11_EXTENSION_NAME, r),
+                (xinput::X11_EXTENSION_NAME, xi),
+                (xfixes::X11_EXTENSION_NAME, xf),
+                (sync::X11_EXTENSION_NAME, sy),
+                (shape::X11_EXTENSION_NAME, sh),
+            ],
+            ExtensionSet {
+                randr: r,
+                xinput: xi,
+                xfixes: xf,
+                sync: sy,
+                shape: sh,
+                ..ExtensionSet::default()
+            },
+        )
+    };
+
+    let cache = Arc::new(ExtensionCache::default());
+    let done = Arc::new(AtomicBool::new(false));
+    let barrier = Arc::new(Barrier::new(3));
+    let mut readers = Vec::with_capacity(2);
+    for _ in 0..2 {
+        let cache = Arc::clone(&cache);
+        let done = Arc::clone(&done);
+        let barrier = Arc::clone(&barrier);
+        readers.push(thread::spawn(move || {
+            barrier.wait();
+            let mut spins = 0usize;
+            while !done.load(Ordering::Acquire) || spins < 256 {
+                let snap = cache.snapshot();
+                if snap != ExtensionSet::default() {
+                    let seed = snap.randr.expect("randr must be populated with the batch");
+                    let base = seed.major_opcode.wrapping_sub(1);
+                    let expected = make_batch(base).1;
+                    assert_eq!(snap, expected, "observed partial or mixed batch snapshot");
+                }
+                spins = spins.saturating_add(1);
+            }
+        }));
+    }
+
+    barrier.wait();
+    for round in 1..=2000u32 {
+        let (batch, _) = make_batch(round as u8);
+        cache.insert_batch(&batch);
+    }
+    done.store(true, Ordering::Release);
+
+    for reader in readers {
+        reader.join().expect("reader thread panicked");
+    }
+    assert_eq!(cache.snapshot(), make_batch(2000u32 as u8).1);
 }

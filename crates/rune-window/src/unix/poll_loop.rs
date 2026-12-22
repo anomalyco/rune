@@ -137,6 +137,7 @@ pub(crate) struct PollReady {
     pub(crate) display_readable: bool,
     pub(crate) display_error: bool,
     pub(crate) wake_readable: bool,
+    /// `true` when `extra_fd` reports `POLLIN` or `POLLERR | POLLHUP | POLLNVAL`.
     pub(crate) extra_readable: bool,
 }
 
@@ -198,7 +199,7 @@ pub(crate) fn poll_fds(
             display_readable: (d_rev & libc::POLLIN) != 0,
             display_error: (d_rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
             wake_readable: (w_rev & libc::POLLIN) != 0,
-            extra_readable: (e_rev & libc::POLLIN) != 0,
+            extra_readable: (e_rev & (libc::POLLIN | libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0,
         });
     }
 }
