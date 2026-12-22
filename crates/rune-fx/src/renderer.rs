@@ -246,6 +246,7 @@ pub struct FxRenderer {
     prepared: Vec<Option<Prepared>>,
     scratch: Vec<[u32; 64]>,
     scratch_xf: Vec<[f32; 4]>,
+    lightning: crate::cpu::LightningScratch,
     /// The mask pyramid's downsampler, built by the first `build_mips`.
     mip: Passes<1>,
     mip_bgl: rune_gpu::BindGroupLayout,
@@ -477,6 +478,7 @@ impl FxRenderer {
             prepared: Vec::new(),
             scratch: Vec::new(),
             scratch_xf: Vec::new(),
+            lightning: crate::cpu::LightningScratch::default(),
             mip,
             mip_bgl,
             blur: None,

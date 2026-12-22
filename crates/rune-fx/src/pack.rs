@@ -465,7 +465,13 @@ impl FxLayer {
     }
 
     /// Second stage, only for layers that survived culling: per-frame CPU tables into `data`.
-    pub(crate) fn fill(&self, i: &mut InstRaw, data: &mut Vec<[f32; 4]>, blue_noise: &mut Option<u32>) {
+    pub(crate) fn fill_with_scratch(
+        &self,
+        i: &mut InstRaw,
+        data: &mut Vec<[f32; 4]>,
+        blue_noise: &mut Option<u32>,
+        lightning: &mut cpu::LightningScratch,
+    ) {
         let t = i.t[0];
         let rm = self.reduced_motion;
         match &self.fx {
@@ -477,7 +483,7 @@ impl FxLayer {
                     data.push([fin(x[4], 0.0), fin(x[5], 0.0), fin(x[6], 0.0), fin(x[7], 0.0)]);
                 }
             }
-            Fx::Electric(p) => i.xf = cpu::electric(p, self.shape, t, self.seed, rm, data),
+            Fx::Electric(p) => i.xf = cpu::electric_with_scratch(p, self.shape, t, self.seed, rm, data, lightning),
             Fx::Fire(p) => {
                 if !rm && p.embers > 0 {
                     let (f, n) = cpu::embers(p, self.shape.rect, i.shape[0], t, self.seed, data);
@@ -495,5 +501,11 @@ impl FxLayer {
             Fx::Fill(p) => p.tables(i, self.shape.rect, t, self.seed, data, blue_noise),
             _ => {}
         }
+    }
+
+    /// Convenience wrapper using throwaway scratch buffers for unit tests.
+    #[cfg(test)]
+    pub(crate) fn fill(&self, i: &mut InstRaw, data: &mut Vec<[f32; 4]>, blue_noise: &mut Option<u32>) {
+        self.fill_with_scratch(i, data, blue_noise, &mut cpu::LightningScratch::default());
     }
 }

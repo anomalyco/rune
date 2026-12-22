@@ -7,7 +7,9 @@ use std::f32::consts::{PI, SQRT_2, TAU};
 
 mod lightning;
 
-pub(crate) use lightning::{arc_reach, electric};
+pub(crate) use lightning::{LightningScratch, arc_reach, electric_with_scratch};
+#[cfg(test)]
+pub(crate) use lightning::electric;
 
 #[inline]
 fn pcg(v: u32) -> u32 {

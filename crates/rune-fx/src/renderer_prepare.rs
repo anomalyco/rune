@@ -29,6 +29,7 @@ impl FxRenderer {
         let mut stats = FxStats::default();
         self.scratch.clear();
         self.scratch_xf.clear();
+        self.lightning.begin_frame();
         self.prepared.clear();
         self.binds.begin();
         self.blur_binds.begin();
@@ -43,6 +44,7 @@ impl FxRenderer {
         let mut blue_noise = None;
         let mut max_blur_px = 0.0f32;
         let mut deferred_binds = false;
+        let mut had_electric = false;
         for (index, layer) in frame.layers.iter().enumerate() {
             let slot = slots.get(index).copied().unwrap_or_default();
             let Some((kind, mut inst, b)) = layer.pack() else {
@@ -68,7 +70,8 @@ impl FxRenderer {
                 self.prepared.push(None);
                 continue;
             }
-            layer.fill(&mut inst, &mut self.scratch_xf, &mut blue_noise);
+            had_electric |= matches!(layer.fx, Fx::Electric(_));
+            layer.fill_with_scratch(&mut inst, &mut self.scratch_xf, &mut blue_noise, &mut self.lightning);
             let grid = match (&layer.fx, self.sims.as_mut()) {
                 (Fx::Fire(p), Some(sims)) if matches!(p.style, FireStyle::Top | FireStyle::Heat) => {
                     let pl = sims.plan(device, layer, p, b, layer.reduced_motion);
@@ -181,6 +184,11 @@ impl FxRenderer {
         staging.write_buffer(self.xforms.buffer(), 0, bytemuck::cast_slice(&self.scratch_xf));
         shrink_vec_4x(&mut self.scratch, INITIAL_INSTS);
         shrink_vec_4x(&mut self.scratch_xf, INITIAL_XFORMS);
+        if had_electric {
+            self.lightning.finish_frame();
+        } else {
+            self.lightning.clear();
+        }
         let g = Globals {
             viewport: [vw, vh],
             dither: if self.opts.dither { 1.0 } else { 0.0 },
