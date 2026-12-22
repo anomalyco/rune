@@ -29,13 +29,18 @@ mod vulkan_stubs {
     }
 
     impl NoopDevice {
+        #[must_use] pub const fn is_hardware_lost(&self) -> bool { false }
+        #[must_use] pub const fn try_raw_vk_get_instance_proc_addr(&self) -> Option<vk::PFN_vkGetInstanceProcAddr> { None }
         #[must_use] pub const fn try_raw_vk_instance(&self) -> Option<&vk::Instance> { None }
         #[must_use] pub const fn try_raw_physical_device(&self) -> Option<vk::PhysicalDevice> { None }
         #[must_use] pub const fn try_raw_vk_device(&self) -> Option<&vk::Device> { None }
         #[must_use] pub const fn try_graphics_queue_family(&self) -> Option<u32> { None }
         #[must_use] pub const fn instance_api_version(&self) -> u32 { 0 }
+        #[must_use] pub const fn raw_vk_device_api_version(&self) -> u32 { 0 }
+        #[must_use] pub const fn uses_timeline_semaphore(&self) -> bool { false }
         #[must_use] pub const fn has_queue_family_foreign(&self) -> bool { false }
         #[must_use] pub const fn has_external_semaphore_fd(&self) -> bool { false }
+        #[must_use] pub const fn has_external_fence_fd(&self) -> bool { false }
         #[must_use] pub const fn has_external_memory_dma_buf(&self) -> bool { false }
         #[must_use] pub const fn has_image_drm_format_modifier(&self) -> bool { false }
         #[must_use] pub const fn has_android_hardware_buffer(&self) -> bool { false }

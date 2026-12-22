@@ -94,6 +94,7 @@ pub struct VulkanDeviceShared {
     pub has_sampler_ycbcr_conversion: bool,
     pub has_queue_family_foreign: bool,
     pub has_external_semaphore_fd: bool,
+    pub has_external_fence_fd: bool,
     pub has_external_memory_dma_buf: bool,
     pub has_image_drm_format_modifier: bool,
     pub has_android_hardware_buffer: bool,
@@ -340,6 +341,7 @@ impl VulkanDevice {
             has_sampler_ycbcr_conversion: has_ycbcr,
             has_queue_family_foreign: enabled_extensions.contains(&vk::EXT_QUEUE_FAMILY_FOREIGN_NAME),
             has_external_semaphore_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_SEMAPHORE_FD_NAME),
+            has_external_fence_fd: enabled_extensions.contains(&vk::KHR_EXTERNAL_FENCE_FD_NAME),
             has_external_memory_dma_buf: enabled_extensions.contains(&vk::EXT_EXTERNAL_MEMORY_DMA_BUF_NAME),
             has_image_drm_format_modifier: enabled_extensions.contains(&vk::EXT_IMAGE_DRM_FORMAT_MODIFIER_NAME),
             has_android_hardware_buffer: enabled_extensions.contains(&vk::ANDROID_EXTERNAL_MEMORY_ANDROID_HARDWARE_BUFFER_NAME),
@@ -389,13 +391,16 @@ impl VulkanDevice {
 
     #[must_use] pub fn key(&self) -> DeviceKey { self.shared.key }
     #[must_use] pub fn is_lost(&self) -> bool { self.shared.is_lost() }
+    #[must_use] pub fn is_hardware_lost(&self) -> bool { self.shared.is_hardware_lost() }
     #[must_use] pub fn error_gen(&self) -> u64 { self.shared.error_gen() }
     #[must_use] pub fn physical_properties(&self) -> &VulkanPhysicalProperties { &self.shared.physical_properties }
     #[must_use] pub fn raw(&self) -> &vk::Device { &self.shared.raw }
+    #[must_use] pub fn raw_vk_get_instance_proc_addr(&self) -> vk::PFN_vkGetInstanceProcAddr { self.shared.instance.entry.get_instance_proc_addr() }
     #[must_use] pub fn raw_vk_instance(&self) -> &vk::Instance { &self.shared.instance.raw }
     #[must_use] pub fn raw_physical_device(&self) -> vk::PhysicalDevice { self.shared.physical_device }
     #[must_use] pub fn raw_vk_device(&self) -> &vk::Device { &self.shared.raw }
     #[must_use] pub fn instance_api_version(&self) -> u32 { self.shared.instance.api_version }
+    #[must_use] pub fn raw_vk_device_api_version(&self) -> u32 { self.shared.physical_properties.api_version }
     #[must_use] pub fn features(&self) -> Features { self.shared.features }
     #[must_use] pub fn limits(&self) -> Limits { self.shared.limits.clone() }
     #[must_use] pub fn adapter_info(&self) -> AdapterInfo { self.shared.adapter_info.clone() }
@@ -423,6 +428,7 @@ impl VulkanDevice {
     #[must_use] pub fn has_sampler_ycbcr_conversion(&self) -> bool { self.shared.has_sampler_ycbcr_conversion }
     #[must_use] pub fn has_queue_family_foreign(&self) -> bool { self.shared.has_queue_family_foreign }
     #[must_use] pub fn has_external_semaphore_fd(&self) -> bool { self.shared.has_external_semaphore_fd }
+    #[must_use] pub fn has_external_fence_fd(&self) -> bool { self.shared.has_external_fence_fd }
     #[must_use] pub fn has_external_memory_dma_buf(&self) -> bool { self.shared.has_external_memory_dma_buf }
     #[must_use] pub fn has_image_drm_format_modifier(&self) -> bool { self.shared.has_image_drm_format_modifier }
     #[must_use] pub fn has_android_hardware_buffer(&self) -> bool { self.shared.has_android_hardware_buffer }
