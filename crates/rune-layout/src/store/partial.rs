@@ -13,7 +13,7 @@ use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
 use super::slot::{BoxLayout, SlotId, SlotMeta};
-use super::tables::detailed_grid_info_bytes;
+use super::tables::{KeyMap, detailed_grid_info_bytes};
 use super::trim::shrink_vec;
 use super::uniform::UniformGridCache;
 use super::{
@@ -57,7 +57,7 @@ pub(super) struct FullCommitUndo {
     pub(super) style_undo: Vec<(u32, LayoutStyle)>,
     pub(super) child_undo: Vec<(u32, u32)>,
     pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
-    pub(super) uniform_grid_undo: Vec<(u64, UniformGridCache)>,
+    pub(super) uniform_grid_undo: Vec<(u64, Option<UniformGridCache>)>,
     pub(super) deferred_child_frees: Vec<(u32, u32)>,
     pub(super) popped_child_frees: Vec<(u8, u32)>,
 }
@@ -140,7 +140,7 @@ impl FullCommitUndo {
             + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
             + self.style_undo.capacity() * size_of::<(u32, LayoutStyle)>()
             + self.grid_info_undo.capacity() * size_of::<(u64, DetailedLayoutInfo)>()
-            + self.uniform_grid_undo.capacity() * size_of::<(u64, UniformGridCache)>()
+            + self.uniform_grid_undo.capacity() * size_of::<(u64, Option<UniformGridCache>)>()
             + self.popped_child_frees.capacity() * size_of::<(u8, u32)>()
     }
 }
@@ -181,7 +181,7 @@ pub(super) struct PartialCommitLog {
     pub(super) child_undo: Vec<(u32, u32)>,
     pub(super) cache_undo: Vec<PartialCacheUndo>,
     pub(super) grid_info_undo: Vec<(u64, DetailedLayoutInfo)>,
-    pub(super) uniform_grid_undo: Vec<(u64, UniformGridCache)>,
+    pub(super) uniform_grid_undo: Vec<(u64, Option<UniformGridCache>)>,
     pub(super) deferred_overflow_releases: Vec<u32>,
     pub(super) deferred_child_frees: Vec<(u32, u32)>,
     pub(super) born_slots: Vec<u32>,
@@ -275,16 +275,140 @@ impl PartialCommitLog {
                     DetailedLayoutInfo::None => 0,
                 })
                 .sum::<usize>()
-            + self.uniform_grid_undo.capacity() * size_of::<(u64, UniformGridCache)>()
+            + self.uniform_grid_undo.capacity() * size_of::<(u64, Option<UniformGridCache>)>()
             + self
                 .uniform_grid_undo
                 .iter()
-                .map(|(_, ug)| ug.heap_bytes())
+                .filter_map(|(_, ug)| ug.as_ref())
+                .map(UniformGridCache::heap_bytes)
                 .sum::<usize>()
     }
 }
 
+/// Replays journaled `uniform_grids` entries in reverse order so full and partial aborts restore
+/// overwritten/removed caches (`Some`) and delete entries newly created during the commit (`None`).
+#[inline]
+pub(super) fn replay_uniform_grid_undo(
+    uniform_grids: &mut KeyMap<UniformGridCache>,
+    undo: &mut Vec<(u64, Option<UniformGridCache>)>,
+) {
+    for (key, prev) in undo.drain(..).rev() {
+        match prev {
+            Some(ug) => {
+                uniform_grids.insert(key, ug);
+            }
+            None => {
+                uniform_grids.remove(&key);
+            }
+        }
+    }
+}
+
 impl LayoutStore {
+    /// Returns whether mutating `uniform_grids[key]` must be recorded in the active commit journal.
+    ///
+    /// Checks `idx < saved_meta_len` without skipping `born_commit[idx] == commit_gen` so slots
+    /// resurrected from `STATE_PARKED` (whose `born_commit` is cleared before `clear_slot` on full
+    /// abort) still remove entries inserted during the aborted commit.
+    #[inline]
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) fn uniform_grid_needs_undo(&self, key: u64) -> bool {
+        let Ok(idx) = usize::try_from(key) else {
+            return false;
+        };
+        match self.phase {
+            CommitPhase::BetweenCommits => false,
+            CommitPhase::Flattening => idx < self.full_undo.saved_meta_len,
+            CommitPhase::PartialFlattening => idx < self.partial.saved_meta_len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record_uniform_grid_undo(&mut self, key: u64, prev: Option<UniformGridCache>) {
+        let Ok(idx) = usize::try_from(key) else {
+            return;
+        };
+        match self.phase {
+            CommitPhase::BetweenCommits => {}
+            CommitPhase::Flattening if idx < self.full_undo.saved_meta_len => {
+                self.full_undo.uniform_grid_undo.push((key, prev));
+            }
+            CommitPhase::PartialFlattening if idx < self.partial.saved_meta_len => {
+                self.partial.uniform_grid_undo.push((key, prev));
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(super) fn record_uniform_grid_existing(&mut self, key: u64) {
+        let Ok(idx) = usize::try_from(key) else {
+            return;
+        };
+        match self.phase {
+            CommitPhase::BetweenCommits => {}
+            CommitPhase::Flattening if idx < self.full_undo.saved_meta_len => {
+                if let Some(ug) = self.uniform_grids.get(&key) {
+                    self.full_undo.uniform_grid_undo.push((key, Some(ug.clone())));
+                }
+            }
+            CommitPhase::PartialFlattening if idx < self.partial.saved_meta_len => {
+                if let Some(ug) = self.uniform_grids.get(&key) {
+                    self.partial.uniform_grid_undo.push((key, Some(ug.clone())));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    #[cfg(any(feature = "css-grid", test))]
+    pub(crate) fn insert_uniform_grid(&mut self, key: u64, cache: UniformGridCache) {
+        let prev = self.uniform_grids.insert(key, cache);
+        self.record_uniform_grid_undo(key, prev);
+    }
+
+    #[inline]
+    pub(crate) fn remove_uniform_grid(&mut self, key: u64) {
+        if let Some(prev) = self.uniform_grids.remove(&key) {
+            self.record_uniform_grid_undo(key, Some(prev));
+        }
+    }
+
+    #[inline]
+    pub(super) fn invalidate_uniform_grid_ancestor_slot(&mut self, slot: u32, is_oof: bool) {
+        self.record_uniform_grid_existing(slot as u64);
+        super::invalidate_uniform_grid_ancestor(&mut self.uniform_grids, slot, is_oof);
+    }
+
+    /// Whether `uniform_grids` or the active commit's undo journal currently holds any entry.
+    #[inline]
+    pub(super) fn has_uniform_grid_tracking(&self) -> bool {
+        !self.uniform_grids.is_empty()
+            || match self.phase {
+                CommitPhase::BetweenCommits => false,
+                CommitPhase::Flattening => !self.full_undo.uniform_grid_undo.is_empty(),
+                CommitPhase::PartialFlattening => !self.partial.uniform_grid_undo.is_empty(),
+            }
+    }
+
+    /// Removes `key` from `uniform_grids` and purges pending undo snapshots for `key` in the
+    /// active commit journal so abort cannot restore a cache predating an unjournaled mutation.
+    #[inline]
+    pub(super) fn evict_uniform_grid_unjournaled(&mut self, key: u64) {
+        if !self.uniform_grids.is_empty() {
+            self.uniform_grids.remove(&key);
+        }
+        let undo = match self.phase {
+            CommitPhase::BetweenCommits => return,
+            CommitPhase::Flattening => &mut self.full_undo.uniform_grid_undo,
+            CommitPhase::PartialFlattening => &mut self.partial.uniform_grid_undo,
+        };
+        if !undo.is_empty() {
+            undo.retain(|&(k, _)| k != key);
+        }
+    }
+
     #[inline]
     pub(super) fn record_partial_slot_undo(&mut self, s: u32) {
         let idx = s as usize;
@@ -576,9 +700,7 @@ impl LayoutStore {
         for (key, info) in self.partial.grid_info_undo.drain(..).rev() {
             self.grid_infos.insert(key, info);
         }
-        for (key, ug) in self.partial.uniform_grid_undo.drain(..).rev() {
-            self.uniform_grids.insert(key, ug);
-        }
+        replay_uniform_grid_undo(&mut self.uniform_grids, &mut self.partial.uniform_grid_undo);
         let has_custom = !self.custom_node_idx.is_empty();
         for u in self.partial.slot_undo.drain(..).rev() {
             let idx = u.slot as usize;

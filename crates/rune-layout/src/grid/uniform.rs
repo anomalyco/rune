@@ -7,7 +7,7 @@ use crate::scratch::{
     sum_axis_gaps,
 };
 use crate::solver::{LayoutSolver, StepOutcome};
-use crate::store::SlotId;
+use crate::store::{LayoutStore, SlotId};
 use crate::store::uniform::{
     MAX_UNIFORM_GRID_DIRTY, OverflowEdges, UniformDirtyState, UniformGridCache, UniformGridSig,
     inspect_uniform_auto, inspect_uniform_axis, is_uniform_grid_child, is_uniform_grid_container,
@@ -50,30 +50,181 @@ pub(crate) struct UniformResumeState {
     pub(super) oof_candidates: OofCandidates,
 }
 
+pub(super) enum UniformAttempt {
+    Entered(Option<UniformResumeState>, StepOutcome),
+    Fallback { has_oof: bool },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DirtyValidation {
+    Valid,
+    OutOfBounds,
+    Invalid { has_oof: bool },
+}
+
+enum CacheCheck {
+    IncrementalValid { newly_validated: bool },
+    FullValid,
+    Invalid { has_oof: bool },
+}
+
+struct UniformHeader {
+    sig: UniformGridSig,
+    cols: usize,
+    col_w: f32,
+    rows: usize,
+    row_h: f32,
+    gap_w: f32,
+    gap_h: f32,
+    tracks_w: f32,
+    tracks_h: f32,
+    pad: Rect<f32>,
+    border: Rect<f32>,
+    inset: Rect<f32>,
+    inset_sum: Size<f32>,
+    outer_w: f32,
+    outer_h: f32,
+}
+
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
 fn is_valid_uniform_child(cs: &LayoutStyle) -> bool {
     is_uniform_grid_child(cs)
         && !cs.align_self().is_some_and(|a| a.keyword == AlignItemsKeyword::Baseline)
 }
 
-pub(super) fn try_enter_uniform_grid(
-    solver: &mut LayoutSolver<'_, '_>,
-    node: SlotId,
+#[cold]
+#[inline(never)]
+fn evict_uniform_grid(store: &mut LayoutStore, key: u64) {
+    store.remove_uniform_grid(key);
+}
+
+#[inline]
+fn has_oof_from(kids: &[u32], styles: &[LayoutStyle], from: usize) -> bool {
+    kids[from..].iter().any(|&c| styles[c as usize].position().is_out_of_flow())
+}
+
+#[inline]
+fn validate_dirty_slice(kids: &[u32], styles: &[LayoutStyle], dirty: &[u32]) -> DirtyValidation {
+    let count = kids.len();
+    for (di, &ord) in dirty.iter().enumerate() {
+        let oi = ord as usize;
+        if oi >= count {
+            return DirtyValidation::OutOfBounds;
+        }
+        if !is_valid_uniform_child(&styles[kids[oi] as usize]) {
+            // Clean ordinals and `dirty[..di]` are already proven non-OOF; scan only `dirty[di..]`.
+            for &rem in &dirty[di..] {
+                let ri = rem as usize;
+                if ri >= count {
+                    return DirtyValidation::Invalid { has_oof: has_oof_from(kids, styles, 0) };
+                }
+                if styles[kids[ri] as usize].position().is_out_of_flow() {
+                    return DirtyValidation::Invalid { has_oof: true };
+                }
+            }
+            return DirtyValidation::Invalid { has_oof: false };
+        }
+    }
+    DirtyValidation::Valid
+}
+
+#[inline]
+fn validate_all_children(kids: &[u32], styles: &[LayoutStyle]) -> Option<bool> {
+    for (k, &child) in kids.iter().enumerate() {
+        if !is_valid_uniform_child(&styles[child as usize]) {
+            // `kids[..k]` passed `is_valid_uniform_child`, which strictly implies `!is_out_of_flow()`.
+            return Some(has_oof_from(kids, styles, k));
+        }
+    }
+    None
+}
+
+#[inline]
+fn check_cached_children(
+    ug: &UniformGridCache,
+    kids: &[u32],
+    styles: &[LayoutStyle],
+) -> CacheCheck {
+    if ug.sig.child_count == kids.len() {
+        if ug.dirty.all_children_validated() {
+            return CacheCheck::IncrementalValid { newly_validated: false };
+        }
+        if let Some(dirty_slice) = ug.dirty.dirty_slice() {
+            match validate_dirty_slice(kids, styles, dirty_slice) {
+                DirtyValidation::Valid => {
+                    return CacheCheck::IncrementalValid { newly_validated: true };
+                }
+                DirtyValidation::Invalid { has_oof } => {
+                    return CacheCheck::Invalid { has_oof };
+                }
+                DirtyValidation::OutOfBounds => {}
+            }
+        }
+    }
+    match validate_all_children(kids, styles) {
+        None => CacheCheck::FullValid,
+        Some(has_oof) => CacheCheck::Invalid { has_oof },
+    }
+}
+
+pub(super) fn scan_cached_oof_children(
+    store: &mut LayoutStore,
+    key: u64,
+    start: usize,
+    len: usize,
+    evict_prevalidated: bool,
+) -> bool {
+    if len == 0 {
+        return false;
+    }
+    let (has_oof, evict) = {
+        let kids = &store.curr_children[start..start + len];
+        let styles = &store.styles;
+        if !store.uniform_grids.is_empty()
+            && let Some(ug) = store.uniform_grids.get(&key)
+        {
+            if ug.sig.child_count == len && ug.dirty.all_children_validated() {
+                (false, evict_prevalidated && ug.dirty.is_prevalidated())
+            } else if ug.sig.child_count == len
+                && let Some(dirty) = ug.dirty.dirty_slice()
+            {
+                let mut found = None;
+                for &ord in dirty {
+                    let oi = ord as usize;
+                    if oi >= len {
+                        found = Some((has_oof_from(kids, styles, 0), true));
+                        break;
+                    }
+                    if styles[kids[oi] as usize].position().is_out_of_flow() {
+                        found = Some((true, true));
+                        break;
+                    }
+                }
+                found.unwrap_or((false, false))
+            } else {
+                let oof = has_oof_from(kids, styles, 0);
+                (oof, oof)
+            }
+        } else {
+            (has_oof_from(kids, styles, 0), false)
+        }
+    };
+    if evict {
+        evict_uniform_grid(store, key);
+    }
+    has_oof
+}
+
+fn resolve_uniform_header(
+    st: &LayoutStyle,
     inputs: LayoutInput,
-) -> Option<(Option<UniformResumeState>, StepOutcome)> {
-    let idx = node.0 as usize;
-    let st = &solver.store.styles[idx];
+    count: usize,
+) -> Option<UniformHeader> {
     if !is_uniform_grid_container(st) {
         return None;
     }
     let gs = st.grid_style()?;
     let flow = st.grid_auto_flow();
-    let m = solver.store.meta[idx];
-    let c_start = m.child_start;
-    let count = m.child_len() as usize;
-    if count == 0 {
-        return None;
-    }
     let pad = st.padding().resolve_or_zero(inputs.parent_size.width).map(finite_or_zero);
     let border = st.border().resolve_or_zero(inputs.parent_size.width).map(finite_or_zero);
     let inset = (pad + border).map(finite_or_zero);
@@ -88,7 +239,6 @@ pub(super) fn try_enter_uniform_grid(
     }
     let gap_w = gap_w_raw.resolve_or_zero(inner_w).max(0.0);
     let gap_h = gap_h_raw.resolve_or_zero(inner_h).max(0.0);
-
     let auto_c = inspect_uniform_auto(gs.auto_cols())?;
     let auto_r = inspect_uniform_auto(gs.auto_rows())?;
     let (cols, col_w, rows, row_h) = if flow.is_row() {
@@ -98,13 +248,7 @@ pub(super) fn try_enter_uniform_grid(
         let (er, rh) = match inspect_uniform_axis(gs.rows.as_ref())? {
             Some((r, h)) => {
                 let r = r.min(MAX_GRID_TRACKS);
-                if r >= needed_r {
-                    (r, h)
-                } else if auto_r == Some(h) {
-                    (needed_r, h)
-                } else {
-                    return None;
-                }
+                if r >= needed_r { (r, h) } else if auto_r == Some(h) { (needed_r, h) } else { return None }
             }
             None => (needed_r, auto_r?),
         };
@@ -116,28 +260,18 @@ pub(super) fn try_enter_uniform_grid(
         let (ec, cw) = match inspect_uniform_axis(gs.cols.as_ref())? {
             Some((c, w)) => {
                 let c = c.min(MAX_GRID_TRACKS);
-                if c >= needed_c {
-                    (c, w)
-                } else if auto_c == Some(w) {
-                    (needed_c, w)
-                } else {
-                    return None;
-                }
+                if c >= needed_c { (c, w) } else if auto_c == Some(w) { (needed_c, w) } else { return None }
             }
             None => (needed_c, auto_c?),
         };
         (ec, cw, er, rh)
     };
-
     let tracks_w = cols as f32 * col_w + sum_axis_gaps(gap_w, cols);
     let tracks_h = rows as f32 * row_h + sum_axis_gaps(gap_h, rows);
     let min_sz = st.min_size().maybe_resolve(inputs.parent_size);
     let max_sz = st.max_size().maybe_resolve(inputs.parent_size);
     let outer_w = super::resolve_outer_axis(known.width, tracks_w, inset_sum.width, min_sz.width, max_sz.width);
     let outer_h = super::resolve_outer_axis(known.height, tracks_h, inset_sum.height, min_sz.height, max_sz.height);
-    let node_key = node.0 as u64;
-    let align_content = st.align_content();
-    let justify_content = st.justify_content();
     let sig = UniformGridSig {
         child_count: count,
         cols: cols as u32,
@@ -152,162 +286,237 @@ pub(super) fn try_enter_uniform_grid(
         outer_h_bits: outer_h.to_bits(),
         align_items: st.align_items(),
         justify_items: st.justify_items(),
-        align_content,
-        justify_content,
+        align_content: st.align_content(),
+        justify_content: st.justify_content(),
         flow,
     };
-    if inputs.run_mode == RunMode::ComputeSize {
-        let mut validated = false;
-        let mut invalid = false;
-        if let Some(ug) = solver.store.uniform_grids.get(&node_key)
-            && ug.sig == sig
-            && let Some(dirty_slice) = ug.dirty.dirty_slice()
+    Some(UniformHeader {
+        sig,
+        cols,
+        col_w,
+        rows,
+        row_h,
+        gap_w,
+        gap_h,
+        tracks_w,
+        tracks_h,
+        pad,
+        border,
+        inset,
+        inset_sum,
+        outer_w,
+        outer_h,
+    })
+}
+
+fn enter_compute_size(
+    store: &mut LayoutStore,
+    node_key: u64,
+    c_start_us: usize,
+    count: usize,
+    hdr: &UniformHeader,
+) -> UniformAttempt {
+    enum ComputePlan {
+        Entered(Option<UniformGridCache>),
+        InsertPrevalidated,
+        Fallback { has_oof: bool, evict: bool },
+    }
+    let needs_undo = store.uniform_grid_needs_undo(node_key);
+    let plan = {
+        let kids = &store.curr_children[c_start_us..c_start_us + count];
+        let styles = &store.styles;
+        if !store.uniform_grids.is_empty()
+            && let Some(ug) = store.uniform_grids.get_mut(&node_key)
         {
-            let mut in_bounds = true;
-            for &ord in dirty_slice {
-                if (ord as usize) >= count {
-                    in_bounds = false;
-                    break;
+            match check_cached_children(ug, kids, styles) {
+                CacheCheck::IncrementalValid { newly_validated } => {
+                    let prev = if newly_validated {
+                        let snap = needs_undo.then(|| ug.clone());
+                        ug.dirty.mark_validated();
+                        snap
+                    } else {
+                        None
+                    };
+                    ComputePlan::Entered(prev)
                 }
-                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
-                if !is_valid_uniform_child(cs) {
-                    invalid = true;
-                    break;
+                CacheCheck::FullValid => {
+                    let prev = needs_undo.then(|| ug.clone());
+                    ug.reset_prevalidated(hdr.sig);
+                    ComputePlan::Entered(prev)
                 }
+                CacheCheck::Invalid { has_oof } => ComputePlan::Fallback { has_oof, evict: true },
             }
-            validated = in_bounds;
-        }
-        if !invalid && !validated {
-            for k in 0..count {
-                let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-                if !is_valid_uniform_child(cs) {
-                    invalid = true;
-                    break;
-                }
+        } else {
+            match validate_all_children(kids, styles) {
+                None => ComputePlan::InsertPrevalidated,
+                Some(has_oof) => ComputePlan::Fallback { has_oof, evict: false },
             }
         }
-        if invalid {
-            if !solver.store.uniform_grids.is_empty() {
-                solver.store.uniform_grids.remove(&node_key);
+    };
+    match plan {
+        ComputePlan::Entered(prev) => {
+            if let Some(prev) = prev {
+                store.record_uniform_grid_undo(node_key, Some(prev));
             }
-            return None;
         }
-        return Some((None, StepOutcome::Done(LayoutOutput::from_outer_size(Size { width: outer_w, height: outer_h }))));
+        ComputePlan::InsertPrevalidated => {
+            store.insert_uniform_grid(node_key, UniformGridCache::prevalidated(hdr.sig));
+        }
+        ComputePlan::Fallback { has_oof, evict } => {
+            if evict {
+                evict_uniform_grid(store, node_key);
+            }
+            return UniformAttempt::Fallback { has_oof };
+        }
+    }
+    UniformAttempt::Entered(
+        None,
+        StepOutcome::Done(LayoutOutput::from_outer_size(Size {
+            width: hdr.outer_w,
+            height: hdr.outer_h,
+        })),
+    )
+}
+
+pub(super) fn try_enter_uniform_grid(
+    solver: &mut LayoutSolver<'_, '_>,
+    node: SlotId,
+    inputs: LayoutInput,
+) -> UniformAttempt {
+    let idx = node.0 as usize;
+    let m = solver.store.meta[idx];
+    let c_start = m.child_start;
+    let c_start_us = c_start as usize;
+    let count = m.child_len() as usize;
+    if count == 0 {
+        return UniformAttempt::Fallback { has_oof: false };
+    }
+    let node_key = node.0 as u64;
+    let is_compute = inputs.run_mode == RunMode::ComputeSize;
+    let Some(hdr) = resolve_uniform_header(&solver.store.styles[idx], inputs, count) else {
+        let has_oof = scan_cached_oof_children(solver.store, node_key, c_start_us, count, !is_compute);
+        return UniformAttempt::Fallback { has_oof };
+    };
+    let sig = hdr.sig;
+    if is_compute {
+        return enter_compute_size(solver.store, node_key, c_start_us, count, &hdr);
     }
 
-    let eff_iw = (outer_w - inset_sum.width).max(0.0);
-    let eff_ih = (outer_h - inset_sum.height).max(0.0);
-    // Bail out on space-between/around/evenly (step != track + gap)
+    // Bail out on space-between/around/evenly (step != track + gap) or baseline alignment.
     let is_uniform_align = |a: AlignContent| !matches!(
         a.keyword(),
         AlignContentKeyword::SpaceBetween | AlignContentKeyword::SpaceAround | AlignContentKeyword::SpaceEvenly
     );
-    if !is_uniform_align(align_content) || !is_uniform_align(justify_content) {
-        return None;
-    }
-    let jc = match justify_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => justify_content };
-    let ac = match align_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => align_content };
-    let col_origin = inset.left + compute_alignment_offset(eff_iw - tracks_w, cols, 0.0, apply_alignment_fallback(eff_iw - tracks_w, cols, jc), false, true);
-    let row_origin = inset.top + compute_alignment_offset(eff_ih - tracks_h, rows, 0.0, apply_alignment_fallback(eff_ih - tracks_h, rows, ac), false, true);
-
-    let ov = st.overflow();
-    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
-
-    if sig.align_items.keyword == AlignItemsKeyword::Baseline {
-        return None;
-    }
-
-    if let Some(ug) = solver.store.uniform_grids.get(&node_key)
-        && ug.sig == sig
-        && ug.overflow.finite
-        && let Some(dirty_slice) = ug.dirty.dirty_slice()
+    if !is_uniform_align(sig.align_content)
+        || !is_uniform_align(sig.justify_content)
+        || sig.align_items.keyword == AlignItemsKeyword::Baseline
     {
-        let mut ok = true;
-        for &ord in dirty_slice {
-            if (ord as usize) >= count {
-                ok = false;
-                break;
-            }
-            let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + ord as usize] as usize];
-            if !is_valid_uniform_child(cs) {
-                ok = false;
-                break;
-            }
-        }
-        if ok {
-            let len = dirty_slice.len().min(MAX_UNIFORM_GRID_DIRTY);
-            let incremental_base = solver.store.scratch.uniform_dirty_indices.len() as u32;
-            solver.store.scratch.uniform_dirty_indices.extend_from_slice(&dirty_slice[..len]);
-            let mut state = UniformResumeState {
-                node,
-                child_start: c_start,
-                sig,
-                col_w,
-                row_h,
-                col_origin: ug.col_origin,
-                row_origin: ug.row_origin,
-                col_step: ug.col_step,
-                row_step: ug.row_step,
-                outer_w,
-                outer_h,
-                pad,
-                border,
-                is_scroll,
-                incremental_len: len as u8,
-                incremental_base,
-                is_incremental: true,
-                cursor: 0,
-                waiting: false,
-                overflow: ug.overflow,
-                contrib_base: solver.store.scratch.uniform_contribs.len() as u32,
-                first_baseline: ug.first_baseline,
-                oof_candidates: OofCandidates::new(),
-            };
-            return Some(match step_uniform_grid(solver, &mut state, None) {
-                done @ StepOutcome::Done(_) => (None, done),
-                push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
-            });
-        }
+        let has_oof = scan_cached_oof_children(solver.store, node_key, c_start_us, count, true);
+        return UniformAttempt::Fallback { has_oof };
     }
 
-    // Validate all children for full uniform pass.
-    for k in 0..count {
-        let cs = &solver.store.styles[solver.store.curr_children[c_start as usize + k] as usize];
-        if !is_valid_uniform_child(cs) {
-            solver.store.uniform_grids.remove(&node_key);
-            return None;
-        }
+    enum LayoutPlan {
+        Incremental {
+            origin_step: (f32, f32, f32, f32),
+            overflow: OverflowEdges,
+            first_baseline: Option<f32>,
+            base: u32,
+            len: u8,
+        },
+        Full,
+        Fallback { has_oof: bool, evict: bool },
     }
+    let plan = {
+        let store = &mut *solver.store;
+        let kids = &store.curr_children[c_start_us..c_start_us + count];
+        let styles = &store.styles;
+        if !store.uniform_grids.is_empty()
+            && let Some(ug) = store.uniform_grids.get(&node_key)
+        {
+            match check_cached_children(ug, kids, styles) {
+                CacheCheck::IncrementalValid { .. } => {
+                    if ug.sig == sig
+                        && ug.overflow.finite
+                        && let Some(dirty_slice) = ug.dirty.dirty_slice()
+                    {
+                        let len = dirty_slice.len().min(MAX_UNIFORM_GRID_DIRTY);
+                        let base = store.scratch.uniform_dirty_indices.len() as u32;
+                        store.scratch.uniform_dirty_indices.extend_from_slice(&dirty_slice[..len]);
+                        LayoutPlan::Incremental {
+                            origin_step: (ug.col_origin, ug.row_origin, ug.col_step, ug.row_step),
+                            overflow: ug.overflow,
+                            first_baseline: ug.first_baseline,
+                            base,
+                            len: len as u8,
+                        }
+                    } else {
+                        LayoutPlan::Full
+                    }
+                }
+                CacheCheck::FullValid => LayoutPlan::Full,
+                CacheCheck::Invalid { has_oof } => LayoutPlan::Fallback { has_oof, evict: true },
+            }
+        } else {
+            match validate_all_children(kids, styles) {
+                None => LayoutPlan::Full,
+                Some(has_oof) => LayoutPlan::Fallback { has_oof, evict: false },
+            }
+        }
+    };
 
+    let ((col_origin, row_origin, col_step, row_step), is_incremental, incremental_base, incremental_len, overflow, first_baseline) = match plan {
+        LayoutPlan::Fallback { has_oof, evict } => {
+            if evict {
+                evict_uniform_grid(solver.store, node_key);
+            }
+            return UniformAttempt::Fallback { has_oof };
+        }
+        LayoutPlan::Incremental { origin_step, overflow, first_baseline, base, len } => {
+            (origin_step, true, base, len, overflow, first_baseline)
+        }
+        LayoutPlan::Full => {
+            let eff_iw = (hdr.outer_w - hdr.inset_sum.width).max(0.0);
+            let eff_ih = (hdr.outer_h - hdr.inset_sum.height).max(0.0);
+            let jc = match sig.justify_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => sig.justify_content };
+            let ac = match sig.align_content.keyword() { AlignContentKeyword::Normal => AlignContent::START, _ => sig.align_content };
+            let co = hdr.inset.left + compute_alignment_offset(eff_iw - hdr.tracks_w, hdr.cols, 0.0, apply_alignment_fallback(eff_iw - hdr.tracks_w, hdr.cols, jc), false, true);
+            let ro = hdr.inset.top + compute_alignment_offset(eff_ih - hdr.tracks_h, hdr.rows, 0.0, apply_alignment_fallback(eff_ih - hdr.tracks_h, hdr.rows, ac), false, true);
+            ((co, ro, hdr.col_w + hdr.gap_w, hdr.row_h + hdr.gap_h), false, 0, 0, OverflowEdges::new(), None)
+        }
+    };
+    let ov = solver.store.styles[idx].overflow();
+    let is_scroll = ov.x.is_scroll_container() || ov.y.is_scroll_container();
     let mut state = UniformResumeState {
         node,
         child_start: c_start,
         sig,
-        col_w,
-        row_h,
+        col_w: hdr.col_w,
+        row_h: hdr.row_h,
         col_origin,
         row_origin,
-        col_step: col_w + gap_w,
-        row_step: row_h + gap_h,
-        outer_w,
-        outer_h,
-        pad,
-        border,
+        col_step,
+        row_step,
+        outer_w: hdr.outer_w,
+        outer_h: hdr.outer_h,
+        pad: hdr.pad,
+        border: hdr.border,
         is_scroll,
-        incremental_len: 0,
-        incremental_base: 0,
-        is_incremental: false,
+        incremental_len,
+        incremental_base,
+        is_incremental,
         cursor: 0,
         waiting: false,
-        overflow: OverflowEdges::new(),
+        overflow,
         contrib_base: solver.store.scratch.uniform_contribs.len() as u32,
-        first_baseline: None,
+        first_baseline,
         oof_candidates: OofCandidates::new(),
     };
-    Some(match step_uniform_grid(solver, &mut state, None) {
-        done @ StepOutcome::Done(_) => (None, done),
-        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => (Some(state), push),
-    })
+    match step_uniform_grid(solver, &mut state, None) {
+        done @ StepOutcome::Done(_) => UniformAttempt::Entered(None, done),
+        push @ (StepOutcome::PushChild { .. } | StepOutcome::PushUncachedChild { .. }) => {
+            UniformAttempt::Entered(Some(state), push)
+        }
+    }
 }
 
 pub(super) fn step_uniform_grid(
@@ -447,7 +656,7 @@ pub(super) fn step_uniform_grid(
     }
     let node_key = s.node.0 as u64;
     if s.oof_candidates.is_empty() && s.overflow.finite {
-        solver.store.uniform_grids.insert(
+        solver.store.insert_uniform_grid(
             node_key,
             UniformGridCache {
                 sig: s.sig,
@@ -462,7 +671,7 @@ pub(super) fn step_uniform_grid(
             },
         );
     } else if !solver.store.uniform_grids.is_empty() {
-        solver.store.uniform_grids.remove(&node_key);
+        evict_uniform_grid(solver.store, node_key);
     }
     let mut ov_rect = s.overflow.rect;
     if s.is_scroll {
@@ -479,3 +688,7 @@ pub(super) fn step_uniform_grid(
     return StepOutcome::Done(out);
     }
 }
+
+#[cfg(test)]
+#[path = "uniform_fast_tests.rs"]
+mod uniform_fast_tests;

@@ -14,7 +14,11 @@ pub(crate) const MAX_UNIFORM_GRID_DIRTY: usize = 64;
 pub(crate) enum UniformDirtyState {
     #[default]
     Clean,
-    Dirty { len: u8, indices: [u32; MAX_UNIFORM_GRID_DIRTY] },
+    Dirty { len: u8, validated: bool, mask: u64, indices: [u32; MAX_UNIFORM_GRID_DIRTY] },
+    /// All direct children passed uniform validation (typically during `ComputeSize`), so a later
+    /// `PerformLayout` can skip re-scanning them while still running a full uniform pass because
+    /// cached layout outputs (`overflow`, `first_baseline`, origins) are unpopulated.
+    Prevalidated,
     Overflow,
 }
 
@@ -31,19 +35,32 @@ impl UniformDirtyState {
             UniformDirtyEvent::Overflow => *self = Self::Overflow,
             UniformDirtyEvent::MarkChild(idx) => match self {
                 Self::Overflow => {}
+                // A `Prevalidated` entry carries no cached `PerformLayout` output, so any dirty
+                // child must drop to `Overflow` rather than entering `Dirty` incremental mode.
+                Self::Prevalidated => *self = Self::Overflow,
                 Self::Clean => {
                     let mut indices = [0u32; MAX_UNIFORM_GRID_DIRTY];
                     indices[0] = idx;
-                    *self = Self::Dirty { len: 1, indices };
+                    *self = Self::Dirty {
+                        len: 1,
+                        validated: false,
+                        mask: 1u64 << (idx & 63),
+                        indices,
+                    };
                 }
-                Self::Dirty { len, indices } => {
+                Self::Dirty { len, validated, mask, indices } => {
+                    // Clear `validated` before deduplicating: the same ordinal may be re-dirtied
+                    // across commits after changing to a non-uniform style.
+                    *validated = false;
                     let n = *len as usize;
-                    if indices[..n].contains(&idx) {
+                    let bit = 1u64 << (idx & 63);
+                    if (*mask & bit) != 0 && indices[..n].contains(&idx) {
                         return;
                     }
                     if n >= MAX_UNIFORM_GRID_DIRTY {
                         *self = Self::Overflow;
                     } else {
+                        *mask |= bit;
                         indices[n] = idx;
                         *len += 1;
                     }
@@ -56,8 +73,27 @@ impl UniformDirtyState {
     pub(crate) fn dirty_slice(&self) -> Option<&[u32]> {
         match self {
             Self::Clean => Some(&[]),
-            Self::Dirty { len, indices } => Some(&indices[..*len as usize]),
-            Self::Overflow => None,
+            Self::Dirty { len, indices, .. } => Some(&indices[..*len as usize]),
+            Self::Prevalidated | Self::Overflow => None,
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn is_prevalidated(&self) -> bool {
+        matches!(self, Self::Prevalidated)
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn all_children_validated(&self) -> bool {
+        matches!(self, Self::Clean | Self::Prevalidated | Self::Dirty { validated: true, .. })
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn mark_validated(&mut self) {
+        match self {
+            Self::Clean | Self::Prevalidated => {}
+            Self::Dirty { validated, .. } => *validated = true,
+            Self::Overflow => *self = Self::Prevalidated,
         }
     }
 }
@@ -219,6 +255,33 @@ pub(crate) struct UniformGridCache {
 }
 
 impl UniformGridCache {
+    /// Builds a child-proof-only entry from `ComputeSize` with `overflow.finite = false` so it can
+    /// never be mistaken for a cached `PerformLayout` result.
+    #[inline]
+    pub(crate) fn prevalidated(sig: UniformGridSig) -> Self {
+        let mut overflow = OverflowEdges::new();
+        overflow.finite = false;
+        Self {
+            sig,
+            col_origin: 0.0,
+            row_origin: 0.0,
+            col_step: 0.0,
+            row_step: 0.0,
+            first_baseline: None,
+            overflow,
+            is_scroll_container: false,
+            dirty: UniformDirtyState::Prevalidated,
+        }
+    }
+
+    /// Replaces an invalidated cache entry with a `ComputeSize` child-proof-only marker.
+    #[inline]
+    pub(crate) fn reset_prevalidated(&mut self, sig: UniformGridSig) {
+        self.sig = sig;
+        self.overflow.finite = false;
+        self.dirty = UniformDirtyState::Prevalidated;
+    }
+
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
         0

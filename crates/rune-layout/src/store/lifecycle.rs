@@ -167,10 +167,8 @@ impl LayoutStore {
             {
                 self.partial.grid_info_undo.push((s as u64, info));
             }
-            if !self.uniform_grids.is_empty()
-                && let Some(ug) = self.uniform_grids.remove(&(s as u64))
-            {
-                self.partial.uniform_grid_undo.push((s as u64, ug));
+            if !self.uniform_grids.is_empty() {
+                self.remove_uniform_grid(s as u64);
             }
         } else {
             self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
@@ -178,8 +176,8 @@ impl LayoutStore {
             if !self.grid_infos.is_empty() {
                 self.grid_infos.remove(&(s as u64));
             }
-            if !self.uniform_grids.is_empty() {
-                self.uniform_grids.remove(&(s as u64));
+            if self.has_uniform_grid_tracking() {
+                self.evict_uniform_grid_unjournaled(s as u64);
             }
         }
         if self.phase == CommitPhase::Flattening && self.born_commit[idx] != self.commit_gen {
@@ -595,9 +593,10 @@ impl LayoutStore {
         for (key, info) in self.full_undo.grid_info_undo.drain(..).rev() {
             self.grid_infos.insert(key, info);
         }
-        for (key, ug) in self.full_undo.uniform_grid_undo.drain(..).rev() {
-            self.uniform_grids.insert(key, ug);
-        }
+        super::partial::replay_uniform_grid_undo(
+            &mut self.uniform_grids,
+            &mut self.full_undo.uniform_grid_undo,
+        );
         let mut dirty_slots: Vec<u32> = Vec::new();
         for (s, style) in self.full_undo.style_undo.drain(..).rev() {
             let idx = s as usize;

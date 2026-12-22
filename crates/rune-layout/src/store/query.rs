@@ -12,7 +12,7 @@ use super::slot::{
 use super::{
     CommitPhase, LayoutStore, ParkedSlotLayout, STATE_PARKED, STATE_PARKED_EXITING,
     STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, UNMOUNTED, UniformDirtyEvent,
-    invalidate_uniform_grid_ancestor, is_mounted,
+    is_mounted,
 };
 
 impl LayoutStore {
@@ -134,8 +134,8 @@ impl LayoutStore {
             self.mark_box_written(idx);
             self.boxes[idx] = BoxLayout::ZERO;
         }
-        if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(idx as u64));
+        if self.has_uniform_grid_tracking() {
+            self.evict_uniform_grid_unjournaled(idx as u64);
         }
     }
 
@@ -352,11 +352,13 @@ impl LayoutStore {
         {
             self.full_undo.grid_info_undo.push((id.0 as u64, prev));
         }
-        if !self.uniform_grids.is_empty()
-            && let Some(prev) = self.uniform_grids.remove(&(id.0 as u64))
-            && is_pre_full
-        {
-            self.full_undo.uniform_grid_undo.push((id.0 as u64, prev));
+        let style_journaled = self.phase == CommitPhase::BetweenCommits || is_pre_full;
+        if self.has_uniform_grid_tracking() {
+            if style_journaled {
+                self.remove_uniform_grid(id.0 as u64);
+            } else {
+                self.evict_uniform_grid_unjournaled(id.0 as u64);
+            }
         }
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
         let mut had_ancestors = false;
@@ -367,8 +369,12 @@ impl LayoutStore {
                 self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
                 ClearState::AlreadyEmpty
             );
-            if !self.uniform_grids.is_empty() {
-                invalidate_uniform_grid_ancestor(&mut self.uniform_grids, anc.0, is_oof);
+            if self.has_uniform_grid_tracking() {
+                if style_journaled {
+                    self.invalidate_uniform_grid_ancestor_slot(anc.0, is_oof);
+                } else {
+                    self.evict_uniform_grid_unjournaled(anc.0 as u64);
+                }
             } else if was_empty {
                 break;
             }
@@ -382,10 +388,10 @@ impl LayoutStore {
     #[inline]
     pub fn restore_style_after_subtree(&mut self, id: SlotId, style: LayoutStyle) {
         let idx = id.0 as usize;
-        if self.phase == CommitPhase::Flattening
+        let is_pre_full = self.phase == CommitPhase::Flattening
             && idx < self.full_undo.saved_meta_len
-            && self.born_commit[idx] != self.commit_gen
-        {
+            && self.born_commit[idx] != self.commit_gen;
+        if is_pre_full {
             let prev = core::mem::replace(&mut self.styles[idx], style);
             self.full_undo.style_undo.push((id.0, prev));
         } else {
@@ -396,8 +402,12 @@ impl LayoutStore {
         if !self.grid_infos.is_empty() && self.styles[idx].display() != Display::Grid {
             self.grid_infos.remove(&(id.0 as u64));
         }
-        if !self.uniform_grids.is_empty() {
-            self.uniform_grids.remove(&(id.0 as u64));
+        if self.has_uniform_grid_tracking() {
+            if self.phase == CommitPhase::BetweenCommits || is_pre_full {
+                self.remove_uniform_grid(id.0 as u64);
+            } else {
+                self.evict_uniform_grid_unjournaled(id.0 as u64);
+            }
         }
         self.caches[idx]
             .invalidate_for_style_restore(&mut self.cache_overflow[idx], &mut self.cache_overflows);
@@ -412,8 +422,12 @@ impl LayoutStore {
     ) {
         let idx = id.0 as usize;
         self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
-        if !self.uniform_grids.is_empty() {
-            invalidate_uniform_grid_ancestor(&mut self.uniform_grids, id.0, false);
+        if self.has_uniform_grid_tracking() {
+            if self.phase == CommitPhase::BetweenCommits {
+                self.invalidate_uniform_grid_ancestor_slot(id.0, false);
+            } else {
+                self.evict_uniform_grid_unjournaled(id.0 as u64);
+            }
         }
         for anc in ancestors {
             let ai = anc.0 as usize;
@@ -421,8 +435,12 @@ impl LayoutStore {
                 self.caches[ai].clear(&mut self.cache_overflow[ai], &mut self.cache_overflows),
                 ClearState::AlreadyEmpty
             );
-            if !self.uniform_grids.is_empty() {
-                invalidate_uniform_grid_ancestor(&mut self.uniform_grids, anc.0, false);
+            if self.has_uniform_grid_tracking() {
+                if self.phase == CommitPhase::BetweenCommits {
+                    self.invalidate_uniform_grid_ancestor_slot(anc.0, false);
+                } else {
+                    self.evict_uniform_grid_unjournaled(anc.0 as u64);
+                }
             } else if was_empty {
                 break;
             }
