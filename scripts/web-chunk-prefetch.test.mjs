@@ -1611,3 +1611,218 @@ test('findChunkEntry Map index preserves name precedence over split_points, firs
         loader.destroy();
     }
 });
+
+test('supplying both mainModule and mainBytes releases mainBytes before destroy()', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', imports: ['main'], split_points: [] }],
+    };
+
+    const makeLoader = async () => {
+        const buf = new ArrayBuffer(mainWasm.byteLength + 1024 * 1024);
+        new Uint8Array(buf).set(mainWasm);
+        const mainModule = await WebAssembly.compile(mainWasm);
+        const loader = createSplitLoader({
+            global: {},
+            manifest,
+            baseUrl: 'https://example.test/app',
+            mainModule,
+            mainBytes: new Uint8Array(buf),
+            fetch: async () => ({
+                ok: true,
+                status: 200,
+                async arrayBuffer() {
+                    return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+                },
+            }),
+        });
+        return { loader, weakBytes: new WeakRef(buf) };
+    };
+
+    const { loader, weakBytes } = await makeLoader();
+    try {
+        loader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        const loaded = await loader.load('charts');
+        assert.equal(loaded.exports.__rune_split_impl_charts_render(4), 11);
+
+        // Must be collected while loader is still alive (before destroy()).
+        await collectGarbage();
+        assert.equal(weakBytes.deref() === undefined, true, 'mainBytes must be released when mainModule is also provided');
+    } finally {
+        loader.destroy();
+    }
+});
+
+test('options.verifyChunk preserves receiver access without retaining mainBytes, and keeps identity without buffers', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', imports: ['main'], split_points: [] }],
+    };
+    const chartFetch = async () => ({
+        ok: true,
+        status: 200,
+        async arrayBuffer() {
+            return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+        },
+    });
+
+    // 1. With mainBytes present: `this.manifest` works (and prototype getter works), while mainBytes is GC'd.
+    let sawManifestMatch = false;
+    let sawProtoGetter = false;
+    let sawMainBytes = true;
+    const makeBuffered = () => {
+        const buf = new ArrayBuffer(mainWasm.byteLength + 1024 * 1024);
+        new Uint8Array(buf).set(mainWasm);
+        const proto = { get label() { return 'proto-ok'; } };
+        const opts = Object.assign(Object.create(proto), {
+            global: {},
+            manifest,
+            baseUrl: 'https://example.test/app',
+            mainBytes: new Uint8Array(buf),
+            fetch: chartFetch,
+            verifyChunk() {
+                sawManifestMatch = this.manifest === manifest;
+                sawProtoGetter = this.label === 'proto-ok';
+                sawMainBytes = 'mainBytes' in this;
+                return sawManifestMatch;
+            },
+        });
+        return { loader: createSplitLoader(opts), weakBytes: new WeakRef(buf) };
+    };
+    const { loader, weakBytes } = makeBuffered();
+    try {
+        loader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        await loader.load('charts');
+        assert.equal(sawManifestMatch, true, 'verifyChunk must observe this.manifest === manifest');
+        assert.equal(sawProtoGetter, true, 'verifyChunk receiver must preserve prototype');
+        assert.equal(sawMainBytes, false, 'verifyChunk receiver must not retain mainBytes');
+
+        await collectGarbage();
+        assert.equal(weakBytes.deref() === undefined, true, 'mainBytes must still be GC-eligible when verifyChunk is set');
+    } finally {
+        loader.destroy();
+    }
+
+    // 2. Without mainBytes/mainModule: exact options object identity is preserved as `this`.
+    let receivedExactOpts = false;
+    const plainOpts = {
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        mainBuildId: MAIN_BUILD_ID,
+        fetch: chartFetch,
+        verifyChunk() {
+            receivedExactOpts = this === plainOpts;
+        },
+    };
+    const plainLoader = createSplitLoader(plainOpts);
+    try {
+        plainLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        await plainLoader.load('charts');
+        assert.equal(receivedExactOpts, true, 'verifyChunk must keep exact `this === options` without startup buffers');
+    } finally {
+        plainLoader.destroy();
+    }
+});
+
+test('bindMain preserves compiled build_id without customSections on same module, and late stale swap during instantiate rejects', async () => {
+    const mainWasm = makeMainWasm(MAIN_BUILD_ID);
+    const staleMainWasm = makeMainWasm('fedcba9876543210');
+    const chartsWasm = makeChartsChunkWasm();
+    const manifest = {
+        build_id: MAIN_BUILD_ID,
+        main: { file: 'app_bg.wasm' },
+        shared: null,
+        chunks: [{ name: 'charts', file: 'charts.wasm', imports: ['main'], split_points: [] }],
+    };
+
+    // 1. Missing customSections: bindMain(exports, { mainModule }) keeps build_id for same module, drops for different module.
+    const origCustomSections = WebAssembly.Module.customSections;
+    Object.defineProperty(WebAssembly.Module, 'customSections', {
+        value: undefined,
+        configurable: true,
+        writable: true,
+    });
+    const target = {};
+    const csLoader = createSplitLoader({
+        global: target,
+        manifest,
+        baseUrl: 'https://example.test/app',
+        fetch: async (url) => {
+            const bytes = url.endsWith('/app_bg.wasm') ? mainWasm : chartsWasm;
+            return {
+                ok: true,
+                status: 200,
+                async arrayBuffer() {
+                    return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+                },
+            };
+        },
+    });
+    try {
+        const mod = await csLoader.compileMain('https://example.test/app/app_bg.wasm');
+        assert.equal(target[BUILD_ID_GLOBAL], MAIN_BUILD_ID);
+        csLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) }, { mainModule: mod });
+        const loaded = await csLoader.load('charts');
+        assert.equal(loaded.buildId, MAIN_BUILD_ID);
+
+        // Swapping in a different module without customSections fails closed as STALE.
+        const otherMod = await WebAssembly.compile(mainWasm);
+        csLoader.reset();
+        csLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) }, { mainModule: otherMod });
+        await assert.rejects(
+            () => csLoader.load('charts'),
+            (err) => err instanceof SplitLoadError && err.code === 'STALE',
+        );
+    } finally {
+        Object.defineProperty(WebAssembly.Module, 'customSections', {
+            value: origCustomSections,
+            configurable: true,
+            writable: true,
+        });
+        csLoader.destroy();
+    }
+
+    // 2. Late stale bindMain swap while WebAssembly.instantiate is suspended rejects STALE before caching.
+    const origInstantiate = WebAssembly.instantiate;
+    let releaseInstantiate;
+    WebAssembly.instantiate = (mod, imports) => new Promise((resolve) => {
+        releaseInstantiate = () => resolve(origInstantiate.call(WebAssembly, mod, imports));
+    });
+    const swapLoader = createSplitLoader({
+        global: {},
+        manifest,
+        baseUrl: 'https://example.test/app',
+        mainBuildId: MAIN_BUILD_ID,
+        fetch: async () => ({
+            ok: true,
+            status: 200,
+            async arrayBuffer() {
+                return chartsWasm.buffer.slice(chartsWasm.byteOffset, chartsWasm.byteOffset + chartsWasm.byteLength);
+            },
+        }),
+    });
+    try {
+        const staleMod = await WebAssembly.compile(staleMainWasm);
+        swapLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) });
+        const pending = swapLoader.load('charts');
+        while (!releaseInstantiate) await new Promise((r) => setTimeout(r, 0));
+        swapLoader.bindMain({ memory: new WebAssembly.Memory({ initial: 1 }) }, { mainModule: staleMod });
+        releaseInstantiate();
+        await assert.rejects(
+            () => pending,
+            (err) => err instanceof SplitLoadError && err.code === 'STALE' && err.found === 'fedcba9876543210',
+        );
+    } finally {
+        WebAssembly.instantiate = origInstantiate;
+        swapLoader.destroy();
+    }
+});

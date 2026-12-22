@@ -29,6 +29,16 @@ export class SplitLoadError extends Error {
     }
 }
 
+function cloneOptionsWithoutMainBuffers(options) {
+    const receiver = Object.create(Object.getPrototypeOf(options));
+    for (const key of Reflect.ownKeys(options)) {
+        if (key === 'mainBytes' || key === 'mainModule') continue;
+        const desc = Object.getOwnPropertyDescriptor(options, key);
+        if (desc) Object.defineProperty(receiver, key, desc);
+    }
+    return receiver;
+}
+
 function resolveGlobal(options) {
     const target = options.global !== undefined
         ? options.global
@@ -444,7 +454,14 @@ export function createSplitLoader(options = {}) {
     const mainWasmUrlOpt = options.mainWasmUrl;
     const defaultExtraMainImports = options.extraMainImports;
     const defaultExtraImports = options.extraImports;
-    const verifyChunkOpt = options.verifyChunk;
+    const initialMainModule = options.mainModule ?? null;
+    const initialMainBytes = options.mainBytes ?? null;
+    const verifyChunkOpt = typeof options.verifyChunk === 'function' ? options.verifyChunk : null;
+    const verifyChunkReceiver = verifyChunkOpt
+        ? ((initialMainBytes !== null || initialMainModule !== null)
+            ? cloneOptionsWithoutMainBuffers(options)
+            : options)
+        : null;
     const initialPrefetchChunks = Array.isArray(options.prefetchChunks) ? options.prefetchChunks : null;
     const target = resolveGlobal(options);
     const loaded = new Map();
@@ -459,8 +476,10 @@ export function createSplitLoader(options = {}) {
     let manifestIndex = null;
     let manifestIndexedFor = null;
     let mainImportObj = null;
-    let mainModuleRef = options.mainModule ?? null;
-    let mainBytesRef = options.mainBuildId !== undefined ? null : (options.mainBytes ?? null);
+    let mainModuleRef = initialMainModule;
+    let mainBytesRef = (options.mainBuildId !== undefined || initialMainModule !== null)
+        ? null
+        : initialMainBytes;
     let mainBuildIdKnown = options.mainBuildId !== undefined ? (options.mainBuildId || null) : undefined;
     let mainBuildIdVerified = false;
     let mainWasmFetchPromise = null;
@@ -518,10 +537,16 @@ export function createSplitLoader(options = {}) {
         const extraMainImports = bindOptions?.extraMainImports ?? defaultExtraMainImports;
         mainImportObj = buildMainImportObject(mainExports, extraMainImports);
         if (bindOptions?.mainModule) {
+            const sameModule = bindOptions.mainModule === mainModuleRef;
             mainModuleRef = bindOptions.mainModule;
             mainBytesRef = null;
-            mainBuildIdKnown = readBuildIdFromModule(mainModuleRef);
-            mainBuildIdVerified = false;
+            if (typeof WebAssembly.Module?.customSections === 'function') {
+                mainBuildIdKnown = readBuildIdFromModule(mainModuleRef);
+                mainBuildIdVerified = false;
+            } else if (!sameModule || mainBuildIdKnown === undefined) {
+                mainBuildIdKnown = bindOptions?.mainBytes ? readBuildIdFromBytes(bindOptions.mainBytes) : null;
+                mainBuildIdVerified = false;
+            }
         } else if (bindOptions?.mainBytes) {
             mainBuildIdKnown = readBuildIdFromBytes(bindOptions.mainBytes);
             mainBytesRef = null;
@@ -613,10 +638,12 @@ export function createSplitLoader(options = {}) {
 
     async function resolveMainBuildId(manifest, deadline) {
         if (mainBuildIdKnown !== undefined) {
+            mainBytesRef = null;
             return mainBuildIdKnown;
         }
         if (mainModuleRef) {
             mainBuildIdKnown = readBuildIdFromModule(mainModuleRef);
+            mainBytesRef = null;
             return mainBuildIdKnown;
         }
         if (mainBytesRef) {
@@ -691,8 +718,8 @@ export function createSplitLoader(options = {}) {
                 );
             }
         }
-        if (typeof verifyChunkOpt === 'function') {
-            await deadline.race(Promise.resolve().then(() => verifyChunkOpt(entry, bytes)));
+        if (verifyChunkOpt) {
+            await deadline.race(Promise.resolve().then(() => verifyChunkOpt.call(verifyChunkReceiver, entry, bytes)));
         }
     }
 
@@ -898,6 +925,10 @@ export function createSplitLoader(options = {}) {
                     );
                 }
                 ensureActive(loadEpoch, canonicalName);
+                if (!mainBuildIdVerified || mainBuildIdKnown !== manifest.build_id) {
+                    await verifyMainBuildId(manifest, deadline);
+                    ensureActive(loadEpoch, canonicalName);
+                }
                 const result = { exports: instance.exports, buildId: manifest.build_id };
                 loaded.set(canonicalName, result);
                 compiled.delete(canonicalName);
