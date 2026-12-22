@@ -6,6 +6,7 @@ use crate::pipelines;
 /// Fullscreen transparent-clear shader (`blend: None`, clipped to the active scissor rect) so
 /// transparent surfaces (`clear == [0.0; 4]`, e.g. overlays) can clear damaged rects in the
 /// retained frame without blending over the previous frame's pixels.
+#[cfg(not(target_arch = "wasm32"))]
 const CLEAR_WGSL: &str = r#"
 @vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     let points = array(vec2(-1.0, -1.0), vec2(3.0, -1.0), vec2(-1.0, 3.0));
@@ -15,6 +16,11 @@ const CLEAR_WGSL: &str = r#"
     return vec4<f32>(0.0, 0.0, 0.0, 0.0);
 }
 "#;
+// Keep below the verbatim `r#"` arm so `split_once` extractors read the raw shader.
+/// Fullscreen transparent-clear shader on `wasm32`
+/// (minified via `crate::wgsl_minify::minify` to preserve the exact WGSL token stream).
+#[cfg(target_arch = "wasm32")]
+const CLEAR_WGSL: &str = "@vertex fn vs(@builtin(vertex_index)index:u32)->@builtin(position)vec4<f32>{let points=array(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));return vec4(points[index],0.0,1.0);}@fragment fn fs()->@location(0)vec4<f32>{return vec4<f32>(0.0,0.0,0.0,0.0);}";
 
 /// Cached fullscreen blit pipeline for targets without `COPY_DST` or preferring render-pass blit.
 pub struct Blit {
