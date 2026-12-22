@@ -738,3 +738,153 @@ fn split_slot_poll_latches_stale_build_when_settled_via_lazy_completer() {
     assert_eq!(stale_wakes.load(Ordering::SeqCst), 1);
     assert!(gate.is_dropped());
 }
+
+struct CountedValue {
+    text: String,
+    drops: Rc<Cell<usize>>,
+}
+
+impl Drop for CountedValue {
+    fn drop(&mut self) {
+        self.drops.set(self.drops.get() + 1);
+    }
+}
+
+struct MixedSplitApp {
+    count: SplitSlot<usize>,
+    label: SplitSlot<String>,
+}
+
+fn mixed_split_view(_: &MixedSplitApp, _: &mut Cx<MixedSplitApp>) -> El {
+    crate::col().size(200.0, 100.0)
+}
+
+fn mixed_split_poll(s: &mut MixedSplitApp, _now: f64, tx: &mut Tx) -> bool {
+    let a = s.count.poll(tx);
+    let b = s.label.poll(tx);
+    a || b
+}
+
+const fn slot_is_clean_idle<T>(inner: &LazySlot<T, SplitError>) -> bool {
+    inner.is_idle()
+        && inner.active_attempt().is_none()
+        && inner.settled_attempt().is_none()
+        && inner.next_wake_at().is_none()
+        && inner.retries_used() == 0
+        && !inner.is_waiting_retry()
+}
+
+const fn slot_wake_key_const<T>(target: &SplitSlot<T>) -> WakeKey {
+    target.wake_key()
+}
+
+#[test]
+fn erased_driver_and_raw_slot_cover_distinct_types_retry_disarm_drop_and_const_accessors() {
+    const OPTS: LazyOptions = LazyOptions::new()
+        .with_deadline(Some(Duration::from_secs(4)))
+        .with_max_retries(1)
+        .with_backoff(Duration::from_millis(250), Duration::from_secs(1));
+    const COUNT_KEY: WakeKey = WakeKey::new(77);
+
+    let (count_waker, count_wakes) = counting_waker();
+    let count_gates: Rc<RefCell<Vec<GateHandle<usize>>>> = Rc::new(RefCell::new(Vec::new()));
+    let count_gates_in = Rc::clone(&count_gates);
+    let count = slot_with(OPTS, move || {
+        let gate = GateHandle::new();
+        count_gates_in.borrow_mut().push(gate.clone());
+        GateFuture { inner: gate.0, drop_counter: None }
+    })
+    .with_wake_key(COUNT_KEY)
+    .with_waker(count_waker);
+
+    let (label_waker1, label_wakes1) = counting_waker();
+    let (label_waker2, label_wakes2) = counting_waker();
+    let label_drops = Rc::new(Cell::new(0usize));
+    let label_drops_in = Rc::clone(&label_drops);
+    let label_gates: Rc<RefCell<Vec<GateHandle<String>>>> = Rc::new(RefCell::new(Vec::new()));
+    let label_gates_in = Rc::clone(&label_gates);
+    let label = slot_with(OPTS, move || {
+        let gate = GateHandle::new();
+        label_gates_in.borrow_mut().push(gate.clone());
+        GateFuture { inner: gate.0, drop_counter: Some(Rc::clone(&label_drops_in)) }
+    })
+    .with_waker(label_waker1);
+
+    assert!(slot_is_clean_idle(count.as_ref()));
+    assert_eq!(slot_wake_key_const(&count), COUNT_KEY);
+    assert_eq!(count.options(), OPTS);
+    assert!(slot_is_clean_idle(label.as_ref()));
+    assert!(format!("{count:?}").contains("SplitSlot"));
+
+    let mut rt = Runtime::new(
+        MixedSplitApp { count, label },
+        mixed_split_view,
+        (200.0, 100.0),
+        Env::new(true, 1.0),
+    );
+    rt.poll = Some(mixed_split_poll);
+
+    rt.frame(0.0);
+    let mut stale_completer = None;
+    rt.update(|s, tx| {
+        assert!(s.count.load(tx));
+        assert!(s.label.load(tx));
+        let a1 = s.label.active_attempt().expect("label attempt 1");
+        stale_completer = Some(s.label.completer(a1));
+    });
+
+    // `usize` slot: failure -> backoff -> automatic retry -> ready -> reset.
+    count_gates.borrow()[0].complete(Err(SplitError::Fetch(503)));
+    assert_eq!(count_wakes.load(Ordering::SeqCst), 1);
+    rt.frame(0.25);
+    assert!(rt.state.count.is_waiting_retry());
+    assert_eq!(rt.state.count.retries_used(), 1);
+    assert_eq!(rt.state.count.next_wake_at(), Some(0.5));
+    rt.frame(0.25);
+    let count_a2 = rt.state.count.active_attempt().expect("count attempt 2");
+    count_gates.borrow()[1].complete(Ok(42));
+    assert_eq!(count_wakes.load(Ordering::SeqCst), 2);
+    rt.frame(0.25);
+    assert_eq!(rt.state.count.value(), Some(&42));
+    assert_eq!(rt.state.count.settled_attempt(), Some(count_a2));
+
+    // `String` slot: retry drops & disarms stale future/waker/completer; set_waker swaps live wake.
+    let stale_waker = label_gates.borrow()[0].take_waker().expect("stale waker");
+    rt.update(|s, tx| {
+        assert!(!s.label.retry(tx));
+        s.label.set_waker(label_waker2);
+    });
+    assert_eq!(label_drops.get(), 1);
+    stale_waker.wake();
+    assert_eq!(label_wakes1.load(Ordering::SeqCst), 0);
+    let stale_c = stale_completer.take().expect("stale completer");
+    assert!(!stale_c.is_current());
+    assert!(!stale_c.resolve("stale".to_owned()));
+
+    label_gates.borrow()[1].complete(Ok("ready".to_owned()));
+    assert_eq!(label_wakes1.load(Ordering::SeqCst), 0);
+    assert_eq!(label_wakes2.load(Ordering::SeqCst), 1);
+    rt.frame(0.25);
+    assert_eq!(rt.state.label.value().map(String::as_str), Some("ready"));
+    assert_eq!(label_drops.get(), 2);
+
+    rt.update(|s, tx| {
+        s.label.clear_waker();
+        assert!(s.label.reload(tx));
+        assert!(s.label.reset(tx));
+        assert!(s.count.reset(tx));
+    });
+    assert_eq!(label_drops.get(), 3);
+    assert!(slot_is_clean_idle(rt.state.count.as_ref()));
+    assert!(slot_is_clean_idle(rt.state.label.as_ref()));
+
+    // Ready payload drop counter on `LazySlot::reset`.
+    let value_drops = Rc::new(Cell::new(0usize));
+    let mut raw_slot: LazySlot<CountedValue, SplitError> =
+        LazySlot::new(OPTS).with_retry_if(SplitError::is_retryable);
+    let attempt = raw_slot.load(0.0).started_attempt().expect("attempt");
+    assert!(raw_slot.resolve(attempt, CountedValue { text: "v".to_owned(), drops: Rc::clone(&value_drops) }).changed);
+    assert_eq!(raw_slot.value().map(|v| v.text.as_str()), Some("v"));
+    assert!(raw_slot.reset().changed);
+    assert_eq!(value_drops.get(), 1);
+}
