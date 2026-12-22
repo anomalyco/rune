@@ -2,10 +2,15 @@
 //! layout rect jumped when their parent's unkeyed child count changed, and emits a one-time
 //! per-parent debug / `key_warnings` diagnostic when an interactive reused unkeyed sibling shifts.
 
+use std::cell::{Cell, RefCell};
 #[cfg(all(any(test, feature = "test-helpers"), debug_assertions))]
 use std::collections::BTreeSet;
+use std::ops::{Deref, DerefMut};
 
 use super::*;
+use crate::runtime::rest::{
+    hash_usable_cap, register_thread_rest_hook, register_thread_trim_hook, shrink_clear, shrink_map,
+};
 
 mod cold;
 
@@ -18,25 +23,242 @@ pub(super) struct ShiftInputs<'a> {
     pub(super) taffy: &'a LayoutEngine,
 }
 
-#[derive(Default)]
-pub(super) struct UnkeyedScratch {
-    pub(super) old_by_id: HashMap<NodeId, usize>,
-    pub(super) abs_parents: Vec<usize>,
+/// Epoch-guarded thread-local scratch contract shared with `scan` and `anchor::layout::deferred`.
+pub(crate) trait PooledScratch: Default + 'static {
+    fn clear(&mut self);
+    fn has_capacity(&self) -> bool;
+    /// Clears, applies steady-state capacity caps, and reports whether any capacity remains.
+    fn cap(&mut self) -> bool;
+    /// Clears, shrinks to active trim floors, and reports whether any capacity remains.
+    fn trim(&mut self) -> bool;
 }
 
-impl UnkeyedScratch {
-    fn reset(&mut self) {
-        self.old_by_id.clear();
-        self.abs_parents.clear();
-        if self.old_by_id.capacity() > 256 || self.abs_parents.capacity() > 128 {
-            self.shrink_cold();
+/// Thread-local single-slot scratch descriptor using `try_with` / `try_borrow_mut`,
+/// `Option::take`, rest/trim epoch tracking, and outer-`Option` drop outside any TLS borrow.
+pub(crate) struct PooledScratchPool<T: PooledScratch> {
+    pub(crate) slot: &'static rune_core::tls::LocalKey<RefCell<Option<T>>>,
+    pub(crate) epoch: &'static rune_core::tls::LocalKey<Cell<u64>>,
+    pub(crate) registered: &'static rune_core::tls::LocalKey<Cell<bool>>,
+    pub(crate) on_trim: fn(),
+    pub(crate) on_rest: fn(),
+}
+
+impl<T: PooledScratch> Clone for PooledScratchPool<T> {
+    #[inline(always)]
+    fn clone(&self) -> Self { *self }
+}
+
+impl<T: PooledScratch> Copy for PooledScratchPool<T> {}
+
+/// RAII checkout guard that discards on unwind, contention, or stale epoch and parks outside TLS borrows.
+pub(crate) struct PooledScratchGuard<T: PooledScratch> {
+    scratch: T,
+    rest_epoch: Option<u64>,
+    pool: PooledScratchPool<T>,
+}
+
+impl<T: PooledScratch> Deref for PooledScratchGuard<T> {
+    type Target = T;
+    #[inline(always)]
+    fn deref(&self) -> &T { &self.scratch }
+}
+
+impl<T: PooledScratch> DerefMut for PooledScratchGuard<T> {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut T { &mut self.scratch }
+}
+
+impl<T: PooledScratch> Drop for PooledScratchGuard<T> {
+    fn drop(&mut self) {
+        let Some(expected_epoch) = self.rest_epoch else { return };
+        if std::thread::panicking() || !self.scratch.has_capacity() { return; }
+        let stale_epoch = expected_epoch.wrapping_add(1);
+        if self.pool.epoch.try_with(Cell::get).unwrap_or(stale_epoch) != expected_epoch { return; }
+        let mut scratch = std::mem::take(&mut self.scratch);
+        if scratch.cap() {
+            self.pool.park(scratch, expected_epoch);
         }
     }
 }
 
+#[cold]
+#[inline(never)]
+fn register_pool_hooks(on_trim: fn(), on_rest: fn()) {
+    register_thread_trim_hook(on_trim);
+    register_thread_rest_hook(on_rest);
+}
+
+impl<T: PooledScratch> PooledScratchPool<T> {
+    #[inline]
+    pub(crate) fn ensure_hooks(self) {
+        if !self.registered.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+            register_pool_hooks(self.on_trim, self.on_rest);
+        }
+    }
+
+    #[inline]
+    fn take_slot(self) -> Option<T> {
+        self.slot
+            .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut s| s.take()))
+            .ok()
+            .flatten()
+    }
+
+    #[inline]
+    fn bump_epoch(self) -> Option<u64> {
+        self.epoch
+            .try_with(|epoch| {
+                let next = epoch.get().wrapping_add(1);
+                epoch.set(next);
+                next
+            })
+            .ok()
+    }
+
+    pub(crate) fn park(self, scratch: T, expected_epoch: u64) {
+        let stale_epoch = expected_epoch.wrapping_add(1);
+        let mut incoming = Some(scratch);
+        self.slot
+            .try_with(|cell| {
+                if let Ok(mut slot) = cell.try_borrow_mut()
+                    && slot.is_none()
+                    && self.epoch.try_with(Cell::get).unwrap_or(stale_epoch) == expected_epoch
+                {
+                    *slot = incoming.take();
+                }
+            })
+            .ok();
+        drop(incoming);
+    }
+
+    pub(crate) fn trim(self) {
+        let epoch = self.bump_epoch();
+        let Some(mut scratch) = self.take_slot() else { return };
+        let Some(epoch) = epoch else {
+            drop(scratch);
+            return;
+        };
+        if scratch.trim() {
+            self.park(scratch, epoch);
+        }
+    }
+
+    pub(crate) fn release(self) {
+        self.bump_epoch();
+        let evicted = self.take_slot();
+        drop(evicted);
+    }
+
+    #[inline]
+    pub(crate) fn checkout(self) -> PooledScratchGuard<T> {
+        self.ensure_hooks();
+        let (mut scratch, rest_epoch) = self
+            .slot
+            .try_with(|cell| {
+                let Ok(mut slot) = cell.try_borrow_mut() else {
+                    return (T::default(), None);
+                };
+                let scratch = slot.take().unwrap_or_default();
+                let epoch = self.epoch.try_with(Cell::get).ok();
+                (scratch, epoch)
+            })
+            .unwrap_or_else(|_| (T::default(), None));
+        scratch.clear();
+        PooledScratchGuard { scratch, rest_epoch, pool: self }
+    }
+}
+
+const UNKEYED_OLD_BY_ID_MAX_CAP: usize = 256;
+const UNKEYED_OLD_PARENT_MAX_CAP: usize = 512;
+const UNKEYED_ABS_MAX_CAP: usize = 128;
+const UNKEYED_TRIM_CAP: usize = 32;
+
+#[derive(Default)]
+pub(super) struct UnkeyedScratch {
+    pub(super) old_by_id: HashMap<NodeId, usize>,
+    pub(super) old_parent_map: HashMap<NodeId, usize>,
+    pub(super) abs_parents: Vec<usize>,
+}
+
+impl PooledScratch for UnkeyedScratch {
+    #[inline]
+    fn clear(&mut self) {
+        self.old_by_id.clear();
+        self.old_parent_map.clear();
+        self.abs_parents.clear();
+    }
+
+    #[inline]
+    fn has_capacity(&self) -> bool {
+        self.old_by_id.capacity() > 0
+            || self.old_parent_map.capacity() > 0
+            || self.abs_parents.capacity() > 0
+    }
+
+    fn cap(&mut self) -> bool {
+        self.clear();
+        let id_bound = hash_usable_cap(UNKEYED_OLD_BY_ID_MAX_CAP);
+        if self.old_by_id.capacity() > id_bound || self.abs_parents.capacity() > UNKEYED_ABS_MAX_CAP {
+            self.shrink_cold();
+        }
+        if self.old_by_id.capacity() > id_bound {
+            self.old_by_id = HashMap::default();
+        }
+        if self.abs_parents.capacity() > UNKEYED_ABS_MAX_CAP {
+            self.abs_parents = Vec::new();
+        }
+        shrink_map(&mut self.old_parent_map, UNKEYED_OLD_PARENT_MAX_CAP);
+        if self.old_parent_map.capacity() > hash_usable_cap(UNKEYED_OLD_PARENT_MAX_CAP) {
+            self.old_parent_map = HashMap::default();
+        }
+        self.has_capacity()
+    }
+
+    fn trim(&mut self) -> bool {
+        self.clear();
+        let hash_bound = hash_usable_cap(UNKEYED_TRIM_CAP);
+        shrink_map(&mut self.old_by_id, UNKEYED_TRIM_CAP);
+        if self.old_by_id.capacity() > hash_bound {
+            self.old_by_id = HashMap::default();
+        }
+        shrink_map(&mut self.old_parent_map, UNKEYED_TRIM_CAP);
+        if self.old_parent_map.capacity() > hash_bound {
+            self.old_parent_map = HashMap::default();
+        }
+        shrink_clear(&mut self.abs_parents, UNKEYED_TRIM_CAP);
+        if self.abs_parents.capacity() > UNKEYED_TRIM_CAP {
+            self.abs_parents = Vec::new();
+        }
+        self.has_capacity()
+    }
+}
+
 rune_core::tls::thread_local! {
-    static UNKEYED_SCRATCH: std::cell::RefCell<UnkeyedScratch> =
-        std::cell::RefCell::new(UnkeyedScratch::default());
+    static UNKEYED_SCRATCH: RefCell<Option<UnkeyedScratch>> = const { RefCell::new(None) };
+    static UNKEYED_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static UNKEYED_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn trim_unkeyed_scratch() { unkeyed_pool().trim(); }
+fn release_unkeyed_scratch() { unkeyed_pool().release(); }
+
+#[inline(always)]
+fn unkeyed_pool() -> PooledScratchPool<UnkeyedScratch> {
+    PooledScratchPool {
+        slot: &UNKEYED_SCRATCH,
+        epoch: &UNKEYED_REST_EPOCH,
+        registered: &UNKEYED_HOOKS_REGISTERED,
+        on_trim: trim_unkeyed_scratch,
+        on_rest: release_unkeyed_scratch,
+    }
+}
+
+#[inline]
+fn with_unkeyed_scratch<R>(f: impl FnOnce(&mut UnkeyedScratch) -> R) -> R {
+    let mut guard = unkeyed_pool().checkout();
+    let out = f(&mut guard);
+    drop(guard);
+    out
 }
 
 /// Whether `summary` recorded any unkeyed `Position::Absolute` node in `tree`.
@@ -75,12 +297,10 @@ fn push_parents_for_slot(
 
 #[cold]
 #[inline(never)]
-fn build_old_parent_map(old: &types::OldTreeView<'_>) -> HashMap<NodeId, usize> {
+fn fill_old_parent_map(old: &types::OldTreeView<'_>, map: &mut HashMap<NodeId, usize>) {
+    map.clear();
     let undo = old.undo();
-    let mut map: HashMap<NodeId, usize> = HashMap::with_capacity_and_hasher(
-        undo.updated_nodes.len() + undo.removed.len(),
-        Default::default(),
-    );
+    map.reserve(undo.updated_nodes.len().saturating_add(undo.removed.len()));
     for (s, _) in &undo.updated_nodes {
         if let Some(n) = old.old_node(*s) {
             map.entry(n.id).or_insert(*s);
@@ -91,7 +311,6 @@ fn build_old_parent_map(old: &types::OldTreeView<'_>) -> HashMap<NodeId, usize> 
             map.entry(n.id).or_insert(*s);
         }
     }
-    map
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -168,9 +387,7 @@ fn check_unkeyed_shifts_core(
 
     let input = ShiftInputs { old: *old, tree, old_geom, new_geom, taffy };
     let undo_entries = undo.removed.len().saturating_add(undo.updated_nodes.len());
-    UNKEYED_SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
-        sc.abs_parents.clear();
+    with_unkeyed_scratch(|sc| {
         let filter_abs_parents = !check_warn && unkeyed_out_of_flow.is_some();
         if let Some(oof) = unkeyed_out_of_flow.filter(|_| !check_warn) {
             for &i in oof {
@@ -185,7 +402,6 @@ fn check_unkeyed_shifts_core(
                 }
             }
             if sc.abs_parents.is_empty() {
-                sc.reset();
                 return;
             }
             if sc.abs_parents.len() > 1 {
@@ -194,7 +410,7 @@ fn check_unkeyed_shifts_core(
             }
         }
 
-        let mut old_parent_map: Option<HashMap<NodeId, usize>> = None;
+        let mut old_parent_map_ready = false;
         for &new_p in touched.iter() {
             if filter_abs_parents && sc.abs_parents.binary_search(&new_p).is_err() {
                 continue;
@@ -203,8 +419,11 @@ fn check_unkeyed_shifts_core(
             let old_p = if old.old_node(new_p).is_some_and(|n| n.id == new_pid) {
                 new_p
             } else if touched.len().saturating_mul(undo_entries) > 4096 {
-                let map = old_parent_map.get_or_insert_with(|| build_old_parent_map(old));
-                let Some(&op) = map.get(&new_pid) else { continue };
+                if !old_parent_map_ready {
+                    fill_old_parent_map(old, &mut sc.old_parent_map);
+                    old_parent_map_ready = true;
+                }
+                let Some(&op) = sc.old_parent_map.get(&new_pid) else { continue };
                 op
             } else {
                 let Some(op) = old.old_slot_by_id(new_pid, None) else { continue };
@@ -255,7 +474,6 @@ fn check_unkeyed_shifts_core(
                 key_warnings,
             );
         }
-        sc.reset();
     });
     touched.clear();
 }
@@ -445,3 +663,7 @@ impl Drop for WarningScope {
 #[doc(hidden)] pub fn warn_count() -> usize {
     cold::warn_count()
 }
+
+#[cfg(test)]
+#[path = "scratch_rest_fast_tests.rs"]
+mod scratch_rest_fast_tests;
