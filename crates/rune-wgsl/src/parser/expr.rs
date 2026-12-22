@@ -265,7 +265,7 @@ impl<'a> Parser<'a> {
 
 /// Parses a 1–19 byte ASCII decimal string without overflow (`10^19 - 1 < u64::MAX`).
 #[inline]
-pub(super) fn parse_decimal_u64_fast(digits: &str) -> Option<u64> {
+pub(crate) fn parse_decimal_u64_fast(digits: &str) -> Option<u64> {
     let bytes = digits.as_bytes();
     if bytes.is_empty() || bytes.len() > 19 {
         return None;
