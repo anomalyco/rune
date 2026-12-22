@@ -28,7 +28,13 @@ enum GitLayoutProbe {
 enum GitRevLookup {
     Found(String),
     NotRepo,
-    Fallback,
+    Fallback(Vec<PathBuf>),
+}
+
+enum SymrefStep {
+    Hop(String),
+    Final(String),
+    Done,
 }
 
 fn main() {
@@ -71,7 +77,12 @@ fn rune_build_rev() {
     let rev = match read_git_head_rev(&manifest_dir, track_git_head) {
         GitRevLookup::Found(rev) => Some(rev),
         GitRevLookup::NotRepo => None,
-        GitRevLookup::Fallback => track_git_head.then(|| git_head_rev(&manifest_dir)).flatten(),
+        GitRevLookup::Fallback(mut watches) if track_git_head => {
+            let rev = git_head_rev(&manifest_dir, &mut watches);
+            emit_watch_paths(&watches);
+            rev
+        }
+        GitRevLookup::Fallback(_) => None,
     }
     .or_else(|| cargo_git_checkout_rev(&manifest_dir))
     .unwrap_or_default();
@@ -286,34 +297,31 @@ fn lookup_packed_ref(packed: &str, ref_name: &str) -> Option<String> {
 fn resolve_head_ref(
     layout: &GitLayout,
     mut watch: Option<&mut Vec<PathBuf>>,
-) -> Option<(String, bool)> {
+) -> (Option<String>, bool) {
     let mut current = "HEAD".to_owned();
     let mut seen: Vec<String> = Vec::new();
     let mut saw_shared = false;
     for _ in 0..=MAX_SYMREF_DEPTH {
         let per_worktree = is_per_worktree_ref(&current);
-        if !per_worktree {
-            saw_shared = true;
-        }
-        let base = if per_worktree {
-            &layout.git_dir
-        } else {
-            &layout.common_dir
-        };
+        saw_shared |= !per_worktree;
+        let base = if per_worktree { &layout.git_dir } else { &layout.common_dir };
         if let Some(out) = watch.as_mut() {
             push_ref_watch_path(base, &current, out);
         }
         if let Ok(raw) = fs::read_to_string(base.join(&current)) {
             let trimmed = raw.trim();
             if is_git_oid(trimmed) {
-                return Some((trimmed.to_ascii_lowercase(), saw_shared));
+                return (Some(trimmed.to_ascii_lowercase()), saw_shared);
             }
-            let next = trimmed.strip_prefix("ref:")?.trim();
+            let Some(rest) = trimmed.strip_prefix("ref:") else {
+                return (None, saw_shared);
+            };
+            let next = rest.trim();
             if !next.starts_with("refs/")
                 || !is_safe_git_ref_name(next)
                 || seen.iter().any(|s| s.as_str() == next)
             {
-                return None;
+                return (None, saw_shared);
             }
             seen.push(next.to_owned());
             current.clear();
@@ -321,41 +329,48 @@ fn resolve_head_ref(
             continue;
         }
         if !per_worktree {
-            let packed = fs::read_to_string(layout.common_dir.join("packed-refs")).ok()?;
-            return lookup_packed_ref(&packed, &current).map(|sha| (sha, saw_shared));
+            let sha = fs::read_to_string(layout.common_dir.join("packed-refs"))
+                .ok()
+                .and_then(|packed| lookup_packed_ref(&packed, &current));
+            return (sha, saw_shared);
         }
-        return None;
+        return (None, saw_shared);
     }
-    None
+    (None, saw_shared)
 }
 
 fn read_git_head_rev(dir: &Path, watch_head: bool) -> GitRevLookup {
     let layout = match open_git_layout(dir) {
         GitLayoutProbe::Found(layout) => layout,
         GitLayoutProbe::NotRepo => return GitRevLookup::NotRepo,
-        GitLayoutProbe::Fallback => return GitRevLookup::Fallback,
+        GitLayoutProbe::Fallback => return GitRevLookup::Fallback(Vec::new()),
     };
     let mut watches = Vec::new();
     if watch_head && layout.git_dir != layout.common_dir {
         push_existing_file(&mut watches, layout.git_dir.join("commondir"));
     }
-    let watch = watch_head.then_some(&mut watches);
-    let Some((sha, saw_shared)) = resolve_head_ref(&layout, watch) else {
-        return GitRevLookup::Fallback;
-    };
-    if watch_head {
-        if saw_shared {
-            push_existing_file(&mut watches, layout.common_dir.join("packed-refs"));
-        }
-        emit_watch_paths(&watches);
+    let (sha, saw_shared) = resolve_head_ref(&layout, watch_head.then_some(&mut watches));
+    if watch_head && saw_shared {
+        push_existing_file(&mut watches, layout.common_dir.join("packed-refs"));
     }
-    GitRevLookup::Found(sha)
+    match sha {
+        Some(sha) => {
+            if watch_head { emit_watch_paths(&watches); }
+            GitRevLookup::Found(sha)
+        }
+        None => GitRevLookup::Fallback(watches),
+    }
 }
 
 fn push_unique_path(out: &mut Vec<PathBuf>, path: PathBuf) {
-    if !out.contains(&path) {
-        out.push(path);
+    if out.contains(&path) { return; }
+    if !out.is_empty()
+        && let Ok(canon) = fs::canonicalize(&path)
+        && out.iter().any(|p| fs::canonicalize(p).is_ok_and(|c| c == canon))
+    {
+        return;
     }
+    out.push(path);
 }
 
 fn push_existing_file(out: &mut Vec<PathBuf>, path: PathBuf) {
@@ -427,48 +442,75 @@ fn push_git_watch_path(dir: &Path, git_rel: &str, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn git_symbolic_ref_step(dir: &Path, name: &str) -> Option<String> {
-    let out = std::process::Command::new("git")
-        .args(["symbolic-ref", "-q", "--no-recurse", name])
-        .current_dir(dir)
-        .output()
-        .ok()?;
-    if out.status.code() == Some(129) {
-        return git_stdout(dir, &["symbolic-ref", "-q", name]);
-    }
-    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-    (out.status.success() && !text.is_empty()).then_some(text)
+fn read_loose_symref(layout: &GitLayout, name: &str) -> Option<SymrefStep> {
+    if !is_safe_git_ref_name(name) { return Some(SymrefStep::Done); }
+    let base = if is_per_worktree_ref(name) { &layout.git_dir } else { &layout.common_dir };
+    let ref_path = base.join(name);
+    if !ref_path.is_file() { return None; }
+    let raw = fs::read_to_string(&ref_path).ok()?;
+    Some(raw.trim().strip_prefix("ref:").map_or(SymrefStep::Done, |t| SymrefStep::Hop(t.trim().to_owned())))
 }
 
-fn git_head_rev(dir: &Path) -> Option<String> {
+fn git_cli_layout(dir: &Path) -> Option<GitLayout> {
+    let git_dir = dir.join(git_stdout(dir, &["rev-parse", "--git-dir"])?);
+    let common_dir = git_stdout(dir, &["rev-parse", "--git-common-dir"])
+        .map_or_else(|| git_dir.clone(), |raw| dir.join(raw));
+    (git_dir.is_dir() && common_dir.is_dir()
+        && !git_dir.join("reftable").is_dir()
+        && !common_dir.join("reftable").is_dir()
+        && !has_non_files_ref_storage(&common_dir.join("config")))
+    .then_some(GitLayout { git_dir, common_dir })
+}
+
+fn git_symbolic_ref_step(
+    dir: &Path,
+    name: &str,
+    no_recurse_unsupported: &mut bool,
+    cli_layout: &mut Option<Option<GitLayout>>,
+) -> SymrefStep {
+    if !*no_recurse_unsupported {
+        let Ok(out) = std::process::Command::new("git")
+            .args(["symbolic-ref", "-q", "--no-recurse", name])
+            .current_dir(dir)
+            .output()
+        else { return SymrefStep::Done; };
+        if out.status.code() != Some(129) {
+            let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+            return if out.status.success() && !text.is_empty() { SymrefStep::Hop(text) } else { SymrefStep::Done };
+        }
+        *no_recurse_unsupported = true;
+    }
+    if let Some(layout) = cli_layout.get_or_insert_with(|| git_cli_layout(dir)).as_ref()
+        && let Some(step) = read_loose_symref(layout, name)
+    {
+        return step;
+    }
+    git_stdout(dir, &["symbolic-ref", "-q", name]).map_or(SymrefStep::Done, SymrefStep::Final)
+}
+
+fn git_head_rev(dir: &Path, watches: &mut Vec<PathBuf>) -> Option<String> {
     let rev = git_stdout(dir, &["rev-parse", "HEAD"])
         .filter(|s| is_git_rev_sha(s))
-        .map(|s| s.to_ascii_lowercase())?;
-    let mut watches = Vec::new();
-    push_git_watch_path(dir, "HEAD", &mut watches);
-    push_git_watch_path(dir, "commondir", &mut watches);
-    let mut current = "HEAD".to_owned();
-    let mut seen: Vec<String> = Vec::new();
-    let mut saw_shared = false;
+        .map(|s| s.to_ascii_lowercase());
+    push_git_watch_path(dir, "HEAD", watches);
+    push_git_watch_path(dir, "commondir", watches);
+    let (mut current, mut seen, mut saw_shared) = ("HEAD".to_owned(), Vec::<String>::new(), false);
+    let (mut no_recurse_unsupported, mut cli_layout) = (false, None);
     for _ in 0..MAX_SYMREF_DEPTH {
-        let Some(next) = git_symbolic_ref_step(dir, &current) else {
-            break;
+        let (next, stop) = match git_symbolic_ref_step(dir, &current, &mut no_recurse_unsupported, &mut cli_layout) {
+            SymrefStep::Hop(next) => (next, false),
+            SymrefStep::Final(next) => (next, true),
+            SymrefStep::Done => break,
         };
-        if !next.starts_with("refs/") || !is_safe_git_ref_name(&next) || seen.contains(&next) {
-            break;
-        }
-        if !is_per_worktree_ref(&next) {
-            saw_shared = true;
-        }
-        push_git_watch_path(dir, &next, &mut watches);
+        if !next.starts_with("refs/") || !is_safe_git_ref_name(&next) || seen.contains(&next) { break; }
+        saw_shared |= !is_per_worktree_ref(&next);
+        push_git_watch_path(dir, &next, watches);
+        if stop { break; }
         seen.push(next.clone());
         current = next;
     }
-    if saw_shared {
-        push_git_watch_path(dir, "packed-refs", &mut watches);
-    }
-    emit_watch_paths(&watches);
-    Some(rev)
+    if saw_shared { push_git_watch_path(dir, "packed-refs", watches); }
+    rev
 }
 
 fn cargo_git_checkout_rev(dir: &Path) -> Option<String> {
