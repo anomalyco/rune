@@ -4,9 +4,26 @@
 //! format's disposal/blending semantics and yields [`RawAnimFrame`] values (`width`, `height`,
 //! `rgba`, `delay_ms`).
 
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif")
+))]
 use std::sync::Arc;
 
-use crate::{ImageError, ImageLimits};
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+mod webp;
+
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+pub(crate) use webp::WebPFrames;
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
+pub(super) use webp::{map_webp_err, webp_decode_limits};
+
+use crate::ImageError;
+#[cfg(any(
+    feature = "png",
+    all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif")
+))]
+use crate::ImageLimits;
 
 /// One composited RGBA8 animation frame and its frame delay in milliseconds.
 pub(crate) struct RawAnimFrame {
@@ -18,8 +35,22 @@ pub(crate) struct RawAnimFrame {
 
 #[cold]
 #[inline(never)]
-fn over_budget() -> ImageError {
+pub(super) fn over_budget() -> ImageError {
     ImageError("animation is too large".into())
+}
+
+#[inline]
+pub(super) fn copy_into_vec(dst: &mut Vec<u8>, src: &[u8]) -> Result<(), ImageError> {
+    if dst.len() == src.len() {
+        dst.copy_from_slice(src);
+        return Ok(());
+    }
+    dst.clear();
+    if dst.try_reserve_exact(src.len()).is_err() {
+        return Err(over_budget());
+    }
+    dst.extend_from_slice(src);
+    Ok(())
 }
 
 /// Fixed scratch floor allowing `rune_codecs::gif`'s reusable 24 KiB LZW dictionary even when a
@@ -74,6 +105,7 @@ pub(crate) struct GifFrames<B = Arc<[u8]>> {
     width: u32,
     height: u32,
     pub(super) canvas: Option<Vec<u8>>,
+    canvas_clean: bool,
     pub(super) frame_buf: Vec<u8>,
     max_alloc: u64,
     first_frame_only: bool,
@@ -113,7 +145,7 @@ impl<B: AsRef<[u8]>> GifFrames<B> {
         };
         let first_frame_only = limits.first_frame_only();
         Ok((
-            Self { reader, width: w, height: h, canvas: None, frame_buf: Vec::new(), max_alloc, first_frame_only, ended: false },
+            Self { reader, width: w, height: h, canvas: None, canvas_clean: true, frame_buf: Vec::new(), max_alloc, first_frame_only, ended: false },
             (w, h),
             icc,
             plays,
@@ -160,9 +192,32 @@ impl<B: AsRef<[u8]>> GifFrames<B> {
         // `rune_codecs::gif` already emits `[0, 0, 0, 0]` for transparent pixels and opaque RGB
         // with alpha `255`, matching compositing onto a fresh transparent-black canvas.
         let full = left == 0 && top == 0 && fw == w && fh == h;
-        if self.canvas.is_none() && full && self.first_frame_only {
-            self.ended = true;
-            return Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: core::mem::take(&mut self.frame_buf), delay_ms }));
+        if self.canvas_clean && full {
+            if self.first_frame_only {
+                self.ended = true;
+                self.canvas = None;
+            } else {
+                match dispose {
+                    DisposalMethod::Background | DisposalMethod::Previous => {
+                        self.canvas = None;
+                    }
+                    DisposalMethod::None | DisposalMethod::Keep => {
+                        if let Err(err) =
+                            copy_into_vec(self.canvas.get_or_insert_default(), &self.frame_buf)
+                        {
+                            self.canvas = None;
+                            return Some(Err(err));
+                        }
+                        self.canvas_clean = false;
+                    }
+                }
+            }
+            return Some(Ok(RawAnimFrame {
+                width: self.width,
+                height: self.height,
+                rgba: core::mem::take(&mut self.frame_buf),
+                delay_ms,
+            }));
         }
         let non_disposed = match self.canvas.as_mut() {
             Some(buf) => buf,
@@ -174,25 +229,38 @@ impl<B: AsRef<[u8]>> GifFrames<B> {
             }
         };
 
-        let blend_and_dispose = |dispose: DisposalMethod, prev: &mut [u8; 4], cur: &mut [u8; 4]| {
-            if cur[3] == 0 {
-                *cur = *prev;
-            }
-            match dispose {
-                DisposalMethod::None | DisposalMethod::Keep => *prev = *cur,
-                DisposalMethod::Background => *prev = [0, 0, 0, 0],
-                DisposalMethod::Previous => {}
-            }
-        };
-
         let out = if full {
-            for (prev, cur) in non_disposed
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(self.frame_buf.as_chunks_mut::<4>().0.iter_mut())
-            {
-                blend_and_dispose(dispose, prev, cur);
+            match dispose {
+                DisposalMethod::Background | DisposalMethod::Previous => {
+                    for (prev, cur) in non_disposed
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .zip(self.frame_buf.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        if cur[3] == 0 {
+                            *cur = *prev;
+                        }
+                    }
+                    if dispose == DisposalMethod::Background {
+                        self.canvas = None;
+                        self.canvas_clean = true;
+                    }
+                }
+                DisposalMethod::None | DisposalMethod::Keep => {
+                    for (prev, cur) in non_disposed
+                        .as_chunks_mut::<4>()
+                        .0
+                        .iter_mut()
+                        .zip(self.frame_buf.as_chunks_mut::<4>().0.iter_mut())
+                    {
+                        if cur[3] == 0 {
+                            *cur = *prev;
+                        } else {
+                            *prev = *cur;
+                        }
+                    }
+                }
             }
             core::mem::take(&mut self.frame_buf)
         } else {
@@ -216,343 +284,35 @@ impl<B: AsRef<[u8]>> GifFrames<B> {
                     }
                     let idx = y * w + x;
                     let mut cur = frame_px[fy * fw + fx];
-                    blend_and_dispose(dispose, &mut prev_px[idx], &mut cur);
+                    if cur[3] == 0 {
+                        cur = prev_px[idx];
+                    }
+                    match dispose {
+                        DisposalMethod::None | DisposalMethod::Keep => prev_px[idx] = cur,
+                        DisposalMethod::Background => prev_px[idx] = [0, 0, 0, 0],
+                        DisposalMethod::Previous => {}
+                    }
                     out_px[idx] = cur;
                 }
+            }
+            if matches!(dispose, DisposalMethod::None | DisposalMethod::Keep) {
+                self.canvas_clean = false;
             }
             composed
         };
         if self.first_frame_only {
             self.ended = true;
             (self.canvas, self.frame_buf) = (None, Vec::new());
+            self.canvas_clean = true;
         }
 
-        Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: out, delay_ms }))
-    }
-}
-
-/// Fixed scratch headroom allowing `rune-webp`'s VP8L prefix-code lookup tables, optional color
-/// cache, and transform planes even when a caller sets a tight frame-buffer `max_alloc`. Canvas
-/// and yielded frame buffers remain strictly bounded by `max_alloc` below.
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-const WEBP_DECODE_SCRATCH_BYTES: u64 = 64 * 1024;
-
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-#[inline]
-pub(super) fn webp_decode_limits(max_side: u32, max_pixels: u64, max_alloc: u64) -> rune_webp::DecodeLimits {
-    let cap = max_alloc.saturating_add(max_alloc / 2).saturating_add(WEBP_DECODE_SCRATCH_BYTES);
-    rune_webp::DecodeLimits::new(max_side, max_side, max_pixels, usize::try_from(cap).unwrap_or(usize::MAX))
-}
-
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-#[inline]
-pub(super) fn map_webp_err(err: rune_webp::WebpError) -> ImageError {
-    match err {
-        rune_webp::WebpError::DimensionsExceeded { .. }
-        | rune_webp::WebpError::PixelsExceeded { .. }
-        | rune_webp::WebpError::MemoryLimitExceeded { .. }
-        | rune_webp::WebpError::OutOfMemory => over_budget(),
-        other => ImageError(other.to_string()),
-    }
-}
-
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-#[derive(Clone, Copy)]
-enum WebPFrameState {
-    Start,
-    Ready,
-    PendingDispose { x: u32, y: u32, width: u32, height: u32 },
-    Done,
-}
-
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-pub(crate) struct WebPFrames {
-    bytes: Arc<[u8]>,
-    riff_end: usize,
-    chunk_pos: usize,
-    vp8x_flags: u8,
-    width: u32,
-    height: u32,
-    current: u32,
-    num_frames: u32,
-    max_alloc: u64,
-    limits: rune_webp::DecodeLimits,
-    canvas: Vec<u8>,
-    frame_buf: Vec<u8>,
-    state: WebPFrameState,
-}
-
-#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp"))]
-impl WebPFrames {
-    pub(crate) fn open(
-        bytes: Arc<[u8]>,
-        limits: ImageLimits,
-        scaled: bool,
-    ) -> Result<Option<(Self, (u32, u32), Option<Vec<u8>>, crate::decode::orient::Orientation, Option<u32>)>, ImageError> {
-        let max_side = if scaled { limits.max_source_side() } else { limits.max_side() };
-        let max_pixels = if scaled { limits.max_source_pixels() } else { limits.max_pixels() };
-        let max_alloc = if scaled { limits.max_source_alloc() } else { limits.max_alloc() };
-        if max_alloc == 0 {
-            return Err(over_budget());
-        }
-
-        let webp_limits = webp_decode_limits(max_side, max_pixels, max_alloc);
-        let info = rune_webp::decode_info(&bytes, webp_limits).map_err(map_webp_err)?;
-        if !info.is_animated {
-            return Ok(None);
-        }
-        let (w, h) = info.dimensions();
-        if w == 0 || h == 0 || w > max_side || h > max_side {
-            return Err(over_budget());
-        }
-        let plays = match info.loop_count {
-            rune_webp::LoopCount::Forever => None,
-            rune_webp::LoopCount::Times(n) => Some(u32::from(n.get())),
-        };
-        let num_frames = if limits.first_frame_only() { info.num_frames.min(1) } else { info.num_frames };
-        let mut orientation = info
-            .exif
-            .as_deref()
-            .and_then(crate::decode::orient::Orientation::from_exif_chunk)
-            .unwrap_or(crate::decode::orient::Orientation::NoTransforms);
-        let icc = info.icc_profile;
-        if orientation == crate::decode::orient::Orientation::NoTransforms {
-            orientation = crate::scaled::webp_exif_orientation(&bytes);
-        }
-
-        if bytes.len() < 30 || &bytes[12..16] != b"VP8X" {
-            return Err(ImageError("invalid animated WebP header".into()));
-        }
-        let riff_size = u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
-        let riff_end = usize::try_from(riff_size)
-            .ok()
-            .and_then(|n| n.checked_add(8))
-            .filter(|&end| end >= 30 && end <= bytes.len())
-            .ok_or_else(|| ImageError("invalid animated WebP RIFF size".into()))?;
-        let vp8x_size = u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let vp8x_usize = usize::try_from(vp8x_size)
-            .map_err(|_| ImageError("invalid animated WebP VP8X chunk".into()))?;
-        let vp8x_padded = vp8x_usize
-            .checked_add(vp8x_usize & 1)
-            .ok_or_else(|| ImageError("invalid animated WebP VP8X chunk".into()))?;
-        let chunk_pos = 20usize
-            .checked_add(vp8x_padded)
-            .filter(|&p| p <= riff_end)
-            .ok_or_else(|| ImageError("invalid animated WebP VP8X chunk".into()))?;
-        let vp8x_flags = bytes[20];
-
-        Ok(Some((
-            Self {
-                bytes,
-                riff_end,
-                chunk_pos,
-                vp8x_flags,
-                width: w,
-                height: h,
-                current: 0,
-                num_frames,
-                max_alloc,
-                limits: webp_limits,
-                canvas: Vec::new(),
-                frame_buf: Vec::new(),
-                state: WebPFrameState::Start,
-            },
-            (w, h),
-            icc,
-            orientation,
-            plays,
-        )))
-    }
-
-    fn next(&mut self) -> Option<Result<RawAnimFrame, ImageError>> {
-        if matches!(self.state, WebPFrameState::Done) || self.current >= self.num_frames {
-            return None;
-        }
-        let (anmf_start, anmf_end) = loop {
-            let Some(hdr_end) = self.chunk_pos.checked_add(8).filter(|&e| e <= self.riff_end) else {
-                self.state = WebPFrameState::Done;
-                return None;
-            };
-            let start = self.chunk_pos;
-            let fourcc = &self.bytes[start..start + 4];
-            let raw_size = u32::from_le_bytes([
-                self.bytes[start + 4],
-                self.bytes[start + 5],
-                self.bytes[start + 6],
-                self.bytes[start + 7],
-            ]);
-            let Ok(size) = usize::try_from(raw_size) else {
-                self.state = WebPFrameState::Done;
-                return Some(Err(ImageError("truncated WebP ANMF chunk".into())));
-            };
-            let padded = size.checked_add(size & 1).unwrap_or(usize::MAX);
-            let Some(next_pos) = hdr_end.checked_add(padded).filter(|&e| e <= self.riff_end) else {
-                self.state = WebPFrameState::Done;
-                return Some(Err(ImageError("truncated WebP ANMF chunk".into())));
-            };
-            self.chunk_pos = next_pos;
-            if fourcc == b"ANMF" {
-                break (start, next_pos);
-            }
-        };
-
-        let anmf_len = anmf_end - anmf_start;
-        let Some(riff_body_len) = anmf_len.checked_add(36).and_then(|n| u32::try_from(n).ok()) else {
-            self.state = WebPFrameState::Done;
-            return Some(Err(over_budget()));
-        };
-        let Some(total_len) = anmf_len.checked_add(44) else {
-            self.state = WebPFrameState::Done;
-            return Some(Err(over_budget()));
-        };
-        let canvas_len = match (self.width as usize)
-            .checked_mul(self.height as usize)
-            .and_then(|n| n.checked_mul(4))
-        {
-            Some(n) if (n as u64) <= self.max_alloc => n,
-            _ => {
-                self.state = WebPFrameState::Done;
-                return Some(Err(over_budget()));
-            }
-        };
-
-        // Wrap the single ANMF chunk in a minimal VP8X + ANIM container (transparent background) so
-        // `rune_webp::AnimDecoder` decodes one sub-frame at a time without retaining a borrow.
-        self.frame_buf.clear();
-        if self.frame_buf.try_reserve(total_len).is_err() {
-            self.state = WebPFrameState::Done;
-            return Some(Err(over_budget()));
-        }
-        let wm1 = (self.width - 1).to_le_bytes();
-        let hm1 = (self.height - 1).to_le_bytes();
-        let vp8x = [
-            (self.vp8x_flags & 0x10) | 0x02,
-            0,
-            0,
-            0,
-            wm1[0],
-            wm1[1],
-            wm1[2],
-            hm1[0],
-            hm1[1],
-            hm1[2],
-        ];
-        self.frame_buf.extend_from_slice(b"RIFF");
-        self.frame_buf.extend_from_slice(&riff_body_len.to_le_bytes());
-        self.frame_buf.extend_from_slice(b"WEBPVP8X");
-        self.frame_buf.extend_from_slice(&10u32.to_le_bytes());
-        self.frame_buf.extend_from_slice(&vp8x);
-        self.frame_buf.extend_from_slice(b"ANIM");
-        self.frame_buf.extend_from_slice(&6u32.to_le_bytes());
-        self.frame_buf.extend_from_slice(&[0u8; 6]);
-        self.frame_buf.extend_from_slice(&self.bytes[anmf_start..anmf_end]);
-
-        let mut decoder = match rune_webp::AnimDecoder::new(&self.frame_buf, self.limits) {
-            Ok(d) => d,
-            Err(e) => {
-                self.state = WebPFrameState::Done;
-                return Some(Err(map_webp_err(e)));
-            }
-        };
-        let decoded = match decoder.next_frame() {
-            Some(Ok(frame)) => frame,
-            Some(Err(e)) => {
-                self.state = WebPFrameState::Done;
-                return Some(Err(map_webp_err(e)));
-            }
-            None => {
-                self.state = WebPFrameState::Done;
-                return None;
-            }
-        };
-
-        let info = decoded.info;
-        let mut src = decoded.pixels;
-        let (cw, ch) = (self.width as usize, self.height as usize);
-        let (fx, fy, fw, fh) =
-            (info.x as usize, info.y as usize, info.width as usize, info.height as usize);
-        let is_last = self.current + 1 == self.num_frames;
-        let is_start = matches!(self.state, WebPFrameState::Start);
-        let full = fx == 0 && fy == 0 && fw == cw && fh == ch;
-        let delay_ms = f64::from(info.duration_ms);
-        if is_last && full && (is_start || info.blend == rune_webp::BlendOp::None) {
-            if info.blend == rune_webp::BlendOp::Alpha { zero_transparent_rgb(&mut src); }
-            (self.canvas, self.frame_buf, self.state) = (Vec::new(), Vec::new(), WebPFrameState::Done);
-            self.current += 1;
-            return Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: src, delay_ms }));
-        }
-
-        if is_start && full {
-            if info.blend == rune_webp::BlendOp::Alpha { zero_transparent_rgb(&mut src); }
-            self.canvas = src;
-        } else {
-            match self.state {
-                WebPFrameState::Start => {
-                    if self.canvas.try_reserve_exact(canvas_len).is_err() {
-                        self.state = WebPFrameState::Done;
-                        return Some(Err(over_budget()));
-                    }
-                    self.canvas.resize(canvas_len, 0);
-                }
-                WebPFrameState::Ready => {}
-                WebPFrameState::PendingDispose { x, y, width, height } => {
-                    let (rx, ry, rw, rh) =
-                        (x as usize, y as usize, width as usize, height as usize);
-                    for row in 0..rh {
-                        let start = ((ry + row) * cw + rx) * 4;
-                        self.canvas[start..start + rw * 4].fill(0);
-                    }
-                }
-                WebPFrameState::Done => return None,
-            }
-            for row in 0..fh {
-                let dst_start = ((fy + row) * cw + fx) * 4;
-                let src_start = row * fw * 4;
-                let dst_row = &mut self.canvas[dst_start..dst_start + fw * 4];
-                let src_row = &src[src_start..src_start + fw * 4];
-                match info.blend {
-                    rune_webp::BlendOp::None => dst_row.copy_from_slice(src_row),
-                    rune_webp::BlendOp::Alpha => {
-                        for (d, s) in
-                            dst_row.as_chunks_mut::<4>().0.iter_mut().zip(src_row.as_chunks::<4>().0)
-                        {
-                            blend_over(d, *s);
-                        }
-                    }
-                }
-            }
-        }
-
-        self.current += 1;
-        let out = if is_last {
-            self.state = WebPFrameState::Done;
-            self.frame_buf = Vec::new();
-            core::mem::take(&mut self.canvas)
-        } else {
-            self.state = match info.dispose {
-                rune_webp::DisposeOp::None => WebPFrameState::Ready,
-                rune_webp::DisposeOp::Background => WebPFrameState::PendingDispose {
-                    x: info.x,
-                    y: info.y,
-                    width: info.width,
-                    height: info.height,
-                },
-            };
-            let mut out = Vec::new();
-            if out.try_reserve_exact(canvas_len).is_err() {
-                self.state = WebPFrameState::Done;
-                return Some(Err(over_budget()));
-            }
-            out.extend_from_slice(&self.canvas);
-            out
-        };
         Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: out, delay_ms }))
     }
 }
 
 #[cfg(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "webp")))]
 #[inline]
-fn zero_transparent_rgb(rgba: &mut [u8]) {
+pub(super) fn zero_transparent_rgb(rgba: &mut [u8]) {
     for px in rgba.as_chunks_mut::<4>().0 {
         if px[3] == 0 { *px = [0, 0, 0, 0]; }
     }
@@ -592,8 +352,8 @@ pub(crate) struct ApngFrames<B = Arc<[u8]>> {
     reader: rune_codecs::png::OwnedApngDecoder<B>,
     width: u32,
     height: u32,
-    current: Option<Vec<u8>>,
-    previous: Vec<u8>,
+    pub(super) current: Option<Vec<u8>>,
+    pub(super) previous: Vec<u8>,
     dispose: rune_codecs::png::DisposeOp,
     dispose_region: Option<(u32, u32, u32, u32)>,
     remaining: u32,
@@ -694,13 +454,36 @@ impl<B: AsRef<[u8]>> ApngFrames<B> {
         }
 
         let full = pxu == 0 && pyu == 0 && fwu == w && fhu == h;
-        if remaining == 0 && full && (self.current.is_none() || blend == BlendOp::Source) {
-            if blend == BlendOp::Over { zero_transparent_rgb(&mut src_rgba); }
-            (self.current, self.previous) = (None, Vec::new());
+        let is_start = self.current.is_none();
+        let next_dispose = if is_start && fc.dispose_op == DisposeOp::Previous {
+            DisposeOp::Background
+        } else {
+            fc.dispose_op
+        };
+        if full
+            && (is_start || blend == BlendOp::Source)
+            && (remaining == 0 || next_dispose != DisposeOp::Previous)
+        {
+            if blend == BlendOp::Over {
+                zero_transparent_rgb(&mut src_rgba);
+            }
+            if remaining == 0 || next_dispose == DisposeOp::Background {
+                (self.current, self.previous) = (None, Vec::new());
+                self.dispose = DisposeOp::Background;
+                self.dispose_region = None;
+            } else {
+                self.previous.clear();
+                if let Err(err) = copy_into_vec(self.current.get_or_insert_default(), &src_rgba) {
+                    self.current = None;
+                    return Some(Err(err));
+                }
+                self.dispose = next_dispose;
+                self.dispose_region = Some((px, py, fw, fh));
+            }
+            self.remaining = remaining;
             return Some(Ok(RawAnimFrame { width: self.width, height: self.height, rgba: src_rgba, delay_ms }));
         }
 
-        let had_canvas = self.current.is_some();
         if let Some(current) = self.current.as_mut() {
             if let Some((dx, dy, dw, dh)) = self.dispose_region {
                 let (dx, dy, dw, dh) = (dx as usize, dy as usize, dw as usize, dh as usize);
@@ -723,7 +506,7 @@ impl<B: AsRef<[u8]>> ApngFrames<B> {
                     }
                 }
             }
-        } else if !full {
+        } else {
             let mut cur = Vec::new();
             if cur.try_reserve_exact(canvas_len).is_err() {
                 return Some(Err(over_budget()));
@@ -732,11 +515,6 @@ impl<B: AsRef<[u8]>> ApngFrames<B> {
             self.current = Some(cur);
         }
 
-        let next_dispose = if !had_canvas && fc.dispose_op == DisposeOp::Previous {
-            DisposeOp::Background
-        } else {
-            fc.dispose_op
-        };
         if remaining > 0 && next_dispose == DisposeOp::Previous {
             if let Some(current) = self.current.as_ref() {
                 self.previous.clear();
@@ -765,22 +543,21 @@ impl<B: AsRef<[u8]>> ApngFrames<B> {
                     }
                 }
             }
-        } else {
-            if blend == BlendOp::Over { zero_transparent_rgb(&mut src_rgba); }
-            self.current = Some(src_rgba);
         }
 
-        self.dispose = next_dispose;
-        self.dispose_region = Some((px, py, fw, fh));
         let Some(cur) = self.current.take() else { return Some(Err(over_budget())); };
-        let rgba = if remaining == 0 {
+        let rgba = if remaining == 0 || (full && next_dispose == DisposeOp::Background) {
             self.previous = Vec::new();
+            self.dispose = DisposeOp::Background;
+            self.dispose_region = None;
             cur
         } else {
             let mut out = Vec::new();
             if out.try_reserve_exact(canvas_len).is_err() { return Some(Err(over_budget())); }
             out.extend_from_slice(&cur);
             self.current = Some(cur);
+            self.dispose = next_dispose;
+            self.dispose_region = Some((px, py, fw, fh));
             out
         };
         self.remaining = remaining;
