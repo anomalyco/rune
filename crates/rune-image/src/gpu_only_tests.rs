@@ -482,3 +482,72 @@ fn read_page_rgba_triggers_reload_for_released_gpu_only_slot() {
     let second = atlas.read_page_rgba(placed.page);
     assert_eq!(&second[off..off + 4], &color);
 }
+
+#[test]
+fn finish_reload_restores_pixels_before_exposing_decoded_bytes() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let color = [180, 70, 220, 255];
+    let png = encode_solid_png(16, 16, color);
+    let img = cache.load_with_limits(png, ImageLimits::new().with_mips(false).with_gpu_only(true));
+    assert_eq!(img.wait(), Ok([16, 16]));
+
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let placed = atlas.place(img.pixels(), [16.0, 16.0]).unwrap();
+    atlas.drain_page_uploads(placed.page, false, |_, _, _, _, _| {});
+    assert_eq!(img.decoded_bytes(), 0);
+
+    let Some(Ok(crate::DecodedSlot::GpuOnly(handle))) = img.decoded_slot() else {
+        panic!("expected gpu_only decoded slot");
+    };
+    let handle = Arc::clone(handle);
+    let reloaded = Arc::new(
+        crate::mips::mip_chain_with_options(
+            16,
+            16,
+            &color.repeat(16 * 16),
+            None,
+            ColorGamut::Srgb,
+            false,
+        )
+        .expect("build reloaded mip0"),
+    );
+    let expected_bytes = 16 * 16 * 4;
+
+    // Hold the frame lock on this thread and probe `decoded_bytes()` from a separate thread so we
+    // observe any early publish without breaking the `current -> frame` lock order.
+    let guard = img.pixels().hold_frame();
+    let (started_tx, started_rx) = mpsc::channel();
+    let reload_thread = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        handle.finish_reload(reloaded);
+    });
+    started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+
+    let probe = img.clone();
+    let (bytes_tx, bytes_rx) = mpsc::channel();
+    let probe_thread = std::thread::spawn(move || loop {
+        let bytes = probe.decoded_bytes();
+        if bytes > 0 {
+            let _ = bytes_tx.send(bytes);
+            return;
+        }
+        std::thread::yield_now();
+    });
+
+    let early = bytes_rx.recv_timeout(Duration::from_millis(50));
+    drop(guard);
+    reload_thread.join().unwrap();
+    let observed = bytes_rx.recv_timeout(Duration::from_secs(5));
+    probe_thread.join().unwrap();
+
+    assert!(
+        matches!(early, Err(mpsc::RecvTimeoutError::Timeout)),
+        "decoded_bytes() became {early:?} before Pixels::frame was restored"
+    );
+    assert_eq!(observed, Ok(expected_bytes));
+    let off = (placed.rect[1] as usize * atlas.pages[placed.page].width as usize
+        + placed.rect[0] as usize)
+        * 4;
+    assert_eq!(&atlas.read_page_rgba(placed.page)[off..off + 4], &color);
+}
