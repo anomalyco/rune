@@ -298,9 +298,9 @@ fn commit_bitmap_slots(atlas: &mut Atlas, to_write: Vec<MaterializedSlot>) {
     for slot in to_write {
         atlas.write_cpu_fill(slot.page, slot.rect, &slot.bytes);
         if let Some(entry) = atlas.map.get_mut(&slot.key) {
-            *entry = Residency::Uploaded(slot.glyph);
+            let prev = std::mem::replace(entry, Residency::Uploaded(slot.glyph));
+            atlas.untrack_gpu_residency(prev);
         }
-        atlas.dec_gpu_only(slot.page);
         if slot.was_pending {
             pending_removed
                 .get_or_insert_with(FxHashSet::default)

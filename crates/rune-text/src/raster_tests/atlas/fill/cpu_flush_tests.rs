@@ -1,4 +1,4 @@
-use crate::atlas::fill::cpu_flush::CPU_FLUSH_SCRATCH;
+use crate::atlas::fill::cpu_flush::{CPU_FLUSH_SCRATCH, CpuFlushScratch};
 use crate::atlas::fill::{COVERAGE_LCD_BGR, Fill, OutlineEpochState, Residency};
 use crate::{Atlas, GlyphKey, outline};
 
@@ -7,7 +7,7 @@ fn test_key(id: u32) -> GlyphKey {
 }
 
 fn scratch_bytes() -> usize {
-    CPU_FLUSH_SCRATCH.with_borrow(|s| s.retained_bytes())
+    CPU_FLUSH_SCRATCH.with_borrow(|s| s.as_ref().map_or(0, CpuFlushScratch::retained_bytes))
 }
 
 #[cfg(feature = "embedded-sans")]
@@ -210,20 +210,23 @@ fn cpu_flush_scratch_soft_trims_zeroes_on_rest_and_handles_reentrancy() {
     assert!(ts.atlas.flush_all_fills_on_cpu());
     assert!(scratch_bytes() > 0);
 
-    CPU_FLUSH_SCRATCH.with_borrow_mut(|s| {
+    CPU_FLUSH_SCRATCH.with_borrow_mut(|slot| {
+        let s = slot.get_or_insert_default();
         s.pages.reserve(4096);
         s.queued.reserve(4096);
         s.evicted.reserve(4096);
         s.masks.resize_with(32, || Vec::with_capacity(SOFT_MASK_BYTES * 4));
     });
     outline::trim_thread_scratch(false);
-    CPU_FLUSH_SCRATCH.with_borrow(|s| {
-        assert!(s.pages.capacity() <= SOFT_FILL_FLOOR);
-        assert!(s.queued.capacity() <= SOFT_FILL_FLOOR);
-        assert!(s.evicted.capacity() <= SOFT_GROUP_FLOOR);
-        assert!(s.masks.len() <= SOFT_MASK_SLOTS);
-        assert!(s.masks.capacity() <= SOFT_MASK_SLOTS);
-        assert!(s.masks.iter().all(|m| m.capacity() <= SOFT_MASK_BYTES));
+    CPU_FLUSH_SCRATCH.with_borrow(|slot| {
+        if let Some(s) = slot.as_ref() {
+            assert!(s.pages.capacity() <= SOFT_FILL_FLOOR);
+            assert!(s.queued.capacity() <= SOFT_FILL_FLOOR);
+            assert!(s.evicted.capacity() <= SOFT_GROUP_FLOOR);
+            assert!(s.masks.len() <= SOFT_MASK_SLOTS);
+            assert!(s.masks.capacity() <= SOFT_MASK_SLOTS);
+            assert!(s.masks.iter().all(|m| m.capacity() <= SOFT_MASK_BYTES));
+        }
     });
 
     // Re-entrant flush of live glyph data while TLS scratch is borrowed still succeeds.
