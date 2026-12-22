@@ -137,6 +137,14 @@ impl Transform {
     }
 }
 
+#[inline]
+fn tile_end(bx: usize, size_bits: u32, width: usize) -> usize {
+    if size_bits >= usize::BITS || bx >= (width >> size_bits) {
+        return width;
+    }
+    (bx + 1) << size_bits
+}
+
 fn inverse_predictor(
     pixels: &mut [[u8; 4]],
     width: usize,
@@ -154,38 +162,171 @@ fn inverse_predictor(
     for x in 1..width {
         pixels[x] = add_pixels(pixels[x], pixels[x - 1]);
     }
-    let sb = size_bits as usize;
+    let last = width - 1;
     for y in 1..height {
         let row = y * width;
+        let (prev_rows, cur_and_rest) = pixels.split_at_mut(row);
+        let top_row = &prev_rows[row - width..row];
+        let cur_row = &mut cur_and_rest[..width];
         // Left column always predicts top pixel.
-        pixels[row] = add_pixels(pixels[row], pixels[row - width]);
-        let mode_row = (y >> sb) * block_w;
-        for x in 1..width {
-            let idx = row + x;
-            let mode = data[mode_row + (x >> sb)][1];
-            let left = pixels[idx - 1];
-            let top = pixels[idx - width];
-            // RFC 9649 Section 3.3.1: for x == width - 1, top-right wraps to (0, y) = pixels[row].
-            let top_right = pixels[idx - width + 1];
-            let top_left = pixels[idx - width - 1];
-            let pred = match mode {
-                0 => OPAQUE_BLACK,
-                1 => left,
-                2 => top,
-                3 => top_right,
-                4 => top_left,
-                5 => average2(average2(left, top_right), top),
-                6 => average2(left, top_left),
-                7 => average2(left, top),
-                8 => average2(top_left, top),
-                9 => average2(top, top_right),
-                10 => average2(average2(left, top_left), average2(top, top_right)),
-                11 => select_predictor(left, top, top_left),
-                12 => clamp_add_subtract_full(left, top, top_left),
-                13 => clamp_add_subtract_half(average2(left, top), top_left),
+        // RFC 9649 Section 3.3.1: for x == width - 1, top-right wraps to (0, y) = cur_row[0].
+        let wrap_tr = add_pixels(cur_row[0], top_row[0]);
+        cur_row[0] = wrap_tr;
+        if width == 1 {
+            continue;
+        }
+        let mode_row = (y >> size_bits) * block_w;
+        let mut x0 = 1usize;
+        while x0 < width {
+            let bx = x0 >> size_bits;
+            let x1 = tile_end(bx, size_bits, width);
+            match data[mode_row + bx][1] {
+                0 => {
+                    for px in &mut cur_row[x0..x1] {
+                        *px = add_pixels(*px, OPAQUE_BLACK);
+                    }
+                }
+                1 => {
+                    let mut left = cur_row[x0 - 1];
+                    for px in &mut cur_row[x0..x1] {
+                        left = add_pixels(*px, left);
+                        *px = left;
+                    }
+                }
+                2 => {
+                    for (px, &top) in cur_row[x0..x1].iter_mut().zip(&top_row[x0..x1]) {
+                        *px = add_pixels(*px, top);
+                    }
+                }
+                3 => {
+                    let body_end = x1.min(last);
+                    for (px, &top_right) in
+                        cur_row[x0..body_end].iter_mut().zip(&top_row[x0 + 1..body_end + 1])
+                    {
+                        *px = add_pixels(*px, top_right);
+                    }
+                    if x1 == width {
+                        cur_row[last] = add_pixels(cur_row[last], wrap_tr);
+                    }
+                }
+                4 => {
+                    for (px, &top_left) in cur_row[x0..x1].iter_mut().zip(&top_row[x0 - 1..x1 - 1])
+                    {
+                        *px = add_pixels(*px, top_left);
+                    }
+                }
+                5 => {
+                    let body_end = x1.min(last);
+                    let mut left = cur_row[x0 - 1];
+                    for ((px, &top), &top_right) in cur_row[x0..body_end]
+                        .iter_mut()
+                        .zip(&top_row[x0..body_end])
+                        .zip(&top_row[x0 + 1..body_end + 1])
+                    {
+                        left = add_pixels(*px, average2(average2(left, top_right), top));
+                        *px = left;
+                    }
+                    if x1 == width {
+                        cur_row[last] = add_pixels(
+                            cur_row[last],
+                            average2(average2(left, wrap_tr), top_row[last]),
+                        );
+                    }
+                }
+                6 => {
+                    let mut left = cur_row[x0 - 1];
+                    for (px, &top_left) in cur_row[x0..x1].iter_mut().zip(&top_row[x0 - 1..x1 - 1])
+                    {
+                        left = add_pixels(*px, average2(left, top_left));
+                        *px = left;
+                    }
+                }
+                7 => {
+                    let mut left = cur_row[x0 - 1];
+                    for (px, &top) in cur_row[x0..x1].iter_mut().zip(&top_row[x0..x1]) {
+                        left = add_pixels(*px, average2(left, top));
+                        *px = left;
+                    }
+                }
+                8 => {
+                    for ((px, &top_left), &top) in cur_row[x0..x1]
+                        .iter_mut()
+                        .zip(&top_row[x0 - 1..x1 - 1])
+                        .zip(&top_row[x0..x1])
+                    {
+                        *px = add_pixels(*px, average2(top_left, top));
+                    }
+                }
+                9 => {
+                    let body_end = x1.min(last);
+                    for ((px, &top), &top_right) in cur_row[x0..body_end]
+                        .iter_mut()
+                        .zip(&top_row[x0..body_end])
+                        .zip(&top_row[x0 + 1..body_end + 1])
+                    {
+                        *px = add_pixels(*px, average2(top, top_right));
+                    }
+                    if x1 == width {
+                        cur_row[last] = add_pixels(cur_row[last], average2(top_row[last], wrap_tr));
+                    }
+                }
+                10 => {
+                    let body_end = x1.min(last);
+                    let mut left = cur_row[x0 - 1];
+                    let mut top_left = top_row[x0 - 1];
+                    for ((px, &top), &top_right) in cur_row[x0..body_end]
+                        .iter_mut()
+                        .zip(&top_row[x0..body_end])
+                        .zip(&top_row[x0 + 1..body_end + 1])
+                    {
+                        left = add_pixels(
+                            *px,
+                            average2(average2(left, top_left), average2(top, top_right)),
+                        );
+                        *px = left;
+                        top_left = top;
+                    }
+                    if x1 == width {
+                        let pred = average2(
+                            average2(left, top_left),
+                            average2(top_row[last], wrap_tr),
+                        );
+                        cur_row[last] = add_pixels(cur_row[last], pred);
+                    }
+                }
+                11 => {
+                    let mut left = cur_row[x0 - 1];
+                    let mut top_left = top_row[x0 - 1];
+                    for (px, &top) in cur_row[x0..x1].iter_mut().zip(&top_row[x0..x1]) {
+                        left = add_pixels(*px, select_predictor(left, top, top_left));
+                        *px = left;
+                        top_left = top;
+                    }
+                }
+                12 => {
+                    let mut left = cur_row[x0 - 1];
+                    let mut top_left = top_row[x0 - 1];
+                    for (px, &top) in cur_row[x0..x1].iter_mut().zip(&top_row[x0..x1]) {
+                        left = add_pixels(*px, clamp_add_subtract_full(left, top, top_left));
+                        *px = left;
+                        top_left = top;
+                    }
+                }
+                13 => {
+                    let mut left = cur_row[x0 - 1];
+                    let mut top_left = top_row[x0 - 1];
+                    for (px, &top) in cur_row[x0..x1].iter_mut().zip(&top_row[x0..x1]) {
+                        left = add_pixels(
+                            *px,
+                            clamp_add_subtract_half(average2(left, top), top_left),
+                        );
+                        *px = left;
+                        top_left = top;
+                    }
+                }
                 _ => return Err(WebpError::InvalidBitstream),
-            };
-            pixels[idx] = add_pixels(pixels[idx], pred);
+            }
+            x0 = x1;
         }
     }
     Ok(())
@@ -199,26 +340,36 @@ fn inverse_cross_color(
     block_w: usize,
     data: &[[u8; 4]],
 ) {
-    let sb = size_bits as usize;
-    for y in 0..height {
-        let row = y * width;
-        let tile_row = (y >> sb) * block_w;
-        for x in 0..width {
-            let cte = data[tile_row + (x >> sb)];
-            // RFC 9649 Section 3.3.2: blue = green_to_red, green = green_to_blue, red = red_to_blue.
+    if width == 0 || height == 0 {
+        return;
+    }
+    for (y, row_slice) in pixels[..width * height].chunks_exact_mut(width).enumerate() {
+        let tile_row = (y >> size_bits) * block_w;
+        let mut x0 = 0usize;
+        while x0 < width {
+            let bx = x0 >> size_bits;
+            let x1 = tile_end(bx, size_bits, width);
+            let cte = data[tile_row + bx];
+            // RFC 9649 Section 3.3.2: blue = green_to_red, green = green_to_blue,
+            // red = red_to_blue (`cte[3]` alpha is unused); zero RGB leaves the tile unchanged.
+            if (cte[0] | cte[1] | cte[2]) == 0 {
+                x0 = x1;
+                continue;
+            }
             let g_to_r = cte[2] as i8;
             let g_to_b = cte[1] as i8;
             let r_to_b = cte[0] as i8;
-
-            let px = &mut pixels[row + x];
-            let gs = px[1] as i8;
-            let r = px[0].wrapping_add(color_transform_delta(g_to_r, gs));
-            // RFC 9649 Section 3.3.2: red-to-blue uses the already-updated red value.
-            let b = px[2]
-                .wrapping_add(color_transform_delta(g_to_b, gs))
-                .wrapping_add(color_transform_delta(r_to_b, r as i8));
-            px[0] = r;
-            px[2] = b;
+            for px in &mut row_slice[x0..x1] {
+                let gs = px[1] as i8;
+                let r = px[0].wrapping_add(color_transform_delta(g_to_r, gs));
+                // RFC 9649 Section 3.3.2: red-to-blue uses the already-updated red value.
+                let b = px[2]
+                    .wrapping_add(color_transform_delta(g_to_b, gs))
+                    .wrapping_add(color_transform_delta(r_to_b, r as i8));
+                px[0] = r;
+                px[2] = b;
+            }
+            x0 = x1;
         }
     }
 }
@@ -263,3 +414,7 @@ fn inverse_color_indexing(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "transform_tests.rs"]
+mod transform_tests;
