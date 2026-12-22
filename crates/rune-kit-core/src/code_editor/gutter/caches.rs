@@ -13,6 +13,9 @@ use crate::budget::Budget;
 /// Maximum cached wrap-width entries retained for unmounted sites per runtime.
 const MAX_WRAP_WIDTHS: usize = 64;
 
+/// Minimum entry count before [`GutterCaches::trim_unused`] sweeps dead entries from side maps.
+const TRIM_MAP_THRESHOLD: usize = 16;
+
 /// Last observed text width paired with the gutter and horizontal-padding chrome active when it
 /// was laid out, allowing same-frame adjustment when digit counts, fold lanes, or `pad_x` change.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +82,56 @@ fn alloc_live_slot(pins: &mut Vec<Weak<()>>, pass: &Rc<()>) -> (u32, u32) {
     (ordinal as u32, live)
 }
 
+/// Per-base-site pass claims for the latest runtime commit, storing ordinal `0` inline so
+/// single-instance sites never allocate a heap `Vec` while preserving `extra` capacity across
+/// commits for multi-editor siblings.
+#[derive(Default)]
+struct ClaimedSite {
+    commit_gen: u64,
+    first: Option<Weak<()>>,
+    extra: Vec<Weak<()>>,
+}
+
+impl ClaimedSite {
+    fn claim(&mut self, commit_gen: u64, pass: &Rc<()>) -> u32 {
+        if self.commit_gen != commit_gen {
+            self.commit_gen = commit_gen;
+            self.first = Some(Rc::downgrade(pass));
+            self.extra.clear();
+            return 0;
+        }
+        if self.first.as_ref().is_none_or(|w| w.strong_count() == 0) {
+            self.first = Some(Rc::downgrade(pass));
+            while self.extra.last().is_some_and(|w| w.strong_count() == 0) {
+                self.extra.pop();
+            }
+            return 0;
+        }
+        alloc_live_slot(&mut self.extra, pass).0 + 1
+    }
+
+    fn prune_dead(&mut self) -> bool {
+        if self.first.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            self.first = None;
+        }
+        while self.extra.last().is_some_and(|w| w.strong_count() == 0) {
+            self.extra.pop();
+        }
+        if self.extra.is_empty() && self.extra.capacity() > 0 {
+            self.extra.shrink_to_fit();
+        }
+        self.first.is_some() || self.extra.iter().any(|w| w.strong_count() > 0)
+    }
+}
+
+fn shrink_sparse_map<V>(map: &mut HashMap<u64, V, BuildHasherDefault<rune_motion::Fx>>) {
+    if map.is_empty() && map.capacity() > 0 {
+        map.shrink_to_fit();
+    } else if map.capacity() > map.len().saturating_mul(2).max(TRIM_MAP_THRESHOLD) {
+        map.shrink_to(TRIM_MAP_THRESHOLD);
+    }
+}
+
 /// Per-call-site occupancy and single-instance fallback so replacing a bound `TextEdit` in place
 /// (`s.code = TextEdit::new(...)`) or switching `A -> B -> resize B -> restore A` preserves the
 /// newest settled wrap width on a single-editor screen without leaking widths across 2+ siblings.
@@ -104,6 +157,30 @@ impl CallSiteSlot {
     fn has_live_pin(&self) -> bool {
         self.last_pin.as_ref().is_some_and(|w| w.strong_count() > 0)
             || self.ordinal_entries.iter().any(|e| e.as_ref().is_some_and(|(_, w)| w.strong_count() > 0))
+    }
+
+    fn prune_dead(&mut self) -> bool {
+        if self.last_pin.as_ref().is_some_and(|w| w.strong_count() == 0) {
+            self.last_pin = None;
+        }
+        for entry in &mut self.ordinal_entries {
+            if entry.as_ref().is_some_and(|(_, w)| w.strong_count() == 0) {
+                *entry = None;
+            }
+        }
+        while matches!(self.ordinal_entries.last(), Some(None)) {
+            self.ordinal_entries.pop();
+        }
+        if self.ordinal_entries.is_empty() && self.ordinal_entries.capacity() > 0 {
+            self.ordinal_entries.shrink_to_fit();
+        }
+        while self.active_pins.last().is_some_and(|w| w.strong_count() == 0) {
+            self.active_pins.pop();
+        }
+        if self.active_pins.is_empty() && self.active_pins.capacity() > 0 {
+            self.active_pins.shrink_to_fit();
+        }
+        self.has_live_pin() || self.active_pins.iter().any(|w| w.strong_count() > 0)
     }
 
     #[inline]
@@ -137,8 +214,7 @@ pub(crate) struct GutterCaches {
     wrap_widths: HashMap<u64, Rc<WrapSiteState>, BuildHasherDefault<rune_motion::Fx>>,
     call_sites: HashMap<u64, CallSiteSlot, BuildHasherDefault<rune_motion::Fx>>,
     next_seq: u64,
-    claim_gen: u64,
-    claimed_ordinals: HashMap<u64, Vec<Weak<()>>, BuildHasherDefault<rune_motion::Fx>>,
+    claimed_ordinals: HashMap<u64, ClaimedSite, BuildHasherDefault<rune_motion::Fx>>,
     pub(super) wrap_rows: Budget<u64, WrapRowsBucket>,
     pub(super) active_drag: Option<ActiveGutterDrag>,
 }
@@ -149,7 +225,6 @@ impl GutterCaches {
             wrap_widths: HashMap::default(),
             call_sites: HashMap::default(),
             next_seq: 0,
-            claim_gen: 0,
             claimed_ordinals: HashMap::default(),
             wrap_rows: Budget::per_runtime_with_gauge(WRAP_ROWS_BUDGET, &crate::syntax::SYNTAX_GAUGE),
             active_drag: None,
@@ -192,29 +267,41 @@ impl GutterCaches {
         }
         self.call_sites.retain(|_, slot| slot.has_live_pin());
         self.call_sites.shrink_to_fit();
-        self.claim_gen = 0;
         self.claimed_ordinals.clear();
         self.claimed_ordinals.shrink_to_fit();
         self.wrap_rows.rest_at(commit_gen);
     }
 
     pub(super) fn trim_unused(&mut self, commit_gen: u64) {
+        if self.wrap_widths.len() > TRIM_MAP_THRESHOLD {
+            self.wrap_widths.retain(|_, state| Rc::strong_count(state) > 1);
+            shrink_sparse_map(&mut self.wrap_widths);
+        }
+        if self.call_sites.len() > TRIM_MAP_THRESHOLD {
+            self.call_sites.retain(|_, slot| slot.prune_dead());
+            shrink_sparse_map(&mut self.call_sites);
+        }
+        if self.claimed_ordinals.len() > TRIM_MAP_THRESHOLD {
+            self.claimed_ordinals.retain(|_, site| site.prune_dead());
+            shrink_sparse_map(&mut self.claimed_ordinals);
+        }
         self.wrap_rows.trim_unused_at(commit_gen);
     }
 
     /// Assigns a per-instance site key within the current runtime commit so sibling editors/views
     /// sharing a helper call site never collide.
     pub(crate) fn claim_site_key(&mut self, _call_site: u64, base_site: u64, pass: &Rc<()>) -> u64 {
-        let commit_gen = rune::runtime_commit_generation();
+        self.claim_site_key_at(base_site, pass, rune::runtime_commit_generation())
+    }
+
+    pub(super) fn claim_site_key_at(&mut self, base_site: u64, pass: &Rc<()>, commit_gen: u64) -> u64 {
         if commit_gen == 0 {
             return base_site;
         }
-        if commit_gen != self.claim_gen {
-            self.claim_gen = commit_gen;
-            self.claimed_ordinals.clear();
+        if self.claimed_ordinals.len() >= MAX_WRAP_WIDTHS && !self.claimed_ordinals.contains_key(&base_site) {
+            self.claimed_ordinals.retain(|_, site| site.prune_dead());
         }
-        let pins = self.claimed_ordinals.entry(base_site).or_default();
-        let (ordinal, _) = alloc_live_slot(pins, pass);
+        let ordinal = self.claimed_ordinals.entry(base_site).or_default().claim(commit_gen, pass);
         if ordinal == 0 {
             base_site
         } else {
@@ -558,6 +645,21 @@ impl GutterCaches {
     #[cfg(test)]
     pub(super) fn wrap_widths_len(&self) -> usize {
         self.wrap_widths.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn call_sites_len(&self) -> usize {
+        self.call_sites.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn claimed_ordinals_len(&self) -> usize {
+        self.claimed_ordinals.len()
+    }
+
+    #[cfg(test)]
+    pub(super) fn claimed_extra_info(&self, base_site: u64) -> Option<(usize, usize)> {
+        self.claimed_ordinals.get(&base_site).map(|s| (s.extra.as_ptr().addr(), s.extra.capacity()))
     }
 
     #[cfg(test)]
