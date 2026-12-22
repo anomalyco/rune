@@ -535,7 +535,9 @@ pub(crate) fn flush_graphics(encoder: &mut VulkanCommandEncoder) -> Result<(), V
                         encoder.active, vk::PipelineBindPoint::GRAPHICS, layout.raw(), slot, &[group.raw()], offsets,
                     );
                 }
-                dedup.retain_bind_group(&mut encoder.uses.bind_groups, group);
+                if dedup.retain_bind_group(&mut encoder.uses.bind_groups, group) {
+                    encoder.note_bind_group_buffers(group, false);
+                }
                 encoder.record_cmd(1);
             });
             binds.dedup = dedup;
@@ -583,7 +585,9 @@ pub(crate) fn flush_compute(encoder: &mut VulkanCommandEncoder) -> Result<(), Vu
                     encoder.active, vk::PipelineBindPoint::COMPUTE, layout.raw(), slot, &[group.raw()], offsets,
                 );
             }
-            dedup.retain_bind_group(&mut encoder.uses.bind_groups, group);
+            if dedup.retain_bind_group(&mut encoder.uses.bind_groups, group) {
+                encoder.note_bind_group_buffers(group, true);
+            }
             encoder.record_cmd(1);
         });
         binds.dedup = dedup;

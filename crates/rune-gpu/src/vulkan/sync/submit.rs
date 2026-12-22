@@ -397,7 +397,7 @@ pub(super) fn submit_shared(
     match submit_res {
         Ok(()) => {
             // Commit per-subresource global layouts and stamp `last_used_serial` ONLY on success!
-            if let Some(ref icb) = init_cb {
+            if let Some(ref mut icb) = init_cb {
                 icb.uses.mark_all_used(serial);
             }
             if let Some(ref mut pcb) = pending_cb {

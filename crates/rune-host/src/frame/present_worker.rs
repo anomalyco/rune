@@ -102,14 +102,15 @@ impl PresentWorker {
     }
 }
 
-/// Environment variable (`RUNE_SYNC_PRESENT=1|true|on|yes`) forcing synchronous UI-thread DX12
-/// `Present1` on Windows instead of dispatching to the per-window [`PresentWorker`].
-#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+/// Environment variable (`RUNE_SYNC_PRESENT=1|true|on|yes`) forcing synchronous UI-thread
+/// submit/present on Windows (DX12 `Present1`) and Android (Vulkan) instead of dispatching to
+/// the per-window or per-surface [`PresentWorker`].
+#[cfg(any(target_os = "windows", target_os = "android", test, feature = "test-hooks"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "android")), allow(dead_code))]
 #[doc(hidden)] pub const SYNC_PRESENT_ENV: &str = "RUNE_SYNC_PRESENT";
 
-#[cfg(any(target_os = "windows", test, feature = "test-hooks"))]
-#[cfg_attr(not(any(target_os = "windows", test)), allow(dead_code))]
+#[cfg(any(target_os = "windows", target_os = "android", test, feature = "test-hooks"))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "android", test)), allow(dead_code))]
 fn parse_sync_present(raw: Option<&str>) -> bool {
     raw.is_some_and(|v| {
         let t = v.trim();
@@ -120,12 +121,21 @@ fn parse_sync_present(raw: Option<&str>) -> bool {
     })
 }
 
+/// Returns `true` when `RUNE_SYNC_PRESENT` forces synchronous UI-thread presentation on Windows
+/// or Android (cached once per process, matching [`win32_sync_present_forced`]).
+#[cfg(any(target_os = "windows", target_os = "android", test))]
+#[cfg_attr(not(any(target_os = "windows", target_os = "android")), allow(dead_code))]
+#[inline]
+#[doc(hidden)] pub fn sync_present_forced() -> bool {
+    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FORCED.get_or_init(|| parse_sync_present(rune_core::env::var(SYNC_PRESENT_ENV).as_deref()))
+}
+
 /// Returns `true` when `RUNE_SYNC_PRESENT` disables off-thread Windows DX12 presentation.
 #[cfg(target_os = "windows")]
 #[inline]
 #[doc(hidden)] pub fn win32_sync_present_forced() -> bool {
-    static FORCED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *FORCED.get_or_init(|| parse_sync_present(rune_core::env::var(SYNC_PRESENT_ENV).as_deref()))
+    sync_present_forced()
 }
 
 /// Explicit gate deciding whether a Windows DX12 frame may run `queue.present(frame)` off the UI

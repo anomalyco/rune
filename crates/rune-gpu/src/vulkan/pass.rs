@@ -8,6 +8,7 @@ use crate::types::{Color, IndexFormat};
 
 use super::VulkanCommandEncoder;
 use crate::vulkan::buffer::VulkanBuffer;
+use crate::vulkan::buffer_hazard::ACCESS_VERTEX_INPUT;
 use crate::vulkan::descriptors::{VulkanBindGroup, VulkanTextureView};
 use crate::vulkan::device::VulkanTexture;
 use crate::vulkan::pass_state;
@@ -70,10 +71,12 @@ impl<const N: usize> PtrRing<N> {
     }
 
     #[inline]
-    pub(crate) fn push_dedup<T: Clone>(&mut self, vec: &mut Vec<T>, key: usize, value: &T) {
+    pub(crate) fn push_dedup<T: Clone>(&mut self, vec: &mut Vec<T>, key: usize, value: &T) -> bool {
         if self.insert(key) {
             vec.push(value.clone());
+            return true;
         }
+        false
     }
 }
 
@@ -122,8 +125,8 @@ impl PassDedup {
     }
 
     #[inline]
-    pub(crate) fn retain_buffer(&mut self, vec: &mut Vec<VulkanBuffer>, buffer: &VulkanBuffer) {
-        self.buffers.push_dedup(vec, Arc::as_ptr(&buffer.inner).addr(), buffer);
+    pub(crate) fn retain_buffer(&mut self, vec: &mut Vec<VulkanBuffer>, buffer: &VulkanBuffer) -> bool {
+        self.buffers.push_dedup(vec, Arc::as_ptr(&buffer.inner).addr(), buffer)
     }
 
     #[inline]
@@ -131,8 +134,8 @@ impl PassDedup {
         &mut self,
         vec: &mut Vec<VulkanBindGroup>,
         group: &VulkanBindGroup,
-    ) {
-        self.bind_groups.push_dedup(vec, Arc::as_ptr(&group.inner).addr(), group);
+    ) -> bool {
+        self.bind_groups.push_dedup(vec, Arc::as_ptr(&group.inner).addr(), group)
     }
 }
 
@@ -266,7 +269,9 @@ impl VulkanRenderPass<'_> {
         // SAFETY: `buffer` is on the same device and retained, `slot` is in range, and `offset < buffer.size()`.
         unsafe { self.encoder.shared.raw.cmd_bind_vertex_buffers(self.encoder.active, slot, &[buffer.raw()], &[offset]) };
         self.encoder.pass_binds.set_vertex_buffer(slot);
-        self.encoder.pass_binds.dedup.retain_buffer(&mut self.encoder.uses.buffers, buffer);
+        if self.encoder.pass_binds.dedup.retain_buffer(&mut self.encoder.uses.buffers, buffer) {
+            self.encoder.note_buffer_access(buffer, ACCESS_VERTEX_INPUT, false);
+        }
         self.encoder.record_cmd(1);
         Ok(())
     }
@@ -282,7 +287,9 @@ impl VulkanRenderPass<'_> {
             );
         }
         self.encoder.pass_binds.set_index_buffer();
-        self.encoder.pass_binds.dedup.retain_buffer(&mut self.encoder.uses.buffers, buffer);
+        if self.encoder.pass_binds.dedup.retain_buffer(&mut self.encoder.uses.buffers, buffer) {
+            self.encoder.note_buffer_access(buffer, ACCESS_VERTEX_INPUT, false);
+        }
         self.encoder.record_cmd(1);
         Ok(())
     }
