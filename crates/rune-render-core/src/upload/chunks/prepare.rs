@@ -566,6 +566,8 @@ impl Renderer {
             [self.fade_stops[0].to_bits(), self.fade_stops[1].to_bits()],
         );
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
+        #[cfg(target_os = "windows")]
+        { self.pinned_building.warp.flattened_current_frame = false; }
         self.set_spatial_nodes(spatial_nodes);
         self.flush_spatial_if_needed(&staging);
         #[cfg(target_os = "windows")]
@@ -625,6 +627,8 @@ impl Renderer {
         viewport: (u32, u32),
     ) {
         self.uploads.deactivate_chunks();
+        #[cfg(target_os = "windows")]
+        { self.pinned_building.warp.flattened_current_frame = false; }
         self.set_spatial_nodes(spatial_nodes);
         let mut all = std::mem::take(&mut self.uploads.lists);
         all.clear();
