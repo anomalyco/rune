@@ -5,8 +5,10 @@ use crate::{BoundingBox, BrokenParagraph, LineView, ParagraphLayout, Piece, Posi
 use rune_core::HashMap as FxHashMap;
 use rune_core::color::Color;
 
+mod scratch;
+
 use super::{
-    Deco, Decoration, IntervalIndex, PaintedDeco, Visit, count_visit, custom_fragment_byte_range,
+    Deco, Decoration, PaintedDeco, Visit, count_visit, custom_fragment_byte_range,
     line_fragment_byte_range, snap_custom_range, snap_range_to_clusters,
 };
 use crate::{Flow, TextFlow, TextHighlight, TextSystem, is_hidden_size};
@@ -62,91 +64,86 @@ impl TextSystem {
             }
             _ => (LineWindow::All, ParaWindow::All { clamp_lines: false }),
         };
-        let mut scratch = HighlightScratch {
-            lines: (highlights.len() > 1).then(HighlightLineCache::default),
-            boxes: (highlights.len() > 1).then(super::super::cursor::RangeBoxCache::default),
-            rects: Vec::new(),
-            intervals: Vec::new(),
-            para_lines: None,
-        };
-        for h in highlights {
-            let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
-            if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) { continue; }
-            let (pad, radius, vpad) = (h.pad * scale, h.radius * scale, h.vpad * scale);
-            let ring = h.ring.map(|(c, rw)| (c, rw * scale));
-            let byte = (b as u32).saturating_sub(1);
-            match flow {
-                TextFlow::Custom(c) => {
-                    let (a, b) = snap_custom_range(c, a, b);
-                    let from = out.len();
-                    crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out);
-                    for d in &mut out[from..] {
-                        let bx0 = d.rect[0] - origin[0] + pad;
-                        let bx1 = bx0 + (d.rect[2] - 2.0 * pad).max(0.0);
-                        let r = custom_fragment_byte_range(c, d.line_index as usize, a, b, bx0, bx1);
-                        d.start_byte = r.start as u32;
-                        d.end_byte = r.end as u32;
+        scratch::with_highlight_scratch(highlights.len() > 1, |scratch| {
+            for h in highlights {
+                let (a, b) = ((h.start as usize).min(len), (h.end as usize).min(len));
+                if a >= b || (h.bg.a <= 0.0 && h.ring.is_none()) { continue; }
+                let (pad, radius, vpad) = (h.pad * scale, h.radius * scale, h.vpad * scale);
+                let ring = h.ring.map(|(c, rw)| (c, rw * scale));
+                let byte = (b as u32).saturating_sub(1);
+                match flow {
+                    TextFlow::Custom(c) => {
+                        let (a, b) = snap_custom_range(c, a, b);
+                        let from = out.len();
+                        crate::measurer::push_highlight_boxes(c, a..b, rows.clone(), origin, pad, vpad, radius, h.bg, ring, byte, out);
+                        for d in &mut out[from..] {
+                            let bx0 = d.rect[0] - origin[0] + pad;
+                            let bx1 = bx0 + (d.rect[2] - 2.0 * pad).max(0.0);
+                            let r = custom_fragment_byte_range(c, d.line_index as usize, a, b, bx0, bx1);
+                            d.start_byte = r.start as u32;
+                            d.end_byte = r.end as u32;
+                        }
                     }
-                }
-                TextFlow::Single(l) => {
-                    let hs = HighlightStyle { range: (a, b), origin, pad, vpad, radius, bg: h.bg, ring, byte };
-                    let tight = row_band.and_then(|(_, _, max_vp)| {
-                        if !h.vpad.is_finite() || !vpad.is_finite() { return None; }
-                        let vp = vpad.max(0.0);
-                        if vp < max_vp { Some((rows.start - vp, rows.end + vp)) } else { None }
-                    });
-                    emit_single_highlight(l, single_window, tight, &hs, &mut scratch, out);
-                }
-                TextFlow::Columns(cl) => {
-                    let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
-                    fill_range_boxes(&cl.layout, 0, (a, b), &mut scratch);
-                    if scratch.rects.is_empty() || 0.0 > rows.end { continue; }
-                    debug_assert!(scratch.rects.is_sorted_by_key(|&(_, li)| li));
-                    let (mut cursor, mut prev_start) = (0usize, 0usize);
-                    for (ci, col) in cl.columns.iter().enumerate() {
-                        if col.height < rows.start || col.lines.start >= col.lines.end { continue; }
-                        if col.lines.start < prev_start {
-                            cursor = scratch.rects.partition_point(|&(_, li)| li < col.lines.start);
-                        } else {
-                            while cursor < scratch.rects.len() && scratch.rects[cursor].1 < col.lines.start {
-                                cursor += 1;
-                            }
-                        }
-                        prev_start = col.lines.start;
-                        let mut end = cursor;
-                        while end < scratch.rects.len() && scratch.rects[end].1 < col.lines.end {
-                            end += 1;
-                        }
-                        if cursor == end { continue; }
-                        push_highlight_boxes(
-                            &cl.layout, ci, 0, scratch.lines.as_mut(), &scratch.rects[cursor..end], a..b,
-                            [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
-                        );
+                    TextFlow::Single(l) => {
+                        let hs = HighlightStyle { range: (a, b), origin, pad, vpad, radius, bg: h.bg, ring, byte };
+                        let tight = row_band.and_then(|(_, _, max_vp)| {
+                            if !h.vpad.is_finite() || !vpad.is_finite() { return None; }
+                            let vp = vpad.max(0.0);
+                            if vp < max_vp { Some((rows.start - vp, rows.end + vp)) } else { None }
+                        });
+                        emit_single_highlight(l, single_window, tight, &hs, scratch, out);
                     }
-                }
-                TextFlow::Paragraphs(pl) => {
-                    let hs = HighlightStyle { range: (a, b), origin, pad, vpad, radius, bg: h.bg, ring, byte };
-                    let h_rows = highlight_row_band(&rows, h.vpad, vpad);
-                    match para_window {
-                        ParaWindow::Empty => {}
-                        ParaWindow::All { clamp_lines } => {
-                            for p in pl.paragraph_window(a, b) {
-                                emit_paragraph_highlight(pl, &p, &hs, h_rows, clamp_lines, &mut scratch, out);
+                    TextFlow::Columns(cl) => {
+                        let (a, b) = snap_range_to_clusters(&cl.layout, a, b);
+                        fill_range_boxes(&cl.layout, 0, (a, b), scratch);
+                        if scratch.rects.is_empty() || 0.0 > rows.end { continue; }
+                        debug_assert!(scratch.rects.is_sorted_by_key(|&(_, li)| li));
+                        let (mut cursor, mut prev_start) = (0usize, 0usize);
+                        for (ci, col) in cl.columns.iter().enumerate() {
+                            if col.height < rows.start || col.lines.start >= col.lines.end { continue; }
+                            if col.lines.start < prev_start {
+                                cursor = scratch.rects.partition_point(|&(_, li)| li < col.lines.start);
+                            } else {
+                                while cursor < scratch.rects.len() && scratch.rects[cursor].1 < col.lines.start {
+                                    cursor += 1;
+                                }
                             }
+                            prev_start = col.lines.start;
+                            let mut end = cursor;
+                            while end < scratch.rects.len() && scratch.rects[end].1 < col.lines.end {
+                                end += 1;
+                            }
+                            if cursor == end { continue; }
+                            push_highlight_boxes(
+                                &cl.layout, ci, 0, scratch.lines.as_mut(), &scratch.rects[cursor..end], a..b,
+                                [origin[0] + col.x, origin[1] + col.y_offset], pad, vpad, radius, h.bg, ring, byte, None, out,
+                            );
                         }
-                        ParaWindow::Slice { paras: (vis_lo, vis_hi), byte_lo, byte_hi } => {
-                            if b <= byte_lo || a > byte_hi { continue; }
-                            let start_pi = if a <= byte_lo { vis_lo } else { para_slice_start(pl, vis_lo, vis_hi, a) };
-                            for pi in start_pi..vis_hi {
-                                if pl.paragraph_start_byte(pi).is_some_and(|s| s >= b) { break; }
-                                let p = pl.piece_of(pi);
-                                emit_paragraph_highlight(pl, &p, &hs, h_rows, true, &mut scratch, out);
+                    }
+                    TextFlow::Paragraphs(pl) => {
+                        let hs = HighlightStyle { range: (a, b), origin, pad, vpad, radius, bg: h.bg, ring, byte };
+                        let h_rows = highlight_row_band(&rows, h.vpad, vpad);
+                        match para_window {
+                            ParaWindow::Empty => {}
+                            ParaWindow::All { clamp_lines } => {
+                                for p in pl.paragraph_window(a, b) {
+                                    emit_paragraph_highlight(pl, &p, &hs, h_rows, clamp_lines, scratch, out);
+                                }
+                            }
+                            ParaWindow::Slice { paras: (vis_lo, vis_hi), byte_lo, byte_hi } => {
+                                if b <= byte_lo || a > byte_hi { continue; }
+                                let start_pi = if a <= byte_lo { vis_lo } else { para_slice_start(pl, vis_lo, vis_hi, a) };
+                                for pi in start_pi..vis_hi {
+                                    if pl.paragraph_start_byte(pi).is_some_and(|s| s >= b) { break; }
+                                    let p = pl.piece_of(pi);
+                                    emit_paragraph_highlight(pl, &p, &hs, h_rows, true, scratch, out);
+                                }
                             }
                         }
                     }
                 }
             }
-        }
+        });
     }
 }
 
@@ -716,13 +713,13 @@ fn scan_highlight_line(layout: &BrokenParagraph, l: &LineView<'_>, range: std::o
 }
 
 struct HighlightRun { start: usize, end: usize, x0: f32, x1: f32, y0: f32, y1: f32 }
-struct HighlightLine { index: IntervalIndex<HighlightRun, usize>, has_shift: bool }
+struct HighlightLine { runs: Vec<(HighlightRun, usize)>, cursor: usize, has_shift: bool }
 
 impl HighlightLine {
-    fn new(layout: &BrokenParagraph, l: &LineView<'_>) -> Self {
+    fn new(layout: &BrokenParagraph, l: &LineView<'_>, mut runs: Vec<(HighlightRun, usize)>) -> Self {
+        runs.clear();
         let line_base = l.metrics().baseline;
         let mut has_shift = false;
-        let mut runs = Vec::new();
         let (mut sorted, mut prev_start) = (true, 0usize);
         for item in l.items() {
             let PositionedItem::GlyphRun(gr) = item else { continue };
@@ -745,17 +742,15 @@ impl HighlightLine {
                 runs.push((HighlightRun { start, end, x0: ib.x, x1: ib.x + ib.width, y0: ib.y, y1: ib.y + ib.height }, end));
             }
         });
-        Self {
-            index: IntervalIndex::new(runs, sorted, |a, b| a.start.cmp(&b.start), 0, std::cmp::max),
-            has_shift,
-        }
+        scratch::finish_runs(&mut runs, sorted);
+        Self { runs, cursor: 0, has_shift }
     }
 
     fn metrics(&mut self, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
         let (mut y0, mut y1) = (f32::INFINITY, f32::NEG_INFINITY);
         if range.is_empty() {
             let pos = range.end;
-            for (r, _) in self.index.partition_from(Visit::HighlightRun, |max_end| max_end < pos) {
+            for (r, _) in scratch::partition_runs_from(&self.runs, |max_end| max_end < pos) {
                 if r.start > pos { break; }
                 count_visit(Visit::HighlightRun);
                 if r.end == pos { y0 = y0.min(r.y0); y1 = y1.max(r.y1); }
@@ -763,7 +758,7 @@ impl HighlightLine {
             return ((y0 <= y1).then_some((y0, y1)), self.has_shift);
         }
         let (mut xy0, mut xy1) = (f32::INFINITY, f32::NEG_INFINITY);
-        for (r, _) in self.index.seek(Visit::HighlightRun, |max_end| max_end <= range.start) {
+        for (r, _) in scratch::seek_runs(&self.runs, &mut self.cursor, |max_end| max_end <= range.start) {
             if r.start >= range.end { break; }
             count_visit(Visit::HighlightRun);
             if r.end > range.start {
@@ -783,11 +778,13 @@ impl HighlightLine {
 #[derive(Default)]
 struct HighlightLineCache {
     lines: FxHashMap<(usize, usize), HighlightLine>,
+    free_runs: Vec<Vec<(HighlightRun, usize)>>,
 }
 
 impl HighlightLineCache {
     fn metrics(&mut self, layout: &BrokenParagraph, l: &LineView<'_>, para_idx: usize, line_idx: usize, range: std::ops::Range<usize>, bx: (f32, f32)) -> (Option<(f32, f32)>, bool) {
-        self.lines.entry((para_idx, line_idx)).or_insert_with(|| HighlightLine::new(layout, l)).metrics(range, bx)
+        let free = &mut self.free_runs;
+        self.lines.entry((para_idx, line_idx)).or_insert_with(|| HighlightLine::new(layout, l, free.pop().unwrap_or_default())).metrics(range, bx)
     }
 }
 

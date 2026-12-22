@@ -415,6 +415,33 @@ pub(crate) struct RangeBoxCache {
 }
 
 impl RangeBoxCache {
+    /// Clears all cached lines, pill lookups, and interval scratch, shrinking or dropping
+    /// backing allocations that exceed `max_entries`.
+    pub(crate) fn clear_and_cap(&mut self, max_entries: usize) {
+        let usable = crate::hash_usable_cap(max_entries);
+        self.lines.clear();
+        if self.lines.capacity() > usable {
+            self.lines.shrink_to(max_entries);
+        }
+        self.pill_lookups.clear();
+        if self.pill_lookups.capacity() > usable {
+            self.pill_lookups.shrink_to(max_entries);
+        }
+        self.intervals.clear();
+        if self.intervals.spilled() && self.intervals.capacity() > max_entries {
+            self.intervals = SmallVec::new();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stats(&self) -> ([usize; 3], [usize; 3], bool) {
+        (
+            [self.lines.len(), self.pill_lookups.len(), self.intervals.len()],
+            [self.lines.capacity(), self.pill_lookups.capacity(), self.intervals.capacity()],
+            self.intervals.spilled(),
+        )
+    }
+
     pub(crate) fn range_boxes(
         &mut self,
         layout: &BrokenParagraph,
