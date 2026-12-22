@@ -1,6 +1,8 @@
 //! Per-job unresolved tracking and inbox storage for off-thread system fallback loading.
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 use std::sync::Mutex;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc;
@@ -34,6 +36,7 @@ pub enum UnresolvedFlag {
     Promotable(Arc<AtomicBool>),
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 impl UnresolvedFlag {
     fn is_unresolved(&self) -> bool {
         match self {
@@ -47,11 +50,13 @@ impl UnresolvedFlag {
 
 /// Lock-free-checked delivery queue pairing each completed [`FallbackResult`] with its
 /// [`UnresolvedFlag`].
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 pub struct Inbox {
     ready: AtomicBool,
     results: Mutex<Vec<(FallbackResult, UnresolvedFlag)>>,
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks")))))]
 impl Inbox {
     pub(super) fn new() -> Self {
         Self { ready: AtomicBool::new(false), results: Mutex::new(Vec::new()) }
@@ -81,6 +86,36 @@ impl Inbox {
 
     pub(super) fn is_ready(&self) -> bool {
         self.ready.load(Ordering::Acquire)
+    }
+}
+
+/// Zero-sized no-op delivery queue on browser `wasm32-unknown-unknown` builds without `test` or
+/// `test-hooks`, where off-thread system fallback workers are never spawned.
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+#[derive(Debug, Default)]
+pub struct Inbox {
+    _private: (),
+}
+
+#[cfg(all(target_arch = "wasm32", target_os = "unknown", not(any(test, feature = "test-hooks"))))]
+impl Inbox {
+    #[inline]
+    pub(super) fn new() -> Self {
+        Self { _private: () }
+    }
+
+    #[allow(dead_code)]
+    #[inline]
+    pub(super) fn push(&self, _result: FallbackResult, _unresolved: UnresolvedFlag) {}
+
+    #[inline]
+    pub(super) fn drain(&self) -> (Vec<FallbackResult>, usize) {
+        (Vec::new(), 0)
+    }
+
+    #[inline]
+    pub(super) fn is_ready(&self) -> bool {
+        false
     }
 }
 
