@@ -5,6 +5,7 @@
 use core::ffi::{c_int, c_void};
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
+use core::sync::atomic::{AtomicU32, Ordering};
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::Mutex;
@@ -43,34 +44,103 @@ pub struct ExtensionSet {
     pub dri3: Option<ExtensionInformation>,
 }
 
-#[derive(Default)]
+const KNOWN_EXT_COUNT: usize = 9;
+const EXT_UNQUERIED: u32 = 0;
+const EXT_ABSENT: u32 = 1;
+const EXT_PRESENT_TAG: u32 = 2;
+
+#[inline]
+const fn ext_slot_index(name: &str) -> Option<usize> {
+    match name.as_bytes() {
+        b"RANDR" => Some(0),
+        b"XInputExtension" => Some(1),
+        b"XFIXES" => Some(2),
+        b"SYNC" => Some(3),
+        b"SHAPE" => Some(4),
+        b"MIT-SHM" => Some(5),
+        b"RENDER" => Some(6),
+        b"XKEYBOARD" => Some(7),
+        b"DRI3" => Some(8),
+        _ => None,
+    }
+}
+
+#[inline]
+const fn pack_ext(info: Option<ExtensionInformation>) -> u32 {
+    match info {
+        None => EXT_ABSENT,
+        Some(i) => {
+            EXT_PRESENT_TAG
+                | ((i.major_opcode as u32) << 8)
+                | ((i.first_event as u32) << 16)
+                | ((i.first_error as u32) << 24)
+        }
+    }
+}
+
+#[inline]
+const fn unpack_ext(raw: u32) -> Option<Option<ExtensionInformation>> {
+    match raw {
+        EXT_UNQUERIED => None,
+        EXT_ABSENT => Some(None),
+        v => Some(Some(ExtensionInformation {
+            major_opcode: (v >> 8) as u8,
+            first_event: (v >> 16) as u8,
+            first_error: (v >> 24) as u8,
+        })),
+    }
+}
+
 struct ExtensionCache {
-    entries: Vec<(&'static str, Option<ExtensionInformation>)>,
-    snapshot: ExtensionSet,
+    known: [AtomicU32; KNOWN_EXT_COUNT],
+    other: Mutex<Vec<(&'static str, Option<ExtensionInformation>)>>,
+}
+
+impl Default for ExtensionCache {
+    fn default() -> Self {
+        Self {
+            known: [const { AtomicU32::new(EXT_UNQUERIED) }; KNOWN_EXT_COUNT],
+            other: Mutex::new(Vec::new()),
+        }
+    }
 }
 
 impl ExtensionCache {
+    #[inline]
     fn get(&self, name: &str) -> Option<Option<ExtensionInformation>> {
-        self.entries.iter().find(|&&(n, _)| n == name).map(|&(_, v)| v)
+        if let Some(idx) = ext_slot_index(name) {
+            return unpack_ext(self.known[idx].load(Ordering::Acquire));
+        }
+        let other = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        other.iter().find(|&&(n, _)| n == name).map(|&(_, v)| v)
     }
 
-    fn insert(&mut self, name: &'static str, info: Option<ExtensionInformation>) {
-        if let Some((_, slot)) = self.entries.iter_mut().find(|(n, _)| *n == name) {
+    fn insert(&self, name: &'static str, info: Option<ExtensionInformation>) {
+        if let Some(idx) = ext_slot_index(name) {
+            self.known[idx].store(pack_ext(info), Ordering::Release);
+            return;
+        }
+        let mut other = self.other.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, slot)) = other.iter_mut().find(|(n, _)| *n == name) {
             *slot = info;
         } else {
-            self.entries.push((name, info));
+            other.push((name, info));
         }
-        match name {
-            "RANDR" => self.snapshot.randr = info,
-            "XInputExtension" => self.snapshot.xinput = info,
-            "XFIXES" => self.snapshot.xfixes = info,
-            "SYNC" => self.snapshot.sync = info,
-            "SHAPE" => self.snapshot.shape = info,
-            "MIT-SHM" => self.snapshot.shm = info,
-            "RENDER" => self.snapshot.render = info,
-            "XKEYBOARD" => self.snapshot.xkb = info,
-            "DRI3" => self.snapshot.dri3 = info,
-            _ => {}
+    }
+
+    #[inline]
+    fn snapshot(&self) -> ExtensionSet {
+        let slot = |idx: usize| unpack_ext(self.known[idx].load(Ordering::Acquire)).flatten();
+        ExtensionSet {
+            randr: slot(0),
+            xinput: slot(1),
+            xfixes: slot(2),
+            sync: slot(3),
+            shape: slot(4),
+            shm: slot(5),
+            render: slot(6),
+            xkb: slot(7),
+            dri3: slot(8),
         }
     }
 }
@@ -86,11 +156,11 @@ pub struct XcbConn {
     owning: bool,
     setup: Setup,
     max_req_bytes: usize,
-    exts: Mutex<ExtensionCache>,
+    exts: ExtensionCache,
 }
 
 // SAFETY: `libxcb` internally synchronizes `xcb_connection_t` with pthread mutexes, and
-// `self.exts` is guarded by a `Mutex`.
+// `self.exts` synchronizes known slots via atomics and overflow entries via a `Mutex`.
 unsafe impl Send for XcbConn {}
 // SAFETY: See above.
 unsafe impl Sync for XcbConn {}
@@ -186,7 +256,7 @@ impl XcbConn {
             owning,
             setup,
             max_req_bytes,
-            exts: Mutex::new(ExtensionCache::default()),
+            exts: ExtensionCache::default(),
         })
     }
 
@@ -243,18 +313,15 @@ impl XcbConn {
         &self,
         name: &'static str,
     ) -> Result<Option<ExtensionInformation>, ConnectionError> {
-        {
-            let cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(hit) = cache.get(name) {
-                return Ok(hit);
-            }
+        if let Some(hit) = self.exts.get(name) {
+            return Ok(hit);
         }
         let reply = self
             .query_extension(name.as_bytes())?
             .reply()
             .map_err(reply_err_to_connection)?;
         let info = extension_info_from_reply(reply);
-        self.exts.lock().unwrap_or_else(|e| e.into_inner()).insert(name, info);
+        self.exts.insert(name, info);
         Ok(info)
     }
 
@@ -271,12 +338,9 @@ impl XcbConn {
             return Ok(());
         }
         let mut pending = Vec::new();
-        {
-            let cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            for &name in names {
-                if cache.get(name).is_none() && !pending.contains(&name) {
-                    pending.push(name);
-                }
+        for &name in names {
+            if !pending.contains(&name) && self.exts.get(name).is_none() {
+                pending.push(name);
             }
         }
         if pending.is_empty() {
@@ -304,11 +368,8 @@ impl XcbConn {
                 }
             }
         }
-        if !resolved.is_empty() {
-            let mut cache = self.exts.lock().unwrap_or_else(|e| e.into_inner());
-            for (name, info) in resolved {
-                cache.insert(name, info);
-            }
+        for (name, info) in resolved {
+            self.exts.insert(name, info);
         }
         if let Some(err) = first_err {
             return Err(err);
@@ -367,7 +428,7 @@ impl XcbConn {
     }
 
     pub(crate) fn extension_snapshot(&self) -> ExtensionSet {
-        self.exts.lock().unwrap_or_else(|e| e.into_inner()).snapshot
+        self.exts.snapshot()
     }
 
     /// Non-blockingly polls the next X11 event already queued in `libxcb` or readable on the socket.
@@ -724,3 +785,7 @@ fn extension_info_from_reply(reply: QueryExtensionReply) -> Option<ExtensionInfo
 /// Marker helper for unused type parameters in internal wire adapters.
 #[allow(dead_code)]
 pub(crate) type _UnusedPhantom<T> = PhantomData<T>;
+
+#[cfg(test)]
+#[path = "conn_fast_tests.rs"]
+mod conn_fast_tests;

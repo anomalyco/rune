@@ -54,6 +54,7 @@ pub(super) fn pop_next_xcb_event(pending: &mut VecDeque<XrbEvent>) -> Option<Xrb
 }
 
 const SCRATCH_CAP_LIMIT: usize = 64;
+const MAP_SCRATCH_SHRINK_TARGET: usize = 16;
 
 /// Clears `buf`, caps retained capacity at `SCRATCH_CAP_LIMIT`, and restores it into `slot` when
 /// `slot` is empty and smaller so re-entrant dispatch can never overwrite a live or larger buffer.
@@ -68,15 +69,42 @@ pub(super) fn restore_scratch<U>(slot: &mut Vec<U>, mut buf: Vec<U>) {
     }
 }
 
+/// Clears `map`, shrinks retained capacity when above `SCRATCH_CAP_LIMIT` (targeting
+/// `MAP_SCRATCH_SHRINK_TARGET` so the power-of-two table settles below the limit), and restores it
+/// into `slot` when `slot` is empty and smaller.
+#[inline]
+fn restore_map_scratch(
+    slot: &mut FxHashMap<u32, Weak<X11WindowInner>>,
+    mut map: FxHashMap<u32, Weak<X11WindowInner>>,
+) {
+    map.clear();
+    if map.capacity() > SCRATCH_CAP_LIMIT {
+        map.shrink_to(MAP_SCRATCH_SHRINK_TARGET);
+    }
+    if slot.is_empty() && map.capacity() > slot.capacity() {
+        *slot = map;
+    }
+}
+
+#[inline]
+fn fill_windows_snapshot(
+    windows: &RefCell<FxHashMap<u32, Weak<X11WindowInner>>>,
+    out: &mut FxHashMap<u32, Weak<X11WindowInner>>,
+) {
+    out.clear();
+    let map = windows.borrow();
+    out.extend(map.iter().map(|(&id, weak)| (id, Weak::clone(weak))));
+}
+
 /// Returns whether the X11 loop must snapshot `windows` and call `drain_ime_with` after
-/// `process_ime_requests()` has already run.
+/// `process_ime_requests()` has already run (either XIM is dirty or an IME queue is non-empty).
 #[inline]
 pub(super) const fn should_drain_ime(
-    has_xim: bool,
+    xim_dirty: bool,
     pending_ime_len: usize,
     pending_xim_len: usize,
 ) -> bool {
-    has_xim || pending_ime_len > 0 || pending_xim_len > 0
+    xim_dirty || pending_ime_len > 0 || pending_xim_len > 0
 }
 
 struct ProxyShared<T> {
@@ -264,6 +292,8 @@ struct X11EventLoopCore {
     owned_display: X11OwnedDisplay,
     redraws_scratch: Vec<u32>,
     events_scratch: Vec<QueuedEvent>,
+    windows_scratch: FxHashMap<u32, Weak<X11WindowInner>>,
+    sync_windows_scratch: Vec<Arc<X11WindowInner>>,
 }
 
 impl X11EventLoopCore {
@@ -319,6 +349,8 @@ impl X11EventLoopCore {
             owned_display,
             redraws_scratch: Vec::new(),
             events_scratch: Vec::new(),
+            windows_scratch: FxHashMap::default(),
+            sync_windows_scratch: Vec::new(),
         })
     }
 
@@ -342,12 +374,14 @@ impl X11EventLoopCore {
         while let Ok(xwin) = self.new_window_ime_rx.try_recv() {
             if let Some(xim) = self.processor.xim.as_mut() {
                 xim.create_context(xwin, false);
+                self.processor.xim_needs_poll = true;
             }
         }
         while let Ok(xwin) = self.destroyed_rx.try_recv() {
             self.windows.borrow_mut().remove(&xwin);
             if let Some(xim) = self.processor.xim.as_mut() {
                 xim.remove_context(xwin);
+                self.processor.xim_needs_poll = true;
             }
             self.processor.on_window_destroyed(xwin);
             self.processor.ime_generations.remove(&xwin);
@@ -392,7 +426,7 @@ impl X11EventLoopCore {
     #[inline]
     fn needs_ime_drain(&self) -> bool {
         should_drain_ime(
-            self.processor.xim.is_some(),
+            self.processor.xim_needs_poll,
             self.processor.pending_ime_events.len(),
             self.processor.pending_xim_drained.len(),
         )
@@ -405,22 +439,32 @@ impl X11EventLoopCore {
     ) -> Result<(), EventLoopError> {
         self.sync_window_lifecycle();
         self.processor.device_events = self.device_events.get();
-        let mut snapshot: Option<FxHashMap<u32, Weak<X11WindowInner>>> = None;
+        let mut snap = core::mem::take(&mut self.windows_scratch);
+        snap.clear();
+        let mut snap_ready = false;
         self.processor.process_ime_requests();
         if self.needs_ime_drain() {
-            let snap = snapshot.get_or_insert_with(|| self.windows.borrow().clone());
-            self.processor.drain_ime_with(snap, |wid, ev| app.window_event(active, wid, ev));
+            fill_windows_snapshot(&self.windows, &mut snap);
+            snap_ready = true;
+            self.processor.drain_ime_with(&snap, |wid, ev| app.window_event(active, wid, ev));
         }
-        self.poll_xcb_nonblocking()?;
+        if let Err(err) = self.poll_xcb_nonblocking() {
+            restore_map_scratch(&mut self.windows_scratch, snap);
+            return Err(err);
+        }
         while let Some(ev) = pop_next_xcb_event(&mut self.pending_xcb_events) {
-            let snap = snapshot.get_or_insert_with(|| self.windows.borrow().clone());
-            self.processor.process_event(ev, snap);
+            if !snap_ready {
+                fill_windows_snapshot(&self.windows, &mut snap);
+                snap_ready = true;
+            }
+            self.processor.process_event(ev, &snap);
             self.flush_event_sink(active, app);
             self.processor.process_ime_requests();
             if self.needs_ime_drain() {
-                self.processor.drain_ime_with(snap, |wid, ev| app.window_event(active, wid, ev));
+                self.processor.drain_ime_with(&snap, |wid, ev| app.window_event(active, wid, ev));
             }
         }
+        restore_map_scratch(&mut self.windows_scratch, snap);
         Ok(())
     }
 
@@ -476,12 +520,14 @@ impl X11EventLoopCore {
         restore_scratch(&mut self.events_scratch, events);
     }
 
-    fn finish_sync_turn(&self) {
-        let live: Vec<Arc<X11WindowInner>> =
-            self.windows.borrow().values().filter_map(Weak::upgrade).collect();
-        for win in live {
+    fn finish_sync_turn(&mut self) {
+        let mut live = core::mem::take(&mut self.sync_windows_scratch);
+        live.clear();
+        live.extend(self.windows.borrow().values().filter_map(Weak::upgrade));
+        for win in live.drain(..) {
             win.finish_sync_turn();
         }
+        restore_scratch(&mut self.sync_windows_scratch, live);
     }
 
     #[inline(never)]
@@ -505,6 +551,13 @@ impl X11EventLoopCore {
                     run_result = Err(err);
                     break;
                 }
+                // Drain XIM before sleeping when a lifecycle/post-`about_to_wait` XIM call ran
+                // or Xlib already buffered events in userspace, avoiding an empty spin turn.
+                if self.processor.xim_needs_poll
+                    || self.processor.xim.as_ref().is_some_and(XimManager::has_queued_events)
+                {
+                    self.processor.collect_xim_queue();
+                }
                 let start = rune_core::time::now();
                 let control_flow = self.control_flow.get();
                 let sync_fallback = self.any_pending_sync_configure().then_some(Duration::from_millis(16));
@@ -527,6 +580,9 @@ impl X11EventLoopCore {
                     Ok(ready) => {
                         if ready.wake_readable {
                             self.wake_pipe.drain();
+                        }
+                        if ready.extra_readable {
+                            self.processor.mark_xim_dirty();
                         }
                     }
                     Err(err) => {
@@ -587,9 +643,11 @@ impl X11EventLoopCore {
             self.finish_sync_turn();
             self.processor.process_ime_requests();
             if self.needs_ime_drain() {
-                let snapshot = self.windows.borrow().clone();
+                let mut snap = core::mem::take(&mut self.windows_scratch);
+                fill_windows_snapshot(&self.windows, &mut snap);
                 self.processor
-                    .drain_ime_with(&snapshot, |wid, ev| app.window_event(&active, wid, ev));
+                    .drain_ime_with(&snap, |wid, ev| app.window_event(&active, wid, ev));
+                restore_map_scratch(&mut self.windows_scratch, snap);
             }
 
             app.about_to_wait(&active);
