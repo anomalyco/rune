@@ -2,16 +2,20 @@
 //! text shaping / outline extraction. Zero host OS font access.
 
 pub(crate) mod layout;
+pub(crate) mod scratch;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use rune_font::{
-    F2Dot14, FontRef, GlyphScratch, OutlineSink, ShapeBuffer, ShapePlan, guess_script_direction,
-    is_default_ignorable, name_id, tags,
+    F2Dot14, FontRef, Os2, guess_script_direction, is_default_ignorable, name_id, tags,
 };
 
 use crate::limits::SvgError;
 use crate::path_stroke::{PathBuf, PathBuilder};
+
+pub(crate) use scratch::TextCompileScratch;
+use scratch::{ShapePlanKeyRef, outline_glyph_into};
 
 /// Maximum font blobs accepted by one [`FontSet`].
 pub const MAX_SVG_FONT_BLOBS: usize = 64;
@@ -23,6 +27,9 @@ const MAX_SVG_TTC_FACES: u32 = 64;
 const HEAD_MAC_STYLE_BOLD: u16 = 1 << 0;
 /// `head.macStyle` bit for italic faces when `OS/2` is absent.
 const HEAD_MAC_STYLE_ITALIC: u16 = 1 << 1;
+/// Process-wide monotonic identifier assigned to each validated immutable font blob so cached
+/// `ShapePlan` and CFF1 descriptor entries never collide across distinct `FontSet`s.
+static NEXT_FONT_BLOB_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
 pub(crate) enum SvgFontData {
@@ -40,14 +47,26 @@ impl SvgFontData {
     }
 }
 
+/// Pre-parsed, immutable per-face metrics in unscaled font design units, cached at load time so
+/// repeated `<text>` and `<tspan>` runs avoid re-reading `head`, `OS/2`, `hhea`, and `fvar`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FaceMetrics {
+    pub(crate) units_per_em: u16,
+    pub(crate) ascender: f32,
+    pub(crate) descender: f32,
+    pub(crate) has_fvar: bool,
+}
+
 #[derive(Clone)]
 pub(crate) struct LoadedFace {
+    pub(crate) blob_id: u64,
     pub(crate) data: SvgFontData,
     pub(crate) index: u32,
     pub(crate) families: Vec<Box<str>>,
     pub(crate) weight: u16,
     pub(crate) italic: bool,
     pub(crate) is_fixed_pitch: bool,
+    pub(crate) metrics: Option<FaceMetrics>,
 }
 
 /// Validated, isolated in-memory font set for SVG `<text>` rendering (zero host OS fonts).
@@ -109,6 +128,7 @@ impl FontSet {
             SvgError::new("SVG font data contains incomplete or malformed font tables")
         })?;
 
+        let blob_id = NEXT_FONT_BLOB_ID.fetch_add(1, Ordering::Relaxed);
         let mut pending_faces: Vec<LoadedFace> = Vec::new();
         for idx in 0..face_count {
             let Ok(font) = FontRef::from_index(raw, idx) else {
@@ -129,12 +149,14 @@ impl FontSet {
                     }
                 }
             }
-            let (weight, italic) = if let Ok(os2) = font.os2() {
+            let head = font.head().ok();
+            let os2 = font.os2().ok();
+            let (weight, italic) = if let Some(os2) = os2 {
                 (
                     os2.weight_class.clamp(100, 900),
                     os2.is_italic() || os2.is_oblique(),
                 )
-            } else if let Ok(head) = font.head() {
+            } else if let Some(head) = head {
                 let weight = if (head.mac_style & HEAD_MAC_STYLE_BOLD) != 0 {
                     700
                 } else {
@@ -146,13 +168,29 @@ impl FontSet {
                 (400, false)
             };
             let is_fixed_pitch = font.post().is_ok_and(|post| post.is_fixed_pitch);
+            let metrics = head.map(|head| {
+                let (ascender, descender) = unscaled_line_metrics(&font, os2);
+                let has_fvar = font
+                    .fvar()
+                    .ok()
+                    .flatten()
+                    .is_some_and(|fvar| fvar.axis_count() > 0);
+                FaceMetrics {
+                    units_per_em: head.units_per_em,
+                    ascender,
+                    descender,
+                    has_fvar,
+                }
+            });
             pending_faces.push(LoadedFace {
+                blob_id,
                 data: blob.clone(),
                 index: idx,
                 families,
                 weight,
                 italic,
                 is_fixed_pitch,
+                metrics,
             });
         }
         if pending_faces.is_empty() {
@@ -272,22 +310,18 @@ fn push_unique_family(families: &mut Vec<Box<str>>, raw: &str) {
     }
 }
 
-/// Computes scaled `(ascent, descent)` in y-up coordinates, following OpenType / FreeType order.
-fn scaled_line_metrics(font: &FontRef<'_>, scale: f32) -> (f32, f32) {
-    let os2 = font.os2().ok();
+/// Computes unscaled `(ascent, descent)` in y-up font units, following OpenType / FreeType order.
+fn unscaled_line_metrics(font: &FontRef<'_>, os2: Option<Os2>) -> (f32, f32) {
     if let Some(os2) = os2
         && os2.use_typo_metrics()
     {
         return (
-            f32::from(os2.s_typo_ascender) * scale,
-            f32::from(os2.s_typo_descender) * scale,
+            f32::from(os2.s_typo_ascender),
+            f32::from(os2.s_typo_descender),
         );
     }
     let (mut ascent, mut descent) = match font.hhea() {
-        Ok(hhea) => (
-            f32::from(hhea.ascender) * scale,
-            f32::from(hhea.descender) * scale,
-        ),
+        Ok(hhea) => (f32::from(hhea.ascender), f32::from(hhea.descender)),
         Err(_) => (0.0, 0.0),
     };
     if ascent == 0.0
@@ -295,11 +329,11 @@ fn scaled_line_metrics(font: &FontRef<'_>, scale: f32) -> (f32, f32) {
         && let Some(os2) = os2
     {
         if os2.s_typo_ascender != 0 || os2.s_typo_descender != 0 {
-            ascent = f32::from(os2.s_typo_ascender) * scale;
-            descent = f32::from(os2.s_typo_descender) * scale;
+            ascent = f32::from(os2.s_typo_ascender);
+            descent = f32::from(os2.s_typo_descender);
         } else {
-            ascent = f32::from(os2.us_win_ascent) * scale;
-            descent = -(f32::from(os2.us_win_descent) * scale);
+            ascent = f32::from(os2.us_win_ascent);
+            descent = -f32::from(os2.us_win_descent);
         }
     }
     (ascent, descent)
@@ -335,8 +369,8 @@ fn normalized_weight_coords<'a>(
     }
 }
 
-/// Shapes `text` and extracts glyph outlines via `rune-font`, returning
-/// `(outline_path, total_advance_x, ascent, descent)`.
+/// Shapes `text` and extracts glyph outlines via `rune-font`, reusing `scratch` across runs and
+/// returning `(outline_path, total_advance_x, ascent, descent)`.
 pub(crate) fn shape_run_to_path(
     face: &LoadedFace,
     text: &str,
@@ -345,93 +379,69 @@ pub(crate) fn shape_run_to_path(
     letter_spacing: f32,
     origin_x: f32,
     baseline_y: f32,
+    scratch: &mut TextCompileScratch,
 ) -> Option<(Option<PathBuf>, f32, f32, f32)> {
+    let metrics = face.metrics?;
     let font = FontRef::from_index(face.data.as_slice(), face.index).ok()?;
-    let upem = f32::from(font.head().ok()?.units_per_em).max(1.0);
+    let upem = f32::from(metrics.units_per_em).max(1.0);
     let scale = font_size / upem;
-    let (ascent, descent) = scaled_line_metrics(&font, scale);
+    let ascent = metrics.ascender * scale;
+    let descent = metrics.descender * scale;
+    if text.is_empty() {
+        return Some((None, 0.0, ascent, descent));
+    }
 
     let mut inline_coords = [F2Dot14::ZERO; 8];
-    let mut heap_coords = Vec::new();
-    let coords = normalized_weight_coords(&font, font_weight, &mut inline_coords, &mut heap_coords);
+    let coords = if metrics.has_fvar {
+        normalized_weight_coords(&font, font_weight, &mut inline_coords, &mut scratch.coords_heap)
+    } else {
+        &[]
+    };
 
     let (script, direction) = guess_script_direction(text);
-    let plan = ShapePlan::new(&font, script, None, direction, &[], coords).ok()?;
-    let mut buf = ShapeBuffer::new();
-    plan.shape_scaled(&font, text, coords, scale, &mut buf).ok()?;
+    let key = ShapePlanKeyRef {
+        blob_id: face.blob_id,
+        face_index: face.index,
+        script,
+        language: None,
+        direction,
+        features: &[],
+        coords,
+    };
+    let plan = scratch.plans.get_or_insert(&font, key).ok()?;
+    plan.shape_scaled(&font, text, coords, scale, &mut scratch.shape)
+        .ok()?;
 
-    let mut scratch = GlyphScratch::new();
     let mut pb = PathBuilder::new();
     let mut pen_x = origin_x;
-    let glyphs = buf.glyphs();
+    let glyphs = scratch.shape.glyphs();
 
-    for (idx, glyph) in glyphs.iter().enumerate() {
-        if glyph.x_advance == 0.0
-            && glyph.y_advance == 0.0
-            && text
-                .get(glyph.cluster as usize..)
-                .and_then(|s| s.chars().next())
-                .is_some_and(is_default_ignorable)
-        {
-            continue;
-        }
-        let gx = pen_x + glyph.x_offset;
-        let gy = baseline_y - glyph.y_offset;
-        let mut glyph_pb = PathBuilder::new();
-        let mut sink = SvgOutlineSink {
-            pb: &mut glyph_pb,
-            ox: gx,
-            oy: gy,
-        };
-        if font
-            .outline_glyph_scaled(glyph.gid, coords, scale, &mut scratch, &mut sink)
-            .is_ok()
-        {
-            pb.push_path_builder(&glyph_pb);
-        }
-        pen_x += glyph.x_advance;
-        if idx + 1 < glyphs.len() {
-            pen_x += letter_spacing;
-        }
-    }
+    scratch
+        .glyph
+        .with_font_id(face.blob_id, face.index, |glyph_scratch| {
+            for (idx, glyph) in glyphs.iter().enumerate() {
+                if glyph.x_advance == 0.0
+                    && glyph.y_advance == 0.0
+                    && text
+                        .get(glyph.cluster as usize..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(is_default_ignorable)
+                {
+                    continue;
+                }
+                let gx = pen_x + glyph.x_offset;
+                let gy = baseline_y - glyph.y_offset;
+                outline_glyph_into(&mut pb, gx, gy, |sink| {
+                    font.outline_glyph_scaled(glyph.gid, coords, scale, glyph_scratch, sink)
+                });
+                pen_x += glyph.x_advance;
+                if idx + 1 < glyphs.len() {
+                    pen_x += letter_spacing;
+                }
+            }
+        });
 
     Some((pb.finish(), pen_x - origin_x, ascent, descent))
-}
-
-struct SvgOutlineSink<'a> {
-    pb: &'a mut PathBuilder,
-    ox: f32,
-    oy: f32,
-}
-
-impl OutlineSink for SvgOutlineSink<'_> {
-    fn move_to(&mut self, x: f32, y: f32) {
-        self.pb.move_to(self.ox + x, self.oy - y);
-    }
-
-    fn line_to(&mut self, x: f32, y: f32) {
-        self.pb.line_to(self.ox + x, self.oy - y);
-    }
-
-    fn quad_to(&mut self, cx: f32, cy: f32, x: f32, y: f32) {
-        self.pb
-            .quad_to(self.ox + cx, self.oy - cy, self.ox + x, self.oy - y);
-    }
-
-    fn curve_to(&mut self, c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32) {
-        self.pb.cubic_to(
-            self.ox + c1x,
-            self.oy - c1y,
-            self.ox + c2x,
-            self.oy - c2y,
-            self.ox + x,
-            self.oy - y,
-        );
-    }
-
-    fn close(&mut self) {
-        self.pb.close();
-    }
 }
 
 // --- Strict SFNT / TTC pre-validator (matches rune-image's security contract) ---
@@ -744,5 +754,7 @@ fn validate_cff2(t: &[u8]) -> bool {
     validate_cff_index(t, subr_pos, 4).is_some()
 }
 
+#[cfg(test)]
+mod scratch_tests;
 #[cfg(test)]
 mod tests;

@@ -12,7 +12,7 @@ use crate::limits::{CompileBudget, SvgError};
 use crate::path_stroke::PathBuf;
 use crate::xml::{Length, NodeId, NodeKind, NsKind, XmlDoc};
 
-use super::{FontSet, shape_run_to_path};
+use super::{FontSet, TextCompileScratch, shape_run_to_path};
 
 /// A styled glyph outline run emitted from a `<text>` or `<foreignObject>` element.
 pub(crate) struct StyledGlyphPath {
@@ -40,6 +40,7 @@ pub(crate) fn compile_text_element(
     base_style: &InheritedStyle,
     vp: [f32; 2],
     fonts: &FontSet,
+    scratch: &mut TextCompileScratch,
     budget: &mut CompileBudget,
 ) -> Result<Vec<StyledGlyphPath>, SvgError> {
     if fonts.is_empty() {
@@ -70,6 +71,7 @@ pub(crate) fn compile_text_element(
             base_style.letter_spacing,
             base_x,
             base_y + base_style.font_size,
+            scratch,
         ) else {
             return Ok(Vec::new());
         };
@@ -128,6 +130,7 @@ pub(crate) fn compile_text_element(
             run.style.letter_spacing,
             cur_x,
             cur_y,
+            scratch,
         ) {
             if let Some(chunk) = chunks.last_mut() {
                 chunk.total_adv += adv;
