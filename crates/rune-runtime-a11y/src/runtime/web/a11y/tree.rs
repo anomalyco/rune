@@ -230,7 +230,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
         for (d, &slot_u32) in dfs_to_slot.iter().enumerate() {
             let i = slot_u32 as usize;
             let n = self.tree.node(i);
-            if self.is_exiting(n.id) || !self.scene.contains(n.id) {
+            if self.is_exiting(n.id) || !self.scene_contains_at(i, n.id) {
                 for done in open.drain(..) { ends[done] = d; }
                 continue;
             }
@@ -381,7 +381,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                     !self.tree.children(i).any(|c| {
                         !(rp && self.tree.is_exiting(c)) && state.dfs.dfs_of(c).is_some_and(|cd| cd < end) && {
                             let cid = self.tree.node(c).id;
-                            !self.is_exiting(cid) && self.scene.contains(cid)
+                            !self.is_exiting(cid) && self.scene_contains_at(c, cid)
                         }
                     })
                 })))
@@ -533,7 +533,7 @@ impl WebA11yTreeHelpers for RuntimeCore {
                         if rp && self.tree.is_exiting(j) { cur.skip_subtree(j); continue; }
                         if state.dfs.dfs_of(j).is_none_or(|jd| jd >= end) { break; }
                         let jid = self.tree.node(j).id;
-                        if self.is_exiting(jid) || !self.scene.contains(jid) { cur.skip_subtree(j); continue; }
+                        if self.is_exiting(jid) || !self.scene_contains_at(j, jid) { cur.skip_subtree(j); continue; }
                         if is_ctrl(j) { found = true; break; }
                     }
                     found

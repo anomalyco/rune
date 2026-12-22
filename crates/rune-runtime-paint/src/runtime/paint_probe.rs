@@ -117,7 +117,7 @@ impl PaintProbeCoreExt for RuntimeCore {
         let mut out = HashMap::default();
         for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
             let n = self.tree.node(i);
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let v = &n.vis;
             let mut overlay = Color::TRANSPARENT;
             let mut pointer = [0.0; 2];
@@ -126,10 +126,10 @@ impl PaintProbeCoreExt for RuntimeCore {
             };
             let focus_flat = n.focus.flat_within && self.focus_within(i);
             let hov_v = if !focus_flat && (v.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
-                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { 0.0 };
             let prs_v = if v.tracks_press() || self.scene.store().is_animating(n.id, P_PRESS_C) {
-                self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
             } else { 0.0 };
             if v.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C) {
                 pointer[0] = hov_v;
@@ -251,7 +251,7 @@ impl PaintProbeCoreExt for RuntimeCore {
         let store = self.scene.store();
         for i in crate::runtime::paint::helpers::iter_all_slots(&self.tree) {
             let n = self.tree.node(i);
-            let Some(p) = self.scene.presented(n.id) else { continue };
+            let Some(p) = self.scene_presented_at(i, n.id) else { continue };
             let exiting = self.subtree_exiting(i);
             let flight = self
                 .motion
@@ -432,7 +432,7 @@ impl PaintProbeCoreExt for RuntimeCore {
                 other => other.y() as f32,
             };
             let viewport_rect = self.paint.drawn.get(i).copied().unwrap_or_else(|| {
-                self.scene.presented(n.id).map_or(
+                self.scene_presented_at(i, n.id).map_or(
                     { let l = self.node_local(i); [l.x, l.y, l.w, l.h] },
                     |p| [p.rect.x, p.rect.y + self.root_y_offset(), p.rect.w, p.rect.h],
                 )
@@ -470,7 +470,7 @@ impl PaintProbeCoreExt for RuntimeCore {
                     if !under_area || nested_scroll || in_horizontal_bar || (k == "thumb" && !in_vertical_bar) {
                         return;
                     }
-                    let Some(cp) = self.scene.presented(cn.id) else { return };
+                    let Some(cp) = self.scene_presented_at(j, cn.id) else { return };
                     let cop = self.paint.inh_scratch.get(j).map_or(cp.opacity, |h| h.opacity)
                         * self.tree.effective_layer_opacity(j);
                     if cop <= 0.02 {

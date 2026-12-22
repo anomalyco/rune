@@ -107,14 +107,14 @@ use super::*;
         }
         if has_hover || sp.group_rect_moved {
             exp_cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
-                shift_group_rect(rt.scene.presented(n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = rt.node_size(n); [w, h] }, rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
+                shift_group_rect(rt.scene_presented_at(idx, n.id).unwrap().rect, [old_h.dx, old_h.dy], { let (w, h) = rt.node_size(n); [w, h] }, rt.paint.row_h_at(idx), s, exp_cold.group_hidden.then_some(ent_gr))
             } else { ent_gr };
         }
         if sp.fade_origin_changed { (exp_cold.fade_origin, exp_cold.paint_fade_origin) = (sp.outer_fade_origin, sp.outer_paint_fade_origin); }
         if shift_round && d < round_end { shift::layers::shift_rounded_mask(&mut exp_cold.rounded, sp.shift_x, sp.shift_y); }
         if !shift_contain_x && sp.mode == shift::ShiftMode::Visible && k.seen.get(old_idx).copied().unwrap_or(false) && exp_cold.snap_parent.is_some() {
             if plan.any_gliding {
-                let p = rt.scene.presented(n.id).unwrap();
+                let p = rt.scene_presented_at(idx, n.id).unwrap();
                 match eval_node_snap_x(rt, n, &p, drawn_to_rx(rt.paint.drawn[idx], s), drawn_to_rx(k.drawn[old_idx], s), exp_cold.snap_parent, ent_sp, steps, k.prev_shift[old_idx].flags, (plan.entering_dx, sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s) {
                     Some((_, next_sp, _, _)) => exp_cold.snap_parent = next_sp,
                     None => inh_diff = true,

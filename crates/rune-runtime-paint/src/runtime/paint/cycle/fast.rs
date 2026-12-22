@@ -108,7 +108,7 @@ impl OpacityPlan {
         }
         if tween_count != 1 { return None; }
     }
-    if scene.presented(n.id)?.phase != rune_motion::Phase::Present { return None; }
+    if scene_access::presented(scene, n.id)?.phase != rune_motion::Phase::Present { return None; }
     Some(if track_active { OpacitySource::Track } else { OpacitySource::LiveTween })
 }
 
@@ -391,7 +391,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         {
             return;
         }
-        let raw_v = self.scene.get(n.id, rune_motion::prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
+        let raw_v = self.scene_get(n.id, rune_motion::prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
         if !(raw_v > 0.001 + VIS_MARGIN && raw_v.is_finite() && info.base_own.to_bits() == raw_v.to_bits()) {
             return;
         }
@@ -437,7 +437,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         {
             return;
         }
-        let raw_v = self.scene.get(n.id, rune_motion::prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
+        let raw_v = self.scene_get(n.id, rune_motion::prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0);
         if !(raw_v > 0.001 + VIS_MARGIN && raw_v.is_finite() && info.base_own.to_bits() == raw_v.to_bits()) {
             return;
         }
@@ -565,7 +565,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                         let (op, active) = bound.peek_read(&self.frame.live_clock, wall);
                         if op.is_none() && !active { continue; }
                         let (is_opacity, is_offset) = (bound.property == Property::Opacity, bound.property == Property::Offset);
-                        if !self.scene.contains(node.id) || (!is_opacity && !is_offset)
+                        if !self.scene_contains(node.id) || (!is_opacity && !is_offset)
                             || !bound.is_tween() || bound.enter.is_some() || bound.leave.is_some() || bound.seen.is_none() || !active
                         { return Err("a live value"); }
                         plan.any_live_active = true;
@@ -667,7 +667,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     }
                 }
                 if let Some(v_apply) = v_commit {
-                    self.scene.set(node_id, rune_motion::prop::OPACITY, v_apply);
+                    self.scene_set_at(node_idx, node_id, rune_motion::prop::OPACITY, v_apply);
                     self.apply_single_opacity_slot(idx, v_apply, patched);
                     applied_live = true;
                 }
@@ -698,7 +698,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
                     }
                 }
                 if commit {
-                    self.scene.snap(node_id, rune_motion::prop::OFFSET, rune_motion::Vec2::new(step.next_off[0], step.next_off[1]));
+                    self.scene_snap_at(node_idx, node_id, rune_motion::prop::OFFSET, rune_motion::Vec2::new(step.next_off[0], step.next_off[1]));
                     offset_commits.push(step);
                     applied_live = true;
                 }
@@ -724,7 +724,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
         }
         for &(idx, v) in &plan.track_updates {
             let id = self.paint.keep.or_init().cycles.track_slots[idx].node_id;
-            let actual = self.scene.get(id, rune_motion::prop::OPACITY).map_or(v, |x| x.clamp(0.0, 1.0));
+            let actual = self.scene_get(id, rune_motion::prop::OPACITY).map_or(v, |x| x.clamp(0.0, 1.0));
             debug_assert_eq!(actual.to_bits(), v.to_bits(), "sample_if_moving_at must match tick bit-for-bit");
             self.apply_single_opacity_slot(idx, actual, patched);
         }
@@ -732,7 +732,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             #[cfg(debug_assertions)]
             {
                 let fs = &self.paint.keep.or_init().cycles.fill_slots[idx];
-                if let Some(actual) = self.scene.get(fs.node_id, crate::runtime::motion::props::P_FILL)
+                if let Some(actual) = self.scene_get(fs.node_id, crate::runtime::motion::props::P_FILL)
                     && let Some(expected) = fs.plan_color(actual, self.paint.srgb_blend)
                 {
                     debug_assert_eq!(expected.map(f32::to_bits), fill.map(f32::to_bits), "sample_if_moving_at must match tick bit-for-bit");
@@ -745,7 +745,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             #[cfg(debug_assertions)]
             {
                 let id = self.paint.keep.or_init().cycles.offsets[step.slot_idx].node_id;
-                let actual = self.scene.get(id, rune_motion::prop::OFFSET).map_or(step.next_off, |v| [v.x, v.y]);
+                let actual = self.scene_get(id, rune_motion::prop::OFFSET).map_or(step.next_off, |v| [v.x, v.y]);
                 debug_assert_eq!(actual.map(f32::to_bits), step.next_off.map(f32::to_bits), "sample_if_moving_at must match tick bit-for-bit");
             }
             self.apply_single_offset_slot(step, patched);

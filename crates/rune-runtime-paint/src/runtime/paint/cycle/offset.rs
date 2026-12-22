@@ -238,7 +238,7 @@ fn text_is_static(m: &Node, check_nowrap: bool) -> bool {
 fn offset_slot_source(rt: &RuntimeCore, v: usize, parent: usize) -> Option<OffsetSource> {
     let n = rt.tree.node(v);
     if !node_tree_plain(n) || n.vis.cold.get().is_some_and(|c| c.dot_cycle.is_some())
-        || rt.scene.presented(n.id)?.phase != rune_motion::Phase::Present { return None; }
+        || rt.scene_presented_at(v, n.id)?.phase != rune_motion::Phase::Present { return None; }
     let store = rt.scene.store();
     let has_active = store.active_len() > 0;
     if has_active && store.is_animating(n.id, rune_motion::prop::OFFSET) {
@@ -312,10 +312,10 @@ fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut
         || rt.paint.is_lifted_anchor(j) || rt.subtree_exiting(j) || rt.motion.reveal_fading(m.id)
         || rt.paint.row_dy_at(j) != 0.0 || rt.paint.row_h_at(j) >= 0.0 || rt.paint.row_mask_at(j) >= 0.0
         || rt.paint.pixel_snap.or_init().node_gliding(m.id)
-        || (ctx.source == OffsetSource::LiveTween && rt.scene.rest(m.id).is_some()) { return None; }
+        || (ctx.source == OffsetSource::LiveTween && rt.scene_rest(m.id).is_some()) { return None; }
     if j != ctx.v && (!m.live.is_empty() || (store.active_len() > 0 && store.is_node_animating(m.id))
-        || rt.scene.get(m.id, rune_motion::prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO)) { return None; }
-    let p = rt.scene.presented(m.id)?;
+        || rt.scene_get(m.id, rune_motion::prop::OFFSET).is_some_and(|o| o != rune_motion::Vec2::ZERO)) { return None; }
+    let p = rt.scene_presented_at(j, m.id)?;
     if p.phase != rune_motion::Phase::Present || p.blur != 0.0 || !p.mask.is_none()
         || p.transform.rotate != 0.0 || (p.transform.scale.x - 1.0).abs() > 1e-5
         || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.opacity < 1.0
@@ -323,7 +323,7 @@ fn check_node_pose(rt: &RuntimeCore, ctx: &RecordCtx, j: usize, snap_boxes: &mut
         || pose::size_frac(&rt.scene, m) != [None, None] { return None; }
     let h = rt.paint.inh_scratch[j];
     if h.snap_off() || h.dx != ctx.pinh.dx || h.dy != ctx.pinh.dy || h.rigid != ctx.pinh.rigid { return None; }
-    let (ex, x64, y64) = (rt.scene.exact_rect(m.id)?, rt.scene.exact_x_f64(m.id)?, rt.scene.exact_y_f64(m.id)?);
+    let (ex, x64, y64) = (rt.scene_exact_rect(m.id)?, rt.scene_exact_x_f64(m.id)?, rt.scene_exact_y_f64(m.id)?);
     let (s, dx, dy) = (ctx.s, ctx.pinh.dx, ctx.pinh.dy);
     let (bx, by) = ((x64 - f64::from(ctx.painted_off[0])) + f64::from(dx), (y64 - f64::from(ctx.painted_off[1])) + f64::from(dy));
     let base = [(bx * f64::from(s)) as f32, (by * f64::from(s)) as f32, ((bx + f64::from(ex.w)) * f64::from(s)) as f32, ((by + f64::from(ex.h)) * f64::from(s)) as f32];
@@ -412,7 +412,7 @@ fn classify_cached(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>,
                     || rt.paint.row_dy_at(c_idx) != 0.0 || rt.paint.row_h_at(c_idx) >= 0.0 || rt.paint.row_mask_at(c_idx) >= 0.0
                     || ch.snap_off() || ch.dx != ctx.pinh.dx || ch.dy != ctx.pinh.dy || ch.rigid != ctx.pinh.rigid
                 { return None; }
-                let cp = rt.scene.presented(cm.id)?;
+                let cp = rt.scene_presented_at(c_idx, cm.id)?;
                 if cp.phase != rune_motion::Phase::Present || cp.blur != 0.0 || !cp.mask.is_none()
                     || cp.transform.rotate != 0.0 || (cp.transform.scale.x - 1.0).abs() > 1e-5
                     || (cp.transform.scale.y - 1.0).abs() > 1e-5
@@ -503,7 +503,7 @@ fn classify_rigid(rt: &RuntimeCore, ctx: &RecordCtx, inst_range: &Range<usize>, 
                 || m.has_press_scale() || m.vis.tracks_press()
                 || m.inert() || m.is_portal_surface() || m.role() == "textbox" { return None; }
             if m.vis_flags.hit() {
-                let ex = rt.scene.exact_rect(m.id)?;
+                let ex = rt.scene_exact_rect(m.id)?;
                 if ex.w * ctx.s <= 1.0 || ex.h * ctx.s <= 1.0 { return None; }
                 overlay_nodes.push(m.id);
             }
@@ -590,7 +590,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             let cache_vis_clip = intersect(pinh_clip, pinh_paint_clip);
             let vis_vp = intersect(cache_vis_clip, vp);
             if vis_vp[2] <= vis_vp[0] + SAFE_PAD * 2.0 || vis_vp[3] <= vis_vp[1] + SAFE_PAD * 2.0 { continue; }
-            let off_now = self.scene.get(vn.id, rune_motion::prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            let off_now = self.scene_get(vn.id, rune_motion::prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if !off_now.x.is_finite() || !off_now.y.is_finite() || (off_now.x * s).abs() >= max_mag || (off_now.y * s).abs() >= max_mag { continue; }
             let rigid_px = [pixel_snap::quantize_px(pinh.rigid[0] * s), pixel_snap::quantize_px(pinh.rigid[1] * s + pcold.snap_phase)];
             let painted_off = [off_now.x, off_now.y];
@@ -748,7 +748,7 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
             for j in node..end {
                 let m = self.tree.node(j);
                 if m.hidden() || self.paint.inh_scratch[j].anchor_hidden() { continue; }
-                let Some(p) = self.scene.presented(m.id) else { continue };
+                let Some(p) = self.scene_presented_at(j, m.id) else { continue };
                 let (_, screen_r) = offscreen_node_rect_px(&p, m, self.tree.geom(&self.commit.layout), parent_dxy[0], parent_dxy[1], -1.0, s);
                 let next = drawn_from_screen(screen_r, s);
                 if self.paint.drawn[j].map(f32::to_bits) != next.map(f32::to_bits) { self.paint.drawn[j] = next; drawn_changed = true; }

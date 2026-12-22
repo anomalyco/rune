@@ -218,7 +218,7 @@ impl IdKeyCounts {
         dirty: &A11yDirtyTracker, spatial_dirty: &mut Vec<usize>,
     ) {
         self.suffix_dirty.clear();
-        let all_live = core.scene.exiting().is_empty() && core.scene.len() == core.tree.live_len();
+        let all_live = core.scene.exiting().is_empty() && core.scene_len() == core.tree.live_len();
         let new_stamp = (commits, nodes_gen, core.scene.mutation_gen(), all_live);
         let layout_ok = !self.has_inline_widgets || self.layout_gen == live_layout_gen;
         if self.stamp == Some(new_stamp) && layout_ok && (!can_use_prev || !tree_changed) { return; }
@@ -656,7 +656,7 @@ impl WebA11yTreeMirrorHelpers for RuntimeCore {
     #[inline]
     fn node_mirror_id_key_unpruned<'a>(&self, n: &'a Node) -> Option<&'a str> {
         let key = n.key.as_deref()?;
-        (is_anchor_id(key) && self.scene.contains(n.id)).then_some(key)
+        (is_anchor_id(key) && self.scene_contains(n.id)).then_some(key)
     }
 
     fn mirror_key_scan(&self, skip: Option<usize>, key: &str) -> bool {

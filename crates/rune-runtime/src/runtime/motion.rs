@@ -21,6 +21,7 @@ use super::*;
 #[doc(hidden)] pub mod reorder;
 #[doc(hidden)] pub mod reveal_phase;
 #[doc(hidden)] pub mod rewind;
+#[doc(hidden)] pub mod scene_access;
 #[doc(hidden)] pub mod shape_links;
 #[doc(hidden)] pub mod timer_wake;
 #[doc(hidden)] pub mod tracks;

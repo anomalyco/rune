@@ -150,8 +150,7 @@ impl PaintBuildColdStickyCoreExt for RuntimeCore {
         // `El::stuck_fade`: how much of a stuck header's title shows.
         let mut kids_fade = 1.0f32;
         let own_off = self
-            .scene
-            .get(self.tree.node(i).id, prop::OFFSET)
+            .scene_get_at(i, self.tree.node(i).id, prop::OFFSET)
             .unwrap_or(rune_motion::Vec2::ZERO);
         let (top, left) = (
             p.rect.y - own_off.y + pinh.dy,

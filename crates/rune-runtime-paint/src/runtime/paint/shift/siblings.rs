@@ -301,7 +301,7 @@ fn cold_or_default(inh_cold: &[InhCold], idx: u32) -> Option<&InhCold> {
             || ((sr_next.extra_flags & HAS_SUB_HALF_PX) != 0
                 && (plan.shift_x != plan.ddx_px || plan.shift_y != plan.ddy_px))
             || (block_atlas_glide && (sr_next.flags & HAS_ATLAS_GLYPH) != 0)
-            || rt.scene.presented(node_next.id).is_none()
+            || rt.scene_presented_at(next, node_next.id).is_none()
         {
             break;
         }

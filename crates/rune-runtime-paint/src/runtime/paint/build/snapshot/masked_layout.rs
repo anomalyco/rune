@@ -338,7 +338,7 @@ fn build_masked_poses_cold(rt: &RuntimeCore, scale: f32) -> Vec<Option<MaskedNod
         if !rt.tree.is_present(i) { continue; }
         let n = rt.tree.node(i);
         let parent_off = n.parent().and_then(|p| acc_off.get(p).copied()).unwrap_or([0.0, 0.0]);
-        let own_off = rt.scene.get(n.id, prop::OFFSET).map_or([0.0, 0.0], |v| [v.x, v.y]);
+        let own_off = rt.scene_get(n.id, prop::OFFSET).map_or([0.0, 0.0], |v| [v.x, v.y]);
         let virtual_before = n.parent()
             .filter(|&p| { let pn = rt.tree.node(p); pn.virtual_list() && pn.growth.is_some() })
             .and_then(|p| rt.commit.virtuals.get(rt.tree.node(p).path.as_str()))

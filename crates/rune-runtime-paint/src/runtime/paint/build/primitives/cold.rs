@@ -224,7 +224,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
         fade: [f32; 4],
     ) -> Instance {
         let n = self.tree.node(i);
-        let base_phase = self.scene.get(n.id, P_DASH_PHASE).unwrap_or(n.vis.border_dash_phase);
+        let base_phase = self.scene_get(n.id, P_DASH_PHASE).unwrap_or(n.vis.border_dash_phase);
         let looped_phase = if matches!(
             n.looping.as_ref().map(|l| l.kind),
             Some(rune_motion::LoopKind::DashPhase | rune_motion::LoopKind::DashPhasePaced { .. })
@@ -411,7 +411,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
                     crate::el::GradientGeometry::Conic { center, from_angle } => {
                         let cx = center[0] * w;
                         let cy = center[1] * h;
-                        let base = self.scene.get(n.id, P_CONIC_ANGLE).unwrap_or(from_angle);
+                        let base = self.scene_get(n.id, P_CONIC_ANGLE).unwrap_or(from_angle);
                         let looped = if matches!(
                             n.looping.as_ref().map(|l| l.kind),
                             Some(rune_motion::LoopKind::ConicAngle | rune_motion::LoopKind::ConicAnglePaced { .. })
@@ -655,7 +655,7 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             && !snap_disabled
             && n.above.is_none()
             && n.looping.is_none()
-            && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
+            && let Some(off_now) = self.scene_get(n.id, prop::OFFSET)
         {
             let off_target = if self.scene.store().is_animating(n.id, prop::OFFSET) {
                 self.scene.store().target(n.id, prop::OFFSET).unwrap_or(off_now)

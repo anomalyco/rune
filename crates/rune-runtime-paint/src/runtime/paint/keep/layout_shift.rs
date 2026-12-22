@@ -116,7 +116,7 @@ fn eval_node_snap_x(
     (in_scroll, allow_glide, allow_ulp, shift_contain_x): (bool, bool, bool, bool), s: f32,
 ) -> Option<(f32, Option<pixel_snap::Parent>, bool, Option<(f32, f32, f32)>)> {
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-    match if anim && !steps { rt.scene.rest(n.id) } else { None } {
+    match if anim && !steps { rt.scene_rest(n.id) } else { None } {
         None => {
             if rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
                 || ddx_px != ddx_px.trunc() || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
@@ -140,7 +140,7 @@ fn eval_node_snap_xy_rigid(
     (ddx_px, ddy_px, rigid_x, rigid_y): (f32, f32, f32, f32), allow_ulp: bool,
 ) -> Option<Option<pixel_snap::Parent>> {
     let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-    if (anim && !steps && rt.scene.rest(n.id).is_some())
+    if (anim && !steps && rt.scene_rest(n.id).is_some())
         || rt.paint.pixel_snap.or_init().node_gliding(n.id) || ent_sp.is_some_and(|sp| sp.left_moving())
         || (old_flags & shift::HAS_OUTLINE_GLYPH) != 0
         || (ddx_px != 0.0 && !edges_shifted_ok(prev_r_x, cur_r_x, ddx_px, rigid_x, rigid_x, allow_ulp))
@@ -227,7 +227,7 @@ fn plan_layout_shift(
     let (s, pow2) = (rt.env.scale, shift::is_pow2_scale(rt.env.scale));
     if !s.is_finite() || s <= 0.0 { return None; }
     let in_contained = sr.contain != 0 || pcold.snap_contain != [0.0; 2] || pcold.snap_steady != [0.0; 2] || old_ent.snap_contain != [0.0; 2] || old_ent.snap_steady != [0.0; 2];
-    let (p0, orig0, intent0) = rt.scene.presented_with_parent_origin(rt.tree.node(i).id, None, [0.0; 2], 0)?;
+    let (p0, orig0, intent0) = rt.scene_presented_with_parent_origin(rt.tree.node(i).id, None, [0.0; 2], 0)?;
     let ((rect_pt0, sr0, cur_drawn0), old_drawn0) = (node_drawn_px(rt, &p0, rt.tree.node(i), (pinh.dx, pinh.dy), rt.paint.row_h_at(i), s), k.drawn[o]);
     let (ddx, ddy, ddx_px, ddy_px, slack_text) = if len == 1 && !in_contained
         && cur_drawn0[0].to_bits() == old_drawn0[0].to_bits() && cur_drawn0[1].to_bits() == old_drawn0[1].to_bits()
@@ -283,7 +283,7 @@ fn plan_layout_shift(
             || n.above.is_some() || n.sticky.is_some() || n.scroll.is_some() || n.vis_flags.no_pixel_snap()
             || pose::interaction_scale(&rt.scene, n, geom.target_of(n, geom.origin(j))) != 1.0
             || presented_press_scale_xy(&rt.scene, n, geom.target_of(n, geom.origin(j))).is_some()
-            || (n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
+            || (n.vis.tracks_press() && rt.scene_get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
             || (has_extra_checks && cold::node_extra_blocked(rt, k, (j, old_j, n), exp_sticky_band, (has_tracks, non_pow2_hits, r.range_mask)))
         { return None; }
         let (mut ent_sp, ent_steps, ent_op, ent_grp, mut node_old_rx, mut node_cur_rx, node_ry) = if d == 0 {
@@ -302,7 +302,7 @@ fn plan_layout_shift(
         let (old_h, old_drawn, steps) = (k.inh[old_j], k.drawn[old_j], ent_steps || n.vis.cold.get().is_some_and(|c| c.motion_snaps));
         let old_c = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
         let eff_op = (p.opacity * group_factor(&rt.scene, rt.kbd.focus.keyboard(), rt.kbd.focus.path(), n, group_lit(&rt.scene, n, ent_grp)) * ent_op).clamp(0.0, 1.0);
-        let next_grp = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() { rt.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0) } else { ent_grp };
+        let next_grp = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() { rt.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0) } else { ent_grp };
         if eff_op.to_bits() != old_h.opacity.to_bits() || next_grp.to_bits() != k.prev_inh_mod_of(&old_h).group.to_bits() { return None; }
         let (in_self_before, mut node_in_self) = (d < self_contain_end, d < self_contain_end);
         if let Some(pc) = n.vis.cold.get().and_then(|vc| vc.paint_contain)
@@ -318,7 +318,7 @@ fn plan_layout_shift(
         };
         if slack_text.is_some() {
             let anim = p.flags & (rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED) != 0;
-            if old_c.snap_parent.is_some() || !k.seen.get(old_j).copied().unwrap_or(false) || (anim && !ent_steps && rt.scene.rest(n.id).is_some()) { return None; }
+            if old_c.snap_parent.is_some() || !k.seen.get(old_j).copied().unwrap_or(false) || (anim && !ent_steps && rt.scene_rest(n.id).is_some()) { return None; }
             common_shift_x = Some(0.0);
         } else {
             let (old_rx, old_ry, seen_j) = (drawn_to_rx(old_drawn, s), drawn_to_ry(old_drawn, s), k.seen.get(old_j).copied().unwrap_or(false));

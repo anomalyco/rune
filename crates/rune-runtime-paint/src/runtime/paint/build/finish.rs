@@ -271,7 +271,7 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
             };
             let mut opened_spatial = self.paint.spatial.is_owner_of_top(i);
             if self.paint.spatial.frame_enabled && is_scroll {
-                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(self.tree.node(i).id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
+                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene_presented_at(i, self.tree.node(i).id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
                 let did_open = self.try_open_scroll_spatial_scope(super::spatial_scope::SpatialScrollArgs {
                     i, s, r, presented_bottom_pt: vp_bot, sc, anchor, anchor_to, turn_index, snap_off,
                     has_own_turn: own_turn.is_some(), has_cover: cover.is_some(), has_origin_contain: origin_contain.is_some(),
@@ -573,20 +573,20 @@ impl PaintBuildFinishCoreExt for RuntimeCore {
         let n = self.tree.node(i);
         let has_tracks = self.scene.store().track_len() > 0;
         let mut own_b = if has_tracks {
-            self.scene.get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness)
+            self.scene_get(n.id, P_BRIGHTNESS).unwrap_or(n.vis.brightness)
         } else {
             n.vis.brightness
         };
         if has_tracks && let Some(vc) = n.vis.cold.get() {
             let focus_flat = n.focus.flat_within && self.focus_within(i);
             if !focus_flat && let Some(hb) = vc.hover_brightness {
-                let hov_v = self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
+                let hov_v = self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0);
                 if hov_v > 0.0 {
                     own_b += (hb - own_b) * hov_v;
                 }
             }
             if let Some(pb) = vc.press_brightness {
-                let prs_v = self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
+                let prs_v = self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0);
                 if prs_v > 0.0 {
                     own_b += (pb - own_b) * prs_v;
                 }

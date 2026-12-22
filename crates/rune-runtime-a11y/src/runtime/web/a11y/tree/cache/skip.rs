@@ -227,7 +227,7 @@ fn verify_small_collapsed(
             || cur_map.parent_dfs(n.parent()).map_or(0, |pd| jd.saturating_sub(pd) as u32) != pr.up
             || n.text_spec().is_some_and(|t| t.cold.live.is_some())
             || (rels_dirty && (pr.flags & F_HAS_RELATION) != 0)
-            || !core.scene.contains(n.id)
+            || !core.scene_contains_at(ns, n.id)
         {
             return false;
         }
@@ -377,7 +377,7 @@ fn would_join_inline(
         && !scaled_now
         && (prev_r.flags & F_POSITIONED_TEXT) == 0
         && !n.has_live_geometry()
-        && (core.scene.is_all_resting() || core.scene.is_pose_settled(n.id))
+        && (core.scene_is_all_resting() || core.scene_is_pose_settled(n.id))
     {
         SkipVerdict::SkipFast(len)
     } else {

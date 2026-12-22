@@ -120,12 +120,12 @@ impl PaintNodeBoxInner for RuntimeCore {
         // `El::focus_within_flat`: focus inside drops its own shadows and hover paint.
         let focus_flat = n.focus.flat_within && self.focus_within(i);
         let hov_v = if !focus_flat && (n.vis.tracks_hover_paint() || self.scene.store().is_animating(n.id, P_HOVER_C)) {
-            self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || self.scene.store().is_animating(n.id, P_PRESS_C) {
-            self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
+            self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0)
         } else {
             0.0
         };
@@ -633,7 +633,7 @@ fn is_ca_caret_eligible_cold(rt: &RuntimeCore, a: &CaCaretCheck<'_>) -> bool {
         && nc.vis.blend_mode.is_normal() && nc.vis.cutouts.is_empty() && nc.vis.mask.is_none()
         && nc.vis.motion_blur.is_none() && nc.vis.shader.is_none() && nc.vis.effect.is_none()
         && nc.vis.resolve_color_matrix(pc.color_matrix).is_none() && rt.paint.row_mask_at(a.i) < 0.0
-        && rt.scene.presented(nc.id).is_none_or(|pr| pr.mask.is_none())
+        && rt.scene_presented_at(a.i, nc.id).is_none_or(|pr| pr.mask.is_none())
 }
 
 #[cold]

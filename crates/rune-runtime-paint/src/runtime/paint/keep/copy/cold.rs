@@ -81,7 +81,7 @@ pub(super) fn record_mismatch(k: &mut PaintKeep, shifted: bool, path: &str, diff
     if !topo_ok || r.epoch != node.epoch { return PaintKeepMissReason::TreeChanged; }
     if pages::rec_touches_mask(r, &k.prev_rec_extras, &k.prev_pages, k.last_evicted_pages) { return PaintKeepMissReason::CacheEvicted; }
     if k.own_at.get(i).is_some_and(|&own| r.own != own) {
-        let layout_moved = k.drawn.get(o as usize).zip(rt.scene.presented(node.id)).is_some_and(|(&prev_r, p)| {
+        let layout_moved = k.drawn.get(o as usize).zip(rt.scene_presented_at(i, node.id)).is_some_and(|(&prev_r, p)| {
             (prev_r[2] - p.rect.w).abs() > 1e-3 || (prev_r[3] - p.rect.h).abs() > 1e-3
                 || (prev_r[0] - p.rect.x).abs() > 1e-3 || (prev_r[1] - p.rect.y).abs() > 1e-3
         });

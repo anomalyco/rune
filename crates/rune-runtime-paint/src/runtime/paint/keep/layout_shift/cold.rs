@@ -107,10 +107,10 @@ pub(super) struct MutColdNode {
 fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX) -> Option<([f32; 2], [f32; 2])> {
     if a.rest_key.y.to_bits() != p.rect.y.to_bits() || a.rest_key.h.to_bits() != p.rect.h.to_bits() { return None; }
     let exact_w = if a.in_scroll {
-        let ((exact, y0_raw, _), (exact_rest, rest_y64)) = (rt.scene.exact_scroll_pose(n.id)?, rt.scene.exact_rest_with_y_f64(n.id)?);
+        let ((exact, y0_raw, _), (exact_rest, rest_y64)) = (rt.scene_exact_scroll_pose(n.id)?, rt.scene_exact_rest_with_y_f64(n.id)?);
         if exact_rest.h.to_bits() != exact.h.to_bits() || rest_y64.to_bits() != y0_raw.to_bits() { return None; }
         exact_rest.w
-    } else { rt.scene.exact_rest(n.id).map_or(a.rest_key.w, |r| r.w) };
+    } else { rt.scene_exact_rest(n.id).map_or(a.rest_key.w, |r| r.w) };
     let (rx0, mut rx1, tx) = (a.rest_key.x + a.dx, a.rest_key.x + a.rest_key.w + a.dx, grid(exact_w, a.s));
     if ((rx1 - rx0) - tx).abs() * a.s < 1.0 / 32.0 { rx1 = rx0 + tx; }
     let rx = [grid(rx0, a.s) * a.s, grid(rx1, a.s) * a.s];
@@ -130,7 +130,7 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
 }
 
 #[cold] #[inline(never)] pub(super) fn in_scroll_y_edges_exact(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, row_h: f32, s: f32) -> Option<[f32; 2]> {
-    let (exact, y0_raw, _) = rt.scene.exact_scroll_pose(n.id)?;
+    let (exact, y0_raw, _) = rt.scene_exact_scroll_pose(n.id)?;
     let h_raw = if row_h >= 0.0 { f64::from(row_h) } else { f64::from(exact.h) };
     if !y0_raw.is_finite() || !h_raw.is_finite() { return None; }
     let s64 = f64::from(s);
@@ -193,7 +193,7 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
 
 #[cold] #[inline(never)] pub(super) fn eval_glide_x_copy(rt: &RuntimeCore, plan: &LayoutShiftPlan, idx: usize, (new_drawn, old_drawn): ([f32; 4], [f32; 4]), (old_sp, ent_sp): (Option<pixel_snap::Parent>, Option<pixel_snap::Parent>), (steps, old_flags): (bool, u16), (rigid_x, eff_shift_x, s): (f32, f32, f32)) -> (Option<pixel_snap::Parent>, bool) {
     let n = rt.tree.node(idx);
-    let p = rt.scene.presented(n.id).unwrap();
+    let p = rt.scene_presented_at(idx, n.id).unwrap();
     let (_, next_sp, gl, _) = eval_node_snap_x(rt, n, &p, drawn_to_rx(new_drawn, s), drawn_to_rx(old_drawn, s), old_sp, ent_sp, steps, old_flags, (plan.entering_dx, plan.sp.ddx_px, rigid_x, rigid_x, eff_shift_x), (plan.entering_in_scroll, true, false, false), s).unwrap();
     (next_sp, gl)
 }
@@ -208,7 +208,7 @@ fn glide_by_x(rt: &RuntimeCore, n: &Node, p: &rune_motion::Presented, a: &GlideX
         let ent_gr = if node.d == 0 { env.sp.outer_group_rect } else { let pc = env.inh_scratch[n.parent().unwrap()].cold; if pc == 0 { inh::DEFAULT_GROUP_RECT } else { env.inh_cold[pc as usize - 1].group_rect } };
         cold.group_rect = if n.vis.tracks_hover_paint() || n.vis_flags.hover_group() {
             let (w, h) = env.geom.size(n);
-            super::verify::shift_group_rect(env.scene.presented(n.id).unwrap().rect, node.old_off, [w, h], node.row_h, node.s, cold.group_hidden.then_some(ent_gr))
+            super::verify::shift_group_rect(scene_access::presented_at(env.scene, node.idx, n.id).unwrap().rect, node.old_off, [w, h], node.row_h, node.s, cold.group_hidden.then_some(ent_gr))
         } else { ent_gr };
     }
     if env.sp.fade_origin_changed { (cold.fade_origin, cold.paint_fade_origin) = (env.sp.outer_fade_origin, env.sp.outer_paint_fade_origin); }

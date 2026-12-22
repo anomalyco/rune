@@ -128,7 +128,7 @@ use super::*;
     }
     let sample_fill = |rest: Color| {
         let c = if scene.store().is_animating(node_id, P_FILL) {
-            scene.get(node_id, P_FILL).unwrap_or(rest)
+            scene_access::get(scene, node_id, P_FILL).unwrap_or(rest)
         } else {
             rest
         };
@@ -273,7 +273,7 @@ use super::*;
     pcold: &mut InhCold,
     self_origin_state: &mut ([f32; 2], [f32; 2]),
 ) -> bool {
-    let own_rest = rest.or_else(|| (animating && !steps).then(|| scene.rest(node_id)).flatten());
+    let own_rest = rest.or_else(|| (animating && !steps).then(|| scene_access::rest(scene, node_id)).flatten());
     let press_by = if steps { [0.0; 2] } else { press_off_by };
     let (ox, oy) = match own_rest {
         Some(rt) => (rt.x + pinh.dx - press_by[0], rt.y + pinh.dy - press_by[1]),
@@ -451,8 +451,7 @@ impl PaintBuildColdCoreExt for RuntimeCore {
                     .clip_corners
                     .unwrap_or_else(|| {
                         if ancestor.vis.radii() != [0.0; 4] {
-                            self.scene
-                                .presented(ancestor.id)
+                            self.scene_presented_at(p, ancestor.id)
                                 .map_or(ancestor.vis.radii(), |p| p.radius.0)
                         } else {
                             [radius; 4]
@@ -571,7 +570,7 @@ pub(super) fn apply_masked_or_exact_pose_cold(rt: &RuntimeCore, i: usize, node_i
         p.flags &= !(rune_motion::flags::ANIMATED | rune_motion::flags::ANCESTOR_ANIMATED);
         return Some(mp.exact);
     }
-    if snap_disabled && let Some(exact) = rt.scene.exact_rect(node_id) { p.rect = exact; }
+    if snap_disabled && let Some(exact) = rt.scene_exact_rect(node_id) { p.rect = exact; }
     None
 }
 
@@ -583,7 +582,7 @@ pub(super) fn try_open_spatial_promoted_cold(rt: &mut RuntimeCore, (i, is_flight
 #[cold] #[inline(never)]
 pub(super) fn entering_hit_opacity_cold(scene: &Scene, n: &Node, own: f32) -> f32 {
     if scene.store().is_moving(n.id, prop::PRESENCE) || scene.store().is_moving(n.id, prop::PRESENCE_OPACITY) {
-        scene.get(n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0)
+        scene_access::get(scene, n.id, prop::OPACITY).unwrap_or(n.vis.opacity).clamp(0.0, 1.0)
     } else { own }
 }
 
@@ -596,7 +595,7 @@ pub(super) fn faded_leaf_isolates_cold(rt: &RuntimeCore, n: &Node, shape_size: [
 #[cold] #[inline(never)]
 pub(super) fn resolve_press_offset_cold(scene: &Scene, id: NodeId) -> ([f32; 2], [f32; 2], [f32; 2]) {
     let store = scene.store();
-    let off = [scene.get(id, P_PRESS_OX).unwrap_or(0.0), scene.get(id, P_PRESS_OY).unwrap_or(0.0)];
+    let off = [scene_access::get(scene, id, P_PRESS_OX).unwrap_or(0.0), scene_access::get(scene, id, P_PRESS_OY).unwrap_or(0.0)];
     let target = [store.target(id, P_PRESS_OX).unwrap_or(0.0), store.target(id, P_PRESS_OY).unwrap_or(0.0)];
     let by = if store.is_animating(id, P_PRESS_OX) || store.is_animating(id, P_PRESS_OY) { [off[0] - target[0], off[1] - target[1]] } else { [0.0; 2] };
     (off, target, by)
@@ -633,7 +632,7 @@ pub(super) fn resolve_slide_snap_cold(tree: &crate::runtime::types::TreeState, m
 
 #[cold] #[inline(never)]
 pub(super) fn resolve_animating_rest_cold(rt: &RuntimeCore, id: NodeId, s: f32, pinh: &Inh, pcold_buf: Option<&InhCold>) -> Option<MRect> {
-    rt.scene.rest(id).or_else(|| pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh)).in_scroll.then(|| motion_cold::in_scroll_rest_fallback(&rt.scene, id, s)).flatten())
+    rt.scene_rest(id).or_else(|| pcold_buf.unwrap_or_else(|| rt.paint.inh_cold_of(pinh)).in_scroll.then(|| motion_cold::in_scroll_rest_fallback(&rt.scene, id, s)).flatten())
 }
 
 #[cold] #[inline(never)]

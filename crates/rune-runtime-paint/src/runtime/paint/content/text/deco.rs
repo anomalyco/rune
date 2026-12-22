@@ -511,8 +511,7 @@ impl PaintContentTextDecoCoreExt for RuntimeCore {
         let el_icon_anim_rate = n.vis.icon_anim_rate;
         let node_id = n.id;
         let el_icon_playback = self
-            .scene
-            .get(node_id, P_ICON_PROGRESS)
+            .scene_get(node_id, P_ICON_PROGRESS)
             .map(crate::AnimPlayback::progress)
             .unwrap_or(n.vis.icon_playback);
         for idx in 0..self.paint.pill_icons_scratch.len() {

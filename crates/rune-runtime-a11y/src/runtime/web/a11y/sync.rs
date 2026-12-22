@@ -459,7 +459,7 @@ impl WebA11ySyncHelpers for RuntimeCore {
     #[inline]
     fn live_spatial_entry_hash(&self, i: usize, n: &super::Node) -> u64 {
         let mut h = mix64(n.id.0 ^ 0x2545_f491_4f6c_dd1d);
-        if let Some(r) = self.scene.exact_rect(n.id) {
+        if let Some(r) = self.scene_exact_rect_at(i, n.id) {
             h = mix64(h ^ ((u64::from(r.x.to_bits()) << 32) | u64::from(r.y.to_bits())));
             h = mix64(h ^ ((u64::from(r.w.to_bits()) << 32) | u64::from(r.h.to_bits())));
         }
@@ -673,7 +673,7 @@ fn collect_modal_masked_paths<'a>(
                 break status[cur];
             }
             let n = core.tree.node(cur);
-            if !core.scene.contains(n.id) || core.node_prunes_a11y_subtree(cur, n) {
+            if !core.scene_contains_at(cur, n.id) || core.node_prunes_a11y_subtree(cur, n) {
                 status[cur] = 2;
                 break 2;
             }

@@ -144,7 +144,7 @@ fn bump_atlas_page(
         && base_vis_ok
         && !n.vis_flags.no_pixel_snap()
         && !n.cold.get().is_some_and(|nc| nc.rare.get().is_some_and(|r| r.retired_size_frac != 0))
-        && !(n.vis.tracks_press() && rt.scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
+        && !(n.vis.tracks_press() && rt.scene_get(n.id, P_PRESS).unwrap_or(0.0) != 0.0)
         && (rt.scene.store().active_len() == 0 || !rt.scene.store().is_node_animating(n.id));
     let mut shift_off = common_ok
         && !info.isolate
@@ -381,7 +381,7 @@ fn bump_atlas_page(
         || n.text().is_some_and(|t| t.truncate)
         || n.input.as_ref().is_some_and(|i| i.single_line);
     let has_press_oy = n.handlers.get().is_some_and(|h| h.press_offset.is_some())
-        && rt.scene.get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
+        && rt.scene_get(n.id, crate::runtime::motion::props::P_PRESS_OY).unwrap_or(0.0) != 0.0;
     let is_hairline = n.vis.cold.get().is_some_and(|vc| vc.hairline);
     let sub_half_px_box = info.visible
         && (rt.instances.len() > start || inner_clip)

@@ -169,8 +169,8 @@ pub(super) fn plan_dirty_shape_node(
         || slot.emit.direct_turn.is_some() || !slot.emit.cover_is_none
         || rt.paint.inh_mod_of(&inh).turn != 0 || inh.in_cache() || inh.skip_paint() || inh.anchor_hidden()
         || rt.paint.inh_cold_of(&inh).blur != 0.0 || in_cached_subtree
-        || !rt.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
-        || rt.scene.get(n.id, P_TRIM) != slot.emit.trim
+        || !rt.scene_presented_at(i, n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
+        || rt.scene_get(n.id, P_TRIM) != slot.emit.trim
     {
         return None;
     }

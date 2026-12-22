@@ -357,8 +357,8 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 || inh.anchor_hidden()
                 || self.paint.inh_cold_of(&inh).blur != 0.0
                 || in_cached_subtree
-                || !self.scene.presented(n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
-                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+                || !self.scene_presented_at(i, n.id).is_some_and(|p| p.draw.to_bits() == slot.emit.draw.to_bits())
+                || self.scene_get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false; break;
             }
@@ -563,7 +563,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 r, r_exact, origin_pt, shape_size, direct_turn, rigid, rigid_shift, snaps, sc,
                 stroke_sc: b.stroke_sc, o, draw, clip, cull_clip, fade,
                 cover_is_none: cover.is_none(), scale_motion, still_exact, moving_to_one,
-                gliding, pos_gliding, trim: self.scene.get(node_id, P_TRIM),
+                gliding, pos_gliding, trim: self.scene_get(node_id, P_TRIM),
             };
             let shape_start = self.instances.len() as u32;
             let had_overlaps = resolved.as_deref().is_some_and(crate::Shape::overlaps);

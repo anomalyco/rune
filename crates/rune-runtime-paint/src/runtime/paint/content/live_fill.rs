@@ -187,10 +187,10 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
         {
             return;
         }
-        if self.scene.exact_rest(node_id).is_some() {
+        if self.scene_exact_rest(node_id).is_some() {
             return;
         }
-        let Some(presented) = self.scene.presented(node_id).filter(|pr| {
+        let Some(presented) = self.scene_presented_at(i, node_id).filter(|pr| {
             pr.phase == rune_motion::Phase::Present && pr.blur == 0.0 && pr.mask.is_none()
         }) else {
             return;
@@ -398,8 +398,8 @@ impl PaintContentLiveFillCoreExt for RuntimeCore {
                 || in_cached_subtree
                 || retained_keep::scan::own_key(self, i) != slot.own
                 || self.scene.store().is_animating(node_id, P_FILL)
-                || self.scene.exact_rest(node_id).is_some()
-                || !self.scene.presented(node_id).is_some_and(|p| {
+                || self.scene_exact_rest(node_id).is_some()
+                || !self.scene_presented_at(i, node_id).is_some_and(|p| {
                     p.phase == rune_motion::Phase::Present
                         && p.blur == 0.0
                         && p.mask.is_none()

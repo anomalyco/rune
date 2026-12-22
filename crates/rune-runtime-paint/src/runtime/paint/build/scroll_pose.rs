@@ -510,7 +510,7 @@ fn resolve_scroll_pose_y_active(
     let (exact, y0_raw, scene_anchor_y) = match exact_override {
         Some(r) => (r, f64::from(r.y), None),
         None => {
-            let Some((exact, y0_raw, anchor_y)) = scene.exact_scroll_pose(id) else {
+            let Some((exact, y0_raw, anchor_y)) = scene_access::exact_scroll_pose(scene, id) else {
                 return fallback();
             };
             (exact, y0_raw, Some(anchor_y))
@@ -757,18 +757,17 @@ fn resolve_scroll_pose_y_active(
     let mut by_y = rest.map_or(0.0, |rr| (presented_y - rr.y) * scale);
     let u1_rest = if b_cold.in_scroll {
         let y0_rest = match rest {
-            Some(rr) => scene
-                .exact_rest_with_y_f64(id)
+            Some(rr) => scene_access::exact_rest_with_y_f64(scene, id)
                 .map_or_else(|| f64::from(rr.y), |(_, y64)| y64),
             None => match exact_override {
                 Some(r) => f64::from(r.y),
-                None => scene.exact_y_f64(id)?,
+                None => scene_access::exact_y_f64(scene, id)?,
             },
         };
         let s64 = f64::from(scale);
         if rest.is_some()
             && exact_override.is_none()
-            && let Some(y0_now) = scene.exact_y_f64(id)
+            && let Some(y0_now) = scene_access::exact_y_f64(scene, id)
         {
             let dy_px = (y0_now - y0_rest) * s64;
             if dy_px.is_finite() { by_y = quantize_px_f64(dy_px); }

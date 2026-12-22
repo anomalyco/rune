@@ -164,7 +164,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 || slot.srgb != srgb
                 || slot.in_open_cycle
                 || slot.in_retained_capture
-                || self.scene.presented(n.id).is_none()
+                || self.scene_presented_at(i, n.id).is_none()
                 || self
                     .paint
                     .inh_scratch
@@ -214,7 +214,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                         .keep.or_init()
                         .cycles
                         .shape_conflicts_with_step_slots(i, abs_start, abs_end))
-                || self.scene.get(n.id, P_TRIM) != slot.emit.trim
+                || self.scene_get(n.id, P_TRIM) != slot.emit.trim
             {
                 ok = false;
                 break;

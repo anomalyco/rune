@@ -53,7 +53,7 @@ use self::motion::tracks::{
     virtual_layout_origin_between_in, virtual_omitted_under_in,
 };
 #[allow(unused_imports)]
-use self::motion::{content_slide, flights, growth_runs, timer_wake, tracks};
+use self::motion::{content_slide, flights, growth_runs, scene_access, timer_wake, tracks};
 #[allow(unused_imports)]
 use self::paint::inh::{Inh, InhCold, ScaleMotion};
 #[allow(unused_imports)]

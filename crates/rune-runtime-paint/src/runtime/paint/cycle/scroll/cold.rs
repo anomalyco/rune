@@ -39,7 +39,7 @@ fn sign_safe(lo: f32, hi: f32, delta_px: f32) -> bool {
 #[cold] #[inline(never)]
 pub(super) fn check_rewind_exact(rt: &RuntimeCore, j: usize, id: NodeId, d: [f32; 4], s: f32) -> bool {
     let h = rt.paint.inh_scratch[j];
-    rt.scene.presented(id).is_some_and(|p| {
+    rt.scene_presented_at(j, id).is_some_and(|p| {
         let [rx0, ry0, rx1, ry1] = p.rect.edges();
         let (x, y, w, hp) = (rx0 + h.dx, ry0 + h.dy, rx1 - rx0, ry1 - ry0);
         x.to_bits() == d[0].to_bits() && y.to_bits() == d[1].to_bits()

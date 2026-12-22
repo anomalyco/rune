@@ -192,12 +192,12 @@ impl PaintBuildCoreExt for RuntimeCore {
             let base_opacity = (own * pinh.opacity).clamp(0.0, 1.0);
             let hover_owner = n.vis.tracks_hover_paint() || n.vis_flags.hover_group();
             let group = if hover_owner {
-                self.scene.get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
+                self.scene_get(n.id, P_HOVER).unwrap_or(0.0).clamp(0.0, 1.0)
             } else {
                 pmod.group
             };
             let (pressed, press_to) = match n.vis.cold.get().and_then(|c| c.press_color) {
-                Some(c) => (self.scene.get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
+                Some(c) => (self.scene_get(n.id, P_PRESS).unwrap_or(0.0).clamp(0.0, 1.0), Some(c)),
                 None => (pcold_in.pressed, pcold_in.press_to),
             };
             let (mut clip, mut fade) = (pinh_clips.1, pcold_in.paint_fade);
@@ -246,7 +246,7 @@ impl PaintBuildCoreExt for RuntimeCore {
             let press_xy = presented_press_scale_xy(&self.scene, n, nt);
             let (press_off, press_target, own_press_by) = if n.handlers.get().is_some_and(|h| h.press_offset.is_some()) { cold::resolve_press_offset_cold(&self.scene, n.id) } else { ([0.0; 2], [0.0; 2], [0.0; 2]) };
             let xy_uniform = n.vis.uniform_scale_xy();
-            let static_k = (if n.scale_track() { self.scene.get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * xy_uniform;
+            let static_k = (if n.scale_track() { self.scene_get(n.id, P_SCALE).unwrap_or(n.static_scale) } else { n.static_scale }) * xy_uniform;
             let own_sc_rest = p.transform.scale.x * press_k * loop_scale.unwrap_or(1.0);
             let own_sc = own_sc_rest * static_k;
             // An `El::scale` or `El::live_scale` an app drives from a slider, wheel or pinch
@@ -445,7 +445,7 @@ impl PaintBuildCoreExt for RuntimeCore {
                 && (cur_pinh_scale - 1.0).abs() <= 1e-5
                 && pc_anchor_eq
                 && (n.looping.is_none() || marquee_snap)
-                && let Some(off_now) = self.scene.get(n.id, prop::OFFSET)
+                && let Some(off_now) = self.scene_get(n.id, prop::OFFSET)
             {
                 motion_cold::apply_offset_snap_cold(&self.scene, n.id, n.above.is_some(), off_now, s, &mut off_d_rest, &mut off_d_now, &mut off_travel);
                 own_offset_snapped = true;

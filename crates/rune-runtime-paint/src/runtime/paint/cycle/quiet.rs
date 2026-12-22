@@ -239,20 +239,20 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore, opacity: &mut fast::OpacityPlan, offs
                 if prop_id == rune_motion::prop::OPACITY.id {
                     if !store.is_moving(node_id, rune_motion::prop::OPACITY) { return None; }
                     let idx = lookup.find(0, track_slots, multi, (0, node_id.0), |s| (s.source == fast::OpacitySource::Track).then_some((0, s.node_id.0)))?;
-                    let v = rt.scene.get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
+                    let v = rt.scene_get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
                     if !track_slots[idx].accepts(v) { return None; }
                     opacity.track_updates.push((idx, v));
                 } else if prop_id == rune_motion::prop::OFFSET.id {
                     if !store.is_moving(node_id, rune_motion::prop::OFFSET) { return None; }
                     let idx = lookup.find(1, offset_slots, multi, (0, node_id.0), |s| (s.source == offset::OffsetSource::Track).then_some((0, s.node_id.0)))?;
-                    let raw = rt.scene.get(node_id, rune_motion::prop::OFFSET)?;
+                    let raw = rt.scene_get(node_id, rune_motion::prop::OFFSET)?;
                     offsets.track_updates.push(rt.plan_offset_step(idx, [raw.x, raw.y])?);
                 } else if prop_id == crate::runtime::motion::props::P_FILL.id {
                     if !store.is_moving(node_id, crate::runtime::motion::props::P_FILL) { return None; }
                     let idx = lookup.find(2, fill_slots, multi, (0, node_id.0), |s| Some((0, s.node_id.0)))?;
                     let fs = &fill_slots[idx];
                     if fs.overlaps_host_dots(rt) { return None; }
-                    let color = rt.scene.get(node_id, crate::runtime::motion::props::P_FILL)?;
+                    let color = rt.scene_get(node_id, crate::runtime::motion::props::P_FILL)?;
                     opacity.fill_updates.push((idx, fs.plan_color(color, rt.paint.srgb_blend)?));
                 } else { return None; }
             }
@@ -268,12 +268,12 @@ fn plan_quiet_tracks(rt: &mut RuntimeCore, opacity: &mut fast::OpacityPlan, offs
             for &(ni, node_id, is_offset) in &rt.frame.last_latch_quiet_tracks {
                 if !is_offset {
                     let idx = lookup.find(3, track_slots, multi, (ni, node_id.0), |s| (s.source == fast::OpacitySource::LiveTween).then_some((s.node, s.node_id.0)))?;
-                    let v = rt.scene.get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
+                    let v = rt.scene_get(node_id, rune_motion::prop::OPACITY)?.clamp(0.0, 1.0);
                     if !track_slots[idx].accepts(v) { return None; }
                     opacity.live_updates.push((idx, v));
                 } else {
                     let idx = lookup.find(4, offset_slots, multi, (ni, node_id.0), |s| (s.source == offset::OffsetSource::LiveTween).then_some((s.node, s.node_id.0)))?;
-                    let raw = rt.scene.get(node_id, rune_motion::prop::OFFSET)?;
+                    let raw = rt.scene_get(node_id, rune_motion::prop::OFFSET)?;
                     offsets.live_updates.push(rt.plan_offset_step(idx, [raw.x, raw.y])?);
                 }
             }

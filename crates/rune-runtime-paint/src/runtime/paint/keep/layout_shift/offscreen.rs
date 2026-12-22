@@ -403,7 +403,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let flags = shift::SHIFT_OFF | if !waiting && !has_round { shift::SHIFT_VIS } else { 0 } | if has_round { shift::INNER_CLIP | shift::INNER_ROUND } else { 0 } | tflags;
             let lv = !waiting && !has_round && !help_open
                 && !(has_active && if d < u64::BITS as usize { (anim_mask & (1u64 << d)) != 0 } else { store.is_node_animating(n.id) })
-                && !(n.vis.press().a > 0.0 && scene.get(n.id, P_PRESS).unwrap_or(0.0) != 0.0);
+                && !(n.vis.press().a > 0.0 && scene_access::get(scene, n.id, P_PRESS).unwrap_or(0.0) != 0.0);
             recs_s[d] = PaintRec {
                 id: n.id, own: own_s[d], inh: enter_inh, epoch: n.epoch, parent_slot: parent.map_or(NONE, |pr| pr as u32),
                 subtree_len: sub_s[d], inst_start: inst_pos, extra_base_and_slot, inst_len: 0, range_mask: 0,
