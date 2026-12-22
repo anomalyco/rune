@@ -5,7 +5,6 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::fmt::Write;
 use std::hash::{BuildHasherDefault, Hasher};
 
 use rune::Shape;
@@ -49,6 +48,38 @@ fn kind_prefix(kind: Kind) -> &'static str {
     }
 }
 
+/// Number of base-10 ASCII digits required to format `value`.
+#[inline]
+fn decimal_len(value: usize) -> usize {
+    (value.checked_ilog10().unwrap_or(0) + 1) as usize
+}
+
+/// Appends `value` formatted as base-10 ASCII digits via a stack buffer.
+#[inline]
+pub(super) fn push_usize(out: &mut String, mut value: usize) {
+    const _: () = assert!(usize::BITS <= 64);
+    let mut buf = [0u8; 20];
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    out.push_str(core::str::from_utf8(&buf[pos..]).unwrap_or(""));
+}
+
+#[inline]
+fn joined_usize(head: &str, sep: &str, value: usize) -> String {
+    let mut out = String::with_capacity(head.len() + sep.len() + decimal_len(value));
+    out.push_str(head);
+    out.push_str(sep);
+    push_usize(&mut out, value);
+    out
+}
+
 /// Which thing a run of drawing belongs to: the `i`th of its kind (named by [`Names`], so a
 /// flowchart node keeps its key when nodes before it come and go), or one named outright.
 #[derive(Clone, Debug, PartialEq)]
@@ -76,26 +107,33 @@ impl Names {
             .map(|e| {
                 let n = seen.entry((e.from, e.to)).or_insert(0);
                 *n += 1;
-                // Known ends copy their names; an unknown end writes `#<index>` (rarely more than 8).
-                let end_len = |i: usize| nodes.get(i).map_or(8, String::len);
+                let from = nodes.get(e.from);
+                let to = nodes.get(e.to);
+                let dup = *n - 1;
                 let mut name = String::with_capacity(
-                    end_len(e.from) + 1 + end_len(e.to) + if *n > 1 { 4 } else { 0 },
+                    from.map_or_else(|| 1 + decimal_len(e.from), String::len)
+                        + 1
+                        + to.map_or_else(|| 1 + decimal_len(e.to), String::len)
+                        + if dup > 0 { 1 + decimal_len(dup) } else { 0 },
                 );
-                match nodes.get(e.from) {
+                match from {
                     Some(s) => name.push_str(s),
                     None => {
-                        write!(name, "#{}", e.from).ok();
+                        name.push('#');
+                        push_usize(&mut name, e.from);
                     }
                 }
                 name.push('>');
-                match nodes.get(e.to) {
+                match to {
                     Some(s) => name.push_str(s),
                     None => {
-                        write!(name, "#{}", e.to).ok();
+                        name.push('#');
+                        push_usize(&mut name, e.to);
                     }
                 }
-                if *n > 1 {
-                    write!(name, "~{}", *n - 1).ok();
+                if dup > 0 {
+                    name.push('~');
+                    push_usize(&mut name, dup);
                 }
                 name
             })
@@ -116,16 +154,15 @@ impl Names {
                     Kind::Frame => &self.frames,
                 };
                 let prefix = kind_prefix(*k);
-                let found = list.get(*i);
-                let mut key = String::with_capacity(prefix.len() + found.map_or(8, String::len));
-                key.push_str(prefix);
-                match found {
-                    Some(name) => key.push_str(name),
-                    None => {
-                        write!(key, "#{i}").ok();
+                match list.get(*i) {
+                    Some(name) => {
+                        let mut key = String::with_capacity(prefix.len() + name.len());
+                        key.push_str(prefix);
+                        key.push_str(name);
+                        (key, *k)
                     }
+                    None => (joined_usize(prefix, "#", *i), *k),
                 }
-                (key, *k)
             }
             Part::Key(k, s) => {
                 let prefix = kind_prefix(*k);
@@ -206,15 +243,16 @@ fn pieces_inner(
     // `seen` once with its output piece slot (avoiding `clone()` and a second probe on unique
     // runs), then transfer it into `Piece::key` after the loop.
     let mut seen: HashMap<String, (usize, Option<usize>)> = HashMap::with_capacity(runs.len());
-    let mut rest_labels = 0;
-    let mut rest_runs = 0;
+    let mut rest_labels = 0usize;
+    let mut rest_runs = 0usize;
     let mut fill_labels = |labels: std::ops::Range<usize>, key: &str, kind: Option<Kind>| {
         for (j, i) in labels.enumerate() {
             label_keys[i] = match kind {
-                Some(k) => (format!("{key}.t{j}"), Some(k)),
+                Some(k) => (joined_usize(key, ".t", j), Some(k)),
                 None => {
+                    let idx = rest_labels;
                     rest_labels += 1;
-                    (format!("t{}", rest_labels - 1), None)
+                    (joined_usize("t", "", idx), None)
                 }
             };
         }
@@ -227,22 +265,19 @@ fn pieces_inner(
             }
             None => {
                 rest_runs += 1;
-                (
-                    if rest_runs == 1 {
-                        "shape".to_owned()
-                    } else {
-                        format!("shape{rest_runs}")
-                    },
-                    None,
-                )
+                let key = if rest_runs == 1 {
+                    "shape".to_owned()
+                } else {
+                    joined_usize("shape", "", rest_runs)
+                };
+                (key, None)
             }
         };
         match seen.entry(run_key) {
             Entry::Occupied(mut entry) => {
                 let n = entry.get().0;
                 entry.get_mut().0 += 1;
-                let mut key = String::with_capacity(entry.key().len() + 4);
-                write!(key, "{}~{n}", entry.key()).ok();
+                let key = joined_usize(entry.key(), "~", n);
                 fill_labels(labels, &key, kind);
                 if let Some(built) = piece(c, ops, key, kind, map, analytic) {
                     pieces.push(built);
