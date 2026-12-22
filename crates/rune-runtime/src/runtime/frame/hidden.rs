@@ -52,7 +52,10 @@ impl RuntimeCore {
             || self.edit.selectable.edge.running()
             || self.scroll.drag_edge.active()
             || self.pointer.autoscroll_active()
-            || self.pointer.hover_dirty
+            // `PointerState::new()` starts with `hover_dirty = true` and `finish_paint_frame`
+            // skips `update_interaction` while no interaction is active; match
+            // `idle_paint_base_eligible`.
+            || (self.pointer.hover_dirty && self.has_active_interaction())
             || self.commit.virtual_fill.resuming(wall)
             || self.commit.virtual_items.fill_resuming(wall)
             || self.motion.scroll_hold_wake().is_some_and(|(d, _)| d <= wall)
@@ -127,7 +130,7 @@ impl RuntimeCore {
             && self.commit.commits == commits0
             && !self.stale()
             && !self.live_pending()
-            && !self.pointer.hover_dirty
+            && (!self.pointer.hover_dirty || !self.has_active_interaction())
             && self.images.all_shown_current()
             && !self.text_epoch_behind()
             && hooks::paint::has_dirty_versioned_shape(self) == dirty_shapes0

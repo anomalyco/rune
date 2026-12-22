@@ -570,6 +570,10 @@ fn loop_step_with_timer_poll_keeps_noop_timers_in_place_and_falls_back_on_work()
     let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
     assert_eq!(c.polls.get(), 1);
     assert_eq!(app.rt().internal_poll_wake_deadline(), None);
+    assert!(
+        app.rt().pointer.hover_dirty && app.rt().pointer.pos.is_none(),
+        "frame 0 without active interaction leaves initial hover_dirty set",
+    );
     let before = (c.views.get(), app.rt().stats.commits, app.rt().paint_count());
     let mut patched = Vec::new();
 
@@ -762,4 +766,25 @@ fn loop_step_with_timer_poll_keeps_noop_timers_in_place_and_falls_back_on_work()
     ktx.cancel_wake(K);
     assert!(!ktx.has_due_wake_at(1.0, 1.005, 0), "cancelled keyed wake is not due");
     assert!(ktx.is_timer_only(), "cancelled keyed wake alone remains timer-only");
+
+    // (h) `hover_dirty` with an active pointer still fails closed so `frame_step` runs
+    // `update_interaction`, after which subsequent due no-op timers stay on `loop_step`.
+    let (start, mut clock, mut app, c) = make(Cycle::DISPLAY_RATE, 0);
+    app.rt_mut().pointer.pos = Some((4.0, 4.0));
+    let mut patched = Vec::new();
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.055);
+    let at1 = start + Duration::from_millis(16);
+    assert_eq!(
+        super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at1, &mut patched),
+        Err("timer due"),
+    );
+    assert_eq!(c.polls.get(), 1, "active hover_dirty must skip pre-poll");
+    let _ = app.clock_advance(&mut clock, at1, false);
+    assert_eq!(c.polls.get(), 2);
+    assert!(!app.rt().pointer.hover_dirty);
+    app.rt_mut().frame.test_clock_mut().expect("test clock").seek(0.110);
+    let at2 = at1 + Duration::from_millis(16);
+    super::loop_step_with_timer_poll_into(&mut clock, &mut *app, at2, &mut patched)
+        .expect("clean active pointer resumes loop_step on next due no-op timer");
+    assert_eq!(c.polls.get(), 3);
 }
