@@ -71,9 +71,11 @@ impl PendingScan {
 
 /// Applies watcher-reported `paths` incrementally to `snapshot` via [`scan_incremental_paths`],
 /// falling back to a full [`scan_sources_arc`] walk on `None` (`FullRescan`), directory events,
-/// or deleted prefixes that match tracked keys in `snapshot`.
+/// or non-directory paths (missing, replaced by a regular file, or replaced by a symlink) whose
+/// prefix matches tracked keys in `snapshot`.
 ///
-/// Mirrors the fallback rules in `dev::cdylib::scan_cdylib_changes`.
+/// Mirrors `dev::cdylib::scan_cdylib_changes`, and also triggers a full scan when a tracked
+/// directory is replaced in place by a non-directory.
 pub(super) fn scan_layout_changes(
     layout: &ProjectLayout,
     cache: &mut FileCache,
@@ -84,7 +86,9 @@ pub(super) fn scan_layout_changes(
         let mut candidates: Vec<(String, PathBuf)> = Vec::with_capacity(changed_paths.len());
         let mut needs_full = false;
         for path in changed_paths {
-            if path.is_dir() {
+            let is_real_dir = fs::symlink_metadata(path)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_dir());
+            if is_real_dir {
                 needs_full = true;
                 break;
             }
@@ -92,7 +96,9 @@ pub(super) fn scan_layout_changes(
                 continue;
             };
             let dir_prefix = [key.as_str(), "/"].concat();
-            if !path.exists() && snapshot.keys().any(|k| k.starts_with(dir_prefix.as_str())) {
+            let has_tracked_descendant =
+                snapshot.keys().any(|k| k.starts_with(dir_prefix.as_str()));
+            if has_tracked_descendant {
                 needs_full = true;
                 break;
             }
@@ -242,7 +248,9 @@ impl ProjectLayout {
         // On symlinked temp roots or workspaces, notify may report a
         // non-canonical path while `self.base` is canonicalized. Canonicalize the path (or its
         // parent when the file was just deleted) as a fallback.
-        if let Ok(canon) = fs::canonicalize(&stripped) {
+        let is_symlink =
+            fs::symlink_metadata(&stripped).is_ok_and(|meta| meta.file_type().is_symlink());
+        if !is_symlink && let Ok(canon) = fs::canonicalize(&stripped) {
             let canon = crate::config::strip_windows_verbatim(canon);
             if let Ok(rel) = canon.strip_prefix(&self.base) {
                 return Some(glob::normalize_rel(&rel.to_string_lossy()));

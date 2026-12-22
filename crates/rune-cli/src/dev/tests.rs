@@ -631,6 +631,84 @@ fn scan_layout_changes_falls_back_on_deleted_directory_prefix() {
 }
 
 #[test]
+fn scan_layout_changes_falls_back_when_directory_replaced_by_file() {
+    let tmp = DevTempDir::new("dir-to-file");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    let item = sub.join("item.rs");
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(&item, "pub fn item() {}\n").unwrap();
+
+    let sub2 = root.join("src/sub2");
+    fs::create_dir_all(&sub2).unwrap();
+    let leaf = sub2.join("leaf.rs");
+    fs::write(&leaf, "pub fn leaf() {}\n").unwrap();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let mut cache = FileCache::default();
+    let mut snapshot = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    // Replace `src/sub` directory with a regular file and deliver both paths in one event batch.
+    fs::remove_dir_all(&sub).unwrap();
+    fs::write(&sub, "pub fn sub_file() {}\n").unwrap();
+    let diff = scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[item, sub])).unwrap();
+    assert_eq!(diff.removed, svec(&["external/src/sub/item.rs"]));
+    assert_eq!(diff.added, svec(&["external/src/sub"]));
+    assert!(!snapshot.contains_key("external/src/sub/item.rs"));
+    assert_eq!(
+        snapshot["external/src/sub"].as_ref(),
+        b"pub fn sub_file() {}\n"
+    );
+    assert!(snapshot.contains_key("external/src/main.rs"));
+
+    // Even if only the former child path is delivered, `scan_incremental_paths` clears it without
+    // stalling on `NotADirectory`.
+    fs::remove_dir_all(&sub2).unwrap();
+    fs::write(&sub2, "pub fn sub2_file() {}\n").unwrap();
+    let child_only =
+        scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[leaf])).unwrap();
+    assert_eq!(child_only.removed, svec(&["external/src/sub2/leaf.rs"]));
+    assert!(!snapshot.contains_key("external/src/sub2/leaf.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_layout_changes_falls_back_when_directory_replaced_by_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = DevTempDir::new("dir-to-symlink");
+    let root = tmp.path();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    fs::write(root.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(sub.join("item.rs"), "pub fn item() {}\n").unwrap();
+    let outside_tmp = DevTempDir::new("dir-to-symlink-target");
+    let outside = outside_tmp.path().to_path_buf();
+
+    let layout = discover_layout(&root.join("Cargo.toml")).unwrap();
+    let mut cache = FileCache::default();
+    let mut snapshot = scan_sources_arc(&mut cache, &layout.source_entries()).unwrap();
+
+    fs::remove_dir_all(&sub).unwrap();
+    symlink(&outside, &sub).unwrap();
+    let diff = scan_layout_changes(&layout, &mut cache, &mut snapshot, Some(&[sub])).unwrap();
+    assert_eq!(diff.removed, svec(&["external/src/sub/item.rs"]));
+    assert!(!snapshot.contains_key("external/src/sub/item.rs"));
+    assert!(snapshot.contains_key("external/src/main.rs"));
+}
+
+#[test]
 fn sync_mirror_and_classify_change_match_between_snapshot_and_arc_snapshot() {
     let base: &[(&str, &str)] = &[
         (

@@ -334,13 +334,21 @@ pub fn scan_incremental_paths(
         }
         let meta = match fs::symlink_metadata(path) {
             Ok(m) => m,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
                 ops.push(PendingOp::Remove(key.clone()));
                 continue;
             }
             Err(err) => return Err(err),
         };
         if meta.file_type().is_symlink() || !meta.is_file() {
+            if baseline.contains_key(key) || cache.entries.contains_key(key) {
+                ops.push(PendingOp::Remove(key.clone()));
+            }
             continue;
         }
         let before = FileStamp::from_meta(&meta);

@@ -721,3 +721,95 @@ fn scan_sources_arc_leaves_cache_untouched_when_read_fails_mid_scan() {
     assert!(!cache.entries.contains_key("external/src/new.rs"));
     assert!(!cache.entries.contains_key("external/src/unreadable_dir"));
 }
+
+#[test]
+fn scan_incremental_paths_removes_child_when_parent_becomes_file() {
+    let tmp = TempDir::new("parent-to-file");
+    let root = tmp.path();
+    let sub = root.join("src/sub");
+    fs::create_dir_all(&sub).unwrap();
+    let leaf = sub.join("leaf.rs");
+    fs::write(&leaf, "pub fn leaf() {}\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(
+        &mut cache,
+        &[("external/src/sub/leaf.rs".to_string(), leaf.clone())],
+    )
+    .unwrap();
+
+    fs::remove_dir_all(&sub).unwrap();
+    fs::write(&sub, "pub fn file() {}\n").unwrap();
+
+    let diff = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[("external/src/sub/leaf.rs".to_string(), leaf)],
+    )
+    .unwrap();
+    assert!(diff.added.is_empty());
+    assert!(diff.modified.is_empty());
+    assert_eq!(diff.removed, vec!["external/src/sub/leaf.rs"]);
+    assert!(!baseline.contains_key("external/src/sub/leaf.rs"));
+    assert!(!cache.entries.contains_key("external/src/sub/leaf.rs"));
+}
+
+#[cfg(unix)]
+#[test]
+fn scan_incremental_paths_removes_tracked_file_replaced_by_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = TempDir::new("file-to-symlink");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    let main_rs = root.join("src/main.rs");
+    let view_rs = root.join("src/view.rs");
+    let dangling_rs = root.join("src/dangling.rs");
+    let target_rs = root.join("src/target.rs");
+    fs::write(&main_rs, "fn main() {}\n").unwrap();
+    fs::write(&view_rs, "pub fn v() -> u32 { 1 }\n").unwrap();
+    fs::write(&dangling_rs, "pub fn d() {}\n").unwrap();
+    fs::write(&target_rs, "pub fn v() -> u32 { 2 }\n").unwrap();
+
+    let mut cache = FileCache::default();
+    let mut baseline = scan_sources_arc(
+        &mut cache,
+        &[
+            ("external/src/dangling.rs".to_string(), dangling_rs.clone()),
+            ("external/src/main.rs".to_string(), main_rs),
+            ("external/src/view.rs".to_string(), view_rs.clone()),
+        ],
+    )
+    .unwrap();
+
+    fs::remove_file(&view_rs).unwrap();
+    symlink(&target_rs, &view_rs).unwrap();
+    fs::remove_file(&dangling_rs).unwrap();
+    symlink(root.join("src/missing_target.rs"), &dangling_rs).unwrap();
+    let untracked_link = root.join("src/untracked_link.rs");
+    symlink(&target_rs, &untracked_link).unwrap();
+
+    let diff = scan_incremental_paths(
+        &mut cache,
+        &mut baseline,
+        &[
+            ("external/src/view.rs".to_string(), view_rs),
+            ("external/src/dangling.rs".to_string(), dangling_rs),
+            ("external/src/untracked_link.rs".to_string(), untracked_link),
+        ],
+    )
+    .unwrap();
+    assert!(diff.added.is_empty());
+    assert!(diff.modified.is_empty());
+    assert_eq!(
+        diff.removed,
+        vec!["external/src/view.rs", "external/src/dangling.rs"]
+    );
+    assert!(!baseline.contains_key("external/src/view.rs"));
+    assert!(!cache.entries.contains_key("external/src/view.rs"));
+    assert!(!baseline.contains_key("external/src/dangling.rs"));
+    assert!(!cache.entries.contains_key("external/src/dangling.rs"));
+    assert!(!baseline.contains_key("external/src/untracked_link.rs"));
+    assert!(baseline.contains_key("external/src/main.rs"));
+    assert!(cache.entries.contains_key("external/src/main.rs"));
+}
