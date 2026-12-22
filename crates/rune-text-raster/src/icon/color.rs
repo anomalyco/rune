@@ -711,7 +711,7 @@ fn rasterize(
                     .and_then(|d| render_doc(&d, px, current_rgba, one_rgb, stroke_scale))
             };
             if let Some((rw, rh, bytes)) = rendered {
-                target.set_gpu_only(rw, rh, bytes);
+                target.restore_gpu_only(rw, rh, bytes);
             }
             // On failure, `reload_episode` stays latched so a failing reload never loops per frame.
         });

@@ -660,7 +660,7 @@ impl ImageAtlas {
                     }
                     if allow_reload {
                         pixels.inner.request_gpu_only_reload();
-                        if pixels.inner.generation.load(Ordering::Acquire) != generation { return self.place_at_inner(pixels, drawn, now, filter, on_copy_row, false); }
+                        if pixels.inner.generation.load(Ordering::Acquire) != generation || !pixels.inner.is_gpu_only_released() { return self.place_at_inner(pixels, drawn, now, filter, on_copy_row, false); }
                     }
                     return None;
                 }

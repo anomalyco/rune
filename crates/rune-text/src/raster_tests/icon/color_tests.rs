@@ -305,3 +305,54 @@ fn gpu_only_color_icon_reloads_synchronously_on_second_atlas_and_after_doc_evict
     atlas1.drain_page_uploads(pl.page, false, |_, _, _, _, _| {});
     assert!(!large_px.rgba().is_empty(), "oversized dynamic SVG keeps CPU bytes via Pixels::set");
 }
+
+#[cfg(feature = "svg")]
+#[test]
+fn gpu_only_color_icon_restore_preserves_generation_and_existing_atlas_slot() {
+    let mut text = TextSystem::default();
+    let px = text.color_icon(&OWN, 16, Color::WHITE, false).expect("own icon").clone();
+    let orig_sig = px.signature();
+
+    let mut atlas1 = ImageAtlas::default();
+    atlas1.set_backing(Backing::Gpu);
+    let p1 = atlas1.place(&px, [16.0, 16.0]).expect("place on first atlas");
+    atlas1.drain_page_uploads(p1.page, false, |_, _, _, _, _| {});
+    assert!(px.rgba().is_empty(), "GPU upload releases color-icon CPU bytes");
+    atlas1.end_frame();
+    assert!(atlas1.all_shown_current());
+
+    let mut atlas2 = ImageAtlas::default();
+    atlas2.set_backing(Backing::Gpu);
+    let p2 = atlas2.place(&px, [16.0, 16.0]).expect("second atlas places synchronously");
+    assert_eq!(px.signature(), orig_sig, "color-icon restore preserves generation");
+    assert!(atlas1.all_shown_current(), "first atlas slot stays valid across second-atlas reload");
+    let mut got2 = None;
+    atlas2.drain_page_uploads(p2.page, false, |_, _, _, _, b| got2 = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got2, Some([0, 0xff, 0, 255]));
+    assert!(px.rgba().is_empty());
+    atlas2.end_frame();
+
+    assert_eq!(atlas1.place(&px, [16.0, 16.0]), Some(p1));
+    assert!(!atlas1.page_needs_upload(p1.page));
+
+    text.begin_frame();
+    let _ = text.rest();
+    assert_eq!(text.raster.color_icons.docs_estimated_bytes(), 0);
+    let mut atlas3 = ImageAtlas::default();
+    atlas3.set_backing(Backing::Gpu);
+    let p3 = atlas3.place(&px, [16.0, 16.0]).expect("third atlas places after doc eviction");
+    assert_eq!(px.signature(), orig_sig, "recompiled restore preserves generation");
+    assert!(atlas2.all_shown_current(), "second atlas slot stays valid across doc-eviction reload");
+    let mut got3 = None;
+    atlas3.drain_page_uploads(p3.page, false, |_, _, _, _, b| got3 = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got3, Some([0, 0xff, 0, 255]));
+    assert!(px.rgba().is_empty());
+
+    atlas1.invalidate();
+    assert_eq!(px.signature(), orig_sig, "invalidation restore preserves generation");
+    assert!(!px.rgba().is_empty(), "invalidate triggers synchronous restore_gpu_only");
+    let mut got1 = None;
+    atlas1.drain_page_uploads(p1.page, true, |_, _, _, _, b| got1 = Some([b[0], b[1], b[2], b[3]]));
+    assert_eq!(got1, Some([0, 0xff, 0, 255]));
+    assert!(px.rgba().is_empty());
+}
