@@ -110,6 +110,21 @@ pub(crate) fn gaussian_blur(
     std_y: f32,
     budget: &mut CompileBudget,
 ) -> Result<Pixmap, SvgError> {
+    gaussian_blur_inner(src, std_x, std_y, true, budget)
+}
+
+pub(super) fn gaussian_blur_no_acc(
+    src: &Pixmap,
+    std_x: f32,
+    std_y: f32,
+    budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
+    gaussian_blur_inner(src, std_x, std_y, false, budget)
+}
+
+fn gaussian_blur_inner(
+    src: &Pixmap, std_x: f32, std_y: f32, allow_row_acc: bool, budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
     let expected_len = validate_blur(src, std_x, std_y)?;
     let (width, height) = (src.width(), src.height());
     let (w, h) = (width as usize, height as usize);
@@ -147,7 +162,7 @@ pub(crate) fn gaussian_blur(
             return Err(e);
         }
     };
-    run_box_blur(Some(src.data()), &mut buf, &mut tmp, (w, h), (dx, dy), budget);
+    run_box_blur(Some(src.data()), &mut buf, &mut tmp, (w, h), (dx, dy), allow_row_acc, budget);
     finish_blur(width, height, buf, tmp, byte_len, budget)
 }
 
@@ -158,6 +173,18 @@ pub(crate) fn gaussian_blur(
 /// `Err`, drops `src` (and `tmp` if allocated) and releases `src`'s charge so nothing leaks.
 pub(super) fn gaussian_blur_owned(
     src: Pixmap, std_x: f32, std_y: f32, budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
+    gaussian_blur_owned_inner(src, std_x, std_y, true, budget)
+}
+
+pub(super) fn gaussian_blur_owned_no_acc(
+    src: Pixmap, std_x: f32, std_y: f32, budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
+    gaussian_blur_owned_inner(src, std_x, std_y, false, budget)
+}
+
+fn gaussian_blur_owned_inner(
+    src: Pixmap, std_x: f32, std_y: f32, allow_row_acc: bool, budget: &mut CompileBudget,
 ) -> Result<Pixmap, SvgError> {
     let owned_len = src.data().len() as u64;
     let expected_len = match validate_blur(&src, std_x, std_y) {
@@ -179,7 +206,7 @@ pub(super) fn gaussian_blur_owned(
         Err(e) => return Err(fail_owned(src, byte_len.saturating_mul(2), budget, e)),
     };
     let mut buf = src.into_data();
-    run_box_blur(None, &mut buf, &mut tmp, (w, h), (dx, dy), budget);
+    run_box_blur(None, &mut buf, &mut tmp, (w, h), (dx, dy), allow_row_acc, budget);
     finish_blur(width, height, buf, tmp, byte_len, budget)
 }
 
@@ -212,6 +239,11 @@ fn validate_blur(src: &Pixmap, std_x: f32, std_y: f32) -> Result<usize, SvgError
 }
 
 #[inline]
+pub(super) fn blur_diameters(std_x: f32, std_y: f32, w: u32, h: u32) -> (usize, usize) {
+    (blur_diameter(std_x, w as usize), blur_diameter(std_y, h as usize))
+}
+
+#[inline]
 fn blur_diameter(std_dev: f32, extent: usize) -> usize {
     if std_dev <= 0.0 || extent <= 1 {
         return 1;
@@ -221,7 +253,7 @@ fn blur_diameter(std_dev: f32, extent: usize) -> usize {
 
 fn run_box_blur(
     src: Option<&[u8]>, buf: &mut Vec<u8>, tmp: &mut Vec<u8>,
-    dims: (usize, usize), diameters: (usize, usize), budget: &mut CompileBudget,
+    dims: (usize, usize), diameters: (usize, usize), allow_row_acc: bool, budget: &mut CompileBudget,
 ) {
     let ((w, h), (dx, dy)) = (dims, diameters);
     let band = if dx > 1 {
@@ -235,7 +267,7 @@ fn run_box_blur(
         // Skip the optional `16 * w`-byte accumulator when `h < 4` (`16 * w > 4 * w * h`), so a
         // saved plane cannot let an oversized accumulator fit and exceed the prior peak or
         // cumulative budget (and `<= 3`-row column-major passes avoid extra scratch).
-        let mut row_acc = if h >= 4 {
+        let mut row_acc = if allow_row_acc && h >= 4 {
             try_acquire_row_acc(w, budget)
         } else {
             None
@@ -261,6 +293,20 @@ pub(crate) fn drop_shadow(
     color: [u8; 4],
     budget: &mut CompileBudget,
 ) -> Result<Pixmap, SvgError> {
+    drop_shadow_inner(src, [dx, dy], [std_x, std_y], color, true, budget)
+}
+
+pub(super) fn drop_shadow_no_acc(
+    src: &Pixmap, offset: [f32; 2], sigma: [f32; 2], color: [u8; 4], budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
+    drop_shadow_inner(src, offset, sigma, color, false, budget)
+}
+
+fn drop_shadow_inner(
+    src: &Pixmap, offset: [f32; 2], sigma: [f32; 2], color: [u8; 4], allow_row_acc: bool,
+    budget: &mut CompileBudget,
+) -> Result<Pixmap, SvgError> {
+    let ([dx, dy], [std_x, std_y]) = (offset, sigma);
     if !dx.is_finite() || !dy.is_finite() || !std_x.is_finite() || !std_y.is_finite() {
         return Err(SvgError::new("SVG drop-shadow parameter is non-finite"));
     }
@@ -321,7 +367,7 @@ pub(crate) fn drop_shadow(
     }
 
     let mut out = if std_x > 0.0 || std_y > 0.0 {
-        gaussian_blur_owned(shadow, std_x, std_y, budget)?
+        gaussian_blur_owned_inner(shadow, std_x, std_y, allow_row_acc, budget)?
     } else {
         shadow
     };

@@ -962,3 +962,25 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
     assert!(pm_state.supply_sub_render(must_some(Pixmap::new(4, 4)), plane * 2, &mut bm).is_err());
     assert_eq!((pm_state.extra_live_bytes, bm.live_alloc_bytes), (0, 0));
 }
+
+#[test]
+fn early_retirement_preserves_cumulative_blur_budget() {
+    let src = must_some(Pixmap::from_premul_vec(4, 4, [120, 80, 40, 255].repeat(16)));
+    let cap = src.data().len() as u64 * 3; // 192 B live, 768 B cumulative churn cap
+    let mut rb = CompileBudget::root();
+    let want = must_ok(blur::gaussian_blur(&src, 0.0, 1.0, &mut rb));
+    let blurs = empty_plan(vec![
+        mk_prim(FilterPrimKind::GaussianBlur { input: FilterInput::SourceGraphic, std_x: 0.0, std_y: 1.0 }, None, ColorInterp::SRgb);
+        5
+    ]);
+    let (out, b) = run_plan(&src, &blurs, Some(cap));
+    assert_eq!((out, b.peak_alloc_bytes, b.alloc_bytes_used), (want, cap, 704));
+
+    let want_ds = must_ok(blur::drop_shadow(&src, 0.0, 0.0, 0.0, 1.0, [0, 0, 0, 255], &mut rb));
+    let shadows = empty_plan(vec![
+        mk_prim(FilterPrimKind::DropShadow { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0, std_x: 0.0, std_y: 1.0, color: [0, 0, 0, 255] }, None, ColorInterp::SRgb);
+        5
+    ]);
+    let (ds_out, bds) = run_plan(&src, &shadows, Some(cap));
+    assert_eq!((ds_out, bds.peak_alloc_bytes, bds.alloc_bytes_used), (want_ds, cap, 704));
+}
