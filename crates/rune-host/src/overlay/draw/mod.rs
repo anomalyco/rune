@@ -66,6 +66,8 @@ impl OverlayCore {
             self.drain_hidden(app);
             return false;
         }
+        #[cfg(target_os = "windows")]
+        self.sync_win32_occlusion(app, false);
         #[cfg(not(target_os = "macos"))]
         if self.presence.occluded() {
             if self.after_committed.has_waiting_commit() {
@@ -539,6 +541,26 @@ impl OverlayCore {
         if occluded != self.presence.occluded() {
             self.occluded(app, occluded);
         }
+    }
+
+    /// Windows: reconciles `OverlayWindow` shell/session occlusion and `session_lock` inactivity
+    /// against `Presence`. Pass `refresh = true` on `WakeEvent::SessionRevalidate` so the cached
+    /// per-HWND bit is re-sampled without waiting for a follow-up Win32 message.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn sync_win32_occlusion(&mut self, app: &mut dyn OverlayApp, refresh: bool) {
+        if self.closed || !self.presence.drawing() || !self.is_live() {
+            return;
+        }
+        let native_occluded = self.native.as_ref().is_some_and(|native| {
+            if refresh {
+                native.refresh_system_occluded()
+            } else {
+                let _ = native.take_system_occluded_change();
+                native.system_occluded()
+            }
+        });
+        let occluded = crate::platform::win32::session_lock::is_session_inactive() || native_occluded;
+        self.handle_occluded_event(app, occluded);
     }
 
     /// Records whether the shown overlay is on screen. Occluded, it stops its pacing,

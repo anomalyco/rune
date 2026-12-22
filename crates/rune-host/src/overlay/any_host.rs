@@ -300,6 +300,8 @@ impl AnyHost for OverlayHost {
             self.core.close_after_committed(&mut *self.app);
             return;
         }
+        #[cfg(target_os = "windows")]
+        if matches!(event, WakeEvent::SessionRevalidate) { self.core.sync_win32_occlusion(&mut *self.app, true); return; }
         self.core.meter.waited();
         #[cfg(target_os = "windows")]
         if let WakeEvent::FrameSlot(_, ticket) = event
@@ -529,6 +531,8 @@ impl AnyHost for OverlayHost {
         // Pump completed X11 drag-out outcomes and standalone file dialogs whether shown or hidden.
         core.drag_ends_due(app);
         let _ = core.file_dialog_due(app);
+        #[cfg(target_os = "windows")]
+        core.sync_win32_occlusion(app, false);
         // A fading-out overlay takes no input; it only draws its exit.
         if !core.presence.shown() {
             if !core.dialog_suspend.is_suspended() {

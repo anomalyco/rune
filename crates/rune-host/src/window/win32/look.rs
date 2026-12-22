@@ -39,8 +39,9 @@ use crate::window::state::Life;
 #[doc(hidden)] pub enum LookEvent {
     /// A frame is about to draw, or a covered window's look again is due.
     Frame { now: Instant },
-    /// A look found the window seen or not; `moving`: motion is on screen.
-    Found { seen: bool, moving: bool, now: Instant },
+    /// A look found the window seen or not; `moving`: motion is on screen; `shell_hidden`:
+    /// minimized, DWM shell/inherited cloaked, or in an inactive session (`0` polling needed).
+    Found { seen: bool, moving: bool, shell_hidden: bool, now: Instant },
     /// The window's own event: the next frame looks.
     Stale,
 }
@@ -58,9 +59,9 @@ impl Look {
             (Look::Seen { at }, LookEvent::Frame { now }) if now < at + FRESH => (self, LookEffect::None),
             (_, LookEvent::Frame { .. }) => (self, LookEffect::Look),
             (_, LookEvent::Found { seen: true, now, .. }) => (Look::Seen { at: now }, LookEffect::None),
-            (state, LookEvent::Found { seen: false, moving, now }) => {
+            (state, LookEvent::Found { seen: false, moving, shell_hidden, now }) => {
                 let wait = match state { Look::Covered { again: Some((_, wait)) } => (wait * 2).min(AGAIN_MAX), _ => AGAIN };
-                (Look::Covered { again: moving.then(|| (now + wait, wait)) }, LookEffect::None)
+                (Look::Covered { again: (moving && !shell_hidden).then(|| (now + wait, wait)) }, LookEffect::None)
             }
             (_, LookEvent::Stale) => (Look::Due, LookEffect::None),
         }
@@ -89,15 +90,25 @@ impl crate::window::host::Host {
         let now = crate::time::now();
         if crate::platform::win32::session_lock::is_session_inactive() {
             w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Defer);
-            self.look_found(false, false, now);
+            self.look_found(false, false, true, now);
             return;
         }
         let (look, effect) = w.native.look.step(LookEvent::Frame { now });
         w.native.look = look;
         if effect == LookEffect::None { return; }
-        let seen = crate::platform::win32::occlusion::look(&w.window) == crate::platform::win32::occlusion::Found::Seen;
-        let moving = self.app.rt().loops_shown();
-        self.look_found(seen, moving, now);
+        let (seen, shell_hidden) = match crate::platform::win32::occlusion::look(&w.window) {
+            crate::platform::win32::occlusion::Found::Seen => (true, false),
+            crate::platform::win32::occlusion::Found::Covered => (false, false),
+            crate::platform::win32::occlusion::Found::ShellHidden => (false, true),
+        };
+        if shell_hidden {
+            w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Defer);
+            if let Some(hwnd) = crate::platform::win32::hwnd(&w.window) {
+                let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd);
+            }
+        }
+        let moving = !shell_hidden && self.app.rt().loops_shown();
+        self.look_found(seen, moving, shell_hidden, now);
     }
 
     /// The window's own event: its next frame looks.
@@ -108,14 +119,16 @@ impl crate::window::host::Host {
     /// The pointer reached the window, so some of it shows: no look needed.
     #[doc(hidden)] pub fn sighted(&mut self) {
         if self.win.is_none() { return; }
-        self.look_found(true, false, crate::time::now());
+        self.look_found(true, false, false, crate::time::now());
     }
 
-    fn look_found(&mut self, seen: bool, moving: bool, now: Instant) {
+    fn look_found(&mut self, seen: bool, moving: bool, shell_hidden: bool, now: Instant) {
         let Some(w) = self.win.as_mut() else { return };
-        w.native.look = w.native.look.step(LookEvent::Found { seen, moving, now }).0;
+        w.native.look = w.native.look.step(LookEvent::Found { seen, moving, shell_hidden, now }).0;
         if seen && !self.life.covered() {
             w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Drawn);
+        } else if !seen && !shell_hidden && self.life.covered() && !w.minimized() {
+            w.covered_draw = w.covered_draw.step(super::covered_draw::CoveredDrawEvent::Resume(now));
         }
         if self.life.covered_by(crate::window::state::Cover::Windows) != seen { return; }
         // Covered mid-move: land, so the window comes back at its new place.

@@ -129,21 +129,48 @@ impl Host {
         // What says whether other windows cover it (`look`): the pointer reaching it shows some
         // of it; its own move, size or focus makes the next frame look.
         #[cfg(target_os = "windows")]
-        match &event {
-            WindowEvent::CursorMoved { .. }
-            | WindowEvent::CursorEntered { .. }
-            | WindowEvent::MouseInput { .. }
-            | WindowEvent::MouseWheel { .. } => self.sighted(),
-            // Preserve the 250 ms occlusion throttle during interactive drags/resizes instead of
-            // walking the desktop z-order on every frame while the modal loop captures the pointer.
-            WindowEvent::Moved(_) | WindowEvent::Resized(_)
-                if self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window)) => {}
-            WindowEvent::Focused(true)
-            | WindowEvent::Moved(_)
-            | WindowEvent::Resized(_)
-            | WindowEvent::ScaleFactorChanged { .. }
-            | WindowEvent::ScreenChanged => self.look_stale(),
-            _ => {}
+        {
+            let _ = self.reconcile_win32_system_occluded(event_loop);
+            if self.life.finished() || self.win.is_none() {
+                return;
+            }
+            match &event {
+                WindowEvent::CursorMoved { .. }
+                | WindowEvent::CursorEntered { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. } => {
+                    if self.life.covered_by(Cover::System)
+                        && let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window))
+                    {
+                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd);
+                        let _ = self.reconcile_win32_system_occluded(event_loop);
+                        if self.life.finished() || self.win.is_none() {
+                            return;
+                        }
+                    }
+                    self.sighted();
+                }
+                // Preserve the 250 ms occlusion throttle during interactive drags/resizes instead of
+                // walking the desktop z-order on every frame while the modal loop captures the pointer.
+                WindowEvent::Moved(_) | WindowEvent::Resized(_)
+                    if self.win.as_ref().is_some_and(|w| crate::platform::win32::in_size_move(&w.window)) => {}
+                WindowEvent::Focused(false) => {
+                    self.look_stale();
+                    if self.life.shown()
+                        && !self.life.covered()
+                        && self.idle
+                        && self.look_and_flush_rest(event_loop)
+                    {
+                        return;
+                    }
+                }
+                WindowEvent::Focused(true)
+                | WindowEvent::Moved(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::ScaleFactorChanged { .. }
+                | WindowEvent::ScreenChanged => self.look_stale(),
+                _ => {}
+            }
         }
         #[cfg(target_os = "macos")]
         if self.life.covered_by(Cover::System)
@@ -701,6 +728,48 @@ impl Host {
         if let Some((wx, wy)) = pt {
             self.show_macos_lookup_at(wx, wy);
         }
+    }
+
+    /// Windows: drains any latched shell/session occlusion edge from `dpi_drag` and updates
+    /// `Cover::System`, `Look`, and `CoveredDraw`. Returns `true` when an uncover ran `look_and_flush_rest`.
+    #[cfg(target_os = "windows")]
+    #[doc(hidden)] pub fn reconcile_win32_system_occluded(&mut self, event_loop: &ActiveEventLoop) -> bool {
+        let Some(hwnd) = self.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) else { return false };
+        let Some(occluded) = crate::platform::win32::dpi_drag::take_system_occluded_change(hwnd) else { return false };
+        if !self.life.shown() || self.life.finished() || self.poll_gpu_loss() || self.life.covered_by(Cover::System) == occluded {
+            return false;
+        }
+        let was_covered = self.life.covered();
+        if occluded {
+            if let Some(l) = self.win.as_mut() {
+                l.native.tooltip.hide();
+                l.native.look = l.native.look.step(crate::window::win32::look::LookEvent::Found {
+                    seen: false, moving: false, shell_hidden: true, now: crate::time::now(),
+                }).0;
+                l.covered_draw = l.covered_draw.step(crate::window::win32::covered_draw::CoveredDrawEvent::Defer);
+            }
+            self.land_frame();
+            self.land_opacity_if_occluded();
+        }
+        if self.dispatch_window_event_hook(event_loop, &WindowEvent::Occluded(occluded)) { return false; }
+        self.placement_watch.mark_dirty();
+        crate::marks::mark(if occluded { "window.covered" } else { "window.uncovered" });
+        let rest_before = self.rest;
+        self.set_cover(Cover::System, occluded);
+        let uncovered_looked = !occluded && self.life.shown();
+        if uncovered_looked {
+            self.look_stale();
+            if self.look_and_flush_rest(event_loop) { return true; }
+        }
+        if cover_transition_uncovered(was_covered, self.life.covered()) && let Some(w) = self.win.as_mut() {
+            w.damage.reset();
+        }
+        if occluded && self.flush_rest_if_ran(event_loop, rest_before) { return false; }
+        if self.release_gpu_minimized.is_some() {
+            if occluded && self.is_minimized_now() { self.note_window_minimized(crate::time::now()); }
+            else if !occluded { self.note_window_restored(); }
+        }
+        uncovered_looked
     }
 }
 

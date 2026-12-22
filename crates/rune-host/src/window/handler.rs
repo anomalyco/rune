@@ -237,6 +237,13 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "windows")]
+        {
+            let proxy = self.proxy.clone();
+            crate::platform::win32::dpi_drag::set_occlusion_waker(std::sync::Arc::new(move || {
+                proxy.send_event(WakeEvent::Turn).ok();
+            }));
+        }
         self.resume_hosts(event_loop);
     }
 
@@ -370,9 +377,20 @@ impl ApplicationHandler<WakeEvent> for Windows {
                                 window_host.in_turn(|h| {
                                     if !inactive {
                                         h.revalidate_surface();
-                                        h.look_stale();
                                     }
-                                    h.look_and_flush_rest(event_loop);
+                                    if let Some(hwnd) = h.win.as_ref().and_then(|w| crate::platform::win32::hwnd(&w.window)) {
+                                        let _ = crate::platform::win32::dpi_drag::refresh_system_occluded(hwnd);
+                                    }
+                                    let uncovered_looked = h.reconcile_win32_system_occluded(event_loop);
+                                    if h.life.finished() || event_loop.exiting() {
+                                        return;
+                                    }
+                                    if !uncovered_looked {
+                                        if !inactive {
+                                            h.look_stale();
+                                        }
+                                        let _ = h.look_and_flush_rest(event_loop);
+                                    }
                                     if !inactive && let Some(w) = h.win.as_mut() {
                                         let event = if h.life.shown() && h.life.covered() && !w.minimized() {
                                             crate::window::win32::covered_draw::CoveredDrawEvent::Resume(crate::time::now())
@@ -382,6 +400,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
                                         w.covered_draw = w.covered_draw.step(event);
                                     }
                                 });
+                            } else if !host.finished() {
+                                host.user_event(event_loop, WakeEvent::SessionRevalidate);
                             }
                             if event_loop.exiting() {
                                 break;
@@ -555,6 +575,21 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "windows")]
+        if crate::platform::win32::dpi_drag::take_any_system_occluded_pending() {
+            self.guard(event_loop, |this| {
+                for host in this.hosts.iter_mut().flatten() {
+                    if let Some(window_host) = host.as_inspect_host()
+                        && !window_host.life.finished()
+                    {
+                        let _ = window_host.in_turn(|h| h.reconcile_win32_system_occluded(event_loop));
+                    }
+                    if event_loop.exiting() {
+                        break;
+                    }
+                }
+            });
+        }
         self.finish_event_loop_turn(event_loop);
     }
 
@@ -596,6 +631,8 @@ impl ApplicationHandler<WakeEvent> for Windows {
     }
 
     fn exiting(&mut self, event_loop: &ActiveEventLoop) {
+        #[cfg(target_os = "windows")]
+        crate::platform::win32::dpi_drag::clear_occlusion_waker();
         self.exit_hosts(event_loop);
     }
 }
