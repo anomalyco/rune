@@ -16,7 +16,7 @@ use super::*;
 #[doc(hidden)] pub use flags::{NodeFlags, NodeGeomFlags, NodeLayoutFlags};
 #[doc(hidden)] pub use solve_meta::{SCAN_ASPECT_FIT, SCAN_AUTO_LINE_WIDGETS, SCAN_SECURE, SCAN_TRAILING, SCAN_VALID, ScanFlags, SolveMeta};
 #[doc(hidden)] pub use geom::{
-    NodeGeom, copy_geom_from, inset_bits_eq, node_target, rect_bits_eq, restore_local_override,
+    NodeGeom, copy_geom_from, inset_bits_eq, rect_bits_eq, restore_local_override,
     save_and_override_local, set_local_override, set_placed_geom, set_zero_geom, set_zero_target,
 };
 #[doc(hidden)] pub use node_cold::{NodeCold, NodeRare};

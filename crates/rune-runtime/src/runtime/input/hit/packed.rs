@@ -580,8 +580,7 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn rebuild_pick_grid(&self, stamp: PickGridStamp, order: &[u32]) {
-        let n = self.tree.live_len();
-        let count = if order.is_empty() { n } else { order.len() };
+        let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
         let has_any_data = if self.knows_no_el_data() {
             self.tree.exiting_slots()
                 .any(|i| self.tree.node(i).cold.get().is_some_and(|c| !c.data.is_empty()))
@@ -640,7 +639,7 @@ impl RuntimeCore {
         } else if self.tree.fresh_input_indices().is_some() {
             for i in self.tree.walk_present().chain(self.tree.exiting_slots()) { push_entry(i); }
         } else {
-            for i in 0..count { push_entry(i); }
+            for (i, _) in self.tree.walk_nodes() { push_entry(i); }
         }
         let (vw, vh) = self.viewport;
         if pg.entries.len() >= GRID_THRESHOLD {

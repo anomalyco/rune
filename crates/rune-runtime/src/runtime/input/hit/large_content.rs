@@ -106,16 +106,13 @@ impl RuntimeCore {
         if self.modal_blocking_point(x, y).is_some() {
             return None;
         }
-        let n = self.tree.live_len();
         let order = self.paint.layer_paint_order();
-        let at = |k: usize| if order.is_empty() { k } else { order[k] as usize };
-        let count = if order.is_empty() { n } else { order.len() };
-        for i in (0..count).rev().map(at) {
+        let check = |i: usize| -> Option<Option<LargeContentItem>> {
             if !self.allowed(i) || self.subtree_exiting(i) || self.subtree_unmounted(i) {
-                continue;
+                return None;
             }
             if self.paint.drawn.get(i).is_none() {
-                continue;
+                return None;
             }
             if self
                 .paint
@@ -123,26 +120,30 @@ impl RuntimeCore {
                 .get(i)
                 .is_none_or(|h| h.anchor_hidden() || h.opacity <= 0.001)
             {
-                continue;
+                return None;
             }
             if !self.node_contains(i, x, y) {
-                continue;
+                return None;
             }
             if let Some(target) = self.large_content_ancestor(i) {
                 let node = self.tree.node(target);
-                let spec = node.large_content()?.clone();
-                return Some(LargeContentItem {
+                let Some(spec) = node.large_content().cloned() else {
+                    return Some(None);
+                };
+                return Some(Some(LargeContentItem {
                     node_id: node.id,
                     path: node.path.to_string(),
                     key: node.key.as_deref().map(str::to_owned),
                     spec,
-                });
+                }));
             }
-            if self.is_large_content_occluder(i) {
-                return None;
-            }
+            self.is_large_content_occluder(i).then_some(None)
+        };
+        if order.is_empty() {
+            self.tree.walk_nodes_rev().find_map(|(i, _)| check(i)).flatten()
+        } else {
+            order.iter().rev().find_map(|&i| check(i as usize)).flatten()
         }
-        None
     }
 
     /// Activates a [`LargeContentItem`]'s element (or its nearest live, enabled, modal-allowed

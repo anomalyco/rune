@@ -521,9 +521,7 @@ impl RuntimeCore {
         if needs_rebuild {
             let mut cache = self.hit.disabled_cursor_cache.borrow_mut();
             cache.entries.clear();
-            let count = if order.is_empty() { self.tree.live_len() } else { order.len() };
-            for k in 0..count {
-                let i = if order.is_empty() { k } else { order[k] as usize };
+            let mut visit = |k: usize, i: usize| {
                 if self.tree.has_disabled && self.is_disabled_control(i) {
                     let wants_default = has_default && !self.disabled_cursor_suppressed(i);
                     let has_cursor = !wants_default
@@ -545,6 +543,11 @@ impl RuntimeCore {
                 {
                     cache.entries.push((k as u32, i as u32, false));
                 }
+            };
+            if order.is_empty() {
+                for (i, _) in self.tree.walk_nodes() { visit(i, i); }
+            } else {
+                for (k, &i) in order.iter().enumerate() { visit(k, i as usize); }
             }
             cache.stamp = Some(stamp);
             #[cfg(any(test, feature = "test-helpers"))]

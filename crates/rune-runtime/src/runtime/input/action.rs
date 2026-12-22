@@ -662,10 +662,10 @@ impl RuntimeCore {
             return None;
         }
         let len = self.tree.live_len();
-        let has_preview = std::iter::successors(Some(i).filter(|&k| k < len), |&j| {
+        let has_preview = std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&j| {
             crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
                 .or_else(|| self.tree.get_node(j)?.parent())
-                .filter(|&p| p < len)
+                .filter(|&p| self.tree.is_alive(p))
         })
         .take(len)
         .any(|j| self.tree.node(j).focus.key_preview.is_some());

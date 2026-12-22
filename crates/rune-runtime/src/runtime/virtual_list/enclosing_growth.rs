@@ -12,6 +12,7 @@
 use super::*;
 
 mod ride;
+use ride::GrowthNodes;
 #[doc(hidden)] pub use ride::{
     EnclosingGrowth, GrowthLink, GrowthRowLink, OwnedGrowthLink, OwnedGrowthRowLink,
     OwnedRideBottomLink, RideBottomLink,
@@ -89,45 +90,42 @@ fn committed_node_in(nodes: &[Node], node_index: &NodeIndex, id: NodeId, path: &
 
 #[allow(clippy::too_many_arguments)]
 fn pre_apply_stack_shift(
-    nodes: &[Node], geom: types::NodeGeom<'_>, c: usize, r: usize, stack: &Stack,
+    nodes: GrowthNodes<'_>, geom: types::NodeGeom<'_>, c: usize, r: usize, stack: &Stack,
     motion: &tracks::MotionState, instant: bool, explicit_instant: bool, cut: bool, resized: bool,
     asks_growth: bool,
 ) -> (f64, bool) {
     let mut dy = 0.0f64;
-    for p in c + 1..r {
-        if nodes[p].parent() != Some(c) || !nodes[p].in_flow() {
-            continue;
+    nodes.for_each_child_before(c, r, |p, np| {
+        if !np.in_flow() {
+            return;
         }
-        let pid = nodes[p].id;
-        let pt = geom.target(nodes, p);
+        let pid = np.id;
+        let pt = nodes.target(geom, p);
         let p_h = pt[3] - pt[1];
         if let Some(pg) = motion.grows.get(&pid) {
             let p_active_fold = pg.glide().is_some() && pg.moving();
             let p_row_instant = if p_active_fold { explicit_instant } else { instant };
             let p_snaps = (((p_row_instant && !asks_growth) || resized)
-                && !nodes[p].streaming()
+                && !np.streaming()
                 && (p_h - pg.target).abs() > 1e-4)
                 || (resized && p_active_fold);
             if !p_snaps {
-                dy += f64::from(pg.h - geom.h(&nodes[p]))
+                dy += f64::from(pg.h - geom.h(np))
                     + f64::from(stack.row_margin_delta(&pid, pg.h));
             }
-        } else if !cut && !nodes[p].virtual_mount() {
-            dy -= f64::from(geom.h(&nodes[p]));
+        } else if !cut && !np.virtual_mount() {
+            dy -= f64::from(geom.h(np));
         }
-    }
+    });
     // Include both already-closing rows and rows removed in the current commit (still in
     // `stack.order` / `motion.grows`, absent from `c`'s new children, and not yet inserted into
     // `stack.closing` before `apply_growth_stack` runs).
     let mut has_closing_above = false;
-    let can_newly_close = !nodes[c].virtual_list() && (!cut || asks_growth);
+    let can_newly_close = !nodes.node(c).virtual_list() && (!cut || asks_growth);
     if !stack.order.is_empty() && (!stack.closing.is_empty() || can_newly_close) {
-        let mut c_end = c + 1;
-        while c_end < nodes.len() && nodes[c_end].parent().is_some_and(|par| par >= c) {
-            c_end += 1;
-        }
+        let c_end = nodes.subtree_end_slice(c);
         ride::for_each_closing_row(
-            nodes, c, c_end, stack, motion, can_newly_close, Some(nodes[r].id),
+            nodes, c, c_end, stack, motion, can_newly_close, Some(nodes.node(r).id),
             |old_id, eff_h| {
                 let (mt, mb) = stack.row_margin(&old_id, eff_h);
                 dy += f64::from(mt) + f64::from(eff_h) + f64::from(mb) + f64::from(stack.gap);
@@ -199,23 +197,55 @@ fn stack_unsettled_outside_row(
     motion: &tracks::MotionState,
     mode: TreeGrowthMode<'_>,
 ) -> EnclosingGrowthProjection {
-    if motion.stacks.is_empty()
-        || list_idx <= scroll_idx
-        || list_idx >= nodes.len()
-        || scroll_idx >= nodes.len()
-    {
+    project_with(GrowthNodes::Slice(nodes), geom, list_idx, scroll_idx, motion, mode)
+}
+
+/// `TreeState` counterpart of [`project_in_tree`].
+#[allow(clippy::too_many_arguments)] #[doc(hidden)] pub fn project_in_tree_state(
+    tree: &types::TreeState,
+    geom: types::NodeGeom<'_>,
+    list_idx: usize,
+    scroll_idx: usize,
+    motion: &tracks::MotionState,
+    mode: TreeGrowthMode<'_>,
+) -> EnclosingGrowthProjection {
+    match mode {
+        TreeGrowthMode::Applied => ride::project_applied_tree(tree, geom, list_idx, scroll_idx, motion),
+        TreeGrowthMode::PreApply { .. } => project_with(GrowthNodes::Tree(tree), geom, list_idx, scroll_idx, motion, mode),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn project_with(
+    nodes: GrowthNodes<'_>,
+    geom: types::NodeGeom<'_>,
+    list_idx: usize,
+    scroll_idx: usize,
+    motion: &tracks::MotionState,
+    mode: TreeGrowthMode<'_>,
+) -> EnclosingGrowthProjection {
+    if motion.stacks.is_empty() || !nodes.is_alive(list_idx) || !nodes.is_alive(scroll_idx) {
         return EnclosingGrowthProjection::default();
     }
-    let list_path = nodes[list_idx].path.as_str();
-    let list_own_d = own_list_deficit(nodes, geom, motion, list_idx);
+    match nodes {
+        GrowthNodes::Slice(_) if list_idx <= scroll_idx => return EnclosingGrowthProjection::default(),
+        GrowthNodes::Tree(t) if list_idx == scroll_idx || !t.contains_descendant(scroll_idx, list_idx) => {
+            return EnclosingGrowthProjection::default();
+        }
+        _ => {}
+    }
+    let list_node = nodes.node(list_idx);
+    let list_path = list_node.path.as_str();
+    let list_own_d = own_list_deficit_node(list_node, geom.origin(list_idx), geom, motion);
+    let limit = nodes.live_len();
     let mut r = list_idx;
     let mut steps = 0usize;
     let mut dy = 0.0f64;
     let mut unsettled = false;
     let mut pending_ride: Option<ride::PendingTreeRide> = None;
-    while r != scroll_idx && steps <= nodes.len() {
+    while r != scroll_idx && steps <= limit {
         steps += 1;
-        let node_r = &nodes[r];
+        let node_r = nodes.node(r);
         if node_r.above.is_some() {
             break;
         }
@@ -229,7 +259,7 @@ fn stack_unsettled_outside_row(
         if c == r {
             break;
         }
-        let node_c = &nodes[c];
+        let node_c = nodes.node(c);
         if node_c.growth.is_some()
             && node_r.in_flow()
             && let Some(stack) = motion.stacks.get(&node_c.id)
@@ -240,15 +270,18 @@ fn stack_unsettled_outside_row(
                         ride::clear_tree_ride_stop(&mut pending_ride, node_r, r, &mut dy);
                         ride::record_tree_ride(&mut pending_ride, node_r, r, dy);
                     } else if let Some(g) = motion.grows.get(&node_r.id) {
-                        let rt = geom.target(nodes, r);
+                        let rt = nodes.target(geom, r);
                         let layout_h = rt[3] - rt[1];
                         let r_nested_d = stack.nested_deficits.get(&node_r.id).copied().unwrap_or(0.0);
                         let consumed_ride = ride::apply_tree_ride_stop(
                             &mut pending_ride, node_r, r, &mut dy, &mut unsettled,
                             |ride_idx, min_top_bits| {
                                 let row_h = (f64::from(g.h) - r_nested_d).max(0.0) as f32;
-                                let local_y = geom.target(nodes, ride_idx)[1] - rt[1];
-                                let deficit = ride::ride_nested_deficit(nodes, geom, motion, ride_idx, None);
+                                let local_y = nodes.target(geom, ride_idx)[1] - rt[1];
+                                let deficit = match nodes {
+                                    GrowthNodes::Slice(ns) => ride::ride_nested_deficit(ns, geom, motion, ride_idx, None),
+                                    GrowthNodes::Tree(tr) => ride::ride_nested_deficit_tree(tr, geom, motion, ride_idx),
+                                };
                                 ride::shift_for_row(row_h, layout_h, deficit, local_y, min_top_bits)
                             },
                         );
@@ -262,16 +295,20 @@ fn stack_unsettled_outside_row(
                             .tops
                             .get(&node_r.id)
                             .copied()
-                            .unwrap_or_else(|| rt[1] - geom.target(nodes, c)[1]);
+                            .unwrap_or_else(|| rt[1] - nodes.target(geom, c)[1]);
                         if let Some(pres_top) =
                             stack.presented_row_top(&stack.order, &motion.grows, node_r.id)
                         {
                             dy += pres_top - f64::from(top);
                         }
+                        let outside_unsettled = match nodes {
+                            GrowthNodes::Slice(ns) => stack_unsettled_outside_row(ns, geom, c, node_r.id, stack, motion),
+                            GrowthNodes::Tree(tr) => ride::stack_unsettled_outside_row_tree(tr, geom, c, node_r.id, stack, motion),
+                        };
                         if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
                             || g.moving()
                             || stack.slides.has_row(node_r.id)
-                            || stack_unsettled_outside_row(nodes, geom, c, node_r.id, stack, motion)
+                            || outside_unsettled
                             || (r_nested_d - list_own_d).abs() > 0.5
                             || stack.row_margin_unsettled(&node_r.id, g.h)
                         {
@@ -308,7 +345,7 @@ fn stack_unsettled_outside_row(
                         if has_closing_above {
                             unsettled = true;
                         }
-                        let rt = geom.target(nodes, r);
+                        let rt = nodes.target(geom, r);
                         let layout_h = rt[3] - rt[1];
                         if let Some(g) = motion.grows.get(&node_r.id) {
                             let active_fold = g.glide().is_some() && g.moving();
@@ -329,7 +366,7 @@ fn stack_unsettled_outside_row(
                                         return 0.0;
                                     }
                                     let row_h = (f64::from(g.h) - r_nested_d).max(0.0) as f32;
-                                    let local_y = geom.target(nodes, ride_idx)[1] - rt[1];
+                                    let local_y = nodes.target(geom, ride_idx)[1] - rt[1];
                                     let in_active_fold = active_fold || (node_r.glide.is_some() && (layout_h - g.h).abs() > 0.5);
                                     let deficit = ride::pre_apply_ride_nested_deficit(
                                         nodes, geom, motion, ride_idx, tx, first, reduced_motion, viewport, in_active_fold,
@@ -355,7 +392,7 @@ fn stack_unsettled_outside_row(
                             ride::apply_tree_ride_stop(
                                 &mut pending_ride, node_r, r, &mut dy, &mut unsettled,
                                 |ride_idx, min_top_bits| {
-                                    let local_y = geom.target(nodes, ride_idx)[1] - rt[1];
+                                    let local_y = nodes.target(geom, ride_idx)[1] - rt[1];
                                     let deficit = ride::pre_apply_ride_nested_deficit(
                                         nodes, geom, motion, ride_idx, tx, first, reduced_motion, viewport, false,
                                     );
@@ -456,68 +493,46 @@ pub(super) fn at_applied_in_tree(
     }
 }
 
-/// Fail-closed check for retained `VirtualWindowCertificate` eligibility: returns `true` if any
-/// ancestor `.growth(...)` stack between `list_idx` and `viewport_idx` is unsettled or holds
-/// deferred/closing/handoff/run growth state.
-#[doc(hidden)] pub fn has_unsettled_enclosing_growth_for_cert(
-    nodes: &[Node],
-    geom: types::NodeGeom<'_>,
-    list_idx: usize,
-    viewport_idx: usize,
-    motion: &tracks::MotionState,
-) -> bool {
-    if motion.stacks.is_empty()
-        || list_idx <= viewport_idx
-        || list_idx >= nodes.len()
-        || viewport_idx >= nodes.len()
-    {
-        return false;
+/// `TreeState` counterpart of [`at_in_tree`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[doc(hidden)] pub fn at_in_tree_state(
+    tree: &types::TreeState, geom: types::NodeGeom<'_>, list_idx: usize, scroll_idx: usize,
+    motion: Option<&tracks::MotionState>, v: &crate::el::virtual_list::VirtualList,
+    raw_scroll: f64, held: bool, mode: TreeGrowthMode<'_>,
+) -> (f64, bool) {
+    if v.horizontal {
+        return v.at(raw_scroll, held);
     }
-    let mut r = list_idx;
-    let mut steps = 0usize;
-    while r != viewport_idx && steps <= nodes.len() {
-        steps += 1;
-        let node_r = &nodes[r];
-        if node_r.above.is_some() {
-            break;
-        }
-        let Some(c) = node_r.parent() else {
-            break;
-        };
-        if c == r {
-            break;
-        }
-        let node_c = &nodes[c];
-        if node_c.growth.is_some()
-            && !node_c.instant_changes()
-            && node_r.in_flow()
-            && let Some(stack) = motion.stacks.get(&node_c.id)
-        {
-            if stack.moving
-                || stack.growing
-                || !stack.closing.is_empty()
-                || !stack.pending_heights.is_empty()
-                || stack.width_hold != types::WidthHold::Off
-                || stack.handoff.row().is_some()
-                || !stack.runs.is_empty()
-            {
-                return true;
-            }
-            if let Some(g) = motion.grows.get(&node_r.id) {
-                let rt = geom.target(nodes, r);
-                let layout_h = rt[3] - rt[1];
-                if (f64::from(g.h) - f64::from(layout_h)).abs() > 0.5
-                    || g.moving()
-                    || g.lift() > 0.0
-                    || stack.row_margin_unsettled(&node_r.id, g.h)
-                {
-                    return true;
-                }
-            }
-        }
-        r = c;
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
+        return v.at(raw_scroll, held);
+    };
+    let proj = project_in_tree_state(tree, geom, list_idx, scroll_idx, motion, mode);
+    if proj.unsettled { ((raw_scroll - (v.top + proj.dy)).max(0.0), false) } else { v.at(raw_scroll, held) }
+}
+
+/// `TreeState` counterpart of [`locate_in_tree`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[doc(hidden)] pub fn locate_in_tree_state(
+    tree: &types::TreeState, geom: types::NodeGeom<'_>, list_idx: usize, scroll_idx: usize,
+    motion: Option<&tracks::MotionState>, v: &mut crate::el::virtual_list::VirtualList,
+    raw_scroll: f64, held: bool, mode: TreeGrowthMode<'_>,
+) -> (f64, bool) {
+    if v.horizontal {
+        return v.locate(raw_scroll, held);
     }
-    false
+    let Some(motion) = motion.filter(|m| !m.stacks.is_empty()) else {
+        return v.locate(raw_scroll, held);
+    };
+    let proj = project_in_tree_state(tree, geom, list_idx, scroll_idx, motion, mode);
+    if proj.unsettled {
+        let list_offset = (raw_scroll - (v.top + proj.dy)).max(0.0);
+        v.set_passed(v.passes_at(list_offset, false));
+        (list_offset, false)
+    } else {
+        v.locate(raw_scroll, held)
+    }
 }
 
 #[inline]

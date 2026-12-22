@@ -105,6 +105,71 @@ fn is_preorder_le(tree: &types::TreeState, a: usize, b: usize) -> bool {
     leading.then_some((h, inset))
 }
 
+/// `TreeState` counterpart of [`fold_leading_top_header`] walking row `j`'s subtree via `tree`.
+#[doc(hidden)] pub fn fold_leading_top_header_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, j: usize) -> Option<(usize, f32)> {
+    if !tree.is_alive(j) {
+        return None;
+    }
+    let root_present = tree.is_present(j);
+    let descendants: Vec<usize> = if tree.topo_is_synced() {
+        let mut out = Vec::new();
+        let mut cur = tree.walk_preorder_skip(j);
+        cur.next();
+        while let Some(i) = cur.next() {
+            if root_present && tree.is_exiting(i) {
+                cur.skip_subtree(i);
+                continue;
+            }
+            out.push(i);
+        }
+        out
+    } else {
+        tree.walk_nodes()
+            .skip_while(|&(i, _)| i <= j)
+            .take_while(|&(i, _)| tree.contains_descendant(j, i))
+            .filter(|&(i, _)| !(root_present && tree.is_exiting(i)))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let h_pos = descendants.iter().position(|&i| {
+        let n = tree.node(i);
+        n.in_flow() && n.sticky.as_ref().is_some_and(|st| st.is_top())
+    })?;
+    let h = descendants[h_pos];
+    let target_of = |i: usize| geom.target_of(tree.node(i), geom.origin(i));
+    let row_content_bottom = target_of(j)[3] - geom.inset(tree.node(j))[3] - 0.5;
+    let limit = tree.live_len();
+    let valid_chain = std::iter::successors(tree.parent_of(h), |&p| tree.parent_of(p))
+        .take(limit)
+        .take_while(|&p| p != j)
+        .all(|p| {
+            let n = tree.node(p);
+            n.in_flow()
+                && n.scroll.is_none()
+                && n.growth.is_none()
+                && !n.clips_y()
+                && n.vis.clip_radius.is_none()
+                && n.vis.clip_corners.is_none()
+                && target_of(p)[3] >= row_content_bottom
+        });
+    if !valid_chain {
+        return None;
+    }
+    let is_ancestor = |k: usize| {
+        std::iter::successors(tree.parent_of(h), |&p| tree.parent_of(p))
+            .take(limit)
+            .take_while(|&p| p != j)
+            .any(|p| p == k)
+    };
+    let leading = descendants[..h_pos].iter().copied().all(|k| {
+        !tree.node(k).in_flow() || { let t = target_of(k); t[3] - t[1] <= 0.5 } || is_ancestor(k)
+    });
+    let inset = tree.node(h).sticky.as_ref().and_then(|st| st.vertical()).map_or(0.0, |(_, inset, tail)| {
+        if tail { let ht = target_of(h); inset - (ht[3] - ht[1]) } else { inset }
+    });
+    leading.then_some((h, inset))
+}
+
 impl RuntimeCore {
     /// Row `j` of the commit's `nodes`, a fold shutting to `to` points: how many of its points
     /// sit above the header held stuck in it, and that header's path, when it keeps no more

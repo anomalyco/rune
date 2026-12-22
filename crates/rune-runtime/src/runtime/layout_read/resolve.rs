@@ -139,7 +139,6 @@ impl RuntimeCore {
         placed_in_with(ResolveNodes::Tree(&self.tree), self.geom(), &self.scroll.scrolls, &self.commit.virtuals, self.viewport, &|| self.anchor_window_bounds(false), self.tree.has_sticky, i, scrolled)
     }
 
-    #[doc(hidden)] pub fn layout_of(&self, nodes: &[Node], index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> { self.layout_of_opt(Some(nodes), index, key) }
     #[doc(hidden)] pub fn layout_of_tree(&self, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> { self.layout_of_opt(None, index, key) }
     fn layout_of_opt(&self, nodes: Option<&[Node]>, index: Option<&KeyIndex>, key: &str) -> Option<[f32; 4]> {
         let (scope, key, scrolled) = parse_layout_key(key)?;

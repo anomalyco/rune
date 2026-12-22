@@ -9,6 +9,57 @@ use crate::el::RowBottom;
 use crate::runtime::commit::apply::growth::nested::{compute_nested_growth_deficit_with, compute_nested_growth_deficit_with_tree};
 use crate::runtime::motion::growth_rows::ride_bottom_total_shift;
 
+#[derive(Clone, Copy)]
+pub(super) enum GrowthNodes<'a> {
+    Slice(&'a [Node]),
+    Tree(&'a types::TreeState),
+}
+
+impl<'a> GrowthNodes<'a> {
+    #[inline] pub(super) fn is_alive(self, i: usize) -> bool { match self { Self::Slice(n) => i < n.len(), Self::Tree(t) => t.is_alive(i) } }
+    #[inline] pub(super) fn live_len(self) -> usize { match self { Self::Slice(n) => n.len(), Self::Tree(t) => t.live_len() } }
+    #[inline] pub(super) fn node(self, i: usize) -> &'a Node { match self { Self::Slice(n) => &n[i], Self::Tree(t) => t.node(i) } }
+    #[inline] pub(super) fn target(self, geom: types::NodeGeom<'_>, i: usize) -> [f32; 4] { let n = self.node(i); geom.target_of(n, geom.origin(i)) }
+    #[inline] pub(super) fn subtree_end_slice(self, c: usize) -> usize {
+        match self {
+            Self::Slice(n) => {
+                let mut end = c + 1;
+                while end < n.len() && n[end].parent().is_some_and(|par| par >= c) { end += 1; }
+                end
+            }
+            Self::Tree(_) => 0,
+        }
+    }
+    #[inline] pub(super) fn has_direct_child_id(self, c: usize, c_end: usize, id: NodeId) -> bool {
+        match self {
+            Self::Slice(n) => n[c + 1..c_end].iter().any(|m| m.parent() == Some(c) && m.id == id),
+            Self::Tree(t) if t.topo_is_synced() => t.children(c).any(|p| t.node(p).id == id),
+            Self::Tree(t) => t.walk_nodes().any(|(_, m)| m.parent() == Some(c) && m.id == id),
+        }
+    }
+    #[inline] pub(super) fn for_each_child_before(self, c: usize, stop: usize, mut f: impl FnMut(usize, &'a Node)) {
+        match self {
+            Self::Slice(n) => for p in c + 1..stop { if n[p].parent() == Some(c) { f(p, &n[p]); } },
+            Self::Tree(t) if t.topo_is_synced() => for p in t.children(c) { if p == stop { break; } f(p, t.node(p)); },
+            Self::Tree(t) => for (p, m) in t.walk_nodes() { if p == stop { break; } if m.parent() == Some(c) { f(p, m); } },
+        }
+    }
+    #[inline] pub(super) fn for_each_child(self, c: usize, mut f: impl FnMut(usize, &'a Node)) -> usize {
+        match self {
+            Self::Slice(n) => {
+                let mut p = c + 1;
+                while p < n.len() && n[p].parent().is_some_and(|par| par >= c) {
+                    if n[p].parent() == Some(c) { f(p, &n[p]); }
+                    p += 1;
+                }
+                p
+            }
+            Self::Tree(t) if t.topo_is_synced() => { for p in t.children(c) { f(p, t.node(p)); } 0 }
+            Self::Tree(t) => { for (p, m) in t.walk_nodes() { if m.parent() == Some(c) { f(p, m); } } 0 }
+        }
+    }
+}
+
 /// One ancestor non-instant `.growth(...)` stack and direct in-flow row above a virtual list.
 #[derive(Clone, Copy)]
 #[doc(hidden)] pub struct GrowthRowLink<'a> {
@@ -201,14 +252,14 @@ pub(super) fn ride_nested_deficit(
 /// `stack.closing` before `apply_growth_stack` runs), yielding `(old_id, eff_h)` with
 /// `stack.nested_deficits` subtracted for newly closing rows to match `apply/growth.rs`.
 #[inline]
-fn ride_nested_deficit_tree(
+pub(super) fn ride_nested_deficit_tree(
     tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     motion: &tracks::MotionState,
     ride_idx: usize,
 ) -> f32 {
     let len = tree.live_len();
-    if motion.stacks.len() <= 1 || ride_idx >= len {
+    if motion.stacks.len() <= 1 || !tree.is_alive(ride_idx) {
         return 0.0;
     }
     compute_nested_growth_deficit_with_tree(
@@ -228,7 +279,7 @@ fn ride_nested_deficit_tree(
     .0 as f32
 }
 
-fn stack_unsettled_outside_row_tree(
+pub(super) fn stack_unsettled_outside_row_tree(
     tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
     c: usize,
@@ -265,8 +316,8 @@ pub(super) fn project_applied_tree(
     let len = tree.live_len();
     if motion.stacks.is_empty()
         || list_idx == scroll_idx
-        || list_idx >= len
-        || scroll_idx >= len
+        || !tree.is_alive(list_idx)
+        || !tree.is_alive(scroll_idx)
         || !tree.contains_descendant(scroll_idx, list_idx)
     {
         return super::EnclosingGrowthProjection::default();
@@ -346,7 +397,7 @@ pub(super) fn project_applied_tree(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn for_each_closing_row(
-    nodes: &[Node],
+    nodes: GrowthNodes<'_>,
     c: usize,
     c_end: usize,
     stack: &Stack,
@@ -366,7 +417,7 @@ pub(super) fn for_each_closing_row(
         if !already_closing && !can_newly_close {
             continue;
         }
-        if nodes[c + 1..c_end].iter().any(|n| n.parent() == Some(c) && n.id == old_id) {
+        if nodes.has_direct_child_id(c, c_end, old_id) {
             continue;
         }
         let Some(pg) = motion.grows.get(&old_id) else {
@@ -386,7 +437,7 @@ pub(super) fn for_each_closing_row(
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn pre_apply_ride_nested_deficit(
-    nodes: &[Node],
+    nodes: GrowthNodes<'_>,
     geom: types::NodeGeom<'_>,
     motion: &tracks::MotionState,
     ride_idx: usize,
@@ -401,7 +452,7 @@ pub(super) fn pre_apply_ride_nested_deficit(
     let explicit_instant =
         (tx_snaps && !tx.is_some_and(|t| t.commit == Commit::Unprompted)) || first;
     if motion.stacks.len() <= 1
-        || ride_idx >= nodes.len()
+        || !nodes.is_alive(ride_idx)
         || lands
         || first
         || reduced_motion
@@ -412,47 +463,44 @@ pub(super) fn pre_apply_ride_nested_deficit(
     let cut = tx_snaps || tx.is_some_and(|t| t.unprompted);
     let asks_growth = tx.is_some_and(|t| !t.growth_asked().is_empty());
     let stack_deficit = |c: usize, stack: &Stack| {
-        if nodes[c].instant_changes() || stack.window != viewport {
+        let nc = nodes.node(c);
+        if nc.instant_changes() || stack.window != viewport {
             return 0.0;
         }
         let mut deficit = 0.0f64;
         let mut live_count = 0usize;
-        let mut p = c + 1;
-        while p < nodes.len() && nodes[p].parent().is_some_and(|par| par >= c) {
-            if nodes[p].parent() == Some(c)
-                && nodes[p].in_flow()
-                && !nodes[p].geom_flags.is_exiting()
-            {
-                live_count += 1;
-                let pid = nodes[p].id;
-                let pt = geom.target(nodes, p);
-                let p_h = (pt[3] - pt[1]).max(0.0);
-                if let Some(pg) = motion.grows.get(&pid) {
-                    let p_nested_d = stack.nested_deficits.get(&pid).copied().unwrap_or(0.0);
-                    let preserve = (pg.glide().is_some() && (pg.moving() || in_active_fold))
-                        || (in_active_fold && pg.moving())
-                        || p_nested_d.abs() > 1e-4
-                        || (tx.is_none() && pg.moving());
-                    let p_snaps = !preserve
-                        && tx_snaps
-                        && !asks_growth
-                        && !nodes[p].streaming()
-                        && (p_h - pg.target).abs() > 1e-4;
-                    if !p_snaps {
-                        let pres_h = (f64::from(pg.h) - p_nested_d).max(0.0);
-                        deficit += f64::from(p_h)
-                            - pres_h
-                            - f64::from(stack.row_margin_delta(&pid, pg.h));
-                    }
-                } else if (!cut || in_active_fold) && !nodes[p].virtual_mount() {
-                    deficit += f64::from(p_h);
-                }
+        let c_end = nodes.for_each_child(c, |p, np| {
+            if !np.in_flow() || np.geom_flags.is_exiting() {
+                return;
             }
-            p += 1;
-        }
-        let can_newly_close = !nodes[c].virtual_list() && (!cut || asks_growth);
+            live_count += 1;
+            let pid = np.id;
+            let pt = nodes.target(geom, p);
+            let p_h = (pt[3] - pt[1]).max(0.0);
+            if let Some(pg) = motion.grows.get(&pid) {
+                let p_nested_d = stack.nested_deficits.get(&pid).copied().unwrap_or(0.0);
+                let preserve = (pg.glide().is_some() && (pg.moving() || in_active_fold))
+                    || (in_active_fold && pg.moving())
+                    || p_nested_d.abs() > 1e-4
+                    || (tx.is_none() && pg.moving());
+                let p_snaps = !preserve
+                    && tx_snaps
+                    && !asks_growth
+                    && !np.streaming()
+                    && (p_h - pg.target).abs() > 1e-4;
+                if !p_snaps {
+                    let pres_h = (f64::from(pg.h) - p_nested_d).max(0.0);
+                    deficit += f64::from(p_h)
+                        - pres_h
+                        - f64::from(stack.row_margin_delta(&pid, pg.h));
+                }
+            } else if (!cut || in_active_fold) && !np.virtual_mount() {
+                deficit += f64::from(p_h);
+            }
+        });
+        let can_newly_close = !nc.virtual_list() && (!cut || asks_growth);
         let mut seen_closing = 0usize;
-        for_each_closing_row(nodes, c, p, stack, motion, can_newly_close, None, |old_id, eff_h| {
+        for_each_closing_row(nodes, c, c_end, stack, motion, can_newly_close, None, |old_id, eff_h| {
             let (mt, mb) = stack.row_margin(&old_id, eff_h);
             let gap = if live_count > 0 || seen_closing > 0 { f64::from(stack.gap) } else { 0.0 };
             deficit -= f64::from(mt) + f64::from(eff_h) + f64::from(mb) + gap;
@@ -460,17 +508,30 @@ pub(super) fn pre_apply_ride_nested_deficit(
         });
         deficit
     };
-    compute_nested_growth_deficit_with(
-        nodes,
-        nodes.len(),
-        geom,
-        motion,
-        |n| n.virtual_list() && !motion.stacks.contains_key(&n.id),
-        |n| n.geom_flags.is_exiting(),
-        stack_deficit,
-        ride_idx,
-    )
-    .0 as f32
+    match nodes {
+        GrowthNodes::Slice(ns) => compute_nested_growth_deficit_with(
+            ns,
+            ns.len(),
+            geom,
+            motion,
+            |n| n.virtual_list() && !motion.stacks.contains_key(&n.id),
+            |n| n.geom_flags.is_exiting(),
+            stack_deficit,
+            ride_idx,
+        )
+        .0 as f32,
+        GrowthNodes::Tree(tr) => compute_nested_growth_deficit_with_tree(
+            tr,
+            tr.live_len(),
+            geom,
+            motion,
+            |n| n.virtual_list() && !motion.stacks.contains_key(&n.id),
+            |n| n.geom_flags.is_exiting(),
+            stack_deficit,
+            ride_idx,
+        )
+        .0 as f32,
+    }
 }
 
 #[inline]

@@ -553,9 +553,6 @@ impl tracks::MotionState {
 
     /// Records an unchanged frame in O(1) when the attached `Rewind` tape is already synced,
     /// falling back to a full sample pass if another handle resumed or reset it concurrently.
-    #[inline] #[doc(hidden)] pub fn record_rewind_unchanged(&self, clock: f64, viewport: (f32, f32), nodes: &[Node], paint: &paint_state::PaintState) {
-        self.record_rewind_unchanged_with(clock, viewport, RewindNodes::Slice(nodes), paint);
-    }
     #[inline] #[doc(hidden)] pub fn record_rewind_unchanged_tree(&self, clock: f64, viewport: (f32, f32), tree: &types::TreeState, paint: &paint_state::PaintState) {
         self.record_rewind_unchanged_with(clock, viewport, RewindNodes::Tree(tree), paint);
     }
@@ -691,7 +688,6 @@ impl tracks::MotionState {
     #[inline(always)] #[doc(hidden)] pub fn record_rewind(&self, _clock: f64, _viewport: (f32, f32), _nodes: &[Node], _paint: &paint_state::PaintState) {}
     #[inline(always)] #[doc(hidden)] pub fn record_rewind_tree(&self, _clock: f64, _viewport: (f32, f32), _tree: &types::TreeState, _paint: &paint_state::PaintState) {}
     #[inline(always)] #[doc(hidden)] pub fn rewind_can_record_unchanged(&self, _viewport: (f32, f32)) -> bool { true }
-    #[inline(always)] #[doc(hidden)] pub fn record_rewind_unchanged(&self, _clock: f64, _viewport: (f32, f32), _nodes: &[Node], _paint: &paint_state::PaintState) {}
     #[inline(always)] #[doc(hidden)] pub fn record_rewind_unchanged_tree(&self, _clock: f64, _viewport: (f32, f32), _tree: &types::TreeState, _paint: &paint_state::PaintState) {}
 
     #[inline(always)]

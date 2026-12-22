@@ -107,14 +107,14 @@ pub(crate) fn has_ancestor_in_tree(
     skip: Option<usize>,
 ) -> bool {
     let len = tree.live_len();
-    if roots.is_empty() || cur >= len {
+    if roots.is_empty() || !tree.is_alive(cur) {
         return false;
     }
     for _ in 0..len {
         if skip != Some(cur) && roots.contains(&cur) {
             return true;
         }
-        let Some(p) = tree.parent_of(cur).filter(|&p| p < len && p != cur) else {
+        let Some(p) = tree.parent_of(cur).filter(|&p| tree.is_alive(p) && p != cur) else {
             return false;
         };
         cur = p;

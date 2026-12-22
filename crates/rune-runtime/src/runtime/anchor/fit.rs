@@ -92,16 +92,27 @@ fn clamp_max_height(style: &mut rune_layout::CompactStyle, max_h: f32) {
     }
 }
 
-#[doc(hidden)] pub fn is_suppressed(i: usize, nodes: &[Node], geom: crate::runtime::types::NodeGeom<'_>) -> bool {
-    let n = &nodes[i];
-    let l = geom.local_of(nodes, n);
-    l.x.to_bits() == 0.0_f32.to_bits()
-        && l.y.to_bits() == 0.0_f32.to_bits()
-        && geom.target(nodes, i).map(f32::to_bits) == [0.0_f32.to_bits(); 4]
+fn is_suppressed_with(n: &Node, lx: f32, ly: f32, target: [f32; 4]) -> bool {
+    lx.to_bits() == 0.0_f32.to_bits()
+        && ly.to_bits() == 0.0_f32.to_bits()
+        && target.map(f32::to_bits) == [0.0_f32.to_bits(); 4]
         && n.cold
             .get()
             .and_then(|c| c.rare.get())
             .is_none_or(|r| r.resolved_anchor.is_none())
+}
+
+#[doc(hidden)] pub fn is_suppressed(i: usize, nodes: &[Node], geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+    let n = &nodes[i];
+    let l = geom.local_of(nodes, n);
+    is_suppressed_with(n, l.x, l.y, geom.target(nodes, i))
+}
+
+/// `TreeState` counterpart of [`is_suppressed`].
+#[doc(hidden)] pub fn is_suppressed_tree(i: usize, tree: &crate::runtime::types::TreeState, geom: crate::runtime::types::NodeGeom<'_>) -> bool {
+    let n = tree.node(i);
+    let l = geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p)));
+    is_suppressed_with(n, l.x, l.y, geom.target_of(n, geom.origin(i)))
 }
 
 impl Measurement<'_> {

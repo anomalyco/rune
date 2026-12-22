@@ -214,8 +214,7 @@ impl RuntimeCore {
     ///   fields) with a line or unbreakable word wider than their content box by more than `1.0`
     ///   pt (single-line text inputs are exempt).
     pub fn overflow_warnings(&self) -> Vec<OverflowWarning> {
-        let len = self.tree.live_len();
-        if len == 0 {
+        if self.tree.is_empty() {
             return Vec::new();
         }
         let scale = if self.env.scale.is_finite() && self.env.scale > 0.0 {
@@ -223,7 +222,7 @@ impl RuntimeCore {
         } else {
             1.0
         };
-        let mut flags = vec![0u8; len];
+        let mut flags = vec![0u8; self.tree.slot_cap()];
         let mut out = Vec::new();
 
         for i in self.tree.walk_present() {
@@ -364,10 +363,10 @@ impl RuntimeCore {
         if order.is_empty() {
             return Vec::new();
         }
-        let len = self.tree.live_len();
-        let mut skipped = vec![false; len];
-        let mut in_textbox = vec![false; len];
-        let mut has_editable = vec![false; len];
+        let cap = self.tree.slot_cap();
+        let mut skipped = vec![false; cap];
+        let mut in_textbox = vec![false; cap];
+        let mut has_editable = vec![false; cap];
 
         for &i in &order {
             let n = self.tree.node(i);

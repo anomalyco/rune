@@ -5,28 +5,6 @@ use super::*;
 #[doc(hidden)] pub mod ring;
 #[doc(hidden)] pub mod tab;
 
-/// Whether modal node `i` is a menu modal (`role == "menu"` on itself or on a non-modal direct
-/// child of a non-dialog/non-listbox wrapper). Dialog (`"dialog"`, `"alertdialog"`) and select
-/// listbox (`"listbox"`) modals are never classified as menus even if they contain a `"menu"`
-/// child, and a separate nested modal child never reclassifies its enclosing modal.
-#[doc(hidden)] pub fn is_menu_modal_node(nodes: &[Node], i: usize) -> bool {
-    let Some(node) = nodes.get(i) else { return false };
-    let role = node.role();
-    if role == "menu" {
-        return true;
-    }
-    if matches!(role, "dialog" | "alertdialog" | "listbox") {
-        return false;
-    }
-    (i.saturating_add(1)..nodes.len())
-        .take_while(|&j| node_in_subtree(nodes, j, i))
-        .any(|j| {
-            nodes[j].parent() == Some(i)
-                && nodes[j].role() == "menu"
-                && !nodes[j].handlers.get().is_some_and(|h| h.modal.is_some())
-        })
-}
-
 /// Per host container, the last (topmost) mounted modal wins; returns `(host, modal)` pairs
 /// ordered outermost-first (ascending DFS pre-order index) so enclosing whole-window or outer-host
 /// modals take precedence over nested or occluded hosts.

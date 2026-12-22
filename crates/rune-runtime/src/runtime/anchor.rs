@@ -486,6 +486,9 @@ fn inherited_zoom_f64(nodes: &[Node], index: Option<&KeyIndex>, i: usize, own: &
 /// ancestor zooms about its own top-left corner.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn zoomed_rect(nodes: &[Node], geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, j: usize, t: [f32; 4], vp: (f32, f32), win: [f32; 4]) -> [f32; 4] { AnchorGeo { nodes: AnchorNodes::Slice(nodes), geom, scrolls, virtuals, vp, win }.zoomed_rect(j, t, 0) }
+/// `TreeState` counterpart of [`zoomed_rect`].
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn zoomed_rect_tree(tree: &types::TreeState, geom: types::NodeGeom<'_>, scrolls: &HashMap<NodeId, ScrollState>, virtuals: &Virtuals, j: usize, t: [f32; 4], vp: (f32, f32), win: [f32; 4]) -> [f32; 4] { AnchorGeo { nodes: AnchorNodes::Tree(tree), geom, scrolls, virtuals, vp, win }.zoomed_rect(j, t, 0) }
 
 /// `a` with its gap at zoom `k`; the window margin stays in window points. Placing reads no
 /// key, so it has none.

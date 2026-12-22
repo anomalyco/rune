@@ -54,7 +54,7 @@ impl RuntimeCore {
             return None;
         }
         let len = self.tree.live_len();
-        for j in std::iter::successors(Some(i).filter(|&k| k < len), |&p| self.tree.parent_of(p).filter(|&q| q < len)).take(len) {
+        for j in std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&p| self.tree.parent_of(p).filter(|&q| self.tree.is_alive(q))).take(len) {
             if self.subtree_exiting(j) || !self.allowed(j) {
                 break;
             }

@@ -445,6 +445,13 @@ impl RuntimeCore {
         self.resolve_field_selection(self.normalize_slice_nodes(nodes), false)
     }
 
+    /// [`Self::field_selection_boxes_uncached`] on the committed `TreeState`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(dead_code)]
+    #[doc(hidden)] pub fn field_selection_boxes_uncached_tree(&self) -> FieldSelection {
+        self.resolve_field_selection(None, false)
+    }
+
     /// [`Self::field_selection_bounds_in`] on the committed `TreeState`.
     #[doc(hidden)] pub fn field_selection_bounds_in_tree(&self) -> FieldSelectionBounds {
         self.field_selection_bounds_opt(None)
@@ -471,12 +478,28 @@ impl RuntimeCore {
         self.resolve_field_selection_bounds(self.normalize_slice_nodes(nodes), false)
     }
 
+    /// [`Self::field_selection_bounds_uncached`] on the committed `TreeState`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(dead_code)]
+    #[doc(hidden)] pub fn field_selection_bounds_uncached_tree(&self) -> FieldSelectionBounds {
+        self.resolve_field_selection_bounds(None, false)
+    }
+
     /// Uncached oracle folding each per-rect projected [`crate::text::TextFlow::range_boxes`] box
     /// in window points so tests can assert 0-ULP window-space parity.
     #[cfg(any(test, feature = "test-helpers"))]
     #[allow(dead_code)]
     #[doc(hidden)] pub fn field_selection_bounds_from_boxes(&self, nodes: &[Node]) -> FieldSelectionBounds {
         let target = self.active_field_selection(self.normalize_slice_nodes(nodes))?;
+        let rect = fold_projected_range_boxes(target.laid.view(), target.ranges.as_slice(), target.ox, target.oy, target.s)?;
+        Some((target.node.path.to_rc(), rect))
+    }
+
+    /// [`Self::field_selection_bounds_from_boxes`] on the committed `TreeState`.
+    #[cfg(any(test, feature = "test-helpers"))]
+    #[allow(dead_code)]
+    #[doc(hidden)] pub fn field_selection_bounds_from_boxes_tree(&self) -> FieldSelectionBounds {
+        let target = self.active_field_selection(None)?;
         let rect = fold_projected_range_boxes(target.laid.view(), target.ranges.as_slice(), target.ox, target.oy, target.s)?;
         Some((target.node.path.to_rc(), rect))
     }
