@@ -154,6 +154,7 @@ impl TextFlags {
 
 /// One step of a text's [`TextDir`]: by-paragraph text keeps its own directions whatever
 /// direction the element resolves to.
+#[inline]
 #[doc(hidden)] pub fn step_text_dir(state: TextDir, event: TextDirEvent) -> TextDir {
     match (state, event) {
         (TextDir::ByteOrder, _) => TextDir::ByteOrder,

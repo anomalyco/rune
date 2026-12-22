@@ -74,10 +74,26 @@ pub(super) fn next_skip_within(nodes: &[Node], topo: &[types::SlotTopo], root: u
     None
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn next_preorder_within(nodes: &[Node], topo: &[types::SlotTopo], root: usize, cur: usize, present_only: bool) -> Option<usize> {
-    first_visible_child(nodes, topo, cur, present_only)
-        .or_else(|| next_skip_within(nodes, topo, root, cur, present_only))
+    let link = topo[cur];
+    let mut c = link.first_child;
+    while c != types::TOPO_NONE {
+        let s = c as usize;
+        if !present_only || !nodes[s].geom_flags.is_exiting() { return Some(s); }
+        c = topo[s].next_sibling;
+    }
+    if cur == root { return None; }
+    let mut sib = link.next_sibling;
+    while sib != types::TOPO_NONE {
+        let s = sib as usize;
+        if !present_only || !nodes[s].geom_flags.is_exiting() { return Some(s); }
+        sib = topo[s].next_sibling;
+    }
+    match nodes[cur].parent() {
+        Some(p) if p != cur => next_skip_within(nodes, topo, root, p, present_only),
+        _ => None,
+    }
 }
 
 /// Summary collected during [`Measurement::place_for_solve`] so `solve_inner` skips empty
@@ -97,8 +113,9 @@ fn node_text_clean_for_skip(n: &Node, text_epoch: u64, scale_bits: u32) -> bool 
     let layout_ok = tn.layout.as_ref().map_or(n.layout_released(), |l| !matches!(l, crate::text::TextLayout::Paragraphs(p) if p.waiting()));
     layout_ok
         && tn.epoch == text_epoch && !n.is_secure() && !n.in_secure()
-        && n.input.is_none() && !spec.redacted && spec.cold.live.is_none()
-        && spec.cold.advance_in.is_none() && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
+        && n.input.is_none() && !spec.redacted
+        && spec.cold.get().is_none_or(|c| c.live.is_none() && c.advance_in.is_none())
+        && spec.shape().is_some_and(|(sb, _)| sb == scale_bits)
 }
 
 #[doc(hidden)] pub use crate::el::anchor::anchor_position;
@@ -476,6 +493,11 @@ impl Measurement<'_> {
         let (mut above_count, mut has_above_fit, mut clean_sorted) = (0usize, false, true);
         #[cfg(any(test, feature = "test-helpers"))]
         let mut deferred_fast_copies = 0u64;
+        let clean_origin_limit = if self.undo.saved_valid {
+            prev_origins_len.min(self.undo.saved_slot_len)
+        } else {
+            prev_origins_len
+        };
         let (mut unplaced_root, mut unplaced_exit): (Option<usize>, Option<usize>) = (None, None);
         let mut cur = Some(root);
         while let Some(i) = cur {
@@ -485,7 +507,7 @@ impl Measurement<'_> {
             let parent = self.tree.node(i).parent();
             let next_i = next_preorder_within(self.tree.slots_slice(), self.tree.topo(), root, i, true);
             let is_dirty = has_dirty && bit_get(&scratch.dirty, i);
-            let had_origin = i < prev_origins_len && !(self.undo.saved_valid && i >= self.undo.saved_slot_len);
+            let had_origin = i < clean_origin_limit;
             let parent_clean = allow_skip && prev_origins_len > 0 && parent.is_none_or(|p| bit_get(&scratch.parent_clean, p));
             if allow_skip && parent_clean && !is_dirty && had_origin && unplaced_root.is_none()
                 && self.try_skip_clean_slot(taffy, i, parent, boxes_clean, any_written, text_check, scratch.span_y.is_empty(), &mut scratch.clean_text_spans, &mut clean_sorted)

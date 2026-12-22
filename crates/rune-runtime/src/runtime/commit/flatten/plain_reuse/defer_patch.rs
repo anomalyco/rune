@@ -415,11 +415,12 @@ pub(super) enum TextMatch {
     Mismatch,
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn plain_text_style_eq(
     new_t: &TextSpec,
     old_t: &TextSpec,
     old_deferred: bool,
+    same_content: bool,
     scale_bits: u32,
     foreground: Option<Color>,
 ) -> bool {
@@ -455,8 +456,8 @@ fn plain_text_style_eq(
         || old_t.selectable
         || *reveal >= 0.0
         || old_t.reveal >= 0.0
-        || new_t.has_display_projection()
-        || old_t.has_display_projection()
+        || flags.case().is_some()
+        || old_t.flags.case().is_some()
         || old_t.shape_scale != scale_bits
     {
         return false;
@@ -473,22 +474,36 @@ fn plain_text_style_eq(
         Some(fg) if !new_t.inked() => fg,
         _ => *color,
     };
-    expected_flags == old_t.flags
-        && super::color_bits_eq(old_t.color, expected_color)
-        && (TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches_ref(&new_t.style))
-        && *max_lines == old_t.max_lines
-        && reveal.to_bits() == old_t.reveal.to_bits()
-        && *align == old_t.align
-        && *wrap == old_t.wrap
-        && *truncate == old_t.truncate
-        && *truncate_fade == old_t.truncate_fade
-        && *justify == old_t.justify
-        && *exact_lines == old_t.exact_lines
-        && *by_line == old_t.by_line
-        && *reveal_unit == old_t.reveal_unit
+    if expected_flags != old_t.flags
+        || !super::color_bits_eq(old_t.color, expected_color)
+        || !(TextSpec::style_ptr_eq(new_t, old_t) || old_t.style_ref.matches_ref(&new_t.style))
+        || *max_lines != old_t.max_lines
+        || reveal.to_bits() != old_t.reveal.to_bits()
+        || *align != old_t.align
+        || *wrap != old_t.wrap
+        || *truncate != old_t.truncate
+        || *truncate_fade != old_t.truncate_fade
+        || *justify != old_t.justify
+        || *exact_lines != old_t.exact_lines
+        || *by_line != old_t.by_line
+        || *reveal_unit != old_t.reveal_unit
+    {
+        return false;
+    }
+    // Both `cold` slots are empty, `case()` is `None`, and `wrap`/`truncate`/`truncate_fade`
+    // match. When `!same_content`, the caller already rejected `truncate || truncate_fade`;
+    // when `same_content`, scanning `new_t.content` once covers both specs via raw bytes
+    // (skipping `InlineTextStr::as_str`'s UTF-8 re-validation).
+    if same_content {
+        !(new_t.collapses_hard_breaks()
+            && rune_el::text::CaseSource::contains_hard_line_break_bytes(new_t.content.as_bytes()))
+    } else {
+        debug_assert!(!new_t.collapses_hard_breaks() && !old_t.collapses_hard_breaks());
+        true
+    }
 }
 
-#[inline]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn match_plain_text(
     new_t: &TextSpec,
     old_t: &TextSpec,
@@ -520,7 +535,7 @@ pub(super) fn match_plain_text(
     {
         return TextMatch::Mismatch;
     }
-    if !plain_text_style_eq(new_t, old_t, old_deferred, scale_bits, foreground) {
+    if !plain_text_style_eq(new_t, old_t, old_deferred, same_content, scale_bits, foreground) {
         return TextMatch::Mismatch;
     }
     if same_content {

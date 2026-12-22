@@ -168,6 +168,95 @@ fn hard_line_break_predicates_match_all_seven_scalars_and_reject_neighbors() {
 }
 
 #[test]
+fn contains_hard_line_break_bytes_swar_matches_reference_for_all_bytes_and_lanes() {
+    fn reference(bytes: &[u8]) -> bool {
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\n'..=b'\r' => return true,
+                0xC2 if i + 1 < bytes.len() && bytes[i + 1] == 0x85 => return true,
+                0xE2 if i + 2 < bytes.len()
+                    && bytes[i + 1] == 0x80
+                    && matches!(bytes[i + 2], 0xA8 | 0xA9) =>
+                {
+                    return true;
+                }
+                _ => i += 1,
+            }
+        }
+        false
+    }
+
+    assert!(!Source::contains_hard_line_break_bytes(b""));
+    // Check every single byte 0x00..=0xFF at every offset 0..len across lengths 1..=20
+    // with minimum (0x20), middle (b'a'), and maximum (0x7F) printable-ASCII fills so
+    // any cross-lane borrow bug (including 0x20 adjacent to 0x1F) would surface.
+    for fill in [0x20u8, b'a', 0x7Fu8] {
+        for len in 1..=20usize {
+            let mut buf = vec![fill; len];
+            assert!(!Source::contains_hard_line_break_bytes(&buf));
+            for pos in 0..len {
+                for b in 0u8..=255 {
+                    buf[pos] = b;
+                    assert_eq!(
+                        Source::contains_hard_line_break_bytes(&buf),
+                        reference(&buf),
+                        "fill={fill:#04x} len={len} pos={pos} byte={b:#04x}"
+                    );
+                }
+                buf[pos] = fill;
+            }
+        }
+    }
+    // Check 0x1F next to 0x20 and 0x00 next to 0x20 followed by a break in the same/next word.
+    for prefix in [
+        [0x1Fu8, 0x20],
+        [0x20, 0x1F],
+        [0x00, 0x20],
+        [0x7F, 0x80],
+        [0x09, 0x20],
+        [0x0E, 0x20],
+    ] {
+        for pad in 0..=16usize {
+            let mut buf = vec![0x20u8; pad];
+            buf.extend_from_slice(&prefix);
+            buf.extend(std::iter::repeat_n(0x20u8, 8));
+            assert!(!Source::contains_hard_line_break_bytes(&buf), "prefix={prefix:?} pad={pad}");
+            buf.push(b'\n');
+            assert!(Source::contains_hard_line_break_bytes(&buf), "prefix={prefix:?} pad={pad}");
+        }
+    }
+    // Check multi-byte break sequences and near-misses across every alignment/chunk boundary.
+    let seqs: &[(&[u8], bool)] = &[
+        (b"\xC2\x85", true),
+        (b"\xE2\x80\xA8", true),
+        (b"\xE2\x80\xA9", true),
+        (b"\xC2\x84", false),
+        (b"\xC2\x86", false),
+        (b"\xE2\x80\xA7", false),
+        (b"\xE2\x80\xAA", false),
+        (b"\xE2\x81\xA8", false),
+        (b"\xC2", false),
+        (b"\xE2", false),
+        (b"\xE2\x80", false),
+    ];
+    for &(seq, expected) in seqs {
+        for lead in 0..=16usize {
+            for trail in 0..=9usize {
+                let mut buf = vec![b'x'; lead];
+                buf.extend_from_slice(seq);
+                buf.extend(std::iter::repeat_n(b'y', trail));
+                assert_eq!(
+                    Source::contains_hard_line_break_bytes(&buf),
+                    expected,
+                    "seq={seq:02x?} lead={lead} trail={trail}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn project_with_collapses_hard_breaks_and_preserves_bounds() {
     let runs = ["\n", "\r\n", "\r", "\x0B", "\x0C", "\u{0085}", "\u{2028}", "\u{2029}", "\r\n\u{0085}\u{2028}"];
     for run in runs {
