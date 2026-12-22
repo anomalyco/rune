@@ -19,6 +19,7 @@ pub const OFFSET_BIAS: i32 = 32_768;
 /// Exact-texel sub-rectangle copy shader: reads `textureLoad(source, dst_px + offset, 0)` with
 /// no filtering and no blending. Both views carry the active pass's `format`, so mixed
 /// `*Srgb`-texture / `*Unorm`-view targets copy raw channel values without extra sRGB conversion.
+#[cfg(not(target_arch = "wasm32"))]
 pub const BACKDROP_BLIT_WGSL: &str = r#"
 @group(0) @binding(0) var source: texture_2d<f32>;
 
@@ -41,6 +42,11 @@ struct VsOut {
     return textureLoad(source, vec2<i32>(in.pos.xy) + in.offset, 0);
 }
 "#;
+// Keep below the verbatim `r#"` arm so `split_once` extractors read the raw shader.
+/// Exact-texel sub-rectangle copy shader on `wasm32`
+/// (minified via `crate::wgsl_minify::minify` to preserve the exact WGSL token stream).
+#[cfg(target_arch = "wasm32")]
+pub const BACKDROP_BLIT_WGSL: &str = "@group(0)@binding(0)var source:texture_2d<f32>;struct VsOut{@builtin(position)pos:vec4<f32>,@location(0)@interpolate(flat)offset:vec2<i32>,}@vertex fn vs(@builtin(vertex_index)index:u32,@builtin(instance_index)packed:u32,)->VsOut{let points=array(vec2(-1.0,-1.0),vec2(3.0,-1.0),vec2(-1.0,3.0));let dx=i32(packed&0xffffu)-32768;let dy=i32((packed>>16u)&0xffffu)-32768;return VsOut(vec4(points[index],0.0,1.0),vec2(dx,dy));}@fragment fn fs(in:VsOut)->@location(0)vec4<f32>{return textureLoad(source,vec2<i32>(in.pos.xy)+in.offset,0);}";
 
 /// Which GPU encoding path `ActivePass::split` uses to populate the pooled backdrop texture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

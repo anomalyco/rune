@@ -45,6 +45,7 @@ impl CsdCorners {
                     .as_ref()
                     .and_then(|c| c.get_csd_corners_shader())
                     .unwrap_or_else(|| {
+                        #[cfg(not(target_arch = "wasm32"))]
                         let shader = crate::dxbc::shader_from_wgsl(
                             device,
                             Some("rounded corners"),
@@ -75,6 +76,13 @@ struct Vertex {
     return vec4(0.0, 0.0, 0.0, outside);
 }
 "#,
+                        );
+                        // Keep below the verbatim `r#"` arm so `split_once` extractors read the raw shader.
+                        #[cfg(target_arch = "wasm32")]
+                        let shader = crate::dxbc::shader_from_wgsl(
+                            device,
+                            Some("rounded corners"),
+                            "struct Vertex{@builtin(position)at:vec4<f32>,@location(0)@interpolate(flat)centre:vec2<f32>,@location(1)@interpolate(flat)radius:f32,};@vertex fn vs(@location(0)at:vec2<f32>,@location(1)centre:vec2<f32>,@location(2)radius:f32)->Vertex{return Vertex(vec4(at,0.0,1.0),centre,radius);}@fragment fn fs(frag:Vertex)->@location(0)vec4<f32>{let distance=length(frag.at.xy-frag.centre);let outside=smoothstep(frag.radius-0.5,frag.radius+0.5,distance);if outside<=0.0{discard;}return vec4(0.0,0.0,0.0,outside);}",
                         );
                         if let Some(c) = &cache {
                             c.put_csd_corners_shader(shader.clone());
