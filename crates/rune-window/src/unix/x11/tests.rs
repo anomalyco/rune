@@ -494,7 +494,10 @@ fn visibility_notify_obscured_tracks_occlusion_separately_from_minimized_and_cle
     wire[4..8].copy_from_slice(&client.to_ne_bytes());
     wire[8] = VISIBILITY_FULLY_OBSCURED;
     match XrbEvent::parse(&wire, &ExtensionSet::default()).expect("parse VisibilityNotify") {
-        XrbEvent::VisibilityNotify(ev) => assert!(visibility_notify_obscured(&ev)),
+        XrbEvent::VisibilityNotify(ev) => {
+            assert_eq!(ev.window, client);
+            assert!(visibility_notify_obscured(&ev));
+        }
         other => panic!("expected VisibilityNotify, got {other:?}"),
     }
 
