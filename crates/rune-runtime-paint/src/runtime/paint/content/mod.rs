@@ -37,7 +37,7 @@ impl<'a> SelRanges<'a> {
         match self { Self::Unsorted(r) => selectable::range_in(r, i), Self::Sorted(r) => r.range_in(i) }
     }
 
-    #[cfg(debug_assertions)]
+    #[cfg_attr(not(debug_assertions), allow(dead_code))]
     #[inline]
     pub(crate) fn same_slice(self, raw: &[(usize, usize, usize)]) -> bool {
         let s = match self { Self::Unsorted(r) => r, Self::Sorted(r) => r.as_slice() };
