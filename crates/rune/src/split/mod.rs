@@ -2,8 +2,8 @@
 //! machine, [`SplitSlot`] integration with [`crate::lazy`], manifest-backed idle prefetching,
 //! zero-cost [`hook`] dispatch for headless testing, and browser `wasm32` chunk bridge.
 
-// Lower `forbid` to `deny` only when `loader`'s synchronous split out-pointer FFI helpers (and
-// their unit tests) are compiled; every other build and every sibling submodule stay forbidden.
+// Lower `forbid` to `deny` only when `call`'s split out-pointer FFI helpers (and their unit
+// tests) are compiled; every other build and every sibling submodule stay forbidden.
 #![cfg_attr(
     not(any(all(target_arch = "wasm32", rune_wasm_split), test)),
     forbid(unsafe_code)
@@ -13,10 +13,13 @@
     deny(unsafe_code)
 )]
 
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
+mod call;
 #[forbid(unsafe_code)]
 pub mod error;
 #[forbid(unsafe_code)]
 pub mod hook;
+#[forbid(unsafe_code)]
 pub mod loader;
 #[forbid(unsafe_code)]
 pub mod prefetch;

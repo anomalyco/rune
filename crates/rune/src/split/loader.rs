@@ -13,9 +13,6 @@ use std::time::Duration;
 
 use rune_core::machine::{Attempt, Effects, Seq};
 
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-use core::{future::Future, pin::Pin, task::{Context, Poll}};
-
 use super::error::SplitError;
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 pub(super) use super::web::EnsureLoaded;
@@ -644,131 +641,10 @@ pub async fn ensure_loaded(logical_name: &'static str) -> Result<(), SplitError>
     EnsureLoaded::new(logical_name).await
 }
 
-/// Stack-allocated transfer frame for synchronous multi-argument `#[rune::split]` calls.
+#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
 #[doc(hidden)]
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[repr(C)]
-pub struct __SyncSplitFrame<A, T> {
-    /// Initialized by the caller right before `entry` runs; moved out once by `entry`.
-    pub args: core::mem::MaybeUninit<A>,
-    /// Left uninitialized by the caller; initialized by `entry` before returning.
-    pub out: core::mem::MaybeUninit<T>,
-}
-
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-type SyncSplitEntry = unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void;
-
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[inline(never)]
-fn poll_sync_entry(
-    load: &mut EnsureLoaded,
-    entry: &mut Option<SyncSplitEntry>,
-    cx: &mut Context<'_>,
-) -> Poll<Result<SyncSplitEntry, SplitError>> {
-    match core::task::ready!(Pin::new(load).poll(cx)) {
-        Err(err) => { *entry = None; Poll::Ready(Err(err)) }
-        Ok(()) => Poll::Ready(Ok(entry.take().expect("sync split future polled after completion"))),
-    }
-}
-
-/// Concrete future returned by [`__call_sync_split`]; size and alignment do not depend on `T`.
-#[doc(hidden)]
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct __SyncSplitFuture<T> {
-    load: EnsureLoaded,
-    entry: Option<SyncSplitEntry>,
-    _marker: core::marker::PhantomData<fn() -> T>,
-}
-
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-impl<T> Future for __SyncSplitFuture<T> {
-    type Output = Result<T, SplitError>;
-    #[allow(unsafe_code)]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let entry = match core::task::ready!(poll_sync_entry(&mut this.load, &mut this.entry, cx)) {
-            Ok(entry) => core::hint::black_box(entry),
-            Err(err) => return Poll::Ready(Err(err)),
-        };
-        let mut out = core::mem::MaybeUninit::<T>::uninit();
-        // SAFETY: load succeeded, `out` is aligned and exclusively writable for `T` (including
-        // ZSTs), and `entry` is taken once and promised to initialize `out` without unwinding.
-        unsafe { entry(out.as_mut_ptr().cast::<core::ffi::c_void>()); Poll::Ready(Ok(out.assume_init())) }
-    }
-}
-
-/// Concrete future returned by [`__call_sync_split_args`]; owns unpinned `args` until load settles.
-#[doc(hidden)]
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[must_use = "futures do nothing unless you `.await` or poll them"]
-pub struct __SyncSplitArgsFuture<A, T> {
-    load: EnsureLoaded,
-    entry: Option<SyncSplitEntry>,
-    args: Option<A>,
-    _marker: core::marker::PhantomData<fn() -> T>,
-}
-
-// `args` is moved out by value on poll and never structurally pinned, matching `core::future::Ready`.
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-impl<A, T> Unpin for __SyncSplitArgsFuture<A, T> {}
-
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-impl<A, T> Future for __SyncSplitArgsFuture<A, T> {
-    type Output = Result<T, SplitError>;
-    #[allow(unsafe_code)]
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        let entry = match core::task::ready!(poll_sync_entry(&mut this.load, &mut this.entry, cx)) {
-            Ok(entry) => core::hint::black_box(entry),
-            Err(err) => { this.args = None; return Poll::Ready(Err(err)); }
-        };
-        let args = this.args.take().expect("sync split args future polled after completion");
-        let mut frame = __SyncSplitFrame::<A, T> {
-            args: core::mem::MaybeUninit::new(args),
-            out: core::mem::MaybeUninit::uninit(),
-        };
-        // SAFETY: load succeeded, `frame` is aligned and exclusively writable with initialized
-        // `args`, and `entry` is taken once and consumes `args` then writes `out` without unwinding.
-        unsafe {
-            entry(core::ptr::from_mut(&mut frame).cast::<core::ffi::c_void>());
-            Poll::Ready(Ok(frame.out.assume_init()))
-        }
-    }
-}
-
-/// Awaits chunk load and calls a zero-arg synchronous split entry writing into a stack slot.
-///
-/// # Safety
-/// `entry` must be the generated zero-arg entrypoint for `T`, initializing `*mut T` without unwinding.
-#[doc(hidden)]
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[allow(unsafe_code)]
-#[inline]
-pub unsafe fn __call_sync_split<T>(
-    logical_name: &'static str,
-    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-) -> __SyncSplitFuture<T> {
-    __SyncSplitFuture { load: EnsureLoaded::new(logical_name), entry: Some(entry), _marker: core::marker::PhantomData }
-}
-
-/// Awaits chunk load and calls a synchronous split entry via a stack [`__SyncSplitFrame`].
-///
-/// # Safety
-/// `entry` must be the generated entrypoint for `(A, T)`, moving `args` out once and writing `out` without unwinding.
-#[doc(hidden)]
-#[cfg(any(all(target_arch = "wasm32", rune_wasm_split), test))]
-#[allow(unsafe_code)]
-#[inline]
-pub unsafe fn __call_sync_split_args<A, T>(
-    logical_name: &'static str,
-    args: A,
-    entry: unsafe extern "C" fn(*mut core::ffi::c_void) -> *mut core::ffi::c_void,
-) -> __SyncSplitArgsFuture<A, T> {
-    __SyncSplitArgsFuture {
-        load: EnsureLoaded::new(logical_name),
-        entry: Some(entry),
-        args: Some(args),
-        _marker: core::marker::PhantomData,
-    }
-}
+pub use super::call::{
+    __AsyncSplitArgsFuture, __AsyncSplitFuture, __BoxedSplitFuture, __SyncSplitArgsFuture,
+    __SyncSplitFrame, __SyncSplitFuture, __call_async_split, __call_async_split_args,
+    __call_sync_split, __call_sync_split_args,
+};
