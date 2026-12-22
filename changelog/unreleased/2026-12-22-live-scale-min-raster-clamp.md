@@ -1,0 +1,1 @@
+- Runtime / paint: clamp `ScaleMotion::raster` to `[1/16, 4]` for `ScaleMotion::Live` (before and after quarter-octave rounding) and `[1/16, 8]` for `ScaleMotion::Moving` (matching `ScaleMotion::Still`), falling back to `1.0` only for non-finite or non-positive scales instead of snapping out-of-range zoom levels back to `1x` glyph masks (#11795).
