@@ -613,6 +613,8 @@ impl Renderer {
                     *effect = eff[*at as usize];
                 }
             }
+            #[cfg(target_os = "windows")]
+            self.ensure_warp_spatial_pipelines(device);
             let rb_cap_before = self.uploads.run_bounds.capacity();
             sync_run_bounds(
                 &mut self.uploads,

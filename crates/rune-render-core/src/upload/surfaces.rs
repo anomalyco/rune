@@ -333,14 +333,14 @@ impl Renderer {
             .is_some_and(crate::element_shader::Cache::checking)
     }
 
-    /// Whether any background pipeline compilation (native surfaces or custom `El::shader`) caused
+    /// Whether any background pipeline compilation (surfaces, `El::shader`, or LCD) caused
     /// this frame to draw a fallback and must keep `Presented` invalidated until redraw.
     #[cfg_attr(
         any(target_arch = "wasm32", target_os = "android", target_os = "ios"),
         allow(dead_code)
     )]
     pub fn async_pipelines_pending(&self) -> bool {
-        self.surfaces_pending() || self.element_shaders_pending()
+        self.surfaces_pending() || self.element_shaders_pending() || self.lcd.is_building()
     }
 
     /// Punches these native surfaces' places out of the window's pixels from the next

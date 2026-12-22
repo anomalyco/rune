@@ -118,6 +118,12 @@ pub struct PinnedState {
     /// `wait_pinned` joins any retired shared worker before GPU teardown.
     #[cfg(not(target_arch = "wasm32"))]
     shared_draining: Vec<Arc<PinnedCoordinator<Vec<Option<rune_gpu::RenderPipeline>>>>>,
+    #[cfg(target_os = "windows")]
+    pub(crate) is_dx12_warp: bool,
+    /// Cached outline-free Classic pipeline for Windows DX12 WARP spatial passes (per format),
+    /// storing `None` once attempted and unavailable (e.g. lean build without a WGSL compiler).
+    #[cfg(target_os = "windows")]
+    pub(super) warp_classic_general: Option<(rune_gpu::TextureFormat, Option<rune_gpu::RenderPipeline>)>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -128,6 +134,19 @@ impl Drop for PinnedState {
 }
 
 impl PinnedState {
+    /// Marks whether this renderer's adapter is Windows DX12 WARP.
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(crate) fn for_warp(is_dx12_warp: bool) -> Self {
+        let mut s = Self::default(); s.is_dx12_warp = is_dx12_warp; s
+    }
+
+    #[cfg(target_os = "windows")]
+    #[inline]
+    pub(super) fn warp_classic_checked(&self, format: rune_gpu::TextureFormat) -> bool {
+        self.warp_classic_general.as_ref().is_some_and(|(f, _)| *f == format)
+    }
+
     /// Whether a pinned-pipeline background worker is currently active.
     pub fn is_building(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -393,7 +412,9 @@ impl Renderer {
         // contends on `wgpu::Device`'s compiler mutex while Frame 1 is encoding/submitting.
         // Cached hits still attach in O(1); direct calls before any `prepare()` (`prepare_seq == 0`)
         // still start immediately.
-        let defer_bg = !self.first_frame_submitted() && self.uploads.prepare_seq > 0;
+        let defer_bg = !(self.avoid_warp_uber_for_spatial() && self.uploads.has_active_spatial_nodes())
+            && !self.first_frame_submitted()
+            && self.uploads.prepare_seq > 0;
         #[cfg(not(any(target_os = "windows", target_os = "android", target_os = "linux")))]
         let _ = defer_bg;
         #[cfg(any(target_os = "windows", target_os = "android", target_os = "linux", target_os = "macos"))]

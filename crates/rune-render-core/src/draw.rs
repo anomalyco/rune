@@ -4,15 +4,21 @@ use super::*;
 mod chunks;
 pub mod classify;
 pub mod compact_glyph;
+mod culled;
 #[cfg(not(any(feature = "uber-shaders", test)))]
 pub(crate) mod flat_shadows;
 mod frame;
 pub mod glyph_pack;
 pub mod ground;
+mod plain;
 pub mod runs;
 mod tracked;
 
 pub use tracked::TrackedEncoder;
+
+pub(crate) use culled::{emit_culled_wide_runs, for_each_range_overlap, range_overlaps_runs};
+#[cfg(any(feature = "partial-damage", test))]
+pub(crate) use culled::with_culled_runs;
 
 pub use compact_glyph::{
     COMPACT_GLYPH_VERTEX_ATTRS, COMPACT_STYLE_BLOCK_BYTES, CompactGlyphInstance, CompactGlyphRun,
@@ -85,289 +91,12 @@ impl Renderer {
         });
     }
 
-    /// Draws a layer-free range of instances (plus interleaved native surfaces when `media` is
-    /// enabled), stopping at any effect/backdrop-blur slot in `range`.
-    #[doc(hidden)]
-    pub fn draw_plain(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        range: std::ops::Range<u32>,
-        target: Option<usize>,
-        include_end: bool,
-        hook: &mut EffectBackdropHook<'_>,
-    ) {
-        #[cfg(any(feature = "partial-damage", test))]
-        if target.is_none() && self.uploads.has_active_spatial_nodes() {
-            let renderer_id = self.layers.descriptor_commit.renderer_id();
-            if let Some(active) = take_matching_culled_runs(renderer_id) {
-                let runs = std::sync::Arc::clone(&active.runs);
-                let rect_idx = active.rect_idx;
-                let _restore = RestoreCulledRuns(Some(active));
-                if let Some(rect_runs) = runs.get(rect_idx) {
-                    self.draw_plain_culled(pass, format, range, target, include_end, hook, rect_runs);
-                    return;
-                }
-            }
-        }
-        self.draw_plain_inner(pass, format, range, target, include_end, hook, None);
-    }
-
-    /// Like [`Self::draw_plain`], classifying each unculled batch/segment across `range` so wide
-    /// and compact pipeline selection matches an unculled draw, while emitting only the sub-ranges
-    /// overlapping ascending disjoint `visible_runs` (and skipping off-run effects/blurs).
-    #[cfg(any(feature = "partial-damage", test))]
-    pub(crate) fn draw_plain_culled(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        range: std::ops::Range<u32>,
-        target: Option<usize>,
-        include_end: bool,
-        hook: &mut EffectBackdropHook<'_>,
-        visible_runs: &[std::ops::Range<u32>],
-    ) {
-        if visible_runs.is_empty() {
-            return;
-        }
-        self.draw_plain_inner(pass, format, range, target, include_end, hook, Some(visible_runs));
-    }
-
-    fn draw_plain_inner(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        range: std::ops::Range<u32>,
-        target: Option<usize>,
-        include_end: bool,
-        hook: &mut EffectBackdropHook<'_>,
-        visible_runs: Option<&[std::ops::Range<u32>]>,
-    ) {
-        #[cfg(feature = "media")]
-        {
-            let mut cursor = range.start;
-            if let Some(s) = &self.surfaces {
-                for index in 0..s.len() {
-                    let before = s.before_instance(index);
-                    if before < range.start || before > range.end || (before == range.end && !include_end) {
-                        continue;
-                    }
-                    if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..before, vr)) {
-                        self.draw_with_effects_inner(pass, format, cursor..before, target, hook, visible_runs);
-                    }
-                    if visible_runs.is_none_or(|vr| vr.iter().any(|r| before >= r.start && before <= r.end)) {
-                        match target {
-                            None => s.draw_main(pass, index, format, self.layer_blend(target)),
-                            Some(_) => s.draw_isolated(pass, index, format, self.layer_blend(target)),
-                        }
-                    }
-                    cursor = before;
-                }
-            }
-            if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..range.end, vr)) {
-                self.draw_with_effects_inner(pass, format, cursor..range.end, target, hook, visible_runs);
-            }
-        }
-        #[cfg(not(feature = "media"))]
-        {
-            let _ = include_end;
-            if visible_runs.is_none_or(|vr| range_overlaps_runs(range.clone(), vr)) {
-                self.draw_with_effects_inner(pass, format, range, target, hook, visible_runs);
-            }
-        }
-    }
-
-    /// `draw_instances`, split after each effect slot in `range` so `hook` runs at its place.
-    pub fn draw_with_effects(&self, pass: &mut ActivePass<'_, '_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, hook: &mut EffectBackdropHook<'_>) {
-        self.draw_with_effects_inner(pass, format, range, target, hook, None);
-    }
-
-    fn draw_with_effects_inner(
-        &self,
-        pass: &mut ActivePass<'_, '_>,
-        format: rune_gpu::TextureFormat,
-        range: std::ops::Range<u32>,
-        target: Option<usize>,
-        hook: &mut EffectBackdropHook<'_>,
-        visible_runs: Option<&[std::ops::Range<u32>]>,
-    ) {
-        let first = self.effects.partition_point(|(at, _)| *at < range.start);
-        let end_idx = first + self.effects[first..].partition_point(|(at, _)| *at < range.end);
-        let mut cursor = range.start;
-        let mut i = first;
-        while i < end_idx {
-            let (at, instance) = &self.effects[i];
-            if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..*at + 1, vr)) {
-                let unscaled = pass.is_unscaled_viewport();
-                self.draw_instances_inner(pass, format, cursor..*at + 1, target, range.end, unscaled, visible_runs);
-            }
-            cursor = *at + 1;
-            if visible_runs.is_some_and(|vr| !index_in_runs(*at, vr)) {
-                i += 1;
-                continue;
-            }
-            if instance.kind() == Some(Kind::BackdropBlur) {
-                self.draw_backdrop_blur(pass, format, *at, instance, target, range.end);
-                i += 1;
-                continue;
-            }
-            let (origin, size) = self.target_frame(target);
-            let draw_cfg = self.effect_backdrop_at(*at);
-            // A partial frame: a slot whose reach (bleed included) misses the rectangle it redraws
-            // keeps its pixels.
-            if draw_cfg.and_then(|d| d.rect_px).is_none()
-                && let Some([bx, by, bw, bh]) = pass.bound()
-            {
-                let b = instance.layer_bounds();
-                let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                if x1 <= bx as f32 || x0 >= bx.saturating_add(bw) as f32 || y1 <= by as f32 || y0 >= by.saturating_add(bh) as f32 {
-                    i += 1;
-                    continue;
-                }
-            }
-            // Scissor to the slot's clip rectangle (and, for opted-in bounded backdrop slots, its
-            // clipped screen-space copy rect so shaders can never sample stale uncopied texels).
-            let outer = pass.scissor();
-            let Some((scissor, copy_px)) = rune_paint::backdrop_math::slot_scissor(
-                instance,
-                draw_cfg,
-                origin,
-                size,
-                outer,
-                pass.bound(),
-            ) else {
-                i += 1;
-                continue;
-            };
-            // Coalesce consecutive disjoint bounded slots sharing a planned batch into ONE
-            // `ActivePass::split`, running all `EffectPhase::Backdrop` hooks before drawing each
-            // member (and any clean intervening draws) in painter order.
-            if instance.params[0] != 0.0
-                && let Some(first_copy) = copy_px
-                && let Some(batch_id) = self.effect_backdrop_batch_at(*at)
-                && i + 1 < end_idx
-                && self.effect_backdrop_batch_at(self.effects[i + 1].0) == Some(batch_id)
-            {
-                let mut members: Vec<(u32, &Instance, [u32; 4])> = Vec::with_capacity(4);
-                let mut copy_rects: Vec<[f32; 4]> = Vec::with_capacity(4);
-                members.push((*at, instance, scissor));
-                copy_rects.push(first_copy);
-                let mut j = i + 1;
-                while j < end_idx {
-                    let (nat, ninst) = &self.effects[j];
-                    if ninst.kind() == Some(Kind::BackdropBlur)
-                        || ninst.params[0] == 0.0
-                        || self.effect_backdrop_batch_at(*nat) != Some(batch_id)
-                    {
-                        break;
-                    }
-                    let ndraw = self.effect_backdrop_at(*nat);
-                    let in_bound = ndraw.and_then(|d| d.rect_px).is_some() || match pass.bound() {
-                        Some([bx, by, bw, bh]) => {
-                            let b = ninst.layer_bounds();
-                            let (x0, y0, x1, y1) = (b[0] - origin[0], b[1] - origin[1], b[2] - origin[0], b[3] - origin[1]);
-                            !(x1 <= bx as f32 || x0 >= bx.saturating_add(bw) as f32 || y1 <= by as f32 || y0 >= by.saturating_add(bh) as f32)
-                        }
-                        None => true,
-                    };
-                    if in_bound
-                        && visible_runs.is_none_or(|vr| index_in_runs(*nat, vr))
-                        && let Some((nscissor, Some(ncopy))) = rune_paint::backdrop_math::slot_scissor(
-                            ninst,
-                            ndraw,
-                            origin,
-                            size,
-                            outer,
-                            pass.bound(),
-                        )
-                    {
-                        members.push((*nat, ninst, nscissor));
-                        copy_rects.push(ncopy);
-                    }
-                    j += 1;
-                }
-                let backdrop = pass.split_for_backdrop_batch(
-                    self,
-                    &members,
-                    format,
-                    origin,
-                    size,
-                    target.is_some(),
-                    Some(&copy_rects),
-                    hook,
-                );
-                for (m_idx, &(mat, minstance, mscissor)) in members.iter().enumerate() {
-                    if m_idx > 0 {
-                        if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..mat + 1, vr)) {
-                            let unscaled = pass.is_unscaled_viewport();
-                            self.draw_instances_inner(pass, format, cursor..mat + 1, target, range.end, unscaled, visible_runs);
-                        }
-                        cursor = mat + 1;
-                    }
-                    pass.set_scissor(Some(mscissor), size);
-                    hook(EffectPhase::Draw(pass), &EffectSite {
-                        index: mat,
-                        instance: minstance,
-                        mark: effect_mark(minstance),
-                        data: minstance.uv,
-                        scale: minstance.params[3],
-                        opacity: minstance.fill[3],
-                        slant: minstance.border[2],
-                        format,
-                        origin,
-                        size,
-                        scissor: mscissor,
-                        in_layer: target.is_some(),
-                        srgb_blend: self.srgb_blend,
-                        backdrop,
-                        fade_stops: self.fade_stops,
-                    });
-                    pass.reset_render_state();
-                    pass.mark_translucent();
-                    pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-                    pass.set_scissor(outer, size);
-                }
-                i = j;
-                continue;
-            }
-            let copy_single = copy_px.map(|r| [r]);
-            let backdrop = if instance.params[0] != 0.0 {
-                pass.split_for_backdrop(
-                    self,
-                    *at,
-                    instance,
-                    format,
-                    origin,
-                    size,
-                    target.is_some(),
-                    scissor,
-                    copy_single.as_ref().map(|r| &r[..]),
-                    hook,
-                )
-            } else {
-                None
-            };
-            pass.set_scissor(Some(scissor), size);
-            hook(EffectPhase::Draw(pass), &EffectSite { index: *at, instance, mark: effect_mark(instance), data: instance.uv, scale: instance.params[3],
-                opacity: instance.fill[3], slant: instance.border[2], format, origin, size, scissor, in_layer: target.is_some(), srgb_blend: self.srgb_blend, backdrop, fade_stops: self.fade_stops });
-            pass.reset_render_state();
-            pass.mark_translucent();
-            pass.set_viewport(0.0, 0.0, size[0] as f32, size[1] as f32, 0.0, 1.0);
-            pass.set_scissor(outer, size);
-            i += 1;
-        }
-        if visible_runs.is_none_or(|vr| range_overlaps_runs(cursor..range.end, vr)) {
-            let unscaled = pass.is_unscaled_viewport();
-            self.draw_instances_inner(pass, format, cursor..range.end, target, range.end, unscaled, visible_runs);
-        }
-    }
-
     pub fn draw_instances(&self, pass: &mut rune_gpu::RenderPass<'_>, format: rune_gpu::TextureFormat, range: std::ops::Range<u32>, target: Option<usize>, cull_end: u32) {
         let mut active = ActivePass::borrowed(pass);
         self.draw_instances_inner(&mut active, format, range, target, cull_end, false, None);
     }
 
-    fn draw_instances_inner(
+    pub(super) fn draw_instances_inner(
         &self,
         pass: &mut ActivePass<'_, '_>,
         format: rune_gpu::TextureFormat,
@@ -407,6 +136,14 @@ impl Renderer {
             target.is_none(),
             format == self.format,
         );
+        let avoid_warp_uber =
+            pinned_enabled && self.avoid_warp_uber_for_spatial() && spatial_active;
+        #[cfg(any(feature = "uber-shaders", test))]
+        let base_pipeline = if avoid_warp_uber {
+            self.warp_classic_general_for(format).unwrap_or(&self.pipeline)
+        } else {
+            &self.pipeline
+        };
         let (origin, _) = self.target_frame(target);
         let opaque_safe = unscaled_viewport
             && origin[0].is_finite()
@@ -434,9 +171,9 @@ impl Renderer {
         let pinned_slice = pinned.map(|(p, _)| p);
         let pinned_ready = pinned.map(|(_, ready)| ready);
         #[cfg(not(feature = "frame-profile"))]
-        let force_split = false;
+        let force_split = avoid_warp_uber;
         #[cfg(feature = "frame-profile")]
-        let force_split = pinned_forced() == Some(true);
+        let force_split = pinned_forced() == Some(true) || avoid_warp_uber;
         let mut local_glyph_pack = self.uploads.glyph_pack.is_enabled().then(GlyphPackStats::new);
         let shadow_instances = local_glyph_pack.is_some().then_some(shadow_all).flatten();
         #[cfg(any(test, feature = "test-hooks"))]
@@ -551,8 +288,9 @@ impl Renderer {
                             }
                             let pipeline = match resolved_pipeline {
                                 Some(pipeline) => pipeline,
-                                None => resolve_flat_wide_pipeline(
+                                None => culled::resolve_flat_wide_pipeline(
                                     self,
+                                    base_pipeline,
                                     frame_pipeline,
                                     lcd_pipeline,
                                     lcd_atlas_pipeline,
@@ -560,6 +298,7 @@ impl Renderer {
                                     shadow_all,
                                     sp_blocks,
                                     is_lcd_pass,
+                                    avoid_warp_uber,
                                     &run,
                                     slot,
                                 ),
@@ -689,8 +428,9 @@ impl Renderer {
                                     #[cfg(any(feature = "uber-shaders", test))]
                                     {
                                         visible_runs.map(|_| {
-                                            resolve_flat_wide_pipeline(
+                                            culled::resolve_flat_wide_pipeline(
                                                 self,
+                                                base_pipeline,
                                                 frame_pipeline,
                                                 lcd_pipeline,
                                                 lcd_atlas_pipeline,
@@ -698,6 +438,7 @@ impl Renderer {
                                                 shadow_all,
                                                 sp_blocks,
                                                 is_lcd_pass,
+                                                avoid_warp_uber,
                                                 full_run,
                                                 slot,
                                             )
@@ -913,190 +654,4 @@ fn set_pipeline_preserving_style_block(
         state.bound_style_block = None;
     }
     true
-}
-
-#[inline]
-pub(crate) fn range_overlaps_runs(range: std::ops::Range<u32>, runs: &[std::ops::Range<u32>]) -> bool {
-    if range.is_empty() || runs.is_empty() {
-        return false;
-    }
-    let idx = runs.partition_point(|r| r.end <= range.start);
-    runs.get(idx).is_some_and(|r| r.start < range.end)
-}
-
-#[inline]
-fn index_in_runs(at: u32, runs: &[std::ops::Range<u32>]) -> bool {
-    let idx = runs.partition_point(|r| r.end <= at);
-    runs.get(idx).is_some_and(|r| r.start <= at)
-}
-
-/// Emits coalesced ascending intersections of `range` with ascending `runs`.
-pub(crate) fn for_each_range_overlap(
-    range: std::ops::Range<u32>,
-    runs: &[std::ops::Range<u32>],
-    mut emit: impl FnMut(std::ops::Range<u32>),
-) {
-    if range.is_empty() || runs.is_empty() {
-        return;
-    }
-    let start_idx = runs.partition_point(|r| r.end <= range.start);
-    let mut cur: Option<std::ops::Range<u32>> = None;
-    for r in &runs[start_idx..] {
-        if r.start >= range.end {
-            break;
-        }
-        let lo = r.start.max(range.start);
-        let hi = r.end.min(range.end);
-        if lo >= hi {
-            continue;
-        }
-        match &mut cur {
-            Some(prev) if lo <= prev.end => prev.end = prev.end.max(hi),
-            _ => {
-                if let Some(prev) = cur.replace(lo..hi) {
-                    emit(prev);
-                }
-            }
-        }
-    }
-    if let Some(prev) = cur {
-        emit(prev);
-    }
-}
-
-#[cfg(any(feature = "uber-shaders", test))]
-fn resolve_flat_wide_pipeline<'a>(
-    renderer: &'a Renderer,
-    frame_pipeline: &'a rune_gpu::RenderPipeline,
-    lcd_pipeline: Option<&'a rune_gpu::RenderPipeline>,
-    lcd_atlas_pipeline: Option<&'a rune_gpu::RenderPipeline>,
-    pinned_slice: Option<&'a [Option<rune_gpu::RenderPipeline>]>,
-    shadow_all: Option<&[Instance]>,
-    sp_blocks: (bool, bool, bool),
-    is_lcd_pass: bool,
-    classify: &std::ops::Range<u32>,
-    slot: RunPipeline,
-) -> &'a rune_gpu::RenderPipeline {
-    let resolve_lcd = || {
-        if let Some(atlas_pipe) = lcd_atlas_pipeline
-            && renderer
-                .kinds
-                .get(classify.start as usize..classify.end as usize)
-                .is_some_and(|ks| !ks.is_empty() && ks.iter().all(|&k| k == RunKind::LcdGlyph))
-        {
-            atlas_pipe
-        } else {
-            lcd_pipeline.unwrap_or(frame_pipeline)
-        }
-    };
-    let slot = renderer.uploads.resolve_spatial_pipeline(
-        slot,
-        shadow_all,
-        classify.clone(),
-        sp_blocks,
-        pinned_slice,
-    );
-    match (pinned_slice, slot) {
-        (None, RunPipeline::General) if is_lcd_pass => &renderer.pipeline,
-        (None, RunPipeline::Lcd) => resolve_lcd(),
-        (None, _) => frame_pipeline,
-        (Some(p), RunPipeline::PinnedRect) => p.get(variant::PINNED_SLOT_RECT).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedRectFast) => p.get(variant::PINNED_SLOT_RECT_FAST).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedRectOpaque) => p.get(variant::PINNED_SLOT_RECT_OPAQUE).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedShadow) => p.get(variant::PINNED_SLOT_SHADOW).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedGlyph) => p.get(variant::PINNED_SLOT_GLYPH).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedGlyphAtlas) => p.get(variant::PINNED_SLOT_GLYPH_ATLAS).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedImage) => p.get(variant::PINNED_SLOT_IMAGE).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedImageFast) => p.get(variant::PINNED_SLOT_IMAGE_FAST).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(p), RunPipeline::PinnedTriangle) => p.get(variant::PINNED_SLOT_TRIANGLE).and_then(Option::as_ref).unwrap_or(&renderer.pipeline),
-        (Some(_), RunPipeline::General) => &renderer.pipeline,
-        (Some(_), RunPipeline::Lcd) => resolve_lcd(),
-    }
-}
-
-/// Runs [`emit_span_draws`] on the full unculled `span` first so run-length and hybrid pipeline
-/// heuristics choose the exact same `(full_run, slot)` as an unculled draw, then intersects each
-/// emitted `full_run` with ascending `visible_runs`.
-///
-/// Invokes `resolve(&full_run, slot)` lazily at most once per `full_run` (zero times when no
-/// entry in `visible_runs` overlaps `full_run`, and once across all disjoint intersections).
-pub(crate) fn emit_culled_wide_runs<P: Copy>(
-    kinds: &[RunKind],
-    span: std::ops::Range<u32>,
-    pinned_ready: Option<[bool; variant::PINNED_SLOTS]>,
-    is_lcd_pass: bool,
-    force_split: bool,
-    policy: SpanRunPolicy,
-    visible_runs: Option<&[std::ops::Range<u32>]>,
-    mut resolve: impl FnMut(&std::ops::Range<u32>, RunPipeline) -> P,
-    mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline, P),
-) -> bool {
-    emit_span_draws(kinds, span, pinned_ready, is_lcd_pass, force_split, policy, |full_run, slot| match visible_runs {
-        None => {
-            let resolved = resolve(&full_run, slot);
-            emit(full_run, slot, resolved);
-        }
-        Some(vr) => {
-            let mut resolved: Option<P> = None;
-            for_each_range_overlap(full_run.clone(), vr, |sub_run| {
-                let r = *resolved.get_or_insert_with(|| resolve(&full_run, slot));
-                emit(sub_run, slot, r);
-            });
-        }
-    })
-}
-
-#[cfg(any(feature = "partial-damage", test))]
-struct ActiveCulledRuns {
-    renderer_id: u64,
-    runs: std::sync::Arc<crate::damaged::Runs>,
-    rect_idx: usize,
-}
-
-#[cfg(any(feature = "partial-damage", test))]
-rune_core::tls::thread_local! {
-    static ACTIVE_CULLED_RUNS: std::cell::RefCell<Option<ActiveCulledRuns>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(any(feature = "partial-damage", test))]
-struct RestoreCulledRuns(Option<ActiveCulledRuns>);
-
-#[cfg(any(feature = "partial-damage", test))]
-impl Drop for RestoreCulledRuns {
-    fn drop(&mut self) {
-        let prev = self.0.take();
-        ACTIVE_CULLED_RUNS.with(|cell| {
-            *cell.borrow_mut() = prev;
-        });
-    }
-}
-
-#[cfg(any(feature = "partial-damage", test))]
-fn take_matching_culled_runs(renderer_id: u64) -> Option<ActiveCulledRuns> {
-    ACTIVE_CULLED_RUNS.with(|cell| {
-        let mut slot = cell.borrow_mut();
-        if slot.as_ref().is_some_and(|a| a.renderer_id == renderer_id) {
-            slot.take()
-        } else {
-            None
-        }
-    })
-}
-
-/// Scopes `runs[rect_idx]` for root `draw_plain` calls emitted by `fx::draw_layer_range` while
-/// traversing an overlapping top-level layer scope. Cleared while executing `draw_plain_culled`
-/// so re-entrant compositor hooks cannot inherit the outer rect's cull runs.
-#[cfg(any(feature = "partial-damage", test))]
-pub(crate) fn with_culled_runs<R>(
-    renderer_id: u64,
-    runs: std::sync::Arc<crate::damaged::Runs>,
-    rect_idx: usize,
-    f: impl FnOnce() -> R,
-) -> R {
-    let prev = ACTIVE_CULLED_RUNS.with(|cell| {
-        cell.borrow_mut().replace(ActiveCulledRuns { renderer_id, runs, rect_idx })
-    });
-    let _restore = RestoreCulledRuns(prev);
-    f()
 }

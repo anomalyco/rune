@@ -353,6 +353,11 @@ impl Renderer {
             lcd_draining: Default::default(),
             pinned: None,
             pinned_extra: Vec::new(),
+            #[cfg(target_os = "windows")]
+            pinned_building: variant::PinnedState::for_warp(
+                rune_gpu::present_policy::is_dx12_warp(&adapter_info),
+            ),
+            #[cfg(not(target_os = "windows"))]
             pinned_building: variant::PinnedState::default(),
             element_shader_worker: Default::default(),
             kinds: Vec::new(),

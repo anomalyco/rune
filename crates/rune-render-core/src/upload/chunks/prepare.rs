@@ -568,6 +568,8 @@ impl Renderer {
         self.write_globals_if_needed(device, &staging, viewport, mode, byte_source);
         self.set_spatial_nodes(spatial_nodes);
         self.flush_spatial_if_needed(&staging);
+        #[cfg(target_os = "windows")]
+        self.ensure_warp_spatial_pipelines(device);
         self.count = total_len as u32;
         self.ground = draw::ground::ground_of(first_inst.as_ref(), viewport, self.srgb_blend);
         if !was_chunk_mode

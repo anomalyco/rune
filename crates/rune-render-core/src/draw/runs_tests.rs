@@ -340,3 +340,82 @@ fn try_collect_hybrid_runs_enforces_exact_cap_and_stops_when_unpromoted() {
         Err(false)
     );
 }
+
+#[test]
+fn force_split_lcd_pass_isolates_lcd_glyphs_without_pinned_and_from_outline_or_unknown() {
+    let collect = |kinds: &[RunKind], span: std::ops::Range<u32>, pinned, lcd_pass, force_split| {
+        let mut out = Vec::new();
+        let split = emit_span_draws(
+            kinds,
+            span,
+            pinned,
+            lcd_pass,
+            force_split,
+            SpanRunPolicy::Standard,
+            |r, s| out.push((r, s)),
+        );
+        (split, out)
+    };
+
+    let kinds = [
+        RunKind::RectOpaqueFlat,
+        RunKind::LcdGlyph,
+        RunKind::LcdGlyph,
+        RunKind::LcdOutlineGlyph,
+        RunKind::LcdGlyph,
+        RunKind::Unknown,
+        RunKind::RectOpaqueFlat,
+    ];
+    let len = kinds.len() as u32;
+
+    let mut layer_only = [false; variant::PINNED_SLOTS];
+    layer_only[variant::PINNED_SLOT_LAYER] = true;
+
+    for pinned in [None, Some([false; variant::PINNED_SLOTS]), Some(layer_only)] {
+        assert_eq!(
+            collect(&kinds, 0..len, pinned, true, true),
+            (
+                true,
+                vec![
+                    (0..1, RunPipeline::General),
+                    (1..3, RunPipeline::Lcd),
+                    (3..4, RunPipeline::Lcd),
+                    (4..5, RunPipeline::Lcd),
+                    (5..6, RunPipeline::Lcd),
+                    (6..7, RunPipeline::General),
+                ],
+            ),
+        );
+        assert_eq!(
+            collect(&kinds, 0..len, pinned, true, false),
+            (false, vec![(0..len, RunPipeline::Lcd)]),
+        );
+        assert_eq!(
+            collect(&kinds, 0..len, pinned, false, true),
+            (false, vec![(0..len, RunPipeline::General)]),
+        );
+    }
+
+    let mut with_rect = [false; variant::PINNED_SLOTS];
+    with_rect[variant::PINNED_SLOT_RECT_OPAQUE] = true;
+    assert_eq!(
+        collect(&kinds, 0..len, Some(with_rect), true, true),
+        (
+            true,
+            vec![
+                (0..1, RunPipeline::PinnedRectOpaque),
+                (1..3, RunPipeline::Lcd),
+                (3..4, RunPipeline::Lcd),
+                (4..5, RunPipeline::Lcd),
+                (5..6, RunPipeline::Lcd),
+                (6..7, RunPipeline::PinnedRectOpaque),
+            ],
+        ),
+    );
+
+    let oob_kinds = [RunKind::LcdGlyph, RunKind::LcdGlyph];
+    assert_eq!(
+        collect(&oob_kinds, 0..4, None, true, true),
+        (true, vec![(0..2, RunPipeline::Lcd), (2..4, RunPipeline::Lcd)]),
+    );
+}

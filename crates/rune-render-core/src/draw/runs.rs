@@ -738,6 +738,21 @@ pub fn emit_span_draws(
     mut emit: impl FnMut(std::ops::Range<u32>, RunPipeline),
 ) -> bool {
     if span.is_empty() { return false; }
+    if force_split && lcd_pass {
+        let ready = pinned.filter(|&r| has_draw_pinned(r)).unwrap_or([false; variant::PINNED_SLOTS]);
+        for (run, slot) in pipeline_runs(kinds, span, ready, true) {
+            if slot != RunPipeline::Lcd { emit(run, slot); continue; }
+            let (mut at, end) = (run.start as usize, run.end as usize);
+            while at < end {
+                let is_atlas = kinds.get(at) == Some(&RunKind::LcdGlyph);
+                let mut cur = at + 1;
+                while cur < end && (kinds.get(cur) == Some(&RunKind::LcdGlyph)) == is_atlas { cur += 1; }
+                emit(at as u32..cur as u32, RunPipeline::Lcd);
+                at = cur;
+            }
+        }
+        return true;
+    }
     let Some(ready) = pinned.filter(|&r| has_draw_pinned(r)) else {
         let fallback = span_fallback(kinds, span.clone(), lcd_pass);
         emit(span, fallback);

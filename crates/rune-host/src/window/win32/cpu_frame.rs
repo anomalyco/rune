@@ -499,6 +499,12 @@ fn log_and_start_gpu(
 
 #[doc(hidden)] pub use crate::window::cpu_first::opens_on_cpu;
 
+/// Whether a Windows window may open on `CpuPainter`, including hidden-start (`visible(false)`)
+/// windows (which stay `Life::Unopened` without showing or painting until `open()` / `show()`).
+#[doc(hidden)] pub const fn can_open_on_cpu(cpu_boot: bool, launcher: bool, terminal_gpu_policy: bool) -> bool {
+    cpu_boot && !launcher && !terminal_gpu_policy
+}
+
 impl Host {
     /// The CPU side for a new window of `size` physical pixels on a display of `display`: a
     /// buffer as big as the larger, whose first frame's rows a worker touches while that frame is
@@ -531,12 +537,13 @@ impl Host {
         a11y_start: native::A11yStart,
         frame: Option<crate::platform::win32::CustomFrame>,
         cloak: crate::platform::win32::Cloak,
+        visible: bool,
         focus: bool,
         open_as: crate::windows::OpenAs,
         built: bool,
     ) -> Result<(), String> {
         // Maximizing (or full screen) shows a window: cloaked, so it shows only with its frame.
-        if open_as != crate::windows::OpenAs::Normal {
+        if visible && open_as != crate::windows::OpenAs::Normal {
             let until = crate::time::now() + win::READY_FALLBACK;
             if open_as.full_screens() {
                 cloak.hold_fullscreen(&window, until, focus);
@@ -582,7 +589,7 @@ impl Host {
                     shown: Shown::Nothing,
                     shown_scale_bits: scale.to_bits(),
                     backing_lost: false,
-                    show: Some(focus),
+                    show: visible.then_some(focus),
                     last_frame: CpuLastFrame::None,
                     needs_gpu_log: NeedsGpuLogGate::default(),
                 },
@@ -631,7 +638,7 @@ impl Host {
             scale,
             usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::COPY_DST,
             has_alpha: false,
-            visible: true,
+            visible,
             settle_reveal: self.shown && !built,
             launcher: false,
             render_tier: initial_cpu_render_tier(self.effective_cpu_first(), false, true),
@@ -644,9 +651,9 @@ impl Host {
             return Ok(());
         }
         sync_cpu_win_after_create(self, false);
-        // If `on_window` or `on_window_geometry` already asked to close/quit/minimize at creation,
-        // skip the synchronous first CPU frame so closing from creation draws zero frames.
-        if self.closing_at_creation() {
+        // Hidden starts and windows already closing/minimizing at creation stay unshown and skip
+        // the synchronous first CPU frame until `open()` / `show()` (matching `linux::cpu_frame`).
+        if !visible || self.closing_at_creation() {
             return Ok(());
         }
         // Clear any stale prior-attempt error before the synchronous first frame so only a
