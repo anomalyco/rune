@@ -10,8 +10,69 @@ use std::borrow::Cow;
 
 use super::{SanitizeResult, SvgDiagnostic, SvgDiagnosticKind};
 
-/// Bytes that end an opening-tag or attribute name besides ASCII whitespace.
-const NAME_STOPS: &[u8] = b"/<=>\"'";
+const SWAR_LO: u64 = 0x0101_0101_0101_0101u64;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080u64;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7fu64;
+
+const BIT_WS: u8 = 1 << 0;
+const BIT_TAG_STOP: u8 = 1 << 1;
+const BIT_DECL_STOP: u8 = 1 << 2;
+const BIT_NAME_START: u8 = 1 << 3;
+const BIT_NAME_CONT: u8 = 1 << 4;
+
+/// Per-byte XML token classification table in `.rodata` (all bytes `>= 0x80` are `0`).
+static XML_BYTE_LUT: [u8; 256] = {
+    let mut lut = [0u8; 256];
+    let mut b = 0usize;
+    while b < 256 {
+        let byte = b as u8;
+        let mut flags = 0u8;
+        if byte.is_ascii_whitespace() {
+            flags |= BIT_WS;
+        }
+        if matches!(byte, b'/' | b'<' | b'=' | b'>' | b'"' | b'\'') {
+            flags |= BIT_TAG_STOP;
+        }
+        if matches!(byte, b'=' | b'"' | b'\'' | b'<' | b'>' | b'?') {
+            flags |= BIT_DECL_STOP;
+        }
+        if byte.is_ascii_alphabetic() || byte == b'_' {
+            flags |= BIT_NAME_START;
+        }
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b':' | b'.') {
+            flags |= BIT_NAME_CONT;
+        }
+        lut[b] = flags;
+        b += 1;
+    }
+    lut
+};
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
+#[inline]
+pub(super) const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Returns the offset of the first byte matching `word_mask` / `byte_hit`, or `bytes.len()`.
+#[inline]
+fn find_swar(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_hit: impl Fn(u8) -> bool) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let base = chunks.len() * 8;
+    for (idx, &b) in tail.iter().enumerate() {
+        if byte_hit(b) {
+            return base + idx;
+        }
+    }
+    bytes.len()
+}
 
 pub(super) enum Token<'a> {
     /// Opening (or self-closing) tag; decoded attributes are written into the scratch buffer
@@ -76,20 +137,50 @@ fn prolog<T>(message: impl Into<String>) -> SanitizeResult<T> {
 }
 
 /// Index of the first non-whitespace byte at or after `i`.
+#[inline]
 fn skip_ws(bytes: &[u8], i: usize) -> usize {
-    i + bytes[i.min(bytes.len())..]
-        .iter()
-        .take_while(|b| b.is_ascii_whitespace())
-        .count()
+    let mut pos = i.min(bytes.len());
+    while pos < bytes.len() && (XML_BYTE_LUT[bytes[pos] as usize] & BIT_WS) != 0 {
+        pos += 1;
+    }
+    pos
 }
 
-/// Index of the first ASCII whitespace or `stops` byte at or after `i`.
-fn skip_name(bytes: &[u8], i: usize, stops: &[u8]) -> usize {
-    let rest = &bytes[i.min(bytes.len())..];
-    i + rest
-        .iter()
-        .take_while(|&&b| !b.is_ascii_whitespace() && !stops.contains(&b))
-        .count()
+/// Index of the first byte at or after `i` whose [`XML_BYTE_LUT`] entry intersects `mask`.
+#[inline]
+fn skip_until_mask(bytes: &[u8], i: usize, mask: u8) -> usize {
+    let mut pos = i.min(bytes.len());
+    while pos < bytes.len() && (XML_BYTE_LUT[bytes[pos] as usize] & mask) == 0 {
+        pos += 1;
+    }
+    pos
+}
+
+/// Scans from `start` until the first ASCII whitespace or `BIT_TAG_STOP` byte, returning
+/// `(end, is_valid_xml_name)` in a single pass.
+#[inline]
+fn scan_tag_name(bytes: &[u8], start: usize) -> (usize, bool) {
+    let stop_mask = BIT_WS | BIT_TAG_STOP;
+    let len = bytes.len();
+    let mut i = start.min(len);
+    if i >= len {
+        return (i, false);
+    }
+    let first = XML_BYTE_LUT[bytes[i] as usize];
+    if (first & stop_mask) != 0 {
+        return (i, false);
+    }
+    let mut valid = (first & BIT_NAME_START) != 0;
+    i += 1;
+    while i < len {
+        let flags = XML_BYTE_LUT[bytes[i] as usize];
+        if (flags & stop_mask) != 0 {
+            break;
+        }
+        valid &= (flags & BIT_NAME_CONT) != 0;
+        i += 1;
+    }
+    (i, valid)
 }
 
 impl<'a> Scanner<'a> {
@@ -190,9 +281,9 @@ impl<'a> Scanner<'a> {
     ) -> SanitizeResult<Token<'a>> {
         attrs.clear();
         let bytes = rem.as_bytes();
-        let mut i = skip_name(bytes, 1, NAME_STOPS);
+        let (mut i, name_valid) = scan_tag_name(bytes, 1);
         let name = &rem[1..i];
-        if !is_xml_name(name) {
+        if !name_valid {
             return malformed(format!("invalid opening tag name {name:?}"));
         }
         let element_err = |message: String| -> SanitizeResult<Token<'a>> {
@@ -230,9 +321,10 @@ impl<'a> Scanner<'a> {
                 return element_err(format!("missing whitespace before attribute on <{name}>"));
             }
             let attr_start = i;
-            i = skip_name(bytes, i, NAME_STOPS);
+            let (attr_end, attr_valid) = scan_tag_name(bytes, i);
+            i = attr_end;
             let attr_name = &rem[attr_start..i];
-            if !is_xml_name(attr_name) {
+            if !attr_valid {
                 return element_err(format!("invalid attribute name {attr_name:?} on <{name}>"));
             }
             i = skip_ws(bytes, i);
@@ -243,19 +335,36 @@ impl<'a> Scanner<'a> {
             let Some(&quote) = bytes.get(i).filter(|&&b| b == b'"' || b == b'\'') else {
                 return Err(attr_fault(name, attr_name, AttrFault::Unquoted));
             };
-            i += 1;
-            let val_start = i;
-            while i < bytes.len() && bytes[i] != quote {
-                if bytes[i] == b'<' {
-                    return Err(attr_fault(name, attr_name, AttrFault::RawLt));
-                }
-                i += 1;
-            }
-            if i >= bytes.len() {
+            let val_start = i + 1;
+            let hit = val_start
+                + find_swar(
+                    &bytes[val_start..],
+                    |w| eq_byte(w, quote) | eq_byte(w, b'<') | eq_byte(w, b'&'),
+                    |b| b == quote || b == b'<' || b == b'&',
+                );
+            let Some(&delim) = bytes.get(hit) else {
                 return Err(attr_fault(name, attr_name, AttrFault::Unterminated));
-            }
-            let raw_val = &rem[val_start..i];
-            i += 1;
+            };
+            let (val_end, saw_amp) = match delim {
+                b'<' => return Err(attr_fault(name, attr_name, AttrFault::RawLt)),
+                b'&' => {
+                    let after_amp = hit + 1;
+                    let end = after_amp
+                        + find_swar(
+                            &bytes[after_amp..],
+                            |w| eq_byte(w, quote) | eq_byte(w, b'<'),
+                            |b| b == quote || b == b'<',
+                        );
+                    match bytes.get(end) {
+                        None => return Err(attr_fault(name, attr_name, AttrFault::Unterminated)),
+                        Some(&b'<') => return Err(attr_fault(name, attr_name, AttrFault::RawLt)),
+                        Some(_) => (end, true),
+                    }
+                }
+                _ => (hit, false),
+            };
+            let raw_val = &rem[val_start..val_end];
+            i = val_end + 1;
             if attrs.len() >= self.max_attrs {
                 return Err(SvgDiagnostic::err_element(
                     SvgDiagnosticKind::LimitExceeded,
@@ -266,7 +375,12 @@ impl<'a> Scanner<'a> {
             if attrs.iter().any(|(k, _)| *k == attr_name) {
                 return Err(attr_fault(name, attr_name, AttrFault::Duplicate));
             }
-            attrs.push((attr_name, decode_entities(raw_val)?));
+            let value = if saw_amp {
+                decode_entities(raw_val)?
+            } else {
+                Cow::Borrowed(raw_val)
+            };
+            attrs.push((attr_name, value));
         }
     }
 }
@@ -296,7 +410,7 @@ fn validate_xml_decl(pi: &str) -> SanitizeResult<()> {
             return prolog("malformed XML declaration");
         }
         let start = i;
-        i = skip_name(bytes, i, b"=\"'<>?");
+        i = skip_until_mask(bytes, i, BIT_WS | BIT_DECL_STOP);
         let key = &after_xml[start..i];
         i = skip_ws(bytes, i);
         if bytes.get(i) != Some(&b'=') {
@@ -339,12 +453,13 @@ fn validate_xml_decl(pi: &str) -> SanitizeResult<()> {
 }
 
 fn is_xml_name(s: &str) -> bool {
-    let mut chars = s.chars();
-    let Some(first) = chars.next() else {
+    let Some((&first, rest)) = s.as_bytes().split_first() else {
         return false;
     };
-    (first.is_ascii_alphabetic() || first == '_')
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | ':' | '.'))
+    (XML_BYTE_LUT[first as usize] & BIT_NAME_START) != 0
+        && rest
+            .iter()
+            .all(|&b| (XML_BYTE_LUT[b as usize] & BIT_NAME_CONT) != 0)
 }
 
 /// Walks `raw`'s entity references, handing each preceding literal run and its decoded character
@@ -405,22 +520,33 @@ pub(super) fn emit_attrs(out: &mut String, attrs: &[(&str, String)]) {
 fn escape_xml_attr(out: &mut String, val: &str) {
     let bytes = val.as_bytes();
     let mut start = 0;
-    for (i, &b) in bytes.iter().enumerate() {
-        let esc = match b {
+    while start < bytes.len() {
+        let rel = find_swar(
+            &bytes[start..],
+            |w| {
+                eq_byte(w, b'&')
+                    | eq_byte(w, b'<')
+                    | eq_byte(w, b'>')
+                    | eq_byte(w, b'"')
+                    | eq_byte(w, b'\'')
+            },
+            |b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\''),
+        );
+        let hit = start + rel;
+        if rel > 0 {
+            out.push_str(&val[start..hit]);
+        }
+        if hit >= bytes.len() {
+            break;
+        }
+        let esc = match bytes[hit] {
             b'&' => "&amp;",
             b'<' => "&lt;",
             b'>' => "&gt;",
             b'"' => "&quot;",
-            b'\'' => "&apos;",
-            _ => continue,
+            _ => "&apos;",
         };
-        if start < i {
-            out.push_str(&val[start..i]);
-        }
         out.push_str(esc);
-        start = i + 1;
-    }
-    if start < bytes.len() {
-        out.push_str(&val[start..]);
+        start = hit + 1;
     }
 }
