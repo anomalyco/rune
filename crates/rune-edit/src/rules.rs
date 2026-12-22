@@ -15,8 +15,8 @@ impl TextEdit {
         self.sync_invariants();
         self.clear_extra_carets();
         self.break_history_group();
-        let before = self.snapshot();
         let (a, b) = self.range();
+        let before = self.ranged(a, b, EditKind::Other);
         let mut shifts = Vec::with_capacity(2);
         if a < b {
             self.apply_text_and_attr_replace((a, b), "", &[], None, false);
@@ -29,7 +29,7 @@ impl TextEdit {
         let is_last = line_range.end == self.text.len();
 
         self.typing = Typing::Inherited;
-        if line_range.is_empty() && cur_blk != Block::Rule {
+        let inserted = if line_range.is_empty() && cur_blk != Block::Rule {
             self.blocks.set(line_idx, Block::Rule);
             if is_last {
                 self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(Block::Paragraph), false);
@@ -37,10 +37,12 @@ impl TextEdit {
                     &mut shifts,
                     crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
                 );
+                "\n"
             } else {
                 let next_pos = self.out_of_rule(pos, true);
                 self.anchor = next_pos;
                 self.focus = next_pos;
+                ""
             }
         } else if line_range.is_empty() && cur_blk == Block::Rule {
             self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(Block::Paragraph), false);
@@ -48,6 +50,7 @@ impl TextEdit {
                 &mut shifts,
                 crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
             );
+            "\n"
         } else if pos == line_range.start {
             self.apply_text_and_attr_replace((pos, pos), "\n", &[], Some(cur_blk), false);
             crate::display_map::push_transform_shift(
@@ -55,6 +58,7 @@ impl TextEdit {
                 crate::display_map::TransformShift { at: pos, del: 0, ins: 1 },
             );
             self.blocks.set(line_idx, Block::Rule);
+            "\n"
         } else {
             self.apply_text_and_attr_replace((pos, pos), "\n\n", &[], Some(Block::Paragraph), false);
             crate::display_map::push_transform_shift(
@@ -62,9 +66,10 @@ impl TextEdit {
                 crate::display_map::TransformShift { at: pos, del: 0, ins: 2 },
             );
             self.blocks.set(line_idx + 1, Block::Rule);
-        }
+            "\n\n"
+        };
         self.sync_invariants();
-        self.record_change_with_shifts(before, EditKind::Other, &shifts);
+        self.record_ranged_with_shifts(before, inserted, EditKind::Other, &shifts);
     }
 
     /// Whether byte `i` falls on a [`Block::Rule`] line.

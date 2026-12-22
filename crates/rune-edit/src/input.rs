@@ -493,10 +493,10 @@ impl TextEdit {
             return;
         }
         self.break_history_group();
-        let before = self.snapshot();
+        let before = self.ranged(n, n, EditKind::Other);
         self.typing = Typing::Inherited;
         self.apply_text_and_attr_replace((n, n), "\n", &[], Some(Block::Paragraph), false);
-        self.record_change_with_shifts(before, EditKind::Other, &[TransformShift { at: n, del: 0, ins: 1 }]);
+        self.record_ranged_with_shifts(before, "\n", EditKind::Other, &[TransformShift { at: n, del: 0, ins: 1 }]);
     }
 
     pub fn ime(&mut self, ev: &Ime) -> EditOutcome {

@@ -587,29 +587,26 @@ fn editing_capacity_preserves_ownership_and_bounds_large_non_secure_growth() {
     hist.undo();
     assert_eq!((hist.text.as_ptr(), hist.text.capacity()), (h_ptr, h_cap));
 
-    // Multi-caret insert rebuilds via `apply_multi_replace_batch` using `editing_capacity`;
-    // history records it as a single hunk (`history.rs:317`), so undo/redo reuse the allocation.
+    // Multi-caret insert rebuilds via `apply_multi_replace_batch` and records disjoint hunks, so
+    // undo/redo also rebuild with `editing_capacity` instead of storing the untouched gap.
     let mut multi = TextEdit::new("m".repeat(len));
     multi.set_caret(0);
     assert!(multi.add_caret(len / 2));
     multi.insert("Z");
-    let multi_cap = TextEdit::editing_capacity(len + 2);
+    assert_eq!(multi.history.undo.back().expect("step").extra.len(), 1);
     assert_eq!(
         (multi.text.len(), multi.text.capacity()),
-        (len + 2, multi_cap)
+        (len + 2, TextEdit::editing_capacity(len + 2))
     );
-    let multi_ptr = multi.text.as_ptr();
     multi.undo();
-    assert_eq!(multi.text.len(), len);
     assert_eq!(
-        (multi.text.as_ptr(), multi.text.capacity()),
-        (multi_ptr, multi_cap)
+        (multi.text.len(), multi.text.capacity()),
+        (len, TextEdit::editing_capacity(len))
     );
     multi.redo();
-    assert_eq!(multi.text.len(), len + 2);
     assert_eq!(
-        (multi.text.as_ptr(), multi.text.capacity()),
-        (multi_ptr, multi_cap)
+        (multi.text.len(), multi.text.capacity()),
+        (len + 2, TextEdit::editing_capacity(len + 2))
     );
 
     // Genuine multi-hunk undo/redo (disjoint `amend_text` edits) rebuilds with `editing_capacity`.

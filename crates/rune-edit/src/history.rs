@@ -136,6 +136,23 @@ pub(super) struct Ranged {
     prior: Prior,
 }
 
+/// Metadata-only pre-edit capture for formatting operations that leave `TextEdit::text` untouched
+/// (or replace it by moving the old buffer): zero bytes of `text` are cloned, compared, or wiped.
+pub(super) struct MetaSnapshot {
+    meta: Meta,
+    len: usize,
+    prior: Prior,
+}
+
+/// Sorted, strictly disjoint, UTF-8-trimmed pre-edit hunks captured by [`TextEdit::ranged_multi`]:
+/// retains only the changed spans in before-document coordinates, never untouched gaps.
+pub(super) struct RangedMulti {
+    meta: Meta,
+    hunks: Vec<Hunk>,
+    len: usize,
+    prior: Prior,
+}
+
 /// What the history says of the document an edit starts from: whether it leads there (else it's
 /// dropped), whether its newest step ends there (so typing may join it), whether that document
 /// is empty, and whether its selection was a caret.
@@ -149,7 +166,7 @@ pub(super) struct Prior {
 
 /// What a document holds besides its text, either side of a [`Change`]. Slices are shared via
 /// immutable [`Arc`] so unchanged attributes copy zero bytes and zero atomic ops when empty.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Meta {
     pub(super) anchor: usize,
     pub(super) focus: usize,
@@ -302,12 +319,17 @@ impl Change {
     /// The step from `before` to `after`.
     #[cfg(feature = "json")]
     pub(super) fn between(before: &Snapshot, after: &Snapshot) -> Change {
-        Change::to_text(before, &after.text, Meta::of(after), &[])
+        Change::from_diff(&before.text, &after.text, Meta::of(before), Meta::of(after), &[])
     }
 
-    /// The step from `before` to text `b` with `after` besides.
-    fn to_text(before: &Snapshot, b: &str, after: Meta, raw_shifts: &[TransformShift]) -> Change {
-        let a = before.text.as_str();
+    /// The step from text `a` to text `b` with pre-captured metadata `before` and `after`.
+    fn from_diff(
+        a: &str,
+        b: &str,
+        before: Meta,
+        after: Meta,
+        raw_shifts: &[TransformShift],
+    ) -> Change {
         let (at, removed, inserted) = diff(a, b);
         let shifts = normalize_transform_shifts(raw_shifts, at, removed, inserted);
         Change {
@@ -316,7 +338,7 @@ impl Change {
             inserted: shared(&b[at..at + inserted]),
             extra: Vec::new(),
             lens: [a.len(), b.len()],
-            before: Meta::of(before),
+            before,
             after,
             shifts,
         }
@@ -394,7 +416,7 @@ fn append_wiped(dst: &mut Arc<Wiped>, suffix: &str) {
 
 /// An edit's undo step into history: joined to the open step when typing may join it, else a
 /// step of its own; the oldest steps go to keep the history in its bounds, never the newest.
-pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, mid: impl FnMut(usize, usize) -> String) {
+pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change, prior: Prior, kind: EditKind, after: &str) {
     // A rich contenteditable creates its first text node here; a plain field just types.
     let into_empty = rich && prior.empty;
     let h = Arc::make_mut(history);
@@ -416,7 +438,7 @@ pub(super) fn push_change(history: &mut Arc<History>, rich: bool, change: Change
         && let Some(last) = h.undo.back_mut().filter(|c| c.after == change.before)
     {
         let old = last.bytes();
-        last.join_with(change, mid);
+        last.join_with_after(change, after);
         let new = last.bytes();
         h.sub_bytes(old);
         h.add_bytes(new);
@@ -467,7 +489,8 @@ impl History {
 
     #[inline]
     pub(super) fn sub_bytes(&mut self, n: usize) {
-        self.bytes -= n;
+        debug_assert!(self.bytes >= n, "history bytes underflow: {} < {n}", self.bytes);
+        self.bytes = self.bytes.saturating_sub(n);
         self.trim_after_bytes = self.trim_after_bytes.saturating_sub(n);
     }
 
@@ -508,7 +531,9 @@ impl History {
         }
         for _ in 0..drop_count {
             if let Some(mut evicted) = self.undo.pop_front() {
-                self.bytes -= evicted.bytes();
+                let evicted_bytes = evicted.bytes();
+                debug_assert!(self.bytes >= evicted_bytes, "history bytes underflow: {} < {evicted_bytes}", self.bytes);
+                self.bytes = self.bytes.saturating_sub(evicted_bytes);
                 evicted.wipe_unique_marks();
             }
         }
@@ -619,3 +644,6 @@ mod ranged_bytes_tests {
         assert_eq!(&*rb, long);
     }
 }
+
+#[cfg(test)]
+mod disjoint_undo_tests;

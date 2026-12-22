@@ -51,13 +51,13 @@ impl TextEdit {
 
     fn commit_block_change(&mut self, first: usize, last: usize, block: Block, f: impl FnMut(Block) -> Block) {
         self.break_history_group();
-        let before = self.snapshot();
+        let before = self.snapshot_meta();
         self.blocks.update_range(first, last, f);
         if block == Block::Code {
             self.typing = Typing::Inherited;
         }
         self.sync_invariants();
-        self.record_change(before, EditKind::Other);
+        self.record_meta_change(before);
     }
 
     /// Set the [`Block`] attribute for all paragraphs in the current selection, unless the field
@@ -72,12 +72,12 @@ impl TextEdit {
         if block == Block::Rule {
             if first == last && self.line_range(first).is_empty() {
                 self.break_history_group();
-                let before = self.snapshot();
+                let before = self.snapshot_meta();
                 self.blocks.set(first, Block::Rule);
                 self.typing = Typing::Inherited;
                 self.sync_invariants();
                 self.snap_off_rules(true);
-                self.record_change(before, EditKind::Other);
+                self.record_meta_change(before);
             } else {
                 self.insert_rule();
             }
@@ -120,7 +120,7 @@ impl TextEdit {
             return false;
         }
         self.break_history_group();
-        let before = self.snapshot();
+        let before = self.snapshot_meta();
         let (first, last) = self.selected_line_range();
         self.blocks.update_range(first, last, |cur| match cur.list_level() {
             Some(lvl) => {
@@ -129,7 +129,7 @@ impl TextEdit {
             }
             None => cur,
         });
-        self.record_change(before, EditKind::Other);
+        self.record_meta_change(before);
         true
     }
 
