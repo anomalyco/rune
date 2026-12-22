@@ -68,6 +68,8 @@ class FakeEventTarget {
     }
 }
 
+const inlineComputedStyles = new WeakMap();
+
 function installDom({ width = 390, height = 844, offsetLeft = 0, offsetTop = 0, rootFontSize = '16px' } = {}) {
     const body = new FakeElement('body');
     const documentElement = new FakeElement('html');
@@ -107,7 +109,7 @@ function installDom({ width = 390, height = 844, offsetLeft = 0, offsetTop = 0, 
     Object.defineProperty(globalThis, 'getComputedStyle', {
         value: el => (el === documentElement
             ? rootStyle
-            : { paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0' }),
+            : (inlineComputedStyles.get(el) ?? { paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0' })),
         configurable: true,
     });
     return { doc, win, body, documentElement, visualViewport, observers, rootStyle };
@@ -1074,11 +1076,21 @@ function makeInlineCanvas({
     flexHeight = null,
     minHeight = 0,
     maxHeight = Infinity,
+    minHeightAutoMax = null,
     hidden = false,
     computedMap = null,
+    computedStyle = null,
+    parentElement = null,
+    parentComputedStyle = null,
+    parentRect = null,
+    rootNode = undefined,
+    ownerDocument = undefined,
+    isConnected = undefined,
 } = {}) {
+    const state = { stylesheetHeight, aspectRatio, flexHeight, hidden, computedMap, minHeightAutoMax };
     const props = new Map(Object.entries(inlineStyles));
     const attributes = new Map(Object.entries(attrs).map(([k, v]) => [k, String(v)]));
+    const probes = [];
     const canvas = {
         style: {
             setProperty(name, value) { props.set(name, String(value)); },
@@ -1087,33 +1099,65 @@ function makeInlineCanvas({
             get height() { return props.get('height') ?? ''; },
         },
         getAttribute(name) { return attributes.has(name) ? attributes.get(name) : null; },
-        setAttribute(name, value) { attributes.set(name, String(value)); },
+        setAttribute(name, value) {
+            attributes.set(name, String(value));
+            if (name === 'width' || name === 'height') {
+                probes.push({ name, value: String(value) });
+            }
+        },
         removeAttribute(name) { attributes.delete(name); },
         getBoundingClientRect() {
-            if (hidden) return { width: 0, height: 0 };
+            if (state.hidden) return { width: 0, height: 0 };
             const inlineH = props.get('height');
+            const iw = Number(attributes.get('width') ?? 300);
+            const ih = Number(attributes.get('height') ?? 150);
+            const intrinsicH = parentWidth * (ih / iw);
             let h;
             if (inlineH && inlineH !== 'auto') {
                 h = parseFloat(inlineH);
-            } else if (stylesheetHeight !== null) {
-                h = stylesheetHeight;
-            } else if (flexHeight !== null) {
-                h = flexHeight;
-            } else if (aspectRatio !== null) {
-                h = parentWidth / aspectRatio;
+            } else if (state.stylesheetHeight !== null) {
+                h = state.stylesheetHeight;
+                if (state.minHeightAutoMax !== null && intrinsicH > h) {
+                    h = Math.min(state.minHeightAutoMax, intrinsicH);
+                }
+            } else if (state.flexHeight !== null) {
+                h = state.flexHeight;
+                if (state.minHeightAutoMax !== null && intrinsicH > h) {
+                    h = Math.min(state.minHeightAutoMax, intrinsicH);
+                }
+            } else if (state.aspectRatio !== null) {
+                h = parentWidth / state.aspectRatio;
+            } else if (attributes.has('data-rune-fallback-height') && props.has('--rune-fallback-height')) {
+                h = parseFloat(props.get('--rune-fallback-height'));
             } else {
-                const iw = Number(attributes.get('width') ?? 300);
-                const ih = Number(attributes.get('height') ?? 150);
-                h = parentWidth * (ih / iw);
+                h = intrinsicH;
             }
             h = Math.min(Math.max(h, minHeight), maxHeight);
             return { width: parentWidth, height: h };
         },
     };
-    if (computedMap) {
-        canvas.computedStyleMap = () => ({ get: name => computedMap[name] });
+    if (parentElement) canvas.parentElement = parentElement;
+    else if (parentComputedStyle || parentRect) {
+        const parent = {};
+        if (parentRect) parent.getBoundingClientRect = () => parentRect;
+        if (parentComputedStyle) inlineComputedStyles.set(parent, parentComputedStyle);
+        canvas.parentElement = parent;
     }
-    return { canvas, props, attributes };
+    if (parentElement && parentComputedStyle) inlineComputedStyles.set(parentElement, parentComputedStyle);
+    if (rootNode !== undefined) canvas.getRootNode = () => rootNode;
+    if (ownerDocument !== undefined) canvas.ownerDocument = ownerDocument;
+    if (isConnected !== undefined) canvas.isConnected = isConnected;
+    if (computedMap !== null) {
+        canvas.computedStyleMap = () => ({ get: name => state.computedMap?.[name] });
+    }
+    if (computedStyle || minHeight > 0) {
+        inlineComputedStyles.set(canvas, {
+            paddingTop: '0', paddingRight: '0', paddingBottom: '0', paddingLeft: '0',
+            ...(minHeight > 0 ? { minHeight: `${minHeight}px` } : {}),
+            ...(computedStyle ?? {}),
+        });
+    }
+    return { canvas, props, attributes, probes, state };
 }
 
 test('styleInlineCanvas sets AppSpec height when page gave none and preserves page-owned styles and heights', () => {
@@ -1236,6 +1280,365 @@ test('styleInlineCanvas sets AppSpec height when page gave none and preserves pa
             platform.styleInlineCanvas(c.canvas, bad, false);
             assert.equal(c.props.has('height'), false);
         }
+    }
+});
+
+test('styleInlineCanvas avoids min-height: auto blowout, preserves stylesheet/flex/grid sizing, and supports recovery', () => {
+    const origSheet = globalThis.CSSStyleSheet;
+    const origShadow = globalThis.ShadowRoot;
+    class FakeCSSStyleSheet {
+        constructor() { this.cssText = ''; }
+        replaceSync(text) { this.cssText = text; }
+    }
+    class FakeShadowRoot extends FakeElement {
+        constructor(ownerDocument, host) {
+            super('shadow-root');
+            this.nodeType = 11;
+            this.ownerDocument = ownerDocument;
+            this.host = host;
+            this.adoptedStyleSheets = [];
+        }
+    }
+    try {
+        // 1. min-height: auto grid/flex ancestor where 1x100 would inflate 984 -> 1036:
+        //    with computedStyleMap (stylesheet height: 100%), skips probing altogether.
+        {
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            const { canvas, props, attributes, probes } = makeInlineCanvas({
+                parentWidth: 1000,
+                stylesheetHeight: 984,
+                minHeightAutoMax: 1036,
+                computedMap: { height: '100%', 'aspect-ratio': 'auto' },
+                rootNode: doc,
+                ownerDocument: doc,
+            });
+            platform.styleInlineCanvas(canvas, 480, false);
+            assert.equal(props.has('height'), false);
+            assert.equal(attributes.has('data-rune-fallback-height'), false);
+            assert.equal(probes.length, 0, 'computedStyleMap height: 100% must skip attribute probing');
+        }
+
+        // 2. Same min-height: auto ancestor WITHOUT computedStyleMap (e.g. Firefox):
+        //    shrink probe keeps 984, own min-height is auto (not clamping), so no expanding probe runs.
+        {
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            const { canvas, props, attributes, probes } = makeInlineCanvas({
+                parentWidth: 1000,
+                stylesheetHeight: 984,
+                minHeightAutoMax: 1036,
+                computedStyle: { minHeight: 'auto', height: '984px', aspectRatio: 'auto' },
+                rootNode: doc,
+                ownerDocument: doc,
+            });
+            platform.styleInlineCanvas(canvas, 480, false);
+            assert.equal(props.has('height'), false);
+            assert.equal(attributes.has('data-rune-fallback-height'), false);
+            assert.equal(
+                probes.some(p => p.name === 'width' && p.value === '1'),
+                false,
+                'must never run a 1x100 blowout probe',
+            );
+            assert.equal(attributes.has('width'), false);
+            assert.equal(attributes.has('height'), false);
+        }
+
+        // 3. Flex/grid-stretched canvas with height: auto inside min-height: auto ancestor is not pinned.
+        {
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            const { canvas, props, attributes } = makeInlineCanvas({
+                parentWidth: 800,
+                flexHeight: 620,
+                minHeightAutoMax: 700,
+                computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+                computedStyle: { minHeight: 'auto', alignSelf: 'auto' },
+                parentComputedStyle: { display: 'grid', alignItems: 'stretch' },
+                rootNode: doc,
+                ownerDocument: doc,
+            });
+            platform.styleInlineCanvas(canvas, 480, false);
+            assert.equal(props.has('height'), false);
+            assert.equal(attributes.has('data-rune-fallback-height'), false);
+        }
+
+        // 4. Stylesheet height: 100% against an initially indefinite parent is not pinned when
+        //    computedStyleMap reports 100%, and inline aspect-ratio is also respected up front.
+        {
+            installDom();
+            const indefinite = makeInlineCanvas({
+                parentWidth: 478,
+                computedMap: { height: '100%', 'aspect-ratio': 'auto' },
+            });
+            platform.styleInlineCanvas(indefinite.canvas, 480, false);
+            assert.equal(indefinite.props.has('height'), false);
+            assert.equal(indefinite.probes.length, 0);
+
+            const inlineAr = makeInlineCanvas({
+                parentWidth: 478,
+                inlineStyles: { 'aspect-ratio': '16 / 9' },
+            });
+            platform.styleInlineCanvas(inlineAr.canvas, 480, false);
+            assert.equal(inlineAr.props.has('height'), false);
+            assert.equal(inlineAr.probes.length, 0);
+
+            const cssAr = makeInlineCanvas({
+                parentWidth: 478,
+                computedStyle: { aspectRatio: '16 / 9' },
+            });
+            platform.styleInlineCanvas(cssAr.canvas, 480, false);
+            assert.equal(cssAr.props.has('height'), false);
+            assert.equal(cssAr.probes.length, 0);
+        }
+
+        // 5. Initially-hidden (display: none, before === 0) canvas inside stretching flex or grid parent.
+        {
+            installDom();
+            const hiddenRowFlex = makeInlineCanvas({
+                hidden: true,
+                computedMap: { height: 'auto', 'aspect-ratio': 'auto' },
+                computedStyle: { alignSelf: 'auto', position: 'static' },
+                parentComputedStyle: { display: 'flex', flexDirection: 'row', alignItems: 'normal' },
+            });
+            platform.styleInlineCanvas(hiddenRowFlex.canvas, 480, false);
+            assert.equal(hiddenRowFlex.props.has('height'), false);
+
+            const hiddenColFlexGrow = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { height: 'auto', flexGrow: '1', flexBasis: '0%' },
+                parentComputedStyle: { display: 'flex', flexDirection: 'column' },
+            });
+            platform.styleInlineCanvas(hiddenColFlexGrow.canvas, 480, false);
+            assert.equal(hiddenColFlexGrow.props.has('height'), false);
+
+            const hiddenColFlexAuto = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { height: 'auto', flexGrow: '0', flexBasis: 'auto' },
+                parentComputedStyle: { display: 'flex', flexDirection: 'column' },
+            });
+            platform.styleInlineCanvas(hiddenColFlexAuto.canvas, 480, false);
+            assert.equal(hiddenColFlexAuto.props.get('height'), '480px');
+
+            const hiddenGrid = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { height: 'auto', alignSelf: 'stretch' },
+                parentComputedStyle: { display: 'grid', alignItems: 'start' },
+            });
+            platform.styleInlineCanvas(hiddenGrid.canvas, 480, false);
+            assert.equal(hiddenGrid.props.has('height'), false);
+
+            const hiddenCentered = makeInlineCanvas({
+                hidden: true,
+                computedStyle: { height: 'auto', alignSelf: 'center' },
+                parentComputedStyle: { display: 'flex', flexDirection: 'row', alignItems: 'stretch' },
+            });
+            platform.styleInlineCanvas(hiddenCentered.canvas, 480, false);
+            assert.equal(hiddenCentered.props.get('height'), '480px');
+        }
+
+        // 6. Bare unstyled canvas adopts a single zero-specificity :where() rule per document and
+        //    shares it with ShadowRoot (never pinning inline height when stylesheets work).
+        {
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            Object.defineProperty(globalThis, 'ShadowRoot', { value: FakeShadowRoot, configurable: true });
+
+            const first = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            const second = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(first.canvas, 480, false);
+            platform.styleInlineCanvas(second.canvas, 320, false);
+
+            assert.equal(first.props.has('height'), false);
+            assert.equal(first.props.get('--rune-fallback-height'), '480px');
+            assert.equal(first.attributes.get('data-rune-fallback-height'), '');
+            assert.equal(second.props.get('--rune-fallback-height'), '320px');
+            assert.equal(doc.adoptedStyleSheets.length, 1);
+            assert.equal(
+                doc.adoptedStyleSheets[0].cssText,
+                ':where([data-rune-fallback-height]){height:var(--rune-fallback-height)}',
+            );
+
+            const host = new FakeElement('div');
+            const shadow = new FakeShadowRoot(doc, host);
+            const inShadow = makeInlineCanvas({ parentWidth: 478, rootNode: shadow, ownerDocument: doc });
+            platform.styleInlineCanvas(inShadow.canvas, 512, false);
+            assert.equal(shadow.adoptedStyleSheets.length, 1);
+            assert.equal(shadow.adoptedStyleSheets[0], doc.adoptedStyleSheets[0]);
+            assert.equal(inShadow.props.get('--rune-fallback-height'), '512px');
+            assert.equal(inShadow.attributes.get('data-rune-fallback-height'), '');
+        }
+
+        // 7. Strict CSP / missing CSSStyleSheet: falls back to <style> only when `.sheet` is active,
+        //    otherwise removes the blocked <style> and falls back to inline `height`.
+        {
+            const { doc } = installDom();
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: undefined, configurable: true });
+            const head = new FakeElement('head');
+            head.querySelector = () => head.children.find(c => c.hasAttribute('data-rune-fallback-height-style')) ?? null;
+            doc.head = head;
+            let allowStyleSheet = false;
+            doc.createElement = tag => {
+                const el = new FakeElement(tag);
+                if (tag === 'style') el.sheet = allowStyleSheet ? {} : null;
+                return el;
+            };
+
+            const blocked = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(blocked.canvas, 480, false);
+            assert.equal(head.children.length, 0, 'blocked <style> element must be removed');
+            assert.equal(blocked.props.get('height'), '480px');
+            assert.equal(blocked.attributes.has('data-rune-fallback-height'), false);
+
+            allowStyleSheet = true;
+            const allowed1 = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            const allowed2 = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(allowed1.canvas, 480, false);
+            platform.styleInlineCanvas(allowed2.canvas, 360, false);
+            assert.equal(head.children.length, 1, '<style> fallback must be shared per root');
+            assert.equal(allowed1.props.has('height'), false);
+            assert.equal(allowed1.props.get('--rune-fallback-height'), '480px');
+            assert.equal(allowed2.props.get('--rune-fallback-height'), '360px');
+
+            // Detached canvas (getRootNode() === canvas) uses inline fallback.
+            const detached = makeInlineCanvas({ parentWidth: 478 });
+            detached.canvas.getRootNode = () => detached.canvas;
+            platform.styleInlineCanvas(detached.canvas, 480, false);
+            assert.equal(detached.props.get('height'), '480px');
+        }
+
+        // 8. Canvas clamped by its own min-height uses a modest proportional bump, never 1x100.
+        {
+            installDom();
+            const minClamped = makeInlineCanvas({
+                parentWidth: 478,
+                minHeight: 300,
+                computedStyle: { minHeight: '300px', paddingLeft: '10px', paddingRight: '10px' },
+            });
+            platform.styleInlineCanvas(minClamped.canvas, 560, false);
+            assert.equal(minClamped.props.get('height'), '560px');
+            assert.equal(minClamped.probes.some(p => p.name === 'width' && p.value === '1'), false);
+            assert.equal(minClamped.probes.some(p => p.name === 'height' && p.value === '316'), true);
+            assert.equal(minClamped.attributes.has('width'), false);
+            assert.equal(minClamped.attributes.has('height'), false);
+
+            // min-height smaller than before (e.g. 100px while a 1fr track holds 984px) does not expand.
+            const minNotClamping = makeInlineCanvas({
+                parentWidth: 1000,
+                stylesheetHeight: 984,
+                minHeight: 100,
+                minHeightAutoMax: 1036,
+                computedStyle: { minHeight: '100px' },
+            });
+            platform.styleInlineCanvas(minNotClamping.canvas, 480, false);
+            assert.equal(minNotClamping.props.has('height'), false);
+            assert.equal(minNotClamping.probes.some(p => p.name === 'height' && Number(p.value) > 1), false);
+        }
+
+        // 9. Pending stylesheet load clears the fallback (both :where and inline modes) once CSS sizes
+        //    the canvas, and preserves any page-assigned inline height.
+        {
+            const { doc } = installDom();
+            doc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            const link = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = sel => (sel === 'link[rel~="stylesheet"]' ? [link] : []);
+
+            const lateSheet = makeInlineCanvas({ parentWidth: 478, rootNode: doc, ownerDocument: doc });
+            platform.styleInlineCanvas(lateSheet.canvas, 480, false);
+            assert.equal(lateSheet.attributes.has('data-rune-fallback-height'), true);
+
+            lateSheet.state.stylesheetHeight = 600;
+            link.sheet = {};
+            link.dispatchEvent({ type: 'load' });
+            assert.equal(lateSheet.attributes.has('data-rune-fallback-height'), false);
+            assert.equal(lateSheet.props.has('--rune-fallback-height'), false);
+            assert.equal(link.listeners.get('load')?.length ?? 0, 0);
+
+            // Inline fallback mode also clears on late stylesheet load.
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: undefined, configurable: true });
+            const link2 = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link2];
+            const lateInline = makeInlineCanvas({ parentWidth: 478 });
+            platform.styleInlineCanvas(lateInline.canvas, 480, false);
+            assert.equal(lateInline.props.get('height'), '480px');
+            lateInline.state.stylesheetHeight = 500;
+            link2.dispatchEvent({ type: 'load' });
+            assert.equal(lateInline.props.has('height'), false);
+
+            // Author-overwritten inline height is never cleared when the stylesheet finishes.
+            const link3 = Object.assign(new FakeEventTarget(), { sheet: null });
+            doc.querySelectorAll = () => [link3];
+            const authorSet = makeInlineCanvas({ parentWidth: 478 });
+            platform.styleInlineCanvas(authorSet.canvas, 480, false);
+            authorSet.canvas.style.setProperty('height', '250px');
+            link3.dispatchEvent({ type: 'load' });
+            assert.equal(authorSet.props.get('height'), '250px');
+        }
+
+        // 10. Initially-hidden canvas whose parent itself is display:none re-checks once on reveal
+        //     and drops the fallback when revealed inside a stretching flex container; viewport
+        //     dispose cleans up the observer if unmounted while still hidden.
+        {
+            const { observers } = installDom();
+            const revealed = makeInlineCanvas({
+                parentWidth: 600,
+                hidden: true,
+                computedStyle: { height: 'auto' },
+                parentComputedStyle: { display: 'none' },
+            });
+            platform.styleInlineCanvas(revealed.canvas, 480, false);
+            assert.equal(revealed.props.get('height'), '480px');
+            assert.equal(observers.length, 1);
+            const revealObs = observers[0];
+
+            // Still hidden -> stays armed and keeps fallback.
+            revealObs.trigger();
+            assert.equal(revealObs.disconnected, false);
+            assert.equal(revealed.props.get('height'), '480px');
+
+            // Revealed inside a 520px flex row -> drops fallback and disconnects observer.
+            revealed.state.hidden = false;
+            revealed.state.flexHeight = 520;
+            revealObs.trigger();
+            assert.equal(revealObs.disconnected, true);
+            assert.equal(revealed.props.has('height'), false);
+
+            // fitHeight = true skips fallback even when CSSStyleSheet is available.
+            const { doc: fitDoc, observers: fitObs } = installDom();
+            fitDoc.adoptedStyleSheets = [];
+            Object.defineProperty(globalThis, 'CSSStyleSheet', { value: FakeCSSStyleSheet, configurable: true });
+            const fit = makeInlineCanvas({ parentWidth: 478, rootNode: fitDoc, ownerDocument: fitDoc });
+            platform.styleInlineCanvas(fit.canvas, 480, true);
+            assert.equal(fit.props.get('touch-action'), 'pan-y pinch-zoom');
+            assert.equal(fit.props.has('height'), false);
+            assert.equal(fit.attributes.has('data-rune-fallback-height'), false);
+            assert.equal(fitObs.length, 0);
+
+            // viewport() dispose cleans up a pending hidden reveal observer on unmount.
+            const { observers: unmountObs } = installDom();
+            const unmounted = makeInlineCanvas({
+                parentWidth: 478,
+                hidden: true,
+                computedStyle: { height: 'auto' },
+                parentComputedStyle: { display: 'none' },
+            });
+            platform.styleInlineCanvas(unmounted.canvas, 480, false);
+            const hiddenObs = unmountObs[0];
+            assert.equal(hiddenObs.disconnected, false);
+            const dispose = platform.viewport(unmounted.canvas, () => {}, true);
+            dispose();
+            assert.equal(hiddenObs.disconnected, true);
+        }
+    } finally {
+        if (origSheet === undefined) delete globalThis.CSSStyleSheet;
+        else Object.defineProperty(globalThis, 'CSSStyleSheet', { value: origSheet, configurable: true });
+        if (origShadow === undefined) delete globalThis.ShadowRoot;
+        else Object.defineProperty(globalThis, 'ShadowRoot', { value: origShadow, configurable: true });
     }
 });
 
