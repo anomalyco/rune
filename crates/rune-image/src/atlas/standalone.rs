@@ -158,10 +158,15 @@ impl ImageAtlas {
             *pre_uploaded = true;
         }
         if !self.gpu_budget_active() && has_sibling {
+            self.gpu_pins.mark_awaiting_replacement(pixels.id);
             return false;
         }
         self.drop_head_slots_for_source(pixels.id);
-        !published
+        if !published {
+            self.mark_gpu_pin_deferred(pixels);
+            return true;
+        }
+        false
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -240,7 +245,9 @@ impl ImageAtlas {
         }
         let page_idx = self.touch_slot_key(key).unwrap();
         let meta_changed = self.pages[page_idx].standalone_meta() != Some(meta);
-        let need_update = {
+        let adopt_replacement =
+            self.take_ready_standalone_replacement(pixels, generation, pre_uploaded);
+        let need_update = adopt_replacement || {
             let slot = self.slots.get(&key).unwrap();
             slot.generation != generation || slot.gpu_alloc_id != gpu_alloc_id || meta_changed
         };
@@ -327,6 +334,9 @@ impl ImageAtlas {
             .map(|s| (s.page, s.x, s.y));
         if let Some((page_idx, x, y)) = hit {
             let _ = self.touch_slot_key(key);
+            if self.take_ready_standalone_replacement(pixels, generation, pre_uploaded) {
+                self.mark_page_pending_adopt(page_idx);
+            }
             let placed = Placed {
                 rect: [x, y, mw, mh],
                 page: page_idx,
@@ -361,6 +371,7 @@ impl ImageAtlas {
         {
             gpu.note_pending_reload(Some(device_key));
         }
+        self.mark_gpu_pin_deferred(pixels);
         handle.request_reload();
         None
     }

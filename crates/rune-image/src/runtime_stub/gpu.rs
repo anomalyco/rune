@@ -70,14 +70,24 @@ pub(crate) mod gpu_upload {
         pub fn evict_device(&self, _device_key: u64) {}
         #[doc(hidden)]
         #[inline]
-        pub fn pin(&self) {}
+        pub fn pin_for_device(&self, _device_key: u64) {}
         #[doc(hidden)]
         #[inline]
-        pub fn unpin(&self) {}
+        pub fn unpin_for_device(&self, _device_key: u64) {}
         #[doc(hidden)]
         #[inline]
-        pub fn is_pinned(&self) -> bool {
+        pub fn has_any_pin(&self) -> bool {
             false
+        }
+        #[doc(hidden)]
+        #[inline]
+        pub fn is_pinned_for_device(&self, _device_key: u64) -> bool {
+            false
+        }
+        #[doc(hidden)]
+        #[inline]
+        pub fn evict_device_if_unpinned(&self, _device_key: u64) -> bool {
+            true
         }
     }
 

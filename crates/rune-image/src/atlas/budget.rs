@@ -149,6 +149,7 @@ impl ImageAtlas {
     /// Drops any standalone/block head slots belonging to `source_id` in this atlas in O(1) time
     /// via `head_slots_by_source`, leaving its shared tail slots untouched.
     pub(super) fn drop_head_slots_for_source(&mut self, source_id: u64) {
+        self.gpu_pins.clear_awaiting_replacement(source_id);
         let Some(levels) = self.head_slots_by_source.remove(&source_id) else {
             return;
         };

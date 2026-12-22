@@ -232,11 +232,12 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
-        if rune_core::render_used::image_used() && self.gpu_device_key.is_some() && self.gpu_device_key != key {
-            self.clear_gpu_pins();
-        }
         let old_scope = self.budget_scope();
-        self.gpu_device_key = key;
+        if self.gpu_device_key != key {
+            if rune_core::render_used::image_used() { self.on_gpu_device_key_changed(key); }
+            else { self.gpu_pins.set_empty_device(key); }
+            self.gpu_device_key = key;
+        }
         let new_scope = self.budget_scope();
         if rune_core::render_used::image_used() && old_scope != new_scope && self.gpu_budget_active() {
             crate::residency::migrate_scope(old_scope, new_scope);
@@ -428,6 +429,7 @@ impl ImageAtlas {
                 {
                     block_pre_uploaded = true;
                 } else {
+                    self.mark_gpu_pin_deferred(pixels);
                     return None;
                 }
             }

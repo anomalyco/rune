@@ -784,6 +784,7 @@ impl ImageAtlas {
                 page.bump_content_gen();
             }
         }
+        self.gpu_pins.clear_all_awaiting_replacements();
         Self::notify_gpu_only_reloads(reloads);
     }
 }

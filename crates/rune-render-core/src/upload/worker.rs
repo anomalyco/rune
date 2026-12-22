@@ -288,13 +288,12 @@ pub fn set_resident_budget_for_test(device_key: u64, max_entries: usize, max_byt
             .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key))
     };
     if let Some(worker) = worker {
-        let evicted = {
+        {
             let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
             st.max_entries = max_entries;
             st.max_bytes = max_bytes;
-            lru::pop_over_budget_locked(&mut st, None)
-        };
-        lru::evict_slots(device_key, evicted);
+        }
+        worker.evict_over_budget(None);
     }
 }
 
@@ -315,7 +314,7 @@ pub fn evict_all_resident(device_key: u64) {
         st.resident_bytes = 0;
         st.lru.drain(..).filter_map(|r| r.slot.upgrade()).collect()
     };
-    lru::evict_slots(device_key, evicted);
+    lru::evict_slots_unconditional(device_key, evicted);
 }
 
 #[cfg(not(target_arch = "wasm32"))]

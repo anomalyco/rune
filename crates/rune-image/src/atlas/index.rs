@@ -120,6 +120,7 @@ impl ImageAtlas {
                 list.retain(|&lv| lv != key.1);
                 if list.is_empty() {
                     self.head_slots_by_source.remove(&key.0);
+                    self.gpu_pins.clear_awaiting_replacement(key.0);
                 }
             }
         } else if page.is_tail_page() {

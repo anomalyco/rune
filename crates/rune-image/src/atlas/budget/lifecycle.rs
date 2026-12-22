@@ -17,6 +17,8 @@ impl ImageAtlas {
     pub(in crate::atlas) fn end_frame_budgeted(&mut self) {
         if !self.gpu_pins.is_empty() {
             self.clear_gpu_pins();
+        } else {
+            self.gpu_pins.clear_all_awaiting_replacements();
         }
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);

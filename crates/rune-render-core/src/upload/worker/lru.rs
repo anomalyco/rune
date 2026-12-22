@@ -1,5 +1,10 @@
-//! Bounded resident-texture LRU tracking, visibility-pin protection, and stale eviction for
-//! [`super::ImageUploadWorker`].
+//! Bounded resident-texture LRU tracking, per-device visibility-pin protection, and stale eviction
+//! for [`super::ImageUploadWorker`].
+//!
+//! `worker.state` and [`GpuResidentSlot`]'s internal mutex are never nested: candidate selection
+//! releases `worker.state` before calling [`GpuResidentSlot::is_pinned_for_device`] or
+//! [`GpuResidentSlot::evict_device_if_unpinned`], and any candidate that gets pinned concurrently
+//! is restored to the LRU with deduplicated byte accounting.
 
 use std::sync::{Arc, Weak};
 
@@ -47,24 +52,76 @@ fn touch_matching_locked(
     st.lru.extend(touched);
 }
 
-pub(super) fn evict_slots(device_key: u64, evicted: Vec<Arc<GpuResidentSlot>>) {
+fn restore_record_locked(st: &mut WorkerState, rec: ResidentRecord) {
+    if rec.slot.strong_count() == 0 {
+        return;
+    }
+    if let Some(existing) = st.lru.iter_mut().find(|r| Weak::ptr_eq(&r.slot, &rec.slot)) {
+        if rec.last_used > existing.last_used {
+            existing.last_used = rec.last_used;
+        }
+        return;
+    }
+    st.resident_bytes = st.resident_bytes.saturating_add(rec.bytes);
+    let pos = st
+        .lru
+        .iter()
+        .position(|r| r.last_used > rec.last_used)
+        .unwrap_or(st.lru.len());
+    st.lru.insert(pos, rec);
+}
+
+/// Retains `Arc<GpuResidentSlot>` handles for skipped candidates to prevent ABA pointer reuse
+/// across repeated eviction passes, switching to a hash set once more than 16 slots are skipped.
+#[derive(Default)]
+pub(super) struct SkipSet {
+    arcs: Vec<Arc<GpuResidentSlot>>,
+    ptrs: Option<FxHashSet<usize>>,
+}
+
+impl SkipSet {
+    fn push(&mut self, slot: Arc<GpuResidentSlot>) {
+        let ptr = Arc::as_ptr(&slot) as usize;
+        if let Some(ptrs) = self.ptrs.as_mut() {
+            if ptrs.insert(ptr) {
+                self.arcs.push(slot);
+            }
+            return;
+        }
+        if self.arcs.iter().any(|s| Arc::ptr_eq(s, &slot)) {
+            return;
+        }
+        self.arcs.push(slot);
+        if self.arcs.len() > 16 {
+            self.ptrs = Some(self.arcs.iter().map(|s| Arc::as_ptr(s) as usize).collect());
+        }
+    }
+
+    fn contains(&self, slot: &Arc<GpuResidentSlot>) -> bool {
+        match &self.ptrs {
+            Some(ptrs) => ptrs.contains(&(Arc::as_ptr(slot) as usize)),
+            None => self.arcs.iter().any(|s| Arc::ptr_eq(s, slot)),
+        }
+    }
+}
+
+pub(super) fn evict_slots_unconditional(device_key: u64, evicted: Vec<Arc<GpuResidentSlot>>) {
     for slot in evicted {
         slot.evict_device(device_key);
     }
 }
 
-/// Removes dead `Weak` entries and pops the least-recently-used unpinned entries (strictly
-/// oldest `last_used`, oldest queue position on ties) while `lru.len() > max_entries` or
-/// `resident_bytes > max_bytes`.
+/// Reaps dead `Weak` entries and pops the single least-recently-used candidate (oldest
+/// `last_used`, oldest queue position on ties) not matching `keep_slot` or `skipped` while the
+/// worker exceeds `max_entries` or `max_bytes`.
 ///
-/// Entries that are currently pinned (`GpuResidentSlot::is_pinned`) or match `keep_slot` are
-/// never evicted; if only protected entries remain, the loop stops and allows the worker to stay
-/// temporarily above its soft limit until an image leaves the screen.
-pub(super) fn pop_over_budget_locked(
+/// Does not lock any `GpuResidentSlot`; callers must release `worker.state` and pass the returned
+/// `(ResidentRecord, Arc<GpuResidentSlot>)` to [`ImageUploadWorker::commit_eviction_candidate`].
+pub(super) fn pop_next_over_budget_locked(
     st: &mut WorkerState,
     keep_slot: Option<&Weak<GpuResidentSlot>>,
-) -> Vec<Arc<GpuResidentSlot>> {
-    let mut evicted = Vec::new();
+    skipped: &SkipSet,
+) -> Option<(ResidentRecord, Arc<GpuResidentSlot>)> {
     reap_dead_locked(st);
     while st.lru.len() > st.max_entries || st.resident_bytes > st.max_bytes {
         let mut dead_idx: Option<usize> = None;
@@ -74,7 +131,7 @@ pub(super) fn pop_over_budget_locked(
                 dead_idx = Some(i);
                 break;
             };
-            if keep_slot.is_some_and(|k| Weak::ptr_eq(&rec.slot, k)) || arc.is_pinned() {
+            if keep_slot.is_some_and(|k| Weak::ptr_eq(&rec.slot, k)) || skipped.contains(&arc) {
                 continue;
             }
             if victim
@@ -90,13 +147,12 @@ pub(super) fn pop_over_budget_locked(
             }
             continue;
         }
-        let Some((idx, _, arc)) = victim else { break };
-        if let Some(old) = st.lru.remove(idx) {
-            st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
-        }
-        evicted.push(arc);
+        let (idx, _, arc) = victim?;
+        let rec = st.lru.remove(idx)?;
+        st.resident_bytes = st.resident_bytes.saturating_sub(rec.bytes);
+        return Some((rec, arc));
     }
-    evicted
+    None
 }
 
 #[cold]
@@ -118,9 +174,8 @@ pub(super) fn touch_active_for_device_cold(
     });
 }
 
-/// Evicts off-thread standalone GPU textures on `device_key` not pinned and not present in
-/// `keep_slot_ptrs` whose device-wide `last_used` timestamp is at least `min_age` old (preserving
-/// textures shown in this or any sibling window sharing the device).
+/// Evicts off-thread standalone GPU textures on `device_key` not pinned on `device_key` and not
+/// present in `keep_slot_ptrs` whose device-wide `last_used` timestamp is at least `min_age` old.
 #[cold]
 #[inline(never)]
 pub(super) fn evict_stale_for_device_cold(
@@ -135,14 +190,14 @@ pub(super) fn evict_stale_for_device_cold(
         .iter()
         .find_map(|(_, w)| w.upgrade().filter(|u| u.device_key == device_key));
     let Some(worker) = worker else { return false };
-    let evicted: Vec<Arc<GpuResidentSlot>> = {
+    let candidates: Vec<(ResidentRecord, Arc<GpuResidentSlot>)> = {
         let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
         let mut out = Vec::new();
         let mut i = 0;
         while i < st.lru.len() {
             let live = st.lru[i].slot.upgrade();
             if let Some(ref s) = live
-                && (s.is_pinned() || keep_slot_ptrs.contains(&(Arc::as_ptr(s) as usize)))
+                && keep_slot_ptrs.contains(&(Arc::as_ptr(s) as usize))
             {
                 st.lru[i].last_used = now;
                 i += 1;
@@ -155,18 +210,108 @@ pub(super) fn evict_stale_for_device_cold(
             if let Some(old) = st.lru.remove(i) {
                 st.resident_bytes = st.resident_bytes.saturating_sub(old.bytes);
                 if let Some(s) = live {
-                    out.push(s);
+                    out.push((old, s));
                 }
             }
         }
         out
     };
-    let dropped = !evicted.is_empty();
-    evict_slots(device_key, evicted);
+    let mut dropped = false;
+    let mut restore_recs: Vec<ResidentRecord> = Vec::new();
+    let mut restore_arcs: Vec<Arc<GpuResidentSlot>> = Vec::new();
+    for (mut rec, arc) in candidates {
+        if arc.evict_device_if_unpinned(device_key) {
+            dropped = true;
+        } else {
+            rec.last_used = now;
+            restore_recs.push(rec);
+            restore_arcs.push(arc);
+        }
+    }
+    if !restore_recs.is_empty() {
+        let drop_dead = {
+            let mut st = worker.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed || !worker.is_live() {
+                true
+            } else {
+                for rec in restore_recs {
+                    restore_record_locked(&mut st, rec);
+                }
+                false
+            }
+        };
+        if drop_dead {
+            evict_slots_unconditional(device_key, restore_arcs);
+        } else {
+            drop(restore_arcs);
+        }
+    }
     dropped
 }
 
 impl ImageUploadWorker {
+    /// Attempts to evict a popped candidate on `self.device_key` strictly outside `self.state`.
+    /// Returns `true` if evicted (unpinned) or `false` if a concurrent pin kept it resident (after
+    /// restoring `rec` to `self.state`, or evicting unconditionally if the worker has since closed).
+    pub(super) fn commit_eviction_candidate(
+        &self,
+        rec: ResidentRecord,
+        arc: Arc<GpuResidentSlot>,
+    ) -> bool {
+        if arc.evict_device_if_unpinned(self.device_key) {
+            return true;
+        }
+        let drop_dead = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed || !self.is_live() {
+                true
+            } else {
+                restore_record_locked(&mut st, rec);
+                false
+            }
+        };
+        if drop_dead {
+            arc.evict_device(self.device_key);
+        }
+        false
+    }
+
+    pub(super) fn evict_over_budget(&self, keep_slot: Option<&Weak<GpuResidentSlot>>) {
+        let maybe_pinned: Vec<Arc<GpuResidentSlot>> = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.closed {
+                return;
+            }
+            reap_dead_locked(&mut st);
+            if st.lru.len() <= st.max_entries && st.resident_bytes <= st.max_bytes {
+                return;
+            }
+            st.lru
+                .iter()
+                .filter_map(|r| r.slot.upgrade().filter(|s| s.has_any_pin()))
+                .collect()
+        };
+        let mut skipped = SkipSet::default();
+        for slot in maybe_pinned {
+            if slot.is_pinned_for_device(self.device_key) {
+                skipped.push(slot);
+            }
+        }
+        loop {
+            let candidate = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if st.closed {
+                    return;
+                }
+                pop_next_over_budget_locked(&mut st, keep_slot, &skipped)
+            };
+            let Some((rec, arc)) = candidate else { break };
+            if !self.commit_eviction_candidate(rec, Arc::clone(&arc)) {
+                skipped.push(arc);
+            }
+        }
+    }
+
     pub(super) fn record_resident(&self, slot: Weak<GpuResidentSlot>, bytes: u64) {
         if rune_image::gpu_budget_active() {
             // Process-wide GPU residency budget owns LRU eviction & device-loss teardown in O(1);
@@ -182,10 +327,10 @@ impl ImageUploadWorker {
             return;
         }
         let now = rune_core::time::now();
-        let evicted = {
+        let closed_slot = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !self.is_live() {
-                slot.upgrade().into_iter().collect()
+                slot.upgrade()
             } else {
                 reap_dead_locked(&mut st);
                 if let Some(pos) = st.lru.iter().position(|r| Weak::ptr_eq(&r.slot, &slot))
@@ -199,10 +344,14 @@ impl ImageUploadWorker {
                     last_used: now,
                 });
                 st.resident_bytes = st.resident_bytes.saturating_add(bytes);
-                pop_over_budget_locked(&mut st, Some(&slot))
+                None
             }
         };
-        evict_slots(self.device_key, evicted);
+        if let Some(old) = closed_slot {
+            old.evict_device(self.device_key);
+            return;
+        }
+        self.evict_over_budget(Some(&slot));
     }
 
     pub(super) fn on_slots_unpinned(&self, slots: &[Arc<GpuResidentSlot>]) {
@@ -210,23 +359,20 @@ impl ImageUploadWorker {
             return;
         }
         let now = rune_core::time::now();
-        let evicted = {
+        {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed {
                 return;
             }
             if slots.len() <= 16 {
-                touch_matching_locked(&mut st, now, |s| {
-                    slots.iter().any(|u| Arc::ptr_eq(s, u))
-                });
+                touch_matching_locked(&mut st, now, |s| slots.iter().any(|u| Arc::ptr_eq(s, u)));
             } else {
                 let ptrs: FxHashSet<usize> =
                     slots.iter().map(|s| Arc::as_ptr(s) as usize).collect();
                 touch_matching_locked(&mut st, now, |s| ptrs.contains(&(Arc::as_ptr(s) as usize)));
             }
-            pop_over_budget_locked(&mut st, None)
-        };
-        evict_slots(self.device_key, evicted);
+        }
+        self.evict_over_budget(None);
     }
 }
 

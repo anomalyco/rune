@@ -8,7 +8,7 @@
 //! subscribed windows.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod dispatch;
@@ -218,6 +218,7 @@ struct GpuResidentInner {
     in_flight_tails: Vec<(u64, u64, usize)>,
     /// Target device awaiting an async `with_gpu_only(true)` reload before GPU upload.
     pending_reload: PendingReload,
+    pins: Vec<(u64, u32)>,
 }
 
 /// Per-image off-UI-thread GPU residency slot, shared by [`State`] and [`crate::Pixels`].
@@ -228,7 +229,7 @@ pub struct GpuResidentSlot {
     has_resident: AtomicBool,
     has_tail: AtomicBool,
     warm_requested: AtomicBool,
-    pub(super) pin_count: AtomicU32,
+    has_pins: AtomicBool,
     inner: Mutex<GpuResidentInner>,
 }
 
@@ -238,7 +239,7 @@ impl GpuResidentSlot {
             has_resident: AtomicBool::new(false),
             has_tail: AtomicBool::new(false),
             warm_requested: AtomicBool::new(false),
-            pin_count: AtomicU32::new(0),
+            has_pins: AtomicBool::new(false),
             inner: Mutex::new(GpuResidentInner::default()),
         }
     }
