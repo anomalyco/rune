@@ -199,30 +199,39 @@ pub(crate) fn decode_scan_into_coeffs(
     if total_mcus == 0 {
         return Ok(());
     }
-    let mut tables: [Option<(&HuffmanTable, Option<&HuffmanTable>)>; MAX_COMPONENTS] =
+    let mut cached: [Option<(&HuffmanTable, Option<&HuffmanTable>)>; MAX_COMPONENTS] =
         [None; MAX_COMPONENTS];
-    for (slot, sc) in
-        tables[..scan.num_components].iter_mut().zip(&scan.components[..scan.num_components])
-    {
-        if !is_progressive {
-            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-            let ac = lookup_table(ac_huff, sc.ac_table, true)?;
-            *slot = Some((dc, Some(ac)));
-        } else if scan.ah == 0 {
-            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-            *slot = Some((dc, None));
-        }
-    }
 
     let mut seen = 0usize;
     for my in 0..frame.mcus_y {
         for mx in 0..frame.mcus_x {
             for si in 0..scan.num_components {
                 let sc = scan.components[si];
-                let tbl = tables[si];
                 let comp = frame.components[sc.comp_idx];
                 let h = usize::from(comp.h_samp);
                 let v = usize::from(comp.v_samp);
+                if h == 0 || v == 0 {
+                    continue;
+                }
+                let tbl = if is_progressive && scan.ah != 0 {
+                    None
+                } else {
+                    let t = match cached[si] {
+                        Some(t) => t,
+                        None => {
+                            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
+                            let ac = if is_progressive {
+                                None
+                            } else {
+                                Some(lookup_table(ac_huff, sc.ac_table, true)?)
+                            };
+                            let t = (dc, ac);
+                            cached[si] = Some(t);
+                            t
+                        }
+                    };
+                    Some(t)
+                };
                 let (padded_bx, _) = frame.padded_blocks(sc.comp_idx);
                 let buf = &mut coeffs[sc.comp_idx];
 

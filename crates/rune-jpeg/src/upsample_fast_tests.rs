@@ -57,7 +57,7 @@ fn make_frame(w: u32, h: u32, comps: &[(u8, u8, u8)], encoding: Encoding) -> Fra
 
 fn fill_deterministic_strip(my: usize, frame: &FrameHeader, strip: &mut StripBuffers, seed: u64) {
     for ci in 0..frame.num_components {
-        let mut st = seed ^ ((my as u64 + 1) << 32) ^ ((ci as u64 + 1) * 0x9E37_79B9_7F4A_7C15);
+        let mut st = seed ^ ((my as u64 + 1) << 32) ^ (ci as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let len = strip.strides[ci] * strip.heights[ci];
         fill_random(&mut st, &mut strip.planes[ci][..len]);
     }
@@ -162,7 +162,7 @@ fn recip_u32_exact_for_all_denoms_and_accumulators() {
 #[test]
 fn fused_h2_matches_unfused_all_widths_and_modes() {
     let mut rng = 0x5234_3441_CAFE_BABEu64;
-    let widths = [1, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 257, 258, 513];
+    let widths = [1usize, 2, 3, 4, 5, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 256, 257, 258, 513];
     let modes = [
         (FusedYCbCr::H2Nearest, UpsampleFilter::Nearest, 2usize),
         (FusedYCbCr::H2V1Triangle, UpsampleFilter::Triangle, 1usize),
@@ -260,7 +260,7 @@ fn rolling_strips_fused_matches_callback_across_mcu_boundaries() {
         (&[(1, 1, 1)], ColorSpace::Gray),
         (&[(1, 2, 2), (2, 1, 1), (3, 1, 1), (4, 2, 2)], ColorSpace::Ycck),
     ];
-    let dims = [(1, 1), (2, 2), (3, 3), (7, 15), (8, 16), (9, 17), (17, 33), (63, 9), (65, 18), (257, 17)];
+    let dims = [(1u32, 1u32), (2, 2), (3, 3), (7, 15), (8, 16), (9, 17), (17, 33), (63, 9), (65, 18), (257, 17)];
     for (ci, &(comps, cs)) in cases.iter().enumerate() {
         let seed = 0x1000_0001u64 + (ci as u64) * 17;
         for &(w, h) in &dims {
@@ -408,16 +408,29 @@ fn scan_empty_frame_skips_missing_tables_and_hoists_all_modes() {
             .expect("ac scan");
     }
 
-    // Interleaved sequential: missing comp-1 AC table fails upfront; `0xAA, 0x00` -> DCs `[1, 2], [0]`.
+    // Interleaved sequential: lazy caching preserves `UnexpectedEof` before comp-1 lookup;
+    // once comp-0 decodes (`0xAA`), missing comp-1 AC returns `MissingHuffmanTable`.
     let frame2 = make_frame(16, 8, &[(1, 2, 1), (2, 1, 1)], Encoding::Baseline);
     let mut c2: [Vec<i16>; MAX_COMPONENTS] = [vec![0; 128], vec![0; 64], Vec::new(), Vec::new()];
     assert_eq!(
         decode_scan_into_coeffs(&mut BitReader::new(&[], 0), &frame2, &seq_i, &dc_both, &ac_one, 0, &mut c2),
+        Err(JpegError::UnexpectedEof)
+    );
+    assert_eq!(
+        decode_scan_into_coeffs(&mut BitReader::new(&[0xAA], 0), &frame2, &seq_i, &dc_both, &ac_one, 0, &mut c2),
         Err(JpegError::MissingHuffmanTable { is_ac: true, index: 1 })
     );
+    let mut c2: [Vec<i16>; MAX_COMPONENTS] = [vec![0; 128], vec![0; 64], Vec::new(), Vec::new()];
     decode_scan_into_coeffs(&mut BitReader::new(&[0xAA, 0x00], 0), &frame2, &seq_i, &dc_both, &ac_both, 0, &mut c2)
         .expect("interleaved seq");
     assert_eq!((c2[0][0], c2[0][64], c2[1][0]), (1, 2, 0));
+
+    // Multi-MCU interleaved sequential exercises the cached `Some(t)` hit on MCU 1.
+    let frame2_multi = make_frame(32, 8, &[(1, 2, 1), (2, 1, 1)], Encoding::Baseline);
+    let mut c2m: [Vec<i16>; MAX_COMPONENTS] = [vec![9; 256], vec![9; 128], Vec::new(), Vec::new()];
+    decode_scan_into_coeffs(&mut BitReader::new(&[0x00, 0x00], 0), &frame2_multi, &seq_i, &dc_both, &ac_both, 0, &mut c2m)
+        .expect("multi-mcu interleaved seq");
+    assert_eq!((c2m[0][0], c2m[0][64], c2m[0][128], c2m[0][192], c2m[1][0], c2m[1][64]), (0, 0, 0, 0, 0, 0));
 
     // Interleaved DC-first (no AC table) and DC-refine (no tables).
     let dcf_i = ScanHeader { num_components: 2, components: sc_i, ss: 0, se: 0, ah: 0, al: 0 };
