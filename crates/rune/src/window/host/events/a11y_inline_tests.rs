@@ -278,17 +278,29 @@ fn a11y_receive_activation_and_preference_wakes_leave_batched_pointer_input_queu
     assert!(rt.core().has_input_waiting());
     assert_eq!(rt.state.clicks, 0);
 
-    // 2. Preference change while batched pointer input is queued also stays redraw-only.
+    // Normal frame drains the batched click, clears `commit.dirty`, and publishes the live tree.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 1);
+    assert!(!rt.core().needs_commit());
+    assert!(!rt.system_reduced_transparency());
+    let _ = link.update(rt.core_mut());
+
+    // 2. Preference change on a clean view while batched pointer input is queued stays redraw-only.
+    queue_batched_click(&mut rt);
+    assert!(rt.core().has_input_waiting());
     let _on_rt = test_overrides::set_reduced_transparency(true);
     link.shared.push(|i| i.settings = true);
     let pref = link.receive_detail(rt.core_mut(), "Mixed");
-    assert!(pref.needs_redraw && !pref.action_queued, "preference change must not set action_queued");
+    assert!(
+        pref.needs_redraw && !pref.action_queued,
+        "preference change must request redraw without setting action_queued: {pref:?}",
+    );
     assert_eq!(
         a11y_receive_action(pref.needs_redraw, pref.action_queued, false, false, false),
         A11yReceiveAction::RequestRedraw,
     );
     assert!(rt.core().has_input_waiting());
-    assert_eq!(rt.state.clicks, 0);
+    assert_eq!(rt.state.clicks, 1);
 
     // 3. Refused action does not request a redraw or drain unrelated batched pointer input.
     link.queue_action(ActionRequest {
@@ -298,17 +310,20 @@ fn a11y_receive_activation_and_preference_wakes_leave_batched_pointer_input_queu
         data: None,
     });
     let refused = link.receive_detail(rt.core_mut(), "Mixed");
-    assert!(!refused.needs_redraw && !refused.action_queued);
+    assert!(
+        !refused.needs_redraw && !refused.action_queued,
+        "refused action must not wake or queue: {refused:?}",
+    );
     assert_eq!(
         a11y_receive_action(refused.needs_redraw, refused.action_queued, false, false, false),
         A11yReceiveAction::None,
     );
     assert!(rt.core().has_input_waiting());
-    assert_eq!(rt.state.clicks, 0);
-
-    // Normal frame drains the batched click and publishes the live a11y tree.
-    rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.clicks, 1);
+
+    // Normal frame drains the second batched click and syncs the updated tree before step 4.
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.clicks, 2);
     let _ = link.update(rt.core_mut());
     let close_id = rt
         .accessibility_tree()
