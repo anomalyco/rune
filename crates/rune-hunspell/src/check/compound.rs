@@ -36,8 +36,7 @@ impl Dictionary {
         let total_chars = word.chars().count();
         if total_chars < min_len.saturating_mul(2) { return false; }
         let left_pos = if depth == 0 { CompoundPos::Begin } else { CompoundPos::Middle };
-        let mut char_idx = 0usize;
-        for (byte_idx, _) in word.char_indices() {
+        for (char_idx, (byte_idx, _)) in word.char_indices().enumerate() {
             if char_idx >= min_len && total_chars - char_idx >= min_len {
                 if *steps == 0 { return false; }
                 *steps -= 1;
@@ -57,7 +56,6 @@ impl Dictionary {
                     }
                 }
             }
-            char_idx += 1;
         }
         false
     }
