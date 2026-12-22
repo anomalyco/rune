@@ -6,7 +6,7 @@ use super::gpu::{
     PCI_VENDOR_NVIDIA, RenderGpuInfo, is_autoplug_continue_type_name, is_select_stream_type_name,
     prefers_playbin, select_stream_decision_video_only,
 };
-use super::pool::PlaneBufferPool;
+use crate::frame::plane_pool::PlaneBufferPool;
 use crate::native_surface::{ColorGamut, ColorInfo, Format, Matrix, Transfer};
 
 #[test]

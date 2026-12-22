@@ -19,7 +19,7 @@ use crate::video::linux::ffi::{
     BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef, SampleUnpack,
 };
 use crate::video::linux::lifecycle::DmabufLifecycle;
-use crate::video::linux::pool::PlaneBufferPool;
+use crate::frame::plane_pool::PlaneBufferPool;
 use crate::video::linux::state::DecodedFrame;
 use rune_core::time::Instant;
 use std::ffi::{CStr, CString};

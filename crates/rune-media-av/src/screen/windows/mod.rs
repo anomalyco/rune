@@ -17,8 +17,8 @@
 //!   10 1903). Frames publish GPU-only through
 //!   [`D3d11FrameBridge`](crate::native_surface::windows::D3d11FrameBridge) into
 //!   [`NativeSurface::push_shared`](crate::NativeSurface::push_shared) when the capture device
-//!   matches Rune's known presenting adapter LUID, falling back to a staging BGRA copy via
-//!   [`NativeSurface::push_bytes`](crate::NativeSurface::push_bytes) when the adapter LUID is
+//!   matches Rune's known presenting adapter LUID, falling back to a pooled staging BGRA copy via
+//!   [`NativeSurface::push_bytes_with_recycler`](crate::NativeSurface::push_bytes_with_recycler) when the adapter LUID is
 //!   unknown or mismatched, or when shared fences are unavailable.
 //! - **Exclusion note:** `IGraphicsCaptureItemInterop::CreateForMonitor` does not accept a
 //!   window exclusion list. To exclude this application's own windows from Windows display
@@ -33,6 +33,8 @@
 use super::{
     ScreenCaptureConfig, ScreenCaptureError, ScreenListOptions, clean_string, fit_thumbnail_size,
 };
+use crate::frame::plane_pool::{FramePoolKey, PlaneBufferPool, PooledByteFrame};
+use crate::native_surface::{ByteFrame, ColorInfo, Format};
 
 #[cfg(all(target_os = "windows", feature = "windows-media"))]
 mod d3d11;
@@ -331,6 +333,38 @@ pub(in crate::screen) fn downscale_bgra_to_opaque_rgba(
 pub(in crate::screen) const fn min_frame_interval_nanos(fps: u32) -> u64 {
     let clamped = if fps == 0 { 1 } else { fps };
     1_000_000_000 / clamped as u64
+}
+
+/// Acquires a tightly packed BGRA plane from `pool`, clears any recycled length, calls `fill` to
+/// populate all `total_bytes` (`width * height * 4`), and wraps it in a [`PooledByteFrame`] that
+/// returns the buffer to `pool` once the last consumer drops.
+pub(super) fn acquire_pooled_bgra(
+    pool: &PlaneBufferPool,
+    width: u32,
+    height: u32,
+    total_bytes: usize,
+    fill: impl FnOnce(&mut Vec<u8>),
+) -> PooledByteFrame {
+    let key = FramePoolKey {
+        width,
+        height,
+        format: Format::Bgra,
+    };
+    let ([mut out, _], recycler) = pool.acquire_frame(key, [total_bytes, 0]);
+    debug_assert!(out.capacity() >= total_bytes);
+    out.clear();
+    fill(&mut out);
+    debug_assert_eq!(out.len(), total_bytes);
+    PooledByteFrame::new(
+        ByteFrame::new(
+            width,
+            height,
+            Format::Bgra,
+            ColorInfo::default(),
+            [out, Vec::new()],
+        ),
+        recycler,
+    )
 }
 
 /// Computes the clamped `[0, 0, width, height]` crop inside a captured WGC texture.

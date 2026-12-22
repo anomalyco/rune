@@ -3,7 +3,7 @@
 //!
 //! Pure Rust (zero `unsafe`) so format negotiation and frame packing tests run on every platform.
 
-use super::pool::{FramePoolKey, PlaneBufferPool, PooledByteFrame};
+use crate::frame::plane_pool::{FramePoolKey, PlaneBufferPool, PooledByteFrame};
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, PlaneRecycler, Transfer, matrix_kr_kb};
 use std::sync::Arc;
 
@@ -496,12 +496,13 @@ fn try_reserve_plane(size: usize) -> Result<Vec<u8>, String> {
 
 fn acquire_planes(
     caps: &NegotiatedCaps,
+    format: Format,
     pool: Option<&PlaneBufferPool>,
     sizes: [usize; 2],
 ) -> Result<([Vec<u8>; 2], Option<Arc<dyn PlaneRecycler>>), String> {
     match pool {
         Some(pool) => {
-            let key = FramePoolKey { width: caps.width, height: caps.height, format: caps.format };
+            let key = FramePoolKey { width: caps.width, height: caps.height, format };
             let (planes, recycler) = pool.acquire_frame(key, sizes);
             Ok((planes, Some(recycler)))
         }
@@ -540,7 +541,7 @@ fn unpack_video_frame_inner(
             let p0 = planes.first().ok_or_else(|| "missing BGRA plane layout".to_owned())?;
             let row_bytes = w.checked_mul(4).ok_or_else(|| "BGRA row overflow".to_owned())?;
             let total = checked_plane_total(data.len(), p0, row_bytes, h)?;
-            let ([out, empty], recycler) = acquire_planes(caps, pool, [total, 0])?;
+            let ([out, empty], recycler) = acquire_planes(caps, Format::Bgra, pool, [total, 0])?;
             let mut out = copy_plane_rows(data, p0, row_bytes, h, total, out);
             if opaque {
                 for px in out.chunks_exact_mut(4) {
@@ -554,7 +555,8 @@ fn unpack_video_frame_inner(
             let p0 = planes.first().ok_or_else(|| "missing RGBA plane layout".to_owned())?;
             let row_bytes = w.checked_mul(4).ok_or_else(|| "RGBA row overflow".to_owned())?;
             let total = checked_plane_total(data.len(), p0, row_bytes, h)?;
-            let ([mut out, empty], recycler) = acquire_planes(caps, pool, [total, 0])?;
+            let ([mut out, empty], recycler) =
+                acquire_planes(caps, Format::Bgra, pool, [total, 0])?;
             debug_assert!(out.capacity() >= total);
             out.clear();
             let (mut batch, mut filled) = ([[0u8; 4]; 64], 0usize);
@@ -577,10 +579,11 @@ fn unpack_video_frame_inner(
             let row_bytes = w.checked_mul(2).ok_or_else(|| "P010 row overflow".to_owned())?;
             let y_total = checked_plane_total(data.len(), p0, row_bytes, h)?;
             let uv_total = checked_plane_total(data.len(), p1, row_bytes, h / 2)?;
-            let ([y_buf, uv_buf], recycler) = acquire_planes(caps, pool, [y_total, uv_total])?;
+            let format = if caps.full_range { Format::P010Full } else { Format::P010Video };
+            let ([y_buf, uv_buf], recycler) =
+                acquire_planes(caps, format, pool, [y_total, uv_total])?;
             let y_plane = copy_plane_rows(data, p0, row_bytes, h, y_total, y_buf);
             let uv_plane = copy_plane_rows(data, p1, row_bytes, h / 2, uv_total, uv_buf);
-            let format = if caps.full_range { Format::P010Full } else { Format::P010Video };
             (format, caps.color, [y_plane, uv_plane], recycler)
         }
         GstPixelFormat::Nv12 => {
@@ -589,10 +592,11 @@ fn unpack_video_frame_inner(
             if (caps.width & 1) == 0 && (caps.height & 1) == 0 {
                 let y_total = checked_plane_total(data.len(), p0, w, h)?;
                 let uv_total = checked_plane_total(data.len(), p1, w, h / 2)?;
-                let ([y_buf, uv_buf], recycler) = acquire_planes(caps, pool, [y_total, uv_total])?;
+                let format = if caps.full_range { Format::Nv12Full } else { Format::Nv12Video };
+                let ([y_buf, uv_buf], recycler) =
+                    acquire_planes(caps, format, pool, [y_total, uv_total])?;
                 let y_plane = copy_plane_rows(data, p0, w, h, y_total, y_buf);
                 let uv_plane = copy_plane_rows(data, p1, w, h / 2, uv_total, uv_buf);
-                let format = if caps.full_range { Format::Nv12Full } else { Format::Nv12Video };
                 (format, caps.color, [y_plane, uv_plane], recycler)
             } else {
                 // `NativeSurface` requires even dimensions for biplanar NV12; convert odd-sized
@@ -605,7 +609,8 @@ fn unpack_video_frame_inner(
                     .ok_or_else(|| "BGRA frame size overflow".to_owned())?;
                 check_plane_bounds(data.len(), p0, w, h)?;
                 check_plane_bounds(data.len(), p1, uv_w, uv_h)?;
-                let ([out, empty], recycler) = acquire_planes(caps, pool, [total, 0])?;
+                let ([out, empty], recycler) =
+                    acquire_planes(caps, Format::Bgra, pool, [total, 0])?;
                 let bgra = odd_nv12_to_bgra(
                     data,
                     p0,

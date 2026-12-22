@@ -1,7 +1,7 @@
 use super::caps::{
     GstPixelFormat, NegotiatedCaps, PlaneLayout, unpack_video_frame, unpack_video_frame_pooled,
 };
-use super::pool::{
+use crate::frame::plane_pool::{
     FramePoolKey, MAX_OVERSIZE_FACTOR, MAX_POOLED_BYTES, MAX_POOLED_PLANES, PlaneBufferPool,
 };
 use crate::native_surface::{ByteFrame, ColorGamut, ColorInfo, Format, Matrix, NativeSurface, Transfer};
@@ -242,7 +242,7 @@ fn native_surface_recycles_only_after_last_video_frame_handle_drops_and_on_error
     // Rejected push still returns its plane buffers to the pool.
     let err_pool = PlaneBufferPool::new();
     let err_surface = NativeSurface::new();
-    let key = FramePoolKey { width: 2, height: 2, format: GstPixelFormat::Bgra };
+    let key = FramePoolKey { width: 2, height: 2, format: Format::Bgra };
     let ([mut p0, p1], recycler) = err_pool.acquire_frame(key, [16, 0]);
     p0.resize(4, 0); // wrong length for 2x2 BGRA (expects 16)
     let bad = ByteFrame {

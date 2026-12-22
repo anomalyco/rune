@@ -4,7 +4,8 @@
 
 use super::windows::{
     EX_STYLE_APPWINDOW, EX_STYLE_TOOLWINDOW, MAX_CAPTURE_DIM, MAX_RECREATE_FAILURES,
-    MONITORINFOF_PRIMARY, ParsedSourceId, WindowCandidate, allows_shared_texture,
+    MONITORINFOF_PRIMARY, ParsedSourceId, WindowCandidate, acquire_pooled_bgra,
+    allows_shared_texture,
     app_name_from_image_path, bgra_to_opaque_rgba, clamped_frame_crop, decode_utf16_nul,
     downscale_bgra_to_opaque_rgba, format_display_id, format_display_title, format_window_id,
     is_access_denied_hresult, is_desktop_class_name, is_device_lost_hresult,
@@ -12,6 +13,8 @@ use super::windows::{
     rect_dimensions, should_include_window, thumbnail_dimensions, validate_capture_config,
 };
 use super::{MAX_THUMBNAIL_SIDE, ScreenCaptureConfig, ScreenCaptureError, ScreenListOptions};
+use crate::frame::plane_pool::PlaneBufferPool;
+use crate::native_surface::NativeSurface;
 
 fn base_candidate() -> WindowCandidate<'static> {
     WindowCandidate {
@@ -403,4 +406,45 @@ fn windows_recreate_failure_counter_is_bounded() {
     failures = u32::MAX;
     assert!(record_recreate_failure(&mut failures));
     assert_eq!(failures, u32::MAX);
+}
+
+#[test]
+fn acquire_pooled_bgra_reuses_buffer_overwrites_stale_bytes_and_evicts_on_resize() {
+    let pool = PlaneBufferPool::new();
+    let surface = NativeSurface::new();
+    let total = 4 * 2 * 4;
+
+    let f0 = acquire_pooled_bgra(&pool, 4, 2, total, |out| {
+        out.resize(total, 0xDE);
+    });
+    let ptr0 = f0.as_frame().planes[0].as_ptr().addr();
+    let cap0 = f0.as_frame().planes[0].capacity();
+    f0.push_to(&surface, 1).unwrap();
+    assert_eq!(pool.pooled_planes(), 0);
+    surface.clear();
+    assert_eq!(pool.pooled_planes(), 1);
+    assert_eq!(pool.pooled_bytes(), cap0);
+
+    // Second frame reuses the exact allocation and clears stale sentinel bytes before writing.
+    let expected: Vec<u8> = (0..total as u8).map(|b| b.wrapping_mul(3)).collect();
+    let f1 = acquire_pooled_bgra(&pool, 4, 2, total, |out| {
+        assert!(out.is_empty());
+        out.extend_from_slice(&expected);
+    });
+    assert_eq!(f1.as_frame().planes[0].as_ptr().addr(), ptr0);
+    assert_eq!(f1.as_frame().planes[0].capacity(), cap0);
+    assert_eq!(f1.as_frame().planes[0], expected);
+    assert!(f1.as_frame().planes[1].is_empty());
+    drop(f1);
+
+    // Resizing evicts the previous buffer and closing drains idle buffers and discards late drops.
+    let small_total = 2 * 2 * 4;
+    let small = acquire_pooled_bgra(&pool, 2, 2, small_total, |out| {
+        out.resize(small_total, 0x42);
+    });
+    assert_eq!(pool.pooled_planes(), 0);
+    assert_eq!(pool.pooled_bytes(), 0);
+    pool.close();
+    drop(small);
+    assert_eq!(pool.pooled_planes(), 0);
 }

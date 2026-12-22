@@ -4,9 +4,11 @@
 #![allow(unsafe_code)]
 
 use super::super::ScreenCaptureError;
+use super::acquire_pooled_bgra;
 use super::wgc::map_wgc_error;
+use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
+use crate::native_surface::NativeSurface;
 use crate::native_surface::windows::{D3d11FrameBridge, adapter_luid, device_generation};
-use crate::native_surface::{ByteFrame, ColorInfo, Format, NativeSurface};
 use crate::win_com::{DxWrapper, HResult, hr_message};
 use core::ptr;
 use rune_gpu::win_com::{
@@ -36,6 +38,7 @@ impl Drop for MapGuard<'_> {
 pub(super) struct StagingReader {
     texture: Option<ID3D11Texture2D>,
     size: [u32; 2],
+    plane_pool: PlaneBufferPool,
 }
 
 impl StagingReader {
@@ -43,6 +46,7 @@ impl StagingReader {
         Self {
             texture: None,
             size: [0, 0],
+            plane_pool: PlaneBufferPool::new(),
         }
     }
 
@@ -52,7 +56,7 @@ impl StagingReader {
         context: &ID3D11DeviceContext,
         src: &ID3D11Texture2D,
         crop: [u32; 4],
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<PooledByteFrame, String> {
         let [cx, cy, cw, ch] = crop;
         let row_bytes = usize::try_from(cw)
             .ok()
@@ -122,22 +126,29 @@ impl StagingReader {
         if mapped.pData.is_null() || pitch < row_bytes || max_extent > isize::MAX as usize {
             return Err("invalid mapped D3D11 staging texture pitch".to_owned());
         }
-        let mut out = vec![0u8; total_bytes];
-        let base = mapped.pData.cast::<u8>();
-        for row in 0..height {
-            let src_off = row * pitch;
-            let dst_off = row * row_bytes;
-            // SAFETY: `staging` stays mapped until `_unmap` drops; `max_extent <= isize::MAX` and
-            // `out` holds `height * row_bytes` writable bytes disjoint from `base`.
-            unsafe {
-                ptr::copy_nonoverlapping(
-                    base.add(src_off),
-                    out.as_mut_ptr().add(dst_off),
-                    row_bytes,
-                );
-            }
-        }
-        Ok(out)
+        Ok(acquire_pooled_bgra(
+            &self.plane_pool,
+            cw,
+            ch,
+            total_bytes,
+            |out| {
+                let base = mapped.pData.cast::<u8>().cast_const();
+                let (chunk_rows, chunk_bytes) = if pitch == row_bytes {
+                    (1, total_bytes)
+                } else {
+                    (height, row_bytes)
+                };
+                for row in 0..chunk_rows {
+                    // SAFETY: `staging` stays mapped until `_unmap` drops; `base` is non-null,
+                    // `max_extent <= isize::MAX`, and each `chunk_bytes` slice covers only pixels
+                    // written by `CopySubresourceRegion` (skipping any inter-row padding when
+                    // `pitch > row_bytes`).
+                    let src_row =
+                        unsafe { core::slice::from_raw_parts(base.add(row * pitch), chunk_bytes) };
+                    out.extend_from_slice(src_row);
+                }
+            },
+        ))
     }
 }
 
@@ -172,7 +183,6 @@ impl FrameSink {
         surface: &NativeSurface,
         frame_id: u64,
     ) -> Result<(), ScreenCaptureError> {
-        let [_, _, cw, ch] = crop;
         let shared_failed = match self {
             Self::Shared(bridge) => match bridge.import_slice_rect(context, texture, 0, crop) {
                 Ok(shared) => {
@@ -194,7 +204,7 @@ impl FrameSink {
             *self = Self::Staging(StagingReader::new());
         }
         if let Self::Staging(reader) = self {
-            let bgra = reader
+            let frame = reader
                 .copy_bgra(device, context, texture, crop)
                 .map_err(|msg| {
                     if device_is_removed(device) {
@@ -205,15 +215,8 @@ impl FrameSink {
                         ScreenCaptureError::Backend(msg)
                     }
                 })?;
-            let frame = ByteFrame::new(
-                cw,
-                ch,
-                Format::Bgra,
-                ColorInfo::default(),
-                [bgra, Vec::new()],
-            );
-            surface
-                .push_bytes(frame, frame_id)
+            frame
+                .push_to(surface, frame_id)
                 .map_err(ScreenCaptureError::Backend)?;
         }
         Ok(())
