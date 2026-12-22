@@ -280,7 +280,7 @@ impl Renderer {
             // The uploads go into this encoder ahead of the pass either way (`encode_layers_timed`
             // flushes them too), not in a submission of their own: a submit costs the CPU about as
             // much as the rest of a loop-only frame.
-            let layers_wrote_begin = if runs_active.is_none_or(|r| r.is_empty())
+            let layers_wrote_begin = if runs_active.is_none_or(|r| r.len() < rects.len())
                 || layers_reached
                 || self.layers.has_pending_cache_renders()
             {
@@ -385,7 +385,7 @@ impl Renderer {
                     .with_tracked_encoder(true);
                 active.set_scissor(None, size);
                 match runs_active.and_then(|arc| arc.get(n).map(|r| (arc, r))) {
-                    Some((_, rect_runs)) if spatial_active && rect_runs.is_empty() => {}
+                    Some((_, rect_runs)) if rect_runs.is_empty() => {}
                     Some((_, rect_runs)) if spatial_active && self.layers.plan_is_empty() => {
                         self.draw_plain_culled(&mut active, self.format, 0..self.count, None, true, hook, rect_runs);
                     }

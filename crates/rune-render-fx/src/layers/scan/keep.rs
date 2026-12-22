@@ -243,8 +243,9 @@ impl LayersScanKeepFxExt for crate::Renderer {
         true
     }
 
-    /// Reuses the cached layer plan when `layers_touched` matches either pure inline scissor
-    /// scopes or plain translated elided `Disposition::Cached` layers.
+    /// Reuses the cached layer plan when `layers_touched` matches pure inline scissor scopes,
+    /// plain translated elided `Disposition::Cached` layers, or unchanged confirmed
+    /// `Disposition::Render { cache: None }` layers.
     fn try_keep_touched_layers(
         &mut self,
         instances: &[Instance],
@@ -291,9 +292,10 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
         let mut moved_stack = [(0usize, (0u64, 0u64), [0.0; 4], [0.0; 4], [0.0; 4]); MOVED_STACK];
         let mut moved_len = 0usize;
         let mut moved_overflow: Vec<MovedCached> = Vec::new();
-        let mut any_cached = false;
+        let mut any_kept = false;
+        let mut verified_end = 0u32;
         for (i, l) in layers.plan.iter().enumerate() {
-            if (l.end as usize) < first_changed {
+            if (l.end as usize) < first_changed || (l.begin < verified_end && l.end < verified_end) {
                 continue;
             }
             if l.begin >= l.end
@@ -420,7 +422,7 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                     if !clip_non_empty(new_vis) {
                         return false;
                     }
-                    any_cached = true;
+                    any_kept = true;
                     if new_rect.map(f32::to_bits) != old_rect.map(f32::to_bits)
                         || new_edges.map(f32::to_bits) != l.edges.map(f32::to_bits)
                         || new_vis.map(f32::to_bits) != l.vis.map(f32::to_bits)
@@ -434,10 +436,19 @@ impl LayersScanKeepPrivFxExt for crate::Renderer {
                         }
                     }
                 }
+                Disposition::Render { rect, cache: None } => {
+                    if !super::reuse::can_keep_unchanged_render_layer(
+                        self, i, rect, instances, viewport, staging,
+                    ) {
+                        return false;
+                    }
+                    verified_end = l.end;
+                    any_kept = true;
+                }
                 _ => return false,
             }
         }
-        if !any_cached {
+        if !any_kept {
             return false;
         }
         let ctx = self.descriptor_ctx(staging);
