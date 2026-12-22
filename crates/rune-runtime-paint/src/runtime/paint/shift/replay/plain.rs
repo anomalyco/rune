@@ -30,7 +30,7 @@ pub(super) struct OriginCache {
 }
 
 impl OriginCache {
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub(super) fn resolve_no_err(
         &mut self,
         old_id: u32,
@@ -181,7 +181,7 @@ pub(super) fn is_hover_owner(tree: &TreeState, idx: usize, flags: u16) -> bool {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn offscreen_clip_axes(tree: &TreeState, idx: usize, flags: u16) -> Option<ClipAxes> {
     if (flags & (INNER_CLIP | INNER_ROUND)) != 0 {
         let n = tree.node(idx);
@@ -504,7 +504,7 @@ fn debug_assert_clip_eq(
 }
 
 #[cfg(debug_assertions)]
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 pub(super) fn debug_assert_child_key_eq(
     full: u64,
     base: u64,
