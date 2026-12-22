@@ -158,9 +158,6 @@ impl PaintStateCachesExt for PaintState {
             idle_rest,
             tree,
         );
-        if self.present.as_mut().is_some_and(|p| p.rest(idle_rest)) {
-            self.present = None;
-        }
         if idle_rest {
             self.clear_isolated_caches();
             scratch::clear_range_pool();

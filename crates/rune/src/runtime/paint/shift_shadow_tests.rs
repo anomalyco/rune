@@ -3,7 +3,6 @@ use crate::runtime::paint::PaintSlotExt as _;
 use std::hash::Hasher;
 
 use super::*;
-use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, Scene, Target};
 use crate::{
     Color, Cx, El, Env, LineCap, LineJoin, Runtime, ScrollSpec, Shadow, Shape, ShapeGradient,

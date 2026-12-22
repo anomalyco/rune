@@ -19,64 +19,6 @@ use crate::render::upload::prefix::{
 use super::certify::{exported_inh_exact_eq, has_layer_or_effect_inst, pass0_inst_end};
 use super::*;
 
-#[doc(hidden)] pub use rune_present::composite::CompositeShift;
-
-/// Maximum inline retained shift entries tracked across frames for post-retained certification.
-#[doc(hidden)] pub const MAX_RETAINED_SHIFT_SLOTS: usize = 8;
-
-/// Validates and coalesces sorted non-empty retained shift entries into strictly increasing
-/// `(z_slot, inserted)` slots, returning `None` on overflow (`> 8`), unsorted/out-of-bounds
-/// entries, or `base_len + sum(inserted) != comp_len`.
-#[doc(hidden)] pub fn collect_coalesced_shifts(
-    entries: &[rune_present::composite::CompositeShift],
-    base_len: usize,
-    comp_len: usize,
-) -> Option<([(u32, u32); MAX_RETAINED_SHIFT_SLOTS], u8)> {
-    if entries.len() > MAX_RETAINED_SHIFT_SLOTS || comp_len > u32::MAX as usize {
-        return None;
-    }
-    let mut out = [(0u32, 0u32); MAX_RETAINED_SHIFT_SLOTS];
-    let (mut len, mut total_ins) = (0usize, 0usize);
-    for &e in entries {
-        if e.inserted == 0 { continue; }
-        if e.z_slot > base_len { return None; }
-        total_ins = total_ins.checked_add(e.inserted)?;
-        let (z, ins) = (u32::try_from(e.z_slot).ok()?, u32::try_from(e.inserted).ok()?);
-        if len > 0 {
-            let prev = &mut out[len - 1];
-            if z < prev.0 { return None; }
-            if z == prev.0 {
-                prev.1 = prev.1.checked_add(ins)?;
-                continue;
-            }
-        }
-        out[len] = (z, ins);
-        len += 1;
-    }
-    (base_len.checked_add(total_ins) == Some(comp_len)).then_some((out, len as u8))
-}
-
-/// Invokes `f(base_start, base_end, shift)` for each disjoint non-empty post-retained base
-/// segment in `[0..shared_base)` whose cumulative retained insertion offset matches (`shift > 0`).
-#[doc(hidden)] pub fn for_each_matched_shift_segment(
-    cur: &[(u32, u32)],
-    prev: &[(u32, u32)],
-    shared_base: usize,
-    mut f: impl FnMut(usize, usize, usize),
-) {
-    let (mut b, mut ci, mut pi, mut c_shift, mut p_shift) = (0, 0, 0, 0usize, 0usize);
-    while b < shared_base {
-        while ci < cur.len() && cur[ci].0 as usize == b { c_shift += cur[ci].1 as usize; ci += 1; }
-        while pi < prev.len() && prev[pi].0 as usize == b { p_shift += prev[pi].1 as usize; pi += 1; }
-        let next_c = cur.get(ci).map_or(shared_base, |s| (s.0 as usize).min(shared_base));
-        let next_p = prev.get(pi).map_or(shared_base, |s| (s.0 as usize).min(shared_base));
-        let next_b = next_c.min(next_p);
-        if next_b <= b { break; }
-        if c_shift == p_shift && c_shift > 0 { f(b, next_b, c_shift); }
-        b = next_b;
-    }
-}
-
 /// Minimum contiguous instance count required to emit an interior clean span (`32` instances).
 #[doc(hidden)] pub const MIN_CLEAN_SPAN_INSTANCES: usize = 32;
 
@@ -369,7 +311,6 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
     ) -> PrefixExclusionRanges {
         let mut out = PrefixExclusionRanges::EMPTY;
         let k = self.paint.keep.or_init();
-        let bridge = self.paint.present.as_deref().filter(|b| b.has_base_stream());
         let mut note = |idx: u32| {
             let i = idx as usize;
             if coord_shift > 0 {
@@ -382,16 +323,6 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
                         if ret_at_depth_zero { out.push(ret_start, ret_end); } else { out.mark_overflow(); }
                     } else if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(i) {
                         out.push(lo, (if hi > ret_start { hi + coord_shift } else { hi }).max(i + 1));
-                    } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
-                } else if let Some(b) = bridge && let Some(base_i) = b.shifts.base_index_for(i) {
-                    if let Some((lo, hi)) = self.enclosing_layer_bounds_for_instance(base_i) {
-                        let (Ok(lo_u), Ok(hi_m1)) = (u32::try_from(lo), u32::try_from(hi.saturating_sub(1))) else {
-                            out.mark_overflow();
-                            return;
-                        };
-                        let lo_c = b.shifts.offset_for(lo_u) as usize;
-                        let hi_c = if hi > lo { (b.shifts.offset_for(hi_m1) as usize).saturating_add(1) } else { lo_c };
-                        out.push(lo_c, hi_c.max(i + 1));
                     } else if k.has_lifted { out.mark_overflow(); } else { out.push(i, i + 1); }
                 } else {
                     out.mark_overflow();
@@ -476,12 +407,7 @@ impl PaintBuildUploadPrefixSpansCoreExt for RuntimeCore {
         let Some(root_first) = self.first_paint_child(tree_order, None, n) else {
             return (out_spans, 0, false);
         };
-        let live = self
-            .paint
-            .present
-            .as_deref()
-            .filter(|b| b.has_base_stream())
-            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let live = self.instances.as_slice();
 
         let custom_exclusions = self.collect_custom_draw_exclusions(coord_shift, retained_slot);
         let custom_exact = custom_exclusions.as_exact_slice();

@@ -738,14 +738,6 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
                 for (id, dst, _) in &mut self.hit.drop_hits[dr.clone()] { sync(*id, dst, false); }
             }
             if hits_changed {
-                if !o.is_empty()
-                    && let Some(bridge) = self.paint.present.as_deref_mut()
-                    && bridge.has_base_stream()
-                    && bridge.base_overlay_hits.len() >= o.end
-                {
-                    bridge.base_overlay_hits[o.clone()].copy_from_slice(&self.hit.overlay_hits[o.clone()]);
-                    bridge.invalidate_base_fingerprint();
-                }
                 self.hit.invalidate_grids();
                 mutated = true;
             }

@@ -8,7 +8,6 @@ use super::drop_shadow::{
     LAYER_DROP_SHADOW_PARAM, LayerDropShadowDraw, MAX_DROP_SHADOWS, blur_dimensions,
     composite_source,
 };
-use crate::present::{RetainedLayerId, RetainedLayerSpec};
 use crate::render::cpu_boot::{CpuPainter, NeedsGpu, Scene as CpuScene, Target as CpuTarget};
 use crate::render::{
     Gpu, Instance, LayerSpec, OFFSCREEN_FORMAT, Offscreen, Renderer, RendererFxAccessExt as _,

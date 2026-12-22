@@ -3,7 +3,6 @@ use crate::runtime::paint::PaintSlotExt as _;
 use std::rc::Rc;
 
 use super::*;
-use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
 use crate::{
     Color, Cx, El, Env, Ime, PaintCommand, Runtime, ScrollSpec, TextEdit, TextStyle, Tx, col, el,
     text, text_input,

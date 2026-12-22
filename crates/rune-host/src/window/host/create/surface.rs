@@ -77,7 +77,6 @@ impl Host {
         if !discarded_after_presented.is_empty() {
             self.deliver_window_after_presented(discarded_after_presented);
         }
-        if let Some(p) = self.app.rt_mut().paint.present.as_deref_mut() { p.notify_device_lost(); }
         if let Some(t) = self.gpu_telemetry.as_deref_mut() { t.invalidate_gpu_meta(); }
         self.recover_wake.disconnect();
         // Release compositor and staging holds before inspecting `Arc::strong_count(&gpu)`.

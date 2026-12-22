@@ -36,8 +36,7 @@ pub(super) fn active_pass0_inst_end(rt: &RuntimeCore) -> Option<usize> {
     let (k, n) = (rt.paint.keep.or_init(), rt.tree.live_len());
     if !k.recording || n == 0 || k.recs.len() != n { return None; }
     let tree_order = rt.paint.fast.get().is_some_and(|fast| fast.last_build_tree_order);
-    let base_len = rt.paint.present.as_deref().filter(|b| b.has_base_stream())
-        .map_or(rt.instances.len(), |b| b.base_instances.len());
+    let base_len = rt.instances.len();
     pass0_inst_end(rt, n, tree_order).filter(|&end| end <= base_len)
 }
 
@@ -337,12 +336,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         if base_len != k.instances.len() || suffix_floor >= base_len {
             return (0, false);
         }
-        let live = self
-            .paint
-            .present
-            .as_deref()
-            .filter(|b| b.has_base_stream())
-            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let live = self.instances.as_slice();
         let (mut suffix_frontier, mut suffix_has_layers) = (base_len, false);
         if k.has_lifted {
             let prev_pass0 = self.paint.fast.get().and_then(|f| f.upload_prefix.prev_pass0_inst_end);
@@ -559,12 +553,7 @@ impl PaintBuildUploadPrefixCertifyCoreExt for RuntimeCore {
         tree_order: bool,
     ) -> Option<(usize, u64)> {
         let k = self.paint.keep.or_init();
-        let live = self
-            .paint
-            .present
-            .as_deref()
-            .filter(|b| b.has_base_stream())
-            .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice());
+        let live = self.instances.as_slice();
         let (now, was) = (k.recs[i], k.prev[o]);
         let (now_inst, was_inst) = (now.inst(&k.rec_extras), was.inst(&k.prev_rec_extras));
         let (open_start, was_open_start) = (now_inst[0] as usize, was_inst[0] as usize);

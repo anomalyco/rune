@@ -9,7 +9,6 @@
 
 use super::super::sync::is_spatial_prop;
 use super::{OWN_APP_SCROLL, OWN_NONE, OWN_PRES_TEST_ID, OWN_SCROLL_X, WalkState};
-use crate::present::PresentBridge;
 use crate::runtime::memo_reuse::A11yReusedSpan;
 use super::WebA11yTreeHelpers;
 #[allow(unused_imports)]
@@ -71,7 +70,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         );
         let focused_idx = self.focused_index();
         let caret_sel_rev = self.edit.selectable.revision;
-        let retained_count = self.paint.present.as_deref().map_or(0, |b| b.contents.len());
+        let retained_count = 0;
         let global = GlobalStamp {
             zoom_bits: zoom.to_bits(), env_scale_bits: self.env.scale.to_bits(),
             page_offset_bits: self.page_offset().to_bits(), labels_epoch: crate::labels::epoch(),
@@ -224,11 +223,10 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
         let caret_dirty = tree_changed || text_changed || caret_changed;
         let has_virtuals = !self.commit.virtuals.is_empty();
         let has_loops = !self.motion.loops_is_empty();
-        let has_retained = self.paint.present.as_deref().is_some_and(PresentBridge::has_active_layers);
         let has_scale = !self.paint.drawn_scale.is_empty();
         let id_counts = &cache.id_counts;
         let eval_env = EvalEnv {
-            zoom, is_page, has_portal, has_exiting, has_virtuals, has_loops, has_retained,
+            zoom, is_page, has_portal, has_exiting, has_virtuals, has_loops,
             has_growth, has_scale, modal_mask: modal_mask.as_ref(), id_counts, same_topology, layout_changed,
         };
         let skip_ctx = SkipCtx {

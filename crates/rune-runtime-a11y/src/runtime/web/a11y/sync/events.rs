@@ -15,40 +15,10 @@ pub(super) fn tree_cache_stamp(core: &RuntimeCore) -> (u64, u64, usize) {
     (core.commit.commits, core.tree.nodes_gen(), core.tree.live_len())
 }
 
-/// Zero-allocation, order-independent digest of active `PresentBridge` retained-layer scroll
-/// and translation poses (`0` when no retained layers are active).
-fn retained_pose_digest(core: &RuntimeCore) -> u64 {
-    let Some(bridge) = core.paint.present.as_deref() else {
-        return 0;
-    };
-    let Some(frame) = core.retained_selected_frame(bridge) else {
-        return 0;
-    };
-    let pack = |x: f32, y: f32| (u64::from((x + 0.0).to_bits()) << 32) | u64::from((y + 0.0).to_bits());
-    let (mut sum, mut xor, mut count) = (0u64, 0u64, 0u64);
-    for content in &bridge.contents {
-        let Some(sample) = frame.layer(content.layer_id) else {
-            continue;
-        };
-        let mut h = mix64(content.root_node.0 ^ content.layer_id.0.rotate_left(19) ^ 0xd6e8_feb8_6659_fd93);
-        h = mix64(h ^ pack(sample.snapped_translation.x, sample.snapped_translation.y));
-        if sample.populated_scroll.is_some() {
-            h = mix64(h ^ pack(sample.snapped_scroll_offset.x, sample.snapped_scroll_offset.y));
-            h = mix64(h ^ pack(content.base_scroll_offset.x, content.base_scroll_offset.y) ^ 1);
-        }
-        sum = sum.wrapping_add(h);
-        xor ^= h.rotate_left(13);
-        count += 1;
-    }
-    if count == 0 { 0 } else { mix64(sum ^ xor ^ count.wrapping_mul(0x94d0_49bb_1331_11eb)) }
-}
-
-/// Zero-allocation, order-independent digest of active scroll viewports and retained-layer
-/// scroll/translation poses.
+/// Zero-allocation, order-independent digest of active scroll viewports.
 pub(super) fn scroll_digest(core: &RuntimeCore) -> u64 {
-    let retained = retained_pose_digest(core);
     if core.scroll.scrolls.is_empty() {
-        return retained;
+        return 0;
     }
     // A page hands horizontal scrolling to the DOM, whose container scrolls its own children:
     // its offset changes nothing in the mirror, and hashing it would rewrite the whole page's
@@ -67,7 +37,7 @@ pub(super) fn scroll_digest(core: &RuntimeCore) -> u64 {
         sum = sum.wrapping_add(h);
         xor ^= h.rotate_left(17);
     }
-    mix64(sum ^ xor ^ retained ^ (core.scroll.scrolls.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
+    mix64(sum ^ xor ^ (core.scroll.scrolls.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95))
 }
 
 #[inline]
