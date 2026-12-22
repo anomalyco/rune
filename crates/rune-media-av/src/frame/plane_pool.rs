@@ -1,37 +1,41 @@
-//! Bounded reusable CPU plane-buffer pool for Linux system-memory video frames.
+//! Bounded reusable CPU plane-buffer pool shared across system-memory video and capture frames.
 //!
-//! When GStreamer falls back from zero-copy dmabufs to system memory (for example NVIDIA
-//! `nvcodec` decoders outputting `video/x-raw, format=NV12`), unpacking each frame into fresh
-//! `Vec<u8>`s allocates and frees ~12 MiB per 2160p frame (~746 MB/s at 60 fps), triggering
-//! per-frame allocator churn and page faults. [`PlaneBufferPool`] retains a small bounded set of
-//! plane `Vec<u8>` buffers per live pipeline and recycles them through [`PooledByteFrame`] and
-//! `Frame`'s [`PlaneRecycler`] hook once the last consumer drops.
+//! When Linux GStreamer falls back from zero-copy dmabufs to system memory, or when Windows WGC
+//! screen capture / Media Foundation camera capture unpacks frames on the CPU, allocating fresh
+//! `Vec<u8>`s per frame causes heavy allocator churn and page faults (for example 31.64 MiB per
+//! 2160p BGRA frame or 11.87 MiB per 2160p NV12 frame). [`PlaneBufferPool`] retains a small
+//! bounded set of plane `Vec<u8>` buffers per live pipeline/session and recycles them through
+//! [`PooledByteFrame`] and `Frame`'s [`PlaneRecycler`] hook once the last consumer drops.
 
-use super::caps::GstPixelFormat;
 use crate::lock::lock;
-use crate::native_surface::{ByteFrame, NativeSurface, PlaneRecycler};
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+use crate::native_surface::Orient;
+use crate::native_surface::{ByteFrame, Format, NativeSurface, PlaneRecycler};
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 /// Default maximum number of idle plane buffers retained per live pipeline (four biplanar
 /// NV12/P010 frames or eight packed BGRA frames).
-pub(super) const MAX_POOLED_PLANES: usize = 8;
+pub(crate) const MAX_POOLED_PLANES: usize = 8;
 /// Default maximum total heap capacity (bytes) retained across idle plane buffers per live
 /// pipeline (64 MiB: holds four 2160p NV12 frames or two 2160p P010/BGRA frames).
-pub(super) const MAX_POOLED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_POOLED_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum ratio between a pooled buffer's capacity and the currently needed plane size before
 /// the buffer is discarded rather than retained or reused.
-pub(super) const MAX_OVERSIZE_FACTOR: usize = 2;
+pub(crate) const MAX_OVERSIZE_FACTOR: usize = 2;
 
-/// Stream layout key identifying the tightly packed output plane sizes of a decoded frame.
+/// Stream layout key identifying the tightly packed output plane sizes of a decoded or captured
+/// frame.
 ///
 /// Row-stride changes at the same `(width, height, format)` produce identical tightly packed
 /// `ByteFrame` plane lengths and therefore reuse the same pooled generation without clearing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct FramePoolKey {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) format: GstPixelFormat,
+pub(crate) struct FramePoolKey {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: Format,
 }
 
 struct PoolInner {
@@ -133,6 +137,16 @@ fn alloc_plane(size: usize) -> Vec<u8> {
     if size == 0 { Vec::new() } else { Vec::with_capacity(size) }
 }
 
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[inline]
+fn try_alloc_plane(size: usize) -> Result<Vec<u8>, TryReserveError> {
+    let mut buf = Vec::new();
+    if size > 0 {
+        buf.try_reserve_exact(size)?;
+    }
+    Ok(buf)
+}
+
 /// Per-pipeline bounded pool of reusable CPU plane `Vec<u8>` allocations.
 ///
 /// Allocates zero plane memory until [`Self::acquire_frame`] is called (so zero-copy dmabuf
@@ -159,7 +173,7 @@ impl PlaneBufferPool {
         Self::with_limits(MAX_POOLED_PLANES, MAX_POOLED_BYTES)
     }
 
-    pub(super) fn with_limits(max_planes: usize, max_bytes: usize) -> Self {
+    pub(crate) fn with_limits(max_planes: usize, max_bytes: usize) -> Self {
         Self {
             inner: Arc::new(Mutex::new(PoolInner {
                 buffers: Vec::new(),
@@ -176,17 +190,11 @@ impl PlaneBufferPool {
         }
     }
 
-    /// Acquires two plane buffers (empty when `sizes[i] == 0`) for a frame with layout `key` and
-    /// returns the generation-tagged recycler to attach to the produced [`PooledByteFrame`].
-    ///
-    /// When `key` or `max_plane_bytes` changes, all currently idle buffers are cleared (dropped
-    /// outside the pool lock) and the generation advances so late-dropping buffers from the prior
-    /// layout are discarded instead of retained.
-    pub(super) fn acquire_frame(
+    fn take_cached_frame(
         &self,
         key: FramePoolKey,
         sizes: [usize; 2],
-    ) -> ([Vec<u8>; 2], Arc<dyn PlaneRecycler>) {
+    ) -> ([Option<Vec<u8>>; 2], Arc<dyn PlaneRecycler>) {
         let max_plane_bytes = sizes[0].max(sizes[1]);
         let (drained, b0, b1, recycler) = {
             let mut inner = lock(&self.inner);
@@ -215,9 +223,44 @@ impl PlaneBufferPool {
             (drained, b0, b1, recycler)
         };
         drop(drained);
+        ([b0, b1], recycler)
+    }
+
+    /// Acquires two plane buffers (empty when `sizes[i] == 0`) for a frame with layout `key` and
+    /// returns the generation-tagged recycler to attach to the produced [`PooledByteFrame`].
+    ///
+    /// When `key` or `max_plane_bytes` changes, all currently idle buffers are cleared (dropped
+    /// outside the pool lock) and the generation advances so late-dropping buffers from the prior
+    /// layout are discarded instead of retained.
+    pub(crate) fn acquire_frame(
+        &self,
+        key: FramePoolKey,
+        sizes: [usize; 2],
+    ) -> ([Vec<u8>; 2], Arc<dyn PlaneRecycler>) {
+        let ([b0, b1], recycler) = self.take_cached_frame(key, sizes);
         let p0 = b0.unwrap_or_else(|| alloc_plane(sizes[0]));
         let p1 = b1.unwrap_or_else(|| alloc_plane(sizes[1]));
         ([p0, p1], recycler)
+    }
+
+    /// Fallible variant of [`Self::acquire_frame`] that reserves missing plane buffers with
+    /// [`Vec::try_reserve_exact`] instead of aborting on allocation failure.
+    #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+    pub(crate) fn try_acquire(
+        &self,
+        key: FramePoolKey,
+        sizes: [usize; 2],
+    ) -> Result<([Vec<u8>; 2], Arc<dyn PlaneRecycler>), TryReserveError> {
+        let ([b0, b1], recycler) = self.take_cached_frame(key, sizes);
+        let p0 = match b0 {
+            Some(buf) => buf,
+            None => try_alloc_plane(sizes[0])?,
+        };
+        let p1 = match b1 {
+            Some(buf) => buf,
+            None => try_alloc_plane(sizes[1])?,
+        };
+        Ok(([p0, p1], recycler))
     }
 
     /// Invalidates the active CPU-frame generation and drains all currently idle plane buffers
@@ -227,7 +270,7 @@ impl PlaneBufferPool {
     ///
     /// Returns immediately via a single atomic load without locking or bumping the generation
     /// once the pool is already inactive (steady-state dmabuf playback).
-    pub(super) fn on_external_frame(&self) {
+    pub(crate) fn on_external_frame(&self) {
         if !self.active.load(Ordering::Acquire) {
             return;
         }
@@ -256,7 +299,7 @@ impl PlaneBufferPool {
     }
 
     #[cfg(test)]
-    pub(super) fn clear(&self) {
+    pub(crate) fn clear(&self) {
         let drained = {
             let mut inner = lock(&self.inner);
             inner.pooled_bytes = 0;
@@ -266,22 +309,22 @@ impl PlaneBufferPool {
     }
 
     #[cfg(test)]
-    pub(super) fn pooled_planes(&self) -> usize {
+    pub(crate) fn pooled_planes(&self) -> usize {
         lock(&self.inner).buffers.len()
     }
 
     #[cfg(test)]
-    pub(super) fn pooled_bytes(&self) -> usize {
+    pub(crate) fn pooled_bytes(&self) -> usize {
         lock(&self.inner).pooled_bytes
     }
 
     #[cfg(test)]
-    pub(super) fn generation(&self) -> u64 {
+    pub(crate) fn generation(&self) -> u64 {
         lock(&self.inner).generation
     }
 
     #[cfg(test)]
-    pub(super) fn return_plane(&self, buf: Vec<u8>) {
+    pub(crate) fn return_plane(&self, buf: Vec<u8>) {
         let generation = {
             let inner = lock(&self.inner);
             if !inner.closed && buf.capacity() > 0 {
@@ -303,7 +346,7 @@ pub(crate) struct PooledByteFrame {
 }
 
 impl PooledByteFrame {
-    pub(super) fn new(frame: ByteFrame, recycler: Arc<dyn PlaneRecycler>) -> Self {
+    pub(crate) fn new(frame: ByteFrame, recycler: Arc<dyn PlaneRecycler>) -> Self {
         Self { frame: Some(frame), recycler: Some(recycler) }
     }
 
@@ -315,8 +358,45 @@ impl PooledByteFrame {
         surface.push_bytes_with_recycler(frame, frame_id, recycler)
     }
 
+    /// Like [`Self::push_to`], turning or flipping the frame with `orient` while sampling.
+    ///
+    /// Upright frames (`Orient::UP`) delegate to [`Self::push_to`] for every format. Rotated
+    /// single-plane packed frames submit via
+    /// [`NativeSurface::push_strided_bytes_oriented_with_recycler`] using their tightly packed row
+    /// stride so plane buffers still recycle on drop. Rotated biplanar frames fall back to
+    /// [`NativeSurface::push_bytes_oriented`] because `NativeSurface` has no oriented biplanar
+    /// recycler entrypoint.
+    #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+    pub(crate) fn push_oriented_to(
+        mut self,
+        surface: &NativeSurface,
+        frame_id: u64,
+        orient: Orient,
+    ) -> Result<(), String> {
+        if orient == Orient::UP {
+            return self.push_to(surface, frame_id);
+        }
+        let frame = self.frame.take().expect("PooledByteFrame consumed twice");
+        let recycler = self.recycler.take().expect("PooledByteFrame consumed twice");
+        let packed_stride = match frame.format {
+            Format::Bgra | Format::Bgrx | Format::Rgbx => (frame.width as usize).checked_mul(4),
+            Format::Rgba16Float => (frame.width as usize).checked_mul(8),
+            Format::Nv12Video | Format::Nv12Full | Format::P010Video | Format::P010Full => None,
+        };
+        if let Some(stride) = packed_stride {
+            return surface.push_strided_bytes_oriented_with_recycler(
+                frame.with_stride_bytes(stride),
+                frame_id,
+                orient,
+                recycler,
+            );
+        }
+        drop(recycler);
+        surface.push_bytes_oriented(frame, frame_id, orient)
+    }
+
     #[cfg(test)]
-    pub(super) fn as_frame(&self) -> &ByteFrame {
+    pub(crate) fn as_frame(&self) -> &ByteFrame {
         self.frame.as_ref().expect("PooledByteFrame active while borrowed")
     }
 }

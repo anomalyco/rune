@@ -5,7 +5,7 @@
 //! `IMFDXGIDeviceManager` is attached and GPU-backed `NV12` / `BGRA8` samples are copied GPU-only
 //! through `D3d11FrameBridge` into [`NativeSurface::push_shared_oriented`]. Otherwise (or on
 //! adapter change / shared-bridge failure), samples unpack on the CPU (`NV12`, `YUY2`, `RGB32`,
-//! `ARGB32`) into [`NativeSurface::push_bytes_oriented`].
+//! `ARGB32`) into pooled [`NativeSurface`] buffers via [`PlaneBufferPool`].
 //!
 //! Dropping [`WindowsSession`] marks `closed` and `CaptureState` stopped without synchronously
 //! joining the worker thread, preventing deadlocks if a caller drops `Camera` while holding a
@@ -15,11 +15,15 @@
 
 use super::device::{ActiveCapture, MediaFormat, map_mf_error, open_capture, read_current_format};
 use super::imp::{CameraMfApi, MfGuard};
-use super::{allows_shared_texture, resolve_1d_scanline0_offset, unpack_cpu_frame};
+use super::{
+    MfPixelFormat, allows_shared_texture, resolve_1d_scanline0_offset, unpack_cpu_frame,
+    unpack_cpu_frame_pooled,
+};
 use crate::audio::wasapi::ComGuard;
 use crate::camera::{CameraConfig, CameraError, CaptureState};
+use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 use crate::native_surface::windows::{adapter_luid, device_generation};
-use crate::native_surface::{ByteFrame, NativeSurface};
+use crate::native_surface::{ByteFrame, NativeSurface, Orient};
 use crate::win_com::mf::{
     IMF2DBuffer2, IMFDXGIBuffer, IMFMediaBuffer, IMFSample, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
     MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM,
@@ -43,12 +47,14 @@ const MAX_CONSECUTIVE_FRAME_FAILURES: u32 = 8;
 pub(in crate::camera) struct WindowsSession {
     closed: Arc<AtomicBool>,
     state: Arc<CaptureState>,
+    plane_pool: Arc<PlaneBufferPool>,
 }
 
 impl Drop for WindowsSession {
     fn drop(&mut self) {
         self.closed.store(true, Ordering::Release);
         self.state.mark_stopped();
+        self.plane_pool.close();
     }
 }
 
@@ -102,7 +108,16 @@ fn extract_dxgi_texture(sample: &IMFSample) -> Option<(ID3D11Texture2D, u32)> {
     }
 }
 
-fn read_cpu_sample(sample: &IMFSample, fmt: &MediaFormat) -> Result<ByteFrame, String> {
+enum CpuSample {
+    Pooled(PooledByteFrame),
+    Owned(ByteFrame),
+}
+
+fn read_cpu_sample(
+    sample: &IMFSample,
+    fmt: &MediaFormat,
+    pool: Option<&PlaneBufferPool>,
+) -> Result<CpuSample, String> {
     // SAFETY: `sample` is a live `IMFSample` returned by `IMFSourceReader::ReadSample`.
     let buffer = unsafe { sample.ConvertToContiguousBuffer() }.map_err(hr_message)?;
     let two_d = buffer.cast::<IMF2DBuffer2>().ok();
@@ -169,16 +184,31 @@ fn read_cpu_sample(sample: &IMFSample, fmt: &MediaFormat) -> Result<ByteFrame, S
     // SAFETY: `slice_ptr` is non-null, valid for `slice_len` readable bytes (`<= isize::MAX`), and
     // stays locked by `_guard` until after `unpack_cpu_frame` returns.
     let bytes = unsafe { std::slice::from_raw_parts(slice_ptr, slice_len) };
-    let out = unpack_cpu_frame(
-        fmt.pixel,
-        bytes,
-        scanline0_offset,
-        effective_pitch,
-        fmt.width,
-        fmt.height,
-        fmt.full_range,
-        fmt.color,
-    );
+    let out = match pool {
+        Some(pool) => unpack_cpu_frame_pooled(
+            fmt.pixel,
+            bytes,
+            scanline0_offset,
+            effective_pitch,
+            fmt.width,
+            fmt.height,
+            fmt.full_range,
+            fmt.color,
+            pool,
+        )
+        .map(CpuSample::Pooled),
+        None => unpack_cpu_frame(
+            fmt.pixel,
+            bytes,
+            scanline0_offset,
+            effective_pitch,
+            fmt.width,
+            fmt.height,
+            fmt.full_range,
+            fmt.color,
+        )
+        .map(CpuSample::Owned),
+    };
     drop(_guard);
     out
 }
@@ -187,6 +217,7 @@ fn deliver_sample(
     capture: &mut ActiveCapture,
     sample: &IMFSample,
     surface: &NativeSurface,
+    plane_pool: &PlaneBufferPool,
 ) -> Result<(), DeliverError> {
     capture.frame_id = capture.frame_id.wrapping_add(1).max(1);
     let frame_id = capture.frame_id;
@@ -231,6 +262,7 @@ fn deliver_sample(
                                     .map_err(|msg| {
                                         DeliverError::Transient(CameraError::Backend(msg))
                                     })?;
+                                plane_pool.on_external_frame();
                                 return Ok(());
                             }
                             Err(_) => {
@@ -248,7 +280,18 @@ fn deliver_sample(
         }
     }
 
-    let frame = read_cpu_sample(sample, &capture.format).map_err(|msg| {
+    let can_pool = capture.format.orient == Orient::UP
+        || matches!(
+            capture.format.pixel,
+            MfPixelFormat::Rgb32 | MfPixelFormat::Argb32
+        );
+    let pool = if can_pool {
+        Some(plane_pool)
+    } else {
+        plane_pool.on_external_frame();
+        None
+    };
+    let sample_frame = read_cpu_sample(sample, &capture.format, pool).map_err(|msg| {
         if capture
             .gpu
             .as_ref()
@@ -261,9 +304,15 @@ fn deliver_sample(
             DeliverError::Transient(CameraError::Backend(msg))
         }
     })?;
-    surface
-        .push_bytes_oriented(frame, frame_id, capture.format.orient)
-        .map_err(|msg| DeliverError::Transient(CameraError::Backend(msg)))
+    match sample_frame {
+        CpuSample::Pooled(pooled) => {
+            pooled.push_oriented_to(surface, frame_id, capture.format.orient)
+        }
+        CpuSample::Owned(frame) => {
+            surface.push_bytes_oriented(frame, frame_id, capture.format.orient)
+        }
+    }
+    .map_err(|msg| DeliverError::Transient(CameraError::Backend(msg)))
 }
 
 fn run_worker(
@@ -272,6 +321,7 @@ fn run_worker(
     surface: NativeSurface,
     state: Arc<CaptureState>,
     closed: Arc<AtomicBool>,
+    plane_pool: Arc<PlaneBufferPool>,
     tx: mpsc::SyncSender<Result<(), CameraError>>,
 ) {
     // Declare `_com` first, `_mf` second, and `capture` last so all Media Foundation and D3D11
@@ -356,7 +406,7 @@ fn run_worker(
         let Some(sample) = sample else {
             continue;
         };
-        match deliver_sample(&mut capture, &sample, &surface) {
+        match deliver_sample(&mut capture, &sample, &surface, &plane_pool) {
             Ok(()) => consecutive_failures = 0,
             Err(DeliverError::Fatal(err)) => {
                 fail_if_open(&closed, &state, err);
@@ -371,6 +421,7 @@ fn run_worker(
             }
         }
     }
+    plane_pool.close();
 }
 
 pub(in crate::camera) fn start(
@@ -384,11 +435,13 @@ pub(in crate::camera) fn start(
         ));
     };
     let closed = Arc::new(AtomicBool::new(false));
+    let plane_pool = Arc::new(PlaneBufferPool::new());
     let (tx, rx) = mpsc::sync_channel::<Result<(), CameraError>>(1);
     let worker_config = config.clone();
     let worker_surface = surface.clone();
     let worker_state = Arc::clone(&state);
     let worker_closed = Arc::clone(&closed);
+    let worker_pool = Arc::clone(&plane_pool);
     std::thread::Builder::new()
         .name("rune-camera-mf".into())
         .spawn(move || {
@@ -398,6 +451,7 @@ pub(in crate::camera) fn start(
                 worker_surface,
                 worker_state,
                 worker_closed,
+                worker_pool,
                 tx,
             );
         })
@@ -406,15 +460,21 @@ pub(in crate::camera) fn start(
         })?;
 
     match rx.recv_timeout(STARTUP_TIMEOUT) {
-        Ok(Ok(())) => Ok(WindowsSession { closed, state }),
+        Ok(Ok(())) => Ok(WindowsSession {
+            closed,
+            state,
+            plane_pool,
+        }),
         Ok(Err(err)) => {
             closed.store(true, Ordering::Release);
             state.mark_stopped();
+            plane_pool.close();
             Err(err)
         }
         Err(mpsc::RecvTimeoutError::Timeout) => {
             closed.store(true, Ordering::Release);
             state.mark_stopped();
+            plane_pool.close();
             Err(CameraError::Backend(
                 "timed out starting Windows camera capture".into(),
             ))
@@ -422,6 +482,7 @@ pub(in crate::camera) fn start(
         Err(mpsc::RecvTimeoutError::Disconnected) => {
             closed.store(true, Ordering::Release);
             state.mark_stopped();
+            plane_pool.close();
             Err(CameraError::Backend(
                 "Windows camera worker exited during startup".into(),
             ))

@@ -334,7 +334,7 @@ pub(crate) enum DecodedFrame {
     #[cfg_attr(not(test), allow(dead_code))]
     Bytes(ByteFrame),
     /// System-memory frame unpacked into reusable pooled plane buffers.
-    PooledBytes(super::pool::PooledByteFrame),
+    PooledBytes(crate::frame::plane_pool::PooledByteFrame),
     /// Zero-copy Linux dmabuf frame imported on the Vulkan GPU (`push_dmabuf`).
     #[cfg(target_os = "linux")]
     Dmabuf(crate::native_surface::linux::Dmabuf),

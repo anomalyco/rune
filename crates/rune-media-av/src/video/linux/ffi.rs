@@ -22,7 +22,7 @@ use super::caps::{
     parse_framerate, unpack_video_frame, unpack_video_frame_pooled,
 };
 use super::lifecycle::DmabufLifecycle;
-use super::pool::{PlaneBufferPool, PooledByteFrame};
+use crate::frame::plane_pool::{PlaneBufferPool, PooledByteFrame};
 use super::state::{DecodedFrame, format_gst_error, gst_ns_to_secs, is_gst_not_negotiated};
 use crate::native_surface::ByteFrame;
 use std::ffi::{CStr, c_char, c_int, c_void};

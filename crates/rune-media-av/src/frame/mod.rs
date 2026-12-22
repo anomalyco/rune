@@ -22,6 +22,12 @@
 //!    timeline cut boundaries.
 
 mod budget;
+#[cfg(any(
+    target_os = "linux",
+    all(target_os = "windows", feature = "windows-media"),
+    test
+))]
+pub(crate) mod plane_pool;
 mod ring;
 mod ring_state;
 mod warmup;
@@ -50,3 +56,6 @@ pub use warmup::NeighborWindow;
 pub use warmup::ScrubDirection;
 pub use warmup::TimelineClip;
 pub use warmup::WarmupPlan;
+
+#[cfg(test)]
+mod plane_pool_tests;

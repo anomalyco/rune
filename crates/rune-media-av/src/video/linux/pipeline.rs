@@ -13,7 +13,7 @@ use super::caps::build_appsink_caps;
 use super::ffi::{BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef};
 use super::gpu::prefers_playbin;
 use super::lifecycle::{DmabufLifecycle, MediaStreamSlot};
-use super::pool::PlaneBufferPool;
+use crate::frame::plane_pool::PlaneBufferPool;
 use super::state::{
     DecodedFrame, FirstFrameLatch, ResolvedSource, playbin_flags, sanitize_time,
     should_drop_queued_frame_on_pause,

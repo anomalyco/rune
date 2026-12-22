@@ -46,7 +46,6 @@ pub(crate) mod lifecycle;
 mod pause_tests;
 #[cfg(target_os = "linux")]
 mod pipeline;
-pub(crate) mod pool;
 #[cfg(test)]
 mod pool_tests;
 pub(crate) mod state;

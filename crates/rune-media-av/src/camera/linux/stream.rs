@@ -28,7 +28,7 @@ use crate::video::linux::ffi::{
     BusEvent, GstBusRef, GstCapsRef, GstElementRef, GstSampleRef, SampleUnpack,
 };
 use crate::video::linux::lifecycle::DmabufLifecycle;
-use crate::video::linux::pool::PlaneBufferPool;
+use crate::frame::plane_pool::PlaneBufferPool;
 use crate::video::linux::state::DecodedFrame;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};

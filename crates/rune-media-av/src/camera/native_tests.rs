@@ -13,10 +13,13 @@ use super::windows::{
     MF_MATRIX_BT601, MF_MATRIX_BT709, MF_NOMINAL_RANGE_FULL, MediaTypeCandidate, MfPixelFormat,
     OTHER_FORMAT_RANK, allows_shared_texture, classify_mf_hresult, mf_picture_color,
     mf_rotation_to_orient, pack_mf_ratio, rank_media_type_candidates, resolve_1d_scanline0_offset,
-    unpack_cpu_frame, unpack_mf_ratio,
+    unpack_cpu_frame, unpack_cpu_frame_pooled, unpack_mf_ratio,
 };
 use super::{CameraError, CaptureState};
-use crate::native_surface::{ColorGamut, ColorInfo, Format, Matrix, Orient, Transfer};
+use crate::frame::plane_pool::PlaneBufferPool;
+use crate::native_surface::{
+    ColorGamut, ColorInfo, Format, Matrix, NativeSurface, Orient, Transfer,
+};
 use crate::video::linux::state::is_gst_not_negotiated;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -518,4 +521,112 @@ fn linux_gst_error_classification_and_capture_state_ordering() {
     state.fail(CameraError::Busy("in use".into()));
     assert!(state.is_stopped());
     assert_eq!(state.last_error(), Some(CameraError::Busy("in use".into())));
+}
+
+#[test]
+fn unpack_cpu_frame_pooled_reuses_buffers_and_matches_unpooled() {
+    let pool = PlaneBufferPool::new();
+    let surface = NativeSurface::new();
+    let color = ColorInfo::default();
+
+    // NV12 (including odd height clamping and padded stride -> biplanar Y + UV reuse).
+    let nv12_a: Vec<u8> = (0u8..20).map(|b| 0xA0u8.wrapping_add(b)).collect();
+    let nv12_b: Vec<u8> = (0u8..20).map(|b| 0x10u8.wrapping_add(b)).collect();
+    let f0 = unpack_cpu_frame_pooled(MfPixelFormat::Nv12, &nv12_a, 0, 4, 3, 3, true, color, &pool)
+        .unwrap();
+    let y_ptr = f0.as_frame().planes[0].as_ptr().addr();
+    let uv_ptr = f0.as_frame().planes[1].as_ptr().addr();
+    let y_cap = f0.as_frame().planes[0].capacity();
+    let uv_cap = f0.as_frame().planes[1].capacity();
+    f0.push_oriented_to(&surface, 1, Orient::UP).unwrap();
+    surface.clear();
+    assert_eq!(pool.pooled_planes(), 2);
+
+    // Malformed frame fails before perturbing the pool.
+    assert!(
+        unpack_cpu_frame_pooled(MfPixelFormat::Nv12, &[0u8; 4], 0, 4, 4, 4, true, color, &pool)
+            .is_err()
+    );
+    assert_eq!(pool.pooled_planes(), 2);
+
+    let f1 = unpack_cpu_frame_pooled(MfPixelFormat::Nv12, &nv12_b, 0, 4, 3, 3, true, color, &pool)
+        .unwrap();
+    let ref_nv12 =
+        unpack_cpu_frame(MfPixelFormat::Nv12, &nv12_b, 0, 4, 3, 3, true, color).unwrap();
+    assert_eq!(f1.as_frame().planes[0].as_ptr().addr(), y_ptr);
+    assert_eq!(f1.as_frame().planes[1].as_ptr().addr(), uv_ptr);
+    assert_eq!(f1.as_frame().planes[0].capacity(), y_cap);
+    assert_eq!(f1.as_frame().planes[1].capacity(), uv_cap);
+    assert_eq!(f1.as_frame().planes, ref_nv12.planes);
+    drop(f1);
+
+    // YUY2 -> NV12 conversion reuses Y + UV planes and matches unpooled output (tight and flipped).
+    let yuy2_pool = PlaneBufferPool::new();
+    let yuy2_a = [10, 100, 20, 200, 30, 102, 40, 204];
+    let yuy2_b = [50, 120, 60, 180, 70, 124, 80, 184];
+    let y0 = unpack_cpu_frame_pooled(
+        MfPixelFormat::Yuy2,
+        &yuy2_a,
+        4,
+        -4,
+        2,
+        2,
+        false,
+        color,
+        &yuy2_pool,
+    )
+    .unwrap();
+    let (yy_ptr, yuv_ptr) = (
+        y0.as_frame().planes[0].as_ptr().addr(),
+        y0.as_frame().planes[1].as_ptr().addr(),
+    );
+    drop(y0);
+    let y1 = unpack_cpu_frame_pooled(
+        MfPixelFormat::Yuy2,
+        &yuy2_b,
+        4,
+        -4,
+        2,
+        2,
+        false,
+        color,
+        &yuy2_pool,
+    )
+    .unwrap();
+    let ref_yuy2 =
+        unpack_cpu_frame(MfPixelFormat::Yuy2, &yuy2_b, 4, -4, 2, 2, false, color).unwrap();
+    assert_eq!(y1.as_frame().planes[0].as_ptr().addr(), yy_ptr);
+    assert_eq!(y1.as_frame().planes[1].as_ptr().addr(), yuv_ptr);
+    assert_eq!(y1.as_frame().planes, ref_yuy2.planes);
+    drop(y1);
+
+    // ARGB32 and RGB32 reuse their single plane across both upright and rotated `push_oriented_to`.
+    for (pixel, orient) in [
+        (MfPixelFormat::Argb32, Orient::UP),
+        (MfPixelFormat::Argb32, Orient::ROTATE_90_CW),
+        (MfPixelFormat::Rgb32, Orient::ROTATE_180),
+    ] {
+        let rgb_pool = PlaneBufferPool::new();
+        let a = [0xEEu8; 16];
+        let b: Vec<u8> = (1u8..=16).collect();
+        let p0 = unpack_cpu_frame_pooled(pixel, &a, 0, 8, 2, 2, false, color, &rgb_pool).unwrap();
+        let ptr = p0.as_frame().planes[0].as_ptr().addr();
+        p0.push_oriented_to(&surface, 10, orient).unwrap();
+        assert_eq!(surface.latest().unwrap().orient, orient);
+        surface.clear();
+        assert_eq!(rgb_pool.pooled_planes(), 1);
+
+        let p1 = unpack_cpu_frame_pooled(pixel, &b, 0, 8, 2, 2, false, color, &rgb_pool).unwrap();
+        let ref_rgb = unpack_cpu_frame(pixel, &b, 0, 8, 2, 2, false, color).unwrap();
+        assert_eq!(p1.as_frame().planes[0].as_ptr().addr(), ptr);
+        assert_eq!(p1.as_frame().planes[0], ref_rgb.planes[0]);
+        assert!(p1.as_frame().planes[1].is_empty());
+        drop(p1);
+        rgb_pool.close();
+        assert_eq!(rgb_pool.pooled_planes(), 0);
+    }
+
+    // Switching to external GPU frames drains idle buffers immediately.
+    pool.on_external_frame();
+    assert_eq!(pool.pooled_planes(), 0);
 }
