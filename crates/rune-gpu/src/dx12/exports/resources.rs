@@ -715,7 +715,7 @@ impl PartialEq for BindGroupLayout { fn eq(&self, o: &Self) -> bool { self.id ==
 impl Eq for BindGroupLayout {}
 impl PartialEq for BindGroup { fn eq(&self, o: &Self) -> bool { opt_arc_eq(&self._live, &o._live) } }
 impl Eq for BindGroup {}
-impl PartialEq for PipelineLayout { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.raw == b.raw, (None, None) => true, _ => false } } }
+impl PartialEq for PipelineLayout { fn eq(&self, o: &Self) -> bool { match (&self.raw, &o.raw) { (Some(a), Some(b)) => a.id == b.id, (None, None) => true, _ => false } } }
 impl Eq for PipelineLayout {}
 impl PartialEq for ComputePipeline { fn eq(&self, o: &Self) -> bool { match (&self.0.raw, &o.0.raw) { (Some(a), Some(b)) => a.raw == b.raw, (None, None) => true, _ => false } } }
 impl Eq for ComputePipeline {}

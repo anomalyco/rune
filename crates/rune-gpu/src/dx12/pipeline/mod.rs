@@ -29,6 +29,7 @@ pub use pso::{
 
 use std::num::NonZeroU32;
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 use rune_core::FxHashMap;
@@ -61,6 +62,7 @@ pub struct BindGroupRootInfo {
 
 pub(crate) const ROOT_SIG_PRUNE_THRESHOLD: usize = 32;
 const ROOT_SIG_RETAIN_CAPACITY: usize = 16;
+static NEXT_LAYOUT_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Canonical cache key covering every input read by [`Dx12PipelineLayout::new`].
 ///
@@ -206,6 +208,7 @@ impl<V> RootSignatureCache<V> {
 /// shaders (`D3D_ROOT_SIGNATURE_VERSION_1_0` + `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`).
 #[derive(Clone)]
 pub struct Dx12PipelineLayout {
+    pub(crate) id: u64,
     pub raw: ID3D12RootSignature,
     pub immediates_root: Option<(u32, u32)>,
     pub bind_groups: [Option<BindGroupRootInfo>; MAX_BIND_GROUPS],
@@ -370,6 +373,7 @@ impl Dx12PipelineLayout {
         let cached = cache
             .get_or_try_insert(key, || Self::build_cached(device, lib, desc, validated_cost))?;
         Ok(Self {
+            id: NEXT_LAYOUT_ID.fetch_add(1, Ordering::Relaxed),
             raw: cached.raw.clone(),
             immediates_root: cached.immediates_root,
             bind_groups: cached.bind_groups,

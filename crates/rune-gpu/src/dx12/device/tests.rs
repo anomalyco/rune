@@ -626,12 +626,40 @@ fn warp_pipeline_layout_shares_root_signature_and_trims_dead_entries() {
             immediate_size: 0,
         })
         .expect("pl_b");
+    let pl_a2 = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: Some("a2"),
+            bind_group_layouts: &[Some(&bgl_none)],
+            immediate_size: 0,
+        })
+        .expect("pl_a2");
+    assert_eq!(pl_a.raw.as_raw().addr(), pl_a2.raw.as_raw().addr());
     assert_eq!(pl_a.raw.as_raw().addr(), pl_b.raw.as_raw().addr());
     assert_eq!(pl_a.root_signature_hash, pl_b.root_signature_hash);
     assert!(Arc::ptr_eq(pl_a.group_layouts[0].as_ref().expect("a layout"), &bgl_none.entries));
     assert!(Arc::ptr_eq(pl_b.group_layouts[0].as_ref().expect("b layout"), &bgl_64.entries));
-    assert_eq!(device.heaps.root_signatures.entry_count(), 1);
-    assert_eq!(other_device.heaps.root_signatures.entry_count(), 0);
+    assert_eq!(device.root_signatures.entry_count(), 1);
+    assert_eq!(other_device.root_signatures.entry_count(), 0);
+
+    // Exported `PipelineLayout` equality tracks per-handle identity (`id`), not the shared COM
+    // root signature pointer, while clones preserve identity and invalid `None` layouts stay equal.
+    let wrap = |pl: &crate::dx12::pipeline::Dx12PipelineLayout| {
+        crate::dx12::exports::PipelineLayout { raw: Some(pl.clone()), layouts: Arc::from([]) }
+    };
+    let exp_a = wrap(&pl_a);
+    let exp_a2 = wrap(&pl_a2);
+    let exp_b = wrap(&pl_b);
+    let exp_invalid_1 = crate::dx12::exports::PipelineLayout { raw: None, layouts: Arc::from([]) };
+    let exp_invalid_2 = crate::dx12::exports::PipelineLayout { raw: None, layouts: Arc::from([]) };
+    assert_ne!(pl_a.id, pl_a2.id);
+    assert_ne!(pl_a.id, pl_b.id);
+    assert_eq!(exp_a.clone(), exp_a);
+    assert_ne!(exp_a, exp_a2);
+    assert_ne!(exp_a, exp_b);
+    assert_ne!(exp_a2, exp_b);
+    assert_eq!(exp_invalid_1, exp_invalid_2);
+    assert_ne!(exp_a, exp_invalid_1);
+    drop((exp_a, exp_a2, exp_b, pl_a2));
 
     let pl_frag = device
         .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
@@ -641,7 +669,7 @@ fn warp_pipeline_layout_shares_root_signature_and_trims_dead_entries() {
         })
         .expect("pl_frag");
     assert_ne!(pl_a.raw.as_raw().addr(), pl_frag.raw.as_raw().addr());
-    assert_eq!(device.heaps.root_signatures.entry_count(), 2);
+    assert_eq!(device.root_signatures.entry_count(), 2);
 
     let pl_packed = device
         .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
@@ -657,7 +685,7 @@ fn warp_pipeline_layout_shares_root_signature_and_trims_dead_entries() {
             immediate_size: 0,
         })
         .expect("pl_gapped");
-    assert_eq!(device.heaps.root_signatures.entry_count(), 4);
+    assert_eq!(device.root_signatures.entry_count(), 4);
     assert!(pl_packed.bind_groups[1].is_some() && pl_packed.bind_groups[2].is_none());
     assert!(pl_gapped.bind_groups[1].is_none() && pl_gapped.bind_groups[2].is_some());
     assert_ne!(pl_packed.bindings.resource_map, pl_gapped.bindings.resource_map);
@@ -665,10 +693,10 @@ fn warp_pipeline_layout_shares_root_signature_and_trims_dead_entries() {
     let pl_a_keep = pl_a.clone();
     drop((pl_a, pl_b, pl_frag, pl_packed, pl_gapped));
     device.trim_unused();
-    assert_eq!(device.heaps.root_signatures.entry_count(), 1);
+    assert_eq!(device.root_signatures.entry_count(), 1);
     drop(pl_a_keep);
     device.trim_unused();
-    assert_eq!(device.heaps.root_signatures.entry_count(), 0);
+    assert_eq!(device.root_signatures.entry_count(), 0);
 }
 
 #[test]

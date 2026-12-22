@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use rune_win32::Win32::Foundation::{HWND, LUID};
 
 use crate::dx12::descriptor_heap::{DescriptorHeaps, device_limits};
+use crate::dx12::pipeline::RootSignatureCache;
 use crate::dx12::swapchain::Dx12Surface;
 use crate::dx12::sync::{Dx12Queue, Dx12SyncState};
 use crate::dx12::upload::{Dx12MemoryAllocator, UploadRing};
@@ -507,6 +508,7 @@ impl Dx12Adapter {
             allocator,
             sync: Arc::clone(&sync),
             cmd_sigs: Arc::new(OnceLock::new()),
+            root_signatures: Arc::new(RootSignatureCache::default()),
             error_hub: Arc::clone(&sync.error_hub),
             counters: Arc::new(Dx12Counters::default()),
         };

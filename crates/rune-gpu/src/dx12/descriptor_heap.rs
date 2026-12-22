@@ -19,7 +19,6 @@ use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::Dx12Error;
-use super::pipeline::RootSignatureCache;
 use crate::types;
 
 /// D3D12 Tier 1-3 baseline ceiling for shader-visible sampler heaps (`2048` unique samplers).
@@ -638,14 +637,6 @@ impl CpuPool {
     /// `handle` must belong to `self`, be freed once, and be unused by any active GPU command list.
     pub(crate) unsafe fn free(&self, handle: CpuHandle) { drop(self.free_slice(&[handle])); }
 
-    /// Frees `handle` and returns retired trailing heaps so callers drop them outside locks.
-    ///
-    /// # Safety
-    /// Same preconditions as [`Self::free`].
-    pub(crate) unsafe fn free_returning_retired(&self, handle: CpuHandle) -> RetiredHeaps {
-        self.free_slice(&[handle])
-    }
-
     /// Frees `handles` under one mutex lock (in reverse to preserve LIFO slot order), dropping
     /// retired trailing heaps strictly OUTSIDE the mutex. Returns without locking when empty.
     ///
@@ -690,7 +681,6 @@ pub struct DescriptorHeaps {
     pub dsv: CpuPool,
     pub cbv_cpu: CpuPool,
     pub sampler_index_cache: Arc<SamplerIndexCache>,
-    pub(crate) root_signatures: RootSignatureCache,
     pub stage: Mutex<StageVec>,
 }
 
@@ -704,7 +694,6 @@ impl DescriptorHeaps {
             dsv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 32),
             cbv_cpu: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 256),
             sampler_index_cache: SamplerIndexCache::new(),
-            root_signatures: RootSignatureCache::default(),
             stage: Mutex::new(StageVec::new()),
         })
     }

@@ -22,7 +22,7 @@ use crate::dx12::pipeline::{
     Dx12BindGroup, Dx12BindGroupDescriptor, Dx12BindGroupLayout, Dx12ComputePipeline,
     Dx12ComputePipelineDescriptor, Dx12ComputePipelineRef, Dx12PipelineCache, Dx12PipelineLayout,
     Dx12PipelineLayoutDescriptor, Dx12RenderPipeline, Dx12RenderPipelineDescriptor,
-    Dx12RenderPipelineRef, PipelineCacheIdentity,
+    Dx12RenderPipelineRef, PipelineCacheIdentity, RootSignatureCache,
 };
 use crate::dx12::shader::{Dx12ShaderModule, ShaderError};
 use crate::dx12::sync::Dx12SyncState;
@@ -53,6 +53,7 @@ pub struct Dx12Device {
     pub(crate) allocator: Arc<Dx12MemoryAllocator>,
     pub(crate) sync: Arc<Dx12SyncState>,
     pub(crate) cmd_sigs: Arc<OnceLock<CommandSignatures>>,
+    pub(crate) root_signatures: Arc<RootSignatureCache>,
     pub(crate) error_hub: Arc<ErrorHub>,
     pub(crate) counters: Arc<Dx12Counters>,
 }
@@ -99,7 +100,7 @@ impl Dx12Device {
 
     pub fn destroy(&self) {
         self.sync.trim_unused();
-        self.heaps.root_signatures.trim_unused();
+        self.root_signatures.trim_unused();
         self.error_hub.destroy();
     }
 
@@ -107,7 +108,7 @@ impl Dx12Device {
     /// and expired cached root-signature entries without touching in-flight GPU submissions.
     pub fn trim_unused(&self) {
         self.sync.trim_unused();
-        self.heaps.root_signatures.trim_unused();
+        self.root_signatures.trim_unused();
     }
 
     pub fn record_error(&self, err: types::Error) {
@@ -293,7 +294,7 @@ impl Dx12Device {
         &self,
         desc: &Dx12PipelineLayoutDescriptor<'_>,
     ) -> Result<Dx12PipelineLayout, Dx12Error> {
-        Dx12PipelineLayout::new(&self.raw, &self.lib, &self.heaps.root_signatures, desc)
+        Dx12PipelineLayout::new(&self.raw, &self.lib, &self.root_signatures, desc)
     }
 
     /// Stable adapter and driver identity encoded inside `RUNEDXC1` pipeline cache headers.
