@@ -11,11 +11,6 @@ use crate::runtime::{HashMap, Node};
 
 impl<'a> SemanticView<'a> {
     #[inline(always)]
-    #[doc(hidden)] pub fn nodes(self) -> &'a [Node] {
-        &self.core.tree.nodes
-    }
-
-    #[inline(always)]
     #[track_caller]
     #[doc(hidden)] pub fn node(self, i: usize) -> &'a Node {
         self.core.tree.node(i)
@@ -333,11 +328,6 @@ impl<'a> SemanticView<'a> {
     #[inline(always)]
     #[doc(hidden)] pub fn text_fill_gen(self) -> u64 {
         self.core.tree.text_fill_gen
-    }
-
-    #[inline(always)]
-    #[doc(hidden)] pub fn is_preorder(self) -> bool {
-        self.core.tree.present_count() == self.core.tree.live_len()
     }
 
     #[inline(always)]

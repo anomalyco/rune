@@ -204,7 +204,7 @@ impl FrameProfile {
                 submitted,
                 presented: crate::frame::live_log::Stamp::now(),
                 phases: crate::frame::profile::take(),
-                nodes: rt.semantic_view().nodes().len(),
+                nodes: rt.semantic_view().live_len(),
                 shaped: rt.stats.shaped,
                 instances: rt.instances.len(),
                 animating,

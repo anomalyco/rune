@@ -133,11 +133,9 @@ fn part_a_direct_unmount_prunes_all_sub_node_kinds_and_keeps_kept_boxes() {
         let tree = view.a11y().expect("active tree");
         let shared = tree.shared.read();
         let find_nid = |k: &str| {
-            view.nodes()
-                .iter()
-                .find(|n| n.key.as_deref() == Some(k))
+            view.iter_slot_nodes()
+                .find_map(|(_, n)| (n.key.as_deref() == Some(k)).then_some(n.id))
                 .unwrap_or_else(|| panic!("missing node {k}"))
-                .id
         };
         let plain_nid = find_nid("panel-plain");
         let heading_nid = find_nid("panel-heading");
@@ -310,12 +308,12 @@ fn part_b1_step1_flags_can_focus_and_scroll_enter_parity() {
 
     let assert_s1_parity = |rt: &Runtime<S>, label: &str| {
         let view = rt.core().semantic_view();
-        let nodes = view.nodes();
         let has_exiting = view.has_exiting();
-        let mut anc_disabled = vec![false; nodes.len()];
-        let mut anc_invisible = vec![false; nodes.len()];
-        let mut anc_exiting = vec![false; nodes.len()];
-        for (i, n) in nodes.iter().enumerate() {
+        let cap = view.slot_cap();
+        let mut anc_disabled = vec![false; cap];
+        let mut anc_invisible = vec![false; cap];
+        let mut anc_exiting = vec![false; cap];
+        for (i, n) in view.walk_nodes() {
             let p = n.parent();
             let a_dis = p.is_some_and(|p| anc_disabled[p]);
             let a_inv = p.is_some_and(|p| anc_invisible[p]);
@@ -525,12 +523,15 @@ fn part_b2_side_panel_toggle_skips_memo_and_retained_region_and_invalidates_on_r
     rt.frame(0.0);
     for _ in 0..120 {
         rt.frame(1.0 / 60.0);
-        if rt.core().semantic_view().is_preorder() && !rt.core().semantic_view().has_exiting() {
+        let sv = rt.core().semantic_view();
+        if sv.present_count() == sv.live_len() && !sv.has_exiting() {
             break;
         }
     }
-    assert!(
-        rt.core().semantic_view().is_preorder(),
+    let sv = rt.core().semantic_view();
+    assert_eq!(
+        sv.present_count(),
+        sv.live_len(),
         "exiting toast should have been compacted by prune_exited"
     );
     let _ = step_and_assert(

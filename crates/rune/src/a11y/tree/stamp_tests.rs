@@ -81,7 +81,7 @@ fn steady_frame_scans_only_cached_a11y_clip_ranges_not_full_tree() {
 
     let mut rt = Runtime::new((), view, (320.0, 240.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let total_nodes = rt.core().semantic_view().nodes().len();
+    let total_nodes = rt.core().semantic_view().live_len();
     assert!(total_nodes >= 125, "expected large tree, got {total_nodes}");
 
     rt.a11y_activate("SingleClip");
@@ -175,7 +175,7 @@ fn nested_and_sibling_a11y_clip_ranges_avoid_double_visit_and_match_full_scan() 
 
     let mut rt = Runtime::new((), view, (400.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let total_nodes = rt.core().semantic_view().nodes().len();
+    let total_nodes = rt.core().semantic_view().slot_cap();
     assert!(total_nodes >= 80);
 
     rt.a11y_activate("NestedAndSiblingClips");
@@ -305,7 +305,7 @@ fn mutations_inside_and_outside_a11y_clip_and_scrolls_match_full_scan() {
         Env::new(true, 1.0),
     );
     rt.frame(0.0);
-    let total_nodes = rt.core().semantic_view().nodes().len();
+    let total_nodes = rt.core().semantic_view().live_len();
     assert!(total_nodes >= 90);
 
     rt.a11y_activate("ClipMutations");
@@ -360,9 +360,8 @@ fn mutations_inside_and_outside_a11y_clip_and_scrolls_match_full_scan() {
     let outside_idx = rt
         .core()
         .semantic_view()
-        .nodes()
-        .iter()
-        .position(|n| n.key.is_none() && n.parent() == Some(0))
+        .iter_slot_nodes()
+        .find_map(|(i, n)| (n.key.is_none() && n.parent() == Some(0)).then_some(i))
         .expect("unkeyed live_offset sibling outside clip");
     assert!(!ranges[0].contains(&outside_idx));
     let outside_x_before = rt.core().semantic_view().drawn()[outside_idx][0];
@@ -641,9 +640,8 @@ fn part_b3_drawn_gen_and_stamp_parity_across_paint_live_scroll_prune_and_urgent_
     assert!(stamp_exiting.exiting_len > 0, "expected active exiting node");
     for _ in 0..120 {
         rt.frame(1.0 / 60.0);
-        if rt.core().semantic_view().exiting_len() == 0
-            && rt.core().semantic_view().is_preorder()
-        {
+        let sv = rt.core().semantic_view();
+        if sv.exiting_len() == 0 && sv.present_count() == sv.live_len() {
             break;
         }
     }

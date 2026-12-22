@@ -551,12 +551,12 @@ fn mix_eff_opacity_xor_invariance() {
     assert_ne!(sticky.raw_idx(0), 0);
 
     let clips = (NO_CLIP, NO_CLIP);
-    let (_, base_plain) = inh_keys_for(
-        &rt.tree.nodes, false, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
+    let (_, base_plain) = super::super::scan::inh_keys_for_in(
+        &rt.tree, false, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
         &InhCold::DEFAULT, true,
     );
-    let (_, base_sticky) = inh_keys_for(
-        &rt.tree.nodes, true, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
+    let (_, base_sticky) = super::super::scan::inh_keys_for_in(
+        &rt.tree, true, &sticky, &glides, ci, &Inh::default(), &InhMod::DEFAULT, clips,
         &InhCold::DEFAULT, true,
     );
     assert_ne!(base_plain, base_sticky);
@@ -565,8 +565,8 @@ fn mix_eff_opacity_xor_invariance() {
         for (op, hop) in [(0.5_f32, 1.0_f32), (0.5, 0.5), (0.14, 1.0), (0.8, 0.3)] {
             let p = Inh { opacity: op, ..Inh::default() };
             let m = InhMod { hit_opacity: hop, ..InhMod::DEFAULT };
-            let (_, base) = inh_keys_for(
-                &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p, &m, clips,
+            let (_, base) = super::super::scan::inh_keys_for_in(
+                &rt.tree, has_sticky, &sticky, &glides, ci, &p, &m, clips,
                 &InhCold::DEFAULT, true,
             );
             assert_eq!(base, base_one ^ mix_eff_opacity(op, hop));
@@ -578,12 +578,12 @@ fn mix_eff_opacity_xor_invariance() {
         let m_a = InhMod { hit_opacity: 1.0, ..InhMod::DEFAULT };
         let p_b = Inh { opacity: 0.8, ..Inh::default() };
         let m_b = InhMod { hit_opacity: 0.3, ..InhMod::DEFAULT };
-        let (_, ba) = inh_keys_for(
-            &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p_a, &m_a, clips,
+        let (_, ba) = super::super::scan::inh_keys_for_in(
+            &rt.tree, has_sticky, &sticky, &glides, ci, &p_a, &m_a, clips,
             &InhCold::DEFAULT, true,
         );
-        let (_, bb) = inh_keys_for(
-            &rt.tree.nodes, has_sticky, &sticky, &glides, ci, &p_b, &m_b, clips,
+        let (_, bb) = super::super::scan::inh_keys_for_in(
+            &rt.tree, has_sticky, &sticky, &glides, ci, &p_b, &m_b, clips,
             &InhCold::DEFAULT, true,
         );
         assert_eq!(ba ^ mix_eff_opacity(0.14, 1.0) ^ mix_eff_opacity(0.8, 0.3), bb);

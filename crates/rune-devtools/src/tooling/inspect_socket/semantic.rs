@@ -418,7 +418,7 @@ impl SemanticTracker {
     };
 
     let view = rt.semantic_view();
-    let nid = view.nodes()[node_idx].id;
+    let nid = view.node(node_idx).id;
     let (ak_action, data) = match action {
         SemanticAction::Click => (Ak::Click, None),
         SemanticAction::Focus => (Ak::Focus, None),
@@ -434,7 +434,7 @@ impl SemanticTracker {
                     "custom action requires a non-empty \"customId\"".into(),
                 ));
             };
-            let actions = view.nodes()[node_idx]
+            let actions = view.node(node_idx)
                 .handlers
                 .get()
                 .and_then(|h| h.custom_a11y_actions.as_deref())

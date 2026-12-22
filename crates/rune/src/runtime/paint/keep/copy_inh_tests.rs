@@ -347,7 +347,7 @@ fn fold_child_into_matches_fold_into_parent_bit_for_bit() {
 
     let mut ref_shift = base.clone();
     for (&ci, &rec) in cs.iter().zip(&recs) {
-        shift::fold_into_parent(nodes, &mut ref_shift, rec, ci, vp);
+        shift::fold_into_parent_in(&rt.core().tree, &mut ref_shift, rec, ci, vp);
     }
 
     let mut acc_shift = base;

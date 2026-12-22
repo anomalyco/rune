@@ -280,15 +280,6 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
     shift[p] = acc;
 }
 
-/// Slice-backed compatibility wrapper retained for external callers.
-#[doc(hidden)] pub fn fold_into_parent(nodes: &[Node], shift: &mut [ShiftRec], rec: PaintRec, r: usize, p: usize) {
-    debug_assert_ne!(r, p);
-    let parent_node = &nodes[p];
-    let mut acc = shift[p];
-    fold_child_into(parent_node, node_clips_hits(parent_node), &mut acc, rec, &mut shift[r]);
-    shift[p] = acc;
-}
-
 /// Sets `HAS_OWN_INH_HANDLE` on `idx` and its ancestors within `floor..idx` whenever
 /// `inh_scratch[idx]`'s `(cold, clip_id, mod_id)` differs from its parent's (or root defaults).
 #[inline(always)]
