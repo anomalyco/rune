@@ -126,7 +126,7 @@ impl MotionState {
             let a = before.content_str();
             if a != b && !(incoming && b.starts_with(a)) { return; }
             (src, a)
-        } else if std::ptr::eq(old, n) || old.is_moved_stub() {
+        } else if std::ptr::eq(old, n) {
             if let Some((src, style, align)) = departing_glides.get(&n.id) {
                 if *style != spec.style || *align != spec.align { return; }
                 (src, b)

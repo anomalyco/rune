@@ -392,7 +392,6 @@ pub(super) fn try_prepare_range_value_only(
             };
             if n.id != node_id
                 || !view.scene_contains(node_id)
-                || n.is_moved_stub()
                 || n.a11y.hidden
                 || n.hidden()
                 || n.vis.opacity <= 0.01

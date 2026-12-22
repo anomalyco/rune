@@ -588,14 +588,16 @@ fn partial_commit_same_size_updates_in_place_and_preserves_outside_slots() {
 
     let before_children_len = st.curr_children.len();
     let before_live = st.live_count();
-    let before_outside_node_idx = st.node_idx[kids[3].0 as usize];
+    let before_outside_state = st.slot_state[kids[3].0 as usize];
     let before_outside_meta = st.meta[kids[3].0 as usize];
     let before_outside_cache = format!("{:?}", st.caches[kids[3].0 as usize]);
 
     // Update only `kids[0]` and `host` (same child count `1`) via partial commit.
     st.begin_partial_commit([host, kids[0]]);
-    assert!(st.can_reuse(100, kids[0]) || st.node_idx[kids[0].0 as usize] == super::UNMOUNTED);
-    assert_eq!(st.node_idx[kids[3].0 as usize], before_outside_node_idx);
+    assert!(
+        st.can_reuse(100, kids[0]) || st.slot_state[kids[0].0 as usize] == super::STATE_UNMOUNTED
+    );
+    assert_eq!(st.slot_state[kids[3].0 as usize], before_outside_state);
     let km = st.begin_children();
     let (new_kid, kid_dirty) =
         st.sync_node(100, 1, fixed_style(55.0, 18.0), None, false, km, false);
@@ -612,7 +614,7 @@ fn partial_commit_same_size_updates_in_place_and_preserves_outside_slots() {
     assert_eq!(st.curr_children.len(), before_children_len);
     assert_eq!(st.dead_children(), 0);
     assert_eq!(st.live_count(), before_live);
-    assert_eq!(st.node_idx[kids[3].0 as usize], before_outside_node_idx);
+    assert_eq!(st.slot_state[kids[3].0 as usize], before_outside_state);
     assert_eq!(st.meta[kids[3].0 as usize], before_outside_meta);
     assert_eq!(format!("{:?}", st.caches[kids[3].0 as usize]), before_outside_cache);
     assert!(st.has_cached_layout(kids[3]));
@@ -740,11 +742,12 @@ fn partial_commit_abort_restores_bit_exact_state() {
     st.sync_node(1, 0, fixed_style(200.0, 80.0), None, false, rm, a2d || n1 != n2);
     st.abort_partial_commit();
 
-    assert_eq!(st.node_idx, snap.node_idx);
+    assert_eq!(st.slot_state, snap.slot_state);
+    assert_eq!(st.custom_node_idx, snap.custom_node_idx);
     assert_eq!(st.meta, snap.meta);
     assert_eq!(st.curr_children, snap.curr_children);
     assert_eq!(st.child_free, snap.child_free);
-    assert_eq!(st.curr_live_slots, snap.curr_live_slots);
+    assert_eq!(st.mounted_bits, snap.mounted_bits);
     assert_eq!(st.live_count(), snap.live_count());
     assert_eq!(st.free, snap.free);
     assert_eq!(st.committed_free_len, snap.committed_free_len);
@@ -865,9 +868,10 @@ fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
 
     st.trim_in_place(false);
     assert_eq!(st.meta.len(), 3);
-    assert!(st.curr_live_slots.iter().all(|&s| (s as usize) < st.meta.len()));
+    assert_eq!(st.mounted_bits.len(), 1);
+    assert_eq!(st.mounted_bits[0] >> st.meta.len(), 0);
 
-    // A subsequent full commit that also unmounts `b` sweeps `prev_live_slots` without OOB.
+    // A subsequent full commit that also unmounts `b` sweeps `prev_mounted_bits` without OOB.
     st.begin_commit();
     st.reuse_slot(a, 1);
     let rm = st.begin_children();
@@ -880,9 +884,13 @@ fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
     assert_eq!(st.mounted_node_index(3), None);
     assert_eq!(st.mounted_node_index(4), None);
 
-    // Repeated same-length slot replacement must eventually flag `needs_children_compact` via
-    // `curr_live_slots` growth even when `dead_children` stays unchanged.
+    // Repeated same-length slot replacement keeps `mounted_bits` O(slot_cap / 64) with zero
+    // stale-entry accumulation, so `needs_children_compact` stays false when `dead_children`
+    // stays unchanged.
+    st.trim_in_place(false);
     let dead_before = st.dead_children();
+    assert_eq!(dead_before, 0);
+    assert!(!st.needs_children_compact());
     let mut cur_key = 2u64;
     let mut cur_slot = a;
     for step in 0..80u64 {
@@ -899,7 +907,8 @@ fn partial_commit_tail_unmount_then_trim_in_place_and_full_flatten() {
         cur_slot = next_slot;
     }
     assert_eq!(st.dead_children(), dead_before);
-    assert!(st.needs_children_compact());
+    assert_eq!(st.mounted_bits.len(), st.meta.len().div_ceil(64));
+    assert!(!st.needs_children_compact());
     st.trim_in_place(false);
     assert!(!st.needs_children_compact());
     assert_eq!(st.mounted_node_index(cur_key), Some(1));
@@ -994,4 +1003,85 @@ fn trim_clears_truncated_and_empty_box_written_and_prev_boxes() {
     st.finish_flatten();
     st.trim_with_parked(true, None, |_, _| {}, |_| {});
     assert!(st.box_written_slots.is_empty() && st.prev_boxes.borrow().is_empty() && st.retired_boxes.borrow().is_empty() && st.boxes_clean_since_apply());
+}
+
+#[test]
+fn slot_state_and_mounted_bits_identity_and_lazy_custom_node_idx() {
+    let mut st = LayoutStore::with_capacity(0);
+    assert_eq!(st.mounted_bits.capacity(), 0);
+    assert_eq!(st.prev_mounted_bits.capacity(), 0);
+    assert_eq!(st.custom_node_idx.capacity(), 0);
+
+    // Mount 130 identity slots (> 2 u64 words) to cover the full u64::MAX word clear in begin_commit.
+    st.begin_commit();
+    let mut slots = Vec::with_capacity(130);
+    for i in 0..130u32 {
+        let m = st.begin_children();
+        let (s, _) = st.sync_node((i + 1) as u64, i, fixed_style(10.0, 10.0), None, false, m, false);
+        assert_eq!(s.0, i);
+        slots.push(s);
+    }
+    st.finish_flatten();
+    assert_eq!(st.custom_node_idx.capacity(), 0, "identity commits must not allocate custom_node_idx");
+    assert_eq!(st.mounted_bits.len(), 3);
+    assert_eq!(st.mounted_bits[0], u64::MAX);
+    assert_eq!(st.mounted_bits[1], u64::MAX);
+    assert_eq!(st.mounted_bits[2], (1u64 << 2) - 1);
+
+    // Drop slot 0, slot 64, and tail slot 129; park slot 63; keep the rest via reuse_slots_identity.
+    st.begin_commit();
+    let keep: Vec<SlotId> = slots
+        .iter()
+        .copied()
+        .filter(|s| !matches!(s.0, 0 | 63 | 64 | 129))
+        .collect();
+    st.reuse_slots_identity(keep.iter().copied());
+    st.stage_park_slots(&[SlotId(63)], |_| true, |_| false);
+    st.stage_unvisited_retire();
+    assert_eq!(st.staged_retire_slots(), &[SlotId(0), SlotId(64), SlotId(129)]);
+    st.commit_staged_retire();
+    st.commit_staged_park_slots(&[SlotId(63)]);
+    assert_eq!(st.custom_node_idx.capacity(), 0);
+    assert_eq!(st.live_count(), 126);
+    assert_eq!(st.parked_count(), 1);
+    assert_eq!(st.mounted_bits[0] & 1, 0);
+    assert_eq!(st.mounted_bits[0] & (1u64 << 63), 0);
+    assert_eq!(st.mounted_bits[1] & 1, 0);
+    assert_eq!(st.mounted_bits[2], 1);
+
+    // Partial abort restores lazy custom_node_idx back to empty when it was empty before the commit.
+    let snap = st.clone();
+    st.begin_partial_commit([SlotId(1)]);
+    st.set_node_idx(SlotId(1), 999);
+    assert_eq!(st.mounted_node_index(2), Some(999));
+    assert!(!st.custom_node_idx.is_empty());
+    st.abort_partial_commit();
+    assert!(st.custom_node_idx.is_empty());
+    assert_eq!(st.slot_state, snap.slot_state);
+    assert_eq!(st.mounted_bits, snap.mounted_bits);
+    assert_eq!(st.mounted_node_index(2), Some(1));
+    st.trim_in_place(false);
+    assert_eq!(st.custom_node_idx.capacity(), 0);
+
+    // Compaction with remap_mounted_node_idx = false materializes custom_node_idx when slots shift;
+    // compaction with remap_mounted_node_idx = true collapses back to zero-allocation identity.
+    st.compact_with_remap_table(None, false, |_| {}, |_, _| {});
+    assert!(!st.custom_node_idx.is_empty());
+    assert_eq!(st.mounted_node_index(2), Some(1));
+    assert_eq!(st.mounted_node_index(66), Some(65));
+    st.compact_with_remap_table(None, true, |_| {}, |_, _| {});
+    assert!(st.custom_node_idx.is_empty());
+    assert_eq!(st.mounted_node_index(2), st.slot_of_key(2).map(|s| s.0 as usize));
+    assert_eq!(st.mounted_node_index(66), st.slot_of_key(66).map(|s| s.0 as usize));
+
+    // Abort full commit with a newly born slot that was marked exiting before abort.
+    st.begin_commit();
+    let born = st.alloc_slot_for_key(9999);
+    st.mark_slot_exiting(born);
+    assert_eq!(st.exiting_count(), 1);
+    st.abort_full_commit();
+    assert_eq!(st.exiting_count(), 0);
+    assert_eq!(st.slot_of_key(9999), None);
+    assert_eq!(st.live_count(), 126);
+    assert_eq!(st.parked_count(), 1);
 }

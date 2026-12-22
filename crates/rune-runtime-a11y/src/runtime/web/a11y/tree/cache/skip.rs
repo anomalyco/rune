@@ -224,7 +224,6 @@ fn verify_small_collapsed(
         let (n, pr) = (core.tree.node(ns), &prev_nodes[oj]);
         if n.id != pr.id
             || n.epoch() != pr.epoch
-            || n.is_moved_stub()
             || cur_map.parent_dfs(n.parent()).map_or(0, |pd| jd.saturating_sub(pd) as u32) != pr.up
             || n.text_spec().is_some_and(|t| t.cold.live.is_some())
             || (rels_dirty && (pr.flags & F_HAS_RELATION) != 0)

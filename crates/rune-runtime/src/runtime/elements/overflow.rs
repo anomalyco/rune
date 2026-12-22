@@ -233,7 +233,6 @@ impl RuntimeCore {
                 .map_or(0, |p| flags[p]);
 
             let skip_self = (parent_flags & SKIP_SUBTREE) != 0
-                || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_elided_inline_child_tree(&self.tree, self.geom(), i);
@@ -375,7 +374,6 @@ impl RuntimeCore {
                 .filter(|&p| self.tree.is_present(p))
                 .is_some_and(|p| skipped[p]);
             if parent_skipped
-                || n.is_moved_stub()
                 || n.hidden()
                 || self.subtree_exiting(i)
                 || is_overlay_or_portal(n)

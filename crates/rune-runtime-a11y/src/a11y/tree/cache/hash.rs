@@ -417,7 +417,6 @@ fn sample_node_geom(view: SemanticView<'_>, i: usize, h: &mut FxHasher) {
     pack_bits(&[
         is_exiting,
         in_scene,
-        n.is_moved_stub(),
         has_sticky_own,
         modal_mask.is_none_or(|m| m.visible(i)),
         view.allowed(i),

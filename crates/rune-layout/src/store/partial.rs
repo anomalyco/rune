@@ -1,8 +1,8 @@
 //! Scoped partial-commit reconciliation and bit-exact abort rollback for [`LayoutStore`].
 //!
 //! Lets isolated subtree updates (such as `RetainedRegion` splices) mark only `|dirty|` slots
-//! `UNMOUNTED` without swapping/clearing `curr_children` or `curr_live_slots` or filling
-//! `node_idx` across the full `N`-slot tree. All mutations to pre-existing slots are recorded
+//! `STATE_UNMOUNTED` without swapping/clearing `curr_children` or `mounted_bits` or filling
+//! `slot_state` across the full `N`-slot tree. All mutations to pre-existing slots are recorded
 //! into an undo journal (zero heap allocation when unused) so [`LayoutStore::abort_partial_commit`]
 //! restores the store to its pre-commit state on fallback.
 
@@ -12,11 +12,14 @@ use crate::cache::{CompactCache, NO_OVERFLOW, OverflowSnapshot};
 use crate::style::LayoutStyle;
 use crate::types::DetailedLayoutInfo;
 
-use super::slot::{BoxLayout, SlotId, SlotMeta, reserve_quarter_octave};
+use super::slot::{BoxLayout, SlotId, SlotMeta};
 use super::tables::detailed_grid_info_bytes;
 use super::trim::shrink_vec;
 use super::uniform::UniformGridCache;
-use super::{CommitPhase, LayoutStore, UNMOUNTED, child_size_class, is_mounted};
+use super::{
+    CommitPhase, LayoutStore, STATE_MOUNTED, STATE_UNMOUNTED, UNMOUNTED, child_size_class,
+    is_mounted, is_valid_node_idx,
+};
 
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PartialSlotUndo {
@@ -25,6 +28,7 @@ pub(super) struct PartialSlotUndo {
     pub(super) meta: SlotMeta,
     pub(super) leaf_hash: u64,
     pub(super) born_commit: u32,
+    pub(super) state: u8,
 }
 
 #[derive(Debug, Clone)]
@@ -46,7 +50,8 @@ pub(super) struct FullCommitUndo {
     pub(super) saved_dead_children: usize,
     pub(super) saved_mutated_slots_len: usize,
     pub(super) saved_adopted_parked: bool,
-    pub(super) state_undo: Vec<(u32, u32)>,
+    pub(super) saved_has_custom_node_idx: bool,
+    pub(super) state_undo: Vec<(u32, u8)>,
     pub(super) slot_undo: Vec<PartialSlotUndo>,
     pub(super) parent_undo: Vec<(u32, u32)>,
     pub(super) style_undo: Vec<(u32, LayoutStyle)>,
@@ -66,12 +71,14 @@ impl FullCommitUndo {
         dead_children: usize,
         mutated_slots_len: usize,
         adopted_parked: bool,
+        has_custom_node_idx: bool,
     ) {
         self.saved_meta_len = meta_len;
         self.saved_curr_children_len = curr_children_len;
         self.saved_dead_children = dead_children;
         self.saved_mutated_slots_len = mutated_slots_len;
         self.saved_adopted_parked = adopted_parked;
+        self.saved_has_custom_node_idx = has_custom_node_idx;
         self.state_undo.clear();
         self.slot_undo.clear();
         self.parent_undo.clear();
@@ -98,6 +105,7 @@ impl FullCommitUndo {
         self.saved_dead_children = 0;
         self.saved_mutated_slots_len = 0;
         self.saved_adopted_parked = false;
+        self.saved_has_custom_node_idx = false;
         clr(&mut self.state_undo, 32);
         clr(&mut self.slot_undo, 64);
         clr(&mut self.parent_undo, 64);
@@ -124,11 +132,11 @@ impl FullCommitUndo {
 
     #[inline]
     pub(super) fn heap_bytes(&self) -> usize {
-        (self.state_undo.capacity()
-            + self.parent_undo.capacity()
-            + self.child_undo.capacity()
-            + self.deferred_child_frees.capacity())
-            * size_of::<(u32, u32)>()
+        self.state_undo.capacity() * size_of::<(u32, u8)>()
+            + (self.parent_undo.capacity()
+                + self.child_undo.capacity()
+                + self.deferred_child_frees.capacity())
+                * size_of::<(u32, u32)>()
             + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
             + self.style_undo.capacity() * size_of::<(u32, LayoutStyle)>()
             + self.grid_info_undo.capacity() * size_of::<(u64, DetailedLayoutInfo)>()
@@ -147,13 +155,13 @@ pub(super) struct PartialCommitLog {
     pub(super) saved_prev_live: usize,
     pub(super) saved_visited_existing: usize,
     pub(super) saved_curr_children_len: usize,
-    pub(super) saved_curr_live_slots_len: usize,
     pub(super) saved_mutated_slots_len: usize,
     pub(super) saved_dead_children: usize,
     pub(super) saved_parked_count: usize,
     pub(super) saved_staged_parked_count: usize,
     pub(super) saved_exiting_count: usize,
     pub(super) saved_adopted_parked: bool,
+    pub(super) saved_has_custom_node_idx: bool,
     pub(super) saved_meta_len: usize,
     pub(super) saved_dense_len: usize,
     pub(super) saved_committed_free_len: usize,
@@ -177,7 +185,6 @@ pub(super) struct PartialCommitLog {
     pub(super) deferred_overflow_releases: Vec<u32>,
     pub(super) deferred_child_frees: Vec<(u32, u32)>,
     pub(super) born_slots: Vec<u32>,
-    pub(super) deferred_live_slots: Vec<u32>,
     pub(super) reused_free_slots: Vec<u32>,
 }
 
@@ -189,13 +196,13 @@ impl PartialCommitLog {
         self.saved_prev_live = 0;
         self.saved_visited_existing = 0;
         self.saved_curr_children_len = 0;
-        self.saved_curr_live_slots_len = 0;
         self.saved_mutated_slots_len = 0;
         self.saved_dead_children = 0;
         self.saved_parked_count = 0;
         self.saved_staged_parked_count = 0;
         self.saved_exiting_count = 0;
         self.saved_adopted_parked = false;
+        self.saved_has_custom_node_idx = false;
         self.saved_meta_len = 0;
         self.saved_dense_len = 0;
         self.saved_committed_free_len = 0;
@@ -219,7 +226,6 @@ impl PartialCommitLog {
         self.deferred_overflow_releases.clear();
         self.deferred_child_frees.clear();
         self.born_slots.clear();
-        self.deferred_live_slots.clear();
         self.reused_free_slots.clear();
     }
 
@@ -236,7 +242,6 @@ impl PartialCommitLog {
         shrink_vec(&mut self.deferred_overflow_releases, idle_rest, 16);
         shrink_vec(&mut self.deferred_child_frees, idle_rest, 32);
         shrink_vec(&mut self.born_slots, idle_rest, 32);
-        shrink_vec(&mut self.deferred_live_slots, idle_rest, 32);
         shrink_vec(&mut self.reused_free_slots, idle_rest, 16);
     }
 
@@ -246,7 +251,6 @@ impl PartialCommitLog {
             + (self.scope.capacity()
                 + self.deferred_overflow_releases.capacity()
                 + self.born_slots.capacity()
-                + self.deferred_live_slots.capacity()
                 + self.reused_free_slots.capacity())
                 * size_of::<u32>()
             + self.slot_undo.capacity() * size_of::<PartialSlotUndo>()
@@ -286,10 +290,11 @@ impl LayoutStore {
         let idx = s as usize;
         self.partial.slot_undo.push(PartialSlotUndo {
             slot: s,
-            node_idx: self.node_idx[idx],
+            node_idx: self.resolved_node_idx(s),
             meta: self.meta[idx],
             leaf_hash: self.leaf_hashes[idx],
             born_commit: self.born_commit[idx],
+            state: self.slot_state[idx],
         });
     }
 
@@ -352,10 +357,11 @@ impl LayoutStore {
         let idx = s as usize;
         self.full_undo.slot_undo.push(PartialSlotUndo {
             slot: s,
-            node_idx: self.node_idx[idx],
+            node_idx: self.resolved_node_idx(s),
             meta: self.meta[idx],
             leaf_hash: self.leaf_hashes[idx],
             born_commit: self.born_commit[idx],
+            state: self.slot_state[idx],
         });
     }
 
@@ -366,13 +372,11 @@ impl LayoutStore {
         self.dead_children
     }
 
-    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) or
-    /// `curr_live_slots` has accumulated enough stale entries (`> live * 2 + 64`) that the caller
+    /// Whether `curr_children` has accumulated enough dead entries (`> len / 2`) that the caller
     /// should run a single full [`Self::begin_commit`] (or [`Self::trim_in_place`]) to compact it.
     #[inline]
     pub fn needs_children_compact(&self) -> bool {
         self.dead_children > self.curr_children.len() / 2
-            || self.curr_live_slots.len() > self.live_count().saturating_mul(2).saturating_add(64)
     }
 
     /// Updates `slot`'s `node_idx` without re-syncing its style or children, recording undo state
@@ -380,16 +384,17 @@ impl LayoutStore {
     #[inline]
     pub fn set_node_idx(&mut self, slot: SlotId, node_idx: u32) {
         let idx = slot.0 as usize;
-        debug_assert!(idx < self.node_idx.len());
-        debug_assert!(is_mounted(node_idx));
+        debug_assert!(idx < self.slot_state.len());
+        debug_assert!(is_valid_node_idx(node_idx));
         if self.phase == CommitPhase::PartialFlattening
-            && self.node_idx[idx] != node_idx
+            && (self.slot_state[idx] != STATE_MOUNTED || self.resolved_node_idx(slot.0) != node_idx)
             && idx < self.partial.saved_meta_len
             && self.born_commit[idx] != self.commit_gen
         {
             self.record_partial_slot_undo(slot.0);
         }
-        self.node_idx[idx] = node_idx;
+        self.set_slot_state(idx, STATE_MOUNTED);
+        self.set_mounted_node_idx(slot.0, node_idx);
     }
 
     /// Starts a scoped partial commit covering `dirty_slots` without swapping or clearing the
@@ -414,13 +419,13 @@ impl LayoutStore {
         self.partial.saved_prev_live = self.prev_live;
         self.partial.saved_visited_existing = self.visited_existing;
         self.partial.saved_curr_children_len = self.curr_children.len();
-        self.partial.saved_curr_live_slots_len = self.curr_live_slots.len();
         self.partial.saved_mutated_slots_len = self.mutated_slots.len();
         self.partial.saved_dead_children = self.dead_children;
         self.partial.saved_parked_count = self.parked_count;
         self.partial.saved_staged_parked_count = self.staged_parked_count;
         self.partial.saved_exiting_count = self.exiting_count;
         self.partial.saved_adopted_parked = self.adopted_parked;
+        self.partial.saved_has_custom_node_idx = !self.custom_node_idx.is_empty();
         self.partial.saved_meta_len = self.meta.len();
         self.partial.saved_dense_len = self.dense_by_key.len();
         self.partial.saved_committed_free_len = self.committed_free_len;
@@ -437,18 +442,20 @@ impl LayoutStore {
         for slot in dirty_slots {
             let s = slot.0;
             let idx = s as usize;
-            if idx >= self.meta.len() || !is_mounted(self.node_idx[idx]) {
+            if idx >= self.meta.len() || !is_mounted(self.slot_state[idx]) {
                 continue;
             }
+            let prev_node_idx = self.resolved_node_idx(s);
             self.partial.slot_undo.push(PartialSlotUndo {
                 slot: s,
-                node_idx: self.node_idx[idx],
+                node_idx: prev_node_idx,
                 meta: self.meta[idx],
                 leaf_hash: self.leaf_hashes[idx],
                 born_commit: self.born_commit[idx],
+                state: self.slot_state[idx],
             });
             self.partial.scope.push(s);
-            self.node_idx[idx] = UNMOUNTED;
+            self.set_slot_state(idx, STATE_UNMOUNTED);
         }
     }
 
@@ -478,7 +485,7 @@ impl LayoutStore {
         for i in 0..self.partial.scope.len() {
             let s = self.partial.scope[i];
             let idx = s as usize;
-            if self.node_idx[idx] != UNMOUNTED {
+            if self.slot_state[idx] != STATE_UNMOUNTED {
                 continue;
             }
             let key = self.slot_keys[idx];
@@ -495,23 +502,12 @@ impl LayoutStore {
             self.free.push(s);
         }
         self.sort_uncommitted_free_desc();
-        if !self.partial.deferred_live_slots.is_empty() {
-            reserve_quarter_octave(
-                &mut self.curr_live_slots,
-                self.partial.deferred_live_slots.len(),
-            );
-            for s in self.partial.deferred_live_slots.drain(..) {
-                if self.node_idx.get(s as usize).copied().is_some_and(is_mounted) {
-                    self.curr_live_slots.push(s);
-                }
-            }
-        }
         self.partial.clear();
         self.child_scratch.clear();
     }
 
     /// Rolls back a partial commit started by [`Self::begin_partial_commit`], reclaiming any
-    /// newly allocated slots and restoring `node_idx`, `meta`, `curr_children`, `curr_live_slots`,
+    /// newly allocated slots and restoring `slot_state`, `custom_node_idx`, `mounted_bits`, `meta`, `curr_children`,
     /// `live_count`, `free`, `parents`, `styles`, `boxes`, and `caches` (including overflow
     /// entries) to their pre-commit state.
     pub fn abort_partial_commit(&mut self) {
@@ -528,11 +524,16 @@ impl LayoutStore {
             }
             self.slot_keys[idx] = 0;
             self.clear_slot(s);
-            self.node_idx[idx] = UNMOUNTED;
+            self.set_slot_state(idx, STATE_UNMOUNTED);
         }
         self.partial.born_slots = born;
 
         let saved_meta_len = self.partial.saved_meta_len;
+        if !self.partial.saved_has_custom_node_idx {
+            self.custom_node_idx.clear();
+        } else if self.custom_node_idx.len() > saved_meta_len {
+            self.custom_node_idx.truncate(saved_meta_len);
+        }
         if self.meta.len() > saved_meta_len {
             self.meta.truncate(saved_meta_len);
             self.styles.truncate(saved_meta_len);
@@ -541,7 +542,8 @@ impl LayoutStore {
             self.leaf_hashes.truncate(saved_meta_len);
             self.cache_overflow.truncate(saved_meta_len);
             self.born_commit.truncate(saved_meta_len);
-            self.node_idx.truncate(saved_meta_len);
+            self.slot_state.truncate(saved_meta_len);
+            self.truncate_mounted_bits(saved_meta_len);
             self.slot_keys.truncate(saved_meta_len);
             self.parents.truncate(saved_meta_len);
         }
@@ -577,9 +579,19 @@ impl LayoutStore {
         for (key, ug) in self.partial.uniform_grid_undo.drain(..).rev() {
             self.uniform_grids.insert(key, ug);
         }
+        let has_custom = !self.custom_node_idx.is_empty();
         for u in self.partial.slot_undo.drain(..).rev() {
             let idx = u.slot as usize;
-            self.node_idx[idx] = u.node_idx;
+            self.slot_state[idx] = u.state;
+            let mask = 1u64 << (idx & 63);
+            if u.state == STATE_MOUNTED {
+                self.mounted_bits[idx >> 6] |= mask;
+            } else {
+                self.mounted_bits[idx >> 6] &= !mask;
+            }
+            if has_custom {
+                self.custom_node_idx[idx] = u.node_idx;
+            }
             self.meta[idx] = u.meta;
             self.leaf_hashes[idx] = u.leaf_hash;
             self.born_commit[idx] = u.born_commit;
@@ -603,8 +615,6 @@ impl LayoutStore {
             );
             self.dense_by_key.truncate(self.partial.saved_dense_len);
         }
-        self.curr_live_slots
-            .truncate(self.partial.saved_curr_live_slots_len);
         self.mutated_slots
             .truncate(self.partial.saved_mutated_slots_len);
         self.dead_children = self.partial.saved_dead_children;

@@ -673,7 +673,7 @@ fn collect_modal_masked_paths<'a>(
                 break status[cur];
             }
             let n = core.tree.node(cur);
-            if n.is_moved_stub() || !core.scene.contains(n.id) || core.node_prunes_a11y_subtree(cur, n) {
+            if !core.scene.contains(n.id) || core.node_prunes_a11y_subtree(cur, n) {
                 status[cur] = 2;
                 break 2;
             }

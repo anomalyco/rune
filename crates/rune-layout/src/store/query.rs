@@ -10,8 +10,9 @@ use super::slot::{
     ANCESTORS_STALE_BIT, BoxLayout, HIDDEN_CLEARED_BIT, MUTATED_BIT, SlotChildIter, SlotId,
 };
 use super::{
-    CommitPhase, LayoutStore, PARKED, PARKED_EXITING, PARKED_STAGED, PARKED_STAGED_EXITING,
-    ParkedSlotLayout, UNMOUNTED, UniformDirtyEvent, invalidate_uniform_grid_ancestor, is_mounted,
+    CommitPhase, LayoutStore, ParkedSlotLayout, STATE_PARKED, STATE_PARKED_EXITING,
+    STATE_PARKED_STAGED, STATE_PARKED_STAGED_EXITING, UNMOUNTED, UniformDirtyEvent,
+    invalidate_uniform_grid_ancestor, is_mounted,
 };
 
 impl LayoutStore {
@@ -43,15 +44,18 @@ impl LayoutStore {
     #[inline]
     pub fn is_slot_parked(&self, key: u64, slot: SlotId) -> bool {
         self.slot_owns_key(key, slot)
-            && matches!(self.node_idx.get(slot.0 as usize).copied(), Some(PARKED | PARKED_EXITING))
+            && matches!(
+                self.slot_state.get(slot.0 as usize).copied(),
+                Some(STATE_PARKED | STATE_PARKED_EXITING)
+            )
     }
 
     #[inline]
     pub fn is_slot_staged_parked(&self, key: u64, slot: SlotId) -> bool {
         self.slot_owns_key(key, slot)
             && matches!(
-                self.node_idx.get(slot.0 as usize).copied(),
-                Some(PARKED_STAGED | PARKED_STAGED_EXITING)
+                self.slot_state.get(slot.0 as usize).copied(),
+                Some(STATE_PARKED_STAGED | STATE_PARKED_STAGED_EXITING)
             )
     }
 
@@ -89,7 +93,7 @@ impl LayoutStore {
     pub fn mounted_style(&self, key: u64, id: SlotId) -> Option<&LayoutStyle> {
         let idx = id.0 as usize;
         if self.slot_owns_key(key, id)
-            && self.node_idx.get(idx).copied().is_some_and(is_mounted)
+            && self.slot_state.get(idx).copied().is_some_and(is_mounted)
         {
             debug_assert_eq!(self.key_get(key), Some(id.0));
             self.styles.get(idx)
@@ -286,8 +290,8 @@ impl LayoutStore {
     #[inline]
     pub fn mounted_node_index(&self, key: u64) -> Option<usize> {
         let s = self.key_get(key)?;
-        let idx = *self.node_idx.get(s as usize)?;
-        is_mounted(idx).then_some(idx as usize)
+        let state = *self.slot_state.get(s as usize)?;
+        is_mounted(state).then(|| self.resolved_node_idx(s) as usize)
     }
 
     #[inline]

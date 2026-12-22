@@ -134,8 +134,7 @@ fn precheck_nested(
     }
     let outer_idx = m.committed_node(outer.path)?;
     let outer_node = m.tree.get_node(outer_idx)?;
-    if outer_node.is_moved_stub()
-        || !outer_node.virtual_list()
+    if !outer_node.virtual_list()
         || outer_node.path != outer.path
         || m.layout.mounted_node_index(outer_node.id.0) != Some(outer_idx)
     {
@@ -146,8 +145,7 @@ fn precheck_nested(
         return None;
     }
     let inner_node = m.tree.get_node(inner_idx)?;
-    if inner_node.is_moved_stub()
-        || !inner_node.virtual_list()
+    if !inner_node.virtual_list()
         || inner_node.path != inner_path
         || m.layout.mounted_node_index(inner_node.id.0) != Some(inner_idx)
     {
@@ -193,8 +191,7 @@ fn precheck_nested(
     }
     let scroll_idx = m.committed_node(&v.scroll_path)?;
     let scroll_node = m.tree.get_node(scroll_idx)?;
-    if scroll_node.is_moved_stub()
-        || scroll_node.path != v.scroll_path
+    if scroll_node.path != v.scroll_path
         || m.layout.mounted_node_index(scroll_node.id.0) != Some(scroll_idx)
     {
         return None;
@@ -274,8 +271,7 @@ fn ancestor_chain_valid(
         }
         let p = m.tree.node(child).parent()?;
         let pn = m.tree.get_node(p)?;
-        if pn.is_moved_stub()
-            || pn.virtual_items()
+        if pn.virtual_items()
             || m.layout.mounted_node_index(pn.id.0) != Some(p)
         {
             return None;

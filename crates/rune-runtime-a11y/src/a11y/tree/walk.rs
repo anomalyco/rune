@@ -223,8 +223,7 @@ fn control_words(
         w.flags.set(WalkFlags::SECURE);
     }
     if !w.flags.has(WalkFlags::GONE)
-        && (n.is_moved_stub()
-            || n.a11y.hidden
+        && (n.a11y.hidden
             || n.hidden()
             || n.vis.opacity <= 0.01
             || (ctx.has_exiting && view.is_exiting(n.id))

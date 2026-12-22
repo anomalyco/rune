@@ -342,11 +342,6 @@ impl Node {
         tables.node_hover_motion(self)
     }
 
-    #[inline(always)]
-    #[doc(hidden)] pub const fn is_moved_stub(&self) -> bool {
-        false
-    }
-
     #[inline]
     #[doc(hidden)] pub fn epoch(&self) -> u32 {
         self.epoch
@@ -537,7 +532,6 @@ mod tests {
         let t = Node::tombstone();
         assert_eq!(t.id, NodeId(0));
         assert!(!t.in_secure());
-        assert!(!t.is_moved_stub());
         assert!(t.parent().is_none());
         assert_eq!(t.taffy, rune_layout::SlotId(u32::MAX));
         assert!(t.cold.is_empty());

@@ -157,8 +157,8 @@ impl Finder {
 /// Resolves `old` against `old_nodes`, falling back to `nodes[i]` when `old` was moved out of
 /// `old_nodes` by a `same_path` memo reuse (leaving its paint and text fields unchanged on `nodes[i]`).
 #[inline]
-#[doc(hidden)] pub fn prev_node<'a>(old_nodes: &'a [Node], nodes: &'a [Node], old: Option<usize>, i: usize) -> Option<&'a Node> {
-    old.map(|o| if old_nodes[o].is_moved_stub() { &nodes[i] } else { &old_nodes[o] })
+#[doc(hidden)] pub fn prev_node<'a>(old_nodes: &'a [Node], _nodes: &'a [Node], old: Option<usize>, _i: usize) -> Option<&'a Node> {
+    old.map(|o| &old_nodes[o])
 }
 
 /// The colour a node's text or icon draws in.

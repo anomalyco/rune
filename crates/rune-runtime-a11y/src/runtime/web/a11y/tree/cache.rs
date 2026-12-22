@@ -346,7 +346,7 @@ impl WebA11yTreeCacheCoreExt for RuntimeCore {
             let parent_is_vl = has_virtuals && parent_dfs.is_some_and(|p| contiguous && (walk_flags[p] & F_VIRTUAL_LIST) != 0);
             let parent_is_growth = parent.is_some_and(|p| contiguous && self.tree.node(p).growth.is_some());
 
-            let matched_o = if !can_use_prev || !contiguous || n.is_moved_stub() {
+            let matched_o = if !can_use_prev || !contiguous {
                 None
             } else if same_topology {
                 Some(i)

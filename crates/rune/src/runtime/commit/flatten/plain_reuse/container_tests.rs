@@ -354,7 +354,6 @@ fn shared_handlers_reuse_coalesce_and_reject_capturing_closures() {
 
     // 2. Roll back via discard_measured and confirm handlers remain intact.
     rt.core_mut().discard_measured(measured);
-    assert!(rt.core().tree.iter_nodes().all(|n| !n.is_moved_stub()));
     assert!(
         rt.core().tree.node(b0_idx)
             .handlers
@@ -575,7 +574,6 @@ fn small_container_with_nested_and_memo_child_coalesces_and_rolls_back() {
     }
     assert!(measured.delta.updated.contains(&tick_idx) || measured.delta.inserted.contains(&tick_idx));
     rt.core_mut().discard_measured(measured);
-    assert!(rt.core().tree.iter_nodes().all(|n| !n.is_moved_stub()));
 
     // 2. Commit steady rebuild and verify handlers + memo reuse count.
     reset_plain_slot_reuse_hits();
@@ -994,7 +992,6 @@ fn deferred_offscreen_text_patch_child_memo_gate_and_discard_rollback() {
             assert!(!ms.deferred_offscreen() && ms.text_layout().is_some());
         }
         rt.core_mut().discard_measured(measured);
-        assert!(rt.core().tree.iter_nodes().all(|n| !n.is_moved_stub()));
         let (rl, rs) = (find_node_by_key(&rt, "leaf-80"), find_node_by_key(&rt, "sib-80"));
         assert_eq!((rl.text_spec().unwrap().content_str(), rl.text_epoch(), rl.epoch()), ("old", old_te, old_ne));
         assert!(rl.deferred_offscreen() && rl.text_layout().is_none() && rs.deferred_offscreen() && rs.text_layout().is_none());

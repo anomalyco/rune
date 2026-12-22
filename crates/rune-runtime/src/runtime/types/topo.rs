@@ -51,21 +51,15 @@ pub(super) const fn decode(raw: u32) -> Option<NodeSlot> {
 }
 
 #[inline(always)]
-fn slot_visible(nodes: &[Node], slot: NodeSlot, present_only: bool) -> bool {
-    !present_only || !nodes[slot].geom_flags.is_exiting()
-}
-
-#[inline(always)]
 fn first_visible_child(
     nodes: &[Node],
     topo: &[SlotTopo],
     cur: NodeSlot,
-    present_only: bool,
 ) -> Option<NodeSlot> {
     let mut raw = topo[cur].first_child;
     while raw != TOPO_NONE {
         let s = raw as NodeSlot;
-        if slot_visible(nodes, s, present_only) {
+        if !nodes[s].geom_flags.is_exiting() {
             return Some(s);
         }
         raw = topo[s].next_sibling;
@@ -74,12 +68,41 @@ fn first_visible_child(
 }
 
 #[inline(always)]
-fn next_skip_within(
+fn next_skip_all_ascend(
     nodes: &[Node],
     topo: &[SlotTopo],
     root: NodeSlot,
     mut cur: NodeSlot,
-    present_only: bool,
+) -> Option<NodeSlot> {
+    #[cfg(debug_assertions)]
+    let limit = nodes.len().min(topo.len());
+    #[cfg(debug_assertions)]
+    let mut steps = 0usize;
+    loop {
+        #[cfg(debug_assertions)]
+        {
+            if cur >= limit || steps >= limit {
+                return None;
+            }
+            steps += 1;
+        }
+        cur = nodes[cur].parent()?;
+        if cur == root {
+            return None;
+        }
+        let sib = topo[cur].next_sibling;
+        if sib != TOPO_NONE {
+            return Some(sib as NodeSlot);
+        }
+    }
+}
+
+#[inline(always)]
+fn next_skip_present_within(
+    nodes: &[Node],
+    topo: &[SlotTopo],
+    root: NodeSlot,
+    mut cur: NodeSlot,
 ) -> Option<NodeSlot> {
     #[cfg(debug_assertions)]
     let limit = nodes.len().min(topo.len());
@@ -88,7 +111,9 @@ fn next_skip_within(
     while cur != root {
         #[cfg(debug_assertions)]
         {
-            if cur >= limit || steps >= limit { break; }
+            if cur >= limit || steps >= limit {
+                break;
+            }
             steps += 1;
         }
         let mut raw = topo[cur].next_sibling;
@@ -98,10 +123,12 @@ fn next_skip_within(
             let s = raw as NodeSlot;
             #[cfg(debug_assertions)]
             {
-                if s >= limit || sib_steps >= limit { break; }
+                if s >= limit || sib_steps >= limit {
+                    break;
+                }
                 sib_steps += 1;
             }
-            if slot_visible(nodes, s, present_only) {
+            if !nodes[s].geom_flags.is_exiting() {
                 return Some(s);
             }
             raw = topo[s].next_sibling;
@@ -109,6 +136,54 @@ fn next_skip_within(
         cur = nodes[cur].parent()?;
     }
     None
+}
+
+#[inline(always)]
+fn next_skip_within(
+    nodes: &[Node],
+    topo: &[SlotTopo],
+    root: NodeSlot,
+    cur: NodeSlot,
+    present_only: bool,
+) -> Option<NodeSlot> {
+    if !present_only {
+        if cur == root {
+            return None;
+        }
+        let sib = topo[cur].next_sibling;
+        if sib != TOPO_NONE {
+            return Some(sib as NodeSlot);
+        }
+        return next_skip_all_ascend(nodes, topo, root, cur);
+    }
+    next_skip_present_within(nodes, topo, root, cur)
+}
+
+#[inline(always)]
+fn next_preorder_within(
+    nodes: &[Node],
+    topo: &[SlotTopo],
+    root: NodeSlot,
+    cur: NodeSlot,
+    present_only: bool,
+) -> Option<NodeSlot> {
+    if !present_only {
+        let link = topo[cur];
+        if link.first_child != TOPO_NONE {
+            return Some(link.first_child as NodeSlot);
+        }
+        if cur == root {
+            return None;
+        }
+        if link.next_sibling != TOPO_NONE {
+            return Some(link.next_sibling as NodeSlot);
+        }
+        return next_skip_all_ascend(nodes, topo, root, cur);
+    }
+    match first_visible_child(nodes, topo, cur) {
+        Some(c) => Some(c),
+        None => next_skip_present_within(nodes, topo, root, cur),
+    }
 }
 
 /// Descends to the rightmost deepest visible child starting at `cur`.
@@ -231,7 +306,7 @@ pub struct ChildrenIter<'a> {
 
 impl Iterator for ChildrenIter<'_> {
     type Item = NodeSlot;
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<NodeSlot> {
         let cur = self.next?;
         self.next = decode(self.topo[cur].next_sibling);
@@ -251,7 +326,7 @@ pub struct ChildrenRevIter<'a> {
 
 impl Iterator for ChildrenRevIter<'_> {
     type Item = NodeSlot;
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<NodeSlot> {
         let cur = self.next?;
         self.next = decode(self.topo[cur].prev_sibling);
@@ -287,8 +362,7 @@ impl Iterator for PreorderIter<'_> {
     #[inline(always)]
     fn next(&mut self) -> Option<NodeSlot> {
         let cur = self.next?;
-        self.next = first_visible_child(self.nodes, self.topo, cur, self.present_only)
-            .or_else(|| next_skip_within(self.nodes, self.topo, self.root, cur, self.present_only));
+        self.next = next_preorder_within(self.nodes, self.topo, self.root, cur, self.present_only);
         Some(cur)
     }
 }
@@ -309,7 +383,7 @@ pub struct PreorderCursor<'a> {
 
 impl PreorderCursor<'_> {
     /// Skips all unvisited descendants of `slot` (the last yielded slot or one of its ancestors).
-    #[inline]
+    #[inline(always)]
     pub fn skip_subtree(&mut self, slot: NodeSlot) {
         if self.next.is_none() || slot >= self.nodes.len() {
             self.next = None;
@@ -332,7 +406,7 @@ impl PreorderCursor<'_> {
     }
 
     /// Skips any unvisited descendants of the last yielded slot and returns the next slot.
-    #[inline]
+    #[inline(always)]
     pub fn next_skipping_children(&mut self) -> Option<NodeSlot> {
         if let Some(last) = self.last {
             self.skip_subtree(last);
@@ -354,12 +428,11 @@ impl fmt::Debug for PreorderCursor<'_> {
 
 impl Iterator for PreorderCursor<'_> {
     type Item = NodeSlot;
-    #[inline]
+    #[inline(always)]
     fn next(&mut self) -> Option<NodeSlot> {
         let cur = self.next?;
         self.last = Some(cur);
-        self.next = first_visible_child(self.nodes, self.topo, cur, self.present_only)
-            .or_else(|| next_skip_within(self.nodes, self.topo, self.root, cur, self.present_only));
+        self.next = next_preorder_within(self.nodes, self.topo, self.root, cur, self.present_only);
         Some(cur)
     }
 }

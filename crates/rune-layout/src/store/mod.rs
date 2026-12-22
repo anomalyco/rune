@@ -77,18 +77,28 @@ pub struct StorageStats {
     pub total_retained_bytes: usize,
 }
 
+/// Sentinel `u32` slot index for `parents`, `dense_by_key`, `curr_children` padding, and remap tables.
 pub(crate) const UNMOUNTED: u32 = u32::MAX;
-pub(crate) const PARKED: u32 = u32::MAX - 1;
-pub(crate) const PARKED_STAGED: u32 = u32::MAX - 2;
-pub(crate) const EXITING: u32 = u32::MAX - 3;
-pub(crate) const PARKED_EXITING: u32 = u32::MAX - 4;
-pub(crate) const PARKED_STAGED_EXITING: u32 = u32::MAX - 5;
+pub(super) const NODE_IDX_LIMIT: u32 = u32::MAX - 5;
+
+pub(crate) const STATE_MOUNTED: u8 = 0;
+pub(crate) const STATE_UNMOUNTED: u8 = 1;
+pub(crate) const STATE_PARKED: u8 = 2;
+pub(crate) const STATE_PARKED_STAGED: u8 = 3;
+pub(crate) const STATE_EXITING: u8 = 4;
+pub(crate) const STATE_PARKED_EXITING: u8 = 5;
+pub(crate) const STATE_PARKED_STAGED_EXITING: u8 = 6;
 
 pub(super) const CHILD_FREE_CLASSES: usize = 5;
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
-pub(super) const fn is_mounted(n: u32) -> bool {
-    n < PARKED_STAGED_EXITING
+pub(super) const fn is_mounted(state: u8) -> bool {
+    state == STATE_MOUNTED
+}
+
+#[cfg_attr(not(feature = "size-lean"), inline(always))]
+pub(super) const fn is_valid_node_idx(n: u32) -> bool {
+    n < NODE_IDX_LIMIT
 }
 
 #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -130,7 +140,10 @@ pub struct LayoutStore {
     pub(crate) leaf_hashes: Vec<u64>,
     pub(crate) cache_overflow: Vec<u32>,
     pub(crate) born_commit: Vec<u32>,
-    pub(crate) node_idx: Vec<u32>,
+    pub(crate) slot_state: Vec<u8>,
+    /// Lazily allocated (0 B when empty) mapping for callers passing `node_idx != slot.0`.
+    /// When empty, every mounted slot resolves to its own identity `SlotId.0`.
+    pub(crate) custom_node_idx: Vec<u32>,
     pub(crate) slot_keys: Vec<u64>,
     pub(super) parents: Vec<u32>,
 
@@ -160,8 +173,10 @@ pub struct LayoutStore {
     pub(super) oof_only_slots: Vec<u32>,
     pub(super) dirty_child_positions: Vec<u32>,
     pub(super) mutated_slots: Vec<u32>,
-    pub(super) curr_live_slots: Vec<u32>,
-    pub(super) prev_live_slots: Vec<u32>,
+    /// Bitset mirroring `slot_state[i] == STATE_MOUNTED` (`meta.len().div_ceil(64)` words).
+    pub(super) mounted_bits: Vec<u64>,
+    /// Snapshot of `mounted_bits` captured at `begin_commit` for `O(slot_cap / 64)` diffing.
+    pub(super) prev_mounted_bits: Vec<u64>,
     pub(super) staged_retire: Vec<SlotId>,
     pub(super) full_undo: FullCommitUndo,
     pub(crate) box_written_slots: Vec<u64>,
@@ -206,7 +221,8 @@ impl LayoutStore {
             leaf_hashes: Vec::with_capacity(capacity),
             cache_overflow: Vec::with_capacity(capacity),
             born_commit: Vec::with_capacity(capacity),
-            node_idx: Vec::with_capacity(capacity),
+            slot_state: Vec::with_capacity(capacity),
+            custom_node_idx: Vec::new(),
             slot_keys: Vec::with_capacity(capacity),
             parents: Vec::with_capacity(capacity),
             zero_key_slot: None,
@@ -230,8 +246,8 @@ impl LayoutStore {
             oof_only_slots: Vec::new(),
             dirty_child_positions: Vec::new(),
             mutated_slots: Vec::new(),
-            curr_live_slots: Vec::with_capacity(capacity),
-            prev_live_slots: Vec::with_capacity(capacity),
+            mounted_bits: Vec::with_capacity(capacity.div_ceil(64)),
+            prev_mounted_bits: Vec::with_capacity(capacity.div_ceil(64)),
             staged_retire: Vec::new(),
             full_undo: FullCommitUndo::default(),
             box_written_slots: Vec::new(),
@@ -267,7 +283,8 @@ impl LayoutStore {
         self.leaf_hashes.clear();
         self.cache_overflow.clear();
         self.born_commit.clear();
-        self.node_idx.clear();
+        self.slot_state.clear();
+        self.custom_node_idx.clear();
         self.slot_keys.clear();
         self.parents.clear();
         self.zero_key_slot = None;
@@ -293,8 +310,8 @@ impl LayoutStore {
         self.oof_only_slots.clear();
         self.dirty_child_positions.clear();
         self.mutated_slots.clear();
-        self.curr_live_slots.clear();
-        self.prev_live_slots.clear();
+        self.mounted_bits.clear();
+        self.prev_mounted_bits.clear();
         self.staged_retire.clear();
         self.full_undo.clear();
         self.box_written_slots.clear();
@@ -328,15 +345,71 @@ impl LayoutStore {
         self.leaf_hashes.reserve(capacity);
         self.cache_overflow.reserve(capacity);
         self.born_commit.reserve(capacity);
-        self.node_idx.reserve(capacity);
+        self.slot_state.reserve(capacity);
         self.slot_keys.reserve(capacity);
         self.parents.reserve(capacity);
         self.curr_children.reserve(capacity);
         if capacity > 0 && self.child_scratch.capacity() < 64 {
             self.child_scratch.reserve(64usize.saturating_sub(self.child_scratch.len()));
         }
-        self.curr_live_slots.reserve(capacity);
-        self.prev_live_slots.reserve(capacity);
+        let target_words = self.meta.len().saturating_add(capacity).div_ceil(64);
+        self.mounted_bits.reserve(target_words.saturating_sub(self.mounted_bits.len()));
+        self.prev_mounted_bits
+            .reserve(target_words.saturating_sub(self.prev_mounted_bits.len()));
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(crate) fn resolved_node_idx(&self, s: u32) -> u32 {
+        if self.custom_node_idx.is_empty() { s } else { self.custom_node_idx[s as usize] }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn set_mounted_node_idx(&mut self, s: u32, node_idx: u32) {
+        if !self.custom_node_idx.is_empty() || node_idx != s {
+            self.write_custom_node_idx(s, node_idx);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn write_custom_node_idx(&mut self, s: u32, node_idx: u32) {
+        let len = self.meta.len();
+        if self.custom_node_idx.is_empty() {
+            reserve_quarter_octave(&mut self.custom_node_idx, len);
+            self.custom_node_idx.extend(
+                (0..len as u32).map(|i| if is_mounted(self.slot_state[i as usize]) { i } else { UNMOUNTED }),
+            );
+        }
+        self.custom_node_idx[s as usize] = node_idx;
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn set_slot_state(&mut self, idx: usize, state: u8) {
+        self.slot_state[idx] = state;
+        let mask = 1u64 << (idx & 63);
+        let word = &mut self.mounted_bits[idx >> 6];
+        if state == STATE_MOUNTED {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+            if !self.custom_node_idx.is_empty() {
+                self.custom_node_idx[idx] = UNMOUNTED;
+            }
+        }
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    pub(super) fn truncate_mounted_bits(&mut self, n: usize) {
+        let keep_words = n.div_ceil(64);
+        if self.mounted_bits.len() > keep_words {
+            self.mounted_bits.truncate(keep_words);
+        }
+        if let Some(last) = self.mounted_bits.get_mut(n >> 6) {
+            let rem = n & 63;
+            if rem != 0 {
+                *last &= (1u64 << rem) - 1;
+            }
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -348,7 +421,9 @@ impl LayoutStore {
         debug_assert_eq!(self.leaf_hashes.len(), n);
         debug_assert_eq!(self.cache_overflow.len(), n);
         debug_assert_eq!(self.born_commit.len(), n);
-        debug_assert_eq!(self.node_idx.len(), n);
+        debug_assert_eq!(self.slot_state.len(), n);
+        debug_assert!(self.custom_node_idx.is_empty() || self.custom_node_idx.len() == n);
+        debug_assert_eq!(self.mounted_bits.len(), n.div_ceil(64));
         debug_assert_eq!(self.slot_keys.len(), n);
         debug_assert_eq!(self.parents.len(), n);
     }
@@ -507,6 +582,9 @@ impl LayoutStore {
         self.boxes[idx] = BoxLayout::ZERO;
         self.leaf_hashes[idx] = 0;
         self.born_commit[idx] = 0;
+        if !self.custom_node_idx.is_empty() {
+            self.custom_node_idx[idx] = UNMOUNTED;
+        }
         self.parents[idx] = UNMOUNTED;
     }
 
