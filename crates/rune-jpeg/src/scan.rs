@@ -114,6 +114,15 @@ pub(crate) fn decode_block_sequential(
     Ok(false)
 }
 
+#[derive(Clone, Copy)]
+enum SingleScanMode<'a> {
+    Seq(&'a HuffmanTable, &'a HuffmanTable),
+    DcFirst(&'a HuffmanTable),
+    DcRefine,
+    AcFirst(&'a HuffmanTable),
+    AcRefine(&'a HuffmanTable),
+}
+
 /// Decodes a full sequential (interleaved or non-interleaved) or progressive (`SOF2`) scan into
 /// MCU-padded per-component `i16` coefficient buffers (`padded_bx * padded_by * 64` each).
 pub(crate) fn decode_scan_into_coeffs(
@@ -133,8 +142,25 @@ pub(crate) fn decode_scan_into_coeffs(
     if scan.num_components == 1 {
         let sc = scan.components[0];
         let (bx_count, by_count) = frame.comp_blocks(sc.comp_idx);
-        let (padded_bx, _) = frame.padded_blocks(sc.comp_idx);
         let total_blocks = bx_count * by_count;
+        if total_blocks == 0 {
+            return Ok(());
+        }
+        let mode = if !is_progressive {
+            SingleScanMode::Seq(
+                lookup_table(dc_huff, sc.dc_table, false)?,
+                lookup_table(ac_huff, sc.ac_table, true)?,
+            )
+        } else if scan.ss == 0 && scan.ah == 0 {
+            SingleScanMode::DcFirst(lookup_table(dc_huff, sc.dc_table, false)?)
+        } else if scan.ss == 0 {
+            SingleScanMode::DcRefine
+        } else if scan.ah == 0 {
+            SingleScanMode::AcFirst(lookup_table(ac_huff, sc.ac_table, true)?)
+        } else {
+            SingleScanMode::AcRefine(lookup_table(ac_huff, sc.ac_table, true)?)
+        };
+        let (padded_bx, _) = frame.padded_blocks(sc.comp_idx);
         let buf = &mut coeffs[sc.comp_idx];
 
         let mut seen = 0usize;
@@ -145,21 +171,20 @@ pub(crate) fn decode_scan_into_coeffs(
                     .try_into()
                     .map_err(|_| JpegError::InvalidScanData)?;
 
-                if !is_progressive {
-                    let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-                    let ac = lookup_table(ac_huff, sc.ac_table, true)?;
-                    decode_block_sequential(br, dc, ac, &mut dc_preds[sc.comp_idx], block)?;
-                } else if scan.ss == 0 && scan.ah == 0 {
-                    let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-                    decode_dc_first(br, dc, &mut dc_preds[sc.comp_idx], scan.al, block)?;
-                } else if scan.ss == 0 {
-                    decode_dc_refine(br, scan.al, block)?;
-                } else if scan.ah == 0 {
-                    let ac = lookup_table(ac_huff, sc.ac_table, true)?;
-                    decode_ac_first(br, ac, scan.ss, scan.se, scan.al, &mut eob_run, block)?;
-                } else {
-                    let ac = lookup_table(ac_huff, sc.ac_table, true)?;
-                    decode_ac_refine(br, ac, scan.ss, scan.se, scan.al, &mut eob_run, block)?;
+                match mode {
+                    SingleScanMode::Seq(dc, ac) => {
+                        decode_block_sequential(br, dc, ac, &mut dc_preds[sc.comp_idx], block)?;
+                    }
+                    SingleScanMode::DcFirst(dc) => {
+                        decode_dc_first(br, dc, &mut dc_preds[sc.comp_idx], scan.al, block)?;
+                    }
+                    SingleScanMode::DcRefine => decode_dc_refine(br, scan.al, block)?,
+                    SingleScanMode::AcFirst(ac) => {
+                        decode_ac_first(br, ac, scan.ss, scan.se, scan.al, &mut eob_run, block)?;
+                    }
+                    SingleScanMode::AcRefine(ac) => {
+                        decode_ac_refine(br, ac, scan.ss, scan.se, scan.al, &mut eob_run, block)?;
+                    }
                 }
 
                 seen += 1;
@@ -171,11 +196,30 @@ pub(crate) fn decode_scan_into_coeffs(
 
     // Interleaved scan (`ns >= 2`): sequential, DC-first, or DC-refine.
     let total_mcus = frame.mcus_x * frame.mcus_y;
+    if total_mcus == 0 {
+        return Ok(());
+    }
+    let mut tables: [Option<(&HuffmanTable, Option<&HuffmanTable>)>; MAX_COMPONENTS] =
+        [None; MAX_COMPONENTS];
+    for (slot, sc) in
+        tables[..scan.num_components].iter_mut().zip(&scan.components[..scan.num_components])
+    {
+        if !is_progressive {
+            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
+            let ac = lookup_table(ac_huff, sc.ac_table, true)?;
+            *slot = Some((dc, Some(ac)));
+        } else if scan.ah == 0 {
+            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
+            *slot = Some((dc, None));
+        }
+    }
+
     let mut seen = 0usize;
     for my in 0..frame.mcus_y {
         for mx in 0..frame.mcus_x {
             for si in 0..scan.num_components {
                 let sc = scan.components[si];
+                let tbl = tables[si];
                 let comp = frame.components[sc.comp_idx];
                 let h = usize::from(comp.h_samp);
                 let v = usize::from(comp.v_samp);
@@ -191,21 +235,20 @@ pub(crate) fn decode_scan_into_coeffs(
                             .try_into()
                             .map_err(|_| JpegError::InvalidScanData)?;
 
-                        if !is_progressive {
-                            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-                            let ac = lookup_table(ac_huff, sc.ac_table, true)?;
-                            decode_block_sequential(
-                                br,
-                                dc,
-                                ac,
-                                &mut dc_preds[sc.comp_idx],
-                                block,
-                            )?;
-                        } else if scan.ah == 0 {
-                            let dc = lookup_table(dc_huff, sc.dc_table, false)?;
-                            decode_dc_first(br, dc, &mut dc_preds[sc.comp_idx], scan.al, block)?;
-                        } else {
-                            decode_dc_refine(br, scan.al, block)?;
+                        match tbl {
+                            Some((dc, Some(ac))) => {
+                                decode_block_sequential(
+                                    br,
+                                    dc,
+                                    ac,
+                                    &mut dc_preds[sc.comp_idx],
+                                    block,
+                                )?;
+                            }
+                            Some((dc, None)) => {
+                                decode_dc_first(br, dc, &mut dc_preds[sc.comp_idx], scan.al, block)?;
+                            }
+                            None => decode_dc_refine(br, scan.al, block)?,
                         }
                     }
                 }

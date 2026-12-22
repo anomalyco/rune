@@ -54,17 +54,22 @@ const fn clamp_u8(v: i32) -> u8 {
     }
 }
 
+#[inline]
+const fn ycbcr_chroma_deltas(cb: u8, cr: u8) -> (i32, i32, i32) {
+    let (cb, cr) = ((cb as i32) - 128, (cr as i32) - 128);
+    (
+        (91_881 * cr + 32_768) >> 16,
+        (-22_554 * cb - 46_802 * cr + 32_768) >> 16,
+        (116_130 * cb + 32_768) >> 16,
+    )
+}
+
 /// Converts one ITU-R BT.601 / JFIF `YCbCr` pixel to `(R, G, B)` using libjpeg's 16-bit
 /// fixed-point constants.
 #[inline]
 pub(crate) const fn ycbcr_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-    let y = y as i32;
-    let cb = (cb as i32) - 128;
-    let cr = (cr as i32) - 128;
-    let r = y + ((91_881 * cr + 32_768) >> 16);
-    let g = y + ((-22_554 * cb - 46_802 * cr + 32_768) >> 16);
-    let b = y + ((116_130 * cb + 32_768) >> 16);
-    [clamp_u8(r), clamp_u8(g), clamp_u8(b)]
+    let (y, (dr, dg, db)) = (y as i32, ycbcr_chroma_deltas(cb, cr));
+    [clamp_u8(y + dr), clamp_u8(y + dg), clamp_u8(y + db)]
 }
 
 /// Tile width in pixels for stack-buffered sequential row appends (`64 * 4 = 256` bytes).
@@ -295,6 +300,172 @@ pub(crate) fn convert_row(
     }
 }
 
+/// Tile width in pixels for stack-buffered fused `YCbCr` row appends (`256 * 4 = 1024` bytes;
+/// even so every full tile aligns to whole `2×` chroma pairs).
+pub(crate) const FUSED_TILE_PIXELS: usize = 256;
+
+/// Subsampling mode for fused `2×`-horizontal `YCbCr -> RGBA8/RGB8` upsampling and conversion.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FusedYCbCr {
+    H2Nearest,
+    H2V1Triangle,
+    H2V2Triangle,
+}
+
+/// Source luma and subsampled chroma rows for one fused `2×`-horizontal `YCbCr` scanline.
+#[derive(Clone, Copy)]
+pub(crate) struct YCbCrH2Row<'a> {
+    pub(crate) y: &'a [u8],
+    pub(crate) cb_cur: &'a [u8],
+    pub(crate) cb_near: &'a [u8],
+    pub(crate) cr_cur: &'a [u8],
+    pub(crate) cr_near: &'a [u8],
+    pub(crate) comp_w: usize,
+}
+
+#[inline]
+fn store_delta<const ALPHA: bool>(dst: &mut [u8], o: usize, y: u8, (dr, dg, db): (i32, i32, i32)) {
+    let y = y as i32;
+    dst[o] = clamp_u8(y + dr);
+    dst[o + 1] = clamp_u8(y + dg);
+    dst[o + 2] = clamp_u8(y + db);
+    if ALPHA {
+        dst[o + 3] = 255;
+    }
+}
+
+#[inline]
+fn store_ycbcr<const ALPHA: bool>(dst: &mut [u8], o: usize, y: u8, cb: u8, cr: u8) {
+    store_delta::<ALPHA>(dst, o, y, ycbcr_chroma_deltas(cb, cr));
+}
+
+fn convert_h2_nearest<const ALPHA: bool>(r: YCbCrH2Row<'_>, xs: usize, cw: usize, dst: &mut [u8]) {
+    let (bpp, cs, pairs) = (if ALPHA { 4 } else { 3 }, xs / 2, cw / 2);
+    let ce = cs + pairs;
+    for (((d2, y2), &cb), &cr) in dst[..pairs * 2 * bpp]
+        .chunks_exact_mut(bpp * 2)
+        .zip(r.y[xs..xs + pairs * 2].chunks_exact(2))
+        .zip(&r.cb_cur[cs..ce])
+        .zip(&r.cr_cur[cs..ce])
+    {
+        let d = ycbcr_chroma_deltas(cb, cr);
+        store_delta::<ALPHA>(d2, 0, y2[0], d);
+        store_delta::<ALPHA>(d2, bpp, y2[1], d);
+    }
+    if cw & 1 == 1 {
+        let d = ycbcr_chroma_deltas(r.cb_cur[ce], r.cr_cur[ce]);
+        store_delta::<ALPHA>(dst, pairs * 2 * bpp, r.y[xs + cw - 1], d);
+    }
+}
+
+fn convert_h2_tri<const ALPHA: bool, const VERT: bool>(
+    r: YCbCrH2Row<'_>,
+    xs: usize,
+    cw: usize,
+    dst: &mut [u8],
+) {
+    let bpp = if ALPHA { 4 } else { 3 };
+    let (shift, b0, b1) = if VERT { (4u32, 8u32, 7u32) } else { (2u32, 1u32, 2u32) };
+    let (cb_n, cr_n) = if VERT { (r.cb_near, r.cr_near) } else { (r.cb_cur, r.cr_cur) };
+    let tap = |c: &[u8], n: &[u8], i: usize| -> u32 {
+        if VERT { u32::from(c[i]) * 3 + u32::from(n[i]) } else { u32::from(c[i]) }
+    };
+    if r.comp_w == 1 {
+        let cb = ((tap(r.cb_cur, cb_n, 0) * 4 + b0) >> shift) as u8;
+        let cr = ((tap(r.cr_cur, cr_n, 0) * 4 + b0) >> shift) as u8;
+        let d = ycbcr_chroma_deltas(cb, cr);
+        for (px, &y) in dst[..cw * bpp].chunks_exact_mut(bpp).zip(&r.y[xs..xs + cw]) {
+            store_delta::<ALPHA>(px, 0, y, d);
+        }
+        return;
+    }
+    let (last, cs, pairs) = (r.comp_w - 1, xs / 2, cw / 2);
+    let ce = cs + pairs;
+    let emit = |out: &mut [u8], y0: u8, y1: u8, cb: (u32, u32, u32), cr: (u32, u32, u32)| {
+        let (cb0, cr0) = (((cb.1 * 3 + cb.0 + b0) >> shift) as u8, ((cr.1 * 3 + cr.0 + b0) >> shift) as u8);
+        let (cb1, cr1) = (((cb.1 * 3 + cb.2 + b1) >> shift) as u8, ((cr.1 * 3 + cr.2 + b1) >> shift) as u8);
+        store_ycbcr::<ALPHA>(out, 0, y0, cb0, cr0);
+        store_ycbcr::<ALPHA>(out, bpp, y1, cb1, cr1);
+    };
+    if cs == 0 && pairs > 0 {
+        let (cb0, cr0) = (tap(r.cb_cur, cb_n, 0), tap(r.cr_cur, cr_n, 0));
+        emit(dst, r.y[0], r.y[1], (cb0, cb0, tap(r.cb_cur, cb_n, 1)), (cr0, cr0, tap(r.cr_cur, cr_n, 1)));
+    }
+    let (is, ie) = (cs.max(1), ce.min(last));
+    if is < ie {
+        let (mut cbp, mut cbm) = (tap(r.cb_cur, cb_n, is - 1), tap(r.cb_cur, cb_n, is));
+        let (mut crp, mut crm) = (tap(r.cr_cur, cr_n, is - 1), tap(r.cr_cur, cr_n, is));
+        let cb_it = r.cb_cur[is + 1..ie + 1].iter().zip(&cb_n[is + 1..ie + 1]);
+        let cr_it = r.cr_cur[is + 1..ie + 1].iter().zip(&cr_n[is + 1..ie + 1]);
+        for (((d2, y2), (&cbc, &cbx)), (&crc, &crx)) in dst[(is - cs) * 2 * bpp..(ie - cs) * 2 * bpp]
+            .chunks_exact_mut(bpp * 2)
+            .zip(r.y[is * 2..ie * 2].chunks_exact(2))
+            .zip(cb_it)
+            .zip(cr_it)
+        {
+            let cbv = if VERT { u32::from(cbc) * 3 + u32::from(cbx) } else { u32::from(cbc) };
+            let crv = if VERT { u32::from(crc) * 3 + u32::from(crx) } else { u32::from(crc) };
+            emit(d2, y2[0], y2[1], (cbp, cbm, cbv), (crp, crm, crv));
+            (cbp, cbm, crp, crm) = (cbm, cbv, crm, crv);
+        }
+    }
+    if ce == r.comp_w && pairs > 0 {
+        let (cbp, cbl) = (tap(r.cb_cur, cb_n, last - 1), tap(r.cb_cur, cb_n, last));
+        let (crp, crl) = (tap(r.cr_cur, cr_n, last - 1), tap(r.cr_cur, cr_n, last));
+        emit(&mut dst[(last - cs) * 2 * bpp..], r.y[last * 2], r.y[last * 2 + 1], (cbp, cbl, cbl), (crp, crl, crl));
+    }
+    if cw & 1 == 1 {
+        let l = ce.saturating_sub(1);
+        let cb = ((tap(r.cb_cur, cb_n, ce) * 3 + tap(r.cb_cur, cb_n, l) + b0) >> shift) as u8;
+        let cr = ((tap(r.cr_cur, cr_n, ce) * 3 + tap(r.cr_cur, cr_n, l) + b0) >> shift) as u8;
+        store_ycbcr::<ALPHA>(dst, pairs * 2 * bpp, r.y[xs + cw - 1], cb, cr);
+    }
+}
+
+#[inline]
+fn convert_h2_chunk(mode: FusedYCbCr, rgba: bool, r: YCbCrH2Row<'_>, xs: usize, cw: usize, dst: &mut [u8]) {
+    match (mode, rgba) {
+        (FusedYCbCr::H2Nearest, true) => convert_h2_nearest::<true>(r, xs, cw, dst),
+        (FusedYCbCr::H2Nearest, false) => convert_h2_nearest::<false>(r, xs, cw, dst),
+        (FusedYCbCr::H2V1Triangle, true) => convert_h2_tri::<true, false>(r, xs, cw, dst),
+        (FusedYCbCr::H2V1Triangle, false) => convert_h2_tri::<false, false>(r, xs, cw, dst),
+        (FusedYCbCr::H2V2Triangle, true) => convert_h2_tri::<true, true>(r, xs, cw, dst),
+        (FusedYCbCr::H2V2Triangle, false) => convert_h2_tri::<false, true>(r, xs, cw, dst),
+    }
+}
+
+/// Fuses `4:2:0`/`4:2:2` chroma upsampling and `YCbCr -> RGBA8/RGB8` conversion directly into `dst`.
+pub(crate) fn convert_ycbcr_h2_row(mode: FusedYCbCr, rgba: bool, row: YCbCrH2Row<'_>, w: usize, dst: &mut [u8]) {
+    if w == 0 {
+        return;
+    }
+    debug_assert!(row.comp_w >= w.div_ceil(2));
+    convert_h2_chunk(mode, rgba, row, 0, w, dst);
+}
+
+/// Fuses `4:2:0`/`4:2:2` chroma upsampling and `YCbCr -> RGBA8/RGB8` conversion into `out` via a
+/// [`FUSED_TILE_PIXELS`]-pixel stack tile, bypassing intermediate upsampled chroma rows.
+pub(crate) fn append_ycbcr_h2_row(
+    mode: FusedYCbCr,
+    rgba: bool,
+    row: YCbCrH2Row<'_>,
+    w: usize,
+    tile: &mut [u8; FUSED_TILE_PIXELS * 4],
+    out: &mut Vec<u8>,
+) {
+    if w == 0 {
+        return;
+    }
+    debug_assert!(row.comp_w >= w.div_ceil(2));
+    let (bpp, mut x) = (if rgba { 4 } else { 3 }, 0usize);
+    while x < w {
+        let n = (w - x).min(FUSED_TILE_PIXELS);
+        convert_h2_chunk(mode, rgba, row, x, n, &mut tile[..n * bpp]);
+        out.extend_from_slice(&tile[..n * bpp]);
+        x += n;
+    }
+}
+
 /// Upsamples one component row with integer sampling ratios `(ratio_x, ratio_y)` into `out[..w]`.
 ///
 /// `cur` holds row `cy = (y / ratio_y).min(comp_h - 1)` and `near` holds the single vertically
@@ -435,6 +606,26 @@ fn upsample_h2v2_fancy(cur: &[u8], near: &[u8], comp_w: usize, w: usize, out: &m
     }
 }
 
+/// Q32 ceiling reciprocals `ceil(2^32 / d)` for `d in 1..=64` (index `0` unused); exact for
+/// `((acc + d / 2) * RECIP_U32[d]) >> 32 == (acc + d / 2) / d` across `acc <= 255 * d`.
+static RECIP_U32: [u64; 65] = {
+    let mut t = [0u64; 65];
+    let mut d = 1usize;
+    while d <= 64 {
+        t[d] = (1u64 << 32).div_ceil(d as u64);
+        d += 1;
+    }
+    t
+};
+
+#[inline]
+fn step_frac(i0: &mut usize, frac: &mut usize, den: usize) {
+    while *frac >= den {
+        *frac -= den;
+        *i0 += 1;
+    }
+}
+
 /// Half-pixel-centered bilinear upsampling for arbitrary integer ratios `(rx, ry)` (`1..=4`).
 fn upsample_integer_general_fancy(
     cur: &[u8],
@@ -459,22 +650,27 @@ fn upsample_integer_general_fancy(
         u32::from(cur[ix]) * w_cur + u32::from(near[ix]) * w_near
     };
 
-    let last_x = comp_w - 1;
-    let den_x = (2 * rx) as i64;
-    let denom = u64::from(den_y) * (den_x as u64);
-    let half = denom / 2;
-    for x in 0..w {
-        let num = (2 * x as i64 + 1) - (rx as i64);
-        let (x0, x1, fx) = if num <= 0 {
-            (0usize, 0usize, 0u64)
-        } else {
-            let i0 = (num / den_x) as usize;
-            let frac = (num % den_x) as u64;
-            (i0.min(last_x), (i0 + 1).min(last_x), frac)
-        };
-        let wx0 = (den_x as u64) - fx;
-        let acc = u64::from(v_sample(x0)) * wx0 + u64::from(v_sample(x1)) * fx;
-        out[x] = ((acc + half) / denom) as u8;
+    let (last_x, den_x) = (comp_w - 1, 2 * rx);
+    let denom = (den_y as usize) * den_x;
+    let (half, recip) = ((denom / 2) as u64, RECIP_U32[denom]);
+    let left_px = (((u64::from(v_sample(0)) * (den_x as u64) + half) * recip) >> 32) as u8;
+    let (mut num, mut x) = (1i32 - (rx as i32), 0usize);
+    while x < w && num <= 0 {
+        out[x] = left_px;
+        num += 2;
+        x += 1;
+    }
+    if x < w {
+        let (mut i0, mut frac) = (0usize, num as usize);
+        step_frac(&mut i0, &mut frac, den_x);
+        for slot in &mut out[x..w] {
+            let (x0, x1) = (i0.min(last_x), (i0 + 1).min(last_x));
+            let acc = u64::from(v_sample(x0)) * ((den_x - frac) as u64)
+                + u64::from(v_sample(x1)) * (frac as u64);
+            *slot = (((acc + half) * recip) >> 32) as u8;
+            frac += 2;
+            step_frac(&mut i0, &mut frac, den_x);
+        }
     }
 }
 
@@ -520,29 +716,41 @@ pub(crate) fn sample_general_row(
 ) {
     let last_x = comp_w - 1;
     if filter == UpsampleFilter::Nearest {
-        for x in 0..w {
-            out[x] = r0[(x * h_samp / max_h).min(last_x)];
+        let (mut i0, mut rem) = (0usize, 0usize);
+        for slot in &mut out[..w] {
+            *slot = r0[i0.min(last_x)];
+            rem += h_samp;
+            step_frac(&mut i0, &mut rem, max_h);
         }
         return;
     }
 
-    let den_x = (2 * max_h) as i64;
-    let den_y = (2 * max_v) as u64;
-    let wy0 = den_y - fy;
-    let denom = (den_x as u64) * den_y;
-    let half = denom / 2;
-
-    for x in 0..w {
-        let num_x = (2 * x as i64 + 1) * (h_samp as i64) - (max_h as i64);
-        let (x0, x1, fx) = if num_x <= 0 {
-            (0usize, 0usize, 0u64)
-        } else {
-            let i0 = (num_x / den_x) as usize;
-            (i0.min(last_x), (i0 + 1).min(last_x), (num_x % den_x) as u64)
-        };
-        let wx0 = (den_x as u64) - fx;
-        let top = u64::from(r0[x0]) * wx0 + u64::from(r0[x1]) * fx;
-        let bot = u64::from(r1[x0]) * wx0 + u64::from(r1[x1]) * fx;
-        out[x] = ((top * wy0 + bot * fy + half) / denom) as u8;
+    let (den_x, step_x, den_y) = (2 * max_h, 2 * h_samp, 2 * max_v);
+    let (wy0, denom) = ((den_y as u64) - fy, den_x * den_y);
+    let (half, recip) = ((denom / 2) as u64, RECIP_U32[denom]);
+    let left_v = u64::from(r0[0]) * wy0 + u64::from(r1[0]) * fy;
+    let left_px = (((left_v * (den_x as u64) + half) * recip) >> 32) as u8;
+    let (mut num_x, mut x) = ((h_samp as i32) - (max_h as i32), 0usize);
+    while x < w && num_x <= 0 {
+        out[x] = left_px;
+        num_x += step_x as i32;
+        x += 1;
+    }
+    if x < w {
+        let (mut i0, mut frac) = (0usize, num_x as usize);
+        step_frac(&mut i0, &mut frac, den_x);
+        for slot in &mut out[x..w] {
+            let (x0, x1) = (i0.min(last_x), (i0 + 1).min(last_x));
+            let (wx0, fx) = ((den_x - frac) as u64, frac as u64);
+            let top = u64::from(r0[x0]) * wx0 + u64::from(r0[x1]) * fx;
+            let bot = u64::from(r1[x0]) * wx0 + u64::from(r1[x1]) * fx;
+            *slot = (((top * wy0 + bot * fy + half) * recip) >> 32) as u8;
+            frac += step_x;
+            step_frac(&mut i0, &mut frac, den_x);
+        }
     }
 }
+
+#[cfg(test)]
+#[path = "upsample_fast_tests.rs"]
+mod upsample_fast_tests;
