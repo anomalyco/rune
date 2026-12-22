@@ -107,6 +107,21 @@ impl Instance {
         Self { id: DeviceKey::next(), raw, init_error }
     }
 
+    /// Whether this instance is free of a cached transient initialization error.
+    ///
+    /// Returns `false` when `VulkanInstance::new` failed transiently (`init_error.is_some()`) so
+    /// `health::cached_instance_unlocked` retries instance creation instead of replaying the error.
+    #[inline]
+    #[must_use]
+    pub fn is_current(&self) -> bool {
+        self.init_error.is_none()
+    }
+
+    #[cfg(all(test, not(feature = "test-gpu-noop")))]
+    pub(crate) fn with_init_error_for_test(err: &str) -> Self {
+        Self { id: DeviceKey::next(), raw: None, init_error: Some(Arc::from(err)) }
+    }
+
     #[must_use]
     pub const fn enabled_backend_features() -> Backends {
         Backends::VULKAN

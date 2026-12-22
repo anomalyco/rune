@@ -2,7 +2,10 @@ use super::{
     ErrorLog, Note, PollFailed, cached_instance, cached_instance_unlocked, poll_using,
     with_error_scopes_using,
 };
-#[cfg(target_os = "windows")]
+#[cfg(any(
+    target_os = "windows",
+    all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")),
+))]
 use super::instance_is_current;
 
 /// An invalid pipeline set every frame logs once, not once a frame.
@@ -483,4 +486,61 @@ fn dxgi_instance_is_current_reports_true_for_fresh_dx12_instance() {
         instance_is_current(&instance),
         "a freshly created DX12 instance must have a current DXGI factory"
     );
+}
+
+#[cfg(all(any(target_os = "linux", target_os = "android"), not(feature = "test-gpu-noop")))]
+#[test]
+fn vulkan_instance_with_transient_init_error_is_stale_and_replaced_on_retry() {
+    use std::sync::Mutex;
+
+    let failed = crate::Instance::with_init_error_for_test("Vulkan out of memory");
+    let mut empty_desc = crate::InstanceDescriptor::new_without_display_handle();
+    empty_desc.backends = crate::Backends::empty();
+    let clean = crate::Instance::new(empty_desc);
+
+    assert!(!instance_is_current(&failed), "transient Vulkan init error must be reported stale");
+    assert!(instance_is_current(&clean), "permanent-absence/clean Vulkan instance stays current");
+
+    let opts = crate::RequestAdapterOptions {
+        power_preference: crate::PowerPreference::LowPower,
+        force_fallback_adapter: false,
+        compatible_surface: None,
+        apply_limit_buckets: false,
+    };
+    assert!(matches!(
+        rune_core::task::block_on(failed.request_adapter(&opts)),
+        Err(crate::RequestAdapterError::ProbeFailed { backend: crate::Backend::Vulkan, .. })
+    ));
+    assert!(matches!(
+        rune_core::task::block_on(clean.request_adapter(&opts)),
+        Err(crate::RequestAdapterError::NotFound { .. })
+    ));
+
+    let cache: Mutex<Vec<((crate::Backends, u64), bool, crate::Instance)>> = Mutex::new(Vec::new());
+    let key = (crate::Backends::VULKAN, 0u64);
+    let mut creates = 0usize;
+    let first = cached_instance_unlocked(&cache, key, false, instance_is_current, 0, || 0, || {
+        creates += 1;
+        (failed.clone(), false)
+    });
+    assert_eq!(creates, 1);
+    assert!(!instance_is_current(&first));
+
+    // Retry replaces the stale transient-error entry in place.
+    let second = cached_instance_unlocked(&cache, key, false, instance_is_current, 0, || 0, || {
+        creates += 1;
+        (clean.clone(), false)
+    });
+    assert_eq!(creates, 2);
+    assert_eq!(second, clean);
+    assert!(instance_is_current(&second));
+
+    // Subsequent lookup reuses the current entry without recreating.
+    let third = cached_instance_unlocked(&cache, key, false, instance_is_current, 0, || 0, || {
+        creates += 1;
+        (failed.clone(), false)
+    });
+    assert_eq!(creates, 2);
+    assert_eq!(third, clean);
+    assert_eq!(cache.lock().unwrap().len(), 1);
 }

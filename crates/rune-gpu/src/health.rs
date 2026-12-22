@@ -177,17 +177,25 @@ impl Removal {
     }
 }
 
-/// Whether `instance`'s underlying DXGI factory still matches the current adapter and display
-/// topology (`IDXGIFactory1::IsCurrent`). Returns `false` after a Windows GPU driver reinstall
-/// or adapter topology change so callers build a fresh `wgpu::Instance` instead of pairing a
-/// newly created device with a stale factory. Always `true` on non-DX12 backends.
+/// Whether `instance` is still current and safe to reuse from the instance cache.
+///
+/// On Windows DX12 this checks `IDXGIFactory1::IsCurrent` (returning `false` after a driver
+/// reinstall or adapter topology change). On Linux/Android Vulkan this returns `false` when
+/// `VulkanInstance::new` failed transiently (`init_error.is_some()`) so the next retry recreates
+/// the instance instead of replaying the cached error. Always `true` on other backends.
 #[allow(unsafe_code)]
 pub fn instance_is_current(instance: &crate::Instance) -> bool {
-    #[cfg(target_os = "windows")]
+    #[cfg(all(
+        any(target_os = "windows", target_os = "linux", target_os = "android"),
+        not(feature = "test-gpu-noop"),
+    ))]
     {
         instance.is_current()
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(not(all(
+        any(target_os = "windows", target_os = "linux", target_os = "android"),
+        not(feature = "test-gpu-noop"),
+    )))]
     {
         let _ = instance;
         true
