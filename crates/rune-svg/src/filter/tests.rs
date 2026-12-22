@@ -769,7 +769,7 @@ fn liveness_shadowing_fallback_and_empty_plan() {
         mk_prim(FilterPrimKind::Offset { input: FilterInput::Named("tmp".into()), dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
     let (out, b) = run_plan(&src, &shadow_plan, Some(plane * 2));
-    assert_eq!((out.data(), b.peak_alloc_bytes, b.alloc_bytes_used), ([12u8, 34, 56, 255].repeat(4).as_slice(), plane * 2, plane * 4));
+    assert_eq!((out.data(), b.peak_alloc_bytes, b.alloc_bytes_used), ([12u8, 34, 56, 255].repeat(4).as_slice(), plane, plane * 3));
     // Self-shadowing `ColorMatrix(in="tmp", result="tmp")` preserves updated pixels for idx 2.
     let self_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [100, 150, 200, 255] }, Some("tmp"), ColorInterp::SRgb),
@@ -778,7 +778,7 @@ fn liveness_shadowing_fallback_and_empty_plan() {
     ]);
     let want_self = must_ok(ops::fe_color_matrix(&must_ok(ops::fe_flood(2, 2, [100, 150, 200, 255])), &inv));
     let (out_self, bs) = run_plan(&src, &self_plan, Some(plane * 2));
-    assert_eq!((out_self, bs.alloc_bytes_used), (want_self, plane * 2));
+    assert_eq!((out_self, bs.alloc_bytes_used), (want_self, plane));
     // Unresolved `Named` falls back to `Previous`, so idx 0's `last` must stay retained.
     let fallback_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Flood { color: [77, 88, 99, 255] }, None, ColorInterp::SRgb),
@@ -800,7 +800,7 @@ fn liveness_shadowing_fallback_and_empty_plan() {
         mk_prim(FilterPrimKind::Offset { input: FilterInput::Named("s".into()), dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb),
     ]);
     let (out_sh, bsh) = run_plan(&src, &shared_plan, Some(plane * 2));
-    assert_eq!((out_sh.data(), bsh.peak_alloc_bytes, bsh.alloc_bytes_used), ([5u8, 15, 25, 255].repeat(4).as_slice(), plane * 2, plane * 3));
+    assert_eq!((out_sh.data(), bsh.peak_alloc_bytes, bsh.alloc_bytes_used), ([5u8, 15, 25, 255].repeat(4).as_slice(), plane * 2, plane * 2));
 }
 
 #[test]
@@ -894,7 +894,7 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
     ]);
     let (ld_out, ld_b) = run_plan(&src, &lin_dual, Some(plane * 2));
     assert_eq!((ld_out, ld_b.peak_alloc_bytes, ld_b.alloc_bytes_used), (want_lb, plane * 2, plane * 2));
-    // 4-primitive drop-shadow chain: 2 planes peak, 3 planes churn (Merge reuses `shadow`).
+    // 4-primitive drop-shadow chain: 2 planes peak, 2 planes churn (Offset and Merge reuse dead planes).
     let sa = must_ok(ops::source_alpha(&src));
     let bl = must_ok(blur::gaussian_blur(&sa, 1.0, 1.0, &mut rb));
     let sh = must_ok(ops::fe_offset(&must_ok(ops::fe_color_matrix(&bl, &sat)), 1.0, 1.0));
@@ -908,7 +908,7 @@ fn linear_rgb_chain_drop_shadow_parity_and_sub_render_liveness() {
         mk_prim(FilterPrimKind::Merge { inputs: vec![FilterInput::Named("shadow".into()), FilterInput::SourceGraphic] }, None, ColorInterp::SRgb),
     ]);
     let (ds_out, ds_b) = run_plan(&src, &ds_plan, Some(plane * 2));
-    assert_eq!((ds_out, ds_b.peak_alloc_bytes, ds_b.alloc_bytes_used), (want_ds, plane * 2, plane * 3));
+    assert_eq!((ds_out, ds_b.peak_alloc_bytes, ds_b.alloc_bytes_used), (want_ds, plane * 2, plane * 2));
     // Live `SourceAlpha` + named entry survive `NeedSubRender`; dead sub-render drops immediately.
     let sub_plan = empty_plan(vec![
         mk_prim(FilterPrimKind::Offset { input: FilterInput::SourceAlpha, dx: 0.0, dy: 0.0 }, Some("keep"), ColorInterp::SRgb),
@@ -942,7 +942,7 @@ fn early_retirement_preserves_cumulative_blur_and_nested_feimage_budgets() {
     let shadows = empty_plan(vec![mk_prim(FilterPrimKind::DropShadow { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0, std_x: 0.0, std_y: 1.0, color: [0, 0, 0, 255] }, None, ColorInterp::SRgb); 5]);
     let (ds_out, bds) = run_plan(&src, &shadows, Some(cap));
     assert_eq!((ds_out, bds.peak_alloc_bytes, bds.alloc_bytes_used), (must_ok(blur::drop_shadow(&src, 0.0, 0.0, 0.0, 1.0, [0, 0, 0, 255], &mut rb)), cap, 704));
-    // Repeated shadowing with Merge reusing dead `Previous` stays at 640 B (<= 704 B legacy, <= 768 B cap).
+    // Repeated shadowing with Merge and trailing Offset reusing `Previous` stays at 576 B (<= 704 B legacy, <= 768 B cap).
     let mut cyc = Vec::new();
     for _ in 0..3 {
         cyc.push(mk_prim(FilterPrimKind::Offset { input: FilterInput::SourceGraphic, dx: 0.0, dy: 0.0 }, Some("a"), ColorInterp::SRgb));
@@ -951,7 +951,7 @@ fn early_retirement_preserves_cumulative_blur_and_nested_feimage_budgets() {
     }
     cyc.push(mk_prim(FilterPrimKind::Offset { input: FilterInput::Previous, dx: 0.0, dy: 0.0 }, None, ColorInterp::SRgb));
     let (_, bc) = run_plan(&src, &empty_plan(cyc), Some(cap));
-    assert_eq!((bc.peak_alloc_bytes, bc.alloc_bytes_used), (cap, 640));
+    assert_eq!((bc.peak_alloc_bytes, bc.alloc_bytes_used), (cap, 576));
     // Nested `<feImage>` child inherits parent's retired 1-plane live savings (7-plane live / 28-plane cap).
     let svg = format!(
         "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"4\" height=\"4\"><defs><filter id=\"cf\" x=\"0\" y=\"0\" width=\"4\" height=\"4\" filterUnits=\"userSpaceOnUse\"><feGaussianBlur in=\"SourceGraphic\" stdDeviation=\"0 1\"/>{}</filter><g id=\"ch\" filter=\"url(#cf)\"><rect width=\"4\" height=\"4\" fill=\"#00ff00\"/></g><filter id=\"pf\" x=\"0\" y=\"0\" width=\"4\" height=\"4\" filterUnits=\"userSpaceOnUse\"><feFlood flood-color=\"#ff0000\"/><feImage href=\"#ch\"/></filter></defs><g filter=\"url(#pf)\"><rect width=\"4\" height=\"4\" fill=\"#0000ff\"/></g></svg>",
