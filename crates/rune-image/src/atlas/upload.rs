@@ -94,6 +94,7 @@ impl ImageAtlas {
     #[cold]
     #[inline(never)]
     pub(super) fn drop_impl(&mut self) {
+        self.clear_gpu_pins();
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), false);
         for (_, track) in self.starts.drain() {
             track.trim();

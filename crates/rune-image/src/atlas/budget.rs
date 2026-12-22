@@ -30,6 +30,7 @@ impl Default for ImageAtlas {
             deferred_prev_frame: Vec::new(),
             backing: Backing::default(),
             gpu_device_key: None,
+            gpu_pins: crate::gpu_upload::GpuPinSet::default(),
             atlas_id: crate::residency::next_atlas_id(),
             layout_gen: 0,
             dirty_pages: Vec::new(),

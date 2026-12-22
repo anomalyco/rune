@@ -26,6 +26,10 @@ pub trait GpuImageUploader: Send + Sync + 'static {
     fn publish_tail_sync(&self, _payload: &GpuUploadPayload) -> bool {
         false
     }
+    /// Notifies the worker that `slots` were just unpinned by an atlas so it can refresh their
+    /// recency and immediately trim unpinned resident entries above its soft limit.
+    #[doc(hidden)]
+    fn on_slots_unpinned(&self, _slots: &[Arc<super::GpuResidentSlot>]) {}
 }
 
 static UPLOADERS: Mutex<Vec<Weak<dyn GpuImageUploader>>> = Mutex::new(Vec::new());
@@ -204,6 +208,21 @@ pub(crate) fn live_uploaders(only_device: Option<u64>, epoch: u64) -> Vec<Arc<dy
         }
     });
     out
+}
+
+/// Notifies any live uploader for `device_key` that `slots` were just unpinned so it can trim
+/// unpinned resident entries above its soft limit immediately.
+pub(crate) fn notify_slots_unpinned(
+    device_key: u64,
+    epoch: u64,
+    slots: &[Arc<super::GpuResidentSlot>],
+) {
+    if slots.is_empty() {
+        return;
+    }
+    for uploader in live_uploaders(Some(device_key), epoch) {
+        uploader.on_slots_unpinned(slots);
+    }
 }
 
 /// Returns `true` when at least one live off-thread GPU uploader is registered for `epoch`.

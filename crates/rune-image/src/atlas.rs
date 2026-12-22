@@ -133,6 +133,7 @@ pub struct ImageAtlas {
     /// Active GPU upload-worker device key when running on a live GPU renderer with off-UI-thread
     /// image uploads enabled (`None` on CPU-only/headless frame-0 or `wasm32`).
     pub(super) gpu_device_key: Option<u64>,
+    pub(super) gpu_pins: crate::gpu_upload::GpuPinSet,
     /// Process-unique atlas identity for global GPU residency budgeting.
     pub(super) atlas_id: u64,
     /// Monotonic counter incremented whenever at-rest shelf compaction relocates live slots.
@@ -231,6 +232,9 @@ impl ImageAtlas {
     #[doc(hidden)]
     #[inline]
     pub fn set_gpu_device_key(&mut self, key: Option<u64>) {
+        if rune_core::render_used::image_used() && self.gpu_device_key.is_some() && self.gpu_device_key != key {
+            self.clear_gpu_pins();
+        }
         let old_scope = self.budget_scope();
         self.gpu_device_key = key;
         let new_scope = self.budget_scope();
@@ -410,6 +414,7 @@ impl ImageAtlas {
         }
         if let Some(dispatch) = block_dispatch {
             let mut block_pre_uploaded = pre_uploaded;
+            self.pin_and_refresh_pre_uploaded(pixels, generation, &mut block_pre_uploaded);
             if !block_pre_uploaded
                 && self.backing == Backing::Gpu
                 && let Some(device_key) = self.gpu_device_key
@@ -472,6 +477,7 @@ impl ImageAtlas {
             _ => None,
         };
         if let Some(dispatch) = standalone_dispatch {
+            self.pin_and_refresh_pre_uploaded(pixels, generation, &mut pre_uploaded);
             return match dispatch {
                 StandaloneDispatch::Retained(decoded) => {
                     let base_size = decoded.size()?;

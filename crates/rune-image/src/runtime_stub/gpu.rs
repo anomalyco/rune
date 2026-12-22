@@ -68,6 +68,17 @@ pub(crate) mod gpu_upload {
     impl GpuResidentSlot {
         #[inline]
         pub fn evict_device(&self, _device_key: u64) {}
+        #[doc(hidden)]
+        #[inline]
+        pub fn pin(&self) {}
+        #[doc(hidden)]
+        #[inline]
+        pub fn unpin(&self) {}
+        #[doc(hidden)]
+        #[inline]
+        pub fn is_pinned(&self) -> bool {
+            false
+        }
     }
 
     pub trait GpuImageUploader: Send + Sync + 'static {
@@ -78,6 +89,8 @@ pub(crate) mod gpu_upload {
         fn publish_tail_sync(&self, _payload: &GpuUploadPayload) -> bool {
             false
         }
+        #[doc(hidden)]
+        fn on_slots_unpinned(&self, _slots: &[Arc<GpuResidentSlot>]) {}
     }
 
     pub struct GpuUploadPayload {

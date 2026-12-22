@@ -144,23 +144,24 @@ impl ImageAtlas {
         if !crate::gpu_upload::has_live_uploader(device_key) {
             return false;
         }
-        if pixels.image_state().is_none()
-            && self.has_uploaded_standalone_sibling(pixels.id, generation)
-        {
+        let has_sibling = self.has_uploaded_standalone_sibling(pixels.id, generation);
+        if pixels.image_state().is_none() && has_sibling {
             return false;
         }
         if !crate::gpu_upload::dispatch_gpu_upload_for_pixels(pixels, device_key) {
             return false;
         }
-        self.drop_head_slots_for_source(pixels.id);
-        if pixels
+        let published = pixels
             .gpu_slot()
-            .is_some_and(|g| g.get_handle(device_key, generation).is_some())
-        {
+            .is_some_and(|g| g.get_handle(device_key, generation).is_some());
+        if published {
             *pre_uploaded = true;
+        }
+        if !self.gpu_budget_active() && has_sibling {
             return false;
         }
-        true
+        self.drop_head_slots_for_source(pixels.id);
+        !published
     }
 
     #[allow(clippy::too_many_arguments)]

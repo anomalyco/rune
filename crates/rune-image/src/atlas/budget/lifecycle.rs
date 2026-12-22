@@ -15,6 +15,9 @@ impl ImageAtlas {
     /// Runs in O(visible + evicted + dropped + unmanaged) time — completely independent of the
     /// total number of tracked images in the library (#6505).
     pub(in crate::atlas) fn end_frame_budgeted(&mut self) {
+        if !self.gpu_pins.is_empty() {
+            self.clear_gpu_pins();
+        }
         let frame = self.frame;
         self.frame = self.frame.saturating_add(1);
         let mut maybe_empty: Vec<usize> = Vec::new();

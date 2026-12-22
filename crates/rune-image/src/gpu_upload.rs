@@ -8,11 +8,12 @@
 //! subscribed windows.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
 mod dispatch;
 mod payload;
+mod pin;
 
 pub use dispatch::{
     GpuImageUploader, flush_pending_pre_device_tails, register_gpu_uploader,
@@ -20,7 +21,7 @@ pub use dispatch::{
 };
 pub(crate) use dispatch::{
     BudgetTailPublish, dispatch_gpu_tail_level_for_pixels, dispatch_gpu_upload,
-    dispatch_gpu_upload_for_pixels, has_live_uploader, on_budget_cleared,
+    dispatch_gpu_upload_for_pixels, has_live_uploader, notify_slots_unpinned, on_budget_cleared,
     publish_budget_tails_on_decode, schedule_tail_publish_or_defer,
     start_budget_heads_after_decode,
 };
@@ -33,6 +34,7 @@ pub(crate) use dispatch::has_any_live_uploader_for_epoch;
 #[cfg(any(test, feature = "test-hooks"))]
 pub use dispatch::set_allowed_gpu_uploaders_for_test;
 pub use payload::GpuUploadPayload;
+pub(crate) use pin::GpuPinSet;
 
 use crate::{BlockFormat, ColorGamut, TailPageMeta};
 
@@ -226,6 +228,7 @@ pub struct GpuResidentSlot {
     has_resident: AtomicBool,
     has_tail: AtomicBool,
     warm_requested: AtomicBool,
+    pub(super) pin_count: AtomicU32,
     inner: Mutex<GpuResidentInner>,
 }
 
@@ -235,6 +238,7 @@ impl GpuResidentSlot {
             has_resident: AtomicBool::new(false),
             has_tail: AtomicBool::new(false),
             warm_requested: AtomicBool::new(false),
+            pin_count: AtomicU32::new(0),
             inner: Mutex::new(GpuResidentInner::default()),
         }
     }

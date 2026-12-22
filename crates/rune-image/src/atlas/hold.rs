@@ -1,6 +1,7 @@
 //! `PaintKeep` slot holding (`can_hold`, `hold`, `hold_all`), idle-frame currency checks
 //! (`all_shown_current`), slot content tags, and atlas clearing for [`ImageAtlas`].
 
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use rune_core::FxHashMap;
@@ -123,6 +124,7 @@ impl ImageAtlas {
         if !self.can_hold(held) { return false; }
         let Some(page) = self.touch_slot_key((held.id, held.level)) else { return false; };
         self.touch_held_budget_head(held.id, page, held.generation);
+        self.pin_page_gpu_slot(page);
         true
     }
 
@@ -140,6 +142,7 @@ impl ImageAtlas {
         for h in held {
             if let Some(page) = self.touch_slot_key((h.id, h.level)) {
                 self.touch_held_budget_head(h.id, page, h.generation);
+                self.pin_page_gpu_slot(page);
             }
         }
         true
@@ -234,6 +237,7 @@ impl ImageAtlas {
         self.budget_pages_dirty = false;
         self.budget_indices_dirty = false;
         self.budget_scratch = Default::default();
+        self.clear_gpu_pins();
         crate::residency::unregister_atlas(self.atlas_id, self.budget_scope(), true);
         self.sync_gauge();
         Self::notify_gpu_only_reloads(reloads);
@@ -316,5 +320,98 @@ impl ImageAtlas {
     #[inline]
     pub fn atlas_id(&self) -> u64 {
         self.atlas_id
+    }
+
+    #[inline]
+    fn gpu_pin_epoch(&self) -> u64 {
+        #[cfg(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown"))))]
+        {
+            self.test_gpu_epoch
+        }
+        #[cfg(not(all(any(test, feature = "test-hooks"), not(all(target_arch = "wasm32", target_os = "unknown")))))]
+        {
+            0
+        }
+    }
+
+    /// Pins `pixels`'s shared `GpuResidentSlot` for the current unbudgeted frame and refreshes
+    /// `pre_uploaded` afterward so an eviction racing right before `pin()` cannot leave a stale
+    /// `true` flag.
+    pub(super) fn pin_and_refresh_pre_uploaded(
+        &mut self,
+        pixels: &Pixels,
+        generation: u64,
+        pre_uploaded: &mut bool,
+    ) {
+        if self.gpu_budget_active() {
+            return;
+        }
+        let Some(slot) = pixels.gpu_slot() else {
+            return;
+        };
+        self.gpu_pins.pin(slot);
+        if *pre_uploaded
+            && let Some(key) = self.gpu_device_key
+        {
+            *pre_uploaded = slot.get_handle(key, generation).is_some();
+        }
+    }
+
+    /// Re-pins the `GpuResidentSlot` bound to standalone/block `page_idx` when `PaintKeep` holds
+    /// the slot without re-running `place_at_inner`.
+    pub(super) fn pin_page_gpu_slot(&mut self, page_idx: usize) {
+        if self.gpu_budget_active() {
+            return;
+        }
+        let Some(page) = self.pages.get(page_idx) else {
+            return;
+        };
+        if !page.is_standalone_image() {
+            return;
+        }
+        if let Some(inner) = page.source_live.as_ref().and_then(std::sync::Weak::upgrade)
+            && let Some(slot) = inner.gpu_slot()
+        {
+            self.gpu_pins.pin(slot);
+        }
+    }
+
+    pub(super) fn finish_gpu_pins(&mut self) {
+        if self.gpu_pins.is_empty() {
+            return;
+        }
+        let unpinned = self.gpu_pins.finish_frame();
+        self.notify_unpinned_gpu_slots(unpinned);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn clear_gpu_pins(&mut self) {
+        if self.gpu_pins.is_empty() {
+            return;
+        }
+        let unpinned = self.gpu_pins.clear();
+        self.notify_unpinned_gpu_slots(unpinned);
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(super) fn retain_active_gpu_pins(&mut self) {
+        if self.gpu_pins.is_empty() {
+            return;
+        }
+        let active = self.active_gpu_slot_ptrs_impl();
+        let unpinned = self.gpu_pins.retain_active(&active);
+        self.notify_unpinned_gpu_slots(unpinned);
+    }
+
+    fn notify_unpinned_gpu_slots(&self, unpinned: Vec<Arc<crate::gpu_upload::GpuResidentSlot>>) {
+        if unpinned.is_empty() {
+            return;
+        }
+        let Some(device_key) = self.gpu_device_key else {
+            return;
+        };
+        crate::gpu_upload::notify_slots_unpinned(device_key, self.gpu_pin_epoch(), &unpinned);
     }
 }
