@@ -9,11 +9,11 @@ use super::{
     SaveFileDialogResult, default_checked_ids,
 };
 use super::portal_format::{
-    ChoiceOption, Filter, accept_label, checked_from_choices, choices, filters, filters_indexed,
-    outcome, outcome_many, outcome_save, parent_window, path_bytes,
+    ChoiceOption, Filter, accept_label, check_folder_version, checked_from_choices, choices,
+    filters, filters_indexed, outcome, outcome_many, outcome_save, parent_window, path_bytes,
 };
 use crate::platform::portal::{self, CancelToken, RequestError, RequestTimeouts};
-use rune_dbus::{Connection, Error, Signature, Value, VarDict};
+use rune_dbus::{Connection, Error, Signature, Value, VarDict, fdo};
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -22,6 +22,7 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 const INTERFACE: &str = "org.freedesktop.portal.FileChooser";
+const PROPERTIES_INTERFACE: &str = "org.freedesktop.DBus.Properties";
 /// Connecting, D-Bus activation of the portal and the method call. The user's choice itself
 /// has no timeout.
 const RPC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -39,6 +40,59 @@ fn dbus_error(e: Error) -> FileDialogError {
         return unavailable();
     }
     FileDialogError(e.to_string())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum ProbeFailure {
+    Cancelled,
+    Failed(FileDialogError),
+}
+
+fn map_folder_probe_result(res: Result<Value, Error>) -> Result<(), ProbeFailure> {
+    let version = match res {
+        Ok(val) => val.as_u32(),
+        Err(Error::Cancelled) => return Err(ProbeFailure::Cancelled),
+        Err(Error::TimedOut) => {
+            return Err(ProbeFailure::Failed(FileDialogError("file dialog portal timed out".into())));
+        }
+        Err(err) if err.is_disconnect() => {
+            return Err(ProbeFailure::Failed(FileDialogError("file dialog portal disconnected".into())));
+        }
+        Err(Error::Protocol(_)) => None,
+        // GDBus reports missing properties and interfaces on `Properties.Get` as `InvalidArgs` in
+        // addition to standard `UnknownProperty`.
+        Err(err)
+            if matches!(
+                err.error_name(),
+                Some(fdo::ERR_UNKNOWN_PROPERTY | fdo::ERR_INVALID_ARGS)
+            ) =>
+        {
+            None
+        }
+        Err(err) => return Err(ProbeFailure::Failed(dbus_error(err))),
+    };
+    check_folder_version(version).map_err(|reason| ProbeFailure::Failed(FileDialogError(reason)))
+}
+
+fn probe_folder_support(
+    conn: &Connection,
+    cancel: &CancelToken,
+    timeout: Duration,
+) -> Result<(), ProbeFailure> {
+    if cancel.is_cancelled() {
+        return Err(ProbeFailure::Cancelled);
+    }
+    let res = conn.call_with_options::<_, Value>(
+        Some(portal::DEST),
+        portal::PATH,
+        Some(PROPERTIES_INTERFACE),
+        "Get",
+        &(INTERFACE, "version"),
+        timeout,
+        Some(cancel.as_fd()),
+        false,
+    );
+    map_folder_probe_result(res)
 }
 
 fn encode_filter(filter: Filter) -> Value {
@@ -303,28 +357,52 @@ fn run(
         return;
     }
     portal::register_app_id(&conn);
+    let result =
+        run_on_connection(&conn, kind, multiple, &options, &parent, &token, &cancel, RPC_TIMEOUT);
+    conn.close();
+    if let Some(result) = result {
+        complete_slot(&slot, result);
+    }
+}
+
+fn run_on_connection(
+    conn: &Connection,
+    kind: FileDialogKind,
+    multiple: bool,
+    options: &FileDialogOptions,
+    parent: &str,
+    token: &str,
+    cancel: &CancelToken,
+    rpc_timeout: Duration,
+) -> Option<DialogOutcome> {
+    if kind == FileDialogKind::Folder {
+        match probe_folder_support(conn, cancel, rpc_timeout) {
+            Ok(()) => {}
+            Err(ProbeFailure::Cancelled) => return None,
+            Err(ProbeFailure::Failed(err)) => return Some(Err(err)),
+        }
+    }
 
     // A folder is OpenFile's `directory` choice (portal version 3).
     let method = match kind {
         FileDialogKind::Open | FileDialogKind::Folder => "OpenFile",
         FileDialogKind::Save => "SaveFile",
     };
-    let sent_filters = if kind == FileDialogKind::Save { filters_indexed(&options) } else { Vec::new() };
-    let body = (parent.as_str(), options.title.as_str(), request_options(kind, multiple, &options, &token));
+    let sent_filters = if kind == FileDialogKind::Save { filters_indexed(options) } else { Vec::new() };
+    let body = (parent, options.title.as_str(), request_options(kind, multiple, options, token));
     let response = portal::request(
-        &conn,
+        conn,
         INTERFACE,
-        &token,
+        token,
         method,
         &body,
-        RequestTimeouts { rpc: RPC_TIMEOUT, response: None },
-        Some(&cancel),
+        RequestTimeouts { rpc: rpc_timeout, response: None },
+        Some(cancel),
     );
-    conn.close();
     match response {
         Ok((status, results)) => {
             let reply_uris = uris(&results);
-            let reply_checked = checked_from_choices(&options, &reply_choices(&results));
+            let reply_checked = checked_from_choices(options, &reply_choices(&results));
             let answer = if multiple && matches!(kind, FileDialogKind::Open | FileDialogKind::Folder) {
                 outcome_many(status, &reply_uris).map(|opt| {
                     opt.map_or(DialogAnswer::Many(None), |paths| {
@@ -345,16 +423,14 @@ fn run(
                     })
                 })
             };
-            complete_slot(&slot, answer);
+            Some(answer)
         }
-        Err(RequestError::Cancelled) => {}
-        Err(RequestError::Dbus(e)) => complete_slot(&slot, Err(dbus_error(e))),
-        Err(RequestError::Unavailable) => complete_slot(&slot, Err(unavailable())),
-        Err(RequestError::TimedOut) => {
-            complete_slot(&slot, Err(FileDialogError("file dialog portal timed out".into())));
-        }
+        Err(RequestError::Cancelled) => None,
+        Err(RequestError::Dbus(e)) => Some(Err(dbus_error(e))),
+        Err(RequestError::Unavailable) => Some(Err(unavailable())),
+        Err(RequestError::TimedOut) => Some(Err(FileDialogError("file dialog portal timed out".into()))),
         Err(RequestError::Disconnected) => {
-            complete_slot(&slot, Err(FileDialogError("file dialog portal disconnected".into())));
+            Some(Err(FileDialogError("file dialog portal disconnected".into())))
         }
     }
 }
@@ -532,5 +608,353 @@ mod tests {
         assert_eq!(parent_window(0, None), "");
         assert_ne!(parent_window(0x1234, None), "");
         assert_ne!(parent_window(0, Some("wayland:handle")), "");
+    }
+
+    enum FakeVersionReply {
+        Value(Value),
+        Error(&'static str),
+        EmptyBody,
+        Disconnect,
+    }
+
+    fn read_sasl_line(stream: &mut std::os::unix::net::UnixStream) -> Option<String> {
+        use std::io::{ErrorKind, Read};
+        let mut buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            if let Err(err) = stream.read_exact(&mut byte) {
+                if matches!(
+                    err.kind(),
+                    ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+                ) {
+                    return None;
+                }
+                panic!("read SASL line: {err}");
+            }
+            buf.push(byte[0]);
+            if byte[0] == b'\n' {
+                return Some(String::from_utf8(buf).unwrap());
+            }
+        }
+    }
+
+    fn read_dbus_msg(stream: &mut std::os::unix::net::UnixStream) -> Option<rune_dbus::Message> {
+        use std::io::{ErrorKind, Read};
+        let mut prefix = [0u8; 16];
+        if let Err(err) = stream.read_exact(&mut prefix) {
+            if matches!(
+                err.kind(),
+                ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe
+            ) {
+                return None;
+            }
+            panic!("read D-Bus prefix: {err}");
+        }
+        let (_, total_len) = rune_dbus::Message::parse_frame_lengths(&prefix).unwrap();
+        let mut raw = vec![0u8; total_len];
+        raw[..16].copy_from_slice(&prefix);
+        stream.read_exact(&mut raw[16..]).unwrap();
+        Some(rune_dbus::Message::from_wire(&raw, Vec::new(), false).unwrap())
+    }
+
+    fn send_dbus_msg(
+        stream: &mut std::os::unix::net::UnixStream,
+        msg: &rune_dbus::Message,
+    ) -> bool {
+        use std::io::Write;
+        stream.write_all(&msg.to_wire_bytes().unwrap()).is_ok()
+    }
+
+    struct FakePortalServer {
+        sock_path: PathBuf,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakePortalServer {
+        fn shutdown(&mut self, propagate_panic: bool) {
+            use std::os::unix::net::UnixStream;
+            use std::sync::atomic::Ordering;
+
+            self.stop.store(true, Ordering::Release);
+            if self.handle.is_some() {
+                drop(UnixStream::connect(&self.sock_path));
+            }
+            if let Some(handle) = self.handle.take() {
+                if propagate_panic {
+                    handle.join().unwrap();
+                } else {
+                    drop(handle.join());
+                }
+            }
+            drop(std::fs::remove_file(&self.sock_path));
+        }
+    }
+
+    impl Drop for FakePortalServer {
+        fn drop(&mut self) {
+            self.shutdown(false);
+        }
+    }
+
+    struct FakePortalBus {
+        conn: Connection,
+        calls: Arc<Mutex<Vec<(String, String)>>>,
+        server: FakePortalServer,
+    }
+
+    impl FakePortalBus {
+        fn start(version_reply: FakeVersionReply) -> Self {
+            use rune_dbus::{EncodedBody, Message, ObjectPath};
+            use std::io::Write;
+            use std::os::unix::net::UnixListener;
+            use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+            static NEXT_SOCK: AtomicU64 = AtomicU64::new(1);
+            let sock_path = std::env::temp_dir().join(format!(
+                "rune-file-dialog-portal-{}-{}.sock",
+                std::process::id(),
+                NEXT_SOCK.fetch_add(1, Ordering::Relaxed),
+            ));
+            drop(std::fs::remove_file(&sock_path));
+            let listener = UnixListener::bind(&sock_path).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let mut server = FakePortalServer {
+                sock_path: sock_path.clone(),
+                stop: Arc::clone(&stop),
+                handle: None,
+            };
+            listener.set_nonblocking(true).unwrap();
+            let calls = Arc::new(Mutex::new(Vec::new()));
+            let recorded = Arc::clone(&calls);
+
+            server.handle = Some(std::thread::spawn(move || {
+                let deadline = rune_core::time::now() + Duration::from_secs(5);
+                let mut stream = loop {
+                    if stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            if rune_core::time::now() >= deadline {
+                                panic!("timed out waiting for fake D-Bus client connection");
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(err) => panic!("accept fake D-Bus client: {err}"),
+                    }
+                };
+                if stop.load(Ordering::Acquire) {
+                    return;
+                }
+                drop(listener);
+                stream.set_nonblocking(false).unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                stream.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+                let Some(auth) = read_sasl_line(&mut stream) else { return };
+                assert!(auth.starts_with("\0AUTH EXTERNAL"), "unexpected SASL line: {auth:?}");
+                if stream.write_all(b"OK 0123456789abcdef0123456789abcdef\r\n").is_err() {
+                    return;
+                }
+                let Some(neg) = read_sasl_line(&mut stream) else { return };
+                assert_eq!(neg, "NEGOTIATE_UNIX_FD\r\n");
+                if stream.write_all(b"ERROR unsupported\r\n").is_err() {
+                    return;
+                }
+                let Some(begin) = read_sasl_line(&mut stream) else { return };
+                assert_eq!(begin, "BEGIN\r\n");
+
+                let mut serial = 1u32;
+                let mut take_serial = || {
+                    let s = serial;
+                    serial += 1;
+                    s
+                };
+                let Some(hello) = read_dbus_msg(&mut stream) else { return };
+                assert_eq!(hello.header.member.as_deref(), Some("Hello"));
+                let hello_reply = Message::method_return_encoded(
+                    take_serial(),
+                    hello.header.serial,
+                    None,
+                    EncodedBody::encode(&(":1.42",)).unwrap(),
+                );
+                if !send_dbus_msg(&mut stream, &hello_reply) {
+                    return;
+                }
+
+                while let Some(req) = read_dbus_msg(&mut stream) {
+                    let iface = req.header.interface.clone().unwrap_or_default();
+                    let member = req.header.member.clone().unwrap_or_default();
+                    recorded.lock().unwrap().push((iface.clone(), member.clone()));
+                    let reply = match (iface.as_str(), member.as_str()) {
+                        (PROPERTIES_INTERFACE, "Get") => {
+                            assert_eq!(req.header.destination.as_deref(), Some(portal::DEST));
+                            assert_eq!(
+                                req.header.path.as_ref().map(ObjectPath::as_str),
+                                Some(portal::PATH)
+                            );
+                            let (target_iface, prop) =
+                                req.decode_body::<(String, String)>().unwrap();
+                            assert_eq!(target_iface, INTERFACE);
+                            assert_eq!(prop, "version");
+                            match &version_reply {
+                                FakeVersionReply::Value(val) => Message::method_return_encoded(
+                                    take_serial(),
+                                    req.header.serial,
+                                    None,
+                                    EncodedBody::encode(&(val.clone(),)).unwrap(),
+                                ),
+                                FakeVersionReply::Error(name) => Message::error_reply(
+                                    take_serial(),
+                                    req.header.serial,
+                                    None,
+                                    name,
+                                    "probe error",
+                                )
+                                .unwrap(),
+                                FakeVersionReply::EmptyBody => Message::method_return_encoded(
+                                    take_serial(),
+                                    req.header.serial,
+                                    None,
+                                    EncodedBody::encode(&()).unwrap(),
+                                ),
+                                FakeVersionReply::Disconnect => break,
+                            }
+                        }
+                        ("org.freedesktop.DBus", "AddMatch") => Message::method_return_encoded(
+                            take_serial(),
+                            req.header.serial,
+                            None,
+                            EncodedBody::encode(&()).unwrap(),
+                        ),
+                        ("org.freedesktop.DBus", "RemoveMatch") => continue,
+                        _ => Message::error_reply(
+                            take_serial(),
+                            req.header.serial,
+                            None,
+                            fdo::ERR_ACCESS_DENIED,
+                            "stop in test",
+                        )
+                        .unwrap(),
+                    };
+                    if !send_dbus_msg(&mut stream, &reply) {
+                        break;
+                    }
+                }
+            }));
+
+            let address = format!("unix:path={}", sock_path.to_str().unwrap());
+            let conn = Connection::connect_address(&address, Duration::from_secs(5)).unwrap();
+            Self { conn, calls, server }
+        }
+
+        fn finish(mut self) -> Vec<(String, String)> {
+            self.conn.close();
+            self.server.shutdown(true);
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for FakePortalBus {
+        fn drop(&mut self) {
+            self.conn.close();
+            self.server.shutdown(false);
+        }
+    }
+
+    #[test]
+    fn folder_probe_gates_on_filechooser_v3() {
+        let cancel = CancelToken::new().unwrap();
+        let timeout = Duration::from_secs(5);
+        let opts = FileDialogOptions::default();
+
+        // Version 2 fails before AddMatch / OpenFile with a portal-identifying error.
+        let bus_v2 = FakePortalBus::start(FakeVersionReply::Value(Value::U32(2)));
+        let res_v2 =
+            run_on_connection(&bus_v2.conn, FileDialogKind::Folder, false, &opts, "", "t1", &cancel, timeout);
+        let calls_v2 = bus_v2.finish();
+        assert_eq!(calls_v2, vec![(PROPERTIES_INTERFACE.to_owned(), "Get".to_owned())]);
+        let Some(Err(FileDialogError(msg_v2))) = res_v2 else {
+            panic!("expected folder version error, got {res_v2:?}");
+        };
+        assert_eq!(msg_v2, check_folder_version(Some(2)).unwrap_err());
+
+        // Version 3 passes the probe and proceeds to OpenFile.
+        let bus_v3 = FakePortalBus::start(FakeVersionReply::Value(Value::U32(3)));
+        let res_v3 =
+            run_on_connection(&bus_v3.conn, FileDialogKind::Folder, false, &opts, "", "t2", &cancel, timeout);
+        let calls_v3 = bus_v3.finish();
+        assert!(matches!(res_v3, Some(Err(_))));
+        assert_eq!(calls_v3.first(), Some(&(PROPERTIES_INTERFACE.to_owned(), "Get".to_owned())));
+        assert!(calls_v3.iter().any(|(i, m)| i == INTERFACE && m == "OpenFile"));
+
+        // Missing, invalid-args, mistyped, and malformed replies map to the missing-version error.
+        let expected_missing =
+            Err(ProbeFailure::Failed(FileDialogError(check_folder_version(None).unwrap_err())));
+        for reply in [
+            FakeVersionReply::Error(fdo::ERR_UNKNOWN_PROPERTY),
+            FakeVersionReply::Error(fdo::ERR_INVALID_ARGS),
+            FakeVersionReply::Value(Value::Str("3".into())),
+            FakeVersionReply::EmptyBody,
+        ] {
+            let bus = FakePortalBus::start(reply);
+            assert_eq!(probe_folder_support(&bus.conn, &cancel, timeout), expected_missing);
+            drop(bus.finish());
+        }
+
+        // Unavailable service, disconnect, timeout, nested variant, and cancellation.
+        let bus_unavail = FakePortalBus::start(FakeVersionReply::Error(fdo::ERR_SERVICE_UNKNOWN));
+        assert_eq!(
+            probe_folder_support(&bus_unavail.conn, &cancel, timeout),
+            Err(ProbeFailure::Failed(unavailable()))
+        );
+        drop(bus_unavail.finish());
+
+        let bus_disc = FakePortalBus::start(FakeVersionReply::Disconnect);
+        assert_eq!(
+            probe_folder_support(&bus_disc.conn, &cancel, timeout),
+            Err(ProbeFailure::Failed(FileDialogError("file dialog portal disconnected".into())))
+        );
+        drop(bus_disc.finish());
+
+        assert_eq!(map_folder_probe_result(Ok(Value::Variant(Box::new(Value::U32(3))))), Ok(()));
+        assert_eq!(
+            map_folder_probe_result(Err(Error::TimedOut)),
+            Err(ProbeFailure::Failed(FileDialogError("file dialog portal timed out".into())))
+        );
+
+        let cancelled = CancelToken::new().unwrap();
+        cancelled.cancel();
+        let bus_cancel = FakePortalBus::start(FakeVersionReply::Value(Value::U32(3)));
+        assert_eq!(
+            probe_folder_support(&bus_cancel.conn, &cancelled, timeout),
+            Err(ProbeFailure::Cancelled)
+        );
+        assert!(bus_cancel.finish().is_empty());
+    }
+
+    #[test]
+    fn open_and_save_skip_folder_version_probe() {
+        let cancel = CancelToken::new().unwrap();
+        let timeout = Duration::from_secs(5);
+        let opts = FileDialogOptions::default();
+        for (kind, expected_method) in
+            [(FileDialogKind::Open, "OpenFile"), (FileDialogKind::Save, "SaveFile")]
+        {
+            let bus = FakePortalBus::start(FakeVersionReply::Value(Value::U32(2)));
+            let res =
+                run_on_connection(&bus.conn, kind, false, &opts, "", "t3", &cancel, timeout);
+            let calls = bus.finish();
+            assert!(matches!(res, Some(Err(_))));
+            assert!(
+                !calls.iter().any(|(i, _)| i == PROPERTIES_INTERFACE),
+                "{kind:?} should skip version probe: {calls:?}"
+            );
+            assert!(
+                calls.iter().any(|(i, m)| i == INTERFACE && m == expected_method),
+                "{kind:?} did not call {expected_method}: {calls:?}"
+            );
+        }
     }
 }
