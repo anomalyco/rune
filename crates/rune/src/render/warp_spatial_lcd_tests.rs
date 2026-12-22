@@ -613,7 +613,7 @@ fn warp_spatial_lcd_mixed_rows_paint_non_blank() {
     r_enc.flush_uploads(enc1.encoder_mut());
     r_enc.draw(enc1.encoder_mut(), &target_enc1.view, CLEAR);
     target_enc1.copy(enc1.encoder_mut());
-    let buf_addr_f1 = std::ptr::from_ref(r_enc.instances.buffer()).addr();
+    let buf_f1 = r_enc.instances.buffer().clone();
     assert!(
         r_enc.uploads.outstanding_encoders.load(std::sync::atomic::Ordering::Acquire) > 0,
         "held TrackedEncoder must keep outstanding_encoders > 0",
@@ -621,8 +621,8 @@ fn warp_spatial_lcd_mixed_rows_paint_non_blank() {
     r_enc.prepare_chunks(&gpu.device, &gpu.queue, &mut text_enc.atlas, &nodes_off, &rect_refs, size);
     r_enc.add_format(&gpu.device, extra_fmt);
     assert_ne!(
-        std::ptr::from_ref(r_enc.instances.buffer()).addr(),
-        buf_addr_f1,
+        r_enc.instances.buffer(),
+        &buf_f1,
         "reflatten with outstanding_encoders > 0 must rotate self.instances",
     );
     let mut enc2 = r_enc.create_command_encoder(&gpu.device, &Default::default());
