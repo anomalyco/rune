@@ -521,20 +521,105 @@ impl crate::app::headless_stepper::HdrEncoder for NoopHdrEncoder {
     test, feature = "test-hooks",
 ))]
 #[doc(hidden)] pub use runtime_hooks::ensure_runtime_hooks;
-/// Minimal [`crate::runtime::tooling_hooks::RuntimeToolingHooks`] for browser `wasm32`: preserves
-/// `is_playground_stage` for Playground focus, scripted keys, and stage paging while omitting
-/// `runtime_hooks` (`perf_warn`, `interaction`, and `hot` desktop backends).
-#[cfg(any(
-    all(target_arch = "wasm32", target_os = "unknown", feature = "devtools", not(any(test, feature = "test-hooks"))),
-    test,
-    feature = "test-hooks",
-))]
-#[doc(hidden)] pub fn lean_browser_runtime_hooks() -> crate::runtime::tooling_hooks::RuntimeToolingHooks {
-    crate::runtime::tooling_hooks::RuntimeToolingHooks {
-        is_playground_stage: crate::playground::is_stage,
-        ..crate::runtime::tooling_hooks::DEFAULT_RUNTIME_TOOLING_HOOKS
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "devtools"), test, feature = "test-hooks"))]
+mod lean_runtime_hooks {
+    use crate::runtime::tooling_hooks;
+
+    #[cfg(debug_assertions)]
+    struct NoopIdleMeter;
+    #[cfg(debug_assertions)]
+    impl tooling_hooks::IdleMeterBackend for NoopIdleMeter {
+        fn polled(&mut self, changed: bool) -> bool { changed }
+        fn begins(&mut self, _: bool, _: bool, _: bool) {}
+        fn ends(&mut self, _: f64, _: bool, _: tooling_hooks::Drawn<'_>, _: &dyn Fn() -> Option<String>) {}
+    }
+
+    #[cfg(debug_assertions)]
+    struct NoopCommitMeter;
+    #[cfg(debug_assertions)]
+    impl tooling_hooks::CommitMeterBackend for NoopCommitMeter {
+        fn poll(&mut self) {}
+        fn handler(&mut self, _: &'static str, _: Option<&str>, _: Option<&'static std::panic::Location<'static>>) {}
+        fn read(&mut self, _: &str, _: Option<&'static std::panic::Location<'static>>) {}
+        fn frame_ends(&mut self, _: bool, _: bool, _: Option<&str>) {}
+    }
+
+    struct NoopInteractionTracker;
+    impl tooling_hooks::InteractionTrackerBackend for NoopInteractionTracker {
+        fn note(&mut self, action: &'static str, rank: u8, _: Option<&str>, _: Option<&str>, _: Option<&str>) -> tooling_hooks::InteractionNote {
+            let empty = std::sync::Arc::<str>::from("");
+            tooling_hooks::InteractionNote {
+                route: tooling_hooks::InteractionName { hash: 0, text: std::sync::Arc::clone(&empty) },
+                control: tooling_hooks::InteractionName { hash: 0, text: empty },
+                action,
+                rank,
+            }
+        }
+        fn frame_begins(&mut self, _: bool, _: usize, _: tooling_hooks::RebuiltSubtreesFn<'_>) {}
+        fn ran(&mut self, _: tooling_hooks::InteractionNote, _: Option<crate::time::Instant>, _: crate::time::Instant, _: std::time::Duration) {}
+        fn set_reused(&mut self, _: &mut dyn Iterator<Item = (usize, usize)>) {}
+        fn committed(&mut self, _: u16) {}
+        fn built_and_send(&mut self, _: u32, _: usize) {}
+        fn finish_and_send(&mut self, _: crate::time::Instant, _: Option<crate::time::Instant>, _: usize, _: tooling_hooks::RebuiltSubtreesFn<'_>) {}
+        fn flush_and_send(&mut self, _: usize, _: tooling_hooks::RebuiltSubtreesFn<'_>) {}
+        fn as_any_mut(&mut self) -> &mut dyn std::any::Any { self }
+    }
+
+    #[cfg(debug_assertions)]
+    fn default_stall_end(_: tooling_hooks::StallStamp, _: &mut dyn FnMut() -> (String, String)) {}
+    #[cfg(debug_assertions)]
+    fn default_idle_meter() -> Box<dyn tooling_hooks::IdleMeterBackend> { Box::new(NoopIdleMeter) }
+    #[cfg(debug_assertions)]
+    fn default_commit_meter() -> Box<dyn tooling_hooks::CommitMeterBackend> { Box::new(NoopCommitMeter) }
+    fn default_interaction_tracker() -> Box<dyn tooling_hooks::InteractionTrackerBackend> { Box::new(NoopInteractionTracker) }
+    #[cfg(feature = "hot")]
+    fn default_hot_original_only(f: &mut dyn FnMut()) { f() }
+
+    /// No-op baseline for [`tooling_hooks::RuntimeToolingHooks`] so browser `wasm32` overrides
+    /// only `is_playground_stage` without rooting `runtime_hooks` desktop backends.
+    #[doc(hidden)]
+    pub const DEFAULT_RUNTIME_TOOLING_HOOKS: tooling_hooks::RuntimeToolingHooks = tooling_hooks::RuntimeToolingHooks {
+        #[cfg(not(target_arch = "wasm32"))] budget_on: || false,
+        #[cfg(not(target_arch = "wasm32"))] budget_add: |_, _| {},
+        #[cfg(not(target_arch = "wasm32"))] budget_commit_start: || None,
+        #[cfg(not(target_arch = "wasm32"))] budget_commit_end: |_, _, _| {},
+        #[cfg(not(target_arch = "wasm32"))] process_age: || None,
+        #[cfg(not(any(target_arch = "wasm32", target_os = "ios", target_os = "android")))] dev_tooling_enabled: || false,
+        #[cfg(debug_assertions)] perf_warn_warm: || {},
+        #[cfg(all(debug_assertions, not(target_arch = "wasm32")))] record_first_view: |_| {},
+        #[cfg(debug_assertions)] live_text_ignored: |_, _| {},
+        #[cfg(debug_assertions)] overbuilt: |_, _, _, _| {},
+        #[cfg(debug_assertions)] virtual_remount_fallback: |_, _| {},
+        #[cfg(debug_assertions)] poll_round_cap: |_| {},
+        #[cfg(debug_assertions)] handler_site: |name, path| format!("{name} {path}"),
+        #[cfg(debug_assertions)] stall_start: || None,
+        #[cfg(debug_assertions)] stall_end: default_stall_end,
+        #[cfg(debug_assertions)] stall_end_named: |_, _| {},
+        #[cfg(debug_assertions)] new_idle_meter: default_idle_meter,
+        #[cfg(debug_assertions)] new_commit_meter: default_commit_meter,
+        interaction_on: || false,
+        interaction_active: || false,
+        interaction_add: |_, _| {},
+        new_interaction_tracker: default_interaction_tracker,
+        is_playground_stage: |_| false,
+        #[cfg(feature = "hot")] hot_original_only: default_hot_original_only,
+        #[cfg(all(feature = "hot", not(target_arch = "wasm32")))] hot_originals_only: || false,
+    };
+
+    /// Minimal [`tooling_hooks::RuntimeToolingHooks`] for browser `wasm32`: preserves
+    /// `is_playground_stage` for Playground focus, scripted keys, and stage paging while omitting
+    /// `runtime_hooks` (`perf_warn`, `interaction`, and `hot` desktop backends).
+    #[doc(hidden)]
+    pub fn lean_browser_runtime_hooks() -> tooling_hooks::RuntimeToolingHooks {
+        tooling_hooks::RuntimeToolingHooks {
+            is_playground_stage: crate::playground::is_stage,
+            ..DEFAULT_RUNTIME_TOOLING_HOOKS
+        }
     }
 }
+#[cfg(any(all(target_arch = "wasm32", target_os = "unknown", feature = "devtools"), test, feature = "test-hooks"))]
+#[allow(unused_imports)]
+#[doc(hidden)] pub use lean_runtime_hooks::{DEFAULT_RUNTIME_TOOLING_HOOKS, lean_browser_runtime_hooks};
 // Browser `wasm32` entry point: installs `lean_browser_runtime_hooks` when `devtools` is enabled;
 // empty stub otherwise so `rune --tests` on `wasm32` (without `test-hooks`) resolves the symbol.
 #[cfg(all(target_arch = "wasm32", target_os = "unknown", feature = "devtools", not(any(test, feature = "test-hooks"))))]

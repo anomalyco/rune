@@ -55,7 +55,7 @@ fn lean_browser_runtime_hooks_preserve_stage_predicate_and_routing() {
         assert!(!(hooks.is_playground_stage)(key), "expected non-stage key: {key}");
         assert_eq!((hooks.is_playground_stage)(key), is_stage(key));
     }
-    assert!(!(crate::runtime::tooling_hooks::DEFAULT_RUNTIME_TOOLING_HOOKS.is_playground_stage)("playground-stage-0"));
+    assert!(!(crate::tooling::DEFAULT_RUNTIME_TOOLING_HOOKS.is_playground_stage)("playground-stage-0"));
     assert!(!(hooks.interaction_on)());
     assert!(!(hooks.interaction_active)());
 
@@ -75,7 +75,7 @@ fn lean_browser_runtime_hooks_preserve_stage_predicate_and_routing() {
     let before = selected(&rt);
     tap(&mut rt, "field");
     assert_eq!(focused(&rt).as_deref(), Some("field"));
-    let field_idx = rt.focused_index().expect("stage field is focused");
+    let field_idx = rt.core().focused_index().expect("stage field is focused");
     assert!(rt.tree.under(field_idx, hooks.is_playground_stage));
     assert_eq!(region(&rt), Region::Stage, "focus inside stage must route keyboard to Stage, not List");
     letter(&mut rt, "j");
