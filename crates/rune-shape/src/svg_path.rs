@@ -9,6 +9,92 @@ use std::f64::consts::{FRAC_PI_2, TAU};
 
 use super::Path;
 
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SPACE_WORD: u64 = (b' ' as u64) * SWAR_LO;
+
+const WS_LUT_INIT: [bool; 256] = {
+    let mut lut = [false; 256];
+    lut[b' ' as usize] = true;
+    lut[b'\t' as usize] = true;
+    lut[b'\n' as usize] = true;
+    lut[b'\r' as usize] = true;
+    lut[b'\x0c' as usize] = true;
+    lut
+};
+
+/// SVG 2 whitespace lookup table pinned in `.rodata` (`0x09`, `0x0A`, `0x0C`, `0x0D`, `0x20`; all
+/// bytes `>= 0x80` are `false`).
+static WS_LUT: [bool; 256] = WS_LUT_INIT;
+
+/// Sets bit 7 of each byte lane iff that lane equals `needle` (strictly carry-free across lanes).
+#[inline]
+const fn eq_byte_mask(word: u64, needle: u8) -> u64 {
+    let x = word ^ ((needle as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+/// Sets bit 7 of each byte lane iff that lane is not SVG 2 whitespace (strictly carry-free).
+#[inline]
+const fn non_ws_mask(word: u64) -> u64 {
+    let ws = eq_byte_mask(word, b' ')
+        | eq_byte_mask(word, b'\t')
+        | eq_byte_mask(word, b'\n')
+        | eq_byte_mask(word, b'\r')
+        | eq_byte_mask(word, b'\x0c');
+    !ws & SWAR_HI
+}
+
+const _: () = {
+    assert!(SPACE_WORD == 0x2020_2020_2020_2020);
+    let mut b = 0usize;
+    let mut count = 0usize;
+    while b < 256 {
+        let byte = b as u8;
+        let expected = byte.is_ascii_whitespace();
+        assert!(WS_LUT_INIT[b] == expected);
+        let splat = (byte as u64) * SWAR_LO;
+        assert!(non_ws_mask(splat) == if expected { 0 } else { SWAR_HI });
+        if expected {
+            count += 1;
+        }
+        b += 1;
+    }
+    assert!(count == 5);
+};
+
+/// Returns the count of leading SVG 2 whitespace bytes (`0x09`, `0x0A`, `0x0C`, `0x0D`, `0x20`)
+/// in `bytes`.
+#[inline]
+fn skip_ws_len(bytes: &[u8]) -> usize {
+    if bytes.first().is_none_or(|&b| !WS_LUT[b as usize]) {
+        return 0;
+    }
+    if bytes.get(1).is_none_or(|&b| !WS_LUT[b as usize]) {
+        return 1;
+    }
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let word = u64::from_le_bytes(*chunk);
+        if word == SPACE_WORD {
+            continue;
+        }
+        let non_ws = non_ws_mask(word);
+        if non_ws != 0 {
+            return idx * 8 + (non_ws.trailing_zeros() >> 3) as usize;
+        }
+    }
+    let mut i = chunks.len() * 8;
+    for &b in tail {
+        if !WS_LUT[b as usize] {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
 struct Lexer<'a> {
     s: &'a [u8],
     i: usize,
@@ -20,9 +106,7 @@ impl Lexer<'_> {
     }
 
     fn skip_ws(&mut self) {
-        while matches!(self.peek(), Some(b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')) {
-            self.i += 1;
-        }
+        self.i += skip_ws_len(&self.s[self.i..]);
     }
 
     fn skip_comma_ws(&mut self) {
@@ -552,3 +636,7 @@ fn arc_to_cubics(
 #[cfg(test)]
 #[path = "svg_path_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "svg_path_fast_tests.rs"]
+mod fast_tests;

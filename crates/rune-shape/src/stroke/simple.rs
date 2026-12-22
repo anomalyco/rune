@@ -62,11 +62,26 @@ pub(super) struct SimpleScratch {
     heads: Vec<u32>,
     entries: Vec<GridEntry>,
     order: Vec<u32>,
+    next_v: Vec<usize>,
+    in_seen: Vec<bool>,
+    visited: Vec<bool>,
+    rings: Vec<usize>,
+    ring_ranges: Vec<(usize, usize)>,
 }
 
 impl SimpleScratch {
     pub(super) const fn new() -> Self {
-        Self { segs: Vec::new(), heads: Vec::new(), entries: Vec::new(), order: Vec::new() }
+        Self {
+            segs: Vec::new(),
+            heads: Vec::new(),
+            entries: Vec::new(),
+            order: Vec::new(),
+            next_v: Vec::new(),
+            in_seen: Vec::new(),
+            visited: Vec::new(),
+            rings: Vec::new(),
+            ring_ranges: Vec::new(),
+        }
     }
 
     pub(super) fn trim_retained(&mut self, max_verts: usize) {
@@ -74,21 +89,35 @@ impl SimpleScratch {
         trim_vec(&mut self.heads, max_verts.saturating_mul(4));
         trim_vec(&mut self.entries, max_verts.saturating_mul(4));
         trim_vec(&mut self.order, max_verts);
+        trim_vec(&mut self.next_v, max_verts);
+        trim_vec(&mut self.in_seen, max_verts);
+        trim_vec(&mut self.visited, max_verts);
+        trim_vec(&mut self.rings, max_verts);
+        trim_vec(&mut self.ring_ranges, max_verts);
     }
 
     pub(super) fn clear_all(&mut self) {
-        self.segs = Vec::new();
-        self.heads = Vec::new();
-        self.entries = Vec::new();
-        self.order = Vec::new();
+        *self = Self::new();
+    }
+
+    #[inline]
+    fn clear_trace(&mut self) {
+        self.next_v.clear();
+        self.in_seen.clear();
+        self.visited.clear();
+        self.rings.clear();
+        self.ring_ranges.clear();
     }
 
     #[cfg(test)]
     pub(super) fn heap_bytes(&self) -> usize {
-        self.segs.capacity() * std::mem::size_of::<BndSeg>()
-            + self.heads.capacity() * std::mem::size_of::<u32>()
-            + self.entries.capacity() * std::mem::size_of::<GridEntry>()
-            + self.order.capacity() * std::mem::size_of::<u32>()
+        use std::mem::size_of;
+        self.segs.capacity() * size_of::<BndSeg>()
+            + (self.heads.capacity() + self.order.capacity()) * size_of::<u32>()
+            + self.entries.capacity() * size_of::<GridEntry>()
+            + (self.next_v.capacity() + self.rings.capacity()) * size_of::<usize>()
+            + (self.in_seen.capacity() + self.visited.capacity()) * size_of::<bool>()
+            + self.ring_ranges.capacity() * size_of::<(usize, usize)>()
     }
 }
 
@@ -180,7 +209,15 @@ pub(super) fn boundary_is_simple(
     if !bnd_b.is_empty() {
         push_ring_segs(verts, bnd_b, 1, &mut scratch.segs, &mut bounds, &mut sums);
     }
-    segs_are_simple(total, bounds, sums, scratch)
+    segs_are_simple(
+        total,
+        bounds,
+        sums,
+        &scratch.segs,
+        &mut scratch.heads,
+        &mut scratch.entries,
+        &mut scratch.order,
+    )
 }
 
 /// Checks an arbitrary set of traced AA boundary loops (encoded as `ring_ranges` slicing `rings`):
@@ -196,8 +233,22 @@ pub(super) fn traced_aa_boundary_is_simple(
     tris: &[([usize; 3], u32)],
     scratch: &mut SimpleScratch,
 ) -> bool {
+    let ok = trace_aa_boundary_is_simple(verts, tris, scratch);
+    scratch.clear_trace();
+    ok
+}
+
+fn trace_aa_boundary_is_simple(
+    verts: &[[f32; 2]],
+    tris: &[([usize; 3], u32)],
+    scratch: &mut SimpleScratch,
+) -> bool {
     let v_count = verts.len();
-    let (mut next_v, mut in_seen) = (vec![usize::MAX; v_count], vec![false; v_count]);
+    let SimpleScratch { next_v, in_seen, visited, rings, ring_ranges, .. } = scratch;
+    next_v.clear();
+    next_v.resize(v_count, usize::MAX);
+    in_seen.clear();
+    in_seen.resize(v_count, false);
     let mut aa_edge_count = 0usize;
 
     for &([a, b, c], mask) in tris {
@@ -219,9 +270,12 @@ pub(super) fn traced_aa_boundary_is_simple(
         return false;
     }
 
-    let mut visited = vec![false; v_count];
-    let mut rings = Vec::with_capacity(aa_edge_count);
-    let mut ring_ranges = Vec::with_capacity(4);
+    visited.clear();
+    visited.resize(v_count, false);
+    rings.clear();
+    rings.reserve(aa_edge_count);
+    ring_ranges.clear();
+    ring_ranges.reserve(4);
     let mut consumed = 0usize;
 
     for start in 0..v_count {
@@ -253,16 +307,15 @@ pub(super) fn traced_aa_boundary_is_simple(
         ring_ranges.push((r_start, r_len));
     }
 
-    consumed == aa_edge_count
-        && !ring_ranges.is_empty()
-        && boundary_loops_are_simple(verts, &rings, &ring_ranges, scratch)
+    if consumed != aa_edge_count || ring_ranges.is_empty() {
+        return false;
+    }
+    boundary_loops_are_simple(verts, scratch)
 }
-fn boundary_loops_are_simple(
-    verts: &[[f32; 2]],
-    rings: &[usize],
-    ring_ranges: &[(usize, usize)],
-    scratch: &mut SimpleScratch,
-) -> bool {
+
+fn boundary_loops_are_simple(verts: &[[f32; 2]], scratch: &mut SimpleScratch) -> bool {
+    let SimpleScratch { segs, heads, entries, order, rings, ring_ranges, .. } = scratch;
+    let (rings, ring_ranges) = (rings.as_slice(), ring_ranges.as_slice());
     if ring_ranges.is_empty() || ring_ranges.len() > u16::MAX as usize {
         return false;
     }
@@ -291,23 +344,25 @@ fn boundary_loops_are_simple(
         return false;
     }
 
-    scratch.segs.clear();
-    scratch.segs.reserve(total);
+    segs.clear();
+    segs.reserve(total);
     let mut bounds = [f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::NEG_INFINITY];
     let mut sums = [0.0f64; 2];
     for (ci, &(start, len)) in ring_ranges.iter().enumerate() {
-        push_ring_segs(verts, &rings[start..start + len], ci as u16, &mut scratch.segs, &mut bounds, &mut sums);
+        push_ring_segs(verts, &rings[start..start + len], ci as u16, segs, &mut bounds, &mut sums);
     }
-    segs_are_simple(total, bounds, sums, scratch)
+    segs_are_simple(total, bounds, sums, segs, heads, entries, order)
 }
 
 fn segs_are_simple(
     total: usize,
     bounds: [f64; 4],
     sums: [f64; 2],
-    scratch: &mut SimpleScratch,
+    segs: &[BndSeg],
+    heads: &mut Vec<u32>,
+    entries: &mut Vec<GridEntry>,
+    order: &mut Vec<u32>,
 ) -> bool {
-    let SimpleScratch { segs, heads, entries, order } = scratch;
     if total <= DIRECT_PAIR_MAX_V {
         let crosses =
             |(i, &si): (usize, &BndSeg)| segs[i + 1..].iter().any(|&sj| pair_touches(si, sj));
@@ -327,13 +382,12 @@ fn segs_are_simple(
     entries.clear();
     let max_entries = total.saturating_mul(12).saturating_add(256).min((u32::MAX - 1) as usize);
     let max_checks = total.saturating_mul(64).saturating_add(512);
-    let (segs_slice, mask) = (&segs[..], table_len - 1);
+    let mask = table_len - 1;
 
     let grid_status = {
-        let mut grid =
-            Grid { segs: segs_slice, heads, entries, mask, max_entries, max_checks, checks: 0 };
+        let mut grid = Grid { segs, heads, entries, mask, max_entries, max_checks, checks: 0 };
         let mut status = Visit::Ok;
-        'outer: for (i, &si) in segs_slice.iter().enumerate() {
+        'outer: for (i, &si) in segs.iter().enumerate() {
             let (x, y, e) = ((si.min_x, si.max_x), (si.min_y, si.max_y), TOUCH_EPS);
             let cells = [cell(x.0, 0, -e), cell(x.1, 0, e), cell(y.0, 1, -e), cell(y.1, 1, e)];
             if cells.iter().any(|c| !c.is_finite() || c.abs() > MAX_GRID_COORD) {
@@ -384,7 +438,7 @@ fn segs_are_simple(
             let use_y =
                 sums[1] * (max_x - min_x).max(1e-6) < sums[0] * (max_y - min_y).max(1e-6);
             let sweep_checks = total.saturating_mul(128).saturating_add(1024);
-            sweep_1d_is_simple(segs_slice, order, use_y, sweep_checks)
+            sweep_1d_is_simple(segs, order, use_y, sweep_checks)
         }
     }
 }
@@ -633,3 +687,7 @@ pub(super) fn point_seg_dist2(p: [f64; 2], a: [f64; 2], b: [f64; 2]) -> f64 {
     let (dx, dy) = (p[0] - proj[0], p[1] - proj[1]);
     dx * dx + dy * dy
 }
+
+#[cfg(test)]
+#[path = "simple_fast_tests.rs"]
+mod fast_tests;
