@@ -158,7 +158,7 @@ impl WebPFrames {
                 self.state = WebPFrameState::Done;
                 return Some(Err(ImageError("truncated WebP ANMF chunk".into())));
             };
-            let padded = size.checked_add(size & 1).unwrap_or(usize::MAX);
+            let padded = size.saturating_add(size & 1);
             let Some(next_pos) = hdr_end.checked_add(padded).filter(|&e| e <= self.riff_end) else {
                 self.state = WebPFrameState::Done;
                 return Some(Err(ImageError("truncated WebP ANMF chunk".into())));
