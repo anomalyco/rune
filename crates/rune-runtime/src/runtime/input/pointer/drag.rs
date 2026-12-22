@@ -168,7 +168,7 @@ impl RuntimeCore {
         let (x, y) = point.unwrap_or(at);
         let (dx, dy) = (x - at.0, y - at.1);
         let [lx, ly] = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => self.to_local(i, x, y),
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => self.to_local(i, x, y),
             _ => [held.drag.start_x + dx, held.drag.start_y + dy],
         };
         let screen = self.screen_at(x, y);

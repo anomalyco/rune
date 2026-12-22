@@ -301,7 +301,7 @@ impl RuntimeCore {
     }
 
     fn node_geometry_ready(&self, i: usize) -> bool {
-        self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id)
+        self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id)
     }
 
     fn queue_raw_touch_cancel(&mut self, c: ClaimedContact, time: f64) {

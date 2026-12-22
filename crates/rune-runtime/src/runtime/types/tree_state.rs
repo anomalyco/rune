@@ -81,6 +81,226 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     }
 }
 
+const BUILT_PREV_INLINE_CAP: usize = 4;
+
+/// Sparse map from `NodeSlot` to its `NodeId` at the last [`TreeState::note_built`].
+///
+/// Stores up to 4 diverged slots inline (strictly zero heap allocations for single-slot updates
+/// and `prune_exited`) and spills to a lazily boxed `HashMap` only when `>= 5` distinct slots
+/// diverge. Keys in `inline_slots[..inline_len]` and `overflow` stay strictly disjoint.
+struct SmallBuiltPrevIds {
+    inline_ids: [NodeId; BUILT_PREV_INLINE_CAP],
+    inline_slots: [u32; BUILT_PREV_INLINE_CAP],
+    overflow: Option<Box<HashMap<NodeSlot, NodeId>>>,
+    inline_len: u8,
+}
+
+impl SmallBuiltPrevIds {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            inline_ids: [NodeId(0); BUILT_PREV_INLINE_CAP],
+            inline_slots: [0; BUILT_PREV_INLINE_CAP],
+            overflow: None,
+            inline_len: 0,
+        }
+    }
+
+    #[inline(always)]
+    fn is_empty(&self) -> bool {
+        self.inline_len == 0 && self.overflow.as_deref().is_none_or(HashMap::is_empty)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        usize::from(self.inline_len) + self.overflow.as_deref().map_or(0, HashMap::len)
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.inline_len = 0;
+        if let Some(map) = self.overflow.as_deref_mut() {
+            map.clear();
+        }
+    }
+
+    #[inline]
+    fn drop_storage(&mut self) {
+        self.inline_len = 0;
+        self.overflow = None;
+    }
+
+    #[inline]
+    fn rest(&mut self) {
+        if let Some(map) = self.overflow.as_deref_mut() {
+            crate::runtime::rest::shrink_map(map, 16);
+        }
+    }
+
+    #[inline]
+    fn retained_bytes(&self) -> usize {
+        self.overflow.as_deref().map_or(0, |m| {
+            size_of::<HashMap<NodeSlot, NodeId>>().saturating_add(
+                m.capacity()
+                    .saturating_mul(size_of::<(NodeSlot, NodeId)>().saturating_add(1)),
+            )
+        })
+    }
+
+    #[inline]
+    fn inline_pos(&self, slot: NodeSlot) -> Option<usize> {
+        let len = usize::from(self.inline_len);
+        if len == 0 {
+            return None;
+        }
+        let su = u32::try_from(slot).ok()?;
+        self.inline_slots[..len].iter().position(|&s| s == su)
+    }
+
+    #[inline]
+    fn swap_remove_inline(&mut self, idx: usize) -> NodeId {
+        let last = usize::from(self.inline_len) - 1;
+        let removed = self.inline_ids[idx];
+        self.inline_slots[idx] = self.inline_slots[last];
+        self.inline_ids[idx] = self.inline_ids[last];
+        self.inline_len = last as u8;
+        removed
+    }
+
+    #[inline]
+    fn get(&self, slot: NodeSlot) -> Option<NodeId> {
+        if let Some(i) = self.inline_pos(slot) {
+            return Some(self.inline_ids[i]);
+        }
+        self.overflow
+            .as_deref()
+            .and_then(|m| if m.is_empty() { None } else { m.get(&slot).copied() })
+    }
+
+    /// Records a `slot` transition `old_id -> new_id` (caller guarantees `old_id != new_id`).
+    /// Returns `Some(prior)` when the map changed (`None` = inserted `old_id`, `Some(id)` =
+    /// existing entry matched `new_id` and was removed), or `None` when unchanged.
+    #[inline]
+    fn record_change(
+        &mut self,
+        slot: NodeSlot,
+        old_id: NodeId,
+        new_id: NodeId,
+    ) -> Option<Option<NodeId>> {
+        if let Some(i) = self.inline_pos(slot) {
+            return if self.inline_ids[i] == new_id {
+                Some(Some(self.swap_remove_inline(i)))
+            } else {
+                None
+            };
+        }
+        if let Some(map) = self.overflow.as_deref_mut()
+            && !map.is_empty()
+            && let std::collections::hash_map::Entry::Occupied(entry) = map.entry(slot)
+        {
+            return if *entry.get() == new_id {
+                Some(Some(entry.remove()))
+            } else {
+                None
+            };
+        }
+        let len = usize::from(self.inline_len);
+        if len < BUILT_PREV_INLINE_CAP
+            && let Ok(su) = u32::try_from(slot)
+        {
+            self.inline_slots[len] = su;
+            self.inline_ids[len] = old_id;
+            self.inline_len = (len + 1) as u8;
+        } else {
+            self.overflow
+                .get_or_insert_with(|| Box::new(HashMap::default()))
+                .insert(slot, old_id);
+        }
+        Some(None)
+    }
+
+    /// Restores `slot` to `prior` during [`TreeState::rollback_undo`].
+    #[inline]
+    fn restore(&mut self, slot: NodeSlot, prior: Option<NodeId>) {
+        match prior {
+            Some(id) => {
+                if let Some(i) = self.inline_pos(slot) {
+                    self.inline_ids[i] = id;
+                    return;
+                }
+                if let Some(map) = self.overflow.as_deref_mut()
+                    && !map.is_empty()
+                    && let Some(val) = map.get_mut(&slot)
+                {
+                    *val = id;
+                    return;
+                }
+                let len = usize::from(self.inline_len);
+                if len < BUILT_PREV_INLINE_CAP
+                    && let Ok(su) = u32::try_from(slot)
+                {
+                    self.inline_slots[len] = su;
+                    self.inline_ids[len] = id;
+                    self.inline_len = (len + 1) as u8;
+                } else {
+                    self.overflow
+                        .get_or_insert_with(|| Box::new(HashMap::default()))
+                        .insert(slot, id);
+                }
+            }
+            None => {
+                if let Some(i) = self.inline_pos(slot) {
+                    self.swap_remove_inline(i);
+                    return;
+                }
+                if let Some(map) = self.overflow.as_deref_mut()
+                    && !map.is_empty()
+                {
+                    map.remove(&slot);
+                }
+            }
+        }
+    }
+
+    fn find_slot(&self, id: NodeId) -> Option<NodeSlot> {
+        let len = usize::from(self.inline_len);
+        for i in 0..len {
+            if self.inline_ids[i] == id {
+                return Some(self.inline_slots[i] as NodeSlot);
+            }
+        }
+        self.overflow
+            .as_deref()
+            .and_then(|m| m.iter().find_map(|(&s, &old)| (old == id).then_some(s)))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn build_id_index(&self) -> HashMap<NodeId, NodeSlot> {
+        let mut map = HashMap::with_capacity_and_hasher(self.len(), Default::default());
+        let len = usize::from(self.inline_len);
+        for i in 0..len {
+            let slot = self.inline_slots[i] as NodeSlot;
+            let id = self.inline_ids[i];
+            if id != NodeId(0) {
+                map.entry(id)
+                    .and_modify(|s: &mut NodeSlot| *s = (*s).max(slot))
+                    .or_insert(slot);
+            }
+        }
+        if let Some(overflow) = self.overflow.as_deref() {
+            for (&slot, &id) in overflow {
+                if id != NodeId(0) {
+                    map.entry(id)
+                        .and_modify(|s: &mut NodeSlot| *s = (*s).max(slot))
+                        .or_insert(slot);
+                }
+            }
+        }
+        map
+    }
+}
+
 /// Retained node tree, id/key lookup tables and per-commit node capability flags.
 /// Ordered hot-first under `#[repr(C)]` so `nodes`, per-commit capability flags and `node_index`
 /// sit at offset 0 (landing inside `RuntimeCore`'s 128-byte `disp8` window).
@@ -133,12 +353,10 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// Some mounted or exiting node is secure itself or inside a `.secure()` subtree.
     #[doc(hidden)] pub has_secure_nodes: bool,
     #[doc(hidden)] pub node_index: NodeIndex,
-    /// The node ids the last build indexed its scratch by.
-    #[doc(hidden)] pub built_ids: Vec<NodeId>,
-    /// Bumped whenever `nodes` may be replaced or renumbered, and its value at the last build:
-    /// equal, `built_ids` still names `nodes` without comparing them.
+    /// Slot table length (`slots.len()`) at the last [`Self::note_built`].
+    built_slot_cap: usize,
+    /// Bumped whenever `nodes` may be replaced or renumbered.
     nodes_gen: u64,
-    built_nodes_gen: u64,
     #[doc(hidden)] pub next_id: u64,
     /// The node index the app's view returned when the playground is attached.
     app_root: usize,
@@ -221,15 +439,16 @@ fn reserve_quarter_octave_slow<T>(v: &mut Vec<T>, additional: usize) {
     /// cleared when `prune_path_ids()` strips parked entries so `parked_id_count()` never hides
     /// detached `Picked` paths.
     #[doc(hidden)] pub parked_paths_exact: bool,
-    /// Cached `built_matches` result while `nodes_gen != built_nodes_gen`, cleared by
-    /// `nodes_changed` and `note_built` (fits in `parked_paths_exact`'s tail padding).
-    built_matches_cache: std::cell::Cell<Option<bool>>,
-    #[cfg(any(test, feature = "test-helpers"))]
-    built_matches_scans: std::cell::Cell<u32>,
+    /// `true` after a non-identity `apply_slot_remap_table` ran while `built_slot_cap > 0`,
+    /// failing pre-compaction built-slot lookups closed until the next [`Self::note_built`].
+    built_compacted: bool,
     /// `rune.runtime.nodes` heap-breakdown lease (cold tail keeps hot fields inside `disp8`).
     nodes_gauge: procwatch::Lease,
     /// Reused pointer-dedup scratch for `retained_bytes_with_memo` so repeat `rest()` allocates 0.
     seen_scratch: std::cell::RefCell<HashSet<usize>>,
+    /// Sparse map of prior `NodeId`s for slots `< built_slot_cap` whose id changed since the last
+    /// [`Self::note_built`] (cold tail; 0 heap allocs when `<= 4` slots diverge).
+    built_prev_ids: SmallBuiltPrevIds,
 }
 
 /// Previous paint's hit/order/text-row metadata snapshot used by `update_hit_geom_gens`.
@@ -386,9 +605,8 @@ impl TreeState {
             has_released_text_layouts: false,
             node_index: NodeIndex::default(),
             path_ids: HashMap::default(),
-            built_ids: Vec::new(),
+            built_slot_cap: 0,
             nodes_gen: 0,
-            built_nodes_gen: u64::MAX,
             aspect_snap: Vec::new(),
             next_id: 1,
             app_root: 0,
@@ -424,11 +642,10 @@ impl TreeState {
             pinned_unmounted_paths: Vec::new(),
             retired_paths: Vec::new(),
             parked_paths_exact: true,
-            built_matches_cache: std::cell::Cell::new(None),
-            #[cfg(any(test, feature = "test-helpers"))]
-            built_matches_scans: std::cell::Cell::new(0),
+            built_compacted: false,
             nodes_gauge: procwatch::Lease::empty(&NODES_GAUGE),
             seen_scratch: std::cell::RefCell::new(HashSet::default()),
+            built_prev_ids: SmallBuiltPrevIds::new(),
         }
     }
 
@@ -543,6 +760,48 @@ impl TreeState {
             commit,
             lookups,
         );
+    }
+
+    /// Records a `slot` id transition against the last-built snapshot, logging the prior
+    /// delta entry in `undo` when present so [`Self::rollback_undo`] restores it exactly.
+    #[inline]
+    pub(crate) fn record_built_id_change(
+        &mut self,
+        slot: NodeSlot,
+        old_id: NodeId,
+        new_id: NodeId,
+        undo: Option<&mut CommitUndo>,
+    ) {
+        if self.built_compacted || slot >= self.built_slot_cap || old_id == new_id {
+            return;
+        }
+        if let Some(prior) = self.built_prev_ids.record_change(slot, old_id, new_id)
+            && let Some(u) = undo
+        {
+            u.record_built_prev_id(slot, prior);
+        }
+    }
+
+    /// Resets last-built slot tracking while retaining `built_prev_ids`'s overflow capacity.
+    #[inline]
+    pub(crate) fn clear_built_state(&mut self) {
+        self.built_slot_cap = 0;
+        self.built_compacted = false;
+        self.built_prev_ids.clear();
+    }
+
+    /// Resets last-built slot tracking and frees `built_prev_ids`'s overflow storage.
+    #[inline]
+    pub(crate) fn release_built_state(&mut self) {
+        self.built_slot_cap = 0;
+        self.built_compacted = false;
+        self.built_prev_ids.drop_storage();
+    }
+
+    /// Shrinks excess overflow capacity in `built_prev_ids` during idle rest.
+    #[inline]
+    pub(crate) fn rest_built_prev_ids(&mut self) {
+        self.built_prev_ids.rest();
     }
 
     /// `self.slots` changed without a commit: kept per-node answers no longer hold.

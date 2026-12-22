@@ -211,7 +211,7 @@ impl RuntimeCore {
             self.reveal_row(app, &ScrollReveal::into_view(None, snap.check.path.clone()), true, &[]);
             for vp in &snap.viewports {
                 if let Some(v) = self.tree.slot_of_id(vp.id) {
-                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.node(v).path, Some(vp.id));
+                    self.scroll.cancel_viewport(&self.tree.node(v).path, Some(vp.id));
                 }
             }
             self.step_scroll(0.0);
@@ -254,7 +254,7 @@ impl RuntimeCore {
                 continue;
             }
             if self.scroll.requests.owns(&vp_path) || self.scroll.scoped_anchors_skipped {
-                self.scroll.cancel_viewport(&self.tree.built_ids, &vp_path, Some(vp.id));
+                self.scroll.cancel_viewport(&vp_path, Some(vp.id));
             }
             if caret_dirty {
                 let Some(next) = self.caret_rect_f64(i) else { break };

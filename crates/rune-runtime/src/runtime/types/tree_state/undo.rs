@@ -141,6 +141,11 @@ impl TreeState {
             }
         }
 
+        // 8b. Replay `built_prev_ids` delta entries in reverse.
+        for (s, prev_id) in undo.built_prev_ids.drain(..).rev() {
+            self.built_prev_ids.restore(s, prev_id);
+        }
+
         // 9. Truncate slot-indexed buffers back to pre-commit length and clear padding bits.
         self.slots.truncate(saved_len);
         self.topo.truncate(saved_len);

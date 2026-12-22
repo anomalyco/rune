@@ -200,7 +200,7 @@ impl TreeState {
             .saturating_add(text_box_bytes)
             .saturating_add(extra_box_bytes)
             .saturating_add(cold_box_bytes)
-            .saturating_add(vec_cap_bytes(&self.built_ids))
+            .saturating_add(self.built_prev_ids.retained_bytes())
             .saturating_add(vec_cap_bytes(&self.aspect_snap))
             .saturating_add(vec_cap_bytes(&self.versioned_shape_nodes))
             .saturating_add(self.input_indices.retained_bytes())

@@ -130,11 +130,11 @@ fn typing_beside_mounted_scroll_list_avoids_per_offscreen_built_matches_scans() 
         let gen_delta = rt.core().tree.nodes_gen().wrapping_sub(gen_before);
         assert_eq!(sweeps_delta, 1, "unseen_before_and_after must run once on the typing frame");
         assert!(gen_delta >= 1 && gen_delta <= 4, "unexpected nodes_gen delta: {gen_delta}");
-        // One full comparison per bumped generation (unseen sweep after `sync_requested_focus`
-        // plus post-`finalize_apply` interaction check), never once per offscreen descendant.
-        assert!(
-            scans_delta >= 1 && scans_delta <= gen_delta as u32 && scans_delta <= 3,
-            "built_matches rescanned across offscreen nodes: scans_delta={scans_delta}, gen_delta={gen_delta}, offscreen_unseen={offscreen_unseen}",
+        // Sparse `built_prev_ids` tracks slot-id divergence incrementally, so `built_matches`
+        // runs in O(1) with zero full-tree scans across bumped generations.
+        assert_eq!(
+            scans_delta, 0,
+            "built_matches scanned unexpectedly: scans_delta={scans_delta}, gen_delta={gen_delta}, offscreen_unseen={offscreen_unseen}",
         );
     });
 }
@@ -232,13 +232,13 @@ fn fallback_spatial_offset_tracks_built_matches_invalidation_across_reorders() {
         assert_rect_eq(rt.core().offset_rect_for_presented(row_1, base_rect), base_rect, "reordered row-1");
         assert_rect_eq(rt.core().offset_rect_for_presented(row_2, base_rect), base_rect, "reordered row-2");
         assert!(!rt.core().tree.built_matches());
-        assert_eq!(rt.core().tree.built_matches_scans(), scans1 + 1);
+        assert_eq!(rt.core().tree.built_matches_scans(), scans1);
 
         swap_rows(&mut rt);
         let scans2 = rt.core().tree.built_matches_scans();
         assert_rect_eq(rt.core().offset_rect_for_presented(row_1, base_rect), expected_shifted, "restored row-1");
         assert!(rt.core().tree.built_matches());
         assert_rect_eq(rt.core().offset_rect_for_presented(row_2, base_rect), expected_shifted, "restored row-2");
-        assert_eq!(rt.core().tree.built_matches_scans(), scans2 + 1);
+        assert_eq!(rt.core().tree.built_matches_scans(), scans2);
     });
 }

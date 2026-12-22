@@ -652,7 +652,7 @@ impl RuntimeCore {
         let time = active.vel.clock_for(event_time, self.input_clock());
         let telemetry = self.pointer.drag_telemetry(active.last_drag.telemetry);
         let d = match live {
-            Some(i) if self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id) => {
+            Some(i) if self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id) => {
                 self.build_long_press_drag(
                     i,
                     Phase::Up,

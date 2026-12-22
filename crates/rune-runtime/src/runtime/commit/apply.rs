@@ -60,7 +60,7 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn apply(&mut self, app: &mut dyn AppDriver, measured: Measured, tx: &Tx) -> bool {
         // Keep deferred exterior anchor skips alive across a retained splice so a same-frame
         // follow-up commit (focus, keymap, selection unfreeze, or mount) can still recapture them
-        // against the pre-splice `built_ids` / `paint.drawn` after `finalize_apply` clears `built`.
+        // against the pre-splice `built_prev_ids` / `paint.drawn` after `finalize_apply` clears `built`.
         if measured.kind != relayout::CommitKind::Retained || !self.tree.built {
             self.scroll.clear_scoped_anchor_skips();
         }

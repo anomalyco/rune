@@ -609,7 +609,7 @@ impl RuntimeCore {
             while let Some(v) = cur.and_then(|p| self.tree.node(p).parent().filter(|_| self.tree.node(p).above.is_none())) {
                 cur = Some(v);
                 if self.tree.node(v).scroll.is_some() {
-                    self.scroll.cancel_viewport(&self.tree.built_ids, &self.tree.node(v).path, Some(self.tree.node(v).id));
+                    self.scroll.cancel_viewport(&self.tree.node(v).path, Some(self.tree.node(v).id));
                 }
             }
             return;
@@ -618,7 +618,7 @@ impl RuntimeCore {
             for (vl_path, v) in &self.commit.virtuals {
                 if element_path::in_scope(&path, Some(vl_path)) {
                     let id = self.tree.path_ids.get(v.scroll_path.as_str()).copied();
-                    self.scroll.cancel_viewport(&self.tree.built_ids, &v.scroll_path, id);
+                    self.scroll.cancel_viewport(&v.scroll_path, id);
                 }
             }
         }

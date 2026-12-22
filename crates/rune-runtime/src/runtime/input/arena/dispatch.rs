@@ -267,7 +267,7 @@ impl capture::PointerState {
 impl RuntimeCore {
     #[inline]
     fn arena_node_geometry_ready(&self, i: usize) -> bool {
-        self.tree.built || self.tree.built_ids.get(i) == Some(&self.tree.node(i).id)
+        self.tree.built || self.tree.built_id_at(i) == Some(self.tree.node(i).id)
     }
 
     fn arena_node_visible(&self, mut i: usize) -> bool {

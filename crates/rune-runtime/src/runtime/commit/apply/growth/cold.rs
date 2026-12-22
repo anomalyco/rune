@@ -34,15 +34,6 @@ pub(super) struct FoldRetarget<'a> {
 }
 
 #[inline]
-fn find_built_id(built_ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize> {
-    if built_ids.get(hint) == Some(&id) {
-        Some(hint)
-    } else {
-        built_ids.iter().position(|&built| built == id)
-    }
-}
-
-#[inline]
 fn find_present_by_path(tree: &types::TreeState, path: &str) -> Option<usize> {
     if tree.node_index.len() == tree.live_len() {
         tree.index_of_path(path).filter(|&i| tree.is_present(i))
@@ -363,7 +354,8 @@ impl RuntimeCore {
         let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == old_cap;
         let stuck_matches_built = !self.tree.built
             && !self.scroll.stuck.is_empty()
-            && self.tree.built_ids.len() == self.scroll.stuck.len();
+            && !self.tree.built_compacted()
+            && self.tree.built_slot_cap() == self.scroll.stuck.len();
         if !self.scroll.requests.has_keeps() || (!stuck_matches_nodes && !stuck_matches_built) { return None; }
         let row = &self.tree.node(j).path;
         let within = |path: &str| path.starts_with(row.as_str()) && path.as_bytes().get(row.len()) == Some(&b'/');
@@ -397,12 +389,13 @@ impl RuntimeCore {
         let header_id = self.tree.node(header).id;
         let was = if stuck_matches_nodes {
             old.old_slot_by_id(header_id, Some(header)).or_else(|| {
-                (self.tree.built_ids.len() == self.scroll.stuck.len())
-                    .then(|| find_built_id(&self.tree.built_ids, header, header_id))
+                (!self.tree.built_compacted()
+                    && self.tree.built_slot_cap() == self.scroll.stuck.len())
+                    .then(|| self.tree.built_slot_of_id(header, header_id))
                     .flatten()
             })?
         } else {
-            find_built_id(&self.tree.built_ids, header, header_id)?
+            self.tree.built_slot_of_id(header, header_id)?
         };
         let s = self.scroll.stuck[was][1];
         (s > 0.5).then(|| (s, hold.path.as_str().to_owned()))

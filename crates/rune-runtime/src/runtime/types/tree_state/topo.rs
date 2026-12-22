@@ -115,7 +115,6 @@ impl TreeState {
     #[doc(hidden)]
     pub fn nodes_changed(&mut self) {
         self.nodes_gen = self.nodes_gen.wrapping_add(1);
-        *self.built_matches_cache.get_mut() = None;
     }
 
     /// Bumped by [`Self::nodes_changed`]: unchanged, slots match what they were.
@@ -125,57 +124,101 @@ impl TreeState {
         self.nodes_gen
     }
 
+    /// Slot table length (`slots.len()`) recorded at the last [`Self::note_built`].
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn built_slot_cap(&self) -> usize {
+        self.built_slot_cap
+    }
+
+    /// Whether a non-identity [`Self::apply_slot_remap_table`] ran since the last
+    /// [`Self::note_built`], invalidating pre-compaction built-slot indices.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn built_compacted(&self) -> bool {
+        self.built_compacted
+    }
+
     /// Whether `slots` match the node ids the last build indexed its scratch by.
-    /// Dead tombstones hold `NodeId(0)` so the zip loop stays identical to dense storage.
+    /// Tracked incrementally via `built_prev_ids` so checks stay `O(1)` with zero scans.
     #[inline]
     #[doc(hidden)]
     pub fn built_matches(&self) -> bool {
-        let same = || {
-            self.slots.len() == self.built_ids.len()
-                && self
-                    .slots
-                    .iter()
-                    .zip(&self.built_ids)
-                    .all(|(n, &id)| n.id == id)
-        };
-        if self.nodes_gen == self.built_nodes_gen {
-            debug_assert!(
-                same(),
-                "slots changed since the build without `nodes_changed`"
-            );
-            return true;
+        !self.built_compacted
+            && self.slots.len() == self.built_slot_cap
+            && self.built_prev_ids.is_empty()
+    }
+
+    /// Returns the `NodeId` (or `NodeId(0)` for a tombstone) that occupied slot `s` at the last
+    /// [`Self::note_built`], or `None` if `s >= built_slot_cap()` or the tree was compacted.
+    #[inline]
+    #[doc(hidden)]
+    pub fn built_id_at(&self, s: usize) -> Option<NodeId> {
+        if self.built_compacted || s >= self.built_slot_cap {
+            return None;
         }
-        if let Some(matched) = self.built_matches_cache.get() {
-            return matched;
+        if let Some(prev) = self.built_prev_ids.get(s) {
+            return Some(prev);
         }
-        #[cfg(any(test, feature = "test-helpers"))]
-        self.built_matches_scans
-            .set(self.built_matches_scans.get().wrapping_add(1));
-        let matched = same();
-        self.built_matches_cache.set(Some(matched));
-        matched
+        Some(self.slots.get(s).map_or(NodeId(0), |n| n.id))
+    }
+
+    /// Resolves `id` to the slot it occupied at the last [`Self::note_built`], checking `hint`
+    /// and `node_index` in `O(1)` before scanning the sparse `built_prev_ids` delta.
+    #[inline]
+    #[doc(hidden)]
+    pub fn built_slot_of_id(&self, hint: usize, id: NodeId) -> Option<usize> {
+        if self.built_compacted || id == NodeId(0) {
+            return None;
+        }
+        if self.built_id_at(hint) == Some(id) {
+            return Some(hint);
+        }
+        if let Some(cur) = self.slot_of_id(id)
+            && cur != hint
+            && self.built_id_at(cur) == Some(id)
+        {
+            return Some(cur);
+        }
+        if self.built_prev_ids.is_empty() {
+            return None;
+        }
+        self.built_prev_ids.find_slot(id)
+    }
+
+    /// Number of slots currently tracked in the sparse `built_prev_ids` delta.
+    #[inline(always)]
+    pub(crate) fn built_prev_len(&self) -> usize {
+        self.built_prev_ids.len()
+    }
+
+    /// Scans the sparse `built_prev_ids` delta for a slot whose last-built id equals `id`.
+    #[inline]
+    pub(crate) fn find_built_prev_slot(&self, id: NodeId) -> Option<NodeSlot> {
+        self.built_prev_ids.find_slot(id)
+    }
+
+    /// Builds a reverse `NodeId -> NodeSlot` lookup map over the sparse `built_prev_ids` delta.
+    #[inline]
+    pub(crate) fn build_built_prev_id_index(&self) -> super::HashMap<NodeId, NodeSlot> {
+        self.built_prev_ids.build_id_index()
     }
 
     /// Records that a paint build indexed its scratch by the current `slots`.
     #[inline]
     #[doc(hidden)]
     pub fn note_built(&mut self) {
-        *self.built_matches_cache.get_mut() = None;
-        if self.nodes_gen == self.built_nodes_gen {
-            return;
-        }
-        self.built_ids.clear();
-        reserve_quarter_octave(&mut self.built_ids, self.slots.len());
-        self.built_ids.extend(self.slots.iter().map(|n| n.id));
-        self.built_nodes_gen = self.nodes_gen;
+        self.built_slot_cap = self.slots.len();
+        self.built_compacted = false;
+        self.built_prev_ids.clear();
     }
 
-    /// Number of full `slots`-vs-`built_ids` comparisons performed by [`Self::built_matches`].
+    /// Number of full slot comparisons performed by [`Self::built_matches`] (always `0`).
     #[cfg(any(test, feature = "test-helpers"))]
     #[inline]
     #[doc(hidden)]
     pub fn built_matches_scans(&self) -> u32 {
-        self.built_matches_scans.get()
+        0
     }
 
     #[inline(always)]
@@ -724,6 +767,10 @@ impl TreeState {
 
         self.live_count = new_live;
         self.present_count = new_present;
+        if self.built_slot_cap > 0 {
+            self.built_compacted = true;
+            self.built_prev_ids.clear();
+        }
         self.nodes_replaced();
         if was_topo_synced && self.topo.len() == self.slots.len() {
             self.topo_gen = self.nodes_gen;
@@ -943,5 +990,86 @@ mod tests {
         assert_eq!(tree.slot_cap(), 0);
         assert_eq!(tree.present_count(), 0);
         assert!(tree.root_origins.is_empty());
+    }
+
+    #[test]
+    fn built_prev_ids_tracks_spill_swap_back_and_rollback_undo() {
+        let mut tree = TreeState::new();
+        let mut undo = crate::runtime::types::CommitUndo::default();
+        let mut delta = crate::runtime::types::CommitDelta::default();
+        for s in 0..8usize {
+            tree.insert_slot(s, bare_node(100 + s as u64, None), None, &mut undo, &mut delta);
+        }
+        undo.clear();
+        delta.clear();
+        tree.note_built();
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_slot_cap(), 8);
+        assert_eq!(tree.built_prev_len(), 0);
+
+        // Diverge 2 slots (stays inline, 0 overflow heap bytes).
+        tree.update_slot(1, bare_node(201, None), &mut undo, &mut delta);
+        tree.remove_slot(2, &mut undo, &mut delta);
+        undo.clear();
+        delta.clear();
+        assert!(!tree.built_matches());
+        assert_eq!(tree.built_prev_len(), 2);
+        assert_eq!(tree.built_prev_ids.retained_bytes(), 0);
+        assert_eq!(tree.built_id_at(1), Some(NodeId(101)));
+        assert_eq!(tree.built_id_at(2), Some(NodeId(102)));
+        assert_eq!(tree.built_slot_of_id(99, NodeId(101)), Some(1));
+        assert_eq!(tree.built_slot_of_id(99, NodeId(102)), Some(2));
+        assert_eq!(tree.built_slot_of_id(99, NodeId(105)), Some(5));
+
+        // Tentative commit: restore slot 1 back to 101, then mutate again, and spill past 4 inline entries.
+        undo.save_scalars(tree.slot_cap(), tree.root_slot(), tree.app_root(), tree.present_count(), tree.live_len());
+        tree.update_slot(1, bare_node(101, None), &mut undo, &mut delta);
+        tree.update_slot(1, bare_node(301, None), &mut undo, &mut delta);
+        tree.update_slot(3, bare_node(203, None), &mut undo, &mut delta);
+        tree.update_slot(4, bare_node(204, None), &mut undo, &mut delta);
+        tree.update_slot(5, bare_node(205, None), &mut undo, &mut delta);
+        tree.update_slot(6, bare_node(206, None), &mut undo, &mut delta);
+        tree.insert_slot(8, bare_node(108, None), None, &mut undo, &mut delta);
+        assert_eq!(tree.built_prev_len(), 6);
+        assert!(tree.built_prev_ids.retained_bytes() > 0);
+        assert_eq!(tree.built_id_at(8), None);
+        assert_eq!(tree.built_slot_of_id(99, NodeId(106)), Some(6));
+
+        // Rollback restores exact pre-tentative delta (only slots 1 and 2 diverged).
+        tree.rollback_undo(&mut undo);
+        delta.clear();
+        assert_eq!(tree.slot_cap(), 8);
+        assert_eq!(tree.built_prev_len(), 2);
+        assert_eq!(tree.built_id_at(1), Some(NodeId(101)));
+        assert_eq!(tree.built_id_at(2), Some(NodeId(102)));
+        assert_eq!(tree.built_id_at(6), Some(NodeId(106)));
+        assert_eq!(tree.node(1).id, NodeId(201));
+        assert!(!tree.is_alive(2));
+
+        // Reinsert slot 2 as exiting with original id and restore slot 1 -> back to exact match.
+        tree.reinsert_exiting_slot(2, bare_node(102, None), None, [0.0, 0.0], &mut delta);
+        tree.update_slot(1, bare_node(101, None), &mut undo, &mut delta);
+        undo.clear();
+        delta.clear();
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_prev_len(), 0);
+
+        // Free exiting slot 2 (simulating prune_exited) records prior id 102 inline.
+        let freed = tree.free_slot(2);
+        assert_eq!(freed.id, NodeId(102));
+        tree.node_index.remove(&NodeId(102));
+        tree.exiting_slots_mut().clear();
+        assert!(!tree.built_matches());
+        assert_eq!(tree.built_id_at(2), Some(NodeId(102)));
+        assert_eq!(tree.built_slot_of_id(99, NodeId(102)), Some(2));
+        assert!(!tree.has_exiting());
+
+        // `note_built()` resets cap and clears delta; `release_built_state()` frees overflow storage.
+        tree.note_built();
+        assert!(tree.built_matches());
+        assert_eq!(tree.built_id_at(2), Some(NodeId(0)));
+        tree.release_built_state();
+        assert_eq!(tree.built_slot_cap(), 0);
+        assert_eq!(tree.built_prev_ids.retained_bytes(), 0);
     }
 }

@@ -434,7 +434,7 @@ fn scoped_anchor_capture_cancel_viewport_and_unbuilt_capture_restore() {
 
     {
         let core = rt.core_mut();
-        core.scroll.cancel_viewport(&core.tree.built_ids, "root/dirty-outer-2", Some(pref_id));
+        core.scroll.cancel_viewport("root/dirty-outer-2", Some(pref_id));
     }
     assert!(rt.core().scroll.scoped_anchors_skipped);
     assert_eq!(rt.core().scroll.scoped_anchor_skips.len(), 2);

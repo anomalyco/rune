@@ -10,67 +10,42 @@ mod cold;
 type ArrivalMap<'a> = HashMap<&'a str, (usize, bool, &'a Rc<str>)>;
 
 const LAZY_INDEX_MIN_LEN: usize = 9;
-#[cfg(test)]
-const NODE_SCAN_MISS_LIMIT: usize = 1;
 const ID_SCAN_MISS_LIMIT: usize = 2;
 
-/// Per-call `NodeId -> usize` lookup (zero rest residency): direct-index hint, bounded reverse
-/// scan on early misses or tiny slices, then lazy `FxHashMap`. Assumes per-snapshot `NodeId`
-/// uniqueness on hint hit (matching `NodeIndex` and `painted_source`); misses keep last-wins.
+/// Per-call `NodeId -> built NodeSlot` lookup (zero rest residency): checks the slot hint and
+/// live `node_index` in `O(1)`, then scans `TreeState`'s sparse `built_prev_ids` delta on early
+/// misses or tiny deltas before promoting to a lazy reverse map over `built_prev_ids` only.
 #[derive(Default)]
-struct LazyIdIndex { map: Option<HashMap<NodeId, usize>>, misses: usize }
+struct LazyBuiltIndex { map: Option<HashMap<NodeId, usize>>, misses: usize }
 
-impl LazyIdIndex {
-    #[inline] fn as_map(&self) -> Option<&HashMap<NodeId, usize>> { self.map.as_ref() }
-    fn get_or_build_ids(&mut self, ids: &[NodeId]) -> &HashMap<NodeId, usize> {
-        self.map.get_or_insert_with(|| build_id_map(ids))
-    }
+impl LazyBuiltIndex {
     #[cfg(test)]
-    #[inline] fn get_node(&mut self, nodes: &[Node], hint: usize, id: NodeId) -> Option<usize> {
-        if nodes.get(hint).is_some_and(|n| n.id == id) { return Some(hint); }
-        if nodes.is_empty() { return None; }
-        if let Some(map) = &self.map { return map.get(&id).copied(); }
-        if nodes.len() < LAZY_INDEX_MIN_LEN || self.misses < NODE_SCAN_MISS_LIMIT {
-            self.misses = self.misses.saturating_add(1);
-            return nodes.iter().rposition(|n| n.id == id);
+    #[inline] fn as_map(&self) -> Option<&HashMap<NodeId, usize>> { self.map.as_ref() }
+    #[inline] fn get(&mut self, tree: &types::TreeState, hint: usize, id: NodeId) -> Option<usize> {
+        if tree.built_compacted() || id == NodeId(0) { return None; }
+        if tree.built_id_at(hint) == Some(id) { return Some(hint); }
+        if let Some(cur) = tree.slot_of_id(id)
+            && cur != hint
+            && tree.built_id_at(cur) == Some(id)
+        {
+            return Some(cur);
         }
-        self.map.get_or_insert_with(|| build_node_map(nodes)).get(&id).copied()
-    }
-    #[inline] fn get_id(&mut self, ids: &[NodeId], hint: usize, id: NodeId) -> Option<usize> {
-        if ids.get(hint) == Some(&id) { return Some(hint); }
-        if ids.is_empty() { return None; }
+        let prev_len = tree.built_prev_len();
+        if prev_len == 0 { return None; }
         if let Some(map) = &self.map { return map.get(&id).copied(); }
-        if ids.len() < LAZY_INDEX_MIN_LEN || self.misses < ID_SCAN_MISS_LIMIT {
+        if prev_len < LAZY_INDEX_MIN_LEN || self.misses < ID_SCAN_MISS_LIMIT {
             self.misses = self.misses.saturating_add(1);
-            return ids.iter().rposition(|&existing| existing == id);
+            return tree.find_built_prev_slot(id);
         }
-        self.map.get_or_insert_with(|| build_id_map(ids)).get(&id).copied()
+        self.map.get_or_insert_with(|| tree.build_built_prev_id_index()).get(&id).copied()
     }
-}
-
-#[cfg(test)]
-#[cold] #[inline(never)]
-fn build_node_map(nodes: &[Node]) -> HashMap<NodeId, usize> {
-    let mut map = HashMap::with_capacity_and_hasher(nodes.len(), Default::default());
-    for (k, n) in nodes.iter().enumerate() { map.insert(n.id, k); }
-    map
-}
-
-#[cold] #[inline(never)]
-fn build_id_map(ids: &[NodeId]) -> HashMap<NodeId, usize> {
-    let mut map = HashMap::with_capacity_and_hasher(ids.len(), Default::default());
-    for (k, &id) in ids.iter().enumerate() { map.insert(id, k); }
-    map
 }
 
 /// A poll can insert or remove rows before input commits in the same frame.
 /// Layout belongs to the current nodes, but the source's rect and its parent's
 /// clip still belong to the last paint. Never borrow a different node's slot.
 fn painted_source(tree: &types::TreeState, paint: &paint_state::PaintState, i: usize, scale: f32) -> Option<([f32; 4], [f32; 4])> {
-    let built = |j: usize| {
-        let id = tree.node(j).id;
-        if tree.built_ids.get(j) == Some(&id) { Some(j) } else { tree.built_ids.iter().position(|&old| old == id) }
-    };
+    let built = |j: usize| tree.built_slot_of_id(j, tree.node(j).id);
     let (oi, raw) = { let oi = built(i)?; (oi, *paint.drawn.get(oi)?) };
     let rect = if raw == [0.0; 4] { raw } else { crate::runtime::elements::spatial_offset_xywh_from(paint, scale, oi, raw) };
     let parent = tree.node(i).parent().and_then(built);
@@ -216,7 +191,7 @@ impl tracks::MotionState {
         new_geom: types::NodeGeom<'_>,
     ) {
         let (tree, old_view, paint, tx, root_dy, scale) = (env.tree, env.old, env.paint, env.tx, env.root_dy, env.scale);
-        let mut built_index = LazyIdIndex::default();
+        let mut built_index = LazyBuiltIndex::default();
         // Descendants first: matching an element unmounts its old subtree, matched ones included.
         for (key, from) in prev_matched.into_iter().rev() {
             let Some(i) = matched_arrival_index(by_id, &key, from, tree, scene) else { continue };
@@ -229,11 +204,11 @@ impl tracks::MotionState {
             // (a glide's poll before the key that closes it) leaves in place, so look nodes up by id.
             let direct_parent = from_node.parent();
             let from_parent_direct = direct_parent.and_then(|p| {
-                old_view.old_node(p).and_then(|pn| built_index.get_id(&tree.built_ids, p, pn.id))
+                old_view.old_node(p).and_then(|pn| built_index.get(tree, p, pn.id))
             });
             let from_parent_built = from_parent_direct.or_else(|| {
                 std::iter::successors(direct_parent.and_then(|p| old_view.old_parent_of(p)), |&p| old_view.old_parent_of(p))
-                    .find_map(|p| old_view.old_node(p).and_then(|pn| built_index.get_id(&tree.built_ids, p, pn.id)))
+                    .find_map(|p| old_view.old_node(p).and_then(|pn| built_index.get(tree, p, pn.id)))
             });
             let from_parent_inh = from_parent_direct.and_then(|k| paint.inh_scratch.get(k)).copied();
             let from_spatial_off = flight_clip::spatial_child_offset_pt(from_parent_direct, paint, scale);
@@ -254,7 +229,7 @@ impl tracks::MotionState {
             } else {
                 None
             };
-            let from_built = built_index.get_id(&tree.built_ids, from_i, from);
+            let from_built = built_index.get(tree, from_i, from);
             let row = from_built.and_then(|k| paint.row_dy.get(k)).copied().unwrap_or(0.0);
             let flight_anim = matched_flight_anim(to_node, tx);
             let rest_fill = from_node.vis.fill;
@@ -262,8 +237,7 @@ impl tracks::MotionState {
             let opacity = scene.get(from, prop::OPACITY);
             let anim = LayoutAnim::new(flight_anim).screen();
             if self.flying.iter().any(|f| f.0 == from) && !self.launches.launched(from) {
-                let built = built_index.get_or_build_ids(&tree.built_ids);
-                cold::match_geometry_from_flight(env, scene, built, cold::MidFlightArgs { from, to, from_i, from_parent_inh, from_spatial_off, row, anim });
+                cold::match_geometry_from_flight(env, scene, from_built, cold::MidFlightArgs { from, to, from_i, from_parent_inh, from_spatial_off, row, anim });
             } else {
                 let (scale, anchor, anchor_to) = if self.launches.launched(from) {
                     from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).still)
@@ -293,19 +267,15 @@ impl tracks::MotionState {
                 );
             }
             let (from_path, to_path) = (from_node.path.as_str(), to_node.path.as_str());
-            if let Some(built) = built_index.as_map() {
-                cold::record_matched_handovers(self, scene, built, paint, (from_path, to_path), scale);
-            } else {
-                for h in scene.take_handovers() {
-                    let start = [h.start.x, h.start.y, h.start.w, h.start.h];
-                    let from_k = if h.from == from { from_built } else { built_index.get_id(&tree.built_ids, from_i, h.from) };
-                    let from_rect = from_k
-                        .and_then(|k| paint.drawn.get(k).map(|&d| crate::runtime::elements::spatial_offset_xywh_from(paint, scale, k, d)))
-                        .unwrap_or(start);
-                    self.record_handover(tracks::RecordedHandover {
-                        from_path: from_path.to_owned(), to_path: to_path.to_owned(), to_id: h.to, from_rect, start_rect: start,
-                    });
-                }
+            for h in scene.take_handovers() {
+                let start = [h.start.x, h.start.y, h.start.w, h.start.h];
+                let from_k = if h.from == from { from_built } else { built_index.get(tree, from_i, h.from) };
+                let from_rect = from_k
+                    .and_then(|k| paint.drawn.get(k).map(|&d| crate::runtime::elements::spatial_offset_xywh_from(paint, scale, k, d)))
+                    .unwrap_or(start);
+                self.record_handover(tracks::RecordedHandover {
+                    from_path: from_path.to_owned(), to_path: to_path.to_owned(), to_id: h.to, from_rect, start_rect: start,
+                });
             }
             let live = |p: crate::live::Property| to_node.live.iter().any(|b| b.property == p);
             if fill != to_node.vis.fill && !live(crate::live::Property::Fill) {
@@ -432,7 +402,7 @@ impl tracks::MotionState {
             for LaunchEffect::Mount { attempt, .. } in mounts { self.launches.miss(attempt, reason, tracing); }
             return;
         }
-        let mut built_index = LazyIdIndex::default();
+        let mut built_index = LazyBuiltIndex::default();
         for mount in mounts {
             let LaunchEffect::Mount { attempt, source, receiver, target, from, from_clip, source_rect, from_fill, gate, clearance } = mount;
             let Some(i) = tree.walk_present_nodes().find_map(|(i, n)| crate::flight::selects(&target, &n.path, n.key.as_deref()).then_some(i)) else {
@@ -461,7 +431,7 @@ impl tracks::MotionState {
             // from the last build, which a commit earlier in the same frame leaves in place.
             let (mut shift, mut zoom) = ([0.0; 2], (1.0, [0.0; 2], [0.0; 2]));
             if let Some(h) = std::iter::successors(tree.parent_of(i), |&p| tree.parent_of(p))
-                .find_map(|p| built_index.get_id(&tree.built_ids, p, tree.node(p).id))
+                .find_map(|p| built_index.get(tree, p, tree.node(p).id))
                 .and_then(|k| paint.inh_scratch.get(k))
             {
                 let c = paint.inh_cold_of(h);
@@ -687,56 +657,73 @@ mod tests {
     }
 
     #[test]
-    fn lazy_index_skips_map_on_aligned_empty_and_small_slices() {
-        let mut idx = LazyIdIndex::default();
-        assert_eq!(idx.get_id(&[], 0, NodeId(1)), None);
+    fn lazy_index_skips_map_on_aligned_empty_and_small_deltas() {
+        let mut tree = types::TreeState::new();
+        let mut idx = LazyBuiltIndex::default();
+        assert_eq!(idx.get(&tree, 0, NodeId(1)), None);
+        assert_eq!(idx.get(&tree, 0, NodeId(0)), None);
         assert!(idx.as_map().is_none());
 
-        let small = [NodeId(1), NodeId(7), NodeId(3), NodeId(7), NodeId(5), NodeId(6), NodeId(8), NodeId(9)];
+        for i in 0..12u64 {
+            let id = NodeId(10 + i);
+            let s = tree.push_node_for_test(bare_node(id.0));
+            tree.node_index.insert(id, s);
+        }
+        tree.note_built();
+        for i in 0..12usize {
+            assert_eq!(idx.get(&tree, i, NodeId(10 + i as u64)), Some(i));
+            assert_eq!(idx.get(&tree, 99, NodeId(10 + i as u64)), Some(i));
+        }
+        assert!(idx.as_map().is_none());
+
+        tree.swap_slots_for_test(1, 7);
+        tree.node_index.insert(NodeId(11), 7);
+        tree.node_index.insert(NodeId(17), 1);
         for _ in 0..4 {
-            assert_eq!(idx.get_id(&small, 99, NodeId(7)), Some(3));
+            assert_eq!(idx.get(&tree, 99, NodeId(11)), Some(1));
+            assert_eq!(idx.get(&tree, 99, NodeId(17)), Some(7));
         }
         assert!(idx.as_map().is_none());
 
-        let mut aligned = LazyIdIndex::default();
-        let ids: Vec<NodeId> = (10..22).map(NodeId).collect();
-        for (i, &id) in ids.iter().enumerate() {
-            assert_eq!(aligned.get_id(&ids, i, id), Some(i));
+        tree.swap_slots_for_test(1, 7);
+        tree.node_index.insert(NodeId(11), 1);
+        tree.node_index.insert(NodeId(17), 7);
+        assert!(tree.built_matches());
+    }
+
+    #[test]
+    fn lazy_index_promotes_lazily_and_fails_closed_on_compaction() {
+        let mut tree = types::TreeState::new();
+        for i in 0..12u64 {
+            let id = NodeId(1 + i);
+            let s = tree.push_node_for_test(bare_node(id.0));
+            tree.node_index.insert(id, s);
         }
-        assert!(aligned.as_map().is_none());
-    }
+        tree.note_built();
+        tree.truncate_slots_for_test(0);
+        tree.node_index.rebuild(0);
 
-    #[test]
-    fn lazy_index_promotes_lazily_and_keeps_last_wins() {
-        let mut ids: Vec<NodeId> = (1..13).map(NodeId).collect();
-        ids[1] = NodeId(42);
-        ids[9] = NodeId(42);
-        let mut idx = LazyIdIndex::default();
-        assert_eq!(idx.get_id(&ids, 99, NodeId(42)), Some(9));
+        let mut idx = LazyBuiltIndex::default();
+        assert_eq!(idx.get(&tree, 99, NodeId(10)), Some(9));
         assert!(idx.as_map().is_none());
-        assert_eq!(idx.get_id(&ids, 99, NodeId(42)), Some(9));
+        assert_eq!(idx.get(&tree, 99, NodeId(10)), Some(9));
         assert!(idx.as_map().is_none());
-        assert_eq!(idx.get_id(&ids, 99, NodeId(42)), Some(9));
+        assert_eq!(idx.get(&tree, 99, NodeId(10)), Some(9));
         assert!(idx.as_map().is_some());
-        assert_eq!(idx.get_id(&ids, 99, NodeId(777)), None);
+        assert_eq!(idx.get(&tree, 99, NodeId(777)), None);
+        assert_eq!(idx.get(&tree, 2, NodeId(3)), Some(2));
 
-        let first = std::ptr::from_ref(idx.get_or_build_ids(&ids));
-        let second = std::ptr::from_ref(idx.get_or_build_ids(&ids));
-        assert_eq!(first, second);
-    }
-
-    #[test]
-    fn lazy_node_index_promotes_after_single_miss() {
-        let mut nodes: Vec<Node> = (1..13).map(bare_node).collect();
-        nodes[2].id = NodeId(55);
-        nodes[10].id = NodeId(55);
-        let mut idx = LazyIdIndex::default();
-        assert_eq!(idx.get_node(&nodes, 4, NodeId(5)), Some(4));
-        assert!(idx.as_map().is_none());
-        assert_eq!(idx.get_node(&nodes, 99, NodeId(55)), Some(10));
-        assert!(idx.as_map().is_none());
-        assert_eq!(idx.get_node(&nodes, 99, NodeId(55)), Some(10));
-        assert!(idx.as_map().is_some());
-        assert_eq!(idx.get_node(&nodes, 99, NodeId(888)), None);
+        let mut compacted = types::TreeState::new();
+        let s0 = compacted.push_node_for_test(bare_node(1));
+        let s1 = compacted.push_node_for_test(bare_node(2));
+        compacted.node_index.insert(NodeId(1), s0);
+        compacted.node_index.insert(NodeId(2), s1);
+        compacted.note_built();
+        compacted.apply_slot_remap_table(&[1, 0], 2);
+        assert!(compacted.built_compacted());
+        assert!(!compacted.built_matches());
+        let mut idx2 = LazyBuiltIndex::default();
+        assert_eq!(idx2.get(&compacted, 0, NodeId(1)), None);
+        assert_eq!(idx2.get(&compacted, 1, NodeId(1)), None);
     }
 }
