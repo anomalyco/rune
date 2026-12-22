@@ -22,6 +22,25 @@ fn marked(el: El, key: &str, marks: Marks<'_>) -> El {
     }
 }
 
+/// Formats a hover-group label key (`"t{index}"`) into a stack buffer without heap allocation.
+#[inline]
+fn fmt_hover_label_key(index: usize, buf: &mut [u8; 24]) -> &str {
+    const _: () = assert!(usize::BITS <= 64);
+    let mut n = index;
+    let mut pos = buf.len();
+    loop {
+        pos -= 1;
+        buf[pos] = b'0' + (n % 10) as u8;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    pos -= 1;
+    buf[pos] = b't';
+    core::str::from_utf8(&buf[pos..]).unwrap_or("")
+}
+
 impl Kind {
     /// How a piece of this kind enters while its diagram streams in.
     pub(crate) fn enter(self) -> Transition {
@@ -66,7 +85,7 @@ impl Piece {
                 }
             }
             let mut node = canvas(shape)
-                .key(self.key.clone())
+                .key(self.key.as_str())
                 .absolute(0.0, 0.0)
                 .offset(self.at[0] * scale, self.at[1] * scale)
                 .size(self.size[0], self.size[1])
@@ -78,7 +97,7 @@ impl Piece {
             return node;
         }
         canvas(self.shape.clone())
-            .key(self.key.clone())
+            .key(self.key.as_str())
             .absolute(0.0, 0.0)
             .offset(self.at[0] * scale, self.at[1] * scale)
             .size(self.size[0] * scale, self.size[1] * scale)
@@ -162,7 +181,7 @@ impl Scene {
         };
         self.title.as_ref().map(|title| {
             marked(
-                text(title.clone())
+                text(title.as_str())
                     .key("title")
                     .font(title_font(paint))
                     .color(paint.text)
@@ -190,20 +209,14 @@ impl Scene {
         // A straight interpolation puts the label over both ports halfway through
         // a right-angle turn. Open the new ranks before closing the old ones.
         // Keys embed user-authored Mermaid node IDs (and `edge::*` expects SipHash maps), so keep
-        // `std::collections::HashMap` for HashDoS resistance and pre-size to avoid rehashes.
-        let node_cap = if card {
-            self.pieces.iter().filter(|p| p.kind == Some(Kind::Node)).count()
-        } else {
-            0
-        };
-        let mut nodes: HashMap<&str, &Piece> = HashMap::with_capacity(node_cap);
-        if node_cap > 0 {
-            nodes.extend(
-                self.pieces
-                    .iter()
-                    .filter(|p| p.kind == Some(Kind::Node))
-                    .map(|p| (p.key.as_str(), p)),
-            );
+        // `std::collections::HashMap` for HashDoS resistance and populate in a single pass.
+        let mut nodes: HashMap<edge::NodeLookupKey<'_>, &Piece> = HashMap::new();
+        if card {
+            for p in &self.pieces {
+                if p.kind == Some(Kind::Node) {
+                    nodes.insert(edge::node_lookup_key(p.key.as_str()), p);
+                }
+            }
         }
         let rank = self.rank_motion();
         let fitted = |e: El, frame| {
@@ -224,25 +237,16 @@ impl Scene {
                 .origin(0.0, 0.0).scale(scale).transition(Transition::none()).a11y_hidden();
             body = body.child(fitted(unit, rank));
         }
-        // Edge-label keys also embed user-authored Mermaid IDs, so keep SipHash and pre-size.
-        let tag_cap = if card {
-            self.label_keys
-                .iter()
-                .take(self.labels.len())
-                .filter(|(key, kind)| *kind == Some(Kind::Edge) && key.ends_with(".t0"))
-                .count()
-        } else {
-            0
-        };
-        let mut tags = HashMap::with_capacity(tag_cap);
-        if tag_cap > 0 {
-            tags.extend(
-                self.label_keys
-                    .iter()
-                    .zip(&self.labels)
-                    .filter(|((_, kind), _)| *kind == Some(Kind::Edge))
-                    .filter_map(|((key, _), label)| Some((key.strip_suffix(".t0")?, edge::Tag::new(label)))),
-            );
+        // Edge-label keys also embed user-authored Mermaid IDs, so keep SipHash in a single pass.
+        let mut tags = HashMap::new();
+        if card {
+            for ((key, kind), label) in self.label_keys.iter().zip(&self.labels) {
+                if *kind == Some(Kind::Edge)
+                    && let Some(id) = key.strip_suffix(".t0")
+                {
+                    tags.insert(id, edge::Tag::new(label));
+                }
+            }
         }
         for p in &self.pieces {
             // Shapes and lines draw what the labels and the figure's description say.
@@ -257,7 +261,7 @@ impl Scene {
         }
         let label = |l: &Label, color: Color| {
             // A point of slack so rounding never breaks a measured line.
-            let mut t = text(l.text.clone())
+            let mut t = text(l.text.as_str())
                 .font(l.font)
                 .color(color)
                 .align(l.align)
@@ -288,7 +292,7 @@ impl Scene {
                 .offset((l.at[0] - 1.0 - lane[0]) * scale, (l.at[1] - lane[1]) * scale)
                 .origin(0.0, 0.0)
                 .scale(scale)
-                .key(key.clone());
+                .key(key.as_str());
             let arrival = |e: El| {
                 let e = e.transition(still(enter));
                 if streaming && delay > 0.0 { e.enter_delay(delay) } else { e }
@@ -307,7 +311,7 @@ impl Scene {
             if card && *kind == Some(Kind::Node) {
                 // Keep a node's text on the same solid paper as its outline. A connector
                 // (including the chip) passing under that node cannot show through the text.
-                if let Some(node) = key.strip_suffix(".t0").and_then(|id| nodes.get(id))
+                if let Some(node) = key.strip_suffix(".t0").and_then(|id| nodes.get(&edge::node_lookup_key(id)))
                     && let [rune::shape::Op::Fill { color, .. } | rune::shape::Op::FillDiagram { color, .. },
                         rune::shape::Op::Stroke { .. }] = node.shape.ops.as_slice()
                     && color.a == 1.0
@@ -340,12 +344,13 @@ impl Scene {
                         .size(w, h)
                         .transition(Transition::none()),
                 );
+            let mut hover_key_buf = [0u8; 24];
             for &i in &s.labels {
                 if let Some(l) = self.labels.get(i) {
                     let t = marked(label(l, self.lit), &self.label_keys[i].0, marks);
                     glow = glow.child(
                         t.absolute(l.at[0] - 1.0, l.at[1])
-                            .key(format!("t{i}"))
+                            .key(fmt_hover_label_key(i, &mut hover_key_buf))
                             .transition(Transition::none()),
                     );
                 }
@@ -359,7 +364,7 @@ impl Scene {
                 Transition::none()
             };
             body = body.child(
-                el().key(s.key.clone()).paint_order(3)
+                el().key(s.key.as_str()).paint_order(3)
                     .absolute(0.0, 0.0)
                     .offset(r[0] * scale, r[1] * scale)
                     .size(r[2] * scale, r[3] * scale)
@@ -375,3 +380,7 @@ impl Scene {
             .child(body)
     }
 }
+
+#[cfg(test)]
+#[path = "scene_fast_tests.rs"]
+mod scene_fast_tests;

@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use rune::{Color, LineCap, Shape, shape::Op};
 
-use super::{Piece, project, resolve_ends, strip_turned};
+use super::{NodeLookupKey, Piece, node_lookup_key, project, resolve_ends, strip_turned};
 use crate::canvas::model::Kind;
 
 fn node_piece(key: &str, at: [f32; 2], size: [f32; 2]) -> Piece {
@@ -52,13 +52,10 @@ fn resolve_ends_tracks_turned_edges_parallel_runs_tilde_ids_and_turned_node_keys
     let n_a = node_piece("n:A", [10.0, 0.0], [40.0, 20.0]);
     let n_b = node_piece("n:B", [10.0, 80.0], [40.0, 20.0]);
     let n_bt = node_piece("n:B~1", [60.0, 80.0], [40.0, 20.0]);
-    let nodes: HashMap<&str, &Piece> = [
-        (n_a.key.as_str(), &n_a),
-        (n_b.key.as_str(), &n_b),
-        (n_bt.key.as_str(), &n_bt),
-    ]
-    .into_iter()
-    .collect();
+    let nodes: HashMap<NodeLookupKey<'_>, &Piece> = [&n_a, &n_b, &n_bt]
+        .into_iter()
+        .map(|p| (node_lookup_key(p.key.as_str()), p))
+        .collect();
 
     for (edge_key, expected_to) in [
         ("e:A>B", "n:B"),
@@ -79,10 +76,10 @@ fn resolve_ends_tracks_turned_edges_parallel_runs_tilde_ids_and_turned_node_keys
     // Also resolves if node keys themselves carry `|v` when the edge is turned.
     let n_av = node_piece("n:A|v", [10.0, 0.0], [40.0, 20.0]);
     let n_bv = node_piece("n:B|v", [10.0, 80.0], [40.0, 20.0]);
-    let turned_nodes: HashMap<&str, &Piece> =
-        [(n_av.key.as_str(), &n_av), (n_bv.key.as_str(), &n_bv)]
-            .into_iter()
-            .collect();
+    let turned_nodes: HashMap<NodeLookupKey<'_>, &Piece> = [&n_av, &n_bv]
+        .into_iter()
+        .map(|p| (node_lookup_key(p.key.as_str()), p))
+        .collect();
     let [from, to] = resolve_ends("e:A>B~1|v", &turned_nodes).expect("turned node keys");
     assert_eq!([from.key.as_str(), to.key.as_str()], ["n:A|v", "n:B|v"]);
     assert!(resolve_ends("e:A>B", &turned_nodes).is_none(), "unturned edge must not match |v nodes");
