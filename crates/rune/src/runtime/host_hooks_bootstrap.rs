@@ -191,14 +191,25 @@ pub(crate) fn ensure_platform() -> &'static PlatformRuntimeHooks {
         url_scheme_dispatch_headless: |_, request| {
             crate::open_url::scheme::dispatch_unsupported(request)
         },
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         open_path_native: crate::open_path::dispatch_path_native,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        open_path_native: |_| Err(rune_el::open_path::OpenPathError::Unsupported),
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         open_with_path_native: crate::open_path::dispatch_open_with_path_native,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        open_with_path_native: |_, _| Err(rune_el::open_path::OpenPathError::Unsupported),
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         trash_paths_native: crate::open_path::dispatch_trash_paths_native,
-        #[cfg(feature = "desktop-shell")]
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        trash_paths_native: |_, reply| {
+            reply.disarm();
+            Err(rune_el::open_path::TrashError::Unsupported)
+        },
+        #[cfg(all(feature = "desktop-shell", not(all(target_arch = "wasm32", target_os = "unknown", not(test)))))]
         quick_look_path_native: crate::open_path::dispatch_quick_look_native,
+        #[cfg(all(feature = "desktop-shell", target_arch = "wasm32", target_os = "unknown", not(test)))]
+        quick_look_path_native: |_| Err(rune_el::open_path::OpenPathError::Unsupported),
     })
 }
 
@@ -301,8 +312,7 @@ fn ensure_hot_dlopen_hooks() {
 
 #[cfg(any(
     not(target_arch = "wasm32"),
-    debug_assertions,
-    feature = "tooling",
+    all(not(target_os = "unknown"), any(debug_assertions, feature = "tooling")),
     feature = "devtools",
     test,
 ))]
@@ -333,11 +343,14 @@ pub(crate) fn register_bootstraps() {
     use rune_runtime::runtime::host_hooks;
 
     // Publish companion bootstrap pointers before primary app/window bootstraps.
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "desktop-shell",
-        test,
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
+        any(
+            not(target_arch = "wasm32"),
+            feature = "headless",
+            feature = "desktop-shell",
+            test,
+        ),
     ))]
     crate::app::menu::register_dispatch_bootstrap(crate::native_menu::ensure_dispatch_hooks);
     #[cfg(all(
@@ -362,16 +375,22 @@ pub(crate) fn register_bootstraps() {
     crate::platform::target_hooks::register_bootstrap(
         crate::platform::ios::ensure_target_host_hooks,
     );
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "desktop-shell",
-        test,
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
+        any(
+            not(target_arch = "wasm32"),
+            feature = "headless",
+            feature = "desktop-shell",
+            test,
+        ),
     ))]
     crate::app::shell_hooks::register_bootstrap(crate::session_lock::ensure_app_shell_hooks);
-    #[cfg(all(
-        target_arch = "wasm32",
-        not(any(feature = "headless", feature = "desktop-shell", test)),
+    #[cfg(any(
+        all(target_arch = "wasm32", target_os = "unknown", not(test)),
+        all(
+            target_arch = "wasm32",
+            not(any(feature = "headless", feature = "desktop-shell", test)),
+        ),
     ))]
     crate::app::shell_hooks::register_bootstrap(
         crate::session_lock::ensure_lean_web_app_shell_hooks,
@@ -380,11 +399,14 @@ pub(crate) fn register_bootstraps() {
     crate::app::shell_hooks::register_clipboard_watch_bootstrap(
         crate::clipboard::watch::register_clipboard_watch,
     );
-    #[cfg(any(
-        not(target_arch = "wasm32"),
-        feature = "headless",
-        feature = "desktop-shell",
-        test,
+    #[cfg(all(
+        not(all(target_arch = "wasm32", target_os = "unknown", not(test))),
+        any(
+            not(target_arch = "wasm32"),
+            feature = "headless",
+            feature = "desktop-shell",
+            test,
+        ),
     ))]
     crate::app::shell_hooks::register_native_menu_bootstrap(
         crate::native_menu::register_native_menu,
@@ -451,8 +473,7 @@ pub(crate) fn register_bootstraps() {
     host_hooks::register_hot_dlopen_bootstrap(ensure_hot_dlopen_hooks);
     #[cfg(any(
         not(target_arch = "wasm32"),
-        debug_assertions,
-        feature = "tooling",
+        all(not(target_os = "unknown"), any(debug_assertions, feature = "tooling")),
         feature = "devtools",
         test,
     ))]
