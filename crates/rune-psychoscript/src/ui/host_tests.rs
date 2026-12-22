@@ -846,3 +846,139 @@ module.exports = {{
     assert!(host.get(7, 1, 9).is_none());
     assert!(host.get(7, 1, 10).is_some());
 }
+
+#[test]
+fn host_node_pointer_link_and_scroll_handlers_attach_and_respect_scroll_axes() {
+    use rune::{Cx, Env, Link, PointerButton, Runtime, ScrollSpec};
+
+    let surface = HostNode::new("surface", |args| {
+        let mut el = if args.flag("row") { rune::row() } else { rune::col() };
+        if args.flag("nativeScroll") {
+            el.set_scroll(ScrollSpec { stick_bottom: false });
+        }
+        el = el.children(std::mem::take(&mut args.children));
+        el = args.on_middle_press(el, "onMiddlePress");
+        el = args.on_drag(el, "onDrag");
+        el = args.on_scroll(el, "onScroll");
+        let used = args.used.get();
+        let base_len = args.base.len();
+        for axis in ["scrollY", "scrollX"] {
+            assert!(
+                !args.base.any_used(0, axis, used) && !args.over.any_used(base_len, axis, used),
+                "on_scroll must not consume {axis}"
+            );
+        }
+        Ok(el)
+    })
+    .props(|_| false);
+
+    let link_node = HostNode::new("linkText", |args| {
+        let label = args.string("text").unwrap_or("");
+        let mut el = rune::text(label).font(args.env.text);
+        if let Some(href) = args.string("href") {
+            el = el.link(Link::new(0..label.len(), href).href(href));
+        }
+        Ok(args.on_link(el, "onLink"))
+    })
+    .props(|_| false);
+
+    let src = r#"
+const ui = require("@rune/ui");
+const events = [];
+const logScrollY = (e) => events.push(`scroll:${e.key}:${Math.round(e.y)}`);
+const tall = () => [ui.box({ w: 80, h: 200 })];
+const FROZEN_NUM = Object.freeze({ key: 7, w: 60, h: 20 });
+module.exports = {
+    render() {
+        return ui.col({ w: 200, h: 400 }, [
+            ui.surface({
+                key: "ptr", w: 120, h: 30,
+                onMiddlePress: (e) => events.push(`mid:${e.kind}:${e.key}`),
+                onDrag: (e) => events.push(`drag:${e.phase}:${e.key}`),
+            }),
+            ui.linkText({
+                key: "lnk", w: 120, h: 24, text: "Open", href: "https://example.com",
+                onLink: (e) => events.push(`link:${e.kind}:${e.key}:${e.href}`),
+            }),
+            ui.surface({ key: "sy", w: 80, h: 40, scrollY: true, onScroll: logScrollY }, tall()),
+            ui.surface({
+                key: "sx", w: 80, h: 40, row: true, scrollX: true,
+                onScroll: (e) => events.push(`scroll:${e.key}:${Math.round(e.x)}`),
+            }, [ui.box({ w: 200, h: 40 })]),
+            ui.surface({ key: "oy", w: 80, h: 40 }, { scrollY: true, onScroll: logScrollY }, tall()),
+            ui.surface({ key: "by-off", w: 80, h: 40, scrollY: true }, { scrollY: false, onScroll: logScrollY }, tall()),
+            ui.surface({ key: "no-scroll", w: 80, h: 40, nativeScroll: true, onScroll: logScrollY }, tall()),
+            ui.surface({ key: "scroll-off", w: 80, h: 40, nativeScroll: true, scrollY: false, onScroll: logScrollY }, tall()),
+            ui.surface(FROZEN_NUM, { onMiddlePress: (e) => events.push(`mid:${e.key}`) }),
+            ui.surface({ key: "old", w: 60, h: 20 }, { key: 42, onDrag: (e) => e.phase === "down" && events.push(`drag:${e.key}`) }),
+            ui.surface({ key: "bare", w: 60, h: 20 }),
+            ui.linkText({ key: "bare-lnk", w: 60, h: 20, text: "Plain" }),
+        ]);
+    },
+    events: () => events,
+};
+"#;
+    let script = Script::with_options(
+        "host_handlers",
+        Sources::single(src),
+        ScriptOptions::new().node(surface).node(link_node).strict_props(true),
+    );
+    assert!(script.error().is_none(), "start: {:?}", script.error());
+
+    let mut rt = Runtime::new(
+        script,
+        |s: &Script, cx: &mut Cx<Script>| s.view(cx),
+        (200.0, 400.0),
+        Env::new(false, 1.0),
+    );
+    rt.poll = Some(|s, now, tx| s.poll(now, tx));
+    rt.frame(0.0);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+    assert!(rt.find("bare").is_some() && rt.find("bare-lnk").is_some());
+
+    for key in ["ptr", "bare", "7", "42"] {
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("missing {key}"));
+        rt.button_down(x, y, PointerButton::Middle);
+        rt.button_up(x, y, PointerButton::Middle);
+        rt.frame(0.016);
+        rt.pointer_down(x, y);
+        rt.pointer_move(x + 10.0, y);
+        rt.pointer_up(x + 10.0, y);
+        rt.frame(0.016);
+    }
+
+    let rect = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("lnk")).expect("lnk").rect;
+    let (lx, ly) = (rect[0] + 8.0, rect[1] + rect[3] * 0.5);
+    rt.pointer_move(lx, ly);
+    rt.pointer_down(lx, ly);
+    rt.pointer_up(lx, ly);
+    rt.frame(0.016);
+
+    rt.update(|_, tx| {
+        tx.scroll_to_y("sy", 40.0);
+        tx.scroll_to_x("sx", 30.0);
+        tx.scroll_to_y("oy", 25.0);
+        tx.scroll_to_y("by-off", 15.0);
+        tx.scroll_to_y("no-scroll", 40.0);
+        tx.scroll_to_y("scroll-off", 40.0);
+    });
+    rt.frame(0.016);
+    rt.frame(0.016);
+    assert!(rt.state.log().is_empty(), "logs: {:?}", rt.state.log());
+
+    let crate::Data::List(items) = rt.state.query("events", []).expect("events") else {
+        panic!("expected event list");
+    };
+    let events: Vec<&str> = items.iter().filter_map(crate::Data::as_str).collect();
+    for want in [
+        "mid:middle-press:ptr", "mid:7", "drag:down:ptr", "drag:move:ptr", "drag:up:ptr",
+        "drag:42", "link:link:lnk:https://example.com",
+        "scroll:sy:40", "scroll:sx:30", "scroll:oy:25", "scroll:by-off:15",
+    ] {
+        assert!(events.contains(&want), "missing `{want}` in {events:?}");
+    }
+    assert!(
+        !events.iter().any(|e| e.starts_with("scroll:no-scroll:") || e.starts_with("scroll:scroll-off:")),
+        "onScroll fired without enabled scroll axis: {events:?}"
+    );
+}
