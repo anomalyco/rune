@@ -15,7 +15,7 @@ enum RewindNodes<'a> { Tree(&'a types::TreeState), Slice(&'a [Node]) }
 
 #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
 impl<'a> RewindNodes<'a> {
-    #[inline] fn len(self) -> usize { match self { Self::Tree(t) => t.live_len(), Self::Slice(n) => n.len() } }
+    #[inline] fn len(self) -> usize { match self { Self::Tree(t) => t.slot_cap(), Self::Slice(n) => n.len() } }
     #[inline] fn ptr(self) -> usize { match self { Self::Tree(t) => t.storage_ptr(), Self::Slice(n) => n.as_ptr() as usize } }
     #[inline] fn node(self, i: usize) -> &'a Node { match self { Self::Tree(t) => t.node(i), Self::Slice(n) => &n[i] } }
     #[inline] fn fresh_lists(self) -> Option<(std::rc::Rc<crate::runtime::node_lists::NodeLists>, u64)> { match self { Self::Tree(t) => t.fresh_node_lists_with_gen(), Self::Slice(n) => crate::runtime::node_lists::lookup_fresh_node_lists(n) } }

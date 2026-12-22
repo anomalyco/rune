@@ -1,9 +1,9 @@
 //! Bounded LRU cache of detached flattened subtrees ([`ParkedSubtrees`]) owned by [`MemoReuseCache`].
 //!
-//! Eligible unmounted spans keep their `LayoutStore` slots (styles, caches, resolved boxes, and
-//! child slices) resident as detached `PARKED` slots across `LayoutEngine::finish_flatten` while
-//! `CommitState::layout.live_count() == present_len` holds at every commit boundary. On warm return
-//! `unpark_slots` re-attaches those slots directly without re-inserting keys, cloning styles, or
+//! Eligible unmounted subtrees keep their `LayoutStore` slots (styles, caches, resolved boxes, and
+//! child slices) resident as detached `PARKED` slots across commit retirement while
+//! `CommitState::layout.live_count() == tree.present_count()` holds at every commit boundary. On
+//! warm return `unpark_slots_identity` re-attaches those slots directly without re-inserting keys, cloning styles, or
 //! copying child slices; eviction, `rest()`, `release_hidden()`, and `clear()` release the detached
 //! slots back to `LayoutStore::free`.
 
@@ -588,7 +588,7 @@ impl ParkedSubtrees {
         is_rebuild: bool,
         flattened: &HashMap<u64, FlattenedMemo>,
         lists: &HashMap<u64, FlattenedMemo>,
-        siblings: &HashMap<SiblingSpanKey, FlattenedMemo>,
+        siblings: &HashMap<SiblingSpanKey, FlattenedSiblingSpan>,
         taffy: &mut LayoutEngine,
     ) {
         let spliced: Vec<ParkedKey> = self.spliced_this_commit.borrow_mut().drain(..).collect();

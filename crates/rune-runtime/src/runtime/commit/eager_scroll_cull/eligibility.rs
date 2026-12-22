@@ -85,10 +85,9 @@ fn lpa_non_neg_no_auto(v: LengthPercentageAuto) -> bool {
 /// unclamped `Overflow::Visible` overflow against `max_size.height`.
 #[inline]
 fn derived_nowrap_row_eligible(
-    nodes: &[Node],
+    tree: &types::TreeState,
     taffy: &LayoutEngine,
-    row_start: usize,
-    row_end: usize,
+    row_slot: usize,
     cs: &CompactStyle,
 ) -> bool {
     if cs.display() != Display::Flex
@@ -122,10 +121,11 @@ fn derived_nowrap_row_eligible(
     let check_visible_clamp = max_h.is_some() && cs.overflow().y == Overflow::Visible;
     let mut max_child_outer_h = 0.0f32;
     let mut in_flow_count = 0usize;
-    for child in &nodes[(row_start + 1)..row_end] {
-        if child.parent() != Some(row_start) {
+    for child_slot in tree.children(row_slot) {
+        if !tree.is_present(child_slot) {
             continue;
         }
+        let child = tree.node(child_slot);
         let gs = taffy.style(child.taffy);
         if gs.display() == Display::None {
             continue;
@@ -189,15 +189,34 @@ fn derived_nowrap_row_eligible(
     true
 }
 
+/// Whether a viewport's single direct child `col()` wrapper is eligible to act as the culled row
+/// list container.
+#[inline]
+pub(super) fn wrapper_style_eligible(cn: &Node, cst: &CompactStyle) -> bool {
+    !cn.hidden()
+        && !cn.virtual_list()
+        && !cn.virtual_items()
+        && cn.scroll.is_none()
+        && cn.growth.is_none()
+        && cn.above.is_none()
+        && cn.sticky.is_none()
+        && cn.flow() == Flow::Ltr
+        && cn.in_flow()
+        && !node_has_transform_or_motion(cn)
+        && list_style_eligible(cst)
+        && matches!(cst.position(), Position::Static | Position::Relative)
+        && (cst.position() != Position::Relative || inset_all_auto(cst.inset()))
+        && margin_non_neg_no_auto(cst.margin())
+}
+
 #[inline]
 #[doc(hidden)] pub fn child_row_style_eligible(
-    nodes: &[Node],
+    tree: &types::TreeState,
     taffy: &LayoutEngine,
-    row_start: usize,
-    row_end: usize,
+    row_slot: usize,
     list_align: AlignItems,
 ) -> bool {
-    let cs = taffy.style(nodes[row_start].taffy);
+    let cs = taffy.style(tree.node(row_slot).taffy);
     if cs.display() == Display::None
         || !matches!(cs.position(), Position::Static | Position::Relative)
         || (cs.position() == Position::Relative && !inset_all_auto(cs.inset()))
@@ -242,9 +261,7 @@ fn derived_nowrap_row_eligible(
             }
             true
         }
-        ExpandedDimension::Auto => {
-            derived_nowrap_row_eligible(nodes, taffy, row_start, row_end, cs)
-        }
+        ExpandedDimension::Auto => derived_nowrap_row_eligible(tree, taffy, row_slot, cs),
         _ => false,
     }
 }
@@ -306,15 +323,18 @@ fn derived_nowrap_row_eligible(
     false
 }
 
-/// Whether any ancestor of `j` within `start..j` is hidden, inert, or hard-disabled.
+/// Whether any strict ancestor of `j` inside the row rooted at `row_slot` (inclusive of `row_slot`)
+/// is hidden, inert, or hard-disabled.
 #[inline]
-fn ancestor_blocks_focus(nodes: &[Node], start: usize, j: usize) -> bool {
-    let mut cur = nodes[j].parent();
+fn ancestor_blocks_focus(tree: &types::TreeState, row_slot: usize, j: usize) -> bool {
+    if j == row_slot {
+        return false;
+    }
+    let mut cur = tree.node(j).parent();
     while let Some(p) = cur {
-        if p < start {
+        let Some(anc) = tree.get_node(p) else {
             break;
-        }
-        let anc = &nodes[p];
+        };
         if anc.hidden()
             || anc.inert()
             || anc
@@ -325,15 +345,18 @@ fn ancestor_blocks_focus(nodes: &[Node], start: usize, j: usize) -> bool {
         {
             return true;
         }
+        if p == row_slot {
+            break;
+        }
         cur = anc.parent();
     }
     false
 }
 
-/// Whether `nodes[j]` and all of its ancestors in `start..=j` allow keyboard focus.
+/// Whether `tree.node(j)` and all of its ancestors within `row_slot`'s subtree allow focus.
 #[inline]
-fn node_focus_eligible(nodes: &[Node], start: usize, j: usize) -> bool {
-    let n = &nodes[j];
+fn node_focus_eligible(tree: &types::TreeState, row_slot: usize, j: usize) -> bool {
+    let n = tree.node(j);
     !n.hidden()
         && !n.inert()
         && !n
@@ -341,16 +364,21 @@ fn node_focus_eligible(nodes: &[Node], start: usize, j: usize) -> bool {
             .get()
             .and_then(|c| c.focus.get())
             .is_some_and(|f| f.disabled || f.opt_out)
-        && !ancestor_blocks_focus(nodes, start, j)
+        && !ancestor_blocks_focus(tree, row_slot, j)
 }
 
-/// Whether `nodes[j]` is currently live and eligible to hold keyboard focus inside `start..end`.
+/// Whether `tree.node(j)` is currently live and eligible to hold keyboard focus inside `row_slot`.
 #[inline]
-fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: bool) -> bool {
-    if !node_focus_eligible(nodes, start, j) {
+fn node_is_live_focus_target(
+    tree: &types::TreeState,
+    row_slot: usize,
+    j: usize,
+    web_focus: bool,
+) -> bool {
+    if !node_focus_eligible(tree, row_slot, j) {
         return false;
     }
-    let n = &nodes[j];
+    let n = tree.node(j);
     if n.cold
         .get()
         .and_then(|c| c.focus.get())
@@ -373,27 +401,31 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
     web_focus && n.handlers.get().is_some_and(|h| h.on_press.is_some())
 }
 
-/// Whether `nodes[start..end]` still contains a live, non-disabled focusable node at `fp`.
+/// Whether `row_slot`'s present subtree contains a live, non-disabled focusable node at `fp`.
 #[inline]
 #[doc(hidden)] pub fn row_contains_live_focus_target(
-    nodes: &[Node],
-    start: usize,
-    end: usize,
+    tree: &types::TreeState,
+    row_slot: usize,
     fp: &str,
     web_focus: bool,
 ) -> bool {
-    (start..end)
-        .any(|j| nodes[j].path.as_str() == fp && node_is_live_focus_target(nodes, start, j, web_focus))
+    tree.walk_present_from(row_slot)
+        .any(|j| tree.node(j).path.as_str() == fp && node_is_live_focus_target(tree, row_slot, j, web_focus))
 }
 
-/// Whether `nodes[j]` (inside row `start..end`) carries any feature that requires eager
-/// layout/shaping even while offscreen (out-of-flow positioning, transforms/offsets/scales/motion,
-/// focusability, links, overlays, sticky, nested scroll/growth/virtual, inputs, live/animated
-/// bindings, layout/visibility observers, external anchor targets, secure/redacted/inline/reveal
-/// text, focus, or layout reads).
+/// Whether `tree.node(j)` (inside row rooted at `row_slot`) carries any feature that requires
+/// eager layout/shaping even while offscreen (out-of-flow positioning, transforms/offsets/scales/
+/// motion, focusability, links, overlays, sticky, nested scroll/growth/virtual, inputs,
+/// live/animated bindings, layout/visibility observers, external anchor targets, secure/redacted/
+/// inline/reveal text, focus, or layout reads).
 #[inline]
-#[doc(hidden)] pub fn node_pins_row(nodes: &[Node], start: usize, j: usize, ctx: &PinContext<'_>) -> bool {
-    let n = &nodes[j];
+#[doc(hidden)] pub fn node_pins_row(
+    tree: &types::TreeState,
+    row_slot: usize,
+    j: usize,
+    ctx: &PinContext<'_>,
+) -> bool {
+    let n = tree.node(j);
     if !n.in_flow()
         || node_has_transform_or_motion(n)
         || n.virtual_list()
@@ -407,7 +439,7 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
     }
     if let Some(fp) = ctx.focused
         && n.path.as_str() == fp
-        && node_is_live_focus_target(nodes, start, j, ctx.web_focus)
+        && node_is_live_focus_target(tree, row_slot, j, ctx.web_focus)
     {
         return true;
     }
@@ -440,7 +472,7 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
             || (c.focus
                 .get()
                 .is_some_and(|f| !f.disabled && !f.opt_out && (f.enabled || f.autofocus || f.group))
-                && node_focus_eligible(nodes, start, j))
+                && node_focus_eligible(tree, row_slot, j))
         {
             return true;
         }
@@ -459,7 +491,7 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
         }
     }
     if let Some(h) = n.handlers.get() {
-        if ctx.web_focus && h.on_press.is_some() && node_focus_eligible(nodes, start, j) {
+        if ctx.web_focus && h.on_press.is_some() && node_focus_eligible(tree, row_slot, j) {
             return true;
         }
         if let Some(m) = h.mid.get()
@@ -491,16 +523,12 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
     false
 }
 
-/// Whether `nodes[row_start..row_end]` contains the target element or text highlight for a scroll
+/// Whether `row_slot`'s present subtree contains the target element or text highlight for a scroll
 /// reveal request (`(scope, key, highlight)`), respecting `in_scope` and `!n.is_secure()`.
-///
-/// Mirrors `materialize::row_matches_reveal` semantics so request pinning matches on-demand reveal
-/// materialization without altering `materialize.rs`.
 #[inline]
 #[doc(hidden)] pub fn row_matches_reveal(
-    nodes: &[Node],
-    row_start: usize,
-    row_end: usize,
+    tree: &types::TreeState,
+    row_slot: usize,
     scope: Option<&str>,
     key: &str,
     highlight: Option<&str>,
@@ -519,17 +547,20 @@ fn node_is_live_focus_target(nodes: &[Node], start: usize, j: usize, web_focus: 
             })
     };
     if let Some(hkey) = highlight {
-        let has_key = nodes[row_start..row_end]
-            .iter()
-            .any(|n| super::super::path::in_scope(n.path.as_str(), scope) && n.named(key));
+        let has_key = tree.walk_present_from(row_slot).any(|s| {
+            let n = tree.node(s);
+            super::super::path::in_scope(n.path.as_str(), scope) && n.named(key)
+        });
         if !has_key {
             return false;
         }
-        return nodes[row_start..row_end]
-            .iter()
-            .any(|n| super::super::path::in_scope(n.path.as_str(), scope) && has_highlight(n, hkey));
+        return tree.walk_present_from(row_slot).any(|s| {
+            let n = tree.node(s);
+            super::super::path::in_scope(n.path.as_str(), scope) && has_highlight(n, hkey)
+        });
     }
-    nodes[row_start..row_end].iter().any(|n| {
+    tree.walk_present_from(row_slot).any(|s| {
+        let n = tree.node(s);
         super::super::path::in_scope(n.path.as_str(), scope)
             && (n.named(key) || has_highlight(n, key))
     })

@@ -111,11 +111,9 @@ impl Measurement<'_> {
         }
         v.set_gap(row_gap);
         v.grid_cell_w = input.gs.cell_w; v.grid_col_gap = col_gap; v.grid_fixed_cols = input.gs.cols;
-        let prev_w = |li: usize| types::NodeGeom::prev(
-            self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins,
-        ).w(&self.nodes[li]);
+        let prev_w = |li: usize| self.tree.prev_geom(self.layout).w(self.tree.node(li));
         let avail_w = if !self.pass.trusts_estimates() && let Some(w) = v.grid_measured_width { w }
-            else if !input.relayout && let Some(li) = input.list && !self.nodes[li].hidden() && prev_w(li) > 0.0 { prev_w(li) }
+            else if !input.relayout && let Some(li) = input.list && !self.tree.node(li).hidden() && prev_w(li) > 0.0 { prev_w(li) }
             else if input.el_bound_w.is_finite() { input.el_bound_w }
             else if input.scroll_bound_w.is_finite() { input.scroll_bound_w }
             else { self.viewport.0 };
@@ -134,9 +132,10 @@ impl Measurement<'_> {
                     v.grid_viewport_w = input.grid_x_pre.meas_w;
                 }
                 if let (Some(li), Some(sxi)) = (input.list, input.grid_x_pre.prev_sx)
-                    && !self.nodes[li].hidden() && !self.nodes[sxi].hidden()
+                    && !self.tree.node(li).hidden() && !self.tree.node(sxi).hidden()
                 {
-                    v.grid_left = f64::from(self.prev_origins[li][0] - self.prev_origins[sxi][0]).max(0.0);
+                    let pg = self.tree.prev_geom(self.layout);
+                    v.grid_left = f64::from(pg.origin(li)[0] - pg.origin(sxi)[0]).max(0.0);
                 } else if input.list.is_none() {
                     v.grid_left = 0.0;
                 }
@@ -151,17 +150,15 @@ impl Measurement<'_> {
 
     #[cold] #[inline(never)]
     pub(super) fn predict_resize_proportion(&mut self, path: &str, offset: &mut f64, input: ResizePredictInput<'_>) -> bool {
-        let Some(&scroll_id) = self.path_ids.get(input.scroll_path) else { return false };
+        let Some(&scroll_id) = self.tree.path_ids.get(input.scroll_path) else { return false };
         let v = self.virtuals.get_mut(path).expect("inserted above");
-        let prev = types::NodeGeom::prev(
-            self.layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins,
-        );
+        let prev = self.tree.prev_geom(self.layout);
         let Some(new_scroll) = self.resize_proportions.predict(resize_proportion::PredictInput {
             committing: self.committing, hold_windows: self.hold_windows, trusts_estimates: self.pass.trusts_estimates(),
-            viewport: self.viewport, root_old_size: self.nodes.first().map(|r| prev.size(r)),
-            old_list_h: input.list.map(|li| prev.h(&self.nodes[li])), scroll_id, scroll_ctx: input.scroll_ctx,
+            viewport: self.viewport, root_old_size: self.tree.root_slot().map(|r| prev.size(self.tree.node(r))),
+            old_list_h: input.list.map(|li| prev.h(self.tree.node(li))), scroll_id, scroll_ctx: input.scroll_ctx,
             list_path: path, heights_changed: input.heights_changed, held: input.held, owned: input.owned,
-            tx: input.tx, touch_scroll: *self.touch_scroll, nodes: self.nodes,
+            tx: input.tx, touch_scroll: *self.touch_scroll, tree: &self.tree,
         }, v, self.scrolls) else { return false };
         v.anchor = None;
         *offset = v.locate(new_scroll, false).0;
@@ -201,7 +198,7 @@ impl Measurement<'_> {
             );
         }
         let skip_anchor = super::skip_anchor_on_reorder(
-            self.nodes, input.list, input.tx, self.reduced_motion, input.anchor_offset, keys.len() == v.keys.len(),
+            &self.tree, input.list, input.tx, self.reduced_motion, input.anchor_offset, keys.len() == v.keys.len(),
         );
         if let Some(undo) = self.splice_undo.as_mut() { undo.promote_full(path, v); }
         let (recent_virtuals, notify_dropped) = (&mut *self.recent_virtuals, self.committing && input.source.is_some());

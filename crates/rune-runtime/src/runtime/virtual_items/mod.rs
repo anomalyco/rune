@@ -98,8 +98,7 @@ enum StagedMounted {
 #[doc(hidden)] pub struct ItemsPlan {
     #[doc(hidden)] pub path: String,
     #[doc(hidden)] pub old_idx: usize,
-    #[doc(hidden)] pub subtree_end: usize,
-    #[doc(hidden)] pub mounted_items: HashMap<ItemKey, (usize, usize)>,
+    #[doc(hidden)] pub mounted_items: HashMap<ItemKey, usize>,
     #[doc(hidden)] pub next_mounted: Vec<ItemKey>,
     #[doc(hidden)] pub source: Rc<dyn crate::VirtualItems>,
     #[doc(hidden)] pub built_items: Vec<(usize, El)>,
@@ -447,9 +446,7 @@ impl VirtualItemsState {
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn plan_remounts(
         &mut self,
-        nodes: &[Node],
-        path_ids: &HashMap<crate::runtime::types::NodePath, rune_motion::NodeId>,
-        node_index: &crate::runtime::NodeIndex,
+        tree: &crate::runtime::types::TreeState,
         focused_path: Option<&str>,
         key_diagnostics: &mut crate::input::key_diagnostics::KeyDiagnostics,
         virtual_culled: &mut HashSet<String>,
@@ -460,33 +457,20 @@ impl VirtualItemsState {
             if !include(path) {
                 continue;
             }
-            let container_id = path_ids[path.as_str()];
-            let old_idx = node_index[&container_id];
-            let mut subtree_end = old_idx + 1;
-            while subtree_end < nodes.len()
-                && nodes[subtree_end].parent().is_some_and(|p| p >= old_idx)
-            {
-                subtree_end += 1;
-            }
+            let container_id = tree.path_ids[path.as_str()];
+            let old_idx = tree.node_index[&container_id];
             let mut mounted_items = HashMap::default();
-            let mut cur = old_idx + 1;
-            while cur < subtree_end {
-                debug_assert_eq!(nodes[cur].parent(), Some(old_idx));
-                let mut item_end = cur + 1;
-                while item_end < subtree_end
-                    && nodes[item_end].parent().is_some_and(|p| p >= cur)
-                {
-                    item_end += 1;
-                }
-                if let Some(k) = nodes[cur].key.as_deref() {
+            for cur in tree.children(old_idx).filter(|&c| tree.is_present(c)) {
+                let node = tree.node(cur);
+                debug_assert_eq!(node.parent(), Some(old_idx));
+                if let Some(k) = node.key.as_deref() {
                     let shared = entry
                         .mounted_set
                         .get(k)
                         .cloned()
                         .unwrap_or_else(|| ItemKey::new(k));
-                    mounted_items.insert(shared, (cur, item_end));
+                    mounted_items.insert(shared, cur);
                 }
-                cur = item_end;
             }
 
             let source = entry.source.clone();
@@ -496,7 +480,6 @@ impl VirtualItemsState {
             plans.push(ItemsPlan {
                 path: path.clone(),
                 old_idx,
-                subtree_end,
                 mounted_items,
                 next_mounted,
                 source,

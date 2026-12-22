@@ -18,9 +18,9 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
         iso_tree.live_len(),
         full_tree.live_len()
     );
-    for (i, (a, b)) in iso_tree.iter_nodes().zip(full_tree.iter_nodes()).enumerate() {
+    for (i, ((ia, a), (ib, b))) in iso_tree.walk_nodes().zip(full_tree.walk_nodes()).enumerate() {
         assert_eq!(a.path.as_str(), b.path.as_str(), "{label}: path mismatch at node {i}");
-        let (la, lb) = (rt_iso.node_local(i), rt_full.node_local(i));
+        let (la, lb) = (rt_iso.node_local(ia), rt_full.node_local(ib));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
@@ -29,7 +29,7 @@ fn assert_layout_parity<S: 'static>(rt_iso: &Runtime<S>, rt_full: &Runtime<S>, l
             la,
             lb,
         );
-        let (ta, tb) = (rt_iso.node_target(i), rt_full.node_target(i));
+        let (ta, tb) = (rt_iso.node_target(ia), rt_full.node_target(ib));
         assert_eq!(
             ta.map(f32::to_bits),
             tb.map(f32::to_bits),

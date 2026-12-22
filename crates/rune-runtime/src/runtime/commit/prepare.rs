@@ -102,11 +102,10 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn prepare_text_with(&mut self, app: &dyn ViewDriver, size: (f32, f32)) -> usize {
         let _warm = crate::frame::stage::StageGuard::enter(crate::frame::stage::FrameStage::TextWarm);
         let before = self.text.layout_keys();
-        let (mut nodes, mut spare_nodes, mut layout, mut spare_layout) = (Vec::new(), Vec::new(), LayoutEngine::new(), None);
-        let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
-        let (prev_overrides, exiting_boxes) = (HashMap::default(), HashMap::default());
+        let (mut tree, mut layout, mut spare_layout) = (types::TreeState::new(), LayoutEngine::new(), None);
+        let mut memo = crate::memo::MemoCache::default();
         let mut memo_reuse = memo_reuse::MemoReuseCache::default();
-        let (mut next_id, mut scrolls, mut virtuals) = (1u64, HashMap::default(), HashMap::default());
+        let (mut scrolls, mut virtuals) = (HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let mut retained = crate::memo::retained::RetainedRegistry::default();
@@ -154,24 +153,14 @@ impl RuntimeCore {
             // measures against them (a header fitting its title) measures here too.
             layout_seen: self.commit.layout_seen.rects.clone(),
             layout_reads: Vec::new(),
-            nodes: &mut nodes,
-            present_len: 0,
+            tree: measurement::MeasureTree::Borrowed(&mut tree),
+            delta: types::CommitDelta::default(),
+            undo: types::CommitUndo::default(),
             committing: false,
-            spare_nodes: &mut spare_nodes,
             layout: &mut layout,
             spare_layout: &mut spare_layout,
-            node_index: &mut node_index,
-            path_ids: &mut path_ids,
-            tables: &mut tables,
-            prev_origins: &mut [],
-            next_origins: Vec::new(),
-            prev_overrides: &prev_overrides,
-            exiting_boxes: &exiting_boxes,
-            hidden_boxes: &[],
-            next_overrides: HashMap::default(),
             memo: &mut memo,
             memo_reuse: &mut memo_reuse,
-            next_id: &mut next_id,
             scrolls: &mut scrolls,
             scroll_requests: &scroll_requests,
             resize_proportions: &mut resize_proportions,

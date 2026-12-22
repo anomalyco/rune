@@ -242,16 +242,14 @@ impl RuntimeCore {
                 self.tree.built_ids.iter().position(|&id| id == vp_id)
             };
             let Some(old_s) = old_s else { continue };
-            let sub_end = super::super::anchor::present_subtree_end(&self.tree, s);
-            let Some(old_end) = sub_end.checked_sub(s).and_then(|d| old_s.checked_add(d)).filter(|&e| e <= drawn_len) else {
-                continue;
-            };
-            if i <= s
-                || i >= sub_end
-                || !self.tree.built_ids[old_s..old_end]
-                    .iter()
-                    .enumerate()
-                    .all(|(off, &built_id)| self.tree.node(s + off).id == built_id)
+            if i == s
+                || !self.tree.contains_descendant(s, i)
+                || !super::super::anchor::subtree_matches_built_ids(
+                    &self.tree,
+                    &self.tree.built_ids,
+                    s,
+                    old_s,
+                )
             {
                 continue;
             }

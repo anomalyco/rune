@@ -297,11 +297,6 @@ fn assert_relayout_parity<S: 'static>(
     assert_eq!(fc.tree.live_len(), gc.tree.live_len(), "{label}: node count");
     assert_eq!(fc.tree.nodes_gen(), gc.tree.nodes_gen(), "{label}: nodes_gen");
     assert_eq!(fc.stats.relayouts, gc.stats.relayouts, "{label}: relayouts");
-    assert_eq!(
-        fc.commit.memo_reuse.last_skip_spans_len,
-        gc.commit.memo_reuse.last_skip_spans_len,
-        "{label}: last_skip_spans_len",
-    );
     assert_eq!(fc.scene.materialized_len(), gc.scene.materialized_len(), "{label}: materialized_len");
     assert_eq!(fc.scene.resting_len(), gc.scene.resting_len(), "{label}: resting_len");
     assert_eq!(fc.scene.store().track_len(), gc.scene.store().track_len(), "{label}: track_len");
@@ -309,7 +304,7 @@ fn assert_relayout_parity<S: 'static>(
     assert_eq!(fc.scene.paint_changed(), gc.scene.paint_changed(), "{label}: paint_changed");
     assert_eq!(fc.paint.keep_check_mismatches(), 0, "{label}: fast paint_keep mismatches");
     assert_eq!(gc.paint.keep_check_mismatches(), 0, "{label}: general paint_keep mismatches");
-    for (idx, (fn_, gn_)) in fc.tree.iter_nodes().zip(gc.tree.iter_nodes()).enumerate() {
+    for (idx, ((_, fn_), (_, gn_))) in fc.tree.walk_nodes().zip(gc.tree.walk_nodes()).enumerate() {
         assert_eq!(fn_.id, gn_.id, "{label}[{idx}]: id");
         assert_eq!(
             rect_bits(fc.scene.get(fn_.id, rune_motion::prop::FRAME)),
@@ -346,7 +341,7 @@ fn pure_static_relayout_fires_and_matches_general_loop_bit_for_bit() {
                 .scroll(ScrollSpec { stick_bottom: false })
                 .child(
                     col().key("content").w_full().children([
-                        // Fixed-size subtree stays stationary so `skip_spans` is exercised.
+                        // Fixed-size subtree stays stationary across viewport resizes.
                         col().key("fixed").size(120.0, 24.0).child(
                             el().key("fixed-chip").size(80.0, 16.0).fill(Color::WHITE).radius(4.0),
                         ),

@@ -532,6 +532,7 @@ impl RuntimeCore {
         ctx: &mut CollectCtx<'_>,
     ) {
         let anc = self.list_ancestor_steps(list_node);
+        let list_rank = self.tree_order_rank(list_node);
         let span_rows = row_end.checked_sub(row_start).map_or(0, |d| d.saturating_add(1));
         let mut mounted_rows =
             MountedRowIndex::for_span(span_rows, v, row_start, row_end.saturating_add(1));
@@ -553,7 +554,7 @@ impl RuntimeCore {
                 if let Some(row_texts) = v.keys.get(r).and_then(|rk| pinned_texts.get(rk.as_str())) {
                     for t in row_texts {
                         if append_offscreen_piece(
-                            &anc, list_node, r, t, &mut first_in_row,
+                            &anc, list_rank, r, t, &mut first_in_row,
                             ctx.g_path, ctx.base_path,
                             &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
                             &mut ctx.out, ctx.texts.as_mut(),
@@ -568,8 +569,8 @@ impl RuntimeCore {
                         break;
                     }
                     ctx.unbuilt_rows += 1;
-                    if TreeOrder::row_min(&anc, list_node, r) > ctx.first_ord
-                        && TreeOrder::row_max(&anc, list_node, r) < ctx.last_ord
+                    if TreeOrder::row_min(&anc, list_rank, r) > ctx.first_ord
+                        && TreeOrder::row_max(&anc, list_rank, r) < ctx.last_ord
                         && let Some(capped) = self.try_append_plain_unmounted_row(
                             v,
                             ctx.app.states_ref(),
@@ -597,7 +598,7 @@ impl RuntimeCore {
                     ctx.unbuilt_rows = ctx.unbuilt_rows.saturating_add(nested_built);
                     for t in &ctx.built_texts {
                         if append_offscreen_piece(
-                            &anc, list_node, r, t, &mut first_in_row,
+                            &anc, list_rank, r, t, &mut first_in_row,
                             ctx.g_path, ctx.base_path,
                             &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
                             &mut ctx.out, ctx.texts.as_mut(),

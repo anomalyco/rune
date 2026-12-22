@@ -220,7 +220,7 @@ fn thread_trim_hooks_guard_reentrancy_so_each_hook_runs_once() {
 }
 
 #[test]
-fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_during_commits() {
+fn trim_unused_trims_commit_scratch_and_spare_tree_without_breaking_loops() {
     use crate::{Color, LoopSpec, col, text};
 
     struct AnimState {
@@ -252,8 +252,9 @@ fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_duri
     );
     #[cfg(debug_assertions)]
     rt.set_paint_keep_strict(true);
-    // Two commits populate `spare_nodes` with ping-pong capacity matching the live tree.
+    // Two commits update the slot buffer in place with no ping-pong reallocation.
     rt.frame(0.0);
+    let ptr0 = rt.tree.storage_ptr();
     rt.update(|s, tx| {
         s.tick = 1;
         tx.instant();
@@ -262,63 +263,60 @@ fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_duri
 
     let live_nodes = rt.tree.live_len();
     assert!(live_nodes >= 1000, "expected >= 1000 nodes, got {live_nodes}");
-    assert!(
-        rt.tree.spare_nodes.capacity() >= live_nodes,
-        "second commit must populate spare_nodes ping-pong capacity: {}",
-        rt.tree.spare_nodes.capacity()
-    );
+    assert_eq!(rt.tree.storage_ptr(), ptr0, "same-size commit must update slots in place");
+    assert!(rt.tree.slots_capacity_for_test() >= live_nodes);
 
-    // 1. First sustained-trim pass after commits happened keeps `spare_nodes` warm.
+    // 1. Non-committing probe caches `spare_tree`; `trim_unused` drops it and trims commit scratch.
+    let tx = rt.transaction();
+    let probe = {
+        let (core, app) = rt.split_mut();
+        core.measure_pass(&app, &tx, false)
+    };
+    rt.core_mut().discard_measured(probe);
+    assert!(rt.commit.spare_tree.is_some(), "discarded probe must stash spare_tree");
+    rt.core_mut().commit.delta_scratch.updated.reserve_exact(2048);
+    rt.core_mut().commit.undo_scratch.inserted.reserve_exact(2048);
+
     rt.core_mut().trim_unused();
+    assert!(rt.commit.spare_tree.is_none(), "trim_unused must drop spare_tree");
     assert!(
-        rt.tree.spare_nodes.capacity() >= live_nodes,
-        "trim_unused after recent commits must keep spare_nodes warm: {}",
-        rt.tree.spare_nodes.capacity()
+        rt.commit.delta_scratch.updated.capacity() <= 128,
+        "delta_scratch trimmed: {}",
+        rt.commit.delta_scratch.updated.capacity()
     );
+    assert!(
+        rt.commit.undo_scratch.inserted.capacity() <= 128,
+        "undo_scratch trimmed: {}",
+        rt.commit.undo_scratch.inserted.capacity()
+    );
+    assert!(rt.tree.slots_capacity_for_test() >= live_nodes);
 
-    // 2. Another commit before the next trim keeps `spare_nodes` warm across active editing.
+    // 2. Another commit before the next trim reuses the slot buffer in place.
     rt.update(|s, tx| {
         s.tick = 2;
         tx.instant();
     });
     rt.frame(1.0 / 60.0);
+    assert_eq!(rt.tree.storage_ptr(), ptr0);
     rt.core_mut().trim_unused();
-    assert!(
-        rt.tree.spare_nodes.capacity() >= live_nodes,
-        "active commit between trims must keep spare_nodes warm: {}",
-        rt.tree.spare_nodes.capacity()
-    );
 
     // 3. Pure animation/loop frames with zero commits followed by a 30 s sustained-trim pass
-    //    must release `spare_nodes` completely and reduce `TreeState::retained_bytes` (`NODES_GAUGE`).
+    //    keep `spare_tree` absent, retain live slots capacity, and keep looping smoothly.
     let commits_before = rt.stats.commits;
     for _ in 0..10 {
         assert!(rt.frame(1.0 / 60.0), "spinner loop keeps animating");
     }
     assert_eq!(rt.stats.commits, commits_before, "loop frames run zero commits");
-    let spare_cap_before = rt.tree.spare_nodes.capacity();
-    let retained_before = rt.tree.retained_bytes(!rt.commit.memo.is_empty());
-    assert!(spare_cap_before >= live_nodes);
 
     rt.core_mut().trim_unused();
-    assert_eq!(
-        rt.tree.spare_nodes.capacity(),
-        0,
-        "zero commits in the last 30 s window must drop spare_nodes backing buffer"
-    );
-    let retained_after = rt.tree.retained_bytes(!rt.commit.memo.is_empty());
-    assert!(
-        retained_before.saturating_sub(retained_after)
-            >= spare_cap_before * std::mem::size_of::<crate::runtime::Node>(),
-        "TreeState::retained_bytes must drop by freed spare_nodes bytes ({retained_before} -> {retained_after})"
-    );
+    assert!(rt.commit.spare_tree.is_none());
+    assert!(rt.tree.slots_capacity_for_test() <= live_nodes.saturating_mul(2).max(64));
 
-    // Pure animation continues smoothly with zero rebuilds after dropping spare_nodes.
-    assert!(rt.frame(1.0 / 60.0), "spinner loop keeps animating after dropping spare_nodes");
+    // Pure animation continues smoothly with zero rebuilds after trimming.
+    assert!(rt.frame(1.0 / 60.0), "spinner loop keeps animating after trim_unused");
     assert_eq!(rt.stats.commits, commits_before);
-    assert_eq!(rt.tree.spare_nodes.capacity(), 0);
 
-    // Subsequent state change commits and paints cleanly, re-warming spare_nodes for active commits.
+    // Subsequent state change commits and paints cleanly.
     rt.update(|s, tx| {
         s.tick = 3;
         tx.instant();
@@ -326,8 +324,6 @@ fn trim_unused_releases_spare_nodes_after_zero_commit_window_and_keeps_warm_duri
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.stats.commits, commits_before + 1);
     assert!(!rt.instances.is_empty());
-    rt.core_mut().trim_unused();
-    assert!(rt.tree.spare_nodes.capacity() >= live_nodes);
 }
 
 #[test]

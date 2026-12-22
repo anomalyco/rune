@@ -126,6 +126,12 @@ impl BitVec {
         self.words.iter().all(|&w| w == 0)
     }
 
+    /// Raw packed 64-bit word slice backing `0..self.len`.
+    #[inline(always)]
+    #[doc(hidden)] pub fn words(&self) -> &[u64] {
+        &self.words
+    }
+
     /// True when any bit in `start..end` is `1` (word-at-a-time scan).
     #[inline]
     #[doc(hidden)] pub fn any_in_range(&self, start: usize, end: usize) -> bool {

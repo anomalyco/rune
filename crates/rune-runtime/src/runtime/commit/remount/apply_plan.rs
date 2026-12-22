@@ -1,4 +1,4 @@
-//! Build entering virtual rows and apply an admitted remount plan to the layout tree.
+//! Build entering virtual rows and apply an admitted remount plan in place on `self.tree`.
 
 mod empty;
 
@@ -60,21 +60,14 @@ fn prepare_special_list_row(
 #[cold]
 #[inline(never)]
 fn preserve_above_fit_styles(
+    tree: &types::TreeState,
     above_fit_styles: Vec<(usize, CompactStyle)>,
-    old_to_new: &[u32],
-    nodes_len: usize,
-    scroll_range: std::ops::Range<usize>,
+    scroll_idx: usize,
 ) -> Vec<(usize, CompactStyle)> {
     let mut preserved = Vec::new();
-    for (old_idx, orig_style) in above_fit_styles {
-        if !scroll_range.contains(&old_idx)
-            && let Some(&new_idx_u32) = old_to_new.get(old_idx)
-            && new_idx_u32 != u32::MAX
-        {
-            let new_idx = new_idx_u32 as usize;
-            if new_idx < nodes_len {
-                preserved.push((new_idx, orig_style));
-            }
+    for (slot, orig_style) in above_fit_styles {
+        if tree.is_present(slot) && !tree.contains_descendant(scroll_idx, slot) {
+            preserved.push((slot, orig_style));
         }
     }
     preserved
@@ -85,7 +78,7 @@ impl Measurement<'_> {
     #[inline(never)]
     fn collect_items_kept_rows(&self, plan: &virtual_items::ItemsPlan, kept_rows: &mut HashSet<u64>) {
         for key in &plan.next_mounted {
-            if emit::can_reuse_item(self.nodes, self.layout, plan, key) {
+            if emit::can_reuse_item(&*self.tree, self.layout, plan, key) {
                 kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
             }
         }
@@ -121,10 +114,11 @@ impl Measurement<'_> {
             let row = build_indexed_row(&plan.rows, state, &plan.path, &v.keys[i], i, enclosing, self.key_diagnostics);
             measure::collect_virtual_inputs(&row, &plan.path, i, plan.inert, plan.in_secure, self.virtual_inputs);
             if let Some(fp) = self.focused {
-                let list_node = &self.nodes[plan.old_list_idx];
+                let list_node = self.tree.node(plan.old_list_idx);
                 let ctx = crate::runtime::input::focus::virtual_focus::CollectVirtualFocusCtx {
                     list_path: &plan.path, row_index: i, focused_path: fp, inert: plan.inert,
-                    disabled: list_node.focus.disabled || crate::runtime::input::focus::ancestor_disabled(self.nodes, plan.old_list_idx),
+                    disabled: list_node.focus.disabled
+                        || crate::runtime::input::focus::ancestor_disabled_tree(&*self.tree, plan.old_list_idx),
                     in_secure: plan.in_secure, flow: list_node.flow(),
                 };
                 measure::collect_virtual_focus(&row, &v.keys[i], &ctx, self.virtual_focus);
@@ -150,7 +144,7 @@ impl Measurement<'_> {
     ) {
         let enclosing = self.retained.enclosing_id(&plan.path);
         for (pos, key) in plan.next_mounted.iter().enumerate() {
-            if !emit::can_reuse_item(self.nodes, self.layout, plan, key) {
+            if !emit::can_reuse_item(&*self.tree, self.layout, plan, key) {
                 let p_before = crate::el::portal::portal_gen();
                 let t_before = crate::el::portal::overlay_target_gen();
                 let mut build_item = || virtual_items::build_item_el(&*plan.source, &plan.path, key, self.key_diagnostics);
@@ -180,9 +174,10 @@ impl Measurement<'_> {
     #[inline(never)]
     fn remount_uniform_grid_hint(&self, plan: &ListPlan) -> Option<(NodeId, u64, u32)> {
         let v = &self.virtuals[&plan.path];
+        let list_node = self.tree.node(plan.old_list_idx);
         if v.has_grid_full_rows()
             || !v.pinned_headers.is_empty()
-            || self.nodes[plan.old_list_idx].in_whole_rows()
+            || list_node.in_whole_rows()
         {
             return None;
         }
@@ -194,8 +189,60 @@ impl Measurement<'_> {
             }
         }
         let hb = u_hb?;
-        emit::staying_grid_rows_match_uniform(self.nodes, self.layout, self.prev_geom(self.layout), v, plan, hb)
-            .then_some((self.nodes[plan.old_list_idx].id, self.commits, hb))
+        emit::staying_grid_rows_match_uniform(&*self.tree, self.layout, self.prev_geom(self.layout), v, plan, hb)
+            .then_some((list_node.id, self.commits, hb))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn collect_partial_dirty_slots(
+        &self,
+        plans: &[Plan],
+        dirty_slots: &mut Vec<SlotId>,
+        staying_slots: &mut HashSet<usize>,
+    ) {
+        dirty_slots.clear();
+        let tree = &*self.tree;
+        for plan in plans {
+            let container_slot = plan.old_idx();
+            debug_assert!(tree.is_present(container_slot));
+            let container_taffy = tree.node(container_slot).taffy;
+            debug_assert_eq!(container_taffy.0 as usize, container_slot);
+            dirty_slots.push(container_taffy);
+            staying_slots.clear();
+            match plan {
+                Plan::List(p) => {
+                    let keys = &self.virtuals[&p.path].keys;
+                    let mut built_iter = p.built_rows.iter().peekable();
+                    for (pos, row_i) in p.mounted_indices().enumerate() {
+                        if built_iter.peek().is_some_and(|(bp, _, _)| *bp == pos) {
+                            built_iter.next();
+                        } else if let Some(&rs) = p.mounted_rows.get(keys[row_i].as_str()) {
+                            staying_slots.insert(rs);
+                        }
+                    }
+                }
+                Plan::Items(p) => {
+                    let mut built_iter = p.built_items.iter().peekable();
+                    for (pos, key) in p.next_mounted.iter().enumerate() {
+                        if built_iter.peek().is_some_and(|(bp, _)| *bp == pos) {
+                            built_iter.next();
+                        } else if let Some(&rs) = p.mounted_items.get(key) {
+                            staying_slots.insert(rs);
+                        }
+                    }
+                }
+            }
+            for child_slot in tree.children(container_slot).filter(|&c| tree.is_present(c)) {
+                if !staying_slots.contains(&child_slot) {
+                    for s in tree.walk_present_from(child_slot) {
+                        debug_assert_eq!(tree.node(s).taffy.0 as usize, s);
+                        dirty_slots.push(SlotId(s as u32));
+                    }
+                }
+            }
+        }
+        staying_slots.clear();
     }
 
     #[cold]
@@ -203,34 +250,42 @@ impl Measurement<'_> {
     fn abort_remount_retry(
         &mut self,
         mut layout: LayoutEngine,
-        mut nodes: Vec<Node>,
         mut pending: Vec<memo_reuse::PendingFlat>,
-        mut reused: Vec<memo_reuse::ReusedSpan>,
+        commit_phase: measurement::LayoutCommitPhase,
+        boxes_were_clean: bool,
         dirty_boundary: Option<usize>,
     ) -> RemountOutcome {
-        if let Some(b_idx) = dirty_boundary {
-            boundary::dirty_boundary_ancestors_to_root(&mut layout, &nodes, b_idx);
+        match commit_phase {
+            measurement::LayoutCommitPhase::Partial => {
+                let _ = boxes_were_clean;
+                layout.abort_partial_commit();
+            }
+            measurement::LayoutCommitPhase::None => {
+                if boxes_were_clean {
+                    layout.restore_and_clear_prev_boxes();
+                }
+            }
+            measurement::LayoutCommitPhase::Full => {
+                layout.abort_full_commit();
+            }
         }
-        memo_reuse::restore_moved_nodes(
-            self.nodes,
-            &mut nodes,
-            types::NodeGeom::prev(&layout, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins),
-            types::NodeGeom::with_overrides(&layout, &self.next_overrides),
-            &reused,
-            self.departing_glides,
+        self.tree.rollback_undo(&mut self.undo);
+        flatten::plain_reuse::restore_deferred_text_undo(
+            &mut *self.tree,
+            &mut self.memo_reuse.defer_patch_undo,
+            &mut layout,
         );
-        self.next_origins.clear();
-        self.node_index.rebuild(self.nodes.len());
-        for (i, n) in self.nodes.iter().enumerate() {
-            self.node_index.insert(n.id, i);
+        self.delta.clear();
+        measurement::restore_departing_glides(&mut self.tree, self.departing_glides);
+        if let Some(b_idx) = dirty_boundary {
+            boundary::dirty_boundary_ancestors_to_root(&mut layout, &*self.tree, b_idx);
         }
-        nodes.clear(); *self.spare_nodes = nodes;
-        pending.clear(); reused.clear();
+        pending.clear();
         self.memo_reuse.pending_scratch = pending;
-        self.memo_reuse.reused_scratch = reused;
         self.virtual_items.clear_staged();
         self.memo_reuse.remount_clean_scrollport = None;
-        *self.layout = layout; self.recycle_all_scratch();
+        *self.layout = layout;
+        self.recycle_all_scratch();
         RemountOutcome::Retry
     }
 
@@ -238,9 +293,8 @@ impl Measurement<'_> {
     fn finish_remount_measured(
         mut self,
         layout: LayoutEngine,
-        nodes: Vec<Node>,
         pending: Vec<memo_reuse::PendingFlat>,
-        reused: Vec<memo_reuse::ReusedSpan>,
+        commit_phase: measurement::LayoutCommitPhase,
         above_fit_styles: Vec<(usize, CompactStyle)>,
         carried_non_reused: bool,
     ) -> RemountOutcome {
@@ -249,7 +303,11 @@ impl Measurement<'_> {
             kind: relayout::CommitKind::Remount,
             layout,
             owns_layout: true,
-            nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
+            delta: self.delta,
+            undo: self.undo,
+            commit_phase,
+            probe_tree: self.tree.into_owned(),
+            memo_reused_count: 0,
             reduced_motion: self.reduced_motion,
             time_scale: self.time_scale,
             zoom: self.zoom,
@@ -268,7 +326,6 @@ impl Measurement<'_> {
             app_drag_read: None,
             layout_reads: self.layout_reads,
             memo_flattened: Some(pending),
-            memo_reused: reused,
             selection: Vec::new(),
             above_fit_styles,
             root_authored_height: None,
@@ -277,7 +334,6 @@ impl Measurement<'_> {
             retained_region_reads: Vec::new(),
             eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: None,
-            in_place_retained: None,
             #[cfg(debug_assertions)]
             retained_snapshots: Vec::new(),
         })
@@ -294,14 +350,15 @@ impl Measurement<'_> {
         if plans.is_empty() {
             return self.finish_empty_remount(text, &boundary_env);
         }
-        let mut apply_scratch = super::take_remount_apply_scratch(); let kept_rows = &mut apply_scratch.kept_rows;
+        let mut apply_scratch = super::take_remount_apply_scratch();
+        let super::RemountApplyScratch { kept_rows, dirty_slots, staying_slots, .. } = &mut *apply_scratch;
         for plan in &plans {
             match plan {
                 Plan::List(plan) => {
                     let keys = &self.virtuals[&plan.path].keys;
                     for row_i in plan.mounted_indices() {
                         let key = &keys[row_i];
-                        if plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
+                        if plan.can_reuse_row(&*self.tree, self.layout, key, row_i) {
                             kept_rows.insert(crate::memo::virtual_row_tag(&plan.path, key));
                         }
                     }
@@ -314,7 +371,8 @@ impl Measurement<'_> {
         }
 
         let capture_loc = self.panic.enabled() && self.panic.capture_location();
-        let emptied = self.panic.enabled().then(|| self.memo.emptied()); let boundaries = self.enter_boundaries(false);
+        let emptied = self.panic.enabled().then(|| self.memo.emptied());
+        let boundaries = self.enter_boundaries(false);
         let memo = crate::memo::enter_partial(
             std::mem::take(self.memo),
             &*kept_rows,
@@ -351,7 +409,7 @@ impl Measurement<'_> {
                         let mounted_iter = plan.mounted_indices();
                         for (pos, row_i) in mounted_iter.enumerate() {
                             let key = &v.keys[row_i];
-                            if !plan.can_reuse_row(self.nodes, self.layout, key, row_i) {
+                            if !plan.can_reuse_row(&*self.tree, self.layout, key, row_i) {
                                 #[cfg(debug_assertions)]
                                 v.check_append_row_key(&plan.path, row_i, self.commits, &plan.rows, state);
                                 let p_before = crate::el::portal::portal_gen();
@@ -389,11 +447,15 @@ impl Measurement<'_> {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(build_rows)) {
                 drop((memo, view_time));
                 let el_ctx = active_plan_idx.get().and_then(|idx| plans.get(idx)).map(|p| p.path().to_owned());
-                self.note_remount_panic(emptied, el_ctx.as_deref(), payload); boundaries.finish(self.panic);
+                self.note_remount_panic(emptied, el_ctx.as_deref(), payload);
+                boundaries.finish(self.panic);
                 return self.remount_fallback();
             }
-        } else { build_rows(); }
-        let (memo, replayed) = memo.finish(); boundaries.finish(self.panic);
+        } else {
+            build_rows();
+        }
+        let (memo, replayed) = memo.finish();
+        boundaries.finish(self.panic);
         drop(view_time);
         self.restore_memo(memo);
         if let Some(path) = retained_blocker {
@@ -415,8 +477,11 @@ impl Measurement<'_> {
             cx::shader_status::note_shader_read(&mut self.shader_status_reads, hash);
         }
         self.network_status_read |= replayed.network_status;
-        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status; self.blur_allowed_read |= replayed.blur_allowed; self.system_screen_reader_read |= replayed.system_screen_reader;
-        self.clock_generation_read |= replayed.clock_generation; self.keyboard_inset_read |= replayed.keyboard_inset;
+        self.shortcuts_inhibit_status_read |= replayed.shortcuts_inhibit_status;
+        self.blur_allowed_read |= replayed.blur_allowed;
+        self.system_screen_reader_read |= replayed.system_screen_reader;
+        self.clock_generation_read |= replayed.clock_generation;
+        self.keyboard_inset_read |= replayed.keyboard_inset;
         if let Some(replayed_wake) = replayed.wall_wake {
             self.view_wall_wake = Some(match self.view_wall_wake {
                 Some(cur) => cur.min(replayed_wake),
@@ -445,20 +510,20 @@ impl Measurement<'_> {
             }
         }
 
-        let old_len = self.nodes.len();
+        let slot_cap = self.tree.slot_cap();
         let mut on_spine = std::mem::take(&mut self.memo_reuse.remount_spine);
         on_spine.clear();
-        on_spine.resize(old_len, false);
+        on_spine.resize(slot_cap, false);
         for plan in &plans {
             let idx = plan.old_idx();
             on_spine[idx] = true;
-            let mut cur = self.nodes[idx].parent();
+            let mut cur = self.tree.parent_of(idx);
             while let Some(p) = cur {
                 if on_spine[p] {
                     break;
                 }
                 on_spine[p] = true;
-                cur = self.nodes[p].parent();
+                cur = self.tree.parent_of(p);
             }
         }
 
@@ -470,107 +535,106 @@ impl Measurement<'_> {
             start_text_epoch,
             &boundary_env,
         ) {
-            Ok(candidate) => (Some(boundary::EmitBoundary::new(candidate)), None),
+            Ok(candidate) => {
+                let mut eb = boundary::EmitBoundary::new(candidate);
+                eb.scan_exterior(&*self.tree);
+                (Some(eb), None)
+            }
             Err(blocker) => (None, blocker),
         };
 
+        self.collect_partial_dirty_slots(&plans, dirty_slots, staying_slots);
+        self.delta.clear();
+        self.undo.clear();
+        self.tree.save_commit_scalars(&mut self.undo);
+
         let scale = self.env.scale;
         let mut taffy = std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
-        taffy.begin_commit();
-        let mut nodes = std::mem::take(self.spare_nodes);
-        nodes.clear();
-        types::reserve_quarter_octave(&mut nodes, old_len.max(32));
+        let boxes_were_clean = taffy.boxes_clean_since_apply() && !taffy.has_any_box_written();
+        taffy.begin_partial_commit(dirty_slots.iter().copied());
         let mut pending = std::mem::take(&mut self.memo_reuse.pending_scratch);
         pending.clear();
-        let mut reused = std::mem::take(&mut self.memo_reuse.reused_scratch);
-        reused.clear();
         let mut path_buf = std::mem::take(&mut self.memo_reuse.path_scratch);
         path_buf.clear();
-        let mut old_to_new = std::mem::take(&mut self.memo_reuse.remount_old_to_new);
-        old_to_new.clear();
-        old_to_new.resize(old_len, u32::MAX);
         let empty_committed = HashMap::default();
 
-        let mut emit = EmitCtx {
-            old_nodes: self.nodes,
-            node_index: self.node_index,
-            committing: self.committing,
-            empty_committed: &empty_committed,
-            path_ids: self.path_ids,
-            next_id: self.next_id,
-            tables: self.tables,
-            prev_overrides: Some(self.prev_overrides), hidden_boxes: self.hidden_boxes,
-            foreground: self.defaults.foreground,
-            frozen_texts: self.frozen_texts,
-            scale,
-            virtuals: self.virtuals,
-            on_spine: &on_spine,
-            plans: plans.into_iter().map(|p| (p.old_idx(), Some(p))).collect(),
-            plan_cursor: 0,
-            taffy,
-            nodes,
-            pending,
-            reused,
-            path_buf,
-            old_to_new,
-            boundary: emit_boundary,
+        let (mut taffy, pending, mut path_buf, emit_boundary) = {
+            let mut emit = EmitCtx {
+                tree: &mut *self.tree,
+                delta: &mut self.delta,
+                undo: &mut self.undo,
+                committing: self.committing,
+                empty_committed: &empty_committed,
+                foreground: self.defaults.foreground,
+                frozen_texts: self.frozen_texts,
+                scale,
+                virtuals: self.virtuals,
+                taffy,
+                pending,
+                path_buf,
+                boundary: emit_boundary,
+            };
+            emit.apply_plans(plans);
+            (emit.taffy, emit.pending, emit.path_buf, emit.boundary)
         };
-        emit.emit_range(0..old_len, None);
-        let EmitCtx {
-            mut taffy,
-            mut nodes,
-            pending,
-            reused,
-            mut path_buf,
-            mut old_to_new,
-            boundary: emit_boundary,
-            ..
-        } = emit;
+
+        // Remove unmounted outgoing/rebuilt slots in reverse pre-order (children before parents) so
+        // `remove_slot` records valid pre-removal parent `SlotTopo` links for `rollback_undo` and
+        // `OldTreeView`.
+        for &slot in dirty_slots.iter().rev() {
+            let s = slot.0 as usize;
+            if !taffy.is_slot_mounted(slot) && self.tree.is_present(s) {
+                self.tree.remove_slot(s, &mut self.undo, &mut self.delta);
+            }
+        }
 
         on_spine.clear();
-        types::reserve_quarter_octave(&mut on_spine, nodes.len());
+        types::reserve_quarter_octave(&mut on_spine, self.tree.slot_cap());
         self.memo_reuse.remount_spine = on_spine;
         path_buf.clear();
         self.memo_reuse.path_scratch = path_buf;
-        taffy.finish_flatten();
-        let root_id = nodes[0].taffy;
+
+        let commit_phase = measurement::LayoutCommitPhase::Partial;
+        let Some(root_slot) = self.tree.root_slot().filter(|&r| self.tree.is_present(r)) else {
+            return self.abort_remount_retry(taffy, pending, commit_phase, boxes_were_clean, None);
+        };
+        let root_id = self.tree.node(root_slot).taffy;
         let mut solved_boundary: Option<(usize, memo_reuse::CleanScrollport)> = None;
-        let (layout, nodes, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
-            let (old_scroll_idx, old_scroll_end) = (eb.old_scroll_idx, eb.old_scroll_end);
-            match self.try_solve_remount_boundary(text, &mut taffy, &mut nodes, &reused, eb, &boundary_env) {
+        let (layout, above_fit_styles, carried_non_reused) = if let Some(eb) = emit_boundary {
+            let scroll_idx = eb.scroll_idx;
+            match self.try_solve_remount_boundary(text, &mut taffy, eb, &boundary_env) {
                 Ok((b_idx, clean)) => {
                     solved_boundary = Some((b_idx, clean));
                     let preserved = if boundary_env.above_fit_styles.is_empty() {
                         Vec::new()
                     } else {
-                        preserve_above_fit_styles(
-                            boundary_env.above_fit_styles, &old_to_new, nodes.len(), old_scroll_idx..old_scroll_end,
-                        )
+                        preserve_above_fit_styles(&*self.tree, boundary_env.above_fit_styles, scroll_idx)
                     };
-                    (taffy, nodes, preserved, false)
+                    (taffy, preserved, false)
                 }
                 Err((blocker, b_idx_opt)) => {
                     pre_blocker = Some(blocker);
                     let dirty_text = text.text_epoch() != start_text_epoch;
-                    self.solve_remount_full_fallback(text, taffy, nodes, &reused, empty::FullSolveFallback {
-                        root_id, old_to_new: &old_to_new, above_fit_styles: &boundary_env.above_fit_styles,
-                        dirty_boundary: b_idx_opt, dirty_text,
+                    self.solve_remount_full_fallback(text, taffy, empty::FullSolveFallback {
+                        root_id,
+                        above_fit_styles: &boundary_env.above_fit_styles,
+                        dirty_boundary: b_idx_opt,
+                        dirty_text,
                     })
                 }
             }
         } else {
-            self.solve_remount_full_fallback(text, taffy, nodes, &reused, empty::FullSolveFallback {
-                root_id, old_to_new: &old_to_new, above_fit_styles: &boundary_env.above_fit_styles,
-                dirty_boundary: None, dirty_text: false,
+            self.solve_remount_full_fallback(text, taffy, empty::FullSolveFallback {
+                root_id,
+                above_fit_styles: &boundary_env.above_fit_styles,
+                dirty_boundary: None,
+                dirty_text: false,
             })
         };
-        old_to_new.clear();
-        types::reserve_quarter_octave(&mut old_to_new, nodes.len());
-        self.memo_reuse.remount_old_to_new = old_to_new;
         measure::virtuals::set_uniform_grid_cell_h(remount_uniform_grid);
-        if self.measure_virtuals(&nodes, &layout, false, None) {
+        if self.measure_virtuals(&layout, false, None) {
             let dirty_boundary = solved_boundary.as_ref().and_then(|(b, _)| (!allow_retry_preserve).then_some(*b));
-            return self.abort_remount_retry(layout, nodes, pending, reused, dirty_boundary);
+            return self.abort_remount_retry(layout, pending, commit_phase, boxes_were_clean, dirty_boundary);
         }
         if self.committing {
             if let Some((_, clean)) = solved_boundary {
@@ -586,6 +650,8 @@ impl Measurement<'_> {
                 self.stats.layout_commit_kind = Some("remount_full");
             }
         }
-        self.finish_remount_measured(layout, nodes, pending, reused, above_fit_styles, carried_non_reused)
+        // Defer `taffy.finish_partial_commit()` to `finalize_apply` (after `mark_slot_exiting`) so
+        // `discard_measured` can still roll back byte-for-byte via `abort_partial_commit()`.
+        self.finish_remount_measured(layout, pending, commit_phase, above_fit_styles, carried_non_reused)
     }
 }

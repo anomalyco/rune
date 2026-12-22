@@ -23,6 +23,31 @@ fn assert_node_index_exact<S: 'static>(rt: &Runtime<S>, label: &str) {
     }
 }
 
+fn slot_of_key<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
+    rt.core().tree.find_slot(|n| n.key.as_deref() == Some(key)).unwrap_or_else(|| panic!("missing key {key:?}"))
+}
+
+fn run_retained_and_check_delta<S: 'static>(rt: &mut Runtime<S>, ext: &[usize], max_touched: usize, label: &str) -> (usize, usize) {
+    let mut tx = rt.transaction();
+    tx.instant();
+    let (ins, rem, touched) = rt.with_scoped_driver(|core, app| {
+        core.commit.set_state_unchanged(true);
+        let measured = core.measure_commit(&*app, &tx);
+        assert_eq!(measured.kind, crate::runtime::commit::relayout::CommitKind::Retained, "{label}: CommitKind::Retained");
+        let d = &measured.delta;
+        for &s in ext {
+            assert!(!d.inserted.contains(&s) && !d.updated.contains(&s) && !d.removed.contains(&s) && !d.topo_changed.contains(&s), "{label}: exterior slot {s} in delta ({d:?})");
+        }
+        let touched = d.inserted.len() + d.updated.len() + d.removed.len() + d.topo_changed.len() + d.parked.len() + d.unparked.len();
+        let counts = (d.inserted.len(), d.removed.len(), touched);
+        core.apply(app, measured, &tx);
+        counts
+    });
+    assert!(touched <= max_touched, "{label}: expected O(|dirty|) delta (<= {max_touched}), got {touched}");
+    rt.frame(DT);
+    (ins, rem)
+}
+
 fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label: &str) {
     assert_node_index_exact(rt_iso, label);
     let iso_tree = &rt_iso.core().tree;
@@ -32,14 +57,18 @@ fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label:
         ref_tree.live_len(),
         "{label}: node count mismatch"
     );
-    for (i, (a, b)) in iso_tree.iter_nodes().zip(ref_tree.iter_nodes()).enumerate() {
+    for (i, ((sa, a), (sb, b))) in iso_tree.walk_nodes().zip(ref_tree.walk_nodes()).enumerate() {
         assert_eq!(
             a.path.as_str(),
             b.path.as_str(),
             "{label}: path mismatch at {i}"
         );
-        assert_eq!(a.parent(), b.parent(), "{label}: parent mismatch at {i}");
-        let (la, lb) = (rt_iso.node_local(i), rt_ref.node_local(i));
+        assert_eq!(
+            a.parent().and_then(|p| iso_tree.get_node(p)).map(|n| n.path.as_str()),
+            b.parent().and_then(|p| ref_tree.get_node(p)).map(|n| n.path.as_str()),
+            "{label}: parent mismatch at {i}",
+        );
+        let (la, lb) = (rt_iso.node_local(sa), rt_ref.node_local(sb));
         assert_eq!(
             [la.x.to_bits(), la.y.to_bits(), la.w.to_bits(), la.h.to_bits()],
             [lb.x.to_bits(), lb.y.to_bits(), lb.w.to_bits(), lb.h.to_bits()],
@@ -48,7 +77,7 @@ fn assert_same_tree<S: 'static>(rt_iso: &Runtime<S>, rt_ref: &Runtime<S>, label:
             la,
             lb,
         );
-        let (ta, tb) = (rt_iso.node_target(i), rt_ref.node_target(i));
+        let (ta, tb) = (rt_iso.node_target(sa), rt_ref.node_target(sb));
         assert_eq!(
             ta.map(f32::to_bits),
             tb.map(f32::to_bits),
@@ -161,8 +190,10 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
 
     let (mut rt_iso, views_iso) = make(0);
     let ptr_before = rt_iso.core().tree.storage_ptr();
-    let spare_cap_before = rt_iso.core().tree.spare_nodes.capacity();
     assert!(rt_iso.core().tree.live_len() > 1200);
+    let status_slot = slot_of_key(&rt_iso, "status");
+    let ext_keys = ["row-0", "row-300", "row-599", "cell-0", "cell-599"];
+    let ext_slots: Vec<usize> = ext_keys.iter().map(|k| slot_of_key(&rt_iso, k)).collect();
 
     for step in 1..=3u32 {
         rt_iso.stats.layout_nodes = 0;
@@ -171,7 +202,8 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
             tx.instant();
             s.region.invalidate();
         });
-        rt_iso.frame(DT);
+        let (ins, rem) = run_retained_and_check_delta(&mut rt_iso, &ext_slots, 16, &format!("same-size step {step}"));
+        assert_eq!((ins, rem), (0, 0), "step {step}: same-size splice inserts/removes zero slots");
 
         assert_eq!(
             views_iso.load(Ordering::Relaxed),
@@ -181,19 +213,12 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
         assert_eq!(
             rt_iso.core().tree.storage_ptr(),
             ptr_before,
-            "step {step}: nodes buffer moved"
+            "step {step}: tree backing buffer moved"
         );
-        assert_eq!(
-            rt_iso.core().tree.spare_nodes.capacity(),
-            spare_cap_before,
-            "step {step}: spare_nodes must stay untouched",
-        );
-        assert!(rt_iso.core().tree.spare_nodes.is_empty());
-        assert_eq!(
-            rt_iso.core().commit.memo_reuse.in_place_retained_splices,
-            u64::from(step)
-        );
-        assert_eq!(rt_iso.core().commit.memo_reuse.last_skip_spans_len, 2);
+        assert_eq!(slot_of_key(&rt_iso, "status"), status_slot);
+        for (&k, &s) in ext_keys.iter().zip(&ext_slots) {
+            assert_eq!(slot_of_key(&rt_iso, k), s, "step {step}: exterior {k} slot shifted");
+        }
         assert_eq!(rt_iso.retained_stats().splices, u64::from(step));
         assert_eq!(rt_iso.retained_stats().fallbacks, 0);
         assert!(
@@ -208,7 +233,7 @@ fn same_size_retained_update_uses_in_place_fast_path_with_full_parity() {
 }
 
 #[test]
-fn retained_size_change_falls_back_cleanly_then_resumes_in_place() {
+fn retained_size_change_splices_in_place_with_stable_exterior_slots() {
     struct State {
         extra: bool,
         tick: u32,
@@ -258,46 +283,63 @@ fn retained_size_change_falls_back_cleanly_then_resumes_in_place() {
     };
 
     let (mut rt_iso, views_iso) = make(false, 0);
+    let panel_slot = slot_of_key(&rt_iso, "panel");
+    let ext_keys = ["s-0", "s-40", "s-79"];
+    let ext_slots: Vec<usize> = ext_keys.iter().map(|k| slot_of_key(&rt_iso, k)).collect();
 
-    // +1 node skips in-place without triggering a root rebuild or fallback.
+    // +1 node splices in place with O(|dirty|) delta and zero exterior SlotId moves.
     rt_iso.update_retained(|s, tx| {
         s.extra = true;
         s.tick = 1;
         tx.instant();
         s.region.invalidate();
     });
-    rt_iso.frame(DT);
+    let (ins, _) = run_retained_and_check_delta(&mut rt_iso, &ext_slots, 16, "grow +1");
+    assert!(ins >= 1, "grow +1 must insert the new child slot");
     assert_eq!(views_iso.load(Ordering::Relaxed), 1);
+    assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 0);
+    assert_eq!(slot_of_key(&rt_iso, "panel"), panel_slot);
+    for (&k, &s) in ext_keys.iter().zip(&ext_slots) {
+        assert_eq!(slot_of_key(&rt_iso, k), s, "grow +1: exterior {k} slot shifted");
+    }
     let (rt_grow, _) = make(true, 1);
     assert_same_tree(&rt_iso, &rt_grow, "grow +1");
 
-    // -1 node also skips in-place cleanly with zero fallback.
+    // -1 node also splices in place with O(|dirty|) delta and zero exterior SlotId moves.
+    let ptr_after_grow = rt_iso.core().tree.storage_ptr();
     rt_iso.update_retained(|s, tx| {
         s.extra = false;
         s.tick = 2;
         tx.instant();
         s.region.invalidate();
     });
-    rt_iso.frame(DT);
+    let (_, rem) = run_retained_and_check_delta(&mut rt_iso, &ext_slots, 16, "shrink -1");
+    assert!(rem >= 1, "shrink -1 must remove the dropped child slot");
     assert_eq!(views_iso.load(Ordering::Relaxed), 1);
+    assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_after_grow);
+    assert_eq!(rt_iso.retained_stats().splices, 2);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 0);
+    assert_eq!(slot_of_key(&rt_iso, "panel"), panel_slot);
+    for (&k, &s) in ext_keys.iter().zip(&ext_slots) {
+        assert_eq!(slot_of_key(&rt_iso, k), s, "shrink -1: exterior {k} slot shifted");
+    }
     let (rt_shrink, _) = make(false, 2);
     assert_same_tree(&rt_iso, &rt_shrink, "shrink -1");
 
-    // Next same-size update resumes the in-place fast path.
+    // Follow-up same-size update stays in place with zero buffer movement.
     let ptr_before = rt_iso.core().tree.storage_ptr();
     rt_iso.update_retained(|s, tx| {
         s.tick = 3;
         tx.instant();
         s.region.invalidate();
     });
-    rt_iso.frame(DT);
+    let (ins, rem) = run_retained_and_check_delta(&mut rt_iso, &ext_slots, 16, "resumed same-size");
+    assert_eq!((ins, rem), (0, 0));
     assert_eq!(views_iso.load(Ordering::Relaxed), 1);
     assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_before);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
+    assert_eq!(rt_iso.retained_stats().splices, 3);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
     let (rt_after, _) = make(false, 3);
     assert_same_tree(&rt_iso, &rt_after, "resumed same-size");
 }
@@ -368,8 +410,7 @@ fn retained_typing_hits_in_place_and_auto_height_wrap_rolls_back_cleanly() {
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
     assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_before);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
-    assert_eq!(rt_iso.core().commit.memo_reuse.last_skip_spans_len, 2);
+    assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
     assert_same_tree(&rt_iso, &rt_full, "typing same line");
 
@@ -490,9 +531,11 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     let (mut rt_full, _) = make();
     let base_views = views_iso.load(Ordering::Relaxed);
     let ptr_before = rt_iso.core().tree.storage_ptr();
-    let spare_cap_before = rt_iso.core().tree.spare_nodes.capacity();
     let ext_memo_count = rt_iso.core().commit.memo_reuse.flattened.len();
     assert!(ext_memo_count >= 80);
+    let ext_scroll_slot = slot_of_key(&rt_iso, "ext-scroll");
+    let ext_memo0_slot = slot_of_key(&rt_iso, "em-0");
+    let ext_memo79_slot = slot_of_key(&rt_iso, "em-79");
 
     // 1. Keystroke with unchanged interior memo hits in-place and warms the memo index.
     rt_iso.update_retained(|s, tx| {
@@ -508,11 +551,10 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
     assert_eq!(rt_iso.core().tree.storage_ptr(), ptr_before);
-    assert_eq!(rt_iso.core().tree.spare_nodes.capacity(), spare_cap_before);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 0);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 1);
-    assert!(rt_iso.core().commit.memo_reuse.last_reused_spans >= 3);
+    assert_eq!(rt_iso.retained_stats().splices, 1);
+    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
+    assert_eq!(rt_iso.core().commit.memo_reuse.flattened.len(), ext_memo_count);
+    assert_eq!((slot_of_key(&rt_iso, "ext-scroll"), slot_of_key(&rt_iso, "em-0"), slot_of_key(&rt_iso, "em-79")), (ext_scroll_slot, ext_memo0_slot, ext_memo79_slot));
     assert!(rt_iso.core().tree.topo_is_synced());
     assert_eq!(rt_iso.paint_keep_mismatches(), 0);
     assert_same_tree(&rt_iso, &rt_full, "memo keystroke 1");
@@ -530,9 +572,7 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     rt_iso.frame(DT);
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 2);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 1);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 2);
+    assert_eq!((rt_iso.retained_stats().splices, rt_iso.retained_stats().fallbacks), (2, 0));
     assert_eq!(rt_iso.core().commit.memo_reuse.flattened.len(), ext_memo_count);
     assert!(rt_iso.core().tree.topo_is_synced());
     assert_eq!(rt_iso.paint_keep_mismatches(), 0);
@@ -553,9 +593,7 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     rt_iso.frame(DT);
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 3);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits, 2);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 3);
+    assert_eq!((rt_iso.retained_stats().splices, rt_iso.retained_stats().fallbacks), (3, 0));
     assert_eq!(rt_iso.core().commit.memo_reuse.flattened.len(), ext_memo_count);
     assert!(rt_iso.core().tree.topo_is_synced());
     assert_eq!(rt_iso.paint_keep_mismatches(), 0);
@@ -575,12 +613,10 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     });
     rt_iso.frame(DT);
     rt_full.frame(DT);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 4);
-    assert!(rt_iso.core().commit.memo_reuse.in_place_memo_index_hits >= 2);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 3);
+    assert_eq!((rt_iso.retained_stats().splices, rt_iso.retained_stats().fallbacks), (4, 0));
     assert_same_tree(&rt_iso, &rt_full, "memo re-hit after live_layout_gen bump");
 
-    // 5. Structural growth inside the interior memo skips in-place without root fallback.
+    // 5. Structural growth inside the interior memo splices in place without root fallback.
     rt_iso.update_retained(|s, tx| {
         s.tb_extra = true;
         tx.instant();
@@ -593,9 +629,8 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     rt_iso.frame(DT);
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), base_views);
-    assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 4);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 3);
+    assert_eq!((rt_iso.retained_stats().splices, rt_iso.retained_stats().fallbacks), (5, 0));
+    assert_eq!((slot_of_key(&rt_iso, "ext-scroll"), slot_of_key(&rt_iso, "em-0"), slot_of_key(&rt_iso, "em-79")), (ext_scroll_slot, ext_memo0_slot, ext_memo79_slot));
     assert!(rt_iso.core().tree.topo_is_synced());
     assert_same_tree(&rt_iso, &rt_full, "memo structural grow skip");
 
@@ -611,8 +646,7 @@ fn in_place_retained_supports_interior_and_exterior_memos_and_scroll_overflow() 
     });
     rt_iso.frame(DT);
     rt_full.frame(DT);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 5);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_scroll_overflow_skips, 4);
+    assert_eq!((rt_iso.retained_stats().splices, rt_iso.retained_stats().fallbacks), (6, 0));
     assert!(rt_iso.core().tree.topo_is_synced());
     assert_same_tree(&rt_iso, &rt_full, "memo resume in-place");
 }
@@ -713,8 +747,8 @@ fn in_place_retained_allows_unrelated_exterior_overlay_and_virtual_items_and_blo
     rt_iso.frame(DT);
     rt_full.frame(DT);
     assert_eq!(views_iso.load(Ordering::Relaxed), 1);
+    assert_eq!(rt_iso.retained_stats().splices, 1);
     assert_eq!(rt_iso.retained_stats().fallbacks, 0);
-    assert_eq!(rt_iso.core().commit.memo_reuse.in_place_retained_splices, 1);
     assert!(rt_iso.core().commit.virtual_culled.is_empty());
     assert!(rt_iso.core().tree.topo_is_synced());
     assert_eq!(rt_iso.paint_keep_mismatches(), 0);
@@ -735,7 +769,8 @@ fn in_place_retained_allows_unrelated_exterior_overlay_and_virtual_items_and_blo
     rt_coupled.frame(DT);
     rt_coupled_full.frame(DT);
     assert_eq!(views_coupled.load(Ordering::Relaxed), 1);
-    assert_eq!(rt_coupled.core().commit.memo_reuse.in_place_retained_splices, 0);
+    assert_eq!(rt_coupled.retained_stats().splices, 1);
+    assert_eq!(rt_coupled.retained_stats().fallbacks, 0);
     assert!(rt_coupled.core().tree.topo_is_synced());
     assert_same_tree(&rt_coupled, &rt_coupled_full, "coupled exterior overlay skips in-place");
 }
@@ -800,6 +835,11 @@ fn in_place_retained_excludes_ancestor_virtual_items_and_ancestor_scrollport() {
     };
     let mut rt_v = make_anc_v();
     let mut rt_v_full = make_anc_v();
+    let anc_region_id = *rt_v.core().commit.retained.mounted.keys().next().expect("mounted region");
+    assert!(
+        !rt_v.core().can_splice_retained_in_place(&rt_v.transaction(), anc_region_id, &[]),
+        "ancestor virtual_items must disqualify can_splice_retained_in_place exterior-clean shortcut",
+    );
     rt_v.update_retained(|s, tx| {
         s.tick = 1;
         tx.instant();
@@ -811,7 +851,6 @@ fn in_place_retained_excludes_ancestor_virtual_items_and_ancestor_scrollport() {
     });
     rt_v.frame(DT);
     rt_v_full.frame(DT);
-    assert_eq!(rt_v.core().commit.memo_reuse.in_place_retained_splices, 0);
     assert!(rt_v.core().tree.topo_is_synced());
     assert_same_tree(&rt_v, &rt_v_full, "ancestor virtual_items rejected");
 
@@ -877,8 +916,7 @@ fn in_place_retained_excludes_ancestor_virtual_items_and_ancestor_scrollport() {
         });
         rt_s.frame(DT);
         rt_s_full.frame(DT);
-        assert_eq!(rt_s.core().commit.memo_reuse.in_place_retained_splices, u64::from(step));
-        assert_eq!(rt_s.core().commit.memo_reuse.in_place_scroll_overflow_skips, u64::from(step));
+        assert_eq!((rt_s.retained_stats().splices, rt_s.retained_stats().fallbacks), (u64::from(step), 0));
         assert!(rt_s.core().tree.topo_is_synced());
         assert_eq!(rt_s.paint_keep_mismatches(), 0);
         assert_same_tree(&rt_s, &rt_s_full, "ancestor scrollport not skipped");
@@ -960,12 +998,29 @@ fn in_place_retained_detects_empty_boundary_and_span_y_of_keys() {
             });
             rt_iso.frame(DT);
             rt_full.frame(DT);
-            let want = u64::from(!inner_empty);
-            assert_eq!(
-                rt_iso.core().commit.memo_reuse.in_place_retained_splices,
-                want,
-                "{dep_name} inner_empty={inner_empty}",
-            );
+            if !inner_empty {
+                assert_eq!(rt_iso.retained_stats().splices, 1, "{dep_name} inner_empty=false");
+                assert_eq!(rt_iso.retained_stats().fallbacks, 0, "{dep_name} inner_empty=false");
+                if rt_iso.core().commit.layout.supports_subtree_layout() {
+                    assert!(
+                        rt_iso.stats.layout_nodes < rt_iso.core().tree.live_len(),
+                        "{dep_name} inner_empty=false should stay on subtree layout ({} < {})",
+                        rt_iso.stats.layout_nodes,
+                        rt_iso.core().tree.live_len(),
+                    );
+                }
+            } else {
+                assert_eq!(
+                    rt_iso.retained_stats().splices + rt_iso.retained_stats().fallbacks,
+                    1,
+                    "{dep_name} inner_empty=true should run one retained splice or fallback",
+                );
+                assert_eq!(
+                    rt_iso.stats.layout_nodes,
+                    rt_iso.core().tree.live_len(),
+                    "{dep_name} inner_empty=true should lay out full tree",
+                );
+            }
             assert!(rt_iso.core().tree.topo_is_synced());
             assert_eq!(rt_iso.paint_keep_mismatches(), 0);
             assert_same_tree(&rt_iso, &rt_full, &format!("{dep_name} inner_empty={inner_empty}"));

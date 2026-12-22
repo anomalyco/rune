@@ -33,6 +33,7 @@ impl RuntimeCore {
             self.tree.nodes_gen(),
             present_count,
             total_len,
+            self.tree.slot_cap(),
             self.tree.storage_ptr(),
         ) {
             return None;
@@ -45,7 +46,7 @@ impl RuntimeCore {
         #[cfg(debug_assertions)]
         {
             let expected = self.tree
-                .walk_nodes()
+                .iter_slot_nodes()
                 .filter(|&(i, n)| {
                     self.tree.is_present(i)
                         && n.handlers.get().is_some_and(|h| {

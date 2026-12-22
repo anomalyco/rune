@@ -45,6 +45,58 @@ use super::*;
     #[doc(hidden)] pub top: f64,
 }
 
+/// Backing [`types::TreeState`] operated on by a [`Measurement`] pass: borrowed directly from
+/// [`RuntimeCore::tree`] for committing passes (mutated in place with [`types::CommitUndo`]),
+/// or an isolated reusable scratch tree for non-committing probes.
+#[doc(hidden)] pub enum MeasureTree<'a> {
+    Borrowed(&'a mut types::TreeState),
+    Owned(Box<types::TreeState>),
+}
+
+impl MeasureTree<'_> {
+    /// Unwraps the owned scratch tree for non-committing probes, returning `None` when borrowed.
+    #[inline]
+    #[doc(hidden)] pub fn into_owned(self) -> Option<Box<types::TreeState>> {
+        match self {
+            Self::Borrowed(_) => None,
+            Self::Owned(tree) => Some(tree),
+        }
+    }
+}
+
+impl std::ops::Deref for MeasureTree<'_> {
+    type Target = types::TreeState;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Borrowed(tree) => tree,
+            Self::Owned(tree) => tree,
+        }
+    }
+}
+
+impl std::ops::DerefMut for MeasureTree<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        match self {
+            Self::Borrowed(tree) => tree,
+            Self::Owned(tree) => tree,
+        }
+    }
+}
+
+/// Which `LayoutEngine` commit phase an in-flight [`Measured`] result still holds open so
+/// [`CommitState::discard_measured`] can abort it cleanly if the pass is rejected before `apply`.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[doc(hidden)] pub enum LayoutCommitPhase {
+    #[default]
+    None,
+    Full,
+    Partial,
+}
+
 /// Measurement capabilities: text/layout caches and virtual geometry only. In particular this
 /// type has no Scene, growth tracks, reveal tracks, draw instances, or mutable app state.
 #[doc(hidden)] pub struct Measurement<'a> {
@@ -132,28 +184,15 @@ use super::*;
     /// `Cx::set_titlebar` and `Cx::titlebar_height`, as the view sets them.
     #[doc(hidden)] pub titlebar: crate::titlebar::TitlebarSet,
     #[doc(hidden)] pub commits: u64,
-    /// The last commit's nodes. A pass that commits drops the text layouts of the ones it keeps.
-    #[doc(hidden)] pub nodes: &'a mut [Node],
-    /// Live (non-exiting) leading entries in `nodes` from the last commit, kept separately from
-    /// `memo.present_len` because `measure_view` moves `memo` out via `std::mem::take` during
-    /// `build_root` / `window_tree`.
-    #[doc(hidden)] pub present_len: usize,
+    /// The tree measured in place (`Borrowed` for committing passes, `Owned` for probes).
+    #[doc(hidden)] pub tree: MeasureTree<'a>,
+    #[doc(hidden)] pub delta: types::CommitDelta,
+    #[doc(hidden)] pub undo: types::CommitUndo,
     #[doc(hidden)] pub committing: bool,
-    #[doc(hidden)] pub spare_nodes: &'a mut Vec<Node>,
     #[doc(hidden)] pub layout: &'a mut LayoutEngine,
     #[doc(hidden)] pub spare_layout: &'a mut Option<LayoutEngine>,
-    #[doc(hidden)] pub node_index: &'a mut NodeIndex,
-    #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
-    #[doc(hidden)] pub tables: &'a mut types::NodeTables,
-    #[doc(hidden)] pub prev_origins: &'a mut [[f32; 2]],
-    #[doc(hidden)] pub next_origins: Vec<[f32; 2]>,
-    #[doc(hidden)] pub prev_overrides: &'a HashMap<NodeId, MRect>,
-    #[doc(hidden)] pub exiting_boxes: &'a HashMap<NodeId, rune_layout::BoxLayout>,
-    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
-    #[doc(hidden)] pub next_overrides: HashMap<NodeId, MRect>,
     #[doc(hidden)] pub memo: &'a mut crate::memo::MemoCache,
     #[doc(hidden)] pub memo_reuse: &'a mut memo_reuse::MemoReuseCache,
-    #[doc(hidden)] pub next_id: &'a mut u64,
     #[doc(hidden)] pub scrolls: &'a mut HashMap<NodeId, ScrollState>,
     #[doc(hidden)] pub scroll_requests: &'a scroll::requests::Requests,
     #[doc(hidden)] pub resize_proportions: &'a mut measure::ResizeProportions,
@@ -271,7 +310,7 @@ impl Measurement<'_> {
         if self.committing {
             return std::mem::replace(self.layout, LayoutEngine::with_capacity(0));
         }
-        let cap = self.nodes.len().max(32);
+        let cap = self.tree.slot_cap().max(32);
         match self.spare_layout.take() {
             Some(mut spare) => {
                 spare.clear();
@@ -279,6 +318,50 @@ impl Measurement<'_> {
                 spare
             }
             None => LayoutEngine::with_capacity(cap),
+        }
+    }
+
+    /// Removes unvisited slots staged by `taffy.stage_unvisited_retire()` (detaching any exiting
+    /// direct children first so `debug_verify_topo` sees no dead parent), marks `topo` synced,
+    /// and applies quiet-mount flags for memo-kept virtual lists.
+    pub(super) fn retire_unvisited_and_kept(&mut self, taffy: &LayoutEngine) {
+        for &slot in taffy.staged_retire_slots() {
+            let s = slot.0 as usize;
+            if !self.tree.is_present(s) {
+                continue;
+            }
+            if self.tree.has_exiting() {
+                let mut cur = self.tree.first_child(s);
+                while let Some(c) = cur {
+                    let next = self.tree.next_sibling(c);
+                    if self.tree.is_exiting(c) {
+                        self.tree.detach_slot(c, &mut self.undo, &mut self.delta);
+                        self.tree.record_node_mutation(c, &mut self.undo, None);
+                        self.tree.node_mut(c).set_parent(None);
+                    }
+                    cur = next;
+                }
+            }
+            self.tree.remove_slot(s, &mut self.undo, &mut self.delta);
+        }
+        self.tree.mark_topo_synced();
+        let mut kept_children = rune_core::SmallVec::<types::NodeSlot, 16>::new();
+        for (path, quiet) in self.kept_lists.drain(..) {
+            let Some(list) = self.tree.index_of_path(&path).or_else(|| self.tree.find_present_slot(|n| n.path == path)) else {
+                continue;
+            };
+            kept_children.clear();
+            for c in self.tree.children(list) {
+                if self.tree.is_present(c) {
+                    kept_children.push(c);
+                }
+            }
+            for (c, q) in kept_children.iter().copied().zip(quiet) {
+                if self.tree.node(c).virtual_mount() != q {
+                    self.tree.record_node_mutation(c, &mut self.undo, Some(&mut self.delta));
+                    self.tree.node_mut(c).set_virtual_mount(q);
+                }
+            }
         }
     }
 
@@ -319,11 +402,6 @@ impl Measurement<'_> {
     /// Returns all per-measurement scratch buffers before returning from an aborted pass.
     #[inline]
     pub(crate) fn recycle_all_scratch(&mut self) {
-        self.memo_reuse.recycle_geom_scratch(
-            std::mem::take(&mut self.next_origins),
-            std::mem::take(&mut self.next_overrides),
-            false,
-        );
         self.recycle_windowed_scratch();
         self.recycle_shader_reads_scratch();
     }
@@ -340,14 +418,14 @@ impl Measurement<'_> {
             if let Some(diag) = cp.take_probe_key_diagnostics() {
                 *self.key_diagnostics = diag;
             }
-            let saved_next_id = cp.saved_next_id();
             cp.rollback_measurement(self);
-            restore_probe_path_ids(self.path_ids, self.next_id, saved_next_id);
         }
         self.recent_virtuals.rollback_probes(self.virtuals);
         self.virtual_items.clear_staged();
         self.retained.clear_staged();
-        restore_node_index(self.node_index, self.nodes);
+        self.tree.clear_keep_cap();
+        self.delta.clear();
+        self.undo.clear();
     }
 }
 
@@ -380,80 +458,63 @@ impl Drop for ProbeRollbackGuard<'_, '_> {
     }
 }
 
+/// Restores pre-pass single-line layouts recorded in `departing_glides` before an aborted
+/// commit pass is discarded, then empties the map.
 #[inline]
-fn restore_probe_path_ids(
-    path_ids: &mut HashMap<types::NodePath, NodeId>,
-    next_id: &mut u64,
-    saved_next_id: Option<u64>,
+pub(crate) fn restore_departing_glides(
+    tree: &mut types::TreeState,
+    glides: &mut crate::runtime::motion::tracks::DepartingGlides,
 ) {
-    if let Some(saved) = saved_next_id && *next_id > saved {
-        path_ids.retain(|_, id| id.0 < saved);
-        *next_id = saved;
+    if glides.is_empty() {
+        return;
     }
-}
-
-#[inline]
-fn restore_node_index(node_index: &mut NodeIndex, nodes: &[Node]) {
-    if nodes.is_empty() {
-        *node_index = NodeIndex::default();
-    } else {
-        node_index.rebuild(nodes.len());
-        for (i, n) in nodes.iter().enumerate() {
-            node_index.insert(n.id, i);
+    for (id, (layout, _, _)) in glides.drain() {
+        if let Some(s) = tree.slot_of_id(id)
+            && let Some(n) = tree.get_node_mut(s)
+        {
+            n.set_text_layout(Some(crate::text::TextLayout::Single(layout)));
+            n.set_elided(None);
         }
-        node_index.mark_synced_unscanned(nodes.len());
     }
 }
 
 impl CommitState {
-    /// Restores any nodes moved out of `old_nodes` and recycles `measured`'s buffers before a
-    /// commit pass re-measures.
-    #[allow(clippy::too_many_arguments)]
+    /// Rolls back tentative in-place commit mutations on `tree` (or returns a non-committing
+    /// probe's scratch tree) and recycles `measured`'s buffers before a commit pass re-measures.
     #[doc(hidden)] pub fn discard_measured(
         &mut self,
-        old_nodes: &mut [Node],
-        old_origins: &mut [[f32; 2]],
-        prev_overrides: &HashMap<NodeId, MRect>,
-        exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
-        hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
-        spare_nodes: &mut Vec<Node>,
+        tree: &mut types::TreeState,
         scrolls: &mut HashMap<NodeId, ScrollState>,
         touch_scroll: &mut Option<scroll_touch::TouchScroll>,
         mut measured: Measured,
         retained_reason: crate::memo::retained::RetainedFallbackReason,
     ) {
-        if let Some(mut patch) = measured.in_place_retained.take() {
-            retained::restore_in_place_patch(
-                old_nodes,
-                old_origins,
-                prev_overrides,
-                &measured.local_overrides,
-                exiting_boxes,
-                hidden_boxes,
-                &mut patch,
-                &measured.memo_reused,
-                &mut self.apply_scratch.departing_glides,
-                &mut measured.layout,
-            );
-            self.memo_reuse.retained_scratch = patch.old_interior;
-            self.memo_reuse.recycle_geom_scratch(patch.old_interior_origins, HashMap::default(), true);
-        } else {
-            crate::runtime::commit::flatten::plain_reuse::restore_moved_and_undo(
-                old_nodes,
-                &mut measured.nodes,
-                prev_overrides,
-                &measured.local_overrides,
-                exiting_boxes,
-                hidden_boxes,
-                &measured.memo_reused,
-                &mut self.apply_scratch.departing_glides,
+        if measured.owns_layout {
+            match measured.commit_phase {
+                LayoutCommitPhase::Full => measured.layout.abort_full_commit(),
+                LayoutCommitPhase::Partial => measured.layout.abort_partial_commit(),
+                LayoutCommitPhase::None => {
+                    if measured.kind == relayout::CommitKind::Relayout {
+                        relayout::spans::clear_relayout_aborted_text(tree, &measured.layout);
+                    }
+                    measured.layout.restore_and_clear_prev_boxes();
+                }
+            }
+            tree.rollback_undo(&mut measured.undo);
+            crate::runtime::commit::flatten::plain_reuse::restore_deferred_text_undo(
+                tree,
                 &mut self.memo_reuse.defer_patch_undo,
                 &mut measured.layout,
             );
-            measured.nodes.clear();
-            *spare_nodes = measured.nodes;
+            restore_departing_glides(tree, &mut self.apply_scratch.departing_glides);
+        } else if let Some(mut pt) = measured.probe_tree.take() {
+            pt.clear_keep_cap();
+            self.spare_tree = Some(pt);
         }
-        self.memo_reuse.recycle_geom_scratch(measured.root_origins, measured.local_overrides, false);
+        measured.delta.clear();
+        self.delta_scratch = measured.delta;
+        measured.undo.clear();
+        self.undo_scratch = measured.undo;
         if let (Some(reads), Some(ep)) = (measured.shader_status_reads, measured.shader_reads_epoch) {
             measure::scratch::recycle_shader_status_reads(reads, ep);
         }
@@ -462,8 +523,6 @@ impl CommitState {
             self.memo_reuse.pending_scratch = pending;
         }
         self.memo_reuse.parked.rollback_spliced(measured.owns_layout.then_some(&mut measured.layout));
-        measured.memo_reused.clear();
-        self.memo_reuse.reused_scratch = measured.memo_reused;
         self.memo_reuse.sync_tables_gauge();
         if let Some(mut checkpoint) = measured.virtual_splice_rollback.take() {
             if let Some(diag) = checkpoint.take_probe_key_diagnostics() {
@@ -497,8 +556,8 @@ impl CommitState {
 }
 
 impl RuntimeCore {
-    /// Restores any nodes moved out of `self.tree.nodes` and recycles `measured`'s buffers before
-    /// a commit pass re-measures or a non-committing probe returns.
+    /// Rolls back tentative in-place mutations on `self.tree` and recycles `measured`'s buffers
+    /// before a commit pass re-measures or a non-committing probe returns.
     #[inline]
     #[doc(hidden)] pub fn discard_measured(&mut self, measured: Measured) {
         self.discard_measured_for(measured, crate::memo::retained::RetainedFallbackReason::GlobalBlocked);
@@ -506,23 +565,14 @@ impl RuntimeCore {
 
     #[inline]
     #[doc(hidden)] pub fn discard_measured_for(&mut self, measured: Measured, reason: crate::memo::retained::RetainedFallbackReason) {
-        let was_retained = measured.kind == relayout::CommitKind::Retained;
-        let owns_layout = measured.owns_layout;
-        let saved_next_id = measured.virtual_splice_rollback.as_deref().and_then(retained::VirtualSpliceCheckpoint::saved_next_id);
-        self.advance_measure_nodes_gen();
         self.commit.discard_measured(
-            &mut self.tree.nodes, &mut self.tree.root_origins, &self.tree.local_overrides, &self.tree.exiting_boxes, &self.tree.hidden_boxes,
-            &mut self.tree.spare_nodes,
+            &mut self.tree,
             &mut self.scroll.scrolls,
             self.pointer.touch_scroll_mut(),
             measured,
             reason,
         );
-        restore_probe_path_ids(&mut self.tree.path_ids, &mut self.tree.next_id, saved_next_id);
-        if was_retained || !owns_layout {
-            restore_node_index(&mut self.tree.node_index, &self.tree.nodes);
-        } else {
-            self.tree.node_index.clear_solve_meta();
-        }
+        self.advance_measure_nodes_gen();
+        self.tree.node_index.clear_solve_meta();
     }
 }

@@ -32,8 +32,7 @@ fn find_virtual_ending<S: 'static>(rt: &Runtime<S>, suffix: &str) -> String {
 
 fn has_text<S: 'static>(rt: &Runtime<S>, needle: &str) -> bool {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter_map(|n| n.text())
         .any(|t| t.content.contains(needle))
 }

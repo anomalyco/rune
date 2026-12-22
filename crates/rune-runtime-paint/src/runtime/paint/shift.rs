@@ -300,6 +300,38 @@ const FOLD_CHILD_FLAGS: u16 = ANY_SEEN | INNER_CLIP | INNER_HOVER | CLIP_HIT | H
     }
 }
 
+/// Sparse-safe variant of [`sync_own_inh_handle_with_parent`] stopping at subtree `root`
+/// rather than comparing slot indices numerically.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+#[doc(hidden)] pub fn sync_own_inh_handle_to_root(tree: &crate::runtime::types::TreeState, inh_scratch: &[Inh], shift: &mut [ShiftRec], idx: usize, root: usize, parent: Option<usize>, extra_flags: u8, h: Inh) {
+    if (extra_flags & HAS_OWN_INH_HANDLE) != 0 { return; }
+    let (pc, pcl, pm) = parent.map_or((0, inh::CLIP_DEFAULT, 0), |p| { let ph = inh_scratch[p]; (ph.cold, ph.clip_id, ph.mod_id) });
+    if h.cold != pc || h.clip_id != pcl || h.mod_id != pm {
+        mark_own_inh_handle_to_root(tree, shift, idx, root);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn mark_own_inh_handle_to_root(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], idx: usize, root: usize) {
+    shift[idx].extra_flags |= HAS_OWN_INH_HANDLE;
+    if idx == root {
+        return;
+    }
+    let mut cur = tree.node(idx).parent();
+    while let Some(p) = cur {
+        if (shift[p].extra_flags & HAS_OWN_INH_HANDLE) != 0 {
+            break;
+        }
+        shift[p].extra_flags |= HAS_OWN_INH_HANDLE;
+        if p == root {
+            break;
+        }
+        cur = tree.node(p).parent();
+    }
+}
+
 #[cold]
 #[inline(never)]
 fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mut [ShiftRec], idx: usize, floor: usize) {
@@ -359,7 +391,7 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
     let s = rt.env.scale;
     let old_h = k.inh[o];
     let old_cold = old_h.cold.checked_sub(1).map_or(&InhCold::DEFAULT, |c| &k.inh_cold[c as usize]);
-    if eff_opacity_base_xor != 0 && !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, o.saturating_add(r.subtree_len as usize), oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold)) { return None; }
+    if eff_opacity_base_xor != 0 && (!k.subtrees_dense_preorder(i, o, r.subtree_len as usize) || !cur_parent.zip(old_parent_h).is_some_and(|(cp, oph)| contain::eff_opacity_transition_ok(k, sr, o, o.saturating_add(r.subtree_len as usize), oph, old_h, rt.paint.inh_scratch[cp], pinh, pmod, pcold))) { return None; }
     if rigid_glide_changed {
         let cur_parent_cold = cur_parent.map_or(&InhCold::DEFAULT, |p| rt.paint.inh_cold_of(&rt.paint.inh_scratch[p]));
         if !contain::offscreen_rigid_transition_ok(sr, cur_parent_cold, old_entering_cold, old_cold, pcold)
@@ -602,14 +634,16 @@ fn mark_own_inh_handle_chain(tree: &crate::runtime::types::TreeState, shift: &mu
 }
 
 #[inline]
-#[doc(hidden)] pub fn has_x_expanding_text(tree: &crate::runtime::types::TreeState, mut range: std::ops::Range<usize>) -> bool {
-    range.any(|j| {
-        let n = tree.node(j);
-        n.text_spec().is_some_and(|sp| {
-            !sp.cold.line_layouts.is_empty()
-                && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
-        })
+fn node_has_x_expanding_text(tree: &crate::runtime::types::TreeState, j: usize) -> bool {
+    tree.node(j).text_spec().is_some_and(|sp| {
+        !sp.cold.line_layouts.is_empty()
+            && (sp.cold.has_nowrap_line_layout() || sp.cold.has_negative_line_layout())
     })
+}
+
+#[inline]
+#[doc(hidden)] pub fn has_x_expanding_text(tree: &crate::runtime::types::TreeState, mut range: std::ops::Range<usize>) -> bool {
+    range.any(|j| node_has_x_expanding_text(tree, j))
 }
 
 /// Validates that a previously offscreen subtree remains strictly outside `intersect(vis_clip, cur_vp)`
@@ -650,8 +684,20 @@ fn offscreen_still_hidden(
     if !(y_outside || nx1 < v[0] - pad || nx0 > v[2] + pad) {
         return false;
     }
-    if !y_outside && has_x_expanding_text(&rt.tree, i..i + rt.paint.keep.or_init().subtree_len[i] as usize) {
-        return false;
+    if !y_outside {
+        let k = rt.paint.keep.or_init();
+        let len = k.subtree_len[i] as usize;
+        let expands = if k.cur_subtree_dense(i, len) {
+            has_x_expanding_text(&rt.tree, i..i + len)
+        } else {
+            let mut sub = crate::runtime::paint::helpers::SameBandSubtree::new(&rt.tree, i);
+            let mut found = false;
+            while let Some(j) = sub.next(&rt.tree) {
+                if node_has_x_expanding_text(&rt.tree, j) { found = true; break; }
+            }
+            found
+        };
+        if expands { return false; }
     }
     true
 }

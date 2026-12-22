@@ -534,8 +534,7 @@ fn paint_rect_at_scale_hits_isolated_text_quads_warmly_without_polluting_live_ca
     let text_node_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.has_text())
         .expect("sample_window text node")
         .id;

@@ -7,8 +7,8 @@
 use super::*;
 
 pub(super) struct MatchEnv<'a> {
-    pub(super) tree: &'a types::TreeState, pub(super) old_geom: types::NodeGeom<'a>,
-    pub(super) paint: &'a paint_state::PaintState, pub(super) nodes: &'a [Node],
+    pub(super) tree: &'a types::TreeState, pub(super) old: types::OldTreeView<'a>,
+    pub(super) old_geom: types::NodeGeom<'a>, pub(super) paint: &'a paint_state::PaintState,
     pub(super) tx: &'a Tx, pub(super) root_dy: f32, pub(super) scale: f32,
 }
 
@@ -34,12 +34,13 @@ impl tracks::MotionState {
 #[cold] #[inline(never)]
 pub(super) fn match_elements_reduced(by_id: &ArrivalMap<'_>, old: Vec<(Rc<str>, NodeId)>, env: &MatchEnv<'_>, scene: &mut Scene) {
     for (key, from) in old.into_iter().rev() {
-        if let Some(i) = matched_arrival_index(by_id, &key, from, env.nodes, env.tree, scene) {
-            if env.nodes[i].transition().is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE) {
-                scene.enter_now(env.nodes[i].id);
+        if let Some(i) = matched_arrival_index(by_id, &key, from, env.tree, scene) {
+            let n = env.tree.node(i);
+            if n.transition().is_some_and(|t| t.insertion == rune_motion::Effect::IDENTITY && t.springs.enter == rune_motion::Spring::NONE) {
+                scene.enter_now(n.id);
             }
-            let token = matched_flight_anim(&env.nodes[i], env.tx).token;
-            if token != 0 { scene.bind_reduced_match_completion(env.nodes[i].id, token); }
+            let token = matched_flight_anim(n, env.tx).token;
+            if token != 0 { scene.bind_reduced_match_completion(n.id, token); }
         }
     }
 }
@@ -50,37 +51,54 @@ pub(super) fn rebind_placeholder_receivers(
 ) {
     let pairs: Vec<(NodeId, usize)> = old
         .iter()
-        .filter_map(|(key, from)| matched_arrival_index(by_id, key, *from, env.nodes, env.tree, scene).map(|i| (*from, i)))
+        .filter_map(|(key, from)| matched_arrival_index(by_id, key, *from, env.tree, scene).map(|i| (*from, i)))
         .collect();
     if !pairs.is_empty() {
         for source in launches.waiting_sources() {
-            let receiver = placeholder_receiver(env.tree, env.nodes, &pairs, source);
+            let receiver = placeholder_receiver(env.tree, &env.old, &pairs, source);
             launches.set_waiting_receiver(source, receiver);
         }
         launches.rebind_recent_receivers(env.tree, |receiver| {
-            placeholder_receiver(env.tree, env.nodes, &pairs, receiver)
+            placeholder_receiver(env.tree, &env.old, &pairs, receiver)
         });
     }
+}
+
+fn ancestor_scene_offset_old(old: &types::OldTreeView<'_>, scene: &Scene, parent: Option<usize>) -> [f32; 2] {
+    let mut off = [0.0f32; 2];
+    let mut cur = parent;
+    let mut limit = old.saved_slot_len();
+    while let Some(pi) = cur {
+        if limit == 0 { break; }
+        limit -= 1;
+        let Some(n) = old.old_node(pi) else { break };
+        if let Some(o) = scene.get(n.id, prop::OFFSET) {
+            off[0] += o.x;
+            off[1] += o.y;
+        }
+        cur = n.parent();
+    }
+    off
 }
 
 #[cold] #[inline(never)]
 pub(super) fn match_geometry_from_flight(env: &MatchEnv<'_>, scene: &mut Scene, built: &HashMap<NodeId, usize>, args: MidFlightArgs) {
     // Mid-flight toggle: `from` drew along its blended flight frame rather than its
     // parent's full zoom, so continue from that exact drawn rect and speed.
-    let (tree, paint) = (env.tree, env.paint);
+    let paint = env.paint;
+    let Some(from_node) = env.old.old_node(args.from_i) else { return };
     let held = args.from_parent_inh.map_or((1.0, [0.0; 2], [0.0; 2]), |h| paint.inh_cold_of(&h).held);
     let dxy = args.from_parent_inh.map_or([0.0, args.row], |h| {
         let cover = paint.inh_cold_of(&h).cover;
         [h.dx - cover[0] + args.from_spatial_off[0], h.dy - cover[1] + args.from_spatial_off[1] + args.row]
     });
-    let from_node = tree.node(args.from_i);
-    let anc_off = tracks::ancestor_scene_offset_tree(tree, scene, from_node.parent());
+    let anc_off = ancestor_scene_offset_old(&env.old, scene, from_node.parent());
     let row_h = built.get(&args.from).and_then(|&k| paint.row_h.get(k)).copied().unwrap_or(-1.0);
     let from_p = scene.presented(args.from);
-    let p_rect = from_p.map_or_else(|| env.old_geom.local_with_parent(from_node, from_node.parent().and_then(|p| tree.get_node(p))), |p| p.rect);
+    let p_rect = from_p.map_or_else(|| env.old_geom.local_old(&env.old, args.from_i), |p| p.rect);
     let from_own_sc = from_p.map_or(1.0, |p| p.transform.scale.x)
         * if from_node.scale_track() { scene.get(args.from, P_SCALE).unwrap_or(from_node.static_scale) } else { from_node.static_scale }
-        * tracks::interaction_scale(scene, from_node, env.old_geom.target_of(from_node, env.old_geom.origin(args.from_i)));
+        * tracks::interaction_scale(scene, from_node, env.old_geom.target_old(&env.old, args.from_i));
     let delta = tracks::flight_rest_delta(scene, from_node, p_rect, from_own_sc, row_h, held, dxy, anc_off, env.root_dy);
     let travel = scene.store().sample(args.from, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
     let radius_scale = 1.0 + (held.0 - 1.0) * (0.5 * (travel.x + travel.y)).clamp(0.0, 1.0);
@@ -155,70 +173,61 @@ pub(super) fn composite_launch_fill(tree: &types::TreeState, i: usize, clearance
 /// input). Scoped strictly to that paired subtree—and, after climbing past an inert childless
 /// flight anchor, to that anchor's host container—so a shared leaf key or outer matched shell
 /// never receives the guard.
-fn placeholder_receiver(tree: &types::TreeState, nodes: &[Node], pairs: &[(NodeId, usize)], source: NodeId) -> NodeId {
+fn placeholder_receiver(tree: &types::TreeState, old: &types::OldTreeView<'_>, pairs: &[(NodeId, usize)], source: NodeId) -> NodeId {
     if pairs.is_empty() || tree.slot_of_id(source).is_some() { return source; }
-    let Some(si) = tree.find_slot(|n| n.id == source) else { return source };
-    if tree.node(si).input.is_none() { return source; }
+    let Some(si) = old.old_slot_by_id(source, tree.slot_of_id(source)) else { return source };
+    if old.old_node(si).is_none_or(|n| n.input.is_none()) { return source; }
     let mut anchor_host: Option<usize> = None;
     let mut ancestor = Some(si);
     while let Some(p) = ancestor {
-        let old = tree.node(p);
-        let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old.id) else {
-            ancestor = old.parent();
+        let Some(old_n) = old.old_node(p) else { break };
+        let Some(&(_, ni)) = pairs.iter().find(|&&(from, _)| from == old_n.id) else {
+            ancestor = old_n.parent();
             continue;
         };
-        if let Some(host) = anchor_host && ni != host && !is_descendant(nodes, ni, host) && !is_descendant(nodes, host, ni) {
+        if let Some(host) = anchor_host && !tree.contains_descendant(host, ni) && !tree.contains_descendant(ni, host) {
             return source;
         }
-        let rel = keyed_path_in_tree(tree, p, si);
+        let rel = keyed_path_in_old(old, p, si);
         let mut matched_input = None;
         let mut ambiguous = false;
-        for j in ni..nodes.len() {
-            if j > ni && !is_descendant(nodes, ni, j) { break; }
-            if anchor_host.is_some_and(|host| j != host && !is_descendant(nodes, host, j)) { continue; }
-            if nodes[j].input.is_none() || keyed_path(nodes, ni, j) != rel { continue; }
+        for j in tree.walk_present_from(ni) {
+            if anchor_host.is_some_and(|host| !tree.contains_descendant(host, j)) { continue; }
+            if tree.node(j).input.is_none() || keyed_path_in_tree(tree, ni, j) != rel { continue; }
             if matched_input.is_some() { ambiguous = true; break; }
             matched_input = Some(j);
         }
         if ambiguous { return source; }
         if let Some(j) = matched_input {
-            let Some(inp) = &nodes[j].input else { return source };
-            return if inp.edit.text.is_empty() && inp.edit.preedit().is_none() { nodes[j].id } else { source };
+            let jn = tree.node(j);
+            let Some(inp) = &jn.input else { return source };
+            return if inp.edit.text.is_empty() && inp.edit.preedit().is_none() { jn.id } else { source };
         }
         // Only climb past an inert childless flight anchor (`{card}/editor` ->
         // `editor-flight-anchor`), locking any outer match to that anchor's host container;
         // never climb out of a real paired card (even when empty) into an outer matched shell.
-        let has_children = nodes.get(ni + 1).is_some_and(|c| c.parent() == Some(ni));
-        if anchor_host.is_some() || !nodes[ni].inert() || has_children { return source; }
-        let Some(host) = nodes[ni].parent() else { return source };
+        let has_children = tree.first_present_child(ni).is_some();
+        if anchor_host.is_some() || !tree.node(ni).inert() || has_children { return source; }
+        let Some(host) = tree.parent_of(ni) else { return source };
         anchor_host = Some(host);
-        ancestor = old.parent();
+        ancestor = old_n.parent();
     }
     source
 }
 
-fn is_descendant(nodes: &[Node], ancestor: usize, mut cur: usize) -> bool {
-    if cur == ancestor { return false; }
-    for _ in 0..nodes.len() {
-        let Some(parent) = nodes[cur].parent().filter(|&p| p != cur) else { return false };
-        if parent == ancestor { return true; }
-        cur = parent;
-    }
-    false
-}
-
 /// The keys on the way from below `ancestor` down to `node`, root first: an input's relative
 /// keyed path inside the card it lives in.
-fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>> {
+fn keyed_path_in_old<'a>(old: &types::OldTreeView<'a>, ancestor: usize, node: usize) -> Vec<Option<&'a str>> {
     let mut keys = Vec::new();
     let mut cur = node;
-    for _ in 0..nodes.len() {
+    for _ in 0..old.saved_slot_len().saturating_add(1) {
         if cur == ancestor {
             keys.reverse();
             return keys;
         }
-        keys.push(nodes[cur].key.as_deref());
-        let Some(parent) = nodes[cur].parent().filter(|&p| p != cur) else { return Vec::new() };
+        let Some(n) = old.old_node(cur) else { return Vec::new() };
+        keys.push(n.key.as_deref());
+        let Some(parent) = n.parent().filter(|&p| p != cur) else { return Vec::new() };
         cur = parent;
     }
     Vec::new()
@@ -227,7 +236,7 @@ fn keyed_path(nodes: &[Node], ancestor: usize, node: usize) -> Vec<Option<&str>>
 fn keyed_path_in_tree(tree: &types::TreeState, ancestor: usize, node: usize) -> Vec<Option<&str>> {
     let mut keys = Vec::new();
     let mut cur = node;
-    for _ in 0..tree.live_len() {
+    for _ in 0..tree.live_len().saturating_add(1) {
         if cur == ancestor {
             keys.reverse();
             return keys;

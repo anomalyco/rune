@@ -120,13 +120,13 @@ impl MotionState {
         let Some(target) = n.glide_layout() else { return };
         let Some(spec) = n.text_spec() else { return };
         let b = spec.content_str();
-        let (source, a) = if let Some(src) = old.glide_layout() {
+        let (source, a) = if !std::ptr::eq(old, n) && let Some(src) = old.glide_layout() {
             let Some(before) = old.text_spec() else { return };
             if before.style != spec.style || before.align != spec.align { return; }
             let a = before.content_str();
             if a != b && !(incoming && b.starts_with(a)) { return; }
             (src, a)
-        } else if old.is_moved_stub() {
+        } else if std::ptr::eq(old, n) || old.is_moved_stub() {
             if let Some((src, style, align)) = departing_glides.get(&n.id) {
                 if *style != spec.style || *align != spec.align { return; }
                 (src, b)

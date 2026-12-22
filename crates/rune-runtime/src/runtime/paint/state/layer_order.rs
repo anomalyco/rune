@@ -100,21 +100,26 @@ impl PaintState {
         let mut used_ranked = false;
         if tree.has_sticky || tree.has_paint_order {
             self.order_ranks.clear();
+            // Reuse `order_lifted` (cleared immediately below) to hold non-default slot IDs in
+            // reverse DFS order so `order_ranks` stores `(rank, rev_dfs_pos)` and ties break by
+            // forward DFS order rather than raw recycled `SlotId`.
+            self.order_lifted.clear();
             for (i, _) in tree.walk_nodes_rev() {
                 let r = rank(i);
                 if r != (0, 0) {
-                    self.order_ranks.push((r, i as u32));
+                    let pos = self.order_lifted.len() as u32;
+                    self.order_lifted.push(i as u32);
+                    self.order_ranks.push((r, pos));
                 }
             }
             if !self.order_ranks.is_empty() {
                 used_ranked = true;
-                // Reuse `order_lifted` (cleared immediately below) for descending non-default indices.
-                self.order_lifted.clear();
-                self.order_lifted.extend(self.order_ranks.iter().map(|&(_, i)| i));
-                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| a < b);
+                rune_core::sort::small_sort_unstable_by(&mut self.order_ranks, |a, b| {
+                    a.0 < b.0 || (a.0 == b.0 && a.1 > b.1)
+                });
                 let split = self.order_ranks.partition_point(|&(r, _)| r < (0, 0));
-                for &(_, i) in self.order_ranks[split..].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
+                for &(_, pos) in self.order_ranks[split..].iter().rev() {
+                    prepend(&mut self.order_first, &mut self.order_next, self.order_lifted[pos as usize] as usize);
                 }
                 let mut skip = 0usize;
                 for (i, _) in tree.walk_nodes_rev() {
@@ -125,8 +130,8 @@ impl PaintState {
                     }
                 }
                 debug_assert_eq!(skip, self.order_lifted.len());
-                for &(_, i) in self.order_ranks[..split].iter().rev() {
-                    prepend(&mut self.order_first, &mut self.order_next, i as usize);
+                for &(_, pos) in self.order_ranks[..split].iter().rev() {
+                    prepend(&mut self.order_first, &mut self.order_next, self.order_lifted[pos as usize] as usize);
                 }
             }
         }
@@ -303,7 +308,7 @@ impl PaintState {
                 }
             }
         }
-        if self.layer_paint_order.iter().copied().eq(0..n as u32) {
+        if self.layer_paint_order.iter().copied().eq(tree.walk_nodes().map(|(i, _)| i as u32)) {
             self.layer_paint_order.clear();
             self.lifted_anchors.clear();
         }
@@ -368,7 +373,35 @@ fn place_exit_slots(
     if placed.is_empty() {
         return;
     }
-    rune_core::sort::sort_u32_pairs(&mut placed);
+    if placed.len() > 1 {
+        let ex = tree.exiting_slots_slice();
+        let ex_pos = |e: u32| ex.iter().position(|&s| s == e as usize).unwrap_or(usize::MAX);
+        rune_core::sort::small_sort_unstable_by(&mut placed, |&(ea, sa), &(eb, sb)| {
+            (ex_pos(ea), ea, sa) < (ex_pos(eb), eb, sb)
+        });
+        // Order chained anchors (`b -> c`, `c -> d`) anchor-first (`c -> d` before `b -> c`)
+        // while keeping independent same-anchor pairs (`b -> d`, `c -> d`) in `exiting_slots` order.
+        let mut ordered: Vec<(u32, u32)> = Vec::with_capacity(placed.len());
+        let mut done = vec![false; placed.len()];
+        for _ in 0..placed.len() {
+            let mut progressed = false;
+            for idx in 0..placed.len() {
+                if done[idx] { continue; }
+                let s = placed[idx].1;
+                let blocked = placed.iter().enumerate().any(|(j, &(ej, _))| !done[j] && ej == s);
+                if !blocked {
+                    done[idx] = true;
+                    ordered.push(placed[idx]);
+                    progressed = true;
+                }
+            }
+            if !progressed { break; }
+        }
+        for (idx, item) in placed.iter().copied().enumerate() {
+            if !done[idx] { ordered.push(item); }
+        }
+        placed = ordered;
+    }
     if placed.len() <= 8 {
         for (e, s) in placed {
             let parent = tree.parent_of(e as usize).map_or(0, |p| p + 1);

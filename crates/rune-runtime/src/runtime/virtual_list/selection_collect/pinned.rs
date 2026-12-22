@@ -545,6 +545,7 @@ impl RuntimeCore {
         ctx: &mut PinnedCollectCtx<'_>,
     ) {
         let anc = self.list_ancestor_steps(list_node);
+        let list_rank = self.tree_order_rank(list_node);
         let mut candidates: Vec<usize> = Vec::new();
         let m_start = v.range.start.max(row_start);
         let m_end = v.range.end.min(row_end.saturating_add(1));
@@ -593,7 +594,7 @@ impl RuntimeCore {
                 let mut first_in_row = true;
                 for t in row_texts {
                     if append_offscreen_piece(
-                        &anc, list_node, r, t, &mut first_in_row,
+                        &anc, list_rank, r, t, &mut first_in_row,
                         ctx.g_path, ctx.base_path,
                         &ctx.first_ord, ctx.first_byte, &ctx.last_ord, ctx.last_byte,
                         &mut ctx.out, Some(&mut ctx.texts),

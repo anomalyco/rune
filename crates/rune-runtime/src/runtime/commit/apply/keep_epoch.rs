@@ -156,6 +156,7 @@ fn same_node_cold(
 fn same_node(
     old: &Node,
     new: &Node,
+    old_view: &types::OldTreeView<'_>,
     old_geom: types::NodeGeom<'_>,
     new_geom: types::NodeGeom<'_>,
     released_layout: Option<apply_scratch::ReleasedLayoutId>,
@@ -168,10 +169,13 @@ fn same_node(
         hover_within_idx: _, motion_idx: _, geom_flags: _, layout_flags, lang_idx: _,
     } = new;
 
-    // Moved stubs and text inputs never count as unchanged.
-    if old.is_moved_stub() || new.is_moved_stub() || old.input.is_some() || cold.input.is_some() {
+    // Text inputs never count as unchanged.
+    if old.input.is_some() || cold.input.is_some() {
         return false;
     }
+
+    let (old_w, old_h) = old_geom.size_old(old_view, old);
+    let (new_w, new_h) = new_geom.size(new);
 
     // Cheap scalar checks first to reject changed nodes without touching cold allocations.
     if old.id != *id
@@ -179,8 +183,8 @@ fn same_node(
         || !old.flags.same_for_epoch(*flags)
         || old.vis_flags != *vis_flags
         || !old.layout_flags.same_for_epoch(*layout_flags)
-        || old_geom.w(old).to_bits() != new_geom.w(new).to_bits()
-        || old_geom.h(old).to_bits() != new_geom.h(new).to_bits()
+        || old_w.to_bits() != new_w.to_bits()
+        || old_h.to_bits() != new_h.to_bits()
         || !types::inset_bits_eq(old_geom.inset(old), new_geom.inset(new))
         || old.text_epoch() != cold.text_ref().map_or(0, |t| t.epoch)
         || !old.same_motion(new)
@@ -267,111 +271,126 @@ fn is_line_widget_parent(n: &Node) -> bool {
     n.text().is_some_and(|t| !t.cold.line_widgets.is_empty())
 }
 
-/// Gives each rebuilt node in `nodes` the previous commit's `epoch` when its corresponding node in
-/// `old_nodes` would paint and hit-test identically, skipping `same_path` reused memo spans whose
-/// slots are either `moved_stub`s, unchanged-epoch clones, or inputs that never keep their epoch.
+#[cold]
+#[inline(never)]
+fn build_old_id_map(old_view: &types::OldTreeView<'_>, undo: &types::CommitUndo) -> HashMap<NodeId, usize> {
+    let mut map: HashMap<NodeId, usize> =
+        HashMap::with_capacity_and_hasher(undo.updated_nodes.len() + undo.removed.len(), Default::default());
+    for (s, _) in &undo.updated_nodes {
+        if let Some(n) = old_view.old_node(*s) {
+            map.entry(n.id).or_insert(*s);
+        }
+    }
+    for (s, _, _, _, _) in &undo.removed {
+        if let Some(n) = old_view.old_node(*s) {
+            map.entry(n.id).or_insert(*s);
+        }
+    }
+    map
+}
+
+/// Gives each rebuilt node in `delta.updated ∪ delta.inserted` the previous commit's `epoch` when
+/// its corresponding pre-commit present node in `old_scratch`/`undo` would paint and hit-test
+/// identically.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn preserve_unchanged_epochs(
-    old_nodes: &[Node],
-    nodes: &mut [Node],
-    old_geom: types::NodeGeom<'_>,
-    new_geom: types::NodeGeom<'_>,
-    reused: &[memo_reuse::ReusedSpan],
-    spans_scratch: &mut Vec<(usize, usize)>,
-    node_index: &NodeIndex,
+    tree: &mut types::TreeState,
+    old_scratch: &types::OldTreeScratch,
+    undo: &types::CommitUndo,
+    taffy: &LayoutEngine,
+    delta: &types::CommitDelta,
     released_layouts: &[(usize, NodeId, apply_scratch::ReleasedLayoutId)],
     text: &TextSystem,
 ) {
     debug_assert!(
         released_layouts.windows(2).all(|w| w[0].0 < w[1].0),
-        "released_layouts must be strictly sorted by old node index",
+        "released_layouts must be strictly sorted by old node slot",
     );
-    let mut rel_cursor = 0usize;
-    memo_reuse::for_each_outside_old_spans(old_nodes.len(), nodes.len(), reused, false, spans_scratch, |oi| {
-        let old = &old_nodes[oi];
-        if old.is_moved_stub() {
-            return;
-        }
-        let ni = if nodes.get(oi).is_some_and(|n| n.id == old.id) {
-            oi
-        } else {
-            let Some(&ni) = node_index.get(&old.id) else {
-                return;
+    if delta.updated.is_empty() && delta.inserted.is_empty() {
+        return;
+    }
+    let mut candidates: rune_core::SmallVec<usize, 16> = rune_core::SmallVec::new();
+    candidates.extend_from_slice(&delta.updated);
+    candidates.extend_from_slice(&delta.inserted);
+    if candidates.len() > 1 {
+        candidates.sort_unstable();
+    }
+    let mut preserved: rune_core::SmallVec<(usize, u32), 16> = rune_core::SmallVec::new();
+    {
+        let old_view = tree.old_tree_view(old_scratch, undo);
+        let old_geom = tree.prev_geom(taffy);
+        let new_geom = types::NodeGeom::curr(
+            taffy,
+            &tree.local_overrides,
+            &tree.exiting_boxes,
+            &[],
+            &tree.root_origins,
+        );
+        let undo_entries = undo.removed.len().saturating_add(undo.updated_nodes.len());
+        let mut old_by_id: Option<HashMap<NodeId, usize>> = None;
+        let mut prev_slot: Option<usize> = None;
+        for &s in candidates.as_slice() {
+            if prev_slot == Some(s) {
+                continue;
+            }
+            prev_slot = Some(s);
+            if !tree.is_present(s) {
+                continue;
+            }
+            let new_n = tree.node(s);
+            let oi = if old_view.old_node(s).is_some_and(|n| n.id == new_n.id) {
+                s
+            } else if candidates.len().saturating_mul(undo_entries) > 4096 {
+                let map = old_by_id.get_or_insert_with(|| build_old_id_map(&old_view, undo));
+                let Some(&oi) = map.get(&new_n.id) else {
+                    continue;
+                };
+                oi
+            } else {
+                let Some(oi) = old_view.old_slot_by_id(new_n.id, None) else {
+                    continue;
+                };
+                oi
             };
-            ni
-        };
-        if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
-            return;
-        }
-        // `register_node_hits` promotes direct children of a text node with `line_widgets` into
-        // hit targets, so a child cannot keep its epoch if its parent toggled `line_widgets`.
-        let new_lw = nodes[ni].parent().and_then(|p| nodes.get(p)).is_some_and(is_line_widget_parent);
-        let old_lw = old.parent().and_then(|p| old_nodes.get(p)).is_some_and(|p| {
-            if p.is_moved_stub() {
-                new_lw
-            } else {
-                is_line_widget_parent(p)
+            if !old_view.old_is_present(oi) {
+                continue;
             }
-        });
-        if old_lw != new_lw {
-            return;
-        }
-        while rel_cursor < released_layouts.len() && released_layouts[rel_cursor].0 < oi {
-            rel_cursor += 1;
-        }
-        let released = released_layouts
-            .get(rel_cursor)
-            .filter(|&&(idx, id, _)| idx == oi && id == old.id)
-            .map(|&(_, _, lid)| lid);
-        if same_node(old, &nodes[ni], old_geom, new_geom, released, text) {
-            nodes[ni].epoch = old.epoch;
-            nodes[ni].clear_repainted();
-        }
-    });
-}
-
-/// Like [`preserve_unchanged_epochs`] for a same-size in-place retained splice whose replaced
-/// old nodes for `start..start + old_slice.len()` live in `old_slice`.
-#[doc(hidden)]
-pub fn preserve_unchanged_epochs_slice(
-    old_slice: &[Node],
-    start: usize,
-    nodes: &mut [Node],
-    old_geom: types::NodeGeom<'_>,
-    new_geom: types::NodeGeom<'_>,
-    text: &TextSystem,
-) {
-    let end = start + old_slice.len();
-    for (k, old) in old_slice.iter().enumerate() {
-        if old.is_moved_stub() {
-            continue;
-        }
-        let ni = start + k;
-        if ni >= nodes.len() || nodes[ni].epoch == old.epoch {
-            continue;
-        }
-        let new_lw = nodes[ni]
-            .parent()
-            .and_then(|p| nodes.get(p))
-            .is_some_and(is_line_widget_parent);
-        let old_lw = old.parent().is_some_and(|p| {
-            if p >= start && p < end {
-                let op = &old_slice[p - start];
-                if op.is_moved_stub() {
-                    new_lw
-                } else {
-                    is_line_widget_parent(op)
-                }
-            } else {
-                nodes.get(p).is_some_and(is_line_widget_parent)
+            let Some(old_n) = old_view.old_node(oi) else {
+                continue;
+            };
+            if new_n.epoch == old_n.epoch || std::ptr::eq(old_n, new_n) {
+                continue;
             }
-        });
-        if old_lw != new_lw {
-            continue;
+            // `register_node_hits` promotes direct children of a text node with `line_widgets` into
+            // hit targets, so a child cannot keep its epoch if its parent toggled `line_widgets`.
+            let new_lw = new_n
+                .parent()
+                .and_then(|p| tree.get_node(p))
+                .is_some_and(is_line_widget_parent);
+            let old_lw = old_n
+                .parent()
+                .and_then(|p| old_view.old_node(p))
+                .is_some_and(is_line_widget_parent);
+            if old_lw != new_lw {
+                continue;
+            }
+            let released = if released_layouts.is_empty() {
+                None
+            } else {
+                released_layouts
+                    .binary_search_by_key(&oi, |&(idx, _, _)| idx)
+                    .ok()
+                    .filter(|&k| released_layouts[k].1 == old_n.id)
+                    .map(|k| released_layouts[k].2)
+            };
+            if same_node(old_n, new_n, &old_view, old_geom, new_geom, released, text) {
+                preserved.push((s, old_n.epoch));
+            }
         }
-        if same_node(old, &nodes[ni], old_geom, new_geom, None, text) {
-            nodes[ni].epoch = old.epoch;
-            nodes[ni].clear_repainted();
-        }
+    }
+    for &(s, epoch) in preserved.as_slice() {
+        let n = tree.node_mut(s);
+        n.epoch = epoch;
+        n.clear_repainted();
     }
 }

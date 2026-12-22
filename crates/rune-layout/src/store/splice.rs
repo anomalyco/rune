@@ -4,7 +4,10 @@ use crate::style::LayoutStyle;
 
 use super::commit::ReconcileMode;
 use super::slot::{COMMIT_DIRTY_BIT, SlotId, reserve_quarter_octave};
-use super::{CommitPhase, EXITING, LayoutStore, PARKED, PARKED_STAGED, ParkedSlotLayout, UNMOUNTED, is_mounted};
+use super::{
+    CommitPhase, EXITING, LayoutStore, PARKED, PARKED_EXITING, PARKED_STAGED,
+    PARKED_STAGED_EXITING, ParkedSlotLayout, UNMOUNTED, is_mounted,
+};
 
 type RekeyItem = (u64, u64, SlotId, u32);
 
@@ -86,14 +89,16 @@ impl LayoutStore {
                 let si = stale as usize;
                 let stale_node_idx = self.node_idx[si];
                 let was_prev_live = self.born_commit[si] != self.commit_gen;
-                if was_prev_live || matches!(stale_node_idx, PARKED_STAGED | EXITING) {
+                if was_prev_live
+                    || matches!(stale_node_idx, PARKED_STAGED | PARKED_STAGED_EXITING | EXITING)
+                {
                     self.record_retired_slot(new_key, stale);
                 }
                 self.clear_slot(stale);
-                if stale_node_idx == PARKED {
+                if matches!(stale_node_idx, PARKED | PARKED_EXITING) {
                     self.parked_count -= 1;
                     self.adopted_parked = true;
-                } else if stale_node_idx == PARKED_STAGED {
+                } else if matches!(stale_node_idx, PARKED_STAGED | PARKED_STAGED_EXITING) {
                     self.staged_parked_count -= 1;
                 } else if stale_node_idx == EXITING {
                     self.exiting_count -= 1;
@@ -313,12 +318,17 @@ impl LayoutStore {
     /// Promotes `PARKED_STAGED` slots to `PARKED` once their staged entry is committed.
     pub fn commit_staged_park_slots(&mut self, slots: &[SlotId]) {
         for &slot in slots {
-            if let Some(entry) = self.node_idx.get_mut(slot.0 as usize)
-                && *entry == PARKED_STAGED
-            {
-                *entry = PARKED;
-                self.staged_parked_count -= 1;
-                self.parked_count += 1;
+            if let Some(entry) = self.node_idx.get_mut(slot.0 as usize) {
+                let next = match *entry {
+                    PARKED_STAGED => Some(PARKED),
+                    PARKED_STAGED_EXITING => Some(PARKED_EXITING),
+                    _ => None,
+                };
+                if let Some(next) = next {
+                    *entry = next;
+                    self.staged_parked_count -= 1;
+                    self.parked_count += 1;
+                }
             }
         }
     }
@@ -343,7 +353,7 @@ impl LayoutStore {
         if self.phase == CommitPhase::Flattening && !slots.is_empty() {
             self.full_undo.state_undo.reserve(slots.len());
             for &slot in slots {
-                self.full_undo.state_undo.push((slot.0, PARKED));
+                self.full_undo.state_undo.push((slot.0, self.node_idx[slot.0 as usize]));
             }
         }
         reserve_quarter_octave(&mut self.curr_live_slots, slots.len());
@@ -351,7 +361,7 @@ impl LayoutStore {
         for (k, &slot) in slots.iter().enumerate() {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
-            debug_assert_eq!(self.node_idx[idx], PARKED);
+            debug_assert!(matches!(self.node_idx[idx], PARKED | PARKED_EXITING));
             let next_idx = first_node_idx.map_or(slot.0, |base| base + k as u32);
             debug_assert!(is_mounted(next_idx));
             self.node_idx[idx] = next_idx;
@@ -430,7 +440,7 @@ impl LayoutStore {
     #[inline]
     #[doc(hidden)]
     pub fn release_exiting_slots(&mut self, items: impl IntoIterator<Item = (u64, SlotId)>) {
-        if self.exiting_count == 0 {
+        if self.exiting_count == 0 && self.parked_count == 0 && self.staged_parked_count == 0 {
             return;
         }
         let mut items = items.into_iter();
@@ -446,32 +456,69 @@ impl LayoutStore {
         items: &mut dyn Iterator<Item = (u64, SlotId)>,
         expected_state: u32,
     ) {
+        let prev_free_len = self.free.len();
         for (key, slot) in items {
             let s = slot.0;
             let idx = s as usize;
-            if !self.slot_owns_key(key, slot)
-                || self.node_idx.get(idx).copied() != Some(expected_state)
-            {
+            let Some(cur) = self.node_idx.get(idx).copied() else {
+                continue;
+            };
+            if !self.slot_owns_key(key, slot) {
                 continue;
             }
-            match expected_state {
-                PARKED => {
+            match (expected_state, cur) {
+                (PARKED, PARKED) => {
                     debug_assert!(self.parked_count > 0);
                     self.parked_count -= 1;
                 }
-                PARKED_STAGED => {
+                (PARKED, PARKED_EXITING) => {
+                    debug_assert!(self.parked_count > 0);
+                    self.parked_count -= 1;
+                    self.exiting_count += 1;
+                    self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    self.styles[idx] = Default::default();
+                    if !self.grid_infos.is_empty() {
+                        self.grid_infos.remove(&(s as u64));
+                    }
+                    if !self.uniform_grids.is_empty() {
+                        self.uniform_grids.remove(&(s as u64));
+                    }
+                    self.node_idx[idx] = EXITING;
+                    continue;
+                }
+                (PARKED_STAGED, PARKED_STAGED) => {
                     debug_assert!(self.staged_parked_count > 0);
                     self.staged_parked_count -= 1;
                     self.record_retired_slot(key, s);
                 }
-                EXITING => {
+                (PARKED_STAGED, PARKED_STAGED_EXITING) => {
+                    debug_assert!(self.staged_parked_count > 0);
+                    self.staged_parked_count -= 1;
+                    self.exiting_count += 1;
+                    self.caches[idx].clear(&mut self.cache_overflow[idx], &mut self.cache_overflows);
+                    self.styles[idx] = Default::default();
+                    if !self.grid_infos.is_empty() {
+                        self.grid_infos.remove(&(s as u64));
+                    }
+                    if !self.uniform_grids.is_empty() {
+                        self.uniform_grids.remove(&(s as u64));
+                    }
+                    self.node_idx[idx] = EXITING;
+                    continue;
+                }
+                (EXITING, EXITING) => {
                     debug_assert!(self.exiting_count > 0);
                     self.exiting_count -= 1;
                 }
-                _ => {
-                    debug_assert!(false, "unexpected detached slot state: {expected_state}");
-                    return;
+                (EXITING, PARKED_EXITING) => {
+                    self.node_idx[idx] = PARKED;
+                    continue;
                 }
+                (EXITING, PARKED_STAGED_EXITING) => {
+                    self.node_idx[idx] = PARKED_STAGED;
+                    continue;
+                }
+                _ => continue,
             }
             self.key_remove(key);
             self.clear_slot(s);
@@ -481,6 +528,9 @@ impl LayoutStore {
                 self.zero_key_slot = None;
             }
             self.free.push(s);
+        }
+        if self.phase == CommitPhase::BetweenCommits && self.free.len() > prev_free_len {
+            self.sort_uncommitted_free_desc();
         }
     }
 }

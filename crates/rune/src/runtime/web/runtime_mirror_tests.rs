@@ -36,8 +36,7 @@ fn clamped_mirror_repeating_char_replacement_and_ime_cancel_and_copy_then() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("input"))
         .unwrap()
         .path
@@ -190,8 +189,7 @@ fn web_edit_preedit_tracks_utf16_caret_selection_and_paints_caret() {
     rt.frame(0.0);
     let key = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("input"))
         .unwrap()
         .path

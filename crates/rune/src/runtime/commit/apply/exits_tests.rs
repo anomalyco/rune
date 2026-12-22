@@ -402,7 +402,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
     assert_eq!(
         rt.tree.live_len(),
         rt.tree.present_count(),
-        "immediate cut-root unmount must push zero zombie nodes onto nodes[present_len..]",
+        "immediate cut-root unmount must leave zero exiting zombie slots",
     );
     assert!(!rt.tree.node_index.contains_key(&tab0_id), "cut root must not remain in node_index");
     assert!(!rt.scene.contains(tab0_id), "cut root must not remain in scene");
@@ -416,7 +416,7 @@ fn immediate_cut_root_unmount_leaves_zero_zombie_nodes_and_cleans_hover_and_shad
     );
     assert!(rt.commit.apply_scratch.pruned.is_empty(), "pruned scratch cleared after apply");
 
-    // Next frame delivers the queued hover leave and keeps nodes.len() == present_len.
+    // Next frame delivers the queued hover leave and keeps live_len() == present_count().
     rt.frame(1.0 / 60.0);
     assert_eq!(rt.state.hovers, vec![true, false], "hovered descendant under cut root must hear leave");
     assert_eq!(rt.tree.live_len(), rt.tree.present_count());

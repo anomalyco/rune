@@ -421,8 +421,7 @@ fn action_live_only_takes_precedence_over_retained_only_and_strips_motion() {
     rt.frame(0.0);
     let btn = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("btn"))
         .expect("btn node")
         .path
@@ -518,8 +517,7 @@ fn bind_path_merged_pointer_and_hover_handlers_meet_retained_only() {
     rt.frame(0.0);
     let path = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("box"))
         .expect("box node")
         .path

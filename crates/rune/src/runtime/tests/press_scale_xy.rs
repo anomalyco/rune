@@ -18,8 +18,7 @@ fn info<S: 'static>(rt: &Runtime<S>, key: &str) -> ElementInfo {
 
 fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node {key}"))
         .id
@@ -27,9 +26,7 @@ fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> NodeId {
 
 fn idx_of<S: 'static>(rt: &Runtime<S>, key: &str) -> usize {
     rt.tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node index {key}"))
 }
 

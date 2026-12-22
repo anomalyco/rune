@@ -15,8 +15,7 @@ const DT: f64 = 1.0 / 60.0;
 fn has_key<S: 'static>(rt: &Runtime<S>, key: &str) -> bool {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .any(|n| n.key.as_deref() == Some(key) && !rt.core().is_exiting(n.id))
 }
 

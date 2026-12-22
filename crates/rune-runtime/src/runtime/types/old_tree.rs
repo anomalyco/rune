@@ -44,22 +44,33 @@ impl OldTreeScratch {
         debug_assert!(!self.populated, "OldTreeScratch::populate called without reset");
         let saved_len = if undo.saved_valid { undo.saved_slot_len } else { 0 };
         let cap = cur_slot_len.max(saved_len);
-        if self.undo_node_idx.len() < cap {
+        let has_rem = !undo.removed.is_empty();
+        if (!undo.updated_nodes.is_empty() || has_rem) && self.undo_node_idx.len() < cap {
             self.undo_node_idx.resize(cap, UNTOUCHED);
+        }
+        if (!undo.topo.is_empty() || has_rem) && self.undo_topo_idx.len() < cap {
             self.undo_topo_idx.resize(cap, UNTOUCHED);
+        }
+        if (!undo.origins.is_empty() || has_rem) && self.undo_origin_idx.len() < cap {
             self.undo_origin_idx.resize(cap, UNTOUCHED);
+        }
+        if (!undo.exiting_changed.is_empty() || has_rem) && self.was_exiting_override.len() < cap {
             self.was_exiting_override.resize(cap, EXIT_UNTOUCHED);
-            self.inserted_stamp.resize(cap, 0);
         }
         self.inserted_gen = self.inserted_gen.wrapping_add(1);
         if self.inserted_gen == 0 {
             self.inserted_stamp.fill(0);
             self.inserted_gen = 1;
         }
-        let stamp = self.inserted_gen;
-        for &s in inserted {
-            if let Some(cell) = self.inserted_stamp.get_mut(s) {
-                *cell = stamp;
+        if !inserted.is_empty() {
+            if self.inserted_stamp.len() < cap {
+                self.inserted_stamp.resize(cap, 0);
+            }
+            let stamp = self.inserted_gen;
+            for &s in inserted {
+                if let Some(cell) = self.inserted_stamp.get_mut(s) {
+                    *cell = stamp;
+                }
             }
         }
         for (i, (s, _)) in undo.updated_nodes.iter().enumerate() {
@@ -283,20 +294,25 @@ impl<'a> OldTreeView<'a> {
 
     /// Pre-commit [`Node`] at `slot`, or `None` if `slot` was out of bounds, dead, or inserted in
     /// the current commit pass.
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn old_node(&self, slot: NodeSlot) -> Option<&'a Node> {
-        if slot >= self.saved_slot_len || self.is_inserted(slot) {
+        if slot >= self.saved_slot_len {
             return None;
         }
-        let raw = self.scratch.undo_node_idx.get(slot).copied().unwrap_or(UNTOUCHED);
-        if raw != UNTOUCHED {
-            let idx = (raw & INDEX_MASK) as usize;
-            return if (raw & REMOVED_TAG) != 0 {
-                Some(&self.undo.removed[idx].1)
-            } else {
-                Some(&self.undo.updated_nodes[idx].1)
-            };
+        if !self.scratch.inserted_stamp.is_empty() && self.is_inserted(slot) {
+            return None;
+        }
+        if !self.undo.updated_nodes.is_empty() || !self.undo.removed.is_empty() {
+            let raw = self.scratch.undo_node_idx.get(slot).copied().unwrap_or(UNTOUCHED);
+            if raw != UNTOUCHED {
+                let idx = (raw & INDEX_MASK) as usize;
+                return if (raw & REMOVED_TAG) != 0 {
+                    Some(&self.undo.removed[idx].1)
+                } else {
+                    Some(&self.undo.updated_nodes[idx].1)
+                };
+            }
         }
         self.is_cur_alive(slot).then(|| &self.cur_nodes[slot])
     }
@@ -393,10 +409,124 @@ impl<'a> OldTreeView<'a> {
     }
 
     /// First pre-commit live, non-exiting direct child of `parent`, if any.
-    #[inline]
+    #[inline(always)]
     #[doc(hidden)]
     pub fn old_first_present_child(&self, parent: NodeSlot) -> Option<NodeSlot> {
         self.old_children(parent).find(|&c| self.was_alive(c) && !self.was_exiting(c))
+    }
+
+    /// Whether `slot` was live and non-exiting immediately before the commit pass.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_is_present(&self, slot: NodeSlot) -> bool {
+        self.was_alive(slot) && !self.was_exiting(slot)
+    }
+
+    /// Pre-commit parent slot of `slot`, if live and non-root.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_parent_of(&self, slot: NodeSlot) -> Option<NodeSlot> {
+        self.old_node(slot).and_then(Node::parent)
+    }
+
+    /// Pre-commit primary present root slot.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_root_slot(&self) -> Option<NodeSlot> {
+        self.undo.saved_root_slot
+    }
+
+    /// Pre-commit present node count.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_present_count(&self) -> usize {
+        self.undo.saved_present_count
+    }
+
+    /// Pre-commit total live node count (present + exiting).
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_live_count(&self) -> usize {
+        self.undo.saved_live_count
+    }
+
+    /// Pre-commit exiting slots snapshot when mutated during the pass, otherwise `cur_exiting`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_exiting_slots<'b>(&'b self, cur_exiting: &'b [NodeSlot]) -> &'b [NodeSlot] {
+        if self.undo.saved_exiting_slots {
+            &self.undo.exiting_slots_snapshot
+        } else {
+            cur_exiting
+        }
+    }
+
+    /// Whether `candidate` equaled `ancestor` or descended from it in the pre-commit tree.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_contains_descendant(&self, ancestor: NodeSlot, mut candidate: NodeSlot) -> bool {
+        let mut limit = self.saved_slot_len;
+        while limit > 0 {
+            limit -= 1;
+            if candidate == ancestor {
+                return true;
+            }
+            let Some(p) = self.old_parent_of(candidate) else {
+                return false;
+            };
+            if p == candidate {
+                return false;
+            }
+            candidate = p;
+        }
+        false
+    }
+
+    /// Resolves `id` to its pre-commit slot using `cur_hint` first (O(1) when `id` stayed in
+    /// place), falling back to scanning `undo.removed` and `undo.updated_nodes`.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_slot_by_id(&self, id: NodeId, cur_hint: Option<NodeSlot>) -> Option<NodeSlot> {
+        if let Some(s) = cur_hint
+            && self.old_node(s).is_some_and(|n| n.id == id)
+        {
+            return Some(s);
+        }
+        for (s, _, _, _, _) in &self.undo.removed {
+            if self.old_node(*s).is_some_and(|n| n.id == id) {
+                return Some(*s);
+            }
+        }
+        for (s, _) in &self.undo.updated_nodes {
+            if self.old_node(*s).is_some_and(|n| n.id == id) {
+                return Some(*s);
+            }
+        }
+        None
+    }
+
+    /// Searches removed and updated pre-commit entries for the first slot whose old `path` matches.
+    #[inline]
+    #[doc(hidden)]
+    pub fn old_slot_in_undo_by_path(&self, path: &str) -> Option<NodeSlot> {
+        for (s, _, _, _, _) in &self.undo.removed {
+            if self.old_node(*s).is_some_and(|n| n.path == path) {
+                return Some(*s);
+            }
+        }
+        for (s, _) in &self.undo.updated_nodes {
+            if self.old_node(*s).is_some_and(|n| n.path == path) {
+                return Some(*s);
+            }
+        }
+        None
+    }
+
+    /// Underlying pre-commit undo journal borrowed by this view.
+    #[inline]
+    #[doc(hidden)]
+    pub fn undo(&self) -> &'a CommitUndo {
+        self.undo
     }
 }
 

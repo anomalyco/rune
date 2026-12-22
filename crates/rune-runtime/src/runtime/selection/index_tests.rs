@@ -51,9 +51,7 @@ fn virtual_list_runtime(rows: Vec<String>) -> Runtime<Vec<String>> {
 fn slot_by_key(rt: &Runtime<Vec<String>>, key: &str) -> usize {
     rt.core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some(key))
+        .find_slot(|n| n.key.as_deref() == Some(key))
         .expect("row node slot")
 }
 

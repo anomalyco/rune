@@ -104,9 +104,13 @@ use crate::runtime::semantic::SemanticView;
     } else if same_topology {
         cache.dirty.populate_identity(slot_cap, true, true);
     } else {
-        cache
-            .dirty
-            .populate_from_reused_spans(slot_cap, view.a11y_reused_spans(cache.prev_nodes_gen));
+        cache.dirty.populate_from_tracker(
+            view.a11y_deltas(),
+            cache.prev_nodes_gen,
+            nodes_gen,
+            cache.prev.slot_to_dfs.len(),
+            slot_cap,
+        );
     }
     let unclaimed_small = !same_topology
         && cache

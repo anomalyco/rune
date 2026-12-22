@@ -21,6 +21,8 @@ block-layout = []
 # LLVM choose whether to inline helpers instead of force-inlining them. Monotonic Grid and Block
 # latch helpers stay `#[inline(always)]` so LTO constant-folding dead-stripping stays intact.
 size-lean = []
+# Internal test-only helpers (e.g. deterministic free-list shuffling for parity tests).
+test-helpers = []
 
 [dependencies]
 

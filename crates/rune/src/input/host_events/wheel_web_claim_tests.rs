@@ -15,8 +15,7 @@ const DT: f64 = 1.0 / 60.0;
 fn scroll_offset<S: 'static>(rt: &Runtime<S>, key: &str) -> (f64, f64) {
     let id = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing scroll viewport {key}"))
         .id;

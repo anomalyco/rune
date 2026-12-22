@@ -119,8 +119,6 @@ pub mod runtime {
             #[allow(unused_imports)]
             use crate::el::{Flow, Pin};
             #[allow(unused_imports)]
-            use crate::runtime::memo_reuse::ReusedSpan;
-            #[allow(unused_imports)]
             pub use rune_runtime::runtime::anchor::layout::*;
             #[path = "anchor/layout/reused_tests.rs"]
             mod reused_tests;
@@ -135,8 +133,6 @@ pub mod runtime {
                     rect_all_finite, sanitize_zoom, sticky, store_resolved_anchor, zoomed_gap,
                     zoomed_rect,
                 };
-                #[allow(unused_imports)]
-                use crate::runtime::memo_reuse::ReusedSpan;
                 #[allow(unused_imports)]
                 pub use rune_runtime::runtime::anchor::layout::deferred::*;
                 #[path = "anchor/layout/deferred_tests.rs"]
@@ -285,7 +281,7 @@ pub mod runtime {
             #[allow(unused_imports)]
             use super::super::{
                 Color, HashSet, Node, P_FILL, P_HOVER, P_HOVER_C, P_PRESS, P_PRESS_C, RuntimeCore,
-                group_paint_lit, over, paint, paint_tracks, premul, step_up, types,
+                group_paint_lit, over, paint, paint_tracks, premul, types,
             };
             #[allow(unused_imports)]
             use rune_layout::prelude::{CompactLength, CoreStyle, Display, FlexboxContainerStyle};

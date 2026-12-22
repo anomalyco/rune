@@ -127,8 +127,7 @@ fn tab_always_false_clears_opt_in_avoids_cold_alloc_and_updates_keep_epoch() {
     let epoch_of = |rt: &Runtime<bool>, key: &str| -> u32 {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .map(|n| n.epoch)
             .unwrap_or_else(|| panic!("missing node '{key}'"))

@@ -262,8 +262,7 @@ fn non_portal_duplicate_keys_disambiguate_dom_ids_and_scoped_aria_relations() {
     let node_id = |suffix: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.path.ends_with(suffix))
             .unwrap_or_else(|| panic!("missing node ending with {suffix}"))
             .id
@@ -396,8 +395,7 @@ fn disambiguated_id_avoids_literal_suffix_collision_across_add_and_remove() {
     let node_id = |rt: &Runtime<State>, suffix: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.path.ends_with(suffix))
             .unwrap_or_else(|| panic!("missing node ending with {suffix}"))
             .id
@@ -505,8 +503,7 @@ fn omitted_a11y_hidden_inert_and_secure_duplicates_do_not_disambiguate_live_anch
     let ah_nid = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.ends_with("ah-memo/anchor-ah"))
         .unwrap()
         .id
@@ -598,8 +595,7 @@ fn keyed_descendants_of_pruned_containers_do_not_disambiguate_visible_anchors() 
     let solo_nid = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.path.ends_with("live-wrap/solo"))
         .unwrap()
         .id

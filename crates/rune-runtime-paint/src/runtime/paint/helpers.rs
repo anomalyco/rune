@@ -446,32 +446,64 @@ pub(crate) fn dot_cycle_wake_rate(spec: &crate::DotCycle, cpu: bool) -> Option<(
 
 /// Yields every live slot in `tree` in `walk_present().chain(exiting_slots())` order when `SlotTopo`
 /// is synchronized, falling back to `tree.walk_nodes()` when `topo` is stale.
-#[inline]
-pub(crate) fn iter_all_slots(
-    tree: &crate::runtime::types::TreeState,
-) -> impl Iterator<Item = usize> + '_ {
-    let topo = tree
-        .topo_is_synced()
-        .then(|| tree.walk_present().chain(tree.exiting_slots()));
-    let linear = topo.is_none().then(|| tree.walk_nodes().map(|(i, _)| i));
-    topo.into_iter().flatten().chain(linear.into_iter().flatten())
+pub(crate) enum AllSlotsIter<'a> {
+    Topo {
+        pre: crate::runtime::types::PreorderIter<'a>,
+        ex: crate::runtime::types::ExitingSlots<'a>,
+    },
+    Linear {
+        tree: &'a crate::runtime::types::TreeState,
+        cur: usize,
+        end: usize,
+    },
 }
 
-#[inline] pub(crate) fn first_same_band_child(tree: &crate::runtime::types::TreeState, u: usize, band_present: bool) -> Option<usize> {
+impl Iterator for AllSlotsIter<'_> {
+    type Item = usize;
+    #[inline(always)]
+    fn next(&mut self) -> Option<usize> {
+        match self {
+            Self::Topo { pre, ex } => pre.next().or_else(|| ex.next()),
+            Self::Linear { tree, cur, end } => {
+                while *cur < *end {
+                    let i = *cur;
+                    *cur += 1;
+                    if tree.is_alive(i) {
+                        return Some(i);
+                    }
+                }
+                None
+            }
+        }
+    }
+}
+
+#[inline(always)]
+pub(crate) fn iter_all_slots(
+    tree: &crate::runtime::types::TreeState,
+) -> AllSlotsIter<'_> {
+    if tree.topo_is_synced() {
+        AllSlotsIter::Topo { pre: tree.walk_present(), ex: tree.exiting_slots() }
+    } else {
+        AllSlotsIter::Linear { tree, cur: 0, end: tree.slot_cap() }
+    }
+}
+
+#[inline(always)] pub(crate) fn first_same_band_child(tree: &crate::runtime::types::TreeState, u: usize, band_present: bool) -> Option<usize> {
     let mut c = tree.first_child(u);
     while let Some(ch) = c { if !band_present || tree.is_present(ch) { return Some(ch); } c = tree.next_sibling(ch); }
     None
 }
-#[inline] pub(crate) fn next_same_band_sibling(tree: &crate::runtime::types::TreeState, u: usize, band_present: bool) -> Option<usize> {
+#[inline(always)] pub(crate) fn next_same_band_sibling(tree: &crate::runtime::types::TreeState, u: usize, band_present: bool) -> Option<usize> {
     let mut s = tree.next_sibling(u);
     while let Some(sib) = s { if !band_present || tree.is_present(sib) { return Some(sib); } s = tree.next_sibling(sib); }
     None
 }
-#[inline] pub(crate) fn next_same_band_after(tree: &crate::runtime::types::TreeState, root: usize, band_present: bool, mut v: usize) -> Option<usize> {
+#[inline(always)] pub(crate) fn next_same_band_after(tree: &crate::runtime::types::TreeState, root: usize, band_present: bool, mut v: usize) -> Option<usize> {
     while v != root { if let Some(sib) = next_same_band_sibling(tree, v, band_present) { return Some(sib); } v = tree.parent_of(v)?; }
     None
 }
-#[inline] fn next_same_band_step(tree: &crate::runtime::types::TreeState, root: usize, band_present: bool, u: usize) -> Option<usize> {
+#[inline(always)] fn next_same_band_step(tree: &crate::runtime::types::TreeState, root: usize, band_present: bool, u: usize) -> Option<usize> {
     first_same_band_child(tree, u, band_present).or_else(|| next_same_band_after(tree, root, band_present, u))
 }
 #[derive(Clone, Copy)] pub(crate) enum SameBandSubtree {
@@ -691,7 +723,7 @@ pub(crate) fn is_first_child(
     }
 }
 
-#[inline]
+#[inline(always)]
 fn rev_preorder_first(tree: &crate::runtime::types::TreeState, mut u: usize) -> usize {
     while let Some(c) = tree.children_rev(u).find(|&c| !tree.is_exiting(c)) {
         u = c;
@@ -699,7 +731,7 @@ fn rev_preorder_first(tree: &crate::runtime::types::TreeState, mut u: usize) -> 
     u
 }
 
-#[inline]
+#[inline(always)]
 fn rev_preorder_next(
     tree: &crate::runtime::types::TreeState,
     root: usize,
@@ -741,7 +773,7 @@ impl<'a> RevAllSlots<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     pub(crate) fn next(&mut self, tree: &crate::runtime::types::TreeState) -> Option<usize> {
         match self {
             Self::Topo { ex, root, cur } => {

@@ -30,8 +30,7 @@ fn settle<S>(rt: &mut Runtime<S>) {
 fn node_id_by_key<S>(rt: &Runtime<S>, key: &str) -> NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node with key {key:?}"))
         .id

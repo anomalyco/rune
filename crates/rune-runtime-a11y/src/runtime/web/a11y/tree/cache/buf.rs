@@ -15,7 +15,6 @@ use crate::TextCase;
 use crate::a11y::Role;
 use crate::el::Flow;
 use crate::dirty::{A11yDirtyTracker, DfsMap};
-use crate::runtime::memo_reuse::A11yReusedSpan;
 use crate::runtime::types::SlotTopo;
 use crate::runtime::{HashMap, HashSet};
 use crate::text::Language;
@@ -335,8 +334,8 @@ impl CachedBuf {
     #[doc(hidden)] pub content_id: u64,
     #[doc(hidden)] pub unchanged: bool,
     #[doc(hidden)] pub stage: StageBuf,
-    #[doc(hidden)] pub node_spans: Vec<A11yReusedSpan>,
     #[doc(hidden)] pub dirty: A11yDirtyTracker,
+    pub(crate) refresh_slot_cap: usize,
     #[doc(hidden)] pub next_dfs_to_slot: Vec<u32>,
     #[doc(hidden)] pub next_slot_to_dfs: Vec<u32>,
     #[doc(hidden)] pub next_identity_dfs: bool,
@@ -369,7 +368,6 @@ impl MirrorTreeCache {
     #[inline] #[doc(hidden)] pub fn reused_spans(&self) -> &[ReusedItemSpan] { &self.reused_spans }
     #[inline] #[doc(hidden)] pub fn last_sync_unchanged(&self) -> bool { self.unchanged }
     #[inline] #[doc(hidden)] pub fn content_id(&self) -> u64 { self.content_id }
-    #[inline] #[doc(hidden)] pub fn scratch_node_spans_mut(&mut self) -> &mut Vec<A11yReusedSpan> { &mut self.node_spans }
     #[inline] #[doc(hidden)] pub fn fresh_id_counts(&self, commits: u64, nodes_gen: u64, live_layout_gen: u64) -> Option<&IdKeyCounts> {
         self.id_counts.matches_stamp(commits, nodes_gen, live_layout_gen).then_some(&self.id_counts)
     }
@@ -412,7 +410,6 @@ impl MirrorTreeCache {
         self.stage.trim(n_cap, i_cap);
         self.id_counts.trim(n_cap);
         self.dirty.clear_and_cap(s_cap);
-        clear_if_over(&mut self.node_spans, n_cap);
         clear_if_over(&mut self.next_dfs_to_slot, n_cap);
         clear_if_over(&mut self.next_slot_to_dfs, s_cap);
         trim_keep(&mut self.cur.dfs_to_slot);

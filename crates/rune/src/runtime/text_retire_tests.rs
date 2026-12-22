@@ -43,8 +43,7 @@ fn editor_layout<S: 'static>(rt: &Runtime<S>, key: &str) -> Rc<crate::text::Para
     let node = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.named(key))
         .unwrap_or_else(|| panic!("missing editor node `{key}`"));
     let Some(crate::text::TextLayout::Paragraphs(p)) = node.text_layout() else {

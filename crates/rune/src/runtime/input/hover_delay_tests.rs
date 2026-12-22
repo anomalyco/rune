@@ -209,8 +209,7 @@ fn lifecycle_actions_hover_delays_and_press_repeat_share_live_node_path() {
 
     fn node_ptr<S>(rt: &Runtime<S>, key: &str) -> *const u8 {
         rt.tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .expect("node with key")
             .path

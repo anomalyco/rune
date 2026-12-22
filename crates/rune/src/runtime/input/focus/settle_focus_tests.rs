@@ -354,7 +354,7 @@ fn focus_next_in_ignores_exiting_tail_node_for_lost_from() {
     assert_eq!(focused_key(&rt).as_deref(), Some("first"));
 
     // Unmount "first" with an active exit transition while stepping forward inside "scope".
-    // The exiting tail node sits after live stops in `tree.nodes`, so `lost_from` must ignore it
+    // The exiting node stays marked exiting in `TreeState`, so `lost_from` must ignore it
     // instead of placing `tab_sort_key` past "second" and "third".
     rt.update(|s, tx| {
         s.remove_first = true;
@@ -449,7 +449,7 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
     assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
     assert!(rt.core().tree.topo_is_synced());
 
-    // Tier (c): changing topology while mounting/focusing controls populates reusable scratch.
+    // Tier (c): changing topology while mounting/focusing controls no longer swaps or rebuilds topo.
     let (_, mount_rebuilds) = count_focus_swap_topo_rebuilds(|| {
         rt.update(|s, tx| {
             s.rows = 120;
@@ -459,13 +459,11 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
         });
         rt.frame(2.0 / 60.0);
     });
-    assert!(mount_rebuilds >= 1);
+    assert_eq!(mount_rebuilds, 0);
     assert_eq!(focused_key(&rt).as_deref(), Some("inp-a"));
     assert!(rt.state.inp_a.focused && !rt.state.inp_b.focused);
     assert!(rt.core().kbd.swap_topo.is_empty());
-    let scratch_cap = rt.core().kbd.swap_topo.capacity();
-    let scratch_ptr = rt.core().kbd.swap_topo.as_ptr();
-    assert!(scratch_cap >= 120);
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
     assert!(rt.core().tree.topo_is_synced());
 
     // Tier (b): focused width resize keeps identity topology without rebuilding SlotTopo.
@@ -480,7 +478,7 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
     assert!(rt.core().kbd.swap_topo.is_empty());
     assert!(rt.core().tree.topo_is_synced());
 
-    // Tier (c) reuse: smaller topology change + input-to-input focus keeps scratch allocation.
+    // Tier (c) follow-up: smaller topology change + input-to-input focus keeps swap scratch empty.
     rt.update(|s, tx| {
         s.rows = 90;
         tx.focus("inp-b", true);
@@ -489,8 +487,7 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
     assert_eq!(focused_key(&rt).as_deref(), Some("inp-b"));
     assert!(!rt.state.inp_a.focused && rt.state.inp_b.focused);
     assert!(rt.core().kbd.swap_topo.is_empty());
-    assert_eq!(rt.core().kbd.swap_topo.capacity(), scratch_cap);
-    assert_eq!(rt.core().kbd.swap_topo.as_ptr(), scratch_ptr);
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
 
     // Link focus and blur continue to report enter/leave callbacks accurately.
     rt.state.links.clear();
@@ -522,10 +519,10 @@ fn sync_requested_focus_reuses_topo_and_drains_swap_scratch_on_rest() {
         Some(ResponderCommand::Reclaim { view: Some(view) }) if view == nv.id()
     ));
 
-    // Soft trim caps scratch to 64 slots; full rest releases the buffer completely.
+    // Soft trim and full rest keep unused swap scratch empty and zero-capacity.
     rt.core_mut().trim_unused();
     assert!(rt.core().kbd.swap_topo.is_empty());
-    assert!(rt.core().kbd.swap_topo.capacity() <= 64);
+    assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);
     rt.rest();
     assert!(rt.core().kbd.swap_topo.is_empty());
     assert_eq!(rt.core().kbd.swap_topo.capacity(), 0);

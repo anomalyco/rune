@@ -1,10 +1,9 @@
 //! Shared [`cx::CxCore`] template wiring, child flattening, override seeding, bounds verification,
 //! and cold rollback helpers for isolated [`RetainedRegion`](crate::RetainedRegion) splices.
 //!
-//! Marked `#[inline(never)]` / `#[cold]` outside `splice_retained_cold` and
-//! `try_splice_retained_inplace` so both splice paths share one copy of Taffy container-style
-//! cloning, `MemoFlattenCtx` construction, `next_overrides` filtering, and moved-node restoration
-//! without inflating the main splice function body.
+//! Marked `#[inline(never)]` / `#[cold]` outside `splice_retained_cold` so Taffy container-style
+//! cloning, `MemoFlattenCtx` construction, override filtering, and rollback stay outlined without
+//! inflating the main splice function body.
 
 use std::cell::Cell;
 
@@ -179,65 +178,57 @@ pub(super) fn run_splice_builders(
     fallback
 }
 
-/// Coordinates and memo-reuse bounds for flattening one dirty retained host's child subtree.
-#[derive(Clone, Copy)]
-pub(super) struct SpliceChildSpec {
-    pub(super) parent_in_buf: usize,
-    pub(super) taffy_node_idx: u32,
-    pub(super) old_cursor: usize,
-    pub(super) old_present_len: usize,
-    pub(super) allow_memo_reuse: bool,
-    pub(super) scale: f32,
-}
-
-/// Mutable target buffers shared by `splice_retained_cold` and `try_splice_retained_inplace`.
+/// Mutable target buffers for flattening one dirty retained host's child subtree in place.
 pub(super) struct SpliceFlattenBufs<'a> {
     pub(super) taffy: &'a mut LayoutEngine,
-    pub(super) nodes: &'a mut Vec<Node>,
     pub(super) path_buf: &'a mut String,
     pub(super) pending: &'a mut Vec<memo_reuse::PendingFlat>,
-    pub(super) reused: &'a mut Vec<memo_reuse::ReusedSpan>,
+    pub(super) reused_count: &'a mut usize,
 }
 
-/// Owned staging buffers rolled back and recycled on full-buffer splice fallback.
+/// Owned staging buffers rolled back and recycled on isolated splice fallback.
 pub(super) struct SpliceRollback {
     pub(super) taffy: LayoutEngine,
-    pub(super) nodes: Vec<Node>,
     pub(super) pending: Vec<memo_reuse::PendingFlat>,
-    pub(super) reused: Vec<memo_reuse::ReusedSpan>,
-    pub(super) dirty_plans: bool,
     pub(super) reason: RetainedFallbackReason,
 }
 
 /// Inputs for post-solve focus, spine-bounds, and virtual-window verification.
 pub(super) struct FullSpliceBounds<'a> {
     pub(super) plans: &'a [SplicePlan],
-    pub(super) nodes: &'a [Node],
     pub(super) layout: &'a LayoutEngine,
-    pub(super) spine_nodes: &'a [(usize, usize)],
-    pub(super) spine_siblings: &'a [(usize, usize)],
+    pub(super) spine_nodes: &'a [(usize, MRect, [f32; 4])],
+    pub(super) spine_siblings: &'a [(usize, MRect, [f32; 4])],
     pub(super) too_many_siblings: bool,
     pub(super) any_dirty_virtual: bool,
 }
 
-/// Completed full-buffer or in-place splice payload assembled into [`Measured`].
+/// Completed in-place splice payload assembled into [`Measured`].
 pub(super) struct SpliceMeasuredParts {
     pub(super) layout: LayoutEngine,
-    pub(super) nodes: Vec<Node>,
     pub(super) pending: Vec<memo_reuse::PendingFlat>,
-    pub(super) reused: Vec<memo_reuse::ReusedSpan>,
+    pub(super) memo_reused_count: usize,
     pub(super) above_fit_styles: Vec<(usize, CompactStyle)>,
     pub(super) carried_non_reused: bool,
-    pub(super) in_place_retained: Option<InPlaceRetainedPatch>,
 }
 
-/// Clears transient per-commit flags on a copied/moved retained host container and sets its parent.
+/// Clears transient per-commit flags on a retained host container in place (zero writes when
+/// already clear), recording the pre-commit snapshot in `undo` and `delta` when changed.
 #[inline]
-pub(super) fn reset_container_node(node: &mut Node, parent: Option<usize>) {
-    node.set_parent(parent);
-    node.set_scale_track(false);
-    node.set_group_fade(false);
-    node.set_virtual_mount(false);
+pub(super) fn reset_container_node(
+    tree: &mut types::TreeState,
+    slot: usize,
+    undo: &mut types::CommitUndo,
+    delta: &mut types::CommitDelta,
+) {
+    let n = tree.node(slot);
+    if n.scale_track() || n.group_fade() || n.virtual_mount() {
+        tree.record_node_mutation(slot, undo, Some(delta));
+        let n = tree.node_mut(slot);
+        n.set_scale_track(false);
+        n.set_group_fade(false);
+        n.set_virtual_mount(false);
+    }
 }
 
 #[inline]
@@ -252,138 +243,109 @@ fn take_plan_child(plan: &mut SplicePlan) -> El {
     plan.child.take().expect("every splice plan produced a child element")
 }
 
-/// Removes local layout overrides belonging to any node in `nodes`.
+/// Removes local layout overrides belonging to any live slot in `slots`, recording each removed
+/// entry in `undo` so `OldTreeView` and rollback retain the exact pre-commit override map.
 #[inline]
-pub(super) fn strip_node_overrides(next_overrides: &mut HashMap<NodeId, MRect>, nodes: &[Node]) {
-    for old in nodes {
-        if old.geom_flags.has_local_override() {
-            next_overrides.remove(&old.id);
-        }
-    }
-}
-
-/// Copies committed root-space origins for every reused span into `next_origins`.
-#[inline(never)]
-pub(super) fn copy_reused_origins(
-    next_origins: &mut Vec<[f32; 2]>,
-    prev_origins: &[[f32; 2]],
-    reused: &[memo_reuse::ReusedSpan],
-    new_len: usize,
+pub(super) fn strip_slot_overrides(
+    tree: &mut types::TreeState,
+    slots: &[usize],
+    undo: &mut types::CommitUndo,
 ) {
-    next_origins.resize(new_len, [0.0; 2]);
-    for s in reused {
-        if s.old_start + s.len <= prev_origins.len() && s.new_start + s.len <= new_len {
-            next_origins[s.new_start..s.new_start + s.len]
-                .copy_from_slice(&prev_origins[s.old_start..s.old_start + s.len]);
+    if tree.local_overrides.is_empty() {
+        return;
+    }
+    for &s in slots {
+        if let Some(n) = tree.get_node(s)
+            && n.geom_flags.has_local_override()
+        {
+            let id = n.id;
+            tree.clear_override(id, Some(undo));
         }
     }
 }
 
-/// Clears and returns `pending` and `reused` staging vectors to `memo_reuse`.
+/// Clears and returns `pending` staging vector to `memo_reuse`.
 #[inline]
-pub(super) fn recycle_pending_reused(
+pub(super) fn recycle_pending(
     memo_reuse: &mut memo_reuse::MemoReuseCache,
     mut pending: Vec<memo_reuse::PendingFlat>,
-    mut reused: Vec<memo_reuse::ReusedSpan>,
 ) {
     pending.clear();
-    reused.clear();
     memo_reuse.pending_scratch = pending;
-    memo_reuse.reused_scratch = reused;
 }
 
 impl Measurement<'_> {
-    /// Extracts `plan`'s child element, flattens it under `bufs.nodes[spec.parent_in_buf]` with
-    /// bounded memo reuse, and syncs the container's Taffy node. Returns the container's dirty bit.
+    /// Extracts `plan`'s child element, flattens it directly into `self.tree` under
+    /// `plan.container_slot` with `scope_parent = Some(container_slot)`, replaces the container's
+    /// direct child list in `SlotTopo`, and syncs the container's Taffy node via
+    /// `sync_node_hinted`. Returns the container's dirty bit.
     #[inline(never)]
     pub(super) fn flatten_splice_child(
         &mut self,
         plan: &mut SplicePlan,
-        spec: SpliceChildSpec,
+        allow_memo_reuse: bool,
+        scale: f32,
         bufs: &mut SpliceFlattenBufs<'_>,
     ) -> bool {
+        let container_slot = plan.container_slot;
+        let tree: &mut types::TreeState = &mut self.tree;
         let (container_id, container_taffy, container_motion, container_in_row) = {
-            let c = &bufs.nodes[spec.parent_in_buf];
-            (c.id, c.taffy, self.tables.node_motion(c), c.in_row())
+            let c = tree.node(container_slot);
+            (c.id, c.taffy, tree.tables.node_motion(c), c.in_row())
         };
         let (container_style, parent_row) = clone_container_style(bufs.taffy, container_taffy);
         bufs.path_buf.clear();
-        bufs.path_buf.push_str(&bufs.nodes[spec.parent_in_buf].path);
+        bufs.path_buf.push_str(tree.node(container_slot).path.as_str());
         let empty_committed = HashMap::default();
         let mut memo_ctx = memo_reuse::MemoFlattenCtx {
-            old_nodes: &mut *self.nodes,
-            old_present_len: spec.old_present_len,
-            old_node_index: self.node_index,
-            old_cursor: spec.old_cursor,
             committing: self.committing,
-            committed: if spec.allow_memo_reuse { &self.memo_reuse.flattened } else { &empty_committed },
+            committed: if allow_memo_reuse { &self.memo_reuse.flattened } else { &empty_committed },
             committed_lists: &empty_committed,
             committed_siblings: None,
             parked: None,
             retained: None,
             pending: std::mem::take(bufs.pending),
-            reused: std::mem::take(bufs.reused),
-            path_ids: &mut *self.path_ids,
-            next_id: &mut *self.next_id,
-            tables: &mut *self.tables,
-            prev_overrides: Some(self.prev_overrides),
-            hidden_boxes: self.hidden_boxes,
             foreground: self.defaults.foreground,
             live_clock: Some((self.live_clock, self.clock)),
             lands: false,
             missed_virtual_memo: false,
             frozen_texts: self.frozen_texts,
             frozen_applied: 0,
+            reused_count: 0,
+            scope_parent: Some(container_slot),
         };
         let (kid_slot, kid_dirty) = flatten::flatten_with_buf(
             take_plan_child(plan),
-            flatten::Place::child(spec.parent_in_buf, 0, container_motion, container_in_row, parent_row),
+            flatten::Place::child(container_slot, 0, container_motion, container_in_row, parent_row),
             &mut flatten::FlattenTarget {
                 path_buf: bufs.path_buf,
                 taffy: bufs.taffy,
-                nodes: bufs.nodes,
-                scale: spec.scale,
+                tree,
+                delta: &mut self.delta,
+                undo: &mut self.undo,
+                scale,
                 memo_ctx: &mut memo_ctx,
             },
         );
         *bufs.pending = memo_ctx.pending;
-        *bufs.reused = memo_ctx.reused;
+        *bufs.reused_count += memo_ctx.reused_count;
+        let new_children = [kid_slot.0 as usize];
+        tree.replace_children(container_slot, &new_children, &mut self.undo, &mut self.delta);
         let child_mark = bufs.taffy.begin_children();
         bufs.taffy.push_child(kid_slot);
-        let (synced_slot, dirty) = bufs.taffy.sync_node(
-            container_id.0, spec.taffy_node_idx, container_style, None, false, child_mark, kid_dirty,
+        let (synced_slot, dirty) = bufs.taffy.sync_node_hinted(
+            container_id.0,
+            Some(container_taffy),
+            container_slot as u32,
+            container_style,
+            None,
+            false,
+            child_mark,
+            kid_dirty,
         );
         debug_assert_eq!(synced_slot, container_taffy);
+        debug_assert_eq!(synced_slot.0 as usize, container_slot);
         dirty
-    }
-
-    /// Clears `self.next_overrides` and clones `self.prev_overrides` into it when non-empty.
-    #[inline(never)]
-    pub(super) fn reset_next_overrides_from_prev(&mut self) -> bool {
-        self.next_overrides.clear();
-        if self.prev_overrides.is_empty() {
-            return false;
-        }
-        self.next_overrides.clone_from(self.prev_overrides);
-        true
-    }
-
-    #[cold]
-    #[inline(never)]
-    pub(super) fn restore_moved_splice_nodes(
-        &mut self,
-        taffy: &LayoutEngine,
-        nodes: &mut [Node],
-        reused: &[memo_reuse::ReusedSpan],
-    ) {
-        memo_reuse::restore_moved_nodes(
-            self.nodes,
-            nodes,
-            types::NodeGeom::prev(taffy, self.prev_overrides, self.exiting_boxes, self.hidden_boxes, self.prev_origins),
-            types::NodeGeom::with_overrides(taffy, &self.next_overrides),
-            reused,
-            self.departing_glides,
-        );
     }
 
     #[cold]
@@ -396,23 +358,13 @@ impl Measurement<'_> {
 
     #[cold]
     #[inline(never)]
-    pub(super) fn rollback_splice(
-        &mut self,
-        plans: &[SplicePlan],
-        mut rb: SpliceRollback,
-    ) -> SpliceOutcome {
-        if rb.dirty_plans {
-            mark_plans_dirty_to_root(&mut rb.taffy, &rb.nodes, plans, true);
-        }
-        self.restore_moved_splice_nodes(&rb.taffy, &mut rb.nodes, &rb.reused);
-        self.next_origins.clear();
-        self.node_index.rebuild(self.nodes.len());
-        for (i, n) in self.nodes.iter().enumerate() {
-            self.node_index.insert(n.id, i);
-        }
-        rb.nodes.clear();
-        *self.spare_nodes = rb.nodes;
-        recycle_pending_reused(self.memo_reuse, rb.pending, rb.reused);
+    pub(super) fn rollback_splice(&mut self, mut rb: SpliceRollback) -> SpliceOutcome {
+        rb.taffy.abort_partial_commit();
+        self.tree.rollback_undo(&mut self.undo);
+        self.delta.clear();
+        self.tree.node_index.clear_solve_meta();
+        measurement::restore_departing_glides(&mut self.tree, self.departing_glides);
+        recycle_pending(self.memo_reuse, rb.pending);
         *self.layout = rb.taffy;
         self.rollback_splice_undo();
         self.splice_fallback(rb.reason)
@@ -423,23 +375,22 @@ impl Measurement<'_> {
     pub(super) fn reset_and_mark_full_solve(
         &mut self,
         taffy: &mut LayoutEngine,
-        nodes: &mut [Node],
         plans: &[SplicePlan],
         can_subtree: bool,
         text_epoch_changed: bool,
     ) {
-        self.next_overrides.clear();
-        self.next_origins.clear();
-        for n in nodes.iter_mut() {
-            n.geom_flags = types::NodeGeomFlags::ZERO;
-        }
-        mark_plans_dirty_to_root(taffy, nodes, plans, can_subtree);
+        let tree: &types::TreeState = &self.tree;
+        mark_plans_dirty_to_root(taffy, tree, plans, can_subtree);
         if text_epoch_changed {
-            for n in nodes.iter().filter(|n| n.text().is_some()) {
-                taffy.mark_dirty_and_ancestors(
-                    n.taffy,
-                    std::iter::successors(n.parent(), |&p| nodes[p].parent()).map(|p| nodes[p].taffy),
-                );
+            for s in tree.walk_present() {
+                let n = tree.node(s);
+                if n.text().is_some() {
+                    taffy.mark_dirty_and_ancestors(
+                        n.taffy,
+                        std::iter::successors(n.parent(), |&p| tree.parent_of(p))
+                            .map(|p| tree.node(p).taffy),
+                    );
+                }
             }
         }
     }
@@ -450,22 +401,27 @@ impl Measurement<'_> {
         tx: &Tx,
         b: &FullSpliceBounds<'_>,
     ) -> Option<RetainedFallbackReason> {
-        if !self.focused_controls_survived(b.plans, b.nodes, self.curr_geom(b.layout)) {
+        if !self.focused_controls_survived(b.plans, self.curr_geom(b.layout)) {
             return Some(RetainedFallbackReason::FocusOrIme);
         }
         if b.too_many_siblings
-            && !b.plans.iter().all(|p| has_definite_size(b.layout.style(b.nodes[p.new_idx].taffy)))
+            && !b.plans.iter().all(|p| {
+                has_definite_size(b.layout.style(self.tree.node(p.container_slot).taffy))
+            })
         {
             return Some(RetainedFallbackReason::LayoutBoundsChanged);
         }
-        let (old_g, new_g) = (self.prev_geom(b.layout), self.curr_geom(b.layout));
-        let pair_ok = |oi: usize, ni: usize| {
-            rect_close(old_g.local(self.nodes, oi), new_g.local(b.nodes, ni))
-                && arr_close(old_g.target(self.nodes, oi), new_g.target(b.nodes, ni))
+        let bounds_ok = {
+            let new_g = self.curr_geom(b.layout);
+            let tree: &types::TreeState = &self.tree;
+            let pair_ok = |slot: usize, old_local: MRect, old_target: [f32; 4]| {
+                rect_close(old_local, new_g.local_tree(tree, slot))
+                    && arr_close(old_target, new_g.target_tree(tree, slot))
+            };
+            b.plans.iter().all(|p| pair_ok(p.container_slot, p.old_local, p.old_target))
+                && b.spine_nodes.iter().all(|&(s, ol, ot)| pair_ok(s, ol, ot))
+                && b.spine_siblings.iter().all(|&(s, ol, ot)| pair_ok(s, ol, ot))
         };
-        let bounds_ok = b.plans.iter().all(|p| pair_ok(p.old_idx, p.new_idx))
-            && b.spine_nodes.iter().all(|&(oi, ni)| pair_ok(oi, ni))
-            && b.spine_siblings.iter().all(|&(oi, ni)| pair_ok(oi, ni));
         if !bounds_ok {
             return Some(RetainedFallbackReason::LayoutBoundsChanged);
         }
@@ -474,8 +430,13 @@ impl Measurement<'_> {
         {
             let in_dirty = |p: &str| b.plans.iter().any(|plan| path_eq_or_under(p, &plan.path));
             let dirty_retry = b.any_dirty_virtual
-                && self.measure_virtuals_matching(b.nodes, b.layout, tx.commit.pins_bottom(), Some(tx), in_dirty);
-            if dirty_retry || self.windows_move_excluding(b.nodes, b.layout, in_dirty) {
+                && self.measure_virtuals_matching(
+                    b.layout,
+                    tx.commit.pins_bottom(),
+                    Some(tx),
+                    in_dirty,
+                );
+            if dirty_retry || self.windows_move_excluding(b.layout, in_dirty) {
                 return Some(RetainedFallbackReason::LayoutBoundsChanged);
             }
         }
@@ -505,29 +466,44 @@ impl Measurement<'_> {
         self.recycle_windowed_scratch();
         SpliceOutcome::Measured(Measured {
             kind: relayout::CommitKind::Retained,
-            layout: parts.layout, owns_layout: true,
-            nodes: parts.nodes, root_origins: self.next_origins, local_overrides: self.next_overrides,
-            reduced_motion: self.reduced_motion, time_scale: self.time_scale, zoom: self.zoom,
-            defaults: self.defaults, titlebar: self.titlebar,
-            caret_read: self.caret_read, window_size_read: None, wm_state_read: None,
-            window_focused_read: None, primary_pointer_read: None,
+            layout: parts.layout,
+            owns_layout: true,
+            delta: std::mem::take(&mut self.delta),
+            undo: std::mem::take(&mut self.undo),
+            commit_phase: measurement::LayoutCommitPhase::Partial,
+            probe_tree: None,
+            memo_reused_count: parts.memo_reused_count,
+            reduced_motion: self.reduced_motion,
+            time_scale: self.time_scale,
+            zoom: self.zoom,
+            defaults: self.defaults,
+            titlebar: self.titlebar,
+            caret_read: self.caret_read,
+            window_size_read: None,
+            wm_state_read: None,
+            window_focused_read: None,
+            primary_pointer_read: None,
             edr_headroom_read: Some(self.edr_headroom_read),
             shader_status_reads: Some(self.shader_status_reads),
             shader_reads_epoch: self.shader_reads_epoch.get(),
             network_status_read: Some(self.network_status_read),
             shortcuts_inhibit_status_read: Some(self.shortcuts_inhibit_status_read),
-            blur_allowed_read: None, system_screen_reader_read: None,
-            clock_generation_read: None, keyboard_inset_read: None,
-            view_wall_wake: None, app_drag_read: None,
+            blur_allowed_read: None,
+            system_screen_reader_read: None,
+            clock_generation_read: None,
+            keyboard_inset_read: None,
+            view_wall_wake: None,
+            app_drag_read: None,
             layout_reads: self.layout_reads,
-            memo_flattened: Some(parts.pending), memo_reused: parts.reused,
+            memo_flattened: Some(parts.pending),
             selection: Vec::new(),
-            above_fit_styles: parts.above_fit_styles, root_authored_height: None,
+            above_fit_styles: parts.above_fit_styles,
+            root_authored_height: None,
             carried_non_reused: parts.carried_non_reused,
-            retained_rebuilt, retained_region_reads,
+            retained_rebuilt,
+            retained_region_reads,
             eager_scroll_culls: self.eager_scroll_culls.take(),
             virtual_splice_rollback: self.splice_undo.take().map(Box::new),
-            in_place_retained: parts.in_place_retained,
             #[cfg(debug_assertions)]
             retained_snapshots,
         })

@@ -43,8 +43,8 @@ fn a_path_keeps_its_id_while_it_holds_state() {
     assert_eq!(id, again, "a revealed text coming back finds its reveal state");
 }
 
-/// Commits and prunes trade two node buffers instead of growing a new one each time a row
-/// leaves.
+/// Commits and prunes reuse the node slot buffer in place instead of growing a new one each time a
+/// row leaves.
 #[test]
 fn pruning_left_rows_reuses_the_node_buffers() {
     let mut rt = Runtime::new(0usize, view, (200.0, 200.0), Env::new(true, 1.0));
@@ -55,7 +55,7 @@ fn pruning_left_rows_reuses_the_node_buffers() {
         for _ in 0..90 { rt.frame(1.0 / 60.0); }
         if round >= 4 {
             buffers.insert(rt.tree.storage_ptr());
-            assert!(rt.tree.spare_nodes.capacity() >= rt.tree.live_len(), "the spare holds a whole commit");
+            assert!(rt.tree.slots_capacity_for_test() >= rt.tree.live_len());
         }
     }
     assert!(buffers.len() <= 2, "{} node buffers in 8 rounds", buffers.len());

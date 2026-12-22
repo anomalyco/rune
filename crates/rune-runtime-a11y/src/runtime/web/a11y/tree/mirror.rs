@@ -12,7 +12,7 @@ use crate::a11y::{actions as a11y_actions, node as a11y_node, roles};
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
 use crate::runtime::NodeKey;
 #[cfg(any(target_arch = "wasm32", any(test, feature = "test-helpers")))]
-use crate::runtime::memo_reuse::A11yReusedSpan;
+use crate::dirty::A11yDirtyTracker;
 #[allow(unused_imports)]
 use crate::runtime::web::ext::*;
 use crate::runtime::{HashMap, HashSet, Node, RuntimeCore};
@@ -213,9 +213,9 @@ impl IdKeyCounts {
     #[doc(hidden)] pub fn sync_for_cache(
         &mut self, core: &RuntimeCore, commits: u64, nodes_gen: u64, live_layout_gen: u64,
         can_use_prev: bool, tree_changed: bool, prev_commits: u64, prev_nodes_gen: u64,
-        strict_preorder: bool, has_spans: bool, prev_len: usize,
+        strict_preorder: bool, prev_len: usize,
         prev_node: impl Fn(usize) -> (NodeId, Option<usize>),
-        node_spans: &[A11yReusedSpan], spatial_dirty: &mut Vec<usize>,
+        dirty: &A11yDirtyTracker, spatial_dirty: &mut Vec<usize>,
     ) {
         self.suffix_dirty.clear();
         let all_live = core.scene.exiting().is_empty() && core.scene.len() == core.tree.live_len();
@@ -225,8 +225,8 @@ impl IdKeyCounts {
         let prev_exact = can_use_prev
             && matches!(self.stamp, Some((c, g, _, _)) if c == prev_commits && g == prev_nodes_gen);
         let prev_all_live = matches!(self.stamp, Some((_, _, _, true)));
-        if prev_exact && tree_changed && has_spans && strict_preorder && all_live && prev_all_live
-            && layout_ok && self.try_apply_gaps(core, prev_len, prev_node, node_spans, spatial_dirty)
+        if prev_exact && tree_changed && dirty.is_valid() && strict_preorder && all_live && prev_all_live
+            && layout_ok && self.try_apply_gaps(core, prev_len, prev_node, dirty, spatial_dirty)
         {
             self.stamp = Some(new_stamp);
             self.layout_gen = live_layout_gen;
@@ -289,29 +289,29 @@ impl IdKeyCounts {
         core: &RuntimeCore,
         prev_len: usize,
         prev_node: impl Fn(usize) -> (NodeId, Option<usize>),
-        node_spans: &[A11yReusedSpan],
+        dirty: &A11yDirtyTracker,
         spatial_dirty: &mut Vec<usize>,
     ) -> bool {
+        if !dirty.is_valid() || !dirty.is_identity() { return false; }
         let slot_cap = core.tree.slot_cap();
+        let shared = slot_cap.min(prev_len).min(dirty.slot_cap());
+        if dirty.is_all_clean() {
+            return shared > 0 && shared == slot_cap && slot_cap == prev_len && dirty.is_box_clean(0);
+        }
         self.old_spans.clear();
-        let (mut new_cursor, mut kept) = (0usize, 0usize);
-        for sp in node_spans {
-            if !sp.box_clean || sp.len == 0 { continue; }
-            let (ns, os, len) = (sp.new_start as usize, sp.old_start as usize, sp.len as usize);
-            let Some(ne) = ns.checked_add(len) else { return false; };
-            let Some(oe) = os.checked_add(len) else { return false; };
-            if ns < new_cursor || ne > slot_cap || oe > prev_len { return false; }
-            new_cursor = ne;
-            kept += len;
-            self.old_spans.push((os, oe));
+        let (mut pos, mut kept) = (0usize, 0usize);
+        while pos < shared {
+            pos = dirty.first_clean_slot(pos, shared, true);
+            if pos >= shared { break; }
+            let end = dirty.clean_run_end(pos, shared, true, false);
+            if end <= pos { break; }
+            self.old_spans.push((pos, end));
+            kept += end - pos;
+            pos = end;
         }
         if kept == 0 { return false; }
-        if self.old_spans.len() > 1 {
-            rune_core::sort::small_sort_unstable_by(&mut self.old_spans, |a, b| a.0 < b.0);
-            if !self.old_spans.windows(2).all(|w| w[0].1 <= w[1].0) { return false; }
-        }
         // Bail out before mutating `by_key` if a pruned (or previously pruned) gap node overlaps a
-        // `box_clean` span so `rebuild_full` retains the exact prior map and updates descendants.
+        // `box_clean` run so `rebuild_full` retains the exact prior map and updates descendants.
         if !self.pruned.is_empty() {
             let mut old_cursor = 0usize;
             for &(os, oe) in &self.old_spans {
@@ -324,9 +324,7 @@ impl IdKeyCounts {
             }
         }
         let mut cur = 0usize;
-        for sp in node_spans {
-            if !sp.box_clean || sp.len == 0 { continue; }
-            let (ns, len) = (sp.new_start as usize, sp.len as usize);
+        for &(ns, ne) in &self.old_spans {
             let mut ni = cur;
             while ni < ns {
                 if core.tree.get_node(ni).is_some_and(|n| core.node_prunes_a11y_subtree(ni, n)) {
@@ -334,7 +332,7 @@ impl IdKeyCounts {
                     ni = super::super::helpers::core_preorder_skip_next(core, ni, ns);
                 } else { ni += 1; }
             }
-            cur = ns + len;
+            cur = ne;
         }
         self.touched.clear();
         let mut old_cursor = 0usize;
@@ -345,11 +343,10 @@ impl IdKeyCounts {
         }
         for oi in old_cursor..prev_len { self.remove_old_gap_node(prev_node(oi).0); }
         let mut cur = 0usize;
-        for sp in node_spans {
-            if !sp.box_clean || sp.len == 0 { continue; }
-            let (ns, len) = (sp.new_start as usize, sp.len as usize);
+        for s in 0..self.old_spans.len() {
+            let (ns, ne) = self.old_spans[s];
             self.insert_new_gap_range(core, cur, ns);
-            cur = ns + len;
+            cur = ne;
         }
         self.insert_new_gap_range(core, cur, slot_cap);
         for (key, prev) in self.touched.drain() {

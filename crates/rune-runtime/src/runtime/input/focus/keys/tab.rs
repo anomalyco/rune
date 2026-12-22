@@ -293,10 +293,9 @@ impl RuntimeCore {
                 }
             }
             (None, Some(k), _) if shift => {
-                let key = tab_sort_key(&self.tree, k);
                 match order
                     .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree, j) < key)
+                    .rposition(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Less)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
@@ -304,10 +303,9 @@ impl RuntimeCore {
                 }
             }
             (None, Some(k), _) => {
-                let key = tab_sort_key(&self.tree, k);
                 match order
                     .iter()
-                    .position(|&j| tab_sort_key(&self.tree, j) > key)
+                    .position(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Greater)
                 {
                     Some(pos) => Some(pos),
                     None if exit_at_boundary => None,
@@ -316,7 +314,7 @@ impl RuntimeCore {
             }
             (None, None, Some(key)) if shift => match order
                 .iter()
-                .rposition(|&j| tab_sort_key(&self.tree, j) < key)
+                .rposition(|&j| key.follows(&self.tree, j))
             {
                 Some(pos) => Some(pos),
                 None if exit_at_boundary => None,
@@ -324,7 +322,7 @@ impl RuntimeCore {
             },
             (None, None, Some(key)) => match order
                 .iter()
-                .position(|&j| tab_sort_key(&self.tree, j) >= key)
+                .position(|&j| !key.follows(&self.tree, j))
             {
                 Some(pos) => Some(pos),
                 None if exit_at_boundary => None,

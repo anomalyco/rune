@@ -505,20 +505,6 @@ pub struct FlightDest {
 
 /// Sum of `prop::OFFSET` (`live_offset` and `El::offset`) across a node's ancestors in `scene`.
 #[inline]
-#[doc(hidden)] pub fn ancestor_scene_offset(nodes: &[Node], scene: &Scene, parent: Option<usize>) -> [f32; 2] {
-    let mut off = [0.0f32; 2];
-    let mut cur = parent;
-    while let Some(pi) = cur {
-        if let Some(o) = scene.get(nodes[pi].id, prop::OFFSET) {
-            off[0] += o.x;
-            off[1] += o.y;
-        }
-        cur = nodes[pi].parent();
-    }
-    off
-}
-
-#[inline]
 #[doc(hidden)] pub fn ancestor_scene_offset_tree(tree: &types::TreeState, scene: &Scene, parent: Option<usize>) -> [f32; 2] {
     let mut off = [0.0f32; 2];
     let mut cur = parent;

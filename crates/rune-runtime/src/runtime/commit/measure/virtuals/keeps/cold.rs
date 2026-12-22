@@ -92,8 +92,8 @@ pub(super) fn verify_nested_lists(
         let v = m.virtuals.get_mut(inner_path).expect("checked in precheck_nested");
         let anchor = v.anchor.take();
         let snap = NestedSnapshot::capture(inner_path.clone(), Some((inner_idx, scroll_idx)), raw_offset, held, v, anchor);
-        let (list_offset, list_pinned) = eg::locate_in_tree(
-            m.nodes, crate::runtime::types::NodeGeom::prev(m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins), inner_idx, scroll_idx, m.motion, v, raw_offset, held, eg::TreeGrowthMode::Applied,
+        let (list_offset, list_pinned) = eg::locate_in_tree_state(
+            &m.tree, m.tree.prev_geom(m.layout), inner_idx, scroll_idx, m.motion, v, raw_offset, held, eg::TreeGrowthMode::Applied,
         );
         let shown = std::mem::take(&mut v.shown);
         let full_virtual_window = tx.cold.as_deref().is_some_and(|c| c.full_virtual_window);
@@ -133,7 +133,7 @@ fn precheck_nested(
         return None;
     }
     let outer_idx = m.committed_node(outer.path)?;
-    let outer_node = m.nodes.get(outer_idx)?;
+    let outer_node = m.tree.get_node(outer_idx)?;
     if outer_node.is_moved_stub()
         || !outer_node.virtual_list()
         || outer_node.path != outer.path
@@ -142,10 +142,10 @@ fn precheck_nested(
         return None;
     }
     let inner_idx = m.committed_node(inner_path)?;
-    if inner_idx <= outer_idx {
+    if inner_idx == outer_idx {
         return None;
     }
-    let inner_node = m.nodes.get(inner_idx)?;
+    let inner_node = m.tree.get_node(inner_idx)?;
     if inner_node.is_moved_stub()
         || !inner_node.virtual_list()
         || inner_node.path != inner_path
@@ -192,7 +192,7 @@ fn precheck_nested(
         }
     }
     let scroll_idx = m.committed_node(&v.scroll_path)?;
-    let scroll_node = m.nodes.get(scroll_idx)?;
+    let scroll_node = m.tree.get_node(scroll_idx)?;
     if scroll_node.is_moved_stub()
         || scroll_node.path != v.scroll_path
         || m.layout.mounted_node_index(scroll_node.id.0) != Some(scroll_idx)
@@ -264,15 +264,16 @@ fn ancestor_chain_valid(
 ) -> Option<Option<f32>> {
     let mut child = inner_idx;
     let mut steps = 0usize;
+    let limit = m.tree.live_len();
     let mut first_scroll: Option<usize> = None;
     let mut nested_before_scroll = false;
     loop {
         steps += 1;
-        if steps > m.nodes.len() {
+        if steps > limit {
             return None;
         }
-        let p = m.nodes[child].parent()?;
-        let pn = m.nodes.get(p)?;
+        let p = m.tree.node(child).parent()?;
+        let pn = m.tree.get_node(p)?;
         if pn.is_moved_stub()
             || pn.virtual_items()
             || m.layout.mounted_node_index(pn.id.0) != Some(p)
@@ -287,7 +288,7 @@ fn ancestor_chain_valid(
             first_scroll = Some(p);
         }
         if pn.virtual_list() {
-            let row_key = m.nodes[child].key.as_deref()?;
+            let row_key = m.tree.node(child).key.as_deref()?;
             let pv = m.virtuals.get(pn.path.as_str())?;
             if !pv.shown.contains(row_key)
                 || !pv.index_of(row_key).is_some_and(|i| pv.is_mounted(i))
@@ -307,7 +308,7 @@ fn ancestor_chain_valid(
     match first_scroll {
         Some(fs) => (fs == scroll.scroll_idx && nested_before_scroll == v.nested).then_some(None),
         None => {
-            if !v.nested || scroll.scroll_idx >= outer_idx {
+            if !v.nested || scroll.scroll_idx == outer_idx || !m.tree.contains_descendant(scroll.scroll_idx, outer_idx) {
                 return None;
             }
             let osc = if v.horizontal { scroll.outer_scroll.x } else { scroll.outer_scroll.y }?;
@@ -336,12 +337,10 @@ pub(super) fn commit_nested_keeps(
     for snap in nested {
         let can_anchor = nested_anchor::list_may_own_anchor(m.virtuals, &snap.path, true, snap.raw_offset);
         let v = m.virtuals.get_mut(&snap.path).expect("verified nested list");
-        let geom = crate::runtime::types::NodeGeom::prev(
-            m.layout, m.prev_overrides, m.exiting_boxes, m.hidden_boxes, m.prev_origins,
-        );
+        let geom = m.tree.prev_geom(m.layout);
         let (list_offset, list_pinned) = match snap.indices {
-            Some((li, si)) => eg::locate_in_tree(
-                m.nodes, geom, li, si, m.motion, v, snap.raw_offset, snap.held, eg::TreeGrowthMode::Applied,
+            Some((li, si)) => eg::locate_in_tree_state(
+                &m.tree, geom, li, si, m.motion, v, snap.raw_offset, snap.held, eg::TreeGrowthMode::Applied,
             ),
             None => v.locate(snap.raw_offset, snap.held),
         };

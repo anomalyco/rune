@@ -239,8 +239,7 @@ fn runtime_tab_switches_preserve_historical_runecap_ids_across_remounts() {
     let find_node_id = |rt: &Runtime<TabState>, key: &str| {
         rt.core()
             .tree
-            .nodes
-            .iter()
+            .iter_nodes()
             .find(|n| n.key.as_deref() == Some(key))
             .map(|n| n.id.0)
             .unwrap_or_else(|| panic!("missing live node for key {key}"))

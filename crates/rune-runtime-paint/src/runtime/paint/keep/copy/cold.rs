@@ -133,7 +133,7 @@ pub(super) fn check_cull_shift_empty(rt: &RuntimeCore, (i, o, end): (usize, usiz
     let ok = rt.paint.spatial.has_open() && rt.paint.spatial.keep_cull_shifted_rects(i, o).is_some_and(|(pc, cc)| {
         cull_miss = true;
         r.inh == inh && rounded_none && rt.paint.spatial.active_rigid_sid().is_none()
-            && k.subtrees_dense_preorder(end.saturating_sub(i))
+            && k.subtrees_dense_preorder(i, o, end.saturating_sub(i))
             && !k.has_prev_dot_cycle_in_subtree(o)
             && spatial_empty::offscreen_empty_across_cull_shift(&rt.tree, i, end, r, k.prev_shift[o], pc, cc)
     });

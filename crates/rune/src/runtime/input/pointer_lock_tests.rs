@@ -547,8 +547,7 @@ fn apps_without_pointer_lock_keep_flag_false_and_role_unchanged() {
     let vp = locked_rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("viewport"))
         .expect("viewport node");
     assert_eq!(vp.role(), "button", "viewport has on_press so role is button");
@@ -562,8 +561,7 @@ fn apps_without_pointer_lock_keep_flag_false_and_role_unchanged() {
     let cam = plain_lock
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("cam"))
         .expect("cam node");
     assert_eq!(cam.role(), "group", "pointer_lock alone leaves role unchanged");

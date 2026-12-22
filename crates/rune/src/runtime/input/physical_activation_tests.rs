@@ -297,8 +297,7 @@ fn same_frame_a11y_click_and_pointer_click_after_physical_key_see_none() {
 
     let btn_path = rt
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("btn"))
         .unwrap()
         .path

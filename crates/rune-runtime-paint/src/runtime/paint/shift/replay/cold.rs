@@ -125,10 +125,10 @@ fn debug_assert_mut_cold_eq(ctx: &ColdMut<'_>, mapped: u32, old_cold: u32, (rg_c
 
 #[cold]
 #[inline(never)]
-pub(super) fn apply_hover_only(ctx: ColdMut<'_>, h: &mut Inh, (old_cid, old_cold, ps_flags): (u16, u32, u16), (i, o, idx): (usize, usize, usize), parent_idx: Option<usize>, is_sib_root: bool) -> bool {
+pub(super) fn apply_hover_only(ctx: ColdMut<'_>, h: &mut Inh, (old_cid, old_cold, ps_flags): (u16, u32, u16), idx: usize, parent_idx: Option<usize>, old_parent_idx: Option<usize>, is_sib_root: bool) -> bool {
     let is_owner = plain::is_hover_owner(ctx.tree, idx, ps_flags);
-    if !is_owner && !is_sib_root && old_cid != inh::CLIP_OVERFLOW && let Some(pr) = parent_idx
-        && ctx.prev_inh[o + (pr - i)].cold == old_cold && ctx.prev_inh[o + (pr - i)].clip_id != inh::CLIP_OVERFLOW && ctx.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
+    if !is_owner && !is_sib_root && old_cid != inh::CLIP_OVERFLOW && let (Some(pr), Some(opr)) = (parent_idx, old_parent_idx)
+        && ctx.prev_inh[opr].cold == old_cold && ctx.prev_inh[opr].clip_id != inh::CLIP_OVERFLOW && ctx.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
     {
         h.cold = ctx.inh_scratch[pr].cold;
         return false;
@@ -144,14 +144,14 @@ pub(super) fn apply_hover_only(ctx: ColdMut<'_>, h: &mut Inh, (old_cid, old_cold
 
 #[cold]
 #[inline(never)]
-pub(super) fn apply_mut_cold(mut ctx: ColdMut<'_>, h: &mut Inh, (old_cid, old_cold, ps_flags): (u16, u32, u16), (i, o, idx): (usize, usize, usize), parent_idx: Option<usize>, f: MutColdFlags, last_mut_cold: &mut (u32, u32)) {
+pub(super) fn apply_mut_cold(mut ctx: ColdMut<'_>, h: &mut Inh, (old_cid, old_cold, ps_flags): (u16, u32, u16), idx: usize, parent_idx: Option<usize>, old_parent_idx: Option<usize>, f: MutColdFlags, last_mut_cold: &mut (u32, u32)) {
     let mut_cold_uniform = !f.has_hover && !ctx.plan.group_rect_moved && !f.shift_contain_x && !f.shift_node_round && !ctx.plan.has_scroll_err;
     if mut_cold_uniform && old_cold == last_mut_cold.0 {
         h.cold = last_mut_cold.1;
         #[cfg(debug_assertions)] debug_assert_mut_cold_eq(&ctx, h.cold, old_cold, (f.rigid_glide_changed, f.new_rigid), None);
     } else if !mut_cold_uniform && !f.shift_contain_x && !f.shift_node_round && !ctx.plan.has_scroll_err && !f.is_sib_root
-        && !plain::is_hover_owner(ctx.tree, idx, ps_flags) && old_cid != inh::CLIP_OVERFLOW && let Some(pr) = parent_idx
-        && ctx.prev_inh[o + (pr - i)].cold == old_cold && ctx.prev_inh[o + (pr - i)].clip_id != inh::CLIP_OVERFLOW && ctx.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
+        && !plain::is_hover_owner(ctx.tree, idx, ps_flags) && old_cid != inh::CLIP_OVERFLOW && let (Some(pr), Some(opr)) = (parent_idx, old_parent_idx)
+        && ctx.prev_inh[opr].cold == old_cold && ctx.prev_inh[opr].clip_id != inh::CLIP_OVERFLOW && ctx.inh_scratch[pr].clip_id != inh::CLIP_OVERFLOW
     {
         h.cold = ctx.inh_scratch[pr].cold;
         #[cfg(debug_assertions)] debug_assert_mut_cold_eq(&ctx, h.cold, old_cold, (f.rigid_glide_changed, f.new_rigid), Some(if h.cold == 0 { inh::DEFAULT_GROUP_RECT } else { ctx.inh_cold[h.cold as usize - 1].group_rect }));

@@ -543,7 +543,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
     rt_ref.frame(DT);
 
     // Scroll until the first bounded remount runs (full interior scan) and then a consecutive
-    // second bounded remount runs (skips clean staying `ReusedSpan` subtrees).
+    // second bounded remount runs (skips clean staying subtrees).
     let mut first_visited = None;
     let mut second_visited = None;
     for step in 0..24 {
@@ -573,7 +573,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
     let v2 = second_visited.expect("expected consecutive bounded remount");
     assert!(
         v2 < v1,
-        "consecutive remount must skip staying ReusedSpan nodes (first={v1}, second={v2})"
+        "consecutive remount must skip staying untouched nodes (first={v1}, second={v2})"
     );
 
     // Mounted text layouts in the untouched scrollport stay pinned across commits & rest without
@@ -605,7 +605,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
     }
     assert!(
         rt_cand.stats.remount_cross_boundary_reasons.interior_hazard > blocked_before,
-        "entering row with nested scroll hazard must still be caught during ReusedSpan skip"
+        "entering row with nested scroll hazard must still be caught during clean-subtree skip"
     );
 
     // An intervening full commit invalidates the clean scrollport record so the next remount runs
@@ -639,7 +639,7 @@ fn validate_interior_subtree_skips_clean_reused_spans_and_catches_entering_hazar
     let v_after_full = post_full_visited.expect("expected bounded remount after full commit");
     assert!(
         v_after_full > v2,
-        "intervening full commit must invalidate clean ReusedSpan cache (after_full={v_after_full}, skipped={v2})"
+        "intervening full commit must invalidate clean-scrollport cache (after_full={v_after_full}, skipped={v2})"
     );
 }
 
@@ -862,7 +862,7 @@ fn contained_pin_inside_unclipped_relative_row_admits_bounded_remount_and_escapi
     assert_eq!(
         super::validate_interior_node(
             &core.commit.layout,
-            &core.tree.nodes,
+            &core.tree,
             vp_idx,
             core.tree.node(pin_idx),
         ),

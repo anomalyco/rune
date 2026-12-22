@@ -114,6 +114,7 @@ impl RuntimeCore {
         if any_changed {
             self.commit.eager_scroll_cull.release_gen =
                 self.commit.eager_scroll_cull.release_gen.wrapping_add(1);
+            self.paint.dirty_epochs_clean = false;
         }
     }
 }

@@ -847,16 +847,16 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     let visited_delta = rt.commit.unseen_visited_nodes() - visited_before;
     assert!(
         visited_delta <= 64,
-        "4,000 resting CleanApplySpan nodes must be skipped in O(1), visited {visited_delta}"
+        "4,000 resting unchanged nodes must be skipped in O(1), visited {visited_delta}"
     );
     assert!(
         rt.commit.old_finder_map_builds() - finder_builds_before <= 1,
-        "at most one shared partial Finder::map build per commit across unseen + apply"
+        "at most one shared partial old-slot lookup build per commit across unseen + apply"
     );
     let finder_indexed_delta = rt.commit.old_finder_indexed_nodes() - finder_indexed_before;
     assert!(
         finder_indexed_delta <= 16,
-        "Finder::find_skipping must skip all 4,000 resting CleanApplySpan nodes, indexed {finder_indexed_delta}"
+        "old-slot lookup must skip all 4,000 resting unchanged nodes, indexed {finder_indexed_delta}"
     );
     let new_id = rt
         .tree
@@ -871,14 +871,14 @@ fn unseen_before_and_after_skips_4000_resting_clean_apply_nodes_and_preserves_of
     );
 
     // A subsequent in-place animated commit (!mounts) must also stay O(dirty_spine) across all
-    // passes without scanning the 4,000 resting CleanApplySpan nodes.
+    // passes without scanning the 4,000 resting unchanged nodes.
     let visited_before_tick = rt.commit.unseen_visited_nodes();
     rt.update(|s, _| s.tick += 1);
     rt.frame(1.0 / 120.0);
     let tick_delta = rt.commit.unseen_visited_nodes() - visited_before_tick;
     assert!(
         tick_delta <= 64,
-        "in-place commit over 4,000 resting CleanApplySpan nodes must stay O(1), visited {tick_delta}"
+        "in-place commit over 4,000 resting unchanged nodes must stay O(1), visited {tick_delta}"
     );
 }
 #[test]
@@ -890,9 +890,8 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
 
     fn view(s: &State, _: &mut Cx<State>) -> El {
         let mut root = col().w_full().h_full();
-        // Mount a brand-new sibling BEFORE the unskipped CleanApplySpan so `Finder::find_skipping`
-        // builds its partial map (omitting `CleanApplySpan` old ranges) before the sweep enters the
-        // unskipped span under the previously unseen parent.
+        // Mount a brand-new sibling BEFORE the unchanged memo subtree so the unseen sweep enters
+        // the memo under the previously unseen parent while verifying old-slot resolution.
         if s.mount_extra {
             root = root.child(el().key("new-before").size(10.0, 10.0).fill(Color::WHITE));
         }
@@ -929,10 +928,9 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     let leaf_id = rt.tree.node(leaf_old_idx).id;
 
     // Reveal `hidden-parent` AND mount `new-before` on the same commit:
-    // - `clean-inner` is a `CleanApplySpan`, and `hidden-parent` is unseen before and after,
-    //   opaque, and unclipped, so `unseen_before_and_after` must walk inside `clean-inner`.
-    // - `new-before` triggers `Finder::find_skipping`'s partial map (skipping `clean-inner`).
-    // - Walking `inner-leaf` must resolve `olds[i] == Some(leaf_old_idx)` via span arithmetic,
+    // - `clean-inner` is unchanged, and `hidden-parent` is unseen before and after,
+    //   opaque, and unclipped, so `unseen_before_and_after` must inspect `clean-inner`.
+    // - Walking `inner-leaf` must resolve `olds[i] == Some(leaf_old_idx)`,
     //   NOT misclassify `inner-leaf` as newly mounted (`None`).
     rt.update(|s, _| {
         s.reveal_parent = true;
@@ -944,12 +942,12 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
     assert_eq!(
         rt.scene.phase(leaf_id),
         Some(PresencePhase::Present),
-        "existing inner-leaf inside unskipped CleanApplySpan must remain Present"
+        "existing inner-leaf inside unskipped memo subtree must remain Present"
     );
     assert_eq!(
         rt.core().commit.unseen_last_old_at(leaf_new_idx),
         Some(leaf_old_idx),
-        "unskipped CleanApplySpan interior node must resolve its exact old index even after partial Finder build"
+        "unskipped memo subtree interior node must resolve its exact old slot"
     );
 }
 
@@ -1138,11 +1136,10 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     idle.update(|_, tx| tx.animated());
     idle.frame(1.0 / 60.0);
     assert_eq!(idle.stats.commits, c0 + 1);
-    assert_eq!(idle.core().commit.memo_reuse.last_skip_spans_len, 0);
     assert_eq!(
         (idle.commit.unseen_sweep_runs(), idle.commit.unseen_visited_nodes()),
         (s0, v0),
-        "all-resting animated commit with empty skip spans must do zero lazy unseen work",
+        "all-resting animated commit must do zero lazy unseen work",
     );
 
     let r0 = idle.stats.relayouts;
@@ -1160,37 +1157,37 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
         let core = rt.core();
         let tree = &core.tree;
         let geom = tree.geom(&core.commit.layout);
+        let scratch = types::OldTreeScratch::default();
+        let undo = types::CommitUndo::default();
+        let delta = types::CommitDelta::default();
+        let old = tree.old_tree_view(&scratch, &undo);
         let mut eager_sc = UnseenScratch::default();
-        let mut eager_f = paint_tracks::Finder::default();
-        let eager = core.unseen_before_and_after_tree(
-            tree, geom, geom, &[], true, false, false, true, &mut eager_sc, &mut eager_f,
+        let eager = core.unseen_before_and_after(
+            old, geom, geom, &delta, true, false, false, true, &mut eager_sc,
         );
         assert_eq!(eager.len(), tree.slot_cap());
-        let mut zf = paint_tracks::Finder::default();
-        let zero = core.unseen_state_tree(
-            tree, geom, geom, &[], true, false, false, true, false, true, false,
-            UnseenScratch::default(), &mut zf,
+        let zero = core.unseen_state(
+            old, geom, geom, &delta, true, false, false, true, false, true, false,
+            UnseenScratch::default(),
         );
         assert!(zero.is_lazy());
         let zsc = zero.into_scratch();
         assert_eq!((zsc.sweep_runs, zsc.visited_nodes), (0, 0));
         for (i, node) in tree.iter_slot_nodes() {
-            let mut f = paint_tracks::Finder::default();
-            let mut st = core.unseen_state_tree(
-                tree, geom, geom, &[], true, false, false, true, false, true, false,
-                UnseenScratch::default(), &mut f,
+            let mut st = core.unseen_state(
+                old, geom, geom, &delta, true, false, false, true, false, true, false,
+                UnseenScratch::default(),
             );
-            let got = core.is_unseen_at_tree(&mut st, tree, geom, geom, &[], &mut f, i, Some(i));
+            let got = core.is_unseen_at(&mut st, old, geom, geom, &delta, i, Some(i));
             assert!(st.is_lazy(), "single query at {i} must stay lazy");
             assert_eq!(got, eager[i], "lazy/eager mismatch at {i} ({:?})", node.key);
         }
-        let mut sf = paint_tracks::Finder::default();
-        let mut shared = core.unseen_state_tree(
-            tree, geom, geom, &[], true, false, false, true, false, true, false,
-            UnseenScratch::default(), &mut sf,
+        let mut shared = core.unseen_state(
+            old, geom, geom, &delta, true, false, false, true, false, true, false,
+            UnseenScratch::default(),
         );
         for (i, _) in tree.iter_slot_nodes() {
-            let got = core.is_unseen_at_tree(&mut shared, tree, geom, geom, &[], &mut sf, i, Some(i));
+            let got = core.is_unseen_at(&mut shared, old, geom, geom, &delta, i, Some(i));
             assert_eq!(got, eager[i], "shared lazy/eager mismatch at {i}");
         }
         assert!(!shared.is_lazy(), "full-tree lazy queries must promote to Eager");
@@ -1224,7 +1221,7 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     assert_eq!(rt.scene.phase(on_id), Some(PresencePhase::Entering));
     assert_eq!(rt.scene.phase(off_id), Some(PresencePhase::Present));
 
-    // 4. Coalesced `span_closed` prefix jump skips clean sibling subtrees before a dirty sibling.
+    // 4. Sparse `CommitDelta` lazy queries skip clean sibling subtrees in O(depth) and match eager.
     let mut coal = Runtime::new(
         (),
         |_, _| {
@@ -1255,42 +1252,35 @@ fn lazy_unseen_matches_eager_and_skips_resting_and_pure_relayout_commits() {
     let ccore = coal.core();
     let ctree = &ccore.tree;
     let cgeom = ctree.geom(&ccore.commit.layout);
-    let s1_idx = ctree.find_slot(|n| n.key.as_deref() == Some("s1")).unwrap();
     let dirty_idx = ctree.find_slot(|n| n.key.as_deref() == Some("dirty")).unwrap();
     let off_idx = ctree.find_slot(|n| n.key.as_deref() == Some("off")).unwrap();
-    let coalesced = [crate::runtime::commit::memo_reuse::CleanApplySpan {
-        new_start: s1_idx,
-        old_start: s1_idx,
-        len: dirty_idx - s1_idx,
-    }];
-    let (mut csc, mut cf) = (UnseenScratch::default(), paint_tracks::Finder::default());
-    let jumped = ccore.unseen_before_and_after_tree(
-        ctree, cgeom, cgeom, &coalesced, true, false, false, true, &mut csc, &mut cf,
+    let cscratch = types::OldTreeScratch::default();
+    let cundo = types::CommitUndo::default();
+    let cold = ctree.old_tree_view(&cscratch, &cundo);
+    let cdelta = types::CommitDelta { updated: vec![dirty_idx], ..Default::default() };
+    let empty_delta = types::CommitDelta::default();
+    let mut csc = UnseenScratch::default();
+    let with_delta = ccore.unseen_before_and_after(
+        cold, cgeom, cgeom, &cdelta, true, false, false, true, &mut csc,
     );
-    let (mut esc, mut ef) = (UnseenScratch::default(), paint_tracks::Finder::default());
-    let full = ccore.unseen_before_and_after_tree(
-        ctree, cgeom, cgeom, &[], true, false, false, true, &mut esc, &mut ef,
+    let mut esc = UnseenScratch::default();
+    let full = ccore.unseen_before_and_after(
+        cold, cgeom, cgeom, &empty_delta, true, false, false, true, &mut esc,
     );
     assert_eq!(csc.sweep_runs, 1);
-    assert_eq!(jumped[dirty_idx], full[dirty_idx]);
-    assert_eq!(jumped[off_idx], full[off_idx]);
-    assert!(!jumped[dirty_idx] && jumped[off_idx]);
-    assert!(
-        csc.visited_nodes <= 128,
-        "coalesced clean sibling subtrees before dirty sibling must be jumped: visited {}",
-        csc.visited_nodes,
-    );
-    // Lazy mode also activates when `skip` is non-empty, stays lazy on sparse queries, and matches Eager.
-    let mut lf = paint_tracks::Finder::default();
-    let mut lst = ccore.unseen_state_tree(
-        ctree, cgeom, cgeom, &coalesced, true, false, false, true, false, true, false,
-        UnseenScratch::default(), &mut lf,
+    assert_eq!(with_delta[dirty_idx], full[dirty_idx]);
+    assert_eq!(with_delta[off_idx], full[off_idx]);
+    assert!(!with_delta[dirty_idx] && with_delta[off_idx]);
+    // Lazy mode stays lazy on sparse queries, matches Eager, and stays O(depth).
+    let mut lst = ccore.unseen_state(
+        cold, cgeom, cgeom, &cdelta, true, false, false, true, false, true, false,
+        UnseenScratch::default(),
     );
     assert!(lst.is_lazy());
-    assert_eq!(ccore.is_unseen_at_tree(&mut lst, ctree, cgeom, cgeom, &coalesced, &mut lf, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
-    assert_eq!(ccore.is_unseen_at_tree(&mut lst, ctree, cgeom, cgeom, &coalesced, &mut lf, off_idx, Some(off_idx)), full[off_idx]);
+    assert_eq!(ccore.is_unseen_at(&mut lst, cold, cgeom, cgeom, &cdelta, dirty_idx, Some(dirty_idx)), full[dirty_idx]);
+    assert_eq!(ccore.is_unseen_at(&mut lst, cold, cgeom, cgeom, &cdelta, off_idx, Some(off_idx)), full[off_idx]);
     assert!(lst.is_lazy());
     let lsc = lst.into_scratch();
     assert_eq!(lsc.sweep_runs, 1);
-    assert!(lsc.visited_nodes <= 64, "lazy queries with non-empty skip must stay O(depth): {}", lsc.visited_nodes);
+    assert!(lsc.visited_nodes <= 64, "lazy queries with sparse delta must stay O(depth): {}", lsc.visited_nodes);
 }

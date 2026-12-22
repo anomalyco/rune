@@ -184,7 +184,7 @@ impl VirtualSpliceCheckpoint {
             saved_virtual_focus,
             saved_virtual_culled: m.virtual_culled.clone(),
             saved_key_diagnostics: (!m.committing).then(|| m.key_diagnostics.clone()),
-            saved_next_id: (!m.committing).then_some(*m.next_id),
+            saved_next_id: (!m.committing).then_some(m.tree.next_id),
         }))
     }
 
@@ -322,18 +322,23 @@ fn node_has_live_size(n: &Node) -> bool {
 /// underwent `apply_scroll_x_child` post-`window_tree` style rewrites), preserving bit-exact
 /// `KnownHeightsKey` parity with full `Rebuild`.
 fn reconstruct_spine_ctx(
-    nodes: &[Node],
+    tree: &types::TreeState,
     layout: &LayoutEngine,
     viewport: (f32, f32),
     content_sizing: crate::ContentSizing,
-    container_idx: usize,
+    container_slot: usize,
     child: &El,
 ) -> Result<SpineWindowCtx, RetainedFallbackReason> {
     let mut spine = Vec::new();
-    let mut cur = Some(container_idx);
+    let mut cur = Some(container_slot);
+    let mut limit = tree.live_len();
     while let Some(idx) = cur {
+        if limit == 0 || !tree.is_alive(idx) {
+            return Err(RetainedFallbackReason::UnsupportedSubtree);
+        }
         spine.push(idx);
-        cur = nodes[idx].parent();
+        cur = tree.parent_of(idx);
+        limit -= 1;
     }
     spine.reverse();
 
@@ -352,7 +357,7 @@ fn reconstruct_spine_ctx(
     let mut child_styles: Vec<&CompactStyle> = Vec::new();
 
     for (step, &idx) in spine.iter().enumerate() {
-        let node = &nodes[idx];
+        let node = tree.node(idx);
         if node_has_live_size(node) {
             return Err(RetainedFallbackReason::UnsupportedSubtree);
         }
@@ -366,7 +371,7 @@ fn reconstruct_spine_ctx(
 
         if step + 1 < spine.len() {
             let next_idx = spine[step + 1];
-            let next_style = layout.style(nodes[next_idx].taffy);
+            let next_style = layout.style(tree.node(next_idx).taffy);
             let scrolls_x = node.scroll.is_some() && node.scroll_axes.x();
             let scrolls_y = node.scroll.is_some() && node.scroll_axes.y();
             if scrolls_x {
@@ -387,15 +392,15 @@ fn reconstruct_spine_ctx(
                 );
             child_styles.clear();
             if row_flex || col_flex {
-                let mut scan = idx + 1;
-                while scan < nodes.len() && nodes[scan].parent().is_some_and(|p| p >= idx) {
-                    if nodes[scan].parent() == Some(idx) {
-                        if node_has_live_size(&nodes[scan]) {
-                            return Err(RetainedFallbackReason::UnsupportedSubtree);
-                        }
-                        child_styles.push(layout.style(nodes[scan].taffy));
+                for c in tree.children(idx) {
+                    if !tree.is_present(c) {
+                        continue;
                     }
-                    scan += 1;
+                    let cn = tree.node(c);
+                    if node_has_live_size(cn) {
+                        return Err(RetainedFallbackReason::UnsupportedSubtree);
+                    }
+                    child_styles.push(layout.style(cn.taffy));
                 }
             }
             let bx = crate::el::virtual_list::child_bounds_x_styles(
@@ -421,7 +426,7 @@ fn reconstruct_spine_ctx(
         }
     }
 
-    let container = &nodes[container_idx];
+    let container = tree.node(container_slot);
     Ok(SpineWindowCtx {
         bounds_xy: (avail_w, avail_h),
         inert: container.inert(),
@@ -479,11 +484,11 @@ impl Measurement<'_> {
                 continue;
             }
             let ctx = match reconstruct_spine_ctx(
-                self.nodes,
+                &self.tree,
                 self.layout,
                 self.viewport,
                 self.content_sizing,
-                plan.old_idx,
+                plan.container_slot,
                 child,
             ) {
                 Ok(ctx) => ctx,

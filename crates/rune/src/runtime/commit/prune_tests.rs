@@ -971,3 +971,85 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
     assert!(rt.tree.iter_nodes().all(|n| rt.scene.contains(n.id)));
 }
+
+#[test]
+fn prune_exited_10k_nodes_is_zero_alloc_and_preserves_slot_ids() {
+    const KEEP: usize = 9_998;
+    fn view(tail: &usize, _: &mut Cx<usize>) -> El {
+        col()
+            .key("root")
+            .size(200.0, 200.0)
+            .children((0..KEEP).map(|i| el().key(format!("n{i}")).size(1.0, 1.0)))
+            .children((0..*tail).map(|i| {
+                el().key(format!("tail{i}"))
+                    .absolute(0.0, 0.0)
+                    .size(10.0, 10.0)
+                    .fill(crate::Color::WHITE)
+                    .transition(crate::Transition::opacity())
+                    .transition_motion(rune_motion::Curve::linear(0.05), rune_motion::Curve::linear(0.5))
+            }))
+    }
+
+    let mut rt = Runtime::new(2usize, view, (200.0, 200.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    rt.frame(0.1);
+    assert_eq!(rt.core().tree.live_len(), KEEP + 3);
+
+    // Warm up prune_finished, prune_dead, retired_paths, and layout free-list capacity.
+    rt.update(|tail, _| *tail = 1);
+    rt.frame(1.0 / 60.0);
+    for _ in 0..360 {
+        rt.frame(1.0 / 60.0);
+        if rt.core().tree.exiting_count() == 0 {
+            break;
+        }
+    }
+    assert_eq!(rt.core().tree.exiting_count(), 0, "warmup exit must finish and prune");
+
+    let samples: Vec<(NodeId, usize, rune_layout::SlotId)> = ["root/n0", "root/n4999", "root/n9997"]
+        .into_iter()
+        .map(|p| {
+            let id = rt.core().tree.path_ids[p];
+            let slot = rt.core().tree.slot_of_id(id).expect("sample node live");
+            (id, slot, rt.core().tree.node(slot).taffy)
+        })
+        .collect();
+    let tail0_id = rt.core().tree.path_ids["root/tail0"];
+
+    rt.update(|tail, _| *tail = 0);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.core().tree.exiting_count(), 1, "tail0 must enter exiting_slots");
+    assert!(rt.core().tree.exit_slots.is_empty(), "tail removal keeps exit_slots empty");
+
+    let mut t = rt.core().scene.now();
+    for _ in 0..360 {
+        t += 1.0 / 60.0;
+        rt.core_mut().scene.set_time(t);
+        let _ = rt.core_mut().scene.frame();
+        if !rt.core().scene.contains(tail0_id) {
+            break;
+        }
+    }
+    assert!(!rt.core().scene.contains(tail0_id), "tail0 exit must finish in scene");
+    assert_eq!(rt.core().tree.exiting_count(), 1, "tail0 stays exiting until prune_exited");
+
+    {
+        let core = rt.core_mut();
+        let stamp = (core.tree.nodes_gen(), core.scene.presence_gen());
+        core.commit.apply_scratch.prefix_present_scene_gen = Some(stamp);
+    }
+    let before = crate::tooling::test_alloc::allocs();
+    rt.core_mut().prune_exited();
+    let used = crate::tooling::test_alloc::allocs() - before;
+
+    let core = rt.core();
+    let expected_remaining = KEEP + 1;
+    assert_eq!(used, 0, "prune_exited allocated {used} times for 10k-node tree");
+    assert_eq!(core.tree.slot_cap(), core.commit.layout.slot_len());
+    assert_eq!(core.tree.live_len(), expected_remaining);
+    assert_eq!(core.tree.exiting_count(), 0);
+    for (id, expected_slot, expected_taffy) in samples {
+        assert_eq!(core.tree.slot_of_id(id), Some(expected_slot));
+        assert_eq!(core.tree.node(expected_slot).taffy, expected_taffy);
+    }
+}

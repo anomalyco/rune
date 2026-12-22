@@ -29,8 +29,7 @@ fn settle<S: 'static>(rt: &mut Runtime<S>) {
 
 fn snapshot_ids<S: 'static>(rt: &Runtime<S>, needle: &str) -> HashMap<String, u64> {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .filter(|n| n.path.as_str().contains(needle))
         .map(|n| (n.path.as_str().to_owned(), n.id.0))
         .collect()

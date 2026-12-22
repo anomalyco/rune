@@ -811,7 +811,7 @@ pub mod runtime {
                     use self::scroll::try_sync_scroll_only;
                     #[allow(unused_imports)]
                     use self::skip::{
-                        SkipCtx, SkipVerdict, can_scan_unclaimed_gaps, find_preorder_end,
+                        SkipCtx, SkipVerdict, find_preorder_end,
                         match_old_index, try_skip_sibling_run, try_skip_subtree,
                     };
                     #[allow(unused_imports)]
@@ -821,8 +821,6 @@ pub mod runtime {
                     };
                     #[allow(unused_imports)]
                     use super::super::sync::is_spatial_prop;
-                    #[allow(unused_imports)]
-                    use crate::runtime::memo_reuse::A11yReusedSpan;
                     #[allow(unused_imports)]
                     use crate::runtime::{AnimSource, RuntimeCore};
                     #[allow(unused_imports)]

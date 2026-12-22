@@ -331,11 +331,13 @@ impl RuntimeCore {
         &mut self,
         app: &mut dyn AppDriver,
         old_path: Option<&str>,
-        old_nodes: Option<&[Node]>,
+        old_nodes: Option<(&types::OldTreeScratch, &types::CommitUndo)>,
     ) -> Option<(bool, bool, Tx)> {
         let new_path = self.kbd.focus.owned();
         let new_ref = new_path.as_deref();
         let calls: Vec<(crate::el::WindowFocusFn, bool, bool)> = {
+            let old_view = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+            let old_nodes = old_view.as_ref();
             let find = |path: &str,
                         within: bool,
                         allow_old: bool|
@@ -357,10 +359,9 @@ impl RuntimeCore {
                         allow_old
                             .then(|| {
                                 let old = old_nodes?;
-                                old.iter()
-                                    .enumerate()
-                                    .find(|(_, n)| !n.is_moved_stub() && n.path == path)
-                                    .and_then(|(i, n)| handler(n).map(|f| (f, super::super::action::nodes_local_only(old, i))))
+                                let i = old.old_slot_in_undo_by_path(path)?;
+                                let n = old.old_node(i)?;
+                                handler(n).map(|f| (f, super::super::action::nodes_local_only_old(old, i)))
                             })
                             .flatten()
                     })

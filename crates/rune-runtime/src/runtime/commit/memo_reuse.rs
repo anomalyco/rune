@@ -1,27 +1,23 @@
-//! Reusing a [`memo`](crate::memo)'s flattened `Node` slice and Taffy `NodeId` subtree across
-//! commits when neither the memo's inputs, its root modifiers nor its inherited flatten state
-//! changed, rebasing node paths and ids only when its parent path moved.
+//! Reusing a [`memo`](crate::memo)'s flattened `Node` subtree and Taffy `SlotId` subtree in place
+//! across commits when neither the memo's inputs, its root modifiers, its path, nor its inherited
+//! flatten state changed.
 use super::*;
 
+#[doc(hidden)] pub mod a11y_delta;
 #[doc(hidden)] pub mod cache;
 #[doc(hidden)] pub mod cache_commit;
-#[doc(hidden)] pub mod clean_spans;
 #[doc(hidden)] pub mod parked;
 #[doc(hidden)] pub mod same;
 #[doc(hidden)] pub mod siblings;
-#[doc(hidden)] pub mod spans;
+#[doc(hidden)] pub use a11y_delta::{A11yDeltaEntry, A11yDeltaTracker};
 #[doc(hidden)] pub use cache::{CleanScrollport, MemoReuseCache};
-#[doc(hidden)] pub use clean_spans::CleanApplySpan;
-#[doc(hidden)] pub use clean_spans::{any_outside_old_spans, for_each_outside_old_spans, is_in_clean_spans};
 #[cfg_attr(not(any(feature = "virtual-list", any(test, feature = "test-helpers"))), allow(unused_imports))]
 #[doc(hidden)] pub use parked::{ParkedFlatSubtree, ParkedKey, ParkedSubtrees, ParkedVirtualMeta};
 #[doc(hidden)] pub use parked::stage_unmounted_for_park;
 #[doc(hidden)] pub use same::same_root_el;
 #[doc(hidden)] pub use same::same_visual;
-#[doc(hidden)] pub use siblings::{FlatTarget, SiblingSpanKey};
+#[doc(hidden)] pub use siblings::{FlatTarget, FlattenedSiblingSpan, SiblingSpanKey};
 #[doc(hidden)] pub use siblings::{SiblingReuse, attach_retained_sibling_plan, take_retained_sibling_candidate, try_reuse_sibling_range};
-#[doc(hidden)] pub use spans::A11yReusedSpan;
-#[doc(hidden)] pub use spans::A11yReusedTracker;
 
 /// Expected root style fields produced by `apply_scroll_x_child` (or untouched authored style when
 /// `parent_sx.is_none()`), checked on live memo reuse and parked splices so direct children of
@@ -83,14 +79,13 @@ impl ScrollXRootExpect {
 }
 
 #[doc(hidden)] pub struct FlattenedMemo {
-    #[doc(hidden)] pub start: usize,
-    #[doc(hidden)] pub len: usize,
+    #[doc(hidden)] pub root_slot: types::NodeSlot,
+    #[doc(hidden)] pub node_count: usize,
     #[doc(hidden)] pub root_id: NodeId,
-    #[doc(hidden)] pub last_id: NodeId,
     #[doc(hidden)] pub inherited: InheritedFlatten,
     #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
-    /// Cached slice capability flags (`HAS_INPUT | HAS_OVERFLOW | HAS_PIXEL_ASPECT | HAS_SECURE`)
-    /// computed once when committed so `reuse_flattened_slice` avoids 4 separate pre-scans.
+    /// Cached subtree capability flags (`HAS_INPUT | HAS_OVERFLOW | HAS_PIXEL_ASPECT | HAS_SECURE | HAS_VIRTUAL`)
+    /// computed once when committed so `reuse_flattened_subtree` avoids separate pre-scans.
     #[doc(hidden)] pub flags: u8,
 }
 
@@ -99,23 +94,43 @@ impl FlattenedMemo {
     #[doc(hidden)] pub const HAS_OVERFLOW: u8 = 1 << 1;
     #[doc(hidden)] pub const HAS_PIXEL_ASPECT: u8 = 1 << 2;
     #[doc(hidden)] pub const HAS_SECURE: u8 = 1 << 3;
+    #[doc(hidden)] pub const HAS_VIRTUAL: u8 = 1 << 4;
 
     #[inline]
-    #[doc(hidden)] pub fn slice_flags(slice: &[Node]) -> u8 {
+    #[doc(hidden)] pub fn node_flags(n: &Node) -> u8 {
         let mut flags = 0u8;
-        for n in slice {
-            if n.input.is_some() {
-                flags |= Self::HAS_INPUT;
-            }
-            if n.has_table_overflow() {
-                flags |= Self::HAS_OVERFLOW;
-            }
-            if n.cold.get().and_then(|c| c.pixel_aspect).is_some() {
-                flags |= Self::HAS_PIXEL_ASPECT;
-            }
-            if n.is_secure() {
-                flags |= Self::HAS_SECURE;
-            }
+        if n.input.is_some() {
+            flags |= Self::HAS_INPUT;
+        }
+        if n.has_table_overflow() {
+            flags |= Self::HAS_OVERFLOW;
+        }
+        if n.cold.get().and_then(|c| c.pixel_aspect).is_some() {
+            flags |= Self::HAS_PIXEL_ASPECT;
+        }
+        if n.is_secure() {
+            flags |= Self::HAS_SECURE;
+        }
+        if n.virtual_list() {
+            flags |= Self::HAS_VIRTUAL;
+        }
+        flags
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn subtree_flags(tree: &types::TreeState, root: types::NodeSlot) -> u8 {
+        let mut flags = 0u8;
+        for s in tree.walk_present_from(root) {
+            flags |= Self::node_flags(tree.node(s));
+        }
+        flags
+    }
+
+    #[inline]
+    #[doc(hidden)] pub fn roots_flags(tree: &types::TreeState, roots: &[types::NodeSlot]) -> u8 {
+        let mut flags = 0u8;
+        for &root in roots {
+            flags |= Self::subtree_flags(tree, root);
         }
         flags
     }
@@ -139,48 +154,30 @@ impl FlattenedMemo {
     #[doc(hidden)] pub const fn has_secure(&self) -> bool {
         (self.flags & Self::HAS_SECURE) != 0
     }
+
+    #[inline(always)]
+    #[doc(hidden)] pub const fn has_virtual(&self) -> bool {
+        (self.flags & Self::HAS_VIRTUAL) != 0
+    }
 }
 
 #[doc(hidden)] pub struct PendingFlat {
     #[doc(hidden)] pub target: FlatTarget,
-    #[doc(hidden)] pub start: usize,
-    #[doc(hidden)] pub len: usize,
+    #[doc(hidden)] pub root_slot: types::NodeSlot,
+    #[doc(hidden)] pub sibling_roots: rune_core::SmallVec<types::NodeSlot, 4>,
+    #[doc(hidden)] pub node_count: usize,
     #[doc(hidden)] pub inherited: InheritedFlatten,
     #[doc(hidden)] pub hover_within: Option<(Anim, Anim)>,
 }
 
-#[derive(Clone, Copy)]
-#[doc(hidden)] pub struct ReusedSpan {
-    #[doc(hidden)] pub new_start: usize,
-    #[doc(hidden)] pub old_start: usize,
-    #[doc(hidden)] pub len: usize,
-    #[doc(hidden)] pub same_path: bool,
-    /// `true` only when every slot in `old_start..old_start + len` holds a `Node::moved_stub`,
-    /// allowing `clear_old_nodes` to skip `drop_in_place` across the entire span.
-    /// A `same_path` committing span with `input` nodes sets `moved: false` because input slots
-    /// stay cloned in `old_nodes` while non-input siblings move as stubs; `restore_moved_nodes`
-    /// checks `is_moved_stub()` per slot on all `same_path` spans.
-    #[doc(hidden)] pub moved: bool,
-}
-
 #[doc(hidden)] pub struct MemoFlattenCtx<'a> {
-    #[doc(hidden)] pub old_nodes: &'a mut [Node],
-    #[doc(hidden)] pub old_present_len: usize,
-    #[doc(hidden)] pub old_node_index: &'a NodeIndex,
-    #[doc(hidden)] pub old_cursor: usize,
     #[doc(hidden)] pub committing: bool,
     #[doc(hidden)] pub committed: &'a HashMap<u64, FlattenedMemo>,
     #[doc(hidden)] pub committed_lists: &'a HashMap<u64, FlattenedMemo>,
-    #[doc(hidden)] pub committed_siblings: Option<&'a HashMap<SiblingSpanKey, FlattenedMemo>>,
+    #[doc(hidden)] pub committed_siblings: Option<&'a HashMap<SiblingSpanKey, FlattenedSiblingSpan>>,
     #[doc(hidden)] pub parked: Option<(&'a ParkedSubtrees, u64)>,
     #[doc(hidden)] pub retained: Option<&'a crate::memo::retained::RetainedRegistry>,
     #[doc(hidden)] pub pending: Vec<PendingFlat>,
-    #[doc(hidden)] pub reused: Vec<ReusedSpan>,
-    #[doc(hidden)] pub path_ids: &'a mut HashMap<types::NodePath, NodeId>,
-    #[doc(hidden)] pub next_id: &'a mut u64,
-    #[doc(hidden)] pub tables: &'a mut types::NodeTables,
-    #[doc(hidden)] pub prev_overrides: Option<&'a HashMap<NodeId, MRect>>,
-    #[doc(hidden)] pub hidden_boxes: &'a [(NodeId, rune_layout::BoxLayout)],
     /// What text, icons and text fields without their own colour draw in (`Cx::foreground`).
     #[doc(hidden)] pub foreground: Option<Color>,
     /// Runtime live clock and frame time for sampling `&Tween<f32>` live size bindings during flatten.
@@ -192,6 +189,8 @@ impl FlattenedMemo {
     #[doc(hidden)] pub missed_virtual_memo: bool,
     #[doc(hidden)] pub frozen_texts: Option<&'a crate::runtime::selectable::freeze::FrozenMap>,
     #[doc(hidden)] pub frozen_applied: usize,
+    #[doc(hidden)] pub reused_count: usize,
+    #[doc(hidden)] pub scope_parent: Option<types::NodeSlot>,
 }
 
 #[doc(hidden)] pub fn inherited_for(
@@ -250,84 +249,135 @@ impl FlattenedMemo {
     }
 }
 
+#[inline]
+#[doc(hidden)] pub fn node_reusable(n: &Node) -> bool {
+    !n.is_secure()
+        && !n.virtual_items()
+        && n.handlers.get().is_none_or(|h| h.modal.is_none())
+        && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
+            r.aspect_fit.is_none()
+                && r.above.is_none()
+                && r.portal.is_none()
+                && (r.growth.is_none() || n.virtual_list())
+        })
+}
+
 /// Whether freshly flattened virtual-row nodes can be reused across commits without breaking
 /// secure-text, modal, anchor, aspect-fit, or non-virtual growth invariants.
 #[doc(hidden)] pub fn nodes_reusable(slice: &[Node]) -> bool {
-    slice.iter().all(|n| {
-        !n.is_secure()
-            && !n.virtual_items()
-            && n.handlers.get().is_none_or(|h| h.modal.is_none())
-            && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
-                r.aspect_fit.is_none()
-                    && r.above.is_none()
-                    && r.portal.is_none()
-                    && (r.growth.is_none() || n.virtual_list())
-            })
-    })
+    slice.iter().all(node_reusable)
+}
+
+/// Whether every present node in `root`'s subtree satisfies [`node_reusable`].
+#[doc(hidden)] pub fn subtree_reusable(tree: &types::TreeState, root: types::NodeSlot) -> bool {
+    tree.is_present(root) && tree.walk_present_from(root).all(|s| node_reusable(tree.node(s)))
+}
+
+/// Whether every present node under each root in `roots` satisfies [`node_reusable`].
+#[doc(hidden)] pub fn roots_reusable(tree: &types::TreeState, roots: &[types::NodeSlot]) -> bool {
+    !roots.is_empty() && roots.iter().all(|&r| subtree_reusable(tree, r))
+}
+
+#[inline]
+fn reset_reused_input_node(n: &mut Node, want_vm: bool) {
+    let keep_live = n.text().is_some_and(|t| t.cold.live.is_some());
+    let keep_paragraphs = matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
+    if !keep_live {
+        if !keep_paragraphs {
+            n.set_text_layout(None);
+        }
+        n.set_elided(None);
+        n.clear_tabular_layout();
+    }
+    n.epoch = crate::runtime::paint::state::next_epoch();
+    n.clear_commit_marks();
+    n.set_scale_track(false);
+    n.set_group_fade(false);
+    n.set_virtual_mount(want_vm);
+    n.geom_flags = types::NodeGeomFlags::ZERO;
+    n.clear_run_layout();
 }
 
 #[allow(clippy::too_many_arguments)]
-fn reuse_flattened_slice(
+fn reuse_flattened_subtree(
     flat: &FlattenedMemo,
-    allow_rebase: bool,
     el: &El,
-    parent: Option<usize>,
+    parent: Option<types::NodeSlot>,
     parent_path: &str,
     index: usize,
     inherited: InheritedFlatten,
     hover_within: Option<(Anim, Anim)>,
     sx_expect: Option<ScrollXRootExpect>,
     taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
+    tree: &mut types::TreeState,
+    delta: &mut types::CommitDelta,
+    undo: &mut types::CommitUndo,
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> Option<SlotId> {
-    let end = flat.start.checked_add(flat.len)?;
-    if flat.len == 0 || end > ctx.old_present_len || end > ctx.old_nodes.len() {
+    if !ctx.committing || flat.node_count == 0 {
         return None;
     }
-    let old_slice = &ctx.old_nodes[flat.start..end];
-    if old_slice[0].is_moved_stub() || old_slice[0].path.is_empty() || old_slice[0].id != flat.root_id || old_slice[flat.len - 1].id != flat.last_id {
+    let root = flat.root_slot;
+    if ctx.scope_parent == Some(root) || !tree.is_present(root) {
+        return None;
+    }
+    let root_slot = SlotId(root as u32);
+    let root_node = tree.node(root);
+    if root_node.path.is_empty()
+        || root_node.id != flat.root_id
+        || root_node.taffy != root_slot
+        || !taffy.can_reuse(flat.root_id.0, root_slot)
+        || taffy.is_used_this_commit(flat.root_id.0)
+    {
         return None;
     }
     // By value: a view that sets `hover_motion_within` above the memo builds a new pair each time.
     if flat.inherited != inherited || flat.hover_within != hover_within {
         return None;
     }
-    if el.key.as_deref() != old_slice[0].key.as_deref() {
+    if el.key.as_deref() != root_node.key.as_deref() {
         return None;
     }
-    let old_root_path = old_slice[0].path.as_str();
-    let same_path = path_matches(old_root_path, parent_path, el.key.as_deref(), index);
+    // Parent-path moves fall back to flattening cleanly instead of re-keying live slots in place.
+    if !path_matches(root_node.path.as_str(), parent_path, el.key.as_deref(), index) {
+        return None;
+    }
     let has_input = flat.has_input();
-    if !same_path && (!allow_rebase || has_input) {
-        return None;
-    }
     if has_input && flat.has_secure() {
         return None;
     }
+    if let Some(exp) = sx_expect
+        && !exp.matches(taffy.style(root_slot))
+    {
+        return None;
+    }
+
     let check_pixel_aspect = flat.has_pixel_aspect();
-    let mut has_overflow = flat.has_overflow();
+    let root_vm = el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT);
+    let mut visited = 0usize;
+    let mut to_mutate: rune_core::SmallVec<(types::NodeSlot, bool), 4> = rune_core::SmallVec::new();
     #[cfg(debug_assertions)]
     let (mut dbg_input, mut dbg_pixel_aspect) = (false, false);
-    for old in old_slice {
-        if old.is_moved_stub() || old.path.is_empty() || !taffy.can_reuse(old.id.0, old.taffy) {
+
+    for s in tree.walk_present_from(root) {
+        visited += 1;
+        if visited > flat.node_count || !tree.is_present(s) {
             return None;
         }
-        // Rebasing clones the old nodes. Mount fresh links rather than sharing their poses
-        // with the old path (which may still be painting an exit).
-        if !same_path && old.vis.shape_builder.as_ref().is_some_and(|b| b.link().is_some()) {
+        let old = tree.node(s);
+        let sid = SlotId(s as u32);
+        if old.path.is_empty()
+            || old.taffy != sid
+            || taffy.is_slot_exiting(sid)
+            || !taffy.can_reuse(old.id.0, sid)
+        {
             return None;
         }
         // `sync_focus` (`input/focus/set.rs`) can promote an already-mounted input to secure in
-        // place without updating `FlattenedMemo::flags`; re-check inline whenever the slice holds
-        // any input so dynamically promoted secure inputs never pass reuse.
+        // place without updating `FlattenedMemo::flags`; re-check inline whenever the subtree
+        // holds any input so dynamically promoted secure inputs never pass reuse.
         if has_input && old.is_secure() {
             return None;
-        }
-        // `live_size` or `relayout` can push an inset into table overflow after `commit_flattened`;
-        // checking the inline `u8` indices here keeps `has_overflow` exact without an extra scan.
-        if !has_overflow && old.has_table_overflow() {
-            has_overflow = true;
         }
         // A picture that takes a side from its image's ratio keeps its layout only while the image
         // keeps that ratio: one still loading when it was flattened gets its size later.
@@ -340,165 +390,69 @@ fn reuse_flattened_slice(
         {
             return None;
         }
+        let want_vm = s == root && root_vm;
+        let is_input = has_input && old.input.is_some();
+        let state_changed = is_input || old.virtual_mount() != want_vm;
+        if state_changed || old.rebuilt() || old.repainted() {
+            to_mutate.push((s, state_changed));
+        }
         #[cfg(debug_assertions)]
         {
             dbg_input |= old.input.is_some();
             dbg_pixel_aspect |= old.cold.get().and_then(|c| c.pixel_aspect).is_some();
         }
     }
+    if visited != flat.node_count {
+        return None;
+    }
     #[cfg(debug_assertions)]
     {
         debug_assert_eq!(has_input, dbg_input, "FlattenedMemo::HAS_INPUT out of sync");
         debug_assert_eq!(check_pixel_aspect, dbg_pixel_aspect, "FlattenedMemo::HAS_PIXEL_ASPECT out of sync");
     }
-    if let Some(exp) = sx_expect
-        && !exp.matches(taffy.style(old_slice[0].taffy))
-    {
-        return None;
-    }
-    let new_start = nodes.len();
-    let can_move = same_path && ctx.committing;
-    // Clone only `old.input.is_some()` (or rare table-overflow) slots in a `same_path`
-    // committing slice so `sync_requested_focus`, `apply`, and `restore_moved_nodes` keep
-    // complete prior state while moving all other siblings via zero-alloc `Node::take_moved`.
-    let mut moved = can_move && !has_input && !has_overflow;
-    let root_taffy = old_slice[0].taffy;
 
-    if can_move {
-        taffy.reuse_slots_iter(
-            ctx.old_nodes[flat.start..end].iter().map(|n| n.taffy),
-            new_start as u32,
-        );
-        for k in 0..flat.len {
-            let slot = &mut ctx.old_nodes[flat.start + k];
-            let n = if has_input && slot.input.is_some() {
-                clone_reused_node(slot, k, new_start, flat.start, parent, el, slot.id, None)
+    for s in tree.walk_present_from(root) {
+        taffy.reuse_slot(SlotId(s as u32), s as u32);
+    }
+    for (s, push_delta) in to_mutate.iter().copied() {
+        let is_input = has_input && tree.node(s).input.is_some();
+        let want_vm = s == root && root_vm;
+        if is_input {
+            let taken_para = if !tree.node(s).is_secure()
+                && matches!(tree.node(s).text_layout(), Some(crate::text::TextLayout::Paragraphs(_)))
+            {
+                tree.node_mut(s).take_text_layout()
             } else {
-                let mut n = if has_overflow && slot.has_table_overflow() {
-                    moved = false;
-                    Node::clone_moved(slot)
-                } else {
-                    Node::take_moved(slot)
-                };
-                n.set_scale_track(false);
-                n.set_group_fade(false);
-                n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
-                n.set_parent(if k == 0 { parent } else { n.parent().map(|p| new_start + (p - flat.start)) });
-                // Keep prior `target`/`local`/`inset` intact (stubs retain copies for
-                // `restore_moved_nodes`) so unchanged reused spans skip zeroing and copying them
-                // back in `place_with_reused_inner`; any newly placed slot overwrites all three.
-                n
+                None
             };
-            nodes.push(n);
-        }
-    } else if same_path {
-        taffy.reuse_slots_iter(old_slice.iter().map(|n| n.taffy), new_start as u32);
-        for (k, old) in old_slice.iter().enumerate() {
-            nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, old.id, None));
-        }
-    } else {
-        let new_root_path = node_path(parent_path, el.key.as_deref(), index);
-        let mut rebased = Vec::with_capacity(flat.len);
-        for (k, old) in old_slice.iter().enumerate() {
-            let path = if k == 0 {
-                new_root_path.clone()
-            } else {
-                let tail = &old.path[old_root_path.len()..];
-                let mut s = String::with_capacity(new_root_path.len() + tail.len());
-                s.push_str(&new_root_path);
-                s.push_str(tail);
-                s
-            };
-            if ctx.path_ids.get(path.as_str()).is_some_and(|id| taffy.is_used_this_commit(id.0)) {
-                return None;
+            tree.record_node_mutation(s, undo, push_delta.then_some(&mut *delta));
+            let n = tree.node_mut(s);
+            if let Some(pl) = taken_para {
+                n.set_text_layout(Some(pl));
             }
-            rebased.push(path);
-        }
-        let mut new_paths = Vec::with_capacity(flat.len);
-        let mut new_ids = Vec::with_capacity(flat.len);
-        for path in rebased {
-            let (shared, id) = match ctx.path_ids.get_key_value(path.as_str()) {
-                Some((existing, &id)) => (existing.clone(), id),
-                None => {
-                    let shared = types::NodePath::from(path);
-                    let id = NodeId(*ctx.next_id);
-                    *ctx.next_id += 1;
-                    ctx.path_ids.insert(shared.clone(), id);
-                    (shared, id)
-                }
-            };
-            new_paths.push(shared);
-            new_ids.push(id);
-        }
-        taffy.rekey_and_reuse_batch(
-            old_slice
-                .iter()
-                .zip(new_ids.iter())
-                .enumerate()
-                .map(|(k, (old, new_id))| (old.id.0, new_id.0, old.taffy, (new_start + k) as u32)),
-        );
-        for (k, ((old, path), id)) in old_slice.iter().zip(new_paths).zip(new_ids).enumerate() {
-            nodes.push(clone_reused_node(old, k, new_start, flat.start, parent, el, id, Some(path)));
+            reset_reused_input_node(n, want_vm);
+        } else {
+            tree.record_commit_flags(s, undo, push_delta.then_some(&mut *delta));
+            let n = tree.node_mut(s);
+            if push_delta {
+                n.set_virtual_mount(want_vm);
+            }
+            n.clear_commit_marks();
         }
     }
-
-    if same_path {
-        ctx.old_cursor = end;
+    if parent.is_none() && tree.node(root).parent().is_some() {
+        tree.detach_slot(root, undo, delta);
+        tree.record_node_mutation(root, undo, Some(delta));
+        tree.node_mut(root).set_parent(None);
     }
-    // `flat` already lives in `committed` / `committed_lists`; `commit_flattened` rebases it
-    // (and any nested memos inside it) in place from this `ReusedSpan` without re-inserting it.
-    ctx.reused.push(ReusedSpan {
-        new_start,
-        old_start: flat.start,
-        len: flat.len,
-        same_path,
-        moved,
-    });
-    Some(root_taffy)
-}
-
-#[allow(clippy::too_many_arguments)]
-#[doc(hidden)] pub fn clone_reused_node(
-    old: &Node,
-    k: usize,
-    new_start: usize,
-    flat_start: usize,
-    parent: Option<usize>,
-    el: &El,
-    id: NodeId,
-    path: Option<types::NodePath>,
-) -> Node {
-    let keep_live = old.text().is_some_and(|t| t.cold.live.is_some());
-    let keep_paragraphs = path.is_none() && matches!(old.text_layout(), Some(crate::text::TextLayout::Paragraphs(_)));
-    let mut n = old.clone();
-    n.id = id;
-    if let Some(path) = path {
-        n.path = path;
-    }
-    if !keep_live {
-        if !keep_paragraphs {
-            n.set_text_layout(None);
-        }
-        n.set_elided(None);
-        n.clear_tabular_layout();
-    }
-    if old.input.is_some() {
-        n.epoch = crate::runtime::paint::state::next_epoch();
-    }
-    n.clear_commit_marks();
-    n.set_scale_track(false);
-    n.set_group_fade(false);
-    n.set_virtual_mount(if k == 0 { el.flags.has(crate::el::ElFlags::VIRTUAL_MOUNT) } else { false });
-    n.set_parent(if k == 0 { parent } else { old.parent().map(|p| new_start + (p - flat_start)) });
-    n.geom_flags = types::NodeGeomFlags::ZERO;
-    n.clear_run_layout();
-    n
+    ctx.reused_count += flat.node_count;
+    Some(root_slot)
 }
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn try_reuse_memo(
     el: &El,
-    parent: Option<usize>,
+    parent: Option<types::NodeSlot>,
     parent_path: &str,
     index: usize,
     motion: Spring,
@@ -506,25 +460,65 @@ fn reuse_flattened_slice(
     scale: f32,
     sx_expect: Option<ScrollXRootExpect>,
     taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
+    tree: &mut types::TreeState,
+    delta: &mut types::CommitDelta,
+    undo: &mut types::CommitUndo,
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> Option<(SlotId, bool)> {
     let built = el.memo_built()?;
     if !built.reusable || !same_root_el(el, built, false) {
         return None;
     }
-    let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
+    let (inherited, hover_within) = inherited_for(
+        parent,
+        tree.slots_slice(),
+        &tree.tables,
+        motion,
+        in_row,
+        scale,
+        ctx.foreground,
+    );
     if let Some(flat) = ctx.committed.get(&built.id) {
-        return reuse_flattened_slice(flat, !built.has_path_bind, el, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, false));
+        return reuse_flattened_subtree(
+            flat,
+            el,
+            parent,
+            parent_path,
+            index,
+            inherited,
+            hover_within,
+            sx_expect,
+            taffy,
+            tree,
+            delta,
+            undo,
+            ctx,
+        )
+        .map(|slot| (slot, false));
     }
-    parked::try_splice_parked_memo(built, el, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, true))
+    parked::try_splice_parked_memo(
+        built,
+        el,
+        parent,
+        parent_path,
+        index,
+        inherited,
+        hover_within,
+        sx_expect,
+        taffy,
+        tree,
+        delta,
+        undo,
+        ctx,
+    )
+    .map(|slot| (slot, true))
 }
 
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn try_reuse_virtual_list(
     el: &El,
     list_id: u64,
-    parent: Option<usize>,
+    parent: Option<types::NodeSlot>,
     parent_path: &str,
     index: usize,
     motion: Spring,
@@ -532,57 +526,52 @@ fn reuse_flattened_slice(
     scale: f32,
     sx_expect: Option<ScrollXRootExpect>,
     taffy: &mut LayoutEngine,
-    nodes: &mut Vec<Node>,
+    tree: &mut types::TreeState,
+    delta: &mut types::CommitDelta,
+    undo: &mut types::CommitUndo,
     ctx: &mut MemoFlattenCtx<'_>,
 ) -> Option<(SlotId, bool)> {
-    let (inherited, hover_within) = inherited_for(parent, nodes, ctx.tables, motion, in_row, scale, ctx.foreground);
+    let (inherited, hover_within) = inherited_for(
+        parent,
+        tree.slots_slice(),
+        &tree.tables,
+        motion,
+        in_row,
+        scale,
+        ctx.foreground,
+    );
     if let Some(flat) = ctx.committed_lists.get(&list_id) {
-        return reuse_flattened_slice(flat, false, el, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, false));
+        return reuse_flattened_subtree(
+            flat,
+            el,
+            parent,
+            parent_path,
+            index,
+            inherited,
+            hover_within,
+            sx_expect,
+            taffy,
+            tree,
+            delta,
+            undo,
+            ctx,
+        )
+        .map(|slot| (slot, false));
     }
-    parked::try_splice_parked_list(el, list_id, parent, parent_path, index, inherited, hover_within, sx_expect, taffy, nodes, ctx).map(|slot| (slot, true))
-}
-
-/// Puts `moved` slices back into `old_nodes` with their pre-pass geometry and flags before a
-/// virtual-window retry or a layout-read, focus or caret re-measure.
-#[doc(hidden)] pub fn restore_moved_nodes(
-    old_nodes: &mut [Node],
-    nodes: &mut [Node],
-    old_geom: types::NodeGeom<'_>,
-    new_geom: types::NodeGeom<'_>,
-    reused: &[ReusedSpan],
-    departing_glides: &mut crate::runtime::motion::tracks::DepartingGlides,
-) {
-    for span in reused.iter().filter(|s| s.moved || s.same_path) {
-        for k in 0..span.len {
-            let stub = &old_nodes[span.old_start + k];
-            if !stub.is_moved_stub() {
-                continue;
-            }
-            let n = &mut nodes[span.new_start + k];
-            let (nw, nh) = new_geom.size(n);
-            let (sw, sh) = old_geom.size(stub);
-            let same_box = n.geom_flags.is_zero_box()
-                || (nw == 0.0 && nh == 0.0 && new_geom.has_zero_inset(n))
-                || (nw == sw && nh == sh && types::inset_bits_eq(new_geom.inset(n), old_geom.inset(stub)));
-            (n.parent_idx, n.geom_flags) = (stub.parent_idx, stub.geom_flags);
-            n.set_scale_track(stub.scale_track());
-            n.set_group_fade(stub.group_fade());
-            if let Some((layout, _, _)) = departing_glides.remove(&n.id) {
-                n.set_text_layout(Some(crate::text::TextLayout::Single(layout)));
-                n.set_elided(None);
-            } else if n.is_secure() {
-                n.set_text_layout(None);
-                n.set_elided(None);
-            } else if !same_box {
-                if !matches!(n.text_layout(), Some(crate::text::TextLayout::Paragraphs(_))) {
-                    n.set_text_layout(None);
-                }
-                n.set_elided(None);
-            }
-            n.clear_run_layout();
-            if !n.text().is_some_and(|t| t.cold.live.is_some()) { n.clear_tabular_layout(); }
-            std::mem::swap(&mut old_nodes[span.old_start + k], n);
-        }
-    }
-    departing_glides.clear();
+    parked::try_splice_parked_list(
+        el,
+        list_id,
+        parent,
+        parent_path,
+        index,
+        inherited,
+        hover_within,
+        sx_expect,
+        taffy,
+        tree,
+        delta,
+        undo,
+        ctx,
+    )
+    .map(|slot| (slot, true))
 }

@@ -27,7 +27,7 @@ impl RuntimeCore {
     /// The currently focused inline link that carries an `El::on_link_focus` handler, if any.
     fn current_link_focus_target(
         &self,
-        old_nodes: Option<(&[Node], &HashMap<NodeId, MRect>, &[[f32; 2]])>,
+        old_nodes: Option<&types::OldTreeView<'_>>,
     ) -> Option<(usize, usize, String, crate::el::LinkFocusFn, bool)> {
         let path = self.kbd.focus.path()?;
         let k = self.edit.link_focus()?;
@@ -53,18 +53,18 @@ impl RuntimeCore {
     /// First drawn line box `[left, top, width, height]` in window points for focused link `k`
     /// of node `i`, falling back to laid-out target bounds during `sync_requested_focus` before
     /// the newly measured tree has been painted.
-    fn link_focus_rect(&self, i: usize, k: usize, old_nodes: Option<(&[Node], &HashMap<NodeId, MRect>, &[[f32; 2]])>) -> Option<[f32; 4]> {
+    fn link_focus_rect(&self, i: usize, k: usize, old_nodes: Option<&types::OldTreeView<'_>>) -> Option<[f32; 4]> {
         if self.tree.built
             && let Some(r) = self.link_first_rect(i, k)
         {
             return Some(r);
         }
-        if let Some((old, old_ov, old_orig)) = old_nodes
-            && self.paint.drawn.len() == old.len()
-            && let Some(old_i) = self.tree.slot_of_id(self.tree.node(i).id)
-            && old.get(old_i).is_some_and(|o| {
-                let og = types::NodeGeom::prev(&self.commit.layout, old_ov, &self.tree.exiting_boxes, &self.tree.hidden_boxes, old_orig);
-                o.id == self.tree.node(i).id && og.target(old, old_i) == self.node_target(i)
+        if let Some(old) = old_nodes
+            && self.paint.drawn.len() == old.saved_slot_len()
+            && let Some(old_i) = old.old_slot_by_id(self.tree.node(i).id, Some(i))
+            && old.old_node(old_i).is_some_and(|o| {
+                let og = self.tree.prev_geom(&self.commit.layout);
+                o.id == self.tree.node(i).id && og.target_old(old, old_i) == self.node_target(i)
             })
             && let Some(d) = self.paint.drawn.get(old_i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)
         {
@@ -101,14 +101,17 @@ impl RuntimeCore {
     #[doc(hidden)] pub fn notify_link_focus_change(
         &mut self,
         app: &mut dyn AppDriver,
-        old_nodes: Option<(&[Node], &HashMap<NodeId, MRect>, &[[f32; 2]])>,
+        old_nodes: Option<(&types::OldTreeScratch, &types::CommitUndo)>,
     ) -> Option<(bool, bool, Tx)> {
         if self.edit.link_focus_reported().is_none()
             && (self.kbd.focus.path().is_none() || self.edit.link_focus().is_none())
         {
             return None;
         }
-        let next = self.current_link_focus_target(old_nodes);
+        let next = {
+            let ov = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+            self.current_link_focus_target(ov.as_ref())
+        };
         let same = match (self.edit.link_focus_reported(), &next) {
             (Some(cur), Some((i, k, id, _, _))) => {
                 cur.path == self.tree.node(*i).path
@@ -149,7 +152,10 @@ impl RuntimeCore {
         if let Some((i, k, id, handler, local_only)) = next {
             let new_path = self.tree.node(i).path.to_string();
             let new_node_id = self.tree.node(i).id;
-            let rect = self.link_focus_rect(i, k, old_nodes);
+            let rect = {
+                let ov = old_nodes.map(|(s, u)| self.tree.old_tree_view(s, u));
+                self.link_focus_rect(i, k, ov.as_ref())
+            };
             *self.edit.link_focus_reported_mut() = Some(Box::new(ReportedLinkFocus {
                 path: new_path,
                 node_id: new_node_id,

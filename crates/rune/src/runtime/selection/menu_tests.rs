@@ -144,9 +144,7 @@ fn selection_menu_never_fires_on_secure_or_redacted_nodes() {
     let secret_idx = rt
         .core()
         .tree
-        .nodes
-        .iter()
-        .position(|n| n.key.as_deref() == Some("secret"))
+        .find_slot(|n| n.key.as_deref() == Some("secret"))
         .expect("secret node");
     assert!(rt.core().is_selection_menu_blocked(secret_idx));
     assert!(rt.core().selection_menu_provider(secret_idx).is_none());

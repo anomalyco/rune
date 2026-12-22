@@ -468,7 +468,7 @@ impl PaintKeepLayoutShiftCoreExt for RuntimeCore {
         &mut self, i: usize, pinh: &Inh, pinh_clips: ([f32; 4], [f32; 4]),
         pcold_buf: Option<&InhCold>, inh: u64, inh_base: u64, glyph_count: &mut usize,
     ) -> Option<Option<usize>> {
-        let (o, end) = { let k = self.paint.keep.or_init(); let len = k.subtree_len[i] as usize; if !k.subtrees_dense_preorder(len) { return None; } (k.old[i] as usize, i + len) };
+        let (o, end) = { let k = self.paint.keep.or_init(); let (o, len) = (k.old[i] as usize, k.subtree_len[i] as usize); if !k.subtrees_dense_preorder(i, o, len) { return None; } (o, i + len) };
         let plan = plan_layout_shift(self, i, o, end, pinh, pinh_clips, pcold_buf.unwrap_or_else(|| self.paint.inh_cold_of(pinh)), inh, inh_base)?;
         let r_imgs = { let k = self.paint.keep.or_init(); k.prev[o].images(&k.prev_rec_extras) };
         let (needs_images, imgs) = (r_imgs[1] > r_imgs[0] && plan.sp.mode == shift::ShiftMode::Visible, r_imgs[0] as usize..r_imgs[1] as usize);

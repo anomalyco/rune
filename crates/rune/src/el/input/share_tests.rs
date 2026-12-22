@@ -25,8 +25,7 @@ fn on_fresh_thread(f: impl FnOnce() + Send + 'static) {
 
 fn mounted_input<'a, S>(rt: &'a Runtime<S>, key: &str) -> &'a InputSpec {
     rt.tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .expect("input node mounted")
         .input

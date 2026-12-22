@@ -4,31 +4,35 @@
 //! layout springs too; a commit that changes nothing above the row moves nothing.
 use super::*;
 
-/// Exclusive end slot of `root`'s contiguous present subtree.
+/// Returns `true` when every present node in `s`'s subtree matches its corresponding pre-splice
+/// entry in `built_ids` (identity slot when `old_s == s`, else rigidly shifted by `old_s - s`).
 #[inline]
-pub(crate) fn present_subtree_end(tree: &types::TreeState, root: usize) -> usize {
-    let limit = tree.present_count();
-    if !tree.is_present(root) {
-        return root.saturating_add(1);
+pub(crate) fn subtree_matches_built_ids(
+    tree: &types::TreeState,
+    built_ids: &[NodeId],
+    s: usize,
+    old_s: usize,
+) -> bool {
+    if !tree.is_present(s) {
+        return false;
     }
-    if tree.topo_is_synced() && tree.fresh_input_indices().is_some_and(|idx| idx.preorder) {
-        let mut cur = root;
-        while let Some(p) = tree.parent_of(cur) {
-            if let Some(sib) = tree.next_sibling(cur)
-                && sib > root
-                && tree.is_present(sib)
-            {
-                return sib;
-            }
-            cur = p;
-        }
-        return limit;
+    let check = |j: usize| {
+        let old_j = if old_s == s {
+            j
+        } else {
+            let Some(shifted) = j.checked_sub(s).and_then(|d| old_s.checked_add(d)) else {
+                return false;
+            };
+            shifted
+        };
+        built_ids.get(old_j) == Some(&tree.node(j).id)
+    };
+    if tree.topo_is_synced() {
+        tree.walk_present_from(s).all(check)
+    } else {
+        (0..tree.slot_cap())
+            .all(|j| !tree.is_present(j) || !tree.contains_descendant(s, j) || check(j))
     }
-    let mut end = root + 1;
-    while end < limit && tree.contains_descendant(root, end) {
-        end += 1;
-    }
-    end
 }
 
 impl requests::ScrollTables {
@@ -215,9 +219,9 @@ impl RuntimeCore {
         }
     }
 
-    /// Recaptures skipped exterior viewports after a retained splice replaced `tree.nodes` and
-    /// cleared `tree.built`, while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold
-    /// the pre-splice frame. Untouched exterior subtrees move as contiguous slices with intact ids.
+    /// Recaptures skipped exterior viewports after a retained splice mutated `tree` and cleared
+    /// `tree.built`, while `tree.built_ids`, `paint.drawn`, and `scroll.stuck` still hold the
+    /// pre-splice frame. Untouched exterior subtrees keep intact slots and ids.
     #[cold]
     #[inline(never)]
     fn restore_scoped_anchor_keeps_from_built(&mut self) {
@@ -229,6 +233,10 @@ impl RuntimeCore {
             && self.tree.built_ids.len() == drawn_len
             && !self.scroll.scrolls.is_empty()
         {
+            if !self.tree.topo_is_synced() {
+                self.tree.sync_topo();
+            }
+            let slot_cap = self.tree.slot_cap();
             let mut candidates = AnchorCandidates::new();
             for &old_s in &skips {
                 let Some(&id) = self.tree.built_ids.get(old_s) else { continue };
@@ -243,18 +251,11 @@ impl RuntimeCore {
                 {
                     continue;
                 }
-                let sub_end = present_subtree_end(&self.tree, s);
-                let Some(old_end) = sub_end.checked_sub(s).and_then(|d| old_s.checked_add(d)).filter(|&e| e <= drawn_len) else {
-                    continue;
-                };
-                if !self.tree.built_ids[old_s..old_end]
-                    .iter()
-                    .enumerate()
-                    .all(|(off, &built_id)| self.tree.node(s + off).id == built_id)
-                {
+                if !subtree_matches_built_ids(&self.tree, &self.tree.built_ids, s, old_s) {
                     continue;
                 }
-                self.capture_viewport_anchor_keep(s, old_s, sub_end, &mut candidates);
+                let limit = if old_s == s { drawn_len } else { slot_cap };
+                self.capture_viewport_anchor_keep(s, old_s, limit, &mut candidates);
             }
         }
         skips.clear();

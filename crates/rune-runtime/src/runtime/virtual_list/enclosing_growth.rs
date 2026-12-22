@@ -48,10 +48,8 @@ use ride::GrowthNodes;
     pub prev_scroll: Option<usize>,
     pub prior_list_extent: f64,
     pub trusts_estimates: bool,
-    pub nodes: &'a [Node],
+    pub tree: &'a types::TreeState,
     pub geom: types::NodeGeom<'a>,
-    pub path_ids: &'a HashMap<types::NodePath, NodeId>,
-    pub node_index: &'a NodeIndex,
     pub motion: Option<&'a tracks::MotionState>,
     pub virtuals: &'a HashMap<String, crate::el::virtual_list::VirtualList>,
     pub v: &'a crate::el::virtual_list::VirtualList,
@@ -80,12 +78,8 @@ pub(super) fn under_fold_header(motion: &tracks::MotionState, row_id: NodeId, li
 }
 
 #[inline]
-fn committed_node_in(nodes: &[Node], node_index: &NodeIndex, id: NodeId, path: &str) -> Option<usize> {
-    node_index
-        .get(&id)
-        .copied()
-        .filter(|&i| nodes.get(i).is_some_and(|n| n.id == id))
-        .or_else(|| nodes.iter().position(|n| n.path == path))
+fn committed_node_in(tree: &types::TreeState, path: &str) -> Option<usize> {
+    tree.index_of_path(path).or_else(|| tree.find_slot(|n| n.path == path))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -145,8 +139,8 @@ pub(super) fn own_list_deficit_node(node: &Node, origin: [f32; 2], geom: types::
     if d.abs() <= 1e-6 { 0.0 } else { d }
 }
 
-fn own_list_deficit(nodes: &[Node], geom: types::NodeGeom<'_>, motion: &tracks::MotionState, list_idx: usize) -> f64 {
-    nodes.get(list_idx).map_or(0.0, |n| own_list_deficit_node(n, geom.origin(list_idx), geom, motion))
+fn own_list_deficit(tree: &types::TreeState, geom: types::NodeGeom<'_>, motion: &tracks::MotionState, list_idx: usize) -> f64 {
+    tree.get_node(list_idx).map_or(0.0, |n| own_list_deficit_node(n, geom.origin(list_idx), geom, motion))
 }
 
 pub(super) fn stack_unsettled_header(rid: NodeId, stack: &Stack, motion: &tracks::MotionState) -> bool {
@@ -280,7 +274,7 @@ fn project_with(
                                 let local_y = nodes.target(geom, ride_idx)[1] - rt[1];
                                 let deficit = match nodes {
                                     GrowthNodes::Slice(ns) => ride::ride_nested_deficit(ns, geom, motion, ride_idx, None),
-                                    GrowthNodes::Tree(tr) => ride::ride_nested_deficit_tree(tr, geom, motion, ride_idx),
+                                    GrowthNodes::Tree(tr) => ride::ride_nested_deficit_tree(tr, geom, motion, ride_idx, None),
                                 };
                                 ride::shift_for_row(row_h, layout_h, deficit, local_y, min_top_bits)
                             },
@@ -537,14 +531,16 @@ pub(super) fn at_applied_in_tree(
 
 #[inline]
 fn stack_logical_top(
-    nodes: &[Node], geom: types::NodeGeom<'_>, virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
+    tree: &types::TreeState, geom: types::NodeGeom<'_>, virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     ci: usize, si: usize, stack_path: &str,
 ) -> f64 {
-    let origin_above = virtual_layout_origin_between_in(nodes, virtuals, ci, Some(si));
-    let own_origin = if nodes[ci].virtual_list() {
+    let origin_above = tracks::virtual_layout_origin_between_tree(tree, virtuals, ci, Some(si));
+    let own_origin = if tree.node(ci).virtual_list() {
         virtuals.get(stack_path).map_or(0.0, |v| v.layout_origin)
     } else { 0.0 };
-    (f64::from(geom.target(nodes, ci)[1] - geom.target(nodes, si)[1]) + origin_above + own_origin).max(0.0)
+    let cy = geom.target_of(tree.node(ci), geom.origin(ci))[1];
+    let sy = geom.target_of(tree.node(si), geom.origin(si))[1];
+    (f64::from(cy - sy) + origin_above + own_origin).max(0.0)
 }
 
 /// Pre-layout enclosing-growth projection for `Measurement::window` (and parked-list probes).
@@ -565,10 +561,11 @@ fn stack_logical_top(
     let cut = tx_snaps || input.tx.unprompted;
     let asks_growth = !input.tx.growth_asked().is_empty();
     let list_extent = input.v.extent();
-    let has_known_top = input.list_committed.is_some() || !input.trusts_estimates;
-    let list_own_d = input
-        .list_committed
-        .map_or(0.0, |li| own_list_deficit(input.nodes, input.geom, motion, li));
+    let tree = input.tree;
+    let list_committed = input.list_committed.filter(|&li| tree.is_alive(li));
+    let prev_scroll = input.prev_scroll.filter(|&si| tree.is_alive(si));
+    let has_known_top = list_committed.is_some() || !input.trusts_estimates;
+    let list_own_d = list_committed.map_or(0.0, |li| own_list_deficit(tree, input.geom, motion, li));
 
     let mut unsettled = false;
     let mut non_height_diff_unsettled = false;
@@ -582,12 +579,12 @@ fn stack_logical_top(
             ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
             return;
         };
-        let Some(&cid) = input.path_ids.get(stack_path) else {
+        let Some(&cid) = tree.path_ids.get(stack_path) else {
             ride::record_prelayout_ride(&mut pending_ride, ride_link, dy, outer_dy_above_base, brand_new_base_top.is_some());
             return;
         };
-        let stack_node = committed_node_in(input.nodes, input.node_index, cid, stack_path);
-        if stack_node.is_some_and(|ci| input.nodes[ci].instant_changes()) {
+        let stack_node = committed_node_in(tree, stack_path);
+        if stack_node.is_some_and(|ci| tree.node(ci).instant_changes()) {
             if let Some(p) = pending_ride.filter(|p| is_ride_stop && p.ride_path != row_path) {
                 pending_ride = None;
                 ride::clear_prelayout_ride(p, has_known_top, &mut dy, &mut brand_new_base_top, &mut outer_dy_above_base);
@@ -600,7 +597,7 @@ fn stack_logical_top(
             return;
         };
         let resized = stack.window != input.viewport;
-        let rid = input.path_ids.get(row_path).copied();
+        let rid = tree.path_ids.get(row_path).copied();
         let g = rid.and_then(|id| motion.grows.get(&id));
         let stop_ride = if is_ride_stop && pending_ride.is_some_and(|p| p.ride_path != row_path) {
             pending_ride.take()
@@ -612,18 +609,18 @@ fn stack_logical_top(
             let preserve_unprompted =
                 active_fold || (input.tx.commit == Commit::Unprompted && g.moving());
             let row_instant = if preserve_unprompted { explicit_instant } else { tx_snaps };
-            let row_node = committed_node_in(input.nodes, input.node_index, rid, row_path);
-            let projected_row_h = match (row_node, input.list_committed) {
+            let row_node = committed_node_in(tree, row_path);
+            let target_of = |i: usize| input.geom.target_of(tree.node(i), input.geom.origin(i));
+            let projected_row_h = match (row_node, list_committed) {
                 (Some(ri), Some(li)) => {
-                    let rt = input.geom.target(input.nodes, ri);
-                    let lt = input.geom.target(input.nodes, li);
+                    let (rt, lt) = (target_of(ri), target_of(li));
                     f64::from((lt[1] - rt[1]).max(0.0)) + list_extent + f64::from((rt[3] - lt[3]).max(0.0))
                 }
                 (Some(ri), None) if !input.trusts_estimates => {
-                    let rt = input.geom.target(input.nodes, ri);
-                    let row_scroll_top = input.prev_scroll.map_or(0.0, |si| {
-                        let origin = virtual_layout_origin_between_in(input.nodes, input.virtuals, ri, Some(si));
-                        (f64::from(rt[1] - input.geom.target(input.nodes, si)[1]) + origin).max(0.0)
+                    let rt = target_of(ri);
+                    let row_scroll_top = prev_scroll.map_or(0.0, |si| {
+                        let origin = tracks::virtual_layout_origin_between_tree(tree, input.virtuals, ri, Some(si));
+                        (f64::from(rt[1] - target_of(si)[1]) + origin).max(0.0)
                     });
                     (input.v.top - row_scroll_top).max(0.0) + list_extent
                 }
@@ -631,8 +628,8 @@ fn stack_logical_top(
             };
             let list_grew = list_extent > input.prior_list_extent + 0.5;
             let target_changed = (projected_row_h - f64::from(g.target)).abs() > 0.5
-                || (input.list_committed.is_none() && list_grew);
-            let row_height_diff = if input.list_committed.is_some() || !input.trusts_estimates {
+                || (list_committed.is_none() && list_grew);
+            let row_height_diff = if list_committed.is_some() || !input.trusts_estimates {
                 (f64::from(g.h) - projected_row_h).abs() > 0.5
             } else {
                 f64::from(g.h) + 0.5 < projected_row_h || list_grew
@@ -642,7 +639,7 @@ fn stack_logical_top(
             let r_nested_d = stack.nested_deficits.get(&rid).copied().unwrap_or(0.0);
             let outer_other_unsettled = stack_node.map_or(
                 stack.moving || stack.growing,
-                |ci| stack_unsettled_outside_row(input.nodes, input.geom, ci, rid, stack, motion),
+                |ci| ride::stack_unsettled_outside_row_tree(tree, input.geom, ci, rid, stack, motion),
             ) || (r_nested_d - list_own_d).abs() > 0.5
                 || stack.row_margin_unsettled(&rid, g.h);
             if !(snap_change || snap_resized_fold) {
@@ -657,19 +654,20 @@ fn stack_logical_top(
             let pres_top = stack.presented_row_top(&stack.order, &motion.grows, rid);
             let link_top_dy = pres_top.map_or(0.0, |pt| pt - f64::from(top));
             let row_layout_base = || {
-                let (ci, si) = (stack_node?, input.prev_scroll?);
-                Some(stack_logical_top(input.nodes, input.geom, input.virtuals, ci, si, stack_path) + f64::from(top))
+                let (ci, si) = (stack_node?, prev_scroll?);
+                Some(stack_logical_top(tree, input.geom, input.virtuals, ci, si, stack_path) + f64::from(top))
             };
             if let Some(p) = stop_ride {
                 let shift = if snap_change || snap_resized_fold {
                     0.0
                 } else {
-                    let ride_node = input.path_ids.get(p.ride_path).copied()
-                        .and_then(|id| committed_node_in(input.nodes, input.node_index, id, p.ride_path));
+                    let ride_node = tree.path_ids.contains_key(p.ride_path)
+                        .then(|| committed_node_in(tree, p.ride_path))
+                        .flatten();
                     let row_h = (f64::from(g.h) - r_nested_d).max(0.0) as f32;
-                    let local_y = ride::prelayout_local_y(input.nodes, input.geom, ride_node, row_node);
+                    let local_y = ride::prelayout_local_y(tree, input.geom, ride_node, row_node);
                     let deficit = ride_node.map_or(0.0, |rn| {
-                        ride::ride_nested_deficit(input.nodes, input.geom, motion, rn, Some(input.virtuals))
+                        ride::ride_nested_deficit_tree(tree, input.geom, motion, rn, Some(input.virtuals))
                     });
                     ride::shift_for_row(row_h, projected_row_h as f32, deficit, local_y, p.min_top_bits)
                 };
@@ -712,8 +710,8 @@ fn stack_logical_top(
                 non_height_diff_unsettled = true;
             }
             let stack_end_base = || {
-                let (ci, si) = (committed_node_in(input.nodes, input.node_index, cid, stack_path)?, input.prev_scroll?);
-                let stack_top = stack_logical_top(input.nodes, input.geom, input.virtuals, ci, si, stack_path);
+                let (ci, si) = (stack_node?, prev_scroll?);
+                let stack_top = stack_logical_top(tree, input.geom, input.virtuals, ci, si, stack_path);
                 let stack_end = (tracks::MotionState::stack_presented_h(stack, &stack.order, &motion.grows)
                     - f64::from(stack.pad_bottom))
                 .max(0.0);
@@ -764,7 +762,7 @@ fn stack_logical_top(
 #[doc(hidden)] pub fn locate_prelayout(
     enclosing: EnclosingGrowth<'_>, list_path: &str, list_committed: Option<usize>,
     prev_scroll: Option<usize>, prior_list_extent: f64, trusts_estimates: bool,
-    nodes: &[Node], geom: types::NodeGeom<'_>, path_ids: &HashMap<types::NodePath, NodeId>, node_index: &NodeIndex,
+    tree: &types::TreeState, geom: types::NodeGeom<'_>,
     motion: Option<&tracks::MotionState>, virtuals: &mut HashMap<String, crate::el::virtual_list::VirtualList>,
     raw_scroll: f64, held: bool, tx: &Tx, first: bool, reduced_motion: bool, viewport: (f32, f32),
 ) -> (f64, bool) {
@@ -772,7 +770,7 @@ fn stack_logical_top(
         let v = &virtuals[list_path];
         project_prelayout(PrelayoutInput {
             enclosing, list_path, list_committed, prev_scroll, prior_list_extent, trusts_estimates,
-            nodes, geom, path_ids, node_index, motion, virtuals, v, raw_scroll, held, tx, first,
+            tree, geom, motion, virtuals, v, raw_scroll, held, tx, first,
             reduced_motion, viewport,
         })
     };

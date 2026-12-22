@@ -830,12 +830,13 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
         let clip_i = key_idx(&rt, "off-clip");
         assert!(!spans_cover(&skips, clip_i), "non-zero scroll must block clip-only skip: {skips:?}");
 
-        // Direct call fail-closed checks on bad opacity, non-opacity InhMod, and exiting root in 0..present_len.
+        // Direct call fail-closed checks on bad opacity, non-opacity InhMod, and exiting state.
         use rune_motion::snap::SnapScale;
         use rune_runtime_paint::runtime::paint::build::pose::PresentedOriginStack;
         use rune_runtime_paint::runtime::paint::keep::SCAN_KEEP;
         use rune_runtime_paint::runtime::paint::keep::layout_shift::offscreen::PaintKeepLayoutShiftOffscreenCoreExt as _;
         let list_i = key_idx(&rt, "list");
+        let exit_slot = key_idx(&rt, "off-shadow");
         let core = rt.core_mut();
         let clip_id = core.tree.node(clip_i).id;
         let p0 = core.scene.presented(clip_id).expect("presented");
@@ -843,7 +844,7 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             let k = core.paint.keep.or_insert();
             (k.recording, k.on, k.in_lifted) = (true, true, false);
             k.recs[clip_i].set_keep(true);
-            let n = core.tree.live_len();
+            let n = core.tree.slot_cap();
             if k.scan_flags.len() < n {
                 k.scan_flags.resize(n, SCAN_KEEP);
             }
@@ -880,24 +881,27 @@ fn offscreen_skip_exiting_parent_and_cap_and_scroll_gates_fail_closed() {
             .is_none(),
             "non-opacity InhMod must fail closed",
         );
-        // Simulate an exiting root recorded inside 0..present_len (or stale present_len).
-        core.commit.memo.present_len = core.tree.live_len().saturating_sub(1);
+        // Simulate exiting_count() > 0 while scene.exiting() is empty.
+        core.tree.set_slot_exiting_for_test(exit_slot, true);
+        core.tree.mark_topo_synced();
+        assert!(core.tree.exiting_count() > 0 && core.scene.exiting().is_empty());
         let ok_pinh = inh::Inh::default();
         assert!(
             core.try_skip_offscreen_subtree(
                 clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
             )
             .is_none(),
-            "present_len < n_nodes with empty scene.exiting must fail closed",
+            "exiting_count() > 0 with empty scene.exiting must fail closed",
         );
-        core.commit.memo.present_len = core.tree.live_len();
+        core.tree.set_slot_exiting_for_test(exit_slot, false);
+        core.tree.mark_topo_synced();
         core.scene.remove(clip_id);
         assert!(
             core.try_skip_offscreen_subtree(
                 clip_i, &p0, 0.0, &mut origins, &ok_pinh, clips, None, 0, 0, vp, 1.0, snap, false,
             )
             .is_none(),
-            "exiting root inside 0..present_len must fail closed",
+            "exiting root inside subtree must fail closed",
         );
     });
 }

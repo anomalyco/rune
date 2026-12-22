@@ -12,7 +12,7 @@ mod enter;
 use cold::{pack_cold_owned_with, pack_cold_ref};
 use node_prep::{inherit_hover_within, take_foreground};
 use source::{
-    ChildEnv, ColdMeta, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
+    ChildEnv, ColdMeta, DoneNode, FlattenEl, Picture, ScrollXChild, StyleBuf, apply_scroll_x_child,
     picture_key, picture_side,
 };
 #[doc(hidden)] pub use source::{FlattenTarget, Place};
@@ -47,7 +47,7 @@ struct MemoRecord {
 
 struct NodeExit {
     #[doc(hidden)] pub id: NodeId,
-    old_taffy: Option<SlotId>,
+    slot: SlotId,
     me: usize,
     #[doc(hidden)] pub style: CompactStyle,
     measure: Option<u64>,
@@ -55,6 +55,9 @@ struct NodeExit {
     has_memo_record: bool,
     children_dirty: bool,
     child_mark: usize,
+    child_slots_mark: usize,
+    node_count: usize,
+    next_old_child: Option<types::NodeSlot>,
     saved_path: Option<String>,
     prev_len: usize,
     frozen_before: usize,
@@ -64,7 +67,7 @@ struct NodeExit {
 }
 
 enum NodeOutcome<K> {
-    Done((SlotId, bool)),
+    Done(DoneNode),
     Continue(NodeExit, Option<MemoRecord>, K, Option<crate::memo::BuiltRc>),
 }
 
@@ -74,18 +77,23 @@ enum NodeOutcome<K> {
     at: Place,
     t: &mut FlattenTarget<'_, '_>,
 ) -> (SlotId, bool) {
-    match enter_node(el, at, t) {
-        NodeOutcome::Done(res) => res,
+    let res = match enter_node(el, at, None, t) {
+        NodeOutcome::Done(done) => (done.slot, done.dirty),
         NodeOutcome::Continue(exit, memo_record, children, retained) => {
             E::drive_children(exit, memo_record, children, retained, t)
         }
+    };
+    if at.parent.is_none() {
+        t.tree.set_root_slot(Some(res.0.0 as usize));
     }
+    res
 }
 
 #[inline(never)]
 fn enter_node<E: FlattenEl>(
     mut el: E,
     at: Place,
+    hint_slot: Option<types::NodeSlot>,
     t: &mut FlattenTarget<'_, '_>,
 ) -> NodeOutcome<E::Children> {
     let Place {
@@ -97,10 +105,10 @@ fn enter_node<E: FlattenEl>(
     let scale = t.scale;
     let enter::PrefixState {
         memo_record,
-        old_idx,
+        old_slot,
         lang,
         header,
-    } = match enter::enter_node_prefix(el.as_el(), at, t) {
+    } = match enter::enter_node_prefix(el.as_el(), at, hint_slot, t) {
         Ok(state) => state,
         Err(done) => return NodeOutcome::Done(done),
     };
@@ -118,7 +126,7 @@ fn enter_node<E: FlattenEl>(
     let (mut measure, secure_measure, frozen_live_state) = {
         let text = el.text_mut(&mut s);
         if text.is_some() {
-            prepare_node_text(text, input.as_deref(), old_idx, lang, &header, t)
+            prepare_node_text(text, input.as_deref(), old_slot, lang, &header, t)
         } else {
             (None, false, None)
         }
@@ -150,8 +158,7 @@ fn enter_node<E: FlattenEl>(
         el.vis(&s),
         el.as_el().cold.above.as_ref(),
         parent,
-        t.nodes,
-        t.memo_ctx.tables,
+        t.tree,
     );
     let pixel_aspect = if el.vis(&s).pixels.is_some() {
         resolve_pixel_aspect(el.vis(&s), el.style(&s))
@@ -187,7 +194,7 @@ fn enter_node<E: FlattenEl>(
         && let Some(c) = el.as_el().cold.get()
         && !c.live.is_empty()
     {
-        let (live_w, live_h) = resolve_live_size(&c.live, old_idx, t);
+        let (live_w, live_h) = resolve_live_size(&c.live, old_slot, t);
         if let Some(w) = live_w {
             el.style_mut(&mut s).set_width(w);
         }
@@ -243,7 +250,7 @@ fn enter_node<E: FlattenEl>(
     );
     if E::children_is_empty(&children) && exit.extra_children.is_empty() {
         E::recycle_empty_children(children);
-        return NodeOutcome::Done(finish_node(exit, memo_record, t));
+        return NodeOutcome::Done(finish_node(exit, memo_record, &[], t));
     }
     NodeOutcome::Continue(exit, memo_record, children, retained_siblings_built)
 }
@@ -262,18 +269,18 @@ fn needs_whole_rows(st: &CompactStyle) -> bool {
 fn prepare_node_text(
     text: &mut Option<crate::cold::SharedBox<TextSpec>>,
     input: Option<&InputSpec>,
-    old_idx: Option<usize>,
+    old_slot: Option<types::NodeSlot>,
     lang: Option<crate::text::Language>,
     header: &enter::NodeHeader,
     t: &mut FlattenTarget<'_, '_>,
 ) -> (Option<u64>, bool, Option<enter::FrozenLiveState>) {
     let scale = t.scale;
-    let old_text = old_idx
-        .map(|oi| &t.memo_ctx.old_nodes[oi])
+    let old_node = old_slot.and_then(|s| t.tree.get_node(s));
+    let old_text = old_node
         .filter(|old| old.input.is_none())
         .and_then(Node::text_spec);
     let defer_shape = t.memo_ctx.committing
-        && old_idx.is_some_and(|oi| t.memo_ctx.old_nodes[oi].deferred_offscreen())
+        && old_node.is_some_and(Node::deferred_offscreen)
         && t.memo_ctx.frozen_texts.is_none_or(|m| m.is_empty());
     let mut m = prepare_text(
         text,
@@ -364,7 +371,7 @@ fn resolve_scroll_x_child(el: &El) -> (ScrollXChild, bool) {
 #[inline(never)]
 fn resolve_live_size(
     live: &[crate::live::Bound],
-    old_idx: Option<usize>,
+    old_slot: Option<types::NodeSlot>,
     t: &FlattenTarget<'_, '_>,
 ) -> (Option<Dimension>, Option<Dimension>) {
     let mut live_w: Option<Dimension> = None;
@@ -372,7 +379,7 @@ fn resolve_live_size(
     let old_node = t
         .memo_ctx
         .committing
-        .then(|| old_idx.map(|oi| &t.memo_ctx.old_nodes[oi]))
+        .then(|| old_slot.and_then(|s| t.tree.get_node(s)))
         .flatten();
     let prev_old = (!t.memo_ctx.lands).then_some(old_node).flatten();
     for b in live {
@@ -398,9 +405,9 @@ fn resolve_live_size(
             if b.mode() == crate::live::Bound::MODE_AUTO_CLOSED && cur.is_auto() {
                 let oh = types::NodeGeom {
                     layout: t.taffy,
-                    overrides: t.memo_ctx.prev_overrides,
+                    overrides: Some(&t.tree.local_overrides),
                     exiting: None,
-                    hidden: t.memo_ctx.hidden_boxes,
+                    hidden: &t.tree.hidden_boxes,
                     origins: &[],
                     prev: true,
                 }
@@ -432,20 +439,35 @@ fn resolve_live_size(
     (live_w, live_h)
 }
 
+#[inline]
+pub(super) fn node_is_reusable(n: &Node) -> bool {
+    !n.is_secure()
+        && !n.virtual_items()
+        && n.handlers.get().is_none_or(|h| h.modal.is_none())
+        && n.cold.get().and_then(|c| c.rare.get()).is_none_or(|r| {
+            r.aspect_fit.is_none()
+                && r.above.is_none()
+                && r.portal.is_none()
+                && (r.growth.is_none() || n.virtual_list())
+        })
+}
+
 #[inline(never)]
 fn finish_node(
     exit: NodeExit,
     memo_record: Option<MemoRecord>,
+    new_children: &[types::NodeSlot],
     t: &mut FlattenTarget<'_, '_>,
-) -> (SlotId, bool) {
+) -> DoneNode {
     let NodeExit {
         id,
-        old_taffy,
+        slot,
         me,
         style,
         measure,
         secure_measure,
         child_mark,
+        node_count,
         saved_path,
         prev_len,
         frozen_before,
@@ -457,13 +479,15 @@ fn finish_node(
     } else {
         t.path_buf.truncate(prev_len);
     }
+    t.tree.replace_children(me, new_children, t.undo, t.delta);
     let force_measure_dirty = secure_measure
-        || t.nodes[me]
+        || t.tree
+            .node(me)
             .text_spec()
             .is_some_and(inline::has_auto_line_widgets);
-    let (slot, dirty) = t.taffy.sync_node_hinted(
+    let (synced_slot, dirty) = t.taffy.sync_node_hinted(
         id.0,
-        old_taffy,
+        Some(slot),
         me as u32,
         style,
         measure,
@@ -471,17 +495,22 @@ fn finish_node(
         child_mark,
         children_dirty,
     );
-    t.nodes[me].taffy = slot;
+    debug_assert_eq!(synced_slot, slot);
+    t.tree.node_mut(me).taffy = synced_slot;
     if let Some(rec) = memo_record {
         let needs_row_check =
             rec.list.is_some() || rec.built.is_some_and(|(_, expanded)| expanded);
-        let rows_reusable = !needs_row_check || memo_reuse::nodes_reusable(&t.nodes[me..]);
+        let rows_reusable = !needs_row_check
+            || t.tree
+                .walk_present_from(me)
+                .all(|s| node_is_reusable(t.tree.node(s)));
         if rows_reusable && t.memo_ctx.frozen_applied == frozen_before {
             if let Some((built_id, _)) = rec.built {
                 t.memo_ctx.pending.push(memo_reuse::PendingFlat {
                     target: memo_reuse::FlatTarget::Memo(built_id),
-                    start: me,
-                    len: t.nodes.len() - me,
+                    root_slot: me,
+                    sibling_roots: rune_core::SmallVec::new(),
+                    node_count,
                     inherited: rec.inherited,
                     hover_within: rec.hover_within,
                 });
@@ -489,13 +518,14 @@ fn finish_node(
             if let Some(list_id) = rec.list {
                 t.memo_ctx.pending.push(memo_reuse::PendingFlat {
                     target: memo_reuse::FlatTarget::List(list_id),
-                    start: me,
-                    len: t.nodes.len() - me,
+                    root_slot: me,
+                    sibling_roots: rune_core::SmallVec::new(),
+                    node_count,
                     inherited: rec.inherited,
                     hover_within: rec.hover_within,
                 });
             }
         }
     }
-    (slot, dirty)
+    DoneNode { slot: synced_slot, dirty, count: node_count, reused: false }
 }

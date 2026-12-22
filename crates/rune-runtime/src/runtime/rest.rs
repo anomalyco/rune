@@ -57,41 +57,31 @@ impl paint_state::PaintState {
 
 impl types::TreeState {
     #[doc(hidden)] pub fn rest(&mut self, drop_spare: bool, memo: Option<&crate::memo::MemoCache>) {
-        let live = self.nodes.len();
+        let cap = self.slot_cap();
         let input_fresh = self.fresh_input_indices().is_some();
-        shrink_vec(&mut self.nodes, 64);
+        self.shrink_slot_storage();
         shrink_vec(&mut self.root_origins, 64);
         shrink_vec(&mut self.topo, 64);
-        // On periodic active trims with recent commits keep spare_nodes large enough to ping-pong
-        // the current tree without reallocating on the next commit; on true idle rest or after a
-        // 30 s sustained-trim window with zero commits release it completely.
-        if drop_spare {
-            self.spare_nodes = Vec::new();
-        } else {
-            self.spare_nodes.clear();
-            let spare_cap = live.max(64);
-            if self.spare_nodes.capacity() > spare_cap.saturating_mul(2) {
-                self.spare_nodes.shrink_to(spare_cap);
-            }
-        }
-        self.node_index.rest(&self.nodes);
+        self.rest_node_index();
         shrink_vec(&mut self.built_ids, 64);
         shrink_map(&mut self.path_ids, 64);
         shrink_map(&mut self.exit_slots, 16);
         shrink_map(&mut self.local_overrides, 16);
         shrink_map(&mut self.exiting_boxes, 16);
         shrink_vec(&mut self.aspect_snap, 16);
-        self.exit_mask.rest(live);
+        self.exit_mask.rest(cap);
         shrink_vec(&mut self.versioned_shape_nodes, 16);
         self.input_indices.rest();
         if input_fresh {
             let nodes_gen = self.nodes_gen();
-            self.input_indices.mark_fresh(nodes_gen, &self.nodes);
+            let slot_cap = self.slot_cap();
+            let ptr = self.slots_slice().as_ptr();
+            self.input_indices.mark_fresh(nodes_gen, slot_cap, ptr);
         }
         self.key_index.rest();
         self.lists.rest();
         self.report_gates.rest();
-        self.sync_nodes_gauge(memo);
+        self.sync_nodes_gauge_with_mode(memo, drop_spare);
     }
 }
 
@@ -156,11 +146,6 @@ impl RuntimeCore {
     /// image pages or `Pixels` references.
     #[doc(hidden)] pub fn drop_images(&mut self) {
         let mut dropped = self.images.clear();
-        if !self.tree.spare_nodes.is_empty() {
-            let had_spare = self.tree.spare_nodes.iter().any(node_has_pixels);
-            self.tree.spare_nodes.clear();
-            dropped |= had_spare;
-        }
         let has_tree_pixels = self.tree.find_slot(node_has_pixels).is_some();
         let has_memo_pixels = self.commit.memo_has_pixels();
         let has_virtual_pixels = self.commit.virtual_inputs.values().any(|i| i.has_pixel_closures())
@@ -267,7 +252,6 @@ impl RuntimeCore {
         shrink_vec(&mut self.tree.root_origins, 64);
         shrink_vec(&mut self.tree.topo, 64);
         self.kbd.swap_topo = Vec::new();
-        self.tree.spare_nodes = Vec::new();
         self.tree.built_ids = Vec::new();
         let before_gen = self.tree.nodes_gen();
         self.tree.nodes_changed();

@@ -12,7 +12,7 @@ pub use burst::run_with_burst_guard_for_test;
 #[doc(hidden)] pub use queue::action_path;
 #[doc(hidden)] pub use queue::merge;
 #[doc(hidden)] pub use queue::{
-    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only,
+    ActionQueue, ActionResult, ModifiersSnapshot, Queued, live_only_handler_for, nodes_local_only, nodes_local_only_old,
     order_drag_ends,
 };
 #[cfg(debug_assertions)]

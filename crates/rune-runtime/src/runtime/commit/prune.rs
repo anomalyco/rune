@@ -21,6 +21,22 @@ use self::flags::{
     F_TEXT_HOVER_OFFSET, F_UNMOUNT, classify_node_flags, propagate_secure_flags,
 };
 
+#[inline]
+fn classify_into_indices(
+    node_idx: usize,
+    n: &Node,
+    ix: &mut types::InputIndices,
+    shapes: &mut Vec<usize>,
+    on_fade_stops: impl FnMut([f32; 2]),
+) -> u64 {
+    classify_node_flags(
+        node_idx, n, &mut ix.key_layers, &mut ix.above_overlays, &mut ix.span_y_nodes,
+        &mut ix.inputs, &mut ix.default_buttons, &mut ix.escape_nodes, &mut ix.key_up_nodes,
+        &mut ix.any_press_nodes, &mut ix.modal_nodes, &mut ix.portal_roots, shapes, |_| {},
+        on_fade_stops,
+    )
+}
+
 impl RuntimeCore {
     /// Forgets the ids of paths that left with nothing kept under their id, so a session that
     /// mounts many distinct keys (a long virtual list scrolled end to end) doesn't keep them all.
@@ -127,7 +143,7 @@ impl RuntimeCore {
             if self.tree.path_ids.len() <= self.tree.node_index.len() {
                 self.tree.pinned_unmounted_paths.clear();
             }
-            own_retired.clear();
+            types::NodePath::without_retired_tracking(|| own_retired.clear());
             self.tree.retired_paths = own_retired;
             types::NodePath::recycle_retired_batch(batch);
             return;
@@ -201,8 +217,8 @@ impl RuntimeCore {
                         }
                     };
 
-                    for path_str in own_retired.drain(..) {
-                        check_path(&path_str, None);
+                    for path in own_retired.drain(..) {
+                        check_path(path.as_str(), None);
                     }
                     for (path_str, addr) in batch.iter() {
                         check_path(path_str, Some(addr));
@@ -225,7 +241,7 @@ impl RuntimeCore {
                 return;
             }
         } else {
-            own_retired.clear();
+            types::NodePath::without_retired_tracking(|| own_retired.clear());
             self.tree.retired_paths = own_retired;
             types::NodePath::recycle_retired_batch(batch);
         }
@@ -242,42 +258,28 @@ impl RuntimeCore {
         });
     }
 
-    /// Recomputes node-derived presence flags in a single pass over `self.nodes`.
+    /// Recomputes node-derived presence flags in a single pass over live slots (present slots in
+    /// ascending slot order followed by `exiting_slots`, matching `refresh_node_flags_from_summary`).
     /// Returns whether any node has a loop spec.
     #[doc(hidden)] pub fn refresh_node_flags(&mut self) -> bool {
         let mut versioned_shape_nodes = std::mem::take(&mut self.tree.versioned_shape_nodes);
         versioned_shape_nodes.clear();
         let mut input_indices = std::mem::take(&mut self.tree.input_indices);
         input_indices.clear();
-        let present_len = self.commit.memo.present_len.min(self.tree.nodes.len());
         let mut bits = 0u64;
         let mut fade_stops: Option<[f32; 2]> = None;
-        for (node_idx, n) in self.tree.nodes.iter().enumerate() {
-            bits |= classify_node_flags(
-                node_idx,
-                n,
-                &mut input_indices.key_layers,
-                &mut input_indices.above_overlays,
-                &mut input_indices.span_y_nodes,
-                &mut input_indices.inputs,
-                &mut input_indices.default_buttons,
-                &mut input_indices.escape_nodes,
-                &mut input_indices.key_up_nodes,
-                &mut input_indices.any_press_nodes,
-                &mut input_indices.modal_nodes,
-                &mut input_indices.portal_roots,
-                &mut versioned_shape_nodes,
-                |_| {},
-                |packed| {
-                    if node_idx < present_len {
-                        debug_assert!(
-                            fade_stops.is_none_or(|prev| prev == packed),
-                            "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
-                        );
-                        fade_stops = Some(packed);
-                    }
-                },
-            );
+        for (node_idx, n) in self.tree.iter_present_slot_nodes() {
+            bits |= classify_into_indices(node_idx, n, &mut input_indices, &mut versioned_shape_nodes, |packed| {
+                    debug_assert!(
+                        fade_stops.is_none_or(|prev| prev == packed),
+                        "ScrollFade::stops supports one explicit stop curve per window; got conflicting curves {fade_stops:?} vs {packed:?}"
+                    );
+                    fade_stops = Some(packed);
+            });
+        }
+        for node_idx in self.tree.exiting_slots() {
+            let n = self.tree.node(node_idx);
+            bits |= classify_into_indices(node_idx, n, &mut input_indices, &mut versioned_shape_nodes, |_| {});
         }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
@@ -285,21 +287,20 @@ impl RuntimeCore {
     }
 
     /// Populates node flags, `InputIndices`, `versioned_shape_nodes`, and cached `NodeLists` from
-    /// the incremental `prev_summary` covering `0..present_len` plus a scan of only the exiting
-    /// tail `present_len..self.tree.nodes.len()`. Falls back to [`Self::refresh_node_flags`] when
-    /// the summary does not match the current `self.tree.nodes`.
-    #[doc(hidden)] pub fn refresh_node_flags_from_summary(
-        &mut self,
-        present_len: usize,
-    ) -> bool {
+    /// the incremental `prev_summary` covering present slots plus a scan of `exiting_slots`. Falls
+    /// back to [`Self::refresh_node_flags`] when the summary does not match `self.tree`.
+    #[doc(hidden)] pub fn refresh_node_flags_from_summary(&mut self) -> bool {
         let nodes_gen = self.tree.nodes_gen();
-        let total_len = self.tree.nodes.len();
-        let nodes_ptr = self.tree.nodes.as_ptr() as usize;
+        let present_count = self.tree.present_count();
+        let live_count = self.tree.live_len();
+        let slot_cap = self.tree.slot_cap();
+        let storage_ptr = self.tree.storage_ptr();
         if !self.commit.apply_scratch.prev_summary.matches(
             nodes_gen,
-            present_len,
-            total_len,
-            nodes_ptr,
+            present_count,
+            live_count,
+            slot_cap,
+            storage_ptr,
         ) {
             return self.refresh_node_flags();
         }
@@ -343,34 +344,20 @@ impl RuntimeCore {
                 );
                 stops = Some(packed);
             }
-            self.tree
-                .install_node_lists(self.commit.commit_gen, &summary.node_lists, present_len);
+            if self.tree.topo_is_synced() {
+                self.tree
+                    .install_node_lists_tree(self.commit.commit_gen, &summary.node_lists);
+            }
             (f.flag_bits, stops)
         };
-        for (offset, n) in self.tree.nodes[present_len..].iter().enumerate() {
-            let node_idx = present_len + offset;
-            bits |= classify_node_flags(
-                node_idx,
-                n,
-                &mut input_indices.key_layers,
-                &mut input_indices.above_overlays,
-                &mut input_indices.span_y_nodes,
-                &mut input_indices.inputs,
-                &mut input_indices.default_buttons,
-                &mut input_indices.escape_nodes,
-                &mut input_indices.key_up_nodes,
-                &mut input_indices.any_press_nodes,
-                &mut input_indices.modal_nodes,
-                &mut input_indices.portal_roots,
-                &mut versioned_shape_nodes,
-                |_| {},
-                |_| {},
-            );
+        for node_idx in self.tree.exiting_slots() {
+            let n = self.tree.node(node_idx);
+            bits |= classify_into_indices(node_idx, n, &mut input_indices, &mut versioned_shape_nodes, |_| {});
         }
         self.tree.input_indices = input_indices;
         self.tree.versioned_shape_nodes = versioned_shape_nodes;
         #[cfg(any(test, feature = "test-helpers"))]
-        self.assert_incremental_flags_parity(bits, fade_stops, present_len);
+        self.assert_incremental_flags_parity(bits, fade_stops);
         self.apply_node_flags(bits, fade_stops)
     }
 
@@ -403,12 +390,12 @@ impl RuntimeCore {
         self.tree.input_indices.has_backdrop_boundary = (bits & F_BACKDROP_BOUNDARY) != 0;
         self.tree.input_indices.preorder = (bits & F_NON_PREORDER) == 0;
         let nodes_gen = self.tree.nodes_gen();
-        self.tree
-            .input_indices
-            .mark_fresh(nodes_gen, &self.tree.nodes);
+        let slot_cap = self.tree.slot_cap();
+        let ptr = self.tree.slots_slice().as_ptr();
+        self.tree.input_indices.mark_fresh(nodes_gen, slot_cap, ptr);
         let has_secure = (bits & F_SECURE) != 0;
         if has_secure {
-            propagate_secure_flags(&mut self.tree.nodes, (bits & F_NON_PREORDER) == 0);
+            propagate_secure_flags(&mut self.tree);
             self.tree.node_index.mark_committed_secure();
         }
         self.tree.has_secure_nodes = has_secure;
@@ -429,11 +416,7 @@ impl RuntimeCore {
     /// in-place focus sync (`sync_input_focus`) promotes a mounted input node to secure without a
     /// full `flatten`/`apply` pass.
     #[doc(hidden)] pub fn note_in_place_secure_transition(&mut self) {
-        let preorder = self
-            .tree
-            .fresh_input_indices()
-            .is_some_and(|ix| ix.preorder);
-        propagate_secure_flags(&mut self.tree.nodes, preorder);
+        propagate_secure_flags(&mut self.tree);
         self.tree.has_secure_nodes = true;
         self.tree.node_index.mark_committed_secure();
         self.motion.set_has_secure_nodes(true);
@@ -441,25 +424,18 @@ impl RuntimeCore {
     }
 
     #[doc(hidden)] pub fn prune_detached_tables(&mut self, prune_paths: bool) -> bool {
-        self.prune_detached_tables_inner(prune_paths, None)
+        self.prune_detached_tables_inner(prune_paths, false)
     }
 
-    #[doc(hidden)] pub fn prune_detached_tables_from_summary(
-        &mut self,
-        prune_paths: bool,
-        present_len: usize,
-    ) -> bool {
-        self.prune_detached_tables_inner(prune_paths, Some(present_len))
+    #[doc(hidden)] pub fn prune_detached_tables_from_summary(&mut self, prune_paths: bool) -> bool {
+        self.prune_detached_tables_inner(prune_paths, true)
     }
 
-    fn prune_detached_tables_inner(
-        &mut self,
-        prune_paths: bool,
-        summary_present_len: Option<usize>,
-    ) -> bool {
-        let any_loop = match summary_present_len {
-            Some(present_len) => self.refresh_node_flags_from_summary(present_len),
-            None => self.refresh_node_flags(),
+    fn prune_detached_tables_inner(&mut self, prune_paths: bool, use_summary: bool) -> bool {
+        let any_loop = if use_summary {
+            self.refresh_node_flags_from_summary()
+        } else {
+            self.refresh_node_flags()
         };
         self.paint.prune_caches(
             self.tree.has_cache,
@@ -474,7 +450,7 @@ impl RuntimeCore {
             let Self { scroll, scene, tree, .. } = self;
             scroll.scrolls.retain(|id, _| {
                 scene.contains(*id)
-                    && tree.node_index.get(id).and_then(|&i| tree.nodes.get(i)).is_some_and(|n| n.scroll.is_some())
+                    && tree.node_index.get(id).and_then(|&i| tree.get_node(i)).is_some_and(|n| n.scroll.is_some())
             });
             let scrolls = &scroll.scrolls;
             scroll.requests.prune_missing_viewport(|id| scrolls.contains_key(&id));
@@ -487,7 +463,7 @@ impl RuntimeCore {
                     .path_ids
                     .get(path.as_str())
                     .and_then(|id| self.tree.node_index.get(id))
-                    .and_then(|&i| self.tree.nodes.get(i));
+                    .and_then(|&i| self.tree.get_node(i));
                 if !node.is_some_and(|n| n.virtual_list()) {
                     detached.push((path.clone(), node.is_some()));
                 }
@@ -506,7 +482,7 @@ impl RuntimeCore {
                 tree.path_ids
                     .get(path)
                     .and_then(|id| tree.node_index.get(id))
-                    .and_then(|&i| tree.nodes.get(i))
+                    .and_then(|&i| tree.get_node(i))
                     .is_some_and(|n| !n.virtual_list())
             });
         }
@@ -516,7 +492,7 @@ impl RuntimeCore {
                 tree.path_ids
                     .get(path)
                     .and_then(|id| tree.node_index.get(id))
-                    .and_then(|&i| tree.nodes.get(i))
+                    .and_then(|&i| tree.get_node(i))
                     .is_some_and(|n| n.virtual_items())
             });
         }
@@ -524,7 +500,7 @@ impl RuntimeCore {
             let Self { edit, tree, .. } = self;
             edit.input_scroll.retain(|path, _| {
                 tree.index_of_path(path).is_some_and(|i| {
-                    tree.nodes[i]
+                    tree.node(i)
                         .input
                         .as_ref()
                         .is_some_and(|inp| inp.single_line)
@@ -544,7 +520,7 @@ impl RuntimeCore {
             self.text.retire_text_layout(tl);
         }
         if !n.path.is_empty() && self.tree.retired_paths.len() < 2048 {
-            self.tree.retired_paths.push(n.path.as_str().to_owned());
+            self.tree.retired_paths.push(n.path.clone());
         }
         self.hover_pruned(n);
         self.motion.remove_reveal(n.id);
@@ -555,132 +531,174 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     #[doc(hidden)] pub fn prune_exited(&mut self) {
-        let _apply_time = (!self.tree.nodes.is_empty())
+        let _apply_time = (!self.tree.is_empty())
             .then(|| crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Apply));
-        let old_len = self.tree.nodes.len();
-        let old_present_len = self.commit.memo.present_len.min(old_len);
+        let old_present_count = self.tree.present_count();
+        let old_live_count = self.tree.live_len();
+        let old_slot_cap = self.tree.slot_cap();
         let prev_nodes_gen = self.tree.nodes_gen();
         let mut present_unchanged = self.commit.apply_scratch.prev_summary.matches(
             prev_nodes_gen,
-            old_present_len,
-            old_len,
-            self.tree.nodes.as_ptr() as usize,
+            old_present_count,
+            old_live_count,
+            old_slot_cap,
+            self.tree.storage_ptr(),
         );
         let cur_scene_gen = self.scene.presence_gen();
         let scratch = &self.commit.apply_scratch;
         // Relocated portals keep their old Scene parent until remove_now cascades.
         let prefix_present = !self.tree.has_portal
+            && !self.tracing()
             && (scratch.prefix_present_scene_gen == Some((prev_nodes_gen, cur_scene_gen))
                 || (present_unchanged && scratch.last_apply_scene_gen == Some(cur_scene_gen)));
-        let tail_only = !self.tracing()
-            && prefix_present
-            && self.tree.node_index.is_synced_len(old_len)
-            && self.tree.node_index.fits_len(old_present_len);
         self.nodes_replaced();
-        let mut remap = std::mem::take(&mut self.commit.apply_scratch.remap);
+        let mut finished = apply_scratch::take_cleared(&mut self.commit.apply_scratch.prune_finished);
+        let mut dead_slots = apply_scratch::take_cleared(&mut self.commit.apply_scratch.prune_dead);
         let mut pruned_text_layout = false;
-        if tail_only {
-            debug_assert!(self.tree.nodes[..old_present_len].iter().all(|n| self.scene.contains(n.id)));
-            debug_assert!(
-                self.commit.memo_reuse.flattened.values().all(|f| f.start + f.len <= old_present_len)
-                    && self.commit.memo_reuse.flattened_lists.values().all(|f| f.start + f.len <= old_present_len)
-                    && self.commit.memo_reuse.flattened_siblings.values().all(|f| f.start + f.len <= old_present_len),
-            );
-            remap.clear();
-            remap.resize(old_len - old_present_len, None);
-            let (mut nodes, mut origins) = (std::mem::take(&mut self.tree.nodes), std::mem::take(&mut self.tree.root_origins));
+        if prefix_present {
+            debug_assert!(self.tree.iter_present_nodes().all(|n| self.scene.contains(n.id)));
+            let exiting_len = self.tree.exiting_slots_slice().len();
+            let mut write = 0usize;
             types::NodePath::without_retired_tracking(|| {
-                let mut write = old_present_len;
-                for read in old_present_len..old_len {
-                    let id = nodes[read].id;
-                    if !self.scene.contains(id) {
+                for read in 0..exiting_len {
+                    let slot = self.tree.exiting_slots_slice()[read];
+                    let id = self.tree.node(slot).id;
+                    if self.scene.contains(id) {
+                        self.tree.exiting_slots_mut()[write] = slot;
+                        write += 1;
+                    } else {
+                        let mut n = self.tree.free_slot(slot);
                         self.tree.node_index.remove(&id);
-                        pruned_text_layout |= self.retire_pruned_node(&mut nodes[read]);
+                        pruned_text_layout |= self.retire_pruned_node(&mut n);
+                        finished.push((id.0, rune_layout::SlotId(slot as u32)));
+                        dead_slots.push(slot);
+                    }
+                }
+                self.tree.exiting_slots_mut().truncate(write);
+            });
+            if !finished.is_empty() {
+                self.commit.layout.release_exiting_slots(finished.drain(..));
+            }
+            self.commit.apply_scratch.prefix_present_scene_gen =
+                Some((self.tree.nodes_gen(), cur_scene_gen));
+        } else {
+            if self.tracing() {
+                let Self { tree, scene, motion, .. } = self;
+                let has_cut = tree.iter_nodes().any(|n| {
+                    n.vis
+                        .cold
+                        .get()
+                        .is_some_and(|c| c.motion_intent.contains(crate::el::motion::MotionIntent::CUT))
+                });
+                if has_cut {
+                    let limit = tree.live_len();
+                    for (i, n) in tree.iter_slot_nodes() {
+                        if scene.contains(n.id) {
+                            continue;
+                        }
+                        let (mut cur, mut steps) = (Some(i), 0usize);
+                        while let Some(k) = cur {
+                            let Some(kn) = tree.get_node(k) else { break };
+                            if kn.vis.motion_intent.contains(crate::el::motion::MotionIntent::CUT) {
+                                motion.landed.note_gone(
+                                    n.path.as_str(),
+                                    rune_motion::Intent::TRANSITION | rune_motion::Intent::OPACITY,
+                                );
+                                break;
+                            }
+                            steps += 1;
+                            if steps >= limit {
+                                break;
+                            }
+                            cur = kn.parent();
+                        }
+                    }
+                }
+            }
+            for (s, n) in self.tree.iter_slot_nodes() {
+                if !self.scene.contains(n.id) {
+                    dead_slots.push(s);
+                }
+            }
+            types::NodePath::without_retired_tracking(|| {
+                for &s in &dead_slots {
+                    if !self.tree.is_alive(s) {
                         continue;
                     }
-                    let old_parent = nodes[read].parent();
-                    let new_parent = old_parent.and_then(|p| {
-                        if p < old_present_len { Some(p) } else { remap[p - old_present_len] }
-                    });
-                    if new_parent != old_parent {
-                        nodes[read].set_parent(new_parent);
+                    if self.tree.is_present(s) {
+                        present_unchanged = false;
+                        self.commit.layout.mark_slot_exiting(rune_layout::SlotId(s as u32));
                     }
-                    if write != read {
-                        nodes.swap(write, read); if read < origins.len() { origins.swap(write, read); }
-                        self.tree.node_index.insert(id, write);
-                    }
-                    remap[read - old_present_len] = Some(write);
+                    let mut n = self.tree.free_slot(s);
+                    let id = n.id;
+                    self.tree.node_index.remove(&id);
+                    pruned_text_layout |= self.retire_pruned_node(&mut n);
+                    finished.push((id.0, rune_layout::SlotId(s as u32)));
+                }
+            });
+            if !present_unchanged {
+                let root = self.tree.root_slot().filter(|&r| self.tree.is_present(r));
+                self.tree.set_root_slot(root);
+            }
+            let exiting_len = self.tree.exiting_slots_slice().len();
+            let mut write = 0usize;
+            for read in 0..exiting_len {
+                let s = self.tree.exiting_slots_slice()[read];
+                if self.tree.is_exiting(s) {
+                    self.tree.exiting_slots_mut()[write] = s;
                     write += 1;
                 }
-                nodes.truncate(write); origins.truncate(write);
-            });
-            self.tree.nodes = nodes; self.tree.root_origins = origins;
-            self.commit.memo.present_len = old_present_len;
-            self.commit.a11y_reused.on_prune_tail(prev_nodes_gen, self.tree.nodes_gen(), old_present_len, &remap);
-            self.commit.apply_scratch.prefix_present_scene_gen = Some((self.tree.nodes_gen(), cur_scene_gen));
-        } else {
-            // Fills last commit's spare buffer and keeps this one as the next spare: a few thousand
-            // nodes would otherwise grow a fresh Vec, megabytes, on every frame a node exits.
-            let mut old = std::mem::replace(
-                &mut self.tree.nodes,
-                std::mem::take(&mut self.tree.spare_nodes),
-            );
-            if self.tracing() {
-                self.note_pruned_declared_cuts(&old);
             }
-            self.tree.nodes.clear();
-            self.tree.nodes.reserve(old.len());
-            remap.clear();
-            remap.resize(old.len(), None);
-            self.tree.node_index.rebuild(old.len());
-            types::NodePath::without_retired_tracking(|| {
-                for (old_idx, mut n) in old.drain(..).enumerate() {
-                    if !self.scene.contains(n.id) {
-                        if old_idx < old_present_len {
-                            present_unchanged = false;
-                        }
-                        pruned_text_layout |= self.retire_pruned_node(&mut n);
-                        continue;
-                    }
-                    let old_parent = n.parent();
-                    let new_parent = old_parent.and_then(|p| remap[p]);
-                    n.set_parent(new_parent);
-                    let idx = self.tree.nodes.len();
-                    if old_idx < old_present_len && (idx != old_idx || new_parent != old_parent) {
-                        present_unchanged = false;
-                    }
-                    remap[old_idx] = Some(idx); if old_idx < self.tree.root_origins.len() && idx != old_idx { self.tree.root_origins[idx] = self.tree.root_origins[old_idx]; }
-                    self.tree.node_index.insert(n.id, idx);
-                    self.tree.nodes.push(n);
-                }
-            });
-            self.tree.root_origins.truncate(self.tree.nodes.len()); self.tree.spare_nodes = old;
-            self.commit.memo.present_len = remap
-                .get(..old_present_len)
-                .map_or(0, |s| s.iter().filter(|r| r.is_some()).count());
-            self.commit.memo_reuse.on_prune(&remap);
-            self.commit.a11y_reused.on_prune(prev_nodes_gen, self.tree.nodes_gen(), &remap);
+            self.tree.exiting_slots_mut().truncate(write);
+            if !finished.is_empty() {
+                self.commit.layout.release_exiting_slots(finished.drain(..));
+            }
         }
-        self.tree.node_index.mark_synced_unscanned(self.tree.nodes.len()); self.tree.sync_topo_with_present(self.commit.memo.present_len);
-        if tail_only {
-            debug_assert!(self.tree.node_index.is_synced_len(self.tree.nodes.len()));
+        self.tree.node_index.mark_synced_unscanned(self.tree.live_len());
+        self.tree.mark_topo_synced();
+        if !present_unchanged {
+            self.tree.find_app_root();
+            self.commit.memo_reuse.evict_dead_roots(&self.tree);
+        }
+        let cur_nodes_gen = self.tree.nodes_gen();
+        let cur_slot_cap = self.tree.slot_cap();
+        if !present_unchanged {
+            self.commit.a11y_reused.clear();
+        } else if cfg!(any(target_arch = "wasm32", any(test, feature = "test-helpers"))) || self.a11y_active() {
+            self.commit
+                .a11y_reused
+                .record_prune(prev_nodes_gen, cur_nodes_gen, cur_slot_cap, &dead_slots);
+        } else {
+            self.commit.a11y_reused.clear();
+        }
+        if !dead_slots.is_empty() {
+            crate::runtime::hooks::paint::clear_same_id_topo(&mut self.paint);
+        } else {
+            crate::runtime::hooks::paint::on_identity_nodes_gen(
+                &mut self.paint,
+                prev_nodes_gen,
+                cur_nodes_gen,
+            );
         }
         if pruned_text_layout {
             self.text.touch_kept_layouts_now();
             self.text.end_commit();
         }
-        remap.clear();
-        self.commit.apply_scratch.remap = remap;
+        finished.clear();
+        dead_slots.clear();
+        self.commit.apply_scratch.prune_finished = finished;
+        self.commit.apply_scratch.prune_dead = dead_slots;
         self.tree.prune_exit_slots();
         self.tree.prune_exiting_boxes();
-        if present_unchanged && self.commit.memo.present_len == old_present_len {
+        if present_unchanged && self.tree.present_count() == old_present_count {
             self.commit.apply_scratch.prev_summary.mark_valid(
-                self.tree.nodes_gen(),
-                old_present_len,
-                self.tree.nodes.len(),
-                self.tree.nodes.as_ptr() as usize,
+                cur_nodes_gen,
+                old_present_count,
+                self.tree.live_len(),
+                cur_slot_cap,
+                self.tree.storage_ptr(),
             );
-            self.prune_detached_tables_from_summary(false, old_present_len);
+            self.prune_detached_tables_from_summary(false);
         } else {
             self.commit.apply_scratch.prev_summary.invalidate();
             self.prune_detached_tables(false);
@@ -708,99 +726,29 @@ impl RuntimeCore {
 
 #[cfg(any(test, feature = "test-helpers"))]
 impl RuntimeCore {
-    fn assert_incremental_flags_parity(&self, bits: u64, fade_stops: Option<[f32; 2]>, present_len: usize) {
-        let (mut key_layers, mut above_overlays, mut span_y_nodes, mut inputs, mut default_buttons) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        let (
-            mut escape_nodes,
-            mut key_up_nodes,
-            mut any_press_nodes,
-            mut modal_nodes,
-            mut portal_roots,
-            mut shapes,
-        ) = (
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-            Vec::new(),
-        );
-        let mut fresh_bits = 0u64;
-        let mut fresh_stops: Option<[f32; 2]> = None;
-        for (idx, n) in self.tree.nodes.iter().enumerate() {
-            fresh_bits |= classify_node_flags(
-                idx,
-                n,
-                &mut key_layers,
-                &mut above_overlays,
-                &mut span_y_nodes,
-                &mut inputs,
-                &mut default_buttons,
-                &mut escape_nodes,
-                &mut key_up_nodes,
-                &mut any_press_nodes,
-                &mut modal_nodes,
-                &mut portal_roots,
-                &mut shapes,
-                |_| {},
-                |packed| {
-                    if idx < present_len {
-                        fresh_stops = Some(packed);
-                    }
-                },
-            );
+    fn assert_incremental_flags_parity(&self, bits: u64, fade_stops: Option<[f32; 2]>) {
+        let (mut fresh_ix, mut shapes) = (types::InputIndices::default(), Vec::new());
+        let (mut fresh_bits, mut fresh_stops) = (0u64, None);
+        for (idx, n) in self.tree.iter_present_slot_nodes() {
+            fresh_bits |= classify_into_indices(idx, n, &mut fresh_ix, &mut shapes, |p| fresh_stops = Some(p));
+        }
+        for idx in self.tree.exiting_slots() {
+            fresh_bits |= classify_into_indices(idx, self.tree.node(idx), &mut fresh_ix, &mut shapes, |_| {});
         }
         let idx = &self.tree.input_indices;
-        assert_eq!(
-            bits, fresh_bits,
-            "incremental FlagSummary bits diverged from full scan"
-        );
-        assert_eq!(
-            fade_stops, fresh_stops,
-            "incremental fade_stops diverged from full scan"
-        );
-        assert_eq!(
-            self.tree.versioned_shape_nodes, shapes,
-            "incremental versioned_shape_nodes diverged"
-        );
-        assert_eq!(
-            idx.key_layers, key_layers,
-            "incremental key_layers diverged"
-        );
-        assert_eq!(
-            idx.above_overlays, above_overlays,
-            "incremental above_overlays diverged"
-        );
-        assert_eq!(
-            idx.span_y_nodes, span_y_nodes,
-            "incremental span_y_nodes diverged"
-        );
-        assert_eq!(idx.inputs, inputs, "incremental inputs diverged");
-        assert_eq!(
-            idx.default_buttons, default_buttons,
-            "incremental default_buttons diverged"
-        );
-        assert_eq!(
-            idx.escape_nodes, escape_nodes,
-            "incremental escape_nodes diverged"
-        );
-        assert_eq!(
-            idx.key_up_nodes, key_up_nodes,
-            "incremental key_up_nodes diverged"
-        );
-        assert_eq!(
-            idx.any_press_nodes, any_press_nodes,
-            "incremental any_press_nodes diverged"
-        );
-        assert_eq!(
-            idx.modal_nodes, modal_nodes,
-            "incremental modal_nodes diverged"
-        );
-        assert_eq!(
-            idx.portal_roots, portal_roots,
-            "incremental portal_roots diverged"
-        );
+        assert_eq!(bits, fresh_bits, "incremental FlagSummary bits diverged from full scan");
+        assert_eq!(fade_stops, fresh_stops, "incremental fade_stops diverged from full scan");
+        assert_eq!(self.tree.versioned_shape_nodes, shapes, "incremental versioned_shape_nodes diverged");
+        assert_eq!(idx.key_layers, fresh_ix.key_layers, "incremental key_layers diverged");
+        assert_eq!(idx.above_overlays, fresh_ix.above_overlays, "incremental above_overlays diverged");
+        assert_eq!(idx.span_y_nodes, fresh_ix.span_y_nodes, "incremental span_y_nodes diverged");
+        assert_eq!(idx.inputs, fresh_ix.inputs, "incremental inputs diverged");
+        assert_eq!(idx.default_buttons, fresh_ix.default_buttons, "incremental default_buttons diverged");
+        assert_eq!(idx.escape_nodes, fresh_ix.escape_nodes, "incremental escape_nodes diverged");
+        assert_eq!(idx.key_up_nodes, fresh_ix.key_up_nodes, "incremental key_up_nodes diverged");
+        assert_eq!(idx.any_press_nodes, fresh_ix.any_press_nodes, "incremental any_press_nodes diverged");
+        assert_eq!(idx.modal_nodes, fresh_ix.modal_nodes, "incremental modal_nodes diverged");
+        assert_eq!(idx.portal_roots, fresh_ix.portal_roots, "incremental portal_roots diverged");
     }
 }
 

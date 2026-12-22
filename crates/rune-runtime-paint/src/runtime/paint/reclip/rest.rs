@@ -188,6 +188,8 @@ impl PaintKeep {
         shrink_twin_clear(&mut self.prev_topo, recs_live, 0, idle_rest);
         self.prev_topo_gen = None;
         self.prev_dense_preorder = false;
+        self.prev_dense_sub.shrink_tight_clear(0);
+        if self.cur_dense_preorder { self.cur_dense_sub.shrink_tight_clear(0); }
         self.prev_root_slot = None;
         shrink_twin_clear(&mut self.scan_flags, live_nodes, 64, idle_rest);
         for v in [&mut self.old, &mut self.subtree_len] {
@@ -260,7 +262,7 @@ impl PaintKeep {
             + vb(&self.shift) + vb(&self.prev_shift)
             + vb(&self.shift_origins) + vb(&self.prev_shift_origins) + vb(&self.origin_remap)
             + vb(&self.hits) + vb(&self.wheel) + vb(&self.overlay) + vb(&self.help) + vb(&self.drop)
-            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + self.subtree_unfit.heap_bytes() + self.dirty_slots.heap_bytes()
+            + vb(&self.drawn) + vb(&self.drawn_scale) + self.seen.heap_bytes() + self.subtree_unfit.heap_bytes() + self.dirty_slots.heap_bytes() + self.cur_dense_sub.heap_bytes() + self.prev_dense_sub.heap_bytes()
             + vb(&self.inh) + vb(&self.inh_clips) + vb(&self.inh_cold) + vb(&self.inh_mods) + self.sticky_frame.retained_bytes()
             + vb(&self.clip_remap) + vb(&self.cold_remap) + vb(&self.shifted_cold_remap) + vb(&self.mod_remap) + vb(&self.sticky_remap)
             + vb(&self.cur_virtual_origins) + vb(&self.prev_virtual_origins) + vb(&self.stepped_virtual_origins)
@@ -518,6 +520,10 @@ impl PaintStateReclipRestExt for PaintState {
     tree: &crate::runtime::types::TreeState,
 ) {
     use crate::runtime::rest::{shrink_map, shrink_set};
+    let slot_cap = tree.slot_cap();
+    if ps.inh_scratch.len() > slot_cap { ps.inh_scratch.truncate(slot_cap); }
+    if ps.drawn.len() > slot_cap { ps.drawn.truncate(slot_cap); }
+    if ps.drawn_scale.len() > slot_cap { ps.drawn_scale.truncate(slot_cap); }
     shrink_live_vec(&mut ps.inh_scratch, 64, idle_rest);
     shrink_live_vec(&mut ps.inh_clips, 32, idle_rest);
     shrink_live_vec(&mut ps.inh_cold, 32, idle_rest);

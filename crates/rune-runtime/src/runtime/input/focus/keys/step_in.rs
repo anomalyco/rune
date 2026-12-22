@@ -219,24 +219,18 @@ impl RuntimeCore {
         let next = match (current, strict_from, virtual_key) {
             (Some(i), _, _) if backward => i.checked_sub(1),
             (Some(i), _, _) => (i + 1 < order.len()).then_some(i + 1),
-            (None, Some(k), _) if backward => {
-                let key = tab_sort_key(&self.tree, k);
-                order
-                    .iter()
-                    .rposition(|&j| tab_sort_key(&self.tree, j) < key)
-            }
-            (None, Some(k), _) => {
-                let key = tab_sort_key(&self.tree, k);
-                order
-                    .iter()
-                    .position(|&j| tab_sort_key(&self.tree, j) > key)
-            }
+            (None, Some(k), _) if backward => order
+                .iter()
+                .rposition(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Less),
+            (None, Some(k), _) => order
+                .iter()
+                .position(|&j| super::super::cmp_tab_order(&self.tree, j, k) == std::cmp::Ordering::Greater),
             (None, None, Some(key)) if backward => order
                 .iter()
-                .rposition(|&j| tab_sort_key(&self.tree, j) < key),
+                .rposition(|&j| key.follows(&self.tree, j)),
             (None, None, Some(key)) => order
                 .iter()
-                .position(|&j| tab_sort_key(&self.tree, j) >= key),
+                .position(|&j| !key.follows(&self.tree, j)),
             (None, None, None) if backward => Some(order.len() - 1),
             (None, None, None) => Some(0),
         };

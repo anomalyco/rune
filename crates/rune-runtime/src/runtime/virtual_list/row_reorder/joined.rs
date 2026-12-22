@@ -26,10 +26,11 @@ enum Boundary {
 }
 
 impl RuntimeCore {
+    #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn join_live_rows(
         &self,
         stack: &mut Stack,
-        nodes: &[Node],
+        old_view: &types::OldTreeView<'_>,
         geom: types::NodeGeom<'_>,
         rows: &[usize],
         list: &crate::el::virtual_list::VirtualList,
@@ -40,29 +41,28 @@ impl RuntimeCore {
             return;
         }
         let mut previous: Option<(usize, Face, f32)> = None;
-        let mut saved = paint_tracks::Finder::default();
         for (at, &r) in rows.iter().enumerate() {
-            let Some(key) = nodes[r].vis.row_face else { continue };
-            if !nodes[r].whole() || nodes[r].streaming() || nodes[r].instant_changes() {
+            let rn = self.tree.node(r);
+            let Some(key) = rn.vis.row_face else { continue };
+            if !rn.whole() || rn.streaming() || rn.instant_changes() {
                 previous = None;
                 continue;
             }
-            let Some(i) =
-                (r..nodes.len()).take_while(|&j| j == r || nodes[j].parent().is_some_and(|p| p >= r)).find(|&j| nodes[j].named(key))
-            else {
+            let Some(i) = self.tree.walk_present_from(r).find(|&j| self.tree.node(j).named(key)) else {
                 previous = None;
                 continue;
             };
-            let face = Face { row: nodes[r].id, ink: nodes[i].id, height: geom.h(&nodes[i]) };
-            let seen = nodes[r]
+            let in_node = self.tree.node(i);
+            let face = Face { row: rn.id, ink: in_node.id, height: geom.h(in_node) };
+            let seen = rn
                 .key
                 .as_deref()
                 .is_some_and(|k| list.index_of(k).is_some_and(|p| range.contains(&p)) && list.drawn.iter().any(|s| s == k));
-            let Some(ink) = saved
-                .find_in_tree(&self.tree, face.ink)
+            let Some(ink) = old_view
+                .old_slot_by_id(face.ink, Some(i))
                 .and_then(|oi| self.paint.drawn.get(oi).map(|&d| (oi, d)))
-                .filter(|&(_, d)| seen && d[3] > 0.0 && (d[3] - geom.h(&nodes[i])).abs() < 0.1)
-                .map(|(oi, d)| self.spatial_offset_xywh(oi, d))
+                .filter(|&(_, d)| seen && d[3] > 0.0 && (d[3] - geom.h(in_node)).abs() < 0.1)
+                .map(|(oi, d)| self.spatial_offset_xywh_old(old_view, oi, d))
             else {
                 previous = None;
                 continue;
@@ -80,7 +80,7 @@ impl RuntimeCore {
             let from = ink[1] - edge;
             let raw = kept.map_or(from, |s| s.raw);
             let boundary =
-                if joined { Boundary::Joined { raw_from: raw } } else { Boundary::Opening { between: nodes[rows[prev + 1]].id } };
+                if joined { Boundary::Joined { raw_from: raw } } else { Boundary::Opening { between: self.tree.node(rows[prev + 1]).id } };
             stack.seams.push(Seam { top, bottom: face, from, raw, boundary });
         }
     }

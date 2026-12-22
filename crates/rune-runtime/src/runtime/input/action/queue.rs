@@ -33,6 +33,20 @@ use crate::time::Instant;
         .unwrap_or(false)
 }
 
+/// Pre-commit `OldTreeView` counterpart of [`nodes_local_only`].
+#[doc(hidden)] pub fn nodes_local_only_old(old: &types::OldTreeView<'_>, i: usize) -> bool {
+    let Some(n) = old.old_node(i) else { return false };
+    if let Some(local) = n.handlers.get().and_then(|h| h.local_only) {
+        return local;
+    }
+    if n.input.as_ref().is_some_and(|inp| inp.local_only) {
+        return true;
+    }
+    std::iter::successors(n.parent(), |&p| old.old_parent_of(p))
+        .find_map(|k| old.old_node(k).and_then(|pn| pn.handlers.get()).and_then(|h| h.local_only))
+        .unwrap_or(false)
+}
+
 impl RuntimeCore {
     #[inline] #[track_caller] #[doc(hidden)] pub fn is_node_local_only(&self, i: usize) -> bool {
         let n = self.tree.node(i);

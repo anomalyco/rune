@@ -280,12 +280,12 @@ impl RuntimeCore {
         group_contained: impl Fn(usize) -> bool,
         abort_on_partial_nv: bool,
     ) -> Option<Vec<usize>> {
-        let mut order: Vec<(usize, (i32, usize))> = Vec::with_capacity(entries.len());
+        let mut order: Vec<(usize, i32)> = Vec::with_capacity(entries.len());
         let mut group_slots: Option<rune_core::fx::FxHashMap<usize, usize>> = None;
         let mut groups: Vec<(usize, GroupPick)> = Vec::new();
         for &(i, group) in entries {
             match group {
-                None => order.push((i, tab_sort_key(&self.tree, i))),
+                None => order.push((i, super::super::tab_order_rank(&self.tree, i))),
                 Some(g) => {
                     if let Some(&slot) = group_slots.as_ref().and_then(|m| m.get(&g))
                         && groups[slot].1.full
@@ -339,19 +339,22 @@ impl RuntimeCore {
                 && fg == g
             {
                 let key = if self.tree.node(i).focus.order > 0 {
-                    (self.tree.node(i).focus.order, fi)
+                    self.tree.node(i).focus.order
                 } else {
-                    tab_sort_key(&self.tree, fi)
+                    super::super::tab_order_rank(&self.tree, fi)
                 };
                 (fi, key)
             } else {
-                (i, tab_sort_key(&self.tree, i))
+                (i, super::super::tab_order_rank(&self.tree, i))
             };
             if in_scope(entry.0) {
                 order.push(entry);
             }
         }
-        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| a.1 < b.1);
+        rune_core::sort::small_sort_unstable_by(&mut order, |a, b| {
+            a.1.cmp(&b.1).then_with(|| super::super::cmp_preorder(&self.tree, a.0, b.0))
+                == std::cmp::Ordering::Less
+        });
         Some(order.into_iter().map(|(i, _)| i).collect())
     }
 
@@ -440,15 +443,17 @@ impl RuntimeCore {
                 super::note_tab_base_build();
                 let mut entries = Vec::new();
                 let mut has_nv = false;
-                let p0 = self.tree.parent_of(0);
-                if p0.is_none_or(|p| self.ancestors_allow_focus(p)) {
-                    let init_group = focus_group_above_static(
-                        &self.tree,
-                        p0,
-                        self.commit.defaults.web_focus,
-                        &mut has_nv,
-                    );
-                    has_nv |= self.collect_subtree_tab_candidates(0, true, init_group, true, &mut entries);
+                if let Some(root) = self.tree.root_slot() {
+                    let p0 = self.tree.parent_of(root);
+                    if p0.is_none_or(|p| self.ancestors_allow_focus(p)) {
+                        let init_group = focus_group_above_static(
+                            &self.tree,
+                            p0,
+                            self.commit.defaults.web_focus,
+                            &mut has_nv,
+                        );
+                        has_nv |= self.collect_subtree_tab_candidates(root, true, init_group, true, &mut entries);
+                    }
                 }
                 let mut cache = self.kbd.focus_index.tab_base.borrow_mut();
                 cache.stamp = Some(stamp);

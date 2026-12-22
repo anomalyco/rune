@@ -48,6 +48,8 @@ pub mod runtime {
         mod prune_scroll_tests;
         #[path = "commit/prune_tests.rs"]
         mod prune_tests;
+        #[path = "commit/slot_shuffle_parity_tests.rs"]
+        mod slot_shuffle_parity_tests;
         #[path = "commit/virtual_rows_culled_cache_tests.rs"]
         mod virtual_rows_culled_cache_tests;
         #[doc(hidden)]
@@ -128,7 +130,7 @@ pub mod runtime {
             #[allow(unused_imports)]
             use self::cache::{
                 CachedRows, RowSpan, collect_external_targets, ensure_row_text_shapes,
-                resolve_list_rows, subtree_end_reused,
+                resolve_list_rows,
             };
             #[allow(unused_imports)]
             use self::eligibility::{
@@ -562,7 +564,7 @@ pub mod runtime {
         pub mod retained {
             #[allow(unused_imports)]
             use self::eligibility::{
-                arr_close, el_splice_blocker, has_interior_scrollport, move_slice_preserving_inputs,
+                arr_close, el_splice_blocker, has_interior_scrollport,
                 node_has_external_layout_dep, node_subtree_spliceable, path_eq_or_under, rect_close,
                 repair_child_keys,
             };

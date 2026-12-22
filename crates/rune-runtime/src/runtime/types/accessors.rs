@@ -261,32 +261,6 @@ impl Node {
         }
     }
 
-    /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
-    /// `same_path` memo-reused node into the new `nodes` slice. Retains the last commit's
-    /// identity, parent index, geometry and track flags that `apply` and retry restoration read.
-    #[inline]
-    #[doc(hidden)] pub fn moved_stub(old: &Self) -> Self {
-        Node {
-            id: old.id,
-            path: NodePath::empty(),
-            key: NodeKey::NONE,
-            handlers: Default::default(),
-            cold: NodeColdSlot::NONE,
-            vis: Visual::default(),
-            taffy: old.taffy,
-            epoch: old.epoch,
-            flags: NodeFlags::moved_stub(old.flags),
-            parent_idx: old.parent_idx,
-            role_tag: crate::el::RoleTag::GROUP,
-            vis_flags: crate::el::VisualFlags::default(),
-            hover_within_idx: NodeTables::NO_HOVER_WITHIN,
-            motion_idx: if old.motion_idx == NodeTables::OVERFLOW { NodeTables::DEFAULT_MOTION } else { old.motion_idx },
-            geom_flags: old.geom_flags,
-            layout_flags: old.layout_flags.without_inline_cold(),
-            lang_idx: NodeTables::NO_LANG,
-        }
-    }
-
     #[inline(always)]
     #[doc(hidden)] pub const fn stacks_vertically(&self) -> bool {
         self.layout_flags.stacks_vertically()
@@ -368,9 +342,9 @@ impl Node {
         tables.node_hover_motion(self)
     }
 
-    #[inline]
-    #[doc(hidden)] pub fn is_moved_stub(&self) -> bool {
-        self.flags.has(NodeFlags::MOVED_STUB)
+    #[inline(always)]
+    #[doc(hidden)] pub const fn is_moved_stub(&self) -> bool {
+        false
     }
 
     #[inline]

@@ -71,8 +71,7 @@ fn paint_frame<S: 'static>(rt: &mut Runtime<S>, dt: f64, label: &str) {
 fn path_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .path
@@ -82,8 +81,7 @@ fn path_of<S: 'static>(rt: &Runtime<S>, key: &str) -> String {
 fn id_of<S: 'static>(rt: &Runtime<S>, key: &str) -> crate::runtime::NodeId {
     rt.core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some(key))
         .unwrap_or_else(|| panic!("missing node keyed {key:?}"))
         .id

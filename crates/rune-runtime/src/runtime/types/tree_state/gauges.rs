@@ -134,7 +134,7 @@ impl TreeState {
         let mut text_box_bytes = 0usize;
         let mut extra_box_bytes = 0usize;
         let mut cold_box_bytes = 0usize;
-        for n in &self.nodes {
+        for n in self.iter_nodes() {
             if !n.path.is_empty() && n.path.strong_count() == 1 {
                 path_bytes = path_bytes
                     .saturating_add(path_hdr)
@@ -190,39 +190,38 @@ impl TreeState {
                 }
             }
         }
-        (self
-            .nodes
+        self.slots
             .capacity()
-            .saturating_add(self.spare_nodes.capacity()))
-        .saturating_mul(size_of::<Node>())
-        .saturating_add(path_bytes)
-        .saturating_add(key_bytes)
-        .saturating_add(text_box_bytes)
-        .saturating_add(extra_box_bytes)
-        .saturating_add(cold_box_bytes)
-        .saturating_add(vec_cap_bytes(&self.built_ids))
-        .saturating_add(vec_cap_bytes(&self.aspect_snap))
-        .saturating_add(vec_cap_bytes(&self.versioned_shape_nodes))
-        .saturating_add(self.input_indices.retained_bytes())
-        .saturating_add(self.node_index.retained_bytes())
-        .saturating_add(map_cap_bytes(&self.path_ids))
-        .saturating_add(vec_cap_bytes(&self.pinned_unmounted_paths))
-        .saturating_add(
-            self.pinned_unmounted_paths
-                .iter()
-                .map(String::capacity)
-                .sum::<usize>(),
-        )
-        .saturating_add(vec_cap_bytes(&self.retired_paths))
-        .saturating_add(self.retired_paths.iter().map(String::capacity).sum::<usize>())
-        .saturating_add(map_cap_bytes(&self.exit_slots))
-        .saturating_add(vec_cap_bytes(&self.root_origins))
-        .saturating_add(vec_cap_bytes(&self.topo))
-        .saturating_add(map_cap_bytes(&self.local_overrides))
-        .saturating_add(map_cap_bytes(&self.exiting_boxes))
-        .saturating_add(vec_cap_bytes(&self.hidden_boxes))
-        .saturating_add(self.tables.retained_bytes())
-        .saturating_add(self.key_index.retained_bytes())
+            .saturating_mul(size_of::<Node>())
+            .saturating_add(vec_cap_bytes(&self.alive))
+            .saturating_add(vec_cap_bytes(&self.exiting_slots))
+            .saturating_add(path_bytes)
+            .saturating_add(key_bytes)
+            .saturating_add(text_box_bytes)
+            .saturating_add(extra_box_bytes)
+            .saturating_add(cold_box_bytes)
+            .saturating_add(vec_cap_bytes(&self.built_ids))
+            .saturating_add(vec_cap_bytes(&self.aspect_snap))
+            .saturating_add(vec_cap_bytes(&self.versioned_shape_nodes))
+            .saturating_add(self.input_indices.retained_bytes())
+            .saturating_add(self.node_index.retained_bytes())
+            .saturating_add(map_cap_bytes(&self.path_ids))
+            .saturating_add(vec_cap_bytes(&self.pinned_unmounted_paths))
+            .saturating_add(
+                self.pinned_unmounted_paths
+                    .iter()
+                    .map(String::capacity)
+                    .sum::<usize>(),
+            )
+            .saturating_add(vec_cap_bytes(&self.retired_paths))
+            .saturating_add(map_cap_bytes(&self.exit_slots))
+            .saturating_add(vec_cap_bytes(&self.root_origins))
+            .saturating_add(vec_cap_bytes(&self.topo))
+            .saturating_add(map_cap_bytes(&self.local_overrides))
+            .saturating_add(map_cap_bytes(&self.exiting_boxes))
+            .saturating_add(vec_cap_bytes(&self.hidden_boxes))
+            .saturating_add(self.tables.retained_bytes())
+            .saturating_add(self.key_index.retained_bytes())
     }
 
     /// Syncs `rune.runtime.nodes` without compacting `NodeTables` (used on post-commit ticks).
@@ -237,13 +236,23 @@ impl TreeState {
         }
     }
 
-    /// Compacts saturated `NodeTables` (when `spare_nodes` is empty), trims or clears the
-    /// recycled `Box<NodeExtra>` pool (and arms the post-`memo`/`parked` rest/trim hook), and
-    /// syncs `rune.runtime.nodes` on `TreeState::rest` / `release_hidden`.
+    /// Compacts saturated `NodeTables`, clears the recycled `Box<NodeExtra>` pool (and arms the
+    /// post-`memo`/`parked` rest hook), and syncs `rune.runtime.nodes` on `release_hidden`.
     #[inline]
     #[doc(hidden)] pub fn sync_nodes_gauge(&mut self, memo: Option<&crate::memo::MemoCache>) {
+        self.sync_nodes_gauge_with_mode(memo, true);
+    }
+
+    /// Like [`Self::sync_nodes_gauge`], distinguishing full idle rest (`drop_spare == true`,
+    /// clearing pools) from periodic active trims (`drop_spare == false`, keeping a warm floor).
+    #[inline]
+    #[doc(hidden)] pub fn sync_nodes_gauge_with_mode(
+        &mut self,
+        memo: Option<&crate::memo::MemoCache>,
+        drop_spare: bool,
+    ) {
         self.maybe_compact_tables();
-        if self.spare_nodes.capacity() == 0 {
+        if drop_spare {
             if self.pinned_unmounted_paths.is_empty() {
                 self.pinned_unmounted_paths = Vec::new();
             } else {
@@ -254,7 +263,7 @@ impl TreeState {
             NodePath::clear_retired();
             NodeColdSlot::clear_extra_pool();
         } else {
-            let keep = self.nodes.len().max(64);
+            let keep = self.live_count.max(64);
             crate::runtime::rest::shrink_vec(&mut self.pinned_unmounted_paths, 16);
             crate::runtime::rest::shrink_vec(&mut self.retired_paths, 16);
             NodeColdSlot::arm_post_rest_pool_target(keep);

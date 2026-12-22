@@ -1,8 +1,8 @@
 #![forbid(unsafe_code)]
-//! Slot-keyed incremental dirty tracker bridging `A11yReusedSpan` (dense `TreeState::nodes`) and
-//! `CommitDelta` (in-place sparse `SlotId` `TreeState`), plus dense-DFS preorder index mapping.
+//! Slot-keyed incremental dirty tracker driven by `A11yDeltaTracker` / `CommitDelta` for in-place
+//! sparse `SlotId` `TreeState` commits, plus dense-DFS preorder index mapping.
 
-use rune_runtime::runtime::memo_reuse::A11yReusedSpan;
+use rune_runtime::runtime::memo_reuse::A11yDeltaTracker;
 use rune_runtime::runtime::types::{CommitDelta, NodeSlot};
 
 /// Sentinel used when a `NodeSlot` has no dense DFS position or no previous-frame `NodeSlot`.
@@ -98,11 +98,9 @@ impl<'a> DfsMapBuilder<'a> {
 
 /// Reusable slot-keyed dirty tracker shared by desktop `WalkCache` and web `MirrorTreeCache`.
 ///
-/// While `TreeState::nodes` remains densely backed, callers populate it from
-/// `A11yReusedSpan` slices via [`Self::populate_from_reused_spans`] (carrying an optional
-/// `cur_to_prev` remap when any span shifts `old_start != new_start`). Under in-place sparse
-/// `SlotId` commits, callers switch to [`Self::note_commit_delta`] where surviving slots keep
-/// `old_slot == cur_slot` (`identity == true`).
+/// Callers populate it from an `A11yDeltaTracker` via [`Self::populate_from_tracker`] (or fold
+/// individual deltas via [`Self::note_commit_delta`]) under in-place sparse `SlotId` commits where
+/// surviving slots keep `old_slot == cur_slot` (`identity == true`).
 #[derive(Default)]
 #[doc(hidden)]
 pub struct A11yDirtyTracker {
@@ -161,124 +159,61 @@ impl A11yDirtyTracker {
         self.prev_slots_ordered = true;
     }
 
-    /// Populates dirty bitsets as the complement of `reused`, matching `A11yReusedSpan`'s exact
-    /// `box_clean` and `local_xy_clean` bits and recording `cur_to_prev` whenever any span shifts.
-    pub(crate) fn populate_from_reused_spans(
+    /// Populates dirty bitsets from the contiguous `prev_gen -> cur_gen` chain in `tracker`,
+    /// seeding every slot in `0..prev_slot_cap` as clean (including box and local-xy flags).
+    /// Invalidates (leaving `slot_cap = cur_slot_cap`) when the chain is absent or its final
+    /// `slot_cap` does not match `cur_slot_cap`.
+    #[inline]
+    pub(crate) fn populate_from_tracker(
         &mut self,
-        slot_cap: usize,
-        reused: &[A11yReusedSpan],
+        tracker: &A11yDeltaTracker,
+        prev_gen: u64,
+        cur_gen: u64,
+        prev_slot_cap: usize,
+        cur_slot_cap: usize,
     ) {
-        let mut any_nonempty = false;
-        let mut identity = true;
-        let mut ordered = true;
-        let mut prev_old_end = 0u32;
-        let mut covered = 0usize;
-        for sp in reused {
-            if sp.len == 0 {
-                continue;
+        self.populate_from_tracker_flags(
+            tracker,
+            prev_gen,
+            cur_gen,
+            prev_slot_cap,
+            cur_slot_cap,
+            true,
+            true,
+        );
+    }
+
+    /// Like [`Self::populate_from_tracker`], seeding the initial identity state with explicit
+    /// `box_clean` and `local_xy_clean` flags.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn populate_from_tracker_flags(
+        &mut self,
+        tracker: &A11yDeltaTracker,
+        prev_gen: u64,
+        cur_gen: u64,
+        prev_slot_cap: usize,
+        cur_slot_cap: usize,
+        box_clean: bool,
+        local_xy_clean: bool,
+    ) {
+        if prev_gen == cur_gen {
+            if prev_slot_cap == cur_slot_cap {
+                self.populate_identity(cur_slot_cap, box_clean, local_xy_clean);
+            } else {
+                self.invalidate();
+                self.slot_cap = cur_slot_cap;
             }
-            let ns = sp.new_start as usize;
-            if ns < slot_cap {
-                any_nonempty = true;
-                if sp.new_start != sp.old_start {
-                    identity = false;
-                }
-            }
-            if ordered {
-                if sp.old_start < prev_old_end {
-                    ordered = false;
-                } else if let Some(oe) = sp.old_start.checked_add(sp.len) {
-                    prev_old_end = oe;
-                    covered += sp.len as usize;
-                } else {
-                    ordered = false;
-                }
-            }
-        }
-        if !any_nonempty {
-            self.invalidate();
-            self.slot_cap = slot_cap;
             return;
         }
-        let words = slot_cap.div_ceil(64);
-        self.dirty_slots.clear();
-        self.dirty_slots.resize(words, !0u64);
-        self.box_dirty_slots.clear();
-        self.box_dirty_slots.resize(words, !0u64);
-        self.local_xy_dirty_slots.clear();
-        self.local_xy_dirty_slots.resize(words, !0u64);
-        self.shift_spans.clear();
-        self.claimed_old_ranges.clear();
-        if !identity {
-            self.cur_to_prev.clear();
-            self.cur_to_prev.resize(slot_cap, UNMAPPED);
-        } else {
-            self.cur_to_prev.clear();
+        self.populate_identity(prev_slot_cap, box_clean, local_xy_clean);
+        let ok = tracker.for_each_since(prev_gen, cur_gen, |e| {
+            let extra_removed = &e.prune_inline[..usize::from(e.prune_inline_len)];
+            self.note_commit_delta_inner(e.slot_cap, &e.delta, &e.box_dirty, &e.local_xy_dirty, extra_removed);
+        });
+        if !ok || self.slot_cap != cur_slot_cap {
+            self.invalidate();
+            self.slot_cap = cur_slot_cap;
         }
-        let mut shift_sorted = true;
-        let mut prev_ns = 0u32;
-        for sp in reused {
-            if sp.len == 0 {
-                continue;
-            }
-            let ns = sp.new_start as usize;
-            if ns < slot_cap {
-                let len = (sp.len as usize).min(slot_cap - ns);
-                let ne = ns + len;
-                clear_bit_range(&mut self.dirty_slots, ns, ne);
-                if sp.box_clean {
-                    clear_bit_range(&mut self.box_dirty_slots, ns, ne);
-                }
-                if sp.local_xy_clean {
-                    clear_bit_range(&mut self.local_xy_dirty_slots, ns, ne);
-                }
-                if !identity {
-                    let mut os = sp.old_start;
-                    for dst in &mut self.cur_to_prev[ns..ne] {
-                        *dst = os;
-                        os = os.wrapping_add(1);
-                    }
-                    let ns_u32 = ns as u32;
-                    let len_u32 = len as u32;
-                    if ns_u32 < prev_ns {
-                        shift_sorted = false;
-                    }
-                    prev_ns = ns_u32;
-                    if let Some((lns, los, llen)) = self.shift_spans.last_mut()
-                        && lns.checked_add(*llen) == Some(ns_u32)
-                        && los.checked_add(*llen) == Some(sp.old_start)
-                    {
-                        *llen = llen.saturating_add(len_u32);
-                    } else {
-                        self.shift_spans.push((ns_u32, sp.old_start, len_u32));
-                    }
-                }
-            }
-            if !identity && ordered {
-                let os = sp.old_start;
-                let oe = sp.old_start + sp.len;
-                if let Some((_, last_oe)) = self.claimed_old_ranges.last_mut()
-                    && *last_oe == os
-                {
-                    *last_oe = oe;
-                } else {
-                    self.claimed_old_ranges.push((os, oe));
-                }
-            }
-        }
-        if !identity && !shift_sorted {
-            self.shift_spans.sort_unstable_by_key(|&(ns, _, _)| ns);
-        }
-        self.slot_cap = slot_cap;
-        self.identity = identity;
-        self.all_clean = false;
-        self.all_box_clean = false;
-        self.all_local_xy_clean = false;
-        self.topo_dirty = true;
-        self.valid = true;
-        self.prev_slots_ordered = ordered;
-        self.prev_ordered_covered = if ordered { covered } else { 0 };
-        self.prev_max_old_end = if ordered { prev_old_end } else { 0 };
     }
 
     /// Folds an in-place `CommitDelta` (plus optional layout `box_dirty` / `local_xy_dirty` slot
@@ -291,12 +226,24 @@ impl A11yDirtyTracker {
         box_dirty: &[NodeSlot],
         local_xy_dirty: &[NodeSlot],
     ) {
+        self.note_commit_delta_inner(slot_cap, delta, box_dirty, local_xy_dirty, &[]);
+    }
+
+    fn note_commit_delta_inner(
+        &mut self,
+        slot_cap: usize,
+        delta: &CommitDelta,
+        box_dirty: &[NodeSlot],
+        local_xy_dirty: &[NodeSlot],
+        extra_removed: &[NodeSlot],
+    ) {
         if !self.valid || !self.identity {
             self.invalidate();
             self.slot_cap = slot_cap;
             return;
         }
         if delta.is_empty()
+            && extra_removed.is_empty()
             && box_dirty.is_empty()
             && local_xy_dirty.is_empty()
             && slot_cap == self.slot_cap
@@ -344,6 +291,7 @@ impl A11yDirtyTracker {
             .iter()
             .chain(&delta.updated)
             .chain(&delta.removed)
+            .chain(extra_removed)
             .chain(&delta.topo_changed)
             .chain(&delta.parked)
             .chain(&delta.unparked)
@@ -368,6 +316,7 @@ impl A11yDirtyTracker {
         }
         if !delta.inserted.is_empty()
             || !delta.removed.is_empty()
+            || !extra_removed.is_empty()
             || !delta.topo_changed.is_empty()
             || !delta.parked.is_empty()
             || !delta.unparked.is_empty()
@@ -379,6 +328,16 @@ impl A11yDirtyTracker {
     #[inline(always)]
     pub(crate) fn is_valid(&self) -> bool {
         self.valid
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_all_clean(&self) -> bool {
+        self.valid && self.all_clean
+    }
+
+    #[inline(always)]
+    pub(crate) fn slot_cap(&self) -> usize {
+        self.slot_cap
     }
 
     #[inline(always)]
@@ -496,6 +455,94 @@ impl A11yDirtyTracker {
             return false;
         }
         true
+    }
+
+    /// Lowest slot in `start_slot..max_end` whose cleanliness bit (and `box_dirty` when
+    /// `require_box` is set) is clear under an identity mapping, or `max_end` when none exists.
+    #[inline]
+    pub(crate) fn first_clean_slot(
+        &self,
+        start_slot: usize,
+        max_end: usize,
+        require_box: bool,
+    ) -> usize {
+        let limit = max_end.min(self.slot_cap);
+        if !self.valid || !self.identity || start_slot >= limit {
+            return max_end;
+        }
+        if self.all_clean {
+            return if !require_box || self.all_box_clean {
+                start_slot
+            } else {
+                max_end
+            };
+        }
+        let bits = if require_box {
+            &self.box_dirty_slots
+        } else {
+            &self.dirty_slots
+        };
+        let w0 = start_slot >> 6;
+        let w1 = (limit - 1) >> 6;
+        for (i, &word) in bits[w0..=w1].iter().enumerate() {
+            let wi = w0 + i;
+            let mut clean = !word;
+            if wi == w0 {
+                clean &= !0u64 << (start_slot & 63);
+            }
+            if wi == w1 {
+                clean &= !0u64 >> (63 - ((limit - 1) & 63));
+            }
+            if clean != 0 {
+                return (wi << 6) + clean.trailing_zeros() as usize;
+            }
+        }
+        max_end
+    }
+
+    /// Invokes `f` in ascending slot order for every dirty slot in `0..self.slot_cap` when valid
+    /// and using the identity mapping.
+    #[inline]
+    pub(crate) fn for_each_dirty_slot(
+        &self,
+        require_box: bool,
+        require_local_xy: bool,
+        mut f: impl FnMut(usize),
+    ) {
+        if !self.valid || !self.identity || self.slot_cap == 0 {
+            return;
+        }
+        if self.all_clean {
+            let ok = (!require_box || self.all_box_clean)
+                && (!require_local_xy || self.all_local_xy_clean);
+            if !ok {
+                for slot in 0..self.slot_cap {
+                    f(slot);
+                }
+            }
+            return;
+        }
+        let cap = self.slot_cap;
+        let words = cap.div_ceil(64);
+        for wi in 0..words {
+            let mut w = self.dirty_slots[wi];
+            if require_box {
+                w |= self.box_dirty_slots[wi];
+            }
+            if require_local_xy {
+                w |= self.local_xy_dirty_slots[wi];
+            }
+            let base = wi << 6;
+            while w != 0 {
+                let bit = w.trailing_zeros() as usize;
+                w &= w - 1;
+                let slot = base + bit;
+                if slot >= cap {
+                    return;
+                }
+                f(slot);
+            }
+        }
     }
 
     /// Exclusive upper bound `<= max_end` of the maximal clean, contiguously mapped slot run
@@ -661,26 +708,6 @@ fn set_bit(bits: &mut [u64], idx: usize) -> bool {
 }
 
 #[inline]
-fn clear_bit_range(bits: &mut [u64], lo: usize, hi: usize) {
-    if lo >= hi {
-        return;
-    }
-    let w0 = lo >> 6;
-    let w1 = (hi - 1) >> 6;
-    let lo_mask = !0u64 << (lo & 63);
-    let hi_mask = !0u64 >> (63 - ((hi - 1) & 63));
-    if w0 == w1 {
-        bits[w0] &= !(lo_mask & hi_mask);
-    } else {
-        bits[w0] &= !lo_mask;
-        for w in &mut bits[w0 + 1..w1] {
-            *w = 0;
-        }
-        bits[w1] &= !hi_mask;
-    }
-}
-
-#[inline]
 fn set_bit_range(bits: &mut [u64], lo: usize, hi: usize) {
     if lo >= hi {
         return;
@@ -745,48 +772,72 @@ fn first_set_bit(a: &[u64], b: Option<&[u64]>, lo: usize, hi: usize) -> usize {
 mod tests {
     use super::*;
 
-    fn span(new_start: u32, old_start: u32, len: u32, box_clean: bool, local_xy_clean: bool) -> A11yReusedSpan {
-        A11yReusedSpan { new_start, old_start, len, box_clean, local_xy_clean }
+    #[test]
+    fn populate_from_tracker_folds_chain_and_invalidates_on_gap_or_cap_mismatch() {
+        let mut log = A11yDeltaTracker::default();
+        let mut d1 = CommitDelta::default();
+        d1.updated.push(3);
+        d1.inserted.push(64);
+        d1.inserted.push(65);
+        log.record_commit(1, 2, 66, &d1, &[10], &[11]);
+        log.on_identity_gen(2, 3);
+        log.record_prune(3, 4, 66, &[20]);
+
+        let mut t = A11yDirtyTracker::default();
+        // Same gen + matching cap stays O(1) all_clean.
+        t.populate_from_tracker(&log, 4, 4, 66, 66);
+        assert!(t.is_valid() && t.is_identity() && t.is_all_clean());
+        assert_eq!(t.first_clean_slot(0, 66, true), 0);
+
+        // Same gen + mismatched cap invalidates.
+        t.populate_from_tracker(&log, 4, 4, 64, 66);
+        assert!(!t.is_valid());
+        assert_eq!(t.slot_cap(), 66);
+
+        // Full chain 1 -> 4 folds update, growth, identity gen, and prune.
+        t.populate_from_tracker(&log, 1, 4, 64, 66);
+        assert!(t.is_valid() && t.is_identity() && !t.is_all_clean());
+        assert!(t.is_dirty(3) && t.is_dirty(20) && t.is_dirty(64) && t.is_dirty(65));
+        assert!(t.is_clean(10) && !t.is_box_clean(10) && t.is_local_xy_clean(10));
+        assert!(t.is_clean(11) && t.is_box_clean(11) && !t.is_local_xy_clean(11));
+        assert_eq!(t.first_clean_slot(3, 66, false), 4);
+        assert_eq!(t.first_clean_slot(10, 66, true), 11);
+        assert_eq!(t.first_clean_slot(64, 66, false), 66);
+        let mut dirty = Vec::new();
+        t.for_each_dirty_slot(false, false, |s| dirty.push(s));
+        assert_eq!(dirty, vec![3, 20, 64, 65]);
+        assert!(t.can_scan_unclaimed_gaps(64, 64));
+
+        // Final slot_cap mismatch or missing chain start invalidates.
+        t.populate_from_tracker(&log, 1, 4, 64, 67);
+        assert!(!t.is_valid());
+        t.populate_from_tracker(&log, 0, 4, 64, 66);
+        assert!(!t.is_valid());
+
+        // Explicit flags are preserved when all_clean.
+        t.populate_from_tracker_flags(&log, 4, 4, 16, 16, false, true);
+        assert!(t.is_all_clean() && !t.is_box_clean(0) && t.is_local_xy_clean(0));
+        assert_eq!(t.first_clean_slot(0, 16, true), 16);
     }
 
     #[test]
-    fn shifted_spans_and_flags_match_exact_parity() {
+    fn commit_delta_handles_growth_shrink_and_regrowth() {
         let mut t = A11yDirtyTracker::default();
-        let spans = [
-            span(0, 0, 3, true, true),
-            span(5, 3, 64, true, false),
-            span(69, 67, 10, true, true),
-            span(79, 90, 5, false, false),
-        ];
-        t.populate_from_reused_spans(90, &spans);
-        assert!(t.is_valid());
-        assert!(!t.is_identity());
-        assert_eq!(t.prev_slot(2), Some(2));
-        assert_eq!(t.prev_slot(3), None);
-        assert_eq!(t.prev_slot(4), None);
-        assert_eq!(t.prev_slot(5), Some(3));
-        assert_eq!(t.prev_slot(68), Some(66));
-        assert_eq!(t.prev_slot(69), Some(67));
-        assert_eq!(t.prev_slot(79), Some(90));
-        assert!(t.is_box_clean(5));
-        assert!(!t.is_local_xy_clean(5));
-        assert!(t.is_local_xy_clean(69));
-        assert!(!t.is_box_clean(79));
-        assert!(t.range_maps_contiguously(5, 3, 74, true, false));
-        assert!(!t.range_maps_contiguously(5, 3, 74, true, true));
-        assert!(t.range_maps_contiguously(69, 67, 10, true, true));
-        assert!(!t.range_maps_contiguously(69, 67, 11, false, false));
-        assert_eq!(t.clean_run_end(5, 90, true, false), 79);
-        assert_eq!(t.clean_run_end(5, 90, true, true), 5);
-        assert_eq!(t.clean_run_end(69, 90, true, true), 79);
-        assert!(t.can_scan_unclaimed_gaps(100, 64));
-        let mut gaps = Vec::new();
-        let _ = t.find_unclaimed_old(100, |s| {
-            gaps.push(s);
-            None::<usize>
-        });
-        let expected: Vec<usize> = (77..90).chain(95..100).collect();
-        assert_eq!(gaps, expected);
+        t.populate_identity(70, true, true);
+        let mut d_shrink = CommitDelta::default();
+        d_shrink.removed.push(68);
+        t.note_commit_delta(60, &d_shrink, &[], &[]);
+        assert!(t.is_valid() && t.is_topo_dirty());
+        assert!(t.is_clean(59) && t.is_dirty(60));
+        assert!(!t.can_scan_unclaimed_gaps(70, 64));
+
+        let mut d_grow = CommitDelta::default();
+        d_grow.inserted.push(60);
+        t.note_commit_delta(65, &d_grow, &[], &[]);
+        assert!(t.is_clean(59));
+        for s in 60..65 {
+            assert!(t.is_dirty(s));
+        }
     }
 
     #[test]

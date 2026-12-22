@@ -42,8 +42,7 @@ fn whole_window_modal_keeps_overlay_hit_region_and_in_window_isolation() {
     let panel_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("panel"))
         .unwrap()
         .id;
@@ -62,8 +61,7 @@ fn whole_window_modal_keeps_overlay_hit_region_and_in_window_isolation() {
     let dlg_id = rt
         .core()
         .tree
-        .nodes
-        .iter()
+        .iter_nodes()
         .find(|n| n.key.as_deref() == Some("dlg"))
         .unwrap()
         .id;
