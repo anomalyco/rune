@@ -14,7 +14,7 @@ use crate::compile::{DrawCmd, FilterPrimKind, MaskPlan, Paint};
 use crate::limits::{CompileBudget, SvgError, SvgOptions};
 use crate::xml::NodeId;
 
-use super::{ChildCtx, CmdSink, CompileEngine, MaskTarget, WalkTask};
+use super::{ChildCtx, CompileEngine, MaskTarget, WalkTask};
 
 impl CompileEngine {
     #[cold]
@@ -74,6 +74,7 @@ impl CompileEngine {
             }
             WalkTask::FinishPattern { target_sink_idx, cmd_idx, is_stroke } => {
                 let sub_sink = self.sinks.pop().expect("pattern sink");
+                let sub_cmds = self.recycle_sink_cmds(sub_sink);
                 self.guard.exit();
                 if let DrawCmd::DrawPath { fill, stroke, .. } =
                     &mut self.sinks[target_sink_idx].cmds[cmd_idx]
@@ -84,7 +85,7 @@ impl CompileEngine {
                         fill.as_mut().map(|f| &mut f.paint)
                     };
                     if let Some(Paint::Pattern(pat)) = target_paint {
-                        pat.cmds = sub_sink.cmds;
+                        pat.cmds = sub_cmds;
                     }
                 }
             }
@@ -120,11 +121,12 @@ impl CompileEngine {
                 target, mask_type, rect_user, parent_mask_id, mask_chain_depth,
             } => {
                 let sub_sink = self.sinks.pop().expect("mask sink");
+                let sub_cmds = self.recycle_sink_cmds(sub_sink);
                 let new_mask = MaskPlan {
                     mask_type,
                     rect_user,
                     owner_ctm: target.owner_ctm,
-                    cmds: sub_sink.cmds,
+                    cmds: sub_cmds,
                     parent_mask: None,
                 };
                 if let DrawCmd::PushLayer { mask, .. } =
@@ -151,6 +153,7 @@ impl CompileEngine {
                 target_sink_idx, push_cmd_idx, prim_idx, pop_guard,
             } => {
                 let sub_sink = self.sinks.pop().expect("feImage sink");
+                let sub_cmds = self.recycle_sink_cmds(sub_sink);
                 if let DrawCmd::PushLayer {
                     filter: Some(ref mut flt),
                     ..
@@ -158,7 +161,7 @@ impl CompileEngine {
                     && let Some(prim) = flt.prims.get_mut(prim_idx)
                     && let FilterPrimKind::Image { ref mut cmds, .. } = prim.kind
                 {
-                    *cmds = sub_sink.cmds;
+                    *cmds = sub_cmds;
                 }
                 if pop_guard {
                     self.guard.exit();
@@ -192,7 +195,7 @@ impl CompileEngine {
         else {
             return Ok(false);
         };
-        self.sinks.push(CmdSink::new());
+        self.push_sink();
         self.switch_context(target.doc_idx, prep.mask_node);
         self.tasks.push(WalkTask::FinishMask {
             target,

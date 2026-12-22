@@ -6,9 +6,13 @@ pub(crate) mod elements;
 pub(crate) mod image;
 pub(crate) mod marker;
 pub(crate) mod resources;
+pub(crate) mod scratch;
 pub(crate) mod shapes;
 pub(crate) mod style;
 pub(crate) mod walk;
+
+#[cfg(test)]
+mod compile_fast_tests;
 
 use rune_core::HashSet as FxHashSet;
 
@@ -16,12 +20,11 @@ use crate::geom::{Cap, Join, Transform};
 
 use crate::aaa::Rule;
 use crate::blit::pixmap::{BlendMode, Pixmap};
-use crate::css::Stylesheet;
-use crate::limits::{CompileBudget, MAX_SVG_SIDE, SvgError, SvgOptions, decompress_svgz};
+use crate::limits::{CompileBudget, MAX_SVG_SIDE, SvgError, SvgOptions};
 use crate::path_stroke::PathBuf;
-use crate::xml::{PreserveAspectRatio, ViewBox, XmlDoc, resolve_root_viewport, view_box_transform};
+use crate::xml::{PreserveAspectRatio, ViewBox, view_box_transform};
 
-use defs::{DefsTable, GradientDef, MaskType, Units};
+use defs::{GradientDef, MaskType, Units};
 
 /// Compiled paint server ready for rasterization.
 #[derive(Clone, Debug)]
@@ -330,50 +333,7 @@ impl CompiledSvg {
         default_view_box: [f32; 4],
         opts: &CompileOptions,
     ) -> Result<Self, SvgError> {
-        if body.len() > opts.budget.max_bytes {
-            return Err(SvgError::new("SVG is too large"));
-        }
-        let [vx, vy, vw, vh] = default_view_box;
-        if !vx.is_finite() || !vy.is_finite() || !vw.is_finite() || !vh.is_finite() || vw <= 0.0 || vh <= 0.0 {
-            return Err(SvgError::new("invalid icon viewBox"));
-        }
-        let mut budget = opts.budget.clone();
-        let mut doc = XmlDoc::parse_fragment(body, &mut budget)?;
-        doc.unwrap_single_svg_root();
-        let vb = ViewBox {
-            x: vx,
-            y: vy,
-            w: vw,
-            h: vh,
-        };
-        let par = PreserveAspectRatio::default();
-        let root_vb_tf = view_box_transform(vb, 0.0, 0.0, vw, vh, par);
-        let sheet = Stylesheet::from_doc(&doc, &mut budget)?;
-        let defs = DefsTable::build(&doc);
-        let cmds = walk::compile_tree(
-            doc,
-            sheet,
-            defs,
-            Transform::IDENTITY,
-            [vw, vh],
-            opts,
-            &mut budget,
-        )?;
-        Ok(Self {
-            intrinsic: [vw, vh],
-            viewport_size: [vw, vh],
-            root_vb_tf,
-            root_view_box: Some(vb),
-            root_par: par,
-            default_current_color: opts.current_color,
-            default_stroke_scale: if opts.stroke_scale.is_finite() && opts.stroke_scale > 0.0 {
-                opts.stroke_scale
-            } else {
-                1.0
-            },
-            cmds,
-            budget_snapshot: budget,
-        })
+        scratch::compile_fragment(body, default_view_box, opts)
     }
 
     /// Resolved intrinsic CSS-pixel dimensions `[width, height]`.
@@ -687,55 +647,11 @@ pub fn compile_svg(bytes: &[u8], options: &SvgOptions) -> Result<CompiledSvg, Sv
 /// Compiles an SVG or SVGZ document at a given sub-SVG nesting depth (`0` = root).
 pub(crate) fn compile_svg_at_depth(
     bytes: &[u8],
-    sub_depth: usize,
+    _sub_depth: usize,
     options: &SvgOptions,
     budget: &mut CompileBudget,
 ) -> Result<CompiledSvg, SvgError> {
-    if bytes.len() > budget.max_bytes {
-        return Err(SvgError::new("SVG is too large"));
-    }
-    let unzipped;
-    let raw = if bytes.starts_with(&[0x1f, 0x8b]) {
-        unzipped = decompress_svgz(bytes, budget.max_bytes)?;
-        unzipped.as_slice()
-    } else {
-        bytes
-    };
-    let text = std::str::from_utf8(raw).map_err(|_| SvgError::new("SVG is not UTF-8"))?;
-    let doc = XmlDoc::parse(text, budget)?;
-    let (intrinsic, vb, par) = resolve_root_viewport(&doc)?;
-    let root_vb_tf = match vb {
-        Some(v) => view_box_transform(v, 0.0, 0.0, intrinsic[0], intrinsic[1], par),
-        None => Transform::IDENTITY,
-    };
-    let sheet = Stylesheet::from_doc(&doc, budget)?;
-    let defs = DefsTable::build(&doc);
-    let _ = sub_depth;
-    let viewport_size = vb.map_or(intrinsic, |v| [v.w, v.h]);
-    let cmds = walk::compile_tree(
-        doc,
-        sheet,
-        defs,
-        Transform::IDENTITY,
-        viewport_size,
-        options,
-        budget,
-    )?;
-    Ok(CompiledSvg {
-        intrinsic,
-        viewport_size,
-        root_vb_tf,
-        root_view_box: vb,
-        root_par: par,
-        default_current_color: options.current_color,
-        default_stroke_scale: if options.stroke_scale.is_finite() && options.stroke_scale > 0.0 {
-            options.stroke_scale
-        } else {
-            1.0
-        },
-        cmds,
-        budget_snapshot: budget.clone(),
-    })
+    scratch::compile_svg_at_depth(bytes, options, budget)
 }
 
 /// Compiles a bare icon SVG body fragment directly (zero XML string rewriting!) into an [`IconPlan`].

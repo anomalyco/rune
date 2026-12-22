@@ -11,6 +11,7 @@ use crate::css::color::parse_color;
 use crate::limits::{CompileBudget, SvgError};
 use crate::xml::{Length, NodeId, NsKind, PreserveAspectRatio, ViewBox, XmlDoc, parse_view_box};
 
+use super::scratch::cap_hashmap;
 use super::shapes::{concat_tf, parse_transform};
 
 /// Gradient / pattern / clip / mask coordinate space.
@@ -105,17 +106,43 @@ pub(crate) enum MaskType {
 ///
 /// Uses `std::collections::HashMap` (SipHash) because `id` attributes and `currentColor` values
 /// come from untrusted SVG input.
+#[derive(Default)]
 pub(crate) struct DefsTable {
     /// Last-wins SVG-namespace `id` -> `NodeId` map (ignores non-SVG foreign tags).
-    pub(crate) ids: HashMap<Box<str>, NodeId>,
+    pub(crate) ids: HashMap<String, NodeId>,
     /// Cached resolved stop slices keyed by `(gradient_node, current_color)`, including empty slices.
     stops_cache: HashMap<(NodeId, [u8; 4]), Arc<[GradientStop]>>,
 }
 
 impl DefsTable {
+    #[cfg(test)]
     /// Collects all SVG elements with an `id` attribute (last-wins, matching `usvg`).
     pub(crate) fn build(doc: &XmlDoc) -> Self {
-        let mut ids: HashMap<Box<str>, NodeId> = HashMap::new();
+        let mut table = Self::default();
+        let mut spare = Vec::new();
+        table.populate_from(doc, &mut spare, 0);
+        table
+    }
+
+    /// Clears this table, returning up to `max_spare_keys` non-empty-capacity key buffers to `spare_id_keys`.
+    pub(crate) fn clear(&mut self, spare_id_keys: &mut Vec<String>, max_spare_keys: usize) {
+        for (mut key, _) in self.ids.drain() {
+            if spare_id_keys.len() < max_spare_keys && key.capacity() > 0 {
+                key.clear();
+                spare_id_keys.push(key);
+            }
+        }
+        self.stops_cache.clear();
+    }
+
+    /// Rebuilds this table from `doc` (last-wins), reusing cleared key `String`s from `spare_id_keys`.
+    pub(crate) fn populate_from(
+        &mut self,
+        doc: &XmlDoc,
+        spare_id_keys: &mut Vec<String>,
+        max_spare_keys: usize,
+    ) {
+        self.clear(spare_id_keys, max_spare_keys);
         for id in 0..doc.nodes.len() as NodeId {
             if let Some((NsKind::Svg, tag)) = doc.element_tag(id) {
                 if !is_known_svg_tag(tag) {
@@ -124,15 +151,46 @@ impl DefsTable {
                 if let Some(id_val) = doc.attr(id, "id") {
                     let trimmed = id_val.trim();
                     if !trimmed.is_empty() {
-                        ids.insert(trimmed.into(), id);
+                        if let Some(slot) = self.ids.get_mut(trimmed) {
+                            *slot = id;
+                        } else {
+                            let mut key = spare_id_keys.pop().unwrap_or_default();
+                            key.clear();
+                            key.push_str(trimmed);
+                            self.ids.insert(key, id);
+                        }
                     }
                 }
             }
         }
-        Self {
-            ids,
-            stops_cache: HashMap::new(),
-        }
+    }
+
+    pub(crate) fn clear_and_cap(
+        &mut self,
+        spare_id_keys: &mut Vec<String>,
+        max_spare_keys: usize,
+        max_map_entries: usize,
+    ) -> bool {
+        self.clear(spare_id_keys, max_spare_keys);
+        let kept = cap_hashmap(&mut self.ids, max_map_entries)
+            | cap_hashmap(&mut self.stops_cache, max_map_entries);
+        kept > 0
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_caps(&self) -> (usize, usize) {
+        (self.ids.capacity(), self.stops_cache.capacity())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_empty(&self) -> bool {
+        self.ids.is_empty() && self.stops_cache.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_reserve(&mut self, ids: usize, stops: usize) {
+        self.ids.reserve(ids);
+        self.stops_cache.reserve(stops);
     }
 
     pub(crate) fn get(&self, id: &str) -> Option<NodeId> {
