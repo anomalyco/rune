@@ -572,7 +572,7 @@ pub(crate) fn parse_html_with(
                 if line_open && !line_has_content && all_ws && i < bytes.len() && html[i..].starts_with('<') {
                     let rest_tag = html[i + 1..].trim_start();
                     let name_end = rest_tag.as_bytes().iter().take(MAX_KNOWN_TAG_LEN)
-                        .position(|&b| b >= 0x80 || b.is_ascii_whitespace() || b == b'>' || b == b'/')
+                        .position(|&b| b >= 0x80 || is_ascii_flow_ws(b) || b == b'>' || b == b'/')
                         .unwrap_or(rest_tag.len().min(MAX_KNOWN_TAG_LEN));
                     if rest_tag[name_end..].starts_with(|c: char| c.is_whitespace() || c == '>' || c == '/')
                         && KnownTag::from_ascii_ci(&rest_tag[..name_end]).is_some_and(KnownTag::is_block_child)

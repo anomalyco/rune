@@ -345,6 +345,15 @@ fn parse_pre_newlines_interblock_ws_nbsp_and_deferred_br() {
     assert_eq!((bq2.text.as_str(), bq2.blocks()), ("q", &[Block::Quote][..]));
     let non_bq = TextEdit::from_html("<div>  <blockquotex>q</blockquotex></div>");
     assert_eq!((non_bq.text.as_str(), non_bq.blocks()), ("q", &[Block::Paragraph][..]));
+    for ws in ["\x0b", "\x0c", "\u{0085}", "\u{00a0}", "\u{2003}"] {
+        let html = format!("<div>&nbsp;<p{ws}>X</p></div>");
+        let parsed = TextEdit::from_html(&html);
+        assert_eq!((parsed.text.as_str(), parsed.blocks()), ("X", &[Block::Paragraph][..]), "ws={ws:?}");
+    }
+    let bq_vt = TextEdit::from_html("<div>&nbsp;<blockquote\x0b>X</blockquote></div>");
+    assert_eq!((bq_vt.text.as_str(), bq_vt.blocks()), ("X", &[Block::Quote][..]));
+    let non_ws = TextEdit::from_html("<div>&nbsp;<p\x07>X</p></div>");
+    assert_eq!((non_ws.text.as_str(), non_ws.blocks()), ("\u{00a0}X", &[Block::Paragraph][..]));
 
     assert_eq!(TextEdit::from_html("<p>&nbsp;</p>").text, "\u{00a0}");
     assert_eq!(TextEdit::from_html("<p>A</p>&nbsp;<p>B</p>").text, "A\nB");
