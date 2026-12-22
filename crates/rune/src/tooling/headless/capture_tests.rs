@@ -7,7 +7,7 @@ use std::cell::{Cell, RefCell};
 
 use rune_json::Value;
 
-use super::{OutputSink, clamped_dims_px, fit_frame_size, readback_depth_for, shot_needs_decoded_pixels};
+use super::{OutputSink, clamped_dims_px, crop_strided_rgba8, fit_frame_size, readback_depth_for, shot_needs_decoded_pixels};
 use crate::tooling::{Args, Shot, headless, headless_run, record};
 use crate::{App, AppSpec, Color, Cx, El, el};
 
@@ -343,4 +343,73 @@ fn single_frame_and_first_pixels_capture_use_depth_one_and_skip_unconsumed_decod
     assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: true, video: false, sink: false, snap: false }));
     assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: false, video: true, sink: false, snap: false }));
     assert!(shot_needs_decoded_pixels(Shot { k: 0, dump: false, video: false, sink: true, snap: false }));
+}
+
+fn make_rgba8_pair(w: u32, h: u32, padded_row: u32) -> (Vec<u8>, Vec<u8>) {
+    let row_bytes = w as usize * 4;
+    assert!(padded_row as usize >= row_bytes);
+    let mut tight = Vec::with_capacity(row_bytes * h as usize);
+    let mut strided = vec![0xA5u8; padded_row as usize * h as usize];
+    for y in 0..h {
+        let row_start = y as usize * padded_row as usize;
+        for x in 0..w {
+            let px = [
+                x.wrapping_mul(7).wrapping_add(y.wrapping_mul(13)) as u8,
+                x.wrapping_mul(3).wrapping_add(y.wrapping_mul(17)) as u8,
+                x.wrapping_add(y.wrapping_mul(5)).wrapping_add(29) as u8,
+                200u8.wrapping_add((x ^ y) as u8),
+            ];
+            tight.extend_from_slice(&px);
+            let off = row_start + x as usize * 4;
+            strided[off..off + 4].copy_from_slice(&px);
+        }
+    }
+    (tight, strided)
+}
+
+#[test]
+fn crop_strided_rgba8_matches_crop_for_padded_and_unpadded_buffers() {
+    let cases: &[(u32, u32, u32, &[[u32; 4]])] = &[
+        (
+            100,
+            50,
+            512,
+            &[[0, 0, 100, 50], [13, 7, 37, 29], [0, 0, 1, 1], [99, 49, 1, 1], [80, 40, 20, 10], [99, 10, 1, 15]],
+        ),
+        (64, 32, 256, &[[0, 0, 64, 32], [5, 3, 50, 20]]),
+        (256, 128, 1024, &[[0, 0, 256, 128], [17, 23, 199, 81], [0, 127, 256, 1]]),
+    ];
+    for &(w, h, padded_row, rects) in cases {
+        let (tight, strided) = make_rgba8_pair(w, h, padded_row);
+        for &rect in rects {
+            let expected = crate::tooling::crop::crop(&tight, w, rect);
+            assert_eq!(
+                crop_strided_rgba8(&strided, w, h, padded_row, rect).as_deref(),
+                Some(expected.as_slice()),
+                "mismatch for {w}x{h} (stride {padded_row}) rect {rect:?}",
+            );
+        }
+    }
+}
+
+#[test]
+fn crop_strided_rgba8_clamps_out_of_bounds_empty_and_truncated_inputs() {
+    let (tight, strided) = make_rgba8_pair(100, 50, 512);
+    assert_eq!(
+        crop_strided_rgba8(&strided, 100, 50, 512, [80, 40, 50, 50]).as_deref(),
+        Some(crate::tooling::crop::crop(&tight, 100, [80, 40, 20, 10]).as_slice()),
+    );
+    assert_eq!(
+        crop_strided_rgba8(&strided, 100, 50, 512, [90, 45, u32::MAX, u32::MAX]).as_deref(),
+        Some(crate::tooling::crop::crop(&tight, 100, [90, 45, 10, 5]).as_slice()),
+    );
+    for rect in [[10, 10, 0, 20], [10, 10, 20, 0], [0, 0, 0, 0], [100, 10, 5, 5], [10, 50, 5, 5], [u32::MAX, u32::MAX, 4, 4]] {
+        assert_eq!(crop_strided_rgba8(&strided, 100, 50, 512, rect), Some(Vec::new()), "rect {rect:?}");
+    }
+    assert_eq!(crop_strided_rgba8(&[], 0, 0, 0, [0, 0, 10, 10]), Some(Vec::new()));
+    // Exact final pixel row without trailing row padding succeeds; one byte shorter returns None.
+    let exact_last = 49 * 512 + 100 * 4;
+    assert_eq!(crop_strided_rgba8(&strided[..exact_last], 100, 50, 512, [0, 0, 100, 50]).as_deref(), Some(tight.as_slice()));
+    assert_eq!(crop_strided_rgba8(&strided[..exact_last - 1], 100, 50, 512, [0, 0, 100, 50]), None);
+    assert_eq!(crop_strided_rgba8(&[0u8; 3], 1, 1, 4, [0, 0, 1, 1]), None);
 }

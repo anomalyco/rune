@@ -23,20 +23,19 @@ impl super::frame::HeadlessGpu {
     #[doc(hidden)] pub fn new_target(&self, args: &crate::tooling::Args, width: u32, height: u32) -> Offscreen {
         let wants_snap = args.snap.is_some();
         let shutter_active = args.shutter.is_some_and(super::shutter::Shutter::is_active);
-        let hdr_encode = self.gpu_sink.as_ref().is_some_and(|d| d.encode().is_hdr());
-        let copy_dst = (wants_snap
-            && !hdr_encode
+        let implicit_early_snap = wants_snap
             && args.until_idle.is_some()
             && args.at.is_none()
-            && args.at_mark.is_none())
-            || (shutter_active && hdr_encode);
+            && args.at_mark.is_none();
+        let hdr_encode = self.gpu_sink.as_ref().is_some_and(|d| d.encode().is_hdr());
+        let copy_dst = (implicit_early_snap && !hdr_encode) || (shutter_active && hdr_encode);
         make_headless_target_with_binding(
             &self.gpu.device,
             width,
             height,
             self.target_format,
             copy_dst,
-            wants_snap || shutter_active,
+            shutter_active || implicit_early_snap,
             hdr_encode,
         )
     }
