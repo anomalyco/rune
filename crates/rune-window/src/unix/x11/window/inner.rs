@@ -42,9 +42,11 @@ pub(crate) const HIDDEN_EWMH: u8 = 1 << 0;
 pub(crate) const HIDDEN_ICONIC: u8 = 1 << 1;
 /// Cached X11 hidden/minimized flag: window was externally unmapped (`UnmapNotify`).
 pub(crate) const HIDDEN_UNMAPPED: u8 = 1 << 2;
-const HIDDEN_MASK: u8 = HIDDEN_EWMH | HIDDEN_ICONIC | HIDDEN_UNMAPPED;
+pub(crate) const HIDDEN_MASK: u8 = HIDDEN_EWMH | HIDDEN_ICONIC | HIDDEN_UNMAPPED;
 /// Last emitted `WindowEvent::Occluded` edge; preserved across `set_visible` clears.
 const OCCLUDED_REPORTED: u8 = 1 << 3;
+pub(crate) const OCCLUDED_OBSCURED: u8 = 1 << 4; // VisibilityNotify VisibilityFullyObscured (2)
+const OCCLUDED_MASK: u8 = HIDDEN_MASK | OCCLUDED_OBSCURED;
 /// ICCCM §4.1.3.1 `WM_STATE` value for an iconified window.
 pub(crate) const WM_STATE_ICONIC: u32 = 3;
 
@@ -718,20 +720,20 @@ impl X11WindowInner {
     }
 }
 
-/// Updates one `HIDDEN_*` bit and reconciles `OCCLUDED_REPORTED`, returning `Some(occluded)`
-/// only when the effective hidden state differs from the last reported edge.
+/// Updates occlusion/hidden bits and reconciles `OCCLUDED_REPORTED`, returning `Some(occluded)`
+/// only when `OCCLUDED_MASK` differs from the last reported edge.
 pub(crate) fn update_hidden_flag(hidden_state: &AtomicU8, flag: u8, on: bool) -> Option<bool> {
     let mut prev = hidden_state.load(Ordering::Acquire);
     loop {
         let updated = if on { prev | flag } else { prev & !flag };
-        let now_hidden = (updated & HIDDEN_MASK) != 0;
+        let now_occluded = (updated & OCCLUDED_MASK) != 0;
         let was_reported = (prev & OCCLUDED_REPORTED) != 0;
-        let next = if now_hidden { updated | OCCLUDED_REPORTED } else { updated & !OCCLUDED_REPORTED };
+        let next = if now_occluded { updated | OCCLUDED_REPORTED } else { updated & !OCCLUDED_REPORTED };
         if next == prev {
             return None;
         }
         match hidden_state.compare_exchange_weak(prev, next, Ordering::AcqRel, Ordering::Acquire) {
-            Ok(_) => return (now_hidden != was_reported).then_some(now_hidden),
+            Ok(_) => return (now_occluded != was_reported).then_some(now_occluded),
             Err(cur) => prev = cur,
         }
     }

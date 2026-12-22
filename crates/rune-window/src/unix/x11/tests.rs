@@ -1,10 +1,12 @@
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use rune_x11::{
     Event as XrbEvent, ExtensionSet,
     xproto::{
         AtomEnum, CONFIGURE_NOTIFY_EVENT, ConfigureNotifyEvent, GetPropertyReply, MAP_NOTIFY_EVENT,
-        MapNotifyEvent, REPARENT_NOTIFY_EVENT, ReparentNotifyEvent,
+        MapNotifyEvent, REPARENT_NOTIFY_EVENT, ReparentNotifyEvent, UNMAP_NOTIFY_EVENT,
+        UnmapNotifyEvent, VISIBILITY_NOTIFY_EVENT, VisibilityNotifyEvent,
     },
 };
 
@@ -22,9 +24,14 @@ use super::cursor::plan_put_image_row_band;
 use super::dnd::MAX_DND_URI_LIST_BYTES;
 use super::event_loop::{restore_scratch, should_drain_ime};
 use super::events::{
-    apply_configure_notify_state, apply_map_notify_state, apply_reparent_notify_state,
+    MAP_CLEAR_OCCLUSION_MASK, VISIBILITY_FULLY_OBSCURED, apply_configure_notify_state,
+    apply_map_notify_state, apply_reparent_notify_state, apply_unmap_notify_state,
+    visibility_notify_obscured,
 };
-use super::window::inner::{clamp_hint_size, parse_net_wm_state_reply};
+use super::window::inner::{
+    HIDDEN_EWMH, HIDDEN_ICONIC, HIDDEN_MASK, HIDDEN_UNMAPPED, OCCLUDED_OBSCURED, clamp_hint_size,
+    parse_net_wm_state_reply, update_hidden_flag,
+};
 use super::window::{
     Visibility, X11WindowInner, X11WindowState, clamp_x11_coord_i16, clamp_x11_dim_u16,
     ime_spot_coords, outer_pos_from_extents, pack_net_wm_moveresize, window_center_point,
@@ -466,4 +473,109 @@ fn scratch_restore_reuses_caps_at_64_and_preserves_reentrant_slot() {
     assert!(should_drain_ime(false, 1, 0));
     assert!(should_drain_ime(false, 0, 1));
     assert!(should_drain_ime(true, 2, 3));
+}
+
+#[test]
+fn visibility_notify_obscured_tracks_occlusion_separately_from_minimized_and_clears_on_map_unmap() {
+    let client: u32 = 77;
+    let vis_ev = |state: u8| VisibilityNotifyEvent {
+        response_type: VISIBILITY_NOTIFY_EVENT,
+        sequence: 1,
+        window: client,
+        state,
+    };
+    assert!(!visibility_notify_obscured(&vis_ev(0))); // VisibilityUnobscured
+    assert!(!visibility_notify_obscured(&vis_ev(1))); // VisibilityPartiallyObscured
+    assert!(visibility_notify_obscured(&vis_ev(VISIBILITY_FULLY_OBSCURED)));
+
+    // Verify 32-byte wire parsing preserves the VisibilityNotify state byte at offset 8.
+    let mut wire = [0u8; 32];
+    wire[0] = VISIBILITY_NOTIFY_EVENT;
+    wire[4..8].copy_from_slice(&client.to_ne_bytes());
+    wire[8] = VISIBILITY_FULLY_OBSCURED;
+    match XrbEvent::parse(&wire, &ExtensionSet::default()).expect("parse VisibilityNotify") {
+        XrbEvent::VisibilityNotify(ev) => assert!(visibility_notify_obscured(&ev)),
+        other => panic!("expected VisibilityNotify, got {other:?}"),
+    }
+
+    // Fully obscured sets Occluded(true) once without flipping HIDDEN_MASK (is_minimized).
+    let hidden = AtomicU8::new(0);
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, true), Some(true));
+    assert_eq!(hidden.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+    assert_ne!(hidden.load(Ordering::Acquire) & OCCLUDED_OBSCURED, 0);
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, true), None);
+
+    // Partially obscured / unobscured clears OCCLUDED_OBSCURED and emits Occluded(false) once.
+    assert_eq!(
+        update_hidden_flag(&hidden, OCCLUDED_OBSCURED, visibility_notify_obscured(&vis_ev(1))),
+        Some(false),
+    );
+    assert_eq!(hidden.load(Ordering::Acquire), 0);
+    assert_eq!(
+        update_hidden_flag(&hidden, OCCLUDED_OBSCURED, visibility_notify_obscured(&vis_ev(0))),
+        None,
+    );
+
+    // Combined hidden + obscured stays occluded until every flag clears; HIDDEN_MASK stays exact.
+    assert_eq!(update_hidden_flag(&hidden, HIDDEN_EWMH, true), Some(true));
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, true), None);
+    assert_ne!(hidden.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+    assert_eq!(update_hidden_flag(&hidden, HIDDEN_EWMH, false), None);
+    assert_eq!(hidden.load(Ordering::Acquire) & HIDDEN_MASK, 0);
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, false), Some(false));
+    assert_eq!(hidden.load(Ordering::Acquire), 0);
+
+    // Synthetic and substructure UnmapNotify leave OCCLUDED_OBSCURED untouched.
+    let win_state = make_window_state(
+        1,
+        PhysicalSize::new(640, 480),
+        PhysicalPosition::new(0, 0),
+        Visibility::Yes,
+        false,
+        None,
+    );
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, true), Some(true));
+    let synth_unmap = UnmapNotifyEvent {
+        response_type: UNMAP_NOTIFY_EVENT | X11_SEND_EVENT_MASK,
+        sequence: 2,
+        event: client,
+        window: client,
+        from_configure: false,
+    };
+    assert_eq!(apply_unmap_notify_state(&win_state, &hidden, &synth_unmap), None);
+    assert_ne!(hidden.load(Ordering::Acquire) & OCCLUDED_OBSCURED, 0);
+    let child_unmap = UnmapNotifyEvent {
+        response_type: UNMAP_NOTIFY_EVENT,
+        event: client + 1,
+        ..synth_unmap
+    };
+    assert_eq!(apply_unmap_notify_state(&win_state, &hidden, &child_unmap), None);
+    assert_ne!(hidden.load(Ordering::Acquire) & OCCLUDED_OBSCURED, 0);
+
+    // External self-UnmapNotify replaces OCCLUDED_OBSCURED with HIDDEN_UNMAPPED without a
+    // duplicate Occluded(true) or spurious Occluded(false); MapNotify then clears to visible.
+    let self_unmap = UnmapNotifyEvent { event: client, ..child_unmap };
+    assert_eq!(apply_unmap_notify_state(&win_state, &hidden, &self_unmap), None);
+    assert_eq!(hidden.load(Ordering::Acquire) & OCCLUDED_OBSCURED, 0);
+    assert_ne!(hidden.load(Ordering::Acquire) & HIDDEN_UNMAPPED, 0);
+    assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), Some(false));
+    assert_eq!(hidden.load(Ordering::Acquire), 0);
+
+    // Direct MapNotify clear drops stale OCCLUDED_OBSCURED, unless HIDDEN_ICONIC remains set.
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, true), Some(true));
+    assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), Some(false));
+    assert_eq!(hidden.load(Ordering::Acquire), 0);
+    assert_eq!(update_hidden_flag(&hidden, HIDDEN_ICONIC | OCCLUDED_OBSCURED, true), Some(true));
+    assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), None);
+    assert_eq!(hidden.load(Ordering::Acquire) & OCCLUDED_OBSCURED, 0);
+    assert_eq!(update_hidden_flag(&hidden, HIDDEN_ICONIC, false), Some(false));
+
+    // Self-UnmapNotify after set_visible(false) (Visibility::No) also clears stale
+    // OCCLUDED_OBSCURED while keeping OCCLUDED_REPORTED pending until remap.
+    win_state.lock().unwrap().visibility = Visibility::No;
+    assert_eq!(update_hidden_flag(&hidden, OCCLUDED_OBSCURED, true), Some(true));
+    assert_eq!(apply_unmap_notify_state(&win_state, &hidden, &self_unmap), None);
+    assert_eq!(hidden.load(Ordering::Acquire) & (HIDDEN_MASK | OCCLUDED_OBSCURED), 0);
+    assert_eq!(update_hidden_flag(&hidden, MAP_CLEAR_OCCLUSION_MASK, false), Some(false));
+    assert_eq!(hidden.load(Ordering::Acquire), 0);
 }

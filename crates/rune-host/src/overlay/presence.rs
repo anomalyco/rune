@@ -35,7 +35,7 @@ impl Release {
     /// Takes no input and draws nothing. With [`Release::After`], its GPU surface goes at
     /// `release_at`.
     Hidden { release_at: Option<Instant> },
-    /// Takes input and draws. `occluded` (macOS): none of it is on screen, covered or on
+    /// Takes input and draws. `occluded`: none of it is on screen, covered or on
     /// sleeping displays.
     Shown { occluded: bool },
     /// Hidden by `OverlayHandle::fade_out`: takes no input but keeps drawing its exit until
@@ -128,7 +128,6 @@ impl Presence {
     /// Takes an occlusion reading; false when it doesn't apply: a fading-out panel reads as
     /// covered once its alpha nears zero, but it's still drawing its exit. A hidden overlay
     /// keeps none, and a show reads it again.
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     #[doc(hidden)] pub fn set_occluded(&mut self, covered: bool) -> bool {
         match self {
             Presence::FadingOut { .. } if covered => false,
