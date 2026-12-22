@@ -1,10 +1,8 @@
 //! X11 multi-MIME clipboard protocol helpers (`TARGETS`, `SAVE_TARGETS`, `INCR`,
 //! `SelectionClear`) and live `libxcb` clipboard owner/reader under `#[cfg(x11)]`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
-
-use rune_core::fx::{FxHashMap, FxHashSet};
 
 use super::mime::{self, MIME_TEXT_PLAIN, MIME_TEXT_UTF8, TEXT_ALIASES};
 use super::offer::{MIME_PASSWORD_HINT, SelectionKind, normalize_offered_types};
@@ -15,9 +13,9 @@ pub(crate) const MAX_DYNAMIC_ATOMS: usize = 512;
 /// Bounded bidirectional X11 atom cache whose pinned core protocol atoms are never evicted.
 #[derive(Debug, Default)]
 pub(crate) struct AtomCache {
-    core_atoms: FxHashSet<u32>,
+    core_atoms: HashSet<u32>,
     name_to_atom: HashMap<Arc<str>, u32>,
-    atom_to_name: FxHashMap<u32, Arc<str>>,
+    atom_to_name: HashMap<u32, Arc<str>>,
     dynamic: VecDeque<(Arc<str>, u32)>,
 }
 
@@ -348,8 +346,9 @@ pub(crate) fn x11_unwatched_incr_windows(
     if out.is_empty() {
         return out;
     }
-    let still_active: FxHashSet<u32> = remaining_windows.into_iter().collect();
+    let still_active: HashSet<u32> = remaining_windows.into_iter().collect();
     out.retain(|window| !still_active.contains(window));
+    out.sort_unstable();
     out
 }
 

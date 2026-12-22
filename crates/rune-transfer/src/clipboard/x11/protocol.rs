@@ -5,10 +5,10 @@
 mod owner;
 mod read;
 
+use std::collections::HashMap;
 use std::os::fd::AsRawFd;
 use std::time::{Duration, Instant};
 
-use rune_core::fx::FxHashMap;
 use rune_x11::{
     self as x11, Event as XEvent, XcbConn,
     xproto::{AtomEnum, CreateWindowAux, EventMask, PropMode, WindowClass},
@@ -68,7 +68,7 @@ pub(super) struct X11State {
     chunk_size: usize,
     atom_cache: AtomCache,
     owned: Option<OwnedOffer>,
-    incrs: FxHashMap<(u32, u32), ActiveIncr>,
+    incrs: HashMap<(u32, u32), ActiveIncr>,
     next_prop_slot: usize,
 }
 
@@ -152,7 +152,7 @@ impl X11State {
             chunk_size,
             atom_cache,
             owned: None,
-            incrs: FxHashMap::default(),
+            incrs: HashMap::new(),
             next_prop_slot: 0,
         })
     }

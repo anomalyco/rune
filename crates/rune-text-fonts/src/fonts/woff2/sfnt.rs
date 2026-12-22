@@ -1,10 +1,9 @@
 //! SFNT (TTF/OTF) and TrueType Collection (`ttcf`) table materialization and assembly for decoded
 //! WOFF2 streams.
 
+use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::rc::Rc;
-
-use rune_core::fx::FxHashMap;
 
 use super::{
     CollectionDirectory, HEAD_CHECKSUM_MAGIC, TTC_V2, TableEntry, Woff2Error, glyf, round4,
@@ -75,9 +74,9 @@ struct HmtxCacheKey {
 /// Caches reconstructed transformed tables (and patched `head` tables) across fonts in a WOFF2
 /// collection and enforces a strict cumulative reconstructed-bytes budget `<= max_bytes`.
 struct ReconstructionCache {
-    glyf: FxHashMap<(usize, usize), CachedGlyf>,
-    hmtx: FxHashMap<HmtxCacheKey, SharedBlob>,
-    head: FxHashMap<(usize, Option<u16>), SharedBlob>,
+    glyf: HashMap<(usize, usize), CachedGlyf>,
+    hmtx: HashMap<HmtxCacheKey, SharedBlob>,
+    head: HashMap<(usize, Option<u16>), SharedBlob>,
     charged_raw: Vec<bool>,
     used_bytes: usize,
     max_bytes: usize,
@@ -87,9 +86,9 @@ struct ReconstructionCache {
 impl ReconstructionCache {
     fn new(num_entries: usize, max_bytes: usize) -> Self {
         Self {
-            glyf: FxHashMap::default(),
-            hmtx: FxHashMap::default(),
-            head: FxHashMap::default(),
+            glyf: HashMap::new(),
+            hmtx: HashMap::new(),
+            head: HashMap::new(),
             charged_raw: vec![false; num_entries],
             used_bytes: 0,
             max_bytes,
@@ -470,7 +469,7 @@ pub fn assemble_collection(
     }
 
     // Deduplicate identical table payloads across fonts in the collection.
-    let mut shared_offsets: FxHashMap<PayloadKey, (usize, u32, usize)> = FxHashMap::default();
+    let mut shared_offsets: HashMap<PayloadKey, (usize, u32, usize)> = HashMap::new();
     let mut payloads: Vec<&[u8]> = Vec::new();
     let mut payload_off = cursor_off;
     for tables in &per_font {
