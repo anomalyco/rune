@@ -193,21 +193,19 @@ impl Highlighter {
     /// Cached certified [`rune::SharedSpans`] for `code`'s first 128 KiB in a single
     /// `SHARED_SPAN_CACHE` lookup, storing compact `ColorShared` when unweighted and
     /// `SharedCertified` otherwise so cache hits skip re-verification.
-    pub(crate) fn shared_certified_spans(
-        &self,
-        lang: Option<&str>,
-        code: &str,
-        theme: &SyntaxTheme,
-        offset: usize,
-    ) -> rune::SharedSpans {
+    pub(crate) fn shared_certified_spans(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> rune::SharedSpans {
+        self.shared_certified_spans_weighted(lang, code, theme, offset).0
+    }
+
+    fn shared_certified_spans_weighted(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> (rune::SharedSpans, bool) {
         if self.is_builtin() && !lang.is_some_and(known) {
             clear_builtin_provisional();
-            return rune::SharedSpans::EMPTY;
+            return (rune::SharedSpans::EMPTY, false);
         }
         let code = coloured_prefix(code);
         if code.is_empty() {
             if self.is_builtin() { clear_builtin_provisional(); }
-            return rune::SharedSpans::EMPTY;
+            return (rune::SharedSpans::EMPTY, false);
         }
         let theme_hash = hash_of(*theme);
         let cache_id = cache_id_with_web_gen(self.id);
@@ -215,33 +213,33 @@ impl Highlighter {
         match lookup_shared_spans(key, cache_id, lang, theme_hash, theme, offset, code) {
             Some((_, CachedThemedSpans::Both { color: spans, .. })) => {
                 if self.is_builtin() { clear_builtin_provisional(); }
-                return spans;
+                return (spans, false);
             }
             Some((_, CachedThemedSpans::Certified { spans, weighted }))
                 if weighted || spans.is_empty() || spans.is_color_shared() =>
             {
                 if self.is_builtin() { clear_builtin_provisional(); }
-                return spans;
+                return (spans, weighted);
             }
             Some((src, CachedThemedSpans::Certified { spans, .. })) => {
                 if self.is_builtin() { clear_builtin_provisional(); }
                 let full = spans.as_shared().map_or_else(|| Rc::from(spans.as_slice()), Rc::clone);
-                return promote_full_to_color(key, cache_id, lang, theme_hash, *theme, offset, src, full);
+                return (promote_full_to_color(key, cache_id, lang, theme_hash, *theme, offset, src, full), false);
             }
             #[cfg(test)]
             Some((_, CachedThemedSpans::Color(color))) => {
                 if self.is_builtin() { clear_builtin_provisional(); }
-                return rune::SharedSpans::from_color_shared(color);
+                return (rune::SharedSpans::from_color_shared(color), false);
             }
             #[cfg(test)]
             Some((_, CachedThemedSpans::Full { spans, weighted: true })) => {
                 if self.is_builtin() { clear_builtin_provisional(); }
-                return rune::SharedSpans::from_shared(spans);
+                return (rune::SharedSpans::from_shared(spans), true);
             }
             #[cfg(test)]
             Some((src, CachedThemedSpans::Full { spans: full, weighted: false })) => {
                 if self.is_builtin() { clear_builtin_provisional(); }
-                return promote_full_to_color(key, cache_id, lang, theme_hash, *theme, offset, src, full);
+                return (promote_full_to_color(key, cache_id, lang, theme_hash, *theme, offset, src, full), false);
             }
             None => {}
         }
@@ -258,16 +256,16 @@ impl Highlighter {
                 ThemedSpanEntry { id: cache_id, lang: lang.map(Into::into), theme_hash, theme: *theme, offset, src, spans: CachedThemedSpans::Certified { spans: spans.clone(), weighted } },
             );
         }
-        spans
+        (spans, weighted)
     }
 
     /// Cached themed spans for `code`'s first 128 KiB backed by [`Self::shared_certified_spans`].
     pub(crate) fn shared_themed_spans(&self, lang: Option<&str>, code: &str, theme: &SyntaxTheme, offset: usize) -> ThemedSpans {
-        let spans = self.shared_certified_spans(lang, code, theme, offset);
-        if let Some(color) = spans.as_color_shared() {
+        let (spans, weighted) = self.shared_certified_spans_weighted(lang, code, theme, offset);
+        if weighted {
+            ThemedSpans::Full(spans.as_shared().map_or_else(|| Rc::from([]), Rc::clone))
+        } else if let Some(color) = spans.as_color_shared() {
             ThemedSpans::Color(Rc::clone(color))
-        } else if let Some(full) = spans.as_shared() {
-            ThemedSpans::Full(Rc::clone(full))
         } else {
             ThemedSpans::Color(Rc::from([]))
         }

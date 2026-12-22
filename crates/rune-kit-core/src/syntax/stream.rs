@@ -186,21 +186,24 @@ pub(super) fn push_highlights(out: &mut Vec<Highlight>, capped: &mut bool, runs:
 }
 
 enum StreamSpanBuf {
-    Full { spans: rune::SharedSpans, rc: Option<Rc<[rune::Span]>> },
+    Full { spans: rune::SharedSpans, invalidated: bool, rc: Option<Rc<[rune::Span]>> },
     Color { spans: rune::SharedSpans, scratch: Vec<rune::ColorSpan>, rc: Option<Rc<[rune::ColorSpan]>> },
 }
 
 impl StreamSpanBuf {
     fn clear(&mut self) {
         match self {
-            Self::Full { spans, rc } => { spans.clear(); *rc = None; }
+            Self::Full { spans, invalidated, rc } => { spans.clear(); *invalidated = false; *rc = None; }
             Self::Color { spans, scratch, rc } => { spans.clear(); scratch.clear(); *rc = None; }
         }
     }
 
     fn truncate(&mut self, len: usize) {
         match self {
-            Self::Full { spans, rc } => if spans.truncate_certified(len) { *rc = None; },
+            Self::Full { spans, invalidated, rc } => {
+                if len == 0 { spans.clear(); *invalidated = false; *rc = None; }
+                else if spans.truncate_certified(len) { *invalidated = false; *rc = None; }
+            }
             Self::Color { spans, rc, .. } => if spans.truncate_color(len) { *rc = None; },
         }
     }
@@ -225,7 +228,7 @@ impl StreamSpanBuf {
 
     fn bytes(&self) -> usize {
         match self {
-            Self::Full { spans, rc } => {
+            Self::Full { spans, rc, .. } => {
                 spans.as_certified_rc().map_or(0, |r| r.capacity()) * size_of::<rune::Span>()
                     + rc.as_ref().map_or(0, |r| size_of_val(r.as_ref()))
             }
@@ -590,27 +593,24 @@ impl CachedStream {
         self.rc.get_or_insert_with(|| Rc::from(self.highlights.as_slice())).clone()
     }
 
-    fn ensure_full_spans(
-        &mut self,
-        theme: &SyntaxTheme,
-        offset: usize,
-    ) -> (&rune::SharedSpans, &mut Option<Rc<[rune::Span]>>) {
-        let slot = match &mut self.themed {
-            Some(t) if t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Full { .. }) => t,
-            slot => slot.insert(ThemedStreamSpans {
+    fn ensure_full_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> (&rune::SharedSpans, bool, &mut Option<Rc<[rune::Span]>>) {
+        if !self.themed.as_ref().is_some_and(|t| t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Full { .. })) {
+            self.themed = Some(ThemedStreamSpans {
                 theme: *theme,
                 offset,
-                buf: StreamSpanBuf::Full { spans: rune::SharedSpans::EMPTY, rc: None },
-            }),
-        };
-        let StreamSpanBuf::Full { spans, rc } = &mut slot.buf else { unreachable!() };
-        if spans.len() > self.highlights.len() { spans.clear(); *rc = None; }
+                buf: StreamSpanBuf::Full { spans: rune::SharedSpans::EMPTY, invalidated: false, rc: None },
+            });
+        }
+        let Some(slot) = self.themed.as_mut() else { unreachable!() };
+        let StreamSpanBuf::Full { spans, invalidated, rc } = &mut slot.buf else { unreachable!() };
+        if spans.len() > self.highlights.len() { spans.clear(); *invalidated = false; *rc = None; }
         let from = spans.len();
-        if from < self.highlights.len() {
+        if from < self.highlights.len() && !*invalidated {
             let tail = &self.highlights[from..];
             if spans.is_empty() {
                 let mut cert = rune::text::CertifiedSpans::with_capacity(self.highlights.len());
                 theme.append_certified_spans(tail, offset, &mut cert);
+                *invalidated = cert.is_empty() && cert.proof() == rune::text::SpanProof::UNCERTIFIED;
                 *spans = rune::SharedSpans::from_certified_rc(Rc::new(cert));
             } else {
                 spans.extend_certified_with(tail.len(), |push| {
@@ -634,11 +634,15 @@ impl CachedStream {
         if spans.as_certified_rc().is_some_and(|r| r.capacity() > LINE_SCRATCH_SHRINK_THRESHOLD && used.saturating_mul(4) < r.capacity()) {
             spans.shrink_certified_vec(used.saturating_mul(2).max(LINE_SCRATCH_SHRINK_THRESHOLD));
         }
-        (spans, rc)
+        (spans, *invalidated, rc)
     }
 
     fn certified_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> rune::text::CertifiedSpans {
-        self.ensure_full_spans(theme, offset).0.as_certified_rc().map_or_else(rune::text::CertifiedSpans::new, |r| (**r).clone())
+        let (spans, invalidated, _) = self.ensure_full_spans(theme, offset);
+        if let Some(r) = spans.as_certified_rc() { return (**r).clone(); }
+        let mut out = rune::text::CertifiedSpans::new();
+        if invalidated { out.invalidate_proof(); }
+        out
     }
 
     #[cfg(feature = "markdown")]
@@ -652,20 +656,20 @@ impl CachedStream {
         if let Some((spans, rc)) = self.ensure_color_spans(theme, offset) {
             return super::ThemedSpans::Color(rc.get_or_insert_with(|| Rc::from(spans.as_color_spans().unwrap_or(&[]))).clone());
         }
-        let (spans, rc) = self.ensure_full_spans(theme, offset);
+        let (spans, _, rc) = self.ensure_full_spans(theme, offset);
         super::ThemedSpans::Full(rc.get_or_insert_with(|| Rc::from(spans.as_slice())).clone())
     }
 
     fn ensure_color_spans(&mut self, theme: &SyntaxTheme, offset: usize) -> Option<(&rune::SharedSpans, &mut Option<Rc<[rune::ColorSpan]>>)> {
         if (theme.weight_mask() & self.syntax_mask) != 0 { return None; }
-        let slot = match &mut self.themed {
-            Some(t) if t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Color { .. }) => t,
-            slot => slot.insert(ThemedStreamSpans {
+        if !self.themed.as_ref().is_some_and(|t| t.theme == *theme && t.offset == offset && matches!(t.buf, StreamSpanBuf::Color { .. })) {
+            self.themed = Some(ThemedStreamSpans {
                 theme: *theme,
                 offset,
                 buf: StreamSpanBuf::Color { spans: rune::SharedSpans::EMPTY, scratch: Vec::new(), rc: None },
-            }),
-        };
+            });
+        }
+        let Some(slot) = self.themed.as_mut() else { unreachable!() };
         let StreamSpanBuf::Color { spans, scratch, rc } = &mut slot.buf else { unreachable!() };
         if spans.len() > self.highlights.len() { spans.clear(); *rc = None; }
         let from = spans.len();

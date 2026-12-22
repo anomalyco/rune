@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use crate::text::{CertifiedSpans, ColorSpan, Span, SpanProof};
 
-use super::{SealedSpanProof, SharedSpans, spans_already_flat};
+use super::{SealedColorSpans, SealedSpanProof, SharedSpans, spans_already_flat};
 
 impl SealedSpanProof {
     #[inline]
@@ -110,7 +110,7 @@ impl SharedSpans {
             }
             flat
         };
-        Self::ColorSharedVec(Rc::new(vec), SealedSpanProof::new(SpanProof::EMPTY, true))
+        Self::ColorSharedVec(SealedColorSpans { spans: Rc::new(vec), proof: SealedSpanProof::new(SpanProof::EMPTY, true) })
     }
 
     /// Returns the underlying `Rc<Vec<ColorSpan>>` when backed by `ColorSharedVec`.
@@ -118,7 +118,7 @@ impl SharedSpans {
     #[inline]
     pub fn as_color_shared_vec(&self) -> Option<&Rc<Vec<ColorSpan>>> {
         match self {
-            Self::ColorSharedVec(rc, _) => Some(rc),
+            Self::ColorSharedVec(s) => Some(&s.spans),
             _ => None,
         }
     }
@@ -129,7 +129,7 @@ impl SharedSpans {
         match (self, other) {
             (Self::Empty, Self::Empty) => true,
             (Self::ColorShared(a, _), Self::ColorShared(b, _)) => Rc::ptr_eq(a, b),
-            (Self::ColorSharedVec(a, _), Self::ColorSharedVec(b, _)) => Rc::ptr_eq(a, b),
+            (Self::ColorSharedVec(a), Self::ColorSharedVec(b)) => Rc::ptr_eq(&a.spans, &b.spans),
             (Self::SharedCertifiedVec(a, _), Self::SharedCertifiedVec(b, _)) => Rc::ptr_eq(a, b),
             (
                 Self::Shared(a) | Self::SharedCertified(a, _),
@@ -162,19 +162,21 @@ impl SharedSpans {
                 }
                 true
             }
-            Self::ColorSharedVec(rc, _) if Rc::strong_count(rc) == 1 && Rc::weak_count(rc) == 0 => {
-                let Self::ColorSharedVec(mut rc, _) = std::mem::replace(self, Self::Empty) else { unreachable!() };
-                let vec = Rc::get_mut(&mut rc).expect("unique ColorSharedVec Rc");
+            Self::ColorSharedVec(s) if Rc::strong_count(&s.spans) == 1 && Rc::weak_count(&s.spans) == 0 => {
+                let Self::ColorSharedVec(mut s) = std::mem::replace(self, Self::Empty) else { unreachable!() };
+                let vec = Rc::get_mut(&mut s.spans).expect("unique ColorSharedVec Rc");
                 f(vec);
                 let p = SpanProof::verify_color_spans(vec);
                 if p.is_sorted_disjoint() {
-                    *self = Self::ColorSharedVec(rc, SealedSpanProof::new(p, true));
+                    s.proof = SealedSpanProof::new(p, true);
+                    *self = Self::ColorSharedVec(s);
                     return true;
                 }
                 let flat = crate::text::flatten_color_spans(vec);
                 if !flat.is_empty() {
                     *vec = flat;
-                    *self = Self::ColorSharedVec(rc, SealedSpanProof::new(SpanProof::EMPTY, true));
+                    s.proof = SealedSpanProof::new(SpanProof::EMPTY, true);
+                    *self = Self::ColorSharedVec(s);
                 }
                 true
             }
@@ -196,11 +198,12 @@ impl SharedSpans {
                 if !SpanProof::verify_color_spans(delta).is_sorted_disjoint() {
                     return false;
                 }
-                *self = Self::ColorSharedVec(Rc::new(delta.to_vec()), SealedSpanProof::new(SpanProof::EMPTY, true));
+                *self = Self::ColorSharedVec(SealedColorSpans { spans: Rc::new(delta.to_vec()), proof: SealedSpanProof::new(SpanProof::EMPTY, true) });
                 true
             }
-            Self::ColorSharedVec(rc, _) => {
-                if rc.last().is_some_and(|s| delta[0].start < s.end)
+            Self::ColorSharedVec(s) => {
+                let rc = &mut s.spans;
+                if rc.last().is_some_and(|sp| delta[0].start < sp.end)
                     || !SpanProof::verify_color_spans(delta).is_sorted_disjoint()
                 {
                     return false;
@@ -224,7 +227,7 @@ impl SharedSpans {
                 let mut next = Vec::with_capacity(rc.len() + delta.len());
                 next.extend_from_slice(rc.as_ref());
                 next.extend_from_slice(delta);
-                *self = Self::ColorSharedVec(Rc::new(next), SealedSpanProof::new(SpanProof::EMPTY, true));
+                *self = Self::ColorSharedVec(SealedColorSpans { spans: Rc::new(next), proof: SealedSpanProof::new(SpanProof::EMPTY, true) });
                 true
             }
             _ => false,
@@ -236,13 +239,13 @@ impl SharedSpans {
     #[doc(hidden)]
     pub fn truncate_color(&mut self, len: usize) -> bool {
         match self {
-            Self::ColorSharedVec(rc, _) if len < rc.len() => {
+            Self::ColorSharedVec(s) if len < s.spans.len() => {
                 if len == 0 {
                     *self = Self::Empty;
-                } else if let Some(vec) = Rc::get_mut(rc) {
+                } else if let Some(vec) = Rc::get_mut(&mut s.spans) {
                     vec.truncate(len);
                 } else {
-                    *rc = Rc::new(rc[..len].to_vec());
+                    s.spans = Rc::new(s.spans[..len].to_vec());
                 }
                 true
             }
@@ -250,7 +253,7 @@ impl SharedSpans {
                 *self = if len == 0 {
                     Self::Empty
                 } else {
-                    Self::ColorSharedVec(Rc::new(rc[..len].to_vec()), SealedSpanProof::new(SpanProof::EMPTY, true))
+                    Self::ColorSharedVec(SealedColorSpans { spans: Rc::new(rc[..len].to_vec()), proof: SealedSpanProof::new(SpanProof::EMPTY, true) })
                 };
                 true
             }
@@ -261,8 +264,8 @@ impl SharedSpans {
     /// Shrinks excess capacity on a uniquely owned `ColorSharedVec` down to `min_cap`.
     #[doc(hidden)]
     pub fn shrink_color_vec(&mut self, min_cap: usize) {
-        if let Self::ColorSharedVec(rc, _) = self
-            && let Some(vec) = Rc::get_mut(rc)
+        if let Self::ColorSharedVec(s) = self
+            && let Some(vec) = Rc::get_mut(&mut s.spans)
             && vec.capacity() > min_cap
         {
             vec.shrink_to(min_cap);
@@ -282,8 +285,8 @@ impl SharedSpans {
         replacement: &[ColorSpan],
         delta: isize,
     ) -> Result<bool, ()> {
-        let Self::ColorSharedVec(rc, _) = self else { return Ok(false) };
-        let Some(vec) = Rc::get_mut(rc) else { return Ok(false) };
+        let Self::ColorSharedVec(s) = self else { return Ok(false) };
+        let Some(vec) = Rc::get_mut(&mut s.spans) else { return Ok(false) };
         if range.start > range.end || range.end > vec.len() {
             return Err(());
         }
@@ -431,7 +434,7 @@ impl SharedSpans {
                 t.spans = match self {
                     Self::Empty => Self::Empty,
                     Self::ColorShared(rc, p) => Self::ColorShared(rc, p),
-                    Self::ColorSharedVec(rc, p) => Self::ColorSharedVec(rc, p),
+                    Self::ColorSharedVec(s) => Self::ColorSharedVec(s),
                     Self::SharedCertified(rc, p) if p.0.is_sorted_disjoint() => Self::SharedCertified(rc, p),
                     Self::OwnedCertified(b, p) if p.0.is_sorted_disjoint() => Self::OwnedCertified(b, p),
                     Self::SharedCertifiedVec(rc, p) if p.0.is_sorted_disjoint() => Self::SharedCertifiedVec(rc, p),

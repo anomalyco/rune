@@ -2,13 +2,13 @@ use std::borrow::Cow;
 use std::rc::Rc;
 
 use rune::color::hex;
-use rune::text::reset_span_proof_stats;
+use rune::text::{SpanProof, reset_span_proof_stats};
 use rune::{Span, TextStyle};
 
 use crate::markdown::parser::parse_doc;
 use crate::markdown::render::{VerifiedStream, test_renderer};
 use crate::markdown::{Block, BlockMap, Dialect, Markdown, MarkdownStyle, StreamSourceKey};
-use crate::syntax::{Syntax, SyntaxTheme, ThemedSpans, reset_stream_prefix_hash_calls, rest_syntax_cache};
+use crate::syntax::{Highlighter, Syntax, SyntaxTheme, ThemedSpans, reset_stream_prefix_hash_calls, rest_syntax_cache};
 
 #[test]
 fn markdown_for_stream_skips_syntax_prefix_rehash_and_reuses_weighted_open_fence_spans() {
@@ -140,9 +140,12 @@ fn shared_syntax_spans_reuses_certified_vec_in_place_and_skips_reverify_on_hits(
         drop(r.code(code, Some(&sources[0]), None, false));
         r.shared_syntax_spans(code, Some(&sources[0]), None).expect("streaming spans")
     };
-    let s1 = "```rust\nlet alpha = 1;\nlet beta = 2;\n";
-    let s2 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n";
-    let s3 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\n";
+    // Include an unfinished tail token so `push_code` keeps `src.coloured` at the last `\n`
+    // (no trailing-newline strip), leaving the entire highlighted prefix settled.
+    let s1 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet cur";
+    let s1_mid = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet current = 3";
+    let s2 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet next";
+    let s3 = "```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\nlet delta = 4;\nlet tail";
     let sp1 = render_open(s1, &plain_style);
     let s1_len = sp1.len();
     assert!(s1_len > 0);
@@ -150,7 +153,7 @@ fn shared_syntax_spans_reuses_certified_vec_in_place_and_skips_reverify_on_hits(
     drop(sp1);
 
     reset_span_proof_stats();
-    let sp1_again = render_open(s1, &plain_style);
+    let sp1_again = render_open(s1_mid, &plain_style);
     let st_repeat = reset_span_proof_stats();
     assert_eq!(st_repeat.converted, 0);
     assert_eq!(st_repeat.classified, 0);
@@ -177,6 +180,26 @@ fn shared_syntax_spans_reuses_certified_vec_in_place_and_skips_reverify_on_hits(
     assert!(sp3.len() > snap2.len());
     drop((sp2, sp3));
 
+    // Newline-terminated open fences have their final `\n` stripped by `push_code`, so the prior
+    // trailing line stays unsettled and is truncated + reconverted alongside the new line while
+    // keeping line 1 settled and reusing the same `Rc<Vec<ColorSpan>>` in place.
+    rest_syntax_cache();
+    let line1_len = render_open("```rust\nlet alpha = 1;\nlet x", &plain_style).len();
+    assert!(line1_len > 0 && line1_len < s1_len);
+    rest_syntax_cache();
+    let eol1 = render_open("```rust\nlet alpha = 1;\nlet beta = 2;\n", &plain_style);
+    let eol1_ptr = Rc::as_ptr(eol1.as_color_shared_vec().expect("ColorSharedVec")) as usize;
+    drop(eol1);
+    reset_span_proof_stats();
+    let eol2 = render_open("```rust\nlet alpha = 1;\nlet beta = 2;\nlet gamma = 3;\n", &plain_style);
+    let st_eol = reset_span_proof_stats();
+    let tail_reconverted = (eol2.len() - line1_len) as u64;
+    assert!(tail_reconverted < eol2.len() as u64);
+    assert_eq!(st_eol.converted, tail_reconverted);
+    assert_eq!(st_eol.classified, tail_reconverted);
+    assert_eq!(Rc::as_ptr(eol2.as_color_shared_vec().expect("ColorSharedVec")) as usize, eol1_ptr);
+    drop(eol2);
+
     // 3. Streaming weighted fence reuses SharedCertifiedVec when unique and CoW-clones when shared.
     rest_syntax_cache();
     let w1 = render_open(s1, &weighted_style);
@@ -192,6 +215,18 @@ fn shared_syntax_spans_reuses_certified_vec_in_place_and_skips_reverify_on_hits(
     let w3 = render_open(s3, &weighted_style);
     assert!(!w3.ptr_eq(&w2));
     assert_eq!(w2.as_slice(), w2_snap.as_slice());
+
+    // 4. u32::MAX offset overflow preserves invalidation on streaming CertifiedSpans and returns
+    //    None from shared_color_spans when a weighted token overflows to empty.
+    rest_syntax_cache();
+    let hl = Highlighter::builtin();
+    let overflow_src = "let a = 1;\nlet b = 2;\n";
+    let ov1 = hl.certified_spans_streaming(Some("rust"), overflow_src, &weighted, u32::MAX as usize);
+    assert!(ov1.is_empty() && ov1.proof() == SpanProof::UNCERTIFIED);
+    let ov2 = hl.certified_spans_streaming(Some("rust"), overflow_src, &weighted, u32::MAX as usize);
+    assert!(ov2.is_empty() && ov2.proof() == SpanProof::UNCERTIFIED);
+    assert!(hl.shared_color_spans(Some("rust"), overflow_src, &weighted, u32::MAX as usize).is_none());
+    assert!(hl.shared_color_spans(Some("rust"), overflow_src, &weighted, u32::MAX as usize).is_none());
 
     rest_syntax_cache();
 }
