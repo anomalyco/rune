@@ -78,3 +78,13 @@ pub(super) fn mix_and_hash(
     });
     hash_slot_gens(mask, slot_gens)
 }
+
+/// Returns `true` when `t` recorded spatial dependencies whose `slot_gen` fold no longer matches
+/// `rendered_sig` (`O(1)` when `rendered_spatial_mask` is empty).
+#[inline]
+pub(crate) fn target_spatial_stale(renderer: &crate::Renderer, t: &crate::layers::Target) -> bool {
+    !is_empty(&t.rendered_spatial_mask)
+        && t.rendered_sig.is_none_or(|sig| {
+            sig.spatial_hash != hash_slot_gens(&t.rendered_spatial_mask, renderer.spatial_slot_gens())
+        })
+}

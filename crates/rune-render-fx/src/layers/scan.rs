@@ -46,7 +46,6 @@ pub struct LayerRenderSig {
     hash: (u64, u64),
 }
 
-#[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!(std::mem::size_of::<LayerRenderSig>() == 80);
     assert!(std::mem::size_of::<Option<LayerRenderSig>>() == 80);

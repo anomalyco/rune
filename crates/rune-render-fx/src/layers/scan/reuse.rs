@@ -14,6 +14,7 @@ use crate::layers::cutout::InlineCutout;
 use crate::layers::plan::{Layer, bucket_of, rect_of};
 
 mod spatial;
+pub(crate) use spatial::target_spatial_stale;
 
 type ComputedSig = (LayerRenderSig, u64, spatial::SpatialMask);
 
@@ -24,6 +25,24 @@ const REUSE_ANCESTOR_SKIP: u8 = 3;
 const REUSE_STACK: usize = 16;
 const MAX_FULL_SALVAGE_PENDING: usize = 64;
 const LARGE_SALVAGE_RADIUS: usize = 16;
+
+/// Arms `t` to encode `sig_and_mask` on this frame, leaving `encode_sync` unconfirmed until submit.
+#[inline]
+fn arm_target_sig(t: &mut Target, sig_and_mask: Option<ComputedSig>, ctx: descriptor::DescriptorCtx) {
+    let (sig, image_mask, spatial_mask) = match sig_and_mask {
+        Some((s, m, sm)) => (Some(s), m, sm),
+        None => (None, 0, spatial::EMPTY_MASK),
+    };
+    t.skip_render = false;
+    t.rendered_sig = sig;
+    t.rendered_image_mask = image_mask;
+    t.rendered_spatial_mask = spatial_mask;
+    t.encoded_lost_gen = ctx.lost_gen;
+    t.encoded_error_gen = ctx.error_gen;
+    *t.mips_valid.get_mut() = false;
+    *t.child_mip_degraded.get_mut() = false;
+    t.encode_sync.invalidate();
+}
 
 #[inline]
 fn ancestor_marked_skip(plan: &[Layer], states: &[u8], index: usize) -> bool {
@@ -437,19 +456,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
                 }
                 REUSE_PENDING => {
                     if let Some(t) = layers.targets[index].as_mut() {
-                        let (sig, image_mask, spatial_mask) = match sigs[index] {
-                            Some((s, m, sm)) => (Some(s), m, sm),
-                            None => (None, 0, spatial::EMPTY_MASK),
-                        };
-                        t.skip_render = false;
-                        t.rendered_sig = sig;
-                        t.rendered_image_mask = image_mask;
-                        t.rendered_spatial_mask = spatial_mask;
-                        t.encoded_lost_gen = ctx.lost_gen;
-                        t.encoded_error_gen = ctx.error_gen;
-                        *t.mips_valid.get_mut() = false;
-                        *t.child_mip_degraded.get_mut() = false;
-                        t.encode_sync.invalidate();
+                        arm_target_sig(t, sigs[index], ctx);
                     }
                 }
                 _ => {}
@@ -458,9 +465,9 @@ impl LayersScanReuseFxExt for crate::Renderer {
     }
 
     /// Refreshes `skip_render` on the unchanged-layer fast path (`layers_kept == true`) so
-    /// already-encoded uncached targets stay skipped while atlas/image/globals mutations or
-    /// unconfirmed descriptors (e.g. held/late-submitted encoders) re-upload and re-render.
-    fn sync_kept_layer_reuse(&mut self, staging: &rune_staging::Staging) {
+    /// already-encoded uncached targets stay skipped while atlas/image/spatial/globals mutations
+    /// re-render and re-seed their unconfirmed signature so reuse recovers once submitted.
+    fn sync_kept_layer_reuse(&mut self, instances: &[Instance], staging: &rune_staging::Staging) {
         let format = self.layer_format();
         let srgb_blend = self.srgb_blend;
         let fade_stops = [
@@ -486,8 +493,9 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         layers.slabs.reupload_quad_if_unconfirmed(t.slab_slot.index(), ctx, &mut core.descriptor_commit);
                     }
                 }
-                Some(Disposition::Render { cache: None, .. }) => {
+                Some(Disposition::Render { rect, cache: None }) => {
                     let ancestor_skip = self.ancestor_skip_render(index);
+                    let mut reseed = false;
                     let core = &mut self.layers;
                     let layers = core.fx.layers_mut().unwrap();
                     let Some(t) = layers.targets[index].as_mut() else { continue; };
@@ -509,20 +517,23 @@ impl LayersScanReuseFxExt for crate::Renderer {
                         if valid && confirmed {
                             t.skip_render = true;
                         } else if valid {
-                            t.skip_render = false;
-                            t.encoded_lost_gen = ctx.lost_gen;
-                            t.encoded_error_gen = ctx.error_gen;
-                            *t.mips_valid.get_mut() = false;
-                            *t.child_mip_degraded.get_mut() = false;
-                            t.encode_sync.invalidate();
+                            let cur = t.rendered_sig.map(|s| (s, t.rendered_image_mask, t.rendered_spatial_mask));
+                            arm_target_sig(t, cur, ctx);
                         } else {
                             t.invalidate_render_reuse();
+                            reseed = true;
                         }
                     }
                     if !t.skip_render {
                         layers.slabs.reupload_projection_if_unconfirmed(slot, ctx, &mut core.descriptor_commit);
                     }
                     layers.slabs.reupload_quad_if_unconfirmed(slot, ctx, &mut core.descriptor_commit);
+                    if reseed {
+                        let sig_and_mask = self.compute_layer_render_sig(index, rect, instances);
+                        if let Some(t) = self.layers.fx.layers_mut().unwrap().targets[index].as_mut() {
+                            arm_target_sig(t, sig_and_mask, ctx);
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -583,7 +594,7 @@ impl LayersScanReuseFxExt for crate::Renderer {
 #[allow(dead_code, clippy::too_many_arguments, clippy::type_complexity)]
 pub(crate) trait LayersScanReuseFxExt {
     fn update_layer_render_reuse(&mut self, p0: &[Instance], p1: &rune_staging::Staging);
-    fn sync_kept_layer_reuse(&mut self, p0: &rune_staging::Staging);
+    fn sync_kept_layer_reuse(&mut self, p0: &[Instance], p1: &rune_staging::Staging);
 }
 
 impl LayersScanReusePrivFxExt for crate::Renderer {

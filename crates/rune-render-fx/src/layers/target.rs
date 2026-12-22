@@ -56,7 +56,7 @@ pub struct Target {
     /// current frame may reuse it without re-rendering.
     pub rendered_sig: Option<scan::LayerRenderSig>,
     pub rendered_image_mask: u64,
-    pub(crate) rendered_spatial_mask: [u64; 4],
+    pub rendered_spatial_mask: [u64; 4],
     pub encoded_lost_gen: u64,
     pub encoded_error_gen: u64,
     pub encode_sync: std::sync::Arc<encode::TargetEncodeSync>,

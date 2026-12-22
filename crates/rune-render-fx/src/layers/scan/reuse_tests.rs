@@ -693,56 +693,88 @@ fn spatial_id_layer_reuses_unchanged_and_invalidates_on_slot_chain_or_shrink() {
     draw_submit(&mut renderer);
     assert_eq!(renderer.layer_encode_passes.load(Ordering::Relaxed), before);
 
-    // Frame 3: mutating unrelated sid 2 invalidates only target 2 on kept-layer sync.
+    // Frame 3: mutating sid 2 while all 3 targets have `skip_render == true` is flagged before
+    // prepare by `unconfirmed_extra_passes`, and kept-layer sync invalidates/re-seeds only target 2.
     nodes[2].offset = [20.0, 0.0];
     renderer.set_spatial_nodes(&nodes);
+    assert_eq!(renderer.layer_stats().extra_passes, 0, "layer_stats reflects last prepared frame");
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
     renderer.next_instances(3, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
     assert_eq!(renderer.layers_fx().prepares, prepares1);
     assert!(renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
     assert!(!renderer.layers_fx().targets[2].as_ref().unwrap().skip_render);
+    assert!(renderer.layers_fx().targets[2].as_ref().unwrap().rendered_sig.is_some());
+    assert!(!renderer.layers_fx().targets[2].as_ref().unwrap().encode_sync.is_confirmed());
     assert!(renderer.layers_fx().targets[3].as_ref().unwrap().skip_render);
     assert_eq!(renderer.layer_stats().extra_passes, 1);
-    draw_submit(&mut renderer);
-
-    // Frame 4: touch sibling to re-seed target 2 (targets 1 & 3 stay skipped), then verify
-    // `unconfirmed_extra_passes` reacts to sid 2 mutation.
-    scene[1].fill = [0.3, 0.3, 0.9, 1.0];
-    renderer.next_instances(4, None, &scene);
-    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
-    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1);
-    draw_submit(&mut renderer);
-    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
-    nodes[2].offset = [24.0, 0.0];
-    renderer.set_spatial_nodes(&nodes);
     assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
 
-    // Frame 5: mutating sid 1 invalidates both target 1 and child target 3 (fade_parent = 1).
-    nodes[1].offset = [14.0, 0.0];
-    renderer.set_spatial_nodes(&nodes);
-    renderer.next_instances(5, None, &scene);
+    // Frame 4 (aborted/unsubmitted frame 3): target 2 must stay unskipped until drawn & submitted.
+    renderer.next_instances(4, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
-    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1);
-    for idx in 1..=3 {
-        assert!(!renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
-    }
-    assert_eq!(renderer.layer_stats().extra_passes, 3);
-    draw_submit(&mut renderer);
-
-    // Frame 6: re-seed all 3, then shrink via `set_spatial_nodes(&[])` -> immediate invalidation.
-    scene[1].fill = [0.4, 0.4, 0.4, 1.0];
-    renderer.next_instances(6, None, &scene);
-    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert!(!renderer.layers_fx().targets[2].as_ref().unwrap().skip_render);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 1);
     draw_submit(&mut renderer);
     assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+
+    // Frame 5: immediately stationary after scrolling with unchanged instances (0 sibling edits)
+    // recovers `skip_render == true` on target 2 without forcing a re-plan.
+    renderer.next_instances(5, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    for idx in 1..=3 {
+        assert!(renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
+    }
+    let before_recover = renderer.layer_encode_passes.load(Ordering::Relaxed);
+    draw_submit(&mut renderer);
+    assert_eq!(renderer.layer_encode_passes.load(Ordering::Relaxed), before_recover);
+
+    // Frame 6: mutating sid 1 while skipped flags both target 1 and child target 3 (fade_parent = 1)
+    // pre-prepare, leaves target 2 skipped, and recovers reuse on the next stationary frame.
+    nodes[1].offset = [14.0, 0.0];
+    renderer.set_spatial_nodes(&nodes);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 2);
+    renderer.next_instances(6, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert!(!renderer.layers_fx().targets[1].as_ref().unwrap().skip_render);
+    assert!(renderer.layers_fx().targets[2].as_ref().unwrap().skip_render);
+    assert!(!renderer.layers_fx().targets[3].as_ref().unwrap().skip_render);
+    assert_eq!(renderer.layer_stats().extra_passes, 2);
+    draw_submit(&mut renderer);
+    assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 0);
+
+    // Frame 7: stationary after parent-chain scroll recovers all 3 `skip_render == true`.
+    renderer.next_instances(7, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    for idx in 1..=3 {
+        assert!(renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
+    }
+
+    // Frame 8: shrink via `set_spatial_nodes(&[])` flags all 3 skipped targets and fails closed.
     renderer.set_spatial_nodes(&[]);
     assert_eq!(crate::layers::rest::unconfirmed_extra_passes(&renderer), 3);
-    renderer.next_instances(7, None, &scene);
+    renderer.next_instances(8, None, &scene);
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
     for idx in 1..=3 {
         assert!(!renderer.layers_fx().targets[idx].as_ref().unwrap().skip_render);
         assert!(renderer.layers_fx().targets[idx].as_ref().unwrap().rendered_sig.is_none());
     }
+
+    // Frames 9-10: regrowing the table re-seeds on kept-layer sync and recovers reuse next frame.
+    renderer.set_spatial_nodes(&nodes);
+    renderer.next_instances(9, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    draw_submit(&mut renderer);
+    renderer.next_instances(10, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, size);
+    assert_eq!(renderer.layers_fx().prepares, prepares1);
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
 
     // Opening `Kind::Layer` marker with `spatial_id != 0` tracks slot 1 and invalidates on shrink
     // even when slot 1 held `IDENTITY` bytes.
