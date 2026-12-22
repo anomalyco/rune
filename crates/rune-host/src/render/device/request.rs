@@ -77,7 +77,7 @@ impl Gpu {
             Err(DisplayDeviceError::NoHardwareAdapter(msg)) => {
                 Err(DisplayDeviceError::NoHardwareAdapter(msg))
             }
-            Err(DisplayDeviceError::Failed(error)) if can_switch_backend => {
+            Err(DisplayDeviceError::NoAdapter(error) | DisplayDeviceError::Failed(error)) if can_switch_backend => {
                 Self::try_picked_once(
                     switch_backend(&error),
                     None,
@@ -143,7 +143,7 @@ impl Gpu {
             )
         };
         if report_pick_failure
-            && let Err(DisplayDeviceError::Failed(error)) = &result
+            && let Err(DisplayDeviceError::NoAdapter(error) | DisplayDeviceError::Failed(error)) = &result
         {
             crate::gpu::pick::report_failure(error);
         }
@@ -181,7 +181,12 @@ impl Gpu {
             }
             Err(crate::gpu::pick::PickError::Unavailable(error)) => {
                 *report_pick_failure = true;
+                // On Windows, `dxgi::pick` also reports transient hardware probe errors
+                // (such as `E_OUTOFMEMORY` and `DXGI_ERROR_DEVICE_REMOVED`) as `Unavailable`.
+                #[cfg(target_os = "windows")]
                 return Err(DisplayDeviceError::Failed(error));
+                #[cfg(not(target_os = "windows"))]
+                return Err(DisplayDeviceError::NoAdapter(error));
             }
         };
         let policy = pick.policy();

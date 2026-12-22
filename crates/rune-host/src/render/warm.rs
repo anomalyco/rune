@@ -153,7 +153,7 @@ type CheckWarmedFn = Box<dyn FnOnce(&Warmed) -> bool + Send>;
         owner,
         move |owner| match make_owned(features, owner, false) {
             BuildOutcome::Ready(warmed) => Some(warmed),
-            BuildOutcome::NoHardwareAdapter | BuildOutcome::Failed => None,
+            BuildOutcome::NoHardwareAdapter | BuildOutcome::NoAdapter | BuildOutcome::Failed => None,
         },
         prepare,
     );
@@ -377,6 +377,12 @@ fn make_owned(
         }
         adapter_probe::DisplayDeviceDecision::DeferredPreDisplay => {
             return BuildOutcome::Failed;
+        }
+        adapter_probe::DisplayDeviceDecision::NoAdapter(err) => {
+            if let Some(owner) = &owner {
+                let _ = owner.record_failure(GpuFailureKind::InitFailed, err);
+            }
+            return BuildOutcome::NoAdapter;
         }
         adapter_probe::DisplayDeviceDecision::Failed(err) => {
             if let Some(owner) = &owner {

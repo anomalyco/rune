@@ -96,7 +96,7 @@ fn url_callback_delivery_handles_covered_minimized_hidden_drawable_and_terminal_
         UrlCallbackDelivery::Hidden,
     );
 
-    // Covered, minimized, or backing-off shown windows deliver immediately via covered_frame.
+    // Covered or minimized shown windows deliver immediately via covered_frame (even if also backing off).
     assert_eq!(
         decide_url_callback_delivery(false, false, true, true, false, false),
         UrlCallbackDelivery::CoveredFrame,
@@ -106,8 +106,19 @@ fn url_callback_delivery_handles_covered_minimized_hidden_drawable_and_terminal_
         UrlCallbackDelivery::CoveredFrame,
     );
     assert_eq!(
-        decide_url_callback_delivery(false, false, true, false, false, true),
+        decide_url_callback_delivery(false, false, true, true, false, true),
         UrlCallbackDelivery::CoveredFrame,
+    );
+    assert_eq!(
+        decide_url_callback_delivery(false, false, true, false, true, true),
+        UrlCallbackDelivery::CoveredFrame,
+    );
+
+    // Uncovered, non-minimized shown windows pacing in backing_off use BackoffWake instead of
+    // CoveredFrame so live_visible is not cleared while delivering the callback.
+    assert_eq!(
+        decide_url_callback_delivery(false, false, true, false, false, true),
+        UrlCallbackDelivery::BackoffWake,
     );
 
     // Shown drawable windows (focused or unfocused) request a redraw with a stall-bounded

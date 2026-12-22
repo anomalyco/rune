@@ -532,3 +532,106 @@ fn warm_gpu_with_bails_when_discarded_while_waiting_on_hardware_only_build() {
     assert_eq!(slot.take(), Some(55));
     assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
 }
+
+#[test]
+fn no_adapter_is_distinguished_from_transient_failure_and_never_poisons_slot() {
+    assert_eq!(
+        classify_display_device::<u32>(
+            Err(DisplayDeviceError::NoAdapter("no vulkan".into())),
+            true,
+            false,
+        ),
+        DisplayDeviceDecision::NoAdapter("no vulkan".into()),
+    );
+    assert_eq!(
+        classify_display_device::<u32>(
+            Err(DisplayDeviceError::NoAdapter("no vulkan".into())),
+            false,
+            false,
+        ),
+        DisplayDeviceDecision::NoAdapter("no vulkan".into()),
+    );
+    // Pre-display Linux warm-up still defers when GL has not been probed yet.
+    assert_eq!(
+        classify_display_device::<u32>(
+            Err(DisplayDeviceError::NoAdapter("no vulkan".into())),
+            true,
+            true,
+        ),
+        DisplayDeviceDecision::DeferredPreDisplay,
+    );
+    assert_eq!(
+        DisplayDeviceError::NoAdapter("missing".into()).into_message(),
+        "missing",
+    );
+
+    let linger = Duration::from_secs(30);
+    let slot = Arc::new(WarmSlot::<u32, _>::new(Arc::new(FakeClock::new(crate::time::now()))));
+
+    for hardware_only in [true, false] {
+        let sig = Signal::new();
+        let s = Arc::clone(&sig);
+        WarmSlot::warm_then_checked(
+            Arc::clone(&slot),
+            linger,
+            hardware_only,
+            || BuildOutcome::NoAdapter,
+            Some,
+            move |outcome| s.fire(outcome),
+        )
+        .unwrap();
+        assert_eq!(sig.wait(), WarmOutcome::NoAdapter, "hardware_only={hardware_only}");
+    }
+
+    // Transient failure stays distinct from NoAdapter.
+    let sig_fail = Signal::new();
+    let sf = Arc::clone(&sig_fail);
+    WarmSlot::warm_then_checked(
+        Arc::clone(&slot),
+        linger,
+        true,
+        || BuildOutcome::Failed,
+        Some,
+        move |outcome| sf.fire(outcome),
+    )
+    .unwrap();
+    assert_eq!(sig_fail.wait(), WarmOutcome::Failed);
+
+    // Discarding an in-flight NoAdapter build downgrades it to Failed.
+    let gate = Gate::new();
+    let g = Arc::clone(&gate);
+    let sig_disc = Signal::new();
+    let sd = Arc::clone(&sig_disc);
+    WarmSlot::warm_then_checked(
+        Arc::clone(&slot),
+        linger,
+        true,
+        move || {
+            g.enter_and_wait();
+            BuildOutcome::NoAdapter
+        },
+        Some,
+        move |outcome| sd.fire(outcome),
+    )
+    .unwrap();
+    gate.wait_entered();
+    slot.discard();
+    gate.release();
+    assert_eq!(sig_disc.wait(), WarmOutcome::Failed);
+
+    // Subsequent build succeeds without slot poisoning.
+    let sig_ok = Signal::new();
+    let so = Arc::clone(&sig_ok);
+    WarmSlot::warm_then_checked(
+        Arc::clone(&slot),
+        linger,
+        false,
+        || BuildOutcome::Ready(7),
+        Some,
+        move |outcome| so.fire(outcome),
+    )
+    .unwrap();
+    assert_eq!(sig_ok.wait(), WarmOutcome::Ready);
+    assert_eq!(slot.take(), Some(7));
+    assert_eq!(slot.shutdown(Duration::from_secs(10)), ShutdownOutcome::Drained);
+}

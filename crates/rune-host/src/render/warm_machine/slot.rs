@@ -468,6 +468,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             let (mut made, finish_kind) = match make() {
                 BuildOutcome::Ready(val) => (Some(val), BuildFinish::Ready),
                 BuildOutcome::NoHardwareAdapter => (None, BuildFinish::NoHardwareAdapter),
+                BuildOutcome::NoAdapter => (None, BuildFinish::NoAdapter),
                 BuildOutcome::Failed => (None, BuildFinish::Failed),
             };
             let mut prepare_ok = true;
@@ -486,8 +487,10 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             inner.running_hardware_only = false;
             let recorded = if made.is_some() && !was_discarded {
                 BuildFinish::Ready
-            } else if finish_kind == BuildFinish::NoHardwareAdapter && !was_discarded {
-                BuildFinish::NoHardwareAdapter
+            } else if !was_discarded
+                && matches!(finish_kind, BuildFinish::NoHardwareAdapter | BuildFinish::NoAdapter)
+            {
+                finish_kind
             } else {
                 BuildFinish::Failed
             };
@@ -602,9 +605,13 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
             if inner.state.is_stopped() {
                 return;
             }
-            let no_hw = hardware_only
-                && joined_seq.is_some()
-                && inner.last_build == joined_seq.map(|s| (s, BuildFinish::NoHardwareAdapter));
+            let last_finish = joined_seq
+                .and_then(|s| inner.last_build.filter(|(seq, _)| *seq == s).map(|(_, f)| f));
+            let miss_outcome = match last_finish {
+                Some(BuildFinish::NoHardwareAdapter) if hardware_only => WarmOutcome::NoHardwareAdapter,
+                Some(BuildFinish::NoAdapter) => WarmOutcome::NoAdapter,
+                _ => WarmOutcome::Failed,
+            };
             let keep = match inner.state {
                 State::Parked { until, .. } => {
                     let now = slot.clock.now();
@@ -633,7 +640,7 @@ impl<T: Send + 'static, C: Clock + 'static> WarmSlot<T, C> {
                 done(if settle.stored { WarmOutcome::Ready } else { WarmOutcome::Failed });
                 slot.wait_for_surface(slot.lock());
             } else if !slot.is_stopped() {
-                done(if no_hw { WarmOutcome::NoHardwareAdapter } else { WarmOutcome::Failed });
+                done(miss_outcome);
             }
         })?;
         Ok(())

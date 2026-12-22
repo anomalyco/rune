@@ -59,6 +59,8 @@ impl Clock for SystemClock {
     Ready(T),
     /// A `hardware_only` probe found only software adapters and stopped before `request_device`.
     NoHardwareAdapter,
+    /// No qualifying GPU adapter was available (missing drivers or zero matching adapters).
+    NoAdapter,
     /// Build failed or was cancelled.
     Failed,
 }
@@ -69,6 +71,7 @@ impl Clock for SystemClock {
 #[doc(hidden)] pub enum BuildFinish {
     Ready,
     NoHardwareAdapter,
+    NoAdapter,
     Failed,
 }
 
@@ -81,7 +84,9 @@ impl Clock for SystemClock {
     /// A `hardware_only` build rejected software-only adapters before `request_device` and
     /// shader compilation, leaving the slot clean for other windows or explicit software work.
     NoHardwareAdapter,
-    /// No device could be built (missing drivers, transient failure, or lost device).
+    /// No qualifying GPU adapter was available (missing drivers or zero matching adapters).
+    NoAdapter,
+    /// No device could be built (transient failure, cancellation, or lost device).
     Failed,
 }
 

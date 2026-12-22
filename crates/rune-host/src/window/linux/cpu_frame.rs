@@ -259,10 +259,6 @@ impl CpuFrameBackend for LinuxCpuFrame {
         if !owed && !state.resizing && l.backing_off(crate::time::now()) { return Gate::Skip; }
         l.timer_frame.drawn();
         let meter_paced = l.paced_for_stats();
-        if !host.life.covered() && !minimized && !host.app.rt().live_visible() {
-            host.app.set_live_visible(true);
-            host.app.rt_mut().settle_reveal();
-        }
         state.finish_gate(host, false, owed, meter_paced, backing_mismatch)
     }
 

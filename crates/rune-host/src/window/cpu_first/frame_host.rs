@@ -6,7 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use winit::window::Window;
 
-use super::gate::{CpuLoopStepGuard, evaluate_cpu_gate, settle_cache_counts, try_cpu_loop_step};
+use super::gate::{
+    CpuLoopStepGuard, evaluate_cpu_gate, restore_cpu_live_visible, settle_cache_counts,
+    try_cpu_loop_step,
+};
 use crate::frame::after_presented::WaitKind;
 use crate::frame::capture::CaptureClient;
 use crate::frame::clock::FrameClock;
@@ -72,6 +75,8 @@ impl CpuFrameState {
         if !hidden {
             host.meter.redraw(meter_paced);
         }
+        let win = host.win.as_ref();
+        restore_cpu_live_visible(host.app.as_mut(), hidden, host.life, || win.is_some_and(Win::minimized));
         self.frame_decision = evaluate_cpu_gate(host, hidden, self.resizing, owed, force_full);
         self.ran_loop_step = false;
         (self.owed, self.hidden) = (owed, hidden);
@@ -970,5 +975,53 @@ mod tests {
                 cause_idx: Some(6),
             }
         ));
+    }
+
+    #[test]
+    fn finish_gate_restores_live_visible_only_when_shown_uncovered_and_unminimized() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use super::restore_cpu_live_visible;
+        use crate::window::DriverBridge;
+        use crate::window::state::Life;
+        use crate::window::state::sight::{Cover, Sight};
+
+        let mut app = TypedWindowApp::from_app(
+            App::new(AppSpec::new("Test", (64.0, 64.0), || (), |_, _| crate::el::el())),
+            Arc::new(|| {}),
+        );
+        let app: &mut dyn WindowApp = &mut app;
+        let seen = Life::Shown { sight: Sight::Seen };
+        let mut covered = seen;
+        covered.cover(Cover::System, true);
+        let hidden_life = Life::Hidden { at: 1 };
+
+        // Hidden, covered, non-shown, or minimized frames must leave live_visible false.
+        for (hidden, life, minimized) in [
+            (true, seen, false),
+            (false, covered, false),
+            (false, hidden_life, false),
+            (false, seen, true),
+        ] {
+            app.set_live_visible(false);
+            assert!(
+                !restore_cpu_live_visible(app, hidden, life, || minimized),
+                "hidden={hidden} life={life:?} minimized={minimized}"
+            );
+            assert!(!app.rt().live_visible());
+        }
+
+        // Visible, uncovered, unminimized frame restores live_visible to true.
+        app.set_live_visible(false);
+        assert!(restore_cpu_live_visible(app, false, seen, || false));
+        assert!(app.rt().live_visible());
+
+        // Steady live frame returns false without calling the minimized probe.
+        let calls = AtomicUsize::new(0);
+        assert!(!restore_cpu_live_visible(app, false, seen, || {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        }));
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
     }
 }

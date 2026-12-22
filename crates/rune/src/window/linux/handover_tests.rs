@@ -2,8 +2,8 @@ use std::sync::atomic::Ordering;
 
 use super::{
     AttachedGpuCheck, BUILD_SLOW, GpuJob, Pick, PickEffect, PickEvent, PickState, SurfaceMode,
-    WatchAction, check_attached_gpu, defers_software, should_defer_adapter, should_defer_handover,
-    step_pick,
+    WatchAction, check_attached_gpu, defers_software, no_adapter_is_permanent,
+    should_defer_adapter, should_defer_handover, step_pick,
 };
 use crate::gpu::fallback::Policy;
 use crate::window::CpuFirst;
@@ -577,4 +577,40 @@ fn nvidia_kepler_nvk_defers_under_automatic_handover_only() {
     let mut pinned_pick = PickState::Pending { defer_software: defers_software(CpuFirst::Auto, pinned) };
     assert_eq!(step_pick(&mut pinned_pick, PickEvent::AdapterFound { software: deferred }).into_iter().collect::<Vec<_>>(), vec![PickEffect::RunWarmFrame]);
     assert_eq!(step_pick(&mut pinned_pick, PickEvent::Ready).into_iter().collect::<Vec<_>>(), vec![PickEffect::SwitchToGpu]);
+}
+
+#[test]
+fn no_adapter_emits_terminal_effect_even_if_needs_gpu_races_and_respects_policy() {
+    for defer_software in [true, false] {
+        let mut s = PickState::Pending { defer_software };
+        assert!(step_pick(&mut s, PickEvent::NoAdapter).is_empty());
+        assert_eq!(s, PickState::NoAdapter);
+        assert_eq!(
+            step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+            vec![PickEffect::NoAdapter],
+        );
+    }
+
+    // NeedsGpu arriving before or after NoAdapter still reports NoAdapter (no software adapter exists).
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NeedsGpu).is_empty());
+    assert!(step_pick(&mut s, PickEvent::NoAdapter).is_empty());
+    assert_eq!(s, PickState::NoAdapter);
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::NoAdapter],
+    );
+
+    let mut s = PickState::Pending { defer_software: true };
+    assert!(step_pick(&mut s, PickEvent::NoAdapter).is_empty());
+    assert!(step_pick(&mut s, PickEvent::NeedsGpu).is_empty());
+    assert_eq!(s, PickState::NoAdapter);
+    assert_eq!(
+        step_pick(&mut s, PickEvent::Ready).into_iter().collect::<Vec<_>>(),
+        vec![PickEffect::NoAdapter],
+    );
+
+    // Automatic policy fails permanently on try 1; pinned adapter overrides stay on the retry path.
+    assert!(no_adapter_is_permanent(Policy::Automatic));
+    assert!(!no_adapter_is_permanent(Policy::Pinned));
 }

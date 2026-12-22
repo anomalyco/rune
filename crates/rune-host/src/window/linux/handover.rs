@@ -99,6 +99,8 @@ use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instanc
     Deferred { needs_gpu_arrived: bool },
     /// The worker accepted the adapter and is running (or finished) `warm_frame` off-thread.
     Warmed,
+    /// No GPU adapter was available (neither hardware nor software qualified).
+    NoAdapter,
 }
 
 /// Events fed into [`step_pick`] by the GPU thread and the UI thread.
@@ -111,6 +113,8 @@ use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instanc
     /// The idle `hardware_only` probe rejected software-only adapters before `request_device`
     /// and shader compilation (so no device was created or parked in the warm slot).
     NoHardwareAdapter,
+    /// No qualifying GPU adapter was available (missing drivers or zero matching adapters).
+    NoAdapter,
     /// The UI thread's `gpu_ready` consumes the finished worker's outcome.
     Ready,
 }
@@ -124,6 +128,8 @@ use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instanc
     SkipWarmFrame,
     /// UI thread (`gpu_ready`): stay on CPU in `GpuJob::SoftwareDeferred`.
     DeferSoftware,
+    /// UI thread (`gpu_ready`): no GPU adapter exists; settle on CPU immediately under automatic policy.
+    NoAdapter,
     /// UI thread (`gpu_ready`): switch to the warmed GPU (`SurfaceMode::switch` + `reattach`).
     SwitchToGpu,
     /// UI thread (`gpu_ready`): `NeedsGpu` arrived after the worker skipped `warm_frame`;
@@ -143,7 +149,7 @@ use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instanc
             *state = PickState::Deferred { needs_gpu_arrived: true };
             Effects::none()
         }
-        (PickState::Warmed, PickEvent::NeedsGpu) => Effects::none(),
+        (PickState::Warmed | PickState::NoAdapter, PickEvent::NeedsGpu) => Effects::none(),
         (PickState::Pending { defer_software: true }, PickEvent::AdapterFound { software: true }) => {
             *state = PickState::Deferred { needs_gpu_arrived: false };
             Effects::one(PickEffect::SkipWarmFrame)
@@ -152,7 +158,7 @@ use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instanc
             *state = PickState::Warmed;
             Effects::one(PickEffect::RunWarmFrame)
         }
-        (PickState::Deferred { .. }, PickEvent::AdapterFound { .. }) => {
+        (PickState::Deferred { .. } | PickState::NoAdapter, PickEvent::AdapterFound { .. }) => {
             Effects::one(PickEffect::SkipWarmFrame)
         }
         (PickState::Warmed, PickEvent::AdapterFound { .. }) => {
@@ -166,15 +172,21 @@ use crate::window::warm_frame::{WarmInstances, warm_frame_prepared, warm_instanc
             *state = PickState::Deferred { needs_gpu_arrived: true };
             Effects::none()
         }
-        (PickState::Deferred { .. } | PickState::Warmed, PickEvent::NoHardwareAdapter) => {
+        (PickState::Pending { .. }, PickEvent::NoAdapter) => {
+            *state = PickState::NoAdapter;
             Effects::none()
         }
+        (
+            PickState::Deferred { .. } | PickState::Warmed | PickState::NoAdapter,
+            PickEvent::NoHardwareAdapter | PickEvent::NoAdapter,
+        ) => Effects::none(),
         (PickState::Deferred { needs_gpu_arrived: false }, PickEvent::Ready) => {
             Effects::one(PickEffect::DeferSoftware)
         }
         (PickState::Deferred { needs_gpu_arrived: true }, PickEvent::Ready) => {
             Effects::one(PickEffect::RestartForWarmFrame)
         }
+        (PickState::NoAdapter, PickEvent::Ready) => Effects::one(PickEffect::NoAdapter),
         (PickState::Warmed | PickState::Pending { .. }, PickEvent::Ready) => {
             Effects::one(PickEffect::SwitchToGpu)
         }
@@ -207,6 +219,12 @@ impl Pick {
 /// starts no idle hand-over.
 #[doc(hidden)] pub fn defers_software(mode: CpuFirst, policy: Policy) -> bool {
     matches!(mode, CpuFirst::Auto | CpuFirst::Gpu) && policy == Policy::Automatic
+}
+
+/// Whether [`PickEffect::NoAdapter`] settles permanently on CPU without scheduling retries: true
+/// under `Policy::Automatic`, false under `Policy::Pinned` so a pinned adapter keeps retrying.
+#[doc(hidden)] pub const fn no_adapter_is_permanent(policy: Policy) -> bool {
+    matches!(policy, Policy::Automatic)
 }
 
 /// Whether `info` stays on the CPU renderer during an automatic Linux idle hand-over: software
@@ -472,8 +490,14 @@ impl Host {
             defer,
             frame,
             move |outcome| {
-                if outcome == crate::render::WarmOutcome::NoHardwareAdapter {
-                    for _ in finished.step(PickEvent::NoHardwareAdapter) {}
+                match outcome {
+                    crate::render::WarmOutcome::NoHardwareAdapter => {
+                        for _ in finished.step(PickEvent::NoHardwareAdapter) {}
+                    }
+                    crate::render::WarmOutcome::NoAdapter => {
+                        for _ in finished.step(PickEvent::NoAdapter) {}
+                    }
+                    crate::render::WarmOutcome::Ready | crate::render::WarmOutcome::Failed => {}
                 }
                 handle.send(WakeEvent::GpuReady);
             },
@@ -485,7 +509,7 @@ impl Host {
                 crate::marks::mark("gpu.window.start");
                 *job = GpuJob::Building { tries: tries + 1, latest, pick, since: crate::time::now(), slow_logged: false };
             }
-            Err(error) => self.fail_gpu(format!("its thread couldn't start: {error}"), tries + 1),
+            Err(error) => self.fail_gpu(format!("its thread couldn't start: {error}"), tries + 1, false),
         }
     }
 
@@ -517,6 +541,10 @@ impl Host {
                     }
                     return;
                 }
+                PickEffect::NoAdapter => {
+                    let permanent = no_adapter_is_permanent(crate::gpu::pick::env_policy());
+                    return self.fail_gpu("no GPU adapter available".into(), tries, permanent);
+                }
                 PickEffect::RestartForWarmFrame => {
                     // NeedsGpu arrived while the idle hardware-only probe rejected software (or
                     // skipped warm_frame on a parked software GPU): restart with software allowed
@@ -532,7 +560,7 @@ impl Host {
         }
         // Every adapter refused a device: a surface made now would only ask them again, on this
         // thread, and would put a driver on a window the CPU keeps drawing.
-        if !crate::render::warm_gpu_made() { return self.fail_gpu("no GPU gave a device".into(), tries); }
+        if !crate::render::warm_gpu_made() { return self.fail_gpu("no GPU gave a device".into(), tries, false); }
         // The switch comes before the Vulkan surface, not after it: a driver may put its own
         // objects on the window as soon as its surface or swap chain exists.
         if w.native.mode.switch().is_none() { return; }
@@ -581,7 +609,7 @@ impl Host {
             return;
         }
         let Some(w) = self.win.as_mut() else { return };
-        if w.native.mode.switch_back(GpuJob::Waiting { tries, retry_at: None }) { return self.fail_gpu(why, tries); }
+        if w.native.mode.switch_back(GpuJob::Waiting { tries, retry_at: None }) { return self.fail_gpu(why, tries, false); }
         let msg = format!("the window's GPU surface couldn't be made; it is tried again (the compositor takes no CPU frame once a GPU surface was tried): {why}");
         eprintln!("rune: {msg}");
         rune_core::diagnostic::emit(
@@ -613,7 +641,7 @@ impl Host {
 
     /// The GPU couldn't take over (`why`), on its `tries`th try: the window goes on with the CPU
     /// renderer, and tries again after `RETRY_AFTER`, or stays there after `TRIES` tries.
-    fn fail_gpu(&mut self, why: String, tries: u8) {
+    fn fail_gpu(&mut self, why: String, tries: u8, permanent: bool) {
         let policy = if self.is_terminal_gpu_policy() { crate::GpuLossPolicy::Terminal } else { crate::GpuLossPolicy::Recover };
         if matches!(crate::window::host::gpu_loss::decide_handover_failure(policy, tries, TRIES), crate::window::host::gpu_loss::HandoverFailureAction::LatchTerminal) {
             if let Some(w) = self.win.as_mut() && let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
@@ -622,7 +650,12 @@ impl Host {
             self.latch_loss_latch(crate::render::loss_latch::GpuFailureKind::InitFailed, why);
             return;
         }
-        let msg = format!("the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}");
+        let permanently_failed = tries >= TRIES || permanent;
+        let msg = if permanent && tries < TRIES {
+            format!("the window stays on the CPU renderer: {why}")
+        } else {
+            format!("the window stays on the CPU renderer for now (try {tries} of {TRIES}): {why}")
+        };
         eprintln!("rune: {msg}");
         rune_core::diagnostic::emit(
             rune_core::diagnostic::DiagnosticSubsystem::Surface,
@@ -633,7 +666,6 @@ impl Host {
         );
         crate::marks::mark("gpu.window.failed");
         if !crate::marks::noted("gpu.window.why") { crate::marks::note("gpu.window.why", Box::leak(why.into_boxed_str())); }
-        let permanently_failed = tries >= TRIES;
         let Some(w) = self.win.as_mut() else { return };
         if let SurfaceMode::Cpu { job, .. } = &mut w.native.mode {
             *job = if !permanently_failed { GpuJob::Waiting { tries, retry_at: Some(crate::time::now() + RETRY_AFTER) } } else { GpuJob::Failed };

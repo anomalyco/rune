@@ -94,6 +94,8 @@ static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
     /// `hardware_only` was requested (with no pinned `WGPU_ADAPTER_NAME` override), and only
     /// software adapters qualified; rejected before `request_device` and shader compilation.
     NoHardwareAdapter(String),
+    /// No qualifying GPU adapter was available (missing drivers or zero matching adapters).
+    NoAdapter(String),
     /// Adapter or device creation failed for another reason.
     Failed(String),
 }
@@ -102,7 +104,7 @@ static DIRECT_VULKAN_BYPASSED: AtomicBool = AtomicBool::new(false);
 impl DisplayDeviceError {
     #[doc(hidden)] pub fn into_message(self) -> String {
         match self {
-            Self::NoHardwareAdapter(msg) | Self::Failed(msg) => msg,
+            Self::NoHardwareAdapter(msg) | Self::NoAdapter(msg) | Self::Failed(msg) => msg,
         }
     }
 }
