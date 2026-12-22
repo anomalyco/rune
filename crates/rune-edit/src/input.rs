@@ -196,6 +196,7 @@ impl TextEdit {
         self.key_inner_on(ev, layout, true, platform)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub(super) fn key_inner(&mut self, ev: &KeyEvent, layout: Option<EditFlowRef<'_>>, read_only: bool) -> EditOutcome {
         self.key_inner_on(ev, layout, read_only, KeyPlatform::current())
     }

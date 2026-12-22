@@ -309,6 +309,7 @@ impl TextEdit {
         prev_word_in(&self.text, i, &pills)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub(super) fn next_word(&self, i: usize) -> usize {
         self.next_word_on(i, super::KeyPlatform::current())
     }

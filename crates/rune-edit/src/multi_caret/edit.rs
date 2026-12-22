@@ -691,6 +691,7 @@ impl TextEdit {
     }
 
     /// Multi-caret forward delete (char or word) as one undo step.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub(crate) fn multi_delete(&mut self, word: bool) {
         self.multi_delete_on(word, KeyPlatform::current());
     }

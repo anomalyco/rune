@@ -12,6 +12,7 @@ pub use selectors::{EditCmd, KeyCommands};
 /// Stores killed text in `kill_buffer` for a subsequent `EditCmd::Yank`. Skips secure
 /// fields so passwords never enter the kill buffer (while `Yank` still inserts an existing
 /// non-secret kill buffer into a secure field, matching standard paste).
+#[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
 fn record_kill(kill_buffer: &mut Option<&mut String>, secure: bool, killed: &str) {
     if !secure && !killed.is_empty() && let Some(buf) = kill_buffer.as_deref_mut() {
         buf.clear();
@@ -23,6 +24,7 @@ impl TextEdit {
     /// Executes a sequence of platform [`EditCmd`]s in order (such as a multi-selector array in
     /// macOS `DefaultKeyBinding.dict`). Drops the cached `layout` for subsequent commands in the
     /// same batch if an earlier command mutates the text buffer.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     #[doc(hidden)]
     pub fn apply_commands(
         &mut self,
@@ -48,7 +50,24 @@ impl TextEdit {
         combined
     }
 
+    /// No-op on browser `wasm32-unknown-unknown` builds outside `test`, where AppKit
+    /// `doCommandBySelector:` never produces [`EditCmd`]s.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(test)))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn apply_commands(
+        &mut self,
+        _cmds: &[EditCmd],
+        _layout: Option<EditFlowRef<'_>>,
+        _read_only: bool,
+        _kill_buffer: Option<&mut String>,
+        _page_lines: usize,
+    ) -> EditOutcome {
+        EditOutcome::default()
+    }
+
     /// Executes one platform [`EditCmd`] on this text field.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     #[doc(hidden)]
     pub fn apply_command(
         &mut self,
@@ -71,6 +90,23 @@ impl TextEdit {
         self.apply_command_single(cmd, layout, read_only, column, &mut kill_buffer, page_lines)
     }
 
+    /// No-op on browser `wasm32-unknown-unknown` builds outside `test`, where AppKit
+    /// `doCommandBySelector:` never produces [`EditCmd`]s.
+    #[cfg(all(target_arch = "wasm32", target_os = "unknown", not(test)))]
+    #[doc(hidden)]
+    #[inline]
+    pub fn apply_command(
+        &mut self,
+        _cmd: EditCmd,
+        _layout: Option<EditFlowRef<'_>>,
+        _read_only: bool,
+        _kill_buffer: Option<&mut String>,
+        _page_lines: usize,
+    ) -> EditOutcome {
+        EditOutcome::default()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn multi_apply_move(&mut self, cmd: EditCmd, layout: Option<EditFlowRef<'_>>, primary_col: Column, page_lines: usize) {
         let mut secondary = std::mem::take(&mut self.secondary);
         let mut no_kill = None;
@@ -86,10 +122,12 @@ impl TextEdit {
         self.normalize_carets();
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn cmd_key(&mut self, key: Key, mods: Mods, layout: Option<EditFlowRef<'_>>, read_only: bool) -> EditOutcome {
         self.key_inner(&KeyEvent { key, mods }, layout, read_only)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn delete_kill_range(
         &mut self,
         break_group: bool,
@@ -138,6 +176,7 @@ impl TextEdit {
         (from, to)
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn apply_command_single(
         &mut self,
         cmd: EditCmd,
@@ -334,6 +373,7 @@ impl TextEdit {
     /// returns `0..self.text.len()` on masked fields so passwords never leak word boundaries,
     /// the full pill range when `at` falls inside or at a pill, and otherwise the enclosing
     /// word range clipped to avoid splitting adjacent pills.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     pub(super) fn word_at(&self, at: usize) -> Range<usize> {
         if self.is_masked() {
             return 0..self.text.len();
@@ -375,6 +415,7 @@ impl TextEdit {
         at..at
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn clip_word_to_pills(&self, mut range: Range<usize>, at: usize) -> Range<usize> {
         for m in self.marks.iter().filter(|m| m.mark.is_pill()) {
             if m.end <= range.start || m.start >= range.end {
@@ -391,6 +432,7 @@ impl TextEdit {
         range
     }
 
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn page_move(&mut self, layout: Option<EditFlowRef<'_>>, down: bool, extend: bool, column: Column, page_lines: usize) {
         let steps = page_lines.max(1);
         let n = self.text.len();
@@ -452,6 +494,7 @@ impl TextEdit {
     /// Swaps the two extended UAX #29 grapheme clusters around the caret (or before the caret
     /// at line/text end). `prev_char` and `next_char` step by extended grapheme clusters so
     /// combining marks and emoji ZWJ sequences stay intact.
+    #[cfg(not(all(target_arch = "wasm32", target_os = "unknown", not(test))))]
     fn transpose_at_caret(&mut self) {
         if self.is_masked() || self.has_display_transforms() || !self.secondary.is_empty() || self.anchor != self.focus {
             return;
