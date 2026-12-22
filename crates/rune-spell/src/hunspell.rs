@@ -5,6 +5,7 @@
 
 #[cfg(any(test, all(target_os = "linux", feature = "hunspell")))]
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use crate::word_bounds::split_word_bound_indices;
 
@@ -16,14 +17,20 @@ enum Encoding {
     Other,
 }
 
-/// Misspelled word byte ranges in `text` using a caller-supplied word predicate (`is_correct`
-/// returns `true` when any active dictionary accepts the word), matching Chromium's multilingual
-/// spell checking.
+/// Maximum unique checked words cached per [`misspelled_with`] call (backed by
+/// `std::collections::HashMap`'s default SipHash-1-3 hasher) so repeated words are checked once
+/// without allowing unbounded per-call memory growth on adversarial documents.
+const MAX_WORD_CACHE_ENTRIES: usize = 2048;
+
+/// Misspelled word byte ranges in `text` using a caller-supplied deterministic word predicate
+/// (`is_correct` returns `true` when any active dictionary accepts the word), matching Chromium's
+/// multilingual spell checking.
 pub(crate) fn misspelled_with(
     text: &str,
     mut is_correct: impl FnMut(&str) -> bool,
 ) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    let mut cache: HashMap<&str, bool> = HashMap::new();
     for (chunk_at, chunk) in text
         .split_whitespace()
         .map(|c| (c.as_ptr().addr() - text.as_ptr().addr(), c))
@@ -35,7 +42,19 @@ pub(crate) fn misspelled_with(
             continue;
         }
         for (at, word) in split_word_bound_indices(chunk) {
-            if checked(word) && !is_correct(word) {
+            if !checked(word) {
+                continue;
+            }
+            let ok = if let Some(&cached) = cache.get(word) {
+                cached
+            } else {
+                let ok = is_correct(word);
+                if cache.len() < MAX_WORD_CACHE_ENTRIES {
+                    cache.insert(word, ok);
+                }
+                ok
+            };
+            if !ok {
                 out.push((chunk_at + at, chunk_at + at + word.len()));
             }
         }
@@ -50,7 +69,10 @@ pub(crate) fn misspelled(dicts: &[&rune_hunspell::Dictionary], text: &str) -> Ve
     if dicts.is_empty() {
         return Vec::new();
     }
-    misspelled_with(text, |word| dicts.iter().any(|d| d.check(word)))
+    let mut scratch = rune_hunspell::CheckScratch::default();
+    misspelled_with(text, |word| {
+        dicts.iter().any(|d| d.check_with_scratch(word, &mut scratch))
+    })
 }
 
 /// A word worth checking: letters (an apostrophe inside), at least two, no digits, and no
@@ -196,3 +218,7 @@ fn decode_single_byte(bytes: &[u8], map: impl Fn(u8) -> char) -> String {
     out.extend(bytes.iter().map(|&b| map(b)));
     out
 }
+
+#[cfg(test)]
+#[path = "hunspell_tests.rs"]
+mod hunspell_tests;

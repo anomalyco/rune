@@ -45,6 +45,7 @@ struct ScoredCand {
 
 struct NgramScorer<'a> {
     input_lc: &'a [char],
+    needle_ngrams: Option<&'a NeedleNgrams>,
     cand_lc: Vec<char>,
     lcs_prev: Vec<u16>,
     lcs_curr: Vec<u16>,
@@ -53,10 +54,11 @@ struct NgramScorer<'a> {
 }
 
 impl<'a> NgramScorer<'a> {
-    fn new(input_lc: &'a [char]) -> Self {
+    fn new(input_lc: &'a [char], needle_ngrams: Option<&'a NeedleNgrams>) -> Self {
         let row_len = input_lc.len() + 1;
         Self {
             input_lc,
+            needle_ngrams,
             cand_lc: Vec::with_capacity(MAX_SUGGEST_CHARS + 1),
             lcs_prev: vec![0u16; row_len],
             lcs_curr: vec![0u16; row_len],
@@ -79,7 +81,7 @@ impl<'a> NgramScorer<'a> {
         if self.cand_lc.is_empty() || self.cand_lc.len() > MAX_SUGGEST_CHARS {
             return;
         }
-        let ng = ngram_3(self.input_lc, &self.cand_lc, cand_mask, true);
+        let ng = ngram_3(self.input_lc, self.needle_ngrams, &self.cand_lc, cand_mask, true);
         if ng < 2 {
             return;
         }
@@ -121,6 +123,8 @@ impl Dictionary {
             return;
         }
 
+        let needle_ngrams = NeedleNgrams::new(&input_lc);
+
         // Phase 2A: scan runtime-added and base stems with one reusable lowercase buffer.
         // Runtime-added non-forbidden entries are visited first, so a base `FORBIDDENWORD` stem
         // overridden by `Dictionary::add` is still eligible while forbidden entries are skipped.
@@ -136,14 +140,28 @@ impl Dictionary {
             {
                 return false;
             }
-            let stem_mask = fold_lowercase(stem, &mut stem_lc);
-            if stem_lc.is_empty() || stem_lc.len() > MAX_SUGGEST_CHARS {
-                return false;
-            }
-            if (input_mask & stem_mask).count_ones() < min_shared {
-                return false;
-            }
-            let score = ngram_3(&input_lc, &stem_lc, stem_mask, false);
+            let stem_mask = if stem.is_ascii() {
+                if stem.len() > MAX_SUGGEST_CHARS {
+                    return false;
+                }
+                let mask = ascii_char_mask(stem.as_bytes());
+                if (input_mask & mask).count_ones() < min_shared {
+                    return false;
+                }
+                stem_lc.clear();
+                stem_lc.extend(stem.bytes().map(|b| char::from(b.to_ascii_lowercase())));
+                mask
+            } else {
+                let mask = fold_lowercase(stem, &mut stem_lc);
+                if stem_lc.is_empty()
+                    || stem_lc.len() > MAX_SUGGEST_CHARS
+                    || (input_mask & mask).count_ones() < min_shared
+                {
+                    return false;
+                }
+                mask
+            };
+            let score = ngram_3(&input_lc, needle_ngrams.as_ref(), &stem_lc, stem_mask, false);
             if score > 0 {
                 insert_top(
                     &mut roots,
@@ -161,13 +179,13 @@ impl Dictionary {
         // Phase 2B: filter affix tables for the union of flags on the top roots, then expand
         // bare stems, 1-fold PFX/SFX, and cross-product PFX+SFX/`CIRCUMFIX` breadth-first.
         let (active_pfx, active_sfx) = self.collect_ngram_affixes(&roots);
-        let mut scorer = NgramScorer::new(&input_lc);
+        let mut scorer = NgramScorer::new(&input_lc, needle_ngrams.as_ref());
         self.expand_ngram_roots(&roots, &active_pfx, &active_sfx, &mut scorer);
         if scorer.scored.is_empty() {
             return;
         }
 
-        let self_ng = ngram_3(&input_lc, &input_lc, input_mask, true);
+        let self_ng = ngram_3(&input_lc, needle_ngrams.as_ref(), &input_lc, input_mask, true);
         let self_edge = input_lc.len().min(2) as i32;
         let self_score = 2 * self_ng + 2 * (input_lc.len() as i32) + self_edge + self_edge;
         let min_score = (self_score * (10 - i32::from(self.aff.max_diff.min(10)))) / 10;
@@ -479,6 +497,90 @@ fn char_bit(ch: char) -> u64 {
     1u64 << (u32::from(ch) & 63)
 }
 
+/// Computes the 64-bit [`char_bit`] mask for lowercased ASCII bytes without widening to `char`.
+#[inline]
+fn ascii_char_mask(bytes: &[u8]) -> u64 {
+    let mut mask = 0u64;
+    for &b in bytes {
+        mask |= char_bit(char::from(b.to_ascii_lowercase()));
+    }
+    mask
+}
+
+#[inline]
+fn bigram_bit(a: char, b: char) -> u64 {
+    let h = u64::from(u32::from(a)).wrapping_mul(0x9E37_79B1_85EB_CA87)
+        ^ u64::from(u32::from(b)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    1u64 << (h >> 58)
+}
+
+#[inline]
+fn trigram_bit(a: char, b: char, c: char) -> u64 {
+    let h = u64::from(u32::from(a)).wrapping_mul(0x9E37_79B1_85EB_CA87)
+        ^ u64::from(u32::from(b)).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+        ^ u64::from(u32::from(c)).wrapping_mul(0x1656_67B1_9E37_79F9);
+    1u64 << (h >> 58)
+}
+
+/// Stack-backed per-position 64-bit bloom bits for 2-grams and 3-grams of a lowercase needle
+/// up to [`MAX_SUGGEST_CHARS`] scalars long.
+struct NeedleNgrams {
+    len: usize,
+    bi_bits: [u64; MAX_SUGGEST_CHARS],
+    tri_bits: [u64; MAX_SUGGEST_CHARS],
+}
+
+impl NeedleNgrams {
+    fn new(needle: &[char]) -> Option<Self> {
+        if needle.len() > MAX_SUGGEST_CHARS {
+            return None;
+        }
+        let mut bi_bits = [0u64; MAX_SUGGEST_CHARS];
+        let mut tri_bits = [0u64; MAX_SUGGEST_CHARS];
+        for (slot, w) in bi_bits.iter_mut().zip(needle.windows(2)) {
+            *slot = bigram_bit(w[0], w[1]);
+        }
+        for (slot, w) in tri_bits.iter_mut().zip(needle.windows(3)) {
+            *slot = trigram_bit(w[0], w[1], w[2]);
+        }
+        Some(Self {
+            len: needle.len(),
+            bi_bits,
+            tri_bits,
+        })
+    }
+}
+
+/// Returns `(all_ascii, ascii_bits, bi_mask, tri_mask)` for `haystack` in one sequential pass.
+fn haystack_masks(haystack: &[char], max_n: usize) -> (bool, u128, u64, u64) {
+    if max_n == 0 {
+        return (true, 0, 0, 0);
+    }
+    let mut all_ascii = true;
+    let mut ascii_bits = 0u128;
+    let mut bi_mask = 0u64;
+    let mut tri_mask = 0u64;
+    let mut prev2 = '\0';
+    let mut prev1 = '\0';
+    for (i, &ch) in haystack.iter().enumerate() {
+        let cp = u32::from(ch);
+        if cp < 128 {
+            ascii_bits |= 1u128 << cp;
+        } else {
+            all_ascii = false;
+        }
+        if i >= 1 && max_n >= 2 {
+            bi_mask |= bigram_bit(prev1, ch);
+            if i >= 2 && max_n >= 3 {
+                tri_mask |= trigram_bit(prev2, prev1, ch);
+            }
+        }
+        prev2 = prev1;
+        prev1 = ch;
+    }
+    (all_ascii, ascii_bits, bi_mask, tri_mask)
+}
+
 /// Writes the Unicode lowercase scalars of `s` into `out` and returns their 64-bit presence mask.
 ///
 /// Stops once `out.len() > MAX_SUGGEST_CHARS` so multi-scalar lowercase expansions stay bounded;
@@ -538,23 +640,56 @@ fn insert_top<T>(list: &mut Vec<T>, cap: usize, item: T, better: impl Fn(&T, &T)
 /// - `brigde` -> `bridge`: `ng = 9` (6+2+1), `lcs = 5`, `diff = 0`, `lcp = 2`, `rcp = 1`, `score = 31 >= 23` (`self = 46`)
 /// - `wednsday` -> `wednesday`: `ng = 18` (8+6+4), `lcs = 8`, `diff = 1`, `lcp = 2`, `rcp = 2`, `score = 55 >= 31` (`self = 62`)
 /// - `zzzzzz` -> any word: `<= 1` distinct mask bit (`< 2` required for `len >= 3`), skipped (`[]`)
-fn ngram_3(needle: &[char], haystack: &[char], hay_mask: u64, any_mismatch: bool) -> i32 {
+fn ngram_3(
+    needle: &[char],
+    pre: Option<&NeedleNgrams>,
+    haystack: &[char],
+    hay_mask: u64,
+    any_mismatch: bool,
+) -> i32 {
     let l1 = needle.len();
     let l2 = haystack.len();
     let max_n = l1.min(l2).min(3);
+    let pre = pre.filter(|p| p.len == l1);
+    let (hay_all_ascii, hay_ascii_bits, hay_bi_mask, hay_tri_mask) =
+        haystack_masks(haystack, max_n);
     let mut score = 0i32;
     for n in 1..=max_n {
         let mut matches = 0i32;
         if n == 1 {
             for &ch in needle {
-                if (hay_mask & char_bit(ch)) != 0 && haystack.contains(&ch) {
+                let cp = u32::from(ch);
+                let found = if cp < 128 {
+                    (hay_ascii_bits & (1u128 << cp)) != 0
+                } else {
+                    !hay_all_ascii && (hay_mask & char_bit(ch)) != 0 && haystack.contains(&ch)
+                };
+                if found {
+                    matches += 1;
+                }
+            }
+        } else if n == 2 {
+            for (idx, sub) in needle.windows(2).enumerate() {
+                let bit = match pre {
+                    Some(p) => p.bi_bits[idx],
+                    None => bigram_bit(sub[0], sub[1]),
+                };
+                if (hay_bi_mask & bit) != 0
+                    && sub.iter().all(|&ch| (hay_mask & char_bit(ch)) != 0)
+                    && haystack.windows(2).any(|w| w == sub)
+                {
                     matches += 1;
                 }
             }
         } else {
-            for sub in needle.windows(n) {
-                if sub.iter().all(|&ch| (hay_mask & char_bit(ch)) != 0)
-                    && haystack.windows(n).any(|w| w == sub)
+            for (idx, sub) in needle.windows(3).enumerate() {
+                let bit = match pre {
+                    Some(p) => p.tri_bits[idx],
+                    None => trigram_bit(sub[0], sub[1], sub[2]),
+                };
+                if (hay_tri_mask & bit) != 0
+                    && sub.iter().all(|&ch| (hay_mask & char_bit(ch)) != 0)
+                    && haystack.windows(3).any(|w| w == sub)
                 {
                     matches += 1;
                 }
@@ -607,3 +742,7 @@ fn common_suffix_len(a: &[char], b: &[char]) -> usize {
         .take_while(|(x, y)| x == y)
         .count()
 }
+
+#[cfg(test)]
+#[path = "ngram_tests.rs"]
+mod ngram_tests;
