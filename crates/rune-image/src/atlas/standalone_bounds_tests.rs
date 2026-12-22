@@ -625,6 +625,59 @@ mod gpu_pin_tests {
     }
 
     #[test]
+    fn rest_releases_orphaned_deferred_pin_with_no_allocated_standalone_page() {
+        const DEV_KEY: u64 = 0x11446_06;
+        let _scope = crate::gpu_upload::test_scope::enter();
+        let saw_unpinned_zero = Arc::new(AtomicBool::new(false));
+        struct CheckUploader {
+            inner: Arc<RecordingUploader>,
+            saw_unpinned_zero: Arc<AtomicBool>,
+        }
+        impl GpuImageUploader for CheckUploader {
+            fn device_key(&self) -> u64 { self.inner.device_key() }
+            fn max_texture_dim(&self) -> u32 { self.inner.max_texture_dim() }
+            fn is_live(&self) -> bool { self.inner.is_live() }
+            fn enqueue(&self, payload: GpuUploadPayload) -> bool { self.inner.enqueue(payload) }
+            fn on_slots_unpinned(&self, slots: &[Arc<GpuResidentSlot>]) {
+                if slots.iter().all(|s| !s.is_pinned_for_device(DEV_KEY) && s.pin_count_for_device(DEV_KEY) == 0) {
+                    self.saw_unpinned_zero.store(true, Ordering::Release);
+                }
+                self.inner.on_slots_unpinned(slots);
+            }
+        }
+        let rec = RecordingUploader::new(DEV_KEY);
+        let uploader = Arc::new(CheckUploader { inner: Arc::clone(&rec), saw_unpinned_zero: Arc::clone(&saw_unpinned_zero) });
+        let _guard = UploaderGuard(Arc::clone(&rec));
+        assert!(register_gpu_uploader_no_flush(
+            Arc::downgrade(&uploader) as Weak<dyn GpuImageUploader>,
+        ));
+
+        let cache = ImageCache::new(Arc::new(|| {}));
+        let (img_only, _, slot) = make_standalone_image(&cache, 33);
+        let ptr = Arc::as_ptr(&slot) as usize;
+        let weak = Arc::downgrade(&slot);
+        drop(slot);
+
+        let mut atlas = ImageAtlas::default();
+        atlas.set_backing(Backing::Gpu);
+        atlas.set_gpu_device_key(Some(DEV_KEY));
+        assert!(atlas.place(img_only.pixels(), [520.0, 64.0]).is_none());
+        assert!(atlas.pages.is_empty());
+        atlas.end_frame();
+        assert_eq!(weak.upgrade().expect("pinned in atlas").pin_count_for_device(DEV_KEY), 1);
+
+        // Drop the sole owner (and cache handle); `rest()` must still reconcile and release the
+        // orphaned deferred pin even though no standalone page was ever allocated or dropped.
+        drop(img_only);
+        drop(cache);
+        atlas.rest();
+        assert_eq!(rec.take_unpinned(), vec![ptr], "orphaned deferred pin must notify unpin on rest()");
+        assert!(saw_unpinned_zero.load(Ordering::Acquire), "slot must be unpinned before callback");
+        assert!(weak.upgrade().is_none(), "orphaned deferred GpuResidentSlot must be released");
+        assert!(!atlas.gpu_pins.has_deferred());
+    }
+
+    #[test]
     fn clear_device_change_unbound_bind_and_drop_release_gpu_pins() {
         const DEV_A: u64 = 0x11446_03;
         const DEV_B: u64 = 0x11446_05;

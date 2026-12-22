@@ -13,7 +13,7 @@ use rune_image::{
 };
 
 use super::super::{ImageUploadWorker, UploadJobQueue, WORKER_REGISTRY, WorkerState};
-use super::{ResidentRecord, SkipSet, pop_next_over_budget_locked};
+use super::{PopCandidate, ResidentRecord, SkipSet, pop_next_over_budget_locked};
 use crate::upload::tail_pool::DeviceTailPool;
 
 struct CaptureUploader {
@@ -389,9 +389,11 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
     }
 
     // Pop oldest unpinned candidate (slot 0) and drop worker mutex before pinning on the UI side.
-    let (rec0, arc0) = {
+    let PopCandidate::Ready(rec0, arc0) = ({
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_next_over_budget_locked(&mut st, None, &SkipSet::default()).expect("candidate")
+        pop_next_over_budget_locked(&mut st, None, &SkipSet::default())
+    }) else {
+        panic!("expected candidate");
     };
     assert!(Arc::ptr_eq(&arc0, &fx.slots[0]));
     assert_eq!(fx.resident_bytes_and_len(), (100, 2));
@@ -418,9 +420,11 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
     }
     let mut skip = SkipSet::default();
     skip.push(Arc::clone(&fx.slots[0]));
-    let (rec2, arc2) = {
+    let PopCandidate::Ready(rec2, arc2) = ({
         let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
-        pop_next_over_budget_locked(&mut st, None, &skip).expect("candidate 2")
+        pop_next_over_budget_locked(&mut st, None, &skip)
+    }) else {
+        panic!("expected candidate 2");
     };
     assert!(Arc::ptr_eq(&arc2, &fx.slots[1]));
     fx.slots[1].pin_for_device(fx.device_key);
@@ -428,4 +432,54 @@ fn eviction_vs_pin_race_restores_lru_accounting_and_evicts_next_victim() {
     fx.worker.record_resident(Arc::downgrade(&fx.slots[1]), 70);
     assert!(!fx.worker.commit_eviction_candidate(rec2, arc2));
     assert_eq!(fx.resident_bytes_and_len(), (170, 3));
+}
+
+#[test]
+fn lost_unpin_before_eviction_restore_is_rechecked_and_evicted() {
+    let fx = TestFixture::new(0xfeed_11446_08, 3, 8, 100);
+    let t0 = rune_core::time::now();
+    fx.slots[0].pin_for_device(fx.device_key);
+    fx.slots[1].pin_for_device(fx.device_key);
+    fx.slots[2].pin_for_device(fx.device_key);
+    {
+        let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[0]), bytes: 50, last_used: t0 });
+        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[1]), bytes: 50, last_used: t0 + Duration::from_secs(1) });
+        st.lru.push_back(ResidentRecord { slot: Arc::downgrade(&fx.slots[2]), bytes: 50, last_used: t0 + Duration::from_secs(2) });
+        st.resident_bytes = 150;
+    }
+
+    // Worker pops slot 0 (temporarily lowering resident_bytes from 150 to 100) and eviction is
+    // rejected while slot 0 is still pinned.
+    let PopCandidate::Ready(rec0, arc0) = ({
+        let mut st = fx.worker.state.lock().unwrap_or_else(|e| e.into_inner());
+        pop_next_over_budget_locked(&mut st, None, &SkipSet::default())
+    }) else {
+        panic!("expected candidate 0");
+    };
+    assert!(Arc::ptr_eq(&arc0, &fx.slots[0]));
+    assert!(!arc0.evict_device_if_unpinned(fx.device_key));
+    assert_eq!(fx.resident_bytes_and_len(), (100, 2));
+
+    // UI unpins slot 0 and calls on_slots_unpinned BEFORE worker restores rec0; it sees the
+    // temporarily reduced resident_bytes (100 <= 100) and skips trimming.
+    fx.slots[0].unpin_for_device(fx.device_key);
+    let uploader: &dyn GpuImageUploader = &*fx.worker;
+    uploader.on_slots_unpinned(&[Arc::clone(&fx.slots[0])]);
+    assert!(fx.images[0].is_resident_on(fx.device_key));
+    assert_eq!(fx.resident_bytes_and_len(), (100, 2));
+
+    // Worker restores rec0, observes it is now unpinned, records all three in SkipSet, and the
+    // post-restore recheck removes slot 0 and evicts it back within max_bytes.
+    assert!(fx.worker.restore_rejected_candidate(rec0, &arc0));
+    assert_eq!(fx.resident_bytes_and_len(), (150, 3));
+    let mut skipped = SkipSet::default();
+    skipped.push(Arc::clone(&fx.slots[0]));
+    skipped.push(Arc::clone(&fx.slots[1]));
+    skipped.push(Arc::clone(&fx.slots[2]));
+    fx.worker.evict_over_budget_with_skipped(None, skipped, true);
+    assert!(!fx.images[0].is_resident_on(fx.device_key), "unpinned slot 0 must be evicted after restore recheck");
+    assert!(fx.images[1].is_resident_on(fx.device_key));
+    assert!(fx.images[2].is_resident_on(fx.device_key));
+    assert_eq!(fx.resident_bytes_and_len(), (100, 2));
 }

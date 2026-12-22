@@ -163,6 +163,18 @@ impl GpuPinSet {
         self.drawn.is_empty() && self.shown.is_empty()
     }
 
+    /// Whether any currently tracked pin is waiting on a deferred upload/reload without an
+    /// allocated atlas page.
+    #[inline]
+    pub(crate) fn has_deferred(&self) -> bool {
+        !self.is_empty()
+            && self
+                .drawn
+                .values()
+                .chain(self.shown.values())
+                .any(|entry| entry.deferred)
+    }
+
     #[inline]
     pub(crate) fn set_empty_device(&mut self, device_key: Option<u64>) {
         debug_assert!(self.is_empty());

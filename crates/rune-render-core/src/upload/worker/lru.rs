@@ -1,7 +1,8 @@
 //! Bounded resident-texture LRU tracking, per-device visibility-pin protection, and stale eviction
 //! for [`super::ImageUploadWorker`].
 //!
-//! `worker.state` and [`GpuResidentSlot`]'s internal mutex are never nested: candidate selection
+//! These LRU eviction paths never nest `worker.state` and [`GpuResidentSlot`]'s internal mutex:
+//! candidate selection
 //! releases `worker.state` before calling [`GpuResidentSlot::is_pinned_for_device`] or
 //! [`GpuResidentSlot::evict_device_if_unpinned`], and any candidate that gets pinned concurrently
 //! is restored to the LRU with deduplicated byte accounting.
@@ -103,6 +104,21 @@ impl SkipSet {
             None => self.arcs.iter().any(|s| Arc::ptr_eq(s, slot)),
         }
     }
+
+    fn retain_where(&mut self, mut keep: impl FnMut(&Arc<GpuResidentSlot>) -> bool) -> usize {
+        let before = self.arcs.len();
+        self.arcs.retain(|s| {
+            if keep(s) {
+                true
+            } else {
+                if let Some(ptrs) = self.ptrs.as_mut() {
+                    ptrs.remove(&(Arc::as_ptr(s) as usize));
+                }
+                false
+            }
+        });
+        before - self.arcs.len()
+    }
 }
 
 pub(super) fn evict_slots_unconditional(device_key: u64, evicted: Vec<Arc<GpuResidentSlot>>) {
@@ -115,13 +131,19 @@ pub(super) fn evict_slots_unconditional(device_key: u64, evicted: Vec<Arc<GpuRes
 /// `last_used`, oldest queue position on ties) not matching `keep_slot` or `skipped` while the
 /// worker exceeds `max_entries` or `max_bytes`.
 ///
-/// Does not lock any `GpuResidentSlot`; callers must release `worker.state` and pass the returned
-/// `(ResidentRecord, Arc<GpuResidentSlot>)` to [`ImageUploadWorker::commit_eviction_candidate`].
+pub(super) enum PopCandidate {
+    Ready(ResidentRecord, Arc<GpuResidentSlot>),
+    Exhausted,
+    UnderBudget,
+}
+
+/// Does not lock any `GpuResidentSlot`; callers must release `worker.state` and pass any returned
+/// candidate to [`ImageUploadWorker::commit_eviction_candidate`].
 pub(super) fn pop_next_over_budget_locked(
     st: &mut WorkerState,
     keep_slot: Option<&Weak<GpuResidentSlot>>,
     skipped: &SkipSet,
-) -> Option<(ResidentRecord, Arc<GpuResidentSlot>)> {
+) -> PopCandidate {
     reap_dead_locked(st);
     while st.lru.len() > st.max_entries || st.resident_bytes > st.max_bytes {
         let mut dead_idx: Option<usize> = None;
@@ -147,12 +169,16 @@ pub(super) fn pop_next_over_budget_locked(
             }
             continue;
         }
-        let (idx, _, arc) = victim?;
-        let rec = st.lru.remove(idx)?;
+        let Some((idx, _, arc)) = victim else {
+            return PopCandidate::Exhausted;
+        };
+        let Some(rec) = st.lru.remove(idx) else {
+            continue;
+        };
         st.resident_bytes = st.resident_bytes.saturating_sub(rec.bytes);
-        return Some((rec, arc));
+        return PopCandidate::Ready(rec, arc);
     }
-    None
+    PopCandidate::UnderBudget
 }
 
 #[cold]
@@ -244,6 +270,9 @@ pub(super) fn evict_stale_for_device_cold(
             evict_slots_unconditional(device_key, restore_arcs);
         } else {
             drop(restore_arcs);
+            // An `on_slots_unpinned` racing while candidates were temporarily popped may have seen
+            // a depressed `resident_bytes` and skipped trimming; re-check budget after restoring.
+            worker.evict_over_budget(None);
         }
     }
     dropped
@@ -253,14 +282,15 @@ impl ImageUploadWorker {
     /// Attempts to evict a popped candidate on `self.device_key` strictly outside `self.state`.
     /// Returns `true` if evicted (unpinned) or `false` if a concurrent pin kept it resident (after
     /// restoring `rec` to `self.state`, or evicting unconditionally if the worker has since closed).
-    pub(super) fn commit_eviction_candidate(
+    /// Restores a candidate whose eviction was rejected because of a pin, evicting it
+    /// unconditionally instead if the worker closed while unlocked. Returns `true` when a
+    /// post-restore check (strictly outside `self.state`) shows the slot was unpinned before the
+    /// restore completed.
+    pub(super) fn restore_rejected_candidate(
         &self,
         rec: ResidentRecord,
-        arc: Arc<GpuResidentSlot>,
+        arc: &Arc<GpuResidentSlot>,
     ) -> bool {
-        if arc.evict_device_if_unpinned(self.device_key) {
-            return true;
-        }
         let drop_dead = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.closed || !self.is_live() {
@@ -272,7 +302,20 @@ impl ImageUploadWorker {
         };
         if drop_dead {
             arc.evict_device(self.device_key);
+            return false;
         }
+        !arc.is_pinned_for_device(self.device_key)
+    }
+
+    pub(super) fn commit_eviction_candidate(
+        &self,
+        rec: ResidentRecord,
+        arc: Arc<GpuResidentSlot>,
+    ) -> bool {
+        if arc.evict_device_if_unpinned(self.device_key) {
+            return true;
+        }
+        let _unpinned = self.restore_rejected_candidate(rec, &arc);
         false
     }
 
@@ -297,6 +340,17 @@ impl ImageUploadWorker {
                 skipped.push(slot);
             }
         }
+        self.evict_over_budget_with_skipped(keep_slot, skipped, false);
+    }
+
+    pub(super) fn evict_over_budget_with_skipped(
+        &self,
+        keep_slot: Option<&Weak<GpuResidentSlot>>,
+        mut skipped: SkipSet,
+        mut restored_any: bool,
+    ) {
+        const MAX_RECHECK_ROUNDS: usize = 4;
+        let mut recheck_rounds = 0usize;
         loop {
             let candidate = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -305,9 +359,27 @@ impl ImageUploadWorker {
                 }
                 pop_next_over_budget_locked(&mut st, keep_slot, &skipped)
             };
-            let Some((rec, arc)) = candidate else { break };
-            if !self.commit_eviction_candidate(rec, Arc::clone(&arc)) {
-                skipped.push(arc);
+            match candidate {
+                PopCandidate::Ready(rec, arc) => {
+                    if !self.commit_eviction_candidate(rec, Arc::clone(&arc)) {
+                        restored_any = true;
+                        skipped.push(arc);
+                    }
+                }
+                PopCandidate::UnderBudget => break,
+                PopCandidate::Exhausted => {
+                    if !restored_any || recheck_rounds >= MAX_RECHECK_ROUNDS {
+                        break;
+                    }
+                    // Re-check skipped entries strictly outside `self.state` after any restore so
+                    // an unpin whose `on_slots_unpinned` ran while `resident_bytes` was temporarily
+                    // reduced cannot leave the worker over budget.
+                    recheck_rounds += 1;
+                    restored_any = false;
+                    if skipped.retain_where(|s| s.is_pinned_for_device(self.device_key)) == 0 {
+                        break;
+                    }
+                }
             }
         }
     }

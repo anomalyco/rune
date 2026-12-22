@@ -234,7 +234,7 @@ impl ImageAtlas {
         self.sync_gauge();
         #[cfg(test)]
         self.slots.check_live_slots(&self.pages);
-        if dropped_standalone {
+        if dropped_standalone || self.gpu_pins.has_deferred() {
             self.retain_active_gpu_pins();
         }
         Self::notify_gpu_only_reloads(reloads);
