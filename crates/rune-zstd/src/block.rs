@@ -4,9 +4,9 @@ use alloc::vec::Vec;
 
 use crate::error::{ZstdError, try_reserve_exact_cap, try_reserve_exact_len};
 use crate::fse::{
-    FseEntry, FseTable, LL_BASE, LL_BITS, MAX_LL_LOG, MAX_LL_SYM, MAX_ML_LOG, MAX_ML_SYM,
-    MAX_OF_LOG, MAX_OF_SYM, ML_BASE, ML_BITS, PREDEF_LL_LOG, PREDEF_ML_LOG, PREDEF_OF_LOG,
-    PredefDecTables, RevBitReader,
+    FseEntry, FseTable, LL_BASE, LL_BITS, MAX_FSE_LOG, MAX_LL_LOG, MAX_LL_SYM, MAX_ML_LOG,
+    MAX_ML_SYM, MAX_OF_LOG, MAX_OF_SYM, ML_BASE, ML_BITS, PREDEF_LL_LOG, PREDEF_ML_LOG,
+    PREDEF_OF_LOG, PredefDecTables, RevBitReader,
 };
 use crate::huffman::HuffTable;
 
@@ -56,56 +56,138 @@ impl BlockHeader {
     }
 }
 
-#[derive(Clone, Debug)]
-enum SeqTable {
-    Predef,
-    Rle(u8),
-    Custom(FseTable),
+/// Minimum buffered bits guaranteed by [`RevBitReader::refill_56`] when `can_fast_refill` holds.
+const REFILL_56_MIN_BITS: u8 = 57;
+
+/// Pre-baked sequence FSE entry fusing the resolved value baseline and extra-bit width with the
+/// next-state transition. RLE uses a single entry with `nb_bits = 0` and `next_base = 0` so the
+/// hot loop indexes a uniform `&[SeqDecEntry]` without per-step mode tags.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SeqDecEntry {
+    val_base: u32,
+    next_base: u16,
+    ext_bits: u8,
+    nb_bits: u8,
 }
+
+impl SeqDecEntry {
+    const EMPTY: Self = Self { val_base: 0, next_base: 0, ext_bits: 0, nb_bits: 0 };
+}
+
+const fn bake_predef_len<const N: usize>(
+    entries: &[FseEntry],
+    bases: &[u32],
+    bits: &[u8],
+    log: u8,
+) -> [SeqDecEntry; N] {
+    assert!(entries.len() == N && bases.len() == bits.len());
+    let mut out = [SeqDecEntry::EMPTY; N];
+    let mut i = 0usize;
+    while i < N {
+        let e = entries[i];
+        let sym = e.symbol as usize;
+        assert!(sym < bases.len() && bits[sym] <= 16);
+        assert!(e.nb_bits <= log && e.baseline as usize + (1usize << e.nb_bits) <= N);
+        out[i] = SeqDecEntry {
+            val_base: bases[sym],
+            next_base: e.baseline,
+            ext_bits: bits[sym],
+            nb_bits: e.nb_bits,
+        };
+        i += 1;
+    }
+    out
+}
+
+const fn bake_predef_of<const N: usize>(entries: &[FseEntry], log: u8) -> [SeqDecEntry; N] {
+    assert!(entries.len() == N);
+    let mut out = [SeqDecEntry::EMPTY; N];
+    let mut i = 0usize;
+    while i < N {
+        let e = entries[i];
+        assert!(e.symbol as usize <= MAX_OF_SYM);
+        assert!(e.nb_bits <= log && e.baseline as usize + (1usize << e.nb_bits) <= N);
+        out[i] = SeqDecEntry {
+            val_base: 1u32 << e.symbol,
+            next_base: e.baseline,
+            ext_bits: e.symbol,
+            nb_bits: e.nb_bits,
+        };
+        i += 1;
+    }
+    out
+}
+
+/// Pre-baked predefined sequence tables in `static` `.rodata` (one copy per table, runtime-indexed).
+static PREDEF_LL_SEQ: [SeqDecEntry; 1 << PREDEF_LL_LOG] =
+    bake_predef_len(PredefDecTables::LL, &LL_BASE, &LL_BITS, PREDEF_LL_LOG);
+static PREDEF_OF_SEQ: [SeqDecEntry; 1 << PREDEF_OF_LOG] =
+    bake_predef_of(PredefDecTables::OF, PREDEF_OF_LOG);
+static PREDEF_ML_SEQ: [SeqDecEntry; 1 << PREDEF_ML_LOG] =
+    bake_predef_len(PredefDecTables::ML, &ML_BASE, &ML_BITS, PREDEF_ML_LOG);
 
 #[derive(Clone, Copy)]
-enum TableView<'a> {
-    Rle(u8),
-    Table { log: u8, entries: &'a [FseEntry] },
+enum SeqKind {
+    Ll,
+    Of,
+    Ml,
 }
 
-impl<'a> TableView<'a> {
-    fn from_slot(
-        slot: Option<&'a SeqTable>,
+impl SeqKind {
+    #[inline]
+    fn limits(self) -> (usize, u8) {
+        match self {
+            Self::Ll => (MAX_LL_SYM, MAX_LL_LOG),
+            Self::Of => (MAX_OF_SYM, MAX_OF_LOG),
+            Self::Ml => (MAX_ML_SYM, MAX_ML_LOG),
+        }
+    }
+
+    #[inline]
+    fn bake(self, e: FseEntry) -> Result<SeqDecEntry, ZstdError> {
+        let sym = usize::from(e.symbol);
+        let (val_base, ext_bits) = match self {
+            Self::Ll if sym <= MAX_LL_SYM => (LL_BASE[sym], LL_BITS[sym]),
+            Self::Of if sym <= MAX_OF_SYM => (1u32 << e.symbol, e.symbol),
+            Self::Ml if sym <= MAX_ML_SYM => (ML_BASE[sym], ML_BITS[sym]),
+            _ => return Err(ZstdError::InvalidSequences),
+        };
+        Ok(SeqDecEntry { val_base, next_base: e.baseline, ext_bits, nb_bits: e.nb_bits })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeqActive {
+    None,
+    Predef,
+    Rle,
+    Custom,
+}
+
+#[derive(Clone, Debug)]
+struct SeqSlot {
+    active: SeqActive,
+    log: u8,
+    rle: [SeqDecEntry; 1],
+    custom: Vec<SeqDecEntry>,
+}
+
+impl SeqSlot {
+    const fn new() -> Self {
+        Self { active: SeqActive::None, log: 0, rle: [SeqDecEntry::EMPTY], custom: Vec::new() }
+    }
+
+    #[inline]
+    fn view(
+        &self,
         predef_log: u8,
-        predef_entries: &'static [FseEntry],
-    ) -> Result<Self, ZstdError> {
-        match slot {
-            Some(SeqTable::Rle(sym)) => Ok(Self::Rle(*sym)),
-            Some(SeqTable::Custom(t)) => Ok(Self::Table {
-                log: t.accuracy_log,
-                entries: &t.entries,
-            }),
-            Some(SeqTable::Predef) => Ok(Self::Table {
-                log: predef_log,
-                entries: predef_entries,
-            }),
-            None => Err(ZstdError::MissingSequenceTable),
-        }
-    }
-
-    #[inline]
-    fn accuracy_log(self) -> u8 {
-        match self {
-            Self::Rle(_) => 0,
-            Self::Table { log, .. } => log,
-        }
-    }
-
-    #[inline]
-    fn entry(self, idx: usize) -> Option<FseEntry> {
-        match self {
-            Self::Rle(symbol) => Some(FseEntry {
-                symbol,
-                nb_bits: 0,
-                baseline: 0,
-            }),
-            Self::Table { entries, .. } => entries.get(idx).copied(),
+        predef: &'static [SeqDecEntry],
+    ) -> Result<(u8, &[SeqDecEntry]), ZstdError> {
+        match self.active {
+            SeqActive::None => Err(ZstdError::MissingSequenceTable),
+            SeqActive::Predef => Ok((predef_log, predef)),
+            SeqActive::Rle => Ok((0, &self.rle)),
+            SeqActive::Custom => Ok((self.log, &self.custom)),
         }
     }
 }
@@ -114,9 +196,9 @@ impl<'a> TableView<'a> {
 #[derive(Clone, Debug)]
 pub(crate) struct FrameState {
     pub(crate) huff: HuffTable,
-    ll: Option<SeqTable>,
-    of: Option<SeqTable>,
-    ml: Option<SeqTable>,
+    ll: SeqSlot,
+    of: SeqSlot,
+    ml: SeqSlot,
     rep: [usize; 3],
 }
 
@@ -124,9 +206,9 @@ impl FrameState {
     pub(crate) const fn new() -> Self {
         Self {
             huff: HuffTable::new(),
-            ll: None,
-            of: None,
-            ml: None,
+            ll: SeqSlot::new(),
+            of: SeqSlot::new(),
+            ml: SeqSlot::new(),
             rep: [1, 4, 8],
         }
     }
@@ -324,35 +406,65 @@ fn decode_literals(
 fn load_seq_table(
     mode: u8,
     input: &[u8],
-    slot: &mut Option<SeqTable>,
-    max_sym: usize,
-    max_log: u8,
+    slot: &mut SeqSlot,
+    kind: SeqKind,
 ) -> Result<usize, ZstdError> {
     match mode {
         0 => {
-            *slot = Some(SeqTable::Predef);
+            slot.active = SeqActive::Predef;
+            slot.log = 0;
             Ok(0)
         }
         1 => {
-            let &sym = input.first().ok_or(ZstdError::InvalidSequences)?;
-            if usize::from(sym) > max_sym {
-                return Err(ZstdError::InvalidSequences);
-            }
-            *slot = Some(SeqTable::Rle(sym));
+            let &symbol = input.first().ok_or(ZstdError::InvalidSequences)?;
+            slot.rle[0] = kind.bake(FseEntry { symbol, nb_bits: 0, baseline: 0 })?;
+            slot.log = 0;
+            slot.active = SeqActive::Rle;
             Ok(1)
         }
         2 => {
-            let (table, used) = FseTable::read(input, max_sym, max_log)?;
-            *slot = Some(SeqTable::Custom(table));
+            let (max_sym, max_log) = kind.limits();
+            let mut raw = [FseEntry::default(); 1 << MAX_FSE_LOG];
+            let (log, used) = FseTable::read_into(input, max_sym, max_log, &mut raw)?;
+            let size = 1usize << log;
+            for &e in &raw[..size] {
+                if usize::from(e.symbol) > max_sym
+                    || e.nb_bits > log
+                    || usize::from(e.baseline) + (1usize << e.nb_bits) > size
+                {
+                    return Err(ZstdError::InvalidFseTable);
+                }
+            }
+            if slot.custom.capacity() < size {
+                slot.custom
+                    .try_reserve_exact(size - slot.custom.len())
+                    .map_err(|_| ZstdError::OutOfMemory)?;
+            }
+            slot.custom.clear();
+            for &e in &raw[..size] {
+                slot.custom.push(kind.bake(e)?);
+            }
+            slot.log = log;
+            slot.active = SeqActive::Custom;
             Ok(used)
         }
         _ => {
-            if slot.is_none() {
+            if slot.active == SeqActive::None {
                 return Err(ZstdError::MissingSequenceTable);
             }
             Ok(0)
         }
     }
+}
+
+#[inline(always)]
+fn read_buffered(br: &mut RevBitReader<'_>, n: u8) -> u32 {
+    if n == 0 {
+        return 0;
+    }
+    let val = br.peek_buffered(n);
+    br.consume_buffered(n);
+    val
 }
 
 /// Applies RFC 8878 section 3.1.1.5 repeat-offset rules and returns the resolved match offset.
@@ -427,19 +539,21 @@ fn decode_sequences(
     if (modes & 3) != 0 {
         return Err(ZstdError::InvalidSequences);
     }
-    pos += load_seq_table((modes >> 6) & 3, &section[pos..], &mut state.ll, MAX_LL_SYM, MAX_LL_LOG)?;
-    pos += load_seq_table((modes >> 4) & 3, &section[pos..], &mut state.of, MAX_OF_SYM, MAX_OF_LOG)?;
-    pos += load_seq_table((modes >> 2) & 3, &section[pos..], &mut state.ml, MAX_ML_SYM, MAX_ML_LOG)?;
+    pos += load_seq_table((modes >> 6) & 3, &section[pos..], &mut state.ll, SeqKind::Ll)?;
+    pos += load_seq_table((modes >> 4) & 3, &section[pos..], &mut state.of, SeqKind::Of)?;
+    pos += load_seq_table((modes >> 2) & 3, &section[pos..], &mut state.ml, SeqKind::Ml)?;
 
-    let ll_tbl = TableView::from_slot(state.ll.as_ref(), PREDEF_LL_LOG, PredefDecTables::LL)?;
-    let of_tbl = TableView::from_slot(state.of.as_ref(), PREDEF_OF_LOG, PredefDecTables::OF)?;
-    let ml_tbl = TableView::from_slot(state.ml.as_ref(), PREDEF_ML_LOG, PredefDecTables::ML)?;
+    let (ll_log, ll_tbl) = state.ll.view(PREDEF_LL_LOG, &PREDEF_LL_SEQ)?;
+    let (of_log, of_tbl) = state.of.view(PREDEF_OF_LOG, &PREDEF_OF_SEQ)?;
+    let (ml_log, ml_tbl) = state.ml.view(PREDEF_ML_LOG, &PREDEF_ML_SEQ)?;
+    // `ll_log + ml_log + of_log <= 9 + 9 + 8 = 26`, so `max_fast_ext` is in `31..=57`.
+    let max_fast_ext = REFILL_56_MIN_BITS - (ll_log + ml_log + of_log);
 
     let bitstream = section.get(pos..).ok_or(ZstdError::InvalidSequences)?;
     let mut br = RevBitReader::new(bitstream)?;
-    let mut ll_s = br.read_bits(ll_tbl.accuracy_log())? as usize;
-    let mut of_s = br.read_bits(of_tbl.accuracy_log())? as usize;
-    let mut ml_s = br.read_bits(ml_tbl.accuracy_log())? as usize;
+    let mut ll_s = br.read_bits(ll_log)? as usize;
+    let mut of_s = br.read_bits(of_log)? as usize;
+    let mut ml_s = br.read_bits(ml_log)? as usize;
     let mut lit_pos = 0usize;
     let mut block_emitted = 0usize;
     let max_emit = max_block_size.min(max_output_bytes.saturating_sub(prior_total));
@@ -447,26 +561,37 @@ fn decode_sequences(
     let mut fast_limit = out.capacity().min(max_out);
 
     for i in 0..num_seq {
-        let ll_e = ll_tbl.entry(ll_s).ok_or(ZstdError::InvalidSequences)?;
-        let of_e = of_tbl.entry(of_s).ok_or(ZstdError::InvalidSequences)?;
-        let ml_e = ml_tbl.entry(ml_s).ok_or(ZstdError::InvalidSequences)?;
-        let of_code = of_e.symbol;
-        let ml_code = usize::from(ml_e.symbol);
-        let ll_code = usize::from(ll_e.symbol);
-        if of_code > 31 || ml_code >= ML_BASE.len() || ll_code >= LL_BASE.len() {
-            return Err(ZstdError::InvalidSequences);
-        }
-        let of_extra = br.read_bits(of_code)?;
-        let ml_extra = br.read_bits(ML_BITS[ml_code])?;
-        let ll_extra = br.read_bits(LL_BITS[ll_code])?;
-        if i + 1 < num_seq {
-            ll_s = usize::from(ll_e.baseline) + br.read_bits(ll_e.nb_bits)? as usize;
-            ml_s = usize::from(ml_e.baseline) + br.read_bits(ml_e.nb_bits)? as usize;
-            of_s = usize::from(of_e.baseline) + br.read_bits(of_e.nb_bits)? as usize;
-        }
-        let lit_len = (LL_BASE[ll_code] + ll_extra) as usize;
-        let match_len = (ML_BASE[ml_code] + ml_extra) as usize;
-        let of_val_u64 = (1u64 << of_code) + u64::from(of_extra);
+        let ll_e = ll_tbl[ll_s];
+        let of_e = of_tbl[of_s];
+        let ml_e = ml_tbl[ml_s];
+        // `ext_bits <= 31 + 16 + 16 = 63` (cannot overflow `u8`).
+        let ext_bits = of_e.ext_bits + ml_e.ext_bits + ll_e.ext_bits;
+        let (of_extra, ml_extra, ll_extra) = if br.can_fast_refill() && ext_bits <= max_fast_ext {
+            // `refill_56` guarantees >= 57 buffered bits; `ext_bits + nb_bits` sum is `<= 57`.
+            br.refill_56();
+            let of_x = read_buffered(&mut br, of_e.ext_bits);
+            let ml_x = read_buffered(&mut br, ml_e.ext_bits);
+            let ll_x = read_buffered(&mut br, ll_e.ext_bits);
+            if i + 1 < num_seq {
+                ll_s = usize::from(ll_e.next_base) + read_buffered(&mut br, ll_e.nb_bits) as usize;
+                ml_s = usize::from(ml_e.next_base) + read_buffered(&mut br, ml_e.nb_bits) as usize;
+                of_s = usize::from(of_e.next_base) + read_buffered(&mut br, of_e.nb_bits) as usize;
+            }
+            (of_x, ml_x, ll_x)
+        } else {
+            let of_x = br.read_bits(of_e.ext_bits)?;
+            let ml_x = br.read_bits(ml_e.ext_bits)?;
+            let ll_x = br.read_bits(ll_e.ext_bits)?;
+            if i + 1 < num_seq {
+                ll_s = usize::from(ll_e.next_base) + br.read_bits(ll_e.nb_bits)? as usize;
+                ml_s = usize::from(ml_e.next_base) + br.read_bits(ml_e.nb_bits)? as usize;
+                of_s = usize::from(of_e.next_base) + br.read_bits(of_e.nb_bits)? as usize;
+            }
+            (of_x, ml_x, ll_x)
+        };
+        let lit_len = (ll_e.val_base + ll_extra) as usize;
+        let match_len = (ml_e.val_base + ml_extra) as usize;
+        let of_val_u64 = u64::from(of_e.val_base) + u64::from(of_extra);
         let of_val = usize::try_from(of_val_u64).map_err(|_| ZstdError::InvalidOffset)?;
         let offset = resolve_offset(&mut state.rep, of_val, lit_len)?;
 
@@ -680,3 +805,7 @@ mod tests {
         assert_eq!(unreserved, [0x42u8; 10]);
     }
 }
+
+#[cfg(test)]
+#[path = "seq_fast_tests.rs"]
+mod seq_fast_tests;
