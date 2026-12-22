@@ -218,6 +218,7 @@ impl super::Node {
 
     #[inline(always)]
     #[doc(hidden)] pub fn text_mut(&mut self) -> Option<&mut crate::cold::SharedBox<TextSpec>> {
+        self.layout_flags.set_text_no_hard_break(false);
         self.cold.text_mut().map(|t| &mut t.spec)
     }
 

@@ -627,7 +627,18 @@ pub(super) fn push_flattened_node(
     let in_flow = !matches!(style.position(), Position::Absolute | Position::Fixed)
         && style.display() != Display::None;
     let in_whole_rows = inherited_whole_rows || style.whole_rows_column();
-    let layout_flags = types::NodeLayoutFlags::from_style(&style).with_inline_cold_bits(inline_cold_bits);
+    let no_hard_break = text.as_deref().is_some_and(|t| {
+        t.collapses_hard_breaks()
+            && !t.redacted
+            && !t.is_input_plain_content()
+            && t.cold.get().is_none()
+            && t.spans.is_empty()
+            && t.flags.case().is_none()
+            && !rune_el::text::CaseSource::contains_hard_line_break_bytes(t.content.as_bytes())
+    });
+    let layout_flags = types::NodeLayoutFlags::from_style(&style)
+        .with_inline_cold_bits(inline_cold_bits)
+        .with_text_no_hard_break(no_hard_break);
     let mut node_flags = types::NodeFlags::default();
     node_flags.set_in_row(in_row);
     node_flags.set(types::NodeFlags::WIDTH_LEADS, width_leads);

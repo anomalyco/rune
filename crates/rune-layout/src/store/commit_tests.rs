@@ -1085,3 +1085,70 @@ fn slot_state_and_mounted_bits_identity_and_lazy_custom_node_idx() {
     assert_eq!(st.live_count(), 126);
     assert_eq!(st.parked_count(), 1);
 }
+
+#[test]
+fn reuse_slot_range_identity_word_boundaries_and_phases() {
+    let mut st = LayoutStore::with_capacity(0);
+    st.begin_commit();
+    for i in 0..200u32 {
+        let m = st.begin_children();
+        let (s, _) = st.sync_node((i + 1) as u64, i, fixed_style(8.0, 8.0), None, false, m, false);
+        assert_eq!(s.0, i);
+    }
+    st.finish_flatten();
+
+    // Flattening: empty, single, word boundary 63/64, exact word 64..128, and multi-word tail.
+    st.begin_commit();
+    assert!(st.is_full_flattening());
+    st.reuse_slot_range_identity(0, 0);
+    st.reuse_slot_range_identity(0, 1);
+    st.reuse_slot_range_identity(62, 4); // crosses 63 -> 64
+    st.reuse_slot_range_identity(66, 62); // fills rest of word 1 through 127
+    st.reuse_slot_range_identity(128, 70); // spans word 2 and 6 bits of word 3
+    st.reuse_slot_range_identity(199, 1); // last slot
+    let mut ref_st = LayoutStore::with_capacity(0);
+    ref_st.begin_commit();
+    for i in 0..200u32 {
+        let m = ref_st.begin_children();
+        ref_st.sync_node((i + 1) as u64, i, fixed_style(8.0, 8.0), None, false, m, false);
+    }
+    ref_st.finish_flatten();
+    ref_st.begin_commit();
+    let keep: Vec<SlotId> = [0..1, 62..66, 66..128, 128..198, 199..200]
+        .into_iter()
+        .flatten()
+        .map(SlotId)
+        .collect();
+    ref_st.reuse_slots_identity(keep.iter().copied());
+    assert_eq!(st.slot_state, ref_st.slot_state);
+    assert_eq!(st.mounted_bits, ref_st.mounted_bits);
+    assert_eq!(st.visited_existing, ref_st.visited_existing);
+    assert!(st.custom_node_idx.is_empty());
+    st.abort_full_commit();
+    ref_st.abort_full_commit();
+
+    // PartialFlattening across 63/64 with unmounted + already-mounted slots and rollback parity.
+    let dirty = [SlotId(63), SlotId(64), SlotId(65)];
+    let snap = st.clone();
+    st.begin_partial_commit(dirty);
+    ref_st.begin_partial_commit(dirty);
+    assert!(!st.is_full_flattening());
+    st.reuse_slot_range_identity(62, 5); // 62, 66 already mounted; 63..=65 unmounted
+    ref_st.reuse_slots_identity((62..67).map(SlotId));
+    assert_eq!(st.slot_state, ref_st.slot_state);
+    assert_eq!(st.mounted_bits, ref_st.mounted_bits);
+    assert_eq!(st.visited_existing, ref_st.visited_existing);
+    st.abort_partial_commit();
+    assert_eq!(st.slot_state, snap.slot_state);
+    assert_eq!(st.mounted_bits, snap.mounted_bits);
+
+    // Materialized custom_node_idx fallback restores identity node_idx for reused range.
+    st.begin_commit();
+    st.reuse_slot(SlotId(0), 500);
+    assert!(!st.custom_node_idx.is_empty());
+    st.reuse_slot_range_identity(1, 3);
+    for i in 1..=3u32 {
+        assert_eq!(st.mounted_node_index((i + 1) as u64), Some(i as usize));
+    }
+    st.abort_full_commit();
+}
