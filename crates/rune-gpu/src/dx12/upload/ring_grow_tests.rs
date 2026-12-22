@@ -93,7 +93,7 @@ fn upload_ring_grows_on_spill_reuses_smallest_fit_and_trims_grown_slabs() {
     assert_eq!(slab_sizes(&ring).2, vec![512 * 1024]);
     let medium = ring.alloc_upload_slice(raw, 300 * 1024, 16).expect("reuse 512 KiB");
     assert_eq!(slab_sizes(&ring).0, vec![BASE_SLAB_BYTES, 512 * 1024]);
-    assert_eq!(slab_sizes(&ring).2, vec![]);
+    assert!(slab_sizes(&ring).2.is_empty());
     assert_eq!(ring.stats().total_map_calls, maps_before);
     drop((small, medium));
     ring.seal_active_serial(2);
@@ -136,7 +136,7 @@ fn upload_ring_grows_on_spill_reuses_smallest_fit_and_trims_grown_slabs() {
     ring.retire_up_to(7);
     assert_eq!(slab_sizes(&ring).2, vec![1024 * 1024]);
     ring.trim();
-    assert_eq!(slab_sizes(&ring).2, vec![]);
+    assert!(slab_sizes(&ring).2.is_empty());
 
     // Oversized transient slices do not poison prev_cap or enter recycled.
     let big_len = UPLOAD_SLAB_SIZE / 2 + 4;
