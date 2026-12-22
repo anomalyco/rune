@@ -342,6 +342,33 @@ fn parse_alpha_u8(s: &str) -> Option<u8> {
         .then_some((v.clamp(0.0, 1.0) * 255.0).round() as u8)
 }
 
+/// Decodes `(shared_prefix, suffix_len, suffix_start)` for header `hdr` at byte offset `pos`
+/// inside `suffixes`.
+#[inline]
+fn decode_suffix_span(hdr: u8, suffixes: &[u8], pos: usize) -> (usize, usize, usize) {
+    let hdr = usize::from(hdr);
+    let shared = hdr >> 4;
+    let low = hdr & NAMED_COLOR_SUFFIX_ESCAPE;
+    if low == NAMED_COLOR_SUFFIX_ESCAPE {
+        (shared, usize::from(suffixes[pos]), pos + 1)
+    } else {
+        (shared, low + 1, pos)
+    }
+}
+
+/// Returns the uncompressed first color name of restart `block` directly from
+/// `NAMED_COLOR_SUFFIXES`.
+#[inline]
+fn block_first_name(block: usize) -> &'static [u8] {
+    let idx = block * NAMED_COLOR_BLOCK_SIZE;
+    let pos = usize::from(NAMED_COLOR_BLOCK_OFFS[block]);
+    let (_shared, len, start) =
+        decode_suffix_span(NAMED_COLOR_HEADERS[idx], &NAMED_COLOR_SUFFIXES, pos);
+    &NAMED_COLOR_SUFFIXES[start..start + len]
+}
+
+/// Looks up a CSS named color (ASCII case-insensitive) via binary search over 32-entry
+/// front-coded restart blocks followed by a stack-buffered block scan.
 fn parse_named_color(s: &str) -> Option<[u8; 3]> {
     if s.is_empty() || s.len() > MAX_NAMED_COLOR_LEN || !s.is_ascii() {
         return None;
@@ -351,15 +378,39 @@ fn parse_named_color(s: &str) -> Option<[u8; 3]> {
         *dst = src.to_ascii_lowercase();
     }
     let key = &lower[..s.len()];
-    let (mut lo, mut hi) = (0usize, NAMED_COLOR_COUNT);
+    let (mut lo, mut hi) = (0usize, NAMED_COLOR_BLOCK_COUNT);
     while lo < hi {
         let mid = lo.midpoint(hi);
-        let start = usize::from(NAMED_COLOR_OFFSETS[mid]);
-        let end = usize::from(NAMED_COLOR_OFFSETS[mid + 1]);
-        match NAMED_COLOR_POOL[start..end].cmp(key) {
+        match block_first_name(mid).cmp(key) {
             std::cmp::Ordering::Less => lo = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
-            std::cmp::Ordering::Equal => return Some(NAMED_COLOR_RGB[mid]),
+            std::cmp::Ordering::Equal => return Some(NAMED_COLOR_RGB[mid * NAMED_COLOR_BLOCK_SIZE]),
+        }
+    }
+    if lo == 0 {
+        return None;
+    }
+    let block = lo - 1;
+    let start_idx = block * NAMED_COLOR_BLOCK_SIZE;
+    let end_idx = (start_idx + NAMED_COLOR_BLOCK_SIZE).min(NAMED_COLOR_COUNT);
+    let mut pos = usize::from(NAMED_COLOR_BLOCK_OFFS[block]);
+    let mut buf = [0u8; MAX_NAMED_COLOR_LEN];
+    let (_, first_len, first_start) =
+        decode_suffix_span(NAMED_COLOR_HEADERS[start_idx], &NAMED_COLOR_SUFFIXES, pos);
+    let first_end = first_start + first_len;
+    buf[..first_len].copy_from_slice(&NAMED_COLOR_SUFFIXES[first_start..first_end]);
+    pos = first_end;
+    for idx in start_idx + 1..end_idx {
+        let (shared, suffix_len, suffix_start) =
+            decode_suffix_span(NAMED_COLOR_HEADERS[idx], &NAMED_COLOR_SUFFIXES, pos);
+        let suffix_end = suffix_start + suffix_len;
+        let len = shared + suffix_len;
+        buf[shared..len].copy_from_slice(&NAMED_COLOR_SUFFIXES[suffix_start..suffix_end]);
+        pos = suffix_end;
+        match buf[..len].cmp(key) {
+            std::cmp::Ordering::Less => {}
+            std::cmp::Ordering::Greater => return None,
+            std::cmp::Ordering::Equal => return Some(NAMED_COLOR_RGB[idx]),
         }
     }
     None
@@ -367,6 +418,10 @@ fn parse_named_color(s: &str) -> Option<[u8; 3]> {
 
 const NAMED_COLOR_COUNT: usize = 148;
 const MAX_NAMED_COLOR_LEN: usize = 20;
+const NAMED_COLOR_BLOCK_SIZE: usize = 32;
+const NAMED_COLOR_BLOCK_COUNT: usize = NAMED_COLOR_COUNT.div_ceil(NAMED_COLOR_BLOCK_SIZE);
+const NAMED_COLOR_MAX_SHARED: usize = 15;
+const NAMED_COLOR_SUFFIX_ESCAPE: usize = 0x0F;
 
 /// All 148 standard CSS Color Module Level 4 named colors, sorted by ASCII lowercase name.
 /// Compile-time source only; packed into `NAMED_COLOR_*` statics with zero runtime relocations.
@@ -448,28 +503,28 @@ const RAW: [(&str, [u8; 3]); NAMED_COLOR_COUNT] = [
     ("yellow", [255, 255, 0]), ("yellowgreen", [154, 205, 50]),
 ];
 
-const fn total_name_len(items: &[(&str, [u8; 3])]) -> usize {
+const fn shared_prefix_len(prev: &[u8], cur: &[u8]) -> usize {
+    let mut shared = 0;
+    while shared < prev.len() && shared < cur.len() && prev[shared] == cur[shared] {
+        shared += 1;
+    }
+    if shared > NAMED_COLOR_MAX_SHARED { NAMED_COLOR_MAX_SHARED } else { shared }
+}
+
+const fn suffix_stream_len(items: &[(&str, [u8; 3])]) -> usize {
     let (mut sum, mut i) = (0, 0);
     while i < items.len() {
-        sum += items[i].0.len();
+        let cur = items[i].0.as_bytes();
+        let shared = if i % NAMED_COLOR_BLOCK_SIZE == 0 {
+            0
+        } else {
+            shared_prefix_len(items[i - 1].0.as_bytes(), cur)
+        };
+        let suffix_len = cur.len() - shared;
+        sum += if suffix_len > NAMED_COLOR_SUFFIX_ESCAPE { 1 + suffix_len } else { suffix_len };
         i += 1;
     }
     sum
-}
-
-const fn pack_pool<const B: usize>(items: &[(&str, [u8; 3])]) -> [u8; B] {
-    let (mut out, mut pos, mut i) = ([0u8; B], 0, 0);
-    while i < items.len() {
-        let (bytes, mut j) = (items[i].0.as_bytes(), 0);
-        while j < bytes.len() {
-            out[pos] = bytes[j];
-            pos += 1;
-            j += 1;
-        }
-        i += 1;
-    }
-    assert!(pos == B, "named color pool length mismatch");
-    out
 }
 
 const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
@@ -483,10 +538,21 @@ const fn bytes_lt(a: &[u8], b: &[u8]) -> bool {
     a.len() < b.len()
 }
 
-const fn pack_offsets<const N: usize>(items: &[(&str, [u8; 3])]) -> [u16; N] {
-    assert!(items.len() + 1 == N, "named color offset count mismatch");
-    let (mut out, mut pos, mut i) = ([0u16; N], 0, 0);
-    while i < items.len() {
+/// Packs `items` into block-32 split-stream front-coding:
+/// - `NAMED_COLOR_HEADERS[i]` stores `(shared << 4) | (suffix_len - 1)` (`shared <= 15`),
+///   or `(shared << 4) | 0x0F` with a leading `suffix_len` byte when `suffix_len >= 16`.
+/// - `NAMED_COLOR_SUFFIXES` stores concatenated suffixes (plus any escape length bytes).
+/// - `NAMED_COLOR_BLOCK_OFFS[b]` stores the byte offset of restart entry `b * 32`.
+const fn pack_names<const N: usize, const B: usize, const S: usize>(
+    items: &[(&str, [u8; 3])],
+) -> ([u16; B], [u8; N], [u8; S]) {
+    assert!(items.len() == N, "named color count mismatch");
+    assert!(N.div_ceil(NAMED_COLOR_BLOCK_SIZE) == B, "named color block count mismatch");
+    let mut block_offs = [0u16; B];
+    let mut headers = [0u8; N];
+    let mut suffixes = [0u8; S];
+    let (mut pos, mut i) = (0usize, 0usize);
+    while i < N {
         let cur = items[i].0.as_bytes();
         assert!(!cur.is_empty(), "named color must be non-empty");
         assert!(cur.len() <= MAX_NAMED_COLOR_LEN, "named color exceeds max length");
@@ -496,16 +562,40 @@ const fn pack_offsets<const N: usize>(items: &[(&str, [u8; 3])]) -> [u16; N] {
             j += 1;
         }
         if i > 0 {
-            assert!(bytes_lt(items[i - 1].0.as_bytes(), cur), "named colors must be strictly sorted");
+            assert!(
+                bytes_lt(items[i - 1].0.as_bytes(), cur),
+                "named colors must be strictly sorted"
+            );
         }
-        assert!(pos <= u16::MAX as usize, "named color pool exceeds u16::MAX");
-        out[i] = pos as u16;
-        pos += cur.len();
+        let shared = if i % NAMED_COLOR_BLOCK_SIZE == 0 {
+            assert!(pos <= u16::MAX as usize, "named color suffix offset exceeds u16::MAX");
+            block_offs[i / NAMED_COLOR_BLOCK_SIZE] = pos as u16;
+            0
+        } else {
+            shared_prefix_len(items[i - 1].0.as_bytes(), cur)
+        };
+        let suffix_len = cur.len() - shared;
+        assert!(
+            suffix_len >= 1 && suffix_len <= u8::MAX as usize,
+            "named color suffix length out of range"
+        );
+        if suffix_len > NAMED_COLOR_SUFFIX_ESCAPE {
+            headers[i] = ((shared as u8) << 4) | (NAMED_COLOR_SUFFIX_ESCAPE as u8);
+            suffixes[pos] = suffix_len as u8;
+            pos += 1;
+        } else {
+            headers[i] = ((shared as u8) << 4) | ((suffix_len - 1) as u8);
+        }
+        let mut k = shared;
+        while k < cur.len() {
+            suffixes[pos] = cur[k];
+            pos += 1;
+            k += 1;
+        }
         i += 1;
     }
-    assert!(pos <= u16::MAX as usize, "named color pool exceeds u16::MAX");
-    out[i] = pos as u16;
-    out
+    assert!(pos == S, "named color suffix pool length mismatch");
+    (block_offs, headers, suffixes)
 }
 
 const fn pack_rgb<const N: usize>(items: &[(&str, [u8; 3])]) -> [[u8; 3]; N] {
@@ -518,7 +608,14 @@ const fn pack_rgb<const N: usize>(items: &[(&str, [u8; 3])]) -> [[u8; 3]; N] {
     out
 }
 
-const POOL_LEN: usize = total_name_len(&RAW);
-static NAMED_COLOR_POOL: [u8; POOL_LEN] = pack_pool(&RAW);
-static NAMED_COLOR_OFFSETS: [u16; NAMED_COLOR_COUNT + 1] = pack_offsets(&RAW);
+const SUFFIX_LEN: usize = suffix_stream_len(&RAW);
+const PACKED: ([u16; NAMED_COLOR_BLOCK_COUNT], [u8; NAMED_COLOR_COUNT], [u8; SUFFIX_LEN]) =
+    pack_names(&RAW);
+static NAMED_COLOR_BLOCK_OFFS: [u16; NAMED_COLOR_BLOCK_COUNT] = PACKED.0;
+static NAMED_COLOR_HEADERS: [u8; NAMED_COLOR_COUNT] = PACKED.1;
+static NAMED_COLOR_SUFFIXES: [u8; SUFFIX_LEN] = PACKED.2;
 static NAMED_COLOR_RGB: [[u8; 3]; NAMED_COLOR_COUNT] = pack_rgb(&RAW);
+
+#[cfg(test)]
+#[path = "color_fast_tests.rs"]
+mod color_fast_tests;
