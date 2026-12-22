@@ -9,43 +9,100 @@ use crate::layout::draw::{Head, Line, NodeShape};
 use crate::layout::layered::MAX_MINLEN;
 use crate::{Cur, clean, clean_quoted};
 
-/// A node as written in a chain: its id, its shape and label if given, and a `:::class`.
-pub(super) struct NodeRef {
-    pub(super) id: String,
-    pub(super) shape: Option<(Option<String>, NodeShape)>,
-    pub(super) class: Option<String>,
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
 }
 
-pub(super) fn group(c: &mut Cur) -> Option<Vec<NodeRef>> {
-    let mut v = vec![node_ref(c)?];
+#[inline]
+fn find_any3(bytes: &[u8], a: u8, b: u8, c: u8) -> usize {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let mask = eq_byte(w, a) | eq_byte(w, b) | eq_byte(w, c);
+        if mask != 0 {
+            return idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+        }
+    }
+    chunks.len() * 8 + tail.iter().copied().position(|x| x == a || x == b || x == c).unwrap_or(tail.len())
+}
+
+/// Returns the byte index immediately past the closing unescaped `"` from `i`, or `None`.
+#[inline]
+fn skip_quoted(s: &str, mut i: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    while i < bytes.len() {
+        i += find_any3(&bytes[i..], b'"', b'\\', b'\\');
+        if i >= bytes.len() { return None; }
+        if bytes[i] == b'"' { return Some(i + 1); }
+        i += 1 + s[i + 1..].chars().next()?.len_utf8();
+    }
+    None
+}
+
+/// A node as written in a chain: its id, its shape and label if given, and a `:::class`.
+pub(super) struct NodeRef<'a> {
+    pub(super) id: &'a str,
+    pub(super) shape: Option<(Option<String>, NodeShape)>,
+    pub(super) class: Option<&'a str>,
+}
+
+pub(super) fn group_into<'a>(c: &mut Cur<'a>, out: &mut Vec<NodeRef<'a>>) -> Option<()> {
+    let saved = out.len();
+    out.push(node_ref(c)?);
     loop {
         c.skip_ws();
         if !c.eat("&") {
-            return Some(v);
+            return Some(());
         }
         c.skip_ws();
-        v.push(node_ref(c)?);
+        let Some(item) = node_ref(c) else {
+            out.truncate(saved);
+            return None;
+        };
+        out.push(item);
     }
 }
 
-fn node_ref(c: &mut Cur) -> Option<NodeRef> {
-    let id = ident(c)?;
+fn node_ref<'a>(c: &mut Cur<'a>) -> Option<NodeRef<'a>> {
+    let id = ident_str(c)?;
     let shape = shape(c);
-    let class = if c.eat(":::") { Some(ident(c)?) } else { None };
+    let class = if c.eat(":::") { Some(ident_str(c)?) } else { None };
     Some(NodeRef { id, shape, class })
 }
 
-pub(crate) fn ident(c: &mut Cur) -> Option<String> {
-    let start = c.i;
-    while let Some(ch) = c.peek() {
-        let word = |ch: char| ch.is_alphanumeric() || ch == '_';
-        if word(ch) || (ch == '-' && c.i > start && c.peek2().is_some_and(word)) {
-            c.bump();
+pub(super) fn ident_str<'a>(c: &mut Cur<'a>) -> Option<&'a str> {
+    let (bytes, start) = (c.s.as_bytes(), c.i);
+    let mut i = start;
+    let ascii = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    while i < bytes.len() {
+        let b = bytes[i];
+        if ascii(b) {
+            i += 1;
+        } else if b == b'-' && i > start && bytes.get(i + 1).is_some_and(|&n| {
+            if n < 0x80 { ascii(n) } else { c.s[i + 1..].chars().next().is_some_and(char::is_alphanumeric) }
+        }) {
+            i += 1;
+        } else if b >= 0x80 {
+            let Some(ch) = c.s[i..].chars().next() else { break; };
+            if !ch.is_alphanumeric() { break; }
+            i += ch.len_utf8();
         } else {
             break;
         }
     }
-    (c.i > start).then(|| c.s[start..c.i].to_owned())
+    c.i = i;
+    (i > start).then_some(&c.s[start..i])
+}
+
+pub(crate) fn ident(c: &mut Cur) -> Option<String> {
+    ident_str(c).map(str::to_owned)
 }
 
 const SHAPES: &[(&str, &str, NodeShape)] = &[
@@ -63,44 +120,24 @@ const SHAPES: &[(&str, &str, NodeShape)] = &[
 
 fn find_close(s: &str, open: &str, close: &str) -> Option<usize> {
     let nested = open.len() == 1 && close.len() == 1 && open != ">";
-    let (mut depth, mut quoted, mut escaped) = (1usize, false, false);
-    let mut i = 0;
-    while i < s.len() {
-        let rest = &s[i..];
-        let ch = rest.chars().next()?;
-        if escaped {
-            escaped = false;
-            i += ch.len_utf8();
+    let Some(&close_b) = close.as_bytes().first() else { return (!s.is_empty()).then_some(0); };
+    let open_b = if nested { open.as_bytes()[0] } else { close_b };
+    let (bytes, mut depth, mut i) = (s.as_bytes(), 1usize, 0usize);
+    while i < bytes.len() {
+        i += find_any3(&bytes[i..], b'"', close_b, open_b);
+        if i >= bytes.len() { return None; }
+        if bytes[i] == b'"' {
+            i = skip_quoted(s, i + 1)?;
             continue;
         }
-        if quoted {
-            match ch {
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
-            }
-            i += ch.len_utf8();
-            continue;
-        }
-        if ch == '"' {
-            quoted = true;
-            i += 1;
-            continue;
-        }
-        if rest.starts_with(close) {
+        if bytes[i..].starts_with(close.as_bytes()) {
             depth -= 1;
-            if depth == 0 {
-                return Some(i);
-            }
+            if depth == 0 { return Some(i); }
             i += close.len();
             continue;
         }
-        if nested && rest.starts_with(open) {
-            depth += 1;
-            i += open.len();
-            continue;
-        }
-        i += ch.len_utf8();
+        if nested && bytes[i] == open_b { depth += 1; }
+        i += 1;
     }
     None
 }
@@ -129,27 +166,17 @@ fn find_quote_end(s: &str) -> Option<(String, usize)> {
 }
 
 fn find_unquoted(s: &str, needle: &str) -> Option<usize> {
-    let (mut quoted, mut escaped) = (false, false);
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
+    let Some(&needle_b) = needle.as_bytes().first() else { return (!s.is_empty()).then_some(0); };
+    let (bytes, mut i) = (s.as_bytes(), 0usize);
+    while i < bytes.len() {
+        i += find_any3(&bytes[i..], b'"', needle_b, needle_b);
+        if i >= bytes.len() { return None; }
+        if bytes[i] == b'"' {
+            i = skip_quoted(s, i + 1)?;
             continue;
         }
-        if quoted {
-            match ch {
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
-            }
-            continue;
-        }
-        if ch == '"' {
-            quoted = true;
-            continue;
-        }
-        if s[i..].starts_with(needle) {
-            return Some(i);
-        }
+        if bytes[i..].starts_with(needle.as_bytes()) { return Some(i); }
+        i += 1;
     }
     None
 }
@@ -191,30 +218,22 @@ fn parse_at_shape(c: &mut Cur) -> Option<(Option<String>, NodeShape)> {
 }
 
 fn split_top_commas(s: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let (mut start, mut quoted, mut escaped) = (0, false, false);
-    for (i, ch) in s.char_indices() {
-        if escaped {
-            escaped = false;
+    let (bytes, mut out, mut start, mut i) = (s.as_bytes(), Vec::new(), 0usize, 0usize);
+    while i < bytes.len() {
+        i += find_any3(&bytes[i..], b'"', b',', b',');
+        if i >= bytes.len() { break; }
+        if bytes[i] == b'"' {
+            let Some(next) = skip_quoted(s, i + 1) else { break; };
+            i = next;
             continue;
         }
-        match ch {
-            '\\' if quoted => escaped = true,
-            '"' => quoted = !quoted,
-            ',' if !quoted => {
-                let seg = s[start..i].trim();
-                if !seg.is_empty() {
-                    out.push(seg);
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
+        let seg = s[start..i].trim();
+        if !seg.is_empty() { out.push(seg); }
+        i += 1;
+        start = i;
     }
     let tail = s[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
+    if !tail.is_empty() { out.push(tail); }
     out
 }
 
@@ -262,14 +281,14 @@ fn exact_shape(c: &mut Cur) -> Option<(Option<String>, NodeShape)> {
         if !c.eat(close) {
             return None;
         }
-        label
+        clean(&label)
     } else {
         let end = find_close(c.rest(), open, close)?;
-        let label = c.rest()[..end].to_owned();
+        let label = clean(&c.rest()[..end]);
         c.i += end + close.len();
         label
     };
-    Some((Some(clean(&label)), kind))
+    Some((Some(label), kind))
 }
 
 /// A rectangle from the opener's first bracket to its match, or to the end of the statement.
@@ -291,12 +310,15 @@ fn loose_shape(c: &mut Cur) -> (Option<String>, NodeShape) {
     ((!at && !label.is_empty()).then_some(label), NodeShape::Rect)
 }
 
-fn run(c: &mut Cur) -> String {
+fn run<'a>(c: &mut Cur<'a>) -> &'a str {
+    let bytes = c.s.as_bytes();
     let start = c.i;
-    while c.peek().is_some_and(|ch| matches!(ch, '-' | '=' | '.' | '~')) {
-        c.bump();
+    let mut i = start;
+    while i < bytes.len() && matches!(bytes[i], b'-' | b'=' | b'.' | b'~') {
+        i += 1;
     }
-    c.s[start..c.i].to_owned()
+    c.i = i;
+    &c.s[start..i]
 }
 
 fn end_head(c: &mut Cur) -> Head {
@@ -313,10 +335,11 @@ fn end_head(c: &mut Cur) -> Head {
     }
 }
 
-pub(crate) fn link(c: &mut Cur) -> Option<Link> {
+pub(crate) fn link<'a>(c: &mut Cur<'a>) -> Option<Link<'a>> {
     // A v11 edge id, `A e1@--> B`, names the edge for a later `e1@{ … }`.
     let save = c.i;
-    let id = ident(c).filter(|_| c.eat("@") && matches!(c.peek(), Some('-' | '=' | '.' | '~' | '<' | 'o' | 'x')));
+    let cand = ident_str(c);
+    let id = cand.filter(|_| c.eat("@") && matches!(c.peek(), Some('-' | '=' | '.' | '~' | '<' | 'o' | 'x')));
     if id.is_none() {
         c.i = save;
     }
@@ -334,10 +357,10 @@ pub(crate) fn link(c: &mut Cur) -> Option<Link> {
         return None;
     }
     let mut end = end_head(c);
-    let mut body = first.clone();
+    let mut body = first;
     let mut label = None;
-    if end == Head::None && matches!(first.as_str(), "--" | "==" | "-.") {
-        let close = if first == "-." { ".-" } else { &first[..] };
+    if end == Head::None && matches!(first, "--" | "==" | "-.") {
+        let close = if first == "-." { ".-" } else { first };
         let at = find_unquoted(c.rest(), close)?;
         let text = clean_quoted(&c.rest()[..at]);
         if text.is_empty() {
@@ -377,3 +400,7 @@ pub(crate) fn link(c: &mut Cur) -> Option<Link> {
     }
     Some(Link { id, line, start, end, minlen, label })
 }
+
+#[cfg(test)]
+#[path = "lex_fast_tests.rs"]
+mod lex_fast_tests;
