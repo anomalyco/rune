@@ -13,7 +13,7 @@ use super::{VulkanError, lock_unpoison};
 use super::device::{VulkanDevice, VulkanDeviceShared};
 use super::sync::VulkanQueue;
 use super::instance::{VulkanAdapter, VulkanInstance, VulkanInstanceShared};
-use super::swapchain::{AcquireOutcome, VulkanSurfaceTexture, VulkanSwapchain};
+use super::swapchain::{AcquireOutcome, ActiveSwapchainConfig, VulkanSurfaceTexture, VulkanSwapchain, acquire_requires_recreate, present_requires_recreate};
 use crate::types::{
     CompositeAlphaMode, CreateSurfaceError, PastPresentationTiming, PresentMode, SurfaceCapabilities, SurfaceColorSpaces,
     SurfaceConfiguration, SurfaceFormatCapabilities, SurfaceStatus, TextureFormat, TextureUsages,
@@ -80,20 +80,20 @@ enum SurfaceState {
         device: Arc<VulkanDeviceShared>,
         config: SurfaceConfiguration,
     },
-    Active(Arc<VulkanSwapchain>),
+    Active { swapchain: Arc<VulkanSwapchain>, configured: ActiveSwapchainConfig },
 }
 
 impl SurfaceState {
     fn into_active(self) -> Option<Arc<VulkanSwapchain>> {
         match self {
-            Self::Active(sc) => Some(sc),
+            Self::Active { swapchain, .. } => Some(swapchain),
             Self::Unconfigured | Self::Occluded { .. } => None,
         }
     }
 
     fn as_active(&self) -> Option<&Arc<VulkanSwapchain>> {
         match self {
-            Self::Active(sc) => Some(sc),
+            Self::Active { swapchain, .. } => Some(swapchain),
             Self::Unconfigured | Self::Occluded { .. } => None,
         }
     }
@@ -423,6 +423,14 @@ impl VulkanSurface {
         }
     }
 
+    fn mark_active_dirty(&self, sc: &Arc<VulkanSwapchain>) {
+        if let SurfaceState::Active { swapchain, configured } = &*lock_unpoison(&self.state)
+            && Arc::ptr_eq(swapchain, sc)
+        {
+            configured.mark_dirty();
+        }
+    }
+
     /// Configures or reconfigures the active `VkSwapchainKHR` on `device`.
     ///
     /// When the surface currently reports a zero extent (minimized or occluded), stores the
@@ -433,6 +441,14 @@ impl VulkanSurface {
         device: &VulkanDevice,
         config: &SurfaceConfiguration,
     ) -> Result<(), VulkanError> {
+        {
+            let _cfg = lock_unpoison(&self.config_lock);
+            if let SurfaceState::Active { swapchain, configured } = &*lock_unpoison(&self.state)
+                && configured.can_reuse(swapchain, &device.shared, config)
+            {
+                return Ok(());
+            }
+        }
         self.configure_with(&device.shared, config, |dev, cfg, old| {
             VulkanSwapchain::create(dev, &self.surface_handle, cfg, old)
         })
@@ -469,7 +485,7 @@ impl VulkanSurface {
             res
         };
         let (result, next) = match create_res {
-            Ok(Some(sc)) => (Ok(()), SurfaceState::Active(Arc::new(sc))),
+            Ok(Some(sc)) => (Ok(()), SurfaceState::Active { swapchain: Arc::new(sc), configured: ActiveSwapchainConfig::new(device.key, config.clone()) }),
             Ok(None) => (
                 Ok(()),
                 SurfaceState::Occluded {
@@ -518,7 +534,7 @@ impl VulkanSurface {
         let active = {
             let state = lock_unpoison(&self.state);
             match &*state {
-                SurfaceState::Active(sc) => Some(Arc::clone(sc)),
+                SurfaceState::Active { swapchain: sc, .. } => Some(Arc::clone(sc)),
                 SurfaceState::Unconfigured => {
                     return Ok(AcquireOutcome::Status(SurfaceStatus::Lost));
                 }
@@ -539,7 +555,9 @@ impl VulkanSurface {
                 Err(status) => return Ok(AcquireOutcome::Status(status)),
             },
         };
-        sc.acquire(timeout)
+        let res = sc.acquire(timeout);
+        if acquire_requires_recreate(&res) { self.mark_active_dirty(&sc); }
+        res
     }
 
     pub(crate) fn promote_occluded_with<F>(
@@ -556,7 +574,7 @@ impl VulkanSurface {
         let step = {
             let state = lock_unpoison(&self.state);
             match &*state {
-                SurfaceState::Active(sc) => PromoteStep::Ready(Arc::clone(sc)),
+                SurfaceState::Active { swapchain: sc, .. } => PromoteStep::Ready(Arc::clone(sc)),
                 SurfaceState::Unconfigured => PromoteStep::Status(SurfaceStatus::Lost),
                 SurfaceState::Occluded { device, .. } if device.is_lost() => {
                     PromoteStep::Status(SurfaceStatus::Lost)
@@ -574,7 +592,7 @@ impl VulkanSurface {
                     return Ok(Err(SurfaceStatus::Occluded));
                 };
                 let arc = Arc::new(created);
-                *lock_unpoison(&self.state) = SurfaceState::Active(Arc::clone(&arc));
+                *lock_unpoison(&self.state) = SurfaceState::Active { swapchain: Arc::clone(&arc), configured: ActiveSwapchainConfig::new(device.key, config) };
                 Ok(Ok(arc))
             }
         }
@@ -592,7 +610,9 @@ impl VulkanSurface {
             drop(texture);
             return Ok(SurfaceStatus::Lost);
         };
-        sc.present(queue, texture)
+        let res = sc.present(queue, texture);
+        if present_requires_recreate(&res) { self.mark_active_dirty(&sc); }
+        res
     }
 
     /// Discards an acquired surface texture without presenting and clears staged present rects.

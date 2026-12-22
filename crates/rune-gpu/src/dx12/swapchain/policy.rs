@@ -59,6 +59,35 @@ impl SwapchainResizeKey {
     }
 }
 
+/// Full active DX12 swapchain identity and configuration key for skipping unchanged `configure`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct ActiveSwapchainKey {
+    device_key: types::DeviceKey,
+    config: types::SurfaceConfiguration,
+    resize_key: SwapchainResizeKey,
+}
+
+impl ActiveSwapchainKey {
+    #[inline]
+    pub(super) fn new(
+        device_key: types::DeviceKey,
+        config: &types::SurfaceConfiguration,
+        resize_key: SwapchainResizeKey,
+    ) -> Self {
+        Self { device_key, config: config.clone(), resize_key }
+    }
+
+    #[inline]
+    pub(super) fn matches(
+        &self,
+        device_key: types::DeviceKey,
+        config: &types::SurfaceConfiguration,
+        resize_key: SwapchainResizeKey,
+    ) -> bool {
+        self.device_key == device_key && self.resize_key == resize_key && self.config == *config
+    }
+}
+
 /// Selects `DXGI_SWAP_EFFECT_FLIP_DISCARD` when retained partial damage is disabled, or
 /// `DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL` when callers may pass `Present1` dirty rectangles.
 #[inline]
@@ -117,6 +146,10 @@ pub(super) fn classify_present_error(hr: HResult) -> Option<SurfaceError> {
 pub(super) struct PresentSyncState {
     completed_seq: u64,
     pending_error: Option<SurfaceError>,
+    /// Latched on any non-timeout present error or invalid backbuffer index and cleared only by
+    /// `clear_error` (full reconfigure or `unconfigure`), so consuming `pending_error` in
+    /// `get_current_texture` never allows a recovery `configure` to skip recreation.
+    needs_reconfigure: bool,
 }
 
 impl PresentSyncState {
@@ -133,6 +166,9 @@ impl PresentSyncState {
     /// Latches fatal present errors so the next `get_current_texture` surfaces them even when
     /// `Present1` ran off the UI thread. `Lost` takes precedence over `Outdated`/`OutOfMemory`.
     pub(super) fn record_error(&mut self, err: &SurfaceError) {
+        if !matches!(err, SurfaceError::Timeout) {
+            self.needs_reconfigure = true;
+        }
         match err {
             SurfaceError::Lost => self.pending_error = Some(SurfaceError::Lost),
             SurfaceError::Outdated | SurfaceError::OutOfMemory => {
@@ -150,8 +186,19 @@ impl PresentSyncState {
     }
 
     #[inline]
+    pub(super) fn mark_needs_reconfigure(&mut self) {
+        self.needs_reconfigure = true;
+    }
+
+    #[inline]
+    pub(super) const fn needs_reconfigure(&self) -> bool {
+        self.needs_reconfigure || self.pending_error.is_some()
+    }
+
+    #[inline]
     pub(super) fn clear_error(&mut self) {
         self.pending_error = None;
+        self.needs_reconfigure = false;
     }
 }
 
@@ -380,6 +427,11 @@ pub(crate) struct FramePermitState {
 }
 
 impl FramePermitState {
+    #[inline]
+    pub(super) const fn is_acquired(&self) -> bool {
+        self.acquired
+    }
+
     /// Reserves the active-frame slot and returns `Ok(true)` when the caller must wait on the
     /// frame-latency waitable handle outside the surface mutex before completing acquisition.
     /// Sets `wait_in_flight` when returning `Ok(true)`, or `acquired` immediately when returning

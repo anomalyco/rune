@@ -41,9 +41,8 @@ const TIMEOUT_NEXT_DRAWABLE_NIL: u8 = 2;
 
 struct ConfiguredSurface {
     shared: Arc<Shared>,
-    format: crate::types::TextureFormat,
+    config: crate::types::SurfaceConfiguration,
     compact: Option<crate::CompactWideColorFormat>,
-    usage: crate::types::TextureUsages,
     view_formats: Option<Arc<[crate::types::TextureFormat]>>,
     /// Maximum in-flight GPU frames for this surface (`1` for 2-drawable double buffering, `2`
     /// for 3-drawable triple buffering), matching `CAMetalLayer.maximumDrawableCount - 1`.
@@ -54,10 +53,21 @@ struct ConfiguredSurface {
     overridden_auto_colorspace: Option<Option<CfRef<CGColorSpace>>>,
 }
 
+impl ConfiguredSurface {
+    fn matches_non_size(&self, shared: &Arc<Shared>, config: &crate::types::SurfaceConfiguration, compact: Option<crate::CompactWideColorFormat>, max_in_flight: usize) -> bool {
+        let crate::types::SurfaceConfiguration { usage, format, color_space, width: _, height: _, present_mode, desired_maximum_frame_latency, alpha_mode, view_formats } = config;
+        Arc::ptr_eq(&self.shared, shared) && self.compact == compact && self.max_in_flight == max_in_flight
+            && self.config.usage == *usage && self.config.format == *format && self.config.color_space == *color_space
+            && self.config.present_mode == *present_mode && self.config.alpha_mode == *alpha_mode
+            && self.config.desired_maximum_frame_latency == *desired_maximum_frame_latency
+            && self.config.view_formats == *view_formats
+    }
+}
+
 impl std::fmt::Debug for ConfiguredSurface {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ConfiguredSurface")
-            .field("format", &self.format)
+            .field("format", &self.config.format)
             .field("max_in_flight", &self.max_in_flight)
             .field("has_overridden_colorspace", &self.overridden_auto_colorspace.is_some())
             .finish()
@@ -87,6 +97,8 @@ pub(crate) struct MetalSurface {
     /// `MTLEvent` wait) so `get_current_texture` returns `Outdated` instead of `Good` with stale
     /// dimensions or format until reconfiguration succeeds.
     needs_reconfigure: AtomicBool,
+    /// Set by `release_hidden_drawables` until restored (with drawable count applied) or reconfigured.
+    drawables_released: AtomicBool,
     /// Main-thread-maintained occlusion/hidden/minimized flag read while `off_main_lease` is set
     /// so off-main-thread acquires never touch AppKit `NSView`/`NSWindow`.
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
@@ -109,6 +121,7 @@ impl Drop for MetalSurface {
         self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
         self.wake_armed.store(false, Ordering::Relaxed);
         self.needs_reconfigure.store(false, Ordering::Relaxed);
+        self.drawables_released.store(false, Ordering::Relaxed);
         self.host_occluded.store(false, Ordering::Relaxed);
         self.off_main_lease.store(false, Ordering::Relaxed);
         self.present_gate.allow();
@@ -181,6 +194,7 @@ pub(super) fn from_layer_direct(layer: Retained<CAMetalLayer>) -> MetalSurface {
         wake_armed: AtomicBool::new(false),
         compact_wide_color: AtomicBool::new(false),
         needs_reconfigure: AtomicBool::new(false),
+        drawables_released: AtomicBool::new(false),
         host_occluded: AtomicBool::new(false),
         off_main_lease: AtomicBool::new(false),
         present_gate: Arc::new(PresentGate::new()),
@@ -244,6 +258,7 @@ impl MetalSurface {
     pub(super) fn release_hidden_drawables(&self) -> bool {
         let _layer_guard = self.layer_lock.lock();
         let _ = self.present_gate.suppress_and_bump();
+        self.drawables_released.store(true, Ordering::Release);
         let shared = self.configured.lock().as_ref().map(|c| c.shared.clone());
         if let Some(shared) = &shared {
             shared.reap();
@@ -252,14 +267,7 @@ impl MetalSurface {
         self.wake_armed.store(false, Ordering::Release);
         let still_busy = self.acquired_drawables.load(Ordering::Acquire) != 0
             || shared.as_ref().is_some_and(|s| s.oldest_in_flight_surface(self.id).is_some());
-        autoreleasepool(|| {
-            struct CommitGuard;
-            impl Drop for CommitGuard {
-                fn drop(&mut self) { CATransaction::commit(); }
-            }
-            CATransaction::begin();
-            let _commit = CommitGuard;
-            CATransaction::set_disable_actions(true);
+        in_disabled_transaction(|| {
             self.layer.set_drawable_size(CGSize::new(1.0, 1.0));
             if !still_busy && shared.is_some() {
                 // Minimum valid `CAMetalLayer.maximumDrawableCount` on Apple platforms is 2;
@@ -285,22 +293,20 @@ impl MetalSurface {
                 s.reap();
                 s.oldest_in_flight_surface(self.id).is_none()
             });
-        let size = CGSize::new(f64::from(width.max(1)), f64::from(height.max(1)));
-        autoreleasepool(|| {
-            struct CommitGuard;
-            impl Drop for CommitGuard {
-                fn drop(&mut self) { CATransaction::commit(); }
-            }
-            CATransaction::begin();
-            let _commit = CommitGuard;
-            CATransaction::set_disable_actions(true);
+        let (restored_w, restored_h) = (width.max(1), height.max(1));
+        let count_applied = target_count.is_none_or(|count| count > 2 || can_lower);
+        in_disabled_transaction(|| {
             if let Some(count) = target_count
                 && (count > 2 || can_lower)
             {
                 self.layer.set_maximum_drawable_count(count);
             }
-            self.layer.set_drawable_size(size);
+            self.layer.set_drawable_size(CGSize::new(f64::from(restored_w), f64::from(restored_h)));
         });
+        if let Some(cfg) = self.configured.lock().as_mut() {
+            (cfg.config.width, cfg.config.height) = (restored_w, restored_h);
+        }
+        self.drawables_released.store(!count_applied, Ordering::Release);
         self.present_gate.allow();
     }
 
@@ -323,7 +329,7 @@ impl MetalSurface {
         if self.present_gate.is_suppressed() {
             let mut guard = self.configured.lock();
             let Some(cfg) = guard.as_mut() else { return false };
-            cfg.max_in_flight = clamped;
+            (cfg.max_in_flight, cfg.config.desired_maximum_frame_latency) = (clamped, clamped as u32);
             return true;
         }
         if clamped == prev {
@@ -345,7 +351,7 @@ impl MetalSurface {
             let Some(cfg) = guard.as_mut() else {
                 return false;
             };
-            cfg.max_in_flight = clamped;
+            (cfg.max_in_flight, cfg.config.desired_maximum_frame_latency) = (clamped, clamped as u32);
         }
         self.layer.set_maximum_drawable_count(clamped + 1);
         true
@@ -376,8 +382,47 @@ impl MetalSurface {
     }
 }
 
+fn in_disabled_transaction(f: impl FnOnce()) {
+    autoreleasepool(|| {
+        struct CommitGuard;
+        impl Drop for CommitGuard { fn drop(&mut self) { CATransaction::commit(); } }
+        CATransaction::begin();
+        let _commit = CommitGuard;
+        CATransaction::set_disable_actions(true);
+        f();
+    });
+}
+
 impl MetalSurface {
+    fn try_fast_configure(&self, device: &MetalDevice, config: &crate::types::SurfaceConfiguration, max_in_flight: usize) -> bool {
+        if config.width == 0 || config.height == 0 { return false; }
+        let _layer_guard = self.layer_lock.lock();
+        if device.shared.is_lost() || device.shared.error_hub.is_destroyed_or_lost()
+            || self.needs_reconfigure.load(Ordering::Acquire) || self.drawables_released.load(Ordering::Acquire)
+            || self.present_gate.is_suppressed()
+        {
+            return false;
+        }
+        let next_compact = resolve_compact_wide_color(
+            self.compact_wide_color.load(Ordering::Acquire), device.shared.supports_bgr10_xr,
+            config.format, config.alpha_mode, config.color_space,
+        ).map(|(fmt, _)| fmt);
+        let mut guard = self.configured.lock();
+        let Some(cfg) = guard.as_mut() else { return false; };
+        if !cfg.matches_non_size(&device.shared, config, next_compact, max_in_flight) { return false; }
+        let resized = cfg.config.width != config.width || cfg.config.height != config.height;
+        if resized { (cfg.config.width, cfg.config.height) = (config.width, config.height); }
+        drop(guard);
+        if resized {
+            // `CAMetalLayer.setDrawableSize:` only affects future `nextDrawable()` calls.
+            in_disabled_transaction(|| self.layer.set_drawable_size(CGSize::new(f64::from(config.width), f64::from(config.height))));
+        }
+        true
+    }
+
     pub(super) fn configure_direct(&self, device: &MetalDevice, config: &crate::types::SurfaceConfiguration) {
+        let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
+        if self.try_fast_configure(device, config, max_in_flight) { return; }
         if config.format.is_compressed() {
             device.shared.report(
                 crate::types::ErrorFilter::Validation,
@@ -443,7 +488,6 @@ impl MetalSurface {
         // macOS, which would otherwise silently re-tag an `Unmanaged` (`nil`) layer on resize.
         // When explicitly tagging the layer (`Srgb`, `DisplayP3`, `Extended*`, `Bt2100*`), save
         // the pre-override `colorspace` so returning to `Auto` restores it cleanly.
-        let max_in_flight = config.desired_maximum_frame_latency.clamp(1, 2) as usize;
         let (prev_shared, prev_configured) = 'configure: {
             let _layer_guard = self.layer_lock.lock();
             if device.shared.is_lost() {
@@ -488,9 +532,8 @@ impl MetalSurface {
                 };
                 let prev = guard.replace(ConfiguredSurface {
                     shared: device.shared.clone(),
-                    format: config.format,
+                    config: config.clone(),
                     compact: compact.map(|(fmt, _)| fmt),
-                    usage: config.usage,
                     view_formats: copy_view_formats(&config.view_formats),
                     max_in_flight,
                     overridden_auto_colorspace: saved,
@@ -505,6 +548,7 @@ impl MetalSurface {
             self.last_timeout.store(TIMEOUT_NONE, Ordering::Relaxed);
             self.wake_armed.store(false, Ordering::Release);
             self.needs_reconfigure.store(false, Ordering::Release);
+            self.drawables_released.store(false, Ordering::Release);
             self.present_gate.allow();
 
             layer.set_device(Some(&device.shared.device));
@@ -564,7 +608,7 @@ impl MetalSurface {
             return none(crate::types::SurfaceStatus::Outdated, None);
         }
         let (shared, format, usage, view_formats, max_in_flight) = match self.configured.lock().as_ref() {
-            Some(cfg) => (Some(cfg.shared.clone()), cfg.format, cfg.usage, cfg.view_formats.clone(), cfg.max_in_flight),
+            Some(cfg) => (Some(cfg.shared.clone()), cfg.config.format, cfg.config.usage, cfg.view_formats.clone(), cfg.max_in_flight),
             None => (None, crate::types::TextureFormat::Bgra8Unorm, crate::types::TextureUsages::RENDER_ATTACHMENT, None, IN_FLIGHT),
         };
         let off_main = self.off_main_lease.load(Ordering::Acquire);
@@ -734,5 +778,3 @@ pub fn set_surface_off_main_lease(surface: &crate::Surface<'_>, active: bool) ->
         false
     }
 }
-
-
