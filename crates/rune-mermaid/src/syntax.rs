@@ -3,10 +3,8 @@ use std::cmp::Ordering;
 /// Strips one pair of surrounding `"…"` quotes (unescaping `\"`), then runs [`clean`].
 pub(crate) fn clean_quoted(s: &str) -> String {
     let t = s.trim();
-    if let Some(inner) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')) {
-        return clean(&inner.replace("\\\"", "\""));
-    }
-    clean(t)
+    let (inner, unescape) = t.strip_prefix('"').and_then(|r| r.strip_suffix('"')).map_or((t, false), |r| (r, true));
+    clean_inner(inner, unescape)
 }
 
 /// The first word of a statement, split at whitespace or `:` (`subgraph` in
@@ -21,56 +19,75 @@ pub(crate) fn parse_title_rest(s: &str) -> Option<String> {
     (!t.is_empty()).then_some(t)
 }
 
+/// Sets bit 7 of each byte lane iff that lane equals `b` (strictly carry-free across lanes).
+#[inline]
+const fn eq_byte(w: u64, b: u8) -> u64 {
+    let x = w ^ ((b as u64) * 0x0101_0101_0101_0101);
+    !((x & 0x7f7f_7f7f_7f7f_7f7f).wrapping_add(0x7f7f_7f7f_7f7f_7f7f) | x) & 0x8080_8080_8080_8080
+}
+
+#[inline]
+fn find_clean_trigger(bytes: &[u8]) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let w = u64::from_le_bytes(*chunk);
+        let m = eq_byte(w, b'<') | eq_byte(w, b'#') | eq_byte(w, b'&') | eq_byte(w, b'\\') | eq_byte(w, b'\n');
+        if m != 0 { return Some(idx * 8 + (m.trailing_zeros() >> 3) as usize); }
+    }
+    tail.iter().position(|&b| matches!(b, b'<' | b'#' | b'&' | b'\\' | b'\n')).map(|i| chunks.len() * 8 + i)
+}
+
 /// Mermaid label markup to plain text: `<br>` and `\n` breaks, entity codes, markdown-string backticks.
-pub(crate) fn clean(s: &str) -> String {
+pub(crate) fn clean(s: &str) -> String { clean_inner(s, false) }
+
+fn clean_inner(s: &str, unescape_quote: bool) -> String {
     let s = s.trim();
     // A markdown string's wrapping pair; backticks inside it mark code ([`crate::canvas::code`]).
-    let s = s.strip_prefix('`').and_then(|s| s.strip_suffix('`')).filter(|s| !s.contains('`')).unwrap_or(s);
-    let mut out = String::with_capacity(s.len());
-    let mut rest = s;
-    while let Some(i) = rest.find(['<', '#', '&', '\\']) {
-        out.push_str(&rest[..i]);
-        rest = &rest[i..];
-        let bytes = rest.as_bytes();
-        let (rep, len) = if bytes.get(..4).is_some_and(|b| b.eq_ignore_ascii_case(b"<br>")) {
-            ("\n", 4)
-        } else if bytes.get(..5).is_some_and(|b| b.eq_ignore_ascii_case(b"<br/>")) {
-            ("\n", 5)
-        } else if bytes.get(..6).is_some_and(|b| b.eq_ignore_ascii_case(b"<br />")) {
-            ("\n", 6)
-        } else if rest.starts_with("\\n") {
-            ("\n", 2)
-        } else if rest.starts_with("#quot;") {
-            ("\"", 6)
-        } else if rest.starts_with("#59;") {
-            (";", 4)
-        } else if rest.starts_with("#35;") {
-            ("#", 4)
-        } else if rest.starts_with("&amp;") {
-            ("&", 5)
-        } else if rest.starts_with("&lt;") {
-            ("<", 4)
-        } else if rest.starts_with("&gt;") {
-            (">", 4)
-        } else if rest.starts_with("&quot;") {
-            ("\"", 6)
-        } else if rest.starts_with("&apos;") || rest.starts_with("#apos;") {
-            ("'", 6)
-        } else {
-            (&rest[..1], 1)
-        };
-        out.push_str(rep);
-        rest = &rest[len..];
-    }
-    out.push_str(rest);
-    let mut trimmed = String::with_capacity(out.len());
-    for (i, line) in out.lines().enumerate() {
-        if i > 0 {
-            trimmed.push('\n');
+    let mut rest = s.strip_prefix('`').and_then(|s| s.strip_suffix('`')).filter(|s| !s.contains('`')).unwrap_or(s);
+    let Some(mut i) = find_clean_trigger(rest.as_bytes()) else { return rest.trim().to_owned(); };
+    let mut out = String::with_capacity(rest.len());
+    let (mut line_start, mut ended_nl) = (0usize, false);
+    loop {
+        let seg = &rest[..i];
+        if !seg.is_empty() {
+            let piece = if out.len() == line_start { seg.trim_start() } else { seg };
+            out.push_str(piece);
+            ended_nl = false;
         }
-        trimmed.push_str(line.trim());
+        rest = &rest[i..];
+        if rest.is_empty() { break; }
+        let b = rest.as_bytes();
+        let (rep, len) = match b[0] {
+            b'\n' => ("\n", 1),
+            b'<' if b.get(..4).is_some_and(|p| p.eq_ignore_ascii_case(b"<br>")) => ("\n", 4),
+            b'<' if b.get(..5).is_some_and(|p| p.eq_ignore_ascii_case(b"<br/>")) => ("\n", 5),
+            b'<' if b.get(..6).is_some_and(|p| p.eq_ignore_ascii_case(b"<br />")) => ("\n", 6),
+            b'\\' if matches!(b.get(1), Some(b'n')) => ("\n", 2),
+            b'\\' if unescape_quote && matches!(b.get(1), Some(b'"')) => ("\"", 2),
+            b'#' | b'&' if rest[1..].starts_with("quot;") => ("\"", 6),
+            b'#' | b'&' if rest[1..].starts_with("apos;") => ("'", 6),
+            b'#' if rest.starts_with("#59;") => (";", 4),
+            b'#' if rest.starts_with("#35;") => ("#", 4),
+            b'&' if rest.starts_with("&amp;") => ("&", 5),
+            b'&' if rest.starts_with("&lt;") => ("<", 4),
+            b'&' if rest.starts_with("&gt;") => (">", 4),
+            _ => (&rest[..1], 1),
+        };
+        if rep == "\n" {
+            let end = line_start + out[line_start..].trim_end().len();
+            out.truncate(end);
+            out.push('\n');
+            (line_start, ended_nl) = (out.len(), true);
+        } else {
+            out.push_str(rep);
+            ended_nl = false;
+        }
+        rest = &rest[len..];
+        i = find_clean_trigger(rest.as_bytes()).unwrap_or(rest.len());
     }
-    trimmed
+    let end = if ended_nl { out.len().saturating_sub(1) } else { line_start + out[line_start..].trim_end().len() };
+    out.truncate(end);
+    out
 }
 
 /// What follows keyword `w` and a space, trimmed.
@@ -80,34 +97,38 @@ pub(crate) fn word<'a>(l: &'a str, w: &str) -> Option<&'a str> {
 
 /// A line split at `;` outside quotes and brackets (and never at an HTML entity's `;`).
 pub(crate) fn statements(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b';') {
+        let t = line.trim();
+        return if t.is_empty() || t.starts_with("%%") { Vec::new() } else { vec![t] };
+    }
     let mut out = Vec::new();
     let (mut start, mut quoted, mut escaped, mut brackets) = (0usize, false, false, 0usize);
-    for (i, c) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
+    for (i, &b) in bytes.iter().enumerate() {
+        if escaped { escaped = false; continue; }
         if quoted {
-            match c {
-                '\\' => escaped = true,
-                '"' => quoted = false,
-                _ => {}
-            }
+            if b == b'\\' { escaped = true; } else if b == b'"' { quoted = false; }
             continue;
         }
-        match c {
-            '"' => quoted = true,
-            '[' | '(' | '{' => brackets += 1,
-            ']' | ')' | '}' => brackets = brackets.saturating_sub(1),
-            ';' if brackets == 0 && !ends_with_entity(&line[start..i]) => {
-                out.push(&line[start..i]);
+        match b {
+            b'"' => quoted = true,
+            b'[' | b'(' | b'{' => brackets += 1,
+            b']' | b')' | b'}' => brackets = brackets.saturating_sub(1),
+            b';' if brackets == 0 && !ends_with_entity(&line[start..i]) => {
+                push_stmt(&mut out, &line[start..i]);
                 start = i + 1;
             }
             _ => {}
         }
     }
-    out.push(&line[start..]);
-    out.into_iter().map(str::trim).filter(|s| !s.is_empty() && !s.starts_with("%%")).collect()
+    push_stmt(&mut out, &line[start..]);
+    out
+}
+
+#[inline]
+fn push_stmt<'a>(out: &mut Vec<&'a str>, frag: &'a str) {
+    let t = frag.trim();
+    if !t.is_empty() && !t.starts_with("%%") { out.push(t); }
 }
 
 /// Whether `before_semi` ends with a Mermaid or HTML entity head (the part before `;`), such as
@@ -759,3 +780,7 @@ pub(crate) fn push_trimmed_fixed(out: &mut String, v: f64, decimals: u8) {
     out.push('.');
     push_i64_padded(out, frac, width, '0');
 }
+
+#[cfg(test)]
+#[path = "syntax_fast_tests.rs"]
+mod syntax_fast_tests;
