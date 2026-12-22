@@ -255,10 +255,25 @@ impl TimelineState {
         if kind.is_ripple() {
             let pivot = primary.end();
             let indices = self.borrow_indices_with(IDX_SPANS);
+            let unique_clips = indices.clip_index.len() == self.clips.len();
+            let active_ti = indices.track_index.get(&primary.track_id).copied();
+            if !unique_clips || (self.ripple_scope == RippleScope::ActiveTrack && active_ti.is_none()) {
+                for c in &self.clips {
+                    if c.id == primary.id || c.start < pivot { continue; }
+                    let in_scope = match self.ripple_scope {
+                        RippleScope::ActiveTrack => c.track_id == primary.track_id,
+                        RippleScope::AllUnlockedTracks => {
+                            indices.track_index.get(&c.track_id).is_some_and(|&ti| !self.tracks[ti].locked)
+                        }
+                    };
+                    if in_scope { snaps.push(c.snapshot()); }
+                }
+                return snaps;
+            }
             let mut cis = Vec::new();
             match self.ripple_scope {
                 RippleScope::ActiveTrack => {
-                    if let Some(&ti) = indices.track_index.get(&primary.track_id) {
+                    if let Some(ti) = active_ti {
                         for span in indices.spans_from(ti, pivot) {
                             if self.clips[span.clip_idx].id != primary.id { cis.push(span.clip_idx); }
                         }

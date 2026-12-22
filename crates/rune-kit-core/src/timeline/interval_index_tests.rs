@@ -611,7 +611,7 @@ fn randomized_parity_for_queries_snaps_and_overlaps() {
                     };
                     let delta = rng.range_i64(-25, 26);
                     let (exp_ripple, exp_rej) = naive_validate_drag(&state, &kind, delta);
-                    if ripple {
+                    if kind.is_ripple() {
                         let got_snaps = state.capture_snapshot(&kind);
                         let primary = state.clip(&cid).unwrap();
                         let pivot = primary.end();
@@ -738,6 +738,9 @@ fn empty_single_negative_and_i64_extreme_boundaries() {
     assert_eq!(state.content_end_frame(), 0);
     assert!(state.visible_clip_ids(0.0).is_empty());
     assert_eq!(state.hit_test(0.0, 0.0), TimelineHit::Empty { frame: 0 });
+    let default_snap = state.find_best_snap_for_edges(&[(0.0, 0)], &ClipId::from("x"), false).unwrap();
+    assert_eq!((default_snap.0, default_snap.1.frame, default_snap.1.source), (0, 0, SnapSource::Playhead));
+    state.set_snap_config(SnapConfig::default().snap_to_playhead(false).snap_to_grid(false));
     assert!(state.find_best_snap_for_edges(&[(0.0, 0)], &ClipId::from("x"), false).is_none());
 
     // All-negative clip & marker end frames match `max` without clamping to 0.
@@ -780,4 +783,89 @@ fn empty_single_negative_and_i64_extreme_boundaries() {
     assert!(e_lo > e_hi);
     assert!(state.update_hover(-2.0, 10.0));
     assert_eq!(state.hovered_clip(), Some(&ClipId::from("wide")));
+}
+
+#[test]
+fn ripple_duplicate_clip_ids_preserve_insertion_order_and_commit_parity() {
+    for scope in [RippleScope::ActiveTrack, RippleScope::AllUnlockedTracks] {
+        let mut state = TimelineState::new();
+        state.set_snap_enabled(false);
+        state.set_ripple_scope(scope);
+        state.add_track(TimelineTrack::new("v1", "V1").allow_overlap(true));
+        state.add_clip(TimelineClip::new("p", "v1", 0, 10));
+        state.add_clip(TimelineClip::new("dup", "v1", 50, 20));
+        state.add_clip(TimelineClip::new("dup_second", "v1", 50, 5));
+        state.clip_mut(&"dup_second".into()).unwrap().id = "dup".into();
+
+        let kind = TimelineDragKind::TrimEnd { clip_id: "p".into(), ripple: true };
+        let begin = state.begin_drag(kind.clone(), 10).unwrap();
+        match begin {
+            TimelineDragTransaction::Begin { snapshot, .. } => {
+                let durs: Vec<Frame> = snapshot.iter().map(|s| s.duration).collect();
+                assert_eq!(durs, vec![10, 20, 5]);
+            }
+            other => panic!("expected begin, got {other:?}"),
+        }
+        match state.preview_drag(4.0, None, true, None).unwrap() {
+            TimelineDragTransaction::Preview { preview, .. } => {
+                assert!(preview.rejection.is_none());
+                let durs: Vec<Frame> = preview.ripple_diffs.iter().map(|d| d.after_duration).collect();
+                assert_eq!(durs, vec![20, 5]);
+                let (exp_diffs, exp_rej) = naive_validate_drag(&state, &kind, 4);
+                assert_eq!(preview.ripple_diffs, exp_diffs);
+                assert_eq!(exp_rej, None);
+            }
+            other => panic!("expected preview, got {other:?}"),
+        }
+        assert!(matches!(state.commit_drag(), Some(TimelineDragTransaction::Commit { delta: 4, .. })));
+        // `DiffLookup` applies last-wins per duplicate ID, so both duplicates inherit duration 5.
+        assert_eq!((state.clips[1].start, state.clips[1].duration), (54, 5));
+        assert_eq!((state.clips[2].start, state.clips[2].duration), (54, 5));
+    }
+}
+
+#[test]
+fn ripple_orphan_clip_includes_downstream_sibling_orphans_on_active_track() {
+    let mut state = TimelineState::new();
+    state.set_snap_enabled(false);
+    state.add_track(TimelineTrack::new("v1", "V1"));
+    state.add_clip(TimelineClip::new("real_down", "v1", 60, 10));
+    state.add_clip(TimelineClip::new("orp_before", "ghost", 0, 5));
+    state.add_clip(TimelineClip::new("orp_primary", "ghost", 10, 10));
+    state.add_clip(TimelineClip::new("orp_after_a", "ghost", 20, 10));
+    state.add_clip(TimelineClip::new("orp_other", "ghost2", 25, 10));
+    state.add_clip(TimelineClip::new("orp_after_b", "ghost", 40, 15));
+
+    let kind = TimelineDragKind::TrimEnd { clip_id: "orp_primary".into(), ripple: true };
+    let expected_ids = vec![ClipId::from("orp_primary"), ClipId::from("orp_after_a"), ClipId::from("orp_after_b")];
+    let begin_snapshot = match state.begin_drag(kind.clone(), 20).unwrap() {
+        TimelineDragTransaction::Begin { snapshot, .. } => {
+            let ids: Vec<ClipId> = snapshot.iter().map(|s| s.clip_id.clone()).collect();
+            assert_eq!(ids, expected_ids);
+            snapshot
+        }
+        other => panic!("expected begin, got {other:?}"),
+    };
+    match state.preview_drag(5.0, None, true, None).unwrap() {
+        TimelineDragTransaction::Preview { preview, .. } => {
+            assert_eq!(preview.rejection, Some(TimelineRejectReason::TargetTrackMissing { track_id: "ghost".into() }));
+            let r_ids: Vec<ClipId> = preview.ripple_diffs.iter().map(|d| d.clip_id.clone()).collect();
+            assert_eq!(r_ids, vec![ClipId::from("orp_after_a"), ClipId::from("orp_after_b")]);
+            assert_eq!(preview.ripple_diffs[0].after_start, 25);
+            assert_eq!(preview.ripple_diffs[1].after_start, 45);
+        }
+        other => panic!("expected preview, got {other:?}"),
+    }
+    match state.commit_drag().unwrap() {
+        TimelineDragTransaction::Reject { reason, restored, .. } => {
+            assert_eq!(reason, TimelineRejectReason::TargetTrackMissing { track_id: "ghost".into() });
+            assert_eq!(restored, begin_snapshot);
+        }
+        other => panic!("expected reject, got {other:?}"),
+    }
+
+    // AllUnlockedTracks excludes orphans on missing tracks and only ripples real unlocked tracks.
+    state.set_ripple_scope(RippleScope::AllUnlockedTracks);
+    let all_snaps: Vec<ClipId> = state.capture_snapshot(&kind).into_iter().map(|s| s.clip_id).collect();
+    assert_eq!(all_snaps, vec![ClipId::from("orp_primary"), ClipId::from("real_down")]);
 }

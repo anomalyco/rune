@@ -3,8 +3,9 @@
 //! Maintains:
 //! - SipHash ID maps and per-track clip index lists (`track_clips`) in strictly ascending `clips` order.
 //! - Flat frame-sorted `track_spans` (ordered by `(start, raw_end, clip_idx)`) with `prefix_max_end`
-//!   for `O(log N + K)` range/hit queries, `O(log N + R)` downstream ripple scans, and `O(log N)`
-//!   non-overlapping conflict checks.
+//!   for `O(log N + scan)` range/hit queries (a long early span can keep `prefix_max_end` high and
+//!   force a backward scan past non-overlapping siblings), `O(log N + R)` downstream ripple scans,
+//!   and `O(log N)` non-overlapping conflict checks.
 //! - Frame-sorted `snap_points` (`(frame, (clip_idx << 1) | is_end)`) for all clips.
 //! - Frame-sorted `markers_by_frame` (`(frame, marker_idx)`) for all markers.
 //!

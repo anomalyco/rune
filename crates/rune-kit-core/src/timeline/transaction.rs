@@ -207,6 +207,7 @@ pub(super) fn build_diffs_and_validate(
     ripple_scope: RippleScope,
 ) -> (ClipDiff, Vec<ClipDiff>, Option<TimelineRejectReason>) {
     let mut rejection = check_clip_and_track_locks(tracks, indices, clip, kind);
+    let unique_clips = indices.clip_index.len() == clips.len();
 
     let (primary_diff, ripple_diffs) = match kind {
         TimelineDragKind::Move { target_track_id, .. } => {
@@ -258,6 +259,7 @@ pub(super) fn build_diffs_and_validate(
                     tracks,
                     clips,
                     indices,
+                    unique_clips,
                     clip,
                     clip.end(),
                     delta.saturating_neg(),
@@ -291,6 +293,7 @@ pub(super) fn build_diffs_and_validate(
                     tracks,
                     clips,
                     indices,
+                    unique_clips,
                     clip,
                     clip.end(),
                     delta,
@@ -305,7 +308,7 @@ pub(super) fn build_diffs_and_validate(
     };
 
     if rejection.is_none() {
-        rejection = validate_overlaps(tracks, clips, indices, &primary_diff, &ripple_diffs);
+        rejection = validate_overlaps(tracks, clips, indices, unique_clips, &primary_diff, &ripple_diffs);
     }
 
     (primary_diff, ripple_diffs, rejection)
@@ -383,6 +386,7 @@ fn collect_ripple_diffs(
     tracks: &[TimelineTrack],
     clips: &[TimelineClip],
     indices: &TimelineIndices,
+    unique_clips: bool,
     primary: &TimelineClip,
     ripple_pivot: Frame,
     shift: FrameDelta,
@@ -420,13 +424,17 @@ fn collect_ripple_diffs(
     };
     match scope {
         RippleScope::ActiveTrack => {
-            if let Some(&ti) = indices.track_index.get(&primary.track_id) {
+            if unique_clips && let Some(&ti) = indices.track_index.get(&primary.track_id) {
                 for span in indices.spans_from(ti, ripple_pivot) {
                     push_clip(span.clip_idx, &clips[span.clip_idx]);
                 }
+            } else {
+                for (ci, c) in clips.iter().enumerate() {
+                    if c.start >= ripple_pivot && c.track_id == primary.track_id { push_clip(ci, c); }
+                }
             }
         }
-        RippleScope::AllUnlockedTracks if indices.track_index.len() == tracks.len() => {
+        RippleScope::AllUnlockedTracks if unique_clips && indices.track_index.len() == tracks.len() => {
             for (ti, track) in tracks.iter().enumerate() {
                 if track.locked { continue; }
                 for span in indices.spans_from(ti, ripple_pivot) {
@@ -655,13 +663,14 @@ fn validate_overlaps(
     tracks: &[TimelineTrack],
     clips: &[TimelineClip],
     indices: &TimelineIndices,
+    unique_clips: bool,
     primary: &ClipDiff,
     ripple_diffs: &[ClipDiff],
 ) -> Option<TimelineRejectReason> {
     if clips.len() < 2 {
         return None;
     }
-    let unique = indices.clip_index.len() == clips.len() && indices.track_index.len() == tracks.len();
+    let unique = unique_clips && indices.track_index.len() == tracks.len();
     let small_cis = if unique && ripple_diffs.len() < SMALL_LOOKUP_LIMIT {
         collect_override_indices::<SMALL_LOOKUP_LIMIT>(indices, primary, ripple_diffs)
     } else {
