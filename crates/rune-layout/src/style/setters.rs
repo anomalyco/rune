@@ -48,24 +48,49 @@ impl LayoutStyle {
             self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
             if self.bm().and_then(|b| b.overflow.as_deref()).is_some_and(|o| (o.present & ov_bit) != 0)
             {
-                self.modify_bm(|bm| {
-                    if let Some(ov) = bm.overflow.as_deref_mut() {
-                        ov.present &= !ov_bit;
-                        ov.size_vals[idx] = 0;
-                        ov.size_tags[idx] = 0;
-                        bm.prune_ov();
-                    }
-                });
+                self.clear_size_axis_ov(idx);
             }
         } else {
-            self.size_vals[idx] = 0;
-            self.len_tags = (self.len_tags & !(0b11 << shift)) | (2 << shift);
-            self.modify_bm(|bm| {
-                let ov = bm.ov_mut();
-                ov.present |= ov_bit;
-                ov.size_vals[idx] = raw.value().to_bits();
-                ov.size_tags[idx] = raw.tag();
-            });
+            self.set_size_axis_ov(idx, raw.value().to_bits(), raw.tag());
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_size_axis_ov(&mut self, idx: usize) {
+        let ov_bit = if idx == 0 { OV_SIZE_W } else { OV_SIZE_H };
+        self.modify_bm(|bm| {
+            if let Some(ov) = bm.overflow.as_deref_mut() {
+                ov.present &= !ov_bit;
+                ov.size_vals[idx] = 0;
+                ov.size_tags[idx] = 0;
+                bm.prune_ov();
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_size_axis_ov(&mut self, idx: usize, bits: u32, tag: u8) {
+        let ov_bit = if idx == 0 { OV_SIZE_W } else { OV_SIZE_H };
+        let shift = idx * 2;
+        self.size_vals[idx] = 0;
+        self.len_tags = (self.len_tags & !(0b11 << shift)) | (2 << shift);
+        self.modify_bm(|bm| {
+            let ov = bm.ov_mut();
+            ov.present |= ov_bit;
+            ov.size_vals[idx] = bits;
+            ov.size_tags[idx] = tag;
+        });
+    }
+
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    const fn minmax_ov_bit(is_max: bool, axis: usize) -> u16 {
+        match (is_max, axis) {
+            (false, 0) => OV_MIN_W,
+            (false, _) => OV_MIN_H,
+            (true, 0) => OV_MAX_W,
+            (true, _) => OV_MAX_H,
         }
     }
 
@@ -73,12 +98,7 @@ impl LayoutStyle {
     fn set_minmax_axis(&mut self, is_max: bool, axis: usize, d: LengthPercentageAuto) {
         let raw = d.into_raw();
         let f16_idx = if is_max { F16_MAX_W + axis } else { F16_MIN_W + axis };
-        let ov_bit = match (is_max, axis) {
-            (false, 0) => OV_MIN_W,
-            (false, _) => OV_MIN_H,
-            (true, 0) => OV_MAX_W,
-            (true, _) => OV_MAX_H,
-        };
+        let ov_bit = Self::minmax_ov_bit(is_max, axis);
         let shift = (f16_idx + 2) * 2;
         let inline_code = match raw.tag() {
             CompactLength::LENGTH_TAG => pack_f16_bits_exact(raw.value().to_bits()).map(|h| (0u16, h)),
@@ -91,35 +111,51 @@ impl LayoutStyle {
             self.len_tags = (self.len_tags & !(0b11 << shift)) | (code << shift);
             if self.bm().and_then(|b| b.overflow.as_deref()).is_some_and(|o| (o.present & ov_bit) != 0)
             {
-                self.modify_bm(|bm| {
-                    if let Some(ov) = bm.overflow.as_deref_mut() {
-                        ov.present &= !ov_bit;
-                        if is_max {
-                            ov.max_vals[axis] = 0;
-                            ov.max_tags[axis] = 0;
-                        } else {
-                            ov.min_vals[axis] = 0;
-                            ov.min_tags[axis] = 0;
-                        }
-                        bm.prune_ov();
-                    }
-                });
+                self.clear_minmax_axis_ov(is_max, axis);
             }
         } else {
-            self.f16_vals[f16_idx] = 0;
-            self.len_tags = (self.len_tags & !(0b11 << shift)) | (2 << shift);
-            self.modify_bm(|bm| {
-                let ov = bm.ov_mut();
-                ov.present |= ov_bit;
-                if is_max {
-                    ov.max_vals[axis] = raw.value().to_bits();
-                    ov.max_tags[axis] = raw.tag();
-                } else {
-                    ov.min_vals[axis] = raw.value().to_bits();
-                    ov.min_tags[axis] = raw.tag();
-                }
-            });
+            self.set_minmax_axis_ov(is_max, axis, raw.value().to_bits(), raw.tag());
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_minmax_axis_ov(&mut self, is_max: bool, axis: usize) {
+        let ov_bit = Self::minmax_ov_bit(is_max, axis);
+        self.modify_bm(|bm| {
+            if let Some(ov) = bm.overflow.as_deref_mut() {
+                ov.present &= !ov_bit;
+                if is_max {
+                    ov.max_vals[axis] = 0;
+                    ov.max_tags[axis] = 0;
+                } else {
+                    ov.min_vals[axis] = 0;
+                    ov.min_tags[axis] = 0;
+                }
+                bm.prune_ov();
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_minmax_axis_ov(&mut self, is_max: bool, axis: usize, bits: u32, tag: u8) {
+        let f16_idx = if is_max { F16_MAX_W + axis } else { F16_MIN_W + axis };
+        let ov_bit = Self::minmax_ov_bit(is_max, axis);
+        let shift = (f16_idx + 2) * 2;
+        self.f16_vals[f16_idx] = 0;
+        self.len_tags = (self.len_tags & !(0b11 << shift)) | (2 << shift);
+        self.modify_bm(|bm| {
+            let ov = bm.ov_mut();
+            ov.present |= ov_bit;
+            if is_max {
+                ov.max_vals[axis] = bits;
+                ov.max_tags[axis] = tag;
+            } else {
+                ov.min_vals[axis] = bits;
+                ov.min_tags[axis] = tag;
+            }
+        });
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -138,6 +174,12 @@ impl LayoutStyle {
             }
             return;
         }
+        self.set_pad_side_lp_cold(side_idx, bits, is_pct);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_pad_side_lp_cold(&mut self, side_idx: usize, bits: u32, is_pct: bool) {
         let cur = self.inline_pad_raw();
         let mut packed_inline: Option<([u16; 4], u8)> = None;
         self.modify_bm(|bm| {
@@ -202,11 +244,33 @@ impl LayoutStyle {
             self.len_tags &= !0xF000;
             return;
         }
-        let lp = LengthPercentage::length(p);
-        self.set_pad_side_lp(0, lp);
-        self.set_pad_side_lp(1, lp);
-        self.set_pad_side_lp(2, lp);
-        self.set_pad_side_lp(3, lp);
+        self.set_padding_all_cold(p);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_padding_all_cold(&mut self, p: f32) {
+        let bits = p.to_bits();
+        let packed = pack_f16_bits_exact(bits);
+        self.modify_bm(|bm| {
+            if packed.is_some() {
+                if let Some(ov) = bm.overflow.as_deref_mut() {
+                    ov.present &= !OV_PAD;
+                    ov.pad = [0; 4];
+                    ov.pad_pct = 0;
+                    bm.prune_ov();
+                }
+            } else {
+                let ov = bm.ov_mut();
+                ov.present |= OV_PAD;
+                ov.pad = [bits; 4];
+                ov.pad_pct = 0;
+            }
+        });
+        if let Some(h) = packed {
+            self.f16_vals[F16_PAD_L..=F16_PAD_B].fill(h);
+            self.len_tags &= !0xF000;
+        }
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -222,24 +286,36 @@ impl LayoutStyle {
                 | if w_pct { MODE_GAP_W_PCT } else { 0 }
                 | if h_pct { MODE_GAP_H_PCT } else { 0 };
             if self.bm().is_some_and(BoxModelStyle::has_cold_gap) {
-                self.modify_bm(|bm| {
-                    if let Some(ov) = bm.overflow.as_deref_mut() {
-                        ov.present &= !OV_GAP;
-                        ov.gap = [0; 2];
-                        ov.gap_pct = 0;
-                        bm.prune_ov();
-                    }
-                });
+                self.clear_gap_ov();
             }
         } else {
-            let snap = self.copy_hot();
-            self.modify_bm(|bm| {
-                bm.ensure_gap(&snap);
-                let ov = bm.ov_mut();
-                ov.gap = [w_bits, h_bits];
-                ov.gap_pct = (w_pct as u8) | ((h_pct as u8) << 1);
-            });
+            self.set_gap_size_ov(w_bits, h_bits, (w_pct as u8) | ((h_pct as u8) << 1));
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn clear_gap_ov(&mut self) {
+        self.modify_bm(|bm| {
+            if let Some(ov) = bm.overflow.as_deref_mut() {
+                ov.present &= !OV_GAP;
+                ov.gap = [0; 2];
+                ov.gap_pct = 0;
+                bm.prune_ov();
+            }
+        });
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_gap_size_ov(&mut self, w_bits: u32, h_bits: u32, gap_pct: u8) {
+        let snap = self.copy_hot();
+        self.modify_bm(|bm| {
+            bm.ensure_gap(&snap);
+            let ov = bm.ov_mut();
+            ov.gap = [w_bits, h_bits];
+            ov.gap_pct = gap_pct;
+        });
     }
 
     #[cfg_attr(not(feature = "size-lean"), inline(always))]
@@ -258,6 +334,12 @@ impl LayoutStyle {
             self.mode_flags |= MODE_BASIS_ZERO;
             return;
         }
+        self.set_grow_cold(g);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_grow_cold(&mut self, g: f32) {
         self.modify_bm(|bm| {
             bm.flex_grow = g;
             bm.flex_shrink = 1.0;
@@ -271,6 +353,12 @@ impl LayoutStyle {
             self.flex_grow_f16 = h;
             return;
         }
+        self.set_flex_grow_cold(v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_flex_grow_cold(&mut self, v: f32) {
         self.modify_bm(|bm| bm.flex_grow = v);
     }
 
@@ -280,6 +368,12 @@ impl LayoutStyle {
             self.flex_shrink_f16 = h;
             return;
         }
+        self.set_flex_shrink_cold(v);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_flex_shrink_cold(&mut self, v: f32) {
         self.modify_bm(|bm| bm.flex_shrink = v);
     }
 
@@ -325,6 +419,12 @@ impl LayoutStyle {
                 return;
             }
         }
+        self.set_flex_basis_cold(basis);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn set_flex_basis_cold(&mut self, basis: Dimension) {
         self.modify_bm(|bm| bm.set_flex_basis(basis));
     }
 
