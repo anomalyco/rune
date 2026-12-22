@@ -656,9 +656,12 @@ fn lazy_sub_mips_save_ram_at_unit_scale_and_sync_image_caches_gauge() {
         assert_eq!(trans_dec.mips[lv].pixels, t_eager.mips[lv].pixels, "translucent mip {lv} bit-exact parity");
     }
 
-    // 3. Huge image (> 1024x1024 px): built eagerly off-thread so paint thread never stalls.
+    // 3. Huge image (> 512x512 px): sub-mips stay lazy on decode and materialize on first access.
     let huge = mip_chain(1025, 1025, &vec![255u8; 1025 * 1025 * 4]).unwrap();
-    assert!(huge.mips.has_sub_mips(), ">1024x1024 images must materialize full pyramid eagerly");
+    assert!(!huge.mips.has_sub_mips(), ">512x512 opaque image must defer sub-mips lazily on decode");
+    assert_eq!(huge.mips.len(), mips::mip_count_for(1025, 1025));
+    assert!(huge.mips.get(1).is_some(), "requesting mip 1 must lazily build sub-mips");
+    assert!(huge.mips.has_sub_mips(), "sub-mips must be materialized after get(1)");
     drop(huge);
 
     // Clearing atlas zeroes its lease; dropping images + cache keeps gauge non-negative.

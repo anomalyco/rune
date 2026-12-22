@@ -30,7 +30,7 @@ fn wait_for_wake(rx: &mpsc::Receiver<()>, label: &str) {
 fn with_mips_false_skips_sub_mips_above_lazy_threshold_and_clamps_atlas_to_level_zero() {
     let cache = ImageCache::new(Arc::new(|| {}));
 
-    // > 1024x1024 (LAZY_MIP_MAX_PIXELS): default builds eager full chain, with_mips(false) builds level 0 only.
+    // > 512x512: both default and with_mips(false) decode mip 0 only; default keeps full mip_count() lazily, while with_mips(false) clamps to 1.
     let big_png = encode_solid_png(1025, 1025, [12, 34, 56, 255]);
     let mip0_bytes = 1025 * 1025 * 4;
     let no_mips = cache.load_with_limits(big_png.clone(), ImageLimits::new().with_mips(false));
@@ -46,7 +46,9 @@ fn with_mips_false_skips_sub_mips_above_lazy_threshold_and_clamps_atlas_to_level
     assert_eq!(no_mips.with_mip(0, |w, h, b| (w, h, b.len())), Some((1025, 1025, mip0_bytes)));
     assert_eq!(no_mips.with_mip(1, |w, h, _| (w, h)), None);
     assert_eq!(no_mips.mip_to_rgba(1), None);
-    assert!(with_mips.decoded_bytes() > mip0_bytes, "default >1024x1024 still builds eager sub-mips");
+    assert_eq!(with_mips.mip_count(), crate::mips::mip_count_for(1025, 1025));
+    assert_eq!(with_mips.decoded_bytes(), mip0_bytes, "default >512x512 keeps opaque sub-mips lazy");
+    assert!(!with_mips.decoded().unwrap().unwrap().mips.has_sub_mips());
     drop(with_mips);
     drop(no_mips);
 

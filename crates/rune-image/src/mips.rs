@@ -84,14 +84,6 @@ pub(super) fn mip_chain(width: u32, height: u32, bytes: &[u8]) -> Result<Decoded
     mip_chain_with_options(width, height, bytes, None, ColorGamut::Srgb, true)
 }
 
-/// Pixel count ceiling (`512 × 512`, 1 MiB mip 0) for lazy sub-mip generation. Keeping
-/// `<= 512 × 512` thumbnails lazy skips eager CPU sub-mip allocation while larger images
-/// (including `1280 × 720` photo tiles) build their full mip pyramid eagerly on the decode worker
-/// so painting and placement never build sub-mips on the UI thread (#6107).
-pub(crate) const LAZY_MIP_MAX_PIXELS: u64 =
-    (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64)
-        * (crate::gpu_upload::STANDALONE_IMAGE_THRESHOLD as u64);
-
 #[cfg(any(test, feature = "test-hooks"))]
 rune_core::tls::thread_local! {
     static SUB_MIP_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -160,9 +152,8 @@ pub(crate) fn mip_chain_from_owned_alive(
     if !alive() { return None; }
     if let Err(e) = validate_mip0_bytes(width, height, bytes.len()) { return Some(Err(e)); }
     let need_mip1 = with_mips && (width > 1 || height > 1);
-    let eager = u64::from(width) * u64::from(height) > LAZY_MIP_MAX_PIXELS;
     // Build mip 1 from straight-alpha bytes BEFORE premultiplying `bytes` in place for mip 0.
-    let prebuilt_mip1 = if need_mip1 && (eager || bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255)) {
+    let prebuilt_mip1 = if need_mip1 && bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255) {
         Some(build_mip1_straight_alive(width, height, &bytes, alive)?)
     } else {
         None
@@ -174,14 +165,7 @@ pub(crate) fn mip_chain_from_owned_alive(
     let mips = if !with_mips {
         MipChain::from_mip0_only(mip0)
     } else if let Some(mip1) = prebuilt_mip1 {
-        if eager {
-            let tail = build_sub_mips_alive(&mip1, alive)?;
-            let mut all = Vec::with_capacity(2 + tail.len());
-            all.push(mip0); all.push(mip1); all.extend(tail);
-            MipChain::from_eager(all)
-        } else {
-            MipChain::from_mip0_and_mip1(mip0, mip1)
-        }
+        MipChain::from_mip0_and_mip1(mip0, mip1)
     } else {
         MipChain::from_mip0(mip0)
     };
@@ -206,13 +190,6 @@ pub(crate) fn mip_chain_from_pixmap_alive(
     let mip0 = Mip { width, height, pixels: top.into_boxed_slice() };
     let mips = if !with_mips {
         MipChain::from_mip0_only(mip0)
-    } else if width == 1 && height == 1 {
-        MipChain::from_mip0(mip0)
-    } else if u64::from(width) * u64::from(height) > LAZY_MIP_MAX_PIXELS {
-        let tail = build_sub_mips_alive(&mip0, alive)?;
-        let mut all = Vec::with_capacity(1 + tail.len());
-        all.push(mip0); all.extend(tail);
-        MipChain::from_eager(all)
     } else {
         MipChain::from_mip0(mip0)
     };
@@ -224,15 +201,7 @@ fn finish_mips_from_straight(
 ) -> Option<MipChain> {
     Some(if !with_mips {
         MipChain::from_mip0_only(mip0)
-    } else if width == 1 && height == 1 {
-        MipChain::from_mip0(mip0)
-    } else if u64::from(width) * u64::from(height) > LAZY_MIP_MAX_PIXELS {
-        let mip1 = build_mip1_straight_alive(width, height, bytes, alive)?;
-        let tail = build_sub_mips_alive(&mip1, alive)?;
-        let mut all = Vec::with_capacity(2 + tail.len());
-        all.push(mip0); all.push(mip1); all.extend(tail);
-        MipChain::from_eager(all)
-    } else if has_alpha {
+    } else if (width > 1 || height > 1) && has_alpha {
         MipChain::from_mip0_and_mip1(mip0, build_mip1_straight_alive(width, height, bytes, alive)?)
     } else {
         MipChain::from_mip0(mip0)

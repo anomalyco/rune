@@ -86,6 +86,7 @@ impl MipChain {
         }
     }
 
+    #[cfg(any(test, all(target_arch = "wasm32", target_os = "unknown", feature = "web-browser")))]
     pub(crate) fn from_eager(mips: Vec<Mip>) -> Self {
         let mut iter = mips.into_iter();
         let mip0 = iter.next().expect("MipChain::from_eager requires at least mip 0");
