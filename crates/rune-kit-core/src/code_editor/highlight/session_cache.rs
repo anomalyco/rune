@@ -121,13 +121,9 @@ impl EditorSyntaxMeta {
         pending: bool,
         pending_pos: (usize, usize),
         rotate: bool,
-        keep_buf: bool,
     ) -> (SharedSpans, Option<(u64, u64)>) {
         if rotate {
             self.rotate_current_to_prev();
-        }
-        if !keep_buf {
-            self.splice_buf.drop_doc_color();
         }
         self.session_rev = ctx.rev;
         self.session_hash = ctx.text_hash;
@@ -441,7 +437,7 @@ impl EditorSyntaxCache {
         let pending = session.is_pending();
         let next_pending = pending_cursor(session);
         let mut old = self.meta[mi].1.current.as_mut().map_or(SharedSpans::EMPTY, |c| std::mem::take(&mut c.spans));
-        let (spans, next_byte, keep_buf) = if let Some(settled) = step_res.settled_lines {
+        let (spans, next_byte) = if let Some(settled) = step_res.settled_lines {
             // Decode the full settled range (never truncating to `lines_processed`) so early
             // convergence after a theme switch or pending edit never drops valid suffix highlights.
             let dirty_start = settled.start.min(lc);
@@ -461,14 +457,11 @@ impl EditorSyntaxCache {
                 (dirty_end, out.end_byte),
                 next_pending,
             );
-            (out.spans, nb, out.keep_buf)
+            (out.spans, nb)
         } else {
-            (old, hint_byte, true)
+            (old, hint_byte)
         };
         let m = &mut self.meta[mi].1;
-        if !keep_buf {
-            m.splice_buf.drop_doc_color();
-        }
         m.pending_line = next_pending;
         m.pending_byte = next_byte;
         if let Some(cur) = m.current.as_mut() {
@@ -500,9 +493,10 @@ impl EditorSyntaxCache {
         let next_pending = pending_cursor(session);
         // Include preserved tokens on untouched pending suffix lines so theme switches while
         // pending never discard trailing highlights.
-        let (spans, _) = collect_range_spans(session, 0..lc, 0, true, ctx.theme);
+        let (spans, _) =
+            collect_range_spans(session, &mut self.meta[mi].1.splice_buf, 0..lc, 0, true, ctx.theme);
         let next_byte = if pending { line_byte_offset_in_str(src, next_pending) } else { ctx.text_len };
-        self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), false, false)
+        self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), false)
     }
 
     fn apply_incremental(
@@ -551,7 +545,7 @@ impl EditorSyntaxCache {
         let pending = session.is_pending();
         let new_lc = session.line_count();
         let next_pending = pending_cursor(session);
-        let (spans, next_byte, rotate_prev, keep_buf) = if !whole_doc {
+        let (spans, next_byte, rotate_prev) = if !whole_doc {
             let dirty_start = edit_start.min(before).min(new_lc);
             let dirty_end = if prev_settled {
                 let tok_end = step_res
@@ -611,12 +605,19 @@ impl EditorSyntaxCache {
             {
                 cur.spans = old_spans;
             }
-            (out.spans, nb, !out.mutated_in_place, out.keep_buf)
+            (out.spans, nb, !out.mutated_in_place)
         } else {
-            let (s, end_b) = collect_range_spans(session, 0..next_pending, 0, false, ctx.theme);
-            (s, end_b, true, false)
+            let (s, end_b) = collect_range_spans(
+                session,
+                &mut self.meta[mi].1.splice_buf,
+                0..next_pending,
+                0,
+                false,
+                ctx.theme,
+            );
+            (s, end_b, true)
         };
-        Some(self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), rotate_prev, keep_buf))
+        Some(self.meta[mi].1.commit(ctx, spans, pending, (next_pending, next_byte), rotate_prev))
     }
 
     fn reset_and_step(
@@ -638,15 +639,16 @@ impl EditorSyntaxCache {
         }
         let pending = session.is_pending();
         let next_pending = pending_cursor(session);
-        let (spans, end_b) = collect_range_spans(session, 0..next_pending, 0, false, ctx.theme);
-        let mi = match self.meta_index(key) {
+        let mi = match self.meta.iter().position(|(k, _)| *k == key) {
             Some(i) => i,
             None => {
                 self.meta.push((key, EditorSyntaxMeta::new(ctx.rev, ctx.text_hash, ctx.text_len)));
                 self.meta.len() - 1
             }
         };
-        self.meta[mi].1.commit(ctx, spans, pending, (next_pending, end_b), true, false)
+        let (spans, end_b) =
+            collect_range_spans(session, &mut self.meta[mi].1.splice_buf, 0..next_pending, 0, false, ctx.theme);
+        self.meta[mi].1.commit(ctx, spans, pending, (next_pending, end_b), true)
     }
 }
 
@@ -688,4 +690,9 @@ pub(in crate::code_editor) fn editor_syntax_cache_stats() -> (usize, usize, usiz
         let has_prev = c.meta.iter().filter(|(_, m)| m.prev.is_some()).count();
         (c.pool.len(), c.pool.total_bytes(), c.meta_gauge.bytes(), has_prev)
     })
+}
+
+#[cfg(test)]
+pub(super) fn editor_syntax_splice_buf_bytes() -> usize {
+    EDITOR_SYNTAX_CACHE.with_borrow(|c| c.meta.iter().map(|(_, m)| m.splice_buf.capacity_bytes()).sum())
 }

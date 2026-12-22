@@ -1,30 +1,33 @@
 use std::rc::Rc;
 
 use rune::text::reset_span_proof_stats;
-use rune::{Color, ColorSpan, SharedSpans};
+use rune::{Color, ColorSpan, SharedSpans, TextEdit};
 
-use super::{
-    MAX_LINE_HL_CAP, MAX_MID_COLOR_CAP, SpliceBuf, collect_range_spans, splice_session_lines,
+use super::super::session_cache::{
+    editor_syntax_cache_stats, editor_syntax_splice_buf_bytes, resolve_editor_spans, rest_editor_syntax_cache,
+    trim_editor_syntax_cache,
 };
-use crate::syntax::{Highlight, Syntax, SyntaxSession, SyntaxTheme};
+use super::{
+    MAX_LINE_HL_CAP, MAX_MID_COLOR_CAP, SpliceBuf, collect_range_spans, line_byte_offset_in_str, splice_session_lines,
+};
+use crate::syntax::{Highlight, SYNTAX_GAUGE, Syntax, SyntaxSession, SyntaxTheme};
 
 #[test]
-fn splice_buf_reuses_scratch_and_drop_doc_color_preserves_it() {
+fn splice_buf_reuses_scratch_without_retaining_doc_color() {
     let theme = SyntaxTheme::neutral(true);
     let src = "let alpha = 1;\nlet beta = 2;\n";
     let mut session = SyntaxSession::new(Some("rust"), src);
     session.flush();
-    let (mut spans, _) = collect_range_spans(&mut session, 0..2, 0, false, &theme);
+    let (mut spans, _) = collect_range_spans(&mut session, &mut SpliceBuf::default(), 0..2, 0, false, &theme);
     let mut buf = SpliceBuf::default();
     assert_eq!(buf.capacity_bytes(), 0);
 
-    // First in-place splice warms `mid_color` and `line_hl` without populating `doc_color`.
+    // First in-place splice warms `mid_color` and `line_hl` scratch.
     let pos = src.find("alpha").unwrap();
     session.apply_byte_edit(pos..pos + 5, "alphab").unwrap();
     session.flush();
     let out1 = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, 1, src.len(), &theme);
     assert!(out1.mutated_in_place);
-    assert!(!out1.keep_buf);
     spans = out1.spans;
 
     let mid_ptr = buf.mid_color.as_ptr().addr();
@@ -33,57 +36,39 @@ fn splice_buf_reuses_scratch_and_drop_doc_color_preserves_it() {
     let hl_cap = buf.line_hl.capacity();
     assert!(mid_cap > 0 && hl_cap > 0);
     assert!(buf.mid_color.is_empty() && buf.line_hl.is_empty());
-    assert_eq!(buf.doc_color.capacity(), 0);
     assert_eq!(
         buf.capacity_bytes(),
         mid_cap * size_of::<ColorSpan>() + hl_cap * size_of::<Highlight>(),
     );
 
-    // `!keep_buf` commits drop only `doc_color`; follow-up in-place splice reuses scratch.
-    buf.drop_doc_color();
+    // Follow-up in-place splice reuses scratch without reallocating.
     session.apply_byte_edit(pos..pos + 6, "alphabc").unwrap();
     session.flush();
     let out2 =
         splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, 1, src.len() + 1, &theme);
     assert!(out2.mutated_in_place);
-    assert!(!out2.keep_buf);
     assert_eq!(buf.mid_color.as_ptr().addr(), mid_ptr);
     assert_eq!(buf.mid_color.capacity(), mid_cap);
     assert_eq!(buf.line_hl.as_ptr().addr(), hl_ptr);
     assert_eq!(buf.line_hl.capacity(), hl_cap);
     spans = out2.spans;
 
-    // Holding a clone forces the CoW `doc_color` path; `drop_doc_color` releases only `doc_color`.
+    // Holding a clone forces the single-pass CoW path without retaining a duplicate doc buffer.
     let held = spans.clone();
     session.apply_byte_edit(pos..pos + 7, "alphabcd").unwrap();
     session.flush();
     let out3 =
         splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, 1, src.len() + 2, &theme);
     assert!(!out3.mutated_in_place);
-    assert!(out3.keep_buf);
     assert!(!out3.spans.ptr_eq(&held));
-    let doc_cap = buf.doc_color.capacity();
-    assert!(doc_cap > 0);
     assert_eq!(buf.mid_color.as_ptr().addr(), mid_ptr);
     assert_eq!(buf.line_hl.as_ptr().addr(), hl_ptr);
-    assert_eq!(
-        buf.capacity_bytes(),
-        (doc_cap + mid_cap) * size_of::<ColorSpan>() + hl_cap * size_of::<Highlight>(),
-    );
-
-    buf.drop_doc_color();
-    assert_eq!(buf.doc_color.capacity(), 0);
-    assert_eq!(buf.mid_color.as_ptr().addr(), mid_ptr);
-    assert_eq!(buf.mid_color.capacity(), mid_cap);
-    assert_eq!(buf.line_hl.as_ptr().addr(), hl_ptr);
-    assert_eq!(buf.line_hl.capacity(), hl_cap);
     assert_eq!(
         buf.capacity_bytes(),
         mid_cap * size_of::<ColorSpan>() + hl_cap * size_of::<Highlight>(),
     );
 
     buf.clear_and_shrink();
-    assert_eq!(buf.doc_color.capacity(), 0);
     assert_eq!(buf.mid_color.capacity(), 0);
     assert_eq!(buf.line_hl.capacity(), 0);
     assert_eq!(buf.capacity_bytes(), 0);
@@ -95,17 +80,15 @@ fn splice_buf_caps_scratch_with_hysteresis_and_accounts_bytes() {
     let src = "let x = 1;\n";
     let mut session = SyntaxSession::new(Some("rust"), src);
     session.flush();
-    let (mut spans, _) = collect_range_spans(&mut session, 0..1, 0, false, &theme);
+    let (mut spans, _) = collect_range_spans(&mut session, &mut SpliceBuf::default(), 0..1, 0, false, &theme);
 
     // Oversized scratch shrinks to 512 / 256 after a splice (even on the unchanged early return).
     let mut buf = SpliceBuf::default();
-    buf.doc_color.reserve_exact(17);
     buf.mid_color.reserve_exact(MAX_MID_COLOR_CAP + 300);
     buf.line_hl.reserve_exact(MAX_LINE_HL_CAP + 200);
     assert_eq!(
         buf.capacity_bytes(),
-        (buf.doc_color.capacity() + buf.mid_color.capacity()) * size_of::<ColorSpan>()
-            + buf.line_hl.capacity() * size_of::<Highlight>(),
+        buf.mid_color.capacity() * size_of::<ColorSpan>() + buf.line_hl.capacity() * size_of::<Highlight>(),
     );
     let out = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, 0, src.len(), &theme);
     spans = out.spans;
@@ -114,9 +97,17 @@ fn splice_buf_caps_scratch_with_hysteresis_and_accounts_bytes() {
     assert!(buf.mid_color.is_empty() && buf.line_hl.is_empty());
     assert_eq!(
         buf.capacity_bytes(),
-        (buf.doc_color.capacity() + MAX_MID_COLOR_CAP) * size_of::<ColorSpan>()
-            + MAX_LINE_HL_CAP * size_of::<Highlight>(),
+        MAX_MID_COLOR_CAP * size_of::<ColorSpan>() + MAX_LINE_HL_CAP * size_of::<Highlight>(),
     );
+
+    // `collect_range_spans` also reuses and caps `line_hl`, and handles empty / past-EOF ranges.
+    buf.line_hl.reserve_exact(MAX_LINE_HL_CAP + 32);
+    let (collected, _) = collect_range_spans(&mut session, &mut buf, 0..1, 0, false, &theme);
+    assert!(!collected.is_empty());
+    assert_eq!(buf.line_hl.capacity(), MAX_LINE_HL_CAP);
+    assert!(buf.line_hl.is_empty());
+    assert_eq!(collect_range_spans(&mut session, &mut buf, 0..0, 7, false, &theme), (SharedSpans::EMPTY, 7));
+    assert_eq!(collect_range_spans(&mut session, &mut buf, 99..105, 7, false, &theme), (SharedSpans::EMPTY, 7));
 
     // Scratch already at or below the cap stays allocated without shrinking.
     let mut small = SpliceBuf::default();
@@ -140,7 +131,7 @@ fn splice_buf_reuses_and_caps_line_hl_for_weighted_theme() {
     let src = "let alpha = 1;\n";
     let mut session = SyntaxSession::new(Some("rust"), src);
     session.flush();
-    let (mut spans, _) = collect_range_spans(&mut session, 0..1, 0, false, &theme);
+    let (mut spans, _) = collect_range_spans(&mut session, &mut SpliceBuf::default(), 0..1, 0, false, &theme);
 
     let mut buf = SpliceBuf::default();
     buf.line_hl.reserve_exact(MAX_LINE_HL_CAP + 64);
@@ -155,8 +146,6 @@ fn splice_buf_reuses_and_caps_line_hl_for_weighted_theme() {
     session.flush();
     let out2 = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, 1, src.len(), &theme);
     assert!(out2.mutated_in_place);
-    assert!(!out2.keep_buf);
-    buf.drop_doc_color();
     assert_eq!(buf.line_hl.as_ptr().addr(), hl_ptr);
     assert_eq!(buf.line_hl.capacity(), MAX_LINE_HL_CAP);
     assert_eq!(buf.mid_color.capacity(), 0);
@@ -244,7 +233,7 @@ fn splice_session_lines_grows_and_shrinks_color_shared_vec_in_place() {
     let src = "let a = 1;\nlet b = 2;\n";
     let mut session = SyntaxSession::new(Some("rust"), src);
     session.flush();
-    let (mut spans, _) = collect_range_spans(&mut session, 0..2, 0, false, &theme);
+    let (mut spans, _) = collect_range_spans(&mut session, &mut SpliceBuf::default(), 0..2, 0, false, &theme);
     let rc_ptr = Rc::as_ptr(spans.as_color_shared_vec().expect("ColorSharedVec")) as usize;
     let orig_len = spans.len();
     let mut buf = SpliceBuf::default();
@@ -255,13 +244,12 @@ fn splice_session_lines_grows_and_shrinks_color_shared_vec_in_place() {
     let delta = grown_line.len() as isize - 9;
     let out_grow = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, delta, src.len(), &theme);
     assert!(out_grow.mutated_in_place);
-    assert!(!out_grow.keep_buf);
     assert!(out_grow.spans.len() > orig_len);
     assert_eq!(Rc::as_ptr(out_grow.spans.as_color_shared_vec().unwrap()) as usize, rc_ptr);
     let grown_src = "let a = foo(1, 2);\nlet b = 2;\n";
     let mut fresh_grow = SyntaxSession::new(Some("rust"), grown_src);
     fresh_grow.flush();
-    let (want_grow, _) = collect_range_spans(&mut fresh_grow, 0..2, 0, false, &theme);
+    let (want_grow, _) = collect_range_spans(&mut fresh_grow, &mut SpliceBuf::default(), 0..2, 0, false, &theme);
     assert_eq!(out_grow.spans.as_color_spans().unwrap(), want_grow.as_color_spans().unwrap());
 
     spans = out_grow.spans;
@@ -269,11 +257,139 @@ fn splice_session_lines_grows_and_shrinks_color_shared_vec_in_place() {
     session.flush();
     let out_shrink = splice_session_lines(&mut session, &mut spans, &mut buf, 0..1, 0, -delta, grown_src.len(), &theme);
     assert!(out_shrink.mutated_in_place);
-    assert!(!out_shrink.keep_buf);
     assert_eq!(out_shrink.spans.len(), orig_len);
     assert_eq!(Rc::as_ptr(out_shrink.spans.as_color_shared_vec().unwrap()) as usize, rc_ptr);
     let mut fresh_orig = SyntaxSession::new(Some("rust"), src);
     fresh_orig.flush();
-    let (want_orig, _) = collect_range_spans(&mut fresh_orig, 0..2, 0, false, &theme);
+    let (want_orig, _) = collect_range_spans(&mut fresh_orig, &mut SpliceBuf::default(), 0..2, 0, false, &theme);
     assert_eq!(out_shrink.spans.as_color_spans().unwrap(), want_orig.as_color_spans().unwrap());
+}
+
+struct CowHarness {
+    theme: SyntaxTheme,
+    cur: String,
+    session: SyntaxSession,
+    buf: SpliceBuf,
+    spans: SharedSpans,
+}
+
+impl CowHarness {
+    fn new(src: &str) -> Self {
+        let theme = SyntaxTheme::neutral(true);
+        let mut session = SyntaxSession::new(Some("rust"), src);
+        session.flush();
+        let mut buf = SpliceBuf::default();
+        let lc = session.line_count();
+        let (spans, _) = collect_range_spans(&mut session, &mut buf, 0..lc, 0, false, &theme);
+        Self { theme, cur: src.to_string(), session, buf, spans }
+    }
+
+    fn apply(&mut self, label: &str, range: std::ops::Range<usize>, rep: &str, dirty: std::ops::Range<usize>, start_b: usize) {
+        let held = self.spans.clone();
+        let before = held.as_color_spans().unwrap().to_vec();
+        let old_len = self.cur.len();
+        let delta = rep.len() as isize - (range.end - range.start) as isize;
+        self.cur.replace_range(range.clone(), rep);
+        self.session.apply_byte_edit(range, rep).unwrap();
+        self.session.flush();
+        let out = splice_session_lines(
+            &mut self.session,
+            &mut self.spans,
+            &mut self.buf,
+            dirty,
+            start_b,
+            delta,
+            old_len,
+            &self.theme,
+        );
+        assert!(!out.mutated_in_place, "{label}: shared spans must take CoW path");
+        assert!(!out.spans.ptr_eq(&held), "{label}: CoW must not alias held snapshot");
+        assert_eq!(held.as_color_spans().unwrap(), before.as_slice(), "{label}: held snapshot must stay intact");
+        let mut fresh = SyntaxSession::new(Some("rust"), &self.cur);
+        fresh.flush();
+        let lc = fresh.line_count();
+        let (want, _) = collect_range_spans(&mut fresh, &mut SpliceBuf::default(), 0..lc, 0, false, &self.theme);
+        assert_eq!(out.spans.as_color_spans().unwrap_or(&[]), want.as_color_spans().unwrap_or(&[]), "{label}: parity");
+        self.spans = out.spans;
+    }
+}
+
+#[test]
+fn cow_splice_matches_fresh_collect_across_edges() {
+    let mut h = CowHarness::new("let a = 1;\nlet b = 2;\nlet c = 3;");
+
+    // Positive delta on interior line (prefix + middle + shifted suffix).
+    let l1 = line_byte_offset_in_str(&h.cur, 1);
+    h.apply("grow-mid", l1 + 8..l1 + 9, "foo(1, 2)", 1..2, l1);
+    // Negative delta shrinking the same line.
+    h.apply("shrink-mid", l1 + 8..l1 + 17, "9", 1..2, l1);
+    // Zero delta turning a keyword statement into a comment line.
+    h.apply("same-len", l1..l1 + 3, "// ", 1..2, l1);
+    // Insert at document start.
+    h.apply("insert-start", 0..0, "let head = 0;\n", 0..1, 0);
+    // Insert at document end.
+    let last_line = h.session.line_count() - 1;
+    let last_start = line_byte_offset_in_str(&h.cur, last_line);
+    let end = h.cur.len();
+    h.apply("insert-end", end..end, "\nlet tail = 4;", last_line..last_line + 2, last_start);
+    // Delete entire document -> SharedSpans::EMPTY.
+    let all = h.cur.len();
+    let lc = h.session.line_count();
+    h.apply("delete-all", 0..all, "", 0..lc, 0);
+    assert!(h.spans.is_empty());
+}
+
+#[test]
+fn cow_splice_retains_zero_duplicate_doc_color_in_syntax_gauge() {
+    std::thread::spawn(|| {
+        rest_editor_syntax_cache();
+        let theme = SyntaxTheme::neutral(true);
+        let mut src = String::with_capacity(600 * 48);
+        for i in 0..600 {
+            src.push_str(&format!("fn item_{i}(x: usize) -> usize {{ x + {i} }}\n"));
+        }
+        let resolve = |edit: &TextEdit| {
+            for _ in 0..64 {
+                let (spans, pending) = resolve_editor_spans(edit, "rust", &theme, 0);
+                if pending.is_none() {
+                    return spans;
+                }
+            }
+            panic!("incremental highlighting did not settle");
+        };
+
+        let mut edit = TextEdit::new(&src);
+        let held = resolve(&edit);
+        assert!(Rc::strong_count(held.as_color_shared_vec().expect("ColorSharedVec")) >= 2);
+
+        let r = edit.line_range(0);
+        edit.set_caret(r.start + 4);
+        edit.insert("x");
+        let spans_v1 = resolve(&edit);
+        assert!(!spans_v1.ptr_eq(&held));
+
+        let (count, pool_bytes, meta_bytes, prev_count) = editor_syntax_cache_stats();
+        let buf_bytes = editor_syntax_splice_buf_bytes();
+        let cur_bytes = spans_v1.len() * size_of::<ColorSpan>();
+        let prev_bytes = held.len() * size_of::<ColorSpan>();
+        let max_scratch = MAX_MID_COLOR_CAP * size_of::<ColorSpan>() + MAX_LINE_HL_CAP * size_of::<Highlight>();
+        assert_eq!((count, prev_count), (1, 1));
+        assert!(cur_bytes > max_scratch);
+        assert!(buf_bytes <= max_scratch, "CoW splice must not retain a full-document buffer");
+        assert!(buf_bytes < cur_bytes);
+        assert!(meta_bytes >= cur_bytes + prev_bytes + buf_bytes);
+        assert!(SYNTAX_GAUGE.get() >= (pool_bytes + meta_bytes) as i64);
+
+        trim_editor_syntax_cache();
+        let (count_t, _, meta_t, prev_t) = editor_syntax_cache_stats();
+        assert_eq!((count_t, prev_t), (1, 0));
+        assert_eq!(editor_syntax_splice_buf_bytes(), 0);
+        assert_eq!(meta_bytes - meta_t, prev_bytes + buf_bytes);
+
+        rest_editor_syntax_cache();
+        assert_eq!(editor_syntax_cache_stats(), (0, 0, 0, 0));
+        assert_eq!(editor_syntax_splice_buf_bytes(), 0);
+    })
+    .join()
+    .unwrap();
 }

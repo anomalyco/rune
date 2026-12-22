@@ -5,7 +5,7 @@
 //! - For unweighted `ColorSharedVec(Rc<Vec<ColorSpan>>)`: when uniquely owned (`Rc::strong_count == 1`),
 //!   splices in place via `try_splice_color_in_place` even when adding or removing spans (verifying
 //!   only `mid` and boundary neighbors in `O(|mid|)`); legacy `ColorShared` keeps its equal-count
-//!   in-place path; shared handles update a persistent `SpliceBuf` and publish a CoW `ColorSharedVec`.
+//!   in-place path; shared handles build one fresh CoW `ColorSharedVec` directly in a single pass.
 //! - For weighted `SharedCertifiedVec(Rc<CertifiedSpans>)`: when uniquely owned, splices the inner
 //!   `Vec<Span>` directly in place via `try_splice_certified_in_place` even when adding or removing
 //!   spans (`0` `CertifiedSpans` clones, `0` `Rc` reallocations); when shared, performs a single CoW
@@ -26,28 +26,18 @@ const MAX_LINE_HL_CAP: usize = 256;
 
 /// Persistent scratch buffers for incremental syntax-highlight splicing.
 ///
-/// `doc_color` holds the full-document `ColorSpan` CoW fallback when span count changes or `old` is
-/// shared; `mid_color` (capped at 512 entries) and `line_hl` (capped at 256 entries) stay warm across
-/// in-place commits when `doc_color` is dropped. All three are freed on `trim_unused` / `rest` /
-/// empty documents / snapshot swaps so `SYNTAX_GAUGE` stays exact.
+/// `mid_color` (capped at 512 entries) and `line_hl` (capped at 256 entries) stay warm across
+/// commits and range collections. Both are freed on `trim_unused` / `rest` / empty documents /
+/// snapshot swaps so `SYNTAX_GAUGE` stays exact.
 #[derive(Default)]
 pub(super) struct SpliceBuf {
-    doc_color: Vec<ColorSpan>,
     mid_color: Vec<ColorSpan>,
     line_hl: Vec<Highlight>,
 }
 
 impl SpliceBuf {
-    /// Drops the full-document CoW fallback while keeping bounded `mid_color` and `line_hl` scratch
-    /// warm across in-place keystrokes.
-    #[inline]
-    pub(super) fn drop_doc_color(&mut self) {
-        self.doc_color = Vec::new();
-    }
-
     #[inline]
     pub(super) fn clear_and_shrink(&mut self) {
-        self.doc_color = Vec::new();
         self.mid_color = Vec::new();
         self.line_hl = Vec::new();
     }
@@ -66,10 +56,9 @@ impl SpliceBuf {
 
     #[inline]
     pub(super) fn capacity_bytes(&self) -> usize {
-        self.doc_color
+        self.mid_color
             .capacity()
             .saturating_mul(size_of::<ColorSpan>())
-            .saturating_add(self.mid_color.capacity().saturating_mul(size_of::<ColorSpan>()))
             .saturating_add(self.line_hl.capacity().saturating_mul(size_of::<Highlight>()))
     }
 }
@@ -81,8 +70,6 @@ pub(super) struct SpliceOutcome {
     /// `true` when `old` was mutated in place (`Rc::get_mut`, zero `Rc` reallocation), so `old`
     /// must not be rotated into `prev` as an earlier snapshot.
     pub(super) mutated_in_place: bool,
-    /// `true` when `SpliceBuf::doc_color` is synced with `spans`.
-    pub(super) keep_buf: bool,
 }
 
 /// Starting UTF-8 byte offset of 0-based `target_line` in `src` (LF / CRLF / CR aware, matching
@@ -182,28 +169,42 @@ pub(super) fn decode_session_lines(
 
 pub(super) fn collect_range_spans(
     session: &mut SyntaxSession,
+    buf: &mut SpliceBuf,
     lines: Range<usize>,
     start_byte: usize,
     include_pending: bool,
     theme: &SyntaxTheme,
 ) -> (SharedSpans, usize) {
-    if lines.start >= lines.end {
+    let lc = session.line_count();
+    let start = lines.start.min(lc);
+    let end = lines.end.min(lc).max(start);
+    if start >= end {
         return (SharedSpans::EMPTY, start_byte);
     }
-    let mut line_hl: Vec<Highlight> = Vec::new();
-    if !theme.has_weights() {
-        let mut out: Vec<ColorSpan> = Vec::new();
-        let end_b = decode_session_lines(session, lines, start_byte, include_pending, &mut line_hl, |hl, off| {
+    let est = (end - start).saturating_mul(4);
+    let result = if !theme.has_weights() {
+        let mut out: Vec<ColorSpan> = Vec::with_capacity(est);
+        let end_b = decode_session_lines(session, start..end, start_byte, include_pending, &mut buf.line_hl, |hl, off| {
             theme.append_color_spans(hl, off, &mut out);
         });
         (SharedSpans::from_color_vec(out), end_b)
     } else {
-        let mut out = CertifiedSpans::new();
-        let end_b = decode_session_lines(session, lines, start_byte, include_pending, &mut line_hl, |hl, off| {
+        let mut out = CertifiedSpans::with_capacity(est);
+        let end_b = decode_session_lines(session, start..end, start_byte, include_pending, &mut buf.line_hl, |hl, off| {
             theme.append_certified_spans(hl, off, &mut out);
         });
         (SharedSpans::from_certified_rc(Rc::new(out)), end_b)
-    }
+    };
+    buf.reset_scratch();
+    result
+}
+
+#[inline]
+fn shift_color_span(sp: ColorSpan, delta: isize) -> Option<ColorSpan> {
+    let d = delta as i64;
+    let s = i64::from(sp.start).checked_add(d).and_then(|v| u32::try_from(v).ok())?;
+    let e = i64::from(sp.end).checked_add(d).and_then(|v| u32::try_from(v).ok())?;
+    (s < e).then_some(ColorSpan::new(s, e, sp.color))
 }
 
 #[inline]
@@ -248,7 +249,7 @@ fn splice_session_lines_inner(
     let start_line = dirty_lines.start.min(new_lc);
     let end_line = dirty_lines.end.min(new_lc).max(start_line);
     if start_line == end_line && delta == 0 {
-        return SpliceOutcome { spans: old.clone(), end_byte: start_byte, mutated_in_place: false, keep_buf: true };
+        return SpliceOutcome { spans: old.clone(), end_byte: start_byte, mutated_in_place: false };
     }
     let old_end_for = |new_end_byte: usize| -> u32 {
         let raw = if end_line >= new_lc {
@@ -261,7 +262,7 @@ fn splice_session_lines_inner(
     let os = u32::try_from(start_byte).unwrap_or(u32::MAX);
 
     if !theme.has_weights() {
-        let SpliceBuf { doc_color: v, mid_color: mid, line_hl } = buf;
+        let SpliceBuf { mid_color: mid, line_hl } = buf;
         mid.clear();
         let eb = decode_session_lines(session, start_line..end_line, start_byte, false, line_hl, |hl, off| {
             theme.append_color_spans(hl, off, mid);
@@ -277,7 +278,7 @@ fn splice_session_lines_inner(
             (pre, suf_i, unchanged, mid.len() == suf_i - pre && safe)
         };
         if unchanged {
-            return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false, keep_buf: true };
+            return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false };
         }
         // Zero-clone in-place splice on uniquely owned `ColorSharedVec` (equal, growing, or
         // shrinking span counts, certified in `O(|mid|)`), or equal-count edit on `ColorShared`.
@@ -302,41 +303,26 @@ fn splice_session_lines_inner(
                 spans: std::mem::take(old),
                 end_byte: eb,
                 mutated_in_place: true,
-                keep_buf: false,
             };
         }
+        // Single-pass CoW snapshot when `old` is shared with a live frame or snapshot.
         let old_s = old.as_color_spans().unwrap_or(&[]);
-        if v.len() != old_s.len() {
-            v.clear();
-            v.extend_from_slice(old_s);
-        }
-        if mid.len() == suf_i - pre {
-            v[pre..suf_i].copy_from_slice(mid);
-        } else {
-            v.splice(pre..suf_i, mid.iter().copied());
-        }
-        if delta != 0 {
-            let tail_start = pre + mid.len();
-            let mut write = tail_start;
-            for read in tail_start..v.len() {
-                let sp = v[read];
-                if let (Ok(s), Ok(e)) =
-                    (u32::try_from(sp.start as isize + delta), u32::try_from(sp.end as isize + delta))
-                    && s < e
-                {
-                    v[write] = ColorSpan::new(s, e, sp.color);
-                    write += 1;
-                }
-            }
-            v.truncate(write);
-        }
-        // CoW snapshot when span count changed or `old` is shared with a live frame / snapshot.
-        let spans = if v.is_empty() {
+        let suf = &old_s[suf_i..];
+        let total = pre.saturating_add(mid.len()).saturating_add(suf.len());
+        let spans = if total == 0 {
             SharedSpans::EMPTY
         } else {
-            SharedSpans::from_color_vec(v.clone())
+            let mut out = Vec::with_capacity(total);
+            out.extend_from_slice(&old_s[..pre]);
+            out.extend_from_slice(mid);
+            if delta == 0 {
+                out.extend_from_slice(suf);
+            } else {
+                out.extend(suf.iter().copied().filter_map(|sp| shift_color_span(sp, delta)));
+            }
+            SharedSpans::from_color_vec(out)
         };
-        SpliceOutcome { spans, end_byte: eb, mutated_in_place: false, keep_buf: true }
+        SpliceOutcome { spans, end_byte: eb, mutated_in_place: false }
     } else {
         let mut mid = CertifiedSpans::new();
         let eb = decode_session_lines(session, start_line..end_line, start_byte, false, &mut buf.line_hl, |hl, off| {
@@ -351,7 +337,7 @@ fn splice_session_lines_inner(
             (pre, suf_i, unchanged)
         };
         if unchanged {
-            return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false, keep_buf: false };
+            return SpliceOutcome { spans: old.clone(), end_byte: eb, mutated_in_place: false };
         }
         let mut mid_vec = mid.into_vec();
         // Zero-clone in-place splice inside `Rc<CertifiedSpans>` when uniquely owned — works for
@@ -361,7 +347,6 @@ fn splice_session_lines_inner(
                 spans: std::mem::take(old),
                 end_byte: eb,
                 mutated_in_place: true,
-                keep_buf: false,
             };
         }
         // CoW path when `old` is shared with a live frame / snapshot: clone once, splice in place.
@@ -371,7 +356,7 @@ fn splice_session_lines_inner(
         };
         cert.splice_in_place(pre..suf_i, mid_vec, delta);
         let spans = SharedSpans::from_certified_rc(Rc::new(cert));
-        SpliceOutcome { spans, end_byte: eb, mutated_in_place: false, keep_buf: false }
+        SpliceOutcome { spans, end_byte: eb, mutated_in_place: false }
     }
 }
 
