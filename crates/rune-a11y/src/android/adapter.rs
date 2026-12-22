@@ -21,7 +21,7 @@ use crate::tree::{A11yTree, BridgeChangeHandler, NodeRef, NoopChangeHandler, Sha
 
 use super::action::{PlatformAction, PlatformActionInner};
 use super::changes::{
-    enqueue_focus_event_if_applicable, enqueue_window_content_changed, update_tree,
+    ChangeScratch, enqueue_focus_event_if_applicable, enqueue_window_content_changed, update_tree,
     with_change_handler,
 };
 use super::event::{QueuedEvent, QueuedEvents};
@@ -130,6 +130,7 @@ impl State {
 #[derive(Debug, Default)]
 pub struct Adapter {
     node_id_map: NodeIdMap,
+    change_scratch: ChangeScratch,
     state: State,
     accessibility_focus: Option<i32>,
     hover_target: Option<i32>,
@@ -196,6 +197,7 @@ let tree = self.state.active_shared()?.read();
                 update_tree(
                     &mut events,
                     &mut self.node_id_map,
+                    &mut self.change_scratch,
                     &mut self.accessibility_focus,
                     &mut self.hover_target,
                     &mut tree,
@@ -241,6 +243,7 @@ let tree = self.state.active_shared()?.read();
                 with_change_handler(
                     &mut events,
                     &mut self.node_id_map,
+                    &mut self.change_scratch,
                     &mut self.accessibility_focus,
                     &mut self.hover_target,
                     &mut tree,
@@ -271,6 +274,7 @@ let tree = self.state.active_shared()?.read();
                 with_change_handler(
                     &mut events,
                     &mut self.node_id_map,
+                    &mut self.change_scratch,
                     &mut self.accessibility_focus,
                     &mut self.hover_target,
                     &mut tree,
@@ -564,6 +568,7 @@ let shared = self.state.active_shared()?.clone();
         update_tree(
             events,
             &mut self.node_id_map,
+            &mut self.change_scratch,
             &mut self.accessibility_focus,
             &mut self.hover_target,
             &mut tree,

@@ -5,7 +5,8 @@
 
 use rune_core::fx::FxHashMap;
 
-use crate::filter::{FilterResult, is_clipped_by_scroll_parent};
+use crate::filter::FilterResult;
+use crate::geometry::Rect;
 use crate::model::NodeId;
 use crate::roles::Role;
 use crate::tree::NodeRef;
@@ -157,10 +158,27 @@ impl NodeIdMap {
         self.node_to_java.get(&node_id).copied()
     }
 
-    #[cfg(test)]
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.node_to_java.is_empty()
+    }
+
     #[inline]
     pub(crate) fn len(&self) -> usize {
         self.java_to_node.len()
+    }
+
+    /// Removes every entry for which `keep` returns `false` from both directions of the map.
+    pub(crate) fn retain_nodes(&mut self, mut keep: impl FnMut(NodeId) -> bool) {
+        let java_to_node = &mut self.java_to_node;
+        self.node_to_java.retain(|&node_id, &mut java_id| {
+            if keep(node_id) {
+                true
+            } else {
+                java_to_node.remove(&java_id);
+                false
+            }
+        });
     }
 
     pub(crate) fn get_or_create_java_id(&mut self, node: &NodeRef<'_>) -> i32 {
@@ -216,8 +234,11 @@ impl NodeIdMap {
     }
 }
 
-fn android_filter_without_parent_checks(node: &NodeRef<'_>) -> FilterResult {
-    if node.is_hidden() {
+/// Local `O(1)` filter classification for `node` without walking ancestors for inherited
+/// `hidden` or scroll-clipping checks.
+#[inline]
+pub(crate) fn android_filter_local(node: &NodeRef<'_>) -> FilterResult {
+    if node.data().is_hidden() {
         return FilterResult::ExcludeSubtree;
     }
     if node.is_focused() {
@@ -229,53 +250,116 @@ fn android_filter_without_parent_checks(node: &NodeRef<'_>) -> FilterResult {
     FilterResult::Include
 }
 
-fn has_excluded_subtree_ancestor(node: &NodeRef<'_>) -> bool {
+fn is_first_sibling_in_bbox<'a>(
+    mut siblings: impl Iterator<Item = NodeRef<'a>>,
+    parent_bbox: Rect,
+) -> bool {
+    siblings.next().is_some_and(|sibling| {
+        sibling
+            .bounding_box()
+            .is_some_and(|bbox| !bbox.intersect(parent_bbox).is_empty())
+    })
+}
+
+fn is_clipped_by_known_parent(node: &NodeRef<'_>, parent_bbox: Rect) -> bool {
+    let Some(bbox) = node.bounding_box() else {
+        return false;
+    };
+    if !bbox.intersect(parent_bbox).is_empty() {
+        return false;
+    }
+    !(is_first_sibling_in_bbox(
+        node.following_filtered_siblings(android_filter_local),
+        parent_bbox,
+    ) || is_first_sibling_in_bbox(
+        node.preceding_filtered_siblings(android_filter_local),
+        parent_bbox,
+    ))
+}
+
+fn android_filter_inner(node: &NodeRef<'_>, need_hidden: bool) -> (FilterResult, bool) {
+    let local = android_filter_local(node);
+    if local == FilterResult::ExcludeSubtree {
+        return (FilterResult::ExcludeSubtree, true);
+    }
+    let mut pending_included = (local == FilterResult::Include).then_some(*node);
+    let mut clipped = false;
     let mut cur = node.parent();
     while let Some(anc) = cur {
-        if anc.is_root() {
-            break;
+        let anc_local = android_filter_local(&anc);
+        if anc_local == FilterResult::ExcludeSubtree {
+            return (FilterResult::ExcludeSubtree, true);
         }
-        if anc.is_hidden() {
-            return true;
-        }
-        if android_filter_without_parent_checks(&anc) == FilterResult::Include
-            && is_clipped_by_scroll_parent(&anc, &android_filter_without_parent_checks)
-        {
-            return true;
+        if anc_local == FilterResult::Include {
+            if !clipped
+                && let Some(child) = pending_included
+                && anc.clips_children()
+                && let Some(parent_bbox) = anc.bounding_box()
+                && is_clipped_by_known_parent(&child, parent_bbox)
+            {
+                if !need_hidden {
+                    return (FilterResult::ExcludeSubtree, false);
+                }
+                clipped = true;
+            }
+            pending_included = (!anc.is_root()).then_some(anc);
         }
         cur = anc.parent();
     }
-    false
+    if clipped {
+        (FilterResult::ExcludeSubtree, false)
+    } else {
+        (local, false)
+    }
+}
+
+/// Returns `(android_filter(node), node.is_hidden())` in a single upward ancestor walk.
+#[inline]
+pub(crate) fn android_filter_with_hidden(node: &NodeRef<'_>) -> (FilterResult, bool) {
+    android_filter_inner(node, true)
 }
 
 /// Android TalkBack node filter: excludes hidden and scroll-clipped nodes even when they still
 /// retain input focus, and propagates `ExcludeSubtree` through transparent wrappers along the
-/// full ancestor chain.
+/// full ancestor chain in a single upward walk (`O(depth)` when no clipping ancestor triggers a
+/// sibling check).
+#[inline]
 pub(crate) fn android_filter(node: &NodeRef<'_>) -> FilterResult {
-    if node.is_hidden() {
-        return FilterResult::ExcludeSubtree;
-    }
-    if node.is_focused() {
-        if is_clipped_by_scroll_parent(node, &android_filter_without_parent_checks)
-            || has_excluded_subtree_ancestor(node)
-        {
-            return FilterResult::ExcludeSubtree;
+    android_filter_inner(node, false).0
+}
+
+/// Returns the nearest ancestor with `android_filter == FilterResult::Include` (or `None` when an
+/// ancestor excludes the subtree), scanning transparent wrappers once before validating the first
+/// candidate ancestor.
+pub(crate) fn android_filtered_parent<'a>(node: &NodeRef<'a>) -> Option<NodeRef<'a>> {
+    let mut cur = node.parent();
+    while let Some(anc) = cur {
+        match android_filter_local(&anc) {
+            FilterResult::Include => {
+                return (android_filter(&anc) == FilterResult::Include).then_some(anc);
+            }
+            FilterResult::ExcludeNode => cur = anc.parent(),
+            FilterResult::ExcludeSubtree => return None,
         }
-        return FilterResult::Include;
     }
-    if node.is_graft() || matches!(node.role(), Role::GenericContainer | Role::TextRun) {
-        return if has_excluded_subtree_ancestor(node) {
-            FilterResult::ExcludeSubtree
-        } else {
-            FilterResult::ExcludeNode
-        };
-    }
-    if is_clipped_by_scroll_parent(node, &android_filter_without_parent_checks)
-        || has_excluded_subtree_ancestor(node)
+    None
+}
+
+/// Filters a descendant of an already-verified unhidden, exposed parent without re-walking the
+/// ancestor chain above the parent.
+#[cfg(any(all(target_os = "android", feature = "android"), test))]
+pub(crate) fn android_filter_under_exposed_parent(
+    child: &NodeRef<'_>,
+    parent_clip_bbox: Option<Rect>,
+) -> FilterResult {
+    let local = android_filter_local(child);
+    if local == FilterResult::Include
+        && let Some(parent_bbox) = parent_clip_bbox
+        && is_clipped_by_known_parent(child, parent_bbox)
     {
         return FilterResult::ExcludeSubtree;
     }
-    FilterResult::Include
+    local
 }
 
 /// Returns `true` if `node` is exposed in Android's virtual view hierarchy.
