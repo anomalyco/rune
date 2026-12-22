@@ -3,6 +3,7 @@
 //! it stands.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use rune::{Key, KeyEvent, TextEdit};
 
@@ -28,7 +29,9 @@ pub(crate) enum Keyed {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Snapshot {
-    lines: Vec<String>,
+    at: usize,
+    removed: Box<[Arc<str>]>,
+    inserted_len: usize,
     line: u32,
     caret: usize,
 }
@@ -46,7 +49,7 @@ pub(crate) struct Editing {
     /// The new-side text when editing started (or last carried across a reload), for cancel.
     initial_new: String,
     /// The new side, without line breaks.
-    lines: Vec<String>,
+    lines: Vec<Arc<str>>,
     /// The line break the new side uses, and whether its last line has one.
     eol: &'static str,
     final_eol: bool,
@@ -126,7 +129,7 @@ impl Editing {
     /// The new side as it stands, with the line breaks it came with.
     pub(crate) fn text(&self) -> String {
         let eol_count = self.lines.len().saturating_sub(1) + usize::from(self.final_eol);
-        let cap: usize = self.lines.iter().map(String::len).sum::<usize>() + eol_count * self.eol.len();
+        let cap: usize = self.lines.iter().map(|l| l.len()).sum::<usize>() + eol_count * self.eol.len();
         let mut t = String::with_capacity(cap);
         for (i, line) in self.lines.iter().enumerate() {
             if i > 0 {
@@ -147,7 +150,8 @@ impl Editing {
                 let Some(r) = rest.strip_prefix(self.eol) else { return false };
                 rest = r;
             }
-            let Some(r) = rest.strip_prefix(line.as_str()) else { return false };
+            let text: &str = line;
+            let Some(r) = rest.strip_prefix(text) else { return false };
             rest = r;
         }
         if self.final_eol { rest == self.eol } else { rest.is_empty() }
@@ -194,7 +198,10 @@ impl Editing {
         }
         let body = new.strip_suffix('\n').unwrap_or(new);
         let mut iter = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l));
-        self.lines.iter().all(|l| iter.next() == Some(l.as_str())) && iter.next().is_none()
+        self.lines.iter().all(|l| {
+            let text: &str = l;
+            iter.next() == Some(text)
+        }) && iter.next().is_none()
     }
 
     /// Keeps editing `f`, now file `file` of a new list of files, when its new side is still the
@@ -257,14 +264,14 @@ impl Editing {
         if self.field.text == self.current() {
             return false;
         }
-        let text = self.field.text.clone();
-        if !text.contains(['\n', '\r']) {
-            self.record(true);
+        if !self.field.text.contains(['\n', '\r']) {
             let i = self.line as usize - 1;
-            self.lines[i] = text;
+            let next = Arc::from(self.field.text.as_str());
+            self.record_splice(i, 1, 1, true);
+            self.lines[i] = next;
             return true;
         }
-        self.record(false);
+        let text = self.field.text.clone();
         let caret = floor_char(&text, self.field.focus);
         self.replace_line(&text, caret);
         true
@@ -276,7 +283,6 @@ impl Editing {
         if !text.contains(['\n', '\r', '\t']) {
             return false;
         }
-        self.record(false);
         let (raw_a, raw_b) = self.field.range();
         let cur = self.current();
         let (a, b) = (floor_char(cur, raw_a), floor_char(cur, raw_b));
@@ -292,6 +298,7 @@ impl Editing {
     fn replace_line(&mut self, text: &str, caret: usize) {
         let (pieces, down, at) = split_edit_breaks(text, caret);
         let i = self.line as usize - 1;
+        self.record_splice(i, 1, pieces.len(), false);
         self.lines.splice(i..=i, pieces);
         self.typing = None;
         self.go(self.line.saturating_add(down), at);
@@ -338,20 +345,20 @@ impl Editing {
             }
             Key::Enter if !m.cmd && !m.ctrl => self.break_line(),
             Key::Backspace if at_start && !m.cmd && !m.ctrl && !m.alt && self.line > 1 => {
-                self.record(false);
                 let i = self.line as usize - 1;
-                let cur = self.lines.remove(i);
+                self.record_splice(i - 1, 2, 1, false);
                 let end = self.lines[i - 1].len();
-                self.lines[i - 1].push_str(&cur);
+                self.lines[i - 1] = concat_arc(&self.lines[i - 1], &self.lines[i]);
+                self.lines.remove(i);
                 self.go(self.line - 1, end);
                 Keyed::Changed
             }
             Key::Delete if at_end && !m.cmd && !m.ctrl && !m.alt && self.line < last => {
-                self.record(false);
                 let i = self.line as usize - 1;
-                let next = self.lines.remove(i + 1);
+                self.record_splice(i, 2, 1, false);
                 let end = self.lines[i].len();
-                self.lines[i].push_str(&next);
+                self.lines[i] = concat_arc(&self.lines[i], &self.lines[i + 1]);
+                self.lines.remove(i + 1);
                 self.go(self.line, end);
                 Keyed::Changed
             }
@@ -403,32 +410,28 @@ impl Editing {
     /// Return: the line breaks at the caret, the new line keeping the indentation of the one
     /// it breaks (unless the break is inside that indentation).
     fn break_line(&mut self) -> Keyed {
-        self.record(false);
+        let i = self.line as usize - 1;
+        self.record_splice(i, 1, 2, false);
         let (raw_a, raw_b) = self.field.range();
-        let cur = self.current().to_owned();
+        let cur = Arc::clone(&self.lines[i]);
         let (a, b) = (floor_char(&cur, raw_a), floor_char(&cur, raw_b));
         let lead = cur.len() - cur.trim_start_matches([' ', '\t']).len();
         let (head, tail) = (&cur[..a], &cur[b..]);
-        let next = if a > lead {
-            let trimmed = tail.trim_start_matches([' ', '\t']);
-            let mut s = String::with_capacity(lead + trimmed.len());
-            s.push_str(&cur[..lead]);
-            s.push_str(trimmed);
-            s
+        let next: Arc<str> = if a > lead {
+            concat_arc(&cur[..lead], tail.trim_start_matches([' ', '\t']))
         } else {
-            tail.to_owned()
+            Arc::from(tail)
         };
         let caret = if a > lead { lead } else { 0 };
-        let i = self.line as usize - 1;
-        // `cur` is a copy, so the old line's buffer can take `head` without a new allocation.
-        head.clone_into(&mut self.lines[i]);
+        self.lines[i] = Arc::from(head);
         self.lines.insert(i + 1, next);
         self.go(self.line + 1, caret);
         Keyed::Changed
     }
 
     fn indent_at_caret(&mut self) -> Keyed {
-        self.record(false);
+        let i = self.line as usize - 1;
+        self.record_splice(i, 1, 1, false);
         let (raw_a, raw_b) = self.field.range();
         let cur = self.current();
         let (a, b) = (floor_char(cur, raw_a), floor_char(cur, raw_b));
@@ -437,8 +440,7 @@ impl Editing {
         line.push_str(self.indent);
         line.push_str(&cur[b..]);
         let caret = a + self.indent.len();
-        let i = self.line as usize - 1;
-        self.lines[i] = line;
+        self.lines[i] = Arc::from(line);
         self.go(self.line, caret);
         Keyed::Changed
     }
@@ -455,25 +457,29 @@ impl Editing {
         if cut == 0 {
             return Keyed::Kept;
         }
-        self.record(false);
-        let caret = self.field.focus.saturating_sub(cut);
         let i = self.line as usize - 1;
-        self.lines[i].replace_range(..cut, "");
+        let next = Arc::from(&cur[cut..]);
+        self.record_splice(i, 1, 1, false);
+        let caret = self.field.focus.saturating_sub(cut);
+        self.lines[i] = next;
         self.go(self.line, caret);
         Keyed::Changed
     }
 
-    fn snapshot(&self) -> Snapshot {
-        Snapshot { lines: self.lines.clone(), line: self.line, caret: floor_char(self.current(), self.field.focus) }
-    }
-
-    /// Before a change: keep what the text was, unless the change is more typing on the line
-    /// typing last changed.
-    fn record(&mut self, typing: bool) {
+    /// Before replacing `at..at + removed_len` with `inserted_len` lines: keep only the replaced
+    /// `Arc<str>` handles, unless the change is more typing on the line typing last changed
+    /// (whose already-recorded snapshot has `inserted_len == 1`).
+    fn record_splice(&mut self, at: usize, removed_len: usize, inserted_len: usize, typing: bool) {
         if typing && self.typing == Some(self.line) {
             return;
         }
-        self.undo.push_back(self.snapshot());
+        self.undo.push_back(Snapshot {
+            at,
+            removed: self.lines[at..at + removed_len].to_vec().into_boxed_slice(),
+            inserted_len,
+            line: self.line,
+            caret: floor_char(self.current(), self.field.focus),
+        });
         if self.undo.len() > UNDO {
             self.undo.pop_front();
         }
@@ -483,30 +489,42 @@ impl Editing {
 
     fn undo(&mut self) -> bool {
         let Some(s) = self.undo.pop_back() else { return false };
-        self.redo.push(self.snapshot());
-        self.restore(s);
+        let inverse = self.apply_snapshot(s);
+        self.redo.push(inverse);
         true
     }
 
     fn redo(&mut self) -> bool {
         let Some(s) = self.redo.pop() else { return false };
-        self.undo.push_back(self.snapshot());
-        self.restore(s);
+        let inverse = self.apply_snapshot(s);
+        self.undo.push_back(inverse);
         true
     }
 
-    fn restore(&mut self, s: Snapshot) {
-        self.lines = s.lines;
+    fn apply_snapshot(&mut self, s: Snapshot) -> Snapshot {
+        let line = self.line;
+        let caret = floor_char(self.current(), self.field.focus);
+        let inserted_len = s.removed.len();
+        let removed: Box<[Arc<str>]> =
+            self.lines.splice(s.at..s.at + s.inserted_len, s.removed.into_vec()).collect();
         self.typing = None;
         self.goal = None;
         self.go(s.line, s.caret);
+        Snapshot { at: s.at, removed, inserted_len, line, caret }
     }
+}
+
+fn concat_arc(a: &str, b: &str) -> Arc<str> {
+    let mut joined = String::with_capacity(a.len() + b.len());
+    joined.push_str(a);
+    joined.push_str(b);
+    Arc::from(joined)
 }
 
 /// Splits `text` on `\r\n` (2-byte break), `\n`, and bare `\r` (1-byte breaks), returning the
 /// resulting lines plus `(down, at)`: the 0-based line offset and UTF-8 byte column for `caret`.
 /// A `caret` landing between `\r` and `\n` advances to column `0` of the following line.
-fn split_edit_breaks(text: &str, caret: usize) -> (Vec<String>, u32, usize) {
+fn split_edit_breaks(text: &str, caret: usize) -> (Vec<Arc<str>>, u32, usize) {
     let caret = floor_char(text, caret);
     let bytes = text.as_bytes();
     let mut pieces = Vec::new();
@@ -523,7 +541,7 @@ fn split_edit_breaks(text: &str, caret: usize) -> (Vec<String>, u32, usize) {
                 continue;
             }
         };
-        pieces.push(text[line_start..i].to_owned());
+        pieces.push(Arc::from(&text[line_start..i]));
         let next_start = i + brk_len;
         if i < caret {
             down = down.saturating_add(1);
@@ -532,22 +550,22 @@ fn split_edit_breaks(text: &str, caret: usize) -> (Vec<String>, u32, usize) {
         line_start = next_start;
         i = next_start;
     }
-    pieces.push(text[line_start..].to_owned());
+    pieces.push(Arc::from(&text[line_start..]));
     let at = pieces.get(down as usize).map_or(0, |line| floor_char(line, at));
     (pieces, down, at)
 }
 
 /// `text`'s lines without their breaks, the break it uses, and whether its last line has one.
-fn split(text: &str) -> (Vec<String>, &'static str, bool) {
+fn split(text: &str) -> (Vec<Arc<str>>, &'static str, bool) {
     let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
     let body = text.strip_suffix('\n').unwrap_or(text);
-    let lines = body.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l).to_owned()).collect();
+    let lines = body.split('\n').map(|l| Arc::from(l.strip_suffix('\r').unwrap_or(l))).collect();
     (lines, eol, text.ends_with('\n'))
 }
 
 /// One step of indentation as the file writes it: a tab when most indented lines start with
 /// one, else the smallest run of leading spaces (two to eight), else four spaces.
-fn indent_unit(lines: &[String]) -> &'static str {
+fn indent_unit(lines: &[Arc<str>]) -> &'static str {
     const SPACES: &str = "        ";
     let (mut tabs, mut spaced, mut step) = (0, 0, usize::MAX);
     for l in lines {
