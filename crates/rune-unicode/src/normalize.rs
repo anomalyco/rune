@@ -129,8 +129,11 @@ fn lookup_supp1(cp: u32) -> Option<char> {
 /// `Full_Composition_Exclusion`.
 #[inline]
 pub fn compose_canonical(starter: char, combining: char) -> Option<char> {
-    let a = starter as u32;
     let b = combining as u32;
+    if b < 0x0300 {
+        return None;
+    }
+    let a = starter as u32;
     let v = b.wrapping_sub(HANGUL_V_BASE);
     if v < HANGUL_V_COUNT {
         let l = a.wrapping_sub(HANGUL_L_BASE);
@@ -231,11 +234,17 @@ impl MarkRun {
     }
 
     #[inline]
-    fn flush(&mut self, out: &mut String) {
+    fn is_empty(&self) -> bool {
+        match &self.storage {
+            MarkBuf::Inline { len, .. } => *len == 0,
+            MarkBuf::Spill(vec) => vec.is_empty(),
+        }
+    }
+
+    #[inline]
+    fn sorted_mut(&mut self) -> &mut [(char, u8)] {
         let slice = match &mut self.storage {
-            MarkBuf::Inline { len: 0, .. } => return,
             MarkBuf::Inline { buf, len } => &mut buf[..*len],
-            MarkBuf::Spill(vec) if vec.is_empty() => return,
             MarkBuf::Spill(vec) => vec.as_mut_slice(),
         };
         if !self.sorted {
@@ -254,16 +263,30 @@ impl MarkRun {
                 // Stable O(N + 256) counting sort for long heap-spilled runs.
                 counting_sort_marks(slice);
             }
+            self.sorted = true;
         }
-        for &(c, _) in slice.iter() {
-            out.push(c);
-        }
+        slice
+    }
+
+    #[inline]
+    fn clear(&mut self) {
         match &mut self.storage {
             MarkBuf::Inline { len, .. } => *len = 0,
             MarkBuf::Spill(vec) => vec.clear(),
         }
         self.sorted = true;
         self.last_ccc = 0;
+    }
+
+    #[inline]
+    fn flush(&mut self, out: &mut String) {
+        if self.is_empty() {
+            return;
+        }
+        for &(c, _) in self.sorted_mut().iter() {
+            out.push(c);
+        }
+        self.clear();
     }
 }
 
@@ -289,14 +312,168 @@ fn counting_sort_marks(slice: &mut [(char, u8)]) {
     slice.copy_from_slice(&tmp);
 }
 
+/// Returns the byte length of the longest leading ASCII (`< 0x80`) prefix.
+#[inline]
+fn ascii_prefix_len(bytes: &[u8]) -> usize {
+    let (chunks, _) = bytes.as_chunks::<8>();
+    let mut i = 0usize;
+    for chunk in chunks {
+        if (u64::from_ne_bytes(*chunk) & 0x8080_8080_8080_8080) != 0 {
+            break;
+        }
+        i += 8;
+    }
+    while i < bytes.len() && bytes[i] < 0x80 {
+        i += 1;
+    }
+    i
+}
+
+trait CharSink {
+    fn push_char(&mut self, ch: char);
+}
+
+impl CharSink for String {
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        self.push(ch);
+    }
+}
+
+struct VerifySink<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+    ok: bool,
+}
+
+impl VerifySink<'_> {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        if !self.ok {
+            return;
+        }
+        let raw = s.as_bytes();
+        if self.bytes[self.cursor..].starts_with(raw) {
+            self.cursor += raw.len();
+        } else {
+            self.ok = false;
+        }
+    }
+}
+
+impl CharSink for VerifySink<'_> {
+    #[inline]
+    fn push_char(&mut self, ch: char) {
+        if !self.ok {
+            return;
+        }
+        let mut enc = [0u8; 4];
+        self.push_str(ch.encode_utf8(&mut enc));
+    }
+}
+
+/// Stably composes canonical-ordered `marks` into `starter` in place, returning
+/// the count of uncomposed trailing marks retained in `marks[..write]`.
+#[inline]
+fn compose_marks(starter: &mut char, marks: &mut [(char, u8)]) -> usize {
+    let mut write = 0usize;
+    let mut last_ccc = 0u8;
+    for read in 0..marks.len() {
+        let (ch, ccc) = marks[read];
+        if (last_ccc == 0 || last_ccc < ccc)
+            && let Some(composed) = compose_canonical(*starter, ch)
+        {
+            *starter = composed;
+            continue;
+        }
+        marks[write] = (ch, ccc);
+        write += 1;
+        last_ccc = ccc;
+    }
+    write
+}
+
+struct NfcCluster {
+    starter: Option<char>,
+    marks: MarkRun,
+}
+
+impl NfcCluster {
+    #[inline]
+    fn new(starter: Option<char>) -> Self {
+        Self {
+            starter,
+            marks: MarkRun::new(),
+        }
+    }
+
+    /// Feeds one recursively decomposed scalar. Returns `true` when `piece` is a
+    /// starter that flushed any prior cluster without composing into it.
+    #[inline]
+    fn push_piece(&mut self, piece: char, sink: &mut impl CharSink) -> bool {
+        let ccc = canonical_combining_class(piece);
+        if ccc == 0 {
+            return self.push_starter(piece, sink);
+        }
+        self.marks.push(piece, ccc);
+        false
+    }
+
+    /// Flushes `self.marks` (stably sorted), composing into `self.starter` when
+    /// present. Keeps `self.starter` only if every mark composed (`last_ccc == 0`)
+    /// so a following starter remains unblocked for composition.
+    fn drain_marks(&mut self, sink: &mut impl CharSink) {
+        let slice = self.marks.sorted_mut();
+        if let Some(mut starter) = self.starter.take() {
+            let write = compose_marks(&mut starter, slice);
+            if write == 0 {
+                self.starter = Some(starter);
+            } else {
+                sink.push_char(starter);
+                for &(c, _) in &slice[..write] {
+                    sink.push_char(c);
+                }
+            }
+        } else {
+            for &(c, _) in slice.iter() {
+                sink.push_char(c);
+            }
+        }
+        self.marks.clear();
+    }
+
+    #[inline]
+    fn push_starter(&mut self, ch: char, sink: &mut impl CharSink) -> bool {
+        if !self.marks.is_empty() {
+            self.drain_marks(sink);
+        }
+        if let Some(starter) = self.starter {
+            if let Some(composed) = compose_canonical(starter, ch) {
+                self.starter = Some(composed);
+                return false;
+            }
+            sink.push_char(starter);
+        }
+        self.starter = Some(ch);
+        true
+    }
+
+    #[inline]
+    fn flush(&mut self, sink: &mut impl CharSink) {
+        if !self.marks.is_empty() {
+            self.drain_marks(sink);
+        }
+        if let Some(starter) = self.starter.take() {
+            sink.push_char(starter);
+        }
+    }
+}
+
 /// Clears `out` and writes the UAX #15 NFD (Canonical Decomposition) form of `input`.
 pub fn decompose_nfd(input: &str, out: &mut String) {
     out.clear();
     let bytes = input.as_bytes();
-    let mut ascii_end = 0usize;
-    while ascii_end < bytes.len() && bytes[ascii_end] < 0x80 {
-        ascii_end += 1;
-    }
+    let ascii_end = ascii_prefix_len(bytes);
     if ascii_end == bytes.len() {
         out.push_str(input);
         return;
@@ -305,7 +482,19 @@ pub fn decompose_nfd(input: &str, out: &mut String) {
     out.push_str(&input[..ascii_end]);
     let mut marks = MarkRun::new();
     let mut buf = ['\0'; 8];
-    for ch in input[ascii_end..].chars() {
+    let mut pos = ascii_end;
+    while pos < bytes.len() {
+        if bytes[pos] < 0x80 {
+            marks.flush(out);
+            let run = ascii_prefix_len(&bytes[pos..]);
+            out.push_str(&input[pos..pos + run]);
+            pos += run;
+            continue;
+        }
+        let Some(ch) = input[pos..].chars().next() else {
+            break;
+        };
+        pos += ch.len_utf8();
         if (ch as u32) < 0x00C0 {
             marks.flush(out);
             out.push(ch);
@@ -327,8 +516,22 @@ pub fn decompose_nfd(input: &str, out: &mut String) {
 
 /// Returns the UAX #15 NFD form of `input`, borrowing when already normalized.
 pub fn to_nfd(input: &str) -> Cow<'_, str> {
+    let bytes = input.as_bytes();
+    let mut pos = ascii_prefix_len(bytes);
+    if pos == bytes.len() {
+        return Cow::Borrowed(input);
+    }
     let mut last_ccc = 0u8;
-    for ch in input.chars() {
+    while pos < bytes.len() {
+        if bytes[pos] < 0x80 {
+            last_ccc = 0;
+            pos += ascii_prefix_len(&bytes[pos..]);
+            continue;
+        }
+        let Some(ch) = input[pos..].chars().next() else {
+            break;
+        };
+        pos += ch.len_utf8();
         if (ch as u32) < 0x00C0 {
             last_ccc = 0;
             continue;
@@ -349,54 +552,155 @@ pub fn to_nfd(input: &str) -> Cow<'_, str> {
     Cow::Borrowed(input)
 }
 
+/// Returns `true` when every byte represents a scalar below U+0300 (always NFC).
+///
+/// In valid UTF-8, U+0000..=U+02FF consists solely of bytes below `0xCC` (max `0xCB 0xBF`).
+#[inline]
+fn is_trivial_nfc(bytes: &[u8], ascii_end: usize) -> bool {
+    ascii_end == bytes.len() || bytes[ascii_end..].iter().all(|&b| b < 0xCC)
+}
+
 /// Clears `out` and writes the UAX #15 NFC (Canonical Composition) form of `input`.
 pub fn normalize_nfc(input: &str, out: &mut String) {
     out.clear();
-    if input.chars().all(|c| (c as u32) < 0x0300) {
+    let bytes = input.as_bytes();
+    let ascii_end = ascii_prefix_len(bytes);
+    if is_trivial_nfc(bytes, ascii_end) {
         out.push_str(input);
         return;
     }
-    let mut nfd = String::new();
-    decompose_nfd(input, &mut nfd);
-    let mut chars: Vec<char> = nfd.chars().collect();
-    let mut starter: Option<usize> = None;
-    let mut last_ccc = 0u8;
-    let mut write = 0usize;
-    for read in 0..chars.len() {
-        let ch = chars[read];
-        let ccc = canonical_combining_class(ch);
-        if let Some(si) = starter
-            && (last_ccc == 0 || last_ccc < ccc)
-            && let Some(composed) = compose_canonical(chars[si], ch)
-        {
-            chars[si] = composed;
+    out.reserve(input.len());
+    normalize_nfc_from(input, ascii_end, out);
+}
+
+fn normalize_nfc_from(input: &str, ascii_end: usize, out: &mut String) {
+    let bytes = input.as_bytes();
+    // Hold back the final ASCII byte as the starter for any trailing combining mark.
+    let initial_starter = if ascii_end > 0 {
+        out.push_str(&input[..ascii_end - 1]);
+        Some(char::from(bytes[ascii_end - 1]))
+    } else {
+        None
+    };
+    let mut cluster = NfcCluster::new(initial_starter);
+    let mut buf = ['\0'; 8];
+    let mut pos = ascii_end;
+    while pos < bytes.len() {
+        if bytes[pos] < 0x80 {
+            cluster.flush(out);
+            let end = pos + ascii_prefix_len(&bytes[pos..]);
+            if end == bytes.len() {
+                out.push_str(&input[pos..]);
+                return;
+            }
+            out.push_str(&input[pos..end - 1]);
+            cluster.starter = Some(char::from(bytes[end - 1]));
+            pos = end;
             continue;
         }
-        if ccc == 0 {
-            starter = Some(write);
-            last_ccc = 0;
-        } else {
-            last_ccc = ccc;
+        let Some(ch) = input[pos..].chars().next() else {
+            break;
+        };
+        pos += ch.len_utf8();
+        let n = expand_recursive(ch, &mut buf);
+        for &piece in &buf[..n] {
+            cluster.push_piece(piece, out);
         }
-        chars[write] = ch;
-        write += 1;
     }
-    out.reserve(input.len());
-    for &c in &chars[..write] {
-        out.push(c);
-    }
+    cluster.flush(out);
 }
 
 /// Returns the UAX #15 NFC form of `input`, borrowing when already normalized.
 pub fn to_nfc(input: &str) -> Cow<'_, str> {
-    if input.chars().all(|c| (c as u32) < 0x0300) {
+    let bytes = input.as_bytes();
+    let ascii_end = ascii_prefix_len(bytes);
+    if is_trivial_nfc(bytes, ascii_end) {
         return Cow::Borrowed(input);
     }
-    let mut out = String::new();
-    normalize_nfc(input, &mut out);
-    if out == input {
+    let (mut committed, initial_starter) = if ascii_end > 0 {
+        (ascii_end - 1, Some(char::from(bytes[ascii_end - 1])))
+    } else {
+        (0, None)
+    };
+    let mut sink = VerifySink {
+        bytes,
+        cursor: committed,
+        ok: true,
+    };
+    let mut cluster = NfcCluster::new(initial_starter);
+    let mut buf = ['\0'; 8];
+    let mut pos = ascii_end;
+    while pos < bytes.len() {
+        if bytes[pos] < 0x80 {
+            cluster.flush(&mut sink);
+            if !sink.ok {
+                return finish_owned_nfc(input, committed);
+            }
+            let end = pos + ascii_prefix_len(&bytes[pos..]);
+            if end == bytes.len() {
+                if sink.cursor == pos {
+                    return Cow::Borrowed(input);
+                }
+                sink.push_str(&input[pos..]);
+                break;
+            }
+            if sink.cursor == pos {
+                committed = end - 1;
+                sink.cursor = end - 1;
+            } else {
+                sink.push_str(&input[pos..end - 1]);
+                if !sink.ok {
+                    return finish_owned_nfc(input, committed);
+                }
+            }
+            cluster.starter = Some(char::from(bytes[end - 1]));
+            pos = end;
+            continue;
+        }
+        let scalar_start = pos;
+        let Some(ch) = input[pos..].chars().next() else {
+            break;
+        };
+        pos += ch.len_utf8();
+        let n = expand_recursive(ch, &mut buf);
+        // Only advance `committed` on an input scalar boundary once the prior cluster
+        // flushed byte-identically without composing with `buf[0]`.
+        if cluster.push_piece(buf[0], &mut sink) && sink.ok && sink.cursor == scalar_start {
+            committed = scalar_start;
+        }
+        if !sink.ok {
+            return finish_owned_nfc(input, committed);
+        }
+        for &piece in &buf[1..n] {
+            cluster.push_piece(piece, &mut sink);
+            if !sink.ok {
+                return finish_owned_nfc(input, committed);
+            }
+        }
+    }
+    cluster.flush(&mut sink);
+    if sink.ok && sink.cursor == bytes.len() {
         Cow::Borrowed(input)
     } else {
-        Cow::Owned(out)
+        finish_owned_nfc(input, committed)
     }
 }
+
+#[cold]
+#[inline(never)]
+fn finish_owned_nfc(input: &str, committed: usize) -> Cow<'_, str> {
+    let mut out = String::with_capacity(input.len());
+    out.push_str(&input[..committed]);
+    let tail = &input[committed..];
+    let ascii_end = ascii_prefix_len(tail.as_bytes());
+    if ascii_end == tail.len() {
+        out.push_str(tail);
+    } else {
+        normalize_nfc_from(tail, ascii_end, &mut out);
+    }
+    Cow::Owned(out)
+}
+
+#[cfg(test)]
+#[path = "normalize_fast_tests.rs"]
+mod normalize_fast_tests;
