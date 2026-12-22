@@ -541,6 +541,8 @@ pub mod runtime {
             pub use rune_runtime::runtime::layout_read::reports::*;
             #[allow(unused_imports)]
             use std::hash::{Hash, Hasher};
+            #[path = "layout_read/coalesce_tests.rs"]
+            mod coalesce_tests;
             #[path = "layout_read/fast_paths_tests.rs"]
             mod fast_paths_tests;
         }
