@@ -32,6 +32,8 @@ pub use state::DiffState;
 pub use words::{word_diff, word_diff_ranges};
 
 #[cfg(test)]
+mod fast_diff_tests;
+#[cfg(test)]
 mod fold_tests;
 #[cfg(test)]
 mod model_tests;
