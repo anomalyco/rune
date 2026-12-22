@@ -69,7 +69,7 @@ enum GradientKind {
     RadialCentered {
         cx: f64,
         cy: f64,
-        inv_r: f64,
+        r_sq: f64,
     },
     Radial {
         fx: f64,
@@ -79,7 +79,6 @@ enum GradientKind {
         dy: f64,
         dr: f64,
         a: f64,
-        inv_a: f64,
     },
     Degenerate,
 }
@@ -256,10 +255,9 @@ impl<'a> GradientSampler<'a> {
                     GradientKind::RadialCentered {
                         cx: cx64,
                         cy: cy64,
-                        inv_r: 1.0 / r64,
+                        r_sq: -a,
                     }
                 } else {
-                    let inv_a = if a.abs() >= 1e-12 { 1.0 / a } else { 0.0 };
                     GradientKind::Radial {
                         fx: fx64,
                         fy: fy64,
@@ -268,7 +266,6 @@ impl<'a> GradientSampler<'a> {
                         dy,
                         dr,
                         a,
-                        inv_a,
                     }
                 };
                 Some(Self {
@@ -300,10 +297,12 @@ impl<'a> GradientSampler<'a> {
                     as f32;
                 self.lookup_t(t)
             }
-            GradientKind::RadialCentered { cx, cy, inv_r } => {
+            GradientKind::RadialCentered { cx, cy, r_sq } => {
                 let px0 = f64::from(gx) - cx;
                 let py0 = f64::from(gy) - cy;
-                let t = ((px0 * px0 + py0 * py0).sqrt() * inv_r) as f32;
+                // Keep `sqrt(r_sq * d_sq) / r_sq` (not `sqrt(d_sq) / r`) for 0-ULP parity with
+                // the quadratic `(-b - sqrt(-a * c)) / a` solver at `a = -r_sq`.
+                let t = ((r_sq * (px0 * px0 + py0 * py0)).sqrt() / r_sq) as f32;
                 self.lookup_t(t)
             }
             GradientKind::Radial {
@@ -314,13 +313,12 @@ impl<'a> GradientSampler<'a> {
                 dy,
                 dr,
                 a,
-                inv_a,
             } => {
                 let px0 = f64::from(gx) - fx;
                 let py0 = f64::from(gy) - fy;
                 let b = -(px0 * dx + py0 * dy + fr * dr);
                 let c = px0 * px0 + py0 * py0 - fr * fr;
-                self.eval_radial(a, inv_a, b, c, fr, dr)
+                self.eval_radial(a, b, c, fr, dr)
             }
         }
     }
@@ -385,7 +383,7 @@ impl<'a> GradientSampler<'a> {
                     self.composite_t(dst, t, cov);
                 }
             }
-            GradientKind::RadialCentered { cx, cy, inv_r } => {
+            GradientKind::RadialCentered { cx, cy, r_sq } => {
                 let py = y as f32 + 0.5;
                 let py_yx = py * self.inv_tf.yx;
                 let py_yy = py * self.inv_tf.yy;
@@ -401,7 +399,7 @@ impl<'a> GradientSampler<'a> {
                             continue;
                         }
                         let px0 = f64::from(pixel_center_x(x0, i) * step_gx + tx) - cx;
-                        let t = ((px0 * px0 + py0_sq).sqrt() * inv_r) as f32;
+                        let t = ((r_sq * (px0 * px0 + py0_sq)).sqrt() / r_sq) as f32;
                         self.composite_t(dst, t, cov);
                     }
                     return;
@@ -416,7 +414,7 @@ impl<'a> GradientSampler<'a> {
                     let gy = px * step_gy + py_yy + ty;
                     let px0 = f64::from(gx) - cx;
                     let py0 = f64::from(gy) - cy;
-                    let t = ((px0 * px0 + py0 * py0).sqrt() * inv_r) as f32;
+                    let t = ((r_sq * (px0 * px0 + py0 * py0)).sqrt() / r_sq) as f32;
                     self.composite_t(dst, t, cov);
                 }
             }
@@ -428,7 +426,6 @@ impl<'a> GradientSampler<'a> {
                 dy,
                 dr,
                 a,
-                inv_a,
             } => {
                 let py = y as f32 + 0.5;
                 let py_yx = py * self.inv_tf.yx;
@@ -451,7 +448,7 @@ impl<'a> GradientSampler<'a> {
                         let px0 = f64::from(pixel_center_x(x0, i) * step_gx + tx) - fx;
                         let b = -(px0 * dx + py0_dy + fr_dr);
                         let c = px0 * px0 + py0_sq - fr_sq;
-                        let col = self.eval_radial(a, inv_a, b, c, fr, dr);
+                        let col = self.eval_radial(a, b, c, fr, dr);
                         composite_radial_col(dst, col, cov, opaque_radial);
                     }
                     return;
@@ -468,7 +465,7 @@ impl<'a> GradientSampler<'a> {
                     let py0 = f64::from(gy) - fy;
                     let b = -(px0 * dx + py0 * dy + fr_dr);
                     let c = px0 * px0 + py0 * py0 - fr_sq;
-                    let col = self.eval_radial(a, inv_a, b, c, fr, dr);
+                    let col = self.eval_radial(a, b, c, fr, dr);
                     composite_radial_col(dst, col, cov, opaque_radial);
                 }
             }
@@ -487,7 +484,7 @@ impl<'a> GradientSampler<'a> {
     }
 
     #[inline]
-    fn eval_radial(&self, a: f64, inv_a: f64, b: f64, c: f64, fr: f64, dr: f64) -> [u8; 4] {
+    fn eval_radial(&self, a: f64, b: f64, c: f64, fr: f64, dr: f64) -> [u8; 4] {
         let t64 = if a.abs() < 1e-12 {
             if b.abs() < 1e-12 {
                 return self.fallback_last;
@@ -499,15 +496,24 @@ impl<'a> GradientSampler<'a> {
                 return [0, 0, 0, 0];
             }
             let sq = disc.sqrt();
-            let t1 = (-b - sq) * inv_a;
-            let t2 = (-b + sq) * inv_a;
-            let r1 = fr + t1 * dr;
-            let r2 = fr + t2 * dr;
-            match (r1 >= 0.0, r2 >= 0.0) {
-                (true, true) => t1.max(t2),
-                (true, false) => t1,
-                (false, true) => t2,
-                (false, false) => return [0, 0, 0, 0],
+            // IEEE-754 division preserves order for `a > 0` and reverses it for `a < 0`, so
+            // evaluating the larger root first matches `t1.max(t2)` bit-for-bit while deferring
+            // the second division until the larger root has negative radius.
+            let (hi_num, lo_num) = if a > 0.0 {
+                (-b + sq, -b - sq)
+            } else {
+                (-b - sq, -b + sq)
+            };
+            let hi = hi_num / a;
+            if fr + hi * dr >= 0.0 {
+                hi
+            } else {
+                let lo = lo_num / a;
+                if fr + lo * dr >= 0.0 {
+                    lo
+                } else {
+                    return [0, 0, 0, 0];
+                }
             }
         };
         self.lookup_t(t64 as f32)

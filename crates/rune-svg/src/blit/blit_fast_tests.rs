@@ -7,10 +7,12 @@ use std::sync::Arc;
 #[cfg(feature = "svg")]
 use crate::blit::gradient::{GradientLut, GradientSampler};
 #[cfg(feature = "svg")]
-use crate::blit::pixmap::scale_premul;
+use crate::blit::pixmap::{premul_rgba, scale_premul};
 use crate::blit::pixmap::{BlendMode, Pixmap, blend_mode_pixel, mul255, src_over_pixel};
 #[cfg(feature = "svg")]
 use crate::compile::defs::{GradientDef, GradientStop, RadialGradient, SpreadMethod, Units};
+#[cfg(feature = "svg")]
+use crate::compile::shapes::{invert_tf, map_pt};
 #[cfg(feature = "svg")]
 use crate::geom::Transform;
 #[cfg(feature = "svg")]
@@ -221,8 +223,131 @@ fn blend_mode_pixel_matches_reference_all_modes_and_alphas() {
 }
 
 #[cfg(feature = "svg")]
+fn ref_build_lut(stops: &[GradientStop], opacity: f32) -> ([[u8; 4]; 1024], [u8; 4]) {
+    let opacity_u8 = (opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let resolve = |s: &GradientStop| -> [u8; 4] {
+        let mut c = s.color;
+        if opacity_u8 < 255 {
+            c[3] = mul255(c[3], u16::from(opacity_u8));
+        }
+        c
+    };
+    let last_c = resolve(&stops[stops.len() - 1]);
+    let mut table = [[0u8; 4]; 1024];
+    for (i, slot) in table.iter_mut().enumerate() {
+        let t = i as f32 / 1023.0;
+        let c = if t <= stops[0].offset || stops.len() == 1 {
+            resolve(&stops[0])
+        } else {
+            let mut seg = 0usize;
+            while seg + 1 < stops.len() && t > stops[seg + 1].offset {
+                seg += 1;
+            }
+            if seg + 1 >= stops.len() {
+                last_c
+            } else {
+                let (c0, c1) = (resolve(&stops[seg]), resolve(&stops[seg + 1]));
+                let span = stops[seg + 1].offset - stops[seg].offset;
+                if span <= 1e-6 {
+                    c1
+                } else {
+                    let f = ((t - stops[seg].offset) / span).clamp(0.0, 1.0);
+                    let lerp = |a: u8, b: u8| {
+                        (f32::from(a) + (f32::from(b) - f32::from(a)) * f)
+                            .round()
+                            .clamp(0.0, 255.0) as u8
+                    };
+                    [lerp(c0[0], c1[0]), lerp(c0[1], c1[1]), lerp(c0[2], c1[2]), lerp(c0[3], c1[3])]
+                }
+            }
+        };
+        *slot = premul_rgba(c[0], c[1], c[2], c[3]);
+    }
+    (table, premul_rgba(last_c[0], last_c[1], last_c[2], last_c[3]))
+}
+
+/// Independent verbatim copy of the original two-division quadratic radial evaluator (`(-b ± sq) / a`).
+#[cfg(feature = "svg")]
+fn ref_sample_radial_orig(
+    g: &RadialGradient,
+    lut: &[[u8; 4]; 1024],
+    fallback_last: [u8; 4],
+    px: u32,
+    py: u32,
+) -> [u8; 4] {
+    let (cx, cy, r) = (g.cx.resolve(24.0, 12.0), g.cy.resolve(24.0, 12.0), g.r.resolve(24.0, 12.0));
+    let fx = g.fx.map_or(cx, |l| l.resolve(24.0, 12.0));
+    let fy = g.fy.map_or(cy, |l| l.resolve(24.0, 12.0));
+    let fr_raw = g.fr.resolve(24.0, 12.0);
+    let Some(inv_tf) = invert_tf(g.transform) else {
+        return fallback_last;
+    };
+    if !(cx.is_finite() && cy.is_finite() && fx.is_finite() && fy.is_finite() && r.is_finite() && fr_raw.is_finite())
+        || r <= 0.0
+    {
+        return fallback_last;
+    }
+    let (cx64, cy64, r64) = (f64::from(cx), f64::from(cy), f64::from(r));
+    let (mut fx64, mut fy64) = (f64::from(fx), f64::from(fy));
+    let fr64 = f64::from(fr_raw.max(0.0));
+    if fr64 <= 0.0 {
+        let (fdx, fdy) = (fx64 - cx64, fy64 - cy64);
+        let dist = fdx.hypot(fdy);
+        if dist > r64 {
+            let scale = (r64 * 0.999_99) / dist;
+            fx64 = cx64 + fdx * scale;
+            fy64 = cy64 + fdy * scale;
+        }
+    }
+    let (dx, dy, dr) = (cx64 - fx64, cy64 - fy64, r64 - fr64);
+    let a = dx * dx + dy * dy - dr * dr;
+    if !a.is_finite() {
+        return fallback_last;
+    }
+    let (gx, gy) = map_pt(inv_tf, px as f32 + 0.5, py as f32 + 0.5);
+    let (px0, py0) = (f64::from(gx) - fx64, f64::from(gy) - fy64);
+    let b = -(px0 * dx + py0 * dy + fr64 * dr);
+    let c = px0 * px0 + py0 * py0 - fr64 * fr64;
+    let t64 = if a.abs() < 1e-12 {
+        if b.abs() < 1e-12 {
+            return fallback_last;
+        }
+        -c / (2.0 * b)
+    } else {
+        let disc = b * b - a * c;
+        if disc < 0.0 {
+            return [0, 0, 0, 0];
+        }
+        let sq = disc.sqrt();
+        let t1 = (-b - sq) / a;
+        let t2 = (-b + sq) / a;
+        let r1 = fr64 + t1 * dr;
+        let r2 = fr64 + t2 * dr;
+        match (r1 >= 0.0, r2 >= 0.0) {
+            (true, true) => t1.max(t2),
+            (true, false) => t1,
+            (false, true) => t2,
+            (false, false) => return [0, 0, 0, 0],
+        }
+    };
+    let t = t64 as f32;
+    if !t.is_finite() {
+        return [0, 0, 0, 0];
+    }
+    let u = match g.spread {
+        SpreadMethod::Pad => t.clamp(0.0, 1.0),
+        SpreadMethod::Repeat => t.rem_euclid(1.0),
+        SpreadMethod::Reflect => {
+            let m = t.rem_euclid(2.0);
+            if m > 1.0 { 2.0 - m } else { m }
+        }
+    };
+    lut[((u * 1023.0).round() as usize).min(1023)]
+}
+
+#[cfg(feature = "svg")]
 #[test]
-fn radial_fast_paths_opaque_writes_and_degenerate_cases() {
+fn radial_fast_paths_match_quadratic_reference_and_regression_cases() {
     let st = |offset, color: [u8; 4]| GradientStop {
         offset,
         color,
@@ -232,7 +357,7 @@ fn radial_fast_paths_opaque_writes_and_degenerate_cases() {
     let opaque: Arc<[GradientStop]> = Arc::from([st(0.0, [20, 40, 220, 255]), st(1.0, [240, 80, 10, 255])]);
     let translucent: Arc<[GradientStop]> = Arc::from([st(0.0, [20, 40, 220, 140]), st(1.0, [240, 80, 10, 255])]);
     let mk_rad = |stops: &Arc<[GradientStop]>, cx, cy, r, fx: Option<f32>, fy: Option<f32>, fr, tf, spread| {
-        GradientDef::Radial(RadialGradient {
+        RadialGradient {
             cx: Length::Number(cx),
             cy: Length::Number(cy),
             r: Length::Number(r),
@@ -243,7 +368,7 @@ fn radial_fast_paths_opaque_writes_and_degenerate_cases() {
             transform: tf,
             spread,
             stops: Arc::clone(stops),
-        })
+        }
     };
     let (id, sk) = (Transform::IDENTITY, Transform::new(0.8, 0.35, -0.45, 1.15, -3.25, 2.75));
     let bbox = [0.0, 0.0, 24.0, 24.0];
@@ -254,6 +379,7 @@ fn radial_fast_paths_opaque_writes_and_degenerate_cases() {
     for spread in [SpreadMethod::Pad, SpreadMethod::Repeat, SpreadMethod::Reflect] {
         for tf in [id, sk] {
             for (stops, opacity) in [(&opaque, 1.0f32), (&opaque, 0.5), (&translucent, 1.0)] {
+                let (ref_lut, ref_last) = ref_build_lut(stops, opacity);
                 let cases = [
                     mk_rad(stops, 8.5, 6.5, 10.0, None, None, 0.0, tf, spread),
                     mk_rad(stops, 8.5, 6.5, 10.0, Some(8.5), Some(6.5), 0.0, tf, spread),
@@ -261,49 +387,71 @@ fn radial_fast_paths_opaque_writes_and_degenerate_cases() {
                     mk_rad(stops, 8.0, 6.0, 10.0, Some(22.0), Some(6.0), 2.0, tf, spread),
                     mk_rad(stops, 8.0, 6.0, 10.0, Some(8.0), Some(4.0), 8.0, tf, spread),
                     mk_rad(stops, 8.0, 6.0, 0.0, None, None, 0.0, tf, spread),
+                    mk_rad(stops, 0.0, 0.0, -2.0, None, None, 0.0, tf, spread),
+                    mk_rad(stops, 0.0, 0.0, 1e-7, None, None, 0.0, tf, spread),
                 ];
-                for (ci, def) in cases.iter().enumerate() {
-                    let s = GradientSampler::new(def, bbox, id, opacity, [0; 4], [24.0, 24.0], &mut slot)
+                for (ci, rg) in cases.iter().enumerate() {
+                    let def = GradientDef::Radial(rg.clone());
+                    let s = GradientSampler::new(&def, bbox, id, opacity, [0; 4], [24.0, 24.0], &mut slot)
                         .expect("valid radial sampler");
                     for y in [0u32, 6, 15] {
                         let mut got: Vec<u8> = seed.iter().copied().cycle().take(mask.len() * 4).collect();
                         let mut want = got.clone();
                         s.composite_row(y, 2, &mask, &mut got);
                         for (i, &cov) in mask.iter().enumerate() {
+                            let ref_col = ref_sample_radial_orig(rg, &ref_lut, ref_last, 2 + i as u32, y);
+                            assert_eq!(s.sample(2 + i as u32, y), ref_col, "sample spread={spread:?} ci={ci} op={opacity} y={y} i={i}");
                             if cov != 0 {
-                                src_over_pixel(&mut want[i * 4..i * 4 + 4], scale_premul(s.sample(2 + i as u32, y), cov));
+                                src_over_pixel(&mut want[i * 4..i * 4 + 4], scale_premul(ref_col, cov));
                             }
                         }
-                        assert_eq!(got, want, "spread={spread:?} ci={ci} opacity={opacity} y={y}");
+                        assert_eq!(got, want, "row spread={spread:?} ci={ci} op={opacity} y={y}");
                     }
                 }
             }
         }
     }
 
-    // Concentric center & outer edge, zero radius, and sub-threshold radius (`a.abs() < 1e-12`).
-    let centered = mk_rad(&opaque, 0.5, 0.5, 10.0, None, None, 0.0, id, SpreadMethod::Pad);
-    let sc = GradientSampler::new(&centered, bbox, id, 1.0, [0; 4], [24.0, 24.0], &mut slot).unwrap();
-    assert_eq!(sc.sample(0, 0), [20, 40, 220, 255]);
-    assert_eq!(sc.sample(10, 0), [240, 80, 10, 255]);
-    assert_eq!(sc.sample(5, 0), [130, 60, 115, 255]);
-    for spread in [SpreadMethod::Repeat, SpreadMethod::Reflect] {
-        let rep = mk_rad(&opaque, 0.5, 0.5, 10.0, None, None, 0.0, id, spread);
-        let sr = GradientSampler::new(&rep, bbox, id, 1.0, [0; 4], [24.0, 24.0], &mut slot).unwrap();
-        assert_eq!(sr.sample(15, 0), [130, 60, 115, 255], "spread={spread:?}");
-        assert_eq!(sr.sample(20, 0), [20, 40, 220, 255], "spread={spread:?}");
-    }
+    // Regression #1: exact cone apex (a = 99, b = 297, c = 891 -> t = -3.0, radius = 0.0) must be
+    // accepted rather than rejected as -4.44e-16 from reciprocal multiplication `(-b ± sq) * inv_a`.
+    let (opaque_lut, opaque_last) = ref_build_lut(&opaque, 1.0);
+    let apex = mk_rad(&opaque, 40.5, 0.5, 4.0, Some(30.5), Some(0.5), 3.0, id, SpreadMethod::Pad);
+    let apex_def = GradientDef::Radial(apex.clone());
+    let sapex = GradientSampler::new(&apex_def, bbox, id, 1.0, [0; 4], [64.0, 64.0], &mut slot).unwrap();
+    let apex_want = ref_sample_radial_orig(&apex, &opaque_lut, opaque_last, 0, 0);
+    assert_eq!(apex_want, [20, 40, 220, 255]);
+    assert_eq!(sapex.sample(0, 0), apex_want);
+    let mut dst_apex = [99u8, 88, 77, 255];
+    sapex.composite_row(0, 0, &[255], &mut dst_apex);
+    assert_eq!(dst_apex, apex_want);
 
-    for r in [0.0f32, -2.0, 1e-7] {
-        let deg = mk_rad(&opaque, 0.0, 0.0, r, None, None, 0.0, id, SpreadMethod::Repeat);
-        let sd = GradientSampler::new(&deg, bbox, id, 1.0, [0; 4], [24.0, 24.0], &mut slot).unwrap();
-        assert_eq!(sd.sample(0, 0), [240, 80, 10, 255], "r={r}");
-        assert_eq!(sd.sample(5, 3), [240, 80, 10, 255], "r={r}");
+    // Regression #2: centered radial LUT boundary (index 804 vs 803 across all spread modes).
+    // Hard stop at 0.7854 splits bucket 803 (803/1023 = 0.78495) from bucket 804 (804/1023 = 0.78592).
+    let hard: Arc<[GradientStop]> = Arc::from([
+        st(0.0, [10, 20, 30, 255]),
+        st(0.7854, [10, 20, 30, 255]),
+        st(0.7854, [240, 200, 10, 255]),
+        st(1.0, [240, 200, 10, 255]),
+    ]);
+    let (hard_lut, hard_last) = ref_build_lut(&hard, 1.0);
+    assert_eq!(hard_lut[803], [10, 20, 30, 255]);
+    assert_eq!(hard_lut[804], [240, 200, 10, 255]);
+    for spread in [SpreadMethod::Pad, SpreadMethod::Repeat, SpreadMethod::Reflect] {
+        let edge = mk_rad(&hard, -0.1397849, 0.5, 11.0, None, None, 0.0, id, spread);
+        let edge_def = GradientDef::Radial(edge.clone());
+        let sedge = GradientSampler::new(&edge_def, bbox, id, 1.0, [0; 4], [24.0, 24.0], &mut slot).unwrap();
+        let edge_want = ref_sample_radial_orig(&edge, &hard_lut, hard_last, 8, 0);
+        assert_eq!(edge_want, [240, 200, 10, 255], "ref spread={spread:?}");
+        assert_eq!(sedge.sample(8, 0), edge_want, "sample spread={spread:?}");
+        let mut dst_edge = [0u8, 0, 0, 255];
+        sedge.composite_row(0, 8, &[255], &mut dst_edge);
+        assert_eq!(dst_edge, edge_want, "row spread={spread:?}");
     }
 
     // Two-circle cone with opaque stops must leave destination pixels intact outside the cone.
     let cone = mk_rad(&opaque, 8.0, 6.0, 10.0, Some(30.0), Some(6.0), 2.0, id, SpreadMethod::Pad);
-    let scone = GradientSampler::new(&cone, bbox, id, 1.0, [0; 4], [64.0, 64.0], &mut slot).unwrap();
+    let cone_def = GradientDef::Radial(cone);
+    let scone = GradientSampler::new(&cone_def, bbox, id, 1.0, [0; 4], [64.0, 64.0], &mut slot).unwrap();
     assert_eq!(scone.sample(50, 6), [0, 0, 0, 0]);
     assert_eq!(scone.sample(30, 50), [0, 0, 0, 0]);
     let mut dst_cone = [11u8, 22, 33, 255, 44, 55, 66, 128];
