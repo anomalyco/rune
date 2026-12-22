@@ -117,7 +117,7 @@ pub fn write_png(
     height: u32,
     rgba: &[u8],
 ) -> std::io::Result<()> {
-    #[cfg(feature = "png")]
+    #[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
     {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
@@ -143,12 +143,16 @@ pub fn write_png(
         })?;
         std::fs::write(path, bytes)
     }
-    #[cfg(all(target_arch = "wasm32", not(feature = "png")))]
+    #[cfg(all(target_arch = "wasm32", any(target_os = "unknown", not(feature = "png"))))]
     {
         let _ = (path, width, height, rgba);
+        #[cfg(target_os = "unknown")]
+        let message = "write_png is unsupported on browser wasm32";
+        #[cfg(not(target_os = "unknown"))]
+        let message = "write_png is unsupported on wasm32 without the `png` feature";
         Err(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
-            "write_png is unsupported on wasm32 without the `png` feature",
+            message,
         ))
     }
 }
