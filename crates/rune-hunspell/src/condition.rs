@@ -128,6 +128,7 @@ pub(crate) struct ConditionPool {
     ops: Vec<CondOp>,
     unicode_classes: Vec<UnicodeClass>,
     classes: Vec<char>,
+    class_chars_used: usize,
 }
 
 impl ConditionPool {
@@ -162,15 +163,13 @@ impl ConditionPool {
                             break;
                         }
                         class_len += 1;
-                        if class_len > MAX_CLASS_CHARS {
+                        if class_len > MAX_CLASS_CHARS || self.class_chars_used >= MAX_CONDITION_POOL {
                             return Err(HunspellError::LimitExceeded);
                         }
+                        self.class_chars_used += 1;
                         if member.is_ascii() {
                             set_ascii(&mut ascii, member as u8);
                         } else {
-                            if self.classes.len() >= MAX_CONDITION_POOL {
-                                return Err(HunspellError::LimitExceeded);
-                            }
                             self.classes.push(member);
                         }
                     }

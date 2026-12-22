@@ -14,6 +14,7 @@ use crate::aff::AffixRule;
 use crate::error::HunspellError;
 use crate::error::MAX_CLASS_CHARS;
 use crate::error::MAX_CONDITION_OPS;
+use crate::error::MAX_CONDITION_POOL;
 
 fn make_rule(cond: Condition) -> AffixRule {
     AffixRule {
@@ -177,7 +178,8 @@ fn literal_hyphen_brackets_duplicates_and_part_boundaries() {
     let open_bracket = pool.parse("[[]", 3).expect("open bracket");
     assert!(pool.matches_prefix(open_bracket, "["));
     assert!(!pool.matches_prefix(open_bracket, "]"));
-    assert!(pool.matches_prefix(pool.parse("]", 4).expect("close lit"), "]"));
+    let close_lit = pool.parse("]", 4).expect("close lit");
+    assert!(pool.matches_prefix(close_lit, "]"));
     let dot_in_class = pool.parse("[.]", 5).expect("dot in class");
     assert!(pool.matches_prefix(dot_in_class, "."));
     assert!(!pool.matches_prefix(dot_in_class, "a"));
@@ -295,4 +297,34 @@ fn strip_ignores_handles_ascii_mixed_and_emptied_classes() {
     assert!(!format!("{:?}", rules[5].cond).is_empty());
     assert!(cloned.matches_prefix(rules[7].cond, "\u{00E9}"));
     assert_eq!(pool.ops[rules[5].cond.offset as usize], cloned.ops[rules[5].cond.offset as usize]);
+}
+
+#[test]
+fn class_pool_limit_counts_ascii_duplicates_and_failed_parses() {
+    let mut pool = ConditionPool::new();
+    let full = format!("[{}]", repeat_char('a', MAX_CLASS_CHARS));
+    for _ in 0..(MAX_CONDITION_POOL / MAX_CLASS_CHARS) {
+        assert!(pool.parse(&full, 1).is_ok());
+    }
+    assert_eq!(pool.class_chars_used, MAX_CONDITION_POOL);
+    assert!(pool.classes.is_empty() && pool.classes.capacity() == 0);
+    assert!(pool.unicode_classes.is_empty() && pool.unicode_classes.capacity() == 0);
+    assert_eq!(pool.parse("[a]", 2), Err(HunspellError::LimitExceeded));
+    assert_eq!(pool.parse("[\u{00E9}]", 3), Err(HunspellError::LimitExceeded));
+    assert_eq!(pool.parse("[]", 4), Err(HunspellError::InvalidCondition { line: 4 }));
+    assert!(pool.parse("a", 5).is_ok());
+
+    let mut partial = ConditionPool::new();
+    assert_eq!(partial.parse("[abc", 6), Err(HunspellError::InvalidCondition { line: 6 }));
+    assert_eq!(partial.class_chars_used, 3);
+    assert_eq!(partial.parse(&format!("[{}]", repeat_char('x', MAX_CLASS_CHARS + 1)), 7), Err(HunspellError::LimitExceeded));
+    assert_eq!(partial.class_chars_used, 3 + MAX_CLASS_CHARS);
+    let cond = partial.parse("[a\u{00AD}]", 8).expect("parse before strip");
+    let used = partial.class_chars_used;
+    let mut rules = [make_rule(cond)];
+    partial.strip_ignores(&mut rules, &['a', '\u{00AD}']);
+    assert_eq!(partial.class_chars_used, used);
+    partial.class_chars_used = MAX_CONDITION_POOL - 1;
+    assert_eq!(partial.parse("[ab", 9), Err(HunspellError::LimitExceeded));
+    assert_eq!(partial.class_chars_used, MAX_CONDITION_POOL);
 }
