@@ -137,3 +137,68 @@ fn a11y_adapter_is_uninhabited_when_disabled_and_runtime_tree_stays_available() 
         "Runtime::accessibility_tree must remain populated regardless of OS adapter feature"
     );
 }
+
+#[test]
+fn a11y_receive_action_dispatches_queued_work_immediately_when_visible() {
+    use super::{A11yReceiveAction, a11y_receive_action};
+
+    for queued in [false, true] {
+        for covered in [false, true] {
+            for sr_covered_dirty in [false, true] {
+                for sr_view_dirty in [false, true] {
+                    let expected = if !queued && !sr_covered_dirty && !sr_view_dirty {
+                        A11yReceiveAction::None
+                    } else if covered {
+                        A11yReceiveAction::CoveredFrame
+                    } else if queued {
+                        A11yReceiveAction::ImmediateDispatchOrRedraw
+                    } else {
+                        A11yReceiveAction::RequestRedraw
+                    };
+                    assert_eq!(
+                        a11y_receive_action(queued, covered, sr_covered_dirty, sr_view_dirty),
+                        expected,
+                        "queued={queued} covered={covered} sr_covered_dirty={sr_covered_dirty} sr_view_dirty={sr_view_dirty}",
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a11y_click_on_linux_caption_close_drains_immediately_without_redraw() {
+    use super::{A11yReceiveAction, a11y_receive_action};
+    use crate::frame::clock::FrameClock;
+    use crate::titlebar::Caption;
+    use crate::titlebar::linux::{ButtonLayout, Sides, WindowState};
+    use crate::window::host::lifecycle::{ShellCloseAction, take_shell_action};
+    use crate::window::step_immediate_input_core;
+
+    let floating = WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: Sides::NONE,
+    };
+    let mut rt = crate::Runtime::new((), |_, _| crate::el().key("root"), (320.0, 200.0), crate::Env::default());
+    rt.set_caption(Some(Caption::own_frame(40.0, ButtonLayout::default(), floating)));
+    rt.frame(0.0);
+
+    assert!(rt.accessibility_action("rune-caption-close", rune_a11y::Action::Click, None));
+    assert!(rt.core().has_input_waiting());
+    assert_eq!(
+        a11y_receive_action(true, false, false, false),
+        A11yReceiveAction::ImmediateDispatchOrRedraw,
+    );
+
+    let now = crate::time::now();
+    let mut clock = FrameClock::new(now);
+    let (core, mut app) = rt.split_mut();
+    assert!(step_immediate_input_core(true, core, &mut app, &mut clock, now, false));
+    assert!(!core.has_input_waiting(), "immediate dispatch must clear queued a11y input");
+    assert_eq!(take_shell_action(core), ShellCloseAction::UserCloseRequest);
+    assert!(!step_immediate_input_core(true, core, &mut app, &mut clock, now, false));
+}

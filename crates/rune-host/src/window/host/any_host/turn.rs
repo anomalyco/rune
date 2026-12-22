@@ -12,7 +12,7 @@ use crate::window::DriverBridge;
 use crate::window::WakeEvent;
 use crate::window::host::{Host, WindowApp};
 use crate::window::state::{Cover, Life, RestEvent, Reveal};
-use crate::window::surface::{BackoffEvent, Redraw, RedrawEffect, RedrawEvent, Win, timer_deadline_core};
+use crate::window::surface::{BackoffEvent, Redraw, RedrawEffect, RedrawEvent, TIMER_FRAME_STALL, Win, timer_deadline_core};
 #[cfg(target_os = "windows")]
 use crate::window::win32::covered_draw::CoveredDrawEvent;
 
@@ -438,6 +438,42 @@ impl Host {
                 self.shell(event_loop);
             }
         }
+        // A Wayland surface whose compositor withholds `wl_surface.frame` never receives
+        // `RedrawRequested` to drain batched input (such as a close-button click). Once
+        // `TIMER_FRAME_STALL` elapses without a redraw, drain queued input directly so shell
+        // requests (including close) execute within a bounded time; if capped chained input still
+        // remains waiting, advance `Redraw::Asked` so `WaitUntil` never spins.
+        if !self.gpu_loss_failed()
+            && !self.life.finished()
+            && !event_loop.exiting()
+            && self
+                .wayland_stalled_input_deadline()
+                .is_some_and(|due| due <= crate::time::now())
+        {
+            let _ = self.run_immediate_dispatch(event_loop);
+            if !self.life.finished()
+                && !event_loop.exiting()
+                && !self.gpu_loss_failed()
+                && self.app.rt().has_input_waiting()
+                && let Some(w) = self.win.as_ref()
+                && matches!(w.redraw.get(), Redraw::Asked { .. })
+            {
+                w.redraw.set(Redraw::Asked { at: crate::time::now() });
+            }
+        }
+    }
+
+    /// Fallback deadline for draining queued user input on a shown, drawable Wayland window whose
+    /// requested redraw has not arrived (`Redraw::Asked`).
+    #[doc(hidden)] pub fn wayland_stalled_input_deadline(&self) -> Option<Instant> {
+        let w = self.shown_win()?;
+        wayland_stalled_input_deadline(
+            self.wayland,
+            self.started,
+            self.life.uncovered() && !w.minimized(),
+            self.app.rt().has_input_waiting(),
+            w.redraw.get(),
+        )
     }
 
     #[doc(hidden)] pub fn about_to_wait_in_turn(&mut self, event_loop: &ActiveEventLoop) -> bool {
@@ -569,6 +605,27 @@ impl Host {
     return win.and_then(|w| w.native.look.deadline(life).filter(|_| !w.minimized()));
     #[cfg(not(target_os = "windows"))]
     { let _ = (win, life); None }
+}
+
+/// Fallback deadline for draining queued user input when a Wayland compositor withholds
+/// `RedrawRequested` (no `wl_surface.frame` callback). Reuses [`TIMER_FRAME_STALL`] (250 ms) so
+/// normal frame-paced input batching stays undisturbed while clicks (including caption close) still
+/// run within a bounded time on a stalled surface. Returns `None` once `has_input` clears so the
+/// loop returns to `ControlFlow::Wait` without spinning.
+#[doc(hidden)] pub fn wayland_stalled_input_deadline(
+    wayland: bool,
+    started: bool,
+    shown_drawable: bool,
+    has_input: bool,
+    redraw: Redraw,
+) -> Option<Instant> {
+    if !(wayland && started && shown_drawable && has_input) {
+        return None;
+    }
+    match redraw {
+        Redraw::Asked { at } => Some(at + TIMER_FRAME_STALL),
+        _ => None,
+    }
 }
 
 /// When a Wayland window's lazy `wl_data_device` teardown grace timer expires.

@@ -201,13 +201,17 @@ fn round_buttons(caption: &Caption, symbol: Color, scale: f32, zoom: f32) -> El 
         .buttons()
         .iter()
         .map(|&button| {
-            row().size(cell, h).center().child(round_button(
-                caption,
-                button,
-                symbol,
-                d,
-                (scale, window),
-            ))
+            row()
+                .key(round_cell_key(button))
+                .size(cell, h)
+                .center()
+                .child(round_button(
+                    caption,
+                    button,
+                    symbol,
+                    d,
+                    (scale, window),
+                ))
         })
         .collect();
     let cells: Vec<El> = if caption.mirrored {
@@ -267,6 +271,17 @@ fn round_button(
     }
 }
 
+/// Stable wrapper-cell key for a Linux round caption button so `ButtonLayout` updates (such as
+/// shrinking from `[Minimize, Maximize, Close]` to `[Close]` or flipping sides) keep each
+/// surviving button's element path and accessibility `NodeId` intact.
+const fn round_cell_key(button: CaptionButton) -> &'static str {
+    match button {
+        CaptionButton::Minimize => "rune-caption-cell-minimize",
+        CaptionButton::Maximize => "rune-caption-cell-maximize",
+        CaptionButton::Close => "rune-caption-cell-close",
+    }
+}
+
 /// A caption button's element, keyed and named for assistive technology: the same on both frames.
 pub fn button_el(caption: &Caption, button: CaptionButton) -> El {
     let (key, label) = match button {
@@ -308,4 +323,50 @@ fn caption_label(label: crate::Label<'_>) -> String {
     crate::labels::named(label)
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| crate::labels::english(label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_pods::titlebar::linux::{ButtonLayout, Sides, WindowState};
+
+    const FLOATING: WindowState = WindowState {
+        maximized: false,
+        full_screen: false,
+        resizable: true,
+        minimizable: true,
+        maximizable: true,
+        tiled: Sides::NONE,
+    };
+
+    #[test]
+    fn round_buttons_key_each_wrapper_cell_distinctly_across_layouts() {
+        let full = Caption::own_frame(40.0, ButtonLayout::default(), FLOATING);
+        let row_full = round_buttons(&full, Color::WHITE, 1.0, 1.0);
+        let full_keys: Vec<(Option<&str>, Option<&str>)> = row_full
+            .children
+            .iter()
+            .map(|cell| (cell.key.as_deref(), cell.children.first().and_then(|b| b.key.as_deref())))
+            .collect();
+        assert_eq!(
+            full_keys,
+            vec![
+                (Some("rune-caption-cell-minimize"), Some("rune-caption-minimize")),
+                (Some("rune-caption-cell-maximize"), Some("rune-caption-maximize")),
+                (Some("rune-caption-cell-close"), Some("rune-caption-close")),
+            ],
+        );
+
+        let close_only = Caption::own_frame(40.0, ButtonLayout::parse("appmenu:close"), FLOATING);
+        let row_close = round_buttons(&close_only, Color::WHITE, 1.0, 1.0);
+        let close_keys: Vec<(Option<&str>, Option<&str>)> = row_close
+            .children
+            .iter()
+            .map(|cell| (cell.key.as_deref(), cell.children.first().and_then(|b| b.key.as_deref())))
+            .collect();
+        assert_eq!(
+            close_keys,
+            vec![(Some("rune-caption-cell-close"), Some("rune-caption-close"))],
+        );
+    }
 }

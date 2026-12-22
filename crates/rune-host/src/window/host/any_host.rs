@@ -78,7 +78,7 @@ mod turn;
 
 #[doc(hidden)] pub use turn::Turn;
 #[cfg(any(test, feature = "test-hooks"))]
-#[doc(hidden)] pub use turn::{queued_input_needs_redraw, quit_hook_core};
+#[doc(hidden)] pub use turn::{queued_input_needs_redraw, quit_hook_core, wayland_stalled_input_deadline};
 use turn::{dxgi_present_deadline, look_deadline, wayland_activation_deadline, wayland_drop_deadline};
 
 impl AnyHost for Host {
@@ -243,6 +243,7 @@ impl AnyHost for Host {
             .chain(self.frame_hold.deadline())
             .chain(wayland_drop_deadline(win))
             .chain(wayland_activation_deadline(win))
+            .chain(self.wayland_stalled_input_deadline())
             .chain(dxgi_present_deadline(win, self.frame_presented.has_pending() || self.after_presented.has_pending_drawable()))
             .chain(win.and_then(|w| w.a11y.as_ref().and_then(crate::a11y_host::Adapter::sync_deadline)))
             .chain(self.window_script_next_at())
