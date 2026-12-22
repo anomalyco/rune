@@ -748,6 +748,7 @@ fn elided_static_text_leaves_inputs_empty_and_secure_unchanged() {
             .role("root_web_area")
             .size(60.0, 240.0)
             .child(field)
+            .child(text("").key("empty-plain").size(60.0, 20.0))
             .child(text("").key("empty").truncate().size(60.0, 20.0))
             .child(
                 text("Very long secret token that must never leak into runs")
@@ -784,9 +785,18 @@ fn elided_static_text_leaves_inputs_empty_and_secure_unchanged() {
 
     let tree = rt.accessibility_tree();
     assert_eq!(count_descendant_role(&tree, find_by_key(&tree, "input").0, Role::TextRun), 0);
-    if let Some((empty_id, _)) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("empty")) {
-        assert_eq!(count_descendant_role(&tree, *empty_id, Role::TextRun), 0);
-    }
+    assert!(!slot_is_elided(&rt, "empty"));
+    let empty_id = find_by_key(&tree, "empty").0;
+    let empty_plain_id = find_by_key(&tree, "empty-plain").0;
+    assert_eq!(
+        count_descendant_role(&tree, empty_id, Role::TextRun),
+        count_descendant_role(&tree, empty_plain_id, Role::TextRun),
+        "empty truncated text must match non-truncated empty text"
+    );
+    assert_runs_valid(&tree, "empty", "");
+    let empty_slot = rt.tree.find_slot(|n| n.key.as_deref() == Some("empty")).unwrap();
+    rt.core_mut().tree.node_mut(empty_slot).set_elided(Some(crate::runtime::Elision::new(0, 0, 0)));
+    assert!(rt.core().a11y_lines(empty_slot).is_none(), "elided empty text must return None");
     let (sec_id, sec_node) = find_by_key(&tree, "secure");
     assert_eq!(sec_node.value(), None);
     assert_eq!(count_descendant_role(&tree, sec_id, Role::TextRun), 0);
