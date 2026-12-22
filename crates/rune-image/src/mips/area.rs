@@ -2,6 +2,12 @@
 //! precomputed 24-bit fixed-point separable filter tables and linear-`u16` strip dyadic `2×`
 //! halving.
 
+mod horiz;
+
+#[allow(unused_imports)]
+pub(crate) use horiz::{horiz_opaque_rgb, horiz_opaque_rgba, horiz_rgba};
+use horiz::{horiz_opaque_linear_u16, horiz_opaque_pixel, horiz_rgba_pixel};
+
 use super::srgb::SRGB;
 use crate::ImageError;
 
@@ -138,107 +144,26 @@ impl AxisWeights {
         let start = span.offset as usize;
         &self.weights[start..start + span.len as usize]
     }
-}
 
-/// Horizontal fixed-point linear-light filter for one opaque pixel row (`[u8; 3]` or `[u8; 4]`).
-#[inline]
-fn horiz_opaque_pixel<P: SourcePixel>(row: &[P], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    let dec = &SRGB.decode_u16;
-    for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
-        let mut r = 0u64;
-        let mut g = 0u64;
-        let mut b = 0u64;
-        let src_slice = &row[span.start as usize..(span.start + span.len) as usize];
-        for (p, &wx) in src_slice.iter().zip(x_weights.weights(span)) {
-            let [pr, pg, pb] = p.rgb();
-            let w = u64::from(wx);
-            r += u64::from(dec[pr as usize]) * w;
-            g += u64::from(dec[pg as usize]) * w;
-            b += u64::from(dec[pb as usize]) * w;
-        }
-        *acc = [
-            ((r + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((g + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((b + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-        ];
+    /// Pre-linearizes an sRGB palette (`1..=256` entries) through `SRGB.decode_u16` once per image.
+    #[cfg(feature = "png")]
+    #[inline]
+    pub(crate) fn linearize_palette(palette: &[[u8; 3]]) -> [[u16; 3]; 256] {
+        horiz::linearize_palette(palette)
     }
-}
 
-/// Horizontal fixed-point linear-light filter for one already-linear `u16` RGB row (from strip
-/// dyadic `2×` pre-halving), avoiding intermediate sRGB encode/decode round-trips.
-#[inline]
-fn horiz_opaque_linear_u16(row: &[[u16; 3]], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
-        let mut r = 0u64;
-        let mut g = 0u64;
-        let mut b = 0u64;
-        let src_slice = &row[span.start as usize..(span.start + span.len) as usize];
-        for (p, &wx) in src_slice.iter().zip(x_weights.weights(span)) {
-            let w = u64::from(wx);
-            r += u64::from(p[0]) * w;
-            g += u64::from(p[1]) * w;
-            b += u64::from(p[2]) * w;
-        }
-        *acc = [
-            ((r + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((g + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-            ((b + WEIGHT_HALF) >> WEIGHT_BITS) as u32,
-        ];
-    }
-}
-
-/// Horizontal fixed-point linear-light filter for one opaque sRGB RGB8 row.
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn horiz_opaque_rgb(row: &[[u8; 3]], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    horiz_opaque_pixel(row, x_weights, horiz);
-}
-
-/// Horizontal fixed-point linear-light filter for one opaque sRGB RGBA8 row (alpha ignored).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn horiz_opaque_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz: &mut [[u32; 3]]) {
-    horiz_opaque_pixel(row, x_weights, horiz);
-}
-
-/// Horizontal fixed-point linear-premultiplied filter for one straight-alpha sRGB RGBA8 row.
-///
-/// Stores `sum(decode_u16 * alpha * wx) >> 17` in `horiz[..3]` (`<= 2.14e9`, fitting `u32` with 7
-/// fractional bits above `decode_u16 * alpha`) and `sum(alpha * wx)` in `horiz[3]` (`<= 4.28e9`).
-#[allow(dead_code)]
-#[inline]
-pub(crate) fn horiz_rgba(row: &[[u8; 4]], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
-    horiz_rgba_pixel::<[u8; 4], false>(row, x_weights, horiz);
-}
-
-#[inline]
-fn horiz_rgba_pixel<P: SourcePixel, const PREMUL: bool>(row: &[P], x_weights: &AxisWeights, horiz: &mut [[u32; 4]]) {
-    let dec = &SRGB.decode_u16;
-    for (&span, acc) in x_weights.spans().iter().zip(horiz.iter_mut()) {
-        let mut r = 0u64;
-        let mut g = 0u64;
-        let mut b = 0u64;
-        let mut a = 0u64;
-        let src_slice = &row[span.start as usize..(span.start + span.len) as usize];
-        for (p, &wx) in src_slice.iter().zip(x_weights.weights(span)) {
-            let pa = u64::from(p.alpha_u8());
-            if pa == 0 {
-                continue;
-            }
-            let [pr, pg, pb] = p.rgb();
-            let aw = pa * u64::from(wx);
-            let rw = if PREMUL { 255u64 * u64::from(wx) } else { aw };
-            r += u64::from(dec[pr as usize]) * rw;
-            g += u64::from(dec[pg as usize]) * rw;
-            b += u64::from(dec[pb as usize]) * rw;
-            a += aw;
-        }
-        *acc = [
-            ((r + (1u64 << 16)) >> 17) as u32,
-            ((g + (1u64 << 16)) >> 17) as u32,
-            ((b + (1u64 << 16)) >> 17) as u32,
-            a as u32,
-        ];
+    /// Horizontal fixed-point linear-light filter for one validated opaque packed indexed row
+    /// (`bit_depth` in `{1, 2, 4, 8}`, MSB-first), matching [`horiz_opaque_rgb`] bit-for-bit.
+    #[cfg(feature = "png")]
+    #[inline]
+    pub(crate) fn horiz_opaque_indexed(
+        &self,
+        row: &[u8],
+        bit_depth: u8,
+        lin_pal: &[[u16; 3]; 256],
+        horiz: &mut [[u32; 3]],
+    ) {
+        horiz::horiz_opaque_indexed(row, bit_depth, lin_pal, self, horiz);
     }
 }
 
