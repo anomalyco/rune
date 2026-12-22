@@ -1,4 +1,4 @@
-use rune::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, Spring, Transition, col, el, row};
+use rune::{Color, Cx, El, Env, Live, Runtime, ScrollSpec, Spring, Transition, col, el, row, text};
 
 /// A tile that lives in the left box (40 pt) or, zoomed, in the right box (160 pt).
 fn view(zoomed: &bool, _: &mut Cx<bool>) -> El {
@@ -734,4 +734,128 @@ fn matched_own_live_scale_and_rotated_source_offset() {
     let (first, rest, _) = fly_offset(&mut rt, "b");
     assert!(jump(first, src) < 1.0, "rotated source keeps own offset and rotation: src={src:?}, first={first:?}");
     assert_eq!(rest, [200.0, 100.0, 40.0, 40.0]);
+}
+
+#[test]
+fn element_info_flying_tracks_matched_launch_and_text_flights() {
+    fn flying_of<S>(rt: &Runtime<S>, key: &str) -> bool {
+        rt.elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some(key) && !e.exiting)
+            .unwrap_or_else(|| panic!("missing element {key:?}"))
+            .flying
+    }
+
+    struct MatchedState {
+        zoomed: bool,
+        in_place: bool,
+    }
+    fn matched_view(s: &MatchedState, _: &mut Cx<MatchedState>) -> El {
+        let tile = |size: f32| {
+            let t = el().key("tile").matched("tile").size(size, size).fill(Color::WHITE);
+            if s.in_place { t.matched_in_place() } else { t }
+        };
+        let mut left = el().key("left").size(100.0, 200.0);
+        let mut right = el().key("right").size(200.0, 200.0);
+        if s.zoomed { right = right.child(tile(160.0)); } else { left = left.child(tile(40.0)); }
+        row().size(300.0, 200.0).child(left).child(right)
+    }
+
+    for (in_place, unclipped, label) in [
+        (false, false, "matched"),
+        (true, false, "matched_in_place"),
+        (false, true, "unclipped_flights"),
+    ] {
+        for reduced in [false, true] {
+            let mut rt = Runtime::new(
+                MatchedState { zoomed: false, in_place },
+                matched_view,
+                (300.0, 200.0),
+                Env::new(true, 1.0),
+            );
+            if reduced { rt.set_system_reduced_motion(true); }
+            rt.frame(0.0);
+            assert!(!flying_of(&rt, "tile"), "{label} (reduced={reduced}) starts at rest");
+            rt.update(|s, tx| {
+                s.zoomed = true;
+                if unclipped { tx.unclipped_flights(); }
+            });
+            let mut airborne = 0usize;
+            for _ in 0..300 {
+                rt.frame(1.0 / 120.0);
+                if flying_of(&rt, "tile") { airborne += 1; }
+                assert!(!flying_of(&rt, "right"), "{label} parent must not report flying");
+            }
+            if reduced {
+                assert_eq!(airborne, 0, "{label} must not report flying under reduced motion");
+            } else {
+                assert!(airborne > 5, "{label} must report flying while airborne (got {airborne})");
+            }
+            assert!(!flying_of(&rt, "tile"), "{label} (reduced={reduced}) clears flying at rest");
+        }
+    }
+
+    fn send_view(sent: &bool, _: &mut Cx<bool>) -> El {
+        let top = col().key("top").w_full().h(80.0).child(
+            if *sent { col().key("dst").child(text("hello").key("body")) } else { el().size(120.0, 24.0) },
+        );
+        let bottom = col().key("bottom").mt(80.0).child(
+            if *sent { el().size(120.0, 24.0) } else { text("hello").key("src") },
+        );
+        col().size(320.0, 260.0).child(top).child(bottom)
+    }
+
+    for reduced in [false, true] {
+        let mut rt = Runtime::new(false, send_view, (320.0, 260.0), Env::new(true, 1.0));
+        if reduced { rt.set_system_reduced_motion(true); }
+        rt.frame(0.0);
+        rt.update(|sent, tx| {
+            *sent = true;
+            tx.launch("src", "dst");
+        });
+        let mut airborne = 0usize;
+        for _ in 0..300 {
+            rt.frame(1.0 / 120.0);
+            if flying_of(&rt, "dst") { airborne += 1; }
+        }
+        if reduced {
+            assert_eq!(airborne, 0, "launch must not report flying under reduced motion");
+        } else {
+            assert!(airborne > 5, "launch must report flying while airborne (got {airborne})");
+        }
+        assert!(!flying_of(&rt, "dst"), "launch (reduced={reduced}) clears flying at rest");
+    }
+
+    for reduced in [false, true] {
+        let mut rt = Runtime::new(false, send_view, (320.0, 260.0), Env::new(true, 1.0));
+        if reduced { rt.set_system_reduced_motion(true); }
+        rt.frame(0.0);
+        rt.update(|sent, tx| {
+            *sent = true;
+            tx.fly_text("src", "body");
+        });
+        let mut airborne = 0usize;
+        let mut saw_synthetic_flying = false;
+        let mut saw_synthetic = false;
+        for _ in 0..300 {
+            rt.frame(1.0 / 120.0);
+            if flying_of(&rt, "body") { airborne += 1; }
+            if let Some(src) = rt.elements().into_iter().find(|e| e.key.as_deref() == Some("flight-source/body")) {
+                saw_synthetic = true;
+                saw_synthetic_flying |= src.flying;
+            }
+        }
+        assert!(saw_synthetic, "fly_text (reduced={reduced}) should run its source entry");
+        if reduced {
+            assert_eq!(airborne, 0, "fly_text destination must not report flying under reduced motion");
+        } else {
+            assert!(airborne > 5, "fly_text destination must report flying while airborne (got {airborne})");
+            assert!(saw_synthetic_flying, "fly_text synthetic flight-source/<key> must keep flying=true");
+        }
+        assert!(!flying_of(&rt, "body"), "fly_text (reduced={reduced}) clears flying at rest");
+        assert!(
+            !rt.elements().iter().any(|e| e.key.as_deref() == Some("flight-source/body")),
+            "fly_text (reduced={reduced}) removes synthetic entry after landing"
+        );
+    }
 }

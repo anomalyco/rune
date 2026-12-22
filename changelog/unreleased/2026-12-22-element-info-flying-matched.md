@@ -1,0 +1,1 @@
+- Runtime: report `ElementInfo::flying` on the destination element of active `El::matched` (including `matched_in_place` and `Tx::unclipped_flights`), `Tx::launch`, and non-reduced-motion `Tx::fly_text` flights, and document `ElementInfo::flying` and `rune_motion::flags::FLYING` (reported by @jojo-chaechae, #11539).
