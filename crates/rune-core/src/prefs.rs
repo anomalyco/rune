@@ -36,9 +36,11 @@
 //! later saves still surface [`PrefsError::StorageBlocked`] and can recover once storage becomes
 //! available. On the web, [`storage_persist`], [`storage_persisted`], and [`storage_estimate`]
 //! expose `navigator.storage` durability and quota queries (returning `None` natively).
+#[cfg(test)]
+#[cfg(feature = "json")]
+use std::collections::BTreeMap;
 #[cfg(feature = "json")]
 use std::{
-    collections::BTreeMap,
     fmt, io,
     path::{Path, PathBuf},
 };
@@ -60,6 +62,8 @@ mod value;
 pub use storage::{StorageEstimate, storage_estimate, storage_persist, storage_persisted};
 #[cfg(feature = "json")]
 pub(crate) use store::StringStore;
+#[cfg(feature = "json")]
+use value::PrefsEntries;
 #[cfg(feature = "json")]
 pub use value::{FromPrefsValue, PrefsValue, ToPrefsValue};
 
@@ -109,7 +113,7 @@ impl std::error::Error for PrefsError {
 /// An app's settings, keyed by name. See the [module docs](self).
 #[derive(Debug)]
 pub struct Prefs {
-    values: BTreeMap<String, Value>,
+    values: PrefsEntries,
     backend: Backend,
     storage_blocked: bool,
     last_save_ok: bool,
@@ -158,8 +162,8 @@ impl Prefs {
         let keyed = store::Keyed::new(store, app_id);
         let (values, storage_blocked, last_save_ok) = match keyed.try_load() {
             Ok(values) => (values.unwrap_or_default(), false, true),
-            Err(PrefsError::StorageBlocked(_)) => (BTreeMap::new(), true, false),
-            Err(_) => (BTreeMap::new(), false, true),
+            Err(PrefsError::StorageBlocked(_)) => (PrefsEntries::new(), true, false),
+            Err(_) => (PrefsEntries::new(), false, true),
         };
         Prefs { values, backend: Backend::Store(keyed), storage_blocked, last_save_ok }
     }
@@ -174,7 +178,7 @@ impl Prefs {
     /// Settings that live only as long as this value, for tests and headless runs.
     pub fn memory() -> Prefs {
         Prefs {
-            values: BTreeMap::new(),
+            values: PrefsEntries::new(),
             backend: Backend::Memory,
             storage_blocked: false,
             last_save_ok: true,
@@ -305,7 +309,7 @@ impl Prefs {
                             self.last_save_ok = true;
                             return Ok(());
                         }
-                        BTreeMap::new()
+                        PrefsEntries::new()
                     }
                 };
                 let key = op.key();
@@ -372,10 +376,10 @@ impl<'a> Mutation<'a> {
     }
 
     /// Applies this single-key delta to `values`, returning `true` when the map needs saving.
-    fn apply(self, values: &mut BTreeMap<String, Value>) -> bool {
+    fn apply(self, values: &mut PrefsEntries) -> bool {
         match self {
             Self::Set(key, value) => {
-                insert_key(values, key, value);
+                values.insert(key, value);
                 true
             }
             Self::Remove(key) => values.remove(key).is_some(),
@@ -384,25 +388,15 @@ impl<'a> Mutation<'a> {
 }
 
 #[cfg(feature = "json")]
-fn insert_key(values: &mut BTreeMap<String, Value>, key: &str, value: Value) {
-    // Overwriting an existing key reuses its owned `String` instead of allocating a new one.
-    if let Some(slot) = values.get_mut(key) {
-        *slot = value;
-    } else {
-        values.insert(key.to_owned(), value);
-    }
-}
-
-#[cfg(feature = "json")]
 fn apply_fallback(
     is_set: bool,
     key: &str,
-    merged: &mut BTreeMap<String, Value>,
-    values: &mut BTreeMap<String, Value>,
+    merged: &mut PrefsEntries,
+    values: &mut PrefsEntries,
 ) {
     if is_set {
         if let Some(value) = merged.remove(key) {
-            insert_key(values, key, value);
+            values.insert(key, value);
         }
     } else {
         values.remove(key);
@@ -420,11 +414,11 @@ fn unsupported_file_error() -> PrefsError {
 
 #[cfg(feature = "json")]
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
-fn load(_path: &Path) -> BTreeMap<String, Value> { BTreeMap::new() }
+fn load(_path: &Path) -> PrefsEntries { PrefsEntries::new() }
 
 #[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn load(path: &Path) -> BTreeMap<String, Value> {
+fn load(path: &Path) -> PrefsEntries {
     try_load_shared(path).ok().flatten().unwrap_or_default()
 }
 
@@ -513,7 +507,7 @@ fn quarantine_corrupt_file(path: &Path, bytes: &[u8], _lock: &WriteLock) -> io::
 fn read_file_map_locked(
     path: &Path,
     lock: &WriteLock,
-) -> io::Result<Option<BTreeMap<String, Value>>> {
+) -> io::Result<Option<PrefsEntries>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -528,7 +522,7 @@ fn read_file_map_locked(
 
 #[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn try_load_shared(path: &Path) -> io::Result<Option<BTreeMap<String, Value>>> {
+fn try_load_shared(path: &Path) -> io::Result<Option<PrefsEntries>> {
     let lock = acquire_read_lock(path)?;
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
@@ -569,7 +563,7 @@ fn is_quota_io_error(err: &io::Error) -> bool {
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 fn mutate_file(
     path: &Path,
-    values: &mut BTreeMap<String, Value>,
+    values: &mut PrefsEntries,
     op: Mutation<'_>,
 ) -> Result<(), PrefsError> {
     if matches!(&op, Mutation::Remove(_))
@@ -599,7 +593,7 @@ fn mutate_file(
                 values.clear();
                 return Ok(());
             }
-            BTreeMap::new()
+            PrefsEntries::new()
         }
     };
     let key = op.key();
@@ -629,7 +623,7 @@ fn mutate_file(
 
 #[cfg(feature = "json")]
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
-fn clear_file(path: &Path, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
+fn clear_file(path: &Path, values: &PrefsEntries) -> Result<(), PrefsError> {
     if matches!(path.try_exists(), Ok(false)) {
         return Ok(());
     }
@@ -678,3 +672,8 @@ mod tests;
 #[cfg(test)]
 #[path = "prefs_storage_tests.rs"]
 mod storage_tests;
+
+#[cfg(test)]
+#[cfg(feature = "json")]
+#[path = "prefs_fast_tests.rs"]
+mod fast_tests;

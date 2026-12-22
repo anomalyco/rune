@@ -2,12 +2,10 @@
 //! web, behind [`StringStore`] so its loading, saving and corrupt-entry recovery are tested
 //! everywhere.
 
-use std::{collections::BTreeMap, fmt, io};
-
-use rune_json::Value;
+use std::{fmt, io};
 
 use super::PrefsError;
-use super::value::{parse_map_str, write_map_compact};
+use super::value::{PrefsEntries, parse_map_str, write_map_compact};
 
 /// A string key-value store the settings' JSON lives in, as the web's `Storage` is.
 pub(crate) trait StringStore {
@@ -44,7 +42,7 @@ impl Keyed {
 
     /// Reads the stored settings, returning `Ok(None)` when absent or after moving a corrupt entry
     /// to `<key>.bad`, and `Err` when the backing store refuses reads or the `.bad` backup fails.
-    pub(super) fn try_load(&self) -> Result<Option<BTreeMap<String, Value>>, PrefsError> {
+    pub(super) fn try_load(&self) -> Result<Option<PrefsEntries>, PrefsError> {
         let text = match self.store.get(&self.key)? {
             Some(text) => text,
             None => return Ok(None),
@@ -59,13 +57,13 @@ impl Keyed {
     }
 
     /// Writes all of `values` as the entry, whole.
-    pub(super) fn save(&self, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
+    pub(super) fn save(&self, values: &PrefsEntries) -> Result<(), PrefsError> {
         let json = write_map_compact(values)?;
         self.store.set(&self.key, &json)
     }
 
     /// Quarantines any pre-existing corrupt entry to `<key>.bad`, then writes the cleared map.
-    pub(super) fn clear(&self, values: &BTreeMap<String, Value>) -> Result<(), PrefsError> {
+    pub(super) fn clear(&self, values: &PrefsEntries) -> Result<(), PrefsError> {
         drop(self.try_load()?);
         self.save(values)
     }
