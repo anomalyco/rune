@@ -238,9 +238,14 @@ impl Host {
         l.stop_pacing();
         let shown = self.life.shown();
         l.first_frame.skipped(crate::time::now());
-        // Covered by other windows, it still draws what changed, later (`CoveredDraw`).
+        // Covered by other windows, it still draws what changed, later (`CoveredDraw`),
+        // except while the Windows session is locked or detached.
         #[cfg(target_os = "windows")]
-        if shown && self.life.covered() && !l.minimized() {
+        if shown
+            && self.life.covered()
+            && !l.minimized()
+            && !crate::platform::win32::session_lock::is_session_inactive()
+        {
             l.covered_draw = l
                 .covered_draw
                 .step(CoveredDrawEvent::Asked(crate::time::now()));

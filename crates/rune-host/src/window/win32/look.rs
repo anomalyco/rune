@@ -87,6 +87,11 @@ impl crate::window::host::Host {
         let Some(w) = self.win.as_mut() else { return };
         if w.minimized() { return; }
         let now = crate::time::now();
+        if crate::platform::win32::session_lock::is_session_inactive() {
+            w.covered_draw = super::covered_draw::CoveredDraw::Current;
+            self.look_found(false, false, now);
+            return;
+        }
         let (look, effect) = w.native.look.step(LookEvent::Frame { now });
         w.native.look = look;
         if effect == LookEffect::None { return; }
