@@ -51,6 +51,8 @@ mod decode;
     all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "gif", feature = "webp"))
 ))]
 mod frames;
+#[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown"))))]
+mod frames_tests;
 #[cfg(all(test, not(all(target_arch = "wasm32", target_os = "unknown")), feature = "gif"))]
 mod pause_tests;
 #[cfg(any(
