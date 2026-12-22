@@ -21,7 +21,7 @@ const MAX_INTERNAL: usize = 32;
 }
 
 /// Checked addition for row counts so RLE runs and subtree summaries never wrap on 32-bit targets.
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[inline]
 #[doc(hidden)] pub fn checked_count_add(a: usize, b: usize) -> usize {
     match a.checked_add(b) {

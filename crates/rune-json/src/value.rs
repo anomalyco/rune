@@ -376,7 +376,7 @@ impl Index<usize> for Value {
 
 impl IndexMut<&str> for Value {
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn index_mut(&mut self, key: &str) -> &mut Self::Output {
         if matches!(self, Self::Null) {
             *self = Self::Object(Vec::new());
@@ -399,7 +399,7 @@ impl IndexMut<&str> for Value {
 
 impl IndexMut<usize> for Value {
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn index_mut(&mut self, index: usize) -> &mut Self::Output {
         match self {
             Self::Array(items) => &mut items[index],
@@ -421,14 +421,14 @@ const fn kind_name(kind: Kind) -> &'static str {
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn panic_index_str(kind: Kind, key: &str) -> ! {
     panic!("cannot access key {key:?} in JSON {}", kind_name(kind));
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn panic_index_usize(kind: Kind, index: usize) -> ! {
     panic!("cannot access index {index} in JSON {}", kind_name(kind));
 }

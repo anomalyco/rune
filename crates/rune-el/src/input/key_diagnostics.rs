@@ -106,7 +106,7 @@ fn env_strict_keys() -> bool {
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn panic_on_duplicates(duplicates: &[DuplicateKey]) -> ! {
     let first = &duplicates[0];
     let extra = duplicates.len().saturating_sub(1);
@@ -204,7 +204,7 @@ impl KeyDiagnostics {
     }
 
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn record_duplicates(&mut self, duplicates: Vec<DuplicateKey>) {
         if !duplicates.is_empty() {
             self.record_duplicates_cold(duplicates);
@@ -212,7 +212,7 @@ impl KeyDiagnostics {
     }
 
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn record_virtual_duplicates(
         &mut self,
         parent_path: &str,
@@ -238,7 +238,7 @@ impl KeyDiagnostics {
 
     #[cold]
     #[inline(never)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn record_duplicates_cold(&mut self, duplicates: Vec<DuplicateKey>) {
         if let Some(warnings) = self.warnings.as_mut() {
             warnings.extend(duplicates.iter().map(|d| d.message.clone()));

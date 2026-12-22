@@ -29,7 +29,7 @@ pub const GPU_IMAGE_COPY_ON_GROW: bool = !cfg!(target_vendor = "apple");
 /// ([`Renderer::set_format`]) over their `try_*` forms.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn shader_panic(error: ShaderError) -> ! {
     panic!("{error}")
 }

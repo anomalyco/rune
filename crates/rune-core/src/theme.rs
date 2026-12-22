@@ -258,7 +258,7 @@ impl Theme {
 
     /// A colour token for the current blend mode ([`blends_srgb`]): as authored when blending in
     /// sRGB, re-solved over the theme's `blend.over` when blending linearly. Panics naming the closest tokens when it is missing.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn color(&self, name: &str) -> Color {
         match self.try_color(name) {
             Some(c) => c,
@@ -268,7 +268,7 @@ impl Theme {
 
     #[cold]
     #[inline(never)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn missing_color(&self, name: &str) -> ! {
         let tail = name.rsplit_once('-').map_or(name, |(_, t)| t);
         let mut near: Vec<&String> = self.colors.keys().filter(|k| k.contains(tail)).collect();
@@ -287,7 +287,7 @@ impl Theme {
         self.blend_bg.map_or(c, |bg| for_blend(c, bg))
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn num(&self, name: &str) -> f32 {
         match self.numbers.get(name) {
             Some(&n) => n,
@@ -297,7 +297,7 @@ impl Theme {
 
     #[cold]
     #[inline(never)]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn missing_number(&self, name: &str) -> ! {
         panic!("theme {:?} has no number {name:?}", self.name)
     }

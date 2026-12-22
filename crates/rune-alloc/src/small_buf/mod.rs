@@ -179,7 +179,7 @@ impl<T, const N: usize> SmallBuf<T, N> {
 
     /// Removes and returns the element at `index`, preserving order.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn remove(&mut self, index: usize) -> T {
         match &mut self.0 {
             SmallBufRepr::Inline { buf, len } => remove_inline(buf, len, index),
@@ -190,7 +190,7 @@ impl<T, const N: usize> SmallBuf<T, N> {
     /// Removes and returns the element at `index`, swapping the last element
     /// into its slot in `O(1)` time.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn swap_remove(&mut self, index: usize) -> T {
         match &mut self.0 {
             SmallBufRepr::Inline { buf, len } => swap_remove_inline(buf, len, index),
@@ -227,7 +227,7 @@ impl<T, const N: usize> SmallBuf<T, N> {
 
     /// Reserves capacity for at least `additional` more elements.
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         if let Err(err) = self.try_reserve(additional) {
             alloc_failed(err);
@@ -412,7 +412,7 @@ impl<T, const N: usize> Index<usize> for SmallBuf<T, N> {
     type Output = T;
 
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn index(&self, index: usize) -> &T {
         let Some(item) = self.get(index) else {
             index_bounds_panic();
@@ -423,7 +423,7 @@ impl<T, const N: usize> Index<usize> for SmallBuf<T, N> {
 
 impl<T, const N: usize> IndexMut<usize> for SmallBuf<T, N> {
     #[inline]
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     fn index_mut(&mut self, index: usize) -> &mut T {
         let Some(item) = self.get_mut(index) else {
             index_bounds_panic();
@@ -487,35 +487,35 @@ impl<T, const N: usize> FromIterator<T> for SmallBuf<T, N> {
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn alloc_failed(err: TryReserveError) -> ! {
     panic!("SmallBuf allocation failed: {err}");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn capacity_overflow_panic() -> ! {
     panic!("SmallBuf capacity overflow");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn index_bounds_panic() -> ! {
     panic!("SmallBuf index out of bounds");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn index_out_of_bounds(kind: &str, index: usize, len: usize) -> ! {
     panic!("{kind} index (is {index}) should be < len (is {len})");
 }
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn empty_active_slot() -> ! {
     panic!("SmallBuf active slot must be occupied");
 }
@@ -541,7 +541,7 @@ fn try_spill_inline<T>(
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn spill_inline_or_panic<T>(buf: &mut [Option<T>], len: &mut usize, capacity: usize) -> Vec<T> {
     match try_spill_inline(buf, len, capacity) {
         Ok(vec) => vec,
@@ -570,7 +570,7 @@ fn try_reserve_spill_inline<T>(
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn remove_inline<T>(buf: &mut [Option<T>], len: &mut usize, index: usize) -> T {
     let old_len = *len;
     if index >= old_len {
@@ -585,7 +585,7 @@ fn remove_inline<T>(buf: &mut [Option<T>], len: &mut usize, index: usize) -> T {
 }
 
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn swap_remove_inline<T>(buf: &mut [Option<T>], len: &mut usize, index: usize) -> T {
     let old_len = *len;
     if index >= old_len {

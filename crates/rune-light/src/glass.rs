@@ -776,7 +776,7 @@ impl GlassRenderer {
 /// `#[track_caller]` still reports the `render` call site.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn capacity_panic(err: &GlassCapacityError) -> ! {
     panic!("{err}");
 }

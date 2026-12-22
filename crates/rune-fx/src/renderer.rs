@@ -304,7 +304,7 @@ impl Globals {
 /// cold, outlined tail of [`FxRenderer::with_pipeline_cache`].
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn storage_buffers_unsupported(allowed: u32) -> ! {
     panic!("{}", FxUnsupported::StorageBuffers { needed: crate::support::FRAGMENT_STORAGE_BUFFERS, allowed })
 }

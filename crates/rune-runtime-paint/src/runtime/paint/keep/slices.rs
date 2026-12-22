@@ -31,13 +31,13 @@ fn range_of(a: [u32; 2]) -> Range<usize> {
 }
 
 /// Resolves the previous-frame base-stream output slices for `was` from `PaintKeep`.
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 #[doc(hidden)] pub fn prev_paint_slices<'a>(paint: &'a PaintState, was: PaintRec) -> PrevPaintSlices<'a> {
     prev_paint_slices_in(paint.keep.or_init(), was)
 }
 
 #[inline(always)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn prev_paint_slices_in<'a>(k: &'a PaintKeep, was: PaintRec) -> PrevPaintSlices<'a> {
     debug_assert_eq!(was.capture_slot(), 0);
     let ex = &k.prev_rec_extras;

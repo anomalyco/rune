@@ -35,7 +35,7 @@ fn try_encode_node(idx: usize) -> Option<NonZeroU32> {
 }
 
 #[inline]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn encode_modal(idx: usize) -> NonZeroU32 {
     try_encode_node(idx).expect("active modal node index fits in NonZeroU32")
 }

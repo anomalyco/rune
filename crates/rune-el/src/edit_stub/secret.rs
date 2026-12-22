@@ -19,7 +19,7 @@ const _: () = assert!(STATIC_BULLETS.len() == STATIC_BULLET_COUNT * '•'.len_ut
 
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn capacity_overflow() -> ! {
     panic!("SecretString capacity overflow")
 }
@@ -103,7 +103,7 @@ impl SecretString {
         }
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn replace_range(&mut self, range: Range<usize>, replacement: &str) {
         assert!(
             range.start <= range.end && range.end <= self.buf.len(),
@@ -124,7 +124,7 @@ impl SecretString {
         self.buf = next;
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn push_str(&mut self, s: &str) {
         if s.is_empty() {
             return;
@@ -144,14 +144,14 @@ impl SecretString {
         self.buf = next;
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn push(&mut self, ch: char) {
         let mut enc = WipeUtf8([0u8; 4]);
         let s = ch.encode_utf8(&mut enc.0);
         self.push_str(s);
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         let Some(needed) = self.buf.len().checked_add(additional) else {
             capacity_overflow();
@@ -166,7 +166,7 @@ impl SecretString {
         self.buf = next;
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn truncate(&mut self, new_len: usize) {
         if new_len < self.buf.len() {
             self.replace_range(new_len..self.buf.len(), "");

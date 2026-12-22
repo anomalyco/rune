@@ -215,7 +215,7 @@ impl RuntimeCore {
         self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.allowed(i))
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn content_of(&self, i: usize) -> &str {
         self.tree.node(i).text().map_or("", |t| t.content_str())
     }

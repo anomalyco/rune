@@ -81,7 +81,7 @@ impl<K, S> FlatSet<K, S> {
     }
 
     /// Reserves capacity for at least `additional` more elements.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn reserve(&mut self, additional: usize) {
         self.map.reserve(additional);
     }

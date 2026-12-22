@@ -304,7 +304,7 @@ impl FromStr for Chord {
 /// Panics, at the app's line, on a keybind literal that doesn't parse.
 #[cold]
 #[inline(never)]
-#[track_caller]
+#[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
 fn bad_literal(e: &ChordError) -> ! {
     panic!("{e}")
 }
@@ -321,7 +321,7 @@ pub struct Keybind {
 impl Keybind {
     /// A keybind from a literal in the app's code. Panics if it doesn't parse; parse user
     /// input (a settings file) with `str::parse` instead.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn new(spec: &str) -> Self {
         // A `match`, not `unwrap_or_else`: a closure would drop `#[track_caller]` and report
         // this line instead of the caller's.
@@ -332,7 +332,7 @@ impl Keybind {
     }
 
     /// These chords instead on `platform`. Panics if `spec` doesn't parse, as `new` does.
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     pub fn on(self, platform: KeyPlatform, spec: &str) -> Self {
         let chords = match parse_list(spec) {
             Ok(chords) => chords,

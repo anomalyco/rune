@@ -83,12 +83,12 @@ impl RuntimeCore {
             && !self.commit.virtuals.get(list_path).is_some_and(|v| v.selection.scope.inert)
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn offscreen_text(&self, vi: usize, ti: usize) -> &OffscreenText {
         &self.commit.virtuals.iter().nth(vi).unwrap().1.selection.pins.texts()[ti]
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn end_path(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => &self.tree.node(i).path,
@@ -96,7 +96,7 @@ impl RuntimeCore {
         }
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn end_content(&self, end: EndRef) -> &str {
         match end {
             EndRef::Mounted(i) => self.content_of(i),
@@ -104,7 +104,7 @@ impl RuntimeCore {
         }
     }
 
-    #[track_caller]
+    #[cfg_attr(any(debug_assertions, not(target_arch = "wasm32")), track_caller)]
     #[doc(hidden)] pub fn end_group_path(&self, end: EndRef) -> Option<&str> {
         match end {
             EndRef::Mounted(i) => self.group_of(i).map(|g| self.tree.node(g).path.as_str()),
