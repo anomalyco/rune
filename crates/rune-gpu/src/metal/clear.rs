@@ -611,7 +611,7 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
             return;
         }
         let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(copy_h);
-        let mut scratch = vec![0u8; row_bytes * strip_rows];
+        let mut scratch = Vec::<u8>::with_capacity(row_bytes * strip_rows);
         let buf_mut = scratch.as_mut_ptr().cast::<core::ffi::c_void>();
         let buf_const = buf_mut.cast_const();
         for y in (0..copy_h).step_by(strip_rows) {
@@ -620,13 +620,16 @@ pub(super) fn copy_shared_texture_rows(src: &TextureRaw, dst: &TextureRaw, rows:
                 origin: MTLOrigin { x: 0, y, z: 0 },
                 size: MTLSize { width, height: h, depth: 1 },
             };
-            // SAFETY: both `src_raw` and `dst_raw` are idle `Shared` 2D textures matching
-            // `row_bytes * h <= scratch.len()`, and `region` is bounded by both extents.
+            // SAFETY: both `src_raw` and `dst_raw` are idle `Shared` 2D textures with `region`
+            // within both mip-0 extents; `scratch` stays alive across the loop with
+            // `h * row_bytes <= scratch.capacity()` writable uninitialized bytes, and `get_bytes`
+            // initializes those `h * row_bytes` bytes before `replace_region` reads only them.
             unsafe {
                 src_raw.get_bytes(buf_mut, row_bytes, 0, region, 0, 0);
                 dst_raw.replace_region(region, 0, 0, buf_const, row_bytes, 0);
             }
         }
+        drop(scratch);
         if copy_h < dst_h {
             let zero_ptr = zero_ptr();
             for y in (copy_h..dst_h).step_by(zero_strip) {
@@ -692,7 +695,7 @@ pub(super) fn copy_shared_texture_rect(
     let Some(row_bytes) = uw.checked_mul(block as usize) else { return false };
     if row_bytes == 0 || row_bytes > ZEROS { return false; }
     let strip_rows = (ZEROS / row_bytes).clamp(1, 64).min(uh);
-    let mut scratch = vec![0u8; row_bytes * strip_rows];
+    let mut scratch = Vec::<u8>::with_capacity(row_bytes * strip_rows);
     let buf_mut = scratch.as_mut_ptr().cast::<core::ffi::c_void>();
     let buf_const = buf_mut.cast_const();
     for dy in (0..uh).step_by(strip_rows) {
@@ -702,11 +705,14 @@ pub(super) fn copy_shared_texture_rect(
             size: MTLSize { width: uw, height: h, depth: 1 },
         };
         // SAFETY: `src_raw` is GPU-read-only Shared memory, `dst_raw` is idle Shared memory,
-        // `region` is in bounds of both mip-0 extents, and `h * row_bytes <= scratch.len()`.
+        // `region` is in bounds of both mip-0 extents, `scratch` stays alive across the loop with
+        // `h * row_bytes <= scratch.capacity()` writable uninitialized bytes, and `get_bytes`
+        // initializes those `h * row_bytes` bytes before `replace_region` reads only them.
         unsafe {
             src_raw.get_bytes(buf_mut, row_bytes, 0, region, 0, 0);
             dst_raw.replace_region(region, 0, 0, buf_const, row_bytes, 0);
         }
     }
+    drop(scratch);
     true
 }

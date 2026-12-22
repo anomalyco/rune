@@ -631,17 +631,18 @@ impl Dx12PipelineCache {
             return None;
         }
         let total = DX12_PIPELINE_CACHE_HEADER_LEN.checked_add(size)?;
-        let mut out = vec![0u8; total];
-        // SAFETY: `out[DX12_PIPELINE_CACHE_HEADER_LEN..]` is a writable `size`-byte slice matching
-        // `GetSerializedSize` under the same mutex lock.
+        let mut out = Vec::<u8>::new();
+        out.try_reserve_exact(total).ok()?;
+        // SAFETY: `total` bytes are reserved (`size >= 1`), `state.raw` is locked by `self.inner`,
+        // and `Serialize` writes `body[..size]` on success before hashing, copying `header`, and `set_len`.
         unsafe {
-            state
-                .raw
-                .Serialize(&mut out[DX12_PIPELINE_CACHE_HEADER_LEN..])
+            let base = out.as_mut_ptr();
+            let body = base.add(DX12_PIPELINE_CACHE_HEADER_LEN);
+            if (state.raw.as_com().vtbl().Serialize)(state.raw.as_raw(), body.cast(), size).is_err() { return None; }
+            let header = encode_header(&self.identity, std::slice::from_raw_parts(body.cast_const(), size))?;
+            std::ptr::copy_nonoverlapping(header.as_ptr(), base, DX12_PIPELINE_CACHE_HEADER_LEN);
+            out.set_len(total);
         }
-        .ok()?;
-        let header = encode_header(&self.identity, &out[DX12_PIPELINE_CACHE_HEADER_LEN..])?;
-        out[..DX12_PIPELINE_CACHE_HEADER_LEN].copy_from_slice(&header);
         Some(out)
     }
 }

@@ -409,10 +409,16 @@ impl Device {
             // SAFETY: two-call query on live `cache`.
             vk_ok(unsafe { (self.get_pipeline_cache_data)(self.handle, cache, &mut len, ptr::null_mut()) })?;
             if len == 0 { return Ok(Vec::new()); }
-            let mut out = vec![0u8; len];
-            // SAFETY: `out` has capacity `len`.
+            let cap = len;
+            let mut out = Vec::<u8>::with_capacity(cap);
+            // SAFETY: `out` has `cap` writable uninitialized bytes (`cap == len > 0`) on live `cache`.
             let res = unsafe { (self.get_pipeline_cache_data)(self.handle, cache, &mut len, out.as_mut_ptr().cast()) };
-            if res == Result::SUCCESS { out.truncate(len); return Ok(out); }
+            if res == Result::SUCCESS {
+                if len > cap { return Err(Result::ERROR_UNKNOWN); }
+                // SAFETY: `vkGetPipelineCacheData` returned `SUCCESS` and initialized `len <= cap` bytes.
+                unsafe { out.set_len(len); }
+                return Ok(out);
+            }
             if res != Result::INCOMPLETE { return Err(res); }
         }
     }
@@ -795,5 +801,69 @@ mod tests {
             unsafe { dev.allocate_command_buffers_into(&CommandBufferAllocateInfo { command_buffer_count: 2, ..Default::default() }, &mut [CommandBuffer::null(); 1]) }
         }));
         assert!(ds_empty.is_ok() && cb_empty.is_ok() && ds_err.is_err() && cb_err.is_err());
+    }
+    #[test]
+    fn get_pipeline_cache_data_handles_empty_shrink_incomplete_overflow_and_error() {
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        static RETRIES: AtomicUsize = AtomicUsize::new(0);
+        unsafe extern "system" fn fake_get(
+            _: DeviceHandle,
+            cache: PipelineCache,
+            size: *mut usize,
+            data: *mut c_void,
+        ) -> Result {
+            if data.is_null() {
+                let n = match cache.as_raw() {
+                    0 => 0,
+                    1 => 5,
+                    2 => 8,
+                    3 => if RETRIES.load(Ordering::Relaxed) == 0 { 3 } else { 6 },
+                    4 => 4,
+                    5 => 4,
+                    _ => return Result::ERROR_DEVICE_LOST,
+                };
+                // SAFETY: caller passes a valid writable `size` out-pointer.
+                unsafe { *size = n; }
+                return Result::SUCCESS;
+            }
+            // SAFETY: caller passes `size` initialized to `data`'s writable byte capacity.
+            let cap = unsafe { *size };
+            let src: &[u8] = match cache.as_raw() {
+                1 => b"abcde",
+                2 => b"xyz",
+                3 => {
+                    if RETRIES.fetch_add(1, Ordering::Relaxed) == 0 { return Result::INCOMPLETE; }
+                    b"123456"
+                }
+                4 => {
+                    // SAFETY: `size` is a valid writable out-pointer; simulate buggy `len > cap`.
+                    unsafe { *size = cap + 1; }
+                    return Result::SUCCESS;
+                }
+                5 => return Result::ERROR_OUT_OF_HOST_MEMORY,
+                _ => return Result::ERROR_DEVICE_LOST,
+            };
+            if cap < src.len() { return Result::ERROR_INITIALIZATION_FAILED; }
+            // SAFETY: `data` points to `cap >= src.len()` writable bytes disjoint from `src`.
+            unsafe {
+                ptr::copy_nonoverlapping(src.as_ptr(), data.cast::<u8>(), src.len());
+                *size = src.len();
+            }
+            Result::SUCCESS
+        }
+        RETRIES.store(0, Ordering::Relaxed);
+        let mut dev = dummy_dev();
+        dev.get_pipeline_cache_data = fake_get;
+        // SAFETY: `fake_get` implements the two-call `vkGetPipelineCacheData` contract for modes 0..=6.
+        unsafe {
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(0)), Ok(Vec::new()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(1)), Ok(b"abcde".to_vec()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(2)), Ok(b"xyz".to_vec()));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(3)), Ok(b"123456".to_vec()));
+            assert_eq!(RETRIES.load(Ordering::Relaxed), 2);
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(4)), Err(Result::ERROR_UNKNOWN));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(5)), Err(Result::ERROR_OUT_OF_HOST_MEMORY));
+            assert_eq!(dev.get_pipeline_cache_data(PipelineCache::from_raw(6)), Err(Result::ERROR_DEVICE_LOST));
+        }
     }
 }

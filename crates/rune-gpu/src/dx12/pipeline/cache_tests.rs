@@ -438,3 +438,220 @@ fn epoch_probe_and_label_parsing_and_registry_lifecycle() {
     assert_eq!(probe_b2.get_data(), None);
     unregister_epoch(dev_a, 0, &Arc::downgrade(&zero_counter));
 }
+
+#[test]
+#[allow(unsafe_code)]
+fn get_data_serializes_unzeroed_envelope_and_handles_edge_cases() {
+    use std::ffi::c_void;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU32;
+
+    use rune_core::com::{ComServer, iunknown_vtbl_for_slot};
+
+    use super::LibraryState;
+    use crate::win_com::d3d12::{
+        ID3D12DeviceChildVtbl, ID3D12ObjectVtbl, ID3D12PipelineLibrary, ID3D12PipelineLibraryVtbl,
+    };
+    use crate::win_com::{ComPtr, Guid};
+
+    #[repr(C)]
+    struct FakeLibrary {
+        vtable: *const ID3D12PipelineLibraryVtbl,
+        refs: AtomicU32,
+        reported_size: usize,
+        payload: Vec<u8>,
+        result: HResult,
+        size_calls: Arc<AtomicU32>,
+        serialize_calls: Arc<AtomicU32>,
+        drops: Arc<AtomicU32>,
+    }
+
+    impl Drop for FakeLibrary {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    // SAFETY: `FakeLibrary` is `#[repr(C)]` with its COM vtable pointer at slot 0, allocated via
+    // `Box::into_raw` with initial refcount 1, and exposes no extra interfaces.
+    unsafe impl ComServer for FakeLibrary {
+        fn ref_count(&self) -> &AtomicU32 {
+            &self.refs
+        }
+
+        unsafe fn query_interface(_this: *mut Self, _iid: &Guid) -> Option<*mut c_void> {
+            None
+        }
+    }
+
+    unsafe extern "system" fn set_private_data_interface(
+        _: *mut c_void,
+        _: *const Guid,
+        _: *mut c_void,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn set_name(_: *mut c_void, _: *const u16) -> HResult {
+        HResult::S_OK
+    }
+    unsafe extern "system" fn get_device(
+        _: *mut c_void,
+        _: *const Guid,
+        _: *mut *mut c_void,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn store_pipeline(
+        _: *mut c_void,
+        _: *const u16,
+        _: *mut c_void,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn load_graphics(
+        _: *mut c_void,
+        _: *const u16,
+        _: *const D3D12_GRAPHICS_PIPELINE_STATE_DESC,
+        _: *const Guid,
+        _: *mut *mut c_void,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn load_compute(
+        _: *mut c_void,
+        _: *const u16,
+        _: *const D3D12_COMPUTE_PIPELINE_STATE_DESC,
+        _: *const Guid,
+        _: *mut *mut c_void,
+    ) -> HResult {
+        HResult::E_NOTIMPL
+    }
+    unsafe extern "system" fn get_serialized_size(this: *mut c_void) -> usize {
+        // SAFETY: `this` is a live `FakeLibrary` pointer owned by `Dx12PipelineCache`.
+        let lib = unsafe { &*this.cast::<FakeLibrary>() };
+        lib.size_calls.fetch_add(1, Ordering::Relaxed);
+        lib.reported_size
+    }
+    unsafe extern "system" fn serialize(
+        this: *mut c_void,
+        data: *mut c_void,
+        data_size_in_bytes: usize,
+    ) -> HResult {
+        // SAFETY: `this` is a live `FakeLibrary` pointer owned by `Dx12PipelineCache`.
+        let lib = unsafe { &*this.cast::<FakeLibrary>() };
+        lib.serialize_calls.fetch_add(1, Ordering::Relaxed);
+        if data.is_null() || data_size_in_bytes != lib.reported_size {
+            return HResult::E_INVALIDARG;
+        }
+        if lib.result.is_err() {
+            return lib.result;
+        }
+        if data_size_in_bytes != lib.payload.len() {
+            return HResult::E_INVALIDARG;
+        }
+        // SAFETY: `get_data` passes `data` with `data_size_in_bytes` writable bytes disjoint from `payload`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(lib.payload.as_ptr(), data.cast::<u8>(), data_size_in_bytes);
+        }
+        lib.result
+    }
+
+    static FAKE_VTBL: ID3D12PipelineLibraryVtbl = ID3D12PipelineLibraryVtbl {
+        base: ID3D12DeviceChildVtbl {
+            base: ID3D12ObjectVtbl {
+                base: iunknown_vtbl_for_slot::<FakeLibrary, 0>(),
+                _pad_3_4: [0; 2],
+                SetPrivateDataInterface: set_private_data_interface,
+                SetName: set_name,
+            },
+            GetDevice: get_device,
+        },
+        StorePipeline: store_pipeline,
+        LoadGraphicsPipeline: load_graphics,
+        LoadComputePipeline: load_compute,
+        GetSerializedSize: get_serialized_size,
+        Serialize: serialize,
+    };
+
+    let make_cache = |reported_size: usize, payload: Vec<u8>, result: HResult, stored: u64, backing: Option<Arc<AlignedBlob>>| {
+        let size_calls = Arc::new(AtomicU32::new(0));
+        let serialize_calls = Arc::new(AtomicU32::new(0));
+        let drops = Arc::new(AtomicU32::new(0));
+        let ptr = Box::into_raw(Box::new(FakeLibrary {
+            vtable: &FAKE_VTBL,
+            refs: AtomicU32::new(1),
+            reported_size,
+            payload,
+            result,
+            size_calls: Arc::clone(&size_calls),
+            serialize_calls: Arc::clone(&serialize_calls),
+            drops: Arc::clone(&drops),
+        }))
+        .cast::<c_void>();
+        // SAFETY: `ptr` is a non-null `FakeLibrary` with `ID3D12PipelineLibraryVtbl` at slot 0 and refcount 1.
+        let raw = ID3D12PipelineLibrary(unsafe { ComPtr::<ID3D12PipelineLibrary>::from_raw(ptr) }.expect("non-null"));
+        let cache = Dx12PipelineCache {
+            device_key: DeviceKey::next(),
+            identity: sample_identity(),
+            inner: Some(Mutex::new(LibraryState {
+                raw,
+                backing,
+                stored_count: Arc::new(AtomicU64::new(stored)),
+            })),
+            registry: None,
+            probe_epoch: None,
+        };
+        (cache, size_calls, serialize_calls, drops)
+    };
+
+    let id = sample_identity();
+    for len in [1usize, 15, 16, 17, DX12_PIPELINE_CACHE_HEADER_LEN, DX12_PIPELINE_CACHE_HEADER_LEN + 1, 255, 4096] {
+        // Seed allocator with non-zero bytes matching the allocation size before serializing.
+        let poison = std::hint::black_box(vec![0xA5u8; DX12_PIPELINE_CACHE_HEADER_LEN + len]);
+        drop(poison);
+        let payload: Vec<u8> = (0..len).map(|i| (i.wrapping_mul(73) ^ 0x5C) as u8).collect();
+        let (cache, size_calls, serialize_calls, drops) = make_cache(len, payload.clone(), HResult::S_OK, 1, None);
+        let blob = cache.get_data().expect("serialize payload");
+        assert_eq!(blob, encode_cache_blob(&id, &payload).expect("reference envelope"));
+        assert_eq!(decode_cache_blob(&blob, &id).expect("decode serialized blob"), payload.as_slice());
+        assert_eq!((size_calls.load(Ordering::Relaxed), serialize_calls.load(Ordering::Relaxed)), (1, 1));
+        drop(cache);
+        assert_eq!(drops.load(Ordering::Acquire), 1);
+    }
+
+    // Zero size returns `Some(Vec::new())` without calling `Serialize`.
+    let (empty, size_calls, serialize_calls, drops) = make_cache(0, Vec::new(), HResult::S_OK, 1, None);
+    assert_eq!(empty.get_data(), Some(Vec::new()));
+    assert_eq!((size_calls.load(Ordering::Relaxed), serialize_calls.load(Ordering::Relaxed)), (1, 0));
+    drop(empty);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    // Oversized report returns `None` without calling `Serialize`.
+    let (huge, size_calls, serialize_calls, drops) = make_cache(MAX_PIPELINE_CACHE_BYTES + 1, Vec::new(), HResult::S_OK, 1, None);
+    assert_eq!(huge.get_data(), None);
+    assert_eq!((size_calls.load(Ordering::Relaxed), serialize_calls.load(Ordering::Relaxed)), (1, 0));
+    drop(huge);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    // Failing `Serialize` returns `None` and drops the uninitialized allocation safely.
+    let (failed, size_calls, serialize_calls, drops) = make_cache(64, Vec::new(), HResult::E_FAIL, 1, None);
+    assert_eq!(failed.get_data(), None);
+    assert_eq!((size_calls.load(Ordering::Relaxed), serialize_calls.load(Ordering::Relaxed)), (1, 1));
+    drop(failed);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    // Zero newly stored pipelines skip both `GetSerializedSize` and `Serialize`.
+    let initial = b"initial-dx12-library-bytes";
+    let (cached, size_calls, serialize_calls, drops) =
+        make_cache(99, Vec::new(), HResult::S_OK, 0, Some(Arc::new(AlignedBlob::from_slice(initial))));
+    assert_eq!(cached.get_data(), encode_cache_blob(&id, initial));
+    assert_eq!((size_calls.load(Ordering::Relaxed), serialize_calls.load(Ordering::Relaxed)), (0, 0));
+    drop(cached);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+
+    let (fresh, size_calls, serialize_calls, drops) = make_cache(99, Vec::new(), HResult::S_OK, 0, None);
+    assert_eq!(fresh.get_data(), Some(Vec::new()));
+    assert_eq!((size_calls.load(Ordering::Relaxed), serialize_calls.load(Ordering::Relaxed)), (0, 0));
+    drop(fresh);
+    assert_eq!(drops.load(Ordering::Acquire), 1);
+}
