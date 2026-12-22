@@ -99,13 +99,15 @@ impl Dx12Device {
 
     pub fn destroy(&self) {
         self.sync.trim_unused();
+        self.heaps.root_signatures.trim_unused();
         self.error_hub.destroy();
     }
 
-    /// Drops idle pooled command allocators, closed command lists, and excess recycled upload slabs
-    /// without touching in-flight GPU submissions.
+    /// Drops idle pooled command allocators, closed command lists, excess recycled upload slabs,
+    /// and expired cached root-signature entries without touching in-flight GPU submissions.
     pub fn trim_unused(&self) {
         self.sync.trim_unused();
+        self.heaps.root_signatures.trim_unused();
     }
 
     pub fn record_error(&self, err: types::Error) {
@@ -291,7 +293,7 @@ impl Dx12Device {
         &self,
         desc: &Dx12PipelineLayoutDescriptor<'_>,
     ) -> Result<Dx12PipelineLayout, Dx12Error> {
-        Dx12PipelineLayout::new(&self.raw, &self.lib, desc)
+        Dx12PipelineLayout::new(&self.raw, &self.lib, &self.heaps.root_signatures, desc)
     }
 
     /// Stable adapter and driver identity encoded inside `RUNEDXC1` pipeline cache headers.

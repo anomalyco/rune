@@ -29,7 +29,9 @@ pub use pso::{
 
 use std::num::NonZeroU32;
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+
+use rune_core::FxHashMap;
 
 use crate::win_com::d3d12::*;
 
@@ -57,6 +59,149 @@ pub struct BindGroupRootInfo {
     pub dynamic_storage_offsets_root: Option<(u32, u32)>,
 }
 
+pub(crate) const ROOT_SIG_PRUNE_THRESHOLD: usize = 32;
+const ROOT_SIG_RETAIN_CAPACITY: usize = 16;
+
+/// Canonical cache key covering every input read by [`Dx12PipelineLayout::new`].
+///
+/// Buffer `min_binding_size` is normalized to `None` because D3D12 root signatures and
+/// [`RootSignatureBindings`] ignore it (each [`Dx12PipelineLayout`] retains the caller's exact
+/// `group_layouts` for bind-group compatibility checks). Trailing `None` slots share a key, while
+/// interior gaps and `Some(&[])` remain distinct from `None`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RootSigKey {
+    pub(crate) immediate_size: u32,
+    pub(crate) groups: [Option<Arc<[types::BindGroupLayoutEntry]>>; MAX_BIND_GROUPS],
+}
+
+impl RootSigKey {
+    pub(crate) fn from_desc(desc: &Dx12PipelineLayoutDescriptor<'_>) -> Self {
+        debug_assert!(desc.bind_group_layouts.len() <= MAX_BIND_GROUPS);
+        let groups = core::array::from_fn(|i| {
+            desc.bind_group_layouts
+                .get(i)
+                .copied()
+                .flatten()
+                .map(|bgl| normalize_entries(&bgl.entries))
+        });
+        Self { immediate_size: desc.immediate_size, groups }
+    }
+}
+
+fn normalize_entries(
+    entries: &Arc<[types::BindGroupLayoutEntry]>,
+) -> Arc<[types::BindGroupLayoutEntry]> {
+    let has_min_size = entries.iter().any(|entry| {
+        matches!(entry.ty, types::BindingType::Buffer { min_binding_size: Some(_), .. })
+    });
+    if !has_min_size {
+        return Arc::clone(entries);
+    }
+    entries
+        .iter()
+        .map(|entry| match entry.ty {
+            types::BindingType::Buffer { ty, has_dynamic_offset, .. } => {
+                types::BindGroupLayoutEntry {
+                    ty: types::BindingType::Buffer {
+                        ty,
+                        has_dynamic_offset,
+                        min_binding_size: None,
+                    },
+                    ..*entry
+                }
+            }
+            _ => *entry,
+        })
+        .collect()
+}
+
+/// Shared D3D12 root-signature payload kept alive via `Arc` by live [`Dx12PipelineLayout`]s.
+pub(crate) struct CachedRootSig {
+    pub(crate) raw: ID3D12RootSignature,
+    pub(crate) immediates_root: Option<(u32, u32)>,
+    pub(crate) bind_groups: [Option<BindGroupRootInfo>; MAX_BIND_GROUPS],
+    pub(crate) sampler_heap_root: Option<u32>,
+    pub(crate) special_constants_root: u32,
+    pub(crate) bindings: RootSignatureBindings,
+    pub(crate) root_signature_hash: [u8; 32],
+}
+
+/// Per-device `Weak` cache deduplicating identical D3D12 root signatures.
+///
+/// Stores only `Weak` references (no strong COM handles), builds missing entries outside the
+/// mutex, and drops any redundant entry from a concurrent race strictly outside the mutex.
+pub(crate) struct RootSignatureCache<V = CachedRootSig> {
+    entries: Mutex<FxHashMap<RootSigKey, Weak<V>>>,
+}
+
+impl<V> Default for RootSignatureCache<V> {
+    fn default() -> Self {
+        Self { entries: Mutex::new(FxHashMap::default()) }
+    }
+}
+
+impl<V> RootSignatureCache<V> {
+    pub(crate) fn get_or_try_insert<E>(
+        &self,
+        key: RootSigKey,
+        build: impl FnOnce() -> Result<V, E>,
+    ) -> Result<Arc<V>, E> {
+        let hit = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .and_then(Weak::upgrade);
+        if let Some(existing) = hit {
+            return Ok(existing);
+        }
+        let built = Arc::new(build()?);
+        let mut redundant = None;
+        let chosen = {
+            let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+                redundant = Some(built);
+                existing
+            } else {
+                if map.len() >= ROOT_SIG_PRUNE_THRESHOLD {
+                    map.retain(|_, weak| weak.strong_count() > 0);
+                }
+                map.insert(key, Arc::downgrade(&built));
+                built
+            }
+        };
+        drop(redundant);
+        Ok(chosen)
+    }
+
+    /// Prunes expired `Weak` entries and shrinks table capacity with hysteresis.
+    pub(crate) fn trim_unused(&self) {
+        let mut map = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, weak| weak.strong_count() > 0);
+        let used = map.len();
+        if used == 0 {
+            map.shrink_to_fit();
+        } else if map.capacity() > used.saturating_mul(4).max(ROOT_SIG_RETAIN_CAPACITY) {
+            map.shrink_to(used.saturating_mul(2).max(ROOT_SIG_RETAIN_CAPACITY));
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn entry_count(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).capacity()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unlocked(&self) -> bool {
+        self.entries.try_lock().is_ok()
+    }
+}
+
 /// Concrete D3D12 root signature implementing the exact register-cursor ABI of Rune's `.dxbc`
 /// shaders (`D3D_ROOT_SIGNATURE_VERSION_1_0` + `ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT`).
 #[derive(Clone)]
@@ -69,6 +214,7 @@ pub struct Dx12PipelineLayout {
     pub special_constants_root: u32,
     pub bindings: RootSignatureBindings,
     pub(crate) root_signature_hash: [u8; 32],
+    _cached: Arc<CachedRootSig>,
 }
 
 fn map_range_type(ty: &types::BindingType) -> Option<D3D12_DESCRIPTOR_RANGE_TYPE> {
@@ -208,9 +354,40 @@ impl Dx12PipelineLayout {
     pub(crate) fn new(
         device: &ID3D12Device,
         lib: &D3d12Lib,
+        cache: &RootSignatureCache,
         desc: &Dx12PipelineLayoutDescriptor<'_>,
     ) -> Result<Self, Dx12Error> {
         let validated_cost = checked_root_signature_dwords(desc)?;
+        let key = RootSigKey::from_desc(desc);
+        let group_layouts: [Option<Arc<[types::BindGroupLayoutEntry]>>; MAX_BIND_GROUPS] =
+            core::array::from_fn(|i| {
+                desc.bind_group_layouts
+                    .get(i)
+                    .copied()
+                    .flatten()
+                    .map(|bgl| Arc::clone(&bgl.entries))
+            });
+        let cached = cache
+            .get_or_try_insert(key, || Self::build_cached(device, lib, desc, validated_cost))?;
+        Ok(Self {
+            raw: cached.raw.clone(),
+            immediates_root: cached.immediates_root,
+            bind_groups: cached.bind_groups,
+            group_layouts,
+            sampler_heap_root: cached.sampler_heap_root,
+            special_constants_root: cached.special_constants_root,
+            bindings: cached.bindings.clone(),
+            root_signature_hash: cached.root_signature_hash,
+            _cached: cached,
+        })
+    }
+
+    fn build_cached(
+        device: &ID3D12Device,
+        lib: &D3d12Lib,
+        desc: &Dx12PipelineLayoutDescriptor<'_>,
+        validated_cost: u32,
+    ) -> Result<CachedRootSig, Dx12Error> {
         let mut emitted_cost = 0u32;
         let mut cbv = (0u32, 0u32);
         let mut srv = (0u32, 0u32);
@@ -268,8 +445,6 @@ impl Dx12PipelineLayout {
         }
         let mut ranges: Vec<D3D12_DESCRIPTOR_RANGE> = Vec::with_capacity(total_ranges);
         let mut bind_groups = [None; MAX_BIND_GROUPS];
-        let mut group_layouts: [Option<Arc<[types::BindGroupLayoutEntry]>>; MAX_BIND_GROUPS] =
-            core::array::from_fn(|_| None);
 
         // 2. Bind groups 0..4 in exact wgpu/Naga HLSL register-cursor order.
         for (group_idx, opt_bgl) in desc.bind_group_layouts.iter().enumerate() {
@@ -453,7 +628,6 @@ impl Dx12PipelineLayout {
                 dynamic_uniform_count,
                 dynamic_storage_offsets_root,
             });
-            group_layouts[group_idx] = Some(Arc::clone(&bgl.entries));
         }
 
         // 3. Global 2048+2048 sampler descriptor table (s0..s2047 & s2048..s4095).
@@ -524,11 +698,10 @@ impl Dx12PipelineLayout {
             .map_err(|e| Dx12Error::from_win("CreateRootSignature", &e))?;
         set_debug_name(&raw, desc.label);
 
-        Ok(Self {
+        Ok(CachedRootSig {
             raw,
             immediates_root,
             bind_groups,
-            group_layouts,
             sampler_heap_root,
             special_constants_root,
             bindings,

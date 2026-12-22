@@ -12,12 +12,14 @@ use std::collections::hash_map::Entry;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, Weak};
 
+use rune_alloc::SmallBuf;
 use rune_core::FxHashMap;
 
 use crate::win_com::d3d12::*;
 use crate::win_com::{DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC};
 
 use super::Dx12Error;
+use super::pipeline::RootSignatureCache;
 use crate::types;
 
 /// D3D12 Tier 1-3 baseline ceiling for shader-visible sampler heaps (`2048` unique samplers).
@@ -495,7 +497,7 @@ pub(crate) struct FixedSizeHeap {
 }
 
 impl FixedSizeHeap {
-    fn new(
+    pub(crate) fn new(
         device: &ID3D12Device,
         ty: D3D12_DESCRIPTOR_HEAP_TYPE,
         capacity: u32,
@@ -556,58 +558,109 @@ pub struct CpuPool {
     heaps: Mutex<Vec<FixedSizeHeap>>,
 }
 
+fn retire_trailing_empty(heaps: &mut Vec<FixedSizeHeap>, floor: usize, retired: &mut RetiredHeaps) {
+    while heaps.len() > floor && heaps.last().is_some_and(FixedSizeHeap::is_empty) {
+        if let Some(popped) = heaps.pop() { retired.push(popped); }
+    }
+    let used = heaps.len();
+    if heaps.capacity() > used.saturating_mul(4).max(4) {
+        heaps.shrink_to(used.saturating_mul(2).max(4));
+    }
+}
+
 impl CpuPool {
     pub(crate) fn new(ty: D3D12_DESCRIPTOR_HEAP_TYPE, chunk_size: u32) -> Self {
         Self { ty, chunk_size, heaps: Mutex::new(Vec::new()) }
     }
 
     pub(crate) fn alloc(&self, device: &ID3D12Device) -> Result<CpuHandle, Dx12Error> {
-        let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
-        for (idx, heap) in heaps.iter_mut().enumerate() {
-            if let Some((slot, raw)) = heap.alloc() {
-                return Ok(CpuHandle { raw, heap_index: idx, slot_index: slot });
-            }
-        }
-        let mut fresh = FixedSizeHeap::new(device, self.ty, self.chunk_size)?;
-        let (slot, raw) = fresh
-            .alloc()
-            .ok_or_else(|| Dx12Error::OutOfMemory("fresh CPU descriptor heap empty".into()))?;
-        let idx = heaps.len();
-        heaps.push(fresh);
-        Ok(CpuHandle { raw, heap_index: idx, slot_index: slot })
+        let mut out: SmallBuf<CpuHandle, 1> = SmallBuf::new();
+        self.alloc_batch(device, 1, &mut out)?;
+        Ok(out.pop().expect("alloc_batch(1) pushed one handle"))
     }
 
-    /// Frees `handle`, popping any trailing empty heaps beyond the 1-heap warm floor and
-    /// dropping their COM `ID3D12DescriptorHeap` handles strictly OUTSIDE the mutex.
+    /// Allocates `count` descriptors into `out` under one mutex lock, rolling back partial slots
+    /// (and dropping retired heaps outside the mutex) if growing fails. Skips locking if `0`.
+    pub(crate) fn alloc_batch<const N: usize>(
+        &self, device: &ID3D12Device, count: usize, out: &mut SmallBuf<CpuHandle, N>,
+    ) -> Result<(), Dx12Error> {
+        self.alloc_batch_with(count, out, || FixedSizeHeap::new(device, self.ty, self.chunk_size))
+    }
+
+    pub(crate) fn alloc_batch_with<const N: usize>(
+        &self, count: usize, out: &mut SmallBuf<CpuHandle, N>,
+        mut new_heap: impl FnMut() -> Result<FixedSizeHeap, Dx12Error>,
+    ) -> Result<(), Dx12Error> {
+        if count == 0 { return Ok(()); }
+        out.reserve(count);
+        let start_len = out.len();
+        let mut retired = RetiredHeaps::default();
+        let result = {
+            let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
+            let initial_heaps = heaps.len();
+            let (mut remaining, mut idx, mut err) = (count, 0usize, None);
+            while remaining > 0 {
+                if idx == heaps.len() {
+                    match new_heap() {
+                        Ok(fresh) if fresh.capacity == 0 => {
+                            retired.push(fresh);
+                            err = Some(Dx12Error::OutOfMemory("fresh CPU descriptor heap empty".into()));
+                            break;
+                        }
+                        Ok(fresh) => heaps.push(fresh),
+                        Err(e) => { err = Some(e); break; }
+                    }
+                }
+                while remaining > 0 {
+                    let Some((slot, raw)) = heaps[idx].alloc() else { break };
+                    out.push(CpuHandle { raw, heap_index: idx, slot_index: slot });
+                    remaining -= 1;
+                }
+                idx += 1;
+            }
+            if let Some(e) = err {
+                while out.len() > start_len {
+                    if let Some(h) = out.pop() && let Some(heap) = heaps.get_mut(h.heap_index) {
+                        heap.free(h.slot_index);
+                    }
+                }
+                retire_trailing_empty(&mut heaps, initial_heaps.min(1), &mut retired);
+                Err(e)
+            } else { Ok(()) }
+        };
+        drop(retired);
+        result
+    }
+
+    /// Frees `handle`, dropping any retired trailing empty heaps strictly OUTSIDE the mutex.
     ///
     /// # Safety
-    /// `handle` must have been allocated from `self`, must not be freed more than once, and must
-    /// no longer be referenced by any active GPU command list.
-    pub(crate) unsafe fn free(&self, handle: CpuHandle) {
-        // SAFETY: forwarded to caller's single-free and GPU-idle precondition.
-        let retired = unsafe { self.free_returning_retired(handle) };
-        drop(retired);
-    }
+    /// `handle` must belong to `self`, be freed once, and be unused by any active GPU command list.
+    pub(crate) unsafe fn free(&self, handle: CpuHandle) { drop(self.free_slice(&[handle])); }
 
     /// Frees `handle` and returns retired trailing heaps so callers drop them outside locks.
     ///
     /// # Safety
     /// Same preconditions as [`Self::free`].
     pub(crate) unsafe fn free_returning_retired(&self, handle: CpuHandle) -> RetiredHeaps {
+        self.free_slice(&[handle])
+    }
+
+    /// Frees `handles` under one mutex lock (in reverse to preserve LIFO slot order), dropping
+    /// retired trailing heaps strictly OUTSIDE the mutex. Returns without locking when empty.
+    ///
+    /// # Safety
+    /// Every handle in `handles` must belong to `self`, be unique, freed once, and GPU-idle.
+    pub(crate) unsafe fn free_batch(&self, handles: &[CpuHandle]) { drop(self.free_slice(handles)); }
+
+    fn free_slice(&self, handles: &[CpuHandle]) -> RetiredHeaps {
         let mut retired = RetiredHeaps::default();
+        if handles.is_empty() { return retired; }
         let mut heaps = self.heaps.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(heap) = heaps.get_mut(handle.heap_index) {
-            heap.free(handle.slot_index);
+        for h in handles.iter().rev() {
+            if let Some(heap) = heaps.get_mut(h.heap_index) { heap.free(h.slot_index); }
         }
-        while heaps.len() > 1 && heaps.last().is_some_and(FixedSizeHeap::is_empty) {
-            if let Some(popped) = heaps.pop() {
-                retired.push(popped);
-            }
-        }
-        let used = heaps.len();
-        if heaps.capacity() > used.saturating_mul(4).max(4) {
-            heaps.shrink_to(used.saturating_mul(2).max(4));
-        }
+        retire_trailing_empty(&mut heaps, 1, &mut retired);
         retired
     }
 
@@ -637,6 +690,7 @@ pub struct DescriptorHeaps {
     pub dsv: CpuPool,
     pub cbv_cpu: CpuPool,
     pub sampler_index_cache: Arc<SamplerIndexCache>,
+    pub(crate) root_signatures: RootSignatureCache,
     pub stage: Mutex<StageVec>,
 }
 
@@ -650,6 +704,7 @@ impl DescriptorHeaps {
             dsv: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 32),
             cbv_cpu: CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 256),
             sampler_index_cache: SamplerIndexCache::new(),
+            root_signatures: RootSignatureCache::default(),
             stage: Mutex::new(StageVec::new()),
         })
     }

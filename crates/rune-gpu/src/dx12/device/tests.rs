@@ -287,3 +287,487 @@ fn precreated_device_slot_hands_off_once_across_clones_and_warp_reuses_it() {
         .expect("second WARP request_device cleanly creates a new device");
     assert_ne!(second_dev.key(), first_dev.key());
 }
+
+#[test]
+fn root_sig_key_normalizes_min_binding_size_and_separates_distinct_layouts() {
+    use core::hash::{Hash, Hasher};
+    use std::num::{NonZeroU32, NonZeroU64};
+
+    use rune_core::FxHasher;
+
+    use crate::dx12::pipeline::{
+        Dx12BindGroupLayout, Dx12PipelineLayout, Dx12PipelineLayoutDescriptor, RootSigKey,
+        RootSignatureCache,
+    };
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, SamplerBindingType, ShaderStages,
+        TextureSampleType, TextureViewDimension,
+    };
+
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<RootSigKey>();
+    assert_send_sync::<RootSignatureCache>();
+    assert_send_sync::<Dx12PipelineLayout>();
+
+    let hash_of = |key: &RootSigKey| -> u64 {
+        let mut h = FxHasher::default();
+        key.hash(&mut h);
+        h.finish()
+    };
+    let buf = |binding,
+               visibility,
+               ty,
+               has_dynamic_offset,
+               min_bytes: Option<u64>,
+               count: Option<u32>| BindGroupLayoutEntry {
+        binding,
+        visibility,
+        ty: BindingType::Buffer {
+            ty,
+            has_dynamic_offset,
+            min_binding_size: min_bytes.and_then(NonZeroU64::new),
+        },
+        count: count.and_then(NonZeroU32::new),
+    };
+    let key_for = |groups: &[Option<&Dx12BindGroupLayout>], immediate_size: u32| {
+        RootSigKey::from_desc(&Dx12PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: groups,
+            immediate_size,
+        })
+    };
+
+    let bgl_none = Dx12BindGroupLayout::new(
+        Some("a"),
+        &[buf(0, ShaderStages::VERTEX, BufferBindingType::Uniform, false, None, None)],
+    );
+    let bgl_64 = Dx12BindGroupLayout::new(
+        Some("b"),
+        &[buf(0, ShaderStages::VERTEX, BufferBindingType::Uniform, false, Some(64), None)],
+    );
+    let bgl_256 = Dx12BindGroupLayout::new(
+        None,
+        &[buf(0, ShaderStages::VERTEX, BufferBindingType::Uniform, false, Some(256), None)],
+    );
+    assert_eq!(key_for(&[Some(&bgl_none)], 0), key_for(&[Some(&bgl_64)], 0));
+    assert_eq!(key_for(&[Some(&bgl_none)], 0), key_for(&[Some(&bgl_256)], 0));
+    assert_eq!(hash_of(&key_for(&[Some(&bgl_none)], 0)), hash_of(&key_for(&[Some(&bgl_64)], 0)));
+
+    // Trailing `None` slots canonicalize; `Some(&[])` stays distinct from `None`.
+    assert_eq!(key_for(&[], 0), key_for(&[None], 0));
+    assert_eq!(key_for(&[], 0), key_for(&[None, None, None, None], 0));
+    assert_eq!(key_for(&[Some(&bgl_none)], 4), key_for(&[Some(&bgl_none), None], 4));
+    let bgl_empty = Dx12BindGroupLayout::new(None, &[]);
+    assert_ne!(key_for(&[], 0), key_for(&[Some(&bgl_empty)], 0));
+    assert_ne!(key_for(&[None], 0), key_for(&[Some(&bgl_empty)], 0));
+
+    let base = key_for(&[Some(&bgl_none)], 0);
+    let variants = [
+        Dx12BindGroupLayout::new(
+            None,
+            &[buf(1, ShaderStages::VERTEX, BufferBindingType::Uniform, false, None, None)],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[buf(0, ShaderStages::FRAGMENT, BufferBindingType::Uniform, false, None, None)],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[buf(0, ShaderStages::VERTEX, BufferBindingType::Uniform, true, None, None)],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[buf(
+                0,
+                ShaderStages::VERTEX,
+                BufferBindingType::Storage { read_only: true },
+                false,
+                None,
+                None,
+            )],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[buf(
+                0,
+                ShaderStages::VERTEX,
+                BufferBindingType::Storage { read_only: false },
+                false,
+                None,
+                None,
+            )],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[buf(0, ShaderStages::VERTEX, BufferBindingType::Uniform, false, None, Some(2))],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Sampler(SamplerBindingType::Filtering),
+                count: None,
+            }],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::Texture {
+                    sample_type: TextureSampleType::Float { filterable: true },
+                    view_dimension: TextureViewDimension::D2,
+                    multisampled: false,
+                },
+                count: None,
+            }],
+        ),
+        Dx12BindGroupLayout::new(
+            None,
+            &[BindGroupLayoutEntry {
+                binding: 0,
+                visibility: ShaderStages::VERTEX,
+                ty: BindingType::ExternalTexture,
+                count: None,
+            }],
+        ),
+    ];
+    for variant in &variants {
+        assert_ne!(base, key_for(&[Some(variant)], 0));
+    }
+    assert_ne!(base, key_for(&[Some(&bgl_none)], 4));
+
+    // Entry order and interior `None` gaps both affect register / group-index mappings.
+    let e0 = buf(0, ShaderStages::VERTEX, BufferBindingType::Uniform, false, None, None);
+    let e1 = buf(1, ShaderStages::FRAGMENT, BufferBindingType::Uniform, false, None, None);
+    let bgl_01 = Dx12BindGroupLayout::new(None, &[e0, e1]);
+    let bgl_10 = Dx12BindGroupLayout::new(None, &[e1, e0]);
+    assert_ne!(key_for(&[Some(&bgl_01)], 0), key_for(&[Some(&bgl_10)], 0));
+    assert_ne!(
+        key_for(&[Some(&bgl_none), None, Some(&bgl_64)], 0),
+        key_for(&[Some(&bgl_none), Some(&bgl_64)], 0),
+    );
+}
+
+#[test]
+fn root_signature_cache_weak_lifecycle_race_drop_outside_mutex_and_trim() {
+    use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::dx12::pipeline::{
+        Dx12PipelineLayoutDescriptor, ROOT_SIG_PRUNE_THRESHOLD, RootSigKey, RootSignatureCache,
+    };
+
+    struct DropProbe {
+        id: u32,
+        cache: Arc<RootSignatureCache<Self>>,
+        drops: Arc<AtomicUsize>,
+        unlocked_on_drop: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropProbe {
+        fn drop(&mut self) {
+            self.drops.fetch_add(1, Ordering::Relaxed);
+            if !self.cache.is_unlocked() {
+                self.unlocked_on_drop.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let key = |immediate_size| {
+        RootSigKey::from_desc(&Dx12PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[],
+            immediate_size,
+        })
+    };
+
+    let cache = Arc::new(RootSignatureCache::<DropProbe>::default());
+    let drops = Arc::new(AtomicUsize::new(0));
+    let unlocked_on_drop = Arc::new(AtomicBool::new(true));
+    let make_probe = |id| DropProbe {
+        id,
+        cache: Arc::clone(&cache),
+        drops: Arc::clone(&drops),
+        unlocked_on_drop: Arc::clone(&unlocked_on_drop),
+    };
+
+    let mut builds = 0usize;
+    let first = cache
+        .get_or_try_insert(key(0), || {
+            builds += 1;
+            Ok::<_, &str>(make_probe(1))
+        })
+        .expect("initial insert");
+    let second = cache
+        .get_or_try_insert(key(0), || {
+            builds += 1;
+            Ok::<_, &str>(make_probe(2))
+        })
+        .expect("cache hit");
+    assert_eq!(builds, 1);
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(cache.entry_count(), 1);
+
+    // Builder error must leave the cache unmodified.
+    let err = cache.get_or_try_insert(key(4), || Err::<DropProbe, _>("boom"));
+    assert!(err.is_err());
+    assert_eq!(cache.entry_count(), 1);
+
+    // Concurrent race: losing `Arc` must be dropped strictly outside the cache mutex.
+    let race_key = key(8);
+    let winner_slot: Mutex<Option<Arc<DropProbe>>> = Mutex::new(None);
+    let raced = cache
+        .get_or_try_insert(race_key.clone(), || {
+            assert!(cache.is_unlocked(), "builder must run outside cache mutex");
+            let winner = cache
+                .get_or_try_insert(race_key.clone(), || Ok::<_, &str>(make_probe(10)))
+                .expect("winner insert");
+            *winner_slot.lock().unwrap() = Some(winner);
+            Ok::<_, &str>(make_probe(20))
+        })
+        .expect("loser reuses winner");
+    let winner = winner_slot.into_inner().unwrap().expect("winner recorded");
+    assert!(Arc::ptr_eq(&raced, &winner));
+    assert_eq!(raced.id, 10);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
+    assert!(unlocked_on_drop.load(Ordering::Relaxed));
+
+    drop((first, second, raced, winner));
+    assert_eq!(drops.load(Ordering::Relaxed), 3);
+    assert_eq!(cache.entry_count(), 2);
+    cache.trim_unused();
+    assert_eq!(cache.entry_count(), 0);
+    assert_eq!(cache.capacity(), 0);
+
+    // Dead `Weak` entries are pruned once insert reaches `ROOT_SIG_PRUNE_THRESHOLD`.
+    for i in 0..ROOT_SIG_PRUNE_THRESHOLD as u32 {
+        let entry = cache
+            .get_or_try_insert(key(i * 4), || Ok::<_, &str>(make_probe(100 + i)))
+            .expect("fill");
+        drop(entry);
+    }
+    assert_eq!(cache.entry_count(), ROOT_SIG_PRUNE_THRESHOLD);
+    let survivor = cache
+        .get_or_try_insert(key(4096), || Ok::<_, &str>(make_probe(999)))
+        .expect("prune on insert");
+    assert_eq!(cache.entry_count(), 1);
+    drop(survivor);
+    cache.trim_unused();
+    assert_eq!(cache.entry_count(), 0);
+
+    // Non-empty `trim_unused` shrinks bloated capacity with hysteresis while preserving live slots.
+    let mut kept = Vec::new();
+    for i in 0..64u32 {
+        let entry = cache
+            .get_or_try_insert(key(i * 4), || Ok::<_, &str>(make_probe(1000 + i)))
+            .expect("grow");
+        kept.push(entry);
+    }
+    let cap_before = cache.capacity();
+    kept.truncate(2);
+    cache.trim_unused();
+    assert_eq!(cache.entry_count(), 2);
+    assert!(cache.capacity() < cap_before);
+    drop(kept);
+    cache.trim_unused();
+    assert_eq!(cache.entry_count(), 0);
+    assert_eq!(cache.capacity(), 0);
+    assert!(unlocked_on_drop.load(Ordering::Relaxed));
+}
+
+#[test]
+fn warp_pipeline_layout_shares_root_signature_and_trims_dead_entries() {
+    use std::num::NonZeroU64;
+    use std::sync::Arc;
+
+    use super::Dx12Instance;
+    use crate::dx12::pipeline::Dx12PipelineLayoutDescriptor;
+    use crate::types::{
+        BindGroupLayoutEntry, BindingType, BufferBindingType, DeviceDescriptor, InstanceFlags,
+        ShaderStages,
+    };
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let warp = instance.request_warp_adapter().expect("select WARP adapter");
+    let (device, _queue) =
+        warp.request_device(&DeviceDescriptor::default()).expect("create WARP D3D12 device");
+    let device_clone = device.clone();
+    let (other_device, _other_queue) =
+        warp.request_device(&DeviceDescriptor::default()).expect("create second WARP device");
+
+    let ubo = |visibility, min_bytes: Option<u64>| BindGroupLayoutEntry {
+        binding: 0,
+        visibility,
+        ty: BindingType::Buffer {
+            ty: BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: min_bytes.and_then(NonZeroU64::new),
+        },
+        count: None,
+    };
+    let bgl_none = device.create_bind_group_layout(Some("none"), &[ubo(ShaderStages::VERTEX, None)]);
+    let bgl_64 = device.create_bind_group_layout(Some("64"), &[ubo(ShaderStages::VERTEX, Some(64))]);
+    let bgl_frag =
+        device.create_bind_group_layout(Some("frag"), &[ubo(ShaderStages::FRAGMENT, None)]);
+
+    let pl_a = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: Some("a"),
+            bind_group_layouts: &[Some(&bgl_none)],
+            immediate_size: 0,
+        })
+        .expect("pl_a");
+    let pl_b = device_clone
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: Some("b"),
+            bind_group_layouts: &[Some(&bgl_64), None],
+            immediate_size: 0,
+        })
+        .expect("pl_b");
+    assert_eq!(pl_a.raw.as_raw().addr(), pl_b.raw.as_raw().addr());
+    assert_eq!(pl_a.root_signature_hash, pl_b.root_signature_hash);
+    assert!(Arc::ptr_eq(pl_a.group_layouts[0].as_ref().expect("a layout"), &bgl_none.entries));
+    assert!(Arc::ptr_eq(pl_b.group_layouts[0].as_ref().expect("b layout"), &bgl_64.entries));
+    assert_eq!(device.heaps.root_signatures.entry_count(), 1);
+    assert_eq!(other_device.heaps.root_signatures.entry_count(), 0);
+
+    let pl_frag = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bgl_frag)],
+            immediate_size: 0,
+        })
+        .expect("pl_frag");
+    assert_ne!(pl_a.raw.as_raw().addr(), pl_frag.raw.as_raw().addr());
+    assert_eq!(device.heaps.root_signatures.entry_count(), 2);
+
+    let pl_packed = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bgl_none), Some(&bgl_frag)],
+            immediate_size: 0,
+        })
+        .expect("pl_packed");
+    let pl_gapped = device
+        .create_pipeline_layout(&Dx12PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&bgl_none), None, Some(&bgl_frag)],
+            immediate_size: 0,
+        })
+        .expect("pl_gapped");
+    assert_eq!(device.heaps.root_signatures.entry_count(), 4);
+    assert!(pl_packed.bind_groups[1].is_some() && pl_packed.bind_groups[2].is_none());
+    assert!(pl_gapped.bind_groups[1].is_none() && pl_gapped.bind_groups[2].is_some());
+    assert_ne!(pl_packed.bindings.resource_map, pl_gapped.bindings.resource_map);
+
+    let pl_a_keep = pl_a.clone();
+    drop((pl_a, pl_b, pl_frag, pl_packed, pl_gapped));
+    device.trim_unused();
+    assert_eq!(device.heaps.root_signatures.entry_count(), 1);
+    drop(pl_a_keep);
+    device.trim_unused();
+    assert_eq!(device.heaps.root_signatures.entry_count(), 0);
+}
+
+#[test]
+fn cpu_pool_alloc_batch_free_batch_recycling_and_rollback() {
+    use rune_alloc::SmallBuf;
+
+    use super::Dx12Instance;
+    use crate::dx12::descriptor_heap::{CpuHandle, CpuPool, FixedSizeHeap};
+    use crate::types::{DeviceDescriptor, InstanceFlags};
+    use crate::win_com::d3d12::D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+
+    let instance = Dx12Instance::new(InstanceFlags::empty()).expect("create Dx12Instance");
+    let warp = instance.request_warp_adapter().expect("select WARP adapter");
+    let (device, _queue) =
+        warp.request_device(&DeviceDescriptor::default()).expect("create WARP D3D12 device");
+    let pool = CpuPool::new(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4);
+
+    let slots_of = |buf: &SmallBuf<CpuHandle, 12>| -> Vec<(usize, u32)> {
+        buf.iter().map(|h| (h.heap_index, h.slot_index)).collect()
+    };
+
+    let mut out: SmallBuf<CpuHandle, 12> = SmallBuf::new();
+    pool.alloc_batch(&device.raw, 0, &mut out).expect("empty alloc_batch");
+    assert!(out.is_empty());
+    assert_eq!(pool.heap_count(), 0);
+    // SAFETY: empty slice contains no handles to double-free.
+    unsafe { pool.free_batch(&[]) };
+    assert_eq!(pool.heap_count(), 0);
+
+    // Mid-batch failure starting from an empty pool rolls back slots and retires the new chunk.
+    let mut allowed = 1usize;
+    let empty_err = pool.alloc_batch_with(6, &mut out, || {
+        if allowed == 0 {
+            return Err(Dx12Error::OutOfMemory("injected".into()));
+        }
+        allowed -= 1;
+        FixedSizeHeap::new(&device.raw, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4)
+    });
+    assert!(matches!(empty_err, Err(Dx12Error::OutOfMemory(_))));
+    assert!(out.is_empty());
+    assert_eq!(pool.heap_count(), 0);
+
+    // Allocate across two 4-slot chunks, free in one batch, verify LIFO order and warm floor.
+    pool.alloc_batch(&device.raw, 6, &mut out).expect("alloc 6");
+    assert_eq!(pool.heap_count(), 2);
+    assert!(!out.spilled());
+    assert_eq!(slots_of(&out), [(0, 0), (0, 1), (0, 2), (0, 3), (1, 0), (1, 1)]);
+    core::mem::take(&mut out).with_slice(|slice| {
+        // SAFETY: all 6 handles were uniquely allocated from `pool` and never passed to the GPU.
+        unsafe { pool.free_batch(slice) };
+    });
+    assert_eq!(pool.heap_count(), 1);
+
+    pool.alloc_batch(&device.raw, 4, &mut out).expect("realloc 4");
+    assert_eq!(pool.heap_count(), 1);
+    assert_eq!(slots_of(&out), [(0, 0), (0, 1), (0, 2), (0, 3)]);
+
+    // Keep `(0, 0)` pinned and return 3 slots; failing a 10-slot batch rolls back partial work
+    // across heap 0 and the newly grown heap 1 while leaving the `out` prefix intact.
+    let pinned = out.remove(0);
+    core::mem::take(&mut out).with_slice(|slice| {
+        // SAFETY: the 3 removed handles are unique, live in `pool`, and unused by the GPU.
+        unsafe { pool.free_batch(slice) };
+    });
+    out.push(pinned);
+    let mut allowed_partial = 1usize;
+    let partial_err = pool.alloc_batch_with(10, &mut out, || {
+        if allowed_partial == 0 {
+            return Err(Dx12Error::OutOfMemory("injected".into()));
+        }
+        allowed_partial -= 1;
+        FixedSizeHeap::new(&device.raw, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4)
+    });
+    assert!(matches!(partial_err, Err(Dx12Error::OutOfMemory(_))));
+    assert_eq!(slots_of(&out), [(0, 0)]);
+    assert_eq!(pool.heap_count(), 1);
+
+    let mut recheck: SmallBuf<CpuHandle, 12> = SmallBuf::new();
+    pool.alloc_batch(&device.raw, 3, &mut recheck).expect("realloc rolled-back 3");
+    assert_eq!(pool.heap_count(), 1);
+    assert_eq!(slots_of(&recheck), [(0, 1), (0, 2), (0, 3)]);
+    recheck.with_slice(|slice| {
+        // SAFETY: unique handles from `pool`, unused by the GPU.
+        unsafe { pool.free_batch(slice) };
+    });
+    core::mem::take(&mut out).with_slice(|slice| {
+        // SAFETY: unique handle from `pool`, unused by the GPU.
+        unsafe { pool.free_batch(slice) };
+    });
+
+    // Spilled batch (> 12 inline slots) allocates across 4 chunks and pops back to 1 warm chunk.
+    let mut big: SmallBuf<CpuHandle, 12> = SmallBuf::with_capacity(16);
+    pool.alloc_batch(&device.raw, 16, &mut big).expect("alloc 16");
+    assert_eq!(big.len(), 16);
+    assert!(big.spilled());
+    assert_eq!(pool.heap_count(), 4);
+    big.with_slice(|slice| {
+        // SAFETY: all 16 handles are unique, live in `pool`, and unused by the GPU.
+        unsafe { pool.free_batch(slice) };
+    });
+    assert_eq!(pool.heap_count(), 1);
+}
