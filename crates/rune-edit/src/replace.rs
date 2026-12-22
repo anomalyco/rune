@@ -41,18 +41,76 @@ pub fn next_char(s: &str, i: usize) -> usize {
     rune_text_types::segmenter::next_grapheme_boundary(s, i)
 }
 
-/// `\n` bytes in `s`. Counts into `u8` lanes so it vectorizes: `filter().count()` widens every
-/// byte to `usize` and runs several times slower on a long field.
+const SWAR_LO: u64 = 0x0101_0101_0101_0101;
+const SWAR_HI: u64 = 0x8080_8080_8080_8080;
+const SWAR_LO7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+const UTF8_LINE_SEP_LEAD: u8 = 0xE2;
+
+/// Sets bit 7 of each lane iff it equals `needle` (carry-free for all `needle: u8`, incl. `0xE2`).
+#[inline]
+const fn eq_byte_mask(w: u64, needle: u8) -> u64 {
+    let x = w ^ ((needle as u64) * SWAR_LO);
+    !((x & SWAR_LO7).wrapping_add(SWAR_LO7) | x) & SWAR_HI
+}
+
+#[inline]
+fn swar_find(bytes: &[u8], word_mask: impl Fn(u64) -> u64, byte_pred: impl Fn(u8) -> bool) -> Option<usize> {
+    let (chunks, tail) = bytes.as_chunks::<8>();
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let mask = word_mask(u64::from_le_bytes(*chunk));
+        if mask != 0 { return Some(idx * 8 + (mask.trailing_zeros() >> 3) as usize); }
+    }
+    tail.iter().position(|&b| byte_pred(b)).map(|lane| chunks.len() * 8 + lane)
+}
+
+#[inline]
+fn find_byte(bytes: &[u8], needle: u8) -> Option<usize> {
+    swar_find(bytes, |w| eq_byte_mask(w, needle), |b| b == needle)
+}
+
+#[inline]
+fn find_line_break_candidate(bytes: &[u8]) -> Option<usize> {
+    swar_find(
+        bytes,
+        |w| eq_byte_mask(w, b'\n') | eq_byte_mask(w, b'\r') | eq_byte_mask(w, UTF8_LINE_SEP_LEAD),
+        |b| b == b'\n' || b == b'\r' || b == UTF8_LINE_SEP_LEAD,
+    )
+}
+
+/// Returns `(offset, byte_len)` of the first `\n`, `\r`, U+2028, or U+2029 in valid UTF-8 `bytes`.
+#[inline]
+fn find_line_break(bytes: &[u8]) -> Option<(usize, usize)> {
+    let mut i = 0;
+    while let Some(rel) = find_line_break_candidate(&bytes[i..]) {
+        let hit = i + rel;
+        if bytes[hit] != UTF8_LINE_SEP_LEAD { return Some((hit, 1)); }
+        if matches!(bytes.get(hit + 1..hit + 3), Some([0x80, 0xA8 | 0xA9])) { return Some((hit, 3)); }
+        // `0xE2` starts a 3-byte UTF-8 scalar whose two `0x80..=0xBF` continuations cannot break.
+        i = (hit + 3).min(bytes.len());
+    }
+    None
+}
+
+/// `\n` bytes in `s`, counted via carry-free SWAR and flushed every 255 words (`2,040` bytes)
+/// through `u16` lanes so the 8-lane sum (up to `2,040`) cannot overflow a single byte lane.
+#[inline]
 pub(crate) fn count_newlines(s: &[u8]) -> usize {
-    let lane = |c: &[u8]| c.iter().fold(0u8, |n, &b| n + (b == b'\n') as u8) as usize;
-    s.chunks(255).map(lane).sum()
+    let (chunks, tail) = s.as_chunks::<8>();
+    let mut total = 0usize;
+    for block in chunks.chunks(255) {
+        let mut acc = 0u64;
+        for &chunk in block {
+            acc += eq_byte_mask(u64::from_le_bytes(chunk), b'\n') >> 7;
+        }
+        let wide = (acc & 0x00ff_00ff_00ff_00ff) + ((acc >> 8) & 0x00ff_00ff_00ff_00ff);
+        total += (wide.wrapping_mul(0x0001_0001_0001_0001) >> 48) as usize;
+    }
+    total + tail.iter().filter(|&&b| b == b'\n').count()
 }
 
 /// Line breaks that Parley treats as hard breaks (`Whitespace::Newline`): HTML `<input>`'s LF
 /// and CR plus Unicode LS (U+2028) and PS (U+2029).
-pub(crate) fn is_line_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
-}
+#[cfg(test)] pub(crate) fn is_line_break(c: char) -> bool { matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}') }
 
 /// Flattens a single-line field's rich paste: CR, U+2028 and U+2029 are dropped, and LF becomes
 /// one ASCII space unless the output is empty or already ends in one (tabs and NBSP are not).
@@ -64,30 +122,31 @@ pub(crate) fn flatten_line(
     mut out: Option<&mut String>,
     mut dropped: impl FnMut(usize, usize),
 ) -> usize {
-    let (mut len, mut ends_space, mut run) = (0, false, None);
-    for (i, ch) in text.char_indices() {
-        let kept = if !is_line_break(ch) {
-            ch
-        } else if ch == '\n' && len != 0 && !ends_space {
-            ' '
-        } else {
-            if run.is_none() {
-                run = Some(i);
-            }
-            continue;
-        };
-        if let Some(start) = run.take() {
-            dropped(start, i);
+    let bytes = text.as_bytes();
+    let (mut i, mut len, mut ends_space, mut run) = (0, 0, false, None);
+    while i < bytes.len() {
+        let (run_end, next_break) = find_line_break(&bytes[i..])
+            .map_or((bytes.len(), None), |(rel, step)| (i + rel, Some(step)));
+        if run_end > i {
+            if let Some(start) = run.take() { dropped(start, i); }
+            if let Some(out) = &mut out { out.push_str(&text[i..run_end]); }
+            len += run_end - i;
+            // UTF-8 continuations are `>= 0x80`, so `0x20` terminates a slice iff the last char is `' '`.
+            ends_space = bytes[run_end - 1] == b' ';
+            i = run_end;
         }
-        if let Some(out) = &mut out {
-            out.push(kept);
+        let Some(step) = next_break else { break; };
+        if bytes[i] == b'\n' && len != 0 && !ends_space {
+            if let Some(start) = run.take() { dropped(start, i); }
+            if let Some(out) = &mut out { out.push(' '); }
+            len += 1;
+            ends_space = true;
+        } else if run.is_none() {
+            run = Some(i);
         }
-        len += kept.len_utf8();
-        ends_space = kept == ' ';
+        i += step;
     }
-    if let Some(start) = run {
-        dropped(start, text.len());
-    }
+    if let Some(start) = run { dropped(start, text.len()); }
     len
 }
 
@@ -167,26 +226,38 @@ impl TextEdit {
     }
 
     pub(crate) fn sanitize_with(single_line: bool, secure: bool, s: &str) -> Sanitized<'_> {
+        let bytes = s.as_bytes();
         if single_line {
-            if !s.contains(is_line_break) {
+            let Some((mut hit, mut step)) = find_line_break(bytes) else {
                 return Sanitized::Borrowed(s);
-            }
+            };
             let mut out = Wiped(String::with_capacity(s.len()));
-            out.extend(s.chars().filter(|&c| !is_line_break(c)));
+            let mut seg_start = 0;
+            loop {
+                out.0.push_str(&s[seg_start..hit]);
+                seg_start = hit + step;
+                let Some((rel, next_step)) = find_line_break(&bytes[seg_start..]) else { break; };
+                (hit, step) = (seg_start + rel, next_step);
+            }
+            out.0.push_str(&s[seg_start..]);
             return Sanitized::Owned(out);
         }
-        if !s.contains('\r') {
+        let Some(mut cr) = find_byte(bytes, b'\r') else {
             return Sanitized::Borrowed(s);
-        }
+        };
         let mut out = Wiped(String::with_capacity(s.len()));
-        let mut chars = s.chars().peekable();
-        while let Some(c) = chars.next() {
-            match (c, chars.peek()) {
-                ('\r', Some('\n')) => {}
-                ('\r', _) if secure => out.push('\n'),
-                _ => out.push(c),
+        let mut seg_start = 0;
+        loop {
+            let is_crlf = matches!(bytes.get(cr + 1), Some(b'\n'));
+            if is_crlf || secure {
+                out.0.push_str(&s[seg_start..cr]);
+                if !is_crlf { out.0.push('\n'); }
+                seg_start = cr + 1;
             }
+            let Some(rel) = find_byte(&bytes[cr + 1..], b'\r') else { break; };
+            cr += 1 + rel;
         }
+        out.0.push_str(&s[seg_start..]);
         Sanitized::Owned(out)
     }
 
@@ -545,3 +616,4 @@ mod fast_path_tests {
         assert_eq!(le.new_hash, TextEdit::hash_bytes(b"xyz!"));
     }
 }
+#[cfg(test)] #[path = "replace_fast_tests.rs"] mod replace_fast_tests;
