@@ -693,6 +693,7 @@ static DIGEST_SEEDS: std::sync::LazyLock<(
 /// Shared with `rune-kit`'s Markdown memoising so a subtree digest hashes each input once in
 /// both crates.
 #[doc(hidden)]
+#[derive(Clone)]
 pub struct PairHasher {
     a: std::collections::hash_map::DefaultHasher,
     b: std::collections::hash_map::DefaultHasher,

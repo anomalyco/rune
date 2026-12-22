@@ -19,7 +19,7 @@ use super::key::CacheLookup;
 use super::source::{CopySourceSnap, EpochBacking, StreamSourceKey};
 use super::{
     CACHE, Cache, Chunks, Doc, ExtendPlan, MARKDOWN_GAUGE, Meta, Parsed, STREAMS, bytes, cached_in,
-    extend_eof_deep_tail_owned, extend_owned, parse_full, plan_extend, table_tail,
+    code_tail, extend_eof_deep_tail_owned, extend_owned, parse_full, plan_extend, table_tail,
 };
 use crate::budget::{TouchedAt, now_wall, wall_stale};
 
@@ -106,6 +106,7 @@ pub(super) struct VerifiedSlot {
     prev_live: u64,
     /// Monotonic wall-clock instant when this slot was last inserted or hit (ZST on `wasm32`).
     touched_at: TouchedAt,
+    code_tail: Option<code_tail::OpenCodeTail>,
 }
 
 impl VerifiedSlot {
@@ -208,15 +209,19 @@ impl VerifiedCache {
     /// Removes and returns the cached entry so its `Rc<Vec<_>>` buffers drop to strong count 1
     /// for zero-clone in-place extension outside the TLS borrow.
     pub(super) fn take(&mut self, key: &VerifiedSlotKey) -> Option<VerifiedEntry> {
+        self.take_with_code_tail(key).map(|(entry, _)| entry)
+    }
+    fn take_with_code_tail(&mut self, key: &VerifiedSlotKey) -> Option<(VerifiedEntry, Option<code_tail::OpenCodeTail>)> {
         let slot = self.map.remove(key)?;
         self.bytes = self.bytes.saturating_sub(slot.bytes);
         self.sync_gauge();
-        Some(slot.entry)
+        Some((slot.entry, slot.code_tail))
     }
-
+    #[cfg(test)]
+    pub(super) fn insert(&mut self, key: VerifiedSlotKey, entry: VerifiedEntry) { self.insert_with_code_tail(key, entry, None); }
     /// Inserts or replaces `key`, enforcing active TTL sweeps, the entry count cap, and the byte
     /// ceiling while keeping `MARKDOWN_GAUGE` exact.
-    pub(super) fn insert(&mut self, key: VerifiedSlotKey, entry: VerifiedEntry) {
+    fn insert_with_code_tail(&mut self, key: VerifiedSlotKey, entry: VerifiedEntry, code_tail: Option<code_tail::OpenCodeTail>) {
         let now = rune::commit_generation();
         let wall = now_wall();
         if now > 0 && self.bytes > self.max_bytes / 2 && now.saturating_sub(self.last_sweep) >= SWEEP_INTERVAL {
@@ -238,7 +243,7 @@ impl VerifiedCache {
             })
             .unwrap_or(0);
         let slot =
-            VerifiedSlot { entry, bytes: entry_bytes, used: self.clock, commit: now, prev_live, touched_at: wall };
+            VerifiedSlot { entry, bytes: entry_bytes, used: self.clock, commit: now, prev_live, touched_at: wall, code_tail };
         if let Some(old) = self.map.insert(key, slot) {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
@@ -359,6 +364,7 @@ impl VerifiedCache {
         self.map.retain(|_, s| rune::is_live_commit(s.commit) || rune::is_live_commit(s.prev_live));
         let mut total = 0usize;
         for s in self.map.values_mut() {
+            s.code_tail = None;
             s.trim_slack();
             total += s.bytes;
         }
@@ -450,7 +456,7 @@ pub(in crate::markdown) fn stream_cached_verified(
 enum BorrowOutcome {
     Hit((Doc, Meta, Chunks, Option<CopySourceSnap>)),
     InvalidProof,
-    Extend { entry: VerifiedEntry, prev_len: usize, plan: Option<ExtendPlan> },
+    Extend { entry: VerifiedEntry, prev_len: usize, plan: Option<ExtendPlan>, code_tail: Option<code_tail::OpenCodeTail> },
     Fresh { docs_hit: Option<Parsed> },
 }
 
@@ -492,7 +498,7 @@ fn cached_verified_in(
                 }
             }
             StreamResolution::VerifiedAppend { prev_len } => {
-                if let Some(entry) = c.verified.take(&slot_key) {
+                if let Some((entry, code_tail)) = c.verified.take_with_code_tail(&slot_key) {
                     // Only attempt incremental extension when the prior parse was not rewritten by
                     // a non-identity `InputTransform`. Pass `false` for `has_transform` because
                     // `ExtendPlan::DeepTail` falls back straight to `parse_full` on non-identity
@@ -500,11 +506,11 @@ fn cached_verified_in(
                     let plan = if entry.parsed.edited {
                         None
                     } else {
-                        let allow_deep_tail = streaming;
-                        let allow_table_tail = transform.is_none();
-                        plan_extend(&entry.parsed, prev_len, src, allow_deep_tail, allow_table_tail, false)
+                        let (allow_deep_tail, allow_table_tail) = (streaming, transform.is_none());
+                        let tail_ref = code_tail.as_ref().filter(|_| allow_table_tail);
+                        plan_extend(&entry.parsed, prev_len, src, allow_deep_tail, allow_table_tail, false, tail_ref)
                     };
-                    BorrowOutcome::Extend { entry, prev_len, plan }
+                    BorrowOutcome::Extend { entry, prev_len, plan, code_tail }
                 } else {
                     BorrowOutcome::Fresh { docs_hit: None }
                 }
@@ -531,7 +537,7 @@ fn cached_verified_in(
             let (doc, meta, chunks) = cached_in(tls, src, parse, streaming, dialect, transform, true);
             (doc, meta, chunks, None)
         }
-        BorrowOutcome::Extend { mut entry, prev_len, plan } => {
+        BorrowOutcome::Extend { mut entry, prev_len, plan, code_tail } => {
             let (backing, snap) = if need_copy_backing {
                 let b = match entry.backing.take() {
                     Some(b) if b.borrow().buf.len() == prev_len => {
@@ -546,11 +552,16 @@ fn cached_verified_in(
                 (None, None)
             };
 
-            let base_last_idx = entry.parsed.doc.0.len().saturating_sub(1);
-            let (mut parsed, valid_blocks) = plan
+            let (base_last_idx, allow_code_tail) = (entry.parsed.doc.0.len().saturating_sub(1), transform.is_none());
+            let (mut parsed, valid_blocks, next_code_tail) = plan
                 .and_then(|plan| {
                     entry.parsed.ensure_meta();
-                    match plan {
+                    if let ExtendPlan::CodeTail { base_len, line_state, eof_scan } = plan {
+                        return code_tail::extend_code_tail_owned(entry.parsed, base_len, code_tail?, line_state, eof_scan, src)
+                            .map(|(p, t)| (p, base_last_idx, Some(t)));
+                    }
+                    let (p, valid) = match plan {
+                        ExtendPlan::CodeTail { .. } => unreachable!(),
                         ExtendPlan::DeepTail { base_len, cut_start, min_cols, .. } => {
                             if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
                                 None
@@ -597,16 +608,22 @@ fn cached_verified_in(
                             )
                             .map(|p| (p, valid))
                         }
-                    }
+                    }?;
+                    let t = code_tail::detect_code_tail(src, &p, allow_code_tail);
+                    Some((p, valid, t))
                 })
-                .unwrap_or_else(|| (parse_full(src, parse, streaming, dialect, transform, true), 0));
+                .unwrap_or_else(|| {
+                    let p = parse_full(src, parse, streaming, dialect, transform, true);
+                    let t = code_tail::detect_code_tail(src, &p, allow_code_tail);
+                    (p, 0, t)
+                });
             if !streaming {
                 sync_verified_chunks(&mut parsed, valid_blocks);
             }
 
             let out = (parsed.doc.clone(), parsed.meta.clone(), parsed.chunks.clone(), snap);
             let next_entry = VerifiedEntry { epoch: key.epoch, len: src.len(), parsed, backing };
-            tls.with_borrow_mut(|c| c.verified.insert(slot_key, next_entry));
+            tls.with_borrow_mut(|c| c.verified.insert_with_code_tail(slot_key, next_entry, next_code_tail));
             out
         }
         BorrowOutcome::Fresh { docs_hit } => {
@@ -627,9 +644,10 @@ fn cached_verified_in(
             } else {
                 (None, None)
             };
+            let next_code_tail = code_tail::detect_code_tail(src, &parsed, transform.is_none());
             let out = (parsed.doc.clone(), parsed.meta.clone(), parsed.chunks.clone(), snap);
             let next_entry = VerifiedEntry { epoch: key.epoch, len: src.len(), parsed, backing };
-            tls.with_borrow_mut(|c| c.verified.insert(slot_key, next_entry));
+            tls.with_borrow_mut(|c| c.verified.insert_with_code_tail(slot_key, next_entry, next_code_tail));
             out
         }
     }

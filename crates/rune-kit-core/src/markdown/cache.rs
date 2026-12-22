@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use super::*;
 
 mod bytes;
+mod code_tail;
 mod deep_tail;
 mod extend;
 mod key;
@@ -19,6 +20,7 @@ pub(super) use extend::{block_extend_clones, reset_block_extend_clones};
 pub(super) use table_tail::{reset_table_tail_clones, table_tail_clones};
 mod verified;
 
+pub(super) use code_tail::is_unclosed_top_level_fence;
 use deep_tail::detect_eof_deep_tail;
 use extend::{ExtendPlan, extend_eof_deep_tail_owned, extend_owned, plan_extend};
 #[cfg(test)]
@@ -262,6 +264,7 @@ pub(super) struct Cache {
     verified: verified::VerifiedCache,
     /// The sources parsed recently, newest first, which a stream's next string may extend.
     recent: VecDeque<RecentEntry>,
+    code_tails: code_tail::CodeTailCache,
     /// Upper bound on byte length of any key currently in `docs` so strictly longer stream appends
     /// skip hashing `src` for a guaranteed exact-lookup miss.
     pub(super) max_len: usize,
@@ -279,6 +282,7 @@ impl Cache {
             docs: Budget::with_gauge(docs_bytes, &MARKDOWN_GAUGE),
             verified: verified::VerifiedCache::new(verified::MAX_VERIFIED_ENTRIES, verified_bytes),
             recent: VecDeque::new(),
+            code_tails: code_tail::CodeTailCache::default(),
             max_len: 0,
             src_hints: SrcHintsCache::default(),
         }
@@ -320,12 +324,14 @@ impl Cache {
         if self.docs.used_now(key) { return false; }
         self.docs.remove(key);
         self.recent.retain(|e| e.key != *key);
+        self.code_tails.remove(key);
         true
     }
 
     fn trim_recent(&mut self) {
         let docs = &self.docs;
         self.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+        self.code_tails.retain(|k| docs.peek(k as &dyn CacheLookup).is_some(), true);
         if self.recent.is_empty() {
             if self.recent.capacity() > 0 {
                 self.recent = VecDeque::new();
@@ -340,6 +346,7 @@ impl Cache {
         self.docs.rest_evict_oversized();
         self.verified.rest();
         self.src_hints.clear();
+        self.code_tails.clear();
         self.trim_recent();
     }
 
@@ -485,7 +492,7 @@ fn cached_in(
     let transform_id = transform.map(InputTransform::id);
     let mut candidates = Candidates::new();
     let mut prefix_hasher: Option<(usize, FxStreamHasher)> = None;
-    let mut extend: Option<(Parsed, ExtendPlan)> = None;
+    let mut extend: Option<(Parsed, ExtendPlan, Option<code_tail::OpenCodeTail>)> = None;
     let hit = tls.with_borrow_mut(|c| {
         if src.len() <= c.max_len {
             let lookup = c.lookup_key(src, dialect, transform_id);
@@ -545,13 +552,15 @@ fn cached_in(
         for slot in &mut candidates.slots[..candidates.len] {
             let CandidateSlot::Pending(last) = slot else { continue };
             let Some(base) = c.docs.peek(last) else { continue };
-            let Some(plan) = plan_extend(base, last.src.len(), src, allow_deep_tail, allow_table_tail, has_transform) else { continue };
-            let owned = base.clone();
+            let tail_ref = if allow_table_tail { c.code_tails.peek(last) } else { None };
+            let Some(plan) = plan_extend(base, last.src.len(), src, allow_deep_tail, allow_table_tail, has_transform, tail_ref) else { continue };
+            let (owned, used) = (base.clone(), c.docs.used_now(last));
+            let taken_tail = matches!(plan, ExtendPlan::CodeTail { .. }).then(|| c.code_tails.clone_or_take(last, used)).flatten();
             // Drop the superseded prefix *before* extending when nothing drew it this commit, so every
             // `Rc<Vec<_>>` inside `owned` drops to strong count 1 and truncates/extends in place with
             // zero cloning of settled prefix blocks.
             if c.drop_unused(last) { *slot = CandidateSlot::Removed; }
-            extend = Some((owned, plan));
+            extend = Some((owned, plan, taken_tail));
             break;
         }
         None
@@ -559,10 +568,15 @@ fn cached_in(
     if let Some(hit) = hit { return hit; }
     // Run any user-supplied transform and parsing outside the TLS `RefCell` borrow so re-entrant
     // cache reads inside a transform closure cannot panic on double-borrow.
-    let parsed = extend
-        .and_then(|(mut owned, plan)| {
+    let allow_code_tail = transform.is_none();
+    let (parsed, next_code_tail) = extend
+        .and_then(|(mut owned, plan, taken_tail)| {
             owned.ensure_meta();
-            match plan {
+            if let ExtendPlan::CodeTail { base_len, line_state, eof_scan } = plan {
+                return code_tail::extend_code_tail_owned(owned, base_len, taken_tail?, line_state, eof_scan, src).map(|(p, t)| (p, Some(t)));
+            }
+            let p = match plan {
+                ExtendPlan::CodeTail { .. } => unreachable!(),
                 ExtendPlan::DeepTail { base_len, cut_start, min_cols, cut_fallback } => {
                     if transform.is_some_and(|t| !t.is_identity(&src[cut_start..])) {
                         let (cut_idx, cut, eof_scan) = cut_fallback?;
@@ -583,9 +597,15 @@ fn cached_in(
                         owned, base_len, cut_idx, cut, eof_scan, src, parse, streaming, dialect, transform, false,
                     )
                 }
-            }
+            }?;
+            let t = code_tail::detect_code_tail(src, &p, allow_code_tail);
+            Some((p, t))
         })
-        .unwrap_or_else(|| parse_full(src, parse, streaming, dialect, transform, need_meta));
+        .unwrap_or_else(|| {
+            let p = parse_full(src, parse, streaming, dialect, transform, need_meta);
+            let t = code_tail::detect_code_tail(src, &p, allow_code_tail);
+            (p, t)
+        });
     tls.with_borrow_mut(|c| {
         // A stream's earlier strings are dead once it grows, unless something drew one this
         // commit; skip entries already dropped above to avoid redundant lookups.
@@ -604,9 +624,11 @@ fn cached_in(
         if evicted {
             let docs = &c.docs;
             c.recent.retain(|e| docs.peek(&e.key as &dyn CacheLookup).is_some());
+            c.code_tails.retain(|k| docs.peek(k as &dyn CacheLookup).is_some(), false);
         }
         if !evicted || c.docs.peek(&key as &dyn CacheLookup).is_some() {
             c.max_len = c.max_len.max(key_len);
+            if let Some(tail) = next_code_tail { c.code_tails.remember(key.clone(), tail); }
             c.remember(RecentEntry { key, src_hasher });
         }
     });

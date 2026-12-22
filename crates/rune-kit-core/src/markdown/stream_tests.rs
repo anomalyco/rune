@@ -275,3 +275,56 @@ fn probe_doc_tail_and_single_pass_streaming_match_reference_parse() {
         assert!(cell.borrow().capacity() <= STREAM_SCRATCH_CAP);
     });
 }
+
+#[test]
+fn unclosed_top_level_fence_fast_path_matches_probe() {
+    use super::super::cache::is_unclosed_top_level_fence;
+    use super::super::parser::{Tail, parse_doc_tail};
+
+    assert!(is_unclosed_top_level_fence("```"));
+    assert!(is_unclosed_top_level_fence("```rs"));
+    assert!(is_unclosed_top_level_fence("```rs\n| not a table\n**open"));
+    assert!(is_unclosed_top_level_fence("~~~py~info\n``\n```"));
+    assert!(is_unclosed_top_level_fence("````md\n```\nstill open"));
+    assert!(!is_unclosed_top_level_fence(""));
+    assert!(!is_unclosed_top_level_fence("``"));
+    assert!(!is_unclosed_top_level_fence(" ```rs\nindented"));
+    assert!(!is_unclosed_top_level_fence("```a`b\nnot a fence"));
+    assert!(!is_unclosed_top_level_fence("```rs\r\ncrlf"));
+    assert!(!is_unclosed_top_level_fence("```rs\nok\r\n"));
+    assert!(!is_unclosed_top_level_fence("```rs\nok\n```"));
+    assert!(!is_unclosed_top_level_fence("```rs\nok\n```\n**open"));
+    assert!(!is_unclosed_top_level_fence("```rs\nok\n    ```"));
+    assert!(!is_unclosed_top_level_fence("```rs\nok\n> ```"));
+    assert!(!is_unclosed_top_level_fence("```rs\nok\n\x0b```"));
+
+    let docs = [
+        "```rs\nlet x = a * b;\n| a | b\n$$\n",
+        "~~~ts~x\nconst s = `hi`;\n~~~\n\n**open",
+        "````md\n```rs\nfn f() {}\n```\n````\n",
+        "```a`b\n**open",
+        "```rs\nlet z = \"a\0b\";\n| pipe",
+        "```rs\r\nlet x = 1;\r\n```\r\n**open",
+        "```rs\n    ```\nmore\n```\n",
+        " ```rs\nindented\n```\n",
+    ];
+    for dialect in [Dialect::default(), Dialect { html_as_text: true, ..Dialect::default() }] {
+        for doc in docs {
+            for src in prefixes(doc) {
+                if is_unclosed_top_level_fence(src) {
+                    let (raw, tail, raw_ref) = parse_doc_tail(src, dialect);
+                    assert_eq!(tail, Tail::Code, "fast path must only fire for Tail::Code: {src:?}");
+                    assert_eq!(held_table(src, tail, columns(&raw) > 0), None);
+                    let got = parse_streaming_with_refs(src, dialect);
+                    assert_eq!(got, (raw, raw_ref, None), "fast path mismatch for {src:?}");
+                } else {
+                    let got = parse_streaming_with_refs(src, dialect);
+                    let (raw, tail, raw_ref) = parse_doc_tail(src, dialect);
+                    if tail == Tail::Code && held_table(src, tail, columns(&raw) > 0).is_none() {
+                        assert_eq!(got, (raw, raw_ref, None));
+                    }
+                }
+            }
+        }
+    }
+}
