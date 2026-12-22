@@ -162,7 +162,7 @@ impl RuntimeCore {
         if self.text.text_epoch() != self.commit.text_epoch {
             return None;
         }
-        if present_len == self.tree.nodes.len()
+        if present_len == self.tree.slot_cap()
             && self.tree.fresh_input_indices().is_some_and(|ix| {
                 !ix.above_overlays.is_empty()
                     || ix.has_backdrop_boundary

@@ -326,6 +326,19 @@ impl LayoutStore {
     /// Re-attaches resident `PARKED` slots back into the active commit starting at
     /// `first_node_idx` without re-inserting keys, cloning styles, or copying child slices.
     pub fn unpark_slots(&mut self, slots: &[SlotId], first_node_idx: u32) {
+        self.unpark_slots_with(slots, Some(first_node_idx));
+    }
+
+    /// Re-attaches resident `PARKED` slots back into the active commit with identity mapping
+    /// (`node_idx[s] = s.0`) without re-inserting keys, cloning styles, or copying child slices.
+    #[inline]
+    #[doc(hidden)]
+    pub fn unpark_slots_identity(&mut self, slots: &[SlotId]) {
+        self.unpark_slots_with(slots, None);
+    }
+
+    #[inline]
+    fn unpark_slots_with(&mut self, slots: &[SlotId], first_node_idx: Option<u32>) {
         debug_assert_eq!(self.phase, CommitPhase::Flattening);
         if self.phase == CommitPhase::Flattening && !slots.is_empty() {
             self.full_undo.state_undo.reserve(slots.len());
@@ -339,7 +352,7 @@ impl LayoutStore {
             let idx = slot.0 as usize;
             debug_assert!(idx < self.meta.len());
             debug_assert_eq!(self.node_idx[idx], PARKED);
-            let next_idx = first_node_idx + k as u32;
+            let next_idx = first_node_idx.map_or(slot.0, |base| base + k as u32);
             debug_assert!(is_mounted(next_idx));
             self.node_idx[idx] = next_idx;
             self.born_commit[idx] = self.commit_gen;

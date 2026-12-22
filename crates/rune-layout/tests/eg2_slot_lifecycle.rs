@@ -547,3 +547,122 @@ fn stage_unvisited_retire_abort_and_commit_semantics() {
     assert_eq!(st.live_count(), 1);
     assert_eq!(st.resident_count(), 2);
 }
+
+#[test]
+fn reuse_and_unpark_slots_identity_preserve_slot_indices() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (s1, _) = st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (_s2, _) = st.sync_node(2, 1, fixed_leaf(20.0, 20.0), None, false, m2, false);
+    let m3 = st.begin_children();
+    let (s3, _) = st.sync_node(3, 2, fixed_leaf(30.0, 30.0), None, false, m3, false);
+    let m4 = st.begin_children();
+    let (s4, _) = st.sync_node(4, 3, fixed_leaf(40.0, 40.0), None, false, m4, false);
+    st.finish_flatten();
+
+    // Drop key 2 (leaving a hole at slot 1) and park keys 3 and 4.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    st.stage_park_slots(&[s3, s4], |_| true, |_| false);
+    st.finish_flatten();
+    st.commit_staged_park_slots(&[s3, s4]);
+    assert_eq!(st.slot_of_key(2), None);
+    assert_eq!(st.parked_count(), 2);
+
+    // Unpark in reverse order with identity indices (slot 1 remains free).
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    st.unpark_slots_identity(&[]);
+    st.unpark_slots_identity(&[s4, s3]);
+    st.finish_flatten();
+    assert_eq!(st.parked_count(), 0);
+    assert_eq!(st.mounted_node_index(3), Some(s3.0 as usize));
+    assert_eq!(st.mounted_node_index(4), Some(s4.0 as usize));
+
+    // Reuse in arbitrary sparse order with identity indices.
+    st.begin_commit();
+    st.reuse_slots_identity(core::iter::empty());
+    st.reuse_slots_identity([s4, s1, s3].into_iter());
+    st.finish_flatten();
+    assert_eq!(st.mounted_node_index(1), Some(s1.0 as usize));
+    assert_eq!(st.mounted_node_index(3), Some(s3.0 as usize));
+    assert_eq!(st.mounted_node_index(4), Some(s4.0 as usize));
+}
+
+#[test]
+fn abort_full_commit_and_restore_and_clear_prev_boxes_restore_geometry() {
+    let mut st = LayoutStore::new();
+    st.begin_commit();
+    let m1 = st.begin_children();
+    let (s1, _) = st.sync_node(1, 0, fixed_leaf(10.0, 10.0), None, false, m1, false);
+    let m2 = st.begin_children();
+    let (s2, _) = st.sync_node(2, 1, fixed_leaf(20.0, 20.0), None, false, m2, false);
+    let mr = st.begin_children();
+    st.push_child(s1);
+    st.push_child(s2);
+    let (root, _) = st.sync_node(100, 2, LayoutStyle::rune_base(FlexDirection::Row), None, false, mr, false);
+    st.finish_flatten();
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    st.clear_box_written();
+    let (b_root, b1, b2) = (st.box_layout(root), st.box_layout(s1), st.box_layout(s2));
+
+    // Standalone relayout rollback via `restore_and_clear_prev_boxes`.
+    st.set_style_and_mark_ancestors(s1, fixed_leaf(77.0, 33.0), [root]);
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    assert!(!st.box_layout(s1).bit_eq(&b1));
+    assert!(st.is_box_written(s1));
+    assert!(
+        st.box_written_slots()
+            .get(s1.0 as usize >> 6)
+            .is_some_and(|&w| (w & (1u64 << (s1.0 & 63))) != 0)
+    );
+    st.restore_and_clear_prev_boxes();
+    assert!(st.box_layout(s1).bit_eq(&b1));
+    assert!(st.box_layout(root).bit_eq(&b_root));
+    assert!(!st.has_any_box_written());
+    assert!(st.box_written_slots().iter().all(|&w| w == 0));
+
+    // Full-commit abort with no appended tail slots restores mutated boxes and clears staged retire.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(99.0, 50.0), None, false, m1, false);
+    let mr = st.begin_children();
+    st.push_child(s1);
+    st.sync_node(100, 2, LayoutStyle::rune_base(FlexDirection::Row), None, false, mr, false);
+    st.stage_unvisited_retire();
+    assert_eq!(st.staged_retire_slots(), &[s2]);
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    assert!(!st.box_layout(s1).bit_eq(&b1));
+    st.abort_full_commit();
+    assert!(st.staged_retire_slots().is_empty());
+    assert!(st.box_layout(s1).bit_eq(&b1));
+    assert!(st.box_layout(s2).bit_eq(&b2));
+    assert!(st.box_layout(root).bit_eq(&b_root));
+    assert!(!st.has_any_box_written());
+
+    // Full-commit abort with an appended tail slot truncates the tail and restores pre-existing boxes.
+    st.begin_commit();
+    let m1 = st.begin_children();
+    st.sync_node(1, 0, fixed_leaf(44.0, 22.0), None, false, m1, false);
+    let m3 = st.begin_children();
+    let (s3, _) = st.sync_node(3, 3, fixed_leaf(5.0, 5.0), None, false, m3, false);
+    let mr = st.begin_children();
+    st.push_child(s1);
+    st.push_child(s3);
+    st.sync_node(100, 2, LayoutStyle::rune_base(FlexDirection::Row), None, false, mr, false);
+    st.stage_unvisited_retire();
+    assert_eq!(st.staged_retire_slots(), &[s2]);
+    st.compute_layout(root, Size::MAX_CONTENT, zero_leaf);
+    assert!(!st.box_layout(s1).bit_eq(&b1));
+    st.abort_full_commit();
+    assert_eq!(st.slot_len(), 3);
+    assert!(st.staged_retire_slots().is_empty());
+    assert!(st.box_layout(s1).bit_eq(&b1));
+    assert!(st.box_layout(s2).bit_eq(&b2));
+    assert!(st.box_layout(root).bit_eq(&b_root));
+    assert!(!st.has_any_box_written());
+}

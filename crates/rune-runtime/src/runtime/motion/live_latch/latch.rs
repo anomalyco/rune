@@ -55,20 +55,14 @@ fn apply_direct<T: rune_motion::Animatable>(scene: &mut Scene, id: NodeId, p: Pr
 }
 
 impl timer_wake::FrameState {
-    /// Latches live text and bindings on nodes `live` (`NodeLists::live`) of `nodes`.
-    /// Only `nodes[..present_len]` are mounted in `taffy`; retired exiting nodes at
-    /// `i >= present_len` keep updating their text in place without touching `taffy`.
+    /// Latches live text and bindings on `live` (`NodeLists::live`) slots of `tree`.
+    /// Only present slots are mounted in `taffy`; retired exiting slots keep updating their text
+    /// in place without touching `taffy`.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     #[doc(hidden)] pub fn latch_live(
         &mut self,
-        nodes: &mut [Node],
-        tables: &mut types::NodeTables,
-        local_overrides: &mut HashMap<NodeId, MRect>,
-        root_origins: &mut [[f32; 2]],
-        exiting_boxes: &HashMap<NodeId, rune_layout::BoxLayout>,
-        hidden_boxes: &[(NodeId, rune_layout::BoxLayout)],
-        present_len: usize,
+        tree: &mut types::TreeState,
         live: &[usize],
         frozen_texts: &crate::runtime::selectable::freeze::FrozenMap,
         scene: &mut Scene,
@@ -89,7 +83,10 @@ impl timer_wake::FrameState {
         let (mut active, mut mutated) = (false, false);
         let (mut only_direct_fills, mut only_quiet_tracks) = (true, true);
         let (mut text_changed, mut paint_text_changed, mut inline_placed) = (false, false, false);
-        let present_len = present_len.min(nodes.len());
+        let present_len = tree.present_count();
+        let types::TreeLayoutMut {
+            nodes, tables, local_overrides, root_origins, exiting_boxes, hidden_boxes, ..
+        } = tree.split_layout_mut();
         let exiting_any = !scene.exiting().is_empty();
         for &i in live {
             if i >= nodes.len() { continue; }

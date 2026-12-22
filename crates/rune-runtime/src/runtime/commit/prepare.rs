@@ -106,7 +106,7 @@ impl RuntimeCore {
         let (mut node_index, mut path_ids, mut tables, mut memo) = (NodeIndex::default(), HashMap::default(), types::NodeTables::default(), crate::memo::MemoCache::default());
         let (prev_overrides, exiting_boxes) = (HashMap::default(), HashMap::default());
         let mut memo_reuse = memo_reuse::MemoReuseCache::default();
-        let (mut next_id, mut scrolls, mut virtuals) = (0u64, HashMap::default(), HashMap::default());
+        let (mut next_id, mut scrolls, mut virtuals) = (1u64, HashMap::default(), HashMap::default());
         let mut recent_virtuals = parked_virtuals::RecentVirtuals::default();
         let mut virtual_items = virtual_items::VirtualItemsState::default();
         let mut retained = crate::memo::retained::RetainedRegistry::default();

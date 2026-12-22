@@ -358,3 +358,164 @@ pub fn debug_verify_topo(nodes: &[Node], present_len: usize, topo: &[SlotTopo]) 
     assert_eq!(visited_present, present_len, "missing present slots");
     assert_eq!(visited, n, "visited {visited}/{n} (cycle/unreachable)");
 }
+
+/// Appends detached `child` to the tail of `parent`'s intrusive child list and sets its parent.
+#[inline]
+#[doc(hidden)]
+pub fn link_child_tail(topo: &mut [SlotTopo], nodes: &mut [Node], parent: NodeSlot, child: NodeSlot) {
+    debug_assert!(parent < topo.len() && parent < nodes.len());
+    debug_assert!(child < topo.len() && child < nodes.len());
+    debug_assert_ne!(parent, child);
+    debug_assert!(child < TOPO_NONE as usize);
+    debug_assert!(nodes[child].parent().is_none(), "link_child_tail requires detached child");
+    debug_assert_eq!(topo[child].prev_sibling, TOPO_NONE);
+    debug_assert_eq!(topo[child].next_sibling, TOPO_NONE);
+    let child_u32 = child as u32;
+    let prev = topo[parent].last_child;
+    if prev == TOPO_NONE {
+        topo[parent].first_child = child_u32;
+    } else {
+        topo[prev as usize].next_sibling = child_u32;
+    }
+    topo[child].prev_sibling = prev;
+    topo[child].next_sibling = TOPO_NONE;
+    topo[parent].last_child = child_u32;
+    nodes[child].set_parent(Some(parent));
+}
+
+/// Inserts detached `child` into `parent`'s intrusive child list right after `after` (or at the
+/// head when `after` is `None`) and sets its parent.
+#[inline]
+#[doc(hidden)]
+pub fn link_child_after(
+    topo: &mut [SlotTopo],
+    nodes: &mut [Node],
+    parent: NodeSlot,
+    after: Option<NodeSlot>,
+    child: NodeSlot,
+) {
+    debug_assert!(parent < topo.len() && parent < nodes.len());
+    debug_assert!(child < topo.len() && child < nodes.len());
+    debug_assert_ne!(parent, child);
+    debug_assert!(child < TOPO_NONE as usize);
+    debug_assert!(nodes[child].parent().is_none(), "link_child_after requires detached child");
+    debug_assert_eq!(topo[child].prev_sibling, TOPO_NONE);
+    debug_assert_eq!(topo[child].next_sibling, TOPO_NONE);
+    let child_u32 = child as u32;
+    match after {
+        None => {
+            let next = topo[parent].first_child;
+            topo[child].prev_sibling = TOPO_NONE;
+            topo[child].next_sibling = next;
+            if next == TOPO_NONE {
+                topo[parent].last_child = child_u32;
+            } else {
+                topo[next as usize].prev_sibling = child_u32;
+            }
+            topo[parent].first_child = child_u32;
+        }
+        Some(prev) => {
+            debug_assert!(prev < topo.len() && prev < nodes.len() && prev != child);
+            debug_assert_eq!(nodes[prev].parent(), Some(parent));
+            let prev_u32 = prev as u32;
+            let next = topo[prev].next_sibling;
+            topo[child].prev_sibling = prev_u32;
+            topo[child].next_sibling = next;
+            topo[prev].next_sibling = child_u32;
+            if next == TOPO_NONE {
+                topo[parent].last_child = child_u32;
+            } else {
+                topo[next as usize].prev_sibling = child_u32;
+            }
+        }
+    }
+    nodes[child].set_parent(Some(parent));
+}
+
+/// Unlinks `slot` from its parent's intrusive child list, leaving `slot`'s own `first_child` /
+/// `last_child` subtree intact, clearing its sibling links and `parent`, and returning the former
+/// parent (or `None` if already detached).
+#[inline]
+#[doc(hidden)]
+pub fn unlink_slot(topo: &mut [SlotTopo], nodes: &mut [Node], slot: NodeSlot) -> Option<NodeSlot> {
+    let parent = nodes[slot].parent()?;
+    let prev = topo[slot].prev_sibling;
+    let next = topo[slot].next_sibling;
+    if prev == TOPO_NONE {
+        debug_assert_eq!(topo[parent].first_child, slot as u32);
+        topo[parent].first_child = next;
+    } else {
+        topo[prev as usize].next_sibling = next;
+    }
+    if next == TOPO_NONE {
+        debug_assert_eq!(topo[parent].last_child, slot as u32);
+        topo[parent].last_child = prev;
+    } else {
+        topo[next as usize].prev_sibling = prev;
+    }
+    topo[slot].prev_sibling = TOPO_NONE;
+    topo[slot].next_sibling = TOPO_NONE;
+    nodes[slot].set_parent(None);
+    Some(parent)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn kids(topo: &[SlotTopo], parent: NodeSlot) -> Vec<NodeSlot> {
+        ChildrenIter { topo, next: decode(topo[parent].first_child) }.collect()
+    }
+
+    fn kids_rev(topo: &[SlotTopo], parent: NodeSlot) -> Vec<NodeSlot> {
+        ChildrenRevIter { topo, next: decode(topo[parent].last_child) }.collect()
+    }
+
+    #[test]
+    fn sparse_link_and_unlink_handles_all_positions_and_subtrees() {
+        // Non-monotonic sparse slot layout: parent = 7, children = [5, 1, 9, 2], grandchild = 4 under 1.
+        let mut nodes: Vec<Node> = (0..10).map(|_| Node::tombstone()).collect();
+        let mut topo = vec![SlotTopo::EMPTY; 10];
+
+        assert_eq!(unlink_slot(&mut topo, &mut nodes, 7), None);
+
+        // Single child via `link_child_after(None)`.
+        link_child_after(&mut topo, &mut nodes, 7, None, 1);
+        link_child_tail(&mut topo, &mut nodes, 1, 4);
+        assert_eq!(kids(&topo, 7), vec![1]);
+        assert_eq!(kids_rev(&topo, 7), vec![1]);
+        assert_eq!(nodes[1].parent(), Some(7));
+
+        // Insert head (5), tail (2), middle (9 after 1).
+        link_child_after(&mut topo, &mut nodes, 7, None, 5);
+        link_child_tail(&mut topo, &mut nodes, 7, 2);
+        link_child_after(&mut topo, &mut nodes, 7, Some(1), 9);
+        assert_eq!(kids(&topo, 7), vec![5, 1, 9, 2]);
+        assert_eq!(kids_rev(&topo, 7), vec![2, 9, 1, 5]);
+
+        // Unlink middle (1) — preserves its grandchild (4).
+        assert_eq!(unlink_slot(&mut topo, &mut nodes, 1), Some(7));
+        assert_eq!(nodes[1].parent(), None);
+        assert_eq!(topo[1].prev_sibling, TOPO_NONE);
+        assert_eq!(topo[1].next_sibling, TOPO_NONE);
+        assert_eq!(kids(&topo, 1), vec![4]);
+        assert_eq!(kids(&topo, 7), vec![5, 9, 2]);
+        assert_eq!(kids_rev(&topo, 7), vec![2, 9, 5]);
+
+        // Re-insert 1 after tail (2).
+        link_child_after(&mut topo, &mut nodes, 7, Some(2), 1);
+        assert_eq!(kids(&topo, 7), vec![5, 9, 2, 1]);
+        assert_eq!(kids_rev(&topo, 7), vec![1, 2, 9, 5]);
+
+        // Unlink first (5), last (1), middle/remaining (9, 2).
+        assert_eq!(unlink_slot(&mut topo, &mut nodes, 5), Some(7));
+        assert_eq!(kids(&topo, 7), vec![9, 2, 1]);
+        assert_eq!(unlink_slot(&mut topo, &mut nodes, 1), Some(7));
+        assert_eq!(kids(&topo, 7), vec![9, 2]);
+        assert_eq!(unlink_slot(&mut topo, &mut nodes, 9), Some(7));
+        assert_eq!(kids(&topo, 7), vec![2]);
+        assert_eq!(kids_rev(&topo, 7), vec![2]);
+        assert_eq!(unlink_slot(&mut topo, &mut nodes, 2), Some(7));
+        assert_eq!(topo[7], SlotTopo::EMPTY);
+    }
+}

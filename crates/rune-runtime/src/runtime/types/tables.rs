@@ -297,6 +297,39 @@ impl NodeTables {
         *self = next;
     }
 
+    /// Sparse-slot counterpart of [`Self::compact`]: re-interns only slots whose bit is set in
+    /// `alive` (iterated via trailing-zero scan), skipping dead tombstones.
+    ///
+    /// Caller must ensure no live [`Node`] outside `slots` (for example in `CommitUndo` or
+    /// `spare_tree`) references `self`.
+    #[doc(hidden)] pub fn compact_alive(&mut self, slots: &mut [Node], alive: &[u64]) {
+        let mut next = Self::default();
+        let len = slots.len();
+        for (word_idx, &raw_word) in alive.iter().enumerate() {
+            let Some(base) = word_idx.checked_mul(64) else { break };
+            if base >= len {
+                break;
+            }
+            let mut word = raw_word;
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                word &= word - 1;
+                let s = base + bit;
+                if s >= len {
+                    break;
+                }
+                let n = &mut slots[s];
+                let spring = self.node_motion(n);
+                let hw = self.node_hover_within(n);
+                let lang = self.node_lang(n);
+                next.set_node_motion(n, spring);
+                next.set_node_hover_within(n, hw);
+                next.set_node_lang(n, lang);
+            }
+        }
+        *self = next;
+    }
+
     /// Retained heap bytes owned by the per-tree intern tables (for `rune.runtime.nodes`).
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {

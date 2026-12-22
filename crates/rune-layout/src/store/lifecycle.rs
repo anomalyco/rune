@@ -329,6 +329,28 @@ impl LayoutStore {
         }
     }
 
+    /// Returns the slots currently queued for retirement by [`Self::stage_unvisited_retire`].
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    #[doc(hidden)]
+    pub fn staged_retire_slots(&self) -> &[SlotId] {
+        &self.staged_retire
+    }
+
+    /// Restores every slot overwritten since the last [`Self::clear_box_written`] back to its
+    /// saved pre-commit `BoxLayout` and clears the dirty-box bitset.
+    #[inline]
+    #[doc(hidden)]
+    pub fn restore_and_clear_prev_boxes(&mut self) {
+        self.restore_prev_boxes();
+    }
+
+    /// Bitset of slots whose computed box has been written since [`Self::clear_box_written`].
+    #[cfg_attr(not(feature = "size-lean"), inline(always))]
+    #[doc(hidden)]
+    pub fn box_written_slots(&self) -> &[u64] {
+        &self.box_written_slots
+    }
+
     /// Frees every slot queued by [`Self::stage_unvisited_retire`] and returns `phase` to
     /// `BetweenCommits`, matching [`Self::finish_flatten`].
     #[doc(hidden)]
@@ -447,28 +469,23 @@ impl LayoutStore {
             self.node_idx.truncate(saved_meta_len);
             self.slot_keys.truncate(saved_meta_len);
             self.parents.truncate(saved_meta_len);
-            let prev = self.prev_boxes.get_mut();
-            if !prev.is_empty() {
-                let sorted_len = self.prev_boxes_sorted_len.get_mut();
-                let was_sorted = *sorted_len == prev.len();
-                prev.retain(|&(slot, _)| (slot as usize) < saved_meta_len);
-                *sorted_len = if was_sorted || prev.len() <= 1 { prev.len() } else { 0 };
-            }
             let keep_words = saved_meta_len.div_ceil(64);
             if self.box_written_slots.len() > keep_words {
                 self.box_written_slots.truncate(keep_words);
-            }
-            if let Some(last) = self.box_written_slots.get_mut(saved_meta_len >> 6) {
-                let rem = saved_meta_len & 63;
-                if rem != 0 {
-                    *last &= (1u64 << rem) - 1;
-                }
             }
             self.scratch.height_mono.truncate(saved_meta_len);
             self.free.retain(|&s| (s as usize) < saved_meta_len);
             self.committed_free_len = self.committed_free_len.min(self.free.len());
             self.mutated_slots.retain(|&s| (s as usize) < saved_meta_len);
         }
+        for &(s, _) in self.prev_boxes.get_mut().iter() {
+            let idx = s as usize;
+            if idx < saved_meta_len && !self.meta[idx].has_mutated() {
+                self.meta[idx].len_and_flags |= MUTATED_BIT;
+                self.mutated_slots.push(s);
+            }
+        }
+        self.restore_prev_boxes();
 
         core::mem::swap(&mut self.prev_live_slots, &mut curr);
         self.curr_live_slots = curr;

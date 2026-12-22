@@ -149,6 +149,22 @@ impl LayoutStore {
         slots: impl ExactSizeIterator<Item = SlotId>,
         first_node_idx: u32,
     ) {
+        self.reuse_slots_with(slots, Some(first_node_idx));
+    }
+
+    /// Reuses resident `slots` in the active commit with identity mapping (`node_idx[s] = s.0`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn reuse_slots_identity(&mut self, slots: impl ExactSizeIterator<Item = SlotId>) {
+        self.reuse_slots_with(slots, None);
+    }
+
+    #[inline]
+    fn reuse_slots_with(
+        &mut self,
+        slots: impl ExactSizeIterator<Item = SlotId>,
+        first_node_idx: Option<u32>,
+    ) {
         let count = slots.len();
         if count == 0 {
             return;
@@ -165,7 +181,7 @@ impl LayoutStore {
                 } else if idx < saved_meta && self.born_commit[idx] != self.commit_gen {
                     self.record_partial_slot_undo(slot.0);
                 }
-                self.node_idx[idx] = first_node_idx + k as u32;
+                self.node_idx[idx] = first_node_idx.map_or(slot.0, |base| base + k as u32);
             }
             return;
         }
@@ -179,7 +195,7 @@ impl LayoutStore {
                 self.visited_existing += 1;
                 self.curr_live_slots.push(slot.0);
             }
-            self.node_idx[idx] = first_node_idx + k as u32;
+            self.node_idx[idx] = first_node_idx.map_or(slot.0, |base| base + k as u32);
         }
     }
 

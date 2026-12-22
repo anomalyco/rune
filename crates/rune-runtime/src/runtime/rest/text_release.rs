@@ -296,14 +296,16 @@ impl RuntimeCore {
             env,
             ..
         } = self;
+        let (node, tables, local_overrides, exiting_boxes, hidden_boxes, root_origins) =
+            tree.split_node_mut(i);
         let geom = types::NodeGeom::curr(
             &commit.layout,
-            &tree.local_overrides,
-            &tree.exiting_boxes,
-            &tree.hidden_boxes,
-            &tree.root_origins,
+            local_overrides,
+            exiting_boxes,
+            hidden_boxes,
+            root_origins,
         );
-        if ensure_node_text_layout(text, &mut tree.nodes[i], &tree.tables, geom, env.scale) {
+        if ensure_node_text_layout(text, node, tables, geom, env.scale) {
             tree.text_release_gen = tree.text_release_gen.wrapping_add(1);
         }
     }

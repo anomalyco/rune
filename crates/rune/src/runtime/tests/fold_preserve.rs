@@ -894,10 +894,10 @@ fn virtual_rows_fold_glide_retry_and_stale_node_index_keep_visible_sibling() {
     ] {
         let mut probe = v.clone();
         probe.viewport = bad_vp;
-        crate::runtime::virtual_list::window::extend_for_active_growth(
+        crate::runtime::virtual_list::window::extend_for_active_growth_tree(
             &mut probe,
             Some(list_idx),
-            &core.tree.nodes,
+            &core.tree,
             &stale_index,
             Some(&core.motion),
             bad_off,
@@ -906,10 +906,10 @@ fn virtual_rows_fold_glide_retry_and_stale_node_index_keep_visible_sibling() {
         assert_eq!(probe.range, shrunk);
     }
 
-    crate::runtime::virtual_list::window::extend_for_active_growth(
+    crate::runtime::virtual_list::window::extend_for_active_growth_tree(
         &mut v,
         Some(list_idx),
-        &core.tree.nodes,
+        &core.tree,
         &stale_index,
         Some(&core.motion),
         480.0,

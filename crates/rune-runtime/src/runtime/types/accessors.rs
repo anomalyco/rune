@@ -1,6 +1,6 @@
 //! Access to packed node state, cold metadata, and the placeholder used during commit reuse.
 
-use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeKey, NodePath, NodeTables, RowLayout, Visual};
+use super::{Anim, Elision, InputSpec, Node, NodeCold, NodeColdSlot, NodeFlags, NodeGeomFlags, NodeId, NodeKey, NodeLayoutFlags, NodePath, NodeTables, ParentIdx, RowLayout, Visual};
 
 impl Node {
     #[inline]
@@ -234,6 +234,31 @@ impl Node {
             || self.vis.cold.get().is_some_and(|c| {
                 (c.pixels.is_some() && c.pixels_tint.is_none()) || c.has_surface()
             })
+    }
+
+    /// Zero-allocation placeholder stored in dead, free, or parked slot entries.
+    /// Dropping a tombstone performs zero heap or TLS-pool work.
+    #[inline]
+    #[doc(hidden)] pub fn tombstone() -> Self {
+        Node {
+            id: NodeId(0),
+            path: NodePath::empty(),
+            key: NodeKey::NONE,
+            handlers: crate::cold::Cold::NONE,
+            cold: NodeColdSlot::NONE,
+            vis: Visual::default(),
+            taffy: rune_layout::SlotId(u32::MAX),
+            epoch: 0,
+            flags: NodeFlags(0),
+            parent_idx: ParentIdx::NONE,
+            role_tag: crate::el::RoleTag::GROUP,
+            vis_flags: crate::el::VisualFlags::default(),
+            hover_within_idx: NodeTables::NO_HOVER_WITHIN,
+            motion_idx: NodeTables::DEFAULT_MOTION,
+            geom_flags: NodeGeomFlags::ZERO,
+            layout_flags: NodeLayoutFlags::default(),
+            lang_idx: NodeTables::NO_LANG,
+        }
     }
 
     /// Zero-allocation placeholder left in `self.nodes` when a committing pass moves a
@@ -524,5 +549,24 @@ impl Node {
     /// a key path such as `msg-42/body` (see `flight::selects`).
     #[doc(hidden)] pub fn named(&self, selector: &str) -> bool {
         self.path == selector || crate::flight::selects(selector, &self.path, self.key.as_deref())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn node_tombstone_is_empty_and_drops_cleanly() {
+        #[cfg(target_pointer_width = "64")]
+        assert_eq!(size_of::<Node>(), 104);
+        let t = Node::tombstone();
+        assert_eq!(t.id, NodeId(0));
+        assert!(!t.in_secure());
+        assert!(!t.is_moved_stub());
+        assert!(t.parent().is_none());
+        assert_eq!(t.taffy, rune_layout::SlotId(u32::MAX));
+        assert!(t.cold.is_empty());
+        drop(t);
     }
 }

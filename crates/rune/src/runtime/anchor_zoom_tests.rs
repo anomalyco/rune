@@ -172,7 +172,7 @@ fn overflowed_nested_ancestor_scales_and_boundary_do_not_panic_or_emit_nan() {
         let core = rt.core();
         assert_eq!(inherited_zoom_tree(&core.tree, pop_i, &|m: &Node| m.static_scale), MAX_ZOOM);
         let raw_t = core.node_target(target_i);
-        let zr = zoomed_rect(&core.tree.nodes, core.geom(), &core.scroll.scrolls, &core.commit.virtuals, target_i, raw_t, (800.0, 600.0), win);
+        let zr = zoomed_rect_tree(&core.tree, core.geom(), &core.scroll.scrolls, &core.commit.virtuals, target_i, raw_t, (800.0, 600.0), win);
         let zb = anchor_bounds_zoomed_tree(&core.tree, core.geom(), &core.scroll.scrolls, &core.commit.virtuals, Some(bound_i), (800.0, 600.0), win);
         assert!(rect_all_finite(zr), "scale={scale}: zoomed_rect={zr:?}");
         assert!(rect_all_finite(zb), "scale={scale}: anchor_bounds_zoomed={zb:?}");

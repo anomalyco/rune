@@ -425,8 +425,8 @@ runtime_core_fields! {
 
 // Moving a non-Copy field out fails with E0509 if `RuntimeCore` or `Runtime<S>` ever implements `Drop`.
 const _: () = {
-    fn check<S: 'static>(core: RuntimeCore, rt: Runtime<S>) -> (Vec<Node>, Vec<Node>) {
-        (core.tree.nodes, rt.tree.nodes)
+    fn check<S: 'static>(core: RuntimeCore, rt: Runtime<S>) -> (HashMap<types::NodePath, NodeId>, HashMap<types::NodePath, NodeId>) {
+        (core.tree.path_ids, rt.tree.path_ids)
     }
     let _ = check::<()>;
 };

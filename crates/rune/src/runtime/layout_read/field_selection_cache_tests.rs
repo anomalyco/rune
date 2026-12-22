@@ -29,7 +29,7 @@ fn bits(boxes: &[[f32; 4]]) -> Vec<[u32; 4]> {
 
 fn assert_cached_parity<S: 'static>(rt: &Runtime<S>, label: &str) {
     let core = rt.core();
-    let expected = core.field_selection_boxes_uncached(&core.tree.nodes);
+    let expected = core.field_selection_boxes_uncached_tree();
     let actual = core.field_selection_boxes_in_tree();
     match (&expected, &actual) {
         (None, None) => {}
@@ -44,7 +44,7 @@ fn assert_cached_parity<S: 'static>(rt: &Runtime<S>, label: &str) {
 fn assert_seen_parity<S: 'static>(rt: &Runtime<S>, seen: &[[f32; 4]], key: &str, label: &str) {
     assert_cached_parity(rt, label);
     let core = rt.core();
-    let expected = core.field_selection_boxes_uncached(&core.tree.nodes);
+    let expected = core.field_selection_boxes_uncached_tree();
     assert_eq!(bits(seen), bits(field_selection_of(&expected, key)), "{label}: 0-ULP mismatch");
 }
 
