@@ -3,12 +3,10 @@
 //! directories or spawning `fc-match`/`fc-list`.
 
 use std::borrow::Borrow;
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
-
-use rune_core::fx::{FxHashMap, FxHashSet};
 
 use crate::fonts::aliases::{to_lowercase_owned, with_lowercase};
 #[cfg(any(test, feature = "test-hooks"))]
@@ -28,7 +26,7 @@ const MAX_SCRIPT_CACHE_ENTRIES: usize = 128;
 const MAX_PATH_CACHE_BYTES: usize = 256 * 1024;
 
 struct PathCache<K> {
-    map: FxHashMap<K, Vec<PathBuf>>,
+    map: HashMap<K, Vec<PathBuf>>,
     order: VecDeque<K>,
     bytes: usize,
     max_entries: usize,
@@ -38,7 +36,7 @@ struct PathCache<K> {
 impl<K: Eq + Hash + Clone> PathCache<K> {
     fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
-            map: FxHashMap::default(),
+            map: HashMap::new(),
             order: VecDeque::new(),
             bytes: 0,
             max_entries,
@@ -260,7 +258,7 @@ pub(super) fn all_files() -> Option<Vec<PathBuf>> {
 }
 
 fn collect_sorted_paths<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<Vec<PathBuf>> {
-    let mut seen = FxHashSet::default();
+    let mut seen = HashSet::new();
     let mut out = Vec::new();
     for path in paths {
         if seen.insert(path) && super::dirs::font_file_name(path).is_some() {
