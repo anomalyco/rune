@@ -295,22 +295,35 @@ impl Atlas {
     }
 
     #[doc(hidden)] pub fn evict_page(&mut self, page: usize) {
-        let (mut blanks, mut outline_fills) = (0, false);
+        let (mut blanks, mut outline_fills, mut evicted_pending) = (0, false, 0u32);
         self.map.retain(|_, v| {
             let keep = v.mask().is_none_or(|g| usize::from(g.page) != page);
             if keep {
                 blanks += matches!(v, Residency::Blank) as usize;
                 outline_fills |= v.outline_filled();
+            } else if matches!(v, Residency::Pending(..)) {
+                evicted_pending = evicted_pending.saturating_add(1);
             }
             keep
         });
         if blanks > MAX_BLANKS {
             self.map.retain(|_, v| !matches!(v, Residency::Blank));
         }
-        self.clear_page_gpu_only(page);
+        if evicted_pending > 0 {
+            self.pending_fill_total = self.pending_fill_total.saturating_sub(evicted_pending);
+        }
         if !outline_fills {
             self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+            self.gpu_mask_counts = [0; MAX_OVERFLOW_PAGES];
+            self.pending_fill_total = 0;
             self.set_outline_fills(false);
+            self.gpu_keys.clear();
+            self.gpu_key_index.clear();
+        } else {
+            self.clear_page_gpu_only(page);
+            if let Some(keys) = self.gpu_keys.get_mut(page) {
+                *keys = Vec::new();
+            }
         }
         if let Some(queue) = self.fills.get_mut(page) {
             queue.clear();
@@ -392,6 +405,10 @@ impl Atlas {
                     break;
                 }
                 self.pages.pop();
+                let page_count = self.page_count();
+                if self.gpu_keys.len() > page_count {
+                    self.gpu_keys.truncate(page_count);
+                }
             }
             self.sync_gauge();
         }

@@ -493,7 +493,7 @@ fn summary(atlas: &Atlas) -> Summary {
         (k.glyph(), tag, g.map_or([0; 3], |g| [u32::from(g.page), u32::from(g.x), u32::from(g.y)]))
     }).collect();
     entries.sort_unstable();
-    let fills = atlas.fills.iter().map(|q| q.iter().map(|k| k.glyph()).collect()).collect();
+    let fills = atlas.fills.iter().map(|q| { let mut g: Vec<u32> = q.iter().map(|k| k.glyph()).collect(); g.sort_unstable(); g }).collect();
     (entries, fills, atlas.upload_gen)
 }
 

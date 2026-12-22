@@ -1,11 +1,79 @@
 //! Track when unpinned outline records can be released without evicting their GPU masks.
 
+use std::collections::hash_map::Entry;
+
 use rune_core::machine::Effects;
 
 use super::{
     OutlineEpochEffect, OutlineEpochEvent, OutlineEpochState, QUIET_TRIMS_BEFORE_RELEASE, Residency,
 };
-use crate::{Atlas, AtlasBacking};
+use crate::atlas::shelf::Shelf;
+use crate::atlas::{AtlasPage, GlyphMap, MAX_OVERFLOW_PAGES};
+use crate::{Atlas, AtlasBacking, AtlasGlyph, GlyphKey};
+
+pub(super) fn push_fill(fills: &mut Vec<Vec<GlyphKey>>, page: usize, key: GlyphKey) {
+    if fills.len() <= page {
+        fills.resize_with(page + 1, Vec::new);
+    }
+    fills[page].push(key);
+}
+
+pub(super) fn forget_on_shelf(
+    shelf: &mut Shelf,
+    pages: &mut [AtlasPage],
+    page: usize,
+    glyph: AtlasGlyph,
+) {
+    if page == 0 {
+        shelf.forget(glyph);
+    } else if let Some(p) = pages.get_mut(page - 1) {
+        p.shelf.forget(glyph);
+    }
+}
+
+pub(super) fn drain_page_gpu_keys(keys: &mut Vec<GlyphKey>, gpu_key_index: &mut GlyphMap<u32>) {
+    for key in keys.drain(..) {
+        gpu_key_index.remove(&key);
+    }
+}
+
+pub(super) fn swap_remove_gpu_key_at(
+    keys: &mut Vec<GlyphKey>,
+    gpu_key_index: &mut GlyphMap<u32>,
+    idx: usize,
+) {
+    let removed = keys.swap_remove(idx);
+    if let Entry::Occupied(occ) = gpu_key_index.entry(removed)
+        && *occ.get() == idx as u32
+    {
+        occ.remove();
+    }
+    if let Some(&moved) = keys.get(idx) {
+        gpu_key_index.insert(moved, idx as u32);
+    }
+}
+
+pub(super) fn remove_gpu_key_inner(
+    gpu_keys: &mut [Vec<GlyphKey>],
+    gpu_key_index: &mut GlyphMap<u32>,
+    page: usize,
+    key: GlyphKey,
+) {
+    let Some(idx) = gpu_key_index.remove(&key) else {
+        return;
+    };
+    let Some(keys) = gpu_keys.get_mut(page) else {
+        return;
+    };
+    let idx = idx as usize;
+    if keys.get(idx) != Some(&key) {
+        return;
+    }
+    keys.swap_remove(idx);
+    if let Some(&moved) = keys.get(idx) {
+        gpu_key_index.insert(moved, idx as u32);
+    }
+}
 
 impl OutlineEpochState {
     #[doc(hidden)] pub fn step(&mut self, event: OutlineEpochEvent) -> Effects<OutlineEpochEffect> {
@@ -147,23 +215,248 @@ impl Atlas {
         self.step_outline_epoch(OutlineEpochEvent::Rest { can_release });
     }
 
-    fn promote_settled_outlines(&mut self) -> bool {
-        if self.has_pending_fills()
-            || self.map.values().any(|r| matches!(r, Residency::Pending(..)))
-        {
+    #[inline]
+    pub(crate) fn dec_gpu_mask(&mut self, page: usize) {
+        if page < MAX_OVERFLOW_PAGES {
+            self.gpu_mask_counts[page] = self.gpu_mask_counts[page].saturating_sub(1);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn remove_gpu_key(&mut self, page: usize, key: GlyphKey) {
+        remove_gpu_key_inner(&mut self.gpu_keys, &mut self.gpu_key_index, page, key);
+    }
+
+    #[inline]
+    pub(crate) fn clear_page_gpu_keys(&mut self, page: usize) {
+        if let Some(keys) = self.gpu_keys.get_mut(page) {
+            drain_page_gpu_keys(keys, &mut self.gpu_key_index);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn untrack_gpu_residency(&mut self, key: GlyphKey, prev: Residency) {
+        match prev {
+            Residency::Pending(g, _) => {
+                let page = usize::from(g.page);
+                self.pending_fill_total = self.pending_fill_total.saturating_sub(1);
+                self.remove_gpu_key(page, key);
+                self.dec_gpu_only(page);
+            }
+            Residency::Filled(g, _) => {
+                let page = usize::from(g.page);
+                self.remove_gpu_key(page, key);
+                self.dec_gpu_only(page);
+            }
+            Residency::GpuMask(g) => {
+                let page = usize::from(g.page);
+                self.dec_gpu_mask(page);
+                self.remove_gpu_key(page, key);
+                self.dec_gpu_only(page);
+            }
+            Residency::Blank | Residency::Uploaded(_) => {}
+        }
+    }
+
+    pub(crate) fn insert_gpu_key(&mut self, page: usize, key: GlyphKey) {
+        if self.gpu_keys.len() <= page {
+            self.gpu_keys.resize_with(page + 1, Vec::new);
+        }
+        if let Entry::Vacant(vac) = self.gpu_key_index.entry(key) {
+            let keys = &mut self.gpu_keys[page];
+            if let Ok(idx) = u32::try_from(keys.len()) {
+                keys.push(key);
+                vac.insert(idx);
+            }
+        }
+    }
+
+    pub(crate) fn track_reserved_gpu_key(
+        &mut self,
+        page: usize,
+        key: GlyphKey,
+        prev: Option<Residency>,
+    ) {
+        if let Some(prev) = prev {
+            if prev.outline_filled()
+                && prev.mask().is_some_and(|pg| usize::from(pg.page) == page)
+            {
+                match prev {
+                    Residency::Pending(..) => {
+                        self.pending_fill_total = self.pending_fill_total.saturating_sub(1);
+                    }
+                    Residency::GpuMask(_) => self.dec_gpu_mask(page),
+                    Residency::Filled(..) | Residency::Blank | Residency::Uploaded(_) => {}
+                }
+                let sole_gpu = self
+                    .gpu_only_counts
+                    .iter()
+                    .enumerate()
+                    .all(|(p, &c)| c == u32::from(p == page));
+                if sole_gpu {
+                    self.cg_hint_pipeline = super::CgHintPipeline::None;
+                }
+                self.pending_fill_total = self.pending_fill_total.saturating_add(1);
+                return;
+            }
+            self.untrack_gpu_residency(key, prev);
+        }
+        self.inc_gpu_only(page);
+        self.pending_fill_total = self.pending_fill_total.saturating_add(1);
+        self.insert_gpu_key(page, key);
+    }
+
+    pub(super) fn refill_gpu_masks_inner(&mut self) {
+        if !self.outline_fills {
+            return;
+        }
+        let mut evicted_mask = 0u32;
+        let mut any_evicted = false;
+        let mut requeued = false;
+        let (
+            map,
+            shelf,
+            pages,
+            fills,
+            gpu_keys,
+            gpu_key_index,
+            gpu_only_counts,
+            gpu_mask_counts,
+            pending_total,
+        ) = (
+            &mut self.map,
+            &mut self.shelf,
+            &mut self.pages,
+            &mut self.fills,
+            &mut self.gpu_keys,
+            &mut self.gpu_key_index,
+            &mut self.gpu_only_counts,
+            &mut self.gpu_mask_counts,
+            &mut self.pending_fill_total,
+        );
+        for (page, keys) in gpu_keys.iter_mut().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            if page < MAX_OVERFLOW_PAGES && gpu_only_counts[page] == 0 {
+                drain_page_gpu_keys(keys, gpu_key_index);
+                continue;
+            }
+            let mut evicted_count = 0u32;
+            let mut i = 0usize;
+            while i < keys.len() {
+                let key = keys[i];
+                let Entry::Occupied(mut occ) = map.entry(key) else {
+                    swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    continue;
+                };
+                match *occ.get() {
+                    Residency::Filled(g, fill) if usize::from(g.page) == page => {
+                        *occ.get_mut() = Residency::Pending(g, fill);
+                        push_fill(fills, page, key);
+                        *pending_total = pending_total.saturating_add(1);
+                        requeued = true;
+                        i += 1;
+                    }
+                    Residency::GpuMask(g) if usize::from(g.page) == page => {
+                        occ.remove();
+                        forget_on_shelf(shelf, pages, page, g);
+                        evicted_count = evicted_count.saturating_add(1);
+                        any_evicted = true;
+                        if page < MAX_OVERFLOW_PAGES {
+                            evicted_mask |= 1u32 << page;
+                        }
+                        swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    }
+                    Residency::Pending(g, _) if usize::from(g.page) == page => {
+                        i += 1;
+                    }
+                    Residency::Blank
+                    | Residency::Uploaded(_)
+                    | Residency::Pending(..)
+                    | Residency::Filled(..)
+                    | Residency::GpuMask(_) => {
+                        swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    }
+                }
+            }
+            if page < MAX_OVERFLOW_PAGES {
+                if evicted_count > 0 {
+                    gpu_only_counts[page] = gpu_only_counts[page].saturating_sub(evicted_count);
+                    gpu_mask_counts[page] = gpu_mask_counts[page].saturating_sub(evicted_count);
+                }
+                if keys.is_empty() {
+                    gpu_only_counts[page] = 0;
+                    gpu_mask_counts[page] = 0;
+                }
+            }
+        }
+        self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
+        if any_evicted {
+            self.note_evicted_slots_on_pages(evicted_mask);
+            self.clock += 1;
+        }
+        if requeued {
+            self.step_outline_epoch(OutlineEpochEvent::FillQueued);
+        }
+    }
+
+    pub(crate) fn promote_settled_outlines(&mut self) -> bool {
+        if self.has_pending_fills() || self.pending_fill_total > 0 {
             return false;
         }
         let mut any_gpu_only = false;
-        for entry in self.map.values_mut() {
-            match *entry {
-                Residency::Filled(g, _) => {
-                    *entry = Residency::GpuMask(g);
-                    any_gpu_only = true;
+        let (map, gpu_keys, gpu_key_index, gpu_only_counts, gpu_mask_counts) = (
+            &mut self.map,
+            &mut self.gpu_keys,
+            &mut self.gpu_key_index,
+            &mut self.gpu_only_counts,
+            &mut self.gpu_mask_counts,
+        );
+        for (page, keys) in gpu_keys.iter_mut().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            if page < MAX_OVERFLOW_PAGES && gpu_only_counts[page] == 0 {
+                drain_page_gpu_keys(keys, gpu_key_index);
+                continue;
+            }
+            let mut promoted = 0u32;
+            let mut i = 0usize;
+            while i < keys.len() {
+                let key = keys[i];
+                let Some(entry) = map.get_mut(&key) else {
+                    swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    continue;
+                };
+                match *entry {
+                    Residency::Filled(g, _) if usize::from(g.page) == page => {
+                        *entry = Residency::GpuMask(g);
+                        promoted = promoted.saturating_add(1);
+                        any_gpu_only = true;
+                        i += 1;
+                    }
+                    Residency::GpuMask(g) if usize::from(g.page) == page => {
+                        any_gpu_only = true;
+                        i += 1;
+                    }
+                    Residency::Blank
+                    | Residency::Uploaded(_)
+                    | Residency::Pending(..)
+                    | Residency::Filled(..)
+                    | Residency::GpuMask(_) => {
+                        swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    }
                 }
-                Residency::GpuMask(_) => {
-                    any_gpu_only = true;
+            }
+            if page < MAX_OVERFLOW_PAGES {
+                if promoted > 0 {
+                    gpu_mask_counts[page] = gpu_mask_counts[page].saturating_add(promoted);
                 }
-                Residency::Blank | Residency::Uploaded(_) | Residency::Pending(..) => {}
+                if keys.is_empty() {
+                    gpu_only_counts[page] = 0;
+                    gpu_mask_counts[page] = 0;
+                }
             }
         }
         self.set_outline_fills(any_gpu_only);

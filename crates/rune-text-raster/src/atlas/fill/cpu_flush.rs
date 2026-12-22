@@ -1,7 +1,11 @@
 //! Row-shared CPU flushing and unbacked-record eviction for pending atlas outline fills.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+use rune_core::tls::thread_local;
+
+use super::outline_epoch::remove_gpu_key_inner;
 use super::{OutlineEpochEvent, QueuedFill, Residency, ResidencyEvent};
 use crate::atlas::MAX_OVERFLOW_PAGES;
 use crate::{Atlas, GlyphKey, outline};
@@ -78,39 +82,99 @@ impl CpuFlushScratch {
     }
 }
 
-rune_core::tls::thread_local! {
-    pub static CPU_FLUSH_SCRATCH: RefCell<CpuFlushScratch> = RefCell::new(CpuFlushScratch::default());
+thread_local! {
+    pub static CPU_FLUSH_SCRATCH: RefCell<Option<CpuFlushScratch>> =
+        const { RefCell::new(None) };
+    static CPU_FLUSH_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static CPU_FLUSH_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-struct ScratchGuard(CpuFlushScratch);
+fn take_parked_scratch() -> Option<CpuFlushScratch> {
+    CPU_FLUSH_SCRATCH
+        .try_with(|cell| cell.try_borrow_mut().ok().and_then(|mut slot| slot.take()))
+        .ok()
+        .flatten()
+}
+
+fn bump_rest_epoch() -> Option<u64> {
+    CPU_FLUSH_REST_EPOCH
+        .try_with(|epoch| {
+            let next = epoch.get().wrapping_add(1);
+            epoch.set(next);
+            next
+        })
+        .ok()
+}
+
+fn park_scratch(scratch: CpuFlushScratch, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let incoming_bytes = scratch.retained_bytes();
+    let mut incoming = Some(scratch);
+    let mut displaced = None;
+    CPU_FLUSH_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut slot) = cell.try_borrow_mut()
+                && CPU_FLUSH_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) == expected_epoch
+                && slot
+                    .as_ref()
+                    .is_none_or(|cur| incoming_bytes >= cur.retained_bytes())
+                && let Some(candidate) = incoming.take()
+            {
+                displaced = slot.replace(candidate);
+            }
+        })
+        .ok();
+    drop(displaced);
+    drop(incoming);
+}
+
+fn trim_cpu_flush_hook() {
+    trim_scratch(false);
+}
+
+fn release_cpu_flush_hook() {
+    trim_scratch(true);
+}
+
+#[cold]
+#[inline(never)]
+fn register_hooks() {
+    register_thread_trim_hook(trim_cpu_flush_hook);
+    register_thread_rest_hook(release_cpu_flush_hook);
+}
+
+pub(crate) struct ScratchGuard {
+    pub(crate) scratch: CpuFlushScratch,
+    rest_epoch: u64,
+}
 
 impl ScratchGuard {
-    fn take() -> Self {
-        Self(
-            CPU_FLUSH_SCRATCH
-                .try_with(|cell| {
-                    cell.try_borrow_mut()
-                        .map(|mut slot| std::mem::take(&mut *slot))
-                        .unwrap_or_default()
-                })
-                .unwrap_or_default(),
-        )
+    pub(crate) fn take() -> Self {
+        if !CPU_FLUSH_HOOKS_REGISTERED
+            .try_with(|flag| flag.replace(true))
+            .unwrap_or(true)
+        {
+            register_hooks();
+        }
+        let rest_epoch = CPU_FLUSH_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+        let mut scratch = take_parked_scratch().unwrap_or_default();
+        scratch.clear();
+        Self { scratch, rest_epoch }
     }
 }
 
 impl Drop for ScratchGuard {
     fn drop(&mut self) {
-        let mut scratch = std::mem::take(&mut self.0);
+        let mut scratch = std::mem::take(&mut self.scratch);
         scratch.clear();
-        CPU_FLUSH_SCRATCH
-            .try_with(|cell| {
-                if let Ok(mut slot) = cell.try_borrow_mut()
-                    && scratch.retained_bytes() >= slot.retained_bytes()
-                {
-                    *slot = scratch;
-                }
-            })
-            .ok();
+        if std::thread::panicking() || scratch.retained_bytes() == 0 {
+            return;
+        }
+        let stale = self.rest_epoch.wrapping_add(1);
+        if CPU_FLUSH_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch {
+            return;
+        }
+        park_scratch(scratch, self.rest_epoch);
     }
 }
 
@@ -118,19 +182,29 @@ fn shrink_clear<T>(v: &mut Vec<T>, floor: usize) {
     v.clear();
     if v.capacity() > floor {
         v.shrink_to(floor);
+        if v.capacity() > floor {
+            *v = Vec::new();
+        }
     }
 }
 
 /// Clears and shrinks this thread's CPU pre-upload flush scratch (`0 B` on `idle_rest`, bounded
 /// working floors on periodic soft trim).
 #[doc(hidden)] pub fn trim_scratch(idle_rest: bool) {
-    CPU_FLUSH_SCRATCH
-        .try_with(|cell| {
-            if let Ok(mut scratch) = cell.try_borrow_mut() {
-                scratch.trim(idle_rest);
-            }
-        })
-        .ok();
+    let epoch = bump_rest_epoch();
+    let Some(mut scratch) = take_parked_scratch() else {
+        return;
+    };
+    if idle_rest {
+        drop(scratch);
+        return;
+    }
+    scratch.trim(false);
+    if let Some(epoch) = epoch
+        && scratch.retained_bytes() > 0
+    {
+        park_scratch(scratch, epoch);
+    }
 }
 
 impl Atlas {
@@ -139,9 +213,14 @@ impl Atlas {
             return false;
         }
         let mut guard = ScratchGuard::take();
-        let s = &mut guard.0;
-        s.clear();
-        let (fills, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
+        let s = &mut guard.scratch;
+        let (fills, map, outlines, gpu_keys, gpu_key_index) = (
+            &mut self.fills,
+            &mut self.map,
+            &self.outlines,
+            &mut self.gpu_keys,
+            &mut self.gpu_key_index,
+        );
         for (page, keys) in fills.iter_mut().enumerate() {
             if keys.is_empty() {
                 continue;
@@ -160,6 +239,7 @@ impl Atlas {
                     }
                     let rect = [u32::from(g.x), u32::from(g.y), u32::from(g.w), u32::from(g.h)];
                     for _ in entry.step(ResidencyEvent::FilledOnCpu) {}
+                    remove_gpu_key_inner(gpu_keys, gpu_key_index, page, key);
                     s.pages.push(page);
                     s.queued.push(QueuedFill { rect, fill });
                     false
@@ -173,6 +253,10 @@ impl Atlas {
                 self.fills.clear();
             }
             return false;
+        }
+        if !s.pages.is_empty() {
+            let flushed_count = u32::try_from(s.pages.len()).unwrap_or(u32::MAX);
+            self.pending_fill_total = self.pending_fill_total.saturating_sub(flushed_count);
         }
         for &page in &s.pages {
             self.dec_gpu_only(page);
@@ -216,6 +300,8 @@ impl Atlas {
             if let Some(Residency::Pending(g, _)) = self.map.remove(&key) {
                 let p = usize::from(g.page);
                 self.shelf_mut(p).forget(g);
+                self.pending_fill_total = self.pending_fill_total.saturating_sub(1);
+                self.remove_gpu_key(p, key);
                 self.dec_gpu_only(p);
                 if p < MAX_OVERFLOW_PAGES {
                     evicted_mask |= 1u32 << p;

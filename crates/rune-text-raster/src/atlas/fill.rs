@@ -17,6 +17,12 @@ pub mod readback;
 
 #[doc(hidden)] pub use cpu_flush::trim_scratch as trim_cpu_flush_scratch;
 
+use std::collections::hash_map::Entry;
+
+use outline_epoch::{
+    drain_page_gpu_keys, forget_on_shelf, push_fill, remove_gpu_key_inner, swap_remove_gpu_key_at,
+};
+
 use super::MAX_OVERFLOW_PAGES;
 use crate::*;
 use rune_core::machine::Effects;
@@ -226,13 +232,8 @@ impl Atlas {
         self.bump_page_rev(page);
         self.rasterized += 1;
         let g = AtlasGlyph::new(page, ax, ay, w, h, left, top, fill.is_lcd());
-        if let Some(prev) = self.map.insert(key, Residency::Pending(g, fill))
-            && prev.outline_filled()
-            && let Some(pg) = prev.mask()
-        {
-            self.dec_gpu_only(usize::from(pg.page));
-        }
-        self.inc_gpu_only(page);
+        let prev = self.map.insert(key, Residency::Pending(g, fill));
+        self.track_reserved_gpu_key(page, key, prev);
         self.queue(page, key);
         self.step_outline_epoch(OutlineEpochEvent::FillQueued);
         rune_core::marks::add("text.gpu_fills", 1);
@@ -240,10 +241,7 @@ impl Atlas {
     }
 
     fn queue(&mut self, page: usize, key: GlyphKey) {
-        if self.fills.len() <= page {
-            self.fills.resize_with(page + 1, Vec::new);
-        }
-        self.fills[page].push(key);
+        push_fill(&mut self.fills, page, key);
     }
 
     #[inline]
@@ -284,6 +282,9 @@ impl Atlas {
     #[doc(hidden)] pub fn dec_gpu_only(&mut self, page: usize) {
         if page < MAX_OVERFLOW_PAGES {
             self.gpu_only_counts[page] = self.gpu_only_counts[page].saturating_sub(1);
+            if self.gpu_only_counts[page] == 0 {
+                self.clear_page_gpu_keys(page);
+            }
         }
         self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
     }
@@ -292,7 +293,9 @@ impl Atlas {
     #[doc(hidden)] pub fn clear_page_gpu_only(&mut self, page: usize) {
         if page < MAX_OVERFLOW_PAGES {
             self.gpu_only_counts[page] = 0;
+            self.gpu_mask_counts[page] = 0;
         }
+        self.clear_page_gpu_keys(page);
         self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
     }
 
@@ -317,51 +320,80 @@ impl Atlas {
         {
             return;
         }
+        let Some(keys) = self.gpu_keys.get_mut(page) else {
+            return;
+        };
         let event = ResidencyEvent::RowsUploaded {
             page: page as u16,
             rows,
         };
-        let mut queued = Vec::new();
-        let mut evicted = Vec::new();
-        let mut any = false;
-        for (key, entry) in self.map.iter_mut() {
+        let mut evicted_count = 0u32;
+        let mut requeued = false;
+        let (map, shelf, pages, fills, gpu_key_index, pending_total) = (
+            &mut self.map,
+            &mut self.shelf,
+            &mut self.pages,
+            &mut self.fills,
+            &mut self.gpu_key_index,
+            &mut self.pending_fill_total,
+        );
+        let mut i = 0usize;
+        while i < keys.len() {
+            let key = keys[i];
+            let Entry::Occupied(mut occ) = map.entry(key) else {
+                swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                continue;
+            };
+            let current = *occ.get();
+            let Some(g) = current.mask() else {
+                swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                continue;
+            };
+            if usize::from(g.page) != page || !current.outline_filled() {
+                swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                continue;
+            }
             let mut evict = false;
-            for effect in entry.step(event) {
+            for effect in occ.get_mut().step(event) {
                 match effect {
-                    ResidencyEffect::Queue => queued.push(*key),
+                    ResidencyEffect::Queue => {
+                        push_fill(fills, page, key);
+                        *pending_total = pending_total.saturating_add(1);
+                        requeued = true;
+                    }
                     ResidencyEffect::Evict => evict = true,
                 }
             }
             if evict {
-                evicted.push(*key);
+                if let Residency::GpuMask(mg) = occ.remove() {
+                    forget_on_shelf(shelf, pages, page, mg);
+                    evicted_count = evicted_count.saturating_add(1);
+                }
+                swap_remove_gpu_key_at(keys, gpu_key_index, i);
             } else {
-                any |= entry.outline_filled();
+                i += 1;
             }
         }
-        if !evicted.is_empty() {
-            let mut evicted_mask = 0u32;
-            for key in evicted {
-                if let Some(Residency::GpuMask(g)) = self.map.remove(&key) {
-                    let p = usize::from(g.page);
-                    self.shelf_mut(p).forget(g);
-                    self.dec_gpu_only(p);
-                    if p < MAX_OVERFLOW_PAGES {
-                        evicted_mask |= 1u32 << p;
-                    }
-                }
-            }
+        let any_on_page = !keys.is_empty();
+        if evicted_count > 0 {
+            let evicted_mask = if page < MAX_OVERFLOW_PAGES {
+                self.gpu_only_counts[page] =
+                    self.gpu_only_counts[page].saturating_sub(evicted_count);
+                self.gpu_mask_counts[page] =
+                    self.gpu_mask_counts[page].saturating_sub(evicted_count);
+                1u32 << page
+            } else {
+                0
+            };
             self.note_evicted_slots_on_pages(evicted_mask);
             self.clock += 1;
             self.outlines.bump_generation();
         }
-        if !any {
-            self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+        if !any_on_page && page < MAX_OVERFLOW_PAGES {
+            self.gpu_only_counts[page] = 0;
+            self.gpu_mask_counts[page] = 0;
         }
-        self.set_outline_fills(any);
-        let requeued = !queued.is_empty();
-        for key in queued {
-            self.queue(page, key);
-        }
+        self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
         if requeued {
             self.step_outline_epoch(OutlineEpochEvent::FillQueued);
         }
@@ -418,8 +450,15 @@ impl Atlas {
         let mut deferred = Vec::new();
         let mut evicted = Vec::new();
         let mut cpu_filled = [0u32; MAX_OVERFLOW_PAGES];
+        let mut stepped = 0u32;
         let mut out = Vec::with_capacity(non_empty);
-        let (pending, map, outlines) = (&mut self.fills, &mut self.map, &self.outlines);
+        let (pending, map, outlines, gpu_keys, gpu_key_index) = (
+            &mut self.fills,
+            &mut self.map,
+            &self.outlines,
+            &mut self.gpu_keys,
+            &mut self.gpu_key_index,
+        );
         for (page, keys) in pending.iter_mut().enumerate() {
             if keys.is_empty() {
                 continue;
@@ -458,8 +497,12 @@ impl Atlas {
                     ];
                     fills.push(QueuedFill { rect, fill });
                     for _ in entry.step(ran) {}
-                    if cpu_only && page < MAX_OVERFLOW_PAGES {
-                        cpu_filled[page] = cpu_filled[page].saturating_add(1);
+                    stepped = stepped.saturating_add(1);
+                    if cpu_only {
+                        remove_gpu_key_inner(gpu_keys, gpu_key_index, page, key);
+                        if page < MAX_OVERFLOW_PAGES {
+                            cpu_filled[page] = cpu_filled[page].saturating_add(1);
+                        }
                     }
                 }
             }
@@ -467,13 +510,19 @@ impl Atlas {
                 out.push((page, fills));
             }
         }
+        if stepped > 0 {
+            self.pending_fill_total = self.pending_fill_total.saturating_sub(stepped);
+        }
         if cpu_only {
             for (p, &count) in cpu_filled.iter().enumerate() {
                 if count > 0 {
                     self.gpu_only_counts[p] = self.gpu_only_counts[p].saturating_sub(count);
+                    if self.gpu_only_counts[p] == 0 {
+                        self.clear_page_gpu_keys(p);
+                    }
                 }
             }
-            self.outline_fills = self.gpu_only_counts.iter().any(|&c| c > 0);
+            self.set_outline_fills(self.gpu_only_counts.iter().any(|&c| c > 0));
         }
         self.evict_pending_fills(&evicted);
         for (page, key) in deferred {
@@ -501,40 +550,7 @@ impl Atlas {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     #[doc(hidden)]
     pub fn refill_gpu_masks(&mut self) {
-        let mut queued = Vec::new();
-        let mut evicted = Vec::new();
-        for (key, entry) in self.map.iter_mut() {
-            match *entry {
-                Residency::Filled(g, fill) => {
-                    *entry = Residency::Pending(g, fill);
-                    queued.push((usize::from(g.page), *key));
-                }
-                Residency::GpuMask(_) => evicted.push(*key),
-                Residency::Blank | Residency::Uploaded(_) | Residency::Pending(..) => {}
-            }
-        }
-        if !evicted.is_empty() {
-            let mut evicted_mask = 0u32;
-            for key in evicted {
-                if let Some(Residency::GpuMask(g)) = self.map.remove(&key) {
-                    let p = usize::from(g.page);
-                    self.shelf_mut(p).forget(g);
-                    self.dec_gpu_only(p);
-                    if p < MAX_OVERFLOW_PAGES {
-                        evicted_mask |= 1u32 << p;
-                    }
-                }
-            }
-            self.note_evicted_slots_on_pages(evicted_mask);
-            self.clock += 1;
-        }
-        let requeued = !queued.is_empty();
-        for (page, key) in queued {
-            self.queue(page, key);
-        }
-        if requeued {
-            self.step_outline_epoch(OutlineEpochEvent::FillQueued);
-        }
+        self.refill_gpu_masks_inner();
     }
 
     /// Invalidates outline records for re-upload, forgetting GPU-filled outline masks if
@@ -558,26 +574,32 @@ impl Atlas {
     /// shelf texel counts and advancing per-page eviction generations and `resets`.
     #[doc(hidden)] pub fn forget_outline_masks(&mut self) {
         let mut evicted_mask = 0u32;
-        let (map, shelf, pages) = (&mut self.map, &mut self.shelf, &mut self.pages);
-        map.retain(|_, e| {
-            if e.outline_filled() {
-                if let Some(g) = e.mask() {
-                    let p = usize::from(g.page);
-                    if p == 0 {
-                        shelf.forget(g);
-                    } else if let Some(page) = pages.get_mut(p - 1) {
-                        page.shelf.forget(g);
-                    }
-                    if p < MAX_OVERFLOW_PAGES {
-                        evicted_mask |= 1u32 << p;
+        let (map, shelf, pages, gpu_keys) =
+            (&mut self.map, &mut self.shelf, &mut self.pages, &mut self.gpu_keys);
+        for (page, keys) in gpu_keys.drain(..).enumerate() {
+            if keys.is_empty()
+                || (page < MAX_OVERFLOW_PAGES && self.gpu_only_counts[page] == 0)
+            {
+                continue;
+            }
+            for key in keys {
+                if let Entry::Occupied(occ) = map.entry(key)
+                    && occ.get().outline_filled()
+                    && let Some(g) = occ.get().mask()
+                    && usize::from(g.page) == page
+                {
+                    occ.remove();
+                    forget_on_shelf(shelf, pages, page, g);
+                    if page < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << page;
                     }
                 }
-                false
-            } else {
-                true
             }
-        });
+        }
+        self.gpu_key_index.clear();
         self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+        self.gpu_mask_counts = [0; MAX_OVERFLOW_PAGES];
+        self.pending_fill_total = 0;
         self.set_outline_fills(false);
         self.fills.clear();
         self.note_evicted_slots_on_pages(evicted_mask);
@@ -589,36 +611,67 @@ impl Atlas {
     /// after `OutlineStore::begin_frame` resets, preserving already-settled `Residency::GpuMask`
     /// entries whose texels remain live on `Renderer::atlas`.
     #[doc(hidden)] pub fn forget_outline_records(&mut self) {
-        let mut counts = [0u32; MAX_OVERFLOW_PAGES];
         let mut any_gpu_only = false;
         let mut evicted_mask = 0u32;
-        let (map, shelf, pages) = (&mut self.map, &mut self.shelf, &mut self.pages);
-        map.retain(|_, e| {
-            let keep = !e.uses_outline_record();
-            if keep {
-                if e.outline_filled() {
-                    any_gpu_only = true;
-                    if let Some(g) = e.mask() {
-                        let p = usize::from(g.page);
-                        if p < MAX_OVERFLOW_PAGES {
-                            counts[p] = counts[p].saturating_add(1);
-                        }
+        let (map, shelf, pages, gpu_keys, gpu_key_index, gpu_only_counts) = (
+            &mut self.map,
+            &mut self.shelf,
+            &mut self.pages,
+            &mut self.gpu_keys,
+            &mut self.gpu_key_index,
+            &mut self.gpu_only_counts,
+        );
+        for (page, keys) in gpu_keys.iter_mut().enumerate() {
+            if keys.is_empty() {
+                continue;
+            }
+            if page < MAX_OVERFLOW_PAGES && gpu_only_counts[page] == 0 {
+                drain_page_gpu_keys(keys, gpu_key_index);
+                continue;
+            }
+            let mut removed = 0u32;
+            let mut i = 0usize;
+            while i < keys.len() {
+                let key = keys[i];
+                let Entry::Occupied(occ) = map.entry(key) else {
+                    swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    continue;
+                };
+                let entry = *occ.get();
+                let Some(g) = entry.mask() else {
+                    swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    continue;
+                };
+                if usize::from(g.page) != page || !entry.outline_filled() {
+                    swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                    continue;
+                }
+                if entry.uses_outline_record() {
+                    occ.remove();
+                    forget_on_shelf(shelf, pages, page, g);
+                    if page < MAX_OVERFLOW_PAGES {
+                        evicted_mask |= 1u32 << page;
                     }
-                }
-            } else if let Some(g) = e.mask() {
-                let p = usize::from(g.page);
-                if p == 0 {
-                    shelf.forget(g);
-                } else if let Some(page) = pages.get_mut(p - 1) {
-                    page.shelf.forget(g);
-                }
-                if p < MAX_OVERFLOW_PAGES {
-                    evicted_mask |= 1u32 << p;
+                    removed = removed.saturating_add(1);
+                    swap_remove_gpu_key_at(keys, gpu_key_index, i);
+                } else {
+                    any_gpu_only = true;
+                    i += 1;
                 }
             }
-            keep
-        });
-        self.gpu_only_counts = counts;
+            if page < MAX_OVERFLOW_PAGES {
+                gpu_only_counts[page] = gpu_only_counts[page].saturating_sub(removed);
+                if gpu_only_counts[page] == 0 {
+                    drain_page_gpu_keys(keys, gpu_key_index);
+                }
+            }
+        }
+        if !any_gpu_only {
+            self.gpu_only_counts = [0; MAX_OVERFLOW_PAGES];
+            self.gpu_mask_counts = [0; MAX_OVERFLOW_PAGES];
+            self.gpu_key_index.clear();
+        }
+        self.pending_fill_total = 0;
         self.set_outline_fills(any_gpu_only);
         self.fills.clear();
         self.note_evicted_slots_on_pages(evicted_mask);
@@ -629,25 +682,16 @@ impl Atlas {
     /// Whether any entry in `map` is a settled GPU-only mask (`Residency::GpuMask`).
     #[doc(hidden)]
     pub fn has_gpu_masks(&self) -> bool {
-        self.outline_fills
-            && self
-                .map
-                .values()
-                .any(|r| matches!(r, Residency::GpuMask(_)))
+        self.outline_fills && self.gpu_mask_counts.iter().any(|&c| c > 0)
     }
 
     /// Whether `page` holds any settled GPU-only mask (`Residency::GpuMask`) whose texels exist
     /// only on the GPU atlas texture and must be preserved across page growth via GPU-to-GPU copy.
-    /// Returns `false` in O(1) when `gpu_only_counts[page] == 0`.
     #[doc(hidden)]
     pub fn has_gpu_masks_on_page(&self, page: usize) -> bool {
         self.outline_fills
             && page < MAX_OVERFLOW_PAGES
-            && self.gpu_only_counts[page] > 0
-            && self
-                .map
-                .values()
-                .any(|r| matches!(r, Residency::GpuMask(g) if usize::from(g.page) == page))
+            && self.gpu_mask_counts[page] > 0
     }
 
     /// Monotonic atlas revision advanced on page eviction or outline-mask reset.

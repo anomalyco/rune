@@ -185,8 +185,12 @@ impl Atlas {
                 break;
             }
             self.pages.pop();
-            if self.fills.len() > self.page_count() {
-                self.fills.truncate(self.page_count());
+            let page_count = self.page_count();
+            if self.fills.len() > page_count {
+                self.fills.truncate(page_count);
+            }
+            if self.gpu_keys.len() > page_count {
+                self.gpu_keys.truncate(page_count);
             }
             popped = true;
             reclaimed = true;
@@ -247,6 +251,34 @@ impl Atlas {
         let fills_cap = self.fills.len().saturating_mul(2).max(4);
         if self.fills.capacity() > fills_cap {
             self.fills.shrink_to(fills_cap);
+        }
+        while self.gpu_keys.last().is_some_and(Vec::is_empty) {
+            self.gpu_keys.pop();
+        }
+        for keys in &mut self.gpu_keys {
+            if keys.is_empty() {
+                if keys.capacity() > 0 {
+                    *keys = Vec::new();
+                }
+            } else {
+                let cap = keys.len().saturating_mul(2).max(16);
+                if keys.capacity() > cap {
+                    keys.shrink_to(cap);
+                }
+            }
+        }
+        let keys_cap = self.gpu_keys.len().saturating_mul(2).max(4);
+        if self.gpu_keys.is_empty() && self.gpu_keys.capacity() > 0 {
+            self.gpu_keys = Vec::new();
+        } else if self.gpu_keys.capacity() > keys_cap {
+            self.gpu_keys.shrink_to(keys_cap);
+        }
+        if self.gpu_key_index.is_empty() {
+            if self.gpu_key_index.capacity() > 0 {
+                self.gpu_key_index = GlyphMap::default();
+            }
+        } else {
+            shrink_map(&mut self.gpu_key_index, 16);
         }
         self.trim_settled_outlines();
         self.sync_gauge();
@@ -311,9 +343,13 @@ impl Atlas {
         self.page0_drained_rev = 0;
         self.map = GlyphMap::default();
         self.gpu_only_counts = [0; super::MAX_OVERFLOW_PAGES];
+        self.gpu_mask_counts = [0; super::MAX_OVERFLOW_PAGES];
+        self.pending_fill_total = 0;
         self.set_outline_fills(false);
         self.step_outline_epoch(super::fill::OutlineEpochEvent::Cleared);
         self.fills = Vec::new();
+        self.gpu_keys = Vec::new();
+        self.gpu_key_index = GlyphMap::default();
         self.icons = crate::FxHashMap::default();
         self.sync_gauge();
         if reset_backing {

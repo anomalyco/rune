@@ -14,6 +14,8 @@ pub mod sparse;
 #[cfg(test)]
 mod evict_gen_tests;
 #[cfg(test)]
+mod fill_index_fast_tests;
+#[cfg(test)]
 mod steady_pages_tests;
 #[doc(hidden)]
 pub mod trim;
@@ -294,6 +296,10 @@ pub struct Atlas {
     /// Per-page count of GPU-only entries (`Residency::Pending`, `Filled`, or `GpuMask`) in
     /// `map`, maintained in O(1) so `rows_uploaded` and `has_gpu_masks_on_page` skip clean pages.
     #[doc(hidden)] pub gpu_only_counts: [u32; MAX_OVERFLOW_PAGES],
+    /// Per-page count of settled GPU-only masks (`Residency::GpuMask`) in `map`.
+    pub(crate) gpu_mask_counts: [u32; MAX_OVERFLOW_PAGES],
+    /// Total count of `Residency::Pending` entries currently in `map`.
+    pub(crate) pending_fill_total: u32,
     /// Text draws subpixel masks this frame: the renderer blends by channel
     /// (`FontSmoothing::lcd`).
     #[doc(hidden)]
@@ -304,6 +310,11 @@ pub struct Atlas {
     pub lcd_wanted: bool,
     /// Per page, the entries whose GPU fill is queued (`atlas_fill.rs`).
     #[doc(hidden)] pub fills: Vec<Vec<GlyphKey>>,
+    /// Per page, dense exact keys whose current `Residency` is GPU-only (`Pending`, `Filled`, or
+    /// `GpuMask`), with zero stale or duplicate entries.
+    pub(crate) gpu_keys: Vec<Vec<GlyphKey>>,
+    /// Index of each live GPU-only `GlyphKey` inside `gpu_keys[page]` for O(1) swap-removal.
+    pub(crate) gpu_key_index: GlyphMap<u32>,
     #[doc(hidden)] pub icons: FxHashMap<IconKey, Option<AtlasGlyph>>,
     /// Explicit lifecycle machine tracking settled Windfoil outlines for GPU compaction.
     #[doc(hidden)] pub outline_epoch: fill::OutlineEpochState,
@@ -563,9 +574,13 @@ impl Atlas {
             outline_fills: false,
             cg_hint_pipeline: fill::CgHintPipeline::None,
             gpu_only_counts: [0; MAX_OVERFLOW_PAGES],
+            gpu_mask_counts: [0; MAX_OVERFLOW_PAGES],
+            pending_fill_total: 0,
             lcd: false,
             lcd_wanted: false,
             fills: Vec::new(),
+            gpu_keys: Vec::new(),
+            gpu_key_index: GlyphMap::default(),
             icons: FxHashMap::default(),
             outline_epoch: fill::OutlineEpochState::Empty,
             outlines: super::outline::OutlineStore::empty(),
