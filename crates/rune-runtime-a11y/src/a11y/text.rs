@@ -607,7 +607,7 @@ fn node_text_origin_with(view: SemanticView<'_>, i: usize, spec: &TextSpec, layo
     let n = view.node(i);
     let spec = n.text_spec()?;
     if n.elided.is_some() {
-        return None;
+        return runs::elided_static_lines(view, i, spec, true).map(|(c, l)| (c, LocalLines::Owned(l)));
     }
     if n.input.is_none() && spec.positioned().is_none() {
         let tl = n.text_layout()?;
@@ -673,7 +673,9 @@ fn node_lines_with<'a>(view: SemanticView<'a>, i: usize, local: bool) -> Option<
     if uses_long_field(view, i) { return None; }
     let n = view.node(i);
     let spec = n.text_spec()?;
-    if n.elided.is_some() { return None; }
+    if n.elided.is_some() {
+        return runs::elided_static_lines(view, i, spec, local);
+    }
     if let Some(pt) = spec.positioned() {
         let r = view.drawn_at(i);
         let z = view.drawn_scale().get(i).copied().unwrap_or(1.0).max(1e-4);
