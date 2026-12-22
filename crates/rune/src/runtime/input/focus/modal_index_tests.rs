@@ -544,7 +544,7 @@ fn duplicate_path_portal_owner_uses_existential_fallback() {
             .size(600.0, 400.0)
             .child(
                 col()
-                    .key("dup")
+                    .key("dup_a")
                     .absolute(20.0, 20.0)
                     .size(160.0, 80.0)
                     .role("dialog")
@@ -553,7 +553,7 @@ fn duplicate_path_portal_owner_uses_existential_fallback() {
                     .portal(POPOVERS, pop)
                     .child(btn("dup-modal-btn")),
             )
-            .child(col().key("dup").absolute(220.0, 20.0).size(100.0, 40.0))
+            .child(col().key("dup_b").absolute(220.0, 20.0).size(100.0, 40.0))
             .child(
                 el().key("overlay-host")
                     .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -563,10 +563,39 @@ fn duplicate_path_portal_owner_uses_existential_fallback() {
 
     let mut rt = Runtime::new((), view, (600.0, 400.0), Env::new(true, 1.0));
     rt.frame(0.0);
-    let first_dup = slot_of(&rt, "dup");
+    let first_dup = slot_of(&rt, "dup_a");
+    let second_dup = slot_of(&rt, "dup_b");
     let pop = slot_of(&rt, "dup-pop");
     let pop_btn = slot_of(&rt, "dup-pop-btn");
+    assert!(first_dup < second_dup);
+
+    // Commit-time `key_diagnostics::repair()` renames duplicate sibling keys, so synthesize a
+    // colliding `(id, path)` after commit and rebuild `node_index` (matching `fallback.rs`'s
+    // `synced_tree` helper) while keeping `fresh_input_indices()` and `SlotTopo` synced.
+    let (dup_id, dup_path) = {
+        let n = rt.core().tree.node(first_dup);
+        (n.id, n.path.clone())
+    };
+    {
+        let tree = &mut rt.core_mut().tree;
+        tree.node_mut(second_dup).id = dup_id;
+        tree.node_mut(second_dup).path = dup_path.clone();
+        let live_len = tree.live_len();
+        tree.node_index.rebuild(live_len);
+        let ids: Vec<(usize, _)> = tree.walk_nodes().map(|(i, n)| (i, n.id)).collect();
+        for (i, id) in ids {
+            tree.node_index.insert(id, i);
+        }
+        tree.node_index.mark_synced_unscanned(live_len);
+        tree.path_ids.insert(dup_path.clone(), dup_id);
+    }
+
+    rt.core_mut().kbd.set_modal_scope(None);
+    rt.core_mut().refresh_modal_index();
+    assert!(rt.core().tree.fresh_input_indices().is_some());
+    assert!(rt.core().tree.topo_is_synced());
     assert!(!rt.core().tree.node_index.is_synced_len(rt.core().tree.live_len()));
+    assert_eq!(rt.core().tree.index_of_path(dup_path.as_str()), Some(second_dup));
     assert!(rt.core().modal_own_member(first_dup, pop));
     assert!(rt.core().modal_member(pop_btn));
     let owner = portal_owner_in(
