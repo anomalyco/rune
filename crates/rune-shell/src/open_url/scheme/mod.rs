@@ -63,12 +63,22 @@ pub use crate::app::shell_hooks::{
 };
 
 /// Constructs a synthetic `UrlSchemeHandler` representing the running app for headless runs.
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+)))]
 #[doc(hidden)] pub fn headless_current_handler() -> UrlSchemeHandler {
     let id = crate::app::app_id().map(str::to_owned);
     UrlSchemeHandler::from_parts(id.clone().or_else(|| Some("current-app".to_owned())), None, id, true)
 }
 
 /// Handles a URL scheme request against `host`'s headless in-memory state without touching the OS.
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+)))]
 #[doc(hidden)] pub fn dispatch_headless(host: &mut crate::runtime::HostState, request: Request) {
     match request {
         Request::Register { scheme, reply } => {
@@ -131,6 +141,19 @@ pub use crate::app::shell_hooks::{
     }
 }
 
+/// Resolves URL scheme requests as unsupported on default browser `wasm32-unknown-unknown` builds
+/// (matching [`dispatch_native`] and lean `host_hooks_bootstrap`), avoiding headless handler and
+/// restore-token codegen when `tooling`, `hot`, `test-hooks`, and `test` are off.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+))]
+#[inline]
+#[doc(hidden)] pub fn dispatch_headless(_host: &mut crate::runtime::HostState, request: Request) {
+    dispatch_unsupported(request);
+}
+
 /// Dispatches a URL scheme request to the active desktop OS backend.
 #[doc(hidden)] pub fn dispatch_native(request: Request) {
     #[cfg(all(feature = "desktop-shell", target_os = "macos"))]
@@ -177,3 +200,7 @@ pub use crate::app::shell_hooks::{
         }
     }
 }
+
+#[cfg(test)]
+#[path = "headless_gate_fast_tests.rs"]
+mod headless_gate_fast_tests;

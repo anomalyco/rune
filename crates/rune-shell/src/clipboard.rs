@@ -123,6 +123,11 @@ pub use web::{
 
 /// Registers the OS and memory clipboard hooks on first clipboard API, `text_input`,
 /// `El::selectable`, or `El::on_paste*` use.
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+)))]
 #[inline]
 #[doc(hidden)] pub fn register_clipboard() {
     if CLIPBOARD_HOOK.get().is_some() {
@@ -131,6 +136,21 @@ pub use web::{
     register_clipboard_cold();
 }
 
+/// No-op on default browser `wasm32-unknown-unknown` builds, where `clipboard_hooks()` is absent
+/// and memory clipboards register directly through `RuntimeCore::use_clipboard`.
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+))]
+#[inline]
+#[doc(hidden)] pub fn register_clipboard() {}
+
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+)))]
 #[cold]
 #[inline(never)]
 #[doc(hidden)] pub fn register_clipboard_cold() {
@@ -162,6 +182,14 @@ pub use web::{
     });
 }
 
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+))]
+#[inline]
+#[doc(hidden)] pub fn register_clipboard_cold() {}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[inline(always)]
 #[doc(hidden)] pub fn clipboard_hooks() -> Option<&'static ClipboardHooks> {
@@ -175,10 +203,26 @@ pub use web::{
     None
 }
 
+#[cfg(not(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+)))]
 #[inline(always)]
 #[doc(hidden)] pub fn clipboard_hook_registered() -> bool {
     CLIPBOARD_HOOK.get().is_some()
         || crate::el::used::clipboard_used()
+        || crate::runtime::api::clipboard::memory::is_registered()
+}
+
+#[cfg(all(
+    target_arch = "wasm32",
+    target_os = "unknown",
+    not(any(feature = "tooling", feature = "hot", feature = "test-hooks", test)),
+))]
+#[inline(always)]
+#[doc(hidden)] pub fn clipboard_hook_registered() -> bool {
+    crate::el::used::clipboard_used()
         || crate::runtime::api::clipboard::memory::is_registered()
 }
 
