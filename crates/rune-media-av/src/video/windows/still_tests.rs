@@ -236,3 +236,90 @@ fn decode_thumbnail_frame_handles_orientation_sar_and_bounds_errors() {
     assert!(call(&y, usize::MAX, &uv, 4, 4, 4, 2, 2, Format::Nv12Video).is_err());
     assert!(call(&y, 4, &uv, 4, 4, 4, 2, 2, Format::Bgra).is_err());
 }
+
+#[test]
+fn nv12_row_decoder_matches_byte_frame_to_rgba_across_sizes_strides_and_color() {
+    let shapes = [
+        (8usize, 4usize, 8usize, 8usize, false),
+        (8, 4, 16, 12, true),
+        (1, 1, 1, 2, false),
+        (3, 3, 7, 9, true),
+        (5, 2, 9, 10, false),
+        (6, 3, 12, 8, true),
+        (13, 9, 32, 24, true),
+    ];
+    let colors = [
+        (Format::Nv12Video, Matrix::Bt601, Transfer::Bt709),
+        (Format::Nv12Full, Matrix::Bt601, Transfer::Srgb),
+        (Format::Nv12Video, Matrix::Bt709, Transfer::Bt709),
+        (Format::Nv12Full, Matrix::Bt709, Transfer::Srgb),
+    ];
+    let y_at = |x: usize, y: usize| ((x * 37 + y * 53 + 16) % 220 + 16) as u8;
+    let uv_at = |cx: usize, cy: usize| {
+        [((cx * 41 + cy * 29 + 64) % 160 + 48) as u8, ((cx * 19 + cy * 67 + 96) % 160 + 48) as u8]
+    };
+
+    let mut out = Vec::new();
+    for (w, h, y_stride, uv_stride, tight_last_row) in shapes {
+        let (y, uv) = make_padded_nv12(w, h, y_stride, uv_stride, tight_last_row, y_at, uv_at);
+        let (py, puv) = make_padded_nv12(w, h, w, w.div_ceil(2) * 2, false, y_at, uv_at);
+        let row_bytes = w * 4;
+        for (format, matrix, transfer) in colors {
+            let color = ColorInfo { matrix, transfer, gamut: ColorGamut::Srgb };
+            let ref_frame = ByteFrame { width: w as u32, height: h as u32, format, color, planes: [py.clone(), puv.clone()] };
+            let (_, _, expected) = nv12::byte_frame_to_rgba(&ref_frame, Orient::UP).expect("ref");
+            let decoder = nv12::Nv12RowDecoder::new(color, format == Format::Nv12Video);
+
+            decoder.decode_strided_rows_up(&y, y_stride, &uv, uv_stride, w, h, &mut out).expect("full");
+            assert_eq!(out, expected, "full {w}x{h} {format:?}/{matrix:?}/{transfer:?}");
+
+            // 1-row and 2-row strips (including odd `sy` rows and trailing odd bottom row).
+            for step in [1usize, 2usize] {
+                let mut strip = Vec::with_capacity(row_bytes * step.min(h));
+                let ptr = strip.as_ptr();
+                let cap = strip.capacity();
+                let mut sy = 0usize;
+                while sy < h {
+                    let rows = step.min(h - sy);
+                    decoder
+                        .decode_strided_rows_up(
+                            &y[sy * y_stride..],
+                            y_stride,
+                            &uv[(sy / 2) * uv_stride..],
+                            uv_stride,
+                            w,
+                            rows,
+                            &mut strip,
+                        )
+                        .expect("strip");
+                    assert_eq!(strip.as_ptr(), ptr, "strip realloc {w}x{h} step={step} sy={sy}");
+                    assert_eq!(strip.capacity(), cap);
+                    assert_eq!(strip, expected[sy * row_bytes..(sy + rows) * row_bytes], "strip {w}x{h} step={step} sy={sy}");
+                    sy += rows;
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn nv12_row_decoder_handles_empty_dims_and_rejects_invalid_buffers() {
+    let color = ColorInfo { matrix: Matrix::Bt709, transfer: Transfer::Srgb, gamut: ColorGamut::Srgb };
+    let decoder = nv12::Nv12RowDecoder::new(color, true);
+    let y = vec![128u8; 4 * 2];
+    let uv = vec![128u8; 4];
+    let mut out = vec![0xEEu8; 16];
+    let ptr = out.as_ptr();
+    decoder.decode_strided_rows_up(&y, 4, &uv, 4, 0, 2, &mut out).expect("zero width");
+    assert!(out.is_empty());
+    assert_eq!(out.as_ptr(), ptr);
+    out.push(1);
+    decoder.decode_strided_rows_up(&y, 4, &uv, 4, 4, 0, &mut out).expect("zero rows");
+    assert!(out.is_empty());
+
+    assert!(decoder.decode_strided_rows_up(&y, 3, &uv, 4, 4, 2, &mut out).is_err());
+    assert!(decoder.decode_strided_rows_up(&y, 4, &uv, 2, 4, 2, &mut out).is_err());
+    assert!(decoder.decode_strided_rows_up(&y[..7], 4, &uv, 4, 4, 2, &mut out).is_err());
+    assert!(decoder.decode_strided_rows_up(&y, 4, &uv[..3], 4, 4, 2, &mut out).is_err());
+    assert!(decoder.decode_strided_rows_up(&y, usize::MAX, &uv, 4, 4, 2, &mut out).is_err());
+}

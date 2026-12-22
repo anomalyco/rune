@@ -83,3 +83,79 @@ fn publish_slot_keeps_sequence_and_slot_unchanged_when_signal_fails() {
     assert_eq!(seq, 5);
     assert_eq!(slot_value, 5);
 }
+
+#[test]
+fn pack_nv12_into_reuses_allocation_and_concatenates_planes() {
+    let mut scratch = Vec::new();
+    let y1 = [0x11u8; 64];
+    let uv1 = [0x22u8; 32];
+    pack_nv12_into(&mut scratch, &y1, &uv1);
+    assert_eq!(scratch.len(), y1.len() + uv1.len());
+    assert_eq!(&scratch[..y1.len()], &y1);
+    assert_eq!(&scratch[y1.len()..], &uv1);
+    let ptr = scratch.as_ptr();
+    let cap = scratch.capacity();
+
+    let y2 = [0x33u8; 64];
+    let uv2 = [0x44u8; 32];
+    pack_nv12_into(&mut scratch, &y2, &uv2);
+    assert_eq!(scratch.as_ptr(), ptr);
+    assert_eq!(scratch.capacity(), cap);
+    assert_eq!(&scratch[..y2.len()], &y2);
+    assert_eq!(&scratch[y2.len()..], &uv2);
+
+    let y3 = [0x55u8; 8];
+    let uv3 = [0x66u8; 4];
+    pack_nv12_into(&mut scratch, &y3, &uv3);
+    assert_eq!(scratch.as_ptr(), ptr);
+    assert_eq!(scratch.capacity(), cap);
+    assert_eq!(&scratch[..y3.len()], &y3);
+    assert_eq!(&scratch[y3.len()..], &uv3);
+}
+
+#[test]
+fn pack_nv12_into_shrinks_only_above_hysteresis_and_floor() {
+    let floor = UPLOAD_SCRATCH_MIN_CAP;
+    let big_y = vec![0xA1u8; floor * 4];
+    let big_uv = vec![0xB2u8; floor * 2];
+    let mut scratch = Vec::new();
+    pack_nv12_into(&mut scratch, &big_y, &big_uv);
+    let big_ptr = scratch.as_ptr();
+    let big_cap = scratch.capacity();
+    assert!(big_cap >= big_y.len() + big_uv.len());
+
+    // Stay within 2x of the requested size: capacity and pointer are preserved.
+    let mid_y = &big_y[..floor * 3];
+    let mid_uv = &big_uv[..floor];
+    pack_nv12_into(&mut scratch, mid_y, mid_uv);
+    assert_eq!(scratch.as_ptr(), big_ptr);
+    assert_eq!(scratch.capacity(), big_cap);
+    assert_eq!(&scratch[..mid_y.len()], mid_y);
+    assert_eq!(&scratch[mid_y.len()..], mid_uv);
+
+    // Drop below half of current capacity (and still above the 256 KiB floor): shrink to fit.
+    let small_y = &big_y[..floor];
+    let small_uv = &big_uv[..floor / 2];
+    let small_need = small_y.len() + small_uv.len();
+    pack_nv12_into(&mut scratch, small_y, small_uv);
+    assert!(scratch.capacity() < big_cap);
+    assert!(scratch.capacity() >= small_need && scratch.capacity() <= small_need * 2);
+    assert_eq!(&scratch[..small_y.len()], small_y);
+    assert_eq!(&scratch[small_y.len()..], small_uv);
+
+    // Empty pack drops an allocation above the floor.
+    pack_nv12_into(&mut scratch, &[], &[]);
+    assert!(scratch.is_empty());
+    assert_eq!(scratch.capacity(), 0);
+
+    // At the 256 KiB floor, shrinking to a tiny payload does not reallocate.
+    let mut floored = Vec::new();
+    pack_nv12_into(&mut floored, &big_y[..floor], &[]);
+    let floor_ptr = floored.as_ptr();
+    let floor_cap = floored.capacity();
+    pack_nv12_into(&mut floored, &[7u8; 12], &[9u8; 4]);
+    assert_eq!(floored.as_ptr(), floor_ptr);
+    assert_eq!(floored.capacity(), floor_cap);
+    assert_eq!(&floored[..12], &[7u8; 12]);
+    assert_eq!(&floored[12..], &[9u8; 4]);
+}
