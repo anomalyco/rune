@@ -736,3 +736,149 @@ fn svg_load_resized_stretch_and_load_mime_honor_default_limits() {
     assert!(matches!(mime_svg.decoded_slot(), Some(Ok(crate::DecodedSlot::GpuOnly(_)))));
     assert_eq!(mime_svg.mip_count(), 1);
 }
+
+#[test]
+fn rgba_keyed_deduplicates_in_o1_without_converting_bytes_on_hit() {
+    let (tx, rx) = mpsc::channel();
+    let caller = std::thread::current().id();
+    let cache = ImageCache::new(Arc::new(move || {
+        tx.send(std::thread::current().id()).ok();
+    }));
+
+    // Large RGBA (> INLINE_RGBA_PIXELS) builds mips off the calling thread.
+    let large_pixels = [30u8, 140, 210, 255].repeat(128 * 128);
+    let large_key: ImageId = [0x43; 32];
+    let conversions = Arc::new(AtomicUsize::new(0));
+
+    let first = cache.rgba_keyed(
+        large_key,
+        128,
+        128,
+        CountingBytes { bytes: large_pixels.clone(), conversions: conversions.clone() },
+    );
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "cache miss converts bytes once");
+    let worker = rx.recv_timeout(std::time::Duration::from_secs(30)).unwrap();
+    assert_ne!(worker, caller, "large rgba_keyed decode must run off the calling thread");
+    assert_eq!(first.wait(), Ok([128, 128]));
+    assert!(first.is_ready());
+    let (w, h, out) = first.to_rgba().unwrap();
+    assert_eq!((w, h), (128, 128));
+    assert_eq!(&out[..4], &[30, 140, 210, 255]);
+
+    let sweeps_before = cache.entries.lock().unwrap().sweeps();
+    let len_before = cache.entries.lock().unwrap().len();
+
+    // Cache hit must not convert bytes, re-wake, or bump sweeps/entries.
+    let hit_counted = cache.rgba_keyed(
+        large_key,
+        128,
+        128,
+        CountingBytes { bytes: large_pixels, conversions: conversions.clone() },
+    );
+    assert!(Arc::ptr_eq(first.state(), hit_counted.state()));
+    assert_eq!(first.id(), hit_counted.id());
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "cache hit must not invoke Into<Arc<[u8]>>");
+
+    // Cache hit with a panicking Into<Arc<[u8]>> proves O(1) lookup without reading/converting bytes.
+    let hit_never = cache.rgba_keyed(large_key, 0, 0, NeverConvert);
+    assert!(Arc::ptr_eq(first.state(), hit_never.state()));
+    assert_eq!(rx.try_recv(), Err(mpsc::TryRecvError::Empty), "cache hit must not re-wake");
+    assert_eq!(cache.entries.lock().unwrap().sweeps(), sweeps_before);
+    assert_eq!(cache.entries.lock().unwrap().len(), len_before);
+
+    // Small RGBA (<= INLINE_RGBA_PIXELS) finishes inline on the calling thread and hits in O(1).
+    let small_key: ImageId = [0x44; 32];
+    let small = cache.rgba_keyed(small_key, 4, 4, vec![200u8; 4 * 4 * 4]);
+    assert!(small.is_ready(), "small rgba_keyed must finish inline like rgba");
+    assert_eq!(small.wait(), Ok([4, 4]));
+    let small_hit = cache.rgba_keyed(small_key, 4, 4, NeverConvert);
+    assert!(Arc::ptr_eq(small.state(), small_hit.state()));
+}
+
+#[test]
+fn rgba_keyed_is_domain_separated_from_rgba_load_keyed_and_distinct_keys() {
+    let cache = ImageCache::new(Arc::new(|| {}));
+    let rgba_bytes = [200u8, 50, 80, 255].repeat(12 * 10);
+    let png = encode_test_png(12, 10, [200, 50, 80, 255]);
+    let shared_key: ImageId = [0x55; 32];
+
+    let unkeyed_rgba = cache.rgba(12, 10, rgba_bytes.clone());
+    let keyed_encoded = cache.load_keyed(shared_key, png);
+    let keyed_rgba = cache.rgba_keyed(shared_key, 12, 10, rgba_bytes.clone());
+    // Even passing another method's derived ImageId as the caller key must not collide.
+    let keyed_from_rgba_id = cache.rgba_keyed(unkeyed_rgba.id(), 12, 10, rgba_bytes.clone());
+    let keyed_from_load_id = cache.rgba_keyed(keyed_encoded.id(), 12, 10, rgba_bytes.clone());
+    let keyed_other = cache.rgba_keyed([0x99; 32], 12, 10, rgba_bytes);
+
+    let all = [
+        &unkeyed_rgba,
+        &keyed_encoded,
+        &keyed_rgba,
+        &keyed_from_rgba_id,
+        &keyed_from_load_id,
+        &keyed_other,
+    ];
+    for img in all {
+        assert_eq!(img.wait(), Ok([12, 10]));
+    }
+    for (i, a) in all.iter().enumerate() {
+        for b in &all[i + 1..] {
+            assert_ne!(a.id(), b.id());
+            assert!(!Arc::ptr_eq(a.state(), b.state()));
+        }
+    }
+}
+
+#[test]
+fn rgba_keyed_eviction_reload_errors_and_poison_recovery() {
+    let cache = Arc::new(ImageCache::new(Arc::new(|| {})));
+    let px_a = [255u8, 0, 0, 255].repeat(16 * 8);
+    let px_b = [0u8, 255, 0, 255].repeat(24 * 12);
+    let key_v1: ImageId = [0x61; 32];
+    let key_v2: ImageId = [0x62; 32];
+
+    let img_v1 = cache.rgba_keyed(key_v1, 16, 8, px_a);
+    assert_eq!(img_v1.wait(), Ok([16, 8]));
+    let id_v1 = img_v1.id();
+
+    let img_v2 = cache.rgba_keyed(key_v2, 24, 12, px_b.clone());
+    assert_eq!(img_v2.wait(), Ok([24, 12]));
+    assert_ne!(id_v1, img_v2.id());
+
+    // Dropping all handles for key_v1 releases the cached State so a fresh call reloads.
+    drop(img_v1);
+    let conversions = Arc::new(AtomicUsize::new(0));
+    let reloaded = cache.rgba_keyed(
+        key_v1,
+        24,
+        12,
+        CountingBytes { bytes: px_b.clone(), conversions: conversions.clone() },
+    );
+    assert_eq!(conversions.load(Ordering::SeqCst), 1, "re-load after drop must convert new bytes");
+    assert_eq!(reloaded.id(), id_v1, "derived cache id for key_v1 stays deterministic");
+    assert_eq!(reloaded.wait(), Ok([24, 12]));
+
+    // Explicit eviction removes the cached entry while keeping existing handles valid.
+    assert!(cache.evict(id_v1));
+    let after_evict = cache.rgba_keyed(key_v1, 24, 12, px_b);
+    assert_eq!(after_evict.id(), id_v1);
+    assert!(!Arc::ptr_eq(reloaded.state(), after_evict.state()));
+    assert_eq!(after_evict.wait(), Ok([24, 12]));
+
+    // Invalid buffers fail through Image::wait just like rgba.
+    let bad_len = cache.rgba_keyed([0x63; 32], 4, 4, vec![0u8; 4]);
+    assert!(bad_len.wait().is_err());
+    let bad_dim = cache.rgba_keyed([0x64; 32], crate::MAX_SIDE + 1, 1, Vec::new());
+    assert!(bad_dim.wait().is_err());
+
+    // Poisoned entries mutex still serves O(1) cache hits without panicking.
+    let cache_to_poison = cache.clone();
+    let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+        let _guard = cache_to_poison.entries.lock().unwrap();
+        panic!("poison ImageCache::entries");
+    }));
+    assert!(poisoned.is_err());
+    assert!(cache.entries.lock().is_err());
+    let hit_after_poison = cache.rgba_keyed(key_v1, 0, 0, NeverConvert);
+    assert!(Arc::ptr_eq(after_evict.state(), hit_after_poison.state()));
+}

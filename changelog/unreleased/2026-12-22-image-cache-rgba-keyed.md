@@ -1,0 +1,1 @@
+- `rune-image`: add `ImageCache::rgba_keyed` for O(1) pre-keyed decoded RGBA8 image admission without hashing pixel bytes on the calling thread or converting `bytes` on cache hits, domain-separated from `rgba`, `load_keyed`, and other cache methods (native and `wasm32`).
