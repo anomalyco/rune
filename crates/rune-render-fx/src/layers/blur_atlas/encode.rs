@@ -18,6 +18,13 @@ use super::super::fx_ext::{
 use super::super::*;
 use super::{ATLAS_PARENT_ID, BlurCompositeSource, CaptureCmd, PageCaptureMode};
 
+#[inline]
+fn bind_capture_vb(pass: &mut rune_gpu::RenderPass<'_>, page: &super::AtlasPage) -> bool {
+    let Some(vb) = page.vertices.capture_slice(..) else { return false };
+    pass.set_vertex_buffer(0, vb);
+    true
+}
+
 impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
     /// Encodes all active blur-atlas pages at nesting `depth` with O(pages) state switches.
     /// Never writes blur passes back into `page.view`, keeping `page.texture` an immutable sharp
@@ -111,14 +118,13 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                     fx.blur_atlas
                         .encoded_pipeline_switches
                         .fetch_add(1, Ordering::Relaxed);
-                    if let Some(vb) = page.vertices.capture_slice(..) {
-                        pass.set_vertex_buffer(0, vb);
-                    }
+                    let mut capture_bound = bind_capture_vb(&mut pass, page);
                     let mut bound_group: Option<BatchBind> = None;
                     let mut cur_scissor = full_scissor;
                     for cmd in &page.capture_cmds {
                         match *cmd {
                             CaptureCmd::Plain { bind, scissor, range, additive } => {
+                                if !capture_bound { continue; }
                                 if additive != active_additive {
                                     let pipe = if additive {
                                         additive_capture.unwrap_or(capture_pipeline)
@@ -193,9 +199,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                         capture_pipeline
                                     };
                                     pass.set_pipeline(restore);
-                                    if let Some(vb) = page.vertices.capture_slice(..) {
-                                        pass.set_vertex_buffer(0, vb);
-                                    }
+                                    capture_bound = bind_capture_vb(&mut pass, page);
                                     bound_group = None;
                                 }
                             }
@@ -211,9 +215,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                     capture_pipeline
                                 };
                                 pass.set_pipeline(restore);
-                                if let Some(vb) = page.vertices.capture_slice(..) {
-                                    pass.set_vertex_buffer(0, vb);
-                                }
+                                capture_bound = bind_capture_vb(&mut pass, page);
                                 bound_group = None;
                             }
                             CaptureCmd::InlineCutout { slot, tile_slot, scissor } => {
@@ -229,9 +231,7 @@ impl LayersBlurAtlasEncodeFxExt for crate::Renderer {
                                         capture_pipeline
                                     };
                                     pass.set_pipeline(restore);
-                                    if let Some(vb) = page.vertices.capture_slice(..) {
-                                        pass.set_vertex_buffer(0, vb);
-                                    }
+                                    capture_bound = bind_capture_vb(&mut pass, page);
                                     bound_group = None;
                                 }
                             }

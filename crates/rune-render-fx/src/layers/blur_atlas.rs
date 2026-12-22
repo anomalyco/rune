@@ -560,6 +560,8 @@ pub struct BlurAtlasState {
     #[cfg(any(test, feature = "test-hooks"))]
     pub max_atlas_dim_override: Option<u32>,
     #[cfg(any(test, feature = "test-hooks"))]
+    pub(crate) max_vertex_slab_bytes_override: Option<u64>,
+    #[cfg(any(test, feature = "test-hooks"))]
     pub uniform_writes: usize,
     #[cfg(any(test, feature = "test-hooks"))]
     pub capture_passes_encoded: AtomicU64,

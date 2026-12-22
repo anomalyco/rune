@@ -144,6 +144,10 @@ pub(crate) struct PageVertexNeeds {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SlabPlan { Unchanged, Resize(VertexSlabLayout), Overflow }
 
+/// Outcome of ensuring [`PageVertexSlab`] capacity for the current frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlabEnsure { Unchanged, Reallocated, Overflow }
+
 #[inline]
 const fn align_up(value: u64, align: u64) -> Option<u64> {
     let rem = value % align;
@@ -286,29 +290,52 @@ impl PageVertexSlab {
     #[inline] pub(crate) fn size(&self) -> u64 { self.buffer().size() }
 
     /// Reallocates the slab once when any updated stream grows or crosses its 4× shrink floor.
-    /// Returns `true` when replaced (callers must re-upload all live retained streams).
     #[inline]
-    pub(crate) fn ensure(&mut self, device: &rune_gpu::Device, needs: PageVertexNeeds) -> bool {
-        let max_bytes = device.limits().max_buffer_size.min(u64::from(u32::MAX));
-        let SlabPlan::Resize(next) = self.layout.plan_next(needs, max_bytes) else { return false };
-        // `OwnedBuffer::drop` leaves native refcounted handles to in-flight encoders and defers
-        // WebGPU destruction past active tracked encoders on `wasm32`.
-        self.buffer = make_vertex_slab_buffer(device, next.total_bytes);
-        self.layout = next;
-        true
+    pub(crate) fn ensure(&mut self, device: &rune_gpu::Device, needs: PageVertexNeeds) -> SlabEnsure {
+        self.ensure_with_limit(device, needs, device.limits().max_buffer_size.min(u64::from(u32::MAX)))
+    }
+
+    /// Like [`Self::ensure`], clamping the byte budget to `max_bytes` (and `device.limits()`).
+    pub(crate) fn ensure_with_limit(&mut self, device: &rune_gpu::Device, needs: PageVertexNeeds, max_bytes: u64) -> SlabEnsure {
+        let limit = max_bytes.min(device.limits().max_buffer_size.min(u64::from(u32::MAX)));
+        match self.layout.plan_next(needs, limit) {
+            SlabPlan::Unchanged => SlabEnsure::Unchanged,
+            SlabPlan::Overflow => SlabEnsure::Overflow,
+            SlabPlan::Resize(next) => {
+                // `OwnedBuffer::drop` leaves native refcounted handles to in-flight encoders and defers
+                // WebGPU destruction past active tracked encoders on `wasm32`.
+                self.buffer = make_vertex_slab_buffer(device, next.total_bytes);
+                self.layout = next;
+                SlabEnsure::Reallocated
+            }
+        }
+    }
+
+    #[inline]
+    fn check_region(&self, region: VertexRegion, stride: u64, count: usize) -> Option<u64> {
+        if count > region.cap { return None; }
+        let byte_len = (count as u64).checked_mul(stride)?;
+        if byte_len > region.cap_bytes || region.offset.checked_add(byte_len).is_none_or(|end| end > self.buffer().size()) { return None; }
+        Some(region.offset)
     }
 
     #[inline]
     fn write_region<T: bytemuck::Pod>(&self, staging: &rune_staging::Staging, region: VertexRegion, data: &[T]) -> bool {
         if data.is_empty() { return true; }
-        if data.len() > region.cap { return false; }
-        let bytes = bytemuck::cast_slice(data);
-        let byte_len = bytes.len() as u64;
+        let Some(offset) = self.check_region(region, size_of::<T>() as u64, data.len()) else { return false };
+        staging.write_buffer(self.buffer(), offset, bytemuck::cast_slice(data));
+        true
+    }
+
+    #[inline]
+    pub(super) fn write_reduced_parts(&self, s: &rune_staging::Staging, parts: [&[BlurAtlasQuad]; 3]) -> bool {
+        let Some(total) = parts[0].len().checked_add(parts[1].len()).and_then(|n| n.checked_add(parts[2].len())) else { return false };
+        if total == 0 { return true; }
+        let Some(mut off) = self.check_region(self.layout.reduced, QUAD_BYTES, total) else { return false };
         let buffer = self.buffer();
-        if byte_len > region.cap_bytes || region.offset.checked_add(byte_len).is_none_or(|end| end > buffer.size()) {
-            return false;
+        for part in parts {
+            if !part.is_empty() { let b = bytemuck::cast_slice(part); s.write_buffer(buffer, off, b); off += b.len() as u64; }
         }
-        staging.write_buffer(buffer, region.offset, bytes);
         true
     }
 

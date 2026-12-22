@@ -341,7 +341,7 @@ fn page_vertex_slab_slices_and_skip_capture_reallocation() {
     use bytemuck::Zeroable;
 
     use crate::RendererFxAccessExt as _;
-    use crate::layers::blur_atlas::rebind::{PageVertexNeeds, PageVertexSlab};
+    use crate::layers::blur_atlas::rebind::{PageVertexNeeds, PageVertexSlab, SlabEnsure};
     use crate::layers::blur_atlas::{BlurCohortSlot, PageCaptureMode};
     use crate::residency::{GpuResourceKind, GpuResourceUsage};
     use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
@@ -356,6 +356,7 @@ fn page_vertex_slab_slices_and_skip_capture_reallocation() {
     assert_eq!(slab.size(), 21_504);
     assert!(slab.capture_slice(0..0).is_none());
     assert!(slab.capture_slice(4..4).is_none());
+    #[allow(clippy::reversed_empty_ranges)]
     assert!(slab.capture_slice(5..4).is_none());
     assert!(slab.capture_slice(0..65).is_none());
     assert!(slab.capture_slice(0..=u32::MAX).is_none());
@@ -375,20 +376,26 @@ fn page_vertex_slab_slices_and_skip_capture_reallocation() {
     assert_eq!((comp.offset(), comp.size()), (slab.layout.composite.offset + 128, 3 * 128));
 
     let buf0 = slab.buffer().clone();
-    assert!(!slab.ensure(&device, PageVertexNeeds::default()));
+    assert_eq!(slab.ensure(&device, PageVertexNeeds::default()), SlabEnsure::Unchanged);
     assert!(*slab.buffer() == buf0);
-    assert!(slab.ensure(
-        &device,
-        PageVertexNeeds { capture: Some(256), nested: Some(2), reduced: Some(3), ..Default::default() },
-    ));
+    assert_eq!(
+        slab.ensure(
+            &device,
+            PageVertexNeeds { capture: Some(256), nested: Some(2), reduced: Some(3), ..Default::default() },
+        ),
+        SlabEnsure::Reallocated,
+    );
     let buf1 = slab.buffer().clone();
     assert!(buf1 != buf0);
     let nest = slab.nested_slice(1).expect("nested slice");
     assert_eq!((nest.offset(), nest.size()), (slab.layout.nested.offset + 128, 128));
     let red = slab.reduced_slice(1..3).expect("reduced slice");
     assert_eq!((red.offset(), red.size()), (slab.layout.reduced.offset + 80, 2 * 80));
-    assert!(slab.ensure(&device, PageVertexNeeds { capture: Some(64), ..Default::default() }));
+    assert_eq!(slab.ensure(&device, PageVertexNeeds { capture: Some(64), ..Default::default() }), SlabEnsure::Reallocated);
     assert!(*slab.buffer() != buf1);
+    assert_eq!(slab.layout.capture.cap, 64);
+    let cur_size = slab.size();
+    assert_eq!(slab.ensure_with_limit(&device, PageVertexNeeds { capture: Some(512), ..Default::default() }, cur_size), SlabEnsure::Overflow);
     assert_eq!(slab.layout.capture.cap, 64);
 
     // 2. End-to-end `PageCaptureMode::Skip` + blur-radius growth reallocates once without thrashing
@@ -484,4 +491,99 @@ fn page_vertex_slab_slices_and_skip_capture_reallocation() {
     let page = &renderer.layers_fx().blur_atlas.active_pages()[0];
     assert_eq!(page.capture_mode, PageCaptureMode::Skip);
     assert!(*page.vertices.buffer() == page_buf_2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn page_vertex_slab_overflow_on_skip_fails_closed_and_retries() {
+    use bytemuck::Zeroable;
+
+    use crate::RendererFxAccessExt as _;
+    use crate::layers::blur_atlas::{BlurCohortSlot, PageCaptureMode};
+    use crate::residency::{GpuResourceKind, GpuResourceUsage};
+    use crate::{Instance, KIND_RECT, LayerSpec, NO_CLIP, OFFSCREEN_FORMAT, Renderer};
+
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = fx_test_device_and_queue() else { return };
+    if rune_gpu::present_policy::is_dx12_warp(&device.adapter_info()) { return; }
+
+    let vp = (256u32, 128u32);
+    let target = device.create_texture(&rune_gpu::TextureDescriptor {
+        label: Some("blur atlas overflow test target"),
+        size: rune_gpu::Extent3d { width: vp.0, height: vp.1, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: rune_gpu::TextureDimension::D2,
+        format: OFFSCREEN_FORMAT,
+        usage: rune_gpu::TextureUsages::RENDER_ATTACHMENT | rune_gpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let view = target.create_view(&Default::default());
+    let mut renderer = Renderer::new(&device, OFFSCREEN_FORMAT);
+    let mut atlas = rune_text::Atlas::new();
+    renderer.set_presence_blur_cohort(&[
+        BlurCohortSlot { node_id: 1, rect: [0, 0, 128, 128], needs_direct_scratch: true },
+        BlurCohortSlot { node_id: 2, rect: [128, 0, 128, 128], needs_direct_scratch: true },
+    ]);
+    let rect = |r: [f32; 4]| Instance { rect: r, fill: [1.0; 4], params: [0.0, KIND_RECT, 0.0, 0.0], clip: NO_CLIP, ..Instance::zeroed() };
+    let scene = |sigma_b: f32| {
+        let mut out = Vec::with_capacity(206);
+        let (a, b) = ([32.0, 32.0, 48.0, 48.0], [160.0, 32.0, 48.0, 48.0]);
+        out.push(Instance::begin_layer(a, NO_CLIP, LayerSpec { blur: 2.0, ..Default::default() }));
+        out.extend(std::iter::repeat_n(rect(a), 200));
+        out.push(Instance::end_layer());
+        out.push(Instance::begin_layer(b, NO_CLIP, LayerSpec { blur: sigma_b, ..Default::default() }));
+        out.push(rect(b));
+        out.push(Instance::end_layer());
+        out
+    };
+    let run = |r: &mut Renderer, a: &mut rune_text::Atlas, insts: &[Instance]| {
+        r.prepare(&device, &queue, a, insts, vp);
+        let mut enc = device.create_command_encoder(&Default::default());
+        r.draw(&mut enc, &view, [0.0, 0.0, 0.0, 1.0]);
+        let _ = r.submit(&queue, enc);
+        rune_gpu::health::poll(&device, rune_gpu::PollType::wait_indefinitely()).expect("poll");
+    };
+
+    run(&mut renderer, &mut atlas, &scene(2.0));
+    if !renderer.layers_fx().blur_atlas.has_active() || renderer.layers_fx().blur_atlas.active_pages().len() != 1 { return; }
+    let (slab_bytes, buf1, uw1) = {
+        let ba = &renderer.layers_fx().blur_atlas;
+        let p = &ba.active_pages()[0];
+        assert_eq!((p.vertices.layout.capture.cap, p.vertices.layout.reduced.cap), (256, 0));
+        assert!(p.capture_valid && p.last_direct_quads.len() == 2 && p.last_composite_quads.len() == 2);
+        (p.vertices.size(), p.vertices.buffer().clone(), ba.uniform_writes)
+    };
+
+    // Cap the slab at its current size while growing tile B to Reduced on a `Skip` frame:
+    // `SlabEnsure::Overflow` must fail closed and clear all draws, lookups, and CPU quad caches.
+    let reduced_scene = scene(6.0);
+    renderer.layers_fx_mut().blur_atlas.max_vertex_slab_bytes_override = Some(slab_bytes);
+    run(&mut renderer, &mut atlas, &reduced_scene);
+    {
+        let ba = &renderer.layers_fx().blur_atlas;
+        let p = &ba.active_pages()[0];
+        assert!(p.tiles.is_empty() && p.capture_cmds.is_empty() && p.occupied_tiles.is_empty());
+        assert!(!p.capture_valid && p.capture_mode == PageCaptureMode::Skip && p.skip_blur);
+        assert_eq!((p.direct_count, p.reduced_count), (0, 0));
+        assert!(p.last_direct_quads.is_empty() && p.last_reduced_quads.is_empty() && p.last_composite_quads.is_empty());
+        assert_eq!(p.last_tier_mask, 0);
+        assert!(*p.vertices.buffer() == buf1 && p.vertices.layout.reduced.cap == 0);
+        assert!(ba.layer_map.iter().all(Option::is_none));
+        assert_eq!(ba.uniform_writes, uw1);
+        let mut usage = GpuResourceUsage::default();
+        ba.collect_gpu_resources(&mut usage);
+        assert_eq!((usage.count(GpuResourceKind::InstanceBuffers), usage.bytes(GpuResourceKind::InstanceBuffers)), (1, slab_bytes));
+    }
+
+    // Lifting the cap and replaying the exact same frame must retry rather than suppress via cache.
+    renderer.layers_fx_mut().blur_atlas.max_vertex_slab_bytes_override = None;
+    run(&mut renderer, &mut atlas, &reduced_scene);
+    let ba = &renderer.layers_fx().blur_atlas;
+    let p = &ba.active_pages()[0];
+    assert!(p.capture_valid && p.tiles.len() == 2);
+    assert_eq!((p.direct_count, p.reduced_count, p.vertices.layout.reduced.cap), (1, 1, 256));
+    assert_eq!((p.last_direct_quads.len(), p.last_reduced_quads.len(), p.last_composite_quads.len()), (1, 3, 2));
+    assert!(*p.vertices.buffer() != buf1);
+    assert!(ba.uniform_writes > uw1);
 }
