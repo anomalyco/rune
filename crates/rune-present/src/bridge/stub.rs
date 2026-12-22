@@ -13,22 +13,23 @@ use rune_paint::Instance;
 
 #[cfg(not(target_arch = "wasm32"))]
 use super::BridgeFrameHook;
-use super::latch::{FULL_POSE_STATE, used};
-use super::{CapturedLayer, OpenRetainedCapture};
+use super::latch::used;
+use super::{CapturedLayer, FallbackPose, OpenRetainedCapture, SelectedTargets};
 use crate::composite::CompositeShifts;
-use crate::content::{LayerContentKey, RetainedLayerContent, RetainedTargetBinding};
-use crate::frame::PresentedFrame;
+use crate::content::{
+    LayerContentKey, RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding,
+};
+use crate::feedback::PresenterFeedback;
+use crate::frame::{FrameStatus, FrameTiming, PresentCadenceStats, PresentedFrame};
 use crate::geom::PresentRect;
 use crate::patch::{PatchApplyError, PropertyUpdate, ScenePatch};
-use crate::pose::{
-    ArmedPoseLayer, PoseFastPathEffect, PoseFastPathState, PosePlan, PoseRejectReason, PoseSubmit,
-};
+use crate::query::{HitOutcome, HitQuery, HitRejectReason, HitTimestampTrust};
+use crate::timing::encoded::FrameEncoded;
+use crate::timing::presented::{FramePresented, PresentedOutcome};
 use crate::types::{
-    FallbackReason, FrameId, RetainedLayerId, SceneGeneration, TargetGeneration, TargetId,
+    FallbackReason, FrameId, ResourceFence, RetainedLayerId, SceneGeneration, TargetGeneration,
+    TargetId,
 };
-
-mod host_pose;
-pub use host_pose::{ArmAttemptEvent, ArmAttemptState, step_arm_attempt};
 
 /// Inert [`PresentBridge`] stub retaining only the public fields inspected by downstream crates.
 ///
@@ -112,14 +113,6 @@ impl PresentBridge {
     }
 
     #[inline]
-    pub fn has_pose_diverged_baseline(&self) -> bool {
-        used()
-    }
-
-    #[inline]
-    pub fn clear_pose_diverged_baseline(&mut self, _submitted_len: usize) {}
-
-    #[inline]
     pub fn has_captured_id(&self, _id: RetainedLayerId) -> bool {
         used()
     }
@@ -168,91 +161,6 @@ impl PresentBridge {
     #[inline]
     pub fn clear_base_stream(&mut self) {}
 
-    #[inline]
-    pub fn pose_state(&self) -> &PoseFastPathState {
-        &FULL_POSE_STATE
-    }
-
-    #[inline]
-    pub fn slide_armed_visible_rows(&mut self, _first_vis: usize, _end_vis: usize) -> bool {
-        used()
-    }
-
-    #[inline]
-    pub fn slide_armed_visible_rows_at(
-        &mut self,
-        _first_vis: usize,
-        _end_vis: usize,
-        _raw_list_offset: f64,
-        _snapped_list_offset: f64,
-    ) -> bool {
-        used()
-    }
-
-    #[inline]
-    pub fn can_take_pose_only_frame(&self) -> bool {
-        used()
-    }
-
-    #[inline]
-    pub fn commit_armed_pose(&mut self, _armed: ArmedPoseLayer) -> PoseFastPathEffect {
-        PoseFastPathEffect::None
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    #[inline]
-    pub fn try_begin_pose_frame(
-        &mut self,
-        _now_s: f64,
-        _viewport: PresentRect,
-        _dpi_scale: f32,
-        _target_size_px: [u32; 2],
-        _atlas_epoch: u64,
-        _binding_epoch: u64,
-        _overlay_hits: &mut Vec<[f32; 4]>,
-    ) -> Result<PosePlan, PoseRejectReason> {
-        Err(PoseRejectReason::NoArmedLayer)
-    }
-
-    #[inline]
-    pub fn note_pose_submit_succeeded(&mut self, _encoded_frame_id: FrameId) {}
-
-    #[inline]
-    pub fn note_pose_submit_succeeded_with_stats(
-        &mut self,
-        _encoded_frame_id: FrameId,
-        _submit: PoseSubmit,
-    ) {
-    }
-
-    #[inline]
-    pub fn note_pose_submit_failed(
-        &mut self,
-        _encoded_frame_id: FrameId,
-        _reason: PoseRejectReason,
-    ) {
-    }
-
-    #[inline]
-    pub fn invalidate_pose(
-        &mut self,
-        _reason: PoseRejectReason,
-        _authoritative_offset: Option<Vec2>,
-        _residual_delta: Vec2,
-    ) -> PoseFastPathEffect {
-        PoseFastPathEffect::None
-    }
-
-    #[inline]
-    pub fn invalidate_pose_transient_wake(
-        &mut self,
-        _reason: PoseRejectReason,
-        _authoritative_offset: Option<Vec2>,
-        _residual_delta: Vec2,
-    ) -> PoseFastPathEffect {
-        PoseFastPathEffect::None
-    }
-
     // --- mod.rs ---
 
     #[doc(hidden)]
@@ -288,10 +196,6 @@ impl PresentBridge {
     pub fn uses_confirmed_only_hits(&self) -> bool {
         used()
     }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[inline]
-    pub fn note_lease_frame_presented(&mut self, _frame_id: FrameId, _translation: Vec2) {}
 
     #[inline]
     pub fn clear_pending_confirmations(&mut self) {}
@@ -527,5 +431,248 @@ impl PresentBridge {
     #[inline]
     pub fn pooled_instance_arc_count(&self) -> usize {
         0
+    }
+
+    // --- host_hit.rs ---
+
+    #[inline]
+    pub fn fallback_pose_for(&self, _spec: &RetainedLayerSpec) -> FallbackPose {
+        FallbackPose {
+            translation: Vec2::ZERO,
+            opacity: 1.0,
+            scroll_delta: Vec2::ZERO,
+            force_isolated: false,
+            has_active_motion: false,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    pub fn save_base_and_composite(
+        &mut self,
+        _frame: &PresentedFrame,
+        _instances: &mut Vec<Instance>,
+        _marks: &mut Vec<u32>,
+        _overlay_hits: &mut Vec<[f32; 4]>,
+        _track_marks: bool,
+        _surface_offsets: impl Iterator<Item = u32>,
+        _shader_offsets: impl Iterator<Item = u32>,
+        _mask_offsets: impl Iterator<Item = u32>,
+    ) {
+    }
+
+    #[inline]
+    pub fn recomposite_from_base(
+        &mut self,
+        _frame: &PresentedFrame,
+        _instances: &mut Vec<Instance>,
+        _marks: &mut Vec<u32>,
+        _overlay_hits: &mut Vec<[f32; 4]>,
+        _track_marks: bool,
+    ) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn last_composited_frame_id(&self) -> Option<FrameId> {
+        None
+    }
+
+    #[inline]
+    pub fn effective_hit_query(&self, query: &HitQuery) -> HitQuery {
+        *query
+    }
+
+    #[inline]
+    pub fn select_frame_for_query(
+        &self,
+        _query: &HitQuery,
+    ) -> Result<(Arc<PresentedFrame>, HitTimestampTrust, SelectedTargets<'_>), HitRejectReason>
+    {
+        Err(HitRejectReason::NoPresentedFrame)
+    }
+
+    #[inline]
+    pub fn is_occluded_by_overlay(&self, _id: RetainedLayerId, _point: Vec2) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn hit_test_presented(&self, _query: &HitQuery) -> HitOutcome {
+        HitOutcome::Rejected(HitRejectReason::NoPresentedFrame)
+    }
+
+    #[inline]
+    pub fn content_for(&self, _id: RetainedLayerId) -> Option<&RetainedLayerContent> {
+        None
+    }
+
+    #[inline]
+    pub fn content_for_node(&self, _node_id: NodeId) -> Option<&RetainedLayerContent> {
+        None
+    }
+
+    #[inline]
+    pub fn presented_content_pose(
+        &self,
+        _content: &RetainedLayerContent,
+        _event_time_s: f64,
+    ) -> Option<(Vec2, Vec2, [f32; 4])> {
+        None
+    }
+
+    #[inline]
+    pub fn presented_node_offset(&self, _node_id: NodeId, _event_time_s: f64) -> Option<Vec2> {
+        None
+    }
+
+    #[inline]
+    pub fn latest_frame(&self) -> Option<Arc<PresentedFrame>> {
+        None
+    }
+
+    #[inline]
+    pub fn frame(&self, _frame_id: FrameId) -> Option<Arc<PresentedFrame>> {
+        None
+    }
+
+    #[inline]
+    pub fn frame_status(&self, _frame_id: FrameId) -> Option<FrameStatus> {
+        None
+    }
+
+    #[inline]
+    pub fn frame_timing(&self, _frame_id: FrameId) -> Option<FrameTiming> {
+        None
+    }
+
+    #[inline]
+    pub fn history_evictions(&self) -> u64 {
+        0
+    }
+
+    #[inline]
+    pub fn stats(&self) -> PresentCadenceStats {
+        PresentCadenceStats::default()
+    }
+
+    #[inline]
+    pub fn has_fence_backpressure(&self) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn drain_feedback(&mut self) -> Vec<PresenterFeedback> {
+        Vec::new()
+    }
+
+    #[inline]
+    pub fn drain_released_fences(&mut self) -> Vec<ResourceFence> {
+        Vec::new()
+    }
+
+    #[inline]
+    pub fn drain_released_fences_batch(&mut self, _max_count: usize) -> Vec<ResourceFence> {
+        Vec::new()
+    }
+
+    // --- host_hit/feedback.rs ---
+
+    #[inline]
+    pub fn note_host_frame_encoded(
+        &mut self,
+        _frame_seq: Option<u64>,
+        _drawable_seq: Option<u64>,
+        _presents_at: Option<Instant>,
+    ) {
+    }
+
+    #[inline]
+    pub fn note_host_frame_encoded_for_id(
+        &mut self,
+        _present_frame_id: FrameId,
+        _frame_seq: Option<u64>,
+        _drawable_seq: Option<u64>,
+        _presents_at: Option<Instant>,
+    ) {
+    }
+
+    #[inline]
+    pub fn record_frame_encoded(&mut self, _frame_id: FrameId, _encoded: &FrameEncoded) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn record_frame_presented(
+        &mut self,
+        _frame_id: FrameId,
+        _presented: &FramePresented,
+    ) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn record_frame_presented_by_seq(&mut self, _presented: &FramePresented) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn apply_drawable_outcome(
+        &mut self,
+        _drawable_seq: u64,
+        _outcome: PresentedOutcome,
+    ) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn set_frame_target_present(&mut self, _frame_id: FrameId, _target_present_s: f64) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn confirm_presented(&mut self, _frame_id: FrameId, _actual_present_s: f64) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn mark_discarded(&mut self, _frame_id: FrameId) -> bool {
+        used()
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[inline]
+    pub fn mark_discarded_range(&mut self, _lo: FrameId, _hi: FrameId, _keep: &[FrameId]) {}
+
+    #[inline]
+    pub fn retire_gpu_frame(&mut self, _frame_id: FrameId) {}
+
+    // --- host_hit/teardown.rs ---
+
+    #[inline]
+    pub fn trim_unused(&mut self) {}
+
+    #[inline]
+    pub fn rest(&mut self, _idle_rest: bool) -> bool {
+        used()
+    }
+
+    #[inline]
+    pub fn shutdown(&mut self) {}
+
+    #[doc(hidden)]
+    #[inline]
+    pub fn gen_table_lens(&self) -> (usize, usize) {
+        (0, 0)
+    }
+
+    #[inline]
+    pub fn approx_heap_bytes(&self) -> usize {
+        0
+    }
+
+    #[inline]
+    pub fn wall_now_s(&self) -> f64 {
+        0.0
     }
 }

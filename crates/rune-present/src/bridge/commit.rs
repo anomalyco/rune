@@ -197,14 +197,14 @@ impl PresentBridge {
         }
         let replaced_same_owner = self.contents.len() == 1
             && eligible.len() == 1
-            && self.contents[0].painted_coverage.fixed_viewport_box
-            && eligible[0].1.painted_coverage.fixed_viewport_box;
+            && self.contents[0].fixed_viewport_box
+            && eligible[0].1.fixed_viewport_box;
         for (owner_slot, old) in self.contents.drain(..).enumerate() {
             let still_eligible = eligible.iter().any(|(s, _)| s.id == old.layer_id);
             let same_root_replaced = eligible.iter().any(|(_, c)| c.root_node == old.root_node);
             let displaced_timeline = owner_slot == 0
                 && (replaced_same_owner
-                    || (old.painted_coverage.fixed_viewport_box
+                    || (old.fixed_viewport_box
                         && !next_fallback_poses.contains_key(&old.layer_id)));
             if still_eligible || same_root_replaced || displaced_timeline {
                 self.capture_pool.recycle_content(old);

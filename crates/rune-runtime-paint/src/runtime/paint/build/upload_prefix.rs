@@ -602,19 +602,12 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         proof: Option<crate::render::UploadPrefixProof>,
         len: usize,
     ) {
-        let full_match = if let Some(p) = proof
+        if let Some(p) = proof
             && p.next_stream_gen != 0
         {
-            let t = &mut self.paint.fast.or_insert().upload_prefix;
-            t.note_submitted(paint, p.next_stream_gen, len)
-                && (p.next_stream_gen & (1u64 << 63)) == 0
-                && self.instances.len() == len
+            self.paint.fast.or_insert().upload_prefix.note_submitted(paint, p.next_stream_gen, len);
         } else {
             self.paint.fast.or_insert().upload_prefix.note_untracked_submit();
-            false
-        };
-        if full_match && let Some(bridge) = self.paint.present.as_deref_mut() {
-            bridge.clear_pose_diverged_baseline(len);
         }
     }
 

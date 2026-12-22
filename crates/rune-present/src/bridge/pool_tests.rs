@@ -10,7 +10,6 @@ use rune_paint::{Instance, KIND_RECT, NO_CLIP};
 use super::{CapturedLayer, PresentBridge};
 use crate::content::{RetainedLayerContent, RetainedLayerSpec, RetainedTargetBinding};
 use crate::geom::PresentRect;
-use crate::pose::PaintedCoverage;
 use crate::types::{RetainedLayerId, TargetId};
 
 fn rect_inst(x: f32, y: f32, w: f32, h: f32) -> Instance {
@@ -100,13 +99,7 @@ fn push_pooled_capture(
         help_targets,
         overlay_local_rects,
         glyph_pages_mask: 0,
-        painted_coverage: PaintedCoverage::default(),
-        virtual_window: None,
-        scroll_chrome: None,
-        scroll_fade: None,
-        stationary_span_count: 0,
-        stationary_spans: Default::default(),
-        stationary_targets: Default::default(),
+        fixed_viewport_box: false,
         has_stationary_targets: false,
         content_hash: (frame_idx as u64).wrapping_add(1),
     };
@@ -406,7 +399,7 @@ fn displaced_same_owner_timeline_recycles_immediately_and_heap_bytes_include_com
 
     push_pooled_capture(&mut bridge, RetainedLayerId(1), 0, 128, 16, false);
     if let Some(CapturedLayer::Eligible { content, .. }) = bridge.frame_captures.last_mut() {
-        content.painted_coverage.fixed_viewport_box = true;
+        content.fixed_viewport_box = true;
     }
     let _ = bridge.commit_captures(vp, 1.0, 0.0);
     assert!(bridge.prev_contents.is_empty());
@@ -415,7 +408,7 @@ fn displaced_same_owner_timeline_recycles_immediately_and_heap_bytes_include_com
     // old tab 1 must recycle immediately instead of pinning in `prev_contents`.
     push_pooled_capture(&mut bridge, RetainedLayerId(2), 1, 128, 16, false);
     if let Some(CapturedLayer::Eligible { content, .. }) = bridge.frame_captures.last_mut() {
-        content.painted_coverage.fixed_viewport_box = true;
+        content.fixed_viewport_box = true;
     }
     let _ = bridge.commit_captures(vp, 1.0, 0.016);
     assert!(
@@ -486,7 +479,7 @@ fn empty_commit_grace_clears_capture_pool_and_resets_on_activity() {
     let push_timeline = |b: &mut PresentBridge, frame: usize| {
         push_pooled_capture(b, RetainedLayerId(1), frame, 1_024, 4, false);
         if let Some(CapturedLayer::Eligible { content, .. }) = b.frame_captures.last_mut() {
-            content.painted_coverage.fixed_viewport_box = true;
+            content.fixed_viewport_box = true;
         }
     };
 

@@ -136,16 +136,6 @@ impl PresentBridge {
                 }
                 base_marks[base_start..base_end].fill(mark.unwrap_or(0));
             }
-            for c in &mut self.contents {
-                if let Some(sc) = c.scroll_chrome.as_mut()
-                    && let Some(slot) = sc.base_thumb_slot
-                    && (slot as usize) >= base_start
-                    && (slot as usize) < base_end
-                {
-                    sc.base_thumb_slot = None;
-                }
-            }
-            self.reset_pose_to_full_quiet();
             self.update_gauge();
             return;
         }
@@ -173,16 +163,6 @@ impl PresentBridge {
         };
         for c in &mut self.contents {
             shift_usize(&mut c.z_slot);
-            if let Some(sc) = c.scroll_chrome.as_mut()
-                && let Some(mut slot) = sc.base_thumb_slot
-            {
-                if (slot as usize) >= base_start && (slot as usize) < base_end {
-                    sc.base_thumb_slot = None;
-                } else {
-                    shift_u32(&mut slot);
-                    sc.base_thumb_slot = Some(slot);
-                }
-            }
         }
         for (z_slot, _, _, _) in &mut self.spliced_captures {
             shift_usize(z_slot);
@@ -199,7 +179,6 @@ impl PresentBridge {
         for off in &mut self.base_mask_offsets {
             shift_u32(off);
         }
-        self.reset_pose_to_full_quiet();
         self.update_gauge();
     }
 
@@ -250,14 +229,6 @@ impl PresentBridge {
             if c.z_slot > base_at || (c.z_slot == base_at && idx >= retained_slot) {
                 c.z_slot = c.z_slot.saturating_add(count);
             }
-            if let Some(slot) = c
-                .scroll_chrome
-                .as_mut()
-                .and_then(|sc| sc.base_thumb_slot.as_mut())
-                && (*slot as usize) >= base_at
-            {
-                *slot = slot.saturating_add(add);
-            }
         }
         for (z_slot, content_idx, _, _) in &mut self.spliced_captures {
             if *z_slot > base_at || (*z_slot == base_at && *content_idx >= retained_slot) {
@@ -286,7 +257,6 @@ impl PresentBridge {
                 *off = off.saturating_add(add);
             }
         }
-        self.reset_pose_to_full_quiet();
         self.invalidate_base_fingerprint();
         self.update_gauge();
     }
@@ -323,16 +293,12 @@ impl PresentBridge {
             if !remap(slice.as_mut_slice()) {
                 return false;
             }
-            let stat_n = (content.stationary_span_count as usize)
-                .min(crate::pose::POSE_MAX_STATIONARY_SPANS);
             content.content_hash = crate::content::hash_retained_content(
                 content.dpi_scale,
                 content.base_bounds,
                 content.base_clip,
                 content.base_scroll_offset,
                 slice.as_slice(),
-                &content.stationary_spans[..stat_n],
-                content.scroll_fade.as_ref(),
             );
             true
         };
@@ -351,9 +317,6 @@ impl PresentBridge {
         }
         if changed {
             self.invalidate_base_fingerprint();
-            self.base_stream_rev = self.base_stream_rev.wrapping_add(1);
-            self.clear_lazy_pose_arm();
-            self.reset_pose_to_full_quiet();
             self.update_gauge();
         }
         changed

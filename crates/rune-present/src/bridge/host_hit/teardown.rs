@@ -124,8 +124,6 @@ impl PresentBridge {
     #[cold]
     #[inline(never)]
     fn rest_cold(&mut self, idle_rest: bool) -> bool {
-        self.clear_lazy_pose_arm();
-        self.reset_pose_to_full_quiet();
         self.prev_contents.clear();
         if self.prev_contents.capacity() > 16 {
             self.prev_contents.shrink_to(0);
@@ -206,13 +204,10 @@ impl PresentBridge {
         self.committed.clear();
         self.committed_order.clear();
         self.prune_retired_generations(true);
-        self.clear_lazy_pose_arm();
-        self.reset_pose_to_full_quiet();
         self.has_base_stream = false;
         self.saved_base_fingerprint = None;
         self.prev_base_fingerprint = None;
         self.saved_composited_valid = false;
-        self.pose_baseline_diverged = false;
         self.saved_composited_lens = None;
         self.last_composited_frame_id = None;
         self.last_target_stamped_frame_id = None;

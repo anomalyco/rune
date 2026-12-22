@@ -17,7 +17,6 @@ use crate::content::{
     hash_and_scan_retained_content, hash_retained_content,
 };
 use crate::engine::PresenterEngine;
-use crate::pose::PaintedCoverage;
 use crate::{
     DamageReason, DeviceGeneration, HitRegion, InlinePresenter, PresentRect, PresenterConfig,
     PresenterFeedback, ResourceFence, RetainedLayerDesc, RetainedLayerId, SceneGeneration,
@@ -47,7 +46,7 @@ fn make_content(id: u64, z_slot: usize, overlay_slot: usize, inst: Instance) -> 
     let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
     let insts = vec![inst];
     let (content_hash, pages) =
-        hash_and_scan_retained_content(1.0, vp, vp, Vec2::ZERO, &insts, &[], None);
+        hash_and_scan_retained_content(1.0, vp, vp, Vec2::ZERO, &insts);
     RetainedLayerContent {
         key: LayerContentKey(id),
         layer_id: RetainedLayerId(id),
@@ -72,13 +71,7 @@ fn make_content(id: u64, z_slot: usize, overlay_slot: usize, inst: Instance) -> 
         help_targets: Vec::new(),
         overlay_local_rects: vec![PresentRect::new(2.0, 3.0, 20.0, 10.0)],
         glyph_pages_mask: pages,
-        painted_coverage: PaintedCoverage::default(),
-        virtual_window: None,
-        scroll_chrome: None,
-        scroll_fade: None,
-        stationary_span_count: 0,
-        stationary_spans: Default::default(),
-        stationary_targets: Default::default(),
+        fixed_viewport_box: false,
         has_stationary_targets: false,
         content_hash,
     }
@@ -98,28 +91,19 @@ fn hash_and_scan_retained_content_matches_separate_hash_and_glyph_mask() {
     ];
 
     let (combined_hash, combined_mask) =
-        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[], None);
+        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances);
     assert_eq!(
         combined_hash,
-        hash_retained_content(2.0, bounds, clip, scroll, &instances, &[], None)
-    );
-    assert_ne!(
-        combined_hash,
-        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[[1, 3]], None).0
-    );
-    let sf = crate::RetainedScrollFadeSpec::default();
-    assert_ne!(
-        combined_hash,
-        hash_and_scan_retained_content(2.0, bounds, clip, scroll, &instances, &[], Some(&sf)).0
+        hash_retained_content(2.0, bounds, clip, scroll, &instances)
     );
     assert_eq!(combined_mask, glyph_pages_mask(&instances));
     assert_eq!(combined_mask, (1 << 0) | (1 << 5) | (1 << 31));
 
     let (empty_hash, empty_mask) =
-        hash_and_scan_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[], None);
+        hash_and_scan_retained_content(1.0, bounds, clip, Vec2::ZERO, &[]);
     assert_eq!(
         empty_hash,
-        hash_retained_content(1.0, bounds, clip, Vec2::ZERO, &[], &[], None)
+        hash_retained_content(1.0, bounds, clip, Vec2::ZERO, &[])
     );
     assert_eq!(empty_mask, 0);
 }
@@ -303,14 +287,12 @@ fn cached_base_fingerprint_skips_resplice_only_when_base_and_frame_match() {
 
     let (mut instances, mut marks, mut overlay) = (Vec::new(), Vec::new(), Vec::new());
     let f1 = commit_once(&mut bridge, &mut instances, &mut marks, &mut overlay, 10.0, 0.0);
-    let rev1 = bridge.base_stream_rev();
     assert_eq!(instances.len(), 3);
     assert_eq!(instances[1].rect[0], 15.0);
 
-    // Identical base + identical frame: base_stream_rev stays unchanged and output stays exact.
+    // Identical base + identical frame: frame id stays unchanged and output stays exact.
     let f2 = commit_once(&mut bridge, &mut instances, &mut marks, &mut overlay, 10.0, 0.016);
     assert_eq!(f1.frame_id, f2.frame_id);
-    assert_eq!(bridge.base_stream_rev(), rev1);
     assert_eq!(instances.len(), 3);
     assert_eq!(instances[1].rect[0], 15.0);
 
@@ -320,10 +302,8 @@ fn cached_base_fingerprint_skips_resplice_only_when_base_and_frame_match() {
     assert_eq!(instances[1].rect[0], 45.0);
 
     // Out-of-band base mutation invalidation forces fresh comparison & re-splice on next commit.
-    let rev_before = bridge.base_stream_rev();
     bridge.invalidate_base_fingerprint();
     let _ = commit_once(&mut bridge, &mut instances, &mut marks, &mut overlay, 40.0, 0.048);
-    assert_eq!(bridge.base_stream_rev(), rev_before);
     assert_eq!(instances[1].rect[0], 45.0);
 }
 
@@ -354,109 +334,6 @@ fn snapshot_and_layer_desc_share_arc_hit_regions_and_fences_zero_clone() {
     let exported = presenter.snapshot_at(1, 0.0);
     assert!(Arc::ptr_eq(&exported.layers[0].hit_regions, &regions));
     assert!(Arc::ptr_eq(&exported.layers[0].resource_fences, &fences));
-}
-#[test]
-fn gpu_draw_pose_invalidates_saved_composited_so_unchanged_commit_recomputes_scroll() {
-    use crate::{PopulatedRange, PropertyUpdate, ScrollConfig};
-
-    let vp = PresentRect::new(0.0, 0.0, 400.0, 300.0);
-    let mut bridge = PresentBridge::new(vp, 1.0, true, false, rune_core::time::now());
-    let id = RetainedLayerId(11);
-    let base_a = rect_inst(0.0, 0.0, 10.0, 10.0);
-    let base_b = rect_inst(300.0, 0.0, 10.0, 10.0);
-    let ret = rect_inst(10.0, 100.0, 80.0, 20.0);
-    let pop = PopulatedRange::vertical(0.0, 600.0);
-    let scroll_cfg = ScrollConfig::vertical(pop, 0.0);
-
-    let make_pose_content = || {
-        let mut content = make_content(id.0, 1, 0, ret);
-        content.base_bounds = vp;
-        content.base_clip = vp;
-        content.painted_coverage = PaintedCoverage::proven(
-            pop,
-            PresentRect::new(0.0, 0.0, 400.0, 600.0),
-            false,
-            0,
-            false,
-        );
-        content
-    };
-
-    let (mut instances, mut marks, mut overlay) = (Vec::new(), Vec::new(), Vec::new());
-
-    // Frame 1: initial commit & composite at scroll_y = 0.0 -> ret.rect[1] == 100.0.
-    bridge.begin_paint(&mut instances, &mut marks, &mut overlay);
-    instances.push(base_a);
-    instances.push(base_b);
-    bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: RetainedLayerSpec::new(id).with_scroll(scroll_cfg),
-        content: make_pose_content(),
-    });
-    let f1 = bridge.commit_captures(vp, 1.0, 0.0).unwrap();
-    bridge.save_base_and_composite(
-        &f1,
-        &mut instances,
-        &mut marks,
-        &mut overlay,
-        false,
-        core::iter::empty(),
-        core::iter::empty(),
-        core::iter::empty(),
-    );
-    assert_eq!(instances[1].rect[1], 100.0);
-
-    // Arm the single-layer GPU pose fast path and advance scroll via GPU-only DrawPose.
-    let (armed, _arm_plan) = bridge
-        .plan_arm_single_layer(&f1, [400, 300], 1, 1)
-        .expect("layer must arm for GPU pose");
-    let _ = bridge.commit_armed_pose(armed);
-    let f2 = bridge
-        .send_property(
-            PropertyUpdate::ScrollDelta {
-                id,
-                delta: Vec2::new(0.0, 60.0),
-            },
-            0.016,
-        )
-        .unwrap();
-    assert_ne!(f2.frame_id, f1.frame_id);
-
-    // GPU-only DrawPose advances `last_composited_frame_id` to `f2.frame_id` WITHOUT modifying
-    // CPU `instances` (which still hold pre-scroll `rect[1] == 100.0`).
-    let plan = bridge
-        .try_begin_pose_frame(0.016, vp, 1.0, [400, 300], 1, 1, &mut overlay)
-        .expect("pose frame must emit DrawPose");
-    bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
-    assert_eq!(bridge.last_composited_frame_id(), Some(f2.frame_id));
-    assert_eq!(instances[1].rect[1], 100.0);
-
-    // Next unchanged commit shares the exact same base stream and `f2.frame_id`: it MUST NOT
-    // skip CPU composition and restore pre-scroll pixels (`100.0`); it must composite `40.0`.
-    bridge.begin_paint(&mut instances, &mut marks, &mut overlay);
-    instances.clear();
-    instances.push(base_a);
-    instances.push(base_b);
-    overlay.clear();
-    bridge.frame_captures.push(CapturedLayer::Eligible {
-        spec: RetainedLayerSpec::new(id).with_scroll(scroll_cfg),
-        content: make_pose_content(),
-    });
-    let f3 = bridge.commit_captures(vp, 1.0, 0.032).unwrap();
-    assert_eq!(f3.frame_id, f2.frame_id);
-    bridge.save_base_and_composite(
-        &f3,
-        &mut instances,
-        &mut marks,
-        &mut overlay,
-        false,
-        core::iter::empty(),
-        core::iter::empty(),
-        core::iter::empty(),
-    );
-    assert_eq!(
-        instances[1].rect[1], 40.0,
-        "unchanged commit after GPU-only DrawPose must recomposite scrolled pose instead of restoring pre-scroll CPU instances"
-    );
 }
 
 #[test]
@@ -661,141 +538,4 @@ fn threaded_presenter_publish_scratch_delivers_feedback_and_fences_across_turns(
         vec![ResourceFence(3), ResourceFence(7)]
     );
     assert!(threaded.drain_feedback().is_empty());
-}
-
-#[test]
-fn stationary_spans_validation_composite_and_hit_order() {
-    use crate::pose::{POSE_MAX_STATIONARY_SPANS, stationary_spans_valid};
-    assert!(stationary_spans_valid(&[[0; 2]; POSE_MAX_STATIONARY_SPANS], 0, 2, 10));
-    assert!(stationary_spans_valid(&[[2, 4], [4, 7], [9, 10], [0, 0]], 3, 2, 10));
-    assert!(!stationary_spans_valid(&[[3, 3], [0, 0], [0, 0], [0, 0]], 1, 2, 10));
-    assert!(!stationary_spans_valid(&[[2, 5], [4, 7], [0, 0], [0, 0]], 2, 2, 10));
-    assert!(!stationary_spans_valid(&[[6, 8], [2, 4], [0, 0], [0, 0]], 2, 2, 10));
-    assert!(!stationary_spans_valid(&[[1, 4], [0, 0], [0, 0], [0, 0]], 1, 2, 10));
-    assert!(!stationary_spans_valid(&[[2, 11], [0, 0], [0, 0], [0, 0]], 1, 2, 10));
-    assert!(!stationary_spans_valid(&[[2, 3], [3, 4], [4, 5], [5, 6]], 5, 2, 10));
-
-    let vp = PresentRect::new(0.0, 0.0, 200.0, 150.0);
-    let insts = vec![rect_inst(0.0, 100.0, 100.0, 20.0), rect_inst(0.0, 10.0, 100.0, 20.0)];
-    let mut content = make_content(1, 0, 0, insts[0]);
-    content.instances = Arc::new(insts);
-    content.base_bounds = vp;
-    content.base_clip = vp;
-    content.stationary_span_count = 1;
-    content.stationary_spans[0] = [1, 2];
-    content.overlay_local_rects = vec![
-        PresentRect::new(0.0, 60.0, 40.0, 10.0),
-        PresentRect::new(0.0, 5.0, 40.0, 10.0),
-    ];
-    content.stationary_targets.count = 1;
-    content.stationary_targets.overlay[0] = [1, 2];
-
-    let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 1.0);
-    let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
-        .with_scroll(crate::types::ScrollConfig::vertical(
-            crate::geom::PopulatedRange::vertical(0.0, 400.0),
-            50.0,
-        ))
-        .with_hit_region(HitRegion::new(
-            TargetId(10),
-            TargetGeneration(1),
-            PresentRect::new(0.0, 60.0, 100.0, 20.0),
-        ))
-        .with_hit_region(
-            HitRegion::new(
-                TargetId(11),
-                TargetGeneration(1),
-                PresentRect::new(0.0, 0.0, 100.0, 20.0),
-            )
-            .with_stationary(true),
-        );
-    let snap = SceneSnapshot::new(
-        SceneGeneration(1),
-        SurfaceGeneration(1),
-        DeviceGeneration(1),
-        1,
-        vp,
-        1.0,
-        vec![desc],
-    );
-    let frame = presenter.apply_snapshot(snap, 0.0).unwrap();
-    let contents = [content];
-    let mut out = Vec::new();
-    let mut shifts = CompositeShifts::default();
-    composite_presented_instances(&[], None, &frame, &contents, &mut out, None, &mut shifts);
-    assert_eq!(out[0].rect[1], 50.0, "scrolling instance shifts by -50");
-    assert_eq!(out[1].rect[1], 10.0, "stationary instance skips scroll translation");
-
-    let mut out_ov = Vec::new();
-    splice_presented_overlay_hits(&[], &frame, &contents, &mut out_ov);
-    assert_eq!(out_ov, vec![[0.0, 10.0, 40.0, 20.0], [0.0, 5.0, 40.0, 15.0]]);
-
-    let stat_hit = frame.hit_order.iter().find(|h| h.target == TargetId(11)).expect("stat hit");
-    let scroll_hit = frame.hit_order.iter().find(|h| h.target == TargetId(10)).expect("scroll hit");
-    assert_eq!(stat_hit.clipped_rect.y, 0.0);
-    assert_eq!(scroll_hit.clipped_rect.y, 10.0);
-}
-
-#[test]
-fn stationary_spans_cursor_handles_multi_span_untranslated_and_unsorted() {
-    let vp = PresentRect::new(0.0, 0.0, 200.0, 150.0);
-    let base_insts: Vec<Instance> = (0..10)
-        .map(|i| rect_inst(0.0, 60.0 + i as f32 * 5.0, 80.0, 4.0))
-        .collect();
-    let base_overlays: Vec<PresentRect> = (0..10)
-        .map(|i| PresentRect::new(0.0, 60.0 + i as f32 * 5.0, 40.0, 4.0))
-        .collect();
-    let cases = [
-        (50.0f32, 4u8, [[1, 3], [3, 4], [6, 8], [9, 10]], [[0, 0], [1, 3], [3, 3], [7, 9]]),
-        (50.0, 5, [[0, 2], [2, 3], [5, 7], [8, 10]], [[0, 1], [1, 1], [4, 6], [9, 10]]),
-        (0.0, 2, [[1, 4], [6, 9], [0, 0], [0, 0]], [[2, 5], [7, 8], [0, 0], [0, 0]]),
-        (50.0, 2, [[6, 8], [1, 3], [0, 0], [0, 0]], [[5, 7], [2, 3], [0, 0], [0, 0]]),
-        (50.0, 2, [[1, 6], [2, 4], [0, 0], [0, 0]], [[2, 6], [4, 8], [0, 0], [0, 0]]),
-        (50.0, 2, [[5, 2], [2, 4], [0, 0], [0, 0]], [[4, 1], [8, 10], [0, 0], [0, 0]]),
-    ];
-    for (scroll_y, count, spans, ov_spans) in cases {
-        let mut content = make_content(1, 0, 0, base_insts[0]);
-        content.instances = Arc::new(base_insts.clone());
-        content.base_bounds = vp;
-        content.base_clip = vp;
-        content.stationary_span_count = count;
-        content.stationary_spans = spans;
-        content.overlay_local_rects = base_overlays.clone();
-        content.stationary_targets.count = count;
-        content.stationary_targets.overlay = ov_spans;
-        let mut presenter = InlinePresenter::new(PresenterConfig::default(), vp, 1.0);
-        let desc = RetainedLayerDesc::new(RetainedLayerId(1), TargetGeneration(1), vp, vp)
-            .with_scroll(crate::types::ScrollConfig::vertical(
-                crate::geom::PopulatedRange::vertical(0.0, 400.0),
-                scroll_y,
-            ));
-        let snap = SceneSnapshot::new(
-            SceneGeneration(1),
-            SurfaceGeneration(1),
-            DeviceGeneration(1),
-            1,
-            vp,
-            1.0,
-            vec![desc],
-        );
-        let frame = presenter.apply_snapshot(snap, 0.0).unwrap();
-        let contents = [content];
-        let mut out = Vec::new();
-        let mut shifts = CompositeShifts::default();
-        composite_presented_instances(&[], None, &frame, &contents, &mut out, None, &mut shifts);
-        let mut out_ov = Vec::new();
-        splice_presented_overlay_hits(&[], &frame, &contents, &mut out_ov);
-        assert_eq!(out.len(), 10);
-        assert_eq!(out_ov.len(), 10);
-        let n = (count as usize).min(spans.len());
-        for i in 0..10usize {
-            let u = i as u32;
-            let base_y = 60.0 + i as f32 * 5.0;
-            let stat_inst = spans[..n].iter().any(|&[s, e]| (s..e).contains(&u));
-            let stat_ov = ov_spans[..n].iter().any(|&[s, e]| (s..e).contains(&u));
-            assert_eq!(out[i].rect[1], if stat_inst { base_y } else { base_y - scroll_y });
-            let oy = if stat_ov { base_y } else { base_y - scroll_y };
-            assert_eq!(out_ov[i], [0.0, oy, 40.0, oy + 4.0]);
-        }
-    }
 }
