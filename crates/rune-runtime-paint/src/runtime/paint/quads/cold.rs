@@ -75,10 +75,12 @@ impl TextQuads {
         let style_map_bytes = self.style_map_scratch.capacity().saturating_mul(size_of::<(([u32; 4], u32), u16)>() + 1);
         let color_scratch_bytes = self.piece_color_scratch.capacity().saturating_mul(size_of::<crate::text::ColorSpan>());
         let newest_scratch_bytes = self.newest_scratch.capacity().saturating_mul(size_of::<(NodeId, u64)>() + 1);
+        let evict_order_bytes = self.evict_order_scratch.capacity().saturating_mul(size_of::<(u64, Slot)>());
         let uncacheable_bytes = self.uncacheable_whole.capacity().saturating_mul(size_of::<LayoutId>());
         self.bytes + cap_slack * size_of::<(Slot, Entry)>() + by_layout_bytes
             + self.displaced_bytes + displaced_vec_bytes + self.spare_pool_bytes + spare_vec_bytes
-            + style_map_bytes + color_scratch_bytes + newest_scratch_bytes + uncacheable_bytes
+            + style_map_bytes + color_scratch_bytes + newest_scratch_bytes + evict_order_bytes
+            + uncacheable_bytes
     }
 
     #[cold] #[inline(never)]
