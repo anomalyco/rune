@@ -209,6 +209,9 @@ pub struct BackdropBlur {
     pub cpu_gauge: procwatch::Lease,
     #[cfg(any(test, feature = "test-hooks"))]
     pub encoded_passes: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[cfg_attr(any(not(test), target_arch = "wasm32"), allow(dead_code))]
+    pub(crate) prefix_sig_hits: (u64, u64),
 }
 
 impl BackdropBlur {
@@ -252,6 +255,8 @@ impl BackdropBlur {
             cpu_gauge: procwatch::Lease::empty(&BACKDROP_BLUR_CPU_GAUGE),
             #[cfg(any(test, feature = "test-hooks"))]
             encoded_passes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(any(test, feature = "test-hooks"))]
+            prefix_sig_hits: (0, 0),
         };
         out.sync_cpu_gauge();
         out

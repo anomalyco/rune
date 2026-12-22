@@ -645,7 +645,7 @@ impl Renderer {
         } else {
             write_out.first_changed.unwrap_or(0)
         };
-        self.layers.unchanged_prefix = (self.uploads.buffer_gen, unchanged_len);
+        self.uploads.unchanged_prefix = (self.uploads.buffer_gen, unchanged_len);
         {
             let _layers = StageGuard::enter(FrameStage::Layers);
             if register_hooks {

@@ -332,11 +332,20 @@ impl BackdropBlurDrawFxExt for crate::Renderer {
         blur.inputs = inputs;
         blur.surface_positions = surface_positions;
         staging.write_buffer(&blur.uniforms, 0, &blur.levels);
+        #[cfg(any(test, feature = "test-hooks"))]
+        let (prefix_sig, prefix_sig_cache, prefix_sig_hit) = self.resolve_backdrop_prefix_sig_inner(instances, (vw, vh), byte_source, true);
+        #[cfg(not(any(test, feature = "test-hooks")))]
         let (prefix_sig, prefix_sig_cache) = self.resolve_backdrop_prefix_sig(instances, (vw, vh), byte_source);
         let image_gen = self.layers.page_bindings.image_mutation_gen();
         if let Some(blur) = self.backdrop_blur.blur_mut() {
             blur.prepared_prefix_sig = prefix_sig; blur.prepared_image_gen = image_gen;
             blur.prefix_sig_cache = prefix_sig_cache; blur.prefix_sig_prepare_seq = cur_prepare_seq;
+            #[cfg(any(test, feature = "test-hooks"))]
+            match prefix_sig_hit {
+                prefix::PrefixSigHit::Full => blur.prefix_sig_hits.0 += 1,
+                prefix::PrefixSigHit::InstancePrefix => blur.prefix_sig_hits.1 += 1,
+                prefix::PrefixSigHit::Miss => {}
+            }
             blur.sync_cpu_gauge();
         }
     }

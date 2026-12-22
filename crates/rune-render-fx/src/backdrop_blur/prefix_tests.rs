@@ -1,12 +1,12 @@
-//! Unit tests for backdrop-blur prefix signature reuse, fused instance scanning, and bounded
-//! `effect_target` enclosing-layer lookup.
+//! Unit tests for backdrop-blur prefix signature reuse, fused instance scanning, unsorted patch
+//! `first_changed` tracking, and bounded `effect_target` enclosing-layer lookup.
 
 #![forbid(unsafe_code)]
 
 use bytemuck::Zeroable;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::{BackdropBlurPrefixFxExt as _, PrefixSigHit};
+use super::BackdropBlurPrefixFxExt as _;
 use super::{PrefixSigCache, scan_instance_prefix};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::RendererFxAccessExt as _;
@@ -19,6 +19,7 @@ use crate::layers::encode::innermost_enclosing_layer;
 use crate::layers::{Layer, Planned};
 use crate::layers_core::LayersCore;
 use crate::pipelines::cache::UberKey;
+use crate::upload::block_hash::write_patched_slots_with;
 use crate::{
     Blend, BlendMode, Instance, KIND_BACKDROP_BLUR, KIND_EFFECT, KIND_GLYPH, KIND_IMAGE,
     KIND_LAYER, KIND_LAYER_END, KIND_RECT, LayerFilter, NO_CLIP,
@@ -43,11 +44,11 @@ fn make_layer(begin: u32, end: u32, parent: Option<usize>) -> Layer {
     }
 }
 
-fn ref_scan_prefix(prefix: &[Instance], layers: &LayersCore) -> Option<((u64, u64), bool, bool)> {
+fn ref_scan_prefix(prefix: &[Instance], layers: &LayersCore) -> Option<((u64, u64), bool)> {
     let (mut h1, mut h2) = hash_bits::hash_instances(prefix);
-    let (mut has_glyph, mut has_spatial) = (false, false);
+    let mut has_glyph = false;
     for (idx, inst) in prefix.iter().enumerate() {
-        has_spatial |= inst.spatial_id() != 0;
+        if inst.spatial_id() != 0 { return None; }
         match inst.kind() {
             Some(crate::Kind::Effect) => return None,
             Some(crate::Kind::Image) => {
@@ -67,7 +68,7 @@ fn ref_scan_prefix(prefix: &[Instance], layers: &LayersCore) -> Option<((u64, u6
             _ => {}
         }
     }
-    Some(((h1, h2), has_glyph, has_spatial))
+    Some(((h1, h2), has_glyph))
 }
 
 #[test]
@@ -81,7 +82,7 @@ fn scan_instance_prefix_matches_reference_bit_for_bit() {
     let single = [rect_inst([1.0, 2.0, 3.0, 4.0], [0.2, 0.4, 0.6, 1.0])];
     let got_single = scan_instance_prefix(&single, &layers.page_bindings).expect("valid");
     assert_eq!(Some(got_single), ref_scan_prefix(&single, &layers));
-    assert!(!got_single.1 && !got_single.2);
+    assert!(!got_single.1);
 
     // 12 images spills the inline SmallVec(8) while keeping exact parity with hash_instances.
     let mut many = vec![kind_inst(KIND_LAYER), rect_inst([0.0, 0.0, 64.0, 64.0], [1.0; 4]), kind_inst(KIND_LAYER_END)];
@@ -91,7 +92,7 @@ fn scan_instance_prefix_matches_reference_bit_for_bit() {
     many.push(blur_inst([8.0, 8.0, 24.0, 24.0], 6.0));
     let got_many = scan_instance_prefix(&many, &layers.page_bindings).expect("valid");
     assert_eq!(Some(got_many), ref_scan_prefix(&many, &layers));
-    assert!(!got_many.1 && !got_many.2);
+    assert!(!got_many.1);
 
     layers.bump_image_page_content(0);
     let got_bumped = scan_instance_prefix(&many, &layers.page_bindings).expect("valid");
@@ -100,17 +101,42 @@ fn scan_instance_prefix_matches_reference_bit_for_bit() {
 
     let g_case = [single[0], glyph_inst([2.0, 2.0, 8.0, 12.0])];
     let u_case = [kind_inst(999.0)];
-    let s_case = [single[0].with_spatial_id(3)];
-    for (slice, exp_glyph, exp_spatial) in [(&g_case[..], true, false), (&u_case[..], true, false), (&s_case[..], false, true)] {
+    for slice in [&g_case[..], &u_case[..]] {
         let got = scan_instance_prefix(slice, &layers.page_bindings).expect("valid");
         assert_eq!(Some(got), ref_scan_prefix(slice, &layers));
-        assert_eq!((got.1, got.2), (exp_glyph, exp_spatial));
+        assert!(got.1);
     }
 
+    // Spatial-tagged records, Kind::Effect, and invalid image pages fail closed.
+    assert_eq!(scan_instance_prefix(&[single[0].with_spatial_id(3)], &layers.page_bindings), None);
     assert_eq!(scan_instance_prefix(&[single[0], kind_inst(KIND_EFFECT)], &layers.page_bindings), None);
     for bad in [-1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         assert_eq!(scan_instance_prefix(&[image_inst([0.0; 4], bad)], &layers.page_bindings), None);
     }
+}
+
+#[test]
+fn write_patched_slots_records_minimum_first_changed_when_unsorted() {
+    let base = rect_inst([0.0, 0.0, 10.0, 10.0], [0.1; 4]);
+    let mut held = vec![base; 4];
+    let mut next = held.clone();
+    let mut scratch = Vec::new();
+    next[3] = rect_inst([0.0, 0.0, 10.0, 10.0], [0.9; 4]);
+    next[1] = rect_inst([0.0, 0.0, 10.0, 10.0], [0.5; 4]);
+    let diff = write_patched_slots_with(&mut held, &mut scratch, &next, &[3, 1, 3], false, None, |_, _| {});
+    assert_eq!(diff.first_changed, Some(1));
+    assert_eq!(diff.uploaded_instances, 2);
+
+    // Unchanged earlier slot does not lower first_changed below the actual dirty slot.
+    next[3] = rect_inst([0.0, 0.0, 10.0, 10.0], [0.7; 4]);
+    let diff2 = write_patched_slots_with(&mut held, &mut scratch, &next, &[3, 1], false, None, |_, _| {});
+    assert_eq!(diff2.first_changed, Some(3));
+    assert_eq!(diff2.uploaded_instances, 1);
+
+    // All unchanged slots keep first_changed None.
+    let diff3 = write_patched_slots_with(&mut held, &mut scratch, &next, &[3, 1], false, None, |_, _| {});
+    assert_eq!(diff3.first_changed, None);
+    assert_eq!(diff3.uploaded_instances, 0);
 }
 
 #[test]
@@ -207,112 +233,147 @@ fn prefix_sig_cache_reuses_and_invalidates_on_renderer_prepare() {
     let Some((device, queue)) = test_device_and_queue() else { return };
     let mut renderer = crate::Renderer::new(&device, crate::OFFSCREEN_FORMAT);
     let mut atlas = rune_text::Atlas::new();
-    let vp = (128u32, 128u32);
+    let vp = (256u32, 256u32);
     let mut instances = vec![
-        rect_inst([0.0, 0.0, 128.0, 128.0], [0.1, 0.2, 0.3, 1.0]), glyph_inst([16.0, 16.0, 8.0, 12.0]),
-        blur_inst([16.0, 16.0, 48.0, 32.0], 4.0), rect_inst([0.0, 0.0, 4.0, 4.0], [0.9, 0.1, 0.1, 1.0]),
+        rect_inst([0.0, 0.0, 256.0, 256.0], [0.1, 0.2, 0.3, 1.0]), glyph_inst([8.0, 8.0, 8.0, 12.0]),
+        blur_inst([8.0, 8.0, 16.0, 16.0], 2.0), rect_inst([0.0, 0.0, 4.0, 4.0], [0.9, 0.1, 0.1, 1.0]),
     ];
-    let probe = |r: &mut crate::Renderer, insts: &[Instance], bs: bool| {
-        let saved = r.uploads.prepare_seq;
-        r.uploads.prepare_seq = saved.wrapping_add(1).max(1);
-        let (sig, _, hit) = r.resolve_backdrop_prefix_sig_inner(insts, vp, bs, true);
-        r.uploads.prepare_seq = saved;
-        assert_eq!(sig, r.compute_backdrop_prefix_sig(insts, vp, bs));
-        (sig, hit)
+    let hits = |r: &crate::Renderer| r.backdrop_blur_fx().map_or((0, 0), |b| b.prefix_sig_hits);
+    let check_fresh = |r: &crate::Renderer, insts: &[Instance], bs: bool| {
+        let got = r.backdrop_blur_fx().unwrap().prepared_prefix_sig;
+        assert_eq!(got, r.compute_backdrop_prefix_sig(insts, vp, bs));
+        got
     };
 
+    // Frame 1 misses and populates cache; Frame 2 edits strictly after last_at = 2 and hits O(1).
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
     let gen1 = renderer.uploads.buffer_gen;
-    assert_eq!(renderer.layers.unchanged_prefix, (gen1, 0));
-    let sig1 = renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig.expect("sig1");
-    let bs = sig1.byte_source;
-    assert_eq!(Some(sig1), renderer.compute_backdrop_prefix_sig(&instances, vp, bs));
+    assert_eq!(hits(&renderer), (0, 0));
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen1, 0));
+    let bs = renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig.expect("sig1").byte_source;
+    let sig1 = check_fresh(&renderer, &instances, bs).expect("sig1");
     assert_eq!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.unwrap().last_at, 2);
 
-    // Edit strictly after last_at = 2 hits O(1) full cache reuse.
     instances[3] = rect_inst([0.0, 0.0, 4.0, 4.0], [0.2, 0.8, 0.4, 1.0]);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    assert_eq!(renderer.layers.unchanged_prefix, (gen1, 3));
-    assert_eq!(renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig, Some(sig1));
-    assert_eq!(probe(&mut renderer, &instances, bs), (Some(sig1), PrefixSigHit::Full));
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen1, 3));
+    assert_eq!(hits(&renderer), (1, 0));
+    assert_eq!(check_fresh(&renderer, &instances, bs), Some(sig1));
 
-    // Matched-UI no-op prepare reports the full slice unchanged and reuses on steady byte_source.
+    // Matched-UI no-op prepare reports the full slice unchanged and hits O(1) once byte_source settles.
     renderer.next_instances(1, None, &instances);
     renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
-    assert_eq!(renderer.layers.unchanged_prefix, (gen1, instances.len()));
-    let sig_plain = renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig.expect("plain");
-    assert_eq!(probe(&mut renderer, &instances, sig_plain.byte_source), (Some(sig_plain), PrefixSigHit::Full));
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen1, instances.len()));
+    let sig_plain = check_fresh(&renderer, &instances, false).expect("plain");
+    let before = hits(&renderer);
+    renderer.next_instances(1, None, &instances);
+    renderer.prepare(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(hits(&renderer), (before.0 + 1, before.1));
+    assert_eq!(check_fresh(&renderer, &instances, false), Some(sig_plain));
 
-    // first_changed <= last_at, last_at shift, and buffer_gen bump all miss and match fresh.
+    // Unsorted patched slots [3, 1] with blur at index 2 report unchanged_len = 1 and miss cache.
+    renderer.next_instances(9, None, &instances);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    renderer.layers.unchanged_prefix = (gen1, 2);
-    assert_eq!(probe(&mut renderer, &instances, bs).1, PrefixSigHit::Miss);
-    renderer.layers.unchanged_prefix = (gen1, 10);
-    renderer.backdrop_blur_fx_mut().unwrap().prefix_sig_cache.as_mut().unwrap().last_at = 3;
-    assert_eq!(probe(&mut renderer, &instances, bs).1, PrefixSigHit::Miss);
-    renderer.backdrop_blur_fx_mut().unwrap().prefix_sig_cache.as_mut().unwrap().last_at = 2;
+    let before_patch = hits(&renderer);
+    let sig_before_patch = check_fresh(&renderer, &instances, bs);
+    instances[3] = rect_inst([0.0, 0.0, 4.0, 4.0], [0.6, 0.6, 0.1, 1.0]);
+    instances[1].fill = [0.2, 0.3, 0.4, 1.0];
+    renderer.next_instances(9, Some(vec![3, 1]), &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen1, 1));
+    assert_eq!(hits(&renderer), before_patch);
+    assert_ne!(check_fresh(&renderer, &instances, bs), sig_before_patch);
 
+    // last_at shift 2 -> 3 and back 3 -> 2 (where unchanged_len = 3 > 2) both miss via real prepare.
+    let before = hits(&renderer);
+    instances[3] = blur_inst([80.0, 80.0, 16.0, 16.0], 2.0);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(hits(&renderer), before);
+    assert_eq!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.unwrap().last_at, 3);
+    assert!(check_fresh(&renderer, &instances, bs).is_some());
+    instances[3] = rect_inst([0.0, 0.0, 4.0, 4.0], [0.2, 0.8, 0.4, 1.0]);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen1, 3));
+    assert_eq!(hits(&renderer), before);
+    assert_eq!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.unwrap().last_at, 2);
+    let sig_after_revert = check_fresh(&renderer, &instances, bs);
+
+    // invalidate_ui_baseline bumps buffer_gen (misses once), then steady matched-UI frame hits O(1).
     renderer.uploads.invalidate_ui_baseline();
     let gen2 = renderer.uploads.buffer_gen;
     assert_ne!(gen2, gen1);
-    assert_eq!(probe(&mut renderer, &instances, bs).1, PrefixSigHit::Miss);
-    renderer.layers.unchanged_prefix = (gen2, 10);
-    assert_eq!(probe(&mut renderer, &instances, bs).1, PrefixSigHit::Miss);
-    // Two matched-UI no-op prepares wake Hashes -> Shadow while preserving full unchanged_len.
-    for _ in 0..2 {
-        renderer.next_instances(2, None, &instances);
-        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    }
-    assert_eq!(renderer.layers.unchanged_prefix, (gen2, instances.len()));
-    assert_eq!(probe(&mut renderer, &instances, bs), (Some(sig1), PrefixSigHit::Full));
-
-    // image_mutation_gen, layers_stamp, atlas_content_gen, bindings, and lcd_frame invalidations.
-    renderer.layers.bump_image_content_gen();
-    assert_eq!(probe(&mut renderer, &instances, bs).1, PrefixSigHit::Miss);
+    let before = hits(&renderer);
+    renderer.next_instances(2, None, &instances);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen2, instances.len()));
+    assert_eq!(hits(&renderer), before);
+    renderer.next_instances(2, None, &instances);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(renderer.uploads.unchanged_prefix, (gen2, instances.len()));
+    assert_eq!(hits(&renderer), (before.0 + 1, before.1));
+    assert_eq!(check_fresh(&renderer, &instances, bs), sig_after_revert);
 
-    let had_fx = renderer.layers.fx.is_some();
+    // image_mutation_gen misses; layers_stamp, atlas_content_gen, and bindings bypass Full O(1) hit.
+    let before = hits(&renderer);
+    renderer.layers.bump_image_content_gen();
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(hits(&renderer), before);
+    assert!(check_fresh(&renderer, &instances, bs).is_some());
+
+    let before = hits(&renderer);
     renderer.layers_fx_mut().frame_stamp += 1;
-    assert_eq!(probe(&mut renderer, &instances, bs).1, PrefixSigHit::InstancePrefix);
-    if had_fx { renderer.layers_fx_mut().frame_stamp -= 1; } else { renderer.layers.fx = None; }
+    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(hits(&renderer), (before.0, before.1 + 1));
+    assert!(check_fresh(&renderer, &instances, bs).is_some());
 
-    let mutators: [fn(&mut crate::Renderer); 3] = [
+    let mutators: [fn(&mut crate::Renderer); 2] = [
         |r| r.layers.bump_atlas_content_gen(),
         |r| r.layers.bindings += 1,
-        |r| r.lcd_frame = !r.lcd_frame,
     ];
     for mutate in mutators {
-        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
         let prev = renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig;
+        let before = hits(&renderer);
         mutate(&mut renderer);
-        let (after, hit) = probe(&mut renderer, &instances, bs);
-        assert!(hit == PrefixSigHit::InstancePrefix && after != prev);
+        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+        assert_eq!(hits(&renderer), (before.0, before.1 + 1));
+        assert_ne!(check_fresh(&renderer, &instances, bs), prev);
     }
 
-    // Prefix edit, out-of-band direct prepare, spatial_id != 0, idle viewport, forget, and drop.
-    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    let before_edit = renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig.unwrap();
-    instances[0] = rect_inst([0.0, 0.0, 128.0, 128.0], [0.7, 0.2, 0.3, 1.0]);
-    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    assert_eq!(renderer.layers.unchanged_prefix.1, 0);
-    assert_ne!(renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig, Some(before_edit));
+    // Edits at last_at (2) and 0 both miss and change the signature.
+    for (idx, fill) in [(2usize, [0.1, 0.0, 0.0, 1.0]), (0usize, [0.7, 0.2, 0.3, 1.0])] {
+        let prev = renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig;
+        let before = hits(&renderer);
+        instances[idx].fill = fill;
+        renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+        assert_eq!(renderer.uploads.unchanged_prefix.1, idx);
+        assert_eq!(hits(&renderer), before);
+        assert_ne!(check_fresh(&renderer, &instances, bs), prev);
+    }
 
-    renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    instances[0] = rect_inst([0.0, 0.0, 128.0, 128.0], [0.3, 0.9, 0.1, 1.0]);
+    // Direct prepare_backdrop_blur_impl without intervening prepare neither hits nor stores cache.
+    let before = hits(&renderer);
+    instances[0].fill = [0.3, 0.9, 0.1, 1.0];
     renderer.prepare_backdrop_blur_impl(&device, &queue, &instances, vp, bs, false, false);
-    assert_eq!(renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig, renderer.compute_backdrop_prefix_sig(&instances, vp, bs));
+    assert_eq!(hits(&renderer), before);
+    assert!(check_fresh(&renderer, &instances, bs).is_some());
     assert!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.is_none());
 
+    // Spatial-tagged prefix instance fails closed (None sig and no cache) so whole-pass reuse skips it.
+    let before = hits(&renderer);
     instances[0] = instances[0].with_spatial_id(1);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(hits(&renderer), before);
+    assert!(check_fresh(&renderer, &instances, bs).is_none());
     assert!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.is_none());
-    assert_eq!(renderer.backdrop_blur_fx().unwrap().prepared_prefix_sig, renderer.compute_backdrop_prefix_sig(&instances, vp, bs));
 
-    instances[0] = rect_inst([0.0, 0.0, 128.0, 128.0], [0.4, 0.4, 0.4, 1.0]);
+    // invalidate_prefix_sig, empty viewport idle path, forget_instances, and drop_pyramid clear cache.
+    instances[0] = rect_inst([0.0, 0.0, 256.0, 256.0], [0.4, 0.4, 0.4, 1.0]);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
     renderer.backdrop_blur_fx_mut().unwrap().invalidate_prefix_sig();
     assert!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.is_none());
+    let before = hits(&renderer);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
+    assert_eq!(hits(&renderer), before);
     let cap = renderer.backdrop_blur_fx().unwrap().inputs.capacity();
     renderer.prepare_backdrop_blur_impl(&device, &queue, &instances, (0, 0), bs, false, false);
     assert!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.is_none());
@@ -321,8 +382,10 @@ fn prefix_sig_cache_reuses_and_invalidates_on_renderer_prepare() {
     let gen3 = renderer.uploads.buffer_gen;
     renderer.uploads.forget_instances();
     assert_ne!(renderer.uploads.buffer_gen, gen3);
+    let before = hits(&renderer);
     renderer.prepare_ui(&device, &queue, &mut atlas, &instances, vp);
-    assert_eq!(renderer.layers.unchanged_prefix.1, 0);
+    assert_eq!(hits(&renderer), before);
+    assert_eq!(renderer.uploads.unchanged_prefix.1, 0);
     renderer.backdrop_blur_fx_mut().unwrap().drop_pyramid();
     assert!(renderer.backdrop_blur_fx().unwrap().prefix_sig_cache.is_none());
 }

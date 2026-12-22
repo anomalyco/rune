@@ -5,7 +5,7 @@ use crate::hash_bits;
 use crate::layers::LayersFxSlotExt as _;
 
 /// How prefix-signature resolution produced its result.
-#[cfg_attr(not(test), allow(dead_code))]
+#[cfg_attr(not(any(test, feature = "test-hooks")), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PrefixSigHit {
     Miss,
@@ -109,20 +109,22 @@ fn mix_opt_cache(h1: &mut u64, h2: &mut u64, cache: Option<(u64, u64)>) {
 
 /// Single-pass fused scan of `prefix` producing the exact dual 64-bit hash of
 /// `hash_bits::hash_instances(prefix)` followed by per-`Kind::Image` version mixing, alongside
-/// `has_glyph` (`Kind::Glyph` or unknown kind) and `has_spatial` (any `spatial_id() != 0`).
-/// Returns `None` on `Kind::Effect` or non-finite/negative `Kind::Image` page indices.
+/// `has_glyph` (`Kind::Glyph` or unknown kind). Returns `None` on `Kind::Effect`, any record with
+/// `spatial_id() != 0` (external spatial-node tables are not hashed here), or non-finite/negative
+/// `Kind::Image` page indices.
 pub(super) fn scan_instance_prefix(
     prefix: &[Instance],
     page_bindings: &crate::layers_core::page_bindings::PageBindings,
-) -> Option<((u64, u64), bool, bool)> {
+) -> Option<((u64, u64), bool)> {
     let mut h1: u64 = 0xcbf2_9ce4_8422_2325 ^ (prefix.len() as u64);
     let mut h2: u64 = 0x9e37_79b9_7f4a_7c15 ^ (prefix.len() as u64).rotate_left(32);
     let mut has_glyph = false;
-    let mut has_spatial = false;
     let mut image_refs: rune_alloc::SmallVec<(u32, usize), 8> = rune_alloc::SmallVec::new();
     let words = bytemuck::cast_slice::<Instance, [u32; crate::INSTANCE_WORDS]>(prefix);
     for (idx, (inst, inst_words)) in prefix.iter().zip(words).enumerate() {
-        has_spatial |= inst.spatial_id() != 0;
+        if inst.spatial_id() != 0 {
+            return None;
+        }
         match inst.kind() {
             Some(Kind::Effect) => return None,
             Some(Kind::Image) => {
@@ -148,7 +150,7 @@ pub(super) fn scan_instance_prefix(
         let (p, cv, bv) = (page as u64, page_bindings.image_content_version(page), page_bindings.image_bind_version(page));
         hash_bits::mix_words(&mut h1, &mut h2, &[0x494d_4750, idx, p as u32, (p >> 32) as u32, cv as u32, (cv >> 32) as u32, bv as u32, (bv >> 32) as u32]);
     }
-    Some(((h1, h2), has_glyph, has_spatial))
+    Some(((h1, h2), has_glyph))
 }
 
 impl BackdropBlurPrefixFxExt for crate::Renderer {
@@ -203,7 +205,7 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
         let has_surfaces = self.surfaces.as_ref().is_some_and(|s| s.len() > 0);
         #[cfg(not(feature = "media"))]
         let has_surfaces = false;
-        let (unchanged_gen, unchanged_len) = self.layers.unchanged_prefix;
+        let (unchanged_gen, unchanged_len) = self.uploads.unchanged_prefix;
         let (cur_buffer_gen, cur_prepare_seq) = (self.uploads.buffer_gen, self.uploads.prepare_seq);
         let can_store = allow_cache && cur_buffer_gen != 0 && unchanged_gen == cur_buffer_gen
             && cur_prepare_seq != 0 && cur_prepare_seq != blur.prefix_sig_prepare_seq;
@@ -217,19 +219,17 @@ impl BackdropBlurPrefixFxExt for crate::Renderer {
         {
             return (Some(cache.sig), Some(PrefixSigCache { prepare_seq: cur_prepare_seq, ..cache }), PrefixSigHit::Full);
         }
-        let (instance_hash, has_glyph, has_spatial, hit) = match reusable {
-            Some(cache) => (cache.instance_hash, cache.has_glyph, false, PrefixSigHit::InstancePrefix),
+        let (instance_hash, has_glyph, hit) = match reusable {
+            Some(cache) => (cache.instance_hash, cache.has_glyph, PrefixSigHit::InstancePrefix),
             None => match scan_instance_prefix(&instances[..=last_at], &self.layers.page_bindings) {
-                Some((hash, has_glyph, has_spatial)) => (hash, has_glyph, has_spatial, PrefixSigHit::Miss),
+                Some((hash, has_glyph)) => (hash, has_glyph, PrefixSigHit::Miss),
                 None => return miss,
             },
         };
         let Some(sig) = self.finish_backdrop_prefix_sig(last_at, header, layers_fx, instance_hash, has_glyph) else {
             return (None, None, hit);
         };
-        // Fail closed on caching when any prefix instance references a spatial node whose table
-        // entry can change independently of the uploaded instance buffer.
-        let next_cache = (can_store && !has_spatial).then_some(PrefixSigCache {
+        let next_cache = can_store.then_some(PrefixSigCache {
             sig, instance_hash, last_at, buffer_gen: cur_buffer_gen, prepare_seq: cur_prepare_seq,
             image_mutation_gen, layers_stamp, bindings: self.layers.bindings, lcd_frame: self.lcd_frame,
             has_glyph, has_prefix_layers, has_surfaces,
