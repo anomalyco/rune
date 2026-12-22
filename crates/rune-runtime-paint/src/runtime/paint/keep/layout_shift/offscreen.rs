@@ -271,25 +271,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         }
         let (exiting, present_len, order_pos) = (self.scene.exiting(), self.commit.memo.present_len.min(n_nodes), k.cur_paint_index);
         if (!exiting.is_empty() || present_len < n_nodes) && !super::contain::exiting_disjoint_from_subtree(&self.tree, exiting, present_len, n_nodes, i, end) { return None; }
-        let capturing_retained = self.paint.is_capturing_retained();
-        if capturing_retained
-            && self
-                .paint
-                .present
-                .as_deref()
-                .and_then(|p| p.open_capture.as_ref())
-                .is_some_and(|c| {
-                    c.early_fallback.is_some()
-                        || c.node_index == i
-                        || (c.spec.scroll.is_some()
-                            && !c.budget_exceeded
-                            && self.instances.len().saturating_sub(c.inst_start)
-                                > rune_present::POSE_MAX_RETAINED_INSTANCES)
-                })
-        {
-            return None;
-        }
-        let (vis_clip, active_vp) = (pinh_clips.1, self.paint.retained_capture_cull_px().unwrap_or(vp));
+        let (vis_clip, active_vp) = (pinh_clips.1, vp);
         let (store, nodes, scan_flags, len, geom) = (self.scene.store(), &self.tree.nodes, &k.scan_flags, end - i, self.tree.geom(&self.commit.layout));
         let (has_row_dy_exact, has_row_phase_pt) = (!self.paint.row_dy_exact.is_empty(), !self.paint.row_phase_pt.is_empty());
         let has_row_or_virtual = has_row_dy || has_row_dy_exact || has_row_phase_pt || has_row_mask || has_virtuals;
@@ -314,7 +296,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
                 || n.vis_flags.no_pixel_snap()
                 || n.vis_flags.hover_group()
                 || n.vis_flags.blend() != crate::render::Blend::SourceOver
-                || (!n.vis.cold.is_empty() && { is_clip_only = in_scroll_clip_ok && !capturing_retained && pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4] && !self.paint.spatial.needs_retry && s.is_finite() && s > 0.0 && n.text().is_none() && n.vis.cold.get().is_some_and(|vc| vc.is_clip_only()) && (spatial_cull_cache.get_or_insert_with(|| self.paint.spatial.active_cull_local_rect()).is_some() || !self.paint.spatial.has_open()); !is_clip_only })
+                || (!n.vis.cold.is_empty() && { is_clip_only = in_scroll_clip_ok && pcold.fade == [0.0; 4] && pcold.paint_fade == [0.0; 4] && !self.paint.spatial.needs_retry && s.is_finite() && s > 0.0 && n.text().is_none() && n.vis.cold.get().is_some_and(|vc| vc.is_clip_only()) && (spatial_cull_cache.get_or_insert_with(|| self.paint.spatial.active_cull_local_rect()).is_some() || !self.paint.spatial.has_open()); !is_clip_only })
                 || n.vis.tracks_hover_paint()
                 || n.handlers
                     .get()
@@ -366,11 +348,7 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             if node_anim && d < u64::BITS as usize { anim_mask |= 1u64 << d; }
         }
         if clip_only_count > 0 && self.paint.inh_clips.len().saturating_add(clip_only_count) >= inh::CLIP_OVERFLOW as usize { origins.truncate(saved_len); return None; }
-        let capture_slot = if capturing_retained {
-            let (keep_ok, slot) = self.retained_keep_open_state(i, true);
-            if !keep_ok || slot == 0 { origins.truncate(saved_len); return None; }
-            slot
-        } else { 0 };
+        let capture_slot = 0;
         let (inst_pos, inh_i, inh_base_i, origin) = (
             self.instances.len() as u32,
             self.paint.keep.or_init().recs[i].inh,
@@ -553,30 +531,9 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             return None;
         }
         let has_sticky = self.tree.has_sticky;
-        let capturing_retained = self.paint.is_capturing_retained();
-        let expected_slot = if capturing_retained {
-            let s = self.paint.keep.or_init().prev[run_start].capture_slot();
-            if s == 0
-                || !self.retained_keep_slot_matches(s)
-                || self
-                    .paint
-                    .present
-                    .as_deref()
-                    .and_then(|p| p.open_capture.as_ref())
-                    .is_some_and(|c| {
-                        c.spec.scroll.is_some()
-                            && self.instances.len().saturating_sub(c.inst_start)
-                                > rune_present::POSE_MAX_RETAINED_INSTANCES
-                    })
-            {
-                return None;
-            }
-            s
-        } else {
-            0
-        };
+        let expected_slot = 0;
         let vis_clip = pinh_clips.1;
-        let active_vp = self.paint.retained_capture_cull_px().unwrap_or(vp);
+        let active_vp = vp;
         let eff_clip = [
             vis_clip[0].max(active_vp[0]),
             vis_clip[1].max(active_vp[1]),
@@ -646,7 +603,6 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
             let ps = k.prev_shift[j];
             if !pr.keep()
                 || pr.capture_slot() != expected_slot
-                || (capturing_retained && ps.cull[1] > ps.cull[3])
                 || !pr.inst_empty()
                 || pr.range_mask != 0
                 || (ps.flags & shift::SHIFT_OFF) == 0
@@ -725,9 +681,6 @@ impl PaintKeepLayoutShiftOffscreenCoreExt for RuntimeCore {
         for j in run_start..valid_end {
             let mut r = k.prev[j];
             r.inst_start = inst_pos;
-            if capturing_retained {
-                r.set_capture_slot(crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT);
-            }
             let mut sr = k.prev_shift[j];
             sr.origin_id = origin_id;
             if !same_parent_inh {

@@ -199,7 +199,7 @@ fn plan_layout_shift(
     let (pmod, sr_origin) = (rt.paint.inh_mod_of(pinh), k.prev_origin_of(sr));
     if !r.keep() || r.capture_slot() != 0 || r.end as usize - o != len
         || (!rt.tree.has_sticky && o < k.sticky_frame.len() && k.sticky_frame.raw_idx(o) != 0)
-        || rt.paint.is_capturing_retained() || rt.paint.is_snapshot()
+        || rt.paint.is_snapshot()
         || pmod.scale != 1.0 || pinh.scale_motion != ScaleMotion::Still || pmod.turn != 0
         || pinh.in_cache() || pinh.skip_paint() || pinh.anchor_hidden() || pinh.snap_off() || pinh.snap_shifted()
         || pcold.snap_layer != 0 || pcold.anchor != pcold.anchor_to

@@ -149,24 +149,8 @@ fn paint_rec_fits_in_one_cache_line_and_round_trips_sparse_ranges() {
     );
     assert_eq!(big_rebased.inst(&big_cur), [250, big_end + 150]);
     assert_eq!(big_rebased.glyphs(&big_cur), 4321);
-    assert_eq!(big_rebased.capture_slot(), super::retained::keep::ACTIVE_CAPTURE_SLOT);
+    assert_eq!(big_rebased.capture_slot(), u8::MAX);
 
-    // 4. Retained capture hit rebasing leaves `pages`, `images`, and `glyphs` untouched.
-    let mut ret_extras = Vec::new();
-    let mut ret_rec = PaintRec::default();
-    ret_rec.store_ranges(
-        &mut ret_extras,
-        [[10, 14], [4, 6], [2, 3], [5, 7], [0, 0], [9, 11], [1, 2]],
-        0,
-        0,
-    );
-    ret_rec.rebase_retained_hit_ranges(&mut ret_extras, [10, 4, 2, 5, 0]);
-    assert_eq!(ret_rec.hits(&ret_extras), [0, 4]);
-    assert_eq!(ret_rec.wheel(&ret_extras), [0, 2]);
-    assert_eq!(ret_rec.overlay(&ret_extras), [0, 1]);
-    assert_eq!(ret_rec.help(&ret_extras), [0, 2]);
-    assert_eq!(ret_rec.pages(&ret_extras), [9, 11]);
-    assert_eq!(ret_rec.images(&ret_extras), [1, 2]);
 }
 
 #[test]
@@ -205,7 +189,6 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     for id in 0..16_000u64 {
         k.by_id.insert(NodeId(id), id as u32);
     }
-    k.retained.seed_peak_for_test(64, 16_000, 2, 500);
 
     let peak_bytes = k.retained_bytes();
     assert!(
@@ -229,12 +212,6 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     assert!(k.wheel.capacity() >= 500 && k.wheel.capacity() <= 750, "wheel twin shrank to 1.5x live (~750), got {}", k.wheel.capacity());
     assert!(k.by_id.capacity() <= 128, "cleared by_id map shrank, got {}", k.by_id.capacity());
 
-    let [slots_cap, hits_cap, wheel_cap, help_cap, ov_cap] = k.retained.twin_capacities();
-    assert!(slots_cap.0 <= 8 && slots_cap.1 <= 8, "retained slots twins shrank: {slots_cap:?}");
-    assert!(hits_cap.0 <= 750 && hits_cap.1 >= 500 && hits_cap.1 <= 750, "retained hits twins shrank to 1.5x live: {hits_cap:?}");
-    assert!(wheel_cap.0 <= 32 && wheel_cap.1 <= 32, "retained wheel twins shrank: {wheel_cap:?}");
-    assert!(help_cap.0 <= 32 && help_cap.1 <= 32, "retained help twins shrank: {help_cap:?}");
-    assert!(ov_cap.0 <= 32 && ov_cap.1 <= 32, "retained overlay twins shrank: {ov_cap:?}");
 
     let trimmed_bytes = k.retained_bytes();
     assert!(
@@ -267,7 +244,6 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     steady.prev_shift.reserve_exact(2_000);
     steady.instances.reserve_exact(2_000);
     steady.by_id.reserve(500);
-    steady.retained.seed_peak_for_test(4, 2_000, 2, 2_000);
 
     steady.rest(2_000, 2_000, (2_000, 2_000), 2_000, false);
     assert!(steady.recs.capacity() >= 2_000, "steady active trim keeps live recs warm");
@@ -275,8 +251,6 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     assert!(steady.rec_extras.capacity() >= 1_000 && steady.prev_rec_extras.capacity() >= 1_000);
     assert!(steady.shift.capacity() >= 2_000 && steady.prev_shift.capacity() >= 2_000);
     assert!(steady.instances.capacity() >= 2_000);
-    let [_, steady_hits, _, _, _] = steady.retained.twin_capacities();
-    assert!(steady_hits.0 >= 2_000 && steady_hits.1 >= 2_000, "steady retained hits stay warm: {steady_hits:?}");
 
     // (c) Idle `rest(true)` drops cleared twins down to tight <= 64 / 0 floors.
     steady.rest(2_000, 2_000, (2_000, 2_000), 2_000, true);
@@ -285,18 +259,12 @@ fn swap_twin_and_rest_shrink_both_twins_and_retained_keep_after_peak_spike() {
     assert!(steady.prev_shift.capacity() <= 64, "idle rest drops prev_shift to <= 64, got {}", steady.prev_shift.capacity());
     assert!(steady.instances.capacity() <= 64, "idle rest drops instances to <= 64, got {}", steady.instances.capacity());
     assert_eq!(steady.by_id.capacity(), 0, "idle rest drops by_id to 0");
-    let [idle_slots, idle_hits, idle_wheel, idle_help, idle_ov] = steady.retained.twin_capacities();
-    assert_eq!(idle_slots.1, 0);
-    assert_eq!(idle_hits.1, 0);
-    assert_eq!(idle_wheel.1, 0);
-    assert_eq!(idle_help.1, 0);
-    assert_eq!(idle_ov.1, 0);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_spike() {
-    use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
 
     struct SpikeState {
         count: usize,
@@ -304,9 +272,6 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
     }
 
     fn view(s: &SpikeState, _: &mut Cx<SpikeState>) -> El {
-        let spec = RetainedLayerSpec::new(RetainedLayerId(91)).with_scroll(
-            ScrollConfig::vertical(PopulatedRange::vertical(0.0, 4_000.0), 0.0),
-        );
         let mut list = col().key("list").w_full().gap(2.0);
         for i in 0..s.count {
             list = list.child(
@@ -323,8 +288,7 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
                 .key("scroller")
                 .size(240.0, 200.0)
                 .scroll(ScrollSpec { stick_bottom: false })
-                .child(list)
-                .retained_layer(spec),
+                .child(list),
         )
     }
 
@@ -378,8 +342,6 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
         "prev_rec_extras.capacity {} exceeded quantized headroom ({expected_extras_cap})",
         k.prev_rec_extras.capacity()
     );
-    let [_, ret_hits, _, _, _] = k.retained.twin_capacities();
-    assert!(ret_hits.0 <= expected_cap && ret_hits.1 <= expected_cap, "retained hits twins must shrink: {ret_hits:?}");
     assert!(k.retained_bytes() < peak_bytes / 4);
 
     // First post-trim paint frame reuses kept subtrees cleanly, matches forced-fresh bit-for-bit,
@@ -410,7 +372,6 @@ fn runtime_trim_unused_shrinks_paint_keep_twins_and_retained_slots_after_peak_sp
     // Idle `rest()` drops cleared previous-frame twins down to <= 64 / 0.
     rt.rest();
     assert!(rt.core().paint.keep.or_init().prev.capacity() <= 64);
-    assert_eq!(rt.core().paint.keep.or_init().retained.twin_capacities()[1].1, 0);
 }
 
 #[test]

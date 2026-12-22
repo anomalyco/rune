@@ -462,7 +462,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         shader: bool,
         mask: bool,
         motion_blur: bool,
-        retained: bool,
         mark: u32,
         passive_rev: Option<Rc<Cell<u64>>>,
     }
@@ -521,14 +520,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
                     .motion_blur(crate::MotionBlur::shutter(6.0, 0.0)),
             );
         }
-        if s.retained {
-            root = root.child(
-                el().key("ret")
-                    .size(40.0, 40.0)
-                    .fill(Color::WHITE)
-                    .retained_layer(crate::RetainedLayerSpec::new(crate::RetainedLayerId(1))),
-            );
-        }
         if let Some(rev) = &s.passive_rev {
             let rev_c = Rc::clone(rev);
             root = root.child(el().key("pas").size(40.0, 20.0).shape_with_rev(
@@ -558,7 +549,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         shader: false,
         mask: false,
         motion_blur: false,
-        retained: false,
         mark: 0,
         passive_rev: None,
     };
@@ -681,16 +671,6 @@ fn resting_app_runtime_eligible_fails_closed_for_native_effects_retained_capture
         make(
             St {
                 motion_blur: true,
-                ..base()
-            },
-            false
-        )
-        .core()
-    ));
-    assert!(!resting_app_runtime_eligible(
-        make(
-            St {
-                retained: true,
                 ..base()
             },
             false

@@ -617,7 +617,6 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                 let vp = [0.0, 0.0, self.viewport.0 * s, self.viewport.1 * s];
                 let clip_vp = intersect(clip, vp);
                 let after_instance = self.instances.len();
-                let retained_slot = self.paint.eligible_retained_capture_count();
                 let mut ordinal = 0u16;
                 let mut pushed = false;
                 let ca_seq = self.paint.next_ca_seq();
@@ -627,7 +626,7 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
                     if vis[2] <= vis[0] || vis[3] <= vis[1] { return; }
                     let radius = helpers::caret_radius_px(rect, tk, s, style);
                     cands.push(crate::runtime::paint::state::CaCaretCandidate {
-                        node: i, id: target.node, ca_seq, ordinal, after_instance, retained_slot,
+                        node: i, id: target.node, ca_seq, ordinal, after_instance,
                         rect, visible_edges: vis, clip, fade, color: c, opacity: o, radius,
                         srgb, mark: caret_mark, blink_alpha, started, on_secs, off_secs,
                         target, timing, loop_vis,
@@ -713,7 +712,6 @@ impl PaintContentTextFieldCoreExt for RuntimeCore {
         srgb: bool,
     ) {
         if self.paint.is_snapshot()
-            || self.paint.is_capturing_retained()
             || self.edit.text_drag.drop_caret().is_some()
             || self.paint.keep.or_init().cycles.open.is_some()
             || self.paint.keep.or_init().cycles.has_open_cycle()

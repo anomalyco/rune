@@ -44,16 +44,6 @@ pub mod present {
     pub use rune_host::present::*;
     #[allow(unused_imports)]
     use rune_el::present as scroll_chrome;
-    #[path = "blocker_regression_tests.rs"]
-    mod blocker_regression_tests;
-    #[path = "host_wiring_tests.rs"]
-    mod host_wiring_tests;
-    #[path = "idle_fast_paths_tests.rs"]
-    mod idle_fast_paths_tests;
-    #[path = "pose_gpu_tests.rs"]
-    mod pose_gpu_tests;
-    #[path = "stall_check_tests.rs"]
-    mod stall_check_tests;
 }
 
 #[doc(hidden)]

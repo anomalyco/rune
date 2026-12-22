@@ -95,7 +95,6 @@ impl RuntimeCore {
     #[inline(always)] #[doc(hidden)] pub fn has_active_retained_layers(&self) -> bool { super::has_active_retained_layers(&self.paint) }
     #[inline(always)] #[doc(hidden)] pub fn invalidate_pose_for_programmatic_scroll(&mut self) { super::invalidate_pose_for_programmatic_scroll(self) }
     #[inline(always)] #[doc(hidden)] pub fn present_pose_telemetry(&self) -> PoseTelemetry { super::present_pose_telemetry(self) }
-    #[inline(always)] #[doc(hidden)] pub fn sync_scroll_observers_before_build(&mut self, app: &mut dyn AppDriver, completions_queued: bool, observer_snaps: bool, sources: &mut u16, waits: &mut Option<f64>, animating: &mut bool) -> bool { super::sync_scroll_observers_before_build(self, app, completions_queued, observer_snaps, sources, waits, animating) }
     #[cfg(any(
         feature = "devtools",
         all(debug_assertions, feature = "json"),

@@ -65,12 +65,6 @@ fn place_inline_image(
         }
         paint.fast.or_insert().had_unkeepable_image = true;
     }
-    if paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
-        paint.note_unpainted_retained_capture_px(
-            [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
-            clip,
-        );
-    }
 }
 
 #[doc(hidden)] pub fn instance(leaf: &TextLeaf, d: &PaintedDeco, rect: [f32; 4], alpha: f32) -> Instance {

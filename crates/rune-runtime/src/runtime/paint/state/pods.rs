@@ -95,9 +95,6 @@ pub struct CaDotCandidate {
     /// at `>= after_instance`.
     #[doc(hidden)]
     pub after_instance: usize,
-    /// Eligible retained layers already captured before this candidate during `build()`.
-    #[doc(hidden)]
-    pub retained_slot: usize,
     #[doc(hidden)]
     pub rect: [f32; 4],
     #[doc(hidden)]
@@ -204,7 +201,6 @@ pub struct CaCaretCandidate {
     #[doc(hidden)] pub ca_seq: u32,
     #[doc(hidden)] pub ordinal: u16,
     #[doc(hidden)] pub after_instance: usize,
-    #[doc(hidden)] pub retained_slot: usize,
     #[doc(hidden)] pub rect: [f32; 4],
     #[doc(hidden)] pub visible_edges: [f32; 4],
     #[doc(hidden)] pub clip: [f32; 4],

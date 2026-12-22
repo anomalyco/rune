@@ -14,7 +14,7 @@ use crate::runtime::types::Node;
 use crate::window::Presented;
 use crate::{
     Color, Cx, El, Env, GrowthSpec, Ime, Key, KeyEvent, Live, LiveRev, LiveShape, LiveText, Mods,
-    Pixels, RetainedLayerId, RetainedLayerSpec, Runtime, ScrollSpec, Shape, TextEdit, TextStyle,
+    Pixels, Runtime, ScrollSpec, Shape, TextEdit, TextStyle,
     Tx, canvas_live, canvas_with_live, col, el, row, text, text_input,
 };
 
@@ -563,15 +563,13 @@ fn guard2_reorder_clipped_raised_retained_cached_transformed_scroll_and_flight()
     // B. Raised, retained, cached, rotated, opacity-isolated, blurred, and element-shader scenes
     //    must ALL fail closed to full build() and match fresh bit-for-bit.
     #[derive(Clone, Copy)]
-    enum Hazard { Raised, Retained, Cached, Rotated, Opacity, Blurred }
-    for hazard in [Hazard::Raised, Hazard::Retained, Hazard::Cached, Hazard::Rotated, Hazard::Opacity, Hazard::Blurred] {
+    enum Hazard { Raised, Cached, Rotated, Opacity, Blurred }
+    for hazard in [Hazard::Raised, Hazard::Cached, Hazard::Rotated, Hazard::Opacity, Hazard::Blurred] {
         struct HzSt { ls: LiveShape, hazard: Hazard }
         fn hz_view(st: &HzSt, _: &mut Cx<HzSt>) -> El {
             let leaf = canvas_live(&st.ls).key("hz").size(120.0, 24.0);
             let wrapped = match st.hazard {
                 Hazard::Raised => leaf.raise(),
-                Hazard::Retained => col().key("ret").size(120.0, 24.0).child(leaf)
-                    .retained_layer(RetainedLayerSpec::new(RetainedLayerId(901))),
                 Hazard::Cached => col().key("cache").cache().size(120.0, 24.0).child(leaf),
                 Hazard::Rotated => leaf.rotate(0.25),
                 Hazard::Opacity => leaf.opacity(0.6),

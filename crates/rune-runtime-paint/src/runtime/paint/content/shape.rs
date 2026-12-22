@@ -54,32 +54,6 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         })
     }
 
-    /// Whether any mounted active live shape (`El::live_shape` / `El::shape_with_live`), or any
-    /// passive `El::shape_with_rev` inside `retained_range`, has a revision newer than this
-    /// window's last painted pass. Stationary passive HUD shapes outside `retained_range` remain
-    /// exempt during `PoseOnly` retained scrolling and flush on settle or the next full commit.
-    #[inline]
-    fn has_dirty_active_or_retained_shape(
-        &self,
-        retained_range: Option<std::ops::Range<usize>>,
-    ) -> bool {
-        self.tree.versioned_shape_nodes.iter().any(|&i| {
-            self.tree.get_node(i).is_some_and(|n| {
-                n.vis
-                    .cold
-                    .get()
-                    .and_then(|vc| vc.shape_builder.as_ref())
-                    .is_some_and(|sb| {
-                        let blocks_pose = sb.is_active()
-                            || (sb.is_versioned()
-                                && retained_range.as_ref().is_some_and(|r| r.contains(&i)));
-                        blocks_pose
-                            && self.shape_painted_rev(n.id, n.epoch) != Some(sb.current_rev())
-                    })
-            })
-        })
-    }
-
     /// Whether any mounted passive versioned shape (`El::shape_with_rev`) has a revision newer
     /// than this window's last painted pass. O(1) when absent.
     #[inline]
@@ -317,7 +291,6 @@ impl PaintContentShapeCoreExt for RuntimeCore {
         if !self.tree.has_versioned_shapes()
             || !matches!(mode, crate::el::PassiveShapeMode::Live | crate::el::PassiveShapeMode::Hold)
             || !self.splice_frame_preconditions()
-            || self.paint.has_active_retained_layers()
             || !self.images.all_shown_current()
         {
             return false;
@@ -577,8 +550,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 .is_some_and(|sb| sb.is_versioned());
         let resolved = n.vis.resolve_shape(shape_size, s, self.paint.passive_shape_mode);
         if resolved.is_some() || is_versioned {
-            let cull_clip = if self.paint.has_open_retained_capture()
-                || self.paint.keep.or_init().cycles.open.is_some()
+            let cull_clip = if self.paint.keep.or_init().cycles.open.is_some()
                 || (self.paint.spatial.cur_sid() != 0 && self.paint.spatial.active_cull_local_rect().is_none())
             { clip } else { [b.shown_x[0], b.shown[0], b.shown_x[1], b.shown[1]] };
             let emit = shape_patch::ShapeEmitArgs {
@@ -593,15 +565,9 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 let flags = crate::runtime::paint::hooks::emit_shape_instances(&mut self.instances, shape, &emit, s, srgb, Some(&mut self.text.atlas.outlines));
                 if flags.unquantized_tri {
                     self.paint.keep.or_insert().node_unquantized_tri = true;
-                    if self.paint.has_open_retained_capture() {
-                        self.paint.fast.or_insert().retained_unquantized_tri = true;
-                    }
                 }
                 if flags.unshiftable {
                     self.paint.fast.or_insert().node_unshiftable_shape = true;
-                    if self.paint.has_open_retained_capture() {
-                        self.paint.fast.or_insert().retained_unshiftable_shape = true;
-                    }
                 }
                 if flags.clip_culled { self.paint.fast.or_insert().node_clip_culled_shape = true; }
             }
@@ -730,12 +696,6 @@ impl PaintContentShapeCoreExt for RuntimeCore {
                 });
             } else {
                 self.paint.node_image = paint_keep::NodeImage::Unkeepable;
-                if self.paint.is_capturing_retained() && rect[2] > 0.0 && rect[3] > 0.0 {
-                    self.paint.note_unpainted_retained_capture_px(
-                        [rect[0], rect[1], rect[0] + rect[2], rect[1] + rect[3]],
-                        clip,
-                    );
-                }
             }
         }
     }
@@ -746,7 +706,6 @@ impl PaintContentShapeCoreExt for RuntimeCore {
     fn shape_painted_rev(&self, node_id: NodeId, node_epoch: u32) -> Option<u64>;
     fn has_dirty_versioned_shape(&self) -> bool;
     fn has_dirty_active_shape(&self) -> bool;
-    fn has_dirty_active_or_retained_shape(&self, retained_range: Option<std::ops::Range<usize>>) -> bool;
     fn has_dirty_passive_shape(&self) -> bool;
     fn has_dirty_shape_for_mode(&self) -> bool;
     fn begin_versioned_shape_frame(&self);

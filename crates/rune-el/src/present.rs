@@ -18,12 +18,8 @@ impl crate::El {
     /// Subtrees with unsupported Phase 1 features (backdrop blur, active IME composition, external
     /// surfaces, turned/projective transforms, sticky/raised overlap, or non-rectangular clips)
     /// fall back automatically to the standard paint path without double-drawing.
-    pub fn retained_layer(mut self, spec: RetainedLayerSpec) -> Self {
-        if !rune_present::bridge::PresentBridge::ENABLED {
-            return self;
-        }
-        rune_core::render_used::mark_retained_layer();
-        self.cold_mut().retained_layer = Some(Box::new(spec));
+    pub fn retained_layer(self, spec: RetainedLayerSpec) -> Self {
+        let _ = spec;
         self
     }
 }

@@ -26,7 +26,6 @@ struct PreparedSplice {
     in_layer: bool,
     new_overlaps: bool,
     shape_flags: crate::runtime::paint::shape::ShapeEmitFlags,
-    base_start: usize,
     base_end: usize,
     abs_start: usize,
     abs_end: usize,
@@ -54,7 +53,6 @@ impl PreparedSplice {
             in_layer: false,
             new_overlaps: false,
             shape_flags: Default::default(),
-            base_start: 0,
             base_end: 0,
             abs_start: 0,
             abs_end: 0,
@@ -114,27 +112,11 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
     }
 
     fn splice_versioned_leaves(&mut self, pass: SplicePass) -> bool {
-        let retained_active = self.paint.has_active_retained_layers();
         let has_loops = self.paint.fast.get().is_some_and(|fast| fast.had_painted_loop) || self.paint.animated_icons_shown();
         if !self.quiet_splice_frame_preconditions() {
             return false;
         }
-        let base_len = if retained_active {
-            let Some(bridge) = self.paint.present.as_deref() else {
-                return false;
-            };
-            if self.track_marks
-                && bridge
-                    .base_marks
-                    .as_ref()
-                    .is_none_or(|m| m.len() != bridge.base_instances.len())
-            {
-                return false;
-            }
-            bridge.base_instances.len()
-        } else {
-            self.instances.len()
-        };
+        let base_len = self.instances.len();
         let (_paint_time, _blend) = (
             crate::runtime::host_hooks::frame_profile_scope(crate::frame::profile::Phase::Paint),
             crate::theme::scope(self.paint.srgb_blend),
@@ -142,7 +124,6 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
         let s = self.env.scale;
         let scale_bits = s.to_bits();
         let srgb = self.paint.srgb_blend;
-        let inst_len = self.instances.len();
         let mut scratch = self.paint.fast.get_mut().map_or_else(Vec::new, |fast| std::mem::take(&mut fast.splice_scratch));
         scratch.clear();
         let mut patches: Vec<PreparedSplice> =
@@ -224,29 +205,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 break;
             }
             let old_len = base_end - base_start;
-            let (abs_start, abs_end) = if retained_active {
-                let Some(bridge) = self.paint.present.as_deref() else {
-                    ok = false;
-                    break;
-                };
-                if old_len == 0 {
-                    (0, 0)
-                } else {
-                    if !bridge.shifts.range_is_contiguous(base_start, base_end) {
-                        ok = false;
-                        break;
-                    }
-                    let cs = bridge.shifts.offset_for(base_start as u32) as usize;
-                    let ce = cs.saturating_add(old_len);
-                    if ce > inst_len {
-                        ok = false;
-                        break;
-                    }
-                    (cs, ce)
-                }
-            } else {
-                (base_start, base_end)
-            };
+            let (abs_start, abs_end) = (base_start, base_end);
             // Freshly emitted scratch instances are untagged; fall back when inside a spatial scope.
             if self.paint.spatial.cur_sid_of(i) != 0
                 || (has_loops
@@ -285,14 +244,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 break;
             }
             let new_len = scratch_end - scratch_start;
-            let base_insts = if retained_active {
-                self.paint
-                    .present
-                    .as_deref()
-                    .map_or(self.instances.as_slice(), |b| b.base_instances.as_slice())
-            } else {
-                self.instances.as_slice()
-            };
+            let base_insts = self.instances.as_slice();
             let wrapped_in_layer = base_start > 0
                 && base_insts
                     .get(base_start - 1)
@@ -355,8 +307,7 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     break;
                 }
                 if old_len == 0
-                    && (retained_active
-                        || !self.surfaces.is_empty()
+                    && (!self.surfaces.is_empty()
                         || !self.paint.element_shaders.is_empty()
                         || !self.paint.layer_masks.is_empty()
                         || !self.paint.layer_motion_blurs.is_empty()
@@ -393,7 +344,6 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                 in_layer: slot.in_open_layer || wrapped_in_layer,
                 new_overlaps,
                 shape_flags,
-                base_start,
                 base_end,
                 abs_start,
                 abs_end,
@@ -543,14 +493,6 @@ impl PaintContentShapePatchSpliceCoreExt for RuntimeCore {
                     } else {
                         any_neg_delta = true;
                     }
-                }
-                if retained_active && let Some(bridge) = self.paint.present.as_deref_mut() {
-                    bridge.splice_base_instances(
-                        p.base_start,
-                        p.base_end,
-                        new_slice,
-                        self.track_marks.then_some(p.mark),
-                    );
                 }
                 if let Some(slot) = self.paint.fast.get_mut().and_then(|fast| fast.shape_slots.get_mut(&p.node_id)) {
                     slot.had_overlaps = p.new_overlaps;

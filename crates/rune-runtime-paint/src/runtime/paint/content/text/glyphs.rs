@@ -26,7 +26,7 @@ impl PaintContentTextGlyphsCoreExt for RuntimeCore {
         let spatial_open = self.paint.spatial.has_open();
         let cycles_open = self.paint.keep.or_init().cycles.open.is_some();
         let can_pretag = cur_sid != 0 && !cycles_open && !self.paint.spatial.needs_retry
-            && !self.paint.is_capturing_retained() && opening.is_none();
+            && opening.is_none();
         let base_cull = glyph_cull_clip(clip, shown, shown_x, spatial_open, cycles_open);
         let base_cull_empty = spatial_open && !cycles_open && (base_cull[2] <= base_cull[0] || base_cull[3] <= base_cull[1]);
         if base_cull_empty && opening.is_none() { return; }

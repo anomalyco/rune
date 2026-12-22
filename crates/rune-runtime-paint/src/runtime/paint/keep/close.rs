@@ -64,7 +64,6 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         // Only non-clip unpainted omissions (waiting lazy paragraphs, landing text flights, omitted
         // inline images) clear `keep`; clipped text lines outside `cull_rect_px` are tracked in
         // `RetainedKeepState` without poisoning ancestor row/stack chains.
-        if k.retained.take_node_unpainted() { ok = false; }
         let keep_ok = k.recs[i].keep() && ok;
         k.recs[i].set_keep(keep_ok);
         k.recs[i].set_layout_vis(noted.layout_vis);
@@ -94,19 +93,17 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
                     self.paint.close_cached_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, self.track_marks, &mut self.text, self.commit.commit_gen(), ac, start, surface_start, glyph_count);
                     self.instances.len() < before
                 } else {
-                    !self.close_retained_ancestor_layer(start) && self.paint.end_paint_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
+                    self.paint.end_paint_layer(&self.tree.nodes, &mut self.instances, &mut self.surfaces, &mut self.marks, start, surface_start)
                 };
                 // A scope folded into its one primitive took its marker out: what its subtree
                 // recorded after the marker moved down one.
                 if folded {
-                    self.paint.invalidate_retained_stationary_after(start);
-                    let owner_slot = self.retained_unmark_owner_slot(owner);
                     let k = self.paint.keep.or_insert();
+                    let owner_slot = k.recs[owner].capture_slot();
                     k.invalidate_clean_inst_spans_from(start);
                     scan::unmark_after(k, owner, start, owner_slot, layer_opacity);
                 } else if self.instances.len() != before + 1 {
                     // A cached scope elided or replaced what it drew.
-                    self.paint.invalidate_retained_stationary_after(start);
                     let k = self.paint.keep.or_insert();
                     k.invalidate_clean_inst_spans_from(start);
                     k.recs[owner].set_keep(false);
@@ -142,8 +139,6 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
             next_r = k.open.last().copied();
             #[cfg(debug_assertions)]
             let should_verify = k.verify.get(r).is_some_and(|&o| o != NONE);
-            if self.retained_stationary_span_active() { self.close_retained_stationary_span_if_node(r); }
-            if self.retained_capture_is_node(r) { self.close_open_retained_capture(); }
             #[cfg(debug_assertions)]
             if should_verify { self.keep_check(r); }
         }
@@ -178,7 +173,6 @@ impl PaintKeepCloseCoreExt for RuntimeCore {
         if super::bank::ENABLED
             && n >= super::bank::MIN_BANK_NODES
             && !k.has_lifted
-            && !k.retained.has_cur()
             && !self.paint.spatial.is_active_entries()
             && !self.paint.spatial.frame_enabled
             && !self.paint.spatial.prev_had_spatial

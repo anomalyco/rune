@@ -783,4 +783,10 @@ impl RuntimeCore {
         }
         active
     }
+
+    /// Whether an active touch-scroll fling is currently coasting and animating.
+    #[inline]
+    #[doc(hidden)] pub fn touch_coast_animating(&self) -> bool {
+        matches!(self.pointer.touch_scroll(), Some(TouchScroll::Coasting { .. })) && self.animating
+    }
 }

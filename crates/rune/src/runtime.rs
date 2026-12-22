@@ -3,7 +3,6 @@
 
 #[allow(unused_imports, ambiguous_glob_reexports)]
 pub use rune_runtime::runtime::*;
-#[cfg(not(all(test, target_arch = "wasm32")))]
 #[allow(unused_imports)]
 #[doc(hidden)]
 pub use rune_runtime_paint::runtime::paint;
@@ -282,56 +281,6 @@ pub mod input {
         pub use rune_runtime::runtime::input::touch::*;
         #[path = "input/touch_tests.rs"]
         mod tests;
-    }
-}
-#[cfg(all(test, target_arch = "wasm32"))]
-#[doc(hidden)]
-#[path = "runtime"]
-pub mod paint {
-    #[allow(unused_imports)]
-    pub use rune_runtime_paint::runtime::paint::*;
-    #[doc(hidden)]
-    #[path = "."]
-    pub mod retained {
-        #[allow(unused_imports)]
-        use super::content::clip::trim_round_mask;
-        #[allow(unused_imports)]
-        use crate::present::{
-            CapturedLayer, LayerTraits, OpenRetainedCapture, PresentBridge, PresentRect,
-            RetainedLayerContent, RetainedTargetBinding, TargetId, instances_bytes_eq,
-        };
-        #[allow(unused_imports)]
-        use crate::runtime::RuntimeCore;
-        #[allow(unused_imports)]
-        use crate::runtime::rect::intersect;
-        #[allow(unused_imports)]
-        use rune_paint::{Kind, NO_CLIP};
-        #[allow(unused_imports)]
-        pub use rune_runtime_paint::runtime::paint::retained::*;
-        #[allow(unused_imports)]
-        use std::sync::Arc;
-        #[doc(hidden)]
-        #[path = "."]
-        pub mod wheel_pose {
-            #[allow(unused_imports)]
-            use crate::present::{
-                ArmedPoseLayer, PoseRejectReason, PresentBridge, PropertyUpdate, RetainedLayerId,
-            };
-            #[allow(unused_imports)]
-            use crate::runtime::scroll_mode::ScrollMode;
-            #[allow(unused_imports)]
-            use crate::runtime::scroll_nudge::Nudge;
-            #[allow(unused_imports)]
-            use crate::runtime::scroll_touch::TouchScroll;
-            #[allow(unused_imports)]
-            use crate::runtime::{AnimSource, RuntimeCore, XMotion, scroll_wheel};
-            #[allow(unused_imports)]
-            use rune_motion::{NodeId, Vec2};
-            #[allow(unused_imports)]
-            pub use rune_runtime_paint::runtime::paint::retained::wheel_pose::*;
-            #[path = "paint/retained/wheel_pose/tests.rs"]
-            mod tests;
-        }
     }
 }
 #[cfg(test)]

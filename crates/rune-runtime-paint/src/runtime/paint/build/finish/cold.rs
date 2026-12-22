@@ -356,18 +356,6 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     ) -> [f32; 4] {
         let mut own_child_fade = [0.0f32; 4];
         let n = self.tree.node(i);
-        let skip_retained_root_scroll_fade = self.should_skip_retained_root_scroll_fade(i);
-        let skip_retained_root_scroll_clip = skip_retained_root_scroll_fade
-            || (self.retained_capture_is_node(i)
-                && n.scroll.is_some()
-                && n.vis.clip.is_none()
-                && n.scroll_edges.fade == 0.0
-                && self
-                    .paint
-                    .present
-                    .as_deref()
-                    .and_then(|p| p.open_capture.as_ref())
-                    .is_some_and(|c| c.early_fallback.is_none() && c.spec.scroll.is_some()));
         if let Some(f) = n.vis.clip.or(n.scroll.map(|_| [0.0; 4])) {
             let (axes, fade_axes) = (n.child_clip_axes(), n.clip_axes().unwrap_or(crate::el::ClipAxes::Both));
             let outer = [*clip, *fade, *fade_origin];
@@ -388,24 +376,22 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
             let allow_layer = !skip_paint && effective_opacity > 0.001 && o > 0.001;
             let allow_sfb = allow_layer && !in_cache && !self.paint.is_snapshot();
             let bounds = [r[0], r[1], (r[2] - r[0]).max(0.0), (r[3] - r[1]).max(0.0)];
-            if !skip_retained_root_scroll_fade {
-                let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
-                own_child_fade = self.apply_child_clip_fade(
-                    i,
-                    bounds,
-                    axes,
-                    fade_axes.mask_fade(f),
-                    rs,
-                    sc * s,
-                    vp_bot,
-                    skip_retained_root_scroll_clip,
-                    allow_layer,
-                    allow_sfb,
-                    *rounded,
-                    (clip, fade, fade_origin),
-                    layers,
-                );
-            }
+            let vp_bot = if self.paint.spatial.active_rigid_sid().is_some() { self.scene.presented(n.id).map_or_else(|| p.rect.edges()[3], |pr| pr.rect.edges()[3]) } else { p.rect.edges()[3] };
+            own_child_fade = self.apply_child_clip_fade(
+                i,
+                bounds,
+                axes,
+                fade_axes.mask_fade(f),
+                rs,
+                sc * s,
+                vp_bot,
+                false,
+                allow_layer,
+                allow_sfb,
+                *rounded,
+                (clip, fade, fade_origin),
+                layers,
+            );
             if loop_drawn {
                 let root_inh = self.root_inh();
                 self.paint.note_slide(
@@ -551,11 +537,7 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
                 next_rigid[0] -= st.drawn_x;
             }
         }
-        let baked_scroll = self.tree.has_retained_layer
-            && self.apply_baked_retained_fallback_scroll(i, s, dx, dy, next_rigid, &mut next_cold);
-        if !baked_scroll {
-            self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
-        }
+        self.step_node_rigid_glide(i, &pc_orig, &mut next_cold, *next_rigid, scroll_y, s);
         if open_cache && sc > 1e-4 {
             *dx += (r_exact[0] / s - rect_pt[0]) / sc;
             let off_y = (r_exact[1] / s - rect_pt[1]) / sc;
@@ -676,42 +658,20 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     #[cold]
     #[inline(never)]
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>) {
-        if !self.should_skip_retained_root_scroll_fade(i) {
-            let n = self.tree.node(i);
-            if n.scroll.is_some()
-                && n.scroll_edges.fade_style.below_sticky
-                && n.scroll_edges.fade > 0.0
-            {
-                if n.scroll_axes.x() {
-                    self.scroll.sticky_frame.mark_below_sticky_x();
-                }
-                if n.scroll_axes.y() {
-                    self.scroll.sticky_frame.mark_below_sticky_y();
-                }
-            }
-            self.fade_below_header(i, s);
-        }
-        self.fade_beside_sticky_with_own(i, s, first_instance, faded_slot);
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn record_retained_chrome_span_cold(
-        &mut self,
-        i: usize,
-        first_instance: usize,
-        layers: &[(usize, usize, usize)],
-    ) {
-        if let Some(bridge) = self.paint.present.as_deref_mut()
-            && !bridge.frame_captures.is_empty()
+        let n = self.tree.node(i);
+        if n.scroll.is_some()
+            && n.scroll_edges.fade_style.below_sticky
+            && n.scroll_edges.fade > 0.0
         {
-            let opened_layer = layers.last().is_some_and(|&(owner, _, _)| owner == i);
-            let start = first_instance.min(self.instances.len()) as u32;
-            let end = self.instances.len() as u32;
-            if start < end || opened_layer {
-                bridge.chrome_paint_spans.push((self.tree.node(i).id, start, end, opened_layer));
+            if n.scroll_axes.x() {
+                self.scroll.sticky_frame.mark_below_sticky_x();
+            }
+            if n.scroll_axes.y() {
+                self.scroll.sticky_frame.mark_below_sticky_y();
             }
         }
+        self.fade_below_header(i, s);
+        self.fade_beside_sticky_with_own(i, s, first_instance, faded_slot);
     }
 }
 
@@ -731,5 +691,4 @@ impl PaintBuildFinishColdCoreExt for RuntimeCore {
     fn store_unturned_drawn_cold(&mut self, i: usize, n_nodes: usize, r: [f32; 4], s: f32, direct_shape_turn: bool, full_clip: [f32; 4]);
     fn store_slow_inh_cold(&mut self, a: SlowInhColdArgs<'_>) -> (u16, u32);
     fn finish_sticky_fade_cold(&mut self, i: usize, s: f32, first_instance: usize, faded_slot: Option<usize>);
-    fn record_retained_chrome_span_cold(&mut self, i: usize, first_instance: usize, layers: &[(usize, usize, usize)]);
 }

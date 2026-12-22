@@ -423,7 +423,7 @@ fn trackpad_fling_60hz_120hz_and_lpm_has_zero_duplicate_presents_and_zero_tick_d
     assert!(legacy_stale_total > 0, "legacy baseline must reproduce stale tick_is_fresh drops");
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn pose_only_retained_scroll_skips_quiet_tick_and_invalidates_presented_digest() {
     use crate::present::{
         PopulatedRange, PoseFastPathEffect, RetainedLayerId, RetainedLayerSpec, ScrollConfig,

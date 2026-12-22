@@ -302,14 +302,8 @@ impl PaintBuildPrimitivesColdCoreExt for RuntimeCore {
             fade,
         );
         if self.instances.len() > before {
-            let retained = self.paint.has_open_retained_capture();
             self.paint.keep.or_insert().node_unquantized_tri = true;
-            let fast = self.paint.fast.or_insert();
-            fast.node_unshiftable_shape = true;
-            if retained {
-                fast.retained_unquantized_tri = true;
-                fast.retained_unshiftable_shape = true;
-            }
+            self.paint.fast.or_insert().node_unshiftable_shape = true;
         }
     }
 

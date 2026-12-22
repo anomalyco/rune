@@ -1,16 +1,13 @@
 #[allow(unused_imports)]
 use rune_runtime_paint::paint_ext::*;
-use crate::present::{
-    PopulatedRange, PoseRejectReason, RetainedLayerId, RetainedLayerSpec, ScrollConfig,
-};
 use crate::runtime::input::touch_machine::TOUCH_MIN_FLING_VEL;
 use crate::runtime::scroll::snap::{fling_distance, fling_distance_to};
 use crate::runtime::scroll::touch::{
-    DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TOUCH_REBOUND_OMEGA, TouchScroll, rebound,
+    DEFAULT_END_COAST_VEL, TOUCH_END_COAST_VEL, TOUCH_REBOUND_OMEGA, rebound,
 };
 use crate::runtime::{SCROLL_DECAY, TouchPhase};
 use crate::{
-    Color, Cx, Direction, El, Env, GesturePhase, Runtime, ScrollSnapAlign, ScrollSnapType,
+    Cx, Direction, El, Env, GesturePhase, Runtime, ScrollSnapAlign, ScrollSnapType,
     ScrollSpec, WheelEvent, col, el, row,
 };
 
@@ -424,117 +421,6 @@ fn programmatic_fling_and_touch_fling_use_distinct_snap_projections() {
         "trackpad 605 pt/s release must keep 1.0 pt/s projection and land on page 2 (400.0), got {}",
         rt_tp.scroll.scrolls[&pager_tp].offset
     );
-}
-
-#[test]
-fn pose_only_touch_coast_hands_back_and_stops_on_exact_10_pt_per_sec_crossing() {
-    fn retained_view(_: &(), _: &mut Cx<()>) -> El {
-        let rows = (0..40usize).map(|i| {
-            el().key(format!("p-{i}")).size(180.0, 30.0).fill(Color {
-                r: 0.2,
-                g: 0.25,
-                b: 0.35,
-                a: 1.0,
-            })
-        });
-        let spec = RetainedLayerSpec::new(RetainedLayerId(41)).with_scroll(ScrollConfig::vertical(
-            PopulatedRange::vertical(0.0, 1200.0),
-            0.0,
-        ));
-        el().w_full().h_full().child(
-            col()
-                .key("vp")
-                .absolute(10.0, 10.0)
-                .size(200.0, 150.0)
-                .scroll(ScrollSpec { stick_bottom: false })
-                .children(rows)
-                .retained_layer(spec),
-        )
-    }
-
-    let mut rt = Runtime::new((), retained_view, (240.0, 190.0), Env::new(true, 1.0));
-    let _ = rt.frame(0.0);
-    let vp = node_id(&rt, "vp");
-
-    // Start a deliberate vertical touch fling and run one Full frame so the retained layer is painted.
-    swipe_y_at_vel(&mut rt, 1, 100.0, 130.0, -2000.0, 0.04, 0.0);
-    assert!(rt.frame(FRAME), "post-lift frame must be coasting");
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("retained touch-coast viewport must arm GPU pose");
-
-    // Set coast velocity to 10.5 pt/s:
-    // - Frame 1: next_v = 10.5 * exp(-2.002 / 60) ~= 10.16 >= 10.0 -> steps PoseOnly.
-    // - Frame 2: next_v = 10.16 * exp(-2.002 / 60) ~= 9.82 < 10.0 -> rejects PoseOnly untouched,
-    //   then same-frame Full fallback settles coast to 0.0 on that exact frame.
-    {
-        let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
-        st.mode = st.mode.to_momentum(10.5);
-    }
-    assert_eq!(rt.core().can_pose_only_frame_with_touch_coast(), Ok(()));
-    let plan = rt
-        .core_mut()
-        .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1)
-        .expect("next_v >= TOUCH_END_COAST_VEL must step PoseOnly");
-    if let Some(bridge) = rt.core_mut().paint.present.as_deref_mut() {
-        bridge.note_pose_submit_succeeded(plan.encoded_frame_id);
-    }
-    let mid_v = rt.scroll.scrolls[&vp].coast();
-    let mid_offset = rt.scroll.scrolls[&vp].offset;
-    assert!(
-        mid_v >= TOUCH_END_COAST_VEL && mid_v < 10.3,
-        "after 1 PoseOnly frame expected velocity in [10.0, 10.3), got {mid_v}"
-    );
-
-    assert_eq!(
-        rt.core_mut()
-            .step_retained_pose_only_with_coast(FRAME, [240, 190], 1, 1),
-        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
-        "frame crossing below TOUCH_END_COAST_VEL must reject PoseOnly and hand back to Full"
-    );
-    assert_eq!(
-        rt.scroll.scrolls[&vp].offset, mid_offset,
-        "rejected PoseOnly step must leave ScrollState offset untouched for Full fallback"
-    );
-    assert_eq!(rt.scroll.scrolls[&vp].coast(), mid_v);
-
-    // Same-frame Full fallback finishes that final step and stops coasting immediately.
-    assert!(
-        !rt.frame(FRAME),
-        "Full fallback on the < 10 pt/s crossing frame must settle coasting"
-    );
-    assert_eq!(rt.scroll.scrolls[&vp].coast(), 0.0);
-    assert!(rt.pointer.touch_scroll().is_none());
-
-    // Pre-step gate also rejects any velocity already below TOUCH_END_COAST_VEL.
-    swipe_y_at_vel(&mut rt, 2, 100.0, 130.0, -2000.0, 0.04, 1.0);
-    assert!(rt.frame(FRAME));
-    let _ = rt
-        .present_arm_pose_headless([240, 190])
-        .expect("re-arm GPU pose");
-    {
-        let st = rt.scroll.scrolls.get_mut(&vp).unwrap();
-        st.mode = st.mode.to_momentum(9.5);
-    }
-    assert_eq!(
-        rt.core().can_pose_only_frame_with_touch_coast(),
-        Err(PoseRejectReason::UnrelatedDirtyOrCommit),
-        "touchscreen velocity below TOUCH_END_COAST_VEL must fail closed in can_pose_only_touch_coast"
-    );
-
-    // Phased trackpad coast (touch_origin: false) at 9.5 pt/s stays above 1.0 pt/s and remains PoseOnly-eligible.
-    *rt.pointer.touch_scroll_mut() = Some(TouchScroll::Coasting {
-        id: vp,
-        horizontal: false,
-        touch_origin: false,
-        curve: crate::runtime::scroll::touch::StretchCurve::Touch,
-    });
-    assert_eq!(
-        rt.core().can_pose_only_frame_with_touch_coast(),
-        Ok(()),
-        "trackpad coast at 9.5 pt/s (> 1.0 pt/s) must remain PoseOnly-eligible"
-    );
-    rt.present_shutdown();
 }
 
 #[test]

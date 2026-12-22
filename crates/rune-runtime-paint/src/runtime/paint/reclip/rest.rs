@@ -222,7 +222,6 @@ impl PaintKeep {
         }
         self.by_id.clear();
         shrink_tight_map(&mut self.by_id, if idle_rest { 0 } else { 64 });
-        self.retained.rest(idle_rest);
         #[cfg(debug_assertions)]
         {
             shrink_twin_clear(&mut self.verify, live_nodes, 64, idle_rest);
@@ -271,7 +270,6 @@ impl PaintKeep {
                 )>() + 1,
             )
             + self.by_id.capacity().saturating_mul(std::mem::size_of::<(rune_motion::NodeId, u32)>() + 1)
-            + self.retained.retained_bytes()
             + self.cycles.retained_bytes()
             + self.bank.retained_bytes()
             + vb(&self.cur_bank_stamps) + vb(&self.prev_bank_stamps)

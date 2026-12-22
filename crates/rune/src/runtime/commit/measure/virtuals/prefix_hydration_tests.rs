@@ -382,60 +382,6 @@ fn incremental_scroll_mid_jump_bottom_jump_and_pose_cert() {
     assert!(!v_bot.has_unhydrated_prefix());
     assert_eq!(v_bot.keys.len(), COUNT);
     assert!(v_bot.range.contains(&(COUNT - 1)));
-
-    // Retained PoseOnly VirtualWindowCertificate certifies an unhydrated settled prefix with the
-    // full logical row count.
-    #[cfg(feature = "retained-paint")]
-    {
-        use crate::present::{PopulatedRange, RetainedLayerId, RetainedLayerSpec, ScrollConfig};
-        const POSE_COUNT: usize = 5_000;
-        fn pose_view(_: &(), _: &mut Cx<()>) -> El {
-            let spec = RetainedLayerSpec::new(RetainedLayerId(1))
-                .with_scroll(ScrollConfig::vertical(PopulatedRange::default(), 0.0));
-            el().key("root").w_full().h_full().fill(Color::BLACK).child(
-                col()
-                    .key("vp")
-                    .absolute(10.0, 10.0)
-                    .size(200.0, 160.0)
-                    .fill(Color::BLACK)
-                    .scroll(ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .child(
-                        col()
-                            .key("rows")
-                            .w_full()
-                            .growth(GrowthSpec::default())
-                            .virtual_overscan(2.0, 1.5)
-                            .virtual_rows(
-                                POSE_COUNT,
-                                32.0,
-                                |_: &(), i| Cow::Owned(format!("p-{i}")),
-                                |_: &(), _| el().size(200.0, 32.0).fill(Color::WHITE),
-                            ),
-                    )
-                    .retained_layer(spec),
-            )
-        }
-        let mut rt_pose = Runtime::new((), pose_view, (240.0, 200.0), Env::new(true, 1.0));
-        rt_pose.set_paint_keep_strict(true);
-        let _ = rt_pose.frame(0.0);
-        for _ in 0..32 {
-            if !rt_pose.frame(1.0 / 120.0) && rt_pose.wake_deadline().is_none() {
-                break;
-            }
-        }
-        assert!(rt_pose.core().commit.virtuals["root/vp/rows"].has_unhydrated_prefix());
-        let cert = rt_pose
-            .present_layer_content(RetainedLayerId(1))
-            .expect("captured retained layer")
-            .virtual_window
-            .clone()
-            .expect("virtual window certificate on unhydrated prefix");
-        assert_eq!(cert.total_rows, POSE_COUNT);
-        assert!(cert.mounted_end < 64);
-        assert!(cert.admits_scroll_offset(0.0, 12.0, rune_motion::Vec2::new(200.0, 160.0)));
-    }
 }
 
 #[test]

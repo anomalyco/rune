@@ -376,10 +376,6 @@ fn touch_scroll_pan_lift_skips_immediate_full_frame_and_suppresses_stale_keyboar
         WebTouchEndPlan { immediate: false, scroll_only: true },
         "pure finger scroll-pan lift must defer to the next rAF on the ScrollOnly path"
     );
-    assert!(
-        !rt.core_mut().prepare_deferred_touch_coast_for_pose(),
-        "without an armed retained layer the deferred lift must not claim PoseOnly or spin"
-    );
     assert!(!rt.core().touch_coast_animating());
     assert_eq!(
         plan_web_touch_end(rt.core(), was_touch_pan, false, was_select_drag),

@@ -363,4 +363,101 @@ impl RuntimeCore {
         self.commit.layout_seen.pending_unprompted_scroll_read |= pending;
         pending
     }
+
+    /// Synchronizes scroll threshold and visible-row observers ahead of `build()` when scroll
+    /// moved in `step_motion`, so `VirtualWindowCertificate` certifies on the very first frame and
+    /// `self.frame.queue` stays empty for `maybe_stage_arm_retained_pose`.
+    #[cold]
+    #[inline(never)]
+    pub(super) fn sync_scroll_observers_before_build(
+        &mut self,
+        app: &mut dyn crate::runtime::AppDriver,
+        completions_queued: bool,
+        observer_snaps: bool,
+        sources: &mut u16,
+        waits: &mut Option<f64>,
+        animating: &mut bool,
+    ) -> bool {
+        let allow_visible =
+            usize::from(self.frame.visible_rows_followups) < crate::runtime::layout_read::PASSES;
+        self.report_at_bottom();
+        self.report_near_top();
+        if allow_visible {
+            let _ = self.report_visible_rows();
+        }
+        let mut obs_tx = crate::Tx::default();
+        let (mut dirty, mut shared, mut visible_dirty) = (false, false, false);
+        for q in std::mem::take(&mut self.frame.queue) {
+            let is_visible = matches!(
+                q.action,
+                crate::runtime::Action::VisibleRows(..)
+                    | crate::runtime::Action::FullyVisibleRows(..)
+                    | crate::runtime::Action::VisibleRowsDetail(..)
+            );
+            if (allow_visible && is_visible)
+                || matches!(
+                    q.action,
+                    crate::runtime::Action::AtBottom(..)
+                        | crate::runtime::Action::FarFromBottom(..)
+                        | crate::runtime::Action::NearTop(..)
+                )
+            {
+                let res = self.run_action(app, q.action, None, None, &mut obs_tx);
+                dirty |= res.ran;
+                visible_dirty |= is_visible && res.ran;
+                shared |= res.shared;
+            } else {
+                self.frame.queue.push_queued(q);
+            }
+        }
+        if shared {
+            app.notify_state_changed();
+        }
+        let mut needs_followup = false;
+        if dirty {
+            if self.layout_feedback_open() {
+                self.count_layout_echo(true, false);
+                let mut follow_tx = crate::Tx {
+                    commit: if self.settled {
+                        crate::el::Commit::SettleKeepScroll
+                    } else if observer_snaps {
+                        crate::el::Commit::Instant
+                    } else {
+                        crate::el::Commit::Animate
+                    },
+                    preserve_scroll_slack: true,
+                    ..crate::Tx::default()
+                };
+                crate::runtime::input::action::merge(&mut follow_tx, obs_tx);
+                self.commit.dirty = false;
+                self.commit.set_state_unchanged(false);
+                if visible_dirty {
+                    self.frame.visible_rows_followups =
+                        self.frame.visible_rows_followups.saturating_add(1);
+                }
+                self.commit_for(app, &follow_tx, crate::runtime::CommitWhy::LAYOUT);
+                self.apply_keeps(app);
+                self.scene.present();
+                hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+                self.commit.sync_scene_gauge(&self.scene);
+                let running = self.scene.store().running();
+                *waits = running.then(|| self.scene.store().waiting_until()).flatten();
+                if running && waits.is_none() {
+                    *sources |= AnimSource::TRACKS;
+                    *animating = true;
+                }
+            } else {
+                self.commit.dirty = true;
+                crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
+                needs_followup = true;
+            }
+        } else {
+            crate::runtime::input::action::merge(&mut self.frame.pending, obs_tx);
+        }
+        if self.live_pending() {
+            self.sync_scroll_updates(app, completions_queued, sources, waits, animating);
+            hooks::paint::record_moved_slice(&mut self.paint, self.scene.paint_changed());
+        }
+        needs_followup
+    }
 }

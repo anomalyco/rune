@@ -15,8 +15,8 @@ use super::*;
 
 #[path = "upload_prefix/certify.rs"]
 #[doc(hidden)] pub mod certify;
-#[path = "upload_prefix/retained.rs"]
-#[doc(hidden)] pub mod retained;
+#[path = "upload_prefix/spine.rs"]
+#[doc(hidden)] pub mod spine;
 #[path = "upload_prefix/spans.rs"]
 #[doc(hidden)] pub mod spans;
 #[path = "upload_prefix/tracker.rs"]
@@ -104,7 +104,6 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
                 .present
                 .as_deref()
                 .is_some_and(crate::present::PresentBridge::has_upload_prefix_blocker)
-            && !self.paint.has_manual_retained_layers()
             && !self.paint.has_compositor_markers
             && !self.paint.keep.or_init().has_marks
             && crate::app_drag::peek_global().is_none()
@@ -121,12 +120,11 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             && k.verify_mismatches == t.verify_mismatches_before;
         #[cfg(not(debug_assertions))]
         let debug_clean = true;
-        let retained_mode = self.paint.has_active_retained_layers() || t.retained_prev.is_some();
         t.prev_stream_gen != 0
-            && (retained_mode || k.unshifted_kept > 0)
+            && k.unshifted_kept > 0
             && self.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES
             && t.prev_len >= MIN_UPLOAD_PREFIX_INSTANCES
-            && (retained_mode || k.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES)
+            && k.instances.len() >= MIN_UPLOAD_PREFIX_INSTANCES
             && k.on
             && k.recording
             && !k.off_once
@@ -179,7 +177,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     fn begin_upload_prefix_frame(&mut self) {
         let (fallback_paint, keep_len) = (self.paint_count(), self.instances.len());
         let t = &mut self.paint.fast.or_insert().upload_prefix;
-        let gpu_len = t.retained_prev.map_or(keep_len, |r| r.comp_len);
+        let gpu_len = keep_len;
         // Once submissions are tracked, an invalidated or lagging `uploaded_stream_gen` must NOT
         // anchor `prev_stream_gen` to an unsubmitted build; emit `NoCandidate` cleanly instead.
         let active_submitted = t.active_submitted();
@@ -189,7 +187,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         t.prev_stream_gen = if active_valid { t.active_stream_gen } else { 0 };
         (t.prev_len, t.prev_keep_len, t.prev_pass0_inst_end) =
             (gpu_len, keep_len, active_valid.then_some(t.active_pass0_inst_end).flatten());
-        (t.active_retained_single, t.active_pass0_inst_end) = (None, None);
+        t.active_pass0_inst_end = None;
         (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end) = (t.loop_dirty_min_inst, t.loop_dirty_max_end);
         (t.loop_dirty_min_inst, t.loop_dirty_max_end) = (usize::MAX, 0);
         (t.active_paint, t.active_stream_gen, t.active_len) = (0, 0, 0);
@@ -260,13 +258,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             && pending.nodes_gen == self.tree.nodes_gen()
             && self.cert_frame_preconditions()
         {
-            if self.paint.has_active_retained_layers() {
-                self.compute_retained_certified_upload_prefix()
-            } else if let Some(prev) = t.retained_prev {
-                self.compute_retained_exit_certified_upload_prefix(prev)
-            } else {
-                self.compute_certified_upload_prefix()
-            }
+            self.compute_certified_upload_prefix()
         } else {
             spans::CertifiedUploadRanges::EMPTY
         };
@@ -284,59 +276,6 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         t.last_proof.set(Some(proof));
     }
 
-    /// Certifies the unchanged `[0..prev.first_z_slot)` prefix and interior clean spans across an
-    /// `Eligible -> Passthrough` retained transition where the pre-slot prefix stays byte-identical.
-    fn compute_retained_exit_certified_upload_prefix(
-        &self,
-        prev: retained::PrevRetainedUpload,
-    ) -> spans::CertifiedUploadRanges {
-        let Some(fast) = self.paint.fast.get() else {
-            return spans::CertifiedUploadRanges::EMPTY;
-        };
-        let (t, k) = (&fast.upload_prefix, self.paint.keep.or_init());
-        let (n, tree_order) = (self.tree.nodes.len(), fast.last_build_tree_order);
-        if n == 0
-            || t.prev_len != prev.comp_len
-            || k.instances.len() != prev.base_len
-            || k.recs.len() != n
-            || k.shift.len() != n
-            || k.old.len() != n
-            || k.scan_flags.len() != n
-            || (tree_order
-                && (self.paint.layer_paint_order().len() != n
-                    || self.paint.order_first.len() != n + 1
-                    || self.paint.order_next.len() != n))
-        {
-            return spans::CertifiedUploadRanges::EMPTY;
-        }
-        #[cfg(any(test, feature = "test-helpers"))]
-        t.cert_scans.set(t.cert_scans.get() + 1);
-        let shared_len = self.instances.len().min(t.prev_len);
-        let base_cap = prev.first_z_slot.min(k.instances.len()).min(shared_len);
-        let custom = self.custom_layer_draw_bounds(shared_len);
-        let walk_limit = base_cap.min(custom.0).min(t.prev_loop_dirty_min);
-        let (prefix_len, mut proof_compared, mut prefix_has_layers) =
-            self.certify_prefix_spine(n, tree_order, walk_limit, &self.instances);
-        let win_end = if k.has_lifted {
-            k.recs.first().map_or(0, |r| r.inst_end(&k.rec_extras) as usize).min(walk_limit)
-        } else {
-            walk_limit
-        };
-        let (clean_spans, span_count, interior_has_layers) = self.collect_interior_clean_spans(
-            n, tree_order, prefix_len, win_end, custom,
-            (t.prev_loop_dirty_min, t.prev_loop_dirty_max_end), &mut proof_compared,
-        );
-        prefix_has_layers |= interior_has_layers;
-        let ranges = spans::CertifiedUploadRanges {
-            prefix_len, suffix_len: 0, clean_spans, span_count, proof_compared, prefix_has_layers,
-        };
-        if ranges.total_clean_instances() < MIN_UPLOAD_PREFIX_INSTANCES {
-            spans::CertifiedUploadRanges { proof_compared, ..spans::CertifiedUploadRanges::EMPTY }
-        } else {
-            ranges
-        }
-    }
-
     /// Syncs retained-layer base instances and updates `UploadPrefixTracker` after a loop-only
     /// step (`loop_step` or web `paint_cycle_tick`) without zeroing `active_stream_gen`.
     fn sync_loop_step_upload_prefix(
@@ -344,19 +283,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
         patched: &[u32],
         spliced_pre: Option<(u64, usize)>,
     ) {
-        let mut sync_failed = false;
-        if let Some(bridge) = self.paint.present.as_deref_mut()
-            && bridge.has_active_layers()
-            && !Self::sync_retained_loop_patches(bridge, &self.instances, patched)
-        {
-            self.paint.keep.or_insert().off_once = true;
-            sync_failed = true;
-        }
-        if sync_failed {
-            if let Some(fast) = self.paint.fast.get_mut() {
-                fast.invalidate_upload_prefix();
-            }
-        } else if let Some((pre_paint, pre_len)) = spliced_pre {
+        if let Some((pre_paint, pre_len)) = spliced_pre {
             let (lo, hi) = patched
                 .iter()
                 .fold((self.instances.len(), 0usize), |(a, b), &s| {
@@ -699,9 +626,7 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     /// against bit-identical `PaintKeep::instances` bytes.
     #[inline]
     fn restore_unchanged_upload_prefix(&mut self) {
-        if self.paint.is_snapshot()
-            || self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pose_diverged_baseline)
-        {
+        if self.paint.is_snapshot() {
             return;
         }
         let cur_len = self.instances.len();
@@ -748,9 +673,6 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
             p.next_stream_gen == t.active_stream_gen
                 && (!looped || (p.next_stream_gen & (1u64 << 63)) != 0)
         })?;
-        if self.paint.present.as_deref().is_some_and(crate::present::PresentBridge::has_pose_diverged_baseline) {
-            return Some(tracker::clear_cached_proof(&t.last_proof, proof));
-        }
         Some(proof)
     }
 
@@ -828,7 +750,6 @@ impl PaintBuildUploadPrefixCoreExt for RuntimeCore {
     fn begin_upload_prefix_frame(&mut self);
     fn finish_upload_prefix_frame(&mut self);
     fn ensure_pending_upload_prefix_proof(&self);
-    fn compute_retained_exit_certified_upload_prefix(&self, prev: retained::PrevRetainedUpload) -> spans::CertifiedUploadRanges;
     fn sync_loop_step_upload_prefix(&mut self, patched: &[u32], spliced_pre: Option<(u64, usize)>);
     fn note_upload_prefix_loop_patch(&mut self, patched: &[u32]);
     fn finish_upload_prefix_splice(&mut self, pre: (u64, usize), dirty: (usize, usize), any_delta: bool, check_enclosing_layers: bool, allow_promote_hold: bool);

@@ -21,7 +21,6 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
                 // `El::retained_layer()` or spatial-spill resets.
                 self.keep_reset_retry();
             } else {
-                self.begin_retained_paint();
                 self.begin_upload_prefix_frame();
                 self.keep_swap();
             }
@@ -38,7 +37,7 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
                     gradient_glyphs.begin_frame();
                 }
                 crate::runtime::paint::hooks::begin_stroke_frame();
-                let mut pinned_pages = self.paint.pinned_retained_glyph_pages();
+                let mut pinned_pages = 0;
                 let pin_outlines = !self.motion.flights().is_empty() || self.paint.keep.or_init().prev_has_outlines;
                 if !self.motion.flights().is_empty() {
                     pinned_pages |= self.paint_flight_glyph_pages_cold();
@@ -228,11 +227,10 @@ impl PaintBuildFinishFrameCoreExt for RuntimeCore {
         }
         self.close_layers(None, &mut layers, &mut active_cache, &mut glyph_count);
         self.paint.layer_scratch = layers;
-        self.finish_retained_paint();
         self.hit
             .finish_frame_packed_hits(self.tree.nodes_gen(), self.commit.commit_gen());
         let was_built = self.tree.built && self.tree.built_matches();
-        let hit_changed = self.update_hit_geom_gens(was_built) || self.paint.has_active_retained_layers();
+        let hit_changed = self.update_hit_geom_gens(was_built);
         // A moving chip can enter a stationary pointer. Re-evaluate against this frame's
         // geometry without inventing pointer-move or drag events on animation frames. Tooltips
         // follow the hold this decides.

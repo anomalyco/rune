@@ -47,6 +47,7 @@ fn sticky_tail_box(vp_key: &str, h: f32) -> El {
 
 #[test]
 fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() {
+    let _spatial = rune_runtime::runtime::paint::spatial::guard_spatial_nodes_for_test(false);
     #[derive(Clone)]
     struct State {
         tick: u32,
@@ -148,10 +149,6 @@ fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() 
     rts[1].set_paint_keep_strict(true);
     assert!(rts[1].tree.has_sticky, "expected unrelated sticky node");
     assert!(
-        rts[1].tree.has_retained_layer,
-        "expected unrelated retained layer"
-    );
-    assert!(
         !rts[1].motion.loops_is_empty(),
         "expected unrelated active loop"
     );
@@ -221,7 +218,7 @@ fn offscreen_subtree_skip_fires_with_unrelated_sticky_loop_and_retained_layer() 
     assert_triple_parity(&rts, "offscreen-skip-post-verify");
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn offscreen_subtree_skip_preserves_retained_capture_overscan_and_stamps_slot() {
     #[derive(Clone)]
     struct State {
@@ -397,7 +394,7 @@ fn offscreen_subtree_skip_preserves_retained_capture_overscan_and_stamps_slot() 
     assert_triple_parity(&rts, "retained-overscan-post-verify");
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn sibling_bulk_copy_scoped_with_sticky_retained_and_row_dy() {
     #[derive(Clone)]
     struct State {

@@ -569,7 +569,7 @@ fn paint_frame_prepare_ui_and_lists_invalidate_rendered_text_on_cache_eviction_a
     }
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn staged_pose_arm_and_draw_invalidates_rendered_text_on_resident_cache_eviction() {
     let Some(gpu) = Gpu::test_headless_or_noop() else {
         return;

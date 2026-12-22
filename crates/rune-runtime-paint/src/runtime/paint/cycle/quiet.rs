@@ -431,7 +431,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
         if draws.is_empty() { return false; }
         let keep = self.paint.keep.or_init();
         let (recs, extras, nodes) = (&keep.recs, &keep.rec_extras, &self.tree.nodes);
-        if !keep.is_recording() || self.paint.has_active_retained_layers() || recs.len() != nodes.len() {
+        if !keep.is_recording() || recs.len() != nodes.len() {
             return true;
         }
         // Only use `partition_point` when `draws.len() > 2`, structural guards exclude lifted/cached/
@@ -442,7 +442,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             && keep.cur_nodes_gen == Some(self.tree.nodes_gen())
             && self.paint.fast.get().is_some_and(|f| !f.last_build_tree_order)
             && !keep.has_lifted && !self.tree.has_raise && !self.paint.has_lifted_anchors()
-            && !keep.retained.has_cur() && !self.tree.has_cache && !self.tree.has_retained_layer
+            && !self.tree.has_cache && !self.tree.has_retained_layer
             && self.motion.flying.is_empty()
             && recs.is_sorted_by_key(|r| r.inst_start);
         let (mut seen_layers, mut prev_layer, mut sorted_draws) = (None::<FxHashSet<u32>>, 0u32, true);
@@ -490,7 +490,6 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             || keep.check.is_some()
             || !self.live_visible()
             || self.time_scale <= 0.0
-            || self.paint.has_busy_retained_layers()
             || self
                 .motion
                 .scroll_hold_wake()
@@ -505,7 +504,6 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             return false;
         }
         if keep.mixed
-            || keep.retained_conflict
             || keep.generation != self.commit.commits
             || self.has_active_quiet_track_conflict()
             || (!keep.scrolls.is_empty()
@@ -738,11 +736,7 @@ impl PaintCycleQuietCoreExt for RuntimeCore {
             fast.loop_steps = fast.loop_steps.wrapping_add(1);
         }
         spatial_patch.finish(self, &patched);
-        if self.paint.has_active_retained_layers() && !patched.is_empty() {
-            self.sync_loop_step_upload_prefix(&patched, None);
-        } else {
-            self.sync_quiet_idle_upload_prefix(&patched, pre);
-        }
+        self.sync_quiet_idle_upload_prefix(&patched, pre);
         patched.clear();
         self.paint.keep.or_insert().cycles.quiet_patched = patched;
         put_quiet_plans(self, opacity_plan, offset_plan);

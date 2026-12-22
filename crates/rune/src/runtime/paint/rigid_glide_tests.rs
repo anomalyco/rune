@@ -630,7 +630,7 @@ fn interrupting_in_bounds_coast_eases_subpixel_residual_without_snapping() {
     assert_eq!(rt.paint_keep_mismatches(), 0);
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn retained_fallback_atlas_and_easing_reject_rounded_slice_replay() {
     use crate::present::{LayerTraits, RetainedLayerId, RetainedLayerSpec};
 

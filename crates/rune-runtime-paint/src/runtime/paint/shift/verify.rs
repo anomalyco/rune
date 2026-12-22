@@ -4,7 +4,7 @@
 use crate::runtime::paint::paint_ext::*;
 use super::*;
 use super::super::reclip::{near_coord, near_rect};
-use crate::runtime::paint::retained::keep::prev_paint_slices;
+use crate::runtime::paint::keep::slices::prev_paint_slices;
 
 /// Debug builds: verifies that freshly painting subtree `r` matched what `copy_shifted` would
 /// have produced from `o`.

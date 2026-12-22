@@ -410,7 +410,7 @@ fn gpu_crossfade_rest_compacts_later_shelf_shrinks_page_and_renders_valid_uvs() 
 /// presenter-only recomposition (`sync_retained_present_for_upload` -> `recomposite_from_base`)
 /// before the next `build()` never restores stale shelf-1 UVs.
 #[cfg(not(target_arch = "wasm32"))]
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn retained_layer_recomposite_after_atlas_compaction_renders_compacted_uvs() {
     use crate::el::{El, el};
     use crate::pixels::Pixels;

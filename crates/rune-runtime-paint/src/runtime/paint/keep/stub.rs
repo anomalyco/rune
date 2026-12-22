@@ -141,20 +141,6 @@ impl PaintRec {
     #[doc(hidden)] pub fn drop_hits(self, _extras: &[[u32; 2]]) -> [u32; 2] {
         [0, 0]
     }
-    #[inline(always)]
-    #[doc(hidden)] pub fn rebase_retained_hit_ranges(
-        &self,
-        _extras: &mut [[u32; 2]],
-        _bases: [u32; 5],
-    ) {
-    }
-    #[inline(always)]
-    #[doc(hidden)] pub fn clamp_retained_hit_ends(
-        &self,
-        _extras: &mut [[u32; 2]],
-        _ends: [u32; 5],
-    ) {
-    }
 }
 
 #[doc(hidden)] pub struct PrevHitGeom<'a> {
@@ -209,7 +195,6 @@ impl UploadPrefixTracker {
     #[doc(hidden)] pub overlay: Vec<[f32; 4]>,
     #[doc(hidden)] pub help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
     #[doc(hidden)] pub drop: Vec<(NodeId, [f32; 4], usize)>,
-    #[doc(hidden)] pub retained: super::retained::keep::RetainedKeepState,
     #[doc(hidden)] pub drawn_scale: Vec<f32>,
     #[doc(hidden)] pub seen: super::state::BitVec,
     #[doc(hidden)] pub images: Vec<crate::pixels::Held>,
@@ -378,7 +363,6 @@ impl PaintKeep {
         _live_side: (usize, usize, usize, usize),
         idle_rest: bool,
     ) {
-        self.retained.rest(idle_rest);
         crate::runtime::rest::shrink_vec(&mut self.moved, 0);
         if let Some(cp) = self.cycles.caret_pulse.as_mut() {
             crate::runtime::rest::shrink_vec(&mut cp.rects, 2);
@@ -386,11 +370,9 @@ impl PaintKeep {
     }
     #[inline]
     #[doc(hidden)] pub fn retained_bytes(&self) -> usize {
-        self.retained.retained_bytes().saturating_add(
-            self.moved
-                .capacity()
-                .saturating_mul(std::mem::size_of::<NodeId>()),
-        )
+        self.moved
+            .capacity()
+            .saturating_mul(std::mem::size_of::<NodeId>())
     }
     #[doc(hidden)] pub fn release_hidden(&mut self) {
         let frame = self.frame;

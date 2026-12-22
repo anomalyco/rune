@@ -507,7 +507,7 @@ fn hold_promotion_splice_preserves_disjoint_interior_clean_spans() {
     }
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn retained_eligible_to_passthrough_transition_certifies_pre_slot_prefix() {
     use crate::present::{RetainedLayerId, RetainedLayerSpec};
 
@@ -583,7 +583,7 @@ fn retained_eligible_to_passthrough_transition_certifies_pre_slot_prefix() {
     ));
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn animating_retained_scroll_certifies_stationary_chrome_and_blockers_fail_closed() {
     use crate::present::{
         LayerTraits, OpenRetainedCapture, PopulatedRange, PresentRect, RetainedLayerId,

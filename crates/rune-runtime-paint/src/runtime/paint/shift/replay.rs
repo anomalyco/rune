@@ -3,7 +3,7 @@
 #[allow(unused_imports)]
 use crate::runtime::paint::paint_ext::*;
 use super::*;
-use crate::runtime::paint::retained::keep::copy_prev_slices;
+use crate::runtime::paint::keep::slices::copy_prev_slices;
 
 #[path = "replay/cold.rs"]
 mod cold;
@@ -171,7 +171,7 @@ fn remap_kept_inh_cold_with_parent(
         }
     }
     let k = rt.paint.keep.or_insert();
-    if plan.is_none() && r.capture_slot() == crate::runtime::paint::retained::keep::BASE_CAPTURE_SLOT {
+    if plan.is_none() && r.capture_slot() == 0 {
         let [ilo, ihi] = r.inst(&k.prev_rec_extras);
         k.record_clean_inst_span(b[0], ilo as usize, (ihi - ilo) as usize);
     }

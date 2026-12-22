@@ -238,7 +238,7 @@ fn hover_within_portals_match_full_scan_semantics() {
     assert_eq!(step(&mut rt, &mut t), ["host-"]);
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn hover_within_retained_layer_nested_and_repositioned_parity() {
     use crate::present::{PropertyUpdate, RetainedLayerId, RetainedLayerSpec};
     use rune_motion::Vec2;

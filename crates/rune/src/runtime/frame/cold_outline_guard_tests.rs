@@ -50,9 +50,6 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
     let offscreen = include_str!("../../../../rune-runtime-paint/src/runtime/paint/keep/layout_shift/offscreen.rs");
     let growth_rows = include_str!("../../../../rune-runtime/src/runtime/motion/growth_rows.rs");
     let cache_layer = include_str!("../../../../rune-runtime-paint/src/runtime/paint/cache_layer.rs");
-    let retained_fb = include_str!("../../../../rune-runtime-paint/src/runtime/paint/retained/fallback/fresh_paint.rs");
-    let retained_latch = include_str!("../../../../rune-runtime-paint/src/runtime/paint/retained/latch.rs");
-    let retained_cov = include_str!("../../../../rune-runtime-paint/src/runtime/paint/retained/coverage.rs");
     let shadow = include_str!("../../../../rune-runtime-paint/src/runtime/paint/shadow.rs");
     let slots = include_str!("../../../../rune-runtime-paint/src/runtime/paint/slots.rs");
     let rotate_box = include_str!("../../../../rune-runtime-paint/src/runtime/paint/shape/rotate_box.rs");
@@ -69,7 +66,6 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
     assert_outlined_never("finish/frame.rs", frame, "fn finish_paint_frame(");
     assert_not_inline_always("finish.rs", finish, "fn finish_node_paint(");
     assert_not_inline_always("snapshot.rs", snapshot, "fn paint_or_snapshot_node_box(");
-    assert_not_inline_always("retained/latch.rs", retained_latch, "fn maybe_prepare_retained_fallback_paint(");
 
     for (label, src, fns) in [
         (
@@ -151,16 +147,6 @@ fn paint_build_and_stage_boundaries_stay_outlined() {
         ),
         ("motion/growth_rows.rs", growth_rows, &["fn place_growth_rows_cold("][..]),
         ("paint/cache_layer.rs", cache_layer, &["fn prepare_cache_layers_cold("][..]),
-        (
-            "retained/fallback/fresh_paint.rs",
-            retained_fb,
-            &["fn maybe_prepare_retained_fallback_paint_impl("][..],
-        ),
-        (
-            "retained/coverage.rs",
-            retained_cov,
-            &["fn activate_retained_viewport_children_cold("][..],
-        ),
         (
             "paint/shadow.rs",
             shadow,

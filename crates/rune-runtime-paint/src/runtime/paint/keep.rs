@@ -133,7 +133,6 @@ impl Default for PaintRec {
     #[doc(hidden)] pub overlay: Vec<[f32; 4]>,
     #[doc(hidden)] pub help: Vec<(NodeId, [f32; 4], usize, Option<usize>)>,
     #[doc(hidden)] pub drop: Vec<(NodeId, [f32; 4], usize)>,
-    #[doc(hidden)] pub retained: super::retained::keep::RetainedKeepState,
     #[doc(hidden)] pub drawn: Vec<[f32; 4]>,
     #[doc(hidden)] pub drawn_scale: Vec<f32>,
     #[doc(hidden)] pub seen: super::state::BitVec,
@@ -391,7 +390,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         let k = self.paint.keep.or_insert();
         k.cur_paint_index = usize::MAX;
         if !is_snap { k.direct_fill_slots.clear(); }
-        if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.retained.has_prev() && !k.off_once
+        if !retry_pass && !second && !is_snap && !flying && !has_lifted && !k.off_once
             && !self.paint.spatial.frame_enabled && !self.paint.spatial.prev_had_spatial && let Some(share_key) = key
         {
             bank::maybe_swap_for_frame(k, &self.tree.nodes, share_key, atlas_stamp); if k.swapped_from_bank { k.prev_instances_stamp = (0, 0, 0, 0); }
@@ -404,7 +403,7 @@ impl PaintKeepCoreExt for RuntimeCore {
                 && prev_stamp.2 == atlas_stamp.2
                 && (!k.prev_has_outlines || prev_stamp.3 == atlas_stamp.3));
         let prev_hits_ok = k.prev.first().is_some_and(|r| {
-            r.capture_slot() != super::retained::keep::BASE_CAPTURE_SLOT || {
+            r.capture_slot() != 0 || {
                 let ex = &k.prev_rec_extras;
                 r.hits(ex)[1] as usize <= k.hits.len()
                     && r.wheel(ex)[1] as usize <= k.wheel.len()
@@ -593,7 +592,7 @@ impl PaintKeepCoreExt for RuntimeCore {
         if k.page_track.has_mid_frame_reset(&self.text.atlas) { cold::sync_mid_frame_pages(k, &self.text); }
         k.node_missed = self.text.atlas.missed();
         let (own, keep) = scan::own_and_keep(self, i);
-        let (keep, capture_slot) = self.retained_keep_open_state(i, keep);
+        let capture_slot = 0;
         let k = self.paint.keep.or_insert();
         let starts = OpenRanges {
             hits: self.hit.hits.len() as u32,
@@ -668,6 +667,7 @@ mod cold;
 use copy::should_panic_on_mismatch;
 #[doc(hidden)] pub mod layout_shift;
 #[doc(hidden)] pub mod pages;
+#[doc(hidden)] pub mod slices;
 #[path = "cycle.rs"]
 #[doc(hidden)] pub mod cycle;
 #[path = "keep_scan.rs"]

@@ -448,7 +448,7 @@ fn quiet_tick_wake_admitted_and_idle_tick_skip_fail_closed_for_opacity() {
     assert!(quiet_tick_eligible(rt.core(), FrameDecision::LoopOnly, true, srgb));
 }
 
-#[test]
+#[test] #[ignore = "PoseOnly subsystem removed in EG1-PR8a-1; follow-up cleanup in PR 8a-2"]
 fn pose_prepoll_queuing_paired_frame_and_opacity_forces_full_and_blocks_quiet_tick() {
     use std::sync::Arc;
     use std::time::Duration;

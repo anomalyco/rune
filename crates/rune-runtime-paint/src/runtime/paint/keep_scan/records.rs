@@ -8,7 +8,7 @@ use super::{PaintRec, inh_key};
 #[cfg(debug_assertions)]
 use crate::render::Kind;
 #[cfg(debug_assertions)]
-use crate::runtime::paint::retained::keep::prev_paint_slices;
+use crate::runtime::paint::keep::slices::prev_paint_slices;
 
 #[cold]
 #[inline(never)]

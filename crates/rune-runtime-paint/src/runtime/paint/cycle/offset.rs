@@ -636,9 +636,6 @@ impl PaintCycleOffsetCoreExt for RuntimeCore {
     }
 
     fn plan_offset_step(&self, idx: usize, next_off: [f32; 2]) -> Option<OffsetStep> {
-        if self.paint.has_busy_retained_layers()
-            || self.paint.keep.or_init().cycles.retained_conflict
-        { return None; }
         let sl = self.paint.keep.or_init().cycles.offsets.get(idx)?;
         if !sl.rewind_exact && self.motion.rewind_recording() { return None; }
         if sl.in_scroll && (self.motion.anim_sources() & AnimSource::SCROLL) != 0 { return None; }

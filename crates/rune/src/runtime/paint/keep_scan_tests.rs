@@ -589,7 +589,7 @@ fn rebase_with_deltas_matches_rebase_and_fast_paths_zero_extra_deltas() {
                 assert_eq!(r_fast.pages(&ex_fast), [bases[6] as u32, bases[6] as u32 + 4], "{label}: pages");
                 assert_eq!(r_fast.images(&ex_fast), [bases[7] as u32, bases[7] as u32 + 2], "{label}: images");
                 assert_eq!(r_fast.glyphs(&ex_fast), 7, "{label}: glyphs");
-                assert_eq!(r_fast.capture_slot(), crate::runtime::paint::retained::keep::ACTIVE_CAPTURE_SLOT, "{label}: capture_slot");
+                assert_eq!(r_fast.capture_slot(), u8::MAX, "{label}: capture_slot");
             }
 
             let mut ex_kept = Vec::new();

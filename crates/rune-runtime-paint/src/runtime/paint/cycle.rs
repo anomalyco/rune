@@ -74,8 +74,6 @@ use super::*;
     #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
     #[doc(hidden)] pub rewind_deltas: Vec<(u64, crate::rewind::Q, bool)>,
     mixed: bool,
-    #[doc(hidden)] pub retained_conflict: bool,
-    #[doc(hidden)] pub retained_capture_counts: [usize; 7],
     /// The node paint last reached, and how many instances it had drawn by then.
     #[doc(hidden)] pub opened: (usize, usize),
     /// The sliding window whose subtree paints now.
@@ -527,7 +525,7 @@ impl CyclePaint {
         self.offset_plan_scratch.track_updates.clear(); self.offset_plan_scratch.live_updates.clear();
         #[cfg(any(feature = "devtools", all(debug_assertions, feature = "json"), any(test, feature = "test-helpers")))]
         { self.rewind_changed.clear(); self.rewind_deltas.clear(); }
-        self.mixed = false; self.retained_conflict = false; self.retained_capture_counts = [0; 7];
+        self.mixed = false;
         std::mem::swap(&mut self.anchors, &mut self.next_anchors);
         self.next_anchors.clear(); self.anchor = None;
     }
