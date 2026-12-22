@@ -76,7 +76,7 @@ impl RowKey {
 
     /// Compares this key's UTF-8 bytes against `other` using inline word-wise fixed-chunk loads
     /// for short keys (`<= 16` bytes), outlining `17..=INLINE_CAP` and spilled comparisons.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)] pub fn eq_str(&self, other: &str) -> bool {
         self.eq_bytes(other.as_bytes())
     }

@@ -282,7 +282,7 @@ impl LayoutStyle {
         self.justify_content_u8 |= row_flags;
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     pub fn modify_cold_preserve_display(&mut self, f: impl FnOnce(&mut Style)) {
         let row_flags = self.justify_content_u8 & JUSTIFY_ROW_FLAGS;
         let prev_disp_bits = self.mode_flags & MODE_DISPLAY_MASK;

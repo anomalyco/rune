@@ -110,7 +110,7 @@ impl Span {
     }
 
     /// What [`Self::affects_layout`] depends on, hashed into a layout's key.
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     #[doc(hidden)]
     pub fn hash_layout(&self, h: &mut impl std::hash::Hasher) {
         let Self { start, end, weight, mono, size, color: _, bg, bg_pad, underline, italic } = self;

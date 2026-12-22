@@ -96,7 +96,7 @@ pub fn y_lanes_on<L: Lanes>(q1: L, q2: L, q3: L, lo: L, hi: L) -> [L; 2] {
 }
 
 /// One lane of `outline_integrate`: where the quadratic `a2 t^2 + a1 t + q1` reaches `v`.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn lane<L: Lanes>(a2: L, a1: L, q1: L, q3: L, v: L, rising: L::Mask) -> L {
     let (zero, one) = (L::splat(0.0), L::splat(1.0));
     let sg = L::select(rising, one, -one);

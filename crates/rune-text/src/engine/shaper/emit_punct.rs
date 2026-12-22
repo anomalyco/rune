@@ -105,7 +105,7 @@ fn ascii_cluster<F: FlagEntry>(byte_start: u32, advance: f32, gid: u16, b: u8, i
     ShapedCluster { byte_start, advance, glyph_data: u32::from(gid), flags, byte_len: 1 }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn pair_delta_ascii(
     table: &AsciiShapeTable,
     kern_dense: Option<&[i16; ASCII_COUNT * ASCII_COUNT]>,

@@ -250,7 +250,7 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline(always)]
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
     fn read_bits(&mut self, n: u32) -> Result<u32, DeflateError> {
         if n == 0 {
             return Ok(0);
@@ -492,7 +492,7 @@ const FAST_OUT_MARGIN: usize = 260;
 /// Exclusive upper bound on direct-root literal entries (`(symbol << 8) | bit_length`).
 const LITERAL_LIMIT: u32 = (END_OF_BLOCK as u32) << 8;
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn copy_match(out: &mut Vec<u8>, dist: usize, len: usize) {
     let start = out.len() - dist;
     if dist >= len {

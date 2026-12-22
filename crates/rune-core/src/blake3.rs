@@ -209,7 +209,7 @@ impl fmt::Debug for Hash {
     }
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32) {
     s[a] = s[a].wrapping_add(s[b]).wrapping_add(mx);
     s[d] = (s[d] ^ s[a]).rotate_right(16);
@@ -221,7 +221,7 @@ fn g(s: &mut [u32; 16], a: usize, b: usize, c: usize, d: usize, mx: u32, my: u32
     s[b] = (s[b] ^ s[c]).rotate_right(7);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn round(s: &mut [u32; 16], words: &[u32; 16], sched: [usize; 16]) {
     g(s, 0, 4, 8, 12, words[sched[0]], words[sched[1]]);
     g(s, 1, 5, 9, 13, words[sched[2]], words[sched[3]]);
@@ -303,7 +303,7 @@ fn xor_rot4<const R: u32>(a: U32x4, b: U32x4) -> U32x4 {
 
 /// Runs four disjoint 4-lane quarter-rounds interleaved by operation so 4-wide NEON/SSE2/SIMD128
 /// pipelines execute independent vector ops back-to-back without lane-interleaved loops.
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn g4_step(
     s: &mut [U32x4; 16],
     q0: (usize, usize, usize, usize),
@@ -346,7 +346,7 @@ fn g4_step(
     s[q3.1] = xor_rot4::<7>(s[q3.1], s[q3.2]);
 }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn round4(s: &mut [U32x4; 16], m: &[U32x4; 16], sched: [usize; 16]) {
     g4_step(
         s, (0, 4, 8, 12), (1, 5, 9, 13), (2, 6, 10, 14), (3, 7, 11, 15),

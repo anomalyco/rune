@@ -365,7 +365,7 @@ impl SeenHashes {
     }
 
     fn check_slice_fused_stamped(&mut self, stamp: u16, used: usize, kids: &[El]) -> Option<usize> {
-        #[inline(always)]
+        #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
         fn scan(kids: &[El], mut ins: impl FnMut(u64) -> bool) -> Option<usize> {
             let mut first_deep = kids.len();
             for (i, c) in kids.iter().enumerate() {
@@ -411,7 +411,7 @@ fn key_seen_before(prev: &[El], needle: &El) -> bool {
 
 enum Shallow { Clean, Dup, Deep }
 
-#[inline(always)]
+#[cfg_attr(not(target_arch = "wasm32"), inline(always))]
 fn check_shallow(c: &El) -> Shallow {
     if !c.cold.is_none() { return Shallow::Deep; }
     match c.children.as_slice() {
