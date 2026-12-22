@@ -15,7 +15,7 @@ use crate::json::{json, sorted_object};
 use crate::split::abi::{
     MAIN_MODULE_NAME, SHARED_CHUNK_NAME, is_valid_blake3_hex, is_valid_build_id,
 };
-use crate::split::emit::{stamp_build_id, strip_build_id_section, validate_wasm};
+use crate::split::emit::{append_build_id_validated_in_place, strip_build_id_section, validate_wasm};
 
 /// Default manifest filename inside `--out-dir`.
 pub const DEFAULT_MANIFEST_FILE: &str = "split-manifest.json";
@@ -296,18 +296,37 @@ pub(crate) fn measure_brotli_bytes_batch(items: &[&[u8]], skip: bool) -> Vec<Opt
     if items.len() == 1 {
         return vec![measure_brotli_bytes_inner(items[0])];
     }
+    let weights: Vec<u64> = items.iter().map(|data| data.len() as u64).collect();
+    run_parallel_lpt(&weights, |idx| measure_brotli_bytes_inner(items[idx]))
+}
+
+/// Executes `weights.len()` indexed tasks largest-first (LPT, tie-breaking by ascending index)
+/// across a bounded scoped thread pool and returns results in exact `0..weights.len()` order.
+pub(super) fn run_parallel_lpt<T, F>(weights: &[u64], run: F) -> Vec<T>
+where
+    T: Send,
+    F: Fn(usize) -> T + Sync,
+{
+    let count = weights.len();
+    if count == 0 {
+        return Vec::new();
+    }
+    if count == 1 {
+        return vec![run(0)];
+    }
     let workers = std::thread::available_parallelism()
         .map_or(1, std::num::NonZeroUsize::get)
-        .min(items.len());
+        .min(count);
     if workers <= 1 {
-        return items.iter().copied().map(measure_brotli_bytes_inner).collect();
+        return (0..count).map(run).collect();
     }
-    let mut order: Vec<usize> = (0..items.len()).collect();
-    order.sort_unstable_by(|&a, &b| items[b].len().cmp(&items[a].len()).then_with(|| a.cmp(&b)));
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_unstable_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
     let order_ref = order.as_slice();
     let next = AtomicUsize::new(0);
     let next_ref = &next;
-    let mut out = vec![None; items.len()];
+    let run_ref = &run;
+    let mut slots: Vec<Option<T>> = std::iter::repeat_with(|| None).take(count).collect();
     std::thread::scope(|scope| {
         let mut handles = Vec::with_capacity(workers);
         for _ in 0..workers {
@@ -318,7 +337,7 @@ pub(crate) fn measure_brotli_bytes_batch(items: &[&[u8]], skip: bool) -> Vec<Opt
                     let Some(&idx) = order_ref.get(pos) else {
                         break;
                     };
-                    local.push((idx, measure_brotli_bytes_inner(items[idx])));
+                    local.push((idx, run_ref(idx)));
                 }
                 local
             }));
@@ -327,14 +346,23 @@ pub(crate) fn measure_brotli_bytes_batch(items: &[&[u8]], skip: bool) -> Vec<Opt
             match handle.join() {
                 Ok(pairs) => {
                     for (idx, val) in pairs {
-                        out[idx] = val;
+                        slots[idx] = Some(val);
                     }
                 }
                 Err(payload) => std::panic::resume_unwind(payload),
             }
         }
     });
-    out
+    slots.into_iter().flatten().collect()
+}
+
+/// Fallible variant of [`run_parallel_lpt`] returning the lowest-index error deterministically.
+pub(super) fn try_run_parallel_lpt<T, F>(weights: &[u64], run: F) -> Result<Vec<T>, CliError>
+where
+    T: Send,
+    F: Fn(usize) -> Result<T, CliError> + Sync,
+{
+    run_parallel_lpt(weights, run).into_iter().collect()
 }
 
 /// Spawns `brotli -q 11 -c`, writing stdin on a scoped background thread while draining stdout on
@@ -410,29 +438,50 @@ pub fn finalize_manifest_dir_with_tag(
     }
     let chunk_tag = prev.chunk_tag.as_deref();
 
-    // 1. Load & validate `main.wasm` (stripping old `rune_build_id` for idempotency).
+    // 1-2. Load, validate, and hash `main.wasm` (stripping old `rune_build_id` for idempotency),
+    // `shared`, and each feature chunk in parallel (largest file first), keeping `[main,
+    // shared?, ..prev.chunks]` slots so output order and lowest-index errors stay identical.
     let main_path = dir.join(&prev.main.file);
-    let main_canon = strip_build_id_section(&read_wasm_file(&main_path)?)?;
-    validate_wasm(&main_canon, MAIN_MODULE_NAME)?;
-    let main_hash = chunk_hash_hex(MAIN_MODULE_NAME, &main_canon);
-
-    // 2. Load & validate `shared` and each feature chunk as-is (exact delivered bytes).
+    let mut tasks: Vec<(PathBuf, &str, bool)> =
+        Vec::with_capacity(1 + usize::from(prev.shared.is_some()) + prev.chunks.len());
+    tasks.push((main_path.clone(), MAIN_MODULE_NAME, true));
+    if let Some(s) = &prev.shared {
+        tasks.push((dir.join(&s.file), SHARED_CHUNK_NAME, false));
+    }
+    for c in &prev.chunks {
+        tasks.push((dir.join(&c.file), c.name.as_str(), false));
+    }
+    let weights: Vec<u64> =
+        tasks.iter().map(|task| fs::metadata(&task.0).map_or(0, |m| m.len())).collect();
+    let tasks_ref = tasks.as_slice();
+    let loaded = try_run_parallel_lpt(&weights, |idx| {
+        let task = &tasks_ref[idx];
+        let raw = read_wasm_file(&task.0)?;
+        let bytes = if task.2 {
+            let canon = strip_build_id_section(&raw)?;
+            drop(raw);
+            canon
+        } else {
+            raw
+        };
+        validate_wasm(&bytes, task.1)?;
+        let hash = chunk_hash_hex(task.1, &bytes);
+        Ok((bytes, hash))
+    })?;
+    let mut loaded_iter = loaded.into_iter();
+    let (mut main_canon, main_hash) =
+        loaded_iter.next().ok_or_else(|| CliError::new("missing loaded main module"))?;
     let shared_loaded = match &prev.shared {
         Some(s) => {
-            let bytes = read_wasm_file(&dir.join(&s.file))?;
-            validate_wasm(&bytes, SHARED_CHUNK_NAME)?;
-            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
+            let (bytes, hash) =
+                loaded_iter.next().ok_or_else(|| CliError::new("missing loaded shared module"))?;
             let new_file = format_chunk_filename(SHARED_CHUNK_NAME, &hash, chunk_tag);
             Some((s.clone(), bytes, hash, new_file))
         }
         None => None,
     };
-
     let mut chunks_loaded = Vec::with_capacity(prev.chunks.len());
-    for c in &prev.chunks {
-        let bytes = read_wasm_file(&dir.join(&c.file))?;
-        validate_wasm(&bytes, &c.name)?;
-        let hash = chunk_hash_hex(&c.name, &bytes);
+    for (c, (bytes, hash)) in prev.chunks.iter().zip(loaded_iter) {
         let new_file = format_chunk_filename(&c.name, &hash, chunk_tag);
         chunks_loaded.push((c.clone(), bytes, hash, new_file));
     }
@@ -451,7 +500,8 @@ pub fn finalize_manifest_dir_with_tag(
 
     // 4. Stamp `rune_build_id` into `main.wasm`; rename any chunks whose post-opt hash changed
     // before running brotli sizing so a rename failure returns early.
-    let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
+    append_build_id_validated_in_place(&mut main_canon, &build_id);
+    let main_stamped = main_canon;
     write_wasm_file(&main_path, &main_stamped)?;
     if let Some((old_meta, _, _, new_file)) = &shared_loaded {
         rename_if_changed(dir, &old_meta.file, new_file)?;

@@ -302,6 +302,11 @@ impl ParsedModule {
 
 /// Parses an input WebAssembly binary including LLVM `--emit-relocs` sections.
 pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
+    parse_wasm_module_owned(bytes.to_vec())
+}
+
+/// Parses an owned WebAssembly binary without copying `bytes` into [`ParsedModule::raw`].
+pub(super) fn parse_wasm_module_owned(bytes: Vec<u8>) -> Result<ParsedModule, CliError> {
     let (mut types, mut imports, mut exports) = (Vec::new(), Vec::new(), Vec::new());
     let (mut num_imported_funcs, mut num_imported_globals, mut start_func) = (0u32, 0u32, None);
     let (mut imported_funcs, mut imported_globals) = (Vec::new(), Vec::new());
@@ -317,14 +322,12 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
     let (mut code_start, mut data_start) = (None, None);
     let mut pending_relocs: Vec<(String, u32, Vec<RelocationEntry>)> = Vec::new();
 
-    for payload in Parser::new(0).parse_all(bytes) {
+    for payload in Parser::new(0).parse_all(&bytes) {
         let payload = payload
             .map_err(|err| error_fmt(format_args!("failed to parse input wasm module: {err}")))?;
         match payload {
             Payload::Version { encoding, .. } if encoding != Encoding::Module => {
-                return Err(CliError::new(
-                    "expected a core WebAssembly module, not a WebAssembly component",
-                ));
+                return Err(CliError::new("expected a core WebAssembly module, not a WebAssembly component"));
             }
             Payload::TypeSection(reader) => {
                 section_ordinal += 1;
@@ -352,8 +355,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
             Payload::FunctionSection(reader) => {
                 section_ordinal += 1;
                 for ty_idx in reader {
-                    defined_func_types
-                        .push(ty_idx.map_err(|e| error_fmt(format_args!("invalid func: {e}")))?);
+                    defined_func_types.push(ty_idx.map_err(|e| error_fmt(format_args!("invalid func: {e}")))?);
                 }
             }
             Payload::TableSection(reader) => {
@@ -370,16 +372,14 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
             Payload::MemorySection(reader) => {
                 section_ordinal += 1;
                 for mem in reader {
-                    defined_memories
-                        .push(mem.map_err(|e| error_fmt(format_args!("invalid memory: {e}")))?);
+                    defined_memories.push(mem.map_err(|e| error_fmt(format_args!("invalid memory: {e}")))?);
                 }
             }
             Payload::TagSection(_) | Payload::DataCountSection { .. } => section_ordinal += 1,
             Payload::GlobalSection(reader) => {
                 section_ordinal += 1;
                 for global in reader {
-                    let global =
-                        global.map_err(|e| error_fmt(format_args!("invalid global: {e}")))?;
+                    let global = global.map_err(|e| error_fmt(format_args!("invalid global: {e}")))?;
                     let init_expr_range = global.init_expr.get_binary_reader().range();
                     let init_funcs = scan_const_expr_funcs(&global.init_expr)?;
                     defined_globals.push(ParsedGlobal { ty: global.ty, init_expr_range, init_funcs });
@@ -408,7 +408,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                             ParsedElementKind::Active {
                                 table_index: table_index.unwrap_or(0),
                                 offset_const: eval_const_i32(
-                                    bytes, offset_expr.get_binary_reader().range(),
+                                    &bytes, offset_expr.get_binary_reader().range(),
                                     num_imported_globals, &defined_globals,
                                 )?,
                             }
@@ -421,7 +421,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                         },
                         ElementItems::Expressions(_, r) => for expr in r {
                             let expr = expr.map_err(|e| error_fmt(format_args!("invalid elem: {e}")))?;
-                            funcs.push(eval_const_func_expr(bytes, expr.get_binary_reader().range(), num_imported_globals, &defined_globals, 0)?);
+                            funcs.push(eval_const_func_expr(&bytes, expr.get_binary_reader().range(), num_imported_globals, &defined_globals, 0)?);
                         },
                     }
                     elements.push(ParsedElement { kind, funcs });
@@ -447,7 +447,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
                                 memory_index,
                                 offset_expr: bytes[range.clone()].to_vec(),
                                 offset_const: eval_const_i32(
-                                    bytes, range, num_imported_globals, &defined_globals,
+                                    &bytes, range, num_imported_globals, &defined_globals,
                                 )?,
                             }
                         }
@@ -530,7 +530,7 @@ pub fn parse_wasm_module(bytes: &[u8]) -> Result<ParsedModule, CliError> {
     global_names.merge_missing(name_sec_globals);
 
     Ok(ParsedModule {
-        raw: bytes.to_vec(), types, imports, num_imported_funcs, num_imported_globals,
+        raw: bytes, types, imports, num_imported_funcs, num_imported_globals,
         imported_funcs, imported_globals,
         defined_func_types, defined_tables, defined_memories, defined_globals, exports, start_func,
         elements, bodies, edges, data_segments, split_points, has_split_points_section, linking,

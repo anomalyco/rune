@@ -45,14 +45,15 @@ use std::path::{Path, PathBuf};
 use crate::CliError;
 use crate::args::error_fmt;
 use crate::split::abi::{MAIN_MODULE_NAME, SHARED_CHUNK_NAME};
-use crate::split::emit::{emit_module_with_names, stamp_build_id};
+use crate::split::emit::{append_build_id_validated_in_place, emit_module_with_names};
 use crate::split::graph::build_split_plan;
 use crate::split::manifest::{
     ChunkArtifact, MainArtifact, SplitManifest, chunk_hash_hex, compute_build_id_with_tag,
     finalize_manifest_dir_with_tag, format_chunk_filename, measure_brotli_bytes_batch,
-    resolve_manifest_path, validate_chunk_tag,
+    resolve_manifest_path, try_run_parallel_lpt, validate_chunk_tag,
 };
-use crate::split::reloc::parse_wasm_module;
+use crate::split::plan::ModulePlan;
+use crate::split::reloc::parse_wasm_module_owned;
 
 /// Help text for `rune split`.
 pub const SPLIT_HELP: &str = "Split a `--emit-relocs` WebAssembly module into main, shared, and feature chunks.
@@ -201,28 +202,56 @@ pub fn split_wasm_bytes_with_tag(
     if let Some(tag) = chunk_tag {
         validate_chunk_tag(tag)?;
     }
-    let mut parsed = parse_wasm_module(bytes)?;
+    split_wasm_owned_with_tag(bytes.to_vec(), pre_opt, chunk_tag)
+}
+
+/// Splits an owned WebAssembly binary without copying `bytes` into `ParsedModule::raw`.
+fn split_wasm_owned_with_tag(
+    bytes: Vec<u8>,
+    pre_opt: bool,
+    chunk_tag: Option<&str>,
+) -> Result<SplitOutput, CliError> {
+    if let Some(tag) = chunk_tag {
+        validate_chunk_tag(tag)?;
+    }
+    let mut parsed = parse_wasm_module_owned(bytes)?;
     icf::fold_identical_funcs(&mut parsed)?;
     let plan = build_split_plan(&parsed)?;
 
-    // 1. Emit content-determined, validated WASM modules.
-    let main_canon = emit_module_with_names(&parsed, &plan.main, pre_opt)?;
-    let main_hash = chunk_hash_hex(MAIN_MODULE_NAME, &main_canon);
-
+    // 1. Emit, validate, and hash modules in parallel (most defined functions first), keeping
+    // `[main, shared?, ..chunks]` slots so output order and lowest-index errors stay identical.
+    let mut tasks: Vec<(&str, &ModulePlan)> =
+        Vec::with_capacity(1 + usize::from(plan.shared.is_some()) + plan.chunks.len());
+    tasks.push((MAIN_MODULE_NAME, &plan.main));
+    if let Some(shared_plan) = &plan.shared {
+        tasks.push((SHARED_CHUNK_NAME, shared_plan));
+    }
+    for chunk_plan in &plan.chunks {
+        tasks.push((chunk_plan.name.as_str(), chunk_plan));
+    }
+    let weights: Vec<u64> = tasks.iter().map(|(_, p)| p.defined_funcs.len() as u64).collect();
+    let parsed_ref = &parsed;
+    let tasks_ref = tasks.as_slice();
+    let emitted = try_run_parallel_lpt(&weights, |idx| {
+        let (name, module_plan) = tasks_ref[idx];
+        let bytes = emit_module_with_names(parsed_ref, module_plan, pre_opt)?;
+        let hash = chunk_hash_hex(name, &bytes);
+        Ok((bytes, hash))
+    })?;
+    let mut emitted_iter = emitted.into_iter();
+    let (mut main_canon, main_hash) =
+        emitted_iter.next().ok_or_else(|| CliError::new("missing emitted main module"))?;
     let shared_emitted = match &plan.shared {
         Some(shared_plan) => {
-            let bytes = emit_module_with_names(&parsed, shared_plan, pre_opt)?;
-            let hash = chunk_hash_hex(SHARED_CHUNK_NAME, &bytes);
+            let (bytes, hash) =
+                emitted_iter.next().ok_or_else(|| CliError::new("missing emitted shared module"))?;
             let file = format_chunk_filename(SHARED_CHUNK_NAME, &hash, chunk_tag);
             Some((shared_plan, bytes, hash, file))
         }
         None => None,
     };
-
     let mut chunks_emitted = Vec::with_capacity(plan.chunks.len());
-    for chunk_plan in &plan.chunks {
-        let bytes = emit_module_with_names(&parsed, chunk_plan, pre_opt)?;
-        let hash = chunk_hash_hex(&chunk_plan.name, &bytes);
+    for (chunk_plan, (bytes, hash)) in plan.chunks.iter().zip(emitted_iter) {
         let file = format_chunk_filename(&chunk_plan.name, &hash, chunk_tag);
         chunks_emitted.push((chunk_plan, bytes, hash, file));
     }
@@ -241,7 +270,8 @@ pub fn split_wasm_bytes_with_tag(
     // 3. Stamp `rune_build_id` into `main.wasm` ONLY; keep chunks strictly content-addressed.
     let mut files = BTreeMap::new();
     let main_file = "main.wasm".to_string();
-    let main_stamped = stamp_build_id(&main_canon, &build_id, MAIN_MODULE_NAME)?;
+    append_build_id_validated_in_place(&mut main_canon, &build_id);
+    let main_stamped = main_canon;
     let brotli_sizes = {
         let mut payloads = Vec::with_capacity(
             1 + usize::from(shared_emitted.is_some()) + chunks_emitted.len(),
@@ -331,7 +361,7 @@ pub fn split_wasm_file_with_tag(
             input.display()
         ))
     })?;
-    let output = split_wasm_bytes_with_tag(&bytes, pre_opt, chunk_tag)?;
+    let output = split_wasm_owned_with_tag(bytes, pre_opt, chunk_tag)?;
 
     fs::create_dir_all(out_dir).map_err(|err| {
         error_fmt(format_args!(
