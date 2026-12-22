@@ -228,7 +228,9 @@ fn note_largest_and_big_alloc(shard: &Shard, size: usize, delta: i64) {
     }
 }
 
-#[inline]
+// Keep the three `GlobalAlloc` accounting hooks outlined (and not `#[cold]`) so ThinLTO does not
+// duplicate TLS and shard updates into every allocation, reallocation, and `Drop` caller.
+#[inline(never)]
 fn on_alloc(size: usize) {
     let res = THREAD_COUNTERS.try_with(|c| {
         let raw = c.shard.get() as usize;
@@ -260,7 +262,7 @@ fn on_alloc_fallback(size: usize) {
     note_largest_and_big_alloc(shard, size, delta);
 }
 
-#[inline]
+#[inline(never)]
 fn on_dealloc(size: usize) {
     let res = THREAD_COUNTERS.try_with(|c| {
         let raw = c.shard.get() as usize;
@@ -294,7 +296,7 @@ fn on_dealloc_fallback(size: usize) {
     }
 }
 
-#[inline]
+#[inline(never)]
 fn on_realloc(old_size: usize, new_size: usize) {
     let res = THREAD_COUNTERS.try_with(|c| {
         let raw = c.shard.get() as usize;
