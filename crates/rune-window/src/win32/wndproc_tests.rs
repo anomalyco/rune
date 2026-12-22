@@ -43,13 +43,13 @@ use super::pointer::{
 use super::state::{PendingOsDrag, WindowFlags, WindowState};
 use super::window::{Win32Window, normalize_drag_threshold, pack_points, system_drag_threshold};
 
-struct WndProcTestLoop {
-    active: Win32ActiveLoop,
+pub(super) struct WndProcTestLoop {
+    pub(super) active: Win32ActiveLoop,
     hwnds: Vec<HWND>,
 }
 
 impl WndProcTestLoop {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         // SAFETY: `GetCurrentThreadId` takes no arguments.
         let thread_id = unsafe { GetCurrentThreadId() };
         let thread_msg_target = create_event_target_window();
@@ -64,7 +64,7 @@ impl WndProcTestLoop {
         Self { active, hwnds: Vec::new() }
     }
 
-    fn create_window(&mut self, attrs: WindowAttributes) -> Win32Window {
+    pub(super) fn create_window(&mut self, attrs: WindowAttributes) -> Win32Window {
         let win = Win32Window::new(&self.active, attrs.with_visible(false).with_active(false))
             .expect("live Win32 test window creation failed");
         self.hwnds.push(win.hwnd());
@@ -97,7 +97,7 @@ impl Drop for WndProcTestLoop {
     }
 }
 
-struct HandlerGuard<'a>(&'a EventLoopRunner);
+pub(super) struct HandlerGuard<'a>(pub(super) &'a EventLoopRunner);
 impl Drop for HandlerGuard<'_> {
     fn drop(&mut self) { self.0.clear_event_handler(); }
 }

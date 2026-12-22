@@ -354,7 +354,12 @@ pub(crate) unsafe fn public_window_callback_inner(
                 result = ProcResult::DefWindowProc(wparam);
             }
             WM_DESTROY => {
-                userdata.window_state_lock().pending_drag = None;
+                {
+                    let mut state = userdata.window_state_lock();
+                    state.pending_drag = None;
+                    state.active_pointer_down = None;
+                    state.promoted_drag_pointer = None;
+                }
                 MouseProperties::release_os_cursor_for_destroy(&userdata.window_state);
                 userdata.send_window_event(window_id, WindowEvent::Destroyed);
                 result = ProcResult::Value(0);
