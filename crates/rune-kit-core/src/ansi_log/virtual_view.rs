@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rune::{El, GrowthSpec, ScrollSpec, StateRef, TextHighlight, col, memo, row};
 
 use super::view::{AnsiViewOpts, impl_ansi_view_builders};
-use super::{AnsiLine, AnsiLog, format_row_key};
+use super::{AnsiLine, AnsiLog};
 use crate::syntax::hash_of;
 use crate::{Kit, ScrollBar};
 
@@ -16,10 +16,9 @@ type LineHighlightsFn<S> = Rc<dyn Fn(&S, usize) -> Vec<TextHighlight>>;
 type AtBottomFn<S> = Rc<dyn Fn(&mut S, bool)>;
 
 /// Formats a monotonic log row key (`"l-{seq}"`) into a 22-byte stack buffer (`"l-"` plus up to
-/// 20 decimal digits of `u64::MAX`, zero heap allocation) and passes it to `emit`.
+/// 20 decimal digits of `u64::MAX`, zero heap allocation) and returns the formatted suffix.
 #[inline]
-fn with_row_key(mut seq: u64, emit: &mut dyn FnMut(&str)) {
-    let mut buf = [0u8; 22];
+pub(super) fn format_row_key_stack(mut seq: u64, buf: &mut [u8; 22]) -> &str {
     let mut start = buf.len();
     loop {
         start -= 1;
@@ -32,7 +31,7 @@ fn with_row_key(mut seq: u64, emit: &mut dyn FnMut(&str)) {
     start -= 2;
     buf[start] = b'l';
     buf[start + 1] = b'-';
-    emit(std::str::from_utf8(&buf[start..]).expect("ascii row key"));
+    std::str::from_utf8(&buf[start..]).expect("ascii row key")
 }
 
 fn next_stream_id() -> u64 {
@@ -184,7 +183,8 @@ impl<S: 'static> LogView<S> {
                 r.line_px,
                 move |st: StateRef<'_>, i, emit| {
                     let seq = st.cast::<S>().and_then(|s| key_get(s).line(i)).map_or(i as u64, AnsiLine::seq);
-                    with_row_key(seq, emit);
+                    let mut key_buf = [0u8; 22];
+                    emit(format_row_key_stack(seq, &mut key_buf));
                 },
                 move |st: StateRef<'_>, i| {
                     let Some(st) = st.cast::<S>() else {
@@ -200,14 +200,16 @@ impl<S: 'static> LogView<S> {
                     let display_idx = row_look.first_line.map(|_| i);
                     if let Some(hl_fn) = &line_hl {
                         if let Some(ver) = hl_ver {
-                            let row_key = format_row_key(line.seq());
+                            let mut key_buf = [0u8; 22];
+                            let row_key = format_row_key_stack(line.seq(), &mut key_buf);
                             let memo_ver = (stream_id, line.revision(), row_look.hash, active_col, display_idx, i, ver);
                             memo(row_key, memo_ver, || row_look.build_row(line, i, hl_fn(st, i)))
                         } else {
                             row_look.build_row(line, i, hl_fn(st, i))
                         }
                     } else {
-                        let row_key = format_row_key(line.seq());
+                        let mut key_buf = [0u8; 22];
+                        let row_key = format_row_key_stack(line.seq(), &mut key_buf);
                         let memo_ver = (stream_id, line.revision(), row_look.hash, active_col, display_idx);
                         memo(row_key, memo_ver, || row_look.build_row(line, i, Vec::new()))
                     }
