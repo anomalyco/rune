@@ -247,6 +247,7 @@ impl Pool {
             timer: Mutex::new(TimerState {
                 pending: BinaryHeap::new(),
                 next_seq: 0,
+                next_gen: 0,
                 thread: TimerThread::Stopped,
             }),
             timer_cond: Condvar::new(),
@@ -306,7 +307,7 @@ impl Pool {
 
     #[cfg(test)]
     fn timer_running(&self) -> bool {
-        self.lock_timer().thread == TimerThread::Running
+        matches!(self.lock_timer().thread, TimerThread::Running(_))
     }
 
     #[cfg(test)]

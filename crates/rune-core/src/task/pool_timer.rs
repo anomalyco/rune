@@ -42,22 +42,24 @@ impl Ord for DelayedJob {
 }
 
 /// Lifecycle state of the pool's single lazy timer thread.
+///
+/// Active reservations carry a monotonic `u64` generation from `TimerState::next_gen` so a
+/// late-waking or unwinding worker from an aborted spawn cannot match or clobber a newer
+/// reservation (ABA).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TimerThread {
     /// No timer thread is running or being spawned.
     Stopped,
-    /// One caller (or unwind respawn) owns timer-thread creation and has released `self.timer`
-    /// while invoking `std::thread::Builder::spawn` until it commits `Running` or rolls back to
-    /// `Stopped`. Concurrent callers enqueue into `pending` without spawning a second thread, and
-    /// the newly spawned worker stays parked instead of taking `TimerAction::Stop`.
-    Spawning,
-    /// The worker launched by the active `Spawning` owner unwound before the owner re-locked
-    /// `self.timer` to commit `Running`. Keeps reservation ownership exclusive until the owner
-    /// observes it, preventing a concurrent caller from racing into `Spawning` (ABA).
-    SpawnExited,
-    /// One live timer thread owns `pending` until it retires via `TimerAction::Stop` or unwinds
-    /// through `TimerGuard`.
-    Running,
+    /// Reservation `id` owns timer-thread creation and has released `self.timer` while invoking
+    /// `std::thread::Builder::spawn`. Concurrent callers wait on `timer_cond` (unlocked), and the
+    /// worker for `id` stays parked until `id` transitions to `Running(id)` or is aborted.
+    Spawning(u64),
+    /// The worker launched for reservation `id` unwound before its owner committed `Running(id)`.
+    /// Keeps reservation ownership exclusive until that owner observes it.
+    SpawnExited(u64),
+    /// One live timer thread for reservation `id` owns `pending` until it retires via
+    /// `TimerAction::Stop` or unwinds through `TimerGuard`.
+    Running(u64),
 }
 
 /// Pure decision returned by [`next_timer_action`] for the timer thread loop.
@@ -87,14 +89,25 @@ pub(super) fn next_timer_action(
 pub(super) struct TimerState {
     pub(super) pending: BinaryHeap<DelayedJob>,
     pub(super) next_seq: u64,
+    pub(super) next_gen: u64,
     pub(super) thread: TimerThread,
 }
 
-fn spawn_timer_thread_with(pool: PoolHandle, allow_replace: bool) -> std::io::Result<()> {
+fn alloc_gen(t: &mut TimerState) -> u64 {
+    let id = t.next_gen;
+    t.next_gen = t.next_gen.wrapping_add(1);
+    id
+}
+
+fn spawn_timer_thread_with(
+    pool: PoolHandle,
+    id: u64,
+    allow_replace: bool,
+) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("rune-timer".into())
         .stack_size(TIMER_STACK)
-        .spawn(move || pool.timer_worker(allow_replace))
+        .spawn(move || pool.timer_worker(id, allow_replace))
         .map(drop)
 }
 
@@ -104,10 +117,27 @@ fn push_delayed(t: &mut TimerState, due: crate::time::Instant, job: Job) {
     t.pending.push(DelayedJob { due, seq, job });
 }
 
-/// Releases the `TimerThread::Spawning` reservation if thread creation or a rejected job's `Drop`
-/// unwinds before the spawner commits `Running` or rolls back to `Stopped`.
+fn release_spawn_reservation(pool: &Pool, reservation: &mut TimerSpawnGuard<'_>) {
+    let notify = {
+        let mut t = pool.lock_timer();
+        let release = t.thread == TimerThread::Spawning(reservation.id)
+            || t.thread == TimerThread::SpawnExited(reservation.id);
+        if release {
+            t.thread = TimerThread::Stopped;
+        }
+        reservation.disarm();
+        release
+    };
+    if notify {
+        pool.timer_cond.notify_all();
+    }
+}
+
+/// Releases the `TimerThread::Spawning(id)` reservation if thread creation unwinds before the
+/// spawner commits `Running(id)` or rolls back to `Stopped`.
 struct TimerSpawnGuard<'a> {
     pool: &'a Pool,
+    id: u64,
     armed: bool,
 }
 
@@ -122,18 +152,15 @@ impl Drop for TimerSpawnGuard<'_> {
         if !self.armed {
             return;
         }
-        let notify = {
-            let mut t = self.pool.lock_timer();
-            let release = matches!(t.thread, TimerThread::Spawning | TimerThread::SpawnExited);
-            if release {
-                t.thread = TimerThread::Stopped;
-            }
-            release
-        };
-        if notify {
-            self.pool.timer_cond.notify_all();
-        }
+        let pool = self.pool;
+        release_spawn_reservation(pool, self);
     }
+}
+
+enum CommitResult {
+    Committed,
+    Retry { job: Job, next_id: u64 },
+    Aborted(Job),
 }
 
 /// Registration state of a single `rune-timer` thread tracked by `TimerGuard` across unwinds.
@@ -150,40 +177,66 @@ enum TimerGuardState {
 /// replacement outside `self.timer` when pending delayed jobs remain.
 struct TimerGuard {
     pool: PoolHandle,
+    id: u64,
     state: TimerGuardState,
 }
 
 impl TimerGuard {
-    fn drop_with(&mut self, spawn: impl FnMut(PoolHandle, bool) -> std::io::Result<()>) {
+    fn drop_with(&mut self, mut spawn: impl FnMut(PoolHandle, u64, bool) -> std::io::Result<()>) {
         let TimerGuardState::Armed { allow_replace } = self.state else {
             return;
         };
         self.state = TimerGuardState::Disarmed;
-        let spawn_replacement = {
+        let replacement_id = {
             let mut t = self.pool.lock_timer();
             match t.thread {
-                TimerThread::Spawning => {
-                    t.thread = TimerThread::SpawnExited;
-                    false
+                TimerThread::Spawning(cur) if cur == self.id => {
+                    t.thread = TimerThread::SpawnExited(self.id);
+                    None
                 }
-                TimerThread::Running => {
+                TimerThread::Running(cur) if cur == self.id => {
                     if allow_replace && !t.pending.is_empty() {
-                        t.thread = TimerThread::Spawning;
-                        true
+                        let next_id = alloc_gen(&mut t);
+                        t.thread = TimerThread::Spawning(next_id);
+                        Some(next_id)
                     } else {
                         t.thread = TimerThread::Stopped;
-                        false
+                        None
                     }
                 }
-                TimerThread::Stopped | TimerThread::SpawnExited => false,
+                _ => None,
             }
         };
-        if spawn_replacement {
-            let reservation = TimerSpawnGuard {
-                pool: &self.pool,
-                armed: true,
-            };
-            self.pool.spawn_reserved_handoff(reservation, spawn);
+        let Some(next_id) = replacement_id else {
+            return;
+        };
+        let mut reservation = TimerSpawnGuard {
+            pool: &self.pool,
+            id: next_id,
+            armed: true,
+        };
+        match spawn(self.pool.clone(), next_id, false) {
+            Ok(()) => {
+                let notify = {
+                    let mut t = self.pool.lock_timer();
+                    reservation.disarm();
+                    match t.thread {
+                        TimerThread::Spawning(cur) if cur == next_id => {
+                            t.thread = TimerThread::Running(next_id);
+                            true
+                        }
+                        TimerThread::SpawnExited(cur) if cur == next_id => {
+                            t.thread = TimerThread::Stopped;
+                            true
+                        }
+                        _ => false,
+                    }
+                };
+                if notify {
+                    self.pool.timer_cond.notify_all();
+                }
+            }
+            Err(_) => release_spawn_reservation(&self.pool, &mut reservation),
         }
     }
 }
@@ -211,7 +264,7 @@ impl PoolHandle {
         name: TaskName,
         delay: Duration,
         work: Box<dyn FnOnce() + Send>,
-        mut spawn: impl FnMut(PoolHandle, bool) -> std::io::Result<()>,
+        mut spawn: impl FnMut(PoolHandle, u64, bool) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if delay.is_zero() {
             return self.run(name, work);
@@ -222,76 +275,75 @@ impl PoolHandle {
                 "timer delay overflows Instant",
             ));
         };
-        let handle = {
+        let (handle, id) = {
             let mut t = self.lock_timer();
-            if t.thread != TimerThread::Stopped {
-                let notify = t.thread == TimerThread::Running
-                    && t.pending.peek().is_none_or(|top| due < top.due);
-                push_delayed(&mut t, due, (name, work));
-                drop(t);
-                if notify {
-                    self.timer_cond.notify_one();
+            loop {
+                match t.thread {
+                    TimerThread::Running(_) => {
+                        let notify = t.pending.peek().is_none_or(|top| due < top.due);
+                        push_delayed(&mut t, due, (name, work));
+                        drop(t);
+                        if notify {
+                            self.timer_cond.notify_one();
+                        }
+                        return Ok(());
+                    }
+                    TimerThread::Stopped => {
+                        let id = alloc_gen(&mut t);
+                        t.thread = TimerThread::Spawning(id);
+                        break (self.clone(), id);
+                    }
+                    TimerThread::Spawning(_) | TimerThread::SpawnExited(_) => {
+                        // Release `self.timer` while another thread is creating `rune-timer`, and
+                        // accept this job only once a live `Running(id)` worker is committed so a
+                        // failed spawn never strands an accepted timer in `pending`.
+                        t = self.timer_cond.wait(t).unwrap_or_else(|e| e.into_inner());
+                    }
                 }
-                return Ok(());
             }
-            // Reserve creation and release `self.timer` before spawning so concurrent callers can
-            // enqueue without waiting on OS thread creation, and spawn failure drops `work`
-            // strictly outside `self.timer`.
-            t.thread = TimerThread::Spawning;
-            self.clone()
         };
         let mut reservation = TimerSpawnGuard {
             pool: self,
+            id,
             armed: true,
         };
-        match spawn(handle, true) {
-            Ok(()) => {
-                let Some(job) =
-                    self.commit_spawned_job(&mut reservation, due, (name, work), true)
-                else {
-                    self.timer_cond.notify_one();
-                    return Ok(());
-                };
-                // The newly spawned worker unwound before `Running` was committed; attempt one
-                // bounded replacement outside `self.timer` with `allow_replace = false`.
-                match spawn(self.clone(), false) {
-                    Ok(()) => {
-                        let Some(rejected) =
-                            self.commit_spawned_job(&mut reservation, due, job, false)
-                        else {
-                            self.timer_cond.notify_one();
-                            return Ok(());
-                        };
-                        drop(rejected);
-                        Err(std::io::Error::other("rune-timer exited before starting"))
-                    }
+        match spawn(handle, id, true) {
+            Ok(()) => match self.commit_spawned_job(&mut reservation, due, (name, work), true) {
+                CommitResult::Committed => {
+                    self.timer_cond.notify_all();
+                    Ok(())
+                }
+                CommitResult::Retry { job, next_id } => match spawn(self.clone(), next_id, false) {
+                    Ok(()) => match self.commit_spawned_job(&mut reservation, due, job, false) {
+                        CommitResult::Committed => {
+                            self.timer_cond.notify_all();
+                            Ok(())
+                        }
+                        CommitResult::Aborted(rejected)
+                        | CommitResult::Retry { job: rejected, .. } => {
+                            self.timer_cond.notify_all();
+                            drop(rejected);
+                            Err(std::io::Error::other("rune-timer exited before starting"))
+                        }
+                    },
                     Err(error) => {
-                        self.release_spawn_reservation(&mut reservation);
+                        release_spawn_reservation(self, &mut reservation);
                         drop(job);
                         Err(error)
                     }
+                },
+                CommitResult::Aborted(rejected) => {
+                    self.timer_cond.notify_all();
+                    drop(rejected);
+                    Err(std::io::Error::other("rune-timer exited before starting"))
                 }
-            }
+            },
             Err(error) => {
-                // Drop the rejected closure strictly outside `self.timer` so a re-entrant `Drop`
-                // cannot deadlock this mutex; `reservation` stays armed in case `Drop` unwinds.
+                // Release `Spawning(id) -> Stopped` and wake waiters before dropping `work`
+                // outside `self.timer`, so a re-entrant `run_after` in `Drop` observes `Stopped`
+                // instead of deadlocking while waiting on its own `Spawning(id)` reservation.
+                release_spawn_reservation(self, &mut reservation);
                 drop(work);
-                let needs_handoff = {
-                    let mut t = self.lock_timer();
-                    if t.pending.is_empty() {
-                        t.thread = TimerThread::Stopped;
-                        reservation.disarm();
-                        false
-                    } else {
-                        // A concurrent (or re-entrant `Drop`) caller enqueued while `Spawning`;
-                        // keep the reservation for one unlocked handoff spawn so it is not
-                        // stranded by a transient spawn failure.
-                        true
-                    }
-                };
-                if needs_handoff {
-                    self.spawn_reserved_handoff(reservation, spawn);
-                }
                 Err(error)
             }
         }
@@ -303,74 +355,49 @@ impl PoolHandle {
         due: crate::time::Instant,
         job: Job,
         retry_on_exit: bool,
-    ) -> Option<Job> {
+    ) -> CommitResult {
         let mut t = self.lock_timer();
-        if t.thread == TimerThread::Spawning {
-            t.thread = TimerThread::Running;
+        if t.thread == TimerThread::Spawning(reservation.id) {
+            t.thread = TimerThread::Running(reservation.id);
             push_delayed(&mut t, due, job);
             reservation.disarm();
-            return None;
+            return CommitResult::Committed;
         }
-        // Only the active reservation holder leaves `Spawning` (aside from its worker setting
-        // `SpawnExited` on startup unwind), so re-arming `Spawning` remains exclusive on retry.
-        debug_assert_eq!(t.thread, TimerThread::SpawnExited);
-        if retry_on_exit {
-            t.thread = TimerThread::Spawning;
-        } else {
+        debug_assert_eq!(t.thread, TimerThread::SpawnExited(reservation.id));
+        if retry_on_exit && t.thread == TimerThread::SpawnExited(reservation.id) {
+            let next_id = alloc_gen(&mut t);
+            t.thread = TimerThread::Spawning(next_id);
+            reservation.id = next_id;
+            return CommitResult::Retry { job, next_id };
+        }
+        if t.thread == TimerThread::SpawnExited(reservation.id) {
             t.thread = TimerThread::Stopped;
-            reservation.disarm();
         }
-        Some(job)
-    }
-
-    fn release_spawn_reservation(&self, reservation: &mut TimerSpawnGuard<'_>) {
-        let mut t = self.lock_timer();
-        t.thread = TimerThread::Stopped;
         reservation.disarm();
+        CommitResult::Aborted(job)
     }
 
-    fn spawn_reserved_handoff(
-        &self,
-        mut reservation: TimerSpawnGuard<'_>,
-        mut spawn: impl FnMut(PoolHandle, bool) -> std::io::Result<()>,
+    fn timer_worker(self, id: u64, allow_replace: bool) {
+        self.timer_worker_with_startup(id, allow_replace, || {});
+    }
+
+    fn timer_worker_with_startup(
+        self,
+        id: u64,
+        allow_replace: bool,
+        before_register: impl FnOnce(),
     ) {
-        let notify = match spawn(self.clone(), false) {
-            Ok(()) => {
-                let mut t = self.lock_timer();
-                let started = t.thread == TimerThread::Spawning;
-                t.thread = if started {
-                    TimerThread::Running
-                } else {
-                    TimerThread::Stopped
-                };
-                reservation.disarm();
-                started
-            }
-            Err(_) => {
-                self.release_spawn_reservation(&mut reservation);
-                false
-            }
-        };
-        if notify {
-            self.timer_cond.notify_one();
-        }
-    }
-
-    fn timer_worker(self, allow_replace: bool) {
-        self.timer_worker_with_startup(allow_replace, || {});
-    }
-
-    fn timer_worker_with_startup(self, allow_replace: bool, before_register: impl FnOnce()) {
         let mut guard = TimerGuard {
             pool: self.clone(),
+            id,
             state: TimerGuardState::Armed { allow_replace },
         };
         before_register();
         let mut t = self.lock_timer();
-        while t.thread == TimerThread::Spawning {
+        while t.thread == TimerThread::Spawning(id) {
             t = self.timer_cond.wait(t).unwrap_or_else(|e| e.into_inner());
         }
-        if t.thread != TimerThread::Running {
+        if t.thread != TimerThread::Running(id) {
             guard.state = TimerGuardState::Disarmed;
             return;
         }
