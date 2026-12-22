@@ -11,6 +11,8 @@ use crate::lock::lock;
 #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
 use crate::native_surface::Orient;
 use crate::native_surface::{ByteFrame, Format, NativeSurface, PlaneRecycler};
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+use std::collections::TryReserveError;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
@@ -135,6 +137,16 @@ fn alloc_plane(size: usize) -> Vec<u8> {
     if size == 0 { Vec::new() } else { Vec::with_capacity(size) }
 }
 
+#[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+#[inline]
+fn try_alloc_plane(size: usize) -> Result<Vec<u8>, TryReserveError> {
+    let mut buf = Vec::new();
+    if size > 0 {
+        buf.try_reserve_exact(size)?;
+    }
+    Ok(buf)
+}
+
 /// Per-pipeline bounded pool of reusable CPU plane `Vec<u8>` allocations.
 ///
 /// Allocates zero plane memory until [`Self::acquire_frame`] is called (so zero-copy dmabuf
@@ -178,17 +190,11 @@ impl PlaneBufferPool {
         }
     }
 
-    /// Acquires two plane buffers (empty when `sizes[i] == 0`) for a frame with layout `key` and
-    /// returns the generation-tagged recycler to attach to the produced [`PooledByteFrame`].
-    ///
-    /// When `key` or `max_plane_bytes` changes, all currently idle buffers are cleared (dropped
-    /// outside the pool lock) and the generation advances so late-dropping buffers from the prior
-    /// layout are discarded instead of retained.
-    pub(crate) fn acquire_frame(
+    fn take_cached_frame(
         &self,
         key: FramePoolKey,
         sizes: [usize; 2],
-    ) -> ([Vec<u8>; 2], Arc<dyn PlaneRecycler>) {
+    ) -> ([Option<Vec<u8>>; 2], Arc<dyn PlaneRecycler>) {
         let max_plane_bytes = sizes[0].max(sizes[1]);
         let (drained, b0, b1, recycler) = {
             let mut inner = lock(&self.inner);
@@ -217,9 +223,44 @@ impl PlaneBufferPool {
             (drained, b0, b1, recycler)
         };
         drop(drained);
+        ([b0, b1], recycler)
+    }
+
+    /// Acquires two plane buffers (empty when `sizes[i] == 0`) for a frame with layout `key` and
+    /// returns the generation-tagged recycler to attach to the produced [`PooledByteFrame`].
+    ///
+    /// When `key` or `max_plane_bytes` changes, all currently idle buffers are cleared (dropped
+    /// outside the pool lock) and the generation advances so late-dropping buffers from the prior
+    /// layout are discarded instead of retained.
+    pub(crate) fn acquire_frame(
+        &self,
+        key: FramePoolKey,
+        sizes: [usize; 2],
+    ) -> ([Vec<u8>; 2], Arc<dyn PlaneRecycler>) {
+        let ([b0, b1], recycler) = self.take_cached_frame(key, sizes);
         let p0 = b0.unwrap_or_else(|| alloc_plane(sizes[0]));
         let p1 = b1.unwrap_or_else(|| alloc_plane(sizes[1]));
         ([p0, p1], recycler)
+    }
+
+    /// Fallible variant of [`Self::acquire_frame`] that reserves missing plane buffers with
+    /// [`Vec::try_reserve_exact`] instead of aborting on allocation failure.
+    #[cfg(any(all(target_os = "windows", feature = "windows-media"), test))]
+    pub(crate) fn try_acquire(
+        &self,
+        key: FramePoolKey,
+        sizes: [usize; 2],
+    ) -> Result<([Vec<u8>; 2], Arc<dyn PlaneRecycler>), TryReserveError> {
+        let ([b0, b1], recycler) = self.take_cached_frame(key, sizes);
+        let p0 = match b0 {
+            Some(buf) => buf,
+            None => try_alloc_plane(sizes[0])?,
+        };
+        let p1 = match b1 {
+            Some(buf) => buf,
+            None => try_alloc_plane(sizes[1])?,
+        };
+        Ok(([p0, p1], recycler))
     }
 
     /// Invalidates the active CPU-frame generation and drains all currently idle plane buffers

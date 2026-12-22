@@ -94,7 +94,9 @@ fn acquire_planes(
                 height,
                 format,
             };
-            let (planes, recycler) = pool.acquire_frame(key, sizes);
+            let (planes, recycler) = pool
+                .try_acquire(key, sizes)
+                .map_err(|_| "camera frame allocation failed".to_owned())?;
             Ok((planes, Some(recycler)))
         }
         None => Ok((

@@ -156,6 +156,29 @@ fn push_oriented_to_recycles_upright_and_rotated_packed_frames() {
     assert_eq!(nv12_pool.pooled_planes(), 0);
 }
 
+#[test]
+fn try_acquire_reuses_and_returns_err_on_overflow() {
+    let pool = PlaneBufferPool::new();
+    let ([p0, empty0], recycler0) = pool.try_acquire(bgra_key(4, 4), [64, 0]).unwrap();
+    let ptr0 = p0.as_ptr().addr();
+    let cap0 = p0.capacity();
+    assert!(cap0 >= 64);
+    assert_eq!(empty0.capacity(), 0);
+    recycler0.recycle([p0, empty0]);
+    assert_eq!(pool.pooled_planes(), 1);
+
+    let ([p1, empty1], recycler1) = pool.try_acquire(bgra_key(4, 4), [64, 0]).unwrap();
+    assert_eq!(p1.as_ptr().addr(), ptr0);
+    assert_eq!(p1.capacity(), cap0);
+    assert_eq!(empty1.capacity(), 0);
+    recycler1.recycle([p1, empty1]);
+
+    assert!(pool.try_acquire(bgra_key(4, 4), [usize::MAX, 0]).is_err());
+    assert!(pool.try_acquire(bgra_key(4, 4), [0, usize::MAX]).is_err());
+    assert!(pool.try_acquire(bgra_key(4, 4), [64, usize::MAX]).is_err());
+    assert_eq!(pool.pooled_planes(), 0);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn multi_thread_return_and_reuse() {
@@ -164,16 +187,24 @@ fn multi_thread_return_and_reuse() {
     assert_send_sync::<PooledByteFrame>();
 
     let pool = std::sync::Arc::new(PlaneBufferPool::with_limits(4, 64 * 1024));
-    let mut ptrs = Vec::new();
-    let mut handles = Vec::new();
-    for i in 0..4u8 {
-        let frame = make_bgra(&pool, 8, 8, i);
-        ptrs.push(frame.as_frame().planes[0].as_ptr().addr());
-        handles.push(std::thread::spawn(move || {
-            assert_eq!(frame.as_frame().planes[0][0], i);
-            drop(frame);
-        }));
-    }
+    // Acquire all four frames before spawning so no worker can recycle a buffer before the next
+    // checkout completes.
+    let frames: Vec<_> = (0..4u8).map(|i| make_bgra(&pool, 8, 8, i)).collect();
+    let ptrs: Vec<_> = frames
+        .iter()
+        .map(|frame| frame.as_frame().planes[0].as_ptr().addr())
+        .collect();
+    assert_eq!(pool.pooled_planes(), 0);
+    let handles: Vec<_> = frames
+        .into_iter()
+        .enumerate()
+        .map(|(i, frame)| {
+            std::thread::spawn(move || {
+                assert_eq!(frame.as_frame().planes[0][0], i as u8);
+                drop(frame);
+            })
+        })
+        .collect();
     for handle in handles {
         handle.join().unwrap();
     }
