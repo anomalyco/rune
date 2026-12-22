@@ -173,14 +173,29 @@ impl fmt::Debug for StateRef<'_> {
 
 const STATE_MISMATCH: &str = "handler registered for a different state type than the app's";
 
+#[cold]
+#[inline(never)]
 #[track_caller]
-#[doc(hidden)] pub fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
-    s.cast::<S>().expect(STATE_MISMATCH)
+fn state_mismatch() -> ! {
+    panic!("{STATE_MISMATCH}")
 }
 
+#[inline(never)]
+#[track_caller]
+#[doc(hidden)] pub fn downcast<'a, S: 'static>(s: States<'a>) -> &'a mut S {
+    let Some(state) = s.cast::<S>() else {
+        state_mismatch();
+    };
+    state
+}
+
+#[inline(never)]
 #[track_caller]
 #[doc(hidden)] pub fn downcast_ref<'a, S: 'static>(s: StatesRef<'a>) -> &'a S {
-    s.cast::<S>().expect(STATE_MISMATCH)
+    let Some(state) = s.cast::<S>() else {
+        state_mismatch();
+    };
+    state
 }
 
 /// Pins an edit-access closure's signature, so Rust ties the returned borrow to the states.
