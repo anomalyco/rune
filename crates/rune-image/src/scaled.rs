@@ -211,6 +211,7 @@ impl RowDownsampler {
 
     /// Returns `true` if the next source row (`self.rows_fed`) has a non-zero weight in at least
     /// one output row visited by [`Self::accumulate_row`].
+    #[cfg_attr(not(any(feature = "png", all(not(all(target_arch = "wasm32", target_os = "unknown")), any(feature = "jpeg", feature = "exr")))), allow(dead_code))]
     #[inline]
     fn next_row_has_weight(&self) -> bool {
         let (sy, next_fed) = (self.rows_fed, self.rows_fed + 1);
