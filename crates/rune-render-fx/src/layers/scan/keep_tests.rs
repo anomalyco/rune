@@ -10,6 +10,7 @@ use bytemuck::Zeroable;
 use std::sync::Arc;
 
 use super::{LayersScanFxExt as _, LayersScanKeepFxExt as _, LayersScanKeepPrivFxExt as _};
+use crate::hash_bits::{LayerContentSig, hash_instances};
 use crate::layers::Disposition;
 use crate::{
     Blend, BlendMode, Instance, KIND_GLYPH, KIND_RECT, LAYER_SCROLL_FADE_BLUR_PARAM,
@@ -690,7 +691,14 @@ fn stationary_scroll_fade_blur_reuses_plan_on_prefix_edit_and_fails_closed_on_ch
             a.strips[3].as_ref().expect("bottom strip").src.identity,
         )
     };
-    let ids0 = strip_ids(&renderer);
+    let strip_sigs = |r: &Renderer| {
+        let a = r.layers_fx().scroll_fade_blur.get(1).expect("active sfb");
+        let (top, bot) = (a.strips[1].as_ref().expect("top"), a.strips[3].as_ref().expect("bot"));
+        assert!(top.skip_render && bot.skip_render);
+        (top.rendered_sig, bot.rendered_sig)
+    };
+    let (ids0, sigs0) = (strip_ids(&renderer), strip_sigs(&renderer));
+    assert_eq!((sigs0.0.expect("top sig").len, sigs0.1.expect("bot sig").len), (1, 0));
 
     // Frame 3: editing inside the earlier inline scope keeps the trailing ScrollFadeBlur plan and strips.
     scene[1].fill = [0.9, 0.4, 0.1, 1.0];
@@ -698,23 +706,44 @@ fn stationary_scroll_fade_blur_reuses_plan_on_prefix_edit_and_fails_closed_on_ch
     renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
     assert_eq!(renderer.layers_fx().prepares, prepares0, "prefix inline edit must keep stationary ScrollFadeBlur");
     assert_eq!(renderer.layer_stats().extra_passes, 0);
-    assert_eq!(strip_ids(&renderer), ids0);
+    assert_eq!((strip_ids(&renderer), strip_sigs(&renderer)), (ids0, sigs0));
 
-    // Fail-closed checks (active strip, previously empty strip, interior, marker, spatial_id).
+    // Frame 4: unpatched interior-only edit reuses plan, strips, and rendered_sig while refreshing hazards.
+    scene[5].fill = [0.8, 0.8, 0.8, 1.0];
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    assert!(!renderer.uploads.patched);
+    assert_eq!(renderer.layers_fx().prepares, prepares0, "interior edit must reuse stationary ScrollFadeBlur");
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    assert_eq!((strip_ids(&renderer), strip_sigs(&renderer)), (ids0, sigs0));
+    assert_eq!(renderer.layers.hazards.entries[0].content, LayerContentSig::Rendered { len: 5, hash: hash_instances(&scene[3..=7]) });
+
+    // Frame 5: patched-diff interior-only edit also reuses plan, strips, and rendered_sig.
+    scene[5].rect[0] += 12.0;
+    renderer.next_instances(4, Some(vec![5]), &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    assert!(renderer.uploads.patched);
+    assert_eq!(renderer.layers_fx().prepares, prepares0, "patched interior edit must reuse ScrollFadeBlur");
+    assert_eq!(renderer.layer_stats().extra_passes, 0);
+    assert_eq!((strip_ids(&renderer), strip_sigs(&renderer)), (ids0, sigs0));
+    let hazards_before = renderer.layers.hazards.entries.clone();
+    assert_eq!(hazards_before[0].content, LayerContentSig::Rendered { len: 5, hash: hash_instances(&scene[3..=7]) });
+
+    // Fail-closed checks (inside strip, leaving strip, entering empty strip, marker, spatial_id).
     let mut top_edit = scene.clone();
     top_edit[4].fill = [0.5, 0.5, 0.0, 1.0];
     assert!(!renderer.try_keep_touched_layers(&top_edit, vp, &staging, 1));
     assert!(!renderer.try_keep_touched_layers(&top_edit, vp, &staging, 4));
 
+    let mut leaving_top = scene.clone();
+    leaving_top[4].rect[1] = 100.0;
+    assert!(!renderer.try_keep_touched_layers(&leaving_top, vp, &staging, 1));
+    assert!(!renderer.try_keep_touched_layers(&leaving_top, vp, &staging, 4));
+
     let mut into_empty_bottom = scene.clone();
     into_empty_bottom[6].rect[1] = 270.0;
     assert!(!renderer.try_keep_touched_layers(&into_empty_bottom, vp, &staging, 1));
     assert!(!renderer.try_keep_touched_layers(&into_empty_bottom, vp, &staging, 6));
-
-    let mut interior_edit = scene.clone();
-    interior_edit[5].fill = [0.8, 0.8, 0.8, 1.0];
-    assert!(!renderer.try_keep_touched_layers(&interior_edit, vp, &staging, 1));
-    assert!(!renderer.try_keep_touched_layers(&interior_edit, vp, &staging, 5));
 
     let mut marker_edit = scene.clone();
     marker_edit[3].fill[3] = 0.5;
@@ -723,15 +752,36 @@ fn stationary_scroll_fade_blur_reuses_plan_on_prefix_edit_and_fails_closed_on_ch
     let mut spatial_edit = scene.clone();
     spatial_edit[5] = spatial_edit[5].with_spatial_id(1);
     assert!(!renderer.try_keep_touched_layers(&spatial_edit, vp, &staging, 0));
+    assert!(!renderer.try_keep_touched_layers(&spatial_edit, vp, &staging, 5));
 
-    // Failed checks leave renderer state intact; unchanged scene still reuses the plan.
+    // Failed checks leave renderer hazards intact; unchanged & combined prefix+interior edits reuse.
+    assert_eq!(renderer.layers.hazards.entries, hazards_before);
     assert!(renderer.try_keep_touched_layers(&scene, vp, &staging, 1));
     assert_eq!(renderer.layers_fx().prepares, prepares0);
+    let mut prefix_and_interior = scene.clone();
+    prefix_and_interior[1].fill = [0.1, 0.2, 0.3, 1.0];
+    prefix_and_interior[5].fill = [0.3, 0.2, 0.1, 1.0];
+    assert!(renderer.try_keep_touched_layers(&prefix_and_interior, vp, &staging, 1));
+    assert_eq!(renderer.layers.hazards.entries[0].content, LayerContentSig::Rendered { len: 5, hash: hash_instances(&prefix_and_interior[3..=7]) });
 
-    // Frame 4: committing a strip edit triggers a full prepare.
-    renderer.next_instances(4, None, &top_edit);
+    // Frame 6: committing a strip edit triggers a full prepare; post-give_back(false) fails closed.
+    renderer.next_instances(5, None, &top_edit);
     renderer.prepare_ui(&device, &queue, &mut atlas, &top_edit, vp);
     assert_eq!(renderer.layers_fx().prepares, prepares0 + 1);
+    encode_and_confirm_layers(&renderer, &device, &queue);
+    renderer.next_instances(6, None, &top_edit);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &top_edit, vp);
+    encode_and_confirm_layers(&renderer, &device, &queue);
+    let prepares1 = renderer.layers_fx().prepares;
+    let mut resident = rune_core::HashMap::default();
+    let images = rune_image::pixels::ImageAtlas::default();
+    renderer.give_back(false, &mut resident, &images);
+    assert!(!renderer.layers_fx().scroll_fade_blur.has_targets());
+    assert!(!renderer.try_keep_touched_layers(&top_edit, vp, &staging, 5));
+    renderer.next_instances(7, None, &top_edit);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &top_edit, vp);
+    assert_eq!(renderer.layers_fx().prepares, prepares1 + 1);
+    assert!(renderer.layers_fx().scroll_fade_blur.has_targets());
 }
 
 #[test]
@@ -863,4 +913,84 @@ fn try_keep_translated_cached_layers_sets_any_kept_for_inline_only_overlap() {
         !renderer.try_keep_translated_cached_layers(&mutated, vp, &staging, scene.len()),
         "empty overlapping layer tail must still keep any_kept == false"
     );
+}
+
+#[test]
+fn scroll_fade_blur_interior_edit_defers_hazard_and_validates_nested_layers() {
+    crate::install_fx_bootstrap();
+    let Some((device, queue)) = test_device_and_queue() else { return };
+    crate::layers::register_layer_effects();
+    let Ok(mut renderer) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else { return };
+    let Ok(mut reference) = Renderer::try_new(&device, OFFSCREEN_FORMAT) else { return };
+    renderer.set_host_hooks(Some(Arc::new(LiveHostHooks)));
+    let mut atlas = rune_text::Atlas::new();
+    let vp = (400, 300);
+    let edge = ScrollFadeBlurEdge { strip_width_px: 24.0, sigma_edge_px: 4.0 };
+    let draw = LayerScrollFadeBlurDraw::new(
+        0, [0.0, 0.0, 260.0, 300.0], [ScrollFadeBlurEdge::default(), edge, ScrollFadeBlurEdge::default(), edge],
+    ).expect("active strips");
+    let mut sfb = Instance::begin_layer([0.0, 0.0, 260.0, 300.0], [0.0, 0.0, 260.0, 300.0], LayerSpec::default());
+    sfb.params[3] = LAYER_SCROLL_FADE_BLUR_PARAM;
+    sfb.uv = crate::pack_u64_f32(draw.state_hash);
+    let mut scene = vec![
+        sfb,
+        rect_inst([10.0, 4.0, 80.0, 14.0], [1.0, 0.0, 0.0, 1.0]),
+        rect_inst([40.0, 8.0, 80.0, 12.0], [0.0, 0.0, 1.0, 1.0]),
+        inline_layer([10.0, 100.0, 200.0, 80.0], [10.0, 100.0, 210.0, 180.0]),
+        rect_inst([20.0, 120.0, 40.0, 20.0], [0.0, 1.0, 0.0, 1.0]),
+        Instance::end_layer(),
+        Instance::end_layer(),
+        inline_layer([280.0, 0.0, 100.0, 300.0], [280.0, 0.0, 380.0, 300.0]),
+        rect_inst([290.0, 10.0, 20.0, 20.0], [0.5; 4]),
+        Instance::end_layer(),
+    ];
+    renderer.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    reference.set_layer_scroll_fade_blurs(std::slice::from_ref(&draw));
+    renderer.next_instances(1, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    encode_and_confirm_layers(&renderer, &device, &queue);
+    renderer.next_instances(2, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    let staging = renderer.uploads.staging(&device, &queue);
+    let prepares0 = renderer.layers_fx().prepares;
+    let hazards0 = renderer.layers.hazards.entries.clone();
+
+    // Reordering overlapping top-strip records, changing nested inline clip, or failing a later
+    // layer must all reject without partially mutating `renderer.layers.hazards`.
+    let mut reordered = scene.clone();
+    reordered.swap(1, 2);
+    assert!(!renderer.try_keep_touched_layers(&reordered, vp, &staging, 1));
+    let mut bad_nested = scene.clone();
+    bad_nested[3].clip[1] = 110.0;
+    bad_nested[4].fill = [0.7, 0.7, 0.1, 1.0];
+    assert!(!renderer.try_keep_touched_layers(&bad_nested, vp, &staging, 3));
+    let mut bad_trailing = scene.clone();
+    bad_trailing[4].fill = [0.7, 0.7, 0.1, 1.0];
+    bad_trailing[7].clip[1] = 10.0;
+    assert!(!renderer.try_keep_touched_layers(&bad_trailing, vp, &staging, 4));
+    assert_eq!(renderer.layers.hazards.entries, hazards0, "failed keep must not mutate hazards");
+
+    // Valid interior edit inside a nested inline scope keeps the plan and matches full prepare.
+    scene[4].fill = [0.2, 0.9, 0.6, 1.0];
+    renderer.next_instances(3, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    reference.prepare_layers(&device, &queue, &scene, vp);
+    assert_eq!(renderer.layers_fx().prepares, prepares0);
+    assert_inline_plan_parity(&renderer, &reference, "nested inline interior edit matches full prepare");
+
+    // Interior edit inside a nested isolated Render child must fail closed (not skipped by verified_end).
+    scene[3] = Instance::begin_layer(
+        [10.0, 100.0, 200.0, 80.0], [10.0, 100.0, 210.0, 180.0],
+        LayerSpec { opacity: 0.5, ..LayerSpec::default() },
+    );
+    renderer.next_instances(4, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    encode_and_confirm_layers(&renderer, &device, &queue);
+    renderer.next_instances(5, None, &scene);
+    renderer.prepare_ui(&device, &queue, &mut atlas, &scene, vp);
+    let hazards_render = renderer.layers.hazards.entries.clone();
+    let mut render_child_edit = scene.clone();
+    render_child_edit[4].fill = [0.9, 0.1, 0.4, 1.0];
+    assert!(!renderer.try_keep_touched_layers(&render_child_edit, vp, &staging, 4));
+    assert_eq!(renderer.layers.hazards.entries, hazards_render);
 }

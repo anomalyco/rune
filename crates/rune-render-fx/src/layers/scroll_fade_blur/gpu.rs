@@ -49,7 +49,7 @@ pub struct StripTarget {
     pub geom: StripGeometry,
     /// Cached composite bind groups for direct isolated child layers overlapping this strip.
     pub child_composites: Vec<ChildComposite>,
-    rendered_sig: Option<StripRenderSig>,
+    pub(in crate::layers) rendered_sig: Option<StripRenderSig>,
     pub skip_render: bool,
     pub(super) borrowed_read: AtomicBool,
 }

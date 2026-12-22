@@ -3,24 +3,77 @@
 
 #![forbid(unsafe_code)]
 
-use super::{clip_non_empty, floor_ceil_rect, intersect_clip};
-use crate::hash_bits::{LayerContentSig, hash_instances};
+use super::{clip_non_empty, floor_ceil_rect, intersect_clip, rect_covers};
+use crate::hash_bits::{LayerContentSig, LayerHazards, hash_instances};
 use crate::layers::cutout::InlineCutout;
 use crate::layers::plan::{Disposition, rect_of};
-use crate::layers::scroll_fade_blur::StripLayout;
+use crate::layers::scroll_fade_blur::{StripLayout, compute_strip_render_sig};
 use crate::layers::{Layers, policy};
 use crate::{Blend, Instance, LAYER_SCROLL_FADE_BLUR_PARAM, layer_blur, unpack_u64_f32};
 
-/// Returns `true` when an active, confirmed `Disposition::ScrollFadeBlur` scope overlapping
-/// `first_changed..` still has an unchanged opening marker, matching strip layout and textures,
-/// no nested effects, native surfaces, or spatial-node bindings, and a matching `begin..=end`
-/// `LayerContentSig::Rendered` hash in `renderer.layers.hazards`.
-///
-/// Interior-only edits (even outside active strip `cap_rect`s) fail closed here because
-/// `StripTarget::rendered_sig` is private to `scroll_fade_blur::gpu` and
-/// `compute_strip_render_sig` hashes the full `begin + 1..end` slice without `cap_rect`
-/// filtering. When `first_changed` falls inside an unpatched shadow diff's `begin..=end`, this
-/// exits in `O(1)` without rehashing the scope.
+/// Deferred `LayerContentSig::Rendered` refresh for a kept `ScrollFadeBlur` scope whose interior
+/// changed while every active strip signature stayed intact.
+#[derive(Clone, Copy)]
+pub(super) struct SfbHazardUpdate {
+    hazard_index: usize,
+    content: LayerContentSig,
+}
+
+/// Outcome of validating a stationary `Disposition::ScrollFadeBlur` scope.
+#[derive(Clone, Copy)]
+pub(super) enum ScrollFadeKeep {
+    /// Entire `begin..=end` slice matches `renderer.layers.hazards`; nested children are also
+    /// unchanged and may be skipped via `verified_end = l.end`.
+    Unchanged,
+    /// Every active strip's scoped `compute_strip_render_sig` matches `StripTarget::rendered_sig`
+    /// while at least one interior-only instance changed. Callers must keep validating nested
+    /// child layers and apply the deferred hazard refresh only after the full keep pass succeeds.
+    InteriorChanged(SfbHazardUpdate),
+}
+
+const SFB_UPDATE_STACK: usize = 8;
+
+/// Stack-backed buffer of deferred `ScrollFadeBlur` hazard refreshes (zero partial mutation if a
+/// later layer fails validation and triggers a full rebuild).
+pub(super) struct SfbHazardUpdates {
+    stack: [SfbHazardUpdate; SFB_UPDATE_STACK],
+    len: usize,
+    overflow: Vec<SfbHazardUpdate>,
+}
+
+impl SfbHazardUpdates {
+    #[inline]
+    pub(super) fn new() -> Self {
+        let empty = SfbHazardUpdate {
+            hazard_index: 0,
+            content: LayerContentSig::Rendered { len: 0, hash: (0, 0) },
+        };
+        Self { stack: [empty; SFB_UPDATE_STACK], len: 0, overflow: Vec::new() }
+    }
+
+    #[inline]
+    pub(super) fn push(&mut self, update: SfbHazardUpdate) {
+        if self.len < SFB_UPDATE_STACK {
+            self.stack[self.len] = update;
+            self.len += 1;
+        } else {
+            self.overflow.push(update);
+        }
+    }
+
+    #[inline]
+    pub(super) fn apply(self, hazards: &mut LayerHazards) {
+        for u in self.stack[..self.len].iter().chain(&self.overflow) {
+            hazards.entries[u.hazard_index].content = u.content;
+        }
+    }
+}
+
+/// Validates an active, confirmed `Disposition::ScrollFadeBlur` scope overlapping
+/// `first_changed..`, returning `Some(ScrollFadeKeep::Unchanged)` when `begin..=end` matches its
+/// recorded `LayerContentSig::Rendered` hash, or `Some(ScrollFadeKeep::InteriorChanged(_))` when
+/// only interior instances outside every active strip's `cap_rect` changed and the scope's opening
+/// marker covers `eff` so `vis`/`edges` remain invariant.
 pub(super) fn can_keep_stationary_scroll_fade_blur(
     renderer: &crate::Renderer,
     layers: &Layers,
@@ -29,24 +82,13 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
     instances: &[Instance],
     vp_clip: [f32; 4],
     first_changed: usize,
-) -> bool {
+) -> Option<ScrollFadeKeep> {
     let l = layers.plan[index];
     let start = l.begin as usize;
     let end = l.end as usize;
-    // `first_changed` is exact on unpatched `Baseline::Shadow` diffs (`0` may also be the
-    // conservative fallback in `prepare_frame_layers_impl`, so only fast-reject when `> 0`).
-    if !renderer.uploads.patched && first_changed > 0 && first_changed >= start {
-        return false;
-    }
-    let Some(sfb_idx) = l.scroll_fade_blur else {
-        return false;
-    };
-    let Some(draw) = renderer.layers.pending_scroll_fade_blurs.get(sfb_idx) else {
-        return false;
-    };
-    let Some(active) = layers.scroll_fade_blur.get(index) else {
-        return false;
-    };
+    let sfb_idx = l.scroll_fade_blur?;
+    let draw = renderer.layers.pending_scroll_fade_blurs.get(sfb_idx)?;
+    let active = layers.scroll_fade_blur.get(index)?;
     let inst = &instances[start];
     if l.cache.is_some()
         || l.free
@@ -81,7 +123,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
         || inst.layer_mips() != l.mips
         || layer_blur::sigma(inst.params[2]) != 0.0
     {
-        return false;
+        return None;
     }
     let r = inst.rect;
     let r_box = [r[0], r[1], r[0] + r[2], r[1] + r[3]];
@@ -90,7 +132,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
         || !r_box[3].is_finite()
         || !(r[2] >= 0.0 && r[3] >= 0.0)
     {
-        return false;
+        return None;
     }
     let c = intersect_clip(l.clip, l.limit);
     let eff = intersect_clip(c, vp_clip);
@@ -100,11 +142,11 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
         || l.vis.map(f32::to_bits) != l.edges.map(f32::to_bits)
         || rect_of(l.vis).map(f32::to_bits) != rect.map(f32::to_bits)
     {
-        return false;
+        return None;
     }
     let layout = StripLayout::from_draw(draw);
     if layout.active_count() == 0 || active.layout != layout {
-        return false;
+        return None;
     }
     let layer_fmt = renderer.layer_format();
     for edge in 0..4 {
@@ -113,6 +155,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
             (Some(geom), Some(st))
                 if st.geom == geom
                     && st.skip_render
+                    && st.rendered_sig.is_some()
                     && st.src.texture.format() == layer_fmt
                     && st.src.texture.width() > 0
                     && st.src.texture.height() > 0
@@ -124,7 +167,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
     }
     let ef = renderer.effects.partition_point(|(at, _)| *at <= l.begin);
     if renderer.effects.get(ef).is_some_and(|(at, _)| *at < l.end) {
-        return false;
+        return None;
     }
     #[cfg(feature = "media")]
     if let Some(s) = &renderer.surfaces
@@ -133,7 +176,7 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
             before > l.begin && before <= l.end
         })
     {
-        return false;
+        return None;
     }
     for (child_idx, child) in layers.plan.iter().enumerate().skip(index + 1) {
         if child.begin >= l.end {
@@ -148,10 +191,10 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
             || child.scroll_fade_blur.is_some()
             || child.fade_stops.is_some()
         {
-            return false;
+            return None;
         }
         let Some(disp) = layers.planner.dispositions.get(child_idx).copied() else {
-            return false;
+            return None;
         };
         match disp {
             Disposition::Skip | Disposition::Inline | Disposition::InlineCutout(_) => {}
@@ -166,23 +209,65 @@ pub(super) fn can_keep_stationary_scroll_fade_blur(
     }
     let hazards = &renderer.layers.hazards;
     if hazards.has_shader || hazards.non_finite || hazards.scopes.len() != hazards.entries.len() {
-        return false;
+        return None;
     }
     let Ok(h_idx) = hazards.scopes.binary_search_by_key(&l.begin, |&(b, _)| b) else {
-        return false;
+        return None;
     };
     if hazards.scopes[h_idx] != (l.begin, l.end) {
-        return false;
+        return None;
     }
     let LayerContentSig::Rendered { len, hash } = hazards.entries[h_idx].content else {
-        return false;
+        return None;
     };
-    let Some(slice) = instances.get(start..=end) else {
-        return false;
+    let slice = instances.get(start..=end)?;
+    if u64::from(len) != slice.len() as u64 || !slice.iter().all(|item| item.spatial_id() == 0) {
+        return None;
+    }
+    let bounds_stable = || {
+        rect_covers(r_box, eff)
+            && floor_ceil_rect(eff).map(f32::to_bits) == l.vis.map(f32::to_bits)
     };
-    u64::from(len) == slice.len() as u64
-        && slice.iter().all(|item| item.spatial_id() == 0)
-        && hash_instances(slice) == hash
+    let strips_match = || {
+        (0..4).all(|edge| match (layout.strips[edge], active.strips[edge].as_ref()) {
+            (None, None) => true,
+            (Some(geom), Some(st)) => {
+                let valid_bounds = geom.pass1_uniforms(draw.clip_rect).valid_bounds;
+                let cur = compute_strip_render_sig(
+                    renderer,
+                    index,
+                    &geom,
+                    valid_bounds,
+                    &draw.exempt_ranges,
+                    instances,
+                );
+                cur.is_some() && cur == st.rendered_sig
+            }
+            _ => false,
+        })
+    };
+    let interior_update = |new_hash| SfbHazardUpdate {
+        hazard_index: h_idx,
+        content: LayerContentSig::Rendered { len, hash: new_hash },
+    };
+    if first_changed > 0 && first_changed < start {
+        let new_hash = hash_instances(slice);
+        if new_hash == hash {
+            return Some(ScrollFadeKeep::Unchanged);
+        }
+        return (bounds_stable() && strips_match())
+            .then_some(ScrollFadeKeep::InteriorChanged(interior_update(new_hash)));
+    }
+    // Check scoped strip signatures before hashing `start..=end` so scroll and strip-dirty edits
+    // reject without running a full-slice hash.
+    if !strips_match() {
+        return None;
+    }
+    let new_hash = hash_instances(slice);
+    if new_hash == hash {
+        return Some(ScrollFadeKeep::Unchanged);
+    }
+    bounds_stable().then_some(ScrollFadeKeep::InteriorChanged(interior_update(new_hash)))
 }
 
 /// Returns `true` when an elided (`begin + 1 == end`), confirmed `Disposition::Tiled` layer
