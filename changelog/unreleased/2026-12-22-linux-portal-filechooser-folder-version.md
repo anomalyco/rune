@@ -1,0 +1,1 @@
+- Return a descriptive `FileDialogError` on Linux when opening a folder against an XDG desktop portal `FileChooser` older than version 3 (or without a valid `version` property), instead of silently showing a file-only picker; file open and save dialogs continue to skip the version probe.

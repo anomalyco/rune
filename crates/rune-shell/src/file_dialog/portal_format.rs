@@ -10,6 +10,26 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
+/// Minimum `org.freedesktop.portal.FileChooser` interface version required for the `directory`
+/// option on `OpenFile` (added in `xdg-desktop-portal` 1.8.0). Older v2 portals silently ignore
+/// `directory` and display a file-only picker.
+#[doc(hidden)] pub const FOLDER_MIN_VERSION: u32 = 3;
+
+/// Validates the `org.freedesktop.portal.FileChooser.version` property before opening a folder
+/// dialog. Both error strings include `"XDG desktop portal FileChooser"` so callers that treat an
+/// unsupported portal as unavailable can fall back to an in-app picker.
+#[doc(hidden)] pub fn check_folder_version(version: Option<u32>) -> Result<(), String> {
+    match version {
+        Some(v) if v >= FOLDER_MIN_VERSION => Ok(()),
+        Some(v) => Err(format!(
+            "XDG desktop portal FileChooser version {v} does not support folder selection (requires version {FOLDER_MIN_VERSION})"
+        )),
+        None => Err(format!(
+            "XDG desktop portal FileChooser does not advertise a valid version for folder selection (requires version {FOLDER_MIN_VERSION})"
+        )),
+    }
+}
+
 /// The portal's `parent_window`: the focused X11 window, else the focused Wayland window's
 /// xdg-foreign handle, else none.
 #[doc(hidden)] pub fn parent_window(xid: u32, wayland: Option<&str>) -> String {
@@ -264,4 +284,35 @@ use std::path::{Path, PathBuf};
         }
     }
     Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn check_folder_version_requires_v3_and_names_portal() {
+        for version in [3, 4, u32::MAX] {
+            assert_eq!(check_folder_version(Some(version)), Ok(()));
+        }
+        for version in [0, 1, 2] {
+            let err = check_folder_version(Some(version)).unwrap_err();
+            assert!(err.contains(&format!("version {version} ")), "missing version {version}: {err:?}");
+            assert!(
+                err.contains(&format!("version {FOLDER_MIN_VERSION}")),
+                "missing minimum version: {err:?}"
+            );
+            let lower = err.to_ascii_lowercase();
+            assert!(lower.contains("xdg desktop portal"), "missing portal marker: {err:?}");
+            assert!(lower.contains("portal filechooser"), "missing filechooser marker: {err:?}");
+        }
+        let missing = check_folder_version(None).unwrap_err();
+        assert!(
+            missing.contains(&format!("version {FOLDER_MIN_VERSION}")),
+            "missing minimum version: {missing:?}"
+        );
+        let lower = missing.to_ascii_lowercase();
+        assert!(lower.contains("xdg desktop portal"), "missing portal marker: {missing:?}");
+        assert!(lower.contains("portal filechooser"), "missing filechooser marker: {missing:?}");
+    }
 }
