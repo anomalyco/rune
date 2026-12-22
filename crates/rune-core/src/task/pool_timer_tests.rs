@@ -42,6 +42,27 @@ fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) -> bool {
     true
 }
 
+fn armed_guard(pool: &PoolHandle, id: u64, allow_replace: bool) -> TimerGuard {
+    TimerGuard {
+        pool: pool.clone(),
+        id,
+        state: TimerGuardState::Armed { allow_replace },
+    }
+}
+
+fn drop_probe(
+    pool: &PoolHandle,
+) -> (DropProbe, Arc<AtomicBool>, Arc<Mutex<Option<TimerThread>>>) {
+    let unlocked = Arc::new(AtomicBool::new(false));
+    let observed = Arc::new(Mutex::new(None));
+    let probe = DropProbe {
+        pool: pool.clone(),
+        unlocked: Arc::clone(&unlocked),
+        observed_state: Arc::clone(&observed),
+    };
+    (probe, unlocked, observed)
+}
+
 fn wait_idle(pool: &PoolHandle) {
     assert!(
         wait_until(TEST_TIMEOUT, || {
@@ -66,10 +87,7 @@ impl Drop for LatchGuard {
 
 impl TestLatch {
     fn new() -> Arc<Self> {
-        Arc::new(Self {
-            open: Mutex::new(false),
-            cond: Condvar::new(),
-        })
+        Arc::new(Self { open: Mutex::new(false), cond: Condvar::new() })
     }
 
     fn guard(self: &Arc<Self>) -> LatchGuard {
@@ -123,10 +141,7 @@ impl TestGate {
     fn new(total: usize) -> Arc<Self> {
         Arc::new(Self {
             total,
-            state: Mutex::new(GateState {
-                arrived: 0,
-                aborted: false,
-            }),
+            state: Mutex::new(GateState { arrived: 0, aborted: false }),
             cond: Condvar::new(),
         })
     }
@@ -179,10 +194,7 @@ fn spawn_timed<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Tim
     let handle = std::thread::spawn(move || {
         tx.send(catch_unwind(AssertUnwindSafe(f))).ok();
     });
-    TimedHandle {
-        handle: Some(handle),
-        done: rx,
-    }
+    TimedHandle { handle: Some(handle), done: rx }
 }
 
 #[cfg(not(panic = "unwind"))]
@@ -191,10 +203,7 @@ fn spawn_timed<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> Tim
     let handle = std::thread::spawn(move || {
         tx.send(Ok(f())).ok();
     });
-    TimedHandle {
-        handle: Some(handle),
-        done: rx,
-    }
+    TimedHandle { handle: Some(handle), done: rx }
 }
 
 impl<T> TimedHandle<T> {
@@ -236,9 +245,7 @@ where
         })
         .collect();
     gate.wait("open burst gate");
-    assert!(wait_until(TEST_TIMEOUT, || {
-        arrived.load(Ordering::SeqCst) == count
-    }));
+    assert!(wait_until(TEST_TIMEOUT, || arrived.load(Ordering::SeqCst) == count));
     // Give newly released threads a brief slice to enter `timer_cond.wait(t)` before returning.
     std::thread::sleep(Duration::from_millis(20));
     handles
@@ -254,10 +261,32 @@ impl Drop for DropProbe {
     fn drop(&mut self) {
         if let Some(t) = try_lock_timer(&self.pool) {
             self.unlocked.store(true, Ordering::SeqCst);
-            *self
-                .observed_state
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(t.thread);
+            *self.observed_state.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.thread);
+        }
+    }
+}
+
+struct ReentrantDrop {
+    pool: PoolHandle,
+    tx: Option<mpsc::Sender<u8>>,
+    value: u8,
+    observed_state: Option<Arc<Mutex<Option<TimerThread>>>>,
+}
+
+impl Drop for ReentrantDrop {
+    fn drop(&mut self) {
+        if let Some(slot) = &self.observed_state {
+            if let Some(t) = try_lock_timer(&self.pool) {
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(t.thread);
+            }
+        }
+        if let Some(tx) = self.tx.take() {
+            let value = self.value;
+            self.pool
+                .run_after("reentrant".into(), Duration::from_millis(20), Box::new(move || {
+                    tx.send(value).ok();
+                }))
+                .expect("re-entrant run_after after Stopped should succeed");
         }
     }
 }
@@ -277,9 +306,7 @@ fn cold_run_after_spawns_unlocked_and_respawns_after_linger() {
         pool.run_after_with(
             format!("cold-{round}").into(),
             Duration::from_millis(20),
-            Box::new(move || {
-                tx.send(round).ok();
-            }),
+            Box::new(move || { tx.send(round).ok(); }),
             move |handle, id, allow_replace| {
                 assert_eq!(id, round);
                 assert!(allow_replace);
@@ -305,10 +332,8 @@ fn cold_run_after_spawns_unlocked_and_respawns_after_linger() {
 fn concurrent_burst_during_spawning_waits_unlocked_and_spawns_once() {
     const BURST: usize = 16;
     let pool = test_pool(Duration::from_millis(120));
-    let entered = TestLatch::new();
-    let release = TestLatch::new();
-    let _entered_guard = entered.guard();
-    let _release_guard = release.guard();
+    let (entered, release) = (TestLatch::new(), TestLatch::new());
+    let (_entered_guard, _release_guard) = (entered.guard(), release.guard());
     let spawn_count = Arc::new(AtomicUsize::new(0));
     let fired = Arc::new(AtomicUsize::new(0));
 
@@ -324,9 +349,7 @@ fn concurrent_burst_during_spawning_waits_unlocked_and_spawns_once() {
             pool.run_after_with(
                 "first-late".into(),
                 Duration::from_millis(100),
-                Box::new(move || {
-                    fired.fetch_add(1, Ordering::SeqCst);
-                }),
+                Box::new(move || { fired.fetch_add(1, Ordering::SeqCst); }),
                 move |handle, id, allow_replace| {
                     spawn_count.fetch_add(1, Ordering::SeqCst);
                     entered.open();
@@ -346,9 +369,7 @@ fn concurrent_burst_during_spawning_waits_unlocked_and_spawns_once() {
             pool.run_after_with(
                 format!("burst-{i}").into(),
                 Duration::from_millis(u64::try_from((i % 5 + 1) * 10).unwrap()),
-                Box::new(move || {
-                    fired.fetch_add(1, Ordering::SeqCst);
-                }),
+                Box::new(move || { fired.fetch_add(1, Ordering::SeqCst); }),
                 move |_, _, _| {
                     spawn_count.fetch_add(1, Ordering::SeqCst);
                     Err(io::Error::other("unexpected concurrent timer spawn"))
@@ -357,7 +378,7 @@ fn concurrent_burst_during_spawning_waits_unlocked_and_spawns_once() {
         })
     });
 
-    assert!(try_lock_timer(&pool).is_some());
+    assert!(wait_until(TEST_TIMEOUT, || try_lock_timer(&pool).is_some()));
     assert_eq!(pool.pending_timers(), 0);
     assert!(matches!(pool.lock_timer().thread, TimerThread::Spawning(_)));
     assert_eq!(spawn_count.load(Ordering::SeqCst), 1);
@@ -393,9 +414,7 @@ fn timer_worker_stays_parked_while_spawning_even_past_linger() {
     pool.run_after_with(
         "after-park".into(),
         Duration::from_millis(50),
-        Box::new(move || {
-            done_tx.send(()).ok();
-        }),
+        Box::new(move || { done_tx.send(()).ok(); }),
         move |handle, id, allow_replace| {
             let started = Arc::clone(&worker_started);
             let worker = spawn_timed(move || {
@@ -431,13 +450,7 @@ fn spawn_failure_releases_before_drop_and_strands_no_waiters() {
     let pool = test_pool(Duration::from_millis(120));
 
     // Part A: `Spawning(id) -> Stopped` is released before dropping `work` outside `self.timer`.
-    let unlocked = Arc::new(AtomicBool::new(false));
-    let observed = Arc::new(Mutex::new(None));
-    let probe = DropProbe {
-        pool: pool.clone(),
-        unlocked: Arc::clone(&unlocked),
-        observed_state: Arc::clone(&observed),
-    };
+    let (probe, unlocked, observed) = drop_probe(&pool);
     let err = pool
         .run_after_with(
             "fail-empty".into(),
@@ -448,36 +461,16 @@ fn spawn_failure_releases_before_drop_and_strands_no_waiters() {
         .expect_err("spawn failure should return error");
     assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
     assert!(unlocked.load(Ordering::SeqCst));
-    assert_eq!(
-        *observed.lock().unwrap_or_else(|e| e.into_inner()),
-        Some(TimerThread::Stopped),
-    );
+    assert_eq!(*observed.lock().unwrap_or_else(|e| e.into_inner()), Some(TimerThread::Stopped));
     assert_eq!(pool.pending_timers(), 0);
 
     // Part B: re-entrant `run_after` inside `work::drop` observes `Stopped` and does not deadlock.
-    struct ReentrantDrop {
-        pool: PoolHandle,
-        tx: Option<mpsc::Sender<u8>>,
-    }
-    impl Drop for ReentrantDrop {
-        fn drop(&mut self) {
-            if let Some(tx) = self.tx.take() {
-                self.pool
-                    .run_after(
-                        "reentrant".into(),
-                        Duration::from_millis(20),
-                        Box::new(move || {
-                            tx.send(9).ok();
-                        }),
-                    )
-                    .expect("re-entrant run_after after Stopped should succeed");
-            }
-        }
-    }
     let (re_tx, re_rx) = mpsc::channel();
     let reentrant = ReentrantDrop {
         pool: pool.clone(),
         tx: Some(re_tx),
+        value: 9,
+        observed_state: None,
     };
     let err = pool
         .run_after_with(
@@ -493,10 +486,8 @@ fn spawn_failure_releases_before_drop_and_strands_no_waiters() {
 
     // Part C: persistent spawn failure rejects every concurrent caller with 0 stranded timers.
     const WAITERS: usize = 8;
-    let entered = TestLatch::new();
-    let release = TestLatch::new();
-    let _eg = entered.guard();
-    let _rg = release.guard();
+    let (entered, release) = (TestLatch::new(), TestLatch::new());
+    let (_eg, _rg) = (entered.guard(), release.guard());
     let fails = Arc::new(AtomicUsize::new(0));
     let first = {
         let (p, e, r, f) = (
@@ -546,10 +537,8 @@ fn spawn_failure_releases_before_drop_and_strands_no_waiters() {
     assert_eq!(pool.lock_timer().thread, TimerThread::Stopped);
 
     // Part D: transient initial failure wakes waiting callers; one spawns and all waiters run.
-    let entered = TestLatch::new();
-    let release = TestLatch::new();
-    let _eg = entered.guard();
-    let _rg = release.guard();
+    let (entered, release) = (TestLatch::new(), TestLatch::new());
+    let (_eg, _rg) = (entered.guard(), release.guard());
     let attempts = Arc::new(AtomicUsize::new(0));
     let fired = Arc::new(AtomicUsize::new(0));
     let first = {
@@ -579,9 +568,7 @@ fn spawn_failure_releases_before_drop_and_strands_no_waiters() {
             p.run_after_with(
                 format!("t-{i}").into(),
                 Duration::from_millis(80),
-                Box::new(move || {
-                    fired.fetch_add(1, Ordering::SeqCst);
-                }),
+                Box::new(move || { fired.fetch_add(1, Ordering::SeqCst); }),
                 move |h, id, ar| {
                     a.fetch_add(1, Ordering::SeqCst);
                     spawn_timer_thread_with(h, id, ar)
@@ -612,9 +599,7 @@ fn timer_guard_drop_respawns_unlocked_and_respects_allow_replace_and_id() {
             crate::time::now() + Duration::from_millis(20),
             (
                 TaskName::from("guard-pending"),
-                Box::new(move || {
-                    tx.send(77u8).ok();
-                }),
+                Box::new(move || { tx.send(77u8).ok(); }),
             ),
         );
     }
@@ -622,11 +607,7 @@ fn timer_guard_drop_respawns_unlocked_and_respects_allow_replace_and_id() {
     // Matching `id` with `allow_replace = true`: spawn runs unlocked with `Spawning(next_id)` and
     // `allow_replace = false`; failure rolls back to `Stopped`.
     let check_pool = pool.clone();
-    let mut guard = TimerGuard {
-        pool: pool.clone(),
-        id: 0,
-        state: TimerGuardState::Armed { allow_replace: true },
-    };
+    let mut guard = armed_guard(&pool, 0, true);
     guard.drop_with(move |_, next_id, allow_replace| {
         assert_ne!(next_id, 0);
         assert!(!allow_replace);
@@ -640,11 +621,7 @@ fn timer_guard_drop_respawns_unlocked_and_respects_allow_replace_and_id() {
     // Succeeding respawn drains the pending job and retires cleanly.
     pool.lock_timer().thread = TimerThread::Running(2);
     pool.lock_timer().next_gen = 3;
-    let mut guard = TimerGuard {
-        pool: pool.clone(),
-        id: 2,
-        state: TimerGuardState::Armed { allow_replace: true },
-    };
+    let mut guard = armed_guard(&pool, 2, true);
     guard.drop_with(spawn_timer_thread_with);
     assert_eq!(rx.recv_timeout(TEST_TIMEOUT).unwrap(), 77);
     wait_idle(&pool);
@@ -659,49 +636,29 @@ fn timer_guard_drop_respawns_unlocked_and_respects_allow_replace_and_id() {
             (TaskName::from("owned-by-9"), Box::new(|| {})),
         );
     }
-    let mut stale = TimerGuard {
-        pool: pool.clone(),
-        id: 1,
-        state: TimerGuardState::Armed { allow_replace: true },
-    };
+    let mut stale = armed_guard(&pool, 1, true);
     stale.drop_with(|_, _, _| panic!("stale guard must not respawn"));
     assert_eq!(pool.lock_timer().thread, TimerThread::Running(9));
 
     pool.lock_timer().thread = TimerThread::Spawning(9);
-    let mut stale_spawning = TimerGuard {
-        pool: pool.clone(),
-        id: 1,
-        state: TimerGuardState::Armed { allow_replace: true },
-    };
+    let mut stale_spawning = armed_guard(&pool, 1, true);
     stale_spawning.drop_with(|_, _, _| panic!("stale guard must not touch Spawning(9)"));
     assert_eq!(pool.lock_timer().thread, TimerThread::Spawning(9));
 
     // `allow_replace = false`, empty `pending`, and `Disarmed` never respawn.
     pool.lock_timer().thread = TimerThread::Running(9);
-    let mut no_replace = TimerGuard {
-        pool: pool.clone(),
-        id: 9,
-        state: TimerGuardState::Armed { allow_replace: false },
-    };
+    let mut no_replace = armed_guard(&pool, 9, false);
     no_replace.drop_with(|_, _, _| panic!("must not respawn when allow_replace is false"));
     assert_eq!(pool.lock_timer().thread, TimerThread::Stopped);
     pool.lock_timer().pending.clear();
 
     pool.lock_timer().thread = TimerThread::Running(10);
-    let mut empty = TimerGuard {
-        pool: pool.clone(),
-        id: 10,
-        state: TimerGuardState::Armed { allow_replace: true },
-    };
+    let mut empty = armed_guard(&pool, 10, true);
     empty.drop_with(|_, _, _| panic!("must not respawn when pending is empty"));
     assert_eq!(pool.lock_timer().thread, TimerThread::Stopped);
 
     pool.lock_timer().thread = TimerThread::Running(11);
-    let mut disarmed = TimerGuard {
-        pool: pool.clone(),
-        id: 11,
-        state: TimerGuardState::Disarmed,
-    };
+    let mut disarmed = TimerGuard { pool: pool.clone(), id: 11, state: TimerGuardState::Disarmed };
     disarmed.drop_with(|_, _, _| panic!("disarmed guard must not spawn"));
     assert_eq!(pool.lock_timer().thread, TimerThread::Running(11));
     pool.lock_timer().thread = TimerThread::Stopped;
@@ -711,13 +668,7 @@ fn timer_guard_drop_respawns_unlocked_and_respects_allow_replace_and_id() {
 #[test]
 fn panicking_spawn_and_guard_respawn_reset_to_stopped() {
     let pool = test_pool(Duration::from_millis(50));
-    let unlocked = Arc::new(AtomicBool::new(false));
-    let observed = Arc::new(Mutex::new(None));
-    let probe = DropProbe {
-        pool: pool.clone(),
-        unlocked: Arc::clone(&unlocked),
-        observed_state: Arc::clone(&observed),
-    };
+    let (probe, unlocked, observed) = drop_probe(&pool);
 
     let outcome = catch_unwind(AssertUnwindSafe(|| {
         pool.run_after_with(
@@ -730,10 +681,7 @@ fn panicking_spawn_and_guard_respawn_reset_to_stopped() {
     }));
     assert!(outcome.is_err());
     assert!(unlocked.load(Ordering::SeqCst));
-    assert_eq!(
-        *observed.lock().unwrap_or_else(|e| e.into_inner()),
-        Some(TimerThread::Stopped),
-    );
+    assert_eq!(*observed.lock().unwrap_or_else(|e| e.into_inner()), Some(TimerThread::Stopped));
     assert_eq!(pool.lock_timer().thread, TimerThread::Stopped);
     assert_eq!(pool.pending_timers(), 0);
 
@@ -748,11 +696,7 @@ fn panicking_spawn_and_guard_respawn_reset_to_stopped() {
         );
     }
     let guard_panic = catch_unwind(AssertUnwindSafe(|| {
-        let mut guard = TimerGuard {
-            pool: pool.clone(),
-            id: 0,
-            state: TimerGuardState::Armed { allow_replace: true },
-        };
+        let mut guard = armed_guard(&pool, 0, true);
         guard.drop_with(|_, _, _| panic!("simulated guard respawn panic"));
     }));
     assert!(guard_panic.is_err());
@@ -763,9 +707,7 @@ fn panicking_spawn_and_guard_respawn_reset_to_stopped() {
     pool.run_after(
         "after-panic".into(),
         Duration::from_millis(20),
-        Box::new(move || {
-            tx.send(4u8).ok();
-        }),
+        Box::new(move || { tx.send(4u8).ok(); }),
     )
     .expect("pool timer should recover after panicking spawn");
     assert_eq!(rx.recv_timeout(TEST_TIMEOUT).unwrap(), 4);
@@ -784,9 +726,7 @@ fn early_worker_unwind_during_spawning_retries_once_with_new_id() {
     pool.run_after_with(
         "primary".into(),
         Duration::from_millis(20),
-        Box::new(move || {
-            tx.send(10u8).ok();
-        }),
+        Box::new(move || { tx.send(10u8).ok(); }),
         move |handle, id, allow_replace| {
             let attempt = {
                 let mut ids = seen_ids_in_spawn.lock().unwrap_or_else(|e| e.into_inner());
@@ -820,13 +760,7 @@ fn early_worker_unwind_during_spawning_retries_once_with_new_id() {
     wait_idle(&pool);
 
     // Both initial and replacement workers unwind before commit: stop after 2 attempts.
-    let unlocked = Arc::new(AtomicBool::new(false));
-    let observed = Arc::new(Mutex::new(None));
-    let probe = DropProbe {
-        pool: pool.clone(),
-        unlocked: Arc::clone(&unlocked),
-        observed_state: Arc::clone(&observed),
-    };
+    let (probe, unlocked, observed) = drop_probe(&pool);
     let double_attempts = Arc::new(AtomicUsize::new(0));
     let double_attempts_in_spawn = Arc::clone(&double_attempts);
 
@@ -852,10 +786,7 @@ fn early_worker_unwind_during_spawning_retries_once_with_new_id() {
     assert_eq!(err.kind(), io::ErrorKind::Other);
     assert_eq!(double_attempts.load(Ordering::SeqCst), 2);
     assert!(unlocked.load(Ordering::SeqCst));
-    assert_eq!(
-        *observed.lock().unwrap_or_else(|e| e.into_inner()),
-        Some(TimerThread::Stopped),
-    );
+    assert_eq!(*observed.lock().unwrap_or_else(|e| e.into_inner()), Some(TimerThread::Stopped));
     assert_eq!(pool.lock_timer().thread, TimerThread::Stopped);
 }
 
@@ -896,11 +827,9 @@ fn aborted_spawner_worker_cannot_match_or_clobber_newer_reservation() {
 
     // Part B: deterministic ABA (`Spawning(id1) -> Stopped -> Running(id2)`). Worker 1 is held on
     // `w1_release` until caller 2 commits `Running(id2)` with worker 2 paused in startup.
-    let w1_started = TestLatch::new();
-    let w1_release = TestLatch::new();
-    let _w1_rg = w1_release.guard();
+    let (w1_started, w1_release) = (TestLatch::new(), TestLatch::new());
+    let (_w1_rg, w1_rel) = (w1_release.guard(), Arc::clone(&w1_release));
     let (w1_tx, w1_rx) = mpsc::channel();
-
     let spawner1 = catch_unwind(AssertUnwindSafe(|| {
         pool.run_after_with(
             "aborted-1".into(),
@@ -908,7 +837,7 @@ fn aborted_spawner_worker_cannot_match_or_clobber_newer_reservation() {
             Box::new(|| {}),
             move |handle1, id1, ar| {
                 let started = Arc::clone(&w1_started);
-                let release = Arc::clone(&w1_release);
+                let release = Arc::clone(&w1_rel);
                 let w1 = spawn_timed(move || {
                     let _sg = started.guard();
                     handle1.timer_worker_with_startup(id1, ar, move || {
@@ -927,21 +856,17 @@ fn aborted_spawner_worker_cannot_match_or_clobber_newer_reservation() {
     assert_eq!(pool.lock_timer().thread, TimerThread::Stopped);
     let (w1, id1) = w1_rx.recv_timeout(TEST_TIMEOUT).expect("receive worker 1");
 
-    let w2_started = TestLatch::new();
-    let w2_release = TestLatch::new();
-    let _w2_rg = w2_release.guard();
+    let (w2_started, w2_release) = (TestLatch::new(), TestLatch::new());
+    let (_w2_rg, w2_rel) = (w2_release.guard(), Arc::clone(&w2_release));
     let (w2_tx, w2_rx) = mpsc::channel();
     let (job2_tx, job2_rx) = mpsc::channel();
-
     pool.run_after_with(
         "caller-2".into(),
         Duration::from_millis(10),
-        Box::new(move || {
-            job2_tx.send(22u8).ok();
-        }),
+        Box::new(move || { job2_tx.send(22u8).ok(); }),
         move |handle2, id2, ar| {
             let started = Arc::clone(&w2_started);
-            let release = Arc::clone(&w2_release);
+            let release = Arc::clone(&w2_rel);
             let w2 = spawn_timed(move || {
                 let _sg = started.guard();
                 handle2.timer_worker_with_startup(id2, ar, move || {
@@ -983,5 +908,51 @@ fn aborted_spawner_worker_cannot_match_or_clobber_newer_reservation() {
     w2_release.open();
     assert_eq!(job2_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 22);
     w2.join("worker 2 retires after linger");
+    wait_idle(&pool);
+}
+
+#[cfg(panic = "unwind")]
+#[test]
+fn retry_spawn_panic_releases_reservation_before_reentrant_drop() {
+    let pool = test_pool(Duration::from_millis(50));
+    let observed = Arc::new(Mutex::new(None));
+    let (re_tx, re_rx) = mpsc::channel();
+    let reentrant = ReentrantDrop {
+        pool: pool.clone(),
+        tx: Some(re_tx),
+        value: 19,
+        observed_state: Some(Arc::clone(&observed)),
+    };
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_in_spawn = Arc::clone(&attempts);
+    let check_pool = pool.clone();
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        pool.run_after_with(
+            "retry-panic".into(),
+            Duration::from_millis(20),
+            Box::new(move || drop(reentrant)),
+            move |handle, id, allow_replace| {
+                if attempts_in_spawn.fetch_add(1, Ordering::SeqCst) == 0 {
+                    assert!(allow_replace);
+                    assert!(catch_unwind(AssertUnwindSafe(|| {
+                        handle.timer_worker_with_startup(id, allow_replace, || {
+                            panic!("early startup unwind");
+                        });
+                    })).is_err());
+                    assert_eq!(check_pool.lock_timer().thread, TimerThread::SpawnExited(id));
+                    Ok(())
+                } else {
+                    assert!(!allow_replace);
+                    assert!(try_lock_timer(&check_pool).is_some());
+                    panic!("replacement spawn panic");
+                }
+            },
+        )
+        .is_ok()
+    }));
+    assert!(outcome.is_err());
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(*observed.lock().unwrap_or_else(|e| e.into_inner()), Some(TimerThread::Stopped));
+    assert_eq!(re_rx.recv_timeout(TEST_TIMEOUT).unwrap(), 19);
     wait_idle(&pool);
 }

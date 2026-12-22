@@ -313,25 +313,32 @@ impl PoolHandle {
                     self.timer_cond.notify_all();
                     Ok(())
                 }
-                CommitResult::Retry { job, next_id } => match spawn(self.clone(), next_id, false) {
-                    Ok(()) => match self.commit_spawned_job(&mut reservation, due, job, false) {
-                        CommitResult::Committed => {
-                            self.timer_cond.notify_all();
-                            Ok(())
+                CommitResult::Retry { job, next_id } => {
+                    // Move `reservation` into a local declared after `job` so LIFO unwind drops
+                    // `retry_guard` (releasing `Spawning(next_id) -> Stopped` and notifying
+                    // waiters) strictly before `job` if the replacement `spawn` panics.
+                    let job = job;
+                    let mut retry_guard = reservation;
+                    match spawn(self.clone(), next_id, false) {
+                        Ok(()) => match self.commit_spawned_job(&mut retry_guard, due, job, false) {
+                            CommitResult::Committed => {
+                                self.timer_cond.notify_all();
+                                Ok(())
+                            }
+                            CommitResult::Aborted(rejected)
+                            | CommitResult::Retry { job: rejected, .. } => {
+                                self.timer_cond.notify_all();
+                                drop(rejected);
+                                Err(std::io::Error::other("rune-timer exited before starting"))
+                            }
+                        },
+                        Err(error) => {
+                            release_spawn_reservation(self, &mut retry_guard);
+                            drop(job);
+                            Err(error)
                         }
-                        CommitResult::Aborted(rejected)
-                        | CommitResult::Retry { job: rejected, .. } => {
-                            self.timer_cond.notify_all();
-                            drop(rejected);
-                            Err(std::io::Error::other("rune-timer exited before starting"))
-                        }
-                    },
-                    Err(error) => {
-                        release_spawn_reservation(self, &mut reservation);
-                        drop(job);
-                        Err(error)
                     }
-                },
+                }
                 CommitResult::Aborted(rejected) => {
                     self.timer_cond.notify_all();
                     drop(rejected);
