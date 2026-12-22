@@ -8,7 +8,7 @@ use wasmparser::{
 };
 
 use crate::split::abi::SPLIT_POINTS_SECTION;
-use crate::split::icf::fold_identical_funcs;
+use crate::split::icf::{NormBuckets, fold_identical_funcs, fold_non_leaves};
 use crate::split::patch::{
     encode_sleb128_i32_padded5, encode_uleb128_u32_padded5, write_custom_section, write_section,
     write_sleb128_i64, write_str, write_uleb128_u32,
@@ -614,4 +614,203 @@ fn canonical_name_selection_and_weak_undef_relocs() {
     assert!(!shared.func_names.values().any(|n| n.contains("settings") || n.contains("dashboard")));
     assert!(main.func_names.values().any(|n| n == "main_keep"));
     assert!(!main.func_names.values().any(|n| n.contains("settings")));
+}
+
+fn call_add_const_body(target: u32, addend: i32) -> Vec<u8> {
+    let mut b = vec![0x00, 0x10];
+    write_uleb128_u32(target, &mut b);
+    b.push(0x41);
+    write_sleb128_i64(i64::from(addend), &mut b);
+    b.extend_from_slice(&[0x6A, 0x0B]);
+    b
+}
+
+fn ref_func_body(raw_target: u32, sym: Option<u32>) -> (Vec<u8>, Vec<(u8, usize, u32, Option<i32>)>) {
+    let (mut b, mut r) = (vec![0x00, 0xD2], Vec::new());
+    if let Some(sym_idx) = sym {
+        r.push((0, b.len(), sym_idx, None));
+        b.extend_from_slice(&encode_uleb128_u32_padded5(raw_target));
+    } else {
+        write_uleb128_u32(raw_target, &mut b);
+    }
+    b.extend_from_slice(&[0x1A, 0x41, 0x07, 0x0B]);
+    (b, r)
+}
+
+#[test]
+fn incremental_cascade_skips_untouched_bodies_and_tracks_transitive_chains() {
+    // 1/2 call 5/6 (which fold on pass 0); 3/4 are untouched and reused across pass 1.
+    let mut b = ModBuilder::default();
+    b.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+    let (eb, er) = call_sum_body(&[(1, Some(1)), (2, Some(2)), (3, Some(3)), (4, Some(4))]);
+    b.add_func(0, "main_entry", eb, er);
+    for (name, tgt) in [("a_first", 5), ("a_second", 6)] {
+        let (cb, cr) = call_sum_body(&[(tgt, None)]);
+        b.add_func(0, name, cb, cr);
+    }
+    b.add_func(0, "untouched_c", call_add_const_body(0, 99), vec![]);
+    b.add_func(0, "untouched_d", call_add_const_body(0, 100), vec![]);
+    for name in ["b_first", "b_second"] {
+        let (cb, cr) = call_sum_body(&[(0, None)]);
+        b.add_func(0, name, cb, cr);
+    }
+    b.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    b.exports.push(("main_entry".into(), 0x00, 0));
+    b.splits = "split_alpha\talpha\n".into();
+    let wasm = b.build();
+
+    let direct = parse_wasm_module(&wasm).unwrap();
+    let mut canon: Vec<u32> = (0..8).collect();
+    let normalized = fold_non_leaves(&direct, &[0], &[1, 2, 3, 4, 5, 6], &mut canon).unwrap();
+    assert_eq!(canon, vec![0, 1, 1, 3, 4, 5, 5, 7]);
+    assert_eq!(normalized, 7); // 6 on pass 0 + only `a_second` (2) on pass 1; pass 2 exits early
+
+    let mut parsed = parse_wasm_module(&wasm).unwrap();
+    fold_identical_funcs(&mut parsed).unwrap();
+    assert_eq!(parsed.icf_redirects, vec![(2, 1), (6, 5)]);
+    split_wasm_bytes(&wasm, false).unwrap();
+
+    // Forward-only pass-0 cascade leaves zero dirty callers, so pass 1 breaks immediately.
+    let mut f = ModBuilder::default();
+    f.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+    let (feb, fer) = call_sum_body(&[(3, Some(3)), (4, Some(4))]);
+    f.add_func(0, "main_entry", feb, fer);
+    for name in ["low_a", "low_b"] {
+        let (cb, cr) = call_sum_body(&[(0, None)]);
+        f.add_func(0, name, cb, cr);
+    }
+    f.add_func(0, "hi_a", call_add_const_body(1, 5), vec![]);
+    f.add_func(0, "hi_b", call_add_const_body(2, 5), vec![]);
+    f.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    f.exports.push(("main_entry".into(), 0x00, 0));
+    f.splits = "split_alpha\talpha\n".into();
+    let fwasm = f.build();
+    let fdirect = parse_wasm_module(&fwasm).unwrap();
+    let mut fcanon: Vec<u32> = (0..6).collect();
+    assert_eq!(fold_non_leaves(&fdirect, &[0], &[1, 2, 3, 4], &mut fcanon).unwrap(), 4);
+    assert_eq!(fcanon, vec![0, 1, 1, 3, 3, 5]);
+
+    // Transitive + intra-pass fold: 4->3 and 6->5 (pass 0), 3->2 and 8->7 (pass 1), 7->1 (pass 2).
+    let mut t = ModBuilder::default();
+    t.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+    let (teb, ter) = call_sum_body(&[(1, Some(1)), (7, Some(7)), (8, Some(8))]);
+    t.add_func(0, "main_entry", teb, ter);
+    t.add_func(0, "top_a", call_add_const_body(4, 9), vec![]);
+    for (name, tgt) in [("mid_a", 5), ("mid_b", 6), ("mid_c", 6), ("low_a", 0), ("low_b", 0)] {
+        let (cb, cr) = call_sum_body(&[(tgt, None)]);
+        t.add_func(0, name, cb, cr);
+    }
+    t.add_func(0, "top_b", call_add_const_body(4, 9), vec![]);
+    t.add_func(0, "top_c", call_add_const_body(2, 9), vec![]);
+    t.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    t.exports.push(("main_entry".into(), 0x00, 0));
+    t.splits = "split_alpha\talpha\n".into();
+    let twasm = t.build();
+
+    let tdirect = parse_wasm_module(&twasm).unwrap();
+    let mut tcanon: Vec<u32> = (0..10).collect();
+    assert_eq!(fold_non_leaves(&tdirect, &[0], &[1, 2, 3, 4, 5, 6, 7, 8], &mut tcanon).unwrap(), 12);
+    assert_eq!(tcanon, vec![0, 1, 2, 2, 2, 5, 5, 1, 1, 9]);
+
+    let mut tparsed = parse_wasm_module(&twasm).unwrap();
+    fold_identical_funcs(&mut tparsed).unwrap();
+    assert_eq!(tparsed.icf_redirects, vec![(3, 2), (4, 2), (6, 5), (7, 1), (8, 1)]);
+    split_wasm_bytes(&twasm, false).unwrap();
+}
+
+#[test]
+fn reloc_symbol_ref_func_and_self_recursion_incremental_parity() {
+    // Raw `call 0` operands hide targets 5/6 from `direct_funcs`, forcing detection via `body.relocs`.
+    let mut b = ModBuilder::default();
+    b.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+    let (eb, er) = call_sum_body(&[(1, Some(1)), (2, Some(2)), (3, Some(3)), (4, Some(4))]);
+    b.add_func(0, "main_entry", eb, er);
+    for (name, sym) in [("rel_a", 5), ("rel_b", 6)] {
+        let (cb, cr) = call_sum_body(&[(0, Some(sym))]);
+        b.add_func(0, name, cb, cr);
+    }
+    let (ra_b, ra_r) = call_sum_body(&[(3, Some(3)), (5, Some(5))]);
+    let (rb_b, rb_r) = call_sum_body(&[(4, Some(4)), (6, Some(6))]);
+    b.add_func(0, "rec_a", ra_b, ra_r);
+    b.add_func(0, "rec_b", rb_b, rb_r);
+    for name in ["b_a", "b_b"] {
+        let (cb, cr) = call_sum_body(&[(0, Some(0))]);
+        b.add_func(0, name, cb, cr);
+    }
+    b.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    b.exports.push(("main_entry".into(), 0x00, 0));
+    b.splits = "split_alpha\talpha\n".into();
+    let wasm = b.build();
+
+    let direct = parse_wasm_module(&wasm).unwrap();
+    assert_eq!(direct.edges.direct_funcs(&direct.bodies[1].direct_funcs), &[0u32]);
+    assert_eq!(direct.edges.direct_funcs(&direct.bodies[2].direct_funcs), &[0u32]);
+    let mut canon: Vec<u32> = (0..8).collect();
+    assert_eq!(fold_non_leaves(&direct, &[0], &[1, 2, 3, 4, 5, 6], &mut canon).unwrap(), 8);
+    assert_eq!(canon, vec![0, 1, 1, 3, 3, 5, 5, 7]);
+
+    let mut parsed = parse_wasm_module(&wasm).unwrap();
+    fold_identical_funcs(&mut parsed).unwrap();
+    assert_eq!(parsed.icf_redirects, vec![(2, 1), (4, 3), (6, 5)]);
+    split_wasm_bytes(&wasm, false).unwrap();
+
+    // `RefFunc` targets stay pinned in safe ICF, while `fold_non_leaves` detects both direct and
+    // `FunctionIndexLeb`-relocated `ref.func` callees when their targets fold.
+    let mut r = ModBuilder::default();
+    r.types.push(vec![0x60, 0x00, 0x01, 0x7F]);
+    let (reb, rer) = call_sum_body(&[(1, Some(1)), (2, Some(2)), (3, Some(3)), (4, Some(4))]);
+    r.add_func(0, "main_entry", reb, rer);
+    for (name, raw, sym) in [("ref_dir_a", 5, None), ("ref_dir_b", 6, None), ("ref_rel_a", 0, Some(5)), ("ref_rel_b", 0, Some(6))] {
+        let (cb, cr) = ref_func_body(raw, sym);
+        r.add_func(0, name, cb, cr);
+    }
+    for name in ["target_a", "target_b"] {
+        let (cb, cr) = call_sum_body(&[(0, Some(0))]);
+        r.add_func(0, name, cb, cr);
+    }
+    r.add_func(0, "split_alpha", const_i32_body(1), vec![]);
+    r.declared = vec![0, 5, 6];
+    r.exports.push(("main_entry".into(), 0x00, 0));
+    r.splits = "split_alpha\talpha\n".into();
+    let rwasm = r.build();
+
+    let mut rsafe = parse_wasm_module(&rwasm).unwrap();
+    fold_identical_funcs(&mut rsafe).unwrap();
+    assert!(rsafe.icf_redirects.is_empty());
+
+    let rdirect = parse_wasm_module(&rwasm).unwrap();
+    assert_eq!(rdirect.edges.direct_funcs(&rdirect.bodies[3].direct_funcs), &[0u32]);
+    assert_eq!(rdirect.edges.direct_funcs(&rdirect.bodies[4].direct_funcs), &[0u32]);
+    let mut rcanon: Vec<u32> = (0..8).collect();
+    assert_eq!(fold_non_leaves(&rdirect, &[0], &[1, 2, 3, 4, 5, 6], &mut rcanon).unwrap(), 8);
+    assert_eq!(rcanon, vec![0, 1, 1, 3, 3, 5, 5, 7]);
+}
+
+#[test]
+fn flat_norm_buckets_resolves_hash_collision_chains_and_reuses_after_clear() {
+    fn append(buf: &mut Vec<u8>, bytes: &[u8]) -> (usize, usize) {
+        let start = buf.len();
+        buf.extend_from_slice(bytes);
+        (start, buf.len())
+    }
+
+    const HASH: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut buf = Vec::new();
+    let (a1, b1, c1) = (append(&mut buf, b"alpha"), append(&mut buf, b"beta!"), append(&mut buf, b"gamma"));
+    let (a2, b2, c2) = (append(&mut buf, b"alpha"), append(&mut buf, b"beta!"), append(&mut buf, b"gamma"));
+
+    let mut buckets = NormBuckets::with_capacity(4);
+    assert_eq!(buckets.find_or_insert(HASH, (1, a1.0, a1.1), &buf), None);
+    assert_eq!(buckets.find_or_insert(HASH, (2, b1.0, b1.1), &buf), None);
+    assert_eq!(buckets.find_or_insert(HASH, (3, c1.0, c1.1), &buf), None);
+    assert_eq!(buckets.find_or_insert(HASH, (4, a2.0, a2.1), &buf), Some(1));
+    assert_eq!(buckets.find_or_insert(HASH, (5, b2.0, b2.1), &buf), Some(2));
+    assert_eq!(buckets.find_or_insert(HASH, (6, c2.0, c2.1), &buf), Some(3));
+    assert_eq!(buckets.find_or_insert(HASH ^ 1, (7, a2.0, a2.1), &buf), None);
+
+    buckets.clear();
+    assert_eq!(buckets.find_or_insert(HASH, (10, b1.0, b1.1), &buf), None);
+    assert_eq!(buckets.find_or_insert(HASH, (11, a1.0, a1.1), &buf), None);
+    assert_eq!(buckets.find_or_insert(HASH, (12, b2.0, b2.1), &buf), Some(10));
+    assert_eq!(buckets.find_or_insert(HASH, (13, a2.0, a2.1), &buf), Some(11));
 }

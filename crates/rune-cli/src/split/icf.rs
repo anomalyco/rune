@@ -27,6 +27,7 @@ use crate::split::reloc::{BodyReloc, LinkingSymbol, ParsedFuncBody, ParsedModule
 
 const MAX_ICF_PASSES: usize = 4;
 const SELF_FUNC_MARKER: u32 = u32::MAX;
+const EMPTY_BUCKET: u32 = u32::MAX;
 
 /// Folds semantically identical non-pinned defined functions in place and records
 /// `(duplicate, canonical)` redirect pairs in [`ParsedModule::icf_redirects`] for the emitter.
@@ -278,45 +279,139 @@ fn fold_leaves(
     non_leaves
 }
 
-fn fold_non_leaves(
+#[derive(Clone, Copy)]
+struct CachedNorm { start: usize, end: usize, hash: u64, since: u32 }
+
+/// Flat hash-bucket table storing collision chains in parallel arrays instead of per-hash `Vec`s.
+/// Chains hold pairwise-distinct normalized slices, so head insertion preserves unique matches.
+pub(super) struct NormBuckets {
+    heads: FxHashMap<u64, u32>,
+    entries: Vec<(u32, usize, usize)>,
+    next: Vec<u32>,
+}
+
+impl NormBuckets {
+    pub(super) fn with_capacity(cap: usize) -> Self {
+        let mut heads = FxHashMap::default();
+        heads.reserve(cap);
+        Self { heads, entries: Vec::with_capacity(cap), next: Vec::with_capacity(cap) }
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.heads.clear();
+        self.entries.clear();
+        self.next.clear();
+    }
+
+    /// Finds a matching representative in `norm_buf` or inserts `entry` (`(func, start, end)`).
+    pub(super) fn find_or_insert(&mut self, hash: u64, entry: (u32, usize, usize), norm_buf: &[u8]) -> Option<u32> {
+        let needle = &norm_buf[entry.1..entry.2];
+        let head = self.heads.entry(hash).or_insert(EMPTY_BUCKET);
+        let mut cur = *head;
+        while cur != EMPTY_BUCKET {
+            let (rep, rs, re) = self.entries[cur as usize];
+            if norm_buf[rs..re] == *needle { return Some(rep); }
+            cur = self.next[cur as usize];
+        }
+        debug_assert!(self.entries.len() < EMPTY_BUCKET as usize);
+        let slot = self.entries.len() as u32;
+        self.entries.push(entry);
+        self.next.push(*head);
+        *head = slot;
+        None
+    }
+}
+
+pub(super) fn fold_non_leaves(
     module: &ParsedModule,
     canon_types: &[u32],
     non_leaves: &[u32],
     canon: &mut [u32],
-) -> Result<(), CliError> {
-    let mut buckets: FxHashMap<u64, Vec<(u32, usize, usize)>> = FxHashMap::default();
+) -> Result<usize, CliError> {
+    let mut buckets = NormBuckets::with_capacity(non_leaves.len());
     let (mut norm_buf, mut reloc_scratch) = (Vec::new(), Vec::new());
-    for _ in 0..MAX_ICF_PASSES {
+    let mut cached: Vec<Option<CachedNorm>> = vec![None; non_leaves.len()];
+    let mut changed_at = vec![0u32; canon.len()];
+    let (mut step, mut normalized) = (0u32, 0usize);
+    for pass in 0..MAX_ICF_PASSES {
+        if pass > 0
+            && !non_leaves.iter().enumerate().any(|(slot, &f)| {
+                canon[f as usize] == f
+                    && cached[slot].is_some_and(|c| body_changed_since(module, f, c.since, canon, &changed_at))
+            })
+        {
+            break;
+        }
         buckets.clear();
-        norm_buf.clear();
         let mut merged = 0usize;
-        for &f in non_leaves {
+        for (slot, &f) in non_leaves.iter().enumerate() {
             if canon[f as usize] != f { continue; }
-            let start = norm_buf.len();
-            if !normalize_body(module, canon_types, f, canon, &mut reloc_scratch, &mut norm_buf)? {
-                norm_buf.truncate(start);
-                continue;
-            }
-            let end = norm_buf.len();
-            let mut hasher = FxHasher::default();
-            hasher.write(&norm_buf[start..end]);
-            let bucket = buckets.entry(hasher.finish()).or_default();
-            let matched = bucket
-                .iter()
-                .find(|&&(_, rs, re)| norm_buf[rs..re] == norm_buf[start..end])
-                .map(|&(rep, _, _)| rep);
-            if let Some(rep) = matched {
-                norm_buf.truncate(start);
+            let prev = cached[slot];
+            if pass > 0 && prev.is_none() { continue; }
+            let (start, end, hash, appended) = if let Some(c) = prev
+                && !body_changed_since(module, f, c.since, canon, &changed_at)
+            {
+                (c.start, c.end, c.hash, false)
+            } else {
+                let raw_start = norm_buf.len();
+                if !normalize_body(module, canon_types, f, canon, &mut reloc_scratch, &mut norm_buf)? {
+                    norm_buf.truncate(raw_start);
+                    cached[slot] = None;
+                    continue;
+                }
+                normalized += 1;
+                let raw_end = norm_buf.len();
+                // Canonicalized indices are fixed-width `u32`, so overwrite the prior span in place
+                // to cap `norm_buf` to pass 0 plus one function's scratch tail.
+                let (s, e, appended) = if let Some(c) = prev && raw_end - raw_start == c.end - c.start {
+                    norm_buf.copy_within(raw_start..raw_end, c.start);
+                    norm_buf.truncate(raw_start);
+                    (c.start, c.end, false)
+                } else {
+                    (raw_start, raw_end, true)
+                };
+                let mut hasher = FxHasher::default();
+                hasher.write(&norm_buf[s..e]);
+                (s, e, hasher.finish(), appended)
+            };
+            if let Some(rep) = buckets.find_or_insert(hash, (f, start, end), &norm_buf) {
+                if appended { norm_buf.truncate(start); }
+                cached[slot] = None;
+                step += 1;
                 canon[f as usize] = rep;
+                changed_at[f as usize] = step;
                 merged += 1;
             } else {
-                bucket.push((f, start, end));
+                cached[slot] = Some(CachedNorm { start, end, hash, since: step });
             }
         }
         if merged == 0 { break; }
-        compress_canon(canon);
+        compress_canon_tracked(canon, &mut changed_at);
     }
-    Ok(())
+    Ok(normalized)
+}
+
+fn body_changed_since(module: &ParsedModule, func: u32, since: u32, canon: &[u32], changed_at: &[u32]) -> bool {
+    let body = &module.bodies[(func - module.num_imported_funcs) as usize];
+    module.edges.direct_funcs(&body.direct_funcs).iter().any(|&c| callee_changed_since(c, since, canon, changed_at))
+        || body.relocs.iter().any(|reloc| {
+            matches!(code_reloc_tag(reloc.entry.ty), Some(1 | 2))
+                && matches!(
+                    module.linking.symbols.get(reloc.entry.index as usize),
+                    Some(LinkingSymbol::Func { flags, index, .. })
+                        if !is_weak_undef(*flags) && callee_changed_since(*index, since, canon, changed_at)
+                )
+        })
+}
+
+fn callee_changed_since(callee: u32, since: u32, canon: &[u32], changed_at: &[u32]) -> bool {
+    let mut c = callee;
+    while let Some(&next) = canon.get(c as usize) {
+        if next == c { return false; }
+        if changed_at[c as usize] > since { return true; }
+        c = next;
+    }
+    false
 }
 
 fn normalize_body(
@@ -634,6 +729,18 @@ fn compress_canon(canon: &mut [u32]) {
         let mut c = canon[idx];
         while canon[c as usize] != c { c = canon[c as usize]; }
         canon[idx] = c;
+    }
+}
+
+fn compress_canon_tracked(canon: &mut [u32], changed_at: &mut [u32]) {
+    for idx in 0..canon.len() {
+        let (mut c, mut latest) = (canon[idx], changed_at[idx]);
+        while canon[c as usize] != c {
+            latest = latest.max(changed_at[c as usize]);
+            c = canon[c as usize];
+        }
+        canon[idx] = c;
+        changed_at[idx] = latest;
     }
 }
 
