@@ -7,7 +7,9 @@ use alloc::vec::Vec;
 use super::super::bits::{BitReader, float32_unpack, ilog, lookup1_values};
 use super::super::codebook::{Codebook, HuffmanTree};
 use super::super::tables::FLOOR1_FROMDB_INVERSE_TABLE;
-use super::super::{ByteBudget, MAX_CODEBOOK_ENTRIES, MAX_CODEBOOK_MULTIPLICANDS, VorbisError};
+use super::super::{
+    ByteBudget, MAX_CODEBOOK_ENTRIES, MAX_CODEBOOK_MULTIPLICANDS, VorbisDecoder, VorbisError,
+};
 use super::{Floor1, MAX_FLOOR1_VALUES, render_line, render_line_with};
 
 struct XorShift64(u64);
@@ -174,18 +176,6 @@ fn to_bits_vec(slice: &[f32]) -> Vec<u32> {
     slice.iter().copied().map(f32::to_bits).collect()
 }
 
-fn assert_books_match_bits(a: &Codebook, b: &Codebook, probe: &[u8], dims: usize, count: usize) {
-    let mut ra = BitReader::new(probe, 0);
-    let mut rb = BitReader::new(probe, 0);
-    for _ in 0..count {
-        let mut da = vec![0.125f32; dims];
-        let mut db = vec![0.125f32; dims];
-        assert_eq!(a.decode_vq_add(&mut ra, &mut da, dims, 1), Ok(true));
-        assert_eq!(b.decode_vq_add(&mut rb, &mut db, dims, 1), Ok(true));
-        assert_eq!(to_bits_vec(&da), to_bits_vec(&db));
-    }
-}
-
 #[test]
 fn dense_vq_matches_scalar_reference_bit_for_bit() {
     let mut rng = XorShift64(0x9E37_79B9_7F4A_7C15);
@@ -243,19 +233,60 @@ fn dense_vq_matches_scalar_reference_bit_for_bit() {
     }
 }
 
+fn make_minimal_mono_headers(min_raw: u32, delta_raw: u32, mults_16: &[u16]) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+    let mut ident = Vec::with_capacity(30);
+    ident.push(1);
+    ident.extend_from_slice(b"vorbis");
+    ident.extend_from_slice(&0u32.to_le_bytes());
+    ident.push(1);
+    ident.extend_from_slice(&8_000u32.to_le_bytes());
+    ident.extend_from_slice(&[0u8; 12]);
+    ident.push(0x66); // bs0 = bs1 = 64
+    ident.push(1);
+
+    let comment = vec![3, b'v', b'o', b'r', b'b', b'i', b's', 0, 0, 0, 0, 0, 0, 0, 0, 1];
+
+    let mut bw = LsbWriter::default();
+    for &b in b"\x05vorbis" {
+        bw.write(u32::from(b), 8);
+    }
+    bw.write(1, 8); // 2 codebooks
+    // Codebook 0: 1-entry scalar classbook (len = 1).
+    for &(v, bits) in &[(0x564342u32, 24u32), (1, 16), (1, 24), (0, 1), (0, 1), (0, 5), (0, 4)] {
+        bw.write(v, bits);
+    }
+    // Codebook 1: 256-entry, 2-D Implicit VQ codebook (all len = 8, 512 floats -> 2,048 B Dense).
+    for &(v, bits) in &[(0x564342u32, 24u32), (2, 16), (256, 24), (1, 1), (7, 5), (256, 9)] {
+        bw.write(v, bits);
+    }
+    write_vq_tail(&mut bw, 1, min_raw, delta_raw, 8, true, mults_16);
+    // 1 time, 1 Floor 1 (0 partitions, mult=1, x1=32), 1 Residue 0 (end=4, psize=4, 1 class),
+    // 1 mapping (no coupling), 1 mode, framing bit.
+    for &(v, bits) in &[
+        (0u32, 6u32), (0, 16),
+        (0, 6), (1, 16), (0, 5), (0, 2), (5, 4),
+        (0, 6), (0, 16), (0, 24), (4, 24), (3, 24), (0, 6), (0, 8), (1, 3), (0, 1), (1, 8),
+        (0, 6), (0, 16), (0, 1), (0, 1), (0, 2), (0, 8), (0, 8), (0, 8),
+        (0, 6), (0, 1), (0, 16), (0, 16), (0, 8), (1, 1),
+    ] {
+        bw.write(v, bits);
+    }
+    (ident, comment, bw.finish())
+}
+
 #[test]
-fn vq_cap_and_tight_budget_fallbacks_preserve_bits_and_budget_state() {
+fn vq_cap_and_deterministic_budget_monotonicity() {
     let mut rng = XorShift64(0xD1B5_4A32_D192_ED03);
     let min_raw = pack_vorbis_f32(true, 17, 783);
     let delta_raw = pack_vorbis_f32(false, 29, 781);
     let (min_f, delta_f) = (float32_unpack(min_raw), float32_unpack(delta_raw));
 
-    // Exact cap: 4096 * 4 = 16_384 floats -> Dense (1).
+    // Exact cap: 4096 * 4 = 16_384 floats -> Dense (1); 1-D streaming path (256 * 1) -> Dense (1).
     let mults_cap: Vec<u16> = (0..8u16).map(|i| i * 37 + 5).collect();
     let raw_cap = encode_uniform_vq_codebook(4, 12, 1, min_raw, delta_raw, 12, true, &mults_cap);
     assert_eq!(parse_book(&raw_cap, &mut ByteBudget::new(usize::MAX)).unwrap().vq_kind(), 1);
 
-    // One float over cap: 3277 * 5 = 16_385 floats -> ImplicitScaled (2) / ExplicitScaled (3).
+    // One float over cap: 3277 * 5 = 16_385 floats -> Implicit (2) / Explicit (3).
     // Canonical 2-bit codewords 00, 01, 10, 11 packed LSB-first -> 0b11_01_10_00.
     let active = [0usize, 13, 1024, 3276];
     let mults_over = [11u16, 42, 7, 199, 3];
@@ -286,35 +317,65 @@ fn vq_cap_and_tight_budget_fallbacks_preserve_bits_and_budget_state() {
         }
     }
 
-    // Tight ByteBudget fallbacks (256 uniform len-8 entries => nodes=2040, lut=4096, base=6136).
-    let probe = [0xA5u8, 0x3C, 0x00, 0xFF];
+    // Exact deterministic ByteBudget step with zero transient Vec<u16> peak
+    // (256 uniform len-8 entries => nodes = 2040, lut = 4096, base = 6136).
     let mults_16: Vec<u16> = (0..16).map(|_| (rng.next_u64() & 0xFF) as u16).collect();
     let raw_imp = encode_uniform_vq_codebook(2, 8, 1, min_raw, delta_raw, 8, true, &mults_16);
-    let mut b_scaled = ByteBudget::new(6392);
-    let scaled_book = parse_book(&raw_imp, &mut b_scaled).unwrap();
-    assert_eq!((scaled_book.vq_kind(), b_scaled.used, b_scaled.exceeded), (2, 6200, false));
-    let mut b_dense = ByteBudget::new(6136 + 32 + 2048);
-    let dense_book = parse_book(&raw_imp, &mut b_dense).unwrap();
-    assert_eq!((dense_book.vq_kind(), b_dense.used, b_dense.exceeded), (1, 8184, false));
-    assert_books_match_bits(&scaled_book, &dense_book, &probe, 2, 4);
+    let mut b_fail = ByteBudget::new(6136 + 2047);
+    assert_eq!(parse_book(&raw_imp, &mut b_fail).unwrap_err(), VorbisError::LimitExceeded);
+    assert_eq!((b_fail.exceeded, b_fail.needed), (true, Some(6136 + 2048)));
+    let mut b_ok = ByteBudget::new(6136 + 2048);
+    let ok_book = parse_book(&raw_imp, &mut b_ok).unwrap();
+    assert_eq!((ok_book.vq_kind(), b_ok.used, b_ok.exceeded), (1, 6136 + 2048, false));
 
-    // 256x1 Implicit (4) and Explicit (5) raw u16 fallback when even scaled (1024 B) is over cap.
+    // 1-D Implicit and Explicit stream directly into Vec<f32> (256 * 4 = 1024 B, no u16 spike).
     let mults_256: Vec<u16> = (0..256).map(|_| (rng.next_u64() & 0xFF) as u16).collect();
-    for (lt, expected_kind) in [(1u32, 4u8), (2u32, 5u8)] {
+    let probe = [0xA5u8, 0x3C, 0x00, 0xFF];
+    for lt in [1u32, 2u32] {
         for sequence_p in [false, true] {
             let raw_1d =
                 encode_uniform_vq_codebook(1, 8, lt, min_raw, delta_raw, 8, sequence_p, &mults_256);
-            let mut b_raw = ByteBudget::new(6136 + 512);
-            let raw_book = parse_book(&raw_1d, &mut b_raw).unwrap();
-            assert_eq!(
-                (raw_book.vq_kind(), b_raw.used, b_raw.exceeded),
-                (expected_kind, 6648, false)
-            );
-            let mut b_fail = ByteBudget::new(6136 + 511);
-            assert_eq!(parse_book(&raw_1d, &mut b_fail).unwrap_err(), VorbisError::LimitExceeded);
-            assert!(b_fail.exceeded);
-            let full = parse_book(&raw_1d, &mut ByteBudget::new(usize::MAX)).unwrap();
-            assert_books_match_bits(&raw_book, &full, &probe, 1, 4);
+            let mut bf = ByteBudget::new(6136 + 1023);
+            assert_eq!(parse_book(&raw_1d, &mut bf).unwrap_err(), VorbisError::LimitExceeded);
+            assert_eq!((bf.exceeded, bf.needed), (true, Some(6136 + 1024)));
+            let mut bo = ByteBudget::new(6136 + 1024);
+            let book = parse_book(&raw_1d, &mut bo).unwrap();
+            assert_eq!((book.vq_kind(), bo.used, bo.exceeded), (1, 6136 + 1024, false));
+            let mut br = BitReader::new(&probe, 0);
+            for &byte in &probe {
+                let entry = usize::from(byte.reverse_bits());
+                let mut got = [0.5f32; 1];
+                let mut exp = [0.5f32; 1];
+                assert_eq!(book.decode_vq_add(&mut br, &mut got, 1, 1), Ok(true));
+                scalar_vq_add_ref(lt, 1, min_f, delta_f, sequence_p, &mults_256, entry, &mut exp, 1, 1);
+                assert_eq!(got[0].to_bits(), exp[0].to_bits());
+            }
+        }
+    }
+
+    // Explicit > 16_384 streams directly into Vec<f32> (3*8 + 4096 = 4120 base + 16_385*4 = 69_660).
+    let raw_exp_over = encode_sparse_four_vq_codebook(
+        5, 3277, active, 2, min_raw, delta_raw, 1, false, &exp_mults,
+    );
+    let mut bef = ByteBudget::new(69_659);
+    assert_eq!(parse_book(&raw_exp_over, &mut bef).unwrap_err(), VorbisError::LimitExceeded);
+    assert_eq!((bef.exceeded, bef.needed), (true, Some(69_660)));
+    let mut beo = ByteBudget::new(69_660);
+    let exp_book = parse_book(&raw_exp_over, &mut beo).unwrap();
+    assert_eq!((exp_book.vq_kind(), beo.used, beo.exceeded), (3, 69_660, false));
+
+    // Full decoder monotonicity: sweeps the old non-monotonic window [sb - 2048, sb + 16] around
+    // the 2,048 B Dense table + mandatory Floor 1/Residue/Mapping/Mode charges.
+    let (ident, comment, setup) = make_minimal_mono_headers(min_raw, delta_raw, &mults_16);
+    let sb = VorbisDecoder::from_headers(&ident, &comment, &setup)
+        .unwrap()
+        .scratch_bytes();
+    for limit in (sb.saturating_sub(2100))..(sb + 16) {
+        let res = VorbisDecoder::from_headers_with_limit(&ident, &comment, &setup, limit);
+        if limit < sb {
+            assert!(res.is_err(), "expected failure below sb={sb} at limit={limit}");
+        } else {
+            assert_eq!(res.unwrap().scratch_bytes(), sb);
         }
     }
 }

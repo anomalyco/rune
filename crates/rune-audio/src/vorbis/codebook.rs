@@ -2,7 +2,6 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::mem::size_of;
 
 use super::bits::{BitReader, alloc_zeroed, float32_unpack, ilog, lookup1_values, reserve_exact};
 use super::{ByteBudget, MAX_CODEBOOK_ENTRIES, MAX_CODEBOOK_MULTIPLICANDS, VorbisError};
@@ -13,6 +12,9 @@ const LUT_BITS: u32 = 10;
 const LUT_SIZE: usize = 1 << LUT_BITS;
 const LUT_SYM_MASK: u32 = 0x00FF_FFFF;
 const DENSE_VQ_MAX_FLOATS: usize = 16_384;
+/// Maximum `lookup1_values(entries, dimensions)` when `dimensions >= 2` and
+/// `entries * dimensions <= DENSE_VQ_MAX_FLOATS` (`floor(sqrt(16_384 / 2)) == 90`).
+const MAX_DENSE_LATTICE_VALUES: usize = 90;
 
 /// Compact representation of a codebook's optional vector-quantization lookup table.
 #[derive(Clone, Debug)]
@@ -21,24 +23,12 @@ enum VqLookup {
     None,
     /// Pre-expanded `entries * dimensions` vector table (`<= DENSE_VQ_MAX_FLOATS` floats).
     Dense { vectors: Vec<f32> },
-    /// Implicitly populated lattice (`lookup_type == 1`) with prescaled `f32` multiplicands.
-    ImplicitScaled { sequence_p: bool, scaled: Vec<f32> },
-    /// Explicitly populated table (`lookup_type == 2`) with prescaled `f32` multiplicands.
-    ExplicitScaled { sequence_p: bool, scaled: Vec<f32> },
-    /// Budget-constrained implicitly populated lattice (`lookup_type == 1`).
-    Implicit {
-        minimum: f32,
-        delta: f32,
-        sequence_p: bool,
-        multiplicands: Vec<u16>,
-    },
-    /// Budget-constrained explicitly populated table (`lookup_type == 2`).
-    Explicit {
-        minimum: f32,
-        delta: f32,
-        sequence_p: bool,
-        multiplicands: Vec<u16>,
-    },
+    /// Implicitly populated lattice (`lookup_type == 1`, `> DENSE_VQ_MAX_FLOATS`) with prescaled
+    /// `f32` multiplicands.
+    Implicit { sequence_p: bool, scaled: Vec<f32> },
+    /// Explicitly populated table (`lookup_type == 2`, `> DENSE_VQ_MAX_FLOATS`) with prescaled
+    /// `f32` multiplicands.
+    Explicit { sequence_p: bool, scaled: Vec<f32> },
 }
 
 /// Canonical Vorbis I Huffman binary trie stored as `[left, right]` pairs.
@@ -364,22 +354,18 @@ impl Codebook {
                     .checked_sub(lookup_values)
                     .ok_or(VorbisError::LimitExceeded)?;
 
-                budget.charge_count::<u16>(lookup_values)?;
-                let mut multiplicands = Vec::new();
-                reserve_exact(&mut multiplicands, lookup_values)?;
-                for _ in 0..lookup_values {
-                    multiplicands.push(reader.read_bits(value_bits)? as u16);
-                }
-                build_vq(
+                parse_vq(
+                    reader,
                     lookup_type,
                     entries,
                     dimensions,
+                    lookup_values,
+                    value_bits,
                     minimum,
                     delta,
                     sequence_p,
-                    multiplicands,
                     budget,
-                )
+                )?
             }
             _ => return Err(VorbisError::InvalidCodebook),
         };
@@ -425,10 +411,8 @@ impl Codebook {
         match self.vq {
             VqLookup::None => 0,
             VqLookup::Dense { .. } => 1,
-            VqLookup::ImplicitScaled { .. } => 2,
-            VqLookup::ExplicitScaled { .. } => 3,
-            VqLookup::Implicit { .. } => 4,
-            VqLookup::Explicit { .. } => 5,
+            VqLookup::Implicit { .. } => 2,
+            VqLookup::Explicit { .. } => 3,
         }
     }
 
@@ -451,7 +435,7 @@ impl Codebook {
                 let row = slice_row(vectors, entry, self.dimensions, n)?;
                 apply_row(dst, row, stride, |v| v);
             }
-            VqLookup::ImplicitScaled { sequence_p, scaled } => {
+            VqLookup::Implicit { sequence_p, scaled } => {
                 let lv = scaled.len();
                 if lv == 0 {
                     return Err(VorbisError::InvalidPacket);
@@ -473,7 +457,7 @@ impl Codebook {
                     });
                 }
             }
-            VqLookup::ExplicitScaled { sequence_p, scaled } => {
+            VqLookup::Explicit { sequence_p, scaled } => {
                 let row = slice_row(scaled, entry, self.dimensions, n)?;
                 if *sequence_p {
                     let mut last = 0.0f32;
@@ -486,212 +470,101 @@ impl Codebook {
                     apply_row(dst, row, stride, |v| v);
                 }
             }
-            VqLookup::Implicit {
-                minimum,
-                delta,
-                sequence_p,
-                multiplicands,
-            } => {
-                let lv = multiplicands.len();
-                if lv == 0 {
-                    return Err(VorbisError::InvalidPacket);
-                }
-                let (minimum, delta) = (*minimum, *delta);
-                let mut idx = entry as usize;
-                if *sequence_p {
-                    let mut last = 0.0f32;
-                    apply_strided(dst, n, stride, || {
-                        let val = f32::from(multiplicands[idx % lv]) * delta + minimum + last;
-                        idx /= lv;
-                        last = val;
-                        val
-                    });
-                } else {
-                    apply_strided(dst, n, stride, || {
-                        let val = f32::from(multiplicands[idx % lv]) * delta + minimum + 0.0f32;
-                        idx /= lv;
-                        val
-                    });
-                }
-            }
-            VqLookup::Explicit {
-                minimum,
-                delta,
-                sequence_p,
-                multiplicands,
-            } => {
-                let row = slice_row(multiplicands, entry, self.dimensions, n)?;
-                let (minimum, delta) = (*minimum, *delta);
-                if *sequence_p {
-                    let mut last = 0.0f32;
-                    apply_row(dst, row, stride, |raw| {
-                        let val = f32::from(raw) * delta + minimum + last;
-                        last = val;
-                        val
-                    });
-                } else {
-                    apply_row(dst, row, stride, |raw| {
-                        f32::from(raw) * delta + minimum + 0.0f32
-                    });
-                }
-            }
         }
         Ok(true)
     }
 }
 
-#[inline]
-fn try_charge(budget: &mut ByteBudget, bytes: usize) -> bool {
-    let Some(next) = budget.used.checked_add(bytes) else {
-        return false;
-    };
-    if next > budget.max {
-        return false;
-    }
-    budget.used = next;
-    true
-}
-
-fn try_expand_dense(
+/// Parses and deterministically materializes a VQ table, charging its exact `f32` footprint to
+/// `budget` with zero transient `Vec<u16>` heap allocation.
+///
+/// Representation choice depends solely on `entries * dimensions <= DENSE_VQ_MAX_FLOATS` (never
+/// on `budget.max`), keeping header parsing, `decode_packet`, and container decodes strictly
+/// monotonic in `max_bytes` and matching the 10-bit Huffman LUT contract.
+fn parse_vq(
+    reader: &mut BitReader<'_>,
     lookup_type: u32,
     entries: usize,
     dimensions: usize,
+    lookup_values: usize,
+    value_bits: u32,
     minimum: f32,
     delta: f32,
     sequence_p: bool,
-    multiplicands: &[u16],
     budget: &mut ByteBudget,
-) -> Option<Vec<f32>> {
-    let lv = multiplicands.len();
-    if entries == 0 || lv == 0 {
-        return None;
+) -> Result<VqLookup, VorbisError> {
+    if entries == 0 {
+        return Ok(VqLookup::Dense {
+            vectors: Vec::new(),
+        });
     }
-    let total = entries
+    if let Some(total) = entries
         .checked_mul(dimensions)
-        .filter(|&n| n <= DENSE_VQ_MAX_FLOATS)?;
-    let bytes = total.checked_mul(size_of::<f32>())?;
-    if !try_charge(budget, bytes) {
-        return None;
-    }
-    let mut vectors = Vec::new();
-    if reserve_exact(&mut vectors, total).is_err() {
-        budget.release(bytes);
-        return None;
-    }
-    if lookup_type == 1 {
-        for entry in 0..entries {
-            let mut idx = entry;
-            let mut last = 0.0f32;
-            for _ in 0..dimensions {
-                let raw = multiplicands[idx % lv];
-                idx /= lv;
-                let val = f32::from(raw) * delta + minimum + last;
-                if sequence_p {
-                    last = val;
+        .filter(|&n| n <= DENSE_VQ_MAX_FLOATS)
+    {
+        if lookup_type == 2 || dimensions == 1 {
+            budget.charge_count::<f32>(total)?;
+            let mut vectors = Vec::new();
+            reserve_exact(&mut vectors, total)?;
+            for _ in 0..entries {
+                let mut last = 0.0f32;
+                for _ in 0..dimensions {
+                    let raw = reader.read_bits(value_bits)? as u16;
+                    let val = f32::from(raw) * delta + minimum + last;
+                    if sequence_p {
+                        last = val;
+                    }
+                    vectors.push(val);
                 }
-                vectors.push(val);
             }
+            return Ok(VqLookup::Dense { vectors });
         }
-    } else {
-        for row in multiplicands.chunks_exact(dimensions) {
-            let mut last = 0.0f32;
-            for &raw in row {
-                let val = f32::from(raw) * delta + minimum + last;
-                if sequence_p {
-                    last = val;
+        if lookup_values > 0 && lookup_values <= MAX_DENSE_LATTICE_VALUES {
+            budget.charge_count::<f32>(total)?;
+            let mut mults = [0u16; MAX_DENSE_LATTICE_VALUES];
+            for slot in &mut mults[..lookup_values] {
+                *slot = reader.read_bits(value_bits)? as u16;
+            }
+            let mut vectors = Vec::new();
+            reserve_exact(&mut vectors, total)?;
+            for entry in 0..entries {
+                let mut idx = entry;
+                let mut last = 0.0f32;
+                for _ in 0..dimensions {
+                    let raw = mults[idx % lookup_values];
+                    idx /= lookup_values;
+                    let val = f32::from(raw) * delta + minimum + last;
+                    if sequence_p {
+                        last = val;
+                    }
+                    vectors.push(val);
                 }
-                vectors.push(val);
             }
+            return Ok(VqLookup::Dense { vectors });
         }
     }
-    debug_assert_eq!(vectors.len(), total);
-    Some(vectors)
-}
-
-fn try_scale_multiplicands(
-    minimum: f32,
-    delta: f32,
-    multiplicands: &[u16],
-    budget: &mut ByteBudget,
-) -> Option<Vec<f32>> {
-    let lv = multiplicands.len();
-    if lv == 0 {
-        return None;
-    }
-    let bytes = lv.checked_mul(size_of::<f32>())?;
-    if !try_charge(budget, bytes) {
-        return None;
-    }
+    budget.charge_count::<f32>(lookup_values)?;
     let mut scaled = Vec::new();
-    if reserve_exact(&mut scaled, lv).is_err() {
-        budget.release(bytes);
-        return None;
-    }
-    for &raw in multiplicands {
+    reserve_exact(&mut scaled, lookup_values)?;
+    for _ in 0..lookup_values {
+        let raw = reader.read_bits(value_bits)? as u16;
         // Add `+ 0.0` so `-0.0` matches `f32::from(raw) * delta + minimum + last` when `last == 0.0`.
         scaled.push(f32::from(raw) * delta + minimum + 0.0f32);
     }
-    Some(scaled)
-}
-
-fn build_vq(
-    lookup_type: u32,
-    entries: usize,
-    dimensions: usize,
-    minimum: f32,
-    delta: f32,
-    sequence_p: bool,
-    multiplicands: Vec<u16>,
-    budget: &mut ByteBudget,
-) -> VqLookup {
-    let mult_bytes = multiplicands.len() * size_of::<u16>();
-    if let Some(vectors) = try_expand_dense(
-        lookup_type,
-        entries,
-        dimensions,
-        minimum,
-        delta,
-        sequence_p,
-        &multiplicands,
-        budget,
-    ) {
-        drop(multiplicands);
-        budget.release(mult_bytes);
-        return VqLookup::Dense { vectors };
-    }
-    if let Some(scaled) = try_scale_multiplicands(minimum, delta, &multiplicands, budget) {
-        drop(multiplicands);
-        budget.release(mult_bytes);
-        return if lookup_type == 1 {
-            VqLookup::ImplicitScaled { sequence_p, scaled }
-        } else {
-            VqLookup::ExplicitScaled { sequence_p, scaled }
-        };
-    }
     if lookup_type == 1 {
-        VqLookup::Implicit {
-            minimum,
-            delta,
-            sequence_p,
-            multiplicands,
-        }
+        Ok(VqLookup::Implicit { sequence_p, scaled })
     } else {
-        VqLookup::Explicit {
-            minimum,
-            delta,
-            sequence_p,
-            multiplicands,
-        }
+        Ok(VqLookup::Explicit { sequence_p, scaled })
     }
 }
 
 #[inline]
-fn slice_row<T>(
-    table: &[T],
+fn slice_row(
+    table: &[f32],
     entry: u32,
     dimensions: usize,
     n: usize,
-) -> Result<&[T], VorbisError> {
+) -> Result<&[f32], VorbisError> {
     let base = (entry as usize)
         .checked_mul(dimensions)
         .ok_or(VorbisError::InvalidPacket)?;
@@ -701,7 +574,7 @@ fn slice_row<T>(
 }
 
 #[inline]
-fn apply_row<T: Copy>(dst: &mut [f32], row: &[T], stride: usize, mut map: impl FnMut(T) -> f32) {
+fn apply_row(dst: &mut [f32], row: &[f32], stride: usize, mut map: impl FnMut(f32) -> f32) {
     if stride == 1 && dst.len() >= row.len() {
         for (slot, &item) in dst[..row.len()].iter_mut().zip(row) {
             *slot += map(item);
