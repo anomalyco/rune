@@ -583,7 +583,7 @@ fn classify(icon: IconData<'_>, key: IconCacheKey, animated: &mut anim::Animated
                 icon.name
             );
         }
-        return if contains_ascii_ci(b, b"currentcolor") { Kind::ColorAndCurrent } else { Kind::Color };
+        return if contains_ascii_ci(b, b"currentcolor") || has_markup_escape(b) { Kind::ColorAndCurrent } else { Kind::Color };
     }
     if anim::may_be_animated(b)
         && let anim::CompileOutcome::Animated(plan) = anim::compile(b, icon.view)
@@ -626,14 +626,16 @@ fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
     haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
 }
 
+fn has_markup_escape(s: &str) -> bool {
+    s.as_bytes().iter().any(|&b| b == b'&' || b == b'\\')
+}
+
 /// Returns `true` when `rune-svg` may resolve `currentColor` eagerly during compilation rather
 /// than symbolically at render time (`feFlood`, `feDropShadow`, CSS `drop-shadow(...)`, `url(...)`
 /// fallback paints, standalone `color=`/`color:`, or XML/CSS escapes `&`/`\`).
 #[cfg(feature = "svg")]
 fn is_tint_sensitive(body: &str) -> bool {
-    if body.as_bytes().iter().any(|&b| b == b'&' || b == b'\\')
-        || contains_ascii_ci(body, b"drop-shadow")
-    {
+    if has_markup_escape(body) || contains_ascii_ci(body, b"drop-shadow") {
         return true;
     }
     if !contains_ascii_ci(body, b"currentcolor") {

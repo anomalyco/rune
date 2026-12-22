@@ -217,6 +217,10 @@ fn tint_sensitive_color_icons_do_not_share_compiled_docs_across_tints() {
         "url-escaped-fallback-current",
         r##"<svg viewBox="0 0 16 16"><rect width="8" height="16" fill="url&#40;#missing) currentColor"/><rect x="8" width="8" height="16" fill="#00ff00"/></svg>"##,
     );
+    static ESCAPED_CURRENT: Icon = Icon::svg(
+        "escaped-current-color",
+        r##"<svg viewBox="0 0 16 16"><rect width="8" height="16" fill="current&#67;olor"/><rect x="8" width="8" height="16" fill="#00ff00"/></svg>"##,
+    );
     let mut text = TextSystem::default();
     let red = srgb(0xff, 0x00, 0x00);
     let blue = srgb(0x00, 0x00, 0xff);
@@ -235,6 +239,13 @@ fn tint_sensitive_color_icons_do_not_share_compiled_docs_across_tints() {
     assert_eq!(rgb_at(e_red, 2, 8), [0xff, 0x00, 0x00, 0xff]);
     let e_blue = text.color_icon(&ESCAPED_FALLBACK, 16, blue, false).expect("escaped fallback blue");
     assert_eq!(rgb_at(e_blue, 2, 8), [0x00, 0x00, 0xff, 0xff]);
+
+    let c_red = text.color_icon(&ESCAPED_CURRENT, 16, red, false).expect("escaped current red");
+    assert_eq!(rgb_at(c_red, 2, 8), [0xff, 0x00, 0x00, 0xff]);
+    assert_eq!(rgb_at(c_red, 12, 8), [0x00, 0xff, 0x00, 0xff]);
+    let c_blue = text.color_icon(&ESCAPED_CURRENT, 16, blue, false).expect("escaped current blue");
+    assert_eq!(rgb_at(c_blue, 2, 8), [0x00, 0x00, 0xff, 0xff]);
+    assert_eq!(rgb_at(c_blue, 12, 8), [0x00, 0xff, 0x00, 0xff]);
 
     // Reloading `f_red` after GPU release and doc eviction must recompile with red, not black/blue.
     let mut a1 = ImageAtlas::default();
