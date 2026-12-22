@@ -26,9 +26,9 @@ pub use lifecycle::{
     unpin_atlas_after_submit, unregister_device_tail_page,
 };
 pub(crate) use lifecycle::{
-    can_retain_undrawn_head, current_event_seq, drain_events_since, migrate_scope,
-    on_source_dropped, resident_bytes_for_atlas, sync_atlas_pages, touch_warm_source,
-    unregister_atlas,
+    can_retain_undrawn_head, current_event_seq, drain_events_since, merge_atlas_frame,
+    migrate_scope, on_source_dropped, resident_bytes_for_atlas, sync_atlas_pages,
+    touch_warm_source, unregister_atlas,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use lifecycle::{
@@ -208,6 +208,8 @@ struct BudgetCoordinator {
     atlas_drawn: FxHashMap<u64, Vec<HeadKey>>,
     atlas_shown: FxHashMap<u64, Vec<HeadKey>>,
     atlas_pinned: FxHashMap<u64, Vec<HeadKey>>,
+    dirty_shown_atlases: SmallAtlasSet,
+    dirty_pinned_atlases: SmallAtlasSet,
     /// Heads whose source handle dropped while still drawn/pinned; reaped in O(dead).
     dead_heads: Vec<HeadKey>,
     /// Bounded monotonic event log of head evictions and source drops so atlases stay O(changed).
@@ -317,6 +319,8 @@ impl BudgetCoordinator {
                 self.scopes_by_source.remove(&key.source_id);
             }
         }
+        for &aid in rec.shown_last_frame.as_slice() { self.dirty_shown_atlases.insert(aid); }
+        for &aid in rec.pinned_for_submit.as_slice() { self.dirty_pinned_atlases.insert(aid); }
         if emit_evicted {
             self.push_event(ResidencyEvent::HeadEvicted {
                 scope: key.scope,
@@ -387,18 +391,21 @@ impl BudgetCoordinator {
         self.note_drawn_slot(slot, key, atlas_id);
     }
 
-    fn finish_frame_lists(&mut self, atlas_id: u64, defer_unpin_until_submit: bool) {
-        let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, .. } = self;
-        if let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
-            for key in old_shown.drain(..) {
-                // Keep membership for heads redrawn this frame so a 2-window shared head does not
-                // demote `Many -> One` and immediately reallocate `Box<Vec<u64>>` below.
-                if let Some(rec) = heads.get_mut(&key)
-                    && !rec.drawn_this_frame.contains(atlas_id)
-                {
-                    rec.shown_last_frame.remove(atlas_id);
+    fn finish_frame_lists(&mut self, atlas_id: u64, defer_unpin_until_submit: bool, clear_shown: bool) {
+        let Self { heads, atlas_drawn, atlas_shown, atlas_pinned, dirty_shown_atlases, dirty_pinned_atlases, .. } = self;
+        if clear_shown {
+            dirty_shown_atlases.remove(atlas_id);
+            if let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
+                for key in old_shown.drain(..) {
+                    // Keep membership for heads redrawn this frame so a 2-window shared head does not
+                    // demote `Many -> One` and immediately reallocate `Box<Vec<u64>>` below.
+                    if let Some(rec) = heads.get_mut(&key) && !rec.drawn_this_frame.contains(atlas_id) {
+                        rec.shown_last_frame.remove(atlas_id);
+                    }
                 }
             }
+        } else if dirty_shown_atlases.remove(atlas_id) && let Some(old_shown) = atlas_shown.get_mut(&atlas_id) {
+            old_shown.retain(|k| heads.get(k).is_some_and(|r| r.shown_last_frame.contains(atlas_id)));
         }
         let Some(drawn) = atlas_drawn.get_mut(&atlas_id) else {
             return;
@@ -410,17 +417,16 @@ impl BudgetCoordinator {
         shown.reserve(drawn.len());
         let mut pinned = defer_unpin_until_submit.then(|| {
             let list = atlas_pinned.entry(atlas_id).or_default();
+            if dirty_pinned_atlases.remove(atlas_id) {
+                list.retain(|k| heads.get(k).is_some_and(|r| r.pinned_for_submit.contains(atlas_id)));
+            }
             list.reserve(drawn.len());
             list
         });
         for key in drawn.drain(..) {
-            if let Some(rec) = heads.get_mut(&key)
-                && rec.drawn_this_frame.remove(atlas_id)
-            {
-                rec.shown_last_frame.insert(atlas_id);
-                shown.push(key);
-                if let Some(list) = pinned.as_mut() {
-                    rec.pinned_for_submit.insert(atlas_id);
+            if let Some(rec) = heads.get_mut(&key) && rec.drawn_this_frame.remove(atlas_id) {
+                if rec.shown_last_frame.insert(atlas_id) || clear_shown { shown.push(key); }
+                if let Some(list) = pinned.as_mut() && (rec.pinned_for_submit.insert(atlas_id) || clear_shown) {
                     list.push(key);
                 }
             }
@@ -474,6 +480,7 @@ impl BudgetCoordinator {
     fn enforce_locked(
         &mut self,
         protect: Option<HeadKey>,
+        protect_shown: Option<u64>,
         actions: &mut Vec<DeferredAction>,
     ) -> u64 {
         self.reap_dead_heads(actions);
@@ -491,7 +498,7 @@ impl BudgetCoordinator {
                 };
                 let (key, is_dead, can_volatile) = {
                     let (key, rec) = self.heads.slot_entry(slot);
-                    if Some(*key) == protect || rec.is_drawn_now() {
+                    if Some(*key) == protect || rec.is_drawn_now() || protect_shown.is_some_and(|aid| rec.shown_last_frame.contains(aid)) {
                         skipped.push((lk, slot));
                         continue;
                     }
@@ -587,7 +594,7 @@ pub fn set_gpu_budget(budget: Option<GpuBudget>) {
         c.budget = budget;
         BUDGET_ACTIVE.store(budget.is_some(), Ordering::Release);
         if budget.is_some() {
-            let _excess = c.enforce_locked(None, &mut actions);
+            let _excess = c.enforce_locked(None, None, &mut actions);
         } else {
             c.heads.clear();
             c.resident_lru.clear();
@@ -600,6 +607,7 @@ pub fn set_gpu_budget(budget: Option<GpuBudget>) {
             c.atlas_drawn.clear();
             c.atlas_shown.clear();
             c.atlas_pinned.clear();
+            c.dirty_shown_atlases = SmallAtlasSet::Empty; c.dirty_pinned_atlases = SmallAtlasSet::Empty;
             c.dead_heads.clear();
             c.atlas_tail_pages.clear();
             c.atlas_tail_bytes = 0;
@@ -711,7 +719,7 @@ pub fn register_head(reg: HeadRegistration) -> u64 {
             new_alloc_id
         };
         let protect = reg.atlas_id.map(|_| key);
-        let _excess = c.enforce_locked(protect, &mut actions);
+        let _excess = c.enforce_locked(protect, reg.atlas_id, &mut actions);
         alloc_id
     };
     run_actions(actions);
@@ -776,6 +784,13 @@ pub fn is_head_tracked(scope: u64, source_id: u64, generation: u64) -> bool {
     c.heads
         .get(&HeadKey { scope, source_id })
         .is_some_and(|r| r.generation == generation)
+}
+
+#[cfg(test)]
+#[cfg(all(not(all(target_arch = "wasm32", target_os = "unknown")), feature = "png"))]
+pub(crate) fn atlas_shown_len_for_test(atlas_id: u64) -> usize {
+    let c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.atlas_shown.get(&atlas_id).map_or(0, Vec::len)
 }
 
 #[cfg(test)]

@@ -94,6 +94,9 @@ pub mod render {
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "uber-shaders", feature = "layer-effects", feature = "icons"))]
     #[path = "spatial_node_tests.rs"]
     mod spatial_node_tests;
+    #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot", feature = "icons"))]
+    #[path = "spatial_image_residency_tests.rs"]
+    mod spatial_image_residency_tests;
     #[cfg(all(test, not(target_arch = "wasm32"), feature = "cpu-boot"))]
     #[path = "spatial_tree_tests.rs"]
     mod spatial_tree_tests;

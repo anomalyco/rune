@@ -609,6 +609,10 @@ impl ImageAtlas {
 
     #[doc(hidden)]
     #[inline]
+    pub fn end_overlay_frame(&mut self) {}
+
+    #[doc(hidden)]
+    #[inline]
     pub fn active_gpu_slot_ptrs(&self) -> HashSet<usize> {
         Default::default()
     }

@@ -545,12 +545,9 @@ impl RuntimeCore {
         if base_len > end_len || end_len != self.instances.len() {
             return IdleBuildSkip::Rebuild;
         }
-        let prev_images = self.images.copies;
         self.instances.truncate(base_len);
         self.update_help();
-        if self.images.copies != prev_images {
-            self.images.end_frame();
-        }
+        self.images.end_overlay_frame();
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }

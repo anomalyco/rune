@@ -472,6 +472,7 @@ impl RuntimeCore {
         self.begin_exit_mask();
         let forced_off = hooks::paint::keep_off_once(&self.paint);
         self.motion.sync_live_anim_source((sources & AnimSource::LIVE) != 0);
+        let prev_build_gen = self.tree.build_gen;
         let mut build_anim = hooks::paint::build(self);
         // Compensate drawn motion, leaving unrelated layout and growth springs alone.
         let mut chrome_projected = false;
@@ -590,7 +591,11 @@ impl RuntimeCore {
             );
         }
         self.note_atlas_miss_recovery();
-        self.images.end_frame();
+        if self.tree.build_gen != prev_build_gen {
+            self.images.end_frame();
+        } else {
+            self.images.end_overlay_frame();
+        }
         if self.track_marks {
             self.marks.resize(self.instances.len(), 0);
         }

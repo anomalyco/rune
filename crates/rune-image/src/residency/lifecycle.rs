@@ -69,7 +69,7 @@ pub fn touch_or_promote_head(
             });
             if let Some((slot, alloc_id)) = matched {
                 c.touch_and_note_drawn_slot(slot, key, atlas_id);
-                let _excess = c.enforce_locked(Some(key), &mut actions);
+                let _excess = c.enforce_locked(Some(key), Some(atlas_id), &mut actions);
                 HeadLookup::Resident(alloc_id)
             } else {
                 HeadLookup::Missing
@@ -134,7 +134,7 @@ pub(crate) fn touch_warm_source(source_id: u64) {
                 // Do not protect an undrawn head promoted by `warm()`: `last_touch` already gives
                 // it newest-LRU priority when `budget.resident` can fit it, while `resident == 0`
                 // stays strictly bounded.
-                let _excess = c.enforce_locked(None, &mut actions);
+                let _excess = c.enforce_locked(None, None, &mut actions);
             }
         } else if let Some(rec) = c.remove_head_rec(&key, true)
             && let Some(old_ctrl) = rec.control
@@ -233,7 +233,8 @@ pub(crate) fn drain_events_since(cursor: &mut u64, scope: u64) -> Result<Vec<Res
 
 impl super::BudgetCoordinator {
     fn clear_pinned_for_atlas(&mut self, atlas_id: u64, keep_drawn: bool) {
-        let Self { heads, atlas_pinned, .. } = self;
+        let Self { heads, atlas_pinned, dirty_pinned_atlases, .. } = self;
+        dirty_pinned_atlases.remove(atlas_id);
         if let Some(pinned) = atlas_pinned.get_mut(&atlas_id) {
             for key in pinned.drain(..) {
                 if let Some(rec) = heads.get_mut(&key)
@@ -246,15 +247,17 @@ impl super::BudgetCoordinator {
     }
 
     fn pin_shown_for_submit(&mut self, atlas_id: u64) {
-        let Self { heads, atlas_shown, atlas_pinned, .. } = self;
-        let Some(shown) = atlas_shown.get(&atlas_id) else {
-            return;
-        };
-        if shown.is_empty() {
-            return;
+        let Self { heads, atlas_shown, atlas_pinned, dirty_shown_atlases, dirty_pinned_atlases, .. } = self;
+        let Some(shown) = atlas_shown.get_mut(&atlas_id) else { return; };
+        if dirty_shown_atlases.remove(atlas_id) {
+            shown.retain(|k| heads.get(k).is_some_and(|r| r.shown_last_frame.contains(atlas_id)));
         }
+        if shown.is_empty() { return; }
         let pinned = atlas_pinned.entry(atlas_id).or_default();
-        for &key in shown {
+        if dirty_pinned_atlases.remove(atlas_id) {
+            pinned.retain(|k| heads.get(k).is_some_and(|r| r.pinned_for_submit.contains(atlas_id)));
+        }
+        for &key in shown.iter() {
             if let Some(rec) = heads.get_mut(&key)
                 && rec.pinned_for_submit.insert(atlas_id)
             {
@@ -282,12 +285,23 @@ pub fn finish_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) -> EndF
         c.clear_pinned_for_atlas(atlas_id, defer_unpin_until_submit);
         // Enforce BEFORE clearing `drawn_this_frame` so anything drawn in this frame is strictly
         // protected from eviction on this frame's `end_frame`.
-        let excess = c.enforce_locked(None, &mut actions);
-        c.finish_frame_lists(atlas_id, defer_unpin_until_submit);
+        let excess = c.enforce_locked(None, None, &mut actions);
+        c.finish_frame_lists(atlas_id, defer_unpin_until_submit, true);
         excess
     };
     run_actions(actions);
     EndFrameBudgetPlan { excess_tail_bytes }
+}
+
+/// Merges `atlas_id`'s `drawn_this_frame` heads into `shown_last_frame` (and `pinned_for_submit`
+/// when `defer_unpin_until_submit` is true) without clearing previously shown heads or running
+/// budget enforcement.
+pub(crate) fn merge_atlas_frame(atlas_id: u64, defer_unpin_until_submit: bool) {
+    if !gpu_budget_active() {
+        return;
+    }
+    let mut c = coordinator().lock().unwrap_or_else(|e| e.into_inner());
+    c.finish_frame_lists(atlas_id, defer_unpin_until_submit, false);
 }
 
 /// Pins heads shown in `atlas_id`'s latest finished frame until GPU submission finishes so
@@ -333,6 +347,7 @@ fn clear_atlas_refs_locked(c: &mut super::BudgetCoordinator, atlas_id: u64) {
     let shown = c.atlas_shown.remove(&atlas_id);
     let drawn = c.atlas_drawn.remove(&atlas_id);
     let pinned = c.atlas_pinned.remove(&atlas_id);
+    c.dirty_shown_atlases.remove(atlas_id); c.dirty_pinned_atlases.remove(atlas_id);
     for key in shown
         .into_iter()
         .flatten()
@@ -387,7 +402,7 @@ fn demote_heads_for_atlas_inner(atlas_id: u64, scope: u64, include_shown: bool) 
                 actions.push(DeferredAction::Release(ctrl));
             }
         }
-        let _excess = c.enforce_locked(None, &mut actions);
+        let _excess = c.enforce_locked(None, (!include_shown).then_some(atlas_id), &mut actions);
     }
     run_actions(actions);
 }
@@ -543,7 +558,7 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
             }
         }
         if to_promote.is_empty() {
-            let _excess = c.enforce_locked(None, &mut actions);
+            let _excess = c.enforce_locked(None, None, &mut actions);
         }
     }
     if !to_promote.is_empty() {
@@ -580,7 +595,7 @@ pub(crate) fn migrate_scope(old_scope: u64, new_scope: u64) {
             }
         }
         for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.insert(u64::MAX); } }
-        let _excess = c.enforce_locked(None, &mut actions);
+        let _excess = c.enforce_locked(None, None, &mut actions);
         for &k in &protected { if let Some(r) = c.heads.get_mut(&k) { r.drawn_this_frame.remove(u64::MAX); } }
     }
     run_actions(actions);
@@ -759,6 +774,7 @@ pub fn reset_residency_for_test() {
         c.atlas_drawn.clear();
         c.atlas_shown.clear();
         c.atlas_pinned.clear();
+        c.dirty_shown_atlases = Default::default(); c.dirty_pinned_atlases = Default::default();
         c.dead_heads.clear();
         c.events.clear();
         c.next_event_seq = 0;
