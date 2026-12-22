@@ -18,7 +18,9 @@
 
 mod solve;
 
+pub use solve::SolveScratch;
 pub use solve::solve;
+pub use solve::solve_with_scratch;
 
 /// How strictly a line's spacing limits hold.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -160,6 +162,56 @@ impl Paragraph {
             end_protrusions: None,
             space,
         }
+    }
+
+    /// Resets the paragraph to an empty state matching [`Self::new`], keeping allocated `Vec`
+    /// capacities and dropping any optional protrusion arrays.
+    pub fn clear(&mut self, space: f64) {
+        reset_prefix(&mut self.widths);
+        reset_prefix(&mut self.characters);
+        reset_prefix(&mut self.inner);
+        self.gaps.clear();
+        self.opportunities.clear();
+        self.end_hangs.clear();
+        self.start_hangs.clear();
+        self.start_protrusions = None;
+        self.end_protrusions = None;
+        self.space = space;
+    }
+
+    /// Caps retained buffer capacities to `word_cap` words without dropping existing words or
+    /// breaking the leading `0.0` prefix-sum sentinel (falling back to fresh allocations if
+    /// shrinking leaves excess capacity).
+    pub fn shrink_to(&mut self, word_cap: usize) {
+        let prefix_cap = word_cap.saturating_add(1);
+        shrink_prefix_to(&mut self.widths, prefix_cap);
+        shrink_prefix_to(&mut self.characters, prefix_cap);
+        shrink_prefix_to(&mut self.inner, prefix_cap);
+        shrink_vec_to(&mut self.gaps, word_cap);
+        shrink_vec_to(&mut self.opportunities, word_cap);
+        shrink_vec_to(&mut self.end_hangs, word_cap);
+        shrink_vec_to(&mut self.start_hangs, word_cap);
+        if let Some(start) = &mut self.start_protrusions {
+            shrink_vec_to(start, word_cap);
+        }
+        if let Some(end) = &mut self.end_protrusions {
+            shrink_vec_to(end, word_cap);
+        }
+    }
+
+    /// Maximum retained word capacity across this paragraph's internal buffers.
+    pub fn capacity(&self) -> usize {
+        self.widths
+            .capacity()
+            .saturating_sub(1)
+            .max(self.characters.capacity().saturating_sub(1))
+            .max(self.inner.capacity().saturating_sub(1))
+            .max(self.gaps.capacity())
+            .max(self.opportunities.capacity())
+            .max(self.end_hangs.capacity())
+            .max(self.start_hangs.capacity())
+            .max(self.start_protrusions.as_ref().map_or(0, Vec::capacity))
+            .max(self.end_protrusions.as_ref().map_or(0, Vec::capacity))
     }
 
     /// Words split at ASCII whitespace, measured by `measure` (as Justice's `prepare` does for
@@ -360,5 +412,43 @@ pub struct Layout {
     pub candidates: usize,
 }
 
+#[inline]
+fn reset_prefix(v: &mut Vec<f64>) {
+    v.truncate(1);
+    if let Some(first) = v.first_mut() {
+        *first = 0.0;
+    } else {
+        v.push(0.0);
+    }
+}
+
+#[inline]
+pub(crate) fn shrink_vec_to<T>(v: &mut Vec<T>, max_cap: usize) {
+    let target = max_cap.max(v.len());
+    if v.capacity() > target {
+        v.shrink_to(target);
+        if v.is_empty() && v.capacity() > target {
+            *v = Vec::new();
+        }
+    }
+}
+
+#[inline]
+fn shrink_prefix_to(v: &mut Vec<f64>, max_cap: usize) {
+    let target = max_cap.max(v.len()).max(1);
+    if v.capacity() > target {
+        v.shrink_to(target);
+        if v.capacity() > target && v.len() == 1 {
+            let first = v[0];
+            *v = vec![first];
+        }
+    }
+    if v.is_empty() {
+        *v = vec![0.0];
+    }
+}
+
+#[cfg(test)]
+mod solve_fast_tests;
 #[cfg(test)]
 mod tests;

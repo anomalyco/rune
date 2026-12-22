@@ -1,7 +1,63 @@
 //! The fitting pass: each candidate line's spacing and cost, and the dynamic program over break
 //! points that picks a paragraph's breaks together.
 
-use crate::{Ending, Invalid, Layout, Line, LineCount, Mode, Options, Paragraph};
+use crate::{Ending, Invalid, Layout, Line, LineCount, Mode, Options, Paragraph, shrink_vec_to};
+
+/// Reusable working buffers for [`solve_with_scratch`].
+#[derive(Clone, Debug, Default)]
+pub struct SolveScratch {
+    costs: Vec<f64>,
+    previous: Vec<usize>,
+    reachable: Vec<usize>,
+    openings: Vec<f64>,
+    hangings: Vec<f64>,
+}
+
+impl SolveScratch {
+    /// Clears all buffered lengths while retaining allocated capacities.
+    pub fn clear(&mut self) {
+        self.costs.clear();
+        self.previous.clear();
+        self.reachable.clear();
+        self.openings.clear();
+        self.hangings.clear();
+    }
+
+    /// Caps retained DP-table capacities to `max_cells` and per-word buffer capacities to
+    /// `max_words` (falling back to empty `Vec`s if shrinking leaves excess capacity).
+    pub fn shrink_to(&mut self, max_cells: usize, max_words: usize) {
+        shrink_vec_to(&mut self.costs, max_cells);
+        shrink_vec_to(&mut self.previous, max_cells);
+        shrink_vec_to(&mut self.reachable, max_words);
+        shrink_vec_to(&mut self.openings, max_words);
+        shrink_vec_to(&mut self.hangings, max_words);
+    }
+
+    /// Maximum retained element capacity across the DP-table buffers (`costs`, `previous`).
+    pub fn cell_capacity(&self) -> usize { self.costs.capacity().max(self.previous.capacity()) }
+
+    /// Maximum retained element capacity across the per-word buffers (`reachable`, `openings`,
+    /// `hangings`).
+    pub fn word_capacity(&self) -> usize {
+        self.reachable.capacity().max(self.openings.capacity()).max(self.hangings.capacity())
+    }
+}
+
+#[inline]
+fn resize_scratch<T: Copy>(v: &mut Vec<T>, len: usize, fill: T) -> Result<(), Invalid> {
+    v.clear();
+    if v.capacity() < len { v.try_reserve_exact(len).map_err(|_| Invalid::Measure)?; }
+    v.resize(len, fill);
+    Ok(())
+}
+
+struct FitEnv<'a> {
+    p: &'a Paragraph,
+    o: &'a Options,
+    openings: &'a [f64],
+    hangings: &'a [f64],
+    max_cost: f64,
+}
 
 const CUBE_ROOT_2: f64 = 1.259_921_049_894_873_2;
 
@@ -208,100 +264,94 @@ fn cap_scaled_term(val: f64, count: f64, base: f64) -> f64 {
     })
 }
 
-fn span_bounds(s: &[f64]) -> (f64, f64) {
-    let Some((&first, rest)) = s.split_first() else {
-        return (0.0, 0.0);
-    };
-    let (mut lo, mut hi) = (first, first);
-    for &v in rest {
-        lo = lo.min(v);
-        hi = hi.max(v);
-    }
-    (lo, hi)
-}
-
 fn validate<'a>(p: &Paragraph, measure: &'a [f64], o: &Options) -> Result<&'a [f64], Invalid> {
     if measure.is_empty() || measure.iter().any(|w| !w.is_finite() || *w <= 0.0) {
         return Err(Invalid::Measure);
     }
-    let n = p.len();
+    let (n, m) = (p.len(), p.gaps.len());
     let gaps_ok = if n == 0 {
-        p.gaps.is_empty() && p.opportunities.is_empty()
+        m == 0 && p.opportunities.is_empty()
     } else {
-        (p.gaps.len() == n || p.gaps.len() == n + 1) && p.opportunities.len() == p.gaps.len()
+        (m == n || m == n + 1) && p.opportunities.len() == m
     };
+    let (start_pro, end_pro) = (p.start_protrusions.as_deref(), p.end_protrusions.as_deref());
     let lengths_ok = p.widths.len() == n + 1
         && p.characters.len() == n + 1
         && p.inner.len() == n + 1
         && p.end_hangs.len() == n
         && p.start_hangs.len() == n
-        && gaps_ok;
-    let all_finite = |s: &[f64]| s.iter().all(|v| v.is_finite());
-    let non_negative = |s: &[f64]| s.iter().all(|v| v.is_finite() && *v >= 0.0);
-    let protrusions_ok = |opt: &Option<Vec<f64>>| opt.as_ref().is_none_or(|v| v.len() == n && non_negative(v));
-    if !lengths_ok
-        || !all_finite(&p.widths)
-        || !all_finite(&p.characters)
-        || !all_finite(&p.inner)
-        || !all_finite(&p.gaps)
-        || !all_finite(&p.opportunities)
-        || !p.characters.windows(2).all(|w| w[1] >= w[0])
-        || !p.inner.windows(2).all(|w| w[1] >= w[0])
-        || !p.opportunities.windows(2).all(|w| w[1] >= w[0])
-        || !non_negative(&p.end_hangs)
-        || !non_negative(&p.start_hangs)
-        || !protrusions_ok(&p.start_protrusions)
-        || !protrusions_ok(&p.end_protrusions)
-    {
-        return Err(Invalid::Measure);
+        && gaps_ok
+        && start_pro.is_none_or(|v| v.len() == n)
+        && end_pro.is_none_or(|v| v.len() == n);
+    if !lengths_ok { return Err(Invalid::Measure); }
+    let (w0, mut c_prev, mut in_prev) = (p.widths[0], p.characters[0], p.inner[0]);
+    if !w0.is_finite() || !c_prev.is_finite() || !in_prev.is_finite() { return Err(Invalid::Measure); }
+    let (mut width_lo, mut width_hi) = (w0, w0);
+    let (mut gap_lo, mut gap_hi, mut opp_prev) = if m > 0 {
+        let (g0, o0) = (p.gaps[0], p.opportunities[0]);
+        if !g0.is_finite() || !o0.is_finite() { return Err(Invalid::Measure); }
+        (g0, g0, o0)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    for i in 0..n {
+        let (w, c, inn) = (p.widths[i + 1], p.characters[i + 1], p.inner[i + 1]);
+        let (eh, sh) = (p.end_hangs[i], p.start_hangs[i]);
+        if !w.is_finite() || !c.is_finite() || c < c_prev || !inn.is_finite() || inn < in_prev
+            || !eh.is_finite() || eh < 0.0 || !sh.is_finite() || sh < 0.0
+            || start_pro.is_some_and(|v| !v[i].is_finite() || v[i] < 0.0)
+            || end_pro.is_some_and(|v| !v[i].is_finite() || v[i] < 0.0)
+        {
+            return Err(Invalid::Measure);
+        }
+        width_lo = width_lo.min(w);
+        width_hi = width_hi.max(w);
+        c_prev = c;
+        in_prev = inn;
+        if i > 0 {
+            let (g, opp) = (p.gaps[i], p.opportunities[i]);
+            if !g.is_finite() || !opp.is_finite() || opp < opp_prev { return Err(Invalid::Measure); }
+            gap_lo = gap_lo.min(g);
+            gap_hi = gap_hi.max(g);
+            opp_prev = opp;
+        }
     }
-    let (width_lo, width_hi) = span_bounds(&p.widths);
-    let (gap_lo, gap_hi) = span_bounds(&p.gaps);
-    let width_span = width_hi - width_lo;
-    let gap_span = gap_hi - gap_lo;
-    let opp_lo = p.opportunities.first().copied().unwrap_or(0.0);
-    let opp_hi = p.opportunities.last().copied().unwrap_or(0.0);
-    let inner_lo = p.inner.first().copied().unwrap_or(0.0);
-    let inner_hi = p.inner.last().copied().unwrap_or(0.0);
-    let char_lo = p.characters.first().copied().unwrap_or(0.0);
-    let char_hi = p.characters.last().copied().unwrap_or(0.0);
-    if !width_span.is_finite()
-        || !gap_span.is_finite()
-        || !(width_span + gap_span).is_finite()
-        || !(width_span + gap_hi - gap_lo).is_finite()
-        || !(-width_span + gap_lo - gap_hi).is_finite()
-        || !(opp_hi - opp_lo).is_finite()
-        || !(opp_hi + inner_hi).is_finite()
+    if m > n {
+        let (g, opp) = (p.gaps[n], p.opportunities[n]);
+        if !g.is_finite() || !opp.is_finite() || opp < opp_prev { return Err(Invalid::Measure); }
+        gap_lo = gap_lo.min(g);
+        gap_hi = gap_hi.max(g);
+    }
+    let (width_span, gap_span) = (width_hi - width_lo, gap_hi - gap_lo);
+    let (opp_lo, opp_hi) = if m > 0 { (p.opportunities[0], p.opportunities[m - 1]) } else { (0.0, 0.0) };
+    let (inner_lo, inner_hi) = (p.inner[0], p.inner[n]);
+    let (char_lo, char_hi) = (p.characters[0], p.characters[n]);
+    if !width_span.is_finite() || !gap_span.is_finite() || !(width_span + gap_span).is_finite()
+        || !(width_span + gap_hi - gap_lo).is_finite() || !(-width_span + gap_lo - gap_hi).is_finite()
+        || !(opp_hi - opp_lo).is_finite() || !(opp_hi + inner_hi).is_finite()
         || !(opp_hi - opp_lo + inner_hi - inner_lo).is_finite()
-        || !(char_hi - char_lo + n as f64).is_finite()
-        || !(char_hi + n as f64).is_finite()
+        || !(char_hi - char_lo + n as f64).is_finite() || !(char_hi + n as f64).is_finite()
     {
         return Err(Invalid::Measure);
     }
-    if o.lines == Some(LineCount::Exactly(0)) {
-        return Err(Invalid::LineCount);
-    }
+    if o.lines == Some(LineCount::Exactly(0)) { return Err(Invalid::LineCount); }
     let numeric = [o.stretch, o.shrink, o.tracking, o.compression_penalty, o.emergency_stretch, o.hanging, o.opening, o.protrusion, o.adjacent_penalty, o.last_line, o.widow_penalty];
     if numeric.iter().any(|v| !v.is_finite() || *v < 0.0) || [o.shrink, o.last_line, o.hanging, o.opening, o.protrusion].iter().any(|v| *v > 1.0) {
         return Err(Invalid::Policy);
     }
-    if !p.is_empty() && !(p.space > 0.0 && p.space.is_finite()) {
-        return Err(Invalid::Space);
-    }
+    if !p.is_empty() && !(p.space > 0.0 && p.space.is_finite()) { return Err(Invalid::Space); }
     Ok(measure)
 }
 
 /// Scores the line of words `start..end` set to `width` into `out`.
-fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergency: bool, out: &mut Line) {
+fn fit(env: &FitEnv<'_>, start: usize, end: usize, width: f64, emergency: bool, out: &mut Line) {
+    let (p, o) = (env.p, env.o);
     let gaps = p.opportunities(start, end);
     let chars = p.characters(start, end);
     let natural = p.natural(start, end);
     let last = end == p.len();
-    let hanging = (p.end_hangs[end - 1] * o.hanging).max(p.end_protrusions.as_ref().map_or(0.0, |e| e[end - 1]) * o.protrusion);
-    let opening = match &p.start_protrusions {
-        Some(s) => s[start] * o.protrusion,
-        None => p.start_hangs[start] * o.opening,
-    };
+    let hanging = env.hangings[end - 1];
+    let opening = env.openings[start];
     let target = clamp_finite(width + hanging + opening);
     let delta = if last && natural <= target { 0.0 } else { clamp_finite(target - natural) };
     let flex = if delta >= 0.0 { o.stretch } else { o.shrink };
@@ -427,7 +477,7 @@ fn fit(p: &Paragraph, start: usize, end: usize, width: f64, o: &Options, emergen
     finish(out, p, o);
     let remaining = out.residual;
     let failure = if remaining.abs() > 0.01 { overflow_cost(remaining, if remaining < 0.0 { o.mode } else { Mode::Strict }) } else { 0.0 };
-    let max_cost = max_line_cost(p.len());
+    let max_cost = env.max_cost;
     let weighted_strain = if delta < 0.0 {
         if o.compression_penalty == 0.0 { 0.0 } else { strain * o.compression_penalty }
     } else {
@@ -570,6 +620,11 @@ fn cheapest(costs: &[f64], from: usize, count: usize) -> usize {
 /// repeating. Exact within the first viable pass (ordinary fitting, then emergency stretch
 /// scoring); both passes prune only candidates that provably overflow.
 pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Invalid> {
+    solve_with_scratch(p, measure, o, &mut SolveScratch::default())
+}
+
+/// Like [`solve`], reusing working allocations inside `scratch`.
+pub fn solve_with_scratch(p: &Paragraph, measure: &[f64], o: &Options, scratch: &mut SolveScratch) -> Result<Layout, Invalid> {
     let widths = validate(p, measure, o)?;
     let n = p.len();
     let cap_lines = match o.lines {
@@ -581,86 +636,110 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
     let cells = (n + 1).checked_mul(s.states).ok_or(Invalid::Measure)?;
     let max_cost = max_line_cost(n);
     let adjacent_penalty = o.adjacent_penalty.min(max_cost);
-    let mut costs = Vec::new();
-    costs.try_reserve_exact(cells).map_err(|_| Invalid::Measure)?;
-    costs.resize(cells, f64::INFINITY);
-    let mut previous = Vec::new();
-    previous.try_reserve_exact(cells).map_err(|_| Invalid::Measure)?;
-    previous.resize(cells, 0usize);
-    let mut reachable = vec![0usize; n + 1];
-    let mut candidates = 0;
-    let mut scratch = Line::default();
-    let mut emergency = false;
-    let max_opening = match &p.start_protrusions {
-        Some(v) => v.iter().fold(0.0f64, |m, x| m.max(x * o.protrusion)),
-        None => p.start_hangs.iter().fold(0.0f64, |m, x| m.max(x * o.opening)),
-    };
+    resize_scratch(&mut scratch.costs, cells, f64::INFINITY)?;
+    resize_scratch(&mut scratch.previous, cells, 0usize)?;
+    resize_scratch(&mut scratch.reachable, n + 1, 0usize)?;
+    scratch.openings.clear();
+    scratch.hangings.clear();
+    if scratch.openings.capacity() < n { scratch.openings.try_reserve_exact(n).map_err(|_| Invalid::Measure)?; }
+    if scratch.hangings.capacity() < n { scratch.hangings.try_reserve_exact(n).map_err(|_| Invalid::Measure)?; }
+    let (start_pro, end_pro) = (p.start_protrusions.as_deref(), p.end_protrusions.as_deref());
     // A longer candidate must never be narrower at maximum compression; exotic policies
     // (tracking wider than glyphs) search everything.
     let compressed = |width: f64, spaces: f64, chars: f64| width - space_flex_budget(spaces, p.space, o.shrink) >= chars * o.tracking;
-    let monotone = (0..n).all(|i| compressed(p.widths[i + 1] - p.widths[i], p.inner[i + 1] - p.inner[i], p.characters[i + 1] - p.characters[i]))
-        && (1..n).all(|i| compressed(p.gaps[i] - p.gaps[i - 1], p.opportunities[i] - p.opportunities[i - 1], 1.0));
+    let (mut max_opening, mut monotone) = (0.0f64, true);
+    for i in 0..n {
+        let opening = match start_pro { Some(v) => v[i] * o.protrusion, None => p.start_hangs[i] * o.opening };
+        let hanging = (p.end_hangs[i] * o.hanging).max(end_pro.map_or(0.0, |e| e[i]) * o.protrusion);
+        scratch.openings.push(opening);
+        scratch.hangings.push(hanging);
+        max_opening = max_opening.max(opening);
+        if monotone {
+            monotone = compressed(p.widths[i + 1] - p.widths[i], p.inner[i + 1] - p.inner[i], p.characters[i + 1] - p.characters[i])
+                && (i == 0 || compressed(p.gaps[i] - p.gaps[i - 1], p.opportunities[i] - p.opportunities[i - 1], 1.0));
+        }
+    }
+    let env = FitEnv { p, o, openings: &scratch.openings, hangings: &scratch.hangings, max_cost };
+    let costs = &mut scratch.costs;
+    let previous = &mut scratch.previous;
+    let reachable = &mut scratch.reachable;
+    let mut candidates = 0usize;
+    let mut candidate = Line::default();
+    let mut emergency = false;
     let balanced_first = o.mode == Mode::Balanced && o.emergency_stretch > 0.0;
     for pass in 0..2 {
         emergency = pass == 1;
-        if pass > 0 {
-            costs.fill(f64::INFINITY);
-        }
+        if pass > 0 { costs.fill(f64::INFINITY); }
         costs[s.origin] = 0.0;
-        let mut count = 1;
+        let mut count = 1usize;
         reachable[0] = 0;
         for end in 1..=n {
+            let row = end * s.states;
+            let tight_hi = end.min(s.lines - 1);
+            let mut infinite_tight_lines = tight_hi;
+            let mut tight_cache = f64::INFINITY;
+            let mut tight_dirty = false;
             for index in (0..count).rev() {
                 let start = reachable[index];
                 let mut fitted = false;
                 for l in 0..s.open {
                     let base = start * s.states + l * s.fitnesses;
-                    if !any_finite(&costs, base, s.fitnesses) {
-                        continue;
-                    }
-                    fit(p, start, end, s.width(l), o, emergency, &mut scratch);
+                    if !any_finite(costs, base, s.fitnesses) { continue; }
+                    fit(&env, start, end, s.width(l), emergency, &mut candidate);
                     fitted = true;
                     candidates += 1;
-                    let target = end * s.states + s.next(l) * s.fitnesses + if s.fitnesses == 4 { scratch.fitness as usize } else { 0 };
+                    let next_l = s.next(l);
+                    let target_fit = if s.fitnesses == 4 { candidate.fitness as usize } else { 0 };
+                    let target = row + next_l * s.fitnesses + target_fit;
+                    let track_tight = s.lines > 1 && target_fit == 0 && next_l <= tight_hi;
                     for fitness in 0..s.fitnesses {
                         let source = base + fitness;
-                        let jump = start > 0 && (fitness as i32 - scratch.fitness as i32).abs() > 1;
-                        let cost = costs[source] + scratch.cost + if jump { adjacent_penalty } else { 0.0 };
-                        if cost < costs[target] {
+                        let jump = start > 0 && (fitness as i32 - candidate.fitness as i32).abs() > 1;
+                        let cost = costs[source] + candidate.cost + if jump { adjacent_penalty } else { 0.0 };
+                        let prev = costs[target];
+                        if cost < prev {
                             costs[target] = cost;
                             previous[target] = source;
+                            if track_tight {
+                                if prev == f64::INFINITY { infinite_tight_lines -= 1; }
+                                if prev >= tight_cache { tight_dirty = true; }
+                            }
                         }
                     }
                 }
-                if !fitted {
-                    continue;
-                }
+                if !fitted { continue; }
                 // Prefix costs are nonnegative: allow the widest measure and the largest
                 // opening before ruling out every earlier start. Compare only the tight state
                 // at each line index, which future lines may still need.
-                let bound = scratch.residual + (s.widest - scratch.width) + max_opening - scratch.opening;
-                let mut tight = 0.0f64;
-                let mut l = 1.min(s.lines - 1);
-                while l < s.lines && l <= end {
-                    tight = tight.max(costs[end * s.states + l * s.fitnesses]);
-                    l += 1;
-                }
-                if monotone && bound < -0.01 && ((!emergency && balanced_first) || (1.0 + overflow_cost(bound, o.mode)).min(max_cost) >= tight) {
-                    break;
+                let bound = candidate.residual + (s.widest - candidate.width) + max_opening - candidate.opening;
+                if monotone && bound < -0.01 {
+                    if !emergency && balanced_first { break; }
+                    let tight = if s.lines == 1 {
+                        costs[row]
+                    } else if infinite_tight_lines > 0 {
+                        f64::INFINITY
+                    } else {
+                        if tight_dirty {
+                            let mut max_t = 0.0f64;
+                            for tl in 1..=tight_hi { max_t = max_t.max(costs[row + tl * s.fitnesses]); }
+                            tight_cache = max_t;
+                            tight_dirty = false;
+                        }
+                        tight_cache
+                    };
+                    if (1.0 + overflow_cost(bound, o.mode)).min(max_cost) >= tight { break; }
                 }
             }
-            if any_finite(&costs, end * s.states, s.states) {
+            if any_finite(costs, row, s.states) {
                 reachable[count] = end;
                 count += 1;
             }
         }
-        if any_finite(&costs, n * s.states + s.finals_from, s.finals) {
-            break;
-        }
+        if any_finite(costs, n * s.states + s.finals_from, s.finals) { break; }
     }
-    let terminal = cheapest(&costs, n * s.states + s.finals_from, s.finals);
+    let terminal = cheapest(costs, n * s.states + s.finals_from, s.finals);
     // Walk the break chain once so `lines` is allocated at its exact length.
-    let mut breaks = 0;
+    let mut breaks = 0usize;
     let mut slot = terminal;
     while slot >= s.states {
         breaks += 1;
@@ -672,7 +751,7 @@ pub fn solve(p: &Paragraph, measure: &[f64], o: &Options) -> Result<Layout, Inva
         let source = previous[slot];
         let (start, end) = (source / s.states, slot / s.states);
         let mut line = Line::default();
-        fit(p, start, end, s.width(source % s.states / s.fitnesses), o, emergency, &mut line);
+        fit(&env, start, end, s.width(source % s.states / s.fitnesses), emergency, &mut line);
         if start > 0 && ((source % s.fitnesses) as i32 - line.fitness as i32).abs() > 1 {
             line.cost += adjacent_penalty;
         }

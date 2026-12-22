@@ -4,13 +4,116 @@
 
 #![forbid(unsafe_code)]
 
+use std::cell::{Cell, RefCell};
+
 use rune_core::fx::FxHashMap;
+use rune_core::rest_hooks::{register_thread_rest_hook, register_thread_trim_hook};
+use rune_core::tls::thread_local;
 
 use super::super::shaped::{L1Class, LogicalItem, ShapedParagraph};
 use super::super::unicode::Whitespace;
 use super::super::{Alignment, AlignmentOptions, BidiLevel, BreakReason, InlineBoxKind};
 use super::step::{KeepPrevCursor, has_zero_keep_next_in, is_horizontal_ws};
 use super::{LineExtra, LineRecord, PendingItem};
+
+const MAX_WORD_CAP: usize = 1024;
+const TRIM_WORD_CAP: usize = 128;
+const MAX_CELL_CAP: usize = 4096;
+const TRIM_CELL_CAP: usize = 512;
+
+struct TotalFitScratch {
+    paragraph: rune_justify::Paragraph,
+    solve: rune_justify::SolveScratch,
+}
+
+impl Default for TotalFitScratch {
+    fn default() -> Self {
+        Self { paragraph: rune_justify::Paragraph::new(1.0), solve: rune_justify::SolveScratch::default() }
+    }
+}
+
+impl TotalFitScratch {
+    fn clear_and_cap(&mut self, word_cap: usize, cell_cap: usize) {
+        self.paragraph.clear(1.0);
+        self.paragraph.shrink_to(word_cap);
+        self.solve.clear();
+        self.solve.shrink_to(cell_cap, word_cap);
+    }
+}
+
+thread_local! {
+    static TOTAL_FIT_SCRATCH: RefCell<Option<TotalFitScratch>> = const { RefCell::new(None) };
+    static TOTAL_FIT_REST_EPOCH: Cell<u64> = const { Cell::new(0) };
+    static TOTAL_FIT_HOOKS_REGISTERED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn take_total_fit_scratch() -> Option<TotalFitScratch> {
+    TOTAL_FIT_SCRATCH.try_with(|c| c.try_borrow_mut().ok().and_then(|mut s| s.take())).ok().flatten()
+}
+
+fn park_total_fit_scratch(scratch: TotalFitScratch, expected_epoch: u64) {
+    let stale = expected_epoch.wrapping_add(1);
+    let mut incoming = Some(scratch);
+    let evicted = TOTAL_FIT_SCRATCH.try_with(|c| {
+        let mut slot = c.try_borrow_mut().ok()?;
+        if slot.is_some() || TOTAL_FIT_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != expected_epoch {
+            return None;
+        }
+        slot.replace(incoming.take()?)
+    }).ok().flatten();
+    drop(evicted);
+    drop(incoming);
+}
+
+fn trim_total_fit_scratch() {
+    let epoch = TOTAL_FIT_REST_EPOCH.try_with(|e| { let n = e.get().wrapping_add(1); e.set(n); n }).ok();
+    let taken = take_total_fit_scratch();
+    if let (Some(mut scratch), Some(epoch)) = (taken, epoch) {
+        scratch.clear_and_cap(TRIM_WORD_CAP, TRIM_CELL_CAP);
+        park_total_fit_scratch(scratch, epoch);
+    }
+}
+
+fn release_total_fit_scratch() {
+    TOTAL_FIT_REST_EPOCH.try_with(|e| e.set(e.get().wrapping_add(1))).ok();
+    drop(take_total_fit_scratch());
+}
+
+#[cold]
+#[inline(never)]
+fn register_total_fit_hooks() {
+    register_thread_trim_hook(trim_total_fit_scratch);
+    register_thread_rest_hook(release_total_fit_scratch);
+}
+
+struct TotalFitScratchGuard {
+    scratch: Option<TotalFitScratch>,
+    rest_epoch: u64,
+}
+
+impl TotalFitScratchGuard {
+    fn checkout() -> Self {
+        if !TOTAL_FIT_HOOKS_REGISTERED.try_with(|flag| flag.replace(true)).unwrap_or(true) {
+            register_total_fit_hooks();
+        }
+        let rest_epoch = TOTAL_FIT_REST_EPOCH.try_with(Cell::get).unwrap_or(0);
+        let mut scratch = take_total_fit_scratch().unwrap_or_default();
+        scratch.paragraph.clear(1.0);
+        scratch.solve.clear();
+        Self { scratch: Some(scratch), rest_epoch }
+    }
+}
+
+impl Drop for TotalFitScratchGuard {
+    fn drop(&mut self) {
+        let Some(mut scratch) = self.scratch.take() else { return; };
+        if std::thread::panicking() { return; }
+        let stale = self.rest_epoch.wrapping_add(1);
+        if TOTAL_FIT_REST_EPOCH.try_with(Cell::get).unwrap_or(stale) != self.rest_epoch { return; }
+        scratch.clear_and_cap(MAX_WORD_CAP, MAX_CELL_CAP);
+        park_total_fit_scratch(scratch, self.rest_epoch);
+    }
+}
 
 /// Configuration for `rune-justify` total-fit paragraph justification.
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +154,10 @@ pub(crate) fn plan_total_fit_vec(
     room_for: impl Fn(usize, bool) -> Option<f32>,
 ) -> Vec<((usize, usize), FitLine)> {
     let mut out = Vec::new();
-    let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options);
+    if shaped.logical_item_count() == 0 { return out; }
+    let mut guard = TotalFitScratchGuard::checkout();
+    let Some(scratch) = guard.scratch.as_mut() else { return out; };
+    let mut para = FitBuilder::new(cfg.base_narrowing, cfg.options, scratch);
     let mut para_idx = 0_usize;
     let mut glue_next = false;
     let mut keep_prev = KeepPrevCursor::new(shaped);
@@ -85,7 +191,6 @@ pub(crate) fn plan_total_fit_vec(
                     let adv = shaped.atom_raw_advance(ci, atom_end);
                     if c.is_hard_line_break() {
                         para.finish(para_idx, &room_for, &mut out);
-                        para = FitBuilder::new(cfg.base_narrowing, cfg.options);
                         para_idx += 1;
                         glue_next = false;
                     } else if c.is_space_or_nbsp() {
@@ -198,18 +303,25 @@ impl<'a> NoWrapCursor<'a> {
     }
 }
 
-struct FitBuilder {
+struct FitBuilder<'a> {
     base: f32,
     options: rune_justify::Options,
-    p: rune_justify::Paragraph,
+    scratch: &'a mut TotalFitScratch,
     word: Option<(f64, f64, usize)>,
     gap: (f64, usize),
     space: Option<f64>,
 }
 
-impl FitBuilder {
-    fn new(base: f32, options: rune_justify::Options) -> Self {
-        Self { base, options, p: rune_justify::Paragraph::new(1.0), word: None, gap: (0.0, 0), space: None }
+impl<'a> FitBuilder<'a> {
+    fn new(base: f32, options: rune_justify::Options, scratch: &'a mut TotalFitScratch) -> Self {
+        scratch.paragraph.clear(1.0);
+        Self { base, options, scratch, word: None, gap: (0.0, 0), space: None }
+    }
+    fn reset(&mut self) {
+        self.scratch.paragraph.clear(1.0);
+        self.word = None;
+        self.gap = (0.0, 0);
+        self.space = None;
     }
     fn ink(&mut self, advance: f32) {
         self.flush_gap();
@@ -236,17 +348,17 @@ impl FitBuilder {
         }
     }
     fn flush_word(&mut self) {
-        if let Some((w, chars, inner)) = self.word.take() { self.p.push_word(w, chars, inner); }
+        if let Some((w, chars, inner)) = self.word.take() { self.scratch.paragraph.push_word(w, chars, inner); }
     }
     fn flush_gap(&mut self) {
-        if self.gap.1 > 0 { self.p.push_gap(self.gap.0, self.gap.1); self.gap = (0.0, 0); }
+        if self.gap.1 > 0 { self.scratch.paragraph.push_gap(self.gap.0, self.gap.1); self.gap = (0.0, 0); }
     }
-    fn finish(mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut Vec<((usize, usize), FitLine)>) {
+    fn finish(&mut self, para_idx: usize, room_for: &impl Fn(usize, bool) -> Option<f32>, out: &mut Vec<((usize, usize), FitLine)>) {
         // Only attach trailing spaces to a word if no words were pushed yet (all-space paragraph);
         // after a real word ("word " / "hello   "), trailing spaces hang and must NOT emit an
         // ungapped trailing word without a preceding `push_gap`.
         if self.gap.1 > 0 {
-            if self.word.is_some() || self.p.is_empty() {
+            if self.word.is_some() || self.scratch.paragraph.is_empty() {
                 let (w, count) = std::mem::take(&mut self.gap);
                 let word = self.word.get_or_insert((0.0, 0.0, 0));
                 word.0 += w;
@@ -256,21 +368,25 @@ impl FitBuilder {
             }
         }
         self.flush_word();
-        if self.p.is_empty() { return; }
-        self.p.set_space(self.space.unwrap_or(1.0).max(0.01));
+        if self.scratch.paragraph.is_empty() { self.reset(); return; }
+        self.scratch.paragraph.set_space(self.space.take().unwrap_or(1.0).max(0.01));
         let base = f64::from(self.base);
+        let paragraph = &self.scratch.paragraph;
+        let solve = &mut self.scratch.solve;
         let mut push = |k: usize, start: usize, end: usize, spacing: f64| {
-            let (nat, sp) = (self.p.natural(start, end), self.p.opportunities(start, end));
+            let (nat, sp) = (paragraph.natural(start, end), paragraph.opportunities(start, end));
             out.push(((para_idx, k), FitLine { cap: (nat + sp * base) as f32 + 0.5, width: (nat + sp * spacing) as f32 }));
         };
         let (Some(first), Some(rest)) = (room_for(para_idx, true), room_for(para_idx, false)) else {
-            push(0, 0, self.p.len(), 0.0);
+            push(0, 0, paragraph.len(), 0.0);
+            self.reset();
             return;
         };
-        match rune_justify::solve(&self.p, &[f64::from(first.max(1.0)), f64::from(rest.max(1.0))], &self.options) {
+        match rune_justify::solve_with_scratch(paragraph, &[f64::from(first.max(1.0)), f64::from(rest.max(1.0))], &self.options, solve) {
             Ok(sol) => for (k, l) in sol.lines.iter().enumerate() { push(k, l.start, l.end, l.word_spacing); },
-            Err(_) => push(0, 0, self.p.len(), 0.0),
+            Err(_) => push(0, 0, paragraph.len(), 0.0),
         }
+        self.reset();
     }
 }
 
@@ -636,6 +752,10 @@ pub(super) fn record_last_isolate_visits(visits: usize) {
 pub(super) fn last_isolate_visits() -> usize {
     LAST_ISOLATE_VISITS.with(std::cell::Cell::get)
 }
+
+#[cfg(test)]
+#[path = "align_fast_tests.rs"]
+mod align_fast_tests;
 
 #[cfg(test)]
 #[path = "isolate_tests.rs"]
