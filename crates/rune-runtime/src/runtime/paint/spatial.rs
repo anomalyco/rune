@@ -1,6 +1,6 @@
-//! Per-frame CPU spatial tree and flattening table (`RUNE_SPATIAL_NODES`, default `1`; opt-out `0`).
+//! Per-frame CPU spatial tree and flattening table (always enabled outside test overrides).
 //!
-//! When disabled (or when a frame contains no eligible scroll/sticky scopes), [`SpatialTree`] holds
+//! When a frame contains no eligible scroll/sticky scopes (or when overridden off in tests), [`SpatialTree`] holds
 //! zero heap allocations and [`SpatialTree::nodes`] returns `&[]`. When active, slot `0` is always
 //! [`SpatialNode::IDENTITY`] and slots `1..MAX_SPATIAL_NODES` hold flattened content-local to
 //! window device-pixel transforms matching `rune-paint` and `rune-cpu-boot`.
@@ -25,8 +25,6 @@ use crate::el::StickyEdge;
 use crate::runtime::frame::idle_paint::IdlePaintStamp;
 use crate::runtime::scroll::sticky;
 
-/// Environment variable gating content-local spatial node emission (default `1`; set `"0"` / `"false"` / `"FALSE"` / `"no"` / `"NO"` to opt out).
-#[doc(hidden)] pub const SPATIAL_NODES_ENV: &str = "RUNE_SPATIAL_NODES";
 const OPEN_EDGE: f32 = 1e6 - 1.0;
 const MAX_FADE_CHAIN_DEPTH: u8 = 4;
 const SPILL_INITIAL_TTL: u16 = 60;
@@ -77,25 +75,14 @@ impl Drop for SpatialNodesGuard { fn drop(&mut self) { TEST_SPATIAL_NODES.with(|
     f()
 }
 
-/// Returns `true` when content-local spatial node emission is enabled (default `true` on
-/// non-`wasm32`, opt-out via `RUNE_SPATIAL_NODES=0`; cached once via `OnceLock`; `false` on
-/// `wasm32` unless overridden in tests).
+/// Returns `true` when content-local spatial node emission is enabled (always `true` outside tests,
+/// including `wasm32`; tests can override the current thread via `set_spatial_nodes_for_test`,
+/// `guard_spatial_nodes_for_test`, or `with_spatial_nodes_enabled`).
 #[inline]
 #[doc(hidden)] pub fn spatial_nodes_enabled() -> bool {
     #[cfg(any(test, feature = "test-helpers"))]
     if let Some(v) = TEST_SPATIAL_NODES.with(std::cell::Cell::get) { return v; }
-    #[cfg(target_arch = "wasm32")]
-    { false }
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| {
-            !matches!(
-                rune_core::env::var(SPATIAL_NODES_ENV).as_deref(),
-                Some("0" | "false" | "FALSE" | "no" | "NO")
-            )
-        })
-    }
+    true
 }
 
 /// Placement inputs for a sticky [`SpatialEntry`] so pure-scroll [`SpatialTree::flatten`]

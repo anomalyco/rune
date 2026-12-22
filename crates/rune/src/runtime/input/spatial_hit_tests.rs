@@ -1,6 +1,6 @@
 //! Parity and fast-path tests for gated `SpatialNode` inverse hit-testing, window-space geometry
 //! helpers, and zero `shift_instances` / zero hit-grid rebuilds on pure scroll
-//! (`RUNE_SPATIAL_NODES`, default `1`; opt-out `0`).
+//! (always enabled outside test overrides).
 
 #![forbid(unsafe_code)]
 

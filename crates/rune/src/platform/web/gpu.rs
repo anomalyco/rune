@@ -418,7 +418,9 @@ pub(super) fn prepare_gpu_frame(
         rt,
         size,
     );
+    let had_non_identity_spatial = side.renderer.has_non_identity_spatial_nodes();
     crate::frame::host_step::sync_effect_slices(&mut side.renderer, rt);
+    side.renderer.set_spatial_nodes(crate::frame::host_step::flat_fallback_spatial_nodes(rt));
     side.renderer.set_frame_wake(rt.live_wake());
     crate::frame::host_step::watch_element_shaders(&mut side.renderer, &side.gpu, rt);
     // Register the pending instance slice and upload prefix proof BEFORE `arm_loop` so
@@ -436,8 +438,15 @@ pub(super) fn prepare_gpu_frame(
     let fade_stops = rt.fade_stops();
     let clear = rt.clear_color_for([size.0 as f32, size.1 as f32]);
     let force_whole_frames = effective_whole_frames_and_release(side, whole_frames);
+    let spatial_whole = crate::frame::host_step::spatial_forces_whole_frame(
+        had_non_identity_spatial,
+        rt.has_non_identity_spatial_nodes(),
+        side.renderer.has_non_identity_spatial_nodes(),
+        false,
+    );
     let whole_reason = super::web_math::present::web_gpu_whole_damage_reason(
         super::web_math::present::WebGpuDamageGate {
+            spatial_whole,
             images_changed,
             has_surfaces,
             compositor_draws_own,
@@ -449,6 +458,9 @@ pub(super) fn prepare_gpu_frame(
         },
     );
     let (armed_loop, part, whole_why) = if let Some(why) = whole_reason {
+        if spatial_whole && side.renderer.armed() {
+            side.renderer.disarm_damage();
+        }
         if compositor_draws_own {
             side.damage.reset();
         } else {

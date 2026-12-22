@@ -66,6 +66,7 @@ fn rect_instance(rect: [f32; 4], fill: [f32; 4]) -> Instance {
 #[test]
 fn web_gpu_whole_damage_reason_priority_and_apple_tbdr_size_cap() {
     let mut gate = WebGpuDamageGate {
+        spatial_whole: true,
         images_changed: true,
         has_surfaces: true,
         compositor_draws_own: true,
@@ -75,6 +76,8 @@ fn web_gpu_whole_damage_reason_priority_and_apple_tbdr_size_cap() {
         size_cap_reason: Some("apple tbdr size"),
         scroll_active: true,
     };
+    assert_eq!(web_gpu_whole_damage_reason(gate), Some("spatial"));
+    gate.spatial_whole = false;
     assert_eq!(web_gpu_whole_damage_reason(gate), Some("image"));
     gate.images_changed = false;
     assert_eq!(web_gpu_whole_damage_reason(gate), Some("surface"));
@@ -342,4 +345,28 @@ fn compositor_draws_own_resets_damage_instead_of_noting_whole_baseline() {
         damage.plan_with_prefix(Some(&frame_b), &frame_a, size, clear, swap, atlas, fade_stops, true, 0, false),
         Plan::Part { .. },
     ));
+}
+
+#[test]
+fn web_gpu_spatial_whole_guards_resting_scroll_and_retirement() {
+    use crate::frame::host_step::spatial_forces_whole_frame;
+
+    let reason = |had: bool, cur: bool, renderer: bool, scroll_active: bool| {
+        web_gpu_whole_damage_reason(WebGpuDamageGate {
+            spatial_whole: spatial_forces_whole_frame(had, cur, renderer, false),
+            supports_clear: true,
+            scroll_active,
+            ..Default::default()
+        })
+    };
+
+    // Active, resting (scroll_active == false), just-retired, and renderer-resident non-identity
+    // spatial tables must all force a whole frame instead of diffing content-local coordinates.
+    assert_eq!(reason(false, true, true, false), Some("spatial"));
+    assert_eq!(reason(true, true, true, false), Some("spatial"));
+    assert_eq!(reason(true, false, false, false), Some("spatial"));
+    assert_eq!(reason(false, false, true, false), Some("spatial"));
+    // Once all spatial nodes are back to identity, existing partial/scroll behavior resumes.
+    assert_eq!(reason(false, false, false, false), None);
+    assert_eq!(reason(false, false, false, true), Some("scrolling"));
 }

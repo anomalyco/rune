@@ -1,7 +1,7 @@
 //! Persistent per-chunk GPU vertex-buffer arena (`ChunkArena`) and [`DrawChunkRef`].
 //!
-//! Lazily boxed inside [`super::Uploads`] (`0 B` heap and `0 B` VRAM when unused or when
-//! `RUNE_SPATIAL_NODES=0`). Each eligible content-local draw chunk keeps a persistent bucketed
+//! Lazily boxed inside [`super::Uploads`] (`0 B` heap and `0 B` VRAM when unused or disabled in
+//! tests). Each eligible content-local draw chunk keeps a persistent bucketed
 //! slice inside a dedicated [`GrowBuffer`] along with cached per-chunk [`RunKind`] and
 //! [`BatchBind`] tables. On a pure-scroll frame where every chunk's `(revision, len, epoch)`
 //! matches, `Renderer::prepare_chunks` skips instance hashing, reclassification, batching, and

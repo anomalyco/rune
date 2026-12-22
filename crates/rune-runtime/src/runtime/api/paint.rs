@@ -47,7 +47,7 @@ impl RuntimeCore {
         &self.instances
     }
 
-    /// Flattened per-frame spatial node table (`&[]` when `RUNE_SPATIAL_NODES=0` or inactive).
+    /// Flattened per-frame spatial node table (`&[]` when inactive or disabled in tests).
     #[inline(always)]
     #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
         self.paint.spatial.nodes()
@@ -144,7 +144,7 @@ impl<S: 'static> Runtime<S> {
         self.core().instances()
     }
 
-    /// Flattened per-frame spatial node table (`&[]` when `RUNE_SPATIAL_NODES=0` or inactive).
+    /// Flattened per-frame spatial node table (`&[]` when inactive or disabled in tests).
     #[inline(always)]
     #[doc(hidden)] pub fn spatial_nodes(&self) -> &[crate::render::SpatialNode] {
         self.core().spatial_nodes()

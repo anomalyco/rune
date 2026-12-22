@@ -1,5 +1,5 @@
 //! Spatial-node inverse-transform hit testing, coalesced per-list `spatial_id` runs, and lazy
-//! content-local per-run [`SpatialGrid`] caches (`RUNE_SPATIAL_NODES`, default `1`; opt-out `0`).
+//! content-local per-run [`SpatialGrid`] caches (always enabled outside test overrides).
 //!
 //! When `SpatialTree` is inactive (`nodes().is_empty()`), every helper exits on a single branch
 //! with zero heap allocations. When active, non-zero `spatial_id` index runs are checked against
