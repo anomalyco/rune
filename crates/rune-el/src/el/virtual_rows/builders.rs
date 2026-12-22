@@ -663,4 +663,13 @@ impl El {
         }
         self
     }
+
+    #[doc(hidden)]
+    pub fn virtual_initial_quiet_prefix(mut self, count: usize) -> Self {
+        let count = u32::try_from(count).unwrap_or(u32::MAX);
+        if self.cold.virtual_initial_quiet_prefix != count {
+            self.cold_mut().virtual_initial_quiet_prefix = count;
+        }
+        self
+    }
 }

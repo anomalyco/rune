@@ -484,3 +484,95 @@ fn finished_and_row_tracking_separate_inline_and_display_styles() {
     assert_eq!(version("row-display-8078"), 1);
     assert_eq!(version("row-inline-8078"), 1, "display completion must not invalidate inline row");
 }
+
+#[test]
+fn extend_waiting_caps_per_row_entries_and_bytes_and_invalidates_conservatively() {
+    use super::collect::{MAX_WAITING_BYTES_PER_ROW, MAX_WAITING_PER_ROW};
+
+    let mut rows = Rows::with_limit(8);
+
+    // Deduplication retains the earliest finish count without duplicating entries.
+    rows.extend_waiting(1, "dedup", vec![(src_key("a", false), 5), (src_key("c", false), 2)], 10);
+    rows.extend_waiting(1, "dedup", vec![(src_key("a", false), 9), (src_key("b", false), 4)], 10);
+    rows.extend_waiting(1, "dedup", vec![(src_key("a", false), 1)], 10);
+    assert_eq!(rows.waiting_len(1, "dedup"), 3);
+    assert!(!rows.is_overflowed(1, "dedup"));
+    assert_eq!(
+        rows.version_with_gen(1, "dedup", 10, |w| {
+            assert_eq!(
+                w.iter().map(|(k, s)| (k.src.as_ref(), *s)).collect::<Vec<_>>(),
+                vec![("a", 1), ("b", 4), ("c", 2)],
+            );
+            false
+        }),
+        0,
+    );
+
+    // Count cap: up to MAX_WAITING_PER_ROW stays exact; one more triggers overflow without growing.
+    let exact: Vec<_> = (0..MAX_WAITING_PER_ROW).map(|i| (src_key(&format!("e{i:04}"), false), 0)).collect();
+    rows.extend_waiting(1, "cap", exact, 10);
+    assert_eq!(rows.waiting_len(1, "cap"), MAX_WAITING_PER_ROW);
+    assert!(!rows.is_overflowed(1, "cap"));
+
+    rows.extend_waiting(1, "cap", vec![(src_key("overflow-item", false), 0)], 10);
+    assert_eq!(rows.waiting_len(1, "cap"), MAX_WAITING_PER_ROW);
+    assert!(rows.is_overflowed(1, "cap"));
+    assert_eq!(rows.version_with_gen(1, "cap", 10, |_| false), 0);
+    assert_eq!(rows.version_with_gen(1, "cap", 11, |_| false), 1, "completion past cap advances conservatively");
+    assert_eq!(rows.version_with_gen(1, "cap", 11, |_| false), 1, "same generation does not re-advance");
+
+    // Eager set_waiting clears overflow back to exact tracking.
+    rows.set_waiting(1, "cap", Vec::new());
+    assert!(!rows.is_overflowed(1, "cap"));
+    assert_eq!(rows.version_with_gen(1, "cap", 12, |_| unreachable!("empty exact row skips advance")), 1);
+
+    // Mid-build completion (start_gen < cur_gen at overflow time) still triggers invalidation.
+    let batch: Vec<_> = (0..MAX_WAITING_PER_ROW + 2).map(|i| (src_key(&format!("m{i:04}"), false), 0)).collect();
+    rows.extend_waiting(1, "race", batch, 20);
+    assert!(rows.is_overflowed(1, "race"));
+    assert_eq!(rows.waiting_len(1, "race"), MAX_WAITING_PER_ROW);
+    assert_eq!(rows.version_with_gen(1, "race", 21, |_| false), 1);
+
+    // Byte cap: triggers overflow before exceeding MAX_WAITING_BYTES_PER_ROW.
+    let chunk = "x".repeat(MAX_WAITING_BYTES_PER_ROW / 4 + 1);
+    for i in 0..5 {
+        let s = format!("{i}{chunk}");
+        rows.extend_waiting(1, "bytes", vec![(src_key(&s, false), 0)], 30);
+    }
+    assert!(rows.is_overflowed(1, "bytes"));
+    assert!(rows.waiting_len(1, "bytes") < 5);
+    assert_eq!(rows.version_with_gen(1, "bytes", 31, |_| false), 1);
+}
+
+#[test]
+fn overflow_transition_preserves_earliest_pending_generation() {
+    use super::collect::MAX_WAITING_PER_ROW;
+
+    let mut rows = Rows::with_limit(8);
+    let fill = |prefix: &str, count: usize| -> Vec<_> {
+        (0..count).map(|i| (src_key(&format!("{prefix}{i:04}"), false), 0)).collect()
+    };
+
+    // 1. Sibling 1 records A at gen=10, A finishes (gen=11), sibling 2 overflows at start_gen=11:
+    //    version_with_gen must advance immediately at gen=11 without waiting for gen=12.
+    rows.set_waiting_at(1, "sib", Vec::new(), 10);
+    rows.extend_waiting(1, "sib", vec![(src_key("a_first", false), 0)], 10);
+    rows.extend_waiting(1, "sib", fill("s", MAX_WAITING_PER_ROW), 11);
+    assert!(rows.is_overflowed(1, "sib"));
+    assert_eq!(rows.waiting_len(1, "sib"), MAX_WAITING_PER_ROW);
+    assert_eq!(rows.version_with_gen(1, "sib", 11, |_| false), 1);
+    assert_eq!(rows.version_with_gen(1, "sib", 11, |_| false), 1);
+
+    // 2. Eager collect records E at gen=9, E finishes (gen=10), deferred sibling overflows at gen=10.
+    rows.set_waiting_at(1, "eager", vec![(src_key("e_first", false), 0)], 9);
+    rows.extend_waiting(1, "eager", fill("e", MAX_WAITING_PER_ROW), 10);
+    assert!(rows.is_overflowed(1, "eager"));
+    assert_eq!(rows.version_with_gen(1, "eager", 10, |_| false), 1);
+
+    // 3. An empty eager collect at gen=9 does not pin waiting_gen when overflow happens at gen=100.
+    rows.set_waiting_at(1, "fresh", Vec::new(), 9);
+    rows.extend_waiting(1, "fresh", fill("f", MAX_WAITING_PER_ROW + 1), 100);
+    assert!(rows.is_overflowed(1, "fresh"));
+    assert_eq!(rows.version_with_gen(1, "fresh", 100, |_| false), 0);
+    assert_eq!(rows.version_with_gen(1, "fresh", 101, |_| false), 1);
+}

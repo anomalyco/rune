@@ -14,6 +14,7 @@ use stack::RenderFrame;
 #[cfg(test)]
 pub(in crate::markdown) use estimate::{estimate_top_block_height, style_estimates_digest};
 pub(crate) use window::WINDOW_BLOCKS_MIN;
+pub(in crate::markdown) use window::math;
 
 impl Renderer<'_> {
     /// `blocks` in a column, spaced by their collapsed margins. A heading's bottom margin alone

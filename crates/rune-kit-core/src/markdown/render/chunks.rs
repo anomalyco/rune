@@ -416,6 +416,9 @@ impl Renderer<'_> {
             summary.content_digest,
         )
             .hash(&mut h);
+        if start == 0 {
+            self.stable_block_paths.hash(&mut h);
+        }
         if summary.meta_flags & CHUNK_TABLE != 0
             && let Some(w) = &self.table_wire
         {
@@ -483,7 +486,12 @@ impl Renderer<'_> {
         let settled = n.saturating_sub(1);
         let group_count = n.div_ceil(GROUP_BLOCKS);
         let mut cursor = BlockCursor { prev_mb: 0.0, after_heading: false, last_dir: self.tentative };
-        let mut root = col().w_full();
+        let promote_quiet_prefix = self.streaming && !self.stable_block_paths;
+        let finish_leaf = |leaf: El, g: usize, c: usize| {
+            let e = leaf.key(format!("c{c}"));
+            if promote_quiet_prefix && g == 0 && c == 0 { e.mount_whole() } else { e }
+        };
+        let mut root = if promote_quiet_prefix { col().w_full().child_exit(rune::Transition::none()) } else { col().w_full() };
         let mut quote_plain_cache = plain::QuotePlainCache::default();
 
         for g in 0..group_count {
@@ -511,7 +519,7 @@ impl Renderer<'_> {
                                 blocks, pre, maps, dirs, &mut sub_qpc,
                                 l_start..l_end, false, false, &mut sub,
                             );
-                            g_col = g_col.child(leaf.key(format!("c{c}")));
+                            g_col = g_col.child(finish_leaf(leaf, g, c));
                         }
                         debug_assert_eq!(self.next_source.get(), src_at + summary.src_n as usize);
                         debug_assert_eq!(self.next_diff.get(), diff_at + summary.diff_n as usize);
@@ -557,7 +565,7 @@ impl Renderer<'_> {
                             debug_assert_eq!(f32_bits(sub.prev_mb), f32_bits(collapsed_bottom(&blocks[l_end - 1], self.s, l_end - 1, false)));
                             debug_assert_eq!(sub.after_heading, summary.meta_flags & CHUNK_ENDS_HEADING != 0);
                             debug_assert_eq!(sub.last_dir, summary.last_dir.or(entry_cursor.last_dir));
-                            leaf.key(format!("c{c}"))
+                            finish_leaf(leaf, g, c)
                         });
                         self.advance_chunk_state(blocks, l_end, summary, &mut cursor, src_at, diff_at, task_at);
                         g_col = g_col.child(leaf_el);
@@ -569,7 +577,7 @@ impl Renderer<'_> {
                     blocks, pre, maps, dirs, &mut quote_plain_cache,
                     l_start..l_end, true, is_final, &mut cursor,
                 );
-                g_col = g_col.child(leaf.key(format!("c{c}")));
+                g_col = g_col.child(finish_leaf(leaf, g, c));
             }
             root = root.child(g_col);
         }

@@ -48,7 +48,11 @@ impl VirtualList {
         let row_len = new_row_map.row_count(n, grid_cols);
         if self.keys.is_empty() {
             let (places, renamed) = Places::from_keys_deduping(&mut keys);
-            if n > 0 { self.keys_fresh = true; self.held = false; }
+            if n > 0 {
+                self.keys_fresh = true;
+                self.held = false;
+                self.initial_quiet_commit = (self.initial_quiet_prefix > 0).then_some(commit);
+            }
             let mut extents = RowExtentIndex::with_gap(row_len, f64::from(self.estimate), f64::from(self.gap));
             new_row_map.apply_heights(&mut extents);
             self.finish_rekey(keys, places, vec![OptExtent::NONE; row_len], Vec::new(), Vec::new(), Vec::new(), vec![commit; n], extents, new_row_map);

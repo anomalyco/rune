@@ -170,6 +170,8 @@ impl std::ops::DerefMut for ElCold {
     #[doc(hidden)] pub virtual_overscan: Option<(f32, f32)>,
     /// [`El::virtual_keep_mounted_up_to`](crate::El::virtual_keep_mounted_up_to); `0` disables.
     #[doc(hidden)] pub virtual_keep_mounted_up_to: u32,
+    /// [`El::virtual_initial_quiet_prefix`](crate::El::virtual_initial_quiet_prefix); `0` disables.
+    #[doc(hidden)] pub virtual_initial_quiet_prefix: u32,
     /// [`El::virtual_fill`](crate::El::virtual_fill), offscreen overscan fill policy.
     #[doc(hidden)] pub virtual_fill: crate::el::VirtualFill,
     /// [`El::virtual_row_heights`](crate::El::virtual_row_heights).

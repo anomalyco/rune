@@ -121,6 +121,8 @@ impl VirtualListUndo {
     overscan_override: Option<(f32, f32)>,
     last_scroll_vel: f32,
     keep_mounted_up_to: u32,
+    initial_quiet_prefix: u32,
+    initial_quiet_commit: Option<u64>,
     fill_mode: VirtualFill,
     set_pos: Option<RowSetPos>,
     row_labels: Option<RowLabels>,
@@ -215,6 +217,8 @@ impl VirtualListDelta {
             overscan_override: v.overscan_override,
             last_scroll_vel: v.last_scroll_vel,
             keep_mounted_up_to: v.keep_mounted_up_to,
+            initial_quiet_prefix: v.initial_quiet_prefix,
+            initial_quiet_commit: v.initial_quiet_commit,
             fill_mode: v.fill_mode,
             set_pos: v.set_pos.clone(),
             row_labels: v.row_labels.clone(),
@@ -377,6 +381,8 @@ impl VirtualListDelta {
         v.overscan_override = self.overscan_override;
         v.last_scroll_vel = self.last_scroll_vel;
         v.keep_mounted_up_to = self.keep_mounted_up_to;
+        v.initial_quiet_prefix = self.initial_quiet_prefix;
+        v.initial_quiet_commit = self.initial_quiet_commit;
         v.fill_mode = self.fill_mode;
         v.set_pos = self.set_pos;
         v.row_labels = self.row_labels;

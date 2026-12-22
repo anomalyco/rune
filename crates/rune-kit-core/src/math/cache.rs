@@ -732,6 +732,9 @@ impl Finished {
 /// finish count it had then, and how many times one of them has finished since rows began.
 struct Row {
     waiting: Vec<(MathSrcKey, u64)>,
+    waiting_bytes: usize,
+    waiting_gen: Option<u64>,
+    overflow_gen: Option<u64>,
     version: u64,
     slot: u32,
 }
@@ -758,10 +761,16 @@ impl Rows {
         Rows { rows: FxHashMap::default(), order: Lru::new(), count: 0, max: max.max(1) }
     }
 
-    /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered.
+    #[cfg(test)]
     pub(super) fn set_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>) {
+        self.set_waiting_at(runtime_id, key, waiting, 0);
+    }
+
+    /// Row `(runtime_id, key)` built again, drawing `waiting` while it rendered (sampled at `start_gen`).
+    pub(super) fn set_waiting_at(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>, start_gen: u64) {
+        let (waiting_bytes, waiting_gen) = (super::collect::waiting_bytes(&waiting), (!waiting.is_empty()).then_some(start_gen));
         if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
-            row.waiting = waiting;
+            (row.waiting, row.waiting_bytes, row.waiting_gen, row.overflow_gen) = (waiting, waiting_bytes, waiting_gen, None);
             self.order.touch(row.slot);
             return;
         }
@@ -778,28 +787,36 @@ impl Rows {
         }
         let key: Rc<str> = Rc::from(key);
         let slot = self.order.push((runtime_id, key.clone()));
-        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, version: 0, slot });
+        self.rows.entry(runtime_id).or_default().insert(key, Row { waiting, waiting_bytes, waiting_gen, overflow_gen: None, version: 0, slot });
         self.count += 1;
+    }
+
+    /// Merges sorted, deduplicated `waiting` sources into row `(runtime_id, key)` under the per-row cap.
+    pub(super) fn extend_waiting(&mut self, runtime_id: u64, key: &str, waiting: Vec<(MathSrcKey, u64)>, start_gen: u64) {
+        if !self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key)) { self.set_waiting_at(runtime_id, key, Vec::new(), start_gen); }
+        if let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) {
+            super::collect::merge_waiting(&mut row.waiting, &mut row.waiting_bytes, &mut row.waiting_gen, &mut row.overflow_gen, waiting, start_gen);
+            self.order.touch(row.slot);
+        }
     }
 
     /// Row `(runtime_id, key)`'s version, moved when `advance` says a source it waits on finished.
     /// A row still waiting counts as used, so it isn't dropped before the finish it waits for.
-    pub(super) fn version(
-        &mut self,
-        runtime_id: u64,
-        key: &str,
-        advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool,
-    ) -> u64 {
-        let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else {
-            return 0;
-        };
-        if row.waiting.is_empty() {
+    #[cfg(test)]
+    pub(super) fn version(&mut self, runtime_id: u64, key: &str, advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool) -> u64 {
+        self.version_with_gen(runtime_id, key, 0, advance)
+    }
+
+    pub(super) fn version_with_gen(&mut self, runtime_id: u64, key: &str, cur_gen: u64, advance: impl FnOnce(&mut [(MathSrcKey, u64)]) -> bool) -> u64 {
+        let Some(row) = self.rows.get_mut(&runtime_id).and_then(|by_key| by_key.get_mut(key)) else { return 0 };
+        if let Some(since) = &mut row.overflow_gen {
+            self.order.touch(row.slot);
+            if *since != cur_gen { *since = cur_gen; row.version = row.version.wrapping_add(1); }
             return row.version;
         }
+        if row.waiting.is_empty() { return row.version; }
         self.order.touch(row.slot);
-        if advance(&mut row.waiting) {
-            row.version = row.version.wrapping_add(1);
-        }
+        if advance(&mut row.waiting) { row.version = row.version.wrapping_add(1); }
         row.version
     }
 
@@ -817,6 +834,16 @@ impl Rows {
     #[cfg(test)]
     pub(super) fn contains(&self, runtime_id: u64, key: &str) -> bool {
         self.rows.get(&runtime_id).is_some_and(|by_key| by_key.contains_key(key))
+    }
+
+    #[cfg(test)]
+    pub(super) fn waiting_len(&self, runtime_id: u64, key: &str) -> usize {
+        self.rows.get(&runtime_id).and_then(|by_key| by_key.get(key)).map_or(0, |r| r.waiting.len())
+    }
+
+    #[cfg(test)]
+    pub(super) fn is_overflowed(&self, runtime_id: u64, key: &str) -> bool {
+        self.rows.get(&runtime_id).and_then(|by_key| by_key.get(key)).is_some_and(|r| r.overflow_gen.is_some())
     }
 }
 
