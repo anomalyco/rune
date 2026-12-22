@@ -309,7 +309,6 @@ impl RuntimeCore {
         {
             return Vec::new();
         }
-        let n_nodes = self.tree.live_len();
         let order = self.paint.layer_paint_order();
         let fallback: Vec<usize> = if order.is_empty() {
             self.tree.walk_present().chain(self.tree.exiting_slots()).collect()
@@ -327,7 +326,7 @@ impl RuntimeCore {
 
         for k in (target_pos + 1)..count {
             let i = at(k);
-            if i >= n_nodes
+            if !self.tree.is_alive(i)
                 || (!include_descendants && self.tree.contains_descendant(target_idx, i))
                 || self.subtree_unmounted(i)
             {

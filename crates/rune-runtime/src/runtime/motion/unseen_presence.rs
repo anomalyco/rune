@@ -101,7 +101,8 @@ impl RuntimeCore {
     /// [`Self::drew_nothing`], into `nothing`'s buffer.
     #[doc(hidden)] pub fn drew_nothing_into(&self, nothing: &mut Vec<bool>) {
         nothing.clear();
-        if !self.tree.built || self.paint.seen().len() != self.tree.live_len() || self.paint.inh_scratch.len() != self.tree.live_len() {
+        let cap = self.tree.slot_cap();
+        if !self.tree.built || self.paint.seen().len() != cap || self.paint.inh_scratch.len() != cap {
             return;
         }
         if self.paint.seen().all_ones() {
@@ -109,7 +110,7 @@ impl RuntimeCore {
             return;
         }
         if self.paint.seen().all_zeros() {
-            nothing.resize(self.tree.live_len(), true);
+            nothing.resize(cap, true);
             return;
         }
         self.paint.seen().extend_bools_into(nothing);
@@ -148,7 +149,7 @@ impl RuntimeCore {
         incoming: Option<(&[Node], usize, usize, f32)>,
         last: &mut paint_tracks::Finder,
     ) -> f32 {
-        if !self.tree.built || self.paint.drawn.len() != self.tree.live_len() { return f32::INFINITY; }
+        if !self.tree.built || self.paint.drawn.len() != self.tree.slot_cap() { return f32::INFINITY; }
         let Some(g) = self.motion.grows.get(&id) else { return f32::INFINITY };
         // The drawn rectangle measures the part revealed by the held fold
         // and its children. Its clip limit lives in the spring's coordinates.
@@ -591,7 +592,7 @@ impl RuntimeCore {
             has_virtuals: !self.commit.virtuals.is_empty(),
             has_non_preorder,
         };
-        let old_present_len = self.commit.memo.present_len.min(old_len);
+        let old_present_count = self.tree.present_count();
         let track_unseen_sub = lazy_seen && old_preorder;
         let (mut unseen_lo, mut unseen_hi) = (0usize, 0usize);
         visited.clear();
@@ -668,7 +669,7 @@ impl RuntimeCore {
                 Some(o) if track_unseen_sub && o > unseen_lo && o < unseen_hi => false,
                 Some(o) if lazy_seen => {
                     let (s, end) = self.old_node_seen_before(o, #[cfg(any(test, feature = "test-helpers"))] visited_nodes);
-                    if track_unseen_sub && !s && end > o + 1 && end <= old_present_len
+                    if track_unseen_sub && !s && end > o + 1 && end <= old_present_count
                         && !self.tree.contains_descendant(o, end)
                     {
                         (unseen_lo, unseen_hi) = (o, end);

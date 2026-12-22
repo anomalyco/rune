@@ -212,7 +212,7 @@ impl crate::runtime::RuntimeCore {
             {
                 let top = known_top.unwrap_or_else(|| self.pos_top());
                 if let Some(t) = top
-                    && t < self.tree.live_len()
+                    && self.tree.is_alive(t)
                     && !self.top_has_hover_or_press_descendants(t)
                     && !self.node_has_subnode_hover(t)
                     && let Some(encoded) = try_encode_node(t)

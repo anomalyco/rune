@@ -615,7 +615,7 @@ impl RuntimeCore {
     /// Visible screen rect `[l, t, r, b]` (logical points) of live node `id` after a paint pass,
     /// distinguishing missing/unpainted geometry from a painted box clipped to zero visible area.
     #[doc(hidden)] pub fn visible_node_rect(&self, id: NodeId) -> VisibleRect {
-        if !self.tree.built || self.paint.drawn.len() != self.tree.live_len() {
+        if !self.tree.built || self.paint.drawn.len() != self.tree.slot_cap() {
             return VisibleRect::Missing;
         }
         let Some(i) = self.tree.slot_of_id(id) else { return VisibleRect::Missing };

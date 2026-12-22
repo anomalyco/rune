@@ -564,7 +564,7 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.live_len()).rev() {
+                    for (i, _) in self.tree.walk_nodes_rev() {
                         push_if(&mut chain, i);
                     }
                 }
@@ -600,7 +600,7 @@ impl RuntimeCore {
                     }
                 }
                 None => {
-                    for i in (0..self.tree.live_len()).rev() {
+                    for (i, _) in self.tree.walk_nodes_rev() {
                         push_if(&mut chain, i);
                     }
                 }

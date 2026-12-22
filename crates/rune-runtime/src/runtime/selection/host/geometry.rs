@@ -350,7 +350,7 @@ impl RuntimeCore {
         let Some(spec) = n.text_spec() else {
             return VirtualSelectionQuery::Missing;
         };
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(node) } else { self.node_target(node) };
         let z = if valid {
             self.paint.drawn_scale.get(node).copied().unwrap_or(1.0).max(1e-4)
@@ -497,7 +497,7 @@ impl RuntimeCore {
             _ => None,
         };
         let zoom = self.host.zoom.k;
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let mut rects = Vec::new();
         for (i, a, b) in ranges {
             if a >= b {

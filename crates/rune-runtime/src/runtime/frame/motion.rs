@@ -300,14 +300,14 @@ impl RuntimeCore {
         );
         let nodes_gen = self.tree.nodes_gen();
         let nodes_len = self.tree.live_len();
-        let present_len = self.commit.memo.present_len.min(nodes_len);
+        let present_count = self.tree.present_count();
         let gen_before = self.scene.presence_gen();
         let scratch = &self.commit.apply_scratch;
         // Relocated portals keep their old Scene parent until remove_now cascades.
         let prefix_present = !self.tree.has_portal
             && (scratch.prefix_present_scene_gen == Some((nodes_gen, gen_before))
                 || (scratch.last_apply_scene_gen == Some(gen_before)
-                    && scratch.prev_summary.matches(nodes_gen, present_len, nodes_len, self.tree.storage_ptr())));
+                    && scratch.prev_summary.matches(nodes_gen, present_count, nodes_len, self.tree.storage_ptr())));
         self.end_unseen_exits();
         let out = self.scene.frame();
         let (out_animating, exited) = (out.animating, !out.exited.is_empty());

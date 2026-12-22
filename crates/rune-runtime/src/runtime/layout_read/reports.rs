@@ -468,8 +468,8 @@ impl RuntimeCore {
         {
             return true;
         }
-        if memo.len() < self.tree.live_len() {
-            memo.resize(self.tree.live_len(), 0);
+        if memo.len() < self.tree.slot_cap() {
+            memo.resize(self.tree.slot_cap(), 0);
         }
         for p in anchor::anchor_ancestors_tree(&self.tree, i) {
             let cached = memo[p];

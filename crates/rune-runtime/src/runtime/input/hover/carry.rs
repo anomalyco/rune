@@ -369,8 +369,10 @@ impl RuntimeCore {
                 self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
             }
         } else {
-            for i in 0..self.tree.live_len() {
-                self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
+            for i in 0..self.tree.slot_cap() {
+                if self.tree.is_alive(i) {
+                    self.seed_mounted_group_motion_node(i, pointer_away, &mut active_tracks);
+                }
             }
         }
         self.pointer.hover_hold.active_tracks = active_tracks;

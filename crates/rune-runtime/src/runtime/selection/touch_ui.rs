@@ -135,7 +135,7 @@ impl RuntimeCore {
         if a == b && read_only {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         let clip = self.node_visible_clip(i, Some(rect));
@@ -422,7 +422,7 @@ impl RuntimeCore {
         let Some(spec) = n.text_spec() else {
             return HandleAnchor::hidden();
         };
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         if valid && self.paint.drawn.get(i).is_none_or(|d| d[2] <= 0.0 || d[3] <= 0.0) {
             return HandleAnchor::hidden();
         }
@@ -464,7 +464,7 @@ impl RuntimeCore {
     fn for_each_selectable_box(&self, i: usize, a: usize, b: usize, mut f: impl FnMut([f32; 4])) {
         let n = self.tree.node(i);
         let Some(spec) = n.text_spec() else { return };
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let rect = if valid { self.drawn_box(i) } else { self.node_target(i) };
         let z = if valid { self.paint.drawn_scale.get(i).copied().unwrap_or(1.0).max(1e-4) } else { 1.0 };
         if let Some(pt) = spec.positioned() {
@@ -498,7 +498,7 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn node_visible_clip(&self, i: usize, extra: Option<[f32; 4]>) -> [f32; 4] {
         let viewport = [0.0, 0.0, self.viewport.0, self.viewport.1];
-        let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.live_len() {
+        let mut clip = if self.tree.built && self.paint.inh_scratch.len() == self.tree.slot_cap() {
             intersect(self.presented_clip_for(i, self.screen_clip_of_parent(Some(i)).map(|v| v / self.env.scale), true), viewport)
         } else {
             viewport

@@ -224,7 +224,7 @@ impl RuntimeCore {
         if n.is_secure() || spec.redacted {
             return None;
         }
-        let valid = self.tree.built && self.paint.drawn.len() == self.tree.live_len();
+        let valid = self.tree.built && self.paint.drawn.len() == self.tree.slot_cap();
         let (rect, ux, uy) = if valid {
             self.unturned_box_and_point(i, x, y)
         } else {

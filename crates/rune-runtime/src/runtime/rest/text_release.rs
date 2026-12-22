@@ -36,15 +36,15 @@ fn node_in_eager_cull(
     if !overflow {
         return spans[..span_len].iter().any(|&(s, e)| (s..e).contains(&i));
     }
-    let present_len = tree.present_count();
+    let present_count = tree.present_count();
     viewports.iter().any(|entry| {
         tree.slot_of_id(entry.list_id)
             .filter(|&li| tree.is_present(li))
             .is_some_and(|li| {
-                if entry.has_fresh_rows_tree(tree, present_len, li) {
+                if entry.has_fresh_rows_tree(tree, present_count, li) {
                     (li..entry.list_end()).contains(&i)
                 } else {
-                    i < present_len && tree.contains_descendant(li, i)
+                    tree.is_present(i) && tree.contains_descendant(li, i)
                 }
             })
     })
@@ -142,10 +142,11 @@ impl RuntimeCore {
     #[doc(hidden)]
     pub fn release_offscreen_text_layouts(&mut self) {
         let total_len = self.tree.live_len();
+        let slot_cap = self.tree.slot_cap();
         if !self.tree.built
             || self.commit.dirty
             || self.commit.relayout
-            || self.paint.seen().len() != total_len
+            || self.paint.seen().len() != slot_cap
             || total_len < MIN_NODES
             || self.host.a11y_slot().is_some()
             || !self.motion.flights().is_empty()
@@ -157,7 +158,7 @@ impl RuntimeCore {
             return;
         };
         let focused = self.kbd.focused_index(&self.tree);
-        let present_len = self.tree.present_count();
+        let present_count = self.tree.present_count();
         let has_keep = self.paint.keep.as_slot().is_some();
 
         let mut cull_spans = [(0usize, 0usize); MAX_EAGER_CULL_SPANS];
@@ -172,10 +173,10 @@ impl RuntimeCore {
                 if !self.tree.is_present(li) {
                     continue;
                 }
-                let end = if entry.has_fresh_rows_tree(&self.tree, present_len, li) {
+                let end = if entry.has_fresh_rows_tree(&self.tree, present_count, li) {
                     entry.list_end()
                 } else {
-                    crate::runtime::scroll::anchor::present_subtree_end(&self.tree, li, present_len)
+                    crate::runtime::scroll::anchor::present_subtree_end(&self.tree, li)
                 };
                 if cull_len < MAX_EAGER_CULL_SPANS {
                     cull_spans[cull_len] = (li, end);
@@ -189,7 +190,10 @@ impl RuntimeCore {
 
         let mut released_any = false;
         let mut any_already_released = false;
-        for i in 0..present_len {
+        for i in 0..slot_cap {
+            if !self.tree.is_present(i) {
+                continue;
+            }
             let is_paragraphs = {
                 let n = self.tree.node(i);
                 if n.layout_released() {
@@ -234,8 +238,7 @@ impl RuntimeCore {
                             .get(i)
                             .copied()
                             .unwrap_or(false))
-                    || (has_keep && hooks::paint::keep_rec_has_instances(&self.paint, i, total_len))
-                    || !self.tree.is_present(i)
+                    || (has_keep && hooks::paint::keep_rec_has_instances(&self.paint, i, slot_cap))
                     || self.subtree_exiting(i)
                     || (has_culls
                         && node_in_eager_cull(
@@ -323,8 +326,7 @@ impl RuntimeCore {
             }
             return;
         }
-        let present_len = self.tree.present_count();
-        let end = crate::runtime::scroll::anchor::present_subtree_end(&self.tree, root, present_len);
+        let end = crate::runtime::scroll::anchor::present_subtree_end(&self.tree, root);
         for j in root..end {
             self.ensure_text_layout(j);
         }
@@ -360,9 +362,8 @@ impl RuntimeCore {
     #[cold]
     #[inline(never)]
     fn ensure_all_released_text_layouts_cold(&mut self) {
-        let len = self.tree.live_len();
-        for i in 0..len {
-            if self.tree.node(i).layout_released() {
+        for i in 0..self.tree.slot_cap() {
+            if self.tree.get_node(i).is_some_and(Node::layout_released) {
                 self.ensure_text_layout_cold(i);
             }
         }
@@ -438,9 +439,9 @@ impl RuntimeCore {
                 }
                 return;
             }
-            let len = self.tree.live_len();
+            let cap = self.tree.slot_cap();
             let mut j = i;
-            while j < len && self.tree.contains_descendant(i, j) {
+            while j < cap && self.tree.contains_descendant(i, j) {
                 self.ensure_text_layout(j);
                 j += 1;
             }

@@ -104,7 +104,7 @@ impl RuntimeCore {
             let first = inputs.next()?;
             return inputs.next().is_none().then_some(first);
         }
-        let mut inputs = (0..self.tree.live_len()).filter(|&j| matches(j));
+        let mut inputs = self.tree.walk_nodes().filter_map(|(j, _)| matches(j).then_some(j));
         let first = inputs.next()?;
         inputs.next().is_none().then_some(first)
     }

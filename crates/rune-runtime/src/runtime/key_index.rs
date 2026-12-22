@@ -165,11 +165,10 @@ impl KeyIndex {
         self.built = None;
         self.keys.clear();
         self.next_key.clear();
-        self.next_key.resize(tree.live_len(), NONE);
+        self.next_key.resize(tree.slot_cap(), NONE);
         self.marks.clear();
         self.mark_chain.clear();
-        for i in (0..tree.live_len()).rev() {
-            let n = tree.node(i);
+        for (i, n) in tree.walk_nodes_rev() {
             if let Some(key) = n.key.as_deref() {
                 self.next_key[i] = self.keys.insert(hash(key), i as u32).unwrap_or(NONE);
             }

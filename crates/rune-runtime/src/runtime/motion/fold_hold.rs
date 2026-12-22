@@ -110,7 +110,7 @@ impl RuntimeCore {
     /// sit above the header held stuck in it, and that header's path, when it keeps no more
     /// than that header shows.
     #[doc(hidden)] pub fn fold_hidden_above(&self, nodes: &[Node], geom: types::NodeGeom<'_>, j: usize, to: f32, old_finder: &mut paint_tracks::Finder) -> Option<(f32, String)> {
-        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.live_len();
+        let stuck_matches_nodes = self.tree.built && self.scroll.stuck.len() == self.tree.slot_cap();
         let stuck_matches_built = !self.tree.built
             && !self.scroll.stuck.is_empty()
             && self.tree.built_ids.len() == self.scroll.stuck.len();
@@ -442,7 +442,7 @@ impl RuntimeCore {
         }
         let tree = &self.tree;
         self.scroll.requests.step(requests::FoldOpens { viewport, end, index: |path: &str| find_node_at_path_indexed(tree, nodes, path) });
-        let drawn_matches = self.paint.drawn.len() == self.tree.live_len();
+        let drawn_matches = self.paint.drawn.len() == self.tree.slot_cap();
         let mut cached_view: Option<Option<usize>> = None;
         if !pinned && drawn_matches
             && let Some(below) = nodes.get(end).filter(|n| n.path.starts_with(viewport.as_str()))

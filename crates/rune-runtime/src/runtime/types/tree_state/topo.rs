@@ -1,12 +1,10 @@
 //! Zero-allocation intrusive topology synchronization and traversal helpers on [`TreeState`].
 
-use std::ops::Range;
-
 #[cfg(debug_assertions)]
 use super::super::topo::debug_verify_topo;
 use super::super::topo::{decode, is_ancestor_or_eq, next_skip_unbounded};
 use super::{
-    ChildrenIter, ChildrenRevIter, Node, NodeId, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
+    ChildrenIter, ChildrenRevIter, ExitingSlots, Node, NodeId, NodeSlot, PreorderCursor, PreorderIter, SlotTopo,
     TOPO_NONE, TreeState, rebuild_topo, reserve_quarter_octave,
 };
 use rune_layout::SlotId;
@@ -188,11 +186,11 @@ impl TreeState {
         (!self.nodes.is_empty()).then_some(0)
     }
 
-    /// Contiguous slot range holding exiting nodes (`present_len..nodes.len()`).
+    /// Opaque iterator over slots holding exiting nodes.
     #[inline]
     #[doc(hidden)]
-    pub fn exiting_slots(&self) -> Range<NodeSlot> {
-        self.present_len.min(self.nodes.len())..self.nodes.len()
+    pub fn exiting_slots(&self) -> ExitingSlots<'_> {
+        ExitingSlots::new(self.present_len.min(self.nodes.len())..self.nodes.len())
     }
 
     #[inline]
@@ -395,6 +393,13 @@ impl TreeState {
     #[doc(hidden)]
     pub fn walk_nodes(&self) -> impl Iterator<Item = (NodeSlot, &Node)> + '_ {
         self.nodes.iter().enumerate()
+    }
+
+    /// Iterates every live `(NodeSlot, &Node)` (present plus exiting) in reverse slot order.
+    #[inline]
+    #[doc(hidden)]
+    pub fn walk_nodes_rev(&self) -> impl Iterator<Item = (NodeSlot, &Node)> + '_ {
+        self.nodes.iter().enumerate().rev()
     }
 
     /// Iterates every live present `(NodeSlot, &Node)` in slot order.
@@ -787,6 +792,14 @@ mod tests {
         assert_eq!(all_ids, vec![NodeId(1), NodeId(2), NodeId(3)]);
         assert_eq!(present_ids, vec![NodeId(1), NodeId(2)]);
         assert_eq!(slot_ids, vec![(0, NodeId(1)), (1, NodeId(2)), (2, NodeId(3))]);
+        assert_eq!(tree.exiting_slots().len(), 1);
+        assert_eq!(tree.exiting_slots().next(), Some(2));
+        assert_eq!(tree.exiting_slots().nth(1), None);
+        assert_eq!(tree.exiting_slots().next_back(), Some(2));
+        assert_eq!(tree.exiting_slots().rev().collect::<Vec<_>>(), vec![2]);
+        let rev_ids: Vec<(NodeSlot, NodeId)> =
+            tree.walk_nodes_rev().map(|(s, n)| (s, n.id)).collect();
+        assert_eq!(rev_ids, vec![(2, NodeId(3)), (1, NodeId(2)), (0, NodeId(1))]);
 
         // Cloned opaque iterator yields the same remaining sequence.
         let mut it = tree.iter_nodes();

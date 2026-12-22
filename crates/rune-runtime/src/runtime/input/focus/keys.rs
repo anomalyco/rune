@@ -16,12 +16,12 @@ impl RuntimeCore {
         if let Some(indices) = self.tree.fresh_input_indices() {
             return indices.key_layers.iter().rev().copied().find(|&i| ok(i));
         }
-        (0..self.tree.live_len()).rev().find(|&i| {
-            self.tree.node(i)
-                .handlers
+        self.tree.walk_nodes_rev().find_map(|(i, n)| {
+            (n.handlers
                 .get()
                 .is_some_and(|h| h.key_layer.is_some() || h.key_layer_up.is_some())
-                && ok(i)
+                && ok(i))
+                .then_some(i)
         })
     }
 
@@ -90,7 +90,7 @@ impl RuntimeCore {
     fn element_key_parent(&self, j: usize) -> Option<usize> {
         crate::runtime::commit::portal::portal_owner_index(&self.tree, j)
             .or_else(|| self.tree.get_node(j)?.parent())
-            .filter(|&p| p < self.tree.live_len())
+            .filter(|&p| self.tree.is_alive(p))
     }
 
     /// Innermost active modal enclosing `start` (including `modal_exempt` descendants).
@@ -98,7 +98,7 @@ impl RuntimeCore {
         self.kbd.modal_scope.as_ref()?;
         if let Some(m) = self.modal_containing(start) { return Some(m); }
         let len = self.tree.live_len();
-        if start >= len || !self.is_modal_exempt(start) { return None; }
+        if !self.tree.is_alive(start) || !self.is_modal_exempt(start) { return None; }
         std::iter::successors(self.element_key_parent(start), |&j| self.element_key_parent(j))
             .take(len)
             .find_map(|j| self.modal_containing(j).or_else(|| self.is_active_modal(j).then_some(j)))
@@ -115,7 +115,7 @@ impl RuntimeCore {
     pub(super) fn dispatch_element_keys(&self, app: &mut dyn AppDriver, i: usize, ev: &KeyEvent, tx: &mut Tx, layer_scope: Option<usize>, preview: bool) -> bool {
         let len = self.tree.live_len();
         let modal = self.active_modal_boundary(i);
-        let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| k < len), |&j| self.element_key_parent(j))
+        let mut handlers: Vec<_> = std::iter::successors(Some(i).filter(|&k| self.tree.is_alive(k)), |&j| self.element_key_parent(j))
         .take(len)
         .take_while(|&j| {
             self.allowed(j)
@@ -191,10 +191,8 @@ impl RuntimeCore {
         let ok = |i: usize| self.reachable(i) && !self.node_press_disabled(i) && layer_scope.is_none_or(|l| self.node_inside_layer(i, l));
         let found = match self.tree.fresh_input_indices() {
             Some(indices) => indices.default_buttons.iter().rev().copied().find(|&i| ok(i)),
-            None => (0..self.tree.live_len()).rev().find(|&i| {
-                self.tree.node(i).focus.default
-                    && self.tree.node(i).handlers.on_press.is_some()
-                    && ok(i)
+            None => self.tree.walk_nodes_rev().find_map(|(i, n)| {
+                (n.focus.default && n.handlers.on_press.is_some() && ok(i)).then_some(i)
             }),
         };
         let Some(i) = found else { return false };
@@ -245,7 +243,7 @@ impl RuntimeCore {
                 }
             }
             None => {
-                for i in 0..self.tree.live_len() {
+                for (i, _) in self.tree.walk_nodes() {
                     consider(i);
                 }
             }

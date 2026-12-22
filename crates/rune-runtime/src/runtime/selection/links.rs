@@ -569,7 +569,7 @@ impl RuntimeCore {
     /// drawn line box); when `at` is `None`, the first drawn line box. Returns `None` when node
     /// `i` was not drawn this frame or the link has no drawn line box.
     #[doc(hidden)] pub fn link_drawn_rect(&self, i: usize, k: usize, at: Option<(f32, f32)>) -> Option<[f32; 4]> {
-        if self.paint.drawn.len() != self.tree.live_len() { return None; }
+        if self.paint.drawn.len() != self.tree.slot_cap() { return None; }
         let d = self.paint.drawn.get(i).copied().filter(|d| d[2] > 0.0 || d[3] > 0.0)?;
         let scroll_x = self.tree.node(i).input.as_deref().filter(|inp| inp.single_line).map_or(0.0, |_| {
             let z = self.paint.drawn_scale.get(i).copied().unwrap_or(1.0);

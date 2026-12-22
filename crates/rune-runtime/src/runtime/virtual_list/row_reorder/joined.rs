@@ -126,7 +126,7 @@ impl RuntimeCore {
                 seam.raw = raw;
                 let delta = raw - want;
                 if delta != 0.0 || !self.paint.row_dy.is_empty() {
-                    self.paint.ensure_growth_rows(self.tree.live_len());
+                    self.paint.ensure_growth_rows(self.tree.slot_cap());
                     self.paint.row_dy[a] += delta;
                     if !self.paint.row_dy_exact.is_empty() {
                         self.paint.row_dy_exact[a] += f64::from(delta);

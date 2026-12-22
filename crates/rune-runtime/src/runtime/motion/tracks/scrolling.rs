@@ -325,7 +325,7 @@ impl RuntimeCore {
                     } else {
                         crate::runtime::commit::apply::compute_nested_growth_deficit_tree(
                             &self.tree,
-                            self.commit.memo.present_len,
+                            self.tree.present_count(),
                             self.geom(),
                             &self.commit.virtuals,
                             &self.motion,

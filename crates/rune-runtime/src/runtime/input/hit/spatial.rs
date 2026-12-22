@@ -322,7 +322,7 @@ impl RuntimeCore {
         let entries = &self.paint.spatial.entries;
         if entries.len() <= 1
             || !(self.paint.spatial.frame_enabled || (self.tree.built && self.tree.built_matches()))
-            || self.paint.drawn.len() != self.tree.live_len()
+            || self.paint.drawn.len() != self.tree.slot_cap()
         {
             return 0;
         }

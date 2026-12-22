@@ -435,7 +435,7 @@ impl RuntimeCore {
                 if self.tree.topo_is_synced() {
                     self.tree.walk_present().chain(self.tree.exiting_slots()).filter_map(build).collect()
                 } else {
-                    (0..self.tree.live_len()).filter_map(build).collect()
+                    self.tree.walk_nodes().filter_map(|(i, _)| build(i)).collect()
                 }
             });
         for f in self.motion.flights() {

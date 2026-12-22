@@ -84,7 +84,7 @@ impl RuntimeCore {
             }
             return;
         }
-        for j in 0..self.tree.live_len() {
+        for (j, _) in self.tree.walk_nodes() {
             visit(j);
         }
     }

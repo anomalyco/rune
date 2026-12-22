@@ -327,7 +327,8 @@ impl RuntimeCore {
     #[cold] #[inline(never)] fn ensure_hover_tree_index(&self, scratch: &mut HoverPickScratch) {
         let tree = &self.tree;
         let total_len = tree.live_len();
-        let present_len = self.commit.memo.present_len.min(total_len);
+        let slot_cap = tree.slot_cap();
+        let present_count = tree.present_count();
         let exiting_len = self.scene.exiting().len();
         let stamp = HoverTreeStamp {
             runtime_id: self.host.companion.runtime_id(),
@@ -336,7 +337,7 @@ impl RuntimeCore {
             nodes_gen: tree.nodes_gen(),
             nodes_ptr: tree.storage_ptr(),
             nodes_len: total_len,
-            present_len,
+            present_count,
             exiting_len,
         };
         if scratch.trees[0].stamp == Some(stamp) { return; }
@@ -347,45 +348,35 @@ impl RuntimeCore {
         if scratch.trees[0].stamp.is_some() {
             scratch.trees.swap(0, 1);
         }
-        let live_len = if present_len < total_len
+        let skip_exiting = tree.has_exiting()
             && exiting_len > 0
-            && (present_len..total_len).all(|j| self.subtree_exiting(j))
-        {
-            present_len
-        } else {
-            total_len
-        };
+            && tree.exiting_slots().all(|j| self.subtree_exiting(j));
         let entry = &mut scratch.trees[0];
         let stack = &mut scratch.dfs_stack;
         entry.keyed.clear();
         stack.clear();
-        let mut preorder = u32::try_from(live_len).is_ok();
+        let mut preorder = u32::try_from(slot_cap).is_ok();
         entry.subtree_end.clear();
         if preorder {
-            entry.subtree_end.resize(live_len, 0);
+            entry.subtree_end.resize(slot_cap, 0);
         }
-        for (i, node) in tree.walk_nodes().take(live_len) {
-            if node.key.is_some() {
-                entry.keyed.push(i as u32);
-            }
+        let mut visit = |i: usize, node: &Node| {
+            if node.key.is_some() { entry.keyed.push(i as u32); }
             if preorder {
                 let parent = node.parent();
                 while stack.last().copied() != parent {
-                    if let Some(closed) = stack.pop() {
-                        entry.subtree_end[closed] = i as u32;
-                    } else {
-                        break;
-                    }
+                    if let Some(closed) = stack.pop() { entry.subtree_end[closed] = i as u32; } else { break; }
                 }
-                if parent.is_some() && stack.is_empty() {
-                    preorder = false;
-                } else {
-                    stack.push(i);
-                }
+                if parent.is_some() && stack.is_empty() { preorder = false; } else { stack.push(i); }
             }
+        };
+        if skip_exiting {
+            for (i, node) in tree.walk_present_nodes() { visit(i, node); }
+        } else {
+            for (i, node) in tree.walk_nodes() { visit(i, node); }
         }
         if preorder {
-            let end = live_len as u32;
+            let end = slot_cap as u32;
             for closed in stack.drain(..) {
                 entry.subtree_end[closed] = end;
             }
@@ -402,7 +393,7 @@ impl RuntimeCore {
         if stack.capacity() > 1024 {
             stack.shrink_to(256);
         }
-        entry.live_len = live_len;
+        entry.skip_exiting = skip_exiting;
         entry.preorder = preorder;
         entry.stamp = Some(stamp);
         scratch.sync_gauge();
@@ -417,7 +408,7 @@ impl RuntimeCore {
         }
         let order = self.paint.layer_paint_order();
         if !order.is_empty() {
-            let n_nodes = self.tree.live_len();
+            let n_nodes = self.tree.slot_cap();
             let runtime_id = self.host.companion.runtime_id();
             let layer_order_gen = self.paint.layer_order_gen();
             let order_ptr = order.as_ptr().addr();
@@ -453,14 +444,14 @@ impl RuntimeCore {
 
     #[doc(hidden)] pub fn collect_keyed_descendants(&self, root: usize, x: f32, y: f32, paths: &mut Vec<String>) {
         let n = self.tree.live_len();
-        if root >= n { return; }
+        if !self.tree.is_alive(root) { return; }
         with_hover_pick_scratch(|scratch| {
             scratch.found.clear();
-            if n > HOVER_INDEX_MIN_NODES && u32::try_from(n).is_ok() {
+            if n > HOVER_INDEX_MIN_NODES && u32::try_from(self.tree.slot_cap()).is_ok() {
                 self.ensure_hover_tree_index(scratch);
                 let (trees, found) = (&scratch.trees, &mut scratch.found);
                 let entry = &trees[0];
-                if root >= entry.live_len { return; }
+                if entry.skip_exiting && self.tree.is_exiting(root) { return; }
                 if entry.preorder {
                     let end = entry.subtree_end[root] as usize;
                     if end > root + 1 {
@@ -486,9 +477,9 @@ impl RuntimeCore {
                     }
                 }
             } else {
-                for j in (0..n).rev() {
+                for (j, node) in self.tree.walk_nodes_rev() {
                     if j != root
-                        && self.tree.node(j).key.is_some()
+                        && node.key.is_some()
                         && self.node_holds(root, j)
                         && self.node_visually_contains(j, x, y)
                     {
@@ -536,7 +527,7 @@ impl RuntimeCore {
                 let order = self.paint.layer_paint_order();
                 let n = self.tree.live_len();
                 if n > HOVER_INDEX_MIN_NODES
-                    && u32::try_from(n).is_ok()
+                    && u32::try_from(self.tree.slot_cap()).is_ok()
                     && (order.is_empty() || order.len() == n)
                 {
                     self.ensure_hover_tree_index(scratch);
@@ -622,13 +613,13 @@ struct HoverTreeStamp {
     nodes_gen: u64,
     nodes_ptr: usize,
     nodes_len: usize,
-    present_len: usize,
+    present_count: usize,
     exiting_len: usize,
 }
 
 struct HoverTreeEntry {
     stamp: Option<HoverTreeStamp>,
-    live_len: usize,
+    skip_exiting: bool,
     preorder: bool,
     subtree_end: Vec<u32>,
     keyed: Vec<u32>,
@@ -637,7 +628,7 @@ struct HoverTreeEntry {
 impl HoverTreeEntry {
     const EMPTY: Self = Self {
         stamp: None,
-        live_len: 0,
+        skip_exiting: false,
         preorder: false,
         subtree_end: Vec::new(),
         keyed: Vec::new(),

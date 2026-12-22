@@ -62,7 +62,7 @@ fn empty_and_single_node_trees() {
     let mut empty = TreeState::new();
     assert_eq!(empty.topo.capacity(), 0);
     assert_eq!(empty.root_slot(), None);
-    assert_eq!(empty.exiting_slots(), 0..0);
+    assert!(empty.exiting_slots().is_empty());
     assert!(!empty.is_present(0));
     assert!(!empty.is_exiting(0));
     assert_eq!(empty.get_node(0).map(|n| n.id), None);
@@ -83,7 +83,7 @@ fn empty_and_single_node_trees() {
 
     let mut single = tree_from_parents(&[None], 1);
     assert_eq!(single.root_slot(), Some(0));
-    assert_eq!(single.exiting_slots(), 1..1);
+    assert!(single.exiting_slots().is_empty());
     assert!(single.is_present(0) && !single.is_exiting(0));
     assert_eq!(single.node(0).id, NodeId(1));
     assert_eq!(single.node_mut(0).id, NodeId(1));
@@ -266,7 +266,7 @@ fn multi_root_exiting_tail_bfs_and_non_preorder_trees() {
     // Present: 0 -> [1 -> [2], 3]. Exiting: 4 (child of non-last 1), 5 (orphaned root).
     let parents = [None, Some(0), Some(1), Some(0), Some(1), None];
     let tree = tree_from_parents(&parents, 4);
-    assert_eq!(tree.exiting_slots(), 4..6);
+    assert_eq!(tree.exiting_slots().collect::<Vec<_>>(), vec![4, 5]);
     assert!(tree.is_present(3) && !tree.is_exiting(3));
     assert!(!tree.is_present(4) && tree.is_exiting(4));
     assert!(!tree.is_present(5) && tree.is_exiting(5));
@@ -406,10 +406,7 @@ fn runtime_commit_portal_exit_prune_rest_and_release_hidden_sync() {
     }
     rt.prune_exited();
     assert_eq!(rt.tree.present_len, rt.commit.memo.present_len);
-    assert_eq!(
-        rt.tree.exiting_slots(),
-        rt.tree.live_len()..rt.tree.live_len()
-    );
+    assert!(rt.tree.exiting_slots().is_empty());
     assert_eq!(rt.tree.topo().len(), rt.tree.live_len());
 
     // External unmount of an interior container triggers full `prune_exited` compaction and

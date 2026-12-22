@@ -256,7 +256,7 @@ impl requests::ScrollTables {
 
     /// Node `i`, or the header holding it, if it's drawn stuck to the top of viewport `s`.
     #[doc(hidden)] pub fn stuck_header(&self, tree: &types::TreeState, has_sticky: bool, i: usize, s: usize) -> Option<usize> {
-        if !has_sticky || self.stuck.len() != tree.live_len() { return None; }
+        if !has_sticky || self.stuck.len() != tree.slot_cap() { return None; }
         self.stuck_header_shifted(tree, i, s, s)
     }
 
@@ -469,7 +469,7 @@ impl RuntimeCore {
 
     /// Like [`Self::stuck_cover`], also matching an optional `TextHighlight` key inside `key`.
     #[doc(hidden)] pub fn stuck_cover_for(&self, path: &str, scope: Option<&str>, key: &str, highlight: Option<&str>) -> Option<f64> {
-        if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.live_len() || self.paint.drawn.len() != self.tree.live_len() { return Some(0.0) }
+        if !self.tree.has_sticky || self.scroll.stuck.len() != self.tree.slot_cap() || self.paint.drawn.len() != self.tree.slot_cap() { return Some(0.0) }
         let Some(s) = self.tree.find_path(path, |_| true) else { return Some(0.0) };
         let view = self.spatial_offset_xywh(s, self.paint.drawn[s]);
         let row = self.resolve_reveal_target(scope, key, highlight).map(|(i, _, _)| i).filter(|&r| self.viewport_of(r) == Some(s));
@@ -488,7 +488,7 @@ impl RuntimeCore {
         #[cfg(any(test, feature = "test-helpers"))]
         debug_assert_eq!(
             cover,
-            (0..self.tree.live_len())
+            self.tree.walk_nodes().map(|(j, _)| j)
                 .filter(|&j| self.scroll.stuck[j][1] > 0.0 && Some(j) != holder && self.viewport_of(j) == Some(s))
                 .map(|j| { let d = self.spatial_offset_xywh(j, self.paint.drawn[j]); d[1] + d[3] - view[1] })
                 .fold(0.0f32, f32::max),
