@@ -128,6 +128,9 @@ impl PaintBuildSnapshotStubCoreExt for RuntimeCore {
             .map_or((false, None), |fast| (fast.last_idle_quiet_skip, fast.idle_stamp));
         let quiet_skip = last_idle_quiet_skip
             && !animating
+            && !self.stale()
+            && !self.has_immediate_wake_pending()
+            && !self.wake_deadline().is_some_and(|due| due <= self.clock)
             && was_built
             && self.tree.build_gen == build_gen0
             && self.commit.commits == commits0
