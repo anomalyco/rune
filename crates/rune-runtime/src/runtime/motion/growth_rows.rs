@@ -41,7 +41,7 @@ fn container_origin_animating(store: &rune_motion::AnimationStore, id: NodeId) -
 
 #[cold] #[inline(never)]
 fn retain_shut_exits(shut_exits: &mut Vec<NodeId>, scene: &Scene) {
-    shut_exits.retain(|id| matches!(scene.phase(*id), Some(PresencePhase::Exiting { .. })));
+    shut_exits.retain(|id| matches!(scene_access::phase(scene, *id), Some(PresencePhase::Exiting { .. })));
 }
 
 #[inline(never)]
@@ -299,7 +299,7 @@ impl RuntimeCore {
                 .get(cn.path.as_str())
                 .filter(|v| v.uses_growth_rows())
                 .map_or(0.0, |v| v.scene_before());
-            let cp_exact = self.scene.exact_rect(cn.id);
+            let cp_exact = self.scene_exact_rect_at(ci, cn.id);
             let store = self.scene.store();
             let can_elide_prefix = stack.pinned_lead == 0.0
                 && stack.pinned_after.is_empty()
@@ -313,11 +313,11 @@ impl RuntimeCore {
                 && self.motion.ride_dy.is_empty()
                 && !(self.tree.has_ride_bottom && self.motion.stacks.len() > 1)
                 && cp_exact.is_some_and(|cp| {
-                    self.scene.exact_rest_with_y_f64(cn.id).is_none_or(|(er, ry64)| {
+                    self.scene_exact_rest_with_y_f64_at(ci, cn.id).is_none_or(|(er, ry64)| {
                         er.x == cp.x
                             && er.y == cp.y
                             && er.w == cp.w
-                            && self.scene.exact_y_f64(cn.id) == Some(ry64)
+                            && self.scene_exact_y_f64_at(ci, cn.id) == Some(ry64)
                     })
                 })
                 && !container_origin_animating(store, cn.id);
@@ -360,8 +360,8 @@ impl RuntimeCore {
                     debug_assert!((dpres_f - (dt[3] - dt[1])).abs() <= 1e-4 && (dpres_f - dri_h).abs() <= 1e-4);
                     debug_assert!(dg.is_fully_idle() && !dg.streaming && !dg.shut());
                     debug_assert!(!self.is_exiting(drn.id) && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(did)));
-                    debug_assert!(!drn.has_live_rect() && !node_has_spatial_anim(self.scene.store(), drn.id) && self.scene.rest(drn.id).is_none());
-                    let drp = self.scene.exact_rect(drn.id).expect("cached place_prefix missing exact_rect");
+                    debug_assert!(!drn.has_live_rect() && !node_has_spatial_anim(self.scene.store(), drn.id) && self.scene_rest_at(dri, drn.id).is_none());
+                    let drp = self.scene_exact_rect_at(dri, drn.id).expect("cached place_prefix missing exact_rect");
                     debug_assert!((drp.h - dpres_f).abs() <= 1e-4);
                     let drel_y = f64::from(drp.y) - f64::from(dbg_cp.y);
                     debug_assert!((drel_y - dtop_rel).abs() <= 1e-3 || (drel_y - dbg_y).abs() <= 1e-3);
@@ -449,8 +449,8 @@ impl RuntimeCore {
                         && !rn.has_live_rect()
                         && (self.paint.edge_top.is_empty() || !self.paint.edge_top.contains_key(id))
                         && !node_has_spatial_anim(self.scene.store(), rn.id)
-                        && self.scene.rest(rn.id).is_none()
-                        && cp_exact.zip(self.scene.exact_rect(rn.id)).is_some_and(|(cp, rp)| {
+                        && self.scene_rest_at(ri, rn.id).is_none()
+                        && cp_exact.zip(self.scene_exact_rect_at(ri, rn.id)).is_some_and(|(cp, rp)| {
                             let rel_y = f64::from(rp.y) - f64::from(cp.y);
                             (rp.h - presented_h).abs() <= 1e-4
                                 && ((rel_y - top_rel).abs() <= 1e-3 || (rel_y - cur).abs() <= 1e-3)
@@ -613,7 +613,7 @@ impl RuntimeCore {
         let cn = self.tree.node(ci);
         let store = self.scene.store();
         if store.is_node_animating(cn.id) { return false; }
-        let Some(cp) = self.scene.exact_rect(cn.id) else { return false };
+        let Some(cp) = self.scene_exact_rect_at(ci, cn.id) else { return false };
         let ct = self.node_target(ci);
         let c_layout_h = ct[3] - ct[1];
         if (cp.h - c_layout_h).abs() > 1e-4 { return false; }
@@ -646,7 +646,7 @@ impl RuntimeCore {
             let Some(ri) = self.tree.slot_of_id(*id) else { return false };
             let rn = self.tree.node(ri);
             if store.is_node_animating(rn.id) { return false; }
-            let Some(rp) = self.scene.exact_rect(rn.id) else { return false };
+            let Some(rp) = self.scene_exact_rect_at(ri, rn.id) else { return false };
             let rt = self.node_target(ri);
             let target_h = rt[3] - rt[1];
             if (g.h - g.target).abs() > 1e-4

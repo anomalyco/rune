@@ -255,7 +255,7 @@ pub(super) fn sync_time_scales_tree(
         let own = if exiting && n.time_scale <= 0.0 { 1.0 } else { n.time_scale };
         let k = own * n.parent().and_then(|p| scales.get(p).copied()).unwrap_or(1.0);
         scales[i] = k;
-        if exiting && !scene.contains(n.id) {
+        if exiting && !scene_access::contains_at(scene, i, n.id) {
             return;
         }
         let store = scene.store_mut();
@@ -298,20 +298,20 @@ fn set_or_complete_reduced_scene<T: rune_motion::Animatable + PartialEq>(
         && scene.store().target(id, p).unwrap_or(identity) != to
     {
         if !scene.store().has(id, p) {
-            scene.set(id, p, identity);
+            scene_access::set(scene, id, p, identity);
         }
-        scene.animate(id, p, to, Anim { curve: rune_motion::Curve::Instant, delay: 0.0, ..anim });
+        scene_access::animate(scene, id, p, to, Anim { curve: rune_motion::Curve::Instant, delay: 0.0, ..anim });
     } else {
-        scene.set(id, p, to);
+        scene_access::set(scene, id, p, to);
     }
 }
 
 #[inline]
 fn slide_reordered_scene(scene: &mut Scene, id: NodeId, jump: f32, to: rune_motion::Vec2, anim: Anim) {
-    let now = scene.get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+    let now = scene_access::get(scene, id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
     let speed = scene.store().velocity(id, prop::OFFSET).filter(|v| *v != rune_motion::Vec2::ZERO);
-    scene.set(id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + jump));
-    scene.animate(id, prop::OFFSET, to, anim);
+    scene_access::set(scene, id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + jump));
+    scene_access::animate(scene, id, prop::OFFSET, to, anim);
     if let Some(v) = speed {
         scene.store_mut().animate_with_velocity(id, prop::OFFSET, to, v, anim);
     }
@@ -544,19 +544,19 @@ impl RuntimeCore {
         let old_view = tree.old_tree_view(old_scratch, undo);
         let prev = old.and_then(|o| old_view.old_node(o)?.vis.shape_builder.as_ref()?.link());
         if let Some(prev) = prev {
-            let t = animate.then(|| scene.get(id, P_SHAPE_MIX).unwrap_or(1.0));
+            let t = animate.then(|| scene_access::get_at(scene, i, id, P_SHAPE_MIX).unwrap_or(1.0));
             if let Some((start, sign, spring)) = link.retarget(prev, t) {
                 let v = scene.store().velocity(id, P_SHAPE_MIX).unwrap_or(0.0);
-                scene.snap(id, P_SHAPE_MIX, start);
+                scene_access::snap(scene, id, P_SHAPE_MIX, start);
                 scene.animate_with_velocity(id, P_SHAPE_MIX, 1.0, v * sign, spring);
                 if n.vis.reflow_motion { scene.store_mut().mark_reflow(id, P_SHAPE_MIX); }
             }
         }
         if link.active() && (animate || (keep_flight && scene.store().is_reflowing(id, P_SHAPE_MIX))) {
-            let progress = if scene.store().is_animating(id, P_SHAPE_MIX) { scene.get(id, P_SHAPE_MIX) } else { None };
+            let progress = if scene.store().is_animating(id, P_SHAPE_MIX) { scene_access::get_at(scene, i, id, P_SHAPE_MIX) } else { None };
             link.sync(progress);
         } else {
-            if scene.store().is_animating(id, P_SHAPE_MIX) { scene.snap(id, P_SHAPE_MIX, 1.0); }
+            if scene.store().is_animating(id, P_SHAPE_MIX) { scene_access::snap(scene, id, P_SHAPE_MIX, 1.0); }
             link.sync(None);
         }
     }
@@ -569,7 +569,7 @@ impl RuntimeCore {
         let mut bits = 0u32;
         let radius_cut = (node.instant_changes() && !riding && !joins) || out_of_sight;
         if radius_cut
-            && scene.get(id, prop::RADIUS).is_some_and(|prev| {
+            && scene_access::get_at(scene, i, id, prop::RADIUS).is_some_and(|prev| {
                 prev.0.iter().zip(node.vis.radii()).any(|(a, b)| (a - b).abs() > 1e-4)
             })
         {
@@ -578,7 +578,7 @@ impl RuntimeCore {
         let opacity_cut = ((node.instant_changes() && !riding) || out_of_sight)
             && !node.live.iter().any(|b| b.property == crate::live::Property::Opacity);
         if opacity_cut
-            && scene.get(id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
+            && scene_access::get_at(scene, i, id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
         {
             bits |= rune_motion::Intent::OPACITY;
         }
@@ -617,27 +617,27 @@ impl RuntimeCore {
             {
                 let lift = sr.map_or([0.0; 2], |(t, _)| t);
                 let to = [node.vis.offset[0] + lift[0], node.vis.offset[1] + lift[1]];
-                let prev = scene.get(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                let prev = scene_access::get_at(scene, p.idx, p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
                 if (prev.x - to[0]).abs() > 1e-4 || (prev.y - to[1]).abs() > 1e-4 {
                     bits |= rune_motion::Intent::POSITION;
                 }
             }
-            if (scene.get(p.id, P_SCALE).unwrap_or(1.0) - node.static_scale).abs() > 1e-4 {
+            if (scene_access::get_at(scene, p.idx, p.id, P_SCALE).unwrap_or(1.0) - node.static_scale).abs() > 1e-4 {
                 bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
             }
             if !rotation_playing && !node.live.iter().any(|b| b.property == crate::live::Property::Rotation) {
                 let turn = node.vis.rotate + sr.map_or(0.0, |(_, r)| r);
-                if (scene.get(p.id, prop::ROTATION).unwrap_or(0.0) - turn).abs() > 1e-4 {
+                if (scene_access::get_at(scene, p.idx, p.id, prop::ROTATION).unwrap_or(0.0) - turn).abs() > 1e-4 {
                     bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
                 }
             }
             if !node.live.iter().any(|b| b.property == crate::live::Property::RotateY)
-                && (scene.get(p.id, P_ROTATE_Y).unwrap_or(0.0) - node.vis.rotate_y).abs() > 1e-4
+                && (scene_access::get_at(scene, p.idx, p.id, P_ROTATE_Y).unwrap_or(0.0) - node.vis.rotate_y).abs() > 1e-4
             {
                 bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
             }
             if !node.live.iter().any(|b| b.property == crate::live::Property::RotateX)
-                && (scene.get(p.id, P_ROTATE_X).unwrap_or(0.0) - node.vis.rotate_x).abs() > 1e-4
+                && (scene_access::get_at(scene, p.idx, p.id, P_ROTATE_X).unwrap_or(0.0) - node.vis.rotate_x).abs() > 1e-4
             {
                 bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
             }
@@ -651,21 +651,21 @@ impl RuntimeCore {
             let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
             if (p.transform_quiet || *reduced_motion) && p.reorder_jump == 0.0 {
                 if p.rest_base_quiet {
-                    scene.set(p.id, prop::OFFSET, to);
+                    scene_access::set(scene, p.id, prop::OFFSET, to);
                 } else {
                     set_or_complete_reduced_scene(scene, p.id, prop::OFFSET, to, rune_motion::Vec2::ZERO, node.vis.offset_motion.as_deref().copied());
                 }
             } else if scene.store().target(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
                 if p.row_jump != 0.0 {
-                    let now = scene.get(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-                    scene.set(p.id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + p.row_jump));
+                    let now = scene_access::get_at(scene, p.idx, p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                    scene_access::set(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + p.row_jump));
                     if slid.is_empty() { slid.resize(p.node_count, false); }
                     slid[p.idx] = true;
                 }
                 if let Some([_, axes]) = p.turn {
                     scene.animate_offset_axes(p.id, to, axes);
                 } else {
-                    scene.animate(p.id, prop::OFFSET, to, node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
+                    scene_access::animate(scene, p.id, prop::OFFSET, to, node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
                 }
             } else if p.reorder_jump != 0.0 {
                 slide_reordered_scene(scene, p.id, p.reorder_jump, to, p.anim_l);
@@ -677,9 +677,9 @@ impl RuntimeCore {
             && node.looping.is_none()
             && !node.live.iter().any(|b| b.property == crate::live::Property::Offset)
         {
-            let now = scene.get(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-            scene.set(p.id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
-            scene.animate(p.id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
+            let now = scene_access::get_at(scene, p.idx, p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            scene_access::set(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
+            scene_access::animate(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
             if slid.is_empty() { slid.resize(p.node_count, false); }
             slid[p.idx] = true;
         }

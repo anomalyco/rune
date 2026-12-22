@@ -244,7 +244,7 @@ impl requests::ScrollTables {
             // prior frame until the commit applies the new layout.
             let ph = geom.h(&nodes[p]);
             let old_h = scene.store().target(nodes[p].id, prop::FRAME)
-                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(ph, |r| r.h);
+                .or_else(|| scene_access::get(scene, nodes[p].id, prop::FRAME)).map_or(ph, |r| r.h);
             let lost = (old_h + prev - ph).max(0.0);
             if lost > 0.5 {
                 self.fold_sections.insert(key, lost);
@@ -367,9 +367,9 @@ impl RuntimeCore {
         let n_depth = n.sticky.as_deref().map_or(0, crate::el::Sticky::depth);
         let next = std::iter::successors(self.tree.next_sibling(i), |&j| self.tree.next_sibling(j))
             .find(|&j| self.tree.node(j).sticky.as_deref().is_some_and(|s| s.is_top() && s.depth() <= n_depth));
-        let Some(p) = next.and_then(|j| self.scene.presented(self.tree.node(j).id).map(|p| (j, p))) else { return 1.0 };
+        let Some(p) = next.and_then(|j| self.scene_presented_at(j, self.tree.node(j).id).map(|p| (j, p))) else { return 1.0 };
         let (j, p) = p;
-        let own = self.scene.get(self.tree.node(j).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+        let own = self.scene_get_at(j, self.tree.node(j).id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
         let top = p.rect.y - own.y + dy + self.paint.row_dy_at(j) - self.paint.row_dy_at(i);
         ((top - drawn - lead) / span.max(1e-3)).clamp(0.0, 1.0)
     }
@@ -393,7 +393,7 @@ impl RuntimeCore {
             if depth > 0 && frame[0].is_finite() {
                 frame[0] += virtual_sticky_stack_inset_tree(&self.tree, Some(&self.scroll), v, i, p, row_idx, depth, |an| {
                     let rh = self.paint.row_h_at(an);
-                    if rh >= 0.0 { rh } else { self.scene.presented(self.tree.node(an).id).map_or_else(|| self.node_h(self.tree.node(an)), |pr| pr.rect.h) }
+                    if rh >= 0.0 { rh } else { self.scene_presented_at(an, self.tree.node(an).id).map_or_else(|| self.node_h(self.tree.node(an)), |pr| pr.rect.h) }
                 });
             }
         }
@@ -656,8 +656,8 @@ impl RuntimeCore {
             if self.motion.grows.get(&cn.id).is_some_and(|g| g.moving() || g.shutting_fold()) {
                 return Err(());
             }
-            if self.scene.get(cn.id, prop::OFFSET).is_some_and(|o| o.y != 0.0)
-                || self.scene.get(cn.id, prop::SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-4)
+            if self.scene_get_at(cur, cn.id, prop::OFFSET).is_some_and(|o| o.y != 0.0)
+                || self.scene_get_at(cur, cn.id, prop::SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-4)
             {
                 return Err(());
             }

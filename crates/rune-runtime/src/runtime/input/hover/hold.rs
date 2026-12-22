@@ -307,7 +307,7 @@ fn scroll_carries(s: &ScrollState, now: f64) -> bool {
         (P_PRESS, 0.0, n.vis.tracks_press()), (P_PRESS_SCALE, 1.0, ps), (P_PRESS_SCALE_Y, 1.0, ps_y), (P_PRESS_OX, 0.0, po), (P_PRESS_OY, 0.0, po),
     ] {
         if scene.store().target(id, prop).unwrap_or(rest) != rest {
-            if cap || exiting { keep = true; } else { scene.set(id, prop, rest); *changed = true; }
+            if cap || exiting { keep = true; } else { scene_access::set(scene, id, prop, rest); *changed = true; }
         }
     }
     keep
@@ -703,10 +703,10 @@ impl RuntimeCore {
         if !store.is_animating(id, prop::FRAME) { return false; }
         let Some(c) = child else { return true };
         let scaled_or_turned = (n.static_scale - 1.0).abs() > 1e-5
-            || (n.scale_track() && self.scene.get(id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
+            || (n.scale_track() && self.scene_get_at(k, id, P_SCALE).is_some_and(|s| (s - 1.0).abs() > 1e-5))
             || (crate::runtime::motion::tracks::interaction_scale(&self.scene, n, self.node_target(k)) - 1.0).abs() > 1e-5
             || presented_press_scale_xy(&self.scene, n, self.node_target(k)).is_some()
-            || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene.presented(id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
+            || n.vis.has_affine() || has_presented_3d(&self.scene, n) || self.scene_presented_at(k, id).is_some_and(|p| (p.transform.scale.x - 1.0).abs() > 1e-5 || (p.transform.scale.y - 1.0).abs() > 1e-5 || p.transform.rotate != 0.0);
         if scaled_or_turned { return true; }
         let x_lane = if self.tree.node(c).vis_flags.ride_trailing() { 2 } else { 0 };
         let ride_y = self.scene.ride_vertical(self.tree.node(c).id);

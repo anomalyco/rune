@@ -163,9 +163,7 @@ impl RuntimeCore {
         let Some(st) = self.scroll.scrolls.get(&vp_node.id) else {
             return false;
         };
-        let stuck = self
-            .scene
-            .presented(vp_node.id)
+        let stuck = self.scene_presented_at(viewport, vp_node.id)
             .and_then(|p| self.stuck_offset(viewport, p.rect.edges()[3]));
         let top_hidden = stuck.unwrap_or(st.offset) + f64::from(st.slack.height());
         let bottom_hidden = if stuck.is_some() {
@@ -286,11 +284,9 @@ impl RuntimeCore {
             if !n.hidden()
                 && n.above.is_none()
                 && let Some((edge, inset)) = self.scroll.sticky_x_of(&self.tree, c)
-                && let Some(p) = self.scene.presented(n.id)
+                && let Some(p) = self.scene_presented_at(c, n.id)
             {
-                let own = self
-                    .scene
-                    .get(n.id, prop::OFFSET)
+                let own = self.scene_get_at(c, n.id, prop::OFFSET)
                     .unwrap_or(rune_motion::Vec2::ZERO);
                 let top = p.rect.y - own.y + inh.dy + self.paint.row_dy_at(c);
                 let left = p.rect.x - own.x + inh.dx;

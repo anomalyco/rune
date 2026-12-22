@@ -216,7 +216,7 @@ impl RuntimeCore {
         self.tree.walk_present().chain(self.tree.exiting_slots()).find(|&i| {
             let n = self.tree.node(i);
             n.named(selector)
-                && self.scene.presented(n.id).is_some()
+                && self.scene_presented_at(i, n.id).is_some()
                 && !self.subtree_unmounted(i)
         })
     }
@@ -234,7 +234,7 @@ impl RuntimeCore {
     /// without building the inspection list.
     pub fn presented_focus_key(&self) -> Option<&str> {
         let path = self.kbd.focus.path()?;
-        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene.presented(self.tree.node(i).id).is_some())?;
+        let i = self.tree.find_path(path, |i| !self.subtree_exiting(i) && self.scene_presented_at(i, self.tree.node(i).id).is_some())?;
         let n = self.tree.node(i);
         if let Some(spec) = n.text().filter(|t| !t.cold.links.is_empty()) {
             if let Some(k) = self.edit.link_focus()

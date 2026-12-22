@@ -510,7 +510,7 @@ pub struct FlightDest {
     let mut cur = parent;
     while let Some(pi) = cur {
         let n = tree.node(pi);
-        if let Some(o) = scene.get(n.id, prop::OFFSET) {
+        if let Some(o) = scene_access::get_at(scene, pi, n.id, prop::OFFSET) {
             off[0] += o.x;
             off[1] += o.y;
         }
@@ -602,7 +602,7 @@ impl MotionState {
             (pinh.dx, pinh.dy) = (pinh.dx + fix[0], pinh.dy + fix[1]);
             let straight = anchor_to[1] + (presented_y + pinh.dy - anchor[1]) * scale;
             let dest_top_pt = anchor_to[1] + (target_y + raw_dy - anchor[1]) * scale;
-            let height = scene.presented(node_id).map_or(0.0, |p| p.rect.h * scale);
+            let height = scene_access::presented(scene, node_id).map_or(0.0, |p| p.rect.h * scale);
             let ([dx, dy], spill) = self.launches_mut().rise_offset(
                 scene, node_id, scroll, scale, straight, dest_top_pt, dest_bottom / env_scale - height, live,
             );
@@ -661,7 +661,7 @@ impl MotionState {
             // Soften the launching slot's bottom clip while the rising element still extends past
             // it, tapering to 0 as its bottom clears the slot.
             if clip[3] < crate::render::NO_CLIP[3] - 1.0
-                && let Some(p) = scene.presented(node_id)
+                && let Some(p) = scene_access::presented(scene, node_id)
             {
                 let cur_bot_px = (cur_top_pt + p.rect.h * scale) * env_scale;
                 let below_px = (cur_bot_px - clip[3]).max(0.0);
@@ -677,7 +677,7 @@ impl MotionState {
             return None;
         }
         let held = pcold.held;
-        let travel = scene.get(node_id, prop::TRAVEL).map_or([1.0, 1.0], |v| [v.x, v.y]);
+        let travel = scene_access::get(scene, node_id, prop::TRAVEL).map_or([1.0, 1.0], |v| [v.x, v.y]);
         let k_t = (0.5 * (travel[0] + travel[1])).clamp(0.0, 1.0);
         let scale = 1.0 + (held.0 - 1.0) * k_t;
         let anc_off = ancestor_scene_offset_tree(tree, scene, node_parent);

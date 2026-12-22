@@ -178,7 +178,7 @@ fn host_ranges_skip_exiting_and_match_first_live_duplicate_child() {
     let id3 = rt.core().tree.node(slots[3]).id;
     {
         let core = rt.core_mut();
-        core.scene.remove(id3);
+        core.scene_remove_at(slots[3], id3);
         core.tree.exit_mask.forget();
     }
     let after: Vec<usize> = rt

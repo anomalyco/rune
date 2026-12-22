@@ -11,17 +11,17 @@ const INDEX_MASK: u32 = !REMOVED_TAG;
     if scene.store().is_animating(id, prop::OFFSET)
         && let Some(target) = scene.store().target(id, prop::OFFSET)
     {
-        scene.snap(id, prop::OFFSET, target);
+        scene_access::snap(scene, id, prop::OFFSET, target);
     }
     if scene.store().is_animating(id, prop::SCALE)
         && let Some(target) = scene.store().target(id, prop::SCALE)
     {
-        scene.snap(id, prop::SCALE, target);
+        scene_access::snap(scene, id, prop::SCALE, target);
     }
     if scene.store().is_animating(id, P_SCALE)
         && let Some(target) = scene.store().target(id, P_SCALE)
     {
-        scene.snap(id, P_SCALE, target);
+        scene_access::snap(scene, id, P_SCALE, target);
     }
 }
 
@@ -63,14 +63,14 @@ fn carry_declarative_live(
             || (snap_change && !previous.is_auto_open())
             || (previous.is_auto_open() && !was_anim)
         {
-            scene.snap(old.id, prop, measured);
+            scene_access::snap(scene, old.id, prop, measured);
             bound.mark_seen_current();
             *collapse = Some(false);
         } else {
-            if scene.get(old.id, prop).is_none()
+            if scene_access::get(scene, old.id, prop).is_none()
                 && let Some(cur) = old_local
             {
-                scene.snap(old.id, prop, cur);
+                scene_access::snap(scene, old.id, prop, cur);
             }
             bound.mark_pending_set();
             *collapse = Some(true);
@@ -82,10 +82,10 @@ fn carry_declarative_live(
             bound.seen = None;
         } else {
             let was_anim = scene.store().is_animating(old.id, prop);
-            if (scene.get(old.id, prop).is_none() || (previous.is_auto_open() && !was_anim))
+            if (scene_access::get(scene, old.id, prop).is_none() || (previous.is_auto_open() && !was_anim))
                 && let Some(cur) = old_local
             {
-                scene.snap(old.id, prop, cur);
+                scene_access::snap(scene, old.id, prop, cur);
             }
             if changed {
                 bound.mark_pending_set();
@@ -104,10 +104,10 @@ fn carry_declarative_live(
         } else if new_bits == prev_bits {
             bound.mark_seen_current();
         } else {
-            if scene.get(old.id, prop).is_none()
+            if scene_access::get(scene, old.id, prop).is_none()
                 && let Some(cur) = old_local
             {
-                scene.snap(old.id, prop, cur);
+                scene_access::snap(scene, old.id, prop, cur);
             }
             bound.mark_pending_set();
         }
@@ -283,13 +283,13 @@ fn clear_node_seen(n: &mut Node) {
         for previous in &old_rare.live {
             if !new_n.live.iter().any(|b| b.property == previous.property) {
                 match previous.property {
-                    crate::live::Property::Offset => scene.snap(old.id, prop::OFFSET, rune_motion::Vec2::new(new_n.vis.offset[0], new_n.vis.offset[1])),
-                    crate::live::Property::Scale => scene.snap(old.id, prop::SCALE, 1.0),
-                    crate::live::Property::Opacity => scene.snap(old.id, prop::OPACITY, new_n.vis.opacity),
-                    crate::live::Property::Rotation => scene.snap(old.id, prop::ROTATION, new_n.vis.rotate),
-                    crate::live::Property::RotateY => scene.snap(old.id, P_ROTATE_Y, new_n.vis.rotate_y),
-                    crate::live::Property::RotateX => scene.snap(old.id, P_ROTATE_X, new_n.vis.rotate_x),
-                    crate::live::Property::Blur => scene.snap(old.id, prop::BLUR, new_n.vis.blur),
+                    crate::live::Property::Offset => scene_access::snap(scene, old.id, prop::OFFSET, rune_motion::Vec2::new(new_n.vis.offset[0], new_n.vis.offset[1])),
+                    crate::live::Property::Scale => scene_access::snap(scene, old.id, prop::SCALE, 1.0),
+                    crate::live::Property::Opacity => scene_access::snap(scene, old.id, prop::OPACITY, new_n.vis.opacity),
+                    crate::live::Property::Rotation => scene_access::snap(scene, old.id, prop::ROTATION, new_n.vis.rotate),
+                    crate::live::Property::RotateY => scene_access::snap(scene, old.id, P_ROTATE_Y, new_n.vis.rotate_y),
+                    crate::live::Property::RotateX => scene_access::snap(scene, old.id, P_ROTATE_X, new_n.vis.rotate_x),
+                    crate::live::Property::Blur => scene_access::snap(scene, old.id, prop::BLUR, new_n.vis.blur),
                     crate::live::Property::Trim => { scene.store_mut().remove(old.id, P_TRIM); }
                     crate::live::Property::MotionBlur => { scene.store_mut().remove(old.id, P_MOTION_BLUR); }
                     crate::live::Property::MotionBlurAffine => { scene.store_mut().remove(old.id, P_MOTION_BLUR_AFFINE); }

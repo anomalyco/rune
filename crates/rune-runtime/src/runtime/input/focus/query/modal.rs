@@ -717,7 +717,7 @@ impl RuntimeCore {
         let is_exiting = |i: usize| self.subtree_exiting(i);
         let is_unmounted = |i: usize| self.subtree_unmounted(i);
         let is_self_exiting = |i: usize| self.is_exiting(self.tree.node(i).id);
-        let is_self_unmounted = |i: usize| !self.scene.contains(self.tree.node(i).id);
+        let is_self_unmounted = |i: usize| !self.scene_contains_at(i, self.tree.node(i).id);
         let built = if let Some(indices) = fresh_indices {
             ModalScope::build_indexed(
                 &self.tree,

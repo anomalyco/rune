@@ -73,7 +73,7 @@ impl RuntimeCore {
         cur.next();
         while let Some(j) = cur.next() {
             let n = self.tree.node(j);
-            if (v_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene.contains(n.id) {
+            if (v_present && self.tree.is_exiting(j)) || self.is_exiting(n.id) || !self.scene_contains_at(j, n.id) {
                 cur.skip_subtree(j);
                 continue;
             }
@@ -99,7 +99,7 @@ impl RuntimeCore {
         cross_state: Option<(f64, f64)>,
     ) -> Option<SnapHit> {
         let j = self.tree.slot_of_id(node_id)?;
-        if j == v || self.is_exiting(node_id) || !self.scene.contains(node_id) { return None; }
+        if j == v || self.is_exiting(node_id) || !self.scene_contains_at(j, node_id) { return None; }
         let mut cur = self.tree.parent_of(j);
         loop {
             let p = cur?;

@@ -204,7 +204,7 @@ use input::pointer::CLICK_SLOP;
 pub use motion::motion_elements::MotionElement;
 #[cfg(any(test, feature = "test-helpers"))]
 use motion::live_check;
-use motion::{content_slide, flights, growth_runs, timer_wake, tracks};
+use motion::{content_slide, flights, growth_runs, scene_access, timer_wake, tracks};
 use motion::props::*;
 use motion::reveal_phase::{Arrival, RevealChain, RevealEffect, RevealEvent, RevealPhase};
 use motion::tracks::{SCROLL_DECAY, any_virtual_extent_correction, mark_ancestors, scrolled_delta_f64, virtual_layout_origin_between_in, virtual_omitted_under_in};

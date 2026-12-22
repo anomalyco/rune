@@ -616,7 +616,7 @@ impl RuntimeCore {
         }
         if let Some(&last) = rows.last() {
             let Self { tree, scene, scroll, .. } = self;
-            if !scene.contains(tree.node(last).id)
+            if !scene_access::contains_at(scene, last, tree.node(last).id)
                 && let Some(s) = std::iter::successors(tree.parent_of(c), |&p| tree.parent_of(p))
                     .find(|&p| { let pn = tree.node(p); pn.scroll.is_some() && pn.scroll_axes.y() })
             {

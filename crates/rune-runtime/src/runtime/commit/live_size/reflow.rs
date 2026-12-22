@@ -468,8 +468,8 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
         let Some(idx) = tree.slot_of_id(r.id) else { continue };
         if !tree.is_present(idx)
             || tree.node(idx).id != r.id
-            || !scene.contains(r.id)
-            || (exiting_any && matches!(scene.phase(r.id), Some(PresencePhase::Exiting { .. })))
+            || !scene_access::contains_at(scene, idx, r.id)
+            || (exiting_any && matches!(scene_access::phase_at(scene, idx, r.id), Some(PresencePhase::Exiting { .. })))
             || taffy.mounted_node_index(r.id.0) != Some(idx)
         {
             continue;
@@ -613,7 +613,7 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
         return LayoutAnim::INSTANT;
     }
     if n.above.is_some() && !scene.store().is_animating(n.id, prop::FRAME) {
-        let was = scene.store().target(n.id, prop::FRAME).or_else(|| scene.get(n.id, prop::FRAME));
+        let was = scene.store().target(n.id, prop::FRAME).or_else(|| scene_access::get_at(scene, i, n.id, prop::FRAME));
         if was.is_some_and(|r| r.w == scene_rect.w && r.h == scene_rect.h) {
             return LayoutAnim::INSTANT;
         }
@@ -676,7 +676,7 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
     id: NodeId,
 ) {
     let Some(start) = tree.slot_of_id(id) else { return };
-    if !tree.is_present(start) || tree.node(start).id != id || !scene.contains(id) {
+    if !tree.is_present(start) || tree.node(start).id != id || !scene_access::contains_at(scene, start, id) {
         return;
     }
     let land = |scene: &mut Scene, idx: usize| {
@@ -692,7 +692,7 @@ fn subtree_has_escaping_fixed(taffy: &LayoutEngine, tree: &types::TreeState, cur
         {
             r.y = v.scene_y(r.y);
         }
-        scene.land_frame(n.id, r);
+        scene_access::land_frame(scene, n.id, r);
     };
     land(scene, start);
     let root_slot = tree.root_slot();

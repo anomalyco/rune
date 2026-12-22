@@ -462,7 +462,7 @@ fn any_landing_hold_changing_cold(
     hold_landing.iter().any(|&i| {
         let n = tree.node(i);
         !n.has_live_rect()
-            && scene.get(n.id, prop::FRAME).is_some_and(|drawn| {
+            && scene_access::get_at(scene, i, n.id, prop::FRAME).is_some_and(|drawn| {
                 let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
                 (was.w - geom.w(n)).abs().partial_cmp(&0.5) != Some(Ordering::Less)
             })

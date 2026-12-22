@@ -305,16 +305,14 @@ impl RuntimeCore {
         let hov_v = if !focus_flat
             && (n.vis.tracks_hover_paint() || store.is_animating(node_id, P_HOVER_C))
         {
-            self.scene
-                .get(node_id, P_HOVER)
+            self.scene_get_at(i, node_id, P_HOVER)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0)
         } else {
             0.0
         };
         let prs_v = if n.vis.tracks_press() || store.is_animating(node_id, P_PRESS_C) {
-            self.scene
-                .get(node_id, P_PRESS)
+            self.scene_get_at(i, node_id, P_PRESS)
                 .unwrap_or(0.0)
                 .clamp(0.0, 1.0)
         } else {

@@ -213,8 +213,8 @@ impl RuntimeCore {
                 break;
             }
             let hk = pn.vis.cold.get().map_or(1.0, |vc| {
-                let h = if vc.hover_scale.is_some() { self.scene.get(pn.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
-                let g = if vc.group_scale.is_some() { self.scene.get(pn.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
+                let h = if vc.hover_scale.is_some() { self.scene_get_at(p, pn.id, P_HOVER_SCALE).unwrap_or(1.0) } else { 1.0 };
+                let g = if vc.group_scale.is_some() { self.scene_get_at(p, pn.id, P_GROUP_SCALE).unwrap_or(1.0) } else { 1.0 };
                 h * g
             });
             if hk > 1e-5 && (hk - 1.0).abs() > 1e-5 {
@@ -267,8 +267,8 @@ impl RuntimeCore {
                 .parent()
                 .and_then(|p| self.paint.inh_scratch.get(p))
                 .map_or(1.0, |ph| self.paint.inh_mod_of(ph).scale);
-            let dx = self.scene.get(n.id, P_PRESS_OX).unwrap_or(0.0) * parent_scale;
-            let dy = self.scene.get(n.id, P_PRESS_OY).unwrap_or(0.0) * parent_scale;
+            let dx = self.scene_get_at(i, n.id, P_PRESS_OX).unwrap_or(0.0) * parent_scale;
+            let dy = self.scene_get_at(i, n.id, P_PRESS_OY).unwrap_or(0.0) * parent_scale;
             if dx != 0.0 || dy != 0.0 {
                 rect = [rect[0] - dx, rect[1] - dy, rect[2] - dx, rect[3] - dy];
             }

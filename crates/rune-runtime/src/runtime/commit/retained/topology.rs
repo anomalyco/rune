@@ -185,7 +185,7 @@ impl RuntimeCore {
             .apply_scratch
             .entering_ids
             .iter()
-            .all(|&id| self.scene.phase(id) == Some(PresencePhase::Present) || in_body(id))
+            .all(|&id| self.scene_phase(id) == Some(PresencePhase::Present) || in_body(id))
         {
             return false;
         }

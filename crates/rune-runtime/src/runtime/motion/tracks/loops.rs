@@ -18,13 +18,13 @@ fn set_sequence_prop<T: rune_motion::Animatable + PartialEq>(
 ) {
     let due = if playing {
         (!scene.store().is_animating(id, p))
-            .then(|| scene.get(id, p))
+            .then(|| scene_access::get(scene, id, p))
             .flatten()
     } else {
         scene.store().target(id, p)
     };
     if due != Some(value) {
-        scene.set(id, p, value);
+        scene_access::set(scene, id, p, value);
     }
 }
 
@@ -320,8 +320,8 @@ impl MotionState {
             if let Some([x, y]) = track.offset(now, reduced_motion) {
                 let x = if x != 0.0 && n.flow() == crate::el::Flow::Rtl && n.vis.mirror_rtl { -x } else { x };
                 let (nw, nh) = geom.size(n); let offset = rune_motion::Vec2::new(x * nw, y * nh);
-                if scene.get(*id, prop::OFFSET) != Some(offset) {
-                    scene.set(*id, prop::OFFSET, offset);
+                if scene_access::get(scene, *id, prop::OFFSET) != Some(offset) {
+                    scene_access::set(scene, *id, prop::OFFSET, offset);
                 }
             } else if let Some(([x, y], turn)) = track.motion(now, reduced_motion) {
                 let playing = track.active(now);
@@ -355,9 +355,9 @@ impl RuntimeCore {
         instant: bool,
     ) {
         if instant {
-            self.scene.set(id, p, val);
+            self.scene_set(id, p, val);
         } else {
-            self.scene.animate(id, p, val, s);
+            self.scene_animate(id, p, val, s);
         }
     }
 
@@ -414,7 +414,7 @@ impl RuntimeCore {
 #[inline]
 #[doc(hidden)] pub fn scene_color(scene: &Scene, id: NodeId, prop: Prop<Color>, rest: Color) -> Color {
     if scene.store().is_animating(id, prop) {
-        scene.get(id, prop).unwrap_or(rest)
+        scene_access::get(scene, id, prop).unwrap_or(rest)
     } else {
         rest
     }
@@ -449,7 +449,7 @@ fn shadow_loop_pose_in(
             if scene.store().active_len() > 0
                 && scene.store().is_animating(id, prop) =>
         {
-            match scene.get(id, prop) {
+            match scene_access::get(scene, id, prop) {
                 Some(g) => crate::el::Shadow {
                     x: g.x,
                     y: g.y,

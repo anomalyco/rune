@@ -35,7 +35,7 @@ impl RuntimeCore {
 
         for i in self.tree.walk_present().chain(self.tree.exiting_slots()) {
             let n = self.tree.node(i);
-            let Some(p) = self.scene.presented(n.id) else {
+            let Some(p) = self.scene_presented_at(i, n.id) else {
                 continue;
             };
             let flight = self
@@ -141,7 +141,7 @@ impl RuntimeCore {
                     break;
                 };
                 let anc = self.tree.node(pi);
-                if parent_id.is_none() && self.scene.presented(anc.id).is_some() {
+                if parent_id.is_none() && self.scene_presented_at(pi, anc.id).is_some() {
                     parent_id = Some(anc.id.0);
                 }
                 disabled |= anc.a11y.disabled || anc.focus.disabled;

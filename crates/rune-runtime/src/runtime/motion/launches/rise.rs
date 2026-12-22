@@ -206,10 +206,10 @@ impl Launches {
             let prior = self.flight(l.rise.as_ref()?.preceding?)?;
             if prior.source != l.source { return None; }
             let y = prior.rise.as_ref()?.last?.y;
-            Some(y + (scene.presented(prior.id)?.rect.h + 2.0) * scale)
+            Some(y + (scene_access::presented(scene, prior.id)?.rect.h + 2.0) * scale)
         });
         let Some(rise) = self.flight_mut(id).and_then(|l| l.rise.as_mut()) else { return ([0.0; 2], None) };
-        let u = scene.get(id, prop::TRAVEL).map_or(1.0, |v| v.x).clamp(0.0, 1.0);
+        let u = scene_access::get(scene, id, prop::TRAVEL).map_or(1.0, |v| v.x).clamp(0.0, 1.0);
         // On the first paint the viewport knows its new range. Estimate when
         // the destination will pass the lift height: the return loses its
         // remaining distance about twice as fast as the flight. Solve
@@ -232,7 +232,7 @@ impl Launches {
         // On a delayed crossing the horizontal leg can be stationary for
         // several frames. Bend the unrounded path and snap only the result;
         // otherwise two grid roundings can move the launch a step backwards.
-        if rise.delay > 1.0 && let (Some(exact), Some(p)) = (scene.exact_rect(id), scene.presented(id)) {
+        if rise.delay > 1.0 && let (Some(exact), Some(p)) = (scene_access::exact_rect(scene, id), scene_access::presented(scene, id)) {
             sample.offset[0] += exact.x - p.rect.x;
         }
         (sample.offset, Some(sample.spill))

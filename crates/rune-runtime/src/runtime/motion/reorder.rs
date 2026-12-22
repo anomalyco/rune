@@ -155,21 +155,19 @@ impl RuntimeCore {
         to: rune_motion::Vec2,
         anim: Anim,
     ) {
-        let now = self
-            .scene
-            .get(id, prop::OFFSET)
+        let now = self.scene_get(id, prop::OFFSET)
             .unwrap_or(rune_motion::Vec2::ZERO);
         let speed = self
             .scene
             .store()
             .velocity(id, prop::OFFSET)
             .filter(|v| *v != rune_motion::Vec2::ZERO);
-        self.scene.set(
+        self.scene_set(
             id,
             prop::OFFSET,
             rune_motion::Vec2::new(now.x, now.y + jump),
         );
-        self.scene.animate(id, prop::OFFSET, to, anim);
+        self.scene_animate(id, prop::OFFSET, to, anim);
         if let Some(v) = speed {
             self.scene
                 .store_mut()

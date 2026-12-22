@@ -42,7 +42,7 @@ fn viewport_scroll_pos(
 ) -> crate::ScrollPos {
     let (vw, vh) = geom.size(n); let viewport = [vw, vh];
     // The presented rect is snapped to the pixel grid; only a spring moves it further.
-    let drawn = scene.presented(n.id).map_or(viewport, |p| {
+    let drawn = scene_access::presented(scene, n.id).map_or(viewport, |p| {
         let near = |drawn: f32, target: f32| {
             if (drawn - target).abs() > 0.05 {
                 drawn

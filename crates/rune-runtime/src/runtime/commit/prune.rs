@@ -449,7 +449,7 @@ impl RuntimeCore {
         if !self.scroll.scrolls.is_empty() {
             let Self { scroll, scene, tree, .. } = self;
             scroll.scrolls.retain(|id, _| {
-                scene.contains(*id)
+                scene_access::contains(scene, *id)
                     && tree.node_index.get(id).and_then(|i| tree.get_node(i)).is_some_and(|n| n.scroll.is_some())
             });
             let scrolls = &scroll.scrolls;
@@ -556,14 +556,14 @@ impl RuntimeCore {
         let mut dead_slots = apply_scratch::take_cleared(&mut self.commit.apply_scratch.prune_dead);
         let mut pruned_text_layout = false;
         if prefix_present {
-            debug_assert!(self.tree.iter_present_nodes().all(|n| self.scene.contains(n.id)));
+            debug_assert!(self.tree.iter_present_nodes().all(|n| self.scene_contains(n.id)));
             let exiting_len = self.tree.exiting_slots_slice().len();
             let mut write = 0usize;
             types::NodePath::without_retired_tracking(|| {
                 for read in 0..exiting_len {
                     let slot = self.tree.exiting_slots_slice()[read];
                     let id = self.tree.node(slot).id;
-                    if self.scene.contains(id) {
+                    if self.scene_contains_at(slot, id) {
                         self.tree.exiting_slots_mut()[write] = slot;
                         write += 1;
                     } else {
@@ -593,7 +593,7 @@ impl RuntimeCore {
                 if has_cut {
                     let limit = tree.live_len();
                     for (i, n) in tree.iter_slot_nodes() {
-                        if scene.contains(n.id) {
+                        if scene_access::contains_at(scene, i, n.id) {
                             continue;
                         }
                         let (mut cur, mut steps) = (Some(i), 0usize);
@@ -616,7 +616,7 @@ impl RuntimeCore {
                 }
             }
             for (s, n) in self.tree.iter_slot_nodes() {
-                if !self.scene.contains(n.id) {
+                if !self.scene_contains_at(s, n.id) {
                     dead_slots.push(s);
                 }
             }

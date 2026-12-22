@@ -46,7 +46,7 @@ impl types::TreeState {
         let row = self.children(stack)
             .filter(|&c| self.is_present(c))
             .map(|c| self.node(c))
-            .find(|n| n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene.contains(n.id))?;
+            .find(|n| n.key.as_deref() == Some(row) && !n.virtual_mount() && !scene_access::contains(scene, n.id))?;
         let ancestors = |k| std::iter::successors(Some(k), |&j: &usize| self.parent_of(j));
         let mut chain: HashSet<usize> = ancestors(viewport).collect();
         chain.extend(ancestors(r));
@@ -55,7 +55,7 @@ impl types::TreeState {
                 || (n.parent() == panel.parent() && old_slot(n.id).is_some_and(|oi| old_geom.target_old(old, oi) == geom.target_tree(self, k))))
             .filter_map(|(k, n)| {
                 if n.has_live_rect() { return None; }
-                let was = scene.get(n.id, prop::FRAME)?;
+                let was = scene_access::get_at(scene, k, n.id, prop::FRAME)?;
                 let nl = geom.local_tree(self, k);
                 let (dy, dh) = (was.y - nl.y, was.h - nl.h);
                 (dy != 0.0 || dh != 0.0).then_some((n.id, nl, dy, dh))
@@ -107,7 +107,7 @@ impl Handoff {
             // A later measurement (e.g. typing or a resize) owns its new geometry.
             let nl = geom.local_with_parent(n, n.parent().and_then(|p| tree.get_node(p)));
             if nl.y != target.y || nl.h != target.h { continue; }
-            scene.set(id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..nl });
+            scene_access::set(scene, id, prop::FRAME, rune_motion::Rect { y: target.y + dy * left, h: target.h + dh * left, ..nl });
         }
         if left == 0.0 { *self = Self::Idle; }
         true

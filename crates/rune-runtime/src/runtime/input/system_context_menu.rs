@@ -98,9 +98,7 @@ impl RuntimeCore {
             } else {
                 drawn_scale
             };
-            let radii = self
-                .scene
-                .presented(n.id)
+            let radii = self.scene_presented_at(index, n.id)
                 .map_or_else(|| n.vis.radii(), |p| p.radius.0);
             let max_r = radii.into_iter().fold(0.0f32, f32::max);
             let corner_radius = if max_r.is_finite() && max_r > 0.0 && scale.is_finite() && scale > 0.0 {

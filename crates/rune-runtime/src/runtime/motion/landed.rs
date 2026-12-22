@@ -134,7 +134,7 @@ impl RuntimeCore {
     /// Records `POSITION` and/or `SIZE` when `apply` lands a present node's frame at once
     /// because of `El::instant_changes` or being out of sight.
     #[doc(hidden)] pub fn note_landed_frame(&mut self, id: NodeId, scene_rect: MRect, frame_anim: LayoutAnim) {
-        let Some(prev) = self.scene.get(id, prop::FRAME) else { return };
+        let Some(prev) = self.scene_get(id, prop::FRAME) else { return };
         let mut bits = 0u32;
         if (frame_anim.x == Anim::INSTANT && (prev.x - scene_rect.x).abs() > 1e-4)
             || (frame_anim.y == Anim::INSTANT && (prev.y - scene_rect.y).abs() > 1e-4)
@@ -162,7 +162,7 @@ impl RuntimeCore {
         let mut bits = 0u32;
         let radius_cut = (node.instant_changes() && !riding && !joins) || out_of_sight;
         if radius_cut
-            && self.scene.get(id, prop::RADIUS).is_some_and(|prev| {
+            && self.scene_get(id, prop::RADIUS).is_some_and(|prev| {
                 prev.0.iter().zip(node.vis.radii()).any(|(a, b)| (a - b).abs() > 1e-4)
             })
         {
@@ -171,7 +171,7 @@ impl RuntimeCore {
         let opacity_cut = ((node.instant_changes() && !riding) || out_of_sight)
             && !node.live.iter().any(|b| b.property == crate::live::Property::Opacity);
         if opacity_cut
-            && self.scene.get(id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
+            && self.scene_get(id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
         {
             bits |= Intent::OPACITY;
         }
@@ -195,30 +195,30 @@ impl RuntimeCore {
         {
             let lift = sequence_rest.map_or([0.0; 2], |(t, _)| t);
             let to = [node.vis.offset[0] + lift[0], node.vis.offset[1] + lift[1]];
-            let prev = self.scene.get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+            let prev = self.scene_get(id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
             if (prev.x - to[0]).abs() > 1e-4 || (prev.y - to[1]).abs() > 1e-4 {
                 bits |= Intent::POSITION;
             }
         }
-        let prev_scale = self.scene.get(id, P_SCALE).unwrap_or(1.0);
+        let prev_scale = self.scene_get(id, P_SCALE).unwrap_or(1.0);
         if (prev_scale - node.static_scale).abs() > 1e-4 {
             bits |= Intent::POSITION | Intent::SIZE;
         }
         if !sequence_playing && !node.live.iter().any(|b| b.property == crate::live::Property::Rotation) {
             let turn = node.vis.rotate + sequence_rest.map_or(0.0, |(_, r)| r);
-            let prev_rot = self.scene.get(id, prop::ROTATION).unwrap_or(0.0);
+            let prev_rot = self.scene_get(id, prop::ROTATION).unwrap_or(0.0);
             if (prev_rot - turn).abs() > 1e-4 {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
         }
         if !node.live.iter().any(|b| b.property == crate::live::Property::RotateY) {
-            let prev_ry = self.scene.get(id, P_ROTATE_Y).unwrap_or(0.0);
+            let prev_ry = self.scene_get(id, P_ROTATE_Y).unwrap_or(0.0);
             if (prev_ry - node.vis.rotate_y).abs() > 1e-4 {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
         }
         if !node.live.iter().any(|b| b.property == crate::live::Property::RotateX) {
-            let prev_rx = self.scene.get(id, P_ROTATE_X).unwrap_or(0.0);
+            let prev_rx = self.scene_get(id, P_ROTATE_X).unwrap_or(0.0);
             if (prev_rx - node.vis.rotate_x).abs() > 1e-4 {
                 bits |= Intent::POSITION | Intent::SIZE;
             }
@@ -233,7 +233,7 @@ impl RuntimeCore {
         }
         let len = old.len();
         for (i, n) in old.iter().enumerate() {
-            if self.scene.contains(n.id) {
+            if self.scene_contains(n.id) {
                 continue;
             }
             let mut cur = Some(i);
@@ -270,7 +270,7 @@ impl RuntimeCore {
             if has_declared {
                 bits |= declared_cuts(n.vis.motion_intent);
             }
-            let entering = has_landed && matches!(self.scene.phase(n.id), Some(PresencePhase::Entering));
+            let entering = has_landed && matches!(self.scene_phase_at(i, n.id), Some(PresencePhase::Entering));
             let mut p = n.parent();
             let mut steps = 0usize;
             while let Some(pi) = p {
