@@ -472,7 +472,7 @@ impl RuntimeCore {
                             nested_deficits.remove(id);
                         }
                         Stack::fold_retired_pinned_after(pinned_after, pinned_lead, *id, last_kept);
-                        if matches!(scene_access::phase(&self.scene, *id), Some(PresencePhase::Exiting { .. }))
+                        if scene_access::is_exiting_phase(&self.scene, *id)
                             && !shut_exits.contains(id)
                         {
                             shut_exits.push(*id);
@@ -536,8 +536,8 @@ impl RuntimeCore {
             if stack.handoff.place(
                 &mut self.motion.grows,
                 &mut self.scene,
-                &self.tree,
-                self.tree.geom(&self.commit.layout),
+                &mut self.tree,
+                &self.commit.layout,
                 &mut self.scroll.scrolls,
             ) {
                 placed = true;

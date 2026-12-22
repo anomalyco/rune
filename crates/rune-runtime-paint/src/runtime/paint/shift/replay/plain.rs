@@ -663,7 +663,7 @@ pub(super) fn rebase_plain_subtree(
                 plan,
                 s,
                 pow2,
-                (scene, tree.node(idx), geom.h(tree.node(idx)), rh),
+                (crate::runtime::motion::scene_access::SceneReadCtx::from_geom(tree, geom, scene), tree.node(idx), geom.h(tree.node(idx)), rh),
             )
         };
 

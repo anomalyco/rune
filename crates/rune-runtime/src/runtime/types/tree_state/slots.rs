@@ -88,6 +88,7 @@ pub struct SavedTreeStorage {
     live_count: usize,
     present_count: usize,
     parked_count: usize,
+    implicit_static_count: usize,
 }
 
 #[derive(Clone)]
@@ -355,6 +356,107 @@ impl TreeState {
     #[doc(hidden)]
     pub fn parked_count(&self) -> usize {
         self.parked_count
+    }
+
+    /// Count of live present nodes currently represented in the implicit-static tier.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn implicit_static_count(&self) -> usize {
+        self.implicit_static_count
+    }
+
+    /// True when `slot` is live, present (non-exiting), and carries `NodeFlags::IMPLICIT_STATIC`.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_implicit_static(&self, slot: NodeSlot) -> bool {
+        self.implicit_static_count != 0
+            && self.is_present(slot)
+            && self.slots[slot].flags.has(super::NodeFlags::IMPLICIT_STATIC)
+    }
+
+    /// Sets or clears `NodeFlags::IMPLICIT_STATIC` on a live present slot, updating
+    /// `implicit_static_count` in lockstep. No-op when already in the requested state.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn set_implicit_static(&mut self, slot: NodeSlot, on: bool) {
+        debug_assert!(self.is_present(slot), "set_implicit_static on non-present slot {slot}");
+        let had = self.slots[slot].flags.has(super::NodeFlags::IMPLICIT_STATIC);
+        if had == on {
+            return;
+        }
+        self.slots[slot].flags.set(super::NodeFlags::IMPLICIT_STATIC, on);
+        if on {
+            self.implicit_static_count += 1;
+        } else {
+            debug_assert!(self.implicit_static_count > 0);
+            self.implicit_static_count -= 1;
+        }
+    }
+
+    /// Records that newly mounted implicit-static `slot` has not yet been presented at
+    /// `scene_present_gen`. When `all_implicit_new` is `true`, marks all implicit-static nodes
+    /// unpresented in `O(1)` with `0 B` heap allocation.
+    #[inline]
+    #[doc(hidden)]
+    pub fn mark_implicit_unpresented(
+        &mut self,
+        slot: NodeSlot,
+        scene_present_gen: u64,
+        all_implicit_new: bool,
+    ) {
+        if self.implicit_unpresented_gen != scene_present_gen {
+            self.implicit_unpresented_gen = scene_present_gen;
+            self.implicit_all_unpresented = all_implicit_new;
+            self.implicit_unpresented_slots.clear();
+            if self.implicit_unpresented_slots.capacity() > 256 {
+                self.implicit_unpresented_slots = Vec::new();
+            }
+        } else if all_implicit_new {
+            self.implicit_all_unpresented = true;
+            self.implicit_unpresented_slots.clear();
+        }
+        if !self.implicit_all_unpresented {
+            self.implicit_unpresented_slots.push(slot as u32);
+        }
+    }
+
+    /// True when implicit-static `slot` was inserted since the last `Scene::present` / `frame`.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn is_implicit_unpresented(&self, slot: NodeSlot, scene_present_gen: u64) -> bool {
+        if self.implicit_unpresented_gen != scene_present_gen {
+            return false;
+        }
+        self.implicit_all_unpresented || self.is_implicit_unpresented_cold(slot as u32)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn is_implicit_unpresented_cold(&self, slot: u32) -> bool {
+        self.implicit_unpresented_slots.contains(&slot)
+    }
+
+    /// Removes `slot` from the sparse unpresented list if present (for example when `slot` is
+    /// materialized into `Scene` before the next `present`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn clear_implicit_unpresented(&mut self, slot: NodeSlot) {
+        if !self.implicit_unpresented_slots.is_empty() {
+            let s = slot as u32;
+            if let Some(pos) = self.implicit_unpresented_slots.iter().position(|&x| x == s) {
+                self.implicit_unpresented_slots.swap_remove(pos);
+            }
+        }
+    }
+
+    /// True when at least one implicit-static node is awaiting `Scene::present` at
+    /// `scene_present_gen`.
+    #[inline(always)]
+    #[doc(hidden)]
+    pub fn has_implicit_unpresented(&self, scene_present_gen: u64) -> bool {
+        self.implicit_static_count != 0
+            && self.implicit_unpresented_gen == scene_present_gen
+            && (self.implicit_all_unpresented || !self.implicit_unpresented_slots.is_empty())
     }
 
     /// Borrows the parked [`Node`] payload at `slot` (reading `parked_exiting_backup` when the
@@ -830,6 +932,7 @@ impl TreeState {
             self.present_count,
             self.live_count,
         );
+        undo.saved_implicit_static_count = self.implicit_static_count;
     }
 
     /// Borrows a pre-commit [`OldTreeView`] over `self` and a populated `scratch` / `undo`.
@@ -912,6 +1015,7 @@ impl TreeState {
             live_count: std::mem::replace(&mut self.live_count, n),
             present_count: std::mem::replace(&mut self.present_count, n),
             parked_count: std::mem::replace(&mut self.parked_count, 0),
+            implicit_static_count: std::mem::replace(&mut self.implicit_static_count, 0),
         };
         let mut saved = saved;
         std::mem::swap(&mut self.slots, &mut saved.slots);
@@ -938,6 +1042,7 @@ impl TreeState {
         self.live_count = saved.live_count;
         self.present_count = saved.present_count;
         self.parked_count = saved.parked_count;
+        self.implicit_static_count = saved.implicit_static_count;
     }
 
     /// Consumes a freshly flattened dense `TreeState` (no dead holes) and returns its backing `Vec`.
@@ -983,6 +1088,8 @@ impl TreeState {
         self.exiting_slots.retain(|&s| s < len && alive_get(&self.alive, s));
         self.live_count = self.alive.iter().map(|w| w.count_ones() as usize).sum();
         self.present_count = self.live_count.saturating_sub(self.exiting_slots.len());
+        self.implicit_static_count = self.iter_present_nodes().filter(|n| n.flags.has(super::NodeFlags::IMPLICIT_STATIC)).count();
+        self.implicit_unpresented_slots.retain(|&s| (s as usize) < len && alive_get(&self.alive, s as usize));
         if self.root_slot.is_some_and(|r| r >= len || !alive_get(&self.alive, r)) {
             self.root_slot = self.iter_present_slot_nodes().next().map(|(s, _)| s);
         }
@@ -1013,6 +1120,10 @@ impl TreeState {
         self.live_count = 0;
         self.present_count = 0;
         self.parked_count = 0;
+        self.implicit_static_count = 0;
+        self.implicit_unpresented_gen = u64::MAX;
+        self.implicit_all_unpresented = false;
+        self.implicit_unpresented_slots.clear();
         self.topo_needs_rebuild = true;
         self.nodes_replaced();
     }
@@ -1090,6 +1201,9 @@ impl TreeState {
             self.exiting_slots.push(slot);
         } else {
             self.present_count += 1;
+            if self.slots[slot].flags.has(super::NodeFlags::IMPLICIT_STATIC) {
+                self.implicit_static_count += 1;
+            }
             if is_root && self.root_slot.is_none() {
                 self.root_slot = Some(slot);
             }
@@ -1132,6 +1246,10 @@ impl TreeState {
         }
         self.slots[slot].geom_flags.set(NodeGeomFlags::EXITING, exiting);
         if exiting {
+            if self.slots[slot].flags.has(super::NodeFlags::IMPLICIT_STATIC) {
+                self.slots[slot].flags.set(super::NodeFlags::IMPLICIT_STATIC, false);
+                self.implicit_static_count -= 1;
+            }
             self.present_count -= 1;
             self.exiting_slots.push(slot);
             if self.root_slot == Some(slot) {

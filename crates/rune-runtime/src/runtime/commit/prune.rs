@@ -439,17 +439,18 @@ impl RuntimeCore {
         };
         self.paint.prune_caches(
             self.tree.has_cache,
+            &self.tree,
             &self.scene,
             &mut self.text.atlas.resident_caches,
         );
-        self.paint.prune_static_scales(&self.scene);
+        self.paint.prune_static_scales(&self.tree, &self.scene);
         let tracing = self.tracing();
         self.motion
             .prune_detached(&self.scene, &self.tree.node_index, REVEALS_KEPT, tracing);
         if !self.scroll.scrolls.is_empty() {
             let Self { scroll, scene, tree, .. } = self;
             scroll.scrolls.retain(|id, _| {
-                scene_access::contains(scene, *id)
+                scene_access::contains(tree, scene, *id)
                     && tree.node_index.get(id).and_then(|i| tree.get_node(i)).is_some_and(|n| n.scroll.is_some())
             });
             let scrolls = &scroll.scrolls;
@@ -593,7 +594,7 @@ impl RuntimeCore {
                 if has_cut {
                     let limit = tree.live_len();
                     for (i, n) in tree.iter_slot_nodes() {
-                        if scene_access::contains_at(scene, i, n.id) {
+                        if scene_access::contains_at(tree, scene, i, n.id) {
                             continue;
                         }
                         let (mut cur, mut steps) = (Some(i), 0usize);

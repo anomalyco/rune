@@ -53,7 +53,8 @@ impl NodeFlags {
 
     #[doc(hidden)] pub const IN_FLOW: u32 = 1 << 25;
     #[doc(hidden)] pub const COLLAPSING: u32 = 1 << 26;
-    // Bit 27 unused.
+    /// Plain static `Mount::Initial` node represented implicitly without a `Scene` slot (`EG2-PR10b-2`).
+    #[doc(hidden)] pub const IMPLICIT_STATIC: u32 = 1 << 27;
     /// Flattened by the last commit rather than reused from a memo/virtual-list cache.
     #[doc(hidden)] pub const REBUILT: u32 = 1 << 28;
     /// Subset of `REBUILT` whose paint epoch changed after `preserve_unchanged_epochs`.
@@ -64,7 +65,7 @@ impl NodeFlags {
     #[doc(hidden)] pub const IN_SECURE: u32 = 1 << 31;
 
     const COMMIT_MARKS: u32 = Self::REBUILT | Self::REPAINTED;
-    #[doc(hidden)] pub const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT;
+    #[doc(hidden)] pub const EPOCH_IGNORE: u32 = Self::COMMIT_MARKS | Self::VIRTUAL_MOUNT | Self::IMPLICIT_STATIC;
 
     #[inline(always)]
     #[doc(hidden)] pub const fn has(self, bit: u32) -> bool {

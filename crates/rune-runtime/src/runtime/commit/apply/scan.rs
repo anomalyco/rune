@@ -456,13 +456,18 @@ type LayerOrderDeps = [[u32; 4]; LAYER_ORDER_DEP_CAP];
 fn any_landing_hold_changing_cold(
     tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
+    old_ctx: Option<(&types::OldTreeView<'_>, types::NodeGeom<'_>)>,
     scene: &Scene,
     hold_landing: &[usize],
 ) -> bool {
     hold_landing.iter().any(|&i| {
         let n = tree.node(i);
+        let frame_opt = match old_ctx {
+            Some((old, old_geom)) => scene_access::frame_or_old_at(tree, old, old_geom, scene, i, n.id),
+            None => scene_access::get_at(scene_access::SceneReadCtx::from_geom(tree, geom, scene), i, n.id, prop::FRAME),
+        };
         !n.has_live_rect()
-            && scene_access::get_at(scene, i, n.id, prop::FRAME).is_some_and(|drawn| {
+            && frame_opt.is_some_and(|drawn| {
                 let was = scene.store().target(n.id, prop::FRAME).unwrap_or(drawn);
                 (was.w - geom.w(n)).abs().partial_cmp(&0.5) != Some(Ordering::Less)
             })
@@ -471,16 +476,18 @@ fn any_landing_hold_changing_cold(
 
 /// O(1) guard for `MotionState::landing_holds`: checks only the sparse `hold_landing` slots
 /// recorded in `summary` instead of scanning every `Node`.
+#[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn any_landing_hold_changing(
     tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
+    old_ctx: Option<(&types::OldTreeView<'_>, types::NodeGeom<'_>)>,
     scene: &Scene,
     summary: &TreeScanSummary,
     animated: bool,
     reduced_motion: bool,
 ) -> bool {
     if !animated || reduced_motion || summary.hold_landing.is_empty() { return false; }
-    any_landing_hold_changing_cold(tree, geom, scene, &summary.hold_landing)
+    any_landing_hold_changing_cold(tree, geom, old_ctx, scene, &summary.hold_landing)
 }
 
 #[inline]
@@ -653,7 +660,10 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
 /// fitted window and updates `Scene::set_ride_vertical` / root translation.
 #[allow(clippy::too_many_arguments)]
 #[doc(hidden)] pub fn sync_fit_ride(
-    tree: &types::TreeState,
+    tree: &mut types::TreeState,
+    taffy: &LayoutEngine,
+    old_scratch: &types::OldTreeScratch,
+    undo: &types::CommitUndo,
     virtuals: &HashMap<String, crate::el::virtual_list::VirtualList>,
     scene: &mut Scene,
     fit_ride: f32,
@@ -663,7 +673,7 @@ fn layer_order_node_same(old: &Node, new: &Node) -> bool {
     rides_y: &mut Vec<bool>,
 ) {
     let fit = cold::FitRide { ride: fit_ride, shift: fit_shift, anchor_unchanged, first };
-    cold::sync_fit_ride_cold(tree, virtuals, scene, fit, rides_y);
+    cold::sync_fit_ride_cold(tree, taffy, old_scratch, undo, virtuals, scene, fit, rides_y);
 }
 
 /// Carry paint revisions and retire abandoned morphs on the old versioned shapes only.

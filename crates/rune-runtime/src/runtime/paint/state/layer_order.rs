@@ -22,6 +22,49 @@ impl PaintState {
         self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
     }
 
+    /// Remaps cached `layer_paint_order` and `lifted_anchors` slot indices after tree/layout
+    /// compaction shrinks or permutes `TreeState`, dropping dead slots and clearing both vectors
+    /// when the remapped order matches `tree.walk_nodes()`.
+    #[cold]
+    #[inline(never)]
+    #[doc(hidden)] pub fn remap_layer_paint_order(
+        &mut self,
+        remap: &[u32],
+        new_len: usize,
+        tree: &types::TreeState,
+    ) {
+        if self.layer_paint_order.is_empty() && self.lifted_anchors.is_empty() {
+            return;
+        }
+        let map_slot = |old: u32| -> Option<u32> {
+            let r = *remap.get(old as usize)?;
+            (r != NONE && (r as usize) < new_len && tree.is_alive(r as usize)).then_some(r)
+        };
+        self.layer_paint_order.retain_mut(|slot| match map_slot(*slot) {
+            Some(r) => {
+                *slot = r;
+                true
+            }
+            None => false,
+        });
+        self.lifted_anchors.retain_mut(|slot| match map_slot(*slot) {
+            Some(r) => {
+                *slot = r;
+                true
+            }
+            None => false,
+        });
+        if self.lifted_anchors.len() > 1 {
+            rune_core::sort::sort_u32(&mut self.lifted_anchors);
+            self.lifted_anchors.dedup();
+        }
+        if self.layer_paint_order.iter().copied().eq(tree.walk_nodes().map(|(i, _)| i as u32)) {
+            self.layer_paint_order.clear();
+            self.lifted_anchors.clear();
+        }
+        self.layer_order_gen = self.layer_order_gen.wrapping_add(1);
+    }
+
     #[inline]
     #[doc(hidden)] pub fn is_lifted_anchor(&self, i: usize) -> bool {
         u32::try_from(i).is_ok_and(|idx| self.lifted_anchors.binary_search(&idx).is_ok())

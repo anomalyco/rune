@@ -532,7 +532,7 @@ impl Launches {
         if l.hidden_top <= 0.5 || l.from_clip.is_none() {
             return 0.0;
         }
-        let travel = scene_access::get(scene, id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
+        let travel = scene_access::get_custom(scene, id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
         (l.hidden_top * (1.0 - travel) * scale).max(0.0)
     }
 
@@ -551,7 +551,7 @@ impl Launches {
     ) -> Option<[f32; 4]> {
         let l = self.flight(id)?;
         let fc = l.from_clip?;
-        let travel = scene_access::get(scene, id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
+        let travel = scene_access::get_custom(scene, id, prop::TRAVEL).map_or(1.0, |v| v.x.min(v.y)).clamp(0.0, 1.0);
         let rem_hidden = l.hidden_top * (1.0 - travel);
         let top_px = if rem_hidden * scale > 0.5 {
             (drawn_top_pt + rem_hidden) * scale
@@ -766,7 +766,7 @@ impl Launches {
             (l.pass, l.shift, l.drift) = (Some(base), shift, drift);
             l.drawn = Some(Drawn { offset, at: now, commit });
         }
-        let travel = scene_access::get(scene, id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
+        let travel = scene_access::get_custom(scene, id, prop::TRAVEL).unwrap_or(rune_motion::Vec2::new(1.0, 1.0));
         [(shift[0] - offset[0]) * (1.0 - travel.x), (shift[1] - offset[1]) * (1.0 - travel.y)]
     }
 }

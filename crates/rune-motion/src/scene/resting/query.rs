@@ -19,7 +19,86 @@ pub struct RigidChildPose {
     pub is_resting: bool,
 }
 
+/// Compact pose summary of a materialized ancestor (active or resting) used to seed exact `f64`
+/// world origins, rest offsets, cascaded intent bits, and settled-stationarity checks for an
+/// external implicit-static descendant tier.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct AncestorPose {
+    pub origin: [f64; 2],
+    pub rest: [f64; 2],
+    pub anc_moving: bool,
+    pub anc_intent: u32,
+    pub settled_stationary: bool,
+    pub is_active: bool,
+    pub parent_id: NodeId,
+}
+
 impl Scene {
+    /// Returns the exact root-space ancestor pose for `slot` when `slot` is bound to a presented
+    /// active or resting node, or `None` when unbound or unpresented.
+    #[inline]
+    #[doc(hidden)]
+    pub fn ancestor_pose_by_slot(&self, slot: ExternalSlot) -> Option<AncestorPose> {
+        self.ancestor_pose_slot(self.slot_ref_by_ext(slot)?)
+    }
+
+    /// Returns the exact root-space ancestor pose for `id` when `id` is a presented active or
+    /// resting node, or `None` when absent or unpresented.
+    #[inline]
+    #[doc(hidden)]
+    pub fn ancestor_pose(&self, id: NodeId) -> Option<AncestorPose> {
+        self.ancestor_pose_slot(self.slot_ref(id)?)
+    }
+
+    #[inline]
+    fn ancestor_pose_slot(&self, slot: SlotRef) -> Option<AncestorPose> {
+        match slot {
+            SlotRef::Active(a) => {
+                let n = &self.nodes[a];
+                if !n.last.is_presented() {
+                    return None;
+                }
+                let ar = &self.rests[a];
+                let anc_intent = n.last.cascaded_intent_bits();
+                let settled_stationary = self.is_active_pose_settled(a, n.id)
+                    && anc_intent == 0
+                    && ar.origin_x.to_bits() == ar.rest_x.to_bits()
+                    && ar.origin_y.to_bits() == ar.rest_y.to_bits()
+                    && ar.origin_x.is_finite()
+                    && ar.origin_y.is_finite();
+                Some(AncestorPose {
+                    origin: [ar.origin_x, ar.origin_y],
+                    rest: [ar.rest_x, ar.rest_y],
+                    anc_moving: ar.moving,
+                    anc_intent,
+                    settled_stationary,
+                    is_active: true,
+                    parent_id: n.id,
+                })
+            }
+            SlotRef::Resting(r) => {
+                let pose = self.resting_world_pose(r)?;
+                let rn = &self.resting.nodes[r];
+                let anc_intent = if rn.ancestor_presented() { pose.anc_parent_intent } else { 0 };
+                let settled_stationary = !pose.anc_moving
+                    && anc_intent == 0
+                    && pose.origin_x64.to_bits() == pose.rest_x64.to_bits()
+                    && pose.origin_y64.to_bits() == pose.rest_y64.to_bits()
+                    && pose.origin_x64.is_finite()
+                    && pose.origin_y64.is_finite();
+                Some(AncestorPose {
+                    origin: [pose.origin_x64, pose.origin_y64],
+                    rest: [pose.rest_x64, pose.rest_y64],
+                    anc_moving: pose.anc_moving,
+                    anc_intent,
+                    settled_stationary,
+                    is_active: false,
+                    parent_id: rn.id,
+                })
+            }
+        }
+    }
     /// Accumulates only the unquantized root-space `(origin_x64, origin_y64)` of a presented
     /// resting node, avoiding `Rest`/flag loads and `rest_x/y` math when only origin is needed.
     #[inline]

@@ -96,7 +96,7 @@ impl tracks::MotionState {
             scales.push(k);
             // Unmounted at once this commit: its clock went with it. (Present nodes not yet in
             // the scene get theirs now, before their first tracks.)
-            if exiting && !scene_access::contains(scene, n.id) { continue; }
+            if exiting && !scene.contains(n.id) { continue; }
             let store = scene.store_mut();
             let before = store.node_time(n.id);
             store.set_node_time_scale(n.id, k);

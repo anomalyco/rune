@@ -458,6 +458,7 @@ fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
     let mut rt = Runtime::new(State { tick: 0 }, view, (300.0, 200.0), Env::new(true, 1.0));
     rt.frame(0.0);
     let victim = rt.core().tree.iter_nodes().find(|n| n.key.as_deref() == Some("memo-b")).unwrap().id;
+    rt.core_mut().ensure_scene_mounted_id(victim);
     assert!(rt.scene.contains(victim));
 
     // Externally unmount a settled memoized child AND insert an unrelated node so
@@ -484,7 +485,7 @@ fn external_scene_mutation_disables_assume_old_present_and_reconciles_safely() {
     // and safely re-inserts the unmounted memoized node without tripping debug assertions.
     rt.update(|s, _| s.tick = 1);
     rt.frame(1.0 / 60.0);
-    assert!(rt.scene.contains(victim));
+    assert!(rt.core().scene_contains(victim));
 }
 
 #[test]

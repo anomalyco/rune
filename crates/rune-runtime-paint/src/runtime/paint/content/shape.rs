@@ -226,6 +226,7 @@ impl PaintContentShapeCoreExt for RuntimeCore {
             self.scene.present();
             self.paint
                 .record_moved(self.scene.paint_changed()[prev_changed..].iter().copied());
+            crate::runtime::hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         }
         self.paint.advance_keep_frame();
         self.paint.keep.or_insert().frame_hits = 0;

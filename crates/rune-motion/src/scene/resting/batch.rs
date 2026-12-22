@@ -374,9 +374,12 @@ impl Scene {
         } else {
             self.record_changed_id_only(rn.id);
         }
-        if own_dirty || old_ox.to_bits() != new_ox.to_bits() || old_oy.to_bits() != new_oy.to_bits()
-        {
+        let orig_changed = old_ox.to_bits() != new_ox.to_bits() || old_oy.to_bits() != new_oy.to_bits();
+        if own_dirty || orig_changed {
             self.paint_changed.push(rn.id);
+        }
+        if orig_changed && !self.slot_to_scene.is_empty() {
+            self.origin_moved.push(rn.id);
         }
         if rn.first_child != NONE {
             batches.push(RestingBatch {

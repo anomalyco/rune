@@ -244,7 +244,7 @@ impl requests::ScrollTables {
             // prior frame until the commit applies the new layout.
             let ph = geom.h(&nodes[p]);
             let old_h = scene.store().target(nodes[p].id, prop::FRAME)
-                .or_else(|| scene_access::get(scene, nodes[p].id, prop::FRAME)).map_or(ph, |r| r.h);
+                .or_else(|| scene.get(nodes[p].id, prop::FRAME)).map_or(ph, |r| r.h);
             let lost = (old_h + prev - ph).max(0.0);
             if lost > 0.5 {
                 self.fold_sections.insert(key, lost);

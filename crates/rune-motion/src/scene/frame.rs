@@ -177,6 +177,7 @@ impl Scene {
         self.changed_ids.clear();
         self.changed_snapshots_truncated = false;
         self.paint_changed.clear();
+        self.origin_moved.clear();
         // Written first, so this frame's own values for the same nodes win.
         self.drain_late_into_out();
         self.present_dirty();
@@ -215,6 +216,13 @@ impl Scene {
         &self.paint_changed
     }
 
+    /// Nodes from [`Self::paint_changed`] whose root-space origin or moving state changed.
+    #[inline]
+    #[doc(hidden)]
+    pub fn origin_moved(&self) -> &[NodeId] {
+        &self.origin_moved
+    }
+
     /// Presents what was set or animated since [`frame`](Self::frame), without stepping time,
     /// so a value worked out from something that frame moved afterwards (a scroll offset)
     /// shows in the same frame. The motion trace, already written for that frame, records them
@@ -234,6 +242,8 @@ impl Scene {
     /// (`order` puts each parent before its children). A node `dirty` presents its subtree
     /// again; one only `paint_dirty` presents alone.
     fn present_dirty(&mut self) {
+        let next_pg = self.present_gen.wrapping_add(1);
+        self.present_gen = if next_pg == u64::MAX { 0 } else { next_pg };
         let scale = self.store.pixel_scale();
         let scale_changed = scale != self.presented_scale;
         if scale_changed {
@@ -392,6 +402,10 @@ impl Scene {
         cascades: bool,
         check_resting: bool,
     ) -> Option<(PrevActivePose, bool)> {
+        let prev_orig = (!self.slot_to_scene.is_empty() && self.nodes[i].last.is_presented()).then(|| {
+            let r = &self.rests[i];
+            (r.origin_x.to_bits(), r.origin_y.to_bits(), r.moving)
+        });
         let prev_active = if check_resting && self.nodes[i].has_resting_children() {
             let n = &self.nodes[i];
             let r = &self.rests[i];
@@ -447,6 +461,12 @@ impl Scene {
             self.push_changed_snapshot(p);
             if !unchanged {
                 self.paint_changed.push(id);
+            }
+        }
+        if let Some((pox, poy, pmov)) = prev_orig {
+            let r = &self.rests[i];
+            if r.origin_x.to_bits() != pox || r.origin_y.to_bits() != poy || r.moving != pmov {
+                self.origin_moved.push(self.nodes[i].id);
             }
         }
         prev_active.map(|prev_pose| {

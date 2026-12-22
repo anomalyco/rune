@@ -343,6 +343,13 @@ impl Scene {
         self.presence_gen = self.presence_gen.wrapping_add(1);
     }
 
+    /// Monotonic counter bumped on every [`Self::frame`] and [`Self::present`] (never `u64::MAX`).
+    #[inline]
+    #[doc(hidden)]
+    pub fn present_gen(&self) -> u64 {
+        self.present_gen
+    }
+
     /// Monotonic counter bumped on direct frame writes (`land_frame`, `set_frame`,
     /// `translate_root_y`, and flushed resting pending frames), catching updates that bypass
     /// `AnimationStore::touch_seq`.

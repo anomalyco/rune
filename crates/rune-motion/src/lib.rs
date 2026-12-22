@@ -105,6 +105,8 @@ pub use props::PropId;
 pub use props::REDUCED_FADE;
 pub use props::prop;
 pub use rate::AnimRate;
+#[doc(hidden)]
+pub use scene::AncestorPose;
 pub use scene::ExternalSlot;
 pub use scene::FrameOutput;
 pub use scene::Handover;

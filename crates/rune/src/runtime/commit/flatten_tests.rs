@@ -1173,6 +1173,6 @@ fn inline_transition_presets_skip_node_cold_and_preserve_semantics() {
     rt.update(|s, tx| { tx.animated(); s.show_animated = true; });
     rt.frame(3.0 / 60.0);
     let id_of = |k: &str| rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some(k)).unwrap().id;
-    assert_eq!(rt.scene.phase(id_of("row-unset")), Some(PresencePhase::Present));
+    assert_eq!(rt.core().scene_phase(id_of("row-unset")), Some(PresencePhase::Present));
     assert!(matches!(rt.scene.phase(id_of("row-opac")), Some(PresencePhase::Entering)));
 }

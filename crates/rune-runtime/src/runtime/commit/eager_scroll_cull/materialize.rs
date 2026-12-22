@@ -159,6 +159,7 @@ impl RuntimeCore {
             let changed = &self.scene.paint_changed()[prev_changed..];
             if !changed.is_empty() {
                 crate::runtime::hooks::paint::record_moved_slice(&mut self.paint, changed);
+                crate::runtime::hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
             }
         }
         self.text.touch_kept_layouts();
@@ -344,7 +345,13 @@ impl RuntimeCore {
         while let Some(s) = cur {
             cur = next_present_in_subtree(lm.nodes, lm.topo, row_slot, s);
             let n = &mut lm.nodes[s];
-            n.set_deferred_offscreen(true);
+            if !n.deferred_offscreen() {
+                n.set_deferred_offscreen(true);
+                if n.is_implicit_static() {
+                    crate::runtime::hooks::paint::record_moved_one(&mut self.paint, n.id);
+                    crate::runtime::hooks::paint::record_origin_moved_one(&mut self.paint, n.id);
+                }
+            }
             if n.text_layout().is_some() {
                 let fresh_epoch = n.text_epoch() == text_epoch;
                 if let Some(laid) = n.take_text_layout() && park && fresh_epoch {

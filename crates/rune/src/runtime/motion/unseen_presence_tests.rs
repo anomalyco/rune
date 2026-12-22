@@ -645,8 +645,8 @@ fn unseen_before_and_after_short_circuits_instant_tab_swap_and_preserves_animate
     );
     let t1_r0 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t1-r0")).unwrap().id;
     let t1_r39 = rt.tree.iter_nodes().find(|n| n.key.as_deref() == Some("t1-r39")).unwrap().id;
-    assert_eq!(rt.scene.phase(t1_r0), Some(PresencePhase::Present));
-    assert_eq!(rt.scene.phase(t1_r39), Some(PresencePhase::Present));
+    assert_eq!(rt.core().scene_phase(t1_r0), Some(PresencePhase::Present));
+    assert_eq!(rt.core().scene_phase(t1_r39), Some(PresencePhase::Present));
 
     // Settle swap back also skips the unseen clip sweep in O(1).
     rt.update(|s, tx| {
@@ -940,7 +940,7 @@ fn unskipped_clean_apply_span_under_unseen_parent_resolves_exact_old_indices_wit
 
     let leaf_new_idx = rt.tree.find_slot(|n| n.id == leaf_id).expect("inner-leaf stayed mounted");
     assert_eq!(
-        rt.scene.phase(leaf_id),
+        rt.core().scene_phase(leaf_id),
         Some(PresencePhase::Present),
         "existing inner-leaf inside unskipped memo subtree must remain Present"
     );

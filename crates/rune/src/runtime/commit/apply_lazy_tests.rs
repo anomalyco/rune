@@ -44,16 +44,22 @@ fn static_tree_2000_nodes_stays_lazy_and_paints_identically_to_materialized() {
 
     let scene = &lazy_rt.core().scene;
     assert!(
-        scene.len() >= 2_000,
-        "expected >= 2000 scene nodes, got {}",
-        scene.len(),
+        lazy_rt.core().scene_len() >= 2_000,
+        "expected >= 2000 logical scene nodes, got {}",
+        lazy_rt.core().scene_len(),
     );
     assert_eq!(
         scene.materialized_len(),
         0,
-        "static resting tree must not materialize active Scene::Node slots",
+        "static implicit tree must not materialize active Scene::Node slots",
     );
-    assert_eq!(scene.resting_len(), scene.len());
+    assert_eq!(
+        scene.resting_len(),
+        0,
+        "static implicit tree must not allocate RestingNode slots",
+    );
+    assert_eq!(scene.len(), 0);
+    assert_eq!(lazy_rt.core().tree.implicit_static_count(), lazy_rt.core().scene_len());
     let lazy_insts = lazy_rt.instances().to_vec();
 
     // Force full materialization via a second runtime with tracing enabled and verify identical
@@ -66,10 +72,10 @@ fn static_tree_2000_nodes_stays_lazy_and_paints_identically_to_materialized() {
         hz: 60.0,
         scale: 1.5,
     });
-    eager_rt.core_mut().scene.set_trace(Some(trace));
+    eager_rt.core_mut().set_trace(Some(trace));
     eager_rt.frame(0.0);
     assert_eq!(eager_rt.core().scene.resting_len(), 0);
-    assert_eq!(eager_rt.core().scene.materialized_len(), lazy_rt.core().scene.len());
+    assert_eq!(eager_rt.core().scene.materialized_len(), lazy_rt.core().scene_len());
 
     assert_instances_bit_eq(&lazy_insts, eager_rt.instances(), "static-2000-paint");
 }
@@ -208,8 +214,11 @@ fn resting_parent_supports_presence_exit_matched_geometry_scroll_and_animated_ch
         mover_mid[0],
     );
 
-    // Unrelated static sibling stays in resting storage.
-    assert!(rt.core().scene.resting_len() > 0, "unrelated static siblings stay resting");
+    // Unrelated static siblings stay in resting or implicit-static storage.
+    assert!(
+        rt.core().scene.resting_len() + rt.core().tree.implicit_static_count() > 0,
+        "unrelated static siblings stay non-materialized",
+    );
 
     rt.frame(3.0);
     assert!(rt.core().scene.exiting().is_empty(), "presence exit settled and retired");
@@ -246,7 +255,7 @@ fn tab_switch_under_resized_resting_parent_skips_new_paint_changed_and_paints_id
         hz: 60.0,
         scale: 1.0,
     });
-    eager.core_mut().scene.set_trace(Some(trace));
+    eager.core_mut().set_trace(Some(trace));
 
     lazy.frame(0.0);
     eager.frame(0.0);
@@ -269,14 +278,18 @@ fn tab_switch_under_resized_resting_parent_skips_new_paint_changed_and_paints_id
         .expect("panel node")
         .id;
     let changed = lazy.core().scene.paint_changed();
-    assert!(changed.contains(&panel_id), "resized resting panel must emit in paint_changed");
+    let panel_slot = lazy.core().tree.slot_of_id(panel_id).expect("panel slot");
+    assert!(
+        lazy.core().tree.is_implicit_static(panel_slot) || changed.contains(&panel_id),
+        "resized panel must stay implicit static or emit in paint_changed",
+    );
     assert!(
         !changed.iter().any(|&id| {
             lazy.core().tree.find_slot(|n| {
                 n.id == id && n.key.as_deref().is_some_and(|k| k.starts_with("t1-"))
             }).is_some()
         }),
-        "newly mounted resting rows must not enter paint_changed"
+        "newly mounted resting/implicit rows must not enter paint_changed"
     );
     assert!(lazy.presented("t1-0").is_some());
     assert!(lazy.presented("t1-23").is_some());
@@ -307,18 +320,18 @@ fn assert_relayout_parity<S: 'static>(
     for (idx, ((_, fn_), (_, gn_))) in fc.tree.walk_nodes().zip(gc.tree.walk_nodes()).enumerate() {
         assert_eq!(fn_.id, gn_.id, "{label}[{idx}]: id");
         assert_eq!(
-            rect_bits(fc.scene.get(fn_.id, rune_motion::prop::FRAME)),
-            rect_bits(gc.scene.get(gn_.id, rune_motion::prop::FRAME)),
+            rect_bits(fc.scene_get(fn_.id, rune_motion::prop::FRAME)),
+            rect_bits(gc.scene_get(gn_.id, rune_motion::prop::FRAME)),
             "{label}[{idx}]: frame",
         );
         assert_eq!(
-            rect_bits(fc.scene.world(fn_.id)),
-            rect_bits(gc.scene.world(gn_.id)),
+            rect_bits(fc.scene_world(fn_.id)),
+            rect_bits(gc.scene_world(gn_.id)),
             "{label}[{idx}]: world",
         );
         assert_eq!(
-            fc.scene.get(fn_.id, rune_motion::prop::OPACITY).map(f32::to_bits),
-            gc.scene.get(gn_.id, rune_motion::prop::OPACITY).map(f32::to_bits),
+            fc.scene_get(fn_.id, rune_motion::prop::OPACITY).map(f32::to_bits),
+            gc.scene_get(gn_.id, rune_motion::prop::OPACITY).map(f32::to_bits),
             "{label}[{idx}]: opacity",
         );
     }
@@ -488,7 +501,7 @@ fn pure_static_relayout_falls_back_cleanly_on_non_static_features() {
                     .find(|n| n.key.as_deref() == Some("sp"))
                     .expect("sp node")
                     .id;
-                rt.core_mut().scene.animate(
+                rt.core_mut().scene_animate(
                     id,
                     rune_motion::prop::OPACITY,
                     0.25,

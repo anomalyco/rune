@@ -330,6 +330,7 @@ fn plain_node_matches(
     old_flags.set(types::NodeFlags::GROUP_FADE, false);
     old_flags.set(types::NodeFlags::VIRTUAL_MOUNT, false);
     old_flags.set(types::NodeFlags::DEFERRED_OFFSCREEN, false);
+    old_flags.set(types::NodeFlags::IMPLICIT_STATIC, false);
     if old_flags != expected_flags
         || old.hover_within_idx != parent_hover_within_idx
         || old.lang_idx != parent_lang_idx

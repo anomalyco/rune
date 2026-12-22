@@ -83,10 +83,15 @@ impl Scene {
             if self.paint_changed.capacity() > paint_target {
                 self.paint_changed.shrink_to(paint_target);
             }
+            let orig_target = self.origin_moved.len().max(out_floor);
+            if self.origin_moved.capacity() > orig_target {
+                self.origin_moved.shrink_to(orig_target);
+            }
         } else {
             shrink_vec(&mut self.out, out_floor);
             shrink_vec(&mut self.changed_ids, out_floor);
             shrink_vec(&mut self.paint_changed, out_floor);
+            shrink_vec(&mut self.origin_moved, 0);
         }
         shrink_vec(&mut self.late, 16);
         shrink_vec(&mut self.exiting, 16);
@@ -495,6 +500,7 @@ impl Scene {
             self.out.capacity().saturating_mul(size_of::<Presented>()),
             self.changed_ids.capacity().saturating_mul(size_of::<NodeId>()),
             self.paint_changed.capacity().saturating_mul(size_of::<NodeId>()),
+            self.origin_moved.capacity().saturating_mul(size_of::<NodeId>()),
             self.late.capacity().saturating_mul(size_of::<Presented>()),
             self.exiting.capacity().saturating_mul(size_of::<NodeId>()),
             self.exited.capacity().saturating_mul(size_of::<NodeId>()),

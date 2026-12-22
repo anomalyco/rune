@@ -26,7 +26,7 @@ pub(super) struct RetireFields<'a> {
 }
 
 pub(super) struct FoldRetarget<'a> {
-    pub(super) tree: &'a types::TreeState, pub(super) geom: types::NodeGeom<'a>, pub(super) scene: &'a Scene,
+    pub(super) tree: &'a types::TreeState, pub(super) geom: types::NodeGeom<'a>, pub(super) old: &'a types::OldTreeView<'a>, pub(super) old_geom: types::NodeGeom<'a>, pub(super) scene: &'a Scene,
     pub(super) id: NodeId, pub(super) j: usize, pub(super) sticky_viewport: Option<NodeId>,
     pub(super) before: f32, pub(super) prev_remaining: f32, pub(super) cur_d: f64,
     pub(super) retarget: bool, pub(super) is_new: bool, pub(super) shutting: bool, pub(super) has_glide: bool,
@@ -75,10 +75,13 @@ fn is_preorder_le(tree: &types::TreeState, a: usize, b: usize) -> bool {
 }
 
 #[cold] #[inline(never)]
+#[allow(clippy::too_many_arguments)]
 fn capture_fold_sections_tree(
     scroll: &mut requests::ScrollTables,
     tree: &types::TreeState,
     geom: types::NodeGeom<'_>,
+    old: &types::OldTreeView<'_>,
+    old_geom: types::NodeGeom<'_>,
     row: usize,
     prev_remaining: f32,
     scene: &Scene,
@@ -99,7 +102,7 @@ fn capture_fold_sections_tree(
         } else { 0.0 };
         let ph = geom.h(pn);
         let old_h = scene.store().target(pn.id, prop::FRAME)
-            .or_else(|| scene_access::get_at(scene, p, pn.id, prop::FRAME)).map_or(ph, |r| r.h);
+            .or_else(|| scene_access::frame_or_old_at(tree, old, old_geom, scene, p, pn.id)).map_or(ph, |r| r.h);
         let lost = (old_h + prev - ph).max(0.0);
         if lost > 0.5 {
             scroll.fold_sections.insert(key, lost);
@@ -218,7 +221,7 @@ pub(super) fn finish_fold_retarget_cold(
     } else { None };
     g.was_moving |= g.moving();
     if g.shutting_fold() || (ctx.has_glide && ctx.cur_d < -0.5) {
-        capture_fold_sections_tree(scroll, ctx.tree, ctx.geom, ctx.j, ctx.prev_remaining, ctx.scene);
+        capture_fold_sections_tree(scroll, ctx.tree, ctx.geom, ctx.old, ctx.old_geom, ctx.j, ctx.prev_remaining, ctx.scene);
     }
     if let Some(header) = fold_hdr { fold_headers.insert(ctx.id, header); }
 }

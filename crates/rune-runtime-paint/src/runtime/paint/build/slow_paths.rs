@@ -474,6 +474,7 @@ impl PaintBuildSlowPathsCoreExt for RuntimeCore {
             .flatten();
         self.paint.note_marquee(
             &self.tree,
+            self.tree.geom(&self.commit.layout),
             (self.tree.has_above, key_ix),
             &self.motion,
             &self.scene,

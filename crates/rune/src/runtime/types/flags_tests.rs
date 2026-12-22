@@ -6,6 +6,7 @@ fn same_for_epoch_ignores_commit_marks_and_virtual_mount_only() {
         NodeFlags::REBUILT,
         NodeFlags::REPAINTED,
         NodeFlags::VIRTUAL_MOUNT,
+        NodeFlags::IMPLICIT_STATIC,
     ];
     let ignored_mask = ignored.into_iter().fold(0u32, |acc, b| acc | b);
     assert_eq!(NodeFlags::EPOCH_IGNORE, ignored_mask);

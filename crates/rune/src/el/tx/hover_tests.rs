@@ -632,7 +632,7 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
         rt.core_mut().scene.trace_mut().unwrap().flush().unwrap();
         buf.contents().matches(",\"ai\":[").count()
     };
-    rt.core_mut().scene.set_trace(Some(trace));
+    rt.core_mut().set_trace(Some(trace));
     let intents_before = intent_count(&mut rt);
     rt.update_interaction(Some(false));
     assert_eq!(
@@ -647,7 +647,7 @@ fn resting_hover_motion_does_not_allocate_hover_track() {
         intents_before + 1,
         "direct Scene::animate should be observable in MotionTrace intents"
     );
-    rt.core_mut().scene.set_trace(None);
+    rt.core_mut().set_trace(None);
 
     rt.pointer_move(90.0, 90.0);
     rt.frame(1.0 / 60.0);

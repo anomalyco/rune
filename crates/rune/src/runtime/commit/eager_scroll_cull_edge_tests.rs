@@ -844,7 +844,7 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
     );
     rt.core_mut().scene.reenter(r62_id);
     assert_eq!(rt.core().scene.phase(r62_id), Some(Phase::Entering));
-    assert_eq!(rt.core().scene.phase(r62_child_id), Some(Phase::Present));
+    assert_eq!(rt.core().scene_phase(r62_child_id), Some(Phase::Present));
 
     {
         let core = rt.core();
@@ -884,20 +884,20 @@ fn deferred_offscreen_width_only_sparse_dirty_entering_and_clean_parity() {
         .scene
         .store()
         .target(r60_id, prop::OPACITY)
-        .or_else(|| rt.core().scene.get(r60_id, prop::OPACITY));
+        .or_else(|| rt.core().scene_get(r60_id, prop::OPACITY));
     assert_eq!(r60_op, Some(1.0), "dirty offscreen opacity row must be reconciled");
     let r61_frame = rt
         .core()
         .scene
         .store()
         .target(r61_id, prop::FRAME)
-        .or_else(|| rt.core().scene.get(r61_id, prop::FRAME))
+        .or_else(|| rt.core().scene_get(r61_id, prop::FRAME))
         .unwrap();
     assert!(
         (r61_frame.w - 820.0).abs() < 0.01 && (r61_frame.y - r61_rect.y).abs() < 0.01,
         "dirty offscreen frame row must be reconciled: {r61_frame:?}"
     );
-    assert!(rt.core().scene.contains(r62_id));
+    assert!(rt.core().scene_contains(r62_id));
 
     // 2. Height change on r64 and key rename on r65 enter CommitDelta while r59/r63 stay clean.
     rt.update(|s, tx| {

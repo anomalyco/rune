@@ -510,7 +510,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     // Snap opacity to 0.0 and drain via `scene.frame()` without spatial touch or `build()`.
     let touch_before = core.scene.store().touch_seq();
     let any_before = core.scene.store().any_touch_seq();
-    core.scene.snap(b_id, rune_motion::prop::OPACITY, 0.0);
+    core.scene_snap(b_id, rune_motion::prop::OPACITY, 0.0);
     core.scene.frame();
     assert_eq!(core.scene.store().active_len(), 0);
     assert!(!core.scene.has_pending_present());
@@ -521,7 +521,7 @@ fn group_point_cache_invalidates_on_opacity_snap_and_bypasses_modal_scope() {
     assert_eq!(hidden_cached, Some((a, "top line".len())));
 
     // Restore opacity to 1.0 and drain via `scene.frame()`; cache must see `b` again.
-    core.scene.snap(b_id, rune_motion::prop::OPACITY, 1.0);
+    core.scene_snap(b_id, rune_motion::prop::OPACITY, 1.0);
     core.scene.frame();
     assert!(!core.scene.has_pending_present());
     let restored_cached = core.group_point(g, anchor, x, y);

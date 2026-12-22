@@ -108,7 +108,7 @@ impl OpacityPlan {
         }
         if tween_count != 1 { return None; }
     }
-    if scene_access::presented(scene, n.id)?.phase != rune_motion::Phase::Present { return None; }
+    if scene.presented(n.id)?.phase != rune_motion::Phase::Present { return None; }
     Some(if track_active { OpacitySource::Track } else { OpacitySource::LiveTween })
 }
 
@@ -721,6 +721,7 @@ impl PaintCycleFastCoreExt for RuntimeCore {
             let _exited_empty = self.scene.frame().exited.is_empty();
             debug_assert!(_exited_empty, "loop_step must never retire exiting nodes");
             self.paint.record_moved(self.scene.paint_changed().iter().copied());
+            crate::runtime::hooks::paint::record_origin_moved_slice(&mut self.paint, self.scene.origin_moved());
         }
         for &(idx, v) in &plan.track_updates {
             let id = self.paint.keep.or_init().cycles.track_slots[idx].node_id;

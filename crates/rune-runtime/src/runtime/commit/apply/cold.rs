@@ -80,23 +80,23 @@ fn is_deferred_offscreen_width_only_row<'a>(
     culls: &mut [FreshCullCursor],
     last_cull: &mut usize,
     s: usize,
-) -> bool {
+) -> Option<Option<(u32, u32, u32, bool)>> {
     let n = tree.node(s);
     if n.deferred_offscreen()
         || n.vis_flags.ride_trailing()
         || n.has_live_rect()
         || n.flow() == crate::el::Flow::Rtl
     {
-        return false;
+        return None;
     }
-    let Some(parent) = n.parent() else { return false };
+    let Some(parent) = n.parent() else { return None };
     let mut matched = false;
     if let Some(entry) = culls.get_mut(*last_cull)
         && entry.list_idx == parent
     {
         matched = eager_culls[entry.cull_idx].is_unpinned_offscreen_row_with_cursor(s, &mut entry.cursor, &mut entry.cached_run);
         if !matched {
-            return false;
+            return None;
         }
     } else {
         for (idx, entry) in culls.iter_mut().enumerate() {
@@ -109,42 +109,55 @@ fn is_deferred_offscreen_width_only_row<'a>(
             }
         }
         if !matched {
-            return false;
+            return None;
         }
     }
-    let Some(old_n) = old.old_node(s) else { return false };
+    let old_n = old.old_node(s)?;
     if old_n.id != n.id || old_n.deferred_offscreen() || old_n.parent() != Some(parent) {
-        return false;
+        return None;
     }
     if !tree.first_present_child(s).is_some_and(|c| tree.node(c).deferred_offscreen())
         || !old.old_first_present_child(s).and_then(|c| old.old_node(c)).is_some_and(Node::deferred_offscreen)
     {
-        return false;
+        return None;
     }
-    let (nx, ny, nh) = if n.geom_flags.0 == 0 {
+    let (nx, ny, nw, nh) = if n.geom_flags.0 == 0 {
         let b = taffy.try_box_layout(n.taffy);
-        (b.x, b.y, b.h)
+        (b.x, b.y, b.w, b.h)
     } else {
         let nl = new_geom.local_tree(tree, s);
-        (nl.x, nl.y, nl.h)
+        (nl.x, nl.y, nl.w, nl.h)
     };
-    let (ox, oy, oh) = if old_n.geom_flags.0 == 0 {
+    let (ox, oy, ow, oh) = if old_n.geom_flags.0 == 0 {
         let cur = prev_cursor.get_or_insert_with(|| taffy.prev_boxes_cursor());
         let b = cur.prev_box_layout(old_n.taffy);
-        (b.x, b.y, b.h)
+        (b.x, b.y, b.w, b.h)
     } else {
         let ol = old_geom.local_of_old(old, old_n);
-        (ol.x, ol.y, ol.h)
+        (ol.x, ol.y, ol.w, ol.h)
     };
-    nx.to_bits() == ox.to_bits()
-        && ny.to_bits() == oy.to_bits()
-        && nh.to_bits() == oh.to_bits()
+    if nx.to_bits() != ox.to_bits()
+        || ny.to_bits() != oy.to_bits()
+        || nh.to_bits() != oh.to_bits()
+    {
+        return None;
+    }
+    if nw.to_bits() == ow.to_bits() {
+        return Some(None);
+    }
+    let plain_node = n.geom_flags.0 == 0
+        && !n.vis_flags.no_pixel_snap()
+        && n.vis.opacity.to_bits() == 1.0_f32.to_bits()
+        && !n.vis.has_layer_affine()
+        && n.vis.cold.get().is_none_or(|vc| vc.is_clip_only())
+        && n.cold.get().is_none_or(|c| c.static_scale == 1.0 && c.rare.get().is_none());
+    Some(Some((parent as u32, nx.to_bits(), nw.to_bits(), plain_node)))
 }
 
 /// Stamps every dirty/candidate present slot and its ancestors with a fresh generation epoch so
 /// `apply`'s stackless preorder walk runs in `O(|candidates| * depth + |propagated|)`.
 #[inline(never)]
-pub(super) fn mark_dirty_ancestors(inp: &DirtyAncInput<'_>, stamps: &mut Vec<u32>, epoch_slot: &mut u32) -> u32 {
+pub(super) fn mark_dirty_ancestors(inp: &DirtyAncInput<'_>, mut deferred_width: Option<(&mut Vec<u32>, &mut Vec<(u32, u32, u32, u32)>)>, stamps: &mut Vec<u32>, epoch_slot: &mut u32) -> u32 {
     let tree = inp.tree;
     let cap = tree.slot_cap();
     if stamps.len() < cap { stamps.resize(cap, 0); }
@@ -187,11 +200,26 @@ pub(super) fn mark_dirty_ancestors(inp: &DirtyAncInput<'_>, stamps: &mut Vec<u32
                 }
                 if g[s] != epoch
                     && has_culls
-                    && is_deferred_offscreen_width_only_row(
+                    && let Some(hit) = is_deferred_offscreen_width_only_row(
                         tree, &old, old_geom, new_geom, inp.taffy, &mut prev_cursor,
                         inp.eager_culls, &mut fresh_culls, &mut last_cull, s,
                     )
                 {
+                    if let Some((parent_u32, fx, fw, plain_node)) = hit
+                        && tree.is_implicit_static(s)
+                        && let Some((rows, spans)) = deferred_width.as_mut()
+                    {
+                        rows.push(s as u32);
+                        let end = rows.len() as u32;
+                        let key_parent = if plain_node { parent_u32 } else { u32::MAX };
+                        if let Some(last) = spans.last_mut()
+                            && last.0 == key_parent && last.1 == fx && last.2 == fw
+                        {
+                            last.3 = end;
+                        } else {
+                            spans.push((key_parent, fx, fw, end));
+                        }
+                    }
                     continue;
                 }
                 mark_anc(tree, g, epoch, s);
@@ -255,7 +283,7 @@ pub(super) fn sync_time_scales_tree(
         let own = if exiting && n.time_scale <= 0.0 { 1.0 } else { n.time_scale };
         let k = own * n.parent().and_then(|p| scales.get(p).copied()).unwrap_or(1.0);
         scales[i] = k;
-        if exiting && !scene_access::contains_at(scene, i, n.id) {
+        if exiting && !scene_access::contains_at(tree, scene, i, n.id) {
             return;
         }
         let store = scene.store_mut();
@@ -298,20 +326,20 @@ fn set_or_complete_reduced_scene<T: rune_motion::Animatable + PartialEq>(
         && scene.store().target(id, p).unwrap_or(identity) != to
     {
         if !scene.store().has(id, p) {
-            scene_access::set(scene, id, p, identity);
+            scene_access::set_mounted(scene, id, p, identity);
         }
-        scene_access::animate(scene, id, p, to, Anim { curve: rune_motion::Curve::Instant, delay: 0.0, ..anim });
+        scene_access::animate_mounted(scene, id, p, to, Anim { curve: rune_motion::Curve::Instant, delay: 0.0, ..anim });
     } else {
-        scene_access::set(scene, id, p, to);
+        scene_access::set_mounted(scene, id, p, to);
     }
 }
 
 #[inline]
 fn slide_reordered_scene(scene: &mut Scene, id: NodeId, jump: f32, to: rune_motion::Vec2, anim: Anim) {
-    let now = scene_access::get(scene, id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+    let now = scene_access::get_offset_or_zero(scene, id);
     let speed = scene.store().velocity(id, prop::OFFSET).filter(|v| *v != rune_motion::Vec2::ZERO);
-    scene_access::set(scene, id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + jump));
-    scene_access::animate(scene, id, prop::OFFSET, to, anim);
+    scene_access::set_mounted(scene, id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + jump));
+    scene_access::animate_mounted(scene, id, prop::OFFSET, to, anim);
     if let Some(v) = speed {
         scene.store_mut().animate_with_velocity(id, prop::OFFSET, to, v, anim);
     }
@@ -394,9 +422,10 @@ impl RuntimeCore {
     ) -> Vec<(usize, f32)> {
         let Self { tree, motion, paint, scene, reduced_motion, .. } = self;
         let ng = apply_geom(tree, taffy);
-        if scan::any_landing_hold_changing(tree, ng, scene, summary, true, *reduced_motion) {
-            let old = tree.old_tree_view(old_scratch, undo);
-            motion.landing_holds(tree, ng, &old, paint.seen(), scene, true, *reduced_motion, held)
+        let old = tree.old_tree_view(old_scratch, undo);
+        let og = tree.prev_geom(taffy);
+        if scan::any_landing_hold_changing(tree, ng, Some((&old, og)), scene, summary, true, *reduced_motion) {
+            motion.landing_holds(tree, ng, &old, og, paint.seen(), scene, true, *reduced_motion, held)
         } else {
             held.clear();
             Vec::new()
@@ -440,8 +469,9 @@ impl RuntimeCore {
     }
 
     #[cold] #[inline(never)]
-    pub(super) fn sync_fit_ride_cold(&mut self, fit: (f32, f32), anchor_unchanged: bool, first: bool, rides_y: &mut Vec<bool>) {
-        scan::sync_fit_ride(&self.tree, &self.commit.virtuals, &mut self.scene, fit.0, fit.1, anchor_unchanged, first, rides_y);
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn sync_fit_ride_cold(&mut self, taffy: &LayoutEngine, old_scratch: &types::OldTreeScratch, undo: &types::CommitUndo, fit: (f32, f32), anchor_unchanged: bool, first: bool, rides_y: &mut Vec<bool>) {
+        scan::sync_fit_ride(&mut self.tree, taffy, old_scratch, undo, &self.commit.virtuals, &mut self.scene, fit.0, fit.1, anchor_unchanged, first, rides_y);
     }
 
     #[cold] #[inline(never)]
@@ -455,6 +485,7 @@ impl RuntimeCore {
         if let Some(pid) = parent_id { spec = spec.parent(pid); }
         exits::sync_transition_motion(scene, id, node);
         scene.insert_delayed(id, spec, mount, node.vis.enter_delay);
+        scene.set_external_slot(id, i as u32);
     }
 
     #[cold] #[inline(never)]
@@ -544,19 +575,19 @@ impl RuntimeCore {
         let old_view = tree.old_tree_view(old_scratch, undo);
         let prev = old.and_then(|o| old_view.old_node(o)?.vis.shape_builder.as_ref()?.link());
         if let Some(prev) = prev {
-            let t = animate.then(|| scene_access::get_at(scene, i, id, P_SHAPE_MIX).unwrap_or(1.0));
+            let t = animate.then(|| scene_access::get_custom(scene, id, P_SHAPE_MIX).unwrap_or(1.0));
             if let Some((start, sign, spring)) = link.retarget(prev, t) {
                 let v = scene.store().velocity(id, P_SHAPE_MIX).unwrap_or(0.0);
-                scene_access::snap(scene, id, P_SHAPE_MIX, start);
+                scene_access::snap_mounted(scene, id, P_SHAPE_MIX, start);
                 scene.animate_with_velocity(id, P_SHAPE_MIX, 1.0, v * sign, spring);
                 if n.vis.reflow_motion { scene.store_mut().mark_reflow(id, P_SHAPE_MIX); }
             }
         }
         if link.active() && (animate || (keep_flight && scene.store().is_reflowing(id, P_SHAPE_MIX))) {
-            let progress = if scene.store().is_animating(id, P_SHAPE_MIX) { scene_access::get_at(scene, i, id, P_SHAPE_MIX) } else { None };
+            let progress = if scene.store().is_animating(id, P_SHAPE_MIX) { scene_access::get_custom(scene, id, P_SHAPE_MIX) } else { None };
             link.sync(progress);
         } else {
-            if scene.store().is_animating(id, P_SHAPE_MIX) { scene_access::snap(scene, id, P_SHAPE_MIX, 1.0); }
+            if scene.store().is_animating(id, P_SHAPE_MIX) { scene_access::snap_mounted(scene, id, P_SHAPE_MIX, 1.0); }
             link.sync(None);
         }
     }
@@ -569,7 +600,7 @@ impl RuntimeCore {
         let mut bits = 0u32;
         let radius_cut = (node.instant_changes() && !riding && !joins) || out_of_sight;
         if radius_cut
-            && scene_access::get_at(scene, i, id, prop::RADIUS).is_some_and(|prev| {
+            && scene.get(id, prop::RADIUS).is_some_and(|prev| {
                 prev.0.iter().zip(node.vis.radii()).any(|(a, b)| (a - b).abs() > 1e-4)
             })
         {
@@ -578,7 +609,7 @@ impl RuntimeCore {
         let opacity_cut = ((node.instant_changes() && !riding) || out_of_sight)
             && !node.live.iter().any(|b| b.property == crate::live::Property::Opacity);
         if opacity_cut
-            && scene_access::get_at(scene, i, id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
+            && scene.get(id, prop::OPACITY).is_some_and(|prev| (prev - node.vis.opacity).abs() > 1e-4)
         {
             bits |= rune_motion::Intent::OPACITY;
         }
@@ -617,27 +648,27 @@ impl RuntimeCore {
             {
                 let lift = sr.map_or([0.0; 2], |(t, _)| t);
                 let to = [node.vis.offset[0] + lift[0], node.vis.offset[1] + lift[1]];
-                let prev = scene_access::get_at(scene, p.idx, p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
+                let prev = scene_access::get_offset_or_zero(scene, p.id);
                 if (prev.x - to[0]).abs() > 1e-4 || (prev.y - to[1]).abs() > 1e-4 {
                     bits |= rune_motion::Intent::POSITION;
                 }
             }
-            if (scene_access::get_at(scene, p.idx, p.id, P_SCALE).unwrap_or(1.0) - node.static_scale).abs() > 1e-4 {
+            if (scene_access::get_custom(scene, p.id, P_SCALE).unwrap_or(1.0) - node.static_scale).abs() > 1e-4 {
                 bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
             }
             if !rotation_playing && !node.live.iter().any(|b| b.property == crate::live::Property::Rotation) {
                 let turn = node.vis.rotate + sr.map_or(0.0, |(_, r)| r);
-                if (scene_access::get_at(scene, p.idx, p.id, prop::ROTATION).unwrap_or(0.0) - turn).abs() > 1e-4 {
+                if (scene.get(p.id, prop::ROTATION).unwrap_or(0.0) - turn).abs() > 1e-4 {
                     bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
                 }
             }
             if !node.live.iter().any(|b| b.property == crate::live::Property::RotateY)
-                && (scene_access::get_at(scene, p.idx, p.id, P_ROTATE_Y).unwrap_or(0.0) - node.vis.rotate_y).abs() > 1e-4
+                && (scene_access::get_custom(scene, p.id, P_ROTATE_Y).unwrap_or(0.0) - node.vis.rotate_y).abs() > 1e-4
             {
                 bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
             }
             if !node.live.iter().any(|b| b.property == crate::live::Property::RotateX)
-                && (scene_access::get_at(scene, p.idx, p.id, P_ROTATE_X).unwrap_or(0.0) - node.vis.rotate_x).abs() > 1e-4
+                && (scene_access::get_custom(scene, p.id, P_ROTATE_X).unwrap_or(0.0) - node.vis.rotate_x).abs() > 1e-4
             {
                 bits |= rune_motion::Intent::POSITION | rune_motion::Intent::SIZE;
             }
@@ -651,21 +682,21 @@ impl RuntimeCore {
             let to = rune_motion::Vec2::new(shift[0] + lift[0], shift[1] + lift[1]);
             if (p.transform_quiet || *reduced_motion) && p.reorder_jump == 0.0 {
                 if p.rest_base_quiet {
-                    scene_access::set(scene, p.id, prop::OFFSET, to);
+                    scene_access::set_mounted(scene, p.id, prop::OFFSET, to);
                 } else {
                     set_or_complete_reduced_scene(scene, p.id, prop::OFFSET, to, rune_motion::Vec2::ZERO, node.vis.offset_motion.as_deref().copied());
                 }
             } else if scene.store().target(p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO) != to {
                 if p.row_jump != 0.0 {
-                    let now = scene_access::get_at(scene, p.idx, p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-                    scene_access::set(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + p.row_jump));
+                    let now = scene_access::get_offset_or_zero(scene, p.id);
+                    scene_access::set_mounted(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(now.x, now.y + p.row_jump));
                     if slid.is_empty() { slid.resize(p.node_count, false); }
                     slid[p.idx] = true;
                 }
                 if let Some([_, axes]) = p.turn {
                     scene.animate_offset_axes(p.id, to, axes);
                 } else {
-                    scene_access::animate(scene, p.id, prop::OFFSET, to, node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
+                    scene_access::animate_mounted(scene, p.id, prop::OFFSET, to, node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
                 }
             } else if p.reorder_jump != 0.0 {
                 slide_reordered_scene(scene, p.id, p.reorder_jump, to, p.anim_l);
@@ -677,9 +708,9 @@ impl RuntimeCore {
             && node.looping.is_none()
             && !node.live.iter().any(|b| b.property == crate::live::Property::Offset)
         {
-            let now = scene_access::get_at(scene, p.idx, p.id, prop::OFFSET).unwrap_or(rune_motion::Vec2::ZERO);
-            scene_access::set(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
-            scene_access::animate(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
+            let now = scene_access::get_offset_or_zero(scene, p.id);
+            scene_access::set_mounted(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(now.x + dx, now.y));
+            scene_access::animate_mounted(scene, p.id, prop::OFFSET, rune_motion::Vec2::new(shift[0], shift[1]), node.vis.offset_motion.as_deref().copied().unwrap_or_else(|| p.spring_l.into()));
             if slid.is_empty() { slid.resize(p.node_count, false); }
             slid[p.idx] = true;
         }
@@ -757,8 +788,15 @@ impl RuntimeCore {
     #[cold] #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn launch_elements_cold(&mut self, taffy: &LayoutEngine, old_scratch: &types::OldTreeScratch, undo: &types::CommitUndo, tx: &Tx, instant: bool, now: f64, tracing: bool) {
-        let old = self.tree.old_tree_view(old_scratch, undo);
-        self.motion.launch_elements(&self.tree, old, &self.paint, &mut self.scene, apply_geom(&self.tree, taffy), &self.commit, tx, instant, now, self.env.scale, self.reduced_motion, tracing);
+        let mut cleared = Vec::new();
+        {
+            let old = self.tree.old_tree_view(old_scratch, undo);
+            self.motion.launch_elements(&self.tree, taffy, old, &self.paint, &mut self.scene, apply_geom(&self.tree, taffy), &self.commit, tx, instant, now, self.env.scale, self.reduced_motion, tracing, &mut cleared);
+        }
+        for s in cleared {
+            self.tree.set_implicit_static(s, false);
+            self.tree.clear_implicit_unpresented(s);
+        }
     }
 
     #[cold] #[inline(never)]

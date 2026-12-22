@@ -841,6 +841,7 @@ fn prune_exited_tail_only_preserves_prefix_and_updates_surviving_exit() {
     assert!(rt.tree.node_index.is_synced_len(present));
 
     // External Scene removal of a present node bumps presence_gen and forces the full rebuild path.
+    rt.core_mut().ensure_scene_mounted_id(keep_b);
     rt.scene.unmount(keep_b);
     rt.prune_exited();
     assert!(!rt.tree.node_index.contains_key(&keep_b));
@@ -952,7 +953,7 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert!(!rt.tree.node_index.contains_key(&host_id), "host must prune after exit finishes");
     assert_eq!(rt.commit.apply_scratch.prefix_present_scene_gen, None);
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
-    assert!(rt.tree.iter_nodes().all(|n| rt.scene.contains(n.id)));
+    assert!(rt.tree.iter_nodes().all(|n| rt.core().scene_contains(n.id)));
 
     // Direct `prune_exited()` right after an instant commit (matching `last_apply_scene_gen`)
     // must also skip tail-only compaction when `host` immediately cascade-unmounts `pop`.
@@ -969,7 +970,7 @@ fn prune_exited_disables_tail_only_when_portal_host_exits() {
     assert_eq!(rt.commit.apply_scratch.last_apply_scene_gen, Some(rt.scene.presence_gen()));
     rt.prune_exited();
     assert!(rt.tree.node_index.is_synced_len(rt.tree.live_len()));
-    assert!(rt.tree.iter_nodes().all(|n| rt.scene.contains(n.id)));
+    assert!(rt.tree.iter_nodes().all(|n| rt.core().scene_contains(n.id)));
 }
 
 #[test]

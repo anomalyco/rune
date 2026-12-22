@@ -480,6 +480,7 @@ impl RuntimeCore {
         let force_prev_update = !prev_reused || !taffy.boxes_clean_since_apply() || scratch.prev_had_zero_inline();
         let (mut next_has_zero_inline, mut any_rect_changed) = (false, false);
         let mut last_vp: (usize, Option<(&crate::el::virtual_list::VirtualList, bool)>) = (usize::MAX, None);
+        let mut to_mount_frames: Vec<(usize, NodeId, MRect, MRect, Option<LayoutAnim>)> = Vec::new();
         let slots = self.tree.slots_slice();
         for (i, n) in self.tree.walk_present_nodes() {
             if update_prev && scratch.has_inline && n.geom_flags.is_zero_box() && !n.deferred_offscreen() {
@@ -508,17 +509,39 @@ impl RuntimeCore {
             let prev_rect = scratch.prev[i].0;
             if nl != prev_rect || before_changed {
                 any_rect_changed = true;
+                let nid = n.id;
                 if animate_reflow {
                     let anim = reflow::reflow_frame_anim(&self.tree, i, &self.commit.virtuals, &self.scene, scene_rect);
-                    scene_access::set_frame(&mut self.scene, n.id, scene_rect, anim);
+                    if self.tree.is_implicit_static(i) {
+                        to_mount_frames.push((i, nid, prev_rect, scene_rect, Some(anim)));
+                    } else {
+                        self.scene.set_frame(nid, scene_rect, anim);
+                    }
+                } else if self.tree.is_implicit_static(i) {
+                    if scene_rect == nl {
+                        crate::runtime::hooks::paint::record_moved_one(&mut self.paint, nid);
+                        if nl.x.to_bits() != prev_rect.x.to_bits() || nl.y.to_bits() != prev_rect.y.to_bits() {
+                            crate::runtime::hooks::paint::record_origin_moved_one(&mut self.paint, nid);
+                        }
+                    } else {
+                        to_mount_frames.push((i, nid, prev_rect, scene_rect, None));
+                    }
                 } else {
-                    scene_access::land_frame(&mut self.scene, n.id, scene_rect);
+                    self.scene.land_frame(nid, scene_rect);
                 }
             }
             if update_prev && (force_prev_update || !types::rect_bits_eq(nl, prev_rect) || !n.geom_flags.is_empty() || taffy.is_box_written(n.taffy)) {
                 scratch.prev[i] = (nl, final_geom.inset(n));
             }
         }
+        for (i, nid, prev_rect, scene_rect, anim) in to_mount_frames {
+            scene_access::ensure_scene_mounted_with_rect(&mut self.tree, &taffy, &mut self.scene, i, prev_rect);
+            match anim {
+                Some(a) => self.scene.set_frame(nid, scene_rect, a),
+                None => self.scene.land_frame(nid, scene_rect),
+            }
+        }
+        let final_geom = types::NodeGeom::with_overrides(&taffy, &self.tree.local_overrides);
         if !animate_reflow {
             for r in reflows.iter().filter(|r| r.instant) {
                 reflow::snap_reflow_chain(&taffy, &self.tree, final_geom, &self.commit.virtuals, &mut self.scene, r.id);
