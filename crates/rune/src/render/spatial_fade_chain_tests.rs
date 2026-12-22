@@ -74,7 +74,7 @@ fn assert_hints_oracle(prev: &[u8], fresh: &[u8], w: u32, hints: &FrameDamageHin
 
 fn new_rt(view: fn(&(), &mut Cx<()>) -> El, size: (f32, f32), scale: f32) -> Runtime<()> {
     let mut rt = Runtime::new((), view, size, Env::new(true, scale));
-    rt.core_mut().reduced_motion = true;
+    rt.set_system_reduced_motion(true);
     rt.frame(0.0);
     rt.frame(1.0 / 60.0);
     rt
@@ -488,7 +488,7 @@ fn chained_scroll_with_fill_and_child_isolates_on_entering_outer_fade() {
         with_spatial_nodes_enabled(enabled, || {
             let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
             rt.set_srgb_blend(true);
-            rt.core_mut().reduced_motion = true;
+            rt.set_system_reduced_motion(true);
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             rt
@@ -584,7 +584,7 @@ fn chained_scroll_fractional_shared_edge_spills_without_double_aa() {
         with_spatial_nodes_enabled(enabled, || {
             let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.5));
             rt.set_srgb_blend(true);
-            rt.core_mut().reduced_motion = true;
+            rt.set_system_reduced_motion(true);
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             // Shift white children past x=10.5 px so SDF coverage is 1.0 and only the clip attenuates.
@@ -661,7 +661,7 @@ fn idle_rest_preserves_chained_fade_isolation_across_paint_keep_and_scroll() {
         with_spatial_nodes_enabled(enabled, || {
             let mut rt = Runtime::new(0u32, desc_fill_view, (200.0, 200.0), Env::new(true, 1.0));
             rt.set_srgb_blend(true);
-            rt.core_mut().reduced_motion = true;
+            rt.set_system_reduced_motion(true);
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             rt
@@ -756,7 +756,7 @@ fn sticky_descendant_inside_chained_clip_fade_tracks_isolation_and_propagation()
         with_spatial_nodes_enabled(enabled, || {
             let mut rt = Runtime::new((), view, (200.0, 200.0), Env::new(true, 1.0));
             rt.set_srgb_blend(true);
-            rt.core_mut().reduced_motion = true;
+            rt.set_system_reduced_motion(true);
             rt.frame(0.0);
             rt.frame(1.0 / 60.0);
             rt
