@@ -2,6 +2,7 @@
 //! plus composite bind-group management for sharp `page.texture`, Direct, and Reduced outputs.
 
 use std::mem::size_of;
+use std::ops::{Bound, Range, RangeBounds};
 use std::sync::Arc;
 
 use rune_alloc::SmallVec;
@@ -13,7 +14,14 @@ use super::{
     TileCaptureSlot,
 };
 
-pub(super) const INITIAL_QUAD_CAP: usize = 64;
+pub(crate) const INITIAL_QUAD_CAP: usize = 64;
+pub(crate) const INITIAL_REDUCED_QUAD_CAP: usize = INITIAL_QUAD_CAP * 3;
+/// Byte alignment for every region inside [`PageVertexSlab`], satisfying
+/// `rune_gpu::VERTEX_ALIGNMENT`, `rune_gpu::COPY_BUFFER_ALIGNMENT`, and 16-byte `vec4` attribute
+/// alignment across DX12, Vulkan, Metal, and WebGPU.
+pub(crate) const VERTEX_SLAB_ALIGN: u64 = 16;
+const INSTANCE_BYTES: u64 = size_of::<Instance>() as u64;
+const QUAD_BYTES: u64 = size_of::<BlurAtlasQuad>() as u64;
 /// Threshold above which parent-composite membership switches from linear scan to `FxHashSet`.
 const PARENT_HASH_THRESHOLD: usize = 16;
 
@@ -113,59 +121,229 @@ fn target_buffer_cap(cap: usize, need: usize, min_cap: usize) -> Option<usize> {
     }
 }
 
+/// Aligned byte sub-region and element capacity for one stream inside [`PageVertexSlab`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct VertexRegion { pub(crate) offset: u64, pub(crate) cap_bytes: u64, pub(crate) cap: usize }
+
+/// Packed layout of the five per-`AtlasPage` vertex streams in a single `VERTEX | COPY_DST` slab.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VertexSlabLayout {
+    pub(crate) capture: VertexRegion, pub(crate) nested: VertexRegion, pub(crate) direct: VertexRegion,
+    pub(crate) reduced: VertexRegion, pub(crate) composite: VertexRegion, pub(crate) total_bytes: u64,
+}
+
+/// Per-stream element counts requested for a frame (`None` keeps the current capacity unchanged,
+/// avoiding shrink/grow thrash on `PageCaptureMode::Skip` or untouched streams).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PageVertexNeeds {
+    pub(crate) capture: Option<usize>, pub(crate) nested: Option<usize>, pub(crate) direct: Option<usize>,
+    pub(crate) reduced: Option<usize>, pub(crate) composite: Option<usize>,
+}
+
+/// Result of planning the next [`VertexSlabLayout`] against a maximum byte budget.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SlabPlan { Unchanged, Resize(VertexSlabLayout), Overflow }
+
 #[inline]
-fn make_vertex_buffer<T>(device: &rune_gpu::Device, cap: usize, label: &'static str) -> rune_staging::OwnedBuffer {
+const fn align_up(value: u64, align: u64) -> Option<u64> {
+    let rem = value % align;
+    if rem == 0 { Some(value) } else { value.checked_add(align - rem) }
+}
+
+#[inline]
+const fn pack_region(cursor: u64, cap: usize, stride: u64) -> Option<(VertexRegion, u64)> {
+    let Some(offset) = align_up(cursor, VERTEX_SLAB_ALIGN) else { return None };
+    let Some(cap_bytes) = (cap as u64).checked_mul(stride) else { return None };
+    let Some(end) = offset.checked_add(cap_bytes) else { return None };
+    Some((VertexRegion { offset, cap_bytes, cap }, end))
+}
+
+#[inline]
+fn next_region_cap(cap: usize, need: Option<usize>, min_cap: usize, optional: bool) -> Option<usize> {
+    let Some(need) = need else { return Some(cap) };
+    if optional && cap == 0 && need == 0 { return Some(0); }
+    match target_buffer_cap(cap, need, min_cap) {
+        Some(next) => Some(next),
+        None if need <= cap => Some(cap),
+        None => None,
+    }
+}
+
+#[inline]
+fn next_caps(cur: [usize; 5], req: [Option<usize>; 5]) -> Option<[usize; 5]> {
+    Some([
+        next_region_cap(cur[0], req[0], INITIAL_QUAD_CAP, false)?,
+        next_region_cap(cur[1], req[1], INITIAL_QUAD_CAP, true)?,
+        next_region_cap(cur[2], req[2], INITIAL_QUAD_CAP, false)?,
+        next_region_cap(cur[3], req[3], INITIAL_REDUCED_QUAD_CAP, true)?,
+        next_region_cap(cur[4], req[4], INITIAL_QUAD_CAP, false)?,
+    ])
+}
+
+const MIN_CAP_BYTES: u64 = (INITIAL_QUAD_CAP as u64) * INSTANCE_BYTES;
+const MIN_DIR_BYTES: u64 = (INITIAL_QUAD_CAP as u64) * QUAD_BYTES;
+const MIN_LAYOUT: VertexSlabLayout = VertexSlabLayout {
+    capture: VertexRegion { offset: 0, cap_bytes: MIN_CAP_BYTES, cap: INITIAL_QUAD_CAP },
+    nested: VertexRegion { offset: MIN_CAP_BYTES, cap_bytes: 0, cap: 0 },
+    direct: VertexRegion { offset: MIN_CAP_BYTES, cap_bytes: MIN_DIR_BYTES, cap: INITIAL_QUAD_CAP },
+    reduced: VertexRegion { offset: MIN_CAP_BYTES + MIN_DIR_BYTES, cap_bytes: 0, cap: 0 },
+    composite: VertexRegion { offset: MIN_CAP_BYTES + MIN_DIR_BYTES, cap_bytes: MIN_CAP_BYTES, cap: INITIAL_QUAD_CAP },
+    total_bytes: MIN_CAP_BYTES + MIN_DIR_BYTES + MIN_CAP_BYTES,
+};
+
+const _: () = {
+    assert!(VERTEX_SLAB_ALIGN >= rune_gpu::COPY_BUFFER_ALIGNMENT && VERTEX_SLAB_ALIGN >= rune_gpu::VERTEX_ALIGNMENT);
+    assert!(VERTEX_SLAB_ALIGN.is_power_of_two() && INSTANCE_BYTES % VERTEX_SLAB_ALIGN == 0 && QUAD_BYTES % VERTEX_SLAB_ALIGN == 0);
+    assert!(MIN_LAYOUT.total_bytes == 21_504);
+    match VertexSlabLayout::from_caps([INITIAL_QUAD_CAP, 0, INITIAL_QUAD_CAP, 0, INITIAL_QUAD_CAP]) {
+        Some(b) => assert!(b.total_bytes == MIN_LAYOUT.total_bytes && b.direct.offset == MIN_LAYOUT.direct.offset && b.composite.offset == MIN_LAYOUT.composite.offset),
+        None => assert!(false),
+    }
+};
+
+impl VertexSlabLayout {
+    /// Packs `[capture, nested, direct, reduced, composite]` capacities into `VERTEX_SLAB_ALIGN`-aligned
+    /// contiguous byte ranges, returning `None` on overflow.
+    #[inline]
+    pub(crate) const fn from_caps(caps: [usize; 5]) -> Option<Self> {
+        let Some((capture, c1)) = pack_region(0, caps[0], INSTANCE_BYTES) else { return None };
+        let Some((nested, c2)) = pack_region(c1, caps[1], INSTANCE_BYTES) else { return None };
+        let Some((direct, c3)) = pack_region(c2, caps[2], QUAD_BYTES) else { return None };
+        let Some((reduced, c4)) = pack_region(c3, caps[3], QUAD_BYTES) else { return None };
+        let Some((composite, c5)) = pack_region(c4, caps[4], INSTANCE_BYTES) else { return None };
+        let Some(total_bytes) = align_up(c5, VERTEX_SLAB_ALIGN) else { return None };
+        Some(Self { capture, nested, direct, reduced, composite, total_bytes })
+    }
+
+    /// Initial layout for a new page (`nested` and `reduced` stay at `0` until first use).
+    #[inline]
+    pub(crate) fn initial(tile_count: usize, max_bytes: u64) -> Self {
+        let quad = tile_count.max(INITIAL_QUAD_CAP).checked_next_power_of_two();
+        let inst = tile_count.saturating_mul(2).max(INITIAL_QUAD_CAP).checked_next_power_of_two();
+        if let (Some(inst_cap), Some(quad_cap)) = (inst, quad)
+            && let Some(layout) = Self::from_caps([inst_cap, 0, quad_cap, 0, quad_cap])
+            && layout.total_bytes <= max_bytes
+        {
+            return layout;
+        }
+        MIN_LAYOUT
+    }
+
+    #[inline]
+    pub(crate) const fn caps(&self) -> [usize; 5] {
+        [self.capture.cap, self.nested.cap, self.direct.cap, self.reduced.cap, self.composite.cap]
+    }
+
+    /// Plans a coordinated grow or 4×-hysteresis shrink across all five streams within `max_bytes`.
+    pub(crate) fn plan_next(&self, needs: PageVertexNeeds, max_bytes: u64) -> SlabPlan {
+        let cur = self.caps();
+        let req = [needs.capture, needs.nested, needs.direct, needs.reduced, needs.composite];
+        let Some(caps) = next_caps(cur, req) else { return SlabPlan::Overflow };
+        if caps == cur { return SlabPlan::Unchanged; }
+        if let Some(next) = Self::from_caps(caps) && next.total_bytes <= max_bytes {
+            return SlabPlan::Resize(next);
+        }
+        // Retry with unrounded floors when power-of-two rounding overshoots `max_bytes`.
+        let opt = |c: usize, n: usize, floor: usize| if c == 0 && n == 0 { 0 } else { n.max(floor) };
+        let exact = [
+            req[0].map_or(cur[0], |n| n.max(INITIAL_QUAD_CAP)),
+            req[1].map_or(cur[1], |n| opt(cur[1], n, INITIAL_QUAD_CAP)),
+            req[2].map_or(cur[2], |n| n.max(INITIAL_QUAD_CAP)),
+            req[3].map_or(cur[3], |n| opt(cur[3], n, INITIAL_REDUCED_QUAD_CAP)),
+            req[4].map_or(cur[4], |n| n.max(INITIAL_QUAD_CAP)),
+        ];
+        match Self::from_caps(exact) {
+            Some(next) if next.total_bytes <= max_bytes => {
+                if exact == cur { SlabPlan::Unchanged } else { SlabPlan::Resize(next) }
+            }
+            _ => SlabPlan::Overflow,
+        }
+    }
+}
+
+#[inline]
+fn make_vertex_slab_buffer(device: &rune_gpu::Device, size: u64) -> rune_staging::OwnedBuffer {
     rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-        label: Some(label),
-        size: cap.saturating_mul(size_of::<T>()) as u64,
+        label: Some("blur atlas vertex slab"),
+        size,
         usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     }))
 }
 
-/// Grows or shrinks (4× hysteresis) a vertex buffer only when the caller is about to overwrite it.
-#[inline]
-pub(super) fn resize_vertex_buffer<T>(
-    device: &rune_gpu::Device,
-    buf: &mut rune_staging::OwnedBuffer,
-    cap: &mut usize,
-    need: usize,
-    min_cap: usize,
-    label: &'static str,
-) {
-    let Some(next_cap) = target_buffer_cap(*cap, need, min_cap) else {
-        return;
-    };
-    *buf = make_vertex_buffer::<T>(device, next_cap, label);
-    *cap = next_cap;
-}
+/// Owns a single `VERTEX | COPY_DST` [`rune_staging::OwnedBuffer`] backing all five vertex streams
+/// of an [`AtlasPage`] (`capture`, `nested`, `direct`, `reduced`, and `composite`).
+pub(crate) struct PageVertexSlab { buffer: rune_staging::OwnedBuffer, pub(crate) layout: VertexSlabLayout }
 
-/// Lazily allocates an optional vertex buffer on the first non-empty write, then applies the same
-/// 4× grow/shrink hysteresis as [`resize_vertex_buffer`].
-#[inline]
-pub(super) fn resize_opt_vertex_buffer<'a, T>(
-    device: &rune_gpu::Device,
-    buf: &'a mut Option<rune_staging::OwnedBuffer>,
-    cap: &mut usize,
-    need: usize,
-    min_cap: usize,
-    label: &'static str,
-) -> Option<&'a rune_staging::OwnedBuffer> {
-    if need == 0 {
-        if let Some(existing) = buf.as_mut() {
-            resize_vertex_buffer::<T>(device, existing, cap, 0, min_cap, label);
-        }
-        return None;
+impl PageVertexSlab {
+    #[inline]
+    pub(crate) fn new(device: &rune_gpu::Device, tile_count: usize) -> Self {
+        let layout = VertexSlabLayout::initial(tile_count, device.limits().max_buffer_size.min(u64::from(u32::MAX)));
+        Self { buffer: make_vertex_slab_buffer(device, layout.total_bytes), layout }
     }
-    match buf {
-        Some(existing) => resize_vertex_buffer::<T>(device, existing, cap, need, min_cap, label),
-        None => {
-            let next_cap = target_buffer_cap(0, need, min_cap)?;
-            *buf = Some(make_vertex_buffer::<T>(device, next_cap, label));
-            *cap = next_cap;
-        }
+
+    #[inline] pub(crate) fn buffer(&self) -> &rune_gpu::Buffer { &self.buffer }
+    #[inline] pub(crate) fn size(&self) -> u64 { self.buffer().size() }
+
+    /// Reallocates the slab once when any updated stream grows or crosses its 4× shrink floor.
+    /// Returns `true` when replaced (callers must re-upload all live retained streams).
+    #[inline]
+    pub(crate) fn ensure(&mut self, device: &rune_gpu::Device, needs: PageVertexNeeds) -> bool {
+        let max_bytes = device.limits().max_buffer_size.min(u64::from(u32::MAX));
+        let SlabPlan::Resize(next) = self.layout.plan_next(needs, max_bytes) else { return false };
+        // `OwnedBuffer::drop` leaves native refcounted handles to in-flight encoders and defers
+        // WebGPU destruction past active tracked encoders on `wasm32`.
+        self.buffer = make_vertex_slab_buffer(device, next.total_bytes);
+        self.layout = next;
+        true
     }
-    buf.as_ref()
+
+    #[inline]
+    fn write_region<T: bytemuck::Pod>(&self, staging: &rune_staging::Staging, region: VertexRegion, data: &[T]) -> bool {
+        if data.is_empty() { return true; }
+        if data.len() > region.cap { return false; }
+        let bytes = bytemuck::cast_slice(data);
+        let byte_len = bytes.len() as u64;
+        let buffer = self.buffer();
+        if byte_len > region.cap_bytes || region.offset.checked_add(byte_len).is_none_or(|end| end > buffer.size()) {
+            return false;
+        }
+        staging.write_buffer(buffer, region.offset, bytes);
+        true
+    }
+
+    #[inline] pub(super) fn write_capture(&self, s: &rune_staging::Staging, d: &[Instance]) -> bool { self.write_region(s, self.layout.capture, d) }
+    #[inline] pub(super) fn write_nested(&self, s: &rune_staging::Staging, d: &[Instance]) -> bool { self.write_region(s, self.layout.nested, d) }
+    #[inline] pub(super) fn write_direct(&self, s: &rune_staging::Staging, d: &[BlurAtlasQuad]) -> bool { self.write_region(s, self.layout.direct, d) }
+    #[inline] pub(super) fn write_reduced(&self, s: &rune_staging::Staging, d: &[BlurAtlasQuad]) -> bool { self.write_region(s, self.layout.reduced, d) }
+    #[inline] pub(super) fn write_composite(&self, s: &rune_staging::Staging, d: &[Instance]) -> bool { self.write_region(s, self.layout.composite, d) }
+
+    #[inline]
+    fn slice_region(&self, region: VertexRegion, stride: u64, start: u64, end: u64) -> Option<rune_gpu::BufferSlice<'_>> {
+        if start >= end || end > region.cap as u64 { return None; }
+        let byte_start = region.offset.checked_add(start.checked_mul(stride)?)?;
+        let byte_end = region.offset.checked_add(end.checked_mul(stride)?)?;
+        let region_end = region.offset.checked_add(region.cap_bytes)?;
+        let buffer = self.buffer();
+        if byte_end > region_end || byte_end > buffer.size() { return None; }
+        Some(buffer.slice(byte_start..byte_end))
+    }
+
+    #[inline]
+    pub(crate) fn capture_slice<R: RangeBounds<u32>>(&self, range: R) -> Option<rune_gpu::BufferSlice<'_>> {
+        let start = match range.start_bound() {
+            Bound::Included(&s) => u64::from(s), Bound::Excluded(&s) => u64::from(s).checked_add(1)?, Bound::Unbounded => 0,
+        };
+        let end = match range.end_bound() {
+            Bound::Included(&e) => u64::from(e).checked_add(1)?, Bound::Excluded(&e) => u64::from(e), Bound::Unbounded => self.layout.capture.cap as u64,
+        };
+        self.slice_region(self.layout.capture, INSTANCE_BYTES, start, end)
+    }
+
+    #[inline] pub(crate) fn nested_slice(&self, idx: u32) -> Option<rune_gpu::BufferSlice<'_>> { let s = u64::from(idx); self.slice_region(self.layout.nested, INSTANCE_BYTES, s, s.checked_add(1)?) }
+    #[inline] pub(crate) fn direct_slice(&self, count: u32) -> Option<rune_gpu::BufferSlice<'_>> { self.slice_region(self.layout.direct, QUAD_BYTES, 0, u64::from(count)) }
+    #[inline] pub(crate) fn reduced_slice(&self, r: Range<u32>) -> Option<rune_gpu::BufferSlice<'_>> { self.slice_region(self.layout.reduced, QUAD_BYTES, u64::from(r.start), u64::from(r.end)) }
+    #[inline] pub(crate) fn composite_slice(&self, r: Range<u32>) -> Option<rune_gpu::BufferSlice<'_>> { self.slice_region(self.layout.composite, INSTANCE_BYTES, u64::from(r.start), u64::from(r.end)) }
 }
 
 /// Shrinks `v` with 4× hysteresis once its capacity reaches 4× its rounded floor.
@@ -496,26 +674,7 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
                 crate::layer_blur::uniform_slot_offset(1, pass_uniform_stride),
             ),
         ];
-        let quad_cap = tile_count.max(INITIAL_QUAD_CAP).next_power_of_two();
-        let inst_cap = (tile_count * 2).max(INITIAL_QUAD_CAP).next_power_of_two();
-        let capture_instances = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas capture instances"),
-            size: (inst_cap * size_of::<Instance>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let direct_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas direct quads"),
-            size: (quad_cap * size_of::<BlurAtlasQuad>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
-        let composite_quads = rune_staging::OwnedBuffer::from(device.create_buffer(&rune_gpu::BufferDescriptor {
-            label: Some("blur atlas composite quads"),
-            size: (quad_cap * size_of::<Instance>()) as u64,
-            usage: rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        }));
+        let vertices = PageVertexSlab::new(device, tile_count);
         let main_composite = Self::bind_group(
             device,
             &self.bind_layout,
@@ -542,10 +701,7 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             reduced_scratch_gen: 0,
             capture,
             tile_slots: Vec::new(),
-            capture_instances,
-            capture_instances_cap: inst_cap,
-            nested_quads: None,
-            nested_quads_cap: 0,
+            vertices,
             capture_cmds: Vec::new(),
             capture_mode: PageCaptureMode::Full,
             skip_blur: false,
@@ -563,12 +719,6 @@ impl LayersBlurAtlasRebindSuperFxExt for crate::Renderer {
             primary_gen: 0,
             work_h_bind: None,
             work_gen: 0,
-            direct_quads,
-            direct_quads_cap: quad_cap,
-            reduced_quads: None,
-            reduced_quads_cap: 0,
-            composite_quads,
-            composite_quads_cap: quad_cap,
             main_composite,
             parent_composites: Vec::new(),
             direct_main_composite: None,

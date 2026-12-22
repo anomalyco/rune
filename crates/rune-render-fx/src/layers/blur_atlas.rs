@@ -212,7 +212,7 @@ impl TileCaptureSlot {
 /// One ordered draw command inside an atlas page's Pass 0 capture.
 #[derive(Clone, Copy, Debug)]
 pub enum CaptureCmd {
-    /// Draws translated plain instances `range.0..range.1` from `page.capture_instances`.
+    /// Draws translated plain instances `range.0..range.1` from `page.vertices`.
     Plain {
         bind: BatchBind,
         scissor: [u32; 4],
@@ -288,10 +288,8 @@ pub struct AtlasPage {
     pub reduced_scratch_gen: u64,
     pub capture: AtlasCaptureSlot,
     pub tile_slots: Vec<Option<TileCaptureSlot>>,
-    pub capture_instances: rune_staging::OwnedBuffer,
-    pub capture_instances_cap: usize,
-    pub nested_quads: Option<rune_staging::OwnedBuffer>,
-    pub nested_quads_cap: usize,
+    /// Single packed vertex buffer (`capture`, `nested`, `direct`, `reduced`, `composite`).
+    pub(crate) vertices: rebind::PageVertexSlab,
     pub capture_cmds: Vec<CaptureCmd>,
     pub capture_mode: PageCaptureMode,
     pub skip_blur: bool,
@@ -313,12 +311,6 @@ pub struct AtlasPage {
     /// Reduced H reading `ScratchPool::work` with `pass_uniforms` slot 2 (exclusive mode).
     pub work_h_bind: Option<rune_gpu::BindGroup>,
     pub work_gen: u64,
-    pub direct_quads: rune_staging::OwnedBuffer,
-    pub direct_quads_cap: usize,
-    pub reduced_quads: Option<rune_staging::OwnedBuffer>,
-    pub reduced_quads_cap: usize,
-    pub composite_quads: rune_staging::OwnedBuffer,
-    pub composite_quads_cap: usize,
     pub main_composite: rune_gpu::BindGroup,
     pub parent_composites: Vec<((u64, u32), rune_gpu::BindGroup)>,
     pub direct_main_composite: Option<rune_gpu::BindGroup>,
@@ -766,13 +758,7 @@ impl BlurAtlasState {
                 + u32::from(p.reduced_scratch.is_some());
             out.kind_mut(kind).add(p.texture_bytes(), tex_count);
             out.kind_mut(K::UniformBuffers).add(p.pass_uniforms.size(), 1);
-            let v_bytes = p.capture_instances.size()
-                .saturating_add(p.nested_quads.as_ref().map_or(0, |b| b.size()))
-                .saturating_add(p.direct_quads.size())
-                .saturating_add(p.reduced_quads.as_ref().map_or(0, |b| b.size()))
-                .saturating_add(p.composite_quads.size());
-            let v_count = 3 + u32::from(p.nested_quads.is_some()) + u32::from(p.reduced_quads.is_some());
-            out.kind_mut(K::InstanceBuffers).add(v_bytes, v_count);
+            out.kind_mut(K::InstanceBuffers).add(p.vertices.size(), 1);
         }
     }
 }

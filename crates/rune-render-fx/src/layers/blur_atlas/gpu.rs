@@ -9,8 +9,7 @@ use super::super::plan::{Disposition, rect_of};
 use super::super::*;
 use super::capture::{find_matching_occupied, tiles_overlap};
 use super::rebind::{
-    INITIAL_QUAD_CAP, resize_opt_vertex_buffer, resize_vertex_buffer, scratch_size_fits,
-    trim_vec_cap,
+    INITIAL_QUAD_CAP, INITIAL_REDUCED_QUAD_CAP, PageVertexNeeds, scratch_size_fits, trim_vec_cap,
 };
 use super::{
     ActiveAtlasTile, BlurAtlasPlan, BlurAtlasQuad, BlurCompositeSource, BlurPassUniform, BlurTier,
@@ -595,97 +594,19 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
             page.reduced_extent = new_reduced_extent;
             page.reduced_count = scratch.red_pre.len() as u32;
 
-            if !instances_bytes_eq(&page.last_composite_quads, &scratch.comp_scratch) {
-                resize_vertex_buffer::<Instance>(
-                    device, &mut page.composite_quads, &mut page.composite_quads_cap,
-                    scratch.comp_scratch.len(), INITIAL_QUAD_CAP, "blur atlas composite quads",
-                );
-                if !scratch.comp_scratch.is_empty() {
-                    staging.write_buffer(
-                        &page.composite_quads,
-                        0,
-                        bytemuck::cast_slice(&scratch.comp_scratch),
-                    );
-                }
+            let comp_changed = !instances_bytes_eq(&page.last_composite_quads, &scratch.comp_scratch);
+            let run_capture = capture_mode != PageCaptureMode::Skip;
+            if comp_changed {
                 page.last_composite_quads.clear();
                 page.last_composite_quads.extend_from_slice(&scratch.comp_scratch);
                 trim_vec_cap(&mut page.last_composite_quads, INITIAL_QUAD_CAP);
             }
-
-            if capture_mode != PageCaptureMode::Skip {
-                if capture_mode == PageCaptureMode::Full {
-                    page.occupied_tiles.clear();
-                }
-                for (si, tile) in packed.tiles.iter().enumerate() {
-                    if scratch.tile_dirty[si] {
-                        let (csig, imask, _) = scratch.tile_sigs[si];
-                        page.occupied_tiles.push(CapturedTileRecord {
-                            atlas_pos: tile.atlas_pos,
-                            size: tile.size,
-                            captured_rect: tile.capture_rect,
-                            capture_sig: csig,
-                            image_mask: imask,
-                        });
-                    }
-                }
-                trim_vec_cap(&mut page.occupied_tiles, INITIAL_QUAD_CAP);
-                resize_vertex_buffer::<Instance>(
-                    device, &mut page.capture_instances, &mut page.capture_instances_cap,
-                    scratch.capture_inst_scratch.len(), INITIAL_QUAD_CAP, "blur atlas capture instances",
-                );
-                if !scratch.capture_inst_scratch.is_empty() {
-                    staging.write_buffer(
-                        &page.capture_instances,
-                        0,
-                        bytemuck::cast_slice(&scratch.capture_inst_scratch),
-                    );
-                }
-                if let Some(buf) = resize_opt_vertex_buffer::<Instance>(
-                    device, &mut page.nested_quads, &mut page.nested_quads_cap,
-                    scratch.nested_quad_scratch.len(), INITIAL_QUAD_CAP, "blur atlas nested quads",
-                ) {
-                    staging.write_buffer(buf, 0, bytemuck::cast_slice(&scratch.nested_quad_scratch));
-                }
-            }
-
-            // `page.texture` is 100% immutable across every blur tier and configuration!
-            page.capture_valid = true;
-            page.rendered_fade_stops = fade_stops;
-            page.rendered_image_mask = page_image_mask;
-
-            let will_encode_blur = !can_skip_blur && (page.direct_count > 0 || page.reduced_count > 0);
-            if capture_mode != PageCaptureMode::Skip || will_encode_blur {
-                page.encoded_lost_gen = ctx.lost_gen;
-                page.encoded_error_gen = ctx.error_gen;
-                page.encode_sync.invalidate();
-            }
-
-            // Upload Direct-H quad + uniform only when changed (always 1 pass!).
-            let mut added_writes = 0usize;
             if !direct_same {
-                resize_vertex_buffer::<BlurAtlasQuad>(
-                    device, &mut page.direct_quads, &mut page.direct_quads_cap,
-                    scratch.direct_scratch.len(), INITIAL_QUAD_CAP, "blur atlas direct quads",
-                );
-                if !scratch.direct_scratch.is_empty() {
-                    staging.write_buffer(
-                        &page.direct_quads,
-                        0,
-                        bytemuck::cast_slice(&scratch.direct_scratch),
-                    );
-                    let dh = BlurPassUniform {
-                        config: [page.direct_extent[0] as f32, page.direct_extent[1] as f32, 0.0, 0.0],
-                    };
-                    staging.write_buffer(&page.pass_uniforms, 0, bytemuck::bytes_of(&dh));
-                    added_writes += 1;
-                }
                 page.last_direct_quads.clear();
                 page.last_direct_quads.extend_from_slice(&scratch.direct_scratch);
                 trim_vec_cap(&mut page.last_direct_quads, INITIAL_QUAD_CAP);
                 page.last_direct_extent = new_direct_extent;
             }
-
-            // Upload Reduced Pre/H/V quads + uniforms only when changed (always 3 passes!).
             if !reduced_same {
                 page.last_reduced_quads.clear();
                 let total_red = scratch.red_pre.len() + scratch.red_h.len() + scratch.red_v.len();
@@ -693,21 +614,91 @@ impl LayersBlurAtlasGpuFxExt for crate::Renderer {
                 page.last_reduced_quads.extend_from_slice(&scratch.red_pre);
                 page.last_reduced_quads.extend_from_slice(&scratch.red_h);
                 page.last_reduced_quads.extend_from_slice(&scratch.red_v);
-                trim_vec_cap(&mut page.last_reduced_quads, INITIAL_QUAD_CAP * 3);
+                trim_vec_cap(&mut page.last_reduced_quads, INITIAL_REDUCED_QUAD_CAP);
                 page.last_reduced_extent = new_reduced_extent;
-                if let Some(buf) = resize_opt_vertex_buffer::<BlurAtlasQuad>(
-                    device, &mut page.reduced_quads, &mut page.reduced_quads_cap,
-                    total_red, INITIAL_QUAD_CAP * 3, "blur atlas reduced quads",
-                ) {
-                    staging.write_buffer(buf, 0, bytemuck::cast_slice(&page.last_reduced_quads));
-                    let rw = page.reduced_extent[0] as f32;
-                    let rh = page.reduced_extent[1] as f32;
-                    let u_pre = BlurPassUniform { config: [rw, rh, 2.0, 0.0] };
-                    let u_rh = BlurPassUniform { config: [rw, rh, 0.0, 0.0] };
-                    let u_rv = BlurPassUniform { config: [rw, rh, 1.0, 0.0] };
-                    write_reduced_pass_uniforms(staging, &page.pass_uniforms, page.pass_uniform_stride, [u_pre, u_rh, u_rv]);
-                    added_writes += 3;
+            }
+            let reallocated = page.vertices.ensure(
+                device,
+                PageVertexNeeds {
+                    capture: run_capture.then_some(scratch.capture_inst_scratch.len()),
+                    nested: run_capture.then_some(scratch.nested_quad_scratch.len()),
+                    direct: (!direct_same).then_some(page.last_direct_quads.len()),
+                    reduced: (!reduced_same).then_some(page.last_reduced_quads.len()),
+                    composite: comp_changed.then_some(page.last_composite_quads.len()),
+                },
+            );
+            let capture_ok = if run_capture {
+                if page.vertices.write_capture(staging, &scratch.capture_inst_scratch)
+                    && page.vertices.write_nested(staging, &scratch.nested_quad_scratch)
+                {
+                    if capture_mode == PageCaptureMode::Full {
+                        page.occupied_tiles.clear();
+                    }
+                    for (si, tile) in packed.tiles.iter().enumerate() {
+                        if scratch.tile_dirty[si] {
+                            let (csig, imask, _) = scratch.tile_sigs[si];
+                            page.occupied_tiles.push(CapturedTileRecord {
+                                atlas_pos: tile.atlas_pos,
+                                size: tile.size,
+                                captured_rect: tile.capture_rect,
+                                capture_sig: csig,
+                                image_mask: imask,
+                            });
+                        }
+                    }
+                    trim_vec_cap(&mut page.occupied_tiles, INITIAL_QUAD_CAP);
+                    true
+                } else {
+                    page.capture_cmds.clear();
+                    page.occupied_tiles.clear();
+                    false
                 }
+            } else {
+                true
+            };
+            if reallocated || comp_changed {
+                page.vertices.write_composite(staging, &page.last_composite_quads);
+            }
+            let direct_ok = if reallocated || !direct_same {
+                page.vertices.write_direct(staging, &page.last_direct_quads)
+            } else {
+                false
+            };
+            let reduced_ok = if reallocated || !reduced_same {
+                page.vertices.write_reduced(staging, &page.last_reduced_quads)
+            } else {
+                false
+            };
+
+            // `page.texture` is 100% immutable across every blur tier and configuration!
+            page.capture_valid = capture_ok;
+            page.rendered_fade_stops = fade_stops;
+            page.rendered_image_mask = page_image_mask;
+
+            let will_encode_blur = !can_skip_blur && (page.direct_count > 0 || page.reduced_count > 0);
+            if run_capture || will_encode_blur {
+                page.encoded_lost_gen = ctx.lost_gen;
+                page.encoded_error_gen = ctx.error_gen;
+                page.encode_sync.invalidate();
+            }
+
+            // Upload blur pass uniforms only when their stream changed (`pass_uniforms` is separate).
+            let mut added_writes = 0usize;
+            if !direct_same && direct_ok && !page.last_direct_quads.is_empty() {
+                let dh = BlurPassUniform {
+                    config: [page.direct_extent[0] as f32, page.direct_extent[1] as f32, 0.0, 0.0],
+                };
+                staging.write_buffer(&page.pass_uniforms, 0, bytemuck::bytes_of(&dh));
+                added_writes += 1;
+            }
+            if !reduced_same && reduced_ok && !page.last_reduced_quads.is_empty() {
+                let rw = page.reduced_extent[0] as f32;
+                let rh = page.reduced_extent[1] as f32;
+                let u_pre = BlurPassUniform { config: [rw, rh, 2.0, 0.0] };
+                let u_rh = BlurPassUniform { config: [rw, rh, 0.0, 0.0] };
+                let u_rv = BlurPassUniform { config: [rw, rh, 1.0, 0.0] };
+                write_reduced_pass_uniforms(staging, &page.pass_uniforms, page.pass_uniform_stride, [u_pre, u_rh, u_rv]);
+                added_writes += 3;
             }
             page.last_tier_mask = tier_mask;
             let need_primary_v = page.reduced_count > 0;
