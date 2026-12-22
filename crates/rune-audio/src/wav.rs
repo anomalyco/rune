@@ -5,6 +5,10 @@
 //! µ-law subformat GUIDs). Unknown chunks are skipped with RIFF's even-byte pad handling, and
 //! `data` chunks may appear before `fmt `.
 
+#[cfg(test)]
+#[path = "pcm_fast_tests.rs"]
+mod pcm_fast_tests;
+
 use alloc::vec::Vec;
 use core::mem::size_of;
 
@@ -22,6 +26,8 @@ const RF64_SENTINEL: u32 = 0xFFFF_FFFF;
 const DS64_HEADER_LEN: usize = 28;
 const DS64_ENTRY_LEN: usize = 12;
 const MAX_DS64_ENTRIES: usize = 65_536;
+/// Stack-tile size in samples and minimum 8-bit sample count to populate a stack LUT.
+const PCM_TILE: usize = 256;
 
 /// `KSDATAFORMAT_SUBTYPE_PCM` (`00000001-0000-0010-8000-00aa00389b71`).
 const SUBTYPE_PCM: [u8; 16] = [
@@ -260,74 +266,119 @@ pub fn decode_wav_into(
 
     let stride = usize::from(info.block_align);
     let channels = usize::from(info.channels);
-    let frames = parsed.data.chunks_exact(stride);
+    let data = parsed.data;
 
     match (info.encoding, info.bits_per_sample) {
-        (WavEncoding::Pcm, 8) => {
-            for frame in frames {
-                for &b in &frame[..channels] {
-                    out.push((f32::from(b) - 128.0) * (1.0 / 128.0));
-                }
-            }
-        }
-        (WavEncoding::Pcm, 16) => {
-            for frame in frames {
-                for s in frame[..channels * 2].chunks_exact(2) {
-                    let v = i16::from_le_bytes([s[0], s[1]]);
-                    out.push(f32::from(v) * (1.0 / 32_768.0));
-                }
-            }
-        }
-        (WavEncoding::Pcm, 24) => {
-            for frame in frames {
-                for s in frame[..channels * 3].chunks_exact(3) {
-                    let raw = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
-                    out.push((raw as f32) * (1.0 / 8_388_608.0));
-                }
-            }
-        }
-        (WavEncoding::Pcm, 32) => {
-            for frame in frames {
-                for s in frame[..channels * 4].chunks_exact(4) {
-                    let v = i32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                    out.push((f64::from(v) * (1.0 / 2_147_483_648.0)) as f32);
-                }
-            }
-        }
-        (WavEncoding::IeeeFloat, 32) => {
-            for frame in frames {
-                for s in frame[..channels * 4].chunks_exact(4) {
-                    let v = f32::from_le_bytes([s[0], s[1], s[2], s[3]]);
-                    out.push(sanitize_f32(v));
-                }
-            }
-        }
-        (WavEncoding::IeeeFloat, 64) => {
-            for frame in frames {
-                for s in frame[..channels * 8].chunks_exact(8) {
-                    let v = f64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
-                    out.push(sanitize_f64(v));
-                }
-            }
-        }
-        (WavEncoding::Alaw, 8) => {
-            for frame in frames {
-                for &b in &frame[..channels] {
-                    out.push(f32::from(decode_alaw(b)) * (1.0 / 32_768.0));
-                }
-            }
-        }
-        (WavEncoding::Mulaw, 8) => {
-            for frame in frames {
-                for &b in &frame[..channels] {
-                    out.push(f32::from(decode_mulaw(b)) * (1.0 / 32_768.0));
-                }
-            }
-        }
+        (WavEncoding::Pcm, 8) => decode_wav_u8(data, stride, channels, total_samples, out, |b| (f32::from(b) - 128.0) * (1.0 / 128.0)),
+        (WavEncoding::Pcm, 16) => decode_wav_samples(data, stride, channels, out, sample_i16_le),
+        (WavEncoding::Pcm, 24) => decode_wav_samples(data, stride, channels, out, sample_i24_le),
+        (WavEncoding::Pcm, 32) => decode_wav_samples(data, stride, channels, out, sample_i32_le),
+        (WavEncoding::IeeeFloat, 32) => decode_wav_samples(data, stride, channels, out, |s| sanitize_f32(f32::from_le_bytes(s))),
+        (WavEncoding::IeeeFloat, 64) => decode_wav_samples(data, stride, channels, out, |s| sanitize_f64(f64::from_le_bytes(s))),
+        (WavEncoding::Alaw, 8) => decode_wav_u8(data, stride, channels, total_samples, out, |b| f32::from(decode_alaw(b)) * (1.0 / 32_768.0)),
+        (WavEncoding::Mulaw, 8) => decode_wav_u8(data, stride, channels, total_samples, out, |b| f32::from(decode_mulaw(b)) * (1.0 / 32_768.0)),
         _ => return Err(AudioError::UnsupportedFormat),
     }
 
     Ok(info)
+}
+
+/// Decodes contiguous `N`-byte samples into `out` in `PCM_TILE`-sample stack tiles.
+pub(crate) fn decode_flat_tiled<const N: usize, F: FnMut([u8; N]) -> f32>(
+    data: &[u8],
+    out: &mut Vec<f32>,
+    mut decode: F,
+) {
+    let chunks = data.as_chunks::<N>().0;
+    if chunks.is_empty() {
+        return;
+    }
+    let mut tile = [0.0f32; PCM_TILE];
+    for block in chunks.chunks(PCM_TILE) {
+        for (dst, &bytes) in tile.iter_mut().zip(block) {
+            *dst = decode(bytes);
+        }
+        out.extend_from_slice(&tile[..block.len()]);
+    }
+}
+
+/// Decodes contiguous 8-bit samples via a stack LUT (zero static `.rodata`) when `>= PCM_TILE`.
+pub(crate) fn decode_flat_u8<F: Fn(u8) -> f32>(data: &[u8], out: &mut Vec<f32>, decode: F) {
+    if data.len() >= PCM_TILE {
+        let lut = build_u8_lut(decode);
+        decode_flat_u8_lut(data, &lut, out);
+    } else {
+        decode_flat_tiled(data, out, |[b]: [u8; 1]| decode(b));
+    }
+}
+
+fn decode_wav_samples<const N: usize, F: FnMut([u8; N]) -> f32>(
+    data: &[u8], stride: usize, channels: usize, out: &mut Vec<f32>, decode: F,
+) {
+    let frame_bytes = channels * N;
+    if stride == frame_bytes {
+        decode_flat_tiled(&data[..(data.len() / stride) * stride], out, decode);
+    } else {
+        decode_strided_tiled(data, stride, frame_bytes, out, decode);
+    }
+}
+
+fn decode_wav_u8<F: Fn(u8) -> f32>(
+    data: &[u8], stride: usize, channels: usize, total: usize, out: &mut Vec<f32>, decode: F,
+) {
+    if stride == channels {
+        decode_flat_u8(&data[..(data.len() / stride) * stride], out, decode);
+    } else if total >= PCM_TILE {
+        let lut = build_u8_lut(decode);
+        decode_strided_u8_lut(data, stride, channels, &lut, out);
+    } else {
+        decode_strided_tiled(data, stride, channels, out, |[b]: [u8; 1]| decode(b));
+    }
+}
+
+fn decode_strided_tiled<const N: usize, F: FnMut([u8; N]) -> f32>(
+    data: &[u8], stride: usize, frame_bytes: usize, out: &mut Vec<f32>, mut decode: F,
+) {
+    if data.len() < stride {
+        return;
+    }
+    let mut tile = [0.0f32; PCM_TILE];
+    let mut filled = 0usize;
+    for frame in data.chunks_exact(stride) {
+        let mut rem = frame[..frame_bytes].as_chunks::<N>().0;
+        while !rem.is_empty() {
+            let take = rem.len().min(PCM_TILE - filled);
+            let (head, tail) = rem.split_at(take);
+            for (dst, &bytes) in tile[filled..filled + take].iter_mut().zip(head) {
+                *dst = decode(bytes);
+            }
+            filled += take;
+            rem = tail;
+            if filled == PCM_TILE {
+                out.extend_from_slice(&tile);
+                filled = 0;
+            }
+        }
+    }
+    if filled > 0 {
+        out.extend_from_slice(&tile[..filled]);
+    }
+}
+
+fn build_u8_lut<F: Fn(u8) -> f32>(decode: F) -> [f32; 256] {
+    let mut lut = [0.0f32; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = decode(i as u8);
+    }
+    lut
+}
+
+fn decode_flat_u8_lut(data: &[u8], lut: &[f32; 256], out: &mut Vec<f32>) {
+    decode_flat_tiled(data, out, |[b]: [u8; 1]| lut[usize::from(b)]);
+}
+
+fn decode_strided_u8_lut(data: &[u8], stride: usize, frame_bytes: usize, lut: &[f32; 256], out: &mut Vec<f32>) {
+    decode_strided_tiled(data, stride, frame_bytes, out, |[b]: [u8; 1]| lut[usize::from(b)]);
 }
 
 fn parse_container<'a>(bytes: &'a [u8], limits: &DecodeLimits) -> Result<ParsedWav<'a>, AudioError> {
@@ -542,7 +593,23 @@ fn parse_fmt(payload: &[u8]) -> Result<WavFmt, AudioError> {
 }
 
 #[inline]
-fn sanitize_f32(v: f32) -> f32 {
+pub(crate) fn sample_i16_le(s: [u8; 2]) -> f32 {
+    f32::from(i16::from_le_bytes(s)) * (1.0 / 32_768.0)
+}
+
+#[inline]
+pub(crate) fn sample_i24_le(s: [u8; 3]) -> f32 {
+    let raw = i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+    (raw as f32) * (1.0 / 8_388_608.0)
+}
+
+#[inline]
+pub(crate) fn sample_i32_le(s: [u8; 4]) -> f32 {
+    (f64::from(i32::from_le_bytes(s)) * (1.0 / 2_147_483_648.0)) as f32
+}
+
+#[inline]
+pub(crate) fn sanitize_f32(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
