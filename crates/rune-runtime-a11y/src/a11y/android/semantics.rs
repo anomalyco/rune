@@ -498,11 +498,13 @@ fn selection_mode_for_container(role: Role, node: &Node) -> i32 {
     }
 }
 
-fn collect_table_rows(
+fn count_table_rows_and_cols(
     children: &[NodeId],
     tree: &A11yTree,
     focus: Option<NodeId>,
-    out: &mut Vec<NodeId>,
+    count_cols: bool,
+    row_count: &mut usize,
+    max_cols: &mut usize,
 ) {
     for &cid in children {
         let Some(child) = tree.entry(cid).map(|e| &e.node) else {
@@ -512,9 +514,21 @@ fn collect_table_rows(
             continue;
         }
         match child.role() {
-            Role::Row => out.push(cid),
+            Role::Row => {
+                *row_count += 1;
+                if count_cols {
+                    *max_cols = (*max_cols).max(count_row_cells(child, tree, focus));
+                }
+            }
             Role::RowGroup | Role::GenericContainer => {
-                collect_table_rows(child.children(), tree, focus, out);
+                count_table_rows_and_cols(
+                    child.children(),
+                    tree,
+                    focus,
+                    count_cols,
+                    row_count,
+                    max_cols,
+                );
             }
             _ => {}
         }
@@ -597,37 +611,29 @@ fn scan_list_items(
     parent_ctx: Option<CollectionContext>,
 ) -> Option<(AndroidCollectionInfo, CollectionContext)> {
     if roles::table_container(role) {
-        let mut rows = Vec::new();
-        collect_table_rows(node.children(), tree, focus, &mut rows);
-        let row_count = node
-            .row_count()
-            .or_else(|| node.size_of_set())
-            .map(clamp_i32)
-            .unwrap_or_else(|| {
-                if !rows.is_empty() {
-                    clamp_i32(rows.len())
-                } else {
-                    0
-                }
-            });
-        let counted_cols = rows
-            .iter()
-            .filter_map(|rid| tree.entry(*rid).map(|e| &e.node))
-            .map(|r| count_row_cells(r, tree, focus))
-            .max()
-            .unwrap_or(0);
-        let column_count = node
-            .column_count()
-            .map(clamp_i32)
-            .unwrap_or_else(|| {
-                if counted_cols > 0 {
-                    clamp_i32(counted_cols)
-                } else if role == Role::TreeGrid && row_count > 0 {
-                    1
-                } else {
-                    0
-                }
-            });
+        let explicit_rows = node.row_count().or_else(|| node.size_of_set());
+        let explicit_cols = node.column_count();
+        let (mut counted_rows, mut counted_cols) = (0usize, 0usize);
+        if explicit_rows.is_none() || explicit_cols.is_none() {
+            count_table_rows_and_cols(
+                node.children(),
+                tree,
+                focus,
+                explicit_cols.is_none(),
+                &mut counted_rows,
+                &mut counted_cols,
+            );
+        }
+        let row_count = explicit_rows.map(clamp_i32).unwrap_or_else(|| clamp_i32(counted_rows));
+        let column_count = explicit_cols.map(clamp_i32).unwrap_or_else(|| {
+            if counted_cols > 0 {
+                clamp_i32(counted_cols)
+            } else if role == Role::TreeGrid && row_count > 0 {
+                1
+            } else {
+                0
+            }
+        });
         if row_count <= 0 && column_count <= 0 {
             return None;
         }
@@ -653,27 +659,28 @@ fn scan_list_items(
         return None;
     }
 
-    let mut scan = ListScan {
-        item_count: 0,
-        any_positioned: false,
-        item_set_size: None,
-    };
-    scan_list_items(node.children(), role, tree, focus, &mut scan);
-
-    // Implicit containers (`Group`, `Log`, `Region`, `ScrollView`) only become collections when
-    // they carry an explicit `size_of_set` or directly wrap positioned items (virtual lists).
-    if !explicit && node.size_of_set().is_none() && !scan.any_positioned {
-        return None;
-    }
-
-    let count = if let Some(sz) = node.size_of_set() {
+    let explicit_size = node.size_of_set();
+    let count = if let Some(sz) = explicit_size {
         clamp_i32(sz)
-    } else if scan.any_positioned {
+    } else {
+        let mut scan = ListScan {
+            item_count: 0,
+            any_positioned: false,
+            item_set_size: None,
+        };
+        scan_list_items(node.children(), role, tree, focus, &mut scan);
+        // Implicit containers (`Group`, `Log`, `Region`, `ScrollView`) only become collections when
+        // they carry an explicit `size_of_set` or directly wrap positioned items (virtual lists).
+        if !explicit && !scan.any_positioned {
+            return None;
+        }
+        if scan.any_positioned {
         scan.item_set_size
             .map(clamp_i32)
-            .unwrap_or(COLLECTION_COUNT_UNKNOWN)
-    } else {
-        clamp_i32(scan.item_count)
+                .unwrap_or(COLLECTION_COUNT_UNKNOWN)
+        } else {
+            clamp_i32(scan.item_count)
+        }
     };
     if count == 0 {
         return None;
