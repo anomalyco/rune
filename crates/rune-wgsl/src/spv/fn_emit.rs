@@ -101,14 +101,14 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     let fn_id = b.alloc_id();
     b.helper_fns.insert(f.name.clone(), (fn_id, ret_ty.clone(), param_tys.clone()));
 
-    let mut header = Vec::new();
-    push_inst(&mut header, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
+    b.functions.reserve(7 + f.params.len() * 3);
+    push_inst(&mut b.functions, OP_FUNCTION, &[ret_ty_id, fn_id, 0, fn_ty_id]);
     let mut locals = HashMap::new();
     let mut param_ptr_roots = HashSet::new();
     for ((p, (arrayed, ms)), (pt, spt)) in f.params.iter().zip(param_flags).zip(param_tys.into_iter().zip(spv_param_tys)) {
         let pt_id = b.intern_type(spt)?;
         let pid = b.alloc_id();
-        push_inst(&mut header, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
+        push_inst(&mut b.functions, OP_FUNCTION_PARAMETER, &[pt_id, pid]);
         let slot = if is_handle_type(&pt) {
             LocalSlot::HandlePtr { ptr_id: pid, ty: pt, arrayed, ms }
         } else if let Type::Ptr { space, inner, .. } = pt {
@@ -120,7 +120,7 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
         locals.insert(p.name.clone(), slot);
     }
     let entry_label = b.alloc_id();
-    push_inst(&mut header, OP_LABEL, &[entry_label]);
+    push_inst(&mut b.functions, OP_LABEL, &[entry_label]);
 
     let mut ctx = FnCtx {
         has_f16: b.has_f16,
@@ -144,7 +144,6 @@ pub(crate) fn emit_helper_fn(b: &mut SpvBuilder<'_>, f: &FnDecl) -> Result<(), W
     if !ctx.terminated {
         ctx.emit_unreachable_return()?;
     }
-    ctx.b.functions.extend_from_slice(&header);
     ctx.b.functions.extend_from_slice(&ctx.vars);
     ctx.b.functions.extend_from_slice(&ctx.body);
     push_inst(&mut ctx.b.functions, OP_FUNCTION_END, &[]);
@@ -201,9 +200,7 @@ pub(crate) fn emit_entry_point(
             }
             let st_id = b.intern_type(SpvType::Struct { name: sn.clone(), mode: StructLayoutMode::Plain })?;
             let composed = b.alloc_id();
-            let mut w = vec![st_id, composed];
-            w.extend_from_slice(&field_vals);
-            push_inst(&mut preload, OP_COMPOSITE_CONSTRUCT, &w);
+            push_inst_parts(&mut preload, OP_COMPOSITE_CONSTRUCT, &[st_id, composed], &field_vals);
             locals.insert(p.name.clone(), LocalSlot::Value(Val { id: composed, ty: pt }));
         } else {
             let io = ep_info.as_ref().and_then(|e| e.inputs.get(idx));
@@ -288,10 +285,7 @@ pub(crate) fn emit_entry_point(
         WgslStage::Fragment => 4u32,
         WgslStage::Compute => 5u32,
     };
-    let mut ep_words = vec![exec_model, fn_id];
-    ep_words.extend_from_slice(&encode_str(&f.name));
-    ep_words.extend_from_slice(&interface_vars);
-    push_inst(&mut b.entry_points, OP_ENTRY_POINT, &ep_words);
+    push_inst_str(&mut b.entry_points, OP_ENTRY_POINT, &[exec_model, fn_id], &f.name, &interface_vars);
     match stage {
         WgslStage::Fragment => {
             push_inst(&mut b.exec_modes, OP_EXECUTION_MODE, &[fn_id, 7]); // OriginUpperLeft
@@ -307,9 +301,6 @@ pub(crate) fn emit_entry_point(
     }
 
     let entry_label = b.alloc_id();
-    let mut header = Vec::new();
-    push_inst(&mut header, OP_FUNCTION, &[void_id, fn_id, 0, fn_ty_id]);
-    push_inst(&mut header, OP_LABEL, &[entry_label]);
 
     let mut ctx = FnCtx {
         has_f16: b.has_f16,
@@ -336,7 +327,9 @@ pub(crate) fn emit_entry_point(
     if !ctx.terminated {
         push_inst(&mut ctx.body, OP_RETURN, &[]);
     }
-    ctx.b.functions.extend_from_slice(&header);
+    ctx.b.functions.reserve(8 + ctx.vars.len() + ctx.body.len());
+    push_inst(&mut ctx.b.functions, OP_FUNCTION, &[void_id, fn_id, 0, fn_ty_id]);
+    push_inst(&mut ctx.b.functions, OP_LABEL, &[entry_label]);
     ctx.b.functions.extend_from_slice(&ctx.vars);
     ctx.b.functions.extend_from_slice(&ctx.body);
     push_inst(&mut ctx.b.functions, OP_FUNCTION_END, &[]);

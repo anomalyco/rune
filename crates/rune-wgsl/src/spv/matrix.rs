@@ -72,10 +72,7 @@ impl<'a> SpvBuilder<'a> {
         let col_id = self.intern_type(SpvType::Vec(r, spv_s))?;
         let stride = mat_col_stride(r, spv_s);
         let id = self.alloc_id();
-        let mut words = Vec::with_capacity(1 + usize::from(c));
-        words.push(id);
-        for _ in 0..c { words.push(col_id); }
-        push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &words);
+        push_inst_repeat(&mut self.types_consts, OP_TYPE_STRUCT, &[id], col_id, usize::from(c));
         for i in 0..u32::from(c) {
             push_inst(&mut self.decorations, OP_MEMBER_DECORATE, &[id, i, DEC_OFFSET, i * stride]);
         }
@@ -114,10 +111,7 @@ impl<'a> SpvBuilder<'a> {
             }
         }
         let id = self.alloc_id();
-        let mut words = Vec::with_capacity(1 + member_ids.len());
-        words.push(id);
-        words.extend_from_slice(&member_ids);
-        push_inst(&mut self.types_consts, OP_TYPE_STRUCT, &words);
+        push_inst_parts(&mut self.types_consts, OP_TYPE_STRUCT, &[id], &member_ids);
         if mode.is_top() {
             push_inst(&mut self.decorations, OP_DECORATE, &[id, DEC_BLOCK]);
         }
@@ -201,37 +195,30 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         let col_ty = Type::Vec(r, s);
         let mat_ty_id = self.b.intern_type(SpvType::Mat(c, r, s))?;
         let col_ty_id = self.b.intern_type(SpvType::Vec(r, s))?;
-        if args.len() == usize::from(c) {
-            let mut cols = Vec::with_capacity(usize::from(c));
-            for a in args {
+        let (nc, nr) = (usize::from(c), usize::from(r));
+        if args.len() == nc {
+            let mut cols = [0u32; 4];
+            for (slot, a) in cols[..nc].iter_mut().zip(args) {
                 let v = self.emit_expr(a, Some(&col_ty))?;
-                cols.push(self.convert_value(v, &col_ty)?.id);
+                *slot = self.convert_value(v, &col_ty)?.id;
             }
-            return Ok(Some(Val { id: self.emit_composite(mat_ty_id, &cols), ty: target }));
+            return Ok(Some(Val { id: self.emit_composite(mat_ty_id, &cols[..nc]), ty: target }));
         }
-        if args.len() == usize::from(c) * usize::from(r) {
+        if args.len() == nc * nr {
             let sc_ty = Type::Scalar(s);
-            let mut scalars = Vec::with_capacity(args.len());
-            for a in args {
+            let mut scalars = [0u32; 16];
+            for (slot, a) in scalars[..nc * nr].iter_mut().zip(args) {
                 let v = self.emit_expr(a, Some(&sc_ty))?;
-                scalars.push(self.convert_value(v, &sc_ty)?.id);
+                *slot = self.convert_value(v, &sc_ty)?.id;
             }
-            let mut cols = Vec::with_capacity(usize::from(c));
-            for chunk in scalars.chunks_exact(usize::from(r)) {
+            let mut cols = [0u32; 4];
+            for (slot, chunk) in cols[..nc].iter_mut().zip(scalars[..nc * nr].chunks_exact(nr)) {
                 let col_id = self.b.alloc_id();
-                let mut cw = Vec::with_capacity(2 + chunk.len());
-                cw.push(col_ty_id);
-                cw.push(col_id);
-                cw.extend_from_slice(chunk);
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &cw);
-                cols.push(col_id);
+                push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[col_ty_id, col_id], chunk);
+                *slot = col_id;
             }
             let id = self.b.alloc_id();
-            let mut w = Vec::with_capacity(2 + cols.len());
-            w.push(mat_ty_id);
-            w.push(id);
-            w.extend_from_slice(&cols);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+            push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[mat_ty_id, id], &cols[..nc]);
             return Ok(Some(Val { id, ty: target }));
         }
         Err(WgslError::msg(format!(
@@ -731,13 +718,7 @@ impl<'a, 'b> FnCtx<'a, 'b> {
             };
             let one_id = if let Some(n) = vec_len {
                 let oid = self.b.alloc_id();
-                let mut w = Vec::with_capacity(2 + usize::from(n));
-                w.push(tid);
-                w.push(oid);
-                for _ in 0..n {
-                    w.push(one_scalar);
-                }
-                push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
+                push_inst_repeat(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[tid, oid], one_scalar, usize::from(n));
                 oid
             } else {
                 one_scalar

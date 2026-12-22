@@ -23,7 +23,7 @@ use crate::spv::{
     OP_SELECT, OP_SHIFT_LEFT_LOGICAL, OP_SHIFT_RIGHT_ARITHMETIC, OP_SHIFT_RIGHT_LOGICAL, OP_U_DIV,
     OP_U_GREATER_THAN, OP_U_GREATER_THAN_EQUAL, OP_U_LESS_THAN, OP_U_LESS_THAN_EQUAL, OP_U_MOD,
     OP_VECTOR_SHUFFLE, SC_PUSH_CONSTANT, SC_STORAGE_BUFFER, SC_UNIFORM, SpvBuilder,
-    SpvType, StructLayoutMode, Val, push_inst, resolve_ast_type,
+    SpvType, StructLayoutMode, Val, push_inst, push_inst_parts, resolve_ast_type,
 };
 
 pub(super) const OP_LOGICAL_EQUAL: u16 = 164;
@@ -419,36 +419,13 @@ impl<'a, 'b> FnCtx<'a, 'b> {
 
     pub(super) fn emit_ext(&mut self, res_tid: u32, inst: u32, args: &[u32]) -> u32 {
         let id = self.b.alloc_id();
-        let head = [res_tid, id, self.b.glsl_ext_id, inst];
-        if args.len() <= 4 {
-            let mut w = [0u32; 8];
-            w[..4].copy_from_slice(&head);
-            w[4..4 + args.len()].copy_from_slice(args);
-            push_inst(&mut self.body, OP_EXT_INST, &w[..4 + args.len()]);
-        } else {
-            let mut w = Vec::with_capacity(4 + args.len());
-            w.extend_from_slice(&head);
-            w.extend_from_slice(args);
-            push_inst(&mut self.body, OP_EXT_INST, &w);
-        }
+        push_inst_parts(&mut self.body, OP_EXT_INST, &[res_tid, id, self.b.glsl_ext_id, inst], args);
         id
     }
 
     pub(in crate::spv) fn emit_composite(&mut self, tid: u32, elems: &[u32]) -> u32 {
         let id = self.b.alloc_id();
-        if elems.len() <= 16 {
-            let mut w = [0u32; 18];
-            w[0] = tid;
-            w[1] = id;
-            w[2..2 + elems.len()].copy_from_slice(elems);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w[..2 + elems.len()]);
-        } else {
-            let mut w = Vec::with_capacity(2 + elems.len());
-            w.push(tid);
-            w.push(id);
-            w.extend_from_slice(elems);
-            push_inst(&mut self.body, OP_COMPOSITE_CONSTRUCT, &w);
-        }
+        push_inst_parts(&mut self.body, OP_COMPOSITE_CONSTRUCT, &[tid, id], elems);
         id
     }
 

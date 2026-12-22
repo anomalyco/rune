@@ -9,7 +9,7 @@ use super::calls::parse_vec_ctor;
 use super::f16::{round_cv_f16, round_cv_f16_bits, round_to_f16};
 use super::layout::MAX_COMPOSITE_CONSTITUENTS;
 use super::matrix::{OP_CONSTANT_NULL, resolve_array_len};
-use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst};
+use super::{OP_CONSTANT_COMPOSITE, SpvBuilder, ptr_wg, push_inst, push_inst_parts};
 use crate::WgslError;
 use crate::ast::{AccessMode, BinOp, ConstDecl, Expr, Literal, TemplateArg, TypeExpr, UnOp};
 use crate::check::{
@@ -513,11 +513,7 @@ impl<'a> SpvBuilder<'a> {
         }
         let tid = self.intern_type(self.spv_type_for(ty, false)?)?;
         let id = self.alloc_id();
-        let mut words = Vec::with_capacity(2 + elems.len());
-        words.push(tid);
-        words.push(id);
-        words.extend_from_slice(elems);
-        push_inst(&mut self.types_consts, OP_CONSTANT_COMPOSITE, &words);
+        push_inst_parts(&mut self.types_consts, OP_CONSTANT_COMPOSITE, &[tid, id], elems);
         Ok(id)
     }
 
@@ -619,7 +615,8 @@ impl<'a> SpvBuilder<'a> {
                     && let Ok(cv) = eval_scalar_const(module, &args[0], depth + 1, ctx)
                 {
                     let sid = self.intern_const_scalar(*s, cv)?;
-                    return self.push_const_composite(ty, &vec![sid; usize::from(*n)]);
+                    let splat = [sid; 4];
+                    return self.push_const_composite(ty, &splat[..usize::from(*n)]);
                 }
                 let mut elems = Vec::with_capacity(usize::from(*n));
                 self.collect_vec_const_elems(*s, args, &mut elems, depth + 1, ctx)?;
@@ -636,24 +633,25 @@ impl<'a> SpvBuilder<'a> {
                     return self.intern_const_null(ty);
                 }
                 let col_ty = Type::Vec(*r, *s);
-                let mut cols = Vec::with_capacity(usize::from(*c));
-                if args.len() == usize::from(*c) {
-                    for a in args {
-                        cols.push(self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?);
+                let (nc, nr) = (usize::from(*c), usize::from(*r));
+                let mut cols = [0u32; 4];
+                if args.len() == nc {
+                    for (slot, a) in cols[..nc].iter_mut().zip(args) {
+                        *slot = self.emit_private_const_init(&col_ty, a, depth + 1, ctx)?;
                     }
-                } else if args.len() == usize::from(*c) * usize::from(*r) {
+                } else if args.len() == nc * nr {
                     let scalar_ty = Type::Scalar(*s);
-                    for chunk in args.chunks_exact(usize::from(*r)) {
-                        let mut col_elems = Vec::with_capacity(usize::from(*r));
-                        for a in chunk {
-                            col_elems.push(self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?);
+                    for (slot, chunk) in cols[..nc].iter_mut().zip(args.chunks_exact(nr)) {
+                        let mut col_elems = [0u32; 4];
+                        for (eslot, a) in col_elems[..nr].iter_mut().zip(chunk) {
+                            *eslot = self.emit_private_const_init(&scalar_ty, a, depth + 1, ctx)?;
                         }
-                        cols.push(self.push_const_composite(&col_ty, &col_elems)?);
+                        *slot = self.push_const_composite(&col_ty, &col_elems[..nr])?;
                     }
                 } else {
                     return Err(WgslError::msg(PRIV_INIT_ERR));
                 }
-                self.push_const_composite(ty, &cols)
+                self.push_const_composite(ty, &cols[..nc])
             }
             Type::Array { elem, len: Some(n), .. } => {
                 if callee != "array"
