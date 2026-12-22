@@ -16,6 +16,50 @@ use crate::raster::coretext_match;
 use super::RasterState;
 use crate::{ATLAS_SIZE, Atlas, FontSmoothing, GlyphKey, GlyphQuad, Rasterized};
 
+/// Maximum retained element count for pooled horizontal blur `f32` scratch (~256 KiB).
+const MAX_BLUR_TMP_CAP: usize = 65_536;
+/// Maximum retained byte count for pooled stroke+fill union coverage scratch (64 KiB).
+const MAX_UNION_MASK_CAP: usize = 65_536;
+/// Maximum retained heap bytes for pooled `GlyphScratch` before resetting to empty.
+const MAX_GLYPH_SCRATCH_BYTES: usize = 512 << 10;
+
+#[derive(Default)]
+struct EffectScratch {
+    glyph: GlyphScratch,
+    location: Vec<F2Dot14>,
+    builder: PathBuilder,
+    path: PathBuf,
+    stroked: PathBuf,
+    tmp: Vec<f32>,
+    accum: Vec<f32>,
+    mask: Vec<u8>,
+}
+
+fn shrink_vec<T>(v: &mut Vec<T>, max_cap: usize) {
+    v.clear();
+    if v.capacity() > max_cap {
+        v.shrink_to(max_cap);
+    }
+}
+
+impl EffectScratch {
+    fn finish_call(&mut self) {
+        shrink_vec(&mut self.location, 32);
+        self.builder.clear();
+        self.builder.shrink_scratch(4096);
+        self.path.clear();
+        self.path.shrink_scratch(4096);
+        self.stroked.clear();
+        self.stroked.shrink_scratch(4096);
+        shrink_vec(&mut self.tmp, MAX_BLUR_TMP_CAP);
+        shrink_vec(&mut self.accum, MAX_EFFECT_DIM as usize);
+        shrink_vec(&mut self.mask, MAX_UNION_MASK_CAP);
+        if self.glyph.allocated_bytes() > MAX_GLYPH_SCRATCH_BYTES {
+            self.glyph = GlyphScratch::new();
+        }
+    }
+}
+
 struct StrokerScratchGuard<'a>(RefMut<'a, PathStroker>);
 
 impl Drop for StrokerScratchGuard<'_> {
@@ -25,16 +69,52 @@ impl Drop for StrokerScratchGuard<'_> {
     }
 }
 
-rune_core::tls::thread_local! {
-    static EFFECT_STROKER: RefCell<PathStroker> = RefCell::new(PathStroker::new());
+struct EffectScratchGuard<'a>(RefMut<'a, EffectScratch>);
+
+impl Drop for EffectScratchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_call();
+    }
 }
 
-/// Releases this thread's glyph-effect stroker scratch buffers on idle rest.
+rune_core::tls::thread_local! {
+    static EFFECT_STROKER: RefCell<PathStroker> = RefCell::new(PathStroker::new());
+    static EFFECT_SCRATCH: RefCell<EffectScratch> = RefCell::new(EffectScratch::default());
+}
+
+fn with_effect_scratch<R>(f: impl FnOnce(&mut EffectScratch) -> R) -> R {
+    let mut task = Some(f);
+    let result = EFFECT_SCRATCH.try_with(|cell| {
+        let run = task.take().expect("effect scratch closure invoked once");
+        let Ok(borrowed) = cell.try_borrow_mut() else {
+            let mut fallback = EffectScratch::default();
+            return run(&mut fallback);
+        };
+        let mut guard = EffectScratchGuard(borrowed);
+        run(&mut guard.0)
+    });
+    match result {
+        Ok(out) => out,
+        Err(_) => {
+            let mut fallback = EffectScratch::default();
+            task.expect("effect scratch closure retained on TLS error")(&mut fallback)
+        }
+    }
+}
+
+/// Releases this thread's glyph-effect stroker and rasterizer scratch buffers on idle rest.
 pub fn shrink_idle_scratch() {
     EFFECT_STROKER
         .try_with(|cell| {
             if let Ok(mut s) = cell.try_borrow_mut() {
                 *s = PathStroker::new();
+            }
+        })
+        .ok();
+    EFFECT_SCRATCH
+        .try_with(|cell| {
+            if let Ok(mut s) = cell.try_borrow_mut() {
+                *s = EffectScratch::default();
             }
         })
         .ok();
@@ -50,21 +130,21 @@ const MAX_EFFECT_DIM: u32 = 1024;
 /// Maximum Gaussian blur standard deviation in device pixels (matching `El::blur` / 2x `32pt`).
 const MAX_SIGMA_PX: f32 = 32.0;
 
-struct SkiaPen {
+struct SkiaPen<'a> {
     lean: f32,
     phase_x: f32,
     shift_y: f32,
-    pb: PathBuilder,
+    pb: &'a mut PathBuilder,
     any: bool,
 }
 
-impl SkiaPen {
+impl SkiaPen<'_> {
     fn map(&self, x: f32, y: f32) -> (f32, f32) {
         (x + y * self.lean + self.phase_x, -y + self.shift_y)
     }
 }
 
-impl OutlineSink for SkiaPen {
+impl OutlineSink for SkiaPen<'_> {
     fn move_to(&mut self, x: f32, y: f32) {
         self.any = true;
         let (x, y) = self.map(x, y);
@@ -94,33 +174,54 @@ impl OutlineSink for SkiaPen {
     }
 }
 
-/// Builds a Y-down `PathBuf` for `glyph` at `ppem` device px, shifted by
-/// `(phase_x, shift_y)` and leaned by `skew` degrees.
+/// Builds a Y-down `PathBuf` into `scratch.path` for `glyph` at `ppem` device px, shifted by
+/// `(phase_x, shift_y)` and leaned by `skew` degrees, scoping CFF/CFF2 descriptor reuse to
+/// `(font_id, font_index)`.
 #[allow(clippy::too_many_arguments)]
 fn glyph_path(
+    scratch: &mut EffectScratch,
     font: &FontRef<'_>,
+    font_id: u64,
+    font_index: u32,
     coords: &[i16],
     glyph: u16,
     ppem: f32,
     phase_x: f32,
     shift_y: f32,
     skew: u8,
-) -> Option<PathBuf> {
-    let upem = font.head().ok()?.units_per_em;
-    let location: Vec<F2Dot14> = coords.iter().map(|&c| F2Dot14::from_raw(c)).collect();
+) -> bool {
+    let Ok(head) = font.head() else {
+        scratch.path.clear();
+        return false;
+    };
+    scratch.location.clear();
+    scratch.location.extend(coords.iter().map(|&c| F2Dot14::from_raw(c)));
     let lean = if skew == 0 { 0.0 } else { (skew as f32).to_radians().tan() };
-    let mut pen = SkiaPen { lean, phase_x, shift_y, pb: PathBuilder::new(), any: false };
-    let mut scratch = GlyphScratch::new();
-    font.outline_glyph_scaled(GlyphId::new(glyph), &location, ppem / f32::from(upem), &mut scratch, &mut pen).ok()?;
-    if !pen.any {
-        return None;
+    let scale = ppem / f32::from(head.units_per_em);
+    scratch.builder.clear();
+    let location: &[F2Dot14] = &scratch.location;
+    let any = {
+        let mut pen = SkiaPen { lean, phase_x, shift_y, pb: &mut scratch.builder, any: false };
+        let ok = scratch
+            .glyph
+            .with_font_id(font_id, font_index, |glyph_scratch| {
+                font.outline_glyph_scaled(GlyphId::new(glyph), location, scale, glyph_scratch, &mut pen)
+            })
+            .is_ok();
+        ok && pen.any
+    };
+    if !any {
+        scratch.builder.clear();
+        scratch.path.clear();
+        return false;
     }
-    pen.pb.finish()
+    scratch.builder.finish_into(&mut scratch.path)
 }
 
-fn stroke_path(path: &PathBuf, stroke_width: f32) -> Option<PathBuf> {
+fn stroke_path_into(path: &PathBuf, stroke_width: f32, out: &mut PathBuf) -> bool {
+    out.clear();
     if !stroke_width.is_finite() || stroke_width <= 0.0 {
-        return None;
+        return false;
     }
     let stroke = Stroke {
         width: stroke_width,
@@ -128,16 +229,18 @@ fn stroke_path(path: &PathBuf, stroke_width: f32) -> Option<PathBuf> {
         cap: Cap::Round,
         join: Join::Round,
     };
-    let mut out = PathBuf::new();
     let ok = EFFECT_STROKER.with(|cell| {
         if let Ok(stroker) = cell.try_borrow_mut() {
             let mut guard = StrokerScratchGuard(stroker);
-            guard.0.stroke_into(path, &stroke, 1.0, &mut out)
+            guard.0.stroke_into(path, &stroke, 1.0, out)
         } else {
-            PathStroker::new().stroke_into(path, &stroke, 1.0, &mut out)
+            PathStroker::new().stroke_into(path, &stroke, 1.0, out)
         }
     });
-    ok.then_some(out)
+    if !ok {
+        out.clear();
+    }
+    ok
 }
 
 /// Tight integer bounding box `(x0, y0, w, h)` with a 1-px AA margin around `path`, or `None`
@@ -160,27 +263,36 @@ fn mask_bounds(path: &PathBuf) -> Option<(i32, i32, u32, u32)> {
     Some((x0, y0, w, h))
 }
 
-/// Rasterizes `path` into a tight `w × h` alpha mask with placement `(left = x0, top = -y0)`.
-fn rasterize_path(path: &PathBuf) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
+type EffectMask = (Vec<u8>, u32, u32, i32, i32);
+
+enum UnionRaster {
+    Mask(EffectMask),
+    FallbackFill,
+    Empty,
+}
+
+/// Rasterizes `path` in place into a tight `w × h` alpha mask with placement `(left = x0, top = -y0)`.
+fn rasterize_path(path: &mut PathBuf) -> Option<EffectMask> {
     let (x0, y0, w, h) = mask_bounds(path)?;
-    let mut shifted = path.clone();
-    if !shifted.transform_in_place(Transform::translation(-x0 as f32, -y0 as f32)) {
+    if !path.transform_in_place(Transform::translation(-x0 as f32, -y0 as f32)) {
         return None;
     }
     let mut out = vec![0u8; (w as usize) * (h as usize)];
-    aaa::fill(&shifted, Rule::NonZero, w as usize, h as usize, &mut out);
+    aaa::fill(path, Rule::NonZero, w as usize, h as usize, &mut out);
     if !out.iter().any(|&v| v != 0) {
         return None;
     }
     Some((out, w, h, x0, -y0))
 }
 
-/// Rasterizes the pixel-wise union (`max`) of `primary` and `extra` into `primary`'s bounds
-/// (assuming `primary` bounds cover or union with `extra`).
+/// Rasterizes the pixel-wise union (`max`) of `fill_path` and `stroked_path` into their union
+/// bounds using caller-reused `tmp`, shifting `fill_path` only after union bounds and
+/// `stroked_path`'s shift succeed so `FallbackFill` leaves `fill_path` untouched.
 fn rasterize_union(
-    fill_path: &PathBuf,
-    stroked_path: &PathBuf,
-) -> Option<(Vec<u8>, u32, u32, i32, i32)> {
+    fill_path: &mut PathBuf,
+    stroked_path: &mut PathBuf,
+    tmp: &mut Vec<u8>,
+) -> UnionRaster {
     let fb = fill_path.bounds();
     let sb = stroked_path.bounds();
     let l = fb.left().min(sb.left());
@@ -188,38 +300,41 @@ fn rasterize_union(
     let r = fb.right().max(sb.right());
     let btm = fb.bottom().max(sb.bottom());
     if !(l.is_finite() && t.is_finite() && r.is_finite() && btm.is_finite()) {
-        return None;
+        return UnionRaster::FallbackFill;
     }
     let x0 = l.floor() as i32 - 1;
     let y0 = t.floor() as i32 - 1;
     let x1 = r.ceil() as i32 + 1;
     let y1 = btm.ceil() as i32 + 1;
-    let w = u32::try_from(x1.checked_sub(x0)?).ok()?;
-    let h = u32::try_from(y1.checked_sub(y0)?).ok()?;
+    let Some(w) = x1.checked_sub(x0).and_then(|d| u32::try_from(d).ok()) else {
+        return UnionRaster::FallbackFill;
+    };
+    let Some(h) = y1.checked_sub(y0).and_then(|d| u32::try_from(d).ok()) else {
+        return UnionRaster::FallbackFill;
+    };
     if w == 0 || h == 0 || w > MAX_EFFECT_DIM || h > MAX_EFFECT_DIM || w + 2 > ATLAS_SIZE || h + 2 > ATLAS_SIZE {
-        return None;
+        return UnionRaster::FallbackFill;
     }
     let tx = Transform::translation(-x0 as f32, -y0 as f32);
-    let mut fill_shifted = fill_path.clone();
-    if !fill_shifted.transform_in_place(tx) {
-        return None;
+    if !stroked_path.transform_in_place(tx) {
+        return UnionRaster::FallbackFill;
     }
-    let mut stroke_shifted = stroked_path.clone();
-    if !stroke_shifted.transform_in_place(tx) {
-        return None;
+    if !fill_path.transform_in_place(tx) {
+        return UnionRaster::Empty;
     }
     let len = (w as usize) * (h as usize);
     let mut out = vec![0u8; len];
-    let mut tmp = vec![0u8; len];
-    aaa::fill(&stroke_shifted, Rule::NonZero, w as usize, h as usize, &mut out);
-    aaa::fill(&fill_shifted, Rule::NonZero, w as usize, h as usize, &mut tmp);
-    for (o, &f) in out.iter_mut().zip(&tmp) {
+    tmp.clear();
+    tmp.resize(len, 0);
+    aaa::fill(stroked_path, Rule::NonZero, w as usize, h as usize, &mut out);
+    aaa::fill(fill_path, Rule::NonZero, w as usize, h as usize, tmp);
+    for (o, &f) in out.iter_mut().zip(tmp.iter()) {
         *o = (*o).max(f);
     }
     if !out.iter().any(|&v| v != 0) {
-        return None;
+        return UnionRaster::Empty;
     }
-    Some((out, w, h, x0, -y0))
+    UnionRaster::Mask((out, w, h, x0, -y0))
 }
 
 /// Separable 1D Gaussian blur of a `w × h` alpha mask by standard deviation `sigma` (device px),
@@ -258,10 +373,29 @@ pub fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u3
         *k *= inv_sum;
     }
     let k_slice = &*kernel;
+    let dst = with_effect_scratch(|scratch| {
+        blur_alpha_passes(src, wu, hu, bwu, bhu, r, k_slice, &mut scratch.tmp, &mut scratch.accum)
+    });
+    Some((dst, bw, bh, rad))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blur_alpha_passes(
+    src: &[u8],
+    wu: usize,
+    hu: usize,
+    bwu: usize,
+    bhu: usize,
+    r: usize,
+    k_slice: &[f32],
+    tmp: &mut Vec<f32>,
+    accum: &mut Vec<f32>,
+) -> Vec<u8> {
     let k_zero = k_slice[0];
 
     // Horizontal pass: `src` (wu × hu) -> `tmp` (bwu × hu), offset by `r` in x.
-    let mut tmp = vec![0.0f32; bwu * hu];
+    tmp.clear();
+    tmp.resize(bwu * hu, 0.0);
     for (srow, drow) in src.chunks_exact(wu).zip(tmp.chunks_exact_mut(bwu)) {
         for (bx, dst) in drow.iter_mut().enumerate() {
             // `bx` corresponds to source x `sx = bx as isize - r as isize`.
@@ -287,7 +421,8 @@ pub fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u3
 
     // Vertical pass: `tmp` (bwu × hu) -> `dst` (bwu × bhu), offset by `r` in y.
     let mut dst = vec![0u8; bwu * bhu];
-    let mut accum = vec![0.0f32; bwu];
+    accum.clear();
+    accum.resize(bwu, 0.0);
     for (by, out_row) in dst.chunks_exact_mut(bwu).enumerate() {
         let sy = by as isize - r as isize;
         let lo = (sy - r as isize).clamp(0, hu as isize) as usize;
@@ -304,11 +439,11 @@ pub fn blur_alpha(src: &[u8], w: u32, h: u32, sigma: f32) -> Option<(Vec<u8>, u3
                 *a += v * k;
             }
         }
-        for (o, &v) in out_row.iter_mut().zip(&accum) {
+        for (o, &v) in out_row.iter_mut().zip(accum.iter()) {
             *o = (v.clamp(0.0, 255.0) + 0.5) as u8;
         }
     }
-    Some((dst, bw, bh, rad))
+    dst
 }
 
 /// Alpha fallback for bitmap, colour, or Apple `hvgl`-only glyphs when outline extraction returns `None`.
@@ -433,23 +568,53 @@ impl RasterState {
             GlyphEffect::Stroke { width_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
                 let stroke_w = 2.0 * width_px + extra;
-                glyph_path(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew)
-                    .and_then(|p| stroke_path(&p, stroke_w))
-                    .and_then(|s| rasterize_path(&s))
+                with_effect_scratch(|scratch| {
+                    if !glyph_path(
+                        scratch,
+                        &font_ref,
+                        font.data.id(),
+                        font.index,
+                        coords,
+                        glyph as u16,
+                        font_size,
+                        phase_x,
+                        shift_y,
+                        skew,
+                    ) || !stroke_path_into(&scratch.path, stroke_w, &mut scratch.stroked)
+                    {
+                        return None;
+                    }
+                    rasterize_path(&mut scratch.stroked)
+                })
             }
             GlyphEffect::Shadow { stroke_px, blur_px } => {
                 let extra = if face.bold { synthetic_bold::stroke(font_size) } else { 0.0 };
                 let stroke_w = if stroke_px > 0.0 { 2.0 * stroke_px + extra } else { extra };
-                let base = glyph_path(&font_ref, coords, glyph as u16, font_size, phase_x, shift_y, skew)
-                    .and_then(|p| {
-                        if stroke_w > 0.0 {
-                            stroke_path(&p, stroke_w)
-                                .and_then(|s| rasterize_union(&p, &s))
-                                .or_else(|| rasterize_path(&p))
-                        } else {
-                            rasterize_path(&p)
+                let base = with_effect_scratch(|scratch| {
+                    if !glyph_path(
+                        scratch,
+                        &font_ref,
+                        font.data.id(),
+                        font.index,
+                        coords,
+                        glyph as u16,
+                        font_size,
+                        phase_x,
+                        shift_y,
+                        skew,
+                    ) {
+                        return None;
+                    }
+                    if stroke_w > 0.0 && stroke_path_into(&scratch.path, stroke_w, &mut scratch.stroked) {
+                        match rasterize_union(&mut scratch.path, &mut scratch.stroked, &mut scratch.mask) {
+                            UnionRaster::Mask(mask) => Some(mask),
+                            UnionRaster::FallbackFill => rasterize_path(&mut scratch.path),
+                            UnionRaster::Empty => None,
                         }
-                    })
+                    } else {
+                        rasterize_path(&mut scratch.path)
+                    }
+                })
                     .or_else(|| {
                         let smooth = crate::raster::apple_hvgl::is_hvgl_only(&font_ref)
                             && (self.apple.resolve().dilate || smoothing == FontSmoothing::Windfoil);
@@ -660,3 +825,7 @@ mod blur_parity_tests {
         assert!(blur_alpha(&[255u8; 3], 2, 2, 1.0).is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "effects_pool_tests.rs"]
+mod pool_tests;
