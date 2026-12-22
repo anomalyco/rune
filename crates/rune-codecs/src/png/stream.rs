@@ -411,4 +411,22 @@ impl<'a> PngStreamReader<'a> {
             Ok(true)
         })
     }
+
+    /// Inflates and unfilters the next native scanline ([`Self::raw_row_bytes`] bytes) without
+    /// palette expansion, color conversion, or copying into a caller buffer.
+    ///
+    /// The returned slice omits the leading filter-type byte, keeps sub-byte samples packed
+    /// MSB-first with trailing padding bits preserved, does not range-check palette indices for
+    /// indexed PNGs, and remains valid until the next call advancing the reader. Returns
+    /// `Ok(None)` once all rows have been read.
+    pub fn next_row_raw(&mut self) -> Result<Option<&[u8]>, CodecError> {
+        let has_row = self.latch_step(|this| {
+            if !this.unfilter_next_row()? {
+                return Ok(false);
+            }
+            this.next_y += 1;
+            Ok(true)
+        })?;
+        if has_row { Ok(Some(self.pump.current_row(self.row_bytes))) } else { Ok(None) }
+    }
 }
