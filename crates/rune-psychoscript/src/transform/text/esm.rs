@@ -1,6 +1,10 @@
 //! Lexical pre-filter for JavaScript module syntax.
 
-use super::{is_ident_continue, is_ident_start};
+use super::{
+    UTF8_LINE_SEP_LEAD, eq_byte_mask, find_line_break_candidate, is_ident_continue, is_ident_start,
+    is_line_break_candidate, line_break_candidate_mask, skip_ascii_ident_continue, skip_ascii_ws,
+    skip_block_comment, swar_find,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum SlashContext {
@@ -27,10 +31,81 @@ enum ScanOutcome {
 /// a regex-like `/.../` after `}`, deeply nested template expressions, or an unclosed regex),
 /// returns `true` so Oxc parses with full ECMAScript grammar precision.
 pub(in crate::transform) fn contains_esm_keyword(source: &str) -> bool {
-    if !source.contains("import") && !source.contains("export") {
+    if !has_standalone_esm_keyword(source) {
         return false;
     }
     matches!(scan_js(source, 0, false, 0), ScanOutcome::NeedsParser)
+}
+
+/// Single-pass 8-byte SWAR pre-filter: returns `true` iff `source` contains `"import"` or
+/// `"export"` not immediately adjacent to an ASCII or non-whitespace Unicode identifier character.
+///
+/// Both 6-byte keywords share `b'p'` at byte index 2, so scanning `&bytes[2..len - 3]` inspects
+/// each byte at most once and rejects plain CommonJS files containing only `module.exports`,
+/// `exports.*`, `imported`, or `reexport` without entering `scan_js`.
+pub(super) fn has_standalone_esm_keyword(source: &str) -> bool {
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    if len < 6 {
+        return false;
+    }
+    // `b'p'` sits at index 2 of both 6-byte keywords, so only `[2..len - 3]` can anchor a match.
+    let (chunks, tail) = bytes[2..len - 3].as_chunks::<8>();
+    for (idx, &chunk) in chunks.iter().enumerate() {
+        let mut mask = eq_byte_mask(u64::from_le_bytes(chunk), b'p');
+        while mask != 0 {
+            let start = idx * 8 + (mask.trailing_zeros() >> 3) as usize;
+            if is_standalone_esm_at(source, bytes, start) {
+                return true;
+            }
+            mask &= mask - 1;
+        }
+    }
+    let tail_base = chunks.len() * 8;
+    for (lane, &byte) in tail.iter().enumerate() {
+        if byte == b'p' && is_standalone_esm_at(source, bytes, tail_base + lane) {
+            return true;
+        }
+    }
+    false
+}
+
+#[inline]
+fn is_standalone_esm_at(source: &str, bytes: &[u8], start: usize) -> bool {
+    let word = &bytes[start..start + 6];
+    if word != b"import" && word != b"export" {
+        return false;
+    }
+    if start > 0 && is_ident_before(source, bytes, start) {
+        return false;
+    }
+    start + 6 == bytes.len() || !is_ident_after(source, bytes, start + 6)
+}
+
+#[inline]
+fn is_ident_before(source: &str, bytes: &[u8], pos: usize) -> bool {
+    let prev = bytes[pos - 1];
+    if prev < 0x80 {
+        is_ident_continue(prev)
+    } else {
+        source[..pos]
+            .chars()
+            .next_back()
+            .is_some_and(|ch| !is_unicode_ws(ch))
+    }
+}
+
+#[inline]
+fn is_ident_after(source: &str, bytes: &[u8], pos: usize) -> bool {
+    let next = bytes[pos];
+    if next < 0x80 {
+        is_ident_continue(next)
+    } else {
+        source[pos..]
+            .chars()
+            .next()
+            .is_some_and(|ch| !is_unicode_ws(ch))
+    }
 }
 
 const MAX_TEMPLATE_DEPTH: u8 = 16;
@@ -49,7 +124,7 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
     while i < len {
         let c = b[i];
         if c.is_ascii_whitespace() {
-            i += 1;
+            i = skip_ascii_ws(b, i, len);
             continue;
         }
         if c >= 0x80 {
@@ -74,7 +149,7 @@ fn scan_js(source: &str, mut i: usize, in_template_expr: bool, depth: u8) -> Sca
                 continue;
             }
             if i + 1 < len && b[i + 1] == b'*' {
-                i = skip_block_comment(b, i + 2);
+                i = skip_block_comment(b, i + 2, len);
                 continue;
             }
             match slash {
@@ -256,20 +331,17 @@ fn skip_ident_tail(source: &str, mut i: usize) -> usize {
     let b = source.as_bytes();
     let len = b.len();
     while i < len {
-        let c = b[i];
-        if is_ident_continue(c) {
-            i += 1;
-        } else if c >= 0x80 {
-            let Some(ch) = source[i..].chars().next() else {
-                break;
-            };
-            if is_unicode_ws(ch) {
-                break;
-            }
-            i += ch.len_utf8();
-        } else {
+        i = skip_ascii_ident_continue(b, i);
+        if i >= len || b[i] < 0x80 {
             break;
         }
+        let Some(ch) = source[i..].chars().next() else {
+            break;
+        };
+        if is_unicode_ws(ch) {
+            break;
+        }
+        i += ch.len_utf8();
     }
     i
 }
@@ -313,18 +385,18 @@ fn skip_number_literal(b: &[u8], mut i: usize) -> usize {
 fn skip_line_comment(source: &str, mut i: usize) -> usize {
     let b = source.as_bytes();
     let len = b.len();
-    while i < len && !is_line_terminator_at(source, i) {
-        i += 1;
+    while i < len {
+        let Some(rel) = find_line_break_candidate(&b[i..]) else {
+            return len;
+        };
+        let hit = i + rel;
+        if b[hit] != UTF8_LINE_SEP_LEAD || is_line_terminator_at(source, hit) {
+            return hit;
+        }
+        // `0xE2` starts a 3-byte UTF-8 scalar whose two continuations cannot end a line.
+        i = (hit + 3).min(len);
     }
-    i
-}
-
-fn skip_block_comment(b: &[u8], mut i: usize) -> usize {
-    let len = b.len();
-    while i + 1 < len && !(b[i] == b'*' && b[i + 1] == b'/') {
-        i += 1;
-    }
-    (i + 2).min(len)
+    len
 }
 
 fn skip_ws_and_comments_unicode(source: &str, mut i: usize) -> usize {
@@ -333,7 +405,7 @@ fn skip_ws_and_comments_unicode(source: &str, mut i: usize) -> usize {
     while i < len {
         let c = b[i];
         if c.is_ascii_whitespace() {
-            i += 1;
+            i = skip_ascii_ws(b, i, len);
         } else if c >= 0x80 {
             let Some(ch) = source[i..].chars().next() else {
                 break;
@@ -346,7 +418,7 @@ fn skip_ws_and_comments_unicode(source: &str, mut i: usize) -> usize {
         } else if i + 1 < len && c == b'/' && b[i + 1] == b'/' {
             i = skip_line_comment(source, i + 2);
         } else if i + 1 < len && c == b'/' && b[i + 1] == b'*' {
-            i = skip_block_comment(b, i + 2);
+            i = skip_block_comment(b, i + 2, len);
         } else {
             break;
         }
@@ -374,16 +446,24 @@ fn skip_quoted_string(source: &str, start: usize, quote: u8) -> usize {
     let b = source.as_bytes();
     let len = b.len();
     let mut i = start + 1;
-    while i < len {
+    while let Some(rel) = swar_find(
+        &b[i..],
+        |w| {
+            eq_byte_mask(w, quote)
+                | eq_byte_mask(w, b'\\')
+                | eq_byte_mask(w, b'\n')
+                | eq_byte_mask(w, b'\r')
+        },
+        |c| c == quote || c == b'\\' || c == b'\n' || c == b'\r',
+    ) {
+        i += rel;
         let c = b[i];
         if c == b'\\' {
             i = skip_escape(source, i);
         } else if c == quote {
             return i + 1;
-        } else if c == b'\n' || c == b'\r' {
-            return i;
         } else {
-            i += 1;
+            return i;
         }
     }
     len
@@ -395,28 +475,54 @@ fn skip_regex_literal(source: &str, start: usize) -> Option<usize> {
     let mut i = start + 1;
     let mut in_class = false;
     while i < len {
+        let found = if in_class {
+            swar_find(
+                &b[i..],
+                |w| eq_byte_mask(w, b']') | eq_byte_mask(w, b'\\') | line_break_candidate_mask(w),
+                |c| c == b']' || c == b'\\' || is_line_break_candidate(c),
+            )
+        } else {
+            swar_find(
+                &b[i..],
+                |w| {
+                    eq_byte_mask(w, b'/')
+                        | eq_byte_mask(w, b'[')
+                        | eq_byte_mask(w, b'\\')
+                        | line_break_candidate_mask(w)
+                },
+                |c| c == b'/' || c == b'[' || c == b'\\' || is_line_break_candidate(c),
+            )
+        };
+        let Some(rel) = found else {
+            return None;
+        };
+        i += rel;
         let c = b[i];
         if c == b'\\' {
             if i + 1 >= len || is_line_terminator_at(source, i + 1) {
                 return None;
             }
             i = skip_escape(source, i);
-        } else if is_line_terminator_at(source, i) {
+        } else if c == UTF8_LINE_SEP_LEAD {
+            if is_line_terminator_at(source, i) {
+                return None;
+            }
+            i = (i + 3).min(len);
+        } else if c == b'\n' || c == b'\r' {
             return None;
         } else if c == b'[' {
             in_class = true;
             i += 1;
-        } else if c == b']' && in_class {
+        } else if c == b']' {
             in_class = false;
             i += 1;
-        } else if c == b'/' && !in_class {
+        } else {
+            // `c == b'/'` with `!in_class` (both guaranteed by the SWAR predicate above).
             i += 1;
             while i < len && b[i].is_ascii_alphabetic() {
                 i += 1;
             }
             return Some(i);
-        } else {
-            i += 1;
         }
     }
     None
@@ -428,13 +534,18 @@ fn skip_template_literal(source: &str, mut i: usize, depth: u8) -> ScanOutcome {
     }
     let b = source.as_bytes();
     let len = b.len();
-    while i < len {
+    while let Some(rel) = swar_find(
+        &b[i..],
+        |w| eq_byte_mask(w, b'\\') | eq_byte_mask(w, b'`') | eq_byte_mask(w, b'$'),
+        |c| matches!(c, b'\\' | b'`' | b'$'),
+    ) {
+        i += rel;
         let c = b[i];
         if c == b'\\' {
             i = skip_escape(source, i);
         } else if c == b'`' {
             return ScanOutcome::Done(i + 1);
-        } else if c == b'$' && i + 1 < len && b[i + 1] == b'{' {
+        } else if i + 1 < len && b[i + 1] == b'{' {
             match scan_js(source, i + 2, true, depth + 1) {
                 ScanOutcome::Done(after) => i = after,
                 ScanOutcome::NeedsParser => return ScanOutcome::NeedsParser,
