@@ -245,6 +245,8 @@ pub const CASCADES: u32 = 5;
 const UNIFORM_SLOTS: u64 = 1 + 2 * CASCADES as u64;
 const QUERIES: u32 = 12 + 2 * CASCADES;
 const GI_SCALE: f32 = 0.125;
+pub(crate) const INITIAL_PRIMS: usize = 256;
+pub(crate) const PRIM_MIN_BYTES: u64 = (INITIAL_PRIMS * std::mem::size_of::<Prim>()) as u64;
 
 #[inline]
 pub(crate) fn uniform_binding(buffer: &rune_gpu::Buffer, offset: u64, size: u64) -> rune_gpu::BindingResource<'_> {
@@ -374,7 +376,7 @@ impl LightRenderer {
             "light prims",
             rune_gpu::BufferUsages::STORAGE | rune_gpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Prim>(),
-            256,
+            INITIAL_PRIMS,
             0,
         );
         let lights = device.create_buffer(&rune_gpu::BufferDescriptor {

@@ -273,6 +273,9 @@ pub struct FxRenderer {
 }
 
 const INST_SIZE: usize = std::mem::size_of::<InstRaw>();
+const INITIAL_INSTS: usize = 64;
+const XFORM_SIZE: usize = std::mem::size_of::<[f32; 4]>();
+const INITIAL_XFORMS: usize = 4096;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -465,8 +468,8 @@ impl FxRenderer {
             uniforms,
             u_stride,
             bg0: None,
-            insts: rune_staging::GrowBuffer::new(device, "fx insts", storage_usage, INST_SIZE, 64, 256),
-            xforms: rune_staging::GrowBuffer::new(device, "fx xforms", storage_usage, 16, 4096, 256),
+            insts: rune_staging::GrowBuffer::new(device, "fx insts", storage_usage, INST_SIZE, INITIAL_INSTS, 256),
+            xforms: rune_staging::GrowBuffer::new(device, "fx xforms", storage_usage, XFORM_SIZE, INITIAL_XFORMS, 256),
             sampler,
             dummy,
             binds: BindSet::new(),
@@ -545,6 +548,18 @@ impl FxRenderer {
     /// Whether the blur path is bound (shared slab's static slots or the lazy dynamic pool).
     pub(crate) const fn has_blur_uniform_buffer(&self) -> bool {
         !matches!(self.blur_uniforms, BlurUniforms::Unallocated)
+    }
+
+    /// GPU and CPU `(insts, xforms, scratch, scratch_xf)` capacities. For tests.
+    #[doc(hidden)]
+    pub fn buffer_capacities(&self) -> (usize, usize, usize, usize) {
+        (self.insts.capacity(), self.xforms.capacity(), self.scratch.capacity(), self.scratch_xf.capacity())
+    }
+
+    /// The group-0 bind group (`uniforms`, `insts`, `xforms`); `None` before the first `prepare`. For tests.
+    #[doc(hidden)]
+    pub fn frame_bind_group(&self) -> Option<&rune_gpu::BindGroup> {
+        self.bg0.as_ref()
     }
 
     /// The upload staging's counters; `None` before the first `prepare`. For tests.

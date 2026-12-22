@@ -294,3 +294,57 @@ fn packed_uniform_slab_keeps_encodings_fade_stops_and_blur_weights_distinct() {
     gpu.queue.submit([enc.finish()]);
     assert_eq!(target.read(&gpu.device), coarse, "fade_stops update must not clobber globals or static blur slots");
 }
+
+#[test]
+fn burst_insts_and_xforms_shrink_with_hysteresis_and_rebuild_group0() {
+    let Some(gpu) = Gpu::test_headless() else { return };
+    let mut fx = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
+    let (init_i, init_x, _, _) = fx.buffer_capacities();
+    assert_eq!((init_i, init_x), (64, 4096));
+
+    // Each onscreen aurora pushes 96 vec4s into `scratch_xf`; 300 layers -> 300 insts, 28,800 xforms.
+    let aurora = Fx::aurora(AuroraParams::default()).on(Shape::rounded(24.0, 24.0, 48.0, 48.0, 8.0)).at(0.5);
+    let burst = vec![aurora; 300];
+    let stats = fx.prepare(&gpu.device, &gpu.queue, &frame(&burst));
+    assert_eq!(stats.drawn, 300);
+    let (burst_i, burst_x, burst_si, burst_sx) = fx.buffer_capacities();
+    assert_eq!((burst_i, burst_x), (512, 32_768));
+    assert!(burst_si >= 300 && burst_sx >= 28_800);
+    let bg_burst = fx.frame_bind_group().cloned().expect("bg0 after burst");
+
+    // 180 layers (17,280 xforms) stay inside the 4x hysteresis band: zero GPU/CPU shrink or rebind.
+    let mid_stats = fx.prepare(&gpu.device, &gpu.queue, &frame(&burst[..180]));
+    assert_eq!(mid_stats.drawn, 180);
+    assert_eq!(fx.buffer_capacities(), (burst_i, burst_x, burst_si, burst_sx));
+    assert!(fx.frame_bind_group().is_some_and(|bg| *bg == bg_burst));
+
+    // Drop to 1 glow (0 xforms): both GPU buffers shrink to floor, CPU scratch vecs shrink, bg0 rebuilds.
+    let one = [glow()];
+    let settled = fx.prepare(&gpu.device, &gpu.queue, &frame(&one));
+    assert_eq!(settled.drawn, 1);
+    let (set_i, set_x, set_si, set_sx) = fx.buffer_capacities();
+    assert_eq!((set_i, set_x), (64, 4096));
+    assert!(set_si >= 64 && set_si < burst_si, "scratch did not shrink: {set_si} vs {burst_si}");
+    assert!(set_sx >= 4096 && set_sx < burst_sx, "scratch_xf did not shrink: {set_sx} vs {burst_sx}");
+    let bg_settled = fx.frame_bind_group().cloned().expect("bg0 after shrink");
+    assert!(bg_settled != bg_burst, "bg0 must rebuild after GPU buffer shrink");
+
+    // Steady and idle frames at floor do not thrash buffers or rebuild bg0.
+    fx.prepare(&gpu.device, &gpu.queue, &frame(&one));
+    assert_eq!(fx.buffer_capacities().0, 64);
+    assert_eq!(fx.buffer_capacities().1, 4096);
+    assert!(fx.frame_bind_group().is_some_and(|bg| *bg == bg_settled));
+
+    fx.prepare(&gpu.device, &gpu.queue, &frame(&[]));
+    let idle_before = fx.upload_stats().expect("staging after prepare");
+    fx.prepare(&gpu.device, &gpu.queue, &frame(&[]));
+    let idle_after = fx.upload_stats().expect("staging after idle");
+    assert_eq!((idle_after.writes, idle_after.submits), (idle_before.writes, idle_before.submits));
+    assert!(fx.frame_bind_group().is_some_and(|bg| *bg == bg_settled));
+
+    // Drawing after shrink renders identically to a fresh renderer.
+    let mut fresh = FxRenderer::new(&gpu.device, FORMAT, FxOptions::default());
+    let want = draw(&gpu, &mut fresh, &one, true);
+    let got = draw(&gpu, &mut fx, &one, true);
+    assert_eq!(got, want, "post-shrink bg0/insts drew differently from a fresh renderer");
+}

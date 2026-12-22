@@ -66,13 +66,18 @@ pub(crate) fn lower_shadow_to_rect(inst: &Instance) -> Instance {
     }
 }
 
+/// Minimum slot floor when shrinking `FlatShadows` CPU/GPU buffers (`16 * 128 B = 2 KiB`),
+/// matching the initial allocation in [`sync_slot`].
+pub(super) const MIN_SLOTS: usize = 16;
+pub(super) const MIN_BUFFER_BYTES: u64 = (MIN_SLOTS * std::mem::size_of::<Instance>()) as u64;
+
 /// Lazily allocated GPU vertex buffer holding lowered `Kind::Shadow` instances for one frame.
 pub(crate) struct FlatShadows {
-    slots: Vec<u32>,
-    lowered: Vec<Instance>,
-    prev: Vec<u8>,
-    buffer: Option<GrowBuffer>,
-    dirty: bool,
+    pub(super) slots: Vec<u32>,
+    pub(super) lowered: Vec<Instance>,
+    pub(super) prev: Vec<u8>,
+    pub(super) buffer: Option<GrowBuffer>,
+    pub(super) dirty: bool,
     force_recreate: bool,
 }
 
@@ -101,6 +106,42 @@ impl FlatShadows {
         self.prev.clear();
         self.dirty = true;
         self.force_recreate |= force_recreate;
+    }
+
+    /// Shrinks an oversized GPU shadow buffer (`4x` immediate / `2x` cooldown via
+    /// [`GrowBuffer::shrink_if_oversized`] down to [`MIN_BUFFER_BYTES`]) and trims oversized CPU
+    /// scratch vectors (`2x` hysteresis down to their `16`-shadow floor). Returns `true` only when
+    /// the GPU buffer was replaced, marking `self` dirty so the next [`sync_slot`] re-uploads.
+    pub(crate) fn shrink_if_oversized(&mut self, device: &rune_gpu::Device) -> bool {
+        let used_bytes = (self.lowered.len() as u64).saturating_mul(std::mem::size_of::<Instance>() as u64);
+        let gpu_replaced = self
+            .buffer
+            .as_mut()
+            .is_some_and(|buf| buf.shrink_if_oversized(device, used_bytes, MIN_BUFFER_BYTES));
+        if gpu_replaced {
+            self.prev.clear();
+            self.dirty = true;
+        }
+        let prev_floor = self.lowered.len().max(MIN_SLOTS).saturating_mul(std::mem::size_of::<Instance>());
+        shrink_vec_2x(&mut self.slots, MIN_SLOTS);
+        shrink_vec_2x(&mut self.lowered, MIN_SLOTS);
+        shrink_vec_2x(&mut self.prev, prev_floor);
+        gpu_replaced
+    }
+
+    /// Logical GPU bytes currently allocated for lowered shadows, or `None` before the first
+    /// shadow frame allocates the vertex buffer.
+    #[inline]
+    pub(crate) fn allocated_gpu_bytes(&self) -> Option<u64> {
+        self.buffer.as_ref().map(|buf| buf.buffer().size())
+    }
+}
+
+#[inline]
+pub(super) fn shrink_vec_2x<T>(vec: &mut Vec<T>, min_cap: usize) {
+    let target = vec.len().max(min_cap);
+    if vec.capacity() > target.saturating_mul(2) {
+        vec.shrink_to(target);
     }
 }
 
@@ -148,7 +189,7 @@ pub(crate) fn sync_slot(
             "flat shadows",
             rune_gpu::BufferUsages::VERTEX | rune_gpu::BufferUsages::COPY_DST,
             std::mem::size_of::<Instance>(),
-            fs.lowered.len().max(16),
+            fs.lowered.len().max(MIN_SLOTS),
             0,
         )
     });

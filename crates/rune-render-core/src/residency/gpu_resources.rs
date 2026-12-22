@@ -98,6 +98,10 @@ impl Renderer {
             let (vb_alloc, _, _, _) = cg.buffer_residency();
             ib.add(vb_alloc, 1);
         }
+        #[cfg(not(any(feature = "uber-shaders", test)))]
+        if let Some(bytes) = self.compact_glyphs.flat_shadows().and_then(|fs| fs.allocated_gpu_bytes()) {
+            ib.add(bytes, 1);
+        }
         if let Some(cq) = self.clear_quad.get() {
             ib.add(cq.size(), 1);
         }

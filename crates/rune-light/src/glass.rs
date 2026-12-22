@@ -251,18 +251,18 @@ fn max_storage_items(limits: &rune_gpu::Limits, stride: usize) -> usize {
     usize::try_from(by_bytes).unwrap_or(usize::MAX).min(MAX_SHADER_COUNT)
 }
 
-/// Computes the next storage-buffer capacity for `needed` items within `max_cap`.
-/// Keeps `current` when `needed <= current`, returns `None` when `needed > max_cap`, and
-/// otherwise rounds up to the next power of two clamped to `max_cap`.
-fn next_storage_capacity(current: usize, needed: usize, max_cap: usize) -> Option<usize> {
+/// Computes the next storage-buffer capacity for `needed` items within `max_cap`, floored at
+/// `initial.min(max_cap)`. Returns `None` when `needed > max_cap`, grows to a power of two when
+/// `needed > current`, and shrinks to `base` when `current >= base * 4` (4x hysteresis).
+fn next_storage_capacity(current: usize, needed: usize, initial: usize, max_cap: usize) -> Option<usize> {
     if needed > max_cap {
         return None;
     }
-    if needed <= current {
-        return Some(current);
+    let base = needed.max(initial).checked_next_power_of_two().unwrap_or(max_cap).min(max_cap).max(needed);
+    if needed > current || base.checked_mul(4).is_some_and(|t| current >= t) {
+        return Some(base);
     }
-    let grown = needed.checked_next_power_of_two().unwrap_or(max_cap).min(max_cap);
-    Some(grown.max(needed))
+    Some(current)
 }
 
 /// Validates both slice lengths atomically and returns target `(glass_cap, lights_cap)`.
@@ -275,8 +275,8 @@ fn plan_capacities(
     max_lights: usize,
 ) -> Result<(usize, usize), GlassCapacityError> {
     let err = || GlassCapacityError { glass: glass_len, max_glass, lights: lights_len, max_lights };
-    let target_glass = next_storage_capacity(glass_cap, glass_len, max_glass).ok_or_else(err)?;
-    let target_lights = next_storage_capacity(lights_cap, lights_len, max_lights).ok_or_else(err)?;
+    let target_glass = next_storage_capacity(glass_cap, glass_len, INITIAL_GLASS, max_glass).ok_or_else(err)?;
+    let target_lights = next_storage_capacity(lights_cap, lights_len, INITIAL_GLIGHTS, max_lights).ok_or_else(err)?;
     Ok((target_glass, target_lights))
 }
 
@@ -617,12 +617,14 @@ impl GlassRenderer {
         self.max_lights
     }
 
-    /// Currently allocated storage capacity in glass slabs (grows on demand up to [`Self::max_glass`]).
+    /// Currently allocated storage capacity in glass slabs (grows on demand up to
+    /// [`Self::max_glass`] and shrinks with 4x hysteresis back toward its initial floor).
     pub fn glass_capacity(&self) -> usize {
         self.glass_cap
     }
 
-    /// Currently allocated storage capacity in glass lights (grows on demand up to [`Self::max_lights`]).
+    /// Currently allocated storage capacity in glass lights (grows on demand up to
+    /// [`Self::max_lights`] and shrinks with 4x hysteresis back toward its initial floor).
     pub fn light_capacity(&self) -> usize {
         self.lights_cap
     }
@@ -648,8 +650,9 @@ impl GlassRenderer {
     /// `fluence` is the GI's fluence ([`crate::Inspect::fluence`]), or any black texture.
     ///
     /// Storage buffers grow on demand (power-of-two, clamped to [`Self::max_glass`] and
-    /// [`Self::max_lights`]), so steady frames allocate nothing. Returns [`Err`] without growing
-    /// buffers or recording passes if either slice exceeds its capacity ceiling.
+    /// [`Self::max_lights`]) and shrink with 4x hysteresis back toward their initial floors, so
+    /// steady frames allocate nothing. Returns [`Err`] without resizing buffers or recording
+    /// passes if either slice exceeds its capacity ceiling.
     #[allow(clippy::too_many_arguments)]
     pub fn try_render(
         &mut self,
@@ -666,13 +669,13 @@ impl GlassRenderer {
         let (target_glass, target_lights) =
             plan_capacities(self.glass_cap, glass.len(), self.max_glass, self.lights_cap, lights.len(), self.max_lights)?;
         let mut grew = false;
-        if target_glass > self.glass_cap {
+        if target_glass != self.glass_cap {
             self.glass = storage_buffer(device, "glass", target_glass, std::mem::size_of::<Glass>());
             self.glass_cap = target_glass;
             self.uploads.a = None;
             grew = true;
         }
-        if target_lights > self.lights_cap {
+        if target_lights != self.lights_cap {
             self.lights = storage_buffer(device, "glass lights", target_lights, std::mem::size_of::<GlassLight>());
             self.lights_cap = target_lights;
             self.uploads.b = None;

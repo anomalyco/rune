@@ -146,6 +146,16 @@ impl FxRenderer {
             }
         }
         let mut regrow = self.bg0.is_none();
+        regrow |= self.insts.shrink_if_oversized(
+            device,
+            (self.scratch.len() as u64).saturating_mul(INST_SIZE as u64),
+            (INITIAL_INSTS * INST_SIZE) as u64,
+        );
+        regrow |= self.xforms.shrink_if_oversized(
+            device,
+            (self.scratch_xf.len() as u64).saturating_mul(XFORM_SIZE as u64),
+            (INITIAL_XFORMS * XFORM_SIZE) as u64,
+        );
         regrow |= self.insts.ensure(device, self.scratch.len());
         regrow |= self.xforms.ensure(device, self.scratch_xf.len());
         if regrow {
@@ -169,6 +179,8 @@ impl FxRenderer {
         let staging = self.staging(device, queue);
         staging.write_buffer(self.insts.buffer(), 0, bytemuck::cast_slice(&self.scratch));
         staging.write_buffer(self.xforms.buffer(), 0, bytemuck::cast_slice(&self.scratch_xf));
+        shrink_vec_4x(&mut self.scratch, INITIAL_INSTS);
+        shrink_vec_4x(&mut self.scratch_xf, INITIAL_XFORMS);
         let g = Globals {
             viewport: [vw, vh],
             dither: if self.opts.dither { 1.0 } else { 0.0 },
@@ -201,6 +213,14 @@ impl FxRenderer {
     pub(super) fn staging(&mut self, device: &rune_gpu::Device, queue: &rune_gpu::Queue) -> rune_staging::Staging {
         let nan = Globals { viewport: [f32::NAN; 2], dither: f32::NAN, srgb: f32::NAN };
         self.staging.get_or_insert_with(|| (rune_staging::Staging::new(device, queue), nan)).0.clone()
+    }
+}
+
+#[inline]
+fn shrink_vec_4x<T>(vec: &mut Vec<T>, min_cap: usize) {
+    let target = vec.len().max(min_cap);
+    if target.checked_mul(4).is_some_and(|t| vec.capacity() >= t) {
+        vec.shrink_to(target);
     }
 }
 
