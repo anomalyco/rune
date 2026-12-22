@@ -17,58 +17,13 @@ const MAX_MORPH_SAMPLES: usize = 512;
 /// Exact cyclic alignment threshold; larger rings use coarse-to-fine search.
 const EXACT_SHIFT_LIMIT: usize = 128;
 
-/// Maximum subpaths retained per pooled [`Path`] or in the recycled `points` free-list.
-pub(crate) const MAX_POOLED_SUBPATHS: usize = 32;
+mod scratch;
 
-/// Maximum vertices retained per recycled subpath `points` vector and trim `ring` buffer.
-pub(crate) const MAX_POOLED_POINTS: usize = 1024;
-
-/// Reusable scratch buffers passed to [`trim_path_into`].
-pub(crate) struct TrimScratch<'a> {
-    pub(crate) lengths: &'a mut Vec<f32>,
-    pub(crate) ring: &'a mut Vec<[f32; 2]>,
-    pub(crate) spare: &'a mut Vec<Vec<[f32; 2]>>,
-}
-
-/// Returns `points` (cleared) to `spare` when its capacity is within `1..=MAX_POOLED_POINTS` and
-/// `spare` has room below `MAX_POOLED_SUBPATHS`; otherwise drops it.
-#[inline]
-fn recycle_points(mut points: Vec<[f32; 2]>, spare: &mut Vec<Vec<[f32; 2]>>) {
-    let cap = points.capacity();
-    if cap == 0 || cap > MAX_POOLED_POINTS || spare.len() >= MAX_POOLED_SUBPATHS {
-        return;
-    }
-    points.clear();
-    spare.push(points);
-}
-
-/// Drains `path.subpaths`, recycling eligible vertex buffers into `spare`.
-#[inline]
-pub(crate) fn recycle_path(path: &mut Path, spare: &mut Vec<Vec<[f32; 2]>>) {
-    for sub in path.subpaths.drain(..) {
-        recycle_points(sub.points, spare);
-    }
-}
-
-/// Pops a cleared vertex buffer from `spare` (or allocates a fresh one) with capacity `>= min_cap`.
-#[inline]
-pub(crate) fn take_points(spare: &mut Vec<Vec<[f32; 2]>>, min_cap: usize) -> Vec<[f32; 2]> {
-    let mut points = spare.pop().unwrap_or_default();
-    points.clear();
-    if points.capacity() < min_cap {
-        points.reserve(min_cap);
-    }
-    points
-}
-
-/// Clears `vec` and shrinks its allocation to `max_cap` when it exceeds `max_cap`.
-#[inline]
-pub(crate) fn clear_and_cap_vec<T>(vec: &mut Vec<T>, max_cap: usize) {
-    vec.clear();
-    if vec.capacity() > max_cap {
-        vec.shrink_to(max_cap);
-    }
-}
+pub(crate) use scratch::{
+    MAX_POOLED_POINTS, MAX_POOLED_SUBPATHS, TrimScratch, clear_and_cap_vec, recycle_path,
+    take_points,
+};
+use scratch::{recycle_aligned, recycle_points, with_morph_scratch};
 
 fn all_finite(values: &[f32]) -> bool {
     values.iter().all(|v| v.is_finite())
@@ -100,10 +55,11 @@ pub(crate) fn ellipse_path_into(
 /// Builds a closed elliptical [`Path`] centered at `center` with radii `[rx, ry]`.
 /// Returns an empty path when any input is non-finite or either radius is `<= 0.0`.
 pub fn ellipse_path(center: [f32; 2], radius: [f32; 2]) -> Path {
-    let mut out = Path::new();
-    let mut spare = Vec::new();
-    ellipse_path_into(center, radius, &mut spare, &mut out);
-    out
+    with_morph_scratch(|s| {
+        let mut out = Path::new();
+        ellipse_path_into(center, radius, &mut s.spare, &mut out);
+        out
+    })
 }
 
 /// Builds a closed circular [`Path`] centered at `center` with `radius`.
@@ -138,10 +94,11 @@ pub(crate) fn rounded_rect_path_into(
 /// Builds a closed rounded-rectangle [`Path`] for `rect = [x, y, width, height]` and per-corner
 /// `radii = [top_left, top_right, bottom_right, bottom_left]`.
 pub fn rounded_rect_path(rect: [f32; 4], radii: [f32; 4]) -> Path {
-    let mut out = Path::new();
-    let mut spare = Vec::new();
-    rounded_rect_path_into(rect, radii, &mut spare, &mut out);
-    out
+    with_morph_scratch(|s| {
+        let mut out = Path::new();
+        rounded_rect_path_into(rect, radii, &mut s.spare, &mut out);
+        out
+    })
 }
 
 /// The closed polygon through `count` points evenly spaced around `center` from `start` radians,
@@ -227,22 +184,40 @@ fn lerp(a: [f32; 2], b: [f32; 2], t: f32) -> [f32; 2] {
     [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]
 }
 
-/// Resamples a polyline to exactly `count` points spaced uniformly by arc length.
-fn resample_subpath(points: &[[f32; 2]], closed: bool, count: usize) -> Vec<[f32; 2]> {
-    if count == 0 || points.is_empty() {
-        return Vec::new();
-    }
-    let total = subpath_length(points, closed);
-    if points.len() == 1 || count == 1 || !total.is_finite() || total <= 1e-6 {
-        return vec![points[0]; count];
-    }
+/// Resamples a polyline into `out` with `count` points spaced uniformly by arc length, caching
+/// per-segment lengths in `seg_dists` in the exact summation order of [`subpath_length`].
+fn resample_subpath_into(
+    points: &[[f32; 2]], closed: bool, count: usize, seg_dists: &mut Vec<f32>, out: &mut Vec<[f32; 2]>,
+) {
+    out.clear();
+    if count == 0 || points.is_empty() { return; }
+    if points.len() == 1 || count == 1 { out.resize(count, points[0]); return; }
     // An open polyline has one segment fewer, and its last sample lands on its end.
     let open = usize::from(!closed);
     let (seg_count, denom) = (points.len() - open, (count - open) as f32);
-    let mut out = Vec::with_capacity(count);
+    seg_dists.clear();
+    seg_dists.reserve(seg_count);
+    let mut total = 0.0f32;
+    for w in points.windows(2) {
+        let d = dist(w[0], w[1]);
+        seg_dists.push(d);
+        total += d;
+    }
+    if closed {
+        let wrap = dist(points[points.len() - 1], points[0]);
+        seg_dists.push(wrap);
+        if points.len() > 2 {
+            total += wrap;
+        }
+    }
+    if !total.is_finite() || total <= 1e-6 {
+        out.resize(count, points[0]);
+        return;
+    }
+    out.reserve(count);
     let (mut seg_idx, mut acc) = (0usize, 0.0f32);
-    let (mut seg_a, mut seg_b) = (points[0], points[1 % points.len()]);
-    let mut seg_len = dist(seg_a, seg_b);
+    let (mut seg_a, mut seg_b) = (points[0], points[1]);
+    let mut seg_len = seg_dists[0];
 
     for i in 0..count {
         let target = total * (i as f32 / denom);
@@ -250,13 +225,12 @@ fn resample_subpath(points: &[[f32; 2]], closed: bool, count: usize) -> Vec<[f32
             acc += seg_len;
             seg_idx += 1;
             seg_a = points[seg_idx];
-            seg_b = points[(seg_idx + 1) % points.len()];
-            seg_len = dist(seg_a, seg_b);
+            seg_b = if seg_idx + 1 < points.len() { points[seg_idx + 1] } else { points[0] };
+            seg_len = seg_dists[seg_idx];
         }
         let f = ((target - acc) / seg_len).clamp(0.0, 1.0);
         out.push(lerp(seg_a, seg_b, if seg_len > 1e-6 { f } else { 0.0 }));
     }
-    out
 }
 
 fn shift_cost(a: &[[f32; 2]], b: &[[f32; 2]], shift: usize) -> f64 {
@@ -280,6 +254,47 @@ fn shift_cost(a: &[[f32; 2]], b: &[[f32; 2]], shift: usize) -> f64 {
     sum
 }
 
+fn points_finite(points: &[[f32; 2]]) -> bool {
+    points.iter().all(|p| p[0].is_finite() && p[1].is_finite())
+}
+
+/// Squared distance for `b` rotated left by `shift`, stopping once `sum >= limit`.
+///
+/// Callers must verify every coordinate in `a` and `b` is finite so each `dx * dx + dy * dy` term
+/// is non-negative (never `NaN`) and partial sums accumulate in the exact order of [`shift_cost`].
+fn shift_cost_bounded(a: &[[f32; 2]], b: &[[f32; 2]], shift: usize, limit: f64) -> f64 {
+    let n = a.len();
+    debug_assert_eq!(b.len(), n);
+    if n == 0 {
+        debug_assert_eq!(shift, 0);
+        return 0.0;
+    }
+    debug_assert!(shift < n);
+    let split = n - shift;
+    let mut sum = 0.0f64;
+    for (sa, sb) in [(&a[..split], &b[shift..]), (&a[split..], &b[..shift])] {
+        let (ca, cb) = (sa.chunks_exact(8), sb.chunks_exact(8));
+        let (ra, rb) = (ca.remainder(), cb.remainder());
+        for (ba, bb) in ca.zip(cb) {
+            for i in 0..8 {
+                let (dx, dy) = ((ba[i][0] - bb[i][0]) as f64, (ba[i][1] - bb[i][1]) as f64);
+                sum += dx * dx + dy * dy;
+            }
+            if sum >= limit {
+                return sum;
+            }
+        }
+        for (&pa, &pb) in ra.iter().zip(rb) {
+            let (dx, dy) = ((pa[0] - pb[0]) as f64, (pa[1] - pb[1]) as f64);
+            sum += dx * dx + dy * dy;
+        }
+        if sum >= limit {
+            return sum;
+        }
+    }
+    sum
+}
+
 /// Finds the cyclic vertex rotation of `b` minimizing squared distance to `a` so closed contour
 /// morphs stay untwisted.
 fn best_cyclic_shift(a: &[[f32; 2]], b: &[[f32; 2]]) -> usize {
@@ -287,14 +302,22 @@ fn best_cyclic_shift(a: &[[f32; 2]], b: &[[f32; 2]]) -> usize {
     if n <= 1 || b.len() != n {
         return 0;
     }
+    let finite = points_finite(a) && points_finite(b);
+    let zero = (0, shift_cost(a, b, 0));
+    if finite && zero.1 == 0.0 {
+        return 0;
+    }
     // The cheapest of `shifts`, keeping `best` (shift, cost) on ties.
     let cheapest = |best: (usize, f64), shifts: &mut dyn Iterator<Item = usize>| {
         shifts.fold(best, |best, shift| {
-            let cost = shift_cost(a, b, shift);
+            let cost = if finite {
+                shift_cost_bounded(a, b, shift, best.1)
+            } else {
+                shift_cost(a, b, shift)
+            };
             if cost < best.1 { (shift, cost) } else { best }
         })
     };
-    let zero = (0, shift_cost(a, b, 0));
     if n <= EXACT_SHIFT_LIMIT {
         return cheapest(zero, &mut (1..n)).0;
     }
@@ -312,56 +335,62 @@ struct AlignedSubpath {
     closed: bool,
 }
 
-/// `sub` resampled to `n` points, or `n` copies of `other`'s centroid when `sub` is empty.
-fn resample_or_centroid(sub: &Subpath, other: &Subpath, n: usize) -> Vec<[f32; 2]> {
+/// Resamples `sub` to `n` points into a buffer from `spare`, or fills `n` copies of `other`'s
+/// centroid when `sub` is empty.
+fn resample_or_centroid_into(
+    sub: &Subpath, other: &Subpath, n: usize, seg_dists: &mut Vec<f32>, spare: &mut Vec<Vec<[f32; 2]>>,
+) -> Vec<[f32; 2]> {
+    let mut out = take_points(spare, n);
     if sub.points.is_empty() {
-        vec![centroid(&other.points); n]
+        out.resize(n, centroid(&other.points));
     } else {
-        resample_subpath(&sub.points, sub.closed, n)
+        resample_subpath_into(&sub.points, sub.closed, n, seg_dists, &mut out);
     }
+    out
 }
 
 /// A subpath with no counterpart: its resampled points and as many copies of its centroid,
 /// which it collapses to, or with `grow` grows from.
-fn lone(sub: &Subpath, grow: bool) -> (Vec<[f32; 2]>, Vec<[f32; 2]>, bool) {
+fn lone_into(
+    sub: &Subpath, grow: bool, seg_dists: &mut Vec<f32>, spare: &mut Vec<Vec<[f32; 2]>>,
+) -> AlignedSubpath {
     let n = sub.points.len().min(MAX_MORPH_SAMPLES);
-    let (c, own) = (
-        centroid(&sub.points),
-        resample_subpath(&sub.points, sub.closed, n),
-    );
-    let (from, to) = if grow {
-        (vec![c; n], own)
-    } else {
-        (own, vec![c; n])
-    };
-    (from, to, sub.closed)
+    let c = centroid(&sub.points);
+    let mut own = take_points(spare, n);
+    resample_subpath_into(&sub.points, sub.closed, n, seg_dists, &mut own);
+    let mut collapsed = take_points(spare, n);
+    collapsed.resize(n, c);
+    let (from, to) = if grow { (collapsed, own) } else { (own, collapsed) };
+    AlignedSubpath { from, to, closed: sub.closed }
 }
 
-fn align_paths(from: &Path, to: &Path) -> Vec<AlignedSubpath> {
+fn align_paths_into(
+    from: &Path, to: &Path, seg_dists: &mut Vec<f32>,
+    spare: &mut Vec<Vec<[f32; 2]>>, out: &mut Vec<AlignedSubpath>,
+) {
+    recycle_aligned(out, spare);
     let count = from.subpaths.len().max(to.subpaths.len());
-    let mut out = Vec::with_capacity(count);
+    out.reserve(count);
     for i in 0..count {
-        let (from, to, closed) = match (from.subpaths.get(i), to.subpaths.get(i)) {
+        let aligned = match (from.subpaths.get(i), to.subpaths.get(i)) {
             (Some(sa), Some(sb)) if !(sa.points.is_empty() && sb.points.is_empty()) => {
                 let closed = sa.closed || sb.closed;
                 let min_pts = if closed { 3 } else { 2 };
-                let n = sa.points.len().max(sb.points.len());
-                let n = n.clamp(min_pts, MAX_MORPH_SAMPLES);
-                let ra = resample_or_centroid(sa, sb, n);
-                let mut rb = resample_or_centroid(sb, sa, n);
+                let n = sa.points.len().max(sb.points.len()).clamp(min_pts, MAX_MORPH_SAMPLES);
+                let ra = resample_or_centroid_into(sa, sb, n, seg_dists, spare);
+                let mut rb = resample_or_centroid_into(sb, sa, n, seg_dists, spare);
                 if closed {
                     let shift = best_cyclic_shift(&ra, &rb);
                     rb.rotate_left(shift);
                 }
-                (ra, rb, closed)
+                AlignedSubpath { from: ra, to: rb, closed }
             }
-            (Some(sa), None) if !sa.points.is_empty() => lone(sa, false),
-            (None, Some(sb)) if !sb.points.is_empty() => lone(sb, true),
+            (Some(sa), None) if !sa.points.is_empty() => lone_into(sa, false, seg_dists, spare),
+            (None, Some(sb)) if !sb.points.is_empty() => lone_into(sb, true, seg_dists, spare),
             _ => continue,
         };
-        out.push(AlignedSubpath { from, to, closed });
+        out.push(aligned);
     }
-    out
 }
 
 fn copy_path_into(src: &Path, spare: &mut Vec<Vec<[f32; 2]>>, out: &mut Path) {
@@ -452,10 +481,13 @@ pub fn morph_paths(from: &Path, to: &Path, t: f32) -> Path {
     if t == 1.0 {
         return to.clone();
     }
-    let mut out = Path::new();
-    let mut spare = Vec::new();
-    blend_aligned_into(&align_paths(from, to), t, &mut spare, &mut out);
-    out
+    with_morph_scratch(|s| {
+        align_paths_into(from, to, &mut s.seg_dists, &mut s.spare, &mut s.aligned);
+        let mut out = Path::new();
+        blend_aligned_into(&s.aligned, t, &mut s.spare, &mut out);
+        recycle_aligned(&mut s.aligned, &mut s.spare);
+        out
+    })
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -490,17 +522,20 @@ impl MorphPath {
     pub fn from_track(track: Track<Path>) -> Self {
         let keys: Vec<_> = track.iter_keys().collect();
         let mut segments = Vec::with_capacity(keys.len().saturating_sub(1));
-        for w in keys.windows(2) {
-            let (k0, k1) = (w[0], w[1]);
-            let (a, b) = (&k0.value, &k1.value);
-            let hold = a == b || matches!(k0.easing, TrackEasing::Hold);
-            let aligned = if hold { Vec::new() } else { align_paths(a, b) };
-            let (t0, t1, easing) = (k0.time, k1.time, k0.easing);
-            segments.push(MorphSegment {
-                t0,
-                t1,
-                easing,
-                aligned,
+        if keys.len() >= 2 {
+            with_morph_scratch(|s| {
+                let mut no_spare = Vec::new();
+                for w in keys.windows(2) {
+                    let (k0, k1) = (w[0], w[1]);
+                    let (a, b) = (&k0.value, &k1.value);
+                    let hold = a == b || matches!(k0.easing, TrackEasing::Hold);
+                    let mut aligned = Vec::new();
+                    if !hold {
+                        align_paths_into(a, b, &mut s.seg_dists, &mut no_spare, &mut aligned);
+                    }
+                    let (t0, t1, easing) = (k0.time, k1.time, k0.easing);
+                    segments.push(MorphSegment { t0, t1, easing, aligned });
+                }
             });
         }
         Self { track, segments }
@@ -591,10 +626,11 @@ impl MorphPath {
 
     /// Samples the morphed [`Path`] at `time_secs` using the pre-aligned vertex pairs.
     pub fn sample(&self, time_secs: f64) -> Path {
-        let mut out = Path::new();
-        let mut spare = Vec::new();
-        self.sample_into(time_secs, &mut spare, &mut out);
-        out
+        with_morph_scratch(|s| {
+            let mut out = Path::new();
+            self.sample_into(time_secs, &mut s.spare, &mut out);
+            out
+        })
     }
 }
 /// Extracts the normalized `[start, end]` slice (`0.0..=1.0`) shifted by `offset` (wrapping modulo
@@ -603,13 +639,16 @@ impl MorphPath {
 /// Matches [`rune_shape::Shape::trimmed`] when `offset == 0.0` (returns empty when `end <= start`).
 /// Wrapping `offset` lets closed rings and tracks animate continuous travelling arcs/dashes.
 pub fn trim_path(path: &Path, start: f32, end: f32, offset: f32) -> Path {
-    let mut lengths = Vec::new();
-    let mut ring = Vec::new();
-    let mut spare = Vec::new();
-    let mut out = Path::new();
-    let mut scratch = TrimScratch { lengths: &mut lengths, ring: &mut ring, spare: &mut spare };
-    trim_path_into(path, start, end, offset, &mut scratch, &mut out);
-    out
+    with_morph_scratch(|s| {
+        let mut out = Path::new();
+        let mut scratch = TrimScratch {
+            lengths: &mut s.lengths,
+            ring: &mut s.ring,
+            spare: &mut s.spare,
+        };
+        trim_path_into(path, start, end, offset, &mut scratch, &mut out);
+        out
+    })
 }
 
 /// Writes the trimmed `[start, end]` slice of `path` (shifted by wrapping `offset`) into `out`,
@@ -742,3 +781,7 @@ pub(crate) struct EvalScratchStats {
 #[cfg(test)]
 #[path = "morph_scratch_tests.rs"]
 mod morph_scratch_tests;
+
+#[cfg(test)]
+#[path = "morph_fast_tests.rs"]
+mod morph_fast_tests;
