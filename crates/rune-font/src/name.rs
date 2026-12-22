@@ -1,4 +1,5 @@
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::{self, Write as _};
 
 use crate::be::{slice_at, tags, tail_at, u16_at};
@@ -165,24 +166,25 @@ impl<'a> Name<'a> {
         }
     }
 
+    fn record_bytes(&self, rec: &NameRecord) -> Option<(&'a [u8], NameEncoding)> {
+        let enc = record_encoding(rec)?;
+        let raw = slice_at(self.storage, rec.offset as usize, rec.length as usize)?;
+        if enc == NameEncoding::Utf16Be && !raw.len().is_multiple_of(2) {
+            return None;
+        }
+        Some((raw, enc))
+    }
+
     /// Decodes a single [`NameRecord`] into a UTF-8 `String` (UTF-16BE or MacRoman).
     pub fn decode_record(&self, rec: &NameRecord) -> Option<String> {
-        let raw = slice_at(self.storage, rec.offset as usize, rec.length as usize)?;
-        match rec.platform_id {
-            PLATFORM_UNICODE => decode_utf16_be(raw),
-            PLATFORM_WINDOWS => match rec.encoding_id {
-                0 | 1 | 10 => decode_utf16_be(raw),
-                _ => None,
-            },
-            PLATFORM_MACINTOSH if rec.encoding_id == 0 => decode_mac_roman(raw),
-            _ => None,
-        }
+        let (raw, enc) = self.record_bytes(rec)?;
+        decode_bytes(raw, enc)
     }
 
     /// Returns the highest-priority decoded string for `name_id` (preferring Windows en-US,
     /// Unicode, and MacRoman English).
     pub fn get(&self, id: u16) -> Option<String> {
-        let mut best: Option<(u8, String)> = None;
+        let mut best: Option<(u8, &'a [u8], NameEncoding)> = None;
         for rec in self.records() {
             if rec.name_id != id {
                 continue;
@@ -190,18 +192,19 @@ impl<'a> Name<'a> {
             let Some(rank) = record_rank(&rec) else {
                 continue;
             };
-            if best.as_ref().is_some_and(|(best_rank, _)| rank <= *best_rank) {
+            if best.is_some_and(|(best_rank, _, _)| rank <= best_rank) {
                 continue;
             }
-            let Some(decoded) = self.decode_record(&rec) else {
+            let Some((raw, enc)) = self.record_bytes(&rec) else {
                 continue;
             };
-            best = Some((rank, decoded));
+            best = Some((rank, raw, enc));
             if rank == 100 {
                 break;
             }
         }
-        best.map(|(_, s)| s)
+        let (_, raw, enc) = best?;
+        decode_bytes(raw, enc)
     }
 
     /// Returns the first decodable string matching both `name_id` and `platform_id`.
@@ -267,17 +270,48 @@ fn record_rank(rec: &NameRecord) -> Option<u8> {
     }
 }
 
+fn decode_bytes(raw: &[u8], enc: NameEncoding) -> Option<String> {
+    match enc {
+        NameEncoding::Utf16Be => decode_utf16_be(raw),
+        NameEncoding::MacRoman => decode_mac_roman(raw),
+    }
+}
+
 fn decode_utf16_be(raw: &[u8]) -> Option<String> {
     if !raw.len().is_multiple_of(2) {
         return None;
     }
-    let mut out = String::new();
-    out.try_reserve(raw.len() / 2).ok()?;
-    let units = raw
-        .chunks_exact(2)
-        .map(|pair| u16::from_be_bytes([pair[0], pair[1]]));
-    for decoded in char::decode_utf16(units) {
-        out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+    let mut buf = Vec::new();
+    buf.try_reserve(raw.len() / 2).ok()?;
+    // Fast path: four ASCII UTF-16BE units per word (high byte 0, low byte < 0x80).
+    let (chunks, tail) = raw.as_chunks::<8>();
+    let mut consumed = 0usize;
+    for chunk in chunks {
+        if (u64::from_be_bytes(*chunk) & 0xFF80_FF80_FF80_FF80) != 0 {
+            break;
+        }
+        buf.extend_from_slice(&[chunk[1], chunk[3], chunk[5], chunk[7]]);
+        consumed += 8;
+    }
+    if consumed == chunks.len() * 8 {
+        for pair in tail.as_chunks::<2>().0 {
+            if pair[0] != 0 || pair[1] >= 0x80 {
+                break;
+            }
+            buf.push(pair[1]);
+            consumed += 2;
+        }
+    }
+    let mut out = String::from_utf8(buf).ok()?;
+    if consumed < raw.len() {
+        let units = raw[consumed..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_be_bytes(*pair));
+        for decoded in char::decode_utf16(units) {
+            out.push(decoded.unwrap_or(char::REPLACEMENT_CHARACTER));
+        }
     }
     Some(out)
 }
@@ -386,54 +420,37 @@ impl Iterator for LocalizedChars<'_> {
 
 #[derive(Clone, Copy, Debug)]
 enum Language {
+    Deferred,
+    Unknown,
     Inline {
         buf: [u8; MAX_INLINE_LANGUAGE_LEN],
         len: u8,
     },
-    Static(&'static str),
 }
 
 impl Language {
-    fn from_record(name: &Name<'_>, rec: &NameRecord) -> Option<Self> {
-        if name.version == 1 && rec.language_id >= BASE_LANG_TAG_ID {
-            let idx = (rec.language_id - BASE_LANG_TAG_ID) as usize;
-            let base = idx.checked_mul(4)?;
-            let len = u16_at(name.lang_tags, base)? as usize;
-            let off = u16_at(name.lang_tags, base + 2)? as usize;
-            let raw = slice_at(name.storage, off, len)?;
-            let out_len = raw.len() / 2;
-            if !raw.len().is_multiple_of(2) || out_len > MAX_INLINE_LANGUAGE_LEN {
+    fn from_lang_tag(name: &Name<'_>, language_id: u16) -> Option<Self> {
+        let idx = (language_id - BASE_LANG_TAG_ID) as usize;
+        let base = idx.checked_mul(4)?;
+        let len = u16_at(name.lang_tags, base)? as usize;
+        let off = u16_at(name.lang_tags, base + 2)? as usize;
+        let raw = slice_at(name.storage, off, len)?;
+        let out_len = raw.len() / 2;
+        if !raw.len().is_multiple_of(2) || out_len > MAX_INLINE_LANGUAGE_LEN {
+            return None;
+        }
+        let mut buf = [0u8; MAX_INLINE_LANGUAGE_LEN];
+        for (slot, pair) in buf.iter_mut().zip(raw.chunks_exact(2)) {
+            let unit = u16::from_be_bytes([pair[0], pair[1]]);
+            if unit > 0x7F {
                 return None;
             }
-            let mut buf = [0u8; MAX_INLINE_LANGUAGE_LEN];
-            for (slot, pair) in buf.iter_mut().zip(raw.chunks_exact(2)) {
-                let unit = u16::from_be_bytes([pair[0], pair[1]]);
-                if unit > 0x7F {
-                    return None;
-                }
-                *slot = unit as u8;
-            }
-            Some(Self::Inline {
-                buf,
-                len: out_len as u8,
-            })
-        } else {
-            let tag = match rec.platform_id {
-                PLATFORM_MACINTOSH => lookup_lang_tag(&MAC_LANG_TAGS, rec.language_id)?,
-                PLATFORM_WINDOWS => lookup_lang_tag(&WIN_LANG_TAGS, rec.language_id)?,
-                _ => return None,
-            };
-            Some(Self::Static(tag))
+            *slot = unit as u8;
         }
-    }
-
-    fn as_str(&self) -> &str {
-        match self {
-            Self::Inline { buf, len } => {
-                core::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or_default()
-            }
-            Self::Static(tag) => tag,
-        }
+        Some(Self::Inline {
+            buf,
+            len: out_len as u8,
+        })
     }
 }
 
@@ -441,14 +458,18 @@ impl Language {
 #[derive(Clone, Copy, Debug)]
 pub struct LocalizedString<'a> {
     record: NameRecord,
-    language: Option<Language>,
+    language: Language,
     data: &'a [u8],
     encoding: Option<NameEncoding>,
 }
 
 impl<'a> LocalizedString<'a> {
     fn new(name: &Name<'a>, record: NameRecord) -> Self {
-        let language = Language::from_record(name, &record);
+        let language = if name.version == 1 && record.language_id >= BASE_LANG_TAG_ID {
+            Language::from_lang_tag(name, record.language_id).unwrap_or(Language::Unknown)
+        } else {
+            Language::Deferred
+        };
         let raw = slice_at(name.storage, record.offset as usize, record.length as usize);
         let (data, encoding) = match (raw, record_encoding(&record)) {
             (Some(bytes), Some(enc)) => (bytes, Some(enc)),
@@ -471,7 +492,11 @@ impl<'a> LocalizedString<'a> {
     /// Returns the BCP-47 language tag for this record, when known.
     #[inline]
     pub fn language(&self) -> Option<&str> {
-        self.language.as_ref().map(Language::as_str)
+        match &self.language {
+            Language::Inline { buf, len } => core::str::from_utf8(&buf[..usize::from(*len)]).ok(),
+            Language::Deferred => static_lang_tag(self.record.platform_id, self.record.language_id),
+            Language::Unknown => None,
+        }
     }
 
     /// Returns a zero-allocation iterator over the decoded characters of this string.
@@ -547,6 +572,17 @@ impl<'a> Iterator for LocalizedStrings<'a> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         (0, self.records.size_hint().1)
+    }
+}
+
+#[inline]
+fn static_lang_tag(platform_id: u16, language_id: u16) -> Option<&'static str> {
+    match (platform_id, language_id) {
+        (PLATFORM_WINDOWS, WIN_EN_US) => Some("en-US"),
+        (PLATFORM_WINDOWS, id) => lookup_lang_tag(&WIN_LANG_TAGS, id),
+        (PLATFORM_MACINTOSH, 0) => Some("en"),
+        (PLATFORM_MACINTOSH, id) => lookup_lang_tag(&MAC_LANG_TAGS, id),
+        _ => None,
     }
 }
 
