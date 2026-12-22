@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
+use super::rows::truncate_shaped_line;
 use crate::diff::{FileStatus, LineKind};
 
 pub(super) type LabelsFn = Rc<dyn Fn(DiffLabel<'_>) -> Option<String>>;
@@ -34,7 +35,9 @@ pub enum DiffLabel<'a> {
     /// Accessible name of the diff's outer list (English: `"Diff"`).
     List,
     /// Accessible name of a diff line row (English: `"added line 12: ..."`,
-    /// `"removed line 12: ..."`, `"unchanged line 12: ..."`).
+    /// `"removed line 12: ..."`, `"unchanged line 12: ..."`). The default English formatter caps
+    /// `text` at the shaped display byte limit with a trailing `…`; custom
+    /// [`DiffView::labels`](super::DiffView::labels) callbacks still receive the raw `text`.
     Line {
         kind: LineKind,
         number: u32,
@@ -169,10 +172,12 @@ pub(super) fn english(label: DiffLabel<'_>) -> String {
                 LineKind::Removed => "removed",
                 LineKind::Context => "unchanged",
             };
+            let (shown, truncated) = truncate_shaped_line(text);
+            let ellipsis = if truncated { "…" } else { "" };
             // Presized: `format!` guesses from the literal pieces alone and regrows for long lines.
             // The 18 bytes are " line " + ": " + up to 10 digits of `number`.
-            let mut out = String::with_capacity(kind.len() + text.len() + 18);
-            write!(out, "{kind} line {number}: {text}").ok();
+            let mut out = String::with_capacity(kind.len() + shown.len() + ellipsis.len() + 18);
+            write!(out, "{kind} line {number}: {shown}{ellipsis}").ok();
             out
         }
         DiffLabel::CommentLine => "Comment on this line".into(),

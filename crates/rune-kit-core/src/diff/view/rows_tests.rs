@@ -1,8 +1,12 @@
-use rune::{Cx, El, Env, Runtime, col};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use rune::rune_json::Value;
+use rune::{Cx, El, ElementInfo, Env, Runtime, col};
 
 use super::{MAX_SHAPED_LINE_BYTES, shaped_unwrapped_line, truncate_shaped_line};
 use crate::Kit;
-use crate::diff::{DiffState, DiffView, FileDiff, LineRange, LineRef, Side};
+use crate::diff::{DiffLabel, DiffLine, DiffMode, DiffState, DiffView, FileDiff, LineKind, LineRange, LineRef, Side};
 
 #[test]
 fn truncate_shaped_line_respects_limit_and_multibyte_utf8_boundaries() {
@@ -153,4 +157,273 @@ fn post_expansion_4kib_cap_bounds_tabbed_and_wrapped_lines_and_unwrapped_width_m
         assert!(s.ends_with('…'));
         assert!(s.len() <= MAX_SHAPED_LINE_BYTES + '…'.len_utf8());
     }
+}
+fn settle<S: 'static>(rt: &mut Runtime<S>) {
+    for _ in 0..8 {
+        rt.frame(1.0 / 60.0);
+    }
+}
+
+fn find_el<S: 'static>(rt: &Runtime<S>, suffix: &str) -> ElementInfo {
+    let want = format!("/{suffix}");
+    rt.elements()
+        .into_iter()
+        .find(|e| (e.path == suffix || e.path.ends_with(&want)) && !e.exiting)
+        .unwrap_or_else(|| panic!("element ending with `{suffix}` not found"))
+}
+
+fn a11y_find<'a>(node: &'a Value, key: &str) -> Option<&'a Value> {
+    if node.get("key").and_then(Value::as_str) == Some(key) {
+        return Some(node);
+    }
+    node.get("children")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find_map(|c| a11y_find(c, key))
+}
+
+#[test]
+fn minified_line_default_label_truncates_while_custom_namer_sees_raw_text() {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum LabelMode {
+        Default,
+        Blank,
+        Custom,
+    }
+    struct App {
+        diff: DiffState,
+        mode: LabelMode,
+        seen: Rc<RefCell<Option<String>>>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        let mut dv = DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff);
+        match s.mode {
+            LabelMode::Default => {}
+            LabelMode::Blank => {
+                dv = dv.labels(|label| match label {
+                    DiffLabel::Line { .. } => Some("   ".into()),
+                    _ => None,
+                });
+            }
+            LabelMode::Custom => {
+                let seen = Rc::clone(&s.seen);
+                dv = dv.labels(move |label| match label {
+                    DiffLabel::Line { kind: LineKind::Added, number: 1, text } => {
+                        if !text.is_empty() {
+                            *seen.borrow_mut() = Some(text.to_owned());
+                        }
+                        Some(format!("len:{}", text.len()))
+                    }
+                    _ => None,
+                });
+            }
+        }
+        col().w_full().h_full().child(dv.build(s, &kit))
+    }
+
+    let mut long_new = "a".repeat(MAX_SHAPED_LINE_BYTES - 1);
+    long_new.push('🚀');
+    long_new.push_str(&"c".repeat(12_000));
+    long_new.push_str("END_SENTINEL");
+    let exact = "z".repeat(MAX_SHAPED_LINE_BYTES);
+    let file = FileDiff::from_texts("bundle.min.js", "", &format!("{long_new}\n{exact}\n"));
+    let seen = Rc::new(RefCell::new(None));
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(vec![file]), mode: LabelMode::Default, seen: Rc::clone(&seen) },
+        view,
+        (800.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let default_lbl = find_el(&rt, "df0.n1").label.expect("default added line label");
+    let body = default_lbl.strip_prefix("added line 1: ").expect("added line prefix");
+    assert_eq!(body.len(), (MAX_SHAPED_LINE_BYTES - 1) + '…'.len_utf8());
+    assert!(body.ends_with('…'));
+    assert!(!body.contains('🚀') && !body.contains("END_SENTINEL"));
+    assert_eq!(find_el(&rt, "df0.n2").label, Some(format!("added line 2: {exact}")));
+
+    // Blank namer output still falls back to the truncated English label.
+    rt.state.mode = LabelMode::Blank;
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(find_el(&rt, "df0.n1").label.as_deref(), Some(default_lbl.as_str()));
+
+    // Custom namer receives the full untruncated raw line text.
+    rt.state.mode = LabelMode::Custom;
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(seen.borrow().as_deref(), Some(long_new.as_str()));
+    assert_eq!(find_el(&rt, "df0.n1").label, Some(format!("len:{}", long_new.len())));
+}
+
+#[test]
+fn a11y_line_labels_toggles_labels_and_prefix_across_row_memos() {
+    struct App {
+        diff: DiffState,
+        a11y_line_labels: bool,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().w_full().h_full().child(
+            DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                .a11y_line_labels(s.a11y_line_labels)
+                .build(s, &kit),
+        )
+    }
+
+    let file = FileDiff::from_texts("a.rs", "ctx\nold_line\n", "ctx\nnew_line\n");
+    let mut rt = Runtime::new(
+        App { diff: DiffState::new(vec![file]), a11y_line_labels: false },
+        view,
+        (800.0, 400.0),
+        Env::new(true, 1.0),
+    );
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let rev = rt.state.diff.rev;
+    assert_eq!(find_el(&rt, "rows").label.as_deref(), Some("Diff"));
+    assert_eq!(find_el(&rt, "df0").label.as_deref(), Some("a.rs, 1 added, 1 removed"));
+    assert!(find_el(&rt, "df0.c1").label.is_none());
+    assert!(find_el(&rt, "df0.o2").label.is_none());
+    assert!(find_el(&rt, "df0.n2").label.is_none());
+    let tree = rt.accessibility_json();
+    assert_eq!(a11y_find(a11y_find(&tree, "df0.o2").unwrap(), "text").unwrap()["name"], "old_line");
+    assert_eq!(a11y_find(a11y_find(&tree, "df0.n2").unwrap(), "text").unwrap()["name"], "new_line");
+
+    // Re-enabling without mutating DiffState invalidates row memos and restores labels + prefixes.
+    rt.state.a11y_line_labels = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(rt.state.diff.rev, rev);
+    assert_eq!(find_el(&rt, "df0.c1").label.as_deref(), Some("unchanged line 1: ctx"));
+    assert_eq!(find_el(&rt, "df0.o2").label.as_deref(), Some("removed line 2: old_line"));
+    assert_eq!(find_el(&rt, "df0.n2").label.as_deref(), Some("added line 2: new_line"));
+    let tree = rt.accessibility_json();
+    assert_eq!(a11y_find(a11y_find(&tree, "df0.o2").unwrap(), "text").unwrap()["name"], "removed line 2: old_line");
+    assert_eq!(a11y_find(a11y_find(&tree, "df0.n2").unwrap(), "text").unwrap()["name"], "added line 2: new_line");
+
+    // Split mode honors the same toggle and memo invalidation on both halves.
+    rt.state.diff.set_mode(DiffMode::Split);
+    rt.state.a11y_line_labels = false;
+    rt.invalidate();
+    settle(&mut rt);
+    let split_rev = rt.state.diff.rev;
+    assert!(find_el(&rt, "df0.o2/old").label.is_none());
+    assert!(find_el(&rt, "df0.o2/new").label.is_none());
+    let tree = rt.accessibility_json();
+    let pair = a11y_find(&tree, "df0.o2").unwrap();
+    assert_eq!(a11y_find(a11y_find(pair, "new").unwrap(), "text").unwrap()["name"], "new_line");
+
+    rt.state.a11y_line_labels = true;
+    rt.invalidate();
+    settle(&mut rt);
+    assert_eq!(rt.state.diff.rev, split_rev);
+    assert_eq!(find_el(&rt, "df0.o2/old").label.as_deref(), Some("removed line 2: old_line"));
+    assert_eq!(find_el(&rt, "df0.o2/new").label.as_deref(), Some("added line 2: new_line"));
+    let tree = rt.accessibility_json();
+    let pair = a11y_find(&tree, "df0.o2").unwrap();
+    assert_eq!(a11y_find(a11y_find(pair, "new").unwrap(), "text").unwrap()["name"], "added line 2: new_line");
+}
+
+#[test]
+fn hidden_plus_omits_label_while_staying_clickable_and_cursor_plus_keeps_label() {
+    struct App {
+        diff: DiffState,
+        comments: Vec<LineRange>,
+    }
+    fn view(s: &App, _: &mut Cx<App>) -> El {
+        let kit = Kit::neutral(true);
+        col().w_full().h_full().child(
+            DiffView::new(|a: &App| &a.diff, |a: &mut App| &mut a.diff)
+                .on_comment(|a: &mut App, lines, _| a.comments.push(lines))
+                .build(s, &kit),
+        )
+    }
+
+    let mut diff = DiffState::new(vec![FileDiff::from_texts("a.rs", "old\n", "new\n")]);
+    diff.set_cursor(Some(DiffLine { file: 0, at: LineRef::new(Side::New, 1) }));
+    let mut rt = Runtime::new(App { diff, comments: Vec::new() }, view, (800.0, 400.0), Env::new(true, 1.0));
+    rt.frame(0.0);
+    settle(&mut rt);
+
+    let cursor_plus = find_el(&rt, "df0.n1/gutter/plus");
+    assert_eq!(cursor_plus.role, "button");
+    assert_eq!(cursor_plus.label.as_deref(), Some("Comment on this line"));
+
+    let hidden_plus = find_el(&rt, "df0.o1/gutter/plus");
+    // `bind_plus` calls `on_press`, which auto-promotes the default group role to `"button"`.
+    assert_eq!(hidden_plus.role, "button");
+    assert!(hidden_plus.label.is_none());
+    assert_eq!(hidden_plus.opacity, 0.0);
+    let hidden_node = rt
+        .core()
+        .tree
+        .iter_nodes()
+        .find(|n| n.path == hidden_plus.path)
+        .expect("hidden plus node");
+    assert!(hidden_node.a11y.hidden);
+
+    let tree = rt.accessibility_json();
+    let visible_a11y = a11y_find(a11y_find(&tree, "df0.n1").unwrap(), "plus").expect("cursor plus in a11y tree");
+    assert_eq!(visible_a11y["role"], "button");
+    assert_eq!(visible_a11y["name"], "Comment on this line");
+    assert!(a11y_find(a11y_find(&tree, "df0.o1").unwrap(), "plus").is_none());
+
+    let (x, y) = (hidden_plus.rect[0] + hidden_plus.rect[2] / 2.0, hidden_plus.rect[1] + hidden_plus.rect[3] / 2.0);
+    rt.pointer_move(x, y);
+    rt.frame(1.0 / 60.0);
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(1.0 / 60.0);
+    assert_eq!(rt.state.comments, vec![LineRange::line(0, LineRef::new(Side::Old, 1))]);
+}
+
+#[test]
+fn split_hover_tracking_distinguishes_sides_and_rows_with_compact_keys() {
+    let old = "o1\no2\no3\no4\no5\no6\n";
+    let new = "n1\nn2\nn3\nn4\nn5\nn6\n";
+    let mut st = DiffState::new(vec![FileDiff::from_texts("a.rs", old, new)]);
+    st.set_mode(DiffMode::Split);
+    assert_eq!(st.keys.len(), 7);
+    let [_, k1, k2, k3, k4, k5, k6] = [
+        st.keys[0], st.keys[1], st.keys[2], st.keys[3], st.keys[4], st.keys[5], st.keys[6],
+    ];
+
+    assert!(st.hover_text(Side::Old, k1, true));
+    assert!(!st.hover_text(Side::Old, k1, true));
+    assert_eq!(st.copy_side(), Side::Old);
+
+    // Entering the right half of the same split row keeps Side::Old, and leaving only the right
+    // half must leave (Side::Old, k1) tracked.
+    assert!(!st.hover_text(Side::New, k1, true));
+    assert_eq!(st.copy_side(), Side::Old);
+    assert!(!st.hover_text(Side::New, k1, false));
+    assert!(!st.hover_text(Side::New, k2, true));
+    assert_eq!(st.copy_side(), Side::Old);
+
+    // Once (Side::Old, k1) leaves, entering a Side::New cell switches copy_side to Side::New.
+    assert!(!st.hover_text(Side::Old, k1, false));
+    assert!(st.hover_text(Side::New, k2, true));
+    assert_eq!(st.copy_side(), Side::New);
+    assert!(!st.hover_text(Side::New, k2, false));
+
+    // Spill past SmallVec's 4 inline slots and verify every entered key remains tracked.
+    assert!(st.hover_text(Side::Old, k1, true));
+    for k in [k2, k3, k4, k5] {
+        assert!(!st.hover_text(Side::Old, k, true));
+    }
+    assert!(!st.hover_text(Side::New, k6, true));
+    for k in [k1, k2, k3, k4] {
+        assert!(!st.hover_text(Side::Old, k, false));
+    }
+    assert!(!st.hover_text(Side::New, k6, true));
+    assert_eq!(st.copy_side(), Side::Old);
+    assert!(!st.hover_text(Side::Old, k5, false));
+    assert!(st.hover_text(Side::New, k6, true));
+    assert_eq!(st.copy_side(), Side::New);
 }
