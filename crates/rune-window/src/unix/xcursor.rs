@@ -1,10 +1,13 @@
-//! Shared pure-Rust XCursor theme parser and process-lifetime bounded cache for Wayland and X11.
+//! Shared pure-Rust XCursor theme parser and bounded LRU cache for Wayland and X11.
 //!
 //! Resolves `XCURSOR_SIZE`, `XCURSOR_THEME`, `XCURSOR_PATH`, `HOME`, `XDG_DATA_HOME`,
 //! `XDG_DATA_DIRS`, `XDG_CONFIG_HOME` (`gtk-4.0/settings.ini`, `gtk-3.0/settings.ini`,
 //! `kcminputrc`), `index.theme` `Inherits=` chains, and existing theme cursor directories once via
 //! `OnceLock`, and caches parsed cursor bitmaps within a bounded entry/byte budget so frame-loop
 //! cursor switches perform zero environment lookups and zero filesystem I/O after first load.
+//! Registers process-global trim and rest hooks when the cache initializes so soft trims keep the
+//! most recent entries within a smaller budget and idle rest releases decoded bitmaps and map
+//! capacity.
 
 use std::collections::{HashSet, VecDeque};
 use std::fs::File;
@@ -12,7 +15,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use rune_core::FxHashMap;
+use rune_core::{FxHashMap, hash_usable_cap};
 
 use crate::cursor::CursorIcon;
 
@@ -29,6 +32,10 @@ const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
 const MAX_CACHE_ENTRIES: usize = 64;
 /// Maximum total decoded ARGB bitmap bytes retained across cached entries (16 MiB).
 const MAX_CACHE_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cached `(icon, target_size)` entries retained after a soft global trim hook.
+const TRIM_CACHE_ENTRIES: usize = 8;
+/// Maximum total decoded ARGB bitmap bytes retained after a soft global trim hook (1 MiB).
+const TRIM_CACHE_BYTES: usize = 1024 * 1024;
 
 /// Parsed XCursor image frame (premultiplied little-endian ARGB8888 as stored on disk).
 pub(crate) struct XCursorImage {
@@ -44,9 +51,19 @@ struct XCursorConfig {
     cursor_dirs: Vec<PathBuf>,
 }
 
+#[inline]
+fn entry_bytes(value: &Option<Arc<XCursorImage>>) -> usize {
+    value.as_ref().map_or(0, |img| img.argb.len())
+}
+
+struct CachedXCursor {
+    value: Option<Arc<XCursorImage>>,
+    last_used: u64,
+}
+
 pub(crate) struct BoundedXCursorCache {
-    entries: FxHashMap<(CursorIcon, u32), Option<Arc<XCursorImage>>>,
-    order: VecDeque<(CursorIcon, u32)>,
+    entries: FxHashMap<(CursorIcon, u32), CachedXCursor>,
+    tick: u64,
     total_bytes: usize,
     max_entries: usize,
     max_bytes: usize,
@@ -56,39 +73,107 @@ impl BoundedXCursorCache {
     pub(crate) fn new(max_entries: usize, max_bytes: usize) -> Self {
         Self {
             entries: FxHashMap::default(),
-            order: VecDeque::new(),
+            tick: 0,
             total_bytes: 0,
             max_entries: max_entries.max(1),
             max_bytes,
         }
     }
 
-    pub(crate) fn get(&self, key: &(CursorIcon, u32)) -> Option<&Option<Arc<XCursorImage>>> {
-        self.entries.get(key)
+    pub(crate) fn get(&mut self, key: &(CursorIcon, u32)) -> Option<&Option<Arc<XCursorImage>>> {
+        let entry = self.entries.get_mut(key)?;
+        self.tick += 1;
+        entry.last_used = self.tick;
+        Some(&entry.value)
     }
 
-    pub(crate) fn insert(&mut self, key: (CursorIcon, u32), value: Option<Arc<XCursorImage>>) {
-        let new_bytes = value.as_ref().map_or(0, |img| img.argb.len());
+    /// Inserts or replaces `key` with `value`, evicting least-recently-used entries to stay within
+    /// `max_entries` and `max_bytes`, and returning displaced bitmaps so callers can drop them
+    /// outside a mutex.
+    pub(crate) fn insert(
+        &mut self,
+        key: (CursorIcon, u32),
+        value: Option<Arc<XCursorImage>>,
+    ) -> Vec<Arc<XCursorImage>> {
+        let mut evicted = Vec::new();
+        let new_bytes = entry_bytes(&value);
         if new_bytes > self.max_bytes {
-            return;
+            return evicted;
         }
         if let Some(prev) = self.entries.remove(&key) {
-            self.total_bytes -= prev.as_ref().map_or(0, |img| img.argb.len());
-            self.order.retain(|k| k != &key);
+            self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&prev.value));
+            if let Some(img) = prev.value {
+                evicted.push(img);
+            }
         }
-        while !self.order.is_empty()
+        while !self.entries.is_empty()
             && (self.entries.len() >= self.max_entries
                 || self.total_bytes.saturating_add(new_bytes) > self.max_bytes)
         {
-            if let Some(oldest) = self.order.pop_front()
-                && let Some(evicted) = self.entries.remove(&oldest)
-            {
-                self.total_bytes -= evicted.as_ref().map_or(0, |img| img.argb.len());
+            if let Some(Some(img)) = self.evict_lru() {
+                evicted.push(img);
             }
         }
+        self.tick += 1;
         self.total_bytes += new_bytes;
-        self.entries.insert(key, value);
-        self.order.push_back(key);
+        self.entries.insert(key, CachedXCursor { value, last_used: self.tick });
+        evicted
+    }
+
+    /// Evicts least-recently-used entries until `total_bytes <= max_bytes` and
+    /// `entries.len() <= max_entries`, shrinking oversized map storage with [`hash_usable_cap`]
+    /// hysteresis and returning evicted bitmaps so callers can drop them outside a mutex.
+    pub(crate) fn trim_to(
+        &mut self,
+        max_bytes: usize,
+        max_entries: usize,
+    ) -> Vec<Arc<XCursorImage>> {
+        if max_entries == 0 {
+            return self.clear();
+        }
+        let mut evicted = Vec::new();
+        while !self.entries.is_empty()
+            && (self.entries.len() > max_entries || self.total_bytes > max_bytes)
+        {
+            if let Some(Some(img)) = self.evict_lru() {
+                evicted.push(img);
+            }
+        }
+        let len = self.entries.len();
+        if len == 0 {
+            if self.entries.capacity() > 0 {
+                self.entries = FxHashMap::default();
+            }
+        } else if self.entries.capacity() > hash_usable_cap(len) {
+            self.entries.shrink_to(len);
+        }
+        evicted
+    }
+
+    /// Clears all cached entries, resets tracked bytes and map capacity to zero, and returns
+    /// evicted bitmaps so callers can drop them outside a mutex.
+    pub(crate) fn clear(&mut self) -> Vec<Arc<XCursorImage>> {
+        let drained = self.take_entries();
+        if drained.is_empty() {
+            return Vec::new();
+        }
+        drained.into_values().filter_map(|entry| entry.value).collect()
+    }
+
+    fn take_entries(&mut self) -> FxHashMap<(CursorIcon, u32), CachedXCursor> {
+        self.total_bytes = 0;
+        std::mem::take(&mut self.entries)
+    }
+
+    fn evict_lru(&mut self) -> Option<Option<Arc<XCursorImage>>> {
+        let oldest = *self
+            .entries
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_used)?
+            .0;
+        let removed = self.entries.remove(&oldest)?;
+        self.total_bytes = self.total_bytes.saturating_sub(entry_bytes(&removed.value));
+        Some(removed.value)
     }
 
     #[cfg(test)]
@@ -99,6 +184,11 @@ impl BoundedXCursorCache {
     #[cfg(test)]
     pub(crate) fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.entries.capacity()
     }
 }
 
@@ -454,19 +544,53 @@ fn read_bounded_text_file(path: &Path) -> Option<String> {
     )
 }
 
+fn cache() -> &'static Mutex<BoundedXCursorCache> {
+    CACHE.get_or_init(|| {
+        rune_core::rest_hooks::register_global_trim_hook(trim_global_cache);
+        rune_core::rest_hooks::register_global_rest_hook(clear_global_cache);
+        Mutex::new(BoundedXCursorCache::new(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES))
+    })
+}
+
+fn trim_global_cache() {
+    let Some(cache) = CACHE.get() else {
+        return;
+    };
+    let evicted = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .trim_to(TRIM_CACHE_BYTES, TRIM_CACHE_ENTRIES);
+    drop(evicted);
+}
+
+fn clear_global_cache() {
+    let Some(cache) = CACHE.get() else {
+        return;
+    };
+    let dropped = cache.lock().unwrap_or_else(|e| e.into_inner()).take_entries();
+    drop(dropped);
+}
+
 /// Loads (and caches per `(icon, target_size)`) a themed XCursor bitmap at `scale`.
 pub(crate) fn load_xcursor_icon(icon: CursorIcon, scale: i32) -> Option<Arc<XCursorImage>> {
     let cfg = config();
     let target = cfg.base_size.saturating_mul(scale.max(1) as u32);
-    let cache = CACHE.get_or_init(|| {
-        Mutex::new(BoundedXCursorCache::new(MAX_CACHE_ENTRIES, MAX_CACHE_BYTES))
-    });
-    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&(icon, target)) {
-        return hit.clone();
+    let cache = cache();
+    let cached = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&(icon, target))
+        .cloned();
+    if let Some(hit) = cached {
+        return hit;
     }
 
     let loaded = load_uncached(cfg, icon, target).map(Arc::new);
-    cache.lock().unwrap_or_else(|e| e.into_inner()).insert((icon, target), loaded.clone());
+    let evicted = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert((icon, target), loaded.clone());
+    drop(evicted);
     loaded
 }
 
@@ -786,3 +910,7 @@ Inherits=AlsoWrong
             .is_some_and(|img| Arc::ptr_eq(img, &arrow_24_v2)));
     }
 }
+
+#[cfg(test)]
+#[path = "xcursor_trim_tests.rs"]
+mod trim_tests;

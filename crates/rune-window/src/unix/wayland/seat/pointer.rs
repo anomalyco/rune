@@ -37,8 +37,7 @@ use crate::event::{DeviceEvent, DeviceEvents};
 use crate::event::{ElementState, MouseButton, TouchPhase, WindowEvent};
 use crate::window::WindowId;
 
-use super::super::cursor::apply_pointer_cursor;
-use super::super::shm::ShmBuffer;
+use super::super::cursor::{CursorBufferCache, apply_pointer_cursor};
 use super::super::state::WaylandState;
 use super::super::window::WindowPointerRef;
 use super::super::{WAYLAND_DEVICE_ID, make_window_id};
@@ -56,7 +55,7 @@ pub(crate) struct PointerState {
     pub(crate) shape_device: Option<WpCursorShapeDeviceV1>,
     pub(crate) cursor_surface: Option<WlSurface>,
     pub(crate) cursor_viewport: Option<WpViewport>,
-    pub(crate) cursor_buffer: Option<ShmBuffer>,
+    pub(crate) cursor_buffer: CursorBufferCache,
     #[cfg(feature = "wayland-full")]
     pub(crate) relative_pointer: Option<ZwpRelativePointerV1>,
     pub(crate) surface: Option<WindowId>,
@@ -81,7 +80,7 @@ impl PointerState {
             shape_device,
             cursor_surface,
             cursor_viewport,
-            cursor_buffer: None,
+            cursor_buffer: CursorBufferCache::new(),
             #[cfg(feature = "wayland-full")]
             relative_pointer,
             surface: None,
@@ -100,6 +99,7 @@ impl PointerState {
         self.scroll_phase = TouchPhase::Ended;
         self.pending_axis = PendingAxisFrame::default();
         self.has_pending_axis = false;
+        self.cursor_buffer.clear();
         prev
     }
 
@@ -114,7 +114,7 @@ impl PointerState {
         if let Some(vp) = self.cursor_viewport.take() {
             vp.destroy();
         }
-        self.cursor_buffer = None;
+        self.cursor_buffer.clear();
         if let Some(surf) = self.cursor_surface.take() {
             surf.destroy();
         }
