@@ -78,6 +78,9 @@ const PDF_HEADER: &[u8] = b"%PDF-";
     // Per-page objects
     let w_str = fmt_pt(page_w);
     let h_str = fmt_pt(page_h);
+    // Reused across pages and dropped on return (zero retained idle memory).
+    let mut rgb = Vec::new();
+    let mut rle = Vec::new();
 
     for (i, page) in pages.iter().enumerate() {
         let page_id = 4 + i * 3;
@@ -121,13 +124,9 @@ const PDF_HEADER: &[u8] = b"%PDF-";
         .ok();
 
         // Image XObject stream
-        let rgb = rgba_to_rgb_on_white(page.rgba());
-        let rle = rle_encode(&rgb);
-        let (use_rle, stream_bytes) = if rle.len() < rgb.len() {
-            (true, rle.as_slice())
-        } else {
-            (false, rgb.as_slice())
-        };
+        rgba_to_rgb_on_white_into(page.rgba(), &mut rgb);
+        let use_rle = rle_encode_into(&rgb, rgb.len().saturating_sub(1), &mut rle);
+        let stream_bytes = if use_rle { rle.as_slice() } else { rgb.as_slice() };
         let filter = if use_rle { " /Filter /RunLengthDecode" } else { "" };
 
         offsets[image_id] = out.len();
@@ -188,25 +187,76 @@ const PDF_HEADER: &[u8] = b"%PDF-";
     (draw_x, draw_y, draw_w, draw_h)
 }
 
+/// Returns `true` when `px` composites to opaque paper white (`0xFF` on every output channel).
+#[inline]
+fn is_paper_white(px: [u8; 4]) -> bool {
+    px[3] == 0 || px == [0xFF; 4]
+}
+
+/// Composites straight-alpha RGBA8 pixels onto opaque white `(255, 255, 255)` paper and writes
+/// tightly packed RGB24 bytes into `out`, reusing its allocation and bulk-filling contiguous
+/// white or transparent spans with `0xFF`.
+fn rgba_to_rgb_on_white_into(rgba: &[u8], out: &mut Vec<u8>) {
+    let mut rest = rgba.as_chunks::<4>().0;
+    out.clear();
+    out.reserve(rest.len() * 3);
+    while let Some((&first, tail)) = rest.split_first() {
+        if is_paper_white(first) {
+            let more = tail.iter().position(|px| !is_paper_white(*px)).unwrap_or(tail.len());
+            out.resize(out.len() + (1 + more) * 3, 0xFF);
+            rest = &tail[more..];
+        } else {
+            let rgb = if first[3] == 0xFF {
+                [first[0], first[1], first[2]]
+            } else {
+                crate::pixels::over_white(first)
+            };
+            out.extend_from_slice(&rgb);
+            rest = tail;
+        }
+    }
+}
+
 /// Composites straight-alpha RGBA8 pixels onto opaque white `(255, 255, 255)` paper and emits
 /// tightly packed RGB24 bytes.
 #[doc(hidden)] pub fn rgba_to_rgb_on_white(rgba: &[u8]) -> Vec<u8> {
-    let pixel_count = rgba.len() / 4;
-    let mut rgb = Vec::with_capacity(pixel_count * 3);
-    for px in rgba.as_chunks::<4>().0 {
-        rgb.extend_from_slice(&crate::pixels::over_white(*px));
-    }
+    let mut rgb = Vec::with_capacity((rgba.len() / 4) * 3);
+    rgba_to_rgb_on_white_into(rgba, &mut rgb);
     rgb
 }
 
-/// Encodes `input` using the PDF 1.4 `/RunLengthDecode` (PackBits) filter (PDF 1.4 §3.3.4),
-/// terminated by the `128` EOD byte.
+/// Minimum PackBits payload bytes (excluding the `128` EOD byte) needed for `remaining` input
+/// bytes: each packet consumes at most 128 bytes and emits at least 2 bytes.
+#[inline]
+fn rle_min_payload_bytes(remaining: usize) -> usize {
+    remaining.div_ceil(128) * 2
+}
+
+/// Ensures `out` has room for `additional` bytes without growing past `max_len`.
 ///
-/// - Length byte `0..=127`: copy the following `length + 1` literal bytes.
-/// - Length byte `129..=255`: repeat the single following byte `257 - length` times (2..=128).
-/// - Length byte `128`: end of data.
-#[doc(hidden)] pub fn rle_encode(input: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(input.len() / 2 + 16);
+/// Callers must verify `out.len() + additional <= max_len` before calling.
+#[inline]
+fn reserve_rle_capped(out: &mut Vec<u8>, additional: usize, max_len: usize) {
+    if out.capacity() - out.len() < additional {
+        let required = out.len() + additional;
+        let target = out.capacity().saturating_mul(2).max(64).max(required).min(max_len);
+        out.reserve_exact(target - out.len());
+    }
+}
+
+/// Encodes `input` into `out` (after clearing it) using the PDF 1.4 `/RunLengthDecode`
+/// (PackBits) filter (PDF 1.4 §3.3.4), terminated by the `128` EOD byte.
+///
+/// Returns `true` when the complete stream (including `128`) fits in `max_len` bytes, matching
+/// [`rle_encode`] byte-for-byte. Returns `false` and stops early as soon as the emitted bytes plus
+/// the minimum possible encoding of the remaining input and `128` EOD exceed `max_len`; callers
+/// must ignore the partial contents left in `out`, while its allocation stays reusable.
+fn rle_encode_into(input: &[u8], max_len: usize, out: &mut Vec<u8>) -> bool {
+    out.clear();
+    let Some(payload_limit) = max_len.checked_sub(1) else {
+        return false;
+    };
+
     let mut i = 0;
     let len = input.len();
 
@@ -219,9 +269,14 @@ const PDF_HEADER: &[u8] = b"%PDF-";
         }
 
         if run >= 3 {
+            let next_i = i + run;
+            if payload_limit - out.len() < 2 + rle_min_payload_bytes(len - next_i) {
+                return false;
+            }
+            reserve_rle_capped(out, 2, max_len);
             out.push((257 - run) as u8);
             out.push(byte);
-            i += run;
+            i = next_i;
             continue;
         }
 
@@ -235,11 +290,30 @@ const PDF_HEADER: &[u8] = b"%PDF-";
             i += 1;
         }
         let lit_len = i - lit_start;
+        let emit_len = 1 + lit_len;
+        if payload_limit - out.len() < emit_len + rle_min_payload_bytes(len - i) {
+            return false;
+        }
+        reserve_rle_capped(out, emit_len, max_len);
         out.push((lit_len - 1) as u8);
         out.extend_from_slice(&input[lit_start..i]);
     }
 
+    reserve_rle_capped(out, 1, max_len);
     out.push(128); // EOD marker
+    true
+}
+
+/// Encodes `input` using the PDF 1.4 `/RunLengthDecode` (PackBits) filter (PDF 1.4 §3.3.4),
+/// terminated by the `128` EOD byte.
+///
+/// - Length byte `0..=127`: copy the following `length + 1` literal bytes.
+/// - Length byte `129..=255`: repeat the single following byte `257 - length` times (2..=128).
+/// - Length byte `128`: end of data.
+#[doc(hidden)] pub fn rle_encode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len() / 2 + 16);
+    let ok = rle_encode_into(input, usize::MAX, &mut out);
+    debug_assert!(ok);
     out
 }
 
@@ -316,3 +390,7 @@ fn fmt_pt(v: f32) -> String {
         s
     }
 }
+
+#[cfg(test)]
+#[path = "pdf_tests.rs"]
+mod tests;

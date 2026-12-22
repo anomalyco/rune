@@ -95,10 +95,42 @@ use super::PrintMargins;
     GdiDestRect { x: dest_x, y: dest_y, width: dest_w, height: dest_h }
 }
 
+/// Returns `true` when `px` composites to opaque paper white (`0xFF` on all BGRX bytes).
+#[inline]
+fn is_paper_white(px: [u8; 4]) -> bool {
+    px[3] == 0 || px == [0xFF; 4]
+}
+
+/// Composites straight-alpha RGBA8 pixels onto opaque white paper and writes top-down 32-bit BGRX
+/// (`[B, G, R, 0xFF]`) into `out`, reusing its allocation and bulk-filling contiguous white or
+/// transparent spans with `0xFF`.
+fn rgba_to_top_down_bgrx_on_white_into(rgba: &[u8], out: &mut Vec<u8>) {
+    let mut rest = rgba.as_chunks::<4>().0;
+    out.clear();
+    out.reserve(rest.len() * 4);
+    while let Some((&first, tail)) = rest.split_first() {
+        if is_paper_white(first) {
+            let more = tail.iter().position(|px| !is_paper_white(*px)).unwrap_or(tail.len());
+            out.resize(out.len() + (1 + more) * 4, 0xFF);
+            rest = &tail[more..];
+        } else {
+            let [r, g, b] = if first[3] == 0xFF {
+                [first[0], first[1], first[2]]
+            } else {
+                crate::pixels::over_white(first)
+            };
+            out.extend_from_slice(&[b, g, r, 0xFF]);
+            rest = tail;
+        }
+    }
+}
+
 /// Composites straight-alpha RGBA8 pixels onto opaque white paper and converts to top-down 32-bit
 /// BGRX (`[B, G, R, 0xFF]`) for Win32 `StretchDIBits`.
 #[doc(hidden)] pub fn rgba_to_top_down_bgrx_on_white(rgba: &[u8]) -> Vec<u8> {
-    crate::pixels::to_bgrx_on_white(rgba)
+    let mut out = Vec::with_capacity((rgba.len() / 4) * 4);
+    rgba_to_top_down_bgrx_on_white_into(rgba, &mut out);
+    out
 }
 
 /// Encodes `text` as a NUL-terminated UTF-16 buffer, stripping interior NULs.
@@ -144,3 +176,7 @@ use super::PrintMargins;
         native::show_native(source, options)
     }
 }
+
+#[cfg(test)]
+#[path = "windows_tests.rs"]
+mod tests;
