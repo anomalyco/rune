@@ -1,0 +1,1 @@
+- macOS: a window keeps every refresh when the display's ticks reach it late. A tick seen with too little of its refresh left was dropped, so a display whose ticks all came late showed every second frame, animations included. It now draws for the refresh after.

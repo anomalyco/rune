@@ -6,7 +6,7 @@ use winit::window::Window;
 
 use super::backend::{NativeBackend, resolve_tick};
 use super::{DisplayLink, Opportunity};
-use crate::platform::display_link_machine::{LinkEffect, power_poll_due, tick_is_fresh_for_scroll};
+use crate::platform::display_link_machine::{LinkEffect, power_poll_due, tick_aim, tick_is_fresh_for_scroll};
 use crate::time::Instant;
 
 impl DisplayLink {
@@ -212,7 +212,8 @@ impl DisplayLink {
             raw_fired,
             self.callback.host_frequency,
             |age, lead| {
-                tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll)
+                let fresh = tick_is_fresh_for_scroll(age, lead, hw_period, was_coasting, precise_scroll);
+                tick_aim(age, hw_period, fresh)
             },
         );
         let rollback = self.core.rollback_snapshot();

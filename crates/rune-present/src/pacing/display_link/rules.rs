@@ -132,6 +132,24 @@ pub fn tick_is_fresh_for_scroll(
     tick_is_fresh(tick_age, target_lead, hw_period, was_coasting && !precise_scroll)
 }
 
+/// What a tick still draws for, as an offset from its own target: its own refresh while it is
+/// `fresh`, the refresh after when it was seen too late to make its own, or nothing once a newer
+/// tick is due.
+///
+/// Dropping a late tick left nothing to draw on until the next one. On a display whose ticks all
+/// arrive late every second refresh was then shown, during motion too, with the main thread idle:
+/// the next tick is late as well, and `rested` lets it draw only because one was missed. Aimed a
+/// refresh further on, each tick keeps its frame; the spacing rules still refuse a second frame for
+/// the same refresh when the tick after comes on time.
+#[cfg_attr(not(any(test, target_os = "macos")), allow(dead_code))]
+pub fn tick_aim(tick_age: Duration, hw_period: Duration, fresh: bool) -> Option<Duration> {
+    if fresh {
+        Some(Duration::ZERO)
+    } else {
+        (tick_age < hw_period).then_some(hw_period)
+    }
+}
+
 pub(super) fn permits_paced_with_reason(
     last: Option<Instant>,
     last_target: Option<Instant>,

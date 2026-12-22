@@ -271,13 +271,15 @@ pub(super) fn create_backend(
     })
 }
 
+/// The refresh a tick draws for and whether the tick was too stale to draw at all. `aim` says how
+/// far past its own target a tick of this age and lead draws (`tick_aim`).
 pub(super) fn resolve_tick(
     backend: Option<&NativeBackend>,
     now: Instant,
     raw_target: u64,
     raw_fired: u64,
     host_frequency: f64,
-    is_fresh: impl FnOnce(Duration, Duration) -> bool,
+    aim: impl FnOnce(Duration, Duration) -> Option<Duration>,
 ) -> (Option<Instant>, bool) {
     if raw_target == 0 {
         return (None, false);
@@ -288,10 +290,9 @@ pub(super) fn resolve_tick(
             let age = media_tick_age(media_now, f64::from_bits(raw_fired));
             let target = media_target_time(now, media_now, f64::from_bits(raw_target));
             let lead = target.saturating_duration_since(now);
-            if is_fresh(age, lead) {
-                (Some(target), false)
-            } else {
-                (None, true)
+            match aim(age, lead) {
+                Some(later) => (Some(target + later), false),
+                None => (None, true),
             }
         }
         Some(NativeBackend::Cv { .. }) | None => {
@@ -303,10 +304,9 @@ pub(super) fn resolve_tick(
             };
             let target = target_time(now, host_now, raw_target, host_frequency);
             let lead = target.saturating_duration_since(now);
-            if is_fresh(age, lead) {
-                (Some(target), false)
-            } else {
-                (None, true)
+            match aim(age, lead) {
+                Some(later) => (Some(target + later), false),
+                None => (None, true),
             }
         }
     }

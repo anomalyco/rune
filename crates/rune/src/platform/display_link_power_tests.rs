@@ -282,6 +282,34 @@ fn caps_compose_monotonically_across_ambient_unfocused_low_power_and_thermal() {
     assert_eq!(draws, 15, "unfocused_fps(15.0) must win over thermal 30 Hz and Low Power 60 Hz");
 }
 
+/// macOS 14+ `CADisplayLink` ticks aim one refresh ahead, so one seen 12.5 ms late at 60 Hz has less
+/// than `min_tick_lead` left. However late every tick is, motion draws each refresh once.
+#[test]
+fn a_display_whose_ticks_all_come_late_still_shows_every_refresh() {
+    let period = Duration::from_nanos(1_000_000_000 / 60);
+    let t0 = crate::time::now();
+    for late_us in [0, 4_000, 8_000, 12_000, 12_800, 14_500, 16_400] {
+        let late = Duration::from_micros(late_us);
+        let mut core = DisplayLinkCore::new(period);
+        let _ = core.start();
+        let mut targets = Vec::new();
+        for i in 0..120u32 {
+            let (fired, now) = (t0 + period * i, t0 + period * i + late);
+            let lead = (fired + period).saturating_duration_since(now);
+            let tick = tick_aim(late, period, tick_is_fresh(late, lead, period, false)).map(|later| fired + period + later);
+            if let Opportunity::Tick(target) = core.claim(tick, now) {
+                assert!(target > now, "a frame aimed at a refresh that has passed ({late:?} late)");
+                targets.push(target);
+                core.presented(now + Duration::from_millis(1));
+            }
+        }
+        assert!(targets.len() >= 119, "{} of 120 refreshes drawn with ticks {late:?} late", targets.len());
+        assert!(targets.windows(2).all(|t| t[1] - t[0] >= period * 3 / 4), "two frames for one refresh ({late:?} late)");
+    }
+    // One late tick among good ones doesn't draw twice for a refresh, or lose one.
+    assert_eq!(tick_aim(period, period, false), None, "a newer tick is due");
+}
+
 #[test]
 fn active_precise_trackpad_scroll_avoids_coasting_cutoff_and_returns_to_idle_rest() {
     let t0 = crate::time::now();

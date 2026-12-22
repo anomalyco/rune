@@ -21,8 +21,8 @@ pub use machine::{
     UrgentEffect, UrgentEvent, keep_alive_ticks, power_poll_due, step, step_urgent,
 };
 pub use rules::{
-    Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_is_fresh,
-    tick_is_fresh_for_scroll,
+    Opportunity, PacingSkip, defers_start, min_tick_lead, pacing_of, rested, tick_aim,
+    tick_is_fresh, tick_is_fresh_for_scroll,
 };
 #[doc(hidden)]
 pub use rules::{opportunity, permits};
