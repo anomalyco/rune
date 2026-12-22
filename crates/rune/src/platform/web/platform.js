@@ -1683,21 +1683,31 @@ function makeBoxHeightModel(canvas, cs) {
     const maxH = resolveHeightBoundPx(canvas, cs?.maxHeight);
     const minVal = Number.isFinite(minH) ? minH : 0;
     const ownMinBox = borderBox ? Math.max(minVal, chromeY) : minVal + chromeY;
-    const expectedBoxHeight = (rectWidth, ratioW, ratioH) => {
-        if (!(Number.isFinite(rectWidth) && rectWidth > 0 && ratioW > 0 && ratioH >= 0)) return NaN;
-        const intrinsicContentH = Math.max(0, rectWidth - chromeX) * (ratioH / ratioW);
+    const clampBorderBox = rawBorderH => {
         if (borderBox) {
-            let total = intrinsicContentH + chromeY;
+            let total = rawBorderH;
             if (Number.isFinite(maxH)) total = Math.min(total, maxH);
             if (Number.isFinite(minH)) total = Math.max(total, minH);
             return Math.max(total, chromeY);
         }
-        let contentH = intrinsicContentH;
+        let contentH = rawBorderH - chromeY;
         if (Number.isFinite(maxH)) contentH = Math.min(contentH, maxH);
         if (Number.isFinite(minH)) contentH = Math.max(contentH, minH);
         return contentH + chromeY;
     };
-    return { chromeX, ownMinBox, expectedBoxHeight };
+    // Natural/intrinsic ratio (HTML `width`/`height` attributes) always applies to the content box.
+    const expectedIntrinsicBoxHeight = (rectWidth, ratioW, ratioH) => {
+        if (!(Number.isFinite(rectWidth) && rectWidth > 0 && ratioW > 0 && ratioH >= 0)) return NaN;
+        return clampBorderBox(Math.max(0, rectWidth - chromeX) * (ratioH / ratioW) + chromeY);
+    };
+    // Explicit CSS `aspect-ratio` respects `box-sizing` (CSS Sizing Level 4 §5.1).
+    const expectedCssAspectBoxHeight = (rectWidth, ratioW, ratioH) => {
+        if (!(Number.isFinite(rectWidth) && rectWidth > 0 && ratioW > 0 && ratioH >= 0)) return NaN;
+        return clampBorderBox(
+            borderBox ? rectWidth * (ratioH / ratioW) : Math.max(0, rectWidth - chromeX) * (ratioH / ratioW) + chromeY,
+        );
+    };
+    return { borderBox, chromeX, ownMinBox, expectedIntrinsicBoxHeight, expectedCssAspectBoxHeight };
 }
 
 function probeMatchesExpected(before, afterRect, ratioW, ratioH, direction, expectedBoxHeight) {
@@ -1731,7 +1741,7 @@ function readIntrinsicSize(canvas) {
 function probeTracksIntrinsic(canvas, cs, rect) {
     const before = rect.height;
     const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
-    const { chromeX, ownMinBox, expectedBoxHeight } = makeBoxHeightModel(canvas, cs);
+    const { chromeX, ownMinBox, expectedIntrinsicBoxHeight } = makeBoxHeightModel(canvas, cs);
     const contentW = Math.max(0, beforeW - chromeX);
     const probeW = Math.max(1, Math.round(contentW > 0 ? contentW : (beforeW || 100)));
     const shrinkW = Math.max(100, Math.ceil(probeW));
@@ -1742,10 +1752,10 @@ function probeTracksIntrinsic(canvas, cs, rect) {
         canvas.setAttribute('width', String(shrinkW));
         canvas.setAttribute('height', '1');
         const shrinkRect = canvas.getBoundingClientRect();
-        if (probeMatchesExpected(before, shrinkRect, shrinkW, 1, -1, expectedBoxHeight)) {
+        if (probeMatchesExpected(before, shrinkRect, shrinkW, 1, -1, expectedIntrinsicBoxHeight)) {
             tracksIntrinsic = true;
         } else {
-            const shrinkExpected = expectedBoxHeight(shrinkRect?.width, shrinkW, 1);
+            const shrinkExpected = expectedIntrinsicBoxHeight(shrinkRect?.width, shrinkW, 1);
             const alreadyAtFloor = Number.isFinite(shrinkExpected) && before <= shrinkExpected + 1;
             if (alreadyAtFloor || ownMinBox >= before - 0.5) {
                 // Only nudge upward when already at the shrink floor or clamped by own
@@ -1754,7 +1764,7 @@ function probeTracksIntrinsic(canvas, cs, rect) {
                 const growH = Math.ceil(before) + 16;
                 canvas.setAttribute('width', String(probeW));
                 canvas.setAttribute('height', String(growH));
-                if (probeMatchesExpected(before, canvas.getBoundingClientRect(), probeW, growH, 1, expectedBoxHeight)) {
+                if (probeMatchesExpected(before, canvas.getBoundingClientRect(), probeW, growH, 1, expectedIntrinsicBoxHeight)) {
                     tracksIntrinsic = true;
                 }
             }
@@ -1772,7 +1782,7 @@ function probeTracksIntrinsic(canvas, cs, rect) {
 // HTML attributes or clears the canvas backing store). Returns `true` when CSS `aspect-ratio` is
 // unavailable or when the box tracks the probed ratio; returns `false` when an explicit stylesheet
 // `height` coincidentally matched the current intrinsic height.
-function probeTracksIntrinsicViaAspectRatio(canvas, rect, chromeX, ownMinBox, expectedBoxHeight) {
+function probeTracksIntrinsicViaAspectRatio(canvas, rect, { borderBox, chromeX, ownMinBox, expectedCssAspectBoxHeight }) {
     const style = canvas.style;
     const cssApi = canvas.ownerDocument?.defaultView ? canvas.ownerDocument.defaultView.CSS : globalThis.CSS;
     if (typeof cssApi?.supports !== 'function' || typeof style?.setProperty !== 'function') {
@@ -1785,21 +1795,21 @@ function probeTracksIntrinsicViaAspectRatio(canvas, rect, chromeX, ownMinBox, ex
     }
     const before = rect.height;
     const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
-    const contentW = Math.max(0, beforeW - chromeX);
-    const probeW = Math.max(1, Math.round(contentW > 0 ? contentW : (beforeW || 100)));
+    const refW = borderBox ? beforeW : Math.max(0, beforeW - chromeX);
+    const probeW = Math.max(1, Math.round(refW > 0 ? refW : (beforeW || 100)));
     const shrinkW = Math.max(100, Math.ceil(probeW));
     const prevVal = String(style.getPropertyValue?.('aspect-ratio') ?? '');
     const prevPrio = String(style.getPropertyPriority?.('aspect-ratio') ?? '');
     try {
         style.setProperty('aspect-ratio', `${shrinkW} / 1`, 'important');
         const shrinkRect = canvas.getBoundingClientRect();
-        if (probeMatchesExpected(before, shrinkRect, shrinkW, 1, -1, expectedBoxHeight)) return true;
-        const shrinkExpected = expectedBoxHeight(shrinkRect?.width, shrinkW, 1);
+        if (probeMatchesExpected(before, shrinkRect, shrinkW, 1, -1, expectedCssAspectBoxHeight)) return true;
+        const shrinkExpected = expectedCssAspectBoxHeight(shrinkRect?.width, shrinkW, 1);
         const alreadyAtFloor = Number.isFinite(shrinkExpected) && before <= shrinkExpected + 1;
         if (alreadyAtFloor || ownMinBox >= before - 0.5) {
             const growH = Math.ceil(before) + 16;
             style.setProperty('aspect-ratio', `${probeW} / ${growH}`, 'important');
-            return probeMatchesExpected(before, canvas.getBoundingClientRect(), probeW, growH, 1, expectedBoxHeight);
+            return probeMatchesExpected(before, canvas.getBoundingClientRect(), probeW, growH, 1, expectedCssAspectBoxHeight);
         }
         return false;
     } catch {
@@ -1863,16 +1873,14 @@ function evaluateInlineRecovery(canvas) {
     // Without Typed OM (e.g. Firefox + strict CSP inline fallback), compare `before` against the
     // expected box height for the canvas's current read-only backing dimensions; if it coincides,
     // probe via inline CSS `aspect-ratio` when supported without touching `width`/`height` attrs.
-    const { chromeX, ownMinBox, expectedBoxHeight } = makeBoxHeightModel(canvas, cs);
+    const model = makeBoxHeightModel(canvas, cs);
     const beforeW = Number.isFinite(rect?.width) && rect.width > 0 ? rect.width : 0;
     const { w: curW, h: curH } = readIntrinsicSize(canvas);
-    const expected = expectedBoxHeight(beforeW, curW, curH);
+    const expected = model.expectedIntrinsicBoxHeight(beforeW, curW, curH);
     if (Number.isFinite(expected) && Math.abs(before - expected) > PROBE_HEIGHT_TOLERANCE_PX) {
         return 'clear';
     }
-    return probeTracksIntrinsicViaAspectRatio(canvas, rect, chromeX, ownMinBox, expectedBoxHeight)
-        ? 'apply'
-        : 'clear';
+    return probeTracksIntrinsicViaAspectRatio(canvas, rect, model) ? 'apply' : 'clear';
 }
 
 // Installs a shared zero-specificity fallback rule as early in cascade order as possible:

@@ -1159,9 +1159,11 @@ function makeInlineCanvas({
             } else if (props.get('aspect-ratio') && !props.get('aspect-ratio').toLowerCase().split(/\s+/).includes('auto')) {
                 const parts = props.get('aspect-ratio').split('/').map(s => Number.parseFloat(s.trim()));
                 const ratio = parts.length === 2 && parts[1] > 0 ? parts[0] / parts[1] : parts[0];
-                h = Number.isFinite(ratio) && ratio > 0 ? clampBox(contentW / ratio + chromeY) : clampBox(intrinsicH);
+                h = Number.isFinite(ratio) && ratio > 0
+                    ? clampBox(borderBox ? parentWidth / ratio : contentW / ratio + chromeY)
+                    : clampBox(intrinsicH);
             } else if (state.aspectRatio !== null) {
-                h = clampBox(contentW / state.aspectRatio + chromeY);
+                h = clampBox(borderBox ? parentWidth / state.aspectRatio : contentW / state.aspectRatio + chromeY);
             } else if (attributes.has('data-rune-fallback-height') && props.has('--rune-fallback-height')) {
                 h = Math.max(Math.min(parseFloat(props.get('--rune-fallback-height')), maxHeight), minHeight);
             } else {
@@ -1680,6 +1682,40 @@ test('styleInlineCanvas avoids min-height: auto blowout, preserves stylesheet/fl
                 assert.equal(coincBare.canvas.style.getPropertyValue('aspect-ratio'), 'auto 2 / 1');
                 assert.equal(coincBare.canvas.style.getPropertyPriority('aspect-ratio'), 'important');
                 assert.equal(coincBare.probes.length, 0);
+
+                // CSS Sizing 4 §5.1: explicit CSS `aspect-ratio` respects `box-sizing: border-box`
+                // (400 / 316 -> 316 px border box, NOT 336 px), while `content-box` adds padding.
+                const linkBorderBox = Object.assign(new FakeEventTarget(), { sheet: null });
+                doc.querySelectorAll = () => [linkBorderBox];
+                const borderBoxBare = makeInlineCanvas({
+                    parentWidth: 400,
+                    attrs: { width: '400', height: '280' },
+                    minHeight: 300,
+                    computedStyle: { boxSizing: 'border-box', paddingTop: '10px', paddingBottom: '10px', minHeight: '300px' },
+                });
+                platform.styleInlineCanvas(borderBoxBare.canvas, 480, false);
+                assert.equal(borderBoxBare.props.get('height'), '480px');
+                borderBoxBare.probes.length = 0;
+                linkBorderBox.dispatchEvent({ type: 'load' });
+                assert.equal(borderBoxBare.props.get('height'), '480px');
+                assert.equal(borderBoxBare.props.has('aspect-ratio'), false);
+                assert.equal(borderBoxBare.probes.length, 0);
+
+                const linkContentBox = Object.assign(new FakeEventTarget(), { sheet: null });
+                doc.querySelectorAll = () => [linkContentBox];
+                const contentBoxBare = makeInlineCanvas({
+                    parentWidth: 400,
+                    attrs: { width: '400', height: '280' },
+                    minHeight: 280,
+                    computedStyle: { boxSizing: 'content-box', paddingTop: '10px', paddingBottom: '10px', minHeight: '280px' },
+                });
+                platform.styleInlineCanvas(contentBoxBare.canvas, 480, false);
+                assert.equal(contentBoxBare.props.get('height'), '480px');
+                contentBoxBare.probes.length = 0;
+                linkContentBox.dispatchEvent({ type: 'load' });
+                assert.equal(contentBoxBare.props.get('height'), '480px');
+                assert.equal(contentBoxBare.props.has('aspect-ratio'), false);
+                assert.equal(contentBoxBare.probes.length, 0);
             } finally {
                 if (origCss === undefined) delete globalThis.CSS;
                 else Object.defineProperty(globalThis, 'CSS', { value: origCss, configurable: true });
