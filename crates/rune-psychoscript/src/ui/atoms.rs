@@ -31,7 +31,7 @@ atoms! {
     HoverGroupColor = "hoverGroupColor", RevealOnHover = "revealOnHover", Corners = "corners",
     Pin = "pin", Shadow = "shadow", Selected = "selected", Focusable = "focusable",
     Disabled = "disabled", HelpSide = "helpSide", HelpOpen = "helpOpen", FadeOut = "fadeOut",
-    Dir = "dir", Cursor = "cursor", MaxLines = "maxLines", Matched = "matched",
+    Dir = "dir", Cursor = "cursor", Hit = "hit", MaxLines = "maxLines", Matched = "matched",
     MatchedCrop = "matchedCrop", PressScale = "pressScale", Scale = "scale", Rotate = "rotate",
     Origin = "origin", Offset = "offset", Outline = "outline", OutlineWidth = "outlineWidth",
     Raise = "raise", Cols = "cols", Aspect = "aspect", Enter = "enter", Exit = "exit",

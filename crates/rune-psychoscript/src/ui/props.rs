@@ -66,6 +66,7 @@ pub(crate) struct Props {
     border: (Option<f32>, Option<Color>),
     outline: (Option<f32>, Option<Color>),
     raise: bool,
+    hit: bool,
     clip: Clip,
     pub(crate) scroll: Option<(bool, bool)>,
     stick_bottom: bool,
@@ -203,6 +204,7 @@ impl Props {
         }
         with_some(e, self.gradient, |e, g| g.apply(e));
         with_if(e, self.raise, El::raise);
+        with_if(e, self.hit, El::hit);
         with(e, |e| {
             motion::apply(e, self.enter, self.exit, env.reduced_motion)
         });
